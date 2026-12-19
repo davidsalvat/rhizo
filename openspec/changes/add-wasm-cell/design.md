@@ -141,8 +141,11 @@ every timing does. No existing baseline changes.
 Retired instructions under `-icount` (`cargo xtask bench --icount-only`;
 x86_64 `qemu-microvm`, AArch64 `qemu-virt`). MicroPython and CPython were
 built locally from the pinned sources for x86_64 and agree with the `ci`
-baseline (MicroPython to 47 instructions, CPython within 0.8 %); the
-AArch64 runner's figures stop before them, so `ci-arm` has none.
+baseline (MicroPython to 47 instructions, CPython within 0.8 %, as CI
+measured it before this change); the AArch64 runner's figures stop before
+them, so `ci-arm` has none. CI's runs of this change gave the same
+x86_64 figures to the instruction, and 450,592 and 173,344 on AArch64
+(within 0.2 % of the local run): those are the `ci-arm` baselines.
 
 | Figure | x86_64 | AArch64 |
 |---|---|---|

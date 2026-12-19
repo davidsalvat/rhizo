@@ -319,8 +319,8 @@
       "cell.switch_untagged_insns/rhizo/qemu-virt-icount": 759.0,
       "workload.cold_insns/rhizo/qemu-virt-icount": 36516304.0,
       "workload.warm_insns/rhizo/qemu-virt-icount": 65088.0,
-      "workload.wasm_cold_insns/rhizo/qemu-virt-icount": 449965.0,
-      "workload.wasm_warm_insns/rhizo/qemu-virt-icount": 173336.0
+      "workload.wasm_cold_insns/rhizo/qemu-virt-icount": 450592.0,
+      "workload.wasm_warm_insns/rhizo/qemu-virt-icount": 173344.0
     },
     "dedicated": {}
   },

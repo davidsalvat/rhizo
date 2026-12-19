@@ -13,5 +13,5 @@
 ## 3. Benchmarks
 
 - [x] 3.1 `rhizo-wasm` line of the `bench-cell` kernel, `workload.wasm_*` metrics (timing and `-icount`), `bench/README.md` (D7); verify `cargo xtask bench --icount-only --env ci-arm --check` and `cargo xtask --arch x86_64 bench --icount-only --env ci --check` with no existing metric over its gate
-- [ ] 3.2 New baselines for `workload.wasm_cold_insns` and `workload.wasm_warm_insns` in `ci` and `ci-arm`; the figures against CPython and MicroPython in `design.md` (D8); verify the CI instruction-count jobs pass
+- [x] 3.2 New baselines for `workload.wasm_cold_insns` and `workload.wasm_warm_insns` in `ci` and `ci-arm`; the figures against CPython and MicroPython in `design.md` (D8); verify the CI instruction-count jobs pass
 - [x] 3.3 `openspec validate add-wasm-cell --strict`; `cargo xtask ci` and `cargo xtask --arch x86_64 ci`
