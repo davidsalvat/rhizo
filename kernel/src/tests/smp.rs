@@ -9,6 +9,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(timed_waits_last_as_long_on_every_cpu),
     ktest_case!(idle_cpus_wake_only_for_deadlines),
     ktest_case!(a_run_with_a_time_limit_ends_on_time),
+    ktest_case!(a_run_sees_a_cell_stop_on_another_cpu),
     ktest_case!(cells_run_on_every_cpu),
     ktest_case!(busy_cpus_do_not_starve_a_cell),
     ktest_case!(cells_in_parallel_stay_isolated),
@@ -161,6 +162,32 @@ fn a_run_with_a_time_limit_ends_on_time() {
     }
     for id in ids {
         assert!(host.asleep(id), "cell {id} still sleeps its hour");
+        assert!(host.kill(id));
+    }
+}
+
+/// A run until a cell has printed ends soon after the cell printed and
+/// stopped, round after round, whichever CPU ran it (spec `multi-core`;
+/// found by task 2.6 of `add-cell-hierarchy`). Before, when the cell
+/// stopped on another CPU after the boot CPU had checked the run's stop
+/// condition but before it idled, no wake-up told the boot CPU, which
+/// then waited for the cell's next deadline (an hour) or the network
+/// card's next poll: the run went on long after its condition held.
+fn a_run_sees_a_cell_stop_on_another_cpu() {
+    let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
+    let mut host = Host::new();
+    for round in 0..50 {
+        let id = spawn(&mut host, "idle", &[]);
+        let t0 = now();
+        host.run_until(t0 + 2_000_000_000, |h| {
+            h.output(id).is_some_and(|o| o == b"idle\n")
+        });
+        let took = now() - t0;
+        assert_eq!(host.output(id), Some(&b"idle\n"[..]), "round {round}");
+        assert!(
+            took < 1_000_000_000,
+            "round {round}: the run ended {took} ns after it started"
+        );
         assert!(host.kill(id));
     }
 }

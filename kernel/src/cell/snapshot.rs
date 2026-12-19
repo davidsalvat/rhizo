@@ -67,6 +67,12 @@ impl Host {
             return None;
         }
         sync_fp(&mut live, true);
+        // Its handles first, while its sockets still hold their endpoints
+        // (format version 12, design D13 of `add-cell-hierarchy`).
+        let handles = match any_handles() {
+            true => self.handles_of(id, &live.fs.sockets().collect::<Vec<u32>>()),
+            false => rhizo_snapshot::Handles::default(),
+        };
         let (files, sockets) = export_sockets(&live.fs);
         // Refers to the pages it shares instead of copying them (design D1
         // of `add-shared-snapshots`); its tables become its own first, under
@@ -79,6 +85,7 @@ impl Host {
                 &live.demand.wx,
                 &files,
                 &sockets,
+                &handles,
                 now_ns(),
                 &mut DirectMap,
                 &mut KernelFrames,
@@ -152,7 +159,7 @@ impl Host {
     }
 
     /// The live cell `snapshot` holds, not yet scheduled.
-    fn restore(
+    pub(super) fn restore(
         &mut self,
         snapshot: Snapshot,
         mode: Resume,
@@ -184,6 +191,9 @@ impl Host {
             pt.share_upper_half(&mut DirectMap, &user::cell_kernel_half());
         }
         let now = now_ns();
+        // Suspended here: it takes back what it held (design D13).
+        let origin = snapshot.origin();
+        let back = origin != 0 && self.suspended.contains(&origin);
         let mut cell = snapshot.cell(id, pt.root(), now);
         // A resume or a load is a copy (design D22 of `add-cell-hierarchy`);
         // the snapshot holds its wipe ranges as zeros. Each load of bytes,
@@ -211,7 +221,7 @@ impl Host {
         let deadlines = snapshot.deadlines(now);
         let mut fs = files_of(snapshot);
         if snapshot.has_sockets() {
-            import_sockets(&mut fs, &snapshot.sockets(), id);
+            import_sockets(&mut fs, &snapshot.sockets(), id, back);
         }
         let wx = snapshot.wx();
         let used = Meter::new(1, u64::MAX); // the root
@@ -220,6 +230,15 @@ impl Host {
             let _ = lazy.finish(&pt, &used);
         }
         let mut live = self.new_live(cell, capture, echo, fs, used.used());
+        if back && any_handles() {
+            let owned = self.handles_back(origin, id, lazy.snapshot(), &mut live.fs);
+            // The room of the channels it made is its memory's again; past
+            // its limit, it gives it back as they end.
+            let _ = live.frames.charge(u64::from(owned) * rhizo_cap::ROOM);
+        } else if origin != 0 && any_handles() && self.tree.get().get(origin).is_some() {
+            // A copy of a template (spec `fork`, what a copy holds).
+            self.copy_handles(origin, &[], core::slice::from_mut(&mut live));
+        }
         live.demand.lazy = (lazy.left > 0).then_some(lazy);
         live.demand.wx = wx;
         live.deadlines = deadlines;
@@ -252,6 +271,10 @@ impl Host {
         }
         parent.demand.lazy = None;
         sync_fp(&mut parent, false);
+        let ends: Vec<u32> = match any_handles() {
+            true => parent.fs.sockets().collect(),
+            false => Vec::new(),
+        };
         let mut children = Vec::with_capacity(n);
         for _ in 0..n {
             let Some(child) = self.child_of(
@@ -280,6 +303,9 @@ impl Host {
         }
         if limited {
             self.copies_entered(id);
+        }
+        if any_handles() {
+            self.copy_handles(id, &ends, &mut children);
         }
         let ids: Vec<u32> = children.iter().map(|c| c.cell.id).collect();
         // Copies have their source's egress policy (design D7).
@@ -400,6 +426,19 @@ impl Host {
     )]
     pub fn template_snapshot(&mut self, id: u32) -> Option<Snapshot> {
         let _p = cost::scope(Part::Spawn);
+        // Its cell handles, for a host binding their labels at a load;
+        // its endpoints read as reset in what it restores.
+        let ends: Vec<u32> = match any_handles() {
+            true => self
+                .templates
+                .iter()
+                .find(|(c, ..)| c.id == id)?
+                .1
+                .sockets()
+                .collect(),
+            false => Vec::new(),
+        };
+        let handles = self.handles_of(id, &ends);
         let (cell, fs, wx) = self.templates.iter().find(|(c, ..)| c.id == id)?;
         let mut bytes = 0;
         PageTable::<Format>::from_root(cell.root)
@@ -416,6 +455,7 @@ impl Host {
                 wx,
                 &files,
                 &sockets,
+                &handles,
                 now_ns(),
                 &mut DirectMap,
                 &mut KernelFrames,
@@ -504,6 +544,10 @@ impl Host {
         }
         let (cell, fs, wx) = &self.templates[index];
         let (cell, fs, wx) = (cell.clone(), fs.clone(), wx.clone());
+        let ends: Vec<u32> = match any_handles() {
+            true => fs.sockets().collect(),
+            false => Vec::new(),
+        };
         let mut child = self.child_of(cell, fs, wx, capture, echo)?;
         child.expire_timers();
         let mut copies = [child];
@@ -513,6 +557,9 @@ impl Host {
         }
         if limited {
             self.copies_entered(id);
+        }
+        if any_handles() {
+            self.copy_handles(id, &ends, &mut copies);
         }
         let [child] = copies;
         let child_id = child.cell.id;

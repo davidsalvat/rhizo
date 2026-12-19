@@ -561,7 +561,12 @@ fn copies_inherit_cell_handles() {
     g.grant(&t, &ch, h, Object::Endpoint(2 * c), ask(Rights::SEND, 2))
         .unwrap();
     t.add_copies(2, &[5, 6], &none, &mut |_, _, _| {}).unwrap();
-    g.inherit(&t, 2, &[5, 6]).unwrap();
+    let made = g.inherit(&t, 2, &[5, 6]).unwrap();
+    assert_eq!(made.len(), 2, "one grant per copy");
+    for &(from, copy, to) in &made {
+        assert_eq!(from, on3);
+        assert_eq!(g.get(to).unwrap().holder(), copy);
+    }
     for copy in [5, 6] {
         let held: Vec<&Grant> = g
             .iter()
@@ -576,7 +581,7 @@ fn copies_inherit_cell_handles() {
     // Revoked together with the source's.
     g.revoke(&t, h, on3, &mut |_, _| {}).unwrap();
     assert!(g.iter().all(|(_, x)| x.holder() == 2));
-    assert_eq!(g.inherit(&t, 2, &[5]), Ok(()));
+    assert_eq!(g.inherit(&t, 2, &[5]), Ok(Vec::new()));
     assert_eq!(g.inherit(&t, 2, &[99]), Err(Error::NotFound));
     g.check(&t, &ch).unwrap();
 }
@@ -1103,4 +1108,103 @@ fn open_channel_through_the_message_right() {
     assert_eq!(g.open_channel(&t, &ch, 2, wide, third), Err(Error::Denied));
     assert_eq!(g, before);
     g.check(&t, &ch).unwrap();
+}
+
+/// Design D13: a cell resumed under a new identifier keeps what it held,
+/// what it granted and the handles on it.
+#[test]
+fn a_resumed_cell_keeps_its_grants() {
+    let mut t = root();
+    child(&mut t, 2, 1, Egress::None, Egress::None);
+    child(&mut t, 3, 1, Egress::None, Egress::None);
+    child(&mut t, 4, 2, Egress::None, Egress::None);
+    let mut ch = Channels::new();
+    let mut g = Grants::new();
+    let h = Actor::Host;
+    let held = g
+        .grant(&t, &ch, h, Object::Cell(3), ask(Rights::MESSAGE, 2))
+        .unwrap();
+    let on = g
+        .grant(&t, &ch, h, Object::Cell(2), ask(Rights::OBSERVE, 3))
+        .unwrap();
+    let made = g
+        .grant(
+            &t,
+            &ch,
+            Actor::Cell(2),
+            Object::Cell(4),
+            ask(Rights::OBSERVE, 4),
+        )
+        .unwrap();
+    let c = ch.create(&t, Actor::Cell(2), &none).unwrap();
+    let end = g
+        .grant(
+            &t,
+            &ch,
+            Actor::Cell(2),
+            Object::Endpoint(2 * c),
+            ask(Rights::SEND, 2),
+        )
+        .unwrap();
+    t.rekey(2, 7).unwrap();
+    ch.rekey(2, 7);
+    g.rekey(2, 7);
+    let x = |id| g.get(id).unwrap().clone();
+    assert_eq!((x(held).holder(), x(held).object()), (7, Object::Cell(3)));
+    assert_eq!((x(on).holder(), x(on).object()), (3, Object::Cell(7)));
+    assert_eq!((x(made).grantor(), x(made).holder()), (7, 4));
+    assert_eq!(x(end).holder(), 7);
+    g.check(&t, &ch).unwrap();
+    // It still revokes what it granted.
+    g.revoke(&t, Actor::Cell(7), made, &mut |_, _| {}).unwrap();
+}
+
+/// Design D13: a copy of a cell that holds both ends of a channel gets a
+/// new channel, with grants of the same rights, labels and grantor; all or
+/// none, within the copy's bound of channels.
+#[test]
+fn copies_get_grants_on_their_own_channels() {
+    let mut t = root();
+    child(&mut t, 2, 1, Egress::None, Egress::None);
+    let mut ch = Channels::new();
+    let mut g = Grants::new();
+    let c = ch.create(&t, Actor::Cell(1), &none).unwrap();
+    let [a, b] = Channels::endpoints(c);
+    let labelled = Ask {
+        label: Label::new(b"loop").unwrap(),
+        ..ask(Rights::SEND | Rights::CARRY, 2)
+    };
+    let ga = g
+        .grant(&t, &ch, Actor::Cell(1), Object::Endpoint(a), labelled)
+        .unwrap();
+    let gb = g
+        .grant(
+            &t,
+            &ch,
+            Actor::Cell(1),
+            Object::Endpoint(b),
+            ask(Rights::RECEIVE, 2),
+        )
+        .unwrap();
+    t.add_copies(2, &[3], &none, &mut |_, _, _| {}).unwrap();
+    let d = ch.create(&t, Actor::Cell(3), &none).unwrap();
+    let [na, nb] = Channels::endpoints(d);
+    let pairs = g.copy_endpoints(&t, 2, 3, &[(a, na), (b, nb)]).unwrap();
+    assert_eq!(pairs.len(), 2);
+    assert_eq!((pairs[0].0, pairs[1].0), (ga, gb));
+    let copy = g.get(pairs[0].1).unwrap();
+    assert_eq!(copy.object(), Object::Endpoint(na));
+    assert_eq!(copy.rights(), Rights::SEND | Rights::CARRY);
+    assert_eq!((copy.holder(), copy.grantor()), (3, 1));
+    assert_eq!(copy.label().as_bytes(), b"loop");
+    assert_eq!(copy.parent(), None, "on a new channel");
+    g.check(&t, &ch).unwrap();
+    // Past the copy's bound of channels, nothing is granted.
+    let before = g.clone();
+    let many: Vec<(u32, u32)> = (0..CHANNELS_MAX).map(|_| (a, na)).collect();
+    assert_eq!(
+        g.copy_endpoints(&t, 2, 3, &many),
+        Err(Error::TooManyHandles)
+    );
+    assert_eq!(g, before);
 }

@@ -649,6 +649,21 @@ impl Net {
         self.next_port = EPHEMERAL.start() + (mix(boot) % span) as u16;
     }
 
+    /// Identity of this boot ([`set_boot`](Self::set_boot)).
+    pub fn boot(&self) -> u64 {
+        self.boot
+    }
+
+    /// A key for `words` under this boot's secret (SipHash-2-4 of each word
+    /// in turn, chained): what a snapshot records of a cell handle so that
+    /// only the kernel that took it finds the handle again (design D13 of
+    /// `add-cell-hierarchy`, finding S15 of `docs/security.md`).
+    pub fn seal(&self, words: &[u64]) -> u64 {
+        words
+            .iter()
+            .fold(0, |key, &w| siphash24(self.secret, key ^ w))
+    }
+
     /// Sets the secret parked records' keys are derived from (the caller's
     /// randomness, never read here; design D1 of `fix-parked-keys`).
     pub fn set_secret(&mut self, secret: [u64; 2]) {
@@ -1709,7 +1724,8 @@ impl Net {
     }
 
     /// What a snapshot keeps of `h` (design D4 of `add-sockets-and-poll`):
-    /// a listener or a connection is also parked, with one more reference,
+    /// a listener, a connection or a channel endpoint (which comes back as
+    /// reset unless taken back) is also parked, with one more reference,
     /// until [`import`](Self::import) or [`unpark`](Self::unpark) takes it
     /// back (design D1 of `keep-tcp-across-suspend`).
     pub fn export(&mut self, h: Handle) -> Result<Record> {
@@ -1730,11 +1746,14 @@ impl Net {
             opts: s.opts,
             parked: None,
         };
-        if !inbox
-            && matches!(
-                s.state,
-                State::Listening { .. } | State::Connected { .. } | State::Wire { .. }
-            )
+        // A channel endpoint is parked too: its queue keeps taking messages
+        // while its cell is suspended (design D13 of `add-cell-hierarchy`).
+        if matches!(s.state, State::Endpoint { .. })
+            || !inbox
+                && matches!(
+                    s.state,
+                    State::Listening { .. } | State::Connected { .. } | State::Wire { .. }
+                )
         {
             // A key no other parked socket has, unpredictable without the
             // secret.
@@ -1757,6 +1776,16 @@ impl Net {
 
     /// The socket parked under `r` in this boot, taken out of the parked
     /// ones with its reference.
+    /// The endpoint the socket parked under record `r` in this boot holds,
+    /// its grant and rights, if it is one (a subtree's bundle names the
+    /// channels between its members by them, design D13 of
+    /// `add-cell-hierarchy`). The socket stays parked.
+    pub fn parked_endpoint(&self, r: &Record) -> Option<(u32, u32, Rights)> {
+        let park = r.parked.filter(|p| p.boot == self.boot)?;
+        let &(_, h) = self.parked.iter().find(|p| p.0 == park.key)?;
+        self.endpoint_of(h)
+    }
+
     fn take_parked(&mut self, r: &Record) -> Option<Handle> {
         let park = r.parked?;
         let i = self.parked.iter().position(|p| p.0 == park.key)?;

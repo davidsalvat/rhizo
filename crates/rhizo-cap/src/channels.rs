@@ -288,6 +288,45 @@ impl Channels {
         Some((q.messages.len(), q.bytes.len()))
     }
 
+    /// The messages queued on endpoint `end`, oldest first, without the
+    /// handles they carry (a snapshot keeps bytes only, design D13).
+    pub fn messages(&self, end: u32) -> Vec<Vec<u8>> {
+        let Some(c) = self.get(end >> 1) else {
+            return Vec::new();
+        };
+        let q = &c.queues[(end & 1) as usize];
+        let mut at = 0;
+        q.messages
+            .iter()
+            .map(|m| {
+                let bytes = q.bytes.range(at..at + m.len as usize).copied().collect();
+                at += m.len as usize;
+                bytes
+            })
+            .collect()
+    }
+
+    /// How many channels cell `cell` made that still live: each holds
+    /// [`ROOM`] of its memory.
+    pub fn owned(&self, cell: u32) -> u32 {
+        self.slots
+            .iter()
+            .filter(|s| matches!(s, Slot::Used(c) if c.owner == cell))
+            .count() as u32
+    }
+
+    /// Cell `old` came back as `new` (a resume, design D13): the channels
+    /// it made are charged to it under its new identifier.
+    pub fn rekey(&mut self, old: u32, new: u32) {
+        for s in &mut self.slots {
+            if let Slot::Used(c) = s
+                && c.owner == old
+            {
+                c.owner = new;
+            }
+        }
+    }
+
     /// Closes endpoint `end` (its last holder let it go): the messages
     /// queued on it are dropped, each handle they carried told to `gone`;
     /// its peer reads what is queued for it, then end of file, and its

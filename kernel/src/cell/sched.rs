@@ -27,6 +27,10 @@ pub(super) struct Shared {
     pub(super) idle: u32,
     /// The current run is over: CPUs give their cells back and stop.
     pub(super) stopping: bool,
+    /// The last running cell stopped, or a cell ended, while the boot CPU
+    /// was not idle: its next take looks first (its stop condition may
+    /// hold now), as no wake-up told it.
+    pub(super) look: bool,
     /// Cells woken by a socket change while they were not in the waiting
     /// set (running, or about to be filed): their threads waiting on
     /// descriptors look again when they are next taken or given back
@@ -175,7 +179,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
         // The boot CPU looks at ended cells before it waits: with nothing
         // to run its wait may last until the network card wants polling,
         // hours away, and the host would not see the cell end.
-        if cpu == 0 && !s.ended.is_empty() {
+        if cpu == 0 && (!s.ended.is_empty() || core::mem::take(&mut s.look)) {
             return Take::Look;
         }
         let wake = next_wake(s);
@@ -373,7 +377,11 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
         } else if s.sched.runnable() > 1 && others != 0 {
             others & others.wrapping_neg() // the lowest idle CPU
         } else if was_end || (s.running == 0 && s.sched.runnable() == 0) {
-            others & 1 // the boot CPU checks whether the run is over
+            // The boot CPU checks whether the run is over: woken if it
+            // idles, else at its next take (it gave this cell back itself:
+            // it looks next anyway).
+            s.look |= cpu != 0;
+            others & 1
         } else {
             0
         }
@@ -387,9 +395,10 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
 /// if a cell ended or nothing is left.
 #[cold]
 #[inline(never)]
-fn within_classes(s: &Shared, cpu: usize, others: u32, was_end: bool) -> u32 {
+fn within_classes(s: &mut Shared, cpu: usize, others: u32, was_end: bool) -> u32 {
     let wake = s.sched.wanting(others.into(), Some(cpu)) as u32;
     let over = was_end || (s.running == 0 && s.sched.runnable() == 0);
+    s.look |= over && cpu != 0;
     wake | if over { others & 1 } else { 0 }
 }
 

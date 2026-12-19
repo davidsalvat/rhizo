@@ -264,9 +264,9 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
     Ok(())
 }
 
-/// `rhizo snapshot upgrade`: converts a file saved by the kernel of the
-/// previous format version to the current one, checks it as a kernel
-/// would, and writes it (design D20 of `add-cell-hierarchy`).
+/// `rhizo snapshot upgrade`: converts a file saved by a kernel of an older
+/// format version to the current one, a version at a time, checks it as a
+/// kernel would, and writes it (design D20 of `add-cell-hierarchy`).
 fn snapshot_upgrade(input: &std::path::Path, output: &std::path::Path) -> Result<(), String> {
     let bytes =
         std::fs::read(input).map_err(|e| format!("cannot read {}: {e}", input.display()))?;
@@ -277,9 +277,9 @@ fn snapshot_upgrade(input: &std::path::Path, output: &std::path::Path) -> Result
     let from = version(&bytes);
     let upgraded = rhizo_snapshot::upgrade_file(bytes, rhizo_snapshot::crc32c).map_err(|e| {
         format!(
-            "{}: cannot convert it ({e:?}); this rhizo converts format version {} to {}",
+            "{}: cannot convert it ({e:?}); this rhizo converts format versions {} to {}",
             input.display(),
-            rhizo_snapshot::PREVIOUS,
+            rhizo_snapshot::OLDEST,
             rhizo_snapshot::VERSION
         )
     })?;
@@ -651,9 +651,9 @@ fn cmd_stats(dir: &Dir) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     /// `rhizo snapshot upgrade` converts a file a version-10 kernel saved
-    /// (recorded in `rhizo-snapshot`'s test data) into one the current
-    /// kernel loads, leaves a current file as it is, and refuses a damaged
-    /// one (design D20 of `add-cell-hierarchy`).
+    /// (recorded in `rhizo-snapshot`'s test data), two versions older,
+    /// into one the current kernel loads, leaves a current file as it is,
+    /// and refuses a damaged one (design D20 of `add-cell-hierarchy`).
     #[test]
     fn snapshot_upgrade_converts_a_version_10_file() {
         let dir = std::env::temp_dir().join(format!("rhizo-upgrade-{}", std::process::id()));

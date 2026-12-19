@@ -79,6 +79,7 @@ fn round_trip<F: EntryFormat>() {
         &WxRanges::default(),
         &Fs::new(),
         &[],
+        &Handles::default(),
         1000,
         &mut mem,
         &mut frames,
@@ -93,6 +94,7 @@ fn round_trip<F: EntryFormat>() {
             &WxRanges::default(),
             &Fs::new(),
             &[],
+            &Handles::default(),
             1000,
             &mut mem,
             &mut frames,
@@ -163,6 +165,7 @@ fn round_trip<F: EntryFormat>() {
         &WxRanges::default(),
         &Fs::new(),
         &[],
+        &Handles::default(),
         1000,
         &mut mem,
         &mut frames,
@@ -203,6 +206,7 @@ fn wx_pages_and_ranges_travel<F: EntryFormat>() {
         &wx,
         &Fs::new(),
         &[],
+        &Handles::default(),
         0,
         &mut mem,
         &mut frames,
@@ -311,6 +315,7 @@ fn files_travel_with_the_snapshot() {
         &WxRanges::default(),
         &fs,
         &[],
+        &Handles::default(),
         0,
         &mut mem,
         &mut frames,
@@ -322,9 +327,10 @@ fn files_travel_with_the_snapshot() {
     assert_eq!(back.stat(None, b"data.txt").unwrap().size, 5);
     // A files section that does not decode is refused (its last byte is
     // just before the sockets section: a length and an empty list, then
-    // the tree section with the defaults, then the checksum).
+    // the empty handles section, the tree section with the defaults, then
+    // the checksum).
     let mut bytes = snap.export(&mem, crc32c);
-    let last = bytes.len() - 13 - (8 + tree::FIXED) - CHECKSUM;
+    let last = bytes.len() - 13 - handles::EMPTY - (8 + tree::FIXED) - CHECKSUM;
     bytes[last] ^= 0xff;
     assert_eq!(
         Snapshot::from_bytes(sealed(bytes), Machine::Aarch64, crc32c),
@@ -357,6 +363,7 @@ fn socket_records_travel_one_per_descriptor() {
         &WxRanges::default(),
         &fs,
         std::slice::from_ref(&listener),
+        &Handles::default(),
         0,
         &mut mem,
         &mut frames,
@@ -374,6 +381,7 @@ fn socket_records_travel_one_per_descriptor() {
         &WxRanges::default(),
         &Fs::new(),
         &[],
+        &Handles::default(),
         0,
         &mut mem,
         &mut frames,
@@ -390,6 +398,7 @@ fn socket_records_travel_one_per_descriptor() {
             &WxRanges::default(),
             fs,
             records,
+            &Handles::default(),
             0,
             &mut mem,
             &mut frames,
@@ -444,6 +453,7 @@ fn parked_connections_travel_as_their_key() {
         &WxRanges::default(),
         &fs,
         std::slice::from_ref(&parked),
+        &Handles::default(),
         0,
         &mut mem,
         &mut frames,
@@ -478,6 +488,7 @@ fn sample() -> Vec<u8> {
         &WxRanges::default(),
         &Fs::new(),
         &[],
+        &Handles::default(),
         0,
         &mut mem,
         &mut frames,
@@ -553,6 +564,7 @@ fn x86_64_state_that_would_fault_in_the_kernel_is_refused() {
         &WxRanges::default(),
         &Fs::new(),
         &[],
+        &Handles::default(),
         0,
         &mut mem,
         &mut frames,
@@ -613,6 +625,7 @@ fn a_large_page_comes_back_in_small_pages_without_a_large_frame() {
         &WxRanges::default(),
         &Fs::new(),
         &[],
+        &Handles::default(),
         0,
         &mut mem,
         &mut frames,
@@ -657,6 +670,7 @@ fn rejects_malformed_threads() {
         &WxRanges::default(),
         &Fs::new(),
         &[],
+        &Handles::default(),
         0,
         &mut mem,
         &mut frames,
@@ -785,6 +799,7 @@ mod hostile {
             &wx,
             &fs,
             &records,
+            &Handles::default(),
             0,
             &mut mem,
             &mut frames,
@@ -950,7 +965,7 @@ mod hostile {
             version in prop_oneof![Just(VERSION), Just(PREVIOUS)],
         ) {
             // A valid header and checksum, so the rest is what gets tested
-            // (a version-10 one through the upgrade).
+            // (a version-11 one through the upgrade).
             if bytes.len() >= HEADER {
                 bytes[..8].copy_from_slice(MAGIC);
                 bytes[8..12].copy_from_slice(&version.to_le_bytes());
@@ -1006,6 +1021,7 @@ fn shared<F: EntryFormat>() {
         &WxRanges::default(),
         &Fs::new(),
         &[],
+        &Handles::default(),
         0,
         &mut mem,
         &mut frames,
@@ -1101,6 +1117,7 @@ fn frames_stay_in_the_domain<F: EntryFormat>() {
         &WxRanges::default(),
         &Fs::new(),
         &[],
+        &Handles::default(),
         0,
         &mut mem,
         &mut frames,
@@ -1207,6 +1224,7 @@ fn waits_on_descriptors_keep_their_time_left() {
         &WxRanges::default(),
         &Fs::new(),
         &[],
+        &Handles::default(),
         1000,
         &mut mem,
         &mut frames,
@@ -1314,6 +1332,7 @@ fn copy_state_travels_with_the_snapshot() {
         &wx,
         &Fs::new(),
         &[],
+        &Handles::default(),
         0,
         &mut mem,
         &mut frames,
@@ -1385,6 +1404,7 @@ fn tree_state_round_trip() {
         &wx,
         &Fs::new(),
         &[],
+        &Handles::default(),
         0,
         &mut mem,
         &mut frames,
@@ -1439,6 +1459,7 @@ fn the_largest_tree_section_is_written_in_place() {
         &wx,
         &Fs::new(),
         &[],
+        &Handles::default(),
         0,
         &mut mem,
         &mut frames,
@@ -1479,6 +1500,7 @@ fn forged_tree_state_is_capped() {
         &WxRanges::default(),
         &Fs::new(),
         &[],
+        &Handles::default(),
         0,
         &mut mem,
         &mut frames,
@@ -1543,14 +1565,17 @@ fn forged_tree_state_is_capped() {
 }
 
 /// Spec `snapshots`, "A version-10 file" (design D20): a file a version-10
-/// kernel saved, recorded in `tests/data`, is read, and upgraded one step
-/// to the same bytes every time; its cell keeps its pages, files and
+/// kernel saved, recorded in `tests/data`, is upgraded a version at a
+/// time to the same bytes every time, which load; read directly it is
+/// refused, being older than the previous version (version 12 made the
+/// kernel read 11 and 12 only, D20). Its cell keeps its pages, files and
 /// quotas, and gets egress `none`, no CPU set, an unknown number and
-/// generation, and the sticky bit. Other versions are refused by name.
+/// generation, the sticky bit and no handle. Other versions are refused by
+/// name.
 #[test]
 fn version_10_file_upgrades() {
     let v10 = include_bytes!("../tests/data/version-10.rhz").to_vec();
-    assert_eq!(u32::from_le_bytes(v10[8..12].try_into().unwrap()), PREVIOUS);
+    assert_eq!(u32::from_le_bytes(v10[8..12].try_into().unwrap()), OLDEST);
     let upgraded = upgrade(v10.clone(), crc32c).unwrap();
     assert_eq!(
         upgraded,
@@ -1566,9 +1591,14 @@ fn version_10_file_upgrades() {
         u32::from_le_bytes(upgraded[8..12].try_into().unwrap()),
         VERSION
     );
-    let direct = Snapshot::from_bytes(v10.clone(), Machine::Aarch64, crc32c).unwrap();
+    assert_eq!(
+        Snapshot::from_bytes(v10.clone(), Machine::Aarch64, crc32c),
+        Err(FormatError::Version(OLDEST)),
+        "older than the previous version: through `rhizo snapshot upgrade`"
+    );
+    assert_eq!(upgrade_file(v10.clone(), crc32c), Ok(upgraded.clone()));
     let via = Snapshot::from_bytes(upgraded, Machine::Aarch64, crc32c).unwrap();
-    assert_eq!(direct, via, "reading version 10 is its upgrade");
+    assert!(!via.has_handles() && via.handles().is_empty(), "no handle");
     let t = via.tree();
     assert_eq!(t.spec.egress, rhizo_cap::Egress::None);
     assert_eq!(t.spec.ceiling, Some(rhizo_cap::Egress::None));
@@ -1585,7 +1615,7 @@ fn version_10_file_upgrades() {
     let mut bad = v10.clone();
     bad[100] ^= 1;
     assert_eq!(upgrade(bad, crc32c), Err(FormatError::Checksum));
-    for version in [PREVIOUS - 1, VERSION + 1] {
+    for version in [OLDEST - 1, VERSION + 1] {
         let mut b = v10.clone();
         b[8..12].copy_from_slice(&version.to_le_bytes());
         assert_eq!(

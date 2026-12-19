@@ -916,7 +916,8 @@ the stricter reading wherever the design left one open.
   suspended cell's handles go: those it held are dropped and those on it
   revoked, as when it ends, since the snapshot records none and the cell
   comes back under a new identifier. A copy inherits none (D13's
-  inheritance comes with 2.6).
+  inheritance comes with 2.6). Task 2.6 lifted both (D13, "As built
+  (task 2.6)").
 - **Room (open point O9).** A channel a cell makes (through the message,
   observe or input right) is counted against its memory, `ROOM` bytes,
   before it is made, so a cell whose limit cannot hold it is refused with
@@ -1201,6 +1202,103 @@ now enters with a new cell's limits (`cell::to_place`, through
 `Snapshot::set_quota` and the tree section), and its placement alone
 gives its limits. Loaded as a root, it keeps the limits its bytes ask
 for within `cap_quota`, a reserved root admitted like any other.
+
+**As built (task 2.6).**
+
+- **Format version 12.** The handles section sits between the sockets
+  and the tree sections, so the tree section stays last and
+  `set_tree` still rewrites it in place: a count, then per handle its
+  kind (cell or channel endpoint), rights, label, socket record (an
+  endpoint), link (an endpoint of a channel a bundle keeps whole), boot
+  identity and key (a cell handle); then the messages queued on linked
+  endpoints, bytes only. A cell that holds none costs the empty
+  section, 16 bytes (`cell.suspended_bytes`). Decoding checks every field
+  against the bounds of D19 and the socket records (an endpoint names a
+  sequenced-packet record of its own) and refuses anything else by name
+  (`BadHandles`); a record names no kernel object.
+- **Upgrades (D20).** One function per step: version 10 to 11 adds the
+  safest tree section (as built in task 1.12), 11 to 12 an empty handles
+  section before it. `upgrade` chains the steps; the kernel reads 11 and
+  12 only, and a version-10 file now goes through `rhizo snapshot
+  upgrade` (two steps). The recorded file of version 11 is
+  `crates/rhizo-snapshot/tests/data/version-11.rhz`.
+- **Keys.** A cell handle's key is SipHash-2-4 under the sockets' secret
+  (the one parked connections use, finding S15) of its grant number,
+  holder and rights, chained, with the boot identity beside it: only the
+  boot that took the snapshot makes it again.
+- **Suspension keeps the handles.** A suspended cell keeps its grants
+  under its identifier, which its node in the tree keeps too; its
+  endpoint sockets are parked with the other sockets (`Net::export`), so
+  messages sent to it queue up to their bound; its inbox stays and takes
+  channels. Its observers and input senders end, as before. Resumed, the
+  grants it holds, made and is named by, the channels it made and its
+  inbox follow its new identifier (`Grants::rekey`, `Channels::rekey`,
+  `Net::rekey_cell`), the room of its live channels is charged to its
+  memory again, its endpoints come back from their parks (reset or end of
+  file if revoked meanwhile, since revocation reaches parked sockets), and
+  each cell handle whose key and rights match comes back as its
+  `/run/rhizo/cell/<label>` entry (entries holding grants are never
+  encoded). A cell grant no record names is dropped. A dropped snapshot
+  ends the cell, which revokes all of it.
+- **Stricter reading: bytes are always loaded.** D13 names two cases,
+  the resume in the boot that took the snapshot and the load from bytes
+  "of another boot or another machine", and leaves bytes saved and
+  loaded again within one boot between them. Such bytes are treated as
+  loaded: no handle, endpoints (the parked sequenced-packet records)
+  reset even though their parks would match, whatever the keys. Only a
+  snapshot the kernel keeps (a suspended cell) takes handles back. Keys
+  still guard that path, and they are what a later version may honour.
+- **Binding at load.** `Host::bind` grants a cell loaded from bytes a
+  handle on a cell of this kernel under a label its snapshot records,
+  with the rights recorded, as the host grants any handle (the D8 check
+  included). Only cell handles bind (stricter: an endpoint of a channel
+  outside the snapshot names nothing a label could reach). The protocol's
+  `load --bind` comes with task 2.7.
+- **Copies.** `Grants::inherit` now returns the grants it made, and the
+  kernel points each copy's entries at its own (the source's entries for
+  control on its descendants are taken away). A copy that the exposure
+  check or the bounds refuse its inheritance holds no cell handle rather
+  than failing the fork (stricter). A channel both of whose ends the
+  source holds, none in flight, becomes a channel the copy made, its room
+  charged to the copy, with the bytes of the queued messages (stricter:
+  handles carried in a queued message are not copied, so a copy never
+  holds a handle in flight), and grants of the same rights, labels and
+  grantor (`Grants::copy_endpoints`). A channel the copy's budget cannot
+  hold stays reset in it. Copies of templates inherit the same way, and a
+  template's snapshot resumed in the kernel is a copy too.
+- **Bundles.** `rhizo-snapshot`'s `bundle` holds the exported snapshots of
+  a subtree, parents first, each with its parent's index, under its own
+  magic (`RHZBNDL1`), version and checksum; links name the channels
+  between members (`channel << 1 | side`) and the messages of each end are
+  in one member. `Host::bundle` makes one of a suspended subtree (links
+  found through the parked endpoints), `Host::load_bundle` loads it whole
+  or not at all: each member as a snapshot from bytes (quotas at most a
+  new cell's, no other handle), the root a new domain, every other member
+  placed under its parent with its recorded limits and its policies
+  intersected with the parent's; then the channels between members are
+  made again with their messages, each endpoint granted by the host to the
+  member that held it with the rights and label recorded. The protocol's
+  `suspend --tree` and `save --tree` come with task 2.7.
+- **Cost.** A suspend, fork or resume of a cell when no cell ever had a
+  handle pays a test of one atomic flag (the work with handles is out of
+  line); a snapshot 16 bytes. Measured (instruction counts, x86_64 and
+  AArch64): fork and template spawn +16 to +17 instructions (about
+  +0.5%), resume +22 to +42 (+0.4% to +1.1%), suspend and TCP resume
+  under +0.1%.
+- **A lost look on several CPUs (found by task 2.6, also on main).** The
+  4-CPU in-kernel tests of the handles hung under the CI runner's timing.
+  The boot CPU checks a run's stop condition, then takes work; a CPU that
+  gave back the last running cell (or an ended one) woke the boot CPU only
+  if it already idled. When the cell stopped between the boot CPU's check
+  and its take, nobody told it: it waited for the next deadline (an idle
+  cell's hour) or the network card's next poll. A CPU giving back such a
+  cell now also marks it in the shared state (`Shared::look`), and the
+  boot CPU's next take looks before it waits (requirement "A run sees
+  cells stop on any CPU", test `a_run_sees_a_cell_stop_on_another_cpu`).
+  Two test races the same timing showed were fixed in the setup, their
+  assertions unchanged: `observe_and_input` starts its input writer once
+  the watcher observes (its stream starts at open), and the `handles`
+  cell's `input` writes its line as one message (the echo cell reads one).
 
 ## D14. Control protocol and `rhizo`
 
@@ -1843,7 +1941,10 @@ Alternatives:
 - **Copies keep their domain** (D13), so forks and template copies share
   copy-on-write as before. `rhizo-cap` numbers each domain apart from its
   roots (a table of open domains, closed with their last cell), since a
-  domain may now hold several roots.
+  domain may now hold several roots. The owner confirmed this during task
+  2.6: copies of a root, by fork or from a template, keep the source's
+  domain as built; the stricter reading, each copy starting a domain of
+  its own, was considered and rejected by the owner.
 - **Placed in another domain** (`Host::place`, `adopt`, `reparent`), a
   cell first takes private copies: `rhizo-mm`'s `copy_lower_half` gives it
   tables of its own and shares only the frames of public objects that the

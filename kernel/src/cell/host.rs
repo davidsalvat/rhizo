@@ -115,6 +115,7 @@ impl Host {
                 taken: [0; MAX_CPUS],
                 tags: TagPool::new(MAX_TAG.load(Ordering::Relaxed)),
                 ended: Vec::new(),
+                look: false,
                 running: 0,
                 idle: 0,
                 stopping: false,
@@ -579,6 +580,7 @@ impl Host {
             let state = self.state();
             state.stopping = false;
             state.idle = 0;
+            state.look = false;
             state.timer = IdleTimer::new();
             debug_assert!(state.gangs.is_empty(), "every CPU left every cell");
             debug_assert!(state.claimed.is_none(), "the host took what it claimed");
