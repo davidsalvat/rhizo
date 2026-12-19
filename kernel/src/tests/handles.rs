@@ -2,8 +2,9 @@
 //! the observe stream, input, channels opened through the message right
 //! and accepted on an inbox, control as authority over a cell, and the
 //! exposure check on promotion; and across suspend, fork, load and
-//! bundles (specs `snapshots` and `fork`, task 2.6). The cells are
-//! `cells/src/bin/handles.rs`.
+//! bundles (specs `snapshots` and `fork`, task 2.6); and a TCP server
+//! behind a channel (spec `networking`, task 2.8a). The cells are
+//! `cells/src/bin/handles.rs` and `cells/src/bin/relay.rs`.
 
 use super::*;
 use crate::cell::no_files;
@@ -18,6 +19,7 @@ use rhizo_control::{Item, Message, State};
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cell_handles),
     ktest_case!(handles_across_suspend_and_fork),
+    ktest_case!(tcp_tool_server_behind_a_channel),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -581,4 +583,60 @@ fn a_bundle_keeps_its_channels() {
         "a child that does not fit"
     );
     assert!(host.tree().is_empty(), "loaded whole or not at all");
+}
+
+/// A `relay` cell with `args`.
+fn relay(host: &mut Host, args: &[&[u8]]) -> u32 {
+    let mut argv = alloc::vec![&b"relay"[..]];
+    argv.extend_from_slice(args);
+    host.spawn_with_files(
+        crate::cell::test_image("relay"),
+        &argv,
+        no_files(),
+        true,
+        false,
+    )
+    .expect("spawn relay")
+}
+
+/// Spec `networking`, "Tool server behind a channel" and "No message
+/// right": an unmodified TCP server and its client, each in a cell of its
+/// own and each on port 7700 of its own loopback network, talk through
+/// relays and one channel per connection, a 100,000-byte request
+/// included; a client whose relay holds no message right on the server
+/// has its connection closed with nothing received, and the server sees
+/// none.
+fn tcp_tool_server_behind_a_channel() {
+    let mut host = Host::new();
+    let tool = relay(&mut host, &[b"connect", b"7700", b"tool", b"7700"]);
+    let client = relay(
+        &mut host,
+        &[b"listen", b"7700", b"tool", b"client", b"7700"],
+    );
+    let stranger = relay(
+        &mut host,
+        &[b"listen", b"7700", b"tool", b"client", b"7700"],
+    );
+    host.grant(Actor::Host, client, tool, Rights::MESSAGE, b"tool")
+        .expect("message right");
+    host.grant(Actor::Host, stranger, tool, Rights::OBSERVE, b"tool")
+        .expect("a handle without the message right");
+    host.run(|h| h.finished(client).is_some() && h.finished(stranger).is_some());
+    assert_eq!(
+        output(&host, client),
+        "reply re:ping\nbig ok\nreply re:again\n",
+        "the client"
+    );
+    assert_eq!(
+        output(&host, stranger),
+        "relay refused -13\nreply eof\n",
+        "no channel, no connection"
+    );
+    for id in [client, stranger] {
+        assert_eq!(ended(&host, id).0, Ending::Exit(0), "cell {id}");
+    }
+    // Each connection ends at the server once the client closed it.
+    until_printed(&mut host, tool, "conn 1 lines 2\nconn 2 lines 1\n");
+    assert!(host.kill(tool));
+    assert!(host.tree().is_empty());
 }
