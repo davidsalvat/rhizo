@@ -721,6 +721,8 @@ fn measure_cells(
         let (mut pipe_rtt, mut loopback_rtt, mut tcp_resume) = (Vec::new(), Vec::new(), Vec::new());
         let (mut wire_rtt, mut wire_skipped) = (Vec::new(), None);
         let mut wire_rtt_rules = Vec::new();
+        let (mut channel_rtt, mut handle_pass) = (Vec::new(), Vec::new());
+        let (mut revoke, mut grant) = (Vec::new(), Vec::new());
         let (mut py_cold, mut py_warm) = (Vec::new(), Vec::new());
         let (mut cpy_cold, mut cpy_warm) = (Vec::new(), Vec::new());
         let (mut agent_turn, mut agent_model) = (Vec::new(), Vec::new());
@@ -801,6 +803,18 @@ fn measure_cells(
                         pipe_rtt.push(p as f64);
                         loopback_rtt.push(l as f64 / 1000.0);
                         tcp_resume.push(r as f64 / 1000.0);
+                    }
+                    let chan = |key| crate::profile::field(&out.output, "rhizo-chan", key);
+                    if let (Some(r), Some(p), Some(v), Some(g)) = (
+                        chan("channel_rtt_ns"),
+                        chan("handle_pass_ns"),
+                        chan("revoke_ns"),
+                        chan("grant_ns"),
+                    ) {
+                        channel_rtt.push(r as f64 / 1000.0);
+                        handle_pass.push(p as f64 / 1000.0);
+                        revoke.push(v as f64 / 1000.0);
+                        grant.push(g as f64 / 1000.0);
                     }
                     match parse_wire_line(&out.output) {
                         Some(Ok((rtt, rules))) => {
@@ -945,6 +959,10 @@ fn measure_cells(
             ("cell.pipe_rtt_ns", "ns", &mut pipe_rtt),
             ("cell.loopback_rtt_us", "us", &mut loopback_rtt),
             ("cell.tcp_resume_us", "us", &mut tcp_resume),
+            ("cell.channel_rtt_us", "us", &mut channel_rtt),
+            ("cell.handle_pass_us", "us", &mut handle_pass),
+            ("cell.revoke_us", "us", &mut revoke),
+            ("cell.grant_us", "us", &mut grant),
             ("net.tcp_rtt_us", "us", &mut wire_rtt),
             ("net.tcp_rtt_rules_us", "us", &mut wire_rtt_rules),
             ("workload.python_cold_us", "us", &mut py_cold),

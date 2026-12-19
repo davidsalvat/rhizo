@@ -203,10 +203,15 @@ impl Channels {
         }
         grow(&mut q.bytes, bytes.len(), QUEUE_BYTES_MAX as usize)?;
         grow(&mut q.messages, 1, QUEUE_MESSAGES_MAX as usize)?;
-        grow(&mut q.handles, handles.len(), QUEUE_HANDLES_MAX)?;
+        // Most messages carry no handle: they skip that queue.
+        if !handles.is_empty() {
+            grow(&mut q.handles, handles.len(), QUEUE_HANDLES_MAX)?;
+        }
         // Nothing fails from here.
         q.bytes.extend(bytes);
-        q.handles.extend(handles);
+        if !handles.is_empty() {
+            q.handles.extend(handles);
+        }
         q.messages.push_back(Meta {
             len: bytes.len() as u32,
             handles: handles.len() as u32,
@@ -258,8 +263,10 @@ impl Channels {
             take(&b[..n - k]);
         }
         q.bytes.drain(..len);
-        for (out, v) in handles.iter_mut().zip(q.handles.drain(..h)) {
-            *out = v;
+        if h > 0 {
+            for (out, v) in handles.iter_mut().zip(q.handles.drain(..h)) {
+                *out = v;
+            }
         }
         Ok(Recv::Message { len, handles: h })
     }

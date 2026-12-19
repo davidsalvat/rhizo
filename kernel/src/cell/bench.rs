@@ -231,6 +231,14 @@ fn benchmarks(console: &mut impl Console) {
         s[5],
         s[6]
     );
+    // Channels and handles (task 2.9 of `add-cell-hierarchy`), still
+    // before the language runtimes for the AArch64 instruction counts.
+    let [rtt, pass, revoke, grant] = channels();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-chan channel_rtt_ns={rtt} handle_pass_ns={pass} revoke_ns={revoke} \
+         grant_ns={grant}"
+    );
     // Before the figures below on purpose: the interpreter churns through
     // memory, and the figures after it must not depend on that (design D2
     // of `reuse-freed-frames`).

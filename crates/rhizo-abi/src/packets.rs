@@ -109,7 +109,7 @@ pub(crate) fn recv<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     h: Handle,
-    into: &mut Scatter,
+    into: &mut Scatter<'_>,
     flags: u64,
 ) -> (i64, bool) {
     if flags & MSG_PEEK != 0 {
@@ -138,7 +138,7 @@ pub(crate) fn recv<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
 
 /// What a receive of a `len`-byte message into `into` returns: the bytes
 /// copied (the full length with `MSG_TRUNC`), and whether it was cut.
-fn message_result(into: &Scatter, len: usize, flags: u64) -> (i64, bool) {
+fn message_result(into: &Scatter<'_>, len: usize, flags: u64) -> (i64, bool) {
     let copied = (len as u64).min(into.total());
     if into.faulted && copied > 0 {
         return (-EFAULT, false);
@@ -350,7 +350,7 @@ pub(crate) fn recvmsg_rights<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S:
     fd: u64,
     msg: u64,
     (at, control): (u64, u64),
-    into: &mut Scatter,
+    into: &mut Scatter<'_>,
     flags: u64,
 ) -> Option<i64> {
     let h = cx.fs.socket(fd as u32).ok()?;
