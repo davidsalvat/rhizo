@@ -1208,3 +1208,93 @@ fn copies_get_grants_on_their_own_channels() {
     );
     assert_eq!(g, before);
 }
+
+/// A step of the index tests: an operation of [`apply`], a received
+/// handle moved to another holder of its endpoint, or a cell coming back
+/// under a new identifier (a resume).
+#[derive(Debug, Clone)]
+enum Step {
+    Op(Op),
+    Rehome(usize, usize),
+    Rekey(usize),
+}
+
+fn arb_step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        6 => arb_op().prop_map(Step::Op),
+        1 => (0usize..64, 0usize..64).prop_map(|(g, r)| Step::Rehome(g, r)),
+        1 => (0usize..64).prop_map(Step::Rekey),
+    ]
+}
+
+/// Runs `step` on `w`.
+fn step(w: &mut World, step: &Step) -> Result<(), Error> {
+    let ids: Vec<u32> = w.grants.iter().map(|(id, _)| id).collect();
+    let pick = |v: &[u32], i: usize| v.get(i % v.len().max(1)).copied();
+    match *step {
+        Step::Op(ref op) => apply(w, op).map(|_| ()),
+        Step::Rehome(g, r) => {
+            // To a holder of an endpoint with the receive right.
+            let receivers: Vec<u32> = w
+                .grants
+                .iter()
+                .filter(|(_, x)| {
+                    matches!(x.object(), Object::Endpoint(_))
+                        && x.rights().contains(Rights::RECEIVE)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let r = pick(&receivers, r).ok_or(Error::NotFound)?;
+            let (holder, on) = {
+                let x = w.grants.get(r).unwrap();
+                (x.holder(), x.object())
+            };
+            let id = pick(&ids, g).ok_or(Error::NotFound)?;
+            w.grants.rehome(&w.tree, id, holder, on)
+        }
+        Step::Rekey(c) => {
+            let cells: Vec<u32> = w.tree.iter().map(|n| n.id()).collect();
+            let old = cells[c % cells.len()];
+            // Root 1 stays, as `Op::End` leaves it: the world keeps a cell.
+            if old == 1 {
+                return Err(Error::Denied);
+            }
+            w.next += 1;
+            let new = w.next;
+            w.tree.rekey(old, new).ok_or(Error::NotFound)?;
+            w.grants.rekey(old, new);
+            w.channels.rekey(old, new);
+            Ok(())
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
+
+    /// Change `index-grants-per-cell`: after any sequence of operations,
+    /// moves and rekeys, the grants each cell holds as the table finds
+    /// them by its index are those a scan of the whole table finds, and
+    /// so are its indices by object and grantor (`check`) and the
+    /// channels each cell made.
+    #[test]
+    fn indices_match_a_full_scan(steps in prop::collection::vec(arb_step(), 1..80)) {
+        let mut w = world_state();
+        for s in &steps {
+            let _ = step(&mut w, s);
+            prop_assert_eq!(w.grants.check(&w.tree, &w.channels), Ok(()), "after {:?}", s);
+            for n in w.tree.iter() {
+                let indexed: Vec<u32> = w.grants.held_by(n.id()).map(|(i, _)| i).collect();
+                let scanned: Vec<u32> = w
+                    .grants
+                    .iter()
+                    .filter(|(_, x)| x.holder() == n.id())
+                    .map(|(i, _)| i)
+                    .collect();
+                prop_assert_eq!(indexed, scanned, "cell {} after {:?}", n.id(), s);
+                let made = (0..w.made).filter(|&c| w.channels.owner(c) == Some(n.id()));
+                prop_assert_eq!(w.channels.owned(n.id()), made.count() as u32);
+            }
+        }
+    }
+}

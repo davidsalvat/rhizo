@@ -578,3 +578,80 @@ pub(super) fn syscall_ticks() -> u64 {
         .collect();
     robust(&mut samples) / CALLS
 }
+
+/// Host operations on a cell among 4,000 grants it has nothing to do with,
+/// as many as the server load holds at 10,000 cells (change
+/// `index-grants-per-cell`): 16 `idle` cells each holding 200 handles on
+/// the next, and 400 channels between them, each end held by one. An `idle`
+/// cell holding a handle on the first and a channel to it is then forked,
+/// its fork killed, and it is suspended and resumed lazily, 21 times: the
+/// median of each, which costs what that cell holds, not the table.
+pub(super) fn crowd() -> [u64; 4] {
+    use rhizo_cap::{Actor, Rights};
+    const ROUNDS: usize = 21;
+    let ns = |t0: u64, t1: u64| bench_ns(t1 - t0).unwrap_or(0);
+    let label = |p: u8, i: u32| {
+        [
+            p,
+            b'0' + (i / 100) as u8,
+            b'0' + (i / 10 % 10) as u8,
+            b'0' + (i % 10) as u8,
+        ]
+    };
+    let talk = Rights::SEND | Rights::RECEIVE;
+    let mut host = Host::new();
+    let idle = |host: &mut Host| {
+        let id = host
+            .spawn(test_image("idle"), &[b"idle"], false, false)
+            .expect("spawn idle");
+        while !host.waits(id) {
+            host.step();
+        }
+        id
+    };
+    let crowd: Vec<u32> = (0..16).map(|_| idle(&mut host)).collect();
+    for (k, &c) in crowd.iter().enumerate() {
+        let next = crowd[(k + 1) % crowd.len()];
+        for i in 0..200 {
+            host.grant(Actor::Host, c, next, Rights::MESSAGE, &label(b'h', i))
+                .expect("a handle");
+        }
+        if k % 2 == 1 {
+            for i in 0..50 {
+                host.grant_channel(crowd[k - 1], c, talk, &label(b'c', i))
+                    .expect("a channel");
+            }
+        }
+    }
+    let mut id = idle(&mut host);
+    host.grant(Actor::Host, id, crowd[0], Rights::MESSAGE, b"peer")
+        .expect("its handle");
+    host.grant_channel(id, crowd[0], talk, b"talk")
+        .expect("its channel");
+    let mut samples: [Vec<u64>; 4] = Default::default();
+    for _ in 0..ROUNDS {
+        let t0 = bench_clock();
+        let copies = host.fork(id, 1).expect("fork");
+        let t1 = bench_clock();
+        assert!(host.kill(copies[0]));
+        let t2 = bench_clock();
+        let snapshot = host.suspend(id).expect("live");
+        let t3 = bench_clock();
+        id = host
+            .resume(snapshot, Resume::Lazy, false, false)
+            .expect("resume");
+        let t4 = bench_clock();
+        for (s, (a, b)) in samples
+            .iter_mut()
+            .zip([(t0, t1), (t1, t2), (t2, t3), (t3, t4)])
+        {
+            s.push(ns(a, b));
+        }
+    }
+    drop(host);
+    no_handles_left();
+    samples.map(|mut s| {
+        s.sort_unstable();
+        s[s.len() / 2]
+    })
+}

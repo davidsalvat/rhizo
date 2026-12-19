@@ -731,6 +731,8 @@ fn measure_cells(
         let mut syscall = Vec::new();
         let mut switch_fp = Vec::new();
         let (mut switch_domains, mut share_pct) = (Vec::new(), Vec::new());
+        // Host operations on a cell among 4,000 grants (`rhizo-crowd`).
+        let mut crowded: [Vec<f64>; 4] = Default::default();
         let (mut syscall_kpti, mut switch_kpti, mut run_kpti) =
             (Vec::new(), Vec::new(), Vec::new());
         // The PMU's passes, where the guest has one (spec `profiling`).
@@ -831,6 +833,11 @@ fn measure_cells(
                     if let Some(ns) = field("rhizo-shares", "switch_ns") {
                         switch_domains.push(ns as f64);
                     }
+                    for (v, key) in crowded.iter_mut().zip(CROWD_KEYS) {
+                        if let Some(ns) = field("rhizo-crowd", key) {
+                            v.push(ns as f64 / 1000.0);
+                        }
+                    }
                     if let Some(pct) = field("rhizo-share", "domain_share_pct") {
                         share_pct.push(pct as f64);
                     }
@@ -919,6 +926,7 @@ fn measure_cells(
                 }
             }
         }
+        let [crowd_fork, crowd_kill, crowd_suspend, crowd_resume] = &mut crowded;
         for (name, unit, values) in [
             ("cell.spawn_us", "us", &mut spawn),
             ("cell.run_us", "us", &mut run),
@@ -926,6 +934,10 @@ fn measure_cells(
             ("cell.switch_untagged_ns", "ns", &mut untagged),
             ("cell.switch_fp_ns", "ns", &mut switch_fp),
             ("cell.switch_domains_ns", "ns", &mut switch_domains),
+            ("cell.crowded_fork_us", "us", crowd_fork),
+            ("cell.crowded_kill_us", "us", crowd_kill),
+            ("cell.crowded_suspend_us", "us", crowd_suspend),
+            ("cell.crowded_resume_us", "us", crowd_resume),
             ("sched.domain_share_pct", "%", &mut share_pct),
             ("cell.suspend_us", "us", &mut suspend),
             ("cell.resume_us", "us", &mut resume),
@@ -1729,6 +1741,10 @@ fn is_gated(baseline: &Value, env: &str, metric: &str) -> bool {
             .any(|n| n == metric || (n.ends_with('.') && metric.starts_with(n)))
     })
 }
+
+/// The fields of the `rhizo-crowd` line: fork, kill, suspend and resume of
+/// a cell among 4,000 grants (change `index-grants-per-cell`).
+const CROWD_KEYS: [&str; 4] = ["fork_ns", "kill_ns", "suspend_ns", "resume_ns"];
 
 /// Memory of the cell benchmark VM, in MiB.
 pub(crate) const CELL_BENCH_MEMORY_MIB: u32 = 256;

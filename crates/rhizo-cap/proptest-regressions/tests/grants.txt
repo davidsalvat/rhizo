@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 01f2ada3ec9322e9f47bcc8cf02190399c97dccc381fbbbbf1e7460374f4b116 # shrinks to ops = [Channel(None)]
+cc 7e0de03b394882906a1c7e72726193df54dcde671ca7fae7bfc318a8acfddbb8 # shrinks to steps = [Rekey(20), Rekey(10), Op(End(45)), Rekey(12), Rekey(0), Op(Channel(None)), Rekey(0), Op(Channel(None)), Op(End(4)), Op(Channel(None)), Op(Channel(Some(0)))]

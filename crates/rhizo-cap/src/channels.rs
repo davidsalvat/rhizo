@@ -18,7 +18,7 @@
 
 use crate::limits::{MESSAGE_HANDLES_MAX, MESSAGE_MAX, QUEUE_BYTES_MAX, QUEUE_MESSAGES_MAX};
 use crate::tree::Usage;
-use crate::{Actor, Error, HOST, Tree, alloc_point, reserve};
+use crate::{Actor, Error, HOST, Tree, alloc_point, put, reserve, take, under};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
@@ -95,6 +95,10 @@ pub enum Recv {
 pub struct Channels {
     slots: Vec<Slot>,
     free: u32,
+    /// Channel numbers sorted by owner: derived from the slots, so a
+    /// cell's channels cost their number, not the table's (change
+    /// `index-grants-per-cell`).
+    by_owner: Vec<(u32, u32)>,
 }
 
 impl Default for Channels {
@@ -108,6 +112,7 @@ impl Channels {
         Self {
             slots: Vec::new(),
             free: NIL,
+            by_owner: Vec::new(),
         }
     }
 
@@ -156,22 +161,27 @@ impl Channels {
             queues: Default::default(),
             open: [true; 2],
         };
-        if self.free != NIL {
+        let ch = if self.free != NIL {
+            reserve(&mut self.by_owner, 1)?;
             let ch = self.free;
             let Slot::Free(next) = self.slots[ch as usize] else {
                 unreachable!("the free list holds free slots");
             };
             self.free = next;
             self.slots[ch as usize] = Slot::Used(channel);
-            return Ok(ch);
-        }
-        // Endpoint numbers stay within `u32`.
-        if self.slots.len() >= (NIL >> 1) as usize {
-            return Err(Error::NoMemory);
-        }
-        reserve(&mut self.slots, 1)?;
-        self.slots.push(Slot::Used(channel));
-        Ok((self.slots.len() - 1) as u32)
+            ch
+        } else {
+            // Endpoint numbers stay within `u32`.
+            if self.slots.len() >= (NIL >> 1) as usize {
+                return Err(Error::NoMemory);
+            }
+            reserve(&mut self.by_owner, 1)?;
+            reserve(&mut self.slots, 1)?;
+            self.slots.push(Slot::Used(channel));
+            (self.slots.len() - 1) as u32
+        };
+        put(&mut self.by_owner, (owner, ch));
+        Ok(ch)
     }
 
     /// Sends one message from endpoint `end` to its peer: `bytes` and the
@@ -309,19 +319,21 @@ impl Channels {
     /// How many channels cell `cell` made that still live: each holds
     /// [`ROOM`] of its memory.
     pub fn owned(&self, cell: u32) -> u32 {
-        self.slots
-            .iter()
-            .filter(|s| matches!(s, Slot::Used(c) if c.owner == cell))
-            .count() as u32
+        under(&self.by_owner, cell).len() as u32
     }
 
     /// Cell `old` came back as `new` (a resume, design D13): the channels
     /// it made are charged to it under its new identifier.
     pub fn rekey(&mut self, old: u32, new: u32) {
-        for s in &mut self.slots {
-            if let Slot::Used(c) = s
-                && c.owner == old
-            {
+        if old == new {
+            return;
+        }
+        // Each entry out of the index and back under `new`: it has the
+        // room.
+        while let Some(&(_, ch)) = under(&self.by_owner, old).first() {
+            take(&mut self.by_owner, (old, ch));
+            put(&mut self.by_owner, (new, ch));
+            if let Some(c) = self.get_mut(ch) {
                 c.owner = new;
             }
         }
@@ -348,6 +360,7 @@ impl Channels {
         let owner = c.owner;
         self.slots[(end >> 1) as usize] = Slot::Free(self.free);
         self.free = end >> 1;
+        take(&mut self.by_owner, (owner, end >> 1));
         Some(owner)
     }
 }

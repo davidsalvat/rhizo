@@ -88,9 +88,9 @@ impl Host {
         }
         self.with_handles(|net, _, grants| {
             let mut out = Handles::default();
-            for (g, x) in grants.iter() {
+            for (g, x) in grants.held_by(id) {
                 let cell = matches!(x.object(), Object::Cell(_));
-                if x.holder() == id && cell && !x.label().as_bytes().is_empty() {
+                if cell && !x.label().as_bytes().is_empty() {
                     out.handles.push(Handle {
                         kind: HandleKind::Cell,
                         rights: x.rights(),
@@ -144,8 +144,8 @@ impl Host {
             net.channels_mut().rekey(origin, id);
             net.rekey_cell(origin, id);
             let held: Vec<(u32, Rights, Label)> = grants
-                .iter()
-                .filter(|(_, x)| x.holder() == id && matches!(x.object(), Object::Cell(_)))
+                .held_by(id)
+                .filter(|(_, x)| matches!(x.object(), Object::Cell(_)))
                 .map(|(g, x)| (g, x.rights(), x.label().clone()))
                 .collect();
             let boot = net.boot();
@@ -183,8 +183,8 @@ impl Host {
         let ids: Vec<u32> = copies.iter().map(|c| c.cell.id).collect();
         self.with_handles(|net, tree, grants| {
             let held: Vec<Label> = grants
-                .iter()
-                .filter(|(_, x)| x.holder() == source && matches!(x.object(), Object::Cell(_)))
+                .held_by(source)
+                .filter(|(_, x)| matches!(x.object(), Object::Cell(_)))
                 .map(|(_, x)| x.label().clone())
                 .collect();
             let made = grants.inherit(tree, source, &ids).unwrap_or_default();
@@ -253,13 +253,7 @@ impl Host {
     /// each with what it is on.
     #[cfg(feature = "ktest")]
     pub fn held(&mut self, id: u32) -> Vec<(u32, Object)> {
-        self.with_handles(|_, _, grants| {
-            grants
-                .iter()
-                .filter(|(_, x)| x.holder() == id)
-                .map(|(g, x)| (g, x.object()))
-                .collect()
-        })
+        self.with_handles(|_, _, grants| grants.held_by(id).map(|(g, x)| (g, x.object())).collect())
     }
 
     /// Grants cell `id`, loaded from a snapshot that recorded `handles`, a

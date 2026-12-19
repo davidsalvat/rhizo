@@ -14,7 +14,7 @@
 //! fail.
 
 use crate::limits::{CHAIN_MAX, CHANNELS_MAX, DEPTH_MAX, HANDLES_MAX};
-use crate::{Actor, Channels, Egress, Error, HOST, Label, Tree, reserve};
+use crate::{Actor, Channels, Egress, Error, HOST, Label, Tree, put, reserve, take, under};
 use alloc::vec::Vec;
 
 /// What a handle allows on its object (design D9). Each kind of object has
@@ -247,6 +247,13 @@ pub type Gone<'a> = &'a mut dyn FnMut(u32, &Grant);
 
 /// The grant table of a kernel (design D9), and the accelerators the host
 /// registered (D24).
+///
+/// Three indices find a cell's grants at the cost of their number, not
+/// the table's (change `index-grants-per-cell`): grant numbers sorted by
+/// holder, by object and by grantor (the host's left out: it never
+/// comes back as another). They are derived from the slots, kept by
+/// every operation that adds, moves or removes a grant and never
+/// recorded: a snapshot records a cell's handles, not the table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grants {
     slots: Vec<Slot>,
@@ -254,6 +261,9 @@ pub struct Grants {
     free: u32,
     /// Registered accelerators: identifier, models and capacity.
     accels: Vec<(u32, AccelTerms)>,
+    by_holder: Vec<(u32, u32)>,
+    by_object: Vec<(Object, u32)>,
+    by_grantor: Vec<(u32, u32)>,
 }
 
 impl Default for Grants {
@@ -273,6 +283,9 @@ impl Grants {
             slots: Vec::new(),
             free: NIL,
             accels: Vec::new(),
+            by_holder: Vec::new(),
+            by_object: Vec::new(),
+            by_grantor: Vec::new(),
         }
     }
 
@@ -303,10 +316,23 @@ impl Grants {
         })
     }
 
+    /// The grants cell `cell` holds, by number.
+    pub fn held_by(&self, cell: u32) -> impl Iterator<Item = (u32, &Grant)> {
+        under(&self.by_holder, cell)
+            .iter()
+            .map(|&(_, id)| (id, self.used(id)))
+    }
+
+    /// The grants on `object`, by number.
+    fn on(&self, object: Object) -> impl Iterator<Item = (u32, &Grant)> {
+        under(&self.by_object, object)
+            .iter()
+            .map(|&(_, id)| (id, self.used(id)))
+    }
+
     /// How many handles and how many channel endpoints `cell` holds.
     fn counts(&self, cell: u32) -> (u32, u32) {
-        self.iter()
-            .filter(|(_, g)| g.holder == cell)
+        self.held_by(cell)
             .fold((0, 0), |(h, c), (_, g)| match g.object {
                 Object::Endpoint(_) => (h, c + 1),
                 _ => (h + 1, c),
@@ -390,12 +416,34 @@ impl Grants {
 
     /// Room for `n` more grants; nothing fails from here to their insertion.
     fn room(&mut self, n: usize) -> Result<(), Error> {
-        reserve(&mut self.slots, n)
+        reserve(&mut self.slots, n)?;
+        reserve(&mut self.by_holder, n)?;
+        reserve(&mut self.by_object, n)?;
+        reserve(&mut self.by_grantor, n)
+    }
+
+    /// Adds grant `id`, with `g`'s holder, object and grantor, to the
+    /// indices (room made).
+    fn index(&mut self, id: u32, g: Rec) {
+        put(&mut self.by_holder, (g.holder, id));
+        put(&mut self.by_object, (g.object, id));
+        if g.grantor != HOST {
+            put(&mut self.by_grantor, (g.grantor, id));
+        }
+    }
+
+    /// Removes grant `id`, with `g`'s holder, object and grantor, from the
+    /// indices.
+    fn unindex(&mut self, id: u32, g: Rec) {
+        take(&mut self.by_holder, (g.holder, id));
+        take(&mut self.by_object, (g.object, id));
+        take(&mut self.by_grantor, (g.grantor, id));
     }
 
     /// Puts `g` in a slot (room made) and links it under its parent.
     fn insert(&mut self, mut g: Grant) -> u32 {
         let parent = g.parent;
+        let keys = Rec::of(&g);
         if parent != NIL {
             g.next_sibling = self.used(parent).first_child;
         }
@@ -414,6 +462,7 @@ impl Grants {
         if parent != NIL {
             self.used_mut(parent).first_child = id;
         }
+        self.index(id, keys);
         id
     }
 
@@ -422,7 +471,10 @@ impl Grants {
         let slot = core::mem::replace(&mut self.slots[id as usize], Slot::Free(self.free));
         self.free = id;
         match slot {
-            Slot::Used(g) => g,
+            Slot::Used(g) => {
+                self.unindex(id, Rec::of(&g));
+                g
+            }
             Slot::Free(_) => unreachable!("a grant of the table"),
         }
     }
@@ -479,8 +531,8 @@ impl Grants {
                 return Err(Error::Denied);
             }
             let granted = self
-                .iter()
-                .filter(|(_, g)| g.object == object && g.parent == NIL)
+                .on(object)
+                .filter(|(_, g)| g.parent == NIL)
                 .try_fold(ask.accel.budget, |sum, (_, g)| sum.add(g.accel.budget));
             if !granted.is_some_and(|b| b.fits(terms.budget)) {
                 return Err(Error::Budget);
@@ -567,10 +619,7 @@ impl Grants {
             return Err(Error::Denied);
         }
         let peer = Object::Endpoint(e ^ 1);
-        if !self
-            .iter()
-            .any(|(_, g)| g.object == peer && g.holder == ask.holder)
-        {
+        if !self.held_by(ask.holder).any(|(_, g)| g.object == peer) {
             return Err(Error::Denied);
         }
         let g = self.derived(by, from, ask, usage)?;
@@ -627,8 +676,8 @@ impl Grants {
     /// Whether cell `holder` holds a grant on `object` with every right of
     /// `rights`.
     pub fn holds(&self, holder: u32, object: Object, rights: Rights) -> bool {
-        self.iter()
-            .any(|(_, g)| g.holder == holder && g.object == object && g.rights.contains(rights))
+        self.held_by(holder)
+            .any(|(_, g)| g.object == object && g.rights.contains(rights))
     }
 
     /// A message carrying grant `id` (made by [`transfer`](Self::transfer)
@@ -639,12 +688,14 @@ impl Grants {
     /// grant on `on` with the receive right.
     pub fn rehome(&mut self, tree: &Tree, id: u32, holder: u32, on: Object) -> Result<(), Error> {
         let g = self.get(id).ok_or(Error::NotFound)?;
-        if g.holder == holder {
+        let was = g.holder;
+        if was == holder {
             return Ok(());
         }
-        if !self.iter().any(|(_, r)| {
-            r.object == on && r.holder == holder && r.rights.contains(Rights::RECEIVE)
-        }) {
+        if !self
+            .held_by(holder)
+            .any(|(_, r)| r.object == on && r.rights.contains(Rights::RECEIVE))
+        {
             return Err(Error::Denied);
         }
         let mut moved = g.clone();
@@ -653,6 +704,9 @@ impl Grants {
         // The check runs with the old holder's edge still in the table:
         // removing an edge only narrows what anyone reaches.
         self.exposed(tree, &[holder], &[Rec::of(&moved)])?;
+        // Out of the index and back: it has the room.
+        take(&mut self.by_holder, (was, id));
+        put(&mut self.by_holder, (holder, id));
         self.used_mut(id).holder = holder;
         Ok(())
     }
@@ -805,11 +859,9 @@ impl Grants {
     /// Removes every grant on `object` (it ended). They form whole
     /// derivation trees, since a derived grant names its source's object.
     pub fn object_gone(&mut self, object: Object, gone: Gone) {
-        for id in 0..self.slots.len() as u32 {
-            if self.get(id).is_some_and(|g| g.object == object) {
-                let g = self.release(id);
-                gone(id, &g);
-            }
+        while let Some(&(_, id)) = under(&self.by_object, object).first() {
+            let g = self.release(id);
+            gone(id, &g);
         }
     }
 
@@ -818,11 +870,9 @@ impl Grants {
     /// [`unlink`](Self::unlink)).
     pub fn cell_gone(&mut self, id: u32, gone: Gone) {
         self.object_gone(Object::Cell(id), gone);
-        for g in 0..self.slots.len() as u32 {
-            if self.get(g).is_some_and(|x| x.holder == id) {
-                let x = self.drop_one(g);
-                gone(g, &x);
-            }
+        while let Some(&(_, g)) = under(&self.by_holder, id).first() {
+            let x = self.drop_one(g);
+            gone(g, &x);
         }
     }
 
@@ -849,25 +899,19 @@ impl Grants {
             Object::Cell(x) => !(g.rights.any(Rights::CONTROL) && tree.is_ancestor(source, x)),
             Object::Endpoint(_) | Object::Accel(_) => false,
         };
-        let n = self
-            .iter()
-            .filter(|(_, g)| g.holder == source && kept(g))
-            .count();
+        let n = self.held_by(source).filter(|(_, g)| kept(g)).count();
         // Nothing to inherit: no grant made, no exposure to check.
         if n == 0 {
             return Ok(Vec::new());
         }
-        if copies
-            .iter()
-            .any(|&c| self.iter().any(|(_, g)| g.holder == c))
-        {
+        if copies.iter().any(|&c| self.held_by(c).next().is_some()) {
             return Err(Error::Exists);
         }
         let mut new: Vec<(u32, Grant)> = Vec::new();
         let mut edges: Vec<Rec> = Vec::new();
         reserve(&mut new, n * copies.len())?;
         reserve(&mut edges, n * copies.len())?;
-        for (id, g) in self.iter().filter(|(_, g)| g.holder == source && kept(g)) {
+        for (id, g) in self.held_by(source).filter(|(_, g)| kept(g)) {
             for &c in copies {
                 let ask = Ask {
                     rights: g.rights,
@@ -908,8 +952,8 @@ impl Grants {
     ) -> Result<Vec<(u32, u32)>, Error> {
         let mut new: Vec<(u32, Grant)> = Vec::new();
         for &(from, to) in ends {
-            for (id, g) in self.iter() {
-                if g.holder != source || g.object != Object::Endpoint(from) {
+            for (id, g) in self.held_by(source) {
+                if g.object != Object::Endpoint(from) {
                     continue;
                 }
                 let ask = Ask {
@@ -949,18 +993,26 @@ impl Grants {
     /// it, design D13): the grants it holds, made, or is named by follow
     /// it.
     pub fn rekey(&mut self, old: u32, new: u32) {
-        for slot in &mut self.slots {
-            if let Slot::Used(g) = slot {
-                if g.holder == old {
-                    g.holder = new;
-                }
-                if g.grantor == old {
-                    g.grantor = new;
-                }
-                if g.object == Object::Cell(old) {
-                    g.object = Object::Cell(new);
-                }
-            }
+        if old == new {
+            return;
+        }
+        // Each entry out of its index and back under `new`: it has the
+        // room.
+        while let Some(&(_, id)) = under(&self.by_holder, old).first() {
+            take(&mut self.by_holder, (old, id));
+            put(&mut self.by_holder, (new, id));
+            self.used_mut(id).holder = new;
+        }
+        while let Some(&(_, id)) = under(&self.by_grantor, old).first() {
+            take(&mut self.by_grantor, (old, id));
+            put(&mut self.by_grantor, (new, id));
+            self.used_mut(id).grantor = new;
+        }
+        let (was, now) = (Object::Cell(old), Object::Cell(new));
+        while let Some(&(_, id)) = under(&self.by_object, was).first() {
+            take(&mut self.by_object, (was, id));
+            put(&mut self.by_object, (now, id));
+            self.used_mut(id).object = now;
         }
     }
 
@@ -986,7 +1038,7 @@ impl Grants {
     /// egress within its ceiling. Only cells connected to `starts` can have
     /// a reach that changed, so only they are checked.
     fn exposed(&self, tree: &Tree, starts: &[u32], extra: &[Rec]) -> Result<(), Error> {
-        let flows = Flows::new(tree, self, extra)?;
+        let flows = Flows::new(tree, self, extra);
         let near = flows.reach(starts, None)?;
         // The policies the connected cells have, each once: a cell whose
         // ceiling holds all of them needs no walk of its own.
@@ -1039,6 +1091,19 @@ impl Grants {
         }
         if free != self.slots.len() - self.iter().count() {
             return Err("free slots off the free list");
+        }
+        let mut holders: Vec<(u32, u32)> = self.iter().map(|(i, g)| (g.holder, i)).collect();
+        let mut objects: Vec<(Object, u32)> = self.iter().map(|(i, g)| (g.object, i)).collect();
+        let mut grantors: Vec<(u32, u32)> = self
+            .iter()
+            .filter(|(_, g)| g.grantor != HOST)
+            .map(|(i, g)| (g.grantor, i))
+            .collect();
+        holders.sort_unstable();
+        objects.sort_unstable();
+        grantors.sort_unstable();
+        if holders != self.by_holder || objects != self.by_object || grantors != self.by_grantor {
+            return Err("an index off the table");
         }
         for (id, g) in self.iter() {
             if !g.object.rights().contains(g.rights) {
@@ -1111,12 +1176,13 @@ impl Grants {
     }
 }
 
-/// What the exposure check needs of a grant.
+/// What the exposure check and the indices need of a grant.
 #[derive(Debug, Clone, Copy)]
 struct Rec {
     holder: u32,
     object: Object,
     rights: Rights,
+    grantor: u32,
 }
 
 impl Rec {
@@ -1125,47 +1191,38 @@ impl Rec {
             holder: g.holder,
             object: g.object,
             rights: g.rights,
+            grantor: g.grantor,
         }
     }
 }
 
-/// The flow edges of design D8, from the tree and the grants: indexed by
-/// holder and by object, built once per check.
+/// The flow edges of design D8: the tree's, the table's through its
+/// indices, and `extra`, grants about to be added.
 struct Flows<'a> {
     tree: &'a Tree,
-    by_holder: Vec<Rec>,
-    by_object: Vec<Rec>,
+    grants: &'a Grants,
+    extra: &'a [Rec],
 }
 
 impl<'a> Flows<'a> {
-    fn new(tree: &'a Tree, grants: &Grants, extra: &[Rec]) -> Result<Self, Error> {
-        let n = grants.iter().count() + extra.len();
-        let mut by_holder = Vec::new();
-        reserve(&mut by_holder, n)?;
-        by_holder.extend(grants.iter().map(|(_, g)| Rec::of(g)));
-        by_holder.extend_from_slice(extra);
-        let mut by_object = Vec::new();
-        reserve(&mut by_object, n)?;
-        by_object.extend_from_slice(&by_holder);
-        by_holder.sort_unstable_by_key(|r| r.holder);
-        by_object.sort_unstable_by_key(|r| r.object);
-        Ok(Self {
+    fn new(tree: &'a Tree, grants: &'a Grants, extra: &'a [Rec]) -> Self {
+        Self {
             tree,
-            by_holder,
-            by_object,
-        })
+            grants,
+            extra,
+        }
     }
 
-    fn held(&self, cell: u32) -> &[Rec] {
-        let lo = self.by_holder.partition_point(|r| r.holder < cell);
-        let hi = self.by_holder.partition_point(|r| r.holder <= cell);
-        &self.by_holder[lo..hi]
+    fn held(&self, cell: u32) -> impl Iterator<Item = Rec> + '_ {
+        let extra = self.extra.iter().filter(move |r| r.holder == cell);
+        let held = self.grants.held_by(cell).map(|(_, g)| Rec::of(g));
+        held.chain(extra.copied())
     }
 
-    fn on(&self, object: Object) -> &[Rec] {
-        let lo = self.by_object.partition_point(|r| r.object < object);
-        let hi = self.by_object.partition_point(|r| r.object <= object);
-        &self.by_object[lo..hi]
+    fn on(&self, object: Object) -> impl Iterator<Item = Rec> + '_ {
+        let extra = self.extra.iter().filter(move |r| r.object == object);
+        let on = self.grants.on(object).map(|(_, g)| Rec::of(g));
+        on.chain(extra.copied())
     }
 
     /// The cells information can flow to from `x` (`directed`), or that it
