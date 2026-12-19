@@ -71,6 +71,7 @@ use rhizo_cell::elf::Machine;
 use rhizo_cell::quota::Quota;
 use rhizo_cell::space::{Frames, WxRanges};
 use rhizo_cell::threads::{Thread, Threads, Wait};
+use rhizo_cell::words::Words;
 use rhizo_cell::{Cell, Registers, USER_END};
 use rhizo_fs::Fs;
 use rhizo_hal::PhysicalMemory;
@@ -232,6 +233,18 @@ impl Drop for Snapshot {
             }
         }
     }
+}
+
+/// The `N` bytes at `at`, validated by `from_bytes` or written by
+/// `capture`, copied once so their words are read whole (change
+/// `aligned-decode-aarch64`).
+fn record<const N: usize>(bytes: &[u8], at: usize) -> Words<N> {
+    Words::new(bytes[at..].first_chunk().expect("a validated record"))
+}
+
+/// Where thread `index`'s record starts.
+fn thread_at(index: usize) -> usize {
+    HEADER + STATE + index * THREAD
 }
 
 fn u64_at(b: &[u8], at: usize) -> u64 {
@@ -830,7 +843,8 @@ impl Snapshot {
 
     /// The cell's plain state besides its threads.
     pub fn state(&self) -> State {
-        let w = |i: usize| u64_at(&self.bytes, HEADER + i * 8);
+        let s = record::<STATE>(&self.bytes, HEADER);
+        let w = |i: usize| s.u64(i * 8);
         State {
             brk_start: w(0),
             brk: w(1),
@@ -877,7 +891,8 @@ impl Snapshot {
     /// monotonic time `now`.
     pub fn threads(&self, now: u64) -> Threads {
         let thread = |index: usize| {
-            let w = |i: usize| u64_at(&self.bytes, HEADER + STATE + index * THREAD + i * 8);
+            let t = record::<THREAD>(&self.bytes, thread_at(index));
+            let w = |i: usize| t.u64(i * 8);
             let until = |left: u64| (left != NO_DEADLINE).then(|| now.saturating_add(left));
             let wait = match w(2) {
                 1 => Wait::Sleep(until(w(5)).unwrap_or(now)),
@@ -920,7 +935,9 @@ impl Snapshot {
     pub fn deadlines(&self, now: u64) -> Vec<(u32, u64)> {
         (0..self.thread_count())
             .filter_map(|index| {
-                let w = |i: usize| u64_at(&self.bytes, HEADER + STATE + index * THREAD + i * 8);
+                // The words read here are the first six.
+                let t = record::<48>(&self.bytes, thread_at(index));
+                let w = |i: usize| t.u64(i * 8);
                 let calls = matches!(w(2), 0 | 3) && w(5) != NO_DEADLINE;
                 calls.then(|| (w(0) as u32, now.saturating_add(w(5))))
             })
@@ -1102,23 +1119,22 @@ impl Snapshot {
     /// Page `index` (records were validated by `from_bytes` or written by
     /// `capture`).
     pub fn page(&self, index: usize) -> Page<'_> {
-        let rec = self.records() + index * RECORD;
-        let b = &self.bytes;
-        let size = if b[rec + 16] == 1 {
+        let r = record::<RECORD>(&self.bytes, self.records() + index * RECORD);
+        let size = if r.u8(16) == 1 {
             PageSize::Large
         } else {
             PageSize::Small
         };
-        let data = if b[rec + REFERS] == 1 {
-            Data::Frame(u64_at(b, rec + 8))
+        let data = if r.u8(REFERS) == 1 {
+            Data::Frame(r.u64(8))
         } else {
-            let start = self.records() + self.page_count() * RECORD + u64_at(b, rec + 8) as usize;
-            Data::Bytes(&b[start..start + size.bytes() as usize])
+            let start = self.records() + self.page_count() * RECORD + r.u64(8) as usize;
+            Data::Bytes(&self.bytes[start..start + size.bytes() as usize])
         };
         Page {
-            virt: u64_at(b, rec),
+            virt: r.u64(0),
             size,
-            flags: decode_flags(b[rec + 17]).unwrap_or(PageFlags::USER),
+            flags: decode_flags(r.u8(17)).unwrap_or(PageFlags::USER),
             data,
         }
     }

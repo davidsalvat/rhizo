@@ -12,6 +12,7 @@ pub mod memory;
 pub mod quota;
 pub mod space;
 pub mod threads;
+pub mod words;
 
 use quota::Quota;
 use rhizo_hal::{PhysicalMemory, Tlb};
