@@ -211,8 +211,15 @@ fn input(label: &[u8], text: &[u8]) {
         print_number(b"input ", fd, b"\n");
         return;
     }
-    check(write(fd as usize, text) == text.len() as isize, "write");
-    check(write(fd as usize, b"\n") == 1, "write");
+    // One line, one message: the cell may read before a second one comes.
+    let mut line = [0u8; 64];
+    let n = text.len().min(line.len() - 1);
+    line[..n].copy_from_slice(&text[..n]);
+    line[n] = b'\n';
+    check(
+        write(fd as usize, &line[..n + 1]) == n as isize + 1,
+        "write",
+    );
     print(b"sent\n");
 }
 

@@ -1285,6 +1285,20 @@ for within `cap_quota`, a reserved root admitted like any other.
   AArch64): fork and template spawn +16 to +17 instructions (about
   +0.5%), resume +22 to +42 (+0.4% to +1.1%), suspend and TCP resume
   under +0.1%.
+- **A lost look on several CPUs (found by task 2.6, also on main).** The
+  4-CPU in-kernel tests of the handles hung under the CI runner's timing.
+  The boot CPU checks a run's stop condition, then takes work; a CPU that
+  gave back the last running cell (or an ended one) woke the boot CPU only
+  if it already idled. When the cell stopped between the boot CPU's check
+  and its take, nobody told it: it waited for the next deadline (an idle
+  cell's hour) or the network card's next poll. A CPU giving back such a
+  cell now also marks it in the shared state (`Shared::look`), and the
+  boot CPU's next take looks before it waits (requirement "A run sees
+  cells stop on any CPU", test `a_run_sees_a_cell_stop_on_another_cpu`).
+  Two test races the same timing showed were fixed in the setup, their
+  assertions unchanged: `observe_and_input` starts its input writer once
+  the watcher observes (its stream starts at open), and the `handles`
+  cell's `input` writes its line as one message (the echo cell reads one).
 
 ## D14. Control protocol and `rhizo`
 

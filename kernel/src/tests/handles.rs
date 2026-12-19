@@ -105,9 +105,12 @@ fn observe_and_input() {
     let mut files = no_files();
     files.host_input().expect("standard input");
     let agent = handles(&mut host, files, &[b"echo"]);
-    let writer = handles(&mut host, no_files(), &[b"input", b"agent", b"hello"]);
     host.grant(Actor::Host, watcher, agent, Rights::OBSERVE, b"agent")
         .expect("observe right");
+    // The stream starts at open: the watcher observes before the agent can
+    // have its input, on any number of CPUs.
+    host.run(|h| h.output(watcher).is_some_and(|o| o == b"observing\n"));
+    let writer = handles(&mut host, no_files(), &[b"input", b"agent", b"hello"]);
     host.grant(Actor::Host, writer, agent, Rights::INPUT, b"agent")
         .expect("input right");
     host.run(|_| false);
