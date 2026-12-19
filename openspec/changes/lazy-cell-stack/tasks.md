@@ -2,7 +2,7 @@
 
 ## 1. Measure
 
-- [ ] 1.1 `cargo xtask --arch x86_64 bench --icount-only` and `cargo xtask bench --icount-only` on the code before the change, with `cell.idle_bytes` and `cell.suspended_bytes` (design *Context*); verify the figures are recorded in `design.md`
+- [x] 1.1 `cargo xtask --arch x86_64 bench --icount-only` and `cargo xtask bench --icount-only` on the code before the change, with `cell.idle_bytes` and `cell.suspended_bytes` (design *Context*); verify the figures are recorded in `design.md`
 
 ## 2. Cells
 
@@ -16,4 +16,4 @@
 ## 4. Benchmarks
 
 - [ ] 4.1 `cargo xtask bench --icount-only --check` on both architectures with no metric over its gate; `bench/baseline.json` lowered to CI figures for the metrics that improve (D5); verify the CI benchmark jobs pass
-- [ ] 4.2 `openspec validate lazy-cell-stack --strict`; `cargo xtask ci` and `cargo xtask --arch x86_64 ci`
+- [x] 4.2 `openspec validate lazy-cell-stack --strict`; `cargo xtask ci` and `cargo xtask --arch x86_64 ci`
