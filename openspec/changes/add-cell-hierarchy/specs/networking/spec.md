@@ -130,3 +130,20 @@ denials in that second.
 #### Scenario: Denial storm
 - **WHEN** a cell with egress `none` tries 10,000 connections to the outside in one second
 - **THEN** the host's audit log holds at most a few records for that second, the last carrying the full count
+
+### Requirement: TCP servers behind a channel
+An unmodified TCP server SHALL serve an unmodified TCP client of another
+cell through the `relay` program of `cells`, which runs beside each: it
+listens on the client's local port and opens a channel to the server's
+cell (message right) per connection, and on the server's side accepts
+each channel on the inbox and connects to the server's local port. Bytes
+SHALL arrive whole and in order both ways; either side closing SHALL end
+the connection once what it sent is delivered.
+
+#### Scenario: Tool server behind a channel
+- **WHEN** a tool server cell listens on 127.0.0.1:7700, a client cell whose relay listens on the same port of its own network and holds the message right on the server cell connects twice and sends a short and a 100,000-byte request
+- **THEN** each reply arrives whole and in order, the server sees each connection end after its requests, and the client exits with status 0
+
+#### Scenario: No message right
+- **WHEN** the client cell's relay holds a handle on the server cell without the message right
+- **THEN** the client's connection reads end of file with nothing received, and the server sees no connection

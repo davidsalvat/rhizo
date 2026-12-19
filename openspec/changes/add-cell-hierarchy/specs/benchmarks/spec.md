@@ -15,6 +15,23 @@ trip over it and exited, as robust cell figures.
 - **WHEN** `cargo xtask bench` runs a `bench-cell` kernel where the counter frequency is known
 - **THEN** the results contain `cell.pipe_rtt_ns`, `cell.loopback_rtt_us` and `cell.tcp_resume_us`
 
+### Requirement: Server workload
+`cargo xtask bench` SHALL run a server workload on every VMM: up to 10,000
+cells forked from `worker` templates in a fixed mix (computing, file I/O,
+pairs of cells joined by a channel from the host), each running one
+operation per period, while the host suspends and resumes one worker and
+forks one at a constant rate. Fewer cells than the target SHALL be made
+only when memory or the kernel's tables run short, with that reason in
+the output. Every worker SHALL end with status 0.
+
+#### Scenario: Ten thousand cells
+- **WHEN** `cargo xtask bench --workload server` runs on QEMU `microvm` with 1 GiB of memory
+- **THEN** 10,000 workers run and each exits with 0
+
+#### Scenario: A worker fails
+- **WHEN** a worker ends with a status other than 0 or a fault
+- **THEN** the run fails and names the worker and what it printed
+
 ## ADDED Requirements
 
 ### Requirement: Containment metrics
