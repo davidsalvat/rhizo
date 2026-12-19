@@ -33,6 +33,7 @@ mod files;
 mod fork;
 mod handles;
 mod hierarchy;
+mod hostile;
 mod images;
 mod isolation;
 mod jit;
@@ -77,6 +78,7 @@ const AREAS: &[&[TestCase]] = &[
     hierarchy::ALL,
     collusion::ALL,
     handles::ALL,
+    hostile::ALL,
     sharing::ALL,
     shares::ALL,
     micropython::ALL,

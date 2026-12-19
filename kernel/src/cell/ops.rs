@@ -235,8 +235,11 @@ impl Host {
 
     /// Takes the record of every cell that ended so far.
     #[cfg_attr(
-        not(feature = "bench-cell"),
-        allow(dead_code, reason = "used by the reference workloads")
+        not(any(feature = "ktest", feature = "bench-cell")),
+        allow(
+            dead_code,
+            reason = "used by in-kernel tests and the reference workloads"
+        )
     )]
     pub fn take_finished(&mut self) -> Vec<Finished> {
         core::mem::take(&mut self.finished)

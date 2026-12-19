@@ -55,11 +55,47 @@
 //! - `reply LABEL`: reads a message on its endpoint `chan/LABEL`, prints
 //!   `got M`, answers `pong`, then prints `then eof` once the channel ends.
 //!
+//! Hostile (task 2.8), each result an error number (0 for none) or a
+//! count:
+//!
+//! - `leak`: sends on `chan/leak` the numbers of three descriptors of its
+//!   endpoint `chan/link`, one byte each, sends `mine` on `chan/link` and
+//!   prints `reply M` of the answer, then waits for a message on
+//!   `chan/leak` and prints `forger M`;
+//! - `forge G...`: on its endpoint `chan/leak`, prints `open N...` (the
+//!   descriptors it has), then reads the numbers `leak` sent and prints
+//!   `fd N write R read R pass R` for each (`fd N own` if it is one of its
+//!   own), `grant G cell R chan R connect R` for each `G` (grant numbers
+//!   it was told), `create R mkdir R rename R` for entries it makes up,
+//!   and sends `done`;
+//! - `give CARRY LABEL`: sends a descriptor of `chan/LABEL` on
+//!   `chan/CARRY`, then tries `LABEL` itself, and prints `give R read R
+//!   pass R`; reads the handle sent back and prints `back K read R`;
+//!   waits;
+//! - `take CARRY`: takes a handle on `chan/CARRY` and prints `took K read
+//!   R pass R write R back R`, the last sending it back; waits;
+//! - `smuggle CARRY [ADDR]`: tries to send on `chan/CARRY` each kind of
+//!   descriptor that is no handle (a connection to `ADDR` through the card
+//!   too), then an endpoint with a socket, prints `KIND R` for each, then
+//!   sends `end` with no handle and waits;
+//! - `count CARRY`: prints `M fds K flags F` for each message on
+//!   `chan/CARRY` until `end` (or `eof` at end of file);
+//! - `pass CARRY LABEL N`: sends a descriptor of `chan/LABEL` on
+//!   `chan/CARRY` `N` times, prints `pass R...`, then does `after LABEL`;
+//! - `hold CARRY`: takes a handle on `chan/CARRY` and prints `took K`,
+//!   waits, then prints `held read R write R` on it, then `later K read
+//!   R` for the next message's handle (`later 0` if it has none);
+//! - `after LABEL`: waits, then prints `after read R write R` on
+//!   `chan/LABEL` (a read that would wait is `-11`).
+//!
 //! Never run on Linux.
 #![no_std]
 #![no_main]
 
-use rhizo_cells::{arg, check, nr, print, syscall};
+use rhizo_cells::{
+    arg, check, local_port, loopback, nr, number, print, syscall, tcp_connect, tcp_listen,
+    tcp_socket,
+};
 
 #[cfg(target_arch = "aarch64")]
 const GETPEERNAME: usize = 205;
@@ -75,6 +111,28 @@ const O_RDWR: usize = 2;
 const FACCESSAT: usize = 48;
 #[cfg(target_arch = "x86_64")]
 const FACCESSAT: usize = 269;
+#[cfg(target_arch = "aarch64")]
+mod more {
+    pub const RECVFROM: usize = 207;
+    pub const SENDMSG: usize = 211;
+    pub const RECVMSG: usize = 212;
+    pub const MKDIRAT: usize = 34;
+    pub const RENAMEAT: usize = 38;
+    pub const EVENTFD2: usize = 19;
+}
+#[cfg(target_arch = "x86_64")]
+mod more {
+    pub const RECVFROM: usize = 45;
+    pub const SENDMSG: usize = 46;
+    pub const RECVMSG: usize = 47;
+    pub const MKDIRAT: usize = 258;
+    pub const RENAMEAT: usize = 264;
+    pub const EVENTFD2: usize = 290;
+}
+use more::*;
+const O_CREAT: usize = 0o100;
+const F_GETFD: usize = 1;
+const MSG_DONTWAIT: usize = 0x40;
 
 /// `/run/rhizo/<rest>` and a NUL, in `buf`.
 fn rhizo_path<'a>(buf: &'a mut [u8; 128], rest: &[&[u8]]) -> &'a [u8] {
@@ -410,6 +468,314 @@ fn reply(label: &[u8]) {
     show(ch, b"then ", &mut buf);
 }
 
+/// Sends `bytes` on `fd`, one message carrying the descriptors `fds` as
+/// `SCM_RIGHTS`.
+fn send_fds(fd: usize, bytes: &[u8], fds: &[u32]) -> isize {
+    let iov = [bytes.as_ptr() as usize, bytes.len()];
+    let mut control = [0u8; 16 + 4 * 16];
+    let len = 16 + 4 * fds.len();
+    control[..8].copy_from_slice(&(len as u64).to_le_bytes());
+    control[8..12].copy_from_slice(&1u32.to_le_bytes()); // SOL_SOCKET
+    control[12..16].copy_from_slice(&1u32.to_le_bytes()); // SCM_RIGHTS
+    for (i, f) in fds.iter().enumerate() {
+        control[16 + 4 * i..20 + 4 * i].copy_from_slice(&f.to_le_bytes());
+    }
+    let msg: [usize; 7] = [
+        0,
+        0,
+        iov.as_ptr() as usize,
+        1,
+        control.as_ptr() as usize,
+        if fds.is_empty() { 0 } else { len },
+        0,
+    ];
+    syscall(SENDMSG, [fd, msg.as_ptr() as usize, 0, 0, 0, 0])
+}
+
+/// One message on `fd` (with `flags`) into `buf`, with room for four
+/// handles: its length or the error, the descriptors it brought, how
+/// many, and its `msg_flags`.
+fn recv_fds(fd: usize, buf: &mut [u8], flags: usize) -> (isize, [u32; 4], usize, u32) {
+    let iov = [buf.as_mut_ptr() as usize, buf.len()];
+    let mut control = [0u8; 16 + 4 * 4];
+    let mut msg: [usize; 7] = [
+        0,
+        0,
+        iov.as_ptr() as usize,
+        1,
+        control.as_mut_ptr() as usize,
+        control.len(),
+        0,
+    ];
+    let n = syscall(RECVMSG, [fd, msg.as_mut_ptr() as usize, flags, 0, 0, 0]);
+    let mut fds = [0u32; 4];
+    let mut k = 0;
+    // `msg_controllen` counts the padding; `cmsg_len` the descriptors.
+    let len = u64::from_le_bytes(control[..8].try_into().unwrap_or_default()) as usize;
+    if n >= 0 && msg[5] >= 16 && len >= 16 {
+        k = ((len - 16) / 4).min(4);
+        for (i, f) in fds.iter_mut().enumerate().take(k) {
+            *f = u32::from_le_bytes(
+                control[16 + 4 * i..20 + 4 * i]
+                    .try_into()
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    (n, fds, k, msg[6] as u32)
+}
+
+/// A read of `fd` that does not wait: its length, 0 at end of file, or
+/// the error (`-11` if it would wait).
+fn read_now(fd: usize) -> isize {
+    let mut buf = [0u8; 64];
+    syscall(
+        RECVFROM,
+        [fd, buf.as_mut_ptr() as usize, buf.len(), MSG_DONTWAIT, 0, 0],
+    )
+}
+
+/// What a call returned, as printed: the error, or 0.
+fn err(r: isize) -> isize {
+    r.min(0)
+}
+
+fn is_open(fd: usize) -> bool {
+    syscall(nr::FCNTL, [fd, F_GETFD, 0, 0, 0, 0]) >= 0
+}
+
+fn leak() {
+    let ch = endpoint(b"leak");
+    let links = [endpoint(b"link"), endpoint(b"link"), endpoint(b"link")];
+    let numbers = links.map(|f| f as u8);
+    check(write(ch, &numbers) == 3, "send the numbers");
+    check(write(links[0], b"mine") == 4, "send");
+    let mut buf = [0u8; 64];
+    show(links[0], b"reply ", &mut buf);
+    show(ch, b"forger ", &mut buf);
+}
+
+fn forge(mut at: usize) {
+    let ch = endpoint(b"leak");
+    print(b"open");
+    for fd in 0..1024 {
+        if is_open(fd) {
+            print_number(b" ", fd as isize, b"");
+        }
+    }
+    print(b"\n");
+    let mut numbers = [0u8; 16];
+    let n = read(ch, &mut numbers);
+    check(n > 0, "the numbers");
+    for &fd in &numbers[..n as usize] {
+        let fd = fd as usize;
+        print_number(b"fd ", fd as isize, b"");
+        if is_open(fd) {
+            print(b" own\n");
+            continue;
+        }
+        let mut buf = [0u8; 8];
+        print_number(b" write ", err(write(fd, b"forged")), b"");
+        print_number(b" read ", err(read(fd, &mut buf)), b"");
+        print_number(b" pass ", err(send_fds(ch, b"x", &[fd as u32])), b"\n");
+    }
+    while let Some(g) = arg(at) {
+        at += 1;
+        let mut path = [0u8; 128];
+        print(b"grant ");
+        print(g);
+        print_number(b" cell ", err(open_handle(g, 0)), b"");
+        print_number(
+            b" chan ",
+            err(open(rhizo_path(&mut path, &[b"chan/", g]), O_RDWR)),
+            b"",
+        );
+        print_number(b" connect ", err(connect(g)), b"\n");
+    }
+    let mut path = [0u8; 128];
+    let create = open(rhizo_path(&mut path, &[b"chan/forged"]), O_RDWR | O_CREAT);
+    let mut path = [0u8; 128];
+    let p = rhizo_path(&mut path, &[b"cell"]);
+    let mkdir = syscall(MKDIRAT, [AT_FDCWD, p.as_ptr() as usize, 0o755, 0, 0, 0]);
+    let (mut from, mut to) = ([0u8; 128], [0u8; 128]);
+    let from = rhizo_path(&mut from, &[b"chan/leak"]);
+    let to = rhizo_path(&mut to, &[b"chan/link"]);
+    let rename = syscall(
+        RENAMEAT,
+        [
+            AT_FDCWD,
+            from.as_ptr() as usize,
+            AT_FDCWD,
+            to.as_ptr() as usize,
+            0,
+            0,
+        ],
+    );
+    print_number(b"create ", err(create), b"");
+    print_number(b" mkdir ", err(mkdir), b"");
+    print_number(b" rename ", err(rename), b"\n");
+    check(write(ch, b"done") == 4, "done");
+}
+
+fn give(carry: &[u8], label: &[u8]) {
+    let ch = endpoint(carry);
+    let fd = endpoint(label);
+    print_number(b"give ", send_fds(ch, b"take", &[fd as u32]), b"");
+    print_number(b" read ", err(read_now(fd)), b"");
+    print_number(b" pass ", err(send_fds(fd, b"x", &[ch as u32])), b"\n");
+    let mut buf = [0u8; 64];
+    let (n, fds, k, _) = recv_fds(ch, &mut buf, 0);
+    check(n > 0, "a message back");
+    print_number(b"back ", k as isize, b"");
+    if k > 0 {
+        print_number(b" read ", err(read_now(fds[0] as usize)), b"");
+    }
+    print(b"\n");
+    wait();
+}
+
+fn take(carry: &[u8]) {
+    let ch = endpoint(carry);
+    let mut buf = [0u8; 64];
+    let (n, fds, k, _) = recv_fds(ch, &mut buf, 0);
+    check(n > 0 && k == 1, "a handle");
+    let fd = fds[0] as usize;
+    print_number(b"took ", k as isize, b"");
+    print_number(b" read ", err(read_now(fd)), b"");
+    print_number(b" pass ", err(send_fds(fd, b"x", &[ch as u32])), b"");
+    print_number(b" write ", write(fd, b"x"), b"");
+    print_number(b" back ", send_fds(ch, b"back", &[fd as u32]), b"\n");
+    wait();
+}
+
+/// Tries to send `fd`, which is no handle, on `ch`, and prints `what R`.
+fn try_send(ch: usize, what: &[u8], fd: isize) {
+    check(fd >= 0, "a descriptor to send");
+    print(what);
+    print_number(b" ", err(send_fds(ch, b"x", &[fd as u32])), b"\n");
+}
+
+fn smuggle(carry: &[u8], outside: Option<&[u8]>) {
+    let ch = endpoint(carry);
+    let listener = tcp_socket(0);
+    check(tcp_listen(listener as usize, 0) == 0, "listen");
+    let port = local_port(listener as usize);
+    let client = tcp_socket(0);
+    check(tcp_connect(client as usize, port) == 0, "connect");
+    let accepted = syscall(nr::ACCEPT4, [listener as usize, 0, 0, 0, 0, 0]);
+    let udp = syscall(nr::SOCKET, [2, 2, 0, 0, 0, 0]);
+    let mut pipe = [0i32; 2];
+    syscall(nr::PIPE2, [pipe.as_mut_ptr() as usize, 0, 0, 0, 0, 0]);
+    let file = open(b"/smuggled\0", O_RDWR | O_CREAT);
+    let epoll = syscall(nr::EPOLL_CREATE1, [0; 6]);
+    let event = syscall(EVENTFD2, [0; 6]);
+    let mut path = [0u8; 128];
+    let inbox = open(rhizo_path(&mut path, &[b"inbox"]), O_RDWR);
+    let mut path = [0u8; 128];
+    let generation = open(rhizo_path(&mut path, &[b"generation"]), 0);
+    let unix = syscall(nr::SOCKET, [AF_UNIX, SOCK_SEQPACKET, 0, 0, 0, 0]);
+    for (what, fd) in [
+        (&b"tcp"[..], client),
+        (b"listener", listener),
+        (b"accepted", accepted),
+        (b"udp", udp),
+        (b"pipe", pipe[0] as isize),
+        (b"file", file),
+        (b"epoll", epoll),
+        (b"eventfd", event),
+        (b"inbox", inbox),
+        (b"generation", generation),
+        (b"unconnected", unix),
+    ] {
+        try_send(ch, what, fd);
+    }
+    if let Some(to) = outside {
+        let s = tcp_socket(0);
+        let addr = address(to);
+        let r = syscall(
+            nr::CONNECT,
+            [s as usize, addr.as_ptr() as usize, 16, 0, 0, 0],
+        );
+        check(r == 0, "connect outside");
+        try_send(ch, b"outside", s);
+    }
+    // A handle with a socket: neither goes.
+    let other = endpoint(carry);
+    print_number(
+        b"mixed ",
+        err(send_fds(ch, b"x", &[other as u32, client as u32])),
+        b"\n",
+    );
+    check(write(ch, b"end") == 3, "end");
+    wait();
+}
+
+/// A `sockaddr_in` for `ADDR:PORT`, as written in `text`.
+fn address(text: &[u8]) -> [u8; 16] {
+    let mut parts = text.splitn(2, |&b| b == b':');
+    let (ip, port) = (parts.next().unwrap_or_default(), parts.next());
+    let mut addr = loopback(port.map_or(0, number) as u16);
+    for (o, part) in addr[4..8].iter_mut().zip(ip.split(|&b| b == b'.')) {
+        *o = number(part) as u8;
+    }
+    addr
+}
+
+fn count(carry: &[u8]) {
+    let ch = endpoint(carry);
+    let mut buf = [0u8; 64];
+    loop {
+        let (n, _, k, flags) = recv_fds(ch, &mut buf, 0);
+        check(n >= 0, "a message");
+        if n == 0 {
+            print(b"eof\n");
+            return;
+        }
+        print(&buf[..n as usize]);
+        print_number(b" fds ", k as isize, b"");
+        print_number(b" flags ", flags as isize, b"\n");
+        if &buf[..n as usize] == b"end" {
+            return;
+        }
+    }
+}
+
+fn pass(carry: &[u8], label: &[u8], times: usize) {
+    let ch = endpoint(carry);
+    let fd = endpoint(label);
+    print(b"pass");
+    for _ in 0..times {
+        print_number(b" ", err(send_fds(ch, b"pass", &[fd as u32])), b"");
+    }
+    print(b"\n");
+    after(fd);
+}
+
+fn hold(carry: &[u8]) {
+    let ch = endpoint(carry);
+    let mut buf = [0u8; 64];
+    let (n, fds, k, _) = recv_fds(ch, &mut buf, 0);
+    check(n > 0 && k == 1, "a handle");
+    print_number(b"took ", k as isize, b"\n");
+    wait();
+    let fd = fds[0] as usize;
+    print_number(b"held read ", err(read_now(fd)), b"");
+    print_number(b" write ", write(fd, b"x"), b"\n");
+    let (n, fds, k, _) = recv_fds(ch, &mut buf, MSG_DONTWAIT);
+    print_number(b"later ", if n < 0 { n } else { k as isize }, b"");
+    if k > 0 {
+        print_number(b" read ", err(read_now(fds[0] as usize)), b"");
+    }
+    print(b"\n");
+}
+
+/// Waits, then reads `fd` without waiting and writes it.
+fn after(fd: usize) {
+    wait();
+    print_number(b"after read ", err(read_now(fd)), b"");
+    print_number(b" write ", write(fd, b"x"), b"\n");
+}
+
 fn main() -> i32 {
     match arg(1) {
         Some(b"await") => match arg(2) {
@@ -446,6 +812,19 @@ fn run(at: usize) -> i32 {
         Some(b"answer") => answer(),
         Some(b"talk") => talk(label),
         Some(b"reply") => reply(label),
+        Some(b"leak") => leak(),
+        Some(b"forge") => forge(at + 1),
+        Some(b"give") => give(label, arg(at + 2).unwrap_or(b"")),
+        Some(b"take") => take(label),
+        Some(b"smuggle") => smuggle(label, arg(at + 2)),
+        Some(b"count") => count(label),
+        Some(b"pass") => pass(
+            label,
+            arg(at + 2).unwrap_or(b""),
+            number(arg(at + 3).unwrap_or(b"")),
+        ),
+        Some(b"hold") => hold(label),
+        Some(b"after") => after(endpoint(label)),
         _ => return 2,
     }
     0
