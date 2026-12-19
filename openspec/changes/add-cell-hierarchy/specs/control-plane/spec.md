@@ -98,6 +98,35 @@ grant, list and revoke handles (`rhizo reparent`, `policy`, `grant`,
 - **WHEN** the host grants a channel between two cells, they exchange a message, and the host revokes it
 - **THEN** the message arrives, and after the revocation both ends read end of file
 
+### Requirement: Saving a subtree
+`rhizo save --tree N FILE` (protocol 4: `save` with its tree flag,
+written only when set) SHALL send one bundle of cell `N`'s subtree, every
+cell of which SHALL be suspended: each member's snapshot with the member
+it is placed under, and the channels both of whose ends members hold,
+with their queued messages, leaving the cells as they were. A subtree
+holding a running cell or a template SHALL be refused, saying which.
+
+#### Scenario: A running member
+- **WHEN** `rhizo save --tree` names a cell whose child runs
+- **THEN** it is refused, naming the child, and no file is written
+
+### Requirement: Loading a subtree
+`rhizo load FILE` of a bundle SHALL load it whole or not at all, as
+running cells: its root the root of a new domain, every other member
+under its parent with its recorded limits and its policies narrowed to
+its parent's, the channels between members made again with their
+messages, each end granted by the host to the member that held it, and
+no other handle. A bundle SHALL NOT be loaded as a template, under a
+parent or with bindings.
+
+#### Scenario: A parent and its child travel whole
+- **WHEN** the `control` test step suspends a cell and its child, joined by a host channel with a message queued on it, saves them with `rhizo save --tree`, kills them and loads the file
+- **THEN** `rhizo load` names two running cells, `rhizo ps --tree` shows the second under the first, the child reads the queued message, and its answer reaches the parent over the channel
+
+#### Scenario: Refused bundles
+- **WHEN** `rhizo load` is given that bundle with `--template`, or with one byte changed
+- **THEN** each is refused with the reason, and no cell is loaded
+
 ### Requirement: Publishing templates
 `rhizo publish T [--attest]` (protocol 4, request `publish`) SHALL make
 template `T` a public object whose copies placed in any domain share its

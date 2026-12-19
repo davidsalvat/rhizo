@@ -486,6 +486,7 @@ impl Server {
             | Request::WriteFile { cell, .. }
             | Request::Input { cell, .. }
             | Request::Save { cell, .. }
+            | Request::SaveTree { cell, .. }
                 if !inside(self, *cell) =>
             {
                 return out(&format!("cell {cell}"));

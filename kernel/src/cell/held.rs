@@ -291,14 +291,12 @@ impl Host {
     /// the subtree's root first, parents before children): each member's
     /// exported snapshot with its place under the member that is its
     /// parent, and the channels both of whose ends members hold kept whole
-    /// with their messages (design D13, subtree snapshots). `None` if a
-    /// member's parent is no member (the root's excepted).
+    /// with their messages (design D13, subtree snapshots). The snapshots
+    /// stay as they were. `None` if a member's parent is no member (the
+    /// root's excepted).
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(
-            dead_code,
-            reason = "used by in-kernel tests until the protocol saves trees (task 2.7)"
-        )
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn bundle(&mut self, members: &mut [(u32, Snapshot)]) -> Option<Vec<u8>> {
         let ids: Vec<u32> = members.iter().map(|m| m.0).collect();
@@ -352,13 +350,20 @@ impl Host {
         });
         let mut out = Vec::with_capacity(members.len());
         for ((k, (_, snapshot)), parent) in members.iter_mut().enumerate().zip(parents) {
-            if !handles[k].is_empty() {
+            // Links and messages only in the bundle: the snapshot kept for
+            // a resume goes back to what it recorded.
+            let linked = handles[k].handles.iter().any(|h| h.link.is_some());
+            let recorded = linked.then(|| snapshot.handles());
+            if linked {
                 snapshot.set_handles(&handles[k]);
             }
             out.push((
                 parent,
                 snapshot.export(&DirectMap, crate::arch::mem::crc32c),
             ));
+            if let Some(recorded) = recorded {
+                snapshot.set_handles(&recorded);
+            }
         }
         Some(bundle::encode(
             user::MACHINE,
@@ -376,11 +381,8 @@ impl Host {
     /// rights and label recorded. All members or none; returns their
     /// identifiers in the bundle's order.
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(
-            dead_code,
-            reason = "used by in-kernel tests until the protocol loads trees (task 2.7)"
-        )
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn load_bundle(&mut self, bytes: &[u8]) -> Result<Vec<u32>, BundleError> {
         let mut members = bundle::decode(bytes, user::MACHINE, crate::arch::mem::crc32c)?;
@@ -393,6 +395,17 @@ impl Host {
             refused
         };
         for (parent, mut snapshot) in members.drain(..) {
+            // The root takes back the limits its children are carved from
+            // again: its quota held only its own share of them.
+            if parent.is_none() {
+                let (l, q) = (snapshot.tree().spec.limits, snapshot.state().quota);
+                snapshot.set_quota(Quota {
+                    memory: l.memory,
+                    cpu_ns: l.cpu_ns,
+                    sockets: l.sockets,
+                    ..q
+                });
+            }
             snapshot.cap_quota(Quota::DEFAULT);
             let kept = Recorded {
                 spec: snapshot.tree().spec,
@@ -437,7 +450,10 @@ impl Host {
                 ..spec
             };
             if self.place(ids[k], under, at, 0).is_err() {
-                self.kill_tree(ids[0], Actor::Host).ok();
+                // Members not yet placed are roots of their own: each ends.
+                for &id in ids.iter().rev() {
+                    self.kill_tree(id, Actor::Host).ok();
+                }
                 return Err(refused);
             }
         }
@@ -451,11 +467,8 @@ impl Host {
     /// host and a socket in place of the reset one its descriptor holds.
     /// A channel the budget cannot hold stays reset.
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(
-            dead_code,
-            reason = "used by in-kernel tests until the protocol loads trees (task 2.7)"
-        )
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     fn relink(&mut self, lives: &mut [(Option<u32>, Recorded, Box<Live>)]) {
         let links: Vec<u32> = lives
@@ -500,12 +513,24 @@ impl Host {
                 }
             }
             for (_, kept, live) in lives.iter_mut() {
-                let mut replaced = Vec::new();
+                let mut replaced: Vec<(usize, u32)> = Vec::new();
+                // The socket made for each record: a descriptor and an
+                // entry holding one end with the same rights and label
+                // share it, under one grant, as they did when saved.
+                let mut made_for: Vec<(&Handle, u32)> = Vec::new();
                 for h in &kept.handles.handles {
                     let (Some(link), Some(socket)) = (h.link, h.socket) else {
                         continue;
                     };
                     let Some(end) = end_of(link) else { continue };
+                    let same = |m: &&(&Handle, u32)| {
+                        m.0.link == h.link && m.0.rights == h.rights && m.0.label == h.label
+                    };
+                    if let Some(&(_, s)) = made_for.iter().find(same) {
+                        net.retain(s);
+                        replaced.push((socket as usize, s));
+                        continue;
+                    }
                     let ask = Ask {
                         rights: h.rights,
                         holder: live.cell.id,
@@ -517,7 +542,10 @@ impl Host {
                         continue;
                     };
                     match net.endpoint(end, g, h.rights) {
-                        Ok(s) => replaced.push((socket as usize, s)),
+                        Ok(s) => {
+                            made_for.push((h, s));
+                            replaced.push((socket as usize, s));
+                        }
                         Err(_) => {
                             let _ = grants.revoke(tree, Actor::Host, g, &mut |_, _| {});
                         }
@@ -536,11 +564,8 @@ impl Host {
 /// What a bundle's member keeps for its load besides its snapshot: the
 /// policies it recorded and its handles section.
 #[cfg_attr(
-    not(feature = "ktest"),
-    allow(
-        dead_code,
-        reason = "used by in-kernel tests until the protocol loads trees (task 2.7)"
-    )
+    not(any(feature = "ktest", feature = "control")),
+    allow(dead_code, reason = "used by in-kernel tests and the control kernel")
 )]
 struct Recorded {
     spec: rhizo_cap::Spec,

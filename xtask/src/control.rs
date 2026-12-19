@@ -2234,6 +2234,178 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             ok(&["kill", c])?; // forget it
         }
         let _ = std::fs::remove_file(&file);
+        // A subtree in one file (spec `control-plane`, "Saving a subtree"
+        // and "Loading a subtree", task 2.7a of `add-cell-hierarchy`): a
+        // cell and its child joined by a host channel, the parent's `ping`
+        // queued on it while the child waits for its `go`. The child is
+        // promoted at its parent's end (a policy the file keeps), so it
+        // ends on its own whichever of the two reads the channel's end
+        // first.
+        let member = |place: &[&str], mode: &[&str]| -> Result<String> {
+            let mut all = vec!["run", "handles", "--detach"];
+            all.extend_from_slice(place);
+            all.push("--");
+            all.extend_from_slice(mode);
+            ok(&all).map(started)
+        };
+        let parent = member(
+            &["--mem", "64M", "--sockets", "8", "--cells", "4"],
+            &["await", "chan/link", "talk", "link"],
+        )?;
+        let child = member(
+            &[
+                "--parent",
+                &parent,
+                "--mem",
+                "16M",
+                "--sockets",
+                "4",
+                "--cells",
+                "0",
+                "--on-parent-end",
+                "promote",
+            ],
+            &["await", "cell/go", "reply", "link"],
+        )?;
+        // `rhizo attach` while each step acts, then reads up to its line;
+        // with `to_end`, to the cell's end. Its lines go to the log, not as
+        // the chat's, which the transcript checks below read.
+        type Step<'a> = (&'a dyn Fn() -> Result, &'a str);
+        let attach = |cell: &str, steps: &[Step], to_end: bool| {
+            let attached = std::cell::RefCell::new(String::new());
+            let seen = (|| -> Result<String> {
+                let mut watch = Chat::start(rhizo, &state, &["attach", cell], &attached)?;
+                let mut seen = String::new();
+                for (act, end) in steps {
+                    act()?;
+                    seen += &watch.until(end)?;
+                }
+                if to_end {
+                    seen += &watch.finish()?.1;
+                }
+                Ok(seen)
+            })();
+            log.borrow_mut()
+                .push_str(&attached.borrow().replace("chat| ", "attach| "));
+            seen
+        };
+        let grant_link = || ok(&["grant", "channel", &parent, &child, "--label", "link"]).map(drop);
+        attach(&parent, &[(&grant_link, "sent")], false)
+            .map_err(|e| fail(&e, "`sent` once the parent's `ping` is on the channel"))?;
+        let bundle = files.join("tree.rhz");
+        let bundle_path = bundle.to_string_lossy().into_owned();
+        refused_with(
+            &["save", &parent, &bundle_path, "--tree"],
+            &format!("cell {parent} of the subtree is not suspended"),
+        )?;
+        must(
+            !bundle.exists(),
+            "a refused `rhizo save --tree` writes no file",
+            "no file",
+        )?;
+        ok(&["suspend", &parent, "--tree"])?;
+        let out = ok(&["save", &parent, &bundle_path, "--tree"])?;
+        must(
+            out.contains(&format!("saved {parent} to {bundle_path} (")),
+            "`rhizo save --tree` reports the file",
+            &format!("`saved {parent} to {bundle_path} (...)`"),
+        )?;
+        ok(&["kill", &parent, "--tree"])?;
+        for c in [&parent, &child] {
+            ok(&["kill", c])?; // forget it
+        }
+        let rows = |out: String| -> Vec<String> {
+            out.lines()
+                .filter(|l| l.starts_with(|c: char| c.is_ascii_digit()))
+                .map(String::from)
+                .collect()
+        };
+        let before = rows(ok(&["ps"])?);
+        refused_with(&["load", &bundle_path, "--template"], "a subtree's file")?;
+        let mut damaged = std::fs::read(&bundle).map_err(|e| e.to_string())?;
+        let at = damaged.len() / 2;
+        damaged[at] ^= 1;
+        let damaged_path = files.join("damaged-tree.rhz");
+        std::fs::write(&damaged_path, &damaged).map_err(|e| e.to_string())?;
+        refused_with(
+            &["load", &damaged_path.to_string_lossy()],
+            "checksum mismatch",
+        )?;
+        must(
+            rows(ok(&["ps"])?) == before,
+            "a refused bundle loads no cell",
+            "the same cells in `rhizo ps` as before",
+        )?;
+        let out = ok(&["load", &bundle_path])?;
+        let loaded: Vec<String> = out
+            .split_once(" as running cells [")
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .map(|(ids, _)| ids.split(", ").map(String::from).collect())
+            .unwrap_or_default();
+        let [p, c] = &loaded[..] else {
+            return Err(fail(
+                "`rhizo load` of a subtree's file names its two cells",
+                "`as running cells [P, C]`",
+            ));
+        };
+        let out = ok(&["ps", "--tree"])?;
+        must(
+            row(&out, p, 0, &["running"]) && row(&out, c, 2, &["running"]),
+            "a loaded subtree keeps the child under its parent",
+            &format!("`{p}` running, then `{c}` running two spaces in"),
+        )?;
+        let out = ok(&["grants"])?;
+        let ends_of = |cell: &str| {
+            out.lines()
+                .filter(|l| {
+                    l.contains("/run/rhizo/chan/link") && l.split_whitespace().nth(1) == Some(cell)
+                })
+                .count()
+        };
+        must(
+            ends_of(p) == 1 && ends_of(c) == 1,
+            "each loaded member holds its end of the channel under one grant from the host",
+            "one `chan/link` grant held by each",
+        )?;
+        let go = || -> Result {
+            ok(&[
+                "grant", "cell", p, "--to", c, "--rights", "observe", "--label", "go",
+            ])
+            .map(drop)
+        };
+        // Both ends end once the host revokes the grants on them.
+        let revoke = || -> Result {
+            let out = ok(&["grants"])?;
+            for l in out.lines().filter(|l| l.contains("/run/rhizo/chan/link")) {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                if w.len() > 1 && (w[1] == p || w[1] == c) {
+                    rhizo_run(&["revoke", w[0]])?; // one may have gone with another
+                }
+            }
+            Ok(())
+        };
+        let out = attach(p, &[(&go, "reply pong"), (&revoke, "then eof")], true).map_err(|e| {
+            fail(
+                &e,
+                "`reply pong` once the loaded child has its `go`, then `then eof`",
+            )
+        })?;
+        must(
+            out.contains("reply pong\nthen eof\n") && out.contains(" exited 0"),
+            "the loaded parent read the answer over the channel kept in the file",
+            "`reply pong`, `then eof` and `exited 0`",
+        )?;
+        let out = ok(&["attach", c])?;
+        must(
+            out.contains("got ping\nthen eof\n") && out.contains(" exited 0"),
+            "the loaded child read the message queued in the file",
+            "`got ping`, `then eof` and `exited 0`",
+        )?;
+        for cell in [p, c] {
+            ok(&["kill", cell])?; // forget it
+        }
+        let _ = std::fs::remove_file(&bundle);
+        let _ = std::fs::remove_file(&damaged_path);
         // The deny floor (spec `networking`, "Host services behind the
         // gateway"): a cell allowed everywhere connects to the host's other
         // service and to the model endpoint, as the guest reaches them; the

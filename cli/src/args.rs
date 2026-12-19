@@ -76,13 +76,17 @@ Commands:
                              no secret, though its cell used the network)
   withdraw <id>              End that: later copies placed in other domains
                              are full copies
-  save <id> <file>           Save a suspended cell or a template to a file
+  save <id> <file> [--tree]  Save a suspended cell or a template to a file
+                             (--tree: its subtree, every cell suspended,
+                             with the channels between them, in one file)
   load <file> [--template] [--bind <label>=<id>]... [options]
                              Load a saved file as a suspended cell, or as a
                              template, into this VM, placed as `run`'s;
                              --bind gives the cell handle it recorded as
                              <label> again, on cell <id>, when it resumes
-                             (a loaded cell holds no handle otherwise)
+                             (a loaded cell holds no handle otherwise); a
+                             subtree's file loads whole as running cells,
+                             its root a root
   grant cell <id> --to <holder> --rights <r,..> --label <name>
                              Give running cell <holder> a handle on cell
                              <id> as /run/rhizo/cell/<name>; rights:
@@ -203,6 +207,8 @@ pub enum Command {
     Save {
         id: u32,
         file: PathBuf,
+        /// The subtree in one file (`--tree`).
+        tree: bool,
     },
     Load {
         file: PathBuf,
@@ -386,13 +392,17 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             _ => return Err("usage: rhizo publish <id> [--attest]".into()),
         },
         "withdraw" => Command::Withdraw(id(args, "withdraw")?),
-        "save" => match args {
-            [id, file] => Command::Save {
-                id: number("cell", id)?,
-                file: PathBuf::from(file),
-            },
-            _ => return Err("usage: rhizo save <id> <file>".into()),
-        },
+        "save" => {
+            let tree = args.iter().any(|a| a == "--tree");
+            match args.iter().filter(|a| *a != "--tree").collect::<Vec<_>>()[..] {
+                [id, file] if args.len() <= 3 => Command::Save {
+                    id: number("cell", id)?,
+                    file: PathBuf::from(file),
+                    tree,
+                },
+                _ => return Err("usage: rhizo save <id> <file> [--tree]".into()),
+            }
+        }
         "load" => {
             let (args, bind) = binds(args)?;
             let (words, place, on) = split(&args, &["--template"], "load")?;
@@ -837,9 +847,20 @@ mod tests {
             command("save 7 agent.rhz"),
             Command::Save {
                 id: 7,
-                file: "agent.rhz".into()
+                file: "agent.rhz".into(),
+                tree: false,
             }
         );
+        for words in ["save 7 agent.rhz --tree", "save --tree 7 agent.rhz"] {
+            assert_eq!(
+                command(words),
+                Command::Save {
+                    id: 7,
+                    file: "agent.rhz".into(),
+                    tree: true,
+                }
+            );
+        }
         for words in ["load agent.rhz --template", "load --template agent.rhz"] {
             assert_eq!(
                 command(words),
@@ -862,6 +883,8 @@ mod tests {
         );
         assert!(parse_words("save 7").is_err());
         assert!(parse_words("save x f").is_err());
+        assert!(parse_words("save 7 f --tree --tree").is_err());
+        assert!(parse_words("save 7 --tree").is_err());
         assert!(parse_words("load").is_err());
         assert!(parse_words("load a b").is_err());
         assert_eq!(command("kill 7"), Command::Kill(7));

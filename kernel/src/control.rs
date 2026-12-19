@@ -23,7 +23,10 @@
 //! cells the host made and that ended, its moves, policies and limits, its
 //! grants and revocations, its scoped requests, and every refusal. The
 //! host grants, lists and revokes handles, and binds the labels of a
-//! loaded snapshot's cell handles (`grants`, task 2.7).
+//! loaded snapshot's cell handles (`grants`, task 2.7). A subtree whose
+//! cells are all suspended is saved as one bundle with the channels
+//! between its members, and a bundle is loaded whole (design D13, task
+//! 2.7a).
 
 mod grants;
 mod tree;
@@ -41,6 +44,7 @@ use rhizo_control::{
 };
 use rhizo_hal::CycleCounter;
 use rhizo_mm::FRAME_SIZE;
+use rhizo_snapshot::bundle::BundleError;
 use rhizo_snapshot::{FormatError, Snapshot};
 
 /// How often the boot CPU looks at the control channel while it has
@@ -533,13 +537,24 @@ impl Server {
                 }
             }
             Request::Save { cell, host } => self.save(cell, host),
+            Request::SaveTree { cell, host } => self.save_tree(cell, host),
             Request::Load {
                 size,
                 template,
                 host,
                 placement,
                 bind,
-            } => self.load(size, template, host, placement, bind),
+            } => {
+                // A bundle is loaded from here, past `load`'s frame: a
+                // debug build's stack holds the deeper path of its members.
+                let bytes = self.fetch(size, template, host, &placement, &bind)?;
+                match bytes.starts_with(rhizo_snapshot::bundle::MAGIC) {
+                    true => {
+                        self.load_tree(&bytes, template || !placement.is_root() || !bind.is_empty())
+                    }
+                    false => self.load(bytes, template, placement, bind),
+                }
+            }
             Request::Grant {
                 to,
                 object,
@@ -691,21 +706,21 @@ impl Server {
         Ok(Body::Bytes(bytes.len() as u64))
     }
 
-    /// Fetches a snapshot of `size` bytes from the host, validates it and
-    /// makes it a suspended cell or a template under the next identifier
-    /// (design D2 to D4 of `snapshots-on-disk`).
-    fn load(
+    /// Fetches the `size` bytes of a load from the host, once its
+    /// placement and bindings are checked (design D2 of
+    /// `snapshots-on-disk`).
+    fn fetch(
         &mut self,
         size: u64,
         template: bool,
         from: rhizo_control::Host,
-        placement: Placement,
-        bind: Vec<(Vec<u8>, u32)>,
-    ) -> Outcome {
+        placement: &Placement,
+        bind: &[(Vec<u8>, u32)],
+    ) -> Result<Vec<u8>, (Error, String)> {
         // A placement is checked before any byte moves; its parent again
         // when it applies. So are the cells labels are bound to.
         if !placement.is_root() {
-            self.target(&placement)?;
+            self.target(placement)?;
         }
         if !bind.is_empty() {
             if template {
@@ -716,7 +731,7 @@ impl Server {
                     ),
                 ));
             }
-            for (_, cell) in &bind {
+            for (_, cell) in bind {
                 self.node_of(*cell)?;
             }
         }
@@ -728,6 +743,19 @@ impl Server {
         self.host
             .fetch_bytes(from.ip, from.port, from.token, size, &mut bytes)
             .map_err(transfer)?;
+        Ok(bytes)
+    }
+
+    /// Validates the snapshot `bytes` and makes it a suspended cell or a
+    /// template under the next identifier (design D2 to D4 of
+    /// `snapshots-on-disk`).
+    fn load(
+        &mut self,
+        bytes: Vec<u8>,
+        template: bool,
+        placement: Placement,
+        bind: Vec<(Vec<u8>, u32)>,
+    ) -> Outcome {
         let mut snapshot =
             Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crate::arch::mem::crc32c)
                 .map_err(|e| (Error::BadSnapshot, describe(e)))?;
@@ -794,6 +822,93 @@ impl Server {
             );
         }
         Ok(Body::Cell(id))
+    }
+
+    /// Sends a bundle of the subtree of `target` to the host: every cell
+    /// of it suspended, each member's snapshot with its place and the
+    /// channels between members (design D13 of `add-cell-hierarchy`,
+    /// subtree snapshots). The cells stay as they were.
+    fn save_tree(&mut self, target: u32, to: rhizo_control::Host) -> Outcome {
+        let top = self.node_of(target)?;
+        let sub = self.host.tree().subtree(top).map_err(tree::tree_error)?;
+        // The entries of the members, parents first, as the bundle has them.
+        let mut at = Vec::with_capacity(sub.len());
+        let mut size = 0u64;
+        for &c in &sub {
+            let k = self.cells.iter().position(|e| e.cell == c);
+            match k.map(|k| (k, &self.cells[k].place)) {
+                Some((k, Place::Suspended(s))) => {
+                    size += s.heap_bytes() as u64 + s.shared_bytes();
+                    at.push(k);
+                }
+                _ => {
+                    return Err((
+                        Error::NotSuspended,
+                        format!(
+                            "cell {} of the subtree is not suspended: suspend the subtree \
+                             first (`suspend --tree`)",
+                            self.host_id(c)
+                        ),
+                    ));
+                }
+            }
+        }
+        if !cell::cells_may_take(size) {
+            return Err((Error::NoMemory, String::from("the file does not fit")));
+        }
+        let mut members = Vec::with_capacity(at.len());
+        for &k in &at {
+            let e = &mut self.cells[k];
+            if let Place::Suspended(s) =
+                core::mem::replace(&mut e.place, Place::Ended(State::Killed))
+            {
+                members.push((e.cell, s));
+            }
+        }
+        let bytes = self.host.bundle(&mut members);
+        for (&k, (_, s)) in at.iter().zip(members) {
+            self.cells[k].place = Place::Suspended(s);
+        }
+        let bytes = bytes.ok_or((Error::NoMemory, String::from("the file does not fit")))?;
+        self.host
+            .send_bytes(to.ip, to.port, to.token, &bytes)
+            .map_err(transfer)?;
+        Ok(Body::Bytes(bytes.len() as u64))
+    }
+
+    /// Loads `bytes`, a bundle, whole or not at all: its members run under
+    /// the next identifiers, its root a root (design D13 of
+    /// `add-cell-hierarchy`). Refused if the load asked for more (`more`:
+    /// a template, a placement or bindings).
+    fn load_tree(&mut self, bytes: &[u8], more: bool) -> Outcome {
+        if more {
+            return Err((
+                Error::Invalid,
+                String::from(
+                    "a subtree's file loads as running cells, its root a root: no --template, \
+                     placement or --bind",
+                ),
+            ));
+        }
+        let cells = self.host.load_bundle(bytes).map_err(|e| {
+            let why = match e {
+                BundleError::Bundle(FormatError::BadTree) => {
+                    String::from("its tree is malformed, or a member does not fit under its parent")
+                }
+                BundleError::Bundle(FormatError::Version(v)) => format!(
+                    "bundle format version {v}; this kernel reads version {}",
+                    rhizo_snapshot::bundle::VERSION
+                ),
+                BundleError::Bundle(e) => describe(e),
+                BundleError::Member(k, e) => format!("member {k}: {}", describe(e)),
+            };
+            (Error::BadSnapshot, why)
+        })?;
+        let ids = cells
+            .into_iter()
+            .map(|c| self.add(b"loaded".to_vec(), c))
+            .collect();
+        Ok(Body::Cells(ids))
     }
 
     /// Writes into a cell's standard input, or closes it (design D1 of
@@ -1005,6 +1120,7 @@ fn about(request: &Request) -> (&'static str, u32) {
         Request::WriteFile { cell, .. } => ("write file", *cell),
         Request::Input { cell, .. } => ("input", *cell),
         Request::Save { cell, .. } => ("save", *cell),
+        Request::SaveTree { cell, .. } => ("save --tree", *cell),
         Request::Publish { cell, .. } => ("publish", *cell),
         Request::Withdraw(cell) => ("withdraw", *cell),
         Request::Grant { to, .. } => ("grant to", *to),

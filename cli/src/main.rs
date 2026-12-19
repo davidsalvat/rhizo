@@ -119,7 +119,7 @@ fn main() -> ExitCode {
                 println!("withdrew template {id} in {}", reply.timing());
                 Ok(())
             }
-            Command::Save { id, file } => save(&mut Client::connect(&dir)?, id, &file),
+            Command::Save { id, file, tree } => save(&mut Client::connect(&dir)?, id, &file, tree),
             Command::Load {
                 file,
                 template,
@@ -499,13 +499,17 @@ fn attach_to(client: &mut Client, id: u32, watch: Option<u32>) -> Result<(), Str
     }
 }
 
-/// `rhizo save`: the snapshot comes over TCP through the VM's network card
-/// (design D2 of `snapshots-on-disk`), and is written once all came.
-fn save(client: &mut Client, id: u32, file: &std::path::Path) -> Result<(), String> {
+/// `rhizo save`: the snapshot, or with `tree` the bundle of the subtree,
+/// comes over TCP through the VM's network card (design D2 of
+/// `snapshots-on-disk`), and is written once all came.
+fn save(client: &mut Client, id: u32, file: &std::path::Path, tree: bool) -> Result<(), String> {
     let transfer = xtask::control::Transfer::new(Vmm::parse(&client.info.vmm)?)?;
     let host = transfer.host;
     let received = transfer.receive();
-    let reply = client.call(&Request::Save { cell: id, host })?;
+    let reply = client.call(&match tree {
+        true => Request::SaveTree { cell: id, host },
+        false => Request::Save { cell: id, host },
+    })?;
     let bytes = received.join().map_err(|_| "the transfer panicked")??;
     if reply.body != Body::Bytes(bytes.len() as u64) {
         return Err(format!(
@@ -556,17 +560,16 @@ fn load(
         })
         .map_err(|e| format!("{}: {e}", file.display()))?;
     sent.join().map_err(|_| "the transfer panicked")??;
-    let &Body::Cell(cell) = &reply.body else {
-        return Err(format!("unexpected reply {:?}", reply.body));
+    let what = match (&reply.body, template) {
+        (Body::Cell(cell), true) => format!("template {cell}"),
+        (Body::Cell(cell), false) => format!("suspended cell {cell}"),
+        // A subtree's file (design D13 of `add-cell-hierarchy`).
+        (Body::Cells(cells), _) => format!("running cells {cells:?}"),
+        _ => return Err(format!("unexpected reply {:?}", reply.body)),
     };
     println!(
-        "loaded {} as {} {cell} ({}) in {}, {}",
+        "loaded {} as {what} ({}) in {}, {}",
         file.display(),
-        if template {
-            "template"
-        } else {
-            "suspended cell"
-        },
         size(n),
         reply.timing(),
         rate(n, reply.round_trip)

@@ -50,8 +50,8 @@
 //!   (looking every millisecond, at most a minute, then prints `timeout`
 //!   and ends), then does what `MODE ARGS...` does;
 //! - `talk LABEL`: sends `ping` on its channel endpoint `chan/LABEL`,
-//!   prints `reply M` of the answer, then `then eof` once the channel ends
-//!   (`then M` if a message comes instead);
+//!   prints `sent`, then `reply M` of the answer, then `then eof` once the
+//!   channel ends (`then M` if a message comes instead);
 //! - `reply LABEL`: reads a message on its endpoint `chan/LABEL`, prints
 //!   `got M`, answers `pong`, then prints `then eof` once the channel ends.
 //!
@@ -455,6 +455,7 @@ fn endpoint(label: &[u8]) -> usize {
 fn talk(label: &[u8]) {
     let ch = endpoint(label);
     check(write(ch, b"ping") == 4, "send");
+    print(b"sent\n");
     let mut buf = [0u8; 64];
     check(show(ch, b"reply ", &mut buf) > 0, "a reply");
     show(ch, b"then ", &mut buf);
