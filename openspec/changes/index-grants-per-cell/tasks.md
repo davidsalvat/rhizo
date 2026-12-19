@@ -19,4 +19,4 @@
 
 ## 4. Checks
 
-- [ ] 4.1 Verify `openspec validate index-grants-per-cell --strict`, `cargo xtask check`, `cargo xtask ci` on both architectures and CI on the pull request
+- [x] 4.1 Verify `openspec validate index-grants-per-cell --strict`, `cargo xtask check`, `cargo xtask ci` on both architectures and CI on the pull request (#184, green at `2416fb4`)

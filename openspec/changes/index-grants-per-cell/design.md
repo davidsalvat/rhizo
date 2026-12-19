@@ -140,7 +140,10 @@ benchmark's code, not the kernel's: main with only this change's
 benchmark applied counts the same 7,421, and this change without the
 benchmark's channel calls counts main's 7,393; the benchmark runs after
 those figures, so it is code placement in the AArch64 image, not work.
-x86_64 counts main's.
+x86_64 counts main's. The AArch64 job of this change's CI run, which builds on an ARM
+runner, counts main's 7,393 for `cell.loopback_rtt_insns`, and
+`cell.crowded_{fork,kill,suspend,resume}_insns` of 34,528, 13,664,
+77,888 and 15,088; the x86_64 job counts the figures above.
 
 The server load (`cargo xtask bench --workload server --runs 1 --vmm
 qemu-virt --no-reference`, AArch64 under TCG on a shared 4-CPU host
