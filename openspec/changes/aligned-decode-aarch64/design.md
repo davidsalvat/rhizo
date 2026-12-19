@@ -155,7 +155,11 @@ from 5,305 to 2,896 and the ELF headers `cell.spawn_insns` from 7,010 to
 took `cell.tcp_resume_insns` from 46,641 to 45,481. x86_64 gains too: one
 bounds check per record instead of one per field.
 
-`bench/baseline.json` takes CI's figures for the metrics that improve
-(`ci` and `ci-arm`); none is raised. `ci-arm` gains baselines for
-`cell.resume_insns` and `cell.tcp_resume_insns`, which it did not gate
-yet, so the AArch64 gain is held.
+`bench/baseline.json` takes CI's figures (the instruction-count jobs of
+this change's pull request) for the metrics that improve with it, in `ci`
+and `ci-arm`; none is raised. The AArch64 CI job does not measure the
+resume figures (its `ci-arm` results hold the spawn, run, fork, switch and
+workload counts only), so `cell.resume_insns` and
+`cell.tcp_resume_insns` on AArch64 are measured locally, as above, and
+held by the scenario of spec `snapshots`; gating them in CI is a change to
+that job, not to the decoders.

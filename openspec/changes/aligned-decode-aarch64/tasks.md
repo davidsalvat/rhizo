@@ -14,5 +14,5 @@
 ## 3. Benchmarks
 
 - [x] 3.1 `cargo xtask bench --icount-only --check` on both architectures with no metric over its gate (D5); verify the figures are recorded in `design.md`
-- [ ] 3.2 `bench/baseline.json` lowered to CI figures for the metrics that improve; verify the CI benchmark jobs pass
+- [x] 3.2 `bench/baseline.json` lowered to CI figures for the metrics that improve; verify the CI benchmark jobs pass
 - [x] 3.3 `openspec validate aligned-decode-aarch64 --strict`; `cargo xtask ci` and `cargo xtask --arch x86_64 ci`
