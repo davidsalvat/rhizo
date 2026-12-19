@@ -237,7 +237,9 @@ pub(super) fn run_slice(
                 }
                 Trap::Fault(fault)
                     if fault.missing_page().is_some_and(|addr| {
-                        grow_stack(&pt, &mut cell_frames(&live.frames), addr)
+                        sharing(live.shares, || {
+                            grow_stack(&pt, &mut cell_frames(&live.frames), addr)
+                        })
                     }) =>
                 {
                     continue;

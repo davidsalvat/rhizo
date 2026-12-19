@@ -252,7 +252,10 @@ impl GangCell {
                 }
                 return true;
             }
-            if grow_stack(&pt, &mut cell_frames(&live.frames), addr) || back_wx(live, &pt, addr) {
+            if sharing(live.shares, || {
+                grow_stack(&pt, &mut cell_frames(&live.frames), addr)
+            }) || back_wx(live, &pt, addr)
+            {
                 return true;
             }
             if pt.translate(&DirectMap, addr).is_some() {

@@ -106,7 +106,9 @@ pub(super) fn instruction(pt: &PageTable<Format>, pc: u64) -> Option<u32> {
 }
 
 /// Grows the stack of the cell with tables `pt` to cover `addr` (design D5
-/// of `add-cpython`), if memory allows.
+/// of `add-cpython`), if memory allows. Its tables may be shared with a
+/// fork's: callers hold [`SHARING`] when the cell shares (design D3 of
+/// `lazy-cell-stack`).
 pub(super) fn grow_stack(pt: &PageTable<Format>, frames: &mut impl Frames, addr: u64) -> bool {
     let _p = cost::scope(Part::Fault);
     let room = frames
