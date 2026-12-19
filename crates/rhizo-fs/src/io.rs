@@ -462,7 +462,7 @@ impl Tables {
 
     fn poll_target(&self, target: Target, socket: &dyn Fn(u32) -> u32, nested: bool) -> u32 {
         match target {
-            Target::Console | Target::Inode(_) => IN | OUT,
+            Target::Console | Target::Inode(_) | Target::View(_) | Target::Revoked => IN | OUT,
             Target::Socket(h) => socket(h),
             Target::Pipe(i, write) => {
                 let Object::Pipe {
@@ -535,7 +535,7 @@ impl Tables {
         if fd == epfd {
             return Err(Error::Invalid);
         }
-        if let Target::Inode(_) = target {
+        if let Target::Inode(_) | Target::View(_) | Target::Revoked = target {
             return Err(Error::Perm); // regular files and directories
         }
         self.changes += 1;
@@ -598,9 +598,12 @@ impl Tables {
     /// `bind` of a Unix socket: creates a file of type socket at `path`
     /// holding `name` (`Exists` if the path exists).
     pub fn bind_name(&mut self, dirfd: Option<Fd>, path: &[u8], name: u64) -> Result<()> {
+        if let view::Route::View { .. } = self.route(dirfd, path)? {
+            return Err(Error::Perm); // a volume holds files and directories only
+        }
         let (dir, last) = self.parent_of(dirfd, path)?;
         let last = last.ok_or(Error::Exists)?;
-        if self.kept_dir(dir) {
+        if self.kept_dir(dir) || self.snapshot_of(dir).is_some() {
             return Err(Error::ReadOnly);
         }
         let Node::Dir { entries, .. } = &self.inode(dir).node else {
@@ -620,6 +623,9 @@ impl Tables {
     /// The name number of the Unix socket file at `path` (`Refused` if
     /// the file is not a socket).
     pub fn socket_name(&self, dirfd: Option<Fd>, path: &[u8]) -> Result<u64> {
+        if let view::Route::View { .. } = self.route(dirfd, path)? {
+            return Err(Error::Refused);
+        }
         match self.inode(self.lookup(dirfd, path)?).node {
             Node::Socket(name) if name != 0 => Ok(name),
             _ => Err(Error::Refused),

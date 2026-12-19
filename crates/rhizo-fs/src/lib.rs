@@ -9,6 +9,9 @@
 //! and a list of reference-counted 4 KiB blocks. Cloning an [`Fs`] (a fork)
 //! costs one count per inode; a later change makes private only what it
 //! touches (`Arc::make_mut`). Nothing here reads a clock or touches hardware.
+//!
+//! A cell's tree can hold views of another's files (module `view`): copies
+//! of a subtree, or volumes shared with their owner.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -17,6 +20,7 @@ extern crate alloc;
 mod codec;
 mod io;
 mod rhizo;
+mod view;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -28,6 +32,8 @@ pub use codec::Base;
 pub use codec::DecodeError;
 pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
 pub use rhizo::{Kept, Place};
+use view::Route;
+pub use view::{Lock, Subtree, Volume};
 
 /// Inode number (index in the inode table).
 pub type Ino = u32;
@@ -86,8 +92,12 @@ pub enum Error {
     NoDevice,
     /// The path names no socket (`ECONNREFUSED`).
     Refused,
-    /// The kernel keeps it: `/run/rhizo` (`EROFS`).
+    /// The kernel keeps it: `/run/rhizo`, or a read-only view (`EROFS`).
     ReadOnly,
+    /// Opened through a view since revoked (`EIO`).
+    Io,
+    /// Across a view's boundary (`EXDEV`).
+    CrossDevice,
 }
 
 impl Error {
@@ -96,6 +106,7 @@ impl Error {
         match self {
             Error::Perm => 1,
             Error::NotFound => 2,
+            Error::Io => 5,
             Error::NoDevice => 6,
             Error::Again => 11,
             Error::Pipe => 32,
@@ -104,6 +115,7 @@ impl Error {
             Error::BadFd => 9,
             Error::Busy => 16,
             Error::Exists => 17,
+            Error::CrossDevice => 18,
             Error::NotDir => 20,
             Error::IsDir => 21,
             Error::Invalid => 22,
@@ -241,6 +253,11 @@ enum Target {
     Epoll(u32),
     /// A socket handle of the kernel (`rhizo-net`), opaque here.
     Socket(u32),
+    /// A file or directory of a live view (an index of the cell's
+    /// [`view::Views`]).
+    View(u32),
+    /// Opened through a view since revoked: everything fails with `EIO`.
+    Revoked,
 }
 
 /// An open file description, shared by duplicated descriptors.
@@ -370,6 +387,8 @@ pub struct Tables {
     dropped: Vec<(u32, Vec<u8>)>,
     /// `/run/rhizo` entries holding a socket ([`Kept::Socket`]).
     kept_sockets: u32,
+    /// Views mounted in the tree, once there is one (module `view`).
+    views: Option<Box<view::Views>>,
 
     /// Counts changes to pipes, event counters and `epoll` instances
     /// ([`Tables::changes`]).
@@ -408,6 +427,7 @@ impl Tables {
             rhizo: None,
             dropped: Vec::new(),
             kept_sockets: 0,
+            views: None,
 
             changes: 0,
         }
@@ -490,18 +510,24 @@ impl Tables {
 
     /// Frees description `d`.
     fn free_desc(&mut self, d: u32) {
-        if let Some(desc) = self.descs[d as usize].take()
-            && matches!(desc.target, Target::Socket(_))
-        {
-            self.socket_descs -= 1;
+        match self.descs[d as usize].take().map(|d| d.target) {
+            Some(Target::Socket(_)) => self.socket_descs -= 1,
+            Some(Target::View(slot)) => self.drop_view_slot(slot),
+            _ => {}
         }
     }
 
     /// Kernel memory these tables hold for the cell, counted against its
     /// memory (design D4 of `add-cell-hierarchy`): its file blocks, shared
     /// ones included, and its names. A fork starts with its parent's.
+    /// The volumes of its live views it owns count too (design D11), and
+    /// views of others' files do not.
     pub fn charged(&self) -> u64 {
-        self.used * BLOCK as u64 + self.names
+        let own = self.used * BLOCK as u64 + self.names;
+        match self.views {
+            None => own,
+            Some(_) => own + self.owned_volumes(),
+        }
     }
 
     /// Open socket descriptions: each holds a socket of the kernel, which
@@ -543,6 +569,10 @@ impl Tables {
             Target::Event(_) => Kind::Event,
             Target::Epoll(_) => Kind::Epoll,
             Target::Socket(_) => Kind::Socket,
+            Target::View(_) | Target::Revoked => {
+                let file = self.through(fd)?.ok_or(Error::Io)?;
+                return file.with(|t, fd| t.kind(fd));
+            }
         })
     }
 
@@ -593,6 +623,7 @@ impl Tables {
         };
         match part {
             b"." => Ok(dir),
+            b".." if self.views.is_some() && self.mount_root(dir) => Ok(dir),
             b".." => Ok(*parent),
             name => {
                 let ino = *entries.get(name).ok_or(Error::NotFound)?;
@@ -665,6 +696,15 @@ impl Tables {
         flags: OpenFlags,
         access: u32,
     ) -> Result<Fd> {
+        if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
+            return self.open_view(mount, base, rest, flags, access);
+        }
+        if self.views.is_some() && (flags.write || flags.truncate || flags.create) {
+            let (dir, _) = self.parent_of(dirfd, path)?;
+            if self.snapshot_of(dir).is_some() {
+                return Err(Error::ReadOnly);
+            }
+        }
         let ino = match self.lookup(dirfd, path) {
             Ok(_) if flags.create && flags.exclusive => return Err(Error::Exists),
             Ok(ino) => ino,
@@ -762,7 +802,7 @@ impl Tables {
             match target {
                 Target::Inode(ino) => self.maybe_free(ino),
                 Target::Socket(h) => self.released.push(h),
-                Target::Console => {}
+                Target::Console | Target::View(_) | Target::Revoked => {}
                 Target::Pipe(..) | Target::Event(_) | Target::Epoll(_) => {
                     self.drop_end(target);
                 }
@@ -843,6 +883,16 @@ impl Tables {
     /// Where a read on `fd` starts: `offset`, or the description's offset.
     /// Fails for descriptors that cannot be read as a file.
     pub fn read_position(&self, fd: Fd, offset: Option<u64>) -> Result<u64> {
+        if self.views.is_some()
+            && let Some(file) = self.through(fd)?
+        {
+            let desc = self.desc(fd)?;
+            file.with(|t, fd| t.file_of(fd).map(|_| ()))?;
+            if desc.flags & 3 == 1 {
+                return Err(Error::BadFd); // O_WRONLY
+            }
+            return Ok(offset.unwrap_or(desc.offset));
+        }
         let (_, _, desc) = self.file_of(fd)?;
         if desc.flags & 3 == 1 {
             return Err(Error::BadFd); // O_WRONLY
@@ -854,8 +904,21 @@ impl Tables {
     /// description's offset. Fails for descriptors not open for writing as a
     /// file.
     pub fn write_position(&self, fd: Fd, offset: Option<u64>) -> Result<u64> {
+        let through = match self.views {
+            Some(_) => self.through(fd)?,
+            None => None,
+        };
         if self.desc(fd)?.flags & 3 == 0 {
             return Err(Error::BadFd); // O_RDONLY (directories included)
+        }
+        if let Some(file) = through {
+            let desc = self.desc(fd)?;
+            let size = file.with(|t, fd| t.file(fd).map(|(_, size)| size))?;
+            return Ok(match offset {
+                Some(at) => at,
+                None if desc.flags & O_APPEND_FLAG != 0 => size,
+                None => desc.offset,
+            });
         }
         let (_, file, desc) = self.file_of(fd)?;
         Ok(match offset {
@@ -883,6 +946,11 @@ impl Tables {
         drain: impl FnOnce(&[u8]) -> bool,
     ) -> Result<Option<usize>> {
         const HOLE: Block = [0; BLOCK];
+        if self.views.is_some()
+            && let Some(file) = self.through(fd)?
+        {
+            return file.with(|t, fd| t.read_with(fd, at, len, drain));
+        }
         let (_, file, _) = self.file_of(fd)?;
         let (b, off) = (at as usize / BLOCK, at as usize % BLOCK);
         let n = file
@@ -902,6 +970,11 @@ impl Tables {
     /// Whether file `fd` has a block holding byte `at` (a write there takes
     /// no new one).
     pub fn holds_block(&self, fd: Fd, at: u64) -> bool {
+        if self.views.is_some()
+            && let Ok(Some(file)) = self.through(fd)
+        {
+            return file.with(|t, fd| t.holds_block(fd, at));
+        }
         self.file_of(fd).is_ok_and(|(_, file, _)| {
             file.blocks
                 .get((at / BLOCK as u64) as usize)
@@ -919,6 +992,11 @@ impl Tables {
         len: usize,
         fill: impl FnOnce(&mut [u8]) -> bool,
     ) -> Result<Option<usize>> {
+        if self.views.is_some()
+            && let Some(file) = self.through(fd)?
+        {
+            return Self::write_view(file, at, len, fill);
+        }
         let (ino, file, _) = self.file_of(fd)?;
         let (b, off) = (at as usize / BLOCK, at as usize % BLOCK);
         let n = (BLOCK - off).min(len);
@@ -1010,6 +1088,10 @@ impl Tables {
                 Node::File(f) => f.size,
                 _ => 0,
             },
+            Target::View(_) | Target::Revoked => {
+                let file = self.through(fd)?.ok_or(Error::Io)?;
+                file.with(|t, fd| t.file(fd).map_or(0, |(_, size)| size))
+            }
             _ => return Err(Error::Invalid), // ESPIPE on Linux; checked by callers
         };
         let desc = self.desc_mut(fd)?;
@@ -1028,6 +1110,11 @@ impl Tables {
 
     /// `ftruncate`.
     pub fn truncate(&mut self, fd: Fd, size: u64) -> Result<()> {
+        if self.views.is_some()
+            && let Some(file) = self.through(fd)?
+        {
+            return file.with(|t, fd| t.truncate(fd, size));
+        }
         let (ino, _, desc) = self.file_of(fd)?;
         if desc.flags & 3 == 0 {
             return Err(Error::Invalid);
@@ -1100,11 +1187,17 @@ impl Tables {
             Target::Event(i) => object(i, Kind::Event),
             Target::Epoll(i) => object(i, Kind::Epoll),
             Target::Socket(h) => object(h, Kind::Socket),
+            Target::View(_) | Target::Revoked => {
+                return Self::fstat_view(self.through(fd)?.ok_or(Error::Io)?);
+            }
         })
     }
 
     /// The regular file `fd` is open on, and its size, for mapping it.
     pub fn file(&self, fd: Fd) -> Result<(Ino, u64)> {
+        if self.views.is_some() && self.through(fd)?.is_some() {
+            return Err(Error::NoDevice); // a live view's file is not mapped
+        }
         let (ino, file, _) = self.file_of(fd)?;
         Ok((ino, file.size))
     }
@@ -1112,6 +1205,9 @@ impl Tables {
     /// The regular file `path` names, and its size (to start a program
     /// from it).
     pub fn file_at(&self, path: &[u8]) -> Result<(Ino, u64)> {
+        if let Route::View { .. } = self.route(None, path)? {
+            return Err(Error::NoDevice); // nor started
+        }
         let ino = self.lookup(None, path)?;
         match &self.inode(ino).node {
             Node::File(f) => Ok((ino, f.size)),
@@ -1174,14 +1270,20 @@ impl Tables {
 
     /// `newfstatat` / `stat` by path.
     pub fn stat(&self, dirfd: Option<Fd>, path: &[u8]) -> Result<Stat> {
+        if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
+            return self.stat_view(mount, base, rest);
+        }
         Ok(self.stat_of(self.lookup(dirfd, path)?))
     }
 
     /// `mkdirat`.
     pub fn mkdir(&mut self, dirfd: Option<Fd>, path: &[u8]) -> Result<()> {
+        if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
+            return self.mkdir_view(mount, base, rest);
+        }
         let (dir, name) = self.parent_of(dirfd, path)?;
         let name = name.ok_or(Error::Exists)?;
-        if self.kept_dir(dir) {
+        if self.kept_dir(dir) || self.snapshot_of(dir).is_some() {
             return Err(Error::ReadOnly);
         }
         let Node::Dir { entries, .. } = &self.inode(dir).node else {
@@ -1203,6 +1305,9 @@ impl Tables {
 
     /// `unlinkat`: a file (`rmdir` false) or an empty directory (true).
     pub fn unlink(&mut self, dirfd: Option<Fd>, path: &[u8], rmdir: bool) -> Result<()> {
+        if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
+            return self.unlink_view(mount, base, rest, rmdir);
+        }
         let (dir, name) = self.parent_of(dirfd, path)?;
         let Some(name) = name else {
             return Err(if rmdir { Error::Busy } else { Error::IsDir });
@@ -1213,6 +1318,14 @@ impl Tables {
         let ino = *entries.get(name).ok_or(Error::NotFound)?;
         if self.kept_dir(dir) || Some(ino) == self.rhizo {
             return self.unlink_kept(dir, ino, rmdir);
+        }
+        if self.views.is_some() {
+            if self.mount_root(ino) {
+                return Err(Error::Busy);
+            }
+            if self.snapshot_of(dir).is_some() {
+                return Err(Error::ReadOnly);
+            }
         }
         match (&self.inode(ino).node, rmdir) {
             (Node::Dir { entries, .. }, true) if !entries.is_empty() => {
@@ -1243,6 +1356,11 @@ impl Tables {
         newdir: Option<Fd>,
         new: &[u8],
     ) -> Result<()> {
+        let from = self.route(olddir, old)?;
+        let to = self.route(newdir, new)?;
+        if matches!(from, Route::View { .. }) || matches!(to, Route::View { .. }) {
+            return self.rename_view(from, to);
+        }
         let (from_dir, from_name) = self.parent_of(olddir, old)?;
         let from_name = from_name.ok_or(Error::Busy)?;
         let Node::Dir { entries, .. } = &self.inode(from_dir).node else {
@@ -1256,6 +1374,18 @@ impl Tables {
         }
         if self.holds_rhizo(ino) {
             return Err(Error::Busy);
+        }
+        if self.views.is_some() {
+            let view = self.snapshot_of(from_dir);
+            if view != self.snapshot_of(to_dir) {
+                return Err(Error::CrossDevice);
+            }
+            if view.is_some() {
+                return Err(Error::ReadOnly);
+            }
+            if self.mount_root(ino) {
+                return Err(Error::Busy);
+            }
         }
         let moving_dir = matches!(self.inode(ino).node, Node::Dir { .. });
         if moving_dir {
@@ -1280,6 +1410,9 @@ impl Tables {
         if let Some(&target) = entries.get(to_name) {
             if target == ino {
                 return Ok(());
+            }
+            if self.views.is_some() && self.mount_root(target) {
+                return Err(Error::Busy);
             }
             match (&self.inode(target).node, moving_dir) {
                 (Node::Dir { .. }, false) => return Err(Error::IsDir),
@@ -1309,39 +1442,27 @@ impl Tables {
 
     /// `getcwd`: the absolute path of the working directory.
     pub fn getcwd(&self) -> Vec<u8> {
-        let mut parts = Vec::new();
-        let mut at = self.cwd;
-        while at != ROOT {
-            let Node::Dir { parent, .. } = self.inode(at).node else {
-                break;
-            };
-            let Node::Dir { entries, .. } = &self.inode(parent).node else {
-                break;
-            };
-            let name = entries
-                .iter()
-                .find(|&(_, &i)| i == at)
-                .map(|(n, _)| n.clone());
-            parts.push(name.unwrap_or_default());
-            at = parent;
+        let mut path = self.path_of(self.cwd);
+        match self.view_cwd() {
+            Some(inside) if inside != b"/" && path == b"/" => inside,
+            Some(inside) if inside != b"/" => {
+                path.extend_from_slice(&inside);
+                path
+            }
+            _ => path,
         }
-        let mut path = Vec::new();
-        for part in parts.iter().rev() {
-            path.push(b'/');
-            path.extend_from_slice(part);
-        }
-        if path.is_empty() {
-            path.push(b'/');
-        }
-        path
     }
 
     /// `chdir`.
     pub fn chdir(&mut self, path: &[u8]) -> Result<()> {
+        if let Route::View { mount, base, rest } = self.route(None, path)? {
+            return self.chdir_view(mount, base, rest);
+        }
         let ino = self.lookup(None, path)?;
         if !matches!(self.inode(ino).node, Node::Dir { .. }) {
             return Err(Error::NotDir);
         }
+        self.leave_view_cwd();
         self.cwd = ino;
         Ok(())
     }
@@ -1351,8 +1472,10 @@ impl Tables {
     /// (no room); the offset advances past those taken.
     pub fn read_dir(&mut self, fd: Fd, mut emit: impl FnMut(&DirEntry) -> bool) -> Result<usize> {
         let desc = self.desc(fd)?;
-        let Target::Inode(ino) = desc.target else {
-            return Err(Error::NotDir);
+        let ino = match desc.target {
+            Target::Inode(ino) => ino,
+            Target::View(_) | Target::Revoked => return self.read_dir_view(fd, &mut emit),
+            _ => return Err(Error::NotDir),
         };
         let Node::Dir { entries, parent } = &self.inode(ino).node else {
             return Err(Error::NotDir);
@@ -1429,3 +1552,5 @@ mod io_tests;
 mod rhizo_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod view_tests;
