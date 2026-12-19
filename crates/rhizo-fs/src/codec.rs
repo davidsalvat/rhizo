@@ -25,7 +25,10 @@
 //! business (a snapshot's socket record). A cell handle of `/run/rhizo`
 //! (a grant) is not encoded: grants carry no authority across a snapshot
 //! (design D13 of `add-cell-hierarchy`), so its name and inode are left
-//! out.
+//! out. Until format version 13, views are encoded as they look (design
+//! D11): a snapshot view as its files, a live view as its empty mount
+//! point; descriptions opened through a live view, and the descriptors of
+//! them, are left out.
 
 use super::*;
 
@@ -286,9 +289,10 @@ impl Tables {
                 }
             }
         }
+        let through = |d: &Desc| matches!(d.target, Target::View(_) | Target::Revoked);
         out.extend_from_slice(&(self.descs.len() as u32).to_le_bytes());
         for slot in &self.descs {
-            let Some(d) = slot else {
+            let Some(d) = slot.as_ref().filter(|d| !through(d)) else {
                 out.push(0);
                 continue;
             };
@@ -301,6 +305,7 @@ impl Tables {
                 Target::Event(i) => (4, Some(i)),
                 Target::Epoll(i) => (5, Some(i)),
                 Target::Socket(h) => (6, Some(h)),
+                Target::View(_) | Target::Revoked => unreachable!("left out"),
             };
             out.push(tag);
             if let Some(i) = index {
@@ -312,11 +317,13 @@ impl Tables {
         }
         out.extend_from_slice(&(self.fds.len() as u32).to_le_bytes());
         for slot in &self.fds {
-            match slot {
+            let left_out =
+                |&(d, _): &(u32, bool)| self.descs[d as usize].as_ref().is_some_and(through);
+            match slot.filter(|fd| !left_out(fd)) {
                 Some((desc, cloexec)) => {
                     out.push(1);
                     out.extend_from_slice(&desc.to_le_bytes());
-                    out.push(*cloexec as u8);
+                    out.push(cloexec as u8);
                 }
                 None => out.push(0),
             }
@@ -597,6 +604,7 @@ impl Tables {
             rhizo,
             dropped: Vec::new(),
             kept_sockets,
+            views: None,
 
             changes: 0,
         })
@@ -673,7 +681,7 @@ impl Tables {
                     Some(e) => e[0] += 1,
                     None => return false,
                 },
-                Target::Console | Target::Socket(_) => {}
+                Target::Console | Target::Socket(_) | Target::View(_) | Target::Revoked => {}
             }
             let kind_ok = match (desc.target, self.objects.get(desc_object(desc.target))) {
                 (Target::Pipe(..), Some(Some(o))) => matches!(**o, Object::Pipe { .. }),

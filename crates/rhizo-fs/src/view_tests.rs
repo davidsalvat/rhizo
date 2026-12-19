@@ -1,0 +1,723 @@
+//! Host tests of shared file views (design D11 of `add-cell-hierarchy`):
+//! snapshot views (task 3.1) and live views (task 3.2).
+
+use super::*;
+use proptest::prelude::*;
+use std::sync::Mutex;
+
+const RW: OpenFlags = OpenFlags {
+    read: true,
+    write: true,
+    create: true,
+    exclusive: false,
+    truncate: false,
+    append: false,
+    directory: false,
+};
+const RDONLY: OpenFlags = OpenFlags {
+    read: true,
+    write: false,
+    create: false,
+    exclusive: false,
+    truncate: false,
+    append: false,
+    directory: false,
+};
+const DIR: OpenFlags = OpenFlags {
+    directory: true,
+    ..RDONLY
+};
+const MIB: usize = 1 << 20;
+
+/// The host tests' lock: taking it twice is a bug, not a wait.
+impl Lock for Mutex<Tables> {
+    fn with(&self, f: &mut dyn FnMut(&mut Tables)) {
+        f(&mut self.try_lock().expect("a volume is never locked twice"));
+    }
+}
+
+fn lock(tree: Tables) -> Box<dyn Lock> {
+    Box::new(Mutex::new(tree))
+}
+
+fn read_fd(fs: &mut Fs, fd: Fd) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = fs.read(fd, &mut buf, Some(out.len() as u64))?;
+        if n == 0 {
+            return Ok(out);
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+fn read_all(fs: &mut Fs, path: &[u8]) -> Result<Vec<u8>> {
+    let fd = fs.open(None, path, RDONLY, 0)?;
+    let out = read_fd(fs, fd);
+    fs.close(fd)?;
+    out
+}
+
+fn write_file(fs: &mut Fs, path: &[u8], data: &[u8]) -> Result<()> {
+    let flags = OpenFlags {
+        truncate: true,
+        ..RW
+    };
+    let fd = fs.open(None, path, flags, 2)?;
+    let written = fs.write(fd, data, None);
+    fs.close(fd)?;
+    written.map(|_| ())
+}
+
+fn names(fs: &mut Fs, path: &[u8]) -> Vec<Vec<u8>> {
+    let fd = fs.open(None, path, DIR, 0).unwrap();
+    let mut out = Vec::new();
+    fs.read_dir(fd, |e| {
+        out.push(e.name.clone());
+        true
+    })
+    .unwrap();
+    fs.close(fd).unwrap();
+    out
+}
+
+fn list(items: &[&str]) -> Vec<Vec<u8>> {
+    items.iter().map(|n| n.as_bytes().to_vec()).collect()
+}
+
+/// The descriptors a volume has open (for the cells holding its files).
+fn open_in(volume: &Volume) -> usize {
+    volume.with(|t| t.fds.iter().flatten().count())
+}
+
+/// A cell with a 16 MiB dataset in `/data` (16 files of 1 MiB) and a note
+/// in `/data/sub`.
+fn dataset() -> Fs {
+    let mut fs = Fs::new();
+    for i in 0..16u8 {
+        fs.put_file(format!("/data/f{i}").as_bytes(), &vec![i; MIB])
+            .unwrap();
+    }
+    fs.put_file(b"/data/sub/note", b"old").unwrap();
+    fs
+}
+
+/// Spec `files`, "Dataset handed over": the receiver reads the contents as
+/// they were at the grant, from the very blocks the owner holds (the
+/// grant copies no data), and cannot write.
+#[test]
+fn snapshot_view_shares_blocks_and_keeps_the_grant() {
+    let mut owner = dataset();
+    let mut receiver = Fs::new();
+    receiver.mkdir(None, b"/mnt").unwrap();
+    let view = owner.snapshot(b"/data").unwrap();
+    receiver.mount_snapshot(b"/mnt/data", &view).unwrap();
+    for i in 0..16u8 {
+        let (mine, theirs) = (format!("/mnt/data/f{i}"), format!("/data/f{i}"));
+        let (a, _) = receiver.file_at(mine.as_bytes()).unwrap();
+        let (b, size) = owner.file_at(theirs.as_bytes()).unwrap();
+        assert_eq!(size, MIB as u64);
+        for page in 0..(MIB / BLOCK) as u64 {
+            let key = receiver.page(a, page).unwrap().key();
+            assert!(key.is_some());
+            assert_eq!(key, owner.page(b, page).unwrap().key(), "block shared");
+        }
+    }
+    write_file(&mut owner, b"/data/sub/note", b"new").unwrap();
+    owner.unlink(None, b"/data/f0", false).unwrap();
+    assert_eq!(
+        read_all(&mut receiver, b"/mnt/data/sub/note").unwrap(),
+        b"old"
+    );
+    assert_eq!(
+        read_all(&mut receiver, b"/mnt/data/f0").unwrap(),
+        vec![0; MIB]
+    );
+    assert_eq!(read_all(&mut owner, b"/data/sub/note").unwrap(), b"new");
+    // Writes of any kind fail with `EROFS`.
+    let ro = Err(Error::ReadOnly);
+    assert_eq!(receiver.open(None, b"/mnt/data/f1", RW, 2).map(|_| ()), ro);
+    assert_eq!(receiver.open(None, b"/mnt/data/new", RW, 2).map(|_| ()), ro);
+    assert_eq!(receiver.mkdir(None, b"/mnt/data/sub/d"), ro);
+    assert_eq!(receiver.unlink(None, b"/mnt/data/f1", false), ro);
+    assert_eq!(
+        receiver.rename(None, b"/mnt/data/f1", None, b"/mnt/data/f9"),
+        ro
+    );
+    assert_eq!(receiver.bind_name(None, b"/mnt/data/sock", 5), ro);
+    let fd = receiver.open(None, b"/mnt/data/f1", RDONLY, 0).unwrap();
+    assert_eq!(receiver.write(fd, b"x", None), Err(Error::BadFd));
+    assert_eq!(receiver.truncate(fd, 0), Err(Error::Invalid));
+    // Granting again, after revoking, refreshes it.
+    receiver.unmount(b"/mnt/data").unwrap();
+    let view = owner.snapshot(b"/data").unwrap();
+    receiver.mount_snapshot(b"/mnt/data", &view).unwrap();
+    assert_eq!(
+        read_all(&mut receiver, b"/mnt/data/sub/note").unwrap(),
+        b"new"
+    );
+    assert_eq!(
+        receiver.stat(None, b"/mnt/data/f0").err(),
+        Some(Error::NotFound)
+    );
+}
+
+/// The view's records are charged to the receiver like files a fork
+/// starts with, and leave with the view.
+#[test]
+fn snapshot_view_is_counted_and_revoked() {
+    let owner = dataset();
+    let mut receiver = Fs::new();
+    receiver.put_file(b"/mine", b"mine").unwrap();
+    let before = receiver.charged();
+    receiver
+        .mount_snapshot(b"/data", &owner.snapshot(b"/data").unwrap())
+        .unwrap();
+    let names_cost = (NAME_COST + 4) // `data`
+        + 10 * (NAME_COST + 2) + 6 * (NAME_COST + 3) // `f0` to `f15`
+        + (NAME_COST + 3) + (NAME_COST + 4); // `sub`, `note`
+    assert_eq!(
+        receiver.charged(),
+        before + (16 * MIB + BLOCK) as u64 + names_cost
+    );
+    let file = receiver.open(None, b"/data/f2", RDONLY, 0).unwrap();
+    let dir = receiver.open(None, b"/data/sub", DIR, 0).unwrap();
+    receiver.chdir(b"/data/sub").unwrap();
+    receiver.unmount(b"/data").unwrap();
+    // The mount point stays, empty; what was opened through it fails.
+    assert_eq!(names(&mut receiver, b"/data"), list(&[".", ".."]));
+    assert_eq!(receiver.getcwd(), b"/data");
+    let mut buf = [0u8; 4];
+    assert_eq!(receiver.read(file, &mut buf, None), Err(Error::Io));
+    assert_eq!(receiver.fstat(file), Err(Error::Io));
+    assert_eq!(receiver.kind(dir), Err(Error::Io));
+    assert_eq!(receiver.read_dir(dir, |_| true), Err(Error::Io));
+    receiver.close(file).unwrap();
+    receiver.close(dir).unwrap();
+    assert_eq!(receiver.charged(), before + NAME_COST + 4);
+    assert_eq!(receiver.unmount(b"/data"), Err(Error::Invalid));
+    assert_eq!(read_all(&mut receiver, b"/mine").unwrap(), b"mine");
+    let mut bytes = Vec::new();
+    receiver.encode(&mut bytes);
+    Fs::decode(&bytes).expect("consistent after a revocation");
+}
+
+/// Spec `files`, "Climbing out", on a snapshot view: `..` at its root
+/// stays there, and renames across its boundary fail with `EXDEV`.
+#[test]
+fn snapshot_view_stays_inside() {
+    let owner = dataset();
+    let mut receiver = Fs::new();
+    receiver.put_file(b"/secret", b"mine").unwrap();
+    receiver.mkdir(None, b"/mnt").unwrap();
+    receiver
+        .mount_snapshot(b"/mnt/data", &owner.snapshot(b"/data").unwrap())
+        .unwrap();
+    let root = receiver.open(None, b"/mnt/data", DIR, 0).unwrap();
+    for path in [&b"../../secret"[..], b"../secret", b"sub/../../../secret"] {
+        assert_eq!(
+            receiver.open(Some(root), path, RDONLY, 0).err(),
+            Some(Error::NotFound)
+        );
+    }
+    let up = receiver.stat(Some(root), b"../..").unwrap();
+    assert_eq!(up, receiver.stat(None, b"/mnt/data").unwrap());
+    receiver.chdir(b"/mnt/data/sub").unwrap();
+    assert_eq!(
+        read_all(&mut receiver, b"../../../note").err(),
+        Some(Error::NotFound)
+    );
+    assert_eq!(read_all(&mut receiver, b"../sub/note").unwrap(), b"old");
+    let exdev = Err(Error::CrossDevice);
+    assert_eq!(receiver.rename(None, b"/mnt/data/f1", None, b"/f1"), exdev);
+    assert_eq!(
+        receiver.rename(None, b"/secret", None, b"/mnt/data/secret"),
+        exdev
+    );
+    // The view's root neither moves nor goes.
+    assert_eq!(
+        receiver.rename(None, b"/mnt/data", None, b"/elsewhere"),
+        Err(Error::Busy)
+    );
+    receiver
+        .mount_snapshot(b"/empty", &Fs::new().snapshot(b"/").unwrap())
+        .unwrap();
+    assert_eq!(receiver.unlink(None, b"/empty", true), Err(Error::Busy));
+    receiver.mkdir(None, b"/other").unwrap();
+    assert_eq!(
+        receiver.rename(None, b"/other", None, b"/empty"),
+        Err(Error::Busy)
+    );
+    // Nothing is mounted inside a view, and no view of the kernel's
+    // directory is taken.
+    let snap = receiver.snapshot(b"/mnt").unwrap();
+    assert_eq!(
+        receiver.mount_snapshot(b"/mnt/data/again", &snap),
+        Err(Error::ReadOnly)
+    );
+    receiver.rhizo_dir().unwrap();
+    assert_eq!(receiver.snapshot(b"/run").err(), Some(Error::Busy));
+    assert_eq!(receiver.snapshot(b"/").err(), Some(Error::Busy));
+    assert_eq!(
+        receiver.mount_snapshot(b"/run/rhizo/x", &snap),
+        Err(Error::ReadOnly)
+    );
+}
+
+/// A fork shares the view's records until one side changes them, and
+/// what one copy does to its view leaves the other's alone. Unix socket
+/// names stay out of a view; the encoding holds its files.
+#[test]
+fn snapshot_view_in_forks_and_snapshots() {
+    let mut owner = dataset();
+    owner.bind_name(None, b"/data/sock", 3).unwrap();
+    let mut receiver = Fs::new();
+    receiver
+        .mount_snapshot(b"/v", &owner.snapshot(b"/data").unwrap())
+        .unwrap();
+    assert_eq!(receiver.stat(None, b"/v/sock").err(), Some(Error::NotFound));
+    let mut fork = receiver.clone();
+    fork.unmount(b"/v").unwrap();
+    assert_eq!(names(&mut fork, b"/v"), list(&[".", ".."]));
+    assert_eq!(read_all(&mut receiver, b"/v/sub/note").unwrap(), b"old");
+    let mut bytes = Vec::new();
+    receiver.encode(&mut bytes);
+    let mut back = Fs::decode(&bytes).unwrap();
+    assert_eq!(read_all(&mut back, b"/v/sub/note").unwrap(), b"old");
+}
+
+/// A view takes room in the receiver's inode table: one too large for
+/// what is left is refused whole.
+#[test]
+fn snapshot_view_needs_room() {
+    let mut owner = Fs::new();
+    let mut receiver = Fs::new();
+    for i in 0..INODES_MAX / 2 {
+        owner.mkdir(None, format!("/d{i}").as_bytes()).unwrap();
+        receiver.mkdir(None, format!("/r{i}").as_bytes()).unwrap();
+    }
+    let before = receiver.charged();
+    let view = owner.snapshot(b"/").unwrap();
+    assert_eq!(receiver.mount_snapshot(b"/v", &view), Err(Error::NoSpace));
+    assert_eq!(receiver.charged(), before);
+    assert_eq!(receiver.stat(None, b"/v").err(), Some(Error::NotFound));
+}
+
+/// A parent with `/work/a` ("A"), `/work/sub/b` ("B") and `/secret`, and
+/// the volume of `/work`.
+fn shared() -> (Fs, Volume) {
+    let mut owner = Fs::new();
+    owner.put_file(b"/work/a", b"A").unwrap();
+    owner.put_file(b"/work/sub/b", b"B").unwrap();
+    owner.put_file(b"/secret", b"S").unwrap();
+    let volume = owner.share(b"/work", lock).unwrap();
+    (owner, volume)
+}
+
+/// Spec `files`, "Shared work directory": a read-write receiver's file is
+/// read by the parent at once, and by a read-only receiver, which cannot
+/// write.
+#[test]
+fn live_view_shared_work_directory() {
+    let (mut parent, volume) = shared();
+    let mut child = Fs::new();
+    child.mount_live(b"/work", &volume, true).unwrap();
+    let mut reader = Fs::new();
+    reader.mkdir(None, b"/mnt").unwrap();
+    reader.mount_live(b"/mnt/work", &volume, false).unwrap();
+    write_file(&mut child, b"/work/out", b"result").unwrap();
+    assert_eq!(read_all(&mut parent, b"/work/out").unwrap(), b"result");
+    assert_eq!(read_all(&mut reader, b"/mnt/work/out").unwrap(), b"result");
+    // And back: the parent's change reaches both at once.
+    write_file(&mut parent, b"/work/a", b"A2").unwrap();
+    assert_eq!(read_all(&mut child, b"/work/a").unwrap(), b"A2");
+    let ro = Err(Error::ReadOnly);
+    let at = b"/mnt/work/out";
+    assert_eq!(reader.open(None, at, RW, 2).map(|_| ()), ro);
+    let append = OpenFlags {
+        write: true,
+        append: true,
+        ..RDONLY
+    };
+    assert_eq!(reader.open(None, at, append, 1).map(|_| ()), ro);
+    assert_eq!(reader.open(None, b"/mnt/work/new", RW, 2).map(|_| ()), ro);
+    assert_eq!(reader.mkdir(None, b"/mnt/work/d"), ro);
+    assert_eq!(reader.unlink(None, at, false), ro);
+    assert_eq!(reader.rename(None, at, None, b"/mnt/work/o2"), ro);
+    let fd = reader.open(None, at, RDONLY, 0).unwrap();
+    assert_eq!(reader.write(fd, b"x", None), Err(Error::BadFd));
+    assert_eq!(reader.truncate(fd, 0), Err(Error::Invalid));
+    // Directories list the same entries for everyone.
+    let all = list(&[".", "..", "a", "out", "sub"]);
+    assert_eq!(names(&mut parent, b"/work"), all);
+    assert_eq!(names(&mut child, b"/work"), all);
+    assert_eq!(names(&mut reader, b"/mnt/work"), all);
+    let (p, r) = (
+        parent.stat(None, b"/work/out").unwrap(),
+        reader.stat(None, b"/mnt/work/out").unwrap(),
+    );
+    assert_eq!((p.ino, p.size, p.kind), (r.ino, 6, Kind::File));
+}
+
+/// The owner sees no difference: what it had open in the subtree, its
+/// working directory there and what it holds stay as they were.
+#[test]
+fn live_view_owner_sees_no_difference() {
+    let mut owner = Fs::new();
+    owner.put_file(b"/work/a", b"hello").unwrap();
+    owner.put_file(b"/work/sub/b", b"B").unwrap();
+    owner.put_file(b"/keep", b"K").unwrap();
+    let file = owner.open(None, b"/work/a", RW, 2).unwrap();
+    let mut buf = [0u8; 2];
+    owner.read(file, &mut buf, None).unwrap();
+    let dir = owner.open(None, b"/work", DIR, 0).unwrap();
+    let mut first = Vec::new();
+    owner
+        .read_dir(dir, |e| {
+            if first.len() == 2 {
+                return false;
+            }
+            first.push(e.name.clone());
+            true
+        })
+        .unwrap();
+    owner.chdir(b"/work/sub").unwrap();
+    let charged = owner.charged();
+    let stat = owner.stat(None, b"/work/a").unwrap();
+    owner.share(b"/work", lock).unwrap();
+    assert_eq!(owner.charged(), charged);
+    assert_eq!(owner.getcwd(), b"/work/sub");
+    assert_eq!(read_all(&mut owner, b"b").unwrap(), b"B");
+    assert_eq!(read_all(&mut owner, b"../a").unwrap(), b"hello");
+    assert_eq!(owner.read(file, &mut buf, None), Ok(2));
+    assert_eq!(&buf, b"ll", "the offset stays");
+    owner.write(file, b"!", None).unwrap();
+    assert_eq!(read_all(&mut owner, b"/work/a").unwrap(), b"hell!");
+    let mut rest = Vec::new();
+    owner
+        .read_dir(dir, |e| {
+            rest.push(e.name.clone());
+            true
+        })
+        .unwrap();
+    assert_eq!(first, list(&[".", ".."]));
+    assert_eq!(rest, list(&["a", "sub"]));
+    let now = owner.stat(None, b"/work/a").unwrap();
+    assert_eq!((now.kind, now.size), (stat.kind, stat.size));
+    assert_eq!(owner.fstat(file).unwrap().unwrap().ino, now.ino);
+    assert_eq!(owner.seek(file, 0, Whence::End), Ok(5));
+    assert_eq!(read_all(&mut owner, b"/keep").unwrap(), b"K");
+    assert_eq!(names(&mut owner, b"/"), list(&[".", "..", "keep", "work"]));
+    owner.chdir(b"/").unwrap();
+    assert_eq!(owner.getcwd(), b"/");
+}
+
+/// Spec `files`, "Climbing out", on a live view: from its root, from a
+/// directory in it and as the working directory, `..` stays in the
+/// volume, and renames across its boundary fail with `EXDEV`.
+#[test]
+fn live_view_climbing_out() {
+    let (mut owner, volume) = shared();
+    let mut receiver = Fs::new();
+    receiver.put_file(b"/mine/secret", b"M").unwrap();
+    receiver.mount_live(b"/v", &volume, true).unwrap();
+    let root = receiver.open(None, b"/v", DIR, 0).unwrap();
+    let sub = receiver.open(None, b"/v/sub", DIR, 0).unwrap();
+    for (base, path) in [
+        (root, &b"../../secret"[..]),
+        (root, b"../mine/secret"),
+        (sub, b"../../../secret"),
+        (sub, b"../../mine/secret"),
+    ] {
+        assert_eq!(
+            receiver.open(Some(base), path, RDONLY, 0).err(),
+            Some(Error::NotFound)
+        );
+    }
+    let fd = receiver.open(Some(sub), b"../../a", RDONLY, 0).unwrap();
+    assert_eq!(read_fd(&mut receiver, fd).unwrap(), b"A");
+    // A name made through `..` lands at the volume's root.
+    receiver.mkdir(Some(root), b"../../made").unwrap();
+    assert!(owner.stat(None, b"/work/made").is_ok());
+    assert_eq!(owner.stat(None, b"/made").err(), Some(Error::NotFound));
+    receiver.chdir(b"/v/sub").unwrap();
+    assert_eq!(receiver.getcwd(), b"/v/sub");
+    assert_eq!(read_all(&mut receiver, b"../../../a").unwrap(), b"A");
+    assert_eq!(
+        read_all(&mut receiver, b"../../mine/secret").err(),
+        Some(Error::NotFound)
+    );
+    // An absolute path is the receiver's own tree.
+    assert_eq!(read_all(&mut receiver, b"/mine/secret").unwrap(), b"M");
+    let exdev = Err(Error::CrossDevice);
+    assert_eq!(receiver.rename(None, b"/v/a", None, b"/mine/a"), exdev);
+    assert_eq!(receiver.rename(None, b"/mine/secret", None, b"/v/s"), exdev);
+    assert_eq!(receiver.rename(Some(root), b"a", None, b"/a"), exdev);
+    assert_eq!(receiver.rename(None, b"/v", None, b"/w"), exdev);
+    assert_eq!(owner.rename(None, b"/work/a", None, b"/a"), exdev);
+    assert_eq!(owner.rename(None, b"/secret", None, b"/work/s"), exdev);
+    receiver.rename(None, b"/v/a", None, b"/v/sub/a").unwrap();
+    assert_eq!(read_all(&mut owner, b"/work/sub/a").unwrap(), b"A");
+    // The mount point neither moves nor goes.
+    assert_eq!(receiver.unlink(None, b"/v", true), Err(Error::Busy));
+    assert_eq!(owner.unlink(None, b"/work", true), Err(Error::Busy));
+    // Nothing is mounted inside a view.
+    let snap = receiver.snapshot(b"/mine").unwrap();
+    assert_eq!(receiver.mount_snapshot(b"/v/m", &snap), Err(Error::Invalid));
+    assert_eq!(
+        receiver.mount_live(b"/v/m", &volume, true),
+        Err(Error::Invalid)
+    );
+    // Its files are neither mapped nor started, and hold no socket name.
+    assert_eq!(receiver.file(fd), Err(Error::NoDevice));
+    assert_eq!(receiver.file_at(b"/v/sub/a"), Err(Error::NoDevice));
+    assert_eq!(receiver.bind_name(None, b"/v/sock", 4), Err(Error::Perm));
+    assert_eq!(receiver.socket_name(None, b"/v/sub/a"), Err(Error::Refused));
+}
+
+/// Revoking a view: its mount point reads as an empty directory and what
+/// was opened through it fails with `EIO`; the volume closes what this
+/// cell held, and the owner keeps its files.
+#[test]
+fn live_view_revoked() {
+    let (mut owner, volume) = shared();
+    let held = open_in(&volume);
+    let mut receiver = Fs::new();
+    receiver.mount_live(b"/v", &volume, true).unwrap();
+    let file = receiver.open(None, b"/v/a", RW, 2).unwrap();
+    let dir = receiver.open(None, b"/v/sub", DIR, 0).unwrap();
+    receiver.chdir(b"/v/sub").unwrap();
+    assert_eq!(open_in(&volume), held + 3);
+    receiver.unmount(b"/v").unwrap();
+    assert_eq!(open_in(&volume), held);
+    assert_eq!(names(&mut receiver, b"/v"), list(&[".", ".."]));
+    assert_eq!(receiver.getcwd(), b"/v");
+    let mut buf = [0u8; 1];
+    assert_eq!(receiver.read(file, &mut buf, None), Err(Error::Io));
+    assert_eq!(receiver.write(file, b"x", None), Err(Error::Io));
+    assert_eq!(receiver.fstat(file), Err(Error::Io));
+    assert_eq!(receiver.seek(file, 0, Whence::Set), Err(Error::Io));
+    assert_eq!(receiver.kind(dir), Err(Error::Io));
+    assert_eq!(receiver.read_dir(dir, |_| true), Err(Error::Io));
+    assert_eq!(
+        receiver.open(Some(dir), b"b", RDONLY, 0).err(),
+        Some(Error::Io)
+    );
+    receiver.close(file).unwrap();
+    receiver.close(dir).unwrap();
+    assert_eq!(read_all(&mut owner, b"/work/sub/b").unwrap(), b"B");
+    assert_eq!(owner.unmount(b"/work"), Err(Error::Busy));
+    // The same volume can be granted again.
+    receiver.mount_live(b"/v", &volume, false).unwrap();
+    assert_eq!(read_all(&mut receiver, b"/v/a").unwrap(), b"A");
+    assert!(owner.share(b"/work", lock).unwrap().same(&volume));
+    assert_eq!(receiver.share(b"/v", lock).err(), Some(Error::Busy));
+}
+
+/// A volume's data and names are charged to its owner, whoever writes
+/// them, and its limit (the owner's budget) refuses a receiver's writes
+/// with `ENOSPC`.
+#[test]
+fn live_view_charged_to_the_owner() {
+    let (owner, volume) = shared();
+    let mut receiver = Fs::new();
+    receiver.mount_live(b"/v", &volume, true).unwrap();
+    let (mine, theirs) = (receiver.charged(), owner.charged());
+    write_file(&mut receiver, b"/v/data", &[7; 8 * BLOCK]).unwrap();
+    assert_eq!(receiver.charged(), mine);
+    let more = 8 * BLOCK as u64 + NAME_COST + 4;
+    assert_eq!(owner.charged(), theirs + more);
+    let outside = (NAME_COST + 4) + (NAME_COST + 6) + BLOCK as u64; // `work`, `secret`
+    assert_eq!(volume.charged(), owner.charged() - outside);
+    volume.set_limit(volume.charged());
+    let fd = receiver.open(None, b"/v/data", RW, 2).unwrap();
+    assert_eq!(
+        receiver.write(fd, b"x", Some(8 * BLOCK as u64)),
+        Err(Error::NoSpace)
+    );
+    assert_eq!(receiver.write(fd, b"y", Some(5)), Ok(1), "no new block");
+    assert_eq!(
+        receiver.open(None, b"/v/new", RW, 2).err(),
+        Some(Error::NoSpace)
+    );
+    assert_eq!(receiver.mkdir(None, b"/v/d"), Err(Error::NoSpace));
+    receiver.truncate(fd, 0).unwrap();
+    assert_eq!(owner.charged(), theirs + NAME_COST + 4);
+    assert_eq!(receiver.write(fd, b"z", None), Ok(1), "room again");
+}
+
+/// A fork shares the volume and holds descriptors of its own in it, with
+/// offsets of its own; a file removed while open stays readable until
+/// closed.
+#[test]
+fn live_view_in_forks() {
+    let (mut owner, volume) = shared();
+    let held = open_in(&volume);
+    let mut receiver = Fs::new();
+    receiver.mount_live(b"/v", &volume, true).unwrap();
+    let fd = receiver.open(None, b"/v/a", RW, 2).unwrap();
+    let mut fork = receiver.clone();
+    let mut buf = [0u8; 1];
+    assert_eq!(receiver.read(fd, &mut buf, None), Ok(1));
+    write_file(&mut fork, b"/v/a", b"XY").unwrap();
+    assert_eq!(read_all(&mut receiver, b"/v/a").unwrap(), b"XY");
+    assert_eq!(fork.read(fd, &mut buf, None), Ok(1));
+    assert_eq!(&buf, b"X", "the fork's offset is its own");
+    assert_eq!(open_in(&volume), held + 2);
+    owner.unlink(None, b"/work/a", false).unwrap();
+    assert_eq!(read_fd(&mut receiver, fd).unwrap(), b"XY");
+    let before = volume.charged();
+    drop(fork);
+    receiver.close(fd).unwrap();
+    assert_eq!(open_in(&volume), held);
+    assert_eq!(volume.charged(), before - BLOCK as u64, "the file went");
+    // Encodings leave the volume out until format version 13: the mount
+    // point is empty and descriptors through it are gone.
+    let fd = receiver.open(None, b"/v/sub/b", RDONLY, 0).unwrap();
+    let mut bytes = Vec::new();
+    receiver.encode(&mut bytes);
+    let mut back = Fs::decode(&bytes).unwrap();
+    assert_eq!(names(&mut back, b"/v"), list(&[".", ".."]));
+    assert_eq!(back.kind(fd), Err(Error::BadFd));
+    bytes.clear();
+    owner.encode(&mut bytes);
+    Fs::decode(&bytes).expect("consistent");
+}
+
+/// What can be shared: a directory of the cell's own files, not the root,
+/// the kernel's directory or a view, and nothing holding a socket name.
+#[test]
+fn live_view_refusals() {
+    let mut fs = Fs::new();
+    fs.put_file(b"/a/f", b"F").unwrap();
+    fs.put_file(b"/b/f", b"F").unwrap();
+    fs.bind_name(None, b"/b/sock", 9).unwrap();
+    fs.rhizo_dir().unwrap();
+    assert_eq!(fs.share(b"/", lock).err(), Some(Error::Busy));
+    assert_eq!(fs.share(b"/run", lock).err(), Some(Error::Busy));
+    assert_eq!(fs.share(b"/a/f", lock).err(), Some(Error::NotDir));
+    assert_eq!(fs.share(b"/b", lock).err(), Some(Error::Invalid));
+    let snap = fs.snapshot(b"/a").unwrap();
+    fs.mount_snapshot(b"/s", &snap).unwrap();
+    assert_eq!(fs.share(b"/s", lock).err(), Some(Error::ReadOnly));
+    fs.mkdir(None, b"/c").unwrap();
+    fs.rename(None, b"/s", None, b"/c/s").unwrap_err();
+    let volume = fs.share(b"/a", lock).unwrap();
+    fs.mkdir(None, b"/d").unwrap();
+    fs.mount_live(b"/d/again", &volume, true).unwrap();
+    assert_eq!(fs.share(b"/d", lock).err(), Some(Error::Busy));
+    assert_eq!(fs.share(b"/d/again", lock).err(), Some(Error::Busy));
+    assert_eq!(fs.share(b"/a/sub", lock).err(), Some(Error::Busy));
+    assert_eq!(read_all(&mut fs, b"/d/again/f").unwrap(), b"F");
+}
+
+#[derive(Debug, Clone)]
+enum Op {
+    Read(Vec<u8>),
+    Write(Vec<u8>),
+    Mkdir(Vec<u8>),
+    Unlink(Vec<u8>, bool),
+    Rename(Vec<u8>, Vec<u8>),
+    Stat(Vec<u8>),
+    Chdir(Vec<u8>),
+    List(Vec<u8>),
+    /// Further paths from the view's root descriptor (`true`) or from the
+    /// working directory.
+    Base(bool),
+}
+
+/// A relative path whose names are those of the volume and of both trees
+/// around it.
+fn relative() -> impl Strategy<Value = Vec<u8>> {
+    let part = prop::sample::select(vec![
+        ".", "..", "a", "d", "sub", "secret", "mine", "v", "work", "x",
+    ]);
+    prop::collection::vec(part, 1..6).prop_map(|p| p.join("/").into_bytes())
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        relative().prop_map(Op::Read),
+        relative().prop_map(Op::Write),
+        relative().prop_map(Op::Mkdir),
+        (relative(), any::<bool>()).prop_map(|(p, d)| Op::Unlink(p, d)),
+        (relative(), relative()).prop_map(|(a, b)| Op::Rename(a, b)),
+        relative().prop_map(Op::Stat),
+        relative().prop_map(Op::Chdir),
+        relative().prop_map(Op::List),
+        any::<bool>().prop_map(Op::Base),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// No path from inside a live view reaches outside its volume: after
+    /// any operations on paths relative to the view's root or to a working
+    /// directory in it, both cells' other files are as they were, every
+    /// file read or listed is the volume's, and the owner sees every
+    /// change at once.
+    #[test]
+    fn live_view_no_path_reaches_outside(ops in prop::collection::vec(op(), 1..40)) {
+        let (mut owner, volume) = shared();
+        let mut receiver = Fs::new();
+        receiver.put_file(b"/mine", b"M").unwrap();
+        receiver.mount_live(b"/v", &volume, true).unwrap();
+        receiver.chdir(b"/v").unwrap();
+        let root = receiver.open(None, b"/v", DIR, 0).unwrap();
+        let mut base = Some(root);
+        for op in ops {
+            match op {
+                Op::Read(p) => {
+                    if let Ok(fd) = receiver.open(base, &p, RDONLY, 0) {
+                        if let Ok(bytes) = read_fd(&mut receiver, fd) {
+                            prop_assert!(bytes != b"S" && bytes != b"M");
+                        }
+                        receiver.close(fd).unwrap();
+                    }
+                }
+                Op::Write(p) => {
+                    if let Ok(fd) = receiver.open(base, &p, RW, 2) {
+                        receiver.write(fd, b"W", None).unwrap();
+                        receiver.close(fd).unwrap();
+                    }
+                }
+                Op::Mkdir(p) => {
+                    let _ = receiver.mkdir(base, &p);
+                }
+                Op::Unlink(p, dir) => {
+                    let _ = receiver.unlink(base, &p, dir);
+                }
+                Op::Rename(a, b) => {
+                    let _ = receiver.rename(base, &a, base, &b);
+                }
+                Op::Stat(p) => {
+                    if let Ok(stat) = receiver.stat(base, &p) {
+                        prop_assert_eq!(stat.ino >> 32, 2, "an inode of the volume");
+                    }
+                }
+                Op::Chdir(p) => {
+                    if base.is_none() {
+                        let _ = receiver.chdir(&p);
+                    }
+                    prop_assert!(receiver.getcwd().starts_with(b"/v"));
+                }
+                Op::List(p) => {
+                    if let Ok(fd) = receiver.open(base, &p, DIR, 0) {
+                        let mut inos = Vec::new();
+                        receiver.read_dir(fd, |e| { inos.push(e.ino); true }).unwrap();
+                        prop_assert!(inos.iter().all(|i| i >> 32 == 2));
+                        receiver.close(fd).unwrap();
+                    }
+                }
+                Op::Base(from_root) => base = from_root.then_some(root),
+            }
+            prop_assert_eq!(read_all(&mut owner, b"/secret").unwrap(), b"S");
+            prop_assert_eq!(names(&mut owner, b"/"), list(&[".", "..", "secret", "work"]));
+            prop_assert_eq!(read_all(&mut receiver, b"/mine").unwrap(), b"M");
+            prop_assert_eq!(names(&mut receiver, b"/"), list(&[".", "..", "mine", "v"]));
+            prop_assert_eq!(names(&mut owner, b"/work"), names(&mut receiver, b"/v"));
+        }
+    }
+}

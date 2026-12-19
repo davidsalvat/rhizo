@@ -1,0 +1,958 @@
+//! Shared file views (design D11 of `add-cell-hierarchy`): a directory
+//! subtree of one cell mounted in another's tree.
+//!
+//! A **snapshot view** is a copy-on-write copy of a subtree taken at the
+//! grant ([`Tables::snapshot`]) and mounted read-only in the receiver's own
+//! tree ([`Tables::mount_snapshot`]): its directory records are copied, its
+//! file records and blocks shared until one side changes them. Nothing
+//! flows after the grant.
+//!
+//! A **live view** shares one [`Volume`] between its owner and its
+//! receivers. The owner's first live grant moves the subtree out of its
+//! tree into the volume, a tree of its own behind its own lock, mounted
+//! back at the same path ([`Tables::share`]); receivers mount the same
+//! volume, read-only or read-write ([`Tables::mount_live`]). A path that
+//! reaches a live mount goes on in the volume from the volume's root, and
+//! a relative path from a directory in a volume stays in it: a volume
+//! holds only its subtree, so no path inside it names anything else. A
+//! description opened through a live view holds one of the volume's own
+//! descriptors ([`ViewFd`]) while it is open, so a file removed from the
+//! volume stays readable through it, as on Linux; the offset stays the
+//! cell's, so no two cells share one.
+//!
+//! Both kinds keep to their subtree: `..` at a view's root stays there, and
+//! `rename` across a view's boundary fails with `EXDEV`. Revocation
+//! ([`Tables::unmount`]) leaves the mount point an empty directory, and
+//! descriptors opened through the view fail with `EIO`. A volume's data and
+//! names are charged to its owner ([`Tables::charged`]), within what the
+//! kernel lets it hold from the owner's budget ([`Volume::set_limit`]);
+//! writes and new names past it fail with `ENOSPC`, whoever makes them.
+//!
+//! Until snapshot format version 13 (task 3.3), the encoding of a cell
+//! holds a snapshot view as plain files and a live mount as its empty
+//! mount point, and leaves out descriptors opened through a live view.
+//! Files of a live view cannot be mapped or started (`ENODEV`), and Unix
+//! socket names cannot be made in one (`EPERM`).
+
+use super::*;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// The lock a [`Volume`]'s tree is behind, given by the kernel (a spinlock
+/// across CPUs) or by host tests: `with` runs `f` once on the tree, alone.
+/// It is taken while a cell's own tables are held, never the other way
+/// round, and never twice: a volume holds no view.
+pub trait Lock: Send + Sync {
+    fn with(&self, f: &mut dyn FnMut(&mut Tables));
+}
+
+/// The tree of a live view, shared by its owner and its receivers: only
+/// the subtree that was shared, behind its own lock.
+#[derive(Clone)]
+pub struct Volume(Arc<Shared>);
+
+struct Shared {
+    tree: Box<dyn Lock>,
+    /// Bytes the volume may hold (data blocks and names).
+    limit: AtomicU64,
+}
+
+impl core::fmt::Debug for Volume {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Volume({:p})", Arc::as_ptr(&self.0))
+    }
+}
+
+impl Volume {
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut Tables) -> R) -> R {
+        let mut f = Some(f);
+        let mut out = None;
+        self.0.tree.with(&mut |t| out = f.take().map(|f| f(t)));
+        out.expect("a volume's lock runs the closure")
+    }
+
+    /// Sets the bytes the volume may hold, data blocks and names (what the
+    /// owner's budget leaves it, which the kernel follows): past it, writes
+    /// and new names fail with `ENOSPC`. What it holds already stays.
+    pub fn set_limit(&self, bytes: u64) {
+        self.0.limit.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Kernel memory the volume holds, charged to its owner: its file
+    /// blocks and names.
+    pub fn charged(&self) -> u64 {
+        self.with(|t| t.charged())
+    }
+
+    /// Whether `self` and `other` are the same volume.
+    pub fn same(&self, other: &Volume) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// `NoSpace` unless tree `t` has room for `more` bytes under `limit`.
+    fn room(t: &Tables, limit: &AtomicU64, more: u64) -> Result<()> {
+        match t.charged().checked_add(more) {
+            Some(n) if n <= limit.load(Ordering::Relaxed) => Ok(()),
+            _ => Err(Error::NoSpace),
+        }
+    }
+}
+
+/// A directory subtree taken from a cell's files for a snapshot view:
+/// record 0 is its root; file records are shared with the source until one
+/// side changes them.
+#[derive(Debug, Clone)]
+pub struct Subtree(Vec<Arc<Inode>>);
+
+/// Where a view is mounted, and what it is.
+#[derive(Debug, Clone)]
+struct Mount {
+    /// The mount point: a snapshot view's root directory, or the
+    /// directory a live view is mounted on (empty in this tree).
+    at: Ino,
+    /// `None` for a snapshot view.
+    live: Option<Live>,
+}
+
+#[derive(Debug, Clone)]
+struct Live {
+    volume: Volume,
+    write: bool,
+    /// Whether this cell's subtree is the volume: it is charged for it.
+    owner: bool,
+}
+
+/// One of a volume's descriptors, held by a description opened through a
+/// live view. A copy (a fork) holds one of its own; dropping it closes it.
+#[derive(Debug)]
+pub(crate) struct ViewFd {
+    mount: u32,
+    volume: Volume,
+    fd: Fd,
+}
+
+impl ViewFd {
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut Tables, Fd) -> R) -> R {
+        self.volume.with(|t| f(t, self.fd))
+    }
+}
+
+impl Clone for ViewFd {
+    fn clone(&self) -> Self {
+        let fd = self.with(|t, fd| t.dup(fd, 0, false, false));
+        Self {
+            mount: self.mount,
+            volume: self.volume.clone(),
+            fd: fd.expect("a volume's descriptors are not limited"),
+        }
+    }
+}
+
+impl Drop for ViewFd {
+    fn drop(&mut self) {
+        let _ = self.with(|t, fd| t.close(fd));
+    }
+}
+
+/// A cell's views: its mounts and what is open through its live ones.
+/// Boxed in [`Tables`], absent until the first mount.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Views {
+    mounts: Vec<Option<Mount>>,
+    /// Descriptions through live views ([`Target::View`] indexes it).
+    open: Vec<Option<ViewFd>>,
+    /// The working directory when it is in a live view (an index of
+    /// `open`); [`Tables::cwd`] is then the view's mount point.
+    cwd: Option<u32>,
+}
+
+impl Views {
+    fn mount(&self, m: u32) -> &Mount {
+        self.mounts[m as usize]
+            .as_ref()
+            .expect("mounts in use are valid")
+    }
+
+    /// The mount whose mount point is `ino`.
+    fn at(&self, ino: Ino) -> Option<u32> {
+        self.mounts
+            .iter()
+            .position(|m| m.as_ref().is_some_and(|m| m.at == ino))
+            .map(|m| m as u32)
+    }
+
+    fn add_open(&mut self, file: ViewFd) -> u32 {
+        match self.open.iter().position(Option::is_none) {
+            Some(i) => {
+                self.open[i] = Some(file);
+                i as u32
+            }
+            None => {
+                self.open.push(Some(file));
+                (self.open.len() - 1) as u32
+            }
+        }
+    }
+
+    pub(crate) fn file(&self, slot: u32) -> Option<&ViewFd> {
+        self.open[slot as usize].as_ref()
+    }
+}
+
+/// Where a path leads.
+pub(crate) enum Route<'p> {
+    /// Into the cell's own tree (snapshot views included).
+    Own,
+    /// Into live mount `mount`: `rest` from `base`, one of the volume's
+    /// descriptors, or from the volume's root.
+    View {
+        mount: u32,
+        base: Option<Fd>,
+        rest: &'p [u8],
+    },
+}
+
+/// `st_ino` of inode number `ino` (as `fstat` gives it) of the volume of
+/// mount `m`: apart from the cell's own numbers and its other objects'.
+fn view_ino(m: u32, ino: u64) -> u64 {
+    ((u64::from(m) + 2) << 32) | ino
+}
+
+/// Bytes the names of a directory's entries take.
+fn names_of(entries: &BTreeMap<Vec<u8>, Ino>) -> u64 {
+    entries.keys().map(|n| NAME_COST + n.len() as u64).sum()
+}
+
+impl Tables {
+    pub(crate) fn views(&self) -> Option<&Views> {
+        self.views.as_deref()
+    }
+
+    /// Where `path` from `dirfd` leads: a relative path from a directory in
+    /// a live view stays in its volume, and a path reaching a live mount
+    /// point goes on in its volume.
+    pub(crate) fn route<'p>(&self, dirfd: Option<Fd>, path: &'p [u8]) -> Result<Route<'p>> {
+        let Some(views) = self.views() else {
+            return Ok(Route::Own);
+        };
+        if path.first() != Some(&b'/') {
+            let slot = match dirfd {
+                Some(fd) => match self.desc(fd)?.target {
+                    Target::View(i) => Some(i),
+                    Target::Revoked => return Err(Error::Io),
+                    _ => None,
+                },
+                None => views.cwd,
+            };
+            if let Some(i) = slot {
+                let file = views.file(i).ok_or(Error::Io)?;
+                return Ok(Route::View {
+                    mount: file.mount,
+                    base: Some(file.fd),
+                    rest: path,
+                });
+            }
+        }
+        if !views.mounts.iter().flatten().any(|m| m.live.is_some()) {
+            return Ok(Route::Own);
+        }
+        let Ok(mut dir) = self.base(dirfd, path) else {
+            return Ok(Route::Own);
+        };
+        let mut i = 0;
+        loop {
+            while path.get(i) == Some(&b'/') {
+                i += 1;
+            }
+            let start = i;
+            while i < path.len() && path[i] != b'/' {
+                i += 1;
+            }
+            if start == i {
+                return Ok(Route::Own);
+            }
+            let Ok(next) = self.step(dir, &path[start..i]) else {
+                return Ok(Route::Own);
+            };
+            if let Some(m) = views.at(next).filter(|&m| views.mount(m).live.is_some()) {
+                let rest = &path[i..];
+                let rest = &rest[rest.iter().take_while(|&&b| b == b'/').count()..];
+                return Ok(Route::View {
+                    mount: m,
+                    base: None,
+                    rest: if rest.is_empty() { b"." } else { rest },
+                });
+            }
+            dir = next;
+        }
+    }
+
+    /// The snapshot view directory `dir` is in (its root or below).
+    pub(crate) fn snapshot_of(&self, dir: Ino) -> Option<u32> {
+        let views = self.views()?;
+        let mut at = dir;
+        loop {
+            if let Some(m) = views.at(at).filter(|&m| views.mount(m).live.is_none()) {
+                return Some(m);
+            }
+            match self.inode(at).node {
+                Node::Dir { parent, .. } if at != ROOT && parent != at => at = parent,
+                _ => return None,
+            }
+        }
+    }
+
+    /// Whether `ino` is a mount point, which neither moves nor goes.
+    pub(crate) fn mount_root(&self, ino: Ino) -> bool {
+        self.views().is_some_and(|v| v.at(ino).is_some())
+    }
+
+    /// The live-view file `fd` is open through: `None` for other
+    /// descriptors, `Io` once its view is revoked.
+    pub(crate) fn through(&self, fd: Fd) -> Result<Option<&ViewFd>> {
+        match self.desc(fd)?.target {
+            Target::View(i) => Ok(self.views().and_then(|v| v.file(i))),
+            Target::Revoked => Err(Error::Io),
+            _ => Ok(None),
+        }
+    }
+
+    /// Runs `f` on the volume of live mount `m`: `ReadOnly` for a change
+    /// through a read-only view, `NoSpace` if `grow` bytes more would pass
+    /// the volume's limit.
+    fn in_volume<R>(
+        &self,
+        m: u32,
+        change: bool,
+        grow: u64,
+        f: impl FnOnce(&mut Tables) -> Result<R>,
+    ) -> Result<R> {
+        let live = self.live(m);
+        if change && !live.write {
+            return Err(Error::ReadOnly);
+        }
+        let limit = &live.volume.0.limit;
+        live.volume.with(|t| {
+            if grow > 0 {
+                Volume::room(t, limit, grow)?;
+            }
+            f(t)
+        })
+    }
+
+    fn live(&self, m: u32) -> &Live {
+        let views = self.views().expect("routed to a live view");
+        views.mount(m).live.as_ref().expect("a live mount")
+    }
+
+    pub(crate) fn drop_view_slot(&mut self, slot: u32) {
+        let file = self
+            .views
+            .as_mut()
+            .and_then(|v| v.open[slot as usize].take());
+        drop(file); // closes the volume's descriptor, outside its lock
+    }
+
+    /// `openat` through live mount `m`.
+    pub(crate) fn open_view(
+        &mut self,
+        m: u32,
+        base: Option<Fd>,
+        rest: &[u8],
+        flags: OpenFlags,
+        access: u32,
+    ) -> Result<Fd> {
+        let change = flags.write || flags.truncate || flags.create;
+        let limit = &self.live(m).volume.0.limit;
+        let fd = self.in_volume(m, change, 0, |t| {
+            if flags.create && t.lookup(base, rest).is_err() {
+                Volume::room(t, limit, NAME_COST)?;
+            }
+            t.open(base, rest, flags, access)
+        })?;
+        let file = ViewFd {
+            mount: m,
+            volume: self.live(m).volume.clone(),
+            fd,
+        };
+        let slot = self.views.get_or_insert_default().add_open(file);
+        let desc = self.new_desc(Target::View(slot), access);
+        self.new_fd(desc, 0, false)
+            .inspect_err(|_| self.free_desc(desc))
+    }
+
+    pub(crate) fn stat_view(&self, m: u32, base: Option<Fd>, rest: &[u8]) -> Result<Stat> {
+        let mut stat = self.in_volume(m, false, 0, |t| t.stat(base, rest))?;
+        stat.ino = view_ino(m, stat.ino);
+        Ok(stat)
+    }
+
+    pub(crate) fn mkdir_view(&self, m: u32, base: Option<Fd>, rest: &[u8]) -> Result<()> {
+        self.in_volume(m, true, NAME_COST, |t| t.mkdir(base, rest))
+    }
+
+    pub(crate) fn unlink_view(
+        &self,
+        m: u32,
+        base: Option<Fd>,
+        rest: &[u8],
+        rmdir: bool,
+    ) -> Result<()> {
+        self.in_volume(m, true, 0, |t| t.unlink(base, rest, rmdir))
+    }
+
+    /// `rename` with a side in a live view: only within one volume.
+    pub(crate) fn rename_view(&self, from: Route<'_>, to: Route<'_>) -> Result<()> {
+        match (from, to) {
+            (
+                Route::View {
+                    mount: a,
+                    base: from_base,
+                    rest: from,
+                },
+                Route::View {
+                    mount: b,
+                    base: to_base,
+                    rest: to,
+                },
+            ) if a == b => self.in_volume(a, true, 0, |t| t.rename(from_base, from, to_base, to)),
+            _ => Err(Error::CrossDevice),
+        }
+    }
+
+    /// `chdir` into live mount `m`.
+    pub(crate) fn chdir_view(&mut self, m: u32, base: Option<Fd>, rest: &[u8]) -> Result<()> {
+        let directory = OpenFlags {
+            read: true,
+            directory: true,
+            ..OpenFlags::default()
+        };
+        let fd = self.in_volume(m, false, 0, |t| t.open(base, rest, directory, 0))?;
+        let file = ViewFd {
+            mount: m,
+            volume: self.live(m).volume.clone(),
+            fd,
+        };
+        let views = self.views.as_mut().expect("routed to a live view");
+        let at = views.mount(m).at;
+        let slot = views.add_open(file);
+        let old = views.cwd.replace(slot);
+        self.cwd = at;
+        if let Some(old) = old {
+            self.drop_view_slot(old);
+        }
+        Ok(())
+    }
+
+    /// Leaves a working directory in a live view (a `chdir` elsewhere).
+    pub(crate) fn leave_view_cwd(&mut self) {
+        if let Some(old) = self.views.as_mut().and_then(|v| v.cwd.take()) {
+            self.drop_view_slot(old);
+        }
+    }
+
+    /// Where the working directory is inside its live view, if it is in one
+    /// (from the volume's root, `/` for the root).
+    pub(crate) fn view_cwd(&self) -> Option<Vec<u8>> {
+        let views = self.views()?;
+        let file = views.file(views.cwd?)?;
+        Some(file.with(|t, fd| match t.desc(fd).map(|d| d.target) {
+            Ok(Target::Inode(ino)) => t.path_of(ino),
+            _ => b"/".to_vec(),
+        }))
+    }
+
+    /// `fstat` of a descriptor opened through a live view.
+    pub(crate) fn fstat_view(file: &ViewFd) -> Result<Option<Stat>> {
+        let stat = file.with(|t, fd| t.fstat(fd))?;
+        Ok(stat.map(|s| Stat {
+            ino: view_ino(file.mount, s.ino),
+            ..s
+        }))
+    }
+
+    /// `getdents64` through a live view, from this cell's offset.
+    pub(crate) fn read_dir_view(
+        &mut self,
+        fd: Fd,
+        emit: &mut dyn FnMut(&DirEntry) -> bool,
+    ) -> Result<usize> {
+        let offset = self.desc(fd)?.offset;
+        let file = self.through(fd)?.ok_or(Error::NotDir)?;
+        let m = file.mount;
+        let taken = file.with(|t, vfd| {
+            t.desc_mut(vfd)?.offset = offset;
+            t.read_dir(vfd, |e| {
+                emit(&DirEntry {
+                    ino: view_ino(m, e.ino),
+                    ..e.clone()
+                })
+            })
+        })?;
+        self.desc_mut(fd)?.offset = offset + taken as u64;
+        Ok(taken)
+    }
+
+    /// `write_with` through a live view, within its volume's limit.
+    pub(crate) fn write_view(
+        file: &ViewFd,
+        at: u64,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Result<Option<usize>> {
+        let limit = &file.volume.0.limit;
+        file.with(|t, fd| {
+            if !t.holds_block(fd, at) {
+                Volume::room(t, limit, BLOCK as u64)?;
+            }
+            t.write_with(fd, at, len, fill)
+        })
+    }
+
+    /// Bytes the volumes this cell owns hold.
+    pub(crate) fn owned_volumes(&self) -> u64 {
+        self.views().map_or(0, |v| {
+            v.mounts
+                .iter()
+                .flatten()
+                .filter_map(|m| m.live.as_ref().filter(|l| l.owner))
+                .map(|l| l.volume.charged())
+                .sum()
+        })
+    }
+
+    /// The absolute path of directory `ino` (`/` for the root).
+    pub(crate) fn path_of(&self, ino: Ino) -> Vec<u8> {
+        let mut parts = Vec::new();
+        let mut at = ino;
+        while at != ROOT {
+            let Node::Dir { parent, .. } = self.inode(at).node else {
+                break;
+            };
+            let Node::Dir { entries, .. } = &self.inode(parent).node else {
+                break;
+            };
+            let name = entries
+                .iter()
+                .find(|&(_, &i)| i == at)
+                .map(|(n, _)| n.clone());
+            parts.push(name.unwrap_or_default());
+            if parent == at {
+                break;
+            }
+            at = parent;
+        }
+        let mut path = Vec::new();
+        for part in parts.iter().rev() {
+            path.push(b'/');
+            path.extend_from_slice(part);
+        }
+        if path.is_empty() {
+            path.push(b'/');
+        }
+        path
+    }
+
+    /// Takes the directory `path` and everything under it for a snapshot
+    /// view: directory records copied, file records and blocks shared.
+    /// Unix socket names are left out, and a live mount inside is its empty
+    /// mount point. `Busy` for a subtree holding `/run/rhizo`.
+    pub fn snapshot(&self, path: &[u8]) -> Result<Subtree> {
+        if let Route::View { mount, base, rest } = self.route(None, path)? {
+            return self.in_volume(mount, false, 0, |t| t.snapshot_in(base, rest));
+        }
+        self.snapshot_in(None, path)
+    }
+
+    fn snapshot_in(&self, dirfd: Option<Fd>, path: &[u8]) -> Result<Subtree> {
+        let root = self.lookup(dirfd, path)?;
+        if !matches!(self.inode(root).node, Node::Dir { .. }) {
+            return Err(Error::NotDir);
+        }
+        if self.holds_rhizo(root) {
+            return Err(Error::Busy);
+        }
+        // Breadth first, each record numbered by its place in the queue.
+        let mut out = Vec::new();
+        let mut queue = vec![(root, 0)];
+        while out.len() < queue.len() {
+            let (ino, parent) = queue[out.len()];
+            let number = out.len() as Ino;
+            let held = self.inodes[ino as usize]
+                .as_ref()
+                .expect("inode numbers in use are valid");
+            let Node::Dir { entries, .. } = &held.node else {
+                out.push(Arc::clone(held));
+                continue;
+            };
+            let mut copied = BTreeMap::new();
+            for (name, &child) in entries {
+                if matches!(self.inode(child).node, Node::Dir { .. } | Node::File(_)) {
+                    copied.insert(name.clone(), queue.len() as Ino);
+                    queue.push((child, number));
+                }
+            }
+            out.push(Arc::new(Inode {
+                links: 1,
+                node: Node::Dir {
+                    entries: copied,
+                    parent,
+                },
+            }));
+        }
+        Ok(Subtree(out))
+    }
+
+    /// The directory and name of a mount point at `at`, and the empty
+    /// directory there if there is one (else its parent must exist):
+    /// refused inside a view or `/run/rhizo`, and on a view's mount point.
+    fn mount_point<'p>(&self, at: &'p [u8]) -> Result<(Ino, &'p [u8], Option<Ino>)> {
+        if let Route::View { .. } = self.route(None, at)? {
+            return Err(Error::Invalid);
+        }
+        let (dir, name) = self.parent_of(None, at)?;
+        let name = name.ok_or(Error::Exists)?;
+        if self.kept_dir(dir) || self.snapshot_of(dir).is_some() {
+            return Err(Error::ReadOnly);
+        }
+        let Node::Dir { entries, .. } = &self.inode(dir).node else {
+            return Err(Error::NotDir);
+        };
+        let Some(&ino) = entries.get(name) else {
+            return Ok((dir, name, None));
+        };
+        match &self.inode(ino).node {
+            Node::Dir { entries, .. } if entries.is_empty() && !self.mount_root(ino) => {
+                Ok((dir, name, Some(ino)))
+            }
+            _ => Err(Error::Exists),
+        }
+    }
+
+    fn add_mount(&mut self, mount: Mount) -> u32 {
+        let views = self.views.get_or_insert_default();
+        match views.mounts.iter().position(Option::is_none) {
+            Some(i) => {
+                views.mounts[i] = Some(mount);
+                i as u32
+            }
+            None => {
+                views.mounts.push(Some(mount));
+                (views.mounts.len() - 1) as u32
+            }
+        }
+    }
+
+    /// Mounts snapshot view `view` at `at` (a new directory, or an empty one
+    /// it replaces), read-only; its
+    /// file blocks stay shared with its source. `NoSpace` if the cell has
+    /// no room for its files and directories, or for its data.
+    pub fn mount_snapshot(&mut self, at: &[u8], view: &Subtree) -> Result<()> {
+        let (dir, name, there) = self.mount_point(at)?;
+        let free = self.inodes.iter().filter(|i| i.is_none()).count()
+            + INODES_MAX.saturating_sub(self.inodes.len());
+        let blocks: u64 = view
+            .0
+            .iter()
+            .map(|i| match &i.node {
+                Node::File(f) => f.held(),
+                _ => 0,
+            })
+            .sum();
+        if free < view.0.len() || self.used + blocks > DATA_MAX / BLOCK as u64 {
+            return Err(Error::NoSpace);
+        }
+        if there.is_some() {
+            self.unlink(None, at, true)?;
+        }
+        // Numbers first, then the records, directories renumbered.
+        let mut numbers = Vec::with_capacity(view.0.len());
+        for _ in &view.0 {
+            let placeholder = Inode {
+                links: 1,
+                node: Node::Socket(0),
+            };
+            numbers.push(self.alloc_inode(placeholder)?);
+        }
+        for (i, record) in view.0.iter().enumerate() {
+            let record = match &record.node {
+                Node::Dir { entries, parent } => {
+                    self.names += names_of(entries);
+                    Arc::new(Inode {
+                        links: 1,
+                        node: Node::Dir {
+                            entries: entries
+                                .iter()
+                                .map(|(n, &c)| (n.clone(), numbers[c as usize]))
+                                .collect(),
+                            parent: if i == 0 {
+                                dir
+                            } else {
+                                numbers[*parent as usize]
+                            },
+                        },
+                    })
+                }
+                _ => Arc::clone(record),
+            };
+            self.inodes[numbers[i] as usize] = Some(record);
+        }
+        self.used += blocks;
+        self.link(dir, name, numbers[0]);
+        self.add_mount(Mount {
+            at: numbers[0],
+            live: None,
+        });
+        Ok(())
+    }
+
+    /// Shares the directory `path` as a live view and returns its volume.
+    /// The first time, the directory and everything under it move into a
+    /// new volume, behind the lock `lock` makes, mounted back at the same
+    /// path; descriptions of them and a working directory there follow.
+    /// After that, the same volume. Refused for the root, a subtree holding
+    /// `/run/rhizo` or a view, or a view's mount (`Busy`), one holding a
+    /// Unix socket name (`Invalid`), and in a snapshot view (`ReadOnly`).
+    pub fn share(
+        &mut self,
+        path: &[u8],
+        lock: impl FnOnce(Tables) -> Box<dyn Lock>,
+    ) -> Result<Volume> {
+        let root = match self.route(None, path)? {
+            Route::View { mount, rest, .. } => {
+                let live = self.live(mount);
+                return match rest {
+                    b"." if live.owner => Ok(live.volume.clone()),
+                    _ => Err(Error::Busy),
+                };
+            }
+            Route::Own => self.lookup(None, path)?,
+        };
+        if !matches!(self.inode(root).node, Node::Dir { .. }) {
+            return Err(Error::NotDir);
+        }
+        if self.snapshot_of(root).is_some() {
+            return Err(Error::ReadOnly);
+        }
+        if root == ROOT || self.holds_rhizo(root) {
+            return Err(Error::Busy);
+        }
+        // The subtree breadth first: its place is its number in the volume.
+        let mut moved = vec![root];
+        let mut number = vec![None; self.inodes.len()];
+        number[root as usize] = Some(ROOT);
+        let mut next = 0;
+        while next < moved.len() {
+            match &self.inode(moved[next]).node {
+                Node::Dir { entries, .. } => {
+                    for &child in entries.values() {
+                        number[child as usize] = Some(moved.len() as Ino);
+                        moved.push(child);
+                    }
+                }
+                Node::File(_) => {}
+                Node::Socket(_) | Node::Kept(_) => return Err(Error::Invalid),
+            }
+            next += 1;
+        }
+        if self.views().is_some_and(|v| {
+            v.mounts
+                .iter()
+                .flatten()
+                .any(|m| number[m.at as usize].is_some())
+        }) {
+            return Err(Error::Busy);
+        }
+        let renumber = |ino: Ino| number[ino as usize].expect("in the subtree");
+        let mut tree = Tables::new();
+        tree.fd_limit = usize::MAX;
+        tree.inodes.clear();
+        let mut inner_names = 0;
+        for &ino in &moved {
+            let held = self.inodes[ino as usize].as_ref().expect("in use");
+            let record = match &held.node {
+                Node::Dir { entries, parent } => {
+                    let names = names_of(entries);
+                    tree.names += names;
+                    if ino != root {
+                        inner_names += names;
+                    }
+                    Arc::new(Inode {
+                        links: 1,
+                        node: Node::Dir {
+                            entries: entries
+                                .iter()
+                                .map(|(n, &c)| (n.clone(), renumber(c)))
+                                .collect(),
+                            parent: if ino == root { ROOT } else { renumber(*parent) },
+                        },
+                    })
+                }
+                node => {
+                    if let Node::File(f) = node {
+                        tree.used += f.held();
+                    }
+                    Arc::clone(held)
+                }
+            };
+            tree.inodes.push(Some(record));
+        }
+        // Descriptions of the subtree (its root included) and a working
+        // directory in it: the volume opens them for this cell.
+        let mut follow = Vec::new();
+        for (d, slot) in self.descs.iter().enumerate() {
+            if let Some(Desc {
+                target: Target::Inode(ino),
+                flags,
+                ..
+            }) = slot
+                && let Some(n) = number.get(*ino as usize).copied().flatten()
+            {
+                let held = tree.new_desc(Target::Inode(n), *flags);
+                follow.push((Some(d), tree.new_fd(held, 0, false)?));
+            }
+        }
+        if let Some(n) = number[self.cwd as usize] {
+            let held = tree.new_desc(Target::Inode(n), 0);
+            follow.push((None, tree.new_fd(held, 0, false)?));
+        }
+        // The subtree leaves this tree; its root stays, empty, as the
+        // mount point.
+        for &ino in &moved[1..] {
+            if let Node::File(f) = &self.inode(ino).node {
+                self.used -= f.held();
+            }
+            self.inodes[ino as usize] = None;
+        }
+        if let Node::Dir { entries, .. } = &mut self.inode_mut(root).node {
+            let names = names_of(entries);
+            entries.clear();
+            self.names -= names + inner_names;
+        }
+        let volume = Volume(Arc::new(Shared {
+            tree: lock(tree),
+            limit: AtomicU64::new(u64::MAX),
+        }));
+        let m = self.add_mount(Mount {
+            at: root,
+            live: Some(Live {
+                volume: volume.clone(),
+                write: true,
+                owner: true,
+            }),
+        });
+        let views = self.views.as_mut().expect("just mounted");
+        for (d, fd) in follow {
+            let slot = views.add_open(ViewFd {
+                mount: m,
+                volume: volume.clone(),
+                fd,
+            });
+            match d.and_then(|d| self.descs[d].as_mut()) {
+                Some(desc) => desc.target = Target::View(slot),
+                None => {
+                    views.cwd = Some(slot);
+                    self.cwd = root;
+                }
+            }
+        }
+        Ok(volume)
+    }
+
+    /// Mounts live view `volume` at `at` (an empty directory, made if
+    /// missing), read-only or read-write.
+    pub fn mount_live(&mut self, at: &[u8], volume: &Volume, write: bool) -> Result<()> {
+        let ino = match self.mount_point(at)? {
+            (_, _, Some(ino)) => ino,
+            (dir, name, None) => {
+                let ino = self.alloc_inode(Inode {
+                    links: 1,
+                    node: Node::Dir {
+                        entries: BTreeMap::new(),
+                        parent: dir,
+                    },
+                })?;
+                self.link(dir, name, ino);
+                ino
+            }
+        };
+        self.add_mount(Mount {
+            at: ino,
+            live: Some(Live {
+                volume: volume.clone(),
+                write,
+                owner: false,
+            }),
+        });
+        Ok(())
+    }
+
+    /// Revokes the view mounted at `at`: the mount point stays, an empty
+    /// directory, and descriptors opened through the view fail with `EIO`
+    /// (a snapshot view's files and directories go). `Invalid` if no view
+    /// is mounted there, `Busy` for the volume of the owner's own files.
+    pub fn unmount(&mut self, at: &[u8]) -> Result<()> {
+        let ino = self.lookup(None, at)?;
+        let m = self.views().and_then(|v| v.at(ino)).ok_or(Error::Invalid)?;
+        match self.views().expect("mounted").mount(m).live.as_ref() {
+            Some(live) if live.owner => return Err(Error::Busy),
+            Some(_) => {}
+            None => self.drop_snapshot(ino),
+        }
+        let views = self.views.as_mut().expect("mounted");
+        views.mounts[m as usize] = None;
+        let mut gone = Vec::new();
+        for file in views.open.iter_mut() {
+            if file.as_ref().is_some_and(|f| f.mount == m) {
+                gone.push(file.take());
+            }
+        }
+        if views.cwd.is_some_and(|c| views.open[c as usize].is_none()) {
+            views.cwd = None;
+        }
+        for desc in self.descs.iter_mut().flatten() {
+            if let Target::View(i) = desc.target
+                && views.open[i as usize].is_none()
+            {
+                desc.target = Target::Revoked;
+            }
+        }
+        drop(gone); // closes the volume's descriptors
+        Ok(())
+    }
+
+    /// Empties snapshot view root `root`: what is under it goes, and
+    /// descriptions of it or below fail with `EIO` from now on.
+    fn drop_snapshot(&mut self, root: Ino) {
+        let mut gone = vec![root];
+        let mut next = 0;
+        while next < gone.len() {
+            if let Node::Dir { entries, .. } = &self.inode(gone[next]).node {
+                gone.extend(entries.values().copied());
+            }
+            next += 1;
+        }
+        for desc in self.descs.iter_mut().flatten() {
+            if let Target::Inode(ino) = desc.target
+                && gone.contains(&ino)
+            {
+                desc.target = Target::Revoked;
+            }
+        }
+        if gone.contains(&self.cwd) {
+            self.cwd = root;
+        }
+        for &ino in &gone {
+            match &self.inode(ino).node {
+                Node::Dir { entries, .. } => self.names -= names_of(entries),
+                Node::File(f) => self.used -= f.held(),
+                Node::Socket(_) | Node::Kept(_) => {}
+            }
+            if ino != root {
+                self.inodes[ino as usize] = None;
+            }
+        }
+        if let Node::Dir { entries, .. } = &mut self.inode_mut(root).node {
+            entries.clear();
+        }
+    }
+}

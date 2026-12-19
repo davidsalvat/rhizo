@@ -75,8 +75,9 @@ change (design D16).
 
 ## 3. Phase 3: shared file views
 
-- [ ] 3.1 Snapshot views: subtree cloned copy-on-write into a mount (D11); verify `cargo test -p rhizo-fs snapshot_view`
-- [ ] 3.2 Volumes and live views, read-only and read-write; `..`, `EXDEV`, revocation with `EIO`, charging to the owner (D11); verify `cargo test -p rhizo-fs live_view` (with a property: no path reaches outside the volume)
+- [x] 3.1 Snapshot views: subtree cloned copy-on-write into a mount (D11); verify `cargo test -p rhizo-fs snapshot_view`
+- [x] 3.2 Volumes and live views, read-only and read-write; `..`, `EXDEV`, revocation with `EIO`, charging to the owner (D11); verify `cargo test -p rhizo-fs live_view` (with a property: no path reaches outside the volume)
+  Done as design D11 records ("As built (tasks 3.1 and 3.2)"), in `rhizo-fs` only. Left to 3.3, which first grants views in the kernel: the view handles and their grants, the volume lock (`rhizo_fs::Lock`) and limit from the owner's budget, the sticky bit on receiving a view (follow-up of 1.8b), and live mounts and the read-only mark in format version 13
 - [ ] 3.3 Views in forks and snapshots, format version 13 with its upgrade step from 12, `save --with-views`; verify `cargo test -p rhizo-snapshot views` and the in-kernel `views_across_suspend_and_fork`
 - [ ] 3.4 Hostile tests: `renames_do_not_signal`, `climb_out_of_a_view`, `write_through_read_only`; verify on both architectures
 - [ ] 3.5 Benchmarks `cell.view_grant_us`, `cell.view_read_us`; verify `cargo xtask bench --env ci --check`, with no regression on `cell.file_write_read_us` or `cell.fork_with_files_us`

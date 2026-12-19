@@ -1193,6 +1193,65 @@ Alternative: a shared global namespace with permissions (`/shared/...`).
 Rejected: that is exactly the "communicating by renaming files" channel,
 and a single namespace for everyone.
 
+**As built (tasks 3.1 and 3.2): views in `rhizo-fs`.** The library part
+(`crates/rhizo-fs/src/view.rs`); the kernel's grants of views come with
+the tasks that need them (3.3 to 3.5).
+
+- **Snapshot views live in the receiver's own tree.** `Tables::snapshot`
+  takes a subtree (directory records copied, file records and blocks
+  shared by reference count; Unix socket names left out, a live mount
+  inside taken as its empty mount point, `/run/rhizo` refused) and
+  `mount_snapshot` puts it at a new or empty directory, marked as a
+  mount: creating, writing, removing or renaming under it fails with
+  `EROFS`, `..` at its root stays there, renames across its edge fail
+  with `EXDEV`, and its root neither moves nor goes (`EBUSY`). Its
+  records are charged to the receiver like the files a fork starts with,
+  and the receiver's inode table and data bound must have room for it
+  (`ENOSPC`, nothing mounted). Being part of the cell's files, it is
+  forked with them and encoded as plain files (its read-only mark comes
+  with format version 13).
+- **A volume is a `Tables` of its own behind a lock the kernel gives**
+  (`rhizo_fs::Lock`, which the kernel implements with its spinlock and
+  host tests with a mutex), so `rhizo-fs` keeps no lock and no
+  dependency. `share` moves the subtree into it (renumbered, the root as
+  the volume's root) and leaves its root, empty, as the mount point; the
+  owner's descriptions of moved files and a working directory there
+  follow into the volume, and its charge is unchanged. A second `share`
+  of the same path returns the same volume. Refused: the root, a subtree
+  holding `/run/rhizo` or a mount (`EBUSY`), one holding a Unix socket
+  name (`EINVAL`: a name number means something only in its owner's
+  network), and inside a snapshot view (`EROFS`). Volumes hold no
+  mounts, so a cell's lock is always taken before a volume's, and no
+  volume's twice.
+- **Paths.** A path reaching a live mount point goes on in the volume
+  from its root, and a relative path from a descriptor or working
+  directory in a volume stays in it: no path inside a volume can name
+  anything else, which the property `live_view_no_path_reaches_outside`
+  checks. Absolute paths stay the cell's own tree, so a receiver keeps
+  reaching its own files.
+- **Descriptions through a live view** hold one of the volume's
+  descriptors while open (a fork dups its own), so a file removed from
+  the volume stays readable through it, as on Linux; offsets stay in the
+  cell, so no two cells share one. Their files are not mapped or started
+  (`ENODEV`) and no Unix socket name is made in a volume (`EPERM`) until
+  the kernel needs either.
+- **Charging.** A volume's blocks and names count in its owner's
+  `charged()` (and in its copies', which hold the same mount), never in
+  a receiver's. `Volume::set_limit` is the room the kernel gives it from
+  the owner's budget: a write taking a new block or a new name past it
+  fails with `ENOSPC`, whoever makes it.
+- **Revocation** (`unmount`): the mount point stays as an empty
+  directory, descriptions through the view become revoked (every call on
+  them fails with `EIO`; they still close), a working directory there
+  moves to the mount point, and the volume's descriptors the cell held
+  are closed. A snapshot view's files and directories go with it. The
+  owner's own volume cannot be unmounted (`EBUSY`). A new grant at the
+  same path refreshes the view.
+- **Encoding until version 13** (task 3.3): a live mount is its empty
+  mount point and descriptions through it are left out, so the format is
+  unchanged. Sharing receivers' `Cell::exposed` (design D22) is set by
+  the kernel when it grants a view, with the grants.
+
 ## D12. Covert channels: inventory
 
 The method: list every kernel resource more than one cell can touch. For
