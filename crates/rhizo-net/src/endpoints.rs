@@ -26,7 +26,9 @@
 //! made gives its reserved room back when it ends ([`Net::take_refunds`]).
 
 use super::*;
-use rhizo_cap::limits::{INBOX_MAX, MESSAGE_HANDLES_MAX};
+use rhizo_cap::limits::{
+    INBOX_MAX, MESSAGE_HANDLES_MAX, MESSAGE_MAX, QUEUE_BYTES_MAX, QUEUE_MESSAGES_MAX,
+};
 use rhizo_cap::{Error as CapError, Recv};
 
 /// No socket.
@@ -168,7 +170,8 @@ impl Net {
     /// Receives the oldest message queued on endpoint socket `h`: at most
     /// `max` bytes handed to `take` in pieces (the rest of the message is
     /// dropped), its handles (sockets, each with a reference for the
-    /// receiver) into `handles`, waking the peer's waiters for room.
+    /// receiver) into `handles`, waking the peer's waiters for room if the
+    /// queue had none for a largest message.
     /// `Again` when nothing is queued; [`Recv::End`] once the peer closed
     /// and its messages were read, or when `h` reads as closed; `Access`
     /// without the receive right.
@@ -186,10 +189,17 @@ impl Net {
         if !rights.contains(Rights::RECEIVE) {
             return Err(Error::Access);
         }
+        // A sender waits only on a queue without room for a largest
+        // message: only then may this receive have made room it waits for.
+        let tight = self.channels.queued(end).is_some_and(|(m, b)| {
+            m >= QUEUE_MESSAGES_MAX as usize || b + MESSAGE_MAX as usize > QUEUE_BYTES_MAX as usize
+        });
         match self.channels.recv_with(end, max, handles, take) {
             Ok(Recv::Empty) => Err(Error::Again),
             Ok(r @ Recv::Message { .. }) => {
-                self.touch_end(end ^ 1);
+                if tight {
+                    self.touch_end(end ^ 1);
+                }
                 self.received();
                 Ok(r)
             }
