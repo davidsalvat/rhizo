@@ -1428,3 +1428,64 @@ fn snapshot_view_flow_is_checked() {
     assert_eq!(g.admits_flow(&t, 2, 99), Err(Error::NotFound));
     assert_eq!(g.iter().count(), 0);
 }
+
+/// Whether some grant of `g` has control flowing up under `t`, by a scan
+/// of the whole table.
+fn control_flows_up(g: &Grants, t: &Tree) -> bool {
+    g.iter().any(|(_, x)| match x.object() {
+        Object::Cell(c) => {
+            x.rights().any(Rights::CONTROL) && (x.holder() == c || t.is_ancestor(c, x.holder()))
+        }
+        _ => false,
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
+
+    /// Change `grant-gone-index`: after any operations, a move of any cell
+    /// under any other (or to a root) is refused by `admits`, given the
+    /// subtree that moved, whenever a scan of the whole table finds control
+    /// flowing up under the moved tree.
+    #[test]
+    fn admits_matches_a_full_scan(
+        steps in prop::collection::vec((arb_op(), 0usize..64, 0usize..64), 1..60),
+    ) {
+        let mut w = world_state();
+        for (op, c, to) in &steps {
+            let _ = apply(&mut w, op);
+            let cells: Vec<u32> = w.tree.iter().map(|n| n.id()).collect();
+            // Mostly the holder of a control handle, under its cell.
+            let control: Vec<(u32, u32)> = w
+                .grants
+                .iter()
+                .filter_map(|(_, x)| match x.object() {
+                    Object::Cell(o) if x.rights().any(Rights::CONTROL) => Some((x.holder(), o)),
+                    _ => None,
+                })
+                .collect();
+            let (id, to) = match control.get(c % (2 * control.len()).max(1)) {
+                Some(&pair) => pair,
+                None => (
+                    cells[c % cells.len()],
+                    cells.get(to % (cells.len() + 1)).copied().unwrap_or(HOST),
+                ),
+            };
+            let mut moved = w.tree.clone();
+            if moved.reparent(id, to, Actor::Host, &none, &mut || 999).is_err() {
+                continue;
+            }
+            let sub = moved.subtree(id).unwrap();
+            if control_flows_up(&w.grants, &moved) {
+                prop_assert_eq!(
+                    w.grants.admits(&moved, &sub),
+                    Err(Error::Denied),
+                    "{} under {} after {:?}",
+                    id,
+                    to,
+                    op
+                );
+            }
+        }
+    }
+}

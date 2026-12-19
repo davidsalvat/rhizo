@@ -734,7 +734,7 @@ fn measure_cells(
         let mut switch_fp = Vec::new();
         let (mut switch_domains, mut share_pct) = (Vec::new(), Vec::new());
         // Host operations on a cell among 4,000 grants (`rhizo-crowd`).
-        let mut crowded: [Vec<f64>; 4] = Default::default();
+        let mut crowded: [Vec<f64>; 6] = Default::default();
         let mut viewed: [Vec<f64>; 3] = Default::default();
         let (mut syscall_kpti, mut switch_kpti, mut run_kpti) =
             (Vec::new(), Vec::new(), Vec::new());
@@ -946,7 +946,14 @@ fn measure_cells(
                 }
             }
         }
-        let [crowd_fork, crowd_kill, crowd_suspend, crowd_resume] = &mut crowded;
+        let [
+            crowd_fork,
+            crowd_kill,
+            crowd_suspend,
+            crowd_resume,
+            crowd_end,
+            crowd_move,
+        ] = &mut crowded;
         let [view_grant, view_read, own_read] = &mut viewed;
         for (name, unit, values) in [
             ("cell.spawn_us", "us", &mut spawn),
@@ -959,6 +966,8 @@ fn measure_cells(
             ("cell.crowded_kill_us", "us", crowd_kill),
             ("cell.crowded_suspend_us", "us", crowd_suspend),
             ("cell.crowded_resume_us", "us", crowd_resume),
+            ("cell.crowded_end_us", "us", crowd_end),
+            ("cell.crowded_move_us", "us", crowd_move),
             ("sched.domain_share_pct", "%", &mut share_pct),
             ("cell.suspend_us", "us", &mut suspend),
             ("cell.resume_us", "us", &mut resume),
@@ -1771,8 +1780,17 @@ fn is_gated(baseline: &Value, env: &str, metric: &str) -> bool {
 }
 
 /// The fields of the `rhizo-crowd` line: fork, kill, suspend and resume of
-/// a cell among 4,000 grants (change `index-grants-per-cell`).
-const CROWD_KEYS: [&str; 4] = ["fork_ns", "kill_ns", "suspend_ns", "resume_ns"];
+/// a cell among 4,000 grants (change `index-grants-per-cell`), the end of
+/// a cell holding a channel end and a move in the tree among them (change
+/// `grant-gone-index`).
+const CROWD_KEYS: [&str; 6] = [
+    "fork_ns",
+    "kill_ns",
+    "suspend_ns",
+    "resume_ns",
+    "end_ns",
+    "move_ns",
+];
 
 /// The fields of the `rhizo-view` line: a snapshot view granted, and 1 MiB
 /// read through a live view and from a cell's own files (task 3.5 of

@@ -119,25 +119,33 @@ fn reserve<T>(v: &mut alloc::vec::Vec<T>, n: usize) -> Result<(), Error> {
 }
 
 // Sorted indices of `(key, number)` pairs: the grants by holder, object
-// and grantor, the channels by owner (change `index-grants-per-cell`).
+// and grantor, the channels by owner (change `index-grants-per-cell`),
+// and `rhizo-net`'s endpoint sockets by grant (change `grant-gone-index`).
 
 /// The entries of `index` under `key`.
-pub(crate) fn under<K: Ord + Copy>(index: &[(K, u32)], key: K) -> &[(K, u32)] {
+pub fn under<K: Ord + Copy>(index: &[(K, u32)], key: K) -> &[(K, u32)] {
     let lo = index.partition_point(|e| e.0 < key);
     let n = index[lo..].partition_point(|e| e.0 == key);
     &index[lo..lo + n]
 }
 
 /// Adds `e` to `index`, which has room for it.
-pub(crate) fn put<K: Ord + Copy>(index: &mut alloc::vec::Vec<(K, u32)>, e: (K, u32)) {
+pub fn put<K: Ord + Copy>(index: &mut alloc::vec::Vec<(K, u32)>, e: (K, u32)) {
     debug_assert!(index.len() < index.capacity(), "room made beforehand");
+    // Mostly the largest yet: new grants and sockets take fresh numbers.
+    if index.last().is_none_or(|x| *x < e) {
+        index.push(e);
+        return;
+    }
     let at = index.partition_point(|x| *x < e);
     index.insert(at, e);
 }
 
 /// Removes `e` from `index` (it frees no memory).
-pub(crate) fn take<K: Ord + Copy>(index: &mut alloc::vec::Vec<(K, u32)>, e: (K, u32)) {
-    if let Ok(at) = index.binary_search(&e) {
+pub fn take<K: Ord + Copy>(index: &mut alloc::vec::Vec<(K, u32)>, e: (K, u32)) {
+    if index.last() == Some(&e) {
+        index.pop();
+    } else if let Ok(at) = index.binary_search(&e) {
         index.remove(at);
     }
 }
