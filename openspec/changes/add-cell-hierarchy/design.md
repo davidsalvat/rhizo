@@ -1108,11 +1108,10 @@ language runtimes so the AArch64 instruction counts keep them.
   message without handles skips the handle queue. The round trip is now
   8694 instructions on x86_64 and 8053 on AArch64; the one-cell
   `cell.loopback_rtt_insns` and `cell.pipe_rtt_insns` drop by 4 to 6 %
-  on both. In time, on CI's `ci` runners, the round trip takes about
-  1.1 µs where the one-cell loopback takes 0.93 µs on the same run,
-  1.19 times as long; the two-cell loopback took 1.2 to 1.4 times the
-  one-cell figure of the same runner class (`intel-xeon-6975p-c` and
-  `amd-epyc-9v45-96-core-processor`, the classes that measured both). What is left above a one-cell round trip
+  on both. In time, on the runner class of the last two-cell run
+  (`intel-xeon-6975p-c`), the round trip takes 1.531 to 1.563 µs where
+  the two-cell loopback took 1.564 to 1.585 µs, 1.4 to 2.2 % less on
+  each VMM. What is left above a one-cell round trip
   is the switch between cells.
 - **The benchmarks leave no handle behind.** The kernel takes the paths
   of one whose cells never had handles until the first handle appears
