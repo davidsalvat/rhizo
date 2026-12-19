@@ -63,8 +63,15 @@ fn volume(v: u32) -> Option<Volume> {
     VIEWS.with(|t| t.live.iter().find(|x| x.id == v).map(|x| x.volume.clone()))
 }
 
-/// Every live view's number and volume (none while no view was granted).
+/// Whether a live view was ever shared: until then, suspends and resumes
+/// do not look at the table.
+static SHARED: AtomicBool = AtomicBool::new(false);
+
+/// Every live view's number and volume (none while no view was shared).
 pub(super) fn all_volumes() -> Vec<(u32, Volume)> {
+    if !SHARED.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
     VIEWS.with(|t| t.live.iter().map(|x| (x.id, x.volume.clone())).collect())
 }
 
@@ -177,6 +184,7 @@ impl Host {
             return Ok(v);
         }
         volume.set_limit(volume.charged().saturating_add(room));
+        SHARED.store(true, Ordering::Relaxed);
         let v = VIEWS.with(|t| {
             t.next += 1;
             t.live.push(View {
