@@ -23,7 +23,7 @@ pub(super) const ALL: &[TestCase] = &[
 const MIB: u64 = 1 << 20;
 
 /// A `handles` cell in `mode`, its files `files`.
-fn handles(host: &mut Host, files: rhizo_fs::Fs, args: &[&[u8]]) -> u32 {
+pub(super) fn handles(host: &mut Host, files: rhizo_fs::Fs, args: &[&[u8]]) -> u32 {
     let mut argv = alloc::vec![&b"handles"[..]];
     argv.extend_from_slice(args);
     host.spawn_with_files(
@@ -37,7 +37,7 @@ fn handles(host: &mut Host, files: rhizo_fs::Fs, args: &[&[u8]]) -> u32 {
 }
 
 /// The output of ended cell `id`.
-fn output(host: &Host, id: u32) -> String {
+pub(super) fn output(host: &Host, id: u32) -> String {
     ended(host, id).1
 }
 
@@ -319,7 +319,7 @@ fn promotion_keeps_exposure() {
 }
 
 /// A `handles` cell in `mode` whose standard input the host writes.
-fn handles_in(host: &mut Host, args: &[&[u8]]) -> u32 {
+pub(super) fn handles_in(host: &mut Host, args: &[&[u8]]) -> u32 {
     let mut files = no_files();
     files.host_input().expect("standard input");
     handles(host, files, args)
@@ -327,7 +327,7 @@ fn handles_in(host: &mut Host, args: &[&[u8]]) -> u32 {
 
 /// Runs `host` until live cell `id` printed `text`, then waits until it
 /// blocks again (a host operation then finds it where the text says).
-fn until_printed(host: &mut Host, id: u32, text: &str) {
+pub(super) fn until_printed(host: &mut Host, id: u32, text: &str) {
     host.run(|h| h.finished(id).is_some() || h.output(id).is_some_and(|o| o == text.as_bytes()));
     if let Some(f) = host.finished(id) {
         panic!(
@@ -340,7 +340,7 @@ fn until_printed(host: &mut Host, id: u32, text: &str) {
 }
 
 /// Goes ahead: one line on cell `id`'s standard input.
-fn go(host: &mut Host, id: u32) {
+pub(super) fn go(host: &mut Host, id: u32) {
     assert!(matches!(host.input(id, Some(b"go\n")), Some(Ok(()))));
 }
 

@@ -364,10 +364,20 @@ impl Host {
     pub fn drop_snapshot(&mut self, snapshot: &Snapshot) {
         let origin = snapshot.origin();
         if let Some(at) = self.suspended.iter().position(|&s| s == origin) {
-            self.unsuspend(at);
-            self.ends.push(origin);
+            self.end_suspended(at);
             self.settle();
         }
+    }
+
+    /// Suspended cell `self.suspended[at]` ends: its handles go as a live
+    /// cell's do (the tree names a cell without children in no
+    /// [`Ended::gone`](rhizo_cap::Ended)), and its node ends at the
+    /// next [`settle`](Self::settle).
+    fn end_suspended(&mut self, at: usize) {
+        let id = self.suspended[at];
+        self.unsuspend(at);
+        self.cell_left(id, Ending::Killed);
+        self.ends.push(id);
     }
 
     /// Applies the ends of cells to the tree (design D3): the descendants
@@ -411,9 +421,10 @@ impl Host {
                 for cell in sub {
                     self.sync(cell);
                     // It left its domain (design D21): a cell that cannot
-                    // take private copies of what it shared there ends.
-                    if (!admitted || !self.unshare(cell)) && !self.kill(cell) {
-                        self.drop_template(cell);
+                    // take private copies of what it shared there ends,
+                    // suspended or not.
+                    if !admitted || !self.unshare(cell) {
+                        self.end_node(cell);
                     }
                 }
             }
@@ -799,7 +810,7 @@ impl Host {
     /// by [`kill_tree`](Self::kill_tree)).
     fn end_node(&mut self, id: u32) {
         if let Some(at) = self.suspended.iter().position(|&s| s == id) {
-            self.unsuspend(at);
+            self.end_suspended(at);
             self.finished.push(Finished {
                 id,
                 ending: Ending::Killed,
@@ -807,7 +818,6 @@ impl Host {
                 cpus: 0,
                 peak: 0,
             });
-            self.ends.push(id);
             self.settle();
         } else if !self.drop_template(id) {
             self.kill(id);

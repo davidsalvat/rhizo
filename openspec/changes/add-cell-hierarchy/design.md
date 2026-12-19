@@ -947,6 +947,54 @@ the stricter reading wherever the design left one open.
   one test after it reaches the sockets; the scheduler's rare paths
   (socket wake-ups, nudges, ended cells) stay out of line.
 
+**As built (task 2.8): hostile tests.** The in-kernel area `hostile`
+(`kernel/src/tests/hostile.rs`) runs the six hostile tests and the
+CPython pair, with cells from new modes of the `handles` cell (forging
+descriptor and grant numbers, passing, smuggling and holding handles) and
+`cells/python/channel_pair.py` (plain `socket` and `selectors` on
+`/run/rhizo/chan/peer`). Every step waits on what a cell printed or on its
+end, never on the order cells run in, and the tests pass under load on
+one and four CPUs of both architectures.
+
+- **A suspended cell killed kept its handles (bug, fixed).** A
+  suspended cell ended by dropping its snapshot (the control kernel's
+  `kill`) or by a subtree kill left every grant it held, and every grant
+  on it, in the table, named by an identifier no cell had any more: the
+  leak seen in 2.7's `grants` listing. The handles of a cell that ends
+  go when it leaves (`cell_left`): a live cell calls it as it ends, and
+  `settle` calls it for the cells the tree names in `Ended::gone`, but
+  the tree names there only a cell with children and its descendants,
+  so a suspended cell without children never left. Both paths now end a
+  suspended cell through one function that calls `cell_left` first.
+- **A suspended cell promoted past its ceiling (bug, fixed).** At its
+  parent's end, a promoted subtree whose handles would let a former
+  ancestor's wider egress reach it ends, but the cells were ended with
+  `kill` (live ones) or `drop_template` (templates): a suspended one was
+  neither, so it stayed in the tree as a root, its handles crossing its
+  ceiling once resumed. They now end as a subtree kill ends them,
+  suspended ones reported killed.
+- **Who revokes.** Cells cannot revoke until phase 4, so the revoker in
+  "Revoked while passed on" is the host, as in 2.3's tests.
+- **Reach through a third cell.** Raising one cell's ceiling does not let
+  it open a channel to a cell with full egress while a channel joins it to
+  a cell whose ceiling is still `none`: that cell's data would reach the
+  outside through it (the stricter reading of "directly or through a
+  third cell"). Both ceilings must be raised.
+- **Forged numbers.** A descriptor number another cell holds is not open
+  in the forger (`EBADF` to read, write and pass); a grant's number names
+  nothing under `/run/rhizo` (`ENOENT`, `connect` refused the same way);
+  and creating, renaming or making directories there fails with `EROFS`.
+- **CPython on AArch64.** The CPython cell is built natively, so the pair
+  runs on AArch64 in CI's AArch64 job; elsewhere the test says it was not
+  run, as the other CPython tests do.
+- **Open point for phase 4.** A cell dropping a grant (`unlink`, a close)
+  re-parents what was derived from it to the grant's parent, but a grant
+  with no parent leaves its children as roots whose grantor is the
+  dropping holder, so the cell that granted it could no longer revoke them
+  by its own right (`Grants::revoke` checks the grantor). Only the host
+  revokes in phase 2, so nothing reaches this yet; cell revocation in
+  phase 4 settles it.
+
 ## D11. Shared file views (phase 3)
 
 `rhizo-fs` keeps one tree per cell, with blocks shared copy-on-write. There
