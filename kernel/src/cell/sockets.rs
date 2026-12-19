@@ -91,12 +91,19 @@ pub(super) static WOKEN: AtomicBool = AtomicBool::new(false);
 #[derive(Default)]
 pub(super) struct CallNet(pub(super) Option<CallState>);
 
-/// Runs `f` on the sockets, noting woken waiters for [`wake_woken`].
+/// Runs `f` on the sockets, noting woken waiters for [`wake_woken`] and,
+/// for the workloads' latencies, when it changed one, as a system call's
+/// change is noted: a cell that ends, or a host operation, wakes the cells
+/// waiting on its sockets too.
 pub(super) fn with_net<R>(f: impl FnOnce(&mut Net) -> R) -> R {
     NET.with(|net| {
+        let changes = net.changes();
         let r = f(net);
         if net.has_woken() {
             WOKEN.store(true, Ordering::Release);
+        }
+        if prof::on() && net.changes() != changes {
+            prof::net_changed(now_ns());
         }
         r
     })
