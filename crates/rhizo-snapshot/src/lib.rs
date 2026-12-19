@@ -25,25 +25,29 @@
 //! files    length u64, then the cell's file system as `rhizo_fs` encodes
 //!          it (tree, open descriptions and descriptors, pipes, event
 //!          counters, `epoll` instances, working directory; version 7:
-//!          the pipe of the host's standard input)
+//!          the pipe of the host's standard input; version 13: snapshot
+//!          views marked read-only, live mount points, an owner's volume
+//!          files)
 //! sockets  length u64, then one record per socket as `rhizo_net` encodes
 //!          them (version 6: a connection may be parked in the kernel);
 //!          a socket descriptor's index is its record's
 //! handles  (version 12) length u64, then the handles the cell held and the
 //!          messages queued on the endpoints of channels kept whole
-//!          ([`Handles`], laid out in `handles.rs`)
+//!          ([`Handles`], laid out in `handles.rs`; version 13: views,
+//!          each naming its live mount point)
 //! tree     (version 11) length u64, then the cell's place in the cell tree,
 //!          its policies, copy generation, sticky bit and wipe ranges
 //!          ([`TreeState`], laid out in `tree.rs`); always last
 //! ```
 //!
-//! This code writes version 12 and reads version 11 too, through
+//! This code writes version 13 and reads version 12 too, through
 //! [`upgrade`], which also converts older versions one step at a time
 //! (design D20 of `add-cell-hierarchy`), each step giving the new fields
 //! their safest values: version 10 to 11 the safest tree section (egress
 //! and ceiling `none`, the limits of its quotas, no CPU set, an unknown
 //! number and generation, and the sticky bit set: it may hold a secret),
-//! version 11 to 12 no handle. The kernel reads only the current and the
+//! version 11 to 12 no handle, version 12 to 13 no view (a version-12
+//! file holds none, and reads the same in version 13). The kernel reads only the current and the
 //! previous version; `rhizo snapshot upgrade` converts older files.
 //!
 //! Every value is little endian; records are sorted by address.
@@ -91,10 +95,10 @@ const MAGIC: &[u8; 8] = b"RHZSNAP1";
 /// the cell a value its source cannot have seen.
 pub const UNKNOWN_GENERATION: u64 = u64::MAX;
 /// Format version written by this code.
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 /// The version before it, which the kernel also reads (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u32 = 11;
+pub const PREVIOUS: u32 = 12;
 /// The oldest version [`upgrade`] converts, one version at a time.
 pub const OLDEST: u32 = 10;
 const HEADER: usize = 24;
@@ -144,7 +148,8 @@ pub enum FormatError {
     /// ranges, or a length unlike its contents.
     BadTree,
     /// The handles section does not decode (version 12): a kind, right or
-    /// label out of range, a record naming no socket of its kind, more
+    /// label out of range, a record naming no socket of its kind (an
+    /// endpoint) or no live mount point (a view, version 13), more
     /// records than a cell holds, a message past its bounds or on an
     /// endpoint no record names, a length unlike its contents.
     BadHandles,
@@ -737,7 +742,8 @@ impl Snapshot {
         if held.contains(&false) {
             return Err(FormatError::BadSockets);
         }
-        handles::decode(snapshot.handles_bytes(), &records).ok_or(FormatError::BadHandles)?;
+        handles::decode(snapshot.handles_bytes(), &records, fs.detached().len())
+            .ok_or(FormatError::BadHandles)?;
         Ok(snapshot)
     }
 
@@ -1018,7 +1024,7 @@ impl Snapshot {
     /// authority: the kernel decides what each comes back as.
     pub fn handles(&self) -> Handles {
         // Validated by `from_bytes` or written by `capture`.
-        handles::decode(self.handles_bytes(), &self.sockets()).unwrap_or_default()
+        handles::decode(self.handles_bytes(), &self.sockets(), usize::MAX).unwrap_or_default()
     }
 
     /// Records `h` in place of the handles [`capture`](Self::capture)
@@ -1030,6 +1036,25 @@ impl Snapshot {
         handles::encode(h, &mut self.bytes);
         self.tree = self.bytes.len();
         self.bytes.extend_from_slice(&tree);
+    }
+
+    /// Records `fs` in place of the files [`capture`](Self::capture)
+    /// wrote: a viewer's live mounts exported as snapshot views (`rhizo
+    /// save --with-views`, design D11 of `add-cell-hierarchy`). The
+    /// sections after it move; no page does.
+    pub fn set_files(&mut self, fs: &Fs) {
+        let (at, sockets) = (self.files_at(), self.sockets_at());
+        let after = self.tree - sockets;
+        let rest = self.bytes.split_off(sockets);
+        self.bytes.truncate(at);
+        let mut files = Vec::new();
+        fs.encode(&mut files);
+        self.bytes
+            .extend_from_slice(&(files.len() as u64).to_le_bytes());
+        self.bytes.extend_from_slice(&files);
+        self.tree = self.bytes.len() + after;
+        self.bytes.extend_from_slice(&rest);
+        self.plain_files = false;
     }
 
     /// Where the tree section starts (its length).
@@ -1289,7 +1314,8 @@ pub fn upgrade_file(bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError>
 /// one comes back as it is. The bytes are checked as far as the conversion
 /// needs (magic, version, checksum, the counts and lengths that place the
 /// sections); [`Snapshot::from_bytes`] checks the rest. Each step gives the
-/// fields it adds their safest values ([`from_10`], [`from_11`]).
+/// fields it adds their safest values ([`from_10`], [`from_11`],
+/// [`from_12`]).
 /// Deterministic: the same file always converts to the same bytes.
 pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> {
     if bytes.len() < HEADER + STATE + CHECKSUM {
@@ -1315,7 +1341,8 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
     while version < VERSION {
         match version {
             10 => from_10(&mut bytes),
-            _ => from_11(&mut bytes)?,
+            11 => from_11(&mut bytes)?,
+            _ => from_12(&bytes),
         }
         version += 1;
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
@@ -1394,6 +1421,13 @@ fn from_11(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
     Ok(())
 }
 
+/// Version 12 to 13 (`bytes` without their checksum): nothing to add. A
+/// version-12 snapshot holds no view: its files hold no snapshot view root
+/// or live mount point, its descriptions none opened through a view and
+/// its handles section no view record, so its sections read the same in
+/// version 13, which only adds those.
+fn from_12(_bytes: &[u8]) {}
+
 /// A function computing the CRC-32C of exported snapshots: [`crc32c`], or
 /// one with the same results that uses the CPU's CRC instructions, which
 /// the kernel passes in (change `fast-mem-primitives`).
@@ -1450,3 +1484,5 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
 mod handle_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod view_tests;

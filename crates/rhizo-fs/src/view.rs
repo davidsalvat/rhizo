@@ -28,9 +28,12 @@
 //! kernel lets it hold from the owner's budget ([`Volume::set_limit`]);
 //! writes and new names past it fail with `ENOSPC`, whoever makes them.
 //!
-//! Until snapshot format version 13 (task 3.3), the encoding of a cell
-//! holds a snapshot view as plain files and a live mount as its empty
-//! mount point, and leaves out descriptors opened through a live view.
+//! Encoded (snapshot format version 13, `codec`), a snapshot view is its
+//! files marked read-only, and a live mount its mount point marked as one,
+//! holding the volume's files if the cell owns it; descriptions opened
+//! through a live view read as revoked. Decoded, such a mount point is
+//! detached ([`Tables::detached`]) until the kernel attaches the volume
+//! again ([`Tables::attach`]) or forgets it ([`Tables::forget_detached`]).
 //! Files of a live view cannot be mapped or started (`ENODEV`), and Unix
 //! socket names cannot be made in one (`EPERM`).
 
@@ -88,6 +91,12 @@ impl Volume {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// Its whole tree for a snapshot view, as [`Tables::snapshot`] takes a
+    /// directory: what a receiver exported with its views holds of it.
+    pub fn snapshot(&self) -> Result<Subtree> {
+        self.with(|t| t.snapshot_in(None, b"/"))
+    }
+
     /// `NoSpace` unless tree `t` has room for `more` bytes under `limit`.
     fn room(t: &Tables, limit: &AtomicU64, more: u64) -> Result<()> {
         match t.charged().checked_add(more) {
@@ -105,20 +114,20 @@ pub struct Subtree(Vec<Arc<Inode>>);
 
 /// Where a view is mounted, and what it is.
 #[derive(Debug, Clone)]
-struct Mount {
+pub(crate) struct Mount {
     /// The mount point: a snapshot view's root directory, or the
     /// directory a live view is mounted on (empty in this tree).
-    at: Ino,
+    pub(crate) at: Ino,
     /// `None` for a snapshot view.
-    live: Option<Live>,
+    pub(crate) live: Option<Live>,
 }
 
 #[derive(Debug, Clone)]
-struct Live {
-    volume: Volume,
-    write: bool,
+pub(crate) struct Live {
+    pub(crate) volume: Volume,
+    pub(crate) write: bool,
     /// Whether this cell's subtree is the volume: it is charged for it.
-    owner: bool,
+    pub(crate) owner: bool,
 }
 
 /// One of a volume's descriptors, held by a description opened through a
@@ -157,23 +166,28 @@ impl Drop for ViewFd {
 /// Boxed in [`Tables`], absent until the first mount.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Views {
-    mounts: Vec<Option<Mount>>,
+    pub(crate) mounts: Vec<Option<Mount>>,
     /// Descriptions through live views ([`Target::View`] indexes it).
     open: Vec<Option<ViewFd>>,
     /// The working directory when it is in a live view (an index of
     /// `open`); [`Tables::cwd`] is then the view's mount point.
     cwd: Option<u32>,
+    /// Live mount points decoded from a snapshot (format version 13), in
+    /// the order of their inodes, each with whether it was writable and
+    /// whether the cell owned its volume, until the kernel attaches a
+    /// volume to it or forgets them ([`Tables::detached`]).
+    pub(crate) detached: Vec<(Ino, bool, bool)>,
 }
 
 impl Views {
-    fn mount(&self, m: u32) -> &Mount {
+    pub(crate) fn mount(&self, m: u32) -> &Mount {
         self.mounts[m as usize]
             .as_ref()
             .expect("mounts in use are valid")
     }
 
     /// The mount whose mount point is `ino`.
-    fn at(&self, ino: Ino) -> Option<u32> {
+    pub(crate) fn at(&self, ino: Ino) -> Option<u32> {
         self.mounts
             .iter()
             .position(|m| m.as_ref().is_some_and(|m| m.at == ino))
@@ -886,12 +900,117 @@ impl Tables {
         Ok(())
     }
 
+    /// The live mounts of the cell, in the order of their mount points'
+    /// inodes (the order a snapshot lists them in, format version 13): the
+    /// place of `volume` among them, if the cell mounts it.
+    pub fn live_mount(&self, volume: &Volume) -> Option<usize> {
+        let views = self.views()?;
+        let mut live: Vec<&Mount> = views
+            .mounts
+            .iter()
+            .flatten()
+            .filter(|m| m.live.is_some())
+            .collect();
+        live.sort_by_key(|m| m.at);
+        live.iter()
+            .position(|m| m.live.as_ref().is_some_and(|l| l.volume.same(volume)))
+    }
+
+    /// The live mount points of files decoded from a snapshot (format
+    /// version 13), in the order of [`live_mount`](Self::live_mount) when
+    /// it was taken: each path, whether it was writable and whether the
+    /// cell owned its volume. Until the kernel attaches a volume to one
+    /// ([`attach`](Self::attach)) it is a plain directory, holding the
+    /// volume's files as they were if the cell owned it, empty otherwise.
+    pub fn detached(&self) -> Vec<(Vec<u8>, bool, bool)> {
+        self.views().map_or(Vec::new(), |v| {
+            v.detached
+                .iter()
+                .map(|&(ino, write, owner)| (self.path_of(ino), write, owner))
+                .collect()
+        })
+    }
+
+    /// Mounts `volume` at detached point `index` (of
+    /// [`detached`](Self::detached)) as it was: the files decoded there for
+    /// its owner go, the volume's take their place. `Invalid` for no such
+    /// point, `Exists` for one already attached, `Busy` for another's
+    /// mount point holding files.
+    pub fn attach(&mut self, index: usize, volume: &Volume) -> Result<()> {
+        let views = self.views().ok_or(Error::Invalid)?;
+        let &(at, write, owner) = views.detached.get(index).ok_or(Error::Invalid)?;
+        if views.at(at).is_some() {
+            return Err(Error::Exists);
+        }
+        match &self.inode(at).node {
+            Node::Dir { entries, .. } if !owner && !entries.is_empty() => return Err(Error::Busy),
+            _ => {}
+        }
+        let cwd_here = self.cwd == at;
+        if owner {
+            self.drop_snapshot(at);
+        }
+        let m = self.add_mount(Mount {
+            at,
+            live: Some(Live {
+                volume: volume.clone(),
+                write,
+                owner,
+            }),
+        });
+        if cwd_here || self.cwd == at {
+            self.chdir_view(m, None, b".")?;
+        }
+        Ok(())
+    }
+
+    /// Forgets the detached points left (a cell loaded from bytes, or
+    /// whose views went meanwhile): each stays a plain directory.
+    pub fn forget_detached(&mut self) {
+        if let Some(views) = self.views.as_mut() {
+            views.detached.clear();
+            // Nothing else mounted: paths take the way of a cell without
+            // views again.
+            if views.mounts.iter().all(Option::is_none) && views.open.iter().all(Option::is_none) {
+                self.views = None;
+            }
+        }
+    }
+
     /// Revokes the view mounted at `at`: the mount point stays, an empty
     /// directory, and descriptors opened through the view fail with `EIO`
     /// (a snapshot view's files and directories go). `Invalid` if no view
     /// is mounted there, `Busy` for the volume of the owner's own files.
     pub fn unmount(&mut self, at: &[u8]) -> Result<()> {
         let ino = self.lookup(None, at)?;
+        self.unmount_at(ino)
+    }
+
+    /// Revokes the live view of `volume` the cell mounts, as
+    /// [`unmount`](Self::unmount) does at its mount point: `Invalid` if it
+    /// mounts none, `Busy` if the volume is its own.
+    pub fn unmount_live(&mut self, volume: &Volume) -> Result<()> {
+        let at = self
+            .views()
+            .and_then(|v| {
+                v.mounts
+                    .iter()
+                    .flatten()
+                    .find(|m| m.live.as_ref().is_some_and(|l| l.volume.same(volume)))
+            })
+            .ok_or(Error::Invalid)?
+            .at;
+        self.unmount_at(at)
+    }
+
+    /// Whether files decoded from a snapshot still have live mount points
+    /// no volume was attached to ([`detached`](Self::detached)).
+    pub fn has_detached(&self) -> bool {
+        self.views().is_some_and(|v| !v.detached.is_empty())
+    }
+
+    /// [`unmount`](Self::unmount) of the view mounted at inode `ino`.
+    fn unmount_at(&mut self, ino: Ino) -> Result<()> {
         let m = self.views().and_then(|v| v.at(ino)).ok_or(Error::Invalid)?;
         match self.views().expect("mounted").mount(m).live.as_ref() {
             Some(live) if live.owner => return Err(Error::Busy),

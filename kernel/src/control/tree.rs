@@ -487,6 +487,7 @@ impl Server {
             | Request::Input { cell, .. }
             | Request::Save { cell, .. }
             | Request::SaveTree { cell, .. }
+            | Request::SaveViews { cell, .. }
                 if !inside(self, *cell) =>
             {
                 return out(&format!("cell {cell}"));

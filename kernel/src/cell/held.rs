@@ -6,12 +6,15 @@
 //! in the tree keeps too, and its endpoints stay parked with the sockets,
 //! taking messages up to their bound. Its snapshot records each handle
 //! (format version 12): a cell handle with a key only this boot can make,
-//! an endpoint by its socket record. Resumed here, the cell takes all of
-//! it back under its new identifier: each cell handle whose key matches,
-//! not revoked meanwhile, as its `/run/rhizo/cell/<label>` entry again
-//! (entries holding grants are not encoded), each endpoint from its park.
-//! A snapshot loaded from bytes holds none of it: its endpoints come back
-//! reset, and only the labels the host binds give it cell handles. A
+//! an endpoint by its socket record, and (version 13) a live view with a
+//! key and its mount point. Resumed here, the cell takes all of it back
+//! under its new identifier: each cell handle whose key matches, not
+//! revoked meanwhile, as its `/run/rhizo/cell/<label>` entry again
+//! (entries holding grants are not encoded), each endpoint from its park,
+//! each live view mounted again. A snapshot loaded from bytes holds none
+//! of it: its endpoints come back reset, its live mount points empty (the
+//! files of a volume it owned its own), and only the labels the host binds
+//! give it cell handles. A
 //! bundle of a suspended subtree also keeps the channels between its
 //! members, which its load makes again with their messages.
 
@@ -77,17 +80,23 @@ fn replace_sockets(net: &mut Net, fs: &mut Fs, made: &[(usize, u32)]) {
 }
 
 impl Host {
-    /// The handles cell `id` holds, for its snapshot: its cell handles,
-    /// each with its key, and the endpoints the sockets `sockets` (in the
-    /// order of its socket records) hold. Nothing to look at while no cell
-    /// ever had a handle.
+    /// The handles cell `id`, with files `fs`, holds, for its snapshot: its
+    /// cell handles and live views, each with its key (a view with the
+    /// place of its mount point, format version 13), and the endpoints its
+    /// sockets (in the order of its socket records) hold. Nothing to look
+    /// at while no cell ever had a handle.
     #[inline(never)]
-    pub(super) fn handles_of(&mut self, id: u32, sockets: &[u32]) -> Handles {
+    pub(super) fn handles_of(&mut self, id: u32, fs: &Fs) -> Handles {
         if !any_handles() {
             return Handles::default();
         }
+        let sockets: Vec<u32> = fs.sockets().collect();
+        let volumes = all_volumes();
         self.with_handles(|net, _, grants| {
             let mut out = Handles::default();
+            if !volumes.is_empty() {
+                Self::view_records(net, grants, &volumes, id, fs, &mut out);
+            }
             for (g, x) in grants.held_by(id) {
                 let cell = matches!(x.object(), Object::Cell(_));
                 if cell && !x.label().as_bytes().is_empty() {
@@ -121,9 +130,10 @@ impl Host {
     /// endpoints taken back from their parks): what it held, granted and
     /// is named by follows it, and each cell handle `snapshot` records
     /// comes back as its entry if its key matches (this boot made it) and
-    /// it was neither revoked nor did its object end meanwhile. A cell
-    /// handle it held that no record names is dropped. Returns how many
-    /// channels it made still live: their room is its memory's again.
+    /// it was neither revoked nor did its object end meanwhile, each live
+    /// view mounted again where it was. A cell handle or view it held that
+    /// no record names is dropped. Returns how many channels it made still
+    /// live: their room is its memory's again.
     #[inline(never)]
     pub(super) fn handles_back(
         &mut self,
@@ -139,7 +149,8 @@ impl Host {
             true => snapshot.handles().handles,
             false => Vec::new(),
         };
-        self.with_handles(|net, _, grants| {
+        let volumes = all_volumes();
+        let (owned, views) = self.with_handles(|net, _, grants| {
             grants.rekey(origin, id);
             net.channels_mut().rekey(origin, id);
             net.rekey_cell(origin, id);
@@ -164,19 +175,30 @@ impl Host {
                     net.forget_grant(g);
                 }
             }
-            net.channels().owned(id)
-        })
+            let views = match volumes.is_empty() {
+                true => Vec::new(),
+                false => Self::views_back(net, grants, &volumes, (origin, id), &records, fs),
+            };
+            (net.channels().owned(id), views)
+        });
+        if !views.is_empty() {
+            self.views_gone(&views);
+        }
+        owned
     }
 
     /// Gives `copies` of cell `source`, just entered the tree and not yet
     /// run, what they hold of its handles (spec `fork`, what a copy holds):
-    /// its cell handles but control on its descendants, as grants derived
-    /// from its own, in place of its entries; and for each channel both of
+    /// its cell handles but control on its descendants, and its live views
+    /// (design D11: its files' mounts, shared), as grants derived from its
+    /// own, cell handles in place of its entries; and for each channel both of
     /// whose ends `source` holds, a new channel of the copy's own with its
     /// messages, in place of the endpoints that read as reset. `sockets`
     /// are `source`'s sockets in the order of its files'. A copy the
-    /// exposure check or the bounds refuse inherits no cell handle, and a
-    /// channel its budget cannot hold stays reset in it. Called only once
+    /// exposure check or the bounds refuse inherits no cell handle and no
+    /// view (its live mounts become files of its own, or empty
+    /// directories), and a channel its budget cannot hold stays reset in
+    /// it. Called only once
     /// cells have handles, off the path of copies without them.
     #[inline(never)]
     pub(super) fn copy_handles(&mut self, source: u32, sockets: &[u32], copies: &mut [Box<Live>]) {
@@ -187,7 +209,13 @@ impl Host {
                 .filter(|(_, x)| matches!(x.object(), Object::Cell(_)))
                 .map(|(_, x)| x.label().clone())
                 .collect();
-            let made = grants.inherit(tree, source, &ids).unwrap_or_default();
+            let inherited = grants.inherit(tree, source, &ids);
+            // Copies inheriting no view hold no live mount (design D11).
+            let viewless = inherited.is_err()
+                && grants
+                    .held_by(source)
+                    .any(|(_, x)| matches!(x.object(), Object::View(_)));
+            let made = inherited.unwrap_or_default();
             // The channels within the source: every grant on both ends
             // its own (none in flight, none another cell holds).
             let whole = |end: u32| {
@@ -209,10 +237,20 @@ impl Host {
                     let _ = copy.fs.rhizo_take(Place::Cell(label.as_bytes()));
                 }
                 for &(_, _, g) in made.iter().filter(|m| m.1 == id) {
-                    let label = grants.get(g).map(|x| x.label().clone()).unwrap_or_default();
+                    // Views are its files' mounts already, no entry.
+                    let Some(x) = grants
+                        .get(g)
+                        .filter(|x| matches!(x.object(), Object::Cell(_)))
+                    else {
+                        continue;
+                    };
+                    let label = x.label().clone();
                     let _ = copy
                         .fs
                         .rhizo_put(Place::Cell(label.as_bytes()), Kept::Grant(g));
+                }
+                if viewless {
+                    copy.fs = private_files(&copy.fs);
                 }
                 let mut replaced = Vec::new();
                 for &c in &inner {

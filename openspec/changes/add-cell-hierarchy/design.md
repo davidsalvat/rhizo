@@ -1252,6 +1252,76 @@ the tasks that need them (3.3 to 3.5).
   unchanged. Sharing receivers' `Cell::exposed` (design D22) is set by
   the kernel when it grants a view, with the grants.
 
+**As built (task 3.3): views in the kernel, forks and snapshots.** The
+kernel's part is `kernel/src/cell/views.rs`; the host grants views (cells
+ask for them with the requests of phase 4).
+
+- **A snapshot view leaves no grant.** Its subtree flows once, from its
+  owner to its receiver, like a message: the exposure check of that edge
+  (`Grants::admits_flow`, an edge as an observe handle would add) runs at
+  the grant, the receiver's sticky bit (D22) is set, and nothing is left
+  to revoke; a new grant refreshes it.
+- **A live view is an object of the grant table**, `Object::View`, with
+  the rights `READ` and `WRITE`, numbered by the kernel. The first share
+  of a directory (`Host::share_view`) moves it into a volume behind the
+  kernel's spinlock (`rhizo_fs::Lock` over `sync::Global`), and gives its
+  owner the view's owner's grant: read and write, with no label (receivers'
+  grants have one, the name their snapshots record). Flow edges (D8): each
+  holder with `WRITE` reaches each holder with `READ`, so a grant is
+  refused if a reader's ceiling cannot hold what a writer reaches, and a
+  writer's grant sets its owners' sticky bit as well as its own. Only the
+  host grants views until phase 4, at most one per view to a cell (one
+  grant, one mount).
+- **The volume's room** is set aside from the owner's memory at its first
+  share (`room` bytes, `ENOMEM` past its limit) and is the volume's limit
+  above what it holds then: past it, writes are cut short and new names
+  refused with `ENOSPC`, whoever makes them. The owner's own writes in the
+  volume are counted as its files' are, on top: stricter than needed,
+  never looser. The room goes back when the owner's grant is revoked.
+- **Revocation and ends.** Revoking a receiver's grant unmounts its view
+  (`Tables::unmount_live`) and, its copies' grants being derived from it,
+  theirs. A view ends, every receiver's grant with it, once no owner's grant
+  is left: its owner ended (a suspended owner keeps its grant and the
+  receivers keep the volume), or the host revoked it.
+- **Forks.** A copy inherits a grant derived from each view its source
+  holds (`Grants::inherit`) and shares the mount its files already hold
+  (rhizo-fs, task 3.2); a copy the exposure check or the bounds refuse
+  inherits no view, and its live mounts become files of its own (the
+  volume's as they are, for an owner) or empty directories.
+- **Format version 13** (`rhizo-fs` codec, `rhizo-snapshot`): a snapshot
+  view's root is marked read-only (inode kind 5); a live mount point is
+  marked (kind 6, writable and owner flags), holding the volume's files,
+  taken whole under its lock, if the cell owns it; a description through a
+  live view reads as revoked (`EIO`). The handles section records each
+  live view the cell holds (`HandleKind::View`) with its rights, label,
+  the place of its mount point among the cell's live mounts, and a key
+  only this boot makes, as a cell handle's. Decoding refuses a mount
+  point at the root, under another or under `/run/rhizo`, a receiver's
+  holding files, and a view record naming no mount point or one twice.
+  The upgrade from 12 changes only the version: a version-12 file holds no
+  view, its sections read the same.
+- **Resume.** A cell suspended here takes back each view whose record and
+  key match, mounted where it was (`Tables::attach`; an owner's decoded
+  copy of the volume goes); a view grant no record names is dropped. A
+  snapshot loaded from bytes holds no view: its live mount points are
+  plain directories, empty for a receiver, holding the volume's files as
+  they were for an owner.
+- **`rhizo save --with-views`** (protocol 4: `save`'s flag set to 2,
+  `Request::SaveViews`): the exported snapshot holds each live view it
+  receives, still granted, as a snapshot view of the volume as it is then,
+  read-only at the same path, and no record of a live view
+  (`Host::export_with_views`).
+
+**As built (task 3.4): hostile tests.** The in-kernel area `views`
+(`kernel/src/tests/views.rs`) with the cell `cells/src/bin/viewer.rs`:
+`renames_do_not_signal` (one cell renames, creates and removes names in a
+loop while another lists and looks up the same paths in its own tree),
+`climb_out_of_a_view` (`..` from the roots of a live and a snapshot view,
+renames across their edges: nothing outside found, `EXDEV`) and
+`write_through_read_only` (`EROFS` for every change through a read-only
+live view and a snapshot view, `EBADF` for a write through a descriptor
+opened for reading).
+
 ## D12. Covert channels: inventory
 
 The method: list every kernel resource more than one cell can touch. For

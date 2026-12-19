@@ -264,13 +264,15 @@ fn forged_handles_are_refused() {
 }
 
 /// Spec `snapshots`, "Snapshot upgrades" (design D20): a file a
-/// version-11 kernel saved, recorded in `tests/data`, reads as its upgrade,
-/// which is deterministic and adds no handle; its tree section, pages,
-/// files and sockets are as they were.
+/// version-11 kernel saved, recorded in `tests/data`, is upgraded to the
+/// same bytes every time, which add no handle; its tree section, pages,
+/// files and sockets are as they were. Read directly it is refused, being
+/// older than the previous version (version 13 made the kernel read 12
+/// and 13 only, D20).
 #[test]
 fn version_11_file_upgrades_without_handles() {
     let v11 = include_bytes!("../tests/data/version-11.rhz").to_vec();
-    assert_eq!(u32::from_le_bytes(v11[8..12].try_into().unwrap()), PREVIOUS);
+    assert_eq!(u32::from_le_bytes(v11[8..12].try_into().unwrap()), 11);
     let upgraded = upgrade(v11.clone(), crc32c).unwrap();
     assert_eq!(upgraded, upgrade(v11.clone(), crc32c).unwrap());
     assert_eq!(upgraded.len(), v11.len() + handles::EMPTY);
@@ -279,9 +281,11 @@ fn version_11_file_upgrades_without_handles() {
         VERSION
     );
     assert_eq!(upgrade_file(v11.clone(), crc32c), Ok(upgraded.clone()));
-    let direct = Snapshot::from_bytes(v11.clone(), Machine::Aarch64, crc32c).unwrap();
+    assert_eq!(
+        Snapshot::from_bytes(v11.clone(), Machine::Aarch64, crc32c),
+        Err(FormatError::Version(11))
+    );
     let via = Snapshot::from_bytes(upgraded, Machine::Aarch64, crc32c).unwrap();
-    assert_eq!(direct, via, "reading version 11 is its upgrade");
     assert!(!via.has_handles() && via.handles().is_empty());
     let t = via.tree();
     assert_eq!(t.spec.label.as_bytes(), b"tools.v1");
@@ -411,6 +415,8 @@ proptest! {
                         let s = x.socket.unwrap() as usize;
                         prop_assert!(!core::mem::replace(&mut named[s], true));
                     }
+                    // Its files hold no live mount point a view could name.
+                    HandleKind::View => prop_assert!(false, "a view with no mount point"),
                 }
             }
             for (link, bytes) in &h.messages {

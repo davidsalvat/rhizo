@@ -119,7 +119,12 @@ fn main() -> ExitCode {
                 println!("withdrew template {id} in {}", reply.timing());
                 Ok(())
             }
-            Command::Save { id, file, tree } => save(&mut Client::connect(&dir)?, id, &file, tree),
+            Command::Save {
+                id,
+                file,
+                tree,
+                views,
+            } => save(&mut Client::connect(&dir)?, id, &file, tree, views),
             Command::Load {
                 file,
                 template,
@@ -500,15 +505,23 @@ fn attach_to(client: &mut Client, id: u32, watch: Option<u32>) -> Result<(), Str
 }
 
 /// `rhizo save`: the snapshot, or with `tree` the bundle of the subtree,
+/// or with `views` the snapshot holding its live views as snapshot views,
 /// comes over TCP through the VM's network card (design D2 of
 /// `snapshots-on-disk`), and is written once all came.
-fn save(client: &mut Client, id: u32, file: &std::path::Path, tree: bool) -> Result<(), String> {
+fn save(
+    client: &mut Client,
+    id: u32,
+    file: &std::path::Path,
+    tree: bool,
+    views: bool,
+) -> Result<(), String> {
     let transfer = xtask::control::Transfer::new(Vmm::parse(&client.info.vmm)?)?;
     let host = transfer.host;
     let received = transfer.receive();
-    let reply = client.call(&match tree {
-        true => Request::SaveTree { cell: id, host },
-        false => Request::Save { cell: id, host },
+    let reply = client.call(&match (tree, views) {
+        (true, _) => Request::SaveTree { cell: id, host },
+        (false, true) => Request::SaveViews { cell: id, host },
+        (false, false) => Request::Save { cell: id, host },
     })?;
     let bytes = received.join().map_err(|_| "the transfer panicked")??;
     if reply.body != Body::Bytes(bytes.len() as u64) {
@@ -747,7 +760,7 @@ fn cmd_stats(dir: &Dir) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     /// `rhizo snapshot upgrade` converts a file a version-10 kernel saved
-    /// (recorded in `rhizo-snapshot`'s test data), two versions older,
+    /// (recorded in `rhizo-snapshot`'s test data), three versions older,
     /// into one the current kernel loads, leaves a current file as it is,
     /// and refuses a damaged one (design D20 of `add-cell-hierarchy`).
     #[test]

@@ -914,6 +914,11 @@ pub enum Request {
     /// (version 4, design D13 of `add-cell-hierarchy`: `save`'s tree flag,
     /// written only when set, so a `save` reads as before).
     SaveTree { cell: u32, host: Host },
+    /// Send, as [`Request::Save`] does, the snapshot of a suspended cell
+    /// or a template with the live views it receives exported as snapshot
+    /// views (version 4, `rhizo save --with-views`, design D11 of
+    /// `add-cell-hierarchy`: `save`'s flag set to 2).
+    SaveViews { cell: u32, host: Host },
     /// Publish a template (version 4, design D21 of `add-cell-hierarchy`):
     /// its copies placed in any domain share its frames. Refused for a
     /// template whose cell reached the network card unless `attest`: the
@@ -1072,10 +1077,17 @@ impl Request {
                 w.u32(*cell);
                 kind::FREEZE
             }
-            Request::Save { cell, host } | Request::SaveTree { cell, host } => {
+            Request::Save { cell, host }
+            | Request::SaveTree { cell, host }
+            | Request::SaveViews { cell, host } => {
                 w.u32(*cell).host(host);
-                if matches!(self, Request::SaveTree { .. }) {
-                    tree_flag(&mut w, v4, true)?;
+                match self {
+                    Request::SaveTree { .. } => tree_flag(&mut w, v4, true)?,
+                    Request::SaveViews { .. } if v4 => {
+                        w.u8(2);
+                    }
+                    Request::SaveViews { .. } => return Err(Error::Version),
+                    _ => {}
                 }
                 kind::SAVE
             }
@@ -1247,11 +1259,13 @@ impl Request {
             kind::FREEZE => Request::Freeze(r.u32()?),
             kind::SAVE => {
                 let (cell, host) = (r.u32()?, r.host()?);
-                // The tree flag is written only when set: one encoding each.
-                match v4 && !r.0.is_empty() {
-                    true if r.u8()? == 1 => Request::SaveTree { cell, host },
-                    true => return Err(Error::Malformed),
-                    false => Request::Save { cell, host },
+                // The flag (1: the tree, 2: with views) is written only
+                // when set: one encoding each.
+                match (v4 && !r.0.is_empty()).then(|| r.u8()).transpose()? {
+                    None => Request::Save { cell, host },
+                    Some(1) => Request::SaveTree { cell, host },
+                    Some(2) => Request::SaveViews { cell, host },
+                    Some(_) => return Err(Error::Malformed),
                 }
             }
             kind::LOAD => Request::Load {

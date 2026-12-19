@@ -4,17 +4,19 @@
 //!
 //! Layout: `cwd: u32`, then the inode table (`count: u32`, per slot a
 //! present byte, then `kind: u8` (0 directory, 1 file, 2 socket, 3 entry
-//! of `/run/rhizo`, 4 the directory `/run/rhizo`), `links: u32`, and for a
-//! directory (either kind) `parent: u32`, `entries: u32`, each `len: u16,
-//! name, ino: u32`; for a file `size: u64`, `blocks: u32`, each a present
+//! of `/run/rhizo`, 4 the directory `/run/rhizo`, and in format version 13
+//! 5 the root of a snapshot view and 6 a live view's mount point),
+//! `links: u32`, and for a directory (any of those kinds) `parent: u32`,
+//! `entries: u32`, each `len: u16, name, ino: u32`, then for a live
+//! view's mount point `write: u8` and `owner: u8`; for a file `size: u64`, `blocks: u32`, each a present
 //! byte and 4096 bytes when present; for a socket `name: u64`; for an entry
 //! of `/run/rhizo` `tag: u8`, 0 a socket then its index `u32` among the
 //! socket records, as a description's, 1 the inbox, 2 the copy
 //! generation),
 //! the descriptions (`count: u32`, per slot a present byte, then the target
 //! (`tag: u8`: 0 console, 1 inode, 2 pipe read end, 3 pipe write end,
-//! 4 event counter, 5 `epoll`, 6 socket; then `index: u32` but for the
-//! console), `offset: u64`, `flags: u32`, `refs: u32`), the descriptors
+//! 4 event counter, 5 `epoll`, 6 socket, 7 (version 13) opened through a
+//! live view or revoked; then `index: u32` but for the console and 7), `offset: u64`, `flags: u32`, `refs: u32`), the descriptors
 //! (`count: u32`, per slot a present byte, then `desc: u32`, `cloexec: u8`)
 //! and the objects (`count: u32`, per slot a present byte, then `kind: u8`:
 //! 0 pipe, `readers: u32`, `writers: u32`, `len: u32`, bytes; 1 event
@@ -25,10 +27,16 @@
 //! business (a snapshot's socket record). A cell handle of `/run/rhizo`
 //! (a grant) is not encoded: grants carry no authority across a snapshot
 //! (design D13 of `add-cell-hierarchy`), so its name and inode are left
-//! out. Until format version 13, views are encoded as they look (design
-//! D11): a snapshot view as its files, a live view as its empty mount
-//! point; descriptions opened through a live view, and the descriptors of
-//! them, are left out.
+//! out.
+//!
+//! Views (format version 13, design D11 of `add-cell-hierarchy`): a
+//! snapshot view is its files, its root marked read-only (kind 5). A live
+//! view's mount point (kind 6) holds the volume's files when the cell owns
+//! it, numbered after the cell's own inodes, and nothing otherwise; it
+//! decodes as a plain directory (the owner's files its own again) listed
+//! as detached ([`Tables::detached`]) until the kernel attaches a volume
+//! to it. Descriptions opened through a live view come back revoked: they
+//! fail with `EIO`.
 
 use super::*;
 
@@ -42,8 +50,9 @@ pub enum DecodeError {
 }
 
 use io::Object;
+use view::{Mount, Views};
 
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl Reader<'_> {
     fn take(&mut self, n: usize) -> core::result::Result<&[u8], DecodeError> {
@@ -186,18 +195,21 @@ impl Base {
 
 /// Moves `r` past one slot of the inode table, present or not, allocating
 /// nothing.
-fn skip_inode(r: &mut Reader) -> core::result::Result<(), DecodeError> {
+pub(crate) fn skip_inode(r: &mut Reader) -> core::result::Result<(), DecodeError> {
     if !r.flag()? {
         return Ok(());
     }
     let kind = r.u8()?;
     r.u32()?; // links
     match kind {
-        0 | 4 => {
+        0 | 4..=6 => {
             r.u32()?; // parent
             for _ in 0..r.count()? {
                 let len = r.u16()? as usize;
                 r.take(len + 4)?;
+            }
+            if kind == 6 {
+                r.take(2)?; // write, owner
             }
         }
         1 => {
@@ -221,11 +233,86 @@ fn skip_inode(r: &mut Reader) -> core::result::Result<(), DecodeError> {
     Ok(())
 }
 
+/// Appends a directory's entries, each child numbered by `number`.
+fn encode_entries<'a>(
+    out: &mut Vec<u8>,
+    entries: impl Iterator<Item = (&'a Vec<u8>, &'a Ino)> + Clone,
+    number: &dyn Fn(Ino) -> Ino,
+) {
+    out.extend_from_slice(&(entries.clone().count() as u32).to_le_bytes());
+    for (name, &ino) in entries {
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(&number(ino).to_le_bytes());
+    }
+}
+
+/// Appends an inode other than a directory: its kind, links and contents.
+fn encode_node(out: &mut Vec<u8>, links: u32, node: &Node) {
+    match node {
+        Node::Dir { .. } => unreachable!("directories are encoded with their entries"),
+        Node::Kept(kept) => {
+            out.push(3);
+            out.extend_from_slice(&links.to_le_bytes());
+            match kept {
+                Kept::Socket(h) => {
+                    out.push(0);
+                    out.extend_from_slice(&h.to_le_bytes());
+                }
+                Kept::Inbox => out.push(1),
+                Kept::Generation => out.push(2),
+                Kept::Grant(_) => unreachable!("grants are left out"),
+            }
+        }
+        Node::Socket(name) => {
+            out.push(2);
+            out.extend_from_slice(&links.to_le_bytes());
+            out.extend_from_slice(&name.to_le_bytes());
+        }
+        Node::File(file) => {
+            out.push(1);
+            out.extend_from_slice(&links.to_le_bytes());
+            out.extend_from_slice(&file.size.to_le_bytes());
+            out.extend_from_slice(&(file.blocks.len() as u32).to_le_bytes());
+            for block in &file.blocks {
+                match block {
+                    Some(data) => {
+                        out.push(1);
+                        out.extend_from_slice(&data[..]);
+                    }
+                    None => out.push(0),
+                }
+            }
+        }
+    }
+}
+
+/// A volume a cell owns, as encoded: its mount point, its inodes and the
+/// number its first inode after the root takes.
+type Owned = (Ino, Vec<Option<Arc<Inode>>>, Ino);
+
 impl Tables {
     /// Appends the encoding of this file system to `out`.
     pub fn encode(&self, out: &mut Vec<u8>) {
+        // The trees of the volumes this cell owns, each taken whole under
+        // its lock, and the number its first inode takes after the cell's.
+        let mut owned: Vec<Owned> = Vec::new();
+        let mut next = self.inodes.len() as Ino;
+        for m in self
+            .views()
+            .into_iter()
+            .flat_map(|v| v.mounts.iter().flatten())
+        {
+            if let Some(live) = m.live.as_ref().filter(|l| l.owner) {
+                let tree = live.volume.with(|t| t.inodes.clone());
+                let first = next;
+                next += tree.len() as Ino - 1;
+                owned.push((m.at, tree, first));
+            }
+        }
+        owned.sort_by_key(|o| o.0);
         out.extend_from_slice(&self.cwd.to_le_bytes());
-        out.extend_from_slice(&(self.inodes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&next.to_le_bytes());
         let grant = |ino: &Ino| {
             matches!(
                 self.inodes[*ino as usize].as_deref(),
@@ -241,58 +328,64 @@ impl Tables {
                 continue;
             };
             out.push(1);
-            match &inode.node {
-                Node::Dir { entries, parent } => {
-                    out.push(if self.rhizo == Some(i as Ino) { 4 } else { 0 });
+            let mount = self
+                .views()
+                .and_then(|v| v.at(i as Ino).map(|m| v.mount(m)));
+            match (&inode.node, mount) {
+                (Node::Dir { parent, .. }, Some(Mount { live: Some(l), .. })) => {
+                    out.push(6);
+                    out.extend_from_slice(&inode.links.to_le_bytes());
+                    out.extend_from_slice(&parent.to_le_bytes());
+                    match owned.iter().find(|o| l.owner && o.0 == i as Ino) {
+                        Some((at, tree, first)) => {
+                            let number = |c: Ino| if c == ROOT { *at } else { first + c - 1 };
+                            let root = tree[ROOT as usize].as_deref();
+                            let Some(Node::Dir { entries, .. }) = root.map(|r| &r.node) else {
+                                unreachable!("a volume's root is a directory");
+                            };
+                            encode_entries(out, entries.iter(), &number);
+                        }
+                        None => out.extend_from_slice(&0u32.to_le_bytes()),
+                    }
+                    out.push(l.write as u8);
+                    out.push(l.owner as u8);
+                }
+                (Node::Dir { entries, parent }, mount) => {
+                    out.push(match mount {
+                        Some(_) => 5,
+                        None if self.rhizo == Some(i as Ino) => 4,
+                        None => 0,
+                    });
                     out.extend_from_slice(&inode.links.to_le_bytes());
                     out.extend_from_slice(&parent.to_le_bytes());
                     let kept = entries.iter().filter(|(_, ino)| !grant(ino));
-                    out.extend_from_slice(&(kept.clone().count() as u32).to_le_bytes());
-                    for (name, ino) in kept {
-                        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-                        out.extend_from_slice(name);
-                        out.extend_from_slice(&ino.to_le_bytes());
-                    }
+                    encode_entries(out, kept, &|c| c);
                 }
-                Node::Kept(kept) => {
-                    out.push(3);
-                    out.extend_from_slice(&inode.links.to_le_bytes());
-                    match kept {
-                        Kept::Socket(h) => {
-                            out.push(0);
-                            out.extend_from_slice(&h.to_le_bytes());
-                        }
-                        Kept::Inbox => out.push(1),
-                        Kept::Generation => out.push(2),
-                        Kept::Grant(_) => unreachable!("grants are left out"),
+                (node, _) => encode_node(out, inode.links, node),
+            }
+        }
+        for (at, tree, first) in &owned {
+            let number = |c: Ino| if c == ROOT { *at } else { first + c - 1 };
+            for slot in &tree[1..] {
+                let Some(inode) = slot.as_deref() else {
+                    out.push(0);
+                    continue;
+                };
+                out.push(1);
+                match &inode.node {
+                    Node::Dir { entries, parent } => {
+                        out.push(0);
+                        out.extend_from_slice(&inode.links.to_le_bytes());
+                        out.extend_from_slice(&number(*parent).to_le_bytes());
+                        encode_entries(out, entries.iter(), &number);
                     }
-                }
-                Node::Socket(name) => {
-                    out.push(2);
-                    out.extend_from_slice(&inode.links.to_le_bytes());
-                    out.extend_from_slice(&name.to_le_bytes());
-                }
-                Node::File(file) => {
-                    out.push(1);
-                    out.extend_from_slice(&inode.links.to_le_bytes());
-                    out.extend_from_slice(&file.size.to_le_bytes());
-                    out.extend_from_slice(&(file.blocks.len() as u32).to_le_bytes());
-                    for block in &file.blocks {
-                        match block {
-                            Some(data) => {
-                                out.push(1);
-                                out.extend_from_slice(&data[..]);
-                            }
-                            None => out.push(0),
-                        }
-                    }
+                    node => encode_node(out, inode.links, node),
                 }
             }
         }
-        let through = |d: &Desc| matches!(d.target, Target::View(_) | Target::Revoked);
         out.extend_from_slice(&(self.descs.len() as u32).to_le_bytes());
         for slot in &self.descs {
-            let Some(d) = slot.as_ref().filter(|d| !through(d)) else {
+            let Some(d) = slot else {
                 out.push(0);
                 continue;
             };
@@ -305,7 +398,7 @@ impl Tables {
                 Target::Event(i) => (4, Some(i)),
                 Target::Epoll(i) => (5, Some(i)),
                 Target::Socket(h) => (6, Some(h)),
-                Target::View(_) | Target::Revoked => unreachable!("left out"),
+                Target::View(_) | Target::Revoked => (7, None),
             };
             out.push(tag);
             if let Some(i) = index {
@@ -317,13 +410,11 @@ impl Tables {
         }
         out.extend_from_slice(&(self.fds.len() as u32).to_le_bytes());
         for slot in &self.fds {
-            let left_out =
-                |&(d, _): &(u32, bool)| self.descs[d as usize].as_ref().is_some_and(through);
-            match slot.filter(|fd| !left_out(fd)) {
+            match slot {
                 Some((desc, cloexec)) => {
                     out.push(1);
                     out.extend_from_slice(&desc.to_le_bytes());
-                    out.push(cloexec as u8);
+                    out.push(*cloexec as u8);
                 }
                 None => out.push(0),
             }
@@ -381,6 +472,8 @@ impl Tables {
         let mut inodes = Vec::with_capacity(count);
         let mut rhizo = None;
         let mut kept_sockets = 0;
+        // Snapshot view roots and live mount points (version 13).
+        let mut views = Views::default();
         // The whole inode table as the base's (its count included): shared
         // at once, with what it counts.
         let whole = base.filter(|b| {
@@ -424,7 +517,8 @@ impl Tables {
             let links = r.u32()?;
             let node = match kind {
                 4 if rhizo.is_some() => return Err(DecodeError::Corrupt),
-                0 | 4 => {
+                5 | 6 if i as Ino == ROOT => return Err(DecodeError::Corrupt),
+                0 | 4..=6 => {
                     if kind == 4 {
                         rhizo = Some(i as Ino);
                     }
@@ -446,6 +540,20 @@ impl Tables {
                         if entries.insert(name, r.u32()?).is_some() {
                             return Err(DecodeError::Corrupt);
                         }
+                    }
+                    if kind == 5 {
+                        views.mounts.push(Some(Mount {
+                            at: i as Ino,
+                            live: None,
+                        }));
+                    }
+                    if kind == 6 {
+                        let (write, owner) = (r.flag()?, r.flag()?);
+                        // Another's volume: an empty mount point.
+                        if !owner && !entries.is_empty() {
+                            return Err(DecodeError::Corrupt);
+                        }
+                        views.detached.push((i as Ino, write, owner));
                     }
                     Node::Dir { entries, parent }
                 }
@@ -498,6 +606,7 @@ impl Tables {
                 4 => Target::Event(r.u32()?),
                 5 => Target::Epoll(r.u32()?),
                 6 => Target::Socket(r.u32()?),
+                7 => Target::Revoked,
                 _ => return Err(DecodeError::Corrupt),
             };
             descs.push(Some(Desc {
@@ -604,7 +713,8 @@ impl Tables {
             rhizo,
             dropped: Vec::new(),
             kept_sockets,
-            views: None,
+            views: (!views.mounts.is_empty() || !views.detached.is_empty())
+                .then(|| Box::new(views)),
 
             changes: 0,
         })
@@ -749,6 +859,37 @@ impl Tables {
             };
             if names[ino] != expected || !links_ok || (names[ino] == 0 && !root && !open[ino]) {
                 return false;
+            }
+        }
+        // Views (version 13): a mount or detached point is a directory
+        // outside `/run/rhizo`, and none is under another.
+        if let Some(views) = self.views() {
+            let points: Vec<Ino> = views
+                .mounts
+                .iter()
+                .flatten()
+                .map(|m| m.at)
+                .chain(views.detached.iter().map(|d| d.0))
+                .collect();
+            for &p in &points {
+                if !is_dir(p) || p == ROOT || self.holds_rhizo(p) {
+                    return false;
+                }
+                let mut at = p;
+                for _ in 0..=self.inodes.len() {
+                    let Some(Node::Dir { parent, .. }) =
+                        self.inodes[at as usize].as_deref().map(|i| &i.node)
+                    else {
+                        return false;
+                    };
+                    if *parent == at || at == ROOT {
+                        break;
+                    }
+                    at = *parent;
+                    if points.contains(&at) || self.rhizo == Some(at) {
+                        return false;
+                    }
+                }
             }
         }
         // The directory tree has no cycles: walking up reaches the root.

@@ -243,6 +243,14 @@ fn every_request_round_trips() {
                 token: 7,
             },
         },
+        Request::SaveViews {
+            cell: 12,
+            host: Host {
+                ip: [10, 0, 2, 2],
+                port: 40125,
+                token: 8,
+            },
+        },
         Request::Load {
             size: 40 << 20,
             template: true,
@@ -678,6 +686,10 @@ fn version_4_requests_stay_in_version_4() {
             cell: 1,
             host: Host::default(),
         },
+        Request::SaveViews {
+            cell: 1,
+            host: Host::default(),
+        },
         Request::Load {
             size: 1,
             template: false,
@@ -946,7 +958,14 @@ fn save_tree_flag_is_checked() {
             host: Host::default(),
         })
     );
-    for tail in [&[0][..], &[2], &[1, 0], &[1, 1]] {
+    assert_eq!(
+        Request::decode(&frame(VERSION, &[2])),
+        Ok(Request::SaveViews {
+            cell: 3,
+            host: Host::default(),
+        })
+    );
+    for tail in [&[0][..], &[3], &[1, 0], &[1, 1], &[2, 0]] {
         assert_eq!(
             Request::decode(&frame(VERSION, tail)),
             Err(Error::Malformed),
@@ -1143,6 +1162,7 @@ fn request() -> impl Strategy<Value = Request> {
         (any::<u32>(), any::<bool>()).prop_map(|(cell, attest)| Request::Publish { cell, attest }),
         any::<u32>().prop_map(Request::Withdraw),
         (any::<u32>(), host()).prop_map(|(cell, host)| Request::SaveTree { cell, host }),
+        (any::<u32>(), host()).prop_map(|(cell, host)| Request::SaveViews { cell, host }),
         (
             any::<u64>(),
             any::<bool>(),

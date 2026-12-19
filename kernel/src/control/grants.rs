@@ -196,7 +196,7 @@ impl Server {
                 let object = match x.object() {
                     Object::Cell(c) => Held::Cell(self.host_id(c)),
                     Object::Endpoint(e) => Held::Endpoint(e),
-                    Object::Accel(_) => return None,
+                    Object::Accel(_) | Object::View(_) => return None,
                 };
                 let grantor = match x.grantor() {
                     cap::HOST => 0,

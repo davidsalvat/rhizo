@@ -110,6 +110,19 @@ holding a running cell or a template SHALL be refused, saying which.
 - **WHEN** `rhizo save --tree` names a cell whose child runs
 - **THEN** it is refused, naming the child, and no file is written
 
+### Requirement: Saving with views
+`rhizo save --with-views N FILE` (protocol 4: `save` with its flag set to
+views) SHALL send the snapshot of suspended cell or template `N` with
+each live view it receives exported as a snapshot view of the volume as
+it is then, read-only at the same path, and no record of the live view.
+A plain `rhizo save` SHALL keep the live mounts by label only, so the
+file, loaded, holds them as empty directories; the files of a volume the
+cell owns SHALL be in its file either way.
+
+#### Scenario: A viewer saved with its views
+- **WHEN** a cell receiving a live view is suspended and saved with `--with-views`, and the file is loaded and resumed
+- **THEN** it reads the view's files as they were at the save and cannot write them, and a plain save of it loads with the mount point empty
+
 ### Requirement: Loading a subtree
 `rhizo load FILE` of a bundle SHALL load it whole or not at all, as
 running cells: its root the root of a new domain, every other member
