@@ -44,6 +44,17 @@
 //! - `answer`: accepts a channel on its inbox, prints `accepted`, waits,
 //!   prints `got M` of the message it reads and answers `back`.
 //!
+//! Granted by the host while it runs (task 2.7):
+//!
+//! - `await PATH MODE ARGS...`: waits until `/run/rhizo/PATH` is there
+//!   (looking every millisecond, at most a minute, then prints `timeout`
+//!   and ends), then does what `MODE ARGS...` does;
+//! - `talk LABEL`: sends `ping` on its channel endpoint `chan/LABEL`,
+//!   prints `reply M` of the answer, then `then eof` once the channel ends
+//!   (`then M` if a message comes instead);
+//! - `reply LABEL`: reads a message on its endpoint `chan/LABEL`, prints
+//!   `got M`, answers `pong`, then prints `then eof` once the channel ends.
+//!
 //! Never run on Linux.
 #![no_std]
 #![no_main]
@@ -60,6 +71,10 @@ const AF_UNIX: usize = 1;
 const SOCK_SEQPACKET: usize = 5;
 const O_WRONLY: usize = 1;
 const O_RDWR: usize = 2;
+#[cfg(target_arch = "aarch64")]
+const FACCESSAT: usize = 48;
+#[cfg(target_arch = "x86_64")]
+const FACCESSAT: usize = 269;
 
 /// `/run/rhizo/<rest>` and a NUL, in `buf`.
 fn rhizo_path<'a>(buf: &'a mut [u8; 128], rest: &[&[u8]]) -> &'a [u8] {
@@ -356,13 +371,67 @@ fn answer() {
     check(write(ch, b"back") == 4, "answer");
 }
 
+/// Waits until `/run/rhizo/<rest>` is there: whether it came within a
+/// minute.
+fn wait_for(rest: &[u8]) -> bool {
+    let mut path = [0u8; 128];
+    let p = rhizo_path(&mut path, &[rest]);
+    let ms: [usize; 2] = [0, 1_000_000];
+    for _ in 0..60_000 {
+        if syscall(FACCESSAT, [AT_FDCWD, p.as_ptr() as usize, 0, 0, 0, 0]) == 0 {
+            return true;
+        }
+        syscall(nr::NANOSLEEP, [ms.as_ptr() as usize, 0, 0, 0, 0, 0]);
+    }
+    false
+}
+
+/// Its channel endpoint `chan/<label>`, opened.
+fn endpoint(label: &[u8]) -> usize {
+    let mut path = [0u8; 128];
+    let fd = open(rhizo_path(&mut path, &[b"chan/", label]), O_RDWR);
+    check(fd >= 0, "open the endpoint");
+    fd as usize
+}
+
+fn talk(label: &[u8]) {
+    let ch = endpoint(label);
+    check(write(ch, b"ping") == 4, "send");
+    let mut buf = [0u8; 64];
+    check(show(ch, b"reply ", &mut buf) > 0, "a reply");
+    show(ch, b"then ", &mut buf);
+}
+
+fn reply(label: &[u8]) {
+    let ch = endpoint(label);
+    let mut buf = [0u8; 64];
+    check(show(ch, b"got ", &mut buf) > 0, "a message");
+    check(write(ch, b"pong") == 4, "answer");
+    show(ch, b"then ", &mut buf);
+}
+
 fn main() -> i32 {
-    let label = arg(2).unwrap_or(b"");
     match arg(1) {
+        Some(b"await") => match arg(2) {
+            Some(path) if wait_for(path) => run(3),
+            Some(_) => {
+                print(b"timeout\n");
+                0
+            }
+            None => 2,
+        },
+        _ => run(1),
+    }
+}
+
+/// Does what the mode in argument `at` and those after it say.
+fn run(at: usize) -> i32 {
+    let label = arg(at + 1).unwrap_or(b"");
+    match arg(at) {
         Some(b"serve") => serve(),
         Some(b"client") => client(label),
         Some(b"observe") => observe(label),
-        Some(b"input") => input(label, arg(3).unwrap_or(b"")),
+        Some(b"input") => input(label, arg(at + 2).unwrap_or(b"")),
         Some(b"echo") => echo(),
         Some(b"refused") => refused(label),
         Some(b"pair") => pair(label),
@@ -375,6 +444,8 @@ fn main() -> i32 {
         Some(b"tool") => tool(),
         Some(b"send") => send(label),
         Some(b"answer") => answer(),
+        Some(b"talk") => talk(label),
+        Some(b"reply") => reply(label),
         _ => return 2,
     }
     0

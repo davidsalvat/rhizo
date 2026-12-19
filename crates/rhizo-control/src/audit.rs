@@ -57,10 +57,15 @@ pub enum Kind {
     Scoped = 22,
     /// The host's deny floor set: its rules and the endpoints carved out.
     Floor = 23,
+    /// A handle the host granted (its object, rights, label, holder and
+    /// grant), a label bound at load among them (task 2.7).
+    Granted = 24,
+    /// A grant the host revoked, with what was derived from it.
+    Revoked = 25,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 14] = [
+    pub const ALL: [Kind; 16] = [
         Kind::Egress,
         Kind::Scope,
         Kind::Tree,
@@ -75,6 +80,8 @@ impl Kind {
         Kind::Attested,
         Kind::Scoped,
         Kind::Floor,
+        Kind::Granted,
+        Kind::Revoked,
     ];
 
     /// Whether it is a refusal (these fold).
@@ -103,6 +110,8 @@ impl Kind {
             Kind::Attested => "publish-attested",
             Kind::Scoped => "scoped",
             Kind::Floor => "floor",
+            Kind::Granted => "granted",
+            Kind::Revoked => "revoked",
         }
     }
 

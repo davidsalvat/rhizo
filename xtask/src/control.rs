@@ -1064,6 +1064,7 @@ fn load(vm: &mut Vm, vmm: Vmm, bytes: Vec<u8>, template: bool) -> Result<(u32, D
             template,
             host,
             placement: Placement::root(),
+            bind: Vec::new(),
         },
     )?
     else {
@@ -2010,6 +2011,218 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             ok(&["kill", c])?; // forget it
         }
         ok(&["kill", &other])?;
+        // Host grants (spec `control-plane`, "Grant and revoke from the
+        // host", task 2.7 of `add-cell-hierarchy`). Every cell waits for
+        // its entry to appear, so nothing hangs on the order things run.
+        let handles = |words: &[&str]| -> Result<String> {
+            let mut all = vec!["run", "handles", "--detach", "--"];
+            all.extend_from_slice(words);
+            ok(&all).map(started)
+        };
+        let granted = |out: &str| -> Result<Vec<String>> {
+            let ids: Vec<String> = out
+                .lines()
+                .filter_map(|l| l.strip_prefix("granted "))
+                .filter_map(|rest| rest.split(' ').next())
+                .map(String::from)
+                .collect();
+            if ids.is_empty() {
+                return Err(fail(
+                    "`rhizo grant` names its grants",
+                    "`granted G to cell N: ...`",
+                ));
+            }
+            Ok(ids)
+        };
+        // A handle on a cell: the holder connects through it once a
+        // second one, `go`, tells it to.
+        let served = handles(&["serve"])?;
+        let client = handles(&["await", "cell/go", "client", "server"])?;
+        refused(&[
+            "grant", "cell", &client, "--to", &client, "--rights", "control", "--label", "me",
+        ])?;
+        refused(&[
+            "grant", "cell", &served, "--to", "99999", "--rights", "message", "--label", "x",
+        ])?;
+        refused(&[
+            "grant", "cell", &served, "--to", &client, "--rights", "message", "--label", "a/b",
+        ])?;
+        let out = ok(&[
+            "grant", "cell", &served, "--to", &client, "--rights", "message", "--label", "server",
+        ])?;
+        let g = granted(&out)?.remove(0);
+        let entry = format!("cell {served} [message] as /run/rhizo/cell/server");
+        must(
+            out.contains(&format!("granted {g} to cell {client}: {entry}")),
+            "`rhizo grant cell` reports the grant",
+            &format!("`granted {g} to cell {client}: {entry}`"),
+        )?;
+        refused(&[
+            "grant", "cell", &served, "--to", &client, "--rights", "observe", "--label", "server",
+        ])?;
+        let out = ok(&["grants", &client])?;
+        must(
+            out.lines().any(|l| {
+                l.split_whitespace()
+                    .take(3)
+                    .eq([g.as_str(), client.as_str(), "host"])
+                    && l.contains(&entry)
+            }),
+            "`rhizo grants N` lists the grant the host made",
+            &format!("a row `{g} {client} host - {entry}`"),
+        )?;
+        let out = ok(&[
+            "grant", "cell", &served, "--to", &client, "--rights", "observe", "--label", "spare",
+        ])?;
+        let spare = granted(&out)?.remove(0);
+        ok(&["revoke", &spare])?;
+        refused(&["revoke", &spare])?;
+        let out = ok(&["grants", &client])?;
+        must(
+            out.contains(&entry) && !out.contains("/run/rhizo/cell/spare"),
+            "a revoked grant leaves the table, and the others stay",
+            &format!("`{entry}` and no `spare`"),
+        )?;
+        ok(&[
+            "grant", "cell", &served, "--to", &client, "--rights", "observe", "--label", "go",
+        ])?;
+        let out = ok(&["attach", &client])?;
+        must(
+            out.contains("reply pong\n") && out.contains(" exited 0"),
+            "a cell granted a handle by the host reaches the cell through it",
+            "`reply pong` and `exited 0`",
+        )?;
+        let out = ok(&["attach", &served])?;
+        must(
+            out.contains("got ping\n") && out.contains("closed\n"),
+            "the cell the handle names gets the message",
+            "`got ping` and `closed`",
+        )?;
+        // A channel between two cells: a message each way, then the host
+        // revokes it and both ends read end of file.
+        let (a, b) = (
+            handles(&["await", "chan/link", "talk", "link"])?,
+            handles(&["await", "chan/link", "reply", "link"])?,
+        );
+        refused(&["grant", "channel", &a, &a, "--label", "link"])?;
+        let out = ok(&["grant", "channel", &a, &b, "--label", "link"])?;
+        let ends = granted(&out)?;
+        must(
+            ends.len() == 2 && out.contains("[send,receive] as /run/rhizo/chan/link"),
+            "`rhizo grant channel` grants one end to each cell",
+            "two `granted` lines, each `[send,receive] as /run/rhizo/chan/link`",
+        )?;
+        let mut talk = Chat::start(rhizo, &state, &["attach", &a], &log)
+            .map_err(|e| fail(&e, "`rhizo attach`"))?;
+        talk.until("reply pong")
+            .map_err(|e| fail(&e, "`reply pong`"))?;
+        ok(&["revoke", &ends[0]])?;
+        talk.until("then eof")
+            .map_err(|e| fail(&e, "`then eof` after the revocation"))?;
+        let (_, rest) = talk.finish().map_err(|e| fail(&e, "an exit"))?;
+        must(
+            rest.contains(" exited 0"),
+            "the talking end ends once the channel is revoked",
+            "`exited 0`",
+        )?;
+        let out = ok(&["attach", &b])?;
+        must(
+            out.contains("got ping\nthen eof\n") && out.contains(" exited 0"),
+            "the other end got the message and read end of file after the revocation",
+            "`got ping`, `then eof` and `exited 0`",
+        )?;
+        let out = ok(&["grants"])?;
+        must(
+            !out.lines().any(|l| {
+                let holder = l.split_whitespace().nth(1);
+                holder == Some(a.as_str()) || holder == Some(b.as_str())
+            }),
+            "revoking one end of a host channel leaves neither cell a grant",
+            &format!("no grant held by cells {a} and {b}"),
+        )?;
+        let out = ok(&["audit", "tail", "--kind", "granted"])?;
+        must(
+            out.contains(&format!("grant {g}: a handle on cell")),
+            "`rhizo audit tail` shows the grants the host made",
+            &format!("a `granted` line with `grant {g}`"),
+        )?;
+        let out = ok(&["audit", "tail", "--kind", "revoked"])?;
+        must(
+            out.contains(&format!("grant {spare} ")),
+            "`rhizo audit tail` shows the revocations",
+            &format!("a `revoked` line with `grant {spare}`"),
+        )?;
+        // A loaded cell holds no handle until the host binds its labels
+        // (spec `snapshots`): saved holding `server`, it is loaded without
+        // a binding, then with `--bind server=S`; `go` starts each.
+        let server = handles(&["serve"])?;
+        let saved = handles(&["await", "cell/go", "client", "server"])?;
+        ok(&[
+            "grant", "cell", &server, "--to", &saved, "--rights", "message", "--label", "server",
+        ])?;
+        ok(&["suspend", &saved])?;
+        let file = files.join("bound.rhz").to_string_lossy().into_owned();
+        ok(&["save", &saved, &file])?;
+        ok(&["kill", &saved])?;
+        refused(&["load", &file, "--bind", &format!("nothing={server}")])?;
+        refused(&["load", &file, "--bind", "server=99999"])?;
+        let loaded = |words: &[&str]| -> Result<String> {
+            let mut all = vec!["load", file.as_str()];
+            all.extend_from_slice(words);
+            let out = ok(&all)?;
+            out.split_once(" as suspended cell ")
+                .and_then(|(_, rest)| rest.split(' ').next())
+                .map(String::from)
+                .ok_or_else(|| fail("`rhizo load` names the cell", "`as suspended cell N`"))
+        };
+        let go = |cell: &str| -> Result<String> {
+            ok(&["resume", cell])?;
+            ok(&[
+                "grant", "cell", &server, "--to", cell, "--rights", "observe", "--label", "go",
+            ])?;
+            ok(&["attach", cell])
+        };
+        let unbound = loaded(&[])?;
+        let out = go(&unbound)?;
+        must(
+            out.contains("connect -2\n"),
+            "a cell loaded without a binding holds no handle",
+            "`connect -2` (no entry `cell/server`)",
+        )?;
+        let binding = format!("server={server}");
+        let bound = loaded(&["--bind", &binding])?;
+        let out = ok(&["grants"])?;
+        must(
+            !out.lines()
+                .any(|l| l.split_whitespace().nth(1) == Some(bound.as_str())),
+            "a binding applies when the loaded cell is resumed",
+            &format!("no grant held by cell {bound} before its resume"),
+        )?;
+        let out = go(&bound)?;
+        must(
+            out.contains("reply pong\n"),
+            "`rhizo load --bind` gives the loaded cell its handle again",
+            "`reply pong`",
+        )?;
+        ok(&["attach", &server])?;
+        // A binding whose cell ended before the resume: the resume is
+        // refused and the cell stays suspended, holding nothing.
+        let gone = detached(&[])?;
+        let late = loaded(&["--bind", &format!("server={gone}")])?;
+        ok(&["kill", &gone])?;
+        refused(&["resume", &late])?;
+        let out = ok(&["ps"])?;
+        must(
+            line_of(&out, &late, "suspended"),
+            "a loaded cell whose binding fails at its resume is suspended again",
+            &format!("a line `{late} suspended ...`"),
+        )?;
+        for c in [
+            &served, &server, &client, &a, &b, &unbound, &bound, &gone, &late,
+        ] {
+            ok(&["kill", c])?; // forget it
+        }
+        let _ = std::fs::remove_file(&file);
         // The deny floor (spec `networking`, "Host services behind the
         // gateway"): a cell allowed everywhere connects to the host's other
         // service and to the model endpoint, as the guest reaches them; the

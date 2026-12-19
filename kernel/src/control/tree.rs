@@ -223,7 +223,7 @@ impl Server {
     }
 
     /// The host's identifier of kernel cell `cell` (0 if it has none).
-    fn host_id(&self, cell: u32) -> u32 {
+    pub(super) fn host_id(&self, cell: u32) -> u32 {
         self.cells
             .iter()
             .find(|e| e.cell == cell && !matches!(e.place, Place::Ended(_)))
@@ -447,6 +447,15 @@ impl Server {
             Request::Load { placement, .. } if !placed(self, placement) => {
                 return out("the loaded cell's parent");
             }
+            Request::Load { bind, .. } => {
+                if let Some((_, cell)) = bind.iter().find(|(_, c)| !inside(self, *c)) {
+                    return out(&format!("cell {cell}"));
+                }
+            }
+            Request::Grants(0) => return out("the whole grant table"),
+            Request::Grants(cell) if !inside(self, *cell) => {
+                return out(&format!("cell {cell}"));
+            }
             Request::Fork {
                 cell, placement, ..
             } => {
@@ -528,7 +537,9 @@ impl Server {
             | Request::Scoped { .. }
             | Request::Floor { .. }
             | Request::Publish { .. }
-            | Request::Withdraw(_) => {
+            | Request::Withdraw(_)
+            | Request::Grant { .. }
+            | Request::Revoke(_) => {
                 return Err((
                     Error::Denied,
                     String::from("not for a client scoped to a subtree"),

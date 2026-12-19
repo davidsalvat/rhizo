@@ -1253,7 +1253,7 @@ for within `cap_quota`, a reserved root admitted like any other.
   with the rights recorded, as the host grants any handle (the D8 check
   included). Only cell handles bind (stricter: an endpoint of a channel
   outside the snapshot names nothing a label could reach). The protocol's
-  `load --bind` comes with task 2.7.
+  `load --bind` came with task 2.7 (D14, "As built (task 2.7)").
 - **Copies.** `Grants::inherit` now returns the grants it made, and the
   kernel points each copy's entries at its own (the source's entries for
   control on its descendants are taken away). A copy that the exposure
@@ -1278,7 +1278,7 @@ for within `cap_quota`, a reserved root admitted like any other.
   intersected with the parent's; then the channels between members are
   made again with their messages, each endpoint granted by the host to the
   member that held it with the rights and label recorded. The protocol's
-  `suspend --tree` and `save --tree` come with task 2.7.
+  `save --tree` comes with task 2.7a.
 - **Cost.** A suspend, fork or resume of a cell when no cell ever had a
   handle pays a test of one atomic flag (the work with handles is out of
   line); a snapshot 16 bytes. Measured (instruction counts, x86_64 and
@@ -1382,6 +1382,61 @@ endpoint. The request needs:
 
 It is answered with a control handle on the child, and optionally a
 channel to it.
+
+**As built (task 2.7): host grants.**
+
+- **No new version.** `grant`, `revoke` and `grants` are requests of
+  version 4 (kinds `0x17`, `0x18` and `0x19`; `0x14` to `0x16` are the
+  floor and publication), and a version 3 frame of those kinds is an
+  unknown kind. The grants come back in a `done` body of version 4 (tag 6):
+  each row its number, holder, object (a cell by the host's identifier,
+  or an endpoint as `channel << 1 | side`), rights, label, grantor (0 for
+  the host) and parent grant. `load`'s bindings are a list after its
+  placement, written only when there is one, so every `load` frame of
+  version 4 made before reads the same; an empty list written out is
+  malformed, and a binding cannot be written in version 3. Decoding is
+  checked: rights outside the object's kind, an unknown object tag, a cut
+  or padded payload and a list longer than the bytes left are all
+  malformed (property tests over hostile payloads).
+- **`grant`.** The holder must be running (the grant puts the entry in
+  its `/run/rhizo` at once). A cell handle names any cell in the tree,
+  live, suspended or a template, and needs its rights and a label given
+  (`rhizo grant cell N --to H --rights observe,message --label L`). A
+  channel (`rhizo grant channel A B --label L`) is a new channel of the
+  host's, its room charged to nobody (D10), with one end to each cell
+  under `chan/<label>`, both with the same rights (send and receive when
+  `--rights` is not given); it is made whole or not at all
+  (`Host::grant_channel`). A grant with no right is refused. The grant
+  table's refusals (control to the cell itself or a descendant, the D8
+  check, a taken label, too many handles) come back with the reason.
+- **`revoke` and `grants`.** `revoke G` takes grant `G` and everything
+  derived from it, by number: grant numbers are reused once freed, so the
+  host names the grant it just listed (the host is trusted, D14). A
+  cell's grants end with it, so a grant of an ended cell is no longer
+  there to revoke. `grants N` lists the grants cell `N` holds and those
+  on it; `grants` with no cell, the whole table. Accelerator grants
+  (D24) are not listed: the host has no name for their object yet.
+- **`load --bind label=N`.** Refused for a template (a template holds no
+  handle). Each label must name a cell handle the snapshot records, at
+  most once, and each cell must be in the tree, all checked when the
+  bytes have come and before the cell is made. The bindings apply at the
+  cell's `resume`, after its placement: each is `Host::bind`, the rights
+  recorded. If one is refused (its cell ended meanwhile, the D8 check),
+  the grants already made are revoked, the cell is suspended again
+  holding no handle, and the resume is refused with the reason; the host
+  may then grant what it wants by hand (stricter than keeping a cell that
+  holds half its bindings).
+- **Scoped clients.** `grant` and `revoke` are refused to a client scoped
+  to a subtree, and so is the whole table; `grants N` needs `N` in the
+  subtree, and `load --bind` cells in it. A later change may let a scoped
+  client grant within its subtree.
+- **Audit.** Each grant the host makes or binds is a `granted` record
+  (kind 24) on its holder: the grant, its object, rights and label; each
+  revocation a `revoked` record (kind 25). Refusals are `tree-denied`
+  records, as before.
+- **Left out.** `save --tree` (the bundles of D13 over the protocol) is
+  task 2.7a; views (`grant view`) come with phase 3. `suspend --tree`
+  was already there.
 
 ## D15. Room for modular cells (out of scope)
 
