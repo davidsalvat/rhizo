@@ -50,6 +50,10 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-snapshot", "import_ns", "cell.snapshot_import"),
     ("rhizo-ops", "syscall_ns", "cell.syscall"),
     ("rhizo-shares", "switch_ns", "cell.switch_domains"),
+    ("rhizo-crowd", "fork_ns", "cell.crowded_fork"),
+    ("rhizo-crowd", "kill_ns", "cell.crowded_kill"),
+    ("rhizo-crowd", "suspend_ns", "cell.crowded_suspend"),
+    ("rhizo-crowd", "resume_ns", "cell.crowded_resume"),
     ("rhizo-ops", "cow_fault_ns", "cell.cow_fault"),
 ];
 
@@ -695,6 +699,18 @@ mod tests {
         assert_eq!(find(&c, "cell.syscall_insns"), Some(9.0));
         assert_eq!(find(&c, "cell.fork_insns"), None, "not printed");
         assert!(c.iter().all(|(n, _)| !n.contains("pt_frames")));
+    }
+
+    #[test]
+    fn crowded_operations_are_counted() {
+        let c = counted(
+            "rhizo-crowd fork_ns=4 kill_ns=3 suspend_ns=2 resume_ns=1\n",
+            "insns",
+        );
+        assert_eq!(find(&c, "cell.crowded_fork_insns"), Some(4.0));
+        assert_eq!(find(&c, "cell.crowded_kill_insns"), Some(3.0));
+        assert_eq!(find(&c, "cell.crowded_suspend_insns"), Some(2.0));
+        assert_eq!(find(&c, "cell.crowded_resume_insns"), Some(1.0));
     }
 
     #[test]

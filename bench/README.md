@@ -65,6 +65,10 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.switch_untagged_ns/rhizo/<vmm>` | timing | The same without tags (TLB flushed on every switch): the baseline the tags are measured against |
 | `cell.switch_fp_ns/rhizo/<vmm>` | timing | The same between two `fp_regs` cells (`cells/c/fp_regs.c`, glibc) that hold values in every FP/SIMD register across each yield and check them: both run to their exit with 2000 yields each, minus the same run with none, over the 4000 switches. What switching FP/SIMD state costs a cell that uses it (change `lazy-fp-switch`) |
 | `cell.switch_domains_ns/rhizo/<vmm>` | timing | `cell.switch_ns` with the two `yielder` cells in two domains while cells share the CPUs by weight (an `idle` cell placed under the first by `adopt` makes the host pick a domain, then a cell of it, by virtual time): what sharing by weight costs a switch (design D23 of `add-cell-hierarchy`, which breaks it down). Its `-icount` count is gated; with every cell a root of the default weight and no cap the host stays round robin and `cell.switch_ns` pays nothing |
+| `cell.crowded_fork_us/rhizo/<vmm>` | timing | Forking an `idle` cell that holds a cell handle and a channel end while 4,000 grants it has nothing to do with exist (16 `idle` cells each holding 200 handles on the next and the ends of 400 channels between them, as many grants as the server load holds at 10,000 cells), median of 21: what a host operation on a cell costs among a full grant table, its own grants found by index (change `index-grants-per-cell`). Printed after the snapshot figures and before the language runtimes, so its `-icount` count reaches the AArch64 job |
+| `cell.crowded_kill_us/rhizo/<vmm>` | timing | The same for killing that fork |
+| `cell.crowded_suspend_us/rhizo/<vmm>` | timing | The same for suspending the cell |
+| `cell.crowded_resume_us/rhizo/<vmm>` | timing | The same for resuming it lazily |
 | `sched.domain_share_pct/rhizo/<vmm>` | rate | One CPU stepping for 1 s through a domain of 16 spinning cells and a domain of one, with equal weights: the one cell's domain's share of the CPU time, in percent (50 is exact; round robin per cell would give 6). Reported, not gated |
 | `cell.file_write_read_us/rhizo/<vmm>` | timing | The `filer` cell creating a file, writing 1 MiB in 64 KiB writes and reading it back, spawn to exit |
 | `cell.fork_with_files_us/rhizo/<vmm>` | timing | Forking a cell (frozen as a template) that holds a 16 MiB file: the file blocks are shared, not copied |
@@ -514,9 +518,11 @@ limit in the language runtimes (MicroPython, CPython, the agent), so it
 measures only the figures the `bench-cell` kernel prints before them: the
 spawn, run, switch, fork, workload and WebAssembly counts, then the
 loopback and snapshot counts (`cell.resume_insns`,
-`cell.tcp_resume_insns`; change `gate-aarch64-resume`) and the channel
-counts (`cell.channel_rtt_insns`, `cell.handle_pass_insns`,
-`cell.revoke_insns`, `cell.grant_insns`; `add-cell-hierarchy` 2.9). The figures
+`cell.tcp_resume_insns`; change `gate-aarch64-resume`), the host
+operations among 4,000 grants (`cell.crowded_*`; change
+`index-grants-per-cell`) and the channel counts
+(`cell.channel_rtt_insns`, `cell.handle_pass_insns`, `cell.revoke_insns`,
+`cell.grant_insns`; `add-cell-hierarchy` 2.9). The figures
 printed after the runtimes (threads, files, `cell.syscall_insns`, the
 dynamic program) and the counter passes are not measured there, and
 `ci-arm` has no baseline for them. A new figure that AArch64 should gate

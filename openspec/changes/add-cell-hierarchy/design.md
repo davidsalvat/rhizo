@@ -1116,13 +1116,14 @@ language runtimes so the AArch64 instruction counts keep them.
 - **The benchmarks leave no handle behind.** The kernel takes the paths
   of one whose cells never had handles until the first handle appears
   (`HANDLES` in `kernel/src/cell/handles.rs`): forks, suspends, resumes
-  and cell ends skip the handle tables. The figures measured after the
-  channel benchmarks took the slower paths (`cell.fork_with_files_insns`
-  +15.6 % on x86_64, `cell.resume_insns` +12.6 % on an AArch64 guest whose
-  PMU pass runs after the first pass). Each channel benchmark ends with
-  `Host::handles_gone`, which checks that no grant, inbox or endpoint the
-  kernel holds is left and turns those paths back off, so the other
-  figures measure what they measured before.
+  and cell ends skip the handle tables. Left on, the figures measured
+  after the channel benchmarks took the slower paths
+  (`cell.fork_with_files_insns` +15.6 % on x86_64, `cell.resume_insns`
+  +12.6 % on an AArch64 guest whose PMU pass runs after the first pass).
+  Each channel benchmark ends with its host and every handle gone, then
+  turns those paths back off with `no_handles_left`, as the `crowd`
+  benchmark of change `index-grants-per-cell` does, so the other figures
+  measure what they measured before.
 - **Timings ungated, as the other round trips.** Like
   `cell.pipe_rtt_us`, `cell.loopback_rtt_us` and `cell.tcp_resume_us`,
   the four timings are reported and the instruction counts gated.
