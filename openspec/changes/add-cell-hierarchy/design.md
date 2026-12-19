@@ -1091,6 +1091,53 @@ one and four CPUs of both architectures.
   revokes in phase 2, so nothing reaches this yet; cell revocation in
   phase 4 settles it.
 
+**As built (task 2.9): benchmarks.** `cell.channel_rtt_us`,
+`cell.handle_pass_us`, `cell.revoke_us` and `cell.grant_us` (and their
+`_insns` twins) come from new modes of the `handles` cell, measured in
+`kernel/src/cell/bench/cells.rs` on the `rhizo-chan` line, before the
+language runtimes so the AArch64 instruction counts keep them.
+
+- **The target.** Since D5 two cells share no loopback, so the figure to
+  stay under is the last two-cell `cell.loopback_rtt_insns` of the
+  baseline, 8946 instructions on x86_64 (no AArch64 figure was ever
+  stored). The first build came out at 9310, so the paths a round trip
+  shares with sockets and pipes got cheaper: a read's scatter list
+  borrows its buffers instead of allocating a vector on every receive (a
+  blocking read runs twice), messages of up to 64 bytes are copied
+  through a 64-byte stack buffer instead of zeroing 512, and a channel
+  message without handles skips the handle queue. The round trip is now
+  8694 instructions on x86_64 and 8053 on AArch64; the one-cell
+  `cell.loopback_rtt_insns` and `cell.pipe_rtt_insns` drop by 4 to 6 %
+  on both. In time, on the runner class of the last two-cell run
+  (`intel-xeon-6975p-c`), the round trip takes 1.531 to 1.563 µs where
+  the two-cell loopback took 1.564 to 1.585 µs, 1.4 to 2.2 % less on
+  each VMM. What is left above a one-cell round trip
+  is the switch between cells.
+- **The benchmarks leave no handle behind.** The kernel takes the paths
+  of one whose cells never had handles until the first handle appears
+  (`HANDLES` in `kernel/src/cell/handles.rs`): forks, suspends, resumes
+  and cell ends skip the handle tables. Left on, the figures measured
+  after the channel benchmarks took the slower paths
+  (`cell.fork_with_files_insns` +15.6 % on x86_64, `cell.resume_insns`
+  +12.6 % on an AArch64 guest whose PMU pass runs after the first pass).
+  Each channel benchmark ends with its host and every handle gone, then
+  turns those paths back off with `no_handles_left`, as the `crowd`
+  benchmark of change `index-grants-per-cell` does, so the other figures
+  measure what they measured before.
+- **Revocation and the grant indices.** Change `index-grants-per-cell`
+  keeps three sorted indices of the grant table (holder, object,
+  grantor), and revoking a grant took each of its subtree's grants out
+  of each index with one shift: `cell.revoke_insns`, a handle passed on
+  100 times, rose from 166,041 to 218,153 on x86_64. A subtree of eight
+  grants or more now leaves its slots, then each index in one pass
+  (`Grants::remove_tree`): 170,806 on x86_64 and 186,784 on AArch64,
+  2.9 % and 2.4 % above the figures measured without indices, the
+  stored values. The indices take forks, kills, suspends and resumes
+  among 4,000 grants from about 1.2 million instructions to 34,000.
+- **Timings ungated, as the other round trips.** Like
+  `cell.pipe_rtt_us`, `cell.loopback_rtt_us` and `cell.tcp_resume_us`,
+  the four timings are reported and the instruction counts gated.
+
 ## D11. Shared file views (phase 3)
 
 `rhizo-fs` keeps one tree per cell, with blocks shared copy-on-write. There

@@ -579,6 +579,187 @@ pub(super) fn syscall_ticks() -> u64 {
     robust(&mut samples) / CALLS
 }
 
+/// Endpoint rights of a channel that sends and receives, and one that
+/// also carries handles.
+const TALK: rhizo_cap::Rights = rhizo_cap::Rights::SEND.union(rhizo_cap::Rights::RECEIVE);
+const CARRY: rhizo_cap::Rights = TALK.union(rhizo_cap::Rights::CARRY);
+
+/// The figures of channels and handles (task 2.9 of `add-cell-hierarchy`,
+/// design D9 and D10): robust figures (see [`robust`]) of a 64-byte round
+/// trip over a channel between two cells, and of the same round trip with
+/// a handle carried to the other cell, which takes it and closes it; the
+/// median time of the host revoking a grant with 100 derived, held by
+/// another cell; and the robust time of a host grant with its exposure
+/// check in a domain of 64 cells. Each ends with its host and every
+/// handle gone, so the figures after these measure what they did before
+/// (see `no_handles_left`).
+pub(super) fn channels() -> [u64; 4] {
+    [channel_rtt(), handle_pass(), revoke(), grant()]
+}
+
+/// The two cells of a round-trip measure, `handles` with arguments
+/// `waker` (it sleeps until woken) and `waiter` (it waits on its channel
+/// `label`, made by the host with `rights`; with `pass`, a second channel
+/// of that label joins them), each pair run `3 * ROUNDS` times: robust
+/// time per round trip of the [`TRIPS`] the woken cell makes, counted from
+/// the moment the other waits for its first message and the host wakes
+/// it, to the end of both.
+fn round_trips(
+    waker: &[&[u8]],
+    waiter: &[&[u8]],
+    label: &[u8],
+    rights: rhizo_cap::Rights,
+    pass: Option<&[u8]>,
+) -> u64 {
+    const RUNS: usize = 3 * ROUNDS;
+    let image = test_image("handles");
+    let mut host = Host::new();
+    let mut samples = Vec::with_capacity(RUNS);
+    for _ in 0..RUNS {
+        host.finished.clear();
+        let a = host.spawn(image, waker, true, false).expect("spawn");
+        let b = host.spawn(image, waiter, true, false).expect("spawn");
+        host.grant_channel(a, b, rights, label).expect("a channel");
+        if let Some(other) = pass {
+            host.grant_channel(a, b, TALK, other).expect("a channel");
+        }
+        // The waiter waits for its first message; the waker sleeps.
+        while host.waiting() == 0 {
+            host.step();
+        }
+        let t0 = bench_clock();
+        assert!(host.wake(a));
+        // The waiter ends once the waker's end closed with its exit.
+        host.run(|h| h.finished(b).is_some());
+        samples.push(bench_ns(bench_clock() - t0).unwrap_or(0) / TRIPS);
+        for id in [a, b] {
+            assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
+        }
+    }
+    drop(host);
+    no_handles_left();
+    robust(&mut samples)
+}
+
+/// Round trips of [`round_trips`].
+const TRIPS: u64 = 200;
+
+/// `cell.channel_rtt_us`: two cells exchanging a 64-byte message over a
+/// channel the host made between them.
+fn channel_rtt() -> u64 {
+    round_trips(
+        &[b"handles", b"rtt", b"peer", b"200"],
+        &[b"handles", b"echoes", b"peer"],
+        b"peer",
+        TALK,
+        None,
+    )
+}
+
+/// `cell.handle_pass_us`: the same round trip, each message carrying a
+/// handle (a descriptor of the sender's end of a second channel) that the
+/// receiver takes and closes.
+fn handle_pass() -> u64 {
+    round_trips(
+        &[b"handles", b"hand", b"carry", b"data", b"200"],
+        &[b"handles", b"takes", b"carry"],
+        b"carry",
+        CARRY,
+        Some(b"data"),
+    )
+}
+
+/// `cell.revoke_us`: the host revoking a cell's grant on its end of a
+/// channel after it passed that end 100 times to another cell, which
+/// keeps the 100 grants derived from it; the median of [`ROUNDS`] rounds.
+fn revoke() -> u64 {
+    let image = test_image("handles");
+    let mut host = Host::new();
+    let mut samples = Vec::with_capacity(ROUNDS);
+    for _ in 0..ROUNDS {
+        let a = host
+            .spawn(
+                image,
+                &[b"handles", b"passes", b"carry", b"data", b"100"],
+                true,
+                false,
+            )
+            .expect("spawn");
+        let b = host
+            .spawn(
+                image,
+                &[b"handles", b"keeps", b"carry", b"100"],
+                true,
+                false,
+            )
+            .expect("spawn");
+        host.grant_channel(a, b, CARRY, b"carry")
+            .expect("a channel");
+        let [data, _] = host.grant_channel(a, b, TALK, b"data").expect("a channel");
+        host.run(|h| h.output(b) == Some(&b"kept\n"[..]) || h.finished(b).is_some());
+        assert_eq!(host.output(b), Some(&b"kept\n"[..]), "100 handles kept");
+        let t0 = bench_clock();
+        host.revoke(rhizo_cap::Actor::Host, data).expect("revoked");
+        samples.push(bench_ns(bench_clock() - t0).unwrap_or(0));
+        assert!(host.kill(a) && host.kill(b));
+    }
+    drop(host);
+    no_handles_left();
+    samples.sort_unstable();
+    samples[samples.len() / 2]
+}
+
+/// `cell.grant_us`: the host granting a cell of a domain of 64 (a root and
+/// 63 children) a handle with the message right on another of them, which
+/// the exposure check of the domain admits; each grant revoked untimed.
+fn grant() -> u64 {
+    const GRANTS: usize = 20 * ROUNDS;
+    const KIDS: usize = 63;
+    let image = test_image("idle");
+    let mut host = Host::new();
+    let spawn = |host: &mut Host| host.spawn(image, &[b"idle"], false, false).expect("spawn");
+    let root = spawn(&mut host);
+    let quota = Quota {
+        memory: (KIDS as u64 + 1) << 20,
+        cpu_ns: u64::MAX - 1,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(root, quota, KIDS as u32));
+    let kids: Vec<u32> = (0..KIDS)
+        .map(|_| {
+            let id = spawn(&mut host);
+            host.adopt(id, root, child_spec(), rhizo_cap::Actor::Host)
+                .expect("placed");
+            id
+        })
+        .collect();
+    let target = kids[KIDS - 1];
+    let mut samples = Vec::with_capacity(GRANTS);
+    for i in 0..GRANTS {
+        let label = alloc::format!("g{i}");
+        let holder = kids[i % (KIDS - 1)];
+        let t0 = bench_clock();
+        let g = host
+            .grant(
+                rhizo_cap::Actor::Host,
+                holder,
+                target,
+                rhizo_cap::Rights::MESSAGE,
+                label.as_bytes(),
+            )
+            .expect("granted");
+        samples.push(bench_ns(bench_clock() - t0).unwrap_or(0));
+        host.revoke(rhizo_cap::Actor::Host, g).expect("revoked");
+    }
+    for &id in kids.iter().rev() {
+        host.kill(id);
+    }
+    host.kill(root);
+    drop(host);
+    no_handles_left();
+    robust(&mut samples)
+}
+
 /// Host operations on a cell among 4,000 grants it has nothing to do with,
 /// as many as the server load holds at 10,000 cells (change
 /// `index-grants-per-cell`): 16 `idle` cells each holding 200 handles on

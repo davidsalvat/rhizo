@@ -88,13 +88,33 @@
 //! - `after LABEL`: waits, then prints `after read R write R` on
 //!   `chan/LABEL` (a read that would wait is `-11`).
 //!
+//! Benchmarks (task 2.9), each sleeping until the host wakes it, then
+//! ending with 0 and printing nothing:
+//!
+//! - `rtt LABEL N`: sends a 64-byte message on `chan/LABEL` and reads its
+//!   echo, `N` times (`cell.channel_rtt_us`);
+//! - `hand CARRY LABEL N`: sends a 64-byte message carrying a descriptor
+//!   of `chan/LABEL` on `chan/CARRY` and reads the answer, `N` times
+//!   (`cell.handle_pass_us`).
+//!
+//! and, at once, until the channel ends:
+//!
+//! - `echoes LABEL`: answers each message on `chan/LABEL` with its bytes;
+//! - `takes CARRY`: takes the handle of each message on `chan/CARRY`,
+//!   closes it and answers with the message's bytes;
+//! - `passes CARRY LABEL N`: sends a descriptor of `chan/LABEL` on
+//!   `chan/CARRY` `N` times, prints `passed` and sleeps;
+//! - `keeps CARRY N`: takes the handles of `N` messages on `chan/CARRY`,
+//!   keeps them, prints `kept` and sleeps (`cell.revoke_us` revokes what
+//!   they derive from).
+//!
 //! Never run on Linux.
 #![no_std]
 #![no_main]
 
 use rhizo_cells::{
-    arg, check, local_port, loopback, nr, number, print, syscall, tcp_connect, tcp_listen,
-    tcp_socket,
+    arg, check, local_port, loopback, nr, number, print, sleep_ns, syscall, tcp_connect,
+    tcp_listen, tcp_socket,
 };
 
 #[cfg(target_arch = "aarch64")]
@@ -777,6 +797,82 @@ fn after(fd: usize) {
     print_number(b" write ", write(fd, b"x"), b"\n");
 }
 
+/// A 64-byte message (`cell.channel_rtt_us`).
+const MESSAGE: [u8; 64] = [b'm'; 64];
+
+/// Sleeps until the host wakes it (an hour at most).
+fn until_woken() {
+    sleep_ns(3_600_000_000_000);
+}
+
+fn rtt(label: &[u8], n: usize) {
+    let ch = endpoint(label);
+    until_woken();
+    let mut buf = [0u8; 64];
+    for _ in 0..n {
+        check(write(ch, &MESSAGE) == 64, "send");
+        check(read(ch, &mut buf) == 64 && buf == MESSAGE, "its echo");
+    }
+}
+
+fn echoes(label: &[u8]) {
+    let ch = endpoint(label);
+    let mut buf = [0u8; 64];
+    loop {
+        let n = read(ch, &mut buf);
+        check(n >= 0, "a message");
+        if n == 0 {
+            return;
+        }
+        check(write(ch, &buf[..n as usize]) == n, "its echo");
+    }
+}
+
+fn hand(carry: &[u8], label: &[u8], n: usize) {
+    let (ch, fd) = (endpoint(carry), endpoint(label));
+    until_woken();
+    let mut buf = [0u8; 64];
+    for _ in 0..n {
+        check(send_fds(ch, &MESSAGE, &[fd as u32]) == 64, "send a handle");
+        check(read(ch, &mut buf) == 64, "the answer");
+    }
+}
+
+fn takes(carry: &[u8]) {
+    let ch = endpoint(carry);
+    let mut buf = [0u8; 64];
+    loop {
+        let (n, fds, k, _) = recv_fds(ch, &mut buf, 0);
+        check(n >= 0, "a message");
+        if n == 0 {
+            return;
+        }
+        check(k == 1, "a handle");
+        syscall(nr::CLOSE, [fds[0] as usize, 0, 0, 0, 0, 0]);
+        check(write(ch, &buf[..n as usize]) == n, "answer");
+    }
+}
+
+fn passes(carry: &[u8], label: &[u8], n: usize) {
+    let (ch, fd) = (endpoint(carry), endpoint(label));
+    for _ in 0..n {
+        check(send_fds(ch, b"pass", &[fd as u32]) == 4, "send a handle");
+    }
+    print(b"passed\n");
+    until_woken();
+}
+
+fn keeps(carry: &[u8], n: usize) {
+    let ch = endpoint(carry);
+    let mut buf = [0u8; 64];
+    for _ in 0..n {
+        let (r, _, k, _) = recv_fds(ch, &mut buf, 0);
+        check(r > 0 && k == 1, "a handle");
+    }
+    print(b"kept\n");
+    until_woken();
+}
+
 fn main() -> i32 {
     match arg(1) {
         Some(b"await") => match arg(2) {
@@ -826,6 +922,20 @@ fn run(at: usize) -> i32 {
         ),
         Some(b"hold") => hold(label),
         Some(b"after") => after(endpoint(label)),
+        Some(b"rtt") => rtt(label, number(arg(at + 2).unwrap_or(b""))),
+        Some(b"echoes") => echoes(label),
+        Some(b"hand") => hand(
+            label,
+            arg(at + 2).unwrap_or(b""),
+            number(arg(at + 3).unwrap_or(b"")),
+        ),
+        Some(b"takes") => takes(label),
+        Some(b"passes") => passes(
+            label,
+            arg(at + 2).unwrap_or(b""),
+            number(arg(at + 3).unwrap_or(b"")),
+        ),
+        Some(b"keeps") => keeps(label, number(arg(at + 2).unwrap_or(b""))),
         _ => return 2,
     }
     0

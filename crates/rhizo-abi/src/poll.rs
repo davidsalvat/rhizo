@@ -24,6 +24,8 @@ const EPOLL_FLAGS: u32 = 0xf000_0000;
 
 /// Bytes copied on the kernel stack before falling back to the heap.
 const STACK_COPY: usize = 512;
+/// The short buffer of [`with_user_bytes`], for the usual small message.
+const SMALL_COPY: usize = 64;
 
 /// Runs `f` with the `len` bytes of cell memory at `addr` (`-EFAULT` if
 /// they cannot be read).
@@ -33,7 +35,14 @@ pub(crate) fn with_user_bytes<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     len: usize,
     f: impl FnOnce(&mut Context<'_, F, M, T, A, S>, &[u8]) -> i64,
 ) -> i64 {
-    if len <= STACK_COPY {
+    // Most messages are small: zero only a short buffer for them.
+    if len <= SMALL_COPY {
+        let mut buf = [0u8; SMALL_COPY];
+        if cx.read(addr, &mut buf[..len]).is_err() {
+            return -EFAULT;
+        }
+        f(cx, &buf[..len])
+    } else if len <= STACK_COPY {
         let mut buf = [0u8; STACK_COPY];
         if cx.read(addr, &mut buf[..len]).is_err() {
             return -EFAULT;

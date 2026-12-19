@@ -464,15 +464,16 @@ fn send_bytes<F, M, T, A: Frames, S: Services>(
     }
 }
 
-/// Where received bytes go: a list of cell buffers filled in order.
-pub(crate) struct Scatter {
-    iov: Vec<(u64, u64)>,
+/// Where received bytes go: a list of cell buffers filled in order
+/// (borrowed: a `read` gives one, on the stack, so it allocates nothing).
+pub(crate) struct Scatter<'a> {
+    iov: &'a [(u64, u64)],
     at: usize,
     off: u64,
     pub(crate) faulted: bool,
 }
 
-impl Scatter {
+impl Scatter<'_> {
     pub(crate) fn total(&self) -> u64 {
         // Each length is at most `SSIZE_MAX`; their sum may pass 2^64
         // (finding S16).
@@ -515,7 +516,7 @@ impl Scatter {
 fn recv_into<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
-    into: &mut Scatter,
+    into: &mut Scatter<'_>,
     flags: u64,
 ) -> (i64, Option<Addr>, bool) {
     let (h, _, ty) = match socket_of(cx, fd) {
@@ -580,7 +581,7 @@ pub(crate) fn recvfrom<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     a: [u64; 6],
 ) -> i64 {
     let mut into = Scatter {
-        iov: vec![(a[1], a[2])],
+        iov: &[(a[1], a[2])],
         at: 0,
         off: 0,
         faulted: false,
@@ -707,7 +708,7 @@ pub(crate) fn recvmsg<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servic
         Err(e) => return e,
     };
     let mut into = Scatter {
-        iov,
+        iov: &iov,
         at: 0,
         off: 0,
         faulted: false,

@@ -75,6 +75,10 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.pipe_rtt_ns/rhizo/<vmm>` | timing | The `piper` cell writing one byte into a pipe and reading it back (two system calls), per round trip over 2000 |
 | `cell.loopback_rtt_us/rhizo/<vmm>` | timing | The two threads of a `loopback pair` cell exchanging a 64-byte message over TCP on 127.0.0.1, per round trip over 200, counted from the moment its server thread waits in `accept` and the host wakes its client (each side blocks in `read`, wakes, and the other runs). Cells have no shared loopback network since `add-cell-hierarchy` (design D5): before it, the figure was two cells and included a switch between them |
 | `cell.tcp_resume_us/rhizo/<vmm>` | timing | A `loopback pair PORT twice` cell suspended right after its client thread's first round trip with its server thread, both ends of the connection parked in the kernel: lazy resume until the client has made its second 64-byte round trip on the same connection and the cell exited (against `cell.resume_us` and `cell.loopback_rtt_us`; two cells before `add-cell-hierarchy`) |
+| `cell.channel_rtt_us/rhizo/<vmm>` | timing | Two `handles` cells exchanging a 64-byte message over a channel the host made between them, per round trip over 200, counted from the moment the echoing cell waits for its first message and the host wakes the other, to the end of both (task 2.9 of `add-cell-hierarchy`: what replaced the two-cell `cell.loopback_rtt_us`, and must not be above it) |
+| `cell.handle_pass_us/rhizo/<vmm>` | timing | `cell.channel_rtt_us` with a handle in each message: the sender's end of a second channel as `SCM_RIGHTS`, which the receiver takes and closes before it answers (the difference is the cost of a handle sent and received) |
+| `cell.revoke_us/rhizo/<vmm>` | timing | The host revoking a cell's grant on its end of a channel after the cell passed that end 100 times to another, which keeps the 100 grants derived from it: the derivation subtree removed and every socket of it reset (median of 5) |
+| `cell.grant_us/rhizo/<vmm>` | timing | The host granting a cell a handle with the message right on another cell of the same domain of 64 (a root and 63 `idle` children): the grant, its exposure check and its `/run/rhizo/cell/` entry (each grant revoked untimed) |
 | `net.tcp_rtt_us/rhizo/<vmm>` | timing | A `loopback` cell exchanging a 64-byte message with a TCP echo server on the host through the virtio-net card (virtio-mmio on `microvm` and Firecracker, virtio-pci on `q35` and Cloud Hypervisor; QEMU user network, Firecracker and Cloud Hypervisor on a tap device each), per round trip over 100, with egress `full` (the echo server carved out of the deny floor for test and bench kernels). Skipped, with the reason, without password-less `sudo` for a tap device |
 | `net.tcp_rtt_rules_us/rhizo/<vmm>` | timing | `net.tcp_rtt_us` with an egress policy of 16 rules that allows the echo server by its last (design D7 of `add-cell-hierarchy`: a connection is checked once, when made), next to the figure without |
 | `net.egress_check_insns/rhizo/<vmm>-icount` | instructions | One egress check, as an outside `connect` makes it: the deny floor, then a policy of 16 rules allowing the destination by its last (`rhizo_net::Net::allows`, 10,000 checks), counted under `-icount` only |
@@ -514,9 +518,11 @@ limit in the language runtimes (MicroPython, CPython, the agent), so it
 measures only the figures the `bench-cell` kernel prints before them: the
 spawn, run, switch, fork, workload and WebAssembly counts, then the
 loopback and snapshot counts (`cell.resume_insns`,
-`cell.tcp_resume_insns`; change `gate-aarch64-resume`) and the host
+`cell.tcp_resume_insns`; change `gate-aarch64-resume`), the host
 operations among 4,000 grants (`cell.crowded_*`; change
-`index-grants-per-cell`). The figures
+`index-grants-per-cell`) and the channel counts
+(`cell.channel_rtt_insns`, `cell.handle_pass_insns`, `cell.revoke_insns`,
+`cell.grant_insns`; `add-cell-hierarchy` 2.9). The figures
 printed after the runtimes (threads, files, `cell.syscall_insns`, the
 dynamic program) and the counter passes are not measured there, and
 `ci-arm` has no baseline for them. A new figure that AArch64 should gate
