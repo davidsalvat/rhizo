@@ -1348,6 +1348,81 @@ for within `cap_quota`, a reserved root admitted like any other.
   the watcher observes (its stream starts at open), and the `handles`
   cell's `input` writes its line as one message (the echo cell reads one).
 
+**As built (task 2.7a): subtree files over the protocol.**
+
+- **No new version or kind.** `save` takes a tree flag, one byte after
+  its host written only when set and read only as 1 (`Request::SaveTree`),
+  so every `save` frame of version 4 made before reads the same and a
+  frame has one encoding; version 3 cannot say it. `load` is unchanged:
+  the kernel tells a bundle from a snapshot by its magic (`RHZBNDL1`,
+  `bundle::MAGIC`) once the bytes have come, and replies with the
+  members' identifiers (`Body::Cells`, done tag of version 4) where a
+  snapshot's load replies with one. `rhizo load` prints `as running
+  cells [P, C]` for it.
+- **`save --tree N` saves suspended subtrees only.** Every cell of `N`'s
+  subtree must be suspended (`rhizo suspend N --tree` first), or the save
+  is refused naming the first that is not, a template included (stricter
+  than suspending them for the host: the host decides when cells stop,
+  and a template's copies are no member). The cells stay as they were:
+  `Host::bundle` now writes the links and messages only into the bytes
+  it exports and gives each snapshot back the handles section it had, so
+  a later resume or single save of a member is unchanged. The bundle's
+  size is checked against the memory cells may take, as a save's is.
+- **A bundle loads as running cells.** `Host::load_bundle` restores its
+  members (they must run for their channels to be made again and granted
+  to them), so the control kernel enters them as running cells under the
+  next identifiers, the root a root of a new domain. Suspending them
+  again for the host would take a second copy of each for nothing; the
+  host suspends them if it wants (`suspend --tree`). A bundle with
+  `--template`, a placement or `--bind` is refused once its bytes have
+  come (stricter: placing a bundle's root under a parent, and binding
+  the handles its members held outside it, are for a later change; its
+  members' other handles are dropped, as a loaded snapshot's are). A
+  client scoped to a subtree is therefore refused a bundle: its loads
+  must name a parent in its subtree. The load is audited as a `created`
+  record naming the cells (`load a cell, a root, ...: cells P to C`).
+- **Bugs found and fixed.**
+  - A bundle's root came back with only its own share of its limits:
+    its snapshot's quota is its limits less what its children reserve
+    (`sync`), and a loaded root takes the smaller of its recorded limits
+    and its quota. Its children, carved from it again, then did not fit
+    (the control step's child with 4 sockets under a root of 8) or left
+    it smaller than it was. The root now takes its recorded limits whole
+    (within `cap_quota`, admitted as a reserved root like any root
+    loaded from bytes); the in-kernel `a_bundle_keeps_its_channels`
+    checks the root's limits after the load.
+  - A member whose placement was refused ended only the root's subtree:
+    the members not yet placed, roots of their own until then, kept
+    running. Every member now ends (`a_bundle_keeps_its_channels` loads a
+    bundle whose child claims more than its parent holds: refused, the
+    tree empty).
+  - A member holding an end both as a descriptor and as its
+    `/run/rhizo/chan/<label>` entry (one socket, two references) came
+    back with two sockets under two grants. References of one end with
+    the same rights and label now share one socket under one grant, as
+    when saved (the control step lists one grant per member).
+  - The control kernel overflowed its 64 KiB stack in a debug build when
+    a bundle's placement was refused: ending a cell released each of its
+    sockets inside the fold of `Fs::sockets`'s nested iterators, about
+    41 KiB deep unoptimized, so the release of a channel end (down to
+    `Channels::close`) stacked on top of it. The sockets are now taken
+    one at a time (`for` in place of `for_each` in `release_sockets`),
+    so the two never stack; a release build was not affected.
+- **Tests.** `cargo test -p rhizo-control` (`save_tree_flag_is_checked`,
+  the flag in the round trips and the hostile-input properties), `cargo
+  test -p rhizo-cli` (`save --tree` parsed), the in-kernel
+  `a_bundle_keeps_its_channels` (above), and the `control` step: a cell
+  and its child joined by a host channel, the parent's message queued,
+  refused a `save --tree` while running, suspended, saved, killed;
+  the file refused with `--template` and with a byte changed, nothing
+  loaded; loaded whole, the child under its parent, one grant per end,
+  the queued message read and answered over the channel. The `handles`
+  cell's `talk` prints `sent` once its message is on the channel, the
+  signal the step waits for. The child runs with `--on-parent-end
+  promote` (kept in the file): when the host revokes the channel both
+  ends read its end, and under the default `cascade` the parent's exit
+  could end the child before it printed its own (seen once in the step).
+
 ## D14. Control protocol and `rhizo`
 
 The protocol goes to version 4 (after `snapshots-on-disk`'s version 3).

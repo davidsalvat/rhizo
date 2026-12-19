@@ -530,6 +530,17 @@ fn a_bundle_keeps_its_channels() {
     let mut members = host.suspend_tree(parent, Actor::Host).expect("suspended");
     assert_eq!(members.len(), 2);
     let bytes = host.bundle(&mut members).expect("a bundle");
+    // The same subtree with a child claiming more than its parent holds.
+    members[1].1.set_tree(&Spec {
+        limits: Limits {
+            memory: 1 << 30,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells: 0,
+        },
+        ..Spec::default()
+    });
+    let too_big = host.bundle(&mut members).expect("a second bundle");
     for (_, snapshot) in &members {
         crate::cell::close_parked(snapshot);
         host.drop_snapshot(snapshot);
@@ -546,6 +557,11 @@ fn a_bundle_keeps_its_channels() {
         "under its parent"
     );
     assert_eq!(
+        host.tree().get(p).map(|n| n.limits().memory),
+        Some(64 * MIB),
+        "the root's limits hold its child's again"
+    );
+    assert_eq!(
         endpoints(&mut host, c).len(),
         1,
         "its end, granted by the host"
@@ -560,4 +576,9 @@ fn a_bundle_keeps_its_channels() {
     forged[at] ^= 1;
     assert!(host.load_bundle(&forged).is_err(), "a damaged bundle");
     assert!(host.tree().is_empty());
+    assert!(
+        host.load_bundle(&too_big).is_err(),
+        "a child that does not fit"
+    );
+    assert!(host.tree().is_empty(), "loaded whole or not at all");
 }

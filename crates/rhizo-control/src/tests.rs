@@ -235,6 +235,14 @@ fn every_request_round_trips() {
                 token: 0x0123_4567_89ab_cdef,
             },
         },
+        Request::SaveTree {
+            cell: 12,
+            host: Host {
+                ip: [10, 0, 2, 2],
+                port: 40124,
+                token: 7,
+            },
+        },
         Request::Load {
             size: 40 << 20,
             template: true,
@@ -666,6 +674,10 @@ fn version_4_requests_stay_in_version_4() {
         },
         Request::Revoke(1),
         Request::Grants(0),
+        Request::SaveTree {
+            cell: 1,
+            host: Host::default(),
+        },
         Request::Load {
             size: 1,
             template: false,
@@ -909,6 +921,44 @@ fn malformed_grant_frames_are_refused() {
     );
 }
 
+/// `save`'s tree flag (task 2.7a of `add-cell-hierarchy`) is written only
+/// when set: a `save` without it reads as before, the flag reads only as
+/// 1, and version 3 has none.
+#[test]
+fn save_tree_flag_is_checked() {
+    let save = Request::Save {
+        cell: 3,
+        host: Host::default(),
+    }
+    .encode(1);
+    let payload = save[HEADER_LEN..].to_vec();
+    assert_eq!(payload.len(), 4 + 14, "no flag written");
+    let frame = |version: u8, tail: &[u8]| Frame {
+        version,
+        kind: 0x0e,
+        id: 1,
+        payload: [payload.clone(), tail.to_vec()].concat(),
+    };
+    assert_eq!(
+        Request::decode(&frame(VERSION, &[1])),
+        Ok(Request::SaveTree {
+            cell: 3,
+            host: Host::default(),
+        })
+    );
+    for tail in [&[0][..], &[2], &[1, 0], &[1, 1]] {
+        assert_eq!(
+            Request::decode(&frame(VERSION, tail)),
+            Err(Error::Malformed),
+            "{tail:?}"
+        );
+    }
+    assert_eq!(
+        Request::decode(&frame(PREVIOUS, &[1])),
+        Err(Error::Malformed)
+    );
+}
+
 /// Bytes of a default placement.
 const PLACEMENT_BYTES: usize = 1;
 
@@ -1092,6 +1142,7 @@ fn request() -> impl Strategy<Value = Request> {
         }),
         (any::<u32>(), any::<bool>()).prop_map(|(cell, attest)| Request::Publish { cell, attest }),
         any::<u32>().prop_map(Request::Withdraw),
+        (any::<u32>(), host()).prop_map(|(cell, host)| Request::SaveTree { cell, host }),
         (
             any::<u64>(),
             any::<bool>(),

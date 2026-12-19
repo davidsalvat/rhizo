@@ -909,6 +909,11 @@ pub enum Request {
     /// reaches it, through the network card); replies [`Body::Bytes`],
     /// their total, once the host has them all.
     Save { cell: u32, host: Host },
+    /// Send, as [`Request::Save`] does, one bundle of a subtree every cell
+    /// of which is suspended, with the channels between its members
+    /// (version 4, design D13 of `add-cell-hierarchy`: `save`'s tree flag,
+    /// written only when set, so a `save` reads as before).
+    SaveTree { cell: u32, host: Host },
     /// Publish a template (version 4, design D21 of `add-cell-hierarchy`):
     /// its copies placed in any domain share its frames. Refused for a
     /// template whose cell reached the network card unless `attest`: the
@@ -933,7 +938,9 @@ pub enum Request {
     /// (version 4); replies [`Body::Grants`].
     Grants(u32),
     /// Fetch a snapshot of `size` bytes over TCP from `port` at `host`, and
-    /// make it a suspended cell, or a template; replies [`Body::Cell`].
+    /// make it a suspended cell, or a template; replies [`Body::Cell`]. A
+    /// bundle ([`Request::SaveTree`]) becomes running cells, its root a
+    /// root (version 4); replies [`Body::Cells`].
     Load {
         size: u64,
         template: bool,
@@ -1065,8 +1072,11 @@ impl Request {
                 w.u32(*cell);
                 kind::FREEZE
             }
-            Request::Save { cell, host } => {
+            Request::Save { cell, host } | Request::SaveTree { cell, host } => {
                 w.u32(*cell).host(host);
+                if matches!(self, Request::SaveTree { .. }) {
+                    tree_flag(&mut w, v4, true)?;
+                }
                 kind::SAVE
             }
             Request::Load {
@@ -1235,10 +1245,15 @@ impl Request {
             }
             kind::CLOSE_INPUT => Request::CloseInput(r.u32()?),
             kind::FREEZE => Request::Freeze(r.u32()?),
-            kind::SAVE => Request::Save {
-                cell: r.u32()?,
-                host: r.host()?,
-            },
+            kind::SAVE => {
+                let (cell, host) = (r.u32()?, r.host()?);
+                // The tree flag is written only when set: one encoding each.
+                match v4 && !r.0.is_empty() {
+                    true if r.u8()? == 1 => Request::SaveTree { cell, host },
+                    true => return Err(Error::Malformed),
+                    false => Request::Save { cell, host },
+                }
+            }
             kind::LOAD => Request::Load {
                 size: r.u64()?,
                 template: r.flag()?,

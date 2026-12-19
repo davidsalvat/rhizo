@@ -178,10 +178,10 @@ pub(super) fn release_sockets(fs: &Fs, id: u32, network_ends: bool) {
     let policy = network_ends && POLICIES.load(Ordering::Acquire);
     if fs.has_sockets() || policy {
         with_net(|net| {
-            fs.sockets().for_each(|h| {
+            for h in fs.sockets() {
                 net.forget(h, id);
                 net.release(h);
-            });
+            }
             if policy {
                 net.drop_network(id);
                 POLICIES.store(net.has_policies(), Ordering::Release);

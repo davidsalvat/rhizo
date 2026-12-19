@@ -22,7 +22,8 @@ use alloc::vec::Vec;
 use rhizo_cap::limits::CELLS_MAX;
 use rhizo_cell::elf::Machine;
 
-const MAGIC: &[u8; 8] = b"RHZBNDL1";
+/// The first bytes of every bundle (a snapshot's are its own).
+pub const MAGIC: &[u8; 8] = b"RHZBNDL1";
 /// Bundle format version written and read by this code.
 pub const VERSION: u32 = 1;
 const HEADER: usize = 20;
