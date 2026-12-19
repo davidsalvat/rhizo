@@ -55,6 +55,7 @@ impl Net {
         if self.ends.len() <= i {
             self.ends.resize(i + 1, NO_SOCKET);
         }
+        self.by_grant.try_reserve(1).map_err(|_| Error::TooMany)?;
         let mut s = Socket::new(
             Family::Unix,
             Type::SeqPacket,
@@ -69,6 +70,9 @@ impl Net {
         };
         let h = self.insert(s)?;
         self.ends[i] = h;
+        rhizo_cap::put(&mut self.by_grant, (grant, h));
+        #[cfg(test)]
+        self.check().expect("the sockets by grant");
         Ok(h)
     }
 
@@ -228,7 +232,8 @@ impl Net {
     /// object: its sockets read as closed from now on (reads 0, writes
     /// `EPIPE`), and its endpoint closes if no other socket holds it. The
     /// endpoints the kernel held through it, a cell handle, close: its
-    /// observe streams end.
+    /// observe streams end. Its sockets are found by index, in the order of
+    /// their handles (change `grant-gone-index`); it allocates nothing.
     pub fn grant_gone(&mut self, grant: u32) {
         let mut i = 0;
         while let Some(x) = self.held.get(i) {
@@ -238,19 +243,13 @@ impl Net {
                 i += 1;
             }
         }
-        for h in 0..self.sockets.len() as Handle {
-            let Ok(&State::Endpoint {
-                end,
-                grant: g,
-                next,
-                ..
-            }) = self.get(h).map(|s| &s.state)
-            else {
+        // One at a time: closing an endpoint may release sockets in flight,
+        // which leave the index as they close.
+        while let Some(&(_, h)) = rhizo_cap::under(&self.by_grant, grant).first() {
+            rhizo_cap::take(&mut self.by_grant, (grant, h));
+            let Ok(&State::Endpoint { end, next, .. }) = self.get(h).map(|s| &s.state) else {
                 continue;
             };
-            if g != grant {
-                continue;
-            }
             if let Ok(s) = self.get_mut(h) {
                 s.state = State::Reset { pending: false };
                 s.eof = true;
@@ -258,6 +257,24 @@ impl Net {
             self.touch(h);
             self.leave_end(h, end, next);
         }
+        #[cfg(test)]
+        self.check().expect("the sockets by grant");
+    }
+
+    /// Checks that the endpoint sockets by grant are those a scan of every
+    /// socket finds (change `grant-gone-index`).
+    pub fn check(&self) -> core::result::Result<(), &'static str> {
+        let mut scanned: Vec<(u32, Handle)> = (0..self.sockets.len() as Handle)
+            .filter_map(|h| match self.get(h).ok()?.state {
+                State::Endpoint { grant, .. } => Some((grant, h)),
+                _ => None,
+            })
+            .collect();
+        scanned.sort_unstable();
+        if scanned != self.by_grant {
+            return Err("an endpoint socket off the index by grant");
+        }
+        Ok(())
     }
 
     /// Whether grants wait to be dropped ([`take_dropped`](Self::take_dropped)).
