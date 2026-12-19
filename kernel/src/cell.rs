@@ -66,6 +66,7 @@ mod snapshot;
 mod sockets;
 mod transfer;
 mod tree;
+mod views;
 
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use agent::*;
@@ -89,6 +90,7 @@ use services::*;
 use slice::*;
 pub use snapshot::*;
 pub use sockets::*;
+use views::*;
 
 /// How long a snapshot transfer through the network card may go without
 /// moving a byte.

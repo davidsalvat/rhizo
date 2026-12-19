@@ -68,9 +68,9 @@ impl Host {
         }
         sync_fp(&mut live, true);
         // Its handles first, while its sockets still hold their endpoints
-        // (format version 12, design D13 of `add-cell-hierarchy`).
+        // (format versions 12 and 13, design D13 of `add-cell-hierarchy`).
         let handles = match any_handles() {
-            true => self.handles_of(id, &live.fs.sockets().collect::<Vec<u32>>()),
+            true => self.handles_of(id, &live.fs),
             false => rhizo_snapshot::Handles::default(),
         };
         let (files, sockets) = export_sockets(&live.fs);
@@ -238,6 +238,12 @@ impl Host {
         } else if origin != 0 && any_handles() && self.tree.get().get(origin).is_some() {
             // A copy of a template (spec `fork`, what a copy holds).
             self.copy_handles(origin, &[], core::slice::from_mut(&mut live));
+        }
+        // Live mount points no view came back to (format version 13,
+        // design D11): plain directories, holding the files of a volume it
+        // owned.
+        if live.fs.has_detached() {
+            live.fs.forget_detached();
         }
         live.demand.lazy = (lazy.left > 0).then_some(lazy);
         live.demand.wx = wx;
@@ -428,17 +434,13 @@ impl Host {
         let _p = cost::scope(Part::Spawn);
         // Its cell handles, for a host binding their labels at a load;
         // its endpoints read as reset in what it restores.
-        let ends: Vec<u32> = match any_handles() {
-            true => self
-                .templates
-                .iter()
-                .find(|(c, ..)| c.id == id)?
-                .1
-                .sockets()
-                .collect(),
-            false => Vec::new(),
+        let handles = match any_handles() {
+            true => {
+                let fs = self.templates.iter().find(|(c, ..)| c.id == id)?.1.clone();
+                self.handles_of(id, &fs)
+            }
+            false => rhizo_snapshot::Handles::default(),
         };
-        let handles = self.handles_of(id, &ends);
         let (cell, fs, wx) = self.templates.iter().find(|(c, ..)| c.id == id)?;
         let mut bytes = 0;
         PageTable::<Format>::from_root(cell.root)

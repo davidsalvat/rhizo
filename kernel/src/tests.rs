@@ -54,6 +54,7 @@ mod smp;
 mod snapshots;
 mod stack;
 mod threads;
+mod views;
 mod wasm;
 
 use boot::*;
@@ -82,6 +83,7 @@ const AREAS: &[&[TestCase]] = &[
     collusion::ALL,
     handles::ALL,
     hostile::ALL,
+    views::ALL,
     sharing::ALL,
     shares::ALL,
     micropython::ALL,

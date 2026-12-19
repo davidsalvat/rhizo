@@ -536,7 +536,8 @@ impl Server {
                     )),
                 }
             }
-            Request::Save { cell, host } => self.save(cell, host),
+            Request::Save { cell, host } => self.save(cell, host, false),
+            Request::SaveViews { cell, host } => self.save(cell, host, true),
             Request::SaveTree { cell, host } => self.save_tree(cell, host),
             Request::Load {
                 size,
@@ -678,21 +679,34 @@ impl Server {
     }
 
     /// Sends the snapshot of suspended cell or template `target` to the
-    /// host (design D2 of `snapshots-on-disk`).
-    fn save(&mut self, target: u32, to: rhizo_control::Host) -> Outcome {
-        let bytes = match &self.entry(target)?.place {
+    /// host (design D2 of `snapshots-on-disk`), with the live views it
+    /// receives exported as snapshot views if `views` (design D11 of
+    /// `add-cell-hierarchy`).
+    fn save(&mut self, target: u32, to: rhizo_control::Host, views: bool) -> Outcome {
+        let full = || (Error::NoMemory, String::from("the file does not fit"));
+        let at = self
+            .cells
+            .iter()
+            .position(|e| e.id == target)
+            .ok_or((Error::NoCell, String::new()))?;
+        let bytes = match &self.cells[at].place {
             Place::Suspended(snapshot) => {
                 let size = snapshot.heap_bytes() as u64 + snapshot.shared_bytes();
                 if !cell::cells_may_take(size) {
-                    return Err((Error::NoMemory, String::from("the file does not fit")));
+                    return Err(full());
                 }
-                snapshot.export(&crate::memory::DirectMap, crate::arch::mem::crc32c)
+                match views {
+                    true => self.host.export_with_views(snapshot).ok_or_else(full)?,
+                    false => snapshot.export(&crate::memory::DirectMap, crate::arch::mem::crc32c),
+                }
             }
-            &Place::Template(template) => self
-                .host
-                .template_snapshot(template)
-                .ok_or((Error::NoMemory, String::from("the file does not fit")))?
-                .export(&crate::memory::DirectMap, crate::arch::mem::crc32c),
+            &Place::Template(template) => {
+                let snapshot = self.host.template_snapshot(template).ok_or_else(full)?;
+                match views {
+                    true => self.host.export_with_views(&snapshot).ok_or_else(full)?,
+                    false => snapshot.export(&crate::memory::DirectMap, crate::arch::mem::crc32c),
+                }
+            }
             _ => {
                 return Err((
                     Error::NotSuspended,
@@ -1121,6 +1135,7 @@ fn about(request: &Request) -> (&'static str, u32) {
         Request::Input { cell, .. } => ("input", *cell),
         Request::Save { cell, .. } => ("save", *cell),
         Request::SaveTree { cell, .. } => ("save --tree", *cell),
+        Request::SaveViews { cell, .. } => ("save --with-views", *cell),
         Request::Publish { cell, .. } => ("publish", *cell),
         Request::Withdraw(cell) => ("withdraw", *cell),
         Request::Grant { to, .. } => ("grant to", *to),

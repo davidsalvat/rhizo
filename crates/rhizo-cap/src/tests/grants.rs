@@ -1349,6 +1349,86 @@ proptest! {
     }
 }
 
+/// Design D8 and D11: a view's writers reach its readers. The host shares
+/// a view of cell 2 (egress `none`): a read-only view for a cell with
+/// egress `full` would let 2's files out and is refused; a read-write
+/// view for a cell without egress is taken, and then only a read-only
+/// one can reach the cell with egress. Cells grant no view.
+#[test]
+fn views_flow_from_writers_to_readers() {
+    let mut t = root();
+    child(&mut t, 2, 1, Egress::None, Egress::None);
+    child(&mut t, 3, 1, Egress::Full, Egress::Full);
+    child(&mut t, 4, 1, Egress::None, Egress::None);
+    let ch = Channels::new();
+    let mut g = Grants::new();
+    let h = Actor::Host;
+    let (view, rw) = (Object::View(7), Rights::READ | Rights::WRITE);
+    let own = g.grant(&t, &ch, h, view, ask(rw, 2)).unwrap();
+    let before = g.clone();
+    assert_eq!(
+        g.grant(&t, &ch, h, view, ask(Rights::READ, 3)),
+        Err(Error::Denied)
+    );
+    assert_eq!(g, before, "refusals change nothing");
+    assert_eq!(
+        g.grant(&t, &ch, Actor::Cell(1), view, ask(Rights::READ, 4)),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        g.grant(&t, &ch, h, view, ask(Rights::SEND, 4)),
+        Err(Error::Invalid)
+    );
+    g.grant(&t, &ch, h, view, ask(rw, 4)).unwrap();
+    g.check(&t, &ch).unwrap();
+    // With 2 reading only, the view is a way from 3 into it, not out.
+    g.revoke(&t, h, own, &mut |_, _| {}).unwrap();
+    g.grant(&t, &ch, h, view, ask(Rights::READ, 2)).unwrap();
+    assert_eq!(
+        g.grant(&t, &ch, h, view, ask(Rights::READ, 3)),
+        Err(Error::Denied),
+        "4 still writes"
+    );
+    assert_eq!(g.on(view).count(), 2);
+    g.check(&t, &ch).unwrap();
+}
+
+/// Design D11: copies share the live mounts of their source through
+/// grants derived from its own, revoked with it.
+#[test]
+fn copies_share_views() {
+    let mut t = root();
+    child(&mut t, 2, 1, Egress::None, Egress::None);
+    let ch = Channels::new();
+    let mut g = Grants::new();
+    let v = g
+        .grant(&t, &ch, Actor::Host, Object::View(1), ask(Rights::READ, 2))
+        .unwrap();
+    t.add_copies(2, &[5], &none, &mut |_, _, _| {}).unwrap();
+    let made = g.inherit(&t, 2, &[5]).unwrap();
+    assert_eq!(made.len(), 1);
+    let copy = g.get(made[0].2).unwrap();
+    assert_eq!((copy.object(), copy.holder()), (Object::View(1), 5));
+    assert_eq!((copy.parent(), copy.rights()), (Some(v), Rights::READ));
+    g.revoke(&t, Actor::Host, v, &mut |_, _| {}).unwrap();
+    assert_eq!(g.on(Object::View(1)).count(), 0);
+    g.check(&t, &ch).unwrap();
+}
+
+/// Design D8 and D11: a snapshot view is a flow from its owner to its
+/// receiver at the grant, checked like any edge and leaving no handle.
+#[test]
+fn snapshot_view_flow_is_checked() {
+    let mut t = root();
+    child(&mut t, 2, 1, Egress::None, Egress::None);
+    child(&mut t, 3, 1, Egress::Full, Egress::Full);
+    let g = Grants::new();
+    assert_eq!(g.admits_flow(&t, 2, 3), Err(Error::Denied));
+    assert_eq!(g.admits_flow(&t, 3, 2), Ok(()));
+    assert_eq!(g.admits_flow(&t, 2, 99), Err(Error::NotFound));
+    assert_eq!(g.iter().count(), 0);
+}
+
 /// Whether some grant of `g` has control flowing up under `t`, by a scan
 /// of the whole table.
 fn control_flows_up(g: &Grants, t: &Tree) -> bool {

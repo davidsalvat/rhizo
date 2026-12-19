@@ -97,6 +97,30 @@ impl Host {
             .unwrap_or(false)
     }
 
+    /// The contents of file `path` in live cell `id`'s files, as the cell
+    /// reads them (through its views); `None` if the cell is not live.
+    #[cfg(feature = "ktest")]
+    pub fn read_file(&mut self, id: u32, path: &[u8]) -> Option<rhizo_fs::Result<Vec<u8>>> {
+        self.with_live(id, |l| {
+            let flags = rhizo_fs::OpenFlags {
+                read: true,
+                ..rhizo_fs::OpenFlags::default()
+            };
+            let fd = l.fs.open(None, path, flags, 0)?;
+            let mut out = Vec::new();
+            let mut buf = [0u8; 256];
+            let read = loop {
+                match l.fs.read(fd, &mut buf, Some(out.len() as u64)) {
+                    Ok(0) => break Ok(out),
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Err(e) => break Err(e),
+                }
+            };
+            l.fs.close(fd)?;
+            read
+        })
+    }
+
     /// Writes `data` into live cell `id`'s standard input from the host, or
     /// closes the host's end of it when `data` is `None` (spec
     /// `control-plane`, design D3 of `add-interactive-chat`), then wakes

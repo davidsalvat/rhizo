@@ -374,18 +374,27 @@ impl Host {
     /// Revokes grant `g` and everything derived from it at `by`'s request
     /// (design D9: the host any grant, a cell those granted in its
     /// subtree): channel endpoints read as reset, cell handles refuse
-    /// operations with `EACCES`, and what was opened through them ends.
+    /// operations with `EACCES`, and what was opened through them ends;
+    /// live views are unmounted, and a view whose owner's grant goes ends
+    /// (design D11).
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn revoke(&mut self, by: Actor, g: u32) -> Result<(), CapError> {
-        self.with_handles(|net, tree, grants| {
-            let mut gone = Vec::new();
-            grants.revoke(tree, by, g, &mut |id, _| gone.push(id))?;
+        let views = self.with_handles(|net, tree, grants| {
+            let (mut gone, mut views) = (Vec::new(), Vec::new());
+            grants.revoke(tree, by, g, &mut |id, x| match view_gone(x) {
+                Some(v) => views.push(v),
+                None => gone.push(id),
+            })?;
             gone.into_iter().for_each(|id| net.grant_gone(id));
-            Ok(())
-        })
+            Ok(views)
+        })?;
+        if !views.is_empty() {
+            self.views_gone(&views);
+        }
+        Ok(())
     }
 
     /// Makes a channel between live cells `a` and `b` and grants each one
@@ -560,16 +569,20 @@ impl Host {
             return;
         }
         let last = last_word(ending);
-        self.with_handles(|net, _, grants| {
+        let views = self.with_handles(|net, _, grants| {
             // Its observers' last word first, before their handles go.
             net.cell_ended(id, &last);
             // The handles on it are revoked; of those it held, cell
             // handles are dropped (what was opened through them stays
-            // until closed) and channel endpoints read as closed.
-            let mut gone = Vec::new();
-            grants.cell_gone(id, &mut |g, x| {
-                let dropped = x.holder() == id && matches!(x.object(), Object::Cell(_));
-                gone.push((g, dropped));
+            // until closed), channel endpoints read as closed, and the
+            // views it owned end (design D11).
+            let (mut gone, mut views) = (Vec::new(), Vec::new());
+            grants.cell_gone(id, &mut |g, x| match view_gone(x) {
+                Some(v) => views.push(v),
+                None => {
+                    let dropped = x.holder() == id && matches!(x.object(), Object::Cell(_));
+                    gone.push((g, dropped));
+                }
             });
             for (g, dropped) in gone {
                 match dropped {
@@ -578,7 +591,11 @@ impl Host {
                 }
             }
             OBSERVED.store(net.observed(), Ordering::Relaxed);
+            views
         });
+        if !views.is_empty() {
+            self.views_gone(&views);
+        }
     }
 }
 

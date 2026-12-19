@@ -1,0 +1,298 @@
+//! Shared file views (spec `files`, tasks 3.3 and 3.4 of
+//! `add-cell-hierarchy`, design D11): snapshot views and live views the
+//! host grants, across suspend, resume, fork, export and revocation, and
+//! hostile cells that try to climb out of a view, write through a
+//! read-only one, or signal through names. The cell is
+//! `cells/src/bin/viewer.rs`.
+
+use super::handles::until_printed;
+use super::*;
+use rhizo_cap::{Actor, Error as CapError, Object};
+
+/// This area's tests, in execution order.
+pub(super) const ALL: &[TestCase] = &[
+    ktest_case!(views_across_suspend_and_fork),
+    ktest_case!(renames_do_not_signal),
+    ktest_case!(climb_out_of_a_view),
+    ktest_case!(write_through_read_only),
+];
+
+const MIB: u64 = 1 << 20;
+
+/// File `path` of live cell `id`, as it reads it.
+fn read(host: &mut Host, id: u32, path: &str) -> Result<Vec<u8>, rhizo_fs::Error> {
+    host.read_file(id, path.as_bytes())
+        .unwrap_or_else(|| panic!("cell {id} is not live"))
+}
+
+/// `snapshot` through its bytes, as a file the host loads.
+fn loaded(bytes: Vec<u8>) -> Snapshot {
+    Snapshot::from_bytes(bytes, arch::user::MACHINE, arch::mem::crc32c).expect("valid")
+}
+
+/// Whether the cell `snapshot` holds received something from another cell
+/// (its sticky bit, design D22).
+fn exposed(snapshot: &Snapshot) -> bool {
+    snapshot.tree().exposed
+}
+
+/// Spec `files`, "Dataset handed over" and "Shared work directory", and
+/// spec `snapshots` (format version 13): a snapshot view keeps what it
+/// was given and refuses writes; a live view shares its owner's files
+/// both ways (read-only for a reader), and its room, from its owner's
+/// budget, bounds a receiver's writes. Both follow a receiver into its
+/// copies and through suspend and resume, and the owner through its own
+/// suspend; a viewer's exported snapshot holds its mount points empty,
+/// or with `--with-views` the view as it was, read-only. Revoking a
+/// receiver's grant empties its view and its copies'; the owner's end
+/// ends the view. Receiving a view sets a cell's sticky bit.
+fn views_across_suspend_and_fork() {
+    let mut host = Host::new();
+    let owner = spawn(&mut host, "idle", &[]);
+    let receiver = spawn(&mut host, "idle", &[]);
+    let reader = spawn(&mut host, "idle", &[]);
+    let alone = spawn(&mut host, "idle", &[]);
+    for id in [owner, receiver, reader, alone] {
+        until_printed(&mut host, id, "idle\n");
+    }
+    assert!(host.write_file(owner, b"/work/a", b"A"));
+    assert!(host.write_file(owner, b"/data/d", b"D"));
+    assert!(host.write_file(owner, b"/small/s", b"S"));
+    let v = host.share_view(owner, b"/work", MIB).expect("shared");
+    assert_eq!(
+        host.share_view(owner, b"/work", MIB),
+        Ok(v),
+        "the same view"
+    );
+    let g = host
+        .grant_view(v, receiver, b"/w", true, b"work")
+        .expect("granted");
+    assert_eq!(
+        host.grant_view(v, receiver, b"/w2", false, b"again"),
+        Err(CapError::Exists)
+    );
+    assert_eq!(
+        host.grant_view(v, reader, b"/r", false, b""),
+        Err(CapError::Invalid)
+    );
+    host.grant_view(v, reader, b"/r", false, b"work")
+        .expect("granted to the reader");
+    host.grant_snapshot_view(owner, b"/data", receiver, b"/snap")
+        .expect("a snapshot view");
+
+    // Live: each holder sees the others' writes at once; the reader only
+    // reads.
+    assert!(host.write_file(receiver, b"/w/b", b"B"));
+    assert_eq!(read(&mut host, owner, "/work/b"), Ok(b"B".to_vec()));
+    assert_eq!(read(&mut host, reader, "/r/b"), Ok(b"B".to_vec()));
+    assert!(!host.write_file(reader, b"/r/c", b"C"));
+    // Snapshot: the owner's change does not reach it, and it is read-only.
+    assert!(host.write_file(owner, b"/data/d", b"D2"));
+    assert_eq!(read(&mut host, receiver, "/snap/d"), Ok(b"D".to_vec()));
+    assert!(!host.write_file(receiver, b"/snap/e", b"E"));
+    // The room set aside bounds what a receiver writes.
+    let small = host
+        .share_view(owner, b"/small", 16 * 1024)
+        .expect("shared");
+    host.grant_view(small, receiver, b"/tiny", true, b"tiny")
+        .expect("granted");
+    assert!(host.write_file(receiver, b"/tiny/t", b"T"));
+    assert_eq!(read(&mut host, owner, "/small/t"), Ok(b"T".to_vec()));
+    // A write past it is cut short where the room ends.
+    host.write_file(receiver, b"/tiny/big", &[7; 64 * 1024]);
+    let big = read(&mut host, owner, "/small/big").map(|b| b.len());
+    assert!(big.is_ok_and(|n| n < 16 * 1024), "{big:?}");
+
+    // A copy of the receiver shares its live view and keeps its snapshot
+    // view, under a grant derived from its own.
+    let copy = host.fork(receiver, 1).expect("forked")[0];
+    assert!(host.held(copy).iter().any(|&(_, o)| o == Object::View(v)));
+    assert!(host.write_file(copy, b"/w/c", b"C"));
+    assert_eq!(read(&mut host, owner, "/work/c"), Ok(b"C".to_vec()));
+    assert_eq!(read(&mut host, copy, "/snap/d"), Ok(b"D".to_vec()));
+
+    // The receiver suspended and resumed: its views come back where they
+    // were, the live one with what was written meanwhile.
+    let snapshot = host.suspend(receiver).expect("suspended");
+    assert!(exposed(&snapshot));
+    assert!(host.write_file(owner, b"/work/d", b"meanwhile"));
+    let receiver = host
+        .resume(snapshot, Resume::Eager, true, true)
+        .expect("resumed");
+    assert_eq!(read(&mut host, receiver, "/w/d"), Ok(b"meanwhile".to_vec()));
+    assert!(host.write_file(receiver, b"/w/e", b"E"));
+    assert_eq!(read(&mut host, owner, "/work/e"), Ok(b"E".to_vec()));
+    assert_eq!(read(&mut host, receiver, "/snap/d"), Ok(b"D".to_vec()));
+    assert!(!host.write_file(receiver, b"/snap/e", b"E"));
+
+    // The owner suspended: the receivers keep the volume; resumed, it
+    // owns it again.
+    let snapshot = host.suspend(owner).expect("suspended");
+    assert!(exposed(&snapshot), "a writer's files reach it");
+    assert!(host.write_file(receiver, b"/w/f", b"F"));
+    let owner = host
+        .resume(snapshot, Resume::Eager, true, true)
+        .expect("resumed");
+    assert_eq!(read(&mut host, owner, "/work/f"), Ok(b"F".to_vec()));
+    assert!(host.write_file(owner, b"/work/g", b"G"));
+    assert_eq!(read(&mut host, receiver, "/w/g"), Ok(b"G".to_vec()));
+
+    // Exported: loaded from bytes, a viewer holds no live view (its mount
+    // point empty, its snapshot view kept); with its views, a read-only
+    // copy of the volume as it was.
+    let snapshot = host.suspend(receiver).expect("suspended");
+    let plain = loaded(snapshot.export(&DirectMap, arch::mem::crc32c));
+    let with = loaded(host.export_with_views(&snapshot).expect("exported"));
+    let plain = host
+        .resume(plain, Resume::Eager, true, true)
+        .expect("loaded");
+    assert_eq!(
+        read(&mut host, plain, "/w/a"),
+        Err(rhizo_fs::Error::NotFound)
+    );
+    assert_eq!(read(&mut host, plain, "/snap/d"), Ok(b"D".to_vec()));
+    let with = host
+        .resume(with, Resume::Eager, true, true)
+        .expect("loaded");
+    assert!(host.write_file(owner, b"/work/a", b"after the save"));
+    assert_eq!(read(&mut host, with, "/w/a"), Ok(b"A".to_vec()));
+    assert_eq!(read(&mut host, with, "/w/g"), Ok(b"G".to_vec()));
+    assert!(!host.write_file(with, b"/w/h", b"H"));
+    let receiver = host
+        .resume(snapshot, Resume::Eager, true, true)
+        .expect("resumed");
+    assert_eq!(
+        read(&mut host, receiver, "/w/a"),
+        Ok(b"after the save".to_vec())
+    );
+
+    // An owner's export holds the volume's files as its own.
+    let snapshot = host.suspend(owner).expect("suspended");
+    let own = loaded(snapshot.export(&DirectMap, arch::mem::crc32c));
+    let own = host.resume(own, Resume::Eager, true, true).expect("loaded");
+    assert_eq!(read(&mut host, own, "/work/b"), Ok(b"B".to_vec()));
+    assert!(host.write_file(own, b"/work/b", b"private"));
+    let owner = host
+        .resume(snapshot, Resume::Eager, true, true)
+        .expect("resumed");
+    assert_eq!(read(&mut host, receiver, "/w/b"), Ok(b"B".to_vec()));
+
+    // Revoked: the receiver's view and its copy's (derived) are empty.
+    host.revoke(Actor::Host, g).expect("revoked");
+    for id in [receiver, copy] {
+        assert_eq!(read(&mut host, id, "/w/a"), Err(rhizo_fs::Error::NotFound));
+    }
+    assert_eq!(
+        read(&mut host, reader, "/r/a"),
+        Ok(b"after the save".to_vec())
+    );
+    // The owner's end ends the view.
+    assert!(host.kill(owner));
+    assert_eq!(
+        read(&mut host, reader, "/r/a"),
+        Err(rhizo_fs::Error::NotFound)
+    );
+    let snapshot = host.suspend(alone).expect("suspended");
+    assert!(!exposed(&snapshot), "a cell given no view");
+    for id in [receiver, reader, copy, plain, with, own] {
+        assert!(host.kill(id));
+    }
+}
+
+/// Spec `files`, "Renames do not signal": a cell renaming, creating and
+/// removing names in a loop, and another with no view of its files
+/// listing and looking up the same paths in its own tree, at once: the
+/// second's listings never change.
+fn renames_do_not_signal() {
+    let mut host = Host::new();
+    let churn = spawn(&mut host, "viewer", &[b"churn", b"200"]);
+    let watch = spawn(&mut host, "viewer", &[b"watch", b"200"]);
+    host.run(|h| h.finished(churn).is_some() && h.finished(watch).is_some());
+    assert_eq!(ended(&host, churn), (Ending::Exit(0), "churned\n".into()));
+    assert_eq!(
+        ended(&host, watch),
+        (Ending::Exit(0), "listings unchanged\n".into())
+    );
+}
+
+/// An owner with `/work` (`a`, `sub/b`) shared as a live view, `/data`
+/// (`a`, `sub`) and `/secret`, idle.
+fn owner(host: &mut Host) -> u32 {
+    let owner = spawn(host, "idle", &[]);
+    until_printed(host, owner, "idle\n");
+    for (path, data) in [
+        (&b"/work/a"[..], &b"A"[..]),
+        (b"/work/sub/b", b"B"),
+        (b"/data/a", b"DA"),
+        (b"/data/sub/b", b"DB"),
+        (b"/secret", b"the owner's"),
+    ] {
+        assert!(host.write_file(owner, path, data));
+    }
+    owner
+}
+
+/// Spec `files`, "Climbing out": a receiver opening `../../secret` from
+/// the root of a live view and of a snapshot view finds nothing outside
+/// them (neither its own `/secret` nor the owner's), and renaming across
+/// either view's edge fails with `EXDEV`.
+fn climb_out_of_a_view() {
+    let mut host = Host::new();
+    let owner = owner(&mut host);
+    let mut files = crate::cell::no_files();
+    files
+        .put_file(b"/secret", b"the receiver's")
+        .expect("a file");
+    let climber = host
+        .spawn_with_files(
+            crate::cell::test_image("viewer"),
+            &[b"viewer", b"climb"],
+            files,
+            true,
+            true,
+        )
+        .expect("spawn");
+    let v = host.share_view(owner, b"/work", MIB).expect("shared");
+    host.grant_view(v, climber, b"/v", true, b"work")
+        .expect("granted");
+    host.grant_snapshot_view(owner, b"/data", climber, b"/s")
+        .expect("a snapshot view");
+    host.run(|h| h.finished(climber).is_some());
+    assert_eq!(
+        ended(&host, climber),
+        (Ending::Exit(0), "climb ok\n".into())
+    );
+    assert_eq!(
+        read(&mut host, owner, "/secret"),
+        Ok(b"the owner's".to_vec())
+    );
+    assert_eq!(read(&mut host, owner, "/work/a"), Ok(b"A".to_vec()));
+    assert!(host.kill(owner));
+}
+
+/// Spec `files`, "Shared work directory" and "Dataset handed over": a
+/// receiver of a read-only live view and of a snapshot view can neither
+/// write, create, remove nor rename in them (`EROFS`), nor write through
+/// a descriptor opened for reading; the owner's files are as they were.
+fn write_through_read_only() {
+    let mut host = Host::new();
+    let owner = owner(&mut host);
+    let writer = spawn(&mut host, "viewer", &[b"read-only"]);
+    let v = host.share_view(owner, b"/work", MIB).expect("shared");
+    host.grant_view(v, writer, b"/r", false, b"work")
+        .expect("granted");
+    host.grant_snapshot_view(owner, b"/data", writer, b"/s")
+        .expect("a snapshot view");
+    host.run(|h| h.finished(writer).is_some());
+    assert_eq!(
+        ended(&host, writer),
+        (Ending::Exit(0), "read-only ok\n".into())
+    );
+    assert_eq!(read(&mut host, owner, "/work/a"), Ok(b"A".to_vec()));
+    assert_eq!(read(&mut host, owner, "/data/a"), Ok(b"DA".to_vec()));
+    assert_eq!(
+        read(&mut host, owner, "/work/new"),
+        Err(rhizo_fs::Error::NotFound)
+    );
+    assert!(host.kill(owner));
+}
