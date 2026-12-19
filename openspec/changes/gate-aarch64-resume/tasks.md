@@ -6,9 +6,9 @@
 
 ## 2. Gate
 
-- [ ] 2.1 `ci-arm` entries for `cell.pipe_rtt_insns`, `cell.loopback_rtt_insns`, `cell.tcp_resume_insns`, `cell.suspend_insns`, `cell.resume_insns`, `cell.resume_eager_insns` and `cell.resume_touch_insns` on `qemu-virt-icount`, from this change's `icount-aarch64` run (`bench-aarch64-medians`); verify the job's results hold all seven and the job passes with them, and `git diff bench/baseline.json` adds entries only
+- [x] 2.1 `ci-arm` entries for `cell.pipe_rtt_insns`, `cell.loopback_rtt_insns`, `cell.tcp_resume_insns`, `cell.suspend_insns`, `cell.resume_insns`, `cell.resume_eager_insns` and `cell.resume_touch_insns` on `qemu-virt-icount`, from this change's `icount-aarch64` run (`bench-aarch64-medians`); verify the job's results hold all seven and the job passes with them, and `git diff bench/baseline.json` adds entries only
 - [x] 2.2 `bench/README.md`: which AArch64 figures the time limit leaves out, and why; verify `cargo xtask check` (links)
 
 ## 3. Checks
 
-- [ ] 3.1 Verify `openspec validate gate-aarch64-resume --strict`, `cargo xtask check` and `cargo xtask ci`; report the `icount-aarch64` job's time against the run before this change
+- [x] 3.1 Verify `openspec validate gate-aarch64-resume --strict`, `cargo xtask check` and `cargo xtask ci`; report the `icount-aarch64` job's time against the run before this change
