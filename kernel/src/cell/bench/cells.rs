@@ -600,7 +600,7 @@ pub(super) fn crowd() -> [u64; 4] {
     };
     let talk = Rights::SEND | Rights::RECEIVE;
     let mut host = Host::new();
-    let mut idle = |host: &mut Host| {
+    let idle = |host: &mut Host| {
         let id = host
             .spawn(test_image("idle"), &[b"idle"], false, false)
             .expect("spawn idle");
