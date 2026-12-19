@@ -265,3 +265,37 @@ SHALL be a copy of the mapping cell's own, counted in its memory quota.
 #### Scenario: Memory pressure from another cell
 - **WHEN** a cell maps a page of its file, and another cell takes memory until it is refused
 - **THEN** the first cell's page stays kept
+
+### Requirement: A new cell maps only the stack it starts with
+A new cell's stack SHALL start with exactly the pages its initial stack
+(strings, `argv`, `envp`, the auxiliary vector) takes mapped: one page for
+a program with short arguments; the rest grows on demand. An initial stack
+that does not fit in 64 KiB SHALL be refused before any of its pages is
+mapped.
+
+#### Scenario: Only the stack pages the arguments take
+- **WHEN** the kernel spawns the same program with short arguments, with arguments that end one page lower and with arguments that end two pages lower
+- **THEN** the second and third cells are charged exactly one and two frames more than the first
+
+#### Scenario: Arguments over several pages
+- **WHEN** a program is started with arguments and an environment that span several pages
+- **THEN** it reads every string, pointer and auxiliary-vector entry as on Linux, and only the pages from its initial stack pointer to the top of the stack are mapped
+
+#### Scenario: Arguments too large
+- **WHEN** the initial stack would take more than 64 KiB
+- **THEN** the spawn fails as out of memory and no page of the stack is mapped
+
+### Requirement: Program headers read a word at a time
+When it validates an executable, the kernel SHALL read the fields of each
+ELF program header a whole word per field on both architectures, also
+where it is built with strict alignment (AArch64), whatever the alignment
+of the file in memory. The image or error a file parses to SHALL be the
+same as reading its bytes one at a time gives, for every input.
+
+#### Scenario: Same result at every alignment
+- **WHEN** valid and hostile ELF files, truncated anywhere and with random program-header counts, are parsed from all eight alignments in memory
+- **THEN** each parses to the same image or the same error at every alignment, and none makes parsing panic
+
+#### Scenario: Spawn on AArch64
+- **WHEN** `cell.spawn_insns` is measured on AArch64 under `-icount`
+- **THEN** it is lower than the 7,010 instructions measured before this change
