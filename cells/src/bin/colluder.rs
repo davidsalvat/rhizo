@@ -44,20 +44,18 @@
 use core::sync::atomic::AtomicU32;
 use rhizo_cells::{
     arg, check, join, local_port, loopback, now_ns, nr, number, print, read_full, sleep_ns,
-    spawn_thread, syscall, tcp_listen, tcp_socket, write_all, yield_now,
+    sleep_until, spawn_thread, syscall, tcp_listen, tcp_socket, write_all, yield_now,
 };
 
 #[cfg(target_arch = "aarch64")]
 mod more {
     pub const UNLINKAT: usize = 35;
     pub const RECVFROM: usize = 207;
-    pub const CLOCK_NANOSLEEP: usize = 115;
 }
 #[cfg(target_arch = "x86_64")]
 mod more {
     pub const UNLINKAT: usize = 263;
     pub const RECVFROM: usize = 45;
-    pub const CLOCK_NANOSLEEP: usize = 230;
 }
 
 const AT_FDCWD: usize = -100isize as usize;
@@ -661,12 +659,6 @@ fn bit(i: u64) -> bool {
     x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^= x >> 29;
     x & 1 == 1
-}
-
-fn sleep_until(at: u64) {
-    let ts = [(at / 1_000_000_000) as i64, (at % 1_000_000_000) as i64];
-    // CLOCK_MONOTONIC, TIMER_ABSTIME.
-    while syscall(more::CLOCK_NANOSLEEP, [1, 1, ts.as_ptr() as usize, 0, 0, 0]) != 0 {}
 }
 
 fn bits(start: u64, period: u64, n: u64) {
