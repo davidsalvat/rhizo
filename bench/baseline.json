@@ -272,7 +272,9 @@
       "workload.python_warm_us/rhizo/firecracker": 506.122,
       "workload.python_warm_us/rhizo/qemu-microvm": 518.891,
       "workload.python_warm_us/rhizo/qemu-q35": 501.731,
-      "workload.warm_insns/rhizo/qemu-microvm-icount": 66803.0
+      "workload.warm_insns/rhizo/qemu-microvm-icount": 66803.0,
+      "workload.wasm_cold_insns/rhizo/qemu-microvm-icount": 359411.0,
+      "workload.wasm_warm_insns/rhizo/qemu-microvm-icount": 119796.0
     },
     "ci-arm": {
       "breakdown.cell_loop.copy_insns/rhizo/qemu-virt-icount": 283872.0,
@@ -316,7 +318,9 @@
       "cell.switch_insns/rhizo/qemu-virt-icount": 756.0,
       "cell.switch_untagged_insns/rhizo/qemu-virt-icount": 759.0,
       "workload.cold_insns/rhizo/qemu-virt-icount": 36516304.0,
-      "workload.warm_insns/rhizo/qemu-virt-icount": 65088.0
+      "workload.warm_insns/rhizo/qemu-virt-icount": 65088.0,
+      "workload.wasm_cold_insns/rhizo/qemu-virt-icount": 450592.0,
+      "workload.wasm_warm_insns/rhizo/qemu-virt-icount": 173344.0
     },
     "dedicated": {}
   },

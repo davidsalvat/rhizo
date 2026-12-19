@@ -26,6 +26,8 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ),
     ("rhizo-workload", "cold_ns", "workload.cold"),
     ("rhizo-workload", "warm_ns", "workload.warm"),
+    ("rhizo-wasm", "cold_ns", "workload.wasm_cold"),
+    ("rhizo-wasm", "warm_ns", "workload.wasm_warm"),
     ("rhizo-python", "cold_ns", "workload.python_cold"),
     ("rhizo-python", "warm_ns", "workload.python_warm"),
     ("rhizo-cpython", "cold_ns", "workload.cpython_cold"),
