@@ -84,8 +84,12 @@ pub fn parse_line(line: &str) -> Result<Line, String> {
     })
 }
 
+fn rhizo(text: &str) -> String {
+    format!("[rhizo] {text}")
+}
+
 fn say(text: &str) {
-    println!("[rhizo] {text}");
+    println!("{}", rhizo(text));
 }
 
 /// The time split of one turn: the model's, then Rhizo's (everything
@@ -130,6 +134,20 @@ impl Queue {
         self.waiting -= 1;
         self.busy = true;
     }
+}
+
+/// The chat is done with its line: tells `queue` first, then prints
+/// `last`, the step's last output (if any), which announces the end of the
+/// step, so that a line typed once it shows is not queued (issues #175,
+/// #176). Whether another line already waits (then no prompt is shown for
+/// it), looked at after `last` is shown.
+fn finish(queue: &Mutex<Queue>, last: &str, out: &mut impl Write) -> bool {
+    queue.lock().unwrap().done();
+    if !last.is_empty() {
+        let _ = writeln!(out, "{last}");
+        let _ = out.flush();
+    }
+    queue.lock().unwrap().done()
 }
 
 /// Reads typed lines on a thread of their own and sends them, `None` at the
@@ -324,8 +342,9 @@ impl<'a> Session<'a> {
         let typed = std::io::stdin().is_terminal();
         let queue = Arc::new(Mutex::new(Queue::default()));
         let lines = typed_lines(queue.clone());
+        let mut last = String::new();
         loop {
-            let queued = queue.lock().unwrap().done();
+            let queued = finish(&queue, &last, &mut std::io::stdout());
             if typed && !queued {
                 print!("[{}]> ", self.current);
                 let _ = std::io::stdout().flush();
@@ -347,11 +366,8 @@ impl<'a> Session<'a> {
                 (true, false) => {}
             }
             let step = match parse_line(&line) {
-                Ok(Line::Nothing) => Ok(true),
-                Ok(Line::Help) => {
-                    println!("{HELP}");
-                    Ok(true)
-                }
+                Ok(Line::Nothing) => Ok(Some(String::new())),
+                Ok(Line::Help) => Ok(Some(HELP.to_string())),
                 Ok(Line::Say(text)) => self.turn(&text),
                 Ok(Line::Fork(k)) => self.fork(k),
                 Ok(Line::Branches) => self.list(),
@@ -392,47 +408,44 @@ impl<'a> Session<'a> {
                 }
                 Err(e) => Err(e),
             };
-            match step {
-                Ok(true) => {}
-                Ok(false) => return Ok(()),
-                Err(e) => say(&format!("error: {e}")),
-            }
+            last = match step {
+                Ok(Some(text)) => text,
+                Ok(None) => return Ok(()),
+                Err(e) => rhizo(&format!("error: {e}")),
+            };
         }
     }
 
-    /// One message and its answer; `false` if the branch ended.
-    fn turn(&mut self, text: &str) -> Result<bool, String> {
+    /// One message and its answer. Each step returns its last output, the
+    /// line that announces its end, for `talk` to print once the step is
+    /// done; `None` if the branch ended.
+    fn turn(&mut self, text: &str) -> Result<Option<String>, String> {
         let t0 = Instant::now();
         self.client.call(&Request::Input {
             cell: self.current,
             data: format!("{text}\n").into_bytes(),
         })?;
-        match self.wait(ChatTurn::parse)? {
-            Some(turn) => {
-                say(&turn_line(t0.elapsed().as_nanos() as u64, turn));
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+        Ok(self
+            .wait(ChatTurn::parse)?
+            .map(|turn| rhizo(&turn_line(t0.elapsed().as_nanos() as u64, turn))))
     }
 
-    fn fork(&mut self, k: u32) -> Result<bool, String> {
+    fn fork(&mut self, k: u32) -> Result<Option<String>, String> {
         let reply = self.client.call(&Request::fork(self.current, k))?;
         let Body::Cells(children) = &reply.body else {
             return Err(format!("unexpected reply {:?}", reply.body));
         };
         self.branches.extend(children);
-        say(&format!(
+        Ok(Some(rhizo(&format!(
             "forked cell {} into {children:?} (copy-on-write, the conversation shared) in {}; \
              still on {}",
             self.current,
             reply.timing(),
             self.current
-        ));
-        Ok(true)
+        ))))
     }
 
-    fn list(&mut self) -> Result<bool, String> {
+    fn list(&mut self) -> Result<Option<String>, String> {
         let reply = self.client.call(&Request::List)?;
         let Body::List(cells) = &reply.body else {
             return Err(format!("unexpected reply {:?}", reply.body));
@@ -445,23 +458,21 @@ impl<'a> Session<'a> {
             let mark = if b == self.current { '*' } else { ' ' };
             say(&format!("{mark} {b:<6} {state}"));
         }
-        say(&format!(
+        Ok(Some(rhizo(&format!(
             "{} branches, listed in {}",
             self.branches.len(),
             reply.timing()
-        ));
-        Ok(true)
+        ))))
     }
 
-    fn switch(&mut self, id: u32) -> Result<bool, String> {
+    fn switch(&mut self, id: u32) -> Result<Option<String>, String> {
         let resumed = self.wake(id)?;
         if !self.branches.contains(&id) {
             self.branches.push(id);
         }
         self.watch(id)?;
         self.current = id;
-        say(&format!("now talking to cell {id}{resumed}"));
-        Ok(true)
+        Ok(Some(rhizo(&format!("now talking to cell {id}{resumed}"))))
     }
 }
 
@@ -508,6 +519,58 @@ mod tests {
         queue.take();
         assert!(!queue.done(), "nothing waits: a prompt");
         assert!(!queue.typed(), "typed at the prompt again: sent at once");
+    }
+
+    /// An output that shows each line to the test and waits until the test
+    /// has looked before it goes on.
+    struct Shown {
+        line: Vec<u8>,
+        shown: mpsc::Sender<String>,
+        seen: Receiver<()>,
+    }
+
+    impl Write for Shown {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.line.extend_from_slice(bytes);
+            if self.line.ends_with(b"\n") {
+                let line = String::from_utf8(std::mem::take(&mut self.line)).unwrap();
+                self.shown.send(line).unwrap();
+                self.seen.recv().unwrap();
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_line_typed_once_the_end_of_a_turn_shows_is_not_queued() {
+        let queue = Arc::new(Mutex::new(Queue::default()));
+        assert!(!queue.lock().unwrap().typed());
+        queue.lock().unwrap().take();
+        let (shown_tx, shown) = mpsc::channel();
+        let (seen, seen_rx) = mpsc::channel();
+        let chat = {
+            let queue = queue.clone();
+            thread::spawn(move || {
+                let mut out = Shown {
+                    line: Vec::new(),
+                    shown: shown_tx,
+                    seen: seen_rx,
+                };
+                finish(&queue, "[rhizo] model 8.0 ms", &mut out)
+            })
+        };
+        assert_eq!(shown.recv().unwrap(), "[rhizo] model 8.0 ms\n");
+        // Typed the moment the end of the turn shows, before the chat goes on.
+        assert!(
+            !queue.lock().unwrap().typed(),
+            "typed once the turn's end shows: sent, not queued"
+        );
+        seen.send(()).unwrap();
+        assert!(chat.join().unwrap(), "the line typed waits: no prompt");
     }
 
     #[test]
