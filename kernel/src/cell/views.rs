@@ -63,11 +63,11 @@ fn volume(v: u32) -> Option<Volume> {
     VIEWS.with(|t| t.live.iter().find(|x| x.id == v).map(|x| x.volume.clone()))
 }
 
-/// Whether a live view was ever shared: until then, suspends and resumes
-/// do not look at the table.
+/// Whether any live view is shared: while none is, suspends and resumes
+/// do not look at the table. Changed with the table locked.
 static SHARED: AtomicBool = AtomicBool::new(false);
 
-/// Every live view's number and volume (none while no view was shared).
+/// Every live view's number and volume.
 pub(super) fn all_volumes() -> Vec<(u32, Volume)> {
     if !SHARED.load(Ordering::Relaxed) {
         return Vec::new();
@@ -128,8 +128,8 @@ impl Host {
     /// missing, `Invalid` for a receiver that is the owner or a path the
     /// files refuse (design D11, as built in tasks 3.1 and 3.2).
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(dead_code, reason = "used by in-kernel tests")
+        not(any(feature = "ktest", feature = "bench-cell")),
+        allow(dead_code, reason = "used by in-kernel tests and benchmarks")
     )]
     pub fn grant_snapshot_view(
         &mut self,
@@ -163,8 +163,8 @@ impl Host {
     /// `owner` holds the view's owner's grant. After that, the same view,
     /// its room as it was.
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(dead_code, reason = "used by in-kernel tests")
+        not(any(feature = "ktest", feature = "bench-cell")),
+        allow(dead_code, reason = "used by in-kernel tests and benchmarks")
     )]
     pub fn share_view(&mut self, owner: u32, path: &[u8], room: u64) -> Result<u32, CapError> {
         let volume = self
@@ -184,8 +184,8 @@ impl Host {
             return Ok(v);
         }
         volume.set_limit(volume.charged().saturating_add(room));
-        SHARED.store(true, Ordering::Relaxed);
         let v = VIEWS.with(|t| {
+            SHARED.store(true, Ordering::Relaxed);
             t.next += 1;
             t.live.push(View {
                 id: t.next,
@@ -217,8 +217,8 @@ impl Host {
     /// if it holds the view already, `Invalid` for no label or a mount
     /// point the files refuse.
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(dead_code, reason = "used by in-kernel tests")
+        not(any(feature = "ktest", feature = "bench-cell")),
+        allow(dead_code, reason = "used by in-kernel tests and benchmarks")
     )]
     pub fn grant_view(
         &mut self,
@@ -317,7 +317,11 @@ impl Host {
         });
         let Some(View { volume, room, .. }) = VIEWS.with(|t| {
             let at = t.live.iter().position(|x| x.id == v)?;
-            Some(t.live.swap_remove(at))
+            let view = t.live.swap_remove(at);
+            if t.live.is_empty() {
+                SHARED.store(false, Ordering::Relaxed);
+            }
+            Some(view)
         }) else {
             return;
         };

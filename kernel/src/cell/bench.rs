@@ -7,12 +7,14 @@ mod cells;
 mod multi_core;
 #[cfg(feature = "profile")]
 mod profile;
+mod views;
 mod workloads;
 
 use cells::*;
 use multi_core::*;
 #[cfg(feature = "profile")]
 use profile::*;
+use views::*;
 use workloads::*;
 
 /// `bench-cell`: spawns and runs the hello cell repeatedly and prints the
@@ -248,6 +250,13 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-crowd fork_ns={fork} kill_ns={kill} suspend_ns={suspend} resume_ns={resume} \
          end_ns={end} move_ns={moved}"
+    );
+    // Shared file views (task 3.5 of `add-cell-hierarchy`): before the
+    // runtimes, for the AArch64 runner.
+    let [grant, read, own] = views();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-view grant_ns={grant} read_ns={read} own_read_ns={own}"
     );
     // Before the figures below on purpose: the interpreter churns through
     // memory, and the figures after it must not depend on that (design D2

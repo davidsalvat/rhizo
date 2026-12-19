@@ -19,13 +19,17 @@
 //! - `watch N`: makes `/w/x`, then N times lists `/w` and looks up `/w/x`,
 //!   `/w/y` and `/w/z`, yielding each time: the listing must stay the
 //!   first one, `x` present and the others missing (another cell's names
-//!   never show); prints `listings unchanged`.
+//!   never show); prints `listings unchanged`;
+//! - `read`: sleeps until the host wakes it, then reads `/v/data` to its
+//!   end in 64 KiB reads, which must come to 1 MiB, and exits
+//!   (`cell.view_read_us` and `cell.own_read_us`: `/v` a live view, or its
+//!   own directory).
 //!
 //! Any other outcome prints what failed and exits with 1.
 #![no_std]
 #![no_main]
 
-use rhizo_cells::{arg, check, nr, number, print, syscall, yield_now};
+use rhizo_cells::{arg, check, nr, number, print, sleep_ns, syscall, yield_now};
 
 #[cfg(target_arch = "aarch64")]
 mod more {
@@ -223,6 +227,32 @@ fn watch(n: usize) {
     print(b"listings unchanged\n");
 }
 
+const CHUNK: usize = 64 << 10;
+
+static mut BUF: [u8; CHUNK] = [0; CHUNK];
+
+fn read() {
+    sleep_ns(3_600_000_000_000);
+    // SAFETY: single-threaded program; the only reference to BUF.
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
+    let fd = open_at(AT_FDCWD, b"/v/data\0", 0);
+    check(fd >= 0, "open /v/data");
+    let mut total = 0;
+    loop {
+        let n = syscall(
+            nr::READ,
+            [fd as usize, buf.as_mut_ptr() as usize, CHUNK, 0, 0, 0],
+        );
+        check(n >= 0, "read");
+        if n == 0 {
+            break;
+        }
+        total += n as usize;
+    }
+    check(total == 1 << 20, "1 MiB read");
+    close(fd);
+}
+
 fn main() -> i32 {
     let n = || arg(2).map_or(100, number);
     match arg(1) {
@@ -230,6 +260,7 @@ fn main() -> i32 {
         Some(b"read-only") => read_only(),
         Some(b"churn") => churn(n()),
         Some(b"watch") => watch(n()),
+        Some(b"read") => read(),
         _ => check(false, "mode"),
     }
     0

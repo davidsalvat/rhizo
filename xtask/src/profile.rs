@@ -56,6 +56,9 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-crowd", "resume_ns", "cell.crowded_resume"),
     ("rhizo-crowd", "end_ns", "cell.crowded_end"),
     ("rhizo-crowd", "move_ns", "cell.crowded_move"),
+    ("rhizo-view", "grant_ns", "cell.view_grant"),
+    ("rhizo-view", "read_ns", "cell.view_read"),
+    ("rhizo-view", "own_read_ns", "cell.own_read"),
     ("rhizo-ops", "cow_fault_ns", "cell.cow_fault"),
 ];
 
@@ -723,6 +726,14 @@ mod tests {
         );
         assert_eq!(find(&c, "cell.crowded_end_insns"), Some(6.0));
         assert_eq!(find(&c, "cell.crowded_move_insns"), Some(5.0));
+    }
+
+    #[test]
+    fn view_figures_are_counted() {
+        let c = counted("rhizo-view grant_ns=3 read_ns=2 own_read_ns=1\n", "insns");
+        assert_eq!(find(&c, "cell.view_grant_insns"), Some(3.0));
+        assert_eq!(find(&c, "cell.view_read_insns"), Some(2.0));
+        assert_eq!(find(&c, "cell.own_read_insns"), Some(1.0));
     }
 
     #[test]
