@@ -20,4 +20,4 @@
 
 ## 4. Checks
 
-- [ ] 4.1 Verify `openspec validate grant-gone-index --strict`, `cargo xtask check`, `cargo xtask ci` on both architectures and CI on the pull request
+- [x] 4.1 Verify `openspec validate grant-gone-index --strict`, `cargo xtask check`, `cargo xtask ci` on both architectures and CI on the pull request (#189, green at `bf83431`)
