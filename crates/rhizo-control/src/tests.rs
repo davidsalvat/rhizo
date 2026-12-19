@@ -981,7 +981,7 @@ fn save_tree_flag_is_checked() {
 /// Bytes of a default placement.
 const PLACEMENT_BYTES: usize = 1;
 
-fn bytes() -> impl Strategy<Value = Vec<u8>> {
+pub(crate) fn bytes() -> impl Strategy<Value = Vec<u8>> {
     proptest::collection::vec(any::<u8>(), 0..24)
 }
 
@@ -993,7 +993,7 @@ fn host() -> impl Strategy<Value = Host> {
     })
 }
 
-fn limits() -> impl Strategy<Value = Limits> {
+pub(crate) fn limits() -> impl Strategy<Value = Limits> {
     (any::<u64>(), any::<u64>(), any::<u32>(), any::<u32>()).prop_map(
         |(memory, cpu_ns, sockets, cells)| Limits {
             memory,
@@ -1004,7 +1004,7 @@ fn limits() -> impl Strategy<Value = Limits> {
     )
 }
 
-fn egress() -> impl Strategy<Value = Egress> {
+pub(crate) fn egress() -> impl Strategy<Value = Egress> {
     let rule = (
         0u8..3,
         any::<[u8; 4]>(),

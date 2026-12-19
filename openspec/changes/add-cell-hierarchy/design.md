@@ -1138,6 +1138,52 @@ language runtimes so the AArch64 instruction counts keep them.
   `cell.pipe_rtt_us`, `cell.loopback_rtt_us` and `cell.tcp_resume_us`,
   the four timings are reported and the instruction counts gated.
 
+**As built (task 4.1): the requests' encoding.** `rhizo_control::cell`
+holds a cell's requests and the kernel's replies; the kernel endpoint
+itself and what each request does come with task 4.2.
+
+- **One message, one frame.** A request is exactly one frame of the
+  current version (4) on the endpoint's sequenced-packet socket, with no
+  console text around it: a message cut short, with bytes after its
+  frame, or of another version is refused. Requests have kinds of their
+  own, `0x20` to `0x26` (`spawn`, `channel`, `derive`, `revoke`,
+  `narrow`, `reparent`, `promote`), which the host's decoder refuses as
+  unknown, and a host request read as a cell's is refused the same way,
+  so no version is spent: a cell request is never on the host's stream.
+  Replies are `done` (`0x81`), with the child's identifier for a
+  `spawn` and 0 otherwise, or `failed` (`0x82`) with a Linux error
+  number, which a program reports as it reports any system call's.
+- **Handles by position or by entry.** A request names a channel
+  endpoint by its position among the `SCM_RIGHTS` handles of its own
+  message, below the 16 a message carries, and a cell handle, which no
+  message carries (only endpoints travel, as built in task 2.4), by its
+  entry `/run/rhizo/cell/<label>`: never by a grant or cell number, so a
+  cell names nothing it does not hold, and the decoder refuses a position
+  past 16 before the kernel counts the message's handles. `reparent`
+  names its new parent the same way, or none for the requester itself.
+  What the kernel gives back follows the same split: a `spawn`'s control
+  handle is the requester's `cell/<label>` under the child's label, the
+  requester's end of a channel to the child comes with the reply and the
+  child's is its `chan/<label>`; `channel` replies both ends, and
+  `derive` replies an endpoint or, given a label, makes an entry.
+- **Five rights, as D9 lists them.** `narrow`, `reparent` and `promote`
+  all need the endpoint's `narrow` right: each moves or narrows a
+  descendant the requester already controls through a handle in the
+  message, so a separate right for each would only split one authority.
+  The rights are five bits of their own (`rhizo_control::cell::kernel`),
+  not bits of a grant's rights: the kernel endpoint is never sent,
+  derived or recorded as a grant (D9: it acts as its holder), and the
+  grant rights' 16 bits have four left.
+- **A child's request in full.** `spawn` carries its source (a fork of the
+  requester, the template a cell handle of the requester controls, or a
+  program path and arguments in the requester's files), label, limits,
+  egress and ceiling, `on_parent_end`, the rights of the child's own
+  kernel endpoint (none by default), the handles passed (handle, rights
+  at most, label) and, if asked, a channel to the child (its ends'
+  rights, the child's label for it). Decoding checks the shape and every
+  bit it can (kernel rights, a channel's rights, handle positions); the
+  kernel checks the rest against what the requester holds.
+
 ## D11. Shared file views (phase 3)
 
 `rhizo-fs` keeps one tree per cell, with blocks shared copy-on-write. There

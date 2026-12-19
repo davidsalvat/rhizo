@@ -1,0 +1,437 @@
+//! Requests a cell sends on its kernel endpoint, `/run/rhizo/kernel`
+//! (design D10 and D14 of `add-cell-hierarchy`), and the kernel's replies.
+//!
+//! The endpoint is a sequenced-packet channel whose peer is the kernel,
+//! acting for the cell: one message is one frame of this protocol's
+//! encoding, of [`VERSION`], whose kinds are those below and nothing else
+//! (a host request is no cell request). A request names the handles it
+//! uses ([`Ref`]) by their position among the channel endpoints its
+//! message carries as `SCM_RIGHTS`, or, for a cell handle, which no
+//! message carries, by its entry `/run/rhizo/cell/<label>`: never by a
+//! number of the kernel's, so it names nothing it does not hold. A reply
+//! carries the request's identifier, and the endpoints it gives as
+//! `SCM_RIGHTS` beside it.
+//!
+//! Each request needs one right of the endpoint ([`CellRequest::right`]),
+//! granted by the cell's creator. The bytes come from a cell, so decoding
+//! checks everything, never panics and never allocates more than it was
+//! given (design D3 of `add-control-plane`).
+
+use super::{
+    Egress, Error, HEADER_LEN, Limits, MAGIC, OnParentEnd, Reader, VERSION, Writer, rights,
+};
+use alloc::vec::Vec;
+
+/// Frame kinds of a cell's requests and of their replies.
+mod kind {
+    pub const SPAWN: u8 = 0x20;
+    pub const CHANNEL: u8 = 0x21;
+    pub const DERIVE: u8 = 0x22;
+    pub const REVOKE: u8 = 0x23;
+    pub const NARROW: u8 = 0x24;
+    pub const REPARENT: u8 = 0x25;
+    pub const PROMOTE: u8 = 0x26;
+    pub const DONE: u8 = 0x81;
+    pub const FAILED: u8 = 0x82;
+}
+
+/// The rights of a kernel endpoint (design D9), one bit each. A request
+/// needs one of them ([`CellRequest::right`]); decoding refuses any other
+/// bit where rights of an endpoint are given.
+pub mod kernel {
+    /// `spawn`: make a child.
+    pub const SPAWN: u8 = 1;
+    /// `channel`: make a channel.
+    pub const CHANNEL: u8 = 1 << 1;
+    /// `derive`: make a handle with fewer rights from one held.
+    pub const DERIVE: u8 = 1 << 2;
+    /// `revoke`: take back what was derived from a handle held.
+    pub const REVOKE: u8 = 1 << 3;
+    /// `narrow`, `reparent` and `promote`: change where a descendant is in
+    /// the tree or narrow what it may reach.
+    pub const NARROW: u8 = 1 << 4;
+    /// Every right of a kernel endpoint.
+    pub const ALL: u8 = SPAWN | CHANNEL | DERIVE | REVOKE | NARROW;
+}
+
+/// Most handles one message carries (the channels' bound, design D10): a
+/// request names a handle by its position among them, below this.
+pub const MESSAGE_HANDLES: u8 = 16;
+
+/// A handle a request names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ref {
+    /// The channel endpoint at this position among the message's
+    /// `SCM_RIGHTS` handles.
+    Sent(u8),
+    /// The requester's cell handle `/run/rhizo/cell/<label>`.
+    Cell(Vec<u8>),
+}
+
+/// What a child is made from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// A copy of the requester itself, as it is when the request arrives
+    /// (design D13, fork from inside).
+    Fork,
+    /// A copy of the template the requester's cell handle of this label
+    /// names, with the control right on it.
+    Template(Vec<u8>),
+    /// The program at `path` in the requester's own files, started with
+    /// `argv`, on a copy of those files.
+    Program { path: Vec<u8>, argv: Vec<Vec<u8>> },
+}
+
+/// A handle given to the child, derived with at most `rights` of its
+/// own, as its `/run/rhizo` entry `label` (`chan/` for an endpoint,
+/// `cell/` for a cell handle).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pass {
+    pub handle: Ref,
+    pub rights: u16,
+    pub label: Vec<u8>,
+}
+
+/// A channel between a requester and its new child: the requester's end
+/// comes with the reply, the child's is its `chan/<label>`, each with
+/// `rights` ([`rights::CHANNEL`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub rights: u16,
+    pub label: Vec<u8>,
+}
+
+/// A child, made at a cell's request (design D14): placed under the
+/// requester, its limits carved from the requester's budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spawn {
+    pub source: Source,
+    /// Its label in the tree, `[A-Za-z0-9._-]`, which also names the
+    /// requester's control handle on it, `cell/<label>`.
+    pub label: Vec<u8>,
+    pub limits: Limits,
+    /// Its egress policy, within the requester's.
+    pub egress: Egress,
+    /// Its exposure ceiling; `None` takes the egress policy.
+    pub ceiling: Option<Egress>,
+    pub on_parent_end: OnParentEnd,
+    /// The rights of the child's own kernel endpoint, some of the
+    /// requester's ([`kernel`]); 0: the child gets none.
+    pub kernel: u8,
+    /// The handles the child gets, and no other.
+    pub pass: Vec<Pass>,
+    /// A channel to the child, if asked.
+    pub channel: Option<Link>,
+}
+
+/// A request a cell sends on its kernel endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CellRequest {
+    /// Make a child; replies its identifier as the requester sees it, and
+    /// the requester's end of the channel to it if one was asked for.
+    Spawn(Spawn),
+    /// Make a channel whose ends both go to the requester, each with
+    /// `rights` ([`rights::CHANNEL`]); replies the two ends.
+    Channel { rights: u16 },
+    /// A new handle on the object of `handle`, with at most `rights` of
+    /// its own: an endpoint replied, or, with a `label`, an entry of
+    /// `/run/rhizo` (`chan/` or `cell/`), as a cell handle must be.
+    Derive {
+        handle: Ref,
+        rights: u16,
+        label: Vec<u8>,
+    },
+    /// Revoke every grant derived from `handle`.
+    Revoke { handle: Ref },
+    /// Narrow the egress policy and ceiling of the descendant the cell
+    /// handle `cell` controls.
+    Narrow {
+        cell: Vec<u8>,
+        egress: Egress,
+        ceiling: Option<Egress>,
+    },
+    /// Move the descendant the cell handle `cell` controls under the cell
+    /// the handle `to` controls, or under the requester (`None`).
+    Reparent { cell: Vec<u8>, to: Option<Vec<u8>> },
+    /// Make the descendant the cell handle `cell` controls a root (design
+    /// D2).
+    Promote { cell: Vec<u8> },
+}
+
+impl CellRequest {
+    /// The right of the kernel endpoint this request needs ([`kernel`]).
+    pub fn right(&self) -> u8 {
+        match self {
+            CellRequest::Spawn(_) => kernel::SPAWN,
+            CellRequest::Channel { .. } => kernel::CHANNEL,
+            CellRequest::Derive { .. } => kernel::DERIVE,
+            CellRequest::Revoke { .. } => kernel::REVOKE,
+            CellRequest::Narrow { .. }
+            | CellRequest::Reparent { .. }
+            | CellRequest::Promote { .. } => kernel::NARROW,
+        }
+    }
+
+    /// The positions among the message's handles this request names:
+    /// each must be below the number of handles the message carries.
+    pub fn sent(&self) -> Vec<u8> {
+        let refs: Vec<&Ref> = match self {
+            CellRequest::Spawn(s) => s.pass.iter().map(|p| &p.handle).collect(),
+            CellRequest::Derive { handle, .. } | CellRequest::Revoke { handle } => {
+                alloc::vec![handle]
+            }
+            _ => Vec::new(),
+        };
+        refs.into_iter()
+            .filter_map(|r| match r {
+                Ref::Sent(h) => Some(*h),
+                Ref::Cell(_) => None,
+            })
+            .collect()
+    }
+
+    /// The frame of this request, with identifier `id`.
+    pub fn encode(&self, id: u32) -> Vec<u8> {
+        let mut w = Writer::default();
+        let kind = match self {
+            CellRequest::Spawn(s) => {
+                match &s.source {
+                    Source::Fork => w.u8(0),
+                    Source::Template(t) => w.u8(1).bytes(t),
+                    Source::Program { path, argv } => w.u8(2).bytes(path).list(argv, |w, a| {
+                        w.bytes(a);
+                    }),
+                };
+                w.bytes(&s.label)
+                    .limits(&s.limits)
+                    .egress(&s.egress)
+                    .ceiling(&s.ceiling)
+                    .u8(s.on_parent_end as u8)
+                    .u8(s.kernel)
+                    .list(&s.pass, |w, p| {
+                        w.handle(&p.handle).u16(p.rights).bytes(&p.label);
+                    });
+                match &s.channel {
+                    None => w.u8(0),
+                    Some(l) => w.u8(1).u16(l.rights).bytes(&l.label),
+                };
+                kind::SPAWN
+            }
+            CellRequest::Channel { rights } => {
+                w.u16(*rights);
+                kind::CHANNEL
+            }
+            CellRequest::Derive {
+                handle,
+                rights,
+                label,
+            } => {
+                w.handle(handle).u16(*rights).bytes(label);
+                kind::DERIVE
+            }
+            CellRequest::Revoke { handle } => {
+                w.handle(handle);
+                kind::REVOKE
+            }
+            CellRequest::Narrow {
+                cell,
+                egress,
+                ceiling,
+            } => {
+                w.bytes(cell).egress(egress).ceiling(ceiling);
+                kind::NARROW
+            }
+            CellRequest::Reparent { cell, to } => {
+                w.bytes(cell);
+                match to {
+                    None => w.u8(0),
+                    Some(t) => w.u8(1).bytes(t),
+                };
+                kind::REPARENT
+            }
+            CellRequest::Promote { cell } => {
+                w.bytes(cell);
+                kind::PROMOTE
+            }
+        };
+        super::encode_frame(kind, id, &w.0)
+    }
+
+    /// The request in `message`, one whole frame, with its identifier; or
+    /// why it is refused, with the identifier when its header had one:
+    /// [`Error::Version`] for another version, [`Error::UnknownKind`] for
+    /// a kind no cell sends, [`Error::Malformed`] for anything else that
+    /// does not read as a request, handles named past
+    /// [`MESSAGE_HANDLES`] and rights outside their kind's included.
+    pub fn decode(message: &[u8]) -> Result<(u32, Self), (u32, Error)> {
+        let (kind, id, payload) = frame(message)?;
+        let mut r = Reader(payload);
+        let request = read(kind, &mut r)
+            .and_then(|q| r.end().map(|()| q))
+            .map_err(|e| (id, e))?;
+        Ok((id, request))
+    }
+}
+
+impl Writer {
+    fn handle(&mut self, h: &Ref) -> &mut Self {
+        match h {
+            Ref::Sent(at) => self.u8(0).u8(*at),
+            Ref::Cell(label) => self.u8(1).bytes(label),
+        }
+    }
+}
+
+/// The kind, identifier and payload of `message`, which must be exactly
+/// one frame of [`VERSION`].
+fn frame(message: &[u8]) -> Result<(u8, u32, &[u8]), (u32, Error)> {
+    let Some((header, payload)) = message.split_at_checked(HEADER_LEN) else {
+        return Err((0, Error::Malformed));
+    };
+    if header[..2] != MAGIC {
+        return Err((0, Error::Malformed));
+    }
+    let id = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+    if header[2] != VERSION {
+        return Err((id, Error::Version));
+    }
+    if len as usize != payload.len() {
+        return Err((id, Error::Malformed));
+    }
+    Ok((header[3], id, payload))
+}
+
+/// A handle a request names.
+fn handle(r: &mut Reader<'_>) -> Result<Ref, Error> {
+    Ok(match r.u8()? {
+        0 => match r.u8()? {
+            h if h < MESSAGE_HANDLES => Ref::Sent(h),
+            _ => return Err(Error::Malformed),
+        },
+        1 => Ref::Cell(r.bytes()?),
+        _ => return Err(Error::Malformed),
+    })
+}
+
+/// The rights of a channel's end, none outside [`rights::CHANNEL`].
+fn channel_rights(r: &mut Reader<'_>) -> Result<u16, Error> {
+    match r.u16()? {
+        x if x & !rights::CHANNEL == 0 => Ok(x),
+        _ => Err(Error::Malformed),
+    }
+}
+
+/// The request of `kind` in `r`.
+fn read(kind: u8, r: &mut Reader<'_>) -> Result<CellRequest, Error> {
+    Ok(match kind {
+        kind::SPAWN => CellRequest::Spawn(Spawn {
+            source: match r.u8()? {
+                0 => Source::Fork,
+                1 => Source::Template(r.bytes()?),
+                2 => Source::Program {
+                    path: r.bytes()?,
+                    argv: r.list(Reader::bytes)?,
+                },
+                _ => return Err(Error::Malformed),
+            },
+            label: r.bytes()?,
+            limits: r.limits()?,
+            egress: r.egress()?,
+            ceiling: r.ceiling()?,
+            on_parent_end: match r.u8()? {
+                0 => OnParentEnd::Cascade,
+                1 => OnParentEnd::Promote,
+                _ => return Err(Error::Malformed),
+            },
+            kernel: match r.u8()? {
+                k if k & !kernel::ALL == 0 => k,
+                _ => return Err(Error::Malformed),
+            },
+            pass: r.list(|r| {
+                Ok(Pass {
+                    handle: handle(r)?,
+                    rights: r.u16()?,
+                    label: r.bytes()?,
+                })
+            })?,
+            channel: if r.flag()? {
+                Some(Link {
+                    rights: channel_rights(r)?,
+                    label: r.bytes()?,
+                })
+            } else {
+                None
+            },
+        }),
+        kind::CHANNEL => CellRequest::Channel {
+            rights: channel_rights(r)?,
+        },
+        kind::DERIVE => CellRequest::Derive {
+            handle: handle(r)?,
+            rights: r.u16()?,
+            label: r.bytes()?,
+        },
+        kind::REVOKE => CellRequest::Revoke { handle: handle(r)? },
+        kind::NARROW => CellRequest::Narrow {
+            cell: r.bytes()?,
+            egress: r.egress()?,
+            ceiling: r.ceiling()?,
+        },
+        kind::REPARENT => CellRequest::Reparent {
+            cell: r.bytes()?,
+            to: if r.flag()? { Some(r.bytes()?) } else { None },
+        },
+        kind::PROMOTE => CellRequest::Promote { cell: r.bytes()? },
+        _ => return Err(Error::UnknownKind),
+    })
+}
+
+/// The kernel's answer to a [`CellRequest`], with the request's
+/// identifier, and the handles it gives as `SCM_RIGHTS` beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellReply {
+    /// Done: for a `spawn`, the child's identifier as the requester sees
+    /// it (its `getpid`), 0 for every other request.
+    Done(u32),
+    /// Refused or failed, changing nothing (design D19), with the Linux
+    /// error number that says why (`EACCES` for a missing right, `EMLINK`
+    /// past the depth or a chain, `EMFILE` past the handles, `EBADMSG`
+    /// for a malformed request, ...).
+    Failed(u16),
+}
+
+impl CellReply {
+    /// The frame of this reply to request `id`.
+    pub fn encode(&self, id: u32) -> Vec<u8> {
+        let mut w = Writer::default();
+        let kind = match *self {
+            CellReply::Done(v) => {
+                w.u32(v);
+                kind::DONE
+            }
+            CellReply::Failed(errno) => {
+                w.u16(errno);
+                kind::FAILED
+            }
+        };
+        super::encode_frame(kind, id, &w.0)
+    }
+
+    /// The reply in `message`, one whole frame, with its identifier.
+    pub fn decode(message: &[u8]) -> Result<(u32, Self), Error> {
+        let (kind, id, payload) = frame(message).map_err(|(_, e)| e)?;
+        let mut r = Reader(payload);
+        let reply = match kind {
+            kind::DONE => CellReply::Done(r.u32()?),
+            kind::FAILED => CellReply::Failed(r.u16()?),
+            _ => return Err(Error::UnknownKind),
+        };
+        r.end()?;
+        Ok((id, reply))
+    }
+}
+
+#[cfg(test)]
+#[path = "cell_tests.rs"]
+mod cell_requests;
