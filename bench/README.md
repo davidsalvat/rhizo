@@ -219,6 +219,14 @@ or waits for a CPU (`settle_ns` in the breakdown line; a load that never
 gets there counts from its start). In CI the p99 went from 13 to 23 ms to
 about 3 ms on QEMU and Cloud Hypervisor, and from 400 ms to 7 ms on
 Firecracker, within 19 % between runs.
+Each worker keeps its operations one period apart from its first (change
+`fix-density-p99`). Once the load's pairs were two cells joined by a
+channel (task 2.8a of `add-cell-hierarchy`), a period counted from the
+end of the last operation let a busy queue bunch the `ping` workers: each
+round trip went through the queue three times, their operations ended
+together, and came due together one period later, a burst that grew the
+queue again every period. The p99 went from 0.1 to between 5.7 and 22 ms
+on the AMD EPYC 7763 runners.
 The agent turns are gated since `fix-ephemeral-ports`: they took
 1 s in most runs on Firecracker and Cloud Hypervisor, because each boot
 started its ephemeral ports at 32768, so its first connections reused

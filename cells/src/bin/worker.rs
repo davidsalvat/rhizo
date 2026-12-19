@@ -5,6 +5,8 @@
 //! and each fork starts at once. From its first wake it runs one operation
 //! every `PERIOD_MS` (the first after a random part of a period, so forks
 //! spread out) for `SECS` seconds, then prints `ops=N` and exits with 0.
+//! Its operations keep their times, one period apart from the first: one
+//! that waited for a CPU moves none of the next (change `fix-density-p99`).
 //! Any failed operation exits with 1. Modes:
 //!
 //! - `cpu`: 2,000 rounds of a xorshift generator;
@@ -21,7 +23,7 @@
 #![no_std]
 #![no_main]
 
-use rhizo_cells::{arg, check, now_ns, nr, number, print, sleep_ns, syscall};
+use rhizo_cells::{arg, check, now_ns, nr, number, print, sleep_ns, sleep_until, syscall};
 
 const AT_FDCWD: usize = -100isize as usize;
 const O_RDWR: usize = 2;
@@ -114,8 +116,10 @@ fn main() -> i32 {
         check(fd >= 0, "open");
         fd as usize
     });
-    let end = now_ns() + secs * 1_000_000_000;
-    sleep_ns(random() % period.max(1));
+    let start = now_ns();
+    let end = start + secs * 1_000_000_000;
+    let mut next = start + random() % period.max(1);
+    sleep_until(next);
     let (mut ops, mut seed) = (0u64, random());
     let mut msg = [0u8; 64];
     while now_ns() < end {
@@ -130,7 +134,8 @@ fn main() -> i32 {
             _ => seed = crunch(seed),
         }
         ops += 1;
-        sleep_ns(period);
+        next += period;
+        sleep_until(next);
     }
     if let Some(c) = peer {
         syscall(nr::CLOSE, [c, 0, 0, 0, 0, 0]);

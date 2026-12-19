@@ -18,6 +18,7 @@ pub mod nr {
     pub const GETPID: usize = 172;
     pub const SCHED_YIELD: usize = 124;
     pub const NANOSLEEP: usize = 101;
+    pub const CLOCK_NANOSLEEP: usize = 115;
     pub const OPENAT: usize = 56;
     pub const CLOSE: usize = 57;
     pub const READ: usize = 63;
@@ -58,6 +59,7 @@ pub mod nr {
     pub const GETPID: usize = 39;
     pub const SCHED_YIELD: usize = 24;
     pub const NANOSLEEP: usize = 35;
+    pub const CLOCK_NANOSLEEP: usize = 230;
     pub const OPENAT: usize = 257;
     pub const CLOSE: usize = 3;
     pub const READ: usize = 0;
@@ -159,6 +161,14 @@ pub fn yield_now() {
 pub fn sleep_ns(ns: u64) {
     let ts = [(ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64];
     syscall(nr::NANOSLEEP, [ts.as_ptr() as usize, 0, 0, 0, 0, 0]);
+}
+
+/// Sleeps until monotonic time `at` (nanoseconds, as [`now_ns`] reads it):
+/// at once if it has passed.
+pub fn sleep_until(at: u64) {
+    let ts = [(at / 1_000_000_000) as i64, (at % 1_000_000_000) as i64];
+    // CLOCK_MONOTONIC, TIMER_ABSTIME.
+    while syscall(nr::CLOCK_NANOSLEEP, [1, 1, ts.as_ptr() as usize, 0, 0, 0]) != 0 {}
 }
 
 /// Decimal number in `bytes` (0 if none).

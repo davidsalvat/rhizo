@@ -10,6 +10,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(memory_full_of_cells_is_refused_cleanly),
     ktest_case!(a_woken_cell_runs_at_once),
     ktest_case!(a_wake_before_the_sleep_is_kept),
+    ktest_case!(a_late_worker_keeps_its_schedule, 22),
     ktest_case!(a_wait_on_descriptors_keeps_no_time),
     ktest_case!(a_suspended_wait_on_descriptors_keeps_its_time_left, 40),
     ktest_case!(a_template_travels_as_bytes),
@@ -233,6 +234,39 @@ fn a_wake_before_the_sleep_is_kept() {
         }
     }
     assert_eq!(ended(&host, id), (Ending::Exit(0), "ready\nwoken\n".into()));
+}
+
+/// A `worker` kept from running keeps its schedule (change
+/// `fix-density-p99`): its operations stay one period apart from its first,
+/// so those it missed run at once and the next at its time. Counted from
+/// the end of the last operation instead, every wait for a CPU moved a
+/// worker's later operations, and the server load's busy queues bunched
+/// its workers into bursts that came back every period. Kept from running
+/// from 300 to 550 ms into 1 s of 100 ms periods, it still runs 10
+/// operations (9 if the last comes too close to its end), not 8.
+fn a_late_worker_keeps_its_schedule() {
+    const MS: u64 = 1_000_000;
+    let mut host = Host::new();
+    let id = spawn(&mut host, "worker", &[b"cpu", b"100", b"1"]);
+    while host.output(id) != Some(b"ready\n") {
+        host.step();
+    }
+    assert!(host.wake(id));
+    let woken = crate::cell::now_ns();
+    // Only this CPU's steps run cells: no step, no operation.
+    while crate::cell::now_ns() - woken < 300 * MS {
+        host.step();
+    }
+    while crate::cell::now_ns() - woken < 550 * MS {
+        crate::cell::timed_wait(10 * MS);
+    }
+    host.run(|h| h.finished(id).is_some());
+    let (ending, output) = ended(&host, id);
+    assert_eq!(ending, Ending::Exit(0), "{output}");
+    let ops = output
+        .strip_prefix("ready\nops=")
+        .and_then(|n| n.trim().parse::<u64>().ok());
+    assert!(matches!(ops, Some(9 | 10)), "{output}");
 }
 
 /// A wait on descriptors with a timeout (an hour in `epoll_pwait`, as
