@@ -238,10 +238,13 @@ pub(super) fn export_sockets(fs: &Fs) -> (Fs, Vec<rhizo_net::Record>) {
 }
 
 /// Makes the sockets of resumed cell `id` from its snapshot's records, in
-/// its network (its parked connections come back), and points its
-/// descriptors and Unix socket names at them. A socket that cannot be made
-/// at all is left out: its descriptor reads as reset.
-pub(super) fn import_sockets(fs: &mut Fs, records: &[rhizo_net::Record], id: u32) {
+/// its network (its parked connections come back, and its parked channel
+/// endpoints if `endpoints`: a snapshot of a cell suspended here, design
+/// D13 of `add-cell-hierarchy`; one loaded from bytes holds no handle, and
+/// its endpoints read as reset), and points its descriptors and Unix
+/// socket names at them. A socket that cannot be made at all is left out:
+/// its descriptor reads as reset.
+pub(super) fn import_sockets(fs: &mut Fs, records: &[rhizo_net::Record], id: u32, endpoints: bool) {
     if records.is_empty() {
         return;
     }
@@ -255,6 +258,9 @@ pub(super) fn import_sockets(fs: &mut Fs, records: &[rhizo_net::Record], id: u32
                 parked: None,
                 ..r.clone()
             };
+            // Only channel endpoints are parked sequenced-packet sockets.
+            let endpoint = !endpoints && r.ty == rhizo_net::Type::SeqPacket && r.parked.is_some();
+            let r = if endpoint { &reset } else { r };
             let made = net.import(r, id).or_else(|_| net.import(&reset, id));
             let (h, name) = made.unwrap_or((u32::MAX, None));
             handles.push(h);

@@ -1,17 +1,24 @@
 //! Cell handles (spec `cell-hierarchy`, task 2.5 of `add-cell-hierarchy`):
 //! the observe stream, input, channels opened through the message right
 //! and accepted on an inbox, control as authority over a cell, and the
-//! exposure check on promotion. The cells are `cells/src/bin/handles.rs`.
+//! exposure check on promotion; and across suspend, fork, load and
+//! bundles (specs `snapshots` and `fork`, task 2.6). The cells are
+//! `cells/src/bin/handles.rs`.
 
 use super::*;
 use crate::cell::no_files;
 use alloc::string::String;
-use rhizo_cap::{Actor, Egress, Error as CapError, HOST, Limits, OnParentEnd, Rights, Spec};
+use rhizo_cap::{
+    Actor, Egress, Error as CapError, HOST, Limits, Object, OnParentEnd, Rights, Spec,
+};
 use rhizo_cell::quota::Quota;
 use rhizo_control::{Item, Message, State};
 
 /// This area's tests, in execution order.
-pub(super) const ALL: &[TestCase] = &[ktest_case!(cell_handles)];
+pub(super) const ALL: &[TestCase] = &[
+    ktest_case!(cell_handles),
+    ktest_case!(handles_across_suspend_and_fork),
+];
 
 const MIB: u64 = 1 << 20;
 
@@ -305,5 +312,249 @@ fn promotion_keeps_exposure() {
     for cell in [root, child] {
         assert!(host.kill(cell));
     }
+    assert!(host.tree().is_empty());
+}
+
+/// A `handles` cell in `mode` whose standard input the host writes.
+fn handles_in(host: &mut Host, args: &[&[u8]]) -> u32 {
+    let mut files = no_files();
+    files.host_input().expect("standard input");
+    handles(host, files, args)
+}
+
+/// Runs `host` until live cell `id` printed `text`, then waits until it
+/// blocks again (a host operation then finds it where the text says).
+fn until_printed(host: &mut Host, id: u32, text: &str) {
+    host.run(|h| h.finished(id).is_some() || h.output(id).is_some_and(|o| o == text.as_bytes()));
+    if let Some(f) = host.finished(id) {
+        panic!(
+            "cell {id} ended ({:?}) before printing {text:?}: {:?}",
+            f.ending,
+            String::from_utf8_lossy(&f.output)
+        );
+    }
+    assert_eq!(host.output(id), Some(text.as_bytes()), "cell {id}");
+}
+
+/// Goes ahead: one line on cell `id`'s standard input.
+fn go(host: &mut Host, id: u32) {
+    assert!(matches!(host.input(id, Some(b"go\n")), Some(Ok(()))));
+}
+
+/// The endpoint grants cell `id` holds.
+fn endpoints(host: &mut Host, id: u32) -> Vec<u32> {
+    host.held(id)
+        .into_iter()
+        .filter(|(_, o)| matches!(o, Object::Endpoint(_)))
+        .map(|(g, _)| g)
+        .collect()
+}
+
+/// The tests of task 2.6, one cell group after the other.
+fn handles_across_suspend_and_fork() {
+    revoked_while_suspended();
+    cell_handles_across_suspend_and_load();
+    channel_to_a_tool_cell();
+    a_bundle_keeps_its_channels();
+}
+
+/// Spec `snapshots`, "Revoked while suspended": a cell holding two
+/// channel endpoints is suspended, one grant is revoked, and once resumed
+/// the other endpoint carries what was sent meanwhile while the revoked
+/// one reads end of file.
+fn revoked_while_suspended() {
+    let mut host = Host::new();
+    let peer = handles_in(&mut host, &[b"accept2"]);
+    let holder = handles_in(&mut host, &[b"pair", b"peer"]);
+    host.grant(Actor::Host, holder, peer, Rights::MESSAGE, b"peer")
+        .expect("message right");
+    until_printed(&mut host, holder, "a\n");
+    let a = endpoints(&mut host, holder);
+    assert_eq!(a.len(), 1, "one channel");
+    go(&mut host, holder);
+    until_printed(&mut host, holder, "a\nb\n");
+    until_printed(&mut host, peer, "accepted\n");
+    let b: Vec<u32> = endpoints(&mut host, holder)
+        .into_iter()
+        .filter(|g| !a.contains(g))
+        .collect();
+    assert_eq!(b.len(), 1, "a second channel");
+    let snapshot = host.suspend(holder).expect("suspended");
+    assert_eq!(
+        snapshot.handles().handles.len(),
+        3,
+        "two endpoints, one cell handle"
+    );
+    go(&mut host, peer);
+    host.run(|h| h.finished(peer).is_some());
+    assert_eq!(output(&host, peer), "accepted\nsent\n");
+    host.revoke(Actor::Host, b[0])
+        .expect("revoked while suspended");
+    let back = host
+        .resume(snapshot, crate::cell::Resume::Eager, true, false)
+        .expect("resumed");
+    go(&mut host, back);
+    host.run(|h| h.finished(back).is_some());
+    assert_eq!(output(&host, back), "a meanwhile\nb eof\n");
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `snapshots`: a cell handle comes back with a cell resumed by the
+/// boot that took it, and the handles on the cell follow it; loaded from
+/// bytes the cell holds none, unless the host binds its label.
+fn cell_handles_across_suspend_and_load() {
+    let mut host = Host::new();
+    let server = handles(&mut host, no_files(), &[b"serve"]);
+    let client = handles_in(&mut host, &[b"later", b"server"]);
+    host.grant(Actor::Host, client, server, Rights::MESSAGE, b"server")
+        .expect("message right");
+    host.grant(Actor::Host, server, client, Rights::OBSERVE, b"client")
+        .expect("the server's handle on its client");
+    host.run_until(crate::cell::now_ns() + 20_000_000, |_| false);
+    let snapshot = host.suspend(client).expect("suspended");
+    let bytes = snapshot.export(&crate::memory::DirectMap, crate::arch::mem::crc32c);
+    let back = host
+        .resume(snapshot, crate::cell::Resume::Lazy, true, false)
+        .expect("resumed");
+    go(&mut host, back);
+    host.run(|h| h.finished(back).is_some() && h.finished(server).is_some());
+    assert_eq!(output(&host, back), "reply pong\n", "its handle came back");
+    assert_eq!(
+        output(&host, server),
+        "peer client\ngot ping\nclosed\n",
+        "the server's handle followed it"
+    );
+    // Loaded from bytes: no handle, unless bound.
+    let load = |host: &mut Host| {
+        let snapshot = Snapshot::from_bytes(
+            bytes.clone(),
+            crate::arch::user::MACHINE,
+            crate::arch::mem::crc32c,
+        )
+        .expect("decoded");
+        let recorded = snapshot.handles();
+        let id = host
+            .resume(snapshot, crate::cell::Resume::Eager, true, false)
+            .expect("loaded");
+        (id, recorded)
+    };
+    let (loaded, _) = load(&mut host);
+    assert!(host.held(loaded).is_empty(), "no handle");
+    go(&mut host, loaded);
+    host.run(|h| h.finished(loaded).is_some());
+    assert_eq!(output(&host, loaded), "connect -2\n");
+    let server = handles(&mut host, no_files(), &[b"serve"]);
+    let (bound, recorded) = load(&mut host);
+    assert_eq!(
+        host.bind(bound, &recorded, b"elsewhere", server),
+        Err(CapError::NotFound),
+        "only a recorded label"
+    );
+    host.bind(bound, &recorded, b"server", server)
+        .expect("bound by the host");
+    go(&mut host, bound);
+    host.run(|h| h.finished(bound).is_some() && h.finished(server).is_some());
+    assert_eq!(output(&host, bound), "reply pong\n", "bound");
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `fork`, "Channel to a tool cell": the copy of an agent holding a
+/// channel to a tool cell and a handle on it with the message right reads
+/// end of file on the old channel and opens a new one through its handle,
+/// while the agent's channel still works; a channel both of whose ends
+/// the agent holds is copied with its messages.
+fn channel_to_a_tool_cell() {
+    let mut host = Host::new();
+    let tool = handles(&mut host, no_files(), &[b"tool"]);
+    let agent = handles_in(&mut host, &[b"agent"]);
+    host.grant(Actor::Host, agent, tool, Rights::MESSAGE, b"tool")
+        .expect("message right");
+    host.grant(Actor::Host, agent, agent, Rights::MESSAGE, b"self")
+        .expect("a handle on itself");
+    until_printed(&mut host, agent, "first re:ping\nready\n");
+    let copies = host.fork(agent, 1).expect("forked");
+    let copy = copies[0];
+    assert_eq!(
+        host.held(copy).len(),
+        4,
+        "two cell handles, the two ends of its own channel"
+    );
+    go(&mut host, copy);
+    // The tool answers the copy's new channel before the agent's old one.
+    host.run(|h| h.finished(copy).is_some());
+    go(&mut host, agent);
+    host.run(|h| [agent, copy, tool].iter().all(|&c| h.finished(c).is_some()));
+    assert_eq!(
+        output(&host, agent),
+        "first re:ping\nready\nold re:again\ninner queued\n"
+    );
+    assert_eq!(output(&host, copy), "old eof\nnew re:new\ninner queued\n");
+    assert_eq!(output(&host, tool), "served\n");
+    assert!(host.tree().is_empty());
+}
+
+/// Design D13, subtree snapshots: a parent and its child, with a channel
+/// between them and a message queued on it, suspended and saved as one
+/// bundle, load whole: the child under the parent, the channel with its
+/// message.
+fn a_bundle_keeps_its_channels() {
+    let mut host = Host::new();
+    let parent = handles_in(&mut host, &[b"send", b"child"]);
+    assert!(host.set_limits(
+        parent,
+        Quota {
+            memory: 64 * MIB,
+            ..Quota::DEFAULT
+        },
+        4
+    ));
+    let child = handles_in(&mut host, &[b"answer"]);
+    let spec = Spec {
+        limits: Limits {
+            memory: 16 * MIB,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells: 0,
+        },
+        ..Spec::default()
+    };
+    host.adopt(child, parent, spec, Actor::Host)
+        .expect("placed");
+    host.grant(Actor::Host, parent, child, Rights::MESSAGE, b"child")
+        .expect("message right");
+    until_printed(&mut host, parent, "sent\n");
+    until_printed(&mut host, child, "accepted\n");
+    let mut members = host.suspend_tree(parent, Actor::Host).expect("suspended");
+    assert_eq!(members.len(), 2);
+    let bytes = host.bundle(&mut members).expect("a bundle");
+    for (_, snapshot) in &members {
+        crate::cell::close_parked(snapshot);
+        host.drop_snapshot(snapshot);
+    }
+    drop(members);
+    assert!(host.tree().is_empty(), "nothing left of them");
+    let ids = host.load_bundle(&bytes).expect("loaded whole");
+    let [p, c] = ids[..] else {
+        panic!("two members: {ids:?}")
+    };
+    assert_eq!(
+        host.tree().get(c).map(|n| n.parent()),
+        Some(p),
+        "under its parent"
+    );
+    assert_eq!(
+        endpoints(&mut host, c).len(),
+        1,
+        "its end, granted by the host"
+    );
+    go(&mut host, c);
+    go(&mut host, p);
+    host.run(|h| h.finished(p).is_some() && h.finished(c).is_some());
+    assert_eq!(output(&host, c), "got hi\n", "the message kept");
+    assert_eq!(output(&host, p), "got back\n", "the channel works");
+    let mut forged = bytes.clone();
+    let at = forged.len() - 5;
+    forged[at] ^= 1;
+    assert!(host.load_bundle(&forged).is_err(), "a damaged bundle");
     assert!(host.tree().is_empty());
 }

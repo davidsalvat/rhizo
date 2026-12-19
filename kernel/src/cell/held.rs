@@ -1,0 +1,551 @@
+//! What a cell's handles become when it is suspended, resumed, copied or
+//! loaded (spec `snapshots`, handles in snapshots; spec `fork`, what a
+//! copy holds; design D13 of `add-cell-hierarchy`, task 2.6).
+//!
+//! A suspended cell keeps its grants under its identifier, which its node
+//! in the tree keeps too, and its endpoints stay parked with the sockets,
+//! taking messages up to their bound. Its snapshot records each handle
+//! (format version 12): a cell handle with a key only this boot can make,
+//! an endpoint by its socket record. Resumed here, the cell takes all of
+//! it back under its new identifier: each cell handle whose key matches,
+//! not revoked meanwhile, as its `/run/rhizo/cell/<label>` entry again
+//! (entries holding grants are not encoded), each endpoint from its park.
+//! A snapshot loaded from bytes holds none of it: its endpoints come back
+//! reset, and only the labels the host binds give it cell handles. A
+//! bundle of a suspended subtree also keeps the channels between its
+//! members, which its load makes again with their messages.
+
+use super::*;
+use rhizo_cap::{Actor, Ask, Error as CapError, Label, Limits, Object, Rights, Tree};
+use rhizo_fs::{Kept, Place};
+use rhizo_snapshot::bundle::{self, BundleError};
+use rhizo_snapshot::{Handle, HandleKind, Handles};
+
+/// The key a snapshot records for grant `g`, a cell handle of cell
+/// `holder` with `rights`: made from the boot's secret, which no snapshot
+/// holds, so only this boot finds the handle again by it.
+fn key(net: &Net, g: u32, holder: u32, rights: Rights) -> u64 {
+    net.seal(&[u64::from(g), u64::from(holder), u64::from(rights.bits())])
+}
+
+/// A channel the kernel makes for `owner` (a copy, a loaded cell), its
+/// room charged to `frames`; `None` if the budget or the memory refuse it.
+fn new_channel(net: &mut Net, tree: &Tree, owner: u32, frames: &Meter) -> Option<u32> {
+    if !frames.charge(rhizo_cap::ROOM) {
+        return None;
+    }
+    let made = net
+        .channels_mut()
+        .create(tree, Actor::Cell(owner), &|_| Limits::ZERO);
+    if made.is_err() {
+        frames.credit(rhizo_cap::ROOM);
+    }
+    made.ok()
+}
+
+/// Queues `messages` on endpoint `end` of a channel just made, oldest
+/// first (the bytes only: handles a message carried are not kept).
+fn queue(net: &mut Net, end: u32, messages: &[Vec<u8>]) {
+    for m in messages {
+        let _ = net.channels_mut().send(end ^ 1, m, &[]);
+    }
+}
+
+/// Makes the descriptors and entries of `fs` at socket positions `made`
+/// (index in [`Fs::sockets`] order, new socket) refer to the new sockets,
+/// releasing the ones they replace.
+fn replace_sockets(net: &mut Net, fs: &mut Fs, made: &[(usize, u32)]) {
+    if made.is_empty() {
+        return;
+    }
+    let mut at = 0;
+    let mut old = Vec::new();
+    fs.map_sockets(|h| {
+        let new = made.iter().find(|m| m.0 == at).map(|m| m.1);
+        at += 1;
+        match new {
+            Some(n) => {
+                old.push(h);
+                n
+            }
+            None => h,
+        }
+    });
+    for h in old.into_iter().filter(|&h| h != u32::MAX) {
+        net.release(h);
+    }
+}
+
+impl Host {
+    /// The handles cell `id` holds, for its snapshot: its cell handles,
+    /// each with its key, and the endpoints the sockets `sockets` (in the
+    /// order of its socket records) hold. Nothing to look at while no cell
+    /// ever had a handle.
+    #[inline(never)]
+    pub(super) fn handles_of(&mut self, id: u32, sockets: &[u32]) -> Handles {
+        if !any_handles() {
+            return Handles::default();
+        }
+        self.with_handles(|net, _, grants| {
+            let mut out = Handles::default();
+            for (g, x) in grants.iter() {
+                let cell = matches!(x.object(), Object::Cell(_));
+                if x.holder() == id && cell && !x.label().as_bytes().is_empty() {
+                    out.handles.push(Handle {
+                        kind: HandleKind::Cell,
+                        rights: x.rights(),
+                        label: x.label().clone(),
+                        socket: None,
+                        link: None,
+                        park: Some((net.boot(), key(net, g, id, x.rights()))),
+                    });
+                }
+            }
+            for (i, &h) in sockets.iter().enumerate() {
+                if let Some((_, g, rights)) = net.endpoint_of(h) {
+                    out.handles.push(Handle {
+                        kind: HandleKind::Endpoint,
+                        rights,
+                        label: grants.get(g).map(|x| x.label().clone()).unwrap_or_default(),
+                        socket: Some(i as u32),
+                        link: None,
+                        park: None,
+                    });
+                }
+            }
+            out
+        })
+    }
+
+    /// Suspended cell `origin` came back as `id`, its files `fs` (its
+    /// endpoints taken back from their parks): what it held, granted and
+    /// is named by follows it, and each cell handle `snapshot` records
+    /// comes back as its entry if its key matches (this boot made it) and
+    /// it was neither revoked nor did its object end meanwhile. A cell
+    /// handle it held that no record names is dropped. Returns how many
+    /// channels it made still live: their room is its memory's again.
+    #[inline(never)]
+    pub(super) fn handles_back(
+        &mut self,
+        origin: u32,
+        id: u32,
+        snapshot: &Snapshot,
+        fs: &mut Fs,
+    ) -> u32 {
+        if !any_handles() {
+            return 0;
+        }
+        let records = match snapshot.has_handles() {
+            true => snapshot.handles().handles,
+            false => Vec::new(),
+        };
+        self.with_handles(|net, _, grants| {
+            grants.rekey(origin, id);
+            net.channels_mut().rekey(origin, id);
+            net.rekey_cell(origin, id);
+            let held: Vec<(u32, Rights, Label)> = grants
+                .iter()
+                .filter(|(_, x)| x.holder() == id && matches!(x.object(), Object::Cell(_)))
+                .map(|(g, x)| (g, x.rights(), x.label().clone()))
+                .collect();
+            let boot = net.boot();
+            for (g, rights, label) in held {
+                let named = records.iter().any(|r| {
+                    r.kind == HandleKind::Cell
+                        && r.rights == rights
+                        && r.label == label
+                        && r.park == Some((boot, key(net, g, origin, rights)))
+                });
+                let put = named
+                    && fs
+                        .rhizo_put(Place::Cell(label.as_bytes()), Kept::Grant(g))
+                        .is_ok();
+                if !put && grants.unlink(id, g).is_ok() {
+                    net.forget_grant(g);
+                }
+            }
+            net.channels().owned(id)
+        })
+    }
+
+    /// Gives `copies` of cell `source`, just entered the tree and not yet
+    /// run, what they hold of its handles (spec `fork`, what a copy holds):
+    /// its cell handles but control on its descendants, as grants derived
+    /// from its own, in place of its entries; and for each channel both of
+    /// whose ends `source` holds, a new channel of the copy's own with its
+    /// messages, in place of the endpoints that read as reset. `sockets`
+    /// are `source`'s sockets in the order of its files'. A copy the
+    /// exposure check or the bounds refuse inherits no cell handle, and a
+    /// channel its budget cannot hold stays reset in it. Called only once
+    /// cells have handles, off the path of copies without them.
+    #[inline(never)]
+    pub(super) fn copy_handles(&mut self, source: u32, sockets: &[u32], copies: &mut [Box<Live>]) {
+        let ids: Vec<u32> = copies.iter().map(|c| c.cell.id).collect();
+        self.with_handles(|net, tree, grants| {
+            let held: Vec<Label> = grants
+                .iter()
+                .filter(|(_, x)| x.holder() == source && matches!(x.object(), Object::Cell(_)))
+                .map(|(_, x)| x.label().clone())
+                .collect();
+            let made = grants.inherit(tree, source, &ids).unwrap_or_default();
+            // The channels within the source: every grant on both ends
+            // its own (none in flight, none another cell holds).
+            let whole = |end: u32| {
+                let mut gs = net.end_grants(end).peekable();
+                gs.peek().is_some()
+                    && gs.all(|g| grants.get(g).is_some_and(|x| x.holder() == source))
+            };
+            let mut inner: Vec<u32> = sockets
+                .iter()
+                .filter_map(|&h| net.endpoint_of(h))
+                .map(|(end, ..)| end >> 1)
+                .filter(|&c| whole(2 * c) && whole(2 * c + 1))
+                .collect();
+            inner.sort_unstable();
+            inner.dedup();
+            for copy in copies.iter_mut() {
+                let id = copy.cell.id;
+                for label in &held {
+                    let _ = copy.fs.rhizo_take(Place::Cell(label.as_bytes()));
+                }
+                for &(_, _, g) in made.iter().filter(|m| m.1 == id) {
+                    let label = grants.get(g).map(|x| x.label().clone()).unwrap_or_default();
+                    let _ = copy
+                        .fs
+                        .rhizo_put(Place::Cell(label.as_bytes()), Kept::Grant(g));
+                }
+                let mut replaced = Vec::new();
+                for &c in &inner {
+                    let Some(ch) = new_channel(net, tree, id, &copy.frames) else {
+                        continue;
+                    };
+                    let [a, b] = rhizo_cap::Channels::endpoints(ch);
+                    for (from, to) in [(2 * c, a), (2 * c + 1, b)] {
+                        let messages = net.channels().messages(from);
+                        queue(net, to, &messages);
+                    }
+                    let ends = [(2 * c, a), (2 * c + 1, b)];
+                    let Ok(pairs) = grants.copy_endpoints(tree, source, id, &ends) else {
+                        net.drop_channel(ch);
+                        continue;
+                    };
+                    for (i, &h) in sockets.iter().enumerate() {
+                        let Some((end, g, rights)) = net.endpoint_of(h) else {
+                            continue;
+                        };
+                        let Some(&(_, new)) = pairs.iter().find(|p| p.0 == g) else {
+                            continue;
+                        };
+                        let to = if end & 1 == 0 { a } else { b };
+                        if let Ok(s) = net.endpoint(to, new, rights) {
+                            replaced.push((i, s));
+                        }
+                    }
+                    // An end no socket took closes now.
+                    net.drop_channel(ch);
+                }
+                replace_sockets(net, &mut copy.fs, &replaced);
+            }
+        });
+    }
+
+    /// The grants cell `id` holds (a suspended one under its identifier),
+    /// each with what it is on.
+    #[cfg(feature = "ktest")]
+    pub fn held(&mut self, id: u32) -> Vec<(u32, Object)> {
+        self.with_handles(|_, _, grants| {
+            grants
+                .iter()
+                .filter(|(_, x)| x.holder() == id)
+                .map(|(g, x)| (g, x.object()))
+                .collect()
+        })
+    }
+
+    /// Grants cell `id`, loaded from a snapshot that recorded `handles`, a
+    /// handle on cell `target` under `label` (spec `snapshots`, loaded
+    /// snapshots hold no authority: the host binds a label to an object of
+    /// this kernel), with the rights the record names, as the host grants
+    /// any handle. `NotFound` if no cell handle was recorded under `label`.
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(
+            dead_code,
+            reason = "used by in-kernel tests until the protocol binds (task 2.7)"
+        )
+    )]
+    pub fn bind(
+        &mut self,
+        id: u32,
+        handles: &Handles,
+        label: &[u8],
+        target: u32,
+    ) -> Result<u32, CapError> {
+        let r = handles
+            .handles
+            .iter()
+            .find(|h| h.kind == HandleKind::Cell && h.label.as_bytes() == label)
+            .ok_or(CapError::NotFound)?;
+        self.grant(Actor::Host, id, target, r.rights, label)
+    }
+
+    /// A bundle of the suspended subtree whose cells and snapshots are
+    /// `members` (as [`suspend_tree`](Self::suspend_tree) returns them,
+    /// the subtree's root first, parents before children): each member's
+    /// exported snapshot with its place under the member that is its
+    /// parent, and the channels both of whose ends members hold kept whole
+    /// with their messages (design D13, subtree snapshots). `None` if a
+    /// member's parent is no member (the root's excepted).
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(
+            dead_code,
+            reason = "used by in-kernel tests until the protocol saves trees (task 2.7)"
+        )
+    )]
+    pub fn bundle(&mut self, members: &mut [(u32, Snapshot)]) -> Option<Vec<u8>> {
+        let ids: Vec<u32> = members.iter().map(|m| m.0).collect();
+        let mut parents = Vec::with_capacity(ids.len());
+        for (k, &id) in ids.iter().enumerate() {
+            let parent = self.tree.get().get(id)?.parent();
+            parents.push(match k {
+                0 => None,
+                _ => Some(ids.iter().position(|&p| p == parent)? as u32),
+            });
+        }
+        let mut handles: Vec<Handles> = members.iter().map(|m| m.1.handles()).collect();
+        self.with_handles(|net, _, grants| {
+            // Each member's endpoint records, with the endpoint they hold.
+            let mut ends: Vec<(usize, usize, u32)> = Vec::new();
+            for (k, (_, snapshot)) in members.iter().enumerate() {
+                let records = snapshot.sockets();
+                for (i, h) in handles[k].handles.iter().enumerate() {
+                    let at = h.socket.and_then(|s| records.get(s as usize));
+                    if let Some((end, ..)) = at.and_then(|r| net.parked_endpoint(r)) {
+                        ends.push((k, i, end));
+                    }
+                }
+            }
+            let ours = |end: u32| {
+                let mut gs = net.end_grants(end).peekable();
+                gs.peek().is_some()
+                    && gs.all(|g| grants.get(g).is_some_and(|x| ids.contains(&x.holder())))
+            };
+            let mut channels: Vec<u32> = Vec::new();
+            for &(_, _, end) in &ends {
+                let c = end >> 1;
+                if !channels.contains(&c) && ours(2 * c) && ours(2 * c + 1) {
+                    channels.push(c);
+                }
+            }
+            let mut queued: Vec<u32> = Vec::new();
+            for &(k, i, end) in &ends {
+                let Some(n) = channels.iter().position(|&c| c == end >> 1) else {
+                    continue;
+                };
+                let link = (n as u32) << 1 | (end & 1);
+                handles[k].handles[i].link = Some(link);
+                if !queued.contains(&end) {
+                    queued.push(end);
+                    for m in net.channels().messages(end) {
+                        handles[k].messages.push((link, m));
+                    }
+                }
+            }
+        });
+        let mut out = Vec::with_capacity(members.len());
+        for ((k, (_, snapshot)), parent) in members.iter_mut().enumerate().zip(parents) {
+            if !handles[k].is_empty() {
+                snapshot.set_handles(&handles[k]);
+            }
+            out.push((
+                parent,
+                snapshot.export(&DirectMap, crate::arch::mem::crc32c),
+            ));
+        }
+        Some(bundle::encode(
+            user::MACHINE,
+            &out,
+            crate::arch::mem::crc32c,
+        ))
+    }
+
+    /// Loads `bytes`, a bundle (design D13, subtree snapshots): each member
+    /// as a snapshot loaded from bytes, its quotas at most a new cell's
+    /// and no handle, the root as the root of a new domain and every other
+    /// member placed under its parent, within its policies and budget; the
+    /// channels between members are made again with their messages, each
+    /// endpoint granted by the host to the member that held it with the
+    /// rights and label recorded. All members or none; returns their
+    /// identifiers in the bundle's order.
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(
+            dead_code,
+            reason = "used by in-kernel tests until the protocol loads trees (task 2.7)"
+        )
+    )]
+    pub fn load_bundle(&mut self, bytes: &[u8]) -> Result<Vec<u32>, BundleError> {
+        let mut members = bundle::decode(bytes, user::MACHINE, crate::arch::mem::crc32c)?;
+        let refused = BundleError::Bundle(rhizo_snapshot::FormatError::BadTree);
+        let mut lives: Vec<(Option<u32>, Recorded, Box<Live>)> = Vec::new();
+        let fail = |host: &mut Self, lives: Vec<(Option<u32>, Recorded, Box<Live>)>| {
+            for (_, _, live) in lives.into_iter().rev() {
+                host.end(live, Ending::Killed);
+            }
+            refused
+        };
+        for (parent, mut snapshot) in members.drain(..) {
+            snapshot.cap_quota(Quota::DEFAULT);
+            let kept = Recorded {
+                spec: snapshot.tree().spec,
+                handles: snapshot.handles(),
+            };
+            if parent.is_some() {
+                to_place(&mut snapshot);
+            }
+            match self.restore(snapshot, Resume::Eager, true, false) {
+                Ok(live) => lives.push((parent, kept, live)),
+                Err(_) => return Err(fail(self, lives)),
+            }
+        }
+        self.relink(&mut lives);
+        let ids: Vec<u32> = lives.iter().map(|l| l.2.cell.id).collect();
+        let placed: Vec<(Option<u32>, rhizo_cap::Spec)> =
+            lives.iter().map(|l| (l.0, l.1.spec.clone())).collect();
+        for (_, _, live) in lives {
+            self.admit(|s| file(s, None, live));
+        }
+        for (k, (parent, spec)) in placed.into_iter().enumerate() {
+            let Some(p) = parent else { continue };
+            let under = ids[p as usize];
+            let Some(node) = self.tree.get().get(under) else {
+                continue;
+            };
+            let ceiling = node.ceiling().clone();
+            let egress = node.egress().clone();
+            let at = rhizo_cap::Spec {
+                egress: spec
+                    .egress
+                    .intersect(&egress)
+                    .unwrap_or(rhizo_cap::Egress::None),
+                ceiling: Some(
+                    spec.ceiling
+                        .as_ref()
+                        .unwrap_or(&spec.egress)
+                        .intersect(&ceiling)
+                        .unwrap_or(rhizo_cap::Egress::None),
+                ),
+                cpus: 0,
+                ..spec
+            };
+            if self.place(ids[k], under, at, 0).is_err() {
+                self.kill_tree(ids[0], Actor::Host).ok();
+                return Err(refused);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Makes the channels between the members `lives` of a bundle just
+    /// restored, not yet run: for each pair of links, a channel of the
+    /// member holding its first end, its room charged to it, with the
+    /// messages recorded; each record of a link becomes a grant from the
+    /// host and a socket in place of the reset one its descriptor holds.
+    /// A channel the budget cannot hold stays reset.
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(
+            dead_code,
+            reason = "used by in-kernel tests until the protocol loads trees (task 2.7)"
+        )
+    )]
+    fn relink(&mut self, lives: &mut [(Option<u32>, Recorded, Box<Live>)]) {
+        let links: Vec<u32> = lives
+            .iter()
+            .flat_map(|l| l.1.handles.handles.iter().filter_map(|h| h.link))
+            .collect();
+        if links.is_empty() {
+            return;
+        }
+        self.with_handles(|net, tree, grants| {
+            let mut made: Vec<(u32, u32)> = Vec::new(); // channel in the bundle, here
+            for l in &links {
+                let n = l >> 1;
+                if made.iter().any(|m| m.0 == n) {
+                    continue;
+                }
+                let owner = lives
+                    .iter()
+                    .find(|x| x.1.handles.handles.iter().any(|h| h.link == Some(n << 1)));
+                let Some((_, _, live)) = owner else { continue };
+                if let Some(ch) = new_channel(net, tree, live.cell.id, &live.frames) {
+                    made.push((n, ch));
+                }
+            }
+            let end_of = |link: u32| {
+                made.iter()
+                    .find(|m| m.0 == link >> 1)
+                    .map(|m| 2 * m.1 + (link & 1))
+            };
+            for (_, kept, _) in lives.iter() {
+                let mut by: Vec<(u32, Vec<Vec<u8>>)> = Vec::new();
+                for (link, m) in &kept.handles.messages {
+                    match by.iter_mut().find(|b| b.0 == *link) {
+                        Some(b) => b.1.push(m.clone()),
+                        None => by.push((*link, alloc::vec![m.clone()])),
+                    }
+                }
+                for (link, messages) in by {
+                    if let Some(end) = end_of(link) {
+                        queue(net, end, &messages);
+                    }
+                }
+            }
+            for (_, kept, live) in lives.iter_mut() {
+                let mut replaced = Vec::new();
+                for h in &kept.handles.handles {
+                    let (Some(link), Some(socket)) = (h.link, h.socket) else {
+                        continue;
+                    };
+                    let Some(end) = end_of(link) else { continue };
+                    let ask = Ask {
+                        rights: h.rights,
+                        holder: live.cell.id,
+                        label: h.label.clone(),
+                        ..Ask::default()
+                    };
+                    let object = Object::Endpoint(end);
+                    let Ok(g) = grants.grant(tree, net.channels(), Actor::Host, object, ask) else {
+                        continue;
+                    };
+                    match net.endpoint(end, g, h.rights) {
+                        Ok(s) => replaced.push((socket as usize, s)),
+                        Err(_) => {
+                            let _ = grants.revoke(tree, Actor::Host, g, &mut |_, _| {});
+                        }
+                    }
+                }
+                replace_sockets(net, &mut live.fs, &replaced);
+            }
+            // A channel no grant took ends now, its room back to its owner.
+            for &(_, ch) in &made {
+                net.drop_channel(ch);
+            }
+        });
+    }
+}
+
+/// What a bundle's member keeps for its load besides its snapshot: the
+/// policies it recorded and its handles section.
+#[cfg_attr(
+    not(feature = "ktest"),
+    allow(
+        dead_code,
+        reason = "used by in-kernel tests until the protocol loads trees (task 2.7)"
+    )
+)]
+struct Recorded {
+    spec: rhizo_cap::Spec,
+    handles: Handles,
+}

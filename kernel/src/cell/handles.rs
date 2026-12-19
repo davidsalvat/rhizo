@@ -228,15 +228,13 @@ fn deliver_all(sched: &mut Scheduler<Box<Live>, Option<Fair>>, net: &mut Net) {
 }
 
 /// What an observer reads last of a cell that ended this way (design D12,
-/// item 37: its exit status goes to its observe handles); nothing for a
-/// suspended cell, whose handles go with its suspension.
+/// item 37: its exit status goes to its observe handles).
 fn last_word(ending: Ending) -> Vec<u8> {
     use rhizo_control::State;
     let state = match ending {
         Ending::Exit(code) => State::Exited(code),
         Ending::Fault => State::Fault,
-        Ending::Killed | Ending::OutOfCpu => State::Killed,
-        Ending::Suspended => return Vec::new(),
+        Ending::Killed | Ending::OutOfCpu | Ending::Suspended => State::Killed,
     };
     rhizo_control::Message::Ended { cell: 0, state }.encode(0)
 }
@@ -432,12 +430,14 @@ impl Host {
             .read(|g| g.iter().next().is_none() || g.admits(tree, cells).is_ok())
     }
 
-    /// Cell `id` left (ended as `ending`, or was suspended): the handles on
-    /// it are revoked and those it held dropped (a snapshot keeps none
-    /// until format version 12, task 2.6), its observers read `ending`'s
-    /// last word then end of file, its input senders' writes fail, and its
-    /// inbox closes with the channels waiting there. Nothing to do while no
-    /// cell ever had a handle.
+    /// Cell `id` left (ended as `ending`, or was suspended): its observers
+    /// read `ending`'s last word then end of file and its input senders'
+    /// writes fail. Ended, the handles on it are revoked, those it held
+    /// dropped, and its inbox closes with the channels waiting there.
+    /// Suspended, it keeps all of these under its identifier for its
+    /// resume (format version 12, design D13 of `add-cell-hierarchy`):
+    /// its endpoints stay parked, taking messages, and its inbox takes
+    /// channels. Nothing to do while no cell ever had a handle.
     #[inline(always)]
     pub(super) fn cell_left(&mut self, id: u32, ending: Ending) {
         if HANDLES.load(Ordering::Relaxed) {
@@ -448,6 +448,13 @@ impl Host {
     /// [`cell_left`](Self::cell_left) once cells have handles.
     #[inline(never)]
     fn handles_left(&mut self, id: u32, ending: Ending) {
+        if ending == Ending::Suspended {
+            self.with_handles(|net, _, _| {
+                net.cell_suspended(id);
+                OBSERVED.store(net.observed(), Ordering::Relaxed);
+            });
+            return;
+        }
         let last = last_word(ending);
         self.with_handles(|net, _, grants| {
             // Its observers' last word first, before their handles go.

@@ -216,7 +216,8 @@ fn endpoint_revoked_reads_closed() {
 }
 
 /// A copy's endpoint reads as closed (design D13 of `add-cell-hierarchy`),
-/// and a snapshot record of one comes back closed.
+/// and a snapshot record of one comes back closed unless this boot parked
+/// it (format version 12, task 2.6: then it comes back as it is).
 #[test]
 fn endpoint_copies_read_closed() {
     let mut net = Net::new();
@@ -229,17 +230,43 @@ fn endpoint_copies_read_closed() {
     assert_eq!(net.send_message(copy, b"x", &[]), Err(Error::Pipe));
     assert_eq!(net.take_error(copy), Ok(None), "no reset reported");
     let r = net.export(y).unwrap();
-    assert_eq!(
-        (r.ty, r.state, r.parked),
-        (Type::SeqPacket, Saved::Reset, None)
-    );
+    assert_eq!((r.ty, r.state), (Type::SeqPacket, Saved::Reset));
+    let park = r.parked.expect("parked for its cell's resume");
     let mut bytes = Vec::new();
     encode_records(core::slice::from_ref(&r), &mut bytes);
     assert_eq!(decode_records(&bytes), Ok(vec![r.clone()]));
-    let (back, _) = net.import(&r, 9).unwrap();
+    // Not parked in this boot: closed.
+    let elsewhere = Record {
+        parked: Some(Park {
+            boot: park.boot ^ 1,
+            ..park
+        }),
+        ..r.clone()
+    };
+    assert_eq!(net.parked_endpoint(&elsewhere), None);
+    assert_eq!(
+        net.parked_endpoint(&r),
+        Some((b, 2, ALL)),
+        "named, still parked"
+    );
+    let (back, _) = net.import(&elsewhere, 9).unwrap();
     let mut hs = [0; H];
     assert_eq!(
         net.recv_message(back, 8, &mut hs, &mut |_| true),
+        Ok(Recv::End)
+    );
+    // Parked here: the same socket, holding its endpoint, with what was
+    // sent to it meanwhile; once only.
+    net.release(y);
+    net.send_message(x, b"meanwhile", &[]).unwrap();
+    let (again, _) = net.import(&r, 9).unwrap();
+    assert_eq!(again, y);
+    assert_eq!(take(&mut net, y), Ok((b"meanwhile".to_vec(), vec![])));
+    assert_eq!(net.parked_endpoint(&r), None, "taken back");
+    let (twice, _) = net.import(&r, 9).unwrap();
+    assert_ne!(twice, y);
+    assert_eq!(
+        net.recv_message(twice, 8, &mut hs, &mut |_| true),
         Ok(Recv::End)
     );
     // A sequenced-packet record of the Inet family is refused.
@@ -446,4 +473,57 @@ fn held_endpoints_take_input_for_a_cell() {
     net.take_input(5, 64, &mut |_| false);
     assert!(!net.has_input());
     assert_eq!(net.send_message(writer, b"m", &[]), Err(Error::Pipe));
+}
+
+/// Design D13 (task 2.6): a suspended cell keeps its inbox, where channels
+/// opened to it wait, while the streams of its observers end without a
+/// last word; resumed under a new identifier, its inbox and the room of
+/// its channels that ended meanwhile follow it.
+#[test]
+fn a_suspended_cell_keeps_its_inbox() {
+    let mut net = Net::new();
+    let inbox = net.inbox(5).unwrap();
+    // An observer of cell 5: the kernel holds the other end.
+    let [o, k] = cell_channel(&mut net, 6);
+    let observer = net.endpoint(o, 1, Rights::RECEIVE).unwrap();
+    net.hold(k, 5, 2, true, false).unwrap();
+    net.cell_suspended(5);
+    let mut hs = [0; H];
+    assert_eq!(
+        net.recv_message(observer, 8, &mut hs, &mut |_| true),
+        Ok(Recv::End),
+        "the stream ends, nothing more"
+    );
+    let [a, b] = cell_channel(&mut net, 6);
+    let opener = net.endpoint(a, 3, Rights::SEND).unwrap();
+    let theirs = net.endpoint(b, 4, Rights::RECEIVE).unwrap();
+    net.deliver(5, theirs).unwrap();
+    net.send_message(opener, b"waiting", &[]).unwrap();
+    // A channel cell 5 made ends while it is suspended.
+    let [c, d] = cell_channel(&mut net, 5);
+    let mine = net.endpoint(c, 7, Rights::SEND).unwrap();
+    net.channels_mut().close(d, &mut |_| {});
+    net.release(mine);
+    net.rekey_cell(5, 8);
+    assert_eq!(net.inbox(8), Ok(inbox), "the same inbox");
+    let got = net.accept(inbox).unwrap();
+    assert_eq!(take(&mut net, got), Ok((b"waiting".to_vec(), vec![])));
+    assert_eq!((net.take_refunds(5), net.take_refunds(8)), (0, 1));
+}
+
+/// Keys of cell handles (design D13, finding S15): the same words under
+/// the same secret give the same key, other words or another secret
+/// another.
+#[test]
+fn handle_keys_depend_on_the_secret() {
+    let mut net = Net::new();
+    net.set_secret([1, 2]);
+    net.set_boot(77);
+    let key = net.seal(&[1 << 32 | 5, 9]);
+    assert_eq!(net.boot(), 77);
+    assert_eq!(net.seal(&[1 << 32 | 5, 9]), key);
+    assert_ne!(net.seal(&[1 << 32 | 5, 10]), key);
+    assert_ne!(net.seal(&[9, 1 << 32 | 5]), key, "order counts");
+    net.set_secret([1, 3]);
+    assert_ne!(net.seal(&[1 << 32 | 5, 9]), key);
 }

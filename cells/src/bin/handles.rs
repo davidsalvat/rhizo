@@ -19,6 +19,31 @@
 //! - `refused LABEL`: tries the three uses of its handle `LABEL` and prints
 //!   `connect E observe E input E`, each the error number (0 for none).
 //!
+//! Across suspend, fork and load (task 2.6), each step after a line of
+//! its standard input (`wait`), where the host suspends, forks or saves it:
+//!
+//! - `pair LABEL`: connects channel `a` to its handle `LABEL` and prints
+//!   `a`, waits, connects `b` and prints `b`, waits, then reads one message
+//!   on each and prints `a M` and `b M` (`eof` at end of file);
+//! - `accept2`: accepts two channels on its inbox, prints `accepted`,
+//!   waits, sends `meanwhile` on both (a refused send is no error), prints
+//!   `sent`;
+//! - `later LABEL`: waits, then does what `client LABEL` does;
+//! - `agent`: sends `ping` on a channel to its handle `tool` and prints
+//!   `first M` of the reply; opens a channel to its own handle `self`,
+//!   accepts it on its inbox and queues `queued` on it; prints `ready`
+//!   and waits; sends `again` on the first channel and prints `old M` of
+//!   the reply, or `old eof` then `new M` of the reply to `new` on a new
+//!   channel to `tool`; then reads its own channel's message and prints
+//!   `inner M`;
+//! - `tool`: accepts a channel, answers one message `M` with `re:M`,
+//!   accepts a second, answers one on it, then one more on the first, and
+//!   prints `served`;
+//! - `send LABEL`: opens a channel to its handle `LABEL`, sends `hi`,
+//!   prints `sent`, waits, then prints `got M` of the message it reads;
+//! - `answer`: accepts a channel on its inbox, prints `accepted`, waits,
+//!   prints `got M` of the message it reads and answers `back`.
+//!
 //! Never run on Linux.
 #![no_std]
 #![no_main]
@@ -209,6 +234,121 @@ fn refused(label: &[u8]) {
     print_number(b"input ", err(i), b"\n");
 }
 
+/// Reads one line of standard input: the host's go-ahead.
+fn wait() {
+    let mut buf = [0u8; 16];
+    check(read(0, &mut buf) > 0, "a line");
+}
+
+/// Accepts a channel on the inbox.
+fn accept() -> usize {
+    let mut path = [0u8; 128];
+    let inbox = open(rhizo_path(&mut path, &[b"inbox"]), O_RDWR);
+    check(inbox >= 0, "open the inbox");
+    let ch = syscall(nr::ACCEPT4, [inbox as usize, 0, 0, 0, 0, 0]);
+    check(ch >= 0, "accept a channel");
+    syscall(nr::CLOSE, [inbox as usize, 0, 0, 0, 0, 0]);
+    ch as usize
+}
+
+/// Reads one message on `fd` and prints `what M` (`what eof` at end of
+/// file); returns its length.
+fn show(fd: usize, what: &[u8], buf: &mut [u8; 64]) -> usize {
+    let n = read(fd, buf);
+    check(n >= 0, "read a message");
+    print(what);
+    print(if n == 0 {
+        &b"eof"[..]
+    } else {
+        &buf[..n as usize]
+    });
+    print(b"\n");
+    n as usize
+}
+
+/// Answers one message `M` on `fd` with `re:M`.
+fn answer_once(fd: usize) {
+    let mut buf = [0u8; 64];
+    let n = read(fd, &mut buf[3..]);
+    check(n > 0, "a message to answer");
+    buf[..3].copy_from_slice(b"re:");
+    check(write(fd, &buf[..3 + n as usize]) == 3 + n, "answer");
+}
+
+fn pair(label: &[u8]) {
+    let a = connect(label);
+    check(a >= 0, "connect a");
+    print(b"a\n");
+    wait();
+    let b = connect(label);
+    check(b >= 0, "connect b");
+    print(b"b\n");
+    wait();
+    let mut buf = [0u8; 64];
+    show(a as usize, b"a ", &mut buf);
+    show(b as usize, b"b ", &mut buf);
+}
+
+fn accept2() {
+    let (a, b) = (accept(), accept());
+    print(b"accepted\n");
+    wait();
+    for ch in [a, b] {
+        write(ch, b"meanwhile");
+    }
+    print(b"sent\n");
+}
+
+fn agent() {
+    let tool = connect(b"tool");
+    check(tool >= 0, "connect the tool");
+    let mut buf = [0u8; 64];
+    check(write(tool as usize, b"ping") == 4, "send");
+    show(tool as usize, b"first ", &mut buf);
+    let me = connect(b"self");
+    check(me >= 0, "connect itself");
+    let inner = accept();
+    check(write(me as usize, b"queued") == 6, "queue");
+    print(b"ready\n");
+    wait();
+    write(tool as usize, b"again");
+    if show(tool as usize, b"old ", &mut buf) == 0 {
+        let new = connect(b"tool");
+        check(new >= 0, "connect the tool again");
+        check(write(new as usize, b"new") == 3, "send");
+        show(new as usize, b"new ", &mut buf);
+    }
+    show(inner, b"inner ", &mut buf);
+}
+
+fn tool() {
+    let first = accept();
+    answer_once(first);
+    let second = accept();
+    answer_once(second);
+    answer_once(first);
+    print(b"served\n");
+}
+
+fn send(label: &[u8]) {
+    let ch = connect(label);
+    check(ch >= 0, "connect");
+    check(write(ch as usize, b"hi") == 2, "send");
+    print(b"sent\n");
+    wait();
+    let mut buf = [0u8; 64];
+    show(ch as usize, b"got ", &mut buf);
+}
+
+fn answer() {
+    let ch = accept();
+    print(b"accepted\n");
+    wait();
+    let mut buf = [0u8; 64];
+    show(ch, b"got ", &mut buf);
+    check(write(ch, b"back") == 4, "answer");
+}
+
 fn main() -> i32 {
     let label = arg(2).unwrap_or(b"");
     match arg(1) {
@@ -218,6 +358,16 @@ fn main() -> i32 {
         Some(b"input") => input(label, arg(3).unwrap_or(b"")),
         Some(b"echo") => echo(),
         Some(b"refused") => refused(label),
+        Some(b"pair") => pair(label),
+        Some(b"accept2") => accept2(),
+        Some(b"later") => {
+            wait();
+            client(label)
+        }
+        Some(b"agent") => agent(),
+        Some(b"tool") => tool(),
+        Some(b"send") => send(label),
+        Some(b"answer") => answer(),
         _ => return 2,
     }
     0

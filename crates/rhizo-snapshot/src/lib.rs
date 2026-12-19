@@ -29,16 +29,22 @@
 //! sockets  length u64, then one record per socket as `rhizo_net` encodes
 //!          them (version 6: a connection may be parked in the kernel);
 //!          a socket descriptor's index is its record's
+//! handles  (version 12) length u64, then the handles the cell held and the
+//!          messages queued on the endpoints of channels kept whole
+//!          ([`Handles`], laid out in `handles.rs`)
 //! tree     (version 11) length u64, then the cell's place in the cell tree,
 //!          its policies, copy generation, sticky bit and wipe ranges
-//!          ([`TreeState`], laid out in `tree.rs`)
+//!          ([`TreeState`], laid out in `tree.rs`); always last
 //! ```
 //!
-//! This code writes version 11 and reads version 10 too, through
-//! [`upgrade`], which gives a version-10 file the safest tree section
-//! (design D20 of `add-cell-hierarchy`): egress and ceiling `none`, the
-//! limits of its quotas, no CPU set, an unknown number and generation, and
-//! the sticky bit set (it may hold a secret).
+//! This code writes version 12 and reads version 11 too, through
+//! [`upgrade`], which also converts older versions one step at a time
+//! (design D20 of `add-cell-hierarchy`), each step giving the new fields
+//! their safest values: version 10 to 11 the safest tree section (egress
+//! and ceiling `none`, the limits of its quotas, no CPU set, an unknown
+//! number and generation, and the sticky bit set: it may hold a secret),
+//! version 11 to 12 no handle. The kernel reads only the current and the
+//! previous version; `rhizo snapshot upgrade` converts older files.
 //!
 //! Every value is little endian; records are sorted by address.
 //!
@@ -72,7 +78,10 @@ use rhizo_mm::FRAME_SIZE;
 use rhizo_mm::paging::{EntryFormat, MapError, PageFlags, PageSize, PageTable};
 use rhizo_net::Record;
 
+pub mod bundle;
+mod handles;
 mod tree;
+pub use handles::{Handle, Handles, Kind as HandleKind};
 pub use tree::TreeState;
 
 const MAGIC: &[u8; 8] = b"RHZSNAP1";
@@ -81,10 +90,12 @@ const MAGIC: &[u8; 8] = b"RHZSNAP1";
 /// the cell a value its source cannot have seen.
 pub const UNKNOWN_GENERATION: u64 = u64::MAX;
 /// Format version written by this code.
-pub const VERSION: u32 = 11;
-/// The version before it, which this code also reads (design D20 of
+pub const VERSION: u32 = 12;
+/// The version before it, which the kernel also reads (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u32 = 10;
+pub const PREVIOUS: u32 = 11;
+/// The oldest version [`upgrade`] converts, one version at a time.
+pub const OLDEST: u32 = 10;
 const HEADER: usize = 24;
 const STATE: usize = 8 * 8;
 /// Words per thread: 6 of identity and wait, then the registers.
@@ -131,6 +142,11 @@ pub enum FormatError {
     /// a malformed rule or label, a CPU weight out of bounds, bad wipe
     /// ranges, or a length unlike its contents.
     BadTree,
+    /// The handles section does not decode (version 12): a kind, right or
+    /// label out of range, a record naming no socket of its kind, more
+    /// records than a cell holds, a message past its bounds or on an
+    /// endpoint no record names, a length unlike its contents.
+    BadHandles,
     /// Registers the kernel cannot enter safely: a program counter (or, on
     /// x86_64, a thread pointer) outside the cell's addresses, or reserved
     /// `MXCSR` bits, any of which would fault in the kernel itself.
@@ -295,7 +311,7 @@ impl Snapshot {
     /// zeros); its threads' deadlines, and
     /// `deadlines` (thread, deadline) of the calls on descriptors they make
     /// again, are kept as time left after monotonic time `now`. `files`
-    /// refers to its sockets by index in `sockets`.
+    /// refers to its sockets by index in `sockets`, as `handles` does.
     ///
     /// Every table of the cell is made its own first, without copying a
     /// page ([`PageTable::unshare_tables`]); then a page other cells share
@@ -312,6 +328,7 @@ impl Snapshot {
         wx: &WxRanges,
         files: &Fs,
         sockets: &[Record],
+        handles: &Handles,
         now: u64,
         mem: &mut impl PhysicalMemory,
         frames: &mut impl Frames,
@@ -347,6 +364,8 @@ impl Snapshot {
         files.encode(&mut encoded);
         let mut records = Vec::new();
         rhizo_net::encode_records(sockets, &mut records);
+        let mut held = Vec::new();
+        handles::encode(handles, &mut held); // with its length
         // Its policies are the defaults until the kernel sets its node's
         // (`set_tree`).
         let mut tree = Vec::new();
@@ -370,7 +389,7 @@ impl Snapshot {
         // vector would copy every page held here, and leave the kernel heap
         // holding the snapshot twice.
         let data_end = data_start + data_len;
-        let len = data_end + 16 + encoded.len() + records.len() + tree.len();
+        let len = data_end + 16 + encoded.len() + records.len() + held.len() + tree.len();
         let mut b = vec![0u8; len - tree.len() + tree.len().max(tree::SECTION_MAX)];
         b.truncate(len);
         let mut rec = 0;
@@ -431,6 +450,8 @@ impl Snapshot {
             b[tail + 8..tail + 8 + part.len()].copy_from_slice(part);
             tail += 8 + part.len();
         }
+        b[tail..tail + held.len()].copy_from_slice(&held);
+        tail += held.len();
         b[tail..].copy_from_slice(&tree); // with its length
         Self {
             bytes: b,
@@ -593,6 +614,7 @@ impl Snapshot {
         if version == PREVIOUS {
             bytes = upgrade(bytes, crc)?;
         } else if version != VERSION {
+            // Older versions only through `rhizo snapshot upgrade`.
             return Err(FormatError::Version(version));
         }
         let found = u16::from_le_bytes([bytes[12], bytes[13]]);
@@ -672,8 +694,14 @@ impl Snapshot {
         if len < sockets_at.saturating_add(8) {
             return Err(FormatError::Truncated);
         }
-        let tree_at = u64_at(&snapshot.bytes, sockets_at as usize)
+        let handles_at = u64_at(&snapshot.bytes, sockets_at as usize)
             .checked_add(sockets_at + 8)
+            .ok_or(FormatError::Truncated)?;
+        if len < handles_at.saturating_add(8) {
+            return Err(FormatError::Truncated);
+        }
+        let tree_at = u64_at(&snapshot.bytes, handles_at as usize)
+            .checked_add(handles_at + 8)
             .ok_or(FormatError::Truncated)?;
         if len < tree_at.saturating_add(8)
             || len - tree_at - 8 != u64_at(&snapshot.bytes, tree_at as usize)
@@ -696,6 +724,7 @@ impl Snapshot {
         if held.contains(&false) {
             return Err(FormatError::BadSockets);
         }
+        handles::decode(snapshot.handles_bytes(), &records).ok_or(FormatError::BadHandles)?;
         Ok(snapshot)
     }
 
@@ -950,6 +979,42 @@ impl Snapshot {
         &self.bytes[at + 8..at + 8 + u64_at(&self.bytes, at) as usize]
     }
 
+    /// Where the handles section starts (its length).
+    fn handles_at(&self) -> usize {
+        let at = self.sockets_at();
+        at + 8 + u64_at(&self.bytes, at) as usize
+    }
+
+    /// The encoded handles section (after its length).
+    fn handles_bytes(&self) -> &[u8] {
+        &self.bytes[self.handles_at() + 8..self.tree_at()]
+    }
+
+    /// Whether the cell held a handle (most cells hold none, and then need
+    /// nothing decoded).
+    pub fn has_handles(&self) -> bool {
+        self.handles_bytes() != [0; 8]
+    }
+
+    /// The handles the cell held and the messages kept with them (format
+    /// version 12, design D13 of `add-cell-hierarchy`). They carry no
+    /// authority: the kernel decides what each comes back as.
+    pub fn handles(&self) -> Handles {
+        // Validated by `from_bytes` or written by `capture`.
+        handles::decode(self.handles_bytes(), &self.sockets()).unwrap_or_default()
+    }
+
+    /// Records `h` in place of the handles [`capture`](Self::capture)
+    /// wrote: a bundle adds the links of the channels between its members
+    /// and their messages. The sections after it move; no page does.
+    pub fn set_handles(&mut self, h: &Handles) {
+        let tree = self.bytes.split_off(self.tree_at());
+        self.bytes.truncate(self.handles_at());
+        handles::encode(h, &mut self.bytes);
+        self.tree = self.bytes.len();
+        self.bytes.extend_from_slice(&tree);
+    }
+
     /// Where the tree section starts (its length).
     fn tree_at(&self) -> usize {
         self.tree
@@ -1202,14 +1267,14 @@ pub fn upgrade_file(bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError>
     Ok(bytes)
 }
 
-/// Converts the exported form of a snapshot of the previous format version
-/// into the current one, checksum included (design D20 of
-/// `add-cell-hierarchy`); a current one comes back as it is. The bytes are
-/// checked as far as the conversion needs (magic, version, checksum, the
-/// quota words); [`Snapshot::from_bytes`] checks the rest. A version-10
-/// file gets the safest tree section: the limits of its quotas, egress and
-/// ceiling `none`, no CPU set, an unknown number and generation, the sticky
-/// bit set. Deterministic: the same file always converts to the same bytes.
+/// Converts the exported form of a snapshot of any older format version
+/// this code knows (from [`OLDEST`]) into the current one, a version at a
+/// time, checksum included (design D20 of `add-cell-hierarchy`); a current
+/// one comes back as it is. The bytes are checked as far as the conversion
+/// needs (magic, version, checksum, the counts and lengths that place the
+/// sections); [`Snapshot::from_bytes`] checks the rest. Each step gives the
+/// fields it adds their safest values ([`from_10`], [`from_11`]).
+/// Deterministic: the same file always converts to the same bytes.
 pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> {
     if bytes.len() < HEADER + STATE + CHECKSUM {
         return Err(FormatError::Truncated);
@@ -1217,10 +1282,12 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
     if &bytes[..8] != MAGIC {
         return Err(FormatError::BadMagic);
     }
-    match u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) {
-        VERSION => return Ok(bytes),
-        PREVIOUS => {}
-        other => return Err(FormatError::Version(other)),
+    let mut version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if version == VERSION {
+        return Ok(bytes);
+    }
+    if !(OLDEST..VERSION).contains(&version) {
+        return Err(FormatError::Version(version));
     }
     let end = bytes.len() - CHECKSUM;
     let mut sum = [0; CHECKSUM];
@@ -1229,7 +1296,24 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
         return Err(FormatError::Checksum);
     }
     bytes.truncate(end);
-    let w = |i: usize| u64_at(&bytes, HEADER + i * 8);
+    while version < VERSION {
+        match version {
+            10 => from_10(&mut bytes),
+            _ => from_11(&mut bytes)?,
+        }
+        version += 1;
+        bytes[8..12].copy_from_slice(&version.to_le_bytes());
+    }
+    let sum = crc(&bytes);
+    bytes.extend_from_slice(&sum.to_le_bytes());
+    Ok(bytes)
+}
+
+/// Version 10 to 11 (`bytes` without their checksum): appends the safest
+/// tree section, the limits of its quotas, egress and ceiling `none`, no
+/// CPU set, an unknown number and generation, the sticky bit set.
+fn from_10(bytes: &mut Vec<u8>) {
+    let w = |i: usize| u64_at(bytes, HEADER + i * 8);
     let quota = Quota {
         memory: w(4),
         cpu_ns: w(5),
@@ -1247,12 +1331,51 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
             exposed: true,
             wiped: Vec::new(),
         },
-        &mut bytes,
+        bytes,
     );
-    bytes[8..12].copy_from_slice(&VERSION.to_le_bytes());
-    let sum = crc(&bytes);
-    bytes.extend_from_slice(&sum.to_le_bytes());
-    Ok(bytes)
+}
+
+/// Version 11 to 12 (`bytes` without their checksum): an empty handles
+/// section before the tree section, which stays last. Every count and
+/// length that places it is checked: `Truncated` if they point past the
+/// bytes, `BadPage` for a record of no size.
+fn from_11(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
+    let short = FormatError::Truncated;
+    let count = |at: usize| {
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
+    };
+    let (pages, threads) = (count(16), count(20));
+    let ranges = u16::from_le_bytes([bytes[14], bytes[15]]) as usize;
+    // Counts are 32-bit: these products cannot overflow a 64-bit usize.
+    let records = HEADER + STATE + threads * THREAD + ranges * RANGE;
+    let data_start = records + pages * RECORD;
+    if bytes.len() < data_start {
+        return Err(short);
+    }
+    let mut at = data_start as u64;
+    for index in 0..pages {
+        at += match bytes[records + index * RECORD + 16] {
+            0 => PageSize::Small.bytes(),
+            1 => PageSize::Large.bytes(),
+            _ => return Err(FormatError::BadPage { index }),
+        };
+    }
+    // Files, then sockets: each a length and its bytes.
+    for _ in 0..2 {
+        let len = bytes.len() as u64;
+        if len < at.saturating_add(8) {
+            return Err(short);
+        }
+        at = u64_at(bytes, at as usize)
+            .checked_add(at + 8)
+            .filter(|&end| end <= len)
+            .ok_or(short)?;
+    }
+    let at = at as usize;
+    let mut empty = Vec::with_capacity(handles::EMPTY);
+    handles::encode(&Handles::default(), &mut empty);
+    bytes.splice(at..at, empty);
+    Ok(())
 }
 
 /// A function computing the CRC-32C of exported snapshots: [`crc32c`], or
@@ -1307,5 +1430,7 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
     !words.remainder().iter().fold(c, |c, &b| byte(c, b))
 }
 
+#[cfg(test)]
+mod handle_tests;
 #[cfg(test)]
 mod tests;

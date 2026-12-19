@@ -334,3 +334,36 @@ fn channels_receive_in_pieces() {
     assert_eq!(ch.is_open(a), Some(false));
     assert_eq!(ch.is_open(u32::MAX - 1), None);
 }
+
+/// Design D13: a snapshot keeps the bytes of the messages queued on an
+/// endpoint, oldest first, a ring that wrapped included; a resumed cell
+/// keeps the channels it made, charged to it under its new identifier.
+#[test]
+fn handles_keep_queued_messages_and_owners() {
+    let mut t = Tree::new();
+    t.add_root(4, spec(limits(64 << 20, 1)), 0).unwrap();
+    let mut ch = Channels::new();
+    let c = ch.create(&t, Actor::Cell(4), &none).unwrap();
+    ch.create(&t, Actor::Host, &none).unwrap();
+    let [a, b] = Channels::endpoints(c);
+    let mut buf = [0; 16];
+    let mut hs = [0; H];
+    // Wrap the queue's ring: send and take, then queue three.
+    for k in 0..40u32 {
+        ch.send(a, &k.to_le_bytes(), &[]).unwrap();
+        ch.recv(b, &mut buf, &mut hs).unwrap();
+    }
+    for m in [&b"one"[..], b"", b"three"] {
+        ch.send(a, m, &[7]).unwrap();
+    }
+    assert_eq!(
+        ch.messages(b),
+        [b"one".to_vec(), Vec::new(), b"three".to_vec()]
+    );
+    assert!(ch.messages(a).is_empty());
+    assert!(ch.messages(99).is_empty(), "no such channel");
+    assert_eq!((ch.owned(4), ch.owned(HOST)), (1, 1));
+    ch.rekey(4, 9);
+    assert_eq!((ch.owned(4), ch.owned(9)), (0, 1));
+    assert_eq!(ch.owner(c), Some(9));
+}

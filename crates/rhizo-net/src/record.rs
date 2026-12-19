@@ -2,7 +2,8 @@
 //! and its encoding: explicit little endian, every field checked on decode.
 //!
 //! Per record: `family: u8` (0 Inet, 1 Unix), `type: u8` (0 stream,
-//! 1 datagram, 2 Unix sequenced packets: open or reset, never parked),
+//! 1 datagram, 2 Unix sequenced packets: open, or reset and parked if a
+//! channel endpoint),
 //! `state: u8` (0 open, 1 listening, 2 reset), `backlog: u32`,
 //! `parked: u8` (1: a listener or connection parked in the kernel, then
 //! `boot: u64` and `key: u64`; a parked reset connection has no address),
@@ -180,12 +181,10 @@ pub fn decode_records(bytes: &[u8]) -> core::result::Result<Vec<Record>, DecodeE
         };
         let parked = match r.u8()? {
             0 => None,
-            1 if ty != Type::SeqPacket && matches!(state, Saved::Listening(_) | Saved::Reset) => {
-                Some(Park {
-                    boot: r.u64()?,
-                    key: r.u64()?,
-                })
-            }
+            1 if matches!(state, Saved::Listening(_) | Saved::Reset) => Some(Park {
+                boot: r.u64()?,
+                key: r.u64()?,
+            }),
             _ => return Err(Corrupt),
         };
         let local = match (r.u8()?, family) {

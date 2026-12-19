@@ -48,6 +48,19 @@ impl Rights {
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
+    /// The rights both hold.
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+    /// The rights as bits, as a snapshot records them.
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+    /// Rights from bits: any bits, which the caller checks against a
+    /// kind's ([`Object::rights`]).
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits)
+    }
     /// Whether every right of `other` is here.
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -820,8 +833,15 @@ impl Grants {
     /// control handle on the source's descendants (D13) and no channel
     /// endpoint: an endpoint whose peer is outside the copy reads as reset
     /// there, and a channel within the source is copied as a new one with
-    /// its messages, which its own grants then name.
-    pub fn inherit(&mut self, tree: &Tree, source: u32, copies: &[u32]) -> Result<(), Error> {
+    /// its messages, which its own grants then name. Returns, for each
+    /// grant made, `(source's grant, copy, copy's grant)`: the kernel points
+    /// the copy's `/run/rhizo/cell/<label>` entries at its own.
+    pub fn inherit(
+        &mut self,
+        tree: &Tree,
+        source: u32,
+        copies: &[u32],
+    ) -> Result<Vec<(u32, u32, u32)>, Error> {
         if tree.get(source).is_none() {
             return Err(Error::NotFound);
         }
@@ -859,12 +879,87 @@ impl Grants {
                 new.push((id, copy));
             }
         }
+        let mut out = Vec::new();
+        reserve(&mut out, new.len())?;
         self.room(new.len())?;
         self.exposed(tree, copies, &edges)?;
-        for (_, g) in new {
-            self.insert(g);
+        for (from, g) in new {
+            let holder = g.holder;
+            out.push((from, holder, self.insert(g)));
         }
-        Ok(())
+        Ok(out)
+    }
+
+    /// Gives copy `copy` of cell `source` (design D13), for each endpoint
+    /// pair `(from, to)` of `ends` (an endpoint of a channel the source
+    /// holds whole, and that endpoint's place in the channel made for the
+    /// copy), a grant on `to` for each of the source's grants on `from`,
+    /// with its rights, label and grantor, derived from none (the channel
+    /// is new): all or none. Returns `(source's grant, copy's grant)` pairs
+    /// in the order of `ends`.
+    pub fn copy_endpoints(
+        &mut self,
+        tree: &Tree,
+        source: u32,
+        copy: u32,
+        ends: &[(u32, u32)],
+    ) -> Result<Vec<(u32, u32)>, Error> {
+        let mut new: Vec<(u32, Grant)> = Vec::new();
+        for &(from, to) in ends {
+            for (id, g) in self.iter() {
+                if g.holder != source || g.object != Object::Endpoint(from) {
+                    continue;
+                }
+                let ask = Ask {
+                    rights: g.rights,
+                    holder: copy,
+                    label: g.label.clone(),
+                    accel: AccelTerms::default(),
+                };
+                reserve(&mut new, 1)?;
+                new.push((
+                    id,
+                    Self::made(Object::Endpoint(to), ask, g.grantor, None, NIL),
+                ));
+            }
+        }
+        let (_, channels) = self.counts(copy);
+        if channels as usize + new.len() > CHANNELS_MAX as usize {
+            return Err(Error::TooManyHandles);
+        }
+        let mut edges = Vec::new();
+        reserve(&mut edges, new.len())?;
+        for (_, g) in &new {
+            self.valid(tree, g)?;
+            edges.push(Rec::of(g));
+        }
+        let mut out = Vec::new();
+        reserve(&mut out, new.len())?;
+        self.room(new.len())?;
+        self.exposed(tree, &[copy], &edges)?;
+        for (old, g) in new {
+            out.push((old, self.insert(g)));
+        }
+        Ok(out)
+    }
+
+    /// Cell `old` came back as `new` (a resume in the boot that suspended
+    /// it, design D13): the grants it holds, made, or is named by follow
+    /// it.
+    pub fn rekey(&mut self, old: u32, new: u32) {
+        for slot in &mut self.slots {
+            if let Slot::Used(g) = slot {
+                if g.holder == old {
+                    g.holder = new;
+                }
+                if g.grantor == old {
+                    g.grantor = new;
+                }
+                if g.object == Object::Cell(old) {
+                    g.object = Object::Cell(new);
+                }
+            }
+        }
     }
 
     /// Whether the grants hold under `tree` around the cells `cells` (after
