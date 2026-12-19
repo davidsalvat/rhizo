@@ -808,6 +808,60 @@ mod hostile {
         .export(&mem, crc32c)
     }
 
+    #[test]
+    fn a_rich_snapshot_decodes_as_its_bytes() {
+        let snap = Snapshot::from_bytes(rich(), Machine::X86_64, crc32c).unwrap();
+        assert!(snap.thread_count() > 1 && snap.pages() > 1);
+        decodes_as_bytes(&snap);
+    }
+
+    /// Every field the decoders read through copied records (change
+    /// `aligned-decode-aarch64`) is what reading its bytes one at a time
+    /// gives: the state, each thread's words, the deadlines and every page
+    /// record.
+    fn decodes_as_bytes(snap: &Snapshot) {
+        let b = &snap.bytes;
+        let word = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        let s = snap.state();
+        let state = |i: usize| word(HEADER + i * 8);
+        assert_eq!(
+            (s.brk_start, s.brk, s.mmap_next),
+            (state(0), state(1), state(2))
+        );
+        assert_eq!(
+            (s.quota.memory, s.quota.cpu_ns, s.cpu_ns),
+            (state(4), state(5), state(6))
+        );
+        let limits = (s.quota.files as u64) | (s.quota.sockets as u64) << 32;
+        assert_eq!(limits, state(7));
+        let now = 1_000;
+        for (index, t) in snap.threads(now).iter().enumerate() {
+            let w = |i: usize| word(HEADER + STATE + index * THREAD + i * 8);
+            assert_eq!((t.tid as u64, t.clear_tid), (w(0) & 0xffff_ffff, w(1)));
+            let r = &t.regs;
+            assert_eq!((r.pc, r.sp, r.tls, r.flags), (w(6), w(7), w(39), w(40)));
+            assert!(r.gpr.iter().enumerate().all(|(i, &g)| g == w(8 + i)));
+            assert!(r.fp.0.iter().enumerate().all(|(i, &f)| f == w(41 + i)));
+        }
+        for (tid, until) in snap.deadlines(now) {
+            let index = (0..snap.thread_count())
+                .find(|&i| word(HEADER + STATE + i * THREAD) as u32 == tid)
+                .unwrap();
+            let left = word(HEADER + STATE + index * THREAD + 5 * 8);
+            assert_eq!(until, now.saturating_add(left));
+        }
+        for i in 0..snap.pages() {
+            let rec = snap.records() + i * RECORD;
+            let p = snap.page(i);
+            assert_eq!(p.virt, word(rec));
+            assert_eq!(p.size == PageSize::Large, b[rec + 16] == 1);
+            assert_eq!(Some(p.flags), decode_flags(b[rec + 17]));
+            if let Data::Frame(phys) = p.data {
+                assert_eq!(phys, word(rec + 8));
+            }
+        }
+    }
+
     /// Restores everything `snap` holds as the kernel does on resume, then
     /// checks that kernel memory and the kernel half are unchanged, that
     /// every mapping and register stays in the cell's half, that its files
@@ -953,6 +1007,7 @@ mod hostile {
         #[test]
         fn tampered_snapshots_are_refused_or_contained(bytes in tampered()) {
             if let Ok(snap) = Snapshot::from_bytes(bytes, Machine::X86_64, crc32c) {
+                decodes_as_bytes(&snap);
                 restore_safely(&snap);
             }
         }
@@ -974,6 +1029,7 @@ mod hostile {
                 bytes[20..24].copy_from_slice(&threads.to_le_bytes());
             }
             if let Ok(snap) = Snapshot::from_bytes(sealed(bytes), Machine::X86_64, crc32c) {
+                decodes_as_bytes(&snap);
                 restore_safely(&snap);
             }
         }

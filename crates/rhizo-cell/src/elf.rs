@@ -5,6 +5,7 @@
 
 use crate::memory::write_bytes;
 use crate::space::{self, Frames};
+use crate::words::Words;
 use crate::{STACK_ARGS_PAGES, STACK_TOP, USER_END};
 use rhizo_hal::{PhysicalMemory, Tlb};
 use rhizo_mm::paging::{EntryFormat, MapError, PageFlags, PageSize, PageTable};
@@ -113,12 +114,6 @@ fn u16_at(d: &[u8], o: usize) -> Result<u16, ElfError> {
 }
 
 #[inline(always)]
-fn u32_at(d: &[u8], o: usize) -> Result<u32, ElfError> {
-    let b = d.get(o..o.saturating_add(4)).ok_or(ElfError::Truncated)?;
-    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-#[inline(always)]
 fn u64_at(d: &[u8], o: usize) -> Result<u64, ElfError> {
     let b = d.get(o..o.saturating_add(8)).ok_or(ElfError::Truncated)?;
     Ok(u64::from_le_bytes([
@@ -183,12 +178,13 @@ impl<'a> Image<'a> {
                 .checked_mul(phentsize)
                 .and_then(|at| at.checked_add(phoff))
                 .ok_or(ElfError::Truncated)? as usize;
-            let p_type = u32_at(data, ph)?;
-            let p_flags = u32_at(data, ph + 4)?;
-            let file_offset = u64_at(data, ph + 8)?;
-            let vaddr = u64_at(data, ph + 16)?;
-            let file_size = u64_at(data, ph + 32)?;
-            let mem_size = u64_at(data, ph + 40)?;
+            // The fields every entry is read for, copied once (change
+            // `aligned-decode-aarch64`); `p_align` only for `PT_LOAD`.
+            let fields = data.get(ph..).and_then(|d| d.first_chunk::<48>());
+            let w = Words::new(fields.ok_or(ElfError::Truncated)?);
+            let (p_type, p_flags) = (w.u32(0), w.u32(4));
+            let (file_offset, vaddr) = (w.u64(8), w.u64(16));
+            let (file_size, mem_size) = (w.u64(32), w.u64(40));
             match p_type {
                 PT_INTERP | PT_DYNAMIC if !any => return Err(ElfError::DynamicallyLinked),
                 PT_INTERP => {
@@ -820,6 +816,33 @@ pub(crate) mod tests {
             bytes.splice(0..0, e);
             let _ = Image::parse(&bytes, Machine::Aarch64);
             let _ = Image::parse_file(&bytes, phoff, Machine::Aarch64);
+        }
+
+        /// The same bytes parse to the same image or error wherever they
+        /// lie in memory: program headers are read through a copy (change
+        /// `aligned-decode-aarch64`) at every alignment of the file.
+        #[test]
+        fn parsing_does_not_depend_on_alignment(
+            mut bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..200),
+            phnum in 0u16..4,
+            phoff in 56u64..80,
+            cut in 0usize..400,
+        ) {
+            let mut e = sample();
+            e[32..40].copy_from_slice(&phoff.to_le_bytes());
+            e[56..58].copy_from_slice(&phnum.to_le_bytes());
+            e.truncate(e.len().min(cut));
+            bytes.splice(0..0, e);
+            let parsed = |b: &[u8]| {
+                let full = format!("{:?}", Image::parse(b, Machine::Aarch64));
+                (full, format!("{:?}", Image::parse_file(b, phoff, Machine::Aarch64)))
+            };
+            let at_start = parsed(&bytes);
+            for shift in 1..8 {
+                let mut moved = vec![0; shift];
+                moved.extend_from_slice(&bytes);
+                proptest::prop_assert_eq!(&parsed(&moved[shift..]), &at_start);
+            }
         }
     }
 
