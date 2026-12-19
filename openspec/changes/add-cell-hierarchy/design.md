@@ -1322,6 +1322,21 @@ renames across their edges: nothing outside found, `EXDEV`) and
 live view and a snapshot view, `EBADF` for a write through a descriptor
 opened for reading).
 
+**As built (task 3.5): benchmarks.** `kernel/src/cell/bench/views.rs`
+prints `rhizo-view` before the language runtimes, so the AArch64
+instruction-count job measures it. `cell.view_grant_us` is the host
+granting an `idle` cell a snapshot view of a directory of 16 files of
+1 MiB. `cell.view_read_us` is a `viewer read` cell, woken by the host,
+reading 1 MiB in 64 KiB reads through a read-only live view, then exiting.
+`cell.own_read_us` is the same read from its own files, which the spec
+measures the view read against. Under `-icount` the view read costs
+about 4 % more than the own read: 288,989 against 278,205 instructions
+on x86_64, 316,640 against 303,040 on AArch64. That is the volume's lock
+on every read. A snapshot view of 16 MiB costs 39,154 and 38,272
+instructions, because the blocks are shared, not copied. The lock-free
+flag that skips the view table on suspend and resume is set and cleared
+with the table locked, and is cleared when the last view ends.
+
 ## D12. Covert channels: inventory
 
 The method: list every kernel resource more than one cell can touch. For
