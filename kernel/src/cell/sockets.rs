@@ -91,17 +91,25 @@ pub(super) static WOKEN: AtomicBool = AtomicBool::new(false);
 #[derive(Default)]
 pub(super) struct CallNet(pub(super) Option<CallState>);
 
-/// Runs `f` on the sockets, noting woken waiters for [`wake_woken`] and,
-/// for the workloads' latencies, when it changed one, as a system call's
-/// change is noted: a cell that ends, or a host operation, wakes the cells
-/// waiting on its sockets too.
+/// Runs `f` on the sockets, noting woken waiters for [`wake_woken`].
 pub(super) fn with_net<R>(f: impl FnOnce(&mut Net) -> R) -> R {
     NET.with(|net| {
-        let changes = net.changes();
         let r = f(net);
         if net.has_woken() {
             WOKEN.store(true, Ordering::Release);
         }
+        r
+    })
+}
+
+/// [`with_net`] for a change no system call makes (a cell's sockets
+/// released, a host operation on handles), noted for the workloads'
+/// latencies as a call's change is: the cells it wakes count from it.
+/// Kept off [`with_net`], which every scheduling step may take.
+pub(super) fn with_net_noted<R>(f: impl FnOnce(&mut Net) -> R) -> R {
+    with_net(|net| {
+        let changes = net.changes();
+        let r = f(net);
         if prof::on() && net.changes() != changes {
             prof::net_changed(now_ns());
         }
@@ -184,7 +192,7 @@ pub fn close_parked(snapshot: &Snapshot) {
 pub(super) fn release_sockets(fs: &Fs, id: u32, network_ends: bool) {
     let policy = network_ends && POLICIES.load(Ordering::Acquire);
     if fs.has_sockets() || policy {
-        with_net(|net| {
+        with_net_noted(|net| {
             for h in fs.sockets() {
                 net.forget(h, id);
                 net.release(h);

@@ -505,7 +505,10 @@ host test or the measured load:
 - A socket change made outside a system call (a ping worker ending
   ends its channel, and wakes the echo worker) left the wake-up's
   latency stamp at the last call's, so wake-up latencies read up to
-  151 ms. The kernel now stamps every change to the sockets it makes.
+  151 ms. The kernel now stamps the changes it makes outside a call
+  (a cell's sockets released, host operations on handles). It does not
+  stamp in every `with_net`, which a scheduling step may take: that
+  cost every switch between cells 9 instructions on AArch64 (+1.2 %).
 
 `bench/baseline.json` is left as it is: no gated metric gets worse by
 these figures, and the `ci` values (KVM) come from `bench.yml` on main,
