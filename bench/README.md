@@ -495,6 +495,18 @@ the same instruction counts as x86_64's, on `qemu-virt-icount`, gated at
 publishes them as `bench-aarch64-medians` and `bench-aarch64-results-N`
 annotations, apart from the x86_64 `bench-results-N` of `bench.yml`.
 
+Each `-icount` run keeps what the kernel printed within its 60 s limit
+(`RUN_TIMEOUT`). Emulated on the ARM runner, the AArch64 run reaches that
+limit in the language runtimes (MicroPython, CPython, the agent), so it
+measures only the figures the `bench-cell` kernel prints before them: the
+spawn, run, switch, fork, workload and WebAssembly counts, then the
+loopback and snapshot counts (`cell.resume_insns`,
+`cell.tcp_resume_insns`; change `gate-aarch64-resume`). The figures
+printed after the runtimes (threads, files, `cell.syscall_insns`, the
+dynamic program) and the counter passes are not measured there, and
+`ci-arm` has no baseline for them. A new figure that AArch64 should gate
+is printed before the runtimes.
+
 ## Measuring on real ARM64 hardware (`dedicated`)
 
 Any ARM64 Linux machine with KVM works; the benchmarks only need QEMU,

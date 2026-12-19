@@ -208,9 +208,32 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-wasm cold_ns={cold} warm_ns={warm}"
     );
-    // Before the others on purpose: the interpreter churns through memory,
-    // and the figures after it must not depend on that (design D2 of
-    // `reuse-freed-frames`).
+    // The loopback and snapshot figures next, before the language
+    // runtimes: the AArch64 runner's instruction counts stop at its run's
+    // time limit, which the runtimes reach (change `gate-aarch64-resume`).
+    let (pipe, loopback, tcp_resume) = net();
+    let egress = egress_check();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-net pipe_rtt_ns={pipe} loopback_rtt_ns={loopback} tcp_resume_ns={tcp_resume} \
+         egress_check_ns={egress}"
+    );
+    let s = suspend_resume();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-snapshot suspend_ns={} resume_ns={} resume_eager_ns={} resume_touch_ns={} bytes={} \
+         export_ns={} import_ns={}",
+        s[0],
+        s[1],
+        s[2],
+        s[3],
+        s[4],
+        s[5],
+        s[6]
+    );
+    // Before the figures below on purpose: the interpreter churns through
+    // memory, and the figures after it must not depend on that (design D2
+    // of `reuse-freed-frames`).
     if let Some((cold, warm)) = python() {
         let _ = writeln!(
             rhizo_hal::ConsoleWriter(console),
@@ -253,13 +276,6 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-files write_read_ns={write_read} fork_ns={fork_files}"
     );
-    let (pipe, loopback, tcp_resume) = net();
-    let egress = egress_check();
-    let _ = writeln!(
-        rhizo_hal::ConsoleWriter(console),
-        "rhizo-net pipe_rtt_ns={pipe} loopback_rtt_ns={loopback} tcp_resume_ns={tcp_resume} \
-         egress_check_ns={egress}"
-    );
     match wire_rtts() {
         Ok((rtt, rules)) => {
             let _ = writeln!(
@@ -274,19 +290,6 @@ fn benchmarks(console: &mut impl Console) {
             );
         }
     }
-    let s = suspend_resume();
-    let _ = writeln!(
-        rhizo_hal::ConsoleWriter(console),
-        "rhizo-snapshot suspend_ns={} resume_ns={} resume_eager_ns={} resume_touch_ns={} bytes={} \
-         export_ns={} import_ns={}",
-        s[0],
-        s[1],
-        s[2],
-        s[3],
-        s[4],
-        s[5],
-        s[6]
-    );
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-ops syscall_ns={}",
