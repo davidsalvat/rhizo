@@ -54,6 +54,7 @@ mod smp;
 mod snapshots;
 mod stack;
 mod threads;
+mod wasm;
 
 use boot::*;
 pub(crate) use cells::run_expected;
@@ -87,6 +88,7 @@ const AREAS: &[&[TestCase]] = &[
     net::ALL,
     cpython::ALL,
     dynamic::ALL,
+    wasm::ALL,
     threads::ALL,
     jit::ALL,
     smp::ALL,

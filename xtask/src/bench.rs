@@ -716,6 +716,7 @@ fn measure_cells(
         let (mut fork, mut fork_touch, mut template) = (Vec::new(), Vec::new(), Vec::new());
         let (mut export, mut import) = (Vec::new(), Vec::new());
         let (mut cold, mut warm) = (Vec::new(), Vec::new());
+        let (mut wasm_cold, mut wasm_warm) = (Vec::new(), Vec::new());
         let (mut file_write_read, mut fork_files) = (Vec::new(), Vec::new());
         let (mut pipe_rtt, mut loopback_rtt, mut tcp_resume) = (Vec::new(), Vec::new(), Vec::new());
         let (mut wire_rtt, mut wire_skipped) = (Vec::new(), None);
@@ -755,6 +756,11 @@ fn measure_cells(
                     if let Some((c, w)) = parse_workload_line(&out.output) {
                         cold.push(c as f64 / 1000.0);
                         warm.push(w as f64 / 1000.0);
+                    }
+                    let wasm = |key| crate::profile::field(&out.output, "rhizo-wasm", key);
+                    if let (Some(c), Some(w)) = (wasm("cold_ns"), wasm("warm_ns")) {
+                        wasm_cold.push(c as f64 / 1000.0);
+                        wasm_warm.push(w as f64 / 1000.0);
                     }
                     if let Some(f) = parse_fork_line(&out.output) {
                         fork.push(f.fork_ns as f64 / 1000.0);
@@ -932,6 +938,8 @@ fn measure_cells(
             ("cell.spawn_from_template_us", "us", &mut template),
             ("workload.cold_us", "us", &mut cold),
             ("workload.warm_us", "us", &mut warm),
+            ("workload.wasm_cold_us", "us", &mut wasm_cold),
+            ("workload.wasm_warm_us", "us", &mut wasm_warm),
             ("cell.file_write_read_us", "us", &mut file_write_read),
             ("cell.fork_with_files_us", "us", &mut fork_files),
             ("cell.pipe_rtt_ns", "ns", &mut pipe_rtt),

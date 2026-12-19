@@ -201,6 +201,13 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-workload cold_ns={cold} warm_ns={warm}"
     );
+    // Right after it: a cheap figure, printed early enough for the AArch64
+    // runner's instruction counts (change `add-wasm-cell`).
+    let (cold, warm) = wasm();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-wasm cold_ns={cold} warm_ns={warm}"
+    );
     // Before the others on purpose: the interpreter churns through memory,
     // and the figures after it must not depend on that (design D2 of
     // `reuse-freed-frames`).

@@ -106,23 +106,39 @@ pub(super) fn dynamic() -> Option<(u64, u64)> {
 /// cold from its executable (warm-up included), and forked from a template
 /// frozen after its warm-up. Medians over 7 rounds.
 pub(super) fn workload() -> (u64, u64) {
+    cold_and_warm("libc_warm", &[], b"warm")
+}
+
+/// A WebAssembly tool run by `wasmi` (`wasm`, change `add-wasm-cell`):
+/// started cold from its executable (the interpreter, the module validated
+/// and instantiated, the tool's answer, exit), and forked from a template
+/// frozen once the module was instantiated (`wasm wait`). Medians over 7
+/// rounds.
+pub(super) fn wasm() -> (u64, u64) {
+    cold_and_warm("wasm", &[b"wait"], b"ready")
+}
+
+/// Test cell `name` run cold to its exit, and copies of a template of it
+/// (started with `template_args`) frozen at the end of the slice that
+/// printed `line`, each run to its exit. Medians over 7 rounds.
+fn cold_and_warm(name: &str, template_args: &[&[u8]], line: &[u8]) -> (u64, u64) {
     const ROUNDS: usize = 7;
-    let image = test_image("libc_warm");
+    let image = test_image(name);
     let ns = |t0: u64, t1: u64| bench_ns(t1 - t0).unwrap_or(0);
     let mut host = Host::new();
     let (mut cold, mut warm) = (Vec::new(), Vec::new());
     for _ in 0..ROUNDS {
         let t0 = bench_clock();
         let id = host
-            .spawn(image, &[b"libc_warm"], true, false)
+            .spawn(image, &[name.as_bytes()], true, false)
             .expect("spawn");
         host.run(|h| h.finished(id).is_some());
         cold.push(ns(t0, bench_clock()));
     }
-    let template = host
-        .spawn(image, &[b"libc_warm"], true, false)
-        .expect("spawn");
-    host.run_to_pause(template, b"warm", Pause::Slice)
+    let mut argv = alloc::vec![name.as_bytes()];
+    argv.extend_from_slice(template_args);
+    let template = host.spawn(image, &argv, true, false).expect("spawn");
+    host.run_to_pause(template, line, Pause::Slice)
         .unwrap_or_else(|why| panic!("{why}"));
     assert!(host.freeze(template));
     for _ in 0..ROUNDS {

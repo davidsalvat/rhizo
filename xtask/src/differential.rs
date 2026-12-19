@@ -14,7 +14,8 @@ mod expected {
 use expected::{
     AGENT_TRANSCRIPT, AGENT_TURNS, CHAT_MESSAGES, CHAT_TRANSCRIPT, CPYTHON_ARGV, CPYTHON_STDOUT,
     DYNAMIC, Ending, NODE_ARGV, NODE_MODEL_LINE, NODE_STDOUT, NUMPY_ARGV, NUMPY_STDOUT, PROGRAMS,
-    PYTHON_COMMAND, PYTHON_STDOUT, REQUESTS_ARGV, REQUESTS_STDOUT,
+    PYTHON_COMMAND, PYTHON_STDOUT, REQUESTS_ARGV, REQUESTS_STDOUT, WASM_REQUEST,
+    WASM_REQUEST_STDOUT, WASM_SESSION_STDOUT,
 };
 
 /// Why the check cannot run on this host, if it cannot.
@@ -71,11 +72,59 @@ pub fn check(dir: &Path) -> Result {
             .into_error());
         }
     }
+    check_wasm(dir)?;
     check_python(dir, &scratch)?;
     check_cpython(&scratch)?;
     check_dynamic()?;
     check_node()?;
     check_packages()
+}
+
+/// The `wasm` cell with arguments and input (change `add-wasm-cell`): its
+/// tool given [`WASM_REQUEST`] on standard input prints
+/// [`WASM_REQUEST_STDOUT`], and `wasm session` prints
+/// [`WASM_SESSION_STDOUT`]; both exit with 0.
+fn check_wasm(dir: &Path) -> Result {
+    use std::io::Write;
+    use std::process::Stdio;
+    let path = dir.join("wasm");
+    for (arg, input, stdout) in [
+        (None, WASM_REQUEST, WASM_REQUEST_STDOUT),
+        (Some("session"), "", WASM_SESSION_STDOUT),
+    ] {
+        let mut child = Command::new(&path)
+            .args(arg)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot run {}: {e}", path.display()))?;
+        child
+            .stdin
+            .take()
+            .expect("piped")
+            .write_all(input.as_bytes())
+            .map_err(|e| format!("cannot write to {}: {e}", path.display()))?;
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("cannot run {}: {e}", path.display()))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() || text != stdout {
+            return Err(
+                Failure::new("differential", "`wasm` behaves differently on Linux")
+                    .location("cells/src/bin/wasm.rs")
+                    .expected(format!("exit 0, stdout {stdout:?} (cells/expected.rs)"))
+                    .actual(format!("{:?}, stdout {text:?}", out.status))
+                    .hint("Linux is the reference: fix the cell, its module or the expectation")
+                    .reproduce(format!(
+                        "printf %s {input:?} | {} {}",
+                        path.display(),
+                        arg.unwrap_or_default()
+                    ))
+                    .into_error(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Node.js, when packed (`RHIZO_NODE`): from its tree laid out as in a cell,

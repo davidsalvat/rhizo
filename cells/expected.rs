@@ -151,6 +151,13 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
          syscall into code ok\nturns 200 ok\nbounce ok\njit ok\n",
         Ending::Exit(0),
     ),
+    // A WebAssembly tool run by `wasmi` (change `add-wasm-cell`): the
+    // answer for its built-in request, standard input being empty.
+    (
+        "wasm",
+        "words 24 lines 3 longest 9 digest 9fc784c172fce5b4\n",
+        Ending::Exit(0),
+    ),
 ];
 
 /// Hostile test cells run only in the kernel (spec `isolation`): random
@@ -353,3 +360,16 @@ pub const REQUESTS_ARGV: [&str; 3] = ["usr/bin/python3", "-s", "app/requests_dem
 pub const REQUESTS_STDOUT: &str = "requests 2.34.2 status 200\n\
      type application/json encoding ascii\n\
      call compute {\"n\": 537, \"seed\": 618}\n";
+
+/// The `wasm` cell's tool (`cells/wasm/tool.wat`, change `add-wasm-cell`)
+/// given [`WASM_REQUEST`] on its standard input, and what it prints.
+#[allow(dead_code)]
+pub const WASM_REQUEST: &str = "Summarize: fork the cell, SUSPEND it,\nresume it elsewhere.\n";
+#[allow(dead_code)]
+pub const WASM_REQUEST_STDOUT: &str = "words 9 lines 2 longest 10 digest a5e47278a136b402\n";
+/// What `wasm session` prints: the module's state after 1000 steps, a
+/// pause after `ready` (where a host forks or suspends it), 1000 steps
+/// more, then its own id kept across three yields. A copy made at the pause
+/// prints only what follows `ready`.
+#[allow(dead_code)]
+pub const WASM_SESSION_STDOUT: &str = "ready\nstate 2000 digest 6bdb8518f1271835\nown ok\n";
