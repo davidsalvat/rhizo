@@ -81,6 +81,7 @@ pub extern "C" fn kernel_main(boot_arg: u64, entry_cycles: u64) -> ! {
         crate::memory::debug_free as fn() -> (u64, u64) as usize,
         core::sync::atomic::Ordering::Relaxed,
     );
+    #[cfg(feature = "ktest")]
     let status = rhizo_core::ktest::run(
         &mut console,
         &[tests::chosen(&cmdline), arch::tests::ALL],
