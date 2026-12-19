@@ -85,7 +85,8 @@ change (design D16).
 
 ## 4. Phase 4: cells creating cells
 
-- [ ] 4.1 Kernel endpoint with rights, requests in `rhizo-control` frames (D10, D14); verify `cargo test -p rhizo-control cell_requests` (hostile input properties)
+- [x] 4.1 Kernel endpoint with rights, requests in `rhizo-control` frames (D10, D14); verify `cargo test -p rhizo-control cell_requests` (hostile input properties)
+  Done as design D10 records ("As built (task 4.1)"): the requests, replies and endpoint rights in `rhizo-control`. Left to 4.2, which first answers them: the endpoint in the kernel (`/run/rhizo/kernel`, granted by a cell's creator) and each request's effect
 - [ ] 4.2 `spawn` (a fork of the requester, a copy of a template it holds, a program from its own files), `channel`, `derive`, `revoke`, `narrow`, `reparent`, `promote` (D2, D13); verify the in-kernel `children_from_inside` on both architectures
 - [ ] 4.3 Hostile tests: `fork_bomb_from_inside`, `child_cannot_escape` (wider egress, self-promotion, re-parenting itself or its parent, a control handle on itself), `image_cache_untouched_by_cells`; verify on both architectures
 - [ ] 4.4 Benchmark `cell.child_spawn_us` against `control.fork_us`; verify `cargo xtask bench --env ci --check`

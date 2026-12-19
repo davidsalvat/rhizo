@@ -29,12 +29,17 @@
 //! The kernel also sends the host audit records, unasked, with identifier
 //! 0 ([`Message::Audit`], design D18 of `add-cell-hierarchy`); [`audit`]
 //! has the records and the ring that keeps them until they leave.
+//!
+//! A cell speaks to the kernel in the same frames, one per message on its
+//! kernel endpoint, with requests of its own ([`cell`], design D10 of
+//! `add-cell-hierarchy`).
 
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
 pub mod audit;
+pub mod cell;
 
 use alloc::vec::Vec;
 

@@ -293,12 +293,17 @@ refuses SHALL end the cell instead.
 A cell given `/run/rhizo/kernel` SHALL be able to send it requests in the
 control protocol's frames to create a child, make channels, derive and
 revoke handles, and narrow, re-parent or promote its descendants, each
-needing the matching right of the endpoint; a malformed request SHALL be
-refused without harm.
+needing the matching right of the endpoint (`narrow` for narrowing,
+re-parenting and promoting); a malformed request SHALL be refused without
+harm.
 
 #### Scenario: Missing right
 - **WHEN** a cell whose kernel endpoint lacks the spawn right asks for a child
 - **THEN** the request is refused and no cell is made
+
+#### Scenario: Malformed request
+- **WHEN** a cell sends its kernel endpoint a message that is no request (cut short, of another version, of a kind no cell sends, or naming a handle neither its message nor its `/run/rhizo` holds)
+- **THEN** it is refused with its reason and nothing changes
 
 ### Requirement: Children made by a cell
 A child made at a cell's request SHALL be its child: a fork of it, a copy
