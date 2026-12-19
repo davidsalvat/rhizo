@@ -14,4 +14,4 @@
 
 - [x] 3.1 The server load before and after (D3); verify the figures in `design.md`
 - [x] 3.2 `bench/README.md`: why the workers keep their schedule; verify `cargo xtask check` (links)
-- [ ] 3.3 Verify `openspec validate fix-density-p99 --strict`, `cargo xtask check`, `cargo xtask ci` on both architectures, `cargo xtask bench --icount-only --check`, and CI on the pull request
+- [x] 3.3 Verify `openspec validate fix-density-p99 --strict`, `cargo xtask check`, `cargo xtask ci` on both architectures, `cargo xtask bench --icount-only --check`, and CI on the pull request (#185, green at `f346d90`)
