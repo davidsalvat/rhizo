@@ -203,9 +203,19 @@ Memory per cell:
   60 KiB smaller.
 
 `bench/baseline.json` goes down to the CI figures of this pull request for
-the metrics that improve (the instruction counts from the pull request's
-gates, the density figures from a run of the `bench` workflow on its
-branch); no baseline goes up.
+the metrics that improve, and no baseline goes up. The instruction counts
+come from the pull request's two gates: x86_64 `cell.spawn_insns` 9,384,
+`cell.run_insns` 60,026, `cell.resume_insns` 3,726,
+`cell.resume_eager_insns`, `cell.resume_touch_insns`,
+`cell.suspend_insns`, `cell.tcp_resume_insns`, `workload.warm_insns`,
+and a few others lower by less than 1 %; AArch64 `cell.spawn_insns` 6,976,
+`cell.run_insns` 73,152, `workload.warm_insns` and the `cell_loop`
+breakdown. `cell.suspended_bytes` becomes 5,383, from a run of the
+`bench` workflow on the branch (the same figure as the local run; it is
+deterministic). On that run `cell.spawn_us` was 0.83 us on every VMM,
+against baselines of about 2.45 us; the timing baselines stay as they are,
+since one run on a shared runner is not a baseline. `cell.idle_bytes` did
+not change with this change and keeps its baseline.
 
 ## Risks
 

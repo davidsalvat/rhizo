@@ -15,5 +15,5 @@
 
 ## 4. Benchmarks
 
-- [ ] 4.1 `cargo xtask bench --icount-only --check` on both architectures with no metric over its gate; `bench/baseline.json` lowered to CI figures for the metrics that improve (D5); verify the CI benchmark jobs pass
+- [x] 4.1 `cargo xtask bench --icount-only --check` on both architectures with no metric over its gate; `bench/baseline.json` lowered to CI figures for the metrics that improve (D5); verify the CI benchmark jobs pass
 - [x] 4.2 `openspec validate lazy-cell-stack --strict`; `cargo xtask ci` and `cargo xtask --arch x86_64 ci`
