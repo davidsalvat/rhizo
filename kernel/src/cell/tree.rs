@@ -709,8 +709,11 @@ impl Host {
     /// `rhizo_cap::Tree::reparent`. The cells whose budget, policy, domain
     /// or number changed get them.
     #[cfg_attr(
-        not(any(feature = "ktest", feature = "control")),
-        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
+        not(any(feature = "ktest", feature = "bench-cell", feature = "control")),
+        allow(
+            dead_code,
+            reason = "used by in-kernel tests, benchmarks and the control kernel"
+        )
     )]
     pub fn reparent(&mut self, id: u32, to: u32, by: Actor) -> Result<(), TreeError> {
         let n = self.tree.get().get(id).ok_or(TreeError::NotFound)?;

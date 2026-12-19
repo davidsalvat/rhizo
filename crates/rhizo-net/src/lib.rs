@@ -427,6 +427,9 @@ pub struct Net {
     /// Per channel endpoint, the first socket holding it (`NO_SOCKET`:
     /// none), the others linked through [`State::Endpoint`].
     ends: Vec<Handle>,
+    /// The endpoint sockets by grant, sorted: what [`Net::grant_gone`]
+    /// reads instead of every socket (change `grant-gone-index`).
+    by_grant: Vec<(u32, Handle)>,
     /// Grants whose last socket closed, for the kernel to drop
     /// ([`take_dropped`](Self::take_dropped)).
     dropped: Vec<u32>,
@@ -515,6 +518,7 @@ impl Net {
             reserved: 0,
             channels: Channels::new(),
             ends: Vec::new(),
+            by_grant: Vec::new(),
             dropped: Vec::new(),
             orphans: Vec::new(),
             draining: false,
@@ -928,9 +932,12 @@ impl Net {
             State::Endpoint {
                 end, grant, next, ..
             } => {
+                rhizo_cap::take(&mut self.by_grant, (grant, h));
                 self.dropped.push(grant);
                 self.after = true;
                 self.leave_end(h, end, next);
+                #[cfg(test)]
+                self.check().expect("the sockets by grant");
             }
             _ => {}
         }

@@ -766,8 +766,12 @@ fn grant() -> u64 {
 /// the next, and 400 channels between them, each end held by one. An `idle`
 /// cell holding a handle on the first and a channel to it is then forked,
 /// its fork killed, and it is suspended and resumed lazily, 21 times: the
-/// median of each, which costs what that cell holds, not the table.
-pub(super) fn crowd() -> [u64; 4] {
+/// median of each, which costs what that cell holds, not the table. Then
+/// (change `grant-gone-index`), among the same grants and the crowd's 800
+/// endpoint sockets, the median of killing a cell holding a channel end
+/// that another cell holds a handle on, 21 times, and of moving a child
+/// with one handle between two parents, 42 times.
+pub(super) fn crowd() -> [u64; 6] {
     use rhizo_cap::{Actor, Rights};
     const ROUNDS: usize = 21;
     let ns = |t0: u64, t1: u64| bench_ns(t1 - t0).unwrap_or(0);
@@ -829,9 +833,62 @@ pub(super) fn crowd() -> [u64; 4] {
             s.push(ns(a, b));
         }
     }
+    // The end of a cell holding a channel end to a cell of its own, which
+    // also holds a handle on it: the handle is revoked, and its sockets
+    // read as closed (`Net::grant_gone`).
+    let peer = idle(&mut host);
+    let mut ends = Vec::with_capacity(ROUNDS);
+    for i in 0..ROUNDS as u32 {
+        let end = idle(&mut host);
+        host.grant_channel(end, peer, talk, &label(b'e', i))
+            .expect("its channel");
+        host.grant(Actor::Host, peer, end, Rights::MESSAGE, &label(b'h', i))
+            .expect("a handle on it");
+        let t0 = bench_clock();
+        assert!(host.kill(end));
+        ends.push(ns(t0, bench_clock()));
+    }
+    // A child holding a handle on a cell outside the crowd, moved between
+    // two parents of its domain: the move's handle check.
+    let root = idle(&mut host);
+    let quota = Quota {
+        memory: 24 << 20,
+        cpu_ns: u64::MAX - 1,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(root, quota, 4));
+    let parent = rhizo_cap::Spec {
+        limits: rhizo_cap::Limits {
+            memory: 8 << 20,
+            sockets: 4,
+            cells: 1,
+            ..child_spec().limits
+        },
+        ..child_spec()
+    };
+    let [a, b, moved] = [(); 3].map(|()| idle(&mut host));
+    for (id, under, spec) in [
+        (a, root, &parent),
+        (b, root, &parent),
+        (moved, a, &child_spec()),
+    ] {
+        host.adopt(id, under, spec.clone(), Actor::Host)
+            .expect("placed");
+    }
+    host.grant(Actor::Host, moved, peer, Rights::MESSAGE, b"peer")
+        .expect("its handle");
+    let mut moves = Vec::with_capacity(2 * ROUNDS);
+    for _ in 0..ROUNDS {
+        for to in [b, a] {
+            let t0 = bench_clock();
+            host.reparent(moved, to, Actor::Host).expect("moved");
+            moves.push(ns(t0, bench_clock()));
+        }
+    }
     drop(host);
     no_handles_left();
-    samples.map(|mut s| {
+    let [fork, kill, suspend, resume] = samples;
+    [fork, kill, suspend, resume, ends, moves].map(|mut s| {
         s.sort_unstable();
         s[s.len() / 2]
     })

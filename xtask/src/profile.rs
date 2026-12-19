@@ -54,6 +54,8 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-crowd", "kill_ns", "cell.crowded_kill"),
     ("rhizo-crowd", "suspend_ns", "cell.crowded_suspend"),
     ("rhizo-crowd", "resume_ns", "cell.crowded_resume"),
+    ("rhizo-crowd", "end_ns", "cell.crowded_end"),
+    ("rhizo-crowd", "move_ns", "cell.crowded_move"),
     ("rhizo-ops", "cow_fault_ns", "cell.cow_fault"),
 ];
 
@@ -711,6 +713,16 @@ mod tests {
         assert_eq!(find(&c, "cell.crowded_kill_insns"), Some(3.0));
         assert_eq!(find(&c, "cell.crowded_suspend_insns"), Some(2.0));
         assert_eq!(find(&c, "cell.crowded_resume_insns"), Some(1.0));
+    }
+
+    #[test]
+    fn crowded_ends_and_moves_are_counted() {
+        let c = counted(
+            "rhizo-crowd fork_ns=4 kill_ns=3 suspend_ns=2 resume_ns=1 end_ns=6 move_ns=5\n",
+            "insns",
+        );
+        assert_eq!(find(&c, "cell.crowded_end_insns"), Some(6.0));
+        assert_eq!(find(&c, "cell.crowded_move_insns"), Some(5.0));
     }
 
     #[test]
