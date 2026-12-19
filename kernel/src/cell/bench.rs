@@ -196,13 +196,6 @@ fn benchmarks(console: &mut impl Console) {
         "rhizo-shares switch_ns={}",
         switch_domains_ns()
     );
-    // Host operations on a cell among grants it has nothing to do with
-    // (change `index-grants-per-cell`), early for the same reason.
-    let [fork, kill, suspend, resume] = crowd();
-    let _ = writeln!(
-        rhizo_hal::ConsoleWriter(console),
-        "rhizo-crowd fork_ns={fork} kill_ns={kill} suspend_ns={suspend} resume_ns={resume}"
-    );
     let (cold, warm) = workload();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
@@ -237,6 +230,15 @@ fn benchmarks(console: &mut impl Console) {
         s[4],
         s[5],
         s[6]
+    );
+    // Host operations on a cell among grants it has nothing to do with
+    // (change `index-grants-per-cell`): before the runtimes, for the
+    // AArch64 runner, and after the loopback figures, which the sockets
+    // its channels leave behind would change.
+    let [fork, kill, suspend, resume] = crowd();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-crowd fork_ns={fork} kill_ns={kill} suspend_ns={suspend} resume_ns={resume}"
     );
     // Before the figures below on purpose: the interpreter churns through
     // memory, and the figures after it must not depend on that (design D2
