@@ -224,19 +224,20 @@ fn laptop(console: &mut impl Console) {
 
 /// Every worker runs one operation per period.
 const PERIOD_MS: u64 = 200;
-/// The port each `pair` worker listens on, in its own loopback network.
-const PORT: u16 = 7600;
 /// Memory left free for what the workers take while they run.
 const HEADROOM: u64 = 32 << 20;
 /// The host suspends and resumes one worker, and forks one, this often.
 const HOST_PERIOD_NS: u64 = 10_000_000;
-/// One group of the mix: 6 computing, 2 on files, 2 pairs over TCP, each
-/// pair the two threads of one cell (cells no longer share a loopback
-/// network, design D5 of `add-cell-hierarchy`: the two cells a pair took
-/// before compute now), so 10,000 cells hold 2,000 connections in about
-/// 4,000 of the kernel's 4,096 sockets, as before.
-const MIX: [usize; 10] = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2];
-const MODES: [&[u8]; 3] = [b"cpu", b"file", b"pair"];
+/// One group of the mix: 4 computing, 2 on files, 2 pairs of cells joined
+/// by a channel the host grants them (cells share no loopback network,
+/// design D5 of `add-cell-hierarchy`), each pair a `ping` worker and the
+/// `echo` worker after it, so 10,000 cells hold 2,000 channels in 4,000 of
+/// the kernel's 4,096 sockets, as the loopback pairs did. The first of a
+/// group computes: the host forks it.
+const MIX: [usize; 10] = [0, 0, 0, 0, 1, 1, 2, 3, 2, 3];
+const MODES: [&[u8]; 4] = [b"cpu", b"file", b"ping", b"echo"];
+/// The kind of an `echo` worker, the second of a pair.
+const ECHO: usize = 3;
 
 /// The value after `key=` in `out`.
 fn field(out: &[u8], key: &str) -> Option<u64> {
@@ -254,17 +255,11 @@ fn server(console: &mut impl Console) {
     let mut host = Host::new();
     let start = memory::free_bytes();
     let period = format!("{PERIOD_MS}");
-    let (secs_arg, port) = (format!("{secs}"), format!("{PORT}"));
+    let secs_arg = format!("{secs}");
     let templates: Vec<u32> = MODES
         .iter()
         .map(|mode| {
-            let argv: [&[u8]; 5] = [
-                b"worker",
-                mode,
-                period.as_bytes(),
-                secs_arg.as_bytes(),
-                port.as_bytes(),
-            ];
+            let argv: [&[u8]; 4] = [b"worker", mode, period.as_bytes(), secs_arg.as_bytes()];
             let id = host
                 .spawn(test_image("worker"), &argv, true, false)
                 .expect("spawn a worker");
@@ -272,8 +267,7 @@ fn server(console: &mut impl Console) {
             // Frozen only once in its hour's sleep, which its forks find
             // expired: a slice that ends between `ready` and the sleep would
             // leave every fork to start that sleep (change
-            // `fix-lost-wakeup-smp`). A `pair` worker's server thread waits
-            // in `accept` meanwhile: no thread of it may run.
+            // `fix-lost-wakeup-smp`).
             while !host.waits(id) {
                 host.step();
             }
@@ -300,17 +294,35 @@ fn server(console: &mut impl Console) {
                     break 'fill;
                 }
             }
+            if kind == ECHO {
+                let [(ping, _), (echo, _)] = workers[workers.len() - 2..] else {
+                    unreachable!("a ping worker comes before each echo worker")
+                };
+                let talk = rhizo_cap::Rights::SEND | rhizo_cap::Rights::RECEIVE;
+                if host.grant_channel(ping, echo, talk, b"peer").is_err() {
+                    limit = "channel-refused";
+                    workers.truncate(workers.len() - 2);
+                    host.kill(ping);
+                    host.kill(echo);
+                    break 'fill;
+                }
+            }
         }
     }
+    // Whole groups only: a ping worker without its echo worker would fail.
+    let whole = workers.len() - workers.len() % MIX.len();
+    for &(id, _) in &workers[whole..] {
+        host.kill(id);
+    }
+    workers.truncate(whole);
     let fill_ns = timer::cycles_to_ns(Counter.cycles() - fill).unwrap_or(0);
     let untagged = prof::stop().count(Count::Untagged);
     let cells = workers.len();
     let mut peak = start - memory::free_bytes();
 
     // Load: the workers run for `secs`; meanwhile, at a constant rate, the
-    // host suspends and resumes the next worker (its connections stay), and
-    // forks the next one that computes or writes files (a fork's
-    // connections are reset). The latencies count from the first moment no
+    // host suspends and resumes the next worker (its channel stays), and
+    // forks the first worker of its group, which computes. The latencies count from the first moment no
     // cell runs: before it, every worker runs for the first time, all at
     // once (design D6 of `add-socket-wait-queues`).
     prof::start();
