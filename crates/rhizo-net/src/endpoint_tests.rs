@@ -2,6 +2,7 @@
 //! `add-cell-hierarchy`), through the public operations.
 
 use super::*;
+use proptest::prelude::*;
 use rhizo_cap::limits::{
     INBOX_MAX, MESSAGE_HANDLES_MAX, MESSAGE_MAX, QUEUE_BYTES_MAX, QUEUE_MESSAGES_MAX,
 };
@@ -567,4 +568,85 @@ fn handle_keys_depend_on_the_secret() {
     assert_ne!(net.seal(&[9, 1 << 32 | 5]), key, "order counts");
     net.set_secret([1, 3]);
     assert_ne!(net.seal(&[1 << 32 | 5, 9]), key);
+}
+
+/// An operation of [`sockets_by_grant_match_a_scan`].
+#[derive(Debug, Clone)]
+enum EndOp {
+    /// A socket on an endpoint (of four channels) for a grant (of eight).
+    Endpoint(u32, u32),
+    /// A socket released.
+    Release(usize),
+    /// A grant revoked, or gone with its holder.
+    Gone(u32),
+    /// A socket carried in a message over another.
+    Carry(usize, usize),
+    /// A socket of a copy of its cell.
+    Fork(usize),
+}
+
+fn end_op() -> impl Strategy<Value = EndOp> {
+    prop_oneof![
+        4 => (0u32..8, 0u32..8).prop_map(|(e, g)| EndOp::Endpoint(e, g)),
+        2 => (0usize..16).prop_map(EndOp::Release),
+        2 => (0u32..8).prop_map(EndOp::Gone),
+        2 => (0usize..16, 0usize..16).prop_map(|(h, over)| EndOp::Carry(h, over)),
+        1 => (0usize..16).prop_map(EndOp::Fork),
+    ]
+}
+
+proptest! {
+    /// Change `grant-gone-index`: after any sequence of endpoint sockets
+    /// made, released, carried in messages and copied, and of grants going,
+    /// the sockets by grant are those a scan finds (`Net::check`), and no
+    /// socket holds an endpoint through a grant that went.
+    #[test]
+    fn sockets_by_grant_match_a_scan(ops in proptest::collection::vec(end_op(), 1..80)) {
+        let mut net = Net::new();
+        let ends: Vec<u32> = (0..4).flat_map(|_| channel(&mut net)).collect();
+        let mut held: Vec<Handle> = Vec::new();
+        let mut gone: Vec<u32> = Vec::new();
+        let pick = |v: &[Handle], i: usize| v.get(i % v.len().max(1)).copied();
+        for op in &ops {
+            match *op {
+                EndOp::Endpoint(e, g) => {
+                    // A grant that went never comes back under its number
+                    // while its sockets are still held.
+                    if !gone.contains(&g)
+                        && let Ok(h) = net.endpoint(ends[e as usize], g, ALL)
+                    {
+                        held.push(h);
+                    }
+                }
+                EndOp::Release(i) => {
+                    if let Some(h) = pick(&held, i) {
+                        held.retain(|&x| x != h);
+                        net.release(h);
+                    }
+                }
+                EndOp::Gone(g) => {
+                    net.grant_gone(g);
+                    gone.push(g);
+                }
+                EndOp::Carry(i, over) => {
+                    if let (Some(h), Some(o)) = (pick(&held, i), pick(&held, over))
+                        && h != o
+                        && net.send_message(o, b"", &[h]).is_ok()
+                    {
+                        held.retain(|&x| x != h);
+                    }
+                }
+                EndOp::Fork(i) => {
+                    if let Some(h) = pick(&held, i) {
+                        held.push(net.fork(h, 9).unwrap());
+                    }
+                }
+            }
+            prop_assert_eq!(net.check(), Ok(()), "after {:?}", op);
+            for &h in &held {
+                let g = net.endpoint_of(h).map(|(_, g, _)| g);
+                prop_assert!(g.is_none_or(|g| !gone.contains(&g)), "after {:?}", op);
+            }
+        }
+    }
 }

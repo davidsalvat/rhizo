@@ -243,10 +243,11 @@ fn benchmarks(console: &mut impl Console) {
     // (change `index-grants-per-cell`): before the runtimes, for the
     // AArch64 runner, and after the loopback figures, which the sockets
     // its channels leave behind would change.
-    let [fork, kill, suspend, resume] = crowd();
+    let [fork, kill, suspend, resume, end, moved] = crowd();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
-        "rhizo-crowd fork_ns={fork} kill_ns={kill} suspend_ns={suspend} resume_ns={resume}"
+        "rhizo-crowd fork_ns={fork} kill_ns={kill} suspend_ns={suspend} resume_ns={resume} \
+         end_ns={end} move_ns={moved}"
     );
     // Before the figures below on purpose: the interpreter churns through
     // memory, and the figures after it must not depend on that (design D2

@@ -1062,8 +1062,13 @@ impl Grants {
     /// a change the kernel made to the tree, such as a move, design D8):
     /// no control handle on a cell held by it or a descendant, and every
     /// exposure that could reach them within its ceiling. `Denied` if not.
+    ///
+    /// `cells` holds every cell whose ancestors changed (a subtree that
+    /// moved): only their grants can newly have control flowing up, so only
+    /// theirs are checked, through the holder index (change
+    /// `grant-gone-index`).
     pub fn admits(&self, tree: &Tree, cells: &[u32]) -> Result<(), Error> {
-        for (_, g) in self.iter() {
+        for (_, g) in cells.iter().flat_map(|&c| self.held_by(c)) {
             if let Object::Cell(x) = g.object
                 && g.rights.any(Rights::CONTROL)
                 && (g.holder == x || tree.is_ancestor(x, g.holder))
