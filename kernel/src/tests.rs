@@ -51,6 +51,7 @@ mod shares;
 mod sharing;
 mod smp;
 mod snapshots;
+mod stack;
 mod threads;
 
 use boot::*;
@@ -68,6 +69,7 @@ const AREAS: &[&[TestCase]] = &[
     images::ALL,
     snapshots::ALL,
     fork::ALL,
+    stack::ALL,
     libc::ALL,
     files::ALL,
     density::ALL,

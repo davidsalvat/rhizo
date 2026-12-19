@@ -26,8 +26,10 @@ use threads::{Thread, Threads};
 pub const USER_END: u64 = 0x0000_7fff_ffff_f000;
 /// Top of a cell's stack (exclusive); the stack grows down from here.
 pub const STACK_TOP: u64 = USER_END;
-/// Stack pages mapped when a cell starts.
-pub const STACK_PAGES: u64 = 16;
+/// Most pages the initial stack (strings, `argv`, `envp`, the auxiliary
+/// vector) may take. Only the pages it takes are mapped when a cell starts
+/// (change `lazy-cell-stack`).
+pub const STACK_ARGS_PAGES: u64 = 16;
 /// Most the stack grows to below [`STACK_TOP`], a page at a time on first
 /// touch (the 8 MiB `RLIMIT_STACK` Linux gives a process).
 pub const STACK_LIMIT: u64 = 8 << 20;

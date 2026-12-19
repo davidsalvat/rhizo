@@ -5,7 +5,7 @@
 
 use crate::memory::write_bytes;
 use crate::space::{self, Frames};
-use crate::{STACK_PAGES, STACK_TOP, USER_END};
+use crate::{STACK_ARGS_PAGES, STACK_TOP, USER_END};
 use rhizo_hal::{PhysicalMemory, Tlb};
 use rhizo_mm::paging::{EntryFormat, MapError, PageFlags, PageSize, PageTable};
 use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE, align_down, align_up};
@@ -525,10 +525,12 @@ impl Aux {
     }
 }
 
-/// Maps the stack below [`STACK_TOP`] (leaving the page under it unmapped as a
-/// guard) and writes the initial stack: `argc`, `argv`, `envp`, the auxiliary
-/// vector (`aux`), the strings and 16 random bytes. Returns the initial
-/// stack pointer (16-byte aligned, pointing at `argc`).
+/// Writes the initial stack below [`STACK_TOP`]: `argc`, `argv`, `envp`,
+/// the auxiliary vector (`aux`), the strings and 16 random bytes, in at
+/// most [`STACK_ARGS_PAGES`] pages. Maps exactly the pages they take,
+/// zeroed, from the top down (change `lazy-cell-stack`): the rest of the
+/// stack grows on first touch ([`crate::space::grow_stack`]). Returns the
+/// initial stack pointer (16-byte aligned, pointing at `argc`).
 pub fn build_stack<F: EntryFormat, M: PhysicalMemory>(
     pt: &PageTable<F>,
     mem: &mut M,
@@ -538,11 +540,53 @@ pub fn build_stack<F: EntryFormat, M: PhysicalMemory>(
     envp: &[&[u8]],
     random: [u8; 16],
 ) -> Result<u64, ElfError> {
+    let mut string_addrs = [0u64; 64];
+    let count = argv.len() + envp.len();
+    if count > string_addrs.len() {
+        return Err(ElfError::OutOfMemory);
+    }
+    let all = [
+        (auxv::AT_PHDR, aux.phdr),
+        (auxv::AT_PHENT, aux.phent),
+        (auxv::AT_PHNUM, aux.phnum),
+        (auxv::AT_PAGESZ, FRAME_SIZE),
+        (auxv::AT_BASE, aux.base.unwrap_or(0)),
+        (auxv::AT_ENTRY, aux.entry),
+        (auxv::AT_HWCAP, aux.hwcap),
+        (auxv::AT_RANDOM, STACK_TOP - random.len() as u64), // pushed first
+        (auxv::AT_NULL, 0),
+    ];
+    // `AT_BASE` only for a program with an interpreter (static ones keep
+    // the stack they had), `AT_HWCAP` only where the machine has one.
+    let aux = all.iter().copied().filter(|&(key, _)| match key {
+        auxv::AT_BASE => aux.base.is_some(),
+        auxv::AT_HWCAP => aux.hwcap != 0,
+        _ => true,
+    });
+    // Where everything goes, before a page is mapped: the random bytes and
+    // the strings from the top down, then argc + argv + NULL + envp + NULL
+    // + auxv pairs, as 8-byte words, below them.
+    let bottom = STACK_TOP - STACK_ARGS_PAGES * FRAME_SIZE;
+    let strings = argv
+        .iter()
+        .chain(envp.iter())
+        .fold(random.len() as u64, |n, s| {
+            n.saturating_add(s.len() as u64 + 1)
+        });
+    let words = 1 + argv.len() + 1 + envp.len() + 1 + aux.clone().count() * 2;
+    let sp = STACK_TOP
+        .checked_sub(strings)
+        .and_then(|top| top.checked_sub(words as u64 * 8))
+        .map(|low| align_down(low, 16))
+        .filter(|&sp| sp >= bottom)
+        .ok_or(ElfError::OutOfMemory)?;
+
     let rw = PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
-    // The frame of each stack page, from the top down: what follows is
+    // The frame of each page mapped, from the top down: what follows is
     // written straight into them, without a walk of the tables per write.
-    let mut frames = [0u64; STACK_PAGES as usize];
-    for (i, slot) in (1..).zip(&mut frames) {
+    let pages = (STACK_TOP - align_down(sp, FRAME_SIZE)) / FRAME_SIZE;
+    let mut frames = [0u64; STACK_ARGS_PAGES as usize];
+    for (i, slot) in (1..=pages).zip(&mut frames) {
         let frame = alloc().ok_or(ElfError::OutOfMemory)?;
         mem.zero_frame(frame);
         pt.map(
@@ -556,19 +600,14 @@ pub fn build_stack<F: EntryFormat, M: PhysicalMemory>(
         .map_err(|_| ElfError::OutOfMemory)?;
         *slot = frame;
     }
-    let bottom = STACK_TOP - STACK_PAGES * FRAME_SIZE;
     // The physical address of stack address `addr` (below the top, at or
-    // above the bottom).
+    // above `sp`: in a page just mapped).
     let phys = |addr: u64| {
         let page = (STACK_TOP - (addr & !(FRAME_SIZE - 1))) / FRAME_SIZE;
         frames[page as usize - 1] + (addr & (FRAME_SIZE - 1))
     };
-    // Writes `bytes` at stack address `addr`, a page at a time; refused, as
-    // a fault would be, if they do not fit in the stack.
-    let write = |mem: &mut _, addr: u64, bytes: &[u8]| -> Result<(), ElfError> {
-        if addr < bottom || addr > STACK_TOP - bytes.len() as u64 {
-            return Err(ElfError::OutOfMemory);
-        }
+    // Writes `bytes` at stack address `addr`, a page at a time.
+    let write = |mem: &mut _, addr: u64, bytes: &[u8]| {
         let mut done = 0;
         while done < bytes.len() {
             let at = addr + done as u64;
@@ -576,52 +615,20 @@ pub fn build_stack<F: EntryFormat, M: PhysicalMemory>(
             write_bytes(mem, phys(at), &bytes[done..done + n as usize]);
             done += n as usize;
         }
-        Ok(())
     };
 
     let mut top = STACK_TOP;
-    let mut push_bytes = |mem: &mut _, bytes: &[u8]| -> Result<u64, ElfError> {
-        top = top
-            .checked_sub(bytes.len() as u64)
-            .ok_or(ElfError::OutOfMemory)?;
-        write(mem, top, bytes)?;
-        Ok(top)
+    let mut push_bytes = |mem: &mut _, bytes: &[u8]| {
+        top -= bytes.len() as u64;
+        write(mem, top, bytes);
+        top
     };
-    let random_addr = push_bytes(mem, &random)?;
-    let mut string_addrs = [0u64; 64];
-    let count = argv.len() + envp.len();
-    if count > string_addrs.len() {
-        return Err(ElfError::OutOfMemory);
-    }
+    push_bytes(mem, &random);
     for (i, s) in argv.iter().chain(envp.iter()).enumerate() {
-        push_bytes(mem, &[0])?;
-        string_addrs[i] = push_bytes(mem, s)?;
+        push_bytes(mem, &[0]);
+        string_addrs[i] = push_bytes(mem, s);
     }
 
-    let all = [
-        (auxv::AT_PHDR, aux.phdr),
-        (auxv::AT_PHENT, aux.phent),
-        (auxv::AT_PHNUM, aux.phnum),
-        (auxv::AT_PAGESZ, FRAME_SIZE),
-        (auxv::AT_BASE, aux.base.unwrap_or(0)),
-        (auxv::AT_ENTRY, aux.entry),
-        (auxv::AT_HWCAP, aux.hwcap),
-        (auxv::AT_RANDOM, random_addr),
-        (auxv::AT_NULL, 0),
-    ];
-    // `AT_BASE` only for a program with an interpreter (static ones keep
-    // the stack they had), `AT_HWCAP` only where the machine has one.
-    let aux = all.iter().copied().filter(|&(key, _)| match key {
-        auxv::AT_BASE => aux.base.is_some(),
-        auxv::AT_HWCAP => aux.hwcap != 0,
-        _ => true,
-    });
-    // argc + argv + NULL + envp + NULL + auxv pairs, as 8-byte words.
-    let words = 1 + argv.len() + 1 + envp.len() + 1 + aux.clone().count() * 2;
-    let sp = align_down(top - words as u64 * 8, 16);
-    if sp < bottom {
-        return Err(ElfError::OutOfMemory);
-    }
     // Words are 8-byte aligned: each within one page.
     let mut at = sp;
     let mut put = |mem: &mut M, value: u64| {
@@ -959,12 +966,43 @@ pub(crate) mod tests {
         let mut r = [0u8; 16];
         memory::copy_from(&pt, &mem, random, &mut r).unwrap();
         assert_eq!(r, [7; 16]);
-        // The page above the stack top is not mapped (and below is the guard).
+        // The page above the stack top is not mapped, and of the stack only
+        // the top page, which holds all of this (change `lazy-cell-stack`).
         assert!(pt.translate(&mem, STACK_TOP).is_none());
-        assert!(
-            pt.translate(&mem, STACK_TOP - (STACK_PAGES + 1) * FRAME_SIZE)
-                .is_none()
+        assert_eq!(mapped_stack(&pt, &mem), [STACK_TOP - FRAME_SIZE]);
+    }
+
+    /// The stack pages mapped, from the top down to the stack limit.
+    fn mapped_stack(pt: &PageTable<Aarch64>, mem: &FakePhysicalMemory) -> Vec<u64> {
+        (1..=crate::STACK_LIMIT / FRAME_SIZE)
+            .map(|i| STACK_TOP - i * FRAME_SIZE)
+            .filter(|&page| pt.translate(mem, page).is_some())
+            .collect()
+    }
+
+    /// Initial-stack contents over several pages map exactly the pages they
+    /// take, each writable, zeroed where nothing was written, and readable
+    /// through the tables (change `lazy-cell-stack`).
+    #[test]
+    fn stack_maps_exactly_the_pages_its_contents_take() {
+        let data = sample();
+        let image = Image::parse(&data, Machine::Aarch64).unwrap();
+        let aux = Aux::of(&image, 0);
+        // 16 random bytes and 5000 + 1 bytes of string: two pages of
+        // strings, the words below them still in the second page.
+        let long = alloc::vec![b'q'; 5000];
+        let (pt, mut mem, mut alloc) = table();
+        let sp = build_stack(&pt, &mut mem, &mut alloc, &aux, &[&long], &[], [0; 16]).unwrap();
+        assert_eq!(align_down(sp, FRAME_SIZE), STACK_TOP - 2 * FRAME_SIZE);
+        assert_eq!(
+            mapped_stack(&pt, &mem),
+            [STACK_TOP - FRAME_SIZE, STACK_TOP - 2 * FRAME_SIZE]
         );
+        let t = pt.translate(&mem, sp).unwrap();
+        assert!(t.flags.is_writable() && !t.flags.is_executable());
+        let mut below = alloc::vec![0xffu8; (sp - align_down(sp, FRAME_SIZE)) as usize];
+        memory::copy_from(&pt, &mem, align_down(sp, FRAME_SIZE), &mut below).unwrap();
+        assert!(below.iter().all(|&b| b == 0), "zeroed below sp");
     }
 
     /// Strings that cross a page of the stack are written across it, and
@@ -983,7 +1021,7 @@ pub(crate) mod tests {
         memory::copy_from(&pt, &mem, u64::from_le_bytes(b), &mut got).unwrap();
         assert_eq!(&got[..long.len()], &long[..]);
         assert_eq!(got[long.len()], 0);
-        let huge = alloc::vec![b'x'; (STACK_PAGES * FRAME_SIZE) as usize];
+        let huge = alloc::vec![b'x'; (STACK_ARGS_PAGES * FRAME_SIZE) as usize];
         let (pt, mut mem, mut alloc) = table();
         assert_eq!(
             build_stack(&pt, &mut mem, &mut alloc, &aux, &[&huge], &[], [0; 16]),
@@ -995,6 +1033,52 @@ pub(crate) mod tests {
             build_stack(&pt, &mut mem, &mut alloc, &aux, &many, &[], [0; 16]),
             Err(ElfError::OutOfMemory)
         );
+        // Refused before a page of it is mapped.
+        assert!(mapped_stack(&pt, &mem).is_empty());
+    }
+
+    proptest::proptest! {
+        /// Whatever the strings, the initial stack maps exactly the pages
+        /// from the one holding `sp` to the top, and they hold every string
+        /// and pointer; what does not fit in [`STACK_ARGS_PAGES`] is refused
+        /// with nothing mapped (change `lazy-cell-stack`).
+        #[test]
+        fn stack_maps_its_contents_and_nothing_else(
+            argv in proptest::collection::vec(proptest::collection::vec(1u8..=255, 0..9000), 0..12),
+            envp in proptest::collection::vec(proptest::collection::vec(1u8..=255, 0..3000), 0..6),
+        ) {
+            let data = sample();
+            let image = Image::parse(&data, Machine::Aarch64).unwrap();
+            let argv: Vec<&[u8]> = argv.iter().map(|s| &s[..]).collect();
+            let envp: Vec<&[u8]> = envp.iter().map(|s| &s[..]).collect();
+            let (pt, mut mem, mut alloc) = table();
+            let got = build_stack(&pt, &mut mem, &mut alloc, &Aux::of(&image, 0), &argv, &envp, [9; 16]);
+            let Ok(sp) = got else {
+                proptest::prop_assert_eq!(got, Err(ElfError::OutOfMemory));
+                proptest::prop_assert!(mapped_stack(&pt, &mem).is_empty());
+                return Ok(());
+            };
+            let pages: Vec<u64> = (1..)
+                .map(|i| STACK_TOP - i * FRAME_SIZE)
+                .take_while(|&page| page >= align_down(sp, FRAME_SIZE))
+                .collect();
+            proptest::prop_assert!(pages.len() as u64 <= STACK_ARGS_PAGES);
+            proptest::prop_assert_eq!(mapped_stack(&pt, &mem), pages);
+            let word = |at: u64| {
+                let mut b = [0u8; 8];
+                memory::copy_from(&pt, &mem, at, &mut b).unwrap();
+                u64::from_le_bytes(b)
+            };
+            proptest::prop_assert_eq!(word(sp), argv.len() as u64);
+            let strings = argv.iter().chain(&envp);
+            let at = (sp + 8..).step_by(8).filter(|&a| a != sp + 8 + argv.len() as u64 * 8);
+            for (s, at) in strings.zip(at) {
+                let mut got = alloc::vec![0xffu8; s.len() + 1];
+                memory::copy_from(&pt, &mem, word(at), &mut got).unwrap();
+                proptest::prop_assert_eq!(&got[..s.len()], *s);
+                proptest::prop_assert_eq!(got[s.len()], 0);
+            }
+        }
     }
 
     /// AArch64 programs are told FP, Advanced SIMD and readable ID
