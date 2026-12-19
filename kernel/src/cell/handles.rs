@@ -465,6 +465,22 @@ impl Host {
         Ok([made[0].0, made[1].0])
     }
 
+    /// Back to the paths of a kernel whose cells never had handles, once
+    /// none is left: no grant in the table, and no inbox or endpoint the
+    /// kernel holds. The channel benchmarks end with it, so the figures
+    /// measured after them take the paths they took before; only the
+    /// kernel's one host calls it, as no other then holds grants.
+    #[cfg(feature = "bench-cell")]
+    pub(super) fn handles_gone(&mut self) -> bool {
+        let gone =
+            self.with_handles(|net, _, g| g.iter().next().is_none() && !net.holds_for_cells());
+        if gone {
+            HANDLES.store(false, Ordering::Relaxed);
+            OBSERVED.store(false, Ordering::Relaxed);
+        }
+        gone
+    }
+
     /// Every grant of the table, with its number (for the host's `grants`
     /// request).
     #[cfg_attr(

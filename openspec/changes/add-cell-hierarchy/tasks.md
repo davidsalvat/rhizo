@@ -70,7 +70,7 @@ change (design D16).
   Done as design D10 records ("As built (task 2.8): hostile tests"): the in-kernel area `hostile`, which found and fixed two bugs (a suspended cell killed kept its handles; a suspended cell promoted past its ceiling stayed). The CPython pair runs where the CPython cell is built natively (AArch64 in CI's AArch64 job)
 - [x] 2.8a A relay program in `cells/` turning a local TCP port into channel messages, and the density loads' cell pairs over channels (D5); verify the in-kernel `tcp_tool_server_behind_a_channel`
   Done as design D5 records ("As built (task 2.8a)"): `relay` in `cells/`, the in-kernel test in area `handles`, the server load's pairs as two cells joined by a host channel; it found and fixed three bugs (needless wake-ups of a channel's sender, the exposure check on forks that inherit nothing, stale wake-up stamps for changes made outside a call)
-- [ ] 2.9 Benchmarks `cell.channel_rtt_us`, `cell.handle_pass_us`, `cell.revoke_us`, `cell.grant_us`; verify `cargo xtask bench --env ci --check`, with `cell.channel_rtt_us` not above the last two-cell `cell.loopback_rtt_us` and no phase 1 metric regressed
+- [x] 2.9 Benchmarks `cell.channel_rtt_us`, `cell.handle_pass_us`, `cell.revoke_us`, `cell.grant_us`; verify `cargo xtask bench --env ci --check`, with `cell.channel_rtt_us` not above the last two-cell `cell.loopback_rtt_us` and no phase 1 metric regressed
 - [ ] 2.10 Everything CI runs; verify `cargo xtask ci` on both architectures and CI green
 
 ## 3. Phase 3: shared file views

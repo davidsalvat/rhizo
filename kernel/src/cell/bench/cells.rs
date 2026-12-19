@@ -590,7 +590,9 @@ const CARRY: rhizo_cap::Rights = TALK.union(rhizo_cap::Rights::CARRY);
 /// a handle carried to the other cell, which takes it and closes it; the
 /// median time of the host revoking a grant with 100 derived, held by
 /// another cell; and the robust time of a host grant with its exposure
-/// check in a domain of 64 cells.
+/// check in a domain of 64 cells. Each leaves no handle behind, so the
+/// kernel takes the paths of one whose cells never had handles again (see
+/// `Host::handles_gone`) and the figures after these measure the same.
 pub(super) fn channels() -> [u64; 4] {
     [channel_rtt(), handle_pass(), revoke(), grant()]
 }
@@ -634,6 +636,7 @@ fn round_trips(
             assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
         }
     }
+    assert!(host.handles_gone(), "no handle left");
     robust(&mut samples)
 }
 
@@ -699,6 +702,7 @@ fn revoke() -> u64 {
         samples.push(bench_ns(bench_clock() - t0).unwrap_or(0));
         assert!(host.kill(a) && host.kill(b));
     }
+    assert!(host.handles_gone(), "no handle left");
     samples.sort_unstable();
     samples[samples.len() / 2]
 }
@@ -711,7 +715,7 @@ fn grant() -> u64 {
     const KIDS: usize = 63;
     let image = test_image("idle");
     let mut host = Host::new();
-    let mut spawn = |host: &mut Host| host.spawn(image, &[b"idle"], false, false).expect("spawn");
+    let spawn = |host: &mut Host| host.spawn(image, &[b"idle"], false, false).expect("spawn");
     let root = spawn(&mut host);
     let quota = Quota {
         memory: (KIDS as u64 + 1) << 20,
@@ -749,5 +753,6 @@ fn grant() -> u64 {
         host.kill(id);
     }
     host.kill(root);
+    assert!(host.handles_gone(), "no handle left");
     robust(&mut samples)
 }

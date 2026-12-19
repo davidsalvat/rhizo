@@ -428,6 +428,13 @@ impl Net {
         Ok(())
     }
 
+    /// Whether the kernel holds something of cells' handles: an inbox, an
+    /// endpoint for an observer or input, a socket in flight on an endpoint
+    /// that closed.
+    pub fn holds_for_cells(&self) -> bool {
+        !self.inboxes.is_empty() || !self.held.is_empty() || !self.orphans.is_empty()
+    }
+
     /// Whether the kernel holds an endpoint for some cell's observers.
     pub fn observed(&self) -> bool {
         self.held.iter().any(|x| x.observe)

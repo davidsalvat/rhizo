@@ -452,6 +452,24 @@ fn held_endpoints_observe_a_cell() {
     );
 }
 
+/// The kernel holds something of cells' handles while a cell has an inbox
+/// or an endpoint the kernel holds for it, and nothing once it ended.
+#[test]
+fn the_kernel_holds_handles_while_a_cell_has_them() {
+    let mut net = Net::new();
+    assert!(!net.holds_for_cells());
+    net.inbox(5).unwrap();
+    assert!(net.holds_for_cells(), "an inbox");
+    let [a, b] = cell_channel(&mut net, 6);
+    let watcher = net.endpoint(a, 1, Rights::RECEIVE).unwrap();
+    net.hold(b, 7, 40, true, false).unwrap();
+    net.cell_ended(5, b"");
+    assert!(net.holds_for_cells(), "an observer's endpoint");
+    net.cell_ended(7, b"");
+    net.release(watcher);
+    assert!(!net.holds_for_cells());
+}
+
 /// The kernel holds an endpoint for a cell's input: what its sender
 /// writes wakes the cell and waits there whole, never making the sender
 /// wait (past the queue's bound it is dropped), until the kernel hands it

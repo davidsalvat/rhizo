@@ -1091,6 +1091,43 @@ one and four CPUs of both architectures.
   revokes in phase 2, so nothing reaches this yet; cell revocation in
   phase 4 settles it.
 
+**As built (task 2.9): benchmarks.** `cell.channel_rtt_us`,
+`cell.handle_pass_us`, `cell.revoke_us` and `cell.grant_us` (and their
+`_insns` twins) come from new modes of the `handles` cell, measured in
+`kernel/src/cell/bench/cells.rs` on the `rhizo-chan` line, before the
+language runtimes so the AArch64 instruction counts keep them.
+
+- **The target.** Since D5 two cells share no loopback, so the figure to
+  stay under is the last two-cell `cell.loopback_rtt_insns` of the
+  baseline, 8946 instructions on x86_64 (no AArch64 figure was ever
+  stored). The first build came out at 9310, so the paths a round trip
+  shares with sockets and pipes got cheaper: a read's scatter list
+  borrows its buffers instead of allocating a vector on every receive (a
+  blocking read runs twice), messages of up to 64 bytes are copied
+  through a 64-byte stack buffer instead of zeroing 512, and a channel
+  message without handles skips the handle queue. The round trip is now
+  8694 instructions on x86_64 and 8053 on AArch64; the one-cell
+  `cell.loopback_rtt_insns` and `cell.pipe_rtt_insns` drop by 4 to 6 %
+  on both. In time, on CI's `ci` runners, the round trip takes about
+  1.1 µs where the one-cell loopback takes 0.93 µs on the same run,
+  1.19 times as long; the two-cell loopback took 1.2 to 1.4 times the
+  one-cell figure of the same runner class (`intel-xeon-6975p-c` and
+  `amd-epyc-9v45-96-core-processor`, the classes that measured both). What is left above a one-cell round trip
+  is the switch between cells.
+- **The benchmarks leave no handle behind.** The kernel takes the paths
+  of one whose cells never had handles until the first handle appears
+  (`HANDLES` in `kernel/src/cell/handles.rs`): forks, suspends, resumes
+  and cell ends skip the handle tables. The figures measured after the
+  channel benchmarks took the slower paths (`cell.fork_with_files_insns`
+  +15.6 % on x86_64, `cell.resume_insns` +12.6 % on an AArch64 guest whose
+  PMU pass runs after the first pass). Each channel benchmark ends with
+  `Host::handles_gone`, which checks that no grant, inbox or endpoint the
+  kernel holds is left and turns those paths back off, so the other
+  figures measure what they measured before.
+- **Timings ungated, as the other round trips.** Like
+  `cell.pipe_rtt_us`, `cell.loopback_rtt_us` and `cell.tcp_resume_us`,
+  the four timings are reported and the instruction counts gated.
+
 ## D11. Shared file views (phase 3)
 
 `rhizo-fs` keeps one tree per cell, with blocks shared copy-on-write. There
