@@ -735,6 +735,7 @@ fn measure_cells(
         let (mut switch_domains, mut share_pct) = (Vec::new(), Vec::new());
         // Host operations on a cell among 4,000 grants (`rhizo-crowd`).
         let mut crowded: [Vec<f64>; 4] = Default::default();
+        let mut viewed: [Vec<f64>; 3] = Default::default();
         let (mut syscall_kpti, mut switch_kpti, mut run_kpti) =
             (Vec::new(), Vec::new(), Vec::new());
         // The PMU's passes, where the guest has one (spec `profiling`).
@@ -852,6 +853,11 @@ fn measure_cells(
                             v.push(ns as f64 / 1000.0);
                         }
                     }
+                    for (v, key) in viewed.iter_mut().zip(VIEW_KEYS) {
+                        if let Some(ns) = field("rhizo-view", key) {
+                            v.push(ns as f64 / 1000.0);
+                        }
+                    }
                     if let Some(pct) = field("rhizo-share", "domain_share_pct") {
                         share_pct.push(pct as f64);
                     }
@@ -941,6 +947,7 @@ fn measure_cells(
             }
         }
         let [crowd_fork, crowd_kill, crowd_suspend, crowd_resume] = &mut crowded;
+        let [view_grant, view_read, own_read] = &mut viewed;
         for (name, unit, values) in [
             ("cell.spawn_us", "us", &mut spawn),
             ("cell.run_us", "us", &mut run),
@@ -975,6 +982,9 @@ fn measure_cells(
             ("cell.handle_pass_us", "us", &mut handle_pass),
             ("cell.revoke_us", "us", &mut revoke),
             ("cell.grant_us", "us", &mut grant),
+            ("cell.view_grant_us", "us", view_grant),
+            ("cell.view_read_us", "us", view_read),
+            ("cell.own_read_us", "us", own_read),
             ("net.tcp_rtt_us", "us", &mut wire_rtt),
             ("net.tcp_rtt_rules_us", "us", &mut wire_rtt_rules),
             ("workload.python_cold_us", "us", &mut py_cold),
@@ -1763,6 +1773,11 @@ fn is_gated(baseline: &Value, env: &str, metric: &str) -> bool {
 /// The fields of the `rhizo-crowd` line: fork, kill, suspend and resume of
 /// a cell among 4,000 grants (change `index-grants-per-cell`).
 const CROWD_KEYS: [&str; 4] = ["fork_ns", "kill_ns", "suspend_ns", "resume_ns"];
+
+/// The fields of the `rhizo-view` line: a snapshot view granted, and 1 MiB
+/// read through a live view and from a cell's own files (task 3.5 of
+/// `add-cell-hierarchy`).
+const VIEW_KEYS: [&str; 3] = ["grant_ns", "read_ns", "own_read_ns"];
 
 /// Memory of the cell benchmark VM, in MiB.
 pub(crate) const CELL_BENCH_MEMORY_MIB: u32 = 256;
