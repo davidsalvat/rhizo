@@ -418,6 +418,102 @@ two ways:
   cell that turns a local TCP port into channel messages (a relay
   program in `cells/`, phase 2).
 
+**As built (task 2.8a).** The relay is `cells/src/bin/relay.rs`, one
+program for both ends:
+
+- `relay listen PORT LABEL APP...` in the client's cell listens on
+  127.0.0.1:`PORT` and opens, for each connection, a channel of its own
+  by connecting to `/run/rhizo/cell/LABEL` (the message right);
+  `relay connect PORT APP...` in the server's cell accepts each channel
+  on `/run/rhizo/inbox` and connects it to 127.0.0.1:`PORT`. One channel
+  per connection, rather than one multiplexed channel, keeps the relay
+  free of framing and lets the kernel's queue bounds apply per
+  connection.
+- A cell has no processes, so the relay is a thread beside the
+  unmodified program, which runs on the main thread. The stricter
+  reading of "unmodified": the program only uses TCP on 127.0.0.1 and
+  never sees a channel.
+- Bytes go in messages of at most 4 KiB. A queue with room for one more
+  message (fewer than 64 queued, under 256 KiB) always has room for 4
+  KiB, so a send after `POLLOUT` never fails for room and the relay
+  never holds a partial message. Receives take up to 64 KiB, the
+  largest message, so none is cut short.
+- A channel has no half-close, so either side ending its stream ends
+  the connection both ways, once what it sent has been delivered. Up to
+  four connections are relayed at once; more wait in the listener's
+  backlog.
+- Without the message right the connect is refused: the relay prints
+  `relay refused E` and closes the TCP connection, which the client
+  reads as end of file with nothing received; the server never sees a
+  connection. The connect side waits up to a minute (1 ms steps) for
+  the server to listen, since the two cells start in no given order.
+- The in-kernel test `tcp_tool_server_behind_a_channel` (area
+  `handles`) runs a line-answering tool server and a client in two
+  cells through two relays: a short request, a 100,000-byte one and a
+  second connection, and a third cell holding only the observe right,
+  which is refused. It waits on output and cell ends only.
+
+The density load's pairs (`cargo xtask bench --workload server`) are now
+two cells, a `ping` and an `echo` worker, joined by a channel the host
+grants them (`/run/rhizo/chan/peer`) before they first run, in place of
+two threads of one cell over loopback TCP. A group keeps ten cells: four
+computing, two on files and two pairs; only whole groups are kept, since
+a ping worker without its echo worker or channel would fail. The load
+holds 2,000 channels (4,000 kernel sockets) at 10,000 cells, as many
+sockets as the TCP pairs did. `density.*` keeps its names; what changes,
+measured on x86_64 `qemu-microvm` under TCG (no KVM where it was built,
+medians of three runs, main against this change):
+
+| Metric | 1,000 cells | 10,000 cells |
+|---|---|---|
+| `cell_bytes` | 37,617 → 34,545 | 31,369 → 28,490 |
+| `ops_per_s` | 4,496 → 4,561 | 14,592 → 15,138 |
+| `oom_cells` | — | 46,557 → 46,726 |
+| `syscall_p50_ns` | 3,169 → 5,119 | 2,559 → 2,925 |
+| `syscall_p99_ns` | 23,405 → 30,232 | 30,231 → 16,578 |
+| `wake_p99_us` | 2,621 → 3,015 | (see below) |
+| `fork_us` / `kill_us` | 49 / 40 → 72 / 68 | 68 / 72 → 115 / 125 |
+
+- Memory per cell falls: a channel endpoint costs less than a TCP
+  socket with its buffers.
+- The system-call medians rise at 1,000 cells because the mix changed
+  (four cells of every ten are now pair workers making channel calls,
+  where two were), not because a call got slower; under the `ci`
+  environment's +100 % timing threshold.
+- At 10,000 cells under TCG the latency window (from the first moment
+  no cell runs) opens only near the load's end, on main as on this
+  change: some runs count no wake at all and print 0. Those
+  percentiles mean something only with KVM, as in CI.
+- `fork_us`, `kill_us` (and `suspend_us`, 209 → 268 µs at 1,000 cells)
+  rise because per-cell host operations scan the whole grant table,
+  which now holds the load's 4,000 channel grants. They are measured,
+  not gated (no baseline). Indexing grants by holder is left to a
+  follow-up.
+
+Bringing the pairs onto channels found three bugs, each fixed with a
+host test or the measured load:
+
+- A receive woke the sender even when its queue had room before, so
+  every echo reply woke the ping worker waiting for it twice (32 %
+  wasted wake-ups). A receive now wakes the other end only when the
+  queue it drained was too full for another largest message
+  (`a_receive_wakes_the_sender_only_from_a_queue_without_room`).
+- `Grants::inherit` ran the exposure check, which builds the whole
+  flow graph, even when the copy inherited no grant: every fork of a
+  computing worker paid for every channel in the load (fork 49 → 187
+  µs at 1,000 cells). It now returns at once when nothing is inherited.
+- A socket change made outside a system call (a ping worker ending
+  ends its channel, and wakes the echo worker) left the wake-up's
+  latency stamp at the last call's, so wake-up latencies read up to
+  151 ms. The kernel now stamps the changes it makes outside a call
+  (a cell's sockets released, host operations on handles). It does not
+  stamp in every `with_net`, which a scheduling step may take: that
+  cost every switch between cells 9 instructions on AArch64 (+1.2 %).
+
+`bench/baseline.json` is left as it is: no gated metric gets worse by
+these figures, and the `ci` values (KVM) come from `bench.yml` on main,
+where `cell_bytes` can then be lowered.
+
 ## D6. The network card: kernel-chosen ports
 
 All cells share one card, one address and one `smoltcp` interface. Today

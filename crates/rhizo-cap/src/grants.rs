@@ -842,27 +842,29 @@ impl Grants {
         source: u32,
         copies: &[u32],
     ) -> Result<Vec<(u32, u32, u32)>, Error> {
-        if tree.get(source).is_none() {
+        if tree.get(source).is_none() || copies.iter().any(|&c| tree.get(c).is_none()) {
             return Err(Error::NotFound);
-        }
-        for &c in copies {
-            if tree.get(c).is_none() {
-                return Err(Error::NotFound);
-            }
-            if self.iter().any(|(_, g)| g.holder == c) {
-                return Err(Error::Exists);
-            }
         }
         let kept = |g: &Grant| match g.object {
             Object::Cell(x) => !(g.rights.any(Rights::CONTROL) && tree.is_ancestor(source, x)),
             Object::Endpoint(_) | Object::Accel(_) => false,
         };
-        let mut new: Vec<(u32, Grant)> = Vec::new();
-        let mut edges: Vec<Rec> = Vec::new();
         let n = self
             .iter()
             .filter(|(_, g)| g.holder == source && kept(g))
             .count();
+        // Nothing to inherit: no grant made, no exposure to check.
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if copies
+            .iter()
+            .any(|&c| self.iter().any(|(_, g)| g.holder == c))
+        {
+            return Err(Error::Exists);
+        }
+        let mut new: Vec<(u32, Grant)> = Vec::new();
+        let mut edges: Vec<Rec> = Vec::new();
         reserve(&mut new, n * copies.len())?;
         reserve(&mut edges, n * copies.len())?;
         for (id, g) in self.iter().filter(|(_, g)| g.holder == source && kept(g)) {

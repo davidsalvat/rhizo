@@ -155,17 +155,18 @@ the VMM has no network card.
 | `laptop.idle_wakeups_per_s/rhizo/<vmm>` | rate | While every agent waits (2 s, 60 s in the soak): returns of the guest's CPUs from waiting for an interrupt, per second. Idle CPUs have no tick, and only one of them programs its timer, for the earliest deadline (change `add-tickless-idle`); what still wakes them is that deadline, work handed over by another CPU, and the boot CPU polling the network card while a cell waits on a descriptor |
 | `laptop.idle_host_cpu_pct/rhizo/<vmm>` | rate | Over the same window, read on the host: the VMM process's CPU time (all threads, `/proc/PID/task/*/schedstat`) over wall time, in percent of one CPU |
 
-**Server** (B2B, 1 vCPU, 1 GiB): up to 10,000 cells forked from three
-`worker` templates, in groups of ten: 6 computing (2,000 xorshift rounds),
-2 writing and reading back 4 KiB of a file, and 2 pairs over loopback TCP,
-each pair the two threads of one cell (each fork listens again in its own
-loopback network and closes its listener once connected; before
-`add-cell-hierarchy`, 4 computing and each pair two cells sharing one
-listener). Each runs one operation every 200 ms for
+**Server** (B2B, 1 vCPU, 1 GiB): up to 10,000 cells forked from four
+`worker` templates, in groups of ten: 4 computing (2,000 xorshift rounds),
+2 writing and reading back 4 KiB of a file, and 2 pairs of cells, a `ping`
+and an `echo` worker joined by a channel the host grants them, exchanging
+64-byte messages (cells share no loopback network, design D5 of
+`add-cell-hierarchy`: before task 2.8a of that change, 6 computing and
+each pair the two threads of one cell over loopback TCP; before task 1.4a,
+each pair two cells sharing one listener). Each runs one operation every 200 ms for
 3 s (600 s in the soak): 50,000 operations per second offered at 10,000
 cells. Every 10 ms the host suspends and lazily resumes the next worker
-(its connections stay open) and forks a computing one, killing the
-previous child (a fork's connections are reset). With several
+(its channel stays open) and forks a computing one, killing the
+previous child. With several
 CPUs every host operation would stop them all (a run ends to make one), so
 the workload uses one vCPU. Then the out-of-memory push: idle cells forked
 until the kernel refuses one; spawn, fork and eager resume must be
@@ -178,7 +179,7 @@ come back, or the benchmark fails.
 | `density.ops_per_s/rhizo/<vmm>` | rate, higher is better | Operations of the workers that exited with 0, over the load's wall time |
 | `density.cell_bytes/rhizo/<vmm>` | size | Most memory in use during the load, per cell (pages, tables, files, sockets, kernel record) |
 | `density.sched_p50_us`, `_p99_us`, `_p999_us` | timing | Scheduling latency: a cell joined a run queue (preempted, yielded, new, or its deadline passed) until it runs; counted from the first moment of the load at which no cell runs (below) |
-| `density.wake_p50_us`, `density.wake_p99_us`, `_p999_us` | timing | Wake-up latency: its event (deadline, or a socket change by another cell's system call) until it runs; counted from the same moment |
+| `density.wake_p50_us`, `density.wake_p99_us`, `_p999_us` | timing | Wake-up latency: its event (deadline, or a socket change made by another cell's system call or by the kernel, as when a cell ends) until it runs; counted from the same moment |
 | `density.syscall_p50_ns`, `_p99_ns`, `_p999_ns` | timing | Time in the system-call handler, locks included |
 | `density.wasted_wakeups_pct/rhizo/<vmm>` | rate | Of the cells a socket change woke from waiting on descriptors, the share whose next system call waited again: a wake-up that found nothing (each socket wakes only the cells waiting on it, change `add-socket-wait-queues`) |
 | `density.suspend_us/rhizo/<vmm>` | timing | Median, over the load, of the host suspending a worker with every worker live: each finds its cell by identifier among the others (sleepers through their hints, change `heap-caches-cell-index`) |

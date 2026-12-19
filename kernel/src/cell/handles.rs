@@ -275,7 +275,7 @@ impl Host {
     ) -> R {
         HANDLES.store(true, Ordering::Relaxed);
         let (tree, grants) = (&self.tree, &mut self.grants);
-        with_net(|net| {
+        with_net_noted(|net| {
             // The host's own reference, under the lock every other user of
             // the table takes.
             let g = grants.0.get_mut();

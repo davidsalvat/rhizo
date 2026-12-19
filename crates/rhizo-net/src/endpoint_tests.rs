@@ -2,7 +2,9 @@
 //! `add-cell-hierarchy`), through the public operations.
 
 use super::*;
-use rhizo_cap::limits::{INBOX_MAX, MESSAGE_HANDLES_MAX, QUEUE_MESSAGES_MAX};
+use rhizo_cap::limits::{
+    INBOX_MAX, MESSAGE_HANDLES_MAX, MESSAGE_MAX, QUEUE_BYTES_MAX, QUEUE_MESSAGES_MAX,
+};
 use rhizo_cap::{Actor, Limits, Recv, Tree};
 
 const ALL: Rights = Rights::SEND.union(Rights::RECEIVE).union(Rights::CARRY);
@@ -62,6 +64,45 @@ fn endpoint_messages_wake_only_their_endpoint() {
     assert_eq!(got, Ok(Recv::Message { len: 5, handles: 0 }));
     assert_eq!(&buf, b"hel", "cut to the buffer");
     assert_eq!(take(&mut net, y), Ok((b"world!".to_vec(), vec![])));
+}
+
+/// A receive wakes the peer's waiters only when the queue it takes from
+/// had no room for a largest message: a sender can have waited only then,
+/// and a peer waiting for a reply is left alone (as a stream socket wakes
+/// its writer only from a full buffer).
+#[test]
+fn a_receive_wakes_the_sender_only_from_a_queue_without_room() {
+    let mut net = Net::new();
+    let [a, b] = channel(&mut net);
+    let x = net.endpoint(a, 1, ALL).unwrap();
+    let y = net.endpoint(b, 2, ALL).unwrap();
+    net.send_message(x, b"ping", &[]).unwrap();
+    assert_eq!(take(&mut net, x), Err(Error::Again));
+    net.end_call(|| Some(7)); // waits for the reply on `x`
+    net.drain_woken(drop);
+    take(&mut net, y).unwrap();
+    let mut woken = Vec::new();
+    net.drain_woken(|k| woken.push(k));
+    assert!(woken.is_empty(), "nothing it waits for came: {woken:?}");
+    // A queue that cannot take a largest message: its sender may wait.
+    let big = vec![0; MESSAGE_MAX as usize];
+    let fill = (QUEUE_BYTES_MAX / MESSAGE_MAX) as usize;
+    for _ in 0..fill {
+        net.send_message(x, &big, &[]).unwrap();
+    }
+    assert_eq!(net.send_message(x, b"m", &[]), Err(Error::Again));
+    net.end_call(|| Some(7));
+    take(&mut net, y).unwrap();
+    net.drain_woken(|k| woken.push(k));
+    assert_eq!(woken, [7], "room for the sender");
+    // Room for a largest message already: the next receive wakes nobody.
+    assert_eq!(take(&mut net, x), Err(Error::Again));
+    net.end_call(|| Some(7));
+    net.drain_woken(drop);
+    take(&mut net, y).unwrap();
+    woken.clear();
+    net.drain_woken(|k| woken.push(k));
+    assert!(woken.is_empty(), "the sender had room: {woken:?}");
 }
 
 /// A full queue refuses with `Again` and a receive wakes the senders; the

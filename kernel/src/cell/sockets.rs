@@ -102,6 +102,21 @@ pub(super) fn with_net<R>(f: impl FnOnce(&mut Net) -> R) -> R {
     })
 }
 
+/// [`with_net`] for a change no system call makes (a cell's sockets
+/// released, a host operation on handles), noted for the workloads'
+/// latencies as a call's change is: the cells it wakes count from it.
+/// Kept off [`with_net`], which every scheduling step may take.
+pub(super) fn with_net_noted<R>(f: impl FnOnce(&mut Net) -> R) -> R {
+    with_net(|net| {
+        let changes = net.changes();
+        let r = f(net);
+        if prof::on() && net.changes() != changes {
+            prof::net_changed(now_ns());
+        }
+        r
+    })
+}
+
 /// The files of copy `id` of a cell with `fs`: its sockets in the copy's
 /// own network (design D5 of `add-cell-hierarchy`: listeners and bound
 /// sockets bound again there, connections reset). A socket that cannot be
@@ -177,7 +192,7 @@ pub fn close_parked(snapshot: &Snapshot) {
 pub(super) fn release_sockets(fs: &Fs, id: u32, network_ends: bool) {
     let policy = network_ends && POLICIES.load(Ordering::Acquire);
     if fs.has_sockets() || policy {
-        with_net(|net| {
+        with_net_noted(|net| {
             for h in fs.sockets() {
                 net.forget(h, id);
                 net.release(h);
