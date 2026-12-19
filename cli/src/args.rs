@@ -76,9 +76,12 @@ Commands:
                              no secret, though its cell used the network)
   withdraw <id>              End that: later copies placed in other domains
                              are full copies
-  save <id> <file> [--tree]  Save a suspended cell or a template to a file
+  save <id> <file> [--tree | --with-views]
+                             Save a suspended cell or a template to a file
                              (--tree: its subtree, every cell suspended,
-                             with the channels between them, in one file)
+                             with the channels between them, in one file;
+                             --with-views: the live views it receives as
+                             read-only copies of them as they are now)
   load <file> [--template] [--bind <label>=<id>]... [options]
                              Load a saved file as a suspended cell, or as a
                              template, into this VM, placed as `run`'s;
@@ -209,6 +212,8 @@ pub enum Command {
         file: PathBuf,
         /// The subtree in one file (`--tree`).
         tree: bool,
+        /// Live views received as snapshot views (`--with-views`).
+        views: bool,
     },
     Load {
         file: PathBuf,
@@ -393,14 +398,25 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         },
         "withdraw" => Command::Withdraw(id(args, "withdraw")?),
         "save" => {
-            let tree = args.iter().any(|a| a == "--tree");
-            match args.iter().filter(|a| *a != "--tree").collect::<Vec<_>>()[..] {
-                [id, file] if args.len() <= 3 => Command::Save {
-                    id: number("cell", id)?,
-                    file: PathBuf::from(file),
-                    tree,
-                },
-                _ => return Err("usage: rhizo save <id> <file> [--tree]".into()),
+            let flag = |f: &str| args.iter().any(|a| a == f);
+            let (tree, views) = (flag("--tree"), flag("--with-views"));
+            let words: Vec<&String> = args
+                .iter()
+                .filter(|a| *a != "--tree" && *a != "--with-views")
+                .collect();
+            match words[..] {
+                [id, file]
+                    if words.len() + usize::from(tree) + usize::from(views) == args.len()
+                        && !(tree && views) =>
+                {
+                    Command::Save {
+                        id: number("cell", id)?,
+                        file: PathBuf::from(file),
+                        tree,
+                        views,
+                    }
+                }
+                _ => return Err("usage: rhizo save <id> <file> [--tree | --with-views]".into()),
             }
         }
         "load" => {
@@ -849,6 +865,7 @@ mod tests {
                 id: 7,
                 file: "agent.rhz".into(),
                 tree: false,
+                views: false,
             }
         );
         for words in ["save 7 agent.rhz --tree", "save --tree 7 agent.rhz"] {
@@ -858,6 +875,28 @@ mod tests {
                     id: 7,
                     file: "agent.rhz".into(),
                     tree: true,
+                    views: false,
+                }
+            );
+        }
+        for words in [
+            "save 7 agent.rhz --tree --with-views",
+            "save 7 agent.rhz --with-views --with-views",
+            "save 7",
+        ] {
+            assert!(parse_words(words).is_err(), "{words}");
+        }
+        for words in [
+            "save 7 agent.rhz --with-views",
+            "save --with-views 7 agent.rhz",
+        ] {
+            assert_eq!(
+                command(words),
+                Command::Save {
+                    id: 7,
+                    file: "agent.rhz".into(),
+                    tree: false,
+                    views: true,
                 }
             );
         }

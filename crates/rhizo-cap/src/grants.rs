@@ -44,6 +44,10 @@ impl Rights {
     pub const COMPUTE: Self = Self(1 << 8);
     /// Accelerator: its subtree's use.
     pub const STATS: Self = Self(1 << 9);
+    /// View: read the shared files.
+    pub const READ: Self = Self(1 << 10);
+    /// View: change the shared files.
+    pub const WRITE: Self = Self(1 << 11);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -88,6 +92,9 @@ pub enum Object {
     Endpoint(u32),
     /// An accelerator the host registered ([`Grants::register_accel`]).
     Accel(u32),
+    /// A live view (design D11): a volume the kernel numbers, shared by
+    /// every holder of a handle on it, its owner included.
+    View(u32),
 }
 
 impl Object {
@@ -100,6 +107,7 @@ impl Object {
                 .union(Rights::CONTROL),
             Object::Endpoint(_) => Rights::SEND.union(Rights::RECEIVE).union(Rights::CARRY),
             Object::Accel(_) => Rights::INFER.union(Rights::COMPUTE).union(Rights::STATS),
+            Object::View(_) => Rights::READ.union(Rights::WRITE),
         }
     }
 }
@@ -326,13 +334,6 @@ impl Grants {
             .map(|&(_, id)| (id, self.used(id)))
     }
 
-    /// The grants on `object`, by number.
-    fn on(&self, object: Object) -> impl Iterator<Item = (u32, &Grant)> {
-        under(&self.by_object, object)
-            .iter()
-            .map(|&(_, id)| (id, self.used(id)))
-    }
-
     /// How many handles and how many channel endpoints `cell` holds.
     fn counts(&self, cell: u32) -> (u32, u32) {
         self.held_by(cell)
@@ -511,8 +512,9 @@ impl Grants {
     /// the host grants any object; a cell grants only to itself or a
     /// descendant, a handle on a descendant or an endpoint of a channel it
     /// made; only the host grants accelerators, within what it registered
-    /// (design D24). Refused if a flow edge it adds breaks a cell's
-    /// exposure ceiling (design D8).
+    /// (design D24), and views (D11, until cells make requests in phase
+    /// 4). Refused if a flow edge it adds breaks a cell's exposure ceiling
+    /// (design D8).
     pub fn grant(
         &mut self,
         tree: &Tree,
@@ -537,7 +539,7 @@ impl Grants {
                 Object::Cell(x) if tree.get(x).is_some() && !tree.is_ancestor(a, x) => {
                     return Err(Error::Denied);
                 }
-                Object::Accel(_) => return Err(Error::Denied),
+                Object::Accel(_) | Object::View(_) => return Err(Error::Denied),
                 _ => {}
             }
             if tree.get(ask.holder).is_some() && !mine(ask.holder) {
@@ -690,6 +692,30 @@ impl Grants {
         self.room(2)?;
         self.exposed(tree, &[by, t], &[Rec::of(&mine), Rec::of(&theirs)])?;
         Ok((self.insert(mine), self.insert(theirs)))
+    }
+
+    /// The grants on `object`, by number.
+    pub fn on(&self, object: Object) -> impl Iterator<Item = (u32, &Grant)> {
+        under(&self.by_object, object)
+            .iter()
+            .map(|&(_, id)| (id, self.used(id)))
+    }
+
+    /// The exposure check (design D8) for a flow of information from cell
+    /// `from` to cell `to` once, which leaves no handle: a snapshot view
+    /// (D11), whose files `to` keeps. `Denied` if a cell's ceiling would
+    /// not hold the egress it lets the data reach.
+    pub fn admits_flow(&self, tree: &Tree, from: u32, to: u32) -> Result<(), Error> {
+        if tree.get(from).is_none() || tree.get(to).is_none() {
+            return Err(Error::NotFound);
+        }
+        let edge = Rec {
+            holder: to,
+            object: Object::Cell(from),
+            rights: Rights::OBSERVE,
+            grantor: HOST,
+        };
+        self.exposed(tree, &[to], &[edge])
     }
 
     /// Whether cell `holder` holds a grant on `object` with every right of
@@ -920,8 +946,9 @@ impl Grants {
 
     /// Gives the cells `copies`, just made as copies of `source` (design
     /// D13, D24), the handles they inherit: for each of the source's cell
-    /// handles, a grant derived from it with the same grantor, rights and
-    /// label, all or none. A copy inherits no accelerator handle (D24), no
+    /// handles and views (D11: copies share its live mounts), a grant
+    /// derived from it with the same grantor, rights and label, all or
+    /// none. A copy inherits no accelerator handle (D24), no
     /// control handle on the source's descendants (D13) and no channel
     /// endpoint: an endpoint whose peer is outside the copy reads as reset
     /// there, and a channel within the source is copied as a new one with
@@ -939,6 +966,7 @@ impl Grants {
         }
         let kept = |g: &Grant| match g.object {
             Object::Cell(x) => !(g.rights.any(Rights::CONTROL) && tree.is_ancestor(source, x)),
+            Object::View(_) => true,
             Object::Endpoint(_) | Object::Accel(_) => false,
         };
         let n = self.held_by(source).filter(|(_, g)| kept(g)).count();
@@ -1163,6 +1191,8 @@ impl Grants {
                 Object::Cell(x) => tree.get(x).is_some(),
                 Object::Endpoint(e) => channels.owner(e >> 1).is_some(),
                 Object::Accel(a) => self.accel(a).is_some(),
+                // The kernel's: a view lives while a handle names it.
+                Object::View(_) => true,
             };
             if !live {
                 return Err("a handle on an object that ended");
@@ -1310,6 +1340,15 @@ impl<'a> Flows<'a> {
                 Object::Accel(_) => {
                     for s in self.on(r.object) {
                         f(s.holder)?;
+                    }
+                }
+                // A view's writers reach its readers (D8, D11).
+                Object::View(_) => {
+                    for s in self.on(r.object) {
+                        let flows = r.rights.any(Rights::WRITE) && s.rights.any(Rights::READ);
+                        if !directed || flows {
+                            f(s.holder)?;
+                        }
                     }
                 }
             }

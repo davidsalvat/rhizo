@@ -1,16 +1,18 @@
 //! The handles section of format version 12 (design D13 of
 //! `add-cell-hierarchy`): one record per handle the cell holds, and the
 //! messages queued on the endpoints of the channels a snapshot (or a
-//! bundle of a subtree) keeps whole.
+//! bundle of a subtree) keeps whole. Version 13 adds views (D11).
 //!
 //! ```text
 //! handles  count u32, then per handle: kind u8 (0 cell, 1 channel
-//!          endpoint), rights u16, label length u8, socket u32 (an
+//!          endpoint, 2 view), rights u16, label length u8, socket u32 (an
 //!          endpoint: the index of the socket record its descriptor or
-//!          entry holds; a cell handle: u32::MAX), link u32 (an endpoint of
-//!          a channel kept whole: channel << 1 | side, channels numbered
-//!          from 0 in the snapshot or its bundle; u32::MAX: none), boot u64
-//!          and key u64 (a cell handle: where the kernel that took the
+//!          entry holds; a view: the index of its live mount point among
+//!          those of the files section, in the order of their inodes; a
+//!          cell handle: u32::MAX), link u32 (an endpoint of a channel kept
+//!          whole: channel << 1 | side, channels numbered from 0 in the
+//!          snapshot or its bundle; u32::MAX: none), boot u64 and key u64
+//!          (a cell handle or a view: where the kernel that took the
 //!          snapshot finds it again; 0 and 0 otherwise), label bytes
 //!                                                (28 bytes and the label)
 //! messages count u32, then per message, oldest first on each endpoint:
@@ -18,11 +20,11 @@
 //! ```
 //!
 //! The section carries no authority: a record names no kernel object.
-//! The kernel that took the snapshot finds a cell handle again by its key
-//! (derived from a secret no snapshot holds) and an endpoint by its socket
-//! record's park; anyone else drops every record unless the host binds its
-//! label, and rebuilds only the channels whose two ends the snapshot (or
-//! its bundle) holds.
+//! The kernel that took the snapshot finds a cell handle or a view again
+//! by its key (derived from a secret no snapshot holds) and an endpoint by
+//! its socket record's park; anyone else drops every record unless the
+//! host binds its label, and rebuilds only the channels whose two ends the
+//! snapshot (or its bundle) holds.
 
 use alloc::vec::Vec;
 use rhizo_cap::limits::{
@@ -43,6 +45,8 @@ pub enum Kind {
     Cell,
     /// A channel endpoint (a descriptor, or `/run/rhizo/chan/<label>`).
     Endpoint,
+    /// A live view, mounted in the cell's files (version 13).
+    View,
 }
 
 impl Kind {
@@ -51,6 +55,7 @@ impl Kind {
         match self {
             Kind::Cell => Object::Cell(0).rights(),
             Kind::Endpoint => Object::Endpoint(0).rights(),
+            Kind::View => Object::View(0).rights(),
         }
     }
 }
@@ -61,14 +66,16 @@ pub struct Handle {
     pub kind: Kind,
     pub rights: Rights,
     /// The label the granter chose (empty for an endpoint received as
-    /// `SCM_RIGHTS`); never empty for a cell handle, whose entry it names.
+    /// `SCM_RIGHTS` and for an owner's view of its own files); never empty
+    /// for a cell handle, whose entry it names.
     pub label: Label,
-    /// An endpoint: the socket record its descriptor or entry holds.
+    /// An endpoint: the socket record its descriptor or entry holds. A
+    /// view: its live mount point's place among the files'.
     pub socket: Option<u32>,
     /// An endpoint of a channel kept whole: `channel << 1 | side`.
     pub link: Option<u32>,
-    /// A cell handle: the boot that took the snapshot and the key under
-    /// which it finds the handle again.
+    /// A cell handle or a view: the boot that took the snapshot and the
+    /// key under which it finds the handle again.
     pub park: Option<(u64, u64)>,
 }
 
@@ -106,6 +113,7 @@ pub(crate) fn encode(h: &Handles, out: &mut Vec<u8>) {
         out.push(match x.kind {
             Kind::Cell => 0,
             Kind::Endpoint => 1,
+            Kind::View => 2,
         });
         out.extend_from_slice(&x.rights.bits().to_le_bytes());
         // At most LABEL_MAX bytes.
@@ -152,13 +160,15 @@ impl<'a> Reader<'a> {
 }
 
 /// Decodes a section's contents (without its length) for a snapshot whose
-/// socket records are `sockets`; `None` if anything in it is malformed (the
-/// bytes are untrusted): a kind, right or label out of range, a cell handle
-/// without a label or with a socket, link or no key, an endpoint whose
-/// socket record is missing, of another type or named twice, or with a
-/// key; more records than a cell holds; a message on an endpoint no record
-/// names, past a message's or a queue's bounds; bytes left over.
-pub(crate) fn decode(b: &[u8], sockets: &[Record]) -> Option<Handles> {
+/// socket records are `sockets` and whose files hold `mounts` live mount
+/// points; `None` if anything in it is malformed (the bytes are
+/// untrusted): a kind, right or label out of range, a cell handle without
+/// a label or with a socket, link or no key, an endpoint whose socket
+/// record is missing, of another type or named twice, or with a key, a
+/// view whose mount point is missing or named twice, or with a link or no
+/// key; more records than a cell holds; a message on an endpoint no
+/// record names, past a message's or a queue's bounds; bytes left over.
+pub(crate) fn decode(b: &[u8], sockets: &[Record], mounts: usize) -> Option<Handles> {
     let mut r = Reader(b);
     let count = r.u32()? as usize;
     if count > (HANDLES_MAX + CHANNELS_MAX) as usize {
@@ -166,10 +176,12 @@ pub(crate) fn decode(b: &[u8], sockets: &[Record]) -> Option<Handles> {
     }
     let mut handles = Vec::with_capacity(count);
     let mut named = alloc::vec![false; sockets.len()];
+    let mut mounted: Vec<u32> = Vec::new();
     for _ in 0..count {
         let kind = match r.u8()? {
             0 => Kind::Cell,
             1 => Kind::Endpoint,
+            2 => Kind::View,
             _ => return None,
         };
         let rights = Rights::from_bits(r.u16()?);
@@ -187,6 +199,11 @@ pub(crate) fn decode(b: &[u8], sockets: &[Record]) -> Option<Handles> {
                 let record = sockets.get(socket as usize)?;
                 let first = !core::mem::replace(named.get_mut(socket as usize)?, true);
                 first && (record.family, record.ty) == (Family::Unix, Type::SeqPacket) && !parked
+            }
+            Kind::View => {
+                let first = (socket as usize) < mounts && !mounted.contains(&socket);
+                mounted.push(socket);
+                first && link == NONE && parked
             }
         };
         if !ok {

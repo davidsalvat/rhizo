@@ -515,6 +515,24 @@ fn live_view_revoked() {
     assert_eq!(receiver.share(b"/v", lock).err(), Some(Error::Busy));
 }
 
+/// Revoked by its volume, as the kernel revokes a receiver's grant: the
+/// owner's own volume stays.
+#[test]
+fn live_view_revoked_by_volume() {
+    let (mut owner, volume) = shared();
+    let (_, other) = shared();
+    let mut receiver = Fs::new();
+    receiver.mount_live(b"/v", &volume, true).unwrap();
+    let file = receiver.open(None, b"/v/a", RDONLY, 0).unwrap();
+    assert_eq!(receiver.unmount_live(&other), Err(Error::Invalid));
+    receiver.unmount_live(&volume).unwrap();
+    assert_eq!(names(&mut receiver, b"/v"), list(&[".", ".."]));
+    assert_eq!(receiver.kind(file), Err(Error::Io));
+    assert_eq!(receiver.unmount_live(&volume), Err(Error::Invalid));
+    assert_eq!(owner.unmount_live(&volume), Err(Error::Busy));
+    assert_eq!(read_all(&mut owner, b"/work/a").unwrap(), b"A");
+}
+
 /// A volume's data and names are charged to its owner, whoever writes
 /// them, and its limit (the owner's budget) refuses a receiver's writes
 /// with `ENOSPC`.
@@ -572,17 +590,146 @@ fn live_view_in_forks() {
     receiver.close(fd).unwrap();
     assert_eq!(open_in(&volume), held);
     assert_eq!(volume.charged(), before - BLOCK as u64, "the file went");
-    // Encodings leave the volume out until format version 13: the mount
-    // point is empty and descriptors through it are gone.
+    // A receiver's encoding holds no file of the volume (format version
+    // 13): the mount point is empty, and a descriptor through it comes
+    // back revoked.
     let fd = receiver.open(None, b"/v/sub/b", RDONLY, 0).unwrap();
     let mut bytes = Vec::new();
     receiver.encode(&mut bytes);
     let mut back = Fs::decode(&bytes).unwrap();
     assert_eq!(names(&mut back, b"/v"), list(&[".", ".."]));
-    assert_eq!(back.kind(fd), Err(Error::BadFd));
+    assert_eq!(back.kind(fd), Err(Error::Io));
     bytes.clear();
     owner.encode(&mut bytes);
     Fs::decode(&bytes).expect("consistent");
+}
+
+/// Format version 13: a snapshot view decodes read-only, as it was
+/// mounted, and a fork of the decoded files keeps the mark.
+#[test]
+fn snapshot_view_encoded_read_only() {
+    let owner = dataset();
+    let mut receiver = Fs::new();
+    receiver
+        .mount_snapshot(b"/v", &owner.snapshot(b"/data").unwrap())
+        .unwrap();
+    let mut bytes = Vec::new();
+    receiver.encode(&mut bytes);
+    let mut back = Fs::decode(&bytes).unwrap();
+    let mut again = Vec::new();
+    back.encode(&mut again);
+    assert_eq!(again, bytes, "one encoding");
+    assert_eq!(read_all(&mut back, b"/v/sub/note").unwrap(), b"old");
+    assert_eq!(back.charged(), receiver.charged());
+    let ro = Some(Error::ReadOnly);
+    assert_eq!(back.open(None, b"/v/new", RW, 2).err(), ro);
+    assert_eq!(
+        back.rename(None, b"/v/f0", None, b"/f0").err(),
+        Some(Error::CrossDevice)
+    );
+    let mut fork = back.clone();
+    assert_eq!(fork.unlink(None, b"/v/f1", false).err(), ro);
+    fork.unmount(b"/v").unwrap();
+    assert_eq!(names(&mut fork, b"/v"), list(&[".", ".."]));
+    assert!(back.detached().is_empty());
+}
+
+/// Format version 13: the owner's files hold its volume's, a receiver's
+/// only the mount point; decoded, both list their detached points, and
+/// attaching the volume again shares it as before, the owner's decoded
+/// copy gone, a working directory in it at its root. Not attached, the
+/// owner keeps the files as its own.
+#[test]
+fn live_view_encoded_and_attached() {
+    let (mut owner, volume) = shared();
+    owner.chdir(b"/work/sub").unwrap();
+    let mut receiver = Fs::new();
+    receiver.put_file(b"/mine", b"M").unwrap();
+    receiver.mount_live(b"/v", &volume, false).unwrap();
+    write_file(&mut owner, b"/work/c", b"C").unwrap();
+    let file = owner.open(None, b"/work/a", RDONLY, 0).unwrap();
+    let (mut o, mut r) = (Vec::new(), Vec::new());
+    owner.encode(&mut o);
+    receiver.encode(&mut r);
+    let mut o2 = Fs::decode(&o).unwrap();
+    let mut r2 = Fs::decode(&r).unwrap();
+    assert_eq!(o2.detached(), vec![(b"/work".to_vec(), true, true)]);
+    assert_eq!(r2.detached(), vec![(b"/v".to_vec(), false, false)]);
+    assert!(o2.has_detached() && !owner.has_detached());
+    assert_eq!(o2.live_mount(&volume), None);
+    assert_eq!(
+        (owner.live_mount(&volume), receiver.live_mount(&volume)),
+        (Some(0), Some(0))
+    );
+    // Decoded alone, the owner's files are its own, as charged.
+    assert_eq!(o2.charged(), owner.charged());
+    assert_eq!(read_all(&mut o2, b"/work/c").unwrap(), b"C");
+    assert_eq!(o2.getcwd(), b"/work");
+    assert_eq!(o2.kind(file), Err(Error::Io));
+    assert_eq!(names(&mut r2, b"/v"), list(&[".", ".."]));
+    // Attached again: one volume for both.
+    let mut o3 = o2.clone();
+    o2.attach(0, &volume).unwrap();
+    r2.attach(0, &volume).unwrap();
+    assert_eq!(o2.attach(0, &volume), Err(Error::Exists));
+    assert_eq!(r2.attach(1, &volume), Err(Error::Invalid));
+    write_file(&mut o2, b"/work/d", b"D").unwrap();
+    assert_eq!(read_all(&mut r2, b"/v/d").unwrap(), b"D");
+    assert_eq!(read_all(&mut owner, b"/work/d").unwrap(), b"D");
+    // A working directory in a live view comes back at its root.
+    assert_eq!(o2.getcwd(), b"/work");
+    assert_eq!(read_all(&mut o2, b"sub/b").unwrap(), b"B");
+    assert_eq!(o2.charged(), owner.charged());
+    assert_eq!(r2.open(None, b"/v/e", RW, 2).err(), Some(Error::ReadOnly));
+    assert_eq!(read_all(&mut r2, b"/mine").unwrap(), b"M");
+    // Forgotten: the decoded files stay the owner's own, apart from the
+    // volume.
+    o3.forget_detached();
+    assert!(o3.detached().is_empty() && !o3.has_detached());
+    write_file(&mut o3, b"/work/c", b"C3").unwrap();
+    assert_eq!(read_all(&mut owner, b"/work/c").unwrap(), b"C");
+    let mut b3 = Vec::new();
+    o3.encode(&mut b3);
+    assert!(Fs::decode(&b3).unwrap().detached().is_empty());
+}
+
+/// Format version 13 decoding refuses views out of place: a mount at the
+/// root, another's mount point holding files, a view under another.
+#[test]
+fn forged_view_encodings_refused() {
+    let (owner, volume) = shared();
+    let mut receiver = Fs::new();
+    receiver.mkdir(None, b"/v").unwrap();
+    receiver.mkdir(None, b"/v/w").unwrap();
+    receiver.mount_live(b"/v/w", &volume, true).unwrap();
+    let mut bytes = Vec::new();
+    receiver.encode(&mut bytes);
+    Fs::decode(&bytes).unwrap();
+    // Kind of an inode: after cwd, the count, the slot's present byte.
+    let kind_at = |b: &[u8], ino: usize| {
+        let mut r = codec::Reader(&b[8..]);
+        for _ in 0..ino {
+            codec::skip_inode(&mut r).unwrap();
+        }
+        b.len() - r.0.len() + 1
+    };
+    let mut root = bytes.clone();
+    let at = kind_at(&root, 0);
+    root[at] = 5;
+    assert!(Fs::decode(&root).is_err(), "the root");
+    // `/v` (inode 1) a snapshot view holding the live mount point.
+    let mut nested = bytes.clone();
+    let at = kind_at(&nested, 1);
+    assert_eq!(nested[at], 0);
+    nested[at] = 5;
+    assert!(Fs::decode(&nested).is_err(), "a view under a view");
+    // The owner's mount point holding files, marked another's.
+    let mut o = Vec::new();
+    owner.encode(&mut o);
+    let end = kind_at(&o, 2) - 1; // `/work` is inode 1
+    assert_eq!(o[end - 2..end], [1, 1], "write, owner");
+    o[end - 1] = 0;
+    assert!(Fs::decode(&o).is_err(), "another's mount point with files");
 }
 
 /// What can be shared: a directory of the cell's own files, not the root,

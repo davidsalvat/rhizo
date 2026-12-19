@@ -1,0 +1,457 @@
+//! Views in the host (spec `files`, shared file views; design D11 of
+//! `add-cell-hierarchy`, task 3.3): the host's grants of snapshot views
+//! and live views, the volumes behind live views with the kernel's lock,
+//! what a revocation or a cell's end does to them, and a viewer's snapshot
+//! exported with its views.
+//!
+//! A snapshot view leaves no grant: its subtree flows once, from its owner
+//! to its receiver, like a message, so the exposure check of that edge
+//! runs at the grant (design D8) and nothing is left to revoke. A live
+//! view is an object of the grant table, [`Object::View`], numbered by the
+//! kernel: its owner holds a grant on it with no label, read and write,
+//! and each receiver one with the rights and label it was given; data
+//! flows from each holder that writes to each holder that reads. The
+//! volume's room is set aside from the owner's memory at its first share.
+//! Revoking a receiver's grant unmounts its view; the view ends, every
+//! receiver's with it, once no owner's grant is left (its owner ended, or
+//! the host revoked its grant).
+//!
+//! Lock order: the sockets' lock ([`NET`]) before the views' table
+//! ([`VIEWS`]), each volume's lock last; the table is taken by the host
+//! only, never by a system call.
+
+use super::*;
+use rhizo_cap::{Actor, Ask, Error as CapError, Label, Object, Rights};
+use rhizo_fs::{Lock, Tables, Volume};
+use rhizo_snapshot::{HandleKind, Handles};
+
+/// A volume's lock: the kernel's spinlock across CPUs. A volume holds no
+/// view, so its lock is taken last and never twice (`rhizo_fs::Lock`).
+struct Spin(Global<Tables>);
+
+impl Lock for Spin {
+    fn with(&self, f: &mut dyn FnMut(&mut Tables)) {
+        self.0.with(|t| f(t));
+    }
+}
+
+fn spin(tree: Tables) -> Box<dyn Lock> {
+    Box::new(Spin(Global::new(tree)))
+}
+
+/// A live view the kernel numbered: its volume, and the bytes of its
+/// owner's memory set aside for it.
+struct View {
+    id: u32,
+    volume: Volume,
+    room: u64,
+}
+
+/// The live views with grants on them, and the number the next takes.
+struct Views {
+    next: u32,
+    live: Vec<View>,
+}
+
+static VIEWS: Global<Views> = Global::new(Views {
+    next: 0,
+    live: Vec::new(),
+});
+
+/// The volume of live view `v`, while grants hold it.
+fn volume(v: u32) -> Option<Volume> {
+    VIEWS.with(|t| t.live.iter().find(|x| x.id == v).map(|x| x.volume.clone()))
+}
+
+/// Whether a live view was ever shared: until then, suspends and resumes
+/// do not look at the table.
+static SHARED: AtomicBool = AtomicBool::new(false);
+
+/// Every live view's number and volume (none while no view was shared).
+pub(super) fn all_volumes() -> Vec<(u32, Volume)> {
+    if !SHARED.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    VIEWS.with(|t| t.live.iter().map(|x| (x.id, x.volume.clone())).collect())
+}
+
+/// What a grant table's callback reports of a grant gone that was on a
+/// live view: the view, its holder, and whether it was an owner's.
+pub(super) type ViewGone = (u32, u32, bool);
+
+/// [`ViewGone`] of grant `x`, if it is on a live view.
+pub(super) fn view_gone(x: &rhizo_cap::Grant) -> Option<ViewGone> {
+    match x.object() {
+        Object::View(v) => Some((v, x.holder(), is_owner(x))),
+        _ => None,
+    }
+}
+
+/// Whether grant `x` is a live view's owner's: the only one with no label.
+fn is_owner(x: &rhizo_cap::Grant) -> bool {
+    x.label().as_bytes().is_empty()
+}
+
+/// The grant table's answer for a refusal of the files.
+fn refused(e: rhizo_fs::Error) -> CapError {
+    match e {
+        rhizo_fs::Error::NotFound => CapError::NotFound,
+        rhizo_fs::Error::Exists => CapError::Exists,
+        rhizo_fs::Error::NoSpace => CapError::NoMemory,
+        _ => CapError::Invalid,
+    }
+}
+
+/// The key a snapshot records for grant `g` on a view held by `holder`
+/// with `rights`, as for a cell handle: only this boot finds it again.
+pub(super) fn view_key(net: &Net, g: u32, holder: u32, rights: Rights) -> u64 {
+    net.seal(&[u64::from(g), u64::from(holder), u64::from(rights.bits())])
+}
+
+/// Files `fs` with no live mount: each volume's files the cell owns become
+/// its own, as they are now, and the mount points of the views it receives
+/// empty directories (a copy that inherits no grant).
+pub(super) fn private_files(fs: &Fs) -> Fs {
+    let mut bytes = Vec::new();
+    fs.encode(&mut bytes);
+    let mut out = Fs::decode(&bytes).unwrap_or_default();
+    out.forget_detached();
+    out
+}
+
+impl Host {
+    /// Grants live cell `receiver` a snapshot view of live cell `owner`'s
+    /// directory `path`, mounted read-only at `at` (spec `files`, snapshot
+    /// views): a copy-on-write copy of the subtree as it is now. Refused
+    /// as the exposure check refuses the flow from `owner` to `receiver`
+    /// (design D8), with `NotFound` if either is not live or `path` is
+    /// missing, `Invalid` for a receiver that is the owner or a path the
+    /// files refuse (design D11, as built in tasks 3.1 and 3.2).
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(dead_code, reason = "used by in-kernel tests")
+    )]
+    pub fn grant_snapshot_view(
+        &mut self,
+        owner: u32,
+        path: &[u8],
+        receiver: u32,
+        at: &[u8],
+    ) -> Result<(), CapError> {
+        if owner == receiver {
+            return Err(CapError::Invalid);
+        }
+        self.with_handles(|_, tree, grants| grants.admits_flow(tree, owner, receiver))?;
+        let view = self
+            .with_live(owner, |l| l.fs.snapshot(path))
+            .ok_or(CapError::NotFound)?
+            .map_err(refused)?;
+        self.with_live(receiver, |l| {
+            l.fs.mount_snapshot(at, &view)?;
+            l.cell.exposed = true;
+            Ok(())
+        })
+        .ok_or(CapError::NotFound)?
+        .map_err(refused)
+    }
+
+    /// Makes live cell `owner`'s directory `path` a live view (spec
+    /// `files`, live views); returns its number. The first time, its
+    /// subtree moves into a volume mounted back where it was, `room` bytes
+    /// of `owner`'s memory are set aside for the volume to grow by,
+    /// whoever writes (`NoMemory` if its limit cannot hold them), and
+    /// `owner` holds the view's owner's grant. After that, the same view,
+    /// its room as it was.
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(dead_code, reason = "used by in-kernel tests")
+    )]
+    pub fn share_view(&mut self, owner: u32, path: &[u8], room: u64) -> Result<u32, CapError> {
+        let volume = self
+            .with_live(owner, |l| {
+                if !l.frames.charge(room) {
+                    return Err(CapError::NoMemory);
+                }
+                l.fs.share(path, spin).map_err(|e| {
+                    l.frames.credit(room);
+                    refused(e)
+                })
+            })
+            .ok_or(CapError::NotFound)??;
+        let known = VIEWS.with(|t| t.live.iter().find(|x| x.volume.same(&volume)).map(|x| x.id));
+        if let Some(v) = known {
+            self.with_live(owner, |l| l.frames.credit(room));
+            return Ok(v);
+        }
+        volume.set_limit(volume.charged().saturating_add(room));
+        SHARED.store(true, Ordering::Relaxed);
+        let v = VIEWS.with(|t| {
+            t.next += 1;
+            t.live.push(View {
+                id: t.next,
+                volume,
+                room,
+            });
+            t.next
+        });
+        let ask = Ask {
+            rights: Rights::READ.union(Rights::WRITE),
+            holder: owner,
+            ..Ask::default()
+        };
+        let made = self.with_handles(|net, tree, grants| {
+            grants.grant(tree, net.channels(), Actor::Host, Object::View(v), ask)
+        });
+        if let Err(e) = made {
+            self.end_view(v, Some(owner));
+            return Err(e);
+        }
+        Ok(v)
+    }
+
+    /// Grants live cell `receiver` live view `view`, read-only or with
+    /// `write`, mounted at `at` and named `label` in its snapshots;
+    /// returns the grant. Refused as the grant table refuses it (the
+    /// exposure check of design D8 on every flow it adds, the bounds),
+    /// with `NotFound` for no such view or a receiver not live, `Exists`
+    /// if it holds the view already, `Invalid` for no label or a mount
+    /// point the files refuse.
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(dead_code, reason = "used by in-kernel tests")
+    )]
+    pub fn grant_view(
+        &mut self,
+        view: u32,
+        receiver: u32,
+        at: &[u8],
+        write: bool,
+        label: &[u8],
+    ) -> Result<u32, CapError> {
+        let label = Label::new(label)?;
+        if label.as_bytes().is_empty() {
+            return Err(CapError::Invalid);
+        }
+        let volume = volume(view).ok_or(CapError::NotFound)?;
+        let rights = match write {
+            true => Rights::READ.union(Rights::WRITE),
+            false => Rights::READ,
+        };
+        let object = Object::View(view);
+        let (g, owners) = self.with_handles(|net, tree, grants| {
+            if grants.held_by(receiver).any(|(_, x)| x.object() == object) {
+                return Err(CapError::Exists);
+            }
+            let ask = Ask {
+                rights,
+                holder: receiver,
+                label,
+                ..Ask::default()
+            };
+            let g = grants.grant(tree, net.channels(), Actor::Host, object, ask)?;
+            let owners: Vec<u32> = grants
+                .on(object)
+                .filter(|(_, x)| is_owner(x))
+                .map(|(_, x)| x.holder())
+                .collect();
+            Ok((g, owners))
+        })?;
+        let mounted = self.with_live(receiver, |l| {
+            l.fs.mount_live(at, &volume, write)?;
+            l.cell.exposed = true;
+            Ok(())
+        });
+        if let Some(Err(_)) | None = mounted {
+            let _ = self.with_handles(|_, tree, grants| {
+                grants.revoke(tree, Actor::Host, g, &mut |_, _| {})
+            });
+            return Err(mounted.map_or(CapError::NotFound, |r| refused(r.unwrap_err())));
+        }
+        // What it writes reaches the owners (design D22, their sticky bit).
+        if write {
+            for owner in owners {
+                self.with_live(owner, |l| l.cell.exposed = true);
+            }
+        }
+        Ok(g)
+    }
+
+    /// Grants on live views went (revoked, or their holder left): each
+    /// receiver still live loses its mount, and a view no owner's grant
+    /// holds any more ends, with every receiver's grant on it. The room of
+    /// a view an owner lost goes back to that owner, if live.
+    pub(super) fn views_gone(&mut self, gone: &[ViewGone]) {
+        for &(v, holder, owner) in gone {
+            if !owner && let Some(volume) = volume(v) {
+                self.with_live(holder, |l| l.fs.unmount_live(&volume));
+            }
+        }
+        let mut ended: Vec<(u32, Option<u32>)> = Vec::new();
+        for &(v, holder, owner) in gone {
+            if ended.iter().any(|e| e.0 == v) {
+                continue;
+            }
+            let owned = self
+                .with_handles(|_, _, grants| grants.on(Object::View(v)).any(|(_, x)| is_owner(x)));
+            if !owned {
+                ended.push((v, owner.then_some(holder)));
+            }
+        }
+        for (v, owner) in ended {
+            self.end_view(v, owner);
+        }
+    }
+
+    /// Live view `v` ends: every grant left on it goes, each receiver
+    /// still live loses its mount, its record goes, and its room back to
+    /// `owner`, if given and live.
+    fn end_view(&mut self, v: u32, owner: Option<u32>) {
+        let rest = self.with_handles(|_, _, grants| {
+            let mut rest = Vec::new();
+            grants.object_gone(Object::View(v), &mut |_, x| {
+                if !is_owner(x) {
+                    rest.push(x.holder());
+                }
+            });
+            rest
+        });
+        let Some(View { volume, room, .. }) = VIEWS.with(|t| {
+            let at = t.live.iter().position(|x| x.id == v)?;
+            Some(t.live.swap_remove(at))
+        }) else {
+            return;
+        };
+        for holder in rest {
+            self.with_live(holder, |l| l.fs.unmount_live(&volume));
+        }
+        if let Some(owner) = owner {
+            self.with_live(owner, |l| l.frames.credit(room));
+        }
+    }
+
+    /// The records of the live views cell `id` holds (granted, mounted in
+    /// its files `fs`), for its snapshot (format version 13): each with
+    /// its key, and the place of its mount point among the cell's live
+    /// mounts.
+    pub(super) fn view_records(
+        net: &Net,
+        grants: &rhizo_cap::Grants,
+        volumes: &[(u32, Volume)],
+        id: u32,
+        fs: &Fs,
+        out: &mut Handles,
+    ) {
+        for (g, x) in grants.held_by(id) {
+            let Object::View(v) = x.object() else {
+                continue;
+            };
+            let at = volumes
+                .iter()
+                .find(|w| w.0 == v)
+                .and_then(|w| fs.live_mount(&w.1));
+            if let Some(at) = at {
+                out.handles.push(rhizo_snapshot::Handle {
+                    kind: HandleKind::View,
+                    rights: x.rights(),
+                    label: x.label().clone(),
+                    socket: Some(at as u32),
+                    link: None,
+                    park: Some((net.boot(), view_key(net, g, id, x.rights()))),
+                });
+            }
+        }
+    }
+
+    /// Resumed cell `id` (suspended as `origin`) with files `fs`: each live
+    /// view it holds whose record `records` names with its key is mounted
+    /// again where it was; a grant no record names is dropped. Called
+    /// under the sockets' lock, from [`handles_back`](Self::handles_back);
+    /// returns the grants dropped.
+    pub(super) fn views_back(
+        net: &Net,
+        grants: &mut rhizo_cap::Grants,
+        volumes: &[(u32, Volume)],
+        (origin, id): (u32, u32),
+        records: &[rhizo_snapshot::Handle],
+        fs: &mut Fs,
+    ) -> Vec<ViewGone> {
+        let held: Vec<(u32, u32, Rights, Label)> = grants
+            .held_by(id)
+            .filter_map(|(g, x)| match x.object() {
+                Object::View(v) => Some((g, v, x.rights(), x.label().clone())),
+                _ => None,
+            })
+            .collect();
+        let boot = net.boot();
+        let mut dropped = Vec::new();
+        for (g, v, rights, label) in held {
+            let at = records.iter().find(|r| {
+                r.kind == HandleKind::View
+                    && r.rights == rights
+                    && r.label == label
+                    && r.park == Some((boot, view_key(net, g, origin, rights)))
+            });
+            let volume = volumes.iter().find(|w| w.0 == v).map(|w| &w.1);
+            let back = match (at.and_then(|r| r.socket), volume) {
+                (Some(at), Some(volume)) => fs.attach(at as usize, volume).is_ok(),
+                _ => false,
+            };
+            if !back && grants.unlink(id, g).is_ok() {
+                dropped.push((v, id, label.as_bytes().is_empty()));
+            }
+        }
+        dropped
+    }
+
+    /// The bytes of `snapshot`, of a suspended cell or a template, with the
+    /// live views it receives exported as snapshot views of their volumes
+    /// as they are now, read-only where they were mounted, and no record
+    /// of a live view (`rhizo save --with-views`, design D11). The files
+    /// of a volume it owns are in its files either way. `None` if memory
+    /// cannot hold it.
+    #[cfg_attr(
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
+    )]
+    pub fn export_with_views(&mut self, snapshot: &Snapshot) -> Option<Vec<u8>> {
+        let crc = crate::arch::mem::crc32c;
+        let bytes = snapshot.export(&DirectMap, crc);
+        let mut out = Snapshot::from_bytes(bytes, user::MACHINE, crc).ok()?;
+        let mut handles = out.handles();
+        let mut fs = out.files();
+        let points = fs.detached();
+        fs.forget_detached();
+        let volumes = all_volumes();
+        let holder = snapshot.origin();
+        // The volume each record names, if its grant is still held.
+        let named: Vec<(usize, Volume)> = self.with_handles(|net, _, grants| {
+            let mut named = Vec::new();
+            for (g, x) in grants.held_by(holder) {
+                let Object::View(v) = x.object() else {
+                    continue;
+                };
+                let key = Some((net.boot(), view_key(net, g, holder, x.rights())));
+                let at = handles
+                    .handles
+                    .iter()
+                    .find(|r| r.kind == HandleKind::View && r.park == key && r.label == *x.label());
+                let volume = volumes.iter().find(|w| w.0 == v).map(|w| w.1.clone());
+                if let (Some(at), Some(volume)) = (at.and_then(|r| r.socket), volume) {
+                    named.push((at as usize, volume));
+                }
+            }
+            named
+        });
+        for (at, volume) in named {
+            let Some((path, _, false)) = points.get(at) else {
+                continue; // its own volume: its files are there already
+            };
+            let view = volume.snapshot().ok()?;
+            fs.mount_snapshot(path, &view).ok()?;
+        }
+        handles.handles.retain(|h| h.kind != HandleKind::View);
+        out.set_files(&fs);
+        out.set_handles(&handles);
+        Some(out.export(&DirectMap, crc))
+    }
+}
