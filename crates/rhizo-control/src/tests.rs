@@ -244,7 +244,31 @@ fn every_request_round_trips() {
                 token: u64::MAX,
             },
             placement: placed(),
+            bind: Vec::new(),
         },
+        Request::Load {
+            size: 1,
+            template: false,
+            host: Host::default(),
+            placement: Placement::root(),
+            bind: vec![(b"tools".to_vec(), 12), (b"model".to_vec(), 3)],
+        },
+        Request::Grant {
+            to: 7,
+            object: Grantable::Cell(3),
+            rights: rights::OBSERVE | rights::MESSAGE,
+            label: b"agent".to_vec(),
+        },
+        Request::Grant {
+            to: 7,
+            object: Grantable::Channel(8),
+            rights: rights::CHANNEL,
+            label: b"link".to_vec(),
+        },
+        Request::Revoke(0),
+        Request::Revoke(u32::MAX),
+        Request::Grants(0),
+        Request::Grants(7),
     ];
     for (id, request) in requests.iter().enumerate() {
         let found = frames(&request.encode(id as u32));
@@ -488,6 +512,7 @@ fn input_is_bounded_and_its_flag_checked() {
         template: false,
         host: Host::default(),
         placement: Placement::root(),
+        bind: Vec::new(),
     }
     .encode(5);
     let flag = load.len() - 15 - PLACEMENT_BYTES;
@@ -525,6 +550,7 @@ fn the_host_speaks_version_3() {
             token: 0x1122_3344_5566_7788,
         },
         placement: Placement::root(),
+        bind: Vec::new(),
     };
     let requests = [
         (
@@ -631,6 +657,21 @@ fn version_4_requests_stay_in_version_4() {
         Request::Floor {
             deny: Vec::new(),
             carved: Vec::new(),
+        },
+        Request::Grant {
+            to: 1,
+            object: Grantable::Cell(2),
+            rights: rights::OBSERVE,
+            label: b"a".to_vec(),
+        },
+        Request::Revoke(1),
+        Request::Grants(0),
+        Request::Load {
+            size: 1,
+            template: false,
+            host: Host::default(),
+            placement: Placement::root(),
+            bind: vec![(b"tools".to_vec(), 2)],
         },
     ] {
         assert_eq!(
@@ -757,6 +798,117 @@ fn malformed_tree_requests_are_refused() {
     assert_eq!(Request::decode(&frame(reply)), Err(Error::UnknownKind));
 }
 
+/// Grants, revocations, listings and bindings are checked when read (task
+/// 2.7 of `add-cell-hierarchy`): an unknown object, a right its object
+/// cannot hold, a cut or padded payload, an empty list of bindings (it is
+/// written only when there are some), and any of them in version 3.
+#[test]
+fn malformed_grant_frames_are_refused() {
+    let frame = |kind: u8, payload: Vec<u8>| Frame {
+        version: VERSION,
+        kind,
+        id: 1,
+        payload,
+    };
+    let grant = |object: u8, of: u32, bits: u16| {
+        let mut p = 7u32.to_le_bytes().to_vec();
+        p.push(object);
+        p.extend(of.to_le_bytes());
+        p.extend(bits.to_le_bytes());
+        p.extend(1u32.to_le_bytes());
+        p.push(b'x');
+        p
+    };
+    assert_eq!(
+        Request::decode(&frame(0x17, grant(0, 3, rights::MESSAGE))),
+        Ok(Request::Grant {
+            to: 7,
+            object: Grantable::Cell(3),
+            rights: rights::MESSAGE,
+            label: b"x".to_vec(),
+        })
+    );
+    for (what, payload) in [
+        ("object 2", grant(2, 3, rights::MESSAGE)),
+        ("send on a cell", grant(0, 3, rights::SEND)),
+        ("control on a channel", grant(1, 3, rights::CONTROL)),
+        ("an unknown right", grant(0, 3, 1 << 7)),
+        ("every bit", grant(1, 3, u16::MAX)),
+        ("cut", grant(0, 3, 0)[..12].to_vec()),
+        ("padded", [grant(0, 3, 0), vec![0]].concat()),
+    ] {
+        assert_eq!(
+            Request::decode(&frame(0x17, payload)),
+            Err(Error::Malformed),
+            "{what}"
+        );
+    }
+    for kind in [0x18, 0x19] {
+        assert_eq!(
+            Request::decode(&frame(kind, vec![1, 0, 0])),
+            Err(Error::Malformed)
+        );
+        assert_eq!(
+            Request::decode(&frame(kind, vec![1, 0, 0, 0, 0])),
+            Err(Error::Malformed)
+        );
+    }
+    // A load: no bindings, then an empty list of them, then a count
+    // past the bytes.
+    let load = Request::Load {
+        size: 1,
+        template: false,
+        host: Host::default(),
+        placement: Placement::root(),
+        bind: Vec::new(),
+    }
+    .encode(1);
+    let payload = load[HEADER_LEN..].to_vec();
+    let empty = [payload.clone(), 0u32.to_le_bytes().to_vec()].concat();
+    assert_eq!(Request::decode(&frame(0x0f, empty)), Err(Error::Malformed));
+    let long = [payload, 9u32.to_le_bytes().to_vec(), vec![0; 8]].concat();
+    assert_eq!(Request::decode(&frame(0x0f, long)), Err(Error::Malformed));
+    // Version 3 has none of them, and no list of grants.
+    for (kind, payload) in [
+        (0x17, grant(0, 3, rights::MESSAGE)),
+        (0x18, vec![0; 4]),
+        (0x19, vec![0; 4]),
+    ] {
+        let old = Frame {
+            version: PREVIOUS,
+            ..frame(kind, payload)
+        };
+        assert_eq!(Request::decode(&old), Err(Error::UnknownKind));
+    }
+    let row = |bits: u16| GrantInfo {
+        id: 1,
+        holder: 2,
+        object: Held::Endpoint(6),
+        rights: bits,
+        label: b"link".to_vec(),
+        grantor: 0,
+        parent: None,
+    };
+    let reply = Message::Done {
+        ns: 1,
+        body: Body::Grants(vec![row(rights::SEND)]),
+    };
+    let found = frames(&reply.encode(3));
+    assert_eq!(Message::decode(&found[0]), Ok(reply));
+    let mut old = found[0].clone();
+    old.version = PREVIOUS;
+    assert_eq!(Message::decode(&old), Err(Error::Malformed));
+    let wrong = Message::Done {
+        ns: 1,
+        body: Body::Grants(vec![row(rights::OBSERVE)]),
+    };
+    assert_eq!(
+        Message::decode(&frames(&wrong.encode(3))[0]),
+        Err(Error::Malformed),
+        "a cell's right on an endpoint"
+    );
+}
+
 /// Bytes of a default placement.
 const PLACEMENT_BYTES: usize = 1;
 
@@ -881,6 +1033,7 @@ fn request_v3() -> impl Strategy<Value = Request> {
             template,
             host,
             placement: Placement::root(),
+            bind: Vec::new(),
         }),
     ]
 }
@@ -911,6 +1064,7 @@ fn request() -> impl Strategy<Value = Request> {
                 template,
                 host,
                 placement: p,
+                bind: Vec::new(),
             },
             other => other,
         }),
@@ -938,6 +1092,23 @@ fn request() -> impl Strategy<Value = Request> {
         }),
         (any::<u32>(), any::<bool>()).prop_map(|(cell, attest)| Request::Publish { cell, attest }),
         any::<u32>().prop_map(Request::Withdraw),
+        (
+            any::<u64>(),
+            any::<bool>(),
+            host(),
+            placement(),
+            proptest::collection::vec((bytes(), any::<u32>()), 1..4)
+        )
+            .prop_map(|(size, template, host, placement, bind)| Request::Load {
+                size,
+                template,
+                host,
+                placement,
+                bind,
+            }),
+        grant(),
+        any::<u32>().prop_map(Request::Revoke),
+        any::<u32>().prop_map(Request::Grants),
     ];
     prop_oneof![
         3 => leaf.clone(),
@@ -946,6 +1117,62 @@ fn request() -> impl Strategy<Value = Request> {
             request: Box::new(r)
         }),
     ]
+}
+
+/// A grant with rights its object may hold.
+fn grant() -> impl Strategy<Value = Request> {
+    (
+        any::<u32>(),
+        any::<bool>(),
+        any::<u32>(),
+        any::<u16>(),
+        bytes(),
+    )
+        .prop_map(|(to, channel, of, bits, label)| {
+            let object = match channel {
+                true => Grantable::Channel(of),
+                false => Grantable::Cell(of),
+            };
+            Request::Grant {
+                to,
+                object,
+                rights: bits & object.rights(),
+                label,
+            }
+        })
+}
+
+/// Rows of grants, each with rights its object may hold.
+fn grant_rows() -> impl Strategy<Value = Body> {
+    proptest::collection::vec(
+        (
+            any::<[u32; 3]>(),
+            any::<bool>(),
+            any::<u32>(),
+            any::<u16>(),
+            bytes(),
+            proptest::option::of(any::<u32>()),
+        )
+            .prop_map(
+                |([id, holder, grantor], endpoint, of, bits, label, parent)| {
+                    let object = match endpoint {
+                        true => Held::Endpoint(of),
+                        false => Held::Cell(of),
+                    };
+                    GrantInfo {
+                        id,
+                        holder,
+                        object,
+                        rights: bits & object.rights(),
+                        label,
+                        grantor,
+                        parent,
+                    }
+                },
+            ),
+        0..4,
+    )
+    .prop_map(Body::Grants)
 }
 
 fn state() -> impl Strategy<Value = State> {
@@ -1064,7 +1291,13 @@ proptest! {
     }
 
     #[test]
-    fn messages_round_trip(message in message(), id in any::<u32>()) {
+    fn messages_round_trip(
+        message in prop_oneof![
+            3 => message(),
+            1 => (any::<u64>(), grant_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
+        ],
+        id in any::<u32>(),
+    ) {
         let found = frames(&message.encode(id));
         prop_assert_eq!(found.len(), 1);
         prop_assert_eq!(found[0].id, id);
@@ -1126,6 +1359,75 @@ proptest! {
             }
             Ok(other) => prop_assert!(false, "decoded as {:?}", other),
             Err(e) => prop_assert!(e == Error::Malformed || e == Error::TooLarge),
+        }
+    }
+
+    /// Any payload of a grant, a revocation, a listing or a load decodes
+    /// or is refused (task 2.7 of `add-cell-hierarchy`): a grant that
+    /// decodes holds only rights its object may hold and is the one
+    /// request its bytes say (written again, the same bytes), and a load
+    /// binds labels only through a list that holds some.
+    #[test]
+    fn hostile_grant_payloads_are_checked(
+        kind in prop::sample::select(vec![0x0fu8, 0x17, 0x18, 0x19]),
+        payload in proptest::collection::vec(any::<u8>(), 0..96),
+    ) {
+        let frame = Frame { version: VERSION, kind, id: 1, payload };
+        match Request::decode(&frame) {
+            Ok(Request::Load { .. }) => {}
+            Ok(request) => {
+                if let Request::Grant { object, rights, .. } = &request {
+                    prop_assert_eq!(rights & !object.rights(), 0);
+                }
+                prop_assert_eq!(&request.encode(1)[HEADER_LEN..], &frame.payload[..]);
+            }
+            Err(e) => prop_assert!(e == Error::Malformed, "{:?}", e),
+        }
+    }
+
+    /// Bindings appended to any load: read back as they were, and a load
+    /// cut anywhere in them is refused.
+    #[test]
+    fn load_bindings_round_trip_or_are_refused(
+        bind in proptest::collection::vec((bytes(), any::<u32>()), 1..5),
+        cut in any::<prop::sample::Index>(),
+    ) {
+        let load = Request::Load {
+            size: 9,
+            template: false,
+            host: Host::default(),
+            placement: Placement::root(),
+            bind,
+        };
+        let bytes = load.encode(1);
+        let back = Request::decode(&frames(&bytes)[0]);
+        prop_assert_eq!(back, Ok(load));
+        // Cut inside the bindings (past the root placement's byte).
+        let start = HEADER_LEN + 8 + 1 + 14 + PLACEMENT_BYTES;
+        let at = start + 1 + cut.index(bytes.len() - start - 1);
+        let frame = Frame {
+            version: VERSION,
+            kind: 0x0f,
+            id: 1,
+            payload: bytes[HEADER_LEN..at].to_vec(),
+        };
+        prop_assert_eq!(Request::decode(&frame), Err(Error::Malformed));
+    }
+
+    /// Any reply carrying grants decodes or is refused, and each row it
+    /// gives holds only rights its object may hold.
+    #[test]
+    fn hostile_grant_rows_are_checked(
+        tail in proptest::collection::vec(any::<u8>(), 0..128),
+    ) {
+        let mut payload = 5u64.to_le_bytes().to_vec();
+        payload.push(6);
+        payload.extend(tail);
+        let frame = Frame { version: VERSION, kind: 0x81, id: 1, payload };
+        if let Ok(Message::Done { body: Body::Grants(rows), .. }) = Message::decode(&frame) {
+            for g in rows {
+                prop_assert_eq!(g.rights & !g.object.rights(), 0);
+            }
         }
     }
 

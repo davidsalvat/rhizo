@@ -81,3 +81,7 @@ those the host binds by label to objects of this kernel.
 #### Scenario: Forged authority
 - **WHEN** a snapshot file is changed to claim egress `full`, a 4 GiB limit and handles with every right, and is loaded under a parent with egress `none`
 - **THEN** the cell has egress `none`, limits within its parent's budget, and no handle
+
+#### Scenario: Bound at load
+- **WHEN** a cell holding a handle labelled `server` is saved, then loaded once without a binding and once with `rhizo load --bind server=S`, and each is resumed
+- **THEN** the first holds no handle, and the second reaches cell `S` through `/run/rhizo/cell/server`

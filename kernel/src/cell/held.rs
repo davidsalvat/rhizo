@@ -268,11 +268,8 @@ impl Host {
     /// this kernel), with the rights the record names, as the host grants
     /// any handle. `NotFound` if no cell handle was recorded under `label`.
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(
-            dead_code,
-            reason = "used by in-kernel tests until the protocol binds (task 2.7)"
-        )
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn bind(
         &mut self,

@@ -3,8 +3,8 @@
 //! kernel to run, list, suspend, resume, fork and kill cells, to freeze
 //! them into templates, to save and load snapshots as bytes (change
 //! `snapshots-on-disk`), to place and move cells in the cell tree and to
-//! publish templates (version 4, design D14 and D21 of
-//! `add-cell-hierarchy`); the kernel answers each
+//! publish templates, and to grant, list and revoke handles (version 4,
+//! design D14 and D21 of `add-cell-hierarchy`); the kernel answers each
 //! request with its outcome and the time it took.
 //!
 //! Both directions carry the same frames on one byte stream, which may also
@@ -92,6 +92,9 @@ mod kind {
     pub const FLOOR: u8 = 0x14;
     pub const PUBLISH: u8 = 0x15;
     pub const WITHDRAW: u8 = 0x16;
+    pub const GRANT: u8 = 0x17;
+    pub const REVOKE: u8 = 0x18;
+    pub const GRANTS: u8 = 0x19;
     // Kernel to host.
     pub const HELLO: u8 = 0x80;
     pub const DONE: u8 = 0x81;
@@ -708,6 +711,87 @@ impl Placement {
     }
 }
 
+/// The rights a handle holds (design D9 of `add-cell-hierarchy`), one bit
+/// each, as the kernel's grant table numbers them. A cell handle holds
+/// some of [`rights::CELL`], a channel endpoint some of
+/// [`rights::CHANNEL`]; decoding refuses any other bit.
+pub mod rights {
+    /// Cell: its state changes and output.
+    pub const OBSERVE: u16 = 1;
+    /// Cell: write its standard input.
+    pub const INPUT: u16 = 1 << 1;
+    /// Cell: open a channel to it.
+    pub const MESSAGE: u16 = 1 << 2;
+    /// Cell: the operations of an ancestor (design D2).
+    pub const CONTROL: u16 = 1 << 3;
+    /// Channel endpoint: send messages.
+    pub const SEND: u16 = 1 << 4;
+    /// Channel endpoint: receive messages.
+    pub const RECEIVE: u16 = 1 << 5;
+    /// Channel endpoint: move handles with messages.
+    pub const CARRY: u16 = 1 << 6;
+    /// Every right of a cell handle.
+    pub const CELL: u16 = OBSERVE | INPUT | MESSAGE | CONTROL;
+    /// Every right of a channel endpoint.
+    pub const CHANNEL: u16 = SEND | RECEIVE | CARRY;
+}
+
+/// What a [`Request::Grant`] gives its holder (version 4): a handle on a
+/// cell, or one end of a new channel whose other end goes to another cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grantable {
+    /// A handle on this cell (or template).
+    Cell(u32),
+    /// A new channel between the holder and this cell, each holding one
+    /// end with the same rights and label.
+    Channel(u32),
+}
+
+impl Grantable {
+    /// Every right a grant of it may hold.
+    pub fn rights(self) -> u16 {
+        match self {
+            Grantable::Cell(_) => rights::CELL,
+            Grantable::Channel(_) => rights::CHANNEL,
+        }
+    }
+}
+
+/// What a grant in a [`Body::Grants`] is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// A cell, by the host's identifier (0: one the host cannot name).
+    Cell(u32),
+    /// An endpoint of a channel: channel `e >> 1`, side `e & 1`.
+    Endpoint(u32),
+}
+
+impl Held {
+    fn rights(self) -> u16 {
+        match self {
+            Held::Cell(_) => rights::CELL,
+            Held::Endpoint(_) => rights::CHANNEL,
+        }
+    }
+}
+
+/// One grant of the kernel's table, in a [`Body::Grants`] (version 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantInfo {
+    /// Its number, which [`Request::Revoke`] takes.
+    pub id: u32,
+    /// The cell holding it, by the host's identifier.
+    pub holder: u32,
+    pub object: Held,
+    pub rights: u16,
+    /// Its `/run/rhizo` label (empty: a handle received as a message's).
+    pub label: Vec<u8>,
+    /// Who granted it: a cell by the host's identifier, 0 for the host.
+    pub grantor: u32,
+    /// The grant it was derived from.
+    pub parent: Option<u32>,
+}
+
 /// What `run` starts (spec `control-plane`, commands).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
@@ -833,6 +917,21 @@ pub enum Request {
     /// End a template's publication (version 4): later copies placed in
     /// another domain are full copies.
     Withdraw(u32),
+    /// Grant running cell `to` `object` with `rights` (at most the
+    /// object's, [`Grantable::rights`]) as `/run/rhizo/cell/<label>` or,
+    /// for a channel, `chan/<label>` in both cells (version 4, design D9
+    /// of `add-cell-hierarchy`); replies [`Body::Grants`], the grants made.
+    Grant {
+        to: u32,
+        object: Grantable,
+        rights: u16,
+        label: Vec<u8>,
+    },
+    /// Revoke a grant and everything derived from it (version 4).
+    Revoke(u32),
+    /// The grants a cell holds or that are on it, every grant for 0
+    /// (version 4); replies [`Body::Grants`].
+    Grants(u32),
     /// Fetch a snapshot of `size` bytes over TCP from `port` at `host`, and
     /// make it a suspended cell, or a template; replies [`Body::Cell`].
     Load {
@@ -842,6 +941,11 @@ pub enum Request {
         /// Where the cell goes (version 4): a template at once, a
         /// suspended cell when it is resumed.
         placement: Placement,
+        /// Labels of cell handles its snapshot records, each bound to a
+        /// cell of this kernel when it is resumed (version 4, `load
+        /// --bind`): the only handles a loaded cell holds. Written only
+        /// when there are some, so a load without them reads as before.
+        bind: Vec<(Vec<u8>, u32)>,
     },
     /// The deny floor no egress policy reaches (version 4, design D7 of
     /// `add-cell-hierarchy`), in place of the one before: `deny`, beyond
@@ -970,11 +1074,17 @@ impl Request {
                 template,
                 host,
                 placement,
+                bind,
             } => {
                 w.u64(*size).u8(*template as u8).host(host);
                 if v4 {
                     w.placement(placement);
-                } else if !placement.is_root() {
+                    if !bind.is_empty() {
+                        w.list(bind, |w, (label, cell)| {
+                            w.bytes(label).u32(*cell);
+                        });
+                    }
+                } else if !placement.is_root() || !bind.is_empty() {
                     return Err(Error::Version);
                 }
                 kind::LOAD
@@ -1007,6 +1117,28 @@ impl Request {
             Request::Withdraw(cell) => {
                 w.u32(*cell);
                 kind::WITHDRAW
+            }
+            Request::Grant {
+                to,
+                object,
+                rights,
+                label,
+            } => {
+                w.u32(*to);
+                match object {
+                    Grantable::Cell(c) => w.u8(0).u32(*c),
+                    Grantable::Channel(c) => w.u8(1).u32(*c),
+                };
+                w.u16(*rights).bytes(label);
+                kind::GRANT
+            }
+            Request::Revoke(grant) => {
+                w.u32(*grant);
+                kind::REVOKE
+            }
+            Request::Grants(cell) => {
+                w.u32(*cell);
+                kind::GRANTS
             }
             Request::Scoped { root, request } => {
                 // A nested one is written, and refused when read.
@@ -1116,6 +1248,16 @@ impl Request {
                 } else {
                     Placement::root()
                 },
+                bind: if v4 && !r.0.is_empty() {
+                    // Present only when there are some: one encoding each.
+                    let bind = r.list(|r| Ok((r.bytes()?, r.u32()?)))?;
+                    if bind.is_empty() {
+                        return Err(Error::Malformed);
+                    }
+                    bind
+                } else {
+                    Vec::new()
+                },
             },
             _ if !v4 => return Err(Error::UnknownKind),
             kind::REPARENT => Request::Reparent {
@@ -1136,6 +1278,26 @@ impl Request {
                 attest: r.flag()?,
             },
             kind::WITHDRAW => Request::Withdraw(r.u32()?),
+            kind::GRANT => {
+                let to = r.u32()?;
+                let object = match r.u8()? {
+                    0 => Grantable::Cell(r.u32()?),
+                    1 => Grantable::Channel(r.u32()?),
+                    _ => return Err(Error::Malformed),
+                };
+                let rights = r.u16()?;
+                if rights & !object.rights() != 0 {
+                    return Err(Error::Malformed); // unknown rights
+                }
+                Request::Grant {
+                    to,
+                    object,
+                    rights,
+                    label: r.bytes()?,
+                }
+            }
+            kind::REVOKE => Request::Revoke(r.u32()?),
+            kind::GRANTS => Request::Grants(r.u32()?),
             kind::SCOPED if outer => {
                 let root = r.u32()?;
                 let kind = r.u8()?;
@@ -1272,6 +1434,8 @@ pub enum Body {
     Bytes(u64),
     List(Vec<CellInfo>),
     Stats(Stats),
+    /// Grants (version 4).
+    Grants(Vec<GrantInfo>),
 }
 
 /// A message, kernel to host.
@@ -1355,6 +1519,21 @@ impl Message {
                             .u64(s.memory_total)
                             .u64(s.memory_free);
                     }
+                    // Version 3 has none: its decoder refuses the tag.
+                    Body::Grants(grants) => {
+                        w.u8(6).list(grants, |w, g| {
+                            w.u32(g.id).u32(g.holder);
+                            match g.object {
+                                Held::Cell(c) => w.u8(0).u32(c),
+                                Held::Endpoint(e) => w.u8(1).u32(e),
+                            };
+                            w.u16(g.rights).bytes(&g.label).u32(g.grantor);
+                            match g.parent {
+                                None => w.u8(0),
+                                Some(p) => w.u8(1).u32(p),
+                            };
+                        });
+                    }
                 }
                 kind::DONE
             }
@@ -1428,6 +1607,27 @@ impl Message {
                         memory_total: r.u64()?,
                         memory_free: r.u64()?,
                     }),
+                    6 if v4 => Body::Grants(r.list(|r| {
+                        let (id, holder) = (r.u32()?, r.u32()?);
+                        let object = match r.u8()? {
+                            0 => Held::Cell(r.u32()?),
+                            1 => Held::Endpoint(r.u32()?),
+                            _ => return Err(Error::Malformed),
+                        };
+                        let rights = r.u16()?;
+                        if rights & !object.rights() != 0 {
+                            return Err(Error::Malformed);
+                        }
+                        Ok(GrantInfo {
+                            id,
+                            holder,
+                            object,
+                            rights,
+                            label: r.bytes()?,
+                            grantor: r.u32()?,
+                            parent: if r.flag()? { Some(r.u32()?) } else { None },
+                        })
+                    })?),
                     _ => return Err(Error::Malformed),
                 };
                 Message::Done { ns, body }

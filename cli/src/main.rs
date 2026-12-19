@@ -124,7 +124,65 @@ fn main() -> ExitCode {
                 file,
                 template,
                 place,
-            } => load(&mut Client::connect(&dir)?, &file, template, &place),
+                bind,
+            } => load(&mut Client::connect(&dir)?, &file, template, &place, bind),
+            Command::Grant {
+                to,
+                object,
+                rights,
+                label,
+            } => {
+                let request = Request::Grant {
+                    to,
+                    object,
+                    rights,
+                    label: label.into_bytes(),
+                };
+                let reply = Client::connect(&dir)?.call(&request)?;
+                let Body::Grants(rows) = &reply.body else {
+                    return Err(format!("unexpected reply {:?}", reply.body));
+                };
+                for row in rows {
+                    println!(
+                        "granted {} to cell {}: {}",
+                        row.id,
+                        row.holder,
+                        grant_text(row)
+                    );
+                }
+                println!("in {}", reply.timing());
+                Ok(())
+            }
+            Command::Revoke(g) => {
+                let reply = Client::connect(&dir)?.call(&Request::Revoke(g))?;
+                println!("revoked {g} in {}", reply.timing());
+                Ok(())
+            }
+            Command::Grants(id) => {
+                let reply = Client::connect(&dir)?.call(&Request::Grants(id))?;
+                let Body::Grants(rows) = &reply.body else {
+                    return Err(format!("unexpected reply {:?}", reply.body));
+                };
+                println!(
+                    "{:>6} {:>6} {:>8} {:>6}  WHAT",
+                    "GRANT", "HOLDER", "GRANTOR", "FROM"
+                );
+                for row in rows {
+                    let from = row.parent.map_or("-".to_string(), |p| p.to_string());
+                    let grantor = match row.grantor {
+                        0 => "host".to_string(),
+                        c => c.to_string(),
+                    };
+                    println!(
+                        "{:>6} {:>6} {grantor:>8} {from:>6}  {}",
+                        row.id,
+                        row.holder,
+                        grant_text(row)
+                    );
+                }
+                println!("{} grants in {}", rows.len(), reply.timing());
+                Ok(())
+            }
             Command::Kill(id) => {
                 let reply = Client::connect(&dir)?.call(&Request::Kill(id))?;
                 println!("killed {id} in {}", reply.timing());
@@ -476,8 +534,13 @@ fn load(
     file: &std::path::Path,
     template: bool,
     place: &tree::Place,
+    bind: Vec<(String, u32)>,
 ) -> Result<(), String> {
     let placement = placement(client, place)?.unwrap_or_else(Placement::root);
+    let bind = bind
+        .into_iter()
+        .map(|(label, cell)| (label.into_bytes(), cell))
+        .collect();
     let bytes = std::fs::read(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
     let n = bytes.len();
     let transfer = xtask::control::Transfer::new(Vmm::parse(&client.info.vmm)?)?;
@@ -489,6 +552,7 @@ fn load(
             template,
             host,
             placement,
+            bind,
         })
         .map_err(|e| format!("{}: {e}", file.display()))?;
     sent.join().map_err(|_| "the transfer panicked")??;
@@ -508,6 +572,35 @@ fn load(
         rate(n, reply.round_trip)
     );
     Ok(())
+}
+
+/// What a grant is on, its rights and its label, for people.
+fn grant_text(row: &rhizo_control::GrantInfo) -> String {
+    use rhizo_control::rights::*;
+    let names = [
+        ("observe", OBSERVE),
+        ("input", INPUT),
+        ("message", MESSAGE),
+        ("control", CONTROL),
+        ("send", SEND),
+        ("receive", RECEIVE),
+        ("carry", CARRY),
+    ];
+    let rights: Vec<&str> = names
+        .iter()
+        .filter(|(_, bit)| row.rights & bit != 0)
+        .map(|(name, _)| *name)
+        .collect();
+    let (what, dir) = match row.object {
+        rhizo_control::Held::Cell(c) => (format!("cell {c}"), "cell"),
+        rhizo_control::Held::Endpoint(e) => (format!("channel {} end {}", e >> 1, e & 1), "chan"),
+    };
+    let label = String::from_utf8_lossy(&row.label);
+    let at = match label.is_empty() {
+        true => "(no label)".to_string(),
+        false => format!("/run/rhizo/{dir}/{label}"),
+    };
+    format!("{what} [{}] as {at}", rights.join(","))
 }
 
 fn refusal(error: rhizo_control::Error, message: &[u8]) -> String {

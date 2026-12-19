@@ -21,8 +21,11 @@
 //! operates on it (`tree`, design D14 of `add-cell-hierarchy`), and sends
 //! the host the kernel's audit records as they come (design D18): the
 //! cells the host made and that ended, its moves, policies and limits, its
-//! scoped requests, and every refusal.
+//! grants and revocations, its scoped requests, and every refusal. The
+//! host grants, lists and revokes handles, and binds the labels of a
+//! loaded snapshot's cell handles (`grants`, task 2.7).
 
+mod grants;
 mod tree;
 
 use crate::arch::timer::{self, Counter};
@@ -79,9 +82,18 @@ struct Entry {
     out: Vec<u8>,
     /// Requests streaming its output.
     watchers: Vec<u32>,
-    /// A loaded cell's placement, applied when it is resumed, and the
-    /// number its snapshot held (which it never takes again).
-    pending: Option<(Placement, u32)>,
+    /// What a loaded cell takes when it is resumed.
+    pending: Option<Pending>,
+}
+
+/// What a cell loaded from bytes takes when it is resumed: its placement
+/// (`None`: a root), the number its snapshot held (which it never takes
+/// again), and the labels of its recorded cell handles the host binds to
+/// cells of this kernel (`load --bind`, by the host's identifiers).
+struct Pending {
+    placement: Option<Placement>,
+    skip: u32,
+    bind: Vec<(Vec<u8>, u32)>,
 }
 
 struct Server {
@@ -314,7 +326,11 @@ impl Server {
                 Kind::Tree,
                 self.kernel_of(target),
                 0,
-                format!("{name} cell {target}: {why}").as_bytes(),
+                match target {
+                    0 => format!("{name}: {why}"),
+                    _ => format!("{name} cell {target}: {why}"),
+                }
+                .as_bytes(),
             ),
             Ok(body) => {
                 if let Some((kind, detail)) = admin {
@@ -522,7 +538,16 @@ impl Server {
                 template,
                 host,
                 placement,
-            } => self.load(size, template, host, placement),
+                bind,
+            } => self.load(size, template, host, placement, bind),
+            Request::Grant {
+                to,
+                object,
+                rights,
+                label,
+            } => self.grant(to, object, rights, &label),
+            Request::Revoke(grant) => self.revoke(grant),
+            Request::Grants(cell) => self.grants(cell),
         }
     }
 
@@ -538,6 +563,12 @@ impl Server {
                 return refuse(Error::NotSuspended);
             }
         };
+        // The labels it may be bound under: what its snapshot records.
+        let recorded = entry
+            .pending
+            .as_ref()
+            .filter(|p| !p.bind.is_empty())
+            .map(|_| snapshot.handles());
         let cell = match self.host.resume(snapshot, Resume::Lazy, true, false) {
             Ok(cell) => cell,
             Err(snapshot) => {
@@ -547,26 +578,42 @@ impl Server {
         };
         let entry = self.entry(target)?;
         (entry.place, entry.cell) = (Place::Live(cell), cell);
-        let Some((placement, skip)) = entry.pending.take() else {
+        let Some(pending) = entry.pending.take() else {
             return Ok(Body::None);
         };
-        let placed = self.target(&placement).and_then(|(parent, spec)| {
-            self.host
-                .place(cell, parent, spec, skip)
-                .map_err(tree::tree_error)
-        });
-        let Err((error, why)) = placed else {
-            return Ok(Body::None);
-        };
-        let left = match self.host.suspend(cell) {
+        if let Some(placement) = pending.placement {
+            let placed = self.target(&placement).and_then(|(parent, spec)| {
+                self.host
+                    .place(cell, parent, spec, pending.skip)
+                    .map_err(tree::tree_error)
+            });
+            if let Err((error, why)) = placed {
+                let left = self.suspend_again(target, cell)?;
+                return Err((error, format!("{why}; the cell is {left}, a root")));
+            }
+        }
+        let recorded = recorded.unwrap_or_default();
+        if let Err((error, why)) = self.bind(target, cell, &recorded, &pending.bind) {
+            let left = self.suspend_again(target, cell)?;
+            return Err((
+                error,
+                format!("{why}; the cell is {left}, holding no handle"),
+            ));
+        }
+        Ok(Body::None)
+    }
+
+    /// Suspends host cell `target`, kernel cell `cell`, again after its
+    /// resume was refused what it was loaded with: what it is now.
+    fn suspend_again(&mut self, target: u32, cell: u32) -> Result<&'static str, (Error, String)> {
+        Ok(match self.host.suspend(cell) {
             Some(snapshot) => {
                 self.reap();
                 self.entry(target)?.place = Place::Suspended(snapshot);
                 "suspended again"
             }
             None => "running",
-        };
-        Err((error, format!("{why}; the cell is {left}, a root")))
+        })
     }
 
     /// The kernel's identifier of template `target`.
@@ -653,11 +700,25 @@ impl Server {
         template: bool,
         from: rhizo_control::Host,
         placement: Placement,
+        bind: Vec<(Vec<u8>, u32)>,
     ) -> Outcome {
         // A placement is checked before any byte moves; its parent again
-        // when it applies.
+        // when it applies. So are the cells labels are bound to.
         if !placement.is_root() {
             self.target(&placement)?;
+        }
+        if !bind.is_empty() {
+            if template {
+                return Err((
+                    Error::Invalid,
+                    String::from(
+                        "a template holds no handle: grant its copies theirs once they run",
+                    ),
+                ));
+            }
+            for (_, cell) in &bind {
+                self.node_of(*cell)?;
+            }
         }
         let size = usize::try_from(size).unwrap_or(usize::MAX);
         let mut bytes = Vec::new();
@@ -680,6 +741,9 @@ impl Server {
             cell::to_place(&mut snapshot);
         }
         let source = snapshot.tree().pid;
+        if !bind.is_empty() {
+            grants::recorded(&snapshot.handles(), &bind)?;
+        }
         let (place, cell, pending) = if template {
             let t = self
                 .host
@@ -699,7 +763,11 @@ impl Server {
             }
             (Place::Template(t), t, None)
         } else {
-            let pending = (!placement.is_root()).then_some((placement, source));
+            let pending = (!placement.is_root() || !bind.is_empty()).then(|| Pending {
+                placement: (!placement.is_root()).then_some(placement),
+                skip: source,
+                bind,
+            });
             (Place::Suspended(snapshot), 0, pending)
         };
         let id = self.next;
@@ -939,6 +1007,9 @@ fn about(request: &Request) -> (&'static str, u32) {
         Request::Save { cell, .. } => ("save", *cell),
         Request::Publish { cell, .. } => ("publish", *cell),
         Request::Withdraw(cell) => ("withdraw", *cell),
+        Request::Grant { to, .. } => ("grant to", *to),
+        Request::Revoke(_) => ("revoke", 0),
+        Request::Grants(cell) => ("grants of", *cell),
         Request::List => ("list", 0),
         Request::Stats => ("stats", 0),
         Request::Shutdown => ("shutdown", 0),

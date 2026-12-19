@@ -314,11 +314,8 @@ impl Host {
     /// with `NotFound` if `holder` is not live, `Exists` if the label is
     /// taken, `Invalid` if it is no label.
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(
-            dead_code,
-            reason = "used by in-kernel tests until the protocol grants (task 2.7)"
-        )
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn grant(
         &mut self,
@@ -369,11 +366,8 @@ impl Host {
     /// subtree): channel endpoints read as reset, cell handles refuse
     /// operations with `EACCES`, and what was opened through them ends.
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(
-            dead_code,
-            reason = "used by in-kernel tests until the protocol revokes (task 2.7)"
-        )
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn revoke(&mut self, by: Actor, g: u32) -> Result<(), CapError> {
         self.with_handles(|net, tree, grants| {
@@ -382,6 +376,106 @@ impl Host {
             gone.into_iter().for_each(|id| net.grant_gone(id));
             Ok(())
         })
+    }
+
+    /// Makes a channel between live cells `a` and `b` and grants each one
+    /// end with `rights` (an endpoint's) as its `/run/rhizo/chan/<label>`
+    /// (design D9 and D14: the host grants a new channel between two
+    /// cells); returns the two grants, `a`'s first. The channel is the
+    /// host's, its room charged to nobody (design D10). Refused, leaving
+    /// nothing behind: `Invalid` if `a` is `b` or `label` is no label,
+    /// `NotFound` if either is not live, `Exists` if either has the label
+    /// taken, and as the grant table refuses an endpoint (the exposure
+    /// check of design D8, the bounds).
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn grant_channel(
+        &mut self,
+        a: u32,
+        b: u32,
+        rights: Rights,
+        label: &[u8],
+    ) -> Result<[u32; 2], CapError> {
+        let label = Label::new(label)?;
+        if label.as_bytes().is_empty() || a == b {
+            return Err(CapError::Invalid);
+        }
+        let mut path = b"/run/rhizo/chan/".to_vec();
+        path.extend_from_slice(label.as_bytes());
+        for c in [a, b] {
+            match self.with_live(c, |l| l.fs.rhizo_entry(None, &path).is_ok()) {
+                None => return Err(CapError::NotFound),
+                Some(true) => return Err(CapError::Exists),
+                Some(false) => {}
+            }
+        }
+        // Both ends granted, each with its socket, or neither.
+        let made = self.with_handles(|net, tree, grants| {
+            let ch = net
+                .channels_mut()
+                .create(tree, Actor::Host, &|_| rhizo_cap::Limits::ZERO)?;
+            let mut made: Vec<(u32, u32)> = Vec::new();
+            for (end, holder) in rhizo_cap::Channels::endpoints(ch).into_iter().zip([a, b]) {
+                let ask = Ask {
+                    rights,
+                    holder,
+                    label: label.clone(),
+                    ..Ask::default()
+                };
+                let object = Object::Endpoint(end);
+                let one = grants
+                    .grant(tree, net.channels(), Actor::Host, object, ask)
+                    .and_then(|g| match net.endpoint(end, g, rights) {
+                        Ok(s) => Ok((g, s)),
+                        Err(_) => {
+                            let _ = grants.revoke(tree, Actor::Host, g, &mut |_, _| {});
+                            Err(CapError::NoMemory)
+                        }
+                    });
+                match one {
+                    Ok(m) => made.push(m),
+                    Err(e) => {
+                        undo_ends(net, tree, grants, &made);
+                        net.drop_channel(ch);
+                        return Err(e);
+                    }
+                }
+            }
+            Ok([made[0], made[1]])
+        })?;
+        let place = rhizo_fs::Place::Chan(label.as_bytes());
+        for (k, (&(_, s), holder)) in made.iter().zip([a, b]).enumerate() {
+            let put = self.with_live(holder, |l| l.fs.rhizo_put(place, rhizo_fs::Kept::Socket(s)));
+            if put == Some(Ok(())) {
+                continue;
+            }
+            // Take back the entries made, then let go of both ends.
+            for &c in &[a, b][..k] {
+                let _ = self.with_live(c, |l| l.fs.rhizo_take(place));
+            }
+            self.with_handles(|net, tree, grants| undo_ends(net, tree, grants, &made));
+            return Err(match put {
+                Some(Err(rhizo_fs::Error::Exists)) => CapError::Exists,
+                None => CapError::NotFound,
+                _ => CapError::NoMemory,
+            });
+        }
+        Ok([made[0].0, made[1].0])
+    }
+
+    /// Every grant of the table, with its number (for the host's `grants`
+    /// request).
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn grant_list(&mut self) -> Vec<(u32, rhizo_cap::Grant)> {
+        if !HANDLES.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        self.with_handles(|_, _, grants| grants.iter().map(|(g, x)| (g, x.clone())).collect())
     }
 
     /// Whether `by` controls cell `id` (design D2): the host, an ancestor,
@@ -475,5 +569,15 @@ impl Host {
             }
             OBSERVED.store(net.observed(), Ordering::Relaxed);
         });
+    }
+}
+
+/// Lets go of the channel ends `made` (grant, socket) granted by
+/// [`Host::grant_channel`] before it was refused: each grant revoked, so
+/// its socket reads as closed, and the socket released.
+fn undo_ends(net: &mut Net, tree: &Tree, grants: &mut Grants, made: &[(u32, u32)]) {
+    for &(g, s) in made {
+        let _ = grants.revoke(tree, Actor::Host, g, &mut |id, _| net.grant_gone(id));
+        net.release(s);
     }
 }

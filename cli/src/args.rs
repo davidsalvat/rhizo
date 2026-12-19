@@ -77,9 +77,24 @@ Commands:
   withdraw <id>              End that: later copies placed in other domains
                              are full copies
   save <id> <file>           Save a suspended cell or a template to a file
-  load <file> [--template] [options]
+  load <file> [--template] [--bind <label>=<id>]... [options]
                              Load a saved file as a suspended cell, or as a
-                             template, into this VM, placed as `run`'s
+                             template, into this VM, placed as `run`'s;
+                             --bind gives the cell handle it recorded as
+                             <label> again, on cell <id>, when it resumes
+                             (a loaded cell holds no handle otherwise)
+  grant cell <id> --to <holder> --rights <r,..> --label <name>
+                             Give running cell <holder> a handle on cell
+                             <id> as /run/rhizo/cell/<name>; rights:
+                             observe, input, message, control
+  grant channel <a> <b> --label <name> [--rights <r,..>]
+                             Make a channel between running cells <a> and
+                             <b>, each holding one end as
+                             /run/rhizo/chan/<name>; rights: send, receive
+                             (default both), carry
+  revoke <grant>             Revoke a grant and everything derived from it
+  grants [<id>]              List the grants cell <id> holds or that are on
+                             it (default: every grant)
   attach <id>                Show a cell's output until it ends
   kill <id> [--tree]         End a cell, or forget one that ended (--tree:
                              its whole subtree)
@@ -95,7 +110,7 @@ Commands:
                              scope-denied, tree-denied, load-narrowed,
                              publish-refused, auth-refused, created, ended,
                              moved, policy, limits, publish-attested,
-                             scoped)
+                             scoped, granted, revoked)
   audit verify               Check the audit log's hash chain: edited,
                              removed, reordered and missing records
   down                       Power the VM off
@@ -193,7 +208,19 @@ pub enum Command {
         file: PathBuf,
         template: bool,
         place: Place,
+        /// Labels of its recorded cell handles bound to cells (`--bind`).
+        bind: Vec<(String, u32)>,
     },
+    /// Grants running cell `to` `object` with `rights` under `label`.
+    Grant {
+        to: u32,
+        object: rhizo_control::Grantable,
+        rights: u16,
+        label: String,
+    },
+    Revoke(u32),
+    /// The grants of a cell, every grant for 0.
+    Grants(u32),
     Attach(u32),
     Kill(u32),
     KillTree(u32),
@@ -367,16 +394,37 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             _ => return Err("usage: rhizo save <id> <file>".into()),
         },
         "load" => {
-            let (words, place, on) = split(args, &["--template"], "load")?;
+            let (args, bind) = binds(args)?;
+            let (words, place, on) = split(&args, &["--template"], "load")?;
+            if on[0] && !bind.is_empty() {
+                return Err("a template holds no handle: --bind is for a cell".into());
+            }
             match words.as_slice() {
                 [file] => Command::Load {
                     file: PathBuf::from(file),
                     template: on[0],
                     place,
+                    bind,
                 },
-                _ => return Err("usage: rhizo load <file> [--template] [options]".into()),
+                _ => {
+                    return Err(
+                        "usage: rhizo load <file> [--template] [--bind <label>=<id>]... \
+                                [options]"
+                            .into(),
+                    );
+                }
             }
         }
+        "grant" => parse_grant(args)?,
+        "revoke" => Command::Revoke(match args {
+            [g] => number("grant", g)?,
+            _ => return Err("usage: rhizo revoke <grant>".into()),
+        }),
+        "grants" => Command::Grants(match args {
+            [] => 0,
+            [id] => number("cell", id)?,
+            _ => return Err("usage: rhizo grants [<id>]".into()),
+        }),
         "attach" => Command::Attach(id(args, "attach")?),
         "kill" => match id_tree(args, "kill")? {
             (id, false) => Command::Kill(id),
@@ -441,6 +489,98 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         other => return Err(format!("unknown command `{other}`\n\n{USAGE}")),
     };
     Ok(Args { state, command })
+}
+
+/// Labels of a loaded cell's recorded cell handles bound to cells.
+type Binds = Vec<(String, u32)>;
+
+/// `args` without its `--bind <label>=<id>` options, and those.
+fn binds(args: &[String]) -> Result<(Vec<String>, Binds), String> {
+    let (mut rest, mut bind) = (Vec::new(), Vec::new());
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg != "--bind" {
+            rest.push(arg.clone());
+            continue;
+        }
+        let value = it.next().ok_or("--bind needs a value")?;
+        let (label, id) = value
+            .split_once('=')
+            .filter(|(label, _)| !label.is_empty())
+            .ok_or_else(|| format!("--bind {value}: expected LABEL=ID"))?;
+        bind.push((label.to_string(), number("--bind", id)?));
+    }
+    Ok((rest, bind))
+}
+
+/// Rights by name, those of `kind` (`cell` or `channel`) only.
+fn rights(kind: &str, value: &str) -> Result<u16, String> {
+    use rhizo_control::rights::*;
+    let names: &[(&str, u16)] = match kind {
+        "cell" => &[
+            ("observe", OBSERVE),
+            ("input", INPUT),
+            ("message", MESSAGE),
+            ("control", CONTROL),
+        ],
+        _ => &[("send", SEND), ("receive", RECEIVE), ("carry", CARRY)],
+    };
+    let mut bits = 0;
+    for name in value.split(',') {
+        let Some(&(_, bit)) = names.iter().find(|(n, _)| *n == name) else {
+            let known: Vec<&str> = names.iter().map(|(n, _)| *n).collect();
+            return Err(format!(
+                "--rights: no {kind} right `{name}` (rights: {})",
+                known.join(", ")
+            ));
+        };
+        bits |= bit;
+    }
+    Ok(bits)
+}
+
+fn parse_grant(args: &[String]) -> Result<Command, String> {
+    const USAGE: &str = "usage: rhizo grant cell <id> --to <holder> --rights <r,..> --label \
+                         <name>, or rhizo grant channel <a> <b> --label <name> [--rights <r,..>]";
+    let (mut words, mut to, mut given, mut label) = (Vec::new(), None, None, None);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--to" => to = Some(number("--to", value()?)?),
+            "--rights" => given = Some(value()?.clone()),
+            "--label" => label = Some(value()?.clone()),
+            flag if flag.starts_with("--") => {
+                return Err(format!("unknown option `{flag}` for `grant`"));
+            }
+            word => words.push(word),
+        }
+    }
+    let label = label.ok_or("--label is needed: the name the holder finds it under")?;
+    let (object, to, kind) = match (words.as_slice(), to) {
+        (["cell", id], Some(to)) => (
+            rhizo_control::Grantable::Cell(number("cell", id)?),
+            to,
+            "cell",
+        ),
+        (["channel", a, b], None) => (
+            rhizo_control::Grantable::Channel(number("cell", b)?),
+            number("cell", a)?,
+            "channel",
+        ),
+        _ => return Err(USAGE.into()),
+    };
+    let rights = match (given, kind) {
+        (Some(r), _) => rights(kind, &r)?,
+        (None, "channel") => rhizo_control::rights::SEND | rhizo_control::rights::RECEIVE,
+        (None, _) => return Err("--rights is needed for a cell handle".into()),
+    };
+    Ok(Command::Grant {
+        to,
+        object,
+        rights,
+        label,
+    })
 }
 
 fn parse_audit(args: &[String]) -> Result<Command, String> {
@@ -707,6 +847,7 @@ mod tests {
                     file: "agent.rhz".into(),
                     template: true,
                     place: Place::default(),
+                    bind: Vec::new(),
                 }
             );
         }
@@ -716,6 +857,7 @@ mod tests {
                 file: "agent.rhz".into(),
                 template: false,
                 place: Place::default(),
+                bind: Vec::new(),
             }
         );
         assert!(parse_words("save 7").is_err());
@@ -907,5 +1049,74 @@ mod tests {
         assert_eq!(place.cpu_weight, Some(50));
         assert!(parse_words("run idle --cpus 64").is_err());
         assert!(parse_words("fork 5 --mem").is_err());
+    }
+
+    #[test]
+    fn grants_parse() {
+        use rhizo_control::{Grantable, rights};
+        assert_eq!(
+            command("grant cell 4 --to 7 --rights observe,message --label server"),
+            Command::Grant {
+                to: 7,
+                object: Grantable::Cell(4),
+                rights: rights::OBSERVE | rights::MESSAGE,
+                label: "server".into(),
+            }
+        );
+        // A channel's ends hold send and receive unless told otherwise.
+        assert_eq!(
+            command("grant channel 2 3 --label link"),
+            Command::Grant {
+                to: 2,
+                object: Grantable::Channel(3),
+                rights: rights::SEND | rights::RECEIVE,
+                label: "link".into(),
+            }
+        );
+        let Command::Grant { rights: r, .. } =
+            command("grant channel 2 3 --label link --rights send,carry")
+        else {
+            panic!("not a grant");
+        };
+        assert_eq!(r, rights::SEND | rights::CARRY);
+        for bad in [
+            "grant cell 4 --to 7 --label server",
+            "grant cell 4 --to 7 --rights send --label server",
+            "grant channel 2 3 --rights control --label link",
+            "grant cell 4 --rights observe --label server",
+            "grant channel 2 --label link",
+            "grant channel 2 3 --to 4 --label link",
+            "grant cell 4 --to 7 --rights observe",
+            "grant cell 4 --to 7 --rights observe --label",
+            "grant cell x --to 7 --rights observe --label a",
+            "grant cell 4 --to 7 --rights observe --label a --force",
+        ] {
+            assert!(parse_words(bad).is_err(), "{bad}");
+        }
+        assert_eq!(command("revoke 12"), Command::Revoke(12));
+        assert_eq!(command("grants"), Command::Grants(0));
+        assert_eq!(command("grants 5"), Command::Grants(5));
+        assert!(parse_words("revoke").is_err());
+        assert!(parse_words("grants 1 2").is_err());
+    }
+
+    #[test]
+    fn load_binds_labels() {
+        let Command::Load { bind, place, .. } =
+            command("load a.rhz --bind server=4 --parent 2 --bind db=9")
+        else {
+            panic!("not a load");
+        };
+        assert_eq!(bind, [("server".into(), 4), ("db".into(), 9)]);
+        assert_eq!(place.parent, Some(2));
+        for bad in [
+            "load a.rhz --bind server",
+            "load a.rhz --bind =4",
+            "load a.rhz --bind server=x",
+            "load a.rhz --bind",
+            "load a.rhz --template --bind server=4",
+        ] {
+            assert!(parse_words(bad).is_err(), "{bad}");
+        }
     }
 }
