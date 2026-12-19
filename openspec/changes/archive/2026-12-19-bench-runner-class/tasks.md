@@ -21,4 +21,4 @@
 - [x] 4.2 `bench/README.md`: runner identity, classes, adding a class needs the owner's approval; verify `openspec validate bench-runner-class --strict`
 - [x] 4.3 Verify `cargo xtask check`
 - [x] 4.4 Dispatch `bench.yml` on the branch; verify the run records its runner (annotation `bench-runner`) and the gate prints its class line (run 44962453021: `intel-xeon-6975p-c`, class Y by its figures, unknown to the baseline, gate green)
-- [ ] 4.5 After merge, the owner adds the class baselines proposed in the pull request (a reviewed baseline change, not part of this change)
+- [x] 4.5 After merge, the owner adds the class baselines proposed in the pull request (a reviewed baseline change, not part of this change): `classes.ci.amd-epyc-7763-64-core-processor`, 19 timings from the class's 9 runs on main (issue #121); replayed against every collected run

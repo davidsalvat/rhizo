@@ -445,6 +445,14 @@ The default `ci` baseline was measured on the class with the guest PMU
 run that recorded its runner landed on it, an `Intel(R) Xeon(R) 6975P-C`
 (class `intel-xeon-6975p-c`).
 
+`classes.ci.amd-epyc-7763-64-core-processor` (issue #121) holds only the
+timings that run slow on that class: those whose median over the class's
+runs on main is at least 1.5 times the default baseline and 1.4 times the
+median of the `intel-xeon-6975p-c` runs (`cell.run_us`, the agent turns,
+`laptop.resume_turn_us`). Each value is that median over the class's
+runs, as the default stores a median; the threshold is the default's.
+Everything else on that class gates against the default.
+
 ## Where the gates run (change `faster-ci`)
 
 A timing gate on a shared runner fails on noise often enough to cost

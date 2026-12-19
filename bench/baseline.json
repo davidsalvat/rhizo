@@ -358,5 +358,30 @@
       "breakdown.",
       "lock."
     ]
+  },
+  "classes": {
+    "ci": {
+      "amd-epyc-7763-64-core-processor": {
+        "cell.run_us/rhizo/cloud-hypervisor": 10.87,
+        "cell.run_us/rhizo/firecracker": 11.12,
+        "cell.run_us/rhizo/qemu-microvm": 10.9,
+        "cell.run_us/rhizo/qemu-q35": 10.919,
+        "laptop.resume_turn_us/rhizo/cloud-hypervisor": 631.749,
+        "laptop.resume_turn_us/rhizo/qemu-microvm": 501.636,
+        "laptop.resume_turn_us/rhizo/qemu-q35": 620.608,
+        "workload.agent_cpython_model_us/rhizo/cloud-hypervisor": 235.349,
+        "workload.agent_cpython_model_us/rhizo/firecracker": 229.648,
+        "workload.agent_cpython_model_us/rhizo/qemu-microvm": 221.955,
+        "workload.agent_cpython_model_us/rhizo/qemu-q35": 219.99,
+        "workload.agent_cpython_turn_us/rhizo/cloud-hypervisor": 407.47,
+        "workload.agent_cpython_turn_us/rhizo/firecracker": 408.852,
+        "workload.agent_cpython_turn_us/rhizo/qemu-microvm": 397.993,
+        "workload.agent_cpython_turn_us/rhizo/qemu-q35": 398.193,
+        "workload.agent_turn_us/rhizo/cloud-hypervisor": 639.864,
+        "workload.agent_turn_us/rhizo/firecracker": 501.726,
+        "workload.agent_turn_us/rhizo/qemu-microvm": 499.141,
+        "workload.agent_turn_us/rhizo/qemu-q35": 557.01
+      }
+    }
   }
 }
