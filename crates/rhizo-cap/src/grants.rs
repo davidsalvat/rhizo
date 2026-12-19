@@ -180,6 +180,9 @@ pub struct Ask {
 
 /// No grant.
 const NIL: u32 = u32::MAX;
+/// Grants revoked together from which the indices are passed over once
+/// instead of shifted per grant ([`Grants::remove_tree`]).
+const BATCH: usize = 8;
 
 /// One handle: `{object, rights, holder, grantor, parent grant}` (design
 /// D9), with its place in the derivation forest. Everything a snapshot
@@ -468,15 +471,31 @@ impl Grants {
 
     /// Frees slot `id` and returns its grant (links left as they were).
     fn release(&mut self, id: u32) -> Grant {
+        let g = self.free_slot(id);
+        self.unindex(id, Rec::of(&g));
+        g
+    }
+
+    /// Frees slot `id` and returns its grant, left in the indices until
+    /// [`unindex_freed`](Self::unindex_freed).
+    fn free_slot(&mut self, id: u32) -> Grant {
         let slot = core::mem::replace(&mut self.slots[id as usize], Slot::Free(self.free));
         self.free = id;
         match slot {
-            Slot::Used(g) => {
-                self.unindex(id, Rec::of(&g));
-                g
-            }
+            Slot::Used(g) => g,
             Slot::Free(_) => unreachable!("a grant of the table"),
         }
+    }
+
+    /// Takes the grants of freed slots out of the indices, one pass over
+    /// each, where removing each would shift each index once per grant.
+    fn unindex_freed(&mut self) {
+        fn kept<K>(slots: &[Slot], index: &mut Vec<(K, u32)>) {
+            index.retain(|e| matches!(slots[e.1 as usize], Slot::Used(_)));
+        }
+        kept(&self.slots, &mut self.by_holder);
+        kept(&self.slots, &mut self.by_object);
+        kept(&self.slots, &mut self.by_grantor);
     }
 
     /// Checks `g` (with the exposure check) and adds it.
@@ -740,28 +759,51 @@ impl Grants {
         id
     }
 
+    /// The grant after `at` in a post-order walk of `root`'s derivation
+    /// subtree (`NIL` after `root`).
+    fn after(&self, at: u32, root: u32) -> u32 {
+        if at == root {
+            return NIL;
+        }
+        let g = self.used(at);
+        match g.next_sibling {
+            NIL => g.parent,
+            s => self.first_leaf(s),
+        }
+    }
+
+    /// Whether `root`'s derivation subtree holds at least `n` grants.
+    fn holds_at_least(&self, root: u32, n: usize) -> bool {
+        let mut at = self.first_leaf(root);
+        for _ in 1..n {
+            at = self.after(at, root);
+            if at == NIL {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Removes grant `id` with its derivation subtree, in post-order and
-    /// without allocating: at a cost proportional to its size.
+    /// without allocating: at a cost proportional to its size, the indices
+    /// passed over once for a subtree of [`BATCH`] grants or more (a
+    /// handle passed on many times) rather than shifted once per grant.
     fn remove_tree(&mut self, id: u32, gone: Gone) {
+        let batch = self.holds_at_least(id, BATCH);
         self.detach(id);
         let mut at = self.first_leaf(id);
-        loop {
-            let (next, parent) = {
-                let g = self.used(at);
-                (g.next_sibling, g.parent)
+        while at != NIL {
+            let then = self.after(at, id);
+            let g = if batch {
+                self.free_slot(at)
+            } else {
+                self.release(at)
             };
-            let last = at == id;
-            let then = match (last, next) {
-                (true, _) => NIL,
-                (false, NIL) => parent,
-                (false, s) => self.first_leaf(s),
-            };
-            let g = self.release(at);
             gone(at, &g);
-            if last {
-                return;
-            }
             at = then;
+        }
+        if batch {
+            self.unindex_freed();
         }
     }
 

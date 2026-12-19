@@ -252,6 +252,56 @@ fn revoke_derived_keeps_the_source() {
     g.check(&t, &ch).unwrap();
 }
 
+/// Revoking a grant passed on many times removes its whole subtree, in
+/// post-order, and leaves the indices matching the table, whatever the
+/// subtree's size; other grants stay.
+#[test]
+fn revoking_a_wide_subtree_keeps_the_indices() {
+    let mut t = root();
+    child(&mut t, 2, 1, Egress::None, Egress::None);
+    child(&mut t, 3, 2, Egress::None, Egress::None);
+    let ch = Channels::new();
+    let mut g = Grants::new();
+    let other = g
+        .grant(
+            &t,
+            &ch,
+            Actor::Host,
+            Object::Cell(3),
+            ask(Rights::OBSERVE, 2),
+        )
+        .unwrap();
+    for n in [1, 7, 8, 9, 40] {
+        let src = g
+            .grant(
+                &t,
+                &ch,
+                Actor::Host,
+                Object::Cell(1),
+                ask(Rights::OBSERVE, 2),
+            )
+            .unwrap();
+        let mut made = Vec::new();
+        for i in 0..n - 1 {
+            let from = if i % 3 == 2 { made[i - 1] } else { src };
+            let by = g.get(from).unwrap().holder();
+            made.push(
+                g.derive(&t, by, from, ask(Rights::OBSERVE, 3), &no_use)
+                    .unwrap(),
+            );
+        }
+        g.check(&t, &ch).unwrap();
+        let mut out = Vec::new();
+        g.revoke(&t, Actor::Host, src, &mut collect(&mut out))
+            .unwrap();
+        assert_eq!(out.len(), n, "the whole subtree");
+        assert_eq!(out.last(), Some(&src), "post-order: the root last");
+        assert_eq!(g.iter().map(|(id, _)| id).collect::<Vec<_>>(), [other]);
+        assert_eq!(g.held_by(2).count(), 1, "only the other grant held");
+        g.check(&t, &ch).unwrap();
+    }
+}
+
 #[test]
 fn bounds_of_handles_channels_and_chains() {
     let mut t = root();

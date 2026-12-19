@@ -1124,6 +1124,16 @@ language runtimes so the AArch64 instruction counts keep them.
   turns those paths back off with `no_handles_left`, as the `crowd`
   benchmark of change `index-grants-per-cell` does, so the other figures
   measure what they measured before.
+- **Revocation and the grant indices.** Change `index-grants-per-cell`
+  keeps three sorted indices of the grant table (holder, object,
+  grantor), and revoking a grant took each of its subtree's grants out
+  of each index with one shift: `cell.revoke_insns`, a handle passed on
+  100 times, rose from 166,041 to 218,153 on x86_64. A subtree of eight
+  grants or more now leaves its slots, then each index in one pass
+  (`Grants::remove_tree`): 170,806 on x86_64 and 186,784 on AArch64,
+  2.9 % and 2.4 % above the figures measured without indices, the
+  stored values. The indices take forks, kills, suspends and resumes
+  among 4,000 grants from about 1.2 million instructions to 34,000.
 - **Timings ungated, as the other round trips.** Like
   `cell.pipe_rtt_us`, `cell.loopback_rtt_us` and `cell.tcp_resume_us`,
   the four timings are reported and the instruction counts gated.
