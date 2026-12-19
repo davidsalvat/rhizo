@@ -196,6 +196,13 @@ fn benchmarks(console: &mut impl Console) {
         "rhizo-shares switch_ns={}",
         switch_domains_ns()
     );
+    // Host operations on a cell among grants it has nothing to do with
+    // (change `index-grants-per-cell`), early for the same reason.
+    let [fork, kill, suspend, resume] = crowd();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-crowd fork_ns={fork} kill_ns={kill} suspend_ns={suspend} resume_ns={resume}"
+    );
     let (cold, warm) = workload();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),

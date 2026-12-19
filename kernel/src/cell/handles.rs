@@ -95,6 +95,16 @@ pub(super) fn any_handles() -> bool {
     HANDLES.load(Ordering::Relaxed)
 }
 
+/// The cell benchmarks: the only host that made handles went with all of
+/// them, so cells end as they did before it, with no handles to drop, and
+/// the figures measured after it are those measured without it (change
+/// `index-grants-per-cell`).
+#[cfg(feature = "bench-cell")]
+pub(super) fn no_handles_left() {
+    HANDLES.store(false, Ordering::Relaxed);
+    OBSERVED.store(false, Ordering::Relaxed);
+}
+
 /// The tree and grant table lent for the current run, if any.
 fn lent() -> Option<(&'static TreeCell, &'static GrantsCell)> {
     let (tree, grants) = (
