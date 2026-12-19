@@ -2112,14 +2112,25 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo grant channel` grants one end to each cell",
             "two `granted` lines, each `[send,receive] as /run/rhizo/chan/link`",
         )?;
-        let mut talk = Chat::start(rhizo, &state, &["attach", &a], &log)
-            .map_err(|e| fail(&e, "`rhizo attach`"))?;
-        talk.until("reply pong")
-            .map_err(|e| fail(&e, "`reply pong`"))?;
-        ok(&["revoke", &ends[0]])?;
-        talk.until("then eof")
-            .map_err(|e| fail(&e, "`then eof` after the revocation"))?;
-        let (_, rest) = talk.finish().map_err(|e| fail(&e, "an exit"))?;
+        let attached = std::cell::RefCell::new(String::new());
+        let talked = (|| -> Result<String> {
+            let mut talk = Chat::start(rhizo, &state, &["attach", &a], &attached)?;
+            talk.until("reply pong")?;
+            if !rhizo_run(&["revoke", &ends[0]])?.0 {
+                return Err("`rhizo revoke` failed".into());
+            }
+            talk.until("then eof")?;
+            Ok(talk.finish()?.1)
+        })();
+        // Not the chat's lines, which the transcript checks below read.
+        log.borrow_mut()
+            .push_str(&attached.borrow().replace("chat| ", "attach| "));
+        let rest = talked.map_err(|e| {
+            fail(
+                &e,
+                "`reply pong`, then `then eof` once the host revokes the channel",
+            )
+        })?;
         must(
             rest.contains(" exited 0"),
             "the talking end ends once the channel is revoked",
