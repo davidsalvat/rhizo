@@ -289,11 +289,6 @@ fn kept_frames(f: &FrameAllocator<'_>) -> u64 {
 /// Whether cells may take `bytes` more (frames or heap) and still leave the
 /// kernel its reserve and reserved domains what is set aside for them.
 #[cfg(feature = "cells")]
-pub fn debug_free() -> (u64, u64) {
-    with_frames(|f| (f.free_frames() as u64, kept_frames(f))).unwrap_or((0, 0))
-}
-
-#[cfg(feature = "cells")]
 pub fn cells_may_take(bytes: u64) -> bool {
     with_frames(|f| f.free_frames() as u64 >= kept_frames(f) + bytes.div_ceil(FRAME_SIZE))
         .unwrap_or(false)

@@ -59,8 +59,6 @@ fn share_of_rank(rank: usize, n: usize) -> usize {
 /// test second ... ok
 /// test result: ok. 2 passed
 /// ```
-pub static DEBUG_FREE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
 pub fn run(
     console: &mut impl Console,
     suites: &[&[TestCase]],
@@ -77,12 +75,6 @@ pub fn run(
     let total = all().filter(mine).count();
     let _ = writeln!(ConsoleWriter(console), "running {total} tests");
     for (_, case) in all().filter(mine) {
-        let f = DEBUG_FREE.load(core::sync::atomic::Ordering::Relaxed);
-        if f != 0 {
-            // SAFETY: debug only.
-            let g: fn() -> (u64, u64) = unsafe { core::mem::transmute(f) };
-            let _ = write!(ConsoleWriter(console), "[free {:?}] ", g());
-        }
         let _ = write!(ConsoleWriter(console), "test {} ... ", case.name);
         (case.run)();
         let _ = writeln!(ConsoleWriter(console), "ok");

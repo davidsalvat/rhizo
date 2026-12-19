@@ -503,16 +503,12 @@ fn channel_to_a_tool_cell() {
 /// bundle, load whole: the child under the parent, the channel with its
 /// message.
 fn a_bundle_keeps_its_channels() {
-    // The root's limit, set aside for its reserved domain when the bundle
-    // loads, on top of the kernel's reserve: 64 MiB left the test VM about
-    // 2 MiB to spare, which the kernel's heap with 4 CPUs could take.
-    const ROOT: u64 = 32 * MIB;
     let mut host = Host::new();
     let parent = handles_in(&mut host, &[b"send", b"child"]);
     assert!(host.set_limits(
         parent,
         Quota {
-            memory: ROOT,
+            memory: 64 * MIB,
             ..Quota::DEFAULT
         },
         4
@@ -564,7 +560,7 @@ fn a_bundle_keeps_its_channels() {
     );
     assert_eq!(
         host.tree().get(p).map(|n| n.limits().memory),
-        Some(ROOT),
+        Some(64 * MIB),
         "the root's limits hold its child's again"
     );
     assert_eq!(
