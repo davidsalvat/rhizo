@@ -41,6 +41,7 @@ use rhizo_snapshot::{Data, Snapshot};
 
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 mod agent;
+mod asks;
 #[cfg(feature = "bench-cell")]
 mod bench;
 mod fault;
@@ -70,6 +71,7 @@ mod views;
 
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use agent::*;
+use asks::*;
 #[cfg(feature = "bench-cell")]
 pub use bench::*;
 use fault::*;

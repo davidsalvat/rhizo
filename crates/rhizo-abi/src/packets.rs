@@ -205,6 +205,13 @@ enum Sent {
     Wait,
 }
 
+/// The endpoint, its grant and rights of socket `s`, unless it is no
+/// endpoint or a kernel endpoint, which never moves (design D9 of
+/// `add-cell-hierarchy`: it acts for the cell that holds it).
+fn movable(net: &rhizo_net::Net, s: Handle) -> Option<(u32, u32, Rights)> {
+    net.endpoint_of(s).filter(|&(e, _, _)| !net.serves(e ^ 1))
+}
+
 /// `sendmsg` with handles (`fds`, from [`read_rights`]) of the cell `cell`
 /// on descriptor `fd`, the message's bytes in the buffers `iov`. `None` if
 /// `fd` is no sequenced-packet socket, or the kernel moves no handles:
@@ -247,79 +254,104 @@ pub(crate) fn sendmsg_rights<F: EntryFormat, M: PhysicalMemory, T, A, S: Service
         if !rights.contains(rhizo_cap::Rights::CARRY) {
             return Some(-EACCES);
         }
-        // The grants go to a holder of the peer endpoint.
-        let Some(to) = hs
-            .net
-            .end_grants(end ^ 1)
-            .find_map(|g| hs.grants.get(g).map(rhizo_cap::Grant::holder))
-        else {
-            return Some(-EPIPE);
-        };
-        let mut moved: [(u32, Handle); H] = [(0, 0); H];
-        let mut n = 0;
-        let mut refused = None;
-        for &f in fds {
-            let what = cx
-                .fs
-                .socket(f)
-                .map_err(|e| match e {
-                    rhizo_fs::Error::BadFd => -EBADF,
-                    _ => -EPERM,
-                })
-                .and_then(|s| hs.net.endpoint_of(s).ok_or(-EPERM));
-            let (e, from, r) = match what {
-                Ok(x) => x,
-                Err(e) => {
-                    refused = Some(e);
-                    break;
-                }
+        // To the kernel, acting for the cell (its kernel endpoint, design
+        // D10 of `add-cell-hierarchy`): the cell's own endpoints, which its request names, with no
+        // grant made.
+        if hs.net.serves(end ^ 1) {
+            let mut socks: Vec<Handle> = Vec::new();
+            for &f in fds {
+                let s = match cx.fs.socket(f) {
+                    Ok(s) if movable(hs.net, s).is_some() => s,
+                    Err(rhizo_fs::Error::BadFd) => return Some(-EBADF),
+                    _ => return Some(-EPERM),
+                };
+                socks.push(s);
+            }
+            socks.iter().for_each(|&s| hs.net.retain(s));
+            let sent = hs.net.send_message(h, &bytes, &socks);
+            if sent.is_err() {
+                socks.iter().for_each(|&s| hs.net.release(s));
+            }
+            match sent {
+                Ok(()) => Sent::Done(total as i64),
+                Err(NetError::Again) => Sent::Wait,
+                Err(e) => Sent::Done(net_err(e)),
+            }
+        } else {
+            // The grants go to a holder of the peer endpoint.
+            let Some(to) = hs
+                .net
+                .end_grants(end ^ 1)
+                .find_map(|g| hs.grants.get(g).map(rhizo_cap::Grant::holder))
+            else {
+                return Some(-EPIPE);
             };
-            let ask = Ask {
-                rights: r,
-                holder: to,
-                ..Ask::default()
-            };
-            let g = match hs.grants.transfer(hs.tree, cell, from, over, ask, &|_| {
-                rhizo_cap::AccelBudget::ZERO
-            }) {
-                Ok(g) => g,
-                Err(e) => {
-                    refused = Some(grant_err(e));
-                    break;
+            let mut moved: [(u32, Handle); H] = [(0, 0); H];
+            let mut n = 0;
+            let mut refused = None;
+            for &f in fds {
+                let what = cx
+                    .fs
+                    .socket(f)
+                    .map_err(|e| match e {
+                        rhizo_fs::Error::BadFd => -EBADF,
+                        _ => -EPERM,
+                    })
+                    .and_then(|s| movable(hs.net, s).ok_or(-EPERM));
+                let (e, from, r) = match what {
+                    Ok(x) => x,
+                    Err(e) => {
+                        refused = Some(e);
+                        break;
+                    }
+                };
+                let ask = Ask {
+                    rights: r,
+                    holder: to,
+                    ..Ask::default()
+                };
+                let g = match hs.grants.transfer(hs.tree, cell, from, over, ask, &|_| {
+                    rhizo_cap::AccelBudget::ZERO
+                }) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        refused = Some(grant_err(e));
+                        break;
+                    }
+                };
+                match hs.net.endpoint(e, g, r) {
+                    Ok(s) => {
+                        moved[n] = (g, s);
+                        n += 1;
+                    }
+                    Err(e) => {
+                        let _ = hs.grants.revoke(hs.tree, Actor::Host, g, &mut |_, _| {});
+                        refused = Some(net_err(e));
+                        break;
+                    }
                 }
+            }
+            let socks: Vec<Handle> = moved[..n].iter().map(|&(_, s)| s).collect();
+            let result = match refused {
+                Some(e) => Err(e),
+                None => hs.net.send_message(h, &bytes, &socks).map_err(|e| match e {
+                    NetError::Again => 0,
+                    e => net_err(e),
+                }),
             };
-            match hs.net.endpoint(e, g, r) {
-                Ok(s) => {
-                    moved[n] = (g, s);
-                    n += 1;
-                }
-                Err(e) => {
+            if result.is_err() {
+                // Nothing was sent: the grants made for it go.
+                for &(g, s) in &moved[..n] {
+                    hs.net.grant_gone(g);
+                    hs.net.release(s);
                     let _ = hs.grants.revoke(hs.tree, Actor::Host, g, &mut |_, _| {});
-                    refused = Some(net_err(e));
-                    break;
                 }
             }
-        }
-        let socks: Vec<Handle> = moved[..n].iter().map(|&(_, s)| s).collect();
-        let result = match refused {
-            Some(e) => Err(e),
-            None => hs.net.send_message(h, &bytes, &socks).map_err(|e| match e {
-                NetError::Again => 0,
-                e => net_err(e),
-            }),
-        };
-        if result.is_err() {
-            // Nothing was sent: the grants made for it go.
-            for &(g, s) in &moved[..n] {
-                hs.net.grant_gone(g);
-                hs.net.release(s);
-                let _ = hs.grants.revoke(hs.tree, Actor::Host, g, &mut |_, _| {});
+            match result {
+                Ok(()) => Sent::Done(total as i64),
+                Err(0) => Sent::Wait,
+                Err(e) => Sent::Done(e),
             }
-        }
-        match result {
-            Ok(()) => Sent::Done(total as i64),
-            Err(0) => Sent::Wait,
-            Err(e) => Sent::Done(e),
         }
     };
     Some(match sent {

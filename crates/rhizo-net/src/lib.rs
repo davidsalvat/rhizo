@@ -41,6 +41,7 @@
 extern crate alloc;
 
 mod endpoints;
+pub use endpoints::Request;
 mod record;
 mod wire;
 
@@ -440,11 +441,13 @@ pub struct Net {
     /// Each cell's inbox, a listening sequenced-packet socket the kernel
     /// holds one reference to (module `endpoints`).
     inboxes: Vec<(u32, Handle)>,
-    /// Channel endpoints the kernel holds for a cell's observers and input
-    /// (module `endpoints`).
+    /// Channel endpoints the kernel holds for a cell's observers and input,
+    /// and the cells' kernel endpoints (module `endpoints`).
     held: Vec<Held>,
     /// Cells with input waiting in an endpoint the kernel holds.
     inputs: Vec<u32>,
+    /// Cells with requests waiting on their kernel endpoint.
+    asked: Vec<u32>,
     /// The creators of cells' channels that ended, one entry per channel:
     /// their reserved room comes back to them.
     refunds: Vec<u32>,
@@ -457,7 +460,10 @@ pub struct Net {
 /// A channel endpoint the kernel holds for cell `cell` (no socket holds
 /// it), through the cell handle `grant` that opened it: it sends the
 /// cell's output to the peer when `observe`, and takes what the peer sends
-/// as the cell's standard input when `input`.
+/// as the cell's standard input when `input`. With `kernel` rights (not
+/// 0) it is instead the kernel's end of cell `cell`'s kernel endpoint,
+/// through no cell handle (`grant` is none): the peer's messages are
+/// requests ([`Net::take_request`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Held {
     end: u32,
@@ -465,6 +471,7 @@ struct Held {
     grant: u32,
     observe: bool,
     input: bool,
+    kernel: u8,
 }
 
 impl Default for Net {
@@ -525,6 +532,7 @@ impl Net {
             inboxes: Vec::new(),
             held: Vec::new(),
             inputs: Vec::new(),
+            asked: Vec::new(),
             refunds: Vec::new(),
             after: false,
             received: false,

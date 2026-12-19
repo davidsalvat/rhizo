@@ -272,11 +272,15 @@ impl Host {
     }
 
     /// Moves the cells that ended into [`finished`](Self::finished) (other
-    /// CPUs may be adding to them).
+    /// CPUs may be adding to them), and answers the requests waiting on
+    /// cells' kernel endpoints.
     pub(super) fn collect(&mut self) {
         let ended = self.shared.with(|s| core::mem::take(&mut s.ended));
         if !ended.is_empty() {
             self.collect_ended(ended);
+        }
+        if ASKED.load(Ordering::Relaxed) {
+            self.serve_requests();
         }
     }
 

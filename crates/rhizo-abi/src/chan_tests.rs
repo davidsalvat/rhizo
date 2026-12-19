@@ -935,3 +935,66 @@ fn a_cell_handle_channel_needs_its_room() {
     let x = w.connect_cell("peer");
     assert!(x >= 0);
 }
+
+/// Design D10 (task 4.2): a cell's kernel endpoint, `/run/rhizo/kernel`.
+/// What the cell sends there waits for the kernel with the cell's own
+/// endpoints it names, no grant made and nothing else sendable; the
+/// kernel's answer reads as any message, with the endpoints it gives.
+#[test]
+fn kernel_endpoint_takes_the_cells_own_handles() {
+    let mut c = Cells::roots(&[Egress::None]);
+    let [k0, k1] = c.channel();
+    let [t0, _] = c.channel();
+    let g = c.grant(0, k0, ALL, "unused");
+    c.grant(0, t0, TALK, "tool");
+    let w = c.on(0);
+    w.net.serve(k1, w.cell.id, 1).unwrap();
+    let kernel = w.open_chan("unused", 2);
+    let t = w.open_chan("tool", 2);
+    let file = {
+        let p = w.path("/f");
+        w.call(OPENAT, &[AT_FDCWD, p, 0x42]).0
+    };
+    assert_eq!(w.send_fds(kernel, b"x", &[file]), -EPERM);
+    assert_eq!(w.send_fds(kernel, b"x", &[99]), -EBADF);
+    let grants = w.grants.iter().count();
+    assert_eq!(w.send_fds(kernel, b"ask", &[t]), 3);
+    assert_eq!(w.grants.iter().count(), grants, "no grant made");
+    let asked = w.net.take_request().unwrap();
+    assert_eq!((&asked.bytes[..], asked.handles.len()), (&b"ask"[..], 1));
+    let (_, own, _) = w.net.endpoint_of(asked.handles[0]).unwrap();
+    assert_ne!(own, g, "the tool's own grant");
+    assert_eq!(w.grants.get(own).unwrap().holder(), w.cell.id);
+    // The kernel answers with the endpoint it was sent.
+    w.net.answer(w.cell.id, b"done", &asked.handles).unwrap();
+    let (n, bytes, fds, flags) = w.recv_fds(kernel, 64, 64);
+    assert_eq!(
+        (n, bytes.as_slice(), fds.len(), flags),
+        (4, &b"done"[..], 1, 0)
+    );
+    assert_eq!(w.write_msg(fds[0], b"hi"), 2);
+}
+
+/// Design D9 of `add-cell-hierarchy`: a kernel endpoint acts for the cell
+/// that holds it, so it never moves, neither to another cell nor in a
+/// request on itself; the cell's other endpoints still do.
+#[test]
+fn a_kernel_endpoint_never_moves() {
+    let mut c = Cells::roots(&[Egress::None, Egress::None]);
+    let [k0, k1] = c.channel();
+    let [a, b] = c.channel();
+    c.grant(0, k0, ALL, "kernel");
+    c.grant(0, a, ALL, "peer");
+    c.grant(1, b, TALK, "peer");
+    let w = c.on(0);
+    w.net.serve(k1, w.cell.id, 1).unwrap();
+    let kernel = w.open_chan("kernel", 2);
+    let peer = w.open_chan("peer", 2);
+    let grants = w.grants.iter().count();
+    assert_eq!(w.send_fds(peer, b"x", &[kernel]), -EPERM, "to a cell");
+    assert_eq!(w.send_fds(kernel, b"x", &[kernel]), -EPERM, "to the kernel");
+    assert_eq!(w.grants.iter().count(), grants, "no grant made");
+    assert!(w.net.take_request().is_none());
+    assert_eq!(w.send_fds(kernel, b"x", &[peer]), 1);
+    assert_eq!(w.send_fds(peer, b"x", &[peer]), 1);
+}

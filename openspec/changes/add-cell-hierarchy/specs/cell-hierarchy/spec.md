@@ -305,6 +305,10 @@ harm.
 - **WHEN** a cell sends its kernel endpoint a message that is no request (cut short, of another version, of a kind no cell sends, or naming a handle neither its message nor its `/run/rhizo` holds)
 - **THEN** it is refused with its reason and nothing changes
 
+#### Scenario: The endpoint stays with its cell
+- **WHEN** a cell sends its kernel endpoint as a handle, to another cell or to the kernel
+- **THEN** the message is refused with `EPERM` and no handle is made
+
 ### Requirement: Children made by a cell
 A child made at a cell's request SHALL be its child: a fork of it, a copy
 of a template it holds a control handle on, or a program from its own
