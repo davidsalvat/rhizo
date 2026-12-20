@@ -404,14 +404,17 @@ impl Snapshot {
         );
         // Allocated at its final size and zeroed once (this crate is
         // always optimized: one `memset`), then filled in place: no copy of
-        // the pages when it grows. With room for the largest tree section,
-        // so that `set_tree` rewrites it in place: growing the vector would
-        // copy every page held here, and leave the kernel heap holding the
-        // snapshot twice. The room is capacity only, never zeroed: most of
-        // it is for module policies (about 10 KiB), which few cells have.
+        // the pages when it grows. With room for the largest tree section
+        // without a module policy, so that `set_tree` rewrites it in place:
+        // growing the vector would copy every page held here, and leave the
+        // kernel heap holding the snapshot twice. Only a cell with a module
+        // policy, which few have, grows it, by exactly what the policy
+        // needs: room for the largest one (about 10 KiB) in every snapshot
+        // cost a scenario of 45 cells 400 KiB (`laptop.memory_bytes`). The
+        // room is capacity only, never zeroed.
         let data_end = data_start + data_len;
         let len = data_end + 16 + encoded.len() + records.len() + held.len() + tree.len();
-        let mut b = Vec::with_capacity(len - tree.len() + tree.len().max(tree::SECTION_MAX));
+        let mut b = Vec::with_capacity(len - tree.len() + tree.len().max(tree::ROOM));
         b.resize(len, 0u8);
         let mut rec = 0;
         let mut put = |bytes: &[u8]| {
@@ -1086,7 +1089,8 @@ impl Snapshot {
             spec: spec.clone(),
             ..self.tree()
         };
-        // In place: `capture` left room for the largest section.
+        // In place: `capture` left room for the largest section without a
+        // module policy; a module policy grows it by what it needs.
         self.bytes.truncate(self.tree_at());
         tree::encode(&state, &mut self.bytes);
     }
