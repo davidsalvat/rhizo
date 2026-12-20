@@ -27,6 +27,10 @@
 //! (`EACCES`), at its deadline (`ETIMEDOUT`), when its approver's channel
 //! goes or when it is suspended (`ECANCELED`), and an approved add is
 //! checked again and made as any other.
+//!
+//! A delta file (design D4, task 2.3) loads against the module its base
+//! digest names: its base page records share that module's template's
+//! frames, public since the module was loaded ([`Host::read_snapshot`]).
 
 use super::asks::*;
 use super::*;
@@ -37,15 +41,18 @@ use rhizo_cap::{Egress, Error as CapError, Label, Limits, Rights, Spec};
 use rhizo_control::audit::Kind;
 use rhizo_control::cell::{Add, Approval, CellReply, Modules, allow, kernel};
 use rhizo_fs::{Kept, Place};
+use rhizo_snapshot::FormatError;
 
 /// A module of the kernel's table (design D4): template `template`
-/// registered by the host as `name` at `version`, with the egress its
-/// manifest asks for and the least limits it runs in; or a file-only
-/// module (`files`, template 0, which no cell is), and nothing else.
+/// registered by the host as `name` at `version`, its file's digest
+/// `digest`, with the egress its manifest asks for and the least limits
+/// it runs in; or a file-only module (`files`, template 0, which no cell
+/// is), and nothing else.
 #[derive(Debug)]
 pub(super) struct Module {
     name: Label,
     version: Label,
+    digest: [u8; 64],
     unsigned: bool,
     template: u32,
     egress: Egress,
@@ -115,9 +122,9 @@ impl From<u16> for Refused {
 
 impl Host {
     /// Registers template `template` in the module table as module `name`
-    /// at `version` (design D4: the host verified its signature, or loads
-    /// it `unsigned`), asking for `egress` and running in at least `min`,
-    /// and publishes it.
+    /// at `version`, the BLAKE2b-512 of its file being `digest` (design D4:
+    /// the host verified its signature, or loads it `unsigned`), asking for
+    /// `egress` and running in at least `min`, and publishes it.
     /// Refused: `NotFound` if `template` is no template, `Invalid` for a
     /// name or version that is no label, `Exists` if the table holds that
     /// name at that version.
@@ -125,11 +132,13 @@ impl Host {
         not(feature = "ktest"),
         allow(dead_code, reason = "used by in-kernel tests")
     )]
+    #[allow(clippy::too_many_arguments)]
     pub fn load_module(
         &mut self,
         template: u32,
         name: &[u8],
         version: &[u8],
+        digest: &[u8; 64],
         unsigned: bool,
         egress: Egress,
         min: Limits,
@@ -155,6 +164,7 @@ impl Host {
         self.modules.push(Module {
             name,
             version,
+            digest: *digest,
             unsigned,
             template,
             egress,
@@ -196,6 +206,7 @@ impl Host {
         self.modules.push(Module {
             name,
             version,
+            digest: [0; 64],
             unsigned,
             template: 0,
             egress: Egress::None,
@@ -247,6 +258,32 @@ impl Host {
             mounted.ok_or(ENOENT)?.map_err(fs_errno)?;
         }
         Ok(())
+    }
+
+    /// Validates `bytes`, an exported snapshot, as [`Snapshot::from_bytes`]
+    /// does; a delta file (design D4) loads against the loaded module
+    /// whose file has the base digest it names, published, its base page
+    /// records sharing that module's template's frames. Refused `NoBase`
+    /// when no such module is loaded.
+    #[cfg_attr(
+        not(any(feature = "control", feature = "ktest")),
+        allow(dead_code, reason = "used by the control kernel and in-kernel tests")
+    )]
+    pub fn read_snapshot(&self, bytes: Vec<u8>) -> Result<Snapshot, FormatError> {
+        let base = |digest: &[u8; 64]| {
+            let m = self.modules.iter().find(|m| {
+                m.digest == *digest && m.template != 0 && self.is_published(m.template)
+            })?;
+            let (cell, ..) = self.templates.iter().find(|(c, ..)| c.id == m.template)?;
+            Some(BaseTemplate(PageTable::from_root(cell.root)))
+        };
+        Snapshot::from_bytes_on(
+            bytes,
+            user::MACHINE,
+            crate::arch::mem::crc32c,
+            base,
+            release_frame,
+        )
     }
 
     /// Forgets the modules of template `id`, which is dropped.
@@ -821,4 +858,24 @@ fn reply(p: &Pending, made: Result<u32, u16>) {
     with_net(|net| {
         let _ = net.answer(p.cell, &frame, &[]);
     });
+}
+
+/// A loaded module's template as the base of a delta file (design D4):
+/// published, its frames are public.
+struct BaseTemplate(PageTable<Format>);
+
+impl rhizo_snapshot::Base for BaseTemplate {
+    fn share(&mut self, virt: u64, size: PageSize) -> Option<u64> {
+        // Its tables may be shared with its copies.
+        sharing(true, || {
+            let t = self.0.translate(&DirectMap, virt)?;
+            (t.size == size && KernelFrames.try_share(t.phys)).then_some(t.phys)
+        })
+    }
+
+    fn read(&mut self, virt: u64, to: &mut [u8]) -> bool {
+        sharing(true, || {
+            rhizo_cell::memory::copy_from(&self.0, &DirectMap, virt, to).is_ok()
+        })
+    }
 }

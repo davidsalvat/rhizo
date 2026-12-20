@@ -14,6 +14,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(delegated_grandchildren),
     ktest_case!(exec_module),
     ktest_case!(file_only_module),
+    ktest_case!(delta_module_shares_its_base),
     ktest_case!(requests_grants_no_internet),
     ktest_case!(module_refusals),
     ktest_case!(child_policy_is_a_subset),
@@ -103,11 +104,11 @@ fn adds() {
         (b"big", Egress::None, big),
         (b"net", Egress::Full, min),
     ] {
-        host.load_module(echo, name, b"3.13", false, egress, least)
+        host.load_module(echo, name, b"3.13", &[0; 64], false, egress, least)
             .expect("a module");
     }
     assert_eq!(
-        host.load_module(echo, b"python", b"3.13", false, Egress::None, min),
+        host.load_module(echo, b"python", b"3.13", &[0; 64], false, Egress::None, min),
         Err(TreeError::Exists),
         "one module per name and version"
     );
@@ -145,7 +146,7 @@ fn adds() {
         )
     );
     assert_eq!(
-        host.load_module(echo, b"python", b"3.14", false, Egress::None, min),
+        host.load_module(echo, b"python", b"3.14", &[0; 64], false, Egress::None, min),
         Err(TreeError::NotFound),
         "no template to load"
     );
@@ -259,7 +260,7 @@ fn approvals() {
     }
     let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
     assert!(host.freeze(echo));
-    host.load_module(echo, b"python", b"3.13", false, Egress::None, MIN)
+    host.load_module(echo, b"python", b"3.13", &[0; 64], false, Egress::None, MIN)
         .expect("a module");
     let done = |h: &mut Host, id| h.output(id).is_some_and(|o| o.ends_with(b"done\n"));
     // The first add waits for a parent that has not asked for its
@@ -335,7 +336,7 @@ fn root_adds_need_the_operator() {
         .expect("kernel endpoint");
     let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
     assert!(host.freeze(echo));
-    host.load_module(echo, b"net", b"1", false, Egress::Full, MIN)
+    host.load_module(echo, b"net", b"1", &[0; 64], false, Egress::Full, MIN)
         .expect("a module");
     // Records of earlier tests out of the way: nothing empties the ring
     // in a test build.
@@ -437,11 +438,11 @@ fn siblings() {
         sockets: 6,
         ..MIN
     };
-    host.load_module(req, b"req", b"1", false, Egress::None, room)
+    host.load_module(req, b"req", b"1", &[0; 64], false, Egress::None, room)
         .expect("a module");
     let docs = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
     assert!(host.freeze(docs));
-    host.load_module(docs, b"docs", b"1", false, Egress::None, MIN)
+    host.load_module(docs, b"docs", b"1", &[0; 64], false, Egress::None, MIN)
         .expect("a module");
     while crate::audit::take().is_some() {}
     let done = |h: &mut Host, id| h.output(id).is_some_and(|o| o.ends_with(b"done\n"));
@@ -545,7 +546,7 @@ fn delegations() {
         sockets: 8,
         ..MIN
     };
-    host.load_module(coder, b"coder", b"1", false, Egress::None, room)
+    host.load_module(coder, b"coder", b"1", &[0; 64], false, Egress::None, room)
         .expect("a module");
     let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
     assert!(host.freeze(echo));
@@ -554,7 +555,7 @@ fn delegations() {
         (b"numpy", Egress::None),
         (b"net", Egress::Full),
     ] {
-        host.load_module(echo, name, b"3.13", false, egress, MIN)
+        host.load_module(echo, name, b"3.13", &[0; 64], false, egress, MIN)
             .expect("a module");
     }
     while crate::audit::take().is_some() {}
@@ -661,7 +662,7 @@ fn runs_wc() {
         cpu_ns: 10_000_000_000,
         ..MIN
     };
-    host.load_module(wc, b"wc", b"1.0", false, Egress::None, room)
+    host.load_module(wc, b"wc", b"1.0", &[0; 64], false, Egress::None, room)
         .expect("a module");
     let agent = spawn(
         &mut host,
@@ -733,7 +734,7 @@ fn files_module() {
     let mut host = Host::new();
     let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
     assert!(host.freeze(echo));
-    host.load_module(echo, b"python", b"3.13", false, Egress::None, MIN)
+    host.load_module(echo, b"python", b"3.13", &[0; 64], false, Egress::None, MIN)
         .expect("a module");
     let mut words = rhizo_fs::Fs::new();
     words.put_file(b"/hello.txt", b"hello words").expect("put");
@@ -782,6 +783,103 @@ fn files_module() {
     );
     assert!(host.kill(agent));
     host.run(|_| false);
+}
+
+/// Spec `cell-modules`, "Delta without its base", and `snapshots`, "Pages
+/// shared with a base module" (task 2.3, design D4): a base template that
+/// wrote 8 MiB, and a sub-template made of it (a copy that wrote its first
+/// page again), are saved; the sub-template's delta file against the base
+/// holds only the page it wrote (the 2 MiB page around it when the mapping
+/// took large pages: at most a quarter of the full file). It is refused
+/// while no module of its base digest is loaded, the base loaded as a
+/// template included; once the base is loaded as a module, it loads,
+/// takes at most a third of the memory its full file takes, holds the same
+/// pages, and its copies run. Everything comes back when they end.
+fn delta_module_shares_its_base() {
+    deltas();
+    let before = memory_balance();
+    deltas();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// One round of [`delta_module_shares_its_base`].
+fn deltas() {
+    let (crc, machine) = (crate::arch::mem::crc32c, arch::user::MACHINE);
+    let export = |h: &mut Host, t| {
+        h.template_snapshot(t)
+            .expect("a template")
+            .export(&DirectMap, crc)
+    };
+    let mut host = Host::new();
+    let base = spawn(&mut host, "ballast", &[b"first", b"8"]);
+    while host.output(base) != Some(b"filled\n") {
+        host.step();
+    }
+    assert!(host.freeze(base));
+    let sub = host.spawn_from_template(base, true, false).expect("a copy");
+    while host.output(sub) != Some(b"checked\n") {
+        host.step();
+    }
+    assert!(host.freeze(sub));
+    let (base_file, full_file) = (export(&mut host, base), export(&mut host, sub));
+    assert!(host.drop_template(sub) && host.drop_template(base));
+    let digest = [0xb2; 64];
+    let delta =
+        rhizo_snapshot::delta(&full_file, &base_file, &digest, machine, crc).expect("delta");
+    assert!(
+        delta.len() < full_file.len() / 3,
+        "{} bytes against {}",
+        delta.len(),
+        full_file.len()
+    );
+    assert_eq!(
+        host.read_snapshot(delta.clone()).err(),
+        Some(FormatError::NoBase)
+    );
+    let base = host
+        .load_template(host.read_snapshot(base_file).expect("valid"))
+        .expect("fits");
+    assert_eq!(
+        host.read_snapshot(delta.clone()).err(),
+        Some(FormatError::NoBase),
+        "a template, not a module"
+    );
+    host.load_module(base, b"python", b"3.13", &digest, false, Egress::None, MIN)
+        .expect("a module");
+    let load = |h: &mut Host, bytes: Vec<u8>| {
+        let free = free_or_in_heap();
+        let snapshot = h.read_snapshot(bytes).expect("valid");
+        let t = h.load_template(snapshot).expect("fits");
+        (t, free - free_or_in_heap())
+    };
+    let (delta_template, delta_bytes) = load(&mut host, delta);
+    let (full_template, full_bytes) = load(&mut host, full_file);
+    assert!(
+        delta_bytes * 3 < full_bytes,
+        "{delta_bytes} bytes against {full_bytes}"
+    );
+    let decoded =
+        |h: &mut Host, t| Snapshot::from_bytes(export(h, t), machine, crc).expect("valid");
+    let (a, b) = (
+        decoded(&mut host, delta_template),
+        decoded(&mut host, full_template),
+    );
+    assert_eq!(a.pages(), b.pages());
+    assert!(
+        (0..a.pages()).all(|i| a.page(i) == b.page(i)),
+        "the same pages"
+    );
+    drop((a, b));
+    let copy = host
+        .spawn_from_template(delta_template, true, false)
+        .expect("a copy");
+    host.run(|h| h.finished(copy).is_some());
+    assert_eq!(ended(&host, copy), (Ending::Exit(0), "".into()));
+    for t in [full_template, delta_template, base] {
+        assert!(host.drop_template(t));
+    }
+    host.run(|_| false);
+    assert!(host.tree().is_empty());
 }
 
 /// Hostile (spec `cell-modules`, "A module never widens egress", task 1.7,
@@ -840,8 +938,16 @@ fn no_internet(targets: &[alloc::string::String]) {
     argv.extend(targets.iter().map(|t| t.as_bytes()));
     let requests = spawn(&mut host, "reach", &argv);
     assert!(host.freeze(requests));
-    host.load_module(requests, b"requests", b"2.32", false, model.clone(), MIN)
-        .expect("a module");
+    host.load_module(
+        requests,
+        b"requests",
+        b"2.32",
+        &[0; 64],
+        false,
+        model.clone(),
+        MIN,
+    )
+    .expect("a module");
     while crate::audit::take().is_some() {}
     // Egress the entry does not grant: it waits for the operator.
     host.run(|h| !h.host_approvals().is_empty());
@@ -945,7 +1051,7 @@ fn refusals() {
         (b"net", false, Egress::Full, MIN),
         (b"big", false, Egress::None, big),
     ] {
-        host.load_module(echo, name, b"3.13", unsigned, egress, least)
+        host.load_module(echo, name, b"3.13", &[0; 64], unsigned, egress, least)
             .expect("a module");
     }
     while crate::audit::take().is_some() {}
@@ -1160,11 +1266,11 @@ fn delegated() {
         sockets: 6,
         ..MIN
     };
-    host.load_module(mid, b"mid", b"1", false, Egress::None, room)
+    host.load_module(mid, b"mid", b"1", &[0; 64], false, Egress::None, room)
         .expect("a module");
     let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
     assert!(host.freeze(echo));
-    host.load_module(echo, b"sub", b"1", false, Egress::None, MIN)
+    host.load_module(echo, b"sub", b"1", &[0; 64], false, Egress::None, MIN)
         .expect("a module");
     let done = |h: &mut Host, id| h.output(id).is_some_and(|o| o.ends_with(b"done\n"));
     host.run(|h| done(h, agent));
@@ -1239,7 +1345,7 @@ fn fuzzed() {
         .expect("kernel endpoint");
     let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
     assert!(host.freeze(echo));
-    host.load_module(echo, b"python", b"3.13", false, Egress::None, MIN)
+    host.load_module(echo, b"python", b"3.13", &[0; 64], false, Egress::None, MIN)
         .expect("a module");
     host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
     let out =

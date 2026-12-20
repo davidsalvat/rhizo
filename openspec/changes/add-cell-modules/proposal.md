@@ -52,7 +52,7 @@ there. This change adds the module-specific parts:
   manifest, signed with minisign (Ed25519). Keys stay on the host; cells
   and the kernel never hold them. `rhizo module load` verifies
   signatures, the revocation list and the base digest. Delta files refer
-  to their base module (snapshot format version 14).
+  to their base module (snapshot format version 16).
 - **Builder cell.** Its own domain. Egress is the package index only,
   through a host proxy. It installs from a lockfile with pinned versions
   and hashes, gives a reproducible file-tree digest (checked by two
@@ -130,7 +130,8 @@ The rule is **design for production, not just the proof of concept**.
 
 ### Modified Capabilities
 
-- `snapshots`: module policy and delta page records (format version 14).
+- `snapshots`: module policy (format version 14) and delta page records
+  (format version 16).
 - `control-plane`: approvals and module loading from the host.
 - `workloads`: the static chat agent.
 - `benchmarks`: module metrics.
@@ -139,7 +140,7 @@ The rule is **design for production, not just the proof of concept**.
 
 - `crates/rhizo-cap` (module policy, budget, approval state).
 - `crates/rhizo-abi` (the `modules` right of the kernel endpoint).
-- `crates/rhizo-snapshot` (version 14, delta records).
+- `crates/rhizo-snapshot` (version 14, and version 16 for delta records).
 - `crates/rhizo-control` (approval events, module load).
 - `kernel/src/cell.rs` and `kernel/src/control.rs` (module table, spawn,
   approvals).

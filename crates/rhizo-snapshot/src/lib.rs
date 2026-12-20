@@ -20,7 +20,10 @@
 //! ranges   per write-or-execute range: start u64, end u64 (version 9)
 //! records  per page: virt u64, data offset u64, size u8 (0 = 4 KiB,
 //!          1 = 2 MiB), permissions u8 (1 W, 2 USER, 4 NX, 8 write-or-
-//!          execute: version 9), 6 zero bytes          (24 bytes each)
+//!          execute: version 9), kind u8 (0: its contents are in the data;
+//!          version 16: 2, the same as the base module's page at its
+//!          address, offset 0 and no data), 5 zero bytes
+//!                                                     (24 bytes each)
 //! data     page contents, in record order
 //! files    length u64, then the cell's file system as `rhizo_fs` encodes
 //!          it (tree, open descriptions and descriptors, pipes, event
@@ -39,10 +42,11 @@
 //! tree     (version 11) length u64, then the cell's place in the cell tree,
 //!          its policies, copy generation, sticky bit and wipe ranges
 //!          ([`TreeState`], laid out in `tree.rs`; version 14: the module
-//!          policy); always last
+//!          policy; version 16: the BLAKE2b-512 digest of the base module's
+//!          file, last, in a file with base page records); always last
 //! ```
 //!
-//! This code writes version 15 and reads version 14 too, through
+//! This code writes version 16 and reads version 15 too, through
 //! [`upgrade`], which also converts older versions one step at a time
 //! (design D20 of `add-cell-hierarchy`), each step giving the new fields
 //! their safest values: version 10 to 11 the safest tree section (egress
@@ -53,8 +57,16 @@
 //! the empty module policy (a version-13 tree section reads as that in
 //! version 14), version 14 to 15 no model session (a version-14 handles
 //! section ends after its messages, as a version-15 one without a
-//! session does). The kernel reads only the current and the previous
-//! version; `rhizo snapshot upgrade` converts older files.
+//! session does), version 15 to 16 no base (a version-15 file has zeros
+//! where version 16 marks base page records and a base digest). The
+//! kernel reads only the current and the previous version; `rhizo
+//! snapshot upgrade` converts older files.
+//!
+//! A delta file (version 16, design D4 of `add-cell-modules`) records the
+//! pages it shares with its base module instead of holding them: they
+//! load only against that base, named by digest ([`Base`],
+//! [`Snapshot::from_bytes_on`]), whose frames they then share; [`delta`]
+//! makes one on the host.
 //!
 //! Every value is little endian; records are sorted by address.
 //!
@@ -69,7 +81,7 @@
 //! no data. The snapshot holds a reference to each of those frames until it
 //! is dropped. Those records never leave the kernel: [`Snapshot::export`]
 //! writes the pages' contents in their place, and [`Snapshot::from_bytes`]
-//! refuses them.
+//! refuses them. Base page records become such records when they load.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -88,9 +100,11 @@ use rhizo_mm::FRAME_SIZE;
 use rhizo_mm::paging::{EntryFormat, MapError, PageFlags, PageSize, PageTable};
 use rhizo_net::Record;
 
+mod base;
 pub mod bundle;
 mod handles;
 mod tree;
+pub use base::{Base, delta};
 pub use handles::{Handle, Handles, Kind as HandleKind, Session};
 pub use tree::TreeState;
 
@@ -100,10 +114,10 @@ const MAGIC: &[u8; 8] = b"RHZSNAP1";
 /// the cell a value its source cannot have seen.
 pub const UNKNOWN_GENERATION: u64 = u64::MAX;
 /// Format version written by this code.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 /// The version before it, which the kernel also reads (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u32 = 14;
+pub const PREVIOUS: u32 = 15;
 /// The oldest version [`upgrade`] converts, one version at a time.
 pub const OLDEST: u32 = 10;
 const HEADER: usize = 24;
@@ -114,8 +128,11 @@ const THREAD: usize = THREAD_WORDS * 8;
 const RECORD: usize = 24;
 /// Bytes of a write-or-execute range: start and end.
 const RANGE: usize = 16;
-/// The first reserved byte of a record, 1 if it refers to a frame.
+/// The first reserved byte of a record, its kind: 1 if it refers to a
+/// frame, [`BASE`] for a base page record, 0 otherwise.
 const REFERS: usize = 18;
+/// The kind of a base page record (version 16).
+const BASE: u8 = 2;
 /// "No deadline" in a thread's time left.
 const NO_DEADLINE: u64 = u64::MAX;
 /// Bytes of the checksum that ends the exported form.
@@ -162,6 +179,9 @@ pub enum FormatError {
     /// x86_64, a thread pointer) outside the cell's addresses, or reserved
     /// `MXCSR` bits, any of which would fault in the kernel itself.
     BadState,
+    /// It has base page records, and no module with the base digest it
+    /// names is loaded (version 16, design D4 of `add-cell-modules`).
+    NoBase,
 }
 
 /// The plain state of a suspended cell besides its memory and threads.
@@ -236,10 +256,16 @@ impl Drop for Snapshot {
         if self.frames == 0 {
             return;
         }
+        // From the records' bytes: one refused while its base pages load
+        // may still hold base page records, which have no data.
         for i in 0..self.page_count() {
-            let page = self.page(i);
-            if let Data::Frame(phys) = page.data {
-                (self.release)(phys, page.size);
+            let r = &self.bytes[self.records + i * RECORD..][..RECORD];
+            if r[REFERS] == 1 {
+                let size = match r[16] {
+                    1 => PageSize::Large,
+                    _ => PageSize::Small,
+                };
+                (self.release)(u64_at(r, 8), size);
             }
         }
     }
@@ -581,6 +607,16 @@ impl Snapshot {
         if self.frames == 0 {
             return;
         }
+        // Every frame kept (a delta's base pages, which are public): nothing
+        // to copy.
+        let refs = (0..self.page_count()).map(|i| self.page(i).data);
+        let mut keeps = refs.filter_map(|d| match d {
+            Data::Frame(phys) => Some(phys),
+            Data::Bytes(_) => None,
+        });
+        if keeps.all(&mut *keep) {
+            return;
+        }
         let bytes = self.laid_out(mem, keep);
         let old = core::mem::replace(&mut self.bytes, bytes);
         // The tree section ends both, unchanged.
@@ -625,11 +661,26 @@ impl Snapshot {
 
     /// Validates `bytes`, the exported form of a snapshot, for `machine`:
     /// its header, then its checksum (computed by `crc`, a [`Crc32c`]), then
-    /// everything it holds.
-    pub fn from_bytes(
+    /// everything it holds. A delta file is refused (`NoBase`): it loads
+    /// only against its base ([`from_bytes_on`](Self::from_bytes_on)).
+    pub fn from_bytes(bytes: Vec<u8>, machine: Machine, crc: Crc32c) -> Result<Self, FormatError> {
+        Self::from_bytes_on(bytes, machine, crc, |_| None::<&Snapshot>, |_, _| {})
+    }
+
+    /// [`from_bytes`](Self::from_bytes) for a file that may be a delta
+    /// (version 16, design D4 of `add-cell-modules`): `base` gives the
+    /// loaded module of the base digest the file names, `None` if there
+    /// is none (refused, `NoBase`). Each base page record then refers to
+    /// the base's frame at its address, shared once more and given back
+    /// through `release` when the snapshot is dropped, or, where the base
+    /// maps that page otherwise, holds a copy of its contents. What it
+    /// restores is the full file the delta was made of.
+    pub fn from_bytes_on<B: Base>(
         mut bytes: Vec<u8>,
         machine: Machine,
         crc: Crc32c,
+        base: impl FnOnce(&[u8; 64]) -> Option<B>,
+        release: Release,
     ) -> Result<Self, FormatError> {
         if bytes.len() < HEADER + STATE + CHECKSUM {
             return Err(FormatError::Truncated);
@@ -664,7 +715,7 @@ impl Snapshot {
         let mut snapshot = Self {
             bytes,
             frames: 0,
-            release: |_, _| {},
+            release,
             records: 0,
             origin: 0,
             domain: 0,
@@ -685,6 +736,8 @@ impl Snapshot {
         }
         let mut expected_offset = 0u64;
         let mut prev_end = 0u64;
+        // The first base page record, if any.
+        let mut based = None;
         for index in 0..pages {
             let rec = records + index * RECORD;
             let b = &snapshot.bytes;
@@ -696,19 +749,31 @@ impl Snapshot {
                 1 => PageSize::Large,
                 _ => return Err(bad),
             };
+            // A base page record holds no data: offset 0.
+            let kind = b[rec + REFERS];
+            let data = match kind {
+                0 => expected_offset,
+                BASE => 0,
+                _ => return Err(bad),
+            };
             if decode_flags(flags).is_none()
-                || b[rec + 18..rec + 24] != [0; 6]
+                || b[rec + REFERS + 1..rec + RECORD] != [0; 5]
                 || !virt.is_multiple_of(size.bytes())
                 || virt < prev_end
                 || virt
                     .checked_add(size.bytes())
                     .is_none_or(|end| end > USER_END)
-                || offset != expected_offset
+                || offset != data
             {
                 return Err(bad);
             }
             prev_end = virt + size.bytes();
-            expected_offset += size.bytes();
+            match kind {
+                0 => expected_offset += size.bytes(),
+                _ => {
+                    based.get_or_insert(index);
+                }
+            }
         }
         let files_at = data_start as u64 + expected_offset;
         let len = snapshot.bytes.len() as u64;
@@ -737,6 +802,14 @@ impl Snapshot {
         }
         tree::decode(&snapshot.bytes[tree_at as usize + 8..]).ok_or(FormatError::BadTree)?;
         snapshot.tree = tree_at as usize;
+        match (tree::base(&snapshot.bytes[tree_at as usize + 8..]), based) {
+            (None, None) => {}
+            (None, Some(index)) => return Err(FormatError::BadPage { index }),
+            (Some(digest), _) => {
+                let mut base = base(&digest).ok_or(FormatError::NoBase)?;
+                snapshot.resolve(&mut base)?;
+            }
+        }
         let fs = Fs::decode(snapshot.files_bytes()).map_err(|_| FormatError::BadFiles)?;
         let records = rhizo_net::decode_records(snapshot.sockets_bytes())
             .map_err(|_| FormatError::BadSockets)?;
@@ -1351,7 +1424,7 @@ pub fn upgrade_file(bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError>
 /// needs (magic, version, checksum, the counts and lengths that place the
 /// sections); [`Snapshot::from_bytes`] checks the rest. Each step gives the
 /// fields it adds their safest values ([`from_10`], [`from_11`],
-/// [`from_12`], [`from_13`], [`from_14`]).
+/// [`from_12`], [`from_13`], [`from_14`], [`from_15`]).
 /// Deterministic: the same file always converts to the same bytes.
 pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> {
     if bytes.len() < HEADER + STATE + CHECKSUM {
@@ -1380,7 +1453,8 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
             11 => from_11(&mut bytes)?,
             12 => from_12(&bytes),
             13 => from_13(&bytes),
-            _ => from_14(&bytes),
+            14 => from_14(&bytes),
+            _ => from_15(&bytes),
         }
         version += 1;
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
@@ -1479,6 +1553,13 @@ fn from_13(_bytes: &[u8]) {}
 /// none, the safest (nothing for the host to bind).
 fn from_14(_bytes: &[u8]) {}
 
+/// Version 15 to 16 (`bytes` without their checksum): nothing to add. A
+/// version-15 file has zeros in the records' kind byte and in the byte of
+/// the tree section's fixed part where version 16 marks a base digest:
+/// it reads as a file with no base page record and no base, the safest
+/// (it needs no other module).
+fn from_15(_bytes: &[u8]) {}
+
 /// A function computing the CRC-32C of exported snapshots: [`crc32c`], or
 /// one with the same results that uses the CPU's CRC instructions, which
 /// the kernel passes in (change `fast-mem-primitives`).
@@ -1533,6 +1614,8 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod accel_tests;
+#[cfg(test)]
+mod base_tests;
 #[cfg(test)]
 mod handle_tests;
 #[cfg(test)]

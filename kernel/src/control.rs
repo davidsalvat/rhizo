@@ -795,9 +795,12 @@ impl Server {
         placement: Placement,
         bind: Vec<(Vec<u8>, u32)>,
     ) -> Outcome {
-        let mut snapshot =
-            Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crate::arch::mem::crc32c)
-                .map_err(|e| (Error::BadSnapshot, describe(e)))?;
+        // A delta file loads against its base module (design D4 of
+        // `add-cell-modules`).
+        let mut snapshot = self
+            .host
+            .read_snapshot(bytes)
+            .map_err(|e| (Error::BadSnapshot, describe(e)))?;
         // It gets no more than a cell the host starts (design D4); asking
         // for more is audited (design D18 of `add-cell-hierarchy`).
         let asked = snapshot.state().quota;
@@ -1334,6 +1337,10 @@ fn describe(e: FormatError) -> String {
         FormatError::Checksum => {
             String::from("checksum mismatch: the file is damaged or truncated")
         }
+        FormatError::NoBase => String::from(
+            "a delta file whose base module is not loaded: load the module its base digest names \
+             first",
+        ),
         other => format!("invalid snapshot: {other:?}"),
     }
 }
