@@ -102,7 +102,8 @@ impl From<u16> for Refused {
 impl Host {
     /// Registers template `template` in the module table as module `name`
     /// at `version` (design D4: the host verified its signature, or loads
-    /// it `unsigned`), asking for `egress` and running in at least `min`.
+    /// it `unsigned`), asking for `egress` and running in at least `min`,
+    /// and publishes it.
     /// Refused: `NotFound` if `template` is no template, `Invalid` for a
     /// name or version that is no label, `Exists` if the table holds that
     /// name at that version.
@@ -130,6 +131,13 @@ impl Host {
         {
             return Err(CapError::Exists);
         }
+        // A loaded module is published (design D1, D21 of
+        // `add-cell-hierarchy`): copies in every domain share its frames,
+        // and its files' pages are loaded now, not at a copy's faults. The
+        // host attests it holds no secret: it verified who approved it, or
+        // loads it unsigned on purpose (design D4 and D5).
+        self.publish(template, true)
+            .map_err(|_| CapError::NotFound)?;
         self.modules.push(Module {
             name,
             version,
