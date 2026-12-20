@@ -246,7 +246,9 @@ the one before).
   whether the add was then made), `approval-refused` (denied, past its
   deadline, or cancelled), each naming the approver (the operator or
   its parent), for adds the parent answers too.
-- Version 5's `reparent` carries a CPU set (0 in this step).
+- Version 5 also gives `reparent` to a root the exclusive CPU set of
+  design D17 of `add-cell-hierarchy` (`rhizo reparent N --to root --cpus
+  2-3`), which waited for a protocol version with the field.
 - The cell protocol's frames carry the same version byte.
 
 The agent's own requests go to the kernel, not to its parent, so the

@@ -307,14 +307,14 @@ impl Server {
         Ok(Body::Cells(suspended))
     }
 
-    pub(super) fn reparent(&mut self, target: u32, to: u32) -> Outcome {
+    pub(super) fn reparent(&mut self, target: u32, to: u32, cpus: u64) -> Outcome {
         let cell = self.node_of(target)?;
         let to = match to {
             0 => HOST,
             id => self.node_of(id)?,
         };
         self.host
-            .reparent(cell, to, Actor::Host)
+            .reparent_on(cell, to, cpus, Actor::Host)
             .map_err(tree_error)?;
         Ok(Body::None)
     }

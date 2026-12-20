@@ -105,8 +105,9 @@ Commands:
   attach <id>                Show a cell's output until it ends
   kill <id> [--tree]         End a cell, or forget one that ended (--tree:
                              its whole subtree)
-  reparent <id> --to <id|root>
+  reparent <id> --to <id|root> [--cpus <set>]
                              Move a cell under another, or make it a root
+                             (--cpus: with an exclusive CPU set, protocol 5)
   approvals                  List the adds of modules waiting for the
                              operator (protocol 5)
   approve <n>                Approve waiting add <n>
@@ -256,10 +257,12 @@ pub enum Command {
     Attach(u32),
     Kill(u32),
     KillTree(u32),
-    /// Moves a cell under `to` (0: makes it a root).
+    /// Moves a cell under `to` (0: makes it a root, with the exclusive
+    /// CPU set `cpus`, 0 for none).
     Reparent {
         id: u32,
         to: u32,
+        cpus: u64,
     },
     /// The adds waiting for the operator.
     Approvals,
@@ -510,16 +513,28 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             (id, false) => Command::Kill(id),
             (id, true) => Command::KillTree(id),
         },
-        "reparent" => match args {
-            [id, flag, to] if flag == "--to" => Command::Reparent {
+        "reparent" => {
+            let usage = "usage: rhizo reparent <id> --to <id|root> [--cpus <set>]";
+            let (id, to, cpus) = match args {
+                [id, flag, to] if flag == "--to" => (id, to, 0),
+                [id, flag, to, c, set] if flag == "--to" && c == "--cpus" => {
+                    (id, to, crate::tree::cpu_set(set)?)
+                }
+                _ => return Err(usage.into()),
+            };
+            let to = match to.as_str() {
+                "root" => 0,
+                to => number("cell", to)?,
+            };
+            if cpus != 0 && to != 0 {
+                return Err("--cpus: an exclusive CPU set goes to a root (--to root)".into());
+            }
+            Command::Reparent {
                 id: number("cell", id)?,
-                to: match to.as_str() {
-                    "root" => 0,
-                    to => number("cell", to)?,
-                },
-            },
-            _ => return Err("usage: rhizo reparent <id> --to <id|root>".into()),
-        },
+                to,
+                cpus,
+            }
+        }
         "approvals" => match args {
             [] => Command::Approvals,
             _ => return Err("usage: rhizo approvals".into()),
@@ -1230,13 +1245,32 @@ mod tests {
         assert!(parse_words("kill 3 --all").is_err());
         assert_eq!(
             command("reparent 7 --to 3"),
-            Command::Reparent { id: 7, to: 3 }
+            Command::Reparent {
+                id: 7,
+                to: 3,
+                cpus: 0
+            }
         );
         assert_eq!(
             command("reparent 7 --to root"),
-            Command::Reparent { id: 7, to: 0 }
+            Command::Reparent {
+                id: 7,
+                to: 0,
+                cpus: 0
+            }
         );
         assert!(parse_words("reparent 7 3").is_err());
+        assert_eq!(
+            command("reparent 7 --to root --cpus 2-3"),
+            Command::Reparent {
+                id: 7,
+                to: 0,
+                cpus: 0b1100
+            }
+        );
+        assert!(parse_words("reparent 7 --to 3 --cpus 2-3").is_err());
+        assert!(parse_words("reparent 7 --to root --cpus 64").is_err());
+        assert!(parse_words("reparent 7 --to root --cpus").is_err());
         assert_eq!(command("approvals"), Command::Approvals);
         assert_eq!(
             command("approve 4"),

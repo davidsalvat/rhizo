@@ -463,8 +463,7 @@ impl Server {
             Request::KillTree(target) => self.kill_tree(target),
             Request::SuspendTree(target) => self.suspend_tree(target),
             Request::ResumeTree(target) => self.resume_tree(target),
-            Request::Reparent { cell, to, cpus: 0 } => self.reparent(cell, to),
-            Request::Reparent { .. } => Err((Error::Invalid, String::from("no CPU set on a move"))),
+            Request::Reparent { cell, to, cpus } => self.reparent(cell, to, cpus),
             Request::Approvals => {
                 let waiting = self.host.host_approvals().into_iter();
                 let rows = waiting.map(|(n, a)| {
@@ -1204,7 +1203,12 @@ fn administered(request: &Request) -> Option<(Kind, String)> {
             }),
             placement,
         ),
-        Request::Reparent { to: 0, .. } => Some((Kind::Moved, String::from("made a root"))),
+        Request::Reparent { to: 0, cpus: 0, .. } => {
+            Some((Kind::Moved, String::from("made a root")))
+        }
+        Request::Reparent { to: 0, cpus, .. } => {
+            Some((Kind::Moved, format!("made a root, CPUs {cpus:#x}")))
+        }
         Request::Reparent { to, .. } => Some((Kind::Moved, format!("moved under cell {to}"))),
         Request::Policy {
             egress, ceiling, ..

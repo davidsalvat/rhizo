@@ -1765,8 +1765,14 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "its row not indented",
         )?;
         ok(&["reparent", &search, "--to", &agent])?;
-        // Protocol 5: the adds waiting for the operator (none yet: modules
-        // load through the host from task 2.2 of `add-cell-modules` on).
+        // Protocol 5: a CPU set on `reparent` to a root (this VM's one CPU
+        // has none to give), and the adds waiting for the operator (none
+        // yet: modules load through the host from task 2.2 of
+        // `add-cell-modules` on).
+        refused_with(
+            &["reparent", &search, "--to", "root", "--cpus", "1"],
+            "an exclusive CPU set for a root",
+        )?;
         let out = ok(&["approvals"])?;
         must(
             out.contains("0 waiting"),

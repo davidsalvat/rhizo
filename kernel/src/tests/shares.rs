@@ -14,6 +14,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(root_weights_share_a_cpu, 25),
     ktest_case!(cpu_cap_holds, 25),
     ktest_case!(exclusive_sets_hold, 25),
+    ktest_case!(reparented_root_takes_its_set, 25),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -271,5 +272,60 @@ fn exclusive_sets_hold() {
     let used = |r: &[u64]| r.iter().fold(0, |m, on| m | on);
     assert_eq!(used(&mine), set, "the domain ran on each of its CPUs");
     assert_eq!(used(&theirs), shared, "the shared CPUs served the others");
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `isolation`, "Exclusive CPU sets per domain" (design D17), through
+/// `reparent` to root with a CPU set (control protocol version 5, `rhizo
+/// reparent --cpus`): a spinning cell under a parent, with a spinning
+/// child of its own, made a root with the upper half of the CPUs, runs
+/// only there from then on, and so does its child. A set with a move
+/// under a cell, a set from a cell and a set holding the boot CPU are
+/// refused, the cell staying where it was (on fewer than three CPUs,
+/// every set).
+fn reparented_root_takes_its_set() {
+    let cpus = crate::smp::count();
+    let all = (1u64 << cpus) - 1;
+    let mut host = Host::new();
+    let root = spawn(&mut host, "idle", &[]);
+    parent(&mut host, root, 2);
+    let moved = spinner_under(&mut host, root, child(8, 1 << 56, 1, u32::MAX));
+    let below = spinner_under(&mut host, moved, child(1, 1 << 55, 0, u32::MAX));
+    let set = match cpus {
+        0..3 => 0b10,
+        _ => all & !(all >> (cpus / 2)), // CPUs 2 and 3 of 4
+    };
+    let refused = [
+        host.reparent_on(moved, root, set, Actor::Host),
+        host.reparent_on(moved, HOST, set, Actor::Cell(root)),
+        host.reparent_on(moved, HOST, set | 1, Actor::Host),
+    ];
+    assert_eq!(refused, [Err(TreeError::Invalid); 3]);
+    let parent_of = |h: &Host, id: u32| h.tree().get(id).map(|n| n.parent());
+    assert_eq!(parent_of(&host, moved), Some(root), "it stayed");
+    if cpus < 3 {
+        let alone = host.reparent_on(moved, HOST, set, Actor::Host);
+        assert_eq!(alone, Err(TreeError::Invalid), "no CPU left shared");
+        for id in [below, moved, root] {
+            assert!(host.kill(id));
+        }
+        assert!(host.tree().is_empty());
+        return;
+    }
+    host.reparent_on(moved, HOST, set, Actor::Host)
+        .expect("a root with its set");
+    assert_eq!(parent_of(&host, moved), Some(HOST));
+    assert_eq!(host.tree().get(moved).map(|n| n.cpus()), Some(set));
+    host.run_until(now_ns() + 500_000_000, |_| false);
+    for id in [below, moved, root] {
+        assert!(host.kill(id), "cell {id} still ran");
+    }
+    for id in [moved, below] {
+        let on = u64::from(host.finished(id).expect("ended").cpus);
+        assert!(
+            on != 0 && on & !set == 0,
+            "cell {id}, made a root with CPUs {set:#b}, ran on {on:#b}"
+        );
+    }
     assert!(host.tree().is_empty());
 }

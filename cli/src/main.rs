@@ -117,16 +117,15 @@ fn main() -> ExitCode {
                 println!("killed {id} and its subtree in {}", reply.timing());
                 Ok(())
             }
-            Command::Reparent { id, to } => {
-                let request = Request::Reparent {
-                    cell: id,
-                    to,
-                    cpus: 0,
-                };
+            Command::Reparent { id, to, cpus } => {
+                let request = Request::Reparent { cell: id, to, cpus };
                 let reply = Client::connect(&dir)?.call(&request)?;
-                match to {
-                    0 => println!("made {id} a root in {}", reply.timing()),
-                    to => println!("moved {id} under {to} in {}", reply.timing()),
+                match (to, cpus) {
+                    (0, 0) => println!("made {id} a root in {}", reply.timing()),
+                    (0, cpus) => {
+                        println!("made {id} a root on CPUs {cpus:#x} in {}", reply.timing())
+                    }
+                    (to, _) => println!("moved {id} under {to} in {}", reply.timing()),
                 }
                 Ok(())
             }

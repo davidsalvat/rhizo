@@ -778,7 +778,21 @@ impl Host {
     /// `rhizo_cap::Tree::reparent`. The cells whose budget, policy, domain
     /// or number changed get them.
     pub fn reparent(&mut self, id: u32, to: u32, by: Actor) -> Result<(), TreeError> {
+        self.reparent_on(id, to, 0, by)
+    }
+
+    /// [`reparent`](Self::reparent), and made a root, the cell gets the
+    /// exclusive CPU set `cpus` (design D17; 0: none), which only the host
+    /// gives (control protocol version 5).
+    pub fn reparent_on(&mut self, id: u32, to: u32, cpus: u64, by: Actor) -> Result<(), TreeError> {
         let n = self.tree.get().get(id).ok_or(TreeError::NotFound)?;
+        if cpus != 0
+            && (to != HOST
+                || by != Actor::Host
+                || !super::shares::set_fits(self.tree.get(), id, cpus))
+        {
+            return Err(TreeError::Invalid);
+        }
         let (old, limits) = (n.parent(), n.limits());
         // The holder of a control handle moves the cell as its parent
         // would, and only under a parent it controls too (design D2).
@@ -795,6 +809,9 @@ impl Host {
         let used = self.usage(to);
         let mut moved = self.tree.get().clone();
         moved.reparent(id, to, by, &|_| used, &mut fresh_domain)?;
+        if cpus != 0 {
+            moved.set_cpus(id, cpus)?;
+        }
         if !self.handles_admit(&moved, &moved.subtree(id)?) {
             return Err(TreeError::Denied);
         }

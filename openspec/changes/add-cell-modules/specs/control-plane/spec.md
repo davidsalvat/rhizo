@@ -38,3 +38,19 @@ catalogue modules that are revoked or about to expire), `module unload
 - **WHEN** the operator revokes the digest of a module loaded in a running VM and runs `rhizo module check`, then `rhizo module unload --kill`
 - **THEN** the check names the module, no new add of it succeeds, and its running copies end
 
+## MODIFIED Requirements
+
+### Requirement: Tree operations from the host
+The host SHALL be able to re-parent a cell or make it a root, a root with
+an exclusive CPU set (`--cpus`, protocol 5), narrow or set its egress and
+limits, kill, suspend or resume a whole subtree, and grant, list and
+revoke handles (`rhizo reparent`, `policy`, `grant`, `grants`, `revoke`,
+and `--tree` on `kill`, `suspend` and `resume`).
+
+#### Scenario: Grant and revoke from the host
+- **WHEN** the host grants a channel between two cells, they exchange a message, and the host revokes it
+- **THEN** the message arrives, and after the revocation both ends read end of file
+
+#### Scenario: A child made a root with CPUs of its own
+- **WHEN** `rhizo reparent N --to root --cpus 2-3` makes a cell with a child of its own a root on a VM with 4 CPUs
+- **THEN** both run only on CPUs 2 and 3 from then on, and a set for a move under a cell, or one holding CPU 0, is refused with the cell left where it was
