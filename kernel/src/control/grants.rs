@@ -1,6 +1,7 @@
 //! The host's grants (protocol version 4, design D9 and D14 of
 //! `add-cell-hierarchy`, task 2.7): granting a running cell a handle on a
-//! cell or one end of a new channel, revoking a grant, listing the table,
+//! cell, one end of a new channel or (version 6, `rhizo grant accel`) an
+//! accelerator, revoking a grant, listing the table,
 //! and binding the labels of a loaded snapshot's cell handles to cells of
 //! this kernel (`load --bind`). The host names cells by its own
 //! identifiers; the grant table knows the kernel's.
@@ -98,13 +99,25 @@ impl Server {
                         .map_err(grant_error)?,
                 )
             }
+            Grantable::Accel { accel, budget } => {
+                let Some(i) = self.accels.iter().position(|d| d.id == accel) else {
+                    return Err((Error::Invalid, format!("no accelerator {accel}")));
+                };
+                Vec::from([self.give_accel(holder, i, rights, &budget, label)?])
+            }
         };
         let rows = self.rows(|g, _| made.contains(&g));
         for row in &rows {
             let what = match row.object {
                 Held::Cell(c) => format!("a handle on cell {c}"),
                 Held::Endpoint(e) => format!("end {} of channel {}", e & 1, e >> 1),
-                Held::Accel(a) => format!("accelerator {a}"),
+                Held::Accel(a) => match object {
+                    Grantable::Accel { budget: b, .. } => format!(
+                        "accelerator {a}, mem {}, kv_host {}, time {} ms/s, sessions {}",
+                        b.mem, b.kv_host, b.time, b.sessions
+                    ),
+                    _ => format!("accelerator {a}"),
+                },
             };
             let detail = format!(
                 "grant {}: {what}, rights {:#x}, label `{}`",
