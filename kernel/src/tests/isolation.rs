@@ -49,17 +49,24 @@ fn syscall_fuzzer_cannot_hurt_the_kernel() {
 }
 
 /// A cell that never stops making the calls that once took the kernel a
-/// step per page of their range: the others still get the CPU.
+/// step per page of their range: the others still get the CPU. Both share
+/// the boot CPU (the host steps), and `hello` starts only once `storm` has
+/// printed, so it runs while the storm does.
 fn syscall_storm_does_not_starve_others() {
     let mut host = Host::new();
     let storm = spawn(&mut host, "storm", &[]);
+    while host.output(storm) != Some(&b"storm\n"[..]) {
+        host.step();
+    }
     let hello = spawn(&mut host, "hello", &[]);
-    host.run(|h| h.finished(hello).is_some());
+    while host.finished(hello).is_none() {
+        host.step();
+    }
     assert_eq!(
         ended(&host, hello),
         (Ending::Exit(0), "hello from a cell\n".into())
     );
-    assert_eq!(host.output(storm), Some(&b"storm\n"[..]));
+    assert!(host.finished(storm).is_none(), "the storm still runs");
     assert!(host.kill(storm));
 }
 
