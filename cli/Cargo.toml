@@ -32,6 +32,14 @@ libc = "0.2"
 # The audit log's JSON lines (design D18 of `add-cell-hierarchy`): already
 # in the workspace through xtask (MIT OR Apache-2.0).
 serde_json = "1"
+# Module signatures (design D4 and D4a of `add-cell-modules`): minisign's
+# Ed25519 over the BLAKE2b-512 of a module file, verified on the host only,
+# never in the kernel. `ed25519-dalek` is BSD-3-Clause (with
+# `curve25519-dalek` and `subtle`), `blake2` MIT OR Apache-2.0; both are
+# RustCrypto and dalek's reference implementations, small and without
+# unsafe code of their own in the verification path.
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
+blake2 = "0.10"
 
 [dev-dependencies]
 proptest = "1"

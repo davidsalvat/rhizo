@@ -14,6 +14,9 @@ allow = [
     "Apache-2.0",
     # smoltcp and managed (TCP/IP on the network card, design D2 of add-virtio-net).
     "0BSD",
+    # ed25519-dalek, curve25519-dalek and subtle: module signatures, host
+    # tool only (design D4 of add-cell-modules).
+    "BSD-3-Clause",
 ]
 confidence-threshold = 0.9
 

@@ -13,6 +13,7 @@ mod audit;
 mod chat;
 mod client;
 mod floor;
+mod module;
 mod pin;
 mod scope;
 mod serve;

@@ -1,0 +1,753 @@
+//! Module files and their signatures (design D4 of `add-cell-modules`,
+//! task 2.1): what `rhizo module load` checks before it sends a module to
+//! the kernel. The kernel trusts this verification and never sees a key.
+//!
+//! A module file is a snapshot file (`snapshots-on-disk`) followed by its
+//! manifest and the manifest's length:
+//!
+//! ```text
+//! snapshot bytes || manifest (canonical TOML) || manifest length u32 LE
+//! ```
+//!
+//! The manifest is TOML in one canonical form, so that the same manifest
+//! always has the same bytes and digest: top-level keys, then tables, each
+//! sorted by name, every value a string or an unsigned integer, no
+//! comment, one blank line before each table. Anything else is refused.
+//!
+//! The signature, `FILE.minisig`, is minisign's: Ed25519 over the
+//! BLAKE2b-512 of the whole file (algorithm `ED`), its trusted comment
+//! starting with the module's `name@version`, then `base:<digest>` when the
+//! manifest names a base. Operators can sign and check modules with the
+//! `minisign` tool itself.
+//!
+//! The trust directory (`$RHIZO_TRUST`, else `~/.rhizo/trust`) holds the
+//! trusted public keys, `keys/<key-id>.pub` in minisign's format, and the
+//! revocation list, `revoked.toml`: a table `[key.<key-id>]` for each
+//! revoked key and `[digest.<digest>]` for each revoked file. Key
+//! identifiers are minisign's key numbers as 16 hexadecimal digits,
+//! digests the BLAKE2b-512 of a file as 128.
+
+#![allow(dead_code, reason = "used by `rhizo module load` (task 2.2)")]
+
+use blake2::{Blake2b512, Digest};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// A manifest value: a string or an unsigned integer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    Str(String),
+    Int(u64),
+}
+
+/// Keys and their values, in name order.
+pub type Table = BTreeMap<String, Value>;
+
+/// A TOML document of the canonical form: top-level keys and tables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Toml {
+    pub top: Table,
+    pub tables: BTreeMap<String, Table>,
+}
+
+/// Whether `name` is a key: `[a-z0-9_]`, not empty.
+fn is_key(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Whether `name` is a table name: keys joined by dots.
+fn is_table(name: &str) -> bool {
+    name.split('.').all(is_key)
+}
+
+fn encode_table(out: &mut String, t: &Table) {
+    for (k, v) in t {
+        out.push_str(k);
+        out.push_str(" = ");
+        match v {
+            Value::Int(n) => out.push_str(&n.to_string()),
+            Value::Str(s) => {
+                out.push('"');
+                for c in s.chars() {
+                    match c {
+                        '"' => out.push_str("\\\""),
+                        '\\' => out.push_str("\\\\"),
+                        '\n' => out.push_str("\\n"),
+                        '\t' => out.push_str("\\t"),
+                        c => out.push(c),
+                    }
+                }
+                out.push('"');
+            }
+        }
+        out.push('\n');
+    }
+}
+
+/// One value as the canonical form writes it.
+fn decode_value(text: &str) -> Option<Value> {
+    let Some(inner) = text.strip_prefix('"') else {
+        let n: u64 = text.parse().ok()?;
+        return (n.to_string() == text).then_some(Value::Int(n));
+    };
+    let inner = inner.strip_suffix('"')?;
+    let mut s = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => s.push(match chars.next()? {
+                '"' => '"',
+                '\\' => '\\',
+                'n' => '\n',
+                't' => '\t',
+                _ => return None,
+            }),
+            '"' => return None,
+            c if c.is_control() => return None,
+            c => s.push(c),
+        }
+    }
+    Some(Value::Str(s))
+}
+
+impl Toml {
+    /// The canonical text.
+    pub fn encode(&self) -> String {
+        let mut out = String::new();
+        encode_table(&mut out, &self.top);
+        for (name, t) in &self.tables {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push('[');
+            out.push_str(name);
+            out.push_str("]\n");
+            encode_table(&mut out, t);
+        }
+        out
+    }
+
+    /// The document `text` holds, which must be in the canonical form.
+    pub fn decode(text: &str) -> Result<Toml, String> {
+        let mut doc = Toml::default();
+        let mut table: Option<String> = None;
+        for line in text.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                if !is_table(name) || doc.tables.contains_key(name) {
+                    return Err(format!("bad table `{name}`"));
+                }
+                doc.tables.insert(name.to_string(), Table::new());
+                table = Some(name.to_string());
+                continue;
+            }
+            let (k, v) = line
+                .split_once(" = ")
+                .ok_or_else(|| format!("not a key and value: `{line}`"))?;
+            let v = decode_value(v).ok_or_else(|| format!("bad value in `{line}`"))?;
+            let t = match &table {
+                Some(name) => doc.tables.get_mut(name).expect("inserted"),
+                None => &mut doc.top,
+            };
+            if !is_key(k) || t.insert(k.to_string(), v).is_some() {
+                return Err(format!("bad key `{k}`"));
+            }
+        }
+        if doc.encode() != text {
+            return Err("not in the canonical form (keys sorted, no comment)".into());
+        }
+        Ok(doc)
+    }
+
+    /// The string at `key` of the top level.
+    pub fn str(&self, key: &str) -> Option<&str> {
+        match self.top.get(key) {
+            Some(Value::Str(s)) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+/// A module's manifest (design D4): `name`, `version` and `arch`, the
+/// `base` table (`name`, `version`, `digest`) of a module built on
+/// another, and the rest (`interface`, `entry`, `egress_request`,
+/// `min_limits`, `files_for`, `lockfile_digest`, `tree_digest`,
+/// `builder`), kept as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Manifest {
+    pub doc: Toml,
+}
+
+impl Manifest {
+    /// The manifest of `doc`, refused without a `name`, `version` or
+    /// `arch`, or with a `base` table lacking its `digest`.
+    pub fn new(doc: Toml) -> Result<Manifest, String> {
+        for key in ["name", "version", "arch"] {
+            if doc.str(key).is_none_or(str::is_empty) {
+                return Err(format!("the manifest has no `{key}`"));
+            }
+        }
+        if let Some(base) = doc.tables.get("base")
+            && !matches!(base.get("digest"), Some(Value::Str(d)) if is_digest(d))
+        {
+            return Err("the manifest's `base` has no digest".into());
+        }
+        Ok(Manifest { doc })
+    }
+
+    pub fn name(&self) -> &str {
+        self.doc.str("name").unwrap_or_default()
+    }
+
+    pub fn version(&self) -> &str {
+        self.doc.str("version").unwrap_or_default()
+    }
+
+    /// The digest of the base module's file, if it has one.
+    pub fn base_digest(&self) -> Option<&str> {
+        match self.doc.tables.get("base")?.get("digest")? {
+            Value::Str(d) => Some(d),
+            Value::Int(_) => None,
+        }
+    }
+}
+
+/// Whether `d` is a BLAKE2b-512 digest as written: 128 lowercase
+/// hexadecimal digits.
+fn is_digest(d: &str) -> bool {
+    d.len() == 128
+        && d.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The BLAKE2b-512 of `bytes`, as written.
+pub fn digest(bytes: &[u8]) -> String {
+    hex(&Blake2b512::digest(bytes))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A module file split: its snapshot's bytes and its manifest.
+#[derive(Debug)]
+pub struct ModuleFile<'a> {
+    pub snapshot: &'a [u8],
+    pub manifest: Manifest,
+}
+
+impl<'a> ModuleFile<'a> {
+    /// Splits `bytes`. Only the manifest is read here; the kernel checks
+    /// the snapshot as untrusted bytes.
+    pub fn parse(bytes: &'a [u8]) -> Result<ModuleFile<'a>, String> {
+        let short = || "too short for a module file".to_string();
+        let at = bytes.len().checked_sub(4).ok_or_else(short)?;
+        let len = u32::from_le_bytes(bytes[at..].try_into().expect("four bytes")) as usize;
+        let start = at.checked_sub(len).ok_or_else(short)?;
+        let text = std::str::from_utf8(&bytes[start..at])
+            .map_err(|_| "the manifest is not UTF-8".to_string())?;
+        let manifest = Manifest::new(Toml::decode(text).map_err(|e| format!("manifest: {e}"))?)?;
+        Ok(ModuleFile {
+            snapshot: &bytes[..start],
+            manifest,
+        })
+    }
+
+    /// The file of `snapshot` with `manifest`.
+    pub fn build(snapshot: &[u8], manifest: &Manifest) -> Vec<u8> {
+        let text = manifest.doc.encode();
+        let mut out = Vec::with_capacity(snapshot.len() + text.len() + 4);
+        out.extend_from_slice(snapshot);
+        out.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        out
+    }
+}
+
+/// Standard base64 with padding, as minisign writes it: the bytes, or
+/// `None` for anything else.
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let value = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let b = text.as_bytes();
+    if b.is_empty() || !b.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(b.len() / 4 * 3);
+    for (i, quad) in b.chunks(4).enumerate() {
+        let last = i == b.len() / 4 - 1;
+        let pad = quad.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && !last) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &quad[..4 - pad] {
+            n = (n << 6) | value(c)?;
+        }
+        n <<= 6 * pad as u32;
+        let bytes = n.to_be_bytes();
+        out.extend_from_slice(&bytes[1..4 - pad]);
+    }
+    Some(out)
+}
+
+/// A minisign key number as written: 16 hexadecimal digits of the
+/// little-endian number, as minisign prints it.
+fn key_id(keynum: &[u8]) -> String {
+    format!(
+        "{:016x}",
+        u64::from_le_bytes(keynum.try_into().expect("eight bytes"))
+    )
+}
+
+/// The base64 line after the comment line of minisign `text`, and the
+/// lines after it.
+fn after_comment<'t>(text: &'t str, what: &str) -> Result<std::str::Lines<'t>, String> {
+    let mut lines = text.lines();
+    match lines.next() {
+        Some(l) if l.starts_with("untrusted comment: ") => Ok(lines),
+        _ => Err(format!("not a minisign {what}")),
+    }
+}
+
+/// A trusted public key: its identifier and Ed25519 key.
+#[derive(Debug, Clone)]
+pub struct PublicKey {
+    pub id: String,
+    key: ed25519_dalek::VerifyingKey,
+}
+
+impl PublicKey {
+    /// The key of a minisign public key file's `text`.
+    pub fn parse(text: &str) -> Result<PublicKey, String> {
+        let bad = || "not a minisign public key".to_string();
+        let mut lines = after_comment(text, "public key")?;
+        let raw = lines.next().and_then(base64).ok_or_else(bad)?;
+        if raw.len() != 42 || &raw[..2] != b"Ed" {
+            return Err(bad());
+        }
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&raw[10..].try_into().expect("32"))
+            .map_err(|_| bad())?;
+        Ok(PublicKey {
+            id: key_id(&raw[2..10]),
+            key,
+        })
+    }
+}
+
+/// A minisign signature: its key's identifier, the signature of the
+/// file's BLAKE2b-512, the trusted comment and the signature over both.
+#[derive(Debug)]
+pub struct Signature {
+    pub key: String,
+    sig: [u8; 64],
+    pub trusted: String,
+    global: [u8; 64],
+}
+
+impl Signature {
+    /// The signature of a `.minisig` file's `text`: only the prehashed
+    /// algorithm (`ED`), which signs the BLAKE2b-512 of the file.
+    pub fn parse(text: &str) -> Result<Signature, String> {
+        let bad = || "not a minisign signature".to_string();
+        let mut lines = after_comment(text, "signature")?;
+        let raw = lines.next().and_then(base64).ok_or_else(bad)?;
+        if raw.len() != 74 {
+            return Err(bad());
+        }
+        if &raw[..2] != b"ED" {
+            return Err(
+                "a signature of the whole file, not of its BLAKE2b-512 (minisign -H)".into(),
+            );
+        }
+        let trusted = lines
+            .next()
+            .and_then(|l| l.strip_prefix("trusted comment: "))
+            .ok_or_else(bad)?;
+        let global = lines.next().and_then(base64).ok_or_else(bad)?;
+        Ok(Signature {
+            key: key_id(&raw[2..10]),
+            sig: raw[10..].try_into().expect("64"),
+            trusted: trusted.to_string(),
+            global: global.try_into().map_err(|_| bad())?,
+        })
+    }
+
+    /// Whether `key` signed `file` and this trusted comment.
+    fn verify(&self, key: &PublicKey, file: &[u8]) -> bool {
+        use ed25519_dalek::Signature as Sig;
+        let prehash = Blake2b512::digest(file);
+        let mut signed = self.sig.to_vec();
+        signed.extend_from_slice(self.trusted.as_bytes());
+        key.key
+            .verify_strict(&prehash, &Sig::from_bytes(&self.sig))
+            .is_ok()
+            && key
+                .key
+                .verify_strict(&signed, &Sig::from_bytes(&self.global))
+                .is_ok()
+    }
+}
+
+/// What `rhizo` trusts: public keys by identifier, and the revoked key
+/// identifiers and file digests.
+#[derive(Debug, Default)]
+pub struct Trust {
+    pub keys: BTreeMap<String, PublicKey>,
+    revoked: Toml,
+}
+
+/// The trust directory: `$RHIZO_TRUST`, else `~/.rhizo/trust`.
+pub fn trust_dir() -> PathBuf {
+    match std::env::var_os("RHIZO_TRUST") {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".rhizo/trust"),
+    }
+}
+
+impl Trust {
+    /// The keys and revocation list of trust directory `dir` (no list:
+    /// nothing revoked). A key file whose name is not its key's
+    /// identifier is refused.
+    pub fn load(dir: &Path) -> Result<Trust, String> {
+        let mut trust = Trust::default();
+        let keys = dir.join("keys");
+        let entries = std::fs::read_dir(&keys).map_err(|e| format!("{}: {e}", keys.display()))?;
+        for entry in entries {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().is_none_or(|e| e != "pub") {
+                continue;
+            }
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let key = PublicKey::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            if path.file_stem().is_none_or(|s| *s != *key.id) {
+                return Err(format!("{}: holds key {}", path.display(), key.id));
+            }
+            trust.keys.insert(key.id.clone(), key);
+        }
+        let list = dir.join("revoked.toml");
+        match std::fs::read_to_string(&list) {
+            Ok(text) => {
+                trust.revoked =
+                    Toml::decode(&text).map_err(|e| format!("{}: {e}", list.display()))?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", list.display())),
+        }
+        Ok(trust)
+    }
+
+    fn revoked(&self, kind: &str, what: &str) -> bool {
+        self.revoked.tables.contains_key(&format!("{kind}.{what}"))
+    }
+
+    /// Checks module file `file` against signature `sig` (a `.minisig`
+    /// file's text): its manifest and digest, or why it is refused. A
+    /// file is refused if it does not parse, if its signature's key is
+    /// not trusted or is revoked, if the signature does not verify, if
+    /// the trusted comment names another module or base, or if its
+    /// digest is revoked.
+    pub fn verify(&self, file: &[u8], sig: &str) -> Result<(Manifest, String), String> {
+        let module = ModuleFile::parse(file)?;
+        let sig = Signature::parse(sig)?;
+        let key = self
+            .keys
+            .get(&sig.key)
+            .ok_or_else(|| format!("signed by key {}, which is not trusted", sig.key))?;
+        if self.revoked("key", &key.id) {
+            return Err(format!("signed by key {}, which is revoked", key.id));
+        }
+        if !sig.verify(key, file) {
+            return Err(format!("the signature by key {} does not verify", key.id));
+        }
+        let m = &module.manifest;
+        let mut words = sig.trusted.split(' ');
+        if words.next() != Some(&format!("{}@{}", m.name(), m.version())) {
+            return Err(format!(
+                "the signature is for `{}`, not {}@{}",
+                sig.trusted,
+                m.name(),
+                m.version()
+            ));
+        }
+        let base = words.find_map(|w| w.strip_prefix("base:"));
+        if base != m.base_digest() {
+            return Err("the signature names another base".into());
+        }
+        let digest = digest(file);
+        if self.revoked("digest", &digest) {
+            return Err(format!("file {digest} is revoked"));
+        }
+        Ok((module.manifest, digest))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use proptest::prelude::*;
+
+    fn encode64(bytes: &[u8]) -> String {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let mut n = [0u8; 3];
+            n[..chunk.len()].copy_from_slice(chunk);
+            let v = u32::from_be_bytes([0, n[0], n[1], n[2]]);
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(A[(v >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    /// A key pair of minisign key number `keynum`: the signing key and the
+    /// public key file's text.
+    fn pair(seed: u8, keynum: u64) -> (SigningKey, String, [u8; 8]) {
+        let sk = SigningKey::from_bytes(&[seed; 32]);
+        let mut raw = b"Ed".to_vec();
+        raw.extend_from_slice(&keynum.to_le_bytes());
+        raw.extend_from_slice(sk.verifying_key().as_bytes());
+        let text = format!(
+            "untrusted comment: minisign public key\n{}\n",
+            encode64(&raw)
+        );
+        (sk, text, keynum.to_le_bytes())
+    }
+
+    /// `file` signed by `sk` (key number `keynum`) with `trusted`, as
+    /// `minisign -S -H` writes it.
+    fn sign(sk: &SigningKey, keynum: [u8; 8], file: &[u8], trusted: &str) -> String {
+        let sig = sk.sign(&Blake2b512::digest(file)).to_bytes();
+        let mut raw = b"ED".to_vec();
+        raw.extend_from_slice(&keynum);
+        raw.extend_from_slice(&sig);
+        let mut signed = sig.to_vec();
+        signed.extend_from_slice(trusted.as_bytes());
+        let global = sk.sign(&signed).to_bytes();
+        format!(
+            "untrusted comment: signature\n{}\ntrusted comment: {trusted}\n{}\n",
+            encode64(&raw),
+            encode64(&global)
+        )
+    }
+
+    fn manifest(base: Option<&str>) -> Manifest {
+        let s = |v: &str| Value::Str(v.into());
+        let mut doc = Toml::default();
+        for (k, v) in [
+            ("name", "numpy"),
+            ("version", "2.1.3"),
+            ("arch", "aarch64"),
+            ("interface", "repl:python"),
+            ("egress_request", "none"),
+        ] {
+            doc.top.insert(k.into(), s(v));
+        }
+        let limits = Table::from([
+            ("memory".to_string(), Value::Int(64 << 20)),
+            ("sockets".to_string(), Value::Int(4)),
+        ]);
+        doc.tables.insert("min_limits".into(), limits);
+        if let Some(d) = base {
+            let t = Table::from([
+                ("name".to_string(), s("python")),
+                ("version".to_string(), s("3.13")),
+                ("digest".to_string(), s(d)),
+            ]);
+            doc.tables.insert("base".into(), t);
+        }
+        Manifest::new(doc).unwrap()
+    }
+
+    /// A trust directory in a fresh temporary directory, with the public
+    /// key files `keys` and revocation list `revoked`.
+    fn trust(name: &str, keys: &[&str], revoked: &str) -> Trust {
+        let dir = std::env::temp_dir().join(format!("rhizo-trust-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("keys")).unwrap();
+        for text in keys {
+            let id = PublicKey::parse(text).unwrap().id;
+            std::fs::write(dir.join(format!("keys/{id}.pub")), text).unwrap();
+        }
+        if !revoked.is_empty() {
+            std::fs::write(dir.join("revoked.toml"), revoked).unwrap();
+        }
+        let t = Trust::load(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        t
+    }
+
+    /// Spec `cell-modules`, "Tampered module" (task 2.1, design D4): a
+    /// file signed by a trusted key loads; a changed byte anywhere (the
+    /// snapshot, the manifest or its length), a key not trusted, a
+    /// revoked key or digest, a trusted comment naming another module or
+    /// base, and a signature of the whole file instead of its digest are
+    /// each refused with their reason.
+    #[test]
+    fn module_files_are_verified() {
+        let (sk, pk, num) = pair(7, 0x1122_3344_5566_7788);
+        let (other, other_pk, other_num) = pair(9, 42);
+        let base = digest(b"the base");
+        let file = ModuleFile::build(b"RHZSNAP1 snapshot bytes", &manifest(Some(&base)));
+        let comment = format!("numpy@2.1.3 base:{base}");
+        let sig = sign(&sk, num, &file, &comment);
+        let good = trust("good", &[&pk], "");
+        let (m, d) = good.verify(&file, &sig).expect("verified");
+        assert_eq!((m.name(), m.version()), ("numpy", "2.1.3"));
+        assert_eq!(m.base_digest(), Some(base.as_str()));
+        assert_eq!(d, digest(&file));
+        for at in [0, 12, file.len() - 10, file.len() - 1] {
+            let mut changed = file.clone();
+            changed[at] ^= 1;
+            assert!(good.verify(&changed, &sig).is_err(), "byte {at} changed");
+        }
+        let unknown = sign(&other, other_num, &file, &comment);
+        let e = good.verify(&file, &unknown).unwrap_err();
+        assert!(e.contains("not trusted"), "{e}");
+        // A key trusted, but not the one that signed.
+        let forged = sign(&other, num, &file, &comment);
+        let e = good.verify(&file, &forged).unwrap_err();
+        assert!(e.contains("does not verify"), "{e}");
+        let both = trust("both", &[&pk, &other_pk], "");
+        assert!(both.verify(&file, &unknown).is_ok());
+        let e = trust(
+            "key",
+            &[&pk],
+            "[key.1122334455667788]\nreason = \"stolen\"\n",
+        )
+        .verify(&file, &sig)
+        .unwrap_err();
+        assert!(e.contains("revoked"), "{e}");
+        let list = format!("[digest.{}]\nreason = \"bad module\"\n", digest(&file));
+        let e = trust("digest", &[&pk], &list)
+            .verify(&file, &sig)
+            .unwrap_err();
+        assert!(e.contains("revoked"), "{e}");
+        let elsewhere = trust(
+            "elsewhere",
+            &[&pk],
+            &format!("[digest.{base}]\nreason = \"x\"\n"),
+        );
+        assert!(
+            elsewhere.verify(&file, &sig).is_ok(),
+            "another file revoked"
+        );
+        for trusted in [
+            "numpy@2.1.4 base:".to_string() + &base,
+            "numpy@2.1.3".into(),
+        ] {
+            let e = good
+                .verify(&file, &sign(&sk, num, &file, &trusted))
+                .unwrap_err();
+            assert!(e.contains("signature"), "{trusted}: {e}");
+        }
+        let legacy = sig.replacen(
+            sig.lines().nth(1).unwrap(),
+            &{
+                let mut raw = base64(sig.lines().nth(1).unwrap()).unwrap();
+                raw[1] = b'd';
+                encode64(&raw)
+            },
+            1,
+        );
+        let e = good.verify(&file, &legacy).unwrap_err();
+        assert!(e.contains("BLAKE2b-512"), "{e}");
+    }
+
+    /// A manifest is read only in its canonical form: unsorted keys, a
+    /// comment, a duplicate key, a value of another type, a missing name
+    /// or a base without a digest are refused (task 2.1, design D4).
+    #[test]
+    fn module_files_have_canonical_manifests() {
+        let text = manifest(None).doc.encode();
+        assert!(Toml::decode(&text).is_ok());
+        assert!(
+            text.starts_with("arch = \"aarch64\"\negress_request"),
+            "{text}"
+        );
+        for bad in [
+            "version = \"1\"\nname = \"a\"\n",
+            "# comment\nname = \"a\"\n",
+            "name = \"a\"\nname = \"b\"\n",
+            "name = true\n",
+            "name = 01\n",
+            "name = \"a\"\n[t]\nk = 1\n",
+            "name=\"a\"\n",
+        ] {
+            assert!(Toml::decode(bad).is_err(), "{bad:?}");
+        }
+        let doc = Toml::decode("arch = \"x86_64\"\nversion = \"1\"\n").unwrap();
+        assert!(Manifest::new(doc).is_err(), "no name");
+        let doc =
+            Toml::decode("arch = \"a\"\nname = \"n\"\nversion = \"1\"\n\n[base]\nname = \"p\"\n")
+                .unwrap();
+        assert!(Manifest::new(doc).is_err(), "a base without its digest");
+        assert!(ModuleFile::parse(&[1, 0, 0]).is_err());
+        assert!(
+            ModuleFile::parse(&[0, 0, 0, 1, 0, 0, 0]).is_err(),
+            "length past the start"
+        );
+    }
+
+    /// A file signed by the `minisign` tool itself (0.11, `minisign -S -t
+    /// numpy@2.1.3`) verifies against its public key, and not once a byte
+    /// changes: the format is minisign's (design D4).
+    #[test]
+    fn module_files_signed_by_minisign() {
+        const PUBLIC: &str = "untrusted comment: minisign public key CB4EF2C44294AB7C\nRWR8q5RCxPJOy9ltF6bnSmUgaH1vcvt/f7u8Qd8C5hJmtfMDAGZel181\n";
+        const SIGNATURE: &str = "untrusted comment: signature from minisign secret key\nRUR8q5RCxPJOy5qV+l/c6VckFG9hFn8OrUa7yYnxZO9QQjKBBsa4bQxm0OYjNLVu9w18eVTWZqeAkgw41hHxkJ6VbHAMxQBtHAQ=\ntrusted comment: numpy@2.1.3\nBzp6st9Idr9VHkXXu9G5w6lRjyT6KBkzUUXtqUZifoiywXTc/ae+ADR1VBTMQTnTrECbirk3v859QRDmmhBTAQ==\n";
+        let m = "arch = \"aarch64\"\nname = \"numpy\"\nversion = \"2.1.3\"\n";
+        let mut file = b"snapshot".to_vec();
+        file.extend_from_slice(m.as_bytes());
+        file.extend_from_slice(&(m.len() as u32).to_le_bytes());
+        let trust = trust("minisign", &[PUBLIC], "");
+        assert!(trust.keys.contains_key("cb4ef2c44294ab7c"));
+        let (manifest, _) = trust.verify(&file, SIGNATURE).expect("verified");
+        assert_eq!((manifest.name(), manifest.version()), ("numpy", "2.1.3"));
+        file[0] ^= 1;
+        assert!(trust.verify(&file, SIGNATURE).is_err());
+    }
+
+    fn value() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            any::<u64>().prop_map(Value::Int),
+            "[ -~\t\n\"\\\\]{0,12}".prop_map(Value::Str),
+        ]
+    }
+
+    proptest! {
+        /// Any document encodes to text that decodes to it again.
+        #[test]
+        fn module_files_manifest_round_trip(
+            top in prop::collection::btree_map("[a-z_][a-z0-9_]{0,6}", value(), 0..6),
+            tables in prop::collection::btree_map(
+                "[a-z][a-z0-9_]{0,4}(\\.[a-z0-9]{1,4})?",
+                prop::collection::btree_map("[a-z][a-z0-9_]{0,6}", value(), 0..4),
+                0..4,
+            ),
+        ) {
+            let doc = Toml { top, tables };
+            prop_assert_eq!(Toml::decode(&doc.encode()), Ok(doc));
+        }
+    }
+}
