@@ -19,4 +19,4 @@
 
 ## 4. Checks
 
-- [ ] 4.1 Verify `openspec validate density-tail --strict`, `cargo xtask check`, `cargo xtask ci` on both architectures, `cargo xtask bench --icount-only --check` on both architectures, and CI on the pull request
+- [x] 4.1 Verify `openspec validate density-tail --strict`, `cargo xtask check`, `cargo xtask ci` on both architectures, `cargo xtask bench --icount-only --check` on both architectures, and CI on the pull request
