@@ -13,6 +13,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(numpy_from_a_wheel_computes_as_on_linux),
     ktest_case!(a_cell_that_imported_numpy_suspends_resumes_and_forks),
     ktest_case!(numpy_as_a_capability),
+    ktest_case!(module_children_reseed),
 ];
 
 /// The files of the packages' CPython, or `None` (said on the console)
@@ -239,4 +240,117 @@ fn adds_numpy(files: &rhizo_fs::Fs) {
     host.run(|h| h.finished(child).is_some());
     assert_eq!(left(&host).children, 1, "a killed module gives back");
     assert_eq!(left(&host).memory, 256 * MIB);
+}
+
+/// Spec `cell-modules`, "Module children reseed" and "Module templates are
+/// public" (task 1.4a of `add-cell-modules`, design D1): a template of
+/// `rhizo_module.py`'s `repl:python` server that imported `random` is
+/// loaded as module `python`, which publishes it. Two agents, in two
+/// domains, each add it and evaluate `random.random()`: the answers
+/// differ (each module child reseeds once it sees its copy generation
+/// changed), and each module child shares the template's frames across
+/// domains instead of copying them (published), so it holds under 4 MiB
+/// of its own (some 330 KiB; unpublished, over 16 MiB). Every frame and
+/// heap allocation comes back once the host is gone (over a second round,
+/// as in [`numpy_as_a_capability`]).
+fn module_children_reseed() {
+    let Some(files) = packages() else { return };
+    draws(&files);
+    let before = memory_balance();
+    draws(&files);
+    assert_eq!(memory_balance(), before, "nothing leaked");
+}
+
+/// One round of [`module_children_reseed`].
+fn draws(files: &rhizo_fs::Fs) {
+    use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy};
+    use rhizo_cap::{Egress, Label, Limits};
+    use rhizo_cell::quota::Quota;
+    use rhizo_control::cell::kernel;
+    const MIB: u64 = 1 << 20;
+    let mut host = Host::new();
+    let [python, flag, _] = expected::NUMPY_ARGV;
+    let server = spawn_python(
+        &mut host,
+        files,
+        &[
+            python,
+            flag,
+            "app/rhizo_module.py",
+            "serve",
+            "repl:python",
+            "random",
+        ],
+    );
+    host.run_to_pause(server, b"warm", Pause::Slice)
+        .unwrap_or_else(|why| panic!("{why}"));
+    assert!(host.freeze(server));
+    let least = Limits {
+        memory: 64 * MIB,
+        cpu_ns: 600_000_000_000,
+        sockets: 2,
+        cells: 0,
+    };
+    host.load_module(server, b"python", b"3.13.18", false, Egress::None, least)
+        .expect("a module");
+    let entry = Entry {
+        module: Label::new(b"python").expect("a label"),
+        version: Label::new(b"3.13").expect("a label"),
+        caps: Caps::NONE,
+        ask: false,
+        egress_granted: false,
+        unsigned: false,
+    };
+    let agents: Vec<u32> = (0..2)
+        .map(|_| {
+            let agent = spawn_python(
+                &mut host,
+                files,
+                &[python, flag, "app/module_agent.py", "random"],
+            );
+            let limits = Quota {
+                memory: 256 * MIB,
+                sockets: 64,
+                ..Quota::DEFAULT
+            };
+            assert!(host.set_limits(agent, limits, 2));
+            let budget = Budget {
+                children: 1,
+                memory: 128 * MIB,
+                cpu_ns: u64::MAX,
+                sockets: 8,
+            };
+            let policy = Policy::new(budget, Approver::Host, core::slice::from_ref(&entry))
+                .expect("a policy");
+            host.set_modules(agent, policy).expect("a module policy");
+            host.grant_kernel(agent, kernel::MODULES)
+                .expect("kernel endpoint");
+            agent
+        })
+        .collect();
+    let domains: Vec<_> = agents.iter().map(|&a| host.domain(a)).collect();
+    assert_ne!(domains[0], domains[1], "two domains");
+    assert_ne!(domains[0], host.domain(server), "not the template's");
+    let drawn = |h: &mut Host, a: u32| {
+        h.output(a)
+            .is_some_and(|o| o.ends_with(b"\n") && o.windows(5).any(|w| w == b"draw "))
+    };
+    host.run(|h| agents.iter().all(|&a| drawn(h, a)));
+    let answers: Vec<alloc::string::String> = agents
+        .iter()
+        .map(|&a| {
+            let out = alloc::string::String::from_utf8_lossy(host.output(a).expect("live"));
+            let line = out
+                .lines()
+                .find(|l| l.starts_with("draw "))
+                .map(alloc::string::String::from);
+            line.unwrap_or_else(|| panic!("{out}"))
+        })
+        .collect();
+    assert_ne!(answers[0], answers[1], "two module children drew the same");
+    for &a in &agents {
+        let child = host.tree().children(a).next().expect("its module");
+        let own = host.charged_frames(child).expect("live") * 4096;
+        assert!(own < 4 * MIB, "the module child holds {own} bytes");
+    }
 }

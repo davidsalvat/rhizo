@@ -7,7 +7,9 @@ counts its frames there), adds module `numpy` as `np` through
 session over two requests (the second uses a name the first defined), and
 prints the answers. Then it prints whether numpy was ever imported into
 itself (never: the module runs in a child cell), `done`, and sleeps until
-it is ended. Run with no argument (as `pack_stdlib.py` runs it), it only
+it is ended. With the argument `random` it prints `ready`, adds module
+`python` as `py`, prints `draw` and the `random.random()` the module
+answers, and sleeps until it is ended. Run with no argument (as `pack_stdlib.py` runs it), it only
 imports what it needs.
 """
 
@@ -33,5 +35,15 @@ def main():
     time.sleep(3600)
 
 
+def draw():
+    print("ready", flush=True)
+    time.sleep(0.05)
+    py = rhizo_module.add("python", "py")
+    print("draw", py.eval("import random\nrandom.random()").strip(), flush=True)
+    time.sleep(3600)
+
+
 if sys.argv[1:] == ["numpy"]:
     main()
+elif sys.argv[1:] == ["random"]:
+    draw()

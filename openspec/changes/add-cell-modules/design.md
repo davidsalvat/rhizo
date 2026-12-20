@@ -81,7 +81,11 @@ reads `/run/rhizo/generation` before each request and, when it changed
 since the warm-up, reseeds what the interpreter keeps in memory
 (`random.seed()` for `repl:python`) before running anything. Two module
 children of one template never draw the same numbers. The string hash
-seed stays the template's (H-D22).
+seed stays the template's (H-D22). (Amended with task 1.4a.) The `exec`
+server in `rhizo-mod`'s `rhizo_mod.h` has no interpreter, so it keeps
+no generator to reseed. A command that keeps one in memory, such as
+libc's `random`, reseeds it itself from `/run/rhizo/generation`, as any
+program copied from a template does (H-D22).
 
 **File-only modules** (pure Python packages, datasets, prompts, models'
 tokenizer files) are not cells. They are read-only snapshot views
