@@ -235,8 +235,22 @@ request delegates one (D3a).
 - `budget` is carved out of the agent's limits when the agent is created.
   An agent with 1 GiB and a 768 MiB module budget has 256 MiB left for its
   own pages and files.
+- A version prefix counts whole dot-separated parts: `3.1` allows `3.1`
+  and `3.1.4`, not `3.13`; an entry without a version allows any. (Added
+  with task 1.1: a prefix of bytes would let `3.1` allow `3.13`.)
 - An entry's limits are caps inside the budget. The manifest's minimum
   limits must fit them, or the add is refused.
+- **Order and intersection** (task 1.1). A policy is within another when
+  its budget is no larger in every part, its approver is the host if the
+  other's is, and each of its entries is within one of the other's: the
+  same module, a version prefix that extends the other's, caps no
+  higher, `ask` kept, and `egress = "granted"` or `unsigned = true` only
+  where the other has them. The intersection of two policies takes the
+  smaller budget, the host as approver if either has it, and the meet of
+  every pair of entries for one module whose versions extend one
+  another; it is within both, and holds every policy within both. The
+  empty policy (no entries, a zero budget, the host as approver) is
+  within every policy. A policy holds at most 64 entries (`EINVAL`).
 - The child's egress is always at most the agent's. `egress = "granted"`
   only waives the approval. It cannot widen anything.
 - **Adding `requests` grants no internet access.** The `requests` module

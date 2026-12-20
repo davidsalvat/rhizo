@@ -826,3 +826,4 @@ fn a_child_avoids_the_number_it_is_told() {
 mod accelerators;
 mod channels;
 mod grants;
+mod modules;

@@ -29,6 +29,9 @@ pub const QUEUE_BYTES_MAX: u32 = 256 << 10;
 pub const RULES_MAX: usize = 64;
 /// Most rules in the host's deny floor (refused by `rhizo up`).
 pub const FLOOR_MAX: usize = 64;
+/// Most entries in one module policy (`EINVAL`; design D3 of
+/// `add-cell-modules`).
+pub const MODULE_ENTRIES_MAX: usize = 64;
 /// Longest label, in bytes of `[A-Za-z0-9._-]` (`EINVAL`).
 pub const LABEL_MAX: usize = 64;
 /// Most `MADV_WIPEONFORK` ranges of one cell (`ENOMEM`).
