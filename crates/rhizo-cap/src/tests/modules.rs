@@ -1,0 +1,346 @@
+//! Module policies (design D3 of `add-cell-modules`): budget, entries and
+//! approver, ordered by what they allow, with their intersection.
+
+use super::MIB;
+use crate::limits::MODULE_ENTRIES_MAX;
+use crate::modules::{Approver, Budget, Caps, Entry, Policy};
+use crate::*;
+use proptest::prelude::*;
+
+fn entry(module: &str, version: &str) -> Entry {
+    Entry {
+        module: Label::new(module.as_bytes()).unwrap(),
+        version: Label::new(version.as_bytes()).unwrap(),
+        caps: Caps::NONE,
+        ask: false,
+        egress_granted: false,
+        unsigned: false,
+    }
+}
+
+fn budget(children: u32, memory: u64) -> Budget {
+    Budget {
+        children,
+        memory,
+        cpu_ns: 10_000,
+        sockets: 16,
+    }
+}
+
+/// The agent of design D3: four modules in 768 MiB, `python` 3.13,
+/// `numpy` 2 capped at 256 MiB, `requests` with approval, `pip-tools`
+/// with its egress granted.
+fn agent() -> Policy {
+    let numpy = Entry {
+        caps: Caps {
+            memory: 256 * MIB,
+            ..Caps::NONE
+        },
+        ..entry("numpy", "2")
+    };
+    let requests = Entry {
+        ask: true,
+        ..entry("requests", "")
+    };
+    let pip = Entry {
+        egress_granted: true,
+        ..entry("pip-tools", "")
+    };
+    Policy::new(
+        budget(4, 768 * MIB),
+        Approver::Parent,
+        &[entry("python", "3.13"), numpy, requests, pip],
+    )
+    .unwrap()
+}
+
+fn with(entries: &[Entry]) -> Policy {
+    Policy::new(budget(1, MIB), Approver::Parent, entries).unwrap()
+}
+
+/// Version prefixes count whole dot-separated parts.
+#[test]
+fn module_policy_versions_match_whole_parts() {
+    let e = entry("python", "3.1");
+    assert!(e.matches(b"python", b"3.1", false));
+    assert!(e.matches(b"python", b"3.1.4", false));
+    assert!(!e.matches(b"python", b"3.13", false));
+    assert!(!e.matches(b"python", b"3", false));
+    assert!(!e.matches(b"numpy", b"3.1", false));
+    assert!(entry("python", "").matches(b"python", b"2.7", false));
+    // Unsigned modules match only entries that allow them.
+    assert!(!e.matches(b"python", b"3.1", true));
+    let loose = Entry {
+        unsigned: true,
+        ..entry("python", "3.1")
+    };
+    assert!(loose.matches(b"python", b"3.1", true));
+}
+
+#[test]
+fn module_policy_entries_are_bounded() {
+    let many = vec![entry("python", ""); MODULE_ENTRIES_MAX + 1];
+    assert_eq!(
+        Policy::new(Budget::ZERO, Approver::Parent, &many),
+        Err(Error::Invalid)
+    );
+    let p = Policy::new(Budget::ZERO, Approver::Parent, &many[1..]).unwrap();
+    assert_eq!(p.entries().len(), MODULE_ENTRIES_MAX);
+}
+
+/// Spec `cell-modules`, "Module policy": a child's policy that names a
+/// module its parent's lacks, or loosens one of its entries, is not
+/// within it.
+#[test]
+fn module_policy_subset_for_a_child() {
+    let parent = agent();
+    assert!(parent.within(&parent));
+    assert!(Policy::default().within(&parent));
+    let child = Policy::new(
+        budget(2, 256 * MIB),
+        Approver::Parent,
+        &[entry("python", "3.13.1"), parent.entries()[1].clone()],
+    )
+    .unwrap();
+    assert!(child.within(&parent));
+
+    let not_within = |e: Entry| !with(&[e]).within(&parent);
+    // A module the parent lacks, or a version prefix it does not extend.
+    assert!(not_within(entry("pandas", "")));
+    assert!(not_within(entry("python", "3")));
+    assert!(not_within(entry("python", "3.130")));
+    // A cap above the parent's, or none where it has one.
+    assert!(not_within(entry("numpy", "2")));
+    // `ask` dropped, egress granted or unsigned allowed where it was not.
+    assert!(not_within(entry("requests", "")));
+    assert!(not_within(Entry {
+        egress_granted: true,
+        ..entry("python", "3.13")
+    }));
+    assert!(not_within(Entry {
+        unsigned: true,
+        ..entry("python", "3.13")
+    }));
+
+    // A budget over the parent's in any part.
+    for over in [
+        Budget {
+            children: 5,
+            ..parent.budget
+        },
+        Budget {
+            memory: 768 * MIB + 1,
+            ..parent.budget
+        },
+        Budget {
+            cpu_ns: 10_001,
+            ..parent.budget
+        },
+        Budget {
+            sockets: 17,
+            ..parent.budget
+        },
+    ] {
+        let p = Policy::new(over, Approver::Parent, &[]).unwrap();
+        assert!(!p.within(&parent));
+    }
+}
+
+/// Design D2: the host as approver holds for the whole subtree.
+#[test]
+fn module_policy_host_approver_sticks() {
+    let host = Policy::new(budget(4, 768 * MIB), Approver::Host, agent().entries()).unwrap();
+    let parent = Policy::new(budget(4, 768 * MIB), Approver::Parent, agent().entries()).unwrap();
+    assert!(!parent.within(&host));
+    assert!(host.within(&parent));
+    assert_eq!(parent.intersect(&host).unwrap().approver, Approver::Host);
+}
+
+/// Design D3: a snapshot's policy met with what its new parent allows.
+#[test]
+fn module_policy_intersection() {
+    let other = Policy::new(
+        budget(8, 512 * MIB),
+        Approver::Parent,
+        &[
+            entry("python", "3.13.2"),
+            entry("numpy", ""),
+            entry("pandas", ""),
+            Entry {
+                egress_granted: true,
+                ..entry("requests", "")
+            },
+        ],
+    )
+    .unwrap();
+    let both = agent().intersect(&other).unwrap();
+    assert_eq!(both.budget, budget(4, 512 * MIB));
+    assert_eq!(both.approver, Approver::Parent);
+    let names: Vec<(&[u8], &[u8])> = both
+        .entries()
+        .iter()
+        .map(|e| (e.module.as_bytes(), e.version.as_bytes()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (&b"python"[..], &b"3.13.2"[..]),
+            (b"numpy", b"2"),
+            (b"requests", b""),
+        ]
+    );
+    assert_eq!(both.entries()[1].caps.memory, 256 * MIB);
+    assert!(both.entries()[2].ask && !both.entries()[2].egress_granted);
+    assert!(both.within(&agent()) && both.within(&other));
+}
+
+#[test]
+fn module_policy_intersect_fails_cleanly() {
+    let (a, b) = (agent(), agent());
+    // Each allocation of the intersection in turn fails, until none does.
+    for k in 0.. {
+        FAIL_IN.with(|f| f.set(Some(k)));
+        let r = a.intersect(&b);
+        FAIL_IN.with(|f| f.set(None));
+        if !FAILED.with(|f| f.replace(false)) {
+            assert_eq!(r.unwrap(), a);
+            break;
+        }
+        assert_eq!(r, Err(Error::NoMemory));
+    }
+}
+
+fn arb_entry() -> impl Strategy<Value = Entry> {
+    (
+        // Few modules and versions, so that entries often meet.
+        prop::sample::select(vec!["python", "numpy"]),
+        prop::sample::select(vec!["", "3", "3.1", "3.13", "3.1.4", "2"]),
+        prop_oneof![Just(u64::MAX), (1u64..4).prop_map(|m| m * MIB)],
+        prop_oneof![Just(u32::MAX), 0u32..4],
+        any::<(bool, bool, bool)>(),
+    )
+        .prop_map(
+            |(module, version, memory, sockets, (ask, granted, unsigned))| Entry {
+                caps: Caps {
+                    memory,
+                    cpu_ns: u64::MAX,
+                    sockets,
+                },
+                ask,
+                egress_granted: granted,
+                unsigned,
+                ..entry(module, version)
+            },
+        )
+}
+
+fn arb_policy() -> impl Strategy<Value = Policy> {
+    (
+        (0u32..4, 0u64..4, 0u64..4, 0u32..4),
+        any::<bool>(),
+        prop::collection::vec(arb_entry(), 0..5),
+    )
+        .prop_map(|((children, memory, cpu_ns, sockets), host, entries)| {
+            let b = Budget {
+                children,
+                memory: memory * MIB,
+                cpu_ns,
+                sockets,
+            };
+            let approver = if host {
+                Approver::Host
+            } else {
+                Approver::Parent
+            };
+            Policy::new(b, approver, &entries).unwrap()
+        })
+}
+
+/// Whether some entry of `wide` allows the add `e` allows, with no fewer
+/// approvals and no lower caps: checked on the adds themselves, not
+/// through [`Entry::within`].
+fn covered(probe: (&[u8], &[u8], bool), e: &Entry, wide: &Policy) -> bool {
+    let (module, version, unsigned) = probe;
+    wide.entries().iter().any(|w| {
+        w.matches(module, version, unsigned)
+            && w.caps.memory >= e.caps.memory
+            && w.caps.sockets >= e.caps.sockets
+            && w.caps.cpu_ns >= e.caps.cpu_ns
+            && (e.ask || !w.ask)
+            && (w.egress_granted || !e.egress_granted)
+    })
+}
+
+/// A policy made from `p` by `tweaks`, each narrowing or widening one
+/// entry or the budget, so that it is often within `p` and often not.
+fn tweaked(p: &Policy, tweaks: &[(u8, u8)]) -> Policy {
+    let mut entries = p.entries().to_vec();
+    let mut b = p.budget;
+    let mut approver = p.approver;
+    for &(at, how) in tweaks {
+        let Some(e) = entries.get_mut(at as usize % p.entries().len().max(1)) else {
+            b.children += 1;
+            continue;
+        };
+        match how % 10 {
+            0 => e.ask = !e.ask,
+            1 => e.egress_granted = !e.egress_granted,
+            2 => e.unsigned = !e.unsigned,
+            3 => e.caps.memory = e.caps.memory.saturating_sub(MIB),
+            4 => e.caps.memory = e.caps.memory.saturating_add(MIB),
+            5 => e.caps.sockets = e.caps.sockets.wrapping_add(1),
+            6 => {
+                let v = [e.version.as_bytes(), b".4"].concat();
+                e.version = Label::new(&v).unwrap();
+            }
+            7 => e.version = Label::new(b"3").unwrap(),
+            8 => b.memory = b.memory.saturating_sub(MIB),
+            _ => approver = Approver::Parent,
+        }
+    }
+    Policy::new(b, approver, &entries).unwrap()
+}
+
+proptest! {
+    /// A child's policy never exceeds its parent's: every add a policy
+    /// within another allows, the other allows with no fewer approvals
+    /// and no lower caps; the order is transitive, and the intersection is
+    /// within both and holds every policy within both.
+    #[test]
+    fn module_policy_child_never_exceeds_parent(
+        random in arb_policy(),
+        b in arb_policy(),
+        c in arb_policy(),
+        tweaks in prop::collection::vec(any::<(u8, u8)>(), 0..3),
+        derived in any::<bool>(),
+        probes in prop::collection::vec((
+            prop::sample::select(vec!["python", "numpy", "pandas"]),
+            prop::sample::select(vec!["3", "3.1", "3.13", "3.1.4", "3.1.4.1", "2.0"]),
+            any::<bool>(),
+        ), 8),
+    ) {
+        let a = if derived { tweaked(&b, &tweaks) } else { random };
+        if a.within(&b) {
+            prop_assert!(a.budget.within(&b.budget));
+            prop_assert!(a.approver == Approver::Host || b.approver == Approver::Parent);
+            for (module, version, unsigned) in &probes {
+                let probe = (module.as_bytes(), version.as_bytes(), *unsigned);
+                for e in a.entries() {
+                    if e.matches(probe.0, probe.1, probe.2) {
+                        prop_assert!(covered(probe, e, &b));
+                    }
+                }
+            }
+            if b.within(&c) {
+                prop_assert!(a.within(&c));
+            }
+        }
+        let ab = a.intersect(&b).unwrap();
+        prop_assert!(ab.within(&a) && ab.within(&b));
+        prop_assert!(a.within(&a));
+        if c.within(&a) && c.within(&b) {
+            prop_assert!(c.within(&ab));
+        }
+        prop_assert!(Policy::default().within(&a));
+    }
+}

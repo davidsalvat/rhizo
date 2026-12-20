@@ -3,7 +3,8 @@
 //! carve from their parent, each cell's place in its domain, egress
 //! policies, handles as grants with their rights, derivation, revocation
 //! and exposure check, channels' queues, accelerator handles with their
-//! budgets, and the bounds of every structure.
+//! budgets, and the bounds of every structure; and module policies (design
+//! D3 of `add-cell-modules`).
 //!
 //! The crate never touches hardware, reads no clock and has no
 //! dependencies: the kernel keeps one [`Tree`] and passes in what only it
@@ -30,6 +31,7 @@ mod channels;
 pub mod egress;
 mod grants;
 pub mod limits;
+pub mod modules;
 mod tree;
 
 pub use channels::{Channels, ROOM, Recv};

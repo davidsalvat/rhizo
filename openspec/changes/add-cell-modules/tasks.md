@@ -14,7 +14,7 @@ questions (proposal, "Decisions taken by the user").
 
 ## 1. Modules and requests
 
-- [ ] 1.1 Module policy (budget, entries, approver) in `rhizo-cap`, with subset and intersection (D3); verify `cargo test -p rhizo-cap module_policy` (property: a child's policy never exceeds its parent's)
+- [x] 1.1 Module policy (budget, entries, approver) in `rhizo-cap`, with subset and intersection (D3); verify `cargo test -p rhizo-cap module_policy` (property: a child's policy never exceeds its parent's)
 - [ ] 1.2 Kernel module table; the `add` request on the kernel endpoint with the `modules` right; whitelist, catalogue, budget and egress checks; spawn and channel (D1, D2); verify the in-kernel `modules_are_child_cells` on both architectures
 - [ ] 1.3 Approvals: the parent's `approvals` channel, host events, deadline, one pending request per cell, the operator always for roots, audit records (D2); verify the in-kernel `module_approvals` and `root_adds_need_the_operator` and the `control` test step (`rhizo approve`, `deny`)
 - [ ] 1.3a Module children: empty policy and no `spawn` by default; the `delegate` section of `add` with its entry, budget, egress, approver and depth checks, audit records and `rhizo ps --tree` (D3a); verify `cargo test -p rhizo-cap delegation` (property: a delegated policy never exceeds its delegator's), the in-kernel `module_child_asks_its_agent` and `delegated_grandchildren`, and the `control` test step (`ps --tree`)
