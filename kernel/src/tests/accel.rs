@@ -2,12 +2,16 @@
 //! cell chats with the fake broker `xtask` starts (`accel=`) through its
 //! handle, within its handle's budgets; a cell without one reaches neither
 //! the entry nor the broker; a copy of a cell continues its sessions from
-//! where they were (task 2.2). The cell is `cells/src/bin/accel.rs`.
+//! where they were (task 2.2); forks on a hosted model the same broker
+//! serves share one cached prefix (task 3.2). The cell is
+//! `cells/src/bin/accel.rs`.
 
 use super::cells::{ended, spawn};
+use super::handles::go;
 use super::*;
-use crate::cell::FAKE_MODEL;
+use crate::cell::{FAKE_MODEL, no_files};
 use alloc::format;
+use alloc::string::String;
 use rhizo_cap::{AccelBudget, AccelTerms, Rights};
 
 /// This area's tests, in execution order.
@@ -15,6 +19,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_chats_through_its_accelerator),
     ktest_case!(no_handle_no_accelerator),
     ktest_case!(forked_sessions_continue_without_prefill),
+    ktest_case!(a_turn_of_max_0_appends_only),
+    ktest_case!(ten_forks_one_cache_write),
 ];
 
 /// Accelerator 1, as the host registers it.
@@ -142,5 +148,139 @@ fn forked_sessions_continue_without_prefill() {
         assert_eq!(ended(&host, id), (Ending::Exit(0), expected.into()));
     }
     assert_eq!(Host::accel_refilled(), refilled, "nothing prefilled again");
+    assert!(host.tree().is_empty());
+}
+
+/// The hosted model `xtask`'s broker serves besides the fake (`hosted=HEX`,
+/// its fingerprint, whose endpoint has a port chosen at start), and the
+/// fake API server behind it (`api=ADDR:PORT`).
+fn hosted_model() -> Option<([u8; 32], ([u8; 4], u16))> {
+    let mut buf = [0u8; 1024];
+    let cmdline = crate::arch::platform::cmdline(&mut buf);
+    let (mut model, mut api) = (None, None);
+    for word in cmdline.split(|b| b.is_ascii_whitespace()) {
+        if let Some(hex) = word.strip_prefix(b"hosted=").filter(|h| h.len() == 64) {
+            let mut out = [0u8; 32];
+            for (o, pair) in out.iter_mut().zip(hex.chunks_exact(2)) {
+                let digit = |d: u8| (d as char).to_digit(16);
+                *o = (digit(pair[0])? * 16 + digit(pair[1])?) as u8;
+            }
+            model = Some(out);
+        } else if let Some(v) = word.strip_prefix(b"api=") {
+            api = rhizo_core::options::endpoint(v);
+        }
+    }
+    model.zip(api)
+}
+
+/// A host with the broker's two models registered, and an `accel hosted`
+/// cell with a handle on the hosted one for itself and `copies` copies,
+/// run until it printed `ready HEX`: the cell and its digits.
+fn hosted_cell(host: &mut Host, model: [u8; 32], copies: u32) -> (u32, String) {
+    let budget = AccelBudget {
+        mem: 1 << 20,
+        kv_host: 0,
+        time: 0,
+        sessions: 16,
+    };
+    host.register_accel(ACCEL, &[FAKE_MODEL, model], budget)
+        .expect("register the broker's models");
+    let mut files = no_files();
+    files.host_input().expect("standard input");
+    let id = host
+        .spawn_with_files(
+            crate::cell::test_image("accel"),
+            &[b"accel", b"hosted", b"chat"],
+            files,
+            true,
+            false,
+        )
+        .expect("spawn accel");
+    // The hosted model is the second.
+    let terms = AccelTerms {
+        models: 0b10,
+        budget: AccelBudget {
+            sessions: 1 + copies,
+            ..budget
+        },
+    };
+    host.grant_accel(id, ACCEL, Rights::INFER, terms, b"chat")
+        .expect("a handle");
+    host.run(|h| h.finished(id).is_some() || h.output(id).is_some_and(|o| o.ends_with(b"\n")));
+    let ready = String::from_utf8_lossy(host.output(id).unwrap_or_default()).into_owned();
+    let nonce = ready
+        .strip_prefix("ready ")
+        .and_then(|n| n.strip_suffix('\n'))
+        .unwrap_or_else(|| panic!("the cell printed {ready:?}"));
+    (id, nonce.into())
+}
+
+/// The fake API's counts of the requests about the prompt starting with
+/// `nonce`: `writes=W reads=R keys=K`.
+fn api_counts(host: &mut Host, (ip, port): ([u8; 4], u16), nonce: &str) -> String {
+    let request = format!("GET /counts?containing={nonce} HTTP/1.1\r\n\r\n");
+    let reply = host
+        .exchange(ip, port, request.as_bytes())
+        .expect("the fake API's counts");
+    let reply = String::from_utf8_lossy(&reply);
+    reply.split("\r\n\r\n").nth(1).unwrap_or(&reply).into()
+}
+
+/// Spec `accelerators`, "A turn that asks for no tokens": a cell's long
+/// prompt in a turn of `max` 0, on a hosted model, is answered with no
+/// tokens and reaches no API, nor does a turn with neither tokens nor
+/// `max`; the next turn that asks for tokens sends that prompt.
+fn a_turn_of_max_0_appends_only() {
+    let (Some(_), Some((model, api))) = (crate::wire::options().accel, hosted_model()) else {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    };
+    let mut host = Host::new();
+    let (id, nonce) = hosted_cell(&mut host, model, 0);
+    assert_eq!(
+        api_counts(&mut host, api, &nonce),
+        "writes=0 reads=0 keys=0\n"
+    );
+    go(&mut host, id);
+    host.run(|_| false);
+    let (ending, out) = ended(&host, id);
+    assert_eq!(ending, Ending::Exit(0), "{out}");
+    assert!(out.contains("\nsaid "), "{out}");
+    assert_eq!(
+        api_counts(&mut host, api, &nonce),
+        "writes=1 reads=0 keys=1\n"
+    );
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "Ten forks on a hosted model": a cell sends a long
+/// prompt that asks for no tokens to a hosted model the broker serves
+/// besides the fake, through a handle on that model, and is forked into
+/// ten copies that each send a turn. The fake API server records one
+/// cache write (the shared prefix, at the fork point) and ten reads, all
+/// under one key of the cell's domain; each copy has the same answer.
+fn ten_forks_one_cache_write() {
+    let (Some(_), Some((model, api))) = (crate::wire::options().accel, hosted_model()) else {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    };
+    let mut host = Host::new();
+    let (source, nonce) = hosted_cell(&mut host, model, 10);
+    let copies = host.fork(source, 10).expect("fork");
+    assert!(host.kill(source));
+    for &id in &copies {
+        go(&mut host, id);
+    }
+    host.run(|_| false);
+    let (ending, said) = ended(&host, copies[0]);
+    assert_eq!(ending, Ending::Exit(0), "{said}");
+    assert!(said.starts_with("said "), "{said}");
+    for &id in &copies {
+        assert_eq!(ended(&host, id), (Ending::Exit(0), said.clone()));
+    }
+    assert_eq!(
+        api_counts(&mut host, api, &nonce),
+        "writes=1 reads=10 keys=1\n"
+    );
     assert!(host.tree().is_empty());
 }

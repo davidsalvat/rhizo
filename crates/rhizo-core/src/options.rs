@@ -163,7 +163,8 @@ fn ip_option(value: &[u8]) -> Option<IpOption> {
 /// keeps the boot kernel in its pages (`image.size_bytes`).
 const ENDPOINTS: [&[u8]; 3] = [b"echo=", b"llm=", b"accel="];
 
-fn endpoint(value: &[u8]) -> Option<([u8; 4], u16)> {
+/// The address and port of an `ADDR:PORT` option value.
+pub fn endpoint(value: &[u8]) -> Option<([u8; 4], u16)> {
     let colon = value.iter().position(|&b| b == b':')?;
     let port = number(&value[colon + 1..])?.try_into().ok()?;
     Some((ipv4(&value[..colon])?, port))

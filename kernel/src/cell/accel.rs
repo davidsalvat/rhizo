@@ -93,6 +93,9 @@ struct Session {
     grant: u32,
     /// The `Fork` request that makes it at the broker, while unanswered.
     fork: Option<u32>,
+    /// The `Append` of a turn of `max` 0 in flight, answered when its
+    /// `Charge` comes back.
+    append: Option<u32>,
 }
 
 static LINK: Global<Link> = Global::new(Link {
@@ -152,6 +155,8 @@ impl Link {
             held: s.held,
             grant: s.grant,
             fork: None,
+            // The copy waits for its source's turn in flight.
+            append: s.append,
         };
         let Some(session) = s.broker else {
             self.sessions.push(copy);
@@ -174,8 +179,10 @@ impl Link {
     }
 
     /// Sends what each session can send now: its opening, or its next
-    /// turn once the last is answered.
-    fn pump(&mut self) {
+    /// turn once the last is answered. A turn of `max` 0 asks for no
+    /// generation (design D8): its tokens are appended and it is answered
+    /// on their `Charge`, or at once when it has none.
+    fn pump(&mut self, net: &mut Net) {
         let mut sends = Vec::new();
         for s in &mut self.sessions {
             if s.turns.is_empty() || s.busy || s.opening {
@@ -195,26 +202,37 @@ impl Link {
                         rights,
                         budget,
                     };
-                    sends.push((s.domain, s.end, open));
+                    sends.push((false, s.domain, s.end, open));
                 }
                 Some(session) => {
                     let turn = s.turns.pop_front().expect("a turn waits");
+                    if turn.max == 0 && turn.tokens.is_empty() {
+                        let _ = net.answer_turn(s.end, &Answer::Tokens(Vec::new()).encode());
+                        continue;
+                    }
                     s.busy = true;
                     if !turn.tokens.is_empty() {
                         let tokens = turn.tokens;
-                        sends.push((s.domain, s.end, Request::Append { session, tokens }));
+                        let append = Request::Append { session, tokens };
+                        sends.push((turn.max == 0, s.domain, s.end, append));
                     }
-                    let params = Params {
-                        max: turn.max,
-                        temperature: 0,
-                        seed: 0,
-                    };
-                    sends.push((s.domain, s.end, Request::Generate { session, params }));
+                    if turn.max > 0 {
+                        let params = Params {
+                            max: turn.max,
+                            temperature: 0,
+                            seed: 0,
+                        };
+                        let generate = Request::Generate { session, params };
+                        sends.push((false, s.domain, s.end, generate));
+                    }
                 }
             }
         }
-        for (domain, end, r) in sends {
-            self.send(domain, end, &r);
+        for (answers, domain, end, r) in sends {
+            let id = self.send(domain, end, &r);
+            if answers && let Some(s) = self.sessions.iter_mut().find(|s| s.end == end) {
+                s.append = Some(id);
+            }
         }
     }
 
@@ -235,7 +253,7 @@ impl Link {
             for _ in s.turns.drain(..) {
                 let _ = net.answer_turn(s.end, &Answer::Failed(errno).encode());
             }
-            (s.broker, s.busy, s.opening, s.fork) = (None, false, false, None);
+            (s.broker, s.busy, s.opening, s.fork, s.append) = (None, false, false, None, None);
         }
     }
 
@@ -273,7 +291,13 @@ impl Link {
                 let _ = net.answer_turn(end, &Answer::Tokens(tokens.clone()).encode());
                 s.busy &= !done;
             }
-            Reply::Charge { mem, .. } => s.held = mem,
+            Reply::Charge { mem, .. } => {
+                s.held = mem;
+                if s.append == Some(id) {
+                    let _ = net.answer_turn(end, &Answer::Tokens(Vec::new()).encode());
+                    (s.busy, s.append) = (false, None);
+                }
+            }
             // The kernel sends no fork yet.
             Reply::Closed { .. } => {}
             Reply::Failed { failure, .. } => {
@@ -286,7 +310,7 @@ impl Link {
                     (s.opening, s.fork) = (false, None);
                 } else if s.busy {
                     let _ = net.answer_turn(end, &Answer::Failed(e).encode());
-                    s.busy = false;
+                    (s.busy, s.append) = (false, None);
                     // The rest of the turn's requests fail with it, not
                     // the fork that makes the session.
                     let fork = s.fork;
@@ -593,6 +617,7 @@ impl Host {
                 held: 0,
                 grant,
                 fork: None,
+                append: None,
             });
             Ok(())
         })
@@ -621,7 +646,7 @@ impl Host {
         let owed = with_net(|net| {
             LINK.with(|l| {
                 l.sweep(net);
-                l.pump();
+                l.pump(net);
                 if !l.io(net, at) {
                     l.lost(net, EIO);
                 }

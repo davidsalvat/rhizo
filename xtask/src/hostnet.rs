@@ -3,9 +3,9 @@
 //! reach, QEMU's user network, and a tap device each for Firecracker and
 //! Cloud Hypervisor when `sudo` allows it; and a fake model server, an
 //! HTTP chat API (design D1 of `add-reference-workloads` and of
-//! `add-agent-workload`); and `rhizo accel serve` with its fake engine, the
-//! accelerator broker the kernel reaches with `accel=` (task 1.4 of
-//! `add-accelerators`).
+//! `add-agent-workload`); and `rhizo accel serve` with its fake engine and
+//! a hosted model on a fake API server, the accelerator broker the kernel
+//! reaches with `accel=` (tasks 1.4 and 3.2 of `add-accelerators`).
 
 use crate::vmm::Vmm;
 use std::collections::BTreeMap;
@@ -107,12 +107,24 @@ pub fn guest_address(vmm: Vmm) -> &'static str {
     }
 }
 
-/// ` accel=SEEN_AS:PORT`, a fake broker listening on `bind`; empty, with a
-/// warning, when it cannot start (the kernel's accelerator tests then say
-/// they did not run).
+/// ` accel=SEEN_AS:PORT hosted=HEX api=SEEN_AS:PORT`: a broker listening
+/// on `bind` with the fake engine and a hosted model on a fake API server
+/// (task 3.2 of `add-accelerators`), the hosted model's fingerprint (its
+/// endpoint's port is chosen at start), and the fake API server, whose
+/// counts the in-kernel tests read. Empty, with a warning, when the broker
+/// cannot start (the kernel's accelerator tests then say they did not
+/// run).
 fn accel_option(bind: &str, seen_as: &str) -> String {
     match accel_broker(bind) {
-        Ok((port, _)) => format!(" accel={seen_as}:{port}"),
+        Ok(b) => format!(
+            " accel={seen_as}:{} hosted={} api={seen_as}:{}",
+            b.port,
+            b.hosted
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect::<String>(),
+            b.api
+        ),
         Err(e) => {
             eprintln!("warning: no accelerator broker: {e}");
             String::new()
@@ -120,11 +132,25 @@ fn accel_option(bind: &str, seen_as: &str) -> String {
     }
 }
 
-/// The port of `rhizo accel serve --engine fake` listening on `addr`
-/// (started once, and ended with this process), and its model's
-/// fingerprint.
-fn accel_broker(addr: &str) -> Result<(u16, [u8; 32]), String> {
-    type Brokers = BTreeMap<String, Result<(u16, [u8; 32]), String>>;
+/// A broker `xtask` started.
+#[derive(Debug, Clone, Copy)]
+struct Broker {
+    port: u16,
+    /// The fake engine's model.
+    fake: [u8; 32],
+    /// The hosted model's, and the port of its fake API server.
+    hosted: [u8; 32],
+    api: u16,
+}
+
+/// The fake API server's key: not a secret, and no real provider's.
+const FAKE_API_KEY: &str = "rhizo-fake-api-key";
+
+/// `rhizo accel serve --engine fake --engine api` listening on `addr`, its
+/// hosted model on a fake API server on `addr` (started once, and ended
+/// with this process).
+fn accel_broker(addr: &str) -> Result<Broker, String> {
+    type Brokers = BTreeMap<String, Result<Broker, String>>;
     static BROKERS: OnceLock<Mutex<Brokers>> = OnceLock::new();
     let brokers = BROKERS.get_or_init(|| Mutex::new(BTreeMap::new()));
     let mut brokers = brokers.lock().map_err(|e| e.to_string())?;
@@ -132,13 +158,20 @@ fn accel_broker(addr: &str) -> Result<(u16, [u8; 32]), String> {
         .entry(addr.to_string())
         .or_insert_with(|| {
             let rhizo = crate::control::build_rhizo()?;
+            let (url, _) = crate::fake_api::start(addr, FAKE_API_KEY, "fake-hosted-model")?;
+            let api = url.rsplit(':').next().and_then(|p| p.parse().ok());
+            let api = api.ok_or_else(|| format!("the fake API is at {url}"))?;
             let (tx, rx) = std::sync::mpsc::channel();
             let listen = format!("{addr}:0");
             // The thread that starts the broker waits for it for as long as
             // this process lives: the broker gets SIGTERM when it ends.
             thread::spawn(move || {
                 let mut cmd = Command::new(rhizo);
-                cmd.args(["accel", "serve", "--engine", "fake", "--listen", &listen])
+                cmd.args(["accel", "serve", "--listen", &listen, "--engine", "fake"])
+                    .args(["--engine", "api", "--server", &url])
+                    .args(["--model", "fake-hosted-model"])
+                    .args(["--api-key-env", "RHIZO_FAKE_API_KEY"])
+                    .env("RHIZO_FAKE_API_KEY", FAKE_API_KEY)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped());
                 // SAFETY: `prctl` is async-signal-safe and touches no memory
@@ -157,28 +190,39 @@ fn accel_broker(addr: &str) -> Result<(u16, [u8; 32]), String> {
                             .unwrap_or(());
                     }
                 };
-                let mut line = String::new();
                 let out = child.stdout.take().expect("piped");
-                let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut line);
-                // `broker: model HEX on ADDR:PORT`
-                let port = line
-                    .trim_end()
-                    .rsplit(':')
-                    .next()
-                    .and_then(|p| p.parse().ok());
-                let model = line
-                    .strip_prefix("broker: model ")
-                    .and_then(|rest| rest.get(..64))
-                    .and_then(|hex| {
-                        let mut out = [0u8; 32];
-                        for (i, o) in out.iter_mut().enumerate() {
-                            *o = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
-                        }
-                        Some(out)
-                    });
-                let said = port
-                    .zip(model)
-                    .ok_or_else(|| format!("the broker said {line:?}"));
+                let mut out = std::io::BufReader::new(out);
+                // `broker: model HEX on ADDR:PORT`, one line per engine.
+                let mut line = || {
+                    let mut line = String::new();
+                    let _ = std::io::BufRead::read_line(&mut out, &mut line);
+                    let port = line
+                        .trim_end()
+                        .rsplit(':')
+                        .next()
+                        .and_then(|p| p.parse().ok());
+                    let model = line
+                        .strip_prefix("broker: model ")
+                        .and_then(|rest| rest.get(..64))
+                        .and_then(|hex| {
+                            let mut out = [0u8; 32];
+                            for (i, o) in out.iter_mut().enumerate() {
+                                *o = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+                            }
+                            Some(out)
+                        });
+                    port.zip(model)
+                        .ok_or_else(|| format!("the broker said {line:?}"))
+                };
+                let said = line().and_then(|(port, fake)| {
+                    let (_, hosted) = line()?;
+                    Ok(Broker {
+                        port,
+                        fake,
+                        hosted,
+                        api,
+                    })
+                });
                 let _ = tx.send(said);
                 let _ = child.wait();
             });
@@ -190,14 +234,16 @@ fn accel_broker(addr: &str) -> Result<(u16, [u8; 32]), String> {
 /// `(session_open_us, token_rtt_us)` of the fake broker called directly
 /// from the host over its loopback (design D13 of `add-accelerators`):
 /// what the `accel bench` cell times through Rhizo, timed the same way.
-/// A first session held; then 50 times a session opened and given an
-/// empty `Generate` (as the kernel opens a session at its first turn),
+/// A first session held; then 50 times a session opened (as the kernel
+/// opens a session at its first turn, answering an empty one once open),
 /// then closed; then 200 turns of one token appended and one generated,
 /// sent together as the kernel sends them. Each figure the minimum over 5
 /// rounds of each round's median.
 pub fn accel_direct() -> Result<(f64, f64), String> {
     use rhizo_accel::frame::{Header, Params, Reply, Request};
-    let (port, model) = accel_broker("127.0.0.1")?;
+    let Broker {
+        port, fake: model, ..
+    } = accel_broker("127.0.0.1")?;
     let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
     s.set_nodelay(true).map_err(|e| e.to_string())?;
     s.set_read_timeout(Some(Duration::from_secs(10)))
@@ -262,7 +308,6 @@ pub fn accel_direct() -> Result<(f64, f64), String> {
     for _ in 0..50 {
         let t0 = std::time::Instant::now();
         let session = exchange(std::slice::from_ref(&open))?.ok_or("no session")?;
-        exchange(&[generate(session, 0)])?;
         opens.push(t0.elapsed().as_nanos() as u64);
         exchange(&[Request::Close { session }])?;
     }

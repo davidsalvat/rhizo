@@ -13,12 +13,17 @@
 //!   4,096 tokens that generates none, prints `ready`, then at once a
 //!   turn (max 8; token 5) and prints `tokens T...`: the host forks it
 //!   there, whether its turn is sent yet or not;
+//! - `hosted LABEL`: opens a session on its handle `LABEL`, on a hosted
+//!   model whose tokens are bytes, sends a turn of a long prompt that
+//!   generates none (max 0), starting with 16 random hex digits, prints
+//!   `ready HEX` with them, waits for a line on its standard input (the
+//!   host forks it there), then a turn with neither tokens nor `max`,
+//!   then a turn (max 8; `Copy?`), and prints `said TEXT`;
 //! - `bench LABEL`: times its turns (change `add-accelerators`, task
 //!   1.6) and prints `open_ns=N token_ns=N`: a first session held open
 //!   (the kernel keeps its connection to the broker while one is), then
 //!   [`OPENS`] times a second session opened, answering a first empty
-//!   turn (max 0, no tokens: the broker's `Open` and `Generate`) and
-//!   closed, and [`TOKENS`] one-token turns (max 1; one token) on the
+//!   turn (max 0, no tokens: the broker's `Open` alone) and closed, and [`TOKENS`] one-token turns (max 1; one token) on the
 //!   first; each figure the minimum over [`ROUNDS`] rounds of each
 //!   round's median;
 //! - `none LABEL PORT ADDR`: opens `/run/rhizo/accel/LABEL` and connects a
@@ -143,6 +148,53 @@ fn fork(label: &[u8]) {
     print_tokens(b"tokens", &out[..8]);
 }
 
+/// Bytes of the prompt `hosted` sends before forks share it.
+const PROMPT: usize = 800;
+
+fn hosted(label: &[u8]) {
+    let fd = open(label);
+    check(fd >= 0, "open a session");
+    let fd = fd as usize;
+    let mut random = [0u8; 8];
+    let got = syscall(nr::GETRANDOM, [random.as_mut_ptr() as usize, 8, 0, 0, 0, 0]);
+    check(got == 8, "getrandom");
+    let mut prompt = [0u32; PROMPT];
+    let text = b" A long shared prompt.";
+    for (i, t) in prompt.iter_mut().enumerate() {
+        *t = match i {
+            0..16 => {
+                u32::from(b"0123456789abcdef"[usize::from(random[i / 2] >> (4 * (i % 2))) & 15])
+            }
+            _ => u32::from(text[i % text.len()]),
+        };
+    }
+    let mut out = [0u32; 1024];
+    check(turn(fd, 0, &prompt, &mut out) == Ok(0), "the prompt");
+    print(b"ready ");
+    let mut nonce = [0u8; 16];
+    for (n, &t) in nonce.iter_mut().zip(&prompt) {
+        *n = t as u8;
+    }
+    print(&nonce);
+    print(b"\n");
+    let mut line = [0u8; 8];
+    check(
+        syscall(nr::READ, [0, line.as_mut_ptr() as usize, 8, 0, 0, 0]) > 0,
+        "go",
+    );
+    check(turn(fd, 0, &[], &mut out) == Ok(0), "an empty turn");
+    let copy = b"Copy?".map(u32::from);
+    let n = turn(fd, 8, &copy, &mut out);
+    check(matches!(n, Ok(1..)), "an answer");
+    let mut said = [0u8; 8];
+    for (s, &t) in said.iter_mut().zip(&out[..n.unwrap_or(0)]) {
+        *s = t as u8;
+    }
+    print(b"said ");
+    print(&said[..n.unwrap_or(0).min(8)]);
+    print(b"\n");
+}
+
 /// Sessions `bench` opens, and one-token turns it takes.
 const OPENS: usize = 50;
 const TOKENS: usize = 200;
@@ -226,6 +278,7 @@ fn main() -> i32 {
     match arg(1) {
         Some(b"chat") => chat(label),
         Some(b"fork") => fork(label),
+        Some(b"hosted") => hosted(label),
         Some(b"bench") => bench(label),
         Some(b"none") => none(
             label,
