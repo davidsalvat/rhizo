@@ -296,6 +296,27 @@ pub trait AcceleratorLink {
   server) and fetches a tiny GGUF model so llama.cpp runs **on the CPU in
   CI**, which tests a real engine's slot save and restore without a GPU.
 
+What phase A pins (task 1.3):
+
+- **llama.cpp** `b13000` (MIT), its CPU builds for Linux x86_64 and
+  AArch64 as released (`llama-b13000-bin-ubuntu-{x64,arm64}.tar.gz`), by
+  SHA-256 in `xtask/src/tools.rs`. It runs as a separate program; no
+  llama.cpp code is vendored or linked.
+- **The model**: `stories260K.gguf` (1.2 MB, a 512-token vocabulary), from
+  llama2.c's tinyllamas by Andrej Karpathy (MIT), as GGUF in ggml-org's
+  models at a fixed commit, by SHA-256. It is the smallest model
+  `llama-server` runs, and it is enough to exercise the adapter (tokens,
+  prompt cache, prefill counts, refusals).
+- **No new crate dependency.** The adapter writes HTTP/1.1 by hand over a
+  TCP stream (a local server, one request per connection), reads JSON
+  with `serde_json` (already in `cli`), and hashes the weights with the
+  SHA-256 `cli` already has for its audit log. A GGUF file gives the
+  fingerprint's three parts: the whole file's digest for the weights, the
+  digest of its `tokenizer.*` entries for the tokenizer, and the layout
+  from its architecture's entries (KV in `f16`, `llama-server`'s default).
+- The host test runs with `RHIZO_LLAMA` set, which CI's quick job sets,
+  so that pull requests that touch only `cli/` run it too.
+
 | Piece | Host-testable | In-QEMU without GPU | Needs a GPU |
 |---|---|---|---|
 | `rhizo-accel` protocol, budgets, KV container, index, tiers | Yes | — | — |

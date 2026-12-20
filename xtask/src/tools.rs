@@ -4,7 +4,8 @@
 //! Overrides: `RHIZO_FIRECRACKER`, `RHIZO_CLOUD_HYPERVISOR` and
 //! `RHIZO_REFERENCE_KERNEL` point at local files instead of downloading.
 //! Node.js is downloaded only when `RHIZO_NODE` is set (change
-//! `add-node-workload`).
+//! `add-node-workload`), llama.cpp's server and its tiny model only when
+//! `RHIZO_LLAMA` is (change `add-accelerators`).
 
 use crate::Result;
 use crate::arch::{self, Arch};
@@ -119,6 +120,137 @@ pub fn node() -> Result<PathBuf> {
         let _ = fs::remove_dir_all(dir.join(top));
     }
     Ok(binary)
+}
+
+/// The pinned llama.cpp release (MIT): its CPU build of `llama-server`,
+/// run as a program of its own, never linked (change `add-accelerators`).
+pub const LLAMA_VERSION: &str = "b13000";
+
+/// llama.cpp's CPU build for the host's architecture: a directory of
+/// programs and the libraries they find next to them.
+fn llama_artifact() -> Result<Artifact> {
+    Ok(match std::env::consts::ARCH {
+        "x86_64" => Artifact {
+            file: "llama-b13000-bin-ubuntu-x64.tar.gz",
+            url: "https://github.com/ggml-org/llama.cpp/releases/download/b13000/llama-b13000-bin-ubuntu-x64.tar.gz",
+            sha256: "a36d4c8c7e7cd80f6bef6d99289a6141d5adc6810c3854eaf3e0fe193179ed7a",
+        },
+        "aarch64" => Artifact {
+            file: "llama-b13000-bin-ubuntu-arm64.tar.gz",
+            url: "https://github.com/ggml-org/llama.cpp/releases/download/b13000/llama-b13000-bin-ubuntu-arm64.tar.gz",
+            sha256: "73e2bfccacd7c951a93fb56d5d068c8600710b2347c72c47556414d849de1a5a",
+        },
+        other => return Err(format!("no llama.cpp build for {other}")),
+    })
+}
+
+/// The smallest model `llama-server` runs: llama2.c's `stories260K`
+/// (MIT, Andrej Karpathy's tinyllamas), as GGUF from ggml-org's models at
+/// a fixed commit; 1.2 MB, a 512-token vocabulary.
+const TINY_MODEL: Artifact = Artifact {
+    file: "stories260K.gguf",
+    url: "https://huggingface.co/ggml-org/models/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories260K.gguf",
+    sha256: "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d",
+};
+
+/// The `llama-server` of [`LLAMA_VERSION`], unmodified from its archive,
+/// its `LICENSE` next to it.
+pub fn llama_server() -> Result<PathBuf> {
+    let dir = dir()?.join(format!("llama-{LLAMA_VERSION}-{}", std::env::consts::ARCH));
+    let server = dir.join(format!("llama-{LLAMA_VERSION}/llama-server"));
+    if !server.exists() {
+        let archive = fetch(&llama_artifact()?)?;
+        fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        run(Command::new("tar")
+            .arg("-xzf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&dir))?;
+    }
+    if !server.exists() {
+        return Err(format!(
+            "unexpected llama.cpp archive layout: no {}",
+            server.display()
+        ));
+    }
+    Ok(server)
+}
+
+/// The tiny GGUF model `llama-server` runs in tests.
+pub fn tiny_model() -> Result<PathBuf> {
+    fetch(&TINY_MODEL)
+}
+
+/// A `llama-server` running a model on the CPU, on a free local port,
+/// stopped when dropped.
+#[derive(Debug)]
+pub struct LlamaServer {
+    child: std::process::Child,
+    /// `http://127.0.0.1:<port>`.
+    pub url: String,
+}
+
+impl LlamaServer {
+    /// Starts the pinned `llama-server` on `model` (one slot, a
+    /// 1024-token context) and waits until it serves.
+    pub fn start(model: &Path) -> Result<Self> {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .map_err(|e| format!("no free port: {e}"))?
+            .port();
+        let log = dir()?.join(format!("llama-server-{port}.log"));
+        let out = fs::File::create(&log).map_err(|e| format!("cannot create log: {e}"))?;
+        let err = out.try_clone().map_err(|e| e.to_string())?;
+        let child = Command::new(llama_server()?)
+            .arg("-m")
+            .arg(model)
+            .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+            .args(["-c", "1024", "-np", "1", "-t", "2", "--no-webui"])
+            .stdout(out)
+            .stderr(err)
+            .spawn()
+            .map_err(|e| format!("cannot start llama-server: {e}"))?;
+        let mut server = Self {
+            child,
+            url: format!("http://127.0.0.1:{port}"),
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
+            if let Ok(Some(status)) = server.child.try_wait() {
+                let text = fs::read_to_string(&log).unwrap_or_default();
+                return Err(format!("llama-server exited with {status}:\n{text}"));
+            }
+            if healthy(port) {
+                return Ok(server);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Err(format!(
+            "llama-server not ready in 60 s; see {}",
+            log.display()
+        ))
+    }
+}
+
+impl Drop for LlamaServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Whether `/health` on `port` answers 200.
+fn healthy(port: u16) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    let mut reply = Vec::new();
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .and_then(|()| stream.read_to_end(&mut reply))
+        .is_ok()
+        && reply.starts_with(b"HTTP/1.1 200")
 }
 
 /// The tools directory, created if needed.

@@ -101,6 +101,12 @@ jobs:
     if: needs.changes.outputs.class != 'docs'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      # Downloads the pinned llama.cpp CPU build and tiny model
+      # (xtask/src/tools.rs, 25 MB) and runs the broker's host test against
+      # `llama-server` (change `add-accelerators`); here, so that pull
+      # requests touching only `cli/` run it too.
+      RHIZO_LLAMA: "1"
     permissions:
       contents: read
       # To cancel the run when these checks fail.
