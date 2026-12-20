@@ -473,7 +473,7 @@ impl Host {
 
     /// When the card is polled: the broker's replies to the sessions, and
     /// what they can send next. Polled more often while the broker owes a
-    /// reply.
+    /// reply; the connection closes once no session is left.
     pub(super) fn poll_accel(&mut self) {
         if !ACTIVE.load(Ordering::Relaxed) {
             return;
@@ -488,7 +488,13 @@ impl Host {
                 if !l.io(net, at) {
                     l.lost(net, EIO);
                 }
-                if l.sessions.is_empty() && l.waiting.is_empty() {
+                if l.sessions.is_empty() && l.waiting.is_empty() && l.out.is_empty() {
+                    // Nothing open, nothing owed: the connection closes, and
+                    // the next session opens another.
+                    if let Some(h) = l.socket.take() {
+                        net.release(h);
+                    }
+                    (l.connected, l.inbound) = (false, Vec::new());
                     ACTIVE.store(false, Ordering::Relaxed);
                 }
                 !l.waiting.is_empty() || !l.out.is_empty()

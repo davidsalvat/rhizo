@@ -317,6 +317,28 @@ What phase A pins (task 1.3):
 - The host test runs with `RHIZO_LLAMA` set, which CI's quick job sets,
   so that pull requests that touch only `cli/` run it too.
 
+What task 1.4 builds of it:
+
+- **The link** is the kernel's own TCP connection through the network
+  card (network 0, which reaches every address) to `accel=ADDR:PORT` on
+  the command line; the card is already behind `rhizo-hal`'s network
+  link, so `AcceleratorLink` waits for vsock. A cell never reaches the
+  broker: the broker's address is the host's, in the deny floor, and not
+  carved out of it.
+- **A session** is the channel an open of `/run/rhizo/accel/<label>`
+  gives; the kernel holds its other end (`rhizo-net`, as it holds a
+  cell's kernel endpoint). One message is one turn, `max:u32` then the
+  token ids (`u32`, little endian); one message answers it, `0:u32` then
+  the tokens, or a Linux error number alone (`EDQUOT` over a budget,
+  `EIO` when the broker is gone or sends garbage). Turns are taken where
+  kernel-endpoint requests are, between slices, never on the switch
+  path; the broker's replies are read when the card is polled, every
+  100 µs while one is owed.
+- **The model** is the first the handle lists, until a turn can name one.
+- **`accel.sessions`** is checked at the open (`EDQUOT`, in `rhizo-abi`);
+  **`accel.mem`** is the budget the kernel gives the broker for a new
+  session: the handle's, less what its other sessions hold.
+
 | Piece | Host-testable | In-QEMU without GPU | Needs a GPU |
 |---|---|---|---|
 | `rhizo-accel` protocol, budgets, KV container, index, tiers | Yes | — | — |
