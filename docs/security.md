@@ -900,7 +900,7 @@ isolates, and two agents that must not collude belong in two domains.
 | 12 | Template and snapshot frames | — | Sole-owner writes | **Eliminated**: only published templates have copies in several domains, and they keep their frames until their last copy ends | `template_dropped_under_two_domains` |
 | 13 | Frames of host forks | — | Same | Within a domain: accepted | — |
 | 14 | Free 2 MiB blocks | — | Large-page fallback | **Accepted** | — |
-| 15 | CPUs and scheduler | — | **High** | **Accepted, measured**: `covert.cpu_bps` below; exclusive CPU sets (D17) take it out | `exclusive_sets_hold` |
+| 15 | CPUs and scheduler | — | **High** | **Accepted, measured**: `covert.cpu_bps` below; exclusive CPU sets (D17) take the scheduler out of it, not the host cores the vCPUs share (`covert.cpu_sets_bps`) | `exclusive_sets_hold` |
 | 16 | Caches, TLB, predictors, memory bus | — | High | Out of scope (O3); CPU sets reduce private-cache sharing | — |
 | 17 | `CNTVCT_EL0`, `rdtsc` | — | The stopwatch | **Accepted** | — |
 | 18 | Monotonic and real time | — | — | No channel: no cell changes them | — |
@@ -933,26 +933,31 @@ decoded (`(1 - H(p))` bits per period, `p` the share of wrong bits over
 100; 25 bits per second when every bit is right), first with both on one
 CPU, then with an exclusive set of one CPU each (`covert.cpu_sets_bps`).
 
-| Measured (4 vCPUs, x86_64, QEMU `microvm`) | `covert.cpu_bps` (one CPU shared) | `covert.cpu_sets_bps` (exclusive sets) |
+| Measured (4 vCPUs, x86_64, KVM, `bench.yml` on `main`, 3b1cd95) | `covert.cpu_bps` (one CPU shared) | `covert.cpu_sets_bps` (exclusive sets) |
 |---|---|---|
-| Without KVM (TCG, vCPU threads not pinned, 4-CPU host) | 10.4 (14 % of bits wrong) | 11.1 |
+| QEMU `microvm` | 11.8 (12 % of bits wrong) | 11.8 (12 %) |
+| QEMU `q35` | 13.3 (10 %) | 11.1 (13 %) |
+| Firecracker | 12.5 (11 %) | 8.0 (18 %) |
+| Cloud Hypervisor | 11.8 (12 %) | 11.1 (13 %) |
+| Without KVM (TCG, QEMU `microvm`, the first figures) | 10.4 (14 %) | 11.1 (13 %) |
 
-These are the first figures, from emulation; `bench.yml` measures both
-under KVM on every run on `main`, and this table is to be replaced by
-those. What they show already:
+Medians of three runs; `bench.yml` measures both on every run on `main`.
+What they show:
 
-- On a shared CPU the channel works: about 10 bits per second with this
+- On a shared CPU the channel works: about 12 bits per second with this
   crude sender, against the 25 its period allows. A better coder (shorter
   periods, error correction) gets more; the literature reports hundreds
   to thousands of bits per second for contention channels.
 - Exclusive sets take the kernel's scheduler out of it (no cell of
-  another domain runs on a set's CPU, `exclusive_sets_hold`), but under
-  emulation they did not lower the figure: the vCPUs are threads of the
-  host, and a spinning vCPU slows its neighbour through the host's cores
-  and caches. That is the hardware sharing D17 leaves to the VMM (each
-  vCPU pinned to a physical core of its own, `rhizo up --pin`); whether
-  pinned vCPUs under KVM bring the figure to noise is what the KVM runs
-  must show.
+  another domain runs on a set's CPU, `exclusive_sets_hold`), but they
+  lower the figure little, under KVM as under emulation: 8 to 12 bits per
+  second remain. A spinning vCPU still slows its neighbour through the
+  host's cores and caches. That is the hardware sharing D17 leaves to the
+  VMM (each vCPU pinned to a physical core of its own, `rhizo up
+  --pin`). The CI runners cannot show what pinning removes: their 4 CPUs
+  are themselves virtual and all taken by the guest's 4 vCPUs. Measuring
+  it needs a dedicated host and is an open question of the design (D17);
+  until then, count sets as narrowing the CPU channel, not closing it.
 
 Inside one VM, colluding agents in different domains can still signal
 each other slowly through timing; they cannot gain reach, handles or

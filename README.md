@@ -183,10 +183,10 @@ on the same machine with the same timing method.
 
 | VMM | Rhizo median (ms) | Rhizo p90 (ms) | Linux median (ms) | Linux p90 (ms) | Runs |
 |---|---:|---:|---:|---:|---:|
-| Firecracker | 5.6 | 6.4 | 144.2 | 150.1 | 20 |
-| Cloud Hypervisor | 6.5 | 9.2 | 75.9 | 80.4 | 20 |
-| QEMU microvm | 38.4 | 40.4 | — | — | 20 |
-| QEMU q35 | 47.7 | 51.4 | 129.0 | 135.8 | 20 |
+| Firecracker | 8.3 | 9.4 | 193.9 | 198.0 | 20 |
+| Cloud Hypervisor | 11.2 | 17.0 | 100.3 | 114.1 | 20 |
+| QEMU microvm | 42.1 | 42.8 | — | — | 20 |
+| QEMU q35 | 61.1 | 64.3 | 177.7 | 180.3 | 20 |
 
 ### A cell against a Linux process, in the same kind of VM
 
@@ -194,10 +194,10 @@ Same machine, same run. Rhizo runs inside Firecracker, and so does the Linux gue
 
 | Operation | Rhizo cell | Linux process, same VM | Linux process, host |
 |---|---:|---:|---:|
-| The `fork` call, holding 50 MiB written | 1.4 µs | 58.8 µs | 1.01 ms |
-| Fork, then the child writes all 50 MiB and exits | 1.98 ms | 12.92 ms | 25.30 ms |
-| Start a program and run it to its exit (`hello`) | 6.6 µs | 416.9 µs | 104.6 µs |
-| Resume a suspended 8 MiB program: lazy / eager (CRIU on the host) | 0.8 µs / 150.1 µs | — | 3.87 ms (CRIU) |
+| The `fork` call, holding 50 MiB written | 1.8 µs | 88.9 µs | 868.3 µs |
+| Fork, then the child writes all 50 MiB and exits | 3.81 ms | 24.30 ms | 23.65 ms |
+| Start a program and run it to its exit (`hello`) | 4.5 µs | 602.8 µs | 100.4 µs |
+| Resume a suspended 8 MiB program: lazy / eager (CRIU on the host) | 1.1 µs / 587.6 µs | — | 3.00 ms (CRIU) |
 
 ### Whole VMs and sandboxes, for scale
 
@@ -205,8 +205,8 @@ A microVM or a sandbox starts or restores a whole environment (a VM, or a sandbo
 
 | Operation | Rhizo cell | Firecracker microVM | gVisor sandbox |
 |---|---:|---:|---:|
-| Start a program and run it to its exit (`hello`) | 6.6 µs | 144.17 ms | 61.07 ms |
-| Resume a suspended environment until it runs (eager for the cell) | 150.1 µs | 3.47 ms | 87.28 ms |
+| Start a program and run it to its exit (`hello`) | 4.5 µs | 193.94 ms | 69.35 ms |
+| Resume a suspended environment until it runs (eager for the cell) | 587.6 µs | 3.76 ms | 92.44 ms |
 
 ### A real interpreter
 
@@ -214,29 +214,29 @@ CPython (static, 3.13.18) answering one agent tool call (`cells/python/agent_dem
 
 | Started | Rhizo cell | Linux process |
 |---|---:|---:|
-| Cold, from its executable (interpreter start, imports, warm-up) | 13.51 ms | 14.66 ms |
-| Forked from an interpreter frozen (cell) or kept (process) after the warm-up | 2.48 ms (5.5× faster) | 3.26 ms |
+| Cold, from its executable (interpreter start, imports, warm-up) | 17.31 ms | 18.65 ms |
+| Forked from an interpreter frozen (cell) or kept (process) after the warm-up | 3.83 ms (4.5× faster) | 5.61 ms |
 
 MicroPython (static, v1.24.1) answering one request (`cells/python/rhizo_demo.py`, imported from the cell's own files), in a cell in Firecracker:
 
 | Started | Time |
 |---|---:|
-| Cold, from its executable (interpreter start, imports, warm-up) | 2.69 ms |
-| Forked from a template frozen after the warm-up | 289.9 µs (9.3× faster) |
+| Cold, from its executable (interpreter start, imports, warm-up) | 3.47 ms |
+| Forked from a template frozen after the warm-up | 486.2 µs (7.1× faster) |
 
 numpy and its OpenBLAS, installed from their PyPI wheels into a dynamically linked CPython, computing on arrays (`cells/python/numpy_demo.py`: a linear solve, a ufunc, a matrix product), in a cell and as a Linux process in the same Firecracker VM:
 
 | Started | Rhizo cell | Linux process |
 |---|---:|---:|
-| Cold (interpreter start, `import numpy`, compute) | 48.60 ms | 44.98 ms |
-| Forked from an interpreter frozen (cell) or kept (process) after `import numpy` | 9.87 ms (4.9× faster) | 9.01 ms |
+| Cold (interpreter start, `import numpy`, compute) | 65.84 ms | 61.41 ms |
+| Forked from an interpreter frozen (cell) or kept (process) after `import numpy` | 14.81 ms (4.4× faster) | 16.15 ms |
 
 Node.js (the official build, dynamically linked, run unmodified with `--jitless`) answering one agent tool call (`cells/node/demo.js`), in a cell and as a Linux process in the same Firecracker VM (Node.js cannot fork itself, so the process has no warm row):
 
 | Started | Rhizo cell | Linux process |
 |---|---:|---:|
-| Cold, from its executable (`ld.so`, V8 start-up, warm-up) | 30.31 ms | 28.52 ms |
-| Forked from Node.js frozen after its warm-up | 4.17 ms (7.3× faster) | — |
+| Cold, from its executable (`ld.so`, V8 start-up, warm-up) | 40.20 ms | 39.65 ms |
+| Forked from Node.js frozen after its warm-up | 6.36 ms (6.3× faster) | — |
 
 ### Both architectures, in instructions
 
@@ -244,14 +244,20 @@ Retired instructions per operation, counted under QEMU with `-icount` (the same 
 
 | Operation | x86_64 | AArch64 |
 |---|---:|---:|
-| Switch between two cells | 875 | 817 |
-| Create the `hello` cell | 28,077 | 21,712 |
-| Run `hello` from start to exit | 88,401 | 94,336 |
-| Fork a cell holding 50 MiB | 7,010 | 7,696 |
-| A static glibc program, cold | 35,246,162 | 36,519,376 |
-| The same, forked from a warm template | 76,819 | 73,792 |
+| One system call round trip (`getpid`) | 335 | 279 |
+| Switch between two cells | 858 | 744 |
+| Create the `hello` cell | 8,303 | 6,037 |
+| Run `hello` from start to exit | 58,979 | 72,317 |
+| Fork a cell holding 50 MiB | 3,047 | 3,008 |
+| Suspend an 8 MiB cell | 2,213,817 | 2,206,777 |
+| Resume it, lazily | 2,746 | 2,686 |
+| Resume it, eagerly | 1,067,956 | 1,328,391 |
+| Pipe round trip | 1,664 | 1,502 |
+| Loopback TCP round trip | 7,322 | 6,991 |
+| A static glibc program, cold | 35,243,187 | 36,516,387 |
+| The same, forked from a warm template | 66,833 | 65,127 |
 
-Environment: `ci`, KVM: yes, measured 2026-11-21. Regenerate with
+Environment: `ci`, KVM: yes, measured 2026-12-20. Regenerate with
 `cargo xtask bench --readme`.
 <!-- bench:end -->
 
@@ -348,10 +354,9 @@ and what is still open: [`docs/security.md`](docs/security.md).
   </picture>
 </p>
 
-Being built ([`docs/cell-hierarchy.md`](docs/cell-hierarchy.md)): agents
-that live in families, each family walled off from the others. Its four
-phases are in, and the change is closing: only the timed covert-channel
-figures on KVM are left. What is in:
+Built ([`docs/cell-hierarchy.md`](docs/cell-hierarchy.md)): agents that
+live in families, each family walled off from the others, in four
+phases:
 
 - **Phase 1:** the cell tree, whose roots each start a domain with its own
   identifiers; budgets carved from the parent; a private loopback network
@@ -375,7 +380,7 @@ child cells from a signed catalogue, as each task needs them.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/hierarchy-dark.svg">
-    <img src="docs/img/hierarchy.svg" alt="Being built: the cell hierarchy; the tree, its domains, budgets, egress policies, CPU shares by weight, the audit log, handles, channels, shared views and cells creating cells are in, and the change is closing. The host is the root; each of its children roots a domain. In domain 1, agent A (egress to the model only, 1 GiB and 8 cells) has two children with no egress, tools and a python module, each reached over a channel. In domain 2, agent B (allowlist egress, 512 MiB and 4 cells) has a worker child. A wall separates the domains. Authority flows down; budgets are carved from the parent; there is no shared loopback, files or counters between domains; egress is checked on every socket and only narrowed, by default none; handles carry rights that only shrink. Timing channels on shared CPUs remain, listed and measured." width="800">
+    <img src="docs/img/hierarchy.svg" alt="Built: the cell hierarchy; the tree, its domains, budgets, egress policies, CPU shares by weight, the audit log, handles, channels, shared views and cells creating cells. The host is the root; each of its children roots a domain. In domain 1, agent A (egress to the model only, 1 GiB and 8 cells) has two children with no egress, tools and a python module, each reached over a channel. In domain 2, agent B (allowlist egress, 512 MiB and 4 cells) has a worker child. A wall separates the domains. Authority flows down; budgets are carved from the parent; there is no shared loopback, files or counters between domains; egress is checked on every socket and only narrowed, by default none; handles carry rights that only shrink. Timing channels on shared CPUs remain, listed and measured." width="800">
   </picture>
 </p>
 
@@ -420,10 +425,10 @@ any AI coding agent, or none, are welcome.
 
 Good first areas:
 
-- **Review the designs** of the cell hierarchy, being built, and of modules
-  ([`add-cell-hierarchy`](openspec/changes/add-cell-hierarchy/),
-  [`add-cell-modules`](openspec/changes/add-cell-modules/)) before they are
-  built.
+- **Review the design** of modules
+  ([`add-cell-modules`](openspec/changes/add-cell-modules/)) before it is
+  built, and that of the cell hierarchy it builds on
+  ([`add-cell-hierarchy`](openspec/changes/archive/2026-12-20-add-cell-hierarchy/), built).
 - **Run your own agent or program in a cell** and report what breaks: a
   missing Linux system call is a well-scoped change.
 - **Measure on real hardware**, an ARM64 machine above all

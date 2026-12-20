@@ -58,7 +58,7 @@
 <line x1="24" y1="496" x2="776" y2="496" stroke="#6e7681" stroke-width="1"/>
 <g transform="translate(30 512) scale(0.833333)" fill="none" stroke="#63d4a0" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l5 5L20 6.5"/></g>
 <text x="60" y="519" font-size="14" fill="#e6edf3" font-weight="700">31 findings so far</text>
-<text x="60" y="538" font-size="12.5" fill="#9ba7b3">27 fixed, 1 worked around</text>
+<text x="60" y="538" font-size="12.5" fill="#9ba7b3">30 fixed, 1 worked around</text>
 <g transform="translate(284 512) scale(0.833333)" fill="none" stroke="#63d4a0" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5l5 5L20 6.5"/></g>
 <text x="314" y="519" font-size="14" fill="#e6edf3" font-weight="700">Fuzzers, hostile cells</text>
 <text x="314" y="538" font-size="12.5" fill="#9ba7b3">calls, snapshots, frames</text>

@@ -636,7 +636,7 @@ def security(t):
             "defensively; the VMM and hardware are trusted. The kernel defends with "
             "privilege levels and own address spaces, quotas, KPTI, E0PD, eager FP/SIMD switching, SMEP, SMAP "
             "and PAN, write-or-execute pages, and zeroed memory. Three internal reviews "
-            "and the fixes since then dealt with 28 findings and fuzzers keep them fixed; an external audit is scoped "
+            "and the fixes since then dealt with 31 findings and fuzzers keep them fixed; an external audit is scoped "
             "but not done yet.")
     heading(s, "Who is trusted, and what stands in the way")
     # Untrusted inputs.
@@ -677,7 +677,7 @@ def security(t):
     s.text(426, 462, "trusted, out of scope", 12.5, fill=t["muted"])
     # Assurance.
     s.line(24, 496, 776, 496, color=t["boxline"], arrow=False, sw=1)
-    items = [("check", "28 findings so far", "27 fixed, 1 worked around", t["accent"]),
+    items = [("check", "31 findings so far", "30 fixed, 1 worked around", t["accent"]),
              ("check", "Fuzzers, hostile cells", "calls, snapshots, frames", t["accent"]),
              ("eye", "External audit", "scoped, not done yet", t["warn"])]
     for i, (ic, a, b, c) in enumerate(items):
@@ -692,10 +692,10 @@ def security(t):
 
 # ---------------------------------------------------------------- hierarchy
 def hierarchy(t):
-    s = Svg(t, 560, "Being built: the cell hierarchy",
-            "Being built: the tree, its domains, budgets, egress policies, CPU shares by "
-            "weight and the audit log are in; channels and handles come next. The host "
-            "is the root; each of its children roots a "
+    s = Svg(t, 560, "Built: the cell hierarchy",
+            "Built: the tree, its domains, budgets, egress policies, CPU shares by "
+            "weight, the audit log, handles, channels, shared views and cells creating "
+            "cells. The host is the root; each of its children roots a "
             "domain. Agent A, with egress to the model only and a budget of 1 GiB and 8 "
             "cells, has two children with no egress: tools, reached over a channel, and "
             "a python module. Agent B has an allowlist egress policy and a worker child. "
@@ -703,7 +703,7 @@ def hierarchy(t):
             "files, no counters; only slow timing channels remain, measured. Handles carry "
             "rights that can only shrink.")
     heading(s, "Agents in families, walled from each other")
-    tagline(s, 776, 20, "being built")
+    tagline(s, 776, 20, "built", kind="built")
     # Host.
     s.rect(330, 74, 140, 42, t["box"], t["boxline"], rx=21)
     icon(s, "user", 362, 95, 18, t["text"])

@@ -2218,6 +2218,34 @@ domain by domain.
   the colluder cells of task 1.12: it needs a sender and a receiver cell
   and a benchmark of its own in `cargo xtask bench`.
 
+**As built (task 1.13).** `bench.yml` measures both figures under KVM on
+every run on `main`, on all four VMMs, in a guest of 4 vCPUs on a runner
+of 4 CPUs. In run 50575747807 (3b1cd95), medians of three runs each:
+
+| VMM | `covert.cpu_bps` (one CPU shared) | `covert.cpu_sets_bps` (CPUs 2 and 3, one each) |
+|---|---|---|
+| QEMU `microvm` | 11.8 (12 % of bits wrong) | 11.8 (12 %) |
+| QEMU `q35` | 13.3 (10 %) | 11.1 (13 %) |
+| Firecracker | 12.5 (11 %) | 8.0 (18 %) |
+| Cloud Hypervisor | 11.8 (12 %) | 11.1 (13 %) |
+
+Sets take the kernel's scheduler out of the channel (`exclusive_sets_hold`)
+but leave most of it: the sender's spinning vCPU still slows the
+receiver's through what the host shares, as under TCG. The runner gives
+no way to tell how much of that pinning would remove: its 4 CPUs are
+themselves virtual CPUs (GitHub's hosted runners are virtual machines,
+so the guest runs under nested KVM), the guest's 4 vCPUs take all of them, and `cargo xtask bench` does not pin
+them, so no vCPU there has a physical core of its own. The same run
+passes the timed gate (`cargo xtask bench --env ci --check`), with
+`net.tcp_rtt_rules_us` (16 rules) within 1 % of `net.tcp_rtt_us` and
+`cell.parallel_sets_us` within the spread of `cell.parallel_us`.
+
+**Open question.** Whether vCPUs pinned each to a physical core with no
+shared sibling (`rhizo up --pin`) bring `covert.cpu_sets_bps` down to
+noise. It needs a dedicated host, which the project's CI does not have;
+until it is measured, `docs/security.md` reports sets as not closing the
+CPU channel, only narrowing what shares it.
+
 ## D18. Audit log
 
 Operators must be able to say after the fact who granted what to whom,
