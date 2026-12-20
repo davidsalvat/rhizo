@@ -1,6 +1,7 @@
 //! The tree section of format version 11 (design D13 and D22 of
 //! `add-cell-hierarchy`): a cell's place in the cell tree, its policies and
-//! what tells its copies apart.
+//! what tells its copies apart; since version 14, its module policy
+//! (design D7 of `add-cell-modules`).
 //!
 //! ```text
 //! fixed    memory u64, CPU ns u64, sockets u32, descendants u32 (limits);
@@ -10,28 +11,53 @@
 //!          on_parent_end u8 (0 cascade, 1 promote); exposed u8 (0, 1);
 //!          label length u8; wipe ranges u16; egress kind u8 and rule
 //!          count u8; ceiling kind u8 and rule count u8 (kind 0 none, 1
-//!          rules, 2 full); 4 zero bytes                    (64 bytes)
+//!          rules, 2 full); module policy kind u8 (0 empty, 1 the
+//!          part below: version 14), approver u8 (0 host, 1 parent),
+//!          module entry count u8, 1 zero byte              (64 bytes)
 //! rules    the egress rules, then the ceiling's: protocol u8 (0 TCP,
 //!          1 UDP, 2 any), prefix length u8, first port u16, last port u16,
 //!          IPv4 address [4] (no bit past the prefix), 2 zero bytes
 //!                                                          (12 bytes each)
 //! label    its bytes ([A-Za-z0-9._-])
 //! wiped    per `MADV_WIPEONFORK` range: start u64, end u64
+//! modules  (version 14, kind 1 only) the module budget: children u32,
+//!          sockets u32, memory u64, CPU ns u64 (24 bytes); then per
+//!          entry: memory cap u64, CPU cap u64, sockets cap u32, module
+//!          length u8, version length u8, flags u8 (1 ask, 2 egress
+//!          granted, 4 unsigned), 1 zero byte (24 bytes), the module's
+//!          bytes and the version prefix's
 //! ```
+//!
+//! A version-13 section has zeros where version 14 puts the module
+//! policy's kind, approver and count: it reads as the empty policy. The
+//! empty policy has one encoding, kind 0.
 
 use alloc::vec::Vec;
-use rhizo_cap::limits::{LABEL_MAX, RULES_MAX, WEIGHT_MAX, WEIGHT_MIN};
+use rhizo_cap::limits::{LABEL_MAX, MODULE_ENTRIES_MAX, RULES_MAX, WEIGHT_MAX, WEIGHT_MIN};
+use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy};
 use rhizo_cap::{Egress, Label, Limits, OnParentEnd, Proto, Rule, Spec};
 use rhizo_cell::space::WxRanges;
 
 /// Bytes of the section's fixed part.
 pub(crate) const FIXED: usize = 64;
 const RULE: usize = 12;
+/// Bytes of the module budget, and of an entry's fixed part.
+const BUDGET: usize = 24;
+const ENTRY: usize = 24;
+const ASK: u8 = 1;
+const EGRESS_GRANTED: u8 = 2;
+const UNSIGNED: u8 = 4;
 
 /// The most bytes a section takes, its length included: every rule of an
-/// egress policy and a ceiling, the longest label and every wipe range.
-pub(crate) const SECTION_MAX: usize =
-    8 + FIXED + 2 * RULES_MAX * RULE + LABEL_MAX + rhizo_cell::space::MAX_WX_RANGES * 16;
+/// egress policy and a ceiling, the longest label, every wipe range and
+/// the most module entries, with the longest labels.
+pub(crate) const SECTION_MAX: usize = 8
+    + FIXED
+    + 2 * RULES_MAX * RULE
+    + LABEL_MAX
+    + rhizo_cell::space::MAX_WX_RANGES * 16
+    + BUDGET
+    + MODULE_ENTRIES_MAX * (ENTRY + 2 * LABEL_MAX);
 
 /// A cell's place in the tree as a snapshot keeps it, with what tells its
 /// copies apart (design D22).
@@ -72,7 +98,18 @@ pub(crate) fn encode(t: &TreeState, out: &mut Vec<u8>) {
     let ceiling = s.ceiling.as_ref().unwrap_or(&s.egress);
     let ((ek, er), (ck, cr)) = (rules_of(&s.egress), rules_of(ceiling));
     let label = s.label.as_bytes();
-    let len = FIXED + (er.len() + cr.len()) * RULE + label.len() + t.wiped.len() * 16;
+    let (m, entries) = (&s.modules, s.modules.entries());
+    let module_len = match m.is_empty() {
+        true => 0,
+        false => {
+            let labels: usize = entries
+                .iter()
+                .map(|e| e.module.as_bytes().len() + e.version.as_bytes().len())
+                .sum();
+            BUDGET + entries.len() * ENTRY + labels
+        }
+    };
+    let len = FIXED + (er.len() + cr.len()) * RULE + label.len() + t.wiped.len() * 16 + module_len;
     out.reserve(8 + len);
     out.extend_from_slice(&(len as u64).to_le_bytes());
     let l = s.limits;
@@ -89,7 +126,11 @@ pub(crate) fn encode(t: &TreeState, out: &mut Vec<u8>) {
     // Counts fit: at most RULES_MAX rules, LABEL_MAX bytes, 64 ranges.
     out.extend_from_slice(&[0, on_end, t.exposed as u8, label.len() as u8]);
     out.extend_from_slice(&(t.wiped.len() as u16).to_le_bytes());
-    out.extend_from_slice(&[ek, er.len() as u8, ck, cr.len() as u8, 0, 0, 0, 0]);
+    // At most MODULE_ENTRIES_MAX (64) entries.
+    let approver = (m.approver() == Approver::Parent) as u8;
+    let (kind, count) = (!m.is_empty() as u8, entries.len() as u8);
+    out.extend_from_slice(&[ek, er.len() as u8, ck, cr.len() as u8]);
+    out.extend_from_slice(&[kind, approver, count, 0]);
     for r in er.iter().chain(cr) {
         let ((addr, prefix), (lo, hi)) = (r.net(), r.ports());
         out.extend_from_slice(&[proto_byte(r.proto()), prefix]);
@@ -102,6 +143,27 @@ pub(crate) fn encode(t: &TreeState, out: &mut Vec<u8>) {
     for &(start, end) in &t.wiped {
         out.extend_from_slice(&start.to_le_bytes());
         out.extend_from_slice(&end.to_le_bytes());
+    }
+    if m.is_empty() {
+        return;
+    }
+    let b = m.budget();
+    out.extend_from_slice(&b.children.to_le_bytes());
+    out.extend_from_slice(&b.sockets.to_le_bytes());
+    out.extend_from_slice(&b.memory.to_le_bytes());
+    out.extend_from_slice(&b.cpu_ns.to_le_bytes());
+    for e in entries {
+        let (module, version) = (e.module.as_bytes(), e.version.as_bytes());
+        out.extend_from_slice(&e.caps.memory.to_le_bytes());
+        out.extend_from_slice(&e.caps.cpu_ns.to_le_bytes());
+        out.extend_from_slice(&e.caps.sockets.to_le_bytes());
+        let flags = e.ask as u8 * ASK
+            + e.egress_granted as u8 * EGRESS_GRANTED
+            + e.unsigned as u8 * UNSIGNED;
+        // Labels hold at most LABEL_MAX (64) bytes.
+        out.extend_from_slice(&[module.len() as u8, version.len() as u8, flags, 0]);
+        out.extend_from_slice(module);
+        out.extend_from_slice(version);
     }
 }
 
@@ -169,6 +231,61 @@ fn decode_egress(kind: u8, b: &[u8]) -> Option<Egress> {
     }
 }
 
+/// Decodes the module policy of `kind`, `approver` and `count` entries
+/// encoded in `b`, all of it; `None` if anything in it is malformed or it
+/// is the empty policy written as kind 1 (one encoding per policy).
+fn decode_modules(kind: u8, approver: u8, count: usize, b: &[u8]) -> Option<Policy> {
+    let approver = match approver {
+        0 => Approver::Host,
+        1 => Approver::Parent,
+        _ => return None,
+    };
+    if kind == 0 {
+        return (approver == Approver::Host && count == 0 && b.is_empty()).then_some(Policy::EMPTY);
+    }
+    if kind != 1 || count > MODULE_ENTRIES_MAX || b.len() < BUDGET {
+        return None;
+    }
+    let u64_at =
+        |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap_or([0; 8]));
+    let u32_at =
+        |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap_or([0; 4]));
+    let budget = Budget {
+        children: u32_at(b, 0),
+        sockets: u32_at(b, 4),
+        memory: u64_at(b, 8),
+        cpu_ns: u64_at(b, 16),
+    };
+    let mut entries = Vec::new();
+    let mut at = BUDGET;
+    for _ in 0..count {
+        let e = b.get(at..at + ENTRY)?;
+        let (module_len, version_len, flags) = (e[20] as usize, e[21] as usize, e[22]);
+        if flags & !(ASK | EGRESS_GRANTED | UNSIGNED) != 0 || e[23] != 0 {
+            return None;
+        }
+        at += ENTRY;
+        let module = Label::new(b.get(at..at + module_len)?).ok()?;
+        at += module_len;
+        let version = Label::new(b.get(at..at + version_len)?).ok()?;
+        at += version_len;
+        entries.push(Entry {
+            module,
+            version,
+            caps: Caps {
+                memory: u64_at(e, 0),
+                cpu_ns: u64_at(e, 8),
+                sockets: u32_at(e, 16),
+            },
+            ask: flags & ASK != 0,
+            egress_granted: flags & EGRESS_GRANTED != 0,
+            unsigned: flags & UNSIGNED != 0,
+        });
+    }
+    let policy = Policy::new(budget, approver, &entries).ok()?;
+    (at == b.len() && !policy.is_empty()).then_some(policy)
+}
+
 /// Decodes a section's contents (without its length); `None` if anything
 /// in it is malformed: the bytes are untrusted.
 pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
@@ -181,14 +298,16 @@ pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
     let (mode, on_end, exposed, label_len) = (b[50], b[51], b[52], b[53] as usize);
     let wiped = u16::from_le_bytes([b[54], b[55]]) as usize;
     let (ek, en, ck, cn) = (b[56], b[57] as usize, b[58], b[59] as usize);
+    let (mk, approver, count) = (b[60], b[61], b[62] as usize);
     let len = FIXED + (en + cn) * RULE + label_len + wiped * 16;
-    if b.len() != len
+    // The module policy, last, is checked as it is decoded.
+    if b.len() < len
         || mode != 0
         || on_end > 1
         || exposed > 1
         || !(WEIGHT_MIN..=WEIGHT_MAX).contains(&weight)
         || label_len > LABEL_MAX
-        || b[60..64] != [0; 4]
+        || b[63] != 0
     {
         return None;
     }
@@ -203,6 +322,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
         .map(|i| (u64_at(at + i * 16), u64_at(at + i * 16 + 8)))
         .collect();
     WxRanges::default().with_wiped(ranges.clone())?;
+    let modules = decode_modules(mk, approver, count, &b[len..])?;
     Some(TreeState {
         spec: Spec {
             limits: Limits {
@@ -222,8 +342,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
             weight,
             cpu_max: u32_at(44),
             cpus: u64_at(32),
-            // Version 14 (task 1.6 of `add-cell-modules`) carries it.
-            modules: rhizo_cap::modules::Policy::EMPTY,
+            modules,
         },
         pid: u32_at(40),
         generation: u64_at(24),

@@ -3,9 +3,10 @@
 ## ADDED Requirements
 
 ### Requirement: Module policy in snapshots
-A snapshot (format version 14) SHALL hold the cell's module policy and
-what of its module budget is in use; a snapshot loaded from bytes SHALL
-get its policy intersected with what its new parent allows. A pending
+A snapshot (format version 14) SHALL hold the cell's module policy, and
+what of its module budget is in use SHALL stay counted while it is
+suspended; a snapshot loaded from bytes SHALL get its policy intersected
+with what its new parent allows. A pending
 module request SHALL NOT be kept.
 
 #### Scenario: Policy across suspend

@@ -887,6 +887,25 @@ the same way already.
 
 - The module policy, with its budget and what is in use, is cell state:
   snapshot format version 14 (with the delta page records of D4).
+  - **How version 14 holds it (task 1.6).** The tree section holds the
+    policy: its kind (empty or not), approver and entry count in the
+    fixed part's last bytes, which version 13 writes as zeros, and the
+    budget and entries after the wipe ranges. A version-13 section so
+    reads as the empty policy, and the upgrade step from 13 changes only
+    the version, as the one from 12 does. What of the budget is in use is
+    not written: it is the charges of the agent's module children, which
+    stay in the tree while it is suspended and count when it resumes, and
+    a snapshot loaded from bytes comes back with no children (as a fork
+    does), so nothing of its budget is in use. Loaded from bytes, its
+    policy is intersected with the one the host gives it, as its egress
+    is: a root gets the empty policy, since loaded bytes hold no
+    authority.
+  - The tree section is rewritten in place when the host records the
+    node's policies (`set_tree`), so every capture keeps room for the
+    largest section, now about 12 KiB instead of 2.7 KiB: the most
+    entries (64) with the longest labels. The room is capacity, not
+    zeroed, so suspends cost no more (zeroing it cost about 1,400
+    instructions each, `cell.crowded_suspend_insns` +1.7 %).
 - A module child is an ordinary child cell, carved from its agent's
   module budget. It always cascades: the agent's capabilities end with it
   (D3, in the tree).
