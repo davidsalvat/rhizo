@@ -23,7 +23,7 @@ D11).
 ## 2. Phase B: fork, KV tiers, snapshots (no GPU)
 
 - [x] 2.1 The neutral KV block container and the content index keyed by domain (D7); verify `cargo test -p rhizo-accel kv` (properties: export then import gives the same tokens; no lookup crosses domains)
-- [ ] 2.2 Session fork through the engine (llama.cpp sequence copy) and through export and import (D6); verify the in-kernel `forked_sessions_continue_without_prefill` with the fake and llama.cpp (prefill counter unchanged)
+- [x] 2.2 Session fork through the engine (llama.cpp sequence copy) and through export and import (D6); verify the in-kernel `forked_sessions_continue_without_prefill` with the fake (nothing prefilled again for the forks), and llama.cpp's fork in the host test against `llama-server` (`accel_llama_server_reuses_its_prompt_cache`, with `RHIZO_LLAMA`): in-kernel tests run against the fake broker `xtask` starts, and a `llama-server` broker in a VM step would add its download to every in-kernel run
 - [ ] 2.3 Tier 1: evicted KV written into the cell's frames, charged to `accel.kv_host`, shared within a domain, never across (D7, D9); verify the in-kernel `kv_frames_shared_within_a_domain` and `kv_frames_never_shared_across_domains`
 - [ ] 2.4 Snapshot format version 15 with the accelerator section, version 14 read, loaded sessions bound only by the host (D10); verify `cargo test -p rhizo-snapshot` (`accel_section_round_trip`, `version_14_has_no_sessions`, `loaded_sessions_need_a_binding`, hostile properties)
 - [ ] 2.5 Save and load across `rhizo down` and `rhizo up` without re-prefill, and re-prefill on a broker with another fingerprint (D6, D7); verify the `control` test step (`accel.resume_prefill_tokens` is 0)

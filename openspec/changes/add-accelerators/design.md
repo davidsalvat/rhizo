@@ -437,6 +437,19 @@ not), and the KV for those tokens.
     follows; a hosted model's copy joins its source's fork family (D8).
   - The `Forked` reply says how many tokens the broker computed again to
     make the copy (0 for all three).
+  - In the kernel (task 2.2), a copy of a cell gets, for each session
+    its source holds, a channel of its own with the messages queued on
+    the source's, which the kernel holds as a session under the same
+    handle (counted against its `accel.sessions`; past it, the copy's
+    endpoint reads as reset, as a channel its budget cannot hold does)
+    and forks at the broker with one `Fork` frame sent after what the
+    source sent before. The source's unsent turns are the copy's too,
+    and its turn in flight is answered to the copy as well, since the
+    copy waits for that answer as its source does. A copy in another
+    domain forks no session. The handle stays the source's: when the
+    source ends, its handle is dropped like a cell handle, so its
+    copies' sessions stay open until closed; revoking it ends them
+    all.
 - **Suspend.** The cell's sessions stay open in the broker until memory
   pressure or the tier policy evicts them; evicted KV moves to the
   cell's frames (D7). Resume finds them in the engine or imports them.
@@ -605,8 +618,9 @@ What phase C's first step does (task 3.1):
   in a frame, or in the broker's debug output. The per-domain cache key
   is the SHA-256 of a secret the broker draws at start and the domain.
   The secret lasts as long as the broker. Keys stay per domain, not per
-  fork family (task 2.2): sessions of one domain may share a prefix
-  (D5), and a key per family would make two families of a domain write
+  fork family (task 2.2, revising the first plan of a key per
+  family): the domain is the isolation boundary, and D5 forbids only
+  sharing across domains; sessions of one domain may share a prefix, and a key per family would make two families of a domain write
   the same prefix twice; the family keeps its route and breakpoints.
 - **Fork points as breakpoints** (task 2.2). The OpenAI shape has no
   breakpoint field, so the broker ends a message at each fork point of

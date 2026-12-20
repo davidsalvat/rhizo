@@ -767,3 +767,46 @@ fn accelerator_sessions_take_turns_and_answer() {
     assert_eq!(net.session(g), None);
     assert_eq!(net.hold_session(g, 5, 42), Err(Error::Invalid), "closed");
 }
+
+/// Change `add-accelerators` (design D6): a session forked for a copy is
+/// held under its source's handle, for the copy, with the turns already
+/// queued waiting for the kernel, and its first turn taken as the
+/// source's was; it ends with the copy's end, not with its source.
+#[test]
+fn forked_sessions_keep_their_handle_and_turns() {
+    let mut net = Net::new();
+    let [a, b] = channel(&mut net);
+    let source = net.endpoint(a, 1, ALL).unwrap();
+    net.hold_session(b, 5, 40).unwrap();
+    net.send_message(source, b"first", &[]).unwrap();
+    assert_eq!(net.take_turn(), Some((b, b"first".to_vec(), true)));
+    let [c, d] = channel(&mut net);
+    assert_eq!(net.fork_session(a, d, 6), Err(Error::Invalid), "no session");
+    let copy = net.endpoint(c, 2, ALL).unwrap();
+    // A turn the copy inherited, queued before the kernel holds its end.
+    net.send_message(copy, b"queued", &[]).unwrap();
+    assert!(!net.has_turns(), "not a session yet");
+    net.fork_session(b, d, 6).unwrap();
+    assert_eq!(net.session(d), Some((6, 40)));
+    assert_eq!(net.sessions_of(40).collect::<Vec<_>>(), [b, d]);
+    assert!(net.has_turns() && net.take_after());
+    assert_eq!(net.take_turn(), Some((d, b"queued".to_vec(), false)));
+    // A fork of a session whose first turn is not taken yet.
+    let [e, f] = channel(&mut net);
+    let _untaken = net.endpoint(e, 3, ALL).unwrap();
+    net.hold_session(f, 5, 41).unwrap();
+    let [g, h] = channel(&mut net);
+    let second = net.endpoint(g, 4, ALL).unwrap();
+    net.fork_session(f, h, 6).unwrap();
+    net.send_message(second, b"own", &[]).unwrap();
+    assert_eq!(net.take_turn(), Some((h, b"own".to_vec(), true)));
+    // The source ends; the copy's session stays until its end closes.
+    net.release(source);
+    assert_eq!(net.session(b), None);
+    assert_eq!(net.session(d), Some((6, 40)));
+    net.release(copy);
+    assert_eq!(net.session(d), None);
+    let [_, closed] = channel(&mut net);
+    net.drop_channel(closed >> 1);
+    assert_eq!(net.fork_session(h, closed, 6), Err(Error::Invalid));
+}

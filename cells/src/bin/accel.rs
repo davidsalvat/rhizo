@@ -9,6 +9,10 @@
 //!   prints `big E` (its answer's error number, 0 for none); opens a
 //!   second session and prints `second E` (0 if it opened); then one more
 //!   turn (max 2) on the first and prints `after T...`;
+//! - `fork LABEL`: opens a session on its handle `LABEL`, sends a turn of
+//!   4,096 tokens that generates none, prints `ready`, then at once a
+//!   turn (max 8; token 5) and prints `tokens T...`: the host forks it
+//!   there, whether its turn is sent yet or not;
 //! - `none LABEL PORT ADDR`: opens `/run/rhizo/accel/LABEL` and connects a
 //!   TCP socket to ADDR:PORT, the broker's address, and prints `open E
 //!   connect E`, each an error number (0 for none).
@@ -16,6 +20,9 @@
 #![no_main]
 
 use rhizo_cells::{arg, check, loopback, nr, number, print, syscall, tcp_socket};
+
+/// Most tokens a turn of this cell carries.
+const TURN_MAX: usize = 4096;
 
 const AT_FDCWD: usize = -100isize as usize;
 const O_RDWR: usize = 2;
@@ -52,7 +59,8 @@ fn open(label: &[u8]) -> isize {
 /// Sends a turn of `max` and `tokens` on `fd` and reads its answer into
 /// `out`: the tokens' count, or the error number it carries as `Err`.
 fn turn(fd: usize, max: u32, tokens: &[u32], out: &mut [u32; 1024]) -> Result<usize, u32> {
-    let mut msg = [0u8; 64];
+    check(tokens.len() <= TURN_MAX, "turn length");
+    let mut msg = [0u8; 4 + 4 * TURN_MAX];
     msg[..4].copy_from_slice(&max.to_le_bytes());
     for (i, t) in tokens.iter().enumerate() {
         msg[4 + 4 * i..8 + 4 * i].copy_from_slice(&t.to_le_bytes());
@@ -111,6 +119,22 @@ fn chat(label: &[u8]) {
     print_tokens(b"after", &out[..2]);
 }
 
+fn fork(label: &[u8]) {
+    let fd = open(label);
+    check(fd >= 0, "open a session");
+    let fd = fd as usize;
+    let mut out = [0u32; 1024];
+    let mut context = [0u32; TURN_MAX];
+    for (i, t) in context.iter_mut().enumerate() {
+        *t = (i as u32 * 7) % 32_000;
+    }
+    check(turn(fd, 0, &context, &mut out) == Ok(0), "the context");
+    print(b"ready\n");
+    let n = turn(fd, 8, &[5], &mut out);
+    check(n == Ok(8), "eight tokens");
+    print_tokens(b"tokens", &out[..8]);
+}
+
 fn none(label: &[u8], port: u16, ip: [u8; 4]) {
     let open = open(label);
     let c = tcp_socket(0);
@@ -142,6 +166,7 @@ fn main() -> i32 {
     let label = arg(2).unwrap_or(b"chat");
     match arg(1) {
         Some(b"chat") => chat(label),
+        Some(b"fork") => fork(label),
         Some(b"none") => none(
             label,
             arg(3).map_or(0, number) as u16,
