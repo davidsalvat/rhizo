@@ -141,6 +141,7 @@ pub(super) fn path(place: Place<'_>) -> Vec<u8> {
     let (dir, name): (&[u8], &[u8]) = match place {
         Place::Chan(l) => (b"/run/rhizo/chan/", l),
         Place::Cell(l) => (b"/run/rhizo/cell/", l),
+        Place::Accel(l) => (b"/run/rhizo/accel/", l),
         Place::Inbox => (b"/run/rhizo/", b"inbox"),
         Place::Kernel => (b"/run/rhizo/", b"kernel"),
         Place::Approvals => (b"/run/rhizo/", b"approvals"),
@@ -251,6 +252,7 @@ impl Host {
                 let _ = net.answer(asked.cell, &frame, &give);
             });
         }
+        self.serve_turns();
     }
 
     /// What `request` `id` from `asked.cell` gives: a value and endpoint

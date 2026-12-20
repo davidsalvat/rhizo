@@ -4,10 +4,11 @@
 //!
 //! It holds `generation` (the cell's copy generation, design D22), `inbox`
 //! and `kernel` once the kernel puts them there, and the directories
-//! `chan/` (channel endpoints) and `cell/` (cell handles), each present
-//! while it holds an entry. Entries are named by the label the granter
-//! chose, unique in their directory. The cell may list, stat, open and
-//! connect them and `unlink` an entry of `chan/` or `cell/`, or `kernel`, to
+//! `chan/` (channel endpoints), `cell/` (cell handles) and `accel/`
+//! (accelerator handles, change `add-accelerators`), each present while it
+//! holds an entry. Entries are named by the label the granter chose,
+//! unique in their directory. The cell may list, stat, open and connect
+//! them and `unlink` an entry of a subdirectory, or `kernel`, to
 //! drop the handle; creating, renaming or writing anything in the
 //! directory fails with `EROFS`, and the directory itself does not move.
 //!
@@ -26,7 +27,7 @@ pub enum Kept {
     /// A socket of the kernel, with one reference the entry holds: a
     /// channel endpoint (`chan/<label>`, `kernel`) or the inbox.
     Socket(u32),
-    /// A grant of the kernel's table (`cell/<label>`).
+    /// A grant of the kernel's table (`cell/<label>`, `accel/<label>`).
     Grant(u32),
     /// The cell's inbox, which the kernel keeps for it by the cell's
     /// identifier (`inbox`): the same entry in every cell's tree, so trees
@@ -60,6 +61,8 @@ pub enum Place<'a> {
     Chan(&'a [u8]),
     /// `cell/<label>`.
     Cell(&'a [u8]),
+    /// `accel/<label>`: an accelerator handle (change `add-accelerators`).
+    Accel(&'a [u8]),
     /// `inbox`.
     Inbox,
     /// `kernel`.
@@ -75,6 +78,7 @@ impl Place<'_> {
         match *self {
             Place::Chan(label) => (Some(b"chan"), label),
             Place::Cell(label) => (Some(b"cell"), label),
+            Place::Accel(label) => (Some(b"accel"), label),
             Place::Inbox => (None, b"inbox"),
             Place::Kernel => (None, b"kernel"),
             Place::Approvals => (None, b"approvals"),
@@ -326,8 +330,8 @@ impl Tables {
         Ok(kept)
     }
 
-    /// The kernel takes away every handle entry, those of `chan/` and
-    /// `cell/`, `kernel` and `approvals` (a copy that holds only the handles it is given
+    /// The kernel takes away every handle entry, those of `chan/`,
+    /// `cell/` and `accel/`, `kernel` and `approvals` (a copy that holds only the handles it is given
     /// next, design D13 of `add-cell-hierarchy`); returns what they held,
     /// which the caller now holds.
     pub fn rhizo_clear(&mut self) -> Vec<Kept> {
@@ -335,17 +339,16 @@ impl Tables {
         let Some(rhizo) = self.rhizo else {
             return out;
         };
-        for cells in [false, true] {
-            let sub: &[u8] = if cells { b"cell" } else { b"chan" };
+        for sub in [&b"chan"[..], b"cell", b"accel"] {
             let names: Vec<Vec<u8>> = match self.step(rhizo, sub).map(|d| &self.inode(d).node) {
                 Ok(Node::Dir { entries, .. }) => entries.keys().cloned().collect(),
                 _ => continue,
             };
             for n in &names {
-                let place = if cells {
-                    Place::Cell(n)
-                } else {
-                    Place::Chan(n)
+                let place = match sub {
+                    b"chan" => Place::Chan(n),
+                    b"cell" => Place::Cell(n),
+                    _ => Place::Accel(n),
                 };
                 out.extend(self.rhizo_take(place).ok());
             }

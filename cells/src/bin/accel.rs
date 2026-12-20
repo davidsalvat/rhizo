@@ -1,0 +1,155 @@
+//! Accelerator sessions (change `add-accelerators`, task 1.4): a cell
+//! chats with a model through `/run/rhizo/accel/<label>`, each turn one
+//! message (`max:u32` then its tokens, little endian) and each answer one
+//! message (`0:u32` then the tokens, or a Linux error number alone).
+//!
+//! - `chat LABEL`: opens a session on its handle `LABEL`, sends the turn
+//!   (max 8; tokens 1, 2, 3) and prints `tokens T...`, then a turn with no
+//!   tokens (max 4) and prints `more T...`; then a turn of max 1000 and
+//!   prints `big E` (its answer's error number, 0 for none); opens a
+//!   second session and prints `second E` (0 if it opened); then one more
+//!   turn (max 2) on the first and prints `after T...`;
+//! - `none LABEL PORT ADDR`: opens `/run/rhizo/accel/LABEL` and connects a
+//!   TCP socket to ADDR:PORT, the broker's address, and prints `open E
+//!   connect E`, each an error number (0 for none).
+#![no_std]
+#![no_main]
+
+use rhizo_cells::{arg, check, loopback, nr, number, print, syscall, tcp_socket};
+
+const AT_FDCWD: usize = -100isize as usize;
+const O_RDWR: usize = 2;
+
+fn print_number(n: usize) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut n = n;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    print(&digits[at..]);
+}
+
+/// Opens `/run/rhizo/accel/LABEL`: the descriptor, or the negated error.
+fn open(label: &[u8]) -> isize {
+    let mut path = [0u8; 96];
+    let prefix = b"/run/rhizo/accel/";
+    let len = prefix.len() + label.len();
+    check(len < path.len(), "label length");
+    path[..prefix.len()].copy_from_slice(prefix);
+    path[prefix.len()..len].copy_from_slice(label);
+    syscall(
+        nr::OPENAT,
+        [AT_FDCWD, path.as_ptr() as usize, O_RDWR, 0, 0, 0],
+    )
+}
+
+/// Sends a turn of `max` and `tokens` on `fd` and reads its answer into
+/// `out`: the tokens' count, or the error number it carries as `Err`.
+fn turn(fd: usize, max: u32, tokens: &[u32], out: &mut [u32; 1024]) -> Result<usize, u32> {
+    let mut msg = [0u8; 64];
+    msg[..4].copy_from_slice(&max.to_le_bytes());
+    for (i, t) in tokens.iter().enumerate() {
+        msg[4 + 4 * i..8 + 4 * i].copy_from_slice(&t.to_le_bytes());
+    }
+    let len = 4 + 4 * tokens.len();
+    let sent = syscall(nr::WRITE, [fd, msg.as_ptr() as usize, len, 0, 0, 0]);
+    check(sent == len as isize, "write a turn");
+    let mut answer = [0u8; 4 + 4 * 1024];
+    let n = syscall(
+        nr::READ,
+        [fd, answer.as_mut_ptr() as usize, answer.len(), 0, 0, 0],
+    );
+    check(n >= 4 && n % 4 == 0, "read an answer");
+    let word = |i: usize| u32::from_le_bytes(answer[4 * i..4 * i + 4].try_into().unwrap());
+    let status = word(0);
+    if status != 0 {
+        return Err(status);
+    }
+    let count = n as usize / 4 - 1;
+    for (i, o) in out.iter_mut().take(count).enumerate() {
+        *o = word(i + 1);
+    }
+    Ok(count)
+}
+
+fn print_tokens(what: &[u8], tokens: &[u32]) {
+    print(what);
+    for &t in tokens {
+        print(b" ");
+        print_number(t as usize);
+    }
+    print(b"\n");
+}
+
+fn chat(label: &[u8]) {
+    let fd = open(label);
+    check(fd >= 0, "open a session");
+    let fd = fd as usize;
+    let mut out = [0u32; 1024];
+    let n = turn(fd, 8, &[1, 2, 3], &mut out);
+    check(n == Ok(8), "eight tokens");
+    print_tokens(b"tokens", &out[..8]);
+    let n = turn(fd, 4, &[], &mut out);
+    check(n == Ok(4), "four more");
+    print_tokens(b"more", &out[..4]);
+    let big = turn(fd, 1000, &[], &mut out).err().unwrap_or(0);
+    print(b"big ");
+    print_number(big as usize);
+    print(b"\n");
+    let second = open(label);
+    print(b"second ");
+    print_number(if second < 0 { -second as usize } else { 0 });
+    print(b"\n");
+    let n = turn(fd, 2, &[], &mut out);
+    check(n == Ok(2), "two after");
+    print_tokens(b"after", &out[..2]);
+}
+
+fn none(label: &[u8], port: u16, ip: [u8; 4]) {
+    let open = open(label);
+    let c = tcp_socket(0);
+    check(c >= 0, "socket");
+    let mut addr = loopback(port);
+    addr[4..8].copy_from_slice(&ip);
+    let r = syscall(
+        nr::CONNECT,
+        [c as usize, addr.as_ptr() as usize, 16, 0, 0, 0],
+    );
+    print(b"open ");
+    print_number(if open < 0 { -open as usize } else { 0 });
+    print(b" connect ");
+    print_number(if r < 0 { -r as usize } else { 0 });
+    print(b"\n");
+}
+
+/// A dotted IPv4 address.
+fn ipv4(text: &[u8]) -> [u8; 4] {
+    let mut out = [0u8; 4];
+    let mut parts = text.split(|&b| b == b'.');
+    for o in &mut out {
+        *o = parts.next().map_or(0, number) as u8;
+    }
+    out
+}
+
+fn main() -> i32 {
+    let label = arg(2).unwrap_or(b"chat");
+    match arg(1) {
+        Some(b"chat") => chat(label),
+        Some(b"none") => none(
+            label,
+            arg(3).map_or(0, number) as u16,
+            ipv4(arg(4).unwrap_or(b"0.0.0.0")),
+        ),
+        _ => check(false, "mode"),
+    }
+    0
+}
+
+rhizo_cells::entry!(main);

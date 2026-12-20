@@ -10,6 +10,8 @@
 //!   `exit=semihosting` (AArch64 under QEMU emulation)
 //! - `ip=dhcp` or `ip=ADDR/PREFIX[,GATEWAY]`: the network card's address
 //! - `echo=ADDR:PORT`: a TCP echo server the in-kernel tests may reach
+//! - `accel=ADDR:PORT`: an accelerator broker, which only the kernel
+//!   reaches (change `add-accelerators`)
 //! - `virtio_mmio.device=SIZE@BASE:IRQ` (added by QEMU `microvm` and
 //!   Firecracker on x86_64): read by [`virtio_mmio_devices`]
 //! - `smp=N`: use at most `N` CPUs (`N` from 1 to 65535; default: every CPU
@@ -89,6 +91,8 @@ pub struct BootOptions {
     pub secs: Option<u16>,
     /// The host's fake model server (`llm=ADDR:PORT`).
     pub llm: Option<([u8; 4], u16)>,
+    /// An accelerator broker (`accel=ADDR:PORT`).
+    pub accel: Option<([u8; 4], u16)>,
     /// The share of the in-kernel tests to run (`shard=I/N`): `(I, N)`.
     pub shard: Option<(u16, u16)>,
 }
@@ -105,6 +109,7 @@ impl Default for BootOptions {
             cells: None,
             secs: None,
             llm: None,
+            accel: None,
             shard: None,
         }
     }
@@ -205,6 +210,8 @@ impl BootOptions {
                         options.echo = endpoint(v).or(options.echo);
                     } else if let Some(v) = word.strip_prefix(b"llm=") {
                         options.llm = endpoint(v).or(options.llm);
+                    } else if let Some(v) = word.strip_prefix(b"accel=") {
+                        options.accel = endpoint(v).or(options.accel);
                     } else if let Some(n) = word.strip_prefix(b"smp=").and_then(parse_count) {
                         options.smp = Some(n);
                     } else if let Some(n) = word.strip_prefix(b"cells=").and_then(parse_count) {
@@ -396,6 +403,9 @@ mod tests {
         assert_eq!(both.echo, Some(([10, 0, 2, 2], 7)));
         assert_eq!(both.llm, Some(([172, 16, 0, 1], 8080)));
         assert_eq!(BootOptions::parse(b"llm=172.16.0.1").llm, None);
+        let accel = BootOptions::parse(b"llm=10.0.2.2:8 accel=10.0.2.2:9");
+        assert_eq!(accel.accel, Some(([10, 0, 2, 2], 9)));
+        assert_eq!(BootOptions::parse(b"accel=10.0.2.2").accel, None);
     }
 
     #[test]

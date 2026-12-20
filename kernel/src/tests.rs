@@ -23,6 +23,7 @@ use rhizo_mm::FRAME_SIZE;
 use rhizo_mm::heap::TRIM_AT;
 use rhizo_mm::paging::PageFlags;
 
+mod accel;
 mod boot;
 mod cells;
 mod collusion;
@@ -84,6 +85,7 @@ const AREAS: &[&[TestCase]] = &[
     modules::ALL,
     collusion::ALL,
     handles::ALL,
+    accel::ALL,
     hostile::ALL,
     views::ALL,
     sharing::ALL,

@@ -510,6 +510,7 @@ name = "rhizo-kernel"
 version = "0.1.0"
 dependencies = [
  "rhizo-abi",
+ "rhizo-accel",
  "rhizo-cap",
  "rhizo-cell",
  "rhizo-control",
