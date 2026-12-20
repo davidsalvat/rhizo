@@ -77,8 +77,15 @@ const WHEELS: [Wheel; 7] = [
     },
 ];
 
-/// The scripts a packages cell runs, from `cells/python` to `/app`.
-pub const SCRIPTS: [&str; 2] = ["numpy_demo.py", "requests_demo.py"];
+/// The scripts a packages cell runs, from `cells/python` to `/app`: the
+/// first two by name below, the others (the modules' client and server,
+/// and an agent adding numpy) run with no argument.
+pub const SCRIPTS: [&str; 4] = [
+    "numpy_demo.py",
+    "requests_demo.py",
+    "rhizo_module.py",
+    "module_agent.py",
+];
 
 /// Configured like the static CPython but linked dynamically: extension
 /// modules are shared objects in `lib-dynload`, and the executable exports
@@ -153,7 +160,8 @@ pub fn build(out: &Path) -> Result {
         .arg(format!(
             "{}\nhttp://127.0.0.1:{server}",
             scripts.join(SCRIPTS[1]).display()
-        ));
+        ))
+        .args(SCRIPTS[2..].iter().map(|s| scripts.join(s)));
     cpython::run(
         &mut cmd,
         "pack the standard library and packages",

@@ -12,6 +12,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(requests_gets_from_the_host_as_on_linux),
     ktest_case!(numpy_from_a_wheel_computes_as_on_linux),
     ktest_case!(a_cell_that_imported_numpy_suspends_resumes_and_forks),
+    ktest_case!(numpy_as_a_capability),
 ];
 
 /// The files of the packages' CPython, or `None` (said on the console)
@@ -130,4 +131,112 @@ fn a_cell_that_imported_numpy_suspends_resumes_and_forks() {
             (Ending::Exit(0), expected::NUMPY_STDOUT.into())
         );
     }
+}
+
+/// Spec `cell-modules`, "numpy as a capability" (task 1.4 of
+/// `add-cell-modules`, design D1): a template of `rhizo_module.py`'s
+/// `repl:python` server that imported numpy is loaded as module `numpy`;
+/// an agent (`module_agent.py`) adds it through `rhizo_module.add` and
+/// reads the answers of two requests in one session over the module's
+/// channel. numpy never comes into the agent (its frames grow by less
+/// than 2 MiB, and it never imports numpy), and killing the module child
+/// gives its budget back. Every frame and heap allocation comes back once
+/// the host is gone (measured over a second round: the first keeps the
+/// pages of files read for the first time).
+fn numpy_as_a_capability() {
+    let Some(files) = packages() else { return };
+    adds_numpy(&files);
+    let before = memory_balance();
+    adds_numpy(&files);
+    assert_eq!(memory_balance(), before, "nothing leaked");
+}
+
+/// One round of [`numpy_as_a_capability`].
+fn adds_numpy(files: &rhizo_fs::Fs) {
+    use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy};
+    use rhizo_cap::{Egress, Label, Limits};
+    use rhizo_cell::quota::Quota;
+    use rhizo_control::cell::kernel;
+    const MIB: u64 = 1 << 20;
+    let mut host = Host::new();
+    let [python, flag, _] = expected::NUMPY_ARGV;
+    let server = spawn_python(
+        &mut host,
+        files,
+        &[
+            python,
+            flag,
+            "app/rhizo_module.py",
+            "serve",
+            "repl:python",
+            "numpy",
+        ],
+    );
+    host.run_to_pause(server, b"warm", Pause::Slice)
+        .unwrap_or_else(|why| panic!("{why}"));
+    assert!(host.freeze(server));
+    let least = Limits {
+        memory: 128 * MIB,
+        // Ten minutes of CPU time: a module child runs on what it is given.
+        cpu_ns: 600_000_000_000,
+        sockets: 2,
+        cells: 0,
+    };
+    host.load_module(server, b"numpy", b"2.5.4", false, Egress::None, least)
+        .expect("a module");
+    let agent = spawn_python(
+        &mut host,
+        files,
+        &[python, flag, "app/module_agent.py", "numpy"],
+    );
+    let limits = Quota {
+        memory: 512 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(agent, limits, 2));
+    let budget = Budget {
+        children: 1,
+        memory: 256 * MIB,
+        cpu_ns: u64::MAX,
+        sockets: 8,
+    };
+    let entry = Entry {
+        module: Label::new(b"numpy").expect("a label"),
+        version: Label::new(b"2").expect("a label"),
+        caps: Caps::NONE,
+        ask: false,
+        egress_granted: false,
+        unsigned: false,
+    };
+    let policy = Policy::new(budget, Approver::Host, &[entry]).expect("a policy");
+    host.set_modules(agent, policy).expect("a module policy");
+    host.grant_kernel(agent, kernel::MODULES)
+        .expect("kernel endpoint");
+    host.run_to_pause(agent, b"ready", Pause::Slice)
+        .unwrap_or_else(|why| panic!("{why}"));
+    let frames = host.charged_frames(agent).expect("live");
+    host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
+    let grown = host.charged_frames(agent).expect("live") - frames;
+    let out =
+        alloc::string::String::from_utf8_lossy(host.output(agent).expect("live")).into_owned();
+    let children: Vec<u32> = host.tree().children(agent).collect();
+    assert_eq!(children.len(), 1, "one module child: {out}");
+    let child = children[0];
+    assert!(host.tree().get(child).expect("the module").is_module());
+    assert_eq!(
+        out.strip_prefix("ready\n")
+            .and_then(|o| o.split_once('\n'))
+            .map(|(_, rest)| rest),
+        Some("(no output)\ndet 11.0\n[15, 18, 21, 24]\nnumpy in the agent: False\ndone\n"),
+        "{out}"
+    );
+    assert!(out.contains("added "), "{out}");
+    assert!(grown * 4096 < 2 * MIB, "the agent grew by {grown} frames");
+    let left = |h: &Host| h.tree().modules_left(agent).expect("agent");
+    assert_eq!(left(&host).children, 0);
+    assert!(host.kill(child));
+    host.run(|h| h.finished(child).is_some());
+    assert_eq!(left(&host).children, 1, "a killed module gives back");
+    assert_eq!(left(&host).memory, 256 * MIB);
 }
