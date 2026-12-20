@@ -197,7 +197,7 @@ pub fn endpoint_rule(endpoint: &str) -> Result<Rule, String> {
 }
 
 /// `256M`, `2G`, `64K` or bytes.
-fn size(text: &str) -> Result<u64, String> {
+pub fn size(text: &str) -> Result<u64, String> {
     let (digits, unit) = match text.char_indices().last() {
         Some((i, c)) if c.is_ascii_alphabetic() => (&text[..i], c.to_ascii_uppercase()),
         _ => (text, 'B'),

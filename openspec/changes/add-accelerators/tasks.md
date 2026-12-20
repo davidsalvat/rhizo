@@ -13,16 +13,16 @@ D11).
 
 ## 1. Phase A: broker and model sessions (no GPU)
 
-- [ ] 1.1 New crate `rhizo-accel`: frames with checked decoding, sessions, rights, budgets carved like `rhizo-cap`'s, the model fingerprint (D3, D4, D5); a row in `xtask/src/deps.rs` and in the code map of `AGENTS.md`; verify `cargo test -p rhizo-accel` (properties: decoding never panics on any bytes, budgets never exceed the parent's, rights never grow)
-- [ ] 1.2 `AcceleratorLink` in `rhizo-hal` and `testing::FakeAccelerator` (toy model, deterministic KV bytes, prefill counter, device memory limit, injected failures) (D4); verify `cargo test -p rhizo-hal fake_accelerator`
-- [ ] 1.3 The broker `rhizo accel` in `cli/` with the `fake` engine and the llama.cpp adapter, and `xtask` running it with a tiny GGUF model on the CPU (D3, D4); verify `cargo test -p rhizo-cli accel` and a host test against `llama-server`
+- [x] 1.1 New crate `rhizo-accel`: frames with checked decoding, sessions, rights, budgets carved like `rhizo-cap`'s, the model fingerprint (D3, D4, D5); a row in `xtask/src/deps.rs` and in the code map of `AGENTS.md`; verify `cargo test -p rhizo-accel` (properties: decoding never panics on any bytes, budgets never exceed the parent's, rights never grow)
+- [x] 1.2 `AcceleratorLink` in `rhizo-hal` and `testing::FakeAccelerator` (toy model, deterministic KV bytes, prefill counter, device memory limit, injected failures) (D4); verify `cargo test -p rhizo-hal fake_accelerator`
+- [x] 1.3 The broker `rhizo accel` in `cli/` with the `fake` engine and the llama.cpp adapter, and `xtask` running it with a tiny GGUF model on the CPU (D3, D4); verify `cargo test -p rhizo-cli accel` and a host test against `llama-server`
 - [ ] 1.4 The kernel's link over the card, accelerator handles with `infer` and `stats`, `/run/rhizo/accel/<label>` endpoints in `rhizo-abi`, budgets `accel.mem` and `accel.sessions` (D3, D5); verify `cargo test -p rhizo-abi accel` and the in-kernel `a_cell_chats_through_its_accelerator` and `no_handle_no_accelerator` on both architectures
 - [ ] 1.5 Protocol version 5: `rhizo up --accel`, `rhizo accel ls`, `rhizo run --accel`, grants and revocations audited (D10); verify `cargo test -p rhizo-control` and the `control` test step on both architectures
 - [ ] 1.6 Benchmarks `accel.token_rtt_us` and `accel.session_open_us` on QEMU, Firecracker and Cloud Hypervisor (D13); verify `cargo xtask bench` with no regression on CPU metrics
 
 ## 2. Phase B: fork, KV tiers, snapshots (no GPU)
 
-- [ ] 2.1 The neutral KV block container and the content index keyed by domain (D7); verify `cargo test -p rhizo-accel kv` (properties: export then import gives the same tokens; no lookup crosses domains)
+- [x] 2.1 The neutral KV block container and the content index keyed by domain (D7); verify `cargo test -p rhizo-accel kv` (properties: export then import gives the same tokens; no lookup crosses domains)
 - [ ] 2.2 Session fork through the engine (llama.cpp sequence copy) and through export and import (D6); verify the in-kernel `forked_sessions_continue_without_prefill` with the fake and llama.cpp (prefill counter unchanged)
 - [ ] 2.3 Tier 1: evicted KV written into the cell's frames, charged to `accel.kv_host`, shared within a domain, never across (D7, D9); verify the in-kernel `kv_frames_shared_within_a_domain` and `kv_frames_never_shared_across_domains`
 - [ ] 2.4 Snapshot format version 15 with the accelerator section, version 14 read, loaded sessions bound only by the host (D10); verify `cargo test -p rhizo-snapshot` (`accel_section_round_trip`, `version_14_has_no_sessions`, `loaded_sessions_need_a_binding`, hostile properties)
@@ -31,8 +31,10 @@ D11).
 
 ## 3. Phase C: hosted APIs (no GPU)
 
-- [ ] 3.1 The broker as the `model` gateway: API keys on the host only, sessions on hosted models, a fake API server with a prefix cache and lifetimes (D8); verify `cargo test -p rhizo-cli api_gateway`
+- [x] 3.1 The broker as the `model` gateway: API keys on the host only, sessions on hosted models, a fake API server with a prefix cache and lifetimes (D8); verify `cargo test -p rhizo-cli api_gateway`
 - [ ] 3.2 Routing of fork families, breakpoints at fork points, lifetimes from the cell's state, cache keys derived per domain (D8, D9); verify `cargo test -p rhizo-accel routing` and the in-kernel `ten_forks_one_cache_write`
+  - [x] The library half: fork families, their provider routes and cache key inputs, breakpoints at fork points, lifetimes from the expected idle time, in `rhizo-accel` (`routing.rs`); verify `cargo test -p rhizo-accel routing`
+  - [ ] The in-kernel `ten_forks_one_cache_write`, once the kernel side exists (the kernel's link and handles, 1.4; forks, 2.2): it needs the kernel to report forks and fork points
 - [ ] 3.3 Benchmark `accel.api_cache_writes` (D13); verify `cargo xtask bench`
 
 ## 4. Phase D: GPUs (self-hosted runner)

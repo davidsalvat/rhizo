@@ -124,6 +124,22 @@ Commands:
   snapshot upgrade <in> <out>
                              Convert a file saved by an older kernel (one
                              format version before) to the current version
+  accel serve [options]      Run an accelerator broker until interrupted
+      --engine <e>           fake (deterministic, no model), llama (a
+                             llama-server; needs --server and --model), or
+                             api (the model gateway: a hosted model's
+                             OpenAI-compatible API; needs --server, --model
+                             and --api-key-env)
+      --listen <addr>        Where the kernel reaches it (default
+                             127.0.0.1:7070)
+      --mem <size>           The fake engine's device memory (default 1G)
+      --server <url>         The llama-server (http://host:port)
+      --model <file|name>    The GGUF file llama serves, for the
+                             fingerprint; the hosted model's name for api
+      --api-key-env <var>    The variable holding the API key, which stays
+                             on the host
+      --lifetime <l>         short (default) or long: how long the provider
+                             keeps cached prompts
 
 Every command prints the time the kernel took and the round trip from the
 host. The state (VM, control socket, console log) lives in --state, or
@@ -265,7 +281,33 @@ pub enum Command {
         input: PathBuf,
         output: PathBuf,
     },
+    /// `accel serve`: the accelerator broker.
+    AccelServe(AccelServe),
     Help,
+}
+
+/// Options of `accel serve`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccelServe {
+    pub listen: String,
+    pub engine: Engine,
+}
+
+/// The engine behind a broker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Engine {
+    /// The deterministic fake with this much device memory.
+    Fake { mem: u64 },
+    /// A `llama-server` at `server` serving the GGUF file `model`.
+    Llama { server: String, model: PathBuf },
+    /// Hosted model `model` at `server`, with the API key in environment
+    /// variable `key_env`; `long`: the provider's extended cache lifetime.
+    Api {
+        server: String,
+        model: String,
+        key_env: String,
+        long: bool,
+    },
 }
 
 /// A parsed command line.
@@ -511,6 +553,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             },
             _ => return Err("usage: rhizo snapshot upgrade <in> <out>".into()),
         },
+        "accel" => parse_accel(args)?,
         "help" | "--help" | "-h" => Command::Help,
         other => return Err(format!("unknown command `{other}`\n\n{USAGE}")),
     };
@@ -639,6 +682,53 @@ fn parse_audit(args: &[String]) -> Result<Command, String> {
         }
         _ => Err(USAGE.into()),
     }
+}
+
+fn parse_accel(args: &[String]) -> Result<Command, String> {
+    const USAGE: &str = "usage: rhizo accel serve [--engine fake|llama|api] [--listen <addr>] \
+                         [--mem <size>] [--server <url> --model <file|name>] \
+                         [--api-key-env <var>] [--lifetime short|long]";
+    let Some(("serve", rest)) = args.split_first().map(|(sub, rest)| (sub.as_str(), rest)) else {
+        return Err(USAGE.into());
+    };
+    let (mut listen, mut engine) = ("127.0.0.1:7070".to_string(), "fake".to_string());
+    let (mut mem, mut server, mut model) = (1u64 << 30, None, None);
+    let (mut key_env, mut long) = (None, None);
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--engine" => engine.clone_from(value),
+            "--listen" => listen.clone_from(value),
+            "--mem" => mem = crate::tree::size(value)?,
+            "--server" => server = Some(value.clone()),
+            "--model" => model = Some(value.clone()),
+            "--api-key-env" => key_env = Some(value.clone()),
+            "--lifetime" => {
+                long = Some(match value.as_str() {
+                    "short" => false,
+                    "long" => true,
+                    _ => return Err(format!("--lifetime short or long; {USAGE}")),
+                });
+            }
+            other => return Err(format!("unknown option `{other}`; {USAGE}")),
+        }
+    }
+    let engine = match (engine.as_str(), server, model, key_env, long) {
+        ("fake", None, None, None, None) => Engine::Fake { mem },
+        ("llama", Some(server), Some(model), None, None) => Engine::Llama {
+            server,
+            model: PathBuf::from(model),
+        },
+        ("api", Some(server), Some(model), Some(key_env), long) => Engine::Api {
+            server,
+            model,
+            key_env,
+            long: long.unwrap_or(false),
+        },
+        _ => return Err(USAGE.into()),
+    };
+    Ok(Command::AccelServe(AccelServe { listen, engine }))
 }
 
 fn parse_up(args: &[String]) -> Result<Up, String> {
@@ -942,6 +1032,70 @@ mod tests {
         assert!(parse_words("kill x").is_err());
         assert!(parse_words("fork 1 2 3").is_err());
         assert!(parse_words("teleport 1").is_err());
+    }
+
+    #[test]
+    fn accel_serve_parses_its_engines() {
+        assert_eq!(
+            command("accel serve"),
+            Command::AccelServe(AccelServe {
+                listen: "127.0.0.1:7070".into(),
+                engine: Engine::Fake { mem: 1 << 30 },
+            })
+        );
+        assert_eq!(
+            command("accel serve --engine fake --mem 64M --listen 0.0.0.0:9"),
+            Command::AccelServe(AccelServe {
+                listen: "0.0.0.0:9".into(),
+                engine: Engine::Fake { mem: 64 << 20 },
+            })
+        );
+        assert_eq!(
+            command("accel serve --engine llama --server http://h:8 --model m.gguf"),
+            Command::AccelServe(AccelServe {
+                listen: "127.0.0.1:7070".into(),
+                engine: Engine::Llama {
+                    server: "http://h:8".into(),
+                    model: "m.gguf".into(),
+                },
+            })
+        );
+        assert!(parse_words("accel serve --engine llama --model m.gguf").is_err());
+        assert!(parse_words("accel serve --engine fake --server http://h:8").is_err());
+        assert!(parse_words("accel serve --engine gpu").is_err());
+        assert_eq!(
+            command("accel serve --engine api --server http://h:8 --model m --api-key-env K"),
+            Command::AccelServe(AccelServe {
+                listen: "127.0.0.1:7070".into(),
+                engine: Engine::Api {
+                    server: "http://h:8".into(),
+                    model: "m".into(),
+                    key_env: "K".into(),
+                    long: false,
+                },
+            })
+        );
+        assert!(matches!(
+            command(
+                "accel serve --engine api --server s --model m --api-key-env K --lifetime long"
+            ),
+            Command::AccelServe(AccelServe {
+                engine: Engine::Api { long: true, .. },
+                ..
+            })
+        ));
+        assert!(parse_words("accel serve --engine api --server s --model m").is_err());
+        assert!(
+            parse_words("accel serve --engine llama --server s --model m --lifetime long").is_err()
+        );
+        assert!(
+            parse_words(
+                "accel serve --engine api --server s --model m --api-key-env K --lifetime 1h"
+            )
+            .is_err()
+        );
+        assert!(parse_words("accel serve --mem").is_err());
+        assert!(parse_words("accel ls").is_err());
     }
 
     /// `publish` and `withdraw` name a template; only `--attest` follows.

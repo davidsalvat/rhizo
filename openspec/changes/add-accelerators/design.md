@@ -265,7 +265,9 @@ pub trait AcceleratorLink {
 ```
 
 - **`rhizo-hal`** gains `AcceleratorLink` and, in `testing`, a
-  **`FakeAccelerator`**: a deterministic broker in memory with a toy
+  **`FakeAccelerator`**: the deterministic engine a fake broker runs
+  (`rhizo-hal` depends on nothing, so the frames around it are the
+  broker's, from `rhizo-accel`), with a toy
   model whose next token is a hash of the context, KV blocks whose bytes
   are a function of (fingerprint, position, token), a device memory
   limit, a prefill cost in fake device ticks proportional to the tokens
@@ -293,6 +295,27 @@ pub trait AcceleratorLink {
 - **`xtask`**: runs the fake broker for in-QEMU tests (like the echo
   server) and fetches a tiny GGUF model so llama.cpp runs **on the CPU in
   CI**, which tests a real engine's slot save and restore without a GPU.
+
+What phase A pins (task 1.3):
+
+- **llama.cpp** `b13000` (MIT), its CPU builds for Linux x86_64 and
+  AArch64 as released (`llama-b13000-bin-ubuntu-{x64,arm64}.tar.gz`), by
+  SHA-256 in `xtask/src/tools.rs`. It runs as a separate program; no
+  llama.cpp code is vendored or linked.
+- **The model**: `stories260K.gguf` (1.2 MB, a 512-token vocabulary), from
+  llama2.c's tinyllamas by Andrej Karpathy (MIT), as GGUF in ggml-org's
+  models at a fixed commit, by SHA-256. It is the smallest model
+  `llama-server` runs, and it is enough to exercise the adapter (tokens,
+  prompt cache, prefill counts, refusals).
+- **No new crate dependency.** The adapter writes HTTP/1.1 by hand over a
+  TCP stream (a local server, one request per connection), reads JSON
+  with `serde_json` (already in `cli`), and hashes the weights with the
+  SHA-256 `cli` already has for its audit log. A GGUF file gives the
+  fingerprint's three parts: the whole file's digest for the weights, the
+  digest of its `tokenizer.*` entries for the tokenizer, and the layout
+  from its architecture's entries (KV in `f16`, `llama-server`'s default).
+- The host test runs with `RHIZO_LLAMA` set, which CI's quick job sets,
+  so that pull requests that touch only `cli/` run it too.
 
 | Piece | Host-testable | In-QEMU without GPU | Needs a GPU |
 |---|---|---|---|
@@ -443,8 +466,10 @@ tier 2: the snapshot file  (disk, shared pages by reference) tens of ms per GiB 
   snapshots, saved to files, and shared by reference between snapshots
   of one template (`snapshots-on-disk`).
 - **Shared by content within a domain only.** The kernel indexes KV
-  blocks by (domain, fingerprint, hash chain of the block's tokens, as
-  vLLM's prefix cache does). Two cells of one domain with the same prefix
+  blocks by (domain, fingerprint, the block before it, the block's own
+  tokens): a chain like vLLM's prefix cache, but keyed by the tokens
+  themselves rather than a hash of them, so two different prefixes can
+  never collide into one block. Two cells of one domain with the same prefix
   share one frame. Cells of different domains never do, even with
   identical prompts: deduplication across domains is a storage channel
   (a write that is slow because it broke sharing reveals the other
@@ -517,6 +542,12 @@ The broker is that gateway when `rhizo up --accel` is used:
     short-lived fork the default;
   - re-sends nothing a provider has cached when a cell resumes within
     the lifetime.
+- **How routing is kept** (`rhizo-accel`, `routing.rs`): a session
+  opens a family of its own and a fork joins its source's family. A
+  family stays in one domain and keeps its provider route, chosen in turn
+  among the operator's routes, until its last session closes. It keeps
+  its four most recent fork points as breakpoints. The cache key's input
+  is (domain, family), which the broker hashes with its own secret.
 - **Per-domain cache keys.** Provider caches shared across customers
   leaked prompts in 7 of 17 providers in 2025
   ([Gu et al.](https://arxiv.org/abs/2502.07776)). The broker derives the
@@ -526,6 +557,33 @@ The broker is that gateway when `rhizo up --accel` is used:
 - **Snapshots carry tokens, not provider state.** A resumed or moved
   cell sends its history again; the provider's cache makes that cheap
   when the key and lifetime still match.
+
+What phase C's first step does (task 3.1):
+
+- **Byte tokens.** A hosted API takes text, not a model's token ids, so
+  a session on a hosted model speaks byte tokens: each token is one byte
+  (0 to 255) of UTF-8 text. An append is the user's turn, and a
+  generation is the assistant's turn. A hosted model's fingerprint
+  hashes its endpoint and name in place of weights.
+- **One API shape.** OpenAI-compatible `/v1/chat/completions`, with
+  `prompt_cache_key` and `prompt_cache_retention` (`in_memory`, or `24h`
+  for the long lifetime). The cached tokens the provider reports
+  (`usage.prompt_tokens_details.cached_tokens`) tell the broker what it
+  did not compute again.
+- **Keys.** The API key is read from an environment variable the
+  operator names (`--api-key-env`). It never appears on a command line,
+  in a frame, or in the broker's debug output. The per-domain cache key
+  is the SHA-256 of a secret the broker draws at start and the domain.
+  The secret lasts as long as the broker; task 3.2 derives keys per fork
+  family as well.
+- **Plain HTTP for now.** The broker's HTTP client is the one from 1.3:
+  `http://` only, enough for the fake API server and for a local
+  TLS-terminating proxy. Reaching a provider over HTTPS directly needs a
+  TLS client, a new dependency to justify in its own task.
+- **Tests use a fake API server** with a provider's prefix cache (per
+  cache key, on message boundaries, lifetimes on a clock the test moves,
+  refreshed on a hit) and counts of cache writes and reads. No real key
+  or hosted API is used.
 
 ## D9. Security
 

@@ -6,6 +6,7 @@
 //! programs a template starts with which files, and when to suspend or
 //! fork, are this tool's choices; the kernel only executes requests.
 
+mod accel;
 mod agent;
 mod args;
 mod audit;
@@ -42,6 +43,29 @@ fn main() -> ExitCode {
             Command::AuditTail { filter, follow } => audit_tail(&dir, &filter, follow),
             Command::AuditVerify => audit_verify(&dir),
             Command::SnapshotUpgrade { input, output } => snapshot_upgrade(&input, &output),
+            Command::AccelServe(serve) => match serve.engine {
+                args::Engine::Fake { mem } => accel::serve(&serve.listen, accel::Fake::new(mem)),
+                args::Engine::Llama { server, model } => {
+                    let model = accel::gguf::read(&model)?;
+                    accel::serve(&serve.listen, accel::llama::Llama::new(&server, model)?)
+                }
+                args::Engine::Api {
+                    server,
+                    model,
+                    key_env,
+                    long,
+                } => {
+                    use accel::api::{Api, Lifetime};
+                    let key = accel::api::key_from_env(&key_env)?;
+                    let lifetime = if long {
+                        Lifetime::Long
+                    } else {
+                        Lifetime::Short
+                    };
+                    let api = Api::new(&server, &model, key, accel::api::secret()?, lifetime)?;
+                    accel::serve(&serve.listen, api)
+                }
+            },
             Command::Run(run) if run.template == "python-agent" => {
                 agent::run(&mut Client::connect(&dir)?, &run)
             }

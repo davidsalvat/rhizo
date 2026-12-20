@@ -32,6 +32,7 @@ pub const ALLOWED: &[(&str, &[&str])] = &[
     ),
     ("rhizo-sched", &[]),
     ("rhizo-cap", &[]),
+    ("rhizo-accel", &[]),
     ("rhizo-prof", &[]),
     ("rhizo-control", &[]),
     (
@@ -66,7 +67,16 @@ pub const ALLOWED: &[(&str, &[&str])] = &[
     ),
     ("rhizo-cells", &[]),
     ("xtask", &["rhizo-fs", "rhizo-control"]),
-    ("rhizo-cli", &["rhizo-control", "xtask", "rhizo-snapshot"]),
+    (
+        "rhizo-cli",
+        &[
+            "rhizo-control",
+            "xtask",
+            "rhizo-snapshot",
+            "rhizo-accel",
+            "rhizo-hal",
+        ],
+    ),
 ];
 
 /// Workspace-internal edges `(from, to)` found in `cargo metadata` output.
