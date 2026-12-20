@@ -94,6 +94,27 @@ tokenizer files) are not cells. They are read-only snapshot views
 blocks come from a file set the host holds, so they are shared across
 domains without creating a channel (H-D12, item 10).
 
+How the kernel adds one (task 1.5):
+
+- The module table holds the module's files as a snapshot view, taken
+  when the host loads it, and the module its files are for, if any
+  (`files_for`).
+- `add` checks the whitelist, the catalogue and approval as for any
+  module. It makes no child and no channel, and replies 0. It uses
+  nothing of the module budget, because the view's blocks stay the host's,
+  shared copy-on-write.
+- The view is mounted read-only at `/opt/modules/<name>`, with `/opt` and
+  `/opt/modules` made if missing. It goes in the requester or, when the
+  module's files are for another module, in each of the requester's
+  module children of that module. The requester has no `chan/` or `cell/`
+  entry for it.
+- Refusals: `ENOENT` when the files are for a module the requester has no
+  child of; `EEXIST` when something is already at the mount point (the
+  module added twice); `EINVAL` for an add that delegates a policy, since
+  there is no child to hold it.
+- A file-only module cannot be removed while the cell lives. It goes with
+  the cell's files.
+
 **What a module offers** is named by its manifest's `interface`. Two
 interfaces are defined. Both use JSON messages on the `SOCK_SEQPACKET`
 channel, so any language can drive them:
