@@ -433,3 +433,242 @@ proptest! {
         }
     }
 }
+
+mod kv {
+    use crate::kv::{self, BlockId, KvBlock, KvIndex, MAX_TOKENS};
+    use crate::{Dtype, Layout};
+    use proptest::prelude::*;
+
+    fn layout(layers: u16, kv_heads: u16, head_dim: u16, dtype: Dtype) -> Layout {
+        Layout {
+            layers,
+            kv_heads,
+            head_dim,
+            dtype,
+            rope_theta: 10_000f32.to_bits(),
+        }
+    }
+
+    fn block() -> impl Strategy<Value = KvBlock> {
+        (
+            0u16..4,
+            1u16..3,
+            1u16..5,
+            prop_oneof![Just(Dtype::F32), Just(Dtype::F16), Just(Dtype::Bf16)],
+            any::<[u8; 32]>(),
+            0u32..1 << 30,
+            proptest::collection::vec(any::<u32>(), 0..40),
+        )
+            .prop_flat_map(|(layers, heads, dim, dtype, model, first, tokens)| {
+                let layout = layout(layers, heads, dim, dtype);
+                let len = kv::data_bytes(&layout, tokens.len()).unwrap();
+                proptest::collection::vec(any::<u8>(), len).prop_map(move |data| KvBlock {
+                    model,
+                    layout,
+                    first,
+                    tokens: tokens.clone(),
+                    data,
+                })
+            })
+    }
+
+    proptest! {
+        #[test]
+        fn kv_export_then_import_gives_the_same_tokens(session in block(), n in 1usize..10) {
+            let blocks = session.split(n).unwrap();
+            prop_assert_eq!(blocks.len(), session.tokens.len().div_ceil(n));
+            let files: Vec<Vec<u8>> = blocks
+                .iter()
+                .map(|b| {
+                    let mut out = Vec::new();
+                    b.encode(&mut out);
+                    out
+                })
+                .collect();
+            let back: Vec<KvBlock> = files.iter().map(|f| KvBlock::decode(f).unwrap()).collect();
+            prop_assert_eq!(&back, &blocks);
+            if session.tokens.is_empty() {
+                prop_assert!(KvBlock::join(&back).is_err());
+            } else {
+                prop_assert_eq!(KvBlock::join(&back).unwrap(), session);
+            }
+        }
+
+        #[test]
+        fn kv_decoding_any_bytes_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..200)) {
+            let mut framed = b"KV\x01".to_vec();
+            framed.extend_from_slice(&bytes);
+            for input in [&bytes, &framed] {
+                if let Ok(b) = KvBlock::decode(input) {
+                    let mut out = Vec::new();
+                    b.encode(&mut out);
+                    prop_assert_eq!(&out, input);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kv_blocks_refuse_bad_lengths_and_gaps() {
+        let l = layout(2, 1, 2, Dtype::F16);
+        let whole = KvBlock {
+            model: [7; 32],
+            layout: l,
+            first: 10,
+            tokens: vec![1, 2, 3],
+            data: (0..kv::data_bytes(&l, 3).unwrap() as u8).collect(),
+        };
+        assert_eq!(whole.data.len(), 2 * 2 * 3 * 2 * 2);
+        let mut bytes = Vec::new();
+        whole.encode(&mut bytes);
+        assert_eq!(bytes.len(), kv::HEADER_LEN + 3 * 4 + whole.data.len());
+        assert_eq!(KvBlock::decode(&bytes), Ok(whole.clone()));
+        for cut in 0..bytes.len() {
+            assert!(KvBlock::decode(&bytes[..cut]).is_err(), "cut at {cut}");
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(KvBlock::decode(&longer), Err(kv::Error::Malformed));
+        let mut foreign = bytes.clone();
+        foreign[2] = 2;
+        assert_eq!(KvBlock::decode(&foreign), Err(kv::Error::Foreign));
+        let mut dtype = bytes.clone();
+        dtype[41] = 9;
+        assert_eq!(KvBlock::decode(&dtype), Err(kv::Error::Malformed));
+        let mut lying = bytes.clone();
+        lying[50..54].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(KvBlock::decode(&lying), Err(kv::Error::Malformed));
+        let mut many = bytes.clone();
+        many[50..54].copy_from_slice(&(MAX_TOKENS as u32 + 1).to_le_bytes());
+        assert_eq!(KvBlock::decode(&many), Err(kv::Error::Malformed));
+
+        let parts = whole.split(2).unwrap();
+        assert_eq!(parts[1].first, 12);
+        assert_eq!(
+            KvBlock::join(&[parts[1].clone(), parts[0].clone()]),
+            Err(kv::Error::Malformed)
+        );
+        let mut other = parts[1].clone();
+        other.model = [8; 32];
+        assert_eq!(
+            KvBlock::join(&[parts[0].clone(), other]),
+            Err(kv::Error::Malformed)
+        );
+        let mut short = whole.clone();
+        short.data.pop();
+        assert_eq!(short.split(2), None);
+        assert_eq!(whole.split(0), None);
+    }
+
+    #[test]
+    fn kv_q8_0_rows_are_whole_blocks_of_32() {
+        assert_eq!(kv::row_bytes(&layout(1, 2, 32, Dtype::Q8_0)), Some(68));
+        assert_eq!(kv::row_bytes(&layout(1, 1, 16, Dtype::Q8_0)), None);
+        assert_eq!(
+            kv::data_bytes(&layout(3, 2, 32, Dtype::Q8_0), 5),
+            Some(68 * 5 * 2 * 3)
+        );
+    }
+
+    #[test]
+    fn kv_index_shares_a_prefix_within_a_domain_only() {
+        let model = [1; 32];
+        let mut index = KvIndex::default();
+        let a = index.insert(1, &model, None, &[1, 2], || "a").unwrap();
+        let b = index.insert(1, &model, Some(a), &[3, 4], || "b").unwrap();
+        assert_eq!(index.insert(1, &model, None, &[1, 2], || "dup"), Some(a));
+        let other = index.insert(2, &model, None, &[1, 2], || "other").unwrap();
+        assert_ne!(other, a, "another domain gets its own block");
+        assert_eq!(index.prefix(1, &model, &[1, 2, 3, 4, 5], 2), vec![a, b]);
+        assert_eq!(index.prefix(2, &model, &[1, 2, 3, 4], 2), vec![other]);
+        assert_eq!(index.prefix(1, &[9; 32], &[1, 2], 2), Vec::<BlockId>::new());
+        assert_eq!(index.prefix(1, &model, &[1, 2], 0), Vec::<BlockId>::new());
+        assert_eq!(index.get(2, a), None);
+        assert_eq!(index.release(2, a), Vec::<&str>::new(), "not domain 2's");
+        assert_eq!(index.insert(2, &model, Some(a), &[3, 4], || "x"), None);
+        assert_eq!(index.insert(1, &[9; 32], Some(a), &[3, 4], || "x"), None);
+
+        // `a` is held twice and by `b`; releasing `b` frees it, then `a`
+        // once all its references go.
+        assert_eq!(index.release(1, b), vec!["b"]);
+        assert_eq!(index.release(1, a), Vec::<&str>::new());
+        assert_eq!(index.release(1, a), vec!["a"]);
+        assert_eq!(index.release(2, other), vec!["other"]);
+        assert!(index.is_empty());
+    }
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Insert { domain: u32, seq: usize },
+        Release(usize),
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            (0u32..3, 0usize..4).prop_map(|(domain, seq)| Op::Insert { domain, seq }),
+            any::<usize>().prop_map(Op::Release),
+        ]
+    }
+
+    /// Prompts that share prefixes with one another.
+    const SEQS: [&[u32]; 4] = [&[1, 2, 3, 4], &[1, 2, 3, 5], &[1, 2], &[7, 8, 1, 2]];
+
+    proptest! {
+        #[test]
+        fn kv_index_lookups_never_cross_domains(ops in proptest::collection::vec(op(), 1..60)) {
+            let model = [3; 32];
+            let mut index = KvIndex::default();
+            let (mut made, mut freed) = (0u32, 0usize);
+            let mut held: Vec<(u32, usize, Vec<BlockId>)> = Vec::new();
+            for op in ops {
+                match op {
+                    Op::Insert { domain, seq } => {
+                        let mut ids = Vec::new();
+                        for chunk in SEQS[seq].chunks(2) {
+                            let id = index
+                                .insert(domain, &model, ids.last().copied(), chunk, || {
+                                    made += 1;
+                                    (domain, made)
+                                })
+                                .unwrap();
+                            ids.push(id);
+                        }
+                        held.push((domain, seq, ids));
+                    }
+                    Op::Release(i) if !held.is_empty() => {
+                        let (domain, _, ids) = held.remove(i % held.len());
+                        for id in ids.into_iter().rev() {
+                            let values = index.release(domain, id);
+                            prop_assert!(values.iter().all(|v| v.0 == domain));
+                            freed += values.len();
+                        }
+                    }
+                    Op::Release(_) => {}
+                }
+                for (domain, seq, ids) in &held {
+                    for &id in ids {
+                        prop_assert_eq!(index.get(*domain, id).map(|v| v.0), Some(*domain));
+                        for other in (0..3).filter(|d| d != domain) {
+                            prop_assert_eq!(index.get(other, id), None);
+                        }
+                    }
+                    prop_assert_eq!(&index.prefix(*domain, &model, SEQS[*seq], 2), ids);
+                }
+                for d in 0..3u32 {
+                    for seq in SEQS {
+                        for id in index.prefix(d, &model, seq, 2) {
+                            prop_assert_eq!(index.get(d, id).map(|v| v.0), Some(d));
+                        }
+                    }
+                }
+            }
+            for (domain, _, ids) in held {
+                for id in ids.into_iter().rev() {
+                    freed += index.release(domain, id).len();
+                }
+            }
+            prop_assert!(index.is_empty());
+            prop_assert_eq!(freed, made as usize, "every block freed once");
+        }
+    }
+}

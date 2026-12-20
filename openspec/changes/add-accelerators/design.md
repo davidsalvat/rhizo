@@ -466,8 +466,10 @@ tier 2: the snapshot file  (disk, shared pages by reference) tens of ms per GiB 
   snapshots, saved to files, and shared by reference between snapshots
   of one template (`snapshots-on-disk`).
 - **Shared by content within a domain only.** The kernel indexes KV
-  blocks by (domain, fingerprint, hash chain of the block's tokens, as
-  vLLM's prefix cache does). Two cells of one domain with the same prefix
+  blocks by (domain, fingerprint, the block before it, the block's own
+  tokens): a chain like vLLM's prefix cache, but keyed by the tokens
+  themselves rather than a hash of them, so two different prefixes can
+  never collide into one block. Two cells of one domain with the same prefix
   share one frame. Cells of different domains never do, even with
   identical prompts: deduplication across domains is a storage channel
   (a write that is slow because it broke sharing reveals the other
