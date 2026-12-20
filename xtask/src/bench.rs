@@ -276,7 +276,7 @@ pub struct Results {
 }
 
 impl Results {
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         json!({
             "environment": self.environment,
             "date": self.date,
@@ -641,13 +641,22 @@ fn measure(opts: &Options) -> Result<Results> {
 
 /// The results of a measurement, labelled with this machine.
 fn finish(opts: &Options, metrics: Vec<Metric>, skipped: Vec<(String, String)>) -> Results {
+    results(&opts.env, metrics, skipped)
+}
+
+/// `metrics` and `skipped` labelled with `environment` and this machine.
+pub(crate) fn results(
+    environment: &str,
+    metrics: Vec<Metric>,
+    skipped: Vec<(String, String)>,
+) -> Results {
     let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let mut runner = Runner::from_cpuinfo(&cpuinfo);
     runner.kvm = vmm::kvm_available();
     runner.guest_pmu = guest_pmu(&metrics, &skipped);
     runner.tsc_mhz = tsc_mhz(&boot_log());
     Results {
-        environment: opts.env.clone(),
+        environment: environment.into(),
         date: today(),
         kvm: runner.kvm,
         metrics,

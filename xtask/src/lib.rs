@@ -27,6 +27,7 @@ mod profile;
 mod refguest;
 pub mod report;
 pub mod tools;
+mod versus;
 pub mod vmm;
 mod workloads;
 
@@ -119,6 +120,15 @@ Commands:
   ci [--part <k>/<n>]        Everything CI runs: fmt, clippy, test; with
                              --part, part 1 lints and every part runs its
                              share of the test steps
+  compare [options]          The comparison's agent as a Rhizo cell and as a
+                             Linux guest in Firecracker, same operations
+                             (docs/comparison.md); writes the results as
+                             JSON and a Markdown table
+      --runs <n>             Rhizo VM boots per state size (default 3)
+      --vmm <name>           VMM of the Rhizo VM (default firecracker)
+      --mib <a,b>            The agent's state sizes (default 16,128)
+      --output <file>        Results (default compare-results.json; the
+                             table next to it as .md)
   demo agent --llm <url> --model <name> [--vmm <name>] [--accel <a>]
                              The CPython agent in a cell against a real
                              OpenAI-compatible model (Ollama, llama-server),
@@ -172,6 +182,7 @@ pub fn main() -> ExitCode {
         Some("profile") => profile::ProfileArgs::parse(rest).and_then(|a| profile::cmd(&a)),
         Some("ci") => RunArgs::parse_ci(rest).and_then(|a| cmd_ci(&a)),
         Some("demo") => demo::cmd(rest),
+        Some("compare") => versus::Options::parse(rest).and_then(|o| versus::cmd(&o)),
         Some("mutants") => cmd_mutants(),
         Some("help") | Some("--help") | Some("-h") | None => {
             print!("{HELP}");

@@ -65,6 +65,11 @@ fn wait_for(host: &mut Host, id: u32, line: &[u8], times: usize) {
 pub fn run(console: &mut impl Console, workload: Workload) {
     match workload {
         Workload::Laptop => laptop(console),
+        // Built into `bench-cell` kernels only, like this function's caller.
+        Workload::Compare => {
+            #[cfg(feature = "bench-cell")]
+            crate::cell::compare_with_vms(console);
+        }
         Workload::Server => {
             server(console);
             let o = fill_memory();

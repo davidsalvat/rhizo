@@ -75,6 +75,8 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
         "warm\nprimes below 2000000: 148933, below 1000: 168\n",
         Ending::Exit(0),
     ),
+    // The comparison's agent at end of file: ready, no request.
+    ("agent_state", "agent-ready 1\n", Ending::Exit(0)),
     ("loopback", "loopback ok\n", Ending::Exit(0)),
     ("piper", "pipes ok\n", Ending::Exit(0)),
     (

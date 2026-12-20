@@ -263,6 +263,28 @@ pub struct Mark {
     /// Nanoseconds every thread of the VMM process ran (`None` when
     /// `/proc` does not say).
     pub cpu_ns: Option<u64>,
+    /// The VMM process's proportional set size in bytes (design D10 of
+    /// `add-vm-comparison`; `None` when `/proc` does not say).
+    pub pss_bytes: Option<u64>,
+}
+
+/// The proportional set size of process `pid` in bytes, from
+/// `/proc/PID/smaps_rollup`.
+pub fn process_pss_bytes(pid: u32) -> Option<u64> {
+    pss_bytes(&fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?)
+}
+
+/// The `Pss:` line of an `smaps_rollup` text, in bytes.
+pub fn pss_bytes(rollup: &str) -> Option<u64> {
+    let kib = rollup
+        .lines()
+        .find_map(|l| l.strip_prefix("Pss:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(kib * 1024)
 }
 
 /// Nanoseconds every thread of process `pid` has run, from the first field
@@ -285,6 +307,8 @@ pub enum Bench {
     Laptop { idle_secs: u16, llm_delay_ms: u32 },
     /// `bench=server cells=N secs=S`.
     Server { cells: u16, secs: u16 },
+    /// `bench=compare mib=N` (change `add-vm-comparison`).
+    Compare { mib: u16 },
 }
 
 impl Bench {
@@ -301,6 +325,7 @@ impl Bench {
                 format!(" bench=laptop secs={idle_secs}{llm}")
             }
             Bench::Server { cells, secs } => format!(" bench=server cells={cells} secs={secs}"),
+            Bench::Compare { mib } => format!(" bench=compare mib={mib}"),
         }
     }
 }
@@ -771,6 +796,7 @@ pub fn run(vmm: Vmm, guest: &Guest, opts: RunOptions) -> Result<VmRun> {
                             name: String::from_utf8_lossy(name).trim().to_string(),
                             at: now,
                             cpu_ns: process_cpu_ns(pid),
+                            pss_bytes: process_pss_bytes(pid),
                         });
                     }
                     line_start += end + 1;
@@ -863,6 +889,18 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pss_comes_from_smaps_rollup() {
+        let rollup = "55d0c0000000-7ffd00000000 ---p 00000000 00:00 0 [rollup]\n\
+                      Rss:              528392 kB\n\
+                      Pss:              131337 kB\n\
+                      Pss_Anon:         120000 kB\n";
+        assert_eq!(pss_bytes(rollup), Some(131_337 * 1024));
+        assert_eq!(pss_bytes("Rss: 1 kB\n"), None);
+        let own = process_pss_bytes(std::process::id()).expect("this process's PSS");
+        assert!(own > 0);
+    }
 
     #[test]
     fn exit_codes_map_to_results() {
