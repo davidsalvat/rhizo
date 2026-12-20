@@ -28,7 +28,8 @@ questions (proposal, "Decisions taken by the user").
 - [x] 1.4a Module servers reseed after the copy, and loaded modules are published (D1, H-D21, H-D22); verify the in-kernel `module_children_reseed` (two agents in two domains add `python`; their `random.random()` answers differ) with CPython built
 - [x] 1.5 File-only modules as snapshot views (D1); verify the in-kernel `file_only_module`
 - [x] 1.6 Snapshot format version 14: module policy, with its upgrade step from 13 and a recorded version-13 file (D7, H-D20); verify `cargo test -p rhizo-snapshot module_policy` and `version_13_file_upgrades`
-- [ ] 1.7 Hostile tests: `requests_grants_no_internet`, `module_refusals`, `child_policy_is_a_subset`, `module_requests_fuzzed` (hostile frames on the endpoint); verify on both architectures
+- [x] 1.7 Hostile tests: `requests_grants_no_internet`, `module_refusals`, `child_policy_is_a_subset`, `module_requests_fuzzed` (hostile frames on the endpoint); verify on both architectures
+  - `child_policy_is_a_subset` covers every way a cell gets a module policy: the host's placement, `set_modules` and moves, an agent's delegation and a delegated module's own. `module_requests_fuzzed` sends 3000 frames from a fixed-seed generator; those carrying the kernel endpoint itself are refused at `sendmsg` (`EPERM`, a kernel endpoint moves to no one), every other gets one reply with its identifier, empty frames included.
 
 ## 2. Signed catalogue
 
