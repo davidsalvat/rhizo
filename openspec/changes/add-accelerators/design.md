@@ -265,7 +265,9 @@ pub trait AcceleratorLink {
 ```
 
 - **`rhizo-hal`** gains `AcceleratorLink` and, in `testing`, a
-  **`FakeAccelerator`**: a deterministic broker in memory with a toy
+  **`FakeAccelerator`**: the deterministic engine a fake broker runs
+  (`rhizo-hal` depends on nothing, so the frames around it are the
+  broker's, from `rhizo-accel`), with a toy
   model whose next token is a hash of the context, KV blocks whose bytes
   are a function of (fingerprint, position, token), a device memory
   limit, a prefill cost in fake device ticks proportional to the tokens

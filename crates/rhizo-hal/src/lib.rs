@@ -164,10 +164,20 @@ pub trait NetLink {
     fn recv(&mut self, take: &mut dyn FnMut(&[u8])) -> bool;
 }
 
+/// A link to an accelerator broker (change `add-accelerators`): request
+/// frames out, completion frames in. The broker runs outside the VM; the
+/// frames are `rhizo-accel`'s.
+pub trait AcceleratorLink {
+    /// Queues one request frame; `false` if the link has no room now.
+    fn send(&mut self, frame: &[u8]) -> bool;
+    /// Hands the next completion frame to `take`; `false` if none waits.
+    fn recv(&mut self, take: &mut dyn FnMut(&[u8])) -> bool;
+}
+
 /// In-memory test doubles for host tests.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::{Console, CycleCounter, Entropy, NetLink, PhysicalMemory, Tlb};
+    use super::{AcceleratorLink, Console, CycleCounter, Entropy, NetLink, PhysicalMemory, Tlb};
     use std::cell::Cell;
     use std::collections::{BTreeMap, VecDeque};
     use std::string::String;
@@ -198,6 +208,263 @@ pub mod testing {
                 }
                 None => false,
             }
+        }
+    }
+
+    /// An accelerator link whose wire is two queues: request frames go to
+    /// `sent`, completions put in `inbox` are received.
+    #[derive(Debug, Default)]
+    pub struct QueueAccelLink {
+        pub sent: VecDeque<Vec<u8>>,
+        pub inbox: VecDeque<Vec<u8>>,
+    }
+
+    impl AcceleratorLink for QueueAccelLink {
+        fn send(&mut self, frame: &[u8]) -> bool {
+            self.sent.push_back(frame.to_vec());
+            true
+        }
+        fn recv(&mut self, take: &mut dyn FnMut(&[u8])) -> bool {
+            match self.inbox.pop_front() {
+                Some(frame) => {
+                    take(&frame);
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+
+    /// Bytes of device memory one token's KV record takes in a
+    /// [`FakeAccelerator`]: the token (`u32`, little endian), then 12
+    /// bytes that are a function of the model, the position and the token.
+    pub const FAKE_KV_BYTES: usize = 16;
+
+    /// What a [`FakeAccelerator`] refuses; a refused operation changes
+    /// nothing.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FakeError {
+        /// The fake serves no model with this fingerprint.
+        NoModel,
+        /// No open session has this number.
+        NoSession,
+        /// The device memory limit would be passed.
+        OutOfMemory,
+        /// The device is lost until the broker restarts.
+        DeviceLost,
+        /// KV bytes that this model did not produce.
+        Corrupt,
+    }
+
+    #[derive(Debug, Clone)]
+    struct FakeSession {
+        model: [u8; 32],
+        tokens: Vec<u32>,
+        state: u64,
+    }
+
+    /// A deterministic accelerator engine in memory, the one a fake broker
+    /// runs: a toy model whose next token is a hash of the model and the
+    /// context, KV records whose bytes are a function of (model, position,
+    /// token), a device memory limit, a count of the tokens it prefilled
+    /// (so a test sees that a restored session needs no new prefill), and
+    /// injected failures (device lost, broker restart).
+    #[derive(Debug, Clone)]
+    pub struct FakeAccelerator {
+        /// Fingerprints of the models it serves.
+        pub models: Vec<[u8; 32]>,
+        /// Device memory, in bytes, all sessions' KV records may take.
+        pub mem_limit: u64,
+        sessions: BTreeMap<u32, FakeSession>,
+        next: u32,
+        prefilled: u64,
+        lost: bool,
+    }
+
+    fn mix(a: u64, b: u64) -> u64 {
+        let mut z = (a ^ b.rotate_left(29)).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn seed(model: &[u8; 32]) -> u64 {
+        model
+            .chunks(8)
+            .fold(0, |h, c| mix(h, u64::from_le_bytes(c.try_into().unwrap())))
+    }
+
+    fn kv_record(model: &[u8; 32], pos: usize, token: u32) -> [u8; FAKE_KV_BYTES] {
+        let h = mix(mix(seed(model), pos as u64), u64::from(token));
+        let mut out = [0; FAKE_KV_BYTES];
+        out[..4].copy_from_slice(&token.to_le_bytes());
+        out[4..12].copy_from_slice(&h.to_le_bytes());
+        out[12..].copy_from_slice(&(mix(h, 1) as u32).to_le_bytes());
+        out
+    }
+
+    impl FakeAccelerator {
+        /// Size of the toy model's vocabulary.
+        pub const VOCAB: u32 = 32_000;
+
+        /// An engine serving `models`, with `mem_limit` bytes of device
+        /// memory.
+        pub fn new(models: Vec<[u8; 32]>, mem_limit: u64) -> Self {
+            Self {
+                models,
+                mem_limit,
+                sessions: BTreeMap::new(),
+                next: 1,
+                prefilled: 0,
+                lost: false,
+            }
+        }
+
+        /// Tokens computed by prefill since the engine was made, across
+        /// restarts.
+        pub fn prefilled(&self) -> u64 {
+            self.prefilled
+        }
+
+        /// Device memory the open sessions' KV records take.
+        pub fn used(&self) -> u64 {
+            self.sessions
+                .values()
+                .map(|s| s.tokens.len() as u64)
+                .sum::<u64>()
+                * FAKE_KV_BYTES as u64
+        }
+
+        fn ready(&self) -> Result<(), FakeError> {
+            if self.lost {
+                Err(FakeError::DeviceLost)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn fits(&self, more: usize) -> Result<(), FakeError> {
+            let more = (more as u64).saturating_mul(FAKE_KV_BYTES as u64);
+            if self.used().saturating_add(more) > self.mem_limit {
+                return Err(FakeError::OutOfMemory);
+            }
+            Ok(())
+        }
+
+        fn session(&mut self, id: u32) -> Result<&mut FakeSession, FakeError> {
+            self.ready()?;
+            self.sessions.get_mut(&id).ok_or(FakeError::NoSession)
+        }
+
+        fn insert(&mut self, session: FakeSession) -> u32 {
+            let id = self.next;
+            self.next += 1;
+            self.sessions.insert(id, session);
+            id
+        }
+
+        /// Opens an empty session on `model`; its number is never reused.
+        pub fn open(&mut self, model: [u8; 32]) -> Result<u32, FakeError> {
+            self.ready()?;
+            if !self.models.contains(&model) {
+                return Err(FakeError::NoModel);
+            }
+            let state = seed(&model);
+            Ok(self.insert(FakeSession {
+                model,
+                tokens: Vec::new(),
+                state,
+            }))
+        }
+
+        /// Prefills `tokens` at the end of the session's context.
+        pub fn append(&mut self, id: u32, tokens: &[u32]) -> Result<(), FakeError> {
+            self.session(id)?;
+            self.fits(tokens.len())?;
+            let session = self.session(id)?;
+            for &token in tokens {
+                session.tokens.push(token);
+                session.state = mix(session.state, u64::from(token));
+            }
+            self.prefilled += tokens.len() as u64;
+            Ok(())
+        }
+
+        /// Generates `max` tokens, each the toy model's next token for the
+        /// context so far, and appends them to the context.
+        pub fn generate(&mut self, id: u32, max: u32) -> Result<Vec<u32>, FakeError> {
+            self.session(id)?;
+            self.fits(max as usize)?;
+            let session = self.session(id)?;
+            let out: Vec<u32> = (0..max)
+                .map(|_| {
+                    let token = (session.state % u64::from(Self::VOCAB)) as u32;
+                    session.tokens.push(token);
+                    session.state = mix(session.state, u64::from(token));
+                    token
+                })
+                .collect();
+            Ok(out)
+        }
+
+        /// The session's KV records, one per token of its context.
+        pub fn kv(&mut self, id: u32) -> Result<Vec<u8>, FakeError> {
+            let session = self.session(id)?;
+            Ok(session
+                .tokens
+                .iter()
+                .enumerate()
+                .flat_map(|(pos, &t)| kv_record(&session.model, pos, t))
+                .collect())
+        }
+
+        /// Opens a session on `model` from KV records [`Self::kv`] gave,
+        /// without prefilling them.
+        pub fn restore(&mut self, model: [u8; 32], kv: &[u8]) -> Result<u32, FakeError> {
+            self.ready()?;
+            if !self.models.contains(&model) {
+                return Err(FakeError::NoModel);
+            }
+            if !kv.len().is_multiple_of(FAKE_KV_BYTES) {
+                return Err(FakeError::Corrupt);
+            }
+            let mut session = FakeSession {
+                model,
+                tokens: Vec::new(),
+                state: seed(&model),
+            };
+            for (pos, record) in kv.chunks(FAKE_KV_BYTES).enumerate() {
+                let token = u32::from_le_bytes(record[..4].try_into().unwrap());
+                if record != kv_record(&model, pos, token) {
+                    return Err(FakeError::Corrupt);
+                }
+                session.tokens.push(token);
+                session.state = mix(session.state, u64::from(token));
+            }
+            self.fits(session.tokens.len())?;
+            Ok(self.insert(session))
+        }
+
+        /// Closes a session and frees its KV records.
+        pub fn close(&mut self, id: u32) -> Result<(), FakeError> {
+            self.session(id)?;
+            self.sessions.remove(&id);
+            Ok(())
+        }
+
+        /// Injects a lost device: every session is gone and every
+        /// operation fails with [`FakeError::DeviceLost`] until
+        /// [`Self::restart`].
+        pub fn lose_device(&mut self) {
+            self.sessions.clear();
+            self.lost = true;
+        }
+
+        /// Injects a broker restart: every session is gone, the device
+        /// works again, the prefill count stays.
+        pub fn restart(&mut self) {
+            self.sessions.clear();
+            self.lost = false;
         }
     }
 
@@ -326,7 +593,8 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::testing::{
-        FakePhysicalMemory, ManualCycleCounter, QueueLink, RecordingConsole, RecordingTlb,
+        FAKE_KV_BYTES, FakeAccelerator, FakeError, FakePhysicalMemory, ManualCycleCounter,
+        QueueAccelLink, QueueLink, RecordingConsole, RecordingTlb,
     };
     use super::*;
     use core::fmt::Write;
@@ -425,5 +693,134 @@ mod tests {
         assert_eq!(counter.cycles(), 10);
         counter.advance(5);
         assert_eq!(counter.cycles(), 15);
+    }
+
+    const MODEL: [u8; 32] = [7; 32];
+    const OTHER: [u8; 32] = [9; 32];
+
+    fn fake() -> FakeAccelerator {
+        FakeAccelerator::new(vec![MODEL, OTHER], 1 << 20)
+    }
+
+    #[test]
+    fn queue_accel_link_moves_frames() {
+        let mut link = QueueAccelLink::default();
+        assert!(link.send(b"open"));
+        assert_eq!(link.sent.pop_front().unwrap(), b"open");
+        link.inbox.push_back(b"opened".to_vec());
+        let mut got = Vec::new();
+        assert!(link.recv(&mut |f| got.extend_from_slice(f)));
+        assert_eq!(got, b"opened");
+        assert!(!link.recv(&mut |_| {}));
+    }
+
+    #[test]
+    fn fake_accelerator_generates_the_same_tokens_for_the_same_context() {
+        let (mut a, mut b) = (fake(), fake());
+        let (sa, sb) = (a.open(MODEL).unwrap(), b.open(MODEL).unwrap());
+        a.append(sa, &[1, 2, 3]).unwrap();
+        b.append(sb, &[1, 2, 3]).unwrap();
+        let tokens = a.generate(sa, 8).unwrap();
+        assert_eq!(tokens.len(), 8);
+        assert!(tokens.iter().all(|&t| t < FakeAccelerator::VOCAB));
+        assert_eq!(b.generate(sb, 8).unwrap(), tokens);
+
+        let other = a.open(OTHER).unwrap();
+        a.append(other, &[1, 2, 3]).unwrap();
+        assert_ne!(a.generate(other, 8).unwrap(), tokens, "the model matters");
+        let longer = a.open(MODEL).unwrap();
+        a.append(longer, &[1, 2, 3, 4]).unwrap();
+        assert_ne!(
+            a.generate(longer, 8).unwrap(),
+            tokens,
+            "the context matters"
+        );
+        assert_eq!(a.prefilled(), 3 + 3 + 4, "generation is not prefill");
+    }
+
+    #[test]
+    fn fake_accelerator_kv_bytes_depend_on_model_position_and_token() {
+        let mut acc = fake();
+        let (s1, s2, s3) = (
+            acc.open(MODEL).unwrap(),
+            acc.open(MODEL).unwrap(),
+            acc.open(OTHER).unwrap(),
+        );
+        for s in [s1, s2, s3] {
+            acc.append(s, &[5, 5]).unwrap();
+        }
+        let kv = acc.kv(s1).unwrap();
+        assert_eq!(kv.len(), 2 * FAKE_KV_BYTES);
+        assert_eq!(acc.kv(s2).unwrap(), kv);
+        assert_ne!(acc.kv(s3).unwrap(), kv);
+        assert_ne!(kv[..FAKE_KV_BYTES], kv[FAKE_KV_BYTES..], "position matters");
+    }
+
+    #[test]
+    fn fake_accelerator_restores_kv_without_prefilling_it() {
+        let mut acc = fake();
+        let s = acc.open(MODEL).unwrap();
+        acc.append(s, &[10, 20, 30, 40]).unwrap();
+        let kv = acc.kv(s).unwrap();
+        let expected = acc.generate(s, 6).unwrap();
+        acc.restart();
+
+        let before = acc.prefilled();
+        let back = acc.restore(MODEL, &kv).unwrap();
+        assert_eq!(acc.prefilled(), before, "no re-prefill");
+        assert_eq!(acc.used(), 4 * FAKE_KV_BYTES as u64);
+        assert_eq!(acc.generate(back, 6).unwrap(), expected);
+    }
+
+    #[test]
+    fn fake_accelerator_refuses_foreign_kv_and_changes_nothing() {
+        let mut acc = fake();
+        let s = acc.open(MODEL).unwrap();
+        acc.append(s, &[1, 2]).unwrap();
+        let mut kv = acc.kv(s).unwrap();
+        let mut before = acc.clone();
+        assert_eq!(acc.restore(OTHER, &kv), Err(FakeError::Corrupt));
+        assert_eq!(acc.restore(MODEL, &kv[1..]), Err(FakeError::Corrupt));
+        assert_eq!(acc.restore([0; 32], &kv), Err(FakeError::NoModel));
+        kv[20] ^= 1;
+        assert_eq!(acc.restore(MODEL, &kv), Err(FakeError::Corrupt));
+        assert_eq!(acc.used(), before.used());
+        assert_eq!(acc.open(MODEL).unwrap(), before.open(MODEL).unwrap());
+    }
+
+    #[test]
+    fn fake_accelerator_keeps_to_its_device_memory() {
+        let mut acc = FakeAccelerator::new(vec![MODEL], 4 * FAKE_KV_BYTES as u64);
+        let (a, b) = (acc.open(MODEL).unwrap(), acc.open(MODEL).unwrap());
+        acc.append(a, &[1, 2, 3]).unwrap();
+        assert_eq!(acc.append(b, &[1, 2]), Err(FakeError::OutOfMemory));
+        assert_eq!(acc.generate(a, 2), Err(FakeError::OutOfMemory));
+        let kv = acc.kv(a).unwrap();
+        assert_eq!(acc.restore(MODEL, &kv), Err(FakeError::OutOfMemory));
+        assert_eq!(acc.prefilled(), 3, "a refused prefill computes nothing");
+        assert_eq!(acc.used(), 3 * FAKE_KV_BYTES as u64);
+        assert_eq!(acc.kv(b).unwrap(), Vec::<u8>::new());
+        acc.generate(a, 1).unwrap();
+        acc.close(a).unwrap();
+        assert_eq!(acc.used(), 0);
+        acc.append(b, &[1, 2, 3, 4]).unwrap();
+    }
+
+    #[test]
+    fn fake_accelerator_loses_its_device_and_restarts() {
+        let mut acc = fake();
+        let s = acc.open(MODEL).unwrap();
+        acc.append(s, &[1, 2]).unwrap();
+        acc.lose_device();
+        assert_eq!(acc.open(MODEL), Err(FakeError::DeviceLost));
+        assert_eq!(acc.generate(s, 1), Err(FakeError::DeviceLost));
+        assert_eq!(acc.used(), 0);
+        acc.restart();
+        assert_eq!(acc.generate(s, 1), Err(FakeError::NoSession));
+        let t = acc.open(MODEL).unwrap();
+        assert_ne!(t, s, "numbers are not reused");
+        assert_eq!(acc.prefilled(), 2);
+        assert_eq!(acc.open([0; 32]), Err(FakeError::NoModel));
+        assert_eq!(acc.close(s), Err(FakeError::NoSession));
     }
 }

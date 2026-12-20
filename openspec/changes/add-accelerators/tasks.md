@@ -14,7 +14,7 @@ D11).
 ## 1. Phase A: broker and model sessions (no GPU)
 
 - [x] 1.1 New crate `rhizo-accel`: frames with checked decoding, sessions, rights, budgets carved like `rhizo-cap`'s, the model fingerprint (D3, D4, D5); a row in `xtask/src/deps.rs` and in the code map of `AGENTS.md`; verify `cargo test -p rhizo-accel` (properties: decoding never panics on any bytes, budgets never exceed the parent's, rights never grow)
-- [ ] 1.2 `AcceleratorLink` in `rhizo-hal` and `testing::FakeAccelerator` (toy model, deterministic KV bytes, prefill counter, device memory limit, injected failures) (D4); verify `cargo test -p rhizo-hal fake_accelerator`
+- [x] 1.2 `AcceleratorLink` in `rhizo-hal` and `testing::FakeAccelerator` (toy model, deterministic KV bytes, prefill counter, device memory limit, injected failures) (D4); verify `cargo test -p rhizo-hal fake_accelerator`
 - [ ] 1.3 The broker `rhizo accel` in `cli/` with the `fake` engine and the llama.cpp adapter, and `xtask` running it with a tiny GGUF model on the CPU (D3, D4); verify `cargo test -p rhizo-cli accel` and a host test against `llama-server`
 - [ ] 1.4 The kernel's link over the card, accelerator handles with `infer` and `stats`, `/run/rhizo/accel/<label>` endpoints in `rhizo-abi`, budgets `accel.mem` and `accel.sessions` (D3, D5); verify `cargo test -p rhizo-abi accel` and the in-kernel `a_cell_chats_through_its_accelerator` and `no_handle_no_accelerator` on both architectures
 - [ ] 1.5 Protocol version 5: `rhizo up --accel`, `rhizo accel ls`, `rhizo run --accel`, grants and revocations audited (D10); verify `cargo test -p rhizo-control` and the `control` test step on both architectures
