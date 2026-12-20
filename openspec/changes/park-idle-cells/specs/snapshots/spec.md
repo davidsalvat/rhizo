@@ -1,0 +1,44 @@
+## ADDED Requirements
+
+### Requirement: Parked cells
+The kernel SHALL be able to park a cell that has no runnable thread:
+free its page tables and keep the frames it maps, with their
+permissions, without copying them. A parked cell SHALL keep its
+identifier, place in the tree, files, sockets, handles, quotas and the
+waits of its threads.
+
+#### Scenario: Memory of a parked fork
+- **WHEN** 1000 forks of a template of `idle`, each run into its sleep, are parked
+- **THEN** they hold at most 7,168 bytes each
+
+#### Scenario: A running cell is not parked
+- **WHEN** the host asks to park a cell that has a runnable thread, or a frozen template
+- **THEN** nothing is parked and the call says so
+
+### Requirement: Parked cells wake as live ones
+A parked cell SHALL be woken by what would wake it live (its deadline, a
+change on a socket it waits on, a host wake-up). It SHALL then run on
+from where it was, with the same memory contents, its output and exit
+status identical to a run where it was never parked.
+
+#### Scenario: Deadline
+- **WHEN** a cell sleeping for 50 ms is parked
+- **THEN** it runs again once its deadline passes, and its output is that of an unparked run
+
+#### Scenario: Socket
+- **WHEN** a cell waiting in `epoll_wait` on a socket is parked and another cell writes to that socket
+- **THEN** the parked cell wakes and reads the data
+
+#### Scenario: Suspend of a parked cell
+- **WHEN** a parked cell is suspended and resumed
+- **THEN** it runs on as a cell suspended live would
+
+### Requirement: Parking under memory pressure
+When free memory falls below the kernel's parking watermark, the kernel
+SHALL park waiting cells, those without a deadline and those with the
+furthest deadline first, before it refuses memory to any cell. Above the watermark, it SHALL park no cell by
+itself.
+
+#### Scenario: Pressure
+- **WHEN** idle cells are forked until memory runs out
+- **THEN** at least three times as many are held as without parking, and each one still wakes on its deadline
