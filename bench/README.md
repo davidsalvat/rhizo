@@ -442,12 +442,21 @@ the class has them, and with `environments.<env>` otherwise, with the same
 thresholds. It always compares deterministic metrics and `-icount`
 instruction counts with the default. A class may hold only timings that
 `environments.<env>` has. Any other entry fails the gate, so a class can
-neither loosen an instruction count nor add a metric. A run whose class
-has none is gated against the default, and the gate prints:
+neither loosen an instruction count nor add a metric.
+
+A run whose class has no baselines records its timings and does not gate
+them (change `bench-class-gates`): over 40 runs on main, seven CPU models
+served the job, each at its own level (median ratio of its timings to the
+default from 0.68 to 1.04), and every timing failure but one was a class
+compared against another class's values. Its deterministic metrics,
+instruction counts and missing metrics still gate. The gate prints:
 
 ```
-unknown runner class: <model>; compared against the default class
+unknown runner class: <model>; timings recorded, not gated
 ```
+
+An environment with no classes at all (`dedicated`) gates timings against
+its default as before.
 
 A known class prints this instead:
 
@@ -457,6 +466,48 @@ runner class `<class>`: timings compared against its own baselines
 
 When the gate fails on main, the timing-gate issue names the runner, its
 class and that line.
+
+### Learned gates per class (change `bench-class-gates`)
+
+The `ci` timing threshold is 100 %: alone, it catches a doubling, not a
+10 % slowdown. A class may also hold `class_gates.<env>.<class>.<name>`,
+a percentage per metric name. The gate takes the geometric mean, over the
+VMMs, of the run's values against the class's (inverted where higher is
+better) and fails when it is worse than that percentage:
+
+```
+FAILED bench: benchmark regression: cell.spawn_us
+  expected   at most 5% worse than runner class `intel-xeon-6975p-c` over its VMMs together
+  actual     11.6% worse (geometric mean over the VMMs)
+```
+
+One VMM's timing alone is too noisy for a narrow gate (twice each key's
+spread failed 7 of 10 steady runs in a replay); a regression in the
+kernel shows on every VMM at once, and their mean is steady. Names in
+`ungated` are not checked; the per-key threshold still applies. A gate
+must name a timing the class holds and be a percentage below the
+environment's timing threshold, or the check fails.
+
+A class is learned from at least five runs on it, all of one code (a
+change that moved a metric in between makes its old runs wrong
+references), each given with its own `--from`:
+
+```bash
+cargo xtask bench --env ci --learn-class <class> --from r1.json --from r2.json ... --from r5.json
+```
+
+It replaces `classes.ci.<class>` with the medians over the runs, except
+a timing that one run already measured more than the timing threshold
+worse than its median (it keeps the default's value), and
+`class_gates.ci.<class>` with twice the spread of each name's geometric
+mean over the runs, at least 5 %, rounded up, left out when not below
+the threshold. Re-learning is how a class follows an intended change; it
+is a baseline change like any other.
+
+`intel-xeon-6975p-c` was learned from its 8 runs on main from run
+50528039230 to 50584428355: 52 gates, 28 of them at 9 % or less. Learned
+from the first 5, the later 3 passed, and a run with one metric made 10 %
+slower on every VMM failed (design of `bench-class-gates`).
 
 The default `ci` baseline was measured on the class with the guest PMU
 (about 6.5 M boot cycles on `microvm`, `cell.syscall_ns` 68). The first
@@ -609,7 +660,8 @@ cargo xtask bench --from results.json --env ci --update-baseline --class <class>
 ```
 
 This writes `classes.ci.<class>`: the run's timings that the default `ci`
-baseline has, and nothing else. It refuses results measured on another
+baseline has, and nothing else. It learns no gates: `--learn-class` (above)
+learns both from five runs. It refuses results measured on another
 class, and it refuses a class that already has baselines. Change an
 existing class by hand, with the reason. A new class, like any baseline
 change, needs the project owner's approval in its pull request: give the
