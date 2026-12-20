@@ -1438,6 +1438,8 @@ fn busy_spec() -> rhizo_cap::Spec {
         weight: 250,
         cpu_max: 1500,
         cpus: 0b1100,
+        // Version 13 holds no module policy (task 1.6 adds one).
+        modules: rhizo_cap::modules::Policy::EMPTY,
     }
 }
 

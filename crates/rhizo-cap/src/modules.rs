@@ -40,6 +40,26 @@ impl Budget {
             && self.sockets <= other.sockets
     }
 
+    /// The budget as the tree's limits: modules alive at once count as
+    /// descendants.
+    pub(crate) fn as_limits(&self) -> crate::Limits {
+        crate::Limits {
+            memory: self.memory,
+            cpu_ns: self.cpu_ns,
+            sockets: self.sockets,
+            cells: self.children,
+        }
+    }
+
+    pub(crate) fn of_limits(l: crate::Limits) -> Self {
+        Self {
+            children: l.cells,
+            memory: l.memory,
+            cpu_ns: l.cpu_ns,
+            sockets: l.sockets,
+        }
+    }
+
     /// The smaller of both in every part.
     pub fn meet(&self, other: &Budget) -> Budget {
         Budget {
@@ -171,17 +191,19 @@ pub struct Policy {
 }
 
 impl Default for Policy {
-    /// The empty policy: no entry, a zero budget, the host as approver.
     fn default() -> Self {
-        Self {
-            budget: Budget::ZERO,
-            approver: Approver::Host,
-            entries: None,
-        }
+        Self::EMPTY
     }
 }
 
 impl Policy {
+    /// The empty policy: no entry, a zero budget, the host as approver.
+    pub const EMPTY: Self = Self {
+        budget: Budget::ZERO,
+        approver: Approver::Host,
+        entries: None,
+    };
+
     /// The policy of `entries`, or [`Error::Invalid`] past
     /// [`MODULE_ENTRIES_MAX`].
     pub fn new(budget: Budget, approver: Approver, entries: &[Entry]) -> Result<Self, Error> {

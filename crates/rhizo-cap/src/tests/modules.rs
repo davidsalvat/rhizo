@@ -344,3 +344,238 @@ proptest! {
         prop_assert!(Policy::default().within(&a));
     }
 }
+
+const GIB: u64 = 1 << 30;
+
+fn limits(memory: u64, cells: u32) -> Limits {
+    Limits {
+        memory,
+        cpu_ns: u64::MAX,
+        sockets: 4,
+        cells,
+    }
+}
+
+fn spec(l: Limits) -> Spec {
+    Spec {
+        limits: l,
+        ..Spec::default()
+    }
+}
+
+fn no_use(_: u32) -> Limits {
+    Limits::ZERO
+}
+
+/// Root agent 1 of 1 GiB and 8 descendants, with design D3's policy: four
+/// modules in 768 MiB, 16 sockets.
+fn agent_tree() -> Tree {
+    let mut t = Tree::new();
+    let l = Limits {
+        sockets: 64,
+        ..limits(GIB, 8)
+    };
+    t.add_root(1, spec(l), 0).unwrap();
+    let p = Policy::new(
+        Budget {
+            cpu_ns: u64::MAX,
+            ..budget(4, 768 * MIB)
+        },
+        Approver::Parent,
+        agent().entries(),
+    )
+    .unwrap();
+    t.set_modules(1, p, Actor::Host, &no_use).unwrap();
+    t
+}
+
+/// Design D3: the module budget is carved from the agent's limits when it
+/// is given, module children are carved from it alone, and an ended
+/// module gives its part back.
+#[test]
+fn module_children_carve_from_the_module_budget() {
+    let mut t = agent_tree();
+    assert_eq!(
+        t.own(1).unwrap().memory,
+        256 * MIB,
+        "the rest is the agent's"
+    );
+    let module = |mib| spec(limits(mib * MIB, 0));
+    t.add_module(2, 1, module(256), Actor::Cell(1)).unwrap();
+    t.add_module(3, 1, module(256), Actor::Cell(1)).unwrap();
+    assert!(t.get(2).unwrap().is_module());
+    let left = t.modules_left(1).unwrap();
+    assert_eq!((left.children, left.memory), (2, 256 * MIB));
+    assert_eq!(
+        t.own(1).unwrap().memory,
+        256 * MIB,
+        "modules leave it alone"
+    );
+    assert_eq!(
+        t.add_module(4, 1, module(512), Actor::Cell(1)),
+        Err(Error::Budget)
+    );
+    // An ordinary child is carved from the rest of the agent's limits.
+    assert_eq!(
+        t.add_child(4, 1, spec(limits(512 * MIB, 0)), Actor::Cell(1), &no_use),
+        Err(Error::Budget)
+    );
+    t.add_child(4, 1, spec(limits(128 * MIB, 0)), Actor::Cell(1), &no_use)
+        .unwrap();
+    assert_eq!(t.modules_left(1).unwrap().memory, 256 * MIB);
+    t.add_module(5, 1, module(64), Actor::Cell(1)).unwrap();
+    t.add_module(6, 1, module(64), Actor::Cell(1)).unwrap();
+    assert_eq!(
+        t.add_module(7, 1, module(1), Actor::Cell(1)),
+        Err(Error::Budget),
+        "four modules at once"
+    );
+    t.end(2, &mut || 100).unwrap();
+    assert_eq!(t.modules_left(1).unwrap().memory, 384 * MIB);
+    t.add_module(7, 1, module(1), Actor::Cell(1)).unwrap();
+    // A module child's own limits change within what is left.
+    assert_eq!(
+        t.set_limits(7, limits(400 * MIB, 0), Actor::Cell(1), &no_use),
+        Err(Error::Budget)
+    );
+    t.set_limits(7, limits(384 * MIB, 0), Actor::Cell(1), &no_use)
+        .unwrap();
+    // The agent keeps room for its whole module budget.
+    assert_eq!(
+        t.set_limits(
+            1,
+            Limits {
+                sockets: 64,
+                ..limits(800 * MIB, 8)
+            },
+            Actor::Host,
+            &no_use
+        ),
+        Err(Error::Budget)
+    );
+    assert_eq!(t.check(), Ok(()));
+    // No egress beyond the agent's, and no other cell adds to it.
+    let wide = Spec {
+        egress: Egress::Full,
+        ..module(1)
+    };
+    assert_eq!(t.add_module(8, 1, wide, Actor::Cell(1)), Err(Error::Denied));
+    assert_eq!(
+        t.add_module(8, 1, module(1), Actor::Cell(4)),
+        Err(Error::Denied)
+    );
+}
+
+/// A module child stays with the agent that added it: no cell moves or
+/// promotes it or a cell below it, and none of them is promoted when its
+/// parent ends, which would take its reservation out of limits that hold
+/// the module budget whole. The host may move it, and then it is a module
+/// child no more.
+#[test]
+fn module_children_stay_with_their_agent() {
+    let mut t = agent_tree();
+    t.add_child(2, 1, spec(limits(64 * MIB, 2)), Actor::Host, &no_use)
+        .unwrap();
+    t.add_module(3, 1, spec(limits(64 * MIB, 1)), Actor::Cell(1))
+        .unwrap();
+    let promote = Spec {
+        on_parent_end: OnParentEnd::Promote,
+        ..spec(limits(MIB, 0))
+    };
+    assert_eq!(
+        t.add_module(4, 1, promote.clone(), Actor::Cell(1)),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        t.add_child(4, 3, promote, Actor::Host, &no_use),
+        Err(Error::Denied)
+    );
+    t.add_child(4, 3, spec(limits(MIB, 0)), Actor::Host, &no_use)
+        .unwrap();
+    for id in [3, 4] {
+        assert_eq!(
+            t.set_on_parent_end(id, OnParentEnd::Promote, Actor::Host),
+            Err(Error::Denied)
+        );
+    }
+    let mut fresh = || 100;
+    assert_eq!(
+        t.reparent(3, 2, Actor::Cell(1), &no_use, &mut fresh),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        t.reparent(4, HOST, Actor::Cell(1), &no_use, &mut fresh),
+        Err(Error::Denied)
+    );
+    t.reparent(4, 1, Actor::Cell(1), &no_use, &mut fresh)
+        .unwrap();
+    t.reparent(3, 2, Actor::Host, &no_use, &mut fresh).unwrap();
+    assert!(!t.get(3).unwrap().is_module());
+    assert_eq!(t.modules_left(1).unwrap().memory, 768 * MIB);
+    assert_eq!(t.check(), Ok(()));
+}
+
+/// Spec `cell-modules`, "Module policy": a cell's policy is within its
+/// parent's, and its budget fits its limits.
+#[test]
+fn module_policy_of_a_child_is_a_subset() {
+    let mut t = agent_tree();
+    let small = |memory| Budget {
+        children: 1,
+        memory,
+        cpu_ns: 0,
+        sockets: 0,
+    };
+    let wider = Policy::new(small(MIB), Approver::Parent, &[entry("pandas", "")]).unwrap();
+    let within = Policy::new(small(MIB), Approver::Parent, &[entry("python", "3.13")]).unwrap();
+    let child = |modules: &Policy| Spec {
+        modules: modules.clone(),
+        ..spec(limits(64 * MIB, 2))
+    };
+    assert_eq!(
+        t.add_child(2, 1, child(&wider), Actor::Cell(1), &no_use),
+        Err(Error::Denied)
+    );
+    t.add_child(2, 1, child(&within), Actor::Cell(1), &no_use)
+        .unwrap();
+    assert_eq!(t.own(2).unwrap().memory, 63 * MIB);
+    assert_eq!(
+        t.set_modules(2, wider, Actor::Host, &no_use),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        t.set_modules(2, Policy::default(), Actor::Cell(1), &no_use),
+        Err(Error::Denied),
+        "the host's to set"
+    );
+    // The agent's policy must keep holding its child's.
+    let python = Policy::new(budget(4, 768 * MIB), Approver::Parent, &[]).unwrap();
+    assert_eq!(
+        t.set_modules(1, python, Actor::Host, &no_use),
+        Err(Error::Denied)
+    );
+    // A budget past the limits, or with no limits at all.
+    let big = Policy::new(small(65 * MIB), Approver::Host, &[]).unwrap();
+    assert_eq!(
+        t.set_modules(2, big.clone(), Actor::Host, &no_use),
+        Err(Error::Budget)
+    );
+    t.add_root(9, Spec::default(), 0).unwrap();
+    assert_eq!(
+        t.set_modules(9, big, Actor::Host, &no_use),
+        Err(Error::Unlimited)
+    );
+    // Not below what its modules took.
+    let quiet = Limits {
+        sockets: 0,
+        cpu_ns: 0,
+        ..limits(MIB, 0)
+    };
+    t.add_module(3, 2, spec(quiet), Actor::Cell(2)).unwrap();
+    let none = Policy::new(Budget::ZERO, Approver::Host, &[]).unwrap();
+    assert_eq!(
+        t.set_modules(2, none, Actor::Host, &no_use),
+        Err(Error::Budget)
+    );
+    assert_eq!(t.check(), Ok(()));
+}
