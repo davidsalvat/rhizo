@@ -266,7 +266,7 @@ impl Link {
             }
             Reply::Charge { mem, .. } => s.held = mem,
             // The kernel sends no fork yet.
-            Reply::Closed { .. } | Reply::Forked { .. } => {}
+            Reply::Closed { .. } => {}
             Reply::Failed { failure, .. } => {
                 let e = errno(failure);
                 if s.opening && (s.fork.is_none() || s.fork == Some(id)) {
@@ -577,10 +577,20 @@ impl Host {
     /// When the card is polled: the broker's replies to the sessions, and
     /// what they can send next. Polled more often while the broker owes a
     /// reply; the connection closes once no session is left.
+    ///
+    /// Inlined for the test of [`ACTIVE`]: the card's polls of a host
+    /// without sessions pay for nothing more.
+    #[inline(always)]
     pub(super) fn poll_accel(&mut self) {
-        if !ACTIVE.load(Ordering::Relaxed) {
-            return;
+        if ACTIVE.load(Ordering::Relaxed) {
+            self.poll_link();
         }
+    }
+
+    /// [`poll_accel`](Self::poll_accel) while some session is open.
+    #[cold]
+    #[inline(never)]
+    fn poll_link(&mut self) {
         let Some(at) = LINK.with(|l| l.at.flatten()) else {
             return;
         };
