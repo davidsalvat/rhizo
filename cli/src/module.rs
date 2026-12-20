@@ -17,15 +17,24 @@
 //! The signature, `FILE.minisig`, is minisign's: Ed25519 over the
 //! BLAKE2b-512 of the whole file (algorithm `ED`), its trusted comment
 //! starting with the module's `name@version`, then `base:<digest>` when the
-//! manifest names a base. Operators can sign and check modules with the
-//! `minisign` tool itself.
+//! manifest names a base, and holding the signing time as
+//! `timestamp:<seconds since 1970>`. Operators can sign and check modules
+//! with the `minisign` tool itself.
 //!
 //! The trust directory (`$RHIZO_TRUST`, else `~/.rhizo/trust`) holds the
-//! trusted public keys, `keys/<key-id>.pub` in minisign's format, and the
-//! revocation list, `revoked.toml`: a table `[key.<key-id>]` for each
-//! revoked key and `[digest.<digest>]` for each revoked file. Key
-//! identifiers are minisign's key numbers as 16 hexadecimal digits,
-//! digests the BLAKE2b-512 of a file as 128.
+//! trusted public keys, `keys/<key-id>.pub` in minisign's format, each with
+//! its sidecar `keys/<key-id>.toml` (task 2.1a, design D4a): `purpose`
+//! (`modules` or `revocation`), `owner`, `not_before` and, when it ends,
+//! `not_after`, in seconds since 1970. A signature counts only if its
+//! signing time is within its key's validity and the validity has not
+//! ended. The revocation list, `revoked.toml`, holds its `sequence` and a
+//! table `[key.<key-id>]` for each revoked key and `[digest.<digest>]` for
+//! each revoked file; `revoked.toml.minisig` is its signature by a key
+//! whose purpose is `revocation`, its trusted comment `revoked.toml` then
+//! the signing time. Key identifiers are minisign's key numbers as 16
+//! hexadecimal digits, digests the BLAKE2b-512 of a file as 128. `rhizo`
+//! refuses a trust directory, or a file in it, that its group or others
+//! can write or that another user than root owns, as ssh does.
 
 #![allow(dead_code, reason = "used by `rhizo module load` (task 2.2)")]
 
@@ -219,7 +228,7 @@ impl Manifest {
 
 /// Whether `d` is a BLAKE2b-512 digest as written: 128 lowercase
 /// hexadecimal digits.
-fn is_digest(d: &str) -> bool {
+pub fn is_digest(d: &str) -> bool {
     d.len() == 128
         && d.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -271,7 +280,7 @@ impl<'a> ModuleFile<'a> {
 
 /// Standard base64 with padding, as minisign writes it: the bytes, or
 /// `None` for anything else.
-fn base64(text: &str) -> Option<Vec<u8>> {
+pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
     let value = |c: u8| -> Option<u32> {
         Some(match c {
             b'A'..=b'Z' => c - b'A',
@@ -304,6 +313,25 @@ fn base64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// `bytes` in standard base64 with padding, as minisign writes it.
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let mut n = [0u8; 3];
+        n[..chunk.len()].copy_from_slice(chunk);
+        let v = u32::from_be_bytes([0, n[0], n[1], n[2]]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(A[(v >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 /// A minisign key number as written: 16 hexadecimal digits of the
 /// little-endian number, as minisign prints it.
 fn key_id(keynum: &[u8]) -> String {
@@ -311,6 +339,15 @@ fn key_id(keynum: &[u8]) -> String {
         "{:016x}",
         u64::from_le_bytes(keynum.try_into().expect("eight bytes"))
     )
+}
+
+/// The key number of identifier `id` (16 hexadecimal digits).
+pub fn keynum(id: &str) -> Option<[u8; 8]> {
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    (id.len() == 16 && id.bytes().all(hex))
+        .then(|| u64::from_str_radix(id, 16).ok())
+        .flatten()
+        .map(u64::to_le_bytes)
 }
 
 /// The base64 line after the comment line of minisign `text`, and the
@@ -335,7 +372,7 @@ impl PublicKey {
     pub fn parse(text: &str) -> Result<PublicKey, String> {
         let bad = || "not a minisign public key".to_string();
         let mut lines = after_comment(text, "public key")?;
-        let raw = lines.next().and_then(base64).ok_or_else(bad)?;
+        let raw = lines.next().and_then(base64_decode).ok_or_else(bad)?;
         if raw.len() != 42 || &raw[..2] != b"Ed" {
             return Err(bad());
         }
@@ -345,6 +382,26 @@ impl PublicKey {
             id: key_id(&raw[2..10]),
             key,
         })
+    }
+
+    /// The key of key number `keynum`.
+    pub fn new(keynum: [u8; 8], key: ed25519_dalek::VerifyingKey) -> PublicKey {
+        PublicKey {
+            id: key_id(&keynum),
+            key,
+        }
+    }
+
+    /// The text of its minisign public key file.
+    pub fn encode(&self) -> String {
+        let mut raw = b"Ed".to_vec();
+        raw.extend_from_slice(&keynum(&self.id).expect("an identifier"));
+        raw.extend_from_slice(self.key.as_bytes());
+        format!(
+            "untrusted comment: minisign public key {}\n{}\n",
+            self.id.to_uppercase(),
+            base64_encode(&raw)
+        )
     }
 }
 
@@ -364,7 +421,7 @@ impl Signature {
     pub fn parse(text: &str) -> Result<Signature, String> {
         let bad = || "not a minisign signature".to_string();
         let mut lines = after_comment(text, "signature")?;
-        let raw = lines.next().and_then(base64).ok_or_else(bad)?;
+        let raw = lines.next().and_then(base64_decode).ok_or_else(bad)?;
         if raw.len() != 74 {
             return Err(bad());
         }
@@ -377,7 +434,7 @@ impl Signature {
             .next()
             .and_then(|l| l.strip_prefix("trusted comment: "))
             .ok_or_else(bad)?;
-        let global = lines.next().and_then(base64).ok_or_else(bad)?;
+        let global = lines.next().and_then(base64_decode).ok_or_else(bad)?;
         Ok(Signature {
             key: key_id(&raw[2..10]),
             sig: raw[10..].try_into().expect("64"),
@@ -386,8 +443,32 @@ impl Signature {
         })
     }
 
+    /// The signature by key `key` of a file's BLAKE2b-512 (`sig`) and of
+    /// `sig` followed by `trusted` (`global`).
+    pub fn new(key: &str, sig: [u8; 64], trusted: &str, global: [u8; 64]) -> Signature {
+        Signature {
+            key: key.into(),
+            sig,
+            trusted: trusted.into(),
+            global,
+        }
+    }
+
+    /// The text of its `.minisig` file.
+    pub fn encode(&self) -> String {
+        let mut raw = b"ED".to_vec();
+        raw.extend_from_slice(&keynum(&self.key).expect("an identifier"));
+        raw.extend_from_slice(&self.sig);
+        format!(
+            "untrusted comment: signature from rhizo secret key\n{}\ntrusted comment: {}\n{}\n",
+            base64_encode(&raw),
+            self.trusted,
+            base64_encode(&self.global)
+        )
+    }
+
     /// Whether `key` signed `file` and this trusted comment.
-    fn verify(&self, key: &PublicKey, file: &[u8]) -> bool {
+    pub fn verify(&self, key: &PublicKey, file: &[u8]) -> bool {
         use ed25519_dalek::Signature as Sig;
         let prehash = Blake2b512::digest(file);
         let mut signed = self.sig.to_vec();
@@ -402,12 +483,99 @@ impl Signature {
     }
 }
 
-/// What `rhizo` trusts: public keys by identifier, and the revoked key
-/// identifiers and file digests.
+/// What a key may sign.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// Module files.
+    Modules,
+    /// The revocation list.
+    Revocation,
+}
+
+impl Purpose {
+    pub fn parse(text: &str) -> Option<Purpose> {
+        match text {
+            "modules" => Some(Purpose::Modules),
+            "revocation" => Some(Purpose::Revocation),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Purpose::Modules => "modules",
+            Purpose::Revocation => "revocation",
+        }
+    }
+}
+
+/// A key's sidecar, `keys/<key-id>.toml`: its purpose, owner and validity
+/// in seconds since 1970 (`not_after`: none, it does not end).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sidecar {
+    pub purpose: Purpose,
+    pub owner: String,
+    pub not_before: u64,
+    pub not_after: Option<u64>,
+}
+
+impl Sidecar {
+    pub fn encode(&self) -> String {
+        let mut doc = Toml::default();
+        doc.top
+            .insert("purpose".into(), Value::Str(self.purpose.name().into()));
+        doc.top
+            .insert("owner".into(), Value::Str(self.owner.clone()));
+        doc.top
+            .insert("not_before".into(), Value::Int(self.not_before));
+        if let Some(t) = self.not_after {
+            doc.top.insert("not_after".into(), Value::Int(t));
+        }
+        doc.encode()
+    }
+
+    pub fn decode(text: &str) -> Result<Sidecar, String> {
+        let doc = Toml::decode(text)?;
+        let int = |k: &str| match doc.top.get(k) {
+            Some(Value::Int(n)) => Ok(Some(*n)),
+            None => Ok(None),
+            Some(Value::Str(_)) => Err(format!("`{k}` is not a number")),
+        };
+        let purpose = doc
+            .str("purpose")
+            .and_then(Purpose::parse)
+            .ok_or("no `purpose` (modules or revocation)")?;
+        let known = ["purpose", "owner", "not_before", "not_after"];
+        if let Some(k) = doc.top.keys().find(|k| !known.contains(&k.as_str())) {
+            return Err(format!("unknown key `{k}`"));
+        }
+        if !doc.tables.is_empty() {
+            return Err("unexpected table".into());
+        }
+        Ok(Sidecar {
+            purpose,
+            owner: doc.str("owner").unwrap_or_default().into(),
+            not_before: int("not_before")?.ok_or("no `not_before`")?,
+            not_after: int("not_after")?,
+        })
+    }
+}
+
+/// A trusted key and its sidecar.
+#[derive(Debug, Clone)]
+pub struct Key {
+    pub public: PublicKey,
+    pub sidecar: Sidecar,
+}
+
+/// What `rhizo` trusts at time `now`: keys by identifier, and the
+/// revocation list (its sequence number, the revoked key identifiers and
+/// file digests).
 #[derive(Debug, Default)]
 pub struct Trust {
-    pub keys: BTreeMap<String, PublicKey>,
-    revoked: Toml,
+    pub keys: BTreeMap<String, Key>,
+    pub revoked: Toml,
+    pub now: u64,
 }
 
 /// The trust directory: `$RHIZO_TRUST`, else `~/.rhizo/trust`.
@@ -418,62 +586,161 @@ pub fn trust_dir() -> PathBuf {
     }
 }
 
+/// Refuses `path` if its group or others can write it, or if another user
+/// than root or this one owns it (as ssh does with its keys).
+pub fn check_private(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{} is writable by its group or others; refused (chmod go-w)",
+            path.display()
+        ));
+    }
+    // SAFETY: `geteuid` has no precondition and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if meta.uid() != me && meta.uid() != 0 {
+        return Err(format!(
+            "{} is owned by user {}, neither root nor this one; refused",
+            path.display(),
+            meta.uid()
+        ));
+    }
+    Ok(())
+}
+
+/// The file at `path`, refused as [`check_private`] does.
+fn read_private(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => check_private(path).map(|()| Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// The signing time in trusted comment `trusted`: its word
+/// `timestamp:<seconds>`.
+pub fn signing_time(trusted: &str) -> Option<u64> {
+    trusted
+        .split(' ')
+        .find_map(|w| w.strip_prefix("timestamp:"))
+        .and_then(|t| t.parse().ok())
+}
+
 impl Trust {
-    /// The keys and revocation list of trust directory `dir` (no list:
-    /// nothing revoked). A key file whose name is not its key's
-    /// identifier is refused.
-    pub fn load(dir: &Path) -> Result<Trust, String> {
-        let mut trust = Trust::default();
+    /// The keys and revocation list of trust directory `dir` at time `now`
+    /// (no list: nothing revoked, sequence 0). Refused: a directory or
+    /// file others can write or own, a key without its sidecar or whose
+    /// file name is not its identifier, and a list whose signature does
+    /// not count.
+    pub fn load(dir: &Path, now: u64) -> Result<Trust, String> {
+        let mut trust = Trust {
+            now,
+            ..Trust::default()
+        };
         let keys = dir.join("keys");
+        check_private(dir)?;
+        check_private(&keys)?;
         let entries = std::fs::read_dir(&keys).map_err(|e| format!("{}: {e}", keys.display()))?;
         for entry in entries {
             let path = entry.map_err(|e| e.to_string())?.path();
             if path.extension().is_none_or(|e| e != "pub") {
                 continue;
             }
-            let text =
-                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let key = PublicKey::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-            if path.file_stem().is_none_or(|s| *s != *key.id) {
-                return Err(format!("{}: holds key {}", path.display(), key.id));
+            let at = |e: String| format!("{}: {e}", path.display());
+            let text = read_private(&path)?.ok_or_else(|| at("gone".into()))?;
+            let public = PublicKey::parse(&text).map_err(at)?;
+            if path.file_stem().is_none_or(|s| *s != *public.id) {
+                return Err(at(format!("holds key {}", public.id)));
             }
-            trust.keys.insert(key.id.clone(), key);
+            let side = path.with_extension("toml");
+            let text = read_private(&side)?
+                .ok_or_else(|| format!("{}: missing; a key needs its sidecar", side.display()))?;
+            let sidecar = Sidecar::decode(&text).map_err(|e| format!("{}: {e}", side.display()))?;
+            trust
+                .keys
+                .insert(public.id.clone(), Key { public, sidecar });
         }
         let list = dir.join("revoked.toml");
-        match std::fs::read_to_string(&list) {
-            Ok(text) => {
-                trust.revoked =
-                    Toml::decode(&text).map_err(|e| format!("{}: {e}", list.display()))?
+        if let Some(text) = read_private(&list)? {
+            let at = |e: String| format!("{}: {e}", list.display());
+            let sig_path = dir.join("revoked.toml.minisig");
+            let sig = read_private(&sig_path)?
+                .ok_or_else(|| at("its signature, revoked.toml.minisig, is missing".into()))?;
+            let sig = Signature::parse(&sig).map_err(at)?;
+            trust
+                .counts(&sig, Purpose::Revocation, text.as_bytes())
+                .map_err(at)?;
+            if sig.trusted.split(' ').next() != Some("revoked.toml") {
+                return Err(at("its signature is not for revoked.toml".into()));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", list.display())),
+            trust.revoked = Toml::decode(&text).map_err(at)?;
+            if !matches!(trust.revoked.top.get("sequence"), Some(Value::Int(_))) {
+                return Err(at("no `sequence`".into()));
+            }
         }
         Ok(trust)
     }
 
-    fn revoked(&self, kind: &str, what: &str) -> bool {
+    /// The revocation list's sequence number (0: no list).
+    pub fn sequence(&self) -> u64 {
+        match self.revoked.top.get("sequence") {
+            Some(Value::Int(n)) => *n,
+            _ => 0,
+        }
+    }
+
+    pub fn revoked(&self, kind: &str, what: &str) -> bool {
         self.revoked.tables.contains_key(&format!("{kind}.{what}"))
+    }
+
+    /// Whether signature `sig` of `bytes` counts for `purpose`: its key is
+    /// trusted for that purpose and not revoked, it verifies, its signing
+    /// time is within the key's validity, and that validity has not ended.
+    pub fn counts(&self, sig: &Signature, purpose: Purpose, bytes: &[u8]) -> Result<(), String> {
+        let id = &sig.key;
+        let key = self
+            .keys
+            .get(id)
+            .ok_or_else(|| format!("signed by key {id}, which is not trusted"))?;
+        if self.revoked("key", id) {
+            return Err(format!("signed by key {id}, which is revoked"));
+        }
+        if key.sidecar.purpose != purpose {
+            return Err(format!(
+                "signed by key {id}, whose purpose is {}, not {}",
+                key.sidecar.purpose.name(),
+                purpose.name()
+            ));
+        }
+        if !sig.verify(&key.public, bytes) {
+            return Err(format!("the signature by key {id} does not verify"));
+        }
+        let time = signing_time(&sig.trusted)
+            .ok_or("the signature carries no signing time (timestamp:<seconds>)")?;
+        let side = &key.sidecar;
+        if time < side.not_before || side.not_after.is_some_and(|end| time > end) {
+            return Err(format!(
+                "signed at {time}, outside the validity of key {id} ({} to {})",
+                side.not_before,
+                side.not_after.map_or("no end".into(), |t| t.to_string())
+            ));
+        }
+        if let Some(end) = side.not_after.filter(|&end| self.now > end) {
+            return Err(format!("key {id}'s validity ended at {end}"));
+        }
+        Ok(())
     }
 
     /// Checks module file `file` against signature `sig` (a `.minisig`
     /// file's text): its manifest and digest, or why it is refused. A
-    /// file is refused if it does not parse, if its signature's key is
-    /// not trusted or is revoked, if the signature does not verify, if
-    /// the trusted comment names another module or base, or if its
-    /// digest is revoked.
+    /// file is refused if it does not parse, if its signature does not
+    /// count for modules ([`Trust::counts`]), if the trusted comment names
+    /// another module or base, or if its digest is revoked.
     pub fn verify(&self, file: &[u8], sig: &str) -> Result<(Manifest, String), String> {
         let module = ModuleFile::parse(file)?;
         let sig = Signature::parse(sig)?;
-        let key = self
-            .keys
-            .get(&sig.key)
-            .ok_or_else(|| format!("signed by key {}, which is not trusted", sig.key))?;
-        if self.revoked("key", &key.id) {
-            return Err(format!("signed by key {}, which is revoked", key.id));
-        }
-        if !sig.verify(key, file) {
-            return Err(format!("the signature by key {} does not verify", key.id));
-        }
+        self.counts(&sig, Purpose::Modules, file)?;
         let m = &module.manifest;
         let mut words = sig.trusted.split(' ');
         if words.next() != Some(&format!("{}@{}", m.name(), m.version())) {
@@ -496,29 +763,38 @@ impl Trust {
     }
 }
 
+/// Refuses revocation list sequence number `sequence` if it is lower than
+/// the last one seen, which file `seen` keeps, and records it if it is
+/// higher: an older list put back, or the list removed, is a rollback.
+pub fn check_sequence(seen: &Path, sequence: u64) -> Result<(), String> {
+    let last = match std::fs::read_to_string(seen) {
+        Ok(text) => text
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("{}: not a number", seen.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(format!("{}: {e}", seen.display())),
+    };
+    if sequence < last {
+        return Err(format!(
+            "the revocation list's sequence number is {sequence}, lower than {last}, the last \
+             seen: an older list is refused until the current one is back"
+        ));
+    }
+    if sequence > last {
+        let tmp = seen.with_extension("new");
+        std::fs::write(&tmp, format!("{sequence}\n"))
+            .and_then(|()| std::fs::rename(&tmp, seen))
+            .map_err(|e| format!("{}: {e}", seen.display()))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use proptest::prelude::*;
-
-    fn encode64(bytes: &[u8]) -> String {
-        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for chunk in bytes.chunks(3) {
-            let mut n = [0u8; 3];
-            n[..chunk.len()].copy_from_slice(chunk);
-            let v = u32::from_be_bytes([0, n[0], n[1], n[2]]);
-            for i in 0..4 {
-                if i <= chunk.len() {
-                    out.push(A[(v >> (18 - 6 * i) & 63) as usize] as char);
-                } else {
-                    out.push('=');
-                }
-            }
-        }
-        out
-    }
 
     /// A key pair of minisign key number `keynum`: the signing key and the
     /// public key file's text.
@@ -529,7 +805,7 @@ mod tests {
         raw.extend_from_slice(sk.verifying_key().as_bytes());
         let text = format!(
             "untrusted comment: minisign public key\n{}\n",
-            encode64(&raw)
+            base64_encode(&raw)
         );
         (sk, text, keynum.to_le_bytes())
     }
@@ -546,8 +822,8 @@ mod tests {
         let global = sk.sign(&signed).to_bytes();
         format!(
             "untrusted comment: signature\n{}\ntrusted comment: {trusted}\n{}\n",
-            encode64(&raw),
-            encode64(&global)
+            base64_encode(&raw),
+            base64_encode(&global)
         )
     }
 
@@ -579,20 +855,55 @@ mod tests {
         Manifest::new(doc).unwrap()
     }
 
+    /// The time the tests' trust directories are loaded at; their
+    /// signatures are made at 1000.
+    const NOW: u64 = 2000;
+
+    /// Sets the mode of `path`.
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Writes `text` to `path`, writable by its owner alone.
+    fn put(path: &Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+        chmod(path, 0o644);
+    }
+
     /// A trust directory in a fresh temporary directory, with the public
-    /// key files `keys` and revocation list `revoked`.
+    /// key files `keys` (module keys valid from 0 with no end) and the
+    /// revocation list holding `revoked` (sequence 1, signed at 1000 by a
+    /// revocation key of its own).
     fn trust(name: &str, keys: &[&str], revoked: &str) -> Trust {
         let dir = std::env::temp_dir().join(format!("rhizo-trust-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("keys")).unwrap();
-        for text in keys {
+        chmod(&dir, 0o755);
+        chmod(&dir.join("keys"), 0o755);
+        let trusted = |text: &str, purpose| {
             let id = PublicKey::parse(text).unwrap().id;
-            std::fs::write(dir.join(format!("keys/{id}.pub")), text).unwrap();
+            put(&dir.join(format!("keys/{id}.pub")), text);
+            let side = Sidecar {
+                purpose,
+                owner: "test".into(),
+                not_before: 0,
+                not_after: None,
+            };
+            put(&dir.join(format!("keys/{id}.toml")), &side.encode());
+        };
+        for text in keys {
+            trusted(text, Purpose::Modules);
         }
         if !revoked.is_empty() {
-            std::fs::write(dir.join("revoked.toml"), revoked).unwrap();
+            let (sk, pk, num) = pair(3, 0xdead);
+            trusted(&pk, Purpose::Revocation);
+            let list = format!("sequence = 1\n\n{revoked}");
+            put(&dir.join("revoked.toml"), &list);
+            let sig = sign(&sk, num, list.as_bytes(), "revoked.toml timestamp:1000");
+            put(&dir.join("revoked.toml.minisig"), &sig);
         }
-        let t = Trust::load(&dir).unwrap();
+        let t = Trust::load(&dir, NOW).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         t
     }
@@ -609,7 +920,7 @@ mod tests {
         let (other, other_pk, other_num) = pair(9, 42);
         let base = digest(b"the base");
         let file = ModuleFile::build(b"RHZSNAP1 snapshot bytes", &manifest(Some(&base)));
-        let comment = format!("numpy@2.1.3 base:{base}");
+        let comment = format!("numpy@2.1.3 base:{base} timestamp:1000");
         let sig = sign(&sk, num, &file, &comment);
         let good = trust("good", &[&pk], "");
         let (m, d) = good.verify(&file, &sig).expect("verified");
@@ -653,8 +964,8 @@ mod tests {
             "another file revoked"
         );
         for trusted in [
-            "numpy@2.1.4 base:".to_string() + &base,
-            "numpy@2.1.3".into(),
+            format!("numpy@2.1.4 base:{base} timestamp:1000"),
+            "numpy@2.1.3 timestamp:1000".into(),
         ] {
             let e = good
                 .verify(&file, &sign(&sk, num, &file, &trusted))
@@ -664,9 +975,9 @@ mod tests {
         let legacy = sig.replacen(
             sig.lines().nth(1).unwrap(),
             &{
-                let mut raw = base64(sig.lines().nth(1).unwrap()).unwrap();
+                let mut raw = base64_decode(sig.lines().nth(1).unwrap()).unwrap();
                 raw[1] = b'd';
-                encode64(&raw)
+                base64_encode(&raw)
             },
             1,
         );
@@ -710,18 +1021,19 @@ mod tests {
     }
 
     /// A file signed by the `minisign` tool itself (0.11, `minisign -S -t
-    /// numpy@2.1.3`) verifies against its public key, and not once a byte
-    /// changes: the format is minisign's (design D4).
+    /// "numpy@2.1.3 timestamp:1734650000"`) verifies against its public
+    /// key, and not once a byte changes: the format is minisign's (design
+    /// D4).
     #[test]
     fn module_files_signed_by_minisign() {
-        const PUBLIC: &str = "untrusted comment: minisign public key CB4EF2C44294AB7C\nRWR8q5RCxPJOy9ltF6bnSmUgaH1vcvt/f7u8Qd8C5hJmtfMDAGZel181\n";
-        const SIGNATURE: &str = "untrusted comment: signature from minisign secret key\nRUR8q5RCxPJOy5qV+l/c6VckFG9hFn8OrUa7yYnxZO9QQjKBBsa4bQxm0OYjNLVu9w18eVTWZqeAkgw41hHxkJ6VbHAMxQBtHAQ=\ntrusted comment: numpy@2.1.3\nBzp6st9Idr9VHkXXu9G5w6lRjyT6KBkzUUXtqUZifoiywXTc/ae+ADR1VBTMQTnTrECbirk3v859QRDmmhBTAQ==\n";
+        const PUBLIC: &str = "untrusted comment: minisign public key A6FD8B7003E27F5D\nRWRdf+IDcIv9pu/30v3a751Ge3NasyUd453aUdpqGCzpT6bs8S9ePaJq\n";
+        const SIGNATURE: &str = "untrusted comment: signature from minisign secret key\nRURdf+IDcIv9pv4V+Z1auntKLzyLfT67mY8GP6F9WSBOT4v1NNWd78+SWCg6npH8VdFuCnlZ2+/ooYB/Q9+xOAHLQrMj72Qe2wo=\ntrusted comment: numpy@2.1.3 timestamp:1734650000\nrKE6YtWgwJQJEBqZ5bhVIyEZIpz6n7AyzmSmwvWPQNW64HXGANMAUC+0NM/3bPNt/dePBlL2whNbcw17aAqWBA==\n";
         let m = "arch = \"aarch64\"\nname = \"numpy\"\nversion = \"2.1.3\"\n";
         let mut file = b"snapshot".to_vec();
         file.extend_from_slice(m.as_bytes());
         file.extend_from_slice(&(m.len() as u32).to_le_bytes());
         let trust = trust("minisign", &[PUBLIC], "");
-        assert!(trust.keys.contains_key("cb4ef2c44294ab7c"));
+        assert!(trust.keys.contains_key("a6fd8b7003e27f5d"));
         let (manifest, _) = trust.verify(&file, SIGNATURE).expect("verified");
         assert_eq!((manifest.name(), manifest.version()), ("numpy", "2.1.3"));
         file[0] ^= 1;

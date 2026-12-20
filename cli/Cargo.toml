@@ -33,14 +33,19 @@ libc = "0.2"
 # in the workspace through xtask (MIT OR Apache-2.0).
 serde_json = "1"
 # Module signatures (design D4 and D4a of `add-cell-modules`): minisign's
-# Ed25519 over the BLAKE2b-512 of a module file, verified on the host only,
-# never in the kernel. `ed25519-dalek` is BSD-3-Clause (with
+# Ed25519 over the BLAKE2b-512 of a module file, signed (`rhizo keys`) and
+# verified on the host only, never in the kernel. `ed25519-dalek` is BSD-3-Clause (with
 # `curve25519-dalek` and `subtle`), `blake2` MIT OR Apache-2.0; both are
 # RustCrypto and dalek's reference implementations, small and without
 # unsafe code of their own in the verification path. ed25519-dalek 3 brings
 # curve25519-dalek 5.1, past RUSTSEC-2026-0620 (its AVX-512 backend).
 ed25519-dalek = { version = "3.0", default-features = false }
 blake2 = "0.11"
+# `rhizo keys` (design D4a): secret keys encrypted with a passphrase as
+# minisign encrypts them, scrypt (RustCrypto, MIT OR Apache-2.0, with
+# `salsa20`, `pbkdf2`, `hmac` and `sha2` of the same project). Without
+# defaults: no password-hash strings, no thread pool.
+scrypt = { version = "0.12", default-features = false }
 
 [dev-dependencies]
 proptest = "1"
