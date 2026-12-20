@@ -697,6 +697,11 @@ impl Tables {
             .flatten()
             .filter(|d| matches!(d.target, Target::Socket(_)))
             .count() as u32;
+        let pipes = objects
+            .iter()
+            .flatten()
+            .filter(|o| matches!(***o, Object::Pipe { .. }))
+            .count() as u32;
         Ok(Tables {
             inodes,
             descs,
@@ -705,6 +710,7 @@ impl Tables {
             used,
             names,
             socket_descs,
+            pipes,
             objects,
             released: Vec::new(),
             fd_limit: FD_MAX,

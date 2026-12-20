@@ -142,7 +142,7 @@ impl Frames for ImageFrames {
     }
 
     fn free(&mut self, phys: u64, size: PageSize) {
-        unkeep(phys, size);
+        KernelFrames.free(phys, size);
     }
 
     fn share(&mut self, phys: u64) {

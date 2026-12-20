@@ -1132,6 +1132,44 @@ fn files_sockets_and_threads_are_metered() {
     );
 }
 
+/// Design D2 of `meter-unmetered-memory`: a pipe counts its capacity
+/// against the cell's memory from `pipe2` to the close of its last end,
+/// and a pipe past the limit is refused with `ENOMEM`.
+#[test]
+fn pipes_are_metered() {
+    const PIPE2: u64 = 59;
+    let mut w = World::new(Arch::Aarch64);
+    w.frames.kernel_limit = crate::PIPE_BYTES;
+    assert_eq!(w.call(PIPE2, &[DATA, 0]).0, 0);
+    assert_eq!(w.frames.kernel, crate::PIPE_BYTES);
+    assert_eq!(w.call(PIPE2, &[DATA + 8, 0]).0, -ENOMEM, "past the limit");
+    assert_eq!(
+        w.frames.kernel,
+        crate::PIPE_BYTES,
+        "a refusal counts nothing"
+    );
+    let ends = w.peek(DATA, 8);
+    let (r, wr) = (
+        u64::from(u32::from_le_bytes(ends[..4].try_into().unwrap())),
+        u64::from(u32::from_le_bytes(ends[4..].try_into().unwrap())),
+    );
+    assert_eq!(w.call(23 /* dup */, &[wr]).0 as u64, wr + 1);
+    for fd in [r, wr] {
+        assert_eq!(w.call(CLOSE, &[fd]).0, 0);
+        assert_eq!(w.frames.kernel, crate::PIPE_BYTES, "an end is still open");
+    }
+    assert_eq!(w.call(CLOSE, &[wr + 1]).0, 0);
+    assert_eq!(w.frames.kernel, 0, "given back with the last end");
+    assert_eq!(w.call(PIPE2, &[DATA, 0]).0, 0, "room again");
+    w.frames.kernel_limit = 2 * crate::PIPE_BYTES;
+    assert_eq!(w.call(PIPE2, &[0, 0]).0, -EFAULT);
+    assert_eq!(
+        w.frames.kernel,
+        crate::PIPE_BYTES,
+        "a bad address counts nothing"
+    );
+}
+
 /// Finding S30: with the memory no reservation holds exhausted by others
 /// (the kernel refuses every `can_store`), a cell with a memory limit
 /// still makes a file, writes it, makes a socket and sends on it, and
