@@ -1,7 +1,8 @@
 //! Children a cell makes through its kernel endpoint (spec
 //! `cell-hierarchy`, "Children made by a cell"; design D13 and D14 of
 //! `add-cell-hierarchy`, task 4.2): a `spawn` request makes a copy of the
-//! requester or a program from a copy of its files, as the requester's
+//! requester, a copy of a template it holds a control handle on, or a
+//! program from a copy of its files, as the requester's
 //! child, with limits carved from its budget, policies within its own and
 //! only the handles the request passes. The requester gets a control handle
 //! on it, `cell/<label>`, and the end of a channel to it if it asked.
@@ -13,34 +14,11 @@
 use super::asks::*;
 use super::*;
 use rhizo_cap::{Actor, Ask, Label, Object, Rights, Spec};
+use rhizo_control::OnParentEnd as WireOnParentEnd;
 use rhizo_control::cell::{Source, Spawn};
-use rhizo_control::{Egress as WireEgress, OnParentEnd as WireOnParentEnd, Proto};
 use rhizo_fs::{Kept, Place};
 
 const ENOEXEC: u16 = 8;
-
-/// The tree's egress policy from a request's: `EINVAL` for a rule that is
-/// none.
-fn egress(e: &WireEgress) -> Result<rhizo_cap::Egress, u16> {
-    Ok(match e {
-        WireEgress::None => rhizo_cap::Egress::None,
-        WireEgress::Full => rhizo_cap::Egress::Full,
-        WireEgress::Rules(rules) => {
-            let rules: Option<Vec<rhizo_cap::Rule>> = rules
-                .iter()
-                .map(|r| {
-                    let proto = match r.proto {
-                        Proto::Tcp => rhizo_cap::Proto::Tcp,
-                        Proto::Udp => rhizo_cap::Proto::Udp,
-                        Proto::Any => rhizo_cap::Proto::Any,
-                    };
-                    rhizo_cap::Rule::new(proto, r.addr, r.prefix, r.lo, r.hi)
-                })
-                .collect();
-            rhizo_cap::Egress::rules(&rules.ok_or(EINVAL)?).map_err(cap_errno)?
-        }
-    })
-}
 
 /// What a `spawn` asks of the tree: `EINVAL` for an empty label, which
 /// would name no control handle.
@@ -83,8 +61,8 @@ impl Host {
     /// it if one was asked for. Refused, leaving nothing behind: a kernel
     /// endpoint for the child with rights the requester's lacks (`EACCES`),
     /// a label or handle the request names badly, a control handle under
-    /// that label already (`EEXIST`), a source not built yet (a template
-    /// copy, `EOPNOTSUPP`) or that cannot start, and as the tree and the
+    /// that label already (`EEXIST`), a template it holds no control handle
+    /// on or a source that cannot start, and as the tree and the
     /// grant table refuse the child and its handles.
     pub(super) fn spawn_for(
         &mut self,
@@ -122,17 +100,30 @@ impl Host {
             None => return Err(ENOENT),
         }
         let name = spec.label.clone();
-        let (mut child, fresh) = match &s.source {
+        let (mut child, fresh, template) = match &s.source {
             Source::Fork => match self.copies(by, 1, false) {
-                Some(mut c) => (c.lives.pop().expect("one copy"), false),
+                Some(mut c) => (c.lives.pop().expect("one copy"), false, None),
                 None => return Err(ENOMEM),
             },
-            Source::Program { path, argv } => (self.program_of(by, path, argv)?, true),
-            Source::Template(_) => return Err(EOPNOTSUPP),
+            Source::Program { path, argv } => (self.program_of(by, path, argv)?, true, None),
+            Source::Template(l) => {
+                let t = self.controlled(asked, l)?;
+                (self.template_copy(by, t)?, false, Some(t))
+            }
         };
         if let Err(e) = self.enter_child(&mut child, by, spec, fresh) {
             self.discard(&child);
             return Err(cap_errno(e));
+        }
+        // A template's copy in another domain shares none of its private
+        // pages (design D21), copied within the child's own limit.
+        let domain = |h: &Self, c: u32| h.tree.get().domain(c);
+        if template.is_some_and(|t| domain(self, t) != domain(self, by)) {
+            let mut public = self.public_frames();
+            if !unshare_live(&mut child, &mut public) {
+                self.abandon(&child);
+                return Err(ENOMEM);
+            }
         }
         // It holds no handle but those given now (design D13, fork from
         // inside), and no live mount of a view it was not given (D11).
@@ -168,6 +159,23 @@ impl Host {
                 Err(e)
             }
         }
+    }
+
+    /// A copy of template `t`, its output kept as live cell `by`'s is:
+    /// `EINVAL` if `t` is no template.
+    fn template_copy(&mut self, by: u32, t: u32) -> Result<Box<Live>, u16> {
+        let (cell, fs, wx) = self
+            .templates
+            .iter()
+            .find(|(c, ..)| c.id == t)
+            .map(|(c, fs, wx)| (c.clone(), fs.clone(), wx.clone()))
+            .ok_or(EINVAL)?;
+        let (output, echo) = self
+            .with_live(by, |l| (l.output.is_some(), l.echo))
+            .ok_or(ENOENT)?;
+        let mut child = self.child_of(cell, fs, wx, output, echo).ok_or(ENOMEM)?;
+        child.expire_timers();
+        Ok(child)
     }
 
     /// The program at `path` in live cell `by`'s files, started with

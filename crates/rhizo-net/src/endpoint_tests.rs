@@ -664,6 +664,7 @@ fn kernel_endpoints_take_requests_and_answer() {
     let cell = net.endpoint(a, 1, ALL).unwrap();
     net.serve(b, 5, 0b101).unwrap();
     assert!(net.serves(b) && !net.serves(a));
+    assert_eq!((net.kernel_rights(5), net.kernel_rights(1)), (0b101, 0));
     assert!(!net.has_requests() && net.take_request().is_none());
     // A request with a socket it names.
     let [c, _] = channel(&mut net);

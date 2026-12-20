@@ -501,6 +501,15 @@ impl Net {
         !self.held.is_empty() && self.held.iter().any(|x| x.end == end && x.kernel != 0)
     }
 
+    /// The rights of the kernel endpoint the kernel serves for cell
+    /// `cell`, 0 for none.
+    pub fn kernel_rights(&self, cell: u32) -> u8 {
+        self.held
+            .iter()
+            .find(|x| x.cell == cell && x.kernel != 0)
+            .map_or(0, |x| x.kernel)
+    }
+
     /// Whether requests wait on some cell's kernel endpoint.
     pub fn has_requests(&self) -> bool {
         !self.asked.is_empty()

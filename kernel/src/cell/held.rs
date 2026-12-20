@@ -198,12 +198,14 @@ impl Host {
     /// exposure check or the bounds refuse inherits no cell handle and no
     /// view (its live mounts become files of its own, or empty
     /// directories), and a channel its budget cannot hold stays reset in
-    /// it. Called only once
-    /// cells have handles, off the path of copies without them.
+    /// it. A kernel endpoint the kernel serves for `source` is inherited,
+    /// a new one with its rights. Called only once cells have handles, off
+    /// the path of copies without them.
     #[inline(never)]
     pub(super) fn copy_handles(&mut self, source: u32, sockets: &[u32], copies: &mut [Box<Live>]) {
         let ids: Vec<u32> = copies.iter().map(|c| c.cell.id).collect();
-        self.with_handles(|net, tree, grants| {
+        let kernel = self.with_handles(|net, tree, grants| {
+            let kernel = net.kernel_rights(source);
             let held: Vec<Label> = grants
                 .held_by(source)
                 .filter(|(_, x)| matches!(x.object(), Object::Cell(_)))
@@ -233,6 +235,13 @@ impl Host {
             inner.dedup();
             for copy in copies.iter_mut() {
                 let id = copy.cell.id;
+                // Its copy of the kernel endpoint reads as reset; a new
+                // one takes its place below.
+                if kernel != 0
+                    && let Ok(Kept::Socket(s)) = copy.fs.rhizo_take(Place::Kernel)
+                {
+                    net.release(s);
+                }
                 for label in &held {
                     let _ = copy.fs.rhizo_take(Place::Cell(label.as_bytes()));
                 }
@@ -284,7 +293,21 @@ impl Host {
                 }
                 replace_sockets(net, &mut copy.fs, &replaced);
             }
+            kernel
         });
+        // The kernel endpoint is inherited, with the source's rights
+        // (design D13); a copy it cannot be made for has none.
+        if kernel == 0 {
+            return;
+        }
+        for copy in copies.iter_mut() {
+            let Ok((g, s)) = self.kernel_end(copy.cell.id, kernel) else {
+                continue;
+            };
+            if copy.fs.rhizo_put(Place::Kernel, Kept::Socket(s)).is_err() {
+                self.with_handles(|net, tree, grants| undo_ends(net, tree, grants, &[(g, s)]));
+            }
+        }
     }
 
     /// The grants cell `id` holds (a suspended one under its identifier),

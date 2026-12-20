@@ -178,43 +178,9 @@ impl Host {
         let Some((mut live, wake)) = self.take_cell(id) else {
             return true; // suspended, or gone
         };
-        let old = PageTable::<Format>::from_root(live.cell.root);
-        if let Some(lazy) = live.demand.lazy.as_mut()
-            && !lazy.finish(&old, &live.frames)
-        {
-            self.requeue(live, wake);
-            return false;
-        }
-        live.demand.lazy = None;
-        if !shares_private(&old, live.shares, &mut public) {
-            self.requeue(live, wake);
-            return true;
-        }
-        // What its limit sets aside is its own to copy into (design D4):
-        // the copy's meter holds it meanwhile.
-        let limit = live.frames.limit();
-        live.frames.set_limit(u64::MAX);
-        let used = Meter::new(0, limit);
-        let copy = match may_take(&used, mapped_bytes(&old)) {
-            true => sharing(live.shares, || full_copy(&old, &used, &mut public)),
-            false => None,
-        };
-        live.frames.set_limit(limit);
-        let Some(new) = copy else {
-            self.requeue(live, wake);
-            return false;
-        };
-        live.cell.root = new.root();
-        // Its old translations go before its old frames do.
-        user::flush_user(live.cell.root, live.tag);
-        live.clean = flushed_by_kernel_on(crate::arch::cpu::index());
-        sharing(live.shares, || {
-            space::destroy(old, &mut DirectMap, &mut KernelFrames)
-        });
-        live.frames.set_used(used.used());
-        live.shares = false;
+        let done = unshare_live(&mut live, &mut public);
         self.requeue(live, wake);
-        true
+        done
     }
 
     /// Gives every cell of `id`'s subtree private copies of what it shares
@@ -242,6 +208,46 @@ impl Host {
         }
         public_frames(frames)
     }
+}
+
+/// [`Host::unshare`] for `live`, out of the scheduler (taken, or not yet
+/// run): private copies of every page it shares that `public` does not
+/// name. `false`, changing nothing, if its memory quota or the machine
+/// cannot hold them.
+pub(super) fn unshare_live(live: &mut Live, public: &mut impl FnMut(u64) -> bool) -> bool {
+    let old = PageTable::<Format>::from_root(live.cell.root);
+    if let Some(lazy) = live.demand.lazy.as_mut()
+        && !lazy.finish(&old, &live.frames)
+    {
+        return false;
+    }
+    live.demand.lazy = None;
+    if !shares_private(&old, live.shares, public) {
+        return true;
+    }
+    // What its limit sets aside is its own to copy into (design D4):
+    // the copy's meter holds it meanwhile.
+    let limit = live.frames.limit();
+    live.frames.set_limit(u64::MAX);
+    let used = Meter::new(0, limit);
+    let copy = match may_take(&used, mapped_bytes(&old)) {
+        true => sharing(live.shares, || full_copy(&old, &used, public)),
+        false => None,
+    };
+    live.frames.set_limit(limit);
+    let Some(new) = copy else {
+        return false;
+    };
+    live.cell.root = new.root();
+    // Its old translations go before its old frames do.
+    user::flush_user(live.cell.root, live.tag);
+    live.clean = flushed_by_kernel_on(crate::arch::cpu::index());
+    sharing(live.shares, || {
+        space::destroy(old, &mut DirectMap, &mut KernelFrames)
+    });
+    live.frames.set_used(used.used());
+    live.shares = false;
+    true
 }
 
 /// Whether another cell may reach a page of `pt` that `public` does not

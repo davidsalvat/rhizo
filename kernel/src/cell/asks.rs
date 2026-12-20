@@ -77,6 +77,30 @@ pub(super) fn label(bytes: &[u8]) -> Result<Label, u16> {
     Label::new(bytes).map_err(|_| EINVAL)
 }
 
+/// The tree's egress policy from a request's: `EINVAL` for a rule that is
+/// none.
+pub(super) fn egress(e: &rhizo_control::Egress) -> Result<rhizo_cap::Egress, u16> {
+    use rhizo_control::{Egress as Wire, Proto};
+    Ok(match e {
+        Wire::None => rhizo_cap::Egress::None,
+        Wire::Full => rhizo_cap::Egress::Full,
+        Wire::Rules(rules) => {
+            let rules: Option<Vec<rhizo_cap::Rule>> = rules
+                .iter()
+                .map(|r| {
+                    let proto = match r.proto {
+                        Proto::Tcp => rhizo_cap::Proto::Tcp,
+                        Proto::Udp => rhizo_cap::Proto::Udp,
+                        Proto::Any => rhizo_cap::Proto::Any,
+                    };
+                    rhizo_cap::Rule::new(proto, r.addr, r.prefix, r.lo, r.hi)
+                })
+                .collect();
+            rhizo_cap::Egress::rules(&rules.ok_or(EINVAL)?).map_err(cap_errno)?
+        }
+    })
+}
+
 /// The `/run/rhizo` path of `place`.
 pub(super) fn path(place: Place<'_>) -> Vec<u8> {
     let (dir, name): (&[u8], &[u8]) = match place {
@@ -224,7 +248,54 @@ impl Host {
                 let g = self.named(asked, handle)?;
                 self.revoke_for(cell, g).map(|()| (0, Vec::new()))
             }
-            _ => Err(EOPNOTSUPP),
+            CellRequest::Narrow {
+                cell: l,
+                egress: e,
+                ceiling: c,
+            } => {
+                let t = self.controlled(asked, l)?;
+                let e = egress(e)?;
+                let c = match c {
+                    Some(c) => egress(c)?,
+                    None => e.clone(),
+                };
+                self.set_policy(t, e, c, Actor::Cell(cell))
+                    .map_err(cap_errno)?;
+                Ok((0, Vec::new()))
+            }
+            CellRequest::Reparent { cell: l, to } => {
+                let t = self.controlled(asked, l)?;
+                let to = match to {
+                    Some(to) => self.controlled(asked, to)?,
+                    None => cell,
+                };
+                self.reparent(t, to, Actor::Cell(cell)).map_err(cap_errno)?;
+                Ok((0, Vec::new()))
+            }
+            CellRequest::Promote { cell: l } => {
+                let t = self.controlled(asked, l)?;
+                self.reparent(t, rhizo_cap::HOST, Actor::Cell(cell))
+                    .map_err(cap_errno)?;
+                Ok((0, Vec::new()))
+            }
+        }
+    }
+
+    /// The cell `asked.cell`'s handle `cell/<label>` names, which must
+    /// carry the control right (`EACCES` without it, `ENOENT` for no such
+    /// handle or a cell gone).
+    pub(super) fn controlled(
+        &mut self,
+        asked: &rhizo_net::Request,
+        label: &[u8],
+    ) -> Result<u32, u16> {
+        let g = self.named(asked, &Ref::Cell(label.to_vec()))?;
+        let held =
+            self.with_handles(|_, _, grants| grants.get(g).map(|x| (x.object(), x.rights())));
+        match held {
+            Some((Object::Cell(t), r)) if r.contains(Rights::CONTROL) => Ok(t),
+            Some((Object::Cell(_), _)) => Err(EACCES),
+            _ => Err(ENOENT),
         }
     }
 
