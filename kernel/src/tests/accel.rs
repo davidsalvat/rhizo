@@ -6,6 +6,7 @@
 
 use super::cells::{ended, spawn};
 use super::*;
+use crate::cell::FAKE_MODEL;
 use alloc::format;
 use rhizo_cap::{AccelBudget, AccelTerms, Rights};
 
@@ -14,14 +15,6 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_chats_through_its_accelerator),
     ktest_case!(no_handle_no_accelerator),
     ktest_case!(forked_sessions_continue_without_prefill),
-];
-
-/// The fingerprint of the fake broker's model (`rhizo accel serve
-/// --engine fake`; the cli's `the_fake_model_keeps_its_fingerprint`
-/// checks it).
-const FAKE_MODEL: rhizo_accel::Fingerprint = [
-    0x04, 0xa2, 0xe1, 0xc5, 0x11, 0xca, 0xbe, 0x5d, 0x5c, 0xf5, 0xcb, 0x91, 0x72, 0x53, 0x88, 0xff,
-    0x32, 0x93, 0xc3, 0x68, 0x89, 0x43, 0x69, 0xfc, 0xf0, 0xd9, 0x69, 0xb5, 0x25, 0x65, 0x08, 0xc3,
 ];
 
 /// Accelerator 1, as the host registers it.

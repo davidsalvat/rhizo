@@ -13,6 +13,9 @@ serde_json = "1"
 rhizo-fs = { path = "../crates/rhizo-fs" }
 # The control protocol, to talk to a control kernel (`rhizo`, benchmarks).
 rhizo-control = { path = "../crates/rhizo-control" }
+# The accelerator broker's frames, to time the broker called directly
+# (the reference of `accel.token_rtt_us`, design D13 of `add-accelerators`).
+rhizo-accel = { path = "../crates/rhizo-accel" }
 # `AF_VSOCK` sockets, which the standard library lacks, to reach a control
 # kernel on QEMU's vhost-vsock (MIT OR Apache-2.0; design D4 of
 # `control-over-vsock`).

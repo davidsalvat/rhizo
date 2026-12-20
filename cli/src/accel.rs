@@ -277,6 +277,11 @@ fn run_listener<E: Engine + 'static>(listener: &TcpListener, broker: &Arc<Mutex<
 /// Answers the frames on one connection; a frame that does not decode
 /// ends it.
 fn connection<E: Engine>(mut stream: TcpStream, broker: &Mutex<Broker<E>>) -> Result<(), String> {
+    // Each request's replies go out at once: with Nagle's algorithm, the
+    // replies to a turn's second request (its `Generate`, after its
+    // `Append`) waited for the peer's delayed acknowledgement of the
+    // first, 40 ms (`accel.token_rtt_us`, task 1.6 of `add-accelerators`).
+    stream.set_nodelay(true).map_err(|e| e.to_string())?;
     let (mut buf, mut chunk) = (Vec::new(), vec![0; 64 << 10]);
     loop {
         match Request::decode(&buf) {

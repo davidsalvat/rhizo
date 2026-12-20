@@ -112,7 +112,7 @@ pub fn guest_address(vmm: Vmm) -> &'static str {
 /// they did not run).
 fn accel_option(bind: &str, seen_as: &str) -> String {
     match accel_broker(bind) {
-        Ok(port) => format!(" accel={seen_as}:{port}"),
+        Ok((port, _)) => format!(" accel={seen_as}:{port}"),
         Err(e) => {
             eprintln!("warning: no accelerator broker: {e}");
             String::new()
@@ -121,9 +121,11 @@ fn accel_option(bind: &str, seen_as: &str) -> String {
 }
 
 /// The port of `rhizo accel serve --engine fake` listening on `addr`
-/// (started once, and ended with this process).
-fn accel_broker(addr: &str) -> Result<u16, String> {
-    static BROKERS: OnceLock<Mutex<BTreeMap<String, Result<u16, String>>>> = OnceLock::new();
+/// (started once, and ended with this process), and its model's
+/// fingerprint.
+fn accel_broker(addr: &str) -> Result<(u16, [u8; 32]), String> {
+    type Brokers = BTreeMap<String, Result<(u16, [u8; 32]), String>>;
+    static BROKERS: OnceLock<Mutex<Brokers>> = OnceLock::new();
     let brokers = BROKERS.get_or_init(|| Mutex::new(BTreeMap::new()));
     let mut brokers = brokers.lock().map_err(|e| e.to_string())?;
     brokers
@@ -163,14 +165,133 @@ fn accel_broker(addr: &str) -> Result<u16, String> {
                     .trim_end()
                     .rsplit(':')
                     .next()
-                    .and_then(|p| p.parse().ok())
+                    .and_then(|p| p.parse().ok());
+                let model = line
+                    .strip_prefix("broker: model ")
+                    .and_then(|rest| rest.get(..64))
+                    .and_then(|hex| {
+                        let mut out = [0u8; 32];
+                        for (i, o) in out.iter_mut().enumerate() {
+                            *o = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+                        }
+                        Some(out)
+                    });
+                let said = port
+                    .zip(model)
                     .ok_or_else(|| format!("the broker said {line:?}"));
-                let _ = tx.send(port);
+                let _ = tx.send(said);
                 let _ = child.wait();
             });
             rx.recv().map_err(|e| e.to_string())?
         })
         .clone()
+}
+
+/// `(session_open_us, token_rtt_us)` of the fake broker called directly
+/// from the host over its loopback (design D13 of `add-accelerators`):
+/// what the `accel bench` cell times through Rhizo, timed the same way.
+/// A first session held; then 50 times a session opened and given an
+/// empty `Generate` (as the kernel opens a session at its first turn),
+/// then closed; then 200 turns of one token appended and one generated,
+/// sent together as the kernel sends them. Each figure the minimum over 5
+/// rounds of each round's median.
+pub fn accel_direct() -> Result<(f64, f64), String> {
+    use rhizo_accel::frame::{Header, Params, Reply, Request};
+    let (port, model) = accel_broker("127.0.0.1")?;
+    let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+    s.set_nodelay(true).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+    let mut inbound = Vec::new();
+    let mut id = 0;
+    // Sends `requests`, then reads replies up to the last one's end
+    // (`Opened`, `Charge`, `Closed`; a `Failed` is an error).
+    let mut exchange = |requests: &[Request]| -> Result<Option<u32>, String> {
+        let mut out = Vec::new();
+        for r in requests {
+            id += 1;
+            r.encode(Header { id, domain: 1 }, &mut out);
+        }
+        s.write_all(&out).map_err(|e| e.to_string())?;
+        let mut chunk = [0u8; 4096];
+        loop {
+            match Reply::decode(&inbound) {
+                Ok((header, reply, used)) => {
+                    inbound.drain(..used);
+                    match reply {
+                        Reply::Failed { failure, .. } => {
+                            return Err(format!("the broker failed: {failure:?}"));
+                        }
+                        Reply::Opened { session } if header.id == id => return Ok(Some(session)),
+                        Reply::Charge { .. } | Reply::Closed { .. } if header.id == id => {
+                            return Ok(None);
+                        }
+                        _ => {}
+                    }
+                }
+                Err(rhizo_accel::frame::Error::Short) => {
+                    let n = s.read(&mut chunk).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        return Err("the broker closed the connection".into());
+                    }
+                    inbound.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) => return Err(format!("bad reply: {e:?}")),
+            }
+        }
+    };
+    let open = Request::Open {
+        model,
+        rights: rhizo_accel::Rights::INFER,
+        budget: rhizo_accel::Budget {
+            mem: 1 << 20,
+            sessions: 1,
+            ..rhizo_accel::Budget::ZERO
+        },
+    };
+    let generate = |session, max| Request::Generate {
+        session,
+        params: Params {
+            max,
+            temperature: 0,
+            seed: 0,
+        },
+    };
+    let held = exchange(std::slice::from_ref(&open))?.ok_or("no session")?;
+    let mut opens = Vec::new();
+    for _ in 0..50 {
+        let t0 = std::time::Instant::now();
+        let session = exchange(std::slice::from_ref(&open))?.ok_or("no session")?;
+        exchange(&[generate(session, 0)])?;
+        opens.push(t0.elapsed().as_nanos() as u64);
+        exchange(&[Request::Close { session }])?;
+    }
+    let mut tokens = Vec::new();
+    for i in 0..200 {
+        let t0 = std::time::Instant::now();
+        let append = Request::Append {
+            session: held,
+            tokens: vec![i],
+        };
+        exchange(&[append, generate(held, 1)])?;
+        tokens.push(t0.elapsed().as_nanos() as u64);
+    }
+    Ok((robust(&mut opens) / 1e3, robust(&mut tokens) / 1e3))
+}
+
+/// The minimum over 5 consecutive rounds of each round's median, as the
+/// kernel's repeated figures are.
+fn robust(samples: &mut [u64]) -> f64 {
+    let per = (samples.len() / 5).max(1);
+    samples
+        .chunks_mut(per)
+        .take(5)
+        .map(|round| {
+            round.sort_unstable();
+            round[round.len() / 2]
+        })
+        .min()
+        .unwrap_or(0) as f64
 }
 
 /// The port of a TCP echo server listening on `addr` (started once).

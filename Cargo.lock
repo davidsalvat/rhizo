@@ -913,6 +913,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rhizo-accel",
  "rhizo-control",
  "rhizo-fs",
  "serde_json",

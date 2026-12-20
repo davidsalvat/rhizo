@@ -13,13 +13,21 @@
 //!   4,096 tokens that generates none, prints `ready`, then at once a
 //!   turn (max 8; token 5) and prints `tokens T...`: the host forks it
 //!   there, whether its turn is sent yet or not;
+//! - `bench LABEL`: times its turns (change `add-accelerators`, task
+//!   1.6) and prints `open_ns=N token_ns=N`: a first session held open
+//!   (the kernel keeps its connection to the broker while one is), then
+//!   [`OPENS`] times a second session opened, answering a first empty
+//!   turn (max 0, no tokens: the broker's `Open` and `Generate`) and
+//!   closed, and [`TOKENS`] one-token turns (max 1; one token) on the
+//!   first; each figure the minimum over [`ROUNDS`] rounds of each
+//!   round's median;
 //! - `none LABEL PORT ADDR`: opens `/run/rhizo/accel/LABEL` and connects a
 //!   TCP socket to ADDR:PORT, the broker's address, and prints `open E
 //!   connect E`, each an error number (0 for none).
 #![no_std]
 #![no_main]
 
-use rhizo_cells::{arg, check, loopback, nr, number, print, syscall, tcp_socket};
+use rhizo_cells::{arg, check, loopback, now_ns, nr, number, print, syscall, tcp_socket};
 
 /// Most tokens a turn of this cell carries.
 const TURN_MAX: usize = 4096;
@@ -135,6 +143,57 @@ fn fork(label: &[u8]) {
     print_tokens(b"tokens", &out[..8]);
 }
 
+/// Sessions `bench` opens, and one-token turns it takes.
+const OPENS: usize = 50;
+const TOKENS: usize = 200;
+/// Rounds each `bench` figure is split into.
+const ROUNDS: usize = 5;
+
+/// The minimum over [`ROUNDS`] consecutive rounds of each round's median.
+fn robust(samples: &mut [u64]) -> u64 {
+    let per = (samples.len() / ROUNDS).max(1);
+    samples
+        .chunks_mut(per)
+        .take(ROUNDS)
+        .map(|round| {
+            round.sort_unstable();
+            round[round.len() / 2]
+        })
+        .min()
+        .unwrap_or(0)
+}
+
+fn bench(label: &[u8]) {
+    let held = open(label);
+    check(held >= 0, "open a session");
+    let held = held as usize;
+    let mut out = [0u32; 1024];
+    check(turn(held, 0, &[1], &mut out) == Ok(0), "the first turn");
+    let mut opens = [0u64; OPENS];
+    for o in &mut opens {
+        let t0 = now_ns();
+        let fd = open(label);
+        check(fd >= 0, "open a second session");
+        check(
+            turn(fd as usize, 0, &[], &mut out) == Ok(0),
+            "an empty turn",
+        );
+        *o = now_ns() - t0;
+        syscall(nr::CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
+    }
+    let mut tokens = [0u64; TOKENS];
+    for (i, t) in tokens.iter_mut().enumerate() {
+        let t0 = now_ns();
+        check(turn(held, 1, &[i as u32], &mut out) == Ok(1), "one token");
+        *t = now_ns() - t0;
+    }
+    print(b"open_ns=");
+    print_number(robust(&mut opens) as usize);
+    print(b" token_ns=");
+    print_number(robust(&mut tokens) as usize);
+    print(b"\n");
+}
+
 fn none(label: &[u8], port: u16, ip: [u8; 4]) {
     let open = open(label);
     let c = tcp_socket(0);
@@ -167,6 +226,7 @@ fn main() -> i32 {
     match arg(1) {
         Some(b"chat") => chat(label),
         Some(b"fork") => fork(label),
+        Some(b"bench") => bench(label),
         Some(b"none") => none(
             label,
             arg(3).map_or(0, number) as u16,
