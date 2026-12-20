@@ -149,7 +149,9 @@ Commands:
                              llama-server; needs --server and --model), or
                              api (the model gateway: a hosted model's
                              OpenAI-compatible API; needs --server, --model
-                             and --api-key-env)
+                             and --api-key-env). Repeated, one broker serves
+                             several engines: the options after each
+                             --engine are its own
       --listen <addr>        Where the kernel reaches it (default
                              127.0.0.1:7070)
       --mem <size>           The fake engine's device memory (default 1G)
@@ -334,7 +336,8 @@ pub enum Command {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccelServe {
     pub listen: String,
-    pub engine: Engine,
+    /// One at least; each serves models the others do not.
+    pub engines: Vec<Engine>,
 }
 
 /// The engine behind a broker.
@@ -754,23 +757,50 @@ fn parse_audit(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_accel(args: &[String]) -> Result<Command, String> {
-    const USAGE: &str = "usage: rhizo accel serve [--engine fake|llama|api] [--listen <addr>] \
-                         [--mem <size>] [--server <url> --model <file|name>] \
-                         [--api-key-env <var>] [--lifetime short|long]";
+    const USAGE: &str = "usage: rhizo accel serve [--listen <addr>] \
+                         [--engine fake|llama|api [--mem <size>] [--server <url> \
+                         --model <file|name>] [--api-key-env <var>] \
+                         [--lifetime short|long]]...";
     let rest = match args.split_first().map(|(sub, rest)| (sub.as_str(), rest)) {
         Some(("serve", rest)) => rest,
         Some(("ls", [])) => return Ok(Command::AccelLs),
         _ => return Err(USAGE.into()),
     };
-    let (mut listen, mut engine) = ("127.0.0.1:7070".to_string(), "fake".to_string());
-    let (mut mem, mut server, mut model) = (1u64 << 30, None, None);
-    let (mut key_env, mut long) = (None, None);
+    // Each `--engine` starts the options of an engine of its own; options
+    // before the first are the first engine's.
+    let mut listen = "127.0.0.1:7070".to_string();
+    let mut groups: Vec<(String, Vec<(String, String)>)> = vec![("fake".into(), Vec::new())];
+    let mut named = false;
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
-            "--engine" => engine.clone_from(value),
             "--listen" => listen.clone_from(value),
+            "--engine" if named => groups.push((value.clone(), Vec::new())),
+            "--engine" => {
+                groups[0].0.clone_from(value);
+                named = true;
+            }
+            _ => groups
+                .last_mut()
+                .expect("one engine at least")
+                .1
+                .push((flag.clone(), value.clone())),
+        }
+    }
+    let engines = groups
+        .into_iter()
+        .map(|(name, options)| engine(&name, &options).map_err(|e| format!("{e}; {USAGE}")))
+        .collect::<Result<_, _>>()?;
+    Ok(Command::AccelServe(AccelServe { listen, engines }))
+}
+
+/// Engine `name` with its `options`.
+fn engine(name: &str, options: &[(String, String)]) -> Result<Engine, String> {
+    let (mut mem, mut server, mut model) = (1u64 << 30, None, None);
+    let (mut key_env, mut long) = (None, None);
+    for (flag, value) in options {
+        match flag.as_str() {
             "--mem" => mem = crate::tree::size(value)?,
             "--server" => server = Some(value.clone()),
             "--model" => model = Some(value.clone()),
@@ -779,13 +809,13 @@ fn parse_accel(args: &[String]) -> Result<Command, String> {
                 long = Some(match value.as_str() {
                     "short" => false,
                     "long" => true,
-                    _ => return Err(format!("--lifetime short or long; {USAGE}")),
+                    _ => return Err("--lifetime short or long".into()),
                 });
             }
-            other => return Err(format!("unknown option `{other}`; {USAGE}")),
+            other => return Err(format!("unknown option `{other}`")),
         }
     }
-    let engine = match (engine.as_str(), server, model, key_env, long) {
+    Ok(match (name, server, model, key_env, long) {
         ("fake", None, None, None, None) => Engine::Fake { mem },
         ("llama", Some(server), Some(model), None, None) => Engine::Llama {
             server,
@@ -797,9 +827,8 @@ fn parse_accel(args: &[String]) -> Result<Command, String> {
             key_env,
             long: long.unwrap_or(false),
         },
-        _ => return Err(USAGE.into()),
-    };
-    Ok(Command::AccelServe(AccelServe { listen, engine }))
+        _ => return Err(format!("engine `{name}` with these options")),
+    })
 }
 
 fn parse_up(args: &[String]) -> Result<Up, String> {
@@ -1205,24 +1234,24 @@ mod tests {
             command("accel serve"),
             Command::AccelServe(AccelServe {
                 listen: "127.0.0.1:7070".into(),
-                engine: Engine::Fake { mem: 1 << 30 },
+                engines: vec![Engine::Fake { mem: 1 << 30 }],
             })
         );
         assert_eq!(
             command("accel serve --engine fake --mem 64M --listen 0.0.0.0:9"),
             Command::AccelServe(AccelServe {
                 listen: "0.0.0.0:9".into(),
-                engine: Engine::Fake { mem: 64 << 20 },
+                engines: vec![Engine::Fake { mem: 64 << 20 }],
             })
         );
         assert_eq!(
             command("accel serve --engine llama --server http://h:8 --model m.gguf"),
             Command::AccelServe(AccelServe {
                 listen: "127.0.0.1:7070".into(),
-                engine: Engine::Llama {
+                engines: vec![Engine::Llama {
                     server: "http://h:8".into(),
                     model: "m.gguf".into(),
-                },
+                }],
             })
         );
         assert!(parse_words("accel serve --engine llama --model m.gguf").is_err());
@@ -1232,12 +1261,12 @@ mod tests {
             command("accel serve --engine api --server http://h:8 --model m --api-key-env K"),
             Command::AccelServe(AccelServe {
                 listen: "127.0.0.1:7070".into(),
-                engine: Engine::Api {
+                engines: vec![Engine::Api {
                     server: "http://h:8".into(),
                     model: "m".into(),
                     key_env: "K".into(),
                     long: false,
-                },
+                }],
             })
         );
         assert!(matches!(
@@ -1245,10 +1274,37 @@ mod tests {
                 "accel serve --engine api --server s --model m --api-key-env K --lifetime long"
             ),
             Command::AccelServe(AccelServe {
-                engine: Engine::Api { long: true, .. },
+                ref engines,
                 ..
-            })
+            }) if matches!(engines[..], [Engine::Api { long: true, .. }])
         ));
+        // Several engines, each with the options after its `--engine`.
+        assert_eq!(
+            command(
+                "accel serve --engine fake --mem 1M --engine api --server s --model m \
+                     --api-key-env K --listen 0.0.0.0:9"
+            ),
+            Command::AccelServe(AccelServe {
+                listen: "0.0.0.0:9".into(),
+                engines: vec![
+                    Engine::Fake { mem: 1 << 20 },
+                    Engine::Api {
+                        server: "s".into(),
+                        model: "m".into(),
+                        key_env: "K".into(),
+                        long: false,
+                    },
+                ],
+            })
+        );
+        assert!(
+            parse_words(
+                "accel serve --engine api --server s --model m --engine fake \
+                             --api-key-env K"
+            )
+            .is_err(),
+            "options belong to their engine"
+        );
         assert!(parse_words("accel serve --engine api --server s --model m").is_err());
         assert!(
             parse_words("accel serve --engine llama --server s --model m --lifetime long").is_err()

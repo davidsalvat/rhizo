@@ -1,8 +1,9 @@
 //! `rhizo accel serve`: the accelerator broker (designs D3 and D4 of
 //! `add-accelerators`). It listens for the kernel's frames (`rhizo-accel`)
-//! and runs them on an engine: `fake`, the deterministic engine of
-//! `rhizo-hal`; `llama`, a `llama-server` it reaches over HTTP; or `api`,
-//! a hosted model's API, which makes the broker the `model` gateway.
+//! and runs them on its engines, each `Open` on the one serving the model
+//! it names: `fake`, the deterministic engine of `rhizo-hal`; `llama`, a
+//! `llama-server` it reaches over HTTP; or `api`, a hosted model's API,
+//! which makes the broker the `model` gateway.
 //!
 //! The broker keeps each session's domain, rights and budget: a session is
 //! reached only from the domain that opened it, generating needs `infer`,
@@ -10,8 +11,6 @@
 //! budget. What a session costs goes back to the kernel as a `Charge`.
 
 pub mod api;
-#[cfg(test)]
-mod fake_api;
 pub mod gguf;
 mod http;
 pub mod llama;
@@ -111,8 +110,36 @@ impl Engine for Fake {
     }
 }
 
+/// Engines of several kinds behind one broker.
+impl Engine for Box<dyn Engine> {
+    fn model(&self) -> Fingerprint {
+        (**self).model()
+    }
+    fn kv_bytes(&self) -> u64 {
+        (**self).kv_bytes()
+    }
+    fn open(&mut self, domain: u32) -> Result<u32, Failure> {
+        (**self).open(domain)
+    }
+    fn append(&mut self, session: u32, tokens: &[u32]) -> Result<u64, Failure> {
+        (**self).append(session, tokens)
+    }
+    fn generate(&mut self, session: u32, params: Params) -> Result<(Vec<u32>, u64), Failure> {
+        (**self).generate(session, params)
+    }
+    fn close(&mut self, session: u32) -> Result<(), Failure> {
+        (**self).close(session)
+    }
+    fn fork(&mut self, session: u32) -> Result<(u32, u64), Failure> {
+        (**self).fork(session)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Session {
+    /// The engine it runs on, and the engine's number for it.
+    engine: usize,
+    inner: u32,
     domain: u32,
     rights: Rights,
     budget: Budget,
@@ -120,18 +147,29 @@ struct Session {
     len: u64,
 }
 
-/// The broker's sessions on one engine.
+/// The broker's sessions on its engines, each `Open` sent to the engine
+/// whose model it names (design D8 of `add-accelerators`): a kernel has
+/// one broker, which may serve a local model and hosted ones.
 #[derive(Debug)]
 pub struct Broker<E> {
-    pub engine: E,
+    pub engines: Vec<E>,
     sessions: HashMap<u32, Session>,
+    /// The broker's number for the next session.
+    next: u32,
 }
 
 impl<E: Engine> Broker<E> {
+    #[cfg(test)]
     pub fn new(engine: E) -> Self {
+        Self::serving(vec![engine])
+    }
+
+    /// A broker on `engines`, which serve models of their own.
+    pub fn serving(engines: Vec<E>) -> Self {
         Self {
-            engine,
+            engines,
             sessions: HashMap::new(),
+            next: 1,
         }
     }
 
@@ -146,36 +184,53 @@ impl<E: Engine> Broker<E> {
         };
         match self.run(header.domain, request) {
             Ok(replies) => replies,
-            Err(failure) => {
+            Err((failure, engine)) => {
                 if failure == Failure::DeviceLost {
                     // The engine's sessions went with its device.
-                    self.sessions.clear();
+                    self.sessions.retain(|_, s| Some(s.engine) != engine);
                 }
                 vec![Reply::Failed { session, failure }]
             }
         }
     }
 
-    fn run(&mut self, domain: u32, request: Request) -> Result<Vec<Reply>, Failure> {
+    /// A number for a new session on `engine`.
+    fn number(&mut self, s: Session) -> u32 {
+        let id = self.next;
+        self.next = self.next.wrapping_add(1).max(1);
+        self.sessions.insert(id, s);
+        id
+    }
+
+    /// The replies, or the failure and the engine it came from.
+    #[allow(clippy::type_complexity, reason = "one private helper")]
+    fn run(
+        &mut self,
+        domain: u32,
+        request: Request,
+    ) -> Result<Vec<Reply>, (Failure, Option<usize>)> {
         if let Request::Open {
             model,
             rights,
             budget,
         } = request
         {
-            if model != self.engine.model() {
-                return Err(Failure::NoModel);
-            }
-            let session = self.engine.open(domain)?;
-            self.sessions.insert(
-                session,
-                Session {
-                    domain,
-                    rights,
-                    budget,
-                    len: 0,
-                },
-            );
+            let engine = self
+                .engines
+                .iter()
+                .position(|e| e.model() == model)
+                .ok_or((Failure::NoModel, None))?;
+            let inner = self.engines[engine]
+                .open(domain)
+                .map_err(|f| (f, Some(engine)))?;
+            let session = self.number(Session {
+                engine,
+                inner,
+                domain,
+                rights,
+                budget,
+                len: 0,
+            });
             return Ok(vec![Reply::Opened { session }]);
         }
         let id = match &request {
@@ -183,34 +238,37 @@ impl<E: Engine> Broker<E> {
             | Request::Generate { session, .. }
             | Request::Close { session }
             | Request::Fork { session } => *session,
-            Request::Open { .. } => return Err(Failure::Refused),
+            Request::Open { .. } => return Err((Failure::Refused, None)),
         };
         let held = *self
             .sessions
             .get(&id)
             .filter(|s| s.domain == domain)
-            .ok_or(Failure::NoSession)?;
+            .ok_or((Failure::NoSession, None))?;
+        let on = |f| (f, Some(held.engine));
+        let engine = &mut self.engines[held.engine];
+        let kv_bytes = engine.kv_bytes();
         let room = |more: u64| {
-            let mem = (held.len + more).saturating_mul(self.engine.kv_bytes());
+            let mem = (held.len + more).saturating_mul(kv_bytes);
             if mem > held.budget.mem {
-                Err(Failure::OverBudget)
+                Err(on(Failure::OverBudget))
             } else {
                 Ok(())
             }
         };
         if !matches!(request, Request::Close { .. }) && !held.rights.contains(Rights::INFER) {
-            return Err(Failure::Refused);
+            return Err(on(Failure::Refused));
         }
         let (mut replies, time_us) = match request {
             Request::Append { tokens, .. } => {
                 room(tokens.len() as u64)?;
-                let time = self.engine.append(id, &tokens)?;
+                let time = engine.append(held.inner, &tokens).map_err(on)?;
                 self.grow(id, tokens.len());
                 (Vec::new(), time)
             }
             Request::Generate { params, .. } => {
                 room(u64::from(params.max))?;
-                let (tokens, time) = self.engine.generate(id, params)?;
+                let (tokens, time) = engine.generate(held.inner, params).map_err(on)?;
                 self.grow(id, tokens.len());
                 let done = Reply::Tokens {
                     session: id,
@@ -221,16 +279,12 @@ impl<E: Engine> Broker<E> {
             }
             Request::Fork { .. } => {
                 // The copy has the source's context, rights and budget.
-                let (copy, prefilled) = self.engine.fork(id)?;
-                self.sessions.insert(copy, held);
-                let forked = Reply::Forked {
-                    session: copy,
-                    prefilled,
-                };
-                return Ok(vec![forked]);
+                let (inner, prefilled) = engine.fork(held.inner).map_err(on)?;
+                let session = self.number(Session { inner, ..held });
+                return Ok(vec![Reply::Forked { session, prefilled }]);
             }
             Request::Close { .. } | Request::Open { .. } => {
-                self.engine.close(id)?;
+                engine.close(held.inner).map_err(on)?;
                 self.sessions.remove(&id);
                 return Ok(vec![Reply::Closed { session: id }]);
             }
@@ -238,7 +292,7 @@ impl<E: Engine> Broker<E> {
         let len = self.sessions.get(&id).map_or(0, |s| s.len);
         replies.push(Reply::Charge {
             session: id,
-            mem: len * self.engine.kv_bytes(),
+            mem: len * kv_bytes,
             time_us,
         });
         Ok(replies)
@@ -252,14 +306,21 @@ impl<E: Engine> Broker<E> {
 }
 
 /// Serves the broker on `listen` until the process ends: each connection
-/// on a thread of its own, frames answered in order.
-pub fn serve(listen: &str, engine: impl Engine + 'static) -> Result<(), String> {
+/// on a thread of its own, frames answered in order. It prints one line
+/// per engine, `broker: model HEX on ADDR:PORT`, in their order.
+pub fn serve(listen: &str, engines: Vec<Box<dyn Engine>>) -> Result<(), String> {
     let listener =
         TcpListener::bind(listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
-    let model = engine.model();
     let address = listener.local_addr().map_err(|e| e.to_string())?;
-    println!("broker: model {} on {address}", hex(&model));
-    run_listener(&listener, &Arc::new(Mutex::new(Broker::new(engine))));
+    for (i, e) in engines.iter().enumerate() {
+        if engines[..i].iter().any(|o| o.model() == e.model()) {
+            return Err(format!("two engines serve model {}", hex(&e.model())));
+        }
+    }
+    for e in &engines {
+        println!("broker: model {} on {address}", hex(&e.model()));
+    }
+    run_listener(&listener, &Arc::new(Mutex::new(Broker::serving(engines))));
     Ok(())
 }
 

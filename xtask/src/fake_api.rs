@@ -1,10 +1,15 @@
-//! A fake hosted-model API for the gateway's tests (design D8): an
-//! OpenAI-compatible `/v1/chat/completions` endpoint with a prefix cache
-//! like a provider's. Cached prefixes end on message boundaries (only on
+//! A fake hosted-model API for the gateway's tests (design D8 of
+//! `add-accelerators`): an OpenAI-compatible `/v1/chat/completions`
+//! endpoint with a prefix cache like a provider's. Cached prefixes end on message boundaries (only on
 //! the messages marked with `cache_control` when a request marks some,
 //! as explicit breakpoints are), are kept per `prompt_cache_key`, and live for their `prompt_cache_retention`
 //! on a clock the test moves by hand. A hit refreshes the lifetime, as
 //! providers do. Its answers are deterministic and count bytes as tokens.
+//!
+//! `GET /counts` gives its counts as one line, `writes=W reads=R keys=K`
+//! (requests that wrote a prefix, requests that read one, cache keys
+//! seen): what the in-kernel `ten_forks_one_cache_write` reads through the
+//! network card, as the broker's tests read [`State`].
 
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -31,11 +36,16 @@ pub struct State {
     pub auth: Vec<String>,
 }
 
-/// Starts the fake on a free local port for `model`, taking API key
-/// `key`; its `http://` URL and its state.
-pub fn start(key: &str, model: &str) -> (String, Arc<Mutex<State>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+/// Starts the fake on a free port of `addr` for `model`, taking API key
+/// `key`, for as long as this process lives; its `http://` URL and its
+/// state.
+pub fn start(addr: &str, key: &str, model: &str) -> Result<(String, Arc<Mutex<State>>), String> {
+    let listener = TcpListener::bind((addr, 0))
+        .map_err(|e| format!("cannot start a fake API server on {addr}: {e}"))?;
+    let url = format!(
+        "http://{}",
+        listener.local_addr().map_err(|e| e.to_string())?
+    );
     let state = Arc::new(Mutex::new(State {
         key: key.into(),
         model: model.into(),
@@ -47,7 +57,7 @@ pub fn start(key: &str, model: &str) -> (String, Arc<Mutex<State>>) {
             serve(stream, &shared);
         }
     });
-    (url, state)
+    Ok((url, state))
 }
 
 fn serve(mut stream: TcpStream, state: &Mutex<State>) {
@@ -70,11 +80,25 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     };
-    let (status, reply) = state.lock().unwrap().answer(&head, &body);
-    let reply = reply.to_string();
+    let Ok(mut state) = state.lock() else {
+        return;
+    };
+    let (status, kind, reply) = if head.starts_with("GET /counts ") {
+        let counts = format!(
+            "writes={} reads={} keys={}\n",
+            state.writes,
+            state.reads,
+            state.keys.len()
+        );
+        (200, "text/plain", counts)
+    } else {
+        let (status, reply) = state.answer(&head, &body);
+        (status, "application/json", reply.to_string())
+    };
+    drop(state);
     let _ = stream.write_all(
         format!(
-            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+            "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
              Connection: close\r\n\r\n{reply}",
             reply.len()
         )
@@ -169,5 +193,49 @@ impl State {
                 },
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One request on a connection of its own; the response's body.
+    fn exchange(url: &str, request: &str) -> String {
+        let mut stream = TcpStream::connect(url.strip_prefix("http://").unwrap()).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        reply.split_once("\r\n\r\n").unwrap().1.to_string()
+    }
+
+    fn chat(url: &str, key: &str, text: &str) -> String {
+        let body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": text}],
+            "prompt_cache_key": key,
+        })
+        .to_string();
+        exchange(
+            url,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer k\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    }
+
+    #[test]
+    fn fake_api_gives_its_counts() {
+        let (url, state) = start("127.0.0.1", "k", "m").unwrap();
+        let counts = || exchange(&url, "GET /counts HTTP/1.1\r\n\r\n");
+        assert_eq!(counts(), "writes=0 reads=0 keys=0\n");
+        assert!(chat(&url, "a", "hello").contains("answer "));
+        chat(&url, "a", "hello");
+        chat(&url, "b", "hello");
+        assert_eq!(counts(), "writes=2 reads=1 keys=2\n");
+        let st = state.lock().unwrap();
+        assert_eq!((st.writes, st.reads, st.keys.len()), (2, 1, 2));
     }
 }
