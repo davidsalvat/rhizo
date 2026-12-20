@@ -63,7 +63,8 @@ Commands:
                              tools that run in the cell); /help inside
   chat <id>                  Talk to it again, resuming it if suspended
   ps [--tree]                List the cells (--tree: under their parents,
-                             with labels, egress and limits)
+                             with labels, egress, limits and module
+                             policies, delegated ones marked)
   stats                      Memory and cells of the VM
   fork <id> [n] [options]    Fork a running cell into n (default 1), or
                              make n cells of a template, placed as `run`'s

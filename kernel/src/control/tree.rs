@@ -77,6 +77,37 @@ fn wire_limits(l: cap::Limits) -> wire::Limits {
     }
 }
 
+/// A module policy on the wire, `None` for the empty one (version 5).
+fn wire_modules(p: &cap::modules::Policy) -> Option<wire::cell::Modules> {
+    use wire::cell::{Allow, allow};
+    if p.is_empty() {
+        return None;
+    }
+    let b = p.budget();
+    let bit = |on: bool, bit: u8| if on { bit } else { 0 };
+    Some(wire::cell::Modules {
+        children: b.children,
+        memory: b.memory,
+        cpu_ns: b.cpu_ns,
+        sockets: b.sockets,
+        host: p.approver() == cap::modules::Approver::Host,
+        entries: p
+            .entries()
+            .iter()
+            .map(|e| Allow {
+                module: e.module.as_bytes().to_vec(),
+                version: e.version.as_bytes().to_vec(),
+                memory: e.caps.memory,
+                cpu_ns: e.caps.cpu_ns,
+                sockets: e.caps.sockets,
+                flags: bit(e.ask, allow::ASK)
+                    | bit(e.egress_granted, allow::EGRESS_GRANTED)
+                    | bit(e.unsigned, allow::UNSIGNED),
+            })
+            .collect(),
+    })
+}
+
 /// The tree's egress policy from the wire's: each rule checked, with the
 /// reason when one is refused (spec `control-plane`, malformed tree
 /// request).
@@ -240,6 +271,8 @@ impl Server {
                 label: n.label().as_bytes().to_vec(),
                 limits: wire_limits(n.limits()),
                 egress: wire_egress(n.egress()),
+                module: n.is_module(),
+                modules: wire_modules(n.modules()),
             }),
         }
     }

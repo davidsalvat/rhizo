@@ -376,6 +376,8 @@ fn every_message_round_trips() {
                         label: b"tools".to_vec(),
                         limits: placed().limits,
                         egress: placed().egress,
+                        module: false,
+                        modules: None,
                     }),
                 },
             ]),
@@ -659,6 +661,8 @@ fn the_host_speaks_version_4() {
                     label: b"a".to_vec(),
                     limits: Limits::NONE,
                     egress: Egress::None,
+                    module: false,
+                    modules: None,
                 }),
             },
             CellInfo {
@@ -1260,6 +1264,43 @@ fn approval_rows() -> impl Strategy<Value = Body> {
         .prop_map(Body::Approvals)
 }
 
+/// A list in which cells may be module children or hold a module policy
+/// (version 5).
+fn module_rows() -> impl Strategy<Value = Body> {
+    proptest::collection::vec(
+        (
+            any::<u32>(),
+            bytes(),
+            state(),
+            proptest::option::of((
+                any::<[u32; 2]>(),
+                bytes(),
+                limits(),
+                any::<bool>(),
+                proptest::option::of(crate::cell::cell_requests::modules()),
+            )),
+        )
+            .prop_map(|(id, image, state, tree)| CellInfo {
+                id,
+                image,
+                state,
+                tree: tree.map(
+                    |([parent, root], label, limits, module, modules)| TreeInfo {
+                        parent,
+                        root,
+                        label,
+                        limits,
+                        egress: Egress::None,
+                        module,
+                        modules,
+                    },
+                ),
+            }),
+        0..4,
+    )
+    .prop_map(Body::List)
+}
+
 fn grant_rows() -> impl Strategy<Value = Body> {
     proptest::collection::vec(
         (
@@ -1326,6 +1367,8 @@ fn message() -> impl Strategy<Value = Message> {
                         label,
                         limits,
                         egress,
+                        module: false,
+                        modules: None,
                     }),
                 }),
             0..4
@@ -1409,6 +1452,7 @@ proptest! {
             3 => message(),
             1 => (any::<u64>(), grant_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
             1 => (any::<u64>(), approval_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
+            1 => (any::<u64>(), module_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
         ],
         id in any::<u32>(),
     ) {
@@ -1555,3 +1599,69 @@ proptest! {
 }
 
 mod audit;
+
+/// Module children and their policies in a list are an addition to
+/// version 5 (design D3a of `add-cell-modules`): a list without them keeps
+/// tag 4 and the bytes it always had, in either version; one with them
+/// takes tag 8, which a reader from before the addition refuses as it
+/// refuses any tag it does not know (as version 4 still does), and which
+/// version 4 never writes: it drops what it cannot say.
+#[test]
+fn list_modules_are_an_addition_to_version_5() {
+    let row = |module, modules| CellInfo {
+        id: 3,
+        image: b"asker".to_vec(),
+        state: State::Running,
+        tree: Some(TreeInfo {
+            parent: 1,
+            root: 1,
+            label: b"coder".to_vec(),
+            limits: Limits::NONE,
+            egress: Egress::None,
+            module,
+            modules,
+        }),
+    };
+    let list = |rows| Message::Done {
+        ns: 1500,
+        body: Body::List(rows),
+    };
+    let plain = list(vec![row(false, None)]);
+    let v5 = plain.encode_as(VERSION, 11);
+    let v4 = plain.encode_as(PREVIOUS, 11);
+    let (f5, f4) = (&host_frames(&v5)[0], &host_frames(&v4)[0]);
+    assert_eq!(f5.payload, f4.payload, "the bytes it always had");
+    assert_eq!(f5.payload[8], 4, "tag 4");
+    let policy = crate::cell::Modules {
+        children: 2,
+        memory: 8 << 20,
+        cpu_ns: u64::MAX,
+        sockets: 4,
+        host: false,
+        entries: vec![crate::cell::Allow {
+            module: b"python".to_vec(),
+            version: b"3".to_vec(),
+            memory: u64::MAX,
+            cpu_ns: u64::MAX,
+            sockets: u32::MAX,
+            flags: 0,
+        }],
+    };
+    let delegated = list(vec![row(true, Some(policy)), row(false, None)]);
+    let found = host_frames(&delegated.encode_as(VERSION, 12));
+    assert_eq!(found[0].payload[8], 8, "tag 8");
+    assert_eq!(Message::decode(&found[0]), Ok(delegated.clone()));
+    // A reader without tag 8 refuses it: version 4's, as version 5's did
+    // before the addition.
+    let old = Frame {
+        version: PREVIOUS,
+        ..found[0].clone()
+    };
+    assert_eq!(Message::decode(&old), Err(Error::Malformed));
+    let found = host_frames(&delegated.encode_as(PREVIOUS, 12));
+    assert_eq!(
+        Message::decode(&found[0]),
+        Ok(list(vec![row(false, None), row(false, None)])),
+        "version 4 drops what it cannot say"
+    );
+}
