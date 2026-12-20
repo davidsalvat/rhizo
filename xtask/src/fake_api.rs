@@ -9,7 +9,10 @@
 //! `GET /counts` gives its counts as one line, `writes=W reads=R keys=K`
 //! (requests that wrote a prefix, requests that read one, cache keys
 //! seen): what the in-kernel `ten_forks_one_cache_write` reads through the
-//! network card, as the broker's tests read [`State`].
+//! network card, as the broker's tests read [`State`]. With
+//! `?containing=TEXT`, only of the requests whose first message contains
+//! `TEXT`: several kernels' tests share one fake, each with a prompt of
+//! its own.
 
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -34,6 +37,9 @@ pub struct State {
     pub keys: BTreeSet<String>,
     /// Every `Authorization` header received.
     pub auth: Vec<String>,
+    /// Each answered request's first message, cache key, and whether it
+    /// wrote and read a prefix.
+    log: Vec<(String, String, bool, bool)>,
 }
 
 /// Starts the fake on a free port of `addr` for `model`, taking API key
@@ -83,14 +89,10 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
     let Ok(mut state) = state.lock() else {
         return;
     };
-    let (status, kind, reply) = if head.starts_with("GET /counts ") {
-        let counts = format!(
-            "writes={} reads={} keys={}\n",
-            state.writes,
-            state.reads,
-            state.keys.len()
-        );
-        (200, "text/plain", counts)
+    let path = head.split(' ').nth(1).unwrap_or_default();
+    let (status, kind, reply) = if let Some(query) = path.strip_prefix("/counts") {
+        let containing = query.strip_prefix("?containing=").unwrap_or_default();
+        (200, "text/plain", state.counts(containing))
     } else {
         let (status, reply) = state.answer(&head, &body);
         (status, "application/json", reply.to_string())
@@ -113,6 +115,18 @@ fn hash(text: &str) -> u64 {
 }
 
 impl State {
+    /// The counts of the requests whose first message contains `text`.
+    fn counts(&self, text: &str) -> String {
+        let log = self.log.iter().filter(|r| r.0.contains(text));
+        let (mut writes, mut reads, mut keys) = (0, 0, BTreeSet::new());
+        for (_, key, wrote, read) in log {
+            writes += u32::from(*wrote);
+            reads += u32::from(*read);
+            keys.insert(key);
+        }
+        format!("writes={writes} reads={reads} keys={}\n", keys.len())
+    }
+
     fn answer(&mut self, head: &str, body: &[u8]) -> (u16, Value) {
         let auth = head
             .lines()
@@ -177,6 +191,10 @@ impl State {
         if wrote {
             self.writes += 1;
         }
+        let first = messages
+            .first()
+            .map_or("", |m| m["content"].as_str().unwrap_or_default());
+        self.log.push((first.to_string(), key, wrote, cached > 0));
         let max = request["max_tokens"].as_u64().unwrap_or(16) as usize;
         let text: String = format!("answer {:016x}.", hash(&prompt))
             .chars()
@@ -235,7 +253,13 @@ mod tests {
         chat(&url, "a", "hello");
         chat(&url, "b", "hello");
         assert_eq!(counts(), "writes=2 reads=1 keys=2\n");
+        chat(&url, "a", "other");
+        assert_eq!(
+            exchange(&url, "GET /counts?containing=hel HTTP/1.1\r\n\r\n"),
+            "writes=2 reads=1 keys=2\n",
+            "only the requests about `hel`"
+        );
         let st = state.lock().unwrap();
-        assert_eq!((st.writes, st.reads, st.keys.len()), (2, 1, 2));
+        assert_eq!((st.writes, st.reads, st.keys.len()), (3, 1, 2));
     }
 }

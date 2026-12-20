@@ -82,7 +82,7 @@ impl Host {
     ) -> Result<(), Transfer> {
         let mut sent = 0;
         let mut shut = false;
-        self.stream(ip, port, token, |net, h| {
+        self.stream(ip, port, &token.to_le_bytes(), |net, h| {
             if sent < bytes.len() {
                 return match net.send(h, &bytes[sent..], None) {
                     Ok(n) => {
@@ -122,7 +122,7 @@ impl Host {
         size: usize,
         out: &mut Vec<u8>,
     ) -> Result<(), Transfer> {
-        self.stream(ip, port, token, |net, h| {
+        self.stream(ip, port, &token.to_le_bytes(), |net, h| {
             if out.len() == size {
                 return Ok(None);
             }
@@ -139,7 +139,38 @@ impl Host {
         })
     }
 
-    /// Connects to `port` at `ip`, sends `token` (the request's, which the
+    /// Sends `request` to `port` at `ip` over TCP through the network
+    /// card, closes its sending side, and returns what comes back until
+    /// the other end closes (the in-kernel tests' plain HTTP requests to
+    /// the host).
+    #[cfg(feature = "ktest")]
+    pub fn exchange(
+        &mut self,
+        ip: [u8; 4],
+        port: u16,
+        request: &[u8],
+    ) -> Result<Vec<u8>, Transfer> {
+        let (mut out, mut shut) = (Vec::new(), false);
+        self.stream(ip, port, request, |net, h| {
+            if !shut {
+                shut = true;
+                net.shutdown(h, rhizo_net::Shutdown::Write)
+                    .map_err(Transfer::Net)?;
+            }
+            match net.recv(h, 4096, false, &mut |b| {
+                out.extend_from_slice(b);
+                true
+            }) {
+                Ok(r) if r.len == 0 => Ok(None),
+                Ok(_) => Ok(Some(true)),
+                Err(rhizo_net::Error::Again) => Ok(Some(false)),
+                Err(e) => Err(Transfer::Net(e)),
+            }
+        })?;
+        Ok(out)
+    }
+
+    /// Connects to `port` at `ip`, sends `token` (a request's, which the
     /// host checks before it sends or keeps a byte), and polls the card and
     /// `step` until
     /// `step` says the transfer is done (`None`), fails, or makes no
@@ -149,14 +180,13 @@ impl Host {
         &mut self,
         ip: [u8; 4],
         port: u16,
-        token: u64,
+        token: &[u8],
         mut step: impl FnMut(&mut Net, rhizo_net::Handle) -> Result<Option<bool>, Transfer>,
     ) -> Result<(), Transfer> {
         use rhizo_net::{Addr, Error, Family, Type};
         let h = with_net(|net| net.socket(Family::Inet, Type::Stream)).map_err(Transfer::Net)?;
         let to = Addr::Inet { ip, port };
         let (mut connected, mut last) = (false, now_ns());
-        let token = token.to_le_bytes();
         let mut told = 0;
         let result = loop {
             let now = now_ns();

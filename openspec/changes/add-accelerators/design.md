@@ -642,7 +642,7 @@ What phase C's first step does (task 3.1):
   or hosted API is used.
 
 How the in-kernel `ten_forks_one_cache_write` runs (task 3.2, decided by
-the coordinator; not yet built):
+the coordinator):
 
 - **(a) A turn of `max` 0 appends only.** The kernel sends no `Generate`
   for it: a turn with tokens sends `Append` alone and is answered, with
@@ -666,6 +666,11 @@ the coordinator; not yet built):
   reads, which the test reads over a kernel TCP socket through the card.
   The test expects one write and ten reads under one key of the cell's
   domain, as the host test `api_gateway_ten_forks_one_cache_write` does.
+  `xtask` starts one broker and one fake API server per host address,
+  which several kernels share (`ktest` and `ktest-smp` run at once), so
+  the cell's prompt starts with random hex digits it prints, and the
+  endpoint counts only the requests whose first message holds them
+  (`GET /counts?containing=HEX`).
 - The same pieces give `accel.api_cache_writes` (task 3.3).
 
 ## D9. Security
