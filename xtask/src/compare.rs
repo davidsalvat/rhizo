@@ -536,7 +536,7 @@ fn collect(dir: &Path, at: &str, out: &mut Vec<(String, Vec<u8>)>) -> Result {
 }
 
 /// One HTTP/1.1 request to Firecracker's API socket; returns the status.
-fn api(socket: &Path, method: &str, path: &str, body: &str) -> Result<u16> {
+pub(crate) fn api(socket: &Path, method: &str, path: &str, body: &str) -> Result<u16> {
     let mut stream =
         UnixStream::connect(socket).map_err(|e| format!("cannot connect to the API: {e}"))?;
     stream
@@ -566,7 +566,7 @@ fn api(socket: &Path, method: &str, path: &str, body: &str) -> Result<u16> {
 }
 
 /// Waits until the API socket accepts connections.
-fn wait_for_socket(socket: &Path, deadline: Instant) -> Result {
+pub(crate) fn wait_for_socket(socket: &Path, deadline: Instant) -> Result {
     while Instant::now() < deadline {
         if UnixStream::connect(socket).is_ok() {
             return Ok(());

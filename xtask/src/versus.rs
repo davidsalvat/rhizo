@@ -6,14 +6,21 @@
 
 use crate::bench::{Metric, Results, summarize};
 use crate::vmm::{self, Accel, Bench, Guest, RunOptions, VmResult, Vmm};
-use crate::{Profile, Result, build_kernel, report};
+use crate::{Profile, Result, build_kernel, compare, refguest, report, tools};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 /// The agent's state sizes, in MiB (design D2).
 const SIZES: [u16; 2] = [16, 128];
 /// Copies of one saved agent (design D1).
 const COPIES: [usize; 3] = [1, 10, 100];
+/// Firecracker boots (cold start, full snapshot) and restores per state
+/// size, as many as the Rhizo kernel's samples per boot.
+const SAMPLES: usize = 7;
 /// Every VM's shape (design D9).
 const CPUS: u32 = 1;
 const MEMORY_MIB: u32 = 512;
@@ -21,7 +28,8 @@ const MEMORY_MIB: u32 = 512;
 /// `cargo xtask compare` options.
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// Boots of the Rhizo VM per state size.
+    /// Boots of the Rhizo VM, and rounds of Firecracker copies, per state
+    /// size.
     pub runs: usize,
     /// The VMM running the Rhizo VM (design D14).
     pub vmm: Vmm,
@@ -80,11 +88,37 @@ type Samples = BTreeMap<(String, &'static str), Vec<f64>>;
 pub fn cmd(opts: &Options) -> Result {
     let (mut metrics, mut skipped) = (Vec::new(), Vec::new());
     let kernel = build_kernel(Profile::Release, &["bench-cell"])?;
+    let cells = crate::build_cells()?;
     let guest = Guest::Rhizo(kernel);
+    let firecracker_missing = Vmm::Firecracker.unavailable_reason(opts.accel);
     for &mib in &opts.sizes {
-        match rhizo(opts, &guest, mib) {
-            Ok(samples) => push(&mut metrics, mib, "rhizo", opts.vmm.id(), samples),
-            Err(why) => skipped.push((format!("{mib}mib/rhizo/{}", opts.vmm.id()), why)),
+        let digest = match rhizo(opts, &guest, mib) {
+            Ok((samples, digest)) => {
+                push(&mut metrics, mib, "rhizo", opts.vmm.id(), samples);
+                Some(digest)
+            }
+            Err(why) => {
+                skipped.push((format!("{mib}mib/rhizo/{}", opts.vmm.id()), why));
+                None
+            }
+        };
+        let what = format!("{mib}mib/linux/firecracker");
+        if let Some(why) = &firecracker_missing {
+            skipped.push((what, why.clone()));
+            continue;
+        }
+        let mut samples = Samples::new();
+        let agent = cells.join("agent_state");
+        match firecracker(
+            opts,
+            mib,
+            &agent,
+            digest.as_deref(),
+            &mut samples,
+            &mut skipped,
+        ) {
+            Ok(()) => push(&mut metrics, mib, "linux", "firecracker", samples),
+            Err(why) => skipped.push((what, why)),
         }
     }
     let results = crate::bench::results("compare", metrics, skipped);
@@ -120,8 +154,9 @@ fn push(metrics: &mut Vec<Metric>, mib: u16, guest: &str, vmm: &str, samples: Sa
 }
 
 /// Rhizo's side: `opts.runs` boots of a `bench-cell` kernel with
-/// `bench=compare mib=N` (design D6, D9).
-fn rhizo(opts: &Options, guest: &Guest, mib: u16) -> Result<Samples> {
+/// `bench=compare mib=N` (design D6, D9); its samples, and the digest the
+/// agent answered.
+fn rhizo(opts: &Options, guest: &Guest, mib: u16) -> Result<(Samples, String)> {
     let run = RunOptions {
         stop_at_ready: false,
         timeout: crate::bench::RUN_TIMEOUT,
@@ -138,7 +173,7 @@ fn rhizo(opts: &Options, guest: &Guest, mib: u16) -> Result<Samples> {
         control: false,
         vsock: None,
     };
-    let mut samples = Samples::new();
+    let (mut samples, mut digest) = (Samples::new(), String::new());
     for boot in 0..opts.runs {
         report::text(&format!(
             "compare: rhizo, {mib} MiB, boot {} of {} on {}",
@@ -161,12 +196,12 @@ fn rhizo(opts: &Options, guest: &Guest, mib: u16) -> Result<Samples> {
             .iter()
             .filter_map(|m| Some((m.name.clone(), m.pss_bytes?)))
             .collect();
-        parse_rhizo(&out.output, &pss, &mut samples)?;
+        digest = parse_rhizo(&out.output, &pss, &mut samples)?;
         if let Some(t) = out.time_to_ready {
             add(&mut samples, "boot_us", "us", t.as_secs_f64() * 1e6);
         }
     }
-    Ok(samples)
+    Ok((samples, digest))
 }
 
 fn add(samples: &mut Samples, name: &str, unit: &'static str, value: f64) {
@@ -184,13 +219,14 @@ fn fields(line: &str) -> BTreeMap<&str, &str> {
 }
 
 /// Reads one Rhizo boot: its `rhizo-compare` lines, and the VM's PSS at
-/// each `compare-fork-N` mark (`pss`: mark name and bytes).
-pub fn parse_rhizo(output: &str, pss: &[(String, u64)], samples: &mut Samples) -> Result {
+/// each `compare-fork-N` mark (`pss`: mark name and bytes); returns the
+/// digest the agent answered.
+pub fn parse_rhizo(output: &str, pss: &[(String, u64)], samples: &mut Samples) -> Result<String> {
     let number = |v: &str| -> Result<f64> {
         v.parse()
             .map_err(|_| format!("`{v}` is not a number in the compare lines"))
     };
-    let mut forks = 0;
+    let (mut forks, mut digest) = (0, None);
     for line in output.lines() {
         let Some(at) = line.find("rhizo-compare ") else {
             continue;
@@ -223,7 +259,10 @@ pub fn parse_rhizo(output: &str, pss: &[(String, u64)], samples: &mut Samples) -
                 }
                 forks += 1;
             }
-            "snapshot" => add(samples, "snapshot_bytes", "bytes", number(get("bytes")?)?),
+            "snapshot" => {
+                add(samples, "snapshot_bytes", "bytes", number(get("bytes")?)?);
+                digest = Some(get("digest")?.to_string());
+            }
             op @ ("cold" | "request" | "suspend" | "resume") => {
                 for ns in get("ns")?.split(',') {
                     add(samples, &format!("{op}_us"), "us", number(ns)? / 1e3);
@@ -232,10 +271,321 @@ pub fn parse_rhizo(output: &str, pss: &[(String, u64)], samples: &mut Samples) -
             other => return Err(format!("unknown compare operation `{other}`")),
         }
     }
-    if forks != COPIES.len() || !samples.contains_key(&("resume_us".to_string(), "us")) {
-        return Err("the Rhizo VM did not print every compare line".into());
+    match digest {
+        Some(digest) if forks == COPIES.len() => Ok(digest),
+        _ => Err("the Rhizo VM did not print every compare line".into()),
+    }
+}
+
+/// Firecracker's side for one state size (design D1, D3, D4, D8, D10 to
+/// D13): the agent as the `/init` of a Linux guest. `digest`: Rhizo's
+/// answer for the same state, which every answer here must equal.
+fn firecracker(
+    opts: &Options,
+    mib: u16,
+    agent: &Path,
+    digest: Option<&str>,
+    samples: &mut Samples,
+    skipped: &mut Vec<(String, String)>,
+) -> Result {
+    let binary = tools::firecracker()?;
+    let kernel = tools::reference_kernel()?;
+    let agent = std::fs::read(agent).map_err(|e| format!("cannot read the agent: {e}"))?;
+    // Sockets and snapshots under /tmp: a socket's path has at most 107 bytes.
+    let dir = std::env::temp_dir().join(format!("rhizo-versus-{}-{mib}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let initrd = dir.join("initrd.cpio");
+    std::fs::write(&initrd, refguest::initramfs_with(&agent, &[])).map_err(|e| e.to_string())?;
+    let config = |dirty: bool| {
+        format!(
+            "{{\"boot-source\": {{\"kernel_image_path\": {:?}, \"boot_args\": {:?}, \
+             \"initrd_path\": {:?}}}, \"drives\": [], \"machine-config\": {{\"vcpu_count\": \
+             {CPUS}, \"mem_size_mib\": {MEMORY_MIB}, \"track_dirty_pages\": {dirty}}}}}",
+            kernel.display().to_string(),
+            format!("{} -- {mib}", vmm::linux_cmdline(Vmm::Firecracker)),
+            initrd.display().to_string()
+        )
+    };
+    let result = (|| {
+        let mut expected = digest.map(str::to_string);
+        let mut check = |answer: String| -> Result {
+            match &expected {
+                Some(d) if *d != answer => Err(format!(
+                    "the Linux guest answered digest {answer}, Rhizo {d}: not the same state"
+                )),
+                Some(_) => Ok(()),
+                None => {
+                    expected = Some(answer);
+                    Ok(())
+                }
+            }
+        };
+        let base = dir.join("base");
+        // Cold starts, requests and full snapshots, on boots without
+        // dirty-page tracking (design D13).
+        for boot in 0..SAMPLES {
+            report::text(&format!(
+                "compare: firecracker, {mib} MiB, boot {} of {SAMPLES}",
+                boot + 1
+            ));
+            let t0 = Instant::now();
+            let mut vm = Fc::boot(&binary, &dir, &config(false), boot)?;
+            vm.wait("agent-ready ")?;
+            check(vm.request()?)?;
+            add(samples, "cold_us", "us", micros(t0));
+            for _ in 0..3 {
+                let t0 = Instant::now();
+                check(vm.request()?)?;
+                add(samples, "request_us", "us", micros(t0));
+            }
+            let snap = dir.join(format!("snap-{boot}"));
+            let t0 = Instant::now();
+            vm.pause()?;
+            vm.snapshot(&snap, "Full")?;
+            add(samples, "suspend_us", "us", micros(t0));
+            add(
+                samples,
+                "snapshot_bytes",
+                "bytes",
+                snapshot_bytes(&snap)? as f64,
+            );
+            drop(vm);
+            if boot == 0 {
+                rename_snapshot(&snap, &base)?;
+            } else {
+                remove_snapshot(&snap);
+            }
+        }
+        // Diff snapshots on boots of their own, with dirty-page tracking.
+        for boot in 0..opts.runs {
+            let mut vm = Fc::boot(&binary, &dir, &config(true), 100 + boot)?;
+            vm.wait("agent-ready ")?;
+            check(vm.request()?)?;
+            let full = dir.join("diff-base");
+            vm.pause()?;
+            vm.snapshot(&full, "Full")?;
+            vm.resume()?;
+            check(vm.request()?)?;
+            let diff = dir.join("diff");
+            let t0 = Instant::now();
+            vm.pause()?;
+            let taken = vm.snapshot(&diff, "Diff");
+            let elapsed = micros(t0);
+            drop(vm);
+            remove_snapshot(&full);
+            match taken {
+                Ok(()) => {
+                    add(samples, "suspend_diff_us", "us", elapsed);
+                    add(
+                        samples,
+                        "diff_bytes",
+                        "bytes",
+                        snapshot_bytes(&diff)? as f64,
+                    );
+                    remove_snapshot(&diff);
+                }
+                Err(why) => {
+                    skipped.push((format!("{mib}mib/linux/firecracker diff snapshot"), why));
+                    break;
+                }
+            }
+        }
+        // Restores until the answer; the first one, which fills the page
+        // cache, is dropped (design D12).
+        for i in 0..=SAMPLES {
+            let t0 = Instant::now();
+            let mut vm = Fc::restore(&binary, &dir, &base, 200 + i)?;
+            check(vm.request()?)?;
+            if i > 0 {
+                add(samples, "resume_us", "us", micros(t0));
+            }
+        }
+        // Copies: N restores of one snapshot, one after the other, all
+        // kept until their PSS is read (design D10, D11).
+        for (round, n) in (0..opts.runs).flat_map(|r| COPIES.map(|n| (r, n))) {
+            report::text(&format!(
+                "compare: firecracker, {mib} MiB, {n} copies, round {} of {}",
+                round + 1,
+                opts.runs
+            ));
+            let t0 = Instant::now();
+            let mut copies = Vec::with_capacity(n);
+            for i in 0..n {
+                let mut vm = Fc::restore(&binary, &dir, &base, 1000 + i)?;
+                check(vm.request()?)?;
+                copies.push(vm);
+            }
+            add(samples, &format!("fork_{n}_us"), "us", micros(t0));
+            let pss = copies
+                .iter()
+                .map(|vm| vmm::process_pss_bytes(vm.child.id()))
+                .sum::<Option<u64>>()
+                .ok_or("cannot read the PSS of the Firecracker processes")?;
+            add(
+                samples,
+                &format!("host_bytes_{n}"),
+                "bytes",
+                pss as f64 / n as f64,
+            );
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+fn micros(t0: Instant) -> f64 {
+    t0.elapsed().as_secs_f64() * 1e6
+}
+
+/// A Firecracker snapshot's host footprint: the state file and the memory
+/// file's allocated blocks (it may be sparse).
+fn snapshot_bytes(snap: &Path) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = |ext: &str| {
+        std::fs::metadata(snap.with_extension(ext))
+            .map_err(|e| format!("no snapshot {ext} file: {e}"))
+    };
+    Ok(meta("state")?.len() + meta("mem")?.blocks() * 512)
+}
+
+fn rename_snapshot(from: &Path, to: &Path) -> Result {
+    for ext in ["state", "mem"] {
+        std::fs::rename(from.with_extension(ext), to.with_extension(ext))
+            .map_err(|e| format!("cannot keep the snapshot: {e}"))?;
     }
     Ok(())
+}
+
+fn remove_snapshot(snap: &Path) {
+    for ext in ["state", "mem"] {
+        let _ = std::fs::remove_file(snap.with_extension(ext));
+    }
+}
+
+/// One Firecracker process: its API socket, its serial console's input,
+/// and the lines of its output. Killed when dropped.
+struct Fc {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Receiver<String>,
+    socket: PathBuf,
+}
+
+impl Fc {
+    /// How long a guest has to print a line.
+    const TIMEOUT: Duration = Duration::from_secs(60);
+
+    fn spawn(binary: &Path, dir: &Path, id: usize, config: Option<&Path>) -> Result<Self> {
+        let socket = dir.join(format!("fc-{id}.sock"));
+        let _ = std::fs::remove_file(&socket);
+        let mut cmd = Command::new(binary);
+        cmd.arg("--api-sock").arg(&socket);
+        if let Some(config) = config {
+            cmd.arg("--config-file").arg(config);
+        }
+        let mut child = cmd
+            .args(["--level", "Error"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("cannot start Firecracker: {e}"))?;
+        let stdin = child.stdin.take().ok_or("no Firecracker input")?;
+        let stdout = child.stdout.take().ok_or("no Firecracker output")?;
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            stdin,
+            lines,
+            socket,
+        })
+    }
+
+    /// Boots a guest from `config`.
+    fn boot(binary: &Path, dir: &Path, config: &str, id: usize) -> Result<Self> {
+        let path = dir.join(format!("config-{id}.json"));
+        std::fs::write(&path, config).map_err(|e| e.to_string())?;
+        Self::spawn(binary, dir, id, Some(&path))
+    }
+
+    /// A new process restoring snapshot `snap` and resuming it, its memory
+    /// file mapped privately (`File` backend).
+    fn restore(binary: &Path, dir: &Path, snap: &Path, id: usize) -> Result<Self> {
+        let vm = Self::spawn(binary, dir, id, None)?;
+        compare::wait_for_socket(&vm.socket, Instant::now() + Duration::from_secs(10))?;
+        let load = format!(
+            "{{\"snapshot_path\": {:?}, \"mem_backend\": {{\"backend_type\": \"File\", \
+             \"backend_path\": {:?}}}, \"resume_vm\": true}}",
+            snap.with_extension("state").display().to_string(),
+            snap.with_extension("mem").display().to_string()
+        );
+        compare::api(&vm.socket, "PUT", "/snapshot/load", &load)?;
+        Ok(vm)
+    }
+
+    /// The first output line containing `text`.
+    fn wait(&mut self, text: &str) -> Result<String> {
+        let deadline = Instant::now() + Self::TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) if line.contains(text) => return Ok(line),
+                Ok(_) => {}
+                Err(_) => return Err(format!("the Linux guest printed no `{text}` in 60 s")),
+            }
+        }
+    }
+
+    /// Sends the agent one request; returns the digest it answered.
+    fn request(&mut self) -> Result<String> {
+        self.stdin
+            .write_all(b"go\n")
+            .and_then(|()| self.stdin.flush())
+            .map_err(|e| format!("cannot write to the serial console: {e}"))?;
+        let line = self.wait("agent-answer ")?;
+        Ok(line
+            .trim_end()
+            .rsplit(' ')
+            .next()
+            .unwrap_or_default()
+            .to_string())
+    }
+
+    fn pause(&self) -> Result {
+        compare::api(&self.socket, "PATCH", "/vm", "{\"state\": \"Paused\"}").map(drop)
+    }
+
+    fn resume(&self) -> Result {
+        compare::api(&self.socket, "PATCH", "/vm", "{\"state\": \"Resumed\"}").map(drop)
+    }
+
+    /// A snapshot of `kind` (`Full` or `Diff`) into `snap`'s `.state` and
+    /// `.mem` files.
+    fn snapshot(&self, snap: &Path, kind: &str) -> Result {
+        let body = format!(
+            "{{\"snapshot_type\": {kind:?}, \"snapshot_path\": {:?}, \"mem_file_path\": {:?}}}",
+            snap.with_extension("state").display().to_string(),
+            snap.with_extension("mem").display().to_string()
+        );
+        compare::api(&self.socket, "PUT", "/snapshot/create", &body).map(drop)
+    }
+}
+
+impl Drop for Fc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.socket);
+    }
 }
 
 /// The metric `compare.<mib>mib.<name>` of `guest`, if measured.
@@ -374,7 +724,10 @@ mod tests {
     #[test]
     fn versus_rhizo_lines_become_samples() {
         let mut samples = Samples::new();
-        parse_rhizo(BOOT, &pss(), &mut samples).expect("parsed");
+        assert_eq!(
+            parse_rhizo(BOOT, &pss(), &mut samples).as_deref(),
+            Ok("abcd")
+        );
         let get = |k: &str, u| samples[&(k.to_string(), u)].clone();
         assert_eq!(get("cold_us", "us"), vec![9000.0, 11000.0]);
         assert_eq!(get("request_us", "us"), vec![4.0, 6.0]);
