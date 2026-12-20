@@ -1,16 +1,17 @@
 # Cell hierarchy, capabilities and containment
 
-This is a readable summary of two proposed changes:
+This is a readable summary of two changes, one built and one proposed:
 
-- [`add-cell-hierarchy`](../openspec/changes/add-cell-hierarchy/): the
+- [`add-cell-hierarchy`](../openspec/changes/archive/2026-12-20-add-cell-hierarchy/): the
   tree, budgets, egress, handles, channels, views and covert channels;
 - [`add-cell-modules`](../openspec/changes/add-cell-modules/): adding
   capabilities as child cells.
 
 The decisions and the alternatives that lost are in each change's
-`design.md`, and the requirements in its `specs/`. Phases 1 to 4 of
-`add-cell-hierarchy` are built (see [Phases](#phases)); modules are
-designed, not built. The user approved the design with one rule: **design
+`design.md`, and the requirements in its `specs/`. `add-cell-hierarchy`
+is built and archived, its requirements folded into
+[`openspec/specs`](../openspec/specs/) (see [Phases](#phases)); modules
+are designed, not built. The user approved the design with one rule: **design
 for production, not just the proof of concept** (see
 [Decisions](#decisions)).
 
@@ -276,7 +277,11 @@ the core-private caches out of the timing channels.
   kernel's locks and the card.
 - **Host side.** For it to mean anything, the VMM must pin each vCPU to
   its own physical core (`rhizo up --pin`).
-- **Measured.** `covert.cpu_bps` is measured with and without sets.
+- **Measured.** Under KVM, about 12 bits per second pass on a shared CPU
+  (`covert.cpu_bps`) and 8 to 12 with sets (`covert.cpu_sets_bps`): sets
+  narrow the channel but do not close it on the CI runners, whose vCPUs
+  are not pinned. Whether pinning closes it needs a dedicated host (an
+  open question of D17).
 
 ## Audit log
 
@@ -438,7 +443,7 @@ agent ◄── /run/rhizo/chan/np ── child cell (copy of python+numpy templ
 
 | Phase | Status | What | Key tests | Key benchmarks |
 |---|---|---|---|---|
-| 1 | Built (timed covert-channel figures on KVM left) | Tree, reserved budgets, CPU weights and caps, private loopback, address translation on the card, egress with the floor, storage channels closed, sharing bounded by the domain, copies told to reseed, scoped host access, CPU sets, audit log, limits, upgrades | Differential colluders in two domains, egress per level, fork bomb, forged snapshot authority, copies draw different random numbers, domains share by weight | No regression on system calls, switches, forks, loopback, network; `net.egress_check_insns`, `covert.cpu_bps`, `sched.domain_share_pct` |
+| 1 | Built | Tree, reserved budgets, CPU weights and caps, private loopback, address translation on the card, egress with the floor, storage channels closed, sharing bounded by the domain, copies told to reseed, scoped host access, CPU sets, audit log, limits, upgrades | Differential colluders in two domains, egress per level, fork bomb, forged snapshot authority, copies draw different random numbers, domains share by weight | No regression on system calls, switches, forks, loopback, network; `net.egress_check_insns`, `covert.cpu_bps`, `sched.domain_share_pct` |
 | 2 | Built | Handles (accelerators among them), channels, exposure ceilings, subtree snapshots | Forged handle numbers, rights cannot grow, sockets cannot be passed, proxy past the ceiling, revocation everywhere | `cell.channel_rtt_us` (not above loopback), `cell.handle_pass_us`, `cell.revoke_us`, `cell.grant_us` |
 | 3 | Built | Snapshot and live views | Renames do not signal, climbing out of a view, writing through read-only | `cell.view_grant_us`, `cell.view_read_us` |
 | 4 | Built | Cells creating cells | Fork bomb from inside, a child cannot escape | `cell.child_spawn_us` |

@@ -114,7 +114,7 @@ start it again.
 - **Quotas.** The host can cap each cell's memory, CPU time, descriptors and
   sockets; a cell past its quota is refused or ended, not its neighbours, and
   its quotas travel with its snapshots and forks.
-- **The cell tree, being built** (change `add-cell-hierarchy`). Cells form
+- **The cell tree** (change `add-cell-hierarchy`). Cells form
   a tree whose roots each start a domain, with identifiers per domain;
   the host places, re-parents, promotes, suspends and kills subtrees; CPUs
   are shared between domains by weight, with caps per subtree; the kernel
