@@ -618,8 +618,9 @@ What phase C's first step does (task 3.1):
   in a frame, or in the broker's debug output. The per-domain cache key
   is the SHA-256 of a secret the broker draws at start and the domain.
   The secret lasts as long as the broker. Keys stay per domain, not per
-  fork family (task 2.2): sessions of one domain may share a prefix
-  (D5), and a key per family would make two families of a domain write
+  fork family (task 2.2, revising the first plan of a key per
+  family): the domain is the isolation boundary, and D5 forbids only
+  sharing across domains; sessions of one domain may share a prefix, and a key per family would make two families of a domain write
   the same prefix twice; the family keeps its route and breakpoints.
 - **Fork points as breakpoints** (task 2.2). The OpenAI shape has no
   breakpoint field, so the broker ends a message at each fork point of

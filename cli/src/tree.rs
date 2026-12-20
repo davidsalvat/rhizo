@@ -2,6 +2,7 @@
 //! `add-cell-hierarchy`): the placement options of `run`, `fork` and
 //! `load`, egress policies as people write them, and `rhizo ps --tree`.
 
+use rhizo_control::cell::{Modules, allow};
 use rhizo_control::{CellInfo, Egress, Limits, OnParentEnd, Placement, Proto, Rule};
 use std::collections::HashMap;
 
@@ -315,8 +316,54 @@ pub fn show_limits(l: &Limits) -> String {
     }
 }
 
+/// A module policy as `rhizo ps --tree` shows it under its cell: its
+/// entries (`ask`, `egress granted` and `unsigned` marked), budget and
+/// approver; `delegated` on a module child, whose parent gave it the
+/// policy (design D3a of `add-cell-modules`).
+pub fn show_modules(m: &Modules, delegated: bool) -> String {
+    let entries: Vec<String> = m
+        .entries
+        .iter()
+        .map(|e| {
+            let mut out = String::from_utf8_lossy(&e.module).into_owned();
+            if !e.version.is_empty() {
+                out += &format!(" {}", String::from_utf8_lossy(&e.version));
+            }
+            for (bit, mark) in [
+                (allow::ASK, "ask"),
+                (allow::EGRESS_GRANTED, "egress granted"),
+                (allow::UNSIGNED, "unsigned"),
+            ] {
+                if e.flags & bit != 0 {
+                    out += &format!(" ({mark})");
+                }
+            }
+            out
+        })
+        .collect();
+    let budget = Limits {
+        memory: m.memory,
+        cpu_ns: m.cpu_ns,
+        sockets: m.sockets,
+        cells: u32::MAX,
+    };
+    format!(
+        "{}modules {}; {} children, {}, approver {}",
+        if delegated { "delegated " } else { "" },
+        if entries.is_empty() {
+            "none".into()
+        } else {
+            entries.join(", ")
+        },
+        m.children,
+        show_limits(&budget),
+        if m.host { "host" } else { "parent" },
+    )
+}
+
 /// The rows of `rhizo ps --tree`: each cell after its parent, indented
-/// under it, then the cells outside the tree (ended, or loaded and not yet
+/// under it, its module policy if it holds one on a row of its own below
+/// it, then the cells outside the tree (ended, or loaded and not yet
 /// resumed). `state` describes a cell's state.
 pub fn tree_rows(cells: &[CellInfo], state: impl Fn(&CellInfo) -> String) -> Vec<String> {
     let known: HashMap<u32, &CellInfo> = cells.iter().map(|c| (c.id, c)).collect();
@@ -347,6 +394,13 @@ pub fn tree_rows(cells: &[CellInfo], state: impl Fn(&CellInfo) -> String) -> Vec
             show_egress(&t.egress),
             show_limits(&t.limits)
         ));
+        if let Some(m) = &t.modules {
+            rows.push(format!(
+                "{}  {}",
+                "  ".repeat(depth),
+                show_modules(m, t.module)
+            ));
+        }
         if let Some(kids) = children.get(&c.id) {
             stack.extend(kids.iter().rev().map(|&k| (k, depth + 1)));
         }
@@ -365,6 +419,7 @@ pub fn tree_rows(cells: &[CellInfo], state: impl Fn(&CellInfo) -> String) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rhizo_control::cell::Allow;
     use rhizo_control::{State, TreeInfo};
 
     fn place(words: &str) -> Result<Place, String> {
@@ -498,6 +553,8 @@ mod tests {
                 label: label.as_bytes().to_vec(),
                 limits,
                 egress,
+                module: false,
+                modules: None,
             }),
         };
         let model = Egress::Rules(vec![endpoint_rule("10.0.2.2:8080").unwrap()]);
@@ -554,5 +611,66 @@ mod tests {
             "{rows:?}"
         );
         assert_eq!(ids.len(), 5);
+    }
+
+    /// Spec `cell-modules`, "Delegation is visible": a module holding a
+    /// delegated policy shows its entries and budget on a row below it,
+    /// marked delegated; its agent's own policy shows too, unmarked.
+    #[test]
+    fn ps_tree_shows_delegated_policies() {
+        let entry = |module: &str, version: &str, flags| Allow {
+            module: module.as_bytes().to_vec(),
+            version: version.as_bytes().to_vec(),
+            memory: u64::MAX,
+            cpu_ns: u64::MAX,
+            sockets: u32::MAX,
+            flags,
+        };
+        let policy = |children, mib: u64, entries| Modules {
+            children,
+            memory: mib << 20,
+            cpu_ns: u64::MAX,
+            sockets: 4,
+            host: false,
+            entries,
+        };
+        let cell = |id, parent, label: &str, module, modules| CellInfo {
+            id,
+            image: b"asker".to_vec(),
+            state: State::Running,
+            tree: Some(TreeInfo {
+                parent,
+                root: 1,
+                label: label.as_bytes().to_vec(),
+                limits: Limits::NONE,
+                egress: Egress::None,
+                module,
+                modules,
+            }),
+        };
+        let agent = policy(
+            4,
+            32,
+            vec![entry("coder", "", 0), entry("requests", "", allow::ASK)],
+        );
+        let coder = policy(2, 8, vec![entry("python", "3", 0), entry("numpy", "", 0)]);
+        let cells = [
+            cell(1, 0, "agent", false, Some(Box::new(agent))),
+            cell(2, 1, "coder", true, Some(Box::new(coder))),
+            cell(3, 2, "py", true, None),
+        ];
+        let rows = tree_rows(&cells, |_| "running".into());
+        assert_eq!(
+            rows[2],
+            "  modules coder, requests (ask); 4 children, mem 32M, 4 sockets, approver parent",
+            "{rows:?}"
+        );
+        assert!(rows[3].starts_with("  2 "), "{rows:?}");
+        assert_eq!(
+            rows[4],
+            "    delegated modules python 3, numpy; 2 children, mem 8M, 4 sockets, approver parent"
+        );
+        assert!(rows[5].starts_with("    3 "), "{rows:?}");
+        assert_eq!(rows.len(), 6, "{rows:?}");
     }
 }
