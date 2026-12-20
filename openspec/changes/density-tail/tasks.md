@@ -15,6 +15,8 @@
 
 - [x] 3.1 The server load at 4,000 cells under `--accel icount`, three boots, on x86_64 `qemu-microvm` (main, pre-#181, this change) and AArch64 `qemu-virt` (this change), and the trials of D3 (D4); verify the figures in `design.md`
 
+- [x] 3.2 The 1-CPU `ktest` VM gets 160 MiB, as `ktest-smp` does (D5); verify free frames before `proxy_past_the_ceiling_refused` with temporary output (removed) on main and on this change merged into main, and `cargo xtask --arch x86_64 test --only ktest --vmm qemu-q35` with CPython, Node.js and MicroPython embedded as in CI
+
 ## 4. Checks
 
 - [ ] 4.1 Verify `openspec validate density-tail --strict`, `cargo xtask check`, `cargo xtask ci` on both architectures, `cargo xtask bench --icount-only --check` on both architectures, and CI on the pull request

@@ -173,3 +173,27 @@ Operations per second, cells, memory per cell and system-call latencies
 do not change (x86_64: 18,290 to 18,300 operations per second and
 29,600 bytes per cell on both). The trims that are left (1.4 to 1.8 ms)
 are the maxima. `bench/baseline.json` is not changed here.
+
+## D5. The 1-CPU test VM gets 160 MiB
+
+The pull request's first CI run failed `ktest` on x86_64 `qemu-q35` in
+`proxy_past_the_ceiling_refused` (`placed: NoMemory`, a kernel heap
+allocation refused), which main passed. This change does not take that
+memory: free memory before the test, measured with temporary output
+(removed), with CPython, Node.js and MicroPython embedded as in CI, on
+x86_64 `qemu-q35`:
+
+| | free KiB | kernel heap pages |
+|---|---|---|
+| main (`ab8fa4f`), two runs | 74,740 / 74,784 | 359 / 348 |
+| this change merged into main, two runs | 74,912 / 74,888 | 316 / 322 |
+
+The test gives a domain a 64 MiB limit, set aside on top of the kernel's
+8 MiB reserve: 73,728 KiB of the 74,700 or so free, about 1 MiB to spare
+locally and less in CI (74 MiB usable there against 75 MiB here, its
+CPython being built by another compiler). The kernel heap's pages vary by
+tens of pages between two runs of the same kernel, so the test fails or
+passes by chance on either side; #192 measured the same margin for
+`ktest-smp` and gave that VM 160 MiB. The 1-CPU `ktest` VM now gets the
+same (`KTEST_MEMORY_MIB` in `xtask/src/lib.rs`); no test changes.
+
