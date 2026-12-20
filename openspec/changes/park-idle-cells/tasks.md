@@ -6,7 +6,7 @@
 
 ## 1. Page list (library, no hotspot)
 
-- [ ] 1.1 `rhizo-mm`: take a cell's own half into a sorted list of leaf entries (freeing its own tables, dropping shared ones) and install a list back, sharing a frozen template's tables (D3); verify `cargo test -p rhizo-mm park` (properties: a page table parked and unparked maps the same frames with the same flags; every frame's references are unchanged; no table leaks)
+- [x] 1.1 `rhizo-mm`: take a cell's own half into a sorted list of leaf entries (freeing its own tables, dropping shared ones) and install a list back, sharing a frozen template's tables (D3); verify `cargo test -p rhizo-mm park` (properties: a page table parked and unparked maps the same frames with the same flags; every frame's references are unchanged; no table leaks)
 
 ## 2. Kernel (hotspots `Live`, `Host`, scheduler: after W3, D6)
 

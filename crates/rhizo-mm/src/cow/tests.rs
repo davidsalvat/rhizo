@@ -12,6 +12,8 @@ struct Counted {
     recycled: Vec<u64>,
     /// No whole 2 MiB block left: `alloc_large` fails.
     no_large: bool,
+    /// Small frames `alloc` still serves, if bounded.
+    budget: Option<usize>,
 }
 
 impl Counted {
@@ -38,6 +40,9 @@ impl Counted {
 
 impl Frames for Counted {
     fn alloc(&mut self) -> Option<u64> {
+        if let Some(left) = &mut self.budget {
+            *left = left.checked_sub(1)?;
+        }
         Some(self.take(PageSize::Small))
     }
     fn alloc_large(&mut self) -> Option<u64> {
@@ -729,6 +734,12 @@ enum Op {
     /// Holds a reference to every page of a cell another one can reach,
     /// after `unshare_tables`, as a snapshot does.
     Hold(usize),
+    /// Parks a cell (change `park-idle-cells`): it leaves the cells.
+    Park(usize),
+    /// Unparks a parked cell: it joins the cells again.
+    Unpark(usize),
+    /// Parks a cell and unparks it at once: everything as it was.
+    RoundTrip(usize),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -744,6 +755,9 @@ fn op() -> impl Strategy<Value = Op> {
         (0..4usize).prop_map(Op::Hold),
         (0..4usize).prop_map(Op::Copy),
         (0..4usize).prop_map(Op::CopyKeeping),
+        (0..4usize).prop_map(Op::Park),
+        (0..4usize).prop_map(Op::Unpark),
+        (0..4usize).prop_map(Op::RoundTrip),
     ]
 }
 
@@ -755,6 +769,8 @@ fn op() -> impl Strategy<Value = Op> {
 fn model_check<F: EntryFormat>(ops: &[Op]) {
     let mut w = World::<F>::new();
     let mut held: Vec<(u64, PageSize, u64)> = Vec::new();
+    let kernel = w.table();
+    let mut parked: Vec<(Parked, BTreeMap<u64, u64>)> = Vec::new();
     let first = w.table();
     let mut cells: Vec<(PageTable<F>, BTreeMap<u64, u64>)> = vec![(first, BTreeMap::new())];
     // Write-or-execute addresses, the same in every cell (forks keep them).
@@ -825,6 +841,20 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
                 let (pt, _) = cells.remove(c);
                 pt.destroy_lower_half(&mut w.mem, &mut w.frames);
             }
+            Op::Park(c) if c < n && n > 1 => {
+                let (pt, model) = cells.remove(c);
+                let list = pt.park(&mut w.mem, &mut w.frames).ok().expect("parked");
+                parked.push((list, model));
+            }
+            Op::Unpark(p) if p < parked.len() && n < 4 => {
+                let (list, model) = parked.remove(p);
+                let pt = list.unpark(&mut w.mem, &mut w.frames, &kernel).unwrap();
+                cells.push((pt, model));
+            }
+            Op::RoundTrip(c) if c < n => {
+                let pt = PageTable::<F>::from_root(cells[c].0.root());
+                cells[c].0 = round_trip(&mut w, pt, &kernel);
+            }
             Op::Hold(c) if c < n => {
                 let pt = PageTable::<F>::from_root(cells[c].0.root());
                 pt.unshare_tables(&mut w.mem, &mut w.frames).unwrap();
@@ -850,9 +880,17 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
             }
         }
     }
+    for (list, model) in parked {
+        let pt = list.unpark(&mut w.mem, &mut w.frames, &kernel).unwrap();
+        for (&a, &v) in &model {
+            assert_eq!(w.read(&pt, a), v, "{a:#x} after its unpark");
+        }
+        cells.push((pt, model));
+    }
     for (pt, _) in cells {
         pt.destroy_lower_half(&mut w.mem, &mut w.frames);
     }
+    kernel.destroy_lower_half(&mut w.mem, &mut w.frames);
     for (page, size, _) in held {
         w.frames.free(page, size);
     }
@@ -938,4 +976,214 @@ fn kernel_half_is_never_made_writable_or_private() {
         cell.unshare_path(&mut w.mem, &mut w.frames, virt).unwrap();
     }
     assert!(w.mem == before, "no kernel entry changed");
+}
+
+// --- Parking (change `park-idle-cells`) ------------------------------------
+
+/// The user half of `pt` as entries: `(virt, level, entry, own)`, where an
+/// own table's entry has its address cleared (its frame is the
+/// hierarchy's to choose) and is walked; every other entry is as written.
+fn dump<F: EntryFormat>(mem: &FakePhysicalMemory, pt: &PageTable<F>) -> Vec<(u64, u32, u64, bool)> {
+    fn walk<F: EntryFormat>(
+        mem: &FakePhysicalMemory,
+        table: u64,
+        level: u32,
+        base: u64,
+        entries: u64,
+        out: &mut Vec<(u64, u32, u64, bool)>,
+    ) {
+        for i in 0..entries {
+            let e = mem.read_u64(table + i * 8);
+            if !F::is_valid(e) {
+                continue;
+            }
+            let virt = base + i * (FRAME_SIZE << (9 * level));
+            if !F::is_leaf(e, level) && F::table_writable(e) {
+                out.push((virt, level, F::with_address(e, 0), true));
+                walk::<F>(mem, F::address(e), level - 1, virt, ENTRIES, out);
+            } else {
+                out.push((virt, level, e, false));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk::<F>(mem, pt.root(), 3, 0, ENTRIES / 2, &mut out);
+    out
+}
+
+/// `entries` (a [`dump`]) without the own tables that lead to no other
+/// entry: an unpark builds only the paths its entries need.
+fn needed(entries: &[(u64, u32, u64, bool)]) -> Vec<(u64, u32, u64, bool)> {
+    let span = |v: u64, l: u32| v..v + (FRAME_SIZE << (9 * l));
+    entries
+        .iter()
+        .filter(|&&(v, l, _, own)| {
+            !own || entries
+                .iter()
+                .any(|&(w, m, _, o)| !o && m < l && span(v, l).contains(&w))
+        })
+        .copied()
+        .collect()
+}
+
+/// The frames of `pt`'s own tables, its root included.
+fn own_tables<F: EntryFormat>(mem: &FakePhysicalMemory, pt: &PageTable<F>) -> Vec<u64> {
+    let mut out = vec![pt.root()];
+    let mut stack = vec![(pt.root(), 3u32, ENTRIES / 2)];
+    while let Some((table, level, entries)) = stack.pop() {
+        for i in 0..entries {
+            let e = mem.read_u64(table + i * 8);
+            if F::is_valid(e) && !F::is_leaf(e, level) && F::table_writable(e) {
+                out.push(F::address(e));
+                stack.push((F::address(e), level - 1, ENTRIES));
+            }
+        }
+    }
+    out
+}
+
+/// Every reference count but those of `pt`'s own tables.
+fn others<F: EntryFormat>(w: &World<F>, pt: &PageTable<F>) -> BTreeMap<u64, (u32, PageSize)> {
+    let mut refs = w.frames.refs.clone();
+    for t in own_tables(&w.mem, pt) {
+        assert_eq!(refs.remove(&t).map(|r| r.0), Some(1), "own table {t:#x}");
+    }
+    refs
+}
+
+/// Parks `pt` and unparks it, checking that its entries, the kernel half,
+/// every frame's references and the number of frames held are as before,
+/// but for own tables that led to nothing, which are not built again.
+fn round_trip<F: EntryFormat>(
+    w: &mut World<F>,
+    pt: PageTable<F>,
+    kernel: &PageTable<F>,
+) -> PageTable<F> {
+    let entries = dump(&w.mem, &pt);
+    let refs = others(w, &pt);
+    let live = w.frames.live();
+    let own = own_tables(&w.mem, &pt).len();
+    let list = pt.park(&mut w.mem, &mut w.frames).ok().expect("parked");
+    assert_eq!(list.len(), entries.iter().filter(|e| !e.3).count());
+    assert_eq!(w.frames.live(), live - own, "only the own tables freed");
+    let pt = list.unpark(&mut w.mem, &mut w.frames, kernel).unwrap();
+    let kept = needed(&entries);
+    assert_eq!(dump(&w.mem, &pt), kept);
+    assert_eq!(others(w, &pt), refs);
+    let dropped = entries.len() - kept.len();
+    assert_eq!(w.frames.live(), live - dropped, "empty own tables dropped");
+    for i in ENTRIES / 2..ENTRIES {
+        assert_eq!(
+            w.mem.read_u64(pt.root() + i * 8),
+            w.mem.read_u64(kernel.root() + i * 8),
+            "kernel entry {i}"
+        );
+    }
+    pt
+}
+
+/// An idle fork of a template: after its first write it owns the root
+/// and the three tables on the path; parked, it keeps that page and the
+/// tables it shares, 16 bytes each, and frees its 4 tables.
+fn idle_fork_parks_to_a_few_entries<F: EntryFormat>() {
+    let mut w = World::<F>::new();
+    let kernel = w.table();
+    let template = w.table();
+    for virt in [0x40_0000, 0x40_1000, 0x7fff_ffff_e000, 0x7fff_ffff_f000] {
+        w.map(&template, virt, PageSize::Small, RW);
+        w.write(&template, virt, virt);
+    }
+    let fork = template.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+    assert!(w.write(&fork, 0x7fff_ffff_f000, 7));
+    let page = w.page(&fork, 0x7fff_ffff_f000);
+    let live = w.frames.live();
+    assert_eq!(own_tables(&w.mem, &fork).len(), 4);
+    let list = fork.park(&mut w.mem, &mut w.frames).ok().expect("parked");
+    assert_eq!(w.frames.live(), live - 4, "its 4 own tables freed");
+    // The written page and its neighbour (shared), and the root's shared
+    // entry towards the image.
+    let kept: Vec<(u64, u32)> = list.entries().map(|(v, l, _)| (v, l)).collect();
+    assert_eq!(kept, [(0, 3), (0x7fff_ffff_e000, 0), (0x7fff_ffff_f000, 0)]);
+    assert_eq!(list.bytes(), 3 * 16);
+    let fork = list.unpark(&mut w.mem, &mut w.frames, &kernel).unwrap();
+    assert_eq!(w.page(&fork, 0x7fff_ffff_f000), page, "no page copied");
+    assert_eq!(w.read(&fork, 0x7fff_ffff_f000), 7);
+    assert_eq!(w.read(&fork, 0x40_1000), 0x40_1000);
+    assert!(
+        w.write(&fork, 0x7fff_ffff_f000, 8),
+        "its own page stays writable"
+    );
+    assert_eq!(w.page(&fork, 0x7fff_ffff_f000), page);
+    assert!(
+        w.write(&fork, 0x40_0000, 1),
+        "a shared page is still copied"
+    );
+    assert_eq!(w.read(&template, 0x40_0000), 0x40_0000);
+    for pt in [fork, template, kernel] {
+        pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+    }
+    assert_eq!(w.frames.live(), 0, "leaked frames");
+}
+
+#[test]
+fn idle_fork_parks_aarch64() {
+    idle_fork_parks_to_a_few_entries::<Aarch64>();
+}
+
+#[test]
+fn idle_fork_parks_x86_64() {
+    idle_fork_parks_to_a_few_entries::<X86_64>();
+}
+
+/// Out of frames, an unpark gives every frame back and the list unchanged,
+/// and succeeds once frames are there; large pages and an empty half too.
+fn unpark_out_of_frames<F: EntryFormat>() {
+    let mut w = World::<F>::new();
+    let kernel = w.table();
+    let empty = w
+        .table()
+        .park(&mut w.mem, &mut w.frames)
+        .ok()
+        .expect("parked");
+    assert!(empty.is_empty());
+    let pt = empty.unpark(&mut w.mem, &mut w.frames, &kernel).unwrap();
+    pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+    let pt = w.table();
+    w.map(&pt, 0x40_0000, PageSize::Large, RW);
+    for virt in ADDRS {
+        w.map(&pt, virt, PageSize::Small, RO);
+    }
+    let mut list = pt.park(&mut w.mem, &mut w.frames).ok().expect("parked");
+    let live = w.frames.live();
+    let entries: Vec<_> = list.entries().collect();
+    for budget in 0.. {
+        w.frames.budget = Some(budget);
+        match list.unpark(&mut w.mem, &mut w.frames, &kernel) {
+            Ok(pt) => {
+                w.frames.budget = None;
+                assert!(budget > 1);
+                let again = round_trip(&mut w, pt, &kernel);
+                again.destroy_lower_half(&mut w.mem, &mut w.frames);
+                break;
+            }
+            Err((back, e)) => {
+                assert_eq!(e, MapError::OutOfFrames);
+                assert_eq!(w.frames.live(), live, "budget {budget}: frames given back");
+                assert_eq!(back.entries().collect::<Vec<_>>(), entries);
+                list = back;
+            }
+        }
+    }
+    kernel.destroy_lower_half(&mut w.mem, &mut w.frames);
+    assert_eq!(w.frames.live(), 0, "leaked frames");
+}
+
+#[test]
+fn unpark_out_of_frames_aarch64() {
+    unpark_out_of_frames::<Aarch64>();
+}
+
+#[test]
+fn unpark_out_of_frames_x86_64() {
+    unpark_out_of_frames::<X86_64>();
 }

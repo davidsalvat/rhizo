@@ -11,6 +11,9 @@ use crate::FRAME_SIZE;
 use crate::paging::{EntryFormat, MapError, PageFlags, PageSize, PageTable};
 use rhizo_hal::{PhysicalMemory, Tlb};
 
+mod park;
+pub use park::Parked;
+
 /// Where a cell's frames come from and go back to, with reference counts so
 /// a frame (a page or a page table) can belong to several cells.
 pub trait Frames {
