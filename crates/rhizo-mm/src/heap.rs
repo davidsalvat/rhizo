@@ -318,60 +318,54 @@ unsafe fn set_next(b: NonNull<u8>, next: Option<NonNull<u8>>) {
     };
 }
 
-/// Sorts a free list by address, in place: a merge sort of the list's own
-/// links (runs of 1, 2, 4... blocks merged pairwise), O(n log n) steps and
-/// no memory.
+/// Sorts a free list by address, in place: a radix sort of the list's own
+/// links, 8 bits of the address a pass from the lowest, each pass stable
+/// (design D1 of `density-tail`). O(n) steps a pass, and as many passes as
+/// the span of the list's addresses, in 16-byte units (blocks are aligned
+/// to 16 bytes), has bytes: 3 within 256 MiB. The buckets' ends take 4 KiB
+/// of stack, and nothing else.
 fn sort(mut head: Option<NonNull<u8>>) -> Option<NonNull<u8>> {
-    let mut run = 1;
-    loop {
-        let (mut p, mut merges) = (head, 0);
-        let (mut out, mut tail): (Option<NonNull<u8>>, Option<NonNull<u8>>) = (None, None);
-        while p.is_some() {
-            merges += 1;
-            // `p` takes up to `run` blocks; `q` starts after them.
-            let mut q = p;
-            let mut p_left = 0;
-            while p_left < run && q.is_some() {
-                p_left += 1;
-                q = q.and_then(next);
+    let addr = |b: NonNull<u8>| b.as_ptr() as usize;
+    let (mut low, mut high) = (usize::MAX, 0);
+    let mut b = head;
+    while let Some(x) = b {
+        (low, high) = (low.min(addr(x)), high.max(addr(x)));
+        b = next(x);
+    }
+    let align = MIN_CLASS_SIZE.trailing_zeros();
+    let span = high.saturating_sub(low) >> align;
+    for pass in 0..(usize::BITS - span.leading_zeros()).div_ceil(8) {
+        let shift = align + 8 * pass;
+        let mut first = [None::<NonNull<u8>>; 256];
+        let mut last = [None::<NonNull<u8>>; 256];
+        let mut b = head;
+        while let Some(x) = b {
+            b = next(x);
+            let digit = ((addr(x) - low) >> shift) & 0xff;
+            match last[digit] {
+                // SAFETY: `t` is a free block of the list, already passed.
+                Some(t) => unsafe { set_next(t, Some(x)) },
+                None => first[digit] = Some(x),
             }
-            let mut q_left = run;
-            while p_left > 0 || (q_left > 0 && q.is_some()) {
-                let take_p = match (p_left > 0, q.filter(|_| q_left > 0)) {
-                    (true, Some(qb)) => p.is_some_and(|pb| pb <= qb),
-                    (true, None) => true,
-                    (false, _) => false,
-                };
-                let b = if take_p {
-                    p_left -= 1;
-                    let b = p.expect("counted in p_left");
-                    p = next(b);
-                    b
-                } else {
-                    q_left -= 1;
-                    let b = q.expect("checked above");
-                    q = next(b);
-                    b
-                };
-                match tail {
-                    // SAFETY: `t` is a free block on the list being built.
-                    Some(t) => unsafe { set_next(t, Some(b)) },
-                    None => out = Some(b),
-                }
-                tail = Some(b);
+            last[digit] = Some(x);
+        }
+        head = None;
+        let mut tail: Option<NonNull<u8>> = None;
+        for (&f, &l) in first.iter().zip(&last) {
+            let Some(f) = f else { continue };
+            match tail {
+                // SAFETY: as above.
+                Some(t) => unsafe { set_next(t, Some(f)) },
+                None => head = Some(f),
             }
-            p = q;
+            tail = l;
         }
         if let Some(t) = tail {
             // SAFETY: as above.
             unsafe { set_next(t, None) };
         }
-        head = out;
-        if merges <= 1 {
-            return head;
-        }
-        run *= 2;
     }
+    head
 }
 
 #[cfg(test)]
@@ -628,6 +622,30 @@ mod tests {
             // SAFETY: each block is a 16-byte slot of `buf`, which outlives
             // the list.
             let block = |i: usize| NonNull::new(unsafe { base.add(16 * i) }).unwrap();
+            let mut head = None;
+            for &i in &order {
+                // SAFETY: as above; the slot holds a `FreeBlock` from now on.
+                unsafe { set_next(block(i), head) };
+                head = Some(block(i));
+            }
+            let mut got = Vec::new();
+            let mut b = sort(head);
+            while let Some(x) = b {
+                got.push(x);
+                b = next(x);
+            }
+            prop_assert_eq!(got, (0..300).map(block).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn sort_orders_a_sparse_free_list(order in Just((0..300usize).collect::<Vec<_>>()).prop_shuffle()) {
+            // Blocks 257 slots apart: 17 bits of addresses, three passes.
+            const STRIDE: usize = 257;
+            let mut buf = vec![0u128; 300 * STRIDE];
+            let base = buf.as_mut_ptr().cast::<u8>();
+            // SAFETY: each block is a 16-byte slot of `buf`, which outlives
+            // the list.
+            let block = |i: usize| NonNull::new(unsafe { base.add(16 * STRIDE * i) }).unwrap();
             let mut head = None;
             for &i in &order {
                 // SAFETY: as above; the slot holds a `FreeBlock` from now on.

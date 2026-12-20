@@ -163,6 +163,39 @@ pub fn init_cpu() {
         );
     }
     GICR[crate::arch::cpu::index()].store(gicr, Ordering::Relaxed);
+    park_physical_timer();
+}
+
+/// Arms this CPU's physical timer, masked, about 136 years ahead: it never
+/// fires, and the virtual timer is never the only timer QEMU keeps.
+///
+/// QEMU before 10.0 under `-icount sleep=off` warps its clock to the next
+/// timer whenever a timer becomes the first one while every CPU idles.
+/// When the virtual timer fires during `wfi`, QEMU parks it at the end of
+/// time before it raises the interrupt: with no other timer that warps
+/// the clock to the end of time, and the parked timer then fires again
+/// forever, holding QEMU's lock (design D2 of `density-tail`). The
+/// physical timer, due before the end of time, stays ahead of the parked
+/// one in QEMU's list, so parking it never warps the clock.
+fn park_physical_timer() {
+    let now: u64;
+    // SAFETY: reading the physical counter has no side effects (EL1 may:
+    // `CNTHCTL_EL2.EL1PCTEN`, set at boot when entered at EL2).
+    unsafe { asm!("isb", "mrs {}, cntpct_el0", out(reg) now, options(nomem, nostack)) };
+    let far = now.saturating_add(super::timer::frequency().saturating_mul(1 << 32));
+    // SAFETY: programming this CPU's physical timer, enabled with its
+    // interrupt masked (`IMASK`): it raises nothing; the kernel uses only
+    // the virtual timer.
+    unsafe {
+        asm!(
+            "msr cntp_cval_el0, {far}",
+            "msr cntp_ctl_el0, {on}",
+            "isb",
+            far = in(reg) far,
+            on = in(reg) 0b11u64,
+            options(nostack)
+        );
+    }
 }
 
 /// Counter ticks in `ns`, at most what `CNTV_TVAL_EL0` holds (a signed
