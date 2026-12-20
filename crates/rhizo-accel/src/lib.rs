@@ -1,7 +1,8 @@
 //! Accelerators as the kernel sees them (change `add-accelerators`, design
 //! D3 to D5): the frames it exchanges with the accelerator broker outside
 //! the VM, the sessions a cell holds on a handle, their rights and budgets,
-//! and the fingerprint that names a model. Plain data, host-tested: no
+//! the fingerprint that names a model, and KV state outside the engine
+//! (design D7). Plain data, host-tested: no
 //! device code lives in the kernel (design D2).
 //!
 //! The handle itself (which cell holds an accelerator, with which rights,
@@ -14,6 +15,7 @@
 extern crate alloc;
 
 pub mod frame;
+pub mod kv;
 pub mod session;
 
 /// What a session may do (design D5): a subset of its handle's rights, and
