@@ -121,11 +121,17 @@ to the Firecracker and Linux-process measurements of the same run, showing
 
 ### Requirement: Complete results from CI
 The benchmark run on main SHALL publish its complete results, so the
-README can be regenerated from them exactly.
+README can be regenerated from them exactly. They SHALL be published as
+one file, the results JSON itself, as a workflow artifact, whatever their
+size and also when the gate fails.
 
 #### Scenario: Large results
 - **WHEN** the results JSON is larger than one annotation
-- **THEN** it is published in numbered pieces that concatenate to the file
+- **THEN** the run's `bench-results` artifact holds the whole file, every metric and the `runner` object included
+
+#### Scenario: Failed gate
+- **WHEN** the timing gate fails on main
+- **THEN** the run still publishes its `bench-results` artifact
 
 ### Requirement: File metrics
 `cargo xtask bench` SHALL report the time for a cell to create, write and
