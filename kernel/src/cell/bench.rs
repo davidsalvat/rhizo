@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod accel;
 mod cells;
 mod children;
 mod multi_core;
@@ -11,6 +12,7 @@ mod profile;
 mod views;
 mod workloads;
 
+use accel::*;
 use cells::*;
 use children::*;
 use multi_core::*;
@@ -325,6 +327,20 @@ fn benchmarks(console: &mut impl Console) {
                 "rhizo-wire skipped: {why}"
             );
         }
+    }
+    // A cell's model sessions (task 1.6 of `add-accelerators`): timed by
+    // the cell against the broker on the host, so in timed runs only.
+    if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME {
+        let _ = match accel_figures() {
+            Ok((open, token)) => writeln!(
+                rhizo_hal::ConsoleWriter(console),
+                "rhizo-accel session_open_ns={open} token_rtt_ns={token}"
+            ),
+            Err(why) => writeln!(
+                rhizo_hal::ConsoleWriter(console),
+                "rhizo-accel skipped: {why}"
+            ),
+        };
     }
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),

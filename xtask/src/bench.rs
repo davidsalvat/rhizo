@@ -753,6 +753,7 @@ fn measure_cells(
         let (mut pipe_rtt, mut loopback_rtt, mut tcp_resume) = (Vec::new(), Vec::new(), Vec::new());
         let (mut wire_rtt, mut wire_skipped) = (Vec::new(), None);
         let mut wire_rtt_rules = Vec::new();
+        let (mut accel_open, mut accel_token, mut accel_skipped) = (Vec::new(), Vec::new(), None);
         let (mut channel_rtt, mut handle_pass) = (Vec::new(), Vec::new());
         let (mut revoke, mut grant) = (Vec::new(), Vec::new());
         let (mut py_cold, mut py_warm) = (Vec::new(), Vec::new());
@@ -858,6 +859,14 @@ fn measure_cells(
                             wire_rtt_rules.extend(rules.map(|r| r as f64 / 1000.0));
                         }
                         Some(Err(why)) => wire_skipped = Some(why),
+                        None => {}
+                    }
+                    match parse_accel_line(&out.output) {
+                        Some(Ok((open, token))) => {
+                            accel_open.push(open as f64 / 1000.0);
+                            accel_token.push(token as f64 / 1000.0);
+                        }
+                        Some(Err(why)) => accel_skipped = Some(why),
                         None => {}
                     }
                     if let Some((c, w)) = parse_threads_line(&out.output) {
@@ -1033,6 +1042,8 @@ fn measure_cells(
             ("cell.child_spawn_us", "us", &mut child_spawn),
             ("net.tcp_rtt_us", "us", &mut wire_rtt),
             ("net.tcp_rtt_rules_us", "us", &mut wire_rtt_rules),
+            ("accel.session_open_us", "us", &mut accel_open),
+            ("accel.token_rtt_us", "us", &mut accel_token),
             ("workload.python_cold_us", "us", &mut py_cold),
             ("workload.python_warm_us", "us", &mut py_warm),
             ("workload.cpython_cold_us", "us", &mut cpy_cold),
@@ -1079,6 +1090,12 @@ fn measure_cells(
                 };
                 skipped.push((format!("{name}/{}", vmm.id()), why));
             }
+            if values.is_empty() && name == "accel.token_rtt_us" {
+                let why = accel_skipped
+                    .clone()
+                    .unwrap_or_else(|| "not measured".into());
+                skipped.push((format!("accel.*/{}", vmm.id()), why));
+            }
             if values.is_empty()
                 && name == "workload.agent_cpython_turn_us"
                 && let Some(why) = &agent_skipped
@@ -1108,6 +1125,27 @@ fn measure_cells(
                 ));
             }
         }
+    }
+    // The reference of `accel.token_rtt_us` (design D13 of
+    // `add-accelerators`): the same broker called directly from the host.
+    match crate::hostnet::accel_direct() {
+        Ok((open, token)) => {
+            for (name, value) in [
+                ("accel.session_open_us", open),
+                ("accel.token_rtt_us", token),
+            ] {
+                metrics.push(Metric {
+                    name: name.into(),
+                    guest: "direct".into(),
+                    vmm: Some("host".into()),
+                    unit: "us".into(),
+                    median: value,
+                    p90: value,
+                    runs: 1,
+                });
+            }
+        }
+        Err(e) => skipped.push(("accel.*/direct/host".into(), e)),
     }
     if let Some(frames) = pt_frames {
         metrics.push(deterministic("cell.pt_frames", "frames", frames as f64));
@@ -1386,6 +1424,18 @@ fn parse_wire_line(output: &str) -> Option<std::result::Result<(u64, Option<u64>
     let rtt = crate::profile::field(line, "rhizo-wire", "tcp_rtt_ns")?;
     let rules = crate::profile::field(line, "rhizo-wire", "tcp_rtt_rules_ns");
     Some(Ok((rtt, rules)))
+}
+
+/// `(session_open_ns, token_rtt_ns)` of the accelerator line of a
+/// `bench-cell` kernel, or why it was skipped (no broker on that VMM).
+fn parse_accel_line(output: &str) -> Option<std::result::Result<(u64, u64), String>> {
+    let line = output.lines().find(|l| l.starts_with("rhizo-accel "))?;
+    if let Some(why) = line.strip_prefix("rhizo-accel skipped: ") {
+        return Some(Err(why.trim().to_string()));
+    }
+    let open = crate::profile::field(line, "rhizo-accel", "session_open_ns")?;
+    let token = crate::profile::field(line, "rhizo-accel", "token_rtt_ns")?;
+    Some(Ok((open, token)))
 }
 
 /// `(pipe_rtt_ns, loopback_rtt_ns, tcp_resume_ns)` of the network line of
@@ -4049,6 +4099,20 @@ mod tests {
             Some(Err("no card".into()))
         );
         assert_eq!(parse_wire_line("nothing\n"), None);
+    }
+
+    #[test]
+    fn accel_line_is_parsed() {
+        assert_eq!(
+            parse_accel_line("rhizo-accel session_open_ns=90000 token_rtt_ns=45000\n"),
+            Some(Ok((90_000, 45_000)))
+        );
+        assert_eq!(
+            parse_accel_line("rhizo-accel skipped: no accelerator broker on this VMM\n"),
+            Some(Err("no accelerator broker on this VMM".into()))
+        );
+        assert_eq!(parse_accel_line("rhizo-accel session_open_ns=1\n"), None);
+        assert_eq!(parse_accel_line("nothing\n"), None);
     }
 
     #[test]

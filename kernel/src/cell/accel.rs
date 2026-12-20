@@ -35,6 +35,15 @@ const ENOENT: u32 = 2;
 const EDQUOT: u32 = 122;
 const ENOMEM: u32 = 12;
 
+/// The fingerprint of the fake broker's model (`rhizo accel serve
+/// --engine fake`; the cli's `the_fake_model_keeps_its_fingerprint`
+/// checks it).
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
+pub const FAKE_MODEL: Fingerprint = [
+    0x04, 0xa2, 0xe1, 0xc5, 0x11, 0xca, 0xbe, 0x5d, 0x5c, 0xf5, 0xcb, 0x91, 0x72, 0x53, 0x88, 0xff,
+    0x32, 0x93, 0xc3, 0x68, 0x89, 0x43, 0x69, 0xfc, 0xf0, 0xd9, 0x69, 0xb5, 0x25, 0x65, 0x08, 0xc3,
+];
+
 /// How often the card is polled while the broker owes a reply.
 const IN_FLIGHT_POLL_NS: u64 = 100_000;
 
@@ -296,6 +305,14 @@ impl Link {
             Some(h) => h,
             None => match net.socket(Family::Inet, Type::Stream) {
                 Ok(h) => {
+                    // Frames go out as they are queued: with Nagle's
+                    // algorithm, those of one poll waited for the broker's
+                    // acknowledgement of the last poll's.
+                    let opts = rhizo_net::Options {
+                        no_delay: true,
+                        ..net.options(h).unwrap_or_default()
+                    };
+                    let _ = net.set_options(h, opts);
                     self.socket = Some(h);
                     h
                 }

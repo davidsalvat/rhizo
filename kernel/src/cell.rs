@@ -73,6 +73,8 @@ mod tree;
 mod views;
 
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
+pub use accel::FAKE_MODEL;
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use agent::*;
 #[cfg(feature = "control")]
 pub use asks::wire_egress;
