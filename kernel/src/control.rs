@@ -391,6 +391,12 @@ impl Server {
     }
 
     fn apply(&mut self, id: u32, request: Request) -> Outcome {
+        if matches!(
+            request,
+            Request::List | Request::Approvals | Request::Modules | Request::UnloadModule { .. }
+        ) {
+            self.adopt_modules();
+        }
         match request {
             Request::Run(run) => self.run(id, run),
             Request::List => Ok(Body::List(self.cells.iter().map(|e| self.row(e)).collect())),
@@ -592,54 +598,69 @@ impl Server {
             Request::Accels => self.accels(),
             Request::LoadModule {
                 template,
-                name,
-                version,
-                digest,
+                ref name,
+                ref version,
+                ref digest,
                 unsigned,
-                egress,
+                ref egress,
                 min,
-            } => {
-                let kept = self.template_of(template)?;
-                let egress = tree::egress_of(&egress)?;
-                let min = cap::Limits {
-                    memory: min.memory,
-                    cpu_ns: min.cpu_ns,
-                    sockets: min.sockets,
-                    cells: min.cells,
-                };
-                match self
-                    .host
-                    .load_module(kept, &name, &version, &digest, unsigned, egress, min)
-                {
-                    Ok(()) => Ok(Body::None),
-                    Err(cap::Error::Exists) => Err((
-                        Error::Invalid,
-                        String::from(
-                            "a module of that name and version is loaded: unload it first",
-                        ),
-                    )),
-                    Err(_) => Err((
-                        Error::Invalid,
-                        String::from(
-                            "its name and version are labels ([A-Za-z0-9._-], at most 64 bytes)",
-                        ),
-                    )),
-                }
-            }
-            Request::Modules => {
-                let rows = self.host.module_table().into_iter().map(|m| ModuleInfo {
-                    template: self.host_id(m.template),
-                    children: m.children.iter().map(|&c| self.host_id(c)).collect(),
-                    ..m
-                });
-                Ok(Body::Modules(rows.collect()))
-            }
+            } => self.load_module(template, name, version, digest, unsigned, egress, min),
+            Request::Modules => self.modules(),
             Request::UnloadModule {
-                name,
-                version,
+                ref name,
+                ref version,
                 kill,
-            } => self.unload_module(&name, &version, kill),
+            } => self.unload_module(name, version, kill),
         }
+    }
+
+    /// Enters the cell `template` holds as module `name` at `version` in
+    /// the kernel's table (task 2.2 of `add-cell-modules`). Its own
+    /// function, like every request's, keeps `apply`'s stack frame small.
+    #[allow(clippy::too_many_arguments)]
+    fn load_module(
+        &mut self,
+        template: u32,
+        name: &[u8],
+        version: &[u8],
+        digest: &[u8; 64],
+        unsigned: bool,
+        egress: &rhizo_control::Egress,
+        min: rhizo_control::Limits,
+    ) -> Outcome {
+        let kept = self.template_of(template)?;
+        let egress = tree::egress_of(egress)?;
+        let min = cap::Limits {
+            memory: min.memory,
+            cpu_ns: min.cpu_ns,
+            sockets: min.sockets,
+            cells: min.cells,
+        };
+        match self
+            .host
+            .load_module(kept, name, version, digest, unsigned, egress, min)
+        {
+            Ok(()) => Ok(Body::None),
+            Err(cap::Error::Exists) => Err((
+                Error::Invalid,
+                String::from("a module of that name and version is loaded: unload it first"),
+            )),
+            Err(_) => Err((
+                Error::Invalid,
+                String::from("its name and version are labels ([A-Za-z0-9._-], at most 64 bytes)"),
+            )),
+        }
+    }
+
+    /// The kernel's module table, templates and children by the host's
+    /// identifiers.
+    fn modules(&mut self) -> Outcome {
+        let rows = self.host.module_table().into_iter().map(|m| ModuleInfo {
+            template: self.host_id(m.template),
+            children: m.children.iter().map(|&c| self.host_id(c)).collect(),
+            ..m
+        });
+        Ok(Body::Modules(rows.collect()))
     }
 
     /// Drops module `name` at `version` from the kernel's table (task 2.2
