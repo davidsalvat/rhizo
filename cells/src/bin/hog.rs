@@ -30,6 +30,9 @@ const AT_FDCWD: usize = -100isize as usize;
 const O_RDWR_CREAT: usize = 0o102;
 
 /// A one-byte file of the cell's own, open.
+/// What `write` writes into its file and `pipes` into each pipe.
+static CHUNK: [u8; 64 << 10] = [7; 64 << 10];
+
 fn one_byte_file() -> usize {
     let path = c"/hog".as_ptr() as usize;
     let fd = syscall(nr::OPENAT, [AT_FDCWD, path, O_RDWR_CREAT, 0o600, 0, 0]);
@@ -51,7 +54,6 @@ fn touch(start: usize, len: usize) {
 
 /// Writes a file until the kernel refuses.
 fn write_file() {
-    static CHUNK: [u8; 64 << 10] = [7; 64 << 10];
     let fd = one_byte_file();
     let mut written = 0;
     loop {
@@ -86,7 +88,6 @@ fn wait_for_go() {
 
 /// Pipes filled with 64 KiB each until `pipe2` refuses; returns them.
 fn pipes() -> usize {
-    static CHUNK: [u8; 64 << 10] = [7; 64 << 10];
     const O_NONBLOCK: usize = 0o4000;
     let mut made = 0;
     loop {
