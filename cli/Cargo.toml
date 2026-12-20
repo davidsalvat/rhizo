@@ -37,9 +37,10 @@ serde_json = "1"
 # never in the kernel. `ed25519-dalek` is BSD-3-Clause (with
 # `curve25519-dalek` and `subtle`), `blake2` MIT OR Apache-2.0; both are
 # RustCrypto and dalek's reference implementations, small and without
-# unsafe code of their own in the verification path.
-ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
-blake2 = "0.10"
+# unsafe code of their own in the verification path. ed25519-dalek 3 brings
+# curve25519-dalek 5.1, past RUSTSEC-2026-0620 (its AVX-512 backend).
+ed25519-dalek = { version = "3.0", default-features = false }
+blake2 = "0.11"
 
 [dev-dependencies]
 proptest = "1"

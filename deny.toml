@@ -17,6 +17,11 @@ allow = [
     # ed25519-dalek, curve25519-dalek and subtle: module signatures, host
     # tool only (design D4 of add-cell-modules).
     "BSD-3-Clause",
+    # unicode-ident: permissive and OSI-approved; it enters only through
+    # a build-time proc-macro (proc-macro2, for curve25519-dalek-derive of
+    # curve25519-dalek's x86_64 backend), never in the kernel or shipped
+    # code (design D4a of add-cell-modules).
+    "Unicode-3.0",
 ]
 confidence-threshold = 0.9
 

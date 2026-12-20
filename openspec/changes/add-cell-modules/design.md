@@ -697,7 +697,11 @@ lost one.
 - `ed25519-dalek` (BSD-3-Clause), to verify signatures;
 - `blake2` (MIT or Apache-2.0), for the prehash.
 
-Both are permissive and checked by `cargo deny`.
+Both are permissive and checked by `cargo deny`. `unicode-ident` (Unicode-3.0, permissive and
+OSI-approved) comes with them only at build time, through the proc-macro
+`curve25519-dalek-derive` that `curve25519-dalek` uses on x86_64 whatever
+its features (only a `--cfg` of its own avoids it); `deny.toml` allows the
+licence, decided by the coordinator. It is never in the kernel.
 
 ## D5. The builder cell, the only way into the catalogue
 
