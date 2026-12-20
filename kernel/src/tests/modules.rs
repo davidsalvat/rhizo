@@ -160,6 +160,14 @@ const TWO: Budget = Budget {
     sockets: 4,
 };
 
+/// A module budget for one child of 4 MiB.
+const ONE: Budget = Budget {
+    children: 1,
+    memory: 4 * MIB,
+    cpu_ns: u64::MAX,
+    sockets: 2,
+};
+
 /// Spec `cell-modules`, "Approval of sensitive modules" (task 1.3, design
 /// D2): a cell whose policy names its parent as approver adds `python`,
 /// marked `ask`, three times; the parent, which asks for its children's
@@ -206,8 +214,14 @@ fn approvals() {
     host.run(|h| h.asleep(parent));
     let agent = spawn(&mut host, "asker", &[b"asks"]);
     let silent = idle(&mut host);
-    assert!(host.set_limits(silent, limits, 8));
-    host.set_modules(silent, policy(TWO)).expect("its policy");
+    // Room for its child only: a second root reserving 64 MiB does not
+    // fit beside the parent's in the 128 MiB VM of the q35 run.
+    let small = Quota {
+        memory: 20 * MIB,
+        ..limits
+    };
+    assert!(host.set_limits(silent, small, 8));
+    host.set_modules(silent, policy(ONE)).expect("its policy");
     let unheard = spawn(&mut host, "asker", &[b"once"]);
     let spec = Spec {
         limits: Limits {
@@ -219,7 +233,15 @@ fn approvals() {
         modules: policy(TWO),
         ..Spec::default()
     };
-    host.adopt(unheard, silent, spec.clone(), Actor::Host)
+    let narrow = Spec {
+        limits: Limits {
+            memory: 12 * MIB,
+            ..spec.limits
+        },
+        modules: policy(ONE),
+        ..spec.clone()
+    };
+    host.adopt(unheard, silent, narrow, Actor::Host)
         .expect("under a parent that never asked");
     host.adopt(agent, parent, spec, Actor::Host)
         .expect("under its approver");
