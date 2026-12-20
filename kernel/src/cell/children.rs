@@ -111,37 +111,13 @@ impl Host {
                 (self.template_copy(by, t)?, false, Some(t))
             }
         };
-        if let Err(e) = self.enter_child(&mut child, by, spec, fresh) {
+        if let Err(e) = self.enter_child(&mut child, by, spec, fresh, false) {
             self.discard(&child);
             return Err(cap_errno(e));
         }
-        // A template's copy in another domain shares none of its private
-        // pages (design D21), copied within the child's own limit.
-        let domain = |h: &Self, c: u32| h.tree.get().domain(c);
-        if template.is_some_and(|t| domain(self, t) != domain(self, by)) {
-            let mut public = self.public_frames();
-            if !unshare_live(&mut child, &mut public) {
-                self.abandon(&child);
-                return Err(ENOMEM);
-            }
-        }
-        // It holds no handle but those given now (design D13, fork from
-        // inside), and no live mount of a view it was not given (D11).
-        let gone = child.fs.rhizo_clear();
-        with_net(|net| {
-            for k in gone {
-                if let Kept::Socket(h) = k {
-                    net.release(h);
-                }
-            }
-        });
-        let views = self.with_handles(|_, _, grants| {
-            grants
-                .held_by(by)
-                .any(|(_, x)| matches!(x.object(), Object::View(_)))
-        });
-        if views {
-            child.fs = private_files(&child.fs);
+        if let Err(e) = self.bare_child(&mut child, by, template) {
+            self.abandon(&child);
+            return Err(e);
         }
         let id = child.cell.id;
         let given = self.give(&mut child, by, &passed, s.kernel);
@@ -161,9 +137,46 @@ impl Host {
         }
     }
 
+    /// Leaves `child`, entered under `by` and not yet run, with nothing it
+    /// was not given: a copy of template `template` in another domain
+    /// shares none of its private pages (design D21), copied within the
+    /// child's own limit (`ENOMEM`); it holds no handle (design D13, fork
+    /// from inside), and no live mount of a view it was not given (D11).
+    pub(super) fn bare_child(
+        &mut self,
+        child: &mut Live,
+        by: u32,
+        template: Option<u32>,
+    ) -> Result<(), u16> {
+        let domain = |h: &Self, c: u32| h.tree.get().domain(c);
+        if template.is_some_and(|t| domain(self, t) != domain(self, by)) {
+            let mut public = self.public_frames();
+            if !unshare_live(child, &mut public) {
+                return Err(ENOMEM);
+            }
+        }
+        let gone = child.fs.rhizo_clear();
+        with_net(|net| {
+            for k in gone {
+                if let Kept::Socket(h) = k {
+                    net.release(h);
+                }
+            }
+        });
+        let views = self.with_handles(|_, _, grants| {
+            grants
+                .held_by(by)
+                .any(|(_, x)| matches!(x.object(), Object::View(_)))
+        });
+        if views {
+            child.fs = private_files(&child.fs);
+        }
+        Ok(())
+    }
+
     /// A copy of template `t`, its output kept as live cell `by`'s is:
     /// `EINVAL` if `t` is no template.
-    fn template_copy(&mut self, by: u32, t: u32) -> Result<Box<Live>, u16> {
+    pub(super) fn template_copy(&mut self, by: u32, t: u32) -> Result<Box<Live>, u16> {
         let (cell, fs, wx) = self
             .templates
             .iter()
@@ -217,7 +230,7 @@ impl Host {
     /// failure, what it was given goes with it ([`abandon`]).
     ///
     /// [`abandon`]: Self::abandon
-    fn give(
+    pub(super) fn give(
         &mut self,
         child: &mut Live,
         by: u32,
@@ -267,7 +280,7 @@ impl Host {
     /// `chan/<label>`: returns the sockets the reply passes on (`by`'s
     /// end of the channel). On failure the child keeps its end, which goes
     /// with it, and `by` holds nothing new.
-    fn link_child(
+    pub(super) fn link_child(
         &mut self,
         child: &mut Live,
         by: u32,
@@ -327,7 +340,7 @@ impl Host {
     /// Lets go of `child`, entered in the tree but never run: the handles
     /// it holds and those on it end, its memory and sockets go, and its
     /// parent gets its budget back.
-    fn abandon(&mut self, child: &Live) {
+    pub(super) fn abandon(&mut self, child: &Live) {
         let id = child.cell.id;
         self.cell_left(id, Ending::Killed);
         self.discard(child);
@@ -337,7 +350,7 @@ impl Host {
 
 /// Puts `kept` at its place in `child`'s `/run/rhizo`; what it names goes
 /// with the child if that fails.
-fn put(child: &mut Live, (place, kept): (Place<'_>, Kept)) -> Result<(), u16> {
+pub(super) fn put(child: &mut Live, (place, kept): (Place<'_>, Kept)) -> Result<(), u16> {
     match child.fs.rhizo_put(place, kept) {
         Ok(()) => Ok(()),
         Err(e) => {

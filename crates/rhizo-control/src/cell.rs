@@ -31,6 +31,7 @@ mod kind {
     pub const NARROW: u8 = 0x24;
     pub const REPARENT: u8 = 0x25;
     pub const PROMOTE: u8 = 0x26;
+    pub const ADD: u8 = 0x27;
     pub const DONE: u8 = 0x81;
     pub const FAILED: u8 = 0x82;
 }
@@ -50,8 +51,11 @@ pub mod kernel {
     /// `narrow`, `reparent` and `promote`: change where a descendant is in
     /// the tree or narrow what it may reach.
     pub const NARROW: u8 = 1 << 4;
+    /// `add`: add a module within the cell's module policy (design D2 of
+    /// `add-cell-modules`).
+    pub const MODULES: u8 = 1 << 5;
     /// Every right of a kernel endpoint.
-    pub const ALL: u8 = SPAWN | CHANNEL | DERIVE | REVOKE | NARROW;
+    pub const ALL: u8 = SPAWN | CHANNEL | DERIVE | REVOKE | NARROW | MODULES;
 }
 
 /// Most handles one message carries (the channels' bound, design D10): a
@@ -124,6 +128,21 @@ pub struct Spawn {
     pub channel: Option<Link>,
 }
 
+/// A module added as a child of the requester (design D1 and D2 of
+/// `add-cell-modules`): a copy of the module table's template for
+/// `module` at a version `version` is a prefix of (in whole parts; empty:
+/// any), within the requester's module policy and carved from its module
+/// budget, with the module's minimum limits where `limits` asks less. The
+/// requester gets its control handle `cell/<label>` and the channel to it
+/// `chan/<label>`; the module, the other end as `chan/parent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Add {
+    pub module: Vec<u8>,
+    pub version: Vec<u8>,
+    pub label: Vec<u8>,
+    pub limits: Limits,
+}
+
 /// A request a cell sends on its kernel endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CellRequest {
@@ -156,6 +175,9 @@ pub enum CellRequest {
     /// Make the descendant the cell handle `cell` controls a root (design
     /// D2).
     Promote { cell: Vec<u8> },
+    /// Add a module; replies the module child's identifier as the
+    /// requester sees it.
+    Add(Add),
 }
 
 impl CellRequest {
@@ -169,6 +191,7 @@ impl CellRequest {
             CellRequest::Narrow { .. }
             | CellRequest::Reparent { .. }
             | CellRequest::Promote { .. } => kernel::NARROW,
+            CellRequest::Add(_) => kernel::MODULES,
         }
     }
 
@@ -252,6 +275,13 @@ impl CellRequest {
             CellRequest::Promote { cell } => {
                 w.bytes(cell);
                 kind::PROMOTE
+            }
+            CellRequest::Add(a) => {
+                w.bytes(&a.module)
+                    .bytes(&a.version)
+                    .bytes(&a.label)
+                    .limits(&a.limits);
+                kind::ADD
             }
         };
         super::encode_frame(kind, id, &w.0)
@@ -383,6 +413,12 @@ fn read(kind: u8, r: &mut Reader<'_>) -> Result<CellRequest, Error> {
             to: if r.flag()? { Some(r.bytes()?) } else { None },
         },
         kind::PROMOTE => CellRequest::Promote { cell: r.bytes()? },
+        kind::ADD => CellRequest::Add(Add {
+            module: r.bytes()?,
+            version: r.bytes()?,
+            label: r.bytes()?,
+            limits: r.limits()?,
+        }),
         _ => return Err(Error::UnknownKind),
     })
 }
@@ -391,8 +427,8 @@ fn read(kind: u8, r: &mut Reader<'_>) -> Result<CellRequest, Error> {
 /// identifier, and the handles it gives as `SCM_RIGHTS` beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellReply {
-    /// Done: for a `spawn`, the child's identifier as the requester sees
-    /// it (its `getpid`), 0 for every other request.
+    /// Done: for a `spawn` or an `add`, the child's identifier as the
+    /// requester sees it (its `getpid`), 0 for every other request.
     Done(u32),
     /// Refused or failed, changing nothing (design D19), with the Linux
     /// error number that says why (`EACCES` for a missing right, `EMLINK`

@@ -67,6 +67,7 @@ fn each_request_needs_its_right() {
             },
             kernel::NARROW,
         ),
+        (CellRequest::Add(add()), kernel::MODULES),
     ];
     for (request, right) in all {
         assert_eq!(request.right(), right, "{request:?}");
@@ -96,6 +97,15 @@ fn a_request_names_the_handles_it_sent() {
     };
     assert_eq!(derive.sent(), []);
     assert_eq!(CellRequest::Channel { rights: 0 }.sent(), []);
+}
+
+fn add() -> Add {
+    Add {
+        module: b"numpy".to_vec(),
+        version: b"2".to_vec(),
+        label: b"np".to_vec(),
+        limits: Limits::NONE,
+    }
 }
 
 fn promote() -> CellRequest {
@@ -275,6 +285,14 @@ fn request() -> impl Strategy<Value = CellRequest> {
         (bytes(), proptest::option::of(bytes()))
             .prop_map(|(cell, to)| CellRequest::Reparent { cell, to }),
         bytes().prop_map(|cell| CellRequest::Promote { cell }),
+        (bytes(), bytes(), bytes(), limits()).prop_map(|(module, version, label, limits)| {
+            CellRequest::Add(Add {
+                module,
+                version,
+                label,
+                limits,
+            })
+        }),
     ]
 }
 
@@ -323,7 +341,7 @@ proptest! {
     /// encodes to the same payload.
     #[test]
     fn hostile_payloads_are_checked(
-        kind in prop_oneof![0x20u8..=0x26, any::<u8>()],
+        kind in prop_oneof![0x20u8..=0x27, any::<u8>()],
         id in any::<u32>(),
         payload in proptest::collection::vec(any::<u8>(), 0..160),
     ) {
@@ -336,7 +354,7 @@ proptest! {
             }
             Err((got, e)) => {
                 prop_assert_eq!(got, id);
-                let known = (0x20..=0x26).contains(&kind);
+                let known = (0x20..=0x27).contains(&kind);
                 prop_assert_eq!(e, if known { Error::Malformed } else { Error::UnknownKind });
             }
         }

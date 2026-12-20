@@ -41,6 +41,7 @@ mod leaks;
 mod libc;
 mod micropython;
 mod mm;
+mod modules;
 mod net;
 #[cfg(feature = "node")]
 mod node;
@@ -80,6 +81,7 @@ const AREAS: &[&[TestCase]] = &[
     quotas::ALL,
     leaks::ALL,
     hierarchy::ALL,
+    modules::ALL,
     collusion::ALL,
     handles::ALL,
     hostile::ALL,

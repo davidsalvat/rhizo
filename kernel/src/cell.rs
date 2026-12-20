@@ -55,6 +55,7 @@ mod held;
 mod host;
 mod image;
 mod live;
+mod modules;
 mod ops;
 mod pages;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]

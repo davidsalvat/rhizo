@@ -231,6 +231,7 @@ impl Host {
         let cell = asked.cell;
         match request {
             CellRequest::Spawn(spawn) => self.spawn_for(asked, spawn),
+            CellRequest::Add(add) => Ok((self.add_for(cell, add)?, Vec::new())),
             CellRequest::Channel { rights } => {
                 let ends = self.cell_channel(cell, Rights::from_bits(*rights), cell)?;
                 Ok((0, ends.iter().map(|e| e.1).collect()))

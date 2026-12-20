@@ -151,6 +151,18 @@ The kernel decides everything that can be decided mechanically:
   the request is refused: no approval can widen a policy below the host
   (H-D7).
 
+**The request** (task 1.2) names the module, a version prefix in whole
+parts (empty: any), the label and the limits asked for. The whitelist
+check passes when an entry names the module with a version prefix that
+the one asked for extends, or that extends it. Of the loaded modules of
+that name at a version the request allows and an entry matches, the one
+loaded last is copied. Its limits are the ones asked for, raised to the
+manifest's minimum in each part, and an entry's caps bound them
+(`EDQUOT`). The requester's end of the channel is put at `chan/<label>`,
+not passed in the reply, and a label in use at `chan/` or `cell/` is
+refused with `EEXIST`. Until approvals exist (task 1.3), an add that
+needs one is refused with `EACCES`.
+
 **Approval.** Approval is needed when the entry is marked `ask`, or when
 the child would get any egress at all and the entry does not say
 `egress = "granted"`. The kernel then sends an approval request to the
