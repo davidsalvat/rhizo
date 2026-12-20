@@ -470,7 +470,9 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "proptest",
+ "rhizo-accel",
  "rhizo-control",
+ "rhizo-hal",
  "rhizo-snapshot",
  "serde_json",
  "sha2",
