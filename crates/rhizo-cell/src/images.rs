@@ -49,6 +49,11 @@ impl<const N: usize> Images<N> {
         self.slots[..self.len].iter().map(|s| s.1)
     }
 
+    /// The images loaded, in order of use, the most recent last.
+    pub fn keys(&self) -> impl Iterator<Item = Key> + '_ {
+        self.slots[..self.len].iter().map(|s| s.0)
+    }
+
     /// Takes the least recently used space out.
     pub fn pop(&mut self) -> Option<u64> {
         (self.len > 0).then(|| self.remove_at(0))
@@ -82,6 +87,8 @@ mod tests {
         assert_eq!(images.get((1, 10)), Some(0x1000), "1 is now the newest");
         assert_eq!(images.get((1, 11)), None, "the length is part of the key");
         assert_eq!(images.insert((4, 10), 0x4000), Some(0x2000));
+        let keys: Vec<Key> = images.keys().collect();
+        assert_eq!(keys, [(3, 10), (1, 10), (4, 10)], "in order of use");
         let mut roots: Vec<u64> = images.roots().collect();
         roots.sort_unstable();
         assert_eq!(roots, [0x1000, 0x3000, 0x4000]);

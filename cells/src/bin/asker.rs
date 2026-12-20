@@ -33,6 +33,20 @@
 //!   moving `copy2` under `copy`, `back E` for moving it back under
 //!   itself, `promote E` for making it a root and `gone E` for moving it
 //!   back again; then it sleeps until it is ended.
+//! - `bomb` (task 4.3): forks itself, each copy with the spawn right,
+//!   twelve times at sizes from 16 MiB with room for three descendants
+//!   down to 2 MiB with none, and every child it gets does the same; each
+//!   cell prints `done` and sleeps until it is ended;
+//! - `escape` (task 4.3), holding `cell/self` and `cell/parent` without
+//!   the control right: prints `narrow self E` for widening its own
+//!   egress, `promote self E`, `reparent self E` for moving itself under
+//!   its parent, `reparent parent E` for moving its parent under itself,
+//!   `control self E` for deriving a control handle on itself, and
+//!   `wider child E` for a child with egress `full`;
+//! - `kinds` (task 4.3): makes a child of each kind, printing `fork E P`
+//!   (the fork prints `forked` and exits), `program E P` for `/hello` and
+//!   `template E P` for a copy of the template `cell/tpl` controls, then
+//!   sleeps until it is ended.
 //!
 //! Never run on Linux.
 #![no_std]
@@ -491,11 +505,109 @@ fn forked(a: usize) -> i32 {
     0
 }
 
+/// Opens `/run/rhizo/kernel` without printing.
+fn kernel_now() -> usize {
+    let path = b"/run/rhizo/kernel\0";
+    let k = syscall(
+        nr::OPENAT,
+        [AT_FDCWD, path.as_ptr() as usize, O_RDWR, 0, 0, 0],
+    );
+    check(k >= 0, "open the kernel endpoint");
+    k as usize
+}
+
+fn bomb() -> i32 {
+    // Sizes in MiB, and descendants, tried in turn.
+    const SIZES: [(u64, u32); 4] = [(16, 3), (8, 1), (4, 0), (2, 0)];
+    let mut k = kernel_now();
+    let mut tries = 0;
+    while tries < 12 {
+        let (mib, cells) = SIZES[tries % SIZES.len()];
+        let mut p = Payload::new();
+        p.u8(0)
+            .bytes(&[b'b', b'a' + tries as u8])
+            .u64(mib << 20)
+            .u64(u64::MAX)
+            .u32(mib as u32)
+            .u32(cells)
+            .u8(0) // egress `none`
+            .u8(0) // ceiling: the egress policy
+            .u8(0) // cascade
+            .u8(1) // kernel endpoint: spawn
+            .u32(0)
+            .u8(0);
+        send(k, SPAWN, p.get(), &[]);
+        let (n, ..) = reply_frame(k);
+        if n <= 0 {
+            // The new child: it starts over on its own endpoint.
+            k = kernel_now();
+            tries = 0;
+            continue;
+        }
+        tries += 1;
+    }
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
+fn escape() -> i32 {
+    let k = kernel_now();
+    let named = |l: &[u8]| {
+        let mut p = Payload::new();
+        p.bytes(l);
+        p
+    };
+    let mut wide = named(b"self");
+    wide.u8(2).u8(0);
+    line(b"narrow self", ask(k, NARROW, wide.get(), &[]).0);
+    line(
+        b"promote self",
+        ask(k, PROMOTE, named(b"self").get(), &[]).0,
+    );
+    let mut up = named(b"self");
+    up.u8(1).bytes(b"parent");
+    line(b"reparent self", ask(k, REPARENT, up.get(), &[]).0);
+    let mut down = named(b"parent");
+    down.u8(1).bytes(b"self");
+    line(b"reparent parent", ask(k, REPARENT, down.get(), &[]).0);
+    let mut p = Payload::new();
+    p.u8(1).bytes(b"self").u16(1 << 3).bytes(b"me");
+    line(b"control self", ask(k, DERIVE, p.get(), &[]).0);
+    let wider = fork(b"wide", true, false, false);
+    line(b"wider child", ask(k, SPAWN, wider.get(), &[]).0);
+    0
+}
+
+fn kinds() -> i32 {
+    let k = kernel_now();
+    send(k, SPAWN, fork(b"f", false, false, false).get(), &[]);
+    let (n, buf, _, _) = reply_frame(k);
+    if n <= 0 {
+        print(b"forked\n");
+        return 0;
+    }
+    match errno_of(&buf) {
+        0 => line(b"fork 0", value_of(&buf)),
+        e => line(b"fork", e),
+    }
+    done(k, b"program", SPAWN, program(b"/hello", b"p").get());
+    done(k, b"template", SPAWN, template(b"t", 8, 0).get());
+    // Its children end with it.
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
 fn main() -> i32 {
     match arg(1) {
         Some(b"basics") => basics(),
         Some(b"denied") => denied(),
         Some(b"spawn") => spawn(),
+        Some(b"bomb") => bomb(),
+        Some(b"escape") => escape(),
+        Some(b"kinds") => kinds(),
         _ => 2,
     }
 }

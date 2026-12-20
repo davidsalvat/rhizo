@@ -89,7 +89,8 @@ change (design D16).
   Done as design D10 records ("As built (task 4.1)"): the requests, replies and endpoint rights in `rhizo-control`. Left to 4.2, which first answers them: the endpoint in the kernel (`/run/rhizo/kernel`, granted by a cell's creator) and each request's effect
 - [x] 4.2 `spawn` (a fork of the requester, a copy of a template it holds, a program from its own files), `channel`, `derive`, `revoke`, `narrow`, `reparent`, `promote` (D2, D13); verify the in-kernel `children_from_inside` on both architectures
   Done as design D10 records ("As built (task 4.2, parts a, b and c)"): the kernel endpoint and every request it answers, the in-kernel tests `kernel_endpoint_requests` and `children_from_inside`, and host copies inheriting the endpoint
-- [ ] 4.3 Hostile tests: `fork_bomb_from_inside`, `child_cannot_escape` (wider egress, self-promotion, re-parenting itself or its parent, a control handle on itself), `image_cache_untouched_by_cells`; verify on both architectures
+- [x] 4.3 Hostile tests: `fork_bomb_from_inside`, `child_cannot_escape` (wider egress, self-promotion, re-parenting itself or its parent, a control handle on itself), `image_cache_untouched_by_cells`; verify on both architectures
+  Done as design D10 records ("As built (task 4.3)"): the three in-kernel tests, with no change to the kernel
 - [ ] 4.4 Benchmark `cell.child_spawn_us` against `control.fork_us`; verify `cargo xtask bench --env ci --check`
 - [ ] 4.5 `docs/security.md` (new boundary: the kernel endpoint), README status; verify by reading
 - [ ] 4.6 Everything CI runs; verify `cargo xtask ci` on both architectures and CI green

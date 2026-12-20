@@ -13,6 +13,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_reserved_root_keeps_its_memory),
     ktest_case!(kernel_endpoint_requests),
     ktest_case!(children_from_inside),
+    ktest_case!(fork_bomb_from_inside),
+    ktest_case!(child_cannot_escape),
+    ktest_case!(image_cache_untouched_by_cells),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -454,6 +457,177 @@ fn spawns() {
     for cell in [copy, promoted] {
         assert_eq!(ended(&host, cell), (Ending::Killed, "idle\n".into()));
     }
+    assert!(host.drop_template(template));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-hierarchy`, "Fork bomb" (task 4.3, design D4): a cell with
+/// 64 MiB and 8 descendants forks itself, and each child it gets forks
+/// itself in turn, twelve times each; at no point does its subtree hold
+/// more than 8 descendants, a cell of another domain runs to its end
+/// meanwhile, and everything comes back when the subtree ends.
+fn fork_bomb_from_inside() {
+    bombs();
+    let before = memory_balance();
+    bombs();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// One round of [`fork_bomb_from_inside`].
+fn bombs() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let bomb = spawn(&mut host, "asker", &[b"bomb"]);
+    let budget = Quota {
+        memory: 64 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(bomb, budget, 8), "a budget of 8 cells");
+    host.grant_kernel(bomb, kernel::SPAWN)
+        .expect("kernel endpoint");
+    let other = spawn(&mut host, "hello", &[]);
+    let mut deepest = 0;
+    host.run(|h| {
+        let cells = h.tree().subtree(bomb).expect("live");
+        let depth = |c: u32| h.tree().get(c).map_or(0, |n| n.depth());
+        deepest = cells.iter().map(|&c| depth(c)).fold(deepest, u8::max);
+        assert!(cells.len() <= 9, "{} descendants", cells.len() - 1);
+        h.finished(other).is_some()
+            && cells
+                .iter()
+                .all(|&c| h.output(c).is_some_and(|o| o.ends_with(b"done\n")))
+    });
+    assert!(deepest >= 3, "children made children: depth {deepest}");
+    assert_eq!(
+        ended(&host, other),
+        (Ending::Exit(0), "hello from a cell\n".into()),
+        "another domain undisturbed"
+    );
+    assert!(host.kill(bomb));
+    host.run(|_| false);
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-hierarchy`, "Moves that are refused" and "A child turns on
+/// its parent" (task 4.3, design D2 and D9): a child holding handles on
+/// itself and on its parent, neither with the control right, cannot widen
+/// its egress, promote itself, move itself under its parent or its parent
+/// under itself, derive a control handle on itself or make a child with
+/// wider egress; the host gives it no control handle on itself or its
+/// parent either, and the tree is as it was.
+fn child_cannot_escape() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let parent = idle(&mut host);
+    assert!(host.set_limits(parent, quota(32), 2), "a budget");
+    let child_cell = spawn(&mut host, "asker", &[b"escape"]);
+    host.place(child_cell, parent, child(24, 1), 0)
+        .expect("placed under the parent");
+    host.grant_kernel(child_cell, kernel::ALL)
+        .expect("kernel endpoint");
+    let observe = rhizo_cap::Rights::OBSERVE;
+    for (target, label) in [(child_cell, &b"self"[..]), (parent, b"parent")] {
+        host.grant(Actor::Host, child_cell, target, observe, label)
+            .expect("a handle without control");
+    }
+    for target in [child_cell, parent] {
+        assert!(
+            host.grant(
+                Actor::Host,
+                child_cell,
+                target,
+                rhizo_cap::Rights::CONTROL,
+                b"ctl"
+            )
+            .is_err(),
+            "no control on itself or an ancestor"
+        );
+    }
+    host.run(|h| h.finished(child_cell).is_some());
+    assert_eq!(
+        ended(&host, child_cell),
+        (
+            Ending::Exit(0),
+            "narrow self 13\npromote self 13\nreparent self 13\n\
+             reparent parent 13\ncontrol self 13\nwider child 13\n"
+                .into()
+        )
+    );
+    let n = host.tree().get(parent).expect("parent");
+    assert!(n.is_root());
+    assert_eq!(n.children(), 0, "it made no child");
+    assert!(host.kill(parent));
+    host.run(|_| false);
+    assert!(host.tree().is_empty());
+}
+
+/// Design D12 of `add-cell-hierarchy`, row 11 (task 4.3): children a cell
+/// makes, by fork, from its own files and from a template, never touch
+/// the executables the host keeps loaded: which are kept, and their order
+/// of use, are as they were.
+fn image_cache_untouched_by_cells() {
+    use rhizo_control::cell::kernel;
+    crate::cell::drop_images();
+    let mut host = Host::new();
+    let template = spawn(&mut host, "hello", &[]);
+    assert!(host.freeze(template));
+    let mut files = rhizo_fs::Fs::new();
+    files
+        .put_file(b"/hello", crate::cell::test_image("hello"))
+        .expect("a program in its files");
+    let asker = host
+        .spawn_with_files(
+            crate::cell::test_image("asker"),
+            &[b"asker", b"kinds"],
+            files,
+            true,
+            false,
+        )
+        .expect("spawn asker");
+    let budget = Quota {
+        memory: 48 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(asker, budget, 3), "a budget for children");
+    host.grant_kernel(asker, kernel::SPAWN)
+        .expect("kernel endpoint");
+    host.grant(
+        Actor::Host,
+        asker,
+        template,
+        rhizo_cap::Rights::CONTROL,
+        b"tpl",
+    )
+    .expect("a control handle on the template");
+    let kept = crate::cell::kept_images();
+    assert_eq!(kept.len(), 2, "hello, then the asker");
+    host.run(|h| {
+        h.output(asker)
+            .is_some_and(|o| o.split(|&b| b == b'\n').any(|l| l.starts_with(b"template")))
+            && h.tree().children(asker).next().is_none()
+    });
+    assert_eq!(crate::cell::kept_images(), kept, "the cache as it was");
+    let mut theirs: Vec<_> = host
+        .take_finished()
+        .into_iter()
+        .map(|f| alloc::string::String::from_utf8_lossy(&f.output).into_owned())
+        .collect();
+    theirs.sort();
+    assert_eq!(
+        theirs,
+        ["forked\n", "hello from a cell\n", "hello from a cell\n"]
+    );
+    assert!(host.kill(asker));
+    host.run(|_| false);
+    assert_eq!(
+        ended(&host, asker),
+        (
+            Ending::Killed,
+            "fork 0 2\nprogram 0 3\ntemplate 0 4\n".into()
+        )
+    );
     assert!(host.drop_template(template));
     assert!(host.tree().is_empty());
 }
