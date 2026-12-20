@@ -126,19 +126,19 @@ fn module_policy_subset_for_a_child() {
     for over in [
         Budget {
             children: 5,
-            ..parent.budget
+            ..parent.budget()
         },
         Budget {
             memory: 768 * MIB + 1,
-            ..parent.budget
+            ..parent.budget()
         },
         Budget {
             cpu_ns: 10_001,
-            ..parent.budget
+            ..parent.budget()
         },
         Budget {
             sockets: 17,
-            ..parent.budget
+            ..parent.budget()
         },
     ] {
         let p = Policy::new(over, Approver::Parent, &[]).unwrap();
@@ -153,7 +153,7 @@ fn module_policy_host_approver_sticks() {
     let parent = Policy::new(budget(4, 768 * MIB), Approver::Parent, agent().entries()).unwrap();
     assert!(!parent.within(&host));
     assert!(host.within(&parent));
-    assert_eq!(parent.intersect(&host).unwrap().approver, Approver::Host);
+    assert_eq!(parent.intersect(&host).unwrap().approver(), Approver::Host);
 }
 
 /// Design D3: a snapshot's policy met with what its new parent allows.
@@ -174,8 +174,8 @@ fn module_policy_intersection() {
     )
     .unwrap();
     let both = agent().intersect(&other).unwrap();
-    assert_eq!(both.budget, budget(4, 512 * MIB));
-    assert_eq!(both.approver, Approver::Parent);
+    assert_eq!(both.budget(), budget(4, 512 * MIB));
+    assert_eq!(both.approver(), Approver::Parent);
     let names: Vec<(&[u8], &[u8])> = both
         .entries()
         .iter()
@@ -275,8 +275,8 @@ fn covered(probe: (&[u8], &[u8], bool), e: &Entry, wide: &Policy) -> bool {
 /// entry or the budget, so that it is often within `p` and often not.
 fn tweaked(p: &Policy, tweaks: &[(u8, u8)]) -> Policy {
     let mut entries = p.entries().to_vec();
-    let mut b = p.budget;
-    let mut approver = p.approver;
+    let mut b = p.budget();
+    let mut approver = p.approver();
     for &(at, how) in tweaks {
         let Some(e) = entries.get_mut(at as usize % p.entries().len().max(1)) else {
             b.children += 1;
@@ -321,8 +321,8 @@ proptest! {
     ) {
         let a = if derived { tweaked(&b, &tweaks) } else { random };
         if a.within(&b) {
-            prop_assert!(a.budget.within(&b.budget));
-            prop_assert!(a.approver == Approver::Host || b.approver == Approver::Parent);
+            prop_assert!(a.budget().within(&b.budget()));
+            prop_assert!(a.approver() == Approver::Host || b.approver() == Approver::Parent);
             for (module, version, unsigned) in &probes {
                 let probe = (module.as_bytes(), version.as_bytes(), *unsigned);
                 for e in a.entries() {

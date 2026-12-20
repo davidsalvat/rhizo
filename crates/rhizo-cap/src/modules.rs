@@ -182,27 +182,23 @@ impl Entry {
 }
 
 /// A cell's module policy: shared and immutable like an egress policy, at
-/// most [`MODULE_ENTRIES_MAX`] entries.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Policy {
-    pub budget: Budget,
-    pub approver: Approver,
-    entries: Option<Arc<[Entry]>>,
-}
+/// most [`MODULE_ENTRIES_MAX`] entries. One word: the empty policy, which
+/// nearly every cell has, holds nothing, so cells without modules pay
+/// nothing for them (no allocation, no reference count, no comparison).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Policy(Option<Arc<Held>>);
 
-impl Default for Policy {
-    fn default() -> Self {
-        Self::EMPTY
-    }
+/// What a policy other than the empty one holds.
+#[derive(Debug, PartialEq, Eq)]
+struct Held {
+    budget: Budget,
+    approver: Approver,
+    entries: Vec<Entry>,
 }
 
 impl Policy {
     /// The empty policy: no entry, a zero budget, the host as approver.
-    pub const EMPTY: Self = Self {
-        budget: Budget::ZERO,
-        approver: Approver::Host,
-        entries: None,
-    };
+    pub const EMPTY: Self = Self(None);
 
     /// The policy of `entries`, or [`Error::Invalid`] past
     /// [`MODULE_ENTRIES_MAX`].
@@ -210,33 +206,48 @@ impl Policy {
         if entries.len() > MODULE_ENTRIES_MAX {
             return Err(Error::Invalid);
         }
-        let entries = if entries.is_empty() {
-            None
-        } else {
-            alloc_point()?;
-            Some(Arc::from(entries))
-        };
-        Ok(Self {
+        if budget == Budget::ZERO && approver == Approver::Host && entries.is_empty() {
+            return Ok(Self::EMPTY);
+        }
+        let mut list = Vec::new();
+        reserve(&mut list, entries.len())?;
+        list.extend_from_slice(entries);
+        alloc_point()?;
+        Ok(Self(Some(Arc::new(Held {
             budget,
             approver,
-            entries,
-        })
+            entries: list,
+        }))))
+    }
+
+    /// Whether this is the empty policy.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub fn budget(&self) -> Budget {
+        self.0.as_ref().map_or(Budget::ZERO, |h| h.budget)
+    }
+
+    pub fn approver(&self) -> Approver {
+        self.0.as_ref().map_or(Approver::Host, |h| h.approver)
     }
 
     pub fn entries(&self) -> &[Entry] {
-        self.entries.as_deref().unwrap_or_default()
+        self.0.as_ref().map_or(&[], |h| &h.entries)
     }
 
     /// Whether this policy allows nothing `other` does not: a budget no
     /// larger, the host as approver if `other` has it, and every entry
     /// within one of `other`'s.
     pub fn within(&self, other: &Policy) -> bool {
-        self.budget.within(&other.budget)
-            && (self.approver == Approver::Host || other.approver == Approver::Parent)
-            && self
-                .entries()
-                .iter()
-                .all(|e| other.entries().iter().any(|wide| e.within(wide)))
+        self.is_empty()
+            || self.budget().within(&other.budget())
+                && (self.approver() == Approver::Host || other.approver() == Approver::Parent)
+                && self
+                    .entries()
+                    .iter()
+                    .all(|e| other.entries().iter().any(|wide| e.within(wide)))
     }
 
     /// What both policies allow, as a policy within both. A pairwise meet
@@ -254,11 +265,12 @@ impl Policy {
                 }
             }
         }
-        let approver = if self.approver == Approver::Host || other.approver == Approver::Host {
+        let host = Approver::Host;
+        let approver = if self.approver() == host || other.approver() == host {
             Approver::Host
         } else {
             Approver::Parent
         };
-        Policy::new(self.budget.meet(&other.budget), approver, &out)
+        Policy::new(self.budget().meet(&other.budget()), approver, &out)
     }
 }

@@ -767,7 +767,7 @@ fn apply(t: &mut Tree, op: &Op, next: &mut u32) -> Result<(), Error> {
             // Among the cells with a module budget, if any.
             let with: Vec<u32> = t
                 .iter()
-                .filter(|n| n.modules().budget.children > 0)
+                .filter(|n| n.modules().budget().children > 0)
                 .map(|n| n.id())
                 .collect();
             let parent = with

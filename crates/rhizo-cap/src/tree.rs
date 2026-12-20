@@ -252,6 +252,9 @@ pub struct Node {
     /// Whether it is a module child: its limits are carved from its
     /// parent's module budget, not from the rest of its limits.
     module: bool,
+    /// Whether its module policy is not the empty one: what has no module
+    /// policy skips every module check, at no cost.
+    moduled: bool,
     limits: Limits,
     policy: Arc<Policy>,
 }
@@ -458,6 +461,7 @@ impl Tree {
             depth: GONE,
             on_parent_end: OnParentEnd::Cascade,
             module: false,
+            moduled: false,
             limits: Limits::ZERO,
             policy: self.default.clone(),
         };
@@ -597,11 +601,22 @@ impl Tree {
     /// What cell `id` reserved from its limits: its module budget whole,
     /// and the sum of its other children's charges.
     fn reserved_by(&self, id: u32) -> Limits {
-        let budget = self.node(id).modules().budget.as_limits();
-        self.children(id)
-            .map(|c| self.node(c))
-            .filter(|c| !c.module)
-            .fold(budget, |sum, c| sum.add(c.limits.charge()))
+        // One look for the cell and one for each child: the tree holds
+        // thousands of cells, and every move and quota sync sums this.
+        let n = self.node(id);
+        let mut sum = match n.moduled {
+            true => n.modules().budget().as_limits(),
+            false => Limits::ZERO,
+        };
+        let mut at = n.first_child;
+        while at != HOST {
+            let c = self.node(at);
+            if !c.module {
+                sum = sum.add(c.limits.charge());
+            }
+            at = c.next_sibling;
+        }
+        sum
     }
 
     /// What cell `id`'s module children took: the sum of their charges.
@@ -614,7 +629,7 @@ impl Tree {
 
     /// What is left of cell `id`'s module budget.
     fn modules_free(&self, id: u32) -> Limits {
-        let budget = self.node(id).modules().budget.as_limits();
+        let budget = self.node(id).modules().budget().as_limits();
         budget.left(self.modules_used(id))
     }
 
@@ -790,7 +805,7 @@ impl Tree {
         if !spec.egress.within(p.egress())
             || !ceiling.within(p.ceiling())
             || spec.cpu_max > p.cpu_max()
-            || !spec.modules.within(p.modules())
+            || (!spec.modules.is_empty() && !spec.modules.within(p.modules()))
             || (spec.on_parent_end == OnParentEnd::Promote && (module || self.in_module(parent)))
         {
             return Err(Error::Denied);
@@ -842,19 +857,20 @@ impl Tree {
     }
 
     /// A new node for `spec`, checked, not yet in the tree.
+    /// (Its caller's [`insert_at`](Self::insert_at) refuses an identifier
+    /// in the tree, before anything changes.)
     fn made(&self, id: u32, parent: u32, domain: u32, spec: Spec) -> Result<Node, Error> {
-        if self.get(id).is_some() {
-            return Err(Error::Exists);
-        }
         if !(WEIGHT_MIN..=WEIGHT_MAX).contains(&spec.weight) {
             return Err(Error::Invalid);
         }
-        let budget = spec.modules.budget;
-        if budget != modules::Budget::ZERO && !spec.limits.bounded() {
-            return Err(Error::Unlimited);
-        }
-        if !budget.as_limits().fits(spec.limits) {
-            return Err(Error::Budget);
+        if !spec.modules.is_empty() {
+            let budget = spec.modules.budget();
+            if budget != modules::Budget::ZERO && !spec.limits.bounded() {
+                return Err(Error::Unlimited);
+            }
+            if !budget.as_limits().fits(spec.limits) {
+                return Err(Error::Budget);
+            }
         }
         let ceiling = spec.ceiling.unwrap_or_else(|| spec.egress.clone());
         let policy = Policy {
@@ -882,6 +898,7 @@ impl Tree {
             depth,
             on_parent_end: spec.on_parent_end,
             module: false,
+            moduled: !policy.modules.is_empty(),
             limits: spec.limits,
             policy: self.shared(policy)?,
         })
@@ -1148,17 +1165,8 @@ impl Tree {
         }
         if to != HOST {
             let t = self.get(to).ok_or(Error::NotFound)?;
-            if !n.modules().within(t.modules()) {
+            if n.moduled && !n.modules().within(t.modules()) {
                 return Err(Error::Denied);
-            }
-            if self.in_module(to) {
-                let sub = self.subtree(id)?;
-                if sub
-                    .iter()
-                    .any(|&c| self.node(c).on_parent_end == OnParentEnd::Promote)
-                {
-                    return Err(Error::Denied);
-                }
             }
             if let Actor::Cell(a) = by
                 && a != to
@@ -1202,11 +1210,17 @@ impl Tree {
             }
             let top = p.policy.clone();
             reserve(&mut narrowed, sub.len())?;
+            let mut promote = false;
             for &c in &sub {
                 let c = self.node(c);
+                promote |= c.on_parent_end == OnParentEnd::Promote;
                 let egress = c.egress().intersect(&top.egress)?;
                 let ceiling = c.ceiling().intersect(&top.ceiling)?;
                 narrowed.push(self.narrowed(c, egress, ceiling, c.cpu_max().min(top.cpu_max))?);
+            }
+            // Below a module child, every cell cascades.
+            if promote && self.in_module(to) {
+                return Err(Error::Denied);
             }
         }
         let new_domain = if to == HOST {
@@ -1367,7 +1381,7 @@ impl Tree {
         if !self.reserved_by(id).add(usage(id)).fits(limits) {
             return Err(Error::Budget);
         }
-        if !n.modules().budget.as_limits().fits(limits) {
+        if n.moduled && !n.modules().budget().as_limits().fits(limits) {
             return Err(Error::Budget);
         }
         let parent = n.parent;
@@ -1476,20 +1490,22 @@ impl Tree {
         {
             return Err(Error::Denied);
         }
-        if policy.budget != modules::Budget::ZERO && !n.limits.bounded() {
+        if policy.budget() != modules::Budget::ZERO && !n.limits.bounded() {
             return Err(Error::Unlimited);
         }
-        let old = n.modules().budget.as_limits();
+        let old = n.modules().budget().as_limits();
         let free = self.free(id, usage(id)).add(old);
-        let budget = policy.budget.as_limits();
+        let budget = policy.budget().as_limits();
         if !budget.fits(free) || !self.modules_used(id).fits(budget) {
             return Err(Error::Budget);
         }
+        let moduled = !policy.is_empty();
         let policy = self.shared(Policy {
             modules: policy,
             ..Policy::clone(&n.policy)
         })?;
-        self.node_mut(id).policy = policy;
+        let n = self.node_mut(id);
+        (n.policy, n.moduled) = (policy, moduled);
         Ok(())
     }
 
@@ -1529,7 +1545,7 @@ impl Tree {
             if count != usize::from(n.children) || count > usize::from(CHILDREN_MAX) {
                 return Err("children miscounted");
             }
-            let budget = n.modules().budget.as_limits();
+            let budget = n.modules().budget().as_limits();
             let (mut sum, mut modules) = (budget, Limits::ZERO);
             for c in self.children(n.id) {
                 let c = self.get(c).ok_or("a child not in the tree")?;
@@ -1553,6 +1569,9 @@ impl Tree {
             }
             if n.module && n.is_root() {
                 return Err("a root module child");
+            }
+            if n.moduled == n.modules().is_empty() {
+                return Err("a module policy flagged wrongly");
             }
             if n.on_parent_end == OnParentEnd::Promote && self.in_module(n.id) {
                 return Err("a cell that may leave a module budget");
