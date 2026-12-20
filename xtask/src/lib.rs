@@ -42,12 +42,14 @@ const CELLS_PACKAGE: &str = "rhizo-cells";
 const DEFAULT_TEST_TIMEOUT_SECS: u64 = 30;
 /// Virtual CPUs of the `ktest-smp` step (spec `multi-core`).
 pub(crate) const SMP_CPUS: u32 = 4;
-/// Memory of the `ktest` and `ktest-smp` VMs, in MiB: the test kernel
-/// embeds CPython's files (about 50 MiB), and tests that reserve a 64 MiB
-/// domain on top of the kernel's 8 MiB reserve left about 1 MiB to spare
-/// in [`vmm::DEFAULT_MEMORY_MIB`], less than the kernel heap's pages vary
-/// between two runs of the same kernel.
-const KTEST_MEMORY_MIB: u32 = 160;
+/// Memory of the `ktest` and `ktest-smp` VMs, in MiB. CI's test kernel
+/// embeds CPython's, MicroPython's and Node.js's files (about 50 MiB), so
+/// 160 MiB left 73 usable on x86_64, and the tests that reserve a 64 MiB
+/// domain on top of the kernel's 8 MiB reserve had under 1 MiB to spare:
+/// less than the kernel heap's pages vary between two runs (about 800
+/// KiB), so they failed now and then (`fork_bomb_in_a_subtree`,
+/// `cell_handles`). 192 MiB leaves them about 31 MiB.
+const KTEST_MEMORY_MIB: u32 = 192;
 /// Timeout for the self-check that expects a hanging kernel.
 const HANG_CHECK_TIMEOUT_SECS: u64 = 5;
 
