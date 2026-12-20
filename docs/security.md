@@ -971,7 +971,10 @@ a domain keeps in the page cache, pipe buffers, and the room a channel
 reserves. A reserved cell's first write to a page it shares with its
 source can therefore still be refused when cells without a limit have
 exhausted that memory, and so can its writes into pipes: a fault or an
-`ENOBUFS` that depends on another domain. Open as O9.
+`ENOBUFS` that depends on another domain. Open as O9, in part closed
+since `meter-unmetered-memory`: pipes count against the cell's memory,
+and the page-cache pages a domain's cells map stay within its kept
+pages.
 
 ### Content sharing stays in its domain (D21)
 
@@ -1085,7 +1088,8 @@ receiver's output differed from its run alone. *Fix:* for a cell with a
 memory limit, what its meter counts is its own, set aside within its
 limit, and the kernel is asked only for cells without one
 (`Context::has_counted` in `rhizo-abi`). Pipe buffers, which no limit
-counts yet, still ask the kernel (O9).
+counted then, still asked the kernel; `meter-unmetered-memory` counts
+each pipe at its 64 KiB capacity (O9).
 
 Two more holes of the same kind showed once the test put a cell without a
 limit, holding every frame it could take, beside the probe (and on Cloud
@@ -1457,7 +1461,7 @@ These are not fixed by this change; each needs its own design.
 | O4 | — | **Closed by `add-crypto-random`** (see *Randomness*). What remains: a CPU without a hardware random source (an AArch64 host without FEAT_RNG under KVM) falls back to the cycle counter, and the boot says `getrandom is predictable`; there is no virtio-rng driver yet. |
 | O5 | Low | **SMEP, SMAP and PAN closed by `add-user-access-guards`.** Left: SMAP and PAN cannot see accesses through the direct map (software checks guard it); on x86_64, NMI and machine-check have no stack of their own (IST): one arriving in the two instructions of the `SYSCALL` entry before the stack switch would be pushed onto the cell's stack (the platform sends neither today). |
 | O6 | — | **Closed by `add-cell-hierarchy`** (phase 1, see [Colluding cells](#colluding-cells-add-cell-hierarchy-phase-1)). Identifiers are numbered from 1 within each domain, and a copy's differs from its source's: nothing another domain does shows in them (`identifiers_are_per_domain`, `differential_colluders`). |
-| O9 | Low | **Memory the kernel takes unmetered** (`add-cell-hierarchy` phase 1). Copy-on-write copies of shared frames, the pages a domain keeps in the page cache, pipe buffers and the room of a channel the host makes, or one that outlives the cell that made it, are charged to no limit and come from the memory no reservation holds, so a reserved cell's first write to a page shared with its source, or its write into a pipe, can be refused once other domains have exhausted that memory (cells without a limit, and the unmetered pages of a reserved domain): a fault or an `ENOBUFS` another domain causes. Metering them is left to a later task. The room of a channel a cell makes through a cell handle is metered since task 2.5: counted against the cell's memory before the channel is made (`ENOMEM` when its limit cannot hold it) and given back when the channel ends. |
+| O9 | Low | **Memory the kernel takes unmetered** (`add-cell-hierarchy` phase 1). Copy-on-write copies of shared frames, the pages a domain keeps in the page cache, pipe buffers and the room of a channel the host makes, or one that outlives the cell that made it, are charged to no limit and come from the memory no reservation holds, so a reserved cell's first write to a page shared with its source, or its write into a pipe, can be refused once other domains have exhausted that memory (cells without a limit, and the unmetered pages of a reserved domain): a fault or an `ENOBUFS` another domain causes. The room of a channel a cell makes through a cell handle is metered since task 2.5: counted against the cell's memory before the channel is made (`ENOMEM` when its limit cannot hold it) and given back when the channel ends. `meter-unmetered-memory` counts each pipe at its 64 KiB capacity from `pipe2` to its last close (`ENOMEM` past the limit), and keeps a page-cache page while a cell maps it, so the pages a domain's cells map from the cache never exceed its kept pages (hostile tests `pipes_count`, `kept_file_pages_count`). Still open: copy-on-write copies (charging them to the writer charged a forked parent twice; design D1 of that change), a domain's kept pages charged to no limit (at most 65,536 per domain), and the room of channels the host makes or that outlive their maker. |
 | O7 | Low | **Host paths may panic.** Forking one cell, or spawning one kept image, more than 65535 times while every copy lives panics (frame reference counts are 16 bits; a cell's own path, mapping file pages, gives copies instead since S14); a frame lost when loading an executable fails half way. Only the host can do either. |
 | O8 | — | **Closed by `authenticate-control-channel`** (finding S28, see [The control channel over vsock](#the-control-channel-over-vsock-b7-b8)). What remains: a local user can keep the host from connecting (claiming the guest's CID, or replacing its connection before the secret arrives), without access to any cell; a CPU without a hardware random source keeps the control channel on the serial line. |
 | — | Low | **Hosts on the VM's network segment** (B5, above) can evict the card's neighbour-cache entries, delaying a connection's frames by about a second, and a rogue DHCP server can change or take away the card's address. Both come with sharing a segment; give the VM a network of its own. |

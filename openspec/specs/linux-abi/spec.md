@@ -402,6 +402,10 @@ which counts at 1 GHz on KVM and QEMU.
 - **WHEN** a cell times, with `CLOCK_MONOTONIC`, a model that answers 65 s after its request
 - **THEN** it reads at least 65 s, not 0.3 to 1.5% less
 
+#### Scenario: On a busy host
+- **WHEN** the kernel runs on QEMU `q35` without KVM while the host's CPUs are all busy, so that QEMU's threads are descheduled during the calibration
+- **THEN** the TSC frequency it finds still agrees with the local APIC timer within 0.05%, and a 20 ms wait measures 20 ms
+
 ### Requirement: Writable and executable memory
 An anonymous private `mmap` with `PROT_WRITE|PROT_EXEC`, and `mprotect`
 with both over reserved addresses, SHALL succeed without backing the
