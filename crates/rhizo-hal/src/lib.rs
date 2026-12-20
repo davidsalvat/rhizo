@@ -294,6 +294,27 @@ pub mod testing {
             .fold(0, |h, c| mix(h, u64::from_le_bytes(c.try_into().unwrap())))
     }
 
+    impl FakeSession {
+        /// Appends the tokens of KV records that follow its context;
+        /// changes nothing if one is not this model's.
+        fn take(&mut self, kv: &[u8]) -> Result<(), FakeError> {
+            if !kv.len().is_multiple_of(FAKE_KV_BYTES) {
+                return Err(FakeError::Corrupt);
+            }
+            let (mut tokens, mut state) = (self.tokens.clone(), self.state);
+            for record in kv.chunks(FAKE_KV_BYTES) {
+                let token = u32::from_le_bytes(record[..4].try_into().unwrap());
+                if record != kv_record(&self.model, tokens.len(), token) {
+                    return Err(FakeError::Corrupt);
+                }
+                tokens.push(token);
+                state = mix(state, u64::from(token));
+            }
+            (self.tokens, self.state) = (tokens, state);
+            Ok(())
+        }
+    }
+
     fn kv_record(model: &[u8; 32], pos: usize, token: u32) -> [u8; FAKE_KV_BYTES] {
         let h = mix(mix(seed(model), pos as u64), u64::from(token));
         let mut out = [0; FAKE_KV_BYTES];
@@ -425,24 +446,25 @@ pub mod testing {
             if !self.models.contains(&model) {
                 return Err(FakeError::NoModel);
             }
-            if !kv.len().is_multiple_of(FAKE_KV_BYTES) {
-                return Err(FakeError::Corrupt);
-            }
             let mut session = FakeSession {
                 model,
                 tokens: Vec::new(),
                 state: seed(&model),
             };
-            for (pos, record) in kv.chunks(FAKE_KV_BYTES).enumerate() {
-                let token = u32::from_le_bytes(record[..4].try_into().unwrap());
-                if record != kv_record(&model, pos, token) {
-                    return Err(FakeError::Corrupt);
-                }
-                session.tokens.push(token);
-                session.state = mix(session.state, u64::from(token));
-            }
+            session.take(kv)?;
             self.fits(session.tokens.len())?;
             Ok(self.insert(session))
+        }
+
+        /// Appends KV records to the session's context without prefilling
+        /// them: records [`Self::kv`] gave for the positions that follow
+        /// its context, of a session on its model.
+        pub fn import(&mut self, id: u32, kv: &[u8]) -> Result<(), FakeError> {
+            let mut session = self.session(id)?.clone();
+            session.take(kv)?;
+            self.fits(kv.len() / FAKE_KV_BYTES)?;
+            self.sessions.insert(id, session);
+            Ok(())
         }
 
         /// Closes a session and frees its KV records.
@@ -786,6 +808,44 @@ mod tests {
         assert_eq!(acc.restore(MODEL, &kv), Err(FakeError::Corrupt));
         assert_eq!(acc.used(), before.used());
         assert_eq!(acc.open(MODEL).unwrap(), before.open(MODEL).unwrap());
+    }
+
+    #[test]
+    fn fake_accelerator_imports_kv_after_a_context_without_prefilling_it() {
+        let mut acc = fake();
+        let s = acc.open(MODEL).unwrap();
+        acc.append(s, &[10, 20, 30, 40]).unwrap();
+        let kv = acc.kv(s).unwrap();
+        let expected = acc.generate(s, 6).unwrap();
+        acc.restart();
+
+        // The first two records, then the last two after them.
+        let before = acc.prefilled();
+        let back = acc.open(MODEL).unwrap();
+        acc.import(back, &kv[..2 * FAKE_KV_BYTES]).unwrap();
+        let mut unchanged = acc.clone();
+        let mut bad = kv[2 * FAKE_KV_BYTES..].to_vec();
+        bad[5] ^= 1;
+        assert_eq!(acc.import(back, &bad), Err(FakeError::Corrupt));
+        assert_eq!(
+            acc.import(back, &kv[..2 * FAKE_KV_BYTES]),
+            Err(FakeError::Corrupt),
+            "records of other positions"
+        );
+        assert_eq!(acc.import(back, &kv[1..]), Err(FakeError::Corrupt));
+        assert_eq!(acc.kv(back), unchanged.kv(back), "nothing changed");
+        acc.import(back, &kv[2 * FAKE_KV_BYTES..]).unwrap();
+        assert_eq!(acc.prefilled(), before, "no re-prefill");
+        assert_eq!(acc.used(), 4 * FAKE_KV_BYTES as u64);
+        assert_eq!(acc.generate(back, 6).unwrap(), expected);
+
+        let other = acc.open(OTHER).unwrap();
+        assert_eq!(acc.import(other, &kv), Err(FakeError::Corrupt));
+        assert_eq!(acc.import(99, &kv), Err(FakeError::NoSession));
+        let mut small = FakeAccelerator::new(vec![MODEL], 3 * FAKE_KV_BYTES as u64);
+        let s = small.open(MODEL).unwrap();
+        assert_eq!(small.import(s, &kv), Err(FakeError::OutOfMemory));
+        assert_eq!(small.used(), 0);
     }
 
     #[test]

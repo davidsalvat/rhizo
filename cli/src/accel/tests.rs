@@ -346,6 +346,153 @@ fn accel_forks_keep_to_domains_rights_and_memory() {
     assert_eq!(broker.engines[0].0.prefilled(), 2);
 }
 
+/// A session's KV state, as the `Exported` blocks of one `Export`.
+fn export<E: Engine>(broker: &mut Broker<E>, domain: u32, session: u32) -> Vec<Vec<u8>> {
+    let replies = broker.handle(at(domain), Request::Export { session });
+    let last = replies.len().saturating_sub(1);
+    replies
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| match r {
+            Reply::Exported {
+                session: s,
+                done,
+                block,
+            } if s == session && done == (i == last) => block,
+            other => panic!("export: {other:?}"),
+        })
+        .collect()
+}
+
+fn import(session: u32, block: &[u8]) -> Request {
+    Request::Import {
+        session,
+        block: block.to_vec(),
+    }
+}
+
+/// Spec `accelerators`, "Saved and loaded across a restart", the broker's
+/// part (task 2.5): a session's KV state exported from one broker and
+/// imported into a session of the same model on another, as after `rhizo
+/// down` and `rhizo up`, continues with the same tokens and nothing
+/// prefilled again; a session longer than one frame holds leaves in
+/// several blocks.
+#[test]
+fn accel_sessions_move_between_brokers_without_prefill() {
+    let context: Vec<u32> = (0..60_000).map(|t| t * 7 % 32_000).collect();
+    let mut first = Broker::new(Fake::new(1 << 30));
+    let s = open(&mut first, 1, Rights::INFER, BIG);
+    first.handle(at(1), append(s, &context));
+    let blocks = export(&mut first, 1, s);
+    assert_eq!(blocks.len(), 2, "60,000 tokens take two frames");
+    for b in &blocks {
+        let mut frame = Vec::new();
+        Reply::Exported {
+            session: s,
+            done: false,
+            block: b.clone(),
+        }
+        .encode(at(1), &mut frame);
+        assert!(frame.len() <= frame::HEADER_LEN + frame::MAX_PAYLOAD);
+    }
+    let expected = tokens(&first.handle(at(1), generate(s, 8)));
+
+    let mut second = Broker::new(Fake::new(1 << 30));
+    let back = open(&mut second, 5, Rights::INFER, BIG);
+    for (i, b) in blocks.iter().enumerate() {
+        let kv = KvBlock::decode(b).unwrap();
+        let charged = (u64::from(kv.first) + kv.tokens.len() as u64) * FAKE_KV_BYTES as u64;
+        assert_eq!(
+            second.handle(at(5), import(back, b)),
+            vec![Reply::Charge {
+                session: back,
+                mem: charged,
+                time_us: 0
+            }],
+            "block {i}"
+        );
+    }
+    assert_eq!(second.engines[0].0.prefilled(), 0, "nothing prefilled");
+    assert_eq!(tokens(&second.handle(at(5), generate(back, 8))), expected);
+
+    // An empty session leaves as one empty block, which an empty session
+    // takes.
+    let empty = open(&mut first, 1, Rights::INFER, BIG);
+    let blocks = export(&mut first, 1, empty);
+    assert_eq!(blocks.len(), 1);
+    assert!(KvBlock::decode(&blocks[0]).unwrap().tokens.is_empty());
+    let other = open(&mut second, 5, Rights::INFER, BIG);
+    assert_eq!(second.handle(at(5), import(other, &blocks[0])).len(), 1);
+}
+
+/// An import is refused, changing nothing, for bytes that are no block,
+/// a block of another model or that does not follow the session's
+/// context, from another domain, without the infer right, past the
+/// session's memory budget or the device's memory; an export from
+/// another domain or without the right is refused too.
+#[test]
+fn accel_imports_keep_to_their_session() {
+    let mut first = Broker::new(Fake::new(1 << 30));
+    let s = open(&mut first, 1, Rights::INFER, BIG);
+    first.handle(at(1), append(s, &[1, 2, 3, 4]));
+    let block = KvBlock::decode(&export(&mut first, 1, s)[0]).unwrap();
+    let encoded = |b: &KvBlock| {
+        let mut out = Vec::new();
+        b.encode(&mut out);
+        out
+    };
+    let halves = block.split(2).unwrap();
+
+    let mut broker = Broker::new(Fake::new(3 * FAKE_KV_BYTES as u64));
+    let t = open(&mut broker, 1, Rights::INFER, BIG);
+    let refused = |b: &mut Broker<Fake>, domain, bytes: &[u8], f| {
+        assert_eq!(b.handle(at(domain), import(t, bytes)), failed(t, f));
+    };
+    refused(&mut broker, 1, b"not a block", Failure::Refused);
+    let mut other = block.clone();
+    other.model[0] ^= 1;
+    refused(&mut broker, 1, &encoded(&other), Failure::Refused);
+    refused(&mut broker, 1, &encoded(&halves[1]), Failure::Refused);
+    let mut damaged = halves[0].clone();
+    damaged.data[3] ^= 1;
+    refused(&mut broker, 1, &encoded(&damaged), Failure::Refused);
+    refused(&mut broker, 2, &encoded(&halves[0]), Failure::NoSession);
+    refused(&mut broker, 1, &encoded(&block), Failure::OutOfMemory);
+    assert_eq!(
+        broker.handle(at(1), import(t, &encoded(&halves[0]))).len(),
+        1
+    );
+    refused(&mut broker, 1, &encoded(&halves[0]), Failure::Refused);
+    let tight = Budget {
+        mem: 3 * FAKE_KV_BYTES as u64,
+        ..BIG
+    };
+    let u = open(&mut broker, 1, Rights::INFER, tight);
+    assert_eq!(
+        broker.handle(at(1), import(u, &encoded(&block))),
+        failed(u, Failure::OverBudget)
+    );
+    let stats = open(&mut broker, 1, Rights::STATS, BIG);
+    assert_eq!(
+        broker.handle(at(1), import(stats, &encoded(&halves[0]))),
+        failed(stats, Failure::Refused)
+    );
+    assert_eq!(
+        broker.handle(at(1), Request::Export { session: stats }),
+        failed(stats, Failure::Refused)
+    );
+    assert_eq!(
+        broker.handle(at(2), Request::Export { session: t }),
+        failed(t, Failure::NoSession)
+    );
+    assert_eq!(broker.engines[0].0.prefilled(), 0);
+    // The session holds the first half alone, and goes on from it.
+    assert_eq!(
+        KvBlock::decode(&export(&mut broker, 1, t)[0]).unwrap(),
+        halves[0]
+    );
+}
+
 /// Against the pinned `llama-server` and tiny model, with `RHIZO_LLAMA`
 /// set (CI sets it on its x86_64 job): it downloads both (design D4).
 #[test]

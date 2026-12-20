@@ -43,6 +43,9 @@ fn request() -> impl Strategy<Value = Request> {
         ),
         any::<u32>().prop_map(|session| Request::Close { session }),
         any::<u32>().prop_map(|session| Request::Fork { session }),
+        any::<u32>().prop_map(|session| Request::Export { session }),
+        (any::<u32>(), proptest::collection::vec(any::<u8>(), 0..80))
+            .prop_map(|(session, block)| Request::Import { session, block }),
     ]
 }
 
@@ -81,6 +84,16 @@ fn reply() -> impl Strategy<Value = Reply> {
         (any::<u32>(), any::<u64>())
             .prop_map(|(session, prefilled)| Reply::Forked { session, prefilled }),
         (any::<u32>(), failure()).prop_map(|(session, failure)| Reply::Failed { session, failure }),
+        (
+            any::<u32>(),
+            any::<bool>(),
+            proptest::collection::vec(any::<u8>(), 0..80)
+        )
+            .prop_map(|(session, done, block)| Reply::Exported {
+                session,
+                done,
+                block
+            }),
     ]
 }
 
@@ -157,8 +170,9 @@ fn frames_follow_one_another_on_a_stream() {
     assert!(matches!(second, Reply::Tokens { done: true, .. }));
 }
 
-/// Version 2's fork and its reply, byte for byte; a fork in a version 1
-/// frame is another protocol's.
+/// The fork of version 2 and its reply, byte for byte, in a frame of
+/// version 3 (which adds export and import, task 2.5); a fork in a version
+/// 1 or 2 frame is another protocol's.
 #[test]
 fn a_fork_and_its_reply_are_fixed() {
     let h = Header { id: 7, domain: 3 };
@@ -168,7 +182,7 @@ fn a_fork_and_its_reply_are_fixed() {
         fork,
         [
             b"RA".as_slice(),
-            &[2, 5, 7, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 9, 0, 0, 0]
+            &[3, 5, 7, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 9, 0, 0, 0]
         ]
         .concat()
     );
@@ -183,8 +197,10 @@ fn a_fork_and_its_reply_are_fixed() {
         &forked[frame::HEADER_LEN..],
         &[10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     );
-    fork[2] = 1;
-    assert_eq!(Request::decode(&fork), Err(frame::Error::Foreign));
+    for older in [1, 2] {
+        fork[2] = older;
+        assert_eq!(Request::decode(&fork), Err(frame::Error::Foreign));
+    }
     // A fork's payload is its session alone.
     let mut short = Vec::new();
     Request::Close { session: 9 }.encode(h, &mut short);
@@ -192,6 +208,102 @@ fn a_fork_and_its_reply_are_fixed() {
     short[12..16].copy_from_slice(&3u32.to_le_bytes());
     short.pop();
     assert_eq!(Request::decode(&short), Err(frame::Error::Malformed));
+}
+
+proptest! {
+    /// The most tokens [`frame::block_tokens`] gives make a frame that
+    /// fits, and one more would not, unless a block holds no more.
+    #[test]
+    fn block_frames_fit(
+        layers in 1u16..128,
+        kv_heads in 1u16..64,
+        head_dim in 1u16..512,
+        dtype in prop_oneof![
+            Just(Dtype::F32), Just(Dtype::F16), Just(Dtype::Bf16), Just(Dtype::Q8_0)
+        ],
+    ) {
+        let layout = Layout { layers, kv_heads, head_dim, dtype, rope_theta: 0 };
+        let size = |n: usize| {
+            9 + crate::kv::HEADER_LEN + n * (4 + crate::kv::data_bytes(&layout, 1).unwrap())
+        };
+        match frame::block_tokens(&layout) {
+            Some(n) => {
+                prop_assert!(size(n) <= frame::MAX_PAYLOAD);
+                prop_assert!(n == crate::kv::MAX_TOKENS || size(n + 1) > frame::MAX_PAYLOAD);
+            }
+            None => prop_assert!(
+                crate::kv::row_bytes(&layout).is_none() || size(1) > frame::MAX_PAYLOAD
+            ),
+        }
+    }
+}
+
+/// A session's KV state too large for one frame leaves in blocks that
+/// each fit one, follow one another and join back into it; one token's
+/// state too large for a frame cannot leave (its session re-prefills).
+#[test]
+fn exported_blocks_fit_their_frames() {
+    // 320 KiB per token: three tokens to a frame.
+    let layout = Layout {
+        layers: 80,
+        kv_heads: 8,
+        head_dim: 128,
+        dtype: Dtype::F16,
+        rope_theta: 0,
+    };
+    assert_eq!(frame::block_tokens(&layout), Some(3));
+    let tokens: Vec<u32> = (0..7).collect();
+    let len = crate::kv::data_bytes(&layout, tokens.len()).unwrap();
+    let session = crate::kv::KvBlock {
+        model: [9; 32],
+        layout,
+        first: 0,
+        data: (0..len).map(|i| i as u8).collect(),
+        tokens,
+    };
+    let blocks = frame::export_blocks(&session).unwrap();
+    assert_eq!(
+        blocks.iter().map(|b| b.tokens.len()).collect::<Vec<_>>(),
+        [3, 3, 1]
+    );
+    for b in &blocks {
+        let mut bytes = Vec::new();
+        b.encode(&mut bytes);
+        let mut out = Vec::new();
+        Reply::Exported {
+            session: 1,
+            done: false,
+            block: bytes.clone(),
+        }
+        .encode(H, &mut out);
+        assert!(out.len() <= frame::HEADER_LEN + frame::MAX_PAYLOAD);
+        let mut out = Vec::new();
+        Request::Import {
+            session: 1,
+            block: bytes,
+        }
+        .encode(H, &mut out);
+        assert!(out.len() <= frame::HEADER_LEN + frame::MAX_PAYLOAD);
+    }
+    assert_eq!(crate::kv::KvBlock::join(&blocks).unwrap(), session);
+    let empty = crate::kv::KvBlock {
+        tokens: Vec::new(),
+        data: Vec::new(),
+        ..session
+    };
+    assert_eq!(frame::export_blocks(&empty), Some(vec![empty]));
+    let huge = Layout {
+        layers: 400,
+        ..layout
+    };
+    assert_eq!(frame::block_tokens(&huge), None);
+    let one = crate::kv::KvBlock {
+        layout: huge,
+        tokens: vec![1],
+        data: vec![0; crate::kv::data_bytes(&huge, 1).unwrap()],
+        ..session
+    };
+    assert_eq!(frame::export_blocks(&one), None);
 }
 
 #[test]

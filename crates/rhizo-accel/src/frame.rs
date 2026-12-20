@@ -10,20 +10,48 @@
 //! identities a cell chose. Everything read is checked: decoding never
 //! panics and never allocates more than the bytes it was given, since a
 //! broker is outside the VM (spec `accelerators`, "A broker sends
-//! garbage"). Version 2 adds `Fork` and its `Forked` (design D6); export
-//! of KV state comes in a later version.
+//! garbage"). Version 2 adds `Fork` and its `Forked` (design D6); version
+//! 3 adds `Export`, its `Exported` and `Import`, which move a session's KV
+//! state out of the broker and back as engine-neutral blocks (design D7,
+//! task 2.5): a saved cell resumes its sessions on another broker of the
+//! same model without prefilling them again.
 
-use crate::{Budget, Fingerprint, Rights};
+use crate::kv::{self, KvBlock};
+use crate::{Budget, Fingerprint, Layout, Rights};
 use alloc::vec::Vec;
 
 /// The protocol's version, in every frame.
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = *b"RA";
 /// Bytes of a frame before its payload.
 pub const HEADER_LEN: usize = 16;
 /// Largest payload a frame may carry.
 pub const MAX_PAYLOAD: usize = 1 << 20;
+/// Bytes of an `Exported` payload besides its block (an `Import`'s take
+/// one fewer).
+const BLOCK_FRAME_LEN: usize = 9;
+
+/// Most tokens of a block in `layout` whose `Exported` or `Import` frame
+/// fits [`MAX_PAYLOAD`] (at least 1, at most [`kv::MAX_TOKENS`]); `None`
+/// if not even one token's fits, or the layout has no whole rows.
+pub fn block_tokens(layout: &Layout) -> Option<usize> {
+    let token = kv::data_bytes(layout, 1)?.checked_add(4)?;
+    let room = MAX_PAYLOAD - BLOCK_FRAME_LEN - kv::HEADER_LEN;
+    Some((room / token).min(kv::MAX_TOKENS)).filter(|&n| n > 0)
+}
+
+/// `block` cut into blocks whose frames fit [`MAX_PAYLOAD`], in order: the
+/// `Exported` replies of a session's KV state (one block, empty if the
+/// session holds no token). `None` if the block is not whole or a single
+/// token's frame would not fit.
+pub fn export_blocks(block: &KvBlock) -> Option<Vec<KvBlock>> {
+    let mut blocks = block.split(block_tokens(&block.layout)?)?;
+    if blocks.is_empty() {
+        blocks.push(block.clone());
+    }
+    Some(blocks)
+}
 
 /// Why a frame could not be decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +106,14 @@ pub enum Request {
     /// its rights and budget, that continues from the same tokens and
     /// shares or copies the KV already computed.
     Fork { session: u32 },
+    /// Asks for a session's KV state (design D7): the broker answers with
+    /// `Exported` replies, one KV block each, in order, the last `done`.
+    Export { session: u32 },
+    /// Appends a KV block (the bytes of a [`KvBlock`], as `Exported` gave
+    /// them, of the session's model and starting where its context ends)
+    /// to a session's context without prefilling it; answered with a
+    /// `Charge`, as an `Append` is.
+    Import { session: u32, block: Vec<u8> },
 }
 
 /// Why the broker refused or ended a session.
@@ -121,6 +157,13 @@ pub enum Reply {
     /// A `Fork` made `session`; `prefilled` tokens were computed again to
     /// make it (0 when the KV was shared, copied or imported).
     Forked { session: u32, prefilled: u64 },
+    /// One block of a session's KV state, the bytes of a [`KvBlock`];
+    /// `done` with the last block an `Export` gets.
+    Exported {
+        session: u32,
+        done: bool,
+        block: Vec<u8>,
+    },
     /// A request failed, or a session ended.
     Failed { session: u32, failure: Failure },
 }
@@ -131,12 +174,15 @@ mod kind {
     pub const GENERATE: u8 = 0x03;
     pub const CLOSE: u8 = 0x04;
     pub const FORK: u8 = 0x05;
+    pub const EXPORT: u8 = 0x06;
+    pub const IMPORT: u8 = 0x07;
     pub const OPENED: u8 = 0x81;
     pub const TOKENS: u8 = 0x82;
     pub const CHARGE: u8 = 0x83;
     pub const CLOSED: u8 = 0x84;
     pub const FAILED: u8 = 0x85;
     pub const FORKED: u8 = 0x86;
+    pub const EXPORTED: u8 = 0x87;
 }
 
 impl Request {
@@ -171,6 +217,14 @@ impl Request {
                 p.u32(*session);
                 kind::FORK
             }
+            Request::Export { session } => {
+                p.u32(*session);
+                kind::EXPORT
+            }
+            Request::Import { session, block } => {
+                p.u32(*session).blob(block);
+                kind::IMPORT
+            }
         };
         frame(kind, header, &p.0, out);
     }
@@ -200,6 +254,11 @@ impl Request {
             },
             kind::CLOSE => Request::Close { session: r.u32()? },
             kind::FORK => Request::Fork { session: r.u32()? },
+            kind::EXPORT => Request::Export { session: r.u32()? },
+            kind::IMPORT => Request::Import {
+                session: r.u32()?,
+                block: r.blob()?,
+            },
             _ => return Err(Error::Malformed),
         };
         r.end()?;
@@ -244,6 +303,14 @@ impl Reply {
                 p.u32(*session).u64(*prefilled);
                 kind::FORKED
             }
+            Reply::Exported {
+                session,
+                done,
+                block,
+            } => {
+                p.u32(*session).u8(u8::from(*done)).blob(block);
+                kind::EXPORTED
+            }
         };
         frame(kind, header, &p.0, out);
     }
@@ -257,11 +324,7 @@ impl Reply {
             kind::OPENED => Reply::Opened { session: r.u32()? },
             kind::TOKENS => Reply::Tokens {
                 session: r.u32()?,
-                done: match r.u8()? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(Error::Malformed),
-                },
+                done: r.flag()?,
                 tokens: r.tokens()?,
             },
             kind::CHARGE => Reply::Charge {
@@ -273,6 +336,11 @@ impl Reply {
             kind::FORKED => Reply::Forked {
                 session: r.u32()?,
                 prefilled: r.u64()?,
+            },
+            kind::EXPORTED => Reply::Exported {
+                session: r.u32()?,
+                done: r.flag()?,
+                block: r.blob()?,
             },
             kind::FAILED => Reply::Failed {
                 session: r.u32()?,
@@ -350,6 +418,9 @@ impl Writer {
     fn budget(&mut self, b: &Budget) -> &mut Self {
         self.u64(b.mem).u64(b.kv_host).u32(b.time).u32(b.sessions)
     }
+    fn blob(&mut self, b: &[u8]) -> &mut Self {
+        self.u32(b.len() as u32).bytes(b)
+    }
     fn tokens(&mut self, t: &[u32]) -> &mut Self {
         self.u32(t.len() as u32);
         for &x in t {
@@ -394,6 +465,18 @@ impl<'a> Reader<'a> {
             time: self.u32()?,
             sessions: self.u32()?,
         })
+    }
+    fn flag(&mut self) -> Result<bool, Error> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::Malformed),
+        }
+    }
+    /// A length, then that many bytes, checked against the bytes left.
+    fn blob(&mut self) -> Result<Vec<u8>, Error> {
+        let n = self.u32()? as usize;
+        Ok(self.take(n)?.to_vec())
     }
     /// A count, then that many tokens: the count is checked against the
     /// bytes left before anything is allocated.

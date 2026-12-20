@@ -425,6 +425,15 @@ mod tests {
                 failure: Failure::Refused
             }]
         );
+        // A hosted model's KV state stays with its provider: its session
+        // resumes from its tokens alone (design D7).
+        assert_eq!(
+            broker.handle(at(1), Request::Export { session: s }),
+            vec![Reply::Failed {
+                session: s,
+                failure: Failure::Refused
+            }]
+        );
         let t = open(&mut broker, 1);
         let short = broker.handle(
             at(1),
