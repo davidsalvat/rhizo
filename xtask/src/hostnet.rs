@@ -3,7 +3,9 @@
 //! reach, QEMU's user network, and a tap device each for Firecracker and
 //! Cloud Hypervisor when `sudo` allows it; and a fake model server, an
 //! HTTP chat API (design D1 of `add-reference-workloads` and of
-//! `add-agent-workload`).
+//! `add-agent-workload`); and `rhizo accel serve` with its fake engine, the
+//! accelerator broker the kernel reaches with `accel=` (task 1.4 of
+//! `add-accelerators`).
 
 use crate::vmm::Vmm;
 use std::collections::BTreeMap;
@@ -42,7 +44,10 @@ pub fn for_vmm(vmm: Vmm) -> Network {
         Vmm::QemuMicrovm | Vmm::QemuVirt | Vmm::QemuQ35 => {
             match echo_server("127.0.0.1").and_then(|e| Ok((e, llm_server("127.0.0.1", 0)?))) {
                 Ok((echo, llm)) => Network::Qemu {
-                    cmdline: format!(" ip=dhcp echo={SLIRP_HOST}:{echo} llm={SLIRP_HOST}:{llm}"),
+                    cmdline: format!(
+                        " ip=dhcp echo={SLIRP_HOST}:{echo} llm={SLIRP_HOST}:{llm}{}",
+                        accel_option("127.0.0.1", SLIRP_HOST)
+                    ),
                 },
                 Err(e) => Network::None(e),
             }
@@ -59,7 +64,10 @@ fn tap_network(tap: &'static str, host: &str, guest: &str) -> Network {
     match tap_device(tap, host).and_then(|()| servers()) {
         Ok((echo, llm)) => Network::Tap {
             tap,
-            cmdline: format!(" ip={guest}/24,{host} echo={host}:{echo} llm={host}:{llm}"),
+            cmdline: format!(
+                " ip={guest}/24,{host} echo={host}:{echo} llm={host}:{llm}{}",
+                accel_option(host, host)
+            ),
         },
         Err(e) => Network::None(e),
     }
@@ -97,6 +105,72 @@ pub fn guest_address(vmm: Vmm) -> &'static str {
         Vmm::Firecracker => TAP_GUEST,
         Vmm::CloudHypervisor => CH_TAP_GUEST,
     }
+}
+
+/// ` accel=SEEN_AS:PORT`, a fake broker listening on `bind`; empty, with a
+/// warning, when it cannot start (the kernel's accelerator tests then say
+/// they did not run).
+fn accel_option(bind: &str, seen_as: &str) -> String {
+    match accel_broker(bind) {
+        Ok(port) => format!(" accel={seen_as}:{port}"),
+        Err(e) => {
+            eprintln!("warning: no accelerator broker: {e}");
+            String::new()
+        }
+    }
+}
+
+/// The port of `rhizo accel serve --engine fake` listening on `addr`
+/// (started once, and ended with this process).
+fn accel_broker(addr: &str) -> Result<u16, String> {
+    static BROKERS: OnceLock<Mutex<BTreeMap<String, Result<u16, String>>>> = OnceLock::new();
+    let brokers = BROKERS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut brokers = brokers.lock().map_err(|e| e.to_string())?;
+    brokers
+        .entry(addr.to_string())
+        .or_insert_with(|| {
+            let rhizo = crate::control::build_rhizo()?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let listen = format!("{addr}:0");
+            // The thread that starts the broker waits for it for as long as
+            // this process lives: the broker gets SIGTERM when it ends.
+            thread::spawn(move || {
+                let mut cmd = Command::new(rhizo);
+                cmd.args(["accel", "serve", "--engine", "fake", "--listen", &listen])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped());
+                // SAFETY: `prctl` is async-signal-safe and touches no memory
+                // of the parent.
+                unsafe {
+                    std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                        Ok(())
+                    });
+                }
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return tx
+                            .send(Err(format!("cannot start rhizo: {e}")))
+                            .unwrap_or(());
+                    }
+                };
+                let mut line = String::new();
+                let out = child.stdout.take().expect("piped");
+                let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut line);
+                // `broker: model HEX on ADDR:PORT`
+                let port = line
+                    .trim_end()
+                    .rsplit(':')
+                    .next()
+                    .and_then(|p| p.parse().ok())
+                    .ok_or_else(|| format!("the broker said {line:?}"));
+                let _ = tx.send(port);
+                let _ = child.wait();
+            });
+            rx.recv().map_err(|e| e.to_string())?
+        })
+        .clone()
 }
 
 /// The port of a TCP echo server listening on `addr` (started once).

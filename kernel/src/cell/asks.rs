@@ -141,6 +141,7 @@ pub(super) fn path(place: Place<'_>) -> Vec<u8> {
     let (dir, name): (&[u8], &[u8]) = match place {
         Place::Chan(l) => (b"/run/rhizo/chan/", l),
         Place::Cell(l) => (b"/run/rhizo/cell/", l),
+        Place::Accel(l) => (b"/run/rhizo/accel/", l),
         Place::Inbox => (b"/run/rhizo/", b"inbox"),
         Place::Kernel => (b"/run/rhizo/", b"kernel"),
         Place::Approvals => (b"/run/rhizo/", b"approvals"),
@@ -225,7 +226,15 @@ impl Host {
     #[inline(never)]
     pub(super) fn serve_requests(&mut self) {
         ASKED.store(false, Ordering::Release);
-        while let Some(asked) = self.with_handles(|net, _, _| net.take_request()) {
+        // Whether turns wait on accelerator sessions, learned with the last
+        // request taken: no more locking for them when none do.
+        let mut turns = false;
+        let mut take = |net: &mut Net| {
+            let asked = net.take_request();
+            turns = net.has_turns();
+            asked
+        };
+        while let Some(asked) = self.with_handles(|net, _, _| take(net)) {
             let (id, reply, give) = match CellRequest::decode(&asked.bytes) {
                 Err((id, rhizo_control::Error::UnknownKind)) => (id, Err(EOPNOTSUPP), Vec::new()),
                 Err((id, _)) => (id, Err(EBADMSG), Vec::new()),
@@ -250,6 +259,9 @@ impl Host {
                 // A cell that reads no answers loses those past its queue.
                 let _ = net.answer(asked.cell, &frame, &give);
             });
+        }
+        if turns {
+            self.serve_turns();
         }
     }
 

@@ -62,6 +62,7 @@ rhizo-virtio = { path = "../crates/rhizo-virtio" }
 rhizo-control = { path = "../crates/rhizo-control" }
 rhizo-prof = { path = "../crates/rhizo-prof" }
 rhizo-cap = { path = "../crates/rhizo-cap" }
+rhizo-accel = { path = "../crates/rhizo-accel" }
 
 [lints]
 workspace = true

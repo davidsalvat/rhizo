@@ -11,7 +11,7 @@ an error, never the kernel.
 
 #### Scenario: A broker sends garbage
 - **WHEN** the broker answers a request with a truncated or unknown frame
-- **THEN** the cell's session read fails with `EIO`, other cells keep running, and the kernel does not panic
+- **THEN** the cell's session answers its turn with `EIO`, other cells keep running, and the kernel does not panic
 
 ### Requirement: No accelerator without a grant
 A cell SHALL reach an accelerator only through a handle with the right
@@ -108,4 +108,4 @@ counted, and device loss and exhaustion SHALL be injectable.
 
 #### Scenario: Device lost mid-session
 - **WHEN** the fake broker reports its device lost while a cell generates
-- **THEN** the cell's read fails with `EIO`, its session can be reopened and re-prefilled from its token ids, and other domains are unaffected
+- **THEN** the cell's session answers its turn with `EIO`, its session can be reopened and re-prefilled from its token ids, and other domains are unaffected

@@ -321,3 +321,13 @@ fn accel_llama_server_reuses_its_prompt_cache() {
         failed(s, Failure::DeviceLost)
     );
 }
+
+/// The kernel's accelerator tests register the fake engine's model by its
+/// fingerprint (`kernel/src/tests/accel.rs`, `FAKE_MODEL`): it stays this.
+#[test]
+fn the_fake_model_keeps_its_fingerprint() {
+    assert_eq!(
+        hex(&fake_model()),
+        "04a2e1c511cabe5d5cf5cb91725388ff3293c368894369fcf0d969b5256508c3"
+    );
+}

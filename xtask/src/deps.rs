@@ -63,6 +63,7 @@ pub const ALLOWED: &[(&str, &[&str])] = &[
             "rhizo-prof",
             "rhizo-control",
             "rhizo-cap",
+            "rhizo-accel",
         ],
     ),
     ("rhizo-cells", &[]),

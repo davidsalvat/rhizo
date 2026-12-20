@@ -426,12 +426,14 @@ fn rhizo_clear_takes_every_handle() {
     let mut fs = granted();
     fs.rhizo_put(Place::Chan(b"more"), Kept::Socket(8)).unwrap();
     fs.rhizo_put(Place::Kernel, Kept::Socket(11)).unwrap();
+    fs.rhizo_put(Place::Accel(b"chat"), Kept::Grant(6)).unwrap();
     let mut held = fs.rhizo_clear();
     held.sort_by_key(|k| format!("{k:?}"));
     assert_eq!(
         held,
         [
             Kept::Grant(3),
+            Kept::Grant(6),
             Kept::Socket(11),
             Kept::Socket(7),
             Kept::Socket(8)
@@ -448,5 +450,36 @@ fn rhizo_clear_takes_every_handle() {
     assert_eq!(
         fs.rhizo_entry(None, b"/run/rhizo/cell/peer"),
         Ok(Kept::Grant(4))
+    );
+}
+
+/// Change `add-accelerators` (design D4): an accelerator handle is an
+/// entry of `accel/`, listed by its label, opened like any entry, and
+/// handed back when unlinked; the directory goes with its last entry.
+#[test]
+fn accel_entries_are_accelerator_handles() {
+    let mut fs = granted();
+    fs.rhizo_put(Place::Accel(b"chat"), Kept::Grant(6)).unwrap();
+    assert_eq!(
+        fs.rhizo_put(Place::Accel(b"chat"), Kept::Grant(7)),
+        Err(Error::Exists)
+    );
+    assert_eq!(
+        names(&mut fs, b"/run/rhizo/accel"),
+        list(&[b".", b"..", b"chat"])
+    );
+    assert_eq!(
+        fs.rhizo_entry(None, b"/run/rhizo/accel/chat"),
+        Ok(Kept::Grant(6))
+    );
+    assert_eq!(
+        fs.stat(None, b"/run/rhizo/accel/chat").unwrap().kind,
+        Kind::Socket
+    );
+    fs.unlink(None, b"/run/rhizo/accel/chat", false).unwrap();
+    assert_eq!(fs.take_dropped(), [(6, b"chat".to_vec())]);
+    assert_eq!(
+        names(&mut fs, b"/run/rhizo"),
+        list(&[b".", b"..", b"cell", b"chan", b"generation", b"inbox"])
     );
 }

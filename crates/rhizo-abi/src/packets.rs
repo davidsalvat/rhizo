@@ -41,6 +41,7 @@ const EMSGSIZE: i64 = 90;
 const ETOOMANYREFS: i64 = 109;
 const EISCONN: i64 = 106;
 const ECONNREFUSED: i64 = 111;
+const EDQUOT: i64 = 122;
 
 /// Whether `h` is a sequenced-packet socket: an endpoint, one that reads
 /// as closed, or one not connected yet.
@@ -209,7 +210,8 @@ enum Sent {
 /// endpoint or a kernel endpoint, which never moves (design D9 of
 /// `add-cell-hierarchy`: it acts for the cell that holds it).
 fn movable(net: &rhizo_net::Net, s: Handle) -> Option<(u32, u32, Rights)> {
-    net.endpoint_of(s).filter(|&(e, _, _)| !net.serves(e ^ 1))
+    net.endpoint_of(s)
+        .filter(|&(e, _, _)| !net.serves(e ^ 1) && net.session(e ^ 1).is_none())
 }
 
 /// `sendmsg` with handles (`fds`, from [`read_rights`]) of the cell `cell`
@@ -511,7 +513,12 @@ pub(crate) fn connect<F, M, T, A: Frames, S: Services>(
         Ok(Kept::Socket(e)) if is_packet(net, e) => e,
         Ok(Kept::Grant(g)) => {
             let label = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
-            return match connect_handle(cx, cell, g, label) {
+            let opened = if is_accel(cx, g) {
+                open_session(cx, cell, g, label)
+            } else {
+                connect_handle(cx, cell, g, label)
+            };
+            return match opened {
                 Ok(e) => give(cx, fd, e),
                 Err(x) => x,
             };
@@ -701,12 +708,95 @@ fn open_handle<F, M, T, A: Frames, S: Services>(
     made
 }
 
+/// Whether grant `g` is an accelerator handle (an entry of `accel/`).
+fn is_accel<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, g: u32) -> bool {
+    cx.net
+        .handles()
+        .and_then(|hs| hs.grants.get(g))
+        .is_some_and(|x| matches!(x.object(), Object::Accel(_)))
+}
+
+/// Opening a session on the accelerator of cell `cell`'s handle `g` (its
+/// entry `accel/<label>`), which needs the infer right (change
+/// `add-accelerators`, design D4 and D5): a channel `cell` makes, its room
+/// counted against `cell`'s memory until it ends, whose other endpoint the
+/// kernel holds as the session, taking the cell's turns to the broker.
+/// `EDQUOT` once the handle's sessions (`accel.sessions`) are all open.
+/// Returns the socket of `cell`'s endpoint, with one reference.
+fn open_session<F, M, T, A: Frames, S: Services>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    cell: u32,
+    g: u32,
+    label: &[u8],
+) -> Result<Handle, i64> {
+    if !cx.store(rhizo_cap::ROOM) {
+        return Err(-ENOMEM);
+    }
+    let mut created = false;
+    let made = (|| {
+        let hs = cx.net.handles().ok_or(-EACCES)?;
+        let x = hs.grants.get(g).ok_or(-EACCES)?;
+        if x.holder() != cell
+            || x.label().as_bytes() != label
+            || !x.rights().contains(Rights::INFER)
+        {
+            return Err(-EACCES);
+        }
+        let open = hs.net.sessions_of(g).count() as u64;
+        if open >= u64::from(x.accel().budget.sessions) {
+            return Err(-EDQUOT);
+        }
+        let ch = hs
+            .net
+            .channels_mut()
+            .create(hs.tree, Actor::Cell(cell), &|_| rhizo_cap::Limits::ZERO)
+            .map_err(channel_err)?;
+        // From here the channel's end gives its room back.
+        created = true;
+        let [e0, e1] = rhizo_cap::Channels::endpoints(ch);
+        let rights = Rights::SEND | Rights::RECEIVE;
+        let ask = Ask {
+            rights,
+            holder: cell,
+            ..Ask::default()
+        };
+        let object = Object::Endpoint(e0);
+        let mine = match hs
+            .grants
+            .grant(hs.tree, hs.net.channels(), Actor::Cell(cell), object, ask)
+        {
+            Ok(x) => x,
+            Err(e) => {
+                hs.net.drop_channel(ch);
+                return Err(grant_err(e));
+            }
+        };
+        let s = hs.net.endpoint(e0, mine, rights);
+        let held = s.and_then(|_| hs.net.hold_session(e1, cell, g));
+        if let Err(e) = held {
+            if let Ok(s) = s {
+                hs.net.grant_gone(mine);
+                hs.net.release(s);
+            }
+            let _ = hs.grants.revoke(hs.tree, Actor::Host, mine, &mut |_, _| {});
+            hs.net.drop_channel(ch);
+            return Err(net_err(e));
+        }
+        s.map_err(net_err)
+    })();
+    if made.is_err() && !created {
+        cx.frames.credit(rhizo_cap::ROOM);
+    }
+    made
+}
+
 /// `open` of the `/run/rhizo` entry `kept`, named `label`, by cell `cell`
 /// for `access` (`O_RDONLY` 0, `O_WRONLY` 1, `O_RDWR` 2), non-blocking and
 /// close-on-exec as `how` says: a descriptor of the endpoint it holds, of
-/// the cell's inbox, or of a channel observing or giving input to the
-/// cell a cell handle names ([`open_handle`]); `ENXIO` for any other
-/// entry.
+/// the cell's inbox, of a channel observing or giving input to the
+/// cell a cell handle names ([`open_handle`]), or of a new session on the
+/// accelerator an accelerator handle names ([`open_session`]); `ENXIO` for
+/// any other entry.
 pub(crate) fn open<F, M, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     cell: u32,
@@ -725,6 +815,10 @@ pub(crate) fn open<F, M, T, A: Frames, S: Services>(
                 e
             }
             Err(e) => return net_err(e),
+        },
+        Kept::Grant(g) if is_accel(cx, g) => match open_session(cx, cell, g, label) {
+            Ok(e) => e,
+            Err(x) => return x,
         },
         Kept::Grant(g) => match open_handle(cx, cell, g, label, access) {
             Ok(e) => e,
@@ -750,9 +844,9 @@ pub(crate) fn open<F, M, T, A: Frames, S: Services>(
     }
 }
 
-/// The `/run/rhizo/cell/` entries cell `cell` unlinked: each handle that
-/// is still the cell's under its label is dropped (design D9 of
-/// `add-cell-hierarchy`), what was derived from it staying; what was
+/// The `/run/rhizo/cell/` and `accel/` entries cell `cell` unlinked: each
+/// handle that is still the cell's under its label is dropped (design D9
+/// of `add-cell-hierarchy`), what was derived from it staying; what was
 /// opened through it stays open until its descriptors close.
 pub(crate) fn drop_entries<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, cell: u32) {
     let dropped = cx.fs.take_dropped();
@@ -760,7 +854,12 @@ pub(crate) fn drop_entries<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, c
         return;
     };
     for (g, label) in dropped {
-        if target(hs.grants, cell, g, &label, Rights::NONE).is_ok() {
+        let accel = hs.grants.get(g).is_some_and(|x| {
+            matches!(x.object(), Object::Accel(_))
+                && x.holder() == cell
+                && x.label().as_bytes() == &label[..]
+        });
+        if accel || target(hs.grants, cell, g, &label, Rights::NONE).is_ok() {
             hs.net.forget_grant(g);
             let _ = hs.grants.unlink(cell, g);
         }

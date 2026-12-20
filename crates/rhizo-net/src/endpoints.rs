@@ -156,14 +156,22 @@ impl Net {
             return Err(Error::Access);
         }
         let sent = self.channels.send(end, data, handles);
-        // A request on a kernel endpoint: the kernel answers it after the
-        // call, and its queue's room wakes the sender as any peer's does.
+        // A request on a kernel endpoint, or a turn on an accelerator
+        // session: the kernel answers it after the call, and its queue's
+        // room wakes the sender as any peer's does.
         if !self.held.is_empty()
             && sent.is_ok()
-            && let Some(x) = self.held.iter().find(|x| x.end == end ^ 1 && x.kernel != 0)
+            && let Some(x) = self
+                .held
+                .iter()
+                .find(|x| x.end == end ^ 1 && (x.kernel != 0 || x.session))
         {
-            let cell = x.cell;
-            if !self.asked.contains(&cell) {
+            if x.session {
+                if !self.turns.contains(&x.end) {
+                    self.turns.push(x.end);
+                }
+            } else if !self.asked.contains(&x.cell) {
+                let cell = x.cell;
                 self.asked.push(cell);
             }
             self.after = true;
@@ -469,6 +477,8 @@ impl Net {
             observe,
             input,
             kernel: 0,
+            session: false,
+            taken: false,
         });
         Ok(())
     }
@@ -492,6 +502,8 @@ impl Net {
             observe: false,
             input: false,
             kernel: rights,
+            session: false,
+            taken: false,
         });
         Ok(())
     }
@@ -510,9 +522,116 @@ impl Net {
             .map_or(0, |x| x.kernel)
     }
 
-    /// Whether requests wait on some cell's kernel endpoint.
+    /// Whether requests wait on some cell's kernel endpoint, or turns on
+    /// an accelerator session.
     pub fn has_requests(&self) -> bool {
-        !self.asked.is_empty()
+        !self.asked.is_empty() || !self.turns.is_empty()
+    }
+
+    /// Whether turns wait on some accelerator session.
+    pub fn has_turns(&self) -> bool {
+        !self.turns.is_empty()
+    }
+
+    /// The kernel holds endpoint `end` as the kernel's end of an
+    /// accelerator session cell `cell` opened through its accelerator
+    /// handle `grant` (change `add-accelerators`, design D4): what the peer
+    /// sends there are turns ([`take_turn`](Self::take_turn)), answered
+    /// there ([`answer_turn`](Self::answer_turn)). The session ends with
+    /// the peer, the cell or the handle. `Invalid` if the endpoint is
+    /// closed.
+    pub fn hold_session(&mut self, end: u32, cell: u32, grant: u32) -> Result<()> {
+        if self.channels.is_open(end) != Some(true) {
+            return Err(Error::Invalid);
+        }
+        self.held.try_reserve(1).map_err(|_| Error::TooMany)?;
+        self.turns.try_reserve(1).map_err(|_| Error::TooMany)?;
+        self.held.push(Held {
+            end,
+            cell,
+            grant,
+            observe: false,
+            input: false,
+            kernel: 0,
+            session: true,
+            taken: false,
+        });
+        Ok(())
+    }
+
+    /// The kernel's ends of the open sessions on accelerator handle
+    /// `grant`.
+    pub fn sessions_of(&self, grant: u32) -> impl Iterator<Item = u32> + '_ {
+        self.held
+            .iter()
+            .filter(move |x| x.session && x.grant == grant)
+            .map(|x| x.end)
+    }
+
+    /// The cell and the accelerator handle of the session the kernel holds
+    /// at `end`; `None` once it ended (its grant is none once the handle
+    /// was dropped, [`forget_grant`](Self::forget_grant)).
+    pub fn session(&self, end: u32) -> Option<(u32, u32)> {
+        self.held
+            .iter()
+            .find(|x| x.session && x.end == end)
+            .map(|x| (x.cell, x.grant))
+    }
+
+    /// The oldest turn waiting on an accelerator session: the kernel's end,
+    /// the message (any handles it carried are released), and whether it
+    /// is the session's first, which tells a new session from an ended one
+    /// whose end number it took. Taking it wakes the sender's waiters for
+    /// room. `None` once none waits.
+    pub fn take_turn(&mut self) -> Option<(u32, Vec<u8>, bool)> {
+        while let Some(&end) = self.turns.first() {
+            let Some(len) = self
+                .channels
+                .peek(end)
+                .filter(|_| self.session(end).is_some())
+            else {
+                self.turns.remove(0);
+                continue;
+            };
+            let mut bytes = Vec::new();
+            if bytes.try_reserve_exact(len).is_err() {
+                return None;
+            }
+            let mut hs = [0; MESSAGE_HANDLES_MAX as usize];
+            let got = self.channels.recv_with(end, len, &mut hs, &mut |piece| {
+                bytes.extend_from_slice(piece);
+                true
+            });
+            if let Ok(Recv::Message { handles, .. }) = got {
+                hs[..handles].iter().for_each(|&h| self.release(h));
+            }
+            if self.channels.peek(end).is_none() {
+                self.turns.remove(0);
+            }
+            self.touch_end(end ^ 1);
+            let x = self.held.iter_mut().find(|x| x.session && x.end == end);
+            let first = x.is_some_and(|x| !core::mem::replace(&mut x.taken, true));
+            return Some((end, bytes, first));
+        }
+        None
+    }
+
+    /// Answers on the accelerator session the kernel holds at `end`:
+    /// `bytes`, one message, waking the cell's waiters. Dropped with
+    /// `Again` if the cell left more answers unread than its queue holds;
+    /// `Pipe` once the session ended.
+    pub fn answer_turn(&mut self, end: u32, bytes: &[u8]) -> Result<()> {
+        if self.session(end).is_none() {
+            return Err(Error::Pipe);
+        }
+        match self.channels.send(end, bytes, &[]) {
+            Ok(()) => {
+                self.touch_end(end ^ 1);
+                Ok(())
+            }
+            Err(CapError::Full) => Err(Error::Again),
+            Err(_) => Err(Error::Pipe),
+        }
     }
 
     /// The oldest request waiting on a kernel endpoint, the oldest asker's
@@ -616,6 +735,9 @@ impl Net {
     /// is queued, then end of file.
     fn unhold(&mut self, i: usize) {
         let x = self.held.swap_remove(i);
+        if x.session {
+            self.turns.retain(|&e| e != x.end);
+        }
         if self.channels.is_open(x.end) == Some(true) {
             self.close_end(x.end);
         }

@@ -58,10 +58,6 @@ impl Host {
 
     /// The domain of cell `id` (live, suspended or a template): what kernel
     /// state shared between cells is keyed by (`rhizo_cap::Node::domain`).
-    #[cfg_attr(
-        not(feature = "ktest"),
-        allow(dead_code, reason = "used by in-kernel tests")
-    )]
     pub fn domain(&self, id: u32) -> Option<u32> {
         self.tree.get().domain(id)
     }

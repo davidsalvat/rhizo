@@ -30,6 +30,7 @@ impl Host {
         self.wire_due = now + delay.unwrap_or(u64::MAX).clamp(WIRE_PERIOD_NS, 1_000_000);
         self.wire_delay = delay;
         self.wire_addr = addr;
+        self.poll_accel();
         let packed = addr.map_or(0, u32::from_be_bytes);
         if WIRE_ADDR.swap(packed, Ordering::Relaxed) != packed
             && let Some(a) = addr

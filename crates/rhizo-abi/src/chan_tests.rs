@@ -998,3 +998,119 @@ fn a_kernel_endpoint_never_moves() {
     assert_eq!(w.send_fds(kernel, b"x", &[peer]), 1);
     assert_eq!(w.send_fds(peer, b"x", &[peer]), 1);
 }
+
+impl Cells {
+    /// The host registers accelerator 1 (one model, a large budget) and
+    /// grants cell `i` a handle on it with `rights` and `budget`, as
+    /// `/run/rhizo/accel/<label>`; returns the grant.
+    fn grant_accel(
+        &mut self,
+        i: usize,
+        rights: Rights,
+        budget: rhizo_cap::AccelBudget,
+        label: &str,
+    ) -> u32 {
+        let holder = self.id(i);
+        let k = self.kernel();
+        let wide = rhizo_cap::AccelTerms {
+            models: 1,
+            budget: rhizo_cap::AccelBudget {
+                mem: 1 << 40,
+                sessions: 1000,
+                ..rhizo_cap::AccelBudget::ZERO
+            },
+        };
+        let _ = k.grants.register_accel(1, wide);
+        let ask = Ask {
+            rights,
+            holder,
+            label: Label::new(label.as_bytes()).unwrap(),
+            accel: rhizo_cap::AccelTerms { models: 1, budget },
+        };
+        let g = k
+            .grants
+            .grant(
+                &k.tree,
+                k.net.channels(),
+                Actor::Host,
+                Object::Accel(1),
+                ask,
+            )
+            .unwrap();
+        self.w[i]
+            .fs
+            .rhizo_put(Place::Accel(label.as_bytes()), Kept::Grant(g))
+            .unwrap();
+        g
+    }
+}
+
+impl World {
+    /// Opens `/run/rhizo/accel/<label>`.
+    fn open_accel(&mut self, label: &str) -> i64 {
+        let p = self.path(&format!("/run/rhizo/accel/{label}"));
+        self.call(OPENAT, &[AT_FDCWD, p, 2]).0
+    }
+}
+
+/// Change `add-accelerators` (design D4 and D5): opening an accelerator
+/// handle's entry opens a session, a channel whose other end the kernel
+/// holds, up to the handle's `accel.sessions`; what the cell writes there
+/// waits for the kernel as a turn and the kernel's answer is read back.
+/// It needs the infer right; without a handle there is no entry; a session
+/// never moves to another cell; it ends when closed, the handle when
+/// unlinked.
+#[test]
+fn accel_sessions_open_on_an_accelerator_handle() {
+    const EDQUOT: i64 = 122;
+    let mut c = Cells::roots(&[Egress::None, Egress::None]);
+    let budget = rhizo_cap::AccelBudget {
+        mem: 4096,
+        sessions: 2,
+        ..rhizo_cap::AccelBudget::ZERO
+    };
+    let g = c.grant_accel(0, Rights::INFER, budget, "chat");
+    c.grant_accel(0, Rights::STATS, budget, "stats");
+    assert_eq!(c.on(1).open_accel("chat"), -ENOENT, "no handle, no entry");
+    assert_eq!(c.on(0).open_accel("stats"), -EACCES, "no infer right");
+    let s = c.on(0).open_accel("chat");
+    assert!(s >= 0);
+    let ends: Vec<u32> = c.kernel().net.sessions_of(g).collect();
+    assert_eq!(ends.len(), 1);
+    assert_eq!(c.on(0).write_msg(s, b"turn"), 4);
+    let k = c.kernel();
+    assert_eq!(k.net.take_turn(), Some((ends[0], b"turn".to_vec(), true)));
+    assert_eq!(k.net.session(ends[0]), Some((c.id(0), g)));
+    c.kernel().net.answer_turn(ends[0], b"tokens").unwrap();
+    assert_eq!(c.on(0).read_msg(s, 64), Ok(b"tokens".to_vec()));
+    // `accel.sessions` of 2.
+    let t = c.on(0).open_accel("chat");
+    assert!(t >= 0);
+    assert_eq!(c.on(0).open_accel("chat"), -EDQUOT);
+    // A session is not a handle to give away.
+    let [a, b] = c.channel();
+    c.grant(0, a, ALL, "out");
+    c.grant(1, b, ALL, "in");
+    let out = c.on(0).open_chan("out", 0);
+    assert_eq!(c.on(0).send_fds(out, b"m", &[s]), -EPERM);
+    // Closed: its session ends and the room for another comes back.
+    assert_eq!(c.on(0).call(CLOSE, &[t as u64]).0, 0);
+    assert_eq!(c.kernel().net.sessions_of(g).count(), 1);
+    let t = c.on(0).open_accel("chat");
+    assert!(t >= 0);
+    // Unlinked: the handle goes, its sessions stay until closed.
+    let w = c.on(0);
+    let p = w.path("/run/rhizo/accel/chat");
+    assert_eq!(w.call(UNLINKAT, &[AT_FDCWD, p, 0]).0, 0);
+    c.settle();
+    assert!(c.kernel().grants.get(g).is_none());
+    assert_eq!(c.on(0).open_accel("chat"), -ENOENT);
+    assert_eq!(c.kernel().net.session(ends[0]), Some((c.id(0), u32::MAX)));
+    for fd in [s, t] {
+        assert_eq!(c.on(0).call(CLOSE, &[fd as u64]).0, 0);
+    }
+    assert_eq!(c.kernel().net.session(ends[0]), None);
+    c.settle();
+    let k = c.kernel();
+    k.grants.check(&k.tree, k.net.channels()).unwrap();
+}

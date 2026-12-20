@@ -39,6 +39,7 @@ use rhizo_prof::Part;
 use rhizo_sched::{Fair, Gangs, IdleTimer, Keyed, SLICE_NS, Scheduler, TagPool};
 use rhizo_snapshot::{Data, Snapshot};
 
+mod accel;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 mod agent;
 mod asks;
