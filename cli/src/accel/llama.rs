@@ -105,6 +105,21 @@ impl Engine for Llama {
             .map(|_| ())
             .ok_or(Failure::NoSession)
     }
+
+    /// The copy's context is the source's tokens: the server's prompt
+    /// cache holds their KV, which the copy's next request reuses as a
+    /// sequence copy would, computing only what follows.
+    fn fork(&mut self, session: u32) -> Result<(u32, u64), Failure> {
+        let context = self
+            .sessions
+            .get(&session)
+            .ok_or(Failure::NoSession)?
+            .clone();
+        let id = self.next;
+        self.next += 1;
+        self.sessions.insert(id, context);
+        Ok((id, 0))
+    }
 }
 
 #[cfg(test)]

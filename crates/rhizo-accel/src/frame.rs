@@ -10,13 +10,14 @@
 //! identities a cell chose. Everything read is checked: decoding never
 //! panics and never allocates more than the bytes it was given, since a
 //! broker is outside the VM (spec `accelerators`, "A broker sends
-//! garbage"). Fork and export of KV state come in later versions.
+//! garbage"). Version 2 adds `Fork` and its `Forked` (design D6); export
+//! of KV state comes in a later version.
 
 use crate::{Budget, Fingerprint, Rights};
 use alloc::vec::Vec;
 
 /// The protocol's version, in every frame.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = *b"RA";
 /// Bytes of a frame before its payload.
@@ -73,6 +74,10 @@ pub enum Request {
     Generate { session: u32, params: Params },
     /// Ends a session: the broker frees what it holds for it.
     Close { session: u32 },
+    /// Forks a session (design D6): a new session of the same domain, with
+    /// its rights and budget, that continues from the same tokens and
+    /// shares or copies the KV already computed.
+    Fork { session: u32 },
 }
 
 /// Why the broker refused or ended a session.
@@ -113,6 +118,9 @@ pub enum Reply {
     },
     /// A session was closed.
     Closed { session: u32 },
+    /// A `Fork` made `session`; `prefilled` tokens were computed again to
+    /// make it (0 when the KV was shared, copied or imported).
+    Forked { session: u32, prefilled: u64 },
     /// A request failed, or a session ended.
     Failed { session: u32, failure: Failure },
 }
@@ -122,11 +130,13 @@ mod kind {
     pub const APPEND: u8 = 0x02;
     pub const GENERATE: u8 = 0x03;
     pub const CLOSE: u8 = 0x04;
+    pub const FORK: u8 = 0x05;
     pub const OPENED: u8 = 0x81;
     pub const TOKENS: u8 = 0x82;
     pub const CHARGE: u8 = 0x83;
     pub const CLOSED: u8 = 0x84;
     pub const FAILED: u8 = 0x85;
+    pub const FORKED: u8 = 0x86;
 }
 
 impl Request {
@@ -157,6 +167,10 @@ impl Request {
                 p.u32(*session);
                 kind::CLOSE
             }
+            Request::Fork { session } => {
+                p.u32(*session);
+                kind::FORK
+            }
         };
         frame(kind, header, &p.0, out);
     }
@@ -185,6 +199,7 @@ impl Request {
                 },
             },
             kind::CLOSE => Request::Close { session: r.u32()? },
+            kind::FORK => Request::Fork { session: r.u32()? },
             _ => return Err(Error::Malformed),
         };
         r.end()?;
@@ -225,6 +240,10 @@ impl Reply {
                 p.u32(*session).u16(*failure as u16);
                 kind::FAILED
             }
+            Reply::Forked { session, prefilled } => {
+                p.u32(*session).u64(*prefilled);
+                kind::FORKED
+            }
         };
         frame(kind, header, &p.0, out);
     }
@@ -251,6 +270,10 @@ impl Reply {
                 time_us: r.u64()?,
             },
             kind::CLOSED => Reply::Closed { session: r.u32()? },
+            kind::FORKED => Reply::Forked {
+                session: r.u32()?,
+                prefilled: r.u64()?,
+            },
             kind::FAILED => Reply::Failed {
                 session: r.u32()?,
                 failure: match r.u16()? {
