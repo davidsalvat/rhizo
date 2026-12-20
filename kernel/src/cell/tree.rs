@@ -722,13 +722,6 @@ impl Host {
 
     /// Sets cell `id`'s egress policy and ceiling at `by`'s request
     /// (protocol version 4, `policy`): see `rhizo_cap::Tree::set_egress`.
-    #[cfg_attr(
-        not(any(feature = "ktest", feature = "bench-cell", feature = "control")),
-        allow(
-            dead_code,
-            reason = "used by in-kernel tests, benchmarks and the control kernel"
-        )
-    )]
     pub fn set_policy(
         &mut self,
         id: u32,
@@ -759,13 +752,6 @@ impl Host {
     /// request (spec `cell-hierarchy`, re-parenting and promotion): see
     /// `rhizo_cap::Tree::reparent`. The cells whose budget, policy, domain
     /// or number changed get them.
-    #[cfg_attr(
-        not(any(feature = "ktest", feature = "bench-cell", feature = "control")),
-        allow(
-            dead_code,
-            reason = "used by in-kernel tests, benchmarks and the control kernel"
-        )
-    )]
     pub fn reparent(&mut self, id: u32, to: u32, by: Actor) -> Result<(), TreeError> {
         let n = self.tree.get().get(id).ok_or(TreeError::NotFound)?;
         let (old, limits) = (n.parent(), n.limits());

@@ -12,7 +12,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(files_count_in_the_memory_limit),
     ktest_case!(a_reserved_root_keeps_its_memory),
     ktest_case!(kernel_endpoint_requests),
-    ktest_case!(children_spawned_from_inside),
+    ktest_case!(children_from_inside),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -327,22 +327,27 @@ fn asks() {
     assert!(host.tree().is_empty());
 }
 
-/// Spec `cell-hierarchy`, "Child spawned from inside" (task 4.2, design
-/// D13 and D14): a cell forks itself into a child of 16 MiB and egress
-/// `none` passing one channel end, and starts a program from its files;
-/// each is its child, the fork holds only the end passed and the channel
-/// asked for (not its kernel endpoint, nor the end it was not given), and
-/// the parent holds a control handle on it. A label in use, wider egress
-/// and a program not in its files are refused; a cell without the spawn
-/// right makes no child. Everything comes back when they end.
-fn children_spawned_from_inside() {
+/// Spec `cell-hierarchy`, "Child spawned from inside", "Re-parenting" and
+/// "Parent promotes a child" (task 4.2, design D2, D13, D14 and D21): a cell
+/// forks itself into a child of 16 MiB and egress `none` passing one
+/// channel end, starts a program from its files and copies a template of
+/// another domain it holds a control handle on; each is its child, the fork
+/// holds only the end passed and the channel asked for (not its kernel
+/// endpoint, nor the end it was not given), and the parent holds a control
+/// handle on it. A label in use, wider egress, a program not in its files
+/// and a live cell as a template are refused; a cell without the spawn
+/// right makes no child. It narrows a child's egress (not wider), moves one
+/// child under another and back, and promotes one, which it can no longer
+/// move and whose 2 MiB its own limit loses. A host copy of a cell inherits its kernel endpoint. Everything
+/// comes back when they end.
+fn children_from_inside() {
     spawns();
     let before = memory_balance();
     spawns();
     assert_eq!(memory_balance(), before, "every frame came back");
 }
 
-/// One round of [`children_spawned_from_inside`].
+/// One round of [`children_from_inside`].
 fn spawns() {
     use rhizo_control::cell::kernel;
     let mut host = Host::new();
@@ -364,27 +369,41 @@ fn spawns() {
         sockets: 64,
         ..Quota::DEFAULT
     };
-    assert!(host.set_limits(asker, budget, 4), "a budget for children");
+    assert!(host.set_limits(asker, budget, 5), "a budget for children");
     host.grant_kernel(asker, kernel::ALL)
         .expect("kernel endpoint");
+    // A template in a domain of its own, which the asker may copy.
+    let template = idle(&mut host);
+    assert!(host.freeze(template));
+    host.grant(
+        Actor::Host,
+        asker,
+        template,
+        rhizo_cap::Rights::CONTROL,
+        b"tpl",
+    )
+    .expect("a control handle on the template");
     let denied = spawn(&mut host, "asker", &[b"denied"]);
     host.grant_kernel(denied, kernel::CHANNEL)
         .expect("kernel endpoint");
+    let twin = host.fork(denied, 1).expect("a host copy")[0];
     host.run(|h| {
-        h.output(asker)
-            .is_some_and(|o| o.ends_with(b"template 95\n"))
-            && h.tree().children(asker).next().is_none()
+        h.output(asker).is_some_and(|o| o.ends_with(b"gone 13\n"))
+            && h.tree().children(asker).count() == 1
             && h.finished(denied).is_some()
+            && h.finished(twin).is_some()
     });
-    assert_eq!(
-        ended(&host, denied),
-        (Ending::Exit(0), "kernel 0\nchannel 0\nspawn 13\n".into()),
-        "no child without the right"
-    );
+    for cell in [denied, twin] {
+        assert_eq!(
+            ended(&host, cell),
+            (Ending::Exit(0), "kernel 0\nchannel 0\nspawn 13\n".into()),
+            "no child without the right; a host copy keeps the endpoint"
+        );
+    }
     let mut children: Vec<_> = host
         .take_finished()
         .into_iter()
-        .filter(|f| f.id != denied)
+        .filter(|f| f.id != denied && f.id != twin)
         .collect();
     children.sort_by_key(|f| f.id);
     let theirs: Vec<_> = children
@@ -406,16 +425,35 @@ fn spawns() {
             (Ending::Exit(0), "hello from a cell\n".into()),
         ]
     );
+    let copy = host.tree().children(asker).next().expect("a copy");
+    let promoted = host
+        .tree()
+        .iter()
+        .map(|n| n.id())
+        .find(|&id| ![asker, template, copy].contains(&id))
+        .expect("the promoted copy");
+    assert!(host.tree().get(promoted).expect("promoted").is_root());
+    let limit = host.tree().get(asker).expect("asker").limits().memory;
+    assert_eq!(limit, 46 * MIB, "promotion moves its reservation");
+    assert_eq!(host.tree().get(copy).expect("copy").egress(), &Egress::None);
     assert!(host.kill(asker));
+    assert!(host.kill(promoted));
     host.run(|_| false);
     assert_eq!(
         ended(&host, asker),
         (
             Ending::Killed,
             "kernel 0\nfork 0 2\ngift gift\nup hi\ncontrol 0\nprogram 0 3\n\
-             again 17\nwider 13\nmissing 2\ntemplate 95\n"
+             again 17\nwider 13\nmissing 2\ntemplate 0 4\ntemplate 0 5\n\
+             no template 22\nnarrow 0\nnarrow wider 13\nreparent 0\nback 0\n\
+             promote 0\ngone 13\n"
                 .into()
         )
     );
+    // Each copy ran the template from its start.
+    for cell in [copy, promoted] {
+        assert_eq!(ended(&host, cell), (Ending::Killed, "idle\n".into()));
+    }
+    assert!(host.drop_template(template));
     assert!(host.tree().is_empty());
 }

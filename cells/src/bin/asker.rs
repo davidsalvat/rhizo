@@ -26,8 +26,13 @@
 //!   after which the parent lets the child end; `program E P` for
 //!   `/hello` in its files; `again E` for a label it used, `wider E` for
 //!   egress wider than its own, `missing E` for a program not in its
-//!   files and `template E` for a copy of a template; then it sleeps until
-//!   it is ended.
+//!   files; `template E P` twice for copies `copy` (8 MiB, room for one
+//!   descendant) and `copy2` (2 MiB) of the template its handle `cell/tpl` controls, `no template E` for a copy
+//!   of a live child; `narrow E` for narrowing `copy`'s egress to `none`
+//!   and `narrow wider E` for widening it to `full`; `reparent E` for
+//!   moving `copy2` under `copy`, `back E` for moving it back under
+//!   itself, `promote E` for making it a root and `gone E` for moving it
+//!   back again; then it sleeps until it is ended.
 //!
 //! Never run on Linux.
 #![no_std]
@@ -61,6 +66,9 @@ const CHANNEL: u8 = 0x21;
 const DERIVE: u8 = 0x22;
 const REVOKE: u8 = 0x23;
 const SPAWN: u8 = 0x20;
+const NARROW: u8 = 0x24;
+const REPARENT: u8 = 0x25;
+const PROMOTE: u8 = 0x26;
 
 /// Prints `what`, `n` in decimal and a newline.
 fn line(what: &[u8], n: isize) {
@@ -245,16 +253,16 @@ impl Payload {
     }
 }
 
-/// A `spawn` payload after its source: child `label` with 16 MiB, egress
-/// `full` if `wide` (else `none`), no kernel endpoint, passing the handle
-/// at position 0 as `gift` if `gift`, and asking for a channel `up` if
-/// `up`.
-fn child(p: &mut Payload, label: &[u8], wide: bool, gift: bool, up: bool) {
+/// A `spawn` payload after its source: child `label` with `mib` MiB and
+/// as many sockets, `cells` descendants, egress `full` if `wide` (else `none`), no kernel endpoint, passing the
+/// handle at position 0 as `gift` if `gift`, and asking for a channel `up`
+/// if `up`.
+fn child(p: &mut Payload, label: &[u8], mib: u64, cells: u32, wide: bool, gift: bool, up: bool) {
     p.bytes(label)
-        .u64(16 << 20)
+        .u64(mib << 20)
         .u64(u64::MAX)
-        .u32(16)
-        .u32(0)
+        .u32(mib as u32)
+        .u32(cells)
         .u8(if wide { 2 } else { 0 })
         .u8(0) // ceiling: the egress policy
         .u8(0) // cascade
@@ -273,7 +281,7 @@ fn child(p: &mut Payload, label: &[u8], wide: bool, gift: bool, up: bool) {
 fn fork(label: &[u8], wide: bool, gift: bool, up: bool) -> Payload {
     let mut p = Payload::new();
     p.u8(0);
-    child(&mut p, label, wide, gift, up);
+    child(&mut p, label, 16, 0, wide, gift, up);
     p
 }
 
@@ -281,8 +289,31 @@ fn fork(label: &[u8], wide: bool, gift: bool, up: bool) -> Payload {
 fn program(path: &[u8], label: &[u8]) -> Payload {
     let mut p = Payload::new();
     p.u8(2).bytes(path).u32(1).bytes(path);
-    child(&mut p, label, false, false, false);
+    child(&mut p, label, 16, 0, false, false, false);
     p
+}
+
+/// A `spawn` of a copy of the template the handle `cell/tpl` controls,
+/// as `label`, with `mib` MiB and `cells` descendants.
+fn template(label: &[u8], mib: u64, cells: u32) -> Payload {
+    let mut p = Payload::new();
+    p.u8(1).bytes(b"tpl");
+    child(&mut p, label, mib, cells, false, false, false);
+    p
+}
+
+/// Asks on `k` for request `kind` with `payload`, and prints `what` and
+/// the error, or `what 0 N` for `done` with value `N`.
+fn done(k: usize, what: &[u8], kind: u8, payload: &[u8]) {
+    send(k, kind, payload, &[]);
+    let (_, buf, _, _) = reply_frame(k);
+    match errno_of(&buf) {
+        0 => {
+            print(what);
+            line(b" 0", value_of(&buf));
+        }
+        e => line(what, e),
+    }
 }
 
 /// The payload naming the handle at `at` among the message's, with
@@ -386,22 +417,39 @@ fn spawn() -> i32 {
     p.u8(1).bytes(b"kid").u16(1 << 3).bytes(b"kid2");
     line(b"control", ask(k, DERIVE, p.get(), &[]).0);
     check(write(up, b"bye") == 3, "let the child go");
-    send(k, SPAWN, program(b"/hello", b"hello").get(), &[]);
-    let (_, buf, _, _) = reply_frame(k);
-    match errno_of(&buf) {
-        0 => line(b"program 0", value_of(&buf)),
-        e => line(b"program", e),
-    }
+    done(k, b"program", SPAWN, program(b"/hello", b"hello").get());
     let again = fork(b"kid", false, false, false);
     line(b"again", ask(k, SPAWN, again.get(), &[]).0);
     let wider = fork(b"wide", true, false, false);
     line(b"wider", ask(k, SPAWN, wider.get(), &[]).0);
     let missing = program(b"/none", b"none");
     line(b"missing", ask(k, SPAWN, missing.get(), &[]).0);
-    let mut template = Payload::new();
-    template.u8(1).bytes(b"kid");
-    child(&mut template, b"copy", false, false, false);
-    line(b"template", ask(k, SPAWN, template.get(), &[]).0);
+    done(k, b"template", SPAWN, template(b"copy", 8, 1).get());
+    done(k, b"template", SPAWN, template(b"copy2", 2, 0).get());
+    // A live child is no template.
+    let mut live = Payload::new();
+    live.u8(1).bytes(b"copy");
+    child(&mut live, b"copy3", 2, 0, false, false, false);
+    line(b"no template", ask(k, SPAWN, live.get(), &[]).0);
+    // Egress `none`, then `full`, wider than its own.
+    line(
+        b"narrow",
+        ask(k, NARROW, &[4, 0, 0, 0, b'c', b'o', b'p', b'y', 0, 0], &[]).0,
+    );
+    line(
+        b"narrow wider",
+        ask(k, NARROW, &[4, 0, 0, 0, b'c', b'o', b'p', b'y', 2, 0], &[]).0,
+    );
+    let mut under = Payload::new();
+    under.bytes(b"copy2").u8(1).bytes(b"copy");
+    line(b"reparent", ask(k, REPARENT, under.get(), &[]).0);
+    let mut back = Payload::new();
+    back.bytes(b"copy2").u8(0);
+    line(b"back", ask(k, REPARENT, back.get(), &[]).0);
+    let mut copy2 = Payload::new();
+    copy2.bytes(b"copy2");
+    line(b"promote", ask(k, PROMOTE, copy2.get(), &[]).0);
+    line(b"gone", ask(k, REPARENT, back.get(), &[]).0);
     loop {
         rhizo_cells::sleep_ns(1_000_000_000);
     }

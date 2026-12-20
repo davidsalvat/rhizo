@@ -1258,6 +1258,35 @@ another domain.
   says it is inherited): part c gives it back with the requests that
   change where a descendant is.
 
+**As built (task 4.2, part c): templates, `narrow`, `reparent`,
+`promote`.** Every request a cell sends is answered; the in-kernel test
+`children_from_inside` runs each on both architectures.
+
+- **A template's copy.** `spawn` of a template names it by a `cell/`
+  handle with the control right (`EACCES` without it, `ENOENT` for none;
+  a live cell is no template, `EINVAL`). The copy runs the template from
+  where it was frozen, its output kept as the requester's is, and enters
+  the tree as the requester's child like any other. A template of
+  another domain is not published to it: the copy first takes private
+  copies of every page it shares with the template, public objects'
+  excepted, within its own limit (D21), or the request fails with
+  `ENOMEM` and nothing is left.
+- **Moves.** `narrow`, `reparent` and `promote` name their cells by
+  `cell/` handles with the control right, as a template is named, and go
+  through the same checks as the host's requests with the requester as
+  the actor (D2): it may move only its descendants, under itself or one
+  of them, never into another domain; egress only narrows; a move must
+  fit the new parent's free budget (`EDQUOT`). A promoted cell becomes a
+  root with its reservation, which the requester's limit loses, and is no
+  longer the requester's to move (`EACCES`), though its handle stays.
+- **Copies by the host** (forks, and copies of a template frozen in this
+  kernel) inherit the kernel endpoint (D13): each copy gets a new
+  endpoint with its source's rights in place of the one that reads as
+  reset, best effort (a copy the grant table cannot give one reads it
+  closed). A resumed cell, and a copy of a template loaded from a
+  snapshot, read it closed: the kernel let go of its end at the suspend,
+  and the host grants a new one.
+
 ## D11. Shared file views (phase 3)
 
 `rhizo-fs` keeps one tree per cell, with blocks shared copy-on-write. There

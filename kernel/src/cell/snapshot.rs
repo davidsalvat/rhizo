@@ -374,7 +374,7 @@ impl Host {
     /// It is a copy (design D22 of
     /// `add-cell-hierarchy`): its generation is one more, and its wipe
     /// ranges read as zero, the only work done for cells that have some.
-    fn child_of(
+    pub(super) fn child_of(
         &mut self,
         cell: Cell,
         fs: Fs,
