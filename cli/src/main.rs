@@ -15,6 +15,7 @@ mod client;
 mod floor;
 mod keys;
 mod module;
+mod module_cmd;
 mod pin;
 mod scope;
 mod serve;
@@ -106,6 +107,7 @@ fn main() -> ExitCode {
             Command::SnapshotUpgrade { input, output } => snapshot_upgrade(&input, &output),
             Command::AccelLs => accel_ls(&dir),
             Command::Keys(keys) => cmd_keys(&dir, keys),
+            Command::Module(m) => module_cmd::run(&dir, m),
             Command::AccelServe(serve) => {
                 let engines = serve
                     .engines
@@ -629,6 +631,14 @@ fn template(run: &args::Run) -> Result<Run, String> {
             .collect(),
         envp: run.env.iter().map(|e| e.clone().into_bytes()).collect(),
         files,
+        modules: match &run.modules {
+            None => None,
+            Some(path) => {
+                let at = |e: String| format!("--modules {}: {e}", path.display());
+                let text = std::fs::read_to_string(path).map_err(|e| at(e.to_string()))?;
+                Some(Box::new(tree::parse_policy(&text).map_err(at)?))
+            }
+        },
         ..Run::default()
     })
 }
@@ -759,6 +769,30 @@ fn save(
     Ok(())
 }
 
+/// A `load` request of `bytes`, which go over TCP through the VM's network
+/// card: its reply.
+fn send_load(
+    client: &mut Client,
+    bytes: Vec<u8>,
+    template: bool,
+    placement: Placement,
+    bind: Vec<(Vec<u8>, u32)>,
+) -> Result<Reply, String> {
+    let size = bytes.len() as u64;
+    let transfer = xtask::control::Transfer::new(Vmm::parse(&client.info.vmm)?)?;
+    let host = transfer.host;
+    let sent = transfer.send(bytes);
+    let reply = client.call(&Request::Load {
+        size,
+        template,
+        host,
+        placement,
+        bind,
+    })?;
+    sent.join().map_err(|_| "the transfer panicked")??;
+    Ok(reply)
+}
+
 /// `rhizo load`: the file goes over TCP through the VM's network card.
 fn load(
     client: &mut Client,
@@ -774,19 +808,8 @@ fn load(
         .collect();
     let bytes = std::fs::read(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
     let n = bytes.len();
-    let transfer = xtask::control::Transfer::new(Vmm::parse(&client.info.vmm)?)?;
-    let host = transfer.host;
-    let sent = transfer.send(bytes);
-    let reply = client
-        .call(&Request::Load {
-            size: n as u64,
-            template,
-            host,
-            placement,
-            bind,
-        })
+    let reply = send_load(client, bytes, template, placement, bind)
         .map_err(|e| format!("{}: {e}", file.display()))?;
-    sent.join().map_err(|_| "the transfer panicked")??;
     let what = match (&reply.body, template) {
         (Body::Cell(cell), true) => format!("template {cell}"),
         (Body::Cell(cell), false) => format!("suspended cell {cell}"),

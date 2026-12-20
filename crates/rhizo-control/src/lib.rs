@@ -6,7 +6,8 @@
 //! publish templates, and to grant, list and revoke handles (version 4,
 //! design D14 and D21 of `add-cell-hierarchy`), and to list and answer
 //! the adds of modules waiting for the operator (version 5, design D2 of
-//! `add-cell-modules`); the kernel answers each request with its outcome
+//! `add-cell-modules`), and to load, list and unload modules (version 6,
+//! design D4); the kernel answers each request with its outcome
 //! and the time it took.
 //!
 //! Both directions carry the same frames on one byte stream, which may also
@@ -51,7 +52,8 @@ use alloc::vec::Vec;
 /// `add-cell-hierarchy`; 5: approvals of modules, design D2 of
 /// `add-cell-modules`, and a CPU set on `reparent`, design D17 of
 /// `add-cell-hierarchy`; 6: accelerators, design D10 of
-/// `add-accelerators`).
+/// `add-accelerators`, and the module table the host loads, a cell's
+/// module policy at `run`, design D4 of `add-cell-modules`).
 pub const VERSION: u8 = 6;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
@@ -109,6 +111,9 @@ mod kind {
     pub const ANSWER: u8 = 0x1b;
     pub const ACCEL: u8 = 0x1c;
     pub const ACCELS: u8 = 0x1d;
+    pub const LOAD_MODULE: u8 = 0x1e;
+    pub const MODULES: u8 = 0x1f;
+    pub const UNLOAD_MODULE: u8 = 0x20;
     // Kernel to host.
     pub const HELLO: u8 = 0x80;
     pub const DONE: u8 = 0x81;
@@ -910,6 +915,11 @@ pub struct Run {
     pub watch: bool,
     /// Accelerator handles it holds from its start (version 6).
     pub accel: Vec<AccelGrant>,
+    /// Its module policy (version 6, `run --modules`, design D3 of
+    /// `add-cell-modules`), with a kernel endpoint to add modules on, both
+    /// set before it first runs. Written only when there is one, so a run
+    /// without it reads as before. Boxed, as [`TreeInfo::modules`].
+    pub modules: Option<alloc::boxed::Box<cell::Modules>>,
 }
 
 impl Default for Run {
@@ -924,6 +934,7 @@ impl Default for Run {
             placement: Placement::root(),
             watch: false,
             accel: Vec::new(),
+            modules: None,
         }
     }
 }
@@ -1081,6 +1092,44 @@ pub enum Request {
     /// The accelerators and the handles on them; replies
     /// [`Body::Accels`] (version 6).
     Accels,
+    /// Register template `template` in the kernel's module table as module
+    /// `name` at `version` (version 6, design D4 of `add-cell-modules`):
+    /// its file's BLAKE2b-512 `digest`, loaded `unsigned` or verified by
+    /// the host, asking for `egress` and running in at least `min`.
+    /// Replies [`Body::None`].
+    LoadModule {
+        template: u32,
+        name: Vec<u8>,
+        version: Vec<u8>,
+        digest: [u8; 64],
+        unsigned: bool,
+        egress: Egress,
+        min: Limits,
+    },
+    /// The module table; replies [`Body::Modules`] (version 6).
+    Modules,
+    /// Drop module `name` at `version` from the table, so that no add
+    /// makes it again, and with `kill` end its children (version 6);
+    /// replies [`Body::Cells`], the cells ended.
+    UnloadModule {
+        name: Vec<u8>,
+        version: Vec<u8>,
+        kill: bool,
+    },
+}
+
+/// One module of the kernel's table, in a [`Body::Modules`] (version 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleInfo {
+    pub name: Vec<u8>,
+    pub version: Vec<u8>,
+    /// The BLAKE2b-512 of its file.
+    pub digest: [u8; 64],
+    pub unsigned: bool,
+    /// Its template, by the host's identifier.
+    pub template: u32,
+    /// Its module children alive, by the host's identifiers.
+    pub children: Vec<u32>,
 }
 
 /// Where the guest reaches the host's end of a transfer.
@@ -1141,7 +1190,10 @@ impl Request {
                         w.bytes(&a.accel).u16(a.rights).bytes(&a.label);
                         w.accel_budget(&a.budget);
                     });
-                } else if !run.accel.is_empty() {
+                    if let Some(m) = &run.modules {
+                        w.modules(m);
+                    }
+                } else if !run.accel.is_empty() || run.modules.is_some() {
                     return Err(Error::Version);
                 }
                 kind::RUN
@@ -1301,6 +1353,29 @@ impl Request {
                 kind::ACCEL
             }
             Request::Accels => kind::ACCELS,
+            Request::LoadModule {
+                template,
+                name,
+                version,
+                digest,
+                unsigned,
+                egress,
+                min,
+            } => {
+                w.u32(*template).bytes(name).bytes(version);
+                w.0.extend_from_slice(digest);
+                w.u8(*unsigned as u8).egress(egress).limits(min);
+                kind::LOAD_MODULE
+            }
+            Request::Modules => kind::MODULES,
+            Request::UnloadModule {
+                name,
+                version,
+                kill,
+            } => {
+                w.bytes(name).bytes(version).u8(*kill as u8);
+                kind::UNLOAD_MODULE
+            }
         };
         Ok(encode_frame_as(version, kind, id, &w.0))
     }
@@ -1346,6 +1421,11 @@ impl Request {
                         Ok(grant)
                     })?,
                     false => Vec::new(),
+                },
+                // Present only when there is one: one encoding each.
+                modules: match v6 && !r.0.is_empty() {
+                    true => Some(alloc::boxed::Box::new(r.modules()?)),
+                    false => None,
                 },
             }),
             kind::LIST => Request::List,
@@ -1500,6 +1580,25 @@ impl Request {
                 budget: r.accel_budget()?,
             },
             kind::ACCELS => Request::Accels,
+            kind::LOAD_MODULE => Request::LoadModule {
+                template: r.u32()?,
+                name: r.bytes()?,
+                version: r.bytes()?,
+                digest: {
+                    let mut d = [0; 64];
+                    d.copy_from_slice(r.take(64)?);
+                    d
+                },
+                unsigned: r.flag()?,
+                egress: r.egress()?,
+                min: r.limits()?,
+            },
+            kind::MODULES => Request::Modules,
+            kind::UNLOAD_MODULE => Request::UnloadModule {
+                name: r.bytes()?,
+                version: r.bytes()?,
+                kill: r.flag()?,
+            },
             _ => return Err(Error::UnknownKind),
         };
         Ok(request)
@@ -1624,6 +1723,8 @@ pub enum Body {
     Approvals(Vec<(u32, cell::Approval)>),
     /// Accelerators and the host's handles on them (version 6).
     Accels(Vec<AccelInfo>),
+    /// The kernel's module table (version 6).
+    Modules(Vec<ModuleInfo>),
 }
 
 /// A message, kernel to host.
@@ -1741,6 +1842,17 @@ impl Message {
                         w.u8(7).list(waiting, |w, (id, a)| {
                             w.u32(*id);
                             a.write(w);
+                        });
+                    }
+                    // Version 5 has none: its decoder refuses the tag.
+                    Body::Modules(modules) => {
+                        w.u8(10).list(modules, |w, m| {
+                            w.bytes(&m.name).bytes(&m.version);
+                            w.0.extend_from_slice(&m.digest);
+                            w.u8(m.unsigned as u8).u32(m.template);
+                            w.list(&m.children, |w, c| {
+                                w.u32(*c);
+                            });
                         });
                     }
                     // Version 5 has none: its decoder refuses the tag.
@@ -1869,6 +1981,20 @@ impl Message {
                                     sessions: r.u32()?,
                                 })
                             })?,
+                        })
+                    })?),
+                    10 if v6 => Body::Modules(r.list(|r| {
+                        Ok(ModuleInfo {
+                            name: r.bytes()?,
+                            version: r.bytes()?,
+                            digest: {
+                                let mut d = [0; 64];
+                                d.copy_from_slice(r.take(64)?);
+                                d
+                            },
+                            unsigned: r.flag()?,
+                            template: r.u32()?,
+                            children: r.list(Reader::u32)?,
                         })
                     })?),
                     _ => return Err(Error::Malformed),

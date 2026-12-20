@@ -459,6 +459,12 @@ impl Server {
                     String::from("accelerator handles are the host's to give"),
                 ));
             }
+            Request::Run(run) if run.modules.is_some() => {
+                return Err((
+                    Error::Denied,
+                    String::from("module policies are the host's to give"),
+                ));
+            }
             Request::Load { placement, .. } if !placed(self, placement) => {
                 return out("the loaded cell's parent");
             }
@@ -560,7 +566,10 @@ impl Server {
             | Request::Approvals
             | Request::Answer { .. }
             | Request::Accel { .. }
-            | Request::Accels => {
+            | Request::Accels
+            | Request::LoadModule { .. }
+            | Request::Modules
+            | Request::UnloadModule { .. } => {
                 return Err((
                     Error::Denied,
                     String::from("not for a client scoped to a subtree"),
