@@ -655,8 +655,8 @@ mod tests {
         );
         let coder = policy(2, 8, vec![entry("python", "3", 0), entry("numpy", "", 0)]);
         let cells = [
-            cell(1, 0, "agent", false, Some(agent)),
-            cell(2, 1, "coder", true, Some(coder)),
+            cell(1, 0, "agent", false, Some(Box::new(agent))),
+            cell(2, 1, "coder", true, Some(Box::new(coder))),
             cell(3, 2, "py", true, None),
         ];
         let rows = tree_rows(&cells, |_| "running".into());

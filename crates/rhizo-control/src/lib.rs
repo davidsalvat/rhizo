@@ -1443,8 +1443,10 @@ pub struct TreeInfo {
     /// (version 5, design D1 of `add-cell-modules`).
     pub module: bool,
     /// Its module policy, if not the empty one (version 5): on a module
-    /// child, the one its parent delegated (design D3a).
-    pub modules: Option<cell::Modules>,
+    /// child, the one its parent delegated (design D3a). Boxed: inline, it
+    /// made the drop of every [`Message`] longer, one of which the kernel
+    /// makes as each cell ends.
+    pub modules: Option<alloc::boxed::Box<cell::Modules>>,
 }
 
 /// The kernel's memory and cells.
@@ -1652,7 +1654,7 @@ impl Message {
                                     egress: r.egress()?,
                                     module: tag == 8 && r.flag()?,
                                     modules: match tag == 8 && r.flag()? {
-                                        true => Some(r.modules()?),
+                                        true => Some(alloc::boxed::Box::new(r.modules()?)),
                                         false => None,
                                     },
                                 })

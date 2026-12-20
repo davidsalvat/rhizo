@@ -1277,7 +1277,7 @@ fn module_rows() -> impl Strategy<Value = Body> {
                 bytes(),
                 limits(),
                 any::<bool>(),
-                proptest::option::of(crate::cell::cell_requests::modules()),
+                proptest::option::of(crate::cell::cell_requests::modules().prop_map(Box::new)),
             )),
         )
             .prop_map(|(id, image, state, tree)| CellInfo {
@@ -1647,7 +1647,7 @@ fn list_modules_are_an_addition_to_version_5() {
             flags: 0,
         }],
     };
-    let delegated = list(vec![row(true, Some(policy)), row(false, None)]);
+    let delegated = list(vec![row(true, Some(Box::new(policy))), row(false, None)]);
     let found = host_frames(&delegated.encode_as(VERSION, 12));
     assert_eq!(found[0].payload[8], 8, "tag 8");
     assert_eq!(Message::decode(&found[0]), Ok(delegated.clone()));

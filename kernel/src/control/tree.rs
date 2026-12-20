@@ -78,14 +78,14 @@ fn wire_limits(l: cap::Limits) -> wire::Limits {
 }
 
 /// A module policy on the wire, `None` for the empty one (version 5).
-fn wire_modules(p: &cap::modules::Policy) -> Option<wire::cell::Modules> {
+fn wire_modules(p: &cap::modules::Policy) -> Option<alloc::boxed::Box<wire::cell::Modules>> {
     use wire::cell::{Allow, allow};
     if p.is_empty() {
         return None;
     }
     let b = p.budget();
     let bit = |on: bool, bit: u8| if on { bit } else { 0 };
-    Some(wire::cell::Modules {
+    Some(alloc::boxed::Box::new(wire::cell::Modules {
         children: b.children,
         memory: b.memory,
         cpu_ns: b.cpu_ns,
@@ -105,7 +105,7 @@ fn wire_modules(p: &cap::modules::Policy) -> Option<wire::cell::Modules> {
                     | bit(e.unsigned, allow::UNSIGNED),
             })
             .collect(),
-    })
+    }))
 }
 
 /// The tree's egress policy from the wire's: each rule checked, with the
