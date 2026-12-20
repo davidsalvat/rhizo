@@ -19,6 +19,9 @@ Commands:
       --accel <auto|kvm|tcg> QEMU acceleration (default auto)
       --kernel <path>        A control kernel already built (default: build
                              it with `cargo xtask`)
+      --accelerator <spec>   Register an accelerator the VM's broker serves,
+                             which `run --accel` gives cells handles on
+                             (protocol 6): fake (the deterministic engine)
       --pin                  Each vCPU on a host core of its own (QEMU,
                              Cloud Hypervisor), for exclusive CPU sets
                              The deny floor no egress policy reaches holds
@@ -54,6 +57,13 @@ Commands:
       --cpu-weight <n>       CPU weight among its siblings (1 to 10000)
       --cpu-max <cpus>       CPU cap of its subtree (1.5)
       --llm <url>            The model endpoint `--egress model` names
+                             An accelerator handle (protocol 6):
+      --accel <name>:<r,..>  On accelerator <name> with rights infer,
+                             compute, stats, as /run/rhizo/accel/<label>
+      --accel-label <name>   Its label (default chat)
+      --accel-mem <size>     Device memory it reserves (default 256M)
+      --accel-time <pct>     Share of device time (default 100%)
+      --accel-sessions <n>   Sessions open at once (default 4)
   run python-agent --llm <url> --model <name> [--turns <n>] [--transcript]
                              The CPython agent against an OpenAI-compatible
                              model: suspended and resumed after every turn,
@@ -131,6 +141,9 @@ Commands:
   snapshot upgrade <in> <out>
                              Convert a file saved by an older kernel (one
                              format version before) to the current version
+  accel ls                   List the accelerators, the handles the host
+                             granted on them, their domains, budgets and
+                             open sessions (protocol 6)
   accel serve [options]      Run an accelerator broker until interrupted
       --engine <e>           fake (deterministic, no model), llama (a
                              llama-server; needs --server and --model), or
@@ -168,6 +181,17 @@ pub struct Up {
     pub pin: bool,
     /// The deny floor (`--model`, `--deny`, `--allow-host-port`).
     pub floor: crate::floor::Options,
+    /// The accelerator registered once the VM is up (`--accelerator`).
+    pub accelerator: Option<String>,
+}
+
+/// An accelerator handle `run` gives its cell (`--accel`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunAccel {
+    pub name: String,
+    pub rights: u16,
+    pub label: String,
+    pub budget: rhizo_control::AccelBudget,
 }
 
 /// Contents of a `--file`.
@@ -201,6 +225,8 @@ pub struct Run {
     pub transcript: bool,
     /// Where the cell goes in the tree (protocol 4).
     pub place: Place,
+    /// An accelerator handle it holds from its start (protocol 6).
+    pub accel: Option<RunAccel>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,6 +325,8 @@ pub enum Command {
     },
     /// `accel serve`: the accelerator broker.
     AccelServe(AccelServe),
+    /// `accel ls`.
+    AccelLs,
     Help,
 }
 
@@ -621,7 +649,8 @@ fn binds(args: &[String]) -> Result<(Vec<String>, Binds), String> {
     Ok((rest, bind))
 }
 
-/// Rights by name, those of `kind` (`cell` or `channel`) only.
+/// Rights by name, those of `kind` (`cell`, `channel` or `accelerator`)
+/// only.
 fn rights(kind: &str, value: &str) -> Result<u16, String> {
     use rhizo_control::rights::*;
     let names: &[(&str, u16)] = match kind {
@@ -631,6 +660,7 @@ fn rights(kind: &str, value: &str) -> Result<u16, String> {
             ("message", MESSAGE),
             ("control", CONTROL),
         ],
+        "accelerator" => &[("infer", INFER), ("compute", COMPUTE), ("stats", STATS)],
         _ => &[("send", SEND), ("receive", RECEIVE), ("carry", CARRY)],
     };
     let mut bits = 0;
@@ -727,8 +757,10 @@ fn parse_accel(args: &[String]) -> Result<Command, String> {
     const USAGE: &str = "usage: rhizo accel serve [--engine fake|llama|api] [--listen <addr>] \
                          [--mem <size>] [--server <url> --model <file|name>] \
                          [--api-key-env <var>] [--lifetime short|long]";
-    let Some(("serve", rest)) = args.split_first().map(|(sub, rest)| (sub.as_str(), rest)) else {
-        return Err(USAGE.into());
+    let rest = match args.split_first().map(|(sub, rest)| (sub.as_str(), rest)) {
+        Some(("serve", rest)) => rest,
+        Some(("ls", [])) => return Ok(Command::AccelLs),
+        _ => return Err(USAGE.into()),
     };
     let (mut listen, mut engine) = ("127.0.0.1:7070".to_string(), "fake".to_string());
     let (mut mem, mut server, mut model) = (1u64 << 30, None, None);
@@ -780,6 +812,7 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
         kernel: None,
         pin: false,
         floor: crate::floor::Options::default(),
+        accelerator: None,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -795,6 +828,13 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
             "--cpus" => up.cpus = number("--cpus", value)?,
             "--accel" => up.accel = Accel::parse(value)?,
             "--kernel" => up.kernel = Some(PathBuf::from(value)),
+            "--accelerator" if value == "fake" => up.accelerator = Some(value.clone()),
+            "--accelerator" => {
+                return Err(format!(
+                    "--accelerator {value}: only `fake` for now (the other engines through \
+                     `rhizo accel serve`, phase B)"
+                ));
+            }
             other if up.floor.take(other, value)? => {}
             other => return Err(format!("unknown option `{other}` for `up`")),
         }
@@ -836,6 +876,13 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
         turns: 3,
         ..Run::default()
     };
+    let (mut accel, mut label) = (None, String::from("chat"));
+    let mut budget = rhizo_control::AccelBudget {
+        mem: 256 << 20,
+        kv_host: 0,
+        time: 1000,
+        sessions: 4,
+    };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = |flag: &str| {
@@ -847,6 +894,27 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
             "--" => {
                 run.args.extend(it.by_ref().cloned());
                 break;
+            }
+            "--accel" => {
+                let spec = value("--accel")?;
+                let (name, r) = spec
+                    .split_once(':')
+                    .filter(|(name, _)| !name.is_empty())
+                    .ok_or_else(|| format!("--accel {spec}: expected NAME:RIGHTS"))?;
+                accel = Some((name.to_string(), rights("accelerator", r)?));
+            }
+            "--accel-label" => label = value("--accel-label")?,
+            "--accel-mem" => budget.mem = crate::tree::size(&value("--accel-mem")?)?,
+            "--accel-sessions" => {
+                budget.sessions = number("--accel-sessions", &value("--accel-sessions")?)?;
+            }
+            "--accel-time" => {
+                let text = value("--accel-time")?;
+                let pct: u32 = number("--accel-time", text.trim_end_matches('%'))?;
+                if pct == 0 || pct > 100 {
+                    return Err(format!("--accel-time {text}: a share from 1% to 100%"));
+                }
+                budget.time = pct * 10;
             }
             "--detach" | "-d" => run.detach = true,
             "--transcript" => run.transcript = true,
@@ -887,6 +955,12 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
     if run.template.is_empty() {
         return Err("usage: rhizo run <template> [options] [-- args...]".into());
     }
+    run.accel = accel.map(|(name, rights)| RunAccel {
+        name,
+        rights,
+        label,
+        budget,
+    });
     if run.template == "python-agent" {
         if run.llm.is_none() || run.model.is_none() {
             return Err("python-agent needs --llm http://HOST:PORT and --model NAME".into());
@@ -1073,6 +1147,58 @@ mod tests {
         assert!(parse_words("teleport 1").is_err());
     }
 
+    /// `up --accelerator` and `run --accel` (protocol 6): the handle's
+    /// rights by name, its label, and its budget with defaults.
+    #[test]
+    fn accelerators_take_their_options() {
+        let Command::Up(up) = command("up --accelerator fake") else {
+            panic!("not up");
+        };
+        assert_eq!(up.accelerator.as_deref(), Some("fake"));
+        assert!(parse_words("up --accelerator gpu0").is_err());
+        let Command::Run(run) = command(
+            "run accel --accel fake:infer,stats --accel-mem 1G --accel-time 50% \
+             --accel-sessions 2 -- chat",
+        ) else {
+            panic!("not run");
+        };
+        let accel = run.accel.expect("a handle");
+        assert_eq!(accel.name, "fake");
+        assert_eq!(
+            accel.rights,
+            rhizo_control::rights::INFER | rhizo_control::rights::STATS
+        );
+        assert_eq!(accel.label, "chat");
+        assert_eq!(
+            accel.budget,
+            rhizo_control::AccelBudget {
+                mem: 1 << 30,
+                kv_host: 0,
+                time: 500,
+                sessions: 2,
+            }
+        );
+        assert_eq!(run.args, ["chat"]);
+        let Command::Run(run) = command("run accel --accel fake:infer --accel-label a") else {
+            panic!("not run");
+        };
+        let accel = run.accel.expect("a handle");
+        assert_eq!((accel.label.as_str(), accel.budget.mem), ("a", 256 << 20));
+        let Command::Run(run) = command("run hello") else {
+            panic!("not run");
+        };
+        assert_eq!(run.accel, None, "no handle unless asked");
+        for bad in [
+            "run accel --accel fake",
+            "run accel --accel :infer",
+            "run accel --accel fake:observe",
+            "run accel --accel fake:infer --accel-time 0%",
+            "run accel --accel fake:infer --accel-time 150%",
+        ] {
+            assert!(parse_words(bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn accel_serve_parses_its_engines() {
         assert_eq!(
@@ -1134,7 +1260,8 @@ mod tests {
             .is_err()
         );
         assert!(parse_words("accel serve --mem").is_err());
-        assert!(parse_words("accel ls").is_err());
+        assert_eq!(command("accel ls"), Command::AccelLs);
+        assert!(parse_words("accel ls -l").is_err());
     }
 
     /// `publish` and `withdraw` name a template; only `--attest` follows.

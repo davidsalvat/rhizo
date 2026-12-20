@@ -104,6 +104,7 @@ impl Server {
             let what = match row.object {
                 Held::Cell(c) => format!("a handle on cell {c}"),
                 Held::Endpoint(e) => format!("end {} of channel {}", e & 1, e >> 1),
+                Held::Accel(a) => format!("accelerator {a}"),
             };
             let detail = format!(
                 "grant {}: {what}, rights {:#x}, label `{}`",
@@ -186,8 +187,8 @@ impl Server {
         Ok(())
     }
 
-    /// The grants `keep` picks, with the host's identifiers. An
-    /// accelerator's grants are not the host's to list here.
+    /// The grants `keep` picks, with the host's identifiers; views are
+    /// not the host's to list here.
     fn rows(&mut self, keep: impl Fn(u32, &cap::Grant) -> bool) -> Vec<GrantInfo> {
         let list = self.host.grant_list();
         list.iter()
@@ -196,7 +197,8 @@ impl Server {
                 let object = match x.object() {
                     Object::Cell(c) => Held::Cell(self.host_id(c)),
                     Object::Endpoint(e) => Held::Endpoint(e),
-                    Object::Accel(_) | Object::View(_) => return None,
+                    Object::Accel(a) => Held::Accel(a),
+                    Object::View(_) => return None,
                 };
                 let grantor = match x.grantor() {
                     cap::HOST => 0,

@@ -151,9 +151,9 @@ mod tests {
                 request: Box::new(Request::KillTree(9))
             })
         );
-        // A version-4 client's request is scoped too, in its version.
-        let v4 = Request::Kill(9).encode_as(PREVIOUS, 8).unwrap();
-        let Wrapped::On(bytes) = wrap(&frame(&v4), 3) else {
+        // A version-5 client's request is scoped too, in its version.
+        let v5 = Request::Kill(9).encode_as(PREVIOUS, 8).unwrap();
+        let Wrapped::On(bytes) = wrap(&frame(&v5), 3) else {
             panic!("not sent on");
         };
         assert_eq!(frame(&bytes).version, PREVIOUS);
