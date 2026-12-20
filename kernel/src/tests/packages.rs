@@ -320,7 +320,8 @@ fn draws(files: &rhizo_fs::Fs) {
                 cpu_ns: u64::MAX,
                 sockets: 8,
             };
-            let policy = Policy::new(budget, Approver::Host, &[entry.clone()]).expect("a policy");
+            let policy = Policy::new(budget, Approver::Host, core::slice::from_ref(&entry))
+                .expect("a policy");
             host.set_modules(agent, policy).expect("a module policy");
             host.grant_kernel(agent, kernel::MODULES)
                 .expect("kernel endpoint");
