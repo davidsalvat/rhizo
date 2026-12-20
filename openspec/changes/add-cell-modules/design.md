@@ -578,7 +578,12 @@ The manifest (TOML, stored canonically: keys sorted, no comments) holds:
 
 **Signatures** use the minisign format: Ed25519 over the BLAKE2b-512 of the
 whole file. Its trusted comment repeats `name@version` and the digest of
-the base. Operators can therefore sign and check modules with the
+the base. (Task 2.1, decided by the coordinator: the trusted comment is
+`name@version`, then `base:<digest>` when there is a base, words after
+it left for D4a's signing time. The canonical TOML has string and
+unsigned integer values only, top-level keys then tables, each sorted,
+one blank line before a table. Key identifiers are minisign's key
+numbers as 16 hexadecimal digits, digests 128.) Operators can therefore sign and check modules with the
 `minisign` tool itself, and `rhizo` only has to verify.
 
 **Keys stay on the host. Cells never hold keys, and neither does the
@@ -692,7 +697,11 @@ lost one.
 - `ed25519-dalek` (BSD-3-Clause), to verify signatures;
 - `blake2` (MIT or Apache-2.0), for the prehash.
 
-Both are permissive and checked by `cargo deny`.
+Both are permissive and checked by `cargo deny`. `unicode-ident` (Unicode-3.0, permissive and
+OSI-approved) comes with them only at build time, through the proc-macro
+`curve25519-dalek-derive` that `curve25519-dalek` uses on x86_64 whatever
+its features (only a `--cfg` of its own avoids it); `deny.toml` allows the
+licence, decided by the coordinator. It is never in the kernel.
 
 ## D5. The builder cell, the only way into the catalogue
 
