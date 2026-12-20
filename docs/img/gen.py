@@ -5,7 +5,7 @@ benchmark run, so the charts agree with the README's generated tables:
     python3 docs/img/gen.py bench-results.json [bench-results-aarch64.json]
 
 `bench-results.json` is what `cargo xtask bench --output` writes (CI
-publishes it as the `bench-results-N` annotations); regenerate the tables
+publishes it as the `bench-results` artifact); regenerate the tables
 from the same file with `cargo xtask bench --from bench-results.json
 --readme`. Figures use the Firecracker column; ranges span every VMM.
 

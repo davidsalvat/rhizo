@@ -5,7 +5,7 @@ name: bench
 # on each push to main and every night. Pull requests are gated on
 # instruction counts only (ci.yml). A failing gate opens or updates an issue
 # naming the metrics, the run and the commits since the last green run. The
-# README's tables come from this workflow's `bench-results-N` annotations.
+# README's tables come from this workflow's `bench-results` artifact.
 on:
   push:
     branches: [main]
@@ -89,58 +89,24 @@ jobs:
           path: target/cpython
           key: cpython-${{ runner.arch }}-${{ hashFiles('xtask/src/cpython.rs', 'xtask/src/packages.rs') }}
 
-      - name: Publish results
-        # Annotations are cut at 4 KB and GitHub keeps 10 per step: the
-        # medians, then the full results as compact JSON (indented, they
-        # took more than 39 pieces and lost their end) in numbered pieces
-        # of 3000 bytes, ten per step (the steps below).
+      - name: Publish the medians
+        # One line on the run's page; the full results are the artifact.
         if: always()
         run: |
           if [ -f bench-results.json ]; then
             echo "::notice title=bench-medians::$(jq -r '.metrics[] | "\(.name)/\(.guest)/\(.vmm // "-")=\(.median)"' bench-results.json | tr '\n' ' ')"
-            jq -c . bench-results.json | tr -d '\n' | fold -w 3000 | nl -nln -w1 -s' ' > bench-pieces.txt
-            sed -n '1,9p' bench-pieces.txt | while IFS= read -r line; do
-              echo "::notice title=bench-results-${line%% *}::${line#* }"
-            done
           fi
-      - name: Publish results (pieces 10 to 19)
+      - name: Keep the results
+        # The whole file, whatever its size (change
+        # `bench-results-artifact`): as annotations in pieces of 3000
+        # bytes it reached GitHub's 50 per job and lost its end.
         if: always()
-        run: |
-          if [ -f bench-pieces.txt ]; then
-            sed -n '10,19p' bench-pieces.txt | while IFS= read -r line; do
-              echo "::notice title=bench-results-${line%% *}::${line#* }"
-            done
-          fi
-      - name: Publish results (pieces 20 to 29)
-        if: always()
-        run: |
-          if [ -f bench-pieces.txt ]; then
-            sed -n '20,29p' bench-pieces.txt | while IFS= read -r line; do
-              echo "::notice title=bench-results-${line%% *}::${line#* }"
-            done
-          fi
-      - name: Publish results (pieces 30 to 39)
-        if: always()
-        run: |
-          if [ -f bench-pieces.txt ]; then
-            sed -n '30,39p' bench-pieces.txt | while IFS= read -r line; do
-              echo "::notice title=bench-results-${line%% *}::${line#* }"
-            done
-          fi
-      - name: Publish results (pieces 40 to 49)
-        # The `runner` object comes after `metrics` in the compact JSON,
-        # and main's results already reached 40 pieces.
-        if: always()
-        run: |
-          if [ -f bench-pieces.txt ]; then
-            sed -n '40,49p' bench-pieces.txt | while IFS= read -r line; do
-              echo "::notice title=bench-results-${line%% *}::${line#* }"
-            done
-            [ "$(wc -l < bench-pieces.txt)" -le 49 ] || echo "::warning title=bench-results::more than 49 pieces; add a publishing step"
-          fi
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: bench-results.json
+          if-no-files-found: ignore
       - name: Publish the runner
-        # A step of its own: GitHub keeps 10 annotations per step, and the
-        # first publishing step already has ten.
         if: always()
         run: |
           if [ -f bench-results.json ]; then

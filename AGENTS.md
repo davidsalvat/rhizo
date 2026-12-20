@@ -33,8 +33,8 @@ This repository uses spec-driven development with
   so its deltas are folded into `openspec/specs/`.
 - The archive pull request of a change that completes a milestone or adds a
   headline metric also brings the README up to date: take one benchmark run
-  (`bench-results.json`, from the `bench-results-N` annotations of a `bench`
-  workflow run on main), run
+  (`bench-results.json`, the `bench-results` artifact of a `bench`
+  workflow run on main: `gh run download <run> -n bench-results`), run
   `python3 docs/img/gen.py <it>` for the graphics and
   `cargo xtask bench --from <it> --readme` for the tables, and check every
   changed image in light and dark themes (no clipped or overlapping text).

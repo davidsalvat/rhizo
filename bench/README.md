@@ -490,10 +490,11 @@ environment's timing threshold, or the check fails.
 
 A class is learned from at least five runs on it, all of one code (a
 change that moved a metric in between makes its old runs wrong
-references), each given with its own `--from`:
+references), each run's `bench-results` artifact (`gh run download <run>
+-n bench-results -D r1`) given with its own `--from`:
 
 ```bash
-cargo xtask bench --env ci --learn-class <class> --from r1.json --from r2.json ... --from r5.json
+cargo xtask bench --env ci --learn-class <class> --from r1/bench-results.json ... --from r5/bench-results.json
 ```
 
 It replaces `classes.ci.<class>` with the medians over the runs, except
@@ -575,7 +576,7 @@ cargo xtask --arch aarch64 bench --icount-only --env ci-arm --check --output ben
 the same instruction counts as x86_64's, on `qemu-virt-icount`, gated at
 +2 % against the `ci-arm` baseline (breakdowns and lock waits ungated). It
 publishes them as `bench-aarch64-medians` and `bench-aarch64-results-N`
-annotations, apart from the x86_64 `bench-results-N` of `bench.yml`.
+annotations, apart from the x86_64 `bench-results` artifact of `bench.yml`.
 
 Each `-icount` run keeps what the kernel printed within its 60 s limit
 (`RUN_TIMEOUT`). Emulated on the ARM runner, the AArch64 run reaches that
@@ -637,12 +638,17 @@ A baseline changes only on purpose, in a pull request that explains why:
 cargo xtask bench --env dedicated --update-baseline
 ```
 
-CI publishes its measured results as annotations named `bench-results-N`
-on the `bench` job of the `bench` workflow (runs on main, nightly); to adopt
-them as the `ci` baseline, join them in order into a file and run:
+CI publishes its measured results as the artifact `bench-results` of the
+`bench` workflow (runs on main, nightly; the whole `bench-results.json`,
+also when the gate fails). Take one run's and adopt it as the `ci`
+baseline:
 
 ```bash
-cargo xtask bench --from results.json --env ci --update-baseline
+gh run download <run> -n bench-results
+```
+
+```bash
+cargo xtask bench --from bench-results.json --env ci --update-baseline
 ```
 
 The `icount-aarch64` job's `bench-aarch64-results-N` annotations (take a
@@ -653,10 +659,10 @@ cargo xtask bench --from results-aarch64.json --env ci-arm --update-baseline
 ```
 
 The baselines of a new runner class come from one run on that class
-(its `bench-results-N` annotations joined, as above):
+(its `bench-results` artifact, as above):
 
 ```bash
-cargo xtask bench --from results.json --env ci --update-baseline --class <class>
+cargo xtask bench --from bench-results.json --env ci --update-baseline --class <class>
 ```
 
 This writes `classes.ci.<class>`: the run's timings that the default `ci`
