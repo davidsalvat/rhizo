@@ -12,6 +12,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(files_count_in_the_memory_limit),
     ktest_case!(a_reserved_root_keeps_its_memory),
     ktest_case!(kernel_endpoint_requests),
+    ktest_case!(children_spawned_from_inside),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -321,7 +322,100 @@ fn asks() {
     );
     assert_eq!(
         ended(&host, denied),
-        (Ending::Exit(0), "kernel 0\nchannel 13\n".into())
+        (Ending::Exit(0), "kernel 0\nchannel 13\nspawn 13\n".into())
+    );
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-hierarchy`, "Child spawned from inside" (task 4.2, design
+/// D13 and D14): a cell forks itself into a child of 16 MiB and egress
+/// `none` passing one channel end, and starts a program from its files;
+/// each is its child, the fork holds only the end passed and the channel
+/// asked for (not its kernel endpoint, nor the end it was not given), and
+/// the parent holds a control handle on it. A label in use, wider egress
+/// and a program not in its files are refused; a cell without the spawn
+/// right makes no child. Everything comes back when they end.
+fn children_spawned_from_inside() {
+    spawns();
+    let before = memory_balance();
+    spawns();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// One round of [`children_spawned_from_inside`].
+fn spawns() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let mut files = rhizo_fs::Fs::new();
+    files
+        .put_file(b"/hello", crate::cell::test_image("hello"))
+        .expect("a program in its files");
+    let asker = host
+        .spawn_with_files(
+            crate::cell::test_image("asker"),
+            &[b"asker", b"spawn"],
+            files,
+            true,
+            false,
+        )
+        .expect("spawn asker");
+    let budget = Quota {
+        memory: 48 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(asker, budget, 4), "a budget for children");
+    host.grant_kernel(asker, kernel::ALL)
+        .expect("kernel endpoint");
+    let denied = spawn(&mut host, "asker", &[b"denied"]);
+    host.grant_kernel(denied, kernel::CHANNEL)
+        .expect("kernel endpoint");
+    host.run(|h| {
+        h.output(asker)
+            .is_some_and(|o| o.ends_with(b"template 95\n"))
+            && h.tree().children(asker).next().is_none()
+            && h.finished(denied).is_some()
+    });
+    assert_eq!(
+        ended(&host, denied),
+        (Ending::Exit(0), "kernel 0\nchannel 0\nspawn 13\n".into()),
+        "no child without the right"
+    );
+    let mut children: Vec<_> = host
+        .take_finished()
+        .into_iter()
+        .filter(|f| f.id != denied)
+        .collect();
+    children.sort_by_key(|f| f.id);
+    let theirs: Vec<_> = children
+        .iter()
+        .map(|f| {
+            (
+                f.ending,
+                alloc::string::String::from_utf8_lossy(&f.output).into_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        theirs,
+        [
+            (
+                Ending::Exit(0),
+                "child 2\nchild kernel 2\nold write 32\n".into()
+            ),
+            (Ending::Exit(0), "hello from a cell\n".into()),
+        ]
+    );
+    assert!(host.kill(asker));
+    host.run(|_| false);
+    assert_eq!(
+        ended(&host, asker),
+        (
+            Ending::Killed,
+            "kernel 0\nfork 0 2\ngift gift\nup hi\ncontrol 0\nprogram 0 3\n\
+             again 17\nwider 13\nmissing 2\ntemplate 95\n"
+                .into()
+        )
     );
     assert!(host.tree().is_empty());
 }

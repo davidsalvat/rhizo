@@ -44,6 +44,7 @@ mod agent;
 mod asks;
 #[cfg(feature = "bench-cell")]
 mod bench;
+mod children;
 mod fault;
 mod files;
 mod fp;
@@ -71,7 +72,7 @@ mod views;
 
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use agent::*;
-use asks::*;
+use asks::{ASKED, asked};
 #[cfg(feature = "bench-cell")]
 pub use bench::*;
 use fault::*;

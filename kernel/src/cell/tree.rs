@@ -89,6 +89,57 @@ impl Host {
         true
     }
 
+    /// Enters `child`, made at live cell `parent`'s request and not yet run,
+    /// as its child with `spec` (design D14 of `add-cell-hierarchy`, a cell
+    /// asking for a child): its limits carved from the parent's free
+    /// budget, its policies within the parent's, and the exposure check
+    /// passed (design D8). It takes its number and domain there, and its
+    /// quota from its limits; a cell that never ran (`fresh`) numbers its
+    /// thread the same. Refused as the tree refuses it, changing nothing.
+    pub(super) fn enter_child(
+        &mut self,
+        child: &mut Live,
+        parent: u32,
+        spec: Spec,
+        fresh: bool,
+    ) -> Result<(), TreeError> {
+        let id = child.cell.id;
+        let used = self.usage(parent);
+        self.tree_mut(|t| t.add_child(id, parent, spec, Actor::Cell(parent), &|_| used))?;
+        let tree = self.tree.get();
+        let (Some(n), Some(own)) = (tree.get(id), tree.own(id)) else {
+            unreachable!("just entered");
+        };
+        let (pid, domain) = (n.pid(), n.domain());
+        if !self.handles_admit(tree, &[id]) {
+            self.leave_child(id);
+            return Err(TreeError::Denied);
+        }
+        let cell = &mut child.cell;
+        match fresh {
+            true => cell.renumber(pid),
+            false => cell.pid = pid,
+        }
+        cell.domain = domain;
+        let q = &mut cell.quota;
+        (q.memory, q.cpu_ns, q.sockets) = (own.memory, own.cpu_ns, own.sockets);
+        let q = cell.quota;
+        child.frames.set_limit(q.frames());
+        child.fs.set_limits(q.files() as usize, q.sockets as usize);
+        self.sync_up(parent);
+        self.reshare_if_by_weight();
+        Ok(())
+    }
+
+    /// Takes cell `id`, entered by [`enter_child`](Self::enter_child) and
+    /// never run, out of the tree again, giving its parent its budget back.
+    pub(super) fn leave_child(&mut self, id: u32) {
+        let parent = self.tree.get().get(id).map_or(HOST, |n| n.parent());
+        let _ = self.tree_mut(|t| t.end(id, &mut fresh_domain)); // a leaf
+        self.sync_up(parent);
+        self.reshare_if_by_weight();
+    }
+
     /// Enters `copies`, made from cell `source` and not yet run, as its
     /// siblings (design D13): all, or none and `false`. They keep their
     /// threads' identifiers and take new numbers in their domain, never the
