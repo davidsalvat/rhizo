@@ -72,7 +72,6 @@
 
 extern crate alloc;
 
-use alloc::vec;
 use alloc::vec::Vec;
 use rhizo_cell::elf::Machine;
 use rhizo_cell::quota::Quota;
