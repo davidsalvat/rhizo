@@ -58,8 +58,8 @@
 //!   (`third E`); prints `done` and sleeps until the host wakes it, then
 //!   prints `dropped E` for `python` once more, and sleeps until it is
 //!   ended.
-//! - `approver` (task 1.3 of `add-cell-modules`): asks for the approval
-//!   requests of its children, printing `approvals E`, and again
+//! - `approver` (task 1.3 of `add-cell-modules`): sleeps until the host
+//!   wakes it, then asks for the approval requests of its children, printing `approvals E`, and again
 //!   (`again E`); then for each of three requests it reads on
 //!   `/run/rhizo/approvals` prints `asked M V L C` (the module, version,
 //!   label and requester), approves the first (`yes E`), denies the second
@@ -69,6 +69,8 @@
 //!   (`second E`), then sends two adds at once, `c` and `d`, printing the
 //!   answers as they come (`busy E`, then `third E`); prints `done` and
 //!   sleeps until it is ended.
+//! - `once` (task 1.3): adds `python` as `a` (`first E`), prints `done`
+//!   and sleeps until it is ended.
 //! - `root` (task 1.3): adds `net` as `n` (`net 0 P`), then `net` as `m`,
 //!   printing `again E` once answered, and sleeps until it is ended.
 //! - `child` (task 4.4, `cell.child_spawn_us`): sleeps until the host
@@ -726,6 +728,7 @@ fn answer(id: u32, approve: bool) -> Payload {
 
 fn approver() -> i32 {
     let k = open_kernel();
+    rhizo_cells::sleep_ns(3_600_000_000_000);
     line(b"approvals", ask(k, APPROVALS, &[], &[]).0);
     line(b"again", ask(k, APPROVALS, &[], &[]).0);
     let path = b"/run/rhizo/approvals\0";
@@ -757,6 +760,15 @@ fn asks() -> i32 {
     send(k, ADD, add(b"python", b"", b"d").get(), &[]);
     line(b"busy", reply(k).0);
     line(b"third", reply(k).0);
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
+fn once() -> i32 {
+    let k = open_kernel();
+    done(k, b"first", ADD, add(b"python", b"", b"a").get());
     print(b"done\n");
     loop {
         rhizo_cells::sleep_ns(1_000_000_000);
@@ -815,6 +827,7 @@ fn main() -> i32 {
         Some(b"modules") => modules(),
         Some(b"approver") => approver(),
         Some(b"asks") => asks(),
+        Some(b"once") => once(),
         Some(b"root") => root(),
         _ => 2,
     }

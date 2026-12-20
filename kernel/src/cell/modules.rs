@@ -260,8 +260,8 @@ impl Host {
     /// Answers `add` `request` from cell `by`: the module child's number,
     /// the error number that refused it, or [`WAITS`] while it waits for
     /// its approver: the operator for a root or a policy naming the host,
-    /// else the parent through its `approvals` channel (`EACCES` if it has
-    /// none). One add waits per cell (`EBUSY`).
+    /// else the parent through its `approvals` channel, shown it once it
+    /// asks for one if it has none yet. One add waits per cell (`EBUSY`).
     #[inline(never)]
     pub(super) fn request_add(&mut self, by: u32, request: u32, a: &Add) -> Result<u32, u16> {
         let mut approval = match self.add_for(by, a, false) {
@@ -281,34 +281,26 @@ impl Host {
             (true, _) | (_, rhizo_cap::modules::Approver::Host) => HOST,
             (false, rhizo_cap::modules::Approver::Parent) => n.parent(),
         };
-        let pid = n.pid();
-        let x = self.approvals_mut();
-        let id = x.next;
-        if approver != HOST {
-            let socket = x
-                .approvers
-                .iter()
-                .find(|a| a.0 == approver)
-                .ok_or(EACCES)?
-                .1;
-            let shown = Approval {
-                cell: pid,
-                ..approval.clone()
-            };
-            let sent = with_net(|net| net.send_message(socket, &shown.encode(id), &[]));
-            sent.map_err(|_| EAGAIN)?;
-        }
         approval.cell = by;
-        x.next = x.next.wrapping_add(1).max(1);
-        x.pending.push(Pending {
-            id,
+        let x = self.approvals_mut();
+        let p = Pending {
+            id: x.next,
             cell: by,
             request,
             add: a.clone(),
             approver,
             asked: now_ns(),
             approval,
-        });
+        };
+        // A parent that has not asked for its channel yet is shown the add
+        // when it asks.
+        let socket = x.approvers.iter().find(|a| a.0 == approver).map(|a| a.1);
+        if let Some(socket) = socket {
+            self.show(socket, &p)?;
+        }
+        let x = self.approvals_mut();
+        x.next = x.next.wrapping_add(1).max(1);
+        x.pending.push(p);
         Err(WAITS)
     }
 
@@ -375,7 +367,34 @@ impl Host {
         }
         let x = self.approvals_mut();
         x.approvers.push((by, k));
+        // The adds that waited for it to ask, in the order they came.
+        let mut waited: Vec<(u64, u32)> = x
+            .pending
+            .iter()
+            .filter(|p| p.approver == by)
+            .map(|p| (p.asked, p.id))
+            .collect();
+        waited.sort_unstable();
+        for (_, id) in waited {
+            let p = self.take_pending(|p| p.id == id).expect("waiting");
+            match self.show(k, &p) {
+                Ok(()) => self.approvals_mut().pending.push(p),
+                Err(e) => reply(&p, Err(e)),
+            }
+        }
         Ok(())
+    }
+
+    /// Shows waiting add `p` on the approver's channel through the
+    /// kernel's end `socket`, the requester by its number in the
+    /// approver's domain: `EAGAIN` if the channel is full.
+    fn show(&self, socket: u32, p: &Pending) -> Result<(), u16> {
+        let pid = self.tree.get().get(p.cell).ok_or(ENOENT)?.pid();
+        let shown = Approval {
+            cell: pid,
+            ..p.approval.clone()
+        };
+        with_net(|net| net.send_message(socket, &shown.encode(p.id), &[])).map_err(|_| EAGAIN)
     }
 
     /// Cell `by` answers approval request `id` it received: `ENOENT` if

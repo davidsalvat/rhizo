@@ -214,8 +214,13 @@ and `rhizo approve` follow in the second):
   refused with `EACCES`, one past its deadline with `ETIMEDOUT`, and one
   whose requester is suspended or whose approver ends or is suspended
   with `ECANCELED`. A policy naming the parent as approver, under a
-  parent with no `approvals` channel, has its sensitive adds refused with
-  `EACCES`.
+  parent with no `approvals` channel yet, has its sensitive adds wait
+  all the same (the spec has them wait for the approver, with no
+  exception): the parent is sent them, in the order they came, when it
+  asks for its channel, and one it never asks for is refused at its
+  deadline. (Refusing them with `EACCES`, as first written here,
+  contradicted the spec.) A request that does not fit on the channel
+  then is refused with `EAGAIN`.
 - Adds for the operator wait in the kernel's list of approvals, which
   the host reads and answers; deadlines are looked at by the boot CPU
   when it polls the network card (every millisecond at most) or before

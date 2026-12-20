@@ -162,13 +162,13 @@ const TWO: Budget = Budget {
 
 /// Spec `cell-modules`, "Approval of sensitive modules" (task 1.3, design
 /// D2): a cell whose policy names its parent as approver adds `python`,
-/// marked `ask`, three times; the parent, which asked for its children's
-/// approval requests, approves the first, denies the second and leaves the
-/// third, which is refused at its deadline. A second add while one waits
-/// is refused at once, and so is a second `approvals` channel or an
-/// answer to no request. Under a parent that never asked for approval
-/// requests, every such add is refused. Everything comes back when they
-/// end.
+/// marked `ask`, three times; the parent, which asks for its children's
+/// approval requests only once the first add waits, is shown it then,
+/// approves it, denies the second and leaves the third, which is refused
+/// at its deadline. A second add while one waits is refused at once, and
+/// so is a second `approvals` channel or an answer to no request. Under a
+/// parent that never asks for approval requests, an add waits until its
+/// deadline. Everything comes back when they end.
 fn module_approvals() {
     approvals();
     let before = memory_balance();
@@ -202,14 +202,13 @@ fn approvals() {
     host.set_modules(parent, policy(TWO)).expect("its policy");
     host.grant_kernel(parent, kernel::SPAWN)
         .expect("kernel endpoint");
-    // The parent listens before its child asks: an add with no channel
-    // yet would be refused (EACCES).
-    host.run(|h| h.output(parent).is_some_and(|o| o.ends_with(b"again 17\n")));
+    // The parent starts, then sleeps before asking for its channel.
+    host.run(|h| h.asleep(parent));
     let agent = spawn(&mut host, "asker", &[b"asks"]);
     let silent = idle(&mut host);
     assert!(host.set_limits(silent, limits, 8));
     host.set_modules(silent, policy(TWO)).expect("its policy");
-    let unheard = spawn(&mut host, "asker", &[b"asks"]);
+    let unheard = spawn(&mut host, "asker", &[b"once"]);
     let spec = Spec {
         limits: Limits {
             memory: 32 * MIB,
@@ -233,12 +232,18 @@ fn approvals() {
     host.load_module(echo, b"python", b"3.13", false, Egress::None, MIN)
         .expect("a module");
     let done = |h: &mut Host, id| h.output(id).is_some_and(|o| o.ends_with(b"done\n"));
+    // The first add waits for a parent that has not asked for its
+    // channel; woken, the parent asks and is shown it.
+    let asked = |h: &mut Host, id| h.waits(id) && h.output(id) == Some(b"kernel 0\n".as_slice());
+    host.run(|h| h.asleep(parent) && asked(h, agent) && asked(h, unheard));
+    assert!(host.wake(parent));
     // The third add waits until the approver is done with the others and
-    // the fourth was refused; then its deadline passes.
+    // the fourth was refused; then its deadline passes, and so does the
+    // one under the parent that never asks.
     let busy = |h: &mut Host| h.output(agent).is_some_and(|o| o.ends_with(b"busy 16\n"));
-    host.run(|h| done(h, parent) && busy(h) && done(h, unheard));
+    host.run(|h| done(h, parent) && busy(h));
     host.set_approval_wait(0);
-    host.run(|h| done(h, agent));
+    host.run(|h| done(h, agent) && done(h, unheard));
     assert!(host.host_approvals().is_empty(), "none for the operator");
     assert_eq!(
         host.tree().children(agent).count(),
@@ -250,10 +255,7 @@ fn approvals() {
     host.run(|_| false);
     assert_eq!(
         ended(&host, unheard),
-        (
-            Ending::Killed,
-            "kernel 0\nfirst 13\nsecond 13\nbusy 13\nthird 13\ndone\n".into()
-        ),
+        (Ending::Killed, "kernel 0\nfirst 110\ndone\n".into()),
         "no approver listening"
     );
     assert_eq!(
