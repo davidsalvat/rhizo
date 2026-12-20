@@ -995,7 +995,7 @@ mod hostile {
                 prop_assert!(tree::decode(&snap.bytes[snap.tree_at() + 8..]).is_some());
                 prop_assert!((1..=10_000).contains(&t.spec.weight));
                 let most = rhizo_cap::Limits { memory: 1 << 20, cpu_ns: 5, sockets: 2, cells: 1 };
-                let placed = snap.placed(&rhizo_cap::Egress::None, &rhizo_cap::Egress::None, most).unwrap();
+                let placed = snap.placed(&rhizo_cap::Egress::None, &rhizo_cap::Egress::None, &rhizo_cap::modules::Policy::EMPTY, most).unwrap();
                 prop_assert_eq!(&placed.egress, &rhizo_cap::Egress::None);
                 prop_assert_eq!(placed.ceiling, Some(rhizo_cap::Egress::None));
                 prop_assert!(placed.limits.memory <= 1 << 20 && placed.limits.cells <= 1);
@@ -1438,7 +1438,6 @@ fn busy_spec() -> rhizo_cap::Spec {
         weight: 250,
         cpu_max: 1500,
         cpus: 0b1100,
-        // Version 13 holds no module policy (task 1.6 adds one).
         modules: rhizo_cap::modules::Policy::EMPTY,
     }
 }
@@ -1494,14 +1493,16 @@ fn tree_state_round_trip() {
     assert_eq!(again, loaded);
 }
 
-/// Recording a node's largest policies and label in a snapshot (`set_tree`,
+/// Recording a node's largest policies (egress, ceiling and, version 14,
+/// module policy) and label in a snapshot (`set_tree`,
 /// once a cell is suspended) rewrites its tree section in place: the
 /// buffer that holds its pages is never grown, which would copy them all
 /// and leave the kernel heap holding the snapshot twice (a Node.js cell
 /// with an egress rule then ran out of memory on export).
 #[test]
 fn the_largest_tree_section_is_written_in_place() {
-    use rhizo_cap::limits::{LABEL_MAX, RULES_MAX};
+    use rhizo_cap::limits::{LABEL_MAX, MODULE_ENTRIES_MAX, RULES_MAX};
+    use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy};
     use rhizo_cap::{Egress, Label, Proto, Rule};
     let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(1024));
     let c = cell::<Aarch64>(&mut mem, &mut frames);
@@ -1528,10 +1529,31 @@ fn the_largest_tree_section_is_written_in_place() {
             .map(|i| Rule::new(Proto::Tcp, [10, 1, i, 0], 32, port, port).unwrap())
             .collect()
     };
+    // The most entries, each with the longest module and version labels.
+    let long = |c: u8, i: usize| {
+        let mut b = [c; LABEL_MAX];
+        (b[0], b[1]) = (b'a' + (i % 26) as u8, b'a' + (i / 26) as u8);
+        Label::new(&b).unwrap()
+    };
+    let entries: Vec<Entry> = (0..MODULE_ENTRIES_MAX)
+        .map(|i| Entry {
+            module: long(b'm', i),
+            version: long(b'1', i),
+            caps: Caps::NONE,
+            ask: true,
+            egress_granted: false,
+            unsigned: false,
+        })
+        .collect();
+    let budget = Budget {
+        children: 1,
+        ..Budget::ZERO
+    };
     let spec = rhizo_cap::Spec {
         egress: Egress::rules(&rules(80)).unwrap(),
         ceiling: Some(Egress::rules(&rules(81)).unwrap()),
         label: Label::new(&[b'a'; LABEL_MAX]).unwrap(),
+        modules: Policy::new(budget, Approver::Parent, &entries).unwrap(),
         ..rhizo_cap::Spec::default()
     };
     let at = snap.bytes.as_ptr();
@@ -1584,7 +1606,14 @@ fn forged_tree_state_is_capped() {
         sockets: 8,
         cells: 0,
     };
-    let placed = loaded.placed(&Egress::None, &Egress::None, most).unwrap();
+    let placed = loaded
+        .placed(
+            &Egress::None,
+            &Egress::None,
+            &rhizo_cap::modules::Policy::EMPTY,
+            most,
+        )
+        .unwrap();
     assert_eq!(placed.egress, Egress::None);
     assert_eq!(placed.ceiling, Some(Egress::None));
     assert_eq!(placed.limits, most);

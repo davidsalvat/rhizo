@@ -37,18 +37,21 @@
 //!          each naming its live mount point)
 //! tree     (version 11) length u64, then the cell's place in the cell tree,
 //!          its policies, copy generation, sticky bit and wipe ranges
-//!          ([`TreeState`], laid out in `tree.rs`); always last
+//!          ([`TreeState`], laid out in `tree.rs`; version 14: the module
+//!          policy); always last
 //! ```
 //!
-//! This code writes version 13 and reads version 12 too, through
+//! This code writes version 14 and reads version 13 too, through
 //! [`upgrade`], which also converts older versions one step at a time
 //! (design D20 of `add-cell-hierarchy`), each step giving the new fields
 //! their safest values: version 10 to 11 the safest tree section (egress
 //! and ceiling `none`, the limits of its quotas, no CPU set, an unknown
 //! number and generation, and the sticky bit set: it may hold a secret),
 //! version 11 to 12 no handle, version 12 to 13 no view (a version-12
-//! file holds none, and reads the same in version 13). The kernel reads only the current and the
-//! previous version; `rhizo snapshot upgrade` converts older files.
+//! file holds none, and reads the same in version 13), version 13 to 14
+//! the empty module policy (a version-13 tree section reads as that in
+//! version 14). The kernel reads only the current and the previous
+//! version; `rhizo snapshot upgrade` converts older files.
 //!
 //! Every value is little endian; records are sorted by address.
 //!
@@ -95,10 +98,10 @@ const MAGIC: &[u8; 8] = b"RHZSNAP1";
 /// the cell a value its source cannot have seen.
 pub const UNKNOWN_GENERATION: u64 = u64::MAX;
 /// Format version written by this code.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 /// The version before it, which the kernel also reads (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u32 = 12;
+pub const PREVIOUS: u32 = 13;
 /// The oldest version [`upgrade`] converts, one version at a time.
 pub const OLDEST: u32 = 10;
 const HEADER: usize = 24;
@@ -1089,15 +1092,17 @@ impl Snapshot {
     }
 
     /// What a cell loaded from these bytes may have under a parent whose
-    /// egress and ceiling are `egress` and `ceiling` (the host's choice for
-    /// a root) and whose budget leaves `most` (spec `snapshots`, loaded
-    /// snapshots hold no authority): its egress and ceiling intersected
-    /// with those, its limits at most `most`, no CPU set; its label, CPU
-    /// weight and cap and its policy for when its parent ends as written.
+    /// egress, ceiling and module policy are `egress`, `ceiling` and
+    /// `modules` (the host's choice for a root) and whose budget leaves
+    /// `most` (spec `snapshots`, loaded snapshots hold no authority): its
+    /// egress, ceiling and module policy intersected with those, its
+    /// limits at most `most`, no CPU set; its label, CPU weight and cap and
+    /// its policy for when its parent ends as written.
     pub fn placed(
         &self,
         egress: &rhizo_cap::Egress,
         ceiling: &rhizo_cap::Egress,
+        modules: &rhizo_cap::modules::Policy,
         most: rhizo_cap::Limits,
     ) -> Result<rhizo_cap::Spec, rhizo_cap::Error> {
         let spec = self.tree().spec;
@@ -1112,6 +1117,7 @@ impl Snapshot {
             },
             ceiling: Some(own.intersect(ceiling)?),
             egress: spec.egress.intersect(egress)?,
+            modules: spec.modules.intersect(modules)?,
             cpus: 0,
             ..spec
         })
@@ -1315,7 +1321,7 @@ pub fn upgrade_file(bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError>
 /// needs (magic, version, checksum, the counts and lengths that place the
 /// sections); [`Snapshot::from_bytes`] checks the rest. Each step gives the
 /// fields it adds their safest values ([`from_10`], [`from_11`],
-/// [`from_12`]).
+/// [`from_12`], [`from_13`]).
 /// Deterministic: the same file always converts to the same bytes.
 pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> {
     if bytes.len() < HEADER + STATE + CHECKSUM {
@@ -1342,7 +1348,8 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
         match version {
             10 => from_10(&mut bytes),
             11 => from_11(&mut bytes)?,
-            _ => from_12(&bytes),
+            12 => from_12(&bytes),
+            _ => from_13(&bytes),
         }
         version += 1;
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
@@ -1428,6 +1435,13 @@ fn from_11(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
 /// version 13, which only adds those.
 fn from_12(_bytes: &[u8]) {}
 
+/// Version 13 to 14 (`bytes` without their checksum): nothing to add. A
+/// version-13 tree section has zeros in the bytes where version 14 writes
+/// the module policy's kind, approver and entry count, and nothing after
+/// its wipe ranges: it reads as the empty module policy, the safest (no
+/// module may be added).
+fn from_13(_bytes: &[u8]) {}
+
 /// A function computing the CRC-32C of exported snapshots: [`crc32c`], or
 /// one with the same results that uses the CPU's CRC instructions, which
 /// the kernel passes in (change `fast-mem-primitives`).
@@ -1482,6 +1496,8 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod handle_tests;
+#[cfg(test)]
+mod module_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

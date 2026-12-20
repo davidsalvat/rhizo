@@ -299,8 +299,8 @@ impl Host {
     /// sibling in its domain, if the host holds that cell;
     /// otherwise as the root of a new domain, with no authority from the
     /// bytes (spec `snapshots`, loaded snapshots hold no authority): egress
-    /// and ceiling `none`, limits within the quotas the host left it, no
-    /// CPU set. Either way it is a copy and takes a new number (design
+    /// and ceiling `none`, the empty module policy, limits within the
+    /// quotas the host left it, no CPU set. Either way it is a copy and takes a new number (design
     /// D22), never the one the snapshot holds (1, its likeliest, when a
     /// version-10 file holds none). Its threads keep their identifiers.
     /// `false` if the tree has no room.
@@ -336,8 +336,9 @@ impl Host {
             }
             return entered;
         }
-        let Ok(spec) = snapshot.placed(&Egress::None, &Egress::None, root_limits(&cell.quota))
-        else {
+        let empty = rhizo_cap::modules::Policy::EMPTY;
+        let most = root_limits(&cell.quota);
+        let Ok(spec) = snapshot.placed(&Egress::None, &Egress::None, &empty, most) else {
             return false;
         };
         let source = match snapshot.tree().pid {

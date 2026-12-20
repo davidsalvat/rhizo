@@ -189,12 +189,14 @@ fn forged_views_are_refused() {
 
 /// Spec `snapshots`, "Snapshot upgrades" (design D20): a file a version-12
 /// kernel saved (a cell holding every kind of handle of version 12),
-/// recorded in `tests/data`, reads as its upgrade, which changes only the
-/// version: it holds no view.
+/// recorded in `tests/data`, upgrades to bytes that differ only in the
+/// version: it holds no view. Read directly it is refused, being older
+/// than the previous version (version 14 made the kernel read 13 and 14
+/// only, D20).
 #[test]
 fn version_12_file_upgrades_without_views() {
     let v12 = include_bytes!("../tests/data/version-12.rhz").to_vec();
-    assert_eq!(u32::from_le_bytes(v12[8..12].try_into().unwrap()), PREVIOUS);
+    assert_eq!(u32::from_le_bytes(v12[8..12].try_into().unwrap()), 12);
     let upgraded = upgrade(v12.clone(), crc32c).unwrap();
     assert_eq!(upgraded.len(), v12.len());
     assert_eq!(upgraded[..8], v12[..8]);
@@ -207,9 +209,11 @@ fn version_12_file_upgrades_without_views() {
         VERSION
     );
     assert_eq!(upgrade_file(v12.clone(), crc32c), Ok(upgraded.clone()));
-    let direct = Snapshot::from_bytes(v12.clone(), Machine::Aarch64, crc32c).unwrap();
+    assert_eq!(
+        Snapshot::from_bytes(v12.clone(), Machine::Aarch64, crc32c),
+        Err(FormatError::Version(12))
+    );
     let via = Snapshot::from_bytes(upgraded, Machine::Aarch64, crc32c).unwrap();
-    assert_eq!(direct, via, "reading version 12 is its upgrade");
     let h = via.handles();
     assert_eq!(h.handles.len(), 4);
     assert!(h.handles.iter().all(|x| x.kind != HandleKind::View));
