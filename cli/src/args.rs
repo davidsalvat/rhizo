@@ -110,6 +110,13 @@ Commands:
                              <b>, each holding one end as
                              /run/rhizo/chan/<name>; rights: send, receive
                              (default both), carry
+  grant accel <n> --to <holder> --rights <r,..> --label <name> [options]
+                             Give running cell <holder> a handle on every
+                             model of accelerator <n> (as `accel ls` numbers
+                             it) as /run/rhizo/accel/<name>, reserving
+                             --accel-mem, --accel-time and --accel-sessions
+                             as `run` does; rights: infer, compute, stats
+                             (protocol 6)
   revoke <grant>             Revoke a grant and everything derived from it
   grants [<id>]              List the grants cell <id> holds or that are on
                              it (default: every grant)
@@ -682,8 +689,11 @@ fn rights(kind: &str, value: &str) -> Result<u16, String> {
 
 fn parse_grant(args: &[String]) -> Result<Command, String> {
     const USAGE: &str = "usage: rhizo grant cell <id> --to <holder> --rights <r,..> --label \
-                         <name>, or rhizo grant channel <a> <b> --label <name> [--rights <r,..>]";
+                         <name>, rhizo grant channel <a> <b> --label <name> [--rights <r,..>], \
+                         or rhizo grant accel <n> --to <holder> --rights <r,..> --label <name> \
+                         [--accel-mem <size>] [--accel-time <pct>] [--accel-sessions <n>]";
     let (mut words, mut to, mut given, mut label) = (Vec::new(), None, None, None);
+    let (mut budget, mut budgeted) = (default_accel_budget(), false);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -691,6 +701,10 @@ fn parse_grant(args: &[String]) -> Result<Command, String> {
             "--to" => to = Some(number("--to", value()?)?),
             "--rights" => given = Some(value()?.clone()),
             "--label" => label = Some(value()?.clone()),
+            flag if flag.starts_with("--accel-") => {
+                accel_budget_flag(&mut budget, flag, value()?)?;
+                budgeted = true;
+            }
             flag if flag.starts_with("--") => {
                 return Err(format!("unknown option `{flag}` for `grant`"));
             }
@@ -709,12 +723,23 @@ fn parse_grant(args: &[String]) -> Result<Command, String> {
             number("cell", a)?,
             "channel",
         ),
+        (["accel", n], Some(to)) => (
+            rhizo_control::Grantable::Accel {
+                accel: number("accel", n)?,
+                budget,
+            },
+            to,
+            "accelerator",
+        ),
         _ => return Err(USAGE.into()),
     };
+    if budgeted && kind != "accelerator" {
+        return Err("--accel-mem, --accel-time and --accel-sessions are for `grant accel`".into());
+    }
     let rights = match (given, kind) {
         (Some(r), _) => rights(kind, &r)?,
         (None, "channel") => rhizo_control::rights::SEND | rhizo_control::rights::RECEIVE,
-        (None, _) => return Err("--rights is needed for a cell handle".into()),
+        (None, _) => return Err(format!("--rights is needed for a handle on a {kind}")),
     };
     Ok(Command::Grant {
         to,
@@ -900,18 +925,45 @@ fn parse_chat(args: &[String]) -> Result<Chat, String> {
     }
 }
 
+/// What an accelerator handle reserves unless told otherwise.
+fn default_accel_budget() -> rhizo_control::AccelBudget {
+    rhizo_control::AccelBudget {
+        mem: 256 << 20,
+        kv_host: 0,
+        time: 1000,
+        sessions: 4,
+    }
+}
+
+/// Sets the part of `budget` that `--accel-mem`, `--accel-time` or
+/// `--accel-sessions` (`flag`) names to `value`.
+fn accel_budget_flag(
+    budget: &mut rhizo_control::AccelBudget,
+    flag: &str,
+    value: &str,
+) -> Result<(), String> {
+    match flag {
+        "--accel-mem" => budget.mem = crate::tree::size(value)?,
+        "--accel-sessions" => budget.sessions = number(flag, value)?,
+        "--accel-time" => {
+            let pct: u32 = number(flag, value.trim_end_matches('%'))?;
+            if pct == 0 || pct > 100 {
+                return Err(format!("--accel-time {value}: a share from 1% to 100%"));
+            }
+            budget.time = pct * 10;
+        }
+        _ => return Err(format!("unknown option `{flag}`")),
+    }
+    Ok(())
+}
+
 fn parse_run(args: &[String]) -> Result<Run, String> {
     let mut run = Run {
         turns: 3,
         ..Run::default()
     };
     let (mut accel, mut label) = (None, String::from("chat"));
-    let mut budget = rhizo_control::AccelBudget {
-        mem: 256 << 20,
-        kv_host: 0,
-        time: 1000,
-        sessions: 4,
-    };
+    let mut budget = default_accel_budget();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = |flag: &str| {
@@ -933,17 +985,8 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
                 accel = Some((name.to_string(), rights("accelerator", r)?));
             }
             "--accel-label" => label = value("--accel-label")?,
-            "--accel-mem" => budget.mem = crate::tree::size(&value("--accel-mem")?)?,
-            "--accel-sessions" => {
-                budget.sessions = number("--accel-sessions", &value("--accel-sessions")?)?;
-            }
-            "--accel-time" => {
-                let text = value("--accel-time")?;
-                let pct: u32 = number("--accel-time", text.trim_end_matches('%'))?;
-                if pct == 0 || pct > 100 {
-                    return Err(format!("--accel-time {text}: a share from 1% to 100%"));
-                }
-                budget.time = pct * 10;
+            flag @ ("--accel-mem" | "--accel-sessions" | "--accel-time") => {
+                accel_budget_flag(&mut budget, flag, &value(flag)?)?;
             }
             "--detach" | "-d" => run.detach = true,
             "--transcript" => run.transcript = true,
@@ -1554,7 +1597,47 @@ mod tests {
             panic!("not a grant");
         };
         assert_eq!(r, rights::SEND | rights::CARRY);
+        // An accelerator's reserves what `run --accel` would unless told.
+        assert_eq!(
+            command("grant accel 1 --to 7 --rights infer,stats --label chat"),
+            Command::Grant {
+                to: 7,
+                object: Grantable::Accel {
+                    accel: 1,
+                    budget: rhizo_control::AccelBudget {
+                        mem: 256 << 20,
+                        kv_host: 0,
+                        time: 1000,
+                        sessions: 4,
+                    },
+                },
+                rights: rights::INFER | rights::STATS,
+                label: "chat".into(),
+            }
+        );
+        let Command::Grant {
+            object: Grantable::Accel { budget, .. },
+            ..
+        } = command(
+            "grant accel 2 --to 7 --rights infer --label big --accel-mem 1G --accel-time 25% \
+             --accel-sessions 2",
+        )
+        else {
+            panic!("not an accelerator grant");
+        };
+        assert_eq!(
+            (budget.mem, budget.time, budget.sessions),
+            (1 << 30, 250, 2)
+        );
         for bad in [
+            "grant accel 1 --to 7 --label chat",
+            "grant accel 1 --to 7 --rights message --label chat",
+            "grant accel 1 --rights infer --label chat",
+            "grant accel x --to 7 --rights infer --label chat",
+            "grant accel 1 --to 7 --rights infer --label chat --accel-time 0%",
+            "grant accel 1 --to 7 --rights infer --label chat --accel-mem",
+            "grant accel 1 --to 7 --rights infer --label chat --accel-label x",
+            "grant cell 4 --to 7 --rights observe --label a --accel-mem 1G",
             "grant cell 4 --to 7 --label server",
             "grant cell 4 --to 7 --rights send --label server",
             "grant channel 2 3 --rights control --label link",

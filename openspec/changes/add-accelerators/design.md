@@ -779,8 +779,19 @@ the coordinator):
   - grants on accelerators are listed by `rhizo grants` (`Held::Accel`)
     and revoked by `rhizo revoke`; the grant and the revocation are
     audited (`granted`, `revoked`);
-  - `rhizo grant accel` through the handle commands of
-    `add-cell-hierarchy`.
+  - `rhizo grant accel N --to CELL --rights infer --label chat`
+    (`--accel-mem`, `--accel-time`, `--accel-sessions`, as `run`'s)
+    through the handle commands of `add-cell-hierarchy` (task 1.7,
+    authorized by the coordinator as a change to version 6 in place):
+    `Grant`'s object gains a third kind, the accelerator's number (as
+    `rhizo accel ls` shows it) and the budget the handle reserves, on
+    every model of the device. Version 5 cannot say it, and a reader that
+    predates it refuses the frame as any unknown kind; versions 5 and 3
+    do not change. Refused accelerator grants, from `run --accel` or from
+    `grant accel`, reply `Denied` (beyond the device's budget, or the
+    grant table's authority) or `Invalid` (no such device, a label taken
+    or malformed, too many handles), so the tree-refusal audit records
+    them (`tree-denied`), as it records other refused grants.
 
 ## D11. Phases and CI
 

@@ -21,7 +21,7 @@ D11).
 - [ ] 1.6 Benchmarks `accel.token_rtt_us` and `accel.session_open_us` on QEMU, Firecracker and Cloud Hypervisor (D13); verify `cargo xtask bench` with no regression on CPU metrics
   - [x] The `accel bench` cell, the `rhizo-accel` line of `bench-cell`, the reference timed against the broker called directly from the host (`accel.*/direct/host`), and the broker and the kernel's link with Nagle's algorithm off (a token took 44 ms, a delayed acknowledgement, before); verified with `cargo xtask bench` on QEMU microvm (x86_64, TCG), and no instruction count moved beyond one clock tick on either architecture
   - [ ] The figures of Firecracker and Cloud Hypervisor from the `bench` workflow on main (this needs KVM and a tap device), then their entries in `bench/baseline.json` once two runs agree
-- [ ] 1.7 What 1.5 left: `rhizo grant accel` through the handle commands, and refused accelerator grants audited like other refused grants (D10); verify `cargo test -p rhizo-cli` and the `control` test step on both architectures. (`--accel-time` is recorded on the handle and enforced by the broker's shares, task 4.5; `load --bind-accel`, tasks 2.4 and 2.5)
+- [x] 1.7 What 1.5 left: `rhizo grant accel` through the handle commands, and refused accelerator grants audited like other refused grants (D10); verify `cargo test -p rhizo-cli` and the `control` test step on both architectures. (`--accel-time` is recorded on the handle and enforced by the broker's shares, task 4.5; `load --bind-accel`, tasks 2.4 and 2.5)
 
 ## 2. Phase B: fork, KV tiers, snapshots (no GPU)
 

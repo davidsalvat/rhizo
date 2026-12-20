@@ -1459,7 +1459,8 @@ fn vsock_required(vmm: Vmm, accel: Accel) -> bool {
 /// `add-accelerators`), on the fake engine `rhizo up --accelerator fake`
 /// registered: a cell started with a handle of 1 GiB shows in `rhizo accel
 /// ls` under its domain, its grant is audited and listed, and revoked it
-/// leaves; a cell with a handle of 1 KiB and one session chats with the
+/// leaves; `rhizo grant accel` gives it one again, and refused one beyond
+/// the device's budget, audits the refusal; a cell with a handle of 1 KiB and one session chats with the
 /// fake model and is refused beyond both. Only Firecracker and Cloud
 /// Hypervisor without a tap device have no broker to register.
 fn accelerators(
@@ -1533,6 +1534,50 @@ fn accelerators(
         out.contains(&format!("grant {grant} ")),
         "`rhizo audit tail` shows the revoked accelerator handle",
         &format!("a `revoked` line with `grant {grant}`"),
+    )?;
+    // The host grants one to the running cell (`rhizo grant accel`, task
+    // 1.7), and a second one beyond the device's budget is refused and
+    // audited as the tree's refusals are.
+    let grant_accel = |label: &str| {
+        ok(&[
+            "grant",
+            "accel",
+            "1",
+            "--to",
+            &cell,
+            "--rights",
+            "infer",
+            "--label",
+            label,
+            "--accel-mem",
+            "1G",
+        ])
+    };
+    let out = grant_accel("gpu")?;
+    let entry = format!("to cell {cell}: accelerator 1 [infer] as /run/rhizo/accel/gpu");
+    must(
+        out.contains(&entry),
+        "`rhizo grant accel` reports the grant",
+        &format!("`granted G {entry}`"),
+    )?;
+    let out = ok(&["accel", "ls"])?;
+    must(
+        out.lines()
+            .any(|l| l.split_whitespace().nth(1) == Some(cell.as_str()) && l.contains("1 GiB")),
+        "`rhizo accel ls` shows the handle `rhizo grant accel` gave",
+        &format!("a row `G {cell} {cell} 1 GiB ...`"),
+    )?;
+    must(
+        grant_accel("more").is_err(),
+        "`rhizo grant accel` beyond what the device has left is refused",
+        "a failure",
+    )?;
+    let out = ok(&["audit", "tail", "--kind", "tree-denied"])?;
+    let why = format!("grant to cell {cell}: beyond what accelerator `fake` has left to give");
+    must(
+        out.contains(&why),
+        "`rhizo audit tail` shows the refused accelerator grant",
+        &format!("a `tree-denied` line with `{why}`"),
     )?;
     ok(&["kill", &cell])?;
     let out = ok(&[
