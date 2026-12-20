@@ -114,6 +114,36 @@ impl Server {
         Ok(Body::Accels(rows))
     }
 
+    /// Gives kernel cell `cell` a handle on every model of the host's
+    /// accelerator at `self.accels[i]`, with `rights` and `budget`, as
+    /// `/run/rhizo/accel/<label>`; returns the grant. A refusal says why,
+    /// as [`Error::Denied`] or [`Error::Invalid`], which the tree's
+    /// refusals audit.
+    pub(super) fn give_accel(
+        &mut self,
+        cell: u32,
+        i: usize,
+        rights: u16,
+        budget: &AccelBudget,
+        label: &[u8],
+    ) -> Result<u32, (Error, String)> {
+        if rights == 0 {
+            return Err((
+                Error::Invalid,
+                String::from("a grant holds at least one right"),
+            ));
+        }
+        let d = &self.accels[i];
+        let terms = AccelTerms {
+            models: (1u64 << d.models).wrapping_sub(1),
+            budget: cap_budget(budget),
+        };
+        let name = String::from_utf8_lossy(&d.name).into_owned();
+        self.host
+            .grant_accel(cell, d.id, Rights::from_bits(rights), terms, label)
+            .map_err(|e| accel_error(e, &name))
+    }
+
     /// Gives kernel cell `cell`, host cell `id`, just made by `run`, the
     /// accelerator handles `asked`; each is audited. On a refusal the
     /// handles given are revoked and the reply says why.
@@ -125,22 +155,12 @@ impl Server {
     ) -> Result<(), (Error, String)> {
         let mut made = Vec::new();
         for a in asked {
-            let name = String::from_utf8_lossy(&a.accel).into_owned();
-            let granted = match self.accels.iter().find(|d| d.name == a.accel) {
-                _ if a.rights == 0 => Err((
+            let granted = match self.accels.iter().position(|d| d.name == a.accel) {
+                None => Err((
                     Error::Invalid,
-                    String::from("a grant holds at least one right"),
+                    format!("no accelerator `{}`", String::from_utf8_lossy(&a.accel)),
                 )),
-                None => Err((Error::Invalid, format!("no accelerator `{name}`"))),
-                Some(d) => {
-                    let terms = AccelTerms {
-                        models: (1u64 << d.models).wrapping_sub(1),
-                        budget: cap_budget(&a.budget),
-                    };
-                    self.host
-                        .grant_accel(cell, d.id, Rights::from_bits(a.rights), terms, &a.label)
-                        .map_err(|e| accel_error(e, &name))
-                }
+                Some(i) => self.give_accel(cell, i, a.rights, &a.budget, &a.label),
             };
             match granted {
                 Ok(g) => made.push((g, a)),
@@ -171,7 +191,9 @@ impl Server {
     }
 }
 
-/// A refusal of an accelerator handle, for people.
+/// A refusal of an accelerator handle, for people: [`Error::Denied`] or
+/// [`Error::Invalid`], so that it is audited as the tree's refusals are,
+/// unless the grant table ran out of memory.
 fn accel_error(e: cap::Error, name: &str) -> (Error, String) {
     match e {
         cap::Error::Budget | cap::Error::Denied => (
@@ -186,6 +208,15 @@ fn accel_error(e: cap::Error, name: &str) -> (Error, String) {
             Error::Invalid,
             String::from("no label (1 to 64 bytes, no `/`), or rights an accelerator has not"),
         ),
-        _ => (Error::Failed, format!("refused by the grant table: {e:?}")),
+        cap::Error::NotFound => (Error::Invalid, String::from("the holder is not running")),
+        cap::Error::TooManyHandles => (
+            Error::Invalid,
+            String::from("the cell holds too many handles"),
+        ),
+        cap::Error::NoMemory => (
+            Error::NoMemory,
+            String::from("the grant table does not fit"),
+        ),
+        _ => (Error::Invalid, format!("refused by the grant table: {e:?}")),
     }
 }

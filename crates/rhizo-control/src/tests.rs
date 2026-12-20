@@ -704,6 +704,19 @@ fn accel_grant() -> AccelGrant {
     }
 }
 
+/// The host's grant of an accelerator handle (`rhizo grant accel`).
+fn accel_handle() -> Request {
+    Request::Grant {
+        to: 7,
+        object: Grantable::Accel {
+            accel: 1,
+            budget: accel_grant().budget,
+        },
+        rights: rights::INFER | rights::STATS,
+        label: b"chat".to_vec(),
+    }
+}
+
 /// What version 5 cannot say is not written in it, and frames of other
 /// versions are read only as far as naming the kernel goes: version 4 is
 /// no longer spoken (spec `control-plane`, protocol versions on both
@@ -726,6 +739,7 @@ fn version_6_requests_stay_in_version_6() {
             root: 1,
             request: Box::new(Request::Accels),
         },
+        accel_handle(),
     ] {
         assert_eq!(
             request.encode_as(PREVIOUS, 1),
@@ -750,6 +764,13 @@ fn version_6_requests_stay_in_version_6() {
     let old = Frame {
         version: PREVIOUS,
         ..frames(&run).remove(0)
+    };
+    assert_eq!(Request::decode(&old), Err(Error::Malformed));
+    // Nor a grant of an accelerator: a reader that predates it refuses
+    // the kind it does not know, as a version-5 reader does.
+    let old = Frame {
+        version: PREVIOUS,
+        ..frames(&accel_handle().encode(1)).remove(0)
     };
     assert_eq!(Request::decode(&old), Err(Error::Malformed));
     // Nor accelerators among grants, nor a list of them.
@@ -925,8 +946,33 @@ fn malformed_grant_frames_are_refused() {
             label: b"x".to_vec(),
         })
     );
+    // An accelerator's: its number and budget after the kind.
+    let accel = |bits: u16| {
+        let mut p = 7u32.to_le_bytes().to_vec();
+        p.push(2);
+        p.extend(1u32.to_le_bytes());
+        p.extend([0; 24]);
+        p.extend(bits.to_le_bytes());
+        p.extend(1u32.to_le_bytes());
+        p.push(b'x');
+        p
+    };
+    assert_eq!(
+        Request::decode(&frame(0x17, accel(rights::INFER))),
+        Ok(Request::Grant {
+            to: 7,
+            object: Grantable::Accel {
+                accel: 1,
+                budget: AccelBudget::default(),
+            },
+            rights: rights::INFER,
+            label: b"x".to_vec(),
+        })
+    );
     for (what, payload) in [
-        ("object 2", grant(2, 3, rights::MESSAGE)),
+        ("object 3", grant(3, 3, rights::MESSAGE)),
+        ("message on an accelerator", accel(rights::MESSAGE)),
+        ("an accelerator cut", accel(rights::INFER)[..20].to_vec()),
         ("send on a cell", grant(0, 3, rights::SEND)),
         ("control on a channel", grant(1, 3, rights::CONTROL)),
         ("an unknown right", grant(0, 3, 1 << 7)),
@@ -1309,6 +1355,19 @@ fn request() -> impl Strategy<Value = Request> {
                 budget
             }),
         Just(Request::Accels),
+        (
+            any::<u32>(),
+            any::<u32>(),
+            accel_budget(),
+            any::<u16>(),
+            bytes()
+        )
+            .prop_map(|(to, accel, budget, bits, label)| Request::Grant {
+                to,
+                object: Grantable::Accel { accel, budget },
+                rights: bits & rights::ACCEL,
+                label,
+            }),
     ];
     let handles = proptest::collection::vec(
         (bytes(), any::<u16>(), bytes(), accel_budget()).prop_map(
