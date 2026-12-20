@@ -26,7 +26,7 @@ questions (proposal, "Decisions taken by the user").
 - [x] 1.4 `exec` and `repl:python` interfaces, `rhizo_module.py` and `rhizo-mod` (D1); verify the in-kernel `numpy_as_a_capability` with CPython built
   - In two steps: the `repl:python` interface and `rhizo_module.py` (client and server), verified by `numpy_as_a_capability` (in the packages kernel, with CPython built: natively, so on the architecture of the host that builds it); then `rhizo-mod` (the static client command, and the `exec` server loop a command is linked with, design D1), verified by the in-kernel `exec_module` (an agent adds an `exec` module with `rhizo-mod` and runs it, a malformed request included) on both architectures.
 - [x] 1.4a Module servers reseed after the copy, and loaded modules are published (D1, H-D21, H-D22); verify the in-kernel `module_children_reseed` (two agents in two domains add `python`; their `random.random()` answers differ) with CPython built
-- [ ] 1.5 File-only modules as snapshot views (D1); verify the in-kernel `file_only_module`
+- [x] 1.5 File-only modules as snapshot views (D1); verify the in-kernel `file_only_module`
 - [x] 1.6 Snapshot format version 14: module policy, with its upgrade step from 13 and a recorded version-13 file (D7, H-D20); verify `cargo test -p rhizo-snapshot module_policy` and `version_13_file_upgrades`
 - [ ] 1.7 Hostile tests: `requests_grants_no_internet`, `module_refusals`, `child_policy_is_a_subset`, `module_requests_fuzzed` (hostile frames on the endpoint); verify on both architectures
 

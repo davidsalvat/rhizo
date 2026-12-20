@@ -13,6 +13,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(module_child_asks_its_agent),
     ktest_case!(delegated_grandchildren),
     ktest_case!(exec_module),
+    ktest_case!(file_only_module),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -703,5 +704,78 @@ fn runs_wc() {
         )),
         "{out}"
     );
+    host.run(|_| false);
+}
+
+/// Spec `cell-modules`, "File-only modules are views" (task 1.5, design
+/// D1): file-only module `words` is mounted read-only in the agent that
+/// adds it, at `/opt/modules/words`: its file reads, and opening it to
+/// write or creating a file there fails with `EROFS`. A second add of it
+/// is refused (`EEXIST`). `pylib`, whose files are for module `python`,
+/// is refused (`ENOENT`) until the agent has a `python` child, and then
+/// goes into that child, not into the agent. Neither costs the module
+/// budget: the agent's one child is the `python` module. Everything
+/// comes back when they end.
+fn file_only_module() {
+    files_module();
+    let before = memory_balance();
+    files_module();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// One round of [`file_only_module`].
+fn files_module() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
+    assert!(host.freeze(echo));
+    host.load_module(echo, b"python", b"3.13", false, Egress::None, MIN)
+        .expect("a module");
+    let mut words = rhizo_fs::Fs::new();
+    words.put_file(b"/hello.txt", b"hello words").expect("put");
+    host.load_file_module(&words, b"words", b"1", false, None)
+        .expect("a file-only module");
+    let mut lib = rhizo_fs::Fs::new();
+    lib.put_file(b"/lib.txt", b"for python").expect("put");
+    host.load_file_module(&lib, b"pylib", b"1", false, Some(b"python"))
+        .expect("a file-only module");
+    assert_eq!(
+        host.load_file_module(&lib, b"pylib", b"1", false, None),
+        Err(TreeError::Exists),
+        "one module per name and version"
+    );
+    let agent = spawn(&mut host, "asker", &[b"files"]);
+    let limits = Quota {
+        memory: 64 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(agent, limits, 2));
+    let entries = [
+        entry(b"words", b"", None),
+        entry(b"pylib", b"", None),
+        entry(b"python", b"", None),
+    ];
+    let policy = Policy::new(ONE, Approver::Host, &entries).expect("a policy");
+    host.set_modules(agent, policy).expect("its policy");
+    host.grant_kernel(agent, kernel::MODULES)
+        .expect("kernel endpoint");
+    host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
+    let out =
+        alloc::string::String::from_utf8_lossy(host.output(agent).expect("live")).into_owned();
+    let children: Vec<u32> = host.tree().children(agent).collect();
+    assert_eq!(children.len(), 1, "only python is a child: {out}");
+    let py = host.tree().get(children[0]).expect("python").pid();
+    let expected = alloc::format!(
+        "kernel 0\nadd 0 0\nread hello words\nwrite 30\ncreate 30\nagain 17\n\
+         nochild 2\npy 0 {py}\npylib 0 0\nmine 2\ndone\n"
+    );
+    assert_eq!(out, expected);
+    assert_eq!(
+        host.read_file(children[0], b"/opt/modules/pylib/lib.txt"),
+        Some(Ok(b"for python".to_vec())),
+        "pylib went into the python child"
+    );
+    assert!(host.kill(agent));
     host.run(|_| false);
 }

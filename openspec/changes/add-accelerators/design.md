@@ -394,7 +394,7 @@ one engine, which batches them continuously; this is where a tree of
 agents gets its throughput, since continuous batching of 10 agents costs
 little more GPU time than one. Across domains, sharing needs a hardware
 partition. The operator can override this on a single-user machine
-(`rhizo up --accel gpu0 --shared-across-domains`), which is audited and
+(`rhizo up --accelerator gpu0 --shared-across-domains`), which is audited and
 reported by `rhizo accel ls` as a covert channel, as exclusive CPU sets
 are optional in `add-cell-hierarchy` D17.
 
@@ -566,7 +566,7 @@ engine, the engine's own prefix cache still does its job within a domain.
 ## D8. Hosted model APIs
 
 The `model` egress of `add-cell-hierarchy` D7 names a host-side gateway.
-The broker is that gateway when `rhizo up --accel` is used:
+The broker is that gateway when `rhizo up --accelerator` is used:
 
 - **Same session interface.** A cell opens a session on `claude-…`,
   `gpt-…` or any OpenAI-compatible endpoint exactly as on a local model;
@@ -705,13 +705,28 @@ What phase C's first step does (task 3.1):
   the label (`rhizo load file --bind-accel chat=gpu0`), as channels are
   bound in `add-cell-hierarchy` D13; otherwise the session reads as
   closed and its KV frames are dropped.
-- **Control protocol version 5**:
-  - `rhizo up --accel SPEC` starts or connects the broker (`fake`,
-    `llama:URL`, `vllm:URL`, `sglang:URL`, `api:NAME`) and lists devices;
-  - `rhizo accel ls` shows devices, partitions, their domains, budgets
-    and use;
-  - `rhizo run --accel gpu0:infer --accel-mem 8G --accel-time 50%`;
-  - `rhizo grant accel` and `rhizo revoke` through the handle commands of
+- **Control protocol version 6** (5 went to `add-cell-modules`; the host
+  speaks 6 and 5, as D20 of `add-cell-hierarchy` has it):
+  - `rhizo up --accelerator SPEC` starts or connects the broker (`fake`,
+    `llama:URL`, `vllm:URL`, `sglang:URL`, `api:NAME`) and registers its
+    devices (request `accel`: a name, the models' fingerprints, the
+    budget its handles are carved from). The option is not `--accel`,
+    which `up` already takes for QEMU's acceleration. Task 1.5 registers
+    `fake`, the engine of the broker every VM with a network card
+    reaches (`accel=`, the one `xtask` starts); the other specs come with
+    the phases that run their engines under `rhizo up`;
+  - `rhizo accel ls` (request `accels`) shows devices, their models and
+    budget, and each handle the host granted on one: its holder, the
+    holder's domain, what it reserves and its open sessions;
+  - `rhizo run --accel gpu0:infer --accel-mem 8G --accel-time 50%`
+    (`--accel-sessions`, `--accel-label`, default `chat`): `run` carries
+    the handle, granted on every model of the device before the cell
+    first runs, so its first open finds it; a refusal kills the cell
+    and says why. A scoped client gives none (the host's authority);
+  - grants on accelerators are listed by `rhizo grants` (`Held::Accel`)
+    and revoked by `rhizo revoke`; the grant and the revocation are
+    audited (`granted`, `revoked`);
+  - `rhizo grant accel` through the handle commands of
     `add-cell-hierarchy`.
 
 ## D11. Phases and CI

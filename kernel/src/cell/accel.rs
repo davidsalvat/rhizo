@@ -384,8 +384,8 @@ impl Host {
     /// handles' terms in this order, and the budget its handles are
     /// carved from.
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(dead_code, reason = "used by in-kernel tests until protocol 6")
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn register_accel(
         &mut self,
@@ -414,8 +414,8 @@ impl Host {
     /// table refuses it, and with `NotFound` if `holder` is not live,
     /// `Exists` if the label is taken, `Invalid` if it is no label.
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(dead_code, reason = "used by in-kernel tests until protocol 6")
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn grant_accel(
         &mut self,
@@ -483,6 +483,13 @@ impl Host {
     #[cfg(feature = "ktest")]
     pub fn accel_refilled() -> u64 {
         LINK.with(|l| l.refilled)
+    }
+
+    /// The sessions open under accelerator handle `grant`, those of its
+    /// holder's copies among them.
+    #[cfg(feature = "control")]
+    pub fn accel_sessions(&mut self, grant: u32) -> u32 {
+        self.with_handles(|net, _, _| net.sessions_of(grant).count() as u32)
     }
 
     /// Takes the turns waiting on accelerator sessions (from

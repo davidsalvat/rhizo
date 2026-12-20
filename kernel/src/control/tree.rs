@@ -453,6 +453,12 @@ impl Server {
             Request::Run(run) if !placed(self, &run.placement) => {
                 return out("the new cell's parent");
             }
+            Request::Run(run) if !run.accel.is_empty() => {
+                return Err((
+                    Error::Denied,
+                    String::from("accelerator handles are the host's to give"),
+                ));
+            }
             Request::Load { placement, .. } if !placed(self, placement) => {
                 return out("the loaded cell's parent");
             }
@@ -552,7 +558,9 @@ impl Server {
             | Request::Grant { .. }
             | Request::Revoke(_)
             | Request::Approvals
-            | Request::Answer { .. } => {
+            | Request::Answer { .. }
+            | Request::Accel { .. }
+            | Request::Accels => {
                 return Err((
                     Error::Denied,
                     String::from("not for a client scoped to a subtree"),
