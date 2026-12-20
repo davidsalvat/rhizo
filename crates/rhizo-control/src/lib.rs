@@ -4,8 +4,10 @@
 //! them into templates, to save and load snapshots as bytes (change
 //! `snapshots-on-disk`), to place and move cells in the cell tree and to
 //! publish templates, and to grant, list and revoke handles (version 4,
-//! design D14 and D21 of `add-cell-hierarchy`); the kernel answers each
-//! request with its outcome and the time it took.
+//! design D14 and D21 of `add-cell-hierarchy`), and to list and answer
+//! the adds of modules waiting for the operator (version 5, design D2 of
+//! `add-cell-modules`); the kernel answers each request with its outcome
+//! and the time it took.
 //!
 //! Both directions carry the same frames on one byte stream, which may also
 //! carry plain text (the kernel's console, on a serial line it shares):
@@ -46,11 +48,13 @@ use alloc::vec::Vec;
 /// The protocol's version, in every frame (2: standard input, design D2 of
 /// `add-interactive-chat`; 3: templates, save and load, design D2 of
 /// `snapshots-on-disk`; 4: the cell tree, design D14 of
+/// `add-cell-hierarchy`; 5: approvals of modules, design D2 of
+/// `add-cell-modules`, and a CPU set on `reparent`, design D17 of
 /// `add-cell-hierarchy`).
-pub const VERSION: u8 = 4;
+pub const VERSION: u8 = 5;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u8 = 3;
+pub const PREVIOUS: u8 = 4;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.
@@ -100,6 +104,8 @@ mod kind {
     pub const GRANT: u8 = 0x17;
     pub const REVOKE: u8 = 0x18;
     pub const GRANTS: u8 = 0x19;
+    pub const APPROVALS: u8 = 0x1a;
+    pub const ANSWER: u8 = 0x1b;
     // Kernel to host.
     pub const HELLO: u8 = 0x80;
     pub const DONE: u8 = 0x81;
@@ -710,7 +716,7 @@ impl Placement {
         }
     }
 
-    /// Whether version 3 can say it (it is [`Placement::root`]).
+    /// Whether it is [`Placement::root`] (one byte on the wire).
     pub fn is_root(&self) -> bool {
         *self == Self::root()
     }
@@ -869,8 +875,10 @@ pub enum Request {
     /// Resume every suspended cell of a subtree (version 4); replies
     /// [`Body::Cells`], those resumed.
     ResumeTree(u32),
-    /// Move a cell under `to`, or make it a root (`to` 0) (version 4).
-    Reparent { cell: u32, to: u32 },
+    /// Move a cell under `to`, or make it a root (`to` 0) (version 4),
+    /// with an exclusive set of CPUs, one bit each, for a root (version 5;
+    /// 0: none).
+    Reparent { cell: u32, to: u32, cpus: u64 },
     /// Set a cell's egress policy and ceiling: narrowing for a non-root,
     /// any for a root (version 4).
     Policy {
@@ -944,6 +952,11 @@ pub enum Request {
     },
     /// Revoke a grant and everything derived from it (version 4).
     Revoke(u32),
+    /// The adds of modules waiting for the operator (version 5, design D2
+    /// of `add-cell-modules`); replies [`Body::Approvals`].
+    Approvals,
+    /// Approve or deny the waiting add `id` (version 5).
+    Answer { id: u32, approve: bool },
     /// The grants a cell holds or that are on it, every grant for 0
     /// (version 4); replies [`Body::Grants`].
     Grants(u32),
@@ -1002,9 +1015,9 @@ impl Request {
 
     /// The frame of this request in `version` ([`VERSION`] or
     /// [`PREVIOUS`]); [`Error::Version`] if that version cannot say it
-    /// (a tree request, a placement, a watch).
+    /// (approvals, a CPU set on `reparent`).
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
-        let v4 = match version {
+        let v5 = match version {
             VERSION => true,
             PREVIOUS => false,
             _ => return Err(Error::Version),
@@ -1022,23 +1035,20 @@ impl Request {
                 w.list(&run.files, |w, (path, data)| {
                     w.bytes(path).bytes(data);
                 });
-                w.u8(run.input as u8);
-                if v4 {
-                    w.placement(&run.placement).u8(run.watch as u8);
-                } else if !run.placement.is_root() || run.watch {
-                    return Err(Error::Version);
-                }
+                w.u8(run.input as u8)
+                    .placement(&run.placement)
+                    .u8(run.watch as u8);
                 kind::RUN
             }
             Request::List => kind::LIST,
             Request::Suspend(cell) | Request::SuspendTree(cell) => {
-                w.u32(*cell);
-                tree_flag(&mut w, v4, matches!(self, Request::SuspendTree(_)))?;
+                w.u32(*cell)
+                    .u8(matches!(self, Request::SuspendTree(_)) as u8);
                 kind::SUSPEND
             }
             Request::Resume(cell) | Request::ResumeTree(cell) => {
-                w.u32(*cell);
-                tree_flag(&mut w, v4, matches!(self, Request::ResumeTree(_)))?;
+                w.u32(*cell)
+                    .u8(matches!(self, Request::ResumeTree(_)) as u8);
                 kind::RESUME
             }
             Request::Fork {
@@ -1047,17 +1057,11 @@ impl Request {
                 placement,
                 watch,
             } => {
-                w.u32(*cell).u32(*n);
-                if v4 {
-                    w.placement(placement).u8(*watch as u8);
-                } else if !placement.is_root() || *watch {
-                    return Err(Error::Version);
-                }
+                w.u32(*cell).u32(*n).placement(placement).u8(*watch as u8);
                 kind::FORK
             }
             Request::Kill(cell) | Request::KillTree(cell) => {
-                w.u32(*cell);
-                tree_flag(&mut w, v4, matches!(self, Request::KillTree(_)))?;
+                w.u32(*cell).u8(matches!(self, Request::KillTree(_)) as u8);
                 kind::KILL
             }
             Request::Output(cell) => {
@@ -1087,11 +1091,12 @@ impl Request {
             | Request::SaveViews { cell, host } => {
                 w.u32(*cell).host(host);
                 match self {
-                    Request::SaveTree { .. } => tree_flag(&mut w, v4, true)?,
-                    Request::SaveViews { .. } if v4 => {
+                    Request::SaveTree { .. } => {
+                        w.u8(1);
+                    }
+                    Request::SaveViews { .. } => {
                         w.u8(2);
                     }
-                    Request::SaveViews { .. } => return Err(Error::Version),
                     _ => {}
                 }
                 kind::SAVE
@@ -1104,21 +1109,21 @@ impl Request {
                 bind,
             } => {
                 w.u64(*size).u8(*template as u8).host(host);
-                if v4 {
-                    w.placement(placement);
-                    if !bind.is_empty() {
-                        w.list(bind, |w, (label, cell)| {
-                            w.bytes(label).u32(*cell);
-                        });
-                    }
-                } else if !placement.is_root() || !bind.is_empty() {
-                    return Err(Error::Version);
+                w.placement(placement);
+                if !bind.is_empty() {
+                    w.list(bind, |w, (label, cell)| {
+                        w.bytes(label).u32(*cell);
+                    });
                 }
                 kind::LOAD
             }
-            _ if !v4 => return Err(Error::Version),
-            Request::Reparent { cell, to } => {
+            Request::Reparent { cell, to, cpus } => {
                 w.u32(*cell).u32(*to);
+                if v5 {
+                    w.u64(*cpus);
+                } else if *cpus != 0 {
+                    return Err(Error::Version);
+                }
                 kind::REPARENT
             }
             Request::Policy {
@@ -1169,9 +1174,15 @@ impl Request {
             }
             Request::Scoped { root, request } => {
                 // A nested one is written, and refused when read.
-                let inner = request.encode_as(VERSION, 0)?;
+                let inner = request.encode_as(version, 0)?;
                 w.u32(*root).u8(inner[3]).bytes(&inner[HEADER_LEN..]);
                 kind::SCOPED
+            }
+            _ if !v5 => return Err(Error::Version),
+            Request::Approvals => kind::APPROVALS,
+            Request::Answer { id, approve } => {
+                w.u32(*id).u8(*approve as u8);
+                kind::ANSWER
             }
         };
         Ok(encode_frame_as(version, kind, id, &w.0))
@@ -1180,20 +1191,20 @@ impl Request {
     /// The request a frame carries, in its version ([`VERSION`] or
     /// [`PREVIOUS`]).
     pub fn decode(frame: &Frame) -> Result<Self, Error> {
-        let v4 = match frame.version {
+        let v5 = match frame.version {
             VERSION => true,
             PREVIOUS => false,
             _ => return Err(Error::Version),
         };
         let mut r = Reader(&frame.payload);
-        let request = Self::read(frame.kind, &mut r, v4, true)?;
+        let request = Self::read(frame.kind, &mut r, v5, true)?;
         r.end()?;
         Ok(request)
     }
 
     /// The request of `kind` in `r`; `outer`: it may be a scoped one.
-    fn read(kind: u8, r: &mut Reader<'_>, v4: bool, outer: bool) -> Result<Self, Error> {
-        let tree = |r: &mut Reader<'_>| if v4 { r.flag() } else { Ok(false) };
+    fn read(kind: u8, r: &mut Reader<'_>, v5: bool, outer: bool) -> Result<Self, Error> {
+        let tree = Reader::flag;
         let request = match kind {
             kind::RUN => Request::Run(Run {
                 image: r.bytes()?,
@@ -1202,12 +1213,8 @@ impl Request {
                 envp: r.list(Reader::bytes)?,
                 files: r.list(|r| Ok((r.bytes()?, r.bytes()?)))?,
                 input: r.flag()?,
-                placement: if v4 {
-                    r.placement()?
-                } else {
-                    Placement::root()
-                },
-                watch: v4 && r.flag()?,
+                placement: r.placement()?,
+                watch: r.flag()?,
             }),
             kind::LIST => Request::List,
             kind::SUSPEND => {
@@ -1229,12 +1236,8 @@ impl Request {
             kind::FORK => Request::Fork {
                 cell: r.u32()?,
                 n: r.u32()?,
-                placement: if v4 {
-                    r.placement()?
-                } else {
-                    Placement::root()
-                },
-                watch: v4 && r.flag()?,
+                placement: r.placement()?,
+                watch: r.flag()?,
             },
             kind::KILL => {
                 let cell = r.u32()?;
@@ -1266,7 +1269,7 @@ impl Request {
                 let (cell, host) = (r.u32()?, r.host()?);
                 // The flag (1: the tree, 2: with views) is written only
                 // when set: one encoding each.
-                match (v4 && !r.0.is_empty()).then(|| r.u8()).transpose()? {
+                match (!r.0.is_empty()).then(|| r.u8()).transpose()? {
                     None => Request::Save { cell, host },
                     Some(1) => Request::SaveTree { cell, host },
                     Some(2) => Request::SaveViews { cell, host },
@@ -1277,12 +1280,8 @@ impl Request {
                 size: r.u64()?,
                 template: r.flag()?,
                 host: r.host()?,
-                placement: if v4 {
-                    r.placement()?
-                } else {
-                    Placement::root()
-                },
-                bind: if v4 && !r.0.is_empty() {
+                placement: r.placement()?,
+                bind: if !r.0.is_empty() {
                     // Present only when there are some: one encoding each.
                     let bind = r.list(|r| Ok((r.bytes()?, r.u32()?)))?;
                     if bind.is_empty() {
@@ -1293,10 +1292,10 @@ impl Request {
                     Vec::new()
                 },
             },
-            _ if !v4 => return Err(Error::UnknownKind),
             kind::REPARENT => Request::Reparent {
                 cell: r.u32()?,
                 to: r.u32()?,
+                cpus: if v5 { r.u64()? } else { 0 },
             },
             kind::POLICY => Request::Policy {
                 cell: r.u32()?,
@@ -1337,7 +1336,7 @@ impl Request {
                 let kind = r.u8()?;
                 let payload = r.bytes()?;
                 let mut inner = Reader(&payload);
-                let request = Self::read(kind, &mut inner, true, false)?;
+                let request = Self::read(kind, &mut inner, v5, false)?;
                 inner.end()?;
                 Request::Scoped {
                     root,
@@ -1349,20 +1348,16 @@ impl Request {
                 deny: r.rules()?,
                 carved: r.rules()?,
             },
+            _ if !v5 => return Err(Error::UnknownKind),
+            kind::APPROVALS => Request::Approvals,
+            kind::ANSWER => Request::Answer {
+                id: r.u32()?,
+                approve: r.flag()?,
+            },
             _ => return Err(Error::UnknownKind),
         };
         Ok(request)
     }
-}
-
-/// The `tree` flag of `kill`, `suspend` and `resume`: in version 4 only.
-fn tree_flag(w: &mut Writer, v4: bool, tree: bool) -> Result<(), Error> {
-    if v4 {
-        w.u8(tree as u8);
-    } else if tree {
-        return Err(Error::Version);
-    }
-    Ok(())
 }
 
 /// Where a cell is.
@@ -1470,6 +1465,9 @@ pub enum Body {
     Stats(Stats),
     /// Grants (version 4).
     Grants(Vec<GrantInfo>),
+    /// Adds waiting for the operator, each with its number (version 5):
+    /// the requester by the host's identifier.
+    Approvals(Vec<(u32, cell::Approval)>),
 }
 
 /// A message, kernel to host.
@@ -1499,10 +1497,9 @@ impl Message {
         self.encode_as(VERSION, id)
     }
 
-    /// The frame of this message in `version` ([`PREVIOUS`] leaves out
-    /// what version 4 added; any other is written as the current one).
+    /// The frame of this message in `version` (a relay keeps the version
+    /// it read: a kernel of [`PREVIOUS`] sends nothing [`VERSION`] added).
     pub fn encode_as(&self, version: u8, id: u32) -> Vec<u8> {
-        let v4 = version != PREVIOUS;
         let mut w = Writer::default();
         let kind = match self {
             Message::Hello { version } => {
@@ -1530,15 +1527,13 @@ impl Message {
                         w.u8(4).list(cells, |w, c| {
                             w.u32(c.id).bytes(&c.image);
                             c.state.write(w);
-                            if v4 {
-                                match &c.tree {
-                                    None => {
-                                        w.u8(0);
-                                    }
-                                    Some(t) => {
-                                        w.u8(1).u32(t.parent).u32(t.root).bytes(&t.label);
-                                        w.limits(&t.limits).egress(&t.egress);
-                                    }
+                            match &c.tree {
+                                None => {
+                                    w.u8(0);
+                                }
+                                Some(t) => {
+                                    w.u8(1).u32(t.parent).u32(t.root).bytes(&t.label);
+                                    w.limits(&t.limits).egress(&t.egress);
                                 }
                             }
                         });
@@ -1553,7 +1548,6 @@ impl Message {
                             .u64(s.memory_total)
                             .u64(s.memory_free);
                     }
-                    // Version 3 has none: its decoder refuses the tag.
                     Body::Grants(grants) => {
                         w.u8(6).list(grants, |w, g| {
                             w.u32(g.id).u32(g.holder);
@@ -1566,6 +1560,13 @@ impl Message {
                                 None => w.u8(0),
                                 Some(p) => w.u8(1).u32(p),
                             };
+                        });
+                    }
+                    // Version 4 has none: its decoder refuses the tag.
+                    Body::Approvals(waiting) => {
+                        w.u8(7).list(waiting, |w, (id, a)| {
+                            w.u32(*id);
+                            a.write(w);
                         });
                     }
                 }
@@ -1596,8 +1597,8 @@ impl Message {
     /// of any version (so that the host can name a kernel it does not
     /// speak), anything else in [`VERSION`] or [`PREVIOUS`].
     pub fn decode(frame: &Frame) -> Result<Self, Error> {
-        let v4 = frame.version == VERSION;
-        if !v4
+        let v5 = frame.version == VERSION;
+        if !v5
             && frame.version != PREVIOUS
             && frame.kind != kind::HELLO
             && frame.kind != kind::FAILED
@@ -1619,7 +1620,7 @@ impl Message {
                             id: r.u32()?,
                             image: r.bytes()?,
                             state: State::read(r)?,
-                            tree: if v4 && r.flag()? {
+                            tree: if r.flag()? {
                                 Some(TreeInfo {
                                     parent: r.u32()?,
                                     root: r.u32()?,
@@ -1641,7 +1642,7 @@ impl Message {
                         memory_total: r.u64()?,
                         memory_free: r.u64()?,
                     }),
-                    6 if v4 => Body::Grants(r.list(|r| {
+                    6 => Body::Grants(r.list(|r| {
                         let (id, holder) = (r.u32()?, r.u32()?);
                         let object = match r.u8()? {
                             0 => Held::Cell(r.u32()?),
@@ -1662,6 +1663,9 @@ impl Message {
                             parent: if r.flag()? { Some(r.u32()?) } else { None },
                         })
                     })?),
+                    7 if v5 => {
+                        Body::Approvals(r.list(|r| Ok((r.u32()?, cell::Approval::read(r)?)))?)
+                    }
                     _ => return Err(Error::Malformed),
                 };
                 Message::Done { ns, body }
@@ -1679,7 +1683,7 @@ impl Message {
                 cell: r.u32()?,
                 state: State::read(&mut r)?,
             },
-            kind::AUDIT if v4 => Message::Audit(audit::Record::read(&mut r)?),
+            kind::AUDIT => Message::Audit(audit::Record::read(&mut r)?),
             _ => return Err(Error::UnknownKind),
         };
         r.end()?;

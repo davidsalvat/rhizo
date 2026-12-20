@@ -168,11 +168,8 @@ pub fn text(r: &Rule) -> String {
 
 /// Carves `model`, the endpoint a cell is given `--egress model` for, out
 /// of the floor of `client`'s VM if it is not yet: in the kernel, then in
-/// the state file. Nothing for a kernel of protocol 3, which has no floor.
+/// the state file.
 pub fn carve(client: &mut Client, dir: &Dir, model: Rule) -> Result<(), String> {
-    if !client.current() {
-        return Ok(());
-    }
     let lock = std::fs::File::create(dir.floor_lock())
         .map_err(|e| format!("cannot lock the floor: {e}"))?;
     lock.lock()

@@ -107,6 +107,10 @@ Commands:
                              its whole subtree)
   reparent <id> --to <id|root>
                              Move a cell under another, or make it a root
+  approvals                  List the adds of modules waiting for the
+                             operator (protocol 5)
+  approve <n>                Approve waiting add <n>
+  deny <n>                   Deny waiting add <n>
   policy <id> [--egress <p>] [--ceiling <p>] [--mem ...]
                              Narrow or set a cell's egress and limits
   scope <id> --socket <path> Serve on <path> requests limited to the cell's
@@ -117,7 +121,8 @@ Commands:
                              scope-denied, tree-denied, load-narrowed,
                              publish-refused, auth-refused, created, ended,
                              moved, policy, limits, publish-attested,
-                             scoped, granted, revoked)
+                             scoped, granted, revoked, approval-asked,
+                             approved, approval-refused)
   audit verify               Check the audit log's hash chain: edited,
                              removed, reordered and missing records
   down                       Power the VM off
@@ -255,6 +260,13 @@ pub enum Command {
     Reparent {
         id: u32,
         to: u32,
+    },
+    /// The adds waiting for the operator.
+    Approvals,
+    /// Approves (`true`) or denies a waiting add.
+    Answer {
+        id: u32,
+        approve: bool,
     },
     /// Sets a cell's egress, ceiling and limits (those given).
     Policy {
@@ -507,6 +519,17 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 },
             },
             _ => return Err("usage: rhizo reparent <id> --to <id|root>".into()),
+        },
+        "approvals" => match args {
+            [] => Command::Approvals,
+            _ => return Err("usage: rhizo approvals".into()),
+        },
+        "approve" | "deny" => match args {
+            [n] => Command::Answer {
+                id: number("approval", n)?,
+                approve: name == "approve",
+            },
+            _ => return Err(format!("usage: rhizo {name} <n>")),
         },
         "policy" => {
             let (words, place, _) = split(args, &[], "policy")?;
@@ -1214,6 +1237,24 @@ mod tests {
             Command::Reparent { id: 7, to: 0 }
         );
         assert!(parse_words("reparent 7 3").is_err());
+        assert_eq!(command("approvals"), Command::Approvals);
+        assert_eq!(
+            command("approve 4"),
+            Command::Answer {
+                id: 4,
+                approve: true
+            }
+        );
+        assert_eq!(
+            command("deny 5"),
+            Command::Answer {
+                id: 5,
+                approve: false
+            }
+        );
+        assert!(parse_words("approve").is_err());
+        assert!(parse_words("deny x").is_err());
+        assert!(parse_words("approvals 1").is_err());
         assert_eq!(
             command("scope 3 --socket ./agent3.sock"),
             Command::Scope {

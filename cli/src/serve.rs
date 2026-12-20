@@ -78,17 +78,11 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
     }
     let _ = console.write_all(&std::mem::take(&mut vm.console));
     // The deny floor, before any client can start a cell (design D7 of
-    // `add-cell-hierarchy`). A kernel of protocol 3 has no egress at all.
-    let floor = if vm.protocol == VERSION {
-        let floor = up.floor.floor(vmm)?;
-        match vm.call(&floor.request())?.0 {
-            Message::Done { .. } => Some(floor),
-            other => return Err(format!("the kernel refused the deny floor: {other:?}")),
-        }
-    } else if up.floor != crate::floor::Options::default() {
-        return Err("a kernel of protocol 3 has no deny floor".into());
-    } else {
-        None
+    // `add-cell-hierarchy`).
+    let floor = up.floor.floor(vmm)?;
+    let floor = match vm.call(&floor.request())?.0 {
+        Message::Done { .. } => Some(floor),
+        other => return Err(format!("the kernel refused the deny floor: {other:?}")),
     };
     let boot = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

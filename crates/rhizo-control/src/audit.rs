@@ -62,10 +62,19 @@ pub enum Kind {
     Granted = 24,
     /// A grant the host revoked, with what was derived from it.
     Revoked = 25,
+    /// An add of a module waiting for its approver: the operator or the
+    /// requester's parent (version 5, design D2 of `add-cell-modules`).
+    /// For the operator, the event `rhizo approvals` follows.
+    Asked = 26,
+    /// A waiting add approved, and by whom.
+    Approved = 27,
+    /// A waiting add refused: denied (and by whom), past its deadline, or
+    /// cancelled when its requester or approver ended or was suspended.
+    Refused = 28,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 16] = [
+    pub const ALL: [Kind; 19] = [
         Kind::Egress,
         Kind::Scope,
         Kind::Tree,
@@ -82,6 +91,9 @@ impl Kind {
         Kind::Floor,
         Kind::Granted,
         Kind::Revoked,
+        Kind::Asked,
+        Kind::Approved,
+        Kind::Refused,
     ];
 
     /// Whether it is a refusal (these fold).
@@ -112,6 +124,9 @@ impl Kind {
             Kind::Floor => "floor",
             Kind::Granted => "granted",
             Kind::Revoked => "revoked",
+            Kind::Asked => "approval-asked",
+            Kind::Approved => "approved",
+            Kind::Refused => "approval-refused",
         }
     }
 

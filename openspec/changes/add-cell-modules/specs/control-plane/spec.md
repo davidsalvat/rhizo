@@ -15,12 +15,18 @@ to the catalogue), `module request` (show lockfiles agents asked for) and
 
 ### Requirement: Approvals from the host
 The kernel SHALL send the host an event for each module request whose
-approver is the host, and `rhizo approvals`, `rhizo approve ID` and
-`rhizo deny ID` SHALL list and answer them.
+approver is the host (an `approval-asked` audit record, protocol 5), and
+`rhizo approvals`, `rhizo approve ID` and `rhizo deny ID` SHALL list and
+answer them. Every answer, and every waiting request refused at its
+deadline or cancelled, SHALL be an audit record saying who answered.
 
 #### Scenario: Operator approves
 - **WHEN** an agent asks for an `ask` module and the operator runs `rhizo approve` on its request
 - **THEN** the agent receives the module's channel
+
+#### Scenario: Nothing waiting
+- **WHEN** the operator runs `rhizo approve 7` or `rhizo deny 7` and no request waits as number 7
+- **THEN** it is refused, saying so, and `rhizo approvals` lists nothing
 
 ### Requirement: Key and proxy commands
 `rhizo` SHALL offer `keys generate --purpose modules|revocation`, `keys
@@ -31,3 +37,4 @@ catalogue modules that are revoked or about to expire), `module unload
 #### Scenario: Revoking a loaded module
 - **WHEN** the operator revokes the digest of a module loaded in a running VM and runs `rhizo module check`, then `rhizo module unload --kill`
 - **THEN** the check names the module, no new add of it succeeds, and its running copies end
+

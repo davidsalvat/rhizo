@@ -329,6 +329,9 @@ fn root_adds_need_the_operator() {
     assert!(host.freeze(echo));
     host.load_module(echo, b"net", b"1", false, Egress::Full, MIN)
         .expect("a module");
+    // Records of earlier tests out of the way: nothing empties the ring
+    // in a test build.
+    while crate::audit::take().is_some() {}
     host.run(|h| !h.host_approvals().is_empty());
     let asked = host.host_approvals();
     assert_eq!(asked.len(), 1);
@@ -346,6 +349,29 @@ fn root_adds_need_the_operator() {
     let snapshot = host.suspend(agent).expect("suspended");
     assert!(host.host_approvals().is_empty(), "refused on the suspend");
     assert!(!host.answer_approval(second, true));
+    // Audited (design D2): each ask, and what became of it.
+    use crate::audit::Kind;
+    let records: Vec<_> = core::iter::from_fn(crate::audit::take)
+        .filter(|r| matches!(r.kind, Kind::Asked | Kind::Approved | Kind::Refused))
+        .collect();
+    let seen: Vec<_> = records.iter().map(|r| (r.kind, r.cell)).collect();
+    assert_eq!(
+        seen,
+        [
+            (Kind::Asked, agent),
+            (Kind::Approved, agent),
+            (Kind::Asked, agent),
+            (Kind::Refused, agent)
+        ]
+    );
+    let said = |at: usize| alloc::string::String::from_utf8_lossy(&records[at].detail).into_owned();
+    assert!(
+        said(1).contains("by the operator of net 1 as `n`"),
+        "{}",
+        said(1)
+    );
+    assert!(said(1).ends_with("approved, made"), "{}", said(1));
+    assert!(said(3).contains("cancelled"), "{}", said(3));
     let resumed = host
         .resume(snapshot, Resume::Eager, true, true)
         .expect("resumed");

@@ -83,7 +83,8 @@ impl Client {
                 dir.0.display()
             )
         })?;
-        let protocol = info.protocol.unwrap_or(PREVIOUS);
+        // A state without one is a server's older than version 4.
+        let protocol = info.protocol.unwrap_or(3);
         if protocol != VERSION && protocol != PREVIOUS {
             return Err(upgrade(protocol));
         }
@@ -100,19 +101,14 @@ impl Client {
         })
     }
 
-    /// Whether the kernel speaks the current protocol (the cell tree).
-    pub fn current(&self) -> bool {
-        self.protocol == VERSION
-    }
-
     /// Sends `request`; returns its identifier.
     pub fn send(&mut self, request: &Request) -> Result<u32, String> {
         let id = self.next_id;
         self.next_id += 1;
         let frame = request.encode_as(self.protocol, id).map_err(|_| {
             format!(
-                "this needs control protocol {VERSION} (the cell tree); the VM's kernel speaks \
-                 {}. {UPGRADE}",
+                "this needs control protocol {VERSION} (approvals of modules, a CPU set on \
+                 `reparent`); the VM's kernel speaks {}. {UPGRADE}",
                 self.protocol
             )
         })?;

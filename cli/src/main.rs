@@ -118,11 +118,41 @@ fn main() -> ExitCode {
                 Ok(())
             }
             Command::Reparent { id, to } => {
-                let reply = Client::connect(&dir)?.call(&Request::Reparent { cell: id, to })?;
+                let request = Request::Reparent {
+                    cell: id,
+                    to,
+                    cpus: 0,
+                };
+                let reply = Client::connect(&dir)?.call(&request)?;
                 match to {
                     0 => println!("made {id} a root in {}", reply.timing()),
                     to => println!("moved {id} under {to} in {}", reply.timing()),
                 }
+                Ok(())
+            }
+            Command::Approvals => {
+                let reply = Client::connect(&dir)?.call(&Request::Approvals)?;
+                let Body::Approvals(rows) = &reply.body else {
+                    return Err(format!("unexpected reply {:?}", reply.body));
+                };
+                println!("{:>6} {:>6}  ADD", "N", "CELL");
+                for (n, a) in rows {
+                    println!(
+                        "{n:>6} {:>6}  {} {} as `{}`, egress {}",
+                        a.cell,
+                        String::from_utf8_lossy(&a.module),
+                        String::from_utf8_lossy(&a.version),
+                        String::from_utf8_lossy(&a.label),
+                        tree::show_egress(&a.egress)
+                    );
+                }
+                println!("{} waiting in {}", rows.len(), reply.timing());
+                Ok(())
+            }
+            Command::Answer { id, approve } => {
+                let reply = Client::connect(&dir)?.call(&Request::Answer { id, approve })?;
+                let said = if approve { "approved" } else { "denied" };
+                println!("{said} {id} in {}", reply.timing());
                 Ok(())
             }
             Command::Policy { id, place } => policy(&mut Client::connect(&dir)?, id, &place),
@@ -463,8 +493,7 @@ fn model_rule(client: &mut Client, llm: Option<&str>) -> Result<Option<Rule>, St
     Ok(Some(rule))
 }
 
-/// The placement `place` gives, `None` for the defaults (which version 3
-/// says too).
+/// The placement `place` gives, `None` for the defaults.
 fn placement(client: &mut Client, place: &tree::Place) -> Result<Option<Placement>, String> {
     if place.is_default() {
         return Ok(None);
@@ -479,8 +508,8 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
         llm: run.llm.clone(),
         ..run.place.clone()
     };
-    // Attached, its output comes right after the reply (protocol 4).
-    let watch = !run.detach && client.current();
+    // Attached, its output comes right after the reply.
+    let watch = !run.detach;
     let request = Run {
         placement: placement(&mut client, &place)?.unwrap_or_else(Placement::root),
         watch,
@@ -675,13 +704,6 @@ fn describe(state: State) -> String {
 
 fn cmd_ps(dir: &Dir, as_tree: bool) -> Result<(), String> {
     let mut client = Client::connect(dir)?;
-    if as_tree && !client.current() {
-        return Err(format!(
-            "the VM's kernel speaks control protocol {}, which has no cell tree; `rhizo ps` \
-             lists its cells",
-            client.protocol
-        ));
-    }
     let reply: Reply = client.call(&Request::List)?;
     let Body::List(cells) = &reply.body else {
         return Err(format!("unexpected reply {:?}", reply.body));

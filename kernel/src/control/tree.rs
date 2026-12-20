@@ -468,7 +468,7 @@ impl Server {
             {
                 return out(&format!("cell {cell}"));
             }
-            Request::Reparent { cell, to } => {
+            Request::Reparent { cell, to, .. } => {
                 if *cell == root || !inside(self, *cell) || *to == 0 || !inside(self, *to) {
                     return out("the move");
                 }
@@ -517,7 +517,9 @@ impl Server {
             | Request::Publish { .. }
             | Request::Withdraw(_)
             | Request::Grant { .. }
-            | Request::Revoke(_) => {
+            | Request::Revoke(_)
+            | Request::Approvals
+            | Request::Answer { .. } => {
                 return Err((
                     Error::Denied,
                     String::from("not for a client scoped to a subtree"),
