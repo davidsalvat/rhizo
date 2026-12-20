@@ -128,7 +128,7 @@ repl:python MODULE...`, it imports each module (its warm-up), says `warm`,
 pauses while the host freezes it, and then each copy serves
 `chan/parent`.
 
-**How `exec` runs a command** (task 1.4, decided with the user). A cell
+**How `exec` runs a command** (task 1.4, decided by the coordinator). A cell
 has no processes: `clone` of a new process is refused, and there is no
 `execve`. A module child also has no `spawn` right (D3a), so it cannot
 start the command as a child cell either. So an `exec` module's entry
