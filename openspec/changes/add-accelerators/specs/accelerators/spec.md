@@ -100,6 +100,10 @@ SHALL be derived per domain so domains never share a provider cache.
 - **WHEN** a cell with a long prompt on a fake API server with a prefix cache forks into ten copies that each send a turn
 - **THEN** the fake records one cache write and ten cache reads, all under one key of that domain
 
+#### Scenario: A turn that asks for no tokens
+- **WHEN** a cell sends a turn of `max` 0 on a session
+- **THEN** its tokens are appended and the turn is answered with no tokens, and no generation is asked of the engine
+
 ### Requirement: A deterministic fake accelerator
 `rhizo-hal` SHALL provide a fake accelerator for host tests, and `xtask` a
 fake broker for in-kernel tests, both deterministic: the same requests

@@ -34,14 +34,15 @@
 //! handles  (version 12) length u64, then the handles the cell held and the
 //!          messages queued on the endpoints of channels kept whole
 //!          ([`Handles`], laid out in `handles.rs`; version 13: views,
-//!          each naming its live mount point)
+//!          each naming its live mount point; version 15: the cell's model
+//!          sessions, after the messages, only when there is one)
 //! tree     (version 11) length u64, then the cell's place in the cell tree,
 //!          its policies, copy generation, sticky bit and wipe ranges
 //!          ([`TreeState`], laid out in `tree.rs`; version 14: the module
 //!          policy); always last
 //! ```
 //!
-//! This code writes version 14 and reads version 13 too, through
+//! This code writes version 15 and reads version 14 too, through
 //! [`upgrade`], which also converts older versions one step at a time
 //! (design D20 of `add-cell-hierarchy`), each step giving the new fields
 //! their safest values: version 10 to 11 the safest tree section (egress
@@ -50,7 +51,9 @@
 //! version 11 to 12 no handle, version 12 to 13 no view (a version-12
 //! file holds none, and reads the same in version 13), version 13 to 14
 //! the empty module policy (a version-13 tree section reads as that in
-//! version 14). The kernel reads only the current and the previous
+//! version 14), version 14 to 15 no model session (a version-14 handles
+//! section ends after its messages, as a version-15 one without a
+//! session does). The kernel reads only the current and the previous
 //! version; `rhizo snapshot upgrade` converts older files.
 //!
 //! Every value is little endian; records are sorted by address.
@@ -88,7 +91,7 @@ use rhizo_net::Record;
 pub mod bundle;
 mod handles;
 mod tree;
-pub use handles::{Handle, Handles, Kind as HandleKind};
+pub use handles::{Handle, Handles, Kind as HandleKind, Session};
 pub use tree::TreeState;
 
 const MAGIC: &[u8; 8] = b"RHZSNAP1";
@@ -97,10 +100,10 @@ const MAGIC: &[u8; 8] = b"RHZSNAP1";
 /// the cell a value its source cannot have seen.
 pub const UNKNOWN_GENERATION: u64 = u64::MAX;
 /// Format version written by this code.
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 /// The version before it, which the kernel also reads (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u32 = 13;
+pub const PREVIOUS: u32 = 14;
 /// The oldest version [`upgrade`] converts, one version at a time.
 pub const OLDEST: u32 = 10;
 const HEADER: usize = 24;
@@ -745,8 +748,14 @@ impl Snapshot {
         if held.contains(&false) {
             return Err(FormatError::BadSockets);
         }
-        handles::decode(snapshot.handles_bytes(), &records, fs.detached().len())
-            .ok_or(FormatError::BadHandles)?;
+        let page = |virt| snapshot.has_page(virt);
+        handles::decode(
+            snapshot.handles_bytes(),
+            &records,
+            fs.detached().len(),
+            page,
+        )
+        .ok_or(FormatError::BadHandles)?;
         Ok(snapshot)
     }
 
@@ -761,6 +770,22 @@ impl Snapshot {
 
     fn page_count(&self) -> usize {
         self.u32_at(16)
+    }
+
+    /// Whether a page record is at address `virt` (records are sorted by
+    /// address).
+    fn has_page(&self, virt: u64) -> bool {
+        let at = |i: usize| u64_at(&self.bytes, self.records() + i * RECORD);
+        let (mut lo, mut hi) = (0, self.page_count());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match at(mid).cmp(&virt) {
+                core::cmp::Ordering::Equal => return true,
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        false
     }
 
     fn thread_count(&self) -> usize {
@@ -1016,8 +1041,8 @@ impl Snapshot {
         &self.bytes[self.handles_at() + 8..self.tree_at()]
     }
 
-    /// Whether the cell held a handle (most cells hold none, and then need
-    /// nothing decoded).
+    /// Whether the cell held a handle or a model session (most cells hold
+    /// none, and then need nothing decoded).
     pub fn has_handles(&self) -> bool {
         self.handles_bytes() != [0; 8]
     }
@@ -1027,7 +1052,8 @@ impl Snapshot {
     /// authority: the kernel decides what each comes back as.
     pub fn handles(&self) -> Handles {
         // Validated by `from_bytes` or written by `capture`.
-        handles::decode(self.handles_bytes(), &self.sockets(), usize::MAX).unwrap_or_default()
+        handles::decode(self.handles_bytes(), &self.sockets(), usize::MAX, |_| true)
+            .unwrap_or_default()
     }
 
     /// Records `h` in place of the handles [`capture`](Self::capture)
@@ -1321,7 +1347,7 @@ pub fn upgrade_file(bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError>
 /// needs (magic, version, checksum, the counts and lengths that place the
 /// sections); [`Snapshot::from_bytes`] checks the rest. Each step gives the
 /// fields it adds their safest values ([`from_10`], [`from_11`],
-/// [`from_12`], [`from_13`]).
+/// [`from_12`], [`from_13`], [`from_14`]).
 /// Deterministic: the same file always converts to the same bytes.
 pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> {
     if bytes.len() < HEADER + STATE + CHECKSUM {
@@ -1349,7 +1375,8 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
             10 => from_10(&mut bytes),
             11 => from_11(&mut bytes)?,
             12 => from_12(&bytes),
-            _ => from_13(&bytes),
+            13 => from_13(&bytes),
+            _ => from_14(&bytes),
         }
         version += 1;
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
@@ -1442,6 +1469,12 @@ fn from_12(_bytes: &[u8]) {}
 /// module may be added).
 fn from_13(_bytes: &[u8]) {}
 
+/// Version 14 to 15 (`bytes` without their checksum): nothing to add. A
+/// version-14 handles section ends after its messages, which is how
+/// version 15 writes a section with no model session: it reads as having
+/// none, the safest (nothing for the host to bind).
+fn from_14(_bytes: &[u8]) {}
+
 /// A function computing the CRC-32C of exported snapshots: [`crc32c`], or
 /// one with the same results that uses the CPU's CRC instructions, which
 /// the kernel passes in (change `fast-mem-primitives`).
@@ -1494,6 +1527,8 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
     !words.remainder().iter().fold(c, |c, &b| byte(c, b))
 }
 
+#[cfg(test)]
+mod accel_tests;
 #[cfg(test)]
 mod handle_tests;
 #[cfg(test)]

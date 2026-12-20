@@ -94,6 +94,7 @@ fn views_round_trip() {
         1 - receiver.live_mount(&volume).unwrap(),
     );
     let h = Handles {
+        sessions: Vec::new(),
         handles: vec![
             view(Rights::READ | Rights::WRITE, b"work", w as u32, 1),
             view(Rights::READ, b"", v as u32, 2),
@@ -159,6 +160,7 @@ fn forged_views_are_refused() {
     ];
     for (i, bad) in cases.into_iter().enumerate() {
         let h = Handles {
+            sessions: Vec::new(),
             handles: vec![bad],
             messages: Vec::new(),
         };
@@ -169,6 +171,7 @@ fn forged_views_are_refused() {
         );
     }
     let twice = Handles {
+        sessions: Vec::new(),
         handles: vec![good.clone(), good.clone()],
         messages: Vec::new(),
     };
@@ -178,6 +181,7 @@ fn forged_views_are_refused() {
     );
     // Views a cell's files do not hold: refused with them.
     let none = Handles {
+        sessions: Vec::new(),
         handles: vec![good],
         messages: Vec::new(),
     };
@@ -240,6 +244,7 @@ fn version_12_file_upgrades_without_views() {
 fn views_exported_as_snapshot_views() {
     let (_, receiver, volume) = cells();
     let h = Handles {
+        sessions: Vec::new(),
         handles: vec![view(Rights::READ, b"v", 0, 1)],
         messages: Vec::new(),
     };

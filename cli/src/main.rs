@@ -892,7 +892,7 @@ fn cmd_stats(dir: &Dir) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     /// `rhizo snapshot upgrade` converts a file a version-10 kernel saved
-    /// (recorded in `rhizo-snapshot`'s test data), four versions older,
+    /// (recorded in `rhizo-snapshot`'s test data), five versions older,
     /// into one the current kernel loads, leaves a current file as it is,
     /// and refuses a damaged one (design D20 of `add-cell-hierarchy`).
     #[test]
