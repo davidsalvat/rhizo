@@ -73,10 +73,13 @@ pub enum Kind {
     /// A waiting add refused: denied (and by whom), past its deadline, or
     /// cancelled when its requester or approver ended or was suspended.
     Refused = 28,
+    /// A module added with a policy delegated to it: its entries and
+    /// budget (version 5, design D3a of `add-cell-modules`).
+    Delegated = 29,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 19] = [
+    pub const ALL: [Kind; 20] = [
         Kind::Egress,
         Kind::Scope,
         Kind::Tree,
@@ -96,6 +99,7 @@ impl Kind {
         Kind::Asked,
         Kind::Approved,
         Kind::Refused,
+        Kind::Delegated,
     ];
 
     /// Whether it is a refusal (these fold).
@@ -129,6 +133,7 @@ impl Kind {
             Kind::Asked => "approval-asked",
             Kind::Approved => "approved",
             Kind::Refused => "approval-refused",
+            Kind::Delegated => "delegated",
         }
     }
 

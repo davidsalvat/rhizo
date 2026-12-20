@@ -50,7 +50,7 @@ fn audit_kinds_have_names_and_codes() {
     assert!(Kind::Egress.is_denial() && Kind::Publish.is_denial() && Kind::Auth.is_denial());
     assert_eq!(Kind::parse("auth-refused"), Some(Kind::Auth));
     assert!(!Kind::Attested.is_denial() && !Kind::Created.is_denial());
-    for kind in [Kind::Asked, Kind::Approved, Kind::Refused] {
+    for kind in [Kind::Asked, Kind::Approved, Kind::Refused, Kind::Delegated] {
         assert!(!kind.is_denial(), "{kind:?} is no denial");
     }
     assert_eq!(Kind::parse("nothing"), None);

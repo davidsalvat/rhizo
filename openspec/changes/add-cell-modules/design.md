@@ -250,6 +250,14 @@ the one before).
   design D17 of `add-cell-hierarchy` (`rhizo reparent N --to root --cpus
   2-3`), which waited for a protocol version with the field.
 - The cell protocol's frames carry the same version byte.
+- **Version 5 stays open to additions only while this change is not
+  archived** (task 1.3a). Each addition is optional and leaves the bytes
+  of what version 5 already encoded unchanged, so a frame without it is
+  the frame it was, and a reader from before it refuses a frame with it
+  as malformed (a checked error, never a misreading). The change's
+  archive freezes version 5: any later wire change takes a new version.
+  Additions so far: the `delegate` section of `add` (D3a), encoded last
+  and only when present, and the audit kind `delegated` (29).
 
 The agent's own requests go to the kernel, not to its parent, so the
 fast, common path involves no other cell. The parent or the host is
@@ -420,7 +428,30 @@ in the same way. The kernel checks, at every level:
 - **depth**: the tree depth limit of 16 (H-D19) applies, with `EMLINK`.
 
 A request past any of these is refused with its reason (`EACCES` for
-entries and egress, `EDQUOT` for the budget) and nothing is made. A
+entries and egress, `EDQUOT` for the budget) and nothing is made.
+
+How the kernel checks it (task 1.3a, second step):
+
+- On the wire, `delegate` is a module policy (budget, approver, entries
+  with their caps and `ask`, `egress = "granted"` and `unsigned` bits)
+  after the add's limits, present only when the add delegates.
+- The module child's limits are its own (the add's, at least the
+  manifest's least limits) with the slice on top, its children as
+  descendants; the slice is the budget of its policy, which the tree
+  reserves from those limits whole, as for any cell holding a policy
+  (D3). An entry's caps bound the module's own limits, not the slice it
+  is delegated.
+- The budget is checked before the entries: a slice past what is left
+  is `EDQUOT` even when it is also past the delegator's whole budget,
+  which would also make the policy not within the delegator's. The tree
+  checks room before the policy order for every child for the same
+  reason.
+- Both are checked before an add waits for approval, so a delegation
+  that cannot be made is refused at once, not after its approver agrees.
+- A delegation made is an audit record of the delegator, `delegated`,
+  naming the module, version and label, the slice (children, memory,
+  sockets), the approver and the entries; a delegation refused with
+  `EACCES` is a `tree` denial like any other add refused so. A
 delegation grants no `spawn` right: the module can add only modules,
 which become the agent's grandchildren under the same rules.
 

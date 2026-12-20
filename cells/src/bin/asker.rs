@@ -84,6 +84,16 @@
 //!   sends `ping` on the first and prints `docs M` of the echo, then
 //!   `handle E` for opening `/run/rhizo/cell/docs` (it holds none);
 //!   prints `done` and sleeps until it is ended.
+//! - `delegator` (task 1.3a): adds `coder` as `coder` delegating it a
+//!   policy, refused `lacks E` for an entry for `requests` its own policy
+//!   lacks, `slice E` for a 32 MiB slice and `granted E` for `python` with
+//!   its egress granted; then adds it with `python` 3, `numpy` and `net`,
+//!   two children, 8 MiB and four sockets (`coder 0 P`), prints `done` and
+//!   sleeps until it is ended.
+//! - `coder` (task 1.3a), a module child holding a delegated policy: adds
+//!   `python` (`python 0 P`) and `numpy` (`numpy 0 P`), is refused `third
+//!   E` for a third module past its slice and `net E` for `net`, whose
+//!   egress it lacks; prints `done` and sleeps until it is ended.
 //! - `child` (task 4.4, `cell.child_spawn_us`): sleeps until the host
 //!   wakes it, then forks a child of 8 MiB, which exits at once; again
 //!   each time it is woken.
@@ -664,6 +674,79 @@ fn add(module: &[u8], version: &[u8], label: &[u8]) -> Payload {
     p
 }
 
+/// An entry of a delegated policy: `module` at version prefix `version`,
+/// no caps, with its egress granted if `granted`.
+fn allow(p: &mut Payload, module: &[u8], version: &[u8], granted: bool) {
+    p.bytes(module)
+        .bytes(version)
+        .u64(u64::MAX)
+        .u64(u64::MAX)
+        .u32(u32::MAX)
+        .u8(if granted { 1 << 1 } else { 0 });
+}
+
+/// An `add` of `coder` as `coder` (8 MiB, eight sockets of its own)
+/// delegating two children, `mib` MiB and four sockets, with the parent
+/// approving, and `entries`: modules, versions and whether each has its
+/// egress granted.
+fn delegating(mib: u64, entries: &[(&[u8], &[u8], bool)]) -> Payload {
+    let mut p = Payload::new();
+    p.bytes(b"coder")
+        .bytes(b"")
+        .bytes(b"coder")
+        .u64(8 << 20)
+        .u64(u64::MAX)
+        .u32(8)
+        .u32(0)
+        .u32(2)
+        .u64(mib << 20)
+        .u64(u64::MAX)
+        .u32(4)
+        .u8(0)
+        .u32(entries.len() as u32);
+    for (module, version, granted) in entries {
+        allow(&mut p, module, version, *granted);
+    }
+    p
+}
+
+fn delegator() -> i32 {
+    let k = open_kernel();
+    let refused = [
+        (&b"lacks"[..], delegating(8, &[(b"requests", b"", false)])),
+        (b"slice", delegating(32, &[(b"python", b"3", false)])),
+        (b"granted", delegating(8, &[(b"python", b"3", true)])),
+    ];
+    for (what, p) in &refused {
+        line(what, ask(k, ADD, p.get(), &[]).0);
+    }
+    let entries: [(&[u8], &[u8], bool); 3] = [
+        (b"python", b"3", false),
+        (b"numpy", b"", false),
+        (b"net", b"", false),
+    ];
+    done(k, b"coder", ADD, delegating(8, &entries).get());
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
+fn coder() -> i32 {
+    let k = open_kernel();
+    done(k, b"python", ADD, add(b"python", b"", b"py").get());
+    done(k, b"numpy", ADD, add(b"numpy", b"", b"np").get());
+    line(
+        b"third",
+        ask(k, ADD, add(b"python", b"", b"py2").get(), &[]).0,
+    );
+    line(b"net", ask(k, ADD, add(b"net", b"", b"net").get(), &[]).0);
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
 fn modules() -> i32 {
     let k = open_kernel();
     done(k, b"add", ADD, add(b"python", b"", b"py").get());
@@ -891,6 +974,8 @@ fn main() -> i32 {
         Some(b"root") => root(),
         Some(b"siblings") => siblings(),
         Some(b"requester") => requester(),
+        Some(b"delegator") => delegator(),
+        Some(b"coder") => coder(),
         _ => 2,
     }
 }

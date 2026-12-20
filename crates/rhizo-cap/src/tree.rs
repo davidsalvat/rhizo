@@ -805,12 +805,17 @@ impl Tree {
         if !spec.egress.within(p.egress())
             || !ceiling.within(p.ceiling())
             || spec.cpu_max > p.cpu_max()
-            || (!spec.modules.is_empty() && !spec.modules.within(p.modules()))
             || (spec.on_parent_end == OnParentEnd::Promote && (module || self.in_module(parent)))
         {
             return Err(Error::Denied);
         }
+        // Room first: a policy whose budget is past what is left is refused
+        // for its budget, one naming what the parent's lacks for that
+        // (design D3a of `add-cell-modules`).
         self.room_for(parent, module, spec.limits.charge(), 1, usage)?;
+        if !spec.modules.is_empty() && !spec.modules.within(p.modules()) {
+            return Err(Error::Denied);
+        }
         if p.depth >= DEPTH_MAX {
             return Err(Error::TooDeep);
         }

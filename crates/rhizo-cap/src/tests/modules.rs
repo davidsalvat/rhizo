@@ -579,3 +579,132 @@ fn module_policy_of_a_child_is_a_subset() {
     );
     assert_eq!(t.check(), Ok(()));
 }
+
+/// Agent 1 (1 GiB, 64 sockets, 16 descendants) holding policy `p`, and a
+/// module child 2 of it with own limits `own` and delegated policy `d`
+/// (design D3a): its limits are its own and the slice on top.
+fn delegated(p: &Policy, d: &Policy, own: Limits) -> (Tree, Result<(), Error>) {
+    let mut t = Tree::new();
+    let l = Limits {
+        sockets: 64,
+        ..limits(GIB, 16)
+    };
+    t.add_root(1, spec(l), 0).unwrap();
+    t.set_modules(1, p.clone(), Actor::Host, &no_use).unwrap();
+    let slice = d.budget();
+    let module = Spec {
+        modules: d.clone(),
+        ..spec(Limits {
+            memory: own.memory + slice.memory,
+            cpu_ns: own.cpu_ns + slice.cpu_ns,
+            sockets: own.sockets + slice.sockets,
+            cells: own.cells + slice.children,
+        })
+    };
+    let r = t.add_module(2, 1, module, Actor::Cell(1));
+    (t, r)
+}
+
+/// `p` with budget `b`.
+fn with_budget(p: &Policy, b: Budget) -> Policy {
+    Policy::new(b, p.approver(), p.entries()).unwrap()
+}
+
+proptest! {
+    /// A delegated policy never exceeds its delegator's (design D3a): a
+    /// delegation is made only when it is within the delegator's policy
+    /// and its slice fits what is left of the delegator's budget, refused
+    /// for its budget (`Budget`) before its entries (`Denied`); and what
+    /// the module then adds, a grandchild of the agent, holds a policy
+    /// within the agent's and is carved from the slice alone.
+    #[test]
+    fn delegation(
+        p in arb_policy(),
+        big in any::<bool>(),
+        random in arb_policy(),
+        tweaks in prop::collection::vec(any::<(u8, u8)>(), 0..3),
+        derived in any::<bool>(),
+        own in (0u64..3, 0u64..3, 0u32..3),
+        grandchildren in prop::collection::vec(
+            (arb_policy(), prop::collection::vec(any::<(u8, u8)>(), 0..3), any::<bool>(), 0u64..3),
+            0..4,
+        ),
+    ) {
+        // A large budget for the agent half the time, and slices of the
+        // random policies' small budgets, so that delegations often fit.
+        let wide = Budget {
+            children: 8,
+            memory: 64 * MIB,
+            cpu_ns: 64,
+            sockets: 16,
+        };
+        let p = if big { with_budget(&p, wide) } else { p };
+        let d = match derived {
+            true => with_budget(&tweaked(&p, &tweaks), random.budget()),
+            false => random,
+        };
+        let own = Limits {
+            memory: own.0 * MIB,
+            cpu_ns: own.1,
+            sockets: own.2,
+            cells: 0,
+        };
+        let (mut t, r) = delegated(&p, &d, own);
+        let slice = d.budget();
+        let charge = Budget {
+            children: slice.children + 1,
+            memory: own.memory + slice.memory,
+            cpu_ns: own.cpu_ns + slice.cpu_ns,
+            sockets: own.sockets + slice.sockets,
+        };
+        let fits = charge.within(&p.budget());
+        match r {
+            Ok(()) => {
+                prop_assert!(fits && (d.is_empty() || d.within(&p)));
+                let left = t.modules_left(1).unwrap();
+                prop_assert_eq!(left.memory, p.budget().memory - charge.memory);
+                prop_assert_eq!(left.children, p.budget().children - charge.children);
+            }
+            Err(Error::Budget) => prop_assert!(!fits),
+            Err(Error::Denied) => prop_assert!(fits && !d.within(&p)),
+            Err(e) => prop_assert!(false, "unexpected {:?}", e),
+        }
+        if r.is_err() {
+            prop_assert_eq!(t.modules_left(1).unwrap(), p.budget());
+            return Ok(());
+        }
+        let before = t.modules_left(1).unwrap();
+        for (i, (random, tweaks, derived, memory)) in grandchildren.iter().enumerate() {
+            let id = 3 + i as u32;
+            let g = &match derived {
+                true => with_budget(&tweaked(&d, tweaks), Budget::ZERO),
+                false => random.clone(),
+            };
+            let s = Spec {
+                modules: g.clone(),
+                ..spec(Limits {
+                    memory: memory * MIB,
+                    cpu_ns: 0,
+                    sockets: 0,
+                    cells: g.budget().children,
+                })
+            };
+            let s = Spec {
+                limits: Limits {
+                    memory: s.limits.memory + g.budget().memory,
+                    cpu_ns: g.budget().cpu_ns,
+                    sockets: g.budget().sockets,
+                    ..s.limits
+                },
+                ..s
+            };
+            if t.add_module(id, 2, s, Actor::Cell(2)).is_ok() {
+                prop_assert!(g.is_empty() || (g.within(&d) && g.within(&p)));
+            }
+            let used = t.modules_left(2).unwrap();
+            prop_assert!(used.within(&slice));
+            prop_assert_eq!(t.modules_left(1).unwrap(), before, "the agent's is untouched");
+        }
+        prop_assert_eq!(t.check(), Ok(()));
+    }
+}

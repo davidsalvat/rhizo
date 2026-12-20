@@ -11,6 +11,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(module_approvals),
     ktest_case!(root_adds_need_the_operator),
     ktest_case!(module_child_asks_its_agent),
+    ktest_case!(delegated_grandchildren),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -481,5 +482,147 @@ fn siblings() {
     );
     assert!(host.drop_template(req));
     assert!(host.drop_template(docs));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-modules`, "Delegated module policies" and "Delegation never
+/// exceeds the delegator" (task 1.3a, design D3a): an agent delegating an
+/// entry its policy lacks, a slice past what is left of its budget, or
+/// egress its entry does not grant is refused each time, making nothing.
+/// It then adds `coder` delegating `python`, `numpy` and `net` with two
+/// children: `coder` adds `python` and `numpy` as the agent's
+/// grandchildren, carved from the slice; a third is refused for the slice,
+/// and `net` for its egress, which `coder` lacks. The agent's budget shows
+/// the whole slice taken, and the delegation is audited with its entries
+/// and budget. Everything comes back when they end.
+fn delegated_grandchildren() {
+    delegations();
+    let before = memory_balance();
+    delegations();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// One round of [`delegated_grandchildren`].
+fn delegations() {
+    use crate::audit::Kind;
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let agent = spawn(&mut host, "asker", &[b"delegator"]);
+    let limits = Quota {
+        memory: 64 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(agent, limits, 8));
+    let entries = [
+        entry(b"coder", b"", None),
+        entry(b"python", b"3", None),
+        entry(b"numpy", b"", None),
+        entry(b"net", b"", None),
+    ];
+    let budget = Budget {
+        children: 4,
+        memory: 32 * MIB,
+        cpu_ns: u64::MAX,
+        sockets: 16,
+    };
+    let policy = Policy::new(budget, Approver::Parent, &entries).expect("a policy");
+    host.set_modules(agent, policy).expect("its policy");
+    host.grant_kernel(agent, kernel::MODULES)
+        .expect("kernel endpoint");
+    let coder = spawn(&mut host, "asker", &[b"coder"]);
+    assert!(host.freeze(coder));
+    // Its kernel endpoint, its channel to the agent and those to its two
+    // modules, with their descriptors.
+    let room = Limits {
+        memory: 8 * MIB,
+        sockets: 8,
+        ..MIN
+    };
+    host.load_module(coder, b"coder", b"1", false, Egress::None, room)
+        .expect("a module");
+    let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
+    assert!(host.freeze(echo));
+    for (name, egress) in [
+        (&b"python"[..], Egress::None),
+        (b"numpy", Egress::None),
+        (b"net", Egress::Full),
+    ] {
+        host.load_module(echo, name, b"3.13", false, egress, MIN)
+            .expect("a module");
+    }
+    while crate::audit::take().is_some() {}
+    let done = |h: &mut Host, id| h.output(id).is_some_and(|o| o.ends_with(b"done\n"));
+    host.run(|h| done(h, agent));
+    let tree = host.tree();
+    let children: Vec<u32> = tree.children(agent).collect();
+    assert_eq!(children.len(), 1, "only the delegation made a cell");
+    let coder_cell = children[0];
+    host.run(|h| done(h, coder_cell));
+    let tree = host.tree();
+    let n = tree.get(coder_cell).expect("coder");
+    assert!(n.is_module());
+    let slice = Budget {
+        children: 2,
+        memory: 8 * MIB,
+        cpu_ns: u64::MAX,
+        sockets: 4,
+    };
+    assert_eq!(n.modules().budget(), slice, "its delegated budget");
+    assert_eq!(n.modules().entries().len(), 3);
+    assert_eq!(n.limits().memory, 16 * MIB, "its own and the slice");
+    let grandchildren: Vec<u32> = tree.children(coder_cell).collect();
+    assert_eq!(grandchildren.len(), 2, "python and numpy");
+    for &g in &grandchildren {
+        assert!(tree.get(g).is_some_and(|g| g.is_module()));
+    }
+    let left = tree.modules_left(agent).expect("agent");
+    assert_eq!(
+        (left.children, left.memory, left.sockets),
+        (1, 16 * MIB, 4),
+        "the whole slice taken"
+    );
+    let left = tree.modules_left(coder_cell).expect("coder");
+    assert_eq!((left.children, left.memory), (0, 0), "the slice used up");
+    let records: Vec<_> = core::iter::from_fn(crate::audit::take).collect();
+    let delegated: Vec<_> = records
+        .iter()
+        .filter(|r| r.kind == Kind::Delegated)
+        .collect();
+    assert_eq!(delegated.len(), 1, "one delegation made");
+    assert_eq!(delegated[0].cell, agent);
+    let detail = core::str::from_utf8(&delegated[0].detail).expect("text");
+    assert_eq!(
+        detail,
+        "add of coder (version ``) as `coder` delegated: 2 children, 8 MiB, 4 sockets, \
+         approver parent; entries: python 3, numpy, net"
+    );
+    for cell in [agent, coder_cell] {
+        assert!(
+            records
+                .iter()
+                .any(|r| r.kind == Kind::Tree && r.cell == cell),
+            "refusals of {cell} audited"
+        );
+    }
+    let output = host.output(coder_cell).map(<[u8]>::to_vec);
+    assert_eq!(
+        output.as_deref(),
+        Some(&b"kernel 0\npython 0 3\nnumpy 0 4\nthird 122\nnet 13\ndone\n"[..])
+    );
+    assert!(host.kill(agent));
+    host.run(|_| false);
+    assert_eq!(
+        ended(&host, agent),
+        (
+            Ending::Killed,
+            "kernel 0\nlacks 13\nslice 122\ngranted 13\ncoder 0 2\ndone\n".into()
+        )
+    );
+    for g in grandchildren {
+        assert_eq!(ended(&host, g).0, Ending::Killed, "they end with the agent");
+    }
+    assert!(host.drop_template(coder));
+    assert!(host.drop_template(echo));
     assert!(host.tree().is_empty());
 }

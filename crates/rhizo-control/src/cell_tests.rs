@@ -113,6 +113,7 @@ fn add() -> Add {
         version: b"2".to_vec(),
         label: b"np".to_vec(),
         limits: Limits::NONE,
+        delegate: None,
     }
 }
 
@@ -293,17 +294,52 @@ fn request() -> impl Strategy<Value = CellRequest> {
         (bytes(), proptest::option::of(bytes()))
             .prop_map(|(cell, to)| CellRequest::Reparent { cell, to }),
         bytes().prop_map(|cell| CellRequest::Promote { cell }),
-        (bytes(), bytes(), bytes(), limits()).prop_map(|(module, version, label, limits)| {
-            CellRequest::Add(Add {
-                module,
-                version,
-                label,
-                limits,
-            })
-        }),
+        (
+            bytes(),
+            bytes(),
+            bytes(),
+            limits(),
+            proptest::option::of(modules().prop_map(alloc::boxed::Box::new))
+        )
+            .prop_map(|(module, version, label, limits, delegate)| {
+                CellRequest::Add(Add {
+                    module,
+                    version,
+                    label,
+                    limits,
+                    delegate,
+                })
+            }),
         Just(CellRequest::Approvals),
         (any::<u32>(), any::<bool>()).prop_map(|(id, approve)| CellRequest::Answer { id, approve }),
     ]
+}
+
+pub(crate) fn modules() -> impl Strategy<Value = Modules> {
+    let allow = (bytes(), bytes(), any::<(u64, u64, u32)>(), 0..=allow::ALL).prop_map(
+        |(module, version, (memory, cpu_ns, sockets), flags)| Allow {
+            module,
+            version,
+            memory,
+            cpu_ns,
+            sockets,
+            flags,
+        },
+    );
+    (
+        any::<(u32, u64, u64, u32, bool)>(),
+        proptest::collection::vec(allow, 0..3),
+    )
+        .prop_map(
+            |((children, memory, cpu_ns, sockets, host), entries)| Modules {
+                children,
+                memory,
+                cpu_ns,
+                sockets,
+                host,
+                entries,
+            },
+        )
 }
 
 pub(crate) fn approval() -> impl Strategy<Value = Approval> {
@@ -416,4 +452,90 @@ proptest! {
             prop_assert_eq!(&got.encode(id), &changed);
         }
     }
+}
+
+/// A delegation for `add`: two children and 512 MiB, `python` 3.13 and
+/// `numpy` 2 asked for each time.
+fn delegate() -> Modules {
+    let entry = |module: &[u8], version: &[u8]| Allow {
+        module: module.to_vec(),
+        version: version.to_vec(),
+        memory: u64::MAX,
+        cpu_ns: u64::MAX,
+        sockets: u32::MAX,
+        flags: allow::ASK,
+    };
+    Modules {
+        children: 2,
+        memory: 512 << 20,
+        cpu_ns: u64::MAX,
+        sockets: 8,
+        host: false,
+        entries: alloc::vec![entry(b"python", b"3.13"), entry(b"numpy", b"2")],
+    }
+}
+
+/// How an `add` read before its `delegate` section (version 5 as #230
+/// left it): any byte past the limits is refused.
+fn add_before_delegation(message: &[u8]) -> Result<Add, Error> {
+    let (kind, _, payload) = frame(message).map_err(|(_, e)| e)?;
+    assert_eq!(kind, kind::ADD);
+    let mut r = Reader(payload);
+    let add = Add {
+        module: r.bytes()?,
+        version: r.bytes()?,
+        label: r.bytes()?,
+        limits: r.limits()?,
+        delegate: None,
+    };
+    r.end()?;
+    Ok(add)
+}
+
+/// The `delegate` section is an addition to version 5 (design D3a): an add
+/// without one is the frame it always was, which both readers take alike;
+/// one with it is refused cleanly by a reader from before it, and read
+/// back by the current one; a broken section is refused, never misread.
+#[test]
+fn add_delegate_is_an_addition_to_version_5() {
+    let plain = CellRequest::Add(add()).encode(7);
+    let mut payload = Vec::new();
+    for field in [&b"numpy"[..], b"2", b"np"] {
+        payload.extend_from_slice(&(field.len() as u32).to_le_bytes());
+        payload.extend_from_slice(field);
+    }
+    payload.extend_from_slice(&u64::MAX.to_le_bytes());
+    payload.extend_from_slice(&u64::MAX.to_le_bytes());
+    payload.extend_from_slice(&u32::MAX.to_le_bytes());
+    payload.extend_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(
+        plain,
+        crate::encode_frame(kind::ADD, 7, &payload),
+        "unchanged"
+    );
+    assert_eq!(add_before_delegation(&plain), Ok(add()));
+    assert_eq!(
+        CellRequest::decode(&plain),
+        Ok((7, CellRequest::Add(add())))
+    );
+
+    let with = Add {
+        delegate: Some(alloc::boxed::Box::new(delegate())),
+        ..add()
+    };
+    let new = CellRequest::Add(with.clone()).encode(8);
+    assert_eq!(add_before_delegation(&new), Err(Error::Malformed));
+    assert_eq!(CellRequest::decode(&new), Ok((8, CellRequest::Add(with))));
+
+    // Cut anywhere inside the section, or with a flag past the known
+    // ones: refused.
+    let body = &new[HEADER_LEN..];
+    for cut in payload.len() + 1..body.len() {
+        let cut = crate::encode_frame(kind::ADD, 8, &body[..cut]);
+        assert_eq!(CellRequest::decode(&cut), Err((8, Error::Malformed)));
+    }
+    let mut odd = body.to_vec();
+    *odd.last_mut().unwrap() = allow::ALL + 1;
+    let odd = crate::encode_frame(kind::ADD, 8, &odd);
+    assert_eq!(CellRequest::decode(&odd), Err((8, Error::Malformed)));
 }
