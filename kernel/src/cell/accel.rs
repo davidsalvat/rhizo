@@ -44,6 +44,30 @@ pub const FAKE_MODEL: Fingerprint = [
     0x32, 0x93, 0xc3, 0x68, 0x89, 0x43, 0x69, 0xfc, 0xf0, 0xd9, 0x69, 0xb5, 0x25, 0x65, 0x08, 0xc3,
 ];
 
+/// The hosted model `xtask`'s broker serves besides the fake (`hosted=HEX`,
+/// its fingerprint, whose endpoint has a port chosen at start), and the
+/// fake API server behind it (`api=ADDR:PORT`), whose counts the in-kernel
+/// tests and `accel.api_cache_writes` read (tasks 3.2 and 3.3).
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
+pub fn hosted_model() -> Option<(Fingerprint, ([u8; 4], u16))> {
+    let mut buf = [0u8; 1024];
+    let cmdline = crate::arch::platform::cmdline(&mut buf);
+    let (mut model, mut api) = (None, None);
+    for word in cmdline.split(|b| b.is_ascii_whitespace()) {
+        if let Some(hex) = word.strip_prefix(b"hosted=").filter(|h| h.len() == 64) {
+            let mut out = [0u8; 32];
+            for (o, pair) in out.iter_mut().zip(hex.chunks_exact(2)) {
+                let digit = |d: u8| (d as char).to_digit(16);
+                *o = (digit(pair[0])? * 16 + digit(pair[1])?) as u8;
+            }
+            model = Some(out);
+        } else if let Some(v) = word.strip_prefix(b"api=") {
+            api = rhizo_core::options::endpoint(v);
+        }
+    }
+    model.zip(api)
+}
+
 /// How often the card is polled while the broker owes a reply.
 const IN_FLIGHT_POLL_NS: u64 = 100_000;
 

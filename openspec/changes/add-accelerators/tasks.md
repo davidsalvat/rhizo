@@ -38,7 +38,7 @@ D11).
 - [x] 3.2 Routing of fork families, breakpoints at fork points, lifetimes from the cell's state, cache keys derived per domain (D8, D9); verify `cargo test -p rhizo-accel routing` and the in-kernel `ten_forks_one_cache_write`
   - [x] The library half: fork families, their provider routes and cache key inputs, breakpoints at fork points, lifetimes from the expected idle time, in `rhizo-accel` (`routing.rs`); verify `cargo test -p rhizo-accel routing`
   - [x] The in-kernel `ten_forks_one_cache_write`, as D8 lays out (decided by the coordinator): (a) a turn of `max` 0 appends only, (b) one broker serving several engines, dispatching `Open` by fingerprint, (c) the fake API server hosted by `xtask` with its write and read counts; verify the in-kernel `ten_forks_one_cache_write` and `a_turn_of_max_0_appends_only` on both architectures
-- [ ] 3.3 Benchmark `accel.api_cache_writes` (D13); verify `cargo xtask bench`
+- [x] 3.3 Benchmark `accel.api_cache_writes` (D13), from an `accel hosted` cell forked into ten copies as the in-kernel `ten_forks_one_cache_write` runs it; verify `cargo xtask bench` (it reads 1)
 
 ## 4. Phase D: GPUs (self-hosted runner)
 
