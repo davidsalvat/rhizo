@@ -552,6 +552,33 @@ The broker is that gateway when `rhizo up --accel` is used:
   cell sends its history again; the provider's cache makes that cheap
   when the key and lifetime still match.
 
+What phase C's first step does (task 3.1):
+
+- **Byte tokens.** A hosted API takes text, not a model's token ids, so
+  a session on a hosted model speaks byte tokens: each token is one byte
+  (0 to 255) of UTF-8 text. An append is the user's turn, and a
+  generation is the assistant's turn. A hosted model's fingerprint
+  hashes its endpoint and name in place of weights.
+- **One API shape.** OpenAI-compatible `/v1/chat/completions`, with
+  `prompt_cache_key` and `prompt_cache_retention` (`in_memory`, or `24h`
+  for the long lifetime). The cached tokens the provider reports
+  (`usage.prompt_tokens_details.cached_tokens`) tell the broker what it
+  did not compute again.
+- **Keys.** The API key is read from an environment variable the
+  operator names (`--api-key-env`). It never appears on a command line,
+  in a frame, or in the broker's debug output. The per-domain cache key
+  is the SHA-256 of a secret the broker draws at start and the domain.
+  The secret lasts as long as the broker; task 3.2 derives keys per fork
+  family as well.
+- **Plain HTTP for now.** The broker's HTTP client is the one from 1.3:
+  `http://` only, enough for the fake API server and for a local
+  TLS-terminating proxy. Reaching a provider over HTTPS directly needs a
+  TLS client, a new dependency to justify in its own task.
+- **Tests use a fake API server** with a provider's prefix cache (per
+  cache key, on message boundaries, lifetimes on a clock the test moves,
+  refreshed on a hit) and counts of cache writes and reads. No real key
+  or hosted API is used.
+
 ## D9. Security
 
 - **IOMMU mandatory.** The broker refuses a device whose DMA is not

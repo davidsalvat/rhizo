@@ -3,23 +3,13 @@
 //! each session's tokens; `Generate` sends the whole context with
 //! `cache_prompt`, so the server computes only what its prompt cache does
 //! not hold, and reports how many tokens it prefilled (`timings.prompt_n`).
-//!
-//! HTTP/1.1 is written by hand over a TCP stream (one request per
-//! connection, `Content-Length` bodies): the server is local, and this
-//! needs no new dependency.
 
-use super::Engine;
 use super::gguf::Model;
+use super::{Engine, http};
 use rhizo_accel::Fingerprint;
 use rhizo_accel::frame::{Failure, Params};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
-
-/// How long one request to the server may take.
-const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A `llama-server` serving [`Model`].
 #[derive(Debug)]
@@ -36,13 +26,8 @@ impl Llama {
     /// The engine for the server at `url` (`http://host:port`), which
     /// serves `model`.
     pub fn new(url: &str, model: Model) -> Result<Self, String> {
-        let address = url
-            .strip_prefix("http://")
-            .ok_or_else(|| format!("{url}: only http://host:port is supported"))?
-            .trim_end_matches('/')
-            .to_string();
         Ok(Self {
-            address,
+            address: http::address(url)?,
             model,
             sessions: HashMap::new(),
             next: 1,
@@ -55,40 +40,6 @@ impl Llama {
     pub fn prefilled(&self) -> u64 {
         self.prefilled
     }
-
-    /// POSTs `body` as JSON to `path`; the reply's JSON body.
-    fn post(&self, path: &str, body: &Value) -> Result<Value, Failure> {
-        let body = body.to_string();
-        let mut stream = TcpStream::connect(&self.address).map_err(|_| Failure::DeviceLost)?;
-        let _ = stream.set_read_timeout(Some(TIMEOUT));
-        let request = format!(
-            "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            self.address,
-            body.len()
-        );
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|_| Failure::DeviceLost)?;
-        let mut reply = Vec::new();
-        stream
-            .read_to_end(&mut reply)
-            .map_err(|_| Failure::DeviceLost)?;
-        let (status, body) = response(&reply).ok_or(Failure::DeviceLost)?;
-        match status {
-            200 => serde_json::from_slice(body).map_err(|_| Failure::DeviceLost),
-            400..=499 => Err(Failure::Refused),
-            _ => Err(Failure::DeviceLost),
-        }
-    }
-}
-
-/// The status and body of an HTTP/1.1 response with its body whole.
-fn response(bytes: &[u8]) -> Option<(u16, &[u8])> {
-    let end = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = std::str::from_utf8(&bytes[..end]).ok()?;
-    let status = head.split(' ').nth(1)?.parse().ok()?;
-    Some((status, &bytes[end + 4..]))
 }
 
 impl Engine for Llama {
@@ -100,7 +51,7 @@ impl Engine for Llama {
         self.model.kv_bytes()
     }
 
-    fn open(&mut self) -> Result<u32, Failure> {
+    fn open(&mut self, _domain: u32) -> Result<u32, Failure> {
         let id = self.next;
         self.next += 1;
         self.sessions.insert(id, Vec::new());
@@ -118,8 +69,10 @@ impl Engine for Llama {
         if context.is_empty() {
             return Err(Failure::Refused);
         }
-        let reply = self.post(
+        let reply = http::post(
+            &self.address,
             "/completion",
+            None,
             &json!({
                 "prompt": context,
                 "n_predict": params.max,
@@ -157,18 +110,6 @@ impl Engine for Llama {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn accel_llama_reads_whole_responses() {
-        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
-        assert_eq!(response(reply), Some((200, &b"{}"[..])));
-        assert_eq!(
-            response(b"HTTP/1.1 400 Bad Request\r\n\r\n"),
-            Some((400, &b""[..]))
-        );
-        assert_eq!(response(b"HTTP/1.1 200 OK\r\n"), None);
-        assert_eq!(response(b"garbage\r\n\r\n"), None);
-    }
 
     #[test]
     fn accel_llama_takes_only_local_http() {

@@ -1,14 +1,19 @@
 //! `rhizo accel serve`: the accelerator broker (designs D3 and D4 of
 //! `add-accelerators`). It listens for the kernel's frames (`rhizo-accel`)
 //! and runs them on an engine: `fake`, the deterministic engine of
-//! `rhizo-hal`, or `llama`, a `llama-server` it reaches over HTTP.
+//! `rhizo-hal`; `llama`, a `llama-server` it reaches over HTTP; or `api`,
+//! a hosted model's API, which makes the broker the `model` gateway.
 //!
 //! The broker keeps each session's domain, rights and budget: a session is
 //! reached only from the domain that opened it, generating needs `infer`,
 //! and a session's keys and values never take more device memory than its
 //! budget. What a session costs goes back to the kernel as a `Charge`.
 
+pub mod api;
+#[cfg(test)]
+mod fake_api;
 pub mod gguf;
+mod http;
 pub mod llama;
 
 use rhizo_accel::frame::{self, Failure, Header, Params, Reply, Request};
@@ -25,8 +30,8 @@ pub trait Engine: Send {
     fn model(&self) -> Fingerprint;
     /// Device bytes the keys and values of one token take.
     fn kv_bytes(&self) -> u64;
-    /// Opens an empty session.
-    fn open(&mut self) -> Result<u32, Failure>;
+    /// Opens an empty session for a cell of `domain`.
+    fn open(&mut self, domain: u32) -> Result<u32, Failure>;
     /// Appends `tokens` to a session's context; the device time it took,
     /// in microseconds.
     fn append(&mut self, session: u32, tokens: &[u32]) -> Result<u64, Failure>;
@@ -80,7 +85,7 @@ impl Engine for Fake {
     fn kv_bytes(&self) -> u64 {
         FAKE_KV_BYTES as u64
     }
-    fn open(&mut self) -> Result<u32, Failure> {
+    fn open(&mut self, _domain: u32) -> Result<u32, Failure> {
         self.0.open(fake_model()).map_err(failure)
     }
     fn append(&mut self, session: u32, tokens: &[u32]) -> Result<u64, Failure> {
@@ -150,7 +155,7 @@ impl<E: Engine> Broker<E> {
             if model != self.engine.model() {
                 return Err(Failure::NoModel);
             }
-            let session = self.engine.open()?;
+            let session = self.engine.open(domain)?;
             self.sessions.insert(
                 session,
                 Session {

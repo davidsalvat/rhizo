@@ -49,6 +49,22 @@ fn main() -> ExitCode {
                     let model = accel::gguf::read(&model)?;
                     accel::serve(&serve.listen, accel::llama::Llama::new(&server, model)?)
                 }
+                args::Engine::Api {
+                    server,
+                    model,
+                    key_env,
+                    long,
+                } => {
+                    use accel::api::{Api, Lifetime};
+                    let key = accel::api::key_from_env(&key_env)?;
+                    let lifetime = if long {
+                        Lifetime::Long
+                    } else {
+                        Lifetime::Short
+                    };
+                    let api = Api::new(&server, &model, key, accel::api::secret()?, lifetime)?;
+                    accel::serve(&serve.listen, api)
+                }
             },
             Command::Run(run) if run.template == "python-agent" => {
                 agent::run(&mut Client::connect(&dir)?, &run)
