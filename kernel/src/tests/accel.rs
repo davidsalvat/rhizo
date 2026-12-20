@@ -1,7 +1,8 @@
 //! Accelerators (spec `accelerators`, task 1.4 of `add-accelerators`): a
 //! cell chats with the fake broker `xtask` starts (`accel=`) through its
 //! handle, within its handle's budgets; a cell without one reaches neither
-//! the entry nor the broker. The cell is `cells/src/bin/accel.rs`.
+//! the entry nor the broker; a copy of a cell continues its sessions from
+//! where they were (task 2.2). The cell is `cells/src/bin/accel.rs`.
 
 use super::cells::{ended, spawn};
 use super::*;
@@ -12,6 +13,7 @@ use rhizo_cap::{AccelBudget, AccelTerms, Rights};
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_chats_through_its_accelerator),
     ktest_case!(no_handle_no_accelerator),
+    ktest_case!(forked_sessions_continue_without_prefill),
 ];
 
 /// The fingerprint of the fake broker's model (`rhizo accel serve
@@ -97,4 +99,55 @@ fn no_handle_no_accelerator() {
         ended(&host, id),
         (Ending::Exit(0), "open 2 connect 13\n".into())
     );
+}
+
+/// Spec `accelerators`, "Fork without prefill": a cell with a 4,096-token
+/// session, forked into four copies as it sends its next turn and then
+/// killed, while a cell that is never forked runs the same turns. Each
+/// copy's answer is the unforked cell's, the broker prefilled nothing
+/// again for the forks, and the copies' sessions outlive their source.
+fn forked_sessions_continue_without_prefill() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let mut host = Host::new();
+    let budget = AccelBudget {
+        mem: 64 << 20,
+        kv_host: 0,
+        time: 0,
+        sessions: 16,
+    };
+    host.register_accel(ACCEL, &[FAKE_MODEL], budget)
+        .expect("register the fake");
+    // The source's session and its four copies'.
+    let terms = AccelTerms {
+        models: 1,
+        budget: AccelBudget {
+            mem: 1 << 20,
+            sessions: 5,
+            ..HANDLE
+        },
+    };
+    let [source, fresh] = [0; 2].map(|_| spawn(&mut host, "accel", &[b"fork", b"chat"]));
+    for id in [source, fresh] {
+        host.grant_accel(id, ACCEL, Rights::INFER, terms, b"chat")
+            .expect("a handle");
+    }
+    while host.output(source) != Some(b"ready\n") {
+        host.step();
+    }
+    let refilled = Host::accel_refilled();
+    let copies = host.fork(source, 4).expect("fork");
+    assert!(host.kill(source));
+    host.run(|_| false);
+    let (ending, out) = ended(&host, fresh);
+    assert_eq!(ending, Ending::Exit(0), "{out}");
+    let expected = out.strip_prefix("ready\n").expect("ready first");
+    assert!(expected.starts_with("tokens "), "{out}");
+    for id in copies {
+        assert_eq!(ended(&host, id), (Ending::Exit(0), expected.into()));
+    }
+    assert_eq!(Host::accel_refilled(), refilled, "nothing prefilled again");
+    assert!(host.tree().is_empty());
 }

@@ -199,12 +199,18 @@ impl Host {
     /// view (its live mounts become files of its own, or empty
     /// directories), and a channel its budget cannot hold stays reset in
     /// it. A kernel endpoint the kernel serves for `source` is inherited,
-    /// a new one with its rights. Called only once cells have handles, off
-    /// the path of copies without them.
+    /// a new one with its rights. Each accelerator session of `source` is
+    /// forked for a copy in its domain (design D6 of `add-accelerators`):
+    /// a new channel of the copy's with the messages of the source's, held
+    /// as a session under the same handle and forked at the broker; past
+    /// the handle's `accel.sessions` it stays reset in the copy. Called
+    /// only once cells have handles, off the path of copies without them.
     #[inline(never)]
     pub(super) fn copy_handles(&mut self, source: u32, sockets: &[u32], copies: &mut [Box<Live>]) {
         let ids: Vec<u32> = copies.iter().map(|c| c.cell.id).collect();
-        let kernel = self.with_handles(|net, tree, grants| {
+        let domain = self.domain(source);
+        let near: Vec<bool> = ids.iter().map(|&c| self.domain(c) == domain).collect();
+        let (kernel, forked) = self.with_handles(|net, tree, grants| {
             let kernel = net.kernel_rights(source);
             let held: Vec<Label> = grants
                 .held_by(source)
@@ -233,7 +239,19 @@ impl Host {
                 .collect();
             inner.sort_unstable();
             inner.dedup();
-            for copy in copies.iter_mut() {
+            // The source's accelerator sessions: the socket, its end, grant
+            // and rights, and the handle the kernel's end is under.
+            let sessions: Vec<(usize, u32, u32, Rights, u32)> = sockets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &h)| {
+                    let (end, g, rights) = net.endpoint_of(h)?;
+                    let (cell, accel) = net.session(end ^ 1)?;
+                    (cell == source).then_some((i, end, g, rights, accel))
+                })
+                .collect();
+            let mut forked = Vec::new();
+            for (k, copy) in copies.iter_mut().enumerate() {
                 let id = copy.cell.id;
                 // Its copy of the kernel endpoint reads as reset; a new
                 // one takes its place below.
@@ -291,10 +309,53 @@ impl Host {
                     // An end no socket took closes now.
                     net.drop_channel(ch);
                 }
+                for &(i, end, g, rights, accel) in sessions.iter().filter(|_| near[k]) {
+                    let room = grants.get(accel).map_or(0, |x| x.accel().budget.sessions);
+                    if net.sessions_of(accel).count() >= room as usize {
+                        continue;
+                    }
+                    let Some(ch) = new_channel(net, tree, id, &copy.frames) else {
+                        continue;
+                    };
+                    let [a, b] = rhizo_cap::Channels::endpoints(ch);
+                    let (mine, theirs) = if end & 1 == 0 { (a, b) } else { (b, a) };
+                    for (from, to) in [(end, mine), (end ^ 1, theirs)] {
+                        let messages = net.channels().messages(from);
+                        queue(net, to, &messages);
+                    }
+                    let new = grants
+                        .copy_endpoints(tree, source, id, &[(end, mine)])
+                        .ok()
+                        .and_then(|pairs| pairs.into_iter().find(|p| p.0 == g));
+                    let s = new.and_then(|(_, n)| net.endpoint(mine, n, rights).ok());
+                    if let Some(s) = s
+                        && net.fork_session(end ^ 1, theirs, id).is_ok()
+                    {
+                        replaced.push((i, s));
+                        forked.push((end ^ 1, theirs));
+                        continue;
+                    }
+                    if let Some((_, n)) = new {
+                        if let Some(s) = s {
+                            net.grant_gone(n);
+                            net.release(s);
+                        }
+                        let _ = grants.revoke(tree, Actor::Host, n, &mut |_, _| {});
+                    }
+                    net.drop_channel(ch);
+                }
+                if !replaced.is_empty() {
+                    // A call it waits in makes itself again, on its own
+                    // endpoints.
+                    copy.cell.threads.wake_io();
+                }
                 replace_sockets(net, &mut copy.fs, &replaced);
             }
-            kernel
+            (kernel, forked)
         });
+        if !forked.is_empty() {
+            self.fork_sessions(&forked);
+        }
         // The kernel endpoint is inherited, with the source's rights
         // (design D13); a copy it cannot be made for has none.
         if kernel == 0 {

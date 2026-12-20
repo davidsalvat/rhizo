@@ -11,6 +11,12 @@
 //! never reaches the broker itself: its address is in the host's deny
 //! floor like every host address, and not carved out of it.
 //!
+//! A copy of a cell holding sessions holds forks of them (design D6,
+//! [`Host::fork_sessions`]): each forked at the broker with one `Fork`
+//! frame, sent after what the source sent before, its unsent turns its
+//! own too, and the answers to the source's turn in flight answered to
+//! it as well, since the copy waits for them as its source does.
+//!
 //! Nothing here runs on the scheduling path: a cell waiting for tokens
 //! blocks on its endpoint like on any socket (design D5).
 
@@ -46,8 +52,15 @@ struct Link {
     accels: Vec<(u32, Vec<Fingerprint>)>,
     sessions: Vec<Session>,
     /// Requests the broker has not finished answering: identifier and the
-    /// kernel's end of their session.
+    /// kernel's end of their session (a request in flight when its
+    /// session was forked, once per copy too).
     waiting: Vec<(u32, u32)>,
+    /// Tokens the broker computed again to make forks (`Forked`).
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(dead_code, reason = "read by in-kernel tests")
+    )]
+    refilled: u64,
 }
 
 /// One session, from its first turn.
@@ -69,6 +82,8 @@ struct Session {
     held: u64,
     /// The handle that opened it.
     grant: u32,
+    /// The `Fork` request that makes it at the broker, while unanswered.
+    fork: Option<u32>,
 }
 
 static LINK: Global<Link> = Global::new(Link {
@@ -81,6 +96,7 @@ static LINK: Global<Link> = Global::new(Link {
     accels: Vec::new(),
     sessions: Vec::new(),
     waiting: Vec::new(),
+    refilled: 0,
 });
 
 /// Whether some session is open: the card is then polled for the broker.
@@ -98,11 +114,54 @@ fn errno(f: Failure) -> u32 {
 }
 
 impl Link {
-    fn send(&mut self, domain: u32, end: u32, request: &Request) {
+    fn send(&mut self, domain: u32, end: u32, request: &Request) -> u32 {
         let id = self.next;
         self.next = self.next.wrapping_add(1).max(1);
         request.encode(Header { id, domain }, &mut self.out);
         self.waiting.push((id, end));
+        id
+    }
+
+    /// The session at `from` forked as the session of a copy at `to`:
+    /// forked at the broker once open there (after what `from` sent
+    /// before), with `from`'s unsent turns, and its turn in flight
+    /// answered at `to` too. A session with nothing at the broker yet has
+    /// its copy open one of its own. `false` if no frame was queued.
+    fn fork(&mut self, from: u32, to: u32) -> bool {
+        let Some(s) = self.sessions.iter().find(|s| s.end == from) else {
+            return false; // no turn taken yet: the copy's first opens one
+        };
+        let mut copy = Session {
+            end: to,
+            domain: s.domain,
+            model: s.model,
+            mem: s.mem,
+            broker: None,
+            opening: false,
+            busy: false,
+            turns: s.turns.clone(),
+            held: s.held,
+            grant: s.grant,
+            fork: None,
+        };
+        let Some(session) = s.broker else {
+            self.sessions.push(copy);
+            return false;
+        };
+        if s.busy {
+            let flight: Vec<u32> = self
+                .waiting
+                .iter()
+                .filter(|w| w.1 == from)
+                .map(|w| w.0)
+                .collect();
+            self.waiting.extend(flight.into_iter().map(|id| (id, to)));
+            copy.busy = true;
+        }
+        copy.fork = Some(self.send(copy.domain, to, &Request::Fork { session }));
+        copy.opening = true;
+        self.sessions.push(copy);
+        true
     }
 
     /// Sends what each session can send now: its opening, or its next
@@ -167,45 +226,61 @@ impl Link {
             for _ in s.turns.drain(..) {
                 let _ = net.answer_turn(s.end, &Answer::Failed(errno).encode());
             }
-            (s.broker, s.busy, s.opening) = (None, false, false);
+            (s.broker, s.busy, s.opening, s.fork) = (None, false, false, None);
         }
     }
 
-    /// One reply from the broker.
-    fn reply(&mut self, net: &mut Net, header: Header, reply: Reply) {
-        let Some(i) = self.waiting.iter().position(|w| w.0 == header.id) else {
-            return;
-        };
-        let end = self.waiting[i].1;
-        let last = !matches!(reply, Reply::Tokens { .. });
-        if last {
-            self.waiting.remove(i);
+    /// One reply from the broker, to each session its request was for.
+    fn reply(&mut self, net: &mut Net, header: Header, reply: &Reply) {
+        let id = header.id;
+        let ends: Vec<u32> = self
+            .waiting
+            .iter()
+            .filter(|w| w.0 == id)
+            .map(|w| w.1)
+            .collect();
+        if !matches!(reply, Reply::Tokens { .. }) {
+            self.waiting.retain(|w| w.0 != id);
         }
+        for end in ends {
+            self.answer(net, id, end, reply);
+        }
+    }
+
+    /// Reply `reply` to request `id` of the session at `end`.
+    fn answer(&mut self, net: &mut Net, id: u32, end: u32, reply: &Reply) {
         let Some(s) = self.sessions.iter_mut().find(|s| s.end == end) else {
             return; // it ended meanwhile; its close follows
         };
-        match reply {
+        match *reply {
             Reply::Opened { session } => (s.broker, s.opening) = (Some(session), false),
-            Reply::Tokens { tokens, done, .. } => {
-                let _ = net.answer_turn(end, &Answer::Tokens(tokens).encode());
+            Reply::Forked { session, prefilled } => {
+                (s.broker, s.opening, s.fork) = (Some(session), false, None);
+                self.refilled += prefilled;
+            }
+            Reply::Tokens {
+                ref tokens, done, ..
+            } => {
+                let _ = net.answer_turn(end, &Answer::Tokens(tokens.clone()).encode());
                 s.busy &= !done;
             }
             Reply::Charge { mem, .. } => s.held = mem,
-            // The kernel sends no fork yet.
-            Reply::Closed { .. } | Reply::Forked { .. } => {}
+            Reply::Closed { .. } => {}
             Reply::Failed { failure, .. } => {
                 let e = errno(failure);
-                if s.opening {
+                if s.opening && (s.fork.is_none() || s.fork == Some(id)) {
                     // Every turn waiting for the session fails with it.
                     for _ in s.turns.drain(..) {
                         let _ = net.answer_turn(end, &Answer::Failed(e).encode());
                     }
-                    s.opening = false;
+                    (s.opening, s.fork) = (false, None);
                 } else if s.busy {
                     let _ = net.answer_turn(end, &Answer::Failed(e).encode());
                     s.busy = false;
-                    // The rest of the turn's requests fail with it.
-                    self.waiting.retain(|w| w.1 != end);
+                    // The rest of the turn's requests fail with it, not
+                    // the fork that makes the session.
+                    let fork = s.fork;
+                    self.waiting.retain(|w| w.1 != end || Some(w.0) == fork);
                 }
                 if failure == Failure::DeviceLost || failure == Failure::NoSession {
                     s.broker = None; // a later turn opens a new session
@@ -264,7 +339,7 @@ impl Link {
             match Reply::decode(&self.inbound) {
                 Ok((header, reply, used)) => {
                     self.inbound.drain(..used);
-                    self.reply(net, header, reply);
+                    self.reply(net, header, &reply);
                 }
                 Err(frame::Error::Short) => return true,
                 // Spec `accelerators`, "A broker sends garbage".
@@ -383,6 +458,32 @@ impl Host {
         Err(refused)
     }
 
+    /// The sessions at `(from, to)` forked for copies (from
+    /// [`copy_handles`](Self::copy_handles)): at the broker, by the card's
+    /// next poll, and their queued turns taken.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn fork_sessions(&mut self, forked: &[(u32, u32)]) {
+        let sent = LINK.with(|l| {
+            forked
+                .iter()
+                .fold(false, |sent, &(from, to)| l.fork(from, to) | sent)
+        });
+        if sent {
+            ACTIVE.store(true, Ordering::Relaxed);
+            self.wire_due = 0;
+        }
+        // Turns the copies inherited, still queued, are taken as any.
+        super::asks::asked();
+    }
+
+    /// Tokens the broker computed again to make the forks of sessions,
+    /// since boot.
+    #[cfg(feature = "ktest")]
+    pub fn accel_refilled() -> u64 {
+        LINK.with(|l| l.refilled)
+    }
+
     /// Takes the turns waiting on accelerator sessions (from
     /// [`serve_requests`](Self::serve_requests)), for the card's next poll
     /// to send.
@@ -466,6 +567,7 @@ impl Host {
                 turns: VecDeque::from([turn]),
                 held: 0,
                 grant,
+                fork: None,
             });
             Ok(())
         })

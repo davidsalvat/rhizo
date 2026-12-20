@@ -578,15 +578,17 @@ impl Host {
         let views = self.with_handles(|net, _, grants| {
             // Its observers' last word first, before their handles go.
             net.cell_ended(id, &last);
-            // The handles on it are revoked; of those it held, cell
-            // handles are dropped (what was opened through them stays
-            // until closed), channel endpoints read as closed, and the
-            // views it owned end (design D11).
+            // The handles on it are revoked; of those it held, cell and
+            // accelerator handles are dropped (what was opened through
+            // them stays until closed: its copies' forked sessions),
+            // channel endpoints read as closed, and the views it owned end
+            // (design D11).
             let (mut gone, mut views) = (Vec::new(), Vec::new());
             grants.cell_gone(id, &mut |g, x| match view_gone(x) {
                 Some(v) => views.push(v),
                 None => {
-                    let dropped = x.holder() == id && matches!(x.object(), Object::Cell(_));
+                    let dropped = x.holder() == id
+                        && matches!(x.object(), Object::Cell(_) | Object::Accel(_));
                     gone.push((g, dropped));
                 }
             });
