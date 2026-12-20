@@ -47,6 +47,9 @@
 //!   (the fork prints `forked` and exits), `program E P` for `/hello` and
 //!   `template E P` for a copy of the template `cell/tpl` controls, then
 //!   sleeps until it is ended.
+//! - `child` (task 4.4, `cell.child_spawn_us`): sleeps until the host
+//!   wakes it, then forks a child of 8 MiB, which exits at once; again
+//!   each time it is woken.
 //!
 //! Never run on Linux.
 #![no_std]
@@ -600,6 +603,30 @@ fn kinds() -> i32 {
     }
 }
 
+fn child_each_wake() -> i32 {
+    let k = kernel_now();
+    let mut round: u32 = 0;
+    loop {
+        rhizo_cells::sleep_ns(3_600_000_000_000);
+        let label = [
+            b'c',
+            b'0' + (round / 100 % 10) as u8,
+            b'0' + (round / 10 % 10) as u8,
+            b'0' + (round % 10) as u8,
+        ];
+        let mut p = Payload::new();
+        p.u8(0);
+        child(&mut p, &label, 8, 0, false, false, false);
+        send(k, SPAWN, p.get(), &[]);
+        let (n, buf, _, _) = reply_frame(k);
+        if n <= 0 {
+            return 0;
+        }
+        check(errno_of(&buf) == 0, "a child");
+        round += 1;
+    }
+}
+
 fn main() -> i32 {
     match arg(1) {
         Some(b"basics") => basics(),
@@ -608,6 +635,7 @@ fn main() -> i32 {
         Some(b"bomb") => bomb(),
         Some(b"escape") => escape(),
         Some(b"kinds") => kinds(),
+        Some(b"child") => child_each_wake(),
         _ => 2,
     }
 }

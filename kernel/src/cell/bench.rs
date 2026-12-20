@@ -4,6 +4,7 @@
 use super::*;
 
 mod cells;
+mod children;
 mod multi_core;
 #[cfg(feature = "profile")]
 mod profile;
@@ -11,6 +12,7 @@ mod views;
 mod workloads;
 
 use cells::*;
+use children::*;
 use multi_core::*;
 #[cfg(feature = "profile")]
 use profile::*;
@@ -257,6 +259,13 @@ fn benchmarks(console: &mut impl Console) {
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-view grant_ns={grant} read_ns={read} own_read_ns={own}"
+    );
+    // A cell's child through its kernel endpoint (task 4.4 of
+    // `add-cell-hierarchy`): before the runtimes, for the AArch64 runner.
+    let child = child_spawn();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-child spawn_ns={child}"
     );
     // Before the figures below on purpose: the interpreter churns through
     // memory, and the figures after it must not depend on that (design D2

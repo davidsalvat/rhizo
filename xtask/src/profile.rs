@@ -59,6 +59,7 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-view", "grant_ns", "cell.view_grant"),
     ("rhizo-view", "read_ns", "cell.view_read"),
     ("rhizo-view", "own_read_ns", "cell.own_read"),
+    ("rhizo-child", "spawn_ns", "cell.child_spawn"),
     ("rhizo-ops", "cow_fault_ns", "cell.cow_fault"),
 ];
 
@@ -734,6 +735,12 @@ mod tests {
         assert_eq!(find(&c, "cell.view_grant_insns"), Some(3.0));
         assert_eq!(find(&c, "cell.view_read_insns"), Some(2.0));
         assert_eq!(find(&c, "cell.own_read_insns"), Some(1.0));
+    }
+
+    #[test]
+    fn child_spawn_is_counted() {
+        let c = counted("rhizo-child spawn_ns=7\n", "insns");
+        assert_eq!(find(&c, "cell.child_spawn_insns"), Some(7.0));
     }
 
     #[test]
