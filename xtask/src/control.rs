@@ -1572,8 +1572,17 @@ fn accelerators(
         "`rhizo grant accel` beyond what the device has left is refused",
         "a failure",
     )?;
-    let out = ok(&["audit", "tail", "--kind", "tree-denied"])?;
+    // The kernel sends the record unasked, right after the reply: it may
+    // reach the host's log after `audit tail` reads it.
     let why = format!("grant to cell {cell}: beyond what accelerator `fake` has left to give");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let out = loop {
+        let out = ok(&["audit", "tail", "--kind", "tree-denied"])?;
+        if out.contains(&why) || Instant::now() > deadline {
+            break out;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
     must(
         out.contains(&why),
         "`rhizo audit tail` shows the refused accelerator grant",
