@@ -136,7 +136,7 @@ const PROMOTE: u8 = 0x26;
 const ADD: u8 = 0x27;
 const APPROVALS: u8 = 0x28;
 /// The control protocol's version, in every frame (`rhizo_control::VERSION`).
-const VERSION: u8 = 5;
+const VERSION: u8 = 6;
 const ANSWER: u8 = 0x29;
 
 /// Prints `what`, `n` in decimal and a newline.
