@@ -17,15 +17,15 @@
 
 ## 4. Firecracker's side (needs KVM: a run of `compare.yml`)
 
-- [ ] 4.1 Cold start, request and full snapshot of the agent as a Linux guest's `/init` (D3, D4, D8, D12)
-- [ ] 4.2 Diff snapshot on boots with dirty-page tracking (D13)
-- [ ] 4.3 Restore until the answer (D12)
-- [ ] 4.4 Fork of 1, 10 and 100 restores with their summed PSS (D10, D11); verify 4.1 to 4.4 by a run of `compare.yml` on the branch with every Firecracker figure present
+- [x] 4.1 Cold start, request and full snapshot of the agent as a Linux guest's `/init` (D3, D4, D8, D12)
+- [x] 4.2 Diff snapshot on boots with dirty-page tracking (D13)
+- [x] 4.3 Restore until the answer (D12)
+- [x] 4.4 Fork of 1, 10 and 100 restores with their summed PSS (D10, D11); verify 4.1 to 4.4 by a run of `compare.yml` on the branch with every Firecracker figure present
 
 ## 5. Tooling
 
-- [ ] 5.1 `cargo xtask compare`: both sides, `compare-results.json`, the Markdown table, `--vmm`, `--runs` (D14); verify `cargo test -p xtask versus` (parsing, summaries, the table with missing figures)
-- [ ] 5.2 `.github/workflows/compare.yml`: weekly and `workflow_dispatch`, KVM, the artifact and the run's summary, no gate, no `bench/baseline.json` (D5); verify `actionlint` (in `cargo xtask check`) and one run on the branch
+- [x] 5.1 `cargo xtask compare`: both sides, `compare-results.json`, the Markdown table, `--vmm`, `--runs` (D14); verify `cargo test -p xtask versus` (parsing, summaries, the table with missing figures)
+- [x] 5.2 `.github/workflows/compare.yml`: weekly and `workflow_dispatch`, KVM, the artifact and the run's summary, no gate, no `bench/baseline.json` (D5); verify `actionlint` (in `cargo xtask check`) and one run on the branch
 
 ## 6. Results
 

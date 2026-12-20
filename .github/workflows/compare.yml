@@ -11,13 +11,6 @@ on:
   schedule:
     - cron: "17 5 * * 1"
   workflow_dispatch:
-  # Temporary, until this file is on main (a workflow_dispatch workflow
-  # must be there to be dispatched): the pull request that adds the
-  # comparison measures it. Removed before that pull request merges.
-  pull_request:
-    paths:
-      - .github/workflows/compare.yml
-      - xtask/src/versus.rs
 
 permissions:
   contents: read
