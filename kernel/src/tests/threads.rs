@@ -120,6 +120,11 @@ fn threaded_cell_survives_suspend_and_resume() {
             .expect("valid");
             id = host.resume(snapshot, mode, true, false).expect("resume");
             resumes += 1;
+            // A slow run is no hang: a dot every 8 resumes (about a second
+            // on AArch64 under QEMU) keeps the harness's silence limit away.
+            if resumes % 8 == 0 {
+                arch::console::BootConsole.write_bytes(b".");
+            }
         }
         assert!(resumes >= 20, "suspended {resumes} times");
         assert_eq!(
