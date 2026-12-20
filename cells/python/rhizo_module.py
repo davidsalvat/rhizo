@@ -13,7 +13,8 @@ sends one JSON message carrying an `id` and returns the reply with that
 Server. `python rhizo_module.py serve repl:python [MODULE...]` imports
 each `MODULE` (its warm-up), prints `warm` and sleeps 50 ms, where the
 host freezes it as the module's template; each copy then serves its
-parent on `/run/rhizo/chan/parent` until end of file. A request is
+parent on `/run/rhizo/chan/parent` until end of file, first reseeding
+`random` when its copy generation is no longer the template's. A request is
 `{"id": N, "code": TEXT}`, with `"seconds"` for its time limit (10 by
 default); the reply is `{"id": N, "output": TEXT}`, what the code printed
 and, as in the REPL, the `repr` of a last expression that is not None,
@@ -32,6 +33,7 @@ import importlib
 import io
 import json
 import os
+import random
 import struct
 import sys
 import time
@@ -184,16 +186,33 @@ def answer(message, namespace):
     return {"id": ident, "output": run(code, namespace, seconds)}
 
 
+def generation():
+    """The cell's copy generation, which changes in every copy of it; None
+    outside Rhizo."""
+    try:
+        with open("/run/rhizo/generation", "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
 def serve(interface, modules):
     if interface != "repl:python":
         sys.exit("no such interface: %s" % interface)
     for m in modules:
         importlib.import_module(m)
+    seen = generation()
     print("warm", flush=True)
     time.sleep(0.05)
     fd = os.open("/run/rhizo/chan/parent", os.O_RDWR)
     namespace = {"__name__": "__module__"}
     while message := os.read(fd, MESSAGE):
+        # Every add is a copy of the template (design D1 of
+        # `add-cell-modules`, D22 of `add-cell-hierarchy`): a copy draws
+        # its own numbers, reseeded once it sees its generation changed.
+        if (now := generation()) != seen:
+            random.seed()
+            seen = now
         os.write(fd, json.dumps(answer(message, namespace)).encode())
 
 

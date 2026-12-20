@@ -81,7 +81,11 @@ reads `/run/rhizo/generation` before each request and, when it changed
 since the warm-up, reseeds what the interpreter keeps in memory
 (`random.seed()` for `repl:python`) before running anything. Two module
 children of one template never draw the same numbers. The string hash
-seed stays the template's (H-D22).
+seed stays the template's (H-D22). (Amended with task 1.4a.) The `exec`
+server in `rhizo-mod`'s `rhizo_mod.h` has no interpreter, so it keeps
+no generator to reseed. A command that keeps one in memory, such as
+libc's `random`, reseeds it itself from `/run/rhizo/generation`, as any
+program copied from a template does (H-D22).
 
 **File-only modules** (pure Python packages, datasets, prompts, models'
 tokenizer files) are not cells. They are read-only snapshot views
@@ -126,7 +130,13 @@ message.
 requests) and the `repl:python` server: run as `rhizo_module.py serve
 repl:python MODULE...`, it imports each module (its warm-up), says `warm`,
 pauses while the host freezes it, and then each copy serves
-`chan/parent`.
+`chan/parent`. `rhizo-mod` (`cells/c/rhizo-mod.c`) is the static
+client for shells and other languages: `rhizo-mod add MODULE[@VERSION]
+LABEL [REQUEST...]` adds the module, prints `added N`, then sends each
+request as given and prints each reply on its own line. Its C client and
+the `exec` server loop are in `cells/c/rhizo_mod.h`, which a C agent
+(D6) and an `exec` command include. Each output a reply carries is kept
+up to 16 KiB, so the reply fits in one message.
 
 **How `exec` runs a command** (task 1.4, decided by the coordinator). A cell
 has no processes: `clone` of a new process is refused, and there is no
