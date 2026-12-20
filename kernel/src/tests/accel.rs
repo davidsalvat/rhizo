@@ -151,10 +151,13 @@ fn forked_sessions_continue_without_prefill() {
     assert!(host.tree().is_empty());
 }
 
+/// An address and port.
+type Endpoint = ([u8; 4], u16);
+
 /// The hosted model `xtask`'s broker serves besides the fake (`hosted=HEX`,
 /// its fingerprint, whose endpoint has a port chosen at start), and the
 /// fake API server behind it (`api=ADDR:PORT`).
-fn hosted_model() -> Option<([u8; 32], ([u8; 4], u16))> {
+fn hosted_model() -> Option<([u8; 32], Endpoint)> {
     let mut buf = [0u8; 1024];
     let cmdline = crate::arch::platform::cmdline(&mut buf);
     let (mut model, mut api) = (None, None);
@@ -217,7 +220,7 @@ fn hosted_cell(host: &mut Host, model: [u8; 32], copies: u32) -> (u32, String) {
 
 /// The fake API's counts of the requests about the prompt starting with
 /// `nonce`: `writes=W reads=R keys=K`.
-fn api_counts(host: &mut Host, (ip, port): ([u8; 4], u16), nonce: &str) -> String {
+fn api_counts(host: &mut Host, (ip, port): Endpoint, nonce: &str) -> String {
     let request = format!("GET /counts?containing={nonce} HTTP/1.1\r\n\r\n");
     let reply = host
         .exchange(ip, port, request.as_bytes())
