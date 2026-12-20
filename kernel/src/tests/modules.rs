@@ -185,7 +185,6 @@ fn idle(host: &mut Host) -> u32 {
 fn approvals() {
     use rhizo_control::cell::kernel;
     let mut host = Host::new();
-    host.set_approval_wait(50_000_000);
     let parent = spawn(&mut host, "asker", &[b"approver"]);
     let limits = Quota {
         memory: 64 * MIB,
@@ -203,6 +202,9 @@ fn approvals() {
     host.set_modules(parent, policy(TWO)).expect("its policy");
     host.grant_kernel(parent, kernel::SPAWN)
         .expect("kernel endpoint");
+    // The parent listens before its child asks: an add with no channel
+    // yet would be refused (EACCES).
+    host.run(|h| h.output(parent).is_some_and(|o| o.ends_with(b"again 17\n")));
     let agent = spawn(&mut host, "asker", &[b"asks"]);
     let silent = idle(&mut host);
     assert!(host.set_limits(silent, limits, 8));
@@ -231,7 +233,12 @@ fn approvals() {
     host.load_module(echo, b"python", b"3.13", false, Egress::None, MIN)
         .expect("a module");
     let done = |h: &mut Host, id| h.output(id).is_some_and(|o| o.ends_with(b"done\n"));
-    host.run(|h| done(h, parent) && done(h, agent) && done(h, unheard));
+    // The third add waits until the approver is done with the others and
+    // the fourth was refused; then its deadline passes.
+    let busy = |h: &mut Host| h.output(agent).is_some_and(|o| o.ends_with(b"busy 16\n"));
+    host.run(|h| done(h, parent) && busy(h) && done(h, unheard));
+    host.set_approval_wait(0);
+    host.run(|h| done(h, agent));
     assert!(host.host_approvals().is_empty(), "none for the operator");
     assert_eq!(
         host.tree().children(agent).count(),

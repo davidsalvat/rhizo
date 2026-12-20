@@ -55,7 +55,7 @@ pub(super) struct Approvals {
     pending: Vec<Pending>,
     /// The number of the next approval request.
     next: u32,
-    /// How long an add waits.
+    /// How long an add waits, from when it asked.
     wait_ns: u64,
 }
 
@@ -69,8 +69,9 @@ struct Pending {
     add: Add,
     /// The approving parent, or `HOST` for the operator.
     approver: u32,
-    /// The kernel's time past which it is refused.
-    due: u64,
+    /// The kernel's time when it asked: it is refused once it has waited
+    /// [`Approvals::wait_ns`].
+    asked: u64,
     /// What the approver is shown (the requester as the kernel numbers
     /// it).
     approval: Approval,
@@ -261,6 +262,7 @@ impl Host {
     /// its approver: the operator for a root or a policy naming the host,
     /// else the parent through its `approvals` channel (`EACCES` if it has
     /// none). One add waits per cell (`EBUSY`).
+    #[inline(never)]
     pub(super) fn request_add(&mut self, by: u32, request: u32, a: &Add) -> Result<u32, u16> {
         let mut approval = match self.add_for(by, a, false) {
             Ok(pid) => return Ok(pid),
@@ -304,7 +306,7 @@ impl Host {
             request,
             add: a.clone(),
             approver,
-            due: now_ns().saturating_add(x.wait_ns),
+            asked: now_ns(),
             approval,
         });
         Err(WAITS)
@@ -314,6 +316,7 @@ impl Host {
     /// it reads, at `/run/rhizo/approvals`, the kernel's sending its
     /// children's approval requests. `EEXIST` while it has one; one left
     /// from before a suspend, whose other end is gone, is replaced.
+    #[inline(never)]
     pub(super) fn approvals_for(&mut self, by: u32) -> Result<(), u16> {
         if self
             .approvals
@@ -377,6 +380,7 @@ impl Host {
 
     /// Cell `by` answers approval request `id` it received: `ENOENT` if
     /// it has no such request waiting.
+    #[inline(never)]
     pub(super) fn answer_for(&mut self, by: u32, id: u32, approve: bool) -> Result<(), u16> {
         let p = self
             .take_pending(|p| p.id == id && p.approver == by)
@@ -417,7 +421,7 @@ impl Host {
         }
     }
 
-    /// How long adds made from now on wait for their approver.
+    /// How long adds wait for their approver, those waiting included.
     #[cfg_attr(
         not(feature = "ktest"),
         allow(dead_code, reason = "used by in-kernel tests")
@@ -461,13 +465,17 @@ impl Host {
 
     /// When the next waiting add is due, if any.
     pub(super) fn approvals_due(&self) -> Option<u64> {
-        self.approvals.as_ref()?.pending.iter().map(|p| p.due).min()
+        let x = self.approvals.as_ref()?;
+        let first = x.pending.iter().map(|p| p.asked).min()?;
+        Some(first.saturating_add(x.wait_ns))
     }
 
     /// Refuses the waiting adds due by `now` (`ETIMEDOUT`).
     #[cold]
+    #[inline(never)]
     pub(super) fn expire_approvals(&mut self, now: u64) {
-        while let Some(p) = self.take_pending(|p| p.due <= now) {
+        let wait = self.approvals.as_ref().map_or(u64::MAX, |x| x.wait_ns);
+        while let Some(p) = self.take_pending(|p| p.asked.saturating_add(wait) <= now) {
             reply(&p, Err(ETIMEDOUT));
         }
     }
