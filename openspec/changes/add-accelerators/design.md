@@ -641,6 +641,33 @@ What phase C's first step does (task 3.1):
   refreshed on a hit) and counts of cache writes and reads. No real key
   or hosted API is used.
 
+How the in-kernel `ten_forks_one_cache_write` runs (task 3.2, decided by
+the coordinator; not yet built):
+
+- **(a) A turn of `max` 0 appends only.** The kernel sends no `Generate`
+  for it: a turn with tokens sends `Append` alone and is answered, with
+  no tokens, when that `Append`'s `Charge` comes back (the session keeps
+  the request id it waits on, and a copy keeps its source's); a turn with
+  neither tokens nor `max` is answered once the session is open. Today
+  such a turn also sends an empty `Generate`, which makes a hosted
+  source send its context once more and the fake API record a second
+  write.
+- **(b) One broker, several engines.** The kernel has one link
+  (`accel=`), and the test needs the fake model and a hosted one, so the
+  broker serves several engines and sends each `Open` to the engine
+  whose model fingerprint it names (for example `rhizo accel serve
+  --engine fake --engine api:...`). A hosted model's fingerprint hashes
+  its endpoint (`hosted_model(url, model)`), which holds a port chosen at
+  start, so the broker hands that fingerprint to the kernel on the
+  command line, as it does the fake's.
+- **(c) `xtask` hosts the fake API server.** It moves from
+  `cli/src/accel/fake_api.rs` into `xtask` (`cli` already depends on
+  `xtask`) and gains an endpoint giving its counts of cache writes and
+  reads, which the test reads over a kernel TCP socket through the card.
+  The test expects one write and ten reads under one key of the cell's
+  domain, as the host test `api_gateway_ten_forks_one_cache_write` does.
+- The same pieces give `accel.api_cache_writes` (task 3.3).
+
 ## D9. Security
 
 - **IOMMU mandatory.** The broker refuses a device whose DMA is not
@@ -705,6 +732,27 @@ What phase C's first step does (task 3.1):
   the label (`rhizo load file --bind-accel chat=gpu0`), as channels are
   bound in `add-cell-hierarchy` D13; otherwise the session reads as
   closed and its KV frames are dropped.
+- **What task 2.4 does** (`rhizo-snapshot`, `handles.rs`). The sessions
+  go at the end of the handles section, after its messages, and only
+  when the cell has one: a section with no session is written byte for
+  byte as version 14 wrote it, so the upgrade from 14 changes the
+  version alone and a version-14 file reads as having no sessions. The
+  kernel reads 15 and 14 only (D20 of `add-cell-hierarchy`); `rhizo
+  snapshot upgrade` converts older files one step at a time.
+  - Each session records its label, the socket record of the channel
+    the kernel held for it (a Unix sequenced-packet record, named by no
+    handle and no other session), the model fingerprint, the sampling
+    state (temperature and seed), its token ids and the addresses of its
+    KV pages in increasing order, each one a page record of the same
+    snapshot: KV is referred to, never copied into the section.
+  - Decoding refuses a count of 0, an empty or too long label, a socket
+    record that is missing, of another kind or named twice, a KV address
+    that is no page or out of order, more tokens than the bytes hold, and
+    bytes left over.
+  - `Handles::keep_bound_sessions` keeps the sessions whose label the
+    host binds and drops the others with their KV references; the
+    kernel's capture and restore of sessions, and `--bind-accel`, are
+    task 2.5. Until then the kernel writes no session and restores none.
 - **Control protocol version 6** (5 went to `add-cell-modules`; the host
   speaks 6 and 5, as D20 of `add-cell-hierarchy` has it):
   - `rhizo up --accelerator SPEC` starts or connects the broker (`fake`,

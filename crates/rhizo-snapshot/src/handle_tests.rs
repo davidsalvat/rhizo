@@ -19,7 +19,7 @@ const RW: PageFlags = PageFlags::USER
 
 /// A channel endpoint's socket record, reset and parked as `Net::export`
 /// writes it.
-fn endpoint_record() -> Record {
+pub(super) fn endpoint_record() -> Record {
     Record {
         family: Family::Unix,
         ty: Type::SeqPacket,
@@ -33,9 +33,10 @@ fn endpoint_record() -> Record {
 /// Handles of every kind: a cell handle kept by key, an endpoint of a
 /// channel kept whole (link 0) with two messages queued, its peer (link
 /// 1) with none, and an endpoint whose peer is elsewhere.
-fn every_kind() -> Handles {
+pub(super) fn every_kind() -> Handles {
     let label = |l: &[u8]| Label::new(l).unwrap();
     Handles {
+        sessions: Vec::new(),
         handles: vec![
             Handle {
                 kind: HandleKind::Cell,
@@ -76,7 +77,7 @@ fn every_kind() -> Handles {
 
 /// The exported bytes of a one-page cell holding three endpoint sockets
 /// (descriptors 0 to 2) and `handles`.
-fn exported(handles: &Handles) -> Vec<u8> {
+pub(super) fn exported(handles: &Handles) -> Vec<u8> {
     let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(64));
     let mut tlb = RecordingTlb::default();
     let pt = PageTable::<Aarch64>::new(&mut mem, &mut || frames.alloc()).unwrap();
@@ -106,7 +107,7 @@ fn exported(handles: &Handles) -> Vec<u8> {
 /// `bytes`, an exported snapshot, with its handles section's contents
 /// replaced by `section` (its length set to match) and the checksum made
 /// right again, as a hostile file has it.
-fn with_section(bytes: &[u8], section: &[u8]) -> Vec<u8> {
+pub(super) fn with_section(bytes: &[u8], section: &[u8]) -> Vec<u8> {
     let snap = Snapshot::from_bytes(bytes.to_vec(), Machine::Aarch64, crc32c).unwrap();
     let (at, tree) = (snap.handles_at(), snap.tree_at());
     let mut b = bytes[..at].to_vec();
@@ -126,7 +127,7 @@ fn sealed(mut bytes: Vec<u8>) -> Vec<u8> {
 }
 
 /// The contents of the section for `h`, without its length.
-fn section(h: &Handles) -> Vec<u8> {
+pub(super) fn section(h: &Handles) -> Vec<u8> {
     let mut b = Vec::new();
     handles::encode(h, &mut b);
     b.split_off(8)

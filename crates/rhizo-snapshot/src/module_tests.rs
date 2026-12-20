@@ -292,14 +292,16 @@ fn forged_module_policy_is_refused() {
 
 /// Spec `snapshots`, "Snapshot upgrades" (design D20): a file a version-13
 /// kernel saved (a cell with a file, view handles, a snapshot view and
-/// live mounts), recorded in `tests/data`, reads as its upgrade, which
-/// changes only the version: it gets the empty module policy, and
-/// everything else reads as it was. A version-12 file goes through both
-/// steps; a damaged version-13 file is refused before conversion.
+/// live mounts), recorded in `tests/data`, upgrades to bytes that differ
+/// only in the version: it gets the empty module policy, and everything
+/// else reads as it was. Read directly it is refused, being older than the
+/// previous version (version 15 made the kernel read 14 and 15 only,
+/// D20). A version-12 file goes through every step; a damaged version-13
+/// file is refused before conversion.
 #[test]
 fn version_13_file_upgrades() {
     let v13 = include_bytes!("../tests/data/version-13.rhz").to_vec();
-    assert_eq!(u32::from_le_bytes(v13[8..12].try_into().unwrap()), PREVIOUS);
+    assert_eq!(u32::from_le_bytes(v13[8..12].try_into().unwrap()), 13);
     let upgraded = upgrade(v13.clone(), crc32c).unwrap();
     assert_eq!(upgraded.len(), v13.len());
     assert_eq!(upgraded[..8], v13[..8]);
@@ -312,9 +314,11 @@ fn version_13_file_upgrades() {
         VERSION
     );
     assert_eq!(upgrade_file(v13.clone(), crc32c), Ok(upgraded.clone()));
-    let direct = Snapshot::from_bytes(v13.clone(), Machine::Aarch64, crc32c).unwrap();
+    assert_eq!(
+        Snapshot::from_bytes(v13.clone(), Machine::Aarch64, crc32c),
+        Err(FormatError::Version(13))
+    );
     let via = Snapshot::from_bytes(upgraded, Machine::Aarch64, crc32c).unwrap();
-    assert_eq!(direct, via, "reading version 13 is its upgrade");
     let t = via.tree();
     assert!(t.spec.modules.is_empty());
     assert_eq!(t.spec.label.as_bytes(), b"agent.v13");

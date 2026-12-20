@@ -1,7 +1,8 @@
 //! The handles section of format version 12 (design D13 of
 //! `add-cell-hierarchy`): one record per handle the cell holds, and the
 //! messages queued on the endpoints of the channels a snapshot (or a
-//! bundle of a subtree) keeps whole. Version 13 adds views (D11).
+//! bundle of a subtree) keeps whole. Version 13 adds views (D11), version
+//! 15 the cell's model sessions (design D10 of `add-accelerators`).
 //!
 //! ```text
 //! handles  count u32, then per handle: kind u8 (0 cell, 1 channel
@@ -17,18 +18,32 @@
 //!                                                (28 bytes and the label)
 //! messages count u32, then per message, oldest first on each endpoint:
 //!          link u32 (the endpoint it waits on), length u32, bytes
+//! sessions (version 15, only when there is one) count u32, then per model
+//!          session: label length u8, socket u32 (the index of the socket
+//!          record of the cell's end of the session), model [32] (the
+//!          model's fingerprint), temperature u32 (thousandths), seed u64,
+//!          tokens u32, KV pages u32, label bytes, the token ids (u32
+//!          each), then each KV page as the address of a page record of
+//!          the snapshot (u64 each, increasing)
 //! ```
+//!
+//! A section with no session ends after its messages, as a version-14
+//! section does: a version-14 snapshot reads as having no session.
 //!
 //! The section carries no authority: a record names no kernel object.
 //! The kernel that took the snapshot finds a cell handle or a view again
 //! by its key (derived from a secret no snapshot holds) and an endpoint by
 //! its socket record's park; anyone else drops every record unless the
 //! host binds its label, and rebuilds only the channels whose two ends the
-//! snapshot (or its bundle) holds.
+//! snapshot (or its bundle) holds. A model session likewise names no
+//! accelerator: it is restored only under a label the host binds to a
+//! handle it holds ([`Handles::keep_bound_sessions`]), and otherwise reads
+//! as closed, its KV pages dropped.
 
 use alloc::vec::Vec;
 use rhizo_cap::limits::{
-    CHANNELS_MAX, HANDLES_MAX, LABEL_MAX, MESSAGE_MAX, QUEUE_BYTES_MAX, QUEUE_MESSAGES_MAX,
+    CHANNELS_MAX, DESCRIPTORS_MAX, HANDLES_MAX, LABEL_MAX, MESSAGE_MAX, QUEUE_BYTES_MAX,
+    QUEUE_MESSAGES_MAX,
 };
 use rhizo_cap::{Label, Object, Rights};
 use rhizo_net::{Family, Record, Type};
@@ -37,6 +52,8 @@ use rhizo_net::{Family, Record, Type};
 const NONE: u32 = u32::MAX;
 /// Bytes of a record before its label.
 const RECORD: usize = 28;
+/// Bytes of a session record before its label, tokens and KV pages.
+const SESSION: usize = 57;
 
 /// What a handle is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,18 +96,49 @@ pub struct Handle {
     pub park: Option<(u64, u64)>,
 }
 
+/// One model session as a snapshot keeps it (version 15): what a broker
+/// with the same model needs to continue it, or to compute it again from
+/// its tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    /// The label of the accelerator handle it was opened under.
+    pub label: Label,
+    /// The socket record of the cell's end of the session.
+    pub socket: u32,
+    /// The model's fingerprint.
+    pub model: [u8; 32],
+    /// Sampling: temperature in thousandths, and the sampler's seed.
+    pub temperature: u32,
+    pub seed: u64,
+    /// The token ids of its context.
+    pub tokens: Vec<u32>,
+    /// Its KV blocks, as the addresses of the snapshot's page records that
+    /// hold them, increasing: by reference, like any page.
+    pub kv: Vec<u64>,
+}
+
 /// The handles section: the records, then the messages queued on linked
-/// endpoints, each `(link, bytes)`, oldest first on each.
+/// endpoints, each `(link, bytes)`, oldest first on each, then the model
+/// sessions (version 15).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Handles {
     pub handles: Vec<Handle>,
     pub messages: Vec<(u32, Vec<u8>)>,
+    pub sessions: Vec<Session>,
 }
 
 impl Handles {
-    /// Whether there is nothing: no handle, no message.
+    /// Whether there is nothing: no handle, no message, no session.
     pub fn is_empty(&self) -> bool {
-        self.handles.is_empty() && self.messages.is_empty()
+        self.handles.is_empty() && self.messages.is_empty() && self.sessions.is_empty()
+    }
+
+    /// Keeps the sessions whose label `bound` accepts, the labels the host
+    /// bound to accelerator handles it holds (spec `snapshots`, loaded
+    /// snapshots carry no accelerator authority); the others read as
+    /// closed, and their KV pages are dropped with them.
+    pub fn keep_bound_sessions(&mut self, bound: impl Fn(&[u8]) -> bool) {
+        self.sessions.retain(|s| bound(s.label.as_bytes()));
     }
 }
 
@@ -104,7 +152,16 @@ pub(crate) fn encode(h: &Handles, out: &mut Vec<u8>) {
             .iter()
             .map(|x| RECORD + x.label.as_bytes().len())
             .sum::<usize>()
-        + h.messages.iter().map(|m| 8 + m.1.len()).sum::<usize>();
+        + h.messages.iter().map(|m| 8 + m.1.len()).sum::<usize>()
+        + if h.sessions.is_empty() {
+            0
+        } else {
+            4 + h
+                .sessions
+                .iter()
+                .map(|x| SESSION + x.label.as_bytes().len() + 4 * x.tokens.len() + 8 * x.kv.len())
+                .sum::<usize>()
+        };
     out.reserve(8 + len);
     out.extend_from_slice(&(len as u64).to_le_bytes());
     out.extend_from_slice(&(h.handles.len() as u32).to_le_bytes());
@@ -130,6 +187,28 @@ pub(crate) fn encode(h: &Handles, out: &mut Vec<u8>) {
         out.extend_from_slice(&link.to_le_bytes());
         out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(bytes);
+    }
+    if h.sessions.is_empty() {
+        return; // as version 14 wrote it
+    }
+    out.extend_from_slice(&(h.sessions.len() as u32).to_le_bytes());
+    for x in &h.sessions {
+        let label = x.label.as_bytes();
+        // At most LABEL_MAX bytes.
+        out.push(label.len() as u8);
+        out.extend_from_slice(&x.socket.to_le_bytes());
+        out.extend_from_slice(&x.model);
+        out.extend_from_slice(&x.temperature.to_le_bytes());
+        out.extend_from_slice(&x.seed.to_le_bytes());
+        out.extend_from_slice(&(x.tokens.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(x.kv.len() as u32).to_le_bytes());
+        out.extend_from_slice(label);
+        for t in &x.tokens {
+            out.extend_from_slice(&t.to_le_bytes());
+        }
+        for v in &x.kv {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
     }
 }
 
@@ -160,15 +239,25 @@ impl<'a> Reader<'a> {
 }
 
 /// Decodes a section's contents (without its length) for a snapshot whose
-/// socket records are `sockets` and whose files hold `mounts` live mount
-/// points; `None` if anything in it is malformed (the bytes are
+/// socket records are `sockets`, whose files hold `mounts` live mount
+/// points and whose page records are at the addresses `page` accepts;
+/// `None` if anything in it is malformed (the bytes are
 /// untrusted): a kind, right or label out of range, a cell handle without
 /// a label or with a socket, link or no key, an endpoint whose socket
 /// record is missing, of another type or named twice, or with a key, a
 /// view whose mount point is missing or named twice, or with a link or no
 /// key; more records than a cell holds; a message on an endpoint no
-/// record names, past a message's or a queue's bounds; bytes left over.
-pub(crate) fn decode(b: &[u8], sockets: &[Record], mounts: usize) -> Option<Handles> {
+/// record names, past a message's or a queue's bounds; a session count of
+/// 0 (no session is written as none) or past a cell's descriptors, a
+/// session whose label is empty or too long, whose socket record is
+/// missing, of another type or named twice (by a handle too), or whose KV
+/// pages are not increasing page records; bytes left over.
+pub(crate) fn decode(
+    b: &[u8],
+    sockets: &[Record],
+    mounts: usize,
+    page: impl Fn(u64) -> bool,
+) -> Option<Handles> {
     let mut r = Reader(b);
     let count = r.u32()? as usize;
     if count > (HANDLES_MAX + CHANNELS_MAX) as usize {
@@ -246,8 +335,54 @@ pub(crate) fn decode(b: &[u8], sockets: &[Record], mounts: usize) -> Option<Hand
         }
         messages.push((link, bytes.to_vec()));
     }
+    let mut sessions = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.u32()? as usize;
+        if n == 0 || n > DESCRIPTORS_MAX as usize {
+            return None;
+        }
+        for _ in 0..n {
+            let label_len = r.u8()? as usize;
+            let socket = r.u32()?;
+            let model: [u8; 32] = r.take(32)?.try_into().ok()?;
+            let temperature = r.u32()?;
+            let seed = r.u64()?;
+            let (tokens, pages) = (r.u32()? as usize, r.u32()? as usize);
+            let label = Label::new(r.take(label_len)?).ok()?;
+            // Checked against what is left before anything is allocated.
+            if label_len == 0
+                || label_len > LABEL_MAX
+                || tokens.checked_mul(4)?.checked_add(pages.checked_mul(8)?)? > r.0.len()
+            {
+                return None;
+            }
+            let record = sockets.get(socket as usize)?;
+            let first = !core::mem::replace(named.get_mut(socket as usize)?, true);
+            if !first || (record.family, record.ty) != (Family::Unix, Type::SeqPacket) {
+                return None;
+            }
+            let tokens = (0..tokens).map(|_| r.u32()).collect::<Option<Vec<_>>>()?;
+            let kv = (0..pages).map(|_| r.u64()).collect::<Option<Vec<_>>>()?;
+            if !kv.windows(2).all(|w| w[0] < w[1]) || !kv.iter().all(|&v| page(v)) {
+                return None;
+            }
+            sessions.push(Session {
+                label,
+                socket,
+                model,
+                temperature,
+                seed,
+                tokens,
+                kv,
+            });
+        }
+    }
     if !r.0.is_empty() {
         return None;
     }
-    Some(Handles { handles, messages })
+    Some(Handles {
+        handles,
+        messages,
+        sessions,
+    })
 }

@@ -12,6 +12,10 @@ as having no sessions.
 - **WHEN** a cell with two sessions is suspended, encoded, decoded and resumed
 - **THEN** both sessions continue with the same tokens, and their KV frames are shared with the running copy rather than duplicated
 
+#### Scenario: Version 14 file
+- **WHEN** a file a version-14 kernel saved is loaded or upgraded
+- **THEN** only its version changes, it has no sessions, and everything else it held reads as before
+
 ### Requirement: Loaded snapshots carry no accelerator authority
 A snapshot loaded from a file SHALL get no accelerator handle from its
 contents. Its sessions SHALL be restored only for labels the host binds
