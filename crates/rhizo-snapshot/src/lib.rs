@@ -403,16 +403,17 @@ impl Snapshot {
             },
             &mut tree,
         );
-        // Allocated zeroed at its final size, then filled in place: no copy
-        // of the pages when it grows, and no zeroing loop, which unoptimized
-        // builds run a byte at a time. With room for the largest tree
-        // section, so that `set_tree` rewrites it in place: growing the
-        // vector would copy every page held here, and leave the kernel heap
-        // holding the snapshot twice.
+        // Allocated at its final size and zeroed once (this crate is
+        // always optimized: one `memset`), then filled in place: no copy of
+        // the pages when it grows. With room for the largest tree section,
+        // so that `set_tree` rewrites it in place: growing the vector would
+        // copy every page held here, and leave the kernel heap holding the
+        // snapshot twice. The room is capacity only, never zeroed: most of
+        // it is for module policies (about 10 KiB), which few cells have.
         let data_end = data_start + data_len;
         let len = data_end + 16 + encoded.len() + records.len() + held.len() + tree.len();
-        let mut b = vec![0u8; len - tree.len() + tree.len().max(tree::SECTION_MAX)];
-        b.truncate(len);
+        let mut b = Vec::with_capacity(len - tree.len() + tree.len().max(tree::SECTION_MAX));
+        b.resize(len, 0u8);
         let mut rec = 0;
         let mut put = |bytes: &[u8]| {
             b[rec..rec + bytes.len()].copy_from_slice(bytes);
