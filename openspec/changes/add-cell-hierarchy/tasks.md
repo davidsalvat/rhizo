@@ -91,6 +91,7 @@ change (design D16).
   Done as design D10 records ("As built (task 4.2, parts a, b and c)"): the kernel endpoint and every request it answers, the in-kernel tests `kernel_endpoint_requests` and `children_from_inside`, and host copies inheriting the endpoint
 - [x] 4.3 Hostile tests: `fork_bomb_from_inside`, `child_cannot_escape` (wider egress, self-promotion, re-parenting itself or its parent, a control handle on itself), `image_cache_untouched_by_cells`; verify on both architectures
   Done as design D10 records ("As built (task 4.3)"): the three in-kernel tests, with no change to the kernel
-- [ ] 4.4 Benchmark `cell.child_spawn_us` against `control.fork_us`; verify `cargo xtask bench --env ci --check`
+- [x] 4.4 Benchmark `cell.child_spawn_us` against `control.fork_us`; verify `cargo xtask bench --env ci --check`
+  Done as design D10 records ("As built (task 4.4)"): the figure and its `-icount` twin, gated in pull requests; the timing gate (`bench.yml`) runs it on main
 - [ ] 4.5 `docs/security.md` (new boundary: the kernel endpoint), README status; verify by reading
 - [ ] 4.6 Everything CI runs; verify `cargo xtask ci` on both architectures and CI green

@@ -1307,6 +1307,16 @@ architectures, with no change to the kernel:
   and their order of use, as they were (row 11 of D12).
   `rhizo_cell::images::Images::keys` exposes that order to the test.
 
+**As built (task 4.4): `cell.child_spawn_us`.** An `asker child` cell,
+woken by the host, forks a child of 8 MiB through its kernel endpoint, and
+the figure runs to the child's exit. It covers the request and its reply,
+the copy entering the tree with the parent's control handle on it, and
+the child's run, as a robust figure. It is printed on its own
+`rhizo-child` line before the language runtimes, so its `-icount` twin
+`cell.child_spawn_insns` reaches the AArch64 job too. It is measured
+against `control.fork_us`, the host's fork of a cell through the control
+protocol.
+
 ## D11. Shared file views (phase 3)
 
 `rhizo-fs` keeps one tree per cell, with blocks shared copy-on-write. There

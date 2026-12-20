@@ -84,6 +84,7 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.view_grant_us/rhizo/<vmm>` | timing | The host granting an `idle` cell a snapshot view of another `idle` cell's directory of 16 files of 1 MiB, mounted read-only: the exposure check, the copy-on-write copy of the subtree (its blocks shared, not copied) and the mount (each receiver killed untimed; task 3.5 of `add-cell-hierarchy`, design D11). Printed before the language runtimes, so its `-icount` count reaches the AArch64 job, as do the two below |
 | `cell.view_read_us/rhizo/<vmm>` | timing | A `viewer read` cell, woken by the host, reading a 1 MiB file to its end in 64 KiB reads through a read-only live view of another cell's directory, and exiting: what the volume's lock costs every read |
 | `cell.own_read_us/rhizo/<vmm>` | timing | The same read from the cell's own files, what `cell.view_read_us` is measured against |
+| `cell.child_spawn_us/rhizo/<vmm>` | timing | An `asker child` cell, woken by the host, forking a child of 8 MiB through its kernel endpoint, to the child's exit: the request, the copy entering the tree with the parent's control handle on it, and the child's run (task 4.4 of `add-cell-hierarchy`, design D10). Measured against `control.fork_us`, the host's fork through the control protocol. Printed before the language runtimes, so its `-icount` count reaches the AArch64 job |
 | `net.tcp_rtt_us/rhizo/<vmm>` | timing | A `loopback` cell exchanging a 64-byte message with a TCP echo server on the host through the virtio-net card (virtio-mmio on `microvm` and Firecracker, virtio-pci on `q35` and Cloud Hypervisor; QEMU user network, Firecracker and Cloud Hypervisor on a tap device each), per round trip over 100, with egress `full` (the echo server carved out of the deny floor for test and bench kernels). Skipped, with the reason, without password-less `sudo` for a tap device |
 | `net.tcp_rtt_rules_us/rhizo/<vmm>` | timing | `net.tcp_rtt_us` with an egress policy of 16 rules that allows the echo server by its last (design D7 of `add-cell-hierarchy`: a connection is checked once, when made), next to the figure without |
 | `net.egress_check_insns/rhizo/<vmm>-icount` | instructions | One egress check, as an outside `connect` makes it: the deny floor, then a policy of 16 rules allowing the destination by its last (`rhizo_net::Net::allows`, 10,000 checks), counted under `-icount` only |
@@ -537,7 +538,8 @@ operations among 4,000 grants (`cell.crowded_*`; change
 (`cell.channel_rtt_insns`, `cell.handle_pass_insns`, `cell.revoke_insns`,
 `cell.grant_insns`; `add-cell-hierarchy` 2.9) and the view counts
 (`cell.view_grant_insns`, `cell.view_read_insns`, `cell.own_read_insns`;
-`add-cell-hierarchy` 3.5). The figures
+`add-cell-hierarchy` 3.5) and the child count (`cell.child_spawn_insns`;
+`add-cell-hierarchy` 4.4). The figures
 printed after the runtimes (threads, files, `cell.syscall_insns`, the
 dynamic program) and the counter passes are not measured there, and
 `ci-arm` has no baseline for them. A new figure that AArch64 should gate

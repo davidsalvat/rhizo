@@ -120,8 +120,8 @@ impl Host {
     /// rights or unknown ones, `NotFound` if the cell is not live, `Exists`
     /// if it has one, and as the grant table refuses an endpoint.
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(dead_code, reason = "used by in-kernel tests")
+        not(any(feature = "ktest", feature = "bench-cell")),
+        allow(dead_code, reason = "used by in-kernel tests and benchmarks")
     )]
     pub fn grant_kernel(&mut self, id: u32, rights: u8) -> Result<u32, CapError> {
         if rights == 0 || rights & !kernel::ALL != 0 {
