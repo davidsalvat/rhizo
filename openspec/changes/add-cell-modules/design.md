@@ -611,11 +611,40 @@ kernel.**
 
 **Delta files.** A sub-template's file can refer to its base instead of
 repeating it. A page record "same as base page N" (a new record kind,
-snapshot format version 14) is honoured only when the base named by
-digest is loaded. The loaded sub-template then maps the base's frames
-copy-on-write: one copy of CPython for every Python module in memory and
-on disk. A file with such records loaded without its base is refused,
-and the records are honoured only against a published base (H-D21).
+snapshot format version 16: version 14 shipped the module policy alone,
+and version 16 was decided by the coordinator) is honoured only when the
+base named by digest is loaded. The loaded sub-template then maps the
+base's frames copy-on-write: one copy of CPython for every Python module
+in memory and on disk. A file with such records loaded without its base
+is refused, and the records are honoured only against a published base
+(H-D21).
+
+How version 16 holds them (task 2.3, decided by the coordinator):
+
+- A page record's first reserved byte, its kind, is 2 for a base page
+  record: "the same as the base's page at this address, of this size",
+  with offset 0 and no data. The page `N` of the base is named by its
+  address, which is unique among its pages: in the kernel the base is a
+  template's page table, whose pages are found by address, so an index
+  would need the base's records kept as well.
+- The tree section's last fixed byte, written as zero before, is 1 when
+  the BLAKE2b-512 digest of the base module's file (64 bytes) ends the
+  section. The kernel matches it against the digests the host gave with
+  each loaded module (the host computed them, H-D0); it hashes nothing.
+- A version-15 file has zeros in both places, so the upgrade step from 15
+  changes only the version, as the steps from 12, 13 and 14 do.
+- Decoding a delta needs its base: `Snapshot::from_bytes_on` asks for the
+  loaded module whose file has the base digest, published (module
+  templates are published when loaded), and refuses the file (`NoBase`)
+  without it. Each base page record then refers to the base template's
+  frame at its address, shared once more, as a snapshot that refers to
+  frames does inside the kernel; where the base maps that address
+  otherwise (a 2 MiB page restored as small ones), the page is copied
+  from the base instead. The decoded snapshot names no base: it restores
+  what the full file restores, and its export stands alone.
+- The host makes delta files (`rhizo_snapshot::delta`): every page of the
+  full file that its base has at the same address, of the same size and
+  with the same contents, becomes a base page record.
 
 Module templates are held by the host's table and pinned. Copies in many
 domains therefore never become sole owners of a shared frame (H-D12,
@@ -940,7 +969,8 @@ the same way already.
 ## D7. State, snapshots and fork
 
 - The module policy, with its budget and what is in use, is cell state:
-  snapshot format version 14 (with the delta page records of D4).
+  snapshot format version 14 (the delta page records of D4 came with
+  version 16).
   - **How version 14 holds it (task 1.6).** The tree section holds the
     policy: its kind (empty or not), approver and entry count in the
     fixed part's last bytes, which version 13 writes as zeros, and the

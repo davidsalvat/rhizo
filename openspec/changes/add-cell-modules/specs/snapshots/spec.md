@@ -14,8 +14,8 @@ module request SHALL NOT be kept.
 - **THEN** it has the same policy, the child counts in its budget, and a request pending at the suspend was refused
 
 ### Requirement: Pages shared with a base module
-A snapshot file SHALL be able to record a page as the same as a page of
-its base module, named by digest; it SHALL load only when that base is
+A snapshot file (format version 16) SHALL be able to record a page as the
+same as a page of its base module, named by digest; it SHALL load only when that base is
 loaded and published with that digest, and its pages SHALL then map the
 base's frames copy-on-write.
 

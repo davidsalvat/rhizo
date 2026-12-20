@@ -107,14 +107,16 @@ fn accel_section_round_trip() {
 
 /// Spec `snapshots`, "Snapshot upgrades" (design D20): a file a version-14
 /// kernel saved (a cell with a file, handles of every kind and a module
-/// policy), recorded in `tests/data`, reads as its upgrade, which changes
-/// only the version: it has no session, and everything else reads as it
-/// was. A version-13 file goes through both steps; a damaged version-14
-/// file is refused before conversion.
+/// policy), recorded in `tests/data`, upgrades to bytes that differ only
+/// in the version: it has no session, and everything else reads as it
+/// was. Read directly it is refused, being older than the previous
+/// version (version 16 made the kernel read 15 and 16 only, D20). A
+/// version-13 file goes through every step; a damaged version-14 file is
+/// refused before conversion.
 #[test]
 fn version_14_has_no_sessions() {
     let v14 = include_bytes!("../tests/data/version-14.rhz").to_vec();
-    assert_eq!(u32::from_le_bytes(v14[8..12].try_into().unwrap()), PREVIOUS);
+    assert_eq!(u32::from_le_bytes(v14[8..12].try_into().unwrap()), 14);
     let upgraded = upgrade(v14.clone(), crc32c).unwrap();
     assert_eq!(upgraded.len(), v14.len());
     assert_eq!(upgraded[..8], v14[..8]);
@@ -127,9 +129,11 @@ fn version_14_has_no_sessions() {
         VERSION
     );
     assert_eq!(upgrade_file(v14.clone(), crc32c), Ok(upgraded.clone()));
-    let direct = Snapshot::from_bytes(v14.clone(), Machine::Aarch64, crc32c).unwrap();
+    assert_eq!(
+        Snapshot::from_bytes(v14.clone(), Machine::Aarch64, crc32c),
+        Err(FormatError::Version(14))
+    );
     let via = Snapshot::from_bytes(upgraded, Machine::Aarch64, crc32c).unwrap();
-    assert_eq!(direct, via, "reading version 14 is its upgrade");
     let h = via.handles();
     assert!(h.sessions.is_empty());
     assert_eq!(h, every_kind());

@@ -1,7 +1,8 @@
 //! The tree section of format version 11 (design D13 and D22 of
 //! `add-cell-hierarchy`): a cell's place in the cell tree, its policies and
 //! what tells its copies apart; since version 14, its module policy
-//! (design D7 of `add-cell-modules`).
+//! (design D7 of `add-cell-modules`); since version 16, in a delta file,
+//! the digest of its base module (design D4 there).
 //!
 //! ```text
 //! fixed    memory u64, CPU ns u64, sockets u32, descendants u32 (limits);
@@ -13,7 +14,8 @@
 //!          count u8; ceiling kind u8 and rule count u8 (kind 0 none, 1
 //!          rules, 2 full); module policy kind u8 (0 empty, 1 the
 //!          part below: version 14), approver u8 (0 host, 1 parent),
-//!          module entry count u8, 1 zero byte              (64 bytes)
+//!          module entry count u8, base u8 (0 none, 1 the digest below:
+//!          version 16)                                     (64 bytes)
 //! rules    the egress rules, then the ceiling's: protocol u8 (0 TCP,
 //!          1 UDP, 2 any), prefix length u8, first port u16, last port u16,
 //!          IPv4 address [4] (no bit past the prefix), 2 zero bytes
@@ -26,11 +28,16 @@
 //!          length u8, version length u8, flags u8 (1 ask, 2 egress
 //!          granted, 4 unsigned), 1 zero byte (24 bytes), the module's
 //!          bytes and the version prefix's
+//! base     (version 16, base 1 only) the BLAKE2b-512 digest of the base
+//!          module's file                                   (64 bytes)
 //! ```
 //!
 //! A version-13 section has zeros where version 14 puts the module
 //! policy's kind, approver and count: it reads as the empty policy. The
-//! empty policy has one encoding, kind 0.
+//! empty policy has one encoding, kind 0. A version-15 section has a zero
+//! where version 16 marks a base: it names none. A base is only ever in a
+//! file: a snapshot decoded from one has loaded its base pages and keeps
+//! no base, and [`encode`] writes none.
 
 use alloc::vec::Vec;
 use rhizo_cap::limits::{LABEL_MAX, MODULE_ENTRIES_MAX, RULES_MAX, WEIGHT_MAX, WEIGHT_MIN};
@@ -47,6 +54,9 @@ const ENTRY: usize = 24;
 const ASK: u8 = 1;
 const EGRESS_GRANTED: u8 = 2;
 const UNSIGNED: u8 = 4;
+/// Where the fixed part marks a base digest, and the digest's bytes.
+const BASE_AT: usize = 63;
+pub(crate) const DIGEST: usize = 64;
 
 /// The most bytes a section without a module policy takes, its length
 /// included: every rule of an egress policy and a ceiling, the longest
@@ -310,10 +320,12 @@ pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
         || exposed > 1
         || !(WEIGHT_MIN..=WEIGHT_MAX).contains(&weight)
         || label_len > LABEL_MAX
-        || b[63] != 0
+        || b[BASE_AT] > 1
+        || b.len() < len + b[BASE_AT] as usize * DIGEST
     {
         return None;
     }
+    let end = b.len() - b[BASE_AT] as usize * DIGEST;
     let mut at = FIXED;
     let egress = decode_egress(ek, &b[at..at + en * RULE])?;
     at += en * RULE;
@@ -325,7 +337,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
         .map(|i| (u64_at(at + i * 16), u64_at(at + i * 16 + 8)))
         .collect();
     WxRanges::default().with_wiped(ranges.clone())?;
-    let modules = decode_modules(mk, approver, count, &b[len..])?;
+    let modules = decode_modules(mk, approver, count, &b[len..end])?;
     Some(TreeState {
         spec: Spec {
             limits: Limits {
@@ -352,4 +364,31 @@ pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
         exposed: exposed == 1,
         wiped: ranges,
     })
+}
+
+/// The base digest a section `b` already validated (contents without its
+/// length) names, if any.
+pub(crate) fn base(b: &[u8]) -> Option<[u8; DIGEST]> {
+    match b.get(BASE_AT) {
+        Some(1) => b.last_chunk().copied(),
+        _ => None,
+    }
+}
+
+/// Marks `section`, a section with its length, as naming the base of
+/// digest `digest` (a delta file, made on the host).
+pub(crate) fn add_base(section: &mut Vec<u8>, digest: &[u8; DIGEST]) {
+    let len = u64::from_le_bytes(section[..8].try_into().unwrap_or([0; 8])) + DIGEST as u64;
+    section[..8].copy_from_slice(&len.to_le_bytes());
+    section[8 + BASE_AT] = 1;
+    section.extend_from_slice(digest);
+}
+
+/// Drops the base digest from the section that starts at `at` and ends
+/// `bytes` (with its length), which names one.
+pub(crate) fn drop_base(bytes: &mut Vec<u8>, at: usize) {
+    let len = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8])) - DIGEST as u64;
+    bytes[at..at + 8].copy_from_slice(&len.to_le_bytes());
+    bytes[at + 8 + BASE_AT] = 0;
+    bytes.truncate(bytes.len() - DIGEST);
 }

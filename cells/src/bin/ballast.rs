@@ -1,8 +1,8 @@
 //! Holds written memory for the suspend/resume and fork benchmarks: maps
 //! argument 2 MiB (default 8), fills it, prints `filled`, yields; then reads
 //! back every page (argument 1 `all`, the default), only the first one
-//! (`one`), or writes every page (`write`), prints `checked`, yields, and
-//! exits.
+//! (`one`), or writes every page (`write`) or only the first (`first`),
+//! prints `checked`, yields, and exits.
 #![no_std]
 #![no_main]
 
@@ -23,14 +23,17 @@ fn main() -> i32 {
     print(b"filled\n");
     yield_now();
     let mode = arg(1).unwrap_or(b"all");
-    let pages = if mode == b"one" { 1 } else { size / 4096 };
+    let pages = match mode {
+        b"one" | b"first" => 1,
+        _ => size / 4096,
+    };
     for page in 0..pages {
         // SAFETY: inside the mapping.
         let w = unsafe { words.add(page * 512) };
         // SAFETY: as above.
         let v = unsafe { w.read_volatile() };
         check(v == page as u64 + 1, "page contents");
-        if mode == b"write" {
+        if mode == b"write" || mode == b"first" {
             // SAFETY: as above.
             unsafe { w.write_volatile(v + 1) };
         }

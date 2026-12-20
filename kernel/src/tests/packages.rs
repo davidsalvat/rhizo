@@ -183,8 +183,16 @@ fn adds_numpy(files: &rhizo_fs::Fs) {
         sockets: 2,
         cells: 0,
     };
-    host.load_module(server, b"numpy", b"2.5.4", false, Egress::None, least)
-        .expect("a module");
+    host.load_module(
+        server,
+        b"numpy",
+        b"2.5.4",
+        &[0; 64],
+        false,
+        Egress::None,
+        least,
+    )
+    .expect("a module");
     let agent = spawn_python(
         &mut host,
         files,
@@ -291,8 +299,16 @@ fn draws(files: &rhizo_fs::Fs) {
         sockets: 2,
         cells: 0,
     };
-    host.load_module(server, b"python", b"3.13.18", false, Egress::None, least)
-        .expect("a module");
+    host.load_module(
+        server,
+        b"python",
+        b"3.13.18",
+        &[0; 64],
+        false,
+        Egress::None,
+        least,
+    )
+    .expect("a module");
     let entry = Entry {
         module: Label::new(b"python").expect("a label"),
         version: Label::new(b"3.13").expect("a label"),
