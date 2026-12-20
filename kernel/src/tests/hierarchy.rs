@@ -11,6 +11,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cascade_and_promote),
     ktest_case!(files_count_in_the_memory_limit),
     ktest_case!(a_reserved_root_keeps_its_memory),
+    ktest_case!(kernel_endpoint_requests),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -275,4 +276,52 @@ fn a_reserved_root_keeps_its_memory() {
     );
     drop(host);
     assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Spec `cell-hierarchy`, "Kernel endpoint" (task 4.2, design D10): a cell
+/// asks on `/run/rhizo/kernel` for a channel, derives a narrower end and
+/// revokes it, and is refused what it may not: a message that is no
+/// request, a right its endpoint lacks, a wider end, a handle it does not
+/// send or hold. What the requests took comes back: a second round ends
+/// with the memory the first ended with (the first grows the kernel's
+/// tables of channels and handles, which keep their room).
+fn kernel_endpoint_requests() {
+    asks();
+    let before = memory_balance();
+    asks();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// One round of [`kernel_endpoint_requests`].
+fn asks() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let basics = spawn(&mut host, "asker", &[b"basics"]);
+    host.grant_kernel(basics, kernel::ALL)
+        .expect("kernel endpoint");
+    assert_eq!(
+        host.grant_kernel(basics, kernel::ALL),
+        Err(TreeError::Exists),
+        "one endpoint per cell"
+    );
+    let denied = spawn(&mut host, "asker", &[b"denied"]);
+    host.grant_kernel(denied, kernel::DERIVE | kernel::REVOKE)
+        .expect("kernel endpoint");
+    host.run(|_| false);
+    assert_eq!(
+        ended(&host, basics),
+        (
+            Ending::Exit(0),
+            "kernel 0\ngarbage 74\nchannel 0\nchannel ends 2\npair ping\n\
+             derive 0\nderive ends 1\nderived read 13\nderived write 0\n\
+             revoke 0\nrevoked write 32\nkept write 0\n\
+             widen 13\nunsent 9\nunnamed 2\n"
+                .into()
+        )
+    );
+    assert_eq!(
+        ended(&host, denied),
+        (Ending::Exit(0), "kernel 0\nchannel 13\n".into())
+    );
+    assert!(host.tree().is_empty());
 }

@@ -198,6 +198,9 @@ pub(super) fn after_handles(cell: &mut Cell, frames: &Meter, state: &mut CallSta
         // SAFETY: the table is reached only under the sockets' lock, which
         // `state` holds.
         rhizo_abi::drop_handed_back(unsafe { &mut *grants.ptr() }, net);
+    } // A request on its kernel endpoint, for the boot CPU (task 4.2).
+    if net.has_requests() {
+        asked();
     }
 }
 
@@ -602,7 +605,7 @@ impl Host {
 /// Lets go of the channel ends `made` (grant, socket) granted by
 /// [`Host::grant_channel`] before it was refused: each grant revoked, so
 /// its socket reads as closed, and the socket released.
-fn undo_ends(net: &mut Net, tree: &Tree, grants: &mut Grants, made: &[(u32, u32)]) {
+pub(super) fn undo_ends(net: &mut Net, tree: &Tree, grants: &mut Grants, made: &[(u32, u32)]) {
     for &(g, s) in made {
         let _ = grants.revoke(tree, Actor::Host, g, &mut |id, _| net.grant_gone(id));
         net.release(s);

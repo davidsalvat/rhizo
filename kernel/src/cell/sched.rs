@@ -176,10 +176,15 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
             }
             return Take::Join(gang);
         }
-        // The boot CPU looks at ended cells before it waits: with nothing
-        // to run its wait may last until the network card wants polling,
-        // hours away, and the host would not see the cell end.
-        if cpu == 0 && (!s.ended.is_empty() || core::mem::take(&mut s.look)) {
+        // The boot CPU looks at ended cells, and requests on kernel
+        // endpoints, before it waits: with nothing to run its wait may last
+        // until the network card wants polling, hours away, and the host
+        // would not see the cell end or the request.
+        if cpu == 0
+            && (!s.ended.is_empty()
+                || core::mem::take(&mut s.look)
+                || ASKED.load(Ordering::Relaxed))
+        {
             return Take::Look;
         }
         let wake = next_wake(s);

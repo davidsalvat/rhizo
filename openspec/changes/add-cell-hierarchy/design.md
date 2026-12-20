@@ -1184,6 +1184,42 @@ itself and what each request does come with task 4.2.
   bit it can (kernel rights, a channel's rights, handle positions); the
   kernel checks the rest against what the requester holds.
 
+**As built (task 4.2, part a): the endpoint and its first requests.**
+The kernel endpoint, and `channel`, `derive` and `revoke`; `spawn` comes
+next, then `narrow`, `reparent` and `promote`, each answered `EOPNOTSUPP`
+until then.
+
+- **A channel the kernel holds one end of.** The cell's end is granted
+  like any channel end (send, receive and carry; held by the cell,
+  granted by the host, labelled `kernel`), so it is listed and revoked
+  like one, and opened as `/run/rhizo/kernel`. The kernel holds the other
+  end in `rhizo-net`, with the endpoint's rights (the five bits of 4.1)
+  kept beside it, not in a grant. Only the kernel grants it for now
+  (`Host::grant_kernel`, used by the in-kernel tests); a child's comes
+  with `spawn`. Follow-up: the host granting one over the control
+  protocol (`rhizo grant`), when a flow needs it, in version 4 or 5.
+- **It stays with its cell.** It acts for the cell that holds it, so it
+  never moves: sending it as a handle, to another cell or in a request,
+  is refused with `EPERM`, and no grant is ever derived from it.
+- **Served on CPU 0, between slices.** A message on the endpoint queues
+  with the handles it carries, which are the cell's own endpoints, no
+  grant made; the system call marks requests waiting and wakes CPU 0,
+  whose loop answers each, in order of the cells that asked, as the
+  host's requests are, and replies on the endpoint. A reply finds room
+  unless the cell left more replies unread than its queue holds; it is
+  then dropped (with the ends it carried), the request done all the same.
+- **What each does.** `channel` makes a channel whose room is charged to
+  the cell's memory, as for a channel it opens itself, and replies both
+  ends; `derive` makes, from an end the message carries or a handle
+  `/run/rhizo` names, one with at most its rights, replied as an end or,
+  given a label, made an entry (`chan/<label>`, `cell/<label>`);
+  `revoke` revokes every grant the cell derived from a handle, keeping the
+  handle itself.
+- **Suspend.** The kernel lets go of its end when the cell is suspended,
+  as it does for observers and input, so a resumed cell reads its
+  endpoint closed; what copies and resumed cells hold (D13) comes with
+  `spawn`.
+
 ## D11. Shared file views (phase 3)
 
 `rhizo-fs` keeps one tree per cell, with blocks shared copy-on-write. There

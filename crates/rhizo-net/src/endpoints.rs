@@ -34,6 +34,17 @@ use rhizo_cap::{Error as CapError, Recv};
 /// No socket.
 pub(crate) const NO_SOCKET: Handle = Handle::MAX;
 
+/// A request a cell sent on its kernel endpoint ([`Net::take_request`]):
+/// the cell, its endpoint's rights, the message, and the endpoint sockets
+/// it carried, each with a reference the taker releases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub cell: u32,
+    pub rights: u8,
+    pub bytes: Vec<u8>,
+    pub handles: Vec<Handle>,
+}
+
 impl Net {
     /// The kernel's channels.
     pub fn channels(&self) -> &Channels {
@@ -145,6 +156,19 @@ impl Net {
             return Err(Error::Access);
         }
         let sent = self.channels.send(end, data, handles);
+        // A request on a kernel endpoint: the kernel answers it after the
+        // call, and its queue's room wakes the sender as any peer's does.
+        if !self.held.is_empty()
+            && sent.is_ok()
+            && let Some(x) = self.held.iter().find(|x| x.end == end ^ 1 && x.kernel != 0)
+        {
+            let cell = x.cell;
+            if !self.asked.contains(&cell) {
+                self.asked.push(cell);
+            }
+            self.after = true;
+            return Ok(());
+        }
         // Input for a cell, to an endpoint the kernel holds: never waits
         // for it (what does not fit is dropped), and the cell is woken to
         // take it.
@@ -204,7 +228,10 @@ impl Net {
                 if tight {
                     self.touch_end(end ^ 1);
                 }
-                self.received();
+                // A reply of the kernel comes from no other cell.
+                if !self.serves(end ^ 1) {
+                    self.received();
+                }
                 Ok(r)
             }
             Ok(Recv::End) => Ok(Recv::End),
@@ -441,8 +468,113 @@ impl Net {
             grant,
             observe,
             input,
+            kernel: 0,
         });
         Ok(())
+    }
+
+    /// The kernel serves endpoint `end` as cell `cell`'s kernel endpoint
+    /// with `rights` (`rhizo_control::cell::kernel`, design D10 of
+    /// `add-cell-hierarchy`): what the peer sends there are requests
+    /// ([`take_request`](Self::take_request)), answered there
+    /// ([`answer`](Self::answer)). `Invalid` if the endpoint is closed or
+    /// `rights` is none.
+    pub fn serve(&mut self, end: u32, cell: u32, rights: u8) -> Result<()> {
+        if self.channels.is_open(end) != Some(true) || rights == 0 {
+            return Err(Error::Invalid);
+        }
+        self.held.try_reserve(1).map_err(|_| Error::TooMany)?;
+        self.asked.try_reserve(1).map_err(|_| Error::TooMany)?;
+        self.held.push(Held {
+            end,
+            cell,
+            grant: u32::MAX,
+            observe: false,
+            input: false,
+            kernel: rights,
+        });
+        Ok(())
+    }
+
+    /// Whether the kernel serves endpoint `end` as a kernel endpoint.
+    pub fn serves(&self, end: u32) -> bool {
+        !self.held.is_empty() && self.held.iter().any(|x| x.end == end && x.kernel != 0)
+    }
+
+    /// Whether requests wait on some cell's kernel endpoint.
+    pub fn has_requests(&self) -> bool {
+        !self.asked.is_empty()
+    }
+
+    /// The oldest request waiting on a kernel endpoint, the oldest asker's
+    /// first: the cell, its endpoint's rights, the message, and the sockets
+    /// it carried, each with the reference the message held. Taking it
+    /// wakes the cell's waiters for room. `None` once none waits.
+    pub fn take_request(&mut self) -> Option<Request> {
+        while let Some(&cell) = self.asked.first() {
+            let x = self.held.iter().find(|x| x.cell == cell && x.kernel != 0);
+            let Some(&Held { end, kernel, .. }) = x else {
+                self.asked.remove(0);
+                continue;
+            };
+            let Some(len) = self.channels.peek(end) else {
+                self.asked.remove(0);
+                continue;
+            };
+            let mut bytes = Vec::new();
+            if bytes.try_reserve_exact(len).is_err() {
+                return None;
+            }
+            let mut hs = [0; MESSAGE_HANDLES_MAX as usize];
+            let got = self.channels.recv_with(end, len, &mut hs, &mut |piece| {
+                bytes.extend_from_slice(piece);
+                true
+            });
+            let handles = match got {
+                Ok(Recv::Message { handles, .. }) => hs[..handles].to_vec(),
+                _ => Vec::new(),
+            };
+            if self.channels.peek(end).is_none() {
+                self.asked.remove(0);
+            }
+            self.touch_end(end ^ 1);
+            return Some(Request {
+                cell,
+                rights: kernel,
+                bytes,
+                handles,
+            });
+        }
+        None
+    }
+
+    /// Answers on cell `cell`'s kernel endpoint: `bytes`, one message, with
+    /// the endpoint sockets `handles` (each reference passes to the
+    /// message), waking the cell's waiters. A reply finds room unless the
+    /// cell left more replies unread than its queue holds: it is then
+    /// dropped, its sockets released, and `Again` returned; `Pipe` once
+    /// the cell's end closed.
+    pub fn answer(&mut self, cell: u32, bytes: &[u8], handles: &[Handle]) -> Result<()> {
+        let x = self.held.iter().find(|x| x.cell == cell && x.kernel != 0);
+        let sent = match x {
+            Some(x) => self.channels.send(x.end, bytes, handles).map(|()| x.end),
+            None => Err(CapError::Pipe),
+        };
+        match sent {
+            Ok(end) => {
+                self.touch_end(end ^ 1);
+                Ok(())
+            }
+            Err(e) => {
+                for &h in handles {
+                    self.release(h);
+                }
+                Err(match e {
+                    CapError::Full => Error::Again,
+                    _ => Error::Pipe,
+                })
+            }
+        }
     }
 
     /// Whether the kernel holds an endpoint for some cell's observers.
@@ -563,6 +695,7 @@ impl Net {
             }
         }
         self.inputs.retain(|&c| c != cell);
+        self.asked.retain(|&c| c != cell);
         if let Some(i) = self.inboxes.iter().position(|x| x.0 == cell) {
             let (_, h) = self.inboxes.swap_remove(i);
             self.release(h);
@@ -585,6 +718,7 @@ impl Net {
             }
         }
         self.inputs.retain(|&c| c != cell);
+        self.asked.retain(|&c| c != cell);
     }
 
     /// Suspended cell `old` was resumed as `new`: its inbox, and the room

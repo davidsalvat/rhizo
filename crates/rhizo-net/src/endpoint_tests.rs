@@ -650,3 +650,63 @@ proptest! {
         }
     }
 }
+
+/// A kernel endpoint (design D10 of `add-cell-hierarchy`): what the cell
+/// sends there waits for the kernel, with the sockets it carried, and
+/// never wakes anyone; the kernel's answer wakes the cell, comes with the
+/// sockets it gives, and sets no sticky bit; the endpoint goes with the
+/// cell.
+#[test]
+fn kernel_endpoints_take_requests_and_answer() {
+    let mut net = Net::new();
+    let [a, b] = channel(&mut net);
+    assert_eq!(net.serve(b, 5, 0), Err(Error::Invalid), "no rights");
+    let cell = net.endpoint(a, 1, ALL).unwrap();
+    net.serve(b, 5, 0b101).unwrap();
+    assert!(net.serves(b) && !net.serves(a));
+    assert!(!net.has_requests() && net.take_request().is_none());
+    // A request with a socket it names.
+    let [c, _] = channel(&mut net);
+    let sent = net.endpoint(c, 2, ALL).unwrap();
+    net.retain(sent);
+    net.send_message(cell, b"ask", &[sent]).unwrap();
+    net.send_message(cell, b"again", &[]).unwrap();
+    assert!(net.has_requests() && net.take_after());
+    let mut woken = Vec::new();
+    net.drain_woken(|k| woken.push(k));
+    assert!(woken.is_empty(), "nobody to wake");
+    let first = net.take_request().unwrap();
+    assert_eq!(
+        (
+            first.cell,
+            first.rights,
+            &first.bytes[..],
+            &first.handles[..]
+        ),
+        (5, 0b101, &b"ask"[..], &[sent][..])
+    );
+    net.release(sent);
+    assert_eq!(net.take_request().unwrap().bytes, b"again");
+    assert!(!net.has_requests() && net.take_request().is_none());
+    // The answer, with a socket it gives.
+    net.end_call(|| Some(5)); // the cell waits on its end
+    let [d, _] = channel(&mut net);
+    let given = net.endpoint(d, 3, ALL).unwrap();
+    net.answer(5, b"done", &[given]).unwrap();
+    net.drain_woken(|k| woken.push(k));
+    assert_eq!(woken, [5]);
+    let _ = net.take_received();
+    assert_eq!(take(&mut net, cell), Ok((b"done".to_vec(), vec![given])));
+    assert!(!net.take_received(), "the kernel is no other cell");
+    assert_eq!(net.answer(6, b"x", &[]), Err(Error::Pipe), "no endpoint");
+    // A cell that reads no answers: past its queue they are dropped.
+    for _ in 0..QUEUE_MESSAGES_MAX {
+        net.answer(5, b"r", &[]).unwrap();
+    }
+    assert_eq!(net.answer(5, b"r", &[]), Err(Error::Again));
+    // Gone with the cell, requests waiting included.
+    net.send_message(cell, b"late", &[]).unwrap();
+    net.cell_ended(5, b"");
+    assert!(!net.serves(b) && !net.has_requests());
+    assert_eq!(net.send_message(cell, b"m", &[]), Err(Error::Pipe));
+}
