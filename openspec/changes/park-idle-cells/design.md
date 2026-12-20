@@ -1,0 +1,152 @@
+# Design
+
+## D1. Where an idle cell's memory goes (measured)
+
+Method: the `cell.idle_bytes` benchmark (1000 forks of a template of
+`idle`, each run into its sleep, second of two rounds), with a temporary
+instrumented `bench-cell` kernel that was not committed. It counted:
+
+- the net kernel-heap allocations by size during the round;
+- the heap's pages;
+- the free memory after the forks and again after their first run;
+- one fork's page-table frames and memory meter.
+
+Run on `qemu-microvm` (x86_64) and `qemu-virt` (AArch64) on main at
+3b1bcff. Sizes from `size_of`: `Live` 1,408 B, of which `Cell` is
+992 B (`Threads` 896, one thread's `Registers` 816 with `FpState` 528);
+`Fs` 8 B (an `Arc` shared with the template); `Abi` 136 B.
+
+| | x86_64 | AArch64 |
+|---|---:|---:|
+| `cell.idle_bytes` (measured) | 21,708 | 20,615 |
+| after the forks, before any child ran | 5,279 | 4,186 |
+| added by each child's first run | 16,429 | 16,429 |
+| kernel heap pages added per 1000 cells | 300 | 33 |
+| net heap allocations per cell | one of 1,408 B | one of 1,408 B |
+| page-table frames reachable from one fork | 7 | 7 |
+| frames on that fork's memory meter | 1 | 1 |
+
+Ranked breakdown per idle cell, in steady state:
+
+| # | What | Bytes | Share |
+|---|---|---:|---:|
+| 1 | The 3 tables on the path to the page the cell writes, copied on its first write (x86_64 PDPT, PD, PT; AArch64 L1 to L3) | 12,288 | 55 % |
+| 2 | The fork's own root table (PML4; AArch64 L0) | 4,096 | 18 % |
+| 3 | The page it writes (its stack), copied on write | 4,096 | 18 % |
+| 4 | Its record, `Live` (1,408 B served from the 2,048-byte heap class) | 2,048 | 9 % |
+| 5 | Files, sockets, handles, grants, tree node, scheduler entries | ~0 | |
+| | Total | 22,528 | |
+
+The measured figures are lower than 22,528 by the heap's free blocks that
+the first round left. That slack is 1,228 B per cell on x86_64 and 135 B
+on AArch64, so the record (row 4) is the only figure that depends on
+what ran before. `density.oom_cells` (46,201 cells in a 1 GiB VM, about
+22.7 KiB each with the kernel's own memory) agrees.
+
+Other figures:
+
+- **The snapshot of an idle cell** (`cell.suspended_bytes`, 5,383 B) is
+  the stack page copied into the heap (4,096 B) and 1,287 B of records.
+- **`density.cell_bytes`** (about 30.6 KB) is busy workers with sockets
+  and files. It is not broken down here: W5 starts with idle cells,
+  which is what "thousands of mostly idle agents" costs.
+- **Metering gap.** Of the 5 frames, the cell's memory meter counts 1.
+  Copy-on-write copies are not metered (design D1 of `add-cell-quotas`).
+  Metering them was tried in #203 and charged forked parents twice.
+
+## D2. Levers, with their estimated gain
+
+| Lever | Gain per idle cell | Idle cells per GiB (from ~46 k) | Cost | Hotspots |
+|---|---:|---:|---|---|
+| **Park: free the tables of a waiting cell, keep its frames in a list** | 22.5 → ~6.2 KiB | ~165 k (3.6x) | Rebuild on wake: a fork-like table share plus one fault per private page (~2 to 5 µs) | `Live`, `Host`, waiting set |
+| Compress the private pages of parked cells (a stack page is mostly zeros) | ~6.2 → ~2.5 KiB (estimate; not measured yet) | ~400 k | Decompress on wake (µs per page) | snapshot format if stored in snapshots (v15+) |
+| Shrink `Live` to the 1,360-byte class (48 B less), or add a 1,408 class | 2,048 → 1,360 B on every live cell | +3 % | none | `Live` |
+| Share the path tables between forks | none for a cell that writes: hardware needs every table on the path to a changed entry private | | | |
+| Have the host suspend idle cells (exists) | 22.5 → 5.3 KiB | ~190 k | Host-driven: timers and sockets do not wake a suspended cell | none |
+| Meter copy-on-write copies | none (fairness) | | Tried in #203 | `Live` |
+
+Parking takes the suspend figure without its limit: the cell stays in
+the scheduler, woken as a live one is. It is the first step because it
+removes 73 % of the cost, and every later lever builds on the parked
+form.
+
+## D3. The parked form
+
+A parked cell keeps its `Live` record (threads, files, waits, meter,
+place in the run structures). Its address space becomes a `Parked`
+value instead of a root table:
+
+- **The template** whose tables it shared, when it is a template copy.
+  Templates are frozen, so their tables do not change.
+- **A sorted list** of its own leaf entries (virtual page, frame, flags),
+  16 B each, holding the frames' references. Large and huge pages are
+  one entry each.
+
+Parking walks the cell's own half once: own leaf entries go into the
+list, own tables are freed, shared tables are dropped with their
+references. Nothing is copied. An idle template copy keeps 1 entry
+(16 B) instead of 4 tables (16 KiB). A cell that owns all its tables
+(not a template copy) keeps one entry per mapped page: 16 B against
+4,096 B of table per 512 pages, about 2x smaller for dense mappings and
+much smaller for sparse ones.
+
+Unparking builds a root table, shares the template's lower tables again
+(as `spawn_from_template` does), and installs the list's entries. That
+copies only the paths the list needs. The frames are the same, so no
+page is copied and contents cannot diverge. The lazy resume of
+snapshots already restores pages on first touch (`OnDemand`), and
+installing lazily from the list reuses it.
+
+## D4. When to park
+
+- **On request.** `Host::park(id)` parks a cell that has no runnable
+  thread (the condition `Host::sleeps` checks, extended to descriptor
+  waits).
+- **Under memory pressure.** When free memory falls below a watermark (a
+  number of frames, not a time), the host parks waiting cells before it
+  refuses memory: cells waiting without a deadline and those whose
+  deadline is furthest first, as they are the least likely to wake soon.
+  The scheduler's waiting set already orders sleepers by deadline
+  (requirement "Sleepers found without a search"). No wall-clock read
+  in core logic.
+- **Never** a running or runnable cell, a frozen template, or a cell
+  that another CPU runs.
+
+Waking is unchanged for the waker: deadlines, socket changes and host
+wake-ups name the cell as before. The scheduler unparks a cell when it
+picks it to run. Suspending a parked cell captures from its list, so the
+snapshot format does not change.
+
+## D5. Later steps (not in this change)
+
+1. **Compress parked private pages** (zero runs, then a fast LZ). This
+   needs a measurement of the pages' compressibility first.
+2. **`Live` in a smaller heap class.**
+3. **Busy-cell figures** (`density.cell_bytes`) broken down the same
+   way.
+
+## D6. Hotspots and sequencing
+
+The kernel part adds a parked state to `Live` (`kernel/src/cell/live.rs`)
+and makes `Host` and the scheduler unpark a picked cell
+(`kernel/src/cell/{host,sched}.rs`). These are hotspots, so that task is
+sequenced after W3's open pull requests on them. The `rhizo-mm` page
+list (taking a list from a page table and installing it back) is a
+library task with host tests and touches no hotspot, so it can go first.
+Snapshot format and control protocol: unchanged. A parked cell's
+`rhizo ps` state would need protocol v6 and is left out.
+
+## D7. Benchmarks
+
+- **`cell.parked_bytes`** (deterministic): the `cell.idle_bytes` round
+  with each child parked after its first run. Gate: at most 7,168 on
+  both architectures.
+- **`cell.unpark_us`** (timing, per VMM): a parked idle fork woken by
+  the host until it runs. Target: at most 5 µs on `qemu-microvm`.
+- **`density.oom_parked_cells`** (count, higher is better): the existing
+  out-of-memory push with parking under pressure. Target: at least 3x
+  `density.oom_cells` of the same run.
+
+`cell.idle_bytes`, `cell.suspended_bytes` and every timing stay within
+their gates. Parking does nothing while memory is above the watermark,
+so the paths of busy cells are unchanged.

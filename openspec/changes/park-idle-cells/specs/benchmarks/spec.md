@@ -1,0 +1,19 @@
+## ADDED Requirements
+
+### Requirement: Parking metrics
+`cargo xtask bench` SHALL report:
+
+- `cell.parked_bytes`: the memory each of 1000 parked idle forks costs,
+  deterministic;
+- `cell.unpark_us` per VMM: a parked idle fork woken by the host, until
+  it runs;
+- `density.oom_parked_cells` per VMM: the idle cells memory holds with
+  parking under pressure, higher is better.
+
+#### Scenario: Metrics present
+- **WHEN** `cargo xtask bench` runs a `bench-cell` kernel and the server workload
+- **THEN** the results contain `cell.parked_bytes`, `cell.unpark_us` and `density.oom_parked_cells`
+
+#### Scenario: Targets
+- **WHEN** the metrics are measured on either architecture
+- **THEN** `cell.parked_bytes` is at most 7,168, `cell.unpark_us` on `qemu-microvm` is at most 5 µs, and `density.oom_parked_cells` is at least three times `density.oom_cells` of the same run
