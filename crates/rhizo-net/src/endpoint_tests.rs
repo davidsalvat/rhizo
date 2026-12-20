@@ -711,3 +711,59 @@ fn kernel_endpoints_take_requests_and_answer() {
     assert!(!net.serves(b) && !net.has_requests());
     assert_eq!(net.send_message(cell, b"m", &[]), Err(Error::Pipe));
 }
+
+/// Change `add-accelerators` (design D4): what a cell sends on an
+/// accelerator session the kernel holds waits for the kernel as a turn,
+/// whatever handles it carried released; the kernel's answer wakes the
+/// cell; the session ends with the cell's end, the cell or its handle, and
+/// the turns waiting on it go with it.
+#[test]
+fn accelerator_sessions_take_turns_and_answer() {
+    let mut net = Net::new();
+    let [a, b] = channel(&mut net);
+    let cell = net.endpoint(a, 1, ALL).unwrap();
+    net.hold_session(b, 5, 40).unwrap();
+    assert_eq!(net.session(b), Some((5, 40)));
+    assert_eq!(net.sessions_of(40).collect::<Vec<_>>(), [b]);
+    assert!(!net.serves(b), "no kernel endpoint");
+    assert!(!net.has_requests() && net.take_turn().is_none());
+    let [c, _] = channel(&mut net);
+    let sent = net.endpoint(c, 2, ALL).unwrap();
+    net.send_message(cell, b"turn", &[sent]).unwrap();
+    net.send_message(cell, b"again", &[]).unwrap();
+    assert!(net.has_requests() && net.has_turns() && net.take_after());
+    assert!(net.take_request().is_none(), "no request");
+    let mut woken = Vec::new();
+    net.drain_woken(|k| woken.push(k));
+    assert!(woken.is_empty(), "nobody to wake");
+    assert_eq!(net.take_turn(), Some((b, b"turn".to_vec(), true)), "first");
+    assert_eq!(net.take_turn(), Some((b, b"again".to_vec(), false)));
+    assert!(!net.has_requests() && !net.has_turns() && net.take_turn().is_none());
+    net.end_call(|| Some(5)); // the cell waits on its end
+    net.answer_turn(b, b"tokens").unwrap();
+    net.drain_woken(|k| woken.push(k));
+    assert_eq!(woken, [5]);
+    assert_eq!(take(&mut net, cell), Ok((b"tokens".to_vec(), vec![])));
+    assert_eq!(net.answer_turn(a, b"x"), Err(Error::Pipe), "no session");
+    // A handle dropped: the session stays, naming no handle.
+    net.forget_grant(40);
+    assert_eq!(net.session(b), Some((5, u32::MAX)));
+    // The cell's end closes: the session ends, its turns with it.
+    net.send_message(cell, b"late", &[]).unwrap();
+    net.release(cell);
+    assert_eq!(net.session(b), None);
+    assert!(!net.has_requests() && net.take_turn().is_none());
+    assert_eq!(net.answer_turn(b, b"x"), Err(Error::Pipe));
+    // Gone with the handle, and with the cell.
+    let [d, e] = channel(&mut net);
+    let _mine = net.endpoint(d, 3, ALL).unwrap();
+    net.hold_session(e, 5, 41).unwrap();
+    net.grant_gone(41);
+    assert_eq!(net.session(e), None);
+    let [f, g] = channel(&mut net);
+    let _mine = net.endpoint(f, 4, ALL).unwrap();
+    net.hold_session(g, 5, 42).unwrap();
+    net.cell_ended(5, b"");
+    assert_eq!(net.session(g), None);
+    assert_eq!(net.hold_session(g, 5, 42), Err(Error::Invalid), "closed");
+}

@@ -448,6 +448,8 @@ pub struct Net {
     inputs: Vec<u32>,
     /// Cells with requests waiting on their kernel endpoint.
     asked: Vec<u32>,
+    /// The kernel's ends of accelerator sessions with turns waiting.
+    turns: Vec<u32>,
     /// The creators of cells' channels that ended, one entry per channel:
     /// their reserved room comes back to them.
     refunds: Vec<u32>,
@@ -463,7 +465,10 @@ pub struct Net {
 /// as the cell's standard input when `input`. With `kernel` rights (not
 /// 0) it is instead the kernel's end of cell `cell`'s kernel endpoint,
 /// through no cell handle (`grant` is none): the peer's messages are
-/// requests ([`Net::take_request`]).
+/// requests ([`Net::take_request`]). With `session` it is the kernel's end
+/// of an accelerator session cell `cell` opened through the accelerator
+/// handle `grant`: the peer's messages are turns ([`Net::take_turn`]),
+/// and `taken` once the kernel took its first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Held {
     end: u32,
@@ -472,6 +477,8 @@ struct Held {
     observe: bool,
     input: bool,
     kernel: u8,
+    session: bool,
+    taken: bool,
 }
 
 impl Default for Net {
@@ -533,6 +540,7 @@ impl Net {
             held: Vec::new(),
             inputs: Vec::new(),
             asked: Vec::new(),
+            turns: Vec::new(),
             refunds: Vec::new(),
             after: false,
             received: false,
@@ -1324,6 +1332,10 @@ impl Net {
     /// as many as fit, `Again` if none fits) or one datagram to `to` or the
     /// default destination (dropped if nobody is bound there or its queue is
     /// full, as UDP does).
+    // Inlined into each caller: the kernel's link to the accelerator broker
+    // calls it too, and an outlined copy costs the system call's path 2 %
+    // (`cell.loopback_rtt_insns`).
+    #[inline(always)]
     pub fn send(&mut self, h: Handle, data: &[u8], to: Option<&Addr>) -> Result<usize> {
         self.look(h);
         let s = self.get_mut(h)?;
@@ -1420,6 +1432,10 @@ impl Net {
     /// stream) or the front datagram cut to `len`; what `take` accepts is
     /// consumed unless `peek`. An empty stream is `Ok` with 0 at its end,
     /// `Again` before.
+    // Inlined into each caller: the kernel's link to the accelerator broker
+    // calls it too, and an outlined copy costs the system call's path 2 %
+    // (`cell.loopback_rtt_insns`).
+    #[inline(always)]
     pub fn recv(
         &mut self,
         h: Handle,

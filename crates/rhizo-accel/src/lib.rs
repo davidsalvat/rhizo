@@ -18,6 +18,7 @@ pub mod frame;
 pub mod kv;
 pub mod routing;
 pub mod session;
+pub mod turn;
 
 /// What a session may do (design D5): a subset of its handle's rights, and
 /// never more than the session it was forked from.

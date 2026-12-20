@@ -844,3 +844,44 @@ mod routing {
         }
     }
 }
+
+mod turn {
+    use crate::turn::{Answer, Turn};
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn turns_and_answers_round_trip(max in any::<u32>(), tokens in proptest::collection::vec(any::<u32>(), 0..40), errno in 1..4096u32) {
+            let turn = Turn { max, tokens: tokens.clone() };
+            prop_assert_eq!(Turn::decode(&turn.encode()), Some(turn));
+            let answer = Answer::Tokens(tokens);
+            prop_assert_eq!(Answer::decode(&answer.encode()), Some(answer));
+            let failed = Answer::Failed(errno);
+            prop_assert_eq!(Answer::decode(&failed.encode()), Some(failed));
+        }
+
+        #[test]
+        fn decoding_any_message_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..64)) {
+            let turn = Turn::decode(&bytes);
+            prop_assert_eq!(turn.is_some(), bytes.len() >= 4 && bytes.len() % 4 == 0);
+            let _ = Answer::decode(&bytes);
+        }
+    }
+
+    #[test]
+    fn a_turn_is_its_maximum_then_its_tokens() {
+        let turn = Turn::decode(&[8, 0, 0, 0, 1, 0, 0, 0, 2, 1, 0, 0]).unwrap();
+        assert_eq!(
+            turn,
+            Turn {
+                max: 8,
+                tokens: vec![1, 258]
+            }
+        );
+        assert_eq!(Turn::decode(&[]), None);
+        assert_eq!(Turn::decode(&[1, 0, 0, 0, 1]), None);
+        // An error number comes alone.
+        assert_eq!(Answer::decode(&[5, 0, 0, 0, 1, 0, 0, 0]), None);
+        assert_eq!(Answer::decode(&[5, 0, 0, 0]), Some(Answer::Failed(5)));
+    }
+}
