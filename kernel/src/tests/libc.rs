@@ -12,6 +12,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(fp_state_is_private_to_every_thread_and_cell, 92),
     ktest_case!(fp_state_survives_suspends_resumes_and_forks),
     ktest_case!(warm_template_of_a_real_program),
+    ktest_case!(agent_answers_across_suspend_and_fork),
 ];
 
 /// Static glibc programs (cells/c): startup, stdio, the allocator, FP.
@@ -240,4 +241,59 @@ fn warm_template_of_a_real_program() {
             )
         );
     }
+}
+
+/// The comparison's agent (change `add-vm-comparison`), 2 MiB of state:
+/// it answers a line on its host input, answers with the same digest after
+/// a suspend and a lazy resume (every page of its state came back), and the
+/// copies of a template frozen from it answer too.
+fn agent_answers_across_suspend_and_fork() {
+    run_expected("agent_state");
+    let mut host = Host::new();
+    let mut files = crate::cell::no_files();
+    files.host_input().expect("host input");
+    let image = crate::cell::test_image("agent_state");
+    let id = host
+        .spawn_with_files(image, &[b"agent_state", b"2"], files, true, true)
+        .expect("spawn");
+    host.run_to_pause(id, b"agent-ready 2", Pause::Waits)
+        .unwrap_or_else(|why| panic!("{why}"));
+    let first = agent_answer(&mut host, id);
+    let digest: alloc::string::String = first.rsplit(' ').next().expect("a digest").into();
+    let snapshot = host.suspend(id).expect("suspend");
+    let id = host
+        .resume(snapshot, Resume::Lazy, true, true)
+        .unwrap_or_else(|_| panic!("resume"));
+    assert_eq!(
+        agent_answer(&mut host, id),
+        alloc::format!("agent-answer 2 {digest}")
+    );
+    assert!(host.freeze(id));
+    let copies: Vec<u32> = (0..2)
+        .map(|_| host.spawn_from_template(id, true, true).expect("fork"))
+        .collect();
+    for copy in copies {
+        assert_eq!(
+            agent_answer(&mut host, copy),
+            alloc::format!("agent-answer 3 {digest}")
+        );
+        assert!(host.kill(copy));
+    }
+    host.run(|_| false);
+}
+
+/// Sends live agent `id` one request and runs until it answers; returns
+/// the answer line.
+fn agent_answer(host: &mut Host, id: u32) -> alloc::string::String {
+    let from = host.output(id).map_or(0, <[u8]>::len);
+    assert!(matches!(host.input(id, Some(b"go\n")), Some(Ok(()))));
+    let answered = |out: &[u8]| out.len() > from && out.ends_with(b"\n");
+    host.run(|h| h.finished(id).is_some() || h.output(id).is_some_and(answered));
+    if let Some(f) = host.finished(id) {
+        panic!("agent {id} ended: {:?}", f.ending);
+    }
+    let out = host.output(id).expect("a live agent");
+    alloc::string::String::from_utf8_lossy(&out[from..])
+        .trim_end()
+        .into()
 }

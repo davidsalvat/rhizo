@@ -358,6 +358,7 @@ mod tests {
             name: name.into(),
             at: Duration::from_millis(ms),
             cpu_ns: Some(cpu_ms * 1_000_000),
+            pss_bytes: None,
         }
     }
 

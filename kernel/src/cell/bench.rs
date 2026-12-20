@@ -6,6 +6,7 @@ use super::*;
 mod accel;
 mod cells;
 mod children;
+mod compare;
 mod multi_core;
 #[cfg(feature = "profile")]
 mod profile;
@@ -15,6 +16,7 @@ mod workloads;
 use accel::*;
 use cells::*;
 use children::*;
+pub use compare::compare_with_vms;
 use multi_core::*;
 #[cfg(feature = "profile")]
 use profile::*;
