@@ -903,7 +903,9 @@ the same way already.
   - The tree section is rewritten in place when the host records the
     node's policies (`set_tree`), so every capture keeps room for the
     largest section, now about 12 KiB instead of 2.7 KiB: the most
-    entries (64) with the longest labels.
+    entries (64) with the longest labels. The room is capacity, not
+    zeroed, so suspends cost no more (zeroing it cost about 1,400
+    instructions each, `cell.crowded_suspend_insns` +1.7 %).
 - A module child is an ordinary child cell, carved from its agent's
   module budget. It always cascades: the agent's capabilities end with it
   (D3, in the tree).
