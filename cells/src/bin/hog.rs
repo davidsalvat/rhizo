@@ -29,10 +29,10 @@ const ENOSPC: isize = -28;
 const AT_FDCWD: usize = -100isize as usize;
 const O_RDWR_CREAT: usize = 0o102;
 
-/// A one-byte file of the cell's own, open.
 /// What `write` writes into its file and `pipes` into each pipe.
 static CHUNK: [u8; 64 << 10] = [7; 64 << 10];
 
+/// A one-byte file of the cell's own, open.
 fn one_byte_file() -> usize {
     let path = c"/hog".as_ptr() as usize;
     let fd = syscall(nr::OPENAT, [AT_FDCWD, path, O_RDWR_CREAT, 0o600, 0, 0]);
