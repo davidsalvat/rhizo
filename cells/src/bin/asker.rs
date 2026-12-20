@@ -102,6 +102,35 @@
 //!   `python` (`python 0 P`) and `numpy` (`numpy 0 P`), is refused `third
 //!   E` for a third module past its slice and `net E` for `net`, whose
 //!   egress it lacks; prints `done` and sleeps until it is ended.
+//! - `requests` (task 1.7 of `add-cell-modules`): adds `requests` as `rq`
+//!   (`requests 0 P` once approved), prints `done` and sleeps until it is
+//!   ended.
+//! - `refusals` (task 1.7): is refused `unlisted E` for a module its
+//!   policy does not name, `unsigned E` for one loaded unsigned, `wide E`
+//!   for `net`, which asks for egress wider than its own, and `memory E`
+//!   for `big`, past its budget's memory; adds `python` as `py` (`add 0
+//!   P`) and is refused `children E` for a second, past its budget's
+//!   children; prints `done` and sleeps until it is ended.
+//! - `subset` (task 1.7): is refused `approver E` for an add of `mid`
+//!   delegating a policy its parent approves, under its own the host
+//!   approves; adds it delegating one child, `python` 3.13 capped at 4
+//!   MiB and `sub` (`mid 0 P`), prints `done` and sleeps until it is
+//!   ended.
+//! - `mid` (task 1.7), a module child holding a delegated policy: adds
+//!   `sub` delegating it an entry, refused `lacks E` for `ruby`, `looser
+//!   E` for `python` 3, `cap E` for `python` 3.13 uncapped, `granted E`
+//!   with its egress granted and `unsigned E` allowing unsigned modules;
+//!   then adds it with `python` 3.13.1 capped at 2 MiB, marked `ask`
+//!   (`sub 0 P`); prints `done` and sleeps until it is ended.
+//! - `fuzz` (task 1.7): sends 3000 frames on its kernel endpoint, each a
+//!   request (`add`, with and without a delegated policy, `answer`,
+//!   `approvals`, `spawn`) changed by a fixed-seed generator (bytes,
+//!   kind, length, lengths inside), some carrying the endpoint itself,
+//!   and checks one reply comes to each, with its identifier and `done`
+//!   or an error number, but to those carrying the endpoint, refused
+//!   with `EPERM`; prints `answered N`, `made M` (the replies `done`),
+//!   `unmoved U` (the frames refused) and `done`, sleeps until the host wakes it, then adds
+//!   `python` as `last` (`after 0 P`) and sleeps until it is ended.
 //! - `child` (task 4.4, `cell.child_spawn_us`): sleeps until the host
 //!   wakes it, then forks a child of 8 MiB, which exits at once; again
 //!   each time it is woken.
@@ -682,56 +711,72 @@ fn add(module: &[u8], version: &[u8], label: &[u8]) -> Payload {
     p
 }
 
-/// An entry of a delegated policy: `module` at version prefix `version`,
-/// no caps, with its egress granted if `granted`.
-fn allow(p: &mut Payload, module: &[u8], version: &[u8], granted: bool) {
-    p.bytes(module)
-        .bytes(version)
-        .u64(u64::MAX)
-        .u64(u64::MAX)
-        .u32(u32::MAX)
-        .u8(if granted { 1 << 1 } else { 0 });
-}
+/// An entry of a delegated policy: module, version prefix, memory cap in
+/// MiB ([`NO_CAP`]: none) and `allow` bits.
+type Allowed<'a> = (&'a [u8], &'a [u8], u64, u8);
 
-/// An `add` of `coder` as `coder` (8 MiB, eight sockets of its own)
-/// delegating two children, `mib` MiB and four sockets, with the parent
-/// approving, and `entries`: modules, versions and whether each has its
-/// egress granted.
-fn delegating(mib: u64, entries: &[(&[u8], &[u8], bool)]) -> Payload {
-    let mut p = Payload::new();
-    p.bytes(b"coder")
-        .bytes(b"")
-        .bytes(b"coder")
-        .u64(8 << 20)
-        .u64(u64::MAX)
-        .u32(8)
-        .u32(0)
-        .u32(2)
+/// No cap on an entry's memory.
+const NO_CAP: u64 = u64::MAX >> 20;
+/// `allow` bits of an entry (`rhizo_control::cell::allow`).
+const ASK: u8 = 1;
+const GRANTED: u8 = 1 << 1;
+const UNSIGNED: u8 = 1 << 2;
+
+/// An `add` of `module` as `label` (1 MiB and one socket asked: the
+/// module's least limits) delegating `children`, `mib` MiB and `sockets`
+/// sockets, approved by the host if `host` (else the parent), and
+/// `entries`.
+fn delegate(
+    module: &[u8],
+    label: &[u8],
+    (children, mib, sockets): (u32, u64, u32),
+    host: bool,
+    entries: &[Allowed<'_>],
+) -> Payload {
+    let mut p = add(module, b"", label);
+    p.u32(children)
         .u64(mib << 20)
         .u64(u64::MAX)
-        .u32(4)
-        .u8(0)
+        .u32(sockets)
+        .u8(host as u8)
         .u32(entries.len() as u32);
-    for (module, version, granted) in entries {
-        allow(&mut p, module, version, *granted);
+    for (module, version, cap, flags) in entries {
+        p.bytes(module)
+            .bytes(version)
+            .u64(if *cap == NO_CAP { u64::MAX } else { cap << 20 })
+            .u64(u64::MAX)
+            .u32(u32::MAX)
+            .u8(*flags);
     }
     p
+}
+
+/// An `add` of `coder` as `coder` delegating two children, `mib` MiB and
+/// four sockets, with the parent approving, and `entries`.
+fn delegating(mib: u64, entries: &[Allowed<'_>]) -> Payload {
+    delegate(b"coder", b"coder", (2, mib, 4), false, entries)
 }
 
 fn delegator() -> i32 {
     let k = open_kernel();
     let refused = [
-        (&b"lacks"[..], delegating(8, &[(b"requests", b"", false)])),
-        (b"slice", delegating(32, &[(b"python", b"3", false)])),
-        (b"granted", delegating(8, &[(b"python", b"3", true)])),
+        (
+            &b"lacks"[..],
+            delegating(8, &[(b"requests", b"", NO_CAP, 0)]),
+        ),
+        (b"slice", delegating(32, &[(b"python", b"3", NO_CAP, 0)])),
+        (
+            b"granted",
+            delegating(8, &[(b"python", b"3", NO_CAP, GRANTED)]),
+        ),
     ];
     for (what, p) in &refused {
         line(what, ask(k, ADD, p.get(), &[]).0);
     }
-    let entries: [(&[u8], &[u8], bool); 3] = [
-        (b"python", b"3", false),
-        (b"numpy", b"", false),
-        (b"net", b"", false),
+    let entries: [Allowed<'_>; 3] = [
+        (b"python", b"3", NO_CAP, 0),
+        (b"numpy", b"", NO_CAP, 0),
+        (b"net", b"", NO_CAP, 0),
     ];
     done(k, b"coder", ADD, delegating(8, &entries).get());
     print(b"done\n");
@@ -964,6 +1009,194 @@ fn requester() -> i32 {
     }
 }
 
+fn requests() -> i32 {
+    let k = open_kernel();
+    done(k, b"requests", ADD, add(b"requests", b"", b"rq").get());
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
+fn refusals() -> i32 {
+    let k = open_kernel();
+    let refused = [
+        (&b"unlisted"[..], add(b"ruby", b"", b"rb")),
+        (b"unsigned", add(b"dev", b"", b"dev")),
+        (b"wide", add(b"net", b"", b"net")),
+        (b"memory", add(b"big", b"", b"big")),
+    ];
+    for (what, p) in &refused {
+        line(what, ask(k, ADD, p.get(), &[]).0);
+    }
+    done(k, b"add", ADD, add(b"python", b"", b"py").get());
+    line(
+        b"children",
+        ask(k, ADD, add(b"python", b"", b"py2").get(), &[]).0,
+    );
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
+/// What `subset` delegates to `mid`: one child of 4 MiB and two sockets,
+/// `python` 3.13 capped at 4 MiB and `sub`.
+const MINE: [Allowed<'static>; 2] = [(b"python", b"3.13", 4, 0), (b"sub", b"", NO_CAP, 0)];
+
+fn subset() -> i32 {
+    let k = open_kernel();
+    let slice = (1, 4, 2);
+    line(
+        b"approver",
+        ask(
+            k,
+            ADD,
+            delegate(b"mid", b"mid", slice, false, &MINE).get(),
+            &[],
+        )
+        .0,
+    );
+    done(
+        k,
+        b"mid",
+        ADD,
+        delegate(b"mid", b"mid", slice, true, &MINE).get(),
+    );
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
+fn mid() -> i32 {
+    let k = open_kernel();
+    let refused: [(&[u8], Allowed<'_>); 5] = [
+        (b"lacks", (b"ruby", b"", NO_CAP, 0)),
+        (b"looser", (b"python", b"3", 4, 0)),
+        (b"cap", (b"python", b"3.13", NO_CAP, 0)),
+        (b"granted", (b"python", b"3.13", 4, GRANTED)),
+        (b"unsigned", (b"python", b"3.13", 4, UNSIGNED)),
+    ];
+    let to_sub = |e: &Allowed<'_>| delegate(b"sub", b"sub", (0, 0, 0), true, &[*e]);
+    for (what, e) in &refused {
+        line(what, ask(k, ADD, to_sub(e).get(), &[]).0);
+    }
+    let within = (&b"python"[..], &b"3.13.1"[..], 2, ASK);
+    done(k, b"sub", ADD, to_sub(&within).get());
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
+/// xorshift64*: the same frames on every run and architecture.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// Frames `fuzz` sends.
+const FRAMES: u32 = 3000;
+
+/// One frame of request `kind` with `payload` and identifier `id` into
+/// `out`: its length.
+fn framed(out: &mut [u8], kind: u8, id: u32, payload: &[u8]) -> usize {
+    out[..4].copy_from_slice(&[1, b'Z', VERSION, kind]);
+    out[4..8].copy_from_slice(&id.to_le_bytes());
+    out[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    out[12..12 + payload.len()].copy_from_slice(payload);
+    12 + payload.len()
+}
+
+fn fuzz() -> i32 {
+    const INTERESTING: [u32; 6] = [0, 1, 0x7f, 0xffff, 0x7fff_ffff, u32::MAX];
+    let k = open_kernel();
+    let entries: [Allowed<'_>; 2] = [(b"python", b"", NO_CAP, 0), (b"python", b"3", 8, ASK)];
+    let bases = [
+        (ADD, add(b"python", b"", b"f")),
+        (ADD, delegate(b"python", b"g", (1, 4, 2), false, &entries)),
+        (ANSWER, answer(1, true)),
+        (APPROVALS, Payload::new()),
+        (SPAWN, fork(b"kid", false, true, true)),
+    ];
+    let mut rng = Rng(0x5eed_f0ad_d5ed);
+    let (mut answered, mut made, mut unmoved) = (0u32, 0u32, 0u32);
+    for id in 0..FRAMES {
+        let mut frame = [0u8; 320];
+        let (kind, p) = &bases[rng.below(bases.len())];
+        let mut len = framed(&mut frame, *kind, id, p.get());
+        for _ in 0..rng.below(4) {
+            match rng.below(6) {
+                0 if len > 0 => frame[rng.below(len)] = rng.next() as u8,
+                1 => frame[3] = rng.next() as u8,
+                2 => len = rng.below(len + 1),
+                3 => {
+                    let more = rng.below(frame.len() - len + 1);
+                    for b in &mut frame[len..len + more] {
+                        *b = rng.next() as u8;
+                    }
+                    len += more;
+                }
+                4 | 5 if len >= 4 => {
+                    let at = rng.below(len - 3);
+                    let v = INTERESTING[rng.below(INTERESTING.len())];
+                    frame[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                }
+                _ => {}
+            }
+        }
+        // Most frames keep a length that matches, so their payloads are
+        // read.
+        if len >= 12 && rng.below(4) != 0 {
+            frame[8..12].copy_from_slice(&(len as u32 - 12).to_le_bytes());
+        }
+        let fds: &[u32] = if rng.below(8) == 0 { &[k as u32] } else { &[] };
+        // A kernel endpoint moves to no one, not even to the kernel.
+        let sent = send_fds(k, &frame[..len], fds);
+        if sent < 0 {
+            check(sent == -1 && !fds.is_empty(), "refused only with EPERM");
+            unmoved += 1;
+            continue;
+        }
+        let (n, buf, _, _) = reply_frame(k);
+        let header = len >= 12 && frame[..2] == [1, b'Z'];
+        let want = match header {
+            true => u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]),
+            false => 0,
+        };
+        let got = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        check(
+            n >= 12 && buf[..3] == [1, b'Z', VERSION] && got == want,
+            "a reply to each frame, with its identifier",
+        );
+        match errno_of(&buf) {
+            0 => made += 1,
+            e => check(e > 0 && e < 4096, "an error number"),
+        }
+        answered += 1;
+    }
+    line(b"answered", answered as isize);
+    line(b"made", made as isize);
+    line(b"unmoved", unmoved as isize);
+    print(b"done\n");
+    rhizo_cells::sleep_ns(3_600_000_000_000);
+    done(k, b"after", ADD, add(b"python", b"", b"last").get());
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
 fn root() -> i32 {
     let k = open_kernel();
     done(k, b"net", ADD, add(b"net", b"", b"n").get());
@@ -1023,6 +1256,11 @@ fn main() -> i32 {
         Some(b"requester") => requester(),
         Some(b"delegator") => delegator(),
         Some(b"coder") => coder(),
+        Some(b"requests") => requests(),
+        Some(b"refusals") => refusals(),
+        Some(b"subset") => subset(),
+        Some(b"mid") => mid(),
+        Some(b"fuzz") => fuzz(),
         _ => 2,
     }
 }
