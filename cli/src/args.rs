@@ -105,8 +105,13 @@ Commands:
   attach <id>                Show a cell's output until it ends
   kill <id> [--tree]         End a cell, or forget one that ended (--tree:
                              its whole subtree)
-  reparent <id> --to <id|root>
+  reparent <id> --to <id|root> [--cpus <set>]
                              Move a cell under another, or make it a root
+                             (--cpus: with an exclusive CPU set, protocol 5)
+  approvals                  List the adds of modules waiting for the
+                             operator (protocol 5)
+  approve <n>                Approve waiting add <n>
+  deny <n>                   Deny waiting add <n>
   policy <id> [--egress <p>] [--ceiling <p>] [--mem ...]
                              Narrow or set a cell's egress and limits
   scope <id> --socket <path> Serve on <path> requests limited to the cell's
@@ -117,7 +122,8 @@ Commands:
                              scope-denied, tree-denied, load-narrowed,
                              publish-refused, auth-refused, created, ended,
                              moved, policy, limits, publish-attested,
-                             scoped, granted, revoked)
+                             scoped, granted, revoked, approval-asked,
+                             approved, approval-refused)
   audit verify               Check the audit log's hash chain: edited,
                              removed, reordered and missing records
   down                       Power the VM off
@@ -251,10 +257,19 @@ pub enum Command {
     Attach(u32),
     Kill(u32),
     KillTree(u32),
-    /// Moves a cell under `to` (0: makes it a root).
+    /// Moves a cell under `to` (0: makes it a root, with the exclusive
+    /// CPU set `cpus`, 0 for none).
     Reparent {
         id: u32,
         to: u32,
+        cpus: u64,
+    },
+    /// The adds waiting for the operator.
+    Approvals,
+    /// Approves (`true`) or denies a waiting add.
+    Answer {
+        id: u32,
+        approve: bool,
     },
     /// Sets a cell's egress, ceiling and limits (those given).
     Policy {
@@ -498,15 +513,38 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             (id, false) => Command::Kill(id),
             (id, true) => Command::KillTree(id),
         },
-        "reparent" => match args {
-            [id, flag, to] if flag == "--to" => Command::Reparent {
+        "reparent" => {
+            let usage = "usage: rhizo reparent <id> --to <id|root> [--cpus <set>]";
+            let (id, to, cpus) = match args {
+                [id, flag, to] if flag == "--to" => (id, to, 0),
+                [id, flag, to, c, set] if flag == "--to" && c == "--cpus" => {
+                    (id, to, crate::tree::cpu_set(set)?)
+                }
+                _ => return Err(usage.into()),
+            };
+            let to = match to.as_str() {
+                "root" => 0,
+                to => number("cell", to)?,
+            };
+            if cpus != 0 && to != 0 {
+                return Err("--cpus: an exclusive CPU set goes to a root (--to root)".into());
+            }
+            Command::Reparent {
                 id: number("cell", id)?,
-                to: match to.as_str() {
-                    "root" => 0,
-                    to => number("cell", to)?,
-                },
+                to,
+                cpus,
+            }
+        }
+        "approvals" => match args {
+            [] => Command::Approvals,
+            _ => return Err("usage: rhizo approvals".into()),
+        },
+        "approve" | "deny" => match args {
+            [n] => Command::Answer {
+                id: number("approval", n)?,
+                approve: name == "approve",
             },
-            _ => return Err("usage: rhizo reparent <id> --to <id|root>".into()),
+            _ => return Err(format!("usage: rhizo {name} <n>")),
         },
         "policy" => {
             let (words, place, _) = split(args, &[], "policy")?;
@@ -1207,13 +1245,50 @@ mod tests {
         assert!(parse_words("kill 3 --all").is_err());
         assert_eq!(
             command("reparent 7 --to 3"),
-            Command::Reparent { id: 7, to: 3 }
+            Command::Reparent {
+                id: 7,
+                to: 3,
+                cpus: 0
+            }
         );
         assert_eq!(
             command("reparent 7 --to root"),
-            Command::Reparent { id: 7, to: 0 }
+            Command::Reparent {
+                id: 7,
+                to: 0,
+                cpus: 0
+            }
         );
         assert!(parse_words("reparent 7 3").is_err());
+        assert_eq!(
+            command("reparent 7 --to root --cpus 2-3"),
+            Command::Reparent {
+                id: 7,
+                to: 0,
+                cpus: 0b1100
+            }
+        );
+        assert!(parse_words("reparent 7 --to 3 --cpus 2-3").is_err());
+        assert!(parse_words("reparent 7 --to root --cpus 64").is_err());
+        assert!(parse_words("reparent 7 --to root --cpus").is_err());
+        assert_eq!(command("approvals"), Command::Approvals);
+        assert_eq!(
+            command("approve 4"),
+            Command::Answer {
+                id: 4,
+                approve: true
+            }
+        );
+        assert_eq!(
+            command("deny 5"),
+            Command::Answer {
+                id: 5,
+                approve: false
+            }
+        );
+        assert!(parse_words("approve").is_err());
+        assert!(parse_words("deny x").is_err());
+        assert!(parse_words("approvals 1").is_err());
         assert_eq!(
             command("scope 3 --socket ./agent3.sock"),
             Command::Scope {

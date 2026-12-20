@@ -153,8 +153,21 @@ fn every_request_round_trips() {
         Request::KillTree(5),
         Request::SuspendTree(1),
         Request::ResumeTree(2),
-        Request::Reparent { cell: 7, to: 3 },
-        Request::Reparent { cell: 7, to: 0 },
+        Request::Reparent {
+            cell: 7,
+            to: 3,
+            cpus: 0,
+        },
+        Request::Reparent {
+            cell: 7,
+            to: 0,
+            cpus: 0b1100,
+        },
+        Request::Approvals,
+        Request::Answer {
+            id: 9,
+            approve: true,
+        },
         Request::Policy {
             cell: 7,
             egress: Egress::Full,
@@ -544,19 +557,22 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Frames the version-3 code (`2ee4667`) wrote: a `run`, a `fork`, a
-/// `kill`, a `load` and a `list` reply.
-const V3_RUN: &str = "015a030107000000350000000500000068656c6c6f00000000010000000500000068656c6c6f0100000003000000413d3101000000020000002f66010000007801";
-const V3_FORK: &str = "015a030508000000080000000300000002000000";
-const V3_KILL: &str = "015a0306090000000400000004000000";
-const V3_LOAD: &str = "015a030f0a000000170000000010000000000000010202000a88138877665544332211";
-const V3_LIST: &str = "015a03810b00000030000000dc050000000000000402000000010000000500000068656c6c6f00020000000400000069646c65010020000000000000";
+/// Frames the version-4 code (`94a86da`) wrote: a placed and watched
+/// `run`, a `fork`, a subtree `kill`, a placed `load` with a binding, a
+/// `reparent` and a `list` reply with a place in the tree.
+const V4_RUN: &str = "015a040107000000870000000500000068656c6c6f00000000010000000500000068656c6c6f0100000003000000413d3101000000020000002f66010000007801010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc05000001";
+const V4_FORK: &str = "015a0405080000000a00000003000000020000000000";
+const V4_KILL_TREE: &str = "015a040609000000050000000400000001";
+const V4_LOAD: &str = "015a040f0a000000790000000010000000000000010202000a88138877665544332211010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc0500000100000005000000746f6f6c7302000000";
+const V4_REPARENT: &str = "015a04100c000000080000000500000000000000";
+const V4_LIST: &str = "015a04810b00000058000000dc050000000000000402000000010000000500000068656c6c6f000100000000010000000100000061ffffffffffffffffffffffffffffffffffffffffffffffff00020000000400000069646c6501002000000000000000";
 
-/// The host speaks version 3 as the version-3 code did (design D20 of
+/// The host speaks version 4 as the version-4 code did (design D20 of
 /// `add-cell-hierarchy`): its requests are the same bytes, and it reads
-/// that code's frames, list rows without a place in the tree.
+/// that code's frames. Version 5 writes them alike but for `reparent`'s
+/// CPU set.
 #[test]
-fn the_host_speaks_version_3() {
+fn the_host_speaks_version_4() {
     let load = Request::Load {
         size: 4096,
         template: true,
@@ -565,12 +581,12 @@ fn the_host_speaks_version_3() {
             port: 5000,
             token: 0x1122_3344_5566_7788,
         },
-        placement: Placement::root(),
-        bind: Vec::new(),
+        placement: placed(),
+        bind: vec![(b"tools".to_vec(), 2)],
     };
     let requests = [
         (
-            V3_RUN,
+            V4_RUN,
             7,
             Request::Run(Run {
                 image: b"hello".to_vec(),
@@ -578,12 +594,23 @@ fn the_host_speaks_version_3() {
                 envp: vec![b"A=1".to_vec()],
                 files: vec![(b"/f".to_vec(), b"x".to_vec())],
                 input: true,
+                placement: placed(),
+                watch: true,
                 ..Run::default()
             }),
         ),
-        (V3_FORK, 8, Request::fork(3, 2)),
-        (V3_KILL, 9, Request::Kill(4)),
-        (V3_LOAD, 10, load),
+        (V4_FORK, 8, Request::fork(3, 2)),
+        (V4_KILL_TREE, 9, Request::KillTree(4)),
+        (V4_LOAD, 10, load),
+        (
+            V4_REPARENT,
+            12,
+            Request::Reparent {
+                cell: 5,
+                to: 0,
+                cpus: 0,
+            },
+        ),
     ];
     for (hex, id, request) in &requests {
         assert_eq!(
@@ -591,15 +618,20 @@ fn the_host_speaks_version_3() {
             Ok(unhex(hex)),
             "{request:?}"
         );
-        // Version 4 says a default placement in one byte, and a `run` or a
-        // `fork` adds its watch flag.
+        // Version 5: the same frame, `reparent`'s with its CPU set after.
+        let old = &frames(&{
+            let mut f = unhex(hex);
+            f[2] = VERSION;
+            f
+        })[0];
         let more = match request {
-            Request::Run(_) | Request::Fork { .. } => 2,
-            _ => 1, // `load`'s placement, `kill`'s `tree` flag
+            Request::Reparent { .. } => vec![0; 8],
+            _ => Vec::new(),
         };
+        let payload = [old.payload.clone(), more].concat();
         assert_eq!(
-            request.encode(*id).len(),
-            unhex(hex).len() + more,
+            request.encode(*id),
+            encode_frame(old.kind, *id, &payload),
             "{request:?}"
         );
         let found = host_frames(&unhex(hex));
@@ -621,7 +653,13 @@ fn the_host_speaks_version_3() {
                 id: 1,
                 image: b"hello".to_vec(),
                 state: State::Running,
-                tree: None,
+                tree: Some(TreeInfo {
+                    parent: 0,
+                    root: 1,
+                    label: b"a".to_vec(),
+                    limits: Limits::NONE,
+                    egress: Egress::None,
+                }),
             },
             CellInfo {
                 id: 2,
@@ -631,71 +669,31 @@ fn the_host_speaks_version_3() {
             },
         ]),
     };
-    let found = host_frames(&unhex(V3_LIST));
+    let found = host_frames(&unhex(V4_LIST));
     assert_eq!(Message::decode(&found[0]), Ok(list.clone()));
-    assert_eq!(list.encode_as(PREVIOUS, 11), unhex(V3_LIST));
+    assert_eq!(list.encode_as(PREVIOUS, 11), unhex(V4_LIST));
 }
 
-/// What version 3 cannot say is not written in it, and frames of other
-/// versions are read only as far as naming the kernel goes.
+/// What version 4 cannot say is not written in it, and frames of other
+/// versions are read only as far as naming the kernel goes: version 3 is
+/// no longer spoken (spec `control-plane`, protocol versions on both
+/// sides).
 #[test]
-fn version_4_requests_stay_in_version_4() {
-    let placed_run = Request::Run(Run {
-        placement: placed(),
-        ..Run::default()
-    });
-    let watched = Request::Fork {
-        cell: 1,
-        n: 1,
-        placement: Placement::root(),
-        watch: true,
-    };
+fn version_5_requests_stay_in_version_5() {
     for request in [
-        placed_run,
-        watched,
-        Request::KillTree(1),
-        Request::SuspendTree(1),
-        Request::ResumeTree(1),
-        Request::Reparent { cell: 1, to: 0 },
-        Request::Limits {
+        Request::Reparent {
             cell: 1,
-            limits: Limits::NONE,
+            to: 0,
+            cpus: 0b1100,
         },
-        Request::Publish {
-            cell: 1,
-            attest: true,
+        Request::Approvals,
+        Request::Answer {
+            id: 1,
+            approve: false,
         },
-        Request::Withdraw(1),
         Request::Scoped {
             root: 1,
-            request: Box::new(Request::List),
-        },
-        Request::Floor {
-            deny: Vec::new(),
-            carved: Vec::new(),
-        },
-        Request::Grant {
-            to: 1,
-            object: Grantable::Cell(2),
-            rights: rights::OBSERVE,
-            label: b"a".to_vec(),
-        },
-        Request::Revoke(1),
-        Request::Grants(0),
-        Request::SaveTree {
-            cell: 1,
-            host: Host::default(),
-        },
-        Request::SaveViews {
-            cell: 1,
-            host: Host::default(),
-        },
-        Request::Load {
-            size: 1,
-            template: false,
-            host: Host::default(),
-            placement: Placement::root(),
-            bind: vec![(b"tools".to_vec(), 2)],
+            request: Box::new(Request::Approvals),
         },
     ] {
         assert_eq!(
@@ -705,24 +703,46 @@ fn version_4_requests_stay_in_version_4() {
         );
         assert!(request.encode_as(VERSION, 1).is_ok());
     }
-    assert_eq!(Request::List.encode_as(2, 1), Err(Error::Version));
-    // A version-2 kernel's hello and refusals name it; nothing else of it
+    assert_eq!(Request::List.encode_as(3, 1), Err(Error::Version));
+    // Version 4 has no approvals: a v4 frame of their kinds is unknown,
+    // and its `reparent` has no CPU set.
+    for kind in [0x1a, 0x1b] {
+        let old = Frame {
+            version: PREVIOUS,
+            kind,
+            id: 1,
+            payload: vec![1, 0, 0, 0, 1],
+        };
+        assert_eq!(Request::decode(&old), Err(Error::UnknownKind));
+    }
+    let reparent = Request::Reparent {
+        cell: 1,
+        to: 0,
+        cpus: 0b1100,
+    }
+    .encode(1);
+    let old = Frame {
+        version: PREVIOUS,
+        ..frames(&reparent).remove(0)
+    };
+    assert_eq!(Request::decode(&old), Err(Error::Malformed));
+    // A version-3 kernel's hello and refusals name it; nothing else of it
     // is read.
-    let mut hello = Message::Hello { version: 2 }.encode(0);
-    hello[2] = 2;
+    let mut hello = Message::Hello { version: 3 }.encode(0);
+    hello[2] = 3;
     let mut failed = Message::Failed {
         ns: 0,
         error: Error::Version,
         message: Vec::new(),
     }
     .encode(4);
-    failed[2] = 2;
+    failed[2] = 3;
     let mut done = Message::Done {
         ns: 0,
         body: Body::None,
     }
     .encode(5);
-    done[2] = 2;
+    done[2] = 3;
     let mut stream = hello;
     stream.extend(failed);
     stream.extend(done);
@@ -730,7 +750,7 @@ fn version_4_requests_stay_in_version_4() {
     assert_eq!(found.len(), 3);
     assert_eq!(
         Message::decode(&found[0]),
-        Ok(Message::Hello { version: 2 })
+        Ok(Message::Hello { version: 3 })
     );
     assert!(matches!(
         Message::decode(&found[1]),
@@ -825,7 +845,7 @@ fn malformed_tree_requests_are_refused() {
 /// Grants, revocations, listings and bindings are checked when read (task
 /// 2.7 of `add-cell-hierarchy`): an unknown object, a right its object
 /// cannot hold, a cut or padded payload, an empty list of bindings (it is
-/// written only when there are some), and any of them in version 3.
+/// written only when there are some); version 4 reads them alike.
 #[test]
 fn malformed_grant_frames_are_refused() {
     let frame = |kind: u8, payload: Vec<u8>| Frame {
@@ -892,18 +912,11 @@ fn malformed_grant_frames_are_refused() {
     assert_eq!(Request::decode(&frame(0x0f, empty)), Err(Error::Malformed));
     let long = [payload, 9u32.to_le_bytes().to_vec(), vec![0; 8]].concat();
     assert_eq!(Request::decode(&frame(0x0f, long)), Err(Error::Malformed));
-    // Version 3 has none of them, and no list of grants.
-    for (kind, payload) in [
-        (0x17, grant(0, 3, rights::MESSAGE)),
-        (0x18, vec![0; 4]),
-        (0x19, vec![0; 4]),
-    ] {
-        let old = Frame {
-            version: PREVIOUS,
-            ..frame(kind, payload)
-        };
-        assert_eq!(Request::decode(&old), Err(Error::UnknownKind));
-    }
+    let old = Frame {
+        version: PREVIOUS,
+        ..frame(0x17, grant(0, 3, rights::MESSAGE))
+    };
+    assert!(Request::decode(&old).is_ok());
     let row = |bits: u16| GrantInfo {
         id: 1,
         holder: 2,
@@ -918,10 +931,10 @@ fn malformed_grant_frames_are_refused() {
         body: Body::Grants(vec![row(rights::SEND)]),
     };
     let found = frames(&reply.encode(3));
-    assert_eq!(Message::decode(&found[0]), Ok(reply));
+    assert_eq!(Message::decode(&found[0]), Ok(reply.clone()));
     let mut old = found[0].clone();
     old.version = PREVIOUS;
-    assert_eq!(Message::decode(&old), Err(Error::Malformed));
+    assert_eq!(Message::decode(&old), Ok(reply));
     let wrong = Message::Done {
         ns: 1,
         body: Body::Grants(vec![row(rights::OBSERVE)]),
@@ -934,8 +947,8 @@ fn malformed_grant_frames_are_refused() {
 }
 
 /// `save`'s tree flag (task 2.7a of `add-cell-hierarchy`) is written only
-/// when set: a `save` without it reads as before, the flag reads only as
-/// 1, and version 3 has none.
+/// when set: a `save` without it reads as before, and the flag reads only
+/// as 1 or 2, in version 4 too.
 #[test]
 fn save_tree_flag_is_checked() {
     let save = Request::Save {
@@ -974,6 +987,13 @@ fn save_tree_flag_is_checked() {
     }
     assert_eq!(
         Request::decode(&frame(PREVIOUS, &[1])),
+        Ok(Request::SaveTree {
+            cell: 3,
+            host: Host::default(),
+        })
+    );
+    assert_eq!(
+        Request::decode(&frame(PREVIOUS, &[3])),
         Err(Error::Malformed)
     );
 }
@@ -1057,7 +1077,7 @@ fn placement() -> impl Strategy<Value = Placement> {
         )
 }
 
-/// Requests of version 3 too.
+/// The requests of version 3, placed as its cells were.
 fn request_v3() -> impl Strategy<Value = Request> {
     let list = || proptest::collection::vec(bytes(), 0..4);
     prop_oneof![
@@ -1108,7 +1128,7 @@ fn request_v3() -> impl Strategy<Value = Request> {
 }
 
 /// Requests of version 4: those of version 3, placed, and the tree's.
-fn request() -> impl Strategy<Value = Request> {
+fn request_v4() -> impl Strategy<Value = Request> {
     let leaf = prop_oneof![
         request_v3(),
         (request_v3(), placement(), any::<bool>()).prop_map(|(r, p, watch)| match r {
@@ -1140,7 +1160,7 @@ fn request() -> impl Strategy<Value = Request> {
         any::<u32>().prop_map(Request::KillTree),
         any::<u32>().prop_map(Request::SuspendTree),
         any::<u32>().prop_map(Request::ResumeTree),
-        (any::<u32>(), any::<u32>()).prop_map(|(cell, to)| Request::Reparent { cell, to }),
+        (any::<u32>(), any::<u32>()).prop_map(|(cell, to)| Request::Reparent { cell, to, cpus: 0 }),
         (any::<u32>(), egress(), proptest::option::of(egress())).prop_map(
             |(cell, egress, ceiling)| Request::Policy {
                 cell,
@@ -1190,6 +1210,26 @@ fn request() -> impl Strategy<Value = Request> {
     ]
 }
 
+/// Requests of version 5: those of version 4, a CPU set on `reparent` and
+/// the approvals (a scoped one included).
+fn request() -> impl Strategy<Value = Request> {
+    let v5 =
+        prop_oneof![
+            (any::<u32>(), any::<u32>(), any::<u64>())
+                .prop_map(|(cell, to, cpus)| Request::Reparent { cell, to, cpus }),
+            Just(Request::Approvals),
+            (any::<u32>(), any::<bool>()).prop_map(|(id, approve)| Request::Answer { id, approve }),
+        ];
+    prop_oneof![
+        3 => request_v4(),
+        1 => v5.clone(),
+        1 => (any::<u32>(), v5).prop_map(|(root, r)| Request::Scoped {
+            root,
+            request: Box::new(r)
+        }),
+    ]
+}
+
 /// A grant with rights its object may hold.
 fn grant() -> impl Strategy<Value = Request> {
     (
@@ -1214,6 +1254,12 @@ fn grant() -> impl Strategy<Value = Request> {
 }
 
 /// Rows of grants, each with rights its object may hold.
+/// Adds waiting for the operator, in a reply (version 5).
+fn approval_rows() -> impl Strategy<Value = Body> {
+    proptest::collection::vec((any::<u32>(), crate::cell::cell_requests::approval()), 0..4)
+        .prop_map(Body::Approvals)
+}
+
 fn grant_rows() -> impl Strategy<Value = Body> {
     proptest::collection::vec(
         (
@@ -1338,7 +1384,7 @@ proptest! {
     }
 
     #[test]
-    fn version_3_requests_round_trip(request in request_v3(), id in any::<u32>()) {
+    fn version_4_requests_round_trip(request in request_v4(), id in any::<u32>()) {
         let bytes = request.encode_as(PREVIOUS, id).unwrap();
         let found = host_frames(&bytes);
         prop_assert_eq!(found.len(), 1);
@@ -1346,19 +1392,15 @@ proptest! {
     }
 
     #[test]
-    fn version_3_messages_round_trip(message in message(), id in any::<u32>()) {
-        // Version 3 has no place in the tree: rows come back without one.
+    fn version_4_messages_round_trip(
+        message in prop_oneof![
+            3 => message(),
+            1 => (any::<u64>(), grant_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
+        ],
+        id in any::<u32>(),
+    ) {
         let found = host_frames(&message.encode_as(PREVIOUS, id));
-        let expected = match message {
-            Message::Done { ns, body: Body::List(cells) } => Message::Done {
-                ns,
-                body: Body::List(
-                    cells.into_iter().map(|c| CellInfo { tree: None, ..c }).collect(),
-                ),
-            },
-            other => other,
-        };
-        prop_assert_eq!(Message::decode(&found[0]).unwrap(), expected);
+        prop_assert_eq!(Message::decode(&found[0]).unwrap(), message);
     }
 
     #[test]
@@ -1366,6 +1408,7 @@ proptest! {
         message in prop_oneof![
             3 => message(),
             1 => (any::<u64>(), grant_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
+            1 => (any::<u64>(), approval_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
         ],
         id in any::<u32>(),
     ) {

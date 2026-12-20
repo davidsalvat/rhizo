@@ -74,7 +74,7 @@ impl Place {
         Ok(true)
     }
 
-    /// Whether only defaults were given (version 3 can say it).
+    /// Whether only defaults were given.
     pub fn is_default(&self) -> bool {
         *self
             == Place {
@@ -236,7 +236,7 @@ fn time(text: &str) -> Result<u64, String> {
 }
 
 /// `2-3,5`: one bit per CPU, CPUs 0 to 63.
-fn cpu_set(text: &str) -> Result<u64, String> {
+pub fn cpu_set(text: &str) -> Result<u64, String> {
     let bad = || format!("--cpus {text}: CPUs from 0 to 63, such as 2-3,5");
     let mut set = 0u64;
     for part in text.split(',') {

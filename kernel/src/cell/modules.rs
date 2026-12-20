@@ -23,9 +23,11 @@
 
 use super::asks::*;
 use super::*;
+use alloc::string::String;
 use rhizo_cap::HOST;
 use rhizo_cap::modules::{Entry, version_prefix};
 use rhizo_cap::{Egress, Error as CapError, Label, Limits, Rights, Spec};
+use rhizo_control::audit::Kind;
 use rhizo_control::cell::{Add, Approval, CellReply};
 use rhizo_fs::{Kept, Place};
 
@@ -298,6 +300,7 @@ impl Host {
         if let Some(socket) = socket {
             self.show(socket, &p)?;
         }
+        audit(Kind::Asked, &p, "waits");
         let x = self.approvals_mut();
         x.next = x.next.wrapping_add(1).max(1);
         x.pending.push(p);
@@ -379,7 +382,10 @@ impl Host {
             let p = self.take_pending(|p| p.id == id).expect("waiting");
             match self.show(k, &p) {
                 Ok(()) => self.approvals_mut().pending.push(p),
-                Err(e) => reply(&p, Err(e)),
+                Err(e) => {
+                    audit(Kind::Refused, &p, "its approver's channel is full");
+                    reply(&p, Err(e));
+                }
             }
         }
         Ok(())
@@ -411,8 +417,8 @@ impl Host {
     /// The adds waiting for the operator: each approval request's number
     /// and what it shows (the requester by kernel identifier).
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(dead_code, reason = "used by in-kernel tests")
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn host_approvals(&self) -> Vec<(u32, Approval)> {
         self.approvals.as_ref().map_or(Vec::new(), |x| {
@@ -427,8 +433,8 @@ impl Host {
     /// The operator answers approval request `id`; `false` if no such
     /// request waits for the operator.
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(dead_code, reason = "used by in-kernel tests")
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn answer_approval(&mut self, id: u32, approve: bool) -> bool {
         match self.take_pending(|p| p.id == id && p.approver == HOST) {
@@ -479,6 +485,15 @@ impl Host {
             }),
             false => Err(EACCES),
         };
+        match (approve, made) {
+            (true, Ok(_)) => audit(Kind::Approved, p, "approved, made"),
+            (true, Err(e)) => audit(
+                Kind::Approved,
+                p,
+                &alloc::format!("approved, refused (errno {e})"),
+            ),
+            (false, _) => audit(Kind::Refused, p, "denied"),
+        }
         reply(p, made);
     }
 
@@ -495,6 +510,7 @@ impl Host {
     pub(super) fn expire_approvals(&mut self, now: u64) {
         let wait = self.approvals.as_ref().map_or(u64::MAX, |x| x.wait_ns);
         while let Some(p) = self.take_pending(|p| p.asked.saturating_add(wait) <= now) {
+            audit(Kind::Refused, &p, "past its deadline");
             reply(&p, Err(ETIMEDOUT));
         }
     }
@@ -505,6 +521,11 @@ impl Host {
     #[cold]
     pub(super) fn approvals_left(&mut self, id: u32) {
         while let Some(p) = self.take_pending(|p| p.cell == id || p.approver == id) {
+            audit(
+                Kind::Refused,
+                &p,
+                "cancelled: its requester or approver left",
+            );
             reply(&p, Err(ECANCELED));
         }
         let Some(x) = self.approvals.as_mut() else {
@@ -515,6 +536,25 @@ impl Host {
             with_net(|net| net.release(k));
         }
     }
+}
+
+/// Audits what became of waiting add `p` (design D2: every answer, and
+/// who gave it).
+fn audit(kind: Kind, p: &Pending, what: &str) {
+    let a = &p.approval;
+    let by = match p.approver {
+        HOST => "the operator",
+        _ => "its parent",
+    };
+    let detail = alloc::format!(
+        "approval {} by {by} of {} {} as `{}`, egress {:?}: {what}",
+        p.id,
+        String::from_utf8_lossy(&a.module),
+        String::from_utf8_lossy(&a.version),
+        String::from_utf8_lossy(&a.label),
+        a.egress,
+    );
+    crate::audit::record(kind, p.cell, 0, detail.as_bytes());
 }
 
 /// Sends waiting add `p` its answer.

@@ -224,7 +224,32 @@ and `rhizo approve` follow in the second):
 - Adds for the operator wait in the kernel's list of approvals, which
   the host reads and answers; deadlines are looked at by the boot CPU
   when it polls the network card (every millisecond at most) or before
-  it idles, so no path a cell runs pays for them.
+  it idles, so no path a cell runs pays for them. A deadline is the time
+  of asking plus the current wait, so a shorter wait applies to the adds
+  already waiting too.
+
+**Approvals from the host** (task 1.3, second step): control protocol
+version 5. The host speaks 5 and 4, and no longer 3 (spec
+`control-plane`, protocol versions on both sides: the current version and
+the one before).
+
+- The event the host gets for an add waiting for the operator is an
+  audit record, `approval-asked`, sent unasked as every record is; the
+  log keeps it, and `rhizo approvals` asks for the list (`approvals`,
+  kind `0x1a`: each waiting add's number, the requester by the host's
+  identifier, its label, module, version and egress).
+- `rhizo approve N` and `deny N` send `answer` (kind `0x1b`: the number
+  and approve or deny). A number that waits for no answer from the
+  operator is refused (`invalid`). Neither request is for a client
+  scoped to a subtree.
+- Every outcome is an audit record of the requester: `approved` (and
+  whether the add was then made), `approval-refused` (denied, past its
+  deadline, or cancelled), each naming the approver (the operator or
+  its parent), for adds the parent answers too.
+- Version 5 also gives `reparent` to a root the exclusive CPU set of
+  design D17 of `add-cell-hierarchy` (`rhizo reparent N --to root --cpus
+  2-3`), which waited for a protocol version with the field.
+- The cell protocol's frames carry the same version byte.
 
 The agent's own requests go to the kernel, not to its parent, so the
 fast, common path involves no other cell. The parent or the host is

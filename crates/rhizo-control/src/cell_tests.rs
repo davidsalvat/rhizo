@@ -306,7 +306,7 @@ fn request() -> impl Strategy<Value = CellRequest> {
     ]
 }
 
-fn approval() -> impl Strategy<Value = Approval> {
+pub(crate) fn approval() -> impl Strategy<Value = Approval> {
     (any::<u32>(), bytes(), bytes(), bytes(), egress()).prop_map(
         |(cell, label, module, version, egress)| Approval {
             cell,

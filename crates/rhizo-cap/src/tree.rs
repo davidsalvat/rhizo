@@ -1445,6 +1445,25 @@ impl Tree {
         Ok(())
     }
 
+    /// Gives root `id` the exclusive CPU set `set` (design D17; 0: none),
+    /// which its whole domain runs on: `reparent` to the host's with a set
+    /// (control protocol version 5). Whether the set fits the machine and
+    /// the other roots' sets is the host's to check.
+    pub fn set_cpus(&mut self, id: u32, set: u64) -> Result<(), Error> {
+        let n = self.get(id).ok_or(Error::NotFound)?;
+        if !n.is_root() {
+            return Err(Error::Invalid); // exclusive sets go to roots
+        }
+        if n.policy.cpus != set {
+            let policy = self.shared(Policy {
+                cpus: set,
+                ..Policy::clone(&n.policy)
+            })?;
+            self.node_mut(id).policy = policy;
+        }
+        Ok(())
+    }
+
     /// Sets what happens to cell `id` when its parent ends, at the request
     /// of an ancestor or the host (design D3).
     pub fn set_on_parent_end(

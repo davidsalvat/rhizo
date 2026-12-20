@@ -8,7 +8,7 @@
 
 use crate::client::upgrade;
 use crate::state::{Dir, Info};
-use rhizo_control::{Decoder, Error, Frame, Item, Message, Request, VERSION};
+use rhizo_control::{Decoder, Error, Frame, Item, Message, PREVIOUS, Request, VERSION};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -35,15 +35,16 @@ pub fn wrap(frame: &Frame, root: u32) -> Wrapped {
             .encode(frame.id),
         )
     };
-    match Request::decode(frame) {
+    let scoped = Request::decode(frame).and_then(|request| {
         // A scoped request inside is the kernel's to refuse (never nested).
-        Ok(request) => Wrapped::On(
-            Request::Scoped {
-                root,
-                request: Box::new(request),
-            }
-            .encode(frame.id),
-        ),
+        Request::Scoped {
+            root,
+            request: Box::new(request),
+        }
+        .encode_as(frame.version, frame.id)
+    });
+    match scoped {
+        Ok(bytes) => Wrapped::On(bytes),
         Err(error) => refuse(error),
     }
 }
@@ -52,13 +53,8 @@ pub fn wrap(frame: &Frame, root: u32) -> Wrapped {
 pub fn serve(dir: &Dir, root: u32, socket: &Path) -> Result<(), String> {
     let info = Info::read(dir).ok_or("no Rhizo VM is up: start one with `rhizo up`")?;
     match info.protocol {
-        Some(VERSION) => {}
-        other => {
-            return Err(format!(
-                "scoped access needs control protocol {VERSION}: {}",
-                upgrade(other.unwrap_or(VERSION - 1))
-            ));
-        }
+        Some(VERSION | PREVIOUS) => {}
+        other => return Err(upgrade(other.unwrap_or(3))),
     }
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket)
@@ -126,7 +122,6 @@ fn relay(client: UnixStream, vm: UnixStream, root: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rhizo_control::PREVIOUS;
 
     fn frame(bytes: &[u8]) -> Frame {
         let mut d = Decoder::any_version();
@@ -156,11 +151,12 @@ mod tests {
                 request: Box::new(Request::KillTree(9))
             })
         );
-        // A version-3 client's request is scoped too.
-        let v3 = Request::Kill(9).encode_as(PREVIOUS, 8).unwrap();
-        let Wrapped::On(bytes) = wrap(&frame(&v3), 3) else {
+        // A version-4 client's request is scoped too, in its version.
+        let v4 = Request::Kill(9).encode_as(PREVIOUS, 8).unwrap();
+        let Wrapped::On(bytes) = wrap(&frame(&v4), 3) else {
             panic!("not sent on");
         };
+        assert_eq!(frame(&bytes).version, PREVIOUS);
         assert!(matches!(
             Request::decode(&frame(&bytes)),
             Ok(Request::Scoped { root: 3, .. })
