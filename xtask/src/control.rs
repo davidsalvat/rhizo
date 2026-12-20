@@ -1454,6 +1454,113 @@ fn vsock_required(vmm: Vmm, accel: Accel) -> bool {
 /// resumed, reached through a scoped socket and killed as one, and the
 /// CPython agent against the host's fake model, its transcript checked.
 /// First, connections to its vsock without the secret are refused.
+/// Accelerators through `rhizo` (spec `control-plane`, "Listing devices",
+/// and spec `accelerators`, "A granted model session"; task 1.5 of
+/// `add-accelerators`), on the fake engine `rhizo up --accelerator fake`
+/// registered: a cell started with a handle of 1 GiB shows in `rhizo accel
+/// ls` under its domain, its grant is audited and listed, and revoked it
+/// leaves; a cell with a handle of 1 KiB and one session chats with the
+/// fake model and is refused beyond both. Only Firecracker and Cloud
+/// Hypervisor without a tap device have no broker to register.
+fn accelerators(
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+    must: &dyn Fn(bool, &str, &str) -> Result,
+    vmm: Vmm,
+) -> Result {
+    let out = ok(&["accel", "ls"])?;
+    if !out.contains("`fake`") && matches!(vmm, Vmm::Firecracker | Vmm::CloudHypervisor) {
+        eprintln!(
+            "(no accelerator broker on {}: accelerators not checked)",
+            vmm.id()
+        );
+        return Ok(());
+    }
+    must(
+        out.contains("accelerator 1 `fake`: 1 model, 1 GiB device memory"),
+        "`rhizo up --accelerator fake` registers the fake engine",
+        "`accelerator 1 `fake`: 1 model, 1 GiB device memory` in `rhizo accel ls`",
+    )?;
+    let started = |out: String| {
+        out.split("cell ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let cell = started(ok(&[
+        "run",
+        "idle",
+        "--detach",
+        "--accel",
+        "fake:infer",
+        "--accel-mem",
+        "1G",
+    ])?);
+    let out = ok(&["accel", "ls"])?;
+    let row = out
+        .lines()
+        .find(|l| l.split_whitespace().nth(1) == Some(cell.as_str()))
+        .unwrap_or_default();
+    let words: Vec<&str> = row.split_whitespace().collect();
+    must(
+        words.get(2) == Some(&cell.as_str()) && row.contains("1 GiB"),
+        "`rhizo accel ls` shows the fake device bound to the cell's domain with 1 GiB reserved",
+        &format!("a row `G {cell} {cell} 1 GiB ...`"),
+    )?;
+    let grant = words.first().copied().unwrap_or_default().to_string();
+    let out = ok(&["grants", &cell])?;
+    must(
+        out.contains("accelerator 1 [infer] as /run/rhizo/accel/chat"),
+        "`rhizo grants` lists the accelerator handle",
+        "`accelerator 1 [infer] as /run/rhizo/accel/chat`",
+    )?;
+    let out = ok(&["audit", "tail", "--kind", "granted"])?;
+    must(
+        out.contains(&format!("grant {grant}: accelerator `fake` to cell {cell}")),
+        "`rhizo audit tail` shows the accelerator handle the host gave",
+        &format!("a `granted` line with `grant {grant}: accelerator `fake` to cell {cell}`"),
+    )?;
+    ok(&["revoke", &grant])?;
+    let out = ok(&["accel", "ls"])?;
+    must(
+        !out.lines()
+            .any(|l| l.split_whitespace().nth(1) == Some(cell.as_str())),
+        "a revoked accelerator handle leaves `rhizo accel ls`",
+        &format!("no row of cell {cell}"),
+    )?;
+    let out = ok(&["audit", "tail", "--kind", "revoked"])?;
+    must(
+        out.contains(&format!("grant {grant} ")),
+        "`rhizo audit tail` shows the revoked accelerator handle",
+        &format!("a `revoked` line with `grant {grant}`"),
+    )?;
+    ok(&["kill", &cell])?;
+    let out = ok(&[
+        "run",
+        "accel",
+        "--accel",
+        "fake:infer",
+        "--accel-mem",
+        "1K",
+        "--accel-sessions",
+        "1",
+        "--",
+        "chat",
+        "chat",
+    ])?;
+    let lines: Vec<&str> = out.lines().filter(|l| !l.starts_with("[rhizo]")).collect();
+    must(
+        lines.len() == 5
+            && lines[0].starts_with("tokens ")
+            && lines[0].split(' ').count() == 9
+            && lines[2] == "big 122"
+            && lines[3] == "second 122"
+            && lines[4].starts_with("after "),
+        "a cell started with `--accel fake:infer` chats with the fake model, within its budget",
+        "`tokens` (8), `more`, `big 122`, `second 122`, `after`",
+    )
+}
+
 pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &str) -> Result {
     strangers_are_refused(vmm, accel, kernel, reproduce)?;
     let state = target_dir()
@@ -1541,6 +1648,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             &kernel_path,
             "--model",
             &model,
+            "--accelerator",
+            "fake",
         ])
     };
     up()?;
@@ -2183,6 +2292,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo audit tail` shows the revocations",
             &format!("a `revoked` line with `grant {spare}`"),
         )?;
+        accelerators(&ok, &must, vmm)?;
         // A loaded cell holds no handle until the host binds its labels
         // (spec `snapshots`): saved holding `server`, it is loaded without
         // a binding, then with `--bind server=S`; `go` starts each.

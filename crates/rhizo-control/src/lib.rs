@@ -50,11 +50,12 @@ use alloc::vec::Vec;
 /// `snapshots-on-disk`; 4: the cell tree, design D14 of
 /// `add-cell-hierarchy`; 5: approvals of modules, design D2 of
 /// `add-cell-modules`, and a CPU set on `reparent`, design D17 of
-/// `add-cell-hierarchy`).
-pub const VERSION: u8 = 5;
+/// `add-cell-hierarchy`; 6: accelerators, design D10 of
+/// `add-accelerators`).
+pub const VERSION: u8 = 6;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u8 = 4;
+pub const PREVIOUS: u8 = 5;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.
@@ -106,6 +107,8 @@ mod kind {
     pub const GRANTS: u8 = 0x19;
     pub const APPROVALS: u8 = 0x1a;
     pub const ANSWER: u8 = 0x1b;
+    pub const ACCEL: u8 = 0x1c;
+    pub const ACCELS: u8 = 0x1d;
     // Kernel to host.
     pub const HELLO: u8 = 0x80;
     pub const DONE: u8 = 0x81;
@@ -438,6 +441,9 @@ impl Writer {
     fn limits(&mut self, l: &Limits) -> &mut Self {
         self.u64(l.memory).u64(l.cpu_ns).u32(l.sockets).u32(l.cells)
     }
+    fn accel_budget(&mut self, b: &AccelBudget) -> &mut Self {
+        self.u64(b.mem).u64(b.kv_host).u32(b.time).u32(b.sessions)
+    }
     fn egress(&mut self, e: &Egress) -> &mut Self {
         match e {
             Egress::None => self.u8(0),
@@ -523,6 +529,14 @@ impl<'a> Reader<'a> {
             cpu_ns: self.u64()?,
             sockets: self.u32()?,
             cells: self.u32()?,
+        })
+    }
+    fn accel_budget(&mut self) -> Result<AccelBudget, Error> {
+        Ok(AccelBudget {
+            mem: self.u64()?,
+            kv_host: self.u64()?,
+            time: self.u32()?,
+            sessions: self.u32()?,
         })
     }
     fn egress(&mut self) -> Result<Egress, Error> {
@@ -745,6 +759,67 @@ pub mod rights {
     pub const CELL: u16 = OBSERVE | INPUT | MESSAGE | CONTROL;
     /// Every right of a channel endpoint.
     pub const CHANNEL: u16 = SEND | RECEIVE | CARRY;
+    /// Accelerator: open model sessions (version 6).
+    pub const INFER: u16 = 1 << 7;
+    /// Accelerator: open compute sessions.
+    pub const COMPUTE: u16 = 1 << 8;
+    /// Accelerator: read its use by the holder's subtree.
+    pub const STATS: u16 = 1 << 9;
+    /// Every right of an accelerator handle.
+    pub const ACCEL: u16 = INFER | COMPUTE | STATS;
+}
+
+/// What an accelerator handle may use, carved from what its accelerator
+/// was registered with (version 6, design D5 of `add-accelerators`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AccelBudget {
+    /// Bytes of device memory.
+    pub mem: u64,
+    /// Bytes of KV held in the cell's frames.
+    pub kv_host: u64,
+    /// Device milliseconds per second.
+    pub time: u32,
+    /// Sessions open at once.
+    pub sessions: u32,
+}
+
+/// An accelerator handle a [`Run`] gives its cell before it first runs
+/// (version 6): on every model of the accelerator registered as
+/// `accel`, as `/run/rhizo/accel/<label>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccelGrant {
+    pub accel: Vec<u8>,
+    pub rights: u16,
+    pub label: Vec<u8>,
+    pub budget: AccelBudget,
+}
+
+/// One accelerator in a [`Body::Accels`] (version 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccelInfo {
+    /// Its number, which [`Held::Accel`] names.
+    pub id: u32,
+    pub name: Vec<u8>,
+    /// The models it serves.
+    pub models: u32,
+    /// What it was registered with.
+    pub budget: AccelBudget,
+    /// Its handles the host granted.
+    pub held: Vec<AccelUse>,
+}
+
+/// A handle the host granted on an accelerator, in an [`AccelInfo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccelUse {
+    pub grant: u32,
+    /// Its holder, by the host's identifier.
+    pub holder: u32,
+    /// The root of the holder's domain, by the host's identifier.
+    pub domain: u32,
+    /// What it reserves.
+    pub budget: AccelBudget,
+    /// Its sessions open now, those of its holder's copies among them.
+    pub sessions: u32,
 }
 
 /// What a [`Request::Grant`] gives its holder (version 4): a handle on a
@@ -775,6 +850,8 @@ pub enum Held {
     Cell(u32),
     /// An endpoint of a channel: channel `e >> 1`, side `e & 1`.
     Endpoint(u32),
+    /// An accelerator, by its number (version 6).
+    Accel(u32),
 }
 
 impl Held {
@@ -782,6 +859,7 @@ impl Held {
         match self {
             Held::Cell(_) => rights::CELL,
             Held::Endpoint(_) => rights::CHANNEL,
+            Held::Accel(_) => rights::ACCEL,
         }
     }
 }
@@ -825,6 +903,8 @@ pub struct Run {
     /// Whether its output streams to this request, right after the reply,
     /// as an `output` request would (version 4): no second round trip.
     pub watch: bool,
+    /// Accelerator handles it holds from its start (version 6).
+    pub accel: Vec<AccelGrant>,
 }
 
 impl Default for Run {
@@ -838,6 +918,7 @@ impl Default for Run {
             input: false,
             placement: Placement::root(),
             watch: false,
+            accel: Vec::new(),
         }
     }
 }
@@ -983,6 +1064,17 @@ pub enum Request {
     /// the exact endpoints `carved` out of it (the model's). Sent by
     /// `rhizo up` after the hello; never scoped.
     Floor { deny: Vec<Rule>, carved: Vec<Rule> },
+    /// Register accelerator `name`, served by the broker at the kernel's
+    /// `accel=`: the models it serves and the budget its handles are
+    /// carved from (version 6). Replies [`Body::None`].
+    Accel {
+        name: Vec<u8>,
+        models: Vec<[u8; 32]>,
+        budget: AccelBudget,
+    },
+    /// The accelerators and the handles on them; replies
+    /// [`Body::Accels`] (version 6).
+    Accels,
 }
 
 /// Where the guest reaches the host's end of a transfer.
@@ -1017,7 +1109,7 @@ impl Request {
     /// [`PREVIOUS`]); [`Error::Version`] if that version cannot say it
     /// (approvals, a CPU set on `reparent`).
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
-        let v5 = match version {
+        let v6 = match version {
             VERSION => true,
             PREVIOUS => false,
             _ => return Err(Error::Version),
@@ -1038,6 +1130,14 @@ impl Request {
                 w.u8(run.input as u8)
                     .placement(&run.placement)
                     .u8(run.watch as u8);
+                if v6 {
+                    w.list(&run.accel, |w, a| {
+                        w.bytes(&a.accel).u16(a.rights).bytes(&a.label);
+                        w.accel_budget(&a.budget);
+                    });
+                } else if !run.accel.is_empty() {
+                    return Err(Error::Version);
+                }
                 kind::RUN
             }
             Request::List => kind::LIST,
@@ -1118,12 +1218,7 @@ impl Request {
                 kind::LOAD
             }
             Request::Reparent { cell, to, cpus } => {
-                w.u32(*cell).u32(*to);
-                if v5 {
-                    w.u64(*cpus);
-                } else if *cpus != 0 {
-                    return Err(Error::Version);
-                }
+                w.u32(*cell).u32(*to).u64(*cpus);
                 kind::REPARENT
             }
             Request::Policy {
@@ -1178,12 +1273,24 @@ impl Request {
                 w.u32(*root).u8(inner[3]).bytes(&inner[HEADER_LEN..]);
                 kind::SCOPED
             }
-            _ if !v5 => return Err(Error::Version),
             Request::Approvals => kind::APPROVALS,
             Request::Answer { id, approve } => {
                 w.u32(*id).u8(*approve as u8);
                 kind::ANSWER
             }
+            _ if !v6 => return Err(Error::Version),
+            Request::Accel {
+                name,
+                models,
+                budget,
+            } => {
+                w.bytes(name).list(models, |w, m| {
+                    w.0.extend_from_slice(m);
+                });
+                w.accel_budget(budget);
+                kind::ACCEL
+            }
+            Request::Accels => kind::ACCELS,
         };
         Ok(encode_frame_as(version, kind, id, &w.0))
     }
@@ -1191,19 +1298,19 @@ impl Request {
     /// The request a frame carries, in its version ([`VERSION`] or
     /// [`PREVIOUS`]).
     pub fn decode(frame: &Frame) -> Result<Self, Error> {
-        let v5 = match frame.version {
+        let v6 = match frame.version {
             VERSION => true,
             PREVIOUS => false,
             _ => return Err(Error::Version),
         };
         let mut r = Reader(&frame.payload);
-        let request = Self::read(frame.kind, &mut r, v5, true)?;
+        let request = Self::read(frame.kind, &mut r, v6, true)?;
         r.end()?;
         Ok(request)
     }
 
     /// The request of `kind` in `r`; `outer`: it may be a scoped one.
-    fn read(kind: u8, r: &mut Reader<'_>, v5: bool, outer: bool) -> Result<Self, Error> {
+    fn read(kind: u8, r: &mut Reader<'_>, v6: bool, outer: bool) -> Result<Self, Error> {
         let tree = Reader::flag;
         let request = match kind {
             kind::RUN => Request::Run(Run {
@@ -1215,6 +1322,21 @@ impl Request {
                 input: r.flag()?,
                 placement: r.placement()?,
                 watch: r.flag()?,
+                accel: match v6 {
+                    true => r.list(|r| {
+                        let grant = AccelGrant {
+                            accel: r.bytes()?,
+                            rights: r.u16()?,
+                            label: r.bytes()?,
+                            budget: r.accel_budget()?,
+                        };
+                        if grant.rights & !rights::ACCEL != 0 {
+                            return Err(Error::Malformed); // unknown rights
+                        }
+                        Ok(grant)
+                    })?,
+                    false => Vec::new(),
+                },
             }),
             kind::LIST => Request::List,
             kind::SUSPEND => {
@@ -1295,7 +1417,7 @@ impl Request {
             kind::REPARENT => Request::Reparent {
                 cell: r.u32()?,
                 to: r.u32()?,
-                cpus: if v5 { r.u64()? } else { 0 },
+                cpus: r.u64()?,
             },
             kind::POLICY => Request::Policy {
                 cell: r.u32()?,
@@ -1336,7 +1458,7 @@ impl Request {
                 let kind = r.u8()?;
                 let payload = r.bytes()?;
                 let mut inner = Reader(&payload);
-                let request = Self::read(kind, &mut inner, v5, false)?;
+                let request = Self::read(kind, &mut inner, v6, false)?;
                 inner.end()?;
                 Request::Scoped {
                     root,
@@ -1348,12 +1470,22 @@ impl Request {
                 deny: r.rules()?,
                 carved: r.rules()?,
             },
-            _ if !v5 => return Err(Error::UnknownKind),
             kind::APPROVALS => Request::Approvals,
             kind::ANSWER => Request::Answer {
                 id: r.u32()?,
                 approve: r.flag()?,
             },
+            _ if !v6 => return Err(Error::UnknownKind),
+            kind::ACCEL => Request::Accel {
+                name: r.bytes()?,
+                models: r.list(|r| {
+                    let mut m = [0; 32];
+                    m.copy_from_slice(r.take(32)?);
+                    Ok(m)
+                })?,
+                budget: r.accel_budget()?,
+            },
+            kind::ACCELS => Request::Accels,
             _ => return Err(Error::UnknownKind),
         };
         Ok(request)
@@ -1476,6 +1608,8 @@ pub enum Body {
     /// Adds waiting for the operator, each with its number (version 5):
     /// the requester by the host's identifier.
     Approvals(Vec<(u32, cell::Approval)>),
+    /// Accelerators and the host's handles on them (version 6).
+    Accels(Vec<AccelInfo>),
 }
 
 /// A message, kernel to host.
@@ -1536,7 +1670,7 @@ impl Message {
                     // reader from before refuses it; a list without either
                     // keeps tag 4, the bytes it always had.
                     Body::List(cells) => {
-                        let more = version >= VERSION
+                        let more = version >= 5
                             && cells.iter().any(|c| {
                                 c.tree
                                     .as_ref()
@@ -1579,6 +1713,7 @@ impl Message {
                             match g.object {
                                 Held::Cell(c) => w.u8(0).u32(c),
                                 Held::Endpoint(e) => w.u8(1).u32(e),
+                                Held::Accel(a) => w.u8(2).u32(a),
                             };
                             w.u16(g.rights).bytes(&g.label).u32(g.grantor);
                             match g.parent {
@@ -1592,6 +1727,16 @@ impl Message {
                         w.u8(7).list(waiting, |w, (id, a)| {
                             w.u32(*id);
                             a.write(w);
+                        });
+                    }
+                    // Version 5 has none: its decoder refuses the tag.
+                    Body::Accels(accels) => {
+                        w.u8(9).list(accels, |w, a| {
+                            w.u32(a.id).bytes(&a.name).u32(a.models);
+                            w.accel_budget(&a.budget).list(&a.held, |w, u| {
+                                w.u32(u.grant).u32(u.holder).u32(u.domain);
+                                w.accel_budget(&u.budget).u32(u.sessions);
+                            });
                         });
                     }
                 }
@@ -1622,8 +1767,8 @@ impl Message {
     /// of any version (so that the host can name a kernel it does not
     /// speak), anything else in [`VERSION`] or [`PREVIOUS`].
     pub fn decode(frame: &Frame) -> Result<Self, Error> {
-        let v5 = frame.version == VERSION;
-        if !v5
+        let v6 = frame.version == VERSION;
+        if !v6
             && frame.version != PREVIOUS
             && frame.kind != kind::HELLO
             && frame.kind != kind::FAILED
@@ -1640,7 +1785,7 @@ impl Message {
                     1 => Body::Cell(r.u32()?),
                     2 => Body::Cells(r.list(Reader::u32)?),
                     3 => Body::Bytes(r.u64()?),
-                    tag @ (4 | 8) if tag == 4 || v5 => Body::List(r.list(|r| {
+                    tag @ (4 | 8) => Body::List(r.list(|r| {
                         Ok(CellInfo {
                             id: r.u32()?,
                             image: r.bytes()?,
@@ -1677,6 +1822,7 @@ impl Message {
                         let object = match r.u8()? {
                             0 => Held::Cell(r.u32()?),
                             1 => Held::Endpoint(r.u32()?),
+                            2 if v6 => Held::Accel(r.u32()?),
                             _ => return Err(Error::Malformed),
                         };
                         let rights = r.u16()?;
@@ -1693,9 +1839,24 @@ impl Message {
                             parent: if r.flag()? { Some(r.u32()?) } else { None },
                         })
                     })?),
-                    7 if v5 => {
-                        Body::Approvals(r.list(|r| Ok((r.u32()?, cell::Approval::read(r)?)))?)
-                    }
+                    7 => Body::Approvals(r.list(|r| Ok((r.u32()?, cell::Approval::read(r)?)))?),
+                    9 if v6 => Body::Accels(r.list(|r| {
+                        Ok(AccelInfo {
+                            id: r.u32()?,
+                            name: r.bytes()?,
+                            models: r.u32()?,
+                            budget: r.accel_budget()?,
+                            held: r.list(|r| {
+                                Ok(AccelUse {
+                                    grant: r.u32()?,
+                                    holder: r.u32()?,
+                                    domain: r.u32()?,
+                                    budget: r.accel_budget()?,
+                                    sessions: r.u32()?,
+                                })
+                            })?,
+                        })
+                    })?),
                     _ => return Err(Error::Malformed),
                 };
                 Message::Done { ns, body }

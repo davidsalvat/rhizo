@@ -17,7 +17,7 @@ D11).
 - [x] 1.2 `AcceleratorLink` in `rhizo-hal` and `testing::FakeAccelerator` (toy model, deterministic KV bytes, prefill counter, device memory limit, injected failures) (D4); verify `cargo test -p rhizo-hal fake_accelerator`
 - [x] 1.3 The broker `rhizo accel` in `cli/` with the `fake` engine and the llama.cpp adapter, and `xtask` running it with a tiny GGUF model on the CPU (D3, D4); verify `cargo test -p rhizo-cli accel` and a host test against `llama-server`
 - [x] 1.4 The kernel's link over the card, accelerator handles with `infer` and `stats`, `/run/rhizo/accel/<label>` endpoints in `rhizo-abi`, budgets `accel.mem` and `accel.sessions` (D3, D5); verify `cargo test -p rhizo-abi accel` and the in-kernel `a_cell_chats_through_its_accelerator` and `no_handle_no_accelerator` on both architectures
-- [ ] 1.5 Protocol version 5: `rhizo up --accel`, `rhizo accel ls`, `rhizo run --accel`, grants and revocations audited (D10); verify `cargo test -p rhizo-control` and the `control` test step on both architectures
+- [ ] 1.5 Protocol version 6: `rhizo up --accelerator`, `rhizo accel ls`, `rhizo run --accel`, grants and revocations audited (D10); verify `cargo test -p rhizo-control` and the `control` test step on both architectures
 - [ ] 1.6 Benchmarks `accel.token_rtt_us` and `accel.session_open_us` on QEMU, Firecracker and Cloud Hypervisor (D13); verify `cargo xtask bench` with no regression on CPU metrics
 
 ## 2. Phase B: fork, KV tiers, snapshots (no GPU)

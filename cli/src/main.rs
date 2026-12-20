@@ -43,6 +43,7 @@ fn main() -> ExitCode {
             Command::AuditTail { filter, follow } => audit_tail(&dir, &filter, follow),
             Command::AuditVerify => audit_verify(&dir),
             Command::SnapshotUpgrade { input, output } => snapshot_upgrade(&input, &output),
+            Command::AccelLs => accel_ls(&dir),
             Command::AccelServe(serve) => match serve.engine {
                 args::Engine::Fake { mem } => accel::serve(&serve.listen, accel::Fake::new(mem)),
                 args::Engine::Llama { server, model } => {
@@ -365,6 +366,11 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(10));
     };
     let reply = Client::connect(dir)?.call(&Request::List)?;
+    if up.accelerator.is_some()
+        && let Err(e) = register_fake(dir)
+    {
+        eprintln!("rhizo: {e}");
+    }
     println!(
         "rhizo is up: {} ({}), {} MiB, {} CPU{}, kernel answering {} ms after launch; \
          control round trip {}; state in {}",
@@ -378,6 +384,76 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         dir.0.display()
     );
     Ok(())
+}
+
+/// Registers the fake engine of the VM's broker as accelerator `fake`
+/// (`up --accelerator fake`): its one model, the device memory the broker
+/// starts with, all of its time and 64 sessions.
+fn register_fake(dir: &Dir) -> Result<(), String> {
+    let request = Request::Accel {
+        name: b"fake".to_vec(),
+        models: vec![accel::fake_model()],
+        budget: rhizo_control::AccelBudget {
+            mem: 1 << 30,
+            kv_host: 0,
+            time: 1000,
+            sessions: 64,
+        },
+    };
+    let reply = Client::connect(dir)?
+        .call(&request)
+        .map_err(|e| format!("the VM is up, but its accelerator is not: {e}"))?;
+    println!("accelerator fake registered in {}", reply.timing());
+    Ok(())
+}
+
+/// `rhizo accel ls`: the accelerators, and each handle the host granted on
+/// one with its holder's domain, its budget and its open sessions.
+fn accel_ls(dir: &Dir) -> Result<(), String> {
+    let reply = Client::connect(dir)?.call(&Request::Accels)?;
+    let Body::Accels(accels) = &reply.body else {
+        return Err(format!("unexpected reply {:?}", reply.body));
+    };
+    for a in accels {
+        let b = &a.budget;
+        println!(
+            "accelerator {} `{}`: {} model{}, {} device memory, {}% of its time, {} sessions",
+            a.id,
+            String::from_utf8_lossy(&a.name),
+            a.models,
+            if a.models == 1 { "" } else { "s" },
+            bytes_text(b.mem),
+            b.time / 10,
+            b.sessions
+        );
+        println!(
+            "  {:>6} {:>6} {:>6} {:>10} {:>5} {:>8}",
+            "GRANT", "CELL", "DOMAIN", "MEM", "TIME", "SESSIONS"
+        );
+        for u in &a.held {
+            println!(
+                "  {:>6} {:>6} {:>6} {:>10} {:>4}% {:>3} of {}",
+                u.grant,
+                u.holder,
+                u.domain,
+                bytes_text(u.budget.mem),
+                u.budget.time / 10,
+                u.sessions,
+                u.budget.sessions
+            );
+        }
+    }
+    println!("{} accelerators in {}", accels.len(), reply.timing());
+    Ok(())
+}
+
+/// Bytes for people, in whole GiB or MiB where they divide.
+fn bytes_text(n: u64) -> String {
+    match n {
+        n if n >= 1 << 30 && n % (1 << 30) == 0 => format!("{} GiB", n >> 30),
+        n if n >= 1 << 20 && n % (1 << 20) == 0 => format!("{} MiB", n >> 20),
+        n => format!("{n} B"),
+    }
 }
 
 /// `rhizo snapshot upgrade`: converts a file saved by a kernel of an older
@@ -509,9 +585,16 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
     };
     // Attached, its output comes right after the reply.
     let watch = !run.detach;
+    let accel = run.accel.iter().map(|a| rhizo_control::AccelGrant {
+        accel: a.name.clone().into_bytes(),
+        rights: a.rights,
+        label: a.label.clone().into_bytes(),
+        budget: a.budget,
+    });
     let request = Run {
         placement: placement(&mut client, &place)?.unwrap_or_else(Placement::root),
         watch,
+        accel: accel.collect(),
         ..template(run)?
     };
     let reply = client.call(&Request::Run(request))?;
@@ -653,6 +736,9 @@ fn grant_text(row: &rhizo_control::GrantInfo) -> String {
         ("send", SEND),
         ("receive", RECEIVE),
         ("carry", CARRY),
+        ("infer", INFER),
+        ("compute", COMPUTE),
+        ("stats", STATS),
     ];
     let rights: Vec<&str> = names
         .iter()
@@ -662,6 +748,7 @@ fn grant_text(row: &rhizo_control::GrantInfo) -> String {
     let (what, dir) = match row.object {
         rhizo_control::Held::Cell(c) => (format!("cell {c}"), "cell"),
         rhizo_control::Held::Endpoint(e) => (format!("channel {} end {}", e >> 1, e & 1), "chan"),
+        rhizo_control::Held::Accel(a) => (format!("accelerator {a}"), "accel"),
     };
     let label = String::from_utf8_lossy(&row.label);
     let at = match label.is_empty() {

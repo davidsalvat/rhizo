@@ -77,8 +77,8 @@ The architecture (design D1 to D3):
   local memory scrubbed between domains; prefix caches never shared across
   domains; GPU confidential computing as a production option.
 - **Snapshot format version 15** (accelerator section) and **control
-  protocol version 5** (`rhizo up --accel`, `rhizo accel`, `rhizo run
-  --accel`).
+  protocol version 6** (`rhizo up --accelerator`, `rhizo accel`, `rhizo
+  run --accel`).
 
 ### Phases (design D11)
 
@@ -129,8 +129,8 @@ Recorded from the user's review of the design (task 0.2):
   snapshots carry no accelerator authority.
 - `isolation`: no storage channel through accelerators or prefix caches
   between domains.
-- `control-plane`: protocol version 5, `rhizo up --accel`, `rhizo accel`,
-  `rhizo run --accel`.
+- `control-plane`: protocol version 6, `rhizo up --accelerator`, `rhizo
+  accel`, `rhizo run --accel`.
 - `benchmarks`: accelerator metrics.
 
 ## Impact
@@ -144,7 +144,7 @@ Recorded from the user's review of the design (task 0.2):
 - `crates/rhizo-abi`: the session endpoint as a channel descriptor under
   `/run/rhizo/accel/`.
 - `crates/rhizo-snapshot`: version 15, reading version 14.
-- `crates/rhizo-control`: version 5.
+- `crates/rhizo-control`: version 6.
 - `crates/rhizo-virtio`: virtio-vsock (phase F).
 - `cli/`: `rhizo accel` (the broker) with engine adapters; `xtask`: the
   fake broker for tests, a tiny GGUF model for CPU tests.

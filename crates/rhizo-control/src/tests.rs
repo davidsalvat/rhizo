@@ -559,22 +559,24 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Frames the version-4 code (`94a86da`) wrote: a placed and watched
+/// Frames the version-5 code (`78f2d96`) wrote: a placed and watched
 /// `run`, a `fork`, a subtree `kill`, a placed `load` with a binding, a
-/// `reparent` and a `list` reply with a place in the tree.
-const V4_RUN: &str = "015a040107000000870000000500000068656c6c6f00000000010000000500000068656c6c6f0100000003000000413d3101000000020000002f66010000007801010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc05000001";
-const V4_FORK: &str = "015a0405080000000a00000003000000020000000000";
-const V4_KILL_TREE: &str = "015a040609000000050000000400000001";
-const V4_LOAD: &str = "015a040f0a000000790000000010000000000000010202000a88138877665544332211010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc0500000100000005000000746f6f6c7302000000";
-const V4_REPARENT: &str = "015a04100c000000080000000500000000000000";
-const V4_LIST: &str = "015a04810b00000058000000dc050000000000000402000000010000000500000068656c6c6f000100000000010000000100000061ffffffffffffffffffffffffffffffffffffffffffffffff00020000000400000069646c6501002000000000000000";
+/// `reparent` with a CPU set, an `answer` and a `list` reply with a place
+/// in the tree.
+const V5_RUN: &str = "015a050107000000870000000500000068656c6c6f00000000010000000500000068656c6c6f0100000003000000413d3101000000020000002f66010000007801010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc05000001";
+const V5_FORK: &str = "015a0505080000000a00000003000000020000000000";
+const V5_KILL_TREE: &str = "015a050609000000050000000400000001";
+const V5_LOAD: &str = "015a050f0a000000790000000010000000000000010202000a88138877665544332211010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc0500000100000005000000746f6f6c7302000000";
+const V5_REPARENT: &str = "015a05100c0000001000000005000000000000000c00000000000000";
+const V5_ANSWER: &str = "015a051b0d000000050000000200000001";
+const V5_LIST: &str = "015a05810b00000058000000dc050000000000000402000000010000000500000068656c6c6f000100000000010000000100000061ffffffffffffffffffffffffffffffffffffffffffffffff00020000000400000069646c6501002000000000000000";
 
-/// The host speaks version 4 as the version-4 code did (design D20 of
+/// The host speaks version 5 as the version-5 code did (design D20 of
 /// `add-cell-hierarchy`): its requests are the same bytes, and it reads
-/// that code's frames. Version 5 writes them alike but for `reparent`'s
-/// CPU set.
+/// that code's frames. Version 6 writes them alike but for `run`'s
+/// accelerator handles, an empty list after.
 #[test]
-fn the_host_speaks_version_4() {
+fn the_host_speaks_version_5() {
     let load = Request::Load {
         size: 4096,
         template: true,
@@ -588,7 +590,7 @@ fn the_host_speaks_version_4() {
     };
     let requests = [
         (
-            V4_RUN,
+            V5_RUN,
             7,
             Request::Run(Run {
                 image: b"hello".to_vec(),
@@ -601,16 +603,24 @@ fn the_host_speaks_version_4() {
                 ..Run::default()
             }),
         ),
-        (V4_FORK, 8, Request::fork(3, 2)),
-        (V4_KILL_TREE, 9, Request::KillTree(4)),
-        (V4_LOAD, 10, load),
+        (V5_FORK, 8, Request::fork(3, 2)),
+        (V5_KILL_TREE, 9, Request::KillTree(4)),
+        (V5_LOAD, 10, load),
         (
-            V4_REPARENT,
+            V5_REPARENT,
             12,
             Request::Reparent {
                 cell: 5,
                 to: 0,
-                cpus: 0,
+                cpus: 0b1100,
+            },
+        ),
+        (
+            V5_ANSWER,
+            13,
+            Request::Answer {
+                id: 2,
+                approve: true,
             },
         ),
     ];
@@ -620,14 +630,15 @@ fn the_host_speaks_version_4() {
             Ok(unhex(hex)),
             "{request:?}"
         );
-        // Version 5: the same frame, `reparent`'s with its CPU set after.
+        // Version 6: the same frame, `run`'s with no accelerator handles
+        // after.
         let old = &frames(&{
             let mut f = unhex(hex);
             f[2] = VERSION;
             f
         })[0];
         let more = match request {
-            Request::Reparent { .. } => vec![0; 8],
+            Request::Run(_) => vec![0; 4],
             _ => Vec::new(),
         };
         let payload = [old.payload.clone(), more].concat();
@@ -673,31 +684,47 @@ fn the_host_speaks_version_4() {
             },
         ]),
     };
-    let found = host_frames(&unhex(V4_LIST));
+    let found = host_frames(&unhex(V5_LIST));
     assert_eq!(Message::decode(&found[0]), Ok(list.clone()));
-    assert_eq!(list.encode_as(PREVIOUS, 11), unhex(V4_LIST));
+    assert_eq!(list.encode_as(PREVIOUS, 11), unhex(V5_LIST));
 }
 
-/// What version 4 cannot say is not written in it, and frames of other
-/// versions are read only as far as naming the kernel goes: version 3 is
+/// An accelerator handle `run` gives its cell.
+fn accel_grant() -> AccelGrant {
+    AccelGrant {
+        accel: b"fake".to_vec(),
+        rights: rights::INFER,
+        label: b"chat".to_vec(),
+        budget: AccelBudget {
+            mem: 1 << 30,
+            kv_host: 0,
+            time: 500,
+            sessions: 4,
+        },
+    }
+}
+
+/// What version 5 cannot say is not written in it, and frames of other
+/// versions are read only as far as naming the kernel goes: version 4 is
 /// no longer spoken (spec `control-plane`, protocol versions on both
 /// sides).
 #[test]
-fn version_5_requests_stay_in_version_5() {
+fn version_6_requests_stay_in_version_6() {
+    let accel = Request::Accel {
+        name: b"fake".to_vec(),
+        models: vec![[7; 32]],
+        budget: AccelBudget::default(),
+    };
     for request in [
-        Request::Reparent {
-            cell: 1,
-            to: 0,
-            cpus: 0b1100,
-        },
-        Request::Approvals,
-        Request::Answer {
-            id: 1,
-            approve: false,
-        },
+        accel.clone(),
+        Request::Accels,
+        Request::Run(Run {
+            accel: vec![accel_grant()],
+            ..Run::default()
+        }),
         Request::Scoped {
             root: 1,
-            request: Box::new(Request::Approvals),
+            request: Box::new(Request::Accels),
         },
     ] {
         assert_eq!(
@@ -705,48 +732,70 @@ fn version_5_requests_stay_in_version_5() {
             Err(Error::Version),
             "{request:?}"
         );
-        assert!(request.encode_as(VERSION, 1).is_ok());
+        let found = frames(&request.encode_as(VERSION, 1).unwrap());
+        assert_eq!(Request::decode(&found[0]), Ok(request));
     }
-    assert_eq!(Request::List.encode_as(3, 1), Err(Error::Version));
-    // Version 4 has no approvals: a v4 frame of their kinds is unknown,
-    // and its `reparent` has no CPU set.
-    for kind in [0x1a, 0x1b] {
+    assert_eq!(Request::List.encode_as(4, 1), Err(Error::Version));
+    // Version 5 has no accelerators: a v5 frame of their kinds is unknown,
+    // and its `run` has no list of handles after.
+    for kind in [0x1c, 0x1d] {
         let old = Frame {
             version: PREVIOUS,
-            kind,
-            id: 1,
-            payload: vec![1, 0, 0, 0, 1],
+            ..frames(&accel.encode(1)).remove(0)
         };
+        let old = Frame { kind, ..old };
         assert_eq!(Request::decode(&old), Err(Error::UnknownKind));
     }
-    let reparent = Request::Reparent {
-        cell: 1,
-        to: 0,
-        cpus: 0b1100,
-    }
-    .encode(1);
+    let run = Request::Run(Run::default()).encode(1);
     let old = Frame {
         version: PREVIOUS,
-        ..frames(&reparent).remove(0)
+        ..frames(&run).remove(0)
     };
     assert_eq!(Request::decode(&old), Err(Error::Malformed));
-    // A version-3 kernel's hello and refusals name it; nothing else of it
+    // Nor accelerators among grants, nor a list of them.
+    let row = GrantInfo {
+        id: 1,
+        holder: 2,
+        object: Held::Accel(1),
+        rights: rights::INFER,
+        label: b"chat".to_vec(),
+        grantor: 0,
+        parent: None,
+    };
+    let accels = Body::Accels(vec![AccelInfo {
+        id: 1,
+        name: b"fake".to_vec(),
+        models: 1,
+        budget: AccelBudget::default(),
+        held: Vec::new(),
+    }]);
+    for body in [Body::Grants(vec![row]), accels] {
+        let reply = Message::Done { ns: 1, body };
+        let found = frames(&reply.encode(3));
+        assert_eq!(Message::decode(&found[0]), Ok(reply));
+        let old = Frame {
+            version: PREVIOUS,
+            ..found[0].clone()
+        };
+        assert_eq!(Message::decode(&old), Err(Error::Malformed));
+    }
+    // A version-4 kernel's hello and refusals name it; nothing else of it
     // is read.
-    let mut hello = Message::Hello { version: 3 }.encode(0);
-    hello[2] = 3;
+    let mut hello = Message::Hello { version: 4 }.encode(0);
+    hello[2] = 4;
     let mut failed = Message::Failed {
         ns: 0,
         error: Error::Version,
         message: Vec::new(),
     }
     .encode(4);
-    failed[2] = 3;
+    failed[2] = 4;
     let mut done = Message::Done {
         ns: 0,
         body: Body::None,
     }
     .encode(5);
-    done[2] = 3;
+    done[2] = 4;
     let mut stream = hello;
     stream.extend(failed);
     stream.extend(done);
@@ -754,7 +803,7 @@ fn version_5_requests_stay_in_version_5() {
     assert_eq!(found.len(), 3);
     assert_eq!(
         Message::decode(&found[0]),
-        Ok(Message::Hello { version: 3 })
+        Ok(Message::Hello { version: 4 })
     );
     assert!(matches!(
         Message::decode(&found[1]),
@@ -1216,7 +1265,7 @@ fn request_v4() -> impl Strategy<Value = Request> {
 
 /// Requests of version 5: those of version 4, a CPU set on `reparent` and
 /// the approvals (a scoped one included).
-fn request() -> impl Strategy<Value = Request> {
+fn request_v5() -> impl Strategy<Value = Request> {
     let v5 =
         prop_oneof![
             (any::<u32>(), any::<u32>(), any::<u64>())
@@ -1232,6 +1281,109 @@ fn request() -> impl Strategy<Value = Request> {
             request: Box::new(r)
         }),
     ]
+}
+
+fn accel_budget() -> impl Strategy<Value = AccelBudget> {
+    (any::<[u64; 2]>(), any::<[u32; 2]>()).prop_map(|([mem, kv_host], [time, sessions])| {
+        AccelBudget {
+            mem,
+            kv_host,
+            time,
+            sessions,
+        }
+    })
+}
+
+/// Requests of any version the host speaks, accelerators among them
+/// (version 6).
+fn request() -> impl Strategy<Value = Request> {
+    let v6 = prop_oneof![
+        (
+            bytes(),
+            proptest::collection::vec(any::<[u8; 32]>(), 0..3),
+            accel_budget()
+        )
+            .prop_map(|(name, models, budget)| Request::Accel {
+                name,
+                models,
+                budget
+            }),
+        Just(Request::Accels),
+    ];
+    let handles = proptest::collection::vec(
+        (bytes(), any::<u16>(), bytes(), accel_budget()).prop_map(
+            |(accel, bits, label, budget)| AccelGrant {
+                accel,
+                rights: bits & rights::ACCEL,
+                label,
+                budget,
+            },
+        ),
+        1..3,
+    );
+    prop_oneof![
+        4 => request_v5(),
+        1 => v6.clone(),
+        1 => (any::<u32>(), v6).prop_map(|(root, r)| Request::Scoped {
+            root,
+            request: Box::new(r)
+        }),
+        1 => (request_v5(), handles).prop_map(|(r, accel)| match r {
+            Request::Run(run) => Request::Run(Run { accel, ..run }),
+            other => other,
+        }),
+    ]
+}
+
+/// Accelerators and the host's handles on them, in a reply (version 6).
+fn accel_rows() -> impl Strategy<Value = Body> {
+    proptest::collection::vec(
+        (
+            any::<[u32; 2]>(),
+            bytes(),
+            accel_budget(),
+            proptest::collection::vec(
+                (any::<[u32; 4]>(), accel_budget()).prop_map(
+                    |([grant, holder, domain, sessions], budget)| AccelUse {
+                        grant,
+                        holder,
+                        domain,
+                        budget,
+                        sessions,
+                    },
+                ),
+                0..3,
+            ),
+        )
+            .prop_map(|([id, models], name, budget, held)| AccelInfo {
+                id,
+                name,
+                models,
+                budget,
+                held,
+            }),
+        0..3,
+    )
+    .prop_map(Body::Accels)
+}
+
+/// Grants on accelerators, in a reply (version 6).
+fn accel_grant_rows() -> impl Strategy<Value = Body> {
+    proptest::collection::vec(
+        (any::<[u32; 4]>(), any::<u16>(), bytes()).prop_map(
+            |([id, holder, accel, grantor], bits, label)| GrantInfo {
+                id,
+                holder,
+                object: Held::Accel(accel),
+                rights: bits & rights::ACCEL,
+                label,
+                grantor,
+                parent: None,
+            },
+        ),
+        0..3,
+    )
+    .prop_map(Body::Grants)
 }
 
 /// A grant with rights its object may hold.
@@ -1427,7 +1579,7 @@ proptest! {
     }
 
     #[test]
-    fn version_4_requests_round_trip(request in request_v4(), id in any::<u32>()) {
+    fn version_5_requests_round_trip(request in request_v5(), id in any::<u32>()) {
         let bytes = request.encode_as(PREVIOUS, id).unwrap();
         let found = host_frames(&bytes);
         prop_assert_eq!(found.len(), 1);
@@ -1435,10 +1587,12 @@ proptest! {
     }
 
     #[test]
-    fn version_4_messages_round_trip(
+    fn version_5_messages_round_trip(
         message in prop_oneof![
             3 => message(),
             1 => (any::<u64>(), grant_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
+            1 => (any::<u64>(), approval_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
+            1 => (any::<u64>(), module_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
         ],
         id in any::<u32>(),
     ) {
@@ -1453,6 +1607,8 @@ proptest! {
             1 => (any::<u64>(), grant_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
             1 => (any::<u64>(), approval_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
             1 => (any::<u64>(), module_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
+            1 => (any::<u64>(), accel_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
+            1 => (any::<u64>(), accel_grant_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
         ],
         id in any::<u32>(),
     ) {
@@ -1602,10 +1758,9 @@ mod audit;
 
 /// Module children and their policies in a list are an addition to
 /// version 5 (design D3a of `add-cell-modules`): a list without them keeps
-/// tag 4 and the bytes it always had, in either version; one with them
-/// takes tag 8, which a reader from before the addition refuses as it
-/// refuses any tag it does not know (as version 4 still does), and which
-/// version 4 never writes: it drops what it cannot say.
+/// tag 4 and the bytes it always had, in either version the host speaks;
+/// one with them takes tag 8, which both read, and which version 4 never
+/// writes: it drops what it cannot say.
 #[test]
 fn list_modules_are_an_addition_to_version_5() {
     let row = |module, modules| CellInfo {
@@ -1627,11 +1782,11 @@ fn list_modules_are_an_addition_to_version_5() {
         body: Body::List(rows),
     };
     let plain = list(vec![row(false, None)]);
-    let v5 = plain.encode_as(VERSION, 11);
-    let v4 = plain.encode_as(PREVIOUS, 11);
-    let (f5, f4) = (&host_frames(&v5)[0], &host_frames(&v4)[0]);
-    assert_eq!(f5.payload, f4.payload, "the bytes it always had");
-    assert_eq!(f5.payload[8], 4, "tag 4");
+    let v6 = plain.encode_as(VERSION, 11);
+    let v4 = plain.encode_as(4, 11);
+    let (f6, f4) = (&host_frames(&v6)[0], &host_frames(&v4)[0]);
+    assert_eq!(f6.payload, f4.payload, "the bytes it always had");
+    assert_eq!(f6.payload[8], 4, "tag 4");
     let policy = crate::cell::Modules {
         children: 2,
         memory: 8 << 20,
@@ -1651,17 +1806,14 @@ fn list_modules_are_an_addition_to_version_5() {
     let found = host_frames(&delegated.encode_as(VERSION, 12));
     assert_eq!(found[0].payload[8], 8, "tag 8");
     assert_eq!(Message::decode(&found[0]), Ok(delegated.clone()));
-    // A reader without tag 8 refuses it: version 4's, as version 5's did
-    // before the addition.
-    let old = Frame {
-        version: PREVIOUS,
-        ..found[0].clone()
-    };
-    assert_eq!(Message::decode(&old), Err(Error::Malformed));
     let found = host_frames(&delegated.encode_as(PREVIOUS, 12));
+    assert_eq!(found[0].payload[8], 8, "tag 8 in version 5");
+    assert_eq!(Message::decode(&found[0]), Ok(delegated.clone()));
+    let found = host_frames(&delegated.encode_as(4, 12));
+    let plain_rows = list(vec![row(false, None), row(false, None)]);
     assert_eq!(
-        Message::decode(&found[0]),
-        Ok(list(vec![row(false, None), row(false, None)])),
+        found[0].payload,
+        host_frames(&plain_rows.encode_as(4, 12))[0].payload,
         "version 4 drops what it cannot say"
     );
 }

@@ -28,6 +28,7 @@
 //! between its members, and a bundle is loaded whole (design D13, task
 //! 2.7a).
 
+mod accel;
 mod grants;
 mod tree;
 
@@ -111,6 +112,8 @@ struct Server {
     /// The vsock connection frames go over, by its number (else the
     /// serial line).
     vsock: Option<u32>,
+    /// The accelerators the host registered (version 6).
+    accels: Vec<accel::Device>,
 }
 
 /// The control channel: the vsock stream while the host is connected to
@@ -172,6 +175,7 @@ pub fn serve() {
         decoder: Decoder::new(),
         items: Vec::new(),
         vsock: None,
+        accels: Vec::new(),
     };
     // Cells may talk to the host's network as soon as they start, as their
     // egress policies and the deny floor allow (design D7 of
@@ -579,6 +583,12 @@ impl Server {
             } => self.grant(to, object, rights, &label),
             Request::Revoke(grant) => self.revoke(grant),
             Request::Grants(cell) => self.grants(cell),
+            Request::Accel {
+                name,
+                models,
+                budget,
+            } => self.register_accel(name, &models, budget),
+            Request::Accels => self.accels(),
         }
     }
 
@@ -1015,6 +1025,11 @@ impl Server {
             self.reap();
             return Err(tree::tree_error(e));
         }
+        if let Err(refused) = self.grant_accels(self.next, cell, &run.accel) {
+            self.host.kill(cell);
+            self.reap();
+            return Err(refused);
+        }
         let host_id = self.add(run.image, cell);
         if run.watch {
             self.entry(host_id)?.watchers.push(id);
@@ -1158,6 +1173,8 @@ fn about(request: &Request) -> (&'static str, u32) {
         Request::Grants(cell) => ("grants of", *cell),
         Request::Approvals => ("approvals", 0),
         Request::Answer { .. } => ("answer", 0),
+        Request::Accel { .. } => ("accel", 0),
+        Request::Accels => ("accels", 0),
         Request::List => ("list", 0),
         Request::Stats => ("stats", 0),
         Request::Shutdown => ("shutdown", 0),
