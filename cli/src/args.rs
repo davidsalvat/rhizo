@@ -123,7 +123,7 @@ Commands:
                              publish-refused, auth-refused, created, ended,
                              moved, policy, limits, publish-attested,
                              scoped, granted, revoked, approval-asked,
-                             approved, approval-refused)
+                             approved, approval-refused, delegated)
   audit verify               Check the audit log's hash chain: edited,
                              removed, reordered and missing records
   down                       Power the VM off

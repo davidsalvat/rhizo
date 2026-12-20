@@ -7,12 +7,17 @@
 //! channel: the requester's end at `chan/<label>`, the module's at
 //! `chan/parent`, and the requester's control handle at `cell/<label>`.
 //! The module gets a kernel endpoint with the `modules` right only and an
-//! empty policy (design D3a, task 1.3a): it asks its agent for more.
+//! empty policy (design D3a, task 1.3a): it asks its agent for more,
+//! unless the add delegates it a policy, whose budget comes on top of its
+//! limits and whose adds make the agent's grandchildren under the same
+//! rules.
 //!
 //! The kernel decides everything mechanically, in this order, each refusal
 //! changing nothing: the requester's whitelist (`EACCES`), the module
-//! table (`ENOENT`), the entry's caps and the module budget (`EDQUOT`),
-//! and the module's egress within the requester's (`EACCES`).
+//! table (`ENOENT`), the entry's caps (`EDQUOT`), the module's egress
+//! within the requester's (`EACCES`), then the module budget, the
+//! delegation's slice included (`EDQUOT`), and the delegation within the
+//! requester's policy (`EACCES`).
 //!
 //! An add that needs approval waits for its approver (task 1.3): the
 //! operator for a root and for a policy naming the host, or else the
@@ -27,10 +32,10 @@ use super::asks::*;
 use super::*;
 use alloc::string::String;
 use rhizo_cap::HOST;
-use rhizo_cap::modules::{Entry, version_prefix};
+use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy, version_prefix};
 use rhizo_cap::{Egress, Error as CapError, Label, Limits, Rights, Spec};
 use rhizo_control::audit::Kind;
-use rhizo_control::cell::{Add, Approval, CellReply, kernel};
+use rhizo_control::cell::{Add, Approval, CellReply, Modules, allow, kernel};
 use rhizo_fs::{Kept, Place};
 
 /// A module of the kernel's table (design D4): template `template`
@@ -210,6 +215,30 @@ impl Host {
         if !m.egress.within(n.egress()) {
             return Err(EACCES.into());
         }
+        // A delegation: its slice on top of the module's limits, all from
+        // what is left of the module budget, and its policy within the
+        // requester's (design D3a), checked before anyone is asked.
+        let (limits, delegated) = match &a.delegate {
+            None => (limits, Policy::EMPTY),
+            Some(d) => {
+                let delegated = delegation(d)?;
+                let limits = with_slice(limits, delegated.budget());
+                let charge = Budget {
+                    children: limits.cells.saturating_add(1),
+                    memory: limits.memory,
+                    cpu_ns: limits.cpu_ns,
+                    sockets: limits.sockets,
+                };
+                let left = tree.modules_left(by).ok_or(ENOENT)?;
+                if !charge.within(&left) {
+                    return Err(EDQUOT.into());
+                }
+                if !delegated.within(policy) {
+                    return Err(EACCES.into());
+                }
+                (limits, delegated)
+            }
+        };
         // Approval: an entry marked `ask`, or egress the entry does not
         // grant (a root's always goes to the operator).
         let egress = m.egress != Egress::None;
@@ -228,6 +257,7 @@ impl Host {
                 limits,
                 egress: m.egress.clone(),
                 label: name.clone(),
+                modules: delegated,
                 ..Spec::default()
             },
         );
@@ -262,6 +292,9 @@ impl Host {
             return Err(ENOMEM.into());
         }
         let (id, pid) = (child.cell.id, child.cell.pid);
+        if let Some(d) = &a.delegate {
+            delegated_to(by, a, d);
+        }
         self.admit(|s| file(s, None, child));
         self.sync_networks(id);
         Ok(pid)
@@ -575,12 +608,79 @@ fn audit(kind: Kind, p: &Pending, what: &str) {
 #[cold]
 fn refused(by: u32, a: &Add) {
     let detail = alloc::format!(
-        "add of {} (version `{}`) as `{}` refused: not within its module policy or egress",
+        "add of {} (version `{}`) as `{}` refused: not within its module policy, egress or delegation",
         String::from_utf8_lossy(&a.module),
         String::from_utf8_lossy(&a.version),
         String::from_utf8_lossy(&a.label),
     );
     crate::audit::record(Kind::Tree, by, 0, detail.as_bytes());
+}
+
+/// The policy delegation `d` gives, or `EINVAL` for labels that are no
+/// labels or more entries than a policy holds.
+fn delegation(d: &Modules) -> Result<Policy, u16> {
+    let mut entries = Vec::new();
+    for e in &d.entries {
+        entries.push(Entry {
+            module: label(&e.module)?,
+            version: label(&e.version)?,
+            caps: Caps {
+                memory: e.memory,
+                cpu_ns: e.cpu_ns,
+                sockets: e.sockets,
+            },
+            ask: e.flags & allow::ASK != 0,
+            egress_granted: e.flags & allow::EGRESS_GRANTED != 0,
+            unsigned: e.flags & allow::UNSIGNED != 0,
+        });
+    }
+    let budget = Budget {
+        children: d.children,
+        memory: d.memory,
+        cpu_ns: d.cpu_ns,
+        sockets: d.sockets,
+    };
+    let approver = match d.host {
+        true => Approver::Host,
+        false => Approver::Parent,
+    };
+    Policy::new(budget, approver, &entries).map_err(cap_errno)
+}
+
+/// `limits` with a delegated `slice` on top: its children as
+/// descendants.
+fn with_slice(limits: Limits, slice: Budget) -> Limits {
+    Limits {
+        memory: limits.memory.saturating_add(slice.memory),
+        cpu_ns: limits.cpu_ns.saturating_add(slice.cpu_ns),
+        sockets: limits.sockets.saturating_add(slice.sockets),
+        cells: limits.cells.saturating_add(slice.children),
+    }
+}
+
+/// Audits add `a` of cell `by`, made with delegation `d` (design D3a): its
+/// budget and entries.
+#[cold]
+fn delegated_to(by: u32, a: &Add, d: &Modules) {
+    let mut detail = alloc::format!(
+        "add of {} (version `{}`) as `{}` delegated: {} children, {} MiB, {} sockets, approver {}; entries:",
+        String::from_utf8_lossy(&a.module),
+        String::from_utf8_lossy(&a.version),
+        String::from_utf8_lossy(&a.label),
+        d.children,
+        d.memory >> 20,
+        d.sockets,
+        if d.host { "host" } else { "parent" },
+    );
+    for (i, e) in d.entries.iter().enumerate() {
+        detail.push_str(if i == 0 { " " } else { ", " });
+        detail.push_str(&String::from_utf8_lossy(&e.module));
+        if !e.version.is_empty() {
+            detail.push(' ');
+            detail.push_str(&String::from_utf8_lossy(&e.version));
+        }
+    }
+    crate::audit::record(Kind::Delegated, by, 0, detail.as_bytes());
 }
 
 /// Sends waiting add `p` its answer.

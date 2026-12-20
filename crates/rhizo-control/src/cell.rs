@@ -144,6 +144,52 @@ pub struct Add {
     pub version: Vec<u8>,
     pub label: Vec<u8>,
     pub limits: Limits,
+    /// A module policy delegated to the module (design D3a), its budget
+    /// on top of `limits`; `None`: the empty one. Encoded last, and only
+    /// when present, so the frame of an add without one is the same as
+    /// before the section (an addition to version 5).
+    pub delegate: Option<Modules>,
+}
+
+/// A module policy (design D3 of `add-cell-modules`): a budget, who
+/// approves, and the entries. Decoding checks only its shape; the kernel
+/// refuses, with the reason, labels that are no labels and more entries
+/// than a policy holds.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Modules {
+    /// Modules alive at once.
+    pub children: u32,
+    pub memory: u64,
+    pub cpu_ns: u64,
+    pub sockets: u32,
+    /// The operator approves, not the parent.
+    pub host: bool,
+    pub entries: Vec<Allow>,
+}
+
+/// One entry of a [`Modules`] policy.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Allow {
+    pub module: Vec<u8>,
+    /// A version prefix in whole parts; empty: any.
+    pub version: Vec<u8>,
+    /// Caps on each module it allows (`u64::MAX`, `u32::MAX`: none).
+    pub memory: u64,
+    pub cpu_ns: u64,
+    pub sockets: u32,
+    /// [`allow`] bits.
+    pub flags: u8,
+}
+
+/// The bits of [`Allow::flags`]; decoding refuses any other.
+pub mod allow {
+    /// Every add needs approval.
+    pub const ASK: u8 = 1;
+    /// Egress within the cell's needs no approval.
+    pub const EGRESS_GRANTED: u8 = 1 << 1;
+    /// Modules loaded unsigned match.
+    pub const UNSIGNED: u8 = 1 << 2;
+    pub const ALL: u8 = ASK | EGRESS_GRANTED | UNSIGNED;
 }
 
 /// A request a cell sends on its kernel endpoint.
@@ -347,6 +393,9 @@ impl CellRequest {
                     .bytes(&a.version)
                     .bytes(&a.label)
                     .limits(&a.limits);
+                if let Some(m) = &a.delegate {
+                    w.modules(m);
+                }
                 kind::ADD
             }
             CellRequest::Approvals => kind::APPROVALS,
@@ -380,6 +429,47 @@ impl Writer {
             Ref::Sent(at) => self.u8(0).u8(*at),
             Ref::Cell(label) => self.u8(1).bytes(label),
         }
+    }
+
+    pub(crate) fn modules(&mut self, m: &Modules) -> &mut Self {
+        self.u32(m.children)
+            .u64(m.memory)
+            .u64(m.cpu_ns)
+            .u32(m.sockets)
+            .u8(m.host as u8)
+            .list(&m.entries, |w, e| {
+                w.bytes(&e.module)
+                    .bytes(&e.version)
+                    .u64(e.memory)
+                    .u64(e.cpu_ns)
+                    .u32(e.sockets)
+                    .u8(e.flags);
+            })
+    }
+}
+
+impl Reader<'_> {
+    pub(crate) fn modules(&mut self) -> Result<Modules, Error> {
+        Ok(Modules {
+            children: self.u32()?,
+            memory: self.u64()?,
+            cpu_ns: self.u64()?,
+            sockets: self.u32()?,
+            host: self.flag()?,
+            entries: self.list(|r| {
+                Ok(Allow {
+                    module: r.bytes()?,
+                    version: r.bytes()?,
+                    memory: r.u64()?,
+                    cpu_ns: r.u64()?,
+                    sockets: r.u32()?,
+                    flags: match r.u8()? {
+                        f if f & !allow::ALL == 0 => f,
+                        _ => return Err(Error::Malformed),
+                    },
+                })
+            })?,
+        })
     }
 }
 
@@ -489,6 +579,10 @@ fn read(kind: u8, r: &mut Reader<'_>) -> Result<CellRequest, Error> {
             version: r.bytes()?,
             label: r.bytes()?,
             limits: r.limits()?,
+            delegate: match r.0.is_empty() {
+                true => None,
+                false => Some(r.modules()?),
+            },
         }),
         kind::APPROVALS => CellRequest::Approvals,
         kind::ANSWER => CellRequest::Answer {
