@@ -289,7 +289,7 @@ fn exported_blocks_fit_their_frames() {
     let empty = crate::kv::KvBlock {
         tokens: Vec::new(),
         data: Vec::new(),
-        ..session.clone()
+        ..session
     };
     assert_eq!(frame::export_blocks(&empty), Some(vec![empty]));
     let huge = Layout {

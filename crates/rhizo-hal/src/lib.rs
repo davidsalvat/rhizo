@@ -823,7 +823,7 @@ mod tests {
         let before = acc.prefilled();
         let back = acc.open(MODEL).unwrap();
         acc.import(back, &kv[..2 * FAKE_KV_BYTES]).unwrap();
-        let unchanged = acc.clone();
+        let mut unchanged = acc.clone();
         let mut bad = kv[2 * FAKE_KV_BYTES..].to_vec();
         bad[5] ^= 1;
         assert_eq!(acc.import(back, &bad), Err(FakeError::Corrupt));
@@ -833,7 +833,7 @@ mod tests {
             "records of other positions"
         );
         assert_eq!(acc.import(back, &kv[1..]), Err(FakeError::Corrupt));
-        assert_eq!(acc.kv(back), unchanged.clone().kv(back), "nothing changed");
+        assert_eq!(acc.kv(back), unchanged.kv(back), "nothing changed");
         acc.import(back, &kv[2 * FAKE_KV_BYTES..]).unwrap();
         assert_eq!(acc.prefilled(), before, "no re-prefill");
         assert_eq!(acc.used(), 4 * FAKE_KV_BYTES as u64);
