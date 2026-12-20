@@ -564,6 +564,9 @@ impl Host {
     /// [`cell_left`](Self::cell_left) once cells have handles.
     #[inline(never)]
     fn handles_left(&mut self, id: u32, ending: Ending) {
+        if self.approvals.is_some() {
+            self.approvals_left(id);
+        }
         if ending == Ending::Suspended {
             self.with_handles(|net, _, _| {
                 net.cell_suspended(id);

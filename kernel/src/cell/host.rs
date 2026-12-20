@@ -39,6 +39,9 @@ pub struct Host {
     /// The module table: templates registered as modules (design D4 of
     /// `add-cell-modules`).
     pub(super) modules: Vec<modules::Module>,
+    /// Adds waiting for their approver, and the cells approving their
+    /// children's (design D2 of `add-cell-modules`): none until the first.
+    pub(super) approvals: Option<Box<modules::Approvals>>,
     /// When the network card is to be polled next, and what its last poll
     /// said: nanoseconds until it wants polling (design D4 of
     /// `add-virtio-net`; `None`: no card). The boot CPU polls it.
@@ -131,6 +134,7 @@ impl Host {
             finished: Vec::new(),
             templates: Vec::new(),
             modules: Vec::new(),
+            approvals: None,
             wire_due: 0,
             wire_delay: None,
             wire_addr: None,
@@ -627,6 +631,10 @@ impl Host {
                 let soon = now.saturating_add(delay.max(1));
                 wake = Some(wake.map_or(soon, |w| w.min(soon)));
             }
+        }
+        // An add waiting for its approver is refused at its deadline.
+        if let Some(due) = self.approvals_due() {
+            wake = Some(wake.map_or(due, |w| w.min(due)));
         }
         // Never past the run's time limit: another CPU's timer may hold the
         // cells' deadline, and nothing else may wake this CPU.

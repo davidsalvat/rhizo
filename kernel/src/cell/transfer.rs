@@ -6,9 +6,22 @@ use super::*;
 impl Host {
     /// Polls the network card when it is due (every scheduling step at most
     /// once per [`WIRE_PERIOD_NS`]), and reports a new address.
+    ///
+    /// Inlined: every scheduling step checks the deadline, and only a due
+    /// poll pays for a call.
+    #[inline(always)]
     pub(super) fn poll_wire(&mut self, now: u64) {
-        if now < self.wire_due {
-            return;
+        if now >= self.wire_due {
+            self.poll_wire_due(now);
+        }
+    }
+
+    /// [`poll_wire`](Self::poll_wire) once due; also refuses the adds
+    /// waiting past their deadline.
+    #[inline(never)]
+    fn poll_wire_due(&mut self, now: u64) {
+        if self.approvals.is_some() {
+            self.expire_approvals(now);
         }
         let _p = cost::scope(Part::Net);
         let (delay, addr) = with_net(|net| (crate::wire::poll(net, now), net.wire_addr()));

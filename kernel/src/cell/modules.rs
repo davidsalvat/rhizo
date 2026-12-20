@@ -10,15 +10,23 @@
 //! The kernel decides everything mechanically, in this order, each refusal
 //! changing nothing: the requester's whitelist (`EACCES`), the module
 //! table (`ENOENT`), the entry's caps and the module budget (`EDQUOT`),
-//! and the module's egress within the requester's (`EACCES`). An add that
-//! needs approval is refused with `EACCES` until approvals exist (task
-//! 1.3).
+//! and the module's egress within the requester's (`EACCES`).
+//!
+//! An add that needs approval waits for its approver (task 1.3): the
+//! operator for a root and for a policy naming the host, or else the
+//! parent, which receives [`Approval`] messages on the channel it asked
+//! for at `/run/rhizo/approvals` and answers with `answer` requests. A
+//! cell has at most one add waiting (`EBUSY`); it is refused when denied
+//! (`EACCES`), at its deadline (`ETIMEDOUT`), when its approver's channel
+//! goes or when it is suspended (`ECANCELED`), and an approved add is
+//! checked again and made as any other.
 
 use super::asks::*;
 use super::*;
+use rhizo_cap::HOST;
 use rhizo_cap::modules::{Entry, version_prefix};
 use rhizo_cap::{Egress, Error as CapError, Label, Limits, Rights, Spec};
-use rhizo_control::cell::Add;
+use rhizo_control::cell::{Add, Approval, CellReply};
 use rhizo_fs::{Kept, Place};
 
 /// A module of the kernel's table (design D4): template `template`
@@ -32,6 +40,54 @@ pub(super) struct Module {
     template: u32,
     egress: Egress,
     min: Limits,
+}
+
+/// How long an add waits for its approver by default: 10 minutes.
+const WAIT_NS: u64 = 600_000_000_000;
+
+/// Adds waiting for their approver, and the cells receiving their
+/// children's (design D2): made at the first of either.
+#[derive(Debug)]
+pub(super) struct Approvals {
+    /// Each cell receiving its children's requests, and the kernel's
+    /// socket on the other end of its `approvals` channel.
+    approvers: Vec<(u32, u32)>,
+    pending: Vec<Pending>,
+    /// The number of the next approval request.
+    next: u32,
+    /// How long an add waits, from when it asked.
+    wait_ns: u64,
+}
+
+/// One add waiting for its approver.
+#[derive(Debug)]
+struct Pending {
+    id: u32,
+    /// The requester, and the identifier of its `add` request.
+    cell: u32,
+    request: u32,
+    add: Add,
+    /// The approving parent, or `HOST` for the operator.
+    approver: u32,
+    /// The kernel's time when it asked: it is refused once it has waited
+    /// [`Approvals::wait_ns`].
+    asked: u64,
+    /// What the approver is shown (the requester as the kernel numbers
+    /// it).
+    approval: Approval,
+}
+
+/// Why an add is not made now.
+pub(super) enum Refused {
+    No(u16),
+    /// It waits for approval of what it would be.
+    Ask(Approval),
+}
+
+impl From<u16> for Refused {
+    fn from(e: u16) -> Self {
+        Refused::No(e)
+    }
 }
 
 impl Host {
@@ -81,14 +137,16 @@ impl Host {
         self.modules.retain(|m| m.template != id);
     }
 
-    /// Answers `add` from `asked.cell` (design D2): the module child's
-    /// number in the requester's domain. Refused, leaving nothing behind,
-    /// as the module comment says, and `EINVAL` for an empty label,
-    /// `EEXIST` for a label in use.
-    pub(super) fn add_for(&mut self, by: u32, a: &Add) -> Result<u32, u16> {
+    /// Makes the module child `a` asks of cell `by` (design D2), approved
+    /// already when `approved`: its number in the requester's domain.
+    /// Refused, leaving nothing behind, as the module comment says, and
+    /// `EINVAL` for an empty label, `EEXIST` for a label in use; an add
+    /// that needs approval and has none is refused with what the approver
+    /// is to be shown.
+    fn add_for(&mut self, by: u32, a: &Add, approved: bool) -> Result<u32, Refused> {
         let name = label(&a.label)?;
         if name.as_bytes().is_empty() {
-            return Err(EINVAL);
+            return Err(EINVAL.into());
         }
         let cell = Place::Cell(name.as_bytes());
         let chan = Place::Chan(name.as_bytes());
@@ -99,8 +157,8 @@ impl Host {
         };
         match self.with_live(by, used) {
             Some(false) => {}
-            Some(true) => return Err(EEXIST),
-            None => return Err(ENOENT),
+            Some(true) => return Err(EEXIST.into()),
+            None => return Err(ENOENT.into()),
         }
         let tree = self.tree.get();
         let n = tree.get(by).ok_or(ENOENT)?;
@@ -113,7 +171,7 @@ impl Host {
                     || version_prefix(&a.version, e.version.as_bytes()))
         };
         if !policy.entries().iter().any(named) {
-            return Err(EACCES);
+            return Err(EACCES.into());
         }
         // Catalogue: the newest module loaded of that name, at a version
         // asked for, that an entry allows.
@@ -143,16 +201,22 @@ impl Host {
             || limits.cpu_ns > caps.cpu_ns
             || limits.sockets > caps.sockets
         {
-            return Err(EDQUOT);
+            return Err(EDQUOT.into());
         }
         if !m.egress.within(n.egress()) {
-            return Err(EACCES);
+            return Err(EACCES.into());
         }
-        // Approval (task 1.3): an entry marked `ask`, or egress the entry
-        // does not grant (a root's always goes to the operator).
+        // Approval: an entry marked `ask`, or egress the entry does not
+        // grant (a root's always goes to the operator).
         let egress = m.egress != Egress::None;
-        if entry.ask || (egress && (root || !entry.egress_granted)) {
-            return Err(EACCES);
+        if !approved && (entry.ask || (egress && (root || !entry.egress_granted))) {
+            return Err(Refused::Ask(Approval {
+                cell: by,
+                label: a.label.clone(),
+                module: m.name.as_bytes().to_vec(),
+                version: m.version.as_bytes().to_vec(),
+                egress: wire_egress(&m.egress),
+            }));
         }
         let (template, spec) = (
             m.template,
@@ -166,7 +230,7 @@ impl Host {
         let mut child = self.template_copy(by, template)?;
         if let Err(e) = self.enter_child(&mut child, by, spec, false, true) {
             self.discard(&child);
-            return Err(cap_errno(e));
+            return Err(cap_errno(e).into());
         }
         const ENDS: Rights = Rights::SEND.union(Rights::RECEIVE);
         let parent = Label::new(b"parent").expect("a label");
@@ -177,7 +241,7 @@ impl Host {
             Ok(give) => give[0],
             Err(e) => {
                 self.abandon(&child);
-                return Err(e);
+                return Err(e.into());
             }
         };
         let put = self.with_live(by, |l| l.fs.rhizo_put(chan, Kept::Socket(mine)));
@@ -185,11 +249,282 @@ impl Host {
             with_net(|net| net.release(mine));
             let _ = self.with_live(by, |l| l.fs.rhizo_take(cell));
             self.abandon(&child);
-            return Err(ENOMEM);
+            return Err(ENOMEM.into());
         }
         let (id, pid) = (child.cell.id, child.cell.pid);
         self.admit(|s| file(s, None, child));
         self.sync_networks(id);
         Ok(pid)
     }
+
+    /// Answers `add` `request` from cell `by`: the module child's number,
+    /// the error number that refused it, or [`WAITS`] while it waits for
+    /// its approver: the operator for a root or a policy naming the host,
+    /// else the parent through its `approvals` channel, shown it once it
+    /// asks for one if it has none yet. One add waits per cell (`EBUSY`).
+    #[inline(never)]
+    pub(super) fn request_add(&mut self, by: u32, request: u32, a: &Add) -> Result<u32, u16> {
+        let mut approval = match self.add_for(by, a, false) {
+            Ok(pid) => return Ok(pid),
+            Err(Refused::No(e)) => return Err(e),
+            Err(Refused::Ask(approval)) => approval,
+        };
+        if self
+            .approvals
+            .as_ref()
+            .is_some_and(|x| x.pending.iter().any(|p| p.cell == by))
+        {
+            return Err(EBUSY);
+        }
+        let n = self.tree.get().get(by).ok_or(ENOENT)?;
+        let approver = match (n.is_root(), n.modules().approver()) {
+            (true, _) | (_, rhizo_cap::modules::Approver::Host) => HOST,
+            (false, rhizo_cap::modules::Approver::Parent) => n.parent(),
+        };
+        approval.cell = by;
+        let x = self.approvals_mut();
+        let p = Pending {
+            id: x.next,
+            cell: by,
+            request,
+            add: a.clone(),
+            approver,
+            asked: now_ns(),
+            approval,
+        };
+        // A parent that has not asked for its channel yet is shown the add
+        // when it asks.
+        let socket = x.approvers.iter().find(|a| a.0 == approver).map(|a| a.1);
+        if let Some(socket) = socket {
+            self.show(socket, &p)?;
+        }
+        let x = self.approvals_mut();
+        x.next = x.next.wrapping_add(1).max(1);
+        x.pending.push(p);
+        Err(WAITS)
+    }
+
+    /// Gives cell `by` an `approvals` channel (design D2): its end, which
+    /// it reads, at `/run/rhizo/approvals`, the kernel's sending its
+    /// children's approval requests. `EEXIST` while it has one; one left
+    /// from before a suspend, whose other end is gone, is replaced.
+    #[inline(never)]
+    pub(super) fn approvals_for(&mut self, by: u32) -> Result<(), u16> {
+        if self
+            .approvals
+            .as_ref()
+            .is_some_and(|x| x.approvers.iter().any(|a| a.0 == by))
+        {
+            return Err(EEXIST);
+        }
+        if let Some(Ok(Kept::Socket(old))) =
+            self.with_live(by, |l| l.fs.rhizo_take(Place::Approvals))
+        {
+            with_net(|net| net.release(old));
+        }
+        let made = self.with_handles(|net, tree, grants| {
+            let ch = net
+                .channels_mut()
+                .create(tree, rhizo_cap::Actor::Host, &|_| Limits::ZERO)
+                .map_err(cap_errno)?;
+            let [mine, kernels] = rhizo_cap::Channels::endpoints(ch);
+            let ask = rhizo_cap::Ask {
+                rights: Rights::RECEIVE,
+                holder: by,
+                label: Label::new(b"approvals").expect("a label"),
+                ..rhizo_cap::Ask::default()
+            };
+            let object = rhizo_cap::Object::Endpoint(mine);
+            let made = grants
+                .grant(tree, net.channels(), rhizo_cap::Actor::Host, object, ask)
+                .map_err(cap_errno)
+                .and_then(|g| match net.endpoint(mine, g, Rights::RECEIVE) {
+                    Ok(s) => match net.endpoint(kernels, u32::MAX, Rights::SEND) {
+                        Ok(k) => Ok((g, s, k)),
+                        Err(_) => {
+                            undo_ends(net, tree, grants, &[(g, s)]);
+                            Err(ENOMEM)
+                        }
+                    },
+                    Err(_) => {
+                        let _ = grants.revoke(tree, rhizo_cap::Actor::Host, g, &mut |_, _| {});
+                        Err(ENOMEM)
+                    }
+                });
+            if made.is_err() {
+                net.drop_channel(ch);
+            }
+            made
+        })?;
+        let (g, s, k) = made;
+        let put = self.with_live(by, |l| l.fs.rhizo_put(Place::Approvals, Kept::Socket(s)));
+        if put != Some(Ok(())) {
+            self.with_handles(|net, tree, grants| {
+                net.release(k);
+                undo_ends(net, tree, grants, &[(g, s)]);
+            });
+            return Err(ENOMEM);
+        }
+        let x = self.approvals_mut();
+        x.approvers.push((by, k));
+        // The adds that waited for it to ask, in the order they came.
+        let mut waited: Vec<(u64, u32)> = x
+            .pending
+            .iter()
+            .filter(|p| p.approver == by)
+            .map(|p| (p.asked, p.id))
+            .collect();
+        waited.sort_unstable();
+        for (_, id) in waited {
+            let p = self.take_pending(|p| p.id == id).expect("waiting");
+            match self.show(k, &p) {
+                Ok(()) => self.approvals_mut().pending.push(p),
+                Err(e) => reply(&p, Err(e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Shows waiting add `p` on the approver's channel through the
+    /// kernel's end `socket`, the requester by its number in the
+    /// approver's domain: `EAGAIN` if the channel is full.
+    fn show(&self, socket: u32, p: &Pending) -> Result<(), u16> {
+        let pid = self.tree.get().get(p.cell).ok_or(ENOENT)?.pid();
+        let shown = Approval {
+            cell: pid,
+            ..p.approval.clone()
+        };
+        with_net(|net| net.send_message(socket, &shown.encode(p.id), &[])).map_err(|_| EAGAIN)
+    }
+
+    /// Cell `by` answers approval request `id` it received: `ENOENT` if
+    /// it has no such request waiting.
+    #[inline(never)]
+    pub(super) fn answer_for(&mut self, by: u32, id: u32, approve: bool) -> Result<(), u16> {
+        let p = self
+            .take_pending(|p| p.id == id && p.approver == by)
+            .ok_or(ENOENT)?;
+        self.decide(&p, approve);
+        Ok(())
+    }
+
+    /// The adds waiting for the operator: each approval request's number
+    /// and what it shows (the requester by kernel identifier).
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(dead_code, reason = "used by in-kernel tests")
+    )]
+    pub fn host_approvals(&self) -> Vec<(u32, Approval)> {
+        self.approvals.as_ref().map_or(Vec::new(), |x| {
+            x.pending
+                .iter()
+                .filter(|p| p.approver == HOST)
+                .map(|p| (p.id, p.approval.clone()))
+                .collect()
+        })
+    }
+
+    /// The operator answers approval request `id`; `false` if no such
+    /// request waits for the operator.
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(dead_code, reason = "used by in-kernel tests")
+    )]
+    pub fn answer_approval(&mut self, id: u32, approve: bool) -> bool {
+        match self.take_pending(|p| p.id == id && p.approver == HOST) {
+            Some(p) => {
+                self.decide(&p, approve);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// How long adds wait for their approver, those waiting included.
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(dead_code, reason = "used by in-kernel tests")
+    )]
+    pub fn set_approval_wait(&mut self, ns: u64) {
+        let x = self.approvals_mut();
+        x.wait_ns = ns;
+    }
+
+    /// The approvals state, made at its first use.
+    fn approvals_mut(&mut self) -> &mut Approvals {
+        self.approvals.get_or_insert_with(|| {
+            Box::new(Approvals {
+                approvers: Vec::new(),
+                pending: Vec::new(),
+                next: 1,
+                wait_ns: WAIT_NS,
+            })
+        })
+    }
+
+    /// The first waiting add matching `f`, taken out.
+    fn take_pending(&mut self, f: impl Fn(&Pending) -> bool) -> Option<Pending> {
+        let x = self.approvals.as_mut()?;
+        let at = x.pending.iter().position(f)?;
+        Some(x.pending.swap_remove(at))
+    }
+
+    /// Answers waiting add `p`: approved, it is made if it still may be;
+    /// denied, refused with `EACCES`.
+    fn decide(&mut self, p: &Pending, approve: bool) {
+        let made = match approve {
+            true => self.add_for(p.cell, &p.add, true).map_err(|e| match e {
+                Refused::No(e) => e,
+                Refused::Ask(_) => unreachable!("approved"),
+            }),
+            false => Err(EACCES),
+        };
+        reply(p, made);
+    }
+
+    /// When the next waiting add is due, if any.
+    pub(super) fn approvals_due(&self) -> Option<u64> {
+        let x = self.approvals.as_ref()?;
+        let first = x.pending.iter().map(|p| p.asked).min()?;
+        Some(first.saturating_add(x.wait_ns))
+    }
+
+    /// Refuses the waiting adds due by `now` (`ETIMEDOUT`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn expire_approvals(&mut self, now: u64) {
+        let wait = self.approvals.as_ref().map_or(u64::MAX, |x| x.wait_ns);
+        while let Some(p) = self.take_pending(|p| p.asked.saturating_add(wait) <= now) {
+            reply(&p, Err(ETIMEDOUT));
+        }
+    }
+
+    /// Cell `id` ended or was suspended: its waiting add is refused
+    /// (`ECANCELED`), and so are those it was to approve, whose channel
+    /// goes.
+    #[cold]
+    pub(super) fn approvals_left(&mut self, id: u32) {
+        while let Some(p) = self.take_pending(|p| p.cell == id || p.approver == id) {
+            reply(&p, Err(ECANCELED));
+        }
+        let Some(x) = self.approvals.as_mut() else {
+            return;
+        };
+        if let Some(at) = x.approvers.iter().position(|a| a.0 == id) {
+            let (_, k) = x.approvers.swap_remove(at);
+            with_net(|net| net.release(k));
+        }
+    }
+}
+
+/// Sends waiting add `p` its answer.
+fn reply(p: &Pending, made: Result<u32, u16>) {
+    let frame = match made {
+        Ok(pid) => CellReply::Done(pid),
+        Err(e) => CellReply::Failed(e),
+    }
+    .encode(p.request);
+    with_net(|net| {
+        let _ = net.answer(p.cell, &frame, &[]);
+    });
 }

@@ -32,6 +32,9 @@ mod kind {
     pub const REPARENT: u8 = 0x25;
     pub const PROMOTE: u8 = 0x26;
     pub const ADD: u8 = 0x27;
+    pub const APPROVALS: u8 = 0x28;
+    pub const ANSWER: u8 = 0x29;
+    pub const APPROVAL: u8 = 0x30;
     pub const DONE: u8 = 0x81;
     pub const FAILED: u8 = 0x82;
 }
@@ -178,6 +181,58 @@ pub enum CellRequest {
     /// Add a module; replies the module child's identifier as the
     /// requester sees it.
     Add(Add),
+    /// Receive the approval requests of the cell's children whose
+    /// approver is their parent, as [`Approval`] messages on a channel at
+    /// `/run/rhizo/approvals` (design D2 of `add-cell-modules`).
+    Approvals,
+    /// Approve or deny the [`Approval`] `id` the cell received.
+    Answer { id: u32, approve: bool },
+}
+
+/// An add waiting for its approver (design D2 of `add-cell-modules`),
+/// sent by the kernel on the approver's `/run/rhizo/approvals` as one
+/// frame whose identifier is the approval's: the requester (`cell`, as
+/// the approver sees it), the label it asked for, the module and version
+/// it would get, and the egress the module child would have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approval {
+    pub cell: u32,
+    pub label: Vec<u8>,
+    pub module: Vec<u8>,
+    pub version: Vec<u8>,
+    pub egress: Egress,
+}
+
+impl Approval {
+    /// The frame of this approval request, numbered `id`.
+    pub fn encode(&self, id: u32) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u32(self.cell)
+            .bytes(&self.label)
+            .bytes(&self.module)
+            .bytes(&self.version)
+            .egress(&self.egress);
+        super::encode_frame(kind::APPROVAL, id, &w.0)
+    }
+
+    /// The approval request in `message`, one whole frame, with its
+    /// number.
+    pub fn decode(message: &[u8]) -> Result<(u32, Self), Error> {
+        let (kind, id, payload) = frame(message).map_err(|(_, e)| e)?;
+        if kind != kind::APPROVAL {
+            return Err(Error::UnknownKind);
+        }
+        let mut r = Reader(payload);
+        let a = Approval {
+            cell: r.u32()?,
+            label: r.bytes()?,
+            module: r.bytes()?,
+            version: r.bytes()?,
+            egress: r.egress()?,
+        };
+        r.end()?;
+        Ok((id, a))
+    }
 }
 
 impl CellRequest {
@@ -192,6 +247,7 @@ impl CellRequest {
             | CellRequest::Reparent { .. }
             | CellRequest::Promote { .. } => kernel::NARROW,
             CellRequest::Add(_) => kernel::MODULES,
+            CellRequest::Approvals | CellRequest::Answer { .. } => kernel::SPAWN,
         }
     }
 
@@ -282,6 +338,11 @@ impl CellRequest {
                     .bytes(&a.label)
                     .limits(&a.limits);
                 kind::ADD
+            }
+            CellRequest::Approvals => kind::APPROVALS,
+            CellRequest::Answer { id, approve } => {
+                w.u32(*id).u8(*approve as u8);
+                kind::ANSWER
             }
         };
         super::encode_frame(kind, id, &w.0)
@@ -419,6 +480,11 @@ fn read(kind: u8, r: &mut Reader<'_>) -> Result<CellRequest, Error> {
             label: r.bytes()?,
             limits: r.limits()?,
         }),
+        kind::APPROVALS => CellRequest::Approvals,
+        kind::ANSWER => CellRequest::Answer {
+            id: r.u32()?,
+            approve: r.flag()?,
+        },
         _ => return Err(Error::UnknownKind),
     })
 }

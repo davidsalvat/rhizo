@@ -29,6 +29,12 @@ pub(super) const EMSGSIZE: u16 = 90;
 pub(super) const EOPNOTSUPP: u16 = 95;
 pub(super) const ETOOMANYREFS: u16 = 109;
 pub(super) const EDQUOT: u16 = 122;
+pub(super) const EBUSY: u16 = 16;
+pub(super) const ETIMEDOUT: u16 = 110;
+pub(super) const ECANCELED: u16 = 125;
+/// Not an error number: the request waits, and is answered later (an add
+/// waiting for its approver, design D2 of `add-cell-modules`).
+pub(super) const WAITS: u16 = 0;
 
 /// Set when a call left a request on a kernel endpoint: the boot CPU
 /// serves requests ([`Host::serve_requests`]) while it is set, and looks
@@ -101,6 +107,35 @@ pub(super) fn egress(e: &rhizo_control::Egress) -> Result<rhizo_cap::Egress, u16
     })
 }
 
+/// The wire's egress policy from the tree's.
+pub fn wire_egress(e: &rhizo_cap::Egress) -> rhizo_control::Egress {
+    use rhizo_cap::{Egress, Proto};
+    use rhizo_control as wire;
+    match e {
+        Egress::None => wire::Egress::None,
+        Egress::Full => wire::Egress::Full,
+        Egress::Rules(rules) => wire::Egress::Rules(
+            rules
+                .iter()
+                .map(|r| {
+                    let ((addr, prefix), (lo, hi)) = (r.net(), r.ports());
+                    wire::Rule {
+                        proto: match r.proto() {
+                            Proto::Tcp => wire::Proto::Tcp,
+                            Proto::Udp => wire::Proto::Udp,
+                            Proto::Any => wire::Proto::Any,
+                        },
+                        addr,
+                        prefix,
+                        lo,
+                        hi,
+                    }
+                })
+                .collect(),
+        ),
+    }
+}
+
 /// The `/run/rhizo` path of `place`.
 pub(super) fn path(place: Place<'_>) -> Vec<u8> {
     let (dir, name): (&[u8], &[u8]) = match place {
@@ -108,6 +143,7 @@ pub(super) fn path(place: Place<'_>) -> Vec<u8> {
         Place::Cell(l) => (b"/run/rhizo/cell/", l),
         Place::Inbox => (b"/run/rhizo/", b"inbox"),
         Place::Kernel => (b"/run/rhizo/", b"kernel"),
+        Place::Approvals => (b"/run/rhizo/", b"approvals"),
     };
     [dir, name].concat()
 }
@@ -193,8 +229,14 @@ impl Host {
             let (id, reply, give) = match CellRequest::decode(&asked.bytes) {
                 Err((id, rhizo_control::Error::UnknownKind)) => (id, Err(EOPNOTSUPP), Vec::new()),
                 Err((id, _)) => (id, Err(EBADMSG), Vec::new()),
-                Ok((id, request)) => match self.answer(&asked, &request) {
+                Ok((id, request)) => match self.answer(&asked, id, &request) {
                     Ok((value, give)) => (id, Ok(value), give),
+                    Err(WAITS) => {
+                        self.with_handles(|net, _, _| {
+                            asked.handles.iter().for_each(|&h| net.release(h));
+                        });
+                        continue;
+                    }
                     Err(e) => (id, Err(e), Vec::new()),
                 },
             };
@@ -211,11 +253,13 @@ impl Host {
         }
     }
 
-    /// What `request` from `asked.cell` gives: a value and endpoint
-    /// sockets for the reply, or the error number that refused it.
+    /// What `request` `id` from `asked.cell` gives: a value and endpoint
+    /// sockets for the reply, the error number that refused it, or
+    /// [`WAITS`] when it is answered later.
     fn answer(
         &mut self,
         asked: &rhizo_net::Request,
+        id: u32,
         request: &CellRequest,
     ) -> Result<(u32, Vec<u32>), u16> {
         if asked.rights & request.right() == 0 {
@@ -231,7 +275,11 @@ impl Host {
         let cell = asked.cell;
         match request {
             CellRequest::Spawn(spawn) => self.spawn_for(asked, spawn),
-            CellRequest::Add(add) => Ok((self.add_for(cell, add)?, Vec::new())),
+            CellRequest::Add(add) => Ok((self.request_add(cell, id, add)?, Vec::new())),
+            CellRequest::Approvals => self.approvals_for(cell).map(|()| (0, Vec::new())),
+            CellRequest::Answer { id, approve } => self
+                .answer_for(cell, *id, *approve)
+                .map(|()| (0, Vec::new())),
             CellRequest::Channel { rights } => {
                 let ends = self.cell_channel(cell, Rights::from_bits(*rights), cell)?;
                 Ok((0, ends.iter().map(|e| e.1).collect()))
