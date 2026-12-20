@@ -1287,6 +1287,26 @@ another domain.
   snapshot, read it closed: the kernel let go of its end at the suspend,
   and the host grants a new one.
 
+**As built (task 4.3): hostile tests.** Three in-kernel tests, on both
+architectures, with no change to the kernel:
+
+- `fork_bomb_from_inside`: a cell with 64 MiB and 8 descendants forks
+  itself, each child with the spawn right doing the same, twelve times
+  each, at sizes from 16 MiB with room for three descendants down to
+  2 MiB with none. Grandchildren are made, the subtree never holds more
+  than 8 descendants at any step, a cell of another domain runs to its
+  end, and two rounds end with the same memory.
+- `child_cannot_escape`: a child holding handles on itself and its
+  parent without the control right is refused with `EACCES` when it
+  widens its egress, promotes itself, moves itself under its parent or
+  its parent under itself, derives a control handle on itself, or asks
+  for a child with wider egress. The host gives it no control handle on
+  itself or its parent, and the tree is unchanged.
+- `image_cache_untouched_by_cells`: a fork, a program from the cell's
+  files and a template's copy leave the images the host keeps loaded,
+  and their order of use, as they were (row 11 of D12).
+  `rhizo_cell::images::Images::keys` exposes that order to the test.
+
 ## D11. Shared file views (phase 3)
 
 `rhizo-fs` keeps one tree per cell, with blocks shared copy-on-write. There

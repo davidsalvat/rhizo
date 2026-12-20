@@ -36,6 +36,12 @@ pub fn drop_images() -> bool {
     PAGES.with(|pages| pages.trim(&mut ImageFrames)) || any
 }
 
+/// The executables kept loaded, in order of use, the most recent last.
+#[cfg(feature = "ktest")]
+pub fn kept_images() -> Vec<rhizo_cell::images::Key> {
+    IMAGES.with(|images| images.keys().collect())
+}
+
 /// The read-only pages of the executables kept loaded, sorted: frames of
 /// public objects, which copies into other domains share (design D21 of
 /// `add-cell-hierarchy`). Gathered on demand, by the rare operations that
