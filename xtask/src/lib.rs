@@ -1245,7 +1245,8 @@ fn ci_q35() -> Result {
         &run,
     )?;
 
-    // q35 is the x86_64 machine whose network card is on PCI.
+    // q35 is the x86_64 machine whose network card is on PCI. Its
+    // in-kernel tests get the memory every other in-kernel test VM gets.
     step("in-kernel tests on qemu-q35 (virtio-pci card)");
     let kernel = build_kernel(Profile::Debug, &["ktest"])?;
     let run = vmm::run(
@@ -1253,6 +1254,7 @@ fn ci_q35() -> Result {
         &Guest::Rhizo(kernel),
         RunOptions {
             network: true,
+            memory_mib: KTEST_MEMORY_MIB,
             ..q35.run_options(test_timeout()?)
         },
     )?;

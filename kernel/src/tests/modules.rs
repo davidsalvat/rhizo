@@ -214,8 +214,8 @@ fn approvals() {
     host.run(|h| h.asleep(parent));
     let agent = spawn(&mut host, "asker", &[b"asks"]);
     let silent = idle(&mut host);
-    // Room for its child only: a second root reserving 64 MiB does not
-    // fit beside the parent's in the 128 MiB VM of the q35 run.
+    // Room for its child only: a root reserves its whole limit, and this
+    // one makes no module.
     let small = Quota {
         memory: 20 * MIB,
         ..limits
