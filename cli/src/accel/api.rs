@@ -309,11 +309,11 @@ impl Engine for Api {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fake_api;
     use super::super::{Broker, Engine};
     use super::*;
     use rhizo_accel::frame::{Header, Reply, Request};
     use rhizo_accel::{Budget, Rights};
+    use xtask::fake_api;
 
     /// Not a real key: the fake checks it, and nothing else ever sees it.
     const KEY: &str = "test-key-not-a-real-secret";
@@ -326,7 +326,7 @@ mod tests {
         Broker<Api>,
         std::sync::Arc<std::sync::Mutex<fake_api::State>>,
     ) {
-        let (url, state) = fake_api::start(KEY, MODEL);
+        let (url, state) = fake_api::start("127.0.0.1", KEY, MODEL).unwrap();
         let api = Api::new(&url, MODEL, KEY.into(), [5; 32], lifetime).unwrap();
         (Broker::new(api), state)
     }
@@ -336,7 +336,7 @@ mod tests {
     }
 
     fn open(broker: &mut Broker<Api>, domain: u32) -> u32 {
-        let model = broker.engine.model();
+        let model = broker.engines[0].model();
         let budget = Budget {
             mem: 0,
             kv_host: 0,
@@ -450,11 +450,11 @@ mod tests {
             r.encode(at(1), &mut bytes);
         }
         assert!(!bytes.windows(KEY.len()).any(|w| w == KEY.as_bytes()));
-        assert!(!format!("{:?}", broker.engine).contains(KEY));
+        assert!(!format!("{:?}", broker.engines[0]).contains(KEY));
         assert_eq!(state.lock().unwrap().auth, vec![format!("Bearer {KEY}")]);
 
         // A wrong key is refused by the provider, and reported as such.
-        let (url, _) = fake_api::start(KEY, MODEL);
+        let (url, _) = fake_api::start("127.0.0.1", KEY, MODEL).unwrap();
         let wrong = Api::new(
             &url,
             MODEL,
@@ -480,9 +480,9 @@ mod tests {
         let (mut broker, state) = gateway(Lifetime::Short);
         let s = open(&mut broker, 1);
         say(&mut broker, 1, s, &LONG.repeat(20));
-        let after_first = broker.engine.prefilled();
+        let after_first = broker.engines[0].prefilled();
         say(&mut broker, 1, s, "next");
-        let second = broker.engine.prefilled() - after_first;
+        let second = broker.engines[0].prefilled() - after_first;
         assert!(
             second < after_first,
             "{second} computed again of {after_first}"
@@ -518,8 +518,11 @@ mod tests {
             (2, 0),
             "domain 2 did not read domain 1's cache"
         );
-        let expected: std::collections::BTreeSet<String> =
-            [broker.engine.cache_key(1), broker.engine.cache_key(2)].into();
+        let expected: std::collections::BTreeSet<String> = [
+            broker.engines[0].cache_key(1),
+            broker.engines[0].cache_key(2),
+        ]
+        .into();
         assert_eq!(st.keys, expected);
         drop(st);
         // Another broker's secret gives other keys.
@@ -530,7 +533,7 @@ mod tests {
             [6; 32],
             Lifetime::Short,
         );
-        assert_ne!(other.unwrap().cache_key(1), broker.engine.cache_key(1));
+        assert_ne!(other.unwrap().cache_key(1), broker.engines[0].cache_key(1));
 
         // Sessions of one domain share its cache.
         let c = open(&mut broker, 1);
@@ -557,7 +560,7 @@ mod tests {
                 },
             )
             .collect();
-        let warmed = broker.engine.prefilled();
+        let warmed = broker.engines[0].prefilled();
         assert!(warmed >= long.len() as u64, "the prefix computed once");
         let answers: Vec<String> = copies
             .iter()
@@ -566,11 +569,82 @@ mod tests {
             .collect();
         let st = state.lock().unwrap();
         assert_eq!((st.writes, st.reads), (1, 10));
-        assert_eq!(st.keys, [broker.engine.cache_key(1)].into());
+        assert_eq!(st.keys, [broker.engines[0].cache_key(1)].into());
         drop(st);
-        let own = (broker.engine.prefilled() - warmed) / 10;
+        let own = (broker.engines[0].prefilled() - warmed) / 10;
         assert!(own < 64, "{own} tokens computed per copy");
         assert!(answers.windows(2).all(|w| w[0] != w[1]), "their own turns");
+    }
+
+    /// One broker serves the fake model and a hosted one (design D8, task
+    /// 3.2): each `Open` goes to the engine whose model it names, sessions
+    /// get the broker's numbers, and a model no engine serves is refused.
+    #[test]
+    fn api_gateway_shares_a_broker_with_other_engines() {
+        use super::super::Fake;
+        let (url, state) = fake_api::start("127.0.0.1", KEY, MODEL).unwrap();
+        let api = Api::new(&url, MODEL, KEY.into(), [5; 32], Lifetime::Short).unwrap();
+        let fake: Box<dyn Engine> = Box::new(Fake::new(1 << 20));
+        let mut broker = Broker::serving(vec![fake, Box::new(api)]);
+        let budget = Budget {
+            mem: 1 << 20,
+            kv_host: 0,
+            time: 0,
+            sessions: 1,
+        };
+        let mut open = |model| {
+            let rights = Rights::INFER;
+            broker.handle(
+                at(1),
+                Request::Open {
+                    model,
+                    rights,
+                    budget,
+                },
+            )
+        };
+        let [Reply::Opened { session: local }] = open(super::super::fake_model())[..] else {
+            panic!("the fake model opens");
+        };
+        let [Reply::Opened { session: hosted }] = open(hosted_model(&url, MODEL))[..] else {
+            panic!("the hosted model opens");
+        };
+        assert_eq!(
+            open(hosted_model(&url, "another-model")),
+            vec![Reply::Failed {
+                session: 0,
+                failure: Failure::NoModel
+            }]
+        );
+        assert_ne!(local, hosted);
+        let params = rhizo_accel::frame::Params {
+            max: 4,
+            temperature: 0,
+            seed: 1,
+        };
+        let turn = |broker: &mut Broker<Box<dyn Engine>>, session| {
+            let tokens = b"Hi".iter().map(|&b| u32::from(b)).collect();
+            broker.handle(at(1), Request::Append { session, tokens });
+            match &broker.handle(at(1), Request::Generate { session, params })[..] {
+                [Reply::Tokens { tokens, .. }, Reply::Charge { .. }] => tokens.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(turn(&mut broker, local).len(), 4);
+        let text: Vec<u8> = turn(&mut broker, hosted).iter().map(|&t| t as u8).collect();
+        assert_eq!(&text, b"answ", "the hosted model answered");
+        assert_eq!(
+            state.lock().unwrap().writes,
+            1,
+            "the fake's turn never reached the API"
+        );
+        let [Reply::Forked { session: copy, .. }] =
+            broker.handle(at(1), Request::Fork { session: hosted })[..]
+        else {
+            panic!("the hosted session forks on its engine");
+        };
+        assert!(![local, hosted].contains(&copy));
+        assert_eq!(turn(&mut broker, copy).len(), 4);
     }
 
     #[test]

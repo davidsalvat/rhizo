@@ -44,29 +44,14 @@ fn main() -> ExitCode {
             Command::AuditVerify => audit_verify(&dir),
             Command::SnapshotUpgrade { input, output } => snapshot_upgrade(&input, &output),
             Command::AccelLs => accel_ls(&dir),
-            Command::AccelServe(serve) => match serve.engine {
-                args::Engine::Fake { mem } => accel::serve(&serve.listen, accel::Fake::new(mem)),
-                args::Engine::Llama { server, model } => {
-                    let model = accel::gguf::read(&model)?;
-                    accel::serve(&serve.listen, accel::llama::Llama::new(&server, model)?)
-                }
-                args::Engine::Api {
-                    server,
-                    model,
-                    key_env,
-                    long,
-                } => {
-                    use accel::api::{Api, Lifetime};
-                    let key = accel::api::key_from_env(&key_env)?;
-                    let lifetime = if long {
-                        Lifetime::Long
-                    } else {
-                        Lifetime::Short
-                    };
-                    let api = Api::new(&server, &model, key, accel::api::secret()?, lifetime)?;
-                    accel::serve(&serve.listen, api)
-                }
-            },
+            Command::AccelServe(serve) => {
+                let engines = serve
+                    .engines
+                    .into_iter()
+                    .map(accel_engine)
+                    .collect::<Result<_, _>>()?;
+                accel::serve(&serve.listen, engines)
+            }
             Command::Run(run) if run.template == "python-agent" => {
                 agent::run(&mut Client::connect(&dir)?, &run)
             }
@@ -384,6 +369,38 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         dir.0.display()
     );
     Ok(())
+}
+
+/// The engine `rhizo accel serve` runs for `engine`.
+fn accel_engine(engine: args::Engine) -> Result<Box<dyn accel::Engine>, String> {
+    Ok(match engine {
+        args::Engine::Fake { mem } => Box::new(accel::Fake::new(mem)),
+        args::Engine::Llama { server, model } => {
+            let model = accel::gguf::read(&model)?;
+            Box::new(accel::llama::Llama::new(&server, model)?)
+        }
+        args::Engine::Api {
+            server,
+            model,
+            key_env,
+            long,
+        } => {
+            use accel::api::{Api, Lifetime};
+            let key = accel::api::key_from_env(&key_env)?;
+            let lifetime = if long {
+                Lifetime::Long
+            } else {
+                Lifetime::Short
+            };
+            Box::new(Api::new(
+                &server,
+                &model,
+                key,
+                accel::api::secret()?,
+                lifetime,
+            )?)
+        }
+    })
 }
 
 /// Registers the fake engine of the VM's broker as accelerator `fake`

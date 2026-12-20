@@ -14,7 +14,7 @@ fn at(domain: u32) -> Header {
 }
 
 fn open<E: Engine>(broker: &mut Broker<E>, domain: u32, rights: Rights, budget: Budget) -> u32 {
-    let model = broker.engine.model();
+    let model = broker.engines[0].model();
     match broker.handle(
         at(domain),
         Request::Open {
@@ -149,7 +149,11 @@ fn accel_sessions_stay_in_their_domain() {
     ] {
         assert_eq!(broker.handle(at(2), request), failed(s, Failure::NoSession));
     }
-    assert_eq!(broker.engine.0.prefilled(), 2, "nothing ran for domain 2");
+    assert_eq!(
+        broker.engines[0].0.prefilled(),
+        2,
+        "nothing ran for domain 2"
+    );
     assert_eq!(
         broker.handle(at(1), Request::Close { session: s }),
         vec![Reply::Closed { session: s }]
@@ -172,7 +176,7 @@ fn accel_generating_needs_infer() {
         broker.handle(at(1), generate(s, 1)),
         failed(s, Failure::Refused)
     );
-    assert_eq!(broker.engine.0.prefilled(), 0);
+    assert_eq!(broker.engines[0].0.prefilled(), 0);
     assert_eq!(
         broker.handle(at(1), Request::Close { session: s }),
         vec![Reply::Closed { session: s }]
@@ -196,7 +200,11 @@ fn accel_sessions_keep_to_their_memory_budget() {
         broker.handle(at(1), generate(s, 2)),
         failed(s, Failure::OverBudget)
     );
-    assert_eq!(broker.engine.0.prefilled(), 3, "refused work is not done");
+    assert_eq!(
+        broker.engines[0].0.prefilled(),
+        3,
+        "refused work is not done"
+    );
     match &broker.handle(at(1), generate(s, 1))[..] {
         [Reply::Tokens { tokens, .. }, Reply::Charge { mem, .. }] => {
             assert_eq!(tokens.len(), 1);
@@ -234,12 +242,12 @@ fn accel_a_lost_device_ends_every_session() {
         open(&mut broker, 2, Rights::INFER, BIG),
     );
     broker.handle(at(1), append(a, &[1, 2]));
-    broker.engine.0.lose_device();
+    broker.engines[0].0.lose_device();
     assert_eq!(
         broker.handle(at(1), generate(a, 1)),
         failed(a, Failure::DeviceLost)
     );
-    broker.engine.0.restart();
+    broker.engines[0].0.restart();
     assert_eq!(
         broker.handle(at(2), generate(b, 1)),
         failed(b, Failure::NoSession)
@@ -248,7 +256,7 @@ fn accel_a_lost_device_ends_every_session() {
     let again = open(&mut broker, 1, Rights::INFER, BIG);
     broker.handle(at(1), append(again, &[1, 2]));
     assert_eq!(broker.handle(at(1), generate(again, 1)).len(), 2);
-    assert_eq!(broker.engine.0.prefilled(), 4);
+    assert_eq!(broker.engines[0].0.prefilled(), 4);
 }
 
 fn tokens(replies: &[Reply]) -> Vec<u32> {
@@ -280,7 +288,7 @@ fn accel_forked_sessions_continue_without_prefill() {
     let context: Vec<u32> = (0..4096).map(|t| t * 7 % 32_000).collect();
     let s = open(&mut broker, 1, Rights::INFER, BIG);
     broker.handle(at(1), append(s, &context));
-    let before = broker.engine.0.prefilled();
+    let before = broker.engines[0].0.prefilled();
     let copies: Vec<u32> = (0..4)
         .map(|_| {
             let (copy, prefilled) = fork(&mut broker, 1, s);
@@ -289,7 +297,7 @@ fn accel_forked_sessions_continue_without_prefill() {
         })
         .collect();
     assert_eq!(
-        broker.engine.0.prefilled(),
+        broker.engines[0].0.prefilled(),
         before,
         "no prefill for the forks"
     );
@@ -298,7 +306,7 @@ fn accel_forked_sessions_continue_without_prefill() {
         .map(|&c| tokens(&broker.handle(at(1), generate(c, 8))))
         .collect();
     assert_eq!(
-        broker.engine.0.prefilled(),
+        broker.engines[0].0.prefilled(),
         before,
         "generation is not prefill"
     );
@@ -335,7 +343,7 @@ fn accel_forks_keep_to_domains_rights_and_memory() {
         broker.handle(at(1), Request::Fork { session: stats }),
         failed(stats, Failure::Refused)
     );
-    assert_eq!(broker.engine.0.prefilled(), 2);
+    assert_eq!(broker.engines[0].0.prefilled(), 2);
 }
 
 /// Against the pinned `llama-server` and tiny model, with `RHIZO_LLAMA`
@@ -382,22 +390,22 @@ fn accel_llama_server_reuses_its_prompt_cache() {
         other => panic!("{other:?}"),
     };
     assert_eq!(first.len(), 8);
-    assert_eq!(broker.engine.prefilled(), prompt.len() as u64);
+    assert_eq!(broker.engines[0].prefilled(), prompt.len() as u64);
 
     // The next turn prefills only what the server's cache lacks.
     broker.handle(at(1), append(s, &[300, 301]));
     assert_eq!(broker.handle(at(1), generate(s, 4)).len(), 2);
-    let turn = broker.engine.prefilled() - prompt.len() as u64;
+    let turn = broker.engines[0].prefilled() - prompt.len() as u64;
     assert!(turn <= 3, "{turn} tokens prefilled for a 2-token turn");
 
     // A fork of `s` prefills only its own turn: the server's cache holds
     // the shared context; and it answers as its source would.
     let (copy, prefilled) = fork(&mut broker, 1, s);
     assert_eq!(prefilled, 0);
-    let before = broker.engine.prefilled();
+    let before = broker.engines[0].prefilled();
     broker.handle(at(1), append(copy, &[302]));
     let forked = tokens(&broker.handle(at(1), generate(copy, 4)));
-    let turn = broker.engine.prefilled() - before;
+    let turn = broker.engines[0].prefilled() - before;
     assert!(
         turn <= 2,
         "{turn} tokens prefilled for a 1-token turn of a fork"

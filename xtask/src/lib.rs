@@ -19,6 +19,7 @@ mod demo;
 mod deps;
 mod differential;
 mod dynamic;
+pub mod fake_api;
 pub mod hostnet;
 mod packages;
 mod parts;
