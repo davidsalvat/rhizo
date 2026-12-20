@@ -429,6 +429,14 @@ not), and the KV for those tokens.
     (D7): about 21 ms per GiB over PCIe Gen5, 2.4 ms per GiB over NVLink
     at 450 GB/s, under 1 ms per GiB inside one device at HBM speed
     (derived), still far below re-prefill.
+  - What the engines of phase A do (task 2.2): the fake forks through
+    export and import (its KV records restored into a new session,
+    nothing prefilled); `llama-server` has no sequence copy over HTTP,
+    so the copy takes the source's tokens and the server's prompt cache
+    serves their KV to its next request, which computes only what
+    follows; a hosted model's copy joins its source's fork family (D8).
+  - The `Forked` reply says how many tokens the broker computed again to
+    make the copy (0 for all three).
 - **Suspend.** The cell's sessions stay open in the broker until memory
   pressure or the tier policy evicts them; evicted KV moves to the
   cell's frames (D7). Resume finds them in the engine or imports them.
@@ -596,8 +604,20 @@ What phase C's first step does (task 3.1):
   operator names (`--api-key-env`). It never appears on a command line,
   in a frame, or in the broker's debug output. The per-domain cache key
   is the SHA-256 of a secret the broker draws at start and the domain.
-  The secret lasts as long as the broker; task 3.2 derives keys per fork
-  family as well.
+  The secret lasts as long as the broker. Keys stay per domain, not per
+  fork family (task 2.2): sessions of one domain may share a prefix
+  (D5), and a key per family would make two families of a domain write
+  the same prefix twice; the family keeps its route and breakpoints.
+- **Fork points as breakpoints** (task 2.2). The OpenAI shape has no
+  breakpoint field, so the broker ends a message at each fork point of
+  the session's family and marks it with `cache_control`
+  (`{"type": "ephemeral"}`, as Anthropic and OpenRouter take it); a
+  provider caching automatically ignores the mark. The first fork at a
+  new fork point, when the source's context ends on the user's turn,
+  sends that context once with `max_tokens` 1 and the mark: the shared
+  prefix is written before the copies run, since copies sent at once
+  would each miss and each write it. The fake API server writes only
+  marked prefixes when a request marks some.
 - **Plain HTTP for now.** The broker's HTTP client is the one from 1.3:
   `http://` only, enough for the fake API server and for a local
   TLS-terminating proxy. Reaching a provider over HTTPS directly needs a

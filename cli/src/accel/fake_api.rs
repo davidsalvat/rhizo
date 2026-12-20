@@ -1,7 +1,8 @@
 //! A fake hosted-model API for the gateway's tests (design D8): an
 //! OpenAI-compatible `/v1/chat/completions` endpoint with a prefix cache
-//! like a provider's. Cached prefixes end on message boundaries, are
-//! kept per `prompt_cache_key`, and live for their `prompt_cache_retention`
+//! like a provider's. Cached prefixes end on message boundaries (only on
+//! the messages marked with `cache_control` when a request marks some,
+//! as explicit breakpoints are), are kept per `prompt_cache_key`, and live for their `prompt_cache_retention`
 //! on a clock the test moves by hand. A hit refreshes the lifetime, as
 //! providers do. Its answers are deterministic and count bytes as tokens.
 
@@ -114,15 +115,20 @@ impl State {
             .unwrap_or_default()
             .to_string();
         self.keys.insert(key.clone());
-        // The prompt's prefixes that end on a message boundary.
+        // The prompt's prefixes that end on a message boundary, or on a
+        // marked one if any is.
+        let messages = request["messages"].as_array().cloned().unwrap_or_default();
+        let marked = messages.iter().any(|m| m.get("cache_control").is_some());
         let mut prefixes = Vec::new();
         let mut prompt = String::new();
-        for m in request["messages"].as_array().into_iter().flatten() {
+        for m in &messages {
             prompt.push_str(m["role"].as_str().unwrap_or_default());
             prompt.push('\0');
             prompt.push_str(m["content"].as_str().unwrap_or_default());
             prompt.push('\0');
-            prefixes.push(prompt.clone());
+            if !marked || m.get("cache_control").is_some() {
+                prefixes.push(prompt.clone());
+            }
         }
         let now = self.now;
         let hit = prefixes

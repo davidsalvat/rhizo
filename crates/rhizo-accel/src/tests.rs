@@ -42,6 +42,7 @@ fn request() -> impl Strategy<Value = Request> {
             }
         ),
         any::<u32>().prop_map(|session| Request::Close { session }),
+        any::<u32>().prop_map(|session| Request::Fork { session }),
     ]
 }
 
@@ -77,6 +78,8 @@ fn reply() -> impl Strategy<Value = Reply> {
             }
         }),
         any::<u32>().prop_map(|session| Reply::Closed { session }),
+        (any::<u32>(), any::<u64>())
+            .prop_map(|(session, prefilled)| Reply::Forked { session, prefilled }),
         (any::<u32>(), failure()).prop_map(|(session, failure)| Reply::Failed { session, failure }),
     ]
 }
@@ -152,6 +155,43 @@ fn frames_follow_one_another_on_a_stream() {
     let (_, second, rest) = Reply::decode(&stream[used..]).unwrap();
     assert_eq!(used + rest, stream.len());
     assert!(matches!(second, Reply::Tokens { done: true, .. }));
+}
+
+/// Version 2's fork and its reply, byte for byte; a fork in a version 1
+/// frame is another protocol's.
+#[test]
+fn a_fork_and_its_reply_are_fixed() {
+    let h = Header { id: 7, domain: 3 };
+    let mut fork = Vec::new();
+    Request::Fork { session: 9 }.encode(h, &mut fork);
+    assert_eq!(
+        fork,
+        [
+            b"RA".as_slice(),
+            &[2, 5, 7, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 9, 0, 0, 0]
+        ]
+        .concat()
+    );
+    let mut forked = Vec::new();
+    Reply::Forked {
+        session: 10,
+        prefilled: 0,
+    }
+    .encode(h, &mut forked);
+    assert_eq!(forked[3], 0x86);
+    assert_eq!(
+        &forked[frame::HEADER_LEN..],
+        &[10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+    fork[2] = 1;
+    assert_eq!(Request::decode(&fork), Err(frame::Error::Foreign));
+    // A fork's payload is its session alone.
+    let mut short = Vec::new();
+    Request::Close { session: 9 }.encode(h, &mut short);
+    short[3] = 0x05;
+    short[12..16].copy_from_slice(&3u32.to_le_bytes());
+    short.pop();
+    assert_eq!(Request::decode(&short), Err(frame::Error::Malformed));
 }
 
 #[test]

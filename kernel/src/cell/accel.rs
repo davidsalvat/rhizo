@@ -191,7 +191,8 @@ impl Link {
                 s.busy &= !done;
             }
             Reply::Charge { mem, .. } => s.held = mem,
-            Reply::Closed { .. } => {}
+            // The kernel sends no fork yet.
+            Reply::Closed { .. } | Reply::Forked { .. } => {}
             Reply::Failed { failure, .. } => {
                 let e = errno(failure);
                 if s.opening {
