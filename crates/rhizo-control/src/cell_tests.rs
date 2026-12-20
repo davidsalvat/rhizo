@@ -299,7 +299,7 @@ fn request() -> impl Strategy<Value = CellRequest> {
             bytes(),
             bytes(),
             limits(),
-            proptest::option::of(modules())
+            proptest::option::of(modules().prop_map(alloc::boxed::Box::new))
         )
             .prop_map(|(module, version, label, limits, delegate)| {
                 CellRequest::Add(Add {
@@ -520,7 +520,7 @@ fn add_delegate_is_an_addition_to_version_5() {
     );
 
     let with = Add {
-        delegate: Some(delegate()),
+        delegate: Some(alloc::boxed::Box::new(delegate())),
         ..add()
     };
     let new = CellRequest::Add(with.clone()).encode(8);

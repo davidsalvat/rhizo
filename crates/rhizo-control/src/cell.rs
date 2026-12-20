@@ -20,6 +20,7 @@
 use super::{
     Egress, Error, HEADER_LEN, Limits, MAGIC, OnParentEnd, Reader, VERSION, Writer, rights,
 };
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 /// Frame kinds of a cell's requests and of their replies.
@@ -147,8 +148,10 @@ pub struct Add {
     /// A module policy delegated to the module (design D3a), its budget
     /// on top of `limits`; `None`: the empty one. Encoded last, and only
     /// when present, so the frame of an add without one is the same as
-    /// before the section (an addition to version 5).
-    pub delegate: Option<Modules>,
+    /// before the section (an addition to version 5). Boxed: inline, it
+    /// made the kernel's spawn path cost more instructions
+    /// (`cell.child_spawn_insns`).
+    pub delegate: Option<Box<Modules>>,
 }
 
 /// A module policy (design D3 of `add-cell-modules`): a budget, who
@@ -581,7 +584,7 @@ fn read(kind: u8, r: &mut Reader<'_>) -> Result<CellRequest, Error> {
             limits: r.limits()?,
             delegate: match r.0.is_empty() {
                 true => None,
-                false => Some(r.modules()?),
+                false => Some(Box::new(r.modules()?)),
             },
         }),
         kind::APPROVALS => CellRequest::Approvals,
