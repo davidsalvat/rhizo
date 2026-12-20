@@ -1493,12 +1493,14 @@ fn tree_state_round_trip() {
     assert_eq!(again, loaded);
 }
 
-/// Recording a node's largest policies (egress, ceiling and, version 14,
-/// module policy) and label in a snapshot (`set_tree`,
-/// once a cell is suspended) rewrites its tree section in place: the
-/// buffer that holds its pages is never grown, which would copy them all
-/// and leave the kernel heap holding the snapshot twice (a Node.js cell
-/// with an egress rule then ran out of memory on export).
+/// Recording a node's largest policies (egress and ceiling) and label in
+/// a snapshot (`set_tree`, once a cell is suspended) rewrites its tree
+/// section in place: the buffer that holds its pages is not grown, which
+/// would copy them all and leave the kernel heap holding the snapshot
+/// twice (a Node.js cell with an egress rule then ran out of memory on
+/// export). The largest module policy (version 14), which few cells have
+/// and which every snapshot keeping room for cost too much memory, grows
+/// it by exactly what it needs, never to twice its size.
 #[test]
 fn the_largest_tree_section_is_written_in_place() {
     use rhizo_cap::limits::{LABEL_MAX, MODULE_ENTRIES_MAX, RULES_MAX};
@@ -1549,17 +1551,23 @@ fn the_largest_tree_section_is_written_in_place() {
         children: 1,
         ..Budget::ZERO
     };
-    let spec = rhizo_cap::Spec {
+    let without = rhizo_cap::Spec {
         egress: Egress::rules(&rules(80)).unwrap(),
         ceiling: Some(Egress::rules(&rules(81)).unwrap()),
         label: Label::new(&[b'a'; LABEL_MAX]).unwrap(),
-        modules: Policy::new(budget, Approver::Parent, &entries).unwrap(),
         ..rhizo_cap::Spec::default()
     };
     let at = snap.bytes.as_ptr();
-    snap.set_tree(&spec);
+    snap.set_tree(&without);
     assert_eq!(snap.bytes.as_ptr(), at, "rewritten in place");
+    assert_eq!(snap.bytes.len() - snap.tree_at(), tree::ROOM);
+    let spec = rhizo_cap::Spec {
+        modules: Policy::new(budget, Approver::Parent, &entries).unwrap(),
+        ..without
+    };
+    snap.set_tree(&spec);
     assert_eq!(snap.bytes.len() - snap.tree_at(), tree::SECTION_MAX);
+    assert_eq!(snap.bytes.capacity(), snap.bytes.len(), "grown exactly");
     let loaded = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
     assert_eq!(loaded.tree().spec, spec);
 }

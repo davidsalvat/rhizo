@@ -902,10 +902,16 @@ the same way already.
     authority.
   - The tree section is rewritten in place when the host records the
     node's policies (`set_tree`), so every capture keeps room for the
-    largest section, now about 12 KiB instead of 2.7 KiB: the most
-    entries (64) with the longest labels. The room is capacity, not
-    zeroed, so suspends cost no more (zeroing it cost about 1,400
-    instructions each, `cell.crowded_suspend_insns` +1.7 %).
+    largest section without a module policy (about 2.7 KiB, as before
+    version 14). The room is capacity, not zeroed, so suspends cost no
+    more (zeroing it cost about 1,400 instructions each,
+    `cell.crowded_suspend_insns` +1.7 %). A module policy, which few cells
+    have, grows the snapshot's bytes by exactly what it needs (at most
+    about 10 KiB: the most entries, 64, with the longest labels), copying
+    them once on that suspend. Room for the largest policy in every
+    snapshot cost the laptop scenario's 45 cells about 400 KiB
+    (`laptop.memory_bytes` +5.6 %, issue #240), decided by the
+    coordinator.
 - A module child is an ordinary child cell, carved from its agent's
   module budget. It always cascades: the agent's capabilities end with it
   (D3, in the tree).

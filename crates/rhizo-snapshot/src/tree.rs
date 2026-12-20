@@ -48,16 +48,17 @@ const ASK: u8 = 1;
 const EGRESS_GRANTED: u8 = 2;
 const UNSIGNED: u8 = 4;
 
-/// The most bytes a section takes, its length included: every rule of an
-/// egress policy and a ceiling, the longest label, every wipe range and
-/// the most module entries, with the longest labels.
-pub(crate) const SECTION_MAX: usize = 8
-    + FIXED
-    + 2 * RULES_MAX * RULE
-    + LABEL_MAX
-    + rhizo_cell::space::MAX_WX_RANGES * 16
-    + BUDGET
-    + MODULE_ENTRIES_MAX * (ENTRY + 2 * LABEL_MAX);
+/// The most bytes a section without a module policy takes, its length
+/// included: every rule of an egress policy and a ceiling, the longest
+/// label and every wipe range. Every capture keeps this room, so that
+/// recording a node's policies rewrites the section in place.
+pub(crate) const ROOM: usize =
+    8 + FIXED + 2 * RULES_MAX * RULE + LABEL_MAX + rhizo_cell::space::MAX_WX_RANGES * 16;
+
+/// The most bytes a section takes: [`ROOM`] and the most module entries,
+/// with the longest labels.
+#[cfg(test)]
+pub(crate) const SECTION_MAX: usize = ROOM + BUDGET + MODULE_ENTRIES_MAX * (ENTRY + 2 * LABEL_MAX);
 
 /// A cell's place in the tree as a snapshot keeps it, with what tells its
 /// copies apart (design D22).
@@ -110,7 +111,9 @@ pub(crate) fn encode(t: &TreeState, out: &mut Vec<u8>) {
         }
     };
     let len = FIXED + (er.len() + cr.len()) * RULE + label.len() + t.wiped.len() * 16 + module_len;
-    out.reserve(8 + len);
+    // Exactly: a snapshot's bytes grow only past [`ROOM`], by what the
+    // module policy needs, never to twice their size.
+    out.reserve_exact(8 + len);
     out.extend_from_slice(&(len as u64).to_le_bytes());
     let l = s.limits;
     out.extend_from_slice(&l.memory.to_le_bytes());
