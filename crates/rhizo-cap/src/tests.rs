@@ -504,7 +504,8 @@ fn labels_and_weights_are_checked() {
 
 /// Design D17: an exclusive CPU set belongs to a root; a root moved under
 /// a parent of another domain leaves its set and runs on that domain's
-/// CPUs, and keeps none if it is made a root again.
+/// CPUs, and keeps none if it is made a root again, unless it is given
+/// one there; a cell under a parent is given none.
 #[test]
 fn exclusive_sets_stay_with_roots() {
     let mut t = Tree::new();
@@ -517,9 +518,16 @@ fn exclusive_sets_stay_with_roots() {
     assert_eq!(t.get(2).unwrap().cpus(), 0b1100);
     t.reparent(2, 1, Actor::Host, &none, &mut fresh()).unwrap();
     assert_eq!(t.get(2).unwrap().cpus(), 0, "in domain 1 now");
+    assert_eq!(t.set_cpus(2, 0b11), Err(Error::Invalid), "not a root");
     t.reparent(2, HOST, Actor::Host, &none, &mut fresh())
         .unwrap();
     assert_eq!(t.get(2).unwrap().cpus(), 0);
+    t.set_cpus(2, 0b110).unwrap();
+    assert_eq!(t.get(2).unwrap().cpus(), 0b110);
+    assert_eq!(t.get(1).unwrap().cpus(), 0, "no other root's");
+    t.set_cpus(2, 0).unwrap();
+    assert_eq!(t.get(2).unwrap().cpus(), 0);
+    assert_eq!(t.set_cpus(9, 0b110), Err(Error::NotFound));
     t.check().unwrap();
 }
 

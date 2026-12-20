@@ -29,7 +29,9 @@ fn audit_records_are_messages_of_version_4_only() {
     let found = frames(&message.encode(0));
     assert_eq!(Message::decode(&found[0]), Ok(message.clone()));
     let old = host_frames(&message.encode_as(PREVIOUS, 0));
-    assert_eq!(Message::decode(&old[0]), Err(Error::UnknownKind));
+    assert_eq!(Message::decode(&old[0]), Ok(message.clone()));
+    let older = host_frames(&message.encode_as(3, 0));
+    assert_eq!(Message::decode(&older[0]), Err(Error::Version));
     let mut bad = message.encode(0);
     bad[HEADER_LEN + 16] = 99; // no such kind of record
     assert_eq!(Message::decode(&frames(&bad)[0]), Err(Error::Malformed));
@@ -48,6 +50,9 @@ fn audit_kinds_have_names_and_codes() {
     assert!(Kind::Egress.is_denial() && Kind::Publish.is_denial() && Kind::Auth.is_denial());
     assert_eq!(Kind::parse("auth-refused"), Some(Kind::Auth));
     assert!(!Kind::Attested.is_denial() && !Kind::Created.is_denial());
+    for kind in [Kind::Asked, Kind::Approved, Kind::Refused] {
+        assert!(!kind.is_denial(), "{kind:?} is no denial");
+    }
     assert_eq!(Kind::parse("nothing"), None);
 }
 

@@ -114,6 +114,8 @@ const REPARENT: u8 = 0x25;
 const PROMOTE: u8 = 0x26;
 const ADD: u8 = 0x27;
 const APPROVALS: u8 = 0x28;
+/// The control protocol's version, in every frame (`rhizo_control::VERSION`).
+const VERSION: u8 = 5;
 const ANSWER: u8 = 0x29;
 
 /// Prints `what`, `n` in decimal and a newline.
@@ -217,7 +219,7 @@ fn recv_fds(fd: usize, buf: &mut [u8]) -> (isize, [u32; 4], usize) {
 /// `done`), and the descriptors it brought.
 fn reply(k: usize) -> (isize, [u32; 4], usize) {
     let (n, buf, fds, got) = reply_frame(k);
-    check(n >= 12 && buf[..3] == [1, b'Z', 4], "a reply frame");
+    check(n >= 12 && buf[..3] == [1, b'Z', VERSION], "a reply frame");
     (errno_of(&buf), fds, got)
 }
 
@@ -252,7 +254,7 @@ fn ask(k: usize, kind: u8, payload: &[u8], fds: &[u32]) -> (isize, [u32; 4], usi
 /// Sends request `kind` with `payload` and the descriptors `fds` on `k`.
 fn send(k: usize, kind: u8, payload: &[u8], fds: &[u32]) {
     let mut frame = [0u8; 256];
-    frame[..4].copy_from_slice(&[1, b'Z', 4, kind]);
+    frame[..4].copy_from_slice(&[1, b'Z', VERSION, kind]);
     frame[4..8].copy_from_slice(&7u32.to_le_bytes());
     frame[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     frame[12..12 + payload.len()].copy_from_slice(payload);
@@ -698,7 +700,7 @@ fn asked(fd: usize) -> u32 {
         [fd, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0],
     );
     check(
-        n > 12 && buf[..4] == [1, b'Z', 4, 0x30],
+        n > 12 && buf[..4] == [1, b'Z', VERSION, 0x30],
         "an approval request",
     );
     let id = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);

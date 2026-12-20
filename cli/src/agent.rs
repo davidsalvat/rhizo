@@ -38,12 +38,8 @@ pub fn guest_endpoint(url: &str, vmm: Vmm) -> Result<String, String> {
 /// Where an agent goes (spec `control-plane`): a root with egress `model`,
 /// the model endpoint `endpoint` (`IP:PORT`) and nothing else, as `rhizo
 /// chat` and the agent templates pass `--egress model` themselves; the
-/// endpoint is carved out of the deny floor if it is not yet. A kernel of
-/// protocol 3 has no egress: the root it makes every cell.
+/// endpoint is carved out of the deny floor if it is not yet.
 pub fn agent_placement(client: &mut Client, endpoint: &str) -> Result<Placement, String> {
-    if !client.current() {
-        return Ok(Placement::root());
-    }
     let model = model_endpoint(client, endpoint)?;
     Ok(Placement {
         egress: Egress::Rules(vec![model]),

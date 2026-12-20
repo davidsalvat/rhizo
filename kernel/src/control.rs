@@ -463,7 +463,22 @@ impl Server {
             Request::KillTree(target) => self.kill_tree(target),
             Request::SuspendTree(target) => self.suspend_tree(target),
             Request::ResumeTree(target) => self.resume_tree(target),
-            Request::Reparent { cell, to } => self.reparent(cell, to),
+            Request::Reparent { cell, to, cpus } => self.reparent(cell, to, cpus),
+            Request::Approvals => {
+                let waiting = self.host.host_approvals().into_iter();
+                let rows = waiting.map(|(n, a)| {
+                    let cell = self.host_id(a.cell);
+                    (n, rhizo_control::cell::Approval { cell, ..a })
+                });
+                Ok(Body::Approvals(rows.collect()))
+            }
+            Request::Answer { id: n, approve } => match self.host.answer_approval(n, approve) {
+                true => Ok(Body::None),
+                false => Err((
+                    Error::Invalid,
+                    format!("no add waits for the operator as approval {n}"),
+                )),
+            },
             Request::Policy {
                 cell,
                 egress,
@@ -1141,6 +1156,8 @@ fn about(request: &Request) -> (&'static str, u32) {
         Request::Grant { to, .. } => ("grant to", *to),
         Request::Revoke(_) => ("revoke", 0),
         Request::Grants(cell) => ("grants of", *cell),
+        Request::Approvals => ("approvals", 0),
+        Request::Answer { .. } => ("answer", 0),
         Request::List => ("list", 0),
         Request::Stats => ("stats", 0),
         Request::Shutdown => ("shutdown", 0),
@@ -1186,7 +1203,12 @@ fn administered(request: &Request) -> Option<(Kind, String)> {
             }),
             placement,
         ),
-        Request::Reparent { to: 0, .. } => Some((Kind::Moved, String::from("made a root"))),
+        Request::Reparent { to: 0, cpus: 0, .. } => {
+            Some((Kind::Moved, String::from("made a root")))
+        }
+        Request::Reparent { to: 0, cpus, .. } => {
+            Some((Kind::Moved, format!("made a root, CPUs {cpus:#x}")))
+        }
         Request::Reparent { to, .. } => Some((Kind::Moved, format!("moved under cell {to}"))),
         Request::Policy {
             egress, ceiling, ..

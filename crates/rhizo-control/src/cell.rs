@@ -207,12 +207,28 @@ impl Approval {
     /// The frame of this approval request, numbered `id`.
     pub fn encode(&self, id: u32) -> Vec<u8> {
         let mut w = Writer::default();
+        self.write(&mut w);
+        super::encode_frame(kind::APPROVAL, id, &w.0)
+    }
+
+    /// Its fields, as the frame and the host's list of approvals carry
+    /// them.
+    pub(crate) fn write(&self, w: &mut Writer) {
         w.u32(self.cell)
             .bytes(&self.label)
             .bytes(&self.module)
             .bytes(&self.version)
             .egress(&self.egress);
-        super::encode_frame(kind::APPROVAL, id, &w.0)
+    }
+
+    pub(crate) fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
+        Ok(Approval {
+            cell: r.u32()?,
+            label: r.bytes()?,
+            module: r.bytes()?,
+            version: r.bytes()?,
+            egress: r.egress()?,
+        })
     }
 
     /// The approval request in `message`, one whole frame, with its
@@ -223,13 +239,7 @@ impl Approval {
             return Err(Error::UnknownKind);
         }
         let mut r = Reader(payload);
-        let a = Approval {
-            cell: r.u32()?,
-            label: r.bytes()?,
-            module: r.bytes()?,
-            version: r.bytes()?,
-            egress: r.egress()?,
-        };
+        let a = Approval::read(&mut r)?;
         r.end()?;
         Ok((id, a))
     }
@@ -536,4 +546,4 @@ impl CellReply {
 
 #[cfg(test)]
 #[path = "cell_tests.rs"]
-mod cell_requests;
+pub(crate) mod cell_requests;
