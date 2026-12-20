@@ -194,6 +194,10 @@ publishable numbers will come from a dedicated machine. Every metric,
 environment and baseline is described in
 [`bench/README.md`](../bench/README.md).
 
+The same agent taken through cold start, suspend, resume and fork, once
+as a cell and once as a Firecracker microVM with VM snapshots, is compared
+in [`comparison.md`](comparison.md), losses included.
+
 Two reference workloads run the kernel the way its two kinds of users will
 ([`bench/README.md`](../bench/README.md#reference-workloads)), on every VMM of
 the same run:
