@@ -1600,6 +1600,14 @@ fn build_c_cells(out: &Path) -> Result {
         .filter(|p| p.extension().is_some_and(|x| x == "c"))
         .collect();
     sources.sort();
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    // A header (`rhizo_mod.h`) is part of every program that includes it.
+    let header = std::fs::read_dir(&src)
+        .map_err(|e| format!("cannot read {}: {e}", src.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "h"))
+        .filter_map(|p| modified(&p))
+        .max();
     let cc = c_compiler();
     for source in sources {
         let name = source
@@ -1608,8 +1616,7 @@ fn build_c_cells(out: &Path) -> Result {
             .to_string_lossy()
             .into_owned();
         let target = out.join(&name);
-        let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-        if modified(&target).is_some() && modified(&target) >= modified(&source) {
+        if modified(&target).is_some() && modified(&target) >= modified(&source).max(header) {
             continue;
         }
         let command = format!(

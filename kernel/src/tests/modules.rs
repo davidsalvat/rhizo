@@ -12,6 +12,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(root_adds_need_the_operator),
     ktest_case!(module_child_asks_its_agent),
     ktest_case!(delegated_grandchildren),
+    ktest_case!(exec_module),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -625,4 +626,82 @@ fn delegations() {
     assert!(host.drop_template(coder));
     assert!(host.drop_template(echo));
     assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-modules`, "Modules are connected child cells", with the
+/// `exec` interface (task 1.4, design D1): `exec_wc`, a command linked
+/// with `rhizo_mod.h`'s server, frozen after its warm-up, is loaded as
+/// module `wc`. An agent running `rhizo-mod` adds it and sends three
+/// requests: standard input; a file the request writes and one missing
+/// (status 1, its error on standard error, the run count kept from the
+/// first run); and a message that is no request. Everything comes back
+/// when they end.
+fn exec_module() {
+    runs_wc();
+    let before = memory_balance();
+    runs_wc();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// One round of [`exec_module`].
+fn runs_wc() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let wc = spawn(&mut host, "exec_wc", &[b"--rhizo-serve"]);
+    host.run_to_pause(wc, b"warm", Pause::Waits)
+        .unwrap_or_else(|why| panic!("{why}"));
+    assert!(host.freeze(wc));
+    let room = Limits {
+        memory: 8 * MIB,
+        cpu_ns: 10_000_000_000,
+        ..MIN
+    };
+    host.load_module(wc, b"wc", b"1.0", false, Egress::None, room)
+        .expect("a module");
+    let agent = spawn(
+        &mut host,
+        "rhizo-mod",
+        &[
+            b"add",
+            b"wc@1",
+            b"w",
+            br#"{"id": 1, "argv": ["wc"], "stdin": "a b\nc\n"}"#,
+            br#"{"id": 2, "argv": ["wc", "f.txt", "nope"], "files": {"f.txt": "x y z"}}"#,
+            b"[",
+        ],
+    );
+    let limits = Quota {
+        memory: 64 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(agent, limits, 2));
+    let budget = Budget {
+        children: 1,
+        memory: 16 * MIB,
+        sockets: 4,
+        ..TWO
+    };
+    let entries = [entry(b"wc", b"1", None)];
+    let policy = Policy::new(budget, Approver::Host, &entries).expect("a policy");
+    host.set_modules(agent, policy).expect("its policy");
+    host.grant_kernel(agent, kernel::MODULES)
+        .expect("kernel endpoint");
+    host.run(|h| h.finished(agent).is_some());
+    let (ending, out) = ended(&host, agent);
+    assert_eq!(ending, Ending::Exit(0), "{out}");
+    let replies = out.strip_prefix("added ").and_then(|o| o.split_once('\n'));
+    assert_eq!(
+        replies.map(|(_, r)| r),
+        Some(concat!(
+            r#"{"id": 1, "stdout": "run 1\n2 3 6\n", "stderr": "", "status": 0}"#,
+            "\n",
+            r#"{"id": 2, "stdout": "run 2\n0 3 5 f.txt\n", "stderr": "wc: nope: cannot open\n", "status": 1}"#,
+            "\n",
+            r#"{"id": null, "error": "not a request"}"#,
+            "\n",
+        )),
+        "{out}"
+    );
+    host.run(|_| false);
 }
