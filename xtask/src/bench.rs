@@ -58,6 +58,9 @@ pub struct Options {
     /// With `update_baseline`: create this runner class's baselines instead
     /// of the default ones (change `bench-runner-class`).
     pub class: Option<String>,
+    /// Learn this runner class's baselines and tight gates from several
+    /// runs on it, one per `--from` (change `bench-class-gates`).
+    pub learn_class: Option<String>,
     pub readme: bool,
     pub reference: bool,
     /// Also count instructions under QEMU with `-icount` (spec `profiling`).
@@ -88,6 +91,7 @@ impl Default for Options {
             check: false,
             update_baseline: false,
             class: None,
+            learn_class: None,
             readme: false,
             reference: true,
             icount: true,
@@ -134,6 +138,7 @@ impl Options {
                 "--check" => o.check = true,
                 "--update-baseline" => o.update_baseline = true,
                 "--class" => o.class = Some(value("--class")?),
+                "--learn-class" => o.learn_class = Some(value("--learn-class")?),
                 "--readme" => o.readme = true,
                 "--no-reference" => o.reference = false,
                 "--no-icount" => o.icount = false,
@@ -180,6 +185,14 @@ impl Options {
         }
         if o.class.is_some() && !o.update_baseline {
             return Err("--class only goes with --update-baseline".into());
+        }
+        if o.learn_class.is_some()
+            && (o.check || o.update_baseline || o.readme || o.from.len() < LEARN_RUNS)
+        {
+            return Err(format!(
+                "--learn-class takes at least {LEARN_RUNS} runs (`--from` each), and goes \
+                 without --check, --update-baseline and --readme"
+            ));
         }
         if o.cpus != 1 && (o.check || o.update_baseline) {
             // The baselines hold the server run on 1 CPU.
@@ -470,6 +483,25 @@ fn tsc_mhz(log: &str) -> Option<f64> {
 
 /// Entry point for `cargo xtask bench`.
 pub fn cmd(opts: &Options) -> Result {
+    if let Some(class) = &opts.learn_class {
+        let runs = opts
+            .from
+            .iter()
+            .map(|p| load_results(p))
+            .collect::<Result<Vec<_>>>()?;
+        let mut baseline = load_baseline()?;
+        learn_class(&mut baseline, &opts.env, class, &runs)?;
+        let text = serde_json::to_string_pretty(&baseline).expect("serializable");
+        fs::write(baseline_path(), text + "\n")
+            .map_err(|e| format!("cannot write baseline: {e}"))?;
+        report::text(&format!(
+            "runner class `{class}` learned from {} runs into `{}` in {BASELINE}: a baseline \
+             change, which needs the owner's approval in its pull request",
+            runs.len(),
+            opts.env
+        ));
+        return Ok(());
+    }
     let results = match opts.from.split_first() {
         Some((first, rest)) => {
             let mut results = load_results(first)?;
@@ -1815,8 +1847,15 @@ fn threshold_pct(baseline: &Value, env: &str, m: &Metric) -> f64 {
     } else if m.vmm.as_deref().is_some_and(|v| v.ends_with("-icount")) {
         t["instructions"].as_f64().unwrap_or(2.0)
     } else {
-        t["timing"][env].as_f64().unwrap_or(50.0)
+        timing_threshold_pct(baseline, env)
     }
+}
+
+/// The timing threshold of `env`, in percent.
+fn timing_threshold_pct(baseline: &Value, env: &str) -> f64 {
+    baseline["thresholds_pct"]["timing"][env]
+        .as_f64()
+        .unwrap_or(50.0)
 }
 
 /// Whether the metric stored under `key` (`name/guest/vmm`) is a timing
@@ -1834,15 +1873,19 @@ fn is_timing_key(key: &str) -> bool {
 pub enum Comparison {
     /// The baselines of its runner class, `classes.<env>.<class>`.
     Class(String),
-    /// The default baselines: its class has none (the model, or why it is
-    /// not known).
+    /// None: the environment has classes and the run's has none (the
+    /// model, or why it is not known); timings are recorded, not gated
+    /// (change `bench-class-gates`).
     Unknown(String),
+    /// The default baselines: the environment holds no runner classes.
+    Default,
 }
 
 impl Comparison {
     /// The run's class against the classes stored for `env`.
     pub fn of(baseline: &Value, env: &str, results: &Results) -> Self {
         match &results.runner {
+            _ if !baseline["classes"][env].is_object() => Self::Default,
             Some(r) if baseline["classes"][env][r.class()].is_object() => Self::Class(r.class()),
             Some(r) if !r.model_name.is_empty() => Self::Unknown(r.model_name.clone()),
             _ => Self::Unknown("not recorded".into()),
@@ -1856,7 +1899,10 @@ impl Comparison {
                 format!("runner class `{class}`: timings compared against its own baselines")
             }
             Self::Unknown(model) => {
-                format!("unknown runner class: {model}; compared against the default class")
+                format!("unknown runner class: {model}; timings recorded, not gated")
+            }
+            Self::Default => {
+                "no runner classes in this environment: timings compared against its default".into()
             }
         }
     }
@@ -1907,7 +1953,200 @@ pub fn invalid_class_entries(baseline: &Value, env: &str) -> Vec<String> {
             }
         }
     }
+    let wide = timing_threshold_pct(baseline, env);
+    for (class, gates) in baseline["class_gates"][env]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        let values = &classes.get(class).cloned().unwrap_or_default();
+        for (name, pct) in gates.as_object().into_iter().flatten() {
+            let timed = values
+                .as_object()
+                .is_some_and(|v| v.keys().any(|k| k.split('/').next() == Some(name.as_str())));
+            match pct.as_f64() {
+                _ if !timed => out.push(format!("{class}: gate {name} has no timing of the class")),
+                Some(p) if p > 0.0 && p < wide => {}
+                _ => out.push(format!(
+                    "{class}: gate {name} is not a percentage below {wide}"
+                )),
+            }
+        }
+    }
     out
+}
+
+/// Runs on one class from which its baselines are learned, at least.
+pub const LEARN_RUNS: usize = 5;
+
+/// The narrowest gate of a metric on a class, in percent.
+const CLASS_GATE_MIN_PCT: f64 = 5.0;
+
+/// How a metric of a known class fared against its class's gate
+/// (`class_gates.<env>.<class>.<name>`, change `bench-class-gates`): the
+/// geometric mean, over the VMMs that measured it, of the run's value
+/// against the class's, worse when above 1.
+#[derive(Debug, PartialEq)]
+pub struct GroupRegression {
+    pub name: String,
+    pub class: String,
+    pub worse_pct: f64,
+    pub allowed_pct: f64,
+}
+
+/// The geometric mean of how much worse each of `name`'s values in
+/// `values` is than in `against` (1 = the same); `None` if they share none.
+fn group_ratio(
+    name: &str,
+    values: &Map<String, Value>,
+    against: &Map<String, Value>,
+) -> Option<f64> {
+    let logs: Vec<f64> = values
+        .iter()
+        .filter(|(k, _)| k.split('/').next() == Some(name) && is_timing_key(k))
+        .filter_map(|(k, v)| Some((v.as_f64()?, against.get(k)?.as_f64()?)))
+        .filter(|&(v, a)| v > 0.0 && a > 0.0)
+        .map(|(v, a)| {
+            let r = if HIGHER_IS_BETTER.contains(&name) {
+                a / v
+            } else {
+                v / a
+            };
+            r.ln()
+        })
+        .collect();
+    (!logs.is_empty()).then(|| (logs.iter().sum::<f64>() / logs.len() as f64).exp())
+}
+
+/// The run's timings as a baseline-shaped map (`name/guest/vmm` to value).
+fn timing_values(results: &Results) -> Map<String, Value> {
+    results
+        .metrics
+        .iter()
+        .filter(|m| m.guest == "rhizo" && is_timing_key(&m.key()))
+        .map(|m| (m.key(), json!(m.median)))
+        .collect()
+}
+
+/// The metrics of a run on a known class that are worse than their class
+/// gate allows, over the VMMs together: a regression of an operation shows
+/// on every VMM at once, and their mean is steadier than any one of them.
+pub fn group_regressions(baseline: &Value, env: &str, results: &Results) -> Vec<GroupRegression> {
+    let Comparison::Class(class) = Comparison::of(baseline, env, results) else {
+        return Vec::new();
+    };
+    let (Some(gates), Some(own)) = (
+        baseline["class_gates"][env][&class].as_object(),
+        baseline["classes"][env][&class].as_object(),
+    ) else {
+        return Vec::new();
+    };
+    let values = timing_values(results);
+    gates
+        .iter()
+        .filter(|(name, _)| is_gated(baseline, env, name))
+        .filter_map(|(name, pct)| {
+            let allowed_pct = pct.as_f64()?;
+            let worse_pct = (group_ratio(name, &values, own)? - 1.0) * 100.0;
+            (worse_pct > allowed_pct).then(|| GroupRegression {
+                name: name.clone(),
+                class: class.clone(),
+                worse_pct,
+                allowed_pct,
+            })
+        })
+        .collect()
+}
+
+/// Learns runner class `class`'s baselines from `runs` on it
+/// (`--learn-class`): each timing the default baseline of `env` has, the
+/// median over the runs, unless a run was worse than it by more than the
+/// environment's timing threshold; and per metric, a gate twice the spread of its
+/// group ratio ([`group_ratio`]) over the runs against those medians, at
+/// least [`CLASS_GATE_MIN_PCT`], rounded up, and left out when not below
+/// the environment's timing threshold. Replaces what the class had.
+pub fn learn_class(baseline: &mut Value, env: &str, class: &str, runs: &[Results]) -> Result {
+    if runs.len() < LEARN_RUNS {
+        return Err(format!(
+            "a class is learned from {LEARN_RUNS} runs at least"
+        ));
+    }
+    if let Some(r) = runs
+        .iter()
+        .find(|r| r.runner.as_ref().map(Runner::class).as_deref() != Some(class))
+    {
+        return Err(format!(
+            "a run measured on runner class `{}`, not `{class}`",
+            r.runner
+                .as_ref()
+                .map_or("(not recorded)".into(), Runner::class)
+        ));
+    }
+    let default = baseline["environments"][env]
+        .as_object()
+        .filter(|d| !d.is_empty())
+        .ok_or(format!(
+            "no default baseline for `{env}` to learn a class for"
+        ))?
+        .clone();
+    let each: Vec<Map<String, Value>> = runs.iter().map(timing_values).collect();
+    let wide = timing_threshold_pct(baseline, env);
+    let mut own = Map::new();
+    for key in default.keys().filter(|k| is_timing_key(k)) {
+        let mut values: Vec<f64> = each.iter().filter_map(|v| v.get(key)?.as_f64()).collect();
+        if values.len() < runs.len() {
+            continue;
+        }
+        let median = summarize(&mut values).0;
+        let name = key.split('/').next().unwrap_or_default();
+        let worst = if HIGHER_IS_BETTER.contains(&name) {
+            median / values[0]
+        } else {
+            values[values.len() - 1] / median
+        };
+        // A timing that one of these runs already measured beyond the
+        // threshold of its own median would fail the gate on this class
+        // by noise alone: it keeps the default's value.
+        if worst <= 1.0 + wide / 100.0 {
+            own.insert(key.clone(), json!(median));
+        }
+    }
+    if own.is_empty() {
+        return Err(format!("these runs hold none of the timings of `{env}`"));
+    }
+    let names: std::collections::BTreeSet<&str> =
+        own.keys().filter_map(|k| k.split('/').next()).collect();
+    let mut gates = Map::new();
+    for name in names {
+        let ratios: Vec<f64> = each
+            .iter()
+            .filter_map(|v| group_ratio(name, v, &own))
+            .collect();
+        let (lo, hi) = ratios
+            .iter()
+            .fold((f64::MAX, 0.0f64), |(lo, hi), &r| (lo.min(r), hi.max(r)));
+        let pct = (2.0 * (hi / lo - 1.0) * 100.0)
+            .max(CLASS_GATE_MIN_PCT)
+            .ceil();
+        if ratios.len() == runs.len() && pct < wide && is_gated(baseline, env, name) {
+            gates.insert(name.to_string(), json!(pct));
+        }
+    }
+    let root = baseline
+        .as_object_mut()
+        .ok_or("baseline is not a JSON object")?;
+    for (section, value) in [("classes", own), ("class_gates", gates)] {
+        root.entry(section)
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or(format!("baseline `{section}` is not an object"))?
+            .entry(env)
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or(format!("baseline `{section}.{env}` is not an object"))?
+            .insert(class.to_string(), Value::Object(value));
+    }
+    Ok(())
 }
 
 /// A metric that got worse than allowed.
@@ -1946,12 +2185,16 @@ impl Regression {
 /// X % above the value).
 pub fn regressions(baseline: &Value, env: &str, results: &Results) -> Vec<Regression> {
     let stored = stored_values(baseline, env, results);
+    let gates_timings = !matches!(
+        Comparison::of(baseline, env, results),
+        Comparison::Unknown(_)
+    );
     let mut out = Vec::new();
-    for m in results
-        .metrics
-        .iter()
-        .filter(|m| m.guest == "rhizo" && is_gated(baseline, env, &m.name))
-    {
+    for m in results.metrics.iter().filter(|m| {
+        m.guest == "rhizo"
+            && is_gated(baseline, env, &m.name)
+            && (gates_timings || !is_timing_key(&m.key()))
+    }) {
         let Some(base) = stored.get(&m.key()).and_then(Value::as_f64) else {
             continue;
         };
@@ -2018,9 +2261,15 @@ fn check_baseline(env: &str, results: &Results) -> Result {
     if !invalid.is_empty() {
         return Err(Failure::new("bench", "runner-class baselines not allowed")
             .location(format!("{BASELINE} (`classes.{env}`)"))
-            .expected("timings the default baseline of the environment also has")
+            .expected(
+                "timings the default baseline of the environment also has, and gates of \
+                 timings of the class below the environment's timing threshold",
+            )
             .actual(invalid.join("; "))
-            .hint("a class re-values timings only (bench/README.md, \"Runner classes\")")
+            .hint(
+                "a class re-values timings and narrows their gates only (bench/README.md, \
+                 \"Runner classes\")",
+            )
             .reproduce(format!("cargo xtask bench --env {env} --check"))
             .into_error());
     }
@@ -2034,11 +2283,12 @@ fn check_baseline(env: &str, results: &Results) -> Result {
     }
     let against = match &comparison {
         Comparison::Class(class) => format!("environment `{env}`, runner class `{class}`"),
-        Comparison::Unknown(_) => format!("environment `{env}`"),
+        Comparison::Unknown(_) | Comparison::Default => format!("environment `{env}`"),
     };
     let found = regressions(&baseline, env, results);
+    let grouped = group_regressions(&baseline, env, results);
     let lost = missing(&baseline, env, results);
-    if found.is_empty() && lost.is_empty() {
+    if found.is_empty() && grouped.is_empty() && lost.is_empty() {
         report::text(&format!(
             "benchmark gate: every metric is within its threshold for `{env}`"
         ));
@@ -2068,6 +2318,26 @@ fn check_baseline(env: &str, results: &Results) -> Result {
                 .reproduce(format!("cargo xtask bench --env {env} --check"))
                 .into_error()
         })
+        .chain(grouped.iter().map(|g| {
+            Failure::new("bench", format!("benchmark regression: {}", g.name))
+                .location(format!("{BASELINE} (`class_gates.{env}.{}`)", g.class))
+                .expected(format!(
+                    "at most {:.0}% worse than runner class `{}` over its VMMs together",
+                    g.allowed_pct, g.class
+                ))
+                .actual(format!(
+                    "{:.1}% worse (geometric mean over the VMMs)",
+                    g.worse_pct
+                ))
+                .hint(format!(
+                    "find what made it slower; if the regression is intended, justify it in the \
+                     pull request and learn the class again (`cargo xtask bench --env {env} \
+                     --learn-class {} --from ...`, bench/README.md)",
+                    g.class
+                ))
+                .reproduce(format!("cargo xtask bench --env {env} --check"))
+                .into_error()
+        }))
         .chain(lost.iter().map(|key| {
             let why: Vec<String> = results
                 .skipped
@@ -3138,39 +3408,213 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_runner_class_is_gated_against_the_default_and_says_so() {
+    fn an_unknown_runner_class_records_timings_without_gating_them() {
         let baseline = classed_baseline();
         for (model, note) in [
             (
                 Some("AMD EPYC 9V74 80-Core Processor"),
-                "unknown runner class: AMD EPYC 9V74 80-Core Processor; compared against the \
-                 default class",
+                "unknown runner class: AMD EPYC 9V74 80-Core Processor; timings recorded, not \
+                 gated",
             ),
             (
                 None,
-                "unknown runner class: not recorded; compared against the default class",
+                "unknown runner class: not recorded; timings recorded, not gated",
             ),
         ] {
+            // 0.9 µs is +125 % on the default: no failure on an unknown
+            // class, while the instruction count and the image size still
+            // gate against the default.
             let run = run_on(model, 0.9);
             let comparison = Comparison::of(&baseline, "ci", &run);
             assert_eq!(comparison.note(), note);
-            let found = regressions(&baseline, "ci", &run);
-            assert!(
-                found
-                    .iter()
-                    .any(|r| r.key == "cell.fork_with_files_us/rhizo/qemu-microvm"
-                        && r.baseline == 0.4),
-                "{found:?}"
+            let keys: Vec<String> = regressions(&baseline, "ci", &run)
+                .into_iter()
+                .map(|r| r.key)
+                .collect();
+            assert_eq!(
+                keys,
+                [
+                    "cell.run_insns/rhizo/qemu-microvm-icount",
+                    "image.size_bytes"
+                ]
+            );
+            assert!(group_regressions(&baseline, "ci", &run).is_empty());
+            // A metric the baseline has still has to be there.
+            let mut short = run_on(model, 0.9);
+            short.metrics.retain(|m| m.name != "cell.run_us");
+            assert_eq!(
+                missing(&baseline, "ci", &short),
+                ["cell.run_us/rhizo/qemu-microvm"]
             );
         }
-        // With no classes at all, the default alone, as before.
+        // An environment with no classes at all gates timings against its
+        // default, as before.
         let mut plain = classed_baseline();
         plain.as_object_mut().unwrap().remove("classes");
+        let run = run_on(Some("Z"), 0.9);
+        assert_eq!(Comparison::of(&plain, "ci", &run), Comparison::Default);
         assert_eq!(
-            regressions(&plain, "ci", &run_on(Some("Z"), 0.9)).len(),
+            regressions(&plain, "ci", &run).len(),
             3,
             "fork with files, the instruction count and the image size"
         );
+    }
+
+    /// Class `z` of [`classed_baseline`] with `cell.fork_us` on three VMMs
+    /// and a 6 % gate on it.
+    fn gated_baseline() -> Value {
+        let mut baseline = classed_baseline();
+        for vmm in VMMS3 {
+            baseline["environments"]["ci"][format!("cell.fork_us/rhizo/{vmm}")] = json!(10.0);
+            baseline["classes"]["ci"]["z"][format!("cell.fork_us/rhizo/{vmm}")] = json!(20.0);
+        }
+        baseline["class_gates"] = json!({"ci": {"z": {"cell.fork_us": 6}}});
+        baseline
+    }
+
+    const VMMS3: [&str; 3] = ["qemu-microvm", "firecracker", "cloud-hypervisor"];
+
+    fn forks_on_z(fork: [f64; 3]) -> Results {
+        let mut run = run_on(Some("Z"), 0.66);
+        for (vmm, value) in VMMS3.iter().zip(fork) {
+            run.metrics
+                .push(metric("cell.fork_us", "rhizo", Some(vmm), value));
+        }
+        run
+    }
+
+    #[test]
+    fn a_class_gate_catches_a_regression_on_every_vmm() {
+        let baseline = gated_baseline();
+        assert!(invalid_class_entries(&baseline, "ci").is_empty());
+        assert!(group_regressions(&baseline, "ci", &forks_on_z([20.0, 20.0, 20.0])).is_empty());
+        // 10 % slower on every VMM: within the 100 % per-key threshold,
+        // over the class's 6 % gate.
+        let slow = forks_on_z([22.0, 22.0, 22.0]);
+        let found = group_regressions(&baseline, "ci", &slow);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(
+            (found[0].name.as_str(), found[0].class.as_str()),
+            ("cell.fork_us", "z")
+        );
+        assert!((found[0].worse_pct - 10.0).abs() < 1e-9);
+        assert_eq!(found[0].allowed_pct, 6.0);
+        assert!(
+            regressions(&baseline, "ci", &slow)
+                .iter()
+                .all(|r| !r.key.starts_with("cell.fork_us"))
+        );
+        // 10 % on one VMM alone is 3.2 % over the three.
+        assert!(group_regressions(&baseline, "ci", &forks_on_z([22.0, 20.0, 20.0])).is_empty());
+        // Ungated names stay ungated; an unknown class has no gate.
+        let mut ungated = gated_baseline();
+        ungated["ungated"] = json!({"ci": ["cell."]});
+        assert!(group_regressions(&ungated, "ci", &slow).is_empty());
+        let mut elsewhere = slow;
+        elsewhere.runner = Some(runner("Y"));
+        assert!(group_regressions(&baseline, "ci", &elsewhere).is_empty());
+    }
+
+    #[test]
+    fn a_class_gate_on_higher_is_better_inverts_the_ratio() {
+        let mut baseline = classed_baseline();
+        baseline["environments"]["ci"]["density.ops_per_s/rhizo/qemu-microvm"] = json!(100.0);
+        baseline["classes"]["ci"]["z"]["density.ops_per_s/rhizo/qemu-microvm"] = json!(100.0);
+        baseline["class_gates"] = json!({"ci": {"z": {"density.ops_per_s": 6}}});
+        let with = |ops: f64| {
+            let mut run = run_on(Some("Z"), 0.66);
+            run.metrics.push(metric(
+                "density.ops_per_s",
+                "rhizo",
+                Some("qemu-microvm"),
+                ops,
+            ));
+            group_regressions(&baseline, "ci", &run).len()
+        };
+        assert_eq!(with(120.0), 0);
+        assert_eq!(with(90.0), 1);
+    }
+
+    #[test]
+    fn a_class_gate_must_be_a_narrower_timing_gate_of_the_class() {
+        let mut baseline = gated_baseline();
+        baseline["class_gates"]["ci"]["z"] = json!({
+            "cell.fork_us": 150,
+            "cell.run_us": 5,
+            "cell.fork_with_files_us": "tight"
+        });
+        assert_eq!(
+            invalid_class_entries(&baseline, "ci"),
+            [
+                "z: gate cell.fork_us is not a percentage below 100",
+                "z: gate cell.fork_with_files_us is not a percentage below 100",
+                "z: gate cell.run_us has no timing of the class",
+            ]
+        );
+    }
+
+    #[test]
+    fn learn_class_takes_medians_and_twice_the_spread() {
+        let mut baseline = gated_baseline();
+        let fork = [20.0, 21.0, 20.0, 19.0, 20.5];
+        let runs: Vec<Results> = fork.iter().map(|&f| forks_on_z([f, f, f])).collect();
+        learn_class(&mut baseline, "ci", "z", &runs).unwrap();
+        let z = &baseline["classes"]["ci"]["z"];
+        assert_eq!(z["cell.fork_us/rhizo/firecracker"], 20.0);
+        assert_eq!(z["cell.fork_with_files_us/rhizo/qemu-microvm"], 0.66);
+        assert_eq!(z["cell.run_us/rhizo/qemu-microvm"], 7.0);
+        assert!(z.get("cell.run_insns/rhizo/qemu-microvm-icount").is_none());
+        // 21 / 19 is a spread of 10.5 %: a 22 % gate. The others never
+        // moved: the 5 % floor.
+        assert_eq!(
+            baseline["class_gates"]["ci"]["z"],
+            json!({"cell.fork_us": 22.0, "cell.fork_with_files_us": 5.0, "cell.run_us": 5.0})
+        );
+        assert!(invalid_class_entries(&baseline, "ci").is_empty());
+        // A spread that would allow the environment's own threshold is
+        // left to it.
+        let wild: Vec<Results> = [10.0, 40.0, 20.0, 20.0, 20.0]
+            .iter()
+            .map(|&f| forks_on_z([f, f, f]))
+            .collect();
+        learn_class(&mut baseline, "ci", "z", &wild).unwrap();
+        assert_eq!(
+            baseline["classes"]["ci"]["z"]["cell.fork_us/rhizo/firecracker"],
+            20.0
+        );
+        assert!(
+            baseline["class_gates"]["ci"]["z"]
+                .get("cell.fork_us")
+                .is_none()
+        );
+        // A run more than 100 % over the median of 20: the class leaves
+        // that timing to the default.
+        let wilder: Vec<Results> = [10.0, 41.0, 20.0, 20.0, 20.0]
+            .iter()
+            .map(|&f| forks_on_z([f, f, f]))
+            .collect();
+        learn_class(&mut baseline, "ci", "z", &wilder).unwrap();
+        assert!(
+            baseline["classes"]["ci"]["z"]
+                .get("cell.fork_us/rhizo/firecracker")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn learn_class_refuses_few_runs_or_another_class() {
+        let mut baseline = gated_baseline();
+        let before = baseline.clone();
+        let runs: Vec<Results> = (0..5).map(|_| forks_on_z([20.0; 3])).collect();
+        assert!(learn_class(&mut baseline, "ci", "z", &runs[..4]).is_err());
+        let mut mixed: Vec<Results> = (0..5).map(|_| forks_on_z([20.0; 3])).collect();
+        mixed[2].runner = Some(runner("Y"));
+        assert!(
+            learn_class(&mut baseline, "ci", "z", &mixed)
+                .unwrap_err()
+                .contains("runner class `y`, not `z`")
+        );
+        assert_eq!(baseline, before);
     }
 
     #[test]
