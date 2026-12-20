@@ -29,7 +29,7 @@
 
 ## 6. Results
 
-- [ ] 6.1 `docs/comparison.md`: method, the table of one full run with its runner class and date, the reading (wins and losses); verify the figures against the run's `compare-results.json` and the docs CI job
+- [x] 6.1 `docs/comparison.md`: method, the table of one full run with its runner class and date, the reading (wins and losses); verify the figures against the run's `compare-results.json` and the docs CI job
 
 ## 7. Later (optional)
 
