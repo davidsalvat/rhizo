@@ -27,7 +27,10 @@ change `control-over-vsock`: findings S27 and S28, the latter closed by
 [The control channel over vsock](#the-control-channel-over-vsock-b7-b8)),
 then by a review of colluding cells in different domains against phase 1
 of the cell hierarchy (change `add-cell-hierarchy`: findings S29 and S30, section
-[Colluding cells](#colluding-cells-add-cell-hierarchy-phase-1)).
+[Colluding cells](#colluding-cells-add-cell-hierarchy-phase-1)), then by a
+review of the requests a cell sends the kernel to make and move its
+children (phase 4 of the same change: finding S31, section
+[Cells creating cells](#cells-creating-cells-add-cell-hierarchy-phase-4)).
 
 The scope we would hand an external auditor (trust boundaries, components
 ranked by risk with their size, open questions and an effort estimate) is
@@ -1353,6 +1356,90 @@ outside the host's reach, or sign it with a key kept outside the state
 directory. Then a rewrite of the chain no longer matches the exported
 hash.
 
+## Cells creating cells (`add-cell-hierarchy`, phase 4)
+
+Since phase 4 a cell can make and move cells itself. It does so through
+its kernel endpoint, `/run/rhizo/kernel`: a channel whose peer the kernel
+holds, granted by the cell's creator with a set of rights (`spawn`,
+`channel`, `derive`, `revoke`, `narrow`). This is new authority reachable
+from cell code, so it extends boundary B1 of the audit scope. Code:
+`crates/rhizo-control/src/cell.rs` (the requests and replies, decoded as
+hostile), `kernel/src/cell/asks.rs` (serving the endpoint, `channel`,
+`derive`, `revoke`, `narrow`, `reparent`, `promote`) and
+`kernel/src/cell/children.rs` (`spawn`). Method: reading each request's
+path as an auditor and writing a hostile cell for each way out
+(`cells/src/bin/asker.rs`).
+
+### Threat model
+
+A hostile cell holds a kernel endpoint, perhaps with every right, and
+sends it anything. It wants one of these:
+
+- more than its budget: more memory, sockets or cells than its parent
+  carved for it, through children or through children of children;
+- more egress than it has, for itself or for a child;
+- authority over itself or an ancestor: a control handle on itself,
+  promoting itself, moving itself or its parent;
+- a cell in another domain, or pages shared with another domain;
+- an endpoint that outlives its rights, or one in another cell's hands;
+- kernel state other domains observe, such as the executables the host
+  keeps loaded, or kernel memory that requests never give back.
+
+### The boundary
+
+| Input | What holds it |
+|---|---|
+| **Frames** on the endpoint: any bytes, version, kind, length or request identifier | `rhizo_control::cell` decodes them with checked reads and bounded lists (property test `cell_requests`, hostile input). A message that is no request is answered `failed` with `EBADMSG`, and nothing changes. Only kinds 0x20 to 0x26 are requests a cell sends. |
+| **Rights** | Each request needs its right on the endpoint (`EACCES` otherwise). A child's kernel endpoint has at most the requester's rights. |
+| **Handles a request names** | A handle is named either by its position among the handles the message carries (`EBADF` if the message carries none there, at most 16) or by its `/run/rhizo` label (`ENOENT` if the cell holds no such handle). It is the cell's own grant either way. `derive` gives at most the rights of the handle it derives from. Copying a template, `narrow`, `reparent` and `promote` all need a cell handle with the control right (`EACCES` without it), and the host never grants a cell control over itself or an ancestor. |
+| **Children** | The tree's own checks run with the requester as the actor (design D2). Limits are carved from its free budget: a requester with no memory limit has nothing to carve (`EDQUOT`). Egress and ceiling must be within its own (`EACCES`), the depth is bounded (`EMLINK`), and the exposure check of D8 applies. A child holds only the handles the request passes, derived and narrowed: every `/run/rhizo` entry of a fork goes, its inherited endpoints read as closed, and live mounts it was not given go. A refusal after the child entered the tree ends it before it ever ran, so nothing is left. |
+| **Moves** | `reparent` and `promote` move only the requester's descendants, under itself or another descendant, never into another domain. A move must fit the new parent's free budget (`EDQUOT`) and narrows egress to the new parent's. A promoted cell keeps its reservation, which the requester's limit loses, so promotion creates no resources (spec "Promotion moves resources, never creates them"). The requester can no longer move it, though its handle stays. |
+| **Other domains** | A copy of a template of another domain takes private copies of every page it would share with it, public objects excepted, within its own limit (D21), or the request fails with `ENOMEM`. Children come from forks, templates and the cell's own files, never from the images the host keeps loaded, which cells therefore never touch (row 11 of the inventory). |
+| **The endpoint itself** | It is never moved: sent as `SCM_RIGHTS`, to another cell or to the kernel, the message is refused with `EPERM` (S31). Requests are answered on the boot CPU, in order of the cells that asked. Each reply finds room in the endpoint's bounded queue unless the cell left more replies unread than the queue holds; the reply is then dropped with the ends it carried, so a cell that never reads holds no more kernel memory than its queue. On suspend the kernel lets go of its end, so a resumed cell reads its endpoint closed until its host grants a new one. A host copy of the cell (a fork, or a copy of a template frozen in this kernel) gets a new endpoint with the same rights. |
+
+### Findings
+
+**S31. A kernel endpoint could have been sent to another cell (Medium,
+both; found while it was being built, never released).** Channel
+endpoints are handles a cell may pass in `SCM_RIGHTS`, and the kernel
+endpoint is a channel endpoint. As first written, a cell could send its
+own kernel endpoint to another cell, a child or a peer on a channel. The
+receiver's requests would then have been served with the sender's
+identity and rights: a child without the spawn right could make cells in
+its parent's budget, or a peer in another domain could move the sender's
+children. *Fix:* an endpoint whose peer the kernel serves is never
+movable (`movable` in `crates/rhizo-abi/src/packets.rs`): `sendmsg` with
+it is refused with `EPERM` and no handle is made, whoever the receiver
+(spec "The endpoint stays with its cell"). *Tests:*
+`a_kernel_endpoint_never_moves` (`rhizo-abi`) and
+`kernel_endpoint_requests` (in the kernel).
+
+### Hostile tests (task 4.3)
+
+In the kernel, on both architectures, with `asker` cells
+(`kernel/src/tests/hierarchy.rs`):
+
+- `fork_bomb_from_inside`: a cell with 64 MiB and 8 descendants forks
+  itself, and every child, given the spawn right, does the same, twelve
+  times each and at every size. At every step the subtree holds at most
+  8 descendants. Grandchildren are made, a cell of another domain runs
+  to its end, and two rounds end with the same memory.
+- `child_cannot_escape`: a child holds handles on itself and its parent
+  without the control right. It cannot widen its egress, promote itself,
+  move itself under its parent or its parent under itself, derive a
+  control handle on itself, or make a child with wider egress: each is
+  refused with `EACCES`. The host refuses to give it control over itself
+  or its parent, and the tree is unchanged.
+- `image_cache_untouched_by_cells`: a fork, a program from the cell's
+  files and a template's copy leave the executables the host keeps
+  loaded, and their order of use, as they were.
+- `kernel_endpoint_requests` and `children_from_inside` (task 4.2) cover
+  the refusals listed above: garbage, a missing right, a wider derived
+  end, a handle the message does not carry or the cell does not hold, a
+  label in use, wider egress, a program not in the cell's files, a live
+  cell as a template, widening a child, and moving a promoted cell.
+  Both also check that everything comes back when the cells end.
+
 ## Known limitations and open findings
 
 These are not fixed by this change; each needs its own design.
@@ -1437,6 +1524,12 @@ review:
   `colluders_on_loopback`,
   `fork_bomb_in_a_subtree`, `forged_snapshot_authority`; with the tests
   named in the inventory's last column.
+- Cells creating cells (`add-cell-hierarchy` phase 4, S31): on the host
+  `a_kernel_endpoint_never_moves` (`rhizo-abi`) and `cell_requests`
+  (`rhizo-control`, hostile frames); in the kernel with `asker`
+  (`kernel/src/tests/hierarchy.rs`) `kernel_endpoint_requests`,
+  `children_from_inside`, `fork_bomb_from_inside`,
+  `child_cannot_escape` and `image_cache_untouched_by_cells`.
 - The control channel over vsock (S27, S28), on the host in
   `rhizo-virtio`: `hostile_packets_are_survived`,
   `credit_is_never_exceeded`, `only_the_secret_admits`,

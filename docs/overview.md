@@ -123,7 +123,9 @@ start it again.
   (`rhizo audit tail`, `verify`); snapshots (format version 11) carry a
   cell's place in the tree; budgets carved from the parent, a private
   loopback network per cell and egress policies checked on every socket
-  are in too. Channels and handles come next.
+  are in too, and so are capability handles, channels between cells,
+  shared file views and cells creating children through their kernel
+  endpoint.
 - **Isolation, reviewed.** Two adversarial reviews of the cell boundary and
   one of frames from the network, with hostile cells, property tests and a
   network fuzzer that keep the findings fixed. The kernel is unmapped while

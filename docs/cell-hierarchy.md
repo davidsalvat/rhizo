@@ -8,8 +8,9 @@ This is a readable summary of two proposed changes:
   capabilities as child cells.
 
 The decisions and the alternatives that lost are in each change's
-`design.md`, and the requirements in its `specs/`. Nothing here is
-implemented yet. The user approved the design with one rule: **design
+`design.md`, and the requirements in its `specs/`. Phases 1 to 4 of
+`add-cell-hierarchy` are built (see [Phases](#phases)); modules are
+designed, not built. The user approved the design with one rule: **design
 for production, not just the proof of concept** (see
 [Decisions](#decisions)).
 
@@ -435,13 +436,13 @@ agent ◄── /run/rhizo/chan/np ── child cell (copy of python+numpy templ
 
 ## Phases
 
-| Phase | What | Key tests | Key benchmarks |
-|---|---|---|---|
-| 1 | Tree, reserved budgets, CPU weights and caps, private loopback, address translation on the card, egress with the floor, storage channels closed, sharing bounded by the domain, copies told to reseed, scoped host access, CPU sets, audit log, limits, upgrades | Differential colluders in two domains, egress per level, fork bomb, forged snapshot authority, copies draw different random numbers, domains share by weight | No regression on system calls, switches, forks, loopback, network; `net.egress_check_insns`, `covert.cpu_bps`, `sched.domain_share_pct` |
-| 2 | Handles (accelerators among them), channels, exposure ceilings, subtree snapshots | Forged handle numbers, rights cannot grow, sockets cannot be passed, proxy past the ceiling, revocation everywhere | `cell.channel_rtt_us` (not above loopback), `cell.handle_pass_us`, `cell.revoke_us`, `cell.grant_us` |
-| 3 | Snapshot and live views | Renames do not signal, climbing out of a view, writing through read-only | `cell.view_grant_us`, `cell.view_read_us` |
-| 4 | Cells creating cells | Fork bomb from inside, a child cannot escape | `cell.child_spawn_us` |
-| Modules | Module policy, approvals, signed catalogue with key management, package proxy, builder, static chat | `requests` grants no internet, signatures, confined builder, private pip | `module.add_us`, `module.extra_bytes`, `chat.static_bytes` |
+| Phase | Status | What | Key tests | Key benchmarks |
+|---|---|---|---|---|
+| 1 | Built (timed covert-channel figures on KVM left) | Tree, reserved budgets, CPU weights and caps, private loopback, address translation on the card, egress with the floor, storage channels closed, sharing bounded by the domain, copies told to reseed, scoped host access, CPU sets, audit log, limits, upgrades | Differential colluders in two domains, egress per level, fork bomb, forged snapshot authority, copies draw different random numbers, domains share by weight | No regression on system calls, switches, forks, loopback, network; `net.egress_check_insns`, `covert.cpu_bps`, `sched.domain_share_pct` |
+| 2 | Built | Handles (accelerators among them), channels, exposure ceilings, subtree snapshots | Forged handle numbers, rights cannot grow, sockets cannot be passed, proxy past the ceiling, revocation everywhere | `cell.channel_rtt_us` (not above loopback), `cell.handle_pass_us`, `cell.revoke_us`, `cell.grant_us` |
+| 3 | Built | Snapshot and live views | Renames do not signal, climbing out of a view, writing through read-only | `cell.view_grant_us`, `cell.view_read_us` |
+| 4 | Built | Cells creating cells | Fork bomb from inside, a child cannot escape | `cell.child_spawn_us` |
+| Modules | Designed | Module policy, approvals, signed catalogue with key management, package proxy, builder, static chat | `requests` grants no internet, signatures, confined builder, private pip | `module.add_us`, `module.extra_bytes`, `chat.static_bytes` |
 
 ## Decisions
 
