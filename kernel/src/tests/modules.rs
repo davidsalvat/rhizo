@@ -10,6 +10,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(modules_are_child_cells),
     ktest_case!(module_approvals),
     ktest_case!(root_adds_need_the_operator),
+    ktest_case!(module_child_asks_its_agent),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -378,5 +379,107 @@ fn root_adds_need_the_operator() {
     assert!(host.kill(resumed));
     host.run(|_| false);
     assert!(host.drop_template(echo));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-modules`, "Module children start with nothing" and "The
+/// agent adds siblings for its modules" (task 1.3a, design D3a): a module
+/// child's kernel endpoint has the `modules` right only and its policy is
+/// empty, so its add of `python` is refused with `EACCES`, makes no cell,
+/// takes nothing of the agent's budget and leaves an audit record. It asks
+/// its agent instead, which adds `docs` as its own child and passes the
+/// requester its endpoint of the channel to `docs` with `SCM_RIGHTS`: the
+/// requester talks to its sibling through it, and holds no handle on it.
+/// Everything comes back when they end.
+fn module_child_asks_its_agent() {
+    siblings();
+    let before = memory_balance();
+    siblings();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// One round of [`module_child_asks_its_agent`].
+fn siblings() {
+    use crate::audit::Kind;
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let agent = spawn(&mut host, "asker", &[b"siblings"]);
+    let limits = Quota {
+        memory: 64 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(agent, limits, 4));
+    let entries = [entry(b"req", b"", None), entry(b"docs", b"", None)];
+    let budget = Budget {
+        children: 2,
+        memory: 16 * MIB,
+        sockets: 8,
+        ..TWO
+    };
+    let policy = Policy::new(budget, Approver::Parent, &entries).expect("a policy");
+    host.set_modules(agent, policy).expect("its policy");
+    host.grant_kernel(agent, kernel::MODULES)
+        .expect("kernel endpoint");
+    let req = spawn(&mut host, "asker", &[b"requester"]);
+    assert!(host.freeze(req));
+    // Its kernel endpoint, its channel to the agent, their descriptors
+    // and the one it is given.
+    let room = Limits {
+        memory: 8 * MIB,
+        sockets: 6,
+        ..MIN
+    };
+    host.load_module(req, b"req", b"1", false, Egress::None, room)
+        .expect("a module");
+    let docs = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
+    assert!(host.freeze(docs));
+    host.load_module(docs, b"docs", b"1", false, Egress::None, MIN)
+        .expect("a module");
+    while crate::audit::take().is_some() {}
+    let done = |h: &mut Host, id| h.output(id).is_some_and(|o| o.ends_with(b"done\n"));
+    host.run(|h| done(h, agent));
+    let tree = host.tree();
+    let children: Vec<u32> = tree.children(agent).collect();
+    assert_eq!(children.len(), 2, "the requester and its sibling");
+    let named = |c: &&u32| {
+        tree.get(**c)
+            .is_some_and(|n| n.label().as_bytes() == b"req")
+    };
+    let requester = *children.iter().find(named).expect("the requester");
+    host.run(|h| done(h, requester));
+    assert_eq!(
+        host.tree().children(requester).count(),
+        0,
+        "its own add made nothing"
+    );
+    let left = host.tree().modules_left(agent).expect("agent");
+    assert_eq!(left.children, 0, "the two siblings only");
+    assert_eq!(left.memory, budget.memory - room.memory - MIN.memory);
+    let refusals: Vec<_> = core::iter::from_fn(crate::audit::take)
+        .filter(|r| r.kind == Kind::Tree && r.cell == requester)
+        .collect();
+    assert_eq!(refusals.len(), 1, "the refusal is audited");
+    let detail = core::str::from_utf8(&refusals[0].detail).expect("text");
+    assert!(
+        detail.starts_with("add of python (version ``) as `py` refused"),
+        "{detail}"
+    );
+    let output = host.output(requester).map(<[u8]>::to_vec);
+    assert_eq!(
+        output.as_deref(),
+        Some(&b"kernel 0\nown 13\ngot 1\ndocs ping\nhandle 2\ndone\n"[..])
+    );
+    assert!(host.kill(agent));
+    host.run(|_| false);
+    assert_eq!(
+        ended(&host, agent),
+        (
+            Ending::Killed,
+            "kernel 0\nreq 0 2\nasked need docs\ndocs 0 3\npassed 0\ndone\n".into()
+        )
+    );
+    assert!(host.drop_template(req));
+    assert!(host.drop_template(docs));
     assert!(host.tree().is_empty());
 }
