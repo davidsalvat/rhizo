@@ -73,6 +73,14 @@
 //!   and sleeps until it is ended.
 //! - `root` (task 1.3): adds `net` as `n` (`net 0 P`), then `net` as `m`,
 //!   printing `again E` once answered, and sleeps until it is ended.
+//! - `files` (task 1.5 of `add-cell-modules`): adds the file-only module
+//!   `words` (`add 0 0`), prints `read M` of its `hello.txt` under
+//!   `/opt/modules/words`, `write E` for opening it to write and `create
+//!   E` for a new file there; is refused `again E` for `words` once more
+//!   and `nochild E` for `pylib`, whose files are for a `python` child it
+//!   does not have yet; adds `python` as `py` (`py 0 P`), then `pylib`
+//!   (`pylib 0 0`), and prints `mine E` for `pylib`'s file in its own
+//!   files; prints `done` and sleeps until it is ended.
 //! - `siblings` (task 1.3a of `add-cell-modules`): adds module `req` as
 //!   `req` (`req 0 P`), prints `asked M` of the message it reads on
 //!   `chan/req`, adds `docs` as `docs` (`docs 0 P`), sends `here` on
@@ -896,6 +904,44 @@ fn siblings() -> i32 {
     }
 }
 
+/// Opens `path` (NUL-terminated) with `flags`.
+fn open_with(path: &[u8], flags: usize) -> isize {
+    syscall(
+        nr::OPENAT,
+        [AT_FDCWD, path.as_ptr() as usize, flags, 0o644, 0, 0],
+    )
+}
+
+fn files() -> i32 {
+    const O_WRONLY: usize = 1;
+    const O_CREAT: usize = 0o100;
+    let k = open_kernel();
+    done(k, b"add", ADD, add(b"words", b"", b"w").get());
+    let fd = open_with(b"/opt/modules/words/hello.txt\0", 0);
+    check(fd >= 0, "open the module's file");
+    show(b"read", fd as usize);
+    let at = b"/opt/modules/words/hello.txt\0";
+    line(b"write", err(open_with(at, O_WRONLY)));
+    let new = b"/opt/modules/words/new.txt\0";
+    line(b"create", err(open_with(new, O_WRONLY | O_CREAT)));
+    line(
+        b"again",
+        ask(k, ADD, add(b"words", b"", b"w2").get(), &[]).0,
+    );
+    line(
+        b"nochild",
+        ask(k, ADD, add(b"pylib", b"", b"l").get(), &[]).0,
+    );
+    done(k, b"py", ADD, add(b"python", b"", b"py").get());
+    done(k, b"pylib", ADD, add(b"pylib", b"", b"l").get());
+    let mine = b"/opt/modules/pylib/lib.txt\0";
+    line(b"mine", err(open_with(mine, 0)));
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
 fn requester() -> i32 {
     let k = open_kernel();
     line(b"own", ask(k, ADD, add(b"python", b"", b"py").get(), &[]).0);
@@ -973,6 +1019,7 @@ fn main() -> i32 {
         Some(b"once") => once(),
         Some(b"root") => root(),
         Some(b"siblings") => siblings(),
+        Some(b"files") => files(),
         Some(b"requester") => requester(),
         Some(b"delegator") => delegator(),
         Some(b"coder") => coder(),
