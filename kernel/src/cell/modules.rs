@@ -6,6 +6,8 @@
 //! its limits carved from the requester's module budget, joined to it by a
 //! channel: the requester's end at `chan/<label>`, the module's at
 //! `chan/parent`, and the requester's control handle at `cell/<label>`.
+//! The module gets a kernel endpoint with the `modules` right only and an
+//! empty policy (design D3a, task 1.3a): it asks its agent for more.
 //!
 //! The kernel decides everything mechanically, in this order, each refusal
 //! changing nothing: the requester's whitelist (`EACCES`), the module
@@ -28,7 +30,7 @@ use rhizo_cap::HOST;
 use rhizo_cap::modules::{Entry, version_prefix};
 use rhizo_cap::{Egress, Error as CapError, Label, Limits, Rights, Spec};
 use rhizo_control::audit::Kind;
-use rhizo_control::cell::{Add, Approval, CellReply};
+use rhizo_control::cell::{Add, Approval, CellReply, kernel};
 use rhizo_fs::{Kept, Place};
 
 /// A module of the kernel's table (design D4): template `template`
@@ -234,10 +236,16 @@ impl Host {
             self.discard(&child);
             return Err(cap_errno(e).into());
         }
-        const ENDS: Rights = Rights::SEND.union(Rights::RECEIVE);
+        // Handles move on it both ways: the agent passes its module what
+        // it chose to give it (design D3a).
+        const ENDS: Rights = Rights::SEND.union(Rights::RECEIVE).union(Rights::CARRY);
         let parent = Label::new(b"parent").expect("a label");
+        // A kernel endpoint with the `modules` right only, under the empty
+        // policy a module child gets (design D3a): it asks its agent for
+        // anything more.
         let linked = self
             .bare_child(&mut child, by, Some(template))
+            .and_then(|()| self.give(&mut child, by, &[], kernel::MODULES))
             .and_then(|()| self.link_child(&mut child, by, &name, Some((ENDS, parent))));
         let mine = match linked {
             Ok(give) => give[0],
@@ -268,6 +276,10 @@ impl Host {
     pub(super) fn request_add(&mut self, by: u32, request: u32, a: &Add) -> Result<u32, u16> {
         let mut approval = match self.add_for(by, a, false) {
             Ok(pid) => return Ok(pid),
+            Err(Refused::No(EACCES)) => {
+                refused(by, a);
+                return Err(EACCES);
+            }
             Err(Refused::No(e)) => return Err(e),
             Err(Refused::Ask(approval)) => approval,
         };
@@ -555,6 +567,20 @@ fn audit(kind: Kind, p: &Pending, what: &str) {
         a.egress,
     );
     crate::audit::record(kind, p.cell, 0, detail.as_bytes());
+}
+
+/// Audits add `a` of cell `by`, refused with `EACCES`: past its policy's
+/// whitelist or its egress (spec `cell-modules`, a module child's adds
+/// under its empty policy among them). A denial, folded as others are.
+#[cold]
+fn refused(by: u32, a: &Add) {
+    let detail = alloc::format!(
+        "add of {} (version `{}`) as `{}` refused: not within its module policy or egress",
+        String::from_utf8_lossy(&a.module),
+        String::from_utf8_lossy(&a.version),
+        String::from_utf8_lossy(&a.label),
+    );
+    crate::audit::record(Kind::Tree, by, 0, detail.as_bytes());
 }
 
 /// Sends waiting add `p` its answer.

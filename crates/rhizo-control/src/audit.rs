@@ -18,6 +18,8 @@ use alloc::vec::Vec;
 pub const RING_BYTES: usize = 64 << 10;
 /// Longest detail a record keeps (longer ones are cut).
 pub const DETAIL_MAX: usize = 200;
+// A fold keeps its detail's length in a byte.
+const _: () = assert!(DETAIL_MAX <= u8::MAX as usize);
 /// Cells whose denials fold at the same time; one more flushes the oldest.
 const FOLDS: usize = 8;
 const SECOND_NS: u64 = 1_000_000_000;
@@ -218,8 +220,11 @@ struct Fold {
     domain: u32,
     second: u64,
     count: u32,
-    /// The first one's detail (the first destination).
-    detail: Vec<u8>,
+    /// The first one's detail (the first destination), its first `len`
+    /// bytes: kept in place, so that a denial takes no allocation of its
+    /// own and a fold holds none while it waits.
+    detail: [u8; DETAIL_MAX],
+    len: u8,
 }
 
 /// The records the host has not taken, at most [`RING_BYTES`] of them.
@@ -269,11 +274,9 @@ impl Ring {
                 let oldest = self.folds.remove(0);
                 self.flush(&oldest, now);
             }
-            let mut first = Vec::new();
             if self.folds.try_reserve(FOLDS).is_ok() {
-                if first.try_reserve_exact(detail.len()).is_ok() {
-                    first.extend_from_slice(detail);
-                }
+                let mut first = [0; DETAIL_MAX];
+                first[..detail.len()].copy_from_slice(detail);
                 self.folds.push(Fold {
                     kind,
                     cell,
@@ -281,6 +284,7 @@ impl Ring {
                     second: now / SECOND_NS,
                     count: 1,
                     detail: first,
+                    len: detail.len() as u8,
                 });
             }
         }
@@ -317,7 +321,8 @@ impl Ring {
 
     fn flush(&mut self, f: &Fold, now: u64) {
         if f.count > 1 {
-            self.push(now, f.kind, f.cell, f.domain, f.count - 1, &f.detail);
+            let detail = &f.detail[..usize::from(f.len)];
+            self.push(now, f.kind, f.cell, f.domain, f.count - 1, detail);
         }
     }
 

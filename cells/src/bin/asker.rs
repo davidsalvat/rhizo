@@ -73,6 +73,17 @@
 //!   and sleeps until it is ended.
 //! - `root` (task 1.3): adds `net` as `n` (`net 0 P`), then `net` as `m`,
 //!   printing `again E` once answered, and sleeps until it is ended.
+//! - `siblings` (task 1.3a of `add-cell-modules`): adds module `req` as
+//!   `req` (`req 0 P`), prints `asked M` of the message it reads on
+//!   `chan/req`, adds `docs` as `docs` (`docs 0 P`), sends `here` on
+//!   `chan/req` carrying a descriptor of its endpoint `chan/docs`
+//!   (`passed E`), prints `done` and sleeps until it is ended.
+//! - `requester` (task 1.3a), a module child: is refused `own E` for an
+//!   add of `python` under its empty policy, sends `need docs` on
+//!   `chan/parent`, prints `got K` for the descriptors of the answer,
+//!   sends `ping` on the first and prints `docs M` of the echo, then
+//!   `handle E` for opening `/run/rhizo/cell/docs` (it holds none);
+//!   prints `done` and sleeps until it is ended.
 //! - `child` (task 4.4, `cell.child_spawn_us`): sleeps until the host
 //!   wakes it, then forks a child of 8 MiB, which exits at once; again
 //!   each time it is woken.
@@ -777,6 +788,53 @@ fn once() -> i32 {
     }
 }
 
+/// Opens `/run/rhizo/<path>` (NUL-terminated) for reading and writing.
+fn open_rhizo(path: &[u8]) -> isize {
+    syscall(
+        nr::OPENAT,
+        [AT_FDCWD, path.as_ptr() as usize, O_RDWR, 0, 0, 0],
+    )
+}
+
+fn siblings() -> i32 {
+    let k = open_kernel();
+    done(k, b"req", ADD, add(b"req", b"", b"req").get());
+    let req = open_rhizo(b"/run/rhizo/chan/req\0");
+    check(req >= 0, "open the module's channel");
+    show(b"asked", req as usize);
+    done(k, b"docs", ADD, add(b"docs", b"", b"docs").get());
+    let docs = open_rhizo(b"/run/rhizo/chan/docs\0");
+    check(docs >= 0, "open the sibling's channel");
+    let sent = send_fds(req as usize, b"here", &[docs as u32]);
+    line(b"passed", err(sent));
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
+fn requester() -> i32 {
+    let k = open_kernel();
+    line(b"own", ask(k, ADD, add(b"python", b"", b"py").get(), &[]).0);
+    let up = open_rhizo(b"/run/rhizo/chan/parent\0");
+    check(up >= 0, "open the channel to the agent");
+    check(write(up as usize, b"need docs") == 9, "ask the agent");
+    let mut buf = [0u8; 64];
+    let (n, fds, got) = recv_fds(up as usize, &mut buf);
+    check(n >= 0, "the agent's answer");
+    line(b"got", got as isize);
+    if got > 0 {
+        let docs = fds[0] as usize;
+        check(write(docs, b"ping") == 4, "send to the sibling");
+        show(b"docs", docs);
+    }
+    line(b"handle", err(open_rhizo(b"/run/rhizo/cell/docs\0")));
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
 fn root() -> i32 {
     let k = open_kernel();
     done(k, b"net", ADD, add(b"net", b"", b"n").get());
@@ -831,6 +889,8 @@ fn main() -> i32 {
         Some(b"asks") => asks(),
         Some(b"once") => once(),
         Some(b"root") => root(),
+        Some(b"siblings") => siblings(),
+        Some(b"requester") => requester(),
         _ => 2,
     }
 }

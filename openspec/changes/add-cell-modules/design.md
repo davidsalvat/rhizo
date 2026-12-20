@@ -359,22 +359,33 @@ tree, so by default it gets:
 - an **empty module policy**: no entries and a budget of zero;
 - a kernel endpoint with the `modules` right only, and **no `spawn`
   right**: every `add` it sends fails the whitelist check with `EACCES`,
-  and the refusal is an audit record (H-D18).
+  and the refusal is an audit record (H-D18). Every add refused with
+  `EACCES`, past a policy's whitelist or its egress, is one: a `tree`
+  denial of the requester naming the module, version and label, folded
+  as other denials are (task 1.3a).
 
 **When a module needs another capability, it asks its agent**, over the
 channel that already joins them, in whatever words its interface uses.
 The agent decides. If it agrees, it adds the module itself, as **another
 child of its own**: a sibling of the requester, carved from the agent's
-own module budget. It may then pass the requester a handle to the new
-sibling over their channel, attenuated with `derive` (H-D9): for
-example a cell handle with the `message` right only, so the requester can
-open a channel to its sibling but cannot observe, feed or control it.
+own module budget. It may then pass the requester **its endpoint of the
+channel to the new sibling** (`chan/<sibling>`, which the add made) over
+the channel joining them, with `SCM_RIGHTS` (H-D9): the requester gets one
+channel to its sibling and no handle on it, so it cannot observe, feed or
+control it, nor open further channels to it. The channel an add makes
+carries handles both ways (`carry` on both ends) for this.
+
+Not chosen: passing a **cell handle** derived with the `message` right
+only, as first written here. Handles move as `SCM_RIGHTS` only as channel
+endpoints today; a cell handle has no descriptor to send, so this would
+take a new descriptor kind in the ABI. It is left for a later change, if
+a module ever needs to open several channels to a sibling.
 
 ```text
 default: the module asks its agent      opt-in: the agent delegates
 agent                                   agent
 ├── browser ─ "need documents" ─► agent └── coder   (delegated: python,
-│      ◄─ cell/docs, message only                    numpy; 2 children)
+│      ◄─ chan/docs, by SCM_RIGHTS                   numpy; 2 children)
 └── docs     (added by the agent)           ├── python   (grandchild)
                                             └── numpy    (grandchild)
 ```

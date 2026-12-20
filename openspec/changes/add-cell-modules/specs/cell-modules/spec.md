@@ -91,12 +91,13 @@ record.
 ### Requirement: The agent adds siblings for its modules
 A module child SHALL get further capabilities only through its agent:
 the agent MAY add the module as its own child, a sibling of the
-requester, carved from its own module budget, and pass the requester a
-handle to it derived with fewer rights over the channel joining them.
+requester, carved from its own module budget, and pass the requester its
+endpoint of the channel to the sibling over the channel joining them, as
+`SCM_RIGHTS`.
 
-#### Scenario: Sibling with a message-only handle
-- **WHEN** a module asks its agent for `documents` over their channel, and the agent adds it and passes a cell handle derived with only the `message` right
-- **THEN** the new module is the agent's child, the requester opens a channel to it through that handle, and observing, writing input to or controlling it fails with `EACCES`
+#### Scenario: Sibling reached through a channel
+- **WHEN** a module asks its agent for `documents` over their channel, and the agent adds it and passes its endpoint of the channel to it
+- **THEN** the new module is the agent's child, the requester exchanges messages with it through that endpoint, and the requester holds no handle on it (no `/run/rhizo/cell/` entry)
 
 ### Requirement: Delegated module policies
 An add request MAY delegate a module policy to the module: entries each
