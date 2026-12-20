@@ -327,12 +327,12 @@ map and [`openspec/specs/`](openspec/specs/) how each part behaves.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/security-dark.svg">
-    <img src="docs/img/security.svg" alt="Everything that reaches the Rhizo kernel from cells, snapshot files and the network is untrusted: hostile cells, hostile snapshot files and hostile network frames. The host's control requests are trusted but decoded defensively; the VMM and hardware are trusted. The kernel defends with privilege levels and own address spaces, quotas, KPTI, E0PD, eager FP/SIMD switching, SMEP, SMAP and PAN, write-or-execute pages, and zeroed memory. Three internal reviews and the fixes since then dealt with 28 findings and fuzzers keep them fixed; an external audit is scoped but not done yet." width="800">
+    <img src="docs/img/security.svg" alt="Everything that reaches the Rhizo kernel from cells, snapshot files and the network is untrusted: hostile cells, hostile snapshot files and hostile network frames. The host's control requests are trusted but decoded defensively; the VMM and hardware are trusted. The kernel defends with privilege levels and own address spaces, quotas, KPTI, E0PD, eager FP/SIMD switching, SMEP, SMAP and PAN, write-or-execute pages, and zeroed memory. Three internal reviews and the fixes since then dealt with 31 findings and fuzzers keep them fixed; an external audit is scoped but not done yet." width="800">
   </picture>
 </p>
 
 Rhizo's isolation has been reviewed three times from the inside, and the
-reviews and the work since have dealt with 28 findings (27 fixed, one worked
+reviews and the work since have dealt with 31 findings (30 fixed, one worked
 around), with fuzzers and hostile cells in CI that keep them fixed. Timing
 side channels other than Meltdown and LazyFP are not covered yet. **No external audit has been done**: its scope, ranked
 by risk and estimated at about 39 auditor-days, is ready in
@@ -349,24 +349,33 @@ and what is still open: [`docs/security.md`](docs/security.md).
 </p>
 
 Being built ([`docs/cell-hierarchy.md`](docs/cell-hierarchy.md)): agents
-that live in families, each family walled off from the others. Its first
-phase is in, but for the last checks of CPU weights and timed benchmarks
-on KVM: the cell tree, whose roots each start a domain with its own
-identifiers; budgets carved from the parent; a private loopback network
-per cell; egress policies checked on every socket; the host places,
-re-parents, suspends and kills subtrees; CPUs are shared between domains
-by weight with caps per subtree; every tree change is recorded in a
-hash-chained audit log; snapshots (format version 11) carry a cell's place
-in the tree, and control protocol version 4 speaks it (`rhizo ps --tree`,
-`reparent`, `policy`). Channels and handles are being built next. Designed
-and coming after: abilities (data analysis,
+that live in families, each family walled off from the others. Its four
+phases are in, and the change is closing: only the timed covert-channel
+figures on KVM are left. What is in:
+
+- **Phase 1:** the cell tree, whose roots each start a domain with its own
+  identifiers; budgets carved from the parent; a private loopback network
+  per cell; egress policies checked on every socket; the host places,
+  re-parents, suspends and kills subtrees; CPUs shared between domains by
+  weight, with caps per subtree; a hash-chained audit log of every tree
+  change.
+- **Phase 2:** capability handles whose rights only shrink, and channels
+  between cells.
+- **Phase 3:** shared file views, as snapshots or live.
+- **Phase 4:** cells creating cells through their kernel endpoint
+  (`/run/rhizo/kernel`): forks, template copies and programs as children,
+  with budgets carved from their own and nothing more than they pass.
+
+Snapshots carry a cell's place in the tree and its handles, and control
+protocol version 4 speaks it (`rhizo ps --tree`, `reparent`, `policy`,
+`grant`). Designed and coming after: abilities (data analysis,
 coding tools, a web browser, documents, your own tools) added to an agent as
 child cells from a signed catalogue, as each task needs them.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/hierarchy-dark.svg">
-    <img src="docs/img/hierarchy.svg" alt="Being built: the cell hierarchy; the tree, its domains, budgets, egress policies, CPU shares by weight and the audit log are in, channels and handles come next. The host is the root; each of its children roots a domain. In domain 1, agent A (egress to the model only, 1 GiB and 8 cells) has two children with no egress, tools and a python module, each reached over a channel. In domain 2, agent B (allowlist egress, 512 MiB and 4 cells) has a worker child. A wall separates the domains. Authority flows down; budgets are carved from the parent; there is no shared loopback, files or counters between domains; egress is checked on every socket and only narrowed, by default none; handles carry rights that only shrink. Timing channels on shared CPUs remain, listed and measured." width="800">
+    <img src="docs/img/hierarchy.svg" alt="Being built: the cell hierarchy; the tree, its domains, budgets, egress policies, CPU shares by weight, the audit log, handles, channels, shared views and cells creating cells are in, and the change is closing. The host is the root; each of its children roots a domain. In domain 1, agent A (egress to the model only, 1 GiB and 8 cells) has two children with no egress, tools and a python module, each reached over a channel. In domain 2, agent B (allowlist egress, 512 MiB and 4 cells) has a worker child. A wall separates the domains. Authority flows down; budgets are carved from the parent; there is no shared loopback, files or counters between domains; egress is checked on every socket and only narrowed, by default none; handles carry rights that only shrink. Timing channels on shared CPUs remain, listed and measured." width="800">
   </picture>
 </p>
 
@@ -377,8 +386,9 @@ child cells from a signed catalogue, as each task needs them.
   </picture>
 </p>
 
-- **Families of cells** (the tree, budgets, private loopback, egress, CPU
-  weights and the audit log are built; channels and handles are next). A tree of cells with budgets carved from the parent,
+- **Families of cells** (built: the tree, budgets, private loopback, egress,
+  CPU weights, the audit log, handles, channels, shared views and cells
+  creating cells; closing). A tree of cells with budgets carved from the parent,
   so no fork bomb escapes them; capability handles whose rights only shrink;
   channels as the only way to talk; a private loopback per cell; egress
   policies per family (none, the model, an allowlist), checked on every

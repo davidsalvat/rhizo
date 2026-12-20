@@ -94,5 +94,6 @@ change (design D16).
   Done as design D10 records ("As built (task 4.3)"): the three in-kernel tests, with no change to the kernel
 - [x] 4.4 Benchmark `cell.child_spawn_us` against `control.fork_us`; verify `cargo xtask bench --env ci --check`
   Done as design D10 records ("As built (task 4.4)"): the figure and its `-icount` twin, gated in pull requests; the timing gate (`bench.yml`) runs it on main
-- [ ] 4.5 `docs/security.md` (new boundary: the kernel endpoint), README status; verify by reading
+- [x] 4.5 `docs/security.md` (new boundary: the kernel endpoint), README status; verify by reading
+  Done: `docs/security.md` section "Cells creating cells" (threat model, the boundary, finding S31, the hostile tests); README, `docs/overview.md`, `docs/cell-hierarchy.md` (a status column per phase) and the hierarchy figure's description say phases 1 to 4 are built; the findings count is 31
 - [ ] 4.6 Everything CI runs; verify `cargo xtask ci` on both architectures and CI green
