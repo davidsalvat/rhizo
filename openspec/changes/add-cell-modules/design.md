@@ -107,6 +107,51 @@ that the agent grants the child (`/in`, read-only), or one the child
 grants back (`/out`). A child granting its parent a view is allowed: the
 parent is an ancestor.
 
+**The messages** (task 1.4). Each is one JSON object in one channel
+message.
+
+- `repl:python`: a request is `{"id": N, "code": TEXT}`, with `"seconds"`
+  for its time limit (10 by default). The reply is `{"id": N, "output":
+  TEXT}`: what the code printed and, as in the REPL, the `repr` of a last
+  expression that is not None, capped at 4000 characters, exactly as the
+  snippet tool returns it. Unlike the snippet tool, the session persists:
+  names one request defines stay for the next.
+- `exec`: a request is `{"id": N, "argv": [TEXT...], "stdin": TEXT}`, with
+  `"files": {PATH: TEXT}` written into the module cell first. The reply
+  is `{"id": N, "stdout": TEXT, "stderr": TEXT, "status": N}`.
+- A message that is no such request gets `{"id": N, "error": TEXT}`, with
+  `id` null when it has none.
+
+`rhizo_module.py` is both the Python client (`add`, and a module's
+requests) and the `repl:python` server: run as `rhizo_module.py serve
+repl:python MODULE...`, it imports each module (its warm-up), says `warm`,
+pauses while the host freezes it, and then each copy serves
+`chan/parent`.
+
+**How `exec` runs a command** (task 1.4, decided by the coordinator). A cell
+has no processes: `clone` of a new process is refused, and there is no
+`execve`. A module child also has no `spawn` right (D3a), so it cannot
+start the command as a child cell either. So an `exec` module's entry
+program *is* the command, linked with `rhizo-mod`'s server loop. Each
+`run` request calls the command's `main` in the same program, with the
+standard input and files given, and replies with what it wrote and its
+exit status.
+
+- The limitation: a command must be built with `rhizo-mod`'s server. An
+  arbitrary prebuilt binary cannot be an `exec` module.
+- State persists between runs: whatever a run leaves behind (statics,
+  open files, written files) is there for the next run of the same
+  module child. It is the simpler choice, and it is safe. A module child
+  serves only the agent that added it, and every add is a fresh copy of
+  the template, so nothing crosses between agents or domains. It costs
+  nothing per run. An agent that wants a clean command kills the child
+  and adds it again, at the cost of one `module.add_us`. Restoring the
+  module from its template after each run would cost that on every run,
+  and it would take a kernel path that no module child has.
+- Not chosen: `execve`, or a one-shot right to start a program, in
+  cells. It would grow the ABI and the `cells` spec for one interface.
+  It can be revisited if a later task needs it.
+
 Alternatives:
 
 - **Load the interpreter into the agent's own memory** (layered images,
