@@ -1,0 +1,342 @@
+//! Children a cell makes through its kernel endpoint (spec
+//! `cell-hierarchy`, "Children made by a cell"; design D13 and D14 of
+//! `add-cell-hierarchy`, task 4.2): a `spawn` request makes a copy of the
+//! requester or a program from a copy of its files, as the requester's
+//! child, with limits carved from its budget, policies within its own and
+//! only the handles the request passes. The requester gets a control handle
+//! on it, `cell/<label>`, and the end of a channel to it if it asked.
+//!
+//! The child is made and given its handles before it ever runs, so it
+//! never holds anything but what it was given; anything refused on the way
+//! leaves no trace of it.
+
+use super::asks::*;
+use super::*;
+use rhizo_cap::{Actor, Ask, Label, Object, Rights, Spec};
+use rhizo_control::cell::{Source, Spawn};
+use rhizo_control::{Egress as WireEgress, OnParentEnd as WireOnParentEnd, Proto};
+use rhizo_fs::{Kept, Place};
+
+const ENOEXEC: u16 = 8;
+
+/// The tree's egress policy from a request's: `EINVAL` for a rule that is
+/// none.
+fn egress(e: &WireEgress) -> Result<rhizo_cap::Egress, u16> {
+    Ok(match e {
+        WireEgress::None => rhizo_cap::Egress::None,
+        WireEgress::Full => rhizo_cap::Egress::Full,
+        WireEgress::Rules(rules) => {
+            let rules: Option<Vec<rhizo_cap::Rule>> = rules
+                .iter()
+                .map(|r| {
+                    let proto = match r.proto {
+                        Proto::Tcp => rhizo_cap::Proto::Tcp,
+                        Proto::Udp => rhizo_cap::Proto::Udp,
+                        Proto::Any => rhizo_cap::Proto::Any,
+                    };
+                    rhizo_cap::Rule::new(proto, r.addr, r.prefix, r.lo, r.hi)
+                })
+                .collect();
+            rhizo_cap::Egress::rules(&rules.ok_or(EINVAL)?).map_err(cap_errno)?
+        }
+    })
+}
+
+/// What a `spawn` asks of the tree: `EINVAL` for an empty label, which
+/// would name no control handle.
+fn spec_of(s: &Spawn) -> Result<Spec, u16> {
+    let name = label(&s.label)?;
+    if name.as_bytes().is_empty() {
+        return Err(EINVAL);
+    }
+    let l = &s.limits;
+    Ok(Spec {
+        limits: rhizo_cap::Limits {
+            memory: l.memory,
+            cpu_ns: l.cpu_ns,
+            sockets: l.sockets,
+            cells: l.cells,
+        },
+        on_parent_end: match s.on_parent_end {
+            WireOnParentEnd::Cascade => rhizo_cap::OnParentEnd::Cascade,
+            WireOnParentEnd::Promote => rhizo_cap::OnParentEnd::Promote,
+        },
+        egress: egress(&s.egress)?,
+        ceiling: s.ceiling.as_ref().map(egress).transpose()?,
+        label: name,
+        ..Spec::default()
+    })
+}
+
+/// What a program that cannot start was refused for.
+fn exec_errno(e: &rhizo_abi::ExecError) -> u16 {
+    match e {
+        rhizo_abi::ExecError::File(e) => fs_errno(*e),
+        rhizo_abi::ExecError::Elf(ElfError::OutOfMemory) => ENOMEM,
+        rhizo_abi::ExecError::Elf(_) => ENOEXEC,
+    }
+}
+
+impl Host {
+    /// Answers `spawn` from `asked.cell` (design D14): the child's number in
+    /// the requester's domain, and the requester's end of the channel to
+    /// it if one was asked for. Refused, leaving nothing behind: a kernel
+    /// endpoint for the child with rights the requester's lacks (`EACCES`),
+    /// a label or handle the request names badly, a control handle under
+    /// that label already (`EEXIST`), a source not built yet (a template
+    /// copy, `EOPNOTSUPP`) or that cannot start, and as the tree and the
+    /// grant table refuse the child and its handles.
+    pub(super) fn spawn_for(
+        &mut self,
+        asked: &rhizo_net::Request,
+        s: &Spawn,
+    ) -> Result<(u32, Vec<u32>), u16> {
+        let by = asked.cell;
+        if s.kernel & !asked.rights != 0 {
+            return Err(EACCES);
+        }
+        let spec = spec_of(s)?;
+        let mut passed = Vec::with_capacity(s.pass.len());
+        for p in &s.pass {
+            let l = label(&p.label)?;
+            if l.as_bytes().is_empty() {
+                return Err(EINVAL);
+            }
+            passed.push((
+                self.named(asked, &p.handle)?,
+                Rights::from_bits(p.rights),
+                l,
+            ));
+        }
+        let link = match &s.channel {
+            Some(c) => match label(&c.label)? {
+                l if l.as_bytes().is_empty() => return Err(EINVAL),
+                l => Some((Rights::from_bits(c.rights), l)),
+            },
+            None => None,
+        };
+        let entry = path(Place::Cell(spec.label.as_bytes()));
+        match self.with_live(by, |l| l.fs.rhizo_entry(None, &entry).is_ok()) {
+            Some(false) => {}
+            Some(true) => return Err(EEXIST),
+            None => return Err(ENOENT),
+        }
+        let name = spec.label.clone();
+        let (mut child, fresh) = match &s.source {
+            Source::Fork => match self.copies(by, 1, false) {
+                Some(mut c) => (c.lives.pop().expect("one copy"), false),
+                None => return Err(ENOMEM),
+            },
+            Source::Program { path, argv } => (self.program_of(by, path, argv)?, true),
+            Source::Template(_) => return Err(EOPNOTSUPP),
+        };
+        if let Err(e) = self.enter_child(&mut child, by, spec, fresh) {
+            self.discard(&child);
+            return Err(cap_errno(e));
+        }
+        // It holds no handle but those given now (design D13, fork from
+        // inside), and no live mount of a view it was not given (D11).
+        let gone = child.fs.rhizo_clear();
+        with_net(|net| {
+            for k in gone {
+                if let Kept::Socket(h) = k {
+                    net.release(h);
+                }
+            }
+        });
+        let views = self.with_handles(|_, _, grants| {
+            grants
+                .held_by(by)
+                .any(|(_, x)| matches!(x.object(), Object::View(_)))
+        });
+        if views {
+            child.fs = private_files(&child.fs);
+        }
+        let id = child.cell.id;
+        let given = self.give(&mut child, by, &passed, s.kernel);
+        let reply = given.and_then(|()| self.link_child(&mut child, by, &name, link));
+        match reply {
+            Ok(give) => {
+                let pid = child.cell.pid;
+                // A copy's calls start again: what it waited on is gone.
+                self.admit(|s| file(s, None, child));
+                self.sync_networks(id);
+                Ok((pid, give))
+            }
+            Err(e) => {
+                self.abandon(&child);
+                Err(e)
+            }
+        }
+    }
+
+    /// The program at `path` in live cell `by`'s files, started with
+    /// `argv` on a copy of them, its output kept as `by`'s is.
+    fn program_of(&mut self, by: u32, path: &[u8], argv: &[Vec<u8>]) -> Result<Box<Live>, u16> {
+        let (parent, wake) = self.take_cell(by).ok_or(ENOENT)?;
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let kernel = user::cell_kernel_half();
+        let kernel_half = user::CELL_ROOT_HAS_KERNEL_HALF.then_some(&kernel);
+        let argv: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+        let cell = rhizo_abi::exec::<Format, _, _>(
+            id,
+            user::MACHINE,
+            &parent.fs,
+            path,
+            kernel_half,
+            &mut DirectMap,
+            &mut NewSpace,
+            &mut KernelFrames,
+            &mut KernelPages,
+            &argv,
+            &[],
+            start_random(),
+        );
+        let made = cell.map(|cell| {
+            let files = fork_files(parent.fs.clone(), id);
+            let (output, echo) = (parent.output.is_some(), parent.echo);
+            (cell, files, output, echo)
+        });
+        self.requeue(parent, wake);
+        let (cell, files, output, echo) = made.map_err(|e| exec_errno(&e))?;
+        Ok(self.new_live(cell, output, echo, files, 0))
+    }
+
+    /// Gives `child`, entered under `by` and not yet run, the handles
+    /// `passed` (each derived by `by` from its grant, with at most its
+    /// rights, under its label: `chan/` for an endpoint, `cell/` for a cell
+    /// handle) and a kernel endpoint with `kernel` rights unless 0. On
+    /// failure, what it was given goes with it ([`abandon`]).
+    ///
+    /// [`abandon`]: Self::abandon
+    fn give(
+        &mut self,
+        child: &mut Live,
+        by: u32,
+        passed: &[(u32, Rights, Label)],
+        kernel: u8,
+    ) -> Result<(), u16> {
+        let id = child.cell.id;
+        for (g, rights, l) in passed {
+            let made = self.with_handles(|net, tree, grants| {
+                let object = grants.get(*g).map(rhizo_cap::Grant::object).ok_or(EBADF)?;
+                let ask = Ask {
+                    rights: *rights,
+                    holder: id,
+                    label: l.clone(),
+                    ..Ask::default()
+                };
+                let d = grants
+                    .derive(tree, by, *g, ask, &|_| rhizo_cap::AccelBudget::ZERO)
+                    .map_err(cap_errno)?;
+                match object {
+                    Object::Endpoint(e) => match net.endpoint(e, d, *rights) {
+                        Ok(s) => Ok((Place::Chan(l.as_bytes()), Kept::Socket(s))),
+                        Err(_) => {
+                            let _ = grants.revoke(tree, Actor::Host, d, &mut |_, _| {});
+                            Err(ENOMEM)
+                        }
+                    },
+                    Object::Cell(_) => Ok((Place::Cell(l.as_bytes()), Kept::Grant(d))),
+                    // Views and accelerators are the host's to grant.
+                    _ => {
+                        let _ = grants.revoke(tree, Actor::Host, d, &mut |_, _| {});
+                        Err(EINVAL)
+                    }
+                }
+            })?;
+            put(child, made)?;
+        }
+        if kernel != 0 {
+            let (_, s) = self.kernel_end(id, kernel).map_err(cap_errno)?;
+            put(child, (Place::Kernel, Kept::Socket(s)))?;
+        }
+        Ok(())
+    }
+
+    /// Gives `by` its control handle on `child`, `cell/<name>`, and makes
+    /// the channel `link` asks for, its second end the child's
+    /// `chan/<label>`: returns the sockets the reply passes on (`by`'s
+    /// end of the channel). On failure the child keeps its end, which goes
+    /// with it, and `by` holds nothing new.
+    fn link_child(
+        &mut self,
+        child: &mut Live,
+        by: u32,
+        name: &Label,
+        link: Option<(Rights, Label)>,
+    ) -> Result<Vec<u32>, u16> {
+        let id = child.cell.id;
+        let mut give = Vec::new();
+        if let Some((rights, l)) = link {
+            let [mine, theirs] = self.cell_channel(by, rights, id)?;
+            give.push(mine.1);
+            if let Err(e) = put(child, (Place::Chan(l.as_bytes()), Kept::Socket(theirs.1))) {
+                self.with_handles(|net, tree, grants| {
+                    undo_ends(net, tree, grants, &[mine, theirs])
+                });
+                return Err(e);
+            }
+        }
+        let ask = Ask {
+            rights: Rights::CONTROL,
+            holder: by,
+            label: name.clone(),
+            ..Ask::default()
+        };
+        let control = self.with_handles(|net, tree, grants| {
+            grants.grant(tree, net.channels(), Actor::Cell(by), Object::Cell(id), ask)
+        });
+        let entry = control.map_err(cap_errno).and_then(|g| {
+            match self.with_live(by, |l| {
+                l.fs.rhizo_put(Place::Cell(name.as_bytes()), Kept::Grant(g))
+            }) {
+                Some(Ok(())) => Ok(()),
+                put => {
+                    // The handle on the child goes with it.
+                    Err(match put {
+                        Some(Err(e)) => fs_errno(e),
+                        _ => ENOENT,
+                    })
+                }
+            }
+        });
+        if let Err(e) = entry {
+            self.with_handles(|net, tree, grants| {
+                for &s in &give {
+                    if let Some((_, g, _)) = net.endpoint_of(s) {
+                        let _ =
+                            grants.revoke(tree, Actor::Host, g, &mut |id, _| net.grant_gone(id));
+                    }
+                    net.release(s);
+                }
+            });
+            return Err(e);
+        }
+        Ok(give)
+    }
+
+    /// Lets go of `child`, entered in the tree but never run: the handles
+    /// it holds and those on it end, its memory and sockets go, and its
+    /// parent gets its budget back.
+    fn abandon(&mut self, child: &Live) {
+        let id = child.cell.id;
+        self.cell_left(id, Ending::Killed);
+        self.discard(child);
+        self.leave_child(id);
+    }
+}
+
+/// Puts `kept` at its place in `child`'s `/run/rhizo`; what it names goes
+/// with the child if that fails.
+fn put(child: &mut Live, (place, kept): (Place<'_>, Kept)) -> Result<(), u16> {
+    match child.fs.rhizo_put(place, kept) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if let Kept::Socket(h) = kept {
+                with_net(|net| net.release(h));
+            }
+            Err(fs_errno(e))
+        }
+    }
+}

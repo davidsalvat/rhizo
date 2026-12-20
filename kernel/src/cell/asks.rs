@@ -14,21 +14,21 @@ use rhizo_cap::{AccelBudget, Actor, Ask, Error as CapError, Label, Limits, Objec
 use rhizo_control::cell::{CellReply, CellRequest, Ref, kernel};
 use rhizo_fs::{Kept, Place};
 
-const ENOENT: u16 = 2;
-const EBADF: u16 = 9;
-const EAGAIN: u16 = 11;
-const ENOMEM: u16 = 12;
-const EACCES: u16 = 13;
-const EEXIST: u16 = 17;
-const EINVAL: u16 = 22;
-const EMFILE: u16 = 24;
-const EMLINK: u16 = 31;
-const EPIPE: u16 = 32;
-const EBADMSG: u16 = 74;
-const EMSGSIZE: u16 = 90;
-const EOPNOTSUPP: u16 = 95;
-const ETOOMANYREFS: u16 = 109;
-const EDQUOT: u16 = 122;
+pub(super) const ENOENT: u16 = 2;
+pub(super) const EBADF: u16 = 9;
+pub(super) const EAGAIN: u16 = 11;
+pub(super) const ENOMEM: u16 = 12;
+pub(super) const EACCES: u16 = 13;
+pub(super) const EEXIST: u16 = 17;
+pub(super) const EINVAL: u16 = 22;
+pub(super) const EMFILE: u16 = 24;
+pub(super) const EMLINK: u16 = 31;
+pub(super) const EPIPE: u16 = 32;
+pub(super) const EBADMSG: u16 = 74;
+pub(super) const EMSGSIZE: u16 = 90;
+pub(super) const EOPNOTSUPP: u16 = 95;
+pub(super) const ETOOMANYREFS: u16 = 109;
+pub(super) const EDQUOT: u16 = 122;
 
 /// Set when a call left a request on a kernel endpoint: the boot CPU
 /// serves requests ([`Host::serve_requests`]) while it is set, and looks
@@ -46,7 +46,7 @@ pub(super) fn asked() {
 }
 
 /// The error number of a refusal of the tree or the grant table.
-fn cap_errno(e: CapError) -> u16 {
+pub(super) fn cap_errno(e: CapError) -> u16 {
     match e {
         CapError::NotFound => ENOENT,
         CapError::Exists => EEXIST,
@@ -64,7 +64,7 @@ fn cap_errno(e: CapError) -> u16 {
 }
 
 /// The error number of a refusal of a cell's files.
-fn fs_errno(e: rhizo_fs::Error) -> u16 {
+pub(super) fn fs_errno(e: rhizo_fs::Error) -> u16 {
     match e {
         rhizo_fs::Error::Exists => EEXIST,
         rhizo_fs::Error::NotFound => ENOENT,
@@ -73,12 +73,12 @@ fn fs_errno(e: rhizo_fs::Error) -> u16 {
 }
 
 /// A label as a request gives it: `EINVAL` if it is none.
-fn label(bytes: &[u8]) -> Result<Label, u16> {
+pub(super) fn label(bytes: &[u8]) -> Result<Label, u16> {
     Label::new(bytes).map_err(|_| EINVAL)
 }
 
 /// The `/run/rhizo` path of `place`.
-fn path(place: Place<'_>) -> Vec<u8> {
+pub(super) fn path(place: Place<'_>) -> Vec<u8> {
     let (dir, name): (&[u8], &[u8]) = match place {
         Place::Chan(l) => (b"/run/rhizo/chan/", l),
         Place::Cell(l) => (b"/run/rhizo/cell/", l),
@@ -100,8 +100,6 @@ impl Host {
         allow(dead_code, reason = "used by in-kernel tests")
     )]
     pub fn grant_kernel(&mut self, id: u32, rights: u8) -> Result<u32, CapError> {
-        // The rights of the cell's end.
-        const ENDPOINT: Rights = Rights::SEND.union(Rights::RECEIVE).union(Rights::CARRY);
         if rights == 0 || rights & !kernel::ALL != 0 {
             return Err(CapError::Invalid);
         }
@@ -110,7 +108,23 @@ impl Host {
             Some(true) => return Err(CapError::Exists),
             Some(false) => {}
         }
-        let (g, s) = self.with_handles(|net, tree, grants| {
+        let (g, s) = self.kernel_end(id, rights)?;
+        let put = self.with_live(id, |l| l.fs.rhizo_put(Place::Kernel, Kept::Socket(s)));
+        if put == Some(Ok(())) {
+            return Ok(g);
+        }
+        // Its end reads as closed; the kernel's goes with the cell.
+        self.with_handles(|net, tree, grants| undo_ends(net, tree, grants, &[(g, s)]));
+        Err(CapError::NoMemory)
+    }
+
+    /// A kernel endpoint with `rights` for cell `id`: the grant and socket
+    /// of the cell's end, which the caller puts in its files, and the
+    /// kernel's end held for it.
+    pub(super) fn kernel_end(&mut self, id: u32, rights: u8) -> Result<(u32, u32), CapError> {
+        // The rights of the cell's end.
+        const ENDPOINT: Rights = Rights::SEND.union(Rights::RECEIVE).union(Rights::CARRY);
+        self.with_handles(|net, tree, grants| {
             let ch = net
                 .channels_mut()
                 .create(tree, Actor::Host, &|_| Limits::ZERO)?;
@@ -141,14 +155,7 @@ impl Host {
                 net.drop_channel(ch);
             }
             made
-        })?;
-        let put = self.with_live(id, |l| l.fs.rhizo_put(Place::Kernel, Kept::Socket(s)));
-        if put == Some(Ok(())) {
-            return Ok(g);
-        }
-        // Its end reads as closed; the kernel's goes with the cell.
-        self.with_handles(|net, tree, grants| undo_ends(net, tree, grants, &[(g, s)]));
-        Err(CapError::NoMemory)
+        })
     }
 
     /// Takes and answers every request waiting on a cell's kernel endpoint,
@@ -199,9 +206,10 @@ impl Host {
         }
         let cell = asked.cell;
         match request {
+            CellRequest::Spawn(spawn) => self.spawn_for(asked, spawn),
             CellRequest::Channel { rights } => {
-                let ends = self.cell_channel(cell, Rights::from_bits(*rights))?;
-                Ok((0, ends.to_vec()))
+                let ends = self.cell_channel(cell, Rights::from_bits(*rights), cell)?;
+                Ok((0, ends.iter().map(|e| e.1).collect()))
             }
             CellRequest::Derive {
                 handle,
@@ -223,7 +231,7 @@ impl Host {
     /// The grant `r` names for `asked.cell`: an endpoint its message
     /// carries (`EBADF` once it reads as closed), or its cell handle
     /// `cell/<label>` (`ENOENT` if it has none).
-    fn named(&mut self, asked: &rhizo_net::Request, r: &Ref) -> Result<u32, u16> {
+    pub(super) fn named(&mut self, asked: &rhizo_net::Request, r: &Ref) -> Result<u32, u16> {
         match r {
             Ref::Sent(i) => {
                 let h = asked.handles[usize::from(*i)];
@@ -244,11 +252,18 @@ impl Host {
         }
     }
 
-    /// A channel cell `cell` makes for itself (`channel`): its room
-    /// counted against the cell's memory until it ends (design D10), both
-    /// ends its own, granted by itself with `rights`. Returns their
-    /// sockets, each with the reference the reply passes on.
-    fn cell_channel(&mut self, cell: u32, rights: Rights) -> Result<[u32; 2], u16> {
+    /// A channel cell `cell` makes (`channel`, or a channel to a child it
+    /// asks for): its room counted against the cell's memory until it ends
+    /// (design D10), its first end for the cell and its second for `to`
+    /// (the cell itself or a child), both granted by the cell with
+    /// `rights`. Returns each end's grant and socket, which holds the
+    /// reference the reply or the holder's entry passes on.
+    pub(super) fn cell_channel(
+        &mut self,
+        cell: u32,
+        rights: Rights,
+        to: u32,
+    ) -> Result<[(u32, u32); 2], u16> {
         let room = rhizo_cap::ROOM;
         if self.with_live(cell, |l| l.frames.charge(room)) != Some(true) {
             return Err(ENOMEM);
@@ -260,10 +275,13 @@ impl Host {
                 .map_err(|e| (cap_errno(e), false))?;
             // From here the channel's end gives its room back.
             let mut made: Vec<(u32, u32)> = Vec::new();
-            for end in rhizo_cap::Channels::endpoints(ch) {
+            for (end, holder) in rhizo_cap::Channels::endpoints(ch)
+                .into_iter()
+                .zip([cell, to])
+            {
                 let ask = Ask {
                     rights,
-                    holder: cell,
+                    holder,
                     ..Ask::default()
                 };
                 let object = Object::Endpoint(end);
@@ -286,7 +304,7 @@ impl Host {
                     }
                 }
             }
-            Ok([made[0].1, made[1].1])
+            Ok([made[0], made[1]])
         });
         made.map_err(|(e, created)| {
             if !created {

@@ -260,9 +260,44 @@ impl Host {
     )]
     pub fn fork(&mut self, id: u32, n: usize) -> Option<Vec<u32>> {
         let _p = cost::scope(Part::Spawn);
+        let Copies {
+            lives: mut children,
+            ends,
+            wake,
+            limited,
+        } = self.copies(id, n, true)?;
+        if !self.enter_copies(id, &mut children) {
+            // All or nothing: the children made so far never ran.
+            for child in &children {
+                self.discard(child);
+            }
+            return None;
+        }
+        if limited {
+            self.copies_entered(id);
+        }
+        if any_handles() {
+            self.copy_handles(id, &ends, &mut children);
+        }
+        let ids: Vec<u32> = children.iter().map(|c| c.cell.id).collect();
+        // Copies have their source's egress policy (design D7).
+        self.enter_networks(ids.iter().copied());
+        for child in children {
+            self.requeue(child, wake);
+        }
+        Some(ids)
+    }
+
+    /// `n` copies of live cell `id`, sharing its memory copy-on-write, in
+    /// no tree and not yet run ([`Copies`]); the cell goes back to the
+    /// scheduler. All or none: `None` if the frames run short
+    /// or, for `siblings` (copies placed beside it), the kernel cannot
+    /// take them.
+    #[inline(always)]
+    pub(super) fn copies(&mut self, id: u32, n: usize, siblings: bool) -> Option<Copies> {
         let (mut parent, wake) = self.take_cell(id)?;
         let limited = parent.cell.quota.memory != u64::MAX;
-        if limited && !self.admits_copies(id, n) {
+        if siblings && limited && !self.admits_copies(id, n) {
             self.requeue(parent, wake);
             return None;
         }
@@ -300,26 +335,18 @@ impl Host {
         parent.clean = flushed_by_kernel_on(crate::arch::cpu::index());
         parent.shares = true;
         self.requeue(parent, wake);
-        if children.len() < n || !self.enter_copies(id, &mut children) {
-            // All or nothing: the children made so far never ran.
+        if children.len() < n {
             for child in &children {
                 self.discard(child);
             }
             return None;
         }
-        if limited {
-            self.copies_entered(id);
-        }
-        if any_handles() {
-            self.copy_handles(id, &ends, &mut children);
-        }
-        let ids: Vec<u32> = children.iter().map(|c| c.cell.id).collect();
-        // Copies have their source's egress policy (design D7).
-        self.enter_networks(ids.iter().copied());
-        for child in children {
-            self.requeue(child, wake);
-        }
-        Some(ids)
+        Some(Copies {
+            lives: children,
+            ends,
+            wake,
+            limited,
+        })
     }
 
     /// Frees the memory, tag and sockets of a cell that never ran, leaving
@@ -569,6 +596,19 @@ impl Host {
         self.admit(|s| file(s, None, child));
         Some(child_id)
     }
+}
+
+/// Copies of a live cell, made by [`Host::copies`].
+pub(super) struct Copies {
+    /// The copies, in no tree and not yet run.
+    #[allow(clippy::vec_box, reason = "the scheduler takes each one boxed")]
+    pub lives: Vec<Box<Live>>,
+    /// The sockets the cell's files hold.
+    pub ends: Vec<u32>,
+    /// When the cell next wakes, if it sleeps.
+    pub wake: Option<u64>,
+    /// Whether the cell has a memory limit.
+    pub limited: bool,
 }
 
 impl Host {

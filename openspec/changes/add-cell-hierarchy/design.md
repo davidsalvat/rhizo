@@ -1220,6 +1220,44 @@ until then.
   endpoint closed; what copies and resumed cells hold (D13) comes with
   `spawn`.
 
+**As built (task 4.2, part b): `spawn`.** A fork of the requester and a
+program from its files; a template's copy is answered `EOPNOTSUPP` until
+part c, which brings it with D21's private copies for a template of
+another domain.
+
+- **Made before it runs.** The child is made outside the scheduler: a
+  copy-on-write copy of the requester (the host fork's copy, without
+  its siblings' admission), or the program started on a copy of the
+  requester's files, its output kept as the requester's is. It enters
+  the tree as the requester's child at once, through the tree's own
+  checks with the requester as the actor: a budget it carves its limits
+  and one descendant from (an unlimited requester has none to carve,
+  `EDQUOT`), egress and ceiling within its own (`EACCES`), the depth, and
+  the exposure check of D8. Only then is it given its handles and filed,
+  so it never runs holding anything else.
+- **Only what it is given.** Every handle entry of the copy's
+  `/run/rhizo` goes (`chan/`, `cell/`, `kernel`); the descriptors it
+  inherited on endpoints read as closed, as in any copy; a requester
+  holding a view gives a copy without its live mounts (D11). Each handle
+  passed is derived by the requester, at most its rights, under the
+  label the request names (`chan/<label>` for an endpoint, `cell/<label>`
+  for a cell handle; views and accelerators stay the host's to give),
+  and its own kernel endpoint has at most the requester's rights.
+- **What the requester gets.** `done` with the child's number in its
+  domain, `cell/<label>` with the control right on it, and the first end
+  of the channel asked for, whose room is charged to it; the child's end
+  is `chan/<label>`.
+- **The fork tells itself apart.** The copy is of the requester as it
+  waits for the reply: its wait on its old endpoint ends with end of file
+  (its calls start again when it is filed), while the requester reads
+  `done`.
+- **Refused, nothing left.** A failure after the child entered the tree
+  ends it before it ever ran: the handles it holds and those on it go,
+  its memory and sockets are freed, and its parent gets the budget back.
+- **Copies by the host** keep their kernel endpoint closed for now (D13
+  says it is inherited): part c gives it back with the requests that
+  change where a descendant is.
+
 ## D11. Shared file views (phase 3)
 
 `rhizo-fs` keeps one tree per cell, with blocks shared copy-on-write. There

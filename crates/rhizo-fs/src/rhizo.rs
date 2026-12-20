@@ -322,6 +322,34 @@ impl Tables {
         Ok(kept)
     }
 
+    /// The kernel takes away every handle entry, those of `chan/` and
+    /// `cell/` and `kernel` (a copy that holds only the handles it is given
+    /// next, design D13 of `add-cell-hierarchy`); returns what they held,
+    /// which the caller now holds.
+    pub fn rhizo_clear(&mut self) -> Vec<Kept> {
+        let mut out = Vec::new();
+        let Some(rhizo) = self.rhizo else {
+            return out;
+        };
+        for cells in [false, true] {
+            let sub: &[u8] = if cells { b"cell" } else { b"chan" };
+            let names: Vec<Vec<u8>> = match self.step(rhizo, sub).map(|d| &self.inode(d).node) {
+                Ok(Node::Dir { entries, .. }) => entries.keys().cloned().collect(),
+                _ => continue,
+            };
+            for n in &names {
+                let place = if cells {
+                    Place::Cell(n)
+                } else {
+                    Place::Chan(n)
+                };
+                out.extend(self.rhizo_take(place).ok());
+            }
+        }
+        out.extend(self.rhizo_take(Place::Kernel).ok());
+        out
+    }
+
     /// What the `/run/rhizo` entry `path` stands for, to open or connect
     /// it; `Refused` if `path` names something else.
     pub fn rhizo_entry(&self, dirfd: Option<Fd>, path: &[u8]) -> Result<Kept> {

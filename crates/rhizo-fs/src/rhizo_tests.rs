@@ -394,3 +394,37 @@ fn rhizo_dir_keeps_the_inbox() {
     assert!(!fs.has_sockets());
     assert_eq!(fs.take_released(), [5]);
 }
+
+/// Design D13 of `add-cell-hierarchy`, fork from inside: the kernel takes
+/// every handle entry away from a copy, endpoints, cell handles and the
+/// kernel endpoint, handing back what they held; the generation and the
+/// inbox stay, and entries can be given again.
+#[test]
+fn rhizo_clear_takes_every_handle() {
+    let mut fs = granted();
+    fs.rhizo_put(Place::Chan(b"more"), Kept::Socket(8)).unwrap();
+    fs.rhizo_put(Place::Kernel, Kept::Socket(11)).unwrap();
+    let mut held = fs.rhizo_clear();
+    held.sort_by_key(|k| format!("{k:?}"));
+    assert_eq!(
+        held,
+        [
+            Kept::Grant(3),
+            Kept::Socket(11),
+            Kept::Socket(7),
+            Kept::Socket(8)
+        ]
+    );
+    assert_eq!(
+        names(&mut fs, b"/run/rhizo"),
+        list(&[b".", b"..", b"generation", b"inbox"])
+    );
+    assert_eq!(fs.sockets().collect::<Vec<_>>(), [9], "the inbox's");
+    assert!(!fs.has_dropped(), "nothing handed back twice");
+    assert!(fs.rhizo_clear().is_empty());
+    fs.rhizo_put(Place::Cell(b"peer"), Kept::Grant(4)).unwrap();
+    assert_eq!(
+        fs.rhizo_entry(None, b"/run/rhizo/cell/peer"),
+        Ok(Kept::Grant(4))
+    );
+}
