@@ -1,0 +1,480 @@
+//! The `api` engine: the broker as the `model` gateway (design D8 of
+//! `add-accelerators`). Sessions on a hosted model go to an
+//! OpenAI-compatible `/v1/chat/completions` endpoint, with the API key the
+//! broker holds. The key is read from an environment variable on the
+//! host, and no frame carries it, so it never enters the VM.
+//!
+//! A hosted API takes text, not a model's token ids, so a session on a
+//! hosted model speaks **byte tokens**: each token is a byte (0 to 255)
+//! of UTF-8 text. What a cell appends becomes the user's turn, and what
+//! it generates becomes the assistant's turn. Every request carries a
+//! provider cache key derived from a secret of this broker and the cell's
+//! domain, so two domains never share a provider cache through it.
+
+use super::{Engine, http};
+use crate::audit::sha256;
+use rhizo_accel::frame::{Failure, Params};
+use rhizo_accel::{Dtype, Fingerprint, Layout, preimage};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::time::Instant;
+
+/// How long the provider keeps a cached prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lifetime {
+    /// The provider's default (`in_memory`: minutes).
+    Short,
+    /// The extended lifetime (`24h`).
+    Long,
+}
+
+impl Lifetime {
+    fn name(self) -> &'static str {
+        match self {
+            Lifetime::Short => "in_memory",
+            Lifetime::Long => "24h",
+        }
+    }
+}
+
+/// The fingerprint of hosted model `model` at `url`: no weights the
+/// broker can hash, so its name stands for them, with byte tokens and no
+/// KV of the broker's.
+pub fn hosted_model(url: &str, model: &str) -> Fingerprint {
+    let name = sha256(format!("rhizo-hosted/v1\0{url}\0{model}").as_bytes());
+    let bytes = sha256(b"rhizo byte tokens");
+    let layout = Layout {
+        layers: 0,
+        kv_heads: 0,
+        head_dim: 0,
+        dtype: Dtype::F32,
+        rope_theta: 0,
+    };
+    sha256(&preimage(&name, &bytes, &layout))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    User,
+    Assistant,
+}
+
+#[derive(Debug)]
+struct Session {
+    domain: u32,
+    turns: Vec<(Role, Vec<u8>)>,
+}
+
+/// A hosted model behind an OpenAI-compatible API.
+pub struct Api {
+    address: String,
+    url: String,
+    model: String,
+    key: String,
+    /// Mixed with the domain into the provider's cache key.
+    secret: [u8; 32],
+    lifetime: Lifetime,
+    sessions: HashMap<u32, Session>,
+    next: u32,
+    prefilled: u64,
+}
+
+impl std::fmt::Debug for Api {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the key.
+        f.debug_struct("Api")
+            .field("url", &self.url)
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Api {
+    /// The engine for `model` at `url`, with API key `key` and cache-key
+    /// secret `secret`.
+    pub fn new(
+        url: &str,
+        model: &str,
+        key: String,
+        secret: [u8; 32],
+        lifetime: Lifetime,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            address: http::address(url)?,
+            url: url.to_string(),
+            model: model.to_string(),
+            key,
+            secret,
+            lifetime,
+            sessions: HashMap::new(),
+            next: 1,
+            prefilled: 0,
+        })
+    }
+
+    /// The provider's cache key for the cells of `domain`.
+    pub fn cache_key(&self, domain: u32) -> String {
+        let mut input = b"rhizo-cache-key/v1".to_vec();
+        input.extend_from_slice(&self.secret);
+        input.extend_from_slice(&domain.to_le_bytes());
+        super::hex(&sha256(&input))
+    }
+
+    /// Input tokens the provider computed, not read from its cache.
+    #[cfg(test)]
+    pub fn prefilled(&self) -> u64 {
+        self.prefilled
+    }
+}
+
+/// The API key in environment variable `var`.
+pub fn key_from_env(var: &str) -> Result<String, String> {
+    match std::env::var(var) {
+        Ok(key) if !key.is_empty() => Ok(key),
+        _ => Err(format!("the API key variable {var} is not set")),
+    }
+}
+
+/// 32 bytes from the host's random source.
+pub fn secret() -> Result<[u8; 32], String> {
+    use std::io::Read;
+    let mut out = [0; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut out))
+        .map_err(|e| format!("cannot read /dev/urandom: {e}"))?;
+    Ok(out)
+}
+
+impl Engine for Api {
+    fn model(&self) -> Fingerprint {
+        hosted_model(&self.url, &self.model)
+    }
+
+    fn kv_bytes(&self) -> u64 {
+        0
+    }
+
+    fn open(&mut self, domain: u32) -> Result<u32, Failure> {
+        let id = self.next;
+        self.next += 1;
+        self.sessions.insert(
+            id,
+            Session {
+                domain,
+                turns: Vec::new(),
+            },
+        );
+        Ok(id)
+    }
+
+    fn append(&mut self, session: u32, tokens: &[u32]) -> Result<u64, Failure> {
+        let bytes: Vec<u8> = tokens
+            .iter()
+            .map(|&t| u8::try_from(t).map_err(|_| Failure::Refused))
+            .collect::<Result<_, _>>()?;
+        let s = self.sessions.get_mut(&session).ok_or(Failure::NoSession)?;
+        match s.turns.last_mut() {
+            Some((Role::User, text)) => text.extend_from_slice(&bytes),
+            _ => s.turns.push((Role::User, bytes)),
+        }
+        Ok(0)
+    }
+
+    fn generate(&mut self, session: u32, params: Params) -> Result<(Vec<u32>, u64), Failure> {
+        let s = self.sessions.get(&session).ok_or(Failure::NoSession)?;
+        if !matches!(s.turns.last(), Some((Role::User, _))) {
+            return Err(Failure::Refused);
+        }
+        let messages: Vec<Value> = s
+            .turns
+            .iter()
+            .map(|(role, text)| {
+                let role = match role {
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                };
+                json!({"role": role, "content": String::from_utf8_lossy(text)})
+            })
+            .collect();
+        let body = json!({
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": params.max,
+            "temperature": f64::from(params.temperature) / 1000.0,
+            "seed": params.seed,
+            "prompt_cache_key": self.cache_key(s.domain),
+            "prompt_cache_retention": self.lifetime.name(),
+        });
+        let start = Instant::now();
+        let reply = http::post(
+            &self.address,
+            "/v1/chat/completions",
+            Some(&self.key),
+            &body,
+        )?;
+        let time_us = start.elapsed().as_micros() as u64;
+        let text = reply["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or(Failure::DeviceLost)?;
+        let usage = &reply["usage"];
+        let input = usage["prompt_tokens"].as_u64().unwrap_or(0);
+        let cached = usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        self.prefilled += input.saturating_sub(cached);
+        // At most what was asked for, whatever the provider counts as a
+        // token.
+        let bytes: Vec<u8> = text.bytes().take(params.max as usize).collect();
+        if let Some(s) = self.sessions.get_mut(&session) {
+            s.turns.push((Role::Assistant, bytes.clone()));
+        }
+        Ok((bytes.into_iter().map(u32::from).collect(), time_us))
+    }
+
+    fn close(&mut self, session: u32) -> Result<(), Failure> {
+        self.sessions
+            .remove(&session)
+            .map(|_| ())
+            .ok_or(Failure::NoSession)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fake_api;
+    use super::super::{Broker, Engine};
+    use super::*;
+    use rhizo_accel::frame::{Header, Reply, Request};
+    use rhizo_accel::{Budget, Rights};
+
+    /// Not a real key: the fake checks it, and nothing else ever sees it.
+    const KEY: &str = "test-key-not-a-real-secret";
+    const MODEL: &str = "fake-hosted-model";
+    const LONG: &str = "A long shared prompt. ";
+
+    fn gateway(
+        lifetime: Lifetime,
+    ) -> (
+        Broker<Api>,
+        std::sync::Arc<std::sync::Mutex<fake_api::State>>,
+    ) {
+        let (url, state) = fake_api::start(KEY, MODEL);
+        let api = Api::new(&url, MODEL, KEY.into(), [5; 32], lifetime).unwrap();
+        (Broker::new(api), state)
+    }
+
+    fn at(domain: u32) -> Header {
+        Header { id: 1, domain }
+    }
+
+    fn open(broker: &mut Broker<Api>, domain: u32) -> u32 {
+        let model = broker.engine.model();
+        let budget = Budget {
+            mem: 0,
+            kv_host: 0,
+            time: 0,
+            sessions: 1,
+        };
+        match broker.handle(
+            at(domain),
+            Request::Open {
+                model,
+                rights: Rights::INFER,
+                budget,
+            },
+        )[..]
+        {
+            [Reply::Opened { session }] => session,
+            ref other => panic!("{other:?}"),
+        }
+    }
+
+    fn say(broker: &mut Broker<Api>, domain: u32, session: u32, text: &str) -> Vec<Reply> {
+        let tokens = text.bytes().map(u32::from).collect();
+        let charged = broker.handle(at(domain), Request::Append { session, tokens });
+        assert!(
+            matches!(charged[..], [Reply::Charge { mem: 0, .. }]),
+            "{charged:?}"
+        );
+        let params = rhizo_accel::frame::Params {
+            max: 64,
+            temperature: 0,
+            seed: 1,
+        };
+        broker.handle(at(domain), Request::Generate { session, params })
+    }
+
+    fn text(replies: &[Reply]) -> String {
+        match replies {
+            [
+                Reply::Tokens {
+                    tokens, done: true, ..
+                },
+                Reply::Charge { .. },
+            ] => tokens
+                .iter()
+                .map(|&t| char::from(u8::try_from(t).unwrap()))
+                .collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn api_gateway_chats_in_byte_tokens() {
+        let (mut broker, state) = gateway(Lifetime::Short);
+        let s = open(&mut broker, 1);
+        let first = text(&say(&mut broker, 1, s, "Hello"));
+        assert!(first.starts_with("answer "), "{first}");
+        let second = text(&say(&mut broker, 1, s, "And then?"));
+        assert_ne!(first, second, "the second turn sees the first answer");
+        assert_eq!(state.lock().unwrap().writes, 2);
+
+        // Byte tokens only; a session must end on the user's turn to
+        // generate.
+        let wide = broker.handle(
+            at(1),
+            Request::Append {
+                session: s,
+                tokens: vec![256],
+            },
+        );
+        assert_eq!(
+            wide,
+            vec![Reply::Failed {
+                session: s,
+                failure: Failure::Refused
+            }]
+        );
+        let params = rhizo_accel::frame::Params {
+            max: 4,
+            temperature: 0,
+            seed: 1,
+        };
+        assert_eq!(
+            broker.handle(at(1), Request::Generate { session: s, params }),
+            vec![Reply::Failed {
+                session: s,
+                failure: Failure::Refused
+            }]
+        );
+        let t = open(&mut broker, 1);
+        let short = broker.handle(
+            at(1),
+            Request::Append {
+                session: t,
+                tokens: vec![b'x'.into()],
+            },
+        );
+        assert_eq!(short.len(), 1);
+        match &broker.handle(at(1), Request::Generate { session: t, params })[..] {
+            [Reply::Tokens { tokens, .. }, _] => assert_eq!(tokens.len(), 4, "at most max"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn api_gateway_keeps_the_key_on_the_host() {
+        let (mut broker, state) = gateway(Lifetime::Short);
+        let s = open(&mut broker, 1);
+        let replies = say(&mut broker, 1, s, "Hello");
+        let mut bytes = Vec::new();
+        for r in &replies {
+            r.encode(at(1), &mut bytes);
+        }
+        assert!(!bytes.windows(KEY.len()).any(|w| w == KEY.as_bytes()));
+        assert!(!format!("{:?}", broker.engine).contains(KEY));
+        assert_eq!(state.lock().unwrap().auth, vec![format!("Bearer {KEY}")]);
+
+        // A wrong key is refused by the provider, and reported as such.
+        let (url, _) = fake_api::start(KEY, MODEL);
+        let wrong = Api::new(
+            &url,
+            MODEL,
+            "another-test-key".into(),
+            [5; 32],
+            Lifetime::Short,
+        );
+        let mut broker = Broker::new(wrong.unwrap());
+        let s = open(&mut broker, 1);
+        let failed = say(&mut broker, 1, s, "Hello");
+        assert_eq!(
+            failed,
+            vec![Reply::Failed {
+                session: s,
+                failure: Failure::Refused
+            }]
+        );
+        assert!(key_from_env("RHIZO_TEST_KEY_THAT_IS_NEVER_SET").is_err());
+    }
+
+    #[test]
+    fn api_gateway_reuses_the_provider_cache_within_its_lifetime() {
+        let (mut broker, state) = gateway(Lifetime::Short);
+        let s = open(&mut broker, 1);
+        say(&mut broker, 1, s, &LONG.repeat(20));
+        let after_first = broker.engine.prefilled();
+        say(&mut broker, 1, s, "next");
+        let second = broker.engine.prefilled() - after_first;
+        assert!(
+            second < after_first,
+            "{second} computed again of {after_first}"
+        );
+        let counts = |st: &fake_api::State| (st.writes, st.reads);
+        assert_eq!(counts(&state.lock().unwrap()), (2, 1));
+
+        // Past the short lifetime, the prefix is gone.
+        state.lock().unwrap().now += 301;
+        say(&mut broker, 1, s, "later");
+        assert_eq!(state.lock().unwrap().reads, 1, "a miss");
+
+        // The long lifetime outlives an hour's suspension.
+        let (mut broker, state) = gateway(Lifetime::Long);
+        let s = open(&mut broker, 1);
+        say(&mut broker, 1, s, &LONG.repeat(20));
+        state.lock().unwrap().now += 3600;
+        say(&mut broker, 1, s, "next");
+        assert_eq!(state.lock().unwrap().reads, 1, "a hit after an hour");
+    }
+
+    #[test]
+    fn api_gateway_domains_never_share_a_cache_key() {
+        let (mut broker, state) = gateway(Lifetime::Short);
+        let (a, b) = (open(&mut broker, 1), open(&mut broker, 2));
+        let same = "The same prompt in both domains";
+        let in_a = text(&say(&mut broker, 1, a, same));
+        let in_b = text(&say(&mut broker, 2, b, same));
+        assert_eq!(in_a, in_b, "the same answer");
+        let st = state.lock().unwrap();
+        assert_eq!(
+            (st.writes, st.reads),
+            (2, 0),
+            "domain 2 did not read domain 1's cache"
+        );
+        let expected: std::collections::BTreeSet<String> =
+            [broker.engine.cache_key(1), broker.engine.cache_key(2)].into();
+        assert_eq!(st.keys, expected);
+        drop(st);
+        // Another broker's secret gives other keys.
+        let other = Api::new(
+            "http://127.0.0.1:1",
+            MODEL,
+            KEY.into(),
+            [6; 32],
+            Lifetime::Short,
+        );
+        assert_ne!(other.unwrap().cache_key(1), broker.engine.cache_key(1));
+
+        // Sessions of one domain share its cache.
+        let c = open(&mut broker, 1);
+        say(&mut broker, 1, c, same);
+        assert_eq!(state.lock().unwrap().reads, 1);
+    }
+
+    #[test]
+    fn api_gateway_names_models_by_endpoint_and_name() {
+        let a = hosted_model("http://h:1", "m");
+        assert_eq!(a, hosted_model("http://h:1", "m"));
+        assert_ne!(a, hosted_model("http://h:1", "n"));
+        assert_ne!(a, hosted_model("http://h:2", "m"));
+    }
+}

@@ -31,7 +31,7 @@ D11).
 
 ## 3. Phase C: hosted APIs (no GPU)
 
-- [ ] 3.1 The broker as the `model` gateway: API keys on the host only, sessions on hosted models, a fake API server with a prefix cache and lifetimes (D8); verify `cargo test -p rhizo-cli api_gateway`
+- [x] 3.1 The broker as the `model` gateway: API keys on the host only, sessions on hosted models, a fake API server with a prefix cache and lifetimes (D8); verify `cargo test -p rhizo-cli api_gateway`
 - [ ] 3.2 Routing of fork families, breakpoints at fork points, lifetimes from the cell's state, cache keys derived per domain (D8, D9); verify `cargo test -p rhizo-accel routing` and the in-kernel `ten_forks_one_cache_write`
 - [ ] 3.3 Benchmark `accel.api_cache_writes` (D13); verify `cargo xtask bench`
 

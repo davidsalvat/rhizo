@@ -125,13 +125,21 @@ Commands:
                              Convert a file saved by an older kernel (one
                              format version before) to the current version
   accel serve [options]      Run an accelerator broker until interrupted
-      --engine <e>           fake (deterministic, no model) or llama (a
-                             llama-server; needs --server and --model)
+      --engine <e>           fake (deterministic, no model), llama (a
+                             llama-server; needs --server and --model), or
+                             api (the model gateway: a hosted model's
+                             OpenAI-compatible API; needs --server, --model
+                             and --api-key-env)
       --listen <addr>        Where the kernel reaches it (default
                              127.0.0.1:7070)
       --mem <size>           The fake engine's device memory (default 1G)
       --server <url>         The llama-server (http://host:port)
-      --model <file>         The GGUF file it serves, for the fingerprint
+      --model <file|name>    The GGUF file llama serves, for the
+                             fingerprint; the hosted model's name for api
+      --api-key-env <var>    The variable holding the API key, which stays
+                             on the host
+      --lifetime <l>         short (default) or long: how long the provider
+                             keeps cached prompts
 
 Every command prints the time the kernel took and the round trip from the
 host. The state (VM, control socket, console log) lives in --state, or
@@ -292,6 +300,14 @@ pub enum Engine {
     Fake { mem: u64 },
     /// A `llama-server` at `server` serving the GGUF file `model`.
     Llama { server: String, model: PathBuf },
+    /// Hosted model `model` at `server`, with the API key in environment
+    /// variable `key_env`; `long`: the provider's extended cache lifetime.
+    Api {
+        server: String,
+        model: String,
+        key_env: String,
+        long: bool,
+    },
 }
 
 /// A parsed command line.
@@ -669,13 +685,15 @@ fn parse_audit(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_accel(args: &[String]) -> Result<Command, String> {
-    const USAGE: &str = "usage: rhizo accel serve [--engine fake|llama] [--listen <addr>] \
-                         [--mem <size>] [--server <url> --model <file>]";
+    const USAGE: &str = "usage: rhizo accel serve [--engine fake|llama|api] [--listen <addr>] \
+                         [--mem <size>] [--server <url> --model <file|name>] \
+                         [--api-key-env <var>] [--lifetime short|long]";
     let Some(("serve", rest)) = args.split_first().map(|(sub, rest)| (sub.as_str(), rest)) else {
         return Err(USAGE.into());
     };
     let (mut listen, mut engine) = ("127.0.0.1:7070".to_string(), "fake".to_string());
     let (mut mem, mut server, mut model) = (1u64 << 30, None, None);
+    let (mut key_env, mut long) = (None, None);
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -684,13 +702,30 @@ fn parse_accel(args: &[String]) -> Result<Command, String> {
             "--listen" => listen.clone_from(value),
             "--mem" => mem = crate::tree::size(value)?,
             "--server" => server = Some(value.clone()),
-            "--model" => model = Some(PathBuf::from(value)),
+            "--model" => model = Some(value.clone()),
+            "--api-key-env" => key_env = Some(value.clone()),
+            "--lifetime" => {
+                long = Some(match value.as_str() {
+                    "short" => false,
+                    "long" => true,
+                    _ => return Err(format!("--lifetime short or long; {USAGE}")),
+                });
+            }
             other => return Err(format!("unknown option `{other}`; {USAGE}")),
         }
     }
-    let engine = match (engine.as_str(), server, model) {
-        ("fake", None, None) => Engine::Fake { mem },
-        ("llama", Some(server), Some(model)) => Engine::Llama { server, model },
+    let engine = match (engine.as_str(), server, model, key_env, long) {
+        ("fake", None, None, None, None) => Engine::Fake { mem },
+        ("llama", Some(server), Some(model), None, None) => Engine::Llama {
+            server,
+            model: PathBuf::from(model),
+        },
+        ("api", Some(server), Some(model), Some(key_env), long) => Engine::Api {
+            server,
+            model,
+            key_env,
+            long: long.unwrap_or(false),
+        },
         _ => return Err(USAGE.into()),
     };
     Ok(Command::AccelServe(AccelServe { listen, engine }))
@@ -1028,6 +1063,37 @@ mod tests {
         assert!(parse_words("accel serve --engine llama --model m.gguf").is_err());
         assert!(parse_words("accel serve --engine fake --server http://h:8").is_err());
         assert!(parse_words("accel serve --engine gpu").is_err());
+        assert_eq!(
+            command("accel serve --engine api --server http://h:8 --model m --api-key-env K"),
+            Command::AccelServe(AccelServe {
+                listen: "127.0.0.1:7070".into(),
+                engine: Engine::Api {
+                    server: "http://h:8".into(),
+                    model: "m".into(),
+                    key_env: "K".into(),
+                    long: false,
+                },
+            })
+        );
+        assert!(matches!(
+            command(
+                "accel serve --engine api --server s --model m --api-key-env K --lifetime long"
+            ),
+            Command::AccelServe(AccelServe {
+                engine: Engine::Api { long: true, .. },
+                ..
+            })
+        ));
+        assert!(parse_words("accel serve --engine api --server s --model m").is_err());
+        assert!(
+            parse_words("accel serve --engine llama --server s --model m --lifetime long").is_err()
+        );
+        assert!(
+            parse_words(
+                "accel serve --engine api --server s --model m --api-key-env K --lifetime 1h"
+            )
+            .is_err()
+        );
         assert!(parse_words("accel serve --mem").is_err());
         assert!(parse_words("accel ls").is_err());
     }
