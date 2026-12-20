@@ -789,7 +789,8 @@ fn files_module() {
 /// manifest asks for `model`, and the operator approves it. The module
 /// child connects to an index (the echo server), to the model endpoint and
 /// to another port of the host: only the model connects; the others fail
-/// with `EACCES`, audited under the module child. Everything comes back
+/// with `EACCES`, audited under the module child, which then waits until
+/// it ends with its agent. Everything comes back
 /// when they end. Not run without a card, an echo server and a model
 /// server.
 fn requests_grants_no_internet() {
@@ -834,7 +835,9 @@ fn no_internet(targets: &[alloc::string::String]) {
     host.set_modules(agent, policy).expect("its policy");
     host.grant_kernel(agent, kernel::MODULES)
         .expect("kernel endpoint");
-    let argv: Vec<&[u8]> = targets.iter().map(|t| t.as_bytes()).collect();
+    // It stays alive once it has answered, until the host has looked.
+    let mut argv: Vec<&[u8]> = alloc::vec![b"hold"];
+    argv.extend(targets.iter().map(|t| t.as_bytes()));
     let requests = spawn(&mut host, "reach", &argv);
     assert!(host.freeze(requests));
     host.load_module(requests, b"requests", b"2.32", false, model.clone(), MIN)
@@ -858,8 +861,8 @@ fn no_internet(targets: &[alloc::string::String]) {
         Some(model),
         "no wider than its agent's"
     );
-    host.run(|h| h.finished(child).is_some());
-    assert_eq!(ended(&host, child), (Ending::Exit(0), "DCD\n".into()));
+    host.run(|h| h.output(child).is_some_and(|o| o.ends_with(b"\n")));
+    assert_eq!(host.output(child), Some(&b"DCD\n"[..]));
     let denied: Vec<_> = core::iter::from_fn(crate::audit::take)
         .filter(|r| r.kind == crate::audit::Kind::Egress && r.cell == child)
         .collect();
@@ -875,6 +878,7 @@ fn no_internet(targets: &[alloc::string::String]) {
         ended(&host, agent),
         (Ending::Killed, "kernel 0\nrequests 0 2\ndone\n".into())
     );
+    assert_eq!(ended(&host, child), (Ending::Killed, "DCD\n".into()));
     assert!(host.drop_template(requests));
     assert!(host.tree().is_empty());
 }

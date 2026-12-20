@@ -4,6 +4,8 @@
 //! - `ADDR:PORT...`: connects to each destination with TCP and prints one
 //!   letter for it: `C` connected, `D` denied (`EACCES`), `R` any other
 //!   failure (refused, unreachable); then a newline;
+//! - `hold ADDR:PORT...`: the same, then sleeps until it is ended (a
+//!   module child the host looks at once it has answered);
 //! - `take N ADDR:PORT`: starts N connections to ADDR:PORT through the
 //!   network card and binds N sockets to ephemeral ports, closing each,
 //!   prints `holding` and sleeps until the host wakes it (a neighbour that
@@ -79,15 +81,20 @@ fn main() -> i32 {
         );
         return 0;
     }
+    let hold = arg(1) == Some(b"hold");
+    let first = 1 + hold as usize;
     let mut said = [0u8; 16];
     let mut n = 0;
-    while let Some(target) = arg(n + 1) {
+    while let Some(target) = arg(n + first) {
         check(n < said.len() - 1, "at most 15 destinations");
         said[n] = try_connect(&address(target));
         n += 1;
     }
     said[n] = b'\n';
     print(&said[..=n]);
+    if hold {
+        sleep_ns(3_600_000_000_000);
+    }
     0
 }
 
