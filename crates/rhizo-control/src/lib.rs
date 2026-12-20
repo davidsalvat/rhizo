@@ -831,6 +831,10 @@ pub enum Grantable {
     /// A new channel between the holder and this cell, each holding one
     /// end with the same rights and label.
     Channel(u32),
+    /// A handle on every model of accelerator `accel` (its number, as
+    /// [`AccelInfo::id`]) reserving `budget`, as `/run/rhizo/accel/<label>`
+    /// (version 6; a reader that predates it refuses the frame).
+    Accel { accel: u32, budget: AccelBudget },
 }
 
 impl Grantable {
@@ -839,6 +843,7 @@ impl Grantable {
         match self {
             Grantable::Cell(_) => rights::CELL,
             Grantable::Channel(_) => rights::CHANNEL,
+            Grantable::Accel { .. } => rights::ACCEL,
         }
     }
 }
@@ -1022,9 +1027,10 @@ pub enum Request {
     /// another domain are full copies.
     Withdraw(u32),
     /// Grant running cell `to` `object` with `rights` (at most the
-    /// object's, [`Grantable::rights`]) as `/run/rhizo/cell/<label>` or,
-    /// for a channel, `chan/<label>` in both cells (version 4, design D9
-    /// of `add-cell-hierarchy`); replies [`Body::Grants`], the grants made.
+    /// object's, [`Grantable::rights`]) as `/run/rhizo/cell/<label>`, for
+    /// a channel `chan/<label>` in both cells (version 4, design D9 of
+    /// `add-cell-hierarchy`), for an accelerator `accel/<label>` (version
+    /// 6); replies [`Body::Grants`], the grants made.
     Grant {
         to: u32,
         object: Grantable,
@@ -1255,6 +1261,10 @@ impl Request {
                 match object {
                     Grantable::Cell(c) => w.u8(0).u32(*c),
                     Grantable::Channel(c) => w.u8(1).u32(*c),
+                    Grantable::Accel { accel, budget } if v6 => {
+                        w.u8(2).u32(*accel).accel_budget(budget)
+                    }
+                    Grantable::Accel { .. } => return Err(Error::Version),
                 };
                 w.u16(*rights).bytes(label);
                 kind::GRANT
@@ -1438,6 +1448,10 @@ impl Request {
                 let object = match r.u8()? {
                     0 => Grantable::Cell(r.u32()?),
                     1 => Grantable::Channel(r.u32()?),
+                    2 if v6 => Grantable::Accel {
+                        accel: r.u32()?,
+                        budget: r.accel_budget()?,
+                    },
                     _ => return Err(Error::Malformed),
                 };
                 let rights = r.u16()?;
