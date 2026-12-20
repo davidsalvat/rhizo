@@ -6,14 +6,14 @@
 
 ## 2. The agent
 
-- [ ] 2.1 `cells/c/agent_state.c` and its line in `cells/expected.rs` (D2); verify the differential check on a Linux host (`cargo xtask check`) and `cargo xtask test --only ktest` on both architectures
-- [ ] 2.2 In-kernel test in `kernel/src/tests/libc.rs`: the agent answers on its host input, answers with the same digest after a suspend and a lazy resume, and its copies of a frozen template answer (D3, D7); verify `cargo xtask test --only ktest` on both architectures
+- [x] 2.1 `cells/c/agent_state.c` and its line in `cells/expected.rs` (D2); verify the differential check on a Linux host (`cargo xtask check`) and `cargo xtask test --only ktest` on both architectures
+- [x] 2.2 In-kernel test in `kernel/src/tests/libc.rs`: the agent answers on its host input, answers with the same digest after a suspend and a lazy resume, and its copies of a frozen template answer (D3, D7); verify `cargo xtask test --only ktest` on both architectures
 
 ## 3. Rhizo's side
 
-- [ ] 3.1 `bench=compare` and `mib=N` boot options (D6); verify `cargo test -p rhizo-core options`
-- [ ] 3.2 `kernel/src/cell/bench/compare.rs`: cold start, request, suspend, resume, fork of 1, 10 and 100 copies with a `rhizo-mark compare-fork-N` and the kernel's bytes per cell, every sample printed (D6, D9, D10, D11); verify `cargo xtask compare --vmm qemu-microvm` (without KVM) prints every Rhizo figure for both state sizes
-- [ ] 3.3 Marks read the VMM's PSS (D10); verify `cargo test -p xtask pss`
+- [x] 3.1 `bench=compare` and `mib=N` boot options (D6); verify `cargo test -p rhizo-core options`
+- [x] 3.2 `kernel/src/cell/bench/compare.rs`: cold start, request, suspend, resume, fork of 1, 10 and 100 copies with a `rhizo-mark compare-fork-N` and the kernel's bytes per cell, every sample printed (D6, D9, D10, D11); verify `cargo xtask compare --vmm qemu-microvm` (without KVM) prints every Rhizo figure for both state sizes
+- [x] 3.3 Marks read the VMM's PSS (D10); verify `cargo test -p xtask pss`
 
 ## 4. Firecracker's side (needs KVM: a run of `compare.yml`)
 
