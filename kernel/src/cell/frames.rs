@@ -14,9 +14,10 @@ pub(super) struct Refs {
     /// number, value = references beyond the first. Grown on demand, so
     /// cells that never fork cost nothing.
     extra: Vec<u16>,
-    /// One bit per frame the page cache keeps, until it is freed: a
-    /// reference to one that a cell gives back credits it nothing (finding
-    /// S30 in `docs/security.md`). Grown on demand.
+    /// One bit per frame the page cache filled, until the frame is freed:
+    /// no cell was charged for it, so giving it back credits nobody, even
+    /// after the cache let it go (finding S30 in `docs/security.md`,
+    /// design D3 of `meter-unmetered-memory`). Grown on demand.
     kept: Vec<u64>,
 }
 
@@ -52,9 +53,17 @@ pub(super) fn init_refs() {
     SHARED.with(|s| s.kept.reserve(1));
 }
 
-/// Marks frame `phys` as one the page cache keeps (see [`Refs::kept`]).
+/// Marks frame `phys` as one the page cache filled (see [`Refs::kept`]),
+/// with a count of references, so that only frames that have one are
+/// looked up when freed.
 pub(super) fn keep(phys: u64) {
-    SHARED.with(|s| s.set_kept((phys / FRAME_SIZE) as usize, true));
+    let index = (phys / FRAME_SIZE) as usize;
+    SHARED.with(|s| {
+        if s.extra.len() <= index {
+            s.extra.resize(index + 1, 0);
+        }
+        s.set_kept(index, true);
+    });
 }
 
 impl Frames for KernelFrames {
@@ -83,13 +92,14 @@ impl Frames for KernelFrames {
     }
 
     fn free(&mut self, phys: u64, size: PageSize) {
-        drop_ref(phys, size, false, false);
+        drop_ref(phys, size);
     }
 
-    /// A reference to a frame the page cache keeps credits nothing (the
-    /// cache holds another until it drops the frame, see [`unkeep`]).
+    /// A reference to a frame the page cache filled credits nothing, even
+    /// after the cache let the frame go (design D3 of
+    /// `meter-unmetered-memory`).
     fn release(&mut self, phys: u64, size: PageSize) -> bool {
-        drop_ref(phys, size, false, true)
+        drop_ref(phys, size)
     }
 
     fn share(&mut self, phys: u64) {
@@ -128,39 +138,33 @@ impl Frames for KernelFrames {
     }
 }
 
-/// Drops one reference to the frame at `phys`, after marking it kept no
-/// more if `unkeep`, and frees it with the last; returns, if `ask`,
-/// whether the reference credits whoever gave it back (see
-/// [`Frames::release`]). Without `ask` (a cell's teardown, whose meter
-/// goes) nothing is looked up for it.
+/// Drops one reference to the frame at `phys`, and frees the frame with
+/// the last; returns whether whoever gave it back is credited for it: not
+/// for a frame the page cache filled, which nobody was charged for.
 #[inline(always)]
-fn drop_ref(phys: u64, size: PageSize, unkeep: bool, ask: bool) -> bool {
+fn drop_ref(phys: u64, size: PageSize) -> bool {
     let _p = cost::scope(Part::Frames);
     let index = (phys / FRAME_SIZE) as usize;
-    let (shared, credit) = SHARED.with(|s| {
-        if unkeep {
-            s.set_kept(index, false);
+    let (shared, credit) = SHARED.with(|s| match s.extra.get_mut(index) {
+        Some(extra) if *extra > 0 => {
+            *extra -= 1;
+            (true, !s.is_kept(index))
         }
-        match s.extra.get_mut(index) {
-            Some(extra) if *extra > 0 => {
-                *extra -= 1;
-                (true, !ask || !s.is_kept(index))
+        // A frame that had references: the page cache's mark goes with it.
+        Some(_) => {
+            let kept = s.is_kept(index);
+            if kept {
+                s.set_kept(index, false);
             }
-            _ => (false, true),
+            (false, !kept)
         }
+        None => (false, true),
     });
     if !shared {
         let frames = (size.bytes() / FRAME_SIZE) as usize;
         memory::with_frames(|f| f.free_contiguous(phys, frames));
     }
     credit
-}
-
-/// Drops the page cache's (or an image's) reference to the frame at
-/// `phys`: the frame is kept by the kernel no more, so the references
-/// cells still hold credit them when given back.
-pub(super) fn unkeep(phys: u64, size: PageSize) {
-    drop_ref(phys, size, true, false);
 }
 
 /// Whether the cell of `meter` may take `bytes` more: what its memory

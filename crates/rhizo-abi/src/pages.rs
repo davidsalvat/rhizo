@@ -60,13 +60,16 @@ struct Scope {
 /// of public files only ([`Page::is_public`]); they are filled when the
 /// host publishes them and kept while pinned, so a map of one always hits.
 ///
-/// Each domain keeps at most `limit` pages. No cell can make the cache drop
-/// a page another cell maps (design D3 of `close-cross-cell-leaks`): a full
-/// domain drops only its pages no file holds any more, which nobody can map
-/// again, and a page it has no room for is the caller's own copy;
-/// [`trim`](Self::trim) drops only what frees memory. Public pages are kept
-/// apart, so that dropping every domain's pages gives back every record of
-/// them.
+/// Each domain keeps at most `limit` pages, mapped ones included: a page
+/// stays while a cell maps it (design D3 of `meter-unmetered-memory`), so
+/// the frames a domain's cells map from the cache, which no quota counts,
+/// never exceed it. No cell can make the cache drop a page another cell
+/// maps (design D3 of `close-cross-cell-leaks`): a full domain drops only
+/// its pages that no file holds any more and no cell maps, and a page it
+/// has no room for is the caller's own copy, counted in its quota;
+/// [`trim`](Self::trim) drops only pages no cell maps. Public pages are
+/// kept apart, so that dropping every domain's pages gives back every
+/// record of them.
 #[derive(Debug)]
 pub struct PageCache {
     /// Domains' pages, and their frames.
@@ -212,16 +215,14 @@ impl PageCache {
         self.len() != before
     }
 
-    /// Drops every page whose dropping frees memory: those no mapping
-    /// uses, and those no file holds any more. A page a cell maps from a
-    /// file stays, so memory pressure from one cell never drops the pages
-    /// another uses. Public pages no cell maps go too, published or not
+    /// Drops every page no mapping uses, which frees its frame. A page a
+    /// cell maps stays, so memory pressure from one cell never drops the
+    /// pages another uses, and the frames a domain maps from the cache stay
+    /// within its limit. Public pages no cell maps go too, published or not
     /// (design D21 of `add-cell-hierarchy`): a domain that maps one later
     /// keeps its own. Returns whether one was dropped.
     pub fn trim(&mut self, frames: &mut impl Frames) -> bool {
-        let dropped = self.drop_unless(frames, |_, page, phys, frames| {
-            page.is_held_elsewhere() && frames.is_shared(phys)
-        });
+        let dropped = self.drop_unless(frames, |_, _, phys, frames| frames.is_shared(phys));
         let before = self.public.len();
         let owners = &mut self.public_frames;
         self.public.retain(|_, kept| {
@@ -240,8 +241,9 @@ impl PageCache {
     }
 
     /// Room for one more page of `scope`: drops that domain's pages no
-    /// file holds any more (nobody can map them again), looking at most
-    /// once every `limit / 16` refusals while it stays full.
+    /// file holds any more (nobody can map them again) and no cell maps,
+    /// looking at most once every `limit / 16` refusals while it stays
+    /// full.
     fn room(&mut self, scope: u32, frames: &mut impl Frames) -> bool {
         let s = self.scopes.get(&scope).copied().unwrap_or_default();
         if s.len < self.limit {
@@ -251,8 +253,8 @@ impl PageCache {
             self.scopes.entry(scope).or_default().wait -= 1;
             return false;
         }
-        self.drop_unless(frames, |of, page, _, _| {
-            of != scope || page.is_held_elsewhere()
+        self.drop_unless(frames, |of, page, phys, frames| {
+            of != scope || page.is_held_elsewhere() || frames.is_shared(phys)
         });
         let room = self.kept(scope) < self.limit;
         if !room {
@@ -514,7 +516,10 @@ mod tests {
     }
 
     /// A full cache makes room by dropping the pages no file holds any
-    /// more: nobody can map those again, so dropping them shows nothing.
+    /// more and no cell maps: nobody can map those again, so dropping them
+    /// shows nothing. A page a cell still maps stays, so the frames a
+    /// domain maps from the cache never exceed its limit (design D3 of
+    /// `meter-unmetered-memory`).
     #[test]
     fn a_full_cache_drops_pages_nobody_can_map() {
         let mut fs = rhizo_fs::Fs::new();
@@ -540,14 +545,21 @@ mod tests {
         };
         let fd = fs.open(None, b"/a", rw, 1).unwrap();
         fs.write(fd, b"!", Some(0)).unwrap();
+        // Still mapped: kept, and the cache stays full.
+        for _ in 0..2 {
+            assert_eq!(cache.share(&b, 1, &mut mem, &mut frames), Share::Own);
+        }
+        assert!(!cache.trim(&mut frames) && cache.len() == 1);
+        frames.free(first, PageSize::Small); // unmapped
         let second = cache.share(&b, 1, &mut mem, &mut frames);
         let Share::Kept(phys, true) = second else {
             panic!("{second:?}");
         };
-        assert!(phys != first && cache.len() == 1);
-        for phys in [first, phys] {
-            frames.free(phys, PageSize::Small);
-        }
+        assert!(
+            cache.len() == 1 && mem.read_u64(phys) & 0xff == 2,
+            "/b kept"
+        );
+        frames.free(phys, PageSize::Small);
         cache.trim(&mut frames);
         assert_eq!(frames.outstanding(), 0);
     }

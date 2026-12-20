@@ -1,6 +1,7 @@
 //! Quotas (spec `isolation`, change `add-cell-quotas`).
 
 use super::*;
+use rhizo_cell::quota::Quota;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -8,7 +9,74 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cpu_quota_ends_the_cell),
     ktest_case!(file_and_socket_quotas_travel_with_the_cell),
     ktest_case!(a_cell_holds_a_bounded_share_of_sockets),
+    ktest_case!(pipes_count),
+    ktest_case!(kept_file_pages_count),
 ];
+
+/// Memory a hostile cell with an 8 MiB quota (`memory`) may take beyond
+/// it: its page tables' tail and what the kernel keeps for it in records.
+const SLACK: u64 = 1 << 20;
+
+/// Runs `hog` cell `id` until it says `exhausted`, then checks the
+/// kernel's free memory dropped by at most `most` since `free` (spec
+/// `isolation`, change `meter-unmetered-memory`); ends it and returns
+/// its output.
+fn exhausted_within(host: &mut Host, id: u32, free: u64, most: u64) -> alloc::string::String {
+    while !host.output(id).is_some_and(|o| o.ends_with(b"exhausted\n")) {
+        assert!(host.finished(id).is_none(), "{:?}", host.finished(id));
+        host.step();
+    }
+    let took = free.saturating_sub(memory::free_bytes());
+    let out = alloc::string::String::from_utf8_lossy(host.output(id).expect("live")).into_owned();
+    assert!(
+        took <= most,
+        "{out}: the kernel lost {took} bytes, at most {most} allowed"
+    );
+    assert!(host.kill(id));
+    host.run(|h| h.finished(id).is_some());
+    out
+}
+
+/// A cell with an 8 MiB memory quota makes pipes holding 64 KiB each
+/// until refused: they count in its quota.
+fn pipes_count() {
+    const QUOTA: u64 = 8 << 20;
+    let before = memory_balance();
+    let mut host = Host::new();
+    let free = memory::free_bytes();
+    let hog = spawn(&mut host, "hog", &[b"pipes"]);
+    let quota = Quota {
+        memory: QUOTA,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(hog, quota));
+    exhausted_within(&mut host, hog, free, QUOTA + SLACK);
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// A cell with an 8 MiB memory quota maps new contents of a file of its
+/// own 1024 times, keeping every mapping, with room for 64 pages kept
+/// for its domain: the pages it maps beyond them count in its quota.
+fn kept_file_pages_count() {
+    const QUOTA: u64 = 8 << 20;
+    const KEPT: usize = 64;
+    let before = memory_balance();
+    crate::cell::limit_kept_pages(Some(KEPT));
+    let mut host = Host::new();
+    let free = memory::free_bytes();
+    let hog = spawn(&mut host, "hog", &[b"cache"]);
+    let quota = Quota {
+        memory: QUOTA,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(hog, quota));
+    let most = QUOTA + KEPT as u64 * FRAME_SIZE + SLACK;
+    exhausted_within(&mut host, hog, free, most);
+    crate::cell::limit_kept_pages(None);
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
 
 /// A cell with a memory quota is refused (`ENOMEM`) once its pages reach
 /// it, and keeps running; a cell without one, next to it, still gets the
@@ -21,7 +89,6 @@ fn memory_quota_refuses_the_cell_not_the_others() {
 }
 
 fn quota_refuses_the_hog(args: &[&[u8]]) {
-    use rhizo_cell::quota::Quota;
     const QUOTA: u64 = 8 << 20;
     let before = memory_balance();
     let mut host = Host::new();
@@ -56,7 +123,6 @@ fn quota_refuses_the_hog(args: &[&[u8]]) {
 /// slice that used it up, whether one thread or several used it; the cell
 /// next to it runs to its end.
 fn cpu_quota_ends_the_cell() {
-    use rhizo_cell::quota::Quota;
     let mut host = Host::new();
     let quota = Quota {
         cpu_ns: 30_000_000,
@@ -83,7 +149,6 @@ fn cpu_quota_ends_the_cell() {
 /// stop at `ENFILE` and descriptors at `EMFILE`; a fork, a copy of a
 /// template and a resumed snapshot of the cell keep them.
 fn file_and_socket_quotas_travel_with_the_cell() {
-    use rhizo_cell::quota::Quota;
     fn ready(host: &mut Host) -> u32 {
         let id = spawn(host, "limits", &[]);
         let quota = Quota {

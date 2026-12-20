@@ -52,6 +52,9 @@ pub enum EpollOp {
 
 impl Tables {
     fn alloc_object(&mut self, object: Object) -> u32 {
+        if matches!(object, Object::Pipe { .. }) {
+            self.pipes += 1;
+        }
         let object = Some(Arc::new(object));
         match self.objects.iter().position(Option::is_none) {
             Some(i) => {
@@ -327,6 +330,7 @@ impl Tables {
                 if *readers + *writers > 0 {
                     return;
                 }
+                self.pipes -= 1;
                 i
             }
             Target::Event(i) | Target::Epoll(i) => i,

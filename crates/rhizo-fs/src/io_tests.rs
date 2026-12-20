@@ -216,6 +216,33 @@ fn forks_copy_pipes() {
     assert_eq!(parent.read_pipe(r, 8, &mut |_| true), Err(Error::Again));
 }
 
+/// Design D2 of `meter-unmetered-memory`: pipes are counted from their
+/// making to the close of their last end, the host's input among them,
+/// and a fork starts with its parent's.
+#[test]
+fn pipes_are_counted_until_their_last_end_closes() {
+    let mut fs = Fs::new();
+    let (r, w) = fs.pipe(false, false).unwrap();
+    let (r2, w2) = fs.pipe(false, false).unwrap();
+    assert_eq!(fs.pipe_count(), 2);
+    let copy = fs.dup(w, 0, false, false).unwrap();
+    let child = fs.clone();
+    for fd in [r, w, r2] {
+        fs.close(fd).unwrap();
+    }
+    assert_eq!(fs.pipe_count(), 2, "ends of both are open");
+    fs.close(w2).unwrap();
+    assert_eq!(fs.pipe_count(), 1);
+    fs.close(copy).unwrap();
+    assert_eq!(fs.pipe_count(), 0);
+    assert_eq!(child.pipe_count(), 2, "the fork's own");
+    fs.host_input().unwrap();
+    assert_eq!(fs.pipe_count(), 1);
+    fs.close(0).unwrap();
+    fs.close_input().unwrap();
+    assert_eq!(fs.pipe_count(), 0);
+}
+
 #[test]
 fn objects_round_trip_and_corruption_is_refused() {
     let mut fs = Fs::new();
@@ -238,6 +265,11 @@ fn objects_round_trip_and_corruption_is_refused() {
     assert_eq!(back.epoll_interests(ep).unwrap().len(), 2);
     assert_eq!(back.socket(s), Ok(0));
     assert_eq!(back.socket_name(None, b"/sock"), Ok(9));
+    assert_eq!(
+        (fs.pipe_count(), back.pipe_count()),
+        (1, 1),
+        "pipes counted"
+    );
     for len in 0..bytes.len() {
         assert!(Fs::decode(&bytes[..len]).is_err(), "truncated at {len}");
     }

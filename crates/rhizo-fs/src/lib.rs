@@ -366,6 +366,8 @@ pub struct Tables {
     names: u64,
     /// Open socket descriptions.
     socket_descs: u32,
+    /// Pipes, each counted at its capacity against the cell's memory.
+    pipes: u32,
     /// Pipes, event counters and `epoll` instances.
     objects: Vec<Option<Arc<io::Object>>>,
     /// Socket handles whose last description closed, for the kernel to
@@ -419,6 +421,7 @@ impl Tables {
             used: 0,
             names: 0,
             socket_descs: 0,
+            pipes: 0,
             objects: Vec::new(),
             released: Vec::new(),
             fd_limit: FD_MAX,
@@ -534,6 +537,13 @@ impl Tables {
     /// the kernel counts against the cell's memory.
     pub fn socket_count(&self) -> u32 {
         self.socket_descs
+    }
+
+    /// Pipes: each holds up to [`PIPE_CAP`] bytes of the kernel's memory,
+    /// which the kernel counts against the cell's memory (design D2 of
+    /// `meter-unmetered-memory`).
+    pub fn pipe_count(&self) -> u32 {
+        self.pipes
     }
 
     fn desc(&self, fd: Fd) -> Result<&Desc> {

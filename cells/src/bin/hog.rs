@@ -8,6 +8,16 @@
 //! `add-cell-hierarchy`: files count in its memory). With argument `wait`,
 //! it starts only once the host gave it a file `/go`; with `hold`, it
 //! keeps what it took until it is ended (a reserved root's neighbour).
+//! Memory the kernel takes for it besides its pages (change
+//! `meter-unmetered-memory`), each followed by `exhausted` and kept until
+//! it is ended:
+//!
+//! - `pipes`: makes pipes, each filled with 64 KiB, until refused, and
+//!   prints `pipes N`;
+//! - `cache`: writes 64 KiB of new contents into a file and maps it, 1024
+//!   times or until refused, keeping every mapping (file pages kept for
+//!   its domain), and prints `maps N`.
+//!
 //! Never run on Linux.
 #![no_std]
 #![no_main]
@@ -74,9 +84,90 @@ fn wait_for_go() {
     }
 }
 
+/// Pipes filled with 64 KiB each until `pipe2` refuses; returns them.
+fn pipes() -> usize {
+    static CHUNK: [u8; 64 << 10] = [7; 64 << 10];
+    const O_NONBLOCK: usize = 0o4000;
+    let mut made = 0;
+    loop {
+        let mut fds = [0i32; 2];
+        let r = syscall(
+            nr::PIPE2,
+            [fds.as_mut_ptr() as usize, O_NONBLOCK, 0, 0, 0, 0],
+        );
+        if r < 0 {
+            return made;
+        }
+        let w = fds[1] as usize;
+        let n = syscall(
+            nr::WRITE,
+            [w, CHUNK.as_ptr() as usize, CHUNK.len(), 0, 0, 0],
+        );
+        check(n == CHUNK.len() as isize, "a pipe takes 64 KiB");
+        made += 1;
+    }
+}
+
+/// Maps new contents of a 64 KiB file 1024 times, or until refused;
+/// returns the mappings made.
+fn cache() -> usize {
+    const LEN: usize = 64 << 10;
+    static mut CHUNK: [u8; LEN] = [0; LEN];
+    let fd = one_byte_file();
+    let mut maps = 0;
+    while maps < 1024 {
+        // SAFETY: the cell has one thread, and nothing else borrows it.
+        let chunk = unsafe { &mut *core::ptr::addr_of_mut!(CHUNK) };
+        for (i, b) in chunk.iter_mut().enumerate().step_by(512) {
+            *b = (maps + i) as u8 ^ (maps >> 8) as u8;
+        }
+        chunk[0] = maps as u8;
+        chunk[1] = (maps >> 8) as u8;
+        let n = syscall(nr::PWRITE64, [fd, chunk.as_ptr() as usize, LEN, 0, 0, 0]);
+        if n != LEN as isize {
+            break;
+        }
+        let p = syscall(nr::MMAP, [0, LEN, 1, 0x02, fd, 0]);
+        if p < 0 {
+            check(p == ENOMEM, "mmap fails with ENOMEM");
+            break;
+        }
+        maps += 1;
+    }
+    maps
+}
+
+/// Prints `what N` and `exhausted`, and keeps everything until ended.
+fn hold(what: &[u8], n: usize) -> i32 {
+    print(what);
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut v = n;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    print(b" ");
+    print(&digits[at..]);
+    print(b"\nexhausted\n");
+    loop {
+        sleep_ns(3_600_000_000_000);
+    }
+}
+
 fn main() -> i32 {
     if arg(1) == Some(b"wait") {
         wait_for_go();
+    }
+    if arg(1) == Some(b"pipes") {
+        return hold(b"pipes", pipes());
+    }
+    if arg(1) == Some(b"cache") {
+        return hold(b"maps", cache());
     }
     if arg(1) == Some(b"write") {
         write_file();

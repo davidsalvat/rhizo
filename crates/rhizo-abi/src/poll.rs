@@ -70,7 +70,7 @@ pub(crate) fn would_wait<F, M, T, A, S: Services>(
     block(cx, timeout).unwrap_or(-EAGAIN)
 }
 
-pub(crate) fn pipe2<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn pipe2<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     flags: u64,
@@ -78,7 +78,13 @@ pub(crate) fn pipe2<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
         return -EINVAL;
     }
-    let (r, w) = match cx.fs.pipe(flags & O_NONBLOCK != 0, flags & O_CLOEXEC != 0) {
+    let before = cx.held();
+    if !cx.store(crate::PIPE_BYTES) {
+        return -ENOMEM;
+    }
+    let made = cx.fs.pipe(flags & O_NONBLOCK != 0, flags & O_CLOEXEC != 0);
+    cx.settle(crate::PIPE_BYTES, before);
+    let (r, w) = match made {
         Ok(ends) => ends,
         Err(e) => return err(e),
     };
@@ -86,8 +92,10 @@ pub(crate) fn pipe2<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     out[..4].copy_from_slice(&r.to_le_bytes());
     out[4..].copy_from_slice(&w.to_le_bytes());
     if cx.write(addr, &out).is_err() {
+        let before = cx.held();
         let _ = cx.fs.close(r);
         let _ = cx.fs.close(w);
+        cx.settle(0, before);
         return -EFAULT;
     }
     0
