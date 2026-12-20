@@ -73,7 +73,7 @@ mod tree;
 mod views;
 
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
-pub use accel::FAKE_MODEL;
+pub use accel::{FAKE_MODEL, hosted_model};
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use agent::*;
 #[cfg(feature = "control")]

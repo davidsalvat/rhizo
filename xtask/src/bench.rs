@@ -736,6 +736,8 @@ fn measure_cells(
     let mut snapshot_bytes = None;
     let mut fork_pt_frames = None;
     let mut density = None;
+    // The most cache writes any run counted, or why none counted.
+    let (mut api_writes, mut api_skipped) = (None::<u64>, None);
     for &vmm in &opts.vmms {
         if vmm.unavailable_reason(opts.accel).is_some() {
             continue; // already reported by the boot benchmark
@@ -867,6 +869,11 @@ fn measure_cells(
                             accel_token.push(token as f64 / 1000.0);
                         }
                         Some(Err(why)) => accel_skipped = Some(why),
+                        None => {}
+                    }
+                    match parse_api_line(&out.output) {
+                        Some(Ok(writes)) => api_writes = api_writes.max(Some(writes)),
+                        Some(Err(why)) => api_skipped = Some(format!("{why} ({})", vmm.id())),
                         None => {}
                     }
                     if let Some((c, w)) = parse_threads_line(&out.output) {
@@ -1146,6 +1153,16 @@ fn measure_cells(
             }
         }
         Err(e) => skipped.push(("accel.*/direct/host".into(), e)),
+    }
+    // Design D13 of `add-accelerators`: 1 on the fake API.
+    match (api_writes, api_skipped) {
+        (Some(writes), _) => metrics.push(deterministic(
+            "accel.api_cache_writes",
+            "writes",
+            writes as f64,
+        )),
+        (None, Some(why)) => skipped.push(("accel.api_cache_writes".into(), why)),
+        (None, None) => {}
     }
     if let Some(frames) = pt_frames {
         metrics.push(deterministic("cell.pt_frames", "frames", frames as f64));
@@ -1436,6 +1453,16 @@ fn parse_accel_line(output: &str) -> Option<std::result::Result<(u64, u64), Stri
     let open = crate::profile::field(line, "rhizo-accel", "session_open_ns")?;
     let token = crate::profile::field(line, "rhizo-accel", "token_rtt_ns")?;
     Some(Ok((open, token)))
+}
+
+/// The provider cache writes of the hosted-model line of a `bench-cell`
+/// kernel, or why it was skipped (no broker on that VMM).
+fn parse_api_line(output: &str) -> Option<std::result::Result<u64, String>> {
+    let line = output.lines().find(|l| l.starts_with("rhizo-accel-api "))?;
+    if let Some(why) = line.strip_prefix("rhizo-accel-api skipped: ") {
+        return Some(Err(why.trim().to_string()));
+    }
+    crate::profile::field(line, "rhizo-accel-api", "cache_writes").map(Ok)
 }
 
 /// `(pipe_rtt_ns, loopback_rtt_ns, tcp_resume_ns)` of the network line of
@@ -4113,6 +4140,23 @@ mod tests {
         );
         assert_eq!(parse_accel_line("rhizo-accel session_open_ns=1\n"), None);
         assert_eq!(parse_accel_line("nothing\n"), None);
+    }
+
+    #[test]
+    fn api_line_is_parsed() {
+        assert_eq!(
+            parse_api_line("rhizo-accel-api cache_writes=1\n"),
+            Some(Ok(1))
+        );
+        assert_eq!(
+            parse_api_line("rhizo-accel-api skipped: no hosted model on this VMM\n"),
+            Some(Err("no hosted model on this VMM".into()))
+        );
+        assert_eq!(parse_api_line("rhizo-accel-api writes=1\n"), None);
+        assert_eq!(
+            parse_api_line("rhizo-accel session_open_ns=1 token_rtt_ns=2\n"),
+            None
+        );
     }
 
     #[test]

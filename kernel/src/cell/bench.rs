@@ -341,6 +341,18 @@ fn benchmarks(console: &mut impl Console) {
                 "rhizo-accel skipped: {why}"
             ),
         };
+        // Cache writes of forks on a hosted model (task 3.3): a count, but
+        // through the broker on the host as well.
+        let _ = match api_cache_writes() {
+            Ok(writes) => writeln!(
+                rhizo_hal::ConsoleWriter(console),
+                "rhizo-accel-api cache_writes={writes}"
+            ),
+            Err(why) => writeln!(
+                rhizo_hal::ConsoleWriter(console),
+                "rhizo-accel-api skipped: {why}"
+            ),
+        };
     }
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),

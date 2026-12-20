@@ -9,7 +9,7 @@
 use super::cells::{ended, spawn};
 use super::handles::go;
 use super::*;
-use crate::cell::{FAKE_MODEL, no_files};
+use crate::cell::{FAKE_MODEL, hosted_model, no_files};
 use alloc::format;
 use alloc::string::String;
 use rhizo_cap::{AccelBudget, AccelTerms, Rights};
@@ -153,28 +153,6 @@ fn forked_sessions_continue_without_prefill() {
 
 /// An address and port.
 type Endpoint = ([u8; 4], u16);
-
-/// The hosted model `xtask`'s broker serves besides the fake (`hosted=HEX`,
-/// its fingerprint, whose endpoint has a port chosen at start), and the
-/// fake API server behind it (`api=ADDR:PORT`).
-fn hosted_model() -> Option<([u8; 32], Endpoint)> {
-    let mut buf = [0u8; 1024];
-    let cmdline = crate::arch::platform::cmdline(&mut buf);
-    let (mut model, mut api) = (None, None);
-    for word in cmdline.split(|b| b.is_ascii_whitespace()) {
-        if let Some(hex) = word.strip_prefix(b"hosted=").filter(|h| h.len() == 64) {
-            let mut out = [0u8; 32];
-            for (o, pair) in out.iter_mut().zip(hex.chunks_exact(2)) {
-                let digit = |d: u8| (d as char).to_digit(16);
-                *o = (digit(pair[0])? * 16 + digit(pair[1])?) as u8;
-            }
-            model = Some(out);
-        } else if let Some(v) = word.strip_prefix(b"api=") {
-            api = rhizo_core::options::endpoint(v);
-        }
-    }
-    model.zip(api)
-}
 
 /// A host with the broker's two models registered, and an `accel hosted`
 /// cell with a handle on the hosted one for itself and `copies` copies,

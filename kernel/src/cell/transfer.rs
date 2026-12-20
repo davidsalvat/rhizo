@@ -142,8 +142,8 @@ impl Host {
     /// Sends `request` to `port` at `ip` over TCP through the network
     /// card, closes its sending side, and returns what comes back until
     /// the other end closes (the in-kernel tests' plain HTTP requests to
-    /// the host).
-    #[cfg(feature = "ktest")]
+    /// the host, and `accel.api_cache_writes`'s to the fake API).
+    #[cfg(any(feature = "ktest", feature = "bench-cell"))]
     pub fn exchange(
         &mut self,
         ip: [u8; 4],
