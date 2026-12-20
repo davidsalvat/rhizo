@@ -200,6 +200,8 @@ pub(super) fn spec_of(p: &Placement) -> Result<cap::Spec, (Error, String)> {
         weight,
         cpu_max: p.cpu_max,
         cpus: p.cpus,
+        // Protocol version 4 gives no module policy.
+        modules: cap::modules::Policy::EMPTY,
     })
 }
 

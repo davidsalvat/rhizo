@@ -259,8 +259,21 @@ request delegates one (D3a).
   gets a child whose connections outside the model endpoint fail with
   `EACCES`.
 - A child cell's policy (made by the agent with `spawn`, or by the host
-  under the agent) has at most the parent's entries and a budget carved
-  from the parent's module budget.
+  under the agent) is within the parent's (entries, approver, and a
+  budget no larger), and its budget is carved from the child's own
+  limits, which come from the parent's free budget. (Amended with task
+  1.2: an ordinary child is carved from the parent's free budget, not its
+  module budget, so that only module children draw on the module budget;
+  the bound on the child is the same.)
+- **In the tree** (task 1.2). A cell's module budget is reserved from its
+  limits whole while it holds the policy, and a module child's limits
+  come from what is left of it, never from the rest of the agent's
+  limits. A module child, and every cell below one, always cascades when
+  its parent ends, and no cell moves or promotes it: a promotion takes the
+  promoted cell's reservation out of every ancestor's limits, and through
+  a module child it would leave the agent's limits smaller than the
+  module budget they hold. The host may move a module child, which then is
+  one no more. Only the host sets a cell's policy after it is made.
 - In a snapshot or a fork the policy travels with the cell. A snapshot
   loaded from bytes gets its policy intersected with what its new parent
   allows (H-D13).
@@ -677,8 +690,9 @@ the same way already.
 
 - The module policy, with its budget and what is in use, is cell state:
   snapshot format version 14 (with the delta page records of D4).
-- A module child is an ordinary child cell. It follows `on_parent_end`
-  (by default cascade: the agent's capabilities end with it).
+- A module child is an ordinary child cell, carved from its agent's
+  module budget. It always cascades: the agent's capabilities end with it
+  (D3, in the tree).
 - A fork of the agent by the host follows H-D13. The channels to its
   module children read as reset in the copy, and the copy has no
   children, so it adds its own modules again when it needs them. Each add

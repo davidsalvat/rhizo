@@ -1,7 +1,7 @@
 //! The ownership tree (design D1 to D4 of `add-cell-hierarchy`).
 
 use crate::limits::{CHILDREN_MAX, DEPTH_MAX, LABEL_MAX, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN};
-use crate::{Egress, Error, alloc_point, reserve};
+use crate::{Egress, Error, alloc_point, modules, reserve};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -183,6 +183,10 @@ pub struct Spec {
     /// An exclusive CPU set, one bit per CPU, roots only (design D17; 0:
     /// none).
     pub cpus: u64,
+    /// Its module policy (design D3 of `add-cell-modules`): its budget is
+    /// carved from its limits, and under a parent it is within the
+    /// parent's.
+    pub modules: modules::Policy,
 }
 
 impl Default for Spec {
@@ -196,12 +200,14 @@ impl Default for Spec {
             weight: WEIGHT_DEFAULT,
             cpu_max: u32::MAX,
             cpus: 0,
+            modules: modules::Policy::EMPTY,
         }
     }
 }
 
 /// A cell's policies: egress (design D7), exposure ceiling (D8), label,
-/// CPU weight and cap (D23) and exclusive CPU set (D17). Shared by the
+/// CPU weight and cap (D23), exclusive CPU set (D17) and module policy
+/// (design D3 of `add-cell-modules`). Shared by the
 /// cells that have the same ones (a cell's copies, every cell with the
 /// defaults) and replaced, never changed, so a socket can keep the policy
 /// it was made under.
@@ -213,6 +219,7 @@ pub struct Policy {
     pub weight: u16,
     pub cpu_max: u32,
     pub cpus: u64,
+    pub modules: modules::Policy,
 }
 
 impl Policy {
@@ -224,6 +231,7 @@ impl Policy {
         weight: WEIGHT_DEFAULT,
         cpu_max: u32::MAX,
         cpus: 0,
+        modules: modules::Policy::EMPTY,
     };
 }
 
@@ -241,6 +249,12 @@ pub struct Node {
     children: u16,
     depth: u8,
     on_parent_end: OnParentEnd,
+    /// Whether it is a module child: its limits are carved from its
+    /// parent's module budget, not from the rest of its limits.
+    module: bool,
+    /// Whether its module policy is not the empty one: what has no module
+    /// policy skips every module check, at no cost.
+    moduled: bool,
     limits: Limits,
     policy: Arc<Policy>,
 }
@@ -300,6 +314,7 @@ impl Node {
             weight: p.weight,
             cpu_max: p.cpu_max,
             cpus: p.cpus,
+            modules: p.modules.clone(),
         }
     }
     /// Its policies, shared and immutable.
@@ -327,6 +342,15 @@ impl Node {
     /// How many children it has.
     pub fn children(&self) -> u16 {
         self.children
+    }
+    /// Its module policy.
+    pub fn modules(&self) -> &modules::Policy {
+        &self.policy.modules
+    }
+    /// Whether it is a module child, carved from its parent's module
+    /// budget.
+    pub fn is_module(&self) -> bool {
+        self.module
     }
 }
 
@@ -436,6 +460,8 @@ impl Tree {
             children: 0,
             depth: GONE,
             on_parent_end: OnParentEnd::Cascade,
+            module: false,
+            moduled: false,
             limits: Limits::ZERO,
             policy: self.default.clone(),
         };
@@ -572,10 +598,61 @@ impl Tree {
             .unwrap_or(0)
     }
 
-    /// What the children of cell `id` reserved: the sum of their charges.
+    /// What cell `id` reserved from its limits: its module budget whole,
+    /// and the sum of its other children's charges.
     fn reserved_by(&self, id: u32) -> Limits {
+        // One look for the cell and one for each child: the tree holds
+        // thousands of cells, and every move and quota sync sums this.
+        let n = self.node(id);
+        let mut sum = match n.moduled {
+            true => n.modules().budget().as_limits(),
+            false => Limits::ZERO,
+        };
+        let mut at = n.first_child;
+        while at != HOST {
+            let c = self.node(at);
+            if !c.module {
+                sum = sum.add(c.limits.charge());
+            }
+            at = c.next_sibling;
+        }
+        sum
+    }
+
+    /// What cell `id`'s module children took: the sum of their charges.
+    fn modules_used(&self, id: u32) -> Limits {
         self.children(id)
-            .fold(Limits::ZERO, |sum, c| sum.add(self.node(c).limits.charge()))
+            .map(|c| self.node(c))
+            .filter(|c| c.module)
+            .fold(Limits::ZERO, |sum, c| sum.add(c.limits.charge()))
+    }
+
+    /// What is left of cell `id`'s module budget.
+    fn modules_free(&self, id: u32) -> Limits {
+        let budget = self.node(id).modules().budget().as_limits();
+        budget.left(self.modules_used(id))
+    }
+
+    /// Whether cell `id` is a module child or below one: its reservation
+    /// comes from a module budget, so it never leaves it by promotion,
+    /// which would take its charge out of limits that hold that budget
+    /// whole.
+    fn in_module(&self, mut id: u32) -> bool {
+        while let Some(n) = self.get(id) {
+            if n.module {
+                return true;
+            }
+            id = n.parent;
+        }
+        false
+    }
+
+    /// What is left of cell `id`'s module budget (design D3 of
+    /// `add-cell-modules`): its children count module children alive
+    /// and the descendants their limits allow.
+    pub fn modules_left(&self, id: u32) -> Option<modules::Budget> {
+        self.get(id)
+            .map(|_| modules::Budget::of_limits(self.modules_free(id)))
     }
 
     /// What the reserved roots, those with a memory limit, hold together
@@ -680,6 +757,15 @@ impl Tree {
         self.add_child_unlike(id, parent, spec, by, usage, 0)
     }
 
+    /// Adds cell `id` as a module child of `parent`, at `by`'s request
+    /// (design D1 of `add-cell-modules`): as [`add_child`](Self::add_child),
+    /// but its limits are carved from what is left of the parent's module
+    /// budget, its module policy is within the parent's, and a cell may not
+    /// move it elsewhere.
+    pub fn add_module(&mut self, id: u32, parent: u32, spec: Spec, by: Actor) -> Result<(), Error> {
+        self.insert_child(id, parent, spec, by, &|_| Limits::ZERO, 0, true)
+    }
+
     /// [`add_child`](Self::add_child), never numbering the cell `skip` in
     /// the parent's domain: a copy placed there keeps a number unlike its
     /// source's (design D22; 0 for none).
@@ -692,6 +778,22 @@ impl Tree {
         usage: Usage,
         skip: u32,
     ) -> Result<(), Error> {
+        self.insert_child(id, parent, spec, by, usage, skip, false)
+    }
+
+    /// [`add_child_unlike`](Self::add_child_unlike), as a module child or
+    /// not.
+    #[allow(clippy::too_many_arguments, reason = "the two callers above name them")]
+    fn insert_child(
+        &mut self,
+        id: u32,
+        parent: u32,
+        spec: Spec,
+        by: Actor,
+        usage: Usage,
+        skip: u32,
+        module: bool,
+    ) -> Result<(), Error> {
         let p = self.get(parent).ok_or(Error::NotFound)?;
         if by != Actor::Host && by != Actor::Cell(parent) && !self.controls(by, parent) {
             return Err(Error::Denied);
@@ -703,15 +805,18 @@ impl Tree {
         if !spec.egress.within(p.egress())
             || !ceiling.within(p.ceiling())
             || spec.cpu_max > p.cpu_max()
+            || (!spec.modules.is_empty() && !spec.modules.within(p.modules()))
+            || (spec.on_parent_end == OnParentEnd::Promote && (module || self.in_module(parent)))
         {
             return Err(Error::Denied);
         }
-        self.room_for(parent, spec.limits.charge(), 1, usage)?;
+        self.room_for(parent, module, spec.limits.charge(), 1, usage)?;
         if p.depth >= DEPTH_MAX {
             return Err(Error::TooDeep);
         }
         let domain = p.domain;
-        let node = self.made(id, parent, domain, spec)?;
+        let mut node = self.made(id, parent, domain, spec)?;
+        node.module = module;
         let i = self.insert_at(id)?;
         self.nodes.insert(i, node);
         self.link(id, parent);
@@ -721,8 +826,15 @@ impl Tree {
     }
 
     /// Whether `parent` can take `count` more children charging `charge`
-    /// each.
-    fn room_for(&self, parent: u32, charge: Limits, count: u32, usage: Usage) -> Result<(), Error> {
+    /// each, from its module budget if `module`.
+    fn room_for(
+        &self,
+        parent: u32,
+        module: bool,
+        charge: Limits,
+        count: u32,
+        usage: Usage,
+    ) -> Result<(), Error> {
         let p = self.node(parent);
         if !p.limits.bounded() {
             return Err(Error::Unlimited);
@@ -734,19 +846,31 @@ impl Tree {
         for _ in 0..count {
             all = all.add(charge);
         }
-        if !all.fits(self.free(parent, usage(parent))) {
+        let room = match module {
+            true => self.modules_free(parent),
+            false => self.free(parent, usage(parent)),
+        };
+        if !all.fits(room) {
             return Err(Error::Budget);
         }
         Ok(())
     }
 
     /// A new node for `spec`, checked, not yet in the tree.
+    /// (Its caller's [`insert_at`](Self::insert_at) refuses an identifier
+    /// in the tree, before anything changes.)
     fn made(&self, id: u32, parent: u32, domain: u32, spec: Spec) -> Result<Node, Error> {
-        if self.get(id).is_some() {
-            return Err(Error::Exists);
-        }
         if !(WEIGHT_MIN..=WEIGHT_MAX).contains(&spec.weight) {
             return Err(Error::Invalid);
+        }
+        if !spec.modules.is_empty() {
+            let budget = spec.modules.budget();
+            if budget != modules::Budget::ZERO && !spec.limits.bounded() {
+                return Err(Error::Unlimited);
+            }
+            if !budget.as_limits().fits(spec.limits) {
+                return Err(Error::Budget);
+            }
         }
         let ceiling = spec.ceiling.unwrap_or_else(|| spec.egress.clone());
         let policy = Policy {
@@ -756,6 +880,7 @@ impl Tree {
             weight: spec.weight,
             cpu_max: spec.cpu_max,
             cpus: spec.cpus,
+            modules: spec.modules,
         };
         let depth = if parent == HOST {
             1
@@ -772,6 +897,8 @@ impl Tree {
             children: 0,
             depth,
             on_parent_end: spec.on_parent_end,
+            module: false,
+            moduled: !policy.modules.is_empty(),
             limits: spec.limits,
             policy: self.shared(policy)?,
         })
@@ -849,6 +976,7 @@ impl Tree {
         let n = self.node_mut(id);
         n.parent = HOST;
         n.next_sibling = HOST;
+        n.module = false;
     }
 
     /// A cell joins domain `domain` and takes its next number there, never
@@ -881,7 +1009,9 @@ impl Tree {
     /// tenant), all or none, numbered there after every cell it had, so
     /// never with the source's number. Copies of a root are roots; copies
     /// of any other cell are carved from its parent's budget again.
-    /// A copy has the source's limits and policies, and no children.
+    /// A copy has the source's limits and policies, and no children; a copy
+    /// of a module child is one too, carved from its parent's module
+    /// budget.
     /// `placed(k, pid, domain)` learns the number and domain of copy `k`.
     pub fn add_copies(
         &mut self,
@@ -895,7 +1025,7 @@ impl Tree {
         let (parent, pid) = (s.parent, s.pid);
         let count = u32::try_from(ids.len()).map_err(|_| Error::Invalid)?;
         if parent != HOST {
-            self.room_for(parent, s.limits.charge(), count, usage)?;
+            self.room_for(parent, s.module, s.limits.charge(), count, usage)?;
         }
         // Where a single copy goes, found once.
         let (mut place, len) = (None, self.nodes.len());
@@ -1012,7 +1142,9 @@ impl Tree {
     /// request takes its reservation out of every ancestor's limits for
     /// good, so promotion creates nothing; at the host's request the old
     /// parent gets it back. A subtree that changes domain is numbered
-    /// again in it, its top cell first.
+    /// again in it, its top cell first. Only the host moves a module child,
+    /// which then is one no more; the cell's module policy must be within
+    /// its new parent's (design D3 of `add-cell-modules`).
     pub fn reparent(
         &mut self,
         id: u32,
@@ -1025,11 +1157,17 @@ impl Tree {
             reserve(&mut self.domains, 1)?; // room for its new domain
         }
         let n = self.get(id).ok_or(Error::NotFound)?;
-        if !self.controls(by, id) {
+        if !self.controls(by, id)
+            || (n.module && by != Actor::Host)
+            || (to == HOST && by != Actor::Host && self.in_module(id))
+        {
             return Err(Error::Denied);
         }
         if to != HOST {
             let t = self.get(to).ok_or(Error::NotFound)?;
+            if n.moduled && !n.modules().within(t.modules()) {
+                return Err(Error::Denied);
+            }
             if let Actor::Cell(a) = by
                 && a != to
                 && !self.is_ancestor(a, to)
@@ -1072,11 +1210,17 @@ impl Tree {
             }
             let top = p.policy.clone();
             reserve(&mut narrowed, sub.len())?;
+            let mut promote = false;
             for &c in &sub {
                 let c = self.node(c);
+                promote |= c.on_parent_end == OnParentEnd::Promote;
                 let egress = c.egress().intersect(&top.egress)?;
                 let ceiling = c.ceiling().intersect(&top.ceiling)?;
                 narrowed.push(self.narrowed(c, egress, ceiling, c.cpu_max().min(top.cpu_max))?);
+            }
+            // Below a module child, every cell cascades.
+            if promote && self.in_module(to) {
+                return Err(Error::Denied);
             }
         }
         let new_domain = if to == HOST {
@@ -1216,8 +1360,10 @@ impl Tree {
 
     /// Sets cell `id`'s limits at `by`'s request: the host sets a root's
     /// freely; any other change must fit the parent's free budget (as if
-    /// the cell's old limits were given back), and no change may leave the
-    /// cell less than its children's reservations and what it uses.
+    /// the cell's old limits were given back), or what is left of its
+    /// module budget for a module child, and no change may leave the cell
+    /// less than its module budget, its children's reservations and what
+    /// it uses.
     pub fn set_limits(
         &mut self,
         id: u32,
@@ -1235,9 +1381,16 @@ impl Tree {
         if !self.reserved_by(id).add(usage(id)).fits(limits) {
             return Err(Error::Budget);
         }
+        if n.moduled && !n.modules().budget().as_limits().fits(limits) {
+            return Err(Error::Budget);
+        }
         let parent = n.parent;
         if parent != HOST {
-            let room = self.free(parent, usage(parent)).add(n.limits.charge());
+            let free = match n.module {
+                true => self.modules_free(parent),
+                false => self.free(parent, usage(parent)),
+            };
+            let room = free.add(n.limits.charge());
             if !limits.charge().fits(room) {
                 return Err(Error::Budget);
             }
@@ -1307,7 +1460,52 @@ impl Tree {
                 Error::Denied
             });
         }
+        if policy == OnParentEnd::Promote && self.in_module(id) {
+            return Err(Error::Denied);
+        }
         self.node_mut(id).on_parent_end = policy;
+        Ok(())
+    }
+
+    /// Sets cell `id`'s module policy (design D3 of `add-cell-modules`),
+    /// at the host's request only: within its parent's, holding its
+    /// children's, its budget carved from its limits as if its old budget
+    /// were given back, and holding what its module children took.
+    pub fn set_modules(
+        &mut self,
+        id: u32,
+        policy: modules::Policy,
+        by: Actor,
+        usage: Usage,
+    ) -> Result<(), Error> {
+        let n = self.get(id).ok_or(Error::NotFound)?;
+        if by != Actor::Host {
+            return Err(Error::Denied);
+        }
+        let parent = self.get(n.parent).map(Node::modules);
+        if parent.is_some_and(|p| !policy.within(p))
+            || self
+                .children(id)
+                .any(|c| !self.node(c).modules().within(&policy))
+        {
+            return Err(Error::Denied);
+        }
+        if policy.budget() != modules::Budget::ZERO && !n.limits.bounded() {
+            return Err(Error::Unlimited);
+        }
+        let old = n.modules().budget().as_limits();
+        let free = self.free(id, usage(id)).add(old);
+        let budget = policy.budget().as_limits();
+        if !budget.fits(free) || !self.modules_used(id).fits(budget) {
+            return Err(Error::Budget);
+        }
+        let moduled = !policy.is_empty();
+        let policy = self.shared(Policy {
+            modules: policy,
+            ..Policy::clone(&n.policy)
+        })?;
+        let n = self.node_mut(id);
+        (n.policy, n.moduled) = (policy, moduled);
         Ok(())
     }
 
@@ -1347,7 +1545,8 @@ impl Tree {
             if count != usize::from(n.children) || count > usize::from(CHILDREN_MAX) {
                 return Err("children miscounted");
             }
-            let mut sum = Limits::ZERO;
+            let budget = n.modules().budget().as_limits();
+            let (mut sum, mut modules) = (budget, Limits::ZERO);
             for c in self.children(n.id) {
                 let c = self.get(c).ok_or("a child not in the tree")?;
                 if c.parent != n.id || c.depth != n.depth + 1 {
@@ -1356,13 +1555,26 @@ impl Tree {
                 if !c.egress().within(n.egress())
                     || !c.ceiling().within(n.ceiling())
                     || c.cpu_max() > n.cpu_max()
+                    || !c.modules().within(n.modules())
                 {
                     return Err("a child's policy is wider than its parent's");
                 }
-                sum = sum.add(c.limits.charge());
+                match c.module {
+                    true => modules = modules.add(c.limits.charge()),
+                    false => sum = sum.add(c.limits.charge()),
+                }
             }
-            if !sum.fits(n.limits) {
+            if !sum.fits(n.limits) || !modules.fits(budget) {
                 return Err("reserved more than the limits");
+            }
+            if n.module && n.is_root() {
+                return Err("a root module child");
+            }
+            if n.moduled == n.modules().is_empty() {
+                return Err("a module policy flagged wrongly");
+            }
+            if n.on_parent_end == OnParentEnd::Promote && self.in_module(n.id) {
+                return Err("a cell that may leave a module budget");
             }
             if count > 0 && !n.limits.bounded() {
                 return Err("children under unbounded limits");

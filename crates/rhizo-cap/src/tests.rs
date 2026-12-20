@@ -611,6 +611,12 @@ enum Op {
     SetLimits(usize, Option<usize>, Limits),
     SetEgress(usize, Option<usize>, Egress),
     Rekey(usize),
+    /// A module policy for the cell, with eighths of its free budget and
+    /// the host as approver or not.
+    SetModules(usize, u8, bool),
+    /// A module child of the first cell, asked by the second, taking
+    /// eighths of what is left of the parent's module budget.
+    Module(usize, Option<usize>, u8),
 }
 
 fn arb_limits() -> impl Strategy<Value = Limits> {
@@ -641,7 +647,18 @@ fn arb_op() -> impl Strategy<Value = Op> {
         1 => (i(), prop::option::of(i()), arb_limits()).prop_map(|(c, by, l)| Op::SetLimits(c, by, l)),
         1 => (i(), prop::option::of(i()), arb_egress()).prop_map(|(c, by, e)| Op::SetEgress(c, by, e)),
         1 => i().prop_map(Op::Rekey),
+        2 => (i(), 0u8..=8, any::<bool>()).prop_map(|(c, f, h)| Op::SetModules(c, f, h)),
+        4 => (i(), prop::option::of(i()), 0u8..=8).prop_map(|(p, by, f)| Op::Module(p, by, f)),
     ]
+}
+
+/// `x` in eighths, no limit staying none.
+fn eighths(x: u64, f: u8) -> u64 {
+    if x == u64::MAX {
+        x
+    } else {
+        x / 8 * u64::from(f)
+    }
 }
 
 /// What a cell uses itself in the property tests: a little, by identifier.
@@ -676,13 +693,7 @@ fn apply(t: &mut Tree, op: &Op, next: &mut u32) -> Result<(), Error> {
                 return Err(Error::NotFound);
             };
             let free = t.free_budget(parent, usage(parent)).unwrap();
-            let part = |x: u64| {
-                if x == u64::MAX {
-                    x
-                } else {
-                    x / 8 * u64::from(*f)
-                }
-            };
+            let part = |x: u64| eighths(x, *f);
             let l = Limits {
                 memory: part(free.memory),
                 cpu_ns: part(free.cpu_ns),
@@ -719,6 +730,61 @@ fn apply(t: &mut Tree, op: &Op, next: &mut u32) -> Result<(), Error> {
         Op::Rekey(c) => {
             t.rekey(pick(*c), id);
             Ok(())
+        }
+        Op::SetModules(c, f, host) => {
+            use crate::modules::{Approver, Budget, Caps, Entry, Policy};
+            let c = pick(*c);
+            let Some(free) = t.free_budget(c, usage(c)) else {
+                return Err(Error::NotFound);
+            };
+            let budget = Budget {
+                children: free.cells.min(u32::from(*f) / 2),
+                memory: eighths(free.memory, *f),
+                cpu_ns: eighths(free.cpu_ns, *f),
+                sockets: eighths(u64::from(free.sockets), *f) as u32,
+            };
+            let entry = Entry {
+                module: Label::new(b"python")?,
+                version: Label::default(),
+                caps: Caps::NONE,
+                ask: false,
+                egress_granted: false,
+                unsigned: false,
+            };
+            let approver = if *host {
+                Approver::Host
+            } else {
+                Approver::Parent
+            };
+            t.set_modules(
+                c,
+                Policy::new(budget, approver, &[entry])?,
+                Actor::Host,
+                &usage,
+            )
+        }
+        Op::Module(p, by, f) => {
+            // Among the cells with a module budget, if any.
+            let with: Vec<u32> = t
+                .iter()
+                .filter(|n| n.modules().budget().children > 0)
+                .map(|n| n.id())
+                .collect();
+            let parent = with
+                .get(*p % with.len().max(1))
+                .copied()
+                .unwrap_or(pick(*p));
+            let Some(left) = t.modules_left(parent) else {
+                return Err(Error::NotFound);
+            };
+            let l = Limits {
+                memory: eighths(left.memory, *f),
+                cpu_ns: eighths(left.cpu_ns, *f),
+                sockets: eighths(u64::from(left.sockets), *f) as u32,
+                cells: u32::from(*f == 8).min(left.children.saturating_sub(1)),
+            };
+            let egress = t.get(parent).unwrap().egress().clone();
+            t.add_module(id, parent, Spec { egress, ..spec(l) }, actor(*by))
         }
     }
 }

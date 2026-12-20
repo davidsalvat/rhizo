@@ -222,6 +222,8 @@ pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
             weight,
             cpu_max: u32_at(44),
             cpus: u64_at(32),
+            // Version 14 (task 1.6 of `add-cell-modules`) carries it.
+            modules: rhizo_cap::modules::Policy::EMPTY,
         },
         pid: u32_at(40),
         generation: u64_at(24),
