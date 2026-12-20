@@ -672,3 +672,175 @@ mod kv {
         }
     }
 }
+
+mod routing {
+    use crate::routing::{self, BREAKPOINTS_MAX, Lifetime, Route, Routing};
+    use proptest::prelude::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn routing_ten_forks_share_one_route() {
+        let mut r = Routing::new(3);
+        let root = r.open(1, 10).unwrap();
+        let forks: Vec<Route> = (11..21).map(|s| r.fork(1, 10, s, 4096).unwrap()).collect();
+        assert!(forks.iter().all(|&f| f == root), "one provider and key");
+        assert_eq!(
+            r.breakpoints(1, 15),
+            vec![4096],
+            "one breakpoint at the fork"
+        );
+        // Another family goes to the next provider route in turn.
+        let other = r.open(1, 30).unwrap();
+        assert_ne!(other.family, root.family);
+        assert_ne!(other.provider, root.provider);
+        // A family outlives its first session.
+        assert!(r.close(1, 10));
+        assert_eq!(r.fork(1, 11, 22, 5000), Some(root));
+        assert_eq!(r.breakpoints(1, 22), vec![4096, 5000]);
+    }
+
+    #[test]
+    fn routing_keeps_the_latest_breakpoints() {
+        let mut r = Routing::new(1);
+        r.open(1, 0).unwrap();
+        for (s, at) in (1..=6).zip([100, 50, 300, 50, 400, 500]) {
+            r.fork(1, 0, s, at).unwrap();
+        }
+        let points = r.breakpoints(1, 0);
+        assert_eq!(points.len(), BREAKPOINTS_MAX);
+        assert_eq!(points, vec![50, 300, 400, 500], "the oldest one went");
+    }
+
+    #[test]
+    fn routing_lifetime_follows_the_expected_idle_time() {
+        let (short, long) = (300, 3600);
+        assert_eq!(
+            routing::lifetime(None, short, long),
+            Lifetime::Short,
+            "a fork that ends"
+        );
+        assert_eq!(routing::lifetime(Some(10), short, long), Lifetime::Short);
+        assert_eq!(routing::lifetime(Some(300), short, long), Lifetime::Long);
+        assert_eq!(
+            routing::lifetime(Some(1800), short, long),
+            Lifetime::Long,
+            "resumed within the hour"
+        );
+        assert_eq!(
+            routing::lifetime(Some(7200), short, long),
+            Lifetime::Short,
+            "nothing would last"
+        );
+    }
+
+    #[test]
+    fn routing_key_input_names_domain_and_family() {
+        let route = Route {
+            provider: 0,
+            domain: 0x0102_0304,
+            family: 7,
+        };
+        assert_eq!(route.key_input(), [4, 3, 2, 1, 7, 0, 0, 0]);
+    }
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Open {
+            domain: u32,
+            session: u32,
+        },
+        Fork {
+            domain: u32,
+            from: u32,
+            to: u32,
+            at: u32,
+        },
+        Close {
+            domain: u32,
+            session: u32,
+        },
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            (0u32..3, 0u32..8).prop_map(|(domain, session)| Op::Open { domain, session }),
+            (0u32..3, 0u32..8, 0u32..8, 0u32..2000).prop_map(|(domain, from, to, at)| Op::Fork {
+                domain,
+                from,
+                to,
+                at
+            }),
+            (0u32..3, 0u32..8).prop_map(|(domain, session)| Op::Close { domain, session }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn routing_forks_share_routes_and_never_cross_domains(
+            ops in proptest::collection::vec(op(), 1..80),
+        ) {
+            let mut r = Routing::new(2);
+            // (domain, session) to its family's number in this model.
+            let mut family: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+            let mut families = 0;
+            for op in ops {
+                let before = r.clone();
+                let done = match op {
+                    Op::Open { domain, session } => {
+                        let fresh = !family.contains_key(&(domain, session));
+                        let got = r.open(domain, session);
+                        prop_assert_eq!(got.is_some(), fresh);
+                        if fresh {
+                            families += 1;
+                            family.insert((domain, session), families);
+                        }
+                        fresh
+                    }
+                    Op::Fork { domain, from, to, at } => {
+                        let ok = family.contains_key(&(domain, from))
+                            && !family.contains_key(&(domain, to));
+                        let got = r.fork(domain, from, to, at);
+                        prop_assert_eq!(got.is_some(), ok);
+                        if ok {
+                            let root = family[&(domain, from)];
+                            family.insert((domain, to), root);
+                            prop_assert_eq!(got, r.route(domain, from));
+                            prop_assert!(r.breakpoints(domain, to).contains(&at));
+                        }
+                        ok
+                    }
+                    Op::Close { domain, session } => {
+                        let ok = family.remove(&(domain, session)).is_some();
+                        prop_assert_eq!(r.close(domain, session), ok);
+                        ok
+                    }
+                };
+                if !done {
+                    prop_assert_eq!(&r, &before, "a refused operation changes nothing");
+                }
+                let routes: Vec<((u32, u32), Route)> = family
+                    .keys()
+                    .map(|&(d, s)| ((d, s), r.route(d, s).unwrap()))
+                    .collect();
+                for &((d, s), route) in &routes {
+                    prop_assert_eq!(route.domain, d, "a route stays in its domain");
+                    let bps = r.breakpoints(d, s);
+                    prop_assert!(bps.len() <= BREAKPOINTS_MAX && bps.windows(2).all(|w| w[0] < w[1]));
+                    for &((d2, s2), other) in &routes {
+                        let same_family = family[&(d, s)] == family[&(d2, s2)];
+                        prop_assert_eq!(route == other, same_family);
+                        if d != d2 {
+                            prop_assert_ne!(route.key_input(), other.key_input());
+                        }
+                    }
+                }
+                // Sessions with no route have none, in every domain.
+                for d in 0..3 {
+                    for s in 0..8 {
+                        prop_assert_eq!(r.route(d, s).is_some(), family.contains_key(&(d, s)));
+                    }
+                }
+            }
+        }
+    }
+}

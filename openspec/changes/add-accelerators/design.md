@@ -542,6 +542,12 @@ The broker is that gateway when `rhizo up --accel` is used:
     short-lived fork the default;
   - re-sends nothing a provider has cached when a cell resumes within
     the lifetime.
+- **How routing is kept** (`rhizo-accel`, `routing.rs`): a session
+  opens a family of its own and a fork joins its source's family. A
+  family stays in one domain and keeps its provider route, chosen in turn
+  among the operator's routes, until its last session closes. It keeps
+  its four most recent fork points as breakpoints. The cache key's input
+  is (domain, family), which the broker hashes with its own secret.
 - **Per-domain cache keys.** Provider caches shared across customers
   leaked prompts in 7 of 17 providers in 2025
   ([Gu et al.](https://arxiv.org/abs/2502.07776)). The broker derives the
