@@ -210,8 +210,10 @@ fn pit_window(gate: u8, ticks: u64) -> Option<(u64, u64)> {
 /// run the same code.
 #[inline(never)]
 fn pit_reading() -> (u64, u64) {
-    const READINGS: usize = 8;
-    let readings = (0..READINGS).map(|_| {
+    // Eight readings, a count the optimizer cannot see: unrolled, they took
+    // 386 more bytes and `.text` to a seventh page, for a path that runs
+    // once (issue #215).
+    let readings = (0..core::hint::black_box(8)).map(|_| {
         let before = Counter.cycles();
         let count = pit_count();
         rhizo_core::clock::Reading {
