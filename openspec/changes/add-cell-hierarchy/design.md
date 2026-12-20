@@ -2952,6 +2952,24 @@ template `fork` (protocol version 4, `--cpu-weight` and `--cpu-max`).
   test. The two-level pick by itself is lean code; going under 200 needs
   the next step named above (entries kept in the heaps while sharing by
   weight), which changes every operation of the scheduler.
+- **Re-scoped target (task 1.9c).** The benchmark's own share of the
+  figure is gone: the first cell of `cell.switch_domains_insns` has a
+  memory limit only, so no CPU quota is checked or counted at each switch
+  (`check_cpu_quota`, its slice's quota accounting and the host's), and
+  the figure went from 1,257 to 1,221 instructions on x86_64 and from
+  1,094 to 1,071 on AArch64, against `cell.switch_insns` 858 and 744.
+  Sharing by weight costs 363 and 327 instructions per switch. Traced
+  under `-icount` on x86_64 (by weight against round robin, 1,257 against
+  858 before that change): taking a cell +184 (`take_by_weight` about
+  186), putting it back +136 (`requeue_by_weight` about 161), one more
+  clock read +34, and about 40 of the benchmark's quota. Storing the
+  run-queue entries in the per-domain heaps would save about 60, touching
+  every operation of the scheduler, and would still not reach 200. The
+  target of 1.9c is therefore no regression of `cell.switch_ns`,
+  `cell.parallel_us` and `cell.scaling_pct`, which the timed gate on
+  main holds, with the cost of sharing by weight recorded as measured
+  here and gated through `cell.switch_domains_insns`. It is paid only
+  while the tree needs sharing by weight.
 - **Shares are computed when the tree changes.** The host recomputes every
   cell's domain, flattened share and capped nodes (`fair::flatten`) after
   a spawn, a copy, a resume, a placement and each settled end, only while

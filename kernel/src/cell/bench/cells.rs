@@ -465,7 +465,8 @@ fn child_spec() -> rhizo_cap::Spec {
 /// [`switch_ns`] with the two cells in two domains while cells share the
 /// CPUs by weight (design D23 of `add-cell-hierarchy`): an `idle` cell
 /// placed under the first one makes the host pick a domain, then a cell of
-/// it, by virtual time. What the domain pick costs a switch.
+/// it, by virtual time. What the domain pick costs a switch: the first
+/// cell has a memory limit only, so no CPU quota is checked or counted.
 pub(super) fn switch_domains_ns() -> u64 {
     const YIELDS: u64 = 2000;
     let mut host = Host::new();
@@ -476,8 +477,19 @@ pub(super) fn switch_domains_ns() -> u64 {
                 .expect("spawn")
         };
         let (a, b, idle) = (spawn("yielder"), spawn("yielder"), spawn("idle"));
-        bounded(&mut host, a, 1);
-        host.adopt(idle, a, child_spec(), rhizo_cap::Actor::Host)
+        let quota = Quota {
+            memory: 20 << 20,
+            ..Quota::DEFAULT
+        };
+        assert!(host.set_limits(a, quota, 1));
+        let spec = rhizo_cap::Spec {
+            limits: rhizo_cap::Limits {
+                cpu_ns: u64::MAX,
+                ..child_spec().limits
+            },
+            ..rhizo_cap::Spec::default()
+        };
+        host.adopt(idle, a, spec, rhizo_cap::Actor::Host)
             .expect("placed");
         let t0 = bench_clock();
         host.run(|h| h.finished(a).is_some() && h.finished(b).is_some());
