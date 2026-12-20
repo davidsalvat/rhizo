@@ -190,6 +190,28 @@ fn rhizo_dir_is_read_only() {
     fs.rename(None, b"/run/user", None, b"/run/user2").unwrap();
 }
 
+/// The approvals endpoint is a handle entry like the kernel endpoint: it
+/// opens at `/run/rhizo/approvals`, once, and a copy's clearing takes it.
+#[test]
+fn approvals_is_a_handle_entry() {
+    let mut fs = granted();
+    fs.rhizo_put(Place::Approvals, Kept::Socket(12)).unwrap();
+    assert_eq!(
+        fs.rhizo_put(Place::Approvals, Kept::Socket(13)),
+        Err(Error::Exists)
+    );
+    assert_eq!(
+        fs.rhizo_entry(None, b"/run/rhizo/approvals"),
+        Ok(Kept::Socket(12))
+    );
+    let gone = fs.rhizo_clear();
+    assert!(gone.contains(&Kept::Socket(12)));
+    assert_eq!(
+        fs.rhizo_entry(None, b"/run/rhizo/approvals"),
+        Err(Error::NotFound)
+    );
+}
+
 /// `unlink` drops a handle: an endpoint's socket goes to the kernel to
 /// release, a cell handle's grant to drop; a subdirectory goes with its
 /// last entry, and labels are unique in their directory.

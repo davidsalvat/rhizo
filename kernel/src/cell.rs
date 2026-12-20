@@ -73,6 +73,8 @@ mod views;
 
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use agent::*;
+#[cfg(feature = "control")]
+pub use asks::wire_egress;
 use asks::{ASKED, asked};
 #[cfg(feature = "bench-cell")]
 pub use bench::*;

@@ -58,6 +58,19 @@
 //!   (`third E`); prints `done` and sleeps until the host wakes it, then
 //!   prints `dropped E` for `python` once more, and sleeps until it is
 //!   ended.
+//! - `approver` (task 1.3 of `add-cell-modules`): asks for the approval
+//!   requests of its children, printing `approvals E`, and again
+//!   (`again E`); then for each of three requests it reads on
+//!   `/run/rhizo/approvals` prints `asked M V L C` (the module, version,
+//!   label and requester), approves the first (`yes E`), denies the second
+//!   (`no E`) and answers a request it never got (`unknown E`), and leaves
+//!   the third unanswered; prints `done` and sleeps until it is ended.
+//! - `asks` (task 1.3): adds `python` as `a` (`first 0 P`) and `b`
+//!   (`second E`), then sends two adds at once, `c` and `d`, printing the
+//!   answers as they come (`busy E`, then `third E`); prints `done` and
+//!   sleeps until it is ended.
+//! - `root` (task 1.3): adds `net` as `n` (`net 0 P`), then `net` as `m`,
+//!   printing `again E` once answered, and sleeps until it is ended.
 //! - `child` (task 4.4, `cell.child_spawn_us`): sleeps until the host
 //!   wakes it, then forks a child of 8 MiB, which exits at once; again
 //!   each time it is woken.
@@ -98,6 +111,8 @@ const NARROW: u8 = 0x24;
 const REPARENT: u8 = 0x25;
 const PROMOTE: u8 = 0x26;
 const ADD: u8 = 0x27;
+const APPROVALS: u8 = 0x28;
+const ANSWER: u8 = 0x29;
 
 /// Prints `what`, `n` in decimal and a newline.
 fn line(what: &[u8], n: isize) {
@@ -672,6 +687,98 @@ fn modules() -> i32 {
     }
 }
 
+/// Reads one approval request on `fd`: its number, and prints `asked M V
+/// L C`.
+fn asked(fd: usize) -> u32 {
+    let mut buf = [0u8; 128];
+    let n = syscall(
+        nr::READ,
+        [fd, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0],
+    );
+    check(
+        n > 12 && buf[..4] == [1, b'Z', 4, 0x30],
+        "an approval request",
+    );
+    let id = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let cell = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+    let mut at = 16;
+    let mut field = || {
+        let len = u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]) as usize;
+        at += 4 + len;
+        (at - len, at)
+    };
+    let (label, module, version) = (field(), field(), field());
+    print(b"asked");
+    for (from, to) in [module, version, label] {
+        print(b" ");
+        print(&buf[from..to]);
+    }
+    line(b"", cell as isize);
+    id
+}
+
+/// The payload of an `answer` to approval request `id`.
+fn answer(id: u32, approve: bool) -> Payload {
+    let mut p = Payload::new();
+    p.u32(id).u8(approve as u8);
+    p
+}
+
+fn approver() -> i32 {
+    let k = open_kernel();
+    line(b"approvals", ask(k, APPROVALS, &[], &[]).0);
+    line(b"again", ask(k, APPROVALS, &[], &[]).0);
+    let path = b"/run/rhizo/approvals\0";
+    let a = syscall(
+        nr::OPENAT,
+        [AT_FDCWD, path.as_ptr() as usize, O_RDWR, 0, 0, 0],
+    );
+    check(a >= 0, "open the approvals channel");
+    let id = asked(a as usize);
+    line(b"yes", ask(k, ANSWER, answer(id, true).get(), &[]).0);
+    let id = asked(a as usize);
+    line(b"no", ask(k, ANSWER, answer(id, false).get(), &[]).0);
+    line(b"unknown", ask(k, ANSWER, answer(id, true).get(), &[]).0);
+    asked(a as usize);
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
+fn asks() -> i32 {
+    let k = open_kernel();
+    done(k, b"first", ADD, add(b"python", b"", b"a").get());
+    line(
+        b"second",
+        ask(k, ADD, add(b"python", b"", b"b").get(), &[]).0,
+    );
+    send(k, ADD, add(b"python", b"", b"c").get(), &[]);
+    send(k, ADD, add(b"python", b"", b"d").get(), &[]);
+    line(b"busy", reply(k).0);
+    line(b"third", reply(k).0);
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
+fn root() -> i32 {
+    let k = open_kernel();
+    done(k, b"net", ADD, add(b"net", b"", b"n").get());
+    let (n, buf, _, _) = {
+        send(k, ADD, add(b"net", b"", b"m").get(), &[]);
+        reply_frame(k)
+    };
+    match n {
+        n if n > 0 => line(b"again", errno_of(&buf)),
+        n => line(b"again read", n),
+    }
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
 fn child_each_wake() -> i32 {
     let k = kernel_now();
     let mut round: u32 = 0;
@@ -706,6 +813,9 @@ fn main() -> i32 {
         Some(b"kinds") => kinds(),
         Some(b"child") => child_each_wake(),
         Some(b"modules") => modules(),
+        Some(b"approver") => approver(),
+        Some(b"asks") => asks(),
+        Some(b"root") => root(),
         _ => 2,
     }
 }

@@ -6,6 +6,7 @@
 
 use super::{Body, Entry, Error, Outcome, Place, Server, State};
 use crate::audit::{self, Kind};
+use crate::cell::wire_egress;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -139,33 +140,6 @@ pub(super) fn floor_rules(rules: &[wire::Rule]) -> Result<Vec<cap::Rule>, (Error
                 .ok_or_else(|| invalid(format!("floor rule {}: {r:?}", k + 1)))
         })
         .collect()
-}
-
-/// The wire's egress policy from the tree's.
-fn wire_egress(e: &cap::Egress) -> wire::Egress {
-    match e {
-        cap::Egress::None => wire::Egress::None,
-        cap::Egress::Full => wire::Egress::Full,
-        cap::Egress::Rules(rules) => wire::Egress::Rules(
-            rules
-                .iter()
-                .map(|r| {
-                    let ((addr, prefix), (lo, hi)) = (r.net(), r.ports());
-                    wire::Rule {
-                        proto: match r.proto() {
-                            cap::Proto::Tcp => wire::Proto::Tcp,
-                            cap::Proto::Udp => wire::Proto::Udp,
-                            cap::Proto::Any => wire::Proto::Any,
-                        },
-                        addr,
-                        prefix,
-                        lo,
-                        hi,
-                    }
-                })
-                .collect(),
-        ),
-    }
 }
 
 /// What a placement asks of the tree, checked.

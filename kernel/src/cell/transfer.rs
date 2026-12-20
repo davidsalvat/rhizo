@@ -10,6 +10,9 @@ impl Host {
         if now < self.wire_due {
             return;
         }
+        if self.approvals_due().is_some_and(|due| due <= now) {
+            self.expire_approvals(now);
+        }
         let _p = cost::scope(Part::Net);
         let (delay, addr) = with_net(|net| (crate::wire::poll(net, now), net.wire_addr()));
         // As often as the wire needs, but not more than once per period,

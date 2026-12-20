@@ -68,6 +68,14 @@ fn each_request_needs_its_right() {
             kernel::NARROW,
         ),
         (CellRequest::Add(add()), kernel::MODULES),
+        (CellRequest::Approvals, kernel::SPAWN),
+        (
+            CellRequest::Answer {
+                id: 1,
+                approve: true,
+            },
+            kernel::SPAWN,
+        ),
     ];
     for (request, right) in all {
         assert_eq!(request.right(), right, "{request:?}");
@@ -293,7 +301,21 @@ fn request() -> impl Strategy<Value = CellRequest> {
                 limits,
             })
         }),
+        Just(CellRequest::Approvals),
+        (any::<u32>(), any::<bool>()).prop_map(|(id, approve)| CellRequest::Answer { id, approve }),
     ]
+}
+
+fn approval() -> impl Strategy<Value = Approval> {
+    (any::<u32>(), bytes(), bytes(), bytes(), egress()).prop_map(
+        |(cell, label, module, version, egress)| Approval {
+            cell,
+            label,
+            module,
+            version,
+            egress,
+        },
+    )
 }
 
 /// What a request read from a cell holds: positions within a message's
@@ -323,6 +345,18 @@ proptest! {
         prop_assert_eq!(CellRequest::decode(&frame), Ok((id, request)));
     }
 
+    /// Every approval request reads back as it was sent; it is no cell
+    /// request, and no request is one.
+    #[test]
+    fn approvals_round_trip(approval in approval(), id in any::<u32>()) {
+        let frame = approval.encode(id);
+        prop_assert_eq!(Approval::decode(&frame), Ok((id, approval)));
+        prop_assert_eq!(CellRequest::decode(&frame), Err((id, Error::UnknownKind)));
+        let request = CellRequest::Approvals.encode(id);
+        prop_assert_eq!(Approval::decode(&request), Err(Error::UnknownKind));
+        prop_assert!(Approval::decode(&frame[..frame.len() - 1]).is_err());
+    }
+
     /// Any bytes at all: never a panic, and what reads as a request is
     /// checked and is exactly the bytes sent.
     #[test]
@@ -334,6 +368,9 @@ proptest! {
         if let Ok((id, reply)) = CellReply::decode(&message) {
             prop_assert_eq!(&reply.encode(id), &message);
         }
+        if let Ok((id, approval)) = Approval::decode(&message) {
+            prop_assert_eq!(&approval.encode(id), &message);
+        }
     }
 
     /// Any payload under a well-formed header of every kind: refused as
@@ -341,7 +378,7 @@ proptest! {
     /// encodes to the same payload.
     #[test]
     fn hostile_payloads_are_checked(
-        kind in prop_oneof![0x20u8..=0x27, any::<u8>()],
+        kind in prop_oneof![0x20u8..=0x29, any::<u8>()],
         id in any::<u32>(),
         payload in proptest::collection::vec(any::<u8>(), 0..160),
     ) {
@@ -354,7 +391,7 @@ proptest! {
             }
             Err((got, e)) => {
                 prop_assert_eq!(got, id);
-                let known = (0x20..=0x27).contains(&kind);
+                let known = (0x20..=0x29).contains(&kind);
                 prop_assert_eq!(e, if known { Error::Malformed } else { Error::UnknownKind });
             }
         }

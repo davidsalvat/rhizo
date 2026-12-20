@@ -64,6 +64,9 @@ pub enum Place<'a> {
     Inbox,
     /// `kernel`.
     Kernel,
+    /// `approvals`: the children's approval requests (design D2 of
+    /// `add-cell-modules`).
+    Approvals,
 }
 
 impl Place<'_> {
@@ -74,6 +77,7 @@ impl Place<'_> {
             Place::Cell(label) => (Some(b"cell"), label),
             Place::Inbox => (None, b"inbox"),
             Place::Kernel => (None, b"kernel"),
+            Place::Approvals => (None, b"approvals"),
         }
     }
 }
@@ -323,7 +327,7 @@ impl Tables {
     }
 
     /// The kernel takes away every handle entry, those of `chan/` and
-    /// `cell/` and `kernel` (a copy that holds only the handles it is given
+    /// `cell/`, `kernel` and `approvals` (a copy that holds only the handles it is given
     /// next, design D13 of `add-cell-hierarchy`); returns what they held,
     /// which the caller now holds.
     pub fn rhizo_clear(&mut self) -> Vec<Kept> {
@@ -347,6 +351,7 @@ impl Tables {
             }
         }
         out.extend(self.rhizo_take(Place::Kernel).ok());
+        out.extend(self.rhizo_take(Place::Approvals).ok());
         out
     }
 

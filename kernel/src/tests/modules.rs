@@ -2,11 +2,15 @@
 
 use super::*;
 use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy};
-use rhizo_cap::{Egress, Error as TreeError, Label, Limits};
+use rhizo_cap::{Actor, Egress, Error as TreeError, Label, Limits, Spec};
 use rhizo_cell::quota::Quota;
 
 /// This area's tests, in execution order.
-pub(super) const ALL: &[TestCase] = &[ktest_case!(modules_are_child_cells)];
+pub(super) const ALL: &[TestCase] = &[
+    ktest_case!(modules_are_child_cells),
+    ktest_case!(module_approvals),
+    ktest_case!(root_adds_need_the_operator),
+];
 
 const MIB: u64 = 1 << 20;
 
@@ -137,5 +141,185 @@ fn adds() {
         Err(TreeError::NotFound),
         "no template to load"
     );
+    assert!(host.tree().is_empty());
+}
+
+/// The least limits of the test modules: 4 MiB and two sockets.
+const MIN: Limits = Limits {
+    memory: 4 * MIB,
+    cpu_ns: 0,
+    sockets: 2,
+    cells: 0,
+};
+
+/// A module budget for two children of 4 MiB.
+const TWO: Budget = Budget {
+    children: 2,
+    memory: 8 * MIB,
+    cpu_ns: u64::MAX,
+    sockets: 4,
+};
+
+/// Spec `cell-modules`, "Approval of sensitive modules" (task 1.3, design
+/// D2): a cell whose policy names its parent as approver adds `python`,
+/// marked `ask`, three times; the parent, which asked for its children's
+/// approval requests, approves the first, denies the second and leaves the
+/// third, which is refused at its deadline. A second add while one waits
+/// is refused at once, and so is a second `approvals` channel or an
+/// answer to no request. Under a parent that never asked for approval
+/// requests, every such add is refused. Everything comes back when they
+/// end.
+fn module_approvals() {
+    approvals();
+    let before = memory_balance();
+    approvals();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// A cell that sleeps until it is ended.
+fn idle(host: &mut Host) -> u32 {
+    spawn(host, "idle", &[])
+}
+
+/// One round of [`module_approvals`].
+fn approvals() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    host.set_approval_wait(50_000_000);
+    let parent = spawn(&mut host, "asker", &[b"approver"]);
+    let limits = Quota {
+        memory: 64 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, limits, 8));
+    let ask = Entry {
+        ask: true,
+        ..entry(b"python", b"3", None)
+    };
+    let policy = |budget| {
+        Policy::new(budget, Approver::Parent, core::slice::from_ref(&ask)).expect("a policy")
+    };
+    host.set_modules(parent, policy(TWO)).expect("its policy");
+    host.grant_kernel(parent, kernel::SPAWN)
+        .expect("kernel endpoint");
+    let agent = spawn(&mut host, "asker", &[b"asks"]);
+    let silent = idle(&mut host);
+    assert!(host.set_limits(silent, limits, 8));
+    host.set_modules(silent, policy(TWO)).expect("its policy");
+    let unheard = spawn(&mut host, "asker", &[b"asks"]);
+    let spec = Spec {
+        limits: Limits {
+            memory: 32 * MIB,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells: 4,
+        },
+        modules: policy(TWO),
+        ..Spec::default()
+    };
+    host.adopt(unheard, silent, spec.clone(), Actor::Host)
+        .expect("under a parent that never asked");
+    host.adopt(agent, parent, spec, Actor::Host)
+        .expect("under its approver");
+    for cell in [agent, unheard] {
+        host.grant_kernel(cell, kernel::MODULES)
+            .expect("kernel endpoint");
+    }
+    let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
+    assert!(host.freeze(echo));
+    host.load_module(echo, b"python", b"3.13", false, Egress::None, MIN)
+        .expect("a module");
+    let done = |h: &mut Host, id| h.output(id).is_some_and(|o| o.ends_with(b"done\n"));
+    host.run(|h| done(h, parent) && done(h, agent) && done(h, unheard));
+    assert!(host.host_approvals().is_empty(), "none for the operator");
+    assert_eq!(
+        host.tree().children(agent).count(),
+        1,
+        "the approved module only"
+    );
+    assert!(host.kill(parent));
+    assert!(host.kill(silent));
+    host.run(|_| false);
+    assert_eq!(
+        ended(&host, unheard),
+        (
+            Ending::Killed,
+            "kernel 0\nfirst 13\nsecond 13\nbusy 13\nthird 13\ndone\n".into()
+        ),
+        "no approver listening"
+    );
+    assert_eq!(
+        ended(&host, parent),
+        (
+            Ending::Killed,
+            "kernel 0\napprovals 0\nagain 17\nasked python 3.13 a 2\nyes 0\n\
+             asked python 3.13 b 2\nno 0\nunknown 2\nasked python 3.13 c 2\ndone\n"
+                .into()
+        )
+    );
+    assert_eq!(
+        ended(&host, agent),
+        (
+            Ending::Killed,
+            "kernel 0\nfirst 0 3\nsecond 13\nbusy 16\nthird 110\ndone\n".into()
+        )
+    );
+    assert!(host.drop_template(echo));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-modules`, "The operator approves for roots" (task 1.3,
+/// design D2): a root whose policy names itself as approver and grants
+/// `net` its egress adds `net`, which waits for the operator all the
+/// same; approved, it is made. A second add, waiting, is refused when the
+/// root is suspended, and the operator can no longer answer it.
+fn root_adds_need_the_operator() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let agent = spawn(&mut host, "asker", &[b"root"]);
+    let limits = Quota {
+        memory: 64 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(agent, limits, 4));
+    host.set_policy(agent, Egress::Full, Egress::Full, Actor::Host)
+        .expect("egress for the module");
+    let granted = Entry {
+        egress_granted: true,
+        ..entry(b"net", b"", None)
+    };
+    let policy = Policy::new(TWO, Approver::Parent, &[granted]).expect("a policy");
+    host.set_modules(agent, policy).expect("its policy");
+    host.grant_kernel(agent, kernel::MODULES)
+        .expect("kernel endpoint");
+    let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
+    assert!(host.freeze(echo));
+    host.load_module(echo, b"net", b"1", false, Egress::Full, MIN)
+        .expect("a module");
+    host.run(|h| !h.host_approvals().is_empty());
+    let asked = host.host_approvals();
+    assert_eq!(asked.len(), 1);
+    let (id, approval) = &asked[0];
+    assert_eq!(
+        (approval.cell, &approval.module[..], &approval.label[..]),
+        (agent, &b"net"[..], &b"n"[..])
+    );
+    assert_eq!(approval.egress, rhizo_control::Egress::Full);
+    assert!(host.answer_approval(*id, true), "the operator approves");
+    host.run(|h| h.host_approvals().len() == 1);
+    assert_eq!(host.output(agent), Some(&b"kernel 0\nnet 0 2\n"[..]));
+    assert_eq!(host.tree().children(agent).count(), 1);
+    let second = host.host_approvals()[0].0;
+    let snapshot = host.suspend(agent).expect("suspended");
+    assert!(host.host_approvals().is_empty(), "refused on the suspend");
+    assert!(!host.answer_approval(second, true));
+    let resumed = host
+        .resume(snapshot, Resume::Eager, true, true)
+        .expect("resumed");
+    assert!(host.kill(resumed));
+    host.run(|_| false);
+    assert!(host.drop_template(echo));
     assert!(host.tree().is_empty());
 }

@@ -191,6 +191,36 @@ Pending requests are bounded: one per cell. A pending request is
 refused after a deadline, 10 minutes by default. The answer is delivered
 to the agent as `added` or `refused{reason}`.
 
+**Approvals in the kernel** (task 1.3, first step; the control frames
+and `rhizo approve` follow in the second):
+
+- A parent asks for its children's approval requests with an
+  `approvals` request on its kernel endpoint (the `spawn` right: it
+  approves for the children it makes). The kernel puts the receiving end
+  of a new channel at `/run/rhizo/approvals` and keeps the other; a second
+  request while it has one is refused with `EEXIST`. The channel does
+  not outlive a suspend: the parent asks again after its resume, and a
+  copy's end reads as reset.
+- Each approval request is one frame on that channel (`Approval`, kind
+  `0x30`, of the cell protocol): its number as the frame's identifier,
+  the requester's number as the parent sees it, the label, the module
+  and version it would get, and the module child's egress. The parent
+  answers with an `answer` request on its kernel endpoint (`spawn`
+  right): the number and approve or deny; `ENOENT` for a number that
+  waits for no answer from it.
+- The agent's `add` gets no reply while it waits. A second `add` from
+  the same cell meanwhile is refused with `EBUSY`. An approved add is
+  checked again in full and made, or refused as any add; a denied one is
+  refused with `EACCES`, one past its deadline with `ETIMEDOUT`, and one
+  whose requester is suspended or whose approver ends or is suspended
+  with `ECANCELED`. A policy naming the parent as approver, under a
+  parent with no `approvals` channel, has its sensitive adds refused with
+  `EACCES`.
+- Adds for the operator wait in the kernel's list of approvals, which
+  the host reads and answers; deadlines are looked at by the boot CPU
+  when it polls the network card (every millisecond at most) or before
+  it idles, so no path a cell runs pays for them.
+
 The agent's own requests go to the kernel, not to its parent, so the
 fast, common path involves no other cell. The parent or the host is
 involved only for approvals, as the user asked ("a channel to its parent
