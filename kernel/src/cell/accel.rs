@@ -954,6 +954,13 @@ impl Host {
     }
 }
 
+/// Whether some session is open ([`ACTIVE`]): otherwise no suspend has
+/// any to save.
+#[inline(always)]
+pub(super) fn any_session() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
 /// Whether `snapshot` has a page in the KV range ([`rhizo_cell::KV_BASE`]):
 /// its pages are in increasing order, so one search tells.
 pub(super) fn has_kv_pages(snapshot: &Snapshot) -> bool {
@@ -1011,9 +1018,6 @@ impl Host {
     #[cold]
     #[inline(never)]
     pub(super) fn save_sessions(&mut self, id: u32, live: &Live) -> Vec<rhizo_snapshot::Session> {
-        if !ACTIVE.load(Ordering::Relaxed) {
-            return Vec::new();
-        }
         let mine = with_net(|net| {
             LINK.with(|l| {
                 let mut any = false;
@@ -1175,9 +1179,6 @@ impl Host {
     #[cold]
     #[inline(never)]
     pub(super) fn resume_sessions(&mut self, id: u32, live: &Live, snapshot: &Snapshot) {
-        if !ACTIVE.load(Ordering::Relaxed) {
-            return; // no session anywhere
-        }
         let records = snapshot.handles().sessions;
         let sockets: Vec<u32> = live.fs.sockets().collect();
         let ends: Vec<(u32, usize)> = self.with_handles(|net, _, _| {

@@ -75,15 +75,17 @@ impl Host {
         };
         // Its model sessions, their KV mapped for the capture (design D10
         // of `add-accelerators`); its tables are freed with it below.
-        if !handles.handles.is_empty() {
+        if accel::any_session() && !handles.handles.is_empty() {
             handles.sessions = self.save_sessions(id, &live);
             // A session's socket is its record's alone (its endpoint comes
             // back from its park all the same).
-            let sessions: Vec<u32> = handles.sessions.iter().map(|s| s.socket).collect();
-            handles.handles.retain(|h| {
-                h.kind != rhizo_snapshot::HandleKind::Endpoint
-                    || h.socket.is_none_or(|i| !sessions.contains(&i))
-            });
+            if !handles.sessions.is_empty() {
+                let sessions: Vec<u32> = handles.sessions.iter().map(|s| s.socket).collect();
+                handles.handles.retain(|h| {
+                    h.kind != rhizo_snapshot::HandleKind::Endpoint
+                        || h.socket.is_none_or(|i| !sessions.contains(&i))
+                });
+            }
         }
         let (files, sockets) = export_sockets(&live.fs);
         // Refers to the pages it shares instead of copying them (design D1
@@ -222,7 +224,9 @@ impl Host {
         let mut lazy = Lazy::new(snapshot);
         // The KV range the kernel mapped for the capture never comes back
         // (design D10 of `add-accelerators`): the cell never runs with it.
-        if accel::has_kv_pages(lazy.snapshot()) {
+        // Only a suspend with sessions open maps it, and they stay open
+        // while the cell is suspended.
+        if accel::any_session() && accel::has_kv_pages(lazy.snapshot()) {
             lazy.discard(
                 rhizo_cell::KV_BASE,
                 rhizo_cell::KV_END - rhizo_cell::KV_BASE,
@@ -255,7 +259,7 @@ impl Host {
             // The room of the channels it made is its memory's again; past
             // its limit, it gives it back as they end.
             let _ = live.frames.charge(u64::from(owned) * rhizo_cap::ROOM);
-            if lazy.snapshot().has_handles() {
+            if accel::any_session() {
                 self.resume_sessions(id, &live, lazy.snapshot());
             }
         } else if origin != 0 && any_handles() && self.tree.get().get(origin).is_some() {
