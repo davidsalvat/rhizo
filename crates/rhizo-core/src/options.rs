@@ -159,6 +159,10 @@ fn ip_option(value: &[u8]) -> Option<IpOption> {
     })
 }
 
+/// The options that name an `ADDR:PORT`, in one table: their code once
+/// keeps the boot kernel in its pages (`image.size_bytes`).
+const ENDPOINTS: [&[u8]; 3] = [b"echo=", b"llm=", b"accel="];
+
 fn endpoint(value: &[u8]) -> Option<([u8; 4], u16)> {
     let colon = value.iter().position(|&b| b == b':')?;
     let port = number(&value[colon + 1..])?.try_into().ok()?;
@@ -206,12 +210,17 @@ impl BootOptions {
                 _ => {
                     if let Some(v) = word.strip_prefix(b"ip=") {
                         options.ip = ip_option(v).or(options.ip);
-                    } else if let Some(v) = word.strip_prefix(b"echo=") {
-                        options.echo = endpoint(v).or(options.echo);
-                    } else if let Some(v) = word.strip_prefix(b"llm=") {
-                        options.llm = endpoint(v).or(options.llm);
-                    } else if let Some(v) = word.strip_prefix(b"accel=") {
-                        options.accel = endpoint(v).or(options.accel);
+                    } else if let Some((i, v)) = ENDPOINTS
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, name)| Some((i, word.strip_prefix(*name)?)))
+                    {
+                        let slot = match i {
+                            0 => &mut options.echo,
+                            1 => &mut options.llm,
+                            _ => &mut options.accel,
+                        };
+                        *slot = endpoint(v).or(*slot);
                     } else if let Some(n) = word.strip_prefix(b"smp=").and_then(parse_count) {
                         options.smp = Some(n);
                     } else if let Some(n) = word.strip_prefix(b"cells=").and_then(parse_count) {

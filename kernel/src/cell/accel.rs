@@ -35,6 +35,8 @@ const IN_FLIGHT_POLL_NS: u64 = 100_000;
 /// The kernel's side of the broker: one connection, the models of each
 /// accelerator the host registered, and the sessions cells opened.
 struct Link {
+    /// The broker's address (`accel=`), once read.
+    at: Option<Option<([u8; 4], u16)>>,
     socket: Option<rhizo_net::Handle>,
     connected: bool,
     out: Vec<u8>,
@@ -70,6 +72,7 @@ struct Session {
 }
 
 static LINK: Global<Link> = Global::new(Link {
+    at: None,
     socket: None,
     connected: false,
     out: Vec::new(),
@@ -380,42 +383,38 @@ impl Host {
     }
 
     /// Takes the turns waiting on accelerator sessions (from
-    /// [`serve_requests`](Self::serve_requests)) and sends what can go to
-    /// the broker now.
+    /// [`serve_requests`](Self::serve_requests)), for the card's next poll
+    /// to send.
     #[cold]
     #[inline(never)]
     pub(super) fn serve_turns(&mut self) {
-        let Some(at) = crate::wire::options().accel else {
-            // No broker: every turn fails.
-            while let Some((end, ..)) = self.with_handles(|net, _, _| net.take_turn()) {
-                let failed = Answer::Failed(EIO).encode();
-                self.with_handles(|net, _, _| net.answer_turn(end, &failed).ok());
-            }
+        let Some(mut next) = self.with_handles(|net, _, _| net.take_turn()) else {
             return;
         };
-        let mut any = false;
-        while let Some((end, bytes, first)) = self.with_handles(|net, _, _| net.take_turn()) {
-            any = true;
-            let refused = self.take_turn(end, &bytes, first).err();
+        // Read once, at the first turn: the command line is not parsed on
+        // every request.
+        let at = LINK.with(|l| *l.at.get_or_insert_with(|| crate::wire::options().accel));
+        loop {
+            let (end, bytes, first) = next;
+            // No broker: every turn fails.
+            let refused = match at {
+                None => Some(EIO),
+                Some(_) => self.take_turn(end, &bytes, first).err(),
+            };
             if let Some(e) = refused {
                 let failed = Answer::Failed(e).encode();
                 self.with_handles(|net, _, _| net.answer_turn(end, &failed).ok());
             }
+            match self.with_handles(|net, _, _| net.take_turn()) {
+                Some(n) => next = n,
+                None => break,
+            }
         }
-        if !any {
-            return;
+        if at.is_some() {
+            // The card's next poll sends them ([`poll_accel`](Self::poll_accel)).
+            ACTIVE.store(true, Ordering::Relaxed);
+            self.wire_due = 0;
         }
-        ACTIVE.store(true, Ordering::Relaxed);
-        self.with_handles(|net, _, _| {
-            LINK.with(|l| {
-                l.sweep(net);
-                l.pump();
-                if !l.io(net, at) {
-                    l.lost(net, EIO);
-                }
-            });
-        });
-        self.wire_due = 0; // the card sends what was queued
     }
 
     /// Files turn `bytes` of the session at `end`, opening the session at
@@ -478,7 +477,7 @@ impl Host {
         if !ACTIVE.load(Ordering::Relaxed) {
             return;
         }
-        let Some(at) = crate::wire::options().accel else {
+        let Some(at) = LINK.with(|l| l.at.flatten()) else {
             return;
         };
         let owed = with_net(|net| {

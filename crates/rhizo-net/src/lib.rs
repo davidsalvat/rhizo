@@ -1332,6 +1332,10 @@ impl Net {
     /// as many as fit, `Again` if none fits) or one datagram to `to` or the
     /// default destination (dropped if nobody is bound there or its queue is
     /// full, as UDP does).
+    // Inlined into each caller: the kernel's link to the accelerator broker
+    // calls it too, and an outlined copy costs the system call's path 2 %
+    // (`cell.loopback_rtt_insns`).
+    #[inline(always)]
     pub fn send(&mut self, h: Handle, data: &[u8], to: Option<&Addr>) -> Result<usize> {
         self.look(h);
         let s = self.get_mut(h)?;
@@ -1428,6 +1432,10 @@ impl Net {
     /// stream) or the front datagram cut to `len`; what `take` accepts is
     /// consumed unless `peek`. An empty stream is `Ok` with 0 at its end,
     /// `Again` before.
+    // Inlined into each caller: the kernel's link to the accelerator broker
+    // calls it too, and an outlined copy costs the system call's path 2 %
+    // (`cell.loopback_rtt_insns`).
+    #[inline(always)]
     pub fn recv(
         &mut self,
         h: Handle,

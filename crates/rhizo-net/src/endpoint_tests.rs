@@ -731,14 +731,14 @@ fn accelerator_sessions_take_turns_and_answer() {
     let sent = net.endpoint(c, 2, ALL).unwrap();
     net.send_message(cell, b"turn", &[sent]).unwrap();
     net.send_message(cell, b"again", &[]).unwrap();
-    assert!(net.has_requests() && net.take_after());
+    assert!(net.has_requests() && net.has_turns() && net.take_after());
     assert!(net.take_request().is_none(), "no request");
     let mut woken = Vec::new();
     net.drain_woken(|k| woken.push(k));
     assert!(woken.is_empty(), "nobody to wake");
     assert_eq!(net.take_turn(), Some((b, b"turn".to_vec(), true)), "first");
     assert_eq!(net.take_turn(), Some((b, b"again".to_vec(), false)));
-    assert!(!net.has_requests() && net.take_turn().is_none());
+    assert!(!net.has_requests() && !net.has_turns() && net.take_turn().is_none());
     net.end_call(|| Some(5)); // the cell waits on its end
     net.answer_turn(b, b"tokens").unwrap();
     net.drain_woken(|k| woken.push(k));

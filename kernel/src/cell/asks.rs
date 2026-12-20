@@ -226,7 +226,15 @@ impl Host {
     #[inline(never)]
     pub(super) fn serve_requests(&mut self) {
         ASKED.store(false, Ordering::Release);
-        while let Some(asked) = self.with_handles(|net, _, _| net.take_request()) {
+        // Whether turns wait on accelerator sessions, learned with the last
+        // request taken: no more locking for them when none do.
+        let mut turns = false;
+        let mut take = |net: &mut Net| {
+            let asked = net.take_request();
+            turns = net.has_turns();
+            asked
+        };
+        while let Some(asked) = self.with_handles(|net, _, _| take(net)) {
             let (id, reply, give) = match CellRequest::decode(&asked.bytes) {
                 Err((id, rhizo_control::Error::UnknownKind)) => (id, Err(EOPNOTSUPP), Vec::new()),
                 Err((id, _)) => (id, Err(EBADMSG), Vec::new()),
@@ -252,7 +260,9 @@ impl Host {
                 let _ = net.answer(asked.cell, &frame, &give);
             });
         }
-        self.serve_turns();
+        if turns {
+            self.serve_turns();
+        }
     }
 
     /// What `request` `id` from `asked.cell` gives: a value and endpoint

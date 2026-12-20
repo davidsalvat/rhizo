@@ -528,6 +528,11 @@ impl Net {
         !self.asked.is_empty() || !self.turns.is_empty()
     }
 
+    /// Whether turns wait on some accelerator session.
+    pub fn has_turns(&self) -> bool {
+        !self.turns.is_empty()
+    }
+
     /// The kernel holds endpoint `end` as the kernel's end of an
     /// accelerator session cell `cell` opened through its accelerator
     /// handle `grant` (change `add-accelerators`, design D4): what the peer
