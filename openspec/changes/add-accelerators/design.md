@@ -758,6 +758,21 @@ the coordinator):
     host binds and drops the others with their KV references; the
     kernel's capture and restore of sessions, and `--bind-accel`, are
     task 2.5. Until then the kernel writes no session and restores none.
+- **What task 2.5 does, the broker's part** (`rhizo-accel` frames
+  version 3, `cli/src/accel.rs`). `Export` asks for a session's KV state;
+  the broker answers with `Exported` replies, each one encoded
+  `KvBlock` cut to fit a frame (`frame::block_tokens`), the last one
+  `done`, and an empty session with one empty block. `Import` appends one
+  such block to a session without prefilling it and is answered with a
+  `Charge`, as `Append` is. The broker refuses, changing nothing, a block
+  that does not decode, is of another model or does not start where the
+  session's context ends, past the session's memory budget, and from
+  another domain or without `infer`. The fake exports its records as
+  blocks of its layout (the first half of each record its keys, the
+  second its values) and checks them on import; llama.cpp and hosted
+  models refuse both for now, so their sessions resume from their
+  tokens. The frame version moves from 2 to 3, so a broker of version 2
+  reads the kernel's frames as foreign instead of misreading them.
 - **Control protocol version 6** (5 went to `add-cell-modules`; the host
   speaks 6 and 5, as D20 of `add-cell-hierarchy` has it):
   - `rhizo up --accelerator SPEC` starts or connects the broker (`fake`,

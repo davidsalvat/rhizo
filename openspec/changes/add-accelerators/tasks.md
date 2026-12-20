@@ -30,6 +30,9 @@ D11).
 - [ ] 2.3 Tier 1: evicted KV written into the cell's frames, charged to `accel.kv_host`, shared within a domain, never across (D7, D9); verify the in-kernel `kv_frames_shared_within_a_domain` and `kv_frames_never_shared_across_domains`
 - [x] 2.4 Snapshot format version 15 with the accelerator section, version 14 read, loaded sessions bound only by the host (D10); verify `cargo test -p rhizo-snapshot` (`accel_section_round_trip`, `version_14_has_no_sessions`, `loaded_sessions_need_a_binding`, hostile properties)
 - [ ] 2.5 Save and load across `rhizo down` and `rhizo up` without re-prefill, and re-prefill on a broker with another fingerprint (D6, D7); verify the `control` test step (`accel.resume_prefill_tokens` is 0)
+  - [x] The broker's part: `Export`, `Exported` and `Import` frames (version 3 of `rhizo-accel`'s frames), the fake's export and import of its KV records as engine-neutral blocks, refusals that change nothing; verify `cargo test -p rhizo-accel`, `cargo test -p rhizo-hal fake_accelerator` and `cargo test -p rhizo-cli accel` (`accel_sessions_move_between_brokers_without_prefill`, `accel_imports_keep_to_their_session`)
+  - [ ] The kernel's part: each session's token ids kept, its KV exported into frames on capture and imported on restore into the v15 section, re-prefill from the tokens where the broker refuses the blocks
+  - [ ] `rhizo load --bind-accel` and the `control` test step
 - [ ] 2.6 Benchmarks `accel.session_fork_us`, `accel.resume_prefill_tokens`, `accel.kv_restore_ms_per_gib`, `accel.kv_shared_bytes` (D13); verify `cargo xtask bench`
 
 ## 3. Phase C: hosted APIs (no GPU)

@@ -298,8 +298,8 @@ impl Link {
                     (s.busy, s.append) = (false, None);
                 }
             }
-            // The kernel sends no fork yet.
-            Reply::Closed { .. } => {}
+            // The kernel exports no session yet (task 2.5).
+            Reply::Closed { .. } | Reply::Exported { .. } => {}
             Reply::Failed { failure, .. } => {
                 let e = errno(failure);
                 if s.opening && (s.fork.is_none() || s.fork == Some(id)) {

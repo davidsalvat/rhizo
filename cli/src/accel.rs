@@ -9,6 +9,12 @@
 //! reached only from the domain that opened it, generating needs `infer`,
 //! and a session's keys and values never take more device memory than its
 //! budget. What a session costs goes back to the kernel as a `Charge`.
+//!
+//! A session's KV state leaves the broker as engine-neutral blocks
+//! (`Export`) and comes back into a session of the same model on any
+//! broker (`Import`), with nothing prefilled again (design D7, task 2.5);
+//! an engine that cannot export or import refuses, and the kernel then
+//! prefills the session's tokens again.
 
 pub mod api;
 pub mod gguf;
@@ -16,6 +22,7 @@ mod http;
 pub mod llama;
 
 use rhizo_accel::frame::{self, Failure, Header, Params, Reply, Request};
+use rhizo_accel::kv::KvBlock;
 use rhizo_accel::{Budget, Dtype, Fingerprint, Layout, Rights, preimage};
 use rhizo_hal::testing::{FAKE_KV_BYTES, FakeAccelerator, FakeError};
 use std::collections::HashMap;
@@ -42,21 +49,37 @@ pub trait Engine: Send {
     /// Forks a session (design D6): a new session with the same context,
     /// and the tokens computed again to make it.
     fn fork(&mut self, session: u32) -> Result<(u32, u64), Failure>;
+    /// The session's KV state, as one block (design D7); refused by an
+    /// engine that cannot give it.
+    fn export(&mut self, session: u32) -> Result<KvBlock, Failure> {
+        let _ = session;
+        Err(Failure::Refused)
+    }
+    /// Appends a block of its model's KV state, which follows the
+    /// session's context, without prefilling it; the device time it took,
+    /// in microseconds. Refused by an engine that cannot take it.
+    fn import(&mut self, session: u32, block: &KvBlock) -> Result<u64, Failure> {
+        let _ = (session, block);
+        Err(Failure::Refused)
+    }
 }
 
 /// The fake engine's model: no weights, a layout whose one token's keys
 /// and values are [`FAKE_KV_BYTES`] bytes.
 pub fn fake_model() -> Fingerprint {
     let nothing = crate::audit::sha256(b"rhizo fake model");
-    let layout = Layout {
-        layers: 1,
-        kv_heads: 1,
-        head_dim: 2,
-        dtype: Dtype::F32,
-        rope_theta: 0,
-    };
-    crate::audit::sha256(&preimage(&nothing, &nothing, &layout))
+    crate::audit::sha256(&preimage(&nothing, &nothing, &FAKE_LAYOUT))
 }
+
+/// The fake model's layout: one token's keys then values are 8 bytes
+/// each, the two halves of its [`FAKE_KV_BYTES`]-byte record.
+const FAKE_LAYOUT: Layout = Layout {
+    layers: 1,
+    kv_heads: 1,
+    head_dim: 2,
+    dtype: Dtype::F32,
+    rope_theta: 0,
+};
 
 /// `rhizo-hal`'s deterministic engine: one microsecond of device time per
 /// token computed.
@@ -108,6 +131,43 @@ impl Engine for Fake {
         let copy = self.0.restore(fake_model(), &kv).map_err(failure)?;
         Ok((copy, 0))
     }
+    /// The records' first halves are the block's keys, their second
+    /// halves its values.
+    fn export(&mut self, session: u32) -> Result<KvBlock, Failure> {
+        let kv = self.0.kv(session).map_err(failure)?;
+        let records = kv.chunks_exact(FAKE_KV_BYTES);
+        let half = FAKE_KV_BYTES / 2;
+        Ok(KvBlock {
+            model: fake_model(),
+            layout: FAKE_LAYOUT,
+            first: 0,
+            tokens: records
+                .clone()
+                .map(|r| u32::from_le_bytes([r[0], r[1], r[2], r[3]]))
+                .collect(),
+            data: records
+                .clone()
+                .flat_map(|r| &r[..half])
+                .chain(records.flat_map(|r| &r[half..]))
+                .copied()
+                .collect(),
+        })
+    }
+    fn import(&mut self, session: u32, block: &KvBlock) -> Result<u64, Failure> {
+        if block.layout != FAKE_LAYOUT || !block.is_whole() {
+            return Err(Failure::Refused);
+        }
+        let (keys, values) = block.data.split_at(block.data.len() / 2);
+        let half = FAKE_KV_BYTES / 2;
+        let kv: Vec<u8> = keys
+            .chunks_exact(half)
+            .zip(values.chunks_exact(half))
+            .flat_map(|(k, v)| k.iter().chain(v))
+            .copied()
+            .collect();
+        self.0.import(session, &kv).map_err(failure)?;
+        Ok(0)
+    }
 }
 
 /// Engines of several kinds behind one broker.
@@ -132,6 +192,12 @@ impl Engine for Box<dyn Engine> {
     }
     fn fork(&mut self, session: u32) -> Result<(u32, u64), Failure> {
         (**self).fork(session)
+    }
+    fn export(&mut self, session: u32) -> Result<KvBlock, Failure> {
+        (**self).export(session)
+    }
+    fn import(&mut self, session: u32, block: &KvBlock) -> Result<u64, Failure> {
+        (**self).import(session, block)
     }
 }
 
@@ -180,7 +246,9 @@ impl<E: Engine> Broker<E> {
             Request::Append { session, .. }
             | Request::Generate { session, .. }
             | Request::Close { session }
-            | Request::Fork { session } => *session,
+            | Request::Fork { session }
+            | Request::Export { session }
+            | Request::Import { session, .. } => *session,
         };
         match self.run(header.domain, request) {
             Ok(replies) => replies,
@@ -237,7 +305,9 @@ impl<E: Engine> Broker<E> {
             Request::Append { session, .. }
             | Request::Generate { session, .. }
             | Request::Close { session }
-            | Request::Fork { session } => *session,
+            | Request::Fork { session }
+            | Request::Export { session }
+            | Request::Import { session, .. } => *session,
             Request::Open { .. } => return Err((Failure::Refused, None)),
         };
         let held = *self
@@ -276,6 +346,35 @@ impl<E: Engine> Broker<E> {
                     tokens,
                 };
                 (vec![done], time)
+            }
+            Request::Import { block, .. } => {
+                // A block of the session's model that follows its context.
+                let block = KvBlock::decode(&block).map_err(|_| on(Failure::Refused))?;
+                if block.model != engine.model() || u64::from(block.first) != held.len {
+                    return Err(on(Failure::Refused));
+                }
+                room(block.tokens.len() as u64)?;
+                let time = engine.import(held.inner, &block).map_err(on)?;
+                self.grow(id, block.tokens.len());
+                (Vec::new(), time)
+            }
+            Request::Export { .. } => {
+                let block = engine.export(held.inner).map_err(on)?;
+                let blocks = frame::export_blocks(&block).ok_or(on(Failure::Refused))?;
+                let last = blocks.len() - 1;
+                return Ok(blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| {
+                        let mut bytes = Vec::new();
+                        b.encode(&mut bytes);
+                        Reply::Exported {
+                            session: id,
+                            done: i == last,
+                            block: bytes,
+                        }
+                    })
+                    .collect());
             }
             Request::Fork { .. } => {
                 // The copy has the source's context, rights and budget.
