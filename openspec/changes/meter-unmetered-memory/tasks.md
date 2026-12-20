@@ -17,4 +17,4 @@
 ## 4. Cost and checks
 
 - [x] 4.1 `cargo xtask bench --icount-only` on both architectures, on main and on this change: `cell.cow_fault_insns`, `cell.fork_insns`, `cell.fork_touch_insns`, `cell.pipe_rtt_insns`, `cell.spawn_insns` and `cell.syscall_insns` within noise (D4); verify the figures recorded in `design.md`
-- [ ] 4.2 Verify `openspec validate meter-unmetered-memory --strict`, `cargo xtask check`, `cargo xtask ci` on both architectures, and CI on the pull request
+- [x] 4.2 Verify `openspec validate meter-unmetered-memory --strict`, `cargo xtask check`, `cargo xtask ci` on both architectures, and CI on the pull request
