@@ -1439,6 +1439,14 @@ pub struct TreeInfo {
     pub label: Vec<u8>,
     pub limits: Limits,
     pub egress: Egress,
+    /// A module child: added by its parent from its module policy
+    /// (version 5, design D1 of `add-cell-modules`).
+    pub module: bool,
+    /// Its module policy, if not the empty one (version 5): on a module
+    /// child, the one its parent delegated (design D3a). Boxed: inline, it
+    /// made the drop of every [`Message`] longer, one of which the kernel
+    /// makes as each cell ends.
+    pub modules: Option<alloc::boxed::Box<cell::Modules>>,
 }
 
 /// The kernel's memory and cells.
@@ -1523,8 +1531,18 @@ impl Message {
                     Body::Bytes(n) => {
                         w.u8(3).u64(*n);
                     }
+                    // Version 5 says which cells are module children and
+                    // their policies, with a tag of its own (8) so that a
+                    // reader from before refuses it; a list without either
+                    // keeps tag 4, the bytes it always had.
                     Body::List(cells) => {
-                        w.u8(4).list(cells, |w, c| {
+                        let more = version >= VERSION
+                            && cells.iter().any(|c| {
+                                c.tree
+                                    .as_ref()
+                                    .is_some_and(|t| t.module || t.modules.is_some())
+                            });
+                        w.u8(if more { 8 } else { 4 }).list(cells, |w, c| {
                             w.u32(c.id).bytes(&c.image);
                             c.state.write(w);
                             match &c.tree {
@@ -1534,6 +1552,13 @@ impl Message {
                                 Some(t) => {
                                     w.u8(1).u32(t.parent).u32(t.root).bytes(&t.label);
                                     w.limits(&t.limits).egress(&t.egress);
+                                    if more {
+                                        w.u8(t.module as u8);
+                                        match &t.modules {
+                                            None => w.u8(0),
+                                            Some(m) => w.u8(1).modules(m),
+                                        };
+                                    }
                                 }
                             }
                         });
@@ -1615,7 +1640,7 @@ impl Message {
                     1 => Body::Cell(r.u32()?),
                     2 => Body::Cells(r.list(Reader::u32)?),
                     3 => Body::Bytes(r.u64()?),
-                    4 => Body::List(r.list(|r| {
+                    tag @ (4 | 8) if tag == 4 || v5 => Body::List(r.list(|r| {
                         Ok(CellInfo {
                             id: r.u32()?,
                             image: r.bytes()?,
@@ -1627,6 +1652,11 @@ impl Message {
                                     label: r.bytes()?,
                                     limits: r.limits()?,
                                     egress: r.egress()?,
+                                    module: tag == 8 && r.flag()?,
+                                    modules: match tag == 8 && r.flag()? {
+                                        true => Some(alloc::boxed::Box::new(r.modules()?)),
+                                        false => None,
+                                    },
                                 })
                             } else {
                                 None

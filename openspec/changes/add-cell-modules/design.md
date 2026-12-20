@@ -257,7 +257,11 @@ the one before).
   as malformed (a checked error, never a misreading). The change's
   archive freezes version 5: any later wire change takes a new version.
   Additions so far: the `delegate` section of `add` (D3a), encoded last
-  and only when present, and the audit kind `delegated` (29).
+  and only when present; the audit kind `delegated` (29); and in a
+  `list`, which cells are module children and their module policies,
+  under body tag 8, written only when some cell is one or holds one (a
+  list without them keeps tag 4 and its bytes, and version 4 never
+  writes tag 8: it drops what it cannot say).
 
 The agent's own requests go to the kernel, not to its parent, so the
 fast, common path involves no other cell. The parent or the host is
@@ -457,7 +461,10 @@ which become the agent's grandchildren under the same rules.
 
 Delegation is explicit and visible: the audit record of the add carries
 the delegated entries and budget, and `rhizo ps --tree` marks a module
-holding a delegated policy with its entries and budget. It is meant for
+holding a delegated policy with its entries and budget, on a row below
+the module (`delegated modules python 3, numpy; 2 children, mem 8M, 4
+sockets, approver parent`); any other cell holding a policy shows it
+there unmarked. It is meant for
 orchestrator-style agents that hand a sub-task, with its own budget, to a
 module that plans on its own.
 
