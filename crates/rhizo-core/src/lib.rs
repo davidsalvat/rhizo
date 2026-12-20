@@ -8,6 +8,7 @@
 pub mod acpi;
 pub mod agent;
 pub mod boot;
+pub mod clock;
 pub mod exception;
 pub mod fdt;
 pub mod ktest;
