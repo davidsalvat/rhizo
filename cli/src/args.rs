@@ -141,6 +141,23 @@ Commands:
   snapshot upgrade <in> <out>
                              Convert a file saved by an older kernel (one
                              format version before) to the current version
+  keys generate --purpose <modules|revocation> [--owner <name>] [--days <n>]
+                             Make a signing key pair: the secret key
+                             encrypted with a passphrase (asked twice) in
+                             ~/.config/rhizo/signing, the public key trusted
+                             in $RHIZO_TRUST (default ~/.rhizo/trust) with
+                             its purpose and validity (--days: its end)
+  keys rotate <key> [--grace <days>]
+                             Make a new module key, re-sign the catalogue's
+                             files signed by <key> ($RHIZO_CATALOGUE,
+                             default ~/.rhizo/catalogue) and end <key>'s
+                             validity after the grace period (default 30)
+  keys revoke [--key <id>]... [--digest <d>]... --reason <text> [--by <key>]
+                             Add keys or module files to the revocation
+                             list, raise its sequence number and sign it
+                             with the revocation key; a signing command in
+                             ~/.config/rhizo/signing.toml (signer = \"...\")
+                             signs instead of key files
   accel ls                   List the accelerators, the handles the host
                              granted on them, their domains, budgets and
                              open sessions (protocol 6)
@@ -329,7 +346,27 @@ pub enum Command {
     AccelServe(AccelServe),
     /// `accel ls`.
     AccelLs,
+    /// `keys generate`, `rotate` or `revoke`.
+    Keys(Keys),
     Help,
+}
+
+/// Key management (task 2.1a of `add-cell-modules`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Keys {
+    Generate {
+        purpose: crate::module::Purpose,
+        owner: Option<String>,
+        days: Option<u64>,
+    },
+    /// Rotates module key `key`, the old one valid `grace` seconds more.
+    Rotate { key: String, grace: u64 },
+    Revoke {
+        keys: Vec<String>,
+        digests: Vec<String>,
+        reason: String,
+        by: Option<String>,
+    },
 }
 
 /// Options of `accel serve`.
@@ -624,6 +661,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             _ => return Err("usage: rhizo snapshot upgrade <in> <out>".into()),
         },
         "accel" => parse_accel(args)?,
+        "keys" => Command::Keys(parse_keys(args)?),
         "help" | "--help" | "-h" => Command::Help,
         other => return Err(format!("unknown command `{other}`\n\n{USAGE}")),
     };
@@ -752,6 +790,65 @@ fn parse_audit(args: &[String]) -> Result<Command, String> {
             }
             Ok(Command::AuditTail { filter, follow })
         }
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn parse_keys(args: &[String]) -> Result<Keys, String> {
+    const USAGE: &str = "usage: rhizo keys generate --purpose modules|revocation [--owner <name>] \
+                         [--days <n>], rhizo keys rotate <key> [--grace <days>], or rhizo keys \
+                         revoke [--key <id>]... [--digest <d>]... --reason <text> [--by <key>]";
+    let (sub, rest) = args.split_first().ok_or(USAGE)?;
+    let mut words = Vec::new();
+    let mut options: Vec<(&str, &String)> = Vec::new();
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        if arg.starts_with("--") {
+            let value = it.next().ok_or_else(|| format!("{arg} needs a value"))?;
+            options.push((arg, value));
+        } else {
+            words.push(arg);
+        }
+    }
+    let all = |name: &str| -> Vec<String> {
+        options
+            .iter()
+            .filter(|(k, _)| *k == name)
+            .map(|(_, v)| (*v).clone())
+            .collect()
+    };
+    let one = |name: &str| all(name).pop();
+    let known: &[&str] = match sub.as_str() {
+        "generate" => &["--purpose", "--owner", "--days"],
+        "rotate" => &["--grace"],
+        "revoke" => &["--key", "--digest", "--reason", "--by"],
+        _ => return Err(USAGE.into()),
+    };
+    if let Some((k, _)) = options.iter().find(|(k, _)| !known.contains(k)) {
+        return Err(format!("unknown option `{k}`; {USAGE}"));
+    }
+    match (sub.as_str(), words.as_slice()) {
+        ("generate", []) => Ok(Keys::Generate {
+            purpose: one("--purpose")
+                .as_deref()
+                .and_then(crate::module::Purpose::parse)
+                .ok_or(USAGE)?,
+            owner: one("--owner"),
+            days: one("--days").map(|d| number("--days", &d)).transpose()?,
+        }),
+        ("rotate", [key]) => Ok(Keys::Rotate {
+            key: (*key).clone(),
+            grace: one("--grace")
+                .map(|d| number::<u64>("--grace", &d))
+                .transpose()?
+                .map_or(crate::keys::GRACE, |d| d * 86_400),
+        }),
+        ("revoke", []) => Ok(Keys::Revoke {
+            keys: all("--key"),
+            digests: all("--digest"),
+            reason: one("--reason").ok_or(USAGE)?,
+            by: one("--by"),
+        }),
         _ => Err(USAGE.into()),
     }
 }
@@ -1048,6 +1145,53 @@ mod tests {
         assert!(parse_words("up --memory lots").is_err());
         assert!(parse_words("up --vmm").is_err());
         assert!(parse_words("up --frobnicate 1").is_err());
+    }
+
+    #[test]
+    fn keys_commands_parse() {
+        use crate::module::Purpose;
+        assert_eq!(
+            command("keys generate --purpose revocation --owner ops --days 90"),
+            Command::Keys(Keys::Generate {
+                purpose: Purpose::Revocation,
+                owner: Some("ops".into()),
+                days: Some(90),
+            })
+        );
+        assert_eq!(
+            command("keys rotate 1122334455667788"),
+            Command::Keys(Keys::Rotate {
+                key: "1122334455667788".into(),
+                grace: 30 * 86_400,
+            })
+        );
+        assert_eq!(
+            command("keys rotate 1122334455667788 --grace 7"),
+            Command::Keys(Keys::Rotate {
+                key: "1122334455667788".into(),
+                grace: 7 * 86_400,
+            })
+        );
+        assert_eq!(
+            command("keys revoke --key a --digest b --key c --reason stolen --by d"),
+            Command::Keys(Keys::Revoke {
+                keys: vec!["a".into(), "c".into()],
+                digests: vec!["b".into()],
+                reason: "stolen".into(),
+                by: Some("d".into()),
+            })
+        );
+        for bad in [
+            "keys",
+            "keys generate",
+            "keys generate --purpose other",
+            "keys rotate",
+            "keys rotate a --days 3",
+            "keys revoke --key a",
+            "keys sign f",
+        ] {
+            assert!(parse_words(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

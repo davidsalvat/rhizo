@@ -692,10 +692,55 @@ re-sign the catalogue from the reviewed builds (the build records keep
 the lockfile and the tree digest, D5). The revocation key revokes the
 lost one.
 
+**Task 2.1a, decided by the coordinator.**
+
+- Times are seconds since 1970. A sidecar holds `purpose`, `owner`,
+  `not_before` and, when the key's validity ends, `not_after`, in the
+  canonical TOML of D4; a key without its sidecar is refused. A
+  signature's trusted comment carries its signing time as the word
+  `timestamp:<seconds>`. It counts only if its key's purpose is the one
+  needed (`modules` for module files, `revocation` for the list), its
+  signing time is within the key's validity, and that validity has not
+  ended at the time of the check: so after a rotation's grace period, the
+  old key's files are refused whenever they were signed.
+- The revocation list holds `sequence` at the top, then its `[key.<id>]`
+  and `[digest.<digest>]` tables, each with `date` and `reason`. Its
+  signature's trusted comment is `revoked.toml` and the signing time.
+  The last sequence number seen is kept in `$RHIZO_STATE/trust-sequence`;
+  a removed list counts as sequence 0, so it is refused like an older one.
+- The permission checks apply to the trust directory, `keys/`, and every
+  file `rhizo` reads in it (owner this user or root, no write for its
+  group or others), and to secret key files, which only their owner may
+  read.
+- The secret key file is minisign's own encrypted format (algorithm
+  `Ed`, scrypt `Sc` with minisign's limits, checksum `B2`), so the
+  `minisign` tool signs with a key `rhizo keys generate` made. A
+  passphrase is read from the terminal without echo, or as a line of the
+  standard input when that is not a terminal.
+- The signing command is run as `sh -c "<signer>" rhizo-sign <key-id>`,
+  once per Ed25519 signature a minisign signature needs (the file's
+  BLAKE2b-512, then the signature followed by the trusted comment), with
+  the message on its standard input; it prints the signature as 128
+  hexadecimal digits. `rhizo` checks each signature against the trusted
+  public key before writing it.
+- The catalogue `rotate` re-signs is `$RHIZO_CATALOGUE`, else
+  `~/.rhizo/catalogue`: `*.rzmod` files and their `.minisig`. A file
+  signed by the old key whose signature no longer counts (revoked, say)
+  is left as it is and reported. Only module keys rotate; a revocation key
+  is replaced by generating another and revoking the old one.
+- Audit records of revocations come with `rhizo module check` and
+  `unload` (2.2), which act on a running VM and its log; `keys` itself
+  works on host files only.
+
 **New host dependencies** (in `cli` only, never in the kernel):
 
 - `ed25519-dalek` (BSD-3-Clause), to verify signatures;
-- `blake2` (MIT or Apache-2.0), for the prehash.
+- `blake2` (MIT or Apache-2.0), for the prehash;
+- `scrypt` (MIT or Apache-2.0, RustCrypto, with `salsa20`, `pbkdf2` and
+  `hmac` of the same project), to encrypt and decrypt secret key files
+  as minisign does (task 2.1a). Writing scrypt by hand would be more code
+  to review than the crate, which is the reference implementation in
+  Rust; it is used without its default features.
 
 Both are permissive and checked by `cargo deny`. `unicode-ident` (Unicode-3.0, permissive and
 OSI-approved) comes with them only at build time, through the proc-macro

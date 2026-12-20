@@ -13,6 +13,7 @@ mod audit;
 mod chat;
 mod client;
 mod floor;
+mod keys;
 mod module;
 mod pin;
 mod scope;
@@ -28,6 +29,65 @@ use std::io::Write;
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 use xtask::vmm::Vmm;
+
+/// `rhizo keys` (task 2.1a of `add-cell-modules`).
+fn cmd_keys(dir: &Dir, command: args::Keys) -> Result<(), String> {
+    let paths = keys::Paths::resolve(&dir.0);
+    let now = keys::now();
+    let limits = (keys::OPSLIMIT, keys::MEMLIMIT);
+    match command {
+        args::Keys::Generate {
+            purpose,
+            owner,
+            days,
+        } => {
+            let owner = owner
+                .or_else(|| std::env::var("USER").ok())
+                .unwrap_or_default();
+            let pass = keys::new_passphrase()?;
+            let key = keys::generate(&paths, purpose, &owner, days, &pass, now, limits)?;
+            println!(
+                "generated {} key {} (trusted in {})",
+                purpose.name(),
+                key.public().id,
+                paths.trust.display()
+            );
+        }
+        args::Keys::Rotate { key, grace } => {
+            let pass = keys::new_passphrase()?;
+            let done = keys::rotate(&paths, &key, grace, &pass, now, limits)?;
+            for file in &done.resigned {
+                println!("re-signed {}", file.display());
+            }
+            for (file, why) in &done.refused {
+                println!("not re-signed {}: {why}", file.display());
+            }
+            println!(
+                "rotated {key} to {}; {key} stays valid for {} days",
+                done.key,
+                grace / 86_400
+            );
+        }
+        args::Keys::Revoke {
+            keys,
+            digests,
+            reason,
+            by,
+        } => {
+            let seq = keys::revoke(
+                &paths,
+                &keys,
+                &digests,
+                &reason,
+                by.as_deref(),
+                keys::read_passphrase,
+                now,
+            )?;
+            println!("revocation list number {seq} signed");
+        }
+    }
+    Ok(())
+}
 
 fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();
@@ -45,6 +105,7 @@ fn main() -> ExitCode {
             Command::AuditVerify => audit_verify(&dir),
             Command::SnapshotUpgrade { input, output } => snapshot_upgrade(&input, &output),
             Command::AccelLs => accel_ls(&dir),
+            Command::Keys(keys) => cmd_keys(&dir, keys),
             Command::AccelServe(serve) => {
                 let engines = serve
                     .engines
