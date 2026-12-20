@@ -465,6 +465,34 @@ fn munmap_cannot_remove_kernel_pages() {
     m.end();
 }
 
+/// No mapping of the cell reaches the range the kernel keeps for model
+/// state (design D10 of `add-accelerators`): a fixed one there is refused,
+/// and the others end below it.
+#[test]
+fn mmap_never_reaches_the_kv_range() {
+    use rhizo_cell::{KV_BASE, KV_END};
+    let mut m = Machine::<X86_64>::new(Arch::X86_64, true);
+    let (anon, fixed) = (0x22, 0x32); // MAP_PRIVATE | MAP_ANONYMOUS (| MAP_FIXED)
+    for (at, len) in [
+        (KV_BASE, 0x1000),
+        (KV_BASE - 0x1000, 0x2000),
+        (KV_END - 0x1000, 0x1000),
+        (0x1000, USER_END - 0x1000),
+    ] {
+        assert_eq!(m.call(X_MMAP, [at, len, 3, fixed, u64::MAX, 0]).1, -EINVAL);
+    }
+    let room = KV_BASE - MMAP_BASE;
+    assert_eq!(
+        m.call(X_MMAP, [0, room + 0x1000, 0, anon, u64::MAX, 0]).1,
+        -ENOMEM
+    );
+    let at = m.call(X_MMAP, [KV_END, 0x1000, 3, fixed, u64::MAX, 0]).1;
+    assert_eq!(at as u64, KV_END, "fixed above the range");
+    let at = m.call(X_MMAP, [0, 0x1000, 3, anon, u64::MAX, 0]).1 as u64;
+    assert!(at + 0x1000 <= KV_BASE, "{at:#x}");
+    m.end();
+}
+
 /// The kernel runs a call to its end with no preemption: a range of the
 /// whole user half, nearly all of it empty, must not take a step per page
 /// (2^35 steps would stop every cell for hours).

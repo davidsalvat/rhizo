@@ -36,6 +36,19 @@ pub const STACK_ARGS_PAGES: u64 = 16;
 pub const STACK_LIMIT: u64 = 8 << 20;
 /// First address used for anonymous mappings (`mmap`).
 pub const MMAP_BASE: u64 = 0x0000_4000_0000_0000;
+/// The range the kernel maps a suspended cell's model KV state into, for
+/// its snapshot (change `add-accelerators`, design D10): no system call,
+/// image or stack of the cell ever maps it, and the kernel maps it only
+/// between a capture and the restore that drops it, so the cell never
+/// runs with it mapped. 512 GiB, above every anonymous mapping.
+pub const KV_BASE: u64 = 0x0000_7f00_0000_0000;
+/// End (exclusive) of the KV range.
+pub const KV_END: u64 = 0x0000_7f80_0000_0000;
+
+/// Whether `start..end` reaches into the KV range ([`KV_BASE`]).
+pub const fn reaches_kv(start: u64, end: u64) -> bool {
+    start < KV_END && end > KV_BASE
+}
 
 /// Floating-point and SIMD registers, as plain data: on AArch64 `V0`–`V31`
 /// (words 0–63), then `FPCR` and `FPSR`; on x86_64 the 512-byte `FXSAVE`

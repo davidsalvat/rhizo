@@ -69,10 +69,22 @@ impl Host {
         sync_fp(&mut live, true);
         // Its handles first, while its sockets still hold their endpoints
         // (format versions 12 and 13, design D13 of `add-cell-hierarchy`).
-        let handles = match any_handles() {
+        let mut handles = match any_handles() {
             true => self.handles_of(id, &live.fs),
             false => rhizo_snapshot::Handles::default(),
         };
+        // Its model sessions, their KV mapped for the capture (design D10
+        // of `add-accelerators`); its tables are freed with it below.
+        if !handles.handles.is_empty() {
+            handles.sessions = self.save_sessions(id, &live);
+            // A session's socket is its record's alone (its endpoint comes
+            // back from its park all the same).
+            let sessions: Vec<u32> = handles.sessions.iter().map(|s| s.socket).collect();
+            handles.handles.retain(|h| {
+                h.kind != rhizo_snapshot::HandleKind::Endpoint
+                    || h.socket.is_none_or(|i| !sessions.contains(&i))
+            });
+        }
         let (files, sockets) = export_sockets(&live.fs);
         // Refers to the pages it shares instead of copying them (design D1
         // of `add-shared-snapshots`); its tables become its own first, under
@@ -208,6 +220,14 @@ impl Host {
             return Err(snapshot);
         }
         let mut lazy = Lazy::new(snapshot);
+        // The KV range the kernel mapped for the capture never comes back
+        // (design D10 of `add-accelerators`): the cell never runs with it.
+        if accel::has_kv_pages(lazy.snapshot()) {
+            lazy.discard(
+                rhizo_cell::KV_BASE,
+                rhizo_cell::KV_END - rhizo_cell::KV_BASE,
+            );
+        }
         // Resumed into another domain than it was taken in (a suspended
         // cell moved meanwhile, a copy of a template's snapshot), it first
         // stops referring to its old domain's frames (design D21 of
@@ -235,6 +255,9 @@ impl Host {
             // The room of the channels it made is its memory's again; past
             // its limit, it gives it back as they end.
             let _ = live.frames.charge(u64::from(owned) * rhizo_cap::ROOM);
+            if lazy.snapshot().has_handles() {
+                self.resume_sessions(id, &live, lazy.snapshot());
+            }
         } else if origin != 0 && any_handles() && self.tree.get().get(origin).is_some() {
             // A copy of a template (spec `fork`, what a copy holds).
             self.copy_handles(origin, &[], core::slice::from_mut(&mut live));

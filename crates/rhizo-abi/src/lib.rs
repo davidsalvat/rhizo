@@ -656,9 +656,6 @@ const AT_FDCWD: u64 = -100i64 as u64;
 const BLOCK: i64 = i64::MIN;
 /// Bytes copied per step when moving data between a cell and the kernel.
 const CHUNK: usize = 256;
-/// Lowest address the stack region (grown to its limit, with a guard page)
-/// may reach.
-const STACK_FLOOR: u64 = STACK_TOP - STACK_LIMIT - FRAME_SIZE;
 const MAP_PRIVATE: u64 = 0x02;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
@@ -1158,7 +1155,13 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
     };
     let fixed = flags & MAP_FIXED != 0;
     let addr = if fixed {
-        if !hint.is_multiple_of(FRAME_SIZE) || hint.checked_add(len).is_none_or(|e| e > USER_END) {
+        // Nor the range the kernel keeps for model state (design D10 of
+        // `add-accelerators`).
+        if !hint.is_multiple_of(FRAME_SIZE)
+            || hint
+                .checked_add(len)
+                .is_none_or(|e| e > USER_END || rhizo_cell::reaches_kv(hint, e))
+        {
             return -EINVAL;
         }
         if hint < FRAME_SIZE {
@@ -1172,7 +1175,10 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
             FRAME_SIZE
         };
         let addr = align_up(cell.mmap_next, align);
-        if addr.checked_add(len).is_none_or(|end| end > STACK_FLOOR) {
+        if addr
+            .checked_add(len)
+            .is_none_or(|end| end > rhizo_cell::KV_BASE)
+        {
             return -ENOMEM;
         }
         addr
@@ -1217,7 +1223,9 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
     if mapped.is_err() {
         return -ENOMEM;
     }
-    if !fixed || (addr >= MMAP_BASE && addr + len > cell.mmap_next && addr + len <= STACK_FLOOR) {
+    if !fixed
+        || (addr >= MMAP_BASE && addr + len > cell.mmap_next && addr + len <= rhizo_cell::KV_BASE)
+    {
         cell.mmap_next = addr + len;
     }
     addr as i64

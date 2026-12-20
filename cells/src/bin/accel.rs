@@ -13,6 +13,9 @@
 //!   4,096 tokens that generates none, prints `ready`, then at once a
 //!   turn (max 8; token 5) and prints `tokens T...`: the host forks it
 //!   there, whether its turn is sent yet or not;
+//! - `resume LABEL`: as `fork`, but waits for a line on its standard
+//!   input after `ready` (the host suspends and resumes it there) before
+//!   its turn;
 //! - `hosted LABEL`: opens a session on its handle `LABEL`, on a hosted
 //!   model whose tokens are bytes, sends a turn of a long prompt that
 //!   generates none (max 0), starting with 16 random hex digits, prints
@@ -133,6 +136,13 @@ fn chat(label: &[u8]) {
 }
 
 fn fork(label: &[u8]) {
+    context(label, false);
+}
+
+/// Sends a session on `LABEL` a turn of 4,096 tokens that generates none,
+/// prints `ready`, waits for a line on its standard input if `wait`, then
+/// takes a turn (max 8; token 5) and prints its tokens.
+fn context(label: &[u8], wait: bool) {
     let fd = open(label);
     check(fd >= 0, "open a session");
     let fd = fd as usize;
@@ -143,6 +153,13 @@ fn fork(label: &[u8]) {
     }
     check(turn(fd, 0, &context, &mut out) == Ok(0), "the context");
     print(b"ready\n");
+    let mut line = [0u8; 8];
+    if wait {
+        check(
+            syscall(nr::READ, [0, line.as_mut_ptr() as usize, 8, 0, 0, 0]) > 0,
+            "go",
+        );
+    }
     let n = turn(fd, 8, &[5], &mut out);
     check(n == Ok(8), "eight tokens");
     print_tokens(b"tokens", &out[..8]);
@@ -278,6 +295,7 @@ fn main() -> i32 {
     match arg(1) {
         Some(b"chat") => chat(label),
         Some(b"fork") => fork(label),
+        Some(b"resume") => context(label, true),
         Some(b"hosted") => hosted(label),
         Some(b"bench") => bench(label),
         Some(b"none") => none(

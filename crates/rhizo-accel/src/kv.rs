@@ -97,31 +97,29 @@ impl KvBlock {
         out.extend_from_slice(&self.data);
     }
 
+    /// The length of the block `bytes` start with (they may hold more
+    /// after it, as the pages of a snapshot do), checked as
+    /// [`decode`](Self::decode) checks its header.
+    pub fn encoded_len(bytes: &[u8]) -> Result<usize, Error> {
+        let block = bytes.get(..HEADER_LEN).ok_or(Error::Malformed)?;
+        let (layout, _, count) = Self::header(block)?;
+        let data = data_bytes(&layout, count).ok_or(Error::Malformed)?;
+        let len = HEADER_LEN + count * 4 + data;
+        if len > bytes.len() {
+            return Err(Error::Malformed);
+        }
+        Ok(len)
+    }
+
     /// The block in `bytes`, which hold it and nothing more. Lengths are
     /// checked against the bytes given before anything is allocated.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() < HEADER_LEN {
             return Err(Error::Malformed);
         }
-        if bytes[..2] != MAGIC || bytes[2] != VERSION {
-            return Err(Error::Foreign);
-        }
-        let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
-        let u32_at =
-            |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+        let (layout, first, count) = Self::header(bytes)?;
         let mut model = [0; 32];
         model.copy_from_slice(&bytes[3..35]);
-        let layout = Layout {
-            layers: u16_at(35),
-            kv_heads: u16_at(37),
-            head_dim: u16_at(39),
-            dtype: dtype(bytes[41]).ok_or(Error::Malformed)?,
-            rope_theta: u32_at(42),
-        };
-        let (first, count) = (u32_at(46), u32_at(50) as usize);
-        if count > MAX_TOKENS {
-            return Err(Error::Malformed);
-        }
         let data_len = data_bytes(&layout, count).ok_or(Error::Malformed)?;
         let rest = &bytes[HEADER_LEN..];
         if rest.len() != count * 4 + data_len {
@@ -138,6 +136,32 @@ impl KvBlock {
                 .collect(),
             data: data.to_vec(),
         })
+    }
+
+    /// The layout, first position and token count of the header `bytes`
+    /// start with (at least [`HEADER_LEN`] of them).
+    fn header(bytes: &[u8]) -> Result<(Layout, u32, usize), Error> {
+        if bytes.len() < HEADER_LEN {
+            return Err(Error::Malformed);
+        }
+        if bytes[..2] != MAGIC || bytes[2] != VERSION {
+            return Err(Error::Foreign);
+        }
+        let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        let u32_at =
+            |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+        let layout = Layout {
+            layers: u16_at(35),
+            kv_heads: u16_at(37),
+            head_dim: u16_at(39),
+            dtype: dtype(bytes[41]).ok_or(Error::Malformed)?,
+            rope_theta: u32_at(42),
+        };
+        let (first, count) = (u32_at(46), u32_at(50) as usize);
+        if count > MAX_TOKENS {
+            return Err(Error::Malformed);
+        }
+        Ok((layout, first, count))
     }
 
     /// Whether the data's length fits the layout and the tokens.
