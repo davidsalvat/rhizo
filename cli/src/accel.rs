@@ -40,6 +40,9 @@ pub trait Engine: Send {
     fn generate(&mut self, session: u32, params: Params) -> Result<(Vec<u32>, u64), Failure>;
     /// Ends a session.
     fn close(&mut self, session: u32) -> Result<(), Failure>;
+    /// Forks a session (design D6): a new session with the same context,
+    /// and the tokens computed again to make it.
+    fn fork(&mut self, session: u32) -> Result<(u32, u64), Failure>;
 }
 
 /// The fake engine's model: no weights, a layout whose one token's keys
@@ -99,6 +102,13 @@ impl Engine for Fake {
     fn close(&mut self, session: u32) -> Result<(), Failure> {
         self.0.close(session).map_err(failure)
     }
+    /// Through export and import (design D6's fallback): the source's KV
+    /// records restored into a new session, nothing prefilled again.
+    fn fork(&mut self, session: u32) -> Result<(u32, u64), Failure> {
+        let kv = self.0.kv(session).map_err(failure)?;
+        let copy = self.0.restore(fake_model(), &kv).map_err(failure)?;
+        Ok((copy, 0))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,7 +141,8 @@ impl<E: Engine> Broker<E> {
             Request::Open { .. } => 0,
             Request::Append { session, .. }
             | Request::Generate { session, .. }
-            | Request::Close { session } => *session,
+            | Request::Close { session }
+            | Request::Fork { session } => *session,
         };
         match self.run(header.domain, request) {
             Ok(replies) => replies,
@@ -170,7 +181,8 @@ impl<E: Engine> Broker<E> {
         let id = match &request {
             Request::Append { session, .. }
             | Request::Generate { session, .. }
-            | Request::Close { session } => *session,
+            | Request::Close { session }
+            | Request::Fork { session } => *session,
             Request::Open { .. } => return Err(Failure::Refused),
         };
         let held = *self
@@ -206,6 +218,16 @@ impl<E: Engine> Broker<E> {
                     tokens,
                 };
                 (vec![done], time)
+            }
+            Request::Fork { .. } => {
+                // The copy has the source's context, rights and budget.
+                let (copy, prefilled) = self.engine.fork(id)?;
+                self.sessions.insert(copy, held);
+                let forked = Reply::Forked {
+                    session: copy,
+                    prefilled,
+                };
+                return Ok(vec![forked]);
             }
             Request::Close { .. } | Request::Open { .. } => {
                 self.engine.close(id)?;

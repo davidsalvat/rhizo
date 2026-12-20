@@ -251,6 +251,93 @@ fn accel_a_lost_device_ends_every_session() {
     assert_eq!(broker.engine.0.prefilled(), 4);
 }
 
+fn tokens(replies: &[Reply]) -> Vec<u32> {
+    match replies {
+        [
+            Reply::Tokens {
+                tokens, done: true, ..
+            },
+            Reply::Charge { .. },
+        ] => tokens.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn fork<E: Engine>(broker: &mut Broker<E>, domain: u32, session: u32) -> (u32, u64) {
+    match broker.handle(at(domain), Request::Fork { session })[..] {
+        [Reply::Forked { session, prefilled }] => (session, prefilled),
+        ref other => panic!("fork: {other:?}"),
+    }
+}
+
+/// Spec `accelerators`, "Fork without prefill": a 4,096-token session
+/// forked into four copies, through export and import; nothing is
+/// prefilled for them, and each copy generates what a fresh session on
+/// the same tokens does.
+#[test]
+fn accel_forked_sessions_continue_without_prefill() {
+    let mut broker = Broker::new(Fake::new(1 << 30));
+    let context: Vec<u32> = (0..4096).map(|t| t * 7 % 32_000).collect();
+    let s = open(&mut broker, 1, Rights::INFER, BIG);
+    broker.handle(at(1), append(s, &context));
+    let before = broker.engine.0.prefilled();
+    let copies: Vec<u32> = (0..4)
+        .map(|_| {
+            let (copy, prefilled) = fork(&mut broker, 1, s);
+            assert_eq!(prefilled, 0);
+            copy
+        })
+        .collect();
+    assert_eq!(
+        broker.engine.0.prefilled(),
+        before,
+        "no prefill for the forks"
+    );
+    let outputs: Vec<Vec<u32>> = copies
+        .iter()
+        .map(|&c| tokens(&broker.handle(at(1), generate(c, 8))))
+        .collect();
+    assert_eq!(
+        broker.engine.0.prefilled(),
+        before,
+        "generation is not prefill"
+    );
+    let fresh = open(&mut broker, 1, Rights::INFER, BIG);
+    broker.handle(at(1), append(fresh, &context));
+    let expected = tokens(&broker.handle(at(1), generate(fresh, 8)));
+    assert!(outputs.iter().all(|o| *o == expected), "{outputs:?}");
+    // A copy goes on by itself: its source is unchanged by it.
+    assert_eq!(tokens(&broker.handle(at(1), generate(s, 8))), expected);
+}
+
+/// A fork is refused, changing nothing, from another domain, without the
+/// infer right, and when the device has no room for the copy.
+#[test]
+fn accel_forks_keep_to_domains_rights_and_memory() {
+    let mut broker = Broker::new(Fake::new(5 * FAKE_KV_BYTES as u64));
+    let s = open(&mut broker, 1, Rights::INFER, BIG);
+    broker.handle(at(1), append(s, &[1, 2]));
+    let refused = |b: &mut Broker<Fake>, domain, f| {
+        assert_eq!(
+            b.handle(at(domain), Request::Fork { session: s }),
+            failed(s, f)
+        );
+    };
+    refused(&mut broker, 2, Failure::NoSession);
+    let (copy, _) = fork(&mut broker, 1, s);
+    refused(&mut broker, 1, Failure::OutOfMemory);
+    assert_eq!(
+        broker.handle(at(1), Request::Close { session: copy }).len(),
+        1
+    );
+    let stats = open(&mut broker, 1, Rights::STATS, BIG);
+    assert_eq!(
+        broker.handle(at(1), Request::Fork { session: stats }),
+        failed(stats, Failure::Refused)
+    );
+    assert_eq!(broker.engine.0.prefilled(), 2);
+}
+
 /// Against the pinned `llama-server` and tiny model, with `RHIZO_LLAMA`
 /// set (CI sets it on its x86_64 job): it downloads both (design D4).
 #[test]
@@ -303,6 +390,21 @@ fn accel_llama_server_reuses_its_prompt_cache() {
     let turn = broker.engine.prefilled() - prompt.len() as u64;
     assert!(turn <= 3, "{turn} tokens prefilled for a 2-token turn");
 
+    // A fork of `s` prefills only its own turn: the server's cache holds
+    // the shared context; and it answers as its source would.
+    let (copy, prefilled) = fork(&mut broker, 1, s);
+    assert_eq!(prefilled, 0);
+    let before = broker.engine.prefilled();
+    broker.handle(at(1), append(copy, &[302]));
+    let forked = tokens(&broker.handle(at(1), generate(copy, 4)));
+    let turn = broker.engine.prefilled() - before;
+    assert!(
+        turn <= 2,
+        "{turn} tokens prefilled for a 1-token turn of a fork"
+    );
+    broker.handle(at(1), append(s, &[302]));
+    assert_eq!(tokens(&broker.handle(at(1), generate(s, 4))), forked);
+
     // Greedy decoding is the same in another session.
     let t = open(&mut broker, 1, Rights::INFER, BIG);
     broker.handle(at(1), append(t, &prompt));
@@ -315,6 +417,7 @@ fn accel_llama_server_reuses_its_prompt_cache() {
         broker.handle(at(1), generate(t, 1)),
         failed(t, Failure::Refused)
     );
+
     drop(server);
     assert_eq!(
         broker.handle(at(1), generate(s, 1)),

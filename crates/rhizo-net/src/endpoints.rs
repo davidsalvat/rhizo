@@ -559,6 +559,28 @@ impl Net {
         Ok(())
     }
 
+    /// The kernel holds endpoint `to` as the kernel's end of a session of
+    /// cell `cell` forked from the session it holds at `from` (change
+    /// `add-accelerators`, design D6): under the same handle, its first
+    /// turn taken if `from`'s was, and the turns already queued at `to`
+    /// waiting for the kernel. `Invalid` if `from` is no session or `to`
+    /// is closed.
+    pub fn fork_session(&mut self, from: u32, to: u32, cell: u32) -> Result<()> {
+        let Some(&x) = self.held.iter().find(|x| x.session && x.end == from) else {
+            return Err(Error::Invalid);
+        };
+        self.hold_session(to, cell, x.grant)?;
+        if let Some(y) = self.held.last_mut() {
+            y.taken = x.taken;
+        }
+        if self.channels.peek(to).is_some() {
+            // Room reserved by `hold_session`.
+            self.turns.push(to);
+            self.after = true;
+        }
+        Ok(())
+    }
+
     /// The kernel's ends of the open sessions on accelerator handle
     /// `grant`.
     pub fn sessions_of(&self, grant: u32) -> impl Iterator<Item = u32> + '_ {

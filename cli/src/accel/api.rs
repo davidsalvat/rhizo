@@ -10,10 +10,18 @@
 //! it generates becomes the assistant's turn. Every request carries a
 //! provider cache key derived from a secret of this broker and the cell's
 //! domain, so two domains never share a provider cache through it.
+//!
+//! A fork joins its source's fork family (`rhizo_accel::routing`), whose
+//! fork points become cache breakpoints: a message ends at each, marked
+//! with `cache_control`, so only the shared prefix is written to the
+//! provider's cache. The first fork at a new fork point writes it once,
+//! with a request of one token, before the copies run: copies sent at
+//! once would otherwise each miss and each write it.
 
 use super::{Engine, http};
 use crate::audit::sha256;
 use rhizo_accel::frame::{Failure, Params};
+use rhizo_accel::routing::Routing;
 use rhizo_accel::{Dtype, Fingerprint, Layout, preimage};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -59,10 +67,17 @@ enum Role {
     Assistant,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Session {
     domain: u32,
     turns: Vec<(Role, Vec<u8>)>,
+}
+
+impl Session {
+    /// Byte tokens in its context.
+    fn len(&self) -> u32 {
+        self.turns.iter().map(|t| t.1.len() as u32).sum()
+    }
 }
 
 /// A hosted model behind an OpenAI-compatible API.
@@ -75,6 +90,8 @@ pub struct Api {
     secret: [u8; 32],
     lifetime: Lifetime,
     sessions: HashMap<u32, Session>,
+    /// The fork families of the sessions, with their breakpoints.
+    routing: Routing,
     next: u32,
     prefilled: u64,
 }
@@ -107,6 +124,7 @@ impl Api {
             secret,
             lifetime,
             sessions: HashMap::new(),
+            routing: Routing::new(1),
             next: 1,
             prefilled: 0,
         })
@@ -124,6 +142,61 @@ impl Api {
     #[cfg(test)]
     pub fn prefilled(&self) -> u64 {
         self.prefilled
+    }
+
+    /// The assistant's answer to a session's context, which must end on
+    /// the user's turn: at most `params.max` bytes. Each message ending at
+    /// a fork point of the session's family is a cache breakpoint.
+    fn complete(&mut self, session: u32, params: Params) -> Result<Vec<u8>, Failure> {
+        let s = self.sessions.get(&session).ok_or(Failure::NoSession)?;
+        if !matches!(s.turns.last(), Some((Role::User, _))) {
+            return Err(Failure::Refused);
+        }
+        let breakpoints = self.routing.breakpoints(s.domain, session);
+        let mut end = 0;
+        let messages: Vec<Value> = s
+            .turns
+            .iter()
+            .map(|(role, text)| {
+                let role = match role {
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                };
+                end += text.len() as u32;
+                let mut m = json!({"role": role, "content": String::from_utf8_lossy(text)});
+                if breakpoints.contains(&end) {
+                    m["cache_control"] = json!({"type": "ephemeral"});
+                }
+                m
+            })
+            .collect();
+        let body = json!({
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": params.max,
+            "temperature": f64::from(params.temperature) / 1000.0,
+            "seed": params.seed,
+            "prompt_cache_key": self.cache_key(s.domain),
+            "prompt_cache_retention": self.lifetime.name(),
+        });
+        let reply = http::post(
+            &self.address,
+            "/v1/chat/completions",
+            Some(&self.key),
+            &body,
+        )?;
+        let text = reply["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or(Failure::DeviceLost)?;
+        let usage = &reply["usage"];
+        let input = usage["prompt_tokens"].as_u64().unwrap_or(0);
+        let cached = usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        self.prefilled += input.saturating_sub(cached);
+        // At most what was asked for, whatever the provider counts as a
+        // token.
+        Ok(text.bytes().take(params.max as usize).collect())
     }
 }
 
@@ -156,6 +229,7 @@ impl Engine for Api {
 
     fn open(&mut self, domain: u32) -> Result<u32, Failure> {
         let id = self.next;
+        self.routing.open(domain, id).ok_or(Failure::Refused)?;
         self.next += 1;
         self.sessions.insert(
             id,
@@ -173,58 +247,22 @@ impl Engine for Api {
             .map(|&t| u8::try_from(t).map_err(|_| Failure::Refused))
             .collect::<Result<_, _>>()?;
         let s = self.sessions.get_mut(&session).ok_or(Failure::NoSession)?;
+        // A message ends at each fork point.
+        let at_fork = self
+            .routing
+            .breakpoints(s.domain, session)
+            .contains(&s.len());
         match s.turns.last_mut() {
-            Some((Role::User, text)) => text.extend_from_slice(&bytes),
+            Some((Role::User, text)) if !at_fork => text.extend_from_slice(&bytes),
             _ => s.turns.push((Role::User, bytes)),
         }
         Ok(0)
     }
 
     fn generate(&mut self, session: u32, params: Params) -> Result<(Vec<u32>, u64), Failure> {
-        let s = self.sessions.get(&session).ok_or(Failure::NoSession)?;
-        if !matches!(s.turns.last(), Some((Role::User, _))) {
-            return Err(Failure::Refused);
-        }
-        let messages: Vec<Value> = s
-            .turns
-            .iter()
-            .map(|(role, text)| {
-                let role = match role {
-                    Role::User => "user",
-                    Role::Assistant => "assistant",
-                };
-                json!({"role": role, "content": String::from_utf8_lossy(text)})
-            })
-            .collect();
-        let body = json!({
-            "model": self.model,
-            "messages": messages,
-            "max_tokens": params.max,
-            "temperature": f64::from(params.temperature) / 1000.0,
-            "seed": params.seed,
-            "prompt_cache_key": self.cache_key(s.domain),
-            "prompt_cache_retention": self.lifetime.name(),
-        });
         let start = Instant::now();
-        let reply = http::post(
-            &self.address,
-            "/v1/chat/completions",
-            Some(&self.key),
-            &body,
-        )?;
+        let bytes = self.complete(session, params)?;
         let time_us = start.elapsed().as_micros() as u64;
-        let text = reply["choices"][0]["message"]["content"]
-            .as_str()
-            .ok_or(Failure::DeviceLost)?;
-        let usage = &reply["usage"];
-        let input = usage["prompt_tokens"].as_u64().unwrap_or(0);
-        let cached = usage["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .unwrap_or(0);
-        self.prefilled += input.saturating_sub(cached);
-        // At most what was asked for, whatever the provider counts as a
-        // token.
-        let bytes: Vec<u8> = text.bytes().take(params.max as usize).collect();
         if let Some(s) = self.sessions.get_mut(&session) {
             s.turns.push((Role::Assistant, bytes.clone()));
         }
@@ -232,10 +270,40 @@ impl Engine for Api {
     }
 
     fn close(&mut self, session: u32) -> Result<(), Failure> {
-        self.sessions
-            .remove(&session)
-            .map(|_| ())
-            .ok_or(Failure::NoSession)
+        let s = self.sessions.remove(&session).ok_or(Failure::NoSession)?;
+        self.routing.close(s.domain, session);
+        Ok(())
+    }
+
+    fn fork(&mut self, session: u32) -> Result<(u32, u64), Failure> {
+        let s = self
+            .sessions
+            .get(&session)
+            .ok_or(Failure::NoSession)?
+            .clone();
+        let (id, at) = (self.next, s.len());
+        let new = !self.routing.breakpoints(s.domain, session).contains(&at);
+        self.routing
+            .fork(s.domain, session, id, at)
+            .ok_or(Failure::Refused)?;
+        self.next += 1;
+        let user_last = matches!(s.turns.last(), Some((Role::User, _)));
+        self.sessions.insert(id, s);
+        if new && user_last {
+            // Writes the shared prefix once, for every copy to read.
+            let before = self.prefilled;
+            let warm = Params {
+                max: 1,
+                temperature: 0,
+                seed: 0,
+            };
+            if let Err(e) = self.complete(session, warm) {
+                let _ = self.close(id);
+                return Err(e);
+            }
+            return Ok((id, self.prefilled - before));
+        }
+        Ok((id, 0))
     }
 }
 
@@ -468,6 +536,41 @@ mod tests {
         let c = open(&mut broker, 1);
         say(&mut broker, 1, c, same);
         assert_eq!(state.lock().unwrap().reads, 1);
+    }
+
+    /// Spec `accelerators`, "Ten forks on a hosted model": the shared
+    /// prefix is written once, at the fork point, and each copy's turn
+    /// reads it, under the domain's one key; a copy computes only its own
+    /// turn.
+    #[test]
+    fn api_gateway_ten_forks_one_cache_write() {
+        let (mut broker, state) = gateway(Lifetime::Short);
+        let s = open(&mut broker, 1);
+        let long = LONG.repeat(40);
+        let tokens = long.bytes().map(u32::from).collect();
+        broker.handle(at(1), Request::Append { session: s, tokens });
+        let copies: Vec<u32> = (0..10)
+            .map(
+                |_| match broker.handle(at(1), Request::Fork { session: s })[..] {
+                    [Reply::Forked { session, .. }] => session,
+                    ref other => panic!("{other:?}"),
+                },
+            )
+            .collect();
+        let warmed = broker.engine.prefilled();
+        assert!(warmed >= long.len() as u64, "the prefix computed once");
+        let answers: Vec<String> = copies
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| text(&say(&mut broker, 1, c, &format!("Copy {i}?"))))
+            .collect();
+        let st = state.lock().unwrap();
+        assert_eq!((st.writes, st.reads), (1, 10));
+        assert_eq!(st.keys, [broker.engine.cache_key(1)].into());
+        drop(st);
+        let own = (broker.engine.prefilled() - warmed) / 10;
+        assert!(own < 64, "{own} tokens computed per copy");
+        assert!(answers.windows(2).all(|w| w[0] != w[1]), "their own turns");
     }
 
     #[test]
