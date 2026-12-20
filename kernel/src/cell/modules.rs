@@ -40,7 +40,8 @@ use rhizo_fs::{Kept, Place};
 
 /// A module of the kernel's table (design D4): template `template`
 /// registered by the host as `name` at `version`, with the egress its
-/// manifest asks for and the least limits it runs in.
+/// manifest asks for and the least limits it runs in; or a file-only
+/// module (`files`, template 0, which no cell is), and nothing else.
 #[derive(Debug)]
 pub(super) struct Module {
     name: Label,
@@ -49,6 +50,19 @@ pub(super) struct Module {
     template: u32,
     egress: Egress,
     min: Limits,
+    files: Option<Box<Files>>,
+    /// The module children made of it and alive when this was last
+    /// looked at: a file-only module for this one goes into them.
+    children: Vec<u32>,
+}
+
+/// A file-only module (design D1, task 1.5): its files, given as a
+/// snapshot view, and the module whose children they are for (`None`:
+/// the requester).
+#[derive(Debug)]
+struct Files {
+    view: rhizo_fs::Subtree,
+    into: Option<Label>,
 }
 
 /// How long an add waits for its approver by default: 10 minutes.
@@ -145,7 +159,93 @@ impl Host {
             template,
             egress,
             min,
+            files: None,
+            children: Vec::new(),
         });
+        Ok(())
+    }
+
+    /// Registers `files` (the whole tree) in the module table as the
+    /// file-only module `name` at `version` (design D1, task 1.5), for
+    /// the requester or, with `into`, for its module children of the
+    /// module of that name. Refused: `Invalid` for a name, version or
+    /// `into` that is no label, `Exists` if the table holds that name at
+    /// that version.
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(dead_code, reason = "used by in-kernel tests")
+    )]
+    pub fn load_file_module(
+        &mut self,
+        files: &Fs,
+        name: &[u8],
+        version: &[u8],
+        unsigned: bool,
+        into: Option<&[u8]>,
+    ) -> Result<(), CapError> {
+        let (name, version) = (Label::new(name)?, Label::new(version)?);
+        let into = into.map(Label::new).transpose()?;
+        if self
+            .modules
+            .iter()
+            .any(|m| m.name == name && m.version == version)
+        {
+            return Err(CapError::Exists);
+        }
+        let view = files.snapshot(b"/").map_err(|_| CapError::Invalid)?;
+        self.modules.push(Module {
+            name,
+            version,
+            unsigned,
+            template: 0,
+            egress: Egress::None,
+            min: Limits {
+                memory: 0,
+                cpu_ns: 0,
+                sockets: 0,
+                cells: 0,
+            },
+            files: Some(Box::new(Files { view, into })),
+            children: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Mounts file-only module `name`'s `files` read-only at
+    /// `/opt/modules/<name>` in cell `by`, or in each of its module
+    /// children of the module `files` are for (`ENOENT` if it has none):
+    /// `EEXIST` if one holds something there.
+    fn mount_files(&mut self, by: u32, name: &Label, files: &Files) -> Result<(), u16> {
+        let into: Vec<u32> = match &files.into {
+            None => alloc::vec![by],
+            Some(module) => {
+                let tree = self.tree.get();
+                let mut into = Vec::new();
+                for m in self.modules.iter_mut().filter(|m| m.name == *module) {
+                    m.children.retain(|&c| tree.get(c).is_some());
+                    let mine = m.children.iter().copied();
+                    into.extend(mine.filter(|&c| tree.get(c).is_some_and(|n| n.parent() == by)));
+                }
+                into
+            }
+        };
+        if into.is_empty() {
+            return Err(ENOENT);
+        }
+        let mut at = b"/opt/modules/".to_vec();
+        at.extend_from_slice(name.as_bytes());
+        for cell in into {
+            let mounted = self.with_live(cell, |l| {
+                for dir in [&b"/opt"[..], b"/opt/modules"] {
+                    match l.fs.mkdir(None, dir) {
+                        Ok(()) | Err(rhizo_fs::Error::Exists) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                l.fs.mount_snapshot(&at, &files.view)
+            });
+            mounted.ok_or(ENOENT)?.map_err(fs_errno)?;
+        }
         Ok(())
     }
 
@@ -259,6 +359,21 @@ impl Host {
                 egress: wire_egress(&m.egress),
             }));
         }
+        if let Some(files) = &m.files {
+            // Files only: no child, nothing of the budget (design D1).
+            if a.delegate.is_some() {
+                return Err(EINVAL.into());
+            }
+            let (name, files) = (
+                m.name.clone(),
+                Box::new(Files {
+                    view: files.view.clone(),
+                    into: files.into.clone(),
+                }),
+            );
+            self.mount_files(by, &name, &files)?;
+            return Ok(0);
+        }
         let (template, spec) = (
             m.template,
             Spec {
@@ -300,6 +415,11 @@ impl Host {
             return Err(ENOMEM.into());
         }
         let (id, pid) = (child.cell.id, child.cell.pid);
+        let tree = self.tree.get();
+        for m in self.modules.iter_mut().filter(|m| m.template == template) {
+            m.children.retain(|&c| tree.get(c).is_some());
+            m.children.push(id);
+        }
         if let Some(d) = &a.delegate {
             delegated_to(by, a, d);
         }
