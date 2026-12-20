@@ -61,7 +61,7 @@ static long rz_add(const char *module, const char *version, const char *label) {
     n += rz_field(frame + n, label);
     memset(frame + n, 0, 24); /* limits: memory, CPU, sockets, cells */
     n += 24;
-    memcpy(frame, "\x01Z\x05\x27", 4); /* magic, version 5, `add` */
+    memcpy(frame, "\x01Z\x06\x27", 4); /* magic, version 6, `add` */
     rz_u32(frame + 4, 1);
     rz_u32(frame + 8, (uint32_t)(n - 12));
     int k = open("/run/rhizo/kernel", O_RDWR);
@@ -70,7 +70,7 @@ static long rz_add(const char *module, const char *version, const char *label) {
     unsigned char reply[64];
     long got = write(k, frame, n) == (ssize_t)n ? read(k, reply, sizeof reply) : -1;
     close(k);
-    if (got >= 12 && memcmp(reply, "\x01Z\x05", 3) == 0) {
+    if (got >= 12 && memcmp(reply, "\x01Z\x06", 3) == 0) {
         if (reply[3] == 0x81 && got == 16)
             return reply[12] | reply[13] << 8 | reply[14] << 16 | (long)reply[15] << 24;
         if (reply[3] == 0x82 && got == 14)
