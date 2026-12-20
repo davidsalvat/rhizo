@@ -208,8 +208,6 @@ impl Host {
     #[inline(never)]
     pub(super) fn copy_handles(&mut self, source: u32, sockets: &[u32], copies: &mut [Box<Live>]) {
         let ids: Vec<u32> = copies.iter().map(|c| c.cell.id).collect();
-        let domain = self.domain(source);
-        let near: Vec<bool> = ids.iter().map(|&c| self.domain(c) == domain).collect();
         let (kernel, forked) = self.with_handles(|net, tree, grants| {
             let kernel = net.kernel_rights(source);
             let held: Vec<Label> = grants
@@ -250,8 +248,10 @@ impl Host {
                     (cell == source).then_some((i, end, g, rights, accel))
                 })
                 .collect();
+            // Forked only for copies in the source's domain.
+            let near = |c: u32| !sessions.is_empty() && tree.domain(c) == tree.domain(source);
             let mut forked = Vec::new();
-            for (k, copy) in copies.iter_mut().enumerate() {
+            for copy in copies.iter_mut() {
                 let id = copy.cell.id;
                 // Its copy of the kernel endpoint reads as reset; a new
                 // one takes its place below.
@@ -309,7 +309,7 @@ impl Host {
                     // An end no socket took closes now.
                     net.drop_channel(ch);
                 }
-                for &(i, end, g, rights, accel) in sessions.iter().filter(|_| near[k]) {
+                for &(i, end, g, rights, accel) in sessions.iter().filter(|_| near(id)) {
                     let room = grants.get(accel).map_or(0, |x| x.accel().budget.sessions);
                     if net.sessions_of(accel).count() >= room as usize {
                         continue;
