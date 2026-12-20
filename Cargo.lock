@@ -434,6 +434,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhizo-accel"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "rhizo-cap"
 version = "0.1.0"
 dependencies = [
