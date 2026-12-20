@@ -95,17 +95,24 @@ impl Host {
     /// budget, its policies within the parent's, and the exposure check
     /// passed (design D8). It takes its number and domain there, and its
     /// quota from its limits; a cell that never ran (`fresh`) numbers its
-    /// thread the same. Refused as the tree refuses it, changing nothing.
+    /// thread the same. With `module`, it is a module child, carved from
+    /// the parent's module budget (design D3 of `add-cell-modules`).
+    /// Refused as the tree refuses it, changing nothing.
     pub(super) fn enter_child(
         &mut self,
         child: &mut Live,
         parent: u32,
         spec: Spec,
         fresh: bool,
+        module: bool,
     ) -> Result<(), TreeError> {
         let id = child.cell.id;
         let used = self.usage(parent);
-        self.tree_mut(|t| t.add_child(id, parent, spec, Actor::Cell(parent), &|_| used))?;
+        let by = Actor::Cell(parent);
+        self.tree_mut(|t| match module {
+            true => t.add_module(id, parent, spec, by),
+            false => t.add_child(id, parent, spec, by, &|_| used),
+        })?;
         let tree = self.tree.get();
         let (Some(n), Some(own)) = (tree.get(id), tree.own(id)) else {
             unreachable!("just entered");
@@ -717,6 +724,24 @@ impl Host {
         self.sync(id);
         self.sync_up(parent);
         self.refresh_reserved();
+        Ok(())
+    }
+
+    /// Gives cell `id` module policy `policy` (design D3; only the host
+    /// does once the cell is made): see `rhizo_cap::Tree::set_modules`.
+    /// Its own budget loses the policy's.
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(dead_code, reason = "used by in-kernel tests")
+    )]
+    pub fn set_modules(
+        &mut self,
+        id: u32,
+        policy: rhizo_cap::modules::Policy,
+    ) -> Result<(), TreeError> {
+        let used = self.usage(id);
+        self.tree_mut(|t| t.set_modules(id, policy, rhizo_cap::Actor::Host, &|_| used))?;
+        self.sync(id);
         Ok(())
     }
 

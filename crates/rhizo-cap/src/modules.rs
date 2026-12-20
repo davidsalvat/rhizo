@@ -129,7 +129,7 @@ pub struct Entry {
 }
 
 /// Whether `prefix` is `version` or a prefix of it in whole parts.
-fn version_prefix(prefix: &[u8], version: &[u8]) -> bool {
+pub fn version_prefix(prefix: &[u8], version: &[u8]) -> bool {
     prefix.is_empty()
         || version
             .strip_prefix(prefix)

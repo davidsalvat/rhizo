@@ -548,6 +548,7 @@ impl Host {
             return false;
         };
         let (template, fs, _) = self.templates.swap_remove(index);
+        self.forget_modules(template.id);
         self.end_template_memory(template.id, template.root);
         release_sockets(&fs, template.id, true);
         self.cell_left(template.id, Ending::Killed);

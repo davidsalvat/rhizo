@@ -47,6 +47,17 @@
 //!   (the fork prints `forked` and exits), `program E P` for `/hello` and
 //!   `template E P` for a copy of the template `cell/tpl` controls, then
 //!   sleeps until it is ended.
+//! - `modules` (task 1.2 of `add-cell-modules`): adds module `python` as
+//!   `py`, printing `add 0 P`, sends `ping` on `chan/py` and prints `py M`
+//!   of the echo; then is refused `again E` for the label `py` once more,
+//!   `unlisted E` for a module its policy does not name, `missing E` for
+//!   one it names that is not loaded, `old E` for `python` at version `2`,
+//!   `capped E` for `big`, which needs more than its entry's cap, and
+//!   `wide E` for `net`, which asks for egress the cell lacks; adds
+//!   `python` again as `py2` (`second 0 P`) and is refused a third
+//!   (`third E`); prints `done` and sleeps until the host wakes it, then
+//!   prints `dropped E` for `python` once more, and sleeps until it is
+//!   ended.
 //! - `child` (task 4.4, `cell.child_spawn_us`): sleeps until the host
 //!   wakes it, then forks a child of 8 MiB, which exits at once; again
 //!   each time it is woken.
@@ -86,6 +97,7 @@ const SPAWN: u8 = 0x20;
 const NARROW: u8 = 0x24;
 const REPARENT: u8 = 0x25;
 const PROMOTE: u8 = 0x26;
+const ADD: u8 = 0x27;
 
 /// Prints `what`, `n` in decimal and a newline.
 fn line(what: &[u8], n: isize) {
@@ -550,6 +562,11 @@ fn bomb() -> i32 {
         tries += 1;
     }
     print(b"done\n");
+    rhizo_cells::sleep_ns(3_600_000_000_000);
+    line(
+        b"dropped",
+        ask(k, ADD, add(b"python", b"", b"py4").get(), &[]).0,
+    );
     loop {
         rhizo_cells::sleep_ns(1_000_000_000);
     }
@@ -603,6 +620,58 @@ fn kinds() -> i32 {
     }
 }
 
+/// An `add` of `module` at version prefix `version` as `label`, asking
+/// for 1 MiB, one socket and no descendants.
+fn add(module: &[u8], version: &[u8], label: &[u8]) -> Payload {
+    let mut p = Payload::new();
+    p.bytes(module)
+        .bytes(version)
+        .bytes(label)
+        .u64(1 << 20)
+        .u64(u64::MAX)
+        .u32(1)
+        .u32(0);
+    p
+}
+
+fn modules() -> i32 {
+    let k = open_kernel();
+    done(k, b"add", ADD, add(b"python", b"", b"py").get());
+    let path = b"/run/rhizo/chan/py\0";
+    let py = syscall(
+        nr::OPENAT,
+        [AT_FDCWD, path.as_ptr() as usize, O_RDWR, 0, 0, 0],
+    );
+    check(py >= 0, "open the module's channel");
+    check(write(py as usize, b"ping") == 4, "send to the module");
+    show(b"py", py as usize);
+    let refused = [
+        (&b"again"[..], add(b"python", b"", b"py")),
+        (b"unlisted", add(b"ruby", b"", b"rb")),
+        (b"missing", add(b"lua", b"", b"lua")),
+        (b"old", add(b"python", b"2", b"py0")),
+        (b"capped", add(b"big", b"", b"big")),
+        (b"wide", add(b"net", b"", b"net")),
+    ];
+    for (what, p) in &refused {
+        line(what, ask(k, ADD, p.get(), &[]).0);
+    }
+    done(k, b"second", ADD, add(b"python", b"3", b"py2").get());
+    line(
+        b"third",
+        ask(k, ADD, add(b"python", b"", b"py3").get(), &[]).0,
+    );
+    print(b"done\n");
+    rhizo_cells::sleep_ns(3_600_000_000_000);
+    line(
+        b"dropped",
+        ask(k, ADD, add(b"python", b"", b"py4").get(), &[]).0,
+    );
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
 fn child_each_wake() -> i32 {
     let k = kernel_now();
     let mut round: u32 = 0;
@@ -636,6 +705,7 @@ fn main() -> i32 {
         Some(b"escape") => escape(),
         Some(b"kinds") => kinds(),
         Some(b"child") => child_each_wake(),
+        Some(b"modules") => modules(),
         _ => 2,
     }
 }

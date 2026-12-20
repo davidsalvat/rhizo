@@ -36,6 +36,9 @@ pub struct Host {
     /// Frozen cells and their files: never run, only forked (spec `fork`,
     /// templates).
     pub(super) templates: Vec<(Cell, Fs, WxRanges)>,
+    /// The module table: templates registered as modules (design D4 of
+    /// `add-cell-modules`).
+    pub(super) modules: Vec<modules::Module>,
     /// When the network card is to be polled next, and what its last poll
     /// said: nanoseconds until it wants polling (design D4 of
     /// `add-virtio-net`; `None`: no card). The boot CPU polls it.
@@ -127,6 +130,7 @@ impl Host {
             }),
             finished: Vec::new(),
             templates: Vec::new(),
+            modules: Vec::new(),
             wire_due: 0,
             wire_delay: None,
             wire_addr: None,
