@@ -151,43 +151,86 @@ fn cpuid_frequency() -> Option<u64> {
     None
 }
 
-/// Times 10 ms of the PIT (channel 2, gated through port 0x61), after a
-/// first, short count that only gets the code translated under emulation:
-/// translated between the two TSC reads, it put the frequency found 0.2%
-/// too high (design D1 of `fix-tcg-clock-rate`).
+/// Times about 10 ms of the PIT (channel 2, gated through port 0x61): the
+/// TSC between two readings of its count, each the tightest of several
+/// bracketed by TSC reads (`rhizo_core::clock`, design D1 of
+/// `fix-pit-calibration`). Polling for the end of the count instead added
+/// any delay in noticing it to the window: under emulation on a busy host
+/// the VMM's thread was descheduled there, the frequency came out up to
+/// 80% too high, and every wait and clock that much short.
 fn pit_frequency() -> Option<u64> {
     const PIT_HZ: u64 = 1_193_182;
-    const COUNT: u16 = 11_932; // ~10 ms
-    pit_cycles(100)?;
-    let hz = pit_cycles(COUNT)? * PIT_HZ / COUNT as u64;
+    const TICKS: u64 = 11_932; // ~10 ms
+    // SAFETY: ports 0x42, 0x43 and 0x61 belong to the legacy PIT and speaker
+    // gate; nothing else in the kernel uses them.
+    let gate = unsafe { inb(0x61) };
+    if gate == 0xff {
+        return None; // no PIT
+    }
+    // A window the count ran out in (it wraps, past 55 ms of delays) is
+    // measured again.
+    let window = (0..3).find_map(|_| pit_window(gate, TICKS));
+    // SAFETY: as above.
+    unsafe { outb(0x61, gate) };
+    let (cycles, ticks) = window?;
+    let hz = rhizo_core::clock::frequency(cycles, ticks, PIT_HZ)?;
     (hz > 250_000_000).then_some(hz)
 }
 
-/// TSC cycles while the PIT counts `count` ticks; `None` without a PIT.
-/// Never inlined: both counts run the same code.
-#[inline(never)]
-fn pit_cycles(count: u16) -> Option<u64> {
-    // SAFETY: ports 0x42, 0x43 and 0x61 belong to the legacy PIT and speaker
-    // gate; nothing else in the kernel uses them.
+/// TSC cycles and PIT ticks between two readings at least `ticks` apart,
+/// the count started afresh; `None` if it ran out in between, or never
+/// moved.
+fn pit_window(gate: u8, ticks: u64) -> Option<(u64, u64)> {
+    // SAFETY: as in `pit_frequency`. Gate on, speaker off; channel 2, low
+    // then high byte, mode 0, counting down from 0xffff (55 ms).
     unsafe {
-        let gate = inb(0x61);
-        if gate == 0xff {
-            return None; // no PIT
+        outb(0x61, (gate & !0x02) | 0x01);
+        outb(0x43, 0xb0);
+        outb(0x42, 0xff);
+        outb(0x42, 0xff);
+    }
+    pit_reading(); // warm-up: loads the count, translates the code under emulation
+    let (t0, c0) = pit_reading();
+    let mut spins = 0u64;
+    while c0.saturating_sub(pit_count()) < ticks {
+        spins += 1;
+        if spins > 100_000_000 {
+            return None;
         }
-        outb(0x61, (gate & !0x02) | 0x01); // gate on, speaker off
-        outb(0x43, 0xb0); // channel 2, low/high byte, mode 0
-        outb(0x42, count as u8);
-        outb(0x42, (count >> 8) as u8);
-        let start = Counter.cycles();
-        let mut spins = 0u64;
-        while inb(0x61) & 0x20 == 0 {
-            spins += 1;
-            if spins > 100_000_000 {
-                return None;
-            }
+    }
+    let (t1, c1) = pit_reading();
+    // SAFETY: as in `pit_frequency`: bit 5 is channel 2's output, high
+    // once the count ran out.
+    let ran_out = unsafe { inb(0x61) } & 0x20 != 0;
+    (!ran_out && c1 < c0).then(|| (t1 - t0, c0 - c1))
+}
+
+/// The PIT channel 2's count and the TSC at that moment (see
+/// [`rhizo_core::clock::tightest`]). Never inlined: both ends of the window
+/// run the same code.
+#[inline(never)]
+fn pit_reading() -> (u64, u64) {
+    const READINGS: usize = 8;
+    let readings = (0..READINGS).map(|_| {
+        let before = Counter.cycles();
+        let count = pit_count();
+        rhizo_core::clock::Reading {
+            before,
+            count,
+            after: Counter.cycles(),
         }
-        let cycles = Counter.cycles() - start;
-        outb(0x61, gate);
-        Some(cycles)
+    });
+    rhizo_core::clock::tightest(readings).unwrap_or((Counter.cycles(), 0))
+}
+
+/// The PIT channel 2's current count, latched.
+fn pit_count() -> u64 {
+    // SAFETY: as in `pit_frequency`: the latch command for channel 2, then
+    // its count, low byte first.
+    unsafe {
+        outb(0x43, 0x80);
+        let low = inb(0x42) as u64;
+        let high = inb(0x42) as u64;
+        high << 8 | low
     }
 }
