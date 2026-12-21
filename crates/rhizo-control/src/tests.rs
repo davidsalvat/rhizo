@@ -2246,12 +2246,48 @@ fn builder_fields_stay_in_version_6() {
         };
         assert_eq!(Request::decode(&old), Err(Error::Malformed));
     }
-    let mut flag = frames(&more).remove(0);
-    *flag.payload.last_mut().unwrap() = 2;
-    assert_eq!(Request::decode(&flag), Err(Error::Malformed));
+    // The flags byte: zero (written only when a flag is set), a profile
+    // past `baseline`, an unknown bit (design D6 of `add-cpu-profile`).
+    for bad in [0, 2 << 1, 3 << 1, 1 << 3, 0x80] {
+        let mut flag = frames(&more).remove(0);
+        *flag.payload.last_mut().unwrap() = bad;
+        assert_eq!(Request::decode(&flag), Err(Error::Malformed), "{bad:#x}");
+    }
     let mut empty = frames(&plain_floor.encode(1)).remove(0);
     empty.payload.extend_from_slice(&[0; 4]);
     assert_eq!(Request::decode(&empty), Err(Error::Malformed));
+}
+
+/// A CPU profile at `run` (version 6, design D6 of `add-cpu-profile`):
+/// in the byte of the builder flag, every combination round-trips with
+/// one encoding; a run with neither keeps the bytes it had, a builder its
+/// byte 1; a kernel of version 5 is never sent a profile.
+#[test]
+fn cpu_profile_shares_the_builder_byte() {
+    let plain = Request::Run(run_request()).encode(1);
+    for (builder, cpu_profile, byte) in [
+        (false, CpuProfile::Host, None),
+        (true, CpuProfile::Host, Some(1)),
+        (false, CpuProfile::Baseline, Some(2)),
+        (true, CpuProfile::Baseline, Some(3)),
+    ] {
+        let request = Request::Run(Run {
+            builder,
+            cpu_profile,
+            ..run_request()
+        });
+        let bytes = request.encode(1);
+        assert_eq!(bytes[HEADER_LEN..plain.len()], plain[HEADER_LEN..]);
+        assert_eq!(bytes[plain.len()..].first().copied(), byte, "{request:?}");
+        assert_eq!(bytes.len(), plain.len() + byte.is_some() as usize);
+        let found = frames(&bytes);
+        assert_eq!(Request::decode(&found[0]), Ok(request.clone()));
+        let old = request.encode_as(PREVIOUS, 1);
+        match byte {
+            None => assert!(old.is_ok()),
+            Some(_) => assert_eq!(old, Err(Error::Version), "{request:?}"),
+        }
+    }
 }
 
 /// Taking the lockfiles cells asked for (version 6, design D5 of

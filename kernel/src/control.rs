@@ -42,7 +42,8 @@ use alloc::vec::Vec;
 use rhizo_cap as cap;
 use rhizo_cell::quota::Quota;
 use rhizo_control::{
-    Body, Decoder, Error, Item, Message, ModuleInfo, Placement, Request, Run, State, Stats, VERSION,
+    Body, CpuProfile, Decoder, Error, Item, Message, ModuleInfo, Placement, Request, Run, State,
+    Stats, VERSION,
 };
 use rhizo_hal::CycleCounter;
 use rhizo_mm::FRAME_SIZE;
@@ -738,6 +739,12 @@ impl Server {
                 return refuse(Error::NotSuspended);
             }
         };
+        // A CPU profile this CPU cannot keep: it stays suspended (design D5
+        // of `add-cpu-profile`).
+        if let Err(why) = Host::cpu_kept(&snapshot) {
+            entry.place = Place::Suspended(snapshot);
+            return Err((Error::Failed, why));
+        }
         // The labels it may be bound under: what its snapshot records.
         let recorded = entry
             .pending
@@ -950,6 +957,9 @@ impl Server {
             .host
             .read_snapshot(bytes)
             .map_err(|e| (Error::BadSnapshot, describe(e)))?;
+        // A CPU profile this CPU cannot keep, said before anything is made
+        // (design D5 of `add-cpu-profile`).
+        Host::cpu_kept(&snapshot).map_err(|why| (Error::BadSnapshot, why))?;
         // It gets no more than a cell the host starts (design D4); asking
         // for more is audited (design D18 of `add-cell-hierarchy`).
         let asked = snapshot.state().quota;
@@ -1212,6 +1222,19 @@ impl Server {
                 ),
                 e => tree::tree_error(e),
             });
+        }
+        // Its CPU profile before it first runs, or why this CPU cannot
+        // keep it (design D6 of `add-cpu-profile`).
+        if run.cpu_profile != CpuProfile::Host {
+            let name = match run.cpu_profile {
+                CpuProfile::Host => rhizo_cell::cpu::Name::Host,
+                CpuProfile::Baseline => rhizo_cell::cpu::Name::Baseline,
+            };
+            if let Some(Err(why)) = self.host.set_cpu_profile(cell, name) {
+                self.host.kill(cell);
+                self.reap();
+                return Err((Error::Failed, why));
+            }
         }
         if run.builder {
             cell::set_builder(cell);

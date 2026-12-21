@@ -20,9 +20,9 @@
 
 ## 4. Control plane
 
-- [ ] 4.1 `rhizo-control`: `Run::cpu_profile` in the trailing flags byte of version 6 (D6); verify `cargo test -p rhizo-control`
-- [ ] 4.2 `rhizo run --cpu-profile`, the profile set at `run`, the refusals at `run`, `resume` and `load` with their messages (D5, D6); verify `cargo test -p rhizo-cli` and the `control` test step
+- [x] 4.1 `rhizo-control`: `Run::cpu_profile` in the trailing flags byte of version 6 (D6); verify `cargo test -p rhizo-control`
+- [x] 4.2 `rhizo run --cpu-profile`, the profile set at `run`, the refusals at `run`, `resume` and `load` with their messages (D5, D6); verify `cargo test -p rhizo-cli` and the `control` test step
 
 ## 5. Benchmarks
 
-- [ ] 5.1 `cargo xtask bench --icount-only` on both architectures before and after: no instruction count moves beyond its threshold, `cell.snapshot_bytes` grows by 40 bytes (D3, D4); figures in the pull request
+- [x] 5.1 `cargo xtask bench --icount-only` on both architectures before and after: no instruction count moves beyond its threshold, `cell.snapshot_bytes` grows by 40 bytes (D3, D4); figures in the pull request

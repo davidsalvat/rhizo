@@ -2490,6 +2490,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .to_string();
         refused(&["resume", &idle])?;
         ok(&["kill", &idle])?;
+        // A CPU profile at `run` (change `add-cpu-profile`): `baseline`
+        // runs where this CPU can hide features, and is refused with the
+        // reason where it cannot (QEMU's emulation on x86_64).
+        let (ran, out) = rhizo_run(&["run", "hello", "--cpu-profile", "baseline"])?;
+        must(
+            (ran && out.contains(" exited 0"))
+                || (!ran && out.contains("this CPU cannot hide CPUID features from cells")),
+            "`rhizo run --cpu-profile baseline` runs or says why this CPU cannot",
+            "`exited 0`, or the refusal's reason",
+        )?;
+        refused(&["run", "hello", "--cpu-profile", "fast"])?;
         // The cell tree (protocol version 4, spec `control-plane`): an
         // agent, two helpers under it with egress `none`, and a cell of
         // another domain.

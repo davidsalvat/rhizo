@@ -78,11 +78,8 @@ impl Host {
     /// (`run --cpu-profile`, design D2), or says why this CPU cannot keep
     /// it. `None` if there is no such cell.
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(
-            dead_code,
-            reason = "used by in-kernel tests; `run --cpu-profile` (task 4.2) adds the control kernel"
-        )
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn set_cpu_profile(&mut self, id: u32, name: Name) -> Option<Result<(), String>> {
         let made = profile(Seen::resolve(name, user::MACHINE, user::cpu_features()));
@@ -95,11 +92,8 @@ impl Host {
     /// Whether this CPU can keep the profile `snapshot` records, or why
     /// not: what a resume or load of it would refuse (design D5).
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(
-            dead_code,
-            reason = "used by in-kernel tests; the control kernel's refusals (task 4.2) add it"
-        )
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn cpu_kept(snapshot: &Snapshot) -> Result<(), String> {
         kept(snapshot, false).map(|_| ())

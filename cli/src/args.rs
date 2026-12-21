@@ -76,6 +76,11 @@ Commands:
       --builder              A builder cell: a root whose egress is the
                              package proxy `up --index` named, which no
                              other cell reaches (protocol 6)
+      --cpu-profile <name>   What it may learn of the CPU: host (default,
+                             everything the host has) or baseline (the
+                             host's features within a fixed baseline, so
+                             its snapshots resume on other machines);
+                             kept by its copies and snapshots (protocol 6)
   run python-agent --llm <url> --model <name> [--turns <n>] [--transcript]
                              The CPython agent against an OpenAI-compatible
                              model: suspended and resumed after every turn,
@@ -324,6 +329,8 @@ pub struct Run {
     pub modules: Option<PathBuf>,
     /// A builder cell (protocol 6, design D5 of `add-cell-modules`).
     pub builder: bool,
+    /// Its CPU profile (protocol 6, design D6 of `add-cpu-profile`).
+    pub cpu_profile: rhizo_control::CpuProfile,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1403,6 +1410,15 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
             "--modules" => run.modules = Some(PathBuf::from(value("--modules")?)),
             "--detach" | "-d" => run.detach = true,
             "--builder" => run.builder = true,
+            "--cpu-profile" => {
+                run.cpu_profile = match value("--cpu-profile")?.as_str() {
+                    "host" => rhizo_control::CpuProfile::Host,
+                    "baseline" => rhizo_control::CpuProfile::Baseline,
+                    other => {
+                        return Err(format!("--cpu-profile {other}: expected host or baseline"));
+                    }
+                }
+            }
             "--transcript" => run.transcript = true,
             "--llm" => run.llm = Some(value("--llm")?),
             "--model" => run.model = Some(value("--model")?),
@@ -2043,6 +2059,13 @@ mod tests {
             panic!("not run");
         };
         assert!(builder.builder && !hello.builder);
+        let Command::Run(portable) = command("run hello --cpu-profile baseline") else {
+            panic!("not run");
+        };
+        assert_eq!(portable.cpu_profile, rhizo_control::CpuProfile::Baseline);
+        assert_eq!(hello.cpu_profile, rhizo_control::CpuProfile::Host);
+        assert!(parse_words("run x --cpu-profile fast").is_err());
+        assert!(parse_words("run x --cpu-profile").is_err());
         assert!(parse_words("run").is_err());
         assert!(parse_words("run x --file relative=1").is_err());
         assert!(parse_words("run x --file /nothing").is_err());
