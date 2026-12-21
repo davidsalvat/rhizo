@@ -45,6 +45,7 @@ mod agent;
 mod asks;
 #[cfg(feature = "bench-cell")]
 mod bench;
+mod budgets;
 mod children;
 mod cpu;
 mod fault;
@@ -86,6 +87,7 @@ pub use asks::wire_egress;
 use asks::{ASKED, asked};
 #[cfg(feature = "bench-cell")]
 pub use bench::*;
+pub use budgets::deadline_due;
 use cpu::seen;
 use fault::*;
 pub use files::*;

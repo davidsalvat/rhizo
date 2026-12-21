@@ -245,3 +245,41 @@ fn rows_follow_their_networks() {
     w.net.set_egress(8, Egress::Full);
     assert_eq!(w.net.send(u, &[1; 1500], Some(&to)), Ok(1500), "gone");
 }
+
+/// Setting the whole table keeps the tokens of the buckets that stay, so
+/// the kernel rewriting it after a tree change refills nothing; networks
+/// left out are charged nowhere, and an unchanged table wakes nobody.
+#[test]
+fn the_whole_table_keeps_tokens() {
+    let mut w = budgeted(1, u32::MAX);
+    let to = peer_at(53);
+    let u = w.socket_in(NET, Type::Dgram);
+    assert_eq!(w.net.send(u, &[1; 1500], Some(&to)), Ok(1500));
+    let budget = Budget {
+        bps: 1,
+        conns: u32::MAX,
+    };
+    w.net.set_egress(9, Egress::Full);
+    w.net.set_budgets(&[(NET, NET, budget), (9, NET, budget)]);
+    assert_eq!(w.net.send(u, &[1; 1], Some(&to)), Err(Error::Again), "kept");
+    let child = w.socket_in(9, Type::Dgram);
+    assert_eq!(
+        w.net.send(child, &[1; 1], Some(&to)),
+        Err(Error::Again),
+        "a network added charges the same bucket"
+    );
+    w.net.end_call(|| None);
+    w.net.poll(u);
+    w.net.end_call(|| Some(4));
+    woken(&mut w.net);
+    w.net.set_budgets(&[(NET, NET, budget), (9, NET, budget)]);
+    assert!(woken(&mut w.net).is_empty(), "nothing changed");
+    w.net.set_budgets(&[(9, 9, budget)]);
+    assert_eq!(woken(&mut w.net), [4], "a change wakes the waiters");
+    assert_eq!(w.net.send(u, &[1; 1500], Some(&to)), Ok(1500), "left out");
+    assert_eq!(
+        w.net.send(child, &[1; 1500], Some(&to)),
+        Ok(1500),
+        "its own bucket, new and full"
+    );
+}

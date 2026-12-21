@@ -73,11 +73,38 @@ impl Budgets {
         }
     }
 
+    /// Owner `owner`'s bucket now has `budget`: a new one starts full, and
+    /// one lowered keeps no more tokens than its depth.
+    fn bucket_for(&mut self, owner: u32, budget: Budget) {
+        match self.buckets.binary_search_by_key(&owner, |k| k.owner) {
+            Ok(i) => {
+                let k = &mut self.buckets[i];
+                k.budget = budget;
+                let depth = k.depth();
+                for t in &mut k.tokens {
+                    *t = (*t).min(depth);
+                }
+            }
+            Err(i) => {
+                let mut k = Bucket {
+                    owner,
+                    budget,
+                    tokens: [0; 2],
+                    last: None,
+                    starved: [false; 2],
+                };
+                k.tokens = [k.depth(); 2];
+                self.buckets.insert(i, k);
+            }
+        }
+    }
+
     /// Drops the buckets no network charges any more.
     fn tidy(&mut self) {
-        let nets = &self.nets;
+        let mut owners: Vec<u32> = self.nets.iter().map(|&(_, o)| o).collect();
+        owners.sort_unstable();
         self.buckets
-            .retain(|b| nets.iter().any(|&(_, owner)| owner == b.owner));
+            .retain(|b| owners.binary_search(&b.owner).is_ok());
     }
 }
 
@@ -93,31 +120,37 @@ impl Net {
         if let Some((owner, budget)) = budget {
             let at = b.nets.partition_point(|&(n, _)| n < net);
             b.nets.insert(at, (net, owner));
-            match b.buckets.binary_search_by_key(&owner, |k| k.owner) {
-                Ok(i) => {
-                    let k = &mut b.buckets[i];
-                    k.budget = budget;
-                    let depth = k.depth();
-                    for t in &mut k.tokens {
-                        *t = (*t).min(depth);
-                    }
-                }
-                Err(i) => {
-                    let mut k = Bucket {
-                        owner,
-                        budget,
-                        tokens: [0; 2],
-                        last: None,
-                        starved: [false; 2],
-                    };
-                    k.tokens = [k.depth(); 2];
-                    b.buckets.insert(i, k);
-                }
-            }
+            b.bucket_for(owner, budget);
         }
         b.tidy();
         // Waiters on a budget raised or gone look again.
         self.wake_budget(net);
+    }
+
+    /// Sets the whole table: `rows` are `(network, owner, budget)`, sorted
+    /// by network, every network charging the owner's bucket with that
+    /// budget; the networks not in it are charged nowhere. Buckets that
+    /// stay keep their tokens, as [`set_budget`](Self::set_budget) keeps
+    /// them. Waiters on card sockets look again only if something changed.
+    pub fn set_budgets(&mut self, rows: &[(u32, u32, Budget)]) {
+        let b = &mut self.budgets;
+        let same = b.nets.len() == rows.len()
+            && b.nets.iter().zip(rows).all(|(&(n, o), &(rn, ro, budget))| {
+                (n, o) == (rn, ro)
+                    && b.buckets
+                        .binary_search_by_key(&o, |k| k.owner)
+                        .is_ok_and(|i| b.buckets[i].budget == budget)
+            });
+        if same {
+            return;
+        }
+        b.nets.clear();
+        b.nets.extend(rows.iter().map(|&(n, o, _)| (n, o)));
+        for &(_, owner, budget) in rows {
+            b.bucket_for(owner, budget);
+        }
+        b.tidy();
+        self.wake_nets(|_| true);
     }
 
     /// Network `net` is gone: it charges nothing.

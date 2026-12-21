@@ -131,6 +131,7 @@ impl Host {
         });
         self.record_tree(&mut snapshot, id);
         cpu::record(&mut snapshot, live.cell.cpu);
+        self.pause_deadline(id);
         // Files never changed: its resume shares them again without
         // comparing their bytes.
         if files.shares_with(&no_files()) {
@@ -186,6 +187,7 @@ impl Host {
             resume_network(origin, live.cell.id);
         }
         let id = live.cell.id;
+        self.resume_deadline(id);
         // New to the scheduler: `file` lets its threads waiting on
         // descriptors make their calls again.
         self.admit(|s| file(s, None, live));
@@ -534,6 +536,7 @@ impl Host {
             cell, fs, demand, ..
         } = *live;
         self.templates.push((cell, fs, demand.wx));
+        self.pause_deadline(id);
         true
     }
 
@@ -683,6 +686,7 @@ impl Host {
         }
         let [child] = copies;
         let child_id = child.cell.id;
+        self.resume_deadline(child_id);
         self.enter_networks(core::iter::once(child_id));
         self.admit(|s| file(s, None, child));
         Some(child_id)
