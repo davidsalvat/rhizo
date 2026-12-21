@@ -5,6 +5,7 @@
 use super::cpu::{EMPTY_ROOT, USER_ROOT, index};
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};
+use rhizo_cell::cpu::{Features, Seen};
 use rhizo_cell::{FpState, Registers};
 use rhizo_core::exception::{self, Aarch64Exception};
 use rhizo_core::smp::MAX_CPUS;
@@ -79,15 +80,25 @@ impl UserFault {
     /// which EL0 cannot do; `HWCAP_CPUID` tells programs they may, as on
     /// Linux): the value goes to `regs`, which then resume after the
     /// instruction. `insn` reads the instruction at an address of the cell.
-    /// Returns whether the fault was such a read.
-    pub fn emulate(&self, regs: &mut Registers, insn: impl FnOnce(u64) -> Option<u32>) -> bool {
+    /// Under a profile that hides the CPU's identity (`seen`, asked only
+    /// for such a read), `MIDR_EL1` and `REVIDR_EL1` read as zero (design
+    /// D3 of `add-cpu-profile`). Returns whether the fault was such a read.
+    pub fn emulate(
+        &self,
+        regs: &mut Registers,
+        seen: impl FnOnce() -> Seen,
+        insn: impl FnOnce(u64) -> Option<u32>,
+    ) -> bool {
         let Some(read) = exception::IdRegisterRead::decode(self.0.esr, || insn(self.0.elr)) else {
             return false;
         };
-        let (midr, revidr): (u64, u64);
+        let (mut midr, mut revidr): (u64, u64);
         // SAFETY: reading two ID registers at EL1 has no side effect.
         unsafe {
             asm!("mrs {}, midr_el1", "mrs {}, revidr_el1", out(reg) midr, out(reg) revidr, options(nomem, nostack));
+        }
+        if seen().hides_identity() {
+            (midr, revidr) = (0, 0);
         }
         if let Some(rt) = regs.gpr.get_mut(read.rt) {
             *rt = read.value(midr, revidr);
@@ -535,3 +546,24 @@ pub fn sync_code(virt: u64, len: u64) {
 pub fn load_tables(root: u64) {
     set_user_root(root, 0);
 }
+
+/// The CPU features the kernel gives cells (change `add-cpu-profile`):
+/// what `AT_HWCAP` carries, the same on every AArch64 host.
+pub fn cpu_features() -> Features {
+    Features::of_hwcap(MACHINE.hwcap(), 0)
+}
+
+/// Whether the kernel can hide features from cells: always, as cells
+/// learn them only from `AT_HWCAP` and the ID registers the kernel answers.
+pub fn can_hide() -> bool {
+    true
+}
+
+/// Says a cell may now run with a profile that hides features: nothing
+/// to prepare on AArch64.
+pub fn hiding() {}
+
+/// Sets up this CPU for a cell that does (`hide`) or does not hide
+/// features: nothing to do, the kernel answers every ID register read.
+#[inline(always)]
+pub fn cpu_view(_hide: impl FnOnce() -> bool) {}

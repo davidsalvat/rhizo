@@ -5,6 +5,7 @@ use rhizo_core::ktest_case;
 
 /// Architecture-specific cases, run after the shared suite.
 pub static ALL: &[TestCase] = &[
+    ktest_case!(the_baseline_profile_masks_cpuid),
     ktest_case!(pvh_start_info_is_valid),
     ktest_case!(kpti_leaves_cells_only_the_entry_pages),
     ktest_case!(user_guards_are_on),
@@ -212,4 +213,68 @@ fn the_timer_is_never_periodic_with_a_short_count() {
         }
         assert!(periodic && count == TICK, "back to the tick after {ns} ns");
     }
+}
+
+/// Under the `baseline` CPU profile a cell's `CPUID` answers the host's
+/// words with their instruction-set bits masked to x86-64-v2, every other
+/// bit as the CPU has it, where the CPU has CPUID faulting; without it
+/// (QEMU's emulation) the cell is refused with the reason. Under `host`
+/// it reads the CPU (design D3 of `add-cpu-profile`). The test says which
+/// case ran.
+fn the_baseline_profile_masks_cpuid() {
+    use core::arch::x86_64::__cpuid_count;
+    use rhizo_cell::cpu::{CANNOT_HIDE, Name, Seen, cpuid};
+    use rhizo_hal::Console;
+    let leaves = [
+        (1, 0, 2),
+        (1, 0, 3),
+        (7, 0, 1),
+        (7, 0, 2),
+        (7, 0, 3),
+        (7, 1, 0),
+    ];
+    let ext = [(0x8000_0001, 0, 2), (0x8000_0001, 0, 3)];
+    let max = __cpuid_count(0, 0).eax;
+    let sub = if max >= 7 { __cpuid_count(7, 0).eax } else { 0 };
+    let has_ext = __cpuid_count(0x8000_0000, 0).eax >= 0x8000_0001;
+    let line = |seen: Option<rhizo_cell::cpu::Features>| {
+        let mut out = alloc::string::String::from("cpuid ");
+        for (i, &(leaf, s, reg)) in leaves.iter().chain(&ext).enumerate() {
+            let present = match i {
+                0 | 1 => true,
+                5 => max >= 7 && sub >= 1,
+                6 | 7 => has_ext,
+                _ => max >= 7,
+            };
+            let r = __cpuid_count(leaf, s);
+            let mut words = [r.eax, r.ebx, r.ecx, r.edx];
+            if let Some(seen) = seen {
+                words = cpuid(leaf, s, words, seen);
+            }
+            let w = if present { words[reg] } else { 0 };
+            out.push_str(&alloc::format!("{w:x} "));
+        }
+        out.push('\n');
+        out
+    };
+    let host = crate::tests::cpu_view(Name::Host).expect("the host profile is kept");
+    assert_eq!(host, line(None));
+    let profile = Seen::resolve(
+        Name::Baseline,
+        super::user::MACHINE,
+        super::user::cpu_features(),
+    );
+    let note: &[u8] = match crate::tests::cpu_view(Name::Baseline) {
+        Ok(seen) => {
+            assert!(super::user::can_hide() || profile.features.is_none());
+            assert_eq!(seen, line(profile.features));
+            b"(CPUID faulting) "
+        }
+        Err(why) => {
+            assert!(!super::user::can_hide() && profile.features.is_some());
+            assert_eq!(why, CANNOT_HIDE);
+            b"(no CPUID faulting: refused) "
+        }
+    };
+    super::console::BootConsole.write_bytes(note);
 }

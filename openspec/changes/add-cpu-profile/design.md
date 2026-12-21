@@ -60,7 +60,17 @@ lives in `rhizo-cell` (`cpu.rs`), as plain data with host tests.
 
 ## D2. Where it lives: per cell, inherited
 
-- `Cell::cpu: Profile`. The default (`Cell::new`) is `host`, unresolved.
+- `Cell::cpu: Profile`, two bytes: the name and the place of its feature
+  set in `Views`, a table the kernel keeps with each set once
+  (`kernel/src/cell/cpu.rs`). Place 0 is "everything the host has". The
+  default (`Cell::new`) is `host`, place 0.
+  - Why not the words inline: every fork and spawn copies a `Cell`. 32
+    more bytes cost the AArch64 `-icount` gate 2 to 4% on
+    `cell.fork_insns` and `cell.spawn_from_template_insns` (#301). In two
+    bytes `Cell` keeps its size.
+  - What a profile shows (`Seen`: name and `Option<Features>`) is read
+    from the table only where it is needed: at an ID register or `CPUID`
+    trap, at capture and at resume.
 - `run` sets a root's profile before it first runs. That is a new
   `Host::set_cpu_profile` in `kernel/src/cell/cpu.rs`, alongside
   `give_modules`.
@@ -86,7 +96,9 @@ lives in `rhizo-cell` (`cpu.rs`), as plain data with host tests.
   - If the kernel ever gives more, the auxiliary vector must come from
     the profile. A host test pins this: the AArch64 baseline equals
     `Machine::hwcap`, and the host's features are no more than it.
-- `UserFault::emulate` takes the profile. Under `baseline`, `MIDR_EL1`
+- `UserFault::emulate` takes what the profile shows, as a closure called
+  only once the fault is an ID register read (or, on x86_64, a `CPUID`),
+  so other faults (write-or-execute flips) never read the table. Under `baseline`, `MIDR_EL1`
   and `REVIDR_EL1` read as zero. Everything else is as before.
 - Cost: nothing on the cell entry path. The profile is read only on an
   ID register trap.
@@ -104,9 +116,11 @@ lives in `rhizo-cell` (`cpu.rs`), as plain data with host tests.
   the MSR only when the state changes (per-CPU flag, as `fp_trap` does
   for `CR0.TS`). `slice.rs` and `gang.rs` call it once per slice, before
   their entry loops, not on every entry.
-  - Cost for the cells of today, all `host` and unresolved: a load and a
-    compare per slice. They are within the instruction counts' noise
-    (task 5.1 shows it).
+  - Until the kernel first makes a profile that hides features
+    (`user::hiding()`, in `cell/cpu.rs`), it tests one global flag and
+    nothing else: one compare and branch per slice. A per-CPU compare
+    on every slice cost `cell.switch` 6 instructions on x86_64 (868 to
+    874), so the per-CPU flag is read only after that.
 - Whether the CPU can fault on `CPUID` is read once at boot:
   `MSR_PLATFORM_INFO` bit 31.
   - KVM gives it to every guest, so Firecracker, Cloud Hypervisor and

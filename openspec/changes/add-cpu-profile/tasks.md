@@ -10,8 +10,8 @@
 
 ## 2. Kernel
 
-- [ ] 2.1 `arch` on both architectures: host features, whether features can be hidden (`MSR_PLATFORM_INFO` bit 31 on x86_64), `cpu_view` (CPUID faulting per CPU, written on change), the profile in `UserFault::emulate` (`MIDR_EL1` and `REVIDR_EL1` zero under `baseline`; `CPUID` at `#GP` answered under faulting) (D3); `kernel/src/cell/cpu.rs` with `Host::set_cpu_profile`; one call each in `slice.rs`, `gang.rs` and `children.rs`; verify `cargo xtask check`
-- [ ] 2.2 `kernel/src/tests/cpu.rs` and the `cpuview` cell: what a cell sees under each profile, the refusal without CPUID faulting, the profile of a child (D7); verify `cargo xtask test --only ktest` on both architectures
+- [x] 2.1 `arch` on both architectures: host features, whether features can be hidden (`MSR_PLATFORM_INFO` bit 31 on x86_64), `cpu_view` (CPUID faulting per CPU, written on change), the profile in `UserFault::emulate` (`MIDR_EL1` and `REVIDR_EL1` zero under `baseline`; `CPUID` at `#GP` answered under faulting) (D3); `kernel/src/cell/cpu.rs` with `Host::set_cpu_profile`; one call each in `slice.rs`, `gang.rs` and `children.rs`; verify `cargo xtask check`
+- [x] 2.2 `kernel/src/tests/cpu.rs` and the `cpuview` cell: what a cell sees under each profile, the refusal without CPUID faulting, the profile of a child (D7); verify `cargo xtask test --only ktest` on both architectures
 
 ## 3. Snapshot
 

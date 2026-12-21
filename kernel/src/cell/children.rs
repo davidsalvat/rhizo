@@ -213,7 +213,10 @@ impl Host {
             &[],
             start_random(),
         );
-        let made = cell.map(|cell| {
+        let made = cell.map(|mut cell| {
+            // It sees what its parent sees of the CPU (design D2 of
+            // `add-cpu-profile`).
+            cell.cpu = parent.cell.cpu;
             let files = fork_files(parent.fs.clone(), id);
             let (output, echo) = (parent.output.is_some(), parent.echo);
             (cell, files, output, echo)
