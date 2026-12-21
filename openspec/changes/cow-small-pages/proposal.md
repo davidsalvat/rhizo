@@ -52,8 +52,8 @@ request should cost a few 4 KiB pages, not 2 MiB.
   `crates/rhizo-cell/src/quota.rs` (`Metered` forwards them),
   `crates/rhizo-cell/src/space.rs` (an emptied table of 4 KiB entries is
   mapped with 4 KiB pages), `kernel/src/cell/frames.rs` (counts of split
-  pages), `crates/rhizo-hal` (the fake memory copies word by word, for
-  the tests), `cells/src/bin/ballast.rs` (`poke`), an in-kernel test in
+  pages), `crates/rhizo-hal` (`Tlb::flush_pages`; the fake memory copies word by word, for
+  the tests), `ballast first` (already on main), an in-kernel test in
   `kernel/src/tests/fork.rs`, the metric in
   `kernel/src/cell/bench/cells.rs` and `xtask/src/bench.rs`.
 - Hotspots: `bench/baseline.json` (the new metric, and the rebased

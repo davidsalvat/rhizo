@@ -136,24 +136,46 @@ paging structures for it; on AArch64 the flush of the address drops the
 block entry. This is the sequence the existing copy into 4 KiB pages
 already uses.
 
-A page is never promoted back to a 2 MiB entry. A hierarchy left alone
-with a split page writes its parts in place without copies; what it
-loses is TLB reach, which does not cost memory. Promotion would need a
-scan of 512 entries and a copy or an in-place rewrite, for no gain in
-density: not done.
+A copy that keeps writing a split page is promoted back, decided by the
+coordinator: once a copy has made K parts of one split page its own, the
+next write copies the rest of the page in one go, into a private 2 MiB
+page mapped by one entry again. Without it a copy writing all of a
+2 MiB page pays 512 faults, 512 frames and 512 references, and
+`cell.fork_touch_*` rises about tenfold (measured below); with it the
+copy pays K small faults and one 2 MiB copy, close to the old cost,
+while a small write still pays 4 KiB. K = 8, chosen by measurement
+(the pull request has the figures for each K tried).
 
-Cost: a copy that writes every page of 2 MiB now takes 512 faults of
-4 KiB instead of one fault and a 2 MiB copy. `cell.fork_touch_*` (a copy
-writing all 50 MiB of its template) rises; that is the price of paying
-4 KiB for a small write, and it is what Linux pays for the same
-workload with 4 KiB pages (`process.fork_touch_us`). The other gated
-counts do not cross this path except a 4 KiB copy-on-write fault, which
-pays one match on the page size. Measured figures are in the pull
-request.
+- The count of parts made private lives in bits 52 to 58 of the entry
+  above the table that splits the page; both architectures ignore those
+  bits in an entry that points to a table, and a table this hierarchy
+  owns is the only place it is kept. A table that is parked and unparked
+  starts its count again, which only delays a promotion.
+- A promotion needs all 512 entries valid with the same flags once
+  copy-on-write is resolved (accessed and dirty bits set by the CPU do
+  not count), writable, and a free 2 MiB block; otherwise the page stays
+  split and the count is marked full, so it is not tried again.
+- The parts are checked and copied in one pass (in runs of parts that
+  follow each other in memory). The table entry is cleared, the 512
+  addresses flushed in one call (`Tlb::flush_pages`, a new default
+  method of `rhizo-hal`'s `Tlb` that the kernel's cell TLB implements
+  holding a gang's other CPUs out once), then the 2 MiB leaf written
+  (break-before-make); the split page's references go back in one call
+  (`Frames::free_many`), the private parts and the table one by one.
+- A hierarchy left alone with a split page still writes its parts in
+  place without copies and is not promoted: what it loses is TLB reach,
+  which does not cost memory.
+
+Cost: `cell.fork_touch_*` (a copy writing all 50 MiB of its template)
+pays K faults of 4 KiB per 2 MiB page before its 2 MiB copy, and the
+promotion's scan and flushes. The other gated counts do not cross this
+path except a 4 KiB copy-on-write fault, which pays one match on the
+page size and a read of the entry above. Measured figures are in the
+pull request.
 
 ## D6. Metric
 
-`cell.large_write_bytes` (deterministic): a template of `ballast poke 8`
+`cell.large_write_bytes` (deterministic): a template of `ballast first 8`
 (8 MiB in 2 MiB pages, filled), frozen; a copy spawned from it runs until
 it has written one byte of its first page; the memory free before the
 spawn minus after, the second time (the first warms the kernel heap up).

@@ -6,16 +6,16 @@
 
 ## 1. Split on write (library)
 
-- [ ] 1.1 `rhizo-mm`: `Frames::split` and `Frames::is_shared_beyond` (defaults keep today's behavior), the split of a shared 2 MiB page on a write fault, 4 KiB parts written in place by a hierarchy left alone (D1, D2, D5); `Metered` forwards both; verify `cargo test -p rhizo-mm` (split, reference counts, teardown, fork of a split range, park and unpark, a held part, the model with 2 MiB pages) and `cargo test -p rhizo-cell`
-- [ ] 1.2 `rhizo-cell`: a 2 MiB piece holding an emptied table of 4 KiB entries is mapped with 4 KiB pages (D3); verify `cargo test -p rhizo-cell emptied_small_table_maps_small_pages`
+- [x] 1.1 `rhizo-mm`: `Frames::split` and `Frames::is_shared_beyond` (defaults keep today's behavior), the split of a shared 2 MiB page on a write fault, 4 KiB parts written in place by a hierarchy left alone, a page promoted back by a copy past K parts (D1, D2, D5); `Frames::free_many`; `Metered` forwards `split` and `is_shared_beyond`; verify `cargo test -p rhizo-mm` (split, reference counts, teardown, fork of a split range, park and unpark, a held part, promotion and its refusal, the model with 2 MiB pages) and `cargo test -p rhizo-cell`
+- [x] 1.2 `rhizo-cell`: a 2 MiB piece holding an emptied table of 4 KiB entries is mapped with 4 KiB pages (D3); verify `cargo test -p rhizo-cell emptied_small_table_maps_small_pages`
 
 ## 2. Kernel
 
-- [ ] 2.1 `kernel/src/cell/frames.rs`: counts of split pages (D2); `ballast poke`; verify the in-kernel `copy_writing_one_byte_of_a_large_page_takes_one_page` on both architectures and `cargo xtask ci` on both
+- [x] 2.1 `kernel/src/cell/frames.rs`: counts of split pages (D2); verify the in-kernel `copy_writing_one_byte_of_a_large_page_takes_one_page` on both architectures and `cargo xtask ci` on both
 
 ## 3. Benchmarks
 
-- [ ] 3.1 `cell.large_write_bytes` (D6) with its baseline, the figures the change moves rebased with their justification; verify `cargo xtask bench --icount-only --check` on both architectures
+- [x] 3.1 `cell.large_write_bytes` (D6) with its baseline, the figures the change moves rebased with their justification; verify `cargo xtask bench --icount-only --check` on both architectures
 
 ## 4. Comparison
 

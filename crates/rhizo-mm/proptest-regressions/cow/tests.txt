@@ -6,3 +6,7 @@
 # everyone who runs the test benefits from these saved cases.
 cc 146cf0c3562dd053c8cb95471051da32e2b23a683a8f51d66a8ef4f3b6c1f91d # shrinks to ops = [Fork(0), Destroy(2), Fork(0), Park(3), Destroy(0), Copy(0), Park(0), Fork(0), MapWx(2, 2), Unmap(2, 2), CopyKeeping(2), RoundTrip(2)]
 cc 146cf0c3562dd053c8cb95471051da32e2b23a683a8f51d66a8ef4f3b6c1f91d # shrinks to ops = [Fork(0), Destroy(2), Fork(0), Park(3), Destroy(0), Copy(0), Park(0), Fork(0), MapWx(2, 2), Unmap(2, 2), CopyKeeping(2), RoundTrip(2)]
+cc 01f2ada3ec9322e9f47bcc8cf02190399c97dccc381fbbbbf1e7460374f4b116 # shrinks to ops = [Fork(0), MapLarge(1), Park(2), Fork(1), Write(1, 6, 1)]
+cc 01f2ada3ec9322e9f47bcc8cf02190399c97dccc381fbbbbf1e7460374f4b116 # shrinks to ops = [Fork(0), MapLarge(1), Park(2), Fork(1), Write(1, 6, 1)]
+cc 14b9f471a9c0dafb18e4ca56b2d69ffbc96855ff98bf1edfcd70f11427d18667 # shrinks to ops = [MapLarge(0), Fork(0), Fork(0), Write(2, 6, 1), Map(0, 0), UnmapLarge(2), MapLarge(2)]
+cc 14b9f471a9c0dafb18e4ca56b2d69ffbc96855ff98bf1edfcd70f11427d18667 # shrinks to ops = [MapLarge(0), Fork(0), Fork(0), Write(2, 6, 1), Map(0, 0), UnmapLarge(2), MapLarge(2)]

@@ -129,6 +129,13 @@ pub trait Entropy {
 pub trait Tlb {
     /// Invalidates any cached translation for the page containing `virt`.
     fn flush_page(&mut self, virt: u64);
+    /// [`flush_page`](Self::flush_page) of `count` 4 KiB pages from
+    /// `virt`, for an implementation to do in one go.
+    fn flush_pages(&mut self, virt: u64, count: u64) {
+        for i in 0..count {
+            self.flush_page(virt + i * 4096);
+        }
+    }
 }
 
 /// The registers of a memory-mapped device: little endian, at byte offsets
@@ -577,6 +584,26 @@ pub mod testing {
             } else {
                 self.words.insert(phys, value);
             }
+        }
+
+        /// Word by word, the words written only: copying 2 MiB pages
+        /// byte by byte made the tests that copy them slow.
+        fn copy(&mut self, from: u64, to: u64, len: u64) {
+            if !(from | to | len).is_multiple_of(8) {
+                let mut buf = std::vec![0u8; len as usize];
+                self.read_bytes(from, &mut buf);
+                return self.write_bytes(to, &buf);
+            }
+            let old: Vec<u64> = self.words.range(to..to + len).map(|(&a, _)| a).collect();
+            for at in old {
+                self.words.remove(&at);
+            }
+            let new: Vec<(u64, u64)> = self
+                .words
+                .range(from..from + len)
+                .map(|(&at, &v)| (at - from + to, v))
+                .collect();
+            self.words.extend(new);
         }
     }
 

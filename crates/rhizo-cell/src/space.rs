@@ -47,12 +47,19 @@ pub fn map_anonymous<F: EntryFormat>(
         return Err(MapError::NonCanonical(addr));
     }
     let mut done = 0;
+    // Mapped with 4 KiB pages below this: a 2 MiB piece where a table of
+    // 4 KiB entries is left (a 2 MiB page split by copy-on-write, design
+    // D1 of `cow-small-pages`, then unmapped).
+    let mut small_until = 0;
     let result = loop {
         if done == len {
             break Ok(());
         }
         let at = addr + done;
-        let large = if at.is_multiple_of(LARGE_PAGE_SIZE) && len - done >= LARGE_PAGE_SIZE {
+        let large = if at.is_multiple_of(LARGE_PAGE_SIZE)
+            && len - done >= LARGE_PAGE_SIZE
+            && at >= small_until
+        {
             frames.alloc_large()
         } else {
             None
@@ -72,9 +79,17 @@ pub fn map_anonymous<F: EntryFormat>(
             frames.free(phys, size);
             break Err(e);
         }
-        if let Err(e) = pt.map(mem, &mut || frames.alloc(), at, phys, size, flags) {
-            frames.free(phys, size);
-            break Err(e);
+        match pt.map(mem, &mut || frames.alloc(), at, phys, size, flags) {
+            Ok(()) => {}
+            Err(MapError::AlreadyMapped(_)) if size == PageSize::Large => {
+                frames.free(phys, size);
+                small_until = at + LARGE_PAGE_SIZE;
+                continue;
+            }
+            Err(e) => {
+                frames.free(phys, size);
+                break Err(e);
+            }
         }
         done += size.bytes();
     };
@@ -590,6 +605,24 @@ mod tests {
         assert_eq!(pt.translate(&mem, 0x1000).unwrap().size, PageSize::Small);
     }
 
+    /// A 2 MiB piece still holding a table of 4 KiB entries, all unmapped
+    /// (as a split 2 MiB page leaves it, design D1 of `cow-small-pages`),
+    /// is mapped with 4 KiB pages; the next piece is a 2 MiB page again.
+    fn emptied_small_table_maps_small_pages<F: EntryFormat>() {
+        let (pt, mut mem, mut tlb, mut frames) = setup::<F>();
+        let base = 0x4000_0000;
+        map_anonymous(&pt, &mut mem, &mut tlb, &mut frames, base, 0x1000, RW).unwrap();
+        unmap(&pt, &mut mem, &mut tlb, &mut frames, base, 0x1000).unwrap();
+        map_anonymous(&pt, &mut mem, &mut tlb, &mut frames, base, 4 << 20, RW).unwrap();
+        assert_eq!(pt.translate(&mem, base).unwrap().size, PageSize::Small);
+        assert_eq!(
+            pt.translate(&mem, base + (2 << 20)).unwrap().size,
+            PageSize::Large
+        );
+        destroy(pt, &mut mem, &mut frames);
+        assert_eq!(frames.outstanding(), 0);
+    }
+
     fn teardown_returns_every_frame<F: EntryFormat>() {
         let (pt, mut mem, mut tlb, mut frames) = setup::<F>();
         map_anonymous(&pt, &mut mem, &mut tlb, &mut frames, 0x20_0000, 6 << 20, RW).unwrap();
@@ -826,6 +859,7 @@ mod tests {
         protect_never_hands_out_a_shared_page,
         protect_needs_every_page_mapped,
         large_regions_use_large_pages,
+        emptied_small_table_maps_small_pages,
         teardown_returns_every_frame,
         memory_starts_zeroed_and_unmap_refuses_to_split,
         out_of_memory_rolls_back,
