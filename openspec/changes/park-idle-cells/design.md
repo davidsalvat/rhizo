@@ -135,7 +135,7 @@ does not change (decided by the coordinator, in task 2.1).
   deadline wakes happen inside `rhizo-sched`'s `next`; the `ci` baseline
   moves to 872 (decided by the coordinator).
 
-**As implemented in task 2.2 (to confirm by the coordinator).**
+**As implemented in task 2.2 (decided by the coordinator).**
 - The watermark is 1,024 frames (4 MiB) above what cells may not take
   (the kernel's reserve and what reserved domains have set aside). An
   allocation for cells that leaves less sets a flag; the host looks at
