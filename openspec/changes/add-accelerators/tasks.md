@@ -20,7 +20,17 @@ D11).
 - [x] 1.5 Protocol version 6: `rhizo up --accelerator`, `rhizo accel ls`, `rhizo run --accel`, grants and revocations audited (D10); verify `cargo test -p rhizo-control` and the `control` test step on both architectures
 - [ ] 1.6 Benchmarks `accel.token_rtt_us` and `accel.session_open_us` on QEMU, Firecracker and Cloud Hypervisor (D13); verify `cargo xtask bench` with no regression on CPU metrics
   - [x] The `accel bench` cell, the `rhizo-accel` line of `bench-cell`, the reference timed against the broker called directly from the host (`accel.*/direct/host`), and the broker and the kernel's link with Nagle's algorithm off (a token took 44 ms, a delayed acknowledgement, before); verified with `cargo xtask bench` on QEMU microvm (x86_64, TCG), and no instruction count moved beyond one clock tick on either architecture
-  - [ ] The figures of Firecracker and Cloud Hypervisor from the `bench` workflow on main (this needs KVM and a tap device), then their entries in `bench/baseline.json` once two runs agree
+  - [x] The figures of Firecracker and Cloud Hypervisor from the `bench` workflow on main (this needs KVM and a tap device). Every run on main since 1.6 measures them, as `cargo xtask bench` prints them with the other timings (the `bench-medians` annotation is cut short, so they are read from the job's table). The medians on the runner class gated in CI, `intel-xeon-6975p-c`, over its four runs (50675122251, 50679294446, 50682078673, 50725192674), in µs:
+
+    | | session open | token |
+    |---|---|---|
+    | Firecracker | 96.4 | 89.2 |
+    | Cloud Hypervisor | 101.1 | 92.8 |
+    | QEMU microvm | 75.9 | 69.9 |
+    | the broker called from the host | 46.6 | 40.8 |
+
+    They differ between runner classes, as every timing does: Firecracker's token takes 83 µs on `amd-epyc-9v74-80-core-processor` (three runs) and 138 µs on `amd-epyc-7763-64-core-processor` (three runs).
+  - [ ] Their entries in `bench/baseline.json` once two runs agree: no accelerator timing has one in `environments.ci` yet, on any VMM, and a runner class learns only the timings that environment holds (`--learn-class`, from five runs of the class)
 - [x] 1.7 What 1.5 left: `rhizo grant accel` through the handle commands, and refused accelerator grants audited like other refused grants (D10); verify `cargo test -p rhizo-cli` and the `control` test step on both architectures. (`--accel-time` is recorded on the handle and enforced by the broker's shares, task 4.5; `load --bind-accel`, tasks 2.4 and 2.5)
 
 ## 2. Phase B: fork, KV tiers, snapshots (no GPU)
