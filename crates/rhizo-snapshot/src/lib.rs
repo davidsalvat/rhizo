@@ -1448,6 +1448,7 @@ impl Snapshot {
             cpu_ns: s.cpu_ns,
             generation,
             exposed,
+            cpu: rhizo_cell::cpu::Profile::HOST,
         }
     }
 }

@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod cpu;
 pub mod elf;
 pub mod images;
 pub mod memory;
@@ -149,6 +150,9 @@ pub struct Cell {
     /// of it is published only on the host's word (design D22). Sticky,
     /// and kept by its copies.
     pub exposed: bool,
+    /// What it may learn of the CPU (change `add-cpu-profile`): kept by
+    /// every cell made from it and recorded in its snapshots.
+    pub cpu: cpu::Profile,
 }
 
 impl Cell {
@@ -174,6 +178,7 @@ impl Cell {
             cpu_ns: 0,
             generation: 0,
             exposed: false,
+            cpu: cpu::Profile::HOST,
         }
     }
 

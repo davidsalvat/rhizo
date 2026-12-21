@@ -6,7 +6,7 @@
 
 ## 1. Library
 
-- [ ] 1.1 `rhizo-cell`: `cpu.rs` with `Profile`, `Name`, `Features`, the instruction-set tables and baselines of both architectures, resolving, `loaded`, the missing names, and `cpuid` (D1, D3, D5); `Cell::cpu`, `host` by default (D2); verify `cargo test -p rhizo-cell cpu`
+- [x] 1.1 `rhizo-cell`: `cpu.rs` with `Profile`, `Name`, `Features`, the instruction-set tables and baselines of both architectures, resolving, `loaded`, the missing names, and `cpuid` (D1, D3, D5); `Cell::cpu`, `host` by default (D2); verify `cargo test -p rhizo-cell cpu`
 
 ## 2. Kernel
 
