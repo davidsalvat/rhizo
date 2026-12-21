@@ -89,7 +89,7 @@ pub fn now() -> u64 {
 }
 
 /// `N` bytes from the kernel's random source.
-fn random<const N: usize>() -> Result<[u8; N], String> {
+pub fn random<const N: usize>() -> Result<[u8; N], String> {
     use std::io::Read;
     let mut out = [0; N];
     fs::File::open("/dev/urandom")

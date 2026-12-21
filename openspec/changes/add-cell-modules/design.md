@@ -962,6 +962,37 @@ Alternatives:
   path stays, because resolving which files a lockfile's pins name
   needs the index's pages.
 
+**Task 3.0, as built** (`cli/src/proxy.rs`, `rhizo proxy --lock <file>
+[--listen <addr:port>] [--build <id>] [--offline]`):
+
+- **Dependencies.** `ureq` 3 without its defaults (no gzip, no bundled
+  roots), `rustls` 0.23 with `ring` (Apache-2.0 AND ISC) as its
+  cryptography rather than aws-lc-rs (much larger, OpenSSL-licensed
+  parts): ring has no post-quantum key exchange, which buys nothing for
+  public files checked by pinned hashes. `rustls-native-certs` loads the
+  system's roots. `deny.toml` allows ISC for ring, `rustls-webpki` and
+  `untrusted`. `sha2` was already in the tree (through `scrypt`).
+- **Upstream** is read as PEP 691 JSON pages only (PyPI and current
+  mirrors serve them); the proxy serves HTML or JSON as the builder asks.
+  Upstream URLs must be `https://` and end in `/`; no HTTP proxy is used,
+  whatever the environment says.
+- **The cache** keeps each file's name beside it
+  (`cache/sha256/<hash>.name`), so that `--offline` can list a pinned
+  project's files from the cache alone.
+- **Tokens.** The host ends a build (`Proxy::end`, and `rhizo proxy`
+  when its standard input closes); a token also dies after the build time
+  limit (`build_secs`, default an hour). A file is served only if the
+  build's own lockfile pins its hash and, online, a page the build read
+  listed it.
+- **The build summary** is a host record in the audit log,
+  `{"prev": ..., "host": {"kind": "proxy-build", ...}}`, appended under
+  the log's lock to the file `audit/head` names; the background server
+  re-reads the head under the lock before each line, so the chain stays
+  whole. `rhizo audit verify` counts host records outside the kernel's
+  sequence numbers.
+- **Configuration** (`~/.config/rhizo/proxy.toml`): `index`, `files`,
+  `ca`, `max_file_bytes`, `build_secs`.
+
 ## D6. A small static chat agent
 
 Today the chat template carries CPython: tens of MiB of interpreter for an

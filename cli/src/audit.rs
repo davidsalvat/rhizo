@@ -239,10 +239,7 @@ impl Log {
 
     /// Writes the first line of a file: its boot and the file before.
     fn start(&mut self, after: &str) -> Result<(), String> {
-        self.line(&json!({
-            "prev": hex(&self.last),
-            "start": { "boot": self.boot, "after": after },
-        }))
+        self.line(json!({ "start": { "boot": self.boot, "after": after } }))
     }
 
     /// Appends `record`, before anyone hears of it.
@@ -253,8 +250,7 @@ impl Log {
             *self = Self::create(&self.dir, self.boot, self.index + 1, self.last)?;
             self.start(&after)?;
         }
-        self.line(&json!({
-            "prev": hex(&self.last),
+        self.line(json!({
             "seq": record.seq,
             "ns": record.ns,
             "kind": record.kind.as_str(),
@@ -266,11 +262,20 @@ impl Log {
         }))
     }
 
-    fn line(&mut self, value: &Value) -> Result<(), String> {
+    /// Writes `value` chained to the line before it (its `prev`).
+    fn line(&mut self, mut value: Value) -> Result<(), String> {
         self.lock
             .lock()
             .map_err(|e| format!("cannot lock {}: {e}", self.dir.join("lock").display()))?;
-        let written = self.write(value);
+        // The host may have appended a record of its own ([`append_host`]).
+        if let Some((file, last)) = head(&self.dir)
+            && file == name(&self.path)
+        {
+            self.last = last;
+            self.size = self.file.metadata().map_or(self.size, |m| m.len());
+        }
+        value["prev"] = json!(hex(&self.last));
+        let written = self.write(&value);
         let _ = self.lock.unlock();
         written
     }
@@ -286,11 +291,7 @@ impl Log {
         self.size += bytes.len() as u64;
         self.last = sha256(line.as_bytes());
         self.unsynced = true;
-        let head = format!("{} {}\n", name(&self.path), hex(&self.last));
-        let tmp = self.dir.join("head.new");
-        fs::write(&tmp, head)
-            .and_then(|()| fs::rename(&tmp, self.dir.join("head")))
-            .map_err(|e| format!("cannot write {}: {e}", self.dir.join("head").display()))
+        write_head(&self.dir, &name(&self.path), &self.last)
     }
 
     /// Whether lines wait to be synced to the disk.
@@ -310,6 +311,59 @@ impl Log {
         let _ = self.file.sync_data();
         (self.unsynced, self.synced) = (false, Instant::now());
     }
+}
+
+fn write_head(dir: &Path, file: &str, last: &[u8; 32]) -> Result<(), String> {
+    let tmp = dir.join("head.new");
+    fs::write(&tmp, format!("{file} {}\n", hex(last)))
+        .and_then(|()| fs::rename(&tmp, dir.join("head")))
+        .map_err(|e| format!("cannot write {}: {e}", dir.join("head").display()))
+}
+
+/// The file `audit/head` names and the hash of its last line.
+fn head(dir: &Path) -> Option<(String, [u8; 32])> {
+    let text = fs::read_to_string(dir.join("head")).ok()?;
+    let (file, hash) = text.trim().split_once(' ')?;
+    let mut last = ZERO;
+    for (i, out) in last.iter_mut().enumerate() {
+        *out = u8::from_str_radix(hash.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    (hash.len() == 64).then(|| (file.to_string(), last))
+}
+
+/// Appends a record the host makes itself (`record`, under `host`),
+/// chained like the kernel's: to the file the head names, the lock held,
+/// or to a new file when the log has none.
+pub fn append_host(dir: &Path, record: &Value) -> Result<(), String> {
+    if head(dir).is_none() {
+        let boot = crate::keys::now();
+        let mut log = Log::open(dir, boot)?;
+        log.line(json!({ "host": record }))?;
+        log.sync();
+        return Ok(());
+    }
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))
+        .and_then(|l| l.lock().map(|()| l))
+        .map_err(|e| format!("cannot lock {}: {e}", dir.join("lock").display()))?;
+    let written = (|| {
+        let (file, last) = head(dir).ok_or("audit/head is unreadable")?;
+        let line = json!({ "prev": hex(&last), "host": record }).to_string();
+        let path = dir.join(&file);
+        let mut out = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        out.write_all(format!("{line}\n").as_bytes())
+            .and_then(|()| out.sync_data())
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        write_head(dir, &file, &sha256(line.as_bytes()))
+    })();
+    let _ = lock.unlock();
+    written
 }
 
 /// One line of the log, where it is.
@@ -405,6 +459,16 @@ pub fn verify(dir: &Path) -> Result<Report, String> {
             if this != boot {
                 (boot, seq) = (this, None);
             }
+        } else if value.get("host").is_some() {
+            // A record of the host's own: chained, outside the kernel's
+            // sequence.
+            report.records += 1;
+            if !linked {
+                report.problems.push(format!(
+                    "{}: edited or removed: the line before it does not match its hash",
+                    line.at()
+                ));
+            }
         } else {
             report.records += 1;
             let (s, dropped) = (
@@ -480,6 +544,10 @@ impl Filter {
 
 /// A record for people.
 fn show(v: &Value) -> String {
+    if let Some(host) = v.get("host") {
+        let kind = host.get("kind").and_then(Value::as_str).unwrap_or("?");
+        return format!("{:>6}  {:>13}  host {kind:<11}  {host}", "-", "");
+    }
     let n = |key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
     let mut out = format!(
         "{:>6}  {:>12.3}s  {:<16}  cell {:<4} domain {:<4}",
@@ -581,6 +649,24 @@ mod tests {
             hasher.update(&data[from..]);
             proptest::prop_assert_eq!(hasher.finish(), sha256(&data));
         }
+    }
+
+    /// A host record appended by another process between the server's
+    /// own keeps the chain whole, and a host record starts a log too.
+    #[test]
+    fn host_records_join_the_chain() {
+        let dir = temp("host");
+        append_host(&dir, &json!({ "kind": "proxy-build", "build": "first" })).unwrap();
+        let mut log = Log::open(&dir, 100).unwrap();
+        log.append(&record(1, Kind::Policy, 3, 0)).unwrap();
+        append_host(&dir, &json!({ "kind": "proxy-build", "build": "b" })).unwrap();
+        log.append(&record(2, Kind::Moved, 4, 0)).unwrap();
+        append_host(&dir, &json!({ "kind": "proxy-build", "build": "c" })).unwrap();
+        let report = verify(&dir).unwrap();
+        assert_eq!((report.records, report.problems), (5, Vec::<String>::new()));
+        let (shown, _) = tail(&dir, &Filter::default(), 0).unwrap();
+        assert!(shown[2].contains("host proxy-build") && shown[2].contains("\"b\""));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
