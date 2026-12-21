@@ -10,8 +10,9 @@ impl Host {
         allow(dead_code, reason = "benchmark metric")
     )]
     pub fn table_frames(&mut self, id: u32) -> Option<usize> {
-        self.with_live(id, |live| {
-            PageTable::<Format>::from_root(live.cell.root).lower_half_tables(&DirectMap)
+        self.with_live(id, |live| match live.parked {
+            Some(_) => 0,
+            None => PageTable::<Format>::from_root(live.cell.root).lower_half_tables(&DirectMap),
         })
     }
 
@@ -208,6 +209,7 @@ impl Host {
     #[cfg(feature = "ktest")]
     pub fn frame_of(&mut self, id: u32, addr: u64) -> Option<u64> {
         self.with_live(id, |live| {
+            park::unpark(live).then_some(())?;
             let pt = PageTable::<Format>::from_root(live.cell.root);
             pt.translate(&DirectMap, addr)
                 .map(|t| t.phys & !(FRAME_SIZE - 1))

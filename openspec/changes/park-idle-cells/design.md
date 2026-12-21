@@ -114,8 +114,26 @@ installing lazily from the list reuses it.
 
 Waking is unchanged for the waker: deadlines, socket changes and host
 wake-ups name the cell as before. The scheduler unparks a cell when it
-picks it to run. Suspending a parked cell captures from its list, so the
-snapshot format does not change.
+picks it to run. Suspending a parked cell unparks it and captures from
+its tables, so there is a single capture path and the snapshot format
+does not change (decided by the coordinator, in task 2.1).
+
+**As implemented in task 2.1.**
+- Every host operation that takes a cell out of the scheduler (suspend,
+  fork, freeze, kill, input) first unparks it in place, under the host's
+  lock, and then works on its tables as before. Suspend therefore
+  captures from the rebuilt tables, not from the list; the snapshot is
+  the same.
+- Short of memory for the tables, the cell stays parked and the
+  operation finds no live cell.
+- A parked cell whose tables do not fit when it is picked ends as a
+  fault on memory does. A parked cell that ends with its host gives
+  back its list's references without being unparked
+  (`Parked::release`).
+- The check on the pick costs 4 instructions per switch on x86_64
+  (`cell.switch_insns` 868 to 872). The check stays on the pick because
+  deadline wakes happen inside `rhizo-sched`'s `next`; the `ci` baseline
+  moves to 872 (decided by the coordinator).
 
 ## D5. Later steps (not in this change)
 
