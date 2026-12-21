@@ -605,7 +605,9 @@ fn relay(host: &mut Host, args: &[&[u8]]) -> u32 {
 /// relays and one channel per connection, a 100,000-byte request
 /// included; a client whose relay holds no message right on the server
 /// has its connection closed with nothing received, and the server sees
-/// none.
+/// none. That client writes only once its relay closed the connection:
+/// its write then fails with `EPIPE`, which ends nothing in a relay
+/// cell (it ignores `SIGPIPE`), and it reads the end.
 fn tcp_tool_server_behind_a_channel() {
     let mut host = Host::new();
     let tool = relay(&mut host, &[b"connect", b"7700", b"tool", b"7700"]);
@@ -615,7 +617,7 @@ fn tcp_tool_server_behind_a_channel() {
     );
     let stranger = relay(
         &mut host,
-        &[b"listen", b"7700", b"tool", b"client", b"7700"],
+        &[b"listen", b"7700", b"tool", b"late-client", b"7700"],
     );
     host.grant(Actor::Host, client, tool, Rights::MESSAGE, b"tool")
         .expect("message right");
