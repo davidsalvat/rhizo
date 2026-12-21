@@ -84,7 +84,7 @@ pub fn compare_with_vms(console: &mut impl Console) {
         let t0 = bench_clock();
         let snapshot = host.suspend(id).expect("suspend");
         suspend.push(ns(t0));
-        bytes = snapshot.heap_bytes();
+        bytes = snapshot.held_bytes();
         let t0 = bench_clock();
         id = host
             .resume(snapshot, Resume::Lazy, true, false)
@@ -98,12 +98,33 @@ pub fn compare_with_vms(console: &mut impl Console) {
         out,
         "rhizo-compare op=snapshot bytes={bytes} digest={digest}"
     );
+
+    // As Firecracker's diff snapshot is taken (design D4 of
+    // `incremental-suspend`): suspend, resume, one request, then the
+    // second suspend timed; its size is its heap bytes.
+    let (mut diff, mut diff_bytes) = (Vec::with_capacity(SAMPLES), 0);
+    for _ in 0..SAMPLES {
+        let snapshot = host.suspend(id).expect("suspend");
+        id = host
+            .resume(snapshot, Resume::Lazy, true, false)
+            .unwrap_or_else(|_| panic!("resume"));
+        check(&answer(&mut host, id), &digest);
+        let t0 = bench_clock();
+        let snapshot = host.suspend(id).expect("suspend");
+        diff.push(ns(t0));
+        diff_bytes = snapshot.heap_bytes();
+        id = host
+            .resume(snapshot, Resume::Lazy, true, false)
+            .unwrap_or_else(|_| panic!("resume"));
+    }
+    print(&mut out, "suspend_diff", &diff);
+    let _ = writeln!(out, "rhizo-compare op=diff bytes={diff_bytes}");
     assert!(host.kill(id));
     host.run(|_| false);
 }
 
 /// A new agent with host input, run until it is ready and waits.
-fn agent(host: &mut Host, argv: &[&[u8]], ready: &str) -> u32 {
+pub(super) fn agent(host: &mut Host, argv: &[&[u8]], ready: &str) -> u32 {
     let mut files = no_files();
     files.host_input().expect("host input");
     let id = host
@@ -116,7 +137,7 @@ fn agent(host: &mut Host, argv: &[&[u8]], ready: &str) -> u32 {
 
 /// Sends live agent `id` one request and runs until it answers; returns
 /// the digest it answered.
-fn answer(host: &mut Host, id: u32) -> String {
+pub(super) fn answer(host: &mut Host, id: u32) -> String {
     let from = host.output(id).map_or(0, <[u8]>::len);
     assert!(matches!(host.input(id, Some(b"go\n")), Some(Ok(()))));
     let answered = |out: &[u8]| out.len() > from && out.ends_with(b"\n");

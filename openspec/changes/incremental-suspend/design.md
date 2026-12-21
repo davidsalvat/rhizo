@@ -2,7 +2,10 @@
 
 Given by the coordinator:
 - specs first, in this change;
-- snapshot format version 18 is reserved for this change if it needs one;
+- snapshot format version 18 was reserved for this change if it needed
+  one; it needed none, and the later on-disk diff (D7) takes version 20
+  (decided by the coordinator: 18 goes to `add-cpu-profile`, 19 to
+  signals);
 - tell the coordinator before touching `kernel/src/cell/{live,sched,host}.rs`;
 - new metrics for the diff size, the suspend time and its 90th
   percentile, on both architectures;
@@ -14,8 +17,8 @@ Decided by the coordinator on the proposal (#280), as recommended:
 - D3 (a): resume gives them back mapped as they were, with one
   requirement: a frame another holder shares after the suspend comes
   back copy-on-write, never writable in place;
-- D7 (a): the on-disk diff is a later change; version 18 stays reserved
-  for it;
+- D7 (a): the on-disk diff is a later change, with version 20 reserved
+  for it (first 18; moved to 20 by the coordinator);
 - the moved frames count against the cell's quota while it is suspended
   (D5);
 - `laptop.memory_bytes` and the density metrics must not get worse (D8).
@@ -270,8 +273,9 @@ equal to the base's are BASE records, kind 2, and the base's digest
 ends the tree section. But the kernel resolves a base only among module
 templates.
 
-**The on-disk diff. Decided by the coordinator: (a), version 18 stays
-reserved for the later change.**
+**The on-disk diff. Decided by the coordinator: (a), version 20 is
+reserved for the later change (it was 18; the coordinator gave 18 to
+`add-cpu-profile` and 19 to signals).**
 
 - **(a) Not in this change (recommended).**
   - The comparison's losses are the in-kernel suspend's size, time and
@@ -279,9 +283,9 @@ reserved for the later change.**
     suspend writes no file.
   - A later change can add `export` as a delta of an earlier export. It
     would choose pages by frame identity with a kept snapshot, without
-    comparing bytes, and would take version 18 if the base lookup needs
+    comparing bytes, and would take version 20 if the base lookup needs
     a new field.
-  - Version 18 stays reserved for it, or is given back.
+  - Version 20 stays reserved for it, or is given back.
 - **(b) In this change, with version 18.**
   - An export names a previous export of the same cell, by digest, as
     its base.

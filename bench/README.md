@@ -30,11 +30,14 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.run_us/rhizo/<vmm>` | timing | Median time from spawn to the cell's exit and teardown (every frame returned) |
 | `cell.pt_frames` | deterministic | Page-table frames of the `hello` cell's own half |
 | `cell.switch_ns/rhizo/<vmm>` | timing | Time per switch between two cells yielding to each other (system call in, scheduler, system call out), with address-space tags (ASID/PCID) |
-| `cell.suspend_us/rhizo/<vmm>` | timing | Suspending the `ballast` cell (8 MiB written) into a snapshot, all its memory freed |
+| `cell.suspend_us/rhizo/<vmm>` | timing | Suspending the `ballast` cell (8 MiB written) into a snapshot, its frames moved into it (change `incremental-suspend`), median of 14 |
+| `cell.suspend_p90_us/rhizo/<vmm>` | timing | The 90th percentile of those 14 suspends, the boot's first included: where memory the host never backed shows (design D1 of `incremental-suspend`) |
+| `cell.suspend_diff_us/rhizo/<vmm>` | timing | The second suspend of the comparison's agent with 8 MiB of state, suspended, resumed and sent one request first, median of 7 (design D4 of `incremental-suspend`) |
+| `cell.suspend_diff_bytes` | deterministic | That second snapshot's diff size: its heap bytes, which hold the pages it copied |
 | `cell.resume_us/rhizo/<vmm>` | timing | Lazy resume of that snapshot until the cell can run (pages come back on first touch) |
 | `cell.resume_eager_us/rhizo/<vmm>` | timing | Eager resume: every page restored before the cell runs (the baseline lazy resume is measured against) |
 | `cell.resume_touch_us/rhizo/<vmm>` | timing | Lazy resume plus the cell reading every page and exiting |
-| `cell.snapshot_bytes` | deterministic | Size of that snapshot |
+| `cell.snapshot_bytes` | deterministic | Size of that snapshot: the bytes it holds, its heap bytes and the frames it refers to (change `incremental-suspend`) |
 | `cell.snapshot_export_us/rhizo/<vmm>` | timing | That snapshot exported to bytes with its CRC-32C (computed by the CPU's CRC instructions where it has them, change `fast-mem-primitives`), median of 7: what saving a snapshot file costs in the kernel |
 | `cell.snapshot_import_us/rhizo/<vmm>` | timing | Those bytes checked (header, checksum) and decoded into a snapshot, median of 7: what loading a snapshot file costs in the kernel |
 | `cell.fork_us/rhizo/<vmm>` | timing | Forking a cell with 50 MiB written (frozen as a template): shares its page tables, copies nothing |

@@ -363,11 +363,13 @@ fn wire_rtt(egress: &rhizo_net::Egress) -> Result<u64, alloc::string::String> {
 
 /// Medians over 7 rounds, for the `ballast` cell (8 MiB written): suspend,
 /// lazy resume until runnable, eager resume, lazy resume plus touching every
-/// page to the cell's exit; and the snapshot size; then the snapshot
+/// page to the cell's exit; and the snapshot size (the bytes it holds,
+/// heap and frames, change `incremental-suspend`); then the snapshot
 /// exported to bytes with its checksum, and those bytes checked and decoded
 /// (what saving and loading a snapshot file cost in the kernel, change
-/// `fast-mem-primitives`).
-pub(super) fn suspend_resume() -> [u64; 7] {
+/// `fast-mem-primitives`); last, the 90th percentile of the 14 suspends,
+/// the boot's first included (design D8 of `incremental-suspend`).
+pub(super) fn suspend_resume() -> [u64; 8] {
     const ROUNDS: usize = 7;
     let image = test_image("ballast");
     let ns = |t0: u64, t1: u64| bench_ns(t1 - t0).unwrap_or(0);
@@ -385,7 +387,7 @@ pub(super) fn suspend_resume() -> [u64; 7] {
             let t0 = bench_clock();
             let snapshot = host.suspend(id).expect("live");
             let t1 = bench_clock();
-            bytes = snapshot.heap_bytes();
+            bytes = snapshot.held_bytes();
             if eager {
                 let crc = crate::arch::mem::crc32c;
                 let t0 = bench_clock();
@@ -411,14 +413,48 @@ pub(super) fn suspend_resume() -> [u64; 7] {
             }
         }
     }
-    let mut out = [0u64; 7];
+    let mut out = [0u64; 8];
     for (o, s) in out.iter_mut().zip(&mut samples) {
         s.sort_unstable();
         *o = s[s.len() / 2];
     }
     out.copy_within(4..6, 5);
-    out[4] = bytes as u64;
+    out[4] = bytes;
+    // Nearest rank, as the host summarizes samples.
+    let suspends = &samples[0];
+    out[7] = suspends[(suspends.len() * 9).div_ceil(10) - 1];
     out
+}
+
+/// Median over 7 rounds of the second suspend of the comparison's agent
+/// with 8 MiB of state, suspended, resumed, sent one request and
+/// suspended again, and that snapshot's diff size: its heap bytes, the
+/// pages it copied among them (design D4 of `incremental-suspend`).
+pub(super) fn suspend_diff() -> [u64; 2] {
+    const ROUNDS: usize = 7;
+    let argv: [&[u8]; 2] = [b"agent_state", b"8"];
+    let mut host = Host::new();
+    let mut id = super::compare::agent(&mut host, &argv, "agent-ready 8");
+    let digest = super::compare::answer(&mut host, id);
+    let (mut samples, mut bytes) = (Vec::with_capacity(ROUNDS), 0);
+    for _ in 0..ROUNDS {
+        let snapshot = host.suspend(id).expect("suspend");
+        id = host
+            .resume(snapshot, Resume::Lazy, true, false)
+            .unwrap_or_else(|_| panic!("resume"));
+        assert_eq!(super::compare::answer(&mut host, id), digest);
+        let t0 = bench_clock();
+        let snapshot = host.suspend(id).expect("suspend");
+        samples.push(bench_ns(bench_clock() - t0).unwrap_or(0));
+        bytes = snapshot.heap_bytes() as u64;
+        id = host
+            .resume(snapshot, Resume::Lazy, true, false)
+            .unwrap_or_else(|_| panic!("resume"));
+    }
+    assert!(host.kill(id));
+    host.run(|_| false);
+    samples.sort_unstable();
+    [samples[ROUNDS / 2], bytes]
 }
 
 /// Spawns and runs the hello cell 101 times: robust spawn and spawn-to-end

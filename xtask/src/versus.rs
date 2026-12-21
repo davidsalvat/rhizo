@@ -263,7 +263,8 @@ pub fn parse_rhizo(output: &str, pss: &[(String, u64)], samples: &mut Samples) -
                 add(samples, "snapshot_bytes", "bytes", number(get("bytes")?)?);
                 digest = Some(get("digest")?.to_string());
             }
-            op @ ("cold" | "request" | "suspend" | "resume") => {
+            "diff" => add(samples, "diff_bytes", "bytes", number(get("bytes")?)?),
+            op @ ("cold" | "request" | "suspend" | "suspend_diff" | "resume") => {
                 for ns in get("ns")?.split(',') {
                     add(samples, &format!("{op}_us"), "us", number(ns)? / 1e3);
                 }
@@ -713,6 +714,12 @@ mod tests {
         rhizo-compare op=resume ns=3000000\n\
         rhizo-compare op=snapshot bytes=16846848 digest=abcd\n";
 
+    /// The diff lines a boot prints after `BOOT`'s (change
+    /// `incremental-suspend`).
+    const DIFF: &str = "\
+        rhizo-compare op=suspend_diff ns=40000,60000\n\
+        rhizo-compare op=diff bytes=12288\n";
+
     fn pss() -> Vec<(String, u64)> {
         vec![
             ("compare-fork-1".into(), 64 << 20),
@@ -725,7 +732,7 @@ mod tests {
     fn versus_rhizo_lines_become_samples() {
         let mut samples = Samples::new();
         assert_eq!(
-            parse_rhizo(BOOT, &pss(), &mut samples).as_deref(),
+            parse_rhizo(&format!("{BOOT}{DIFF}"), &pss(), &mut samples).as_deref(),
             Ok("abcd")
         );
         let get = |k: &str, u| samples[&(k.to_string(), u)].clone();
@@ -738,6 +745,8 @@ mod tests {
             vec![(100u64 << 20) as f64 / 100.0]
         );
         assert_eq!(get("snapshot_bytes", "bytes"), vec![16846848.0]);
+        assert_eq!(get("suspend_diff_us", "us"), vec![40.0, 60.0]);
+        assert_eq!(get("diff_bytes", "bytes"), vec![12288.0]);
     }
 
     #[test]
@@ -777,6 +786,33 @@ mod tests {
             "rows nobody measured are left out"
         );
         assert!(table.contains("Skipped `16mib/linux/firecracker diff`: refused"));
+    }
+
+    #[test]
+    fn versus_table_shows_rhizo_diff_rows() {
+        let mut samples = Samples::new();
+        parse_rhizo(&format!("{BOOT}{DIFF}"), &pss(), &mut samples).expect("parsed");
+        let mut metrics = Vec::new();
+        push(&mut metrics, 16, "rhizo", "firecracker", samples);
+        let results = Results {
+            environment: "compare".into(),
+            date: "2026-12-21".into(),
+            kvm: true,
+            metrics,
+            skipped: Vec::new(),
+            runner: None,
+        };
+        let table = table(&results, &[16]);
+        assert!(
+            table.contains("| Diff snapshot size | 12 KiB (p90 12 KiB, 1 runs) | — | — |"),
+            "{table}"
+        );
+        assert!(
+            table.contains(
+                "| Diff snapshot after one request | 50 µs (p90 60 µs, 2 runs) | — | — |"
+            ),
+            "{table}"
+        );
     }
 
     #[test]

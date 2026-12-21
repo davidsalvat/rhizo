@@ -823,6 +823,7 @@ fn measure_cells(
     };
     let mut pt_frames = None;
     let mut snapshot_bytes = None;
+    let mut diff_bytes = None;
     let mut fork_pt_frames = None;
     let mut large_write_bytes = None;
     let mut density = None;
@@ -843,6 +844,7 @@ fn measure_cells(
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut fork, mut fork_touch, mut template) = (Vec::new(), Vec::new(), Vec::new());
         let (mut export, mut import) = (Vec::new(), Vec::new());
+        let (mut suspend_p90, mut suspend_diff) = (Vec::new(), Vec::new());
         let (mut cold, mut warm) = (Vec::new(), Vec::new());
         let (mut wasm_cold, mut wasm_warm) = (Vec::new(), Vec::new());
         let (mut file_write_read, mut fork_files) = (Vec::new(), Vec::new());
@@ -929,6 +931,13 @@ fn measure_cells(
                     }
                     if let Some(d) = parse_density_line(&out.output) {
                         density = Some(d);
+                    }
+                    if let Some(ns) = crate::profile::field(&out.output, "rhizo-diff", "suspend_ns")
+                    {
+                        suspend_diff.push(ns as f64 / 1000.0);
+                    }
+                    if let Some(bytes) = crate::profile::field(&out.output, "rhizo-diff", "bytes") {
+                        diff_bytes = Some(bytes);
                     }
                     if let Some((w, f)) = parse_files_line(&out.output) {
                         file_write_read.push(w as f64 / 1000.0);
@@ -1049,6 +1058,7 @@ fn measure_cells(
                         touch.push(snap.resume_touch_ns as f64 / 1000.0);
                         export.push(snap.export_ns as f64 / 1000.0);
                         import.push(snap.import_ns as f64 / 1000.0);
+                        suspend_p90.push(snap.suspend_p90_ns as f64 / 1000.0);
                         snapshot_bytes = Some(snap.bytes);
                     }
                     pt_frames = Some(c.pt_frames);
@@ -1142,6 +1152,8 @@ fn measure_cells(
             ("cell.crowded_move_us", "us", crowd_move),
             ("sched.domain_share_pct", "%", &mut share_pct),
             ("cell.suspend_us", "us", &mut suspend),
+            ("cell.suspend_p90_us", "us", &mut suspend_p90),
+            ("cell.suspend_diff_us", "us", &mut suspend_diff),
             ("cell.resume_us", "us", &mut resume),
             ("cell.resume_eager_us", "us", &mut eager),
             ("cell.resume_touch_us", "us", &mut touch),
@@ -1311,6 +1323,13 @@ fn measure_cells(
     }
     if let Some(bytes) = snapshot_bytes {
         metrics.push(deterministic("cell.snapshot_bytes", "bytes", bytes as f64));
+    }
+    if let Some(bytes) = diff_bytes {
+        metrics.push(deterministic(
+            "cell.suspend_diff_bytes",
+            "bytes",
+            bytes as f64,
+        ));
     }
     if let Some((idle, suspended)) = density {
         metrics.push(deterministic("cell.idle_bytes", "bytes", idle as f64));
@@ -1848,6 +1867,7 @@ struct SnapshotLine {
     bytes: u64,
     export_ns: u64,
     import_ns: u64,
+    suspend_p90_ns: u64,
 }
 
 fn parse_snapshot_line(output: &str) -> Option<SnapshotLine> {
@@ -1866,6 +1886,7 @@ fn parse_snapshot_line(output: &str) -> Option<SnapshotLine> {
         bytes: field("bytes")?,
         export_ns: field("export_ns")?,
         import_ns: field("import_ns")?,
+        suspend_p90_ns: field("suspend_p90_ns")?,
     })
 }
 
@@ -4553,7 +4574,7 @@ mod tests {
     #[test]
     fn snapshot_line_is_parsed() {
         let out = "rhizo-snapshot suspend_ns=1 resume_ns=2 resume_eager_ns=3 resume_touch_ns=4 \
-                   bytes=5 export_ns=6 import_ns=7";
+                   bytes=5 export_ns=6 import_ns=7 suspend_p90_ns=8";
         assert_eq!(
             parse_snapshot_line(out),
             Some(SnapshotLine {
@@ -4564,6 +4585,7 @@ mod tests {
                 bytes: 5,
                 export_ns: 6,
                 import_ns: 7,
+                suspend_p90_ns: 8,
             })
         );
     }
