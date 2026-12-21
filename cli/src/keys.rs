@@ -342,7 +342,7 @@ fn make_dir(dir: &Path, mode: u32) -> Result<(), String> {
 
 /// Writes `text` to `path` with `mode`: a new file if `new`, else in
 /// place of the old one at once (a temporary file renamed).
-fn write(path: &Path, text: &str, mode: u32, new: bool) -> Result<(), String> {
+pub fn write(path: &Path, text: &str, mode: u32, new: bool) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
     let at = |e: std::io::Error| format!("{}: {e}", path.display());
     let tmp = path.with_extension("new");

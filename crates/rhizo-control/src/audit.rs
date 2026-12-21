@@ -76,10 +76,17 @@ pub enum Kind {
     /// A module added with a policy delegated to it: its entries and
     /// budget (version 5, design D3a of `add-cell-modules`).
     Delegated = 29,
+    /// A module the host loaded into the kernel's table: its name,
+    /// version, digest, and whether it is unsigned (design D4 of
+    /// `add-cell-modules`).
+    ModuleLoaded = 30,
+    /// A module the host dropped from the table, and the children it
+    /// ended (design D4a).
+    ModuleUnloaded = 31,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 20] = [
+    pub const ALL: [Kind; 22] = [
         Kind::Egress,
         Kind::Scope,
         Kind::Tree,
@@ -100,6 +107,8 @@ impl Kind {
         Kind::Approved,
         Kind::Refused,
         Kind::Delegated,
+        Kind::ModuleLoaded,
+        Kind::ModuleUnloaded,
     ];
 
     /// Whether it is a refusal (these fold).
@@ -134,6 +143,8 @@ impl Kind {
             Kind::Approved => "approved",
             Kind::Refused => "approval-refused",
             Kind::Delegated => "delegated",
+            Kind::ModuleLoaded => "module-loaded",
+            Kind::ModuleUnloaded => "module-unloaded",
         }
     }
 

@@ -36,8 +36,6 @@
 //! refuses a trust directory, or a file in it, that its group or others
 //! can write or that another user than root owns, as ssh does.
 
-#![allow(dead_code, reason = "used by `rhizo module load` (task 2.2)")]
-
 use blake2::{Blake2b512, Digest};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -267,7 +265,9 @@ impl<'a> ModuleFile<'a> {
         })
     }
 
-    /// The file of `snapshot` with `manifest`.
+    /// The file of `snapshot` with `manifest` (tests only until `rhizo
+    /// module build`, task 3.2, writes module files).
+    #[cfg(test)]
     pub fn build(snapshot: &[u8], manifest: &Manifest) -> Vec<u8> {
         let text = manifest.doc.encode();
         let mut out = Vec::with_capacity(snapshot.len() + text.len() + 4);
@@ -763,6 +763,132 @@ impl Trust {
     }
 }
 
+/// What `rhizo module load` sends the kernel of a module file it
+/// admitted (task 2.2).
+#[derive(Debug)]
+pub struct Admitted<'a> {
+    pub snapshot: &'a [u8],
+    pub manifest: Manifest,
+    /// The BLAKE2b-512 of the whole file.
+    pub digest: [u8; 64],
+    pub unsigned: bool,
+    /// The manifest's `egress_request`.
+    pub egress: rhizo_control::Egress,
+    /// The manifest's `min_limits`.
+    pub min: rhizo_control::Limits,
+}
+
+/// Checks module file `file` for `rhizo module load` (task 2.2, design D4)
+/// before any byte of it reaches the kernel: its signature `sig` (a
+/// `.minisig` file's text) under `trust`, or, loaded unsigned (`sig`
+/// `None`), only that `trust`, if there is one, does not revoke its
+/// digest; that it is built for `arch`; and that the modules `loaded` in
+/// the VM hold its base, by digest, and not its name at its version.
+///
+/// The manifest's `egress_request` is an egress policy as `--egress`
+/// writes it, without `model` (`none` if absent); `[min_limits]` holds
+/// `memory` (bytes, or a size such as `64M`), `cpu` (nanoseconds, or a
+/// time such as `10s`), `sockets` and `cells`, each 0 if absent.
+pub fn admit<'a>(
+    file: &'a [u8],
+    sig: Option<&str>,
+    trust: Option<&Trust>,
+    arch: &str,
+    loaded: &[rhizo_control::ModuleInfo],
+) -> Result<Admitted<'a>, String> {
+    let module = ModuleFile::parse(file)?;
+    let digest = match (sig, trust) {
+        (Some(sig), Some(trust)) => trust.verify(file, sig)?.1,
+        (Some(_), None) => return Err("no trust directory to check the signature with".into()),
+        (None, trust) => {
+            let d = digest(file);
+            if trust.is_some_and(|t| t.revoked("digest", &d)) {
+                return Err(format!("file {d} is revoked"));
+            }
+            d
+        }
+    };
+    let m = &module.manifest;
+    let built = m.doc.str("arch").unwrap_or_default();
+    if built != arch {
+        return Err(format!("built for {built}, and the VM is {arch}"));
+    }
+    if let Some(base) = m.base_digest()
+        && !loaded.iter().any(|l| hex(&l.digest) == base)
+    {
+        let (name, version) = match m.doc.tables.get("base") {
+            Some(t) => (t.get("name"), t.get("version")),
+            None => (None, None),
+        };
+        let word = |v: Option<&Value>| match v {
+            Some(Value::Str(s)) => s.clone(),
+            _ => "?".into(),
+        };
+        return Err(format!(
+            "its base module {} {} (digest {}...) is not loaded: load it first",
+            word(name),
+            word(version),
+            &base[..16]
+        ));
+    }
+    if loaded
+        .iter()
+        .any(|l| l.name == m.name().as_bytes() && l.version == m.version().as_bytes())
+    {
+        return Err(format!(
+            "module {} {} is loaded already: unload it first",
+            m.name(),
+            m.version()
+        ));
+    }
+    let egress = match m.doc.str("egress_request").unwrap_or("none") {
+        "none" => rhizo_control::Egress::None,
+        "full" => rhizo_control::Egress::Full,
+        rules => rhizo_control::Egress::Rules(
+            rules
+                .split(',')
+                .map(crate::tree::parse_rule)
+                .collect::<Result<_, _>>()
+                .map_err(|e| format!("egress_request: {e}"))?,
+        ),
+    };
+    let min = m.doc.tables.get("min_limits");
+    let part = |key: &str, text: fn(&str) -> Result<u64, String>| -> Result<u64, String> {
+        match min.and_then(|t| t.get(key)) {
+            None => Ok(0),
+            Some(Value::Int(n)) => Ok(*n),
+            Some(Value::Str(s)) => text(s).map_err(|e| format!("min_limits.{key}: {e}")),
+        }
+    };
+    let count = |key: &str| -> Result<u32, String> {
+        let n = part(key, |s| Err(format!("`{s}` is not a number")))?;
+        u32::try_from(n).map_err(|_| format!("min_limits.{key}: {n} is too large"))
+    };
+    let min = rhizo_control::Limits {
+        memory: part("memory", crate::tree::size)?,
+        cpu_ns: part("cpu", crate::tree::time)?,
+        sockets: count("sockets")?,
+        cells: count("cells")?,
+    };
+    let mut bytes = [0; 64];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&digest[2 * i..2 * i + 2], 16).expect("a digest");
+    }
+    Ok(Admitted {
+        snapshot: module.snapshot,
+        manifest: module.manifest,
+        digest: bytes,
+        unsigned: sig.is_none(),
+        egress,
+        min,
+    })
+}
+
+/// Hexadecimal digits of a digest, as written.
+pub fn digest_text(digest: &[u8; 64]) -> String {
+    hex(digest)
+}
+
 /// Refuses revocation list sequence number `sequence` if it is lower than
 /// the last one seen, which file `seen` keeps, and records it if it is
 /// higher: an older list put back, or the list removed, is a rollback.
@@ -791,14 +917,14 @@ pub fn check_sequence(seen: &Path, sequence: u64) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use proptest::prelude::*;
 
     /// A key pair of minisign key number `keynum`: the signing key and the
     /// public key file's text.
-    fn pair(seed: u8, keynum: u64) -> (SigningKey, String, [u8; 8]) {
+    pub(crate) fn pair(seed: u8, keynum: u64) -> (SigningKey, String, [u8; 8]) {
         let sk = SigningKey::from_bytes(&[seed; 32]);
         let mut raw = b"Ed".to_vec();
         raw.extend_from_slice(&keynum.to_le_bytes());
@@ -812,7 +938,7 @@ mod tests {
 
     /// `file` signed by `sk` (key number `keynum`) with `trusted`, as
     /// `minisign -S -H` writes it.
-    fn sign(sk: &SigningKey, keynum: [u8; 8], file: &[u8], trusted: &str) -> String {
+    pub(crate) fn sign(sk: &SigningKey, keynum: [u8; 8], file: &[u8], trusted: &str) -> String {
         let sig = sk.sign(&Blake2b512::digest(file)).to_bytes();
         let mut raw = b"ED".to_vec();
         raw.extend_from_slice(&keynum);
@@ -827,7 +953,7 @@ mod tests {
         )
     }
 
-    fn manifest(base: Option<&str>) -> Manifest {
+    pub(crate) fn manifest(base: Option<&str>) -> Manifest {
         let s = |v: &str| Value::Str(v.into());
         let mut doc = Toml::default();
         for (k, v) in [
@@ -857,7 +983,7 @@ mod tests {
 
     /// The time the tests' trust directories are loaded at; their
     /// signatures are made at 1000.
-    const NOW: u64 = 2000;
+    pub(crate) const NOW: u64 = 2000;
 
     /// Sets the mode of `path`.
     fn chmod(path: &Path, mode: u32) {
@@ -875,7 +1001,7 @@ mod tests {
     /// key files `keys` (module keys valid from 0 with no end) and the
     /// revocation list holding `revoked` (sequence 1, signed at 1000 by a
     /// revocation key of its own).
-    fn trust(name: &str, keys: &[&str], revoked: &str) -> Trust {
+    pub(crate) fn trust(name: &str, keys: &[&str], revoked: &str) -> Trust {
         let dir = std::env::temp_dir().join(format!("rhizo-trust-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("keys")).unwrap();
@@ -983,6 +1109,164 @@ mod tests {
         );
         let e = good.verify(&file, &legacy).unwrap_err();
         assert!(e.contains("BLAKE2b-512"), "{e}");
+    }
+
+    /// Spec `cell-modules`, "Tampered module" and "Delta without its
+    /// base" (task 2.2): `rhizo module load` admits a signed file built
+    /// for the VM's architecture, with its manifest's egress and least
+    /// limits; it refuses, before any byte reaches the kernel, a changed
+    /// byte, an unknown key, a revoked digest (even loaded unsigned), the
+    /// other architecture, a base not loaded, and a name and version
+    /// loaded already.
+    #[test]
+    fn module_loads_are_admitted() {
+        let (sk, pk, num) = pair(7, 0x1122_3344_5566_7788);
+        let (other, _, other_num) = pair(9, 42);
+        let base = digest(b"the base");
+        let file = ModuleFile::build(b"RHZSNAP1 snapshot bytes", &manifest(Some(&base)));
+        let sig = sign(
+            &sk,
+            num,
+            &file,
+            &format!("numpy@2.1.3 base:{base} timestamp:1000"),
+        );
+        let good = trust("admit", &[&pk], "");
+        let row = |name: &str, version: &str, d: &str| rhizo_control::ModuleInfo {
+            name: name.as_bytes().to_vec(),
+            version: version.as_bytes().to_vec(),
+            digest: core::array::from_fn(|i| u8::from_str_radix(&d[2 * i..2 * i + 2], 16).unwrap()),
+            unsigned: false,
+            template: 3,
+            children: Vec::new(),
+        };
+        let loaded = [row("python", "3.13", &base)];
+        let a = admit(&file, Some(&sig), Some(&good), "aarch64", &loaded).expect("admitted");
+        assert_eq!(a.snapshot, b"RHZSNAP1 snapshot bytes");
+        assert_eq!(digest_text(&a.digest), digest(&file));
+        assert!(!a.unsigned);
+        assert_eq!(a.egress, rhizo_control::Egress::None);
+        assert_eq!(
+            (a.min.memory, a.min.sockets, a.min.cpu_ns),
+            (64 << 20, 4, 0)
+        );
+        let refused = |file: &[u8],
+                       sig: Option<&str>,
+                       trust: Option<&Trust>,
+                       arch,
+                       loaded: &[_],
+                       why: &str| {
+            let e = admit(file, sig, trust, arch, loaded).unwrap_err();
+            assert!(e.contains(why), "{why}: {e}");
+        };
+        let mut changed = file.clone();
+        changed[3] ^= 1;
+        refused(
+            &changed,
+            Some(&sig),
+            Some(&good),
+            "aarch64",
+            &loaded,
+            "does not verify",
+        );
+        let unknown = sign(
+            &other,
+            other_num,
+            &file,
+            &format!("numpy@2.1.3 base:{base} timestamp:1000"),
+        );
+        refused(
+            &file,
+            Some(&unknown),
+            Some(&good),
+            "aarch64",
+            &loaded,
+            "not trusted",
+        );
+        refused(
+            &file,
+            Some(&sig),
+            None,
+            "aarch64",
+            &loaded,
+            "no trust directory",
+        );
+        let list = format!("[digest.{}]\nreason = \"bad module\"\n", digest(&file));
+        let revoking = trust("admit-revoked", &[&pk], &list);
+        refused(
+            &file,
+            Some(&sig),
+            Some(&revoking),
+            "aarch64",
+            &loaded,
+            "revoked",
+        );
+        refused(&file, None, Some(&revoking), "aarch64", &loaded, "revoked");
+        refused(
+            &file,
+            Some(&sig),
+            Some(&good),
+            "x86_64",
+            &loaded,
+            "built for aarch64",
+        );
+        refused(
+            &file,
+            Some(&sig),
+            Some(&good),
+            "aarch64",
+            &[],
+            "base module python 3.13",
+        );
+        let twice = [loaded[0].clone(), row("numpy", "2.1.3", &base)];
+        refused(
+            &file,
+            Some(&sig),
+            Some(&good),
+            "aarch64",
+            &twice,
+            "loaded already",
+        );
+        // Unsigned, with no trust directory: only the rest is checked.
+        let a = admit(&file, None, None, "aarch64", &loaded).expect("unsigned");
+        assert!(a.unsigned);
+        // Egress and least limits as written.
+        let mut m = manifest(None);
+        m.doc.top.insert(
+            "egress_request".into(),
+            Value::Str("tcp:10.0.2.2:9,full".into()),
+        );
+        let bad = ModuleFile::build(b"s", &m);
+        refused(&bad, None, None, "aarch64", &[], "egress_request");
+        m.doc
+            .top
+            .insert("egress_request".into(), Value::Str("full".into()));
+        m.doc.tables.insert(
+            "min_limits".into(),
+            Table::from([
+                ("memory".to_string(), Value::Str("4M".into())),
+                ("cpu".to_string(), Value::Str("10s".into())),
+                ("cells".to_string(), Value::Int(1)),
+            ]),
+        );
+        let file = ModuleFile::build(b"s", &m);
+        let a = admit(&file, None, None, "aarch64", &[]).unwrap();
+        assert_eq!(a.egress, rhizo_control::Egress::Full);
+        assert_eq!(
+            (a.min.memory, a.min.cpu_ns, a.min.sockets, a.min.cells),
+            (4 << 20, 10_000_000_000, 0, 1)
+        );
+        m.doc.tables.insert(
+            "min_limits".into(),
+            Table::from([("sockets".to_string(), Value::Str("many".into()))]),
+        );
+        refused(
+            &ModuleFile::build(b"s", &m),
+            None,
+            None,
+            "aarch64",
+            &[],
+            "min_limits.sockets",
+        );
     }
 
     /// A manifest is read only in its canonical form: unsorted keys, a

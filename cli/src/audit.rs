@@ -8,6 +8,9 @@
 //! new file starts at each `rhizo up`, and when one reaches
 //! [`FILE_MAX`]. `audit/head` holds the last line's file and hash, so
 //! that cutting the end of the log, or editing its last line, shows too.
+//! `audit/lock` keeps `verify` from reading a line without the head that
+//! follows it: the server holds it while it writes the two, `verify`
+//! while it reads the log.
 
 use rhizo_control::audit::{Kind, Record};
 use serde_json::{Value, json};
@@ -165,6 +168,8 @@ pub struct Log {
     boot: u64,
     file: File,
     path: PathBuf,
+    /// `audit/lock`, held while a line and the head are written.
+    lock: File,
     index: u64,
     size: u64,
     /// The hash of the last line.
@@ -211,11 +216,19 @@ impl Log {
             .append(true)
             .open(&path)
             .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+        let lock = dir.join("lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock)
+            .map_err(|e| format!("cannot create {}: {e}", lock.display()))?;
         Ok(Log {
             dir: dir.to_path_buf(),
             boot,
             file,
             path,
+            lock,
             index,
             size: 0,
             last,
@@ -254,6 +267,16 @@ impl Log {
     }
 
     fn line(&mut self, value: &Value) -> Result<(), String> {
+        self.lock
+            .lock()
+            .map_err(|e| format!("cannot lock {}: {e}", self.dir.join("lock").display()))?;
+        let written = self.write(value);
+        let _ = self.lock.unlock();
+        written
+    }
+
+    /// Writes one line and the head that names it, the lock held.
+    fn write(&mut self, value: &Value) -> Result<(), String> {
         let line = value.to_string();
         let mut bytes = line.clone().into_bytes();
         bytes.push(b'\n');
@@ -346,6 +369,12 @@ pub struct Report {
 
 /// Walks the chain of the log in `dir`.
 pub fn verify(dir: &Path) -> Result<Report, String> {
+    // Held until the head is read; no lock file, no server ever wrote here.
+    let lock = File::open(dir.join("lock")).ok();
+    if let Some(lock) = &lock {
+        lock.lock_shared()
+            .map_err(|e| format!("cannot lock {}: {e}", dir.join("lock").display()))?;
+    }
     let lines = lines(dir)?;
     let mut report = Report::default();
     let mut prev = ZERO;
@@ -728,6 +757,36 @@ mod tests {
                 "audit-000000.jsonl:5: reordered: seq 8 after seq 9",
             ]
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `rhizo audit verify` while the background server appends: what it
+    /// reads is a whole log, never one whose end it took for cut.
+    #[test]
+    fn audit_verify_holds_while_the_log_grows() {
+        let dir = temp("live");
+        let mut log = Log::open(&dir, 100).unwrap();
+        log.append(&record(1, Kind::Created, 1, 0)).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = std::thread::spawn({
+            let stop = stop.clone();
+            move || {
+                let mut seq = 2;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    log.append(&record(seq, Kind::Created, 1, 0)).unwrap();
+                    if seq % 64 == 0 {
+                        log.size = FILE_MAX; // and a new file now and then
+                    }
+                    seq += 1;
+                }
+            }
+        });
+        for _ in 0..200 {
+            assert_eq!(verify(&dir).unwrap().problems, Vec::<String>::new());
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+        assert_eq!(verify(&dir).unwrap().problems, Vec::<String>::new());
         fs::remove_dir_all(&dir).unwrap();
     }
 

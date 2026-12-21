@@ -609,6 +609,36 @@ kernel.**
   whitelist entries with `unsigned = true` match it, and `rhizo ps`
   shows it.
 
+**How the host speaks to the module table** (task 2.2). Control protocol
+version 6 gains three requests, added in place as version 6 is not yet
+released: `load module` (a template the host loaded, with the module's
+name, version, digest, whether it is unsigned, its egress request and
+its minimum limits; replies nothing), `modules` (the table: name,
+version, digest, unsigned, template and live children, by the host's
+identifiers) and `unload module` (name and version, with `kill` ending
+its children; replies the cells it ended). Unloading drops the module's
+template too when no other module uses it. A client scoped to a subtree
+is refused all three. Audit records `module-loaded` (30) and
+`module-unloaded` (31) record them; `rhizo module check` reads and
+reports only, and records nothing.
+
+Decided by the coordinator, replacing a fourth request (`set modules`)
+of the approved plan: a root agent's module policy travels at the end
+of version 6's `run` payload, written only when present, and is given
+before the cell first runs. A policy set by a later request would race
+the agent's first add. A version-5 encoder refuses a `run` carrying one
+(`Error::Version`), as it does accelerator handles.
+
+The manifest's keys `rhizo module load` reads: `egress_request`, a string
+in `--egress` syntax (no `model`; none when absent), and `min_limits`, a
+table of `memory` (bytes, or a size such as `"4M"`), `cpu` (nanoseconds,
+or a time such as `"2s"`), `sockets` and `cells`. Children the kernel
+makes of a module enter the control kernel's table of cells when the
+host next lists cells, approvals or modules, so `rhizo ps`, `rhizo
+approvals` and `rhizo module list` name them. `rhizo module list` marks
+unsigned modules, and `rhizo ps --tree` marks unsigned entries of a
+policy.
+
 **Delta files.** A sub-template's file can refer to its base instead of
 repeating it. A page record "same as base page N" (a new record kind,
 snapshot format version 16: version 14 shipped the module policy alone,

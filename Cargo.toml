@@ -49,3 +49,15 @@ opt-level = 3
 # (design D1 of snapshots-on-disk).
 [profile.dev.package.rhizo-snapshot]
 opt-level = 3
+
+# Debug kernels run on a 64 KiB stack per CPU, like release ones; without
+# optimization their frames are several times larger (a control kernel
+# used all but 8 bytes of its stack on AArch64). The `control` test step
+# checks the margin left (`kernel/src/stack.rs`).
+[profile.dev.package.rhizo-kernel]
+opt-level = 1
+
+# Its iterator chains are kernel frames of 3 to 6 KiB unoptimized, on the
+# paths that load snapshots and bundles.
+[profile.dev.package.rhizo-fs]
+opt-level = 3
