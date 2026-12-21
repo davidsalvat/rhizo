@@ -268,15 +268,21 @@ pub(super) fn rhizo_files(fs: &mut Fs) {
 
 impl Host {
     /// Changes the tree: under the sockets' lock while other CPUs run
-    /// cells, whose system calls read it then.
+    /// cells, whose system calls read it then. Once a network budget or a
+    /// deadline was set, the sockets' buckets and the next deadline follow
+    /// (module `budgets`).
     pub(super) fn tree_mut<R>(&mut self, f: impl FnOnce(&mut Tree) -> R) -> R {
         let others = self.others;
         let tree = self.tree.get_mut();
-        if others {
+        let r = if others {
             NET.with(|_| f(tree))
         } else {
             f(tree)
+        };
+        if budgets::any() {
+            self.budgets_changed();
         }
+        r
     }
 
     /// Runs `f` on the sockets, the tree and the grant table, under the

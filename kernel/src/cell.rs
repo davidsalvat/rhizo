@@ -45,6 +45,7 @@ mod agent;
 mod asks;
 #[cfg(feature = "bench-cell")]
 mod bench;
+mod budgets;
 mod children;
 mod cpu;
 mod fault;

@@ -291,9 +291,13 @@ already owns the table of cells.
   - The budget comes from the parent, or the owner (D1), as if the old
     one were given back first.
   - A change is refused below what is in use.
-  - A live cell's networks are synced at once (`budgets::sync`, called
-    from `tree.rs`'s `sync`). A change to a budget re-syncs every
-    network charging the buckets it touches.
+  - A live cell's networks are synced at once: once a budget or
+    deadline was ever set, every tree change (`tree_mut`, the one place
+    they all pass) gives the sockets the whole table of networks and
+    their owners' budgets (`Net::set_budgets`, which keeps the tokens of
+    the buckets that stay) and the next deadline. A copy, a resume's
+    rekey and an ending change networks too, which `sync` (per cell,
+    on limits only) does not see.
 - **A save writes the current state.** Today `save` of a suspended cell
   exports the snapshot captured at suspension, so limits and policies
   changed since then are lost from the file.
@@ -425,11 +429,14 @@ in task 6 (decision 10).
 
 Hooks outside new files, one call each:
 
-- `kernel/src/cell/tree.rs`, `sync`: `budgets::sync(self, id)`;
+- `kernel/src/cell/handles.rs`, `tree_mut`: `if budgets::any() {
+  self.budgets_changed() }`, one relaxed load while no budget or
+  deadline was ever set;
 - `kernel/src/cell/snapshot.rs`:
-  - in suspend and in `freeze`, next to `cpu::record`:
-    `budgets::record(..)`;
-  - in restore: `budgets::resume(..)`;
+  - in suspend, next to `cpu::record`, and in `freeze`:
+    `self.pause_deadline(id)`;
+  - in `resume_bound` and `spawn_from_template`, once the cell has its
+    number: `self.resume_deadline(id)`;
 - `kernel/src/control.rs`:
   - the stop condition: `|| cell::deadline_due()`;
   - `server.expire()` after `server.reap()`;

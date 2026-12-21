@@ -18,8 +18,8 @@ version 21 is reserved for this change.
 
 ## 2. Kernel
 
-- [ ] 2.1 `kernel/src/cell/budgets.rs`: `Host::set_budgets` (network budget and deadline at the host's or a scoped request), sync of networks to buckets from `sync`, `NEXT_DEADLINE`, `deadline_due`, `Host::expired`, the clock paused at suspend and `freeze` and resumed at restore; one call each in `tree.rs` and `snapshot.rs` (D3, D4, D5, D9); verify `cargo xtask check`
-- [ ] 2.2 `kernel/src/tests/budgets.rs`: the rate and connections held through the card and loopback not charged, children sharing and carving, a refused budget, the deadline's clock across suspend and resume, the action on a subtree, copies and templates (the scenarios of `networking` and `cell-hierarchy`); verify `cargo xtask test --only ktest` on both architectures
+- [x] 2.1 `kernel/src/cell/budgets.rs`: `Host::set_budgets` (network budget and deadline at the host's or a scoped request), networks given their buckets after every tree change once a budget was set (`tree_mut`), `Host::expired` (`NEXT_DEADLINE` and `deadline_due` come in 3.1 with their caller), the clock paused at suspend and `freeze` and resumed at resume and copies of templates; one call in `handles.rs`, one each in `snapshot.rs` (D3, D4, D5, D9); verify `cargo xtask check`
+- [x] 2.2 `kernel/src/tests/budgets.rs`: the rate and connections held through the card and loopback not charged, children sharing and carving, a refused budget, the deadline's clock across suspend and resume, the action on a subtree, copies and templates (the scenarios of `networking` and `cell-hierarchy`); verify `cargo xtask test --only ktest` on both architectures
 
 ## 3. Control plane
 
