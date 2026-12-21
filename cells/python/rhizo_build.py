@@ -2,30 +2,37 @@
 `pip install --require-hashes --only-binary :all: --no-deps -r lock.txt`
 does for wheels, from the package proxy alone.
 
-    python3 /app/rhizo_build.py http://HOST:PORT/TOKEN/simple/
+    python3 /app/rhizo_build.py http://HOST:PORT/TOKEN/simple/ [MODULE...]
 
 It reads the lockfile `/build/lock.txt` (`name==version
 --hash=sha256:<hex>...`, `\\` continuing a line, `#` a comment), reads
 each pinned project's simple page (PEP 691 JSON) from the index, takes the
 first wheel the page lists whose SHA-256 the lockfile pins, downloads it,
 checks its SHA-256 again, and unpacks it into `site-packages`. A project
-with no pinned wheel, a hash that differs, or an entry that leaves the
-tree fails the build: it prints `FAIL <why>` and exits 1, installing
-nothing more.
+with no pinned wheel (a source distribution pinned alone names itself as
+such: builders install wheels only), a hash that differs, or an entry that
+leaves the tree fails the build: it prints `FAIL <why>` and exits 1,
+installing nothing more.
 
-Then it prints `tree <digest>`: the BLAKE2b-256 of the installed tree,
-over its files sorted by path, each as its path, a NUL, its mode in
-octal, a NUL, its length (8 bytes, little endian) and its contents. Then
-`ready`, and it waits there for the host to freeze it. Run with no
-argument (as `pack_stdlib.py` runs it to find the modules it imports), it
-does nothing.
+Every installed `.py` file is then compiled to its `__pycache__` in
+`unchecked-hash` mode, so a `.pyc` depends on its source alone (and on
+`PYTHONHASHSEED`, which the host fixes). Then it prints `tree <digest>`:
+the BLAKE2b-256 of the installed tree, over its files sorted by path, each
+as its path, a NUL, its mode in octal, a NUL, its length (8 bytes, little
+endian) and its contents; then `ready`. It waits until the index refuses
+its token (the host ends the build), imports each `MODULE` (the warm-up)
+and serves `repl:python` as a module does (`rhizo_module.py`), printing
+`warm` where the host freezes it. Run with no argument (as `pack_stdlib.py`
+runs it to find the modules it imports), it does nothing.
 
 The cell has no `zipfile` nor `pip`: a wheel is read here, its stored and
 deflated entries only. Sockets only, no `urllib`: the index is plain HTTP
 inside the host, and every byte is checked against a pinned hash.
 """
 
+import _imp
 import hashlib
+import importlib._bootstrap_external as external
 import json
 import os
 import socket
@@ -69,8 +76,8 @@ def read_lock(text):
     return pins
 
 
-def get(host, port, path, accept):
-    """The body of `path`, which must answer 200."""
+def status(host, port, path, accept):
+    """The status and body of `path`."""
     with socket.create_connection((host, port), timeout=60) as s:
         s.sendall(
             f"GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: {accept}\r\n"
@@ -80,8 +87,13 @@ def get(host, port, path, accept):
         while chunk := s.recv(65536):
             data += chunk
     head, _, body = data.partition(b"\r\n\r\n")
-    status = head.split(b" ", 2)[1:2]
-    if status != [b"200"]:
+    return head, body
+
+
+def get(host, port, path, accept):
+    """The body of `path`, which must answer 200."""
+    head, body = status(host, port, path, accept)
+    if head.split(b" ", 2)[1:2] != [b"200"]:
         fail(f"{path}: {head.splitlines()[0].decode(errors='replace')}")
     return body
 
@@ -128,6 +140,25 @@ def install(wheel):
             f.write(data)
 
 
+def compile_tree(root):
+    """Each `.py` file's `.pyc`, in `unchecked-hash` mode."""
+    sources = []
+    for top, _, names in os.walk(root):
+        sources += [os.path.join(top, n) for n in names if n.endswith(".py")]
+    for path in sorted(sources):
+        with open(path, "rb") as f:
+            source = f.read()
+        try:
+            code = compile(source, path, "exec", dont_inherit=True)
+        except SyntaxError as e:
+            fail(f"{os.path.relpath(path, root)}: {e}")
+        key = _imp.source_hash(external._RAW_MAGIC_NUMBER, source)
+        pyc = external.cache_from_source(path)
+        os.makedirs(os.path.dirname(pyc), exist_ok=True)
+        with open(pyc, "wb") as f:
+            f.write(external._code_to_hash_pyc(code, key, False))
+
+
 def tree_digest(root):
     files = []
     for top, _, names in os.walk(root):
@@ -143,7 +174,7 @@ def tree_digest(root):
     return h.hexdigest()
 
 
-def build(index):
+def build(index, modules):
     rest = index.split("://", 1)[1]
     hostport, _, base = rest.partition("/")
     host, _, port = hostport.partition(":")
@@ -154,11 +185,10 @@ def build(index):
     os.makedirs(SITE, exist_ok=True)
     for name, hashes in sorted(pins.items()):
         page = json.loads(get(host, port, f"{base}{name}/", "application/vnd.pypi.simple.v1+json"))
-        wheels = [
-            f
-            for f in page.get("files", [])
-            if f.get("filename", "").endswith(".whl") and f.get("hashes", {}).get("sha256") in hashes
-        ]
+        pinned = [f for f in page.get("files", []) if f.get("hashes", {}).get("sha256") in hashes]
+        wheels = [f for f in pinned if f.get("filename", "").endswith(".whl")]
+        if pinned and not wheels:
+            fail(f"{name}: a source distribution ({pinned[0].get('filename')}); builders install wheels only")
         if not wheels:
             fail(f"{name}: no pinned wheel")
         url = wheels[0]["url"].split("#")[0]
@@ -168,11 +198,22 @@ def build(index):
             fail(f"{name}: hash mismatch: {wheels[0]['filename']} is {got}")
         install(wheel)
         print("installed", wheels[0]["filename"], flush=True)
+    compile_tree(SITE)
     print("tree", tree_digest(SITE), flush=True)
     print("ready", flush=True)
-    while True:
-        time.sleep(3600)
+    # The host ends the build once it read `ready`: no token is alive
+    # in what it freezes (design D5).
+    while status(host, port, base, "*/*")[0].split(b" ", 2)[1:2] != [b"403"]:
+        time.sleep(0.01)
+    sys.dont_write_bytecode = True
+    # `site` adds `site-packages` only when it exists at the start; the
+    # frozen memory keeps the path for every copy.
+    if SITE not in sys.path:
+        sys.path.append(SITE)
+    import rhizo_module
+
+    rhizo_module.serve("repl:python", modules)
 
 
 if len(sys.argv) > 1:
-    build(sys.argv[1])
+    build(sys.argv[1], sys.argv[2:])

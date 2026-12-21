@@ -10,6 +10,7 @@ mod accel;
 mod agent;
 mod args;
 mod audit;
+mod build;
 mod chat;
 mod client;
 mod floor;
@@ -699,6 +700,15 @@ fn builder_placement(client: &Client, run: &args::Run) -> Result<Placement, Stri
                 .into(),
         );
     }
+    Ok(Placement {
+        egress: rhizo_control::Egress::Rules(index_rules(client, "--builder")?),
+        ..p.placement(None)?
+    })
+}
+
+/// The package proxy's rules, as `rhizo up --index` gave them; `what`
+/// names the command that needs them.
+pub(crate) fn index_rules(client: &Client, what: &str) -> Result<Vec<Rule>, String> {
     let index = client
         .info
         .floor
@@ -706,14 +716,11 @@ fn builder_placement(client: &Client, run: &args::Run) -> Result<Placement, Stri
         .map(|f| f.index.clone())
         .unwrap_or_default();
     if index.is_empty() {
-        return Err(
-            "--builder: no package proxy; give it with `rhizo up --index HOST:PORT`".into(),
-        );
+        return Err(format!(
+            "{what}: no package proxy; give it with `rhizo up --index HOST:PORT`"
+        ));
     }
-    Ok(Placement {
-        egress: rhizo_control::Egress::Rules(index),
-        ..p.placement(None)?
-    })
+    Ok(index)
 }
 
 fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
@@ -794,22 +801,11 @@ fn save(
     tree: bool,
     views: bool,
 ) -> Result<(), String> {
-    let transfer = xtask::control::Transfer::new(Vmm::parse(&client.info.vmm)?)?;
-    let host = transfer.host;
-    let received = transfer.receive();
-    let reply = client.call(&match (tree, views) {
+    let (bytes, reply) = receive(client, |host| match (tree, views) {
         (true, _) => Request::SaveTree { cell: id, host },
         (false, true) => Request::SaveViews { cell: id, host },
         (false, false) => Request::Save { cell: id, host },
     })?;
-    let bytes = received.join().map_err(|_| "the transfer panicked")??;
-    if reply.body != Body::Bytes(bytes.len() as u64) {
-        return Err(format!(
-            "received {} bytes, the kernel sent {:?}",
-            bytes.len(),
-            reply.body
-        ));
-    }
     let tmp = file.with_extension("partial");
     std::fs::write(&tmp, &bytes)
         .and_then(|()| std::fs::rename(&tmp, file))
@@ -822,6 +818,28 @@ fn save(
         rate(bytes.len(), reply.round_trip)
     );
     Ok(())
+}
+
+/// The bytes request `request` (made for the host's end of a transfer)
+/// has the kernel send over TCP through the VM's network card, and its
+/// reply.
+pub(crate) fn receive(
+    client: &mut Client,
+    request: impl FnOnce(rhizo_control::Host) -> Request,
+) -> Result<(Vec<u8>, Reply), String> {
+    let transfer = xtask::control::Transfer::new(Vmm::parse(&client.info.vmm)?)?;
+    let host = transfer.host;
+    let received = transfer.receive();
+    let reply = client.call(&request(host))?;
+    let bytes = received.join().map_err(|_| "the transfer panicked")??;
+    if reply.body != Body::Bytes(bytes.len() as u64) {
+        return Err(format!(
+            "received {} bytes, the kernel sent {:?}",
+            bytes.len(),
+            reply.body
+        ));
+    }
+    Ok((bytes, reply))
 }
 
 /// A `load` request of `bytes`, which go over TCP through the VM's network

@@ -192,6 +192,16 @@ Commands:
   module resign <file> [--key <id>]
                              Sign a module file again with a module key (by
                              default the only one trusted)
+  module build <lock> --name <n> --version <v> [options]
+                             Install a lockfile's wheels in a builder (the
+                             package proxy `up --index` named, run here),
+                             freeze it and write the unsigned module file
+                             <out>/<n>-<v>.rzmod
+      --twice                Two independent builders, whose installed
+                             trees must be equal
+      --import <m,...>       Modules imported as the warm-up
+      --out <dir>            Where the file goes (default .)
+      --offline              The proxy serves its cache alone
   keys rotate <key> [--grace <days>]
                              Make a new module key, re-sign the catalogue's
                              files signed by <key> ($RHIZO_CATALOGUE,
@@ -447,6 +457,8 @@ pub enum Module {
         file: PathBuf,
         key: Option<String>,
     },
+    /// Builds a module from a lockfile (task 3.2).
+    Build(crate::build::Options),
 }
 
 /// Key management (task 2.1a of `add-cell-modules`).
@@ -1023,8 +1035,9 @@ fn parse_keys(args: &[String]) -> Result<Keys, String> {
 
 fn parse_module(args: &[String]) -> Result<Module, String> {
     const USAGE: &str = "usage: rhizo module load <file> [--unsigned], module list, module check, \
-                         module unload <name>[@<version>] [--kill], or module resign <file> \
-                         [--key <id>]";
+                         module unload <name>[@<version>] [--kill], module resign <file> \
+                         [--key <id>], or module build <lock> --name <n> --version <v> \
+                         [--twice] [--import <m,...>] [--out <dir>] [--offline]";
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     Ok(match words.as_slice() {
         ["load", file] => Module::Load {
@@ -1064,6 +1077,42 @@ fn parse_module(args: &[String]) -> Result<Module, String> {
             file: PathBuf::from(file),
             key: Some(key.to_string()),
         },
+        ["build", lock, rest @ ..] if !lock.starts_with("--") => {
+            let mut o = crate::build::Options {
+                lock: PathBuf::from(lock),
+                name: String::new(),
+                version: String::new(),
+                twice: false,
+                imports: Vec::new(),
+                out: PathBuf::from("."),
+                offline: false,
+            };
+            let mut it = rest.iter();
+            while let Some(&flag) = it.next() {
+                match flag {
+                    "--twice" => o.twice = true,
+                    "--offline" => o.offline = true,
+                    "--name" | "--version" | "--import" | "--out" => {
+                        let value = *it
+                            .next()
+                            .ok_or_else(|| format!("{flag} needs a value; {USAGE}"))?;
+                        match flag {
+                            "--name" => o.name = value.into(),
+                            "--version" => o.version = value.into(),
+                            "--import" => {
+                                o.imports = value.split(',').map(String::from).collect();
+                            }
+                            _ => o.out = PathBuf::from(value),
+                        }
+                    }
+                    _ => return Err(format!("unknown option `{flag}`; {USAGE}")),
+                }
+            }
+            if o.name.is_empty() || o.version.is_empty() {
+                return Err(format!("module build needs --name and --version; {USAGE}"));
+            }
+            Module::Build(o)
+        }
         _ => return Err(USAGE.into()),
     })
 }
@@ -1435,6 +1484,23 @@ mod tests {
             }
         );
         assert_eq!(m("module list"), Module::List);
+        assert_eq!(
+            m(
+                "module build lock.txt --name demo --version 1.0 --twice --import demo,json \
+               --out mods --offline"
+            ),
+            Module::Build(crate::build::Options {
+                lock: "lock.txt".into(),
+                name: "demo".into(),
+                version: "1.0".into(),
+                twice: true,
+                imports: vec!["demo".into(), "json".into()],
+                out: "mods".into(),
+                offline: true,
+            })
+        );
+        assert!(parse_words("module build lock.txt --name demo").is_err());
+        assert!(parse_words("module build lock.txt --name demo --version 1 --sdist").is_err());
         assert_eq!(m("module check"), Module::Check);
         assert_eq!(
             m("module unload net@1 --kill"),

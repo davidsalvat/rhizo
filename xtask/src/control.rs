@@ -2073,17 +2073,15 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         .map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
     let wheel_name = "rhizo_demo-1.0-py3-none-any.whl";
     let unpinned = cache.join("unpinned");
-    std::fs::write(
-        &unpinned,
-        wheel(&[
-            ("rhizo_demo/__init__.py", b"ANSWER = 42\n"),
-            (
-                "rhizo_demo-1.0.dist-info/METADATA",
-                b"Name: rhizo-demo\nVersion: 1.0\n",
-            ),
-        ]),
-    )
-    .map_err(|e| format!("cannot write {}: {e}", unpinned.display()))?;
+    let demo_wheel = wheel(&[
+        ("rhizo_demo/__init__.py", b"ANSWER = 42\n"),
+        (
+            "rhizo_demo-1.0.dist-info/METADATA",
+            b"Name: rhizo-demo\nVersion: 1.0\n",
+        ),
+    ]);
+    std::fs::write(&unpinned, &demo_wheel)
+        .map_err(|e| format!("cannot write {}: {e}", unpinned.display()))?;
     let wheel_sha = crate::cpython::sha256(&unpinned)?;
     let cached = cache.join(&wheel_sha);
     std::fs::rename(&unpinned, &cached)
@@ -2100,7 +2098,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         log.borrow_mut()
             .push_str(&proxy_log.take().replace("chat| ", "proxy| "));
     };
-    let mut proxy = Chat::start(
+    let proxy = Chat::start(
         rhizo,
         &proxy_state,
         &[
@@ -2115,9 +2113,28 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         ],
         &proxy_log,
     )?;
-    let started = proxy.until("build control: index http://");
+    let proxy = std::cell::RefCell::new(Some(proxy));
+    let started = proxy
+        .borrow_mut()
+        .as_mut()
+        .map(|p| p.until("build control: index http://"));
     proxy_lines();
-    let started = started?;
+    let started = started.expect("the proxy was just started")?;
+    // Ends the standalone proxy once (closing its input), checking its
+    // summary.
+    let end_proxy = || -> Result {
+        let Some(running) = proxy.borrow_mut().take() else {
+            return Ok(());
+        };
+        let ended = running.finish();
+        proxy_lines();
+        let (_, ended) = ended.map_err(|e| fail(&e, "`rhizo proxy` ends when its input closes"))?;
+        must(
+            ended.contains("build control ended: ") && ended.contains(" 0 denied"),
+            "`rhizo proxy` ends the build when its input closes, having denied nothing",
+            "`build control ended: N served, 0 denied, ...`",
+        )
+    };
     let (proxy_port, token) = started
         .rsplit_once(&format!("http://{bind}:"))
         .and_then(|(_, rest)| rest.trim_end().strip_suffix("/simple/"))
@@ -3212,6 +3229,70 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "a builder refuses a wheel whose hash its lockfile does not pin",
                 "`FAIL rhizo-demo: hash mismatch` and `exited 1`",
             )?;
+            // `rhizo module build` (task 3.2): the proxy it runs takes the
+            // port `up --index` named, so the standalone one ends first,
+            // and serves its own cache, in the VM's state.
+            end_proxy()?;
+            let module_cache = state.join("proxy/cache/sha256");
+            std::fs::create_dir_all(&module_cache)
+                .and_then(|()| std::fs::write(module_cache.join(&wheel_sha), &demo_wheel))
+                .and_then(|()| {
+                    std::fs::write(
+                        module_cache.join(&wheel_sha).with_extension("name"),
+                        wheel_name,
+                    )
+                })
+                .map_err(|e| format!("cannot seed {}: {e}", module_cache.display()))?;
+            let lock_arg = lock_path.to_string_lossy().into_owned();
+            let out_arg = files.to_string_lossy().into_owned();
+            let out = ok(&[
+                "module",
+                "build",
+                &lock_arg,
+                "--name",
+                "demo",
+                "--version",
+                "1.0",
+                "--twice",
+                "--import",
+                "rhizo_demo",
+                "--out",
+                &out_arg,
+                "--offline",
+            ])?;
+            // `[rhizo] builder N: cell ID, tree DIGEST`
+            let built: Vec<(&str, &str)> = out
+                .lines()
+                .filter_map(|l| l.strip_prefix("[rhizo] builder ")?.split_once(": cell "))
+                .filter_map(|(_, rest)| rest.split_once(", tree "))
+                .collect();
+            must(
+                built.len() == 2
+                    && built[0].1 == built[1].1
+                    && out.contains("[builder 2] warm")
+                    && out.contains("2 builds equal"),
+                "`rhizo module build --twice` builds the lockfile twice into equal trees",
+                "two `builder N: cell ID, tree D` lines with one digest, and `2 builds equal`",
+            )?;
+            let module = files.join("demo-1.0.rzmod");
+            let out = ok(&["ps"])?;
+            must(
+                built.iter().all(|(id, _)| {
+                    out.lines()
+                        .filter(|l| l.split_whitespace().next() == Some(*id))
+                        .all(|l| l.contains("killed"))
+                }),
+                "`rhizo module build` leaves no builder",
+                "each builder killed or gone in `rhizo ps`",
+            )?;
+            ok(&["module", "load", &module.to_string_lossy(), "--unsigned"])?;
+            let out = ok(&["module", "list"])?;
+            must(
+                out.lines().any(|l| l.starts_with("demo 1.0 ")),
+                "the built module loads into the module table",
+                "a `demo 1.0` row in `rhizo module list`",
+            )?;
+            ok(&["module", "unload", "demo@1.0"])?;
             let turns = expected::AGENT_TURNS.to_string();
             let out = ok(&[
                 "run",
@@ -3516,15 +3597,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     };
     let result = scenario();
     let down = ok(&["down"]);
-    let ended = proxy.finish();
-    proxy_lines();
-    result.and(down.map(|_| ()))?;
-    let (_, ended) = ended.map_err(|e| fail(&e, "`rhizo proxy` ends when its input closes"))?;
-    must(
-        ended.contains("build control ended: ") && ended.contains(" 0 denied"),
-        "`rhizo proxy` ends the build when its input closes, having denied nothing",
-        "`build control ended: N served, 0 denied, ...`",
-    )?;
+    let ended = end_proxy();
+    result.and(down.map(|_| ())).and(ended)?;
     let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
     // The VM the sessions were loaded into prefilled nothing again.
     must(
@@ -3545,11 +3619,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
         .collect();
     left.sort();
-    // The audit log outlives every VM (design D18 of `add-cell-hierarchy`).
+    // The audit log outlives every VM (design D18 of `add-cell-hierarchy`),
+    // and so do the package proxy's log and cache once `module build` ran
+    // it (design D5a): with CPython built.
+    let kept = match crate::cpython::root().join("usr/bin/python3").exists() {
+        true => &["audit", "console.log", "proxy"][..],
+        false => &["audit", "console.log"][..],
+    };
     must(
-        left == ["audit", "console.log"],
-        &format!("`rhizo down` leaves only the console and audit logs, not {left:?}"),
-        "[\"audit\", \"console.log\"]",
+        left == kept,
+        &format!("`rhizo down` leaves only the logs and the proxy's cache, not {left:?}"),
+        &format!("{kept:?}"),
     )?;
     let _ = std::fs::remove_dir_all(&state);
     let _ = std::fs::remove_dir_all(&files);
