@@ -169,7 +169,7 @@ pub(super) fn run_slice(
         if live.cell.signals.is_some()
             && let Some(sig) = signals::deliver(&mut live, None, key)
         {
-            break 'thread Back::End(Ending::Signal(sig));
+            break 'thread Back::End(Ending::Signal(sig.into()));
         }
         fp_mine = fp_enter(key, live.cell.regs());
         loop {
@@ -216,7 +216,9 @@ pub(super) fn run_slice(
                             break 'thread Back::File;
                         }
                         Outcome::Exit(status) => break 'thread Back::End(Ending::Exit(status)),
-                        Outcome::Signaled(sig) => break 'thread Back::End(Ending::Signal(sig)),
+                        Outcome::Signaled(sig) => {
+                            break 'thread Back::End(Ending::Signal(sig.into()));
+                        }
                     }
                 }
                 Trap::FpUnavailable => {

@@ -231,7 +231,7 @@ impl GangCell {
                 After::Switch(Some(tid))
             }
             Outcome::Signaled(sig) => {
-                self.end(gang, cpu, Ending::Signal(sig));
+                self.end(gang, cpu, Ending::Signal(sig.into()));
                 After::Leave
             }
             Outcome::Yield => {
@@ -261,7 +261,7 @@ impl GangCell {
         threads.current_mut().regs = *regs;
         match signals::deliver(&mut self.live, Some((gang, cpu)), fp_key(gang.id, tid)) {
             Some(sig) => {
-                self.end(gang, cpu, Ending::Signal(sig));
+                self.end(gang, cpu, Ending::Signal(sig.into()));
                 false
             }
             None => {
