@@ -776,8 +776,9 @@ MODULES = [
 
 
 def modules(t):
-    s = Svg(t, 700, "Designed: abilities as child cells",
-            "Designed, not built yet. A small static chat agent starts with egress to its "
+    s = Svg(t, 700, "Built: abilities as child cells",
+            "Built, with Python and numpy in the catalogue so far; the other abilities "
+            "shown are next. A small static chat agent starts with egress to its "
             "model only. Each task that needs an ability adds a child cell, forked from a "
             "signed, warm template and reached only over a channel: " + "; ".join(
                 f"{' '.join(task)} adds {name.lower()} ({' '.join(c)}), "
@@ -790,8 +791,8 @@ def modules(t):
             "Every child talks only to its agent, over a channel, with a budget carved from "
             "the agent's and never more egress; what the browser reads stays in that "
             "agent's tree.")
-    heading(s, "Next: an agent grows the abilities each task needs")
-    tagline(s, 776, 20, "designed, not built yet")
+    heading(s, "An agent grows the abilities each task needs")
+    tagline(s, 776, 20, "built: Python and numpy so far", kind="built")
     # The agent, small, talking to its model only.
     s.text(24, 122, "Starts small", 15, weight=700)
     s.text(24, 142, "then grows per task", 12.5, fill=t["muted"])

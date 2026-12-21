@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 668" width="800" height="668" role="img" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
 <title>Both architectures, in instructions</title>
-<desc>Bar chart of retired instructions per operation under QEMU -icount, lower is better, bars to scale within each operation. System call round trip: x86_64 335, AArch64 279. Switch between two cells: x86_64 868, AArch64 737. Run hello, start to exit: x86_64 59,065, AArch64 72,500. Fork a 50 MiB cell: x86_64 3,051, AArch64 3,008. Resume 8 MiB, lazy: x86_64 2,697, AArch64 2,625. Resume 8 MiB, eager: x86_64 13,597, AArch64 12,341. Pipe round trip: x86_64 1,663, AArch64 1,501. glibc program, warm: x86_64 67,061, AArch64 65,938.</desc>
+<desc>Bar chart of retired instructions per operation under QEMU -icount, lower is better, bars to scale within each operation. System call round trip: x86_64 335, AArch64 279. Switch between two cells: x86_64 872, AArch64 743. Run hello, start to exit: x86_64 59,085, AArch64 72,530. Fork a 50 MiB cell: x86_64 3,056, AArch64 3,008. Resume 8 MiB, lazy: x86_64 2,698, AArch64 2,628. Resume 8 MiB, eager: x86_64 13,598, AArch64 12,344. Pipe round trip: x86_64 1,663, AArch64 1,501. glibc program, warm: x86_64 66,895, AArch64 65,952.</desc>
 <defs><marker id="a" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#8b98a5"/></marker><marker id="g" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#63d4a0"/></marker><marker id="b" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#79b8ff"/></marker><marker id="o" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#f2c14e"/></marker><marker id="r" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#ff8a80"/></marker><marker id="c" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#63d4a0"/></marker></defs>
 <rect class="bg" x="0.5" y="0.5" width="799" height="667" rx="12" fill="#0d1117" stroke="#30363d"/>
 <text x="24" y="40" font-size="20" fill="#e6edf3" font-weight="700">Both architectures, in instructions</text>
@@ -15,39 +15,39 @@
 <rect x="230" y="136" width="420.0" height="18" rx="3" fill="#768390" stroke="#768390" stroke-width="0"/>
 <text x="658.0" y="150" font-size="14" fill="#e6edf3">335</text>
 <text x="218" y="198" font-size="15" fill="#e6edf3" font-weight="700" text-anchor="end">Switch between two cells</text>
-<rect x="230" y="176" width="356.6" height="18" rx="3" fill="#63d4a0" stroke="#63d4a0" stroke-width="0"/>
-<text x="594.6" y="190" font-size="14" fill="#e6edf3" font-weight="700">737</text>
+<rect x="230" y="176" width="357.9" height="18" rx="3" fill="#63d4a0" stroke="#63d4a0" stroke-width="0"/>
+<text x="595.9" y="190" font-size="14" fill="#e6edf3" font-weight="700">743</text>
 <rect x="230" y="200" width="420.0" height="18" rx="3" fill="#768390" stroke="#768390" stroke-width="0"/>
-<text x="658.0" y="214" font-size="14" fill="#e6edf3">868</text>
+<text x="658.0" y="214" font-size="14" fill="#e6edf3">872</text>
 <text x="218" y="262" font-size="15" fill="#e6edf3" font-weight="700" text-anchor="end">Run hello, start to exit</text>
 <rect x="230" y="240" width="420.0" height="18" rx="3" fill="#63d4a0" stroke="#63d4a0" stroke-width="0"/>
-<text x="658.0" y="254" font-size="14" fill="#e6edf3" font-weight="700">72,500</text>
-<rect x="230" y="264" width="342.2" height="18" rx="3" fill="#768390" stroke="#768390" stroke-width="0"/>
-<text x="580.2" y="278" font-size="14" fill="#e6edf3">59,065</text>
+<text x="658.0" y="254" font-size="14" fill="#e6edf3" font-weight="700">72,530</text>
+<rect x="230" y="264" width="342.1" height="18" rx="3" fill="#768390" stroke="#768390" stroke-width="0"/>
+<text x="580.1" y="278" font-size="14" fill="#e6edf3">59,085</text>
 <text x="218" y="326" font-size="15" fill="#e6edf3" font-weight="700" text-anchor="end">Fork a 50 MiB cell</text>
-<rect x="230" y="304" width="414.1" height="18" rx="3" fill="#63d4a0" stroke="#63d4a0" stroke-width="0"/>
-<text x="652.1" y="318" font-size="14" fill="#e6edf3" font-weight="700">3,008</text>
+<rect x="230" y="304" width="413.4" height="18" rx="3" fill="#63d4a0" stroke="#63d4a0" stroke-width="0"/>
+<text x="651.4" y="318" font-size="14" fill="#e6edf3" font-weight="700">3,008</text>
 <rect x="230" y="328" width="420.0" height="18" rx="3" fill="#768390" stroke="#768390" stroke-width="0"/>
-<text x="658.0" y="342" font-size="14" fill="#e6edf3">3,051</text>
+<text x="658.0" y="342" font-size="14" fill="#e6edf3">3,056</text>
 <text x="218" y="390" font-size="15" fill="#e6edf3" font-weight="700" text-anchor="end">Resume 8 MiB, lazy</text>
-<rect x="230" y="368" width="408.8" height="18" rx="3" fill="#63d4a0" stroke="#63d4a0" stroke-width="0"/>
-<text x="646.8" y="382" font-size="14" fill="#e6edf3" font-weight="700">2,625</text>
+<rect x="230" y="368" width="409.1" height="18" rx="3" fill="#63d4a0" stroke="#63d4a0" stroke-width="0"/>
+<text x="647.1" y="382" font-size="14" fill="#e6edf3" font-weight="700">2,628</text>
 <rect x="230" y="392" width="420.0" height="18" rx="3" fill="#768390" stroke="#768390" stroke-width="0"/>
-<text x="658.0" y="406" font-size="14" fill="#e6edf3">2,697</text>
+<text x="658.0" y="406" font-size="14" fill="#e6edf3">2,698</text>
 <text x="218" y="454" font-size="15" fill="#e6edf3" font-weight="700" text-anchor="end">Resume 8 MiB, eager</text>
-<rect x="230" y="432" width="381.2" height="18" rx="3" fill="#63d4a0" stroke="#63d4a0" stroke-width="0"/>
-<text x="619.2" y="446" font-size="14" fill="#e6edf3" font-weight="700">12,341</text>
+<rect x="230" y="432" width="381.3" height="18" rx="3" fill="#63d4a0" stroke="#63d4a0" stroke-width="0"/>
+<text x="619.3" y="446" font-size="14" fill="#e6edf3" font-weight="700">12,344</text>
 <rect x="230" y="456" width="420.0" height="18" rx="3" fill="#768390" stroke="#768390" stroke-width="0"/>
-<text x="658.0" y="470" font-size="14" fill="#e6edf3">13,597</text>
+<text x="658.0" y="470" font-size="14" fill="#e6edf3">13,598</text>
 <text x="218" y="518" font-size="15" fill="#e6edf3" font-weight="700" text-anchor="end">Pipe round trip</text>
 <rect x="230" y="496" width="379.1" height="18" rx="3" fill="#63d4a0" stroke="#63d4a0" stroke-width="0"/>
 <text x="617.1" y="510" font-size="14" fill="#e6edf3" font-weight="700">1,501</text>
 <rect x="230" y="520" width="420.0" height="18" rx="3" fill="#768390" stroke="#768390" stroke-width="0"/>
 <text x="658.0" y="534" font-size="14" fill="#e6edf3">1,663</text>
 <text x="218" y="582" font-size="15" fill="#e6edf3" font-weight="700" text-anchor="end">glibc program, warm</text>
-<rect x="230" y="560" width="413.0" height="18" rx="3" fill="#63d4a0" stroke="#63d4a0" stroke-width="0"/>
-<text x="651.0" y="574" font-size="14" fill="#e6edf3" font-weight="700">65,938</text>
+<rect x="230" y="560" width="414.1" height="18" rx="3" fill="#63d4a0" stroke="#63d4a0" stroke-width="0"/>
+<text x="652.1" y="574" font-size="14" fill="#e6edf3" font-weight="700">65,952</text>
 <rect x="230" y="584" width="420.0" height="18" rx="3" fill="#768390" stroke="#768390" stroke-width="0"/>
-<text x="658.0" y="598" font-size="14" fill="#e6edf3">67,061</text>
+<text x="658.0" y="598" font-size="14" fill="#e6edf3">66,895</text>
 <text x="24" y="646" font-size="13" fill="#9ba7b3">Exact counts: the same on every run and host. GitHub's ARM64 runners have no KVM, so no AArch64 timings.</text>
 </svg>

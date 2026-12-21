@@ -421,6 +421,7 @@ def highlights(t):
 BOOT_MS = median("boot.time_to_ready_ms")
 AGENT_FORK = median("workload.agent_fork_us", required=False)
 DENSITY = median("density.cells", required=False)
+MODULE_ADD = median("module.add_us", required=False)
 
 
 def has(name, vmm="firecracker"):
@@ -455,7 +456,8 @@ STAGES = [
       has("workload.numpy_warm_us"), has("cell.syscall_kpti_ns")], "now",
      (f"{DENSITY:,.0f}", "busy cells in one VM") if DENSITY else None),
     ("Families and modules", "Agents in walled families; abilities added as signed modules",
-     [False], "now", None),
+     [has("module.add_us"), has("module.add_numpy_us")], "now",
+     (us(MODULE_ADD), "to add a Python module") if MODULE_ADD else None),
     ("The product", "Download a ready agent in two clicks, bring your own model",
      [False], "vision", None),
 ]
