@@ -1948,6 +1948,68 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     };
     let ((model_port, _model), (service_port, _service)) = (listen()?, listen()?);
     let model = format!("{bind}:{model_port}");
+    // The package proxy of builder cells (design D5 of `add-cell-modules`),
+    // offline, with a state of its own (`rhizo down` leaves this one's logs
+    // only), serving one wheel from its cache: the build's lockfile pins it.
+    let proxy_state = state.with_extension("proxy");
+    let _ = std::fs::remove_dir_all(&proxy_state);
+    let cache = proxy_state.join("proxy/cache/sha256");
+    std::fs::create_dir_all(&cache)
+        .map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
+    let wheel_name = "rhizo_demo-1.0-py3-none-any.whl";
+    let unpinned = cache.join("unpinned");
+    std::fs::write(
+        &unpinned,
+        wheel(&[
+            ("rhizo_demo/__init__.py", b"ANSWER = 42\n"),
+            (
+                "rhizo_demo-1.0.dist-info/METADATA",
+                b"Name: rhizo-demo\nVersion: 1.0\n",
+            ),
+        ]),
+    )
+    .map_err(|e| format!("cannot write {}: {e}", unpinned.display()))?;
+    let wheel_sha = crate::cpython::sha256(&unpinned)?;
+    let cached = cache.join(&wheel_sha);
+    std::fs::rename(&unpinned, &cached)
+        .and_then(|()| std::fs::write(cached.with_extension("name"), wheel_name))
+        .map_err(|e| format!("cannot seed {}: {e}", cache.display()))?;
+    let lock = format!("rhizo-demo==1.0 \\\n    --hash=sha256:{wheel_sha}\n");
+    let lock_path = proxy_state.join("lock.txt");
+    std::fs::write(&lock_path, &lock)
+        .map_err(|e| format!("cannot write {}: {e}", lock_path.display()))?;
+    let listen_at = format!("{bind}:0");
+    // Its lines go to the log as `proxy| `, apart from the chats'.
+    let proxy_log = std::cell::RefCell::new(String::new());
+    let proxy_lines = || {
+        log.borrow_mut()
+            .push_str(&proxy_log.take().replace("chat| ", "proxy| "));
+    };
+    let mut proxy = Chat::start(
+        rhizo,
+        &proxy_state,
+        &[
+            "proxy",
+            "--lock",
+            &lock_path.to_string_lossy(),
+            "--listen",
+            &listen_at,
+            "--build",
+            "control",
+            "--offline",
+        ],
+        &proxy_log,
+    )?;
+    let started = proxy.until("build control: index http://");
+    proxy_lines();
+    let started = started?;
+    let (proxy_port, token) = started
+        .rsplit_once(&format!("http://{bind}:"))
+        .and_then(|(_, rest)| rest.trim_end().strip_suffix("/simple/"))
+        .and_then(|rest| rest.split_once('/'))
+        .ok_or_else(|| format!("`rhizo proxy` names no index: {started}"))?;
+    let (proxy_port, token) = (proxy_port.to_string(), token.to_string());
+    let index = format!("{bind}:{proxy_port}");
     let up = || {
         ok(&[
             "up",
@@ -1963,6 +2025,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             &model,
             "--accelerator",
             "fake",
+            "--index",
+            &index,
         ])
     };
     up()?;
@@ -2911,6 +2975,47 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo audit tail` shows the floor changed with the endpoint carved out",
             "a `floor` line naming it",
         )?;
+        // The package proxy (design D5 of `add-cell-modules`): the floor
+        // keeps it from every cell but a builder, whose egress is the
+        // proxy alone.
+        let proxy_at = format!("{host}:{proxy_port}");
+        let out = ok(&[
+            "run",
+            "reach",
+            "--egress",
+            "any:0.0.0.0/0:0-65535",
+            "--",
+            &proxy_at,
+        ])?;
+        must(
+            out.contains("D\n") && out.contains(" exited 0"),
+            "a cell allowed everywhere cannot reach the package proxy",
+            "`D` (denied) and `exited 0`",
+        )?;
+        let out = ok(&[
+            "run",
+            "reach",
+            "--builder",
+            "--",
+            &proxy_at,
+            &endpoint,
+            &service,
+        ])?;
+        must(
+            out.contains("CDD\n") && out.contains(" exited 0"),
+            "a builder reaches the package proxy and nothing else, the model endpoint neither",
+            "`CDD` (connected, then denied twice) and `exited 0`",
+        )?;
+        refused_with(
+            &[
+                "run",
+                "reach",
+                "--builder",
+                "--egress",
+                "any:0.0.0.0/0:0-65535",
+            ],
+            "--builder: a builder is a root whose egress is the package proxy alone",
+        )?;
         // The agent, against the host's fake model.
         if crate::cpython::root().join("usr/bin/python3").exists() {
             let port = crate::hostnet::llm_server(bind, 0)?;
@@ -2929,6 +3034,66 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 out.contains("42 cell") && out.contains(" exited 0"),
                 "`rhizo run python` runs a file it was given, with its environment",
                 "`42 cell` and `exited 0`",
+            )?;
+            // A builder (design D5 of `add-cell-modules`) installs the
+            // wheel its lockfile pins from the package proxy, prints the
+            // digest of what it installed and is frozen into a template.
+            let url = format!("http://{proxy_at}/{token}/simple/");
+            let lock_file = format!("/build/lock.txt={lock}");
+            let build = [
+                "run",
+                "python",
+                "--builder",
+                "--file",
+                &lock_file,
+                "--",
+                "/app/rhizo_build.py",
+                &url,
+            ];
+            let mut words = build.to_vec();
+            words.insert(3, "--detach");
+            let builder = ok(&words)?
+                .split("cell ")
+                .nth(1)
+                .and_then(|rest| rest.split(' ').next())
+                .map(String::from)
+                .ok_or_else(|| fail("`rhizo run --detach` names the cell", "`cell N started`"))?;
+            let attached = std::cell::RefCell::new(String::new());
+            let built = Chat::start(rhizo, &state, &["attach", &builder], &attached)
+                .and_then(|mut a| a.until("ready"));
+            // Not the chat's lines, which the transcript checks below read.
+            log.borrow_mut()
+                .push_str(&attached.take().replace("chat| ", "attach| "));
+            let built = built.map_err(|e| fail(&e, "`ready`"))?;
+            must(
+                built.contains(&format!("installed {wheel_name}"))
+                    && built.lines().any(|l| {
+                        l.strip_prefix("tree ").is_some_and(|d| {
+                            d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                    }),
+                "a builder installs the pinned wheel from the package proxy and prints its tree's digest",
+                &format!("`installed {wheel_name}`, then `tree <64 hex digits>`"),
+            )?;
+            ok(&["freeze", &builder])?;
+            let out = ok(&["ps"])?;
+            must(
+                out.lines().any(|l| {
+                    l.split_whitespace().next() == Some(builder.as_str()) && l.contains("template")
+                }),
+                "a frozen builder is a template",
+                "a line `N template ...`",
+            )?;
+            ok(&["kill", &builder])?;
+            // The builder checks every wheel against its lockfile itself:
+            // a cached file that changed fails the build.
+            std::fs::write(&cached, b"not the pinned wheel")
+                .map_err(|e| format!("cannot write {}: {e}", cached.display()))?;
+            let (_, out) = rhizo_run(&build)?;
+            must(
+                out.contains("FAIL rhizo-demo: hash mismatch") && out.contains(" exited 1"),
+                "a builder refuses a wheel whose hash its lockfile does not pin",
+                "`FAIL rhizo-demo: hash mismatch` and `exited 1`",
             )?;
             let turns = expected::AGENT_TURNS.to_string();
             let out = ok(&[
@@ -3215,7 +3380,15 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     };
     let result = scenario();
     let down = ok(&["down"]);
+    let ended = proxy.finish();
+    proxy_lines();
     result.and(down.map(|_| ()))?;
+    let (_, ended) = ended.map_err(|e| fail(&e, "`rhizo proxy` ends when its input closes"))?;
+    must(
+        ended.contains("build control ended: ") && ended.contains(" 0 denied"),
+        "`rhizo proxy` ends the build when its input closes, having denied nothing",
+        "`build control ended: N served, 0 denied, ...`",
+    )?;
     let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
     let stack = stack_used(&console);
     report::text(&format!("[xtask] control: kernel stack {stack:?}"));
@@ -3237,7 +3410,80 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     )?;
     let _ = std::fs::remove_dir_all(&state);
     let _ = std::fs::remove_dir_all(&files);
+    let _ = std::fs::remove_dir_all(&proxy_state);
     Ok(())
+}
+
+/// A wheel of `files` (name, contents), its entries stored: a zip file
+/// (APPNOTE 6.3), as a builder cell reads it.
+fn wheel(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let crc32 = |data: &[u8]| {
+        !data.iter().fold(!0u32, |mut crc, &b| {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+            }
+            crc
+        })
+    };
+    let (mut out, mut central) = (Vec::new(), Vec::new());
+    for (name, data) in files {
+        let at = u32::try_from(out.len()).expect("a small wheel");
+        let len = u32::try_from(data.len()).expect("a small file");
+        let name_len = u16::try_from(name.len()).expect("a short name");
+        // Version 2.0, no flags, stored, 1980-01-01 00:00, then the CRC and sizes.
+        let common = [
+            &20u16.to_le_bytes()[..],
+            &0u16.to_le_bytes(),
+            &0u16.to_le_bytes(),
+            &0u16.to_le_bytes(),
+            &0x21u16.to_le_bytes(),
+            &crc32(data).to_le_bytes(),
+            &len.to_le_bytes(),
+            &len.to_le_bytes(),
+            &name_len.to_le_bytes(),
+        ]
+        .concat();
+        out.extend(
+            [
+                &0x0403_4b50u32.to_le_bytes()[..],
+                &common,
+                &[0; 2],
+                name.as_bytes(),
+                data,
+            ]
+            .concat(),
+        );
+        // Made by 2.0, the same fields, no extra or comment, disk 0, no
+        // attributes, and where the entry starts.
+        central.extend(
+            [
+                &0x0201_4b50u32.to_le_bytes()[..],
+                &20u16.to_le_bytes(),
+                &common,
+                &[0; 12],
+                &at.to_le_bytes(),
+                name.as_bytes(),
+            ]
+            .concat(),
+        );
+    }
+    let count = u16::try_from(files.len()).expect("a few files");
+    let (size, at) = (central.len() as u32, out.len() as u32);
+    out.extend(central);
+    out.extend(
+        [
+            &0x0605_4b50u32.to_le_bytes()[..],
+            &[0; 4],
+            &count.to_le_bytes(),
+            &count.to_le_bytes(),
+            &size.to_le_bytes(),
+            &at.to_le_bytes(),
+            &[0; 2],
+        ]
+        .concat(),
+    );
+    out
 }
 
 /// Bytes of the control kernel's stack that the whole scenario must leave

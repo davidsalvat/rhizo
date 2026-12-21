@@ -2,7 +2,8 @@
 //! egress policy reaches. The kernel always holds the host's own addresses
 //! as the guest sees them in it; `rhizo up` adds `--deny` rules and carves
 //! out the model endpoint (`--model`) and `--allow-host-port` exceptions,
-//! each an exact TCP endpoint. A client giving a cell `--egress model` for
+//! each an exact TCP endpoint, and for builder cells only the package
+//! proxy (`--index`, design D5 of `add-cell-modules`). A client giving a cell `--egress model` for
 //! an endpoint not carved out yet carves out that endpoint too: the host
 //! names it on its command line, and the kernel audits every change.
 //!
@@ -28,6 +29,8 @@ pub struct Options {
     pub deny: Vec<String>,
     /// `--allow-host-port PORT`.
     pub allow_host_ports: Vec<u16>,
+    /// `--index HOST:PORT`: the package proxy, for builders only.
+    pub index: Option<String>,
 }
 
 impl Options {
@@ -35,6 +38,7 @@ impl Options {
     pub fn take(&mut self, flag: &str, value: &str) -> Result<bool, String> {
         match flag {
             "--model" => self.model = Some(value.into()),
+            "--index" => self.index = Some(value.into()),
             "--deny" => {
                 deny_rule(value)?;
                 self.deny.push(value.into());
@@ -63,6 +67,9 @@ impl Options {
         for port in &self.allow_host_ports {
             args.extend(["--allow-host-port".into(), port.to_string()]);
         }
+        if let Some(index) = &self.index {
+            args.extend(["--index".into(), index.clone()]);
+        }
         args
     }
 
@@ -78,6 +85,11 @@ impl Options {
             .as_deref()
             .map(|m| crate::agent::guest_endpoint(m, vmm).and_then(|e| endpoint_rule(&e)))
             .transpose()?;
+        let index = self
+            .index
+            .as_deref()
+            .map(|i| crate::agent::guest_endpoint(i, vmm).and_then(|e| endpoint_rule(&e)))
+            .transpose()?;
         let host = xtask::hostnet::host_address(vmm);
         let mut carved: Vec<Rule> = model.into_iter().collect();
         for port in &self.allow_host_ports {
@@ -92,6 +104,7 @@ impl Options {
             deny,
             carved,
             model,
+            index: index.into_iter().collect(),
         })
     }
 }
@@ -107,6 +120,8 @@ pub struct Floor {
     pub deny: Vec<Rule>,
     pub carved: Vec<Rule>,
     pub model: Option<Rule>,
+    /// Carved out for builder cells only (protocol 6).
+    pub index: Vec<Rule>,
 }
 
 impl Floor {
@@ -115,7 +130,7 @@ impl Floor {
         Request::Floor {
             deny: self.deny.clone(),
             carved: self.carved.clone(),
-            index: Vec::new(),
+            index: self.index.clone(),
         }
     }
 
@@ -129,6 +144,9 @@ impl Floor {
         );
         if let Some(m) = &self.model {
             out += &format!("model={}\n", text(m));
+        }
+        if !self.index.is_empty() {
+            out += &format!("floor_index={}\n", list(&self.index));
         }
         out
     }
@@ -152,6 +170,7 @@ impl Floor {
                 Some(m) => Some(parse_rule(m).ok()?),
                 None => None,
             },
+            index: list(field("floor_index").unwrap_or_default())?,
         })
     }
 }
@@ -206,7 +225,7 @@ mod tests {
     fn up_options_give_the_floor() {
         let o = options(
             "--model http://localhost:11434 --deny 192.168.0.0/16 --deny 10.9.9.9 \
-             --allow-host-port 5432",
+             --allow-host-port 5432 --index 127.0.0.1:3141",
         )
         .unwrap();
         let floor = o.floor(Vmm::QemuMicrovm).unwrap();
@@ -223,6 +242,8 @@ mod tests {
         let model = rule(&format!("tcp:{host}:11434"));
         assert_eq!(floor.carved, [model, rule(&format!("tcp:{host}:5432"))]);
         assert_eq!(floor.model, Some(model));
+        // The package proxy, carved out for builders only.
+        assert_eq!(floor.index, [rule(&format!("tcp:{host}:3141"))]);
         // The server gets the same options.
         let again = options(&o.args().join(" ")).unwrap();
         assert_eq!(again, o);
@@ -244,10 +265,13 @@ mod tests {
 
     #[test]
     fn the_floor_round_trips_in_the_state_file() {
-        let floor = options("--model 10.0.2.2:8080 --deny 172.16.0.0/12 --allow-host-port 22")
-            .unwrap()
-            .floor(Vmm::QemuMicrovm)
-            .unwrap();
+        let floor = options(
+            "--model 10.0.2.2:8080 --deny 172.16.0.0/12 --allow-host-port 22 \
+             --index 127.0.0.1:3141",
+        )
+        .unwrap()
+        .floor(Vmm::QemuMicrovm)
+        .unwrap();
         assert_eq!(Floor::decode(&floor.encode()), Some(floor));
         let empty = Floor::default();
         assert_eq!(Floor::decode(&empty.encode()), Some(empty));

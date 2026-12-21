@@ -140,6 +140,27 @@ pub fn set_floor(deny: &[rhizo_net::Rule], carved: &[rhizo_net::Rule]) -> bool {
     with_net(|net| net.set_floor(deny, carved)).is_ok()
 }
 
+/// Sets the destinations carved out of the floor for builder cells only
+/// (`rhizo_net::Net::set_index`, the `index` rules of protocol version 6's
+/// `floor`, design D5 of `add-cell-modules`). `false` if they are too many.
+#[cfg_attr(
+    not(feature = "control"),
+    allow(dead_code, reason = "used by the control kernel")
+)]
+pub fn set_index(index: &[rhizo_net::Rule]) -> bool {
+    with_net(|net| net.set_index(index)).is_ok()
+}
+
+/// Cell `id` is a builder (`run --builder`): the index rules are carved
+/// out of its floor. Its snapshots, resumed or copied, are no builders.
+#[cfg_attr(
+    not(feature = "control"),
+    allow(dead_code, reason = "used by the control kernel")
+)]
+pub fn set_builder(id: u32) {
+    with_net(|net| net.set_builder(id));
+}
+
 /// Sockets open in the kernel.
 #[cfg_attr(
     not(feature = "ktest"),

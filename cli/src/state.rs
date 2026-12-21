@@ -181,6 +181,7 @@ mod tests {
                 deny: Vec::new(),
                 carved: vec![crate::tree::endpoint_rule("10.0.2.2:11434").unwrap()],
                 model: None,
+                index: Vec::new(),
             }),
         };
         assert_eq!(Info::decode(&info.encode()), Some(info.clone()));

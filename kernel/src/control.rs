@@ -498,13 +498,14 @@ impl Server {
             } => self.policy(cell, &egress, ceiling.as_ref()),
             Request::Limits { cell, limits } => self.limits(cell, &limits),
             Request::Scoped { root, request } => self.scoped(id, root, *request),
-            Request::Floor { index, .. } if !index.is_empty() => Err((
-                Error::Invalid,
-                String::from("builder cells' index rules are not served yet"),
-            )),
-            Request::Floor { deny, carved, .. } => {
+            Request::Floor {
+                deny,
+                carved,
+                index,
+            } => {
                 let (deny, carved) = (tree::floor_rules(&deny)?, tree::floor_rules(&carved)?);
-                crate::cell::set_floor(&deny, &carved)
+                let index = tree::floor_rules(&index)?;
+                (crate::cell::set_floor(&deny, &carved) && crate::cell::set_index(&index))
                     .then_some(Body::None)
                     .ok_or_else(|| (Error::Invalid, String::from("the floor does not fit")))
             }
@@ -1090,8 +1091,15 @@ impl Server {
     }
 
     fn run(&mut self, id: u32, run: Run) -> Outcome {
-        if run.builder {
-            return refuse(Error::Invalid);
+        // A builder is a root of its own domain holding nothing from any
+        // cell (design D5 of `add-cell-modules`).
+        if run.builder
+            && (run.placement.parent != 0 || !run.accel.is_empty() || run.modules.is_some())
+        {
+            return Err((
+                Error::Invalid,
+                String::from("a builder is a root, with no accelerator or module policy"),
+            ));
         }
         // Checked before the cell is made; nothing to do for a root with
         // the defaults, as every cell before version 4.
@@ -1160,6 +1168,9 @@ impl Server {
                 ),
                 e => tree::tree_error(e),
             });
+        }
+        if run.builder {
+            cell::set_builder(cell);
         }
         let host_id = self.add(run.image, cell);
         if run.watch {
@@ -1337,6 +1348,9 @@ fn administered(request: &Request) -> Option<(Kind, String)> {
     match request {
         Request::Run(run) => made(
             match &run.modules {
+                None if run.builder => {
+                    format!("run {} as a builder", String::from_utf8_lossy(&run.image))
+                }
                 None => format!("run {}", String::from_utf8_lossy(&run.image)),
                 Some(m) => format!(
                     "run {} with a module policy of {} entries, approver {}",
@@ -1412,12 +1426,17 @@ fn administered(request: &Request) -> Option<(Kind, String)> {
             ),
         )),
         // Every change of the floor and every exception to it (design D18).
-        Request::Floor { deny, carved, .. } => Some((
+        Request::Floor {
+            deny,
+            carved,
+            index,
+        } => Some((
             Kind::Floor,
             format!(
-                "deny {}, carved out {}",
+                "deny {}, carved out {}, for builders {}",
                 rules_text(deny),
-                rules_text(carved)
+                rules_text(carved),
+                rules_text(index)
             ),
         )),
         _ => None,

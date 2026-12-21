@@ -31,6 +31,8 @@ Commands:
                              and `--egress model --llm` carve theirs too
       --deny <cidr>          More addresses in the floor (A.B.C.D/N)
       --allow-host-port <p>  One more host port carved out of the floor
+      --index <host:port>    The package proxy (`rhizo proxy --listen`),
+                             carved out of the floor for builders only
   run <template> [options] [-- args...]
                              Start a cell and show its output until it ends
       --detach               Print its identifier and return at once
@@ -68,6 +70,9 @@ Commands:
                              [[allow]] entries), with a kernel endpoint to
                              add modules on, before it first runs
                              (protocol 6)
+      --builder              A builder cell: a root whose egress is the
+                             package proxy `up --index` named, which no
+                             other cell reaches (protocol 6)
   run python-agent --llm <url> --model <name> [--turns <n>] [--transcript]
                              The CPython agent against an OpenAI-compatible
                              model: suspended and resumed after every turn,
@@ -288,6 +293,8 @@ pub struct Run {
     /// Its module policy file (protocol 6, design D3 of
     /// `add-cell-modules`).
     pub modules: Option<PathBuf>,
+    /// A builder cell (protocol 6, design D5 of `add-cell-modules`).
+    pub builder: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1237,6 +1244,7 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
             }
             "--modules" => run.modules = Some(PathBuf::from(value("--modules")?)),
             "--detach" | "-d" => run.detach = true,
+            "--builder" => run.builder = true,
             "--transcript" => run.transcript = true,
             "--llm" => run.llm = Some(value("--llm")?),
             "--model" => run.model = Some(value("--model")?),
@@ -1776,6 +1784,10 @@ mod tests {
             (hello.template.as_str(), hello.args.as_slice()),
             ("hello", &["world".to_string()][..])
         );
+        let Command::Run(builder) = command("run python --builder -- /app/rhizo_build.py") else {
+            panic!("not run");
+        };
+        assert!(builder.builder && !hello.builder);
         assert!(parse_words("run").is_err());
         assert!(parse_words("run x --file relative=1").is_err());
         assert!(parse_words("run x --file /nothing").is_err());
