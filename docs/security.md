@@ -211,6 +211,23 @@ and at most 256 sockets (S21).
   CPU time used, so a suspend and resume buys no time. `getrlimit` reports
   them; nothing in a cell can raise them, and a snapshot file cannot
   either: a loaded one gets at most a new cell's (`snapshots-on-disk`).
+- **Network budgets and deadlines** (`add-budgets-v2`). The host, or a
+  scoped client within its scope and only to narrow, gives a cell a
+  budget through the network card (bytes per second in each direction,
+  TCP connections open) and a deadline; nothing in a cell sets either.
+  A child without a budget of its own shares its nearest budgeted
+  ancestor's, and one it is given must fit within that one. Past the
+  budget, writes and reads through the card wait (`EAGAIN` when
+  non-blocking) and a `connect` fails with `ENOBUFS`; loopback, Unix
+  sockets and channels are never charged. The budget is not a secret
+  kept from its cell, which sees it only through those errors. A cell
+  that outlives its run is bounded by its deadline: on it the kernel
+  suspends or kills the cell's subtree, and records `expired` in the
+  audit log. The deadline counts the cell's live time only, so a
+  suspend and resume, a copy or a template buys none. The `limits`
+  record that carries both from the host is decoded with checked reads,
+  and fuzzed with the other control frames (`any_bytes_never_panic`,
+  `any_payload_never_panics`).
 
 ## Speculation (Meltdown, LazyFP)
 
@@ -910,7 +927,7 @@ isolates, and two agents that must not collude belong in two domains.
 | 19, 20 | Cell and thread identifiers | Counted every cell (O6) | — | **Eliminated**: numbered from 1 in each domain, a copy unlike its source | `identifiers_are_per_domain`, `differential_colluders` |
 | 21 to 23 | Control-plane identifiers, output relay, console reports | Host only | — | No channel; a host that pipes one domain's output into another builds the channel itself | — |
 | 24 | Error codes of shared pools | Yes | — | **Eliminated**: each depends on the domain's own state | `differential_colluders` |
-| 25 | Network card: MAC, IP, ARP, DHCP, queues | Constants | Neighbour cache, queues | **Accepted**; cells with egress `none` never touch the card | — |
+| 25 | Network card: MAC, IP, ARP, DHCP, queues | Constants | Neighbour cache, queues | **Bounded per budgeted domain** (`add-budgets-v2`): a domain's cells move at most its network budget through the card in each direction and hold at most its connections; the card's queues and neighbour cache stay shared, so its timing channel stays (below). Cells with egress `none` never touch the card | `the_rate_is_held_through_the_card`, `connections_are_held_and_shared_by_children` |
 | 26 | DNS | — | — | Not in the kernel: a resolver is a destination of the policy (and a way out in names, which `rhizo` warns about) | — |
 | 27 | Socket wait queues, change counter | — | — | No channel | — |
 | 28 | Kernel locks | — | Wait time | **Accepted** | — |
@@ -961,6 +978,13 @@ What they show:
   are themselves virtual and all taken by the guest's 4 vCPUs. Measuring
   it needs a dedicated host and is an open question of the design (D17);
   until then, count sets as narrowing the CPU channel, not closing it.
+
+**The card's timing channel** (item 25) is listed with the CPU's. A
+network budget (`add-budgets-v2`) bounds how much a domain moves through
+the card, not when: domains that send through it still see each other's
+load in the card's shared queues and in the time their frames take. The
+channel keeps its bandwidth, at most the sender's budget; budgets hide no
+timing. It is not measured.
 
 Inside one VM, colluding agents in different domains can still signal
 each other slowly through timing; they cannot gain reach, handles or

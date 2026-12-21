@@ -41,8 +41,8 @@
 extern crate alloc;
 
 mod budget;
-pub use budget::Budget;
-use budget::{Budgets, Dir};
+use budget::Budgets;
+pub use budget::{Budget, Dir};
 mod endpoints;
 pub use endpoints::Request;
 mod record;

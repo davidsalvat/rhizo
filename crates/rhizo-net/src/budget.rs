@@ -22,7 +22,7 @@ const NS: u128 = 1_000_000_000;
 
 /// A direction through the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Dir {
+pub enum Dir {
     Out = 0,
     In = 1,
 }
@@ -184,7 +184,7 @@ impl Net {
     }
 
     /// The bytes network `net` may move in `dir` now (`None`: no limit).
-    pub(crate) fn tokens(&self, net: u32, dir: Dir) -> Option<i64> {
+    pub fn tokens(&self, net: u32, dir: Dir) -> Option<i64> {
         let k = &self.budgets.buckets[self.bucket(net)?];
         k.limited().then_some(k.tokens[dir as usize])
     }
@@ -210,7 +210,7 @@ impl Net {
     /// Network `net` moved `n` bytes in `dir`. A bucket left short of a
     /// frame is starved: `poll` may now hide the direction, and the refill
     /// that brings it back wakes the waiters.
-    pub(crate) fn charge(&mut self, net: u32, dir: Dir, n: usize) {
+    pub fn charge(&mut self, net: u32, dir: Dir, n: usize) {
         if let Some(i) = self.bucket(net) {
             let k = &mut self.budgets.buckets[i];
             let t = &mut k.tokens[dir as usize];
