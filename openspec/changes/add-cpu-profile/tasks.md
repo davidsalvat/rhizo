@@ -25,4 +25,4 @@
 
 ## 5. Benchmarks
 
-- [ ] 5.1 `cargo xtask bench --icount-only` on both architectures before and after: no instruction count moves beyond its threshold, `cell.snapshot_bytes` grows by 40 bytes (D3, D4); figures in the pull request
+- [x] 5.1 `cargo xtask bench --icount-only` on both architectures before and after: no instruction count moves beyond its threshold, `cell.snapshot_bytes` grows by 40 bytes (D3, D4); figures in the pull request
