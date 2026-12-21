@@ -587,19 +587,12 @@ impl Server {
             Request::Save {
                 cell,
                 host,
-                track: false,
-                since: None,
-            } => self.save(cell, host, false),
-            // Tracked saves come with task 2.1 of `diff-save`: until then
-            // no cell has one to diff from.
-            Request::Save { since: Some(_), .. } => Err((
-                Error::NotTracked,
-                String::from("no cell has a tracked save"),
-            )),
-            Request::Save { .. } => Err((
-                Error::Invalid,
-                String::from("tracked saves are not supported yet"),
-            )),
+                track,
+                since,
+            } => match (track, since) {
+                (false, None) => self.save(cell, host, false),
+                _ => self.save_tracked(cell, host, track, since),
+            },
             Request::SaveViews { cell, host } => self.save(cell, host, true),
             Request::SaveTree { cell, host } => self.save_tree(cell, host),
             Request::Load {
@@ -923,6 +916,61 @@ impl Server {
             .send_bytes(to.ip, to.port, to.token, &bytes)
             .map_err(transfer)?;
         Ok(Body::Bytes(bytes.len() as u64))
+    }
+
+    /// A tracked or diff save of suspended cell `target` (design D2 of
+    /// `diff-save`): a diff names the cell's last tracked save, else it is
+    /// refused and nothing is sent; with `track`, the save draws a new
+    /// export id and the cell's pages are clean from it on. A template is
+    /// never tracked: its copies would share its marks.
+    fn save_tracked(
+        &mut self,
+        target: u32,
+        to: rhizo_control::Host,
+        track: bool,
+        since: Option<u64>,
+    ) -> Outcome {
+        let full = || (Error::NoMemory, String::from("the file does not fit"));
+        let at = self
+            .cells
+            .iter()
+            .position(|e| e.id == target)
+            .ok_or((Error::NoCell, String::new()))?;
+        let cell = self.cells[at].cell;
+        let Place::Suspended(snapshot) = &mut self.cells[at].place else {
+            return Err((
+                Error::NotSuspended,
+                String::from("only a suspended cell is saved with tracking or as a diff"),
+            ));
+        };
+        let last = snapshot.export_id();
+        if since.is_some_and(|since| since == 0 || since != last) {
+            return Err((
+                Error::NotTracked,
+                String::from("not the cell's last tracked save: save it whole"),
+            ));
+        }
+        self.host.record_suspended(snapshot, cell);
+        if !cell::cells_may_take(snapshot.held_bytes()) {
+            return Err(full());
+        }
+        let id = track.then(|| {
+            let mut id = [0; 8];
+            while id == [0; 8] {
+                cell::random_bytes(&mut id);
+            }
+            u64::from_le_bytes(id)
+        });
+        let (mem, crc) = (&crate::memory::DirectMap, crate::arch::mem::crc32c);
+        let bytes = snapshot.export_tracked(mem, crc, id, since);
+        self.host
+            .send_bytes(to.ip, to.port, to.token, &bytes)
+            .map_err(transfer)?;
+        let bytes = bytes.len() as u64;
+        Ok(match id {
+            Some(export_id) => Body::Saved { bytes, export_id },
+            None => Body::Bytes(bytes),
+        })
     }
 
     /// Fetches the `size` bytes of a load from the host, once its

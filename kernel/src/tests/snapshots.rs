@@ -17,6 +17,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(snapshot_of_another_architecture_is_rejected),
     ktest_case!(a_suspend_moves_frames_both_ways),
     ktest_case!(a_second_suspend_stores_only_what_changed),
+    ktest_case!(a_tracked_save_marks_pages_clean),
+    ktest_case!(untracked_cells_have_no_clean_pages),
 ];
 
 /// `snapshot` as a file read back: its pages held as bytes, restored lazily
@@ -394,4 +396,88 @@ fn a_second_suspend_stores_only_what_changed() {
         .expect("resume");
     host.run(|_| false);
     assert_eq!(ended(&host, id).0, Ending::Exit(0));
+}
+
+/// The pages of `snapshot` in ballast's 8 MiB that are not clean, by
+/// address.
+fn written(snapshot: &Snapshot) -> Vec<u64> {
+    (0..snapshot.pages())
+        .filter(|&i| !snapshot.clean(i))
+        .map(|i| snapshot.page(i).virt)
+        .filter(|virt| (MMAP_BASE..MMAP_BASE + (8 << 20)).contains(virt))
+        .collect()
+}
+
+/// Spec `snapshots`, "First write clears the mark" and "Diff of one
+/// request" (change `diff-save`), resumed both ways: a cell holding 8 MiB
+/// saved with tracking, resumed, writing one word and suspended again has
+/// exactly one page of its 8 MiB not clean, written in place, and a diff
+/// of it is a small part of a whole save.
+fn a_tracked_save_marks_pages_clean() {
+    let crc = crate::arch::mem::crc32c;
+    for mode in [Resume::Eager, Resume::Lazy] {
+        let mut host = Host::new();
+        let id = spawn(&mut host, "ballast", &[b"first"]);
+        while host.output(id) != Some(b"filled\n") {
+            host.step();
+        }
+        let frame = host.frame_of(id, MMAP_BASE).expect("mapped");
+        let mut snapshot = host.suspend(id).expect("live");
+        let whole = snapshot.export_tracked(&DirectMap, crc, Some(7), None);
+        assert_eq!(written(&snapshot), [], "all clean after the save");
+        let id = host.resume(snapshot, mode, true, false).expect("resume");
+        while host.output(id) != Some(b"checked\n") {
+            host.step();
+        }
+        assert_eq!(
+            host.frame_of(id, MMAP_BASE),
+            Some(frame),
+            "written in place ({mode:?})"
+        );
+        let mut snapshot = host.suspend(id).expect("live");
+        assert!(
+            snapshot.heap_bytes() < 64 << 10,
+            "{} bytes copied",
+            snapshot.heap_bytes()
+        );
+        let first = snapshot.find(MMAP_BASE).map(|i| snapshot.page(i).virt);
+        assert_eq!(written(&snapshot), first.into_iter().collect::<Vec<_>>());
+        assert_eq!(snapshot.export_id(), 7);
+        let diff = snapshot.export_tracked(&DirectMap, crc, Some(8), Some(7));
+        assert!(
+            diff.len() < whole.len() / 8,
+            "a diff of {} bytes, {} whole ({mode:?})",
+            diff.len(),
+            whole.len()
+        );
+        let id = host.resume(snapshot, mode, true, false).expect("resume");
+        host.run(|_| false);
+        assert_eq!(ended(&host, id), (Ending::Exit(0), "checked\n".into()));
+    }
+}
+
+/// Spec `snapshots`, "Untracked cells": a cell never saved with tracking
+/// and writing every page after a resume has no clean page.
+fn untracked_cells_have_no_clean_pages() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "ballast", &[b"write"]);
+    while host.output(id) != Some(b"filled\n") {
+        host.step();
+    }
+    let snapshot = host.suspend(id).expect("live");
+    assert!((0..snapshot.pages()).all(|i| !snapshot.clean(i)));
+    let id = host
+        .resume(snapshot, Resume::Eager, true, false)
+        .expect("resume");
+    while host.output(id) != Some(b"checked\n") {
+        host.step();
+    }
+    let snapshot = host.suspend(id).expect("live");
+    assert_eq!(snapshot.export_id(), 0);
+    assert!((0..snapshot.pages()).all(|i| !snapshot.clean(i)));
+    let id = host
+        .resume(snapshot, Resume::Lazy, true, false)
+        .expect("resume");
+    host.run(|_| false);
+    assert_eq!(ended(&host, id), (Ending::Exit(0), "checked\n".into()));
 }

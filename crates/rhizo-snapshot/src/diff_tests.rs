@@ -99,13 +99,13 @@ fn named(diff: &[u8]) -> Vec<u8> {
 /// The next capture keeps the marks of the pages not written and the id;
 /// a diff of it holds only the page written, names the save it is
 /// relative to, and, its base named by digest, restores what a whole save
-/// restores.
+/// restores. A diff without tracking changes neither the id nor the marks.
 fn tracked_saves_diff<F: EntryFormat>() {
     let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(4096));
     let c = cell::<F>(&mut mem, &mut frames);
     let mut snap = capture::<F>(&c, &mut mem, &mut frames);
     assert_eq!((snap.export_id(), clean(&snap)), (0, alloc::vec![false; 6]));
-    let whole = snap.export_tracked(&mem, crc32c, 7, None);
+    let whole = snap.export_tracked(&mem, crc32c, Some(7), None);
     let file = Snapshot::from_bytes(whole.clone(), Machine::Aarch64, crc32c).unwrap();
     assert_eq!((file.tree().export_id, file.tree().since), (7, 0));
     assert_eq!(clean(&file), alloc::vec![false; 6], "no mark in a file");
@@ -137,7 +137,13 @@ fn tracked_saves_diff<F: EntryFormat>() {
     assert_eq!(again.export_id(), 7);
     assert_eq!(clean(&again), [false, true, false, true, true, true]);
     let whole = again.export(&mem, crc32c);
-    let diff = again.export_tracked(&mem, crc32c, 8, Some(7));
+    // A diff without tracking leaves the id and the marks as they were.
+    let untracked = again.export_tracked(&mem, crc32c, None, Some(7));
+    assert_eq!(tree::ids(&untracked[..untracked.len() - 4]), (0, 7));
+    assert_eq!(again.export_id(), 7);
+    assert_eq!(clean(&again), [false, true, false, true, true, true]);
+    let diff = again.export_tracked(&mem, crc32c, Some(8), Some(7));
+    assert_eq!(diff.len(), untracked.len());
     // The code page and the page written, no other.
     assert_eq!(diff.len() + (2 << 20) + 3 * 0x1000, whole.len());
     assert_eq!(
