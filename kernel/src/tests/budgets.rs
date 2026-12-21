@@ -11,7 +11,7 @@ use rhizo_cell::quota::Quota;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
-    ktest_case!(the_rate_is_held_through_the_card, 40),
+    ktest_case!(the_rate_is_held_through_the_card, 60),
     ktest_case!(loopback_is_not_charged, 20),
     ktest_case!(connections_are_held_and_shared_by_children, 30),
     ktest_case!(a_carved_budget_must_fit),
@@ -53,17 +53,25 @@ fn pinger(host: &mut Host, (ip, port): ([u8; 4], u16), n: &str) -> u32 {
     )
 }
 
-/// Spec `networking`, "Rate held": 100 echoes of 64 bytes at 4 KiB/s
-/// (6400 bytes each way, 1500 of them in the full bucket) take at least
-/// 1.2 s; a cell without a budget beside it is not slowed and ends first.
+/// Spec `networking`, "Rate held": `ECHOES` echoes of 64 bytes at `BPS`
+/// bytes per second each way take at least the time the rate gives the
+/// bytes beyond the full bucket's; a cell without a budget beside it is
+/// not slowed and ends first. A stream through the card is charged its
+/// payload only, never past the tokens it has, and the bucket starts full
+/// at its depth: no run can be faster than that bound.
 fn the_rate_is_held_through_the_card() {
+    const ECHOES: u64 = 200;
+    const BPS: u64 = 4096;
+    let depth = (BPS / 10).max(1500); // `rhizo_net`'s bucket
+    let fastest = (ECHOES * 64 - depth) * 1_000 * MS / BPS; // 2.76 s
     let mut host = Host::new();
     let Some(at) = echo(&mut host) else { return };
-    let slow = pinger(&mut host, at, "100");
-    host.set_budgets(slow, budget(4096, 4), None)
+    let echoes = alloc::format!("{ECHOES}");
+    let slow = pinger(&mut host, at, &echoes);
+    host.set_budgets(slow, budget(BPS, 4), None)
         .expect("a root's budget");
     assert!(host.set_egress(slow, crate::wire::echo_egress()));
-    let fast = pinger(&mut host, at, "100");
+    let fast = pinger(&mut host, at, &echoes);
     assert!(host.set_egress(fast, crate::wire::echo_egress()));
     let start = now_ns();
     let (mut slow_at, mut fast_at) = (None, None);
@@ -82,9 +90,10 @@ fn the_rate_is_held_through_the_card() {
     }
     let (slow_at, fast_at) = (slow_at.unwrap(), fast_at.unwrap());
     assert!(
-        slow_at - start >= 1_200 * MS,
-        "budgeted: {} ms",
-        (slow_at - start) / MS
+        slow_at - start >= fastest,
+        "budgeted: {} ms, at least {} ms",
+        (slow_at - start) / MS,
+        fastest / MS
     );
     assert!(fast_at < slow_at, "the cell without a budget is not slowed");
 }
