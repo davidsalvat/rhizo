@@ -70,10 +70,13 @@ none of it depends on the kernel under test. It goes into `runner` as
 `mem_latency_ns` (`null` where the host is not Linux x86_64), and so
 into the `bench-runner` annotation and the timing-gate issue.
 
-Alternatives: dividing by `density.suspend_us` or `numpy_cold_us`
-measured in the same run (it already explains half the spread) couples
-one gated figure to another, so a regression in the kernel would hide
-itself; the probe touches no Rhizo code.
+The probe runs on the host (the runner VM), outside any guest, so no
+change to the kernel can move it (decided by the coordinator on #289).
+
+Rejected: dividing a gated timing by another gated timing measured in
+the same run (`density.suspend_us` or `numpy_cold_us`, which already
+explain half the spread). A kernel regression that slows both would
+cancel itself out. No gate is divided by another gated metric.
 
 ## D3. Where a laptop turn's time goes on Cloud Hypervisor
 
@@ -91,17 +94,22 @@ wake-ups come late (the timer or the vCPU, on the host); one with
 waits on time means the frames themselves come late (the device
 thread of Cloud Hypervisor, or the host's network path).
 
-## D4. What the follow-up decides, with ten runs per class
+## D4. What the follow-ups decide (decided by the coordinator on #289)
 
-- Memory: if `log(numpy_warm_us)` and `log(node_warm_us)` (geometric
-  means over the VMMs) follow `log(mem_latency_ns)` with a correlation
-  of at least 0.8 on `intel-xeon-6975p-c`, the learned gates of the
-  large-working-set names compare values scaled by the run's
-  `mem_latency_ns` against the class's, so the gate keeps its width
-  and loses the machine. Otherwise the probe is removed and the issue
-  says what was ruled out.
-- Cloud Hypervisor: late wake-ups are a kernel or VMM-configuration
-  bug to fix in the kernel's wait (with a test); late frames on a
-  healthy guest are a host artefact, and the follow-up records the
-  laptop phases on more boots so that one stalled phase cannot carry
-  the median.
+- Memory: a learned gate may compare values scaled by the run's
+  `mem_latency_ns` only for metric names whose `log` (geometric mean
+  over the VMMs) correlates with `log(mem_latency_ns)` at 0.8 or more
+  over at least ten runs of that class, and the follow-up pull request
+  carries that correlation table, per name and class. The gate keeps
+  its width and loses the machine. If no name qualifies, the probe is
+  removed and issue #259 says what was ruled out.
+- Cloud Hypervisor: its own tasks. The breakdown of D3 comes first.
+  If it shows late wake-ups (`wait_late_max` near the stall), the
+  kernel's wait is fixed in a change of its own, with a test that fails
+  before the fix. If the waits are on time and the frames come late,
+  the follow-up says so with the numbers before any measurement
+  change.
+- Baselines: re-learning `workload.node_warm_us` on
+  `intel-xeon-6975p-c` after `cow-small-pages` (about 10 % faster on
+  every class, D1) is a separate baseline pull request, sequenced by
+  the coordinator, not part of this change.
