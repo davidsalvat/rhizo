@@ -122,6 +122,7 @@ impl Snapshot {
             }
         }
         b.extend_from_slice(&self.bytes[data_start + data_len as usize..]);
+        self.files = b.len() - (self.bytes.len() - self.files);
         self.tree = b.len() - (self.bytes.len() - self.tree);
         self.bytes = b;
         Ok(())

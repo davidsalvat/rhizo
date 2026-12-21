@@ -243,6 +243,9 @@ pub struct Snapshot {
     /// `add-cell-hierarchy`): the frames it refers to are of this domain or
     /// public. 0 for one read from bytes, which refers to no frame.
     domain: u32,
+    /// Where the files section starts (its length), after the pages'
+    /// data, found once: every resume reads it.
+    files: usize,
     /// Where the tree section starts (its length), found once: every
     /// resume reads it.
     tree: usize,
@@ -535,6 +538,7 @@ impl Snapshot {
             records: data_start - pages * RECORD,
             origin: cell.id,
             domain: cell.domain,
+            files: data_end,
             tree: tail,
             plain_files: false,
             gives: false,
@@ -649,7 +653,8 @@ impl Snapshot {
         }
         let bytes = self.laid_out(mem, keep);
         let old = core::mem::replace(&mut self.bytes, bytes);
-        // The tree section ends both, unchanged.
+        // The sections after the pages end both, unchanged.
+        self.files = self.bytes.len() - (old.len() - self.files);
         self.tree = self.bytes.len() - (old.len() - self.tree);
         let records = self.records;
         let mut kept = 0;
@@ -754,6 +759,7 @@ impl Snapshot {
             records: 0,
             origin: 0,
             domain: 0,
+            files: 0,
             tree: 0,
             plain_files: false,
             gives: false,
@@ -837,6 +843,7 @@ impl Snapshot {
             return Err(FormatError::Truncated);
         }
         tree::decode(&snapshot.bytes[tree_at as usize + 8..]).ok_or(FormatError::BadTree)?;
+        snapshot.files = files_at as usize;
         snapshot.tree = tree_at as usize;
         match (tree::base(&snapshot.bytes[tree_at as usize + 8..]), based) {
             (None, None) => {}
@@ -1092,23 +1099,7 @@ impl Snapshot {
 
     /// Where the files section starts (its length).
     fn files_at(&self) -> usize {
-        let pages = self.page_count();
-        let data_start = self.records() + pages * RECORD;
-        // Pages are stored in record order: the data ends after the last
-        // one stored (the last one, unless some refer to frames).
-        let rec = |i: usize| self.records() + i * RECORD;
-        let last = match self.frames {
-            0 => pages.checked_sub(1),
-            _ => (0..pages).rev().find(|&i| self.bytes[rec(i) + REFERS] == 0),
-        };
-        let data_len = last.map(|i| {
-            let size = match self.bytes[rec(i) + 16] {
-                1 => PageSize::Large,
-                _ => PageSize::Small,
-            };
-            u64_at(&self.bytes, rec(i) + 8) as usize + size.bytes() as usize
-        });
-        data_start + data_len.unwrap_or(0)
+        self.files
     }
 
     /// The kernel notes that the files captured are the tree every cell
