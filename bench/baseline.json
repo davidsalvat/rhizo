@@ -543,7 +543,7 @@
       "density.wake_p99_us/rhizo/firecracker": 7340.031,
       "density.wake_p99_us/rhizo/qemu-microvm": 2228.223,
       "density.wake_p99_us/rhizo/qemu-q35": 3014.655,
-      "image.size_bytes": 47384.0,
+      "image.size_bytes": 51808.0,
       "laptop.idle_host_cpu_pct/rhizo/cloud-hypervisor": 0.051376871909284534,
       "laptop.idle_host_cpu_pct/rhizo/firecracker": 0.0629403000776432,
       "laptop.idle_host_cpu_pct/rhizo/qemu-microvm": 0.05339067821428049,
