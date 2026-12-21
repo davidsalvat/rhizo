@@ -60,7 +60,7 @@ questions (proposal, "Decisions taken by the user").
 
 ## 4. Static chat agent
 
-- [ ] 4.1 `cells/c/chat.c`, with `python` added at the first snippet; the default of `rhizo chat`, `--agent python` for CPython (D6); verify the `control` test step against the recorded transcript on both architectures
+- [x] 4.1 `cells/c/chat.c`, with `python` added at the first snippet; the default of `rhizo chat`, `--agent python` for CPython (D6); verify the `control` test step against the recorded transcript on both architectures
 
 ## 5. Benchmarks, documentation, CI
 

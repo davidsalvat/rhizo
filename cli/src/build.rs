@@ -109,13 +109,14 @@ fn start(
     }
 }
 
-/// Reads builder `id`'s output (watched as `watch`), shown with `tag`,
-/// until it prints `end`: the digest its `tree` line gave, if any.
-fn until(
+/// Reads builder `id`'s output (watched as `watch`), shown with `tag`
+/// unless it is `None`, until it prints `end`: the digest its `tree` line
+/// gave, if any.
+pub fn until(
     client: &mut Client,
     id: u32,
     watch: u32,
-    tag: &str,
+    tag: Option<&str>,
     end: &str,
 ) -> Result<Option<String>, String> {
     let (mut partial, mut tree, mut last) = (Vec::new(), None, String::new());
@@ -126,7 +127,9 @@ fn until(
                 while let Some(at) = partial.iter().position(|&b| b == b'\n') {
                     let line: Vec<u8> = partial.drain(..=at).collect();
                     let line = String::from_utf8_lossy(&line).trim_end().to_string();
-                    println!("[{tag}] {line}");
+                    if let Some(tag) = tag {
+                        println!("[{tag}] {line}");
+                    }
                     if let Some(d) = line.strip_prefix("tree ") {
                         tree = Some(d.to_string());
                     }
@@ -183,7 +186,11 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
             let started = start(&mut client, &egress, o, &lock, &url);
             let ready = started.and_then(|(id, watch)| {
                 builders.push(id);
-                Ok((id, watch, until(&mut client, id, watch, &tag, "ready")?))
+                Ok((
+                    id,
+                    watch,
+                    until(&mut client, id, watch, Some(&tag), "ready")?,
+                ))
             });
             // Its token dies once it is ready, or failed (design D5).
             let ended = proxy.end(&token);
@@ -193,7 +200,7 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
             println!("[rhizo] {tag}: cell {id}, tree {tree}");
             // Frozen where it prints `warm`: its token is dead and its
             // warm-up done (design D5).
-            until(&mut client, id, watch, &tag, "warm")?;
+            until(&mut client, id, watch, Some(&tag), "warm")?;
             if n == 1 {
                 client.call(&Request::Freeze(id))?;
             }

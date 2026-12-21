@@ -91,6 +91,9 @@ fn embed_cells() {
          pub fn find_image(name: &[u8]) -> Option<&'static [u8]> {\n    Some(match name {\n",
     );
     let ktest = std::env::var_os("CARGO_FEATURE_KTEST").is_some();
+    // The static chat agent (800 KiB) only in the control kernel, which
+    // `rhizo chat` starts it in (change `add-cell-modules`).
+    let control = std::env::var_os("CARGO_FEATURE_CONTROL").is_some();
     // Node.js (over 100 MiB) only in the kernels built to run it, whose VMs
     // get the memory it needs (change `add-node-workload`).
     let node = std::env::var_os("CARGO_FEATURE_NODE").is_some();
@@ -99,6 +102,7 @@ fn embed_cells() {
     for name in &names {
         let data = match &from {
             Some(_) if TEST_ONLY.contains(&name.as_str()) && !ktest => Vec::new(),
+            Some(_) if name == "chat" && !control => Vec::new(),
             Some(_) if name == "node-files" && !node => Vec::new(),
             Some(_) if name == "packages-files" && !packages => Vec::new(),
             Some(dir) => {

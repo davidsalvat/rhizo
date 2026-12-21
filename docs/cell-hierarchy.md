@@ -435,9 +435,10 @@ agent ◄── /run/rhizo/chan/np ── child cell (copy of python+numpy templ
   must give the same file tree, and the result is signed after the
   operator reviews it. `pip install` inside an agent stays private to
   that agent's tree.
-- **A small static chat agent**, the default of `rhizo chat` once it
-  exists, talks to the model without CPython, and adds the `python`
-  module only when the model asks it to run a snippet.
+- **A small static chat agent**, the default of `rhizo chat`, talks to
+  the model without CPython, and adds the `python` module only when the
+  model asks it to run a snippet (`--agent python` keeps the CPython
+  agent).
 
 ## Phases
 
