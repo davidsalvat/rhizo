@@ -18,6 +18,9 @@ use rhizo_mm::paging::{EntryFormat, PageFlags, PageSize};
 use rhizo_net::Type;
 
 pub mod frame;
+mod waits;
+
+pub(crate) use waits::{masked, pselect6, rt_sigtimedwait, sleep, suspend};
 
 /// `sa_flags` bits kept (design D3); others are dropped.
 pub(crate) const SA_NOCLDSTOP: u64 = 1;
@@ -463,6 +466,7 @@ pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servic
             return done;
         };
         let Some(sig) = s.deliverable(tid) else {
+            waits::running(s, tid);
             return done;
         };
         let info = s.take(tid, sig).unwrap_or_default();
@@ -503,10 +507,11 @@ fn enter<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     let Some(s) = cell.signals.as_deref() else {
         return Err(BadFrame);
     };
-    let mask = s.mask(tid);
-    let stack = s
-        .thread(tid)
-        .map_or(signals::ThreadSignals::new(tid).stack, |t| t.stack);
+    let thread = s.thread(tid).copied();
+    // After a call that waited with a mask of its own, the frame keeps the
+    // mask from before the call (design D3).
+    let mask = thread.and_then(|t| t.saved).unwrap_or_else(|| s.mask(tid));
+    let stack = thread.map_or(signals::ThreadSignals::new(tid).stack, |t| t.stack);
     let return_page = match arch {
         Arch::Aarch64 if action.flags & SA_RESTORER == 0 => match return_page(cx) {
             Ok(at) => at,
@@ -537,7 +542,10 @@ fn enter<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
             0
         };
     match entry(&mut cell.signals, cx, tid) {
-        Ok(t) => t.mask = (t.mask | blocked) & !UNBLOCKABLE,
+        Ok(t) => {
+            t.mask = (t.mask | blocked) & !UNBLOCKABLE;
+            t.saved = None;
+        }
         Err(_) => return Err(BadFrame),
     }
     if action.flags & SA_RESETHAND != 0
@@ -672,6 +680,20 @@ pub(crate) fn broken_pipe<F, M, T, A: Frames, S: Services>(
 }
 
 /// A signal number from a call: `Ok(None)` for 0 (a check, nothing sent).
+/// A call that sent a signal to the caller's cell ended with `result`: the
+/// waits it ends end (design D6), and the result is stored.
+fn sent<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+    cell: &mut Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    arch: Arch,
+    result: i64,
+) -> Outcome {
+    if result == 0 && cell.threads.len() > 1 {
+        waits::wake_waiters(cell, cx, arch);
+    }
+    done(cell, result)
+}
+
 fn signal_number(sig: u64) -> Result<Option<u8>, i64> {
     match sig {
         0 => Ok(None),
@@ -683,9 +705,10 @@ fn signal_number(sig: u64) -> Result<Option<u8>, i64> {
 /// `kill(pid, sig)`. Only the caller itself is reached so far: its own
 /// number, 0 and its negated number (its process group, the cell alone);
 /// every other number is `ESRCH` (design D3, D8).
-pub(crate) fn kill<F, M, T, A: Frames, S: Services>(
+pub(crate) fn kill<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
+    arch: Arch,
     pid: u64,
     sig: u64,
 ) -> Outcome {
@@ -697,14 +720,15 @@ pub(crate) fn kill<F, M, T, A: Frames, S: Services>(
         Ok(None) => 0,
         Ok(Some(sig)) => post_own(cell, cx, sig, 0, SI_USER).map_or_else(|e| e, |()| 0),
     };
-    done(cell, result)
+    sent(cell, cx, arch, result)
 }
 
 /// `tgkill(tgid, tid, sig)` (`tgid` 0 for `tkill`, which names a thread of
 /// the caller): a thread of the caller's own cell.
-pub(crate) fn tgkill<F, M, T, A: Frames, S: Services>(
+pub(crate) fn tgkill<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
+    arch: Arch,
     tgid: Option<u64>,
     tid: u64,
     sig: u64,
@@ -718,17 +742,18 @@ pub(crate) fn tgkill<F, M, T, A: Frames, S: Services>(
         Ok(None) => 0,
         Ok(Some(sig)) => post_own(cell, cx, sig, tid as u32, SI_TKILL).map_or_else(|e| e, |()| 0),
     };
-    done(cell, result)
+    sent(cell, cx, arch, result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::{DATA, World};
-    use crate::{Arch, Outcome};
+    use crate::{Arch, EINTR, Outcome};
     use rhizo_cell::signals::{
         SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGRTMIN, SIGSTOP, SIGTERM, SIGTRAP, SIGUSR1, SIGUSR2,
     };
+    use rhizo_cell::threads::Wait;
 
     // AArch64 numbers.
     const RT_SIGACTION: u64 = 134;
@@ -1228,5 +1253,303 @@ mod tests {
         act(&mut w, DATA, SIG_IGN, 0, 0, 0);
         w.call(RT_SIGACTION, &[SIGRTMIN.into(), DATA, 0, 8]);
         assert!(w.frames.kernel < queued, "credited when dropped");
+    }
+
+    // Calls that wait (AArch64 numbers).
+    const PIPE2: u64 = 59;
+    const READ: u64 = 63;
+    const NANOSLEEP: u64 = 101;
+    const FUTEX: u64 = 98;
+    const PPOLL: u64 = 73;
+    const RT_SIGSUSPEND: u64 = 133;
+    const RT_SIGTIMEDWAIT: u64 = 137;
+
+    /// A world with a stack, a handler for `SIGUSR1` with `flags`, and a
+    /// second thread; returns the caller's thread and the other one.
+    fn two_threads(flags: u64) -> (World, u32, u32) {
+        let mut w = with_stack(Arch::Aarch64);
+        w.services.return_page = Some(w.frame());
+        handle(&mut w, false, SIGUSR1, flags, 0);
+        let me = w.cell.threads.current().tid;
+        let other = w.call(CLONE, &[0x0005_0f00, 0, 0, 0, 0]).0 as u32;
+        (w, me, other)
+    }
+
+    /// Thread `from` sends `sig` to thread `to` with `tgkill`.
+    fn send(w: &mut World, from: u32, to: u32, sig: u8) -> Outcome {
+        assert!(w.cell.threads.make_current(from));
+        let pid = w.cell.pid;
+        let out = w.call(TGKILL, &[pid.into(), to.into(), sig.into()]);
+        assert_eq!(out.0, 0);
+        out.1
+    }
+
+    /// The thread `tid`'s wait, result and program counter.
+    fn waiting(w: &World, tid: u32) -> (Wait, i64, u64) {
+        let t = w.cell.threads.get(tid).unwrap();
+        (t.wait, t.regs.gpr[0] as i64, t.regs.pc)
+    }
+
+    /// The current thread blocks reading an empty pipe; returns the
+    /// program counter of its call.
+    fn read_empty_pipe(w: &mut World) -> u64 {
+        assert_eq!(w.call(PIPE2, &[DATA + 0x100, 0]).0, 0);
+        let fd = u64::from(u32::from_le_bytes(
+            w.peek(DATA + 0x100, 4).try_into().unwrap(),
+        ));
+        let pc = w.cell.regs().pc;
+        assert_eq!(w.call(READ, &[fd, DATA + 0x200, 8]).1, Outcome::Block);
+        // The harness made it runnable again: it waits, as in the kernel.
+        w.cell.threads.current_mut().wait = Wait::Io { until: None };
+        pc
+    }
+
+    #[test]
+    fn signals_sa_restart_read() {
+        // With SA_RESTART the read is made again after the handler.
+        let (mut w, me, other) = two_threads(SA_RESTART);
+        let pc = read_empty_pipe(&mut w);
+        assert_eq!(send(&mut w, other, me, SIGUSR1), Outcome::Signal);
+        let (wait, _, at) = waiting(&w, me);
+        assert_eq!((wait, at), (Wait::Ready, pc - 4), "at its call again");
+        assert_eq!(w.cell.threads.get(me).unwrap().regs.gpr[8], READ);
+        // Without it, the read returns EINTR past its call.
+        let (mut w, me, other) = two_threads(0);
+        let pc = read_empty_pipe(&mut w);
+        send(&mut w, other, me, SIGUSR1);
+        assert_eq!(waiting(&w, me), (Wait::Ready, -EINTR, pc));
+        // The handler runs when the thread does.
+        assert!(w.cell.threads.make_current(me));
+        assert_eq!(w.deliver(), Delivered::Handler);
+    }
+
+    #[test]
+    fn signals_eintr_nanosleep_with_time_left() {
+        let (mut w, me, other) = two_threads(SA_RESTART);
+        w.poke(DATA, &[10u64.to_le_bytes(), 0u64.to_le_bytes()].concat());
+        w.services.clock = 1_000;
+        assert_eq!(w.call(NANOSLEEP, &[DATA, DATA + 16]).1, Outcome::Block);
+        w.services.clock += 100_000_000;
+        send(&mut w, other, me, SIGUSR1);
+        assert_eq!(waiting(&w, me).0, Wait::Ready);
+        assert_eq!(waiting(&w, me).1, -EINTR, "even with SA_RESTART");
+        assert_eq!(word(&w, DATA + 16), 9, "seconds left");
+        assert_eq!(word(&w, DATA + 24), 900_000_000);
+        // A sleep that ends at its time returns 0, and its record is
+        // cleared when it runs.
+        assert!(w.cell.threads.make_current(me));
+        w.deliver();
+        assert_eq!(w.call(NANOSLEEP, &[DATA, 0]).1, Outcome::Block);
+        w.services.clock += 10_000_000_000;
+        w.cell.threads.next(w.services.clock);
+        assert!(w.cell.threads.make_current(me));
+        assert_eq!(
+            w.cell.threads.current().wait,
+            Wait::Ready,
+            "woken at its time"
+        );
+        assert_eq!(w.cell.regs().gpr[0], 0);
+        w.deliver();
+        let s = w.cell.signals.as_deref().unwrap();
+        assert_eq!(s.thread(me).unwrap().blocking, signals::Blocking::None);
+    }
+
+    #[test]
+    fn signals_futex_wait_eintr() {
+        let (mut w, me, other) = two_threads(SA_RESTART);
+        w.poke(DATA, &7u32.to_le_bytes());
+        assert_eq!(w.call(FUTEX, &[DATA, 128, 7, 0]).1, Outcome::Block);
+        send(&mut w, other, me, SIGUSR1);
+        assert_eq!(waiting(&w, me).0, Wait::Ready);
+        assert_eq!(waiting(&w, me).1, -EINTR);
+    }
+
+    #[test]
+    fn signals_waits_stay_without_a_signal_for_them() {
+        let (mut w, me, other) = two_threads(0);
+        // The caller blocks SIGUSR2: blocked for the waiting thread too, it
+        // stays pending and the wait goes on.
+        w.poke(DATA, &bit(SIGUSR2).to_le_bytes());
+        w.call(RT_SIGPROCMASK, &[0, DATA, 0, 8]);
+        let pc = read_empty_pipe(&mut w);
+        let _ = pc;
+        send(&mut w, other, me, SIGUSR2);
+        assert!(matches!(waiting(&w, me).0, Wait::Io { .. }));
+        // A signal to the cell the caller does not block is the caller's.
+        assert!(w.cell.threads.make_current(other));
+        assert_eq!(raise(&mut w, false, SIGUSR1), Outcome::Signal);
+        assert!(matches!(waiting(&w, me).0, Wait::Io { .. }));
+        // One the caller blocks goes to the waiting thread.
+        w.poke(DATA, &bit(SIGUSR1).to_le_bytes());
+        w.call(RT_SIGPROCMASK, &[0, DATA, 0, 8]);
+        w.cell.signals.as_deref_mut().unwrap().pending = 0;
+        raise(&mut w, false, SIGUSR1);
+        assert_eq!(waiting(&w, me).0, Wait::Ready);
+        assert_eq!(waiting(&w, me).1, -EINTR);
+    }
+
+    #[test]
+    fn signals_sigsuspend_and_pending() {
+        for arch in [Arch::Aarch64, Arch::X86_64] {
+            let x86 = arch == Arch::X86_64;
+            let mut w = with_stack(arch);
+            w.services.return_page = Some(w.frame());
+            handle(&mut w, x86, SIGUSR1, 0, 0);
+            // Blocked, raised: pending, no handler.
+            w.poke(DATA, &bit(SIGUSR1).to_le_bytes());
+            let mask_call = if x86 { 14 } else { RT_SIGPROCMASK };
+            w.call(mask_call, &[0, DATA, 0, 8]);
+            assert_eq!(raise(&mut w, x86, SIGUSR1), Outcome::Resume);
+            assert_eq!(w.deliver(), Delivered::Nothing);
+            // sigsuspend with an empty mask takes it at once.
+            w.poke(DATA, &0u64.to_le_bytes());
+            let suspend = if x86 { 130 } else { RT_SIGSUSPEND };
+            assert_eq!(w.call(suspend, &[DATA, 8]), (-EINTR, Outcome::Signal));
+            let tid = w.cell.threads.current().tid;
+            assert_eq!(w.deliver(), Delivered::Handler);
+            if x86 {
+                w.cell.regs_mut().sp += 8;
+            }
+            w.call(if x86 { 15 } else { 139 }, &[]);
+            let s = w.cell.signals.as_deref().unwrap();
+            assert_eq!(s.mask(tid), bit(SIGUSR1), "{arch:?}: the mask from before");
+            assert_eq!(s.thread(tid).unwrap().saved, None);
+            // Nothing pending: it waits, with no deadline.
+            assert_eq!(w.call(suspend, &[DATA, 8]).1, Outcome::Block);
+            assert_eq!(w.cell.threads.current().wait, Wait::Sleep(u64::MAX));
+            assert_eq!(w.call(suspend, &[DATA, 4]).0, -EINVAL);
+        }
+        // pause (x86_64): the same, with the thread's own mask.
+        let mut w = with_stack(Arch::X86_64);
+        handle(&mut w, true, SIGUSR1, 0, 0);
+        assert_eq!(w.call(34, &[]), (-EINTR, Outcome::Block));
+        assert_eq!(w.cell.threads.current().wait, Wait::Sleep(u64::MAX));
+    }
+
+    #[test]
+    fn signals_sigsuspend_woken_by_another_thread() {
+        let (mut w, me, other) = two_threads(0);
+        w.poke(DATA, &bit(SIGUSR2).to_le_bytes());
+        assert_eq!(w.call(RT_SIGSUSPEND, &[DATA, 8]).1, Outcome::Block);
+        send(&mut w, other, me, SIGUSR1);
+        assert_eq!(waiting(&w, me).0, Wait::Ready);
+        assert_eq!(waiting(&w, me).1, -EINTR);
+        assert!(w.cell.threads.make_current(me));
+        assert_eq!(w.deliver(), Delivered::Handler);
+        w.call(139, &[]);
+        let s = w.cell.signals.as_deref().unwrap();
+        assert_eq!(s.mask(me), 0, "the mask from before the call");
+    }
+
+    #[test]
+    fn signals_sigtimedwait() {
+        let (mut w, me, other) = two_threads(0);
+        handle(&mut w, false, SIGUSR2, 0, 0);
+        assert!(w.cell.threads.make_current(me));
+        w.poke(DATA, &bit(SIGUSR2).to_le_bytes());
+        w.call(RT_SIGPROCMASK, &[0, DATA, 0, 8]);
+        // A zero timeout with nothing pending: EAGAIN.
+        w.poke(DATA + 0x40, &[0u8; 16]);
+        assert_eq!(
+            w.call(RT_SIGTIMEDWAIT, &[DATA, DATA + 0x100, DATA + 0x40, 8])
+                .0,
+            -EAGAIN
+        );
+        // It waits for SIGUSR2; another thread sends it.
+        assert_eq!(
+            w.call(RT_SIGTIMEDWAIT, &[DATA, DATA + 0x100, 0, 8]).1,
+            Outcome::Block
+        );
+        assert_eq!(
+            send(&mut w, other, me, SIGUSR2),
+            Outcome::Resume,
+            "no handler"
+        );
+        assert_eq!(waiting(&w, me).0, Wait::Ready);
+        assert_eq!(waiting(&w, me).1, i64::from(SIGUSR2));
+        let info = w.peek(DATA + 0x100, 24);
+        assert_eq!(
+            i32::from_le_bytes(info[..4].try_into().unwrap()),
+            i32::from(SIGUSR2)
+        );
+        assert_eq!(
+            i32::from_le_bytes(info[8..12].try_into().unwrap()),
+            SI_TKILL
+        );
+        assert_eq!(
+            w.cell.signals.as_deref().unwrap().pending_for(me),
+            0,
+            "taken"
+        );
+        assert!(w.cell.threads.make_current(me));
+        assert_eq!(w.deliver(), Delivered::Nothing);
+        // Already pending: taken at once.
+        let pid = w.cell.pid;
+        w.call(TGKILL, &[pid.into(), me.into(), SIGUSR2.into()]);
+        assert_eq!(
+            w.call(RT_SIGTIMEDWAIT, &[DATA, 0, 0, 8]).0,
+            i64::from(SIGUSR2)
+        );
+        // A timeout: EAGAIN when the thread wakes at its time.
+        w.poke(
+            DATA + 0x40,
+            &[1u64.to_le_bytes(), 0u64.to_le_bytes()].concat(),
+        );
+        assert_eq!(
+            w.call(RT_SIGTIMEDWAIT, &[DATA, 0, DATA + 0x40, 8]).1,
+            Outcome::Block
+        );
+        assert_eq!(w.cell.threads.current().regs.gpr[0] as i64, -EAGAIN);
+        // A handled signal outside the set ends the wait with EINTR.
+        assert_eq!(w.call(RT_SIGTIMEDWAIT, &[DATA, 0, 0, 8]).1, Outcome::Block);
+        send(&mut w, other, me, SIGUSR1);
+        assert_eq!(waiting(&w, me).1, -EINTR);
+    }
+
+    #[test]
+    fn signals_ppoll_mask() {
+        let (mut w, me, other) = two_threads(0);
+        w.poke(DATA, &bit(SIGUSR1).to_le_bytes());
+        w.call(RT_SIGPROCMASK, &[0, DATA, 0, 8]);
+        assert_eq!(w.call(PIPE2, &[DATA + 0x100, 0]).0, 0);
+        let fd = u64::from(u32::from_le_bytes(
+            w.peek(DATA + 0x100, 4).try_into().unwrap(),
+        ));
+        w.poke(
+            DATA + 0x200,
+            &[fd.to_le_bytes()[..4].to_vec(), vec![1, 0, 0, 0]].concat(),
+        );
+        w.poke(DATA + 0x300, &0u64.to_le_bytes());
+        let pc = w.cell.regs().pc;
+        let ppoll = [DATA + 0x200, 1, 0, DATA + 0x300, 8];
+        assert_eq!(w.call(PPOLL, &ppoll).1, Outcome::Block);
+        w.cell.threads.current_mut().wait = Wait::Io { until: None };
+        let s = w.cell.signals.as_deref().unwrap();
+        assert_eq!(
+            (s.mask(me), s.thread(me).unwrap().saved),
+            (0, Some(bit(SIGUSR1)))
+        );
+        send(&mut w, other, me, SIGUSR1);
+        assert_eq!(waiting(&w, me), (Wait::Ready, -EINTR, pc));
+        assert!(w.cell.threads.make_current(me));
+        assert_eq!(w.deliver(), Delivered::Handler);
+        w.call(139, &[]);
+        assert_eq!(w.cell.signals.as_deref().unwrap().mask(me), bit(SIGUSR1));
+        // Pending and unblocked by the call's mask: EINTR at once.
+        w.call(TGKILL, &[w.cell.pid.into(), me.into(), SIGUSR1.into()]);
+        assert_eq!(w.call(PPOLL, &ppoll), (-EINTR, Outcome::Signal));
+        // A call that does not wait puts the mask back.
+        w.deliver();
+        w.call(139, &[]);
+        assert_eq!(
+            w.call(PPOLL, &[DATA + 0x200, 1, DATA + 0x380, DATA + 0x300, 8])
+                .0,
+            0
+        );
+        assert_eq!(w.cell.signals.as_deref().unwrap().mask(me), bit(SIGUSR1));
+        assert_eq!(
+            w.call(PPOLL, &[DATA + 0x200, 1, 0, DATA + 0x300, 4]).0,
+            -EINVAL
+        );
     }
 }

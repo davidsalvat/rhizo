@@ -636,3 +636,24 @@ Task 2.2:
   reads address 0 with `faulthandler._read_null()`. The cell ends with
   `Ending::Signal(11)`: `faulthandler` restores the default action and
   raises the signal again.
+
+Task 2.3:
+
+- A signal sent to the cell ends another thread's wait only when the
+  sender blocks it. Otherwise the sender takes it, as D4 chooses the
+  current thread first. A signal sent to a thread ends that thread's wait.
+- With `SA_RESTART`, these calls are made again: `read`, `readv`, `write`,
+  `writev`, `pread64`, `pwrite64`, `recvfrom`, `recvmsg`, `sendto`,
+  `sendmsg`, `accept` and `accept4`. Every other call waiting on
+  descriptors returns `EINTR`, `connect` included.
+- `ppoll`, `pselect6`, `epoll_pwait`, `rt_sigsuspend` and
+  `rt_sigtimedwait` return `EINTR` at once, without polling, when a
+  handled signal they unblock is already pending.
+- A sleep with no deadline (`Wait::Sleep(u64::MAX)`) reports none to the
+  scheduler. Instantiating a template does not end it, unlike a sleep
+  with a deadline.
+- When a thread runs again, the wait it was in is over. Its saved mask
+  comes back then, unless a handler's frame took it.
+- The test program checks `si_pid` rather than `si_code` for a signal
+  sent with `pthread_kill`. The Linux host that checks it reported
+  `SI_USER`, where Rhizo gives `SI_TKILL`.

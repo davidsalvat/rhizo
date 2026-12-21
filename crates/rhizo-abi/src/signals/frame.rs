@@ -75,7 +75,7 @@ fn half(buf: &[u8], at: usize) -> u32 {
 /// `siginfo_t`, 128 bytes: `si_signo`, `si_errno`, `si_code`, then from
 /// byte 16 `si_addr` for a fault, or `si_pid`, `si_uid` (and `si_value`
 /// at 24 for a real-time signal).
-fn siginfo(buf: &mut [u8], at: usize, sig: u8, info: &Info) {
+pub(crate) fn siginfo(buf: &mut [u8], at: usize, sig: u8, info: &Info) {
     put(buf, at, &i32::from(sig).to_le_bytes());
     put(buf, at + 8, &info.code.to_le_bytes());
     let fault = matches!(sig, SIGSEGV | SIGBUS | SIGILL | SIGFPE | SIGTRAP) && info.code > 0;

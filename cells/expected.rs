@@ -145,6 +145,15 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
         Ending::Exit(0),
     ),
     (
+        "waits",
+        "restart ok\n\
+         nanosleep ok\n\
+         futex and poll ok\n\
+         suspend ok\n\
+         timedwait ok\n",
+        Ending::Exit(0),
+    ),
+    (
         "libc_threads",
         "ready\n\
          pool: 500500 2001000 4501500\n\
