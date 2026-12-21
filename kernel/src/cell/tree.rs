@@ -451,6 +451,7 @@ impl Host {
     fn end_suspended(&mut self, at: usize) {
         let id = self.suspended[at];
         self.unsuspend(at);
+        self.forget_signals(id);
         self.cell_left(id, Ending::Killed);
         self.ends.push(id);
     }
@@ -474,6 +475,7 @@ impl Host {
                 self.cell_left(gone, Ending::Killed);
                 if let Some(at) = self.suspended.iter().position(|&s| s == gone) {
                     self.unsuspend(at);
+                    self.forget_signals(gone);
                     self.finished.push(Finished {
                         id: gone,
                         ending: Ending::Killed,

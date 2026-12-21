@@ -1,6 +1,6 @@
 //! Signals inside a cell (change `add-signals`): handlers entered and
 //! returned from through glibc, default actions ending the cell, faults
-//! and `SIGPIPE` raised by the kernel.
+//! and `SIGPIPE` raised by the kernel; and signals between cells.
 
 use super::*;
 
@@ -19,6 +19,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(sigsuspend_and_pending),
     ktest_case!(sigtimedwait),
     ktest_case!(waits_end_as_on_linux),
+    ktest_case!(signal_between_cells),
+    ktest_case!(signal_to_suspended_cell),
 ];
 
 /// One part of `cells/c/signals.c`, alone in its cell: how it ended and
@@ -148,4 +150,66 @@ fn sigtimedwait() {
 /// the output Linux gives (`cells/expected.rs`).
 fn waits_end_as_on_linux() {
     run_expected("waits");
+}
+
+/// A `peers target` cell placed under a `peers send 2` cell, once its
+/// handler is in: the target's number in the sender's domain is 2. The
+/// sender waits after sending, to be killed: its children end with it.
+fn sender_and_target(host: &mut Host) -> (u32, u32) {
+    let target = spawn(host, "peers", &[b"target"]);
+    while host.output(target) != Some(b"ready\n") {
+        host.step();
+    }
+    let sender = spawn(host, "peers", &[b"send", b"2"]);
+    let quota = rhizo_cell::quota::Quota {
+        memory: 64 << 20,
+        ..rhizo_cell::quota::Quota::DEFAULT
+    };
+    assert!(host.set_limits(sender, quota, 1), "a budget");
+    let spec = rhizo_cap::Spec {
+        limits: rhizo_cap::Limits {
+            memory: 24 << 20,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells: 0,
+        },
+        ..rhizo_cap::Spec::default()
+    };
+    host.place(target, sender, spec, 0)
+        .expect("placed under the sender");
+    (sender, target)
+}
+
+/// What the sender prints: its child reached, and a number no cell has
+/// refused.
+const SENT: &str = "kill 2: 0 errno 0\nkill 42: -1 errno 3\n";
+
+/// A cell sends `SIGTERM` to its child, whose handler gets the sender's
+/// number and `SI_USER`; the child's own `kill` of its parent, on which it
+/// holds no handle, is `ESRCH` (spec `linux-abi`, "A child signalled by
+/// its parent" and "Parent out of reach").
+fn signal_between_cells() {
+    let mut host = Host::new();
+    let (sender, target) = sender_and_target(&mut host);
+    host.run(|h| h.finished(target).is_some());
+    assert_eq!(host.output(sender), Some(SENT.as_bytes()));
+    assert!(host.kill(sender));
+    let out = "ready\nSIGTERM from 1 code 0\nkill parent: -1 errno 3\n";
+    assert_eq!(ended(&host, target), (Ending::Exit(0), out.into()));
+}
+
+/// A signal sent to a suspended cell waits for its resume, and is posted
+/// then (design D8). Until signal state is in snapshots (task 4.1) the
+/// resumed cell has no handler: `SIGTERM` ends it.
+fn signal_to_suspended_cell() {
+    let mut host = Host::new();
+    let (sender, target) = sender_and_target(&mut host);
+    let snapshot = host.suspend(target).expect("suspend");
+    host.run(|h| h.output(sender) == Some(SENT.as_bytes()));
+    let resumed = host
+        .resume(snapshot, Resume::Eager, true, false)
+        .expect("resume");
+    host.run(|h| h.finished(resumed).is_some());
+    assert_eq!(ended(&host, resumed), (Ending::Signal(15), "".into()));
+    assert!(host.kill(sender));
 }

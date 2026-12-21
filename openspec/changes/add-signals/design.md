@@ -5,7 +5,7 @@ are the second and build on this one. The coordinator decided:
 
 1. Signals and processes are reinterpreted natively, not copied from
    Linux's model of users and process tables.
-2. Snapshot format version 19 is this change's (version 22 is the
+2. Snapshot format version 20 is this change's (version 22 is the
    processes'); no other number is used.
 3. The control protocol gets no new version: additions are optional
    trailing fields of version 6, which a version-5 frame cannot carry
@@ -361,15 +361,21 @@ signal record says which call it is.
    target and signal number, so the table cannot grow by repetition.
    Real-time signals are queued up to 64 per target, then `EAGAIN`. The
    table holds at most 4096 notices in all (`EAGAIN` past it).
-4. **The host posts them** in `Host::collect` (hook H1 of D10): for each
+4. **The host posts them** from `Host::serve_notices` (hook H1 of D10,
+   see As built): for each
    notice, `with_live(target)` puts the signal into the target's record
    (creating it, charged to the target) and, if a thread waits in a way
    the signal ends (D6), makes it runnable and files it again; the slice
    that runs it delivers it (D4, 2). A target running on another CPU is
    taken back at the end of its slice by `take_cell`, as for any host
    operation. A suspended target keeps standard signals as a pending set
-   in the host's record of it, applied at its resume, and `SIGKILL` ends
-   it as `rhizo kill` does. A target that ended is skipped.
+   in the host's record of it, one per thread named (0 for the cell) and
+   signal, applied at its resume. Real-time signals to a suspended
+   target are dropped, although the sender's call returned 0. `SIGKILL` waits
+   there as the others do and ends the cell at its resume: the host holds
+   no snapshot to drop, the control kernel does. Once the host tells the
+   control kernel (task 3.2), `SIGKILL` ends a suspended cell at once, as
+   `rhizo kill` does. A target that ended is skipped.
 
 `siginfo_t` says nothing of another domain: `si_pid` is the sender's
 number when sender and target share a domain, and 0 otherwise; `si_uid`
@@ -456,19 +462,19 @@ them):
   `RtSigaction`/`RtSigprocmask`/`Sigaltstack` now calling the new module
   instead of zeroing.
 - `crates/rhizo-cap/src/grants.rs`: `Rights::SIGNAL` and `TO_CELL`.
-- `crates/rhizo-snapshot`: version 19 (D11).
+- `crates/rhizo-snapshot`: version 20 (D11).
 - `crates/rhizo-control/src/lib.rs`: the two trailing bytes (D9).
 
-## D11. Snapshots, copies and resume (format version 19)
+## D11. Snapshots, copies and resume (format version 20)
 
-Version 19 adds, after each thread's record, a flag byte and, when set,
+Version 20 adds, after each thread's record, a flag byte and, when set,
 the thread's signal entry (mask, pending, alternate stack, the saved
 mask and the blocking call's record); and after the threads, a flag byte
 and, when set, the cell's actions, pending set, standard infos, queued
 real-time signals, and the timer as **time left** and interval (as
 deadlines become time left, `crates/rhizo-snapshot/src/lib.rs`). The
 host-held pending set of a suspended cell (D8) goes into its snapshot
-when it is saved. The upgrade step from the version before it (18) adds both flags as 0 (no
+when it is saved. The upgrade step from the version before it (19) adds both flags as 0 (no
 signal state). Decoding refuses a handler or restorer outside the lower
 half, a queue past 64, signal numbers outside 1–64, and masks that block
 `SIGKILL` or `SIGSTOP`.
@@ -484,11 +490,11 @@ What copies keep:
 - The AArch64 return page is mapped again, never recorded.
 
 The version number is the coordinator's (decided by the coordinator).
-The reserved numbers are 18 `add-cpu-profile` (W11), 19 this change, 20
-`incremental-suspend`'s difference files, 21 budgets, 22
+The reserved numbers are 18 `add-cpu-profile` (W11), 19
+`incremental-suspend`'s difference files, 20 this change, 21 budgets, 22
 `add-cell-processes`, 23 volumes. Each upgrade is one step from the
-version before it, so version 19's step reads version 18 (CPU
-profiles), whatever 18 holds. The coordinator may renumber at merge
+version before it, so version 20's step reads version 19
+(difference files), whatever 19 holds. The coordinator may renumber at merge
 time if another reserved version lands first; the step then follows
 the new number, and nothing else in this design changes.
 
@@ -553,8 +559,8 @@ signal can carry between cells that may already signal each other
   offsets, written out in the tests), `rt_sigreturn` sanitising, and a
   property test: any frame the builder writes, `rt_sigreturn` loads
   back to the same registers.
-- Host tests in `rhizo-snapshot` (`version_18_file_upgrades`, a
-  recorded version-18 file; signal state round trip).
+- Host tests in `rhizo-snapshot` (`version_19_file_upgrades`, a
+  recorded version-19 file; signal state round trip).
 - In-kernel tests in `kernel/src/tests/signals.rs` (new area file):
   `raise_runs_the_handler`, `sigaltstack_handler`, `sa_restart_read`,
   `eintr_nanosleep`, `sigsuspend_and_pending`, `sigtimedwait`,
@@ -570,8 +576,8 @@ signal can carry between cells that may already signal each other
 
 ## Decided by the coordinator
 
-1. **Snapshot versions**: 19 is this change's, one step from the
-   version before it (18, `add-cpu-profile`); the coordinator may
+1. **Snapshot versions**: 20 is this change's, one step from the
+   version before it (19, `incremental-suspend`'s difference files); the coordinator may
    renumber at merge time if another reserved version lands first
    (D11).
 2. **Ctrl-C in `rhizo attach`** sends `SIGINT` to the attached cell's
@@ -657,3 +663,55 @@ Task 2.3:
 - The test program checks `si_pid` rather than `si_code` for a signal
   sent with `pthread_kill`. The Linux host that checks it reported
   `SI_USER`, where Rhizo gives `SI_TKILL`.
+
+Task 2.4 (decided by the coordinator):
+
+- Three stacked pull requests:
+  1. hook H1;
+  2. signals between cells by number: resolution, the notice table,
+     posting, suspended targets and `siginfo_t`;
+  3. `pidfd_send_signal`, with `signal_through_a_grant`. Task 2.4 is
+     ticked in the third.
+- A signal-only handle has no observe or input channel to open, so its
+  descriptor is `open(entry, O_PATH)`. `read` and `write` on it return
+  `EBADF`, and `pidfd_send_signal` works on it. Until format version 20
+  (task 4.1) it has no snapshot record: saving or suspending a cell that
+  holds one is refused with a clear error, never dropped, and a fork
+  shares it in memory as any descriptor. Task 4.1 adds its record to
+  the version-20 files section and removes the refusal.
+- `SIGKILL` to a suspended cell waits like the other standard signals
+  (see D8, 4).
+- Snapshot versions swapped (decided by the coordinator): `diff-save`
+  (`incremental-suspend`'s difference files) takes version 19, and this
+  change's becomes version 20, one step from 19. Design, tasks, proposal
+  and the `snapshots` delta now say 20.
+- The host takes a live target out of the scheduler for each notice
+  (`take_cell`) and files it again, runnable if a thread of it can run
+  now: a thread the signal woke, or one already running.
+- Hook H1 is not in `Host::collect`. There, its one test cost x86_64's
+  FP switch 5 instructions (`cell.switch_fp_insns`, past the 2% gate, as
+  main had drifted +1.8% already). A sender of notices raises `ASKED`
+  too, as a request on a kernel endpoint does, and
+  `Host::serve_requests`, already cold, looks at `NOTICES` first. The
+  host's loop tests one flag, `host.rs` is untouched, and the boot CPU
+  looks before it waits as for requests. Every instruction count is
+  main's.
+- The notice table is a `Global` of its own. Senders take it under the
+  sockets' lock; the host takes it alone.
+- `tgkill` to another cell names a thread of that cell. The sender cannot
+  see that cell's threads, so a signal for a thread it does not have is
+  dropped when the host posts it, not refused with `ESRCH`. A real-time
+  signal past the target's own queue is dropped the same way.
+- A suspended target holds one standard signal per thread named and
+  signal, as the notice table coalesces them: a `tgkill` to one thread
+  is kept beside the same signal for another thread or for the cell.
+  Real-time signals to a suspended target are dropped although `kill`
+  returned 0, as the sender cannot tell a suspended cell from a running
+  one (D8, the rejected refusal), and the host's pending set has no
+  queue for them.
+- `kill(-N)` for another cell's number reaches that cell, its process
+  group being the cell alone. `kill(-1)` is `ESRCH`.
+- Until task 4.1, a resumed cell has no signal record. A signal held
+  for it therefore takes its default action: `signal_to_suspended_cell`
+  sees `SIGTERM` end the resumed cell, and 4.1 turns that test into a
+  handler running.

@@ -173,6 +173,10 @@ impl rhizo_abi::Sockets for CallNet {
         HANDLES.store(true, Ordering::Relaxed);
         OBSERVED.store(true, Ordering::Relaxed);
     }
+
+    fn notify(&mut self, notice: rhizo_cell::signals::Notice) -> bool {
+        signals::notify(notice)
+    }
 }
 
 /// After a call of a cell that reached the sockets (`net`, with the grant

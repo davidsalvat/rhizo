@@ -93,6 +93,8 @@ pub(crate) struct World {
     /// The cell tree and grant table the kernel keeps beside the sockets.
     pub(crate) tree: rhizo_cap::Tree,
     pub(crate) grants: rhizo_cap::Grants,
+    /// Signals for other cells the kernel would post.
+    pub(crate) notices: rhizo_cell::signals::Notices,
     pub(crate) pages: PageCache,
     /// Keeps the cell's write-or-execute ranges, and backs their pages
     /// for system calls when told to, as the kernel's pager does.
@@ -105,13 +107,14 @@ pub(crate) struct World {
     pub(crate) used_net: bool,
 }
 
-/// The sockets, noting whether a call reached them, with the tree and the
-/// grants.
+/// The sockets, noting whether a call reached them, with the tree, the
+/// grants and the notices.
 struct Noting<'a>(
     &'a mut rhizo_net::Net,
     &'a mut bool,
     &'a rhizo_cap::Tree,
     &'a mut rhizo_cap::Grants,
+    &'a mut rhizo_cell::signals::Notices,
 );
 
 impl Sockets for Noting<'_> {
@@ -130,6 +133,9 @@ impl Sockets for Noting<'_> {
     /// As the kernel does, without its framing of each piece.
     fn output(&mut self, cell: u32, bytes: &[u8]) {
         self.0.tell(cell, bytes);
+    }
+    fn notify(&mut self, notice: rhizo_cell::signals::Notice) -> bool {
+        self.4.push(notice).is_ok()
     }
 }
 
@@ -161,6 +167,7 @@ impl World {
             net: rhizo_net::Net::new(),
             tree: rhizo_cap::Tree::new(),
             grants: rhizo_cap::Grants::new(),
+            notices: rhizo_cell::signals::Notices::new(),
             pages: PageCache::new(64),
             pager: Ranges::default(),
             deadline: None,
@@ -200,6 +207,7 @@ impl World {
                 &mut self.used_net,
                 &self.tree,
                 &mut self.grants,
+                &mut self.notices,
             ),
             deadline: self.deadline.take(),
             pager: &mut self.pager,
@@ -245,12 +253,36 @@ impl World {
                 &mut self.used_net,
                 &self.tree,
                 &mut self.grants,
+                &mut self.notices,
             ),
             deadline: None,
             pager: &mut self.pager,
             pages: &mut self.pages,
         };
         self.abi.deliver(&mut self.cell, &mut cx)
+    }
+
+    /// Posts a signal from another cell (see [`Abi::notice`]).
+    pub(crate) fn notice(&mut self, notice: rhizo_cell::signals::Notice) -> bool {
+        let mut cx = Context {
+            pt: self.pt(),
+            mem: &mut self.mem,
+            tlb: &mut self.tlb,
+            frames: &mut self.frames,
+            services: &mut self.services,
+            fs: &mut self.fs,
+            net: &mut Noting(
+                &mut self.net,
+                &mut self.used_net,
+                &self.tree,
+                &mut self.grants,
+                &mut self.notices,
+            ),
+            deadline: None,
+            pager: &mut self.pager,
+            pages: &mut self.pages,
+        };
+        self.abi.notice(&mut self.cell, &mut cx, notice)
     }
 
     /// A fault of the current thread raising `sig` (see [`Abi::fault`]).
@@ -272,6 +304,7 @@ impl World {
                 &mut self.used_net,
                 &self.tree,
                 &mut self.grants,
+                &mut self.notices,
             ),
             deadline: None,
             pager: &mut self.pager,

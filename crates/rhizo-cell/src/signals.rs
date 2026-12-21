@@ -397,6 +397,68 @@ impl Signals {
     }
 }
 
+/// Most notices between cells waiting for the host in all (design D8;
+/// `EAGAIN` past it).
+pub const NOTICES_MAX: usize = 4096;
+
+/// A signal one cell sent another, waiting for the host to post it into
+/// the target's record (design D8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Notice {
+    /// The target's identifier in the cell tree.
+    pub target: u32,
+    /// The thread it was sent to, 0 for the cell.
+    pub tid: u32,
+    pub sig: u8,
+    pub info: Info,
+}
+
+/// The notices between cells waiting for the host, bounded (design D8):
+/// a standard signal already waiting for the same target and thread
+/// coalesces with it, at most [`RT_QUEUED_MAX`] real-time ones wait per
+/// target and at most [`NOTICES_MAX`] in all.
+#[derive(Debug, Default)]
+pub struct Notices(Vec<Notice>);
+
+impl Notices {
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Files `n`; `Err(Full::Queue)` past a bound.
+    pub fn push(&mut self, n: Notice) -> Result<(), Full> {
+        let same_target = |m: &&Notice| m.target == n.target;
+        if realtime(n.sig) {
+            let queued = self
+                .0
+                .iter()
+                .filter(same_target)
+                .filter(|m| realtime(m.sig))
+                .count();
+            if queued >= RT_QUEUED_MAX {
+                return Err(Full::Queue);
+            }
+        } else if let Some(m) = self
+            .0
+            .iter_mut()
+            .find(|m| m.target == n.target && m.tid == n.tid && m.sig == n.sig)
+        {
+            m.info = n.info;
+            return Ok(());
+        }
+        if self.0.len() >= NOTICES_MAX {
+            return Err(Full::Queue);
+        }
+        self.0.push(n);
+        Ok(())
+    }
+
+    /// Every notice waiting, oldest first; none wait after.
+    pub fn take(&mut self) -> Vec<Notice> {
+        core::mem::take(&mut self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,5 +592,37 @@ mod tests {
             "its entry and queued signal gone"
         );
         assert_eq!(s.remove_thread(4), 0);
+    }
+
+    fn notice(target: u32, sig: u8, pid: u32) -> Notice {
+        Notice {
+            target,
+            tid: 0,
+            sig,
+            info: from(pid),
+        }
+    }
+
+    #[test]
+    fn signals_notices_coalesce_and_stay_bounded() {
+        let mut n = Notices::new();
+        for pid in 1..=3 {
+            n.push(notice(7, SIGUSR1, pid)).unwrap();
+        }
+        n.push(notice(8, SIGUSR1, 1)).unwrap();
+        for _ in 0..RT_QUEUED_MAX {
+            n.push(notice(7, SIGRTMIN, 1)).unwrap();
+        }
+        assert_eq!(n.push(notice(7, SIGRTMIN + 1, 1)), Err(Full::Queue));
+        n.push(notice(8, SIGRTMIN, 1)).unwrap();
+        let all = n.take();
+        assert_eq!(all.len(), 2 + RT_QUEUED_MAX + 1);
+        assert_eq!(all[0], notice(7, SIGUSR1, 3), "the newest information");
+        assert!(n.take().is_empty());
+        for t in 0..NOTICES_MAX as u32 {
+            n.push(notice(t, SIGTERM, 1)).unwrap();
+        }
+        assert_eq!(n.push(notice(u32::MAX, SIGTERM, 1)), Err(Full::Queue));
+        n.push(notice(0, SIGTERM, 2)).unwrap();
     }
 }

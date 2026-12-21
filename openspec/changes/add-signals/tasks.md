@@ -5,7 +5,7 @@ Phase 1 is library code tested on the host; phases 2 to 4 need it;
 phase 5 comes last. Hotspot files (`AGENTS.md`, "Working with many
 PRs") are touched only where a task says so: `kernel/src/cell/host.rs`
 in 2.4 (hook H1 of design D10), `bench/baseline.json` in 5.2,
-`docs/security.md` in 5.3. Snapshot format version 19 is reserved for
+`docs/security.md` in 5.3. Snapshot format version 20 is reserved for
 this change (task 4.1).
 
 ## 0. Design
@@ -30,11 +30,11 @@ this change (task 4.1).
 ## 3. Timers and the host
 
 - [ ] 3.1 The cell's timer: `setitimer`, `getitimer`, `alarm` on x86_64, re-arming, a template copy's timer due at once (design D3, D7, D11); verify the in-kernel `alarm_and_itimer` (a sleeping cell woken by its timer, a busy one interrupted within a tick) on both architectures, and CPython's `signal.alarm` and `signal.setitimer` in the CPython test cell with CPython built
-- [ ] 3.2 The host: the optional trailing bytes of `kill` and `ended` in protocol version 6, `rhizo kill --signal [--tree]`, Ctrl-C and Ctrl-\ in `rhizo attach` to the cell's process group and Ctrl-] to detach, named in `rhizo attach --help`, host signals in the audit log (design D9); verify `cargo test -p rhizo-control kill_signal` (round trip, absent byte, `Error::Version` for version 5), `cargo test -p rhizo-cli attach_signals` (keys to requests, Ctrl-] detaching without a signal, the help text), and the `control` test step (`rhizo kill --signal TERM` of a cell with a handler, then of one without)
+- [ ] 3.2 The host: the optional trailing bytes of `kill` and `ended` in protocol version 6, `rhizo kill --signal [--tree]`, Ctrl-C and Ctrl-\ in `rhizo attach` to the cell's process group and Ctrl-] to detach, named in `rhizo attach --help`, host signals in the audit log, and the host telling the control kernel so `SIGKILL` to a suspended cell ends it at once (design D8, D9); verify `cargo test -p rhizo-control kill_signal` (round trip, absent byte, `Error::Version` for version 5), `cargo test -p rhizo-cli attach_signals` (keys to requests, Ctrl-] detaching without a signal, the help text), and the `control` test step (`rhizo kill --signal TERM` of a cell with a handler, then of one without)
 
 ## 4. Snapshots
 
-- [ ] 4.1 Snapshot format version 19: per-thread and per-cell signal state, the timer as time left, the host-held pending set of a suspended cell, the checks of decoding, the upgrade step from the version before it (18, `add-cpu-profile`) and a recorded file of that version (design D11); verify `cargo test -p rhizo-snapshot signals` and `version_18_file_upgrades`, and the in-kernel `signal_state_across_suspend` (pending signal, handlers, timer; eager and lazy resume, a snapshot file loaded) on both architectures
+- [ ] 4.1 Snapshot format version 20: per-thread and per-cell signal state, the timer as time left, the host-held pending set of a suspended cell, the checks of decoding, the upgrade step from the version before it (19, `incremental-suspend`'s difference files) and a recorded file of that version (design D11); verify `cargo test -p rhizo-snapshot signals` and `version_19_file_upgrades`, and the in-kernel `signal_state_across_suspend` (pending signal, handlers, timer; eager and lazy resume, a snapshot file loaded) on both architectures
 
 ## 5. Benchmarks and documents
 

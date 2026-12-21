@@ -84,6 +84,9 @@ pub struct Host {
     /// stay charged to their reservation (design D4): the cell, and what
     /// its limit left unused when it was suspended.
     pub(super) held_aside: Vec<(u32, u64)>,
+    /// Signals sent to suspended cells (design D8 of `add-signals`):
+    /// standard ones, one per cell and signal, posted at their resume.
+    pub(super) held_signals: Vec<rhizo_cell::signals::Notice>,
     /// Templates published, and dropped ones still shared (design D21 of
     /// `add-cell-hierarchy`).
     pub(super) published: Published,
@@ -151,6 +154,7 @@ impl Host {
             settling: false,
             reserved: rhizo_cap::Limits::ZERO,
             held_aside: Vec::new(),
+            held_signals: Vec::new(),
             published: Published::default(),
         }
     }

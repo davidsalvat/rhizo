@@ -511,6 +511,13 @@ pub trait Sockets {
     /// (`rhizo_net::Net::hold`): [`output`](Self::output) has somewhere to
     /// go from now on.
     fn observing(&mut self) {}
+    /// A signal for another cell (change `add-signals`, design D8), filed
+    /// for the kernel to post: whether it was (`false` past the bounds of
+    /// `rhizo_cell::signals::Notices`, or where the kernel keeps none).
+    fn notify(&mut self, notice: rhizo_cell::signals::Notice) -> bool {
+        let _ = notice;
+        false
+    }
 }
 
 /// Moves the input waiting for cell `cell` in endpoints the kernel holds
@@ -736,6 +743,24 @@ impl Abi {
         S: Services,
     {
         signals::deliver(cell, cx, self.arch)
+    }
+
+    /// Posts a signal another cell or the host sent `cell` (change
+    /// `add-signals`, design D8): the threads it interrupts wake. Returns
+    /// whether a thread of `cell` can run now.
+    pub fn notice<F, M, T, A, S>(
+        &mut self,
+        cell: &mut Cell,
+        cx: &mut Context<'_, F, M, T, A, S>,
+        notice: rhizo_cell::signals::Notice,
+    ) -> bool
+    where
+        F: EntryFormat,
+        M: PhysicalMemory,
+        A: Frames,
+        S: Services,
+    {
+        signals::notice(cell, cx, self.arch, notice)
     }
 
     /// A fault of `cell`'s current thread that the kernel does not resolve
