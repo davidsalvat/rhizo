@@ -13,6 +13,9 @@ pub(super) struct Gang {
     id: u32,
     root: u64,
     tag: u16,
+    /// Whether its CPU profile hides features (design D3 of
+    /// `add-cpu-profile`): `CPUID` faults on the CPUs running it.
+    hides: bool,
     /// [`Live::clean`], read as CPUs enter the cell's code.
     clean: AtomicU32,
     /// The cell ended: the CPUs running its threads leave (design D6).
@@ -363,6 +366,7 @@ pub(super) fn start_gang(shared: &Global<Shared>, cpu: usize, live: Box<Live>, k
         id: live.cell.id,
         root: live.cell.root,
         tag: live.tag,
+        hides: live.cell.cpu.hides(),
         clean: AtomicU32::new(live.clean),
         ending: AtomicBool::new(false),
         hold: AtomicBool::new(false),
@@ -430,6 +434,7 @@ fn run_gang(
     let mut ticks = 0;
     let start = now_ns();
     let mut next = first;
+    user::cpu_view(|| gang.hides);
     while let Some(tid) = next.take() {
         let key = fp_key(gang.id, tid);
         fp_enter(key, &regs);
@@ -466,9 +471,13 @@ fn run_gang(
                 }
                 // Under the cell lock: no other CPU changes its tables.
                 Trap::Fault(fault)
-                    if gang.locked(shared, ptr, |_| {
+                    if gang.locked(shared, ptr, |cell| {
                         let pt = PageTable::<Format>::from_root(gang.root);
-                        fault.emulate(&mut regs, |pc| instruction(&pt, pc))
+                        fault.emulate(
+                            &mut regs,
+                            || seen(cell.live.cell.cpu),
+                            |pc| instruction(&pt, pc),
+                        )
                     }) => {}
                 Trap::Fault(fault) => {
                     if !gang.locked(shared, ptr, |cell| cell.fault(gang, cpu, &fault, regs.pc)) {

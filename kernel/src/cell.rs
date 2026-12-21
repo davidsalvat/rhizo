@@ -46,6 +46,7 @@ mod asks;
 #[cfg(feature = "bench-cell")]
 mod bench;
 mod children;
+mod cpu;
 mod fault;
 mod files;
 mod fp;
@@ -83,6 +84,7 @@ pub use asks::wire_egress;
 use asks::{ASKED, asked};
 #[cfg(feature = "bench-cell")]
 pub use bench::*;
+use cpu::seen;
 use fault::*;
 pub use files::*;
 use fp::*;

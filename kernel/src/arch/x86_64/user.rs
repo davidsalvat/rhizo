@@ -3,13 +3,25 @@
 
 use super::cpu::{index, read_cr2, wrmsr};
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use rhizo_cell::cpu::{Features, Seen};
 use rhizo_cell::{FpState, Registers};
 use rhizo_core::exception::{self, ExceptionInfo};
 use rhizo_core::smp::MAX_CPUS;
 use rhizo_hal::Console;
 
 const FS_BASE: u32 = 0xC000_0100;
+/// Bit 31: the CPU can fault on `CPUID` at CPL > 0.
+const PLATFORM_INFO: u32 = 0xce;
+/// Bit 0: `CPUID` at CPL > 0 faults.
+const MISC_FEATURES_ENABLES: u32 = 0x140;
+/// The general-protection exception, which `CPUID` raises under faulting.
+const GENERAL_PROTECTION: u8 = 13;
+/// `Registers::gpr` indices.
+const RAX: usize = 0;
+const RBX: usize = 1;
+const RCX: usize = 2;
+const RDX: usize = 3;
 
 /// ELF machine of cell executables.
 pub const MACHINE: rhizo_cell::elf::Machine = rhizo_cell::elf::Machine::X86_64;
@@ -79,15 +91,39 @@ impl UserFault {
             .flatten()
     }
 
-    /// Whether the kernel answered the fault by emulating the instruction
-    /// (the AArch64 ID registers): never on x86_64, where cell code reads
-    /// what it needs of the CPU itself (`CPUID`).
-    #[allow(
-        clippy::unused_self,
-        reason = "the interface of AArch64's, which decodes the fault"
-    )]
-    pub fn emulate(&self, _regs: &mut Registers, _insn: impl FnOnce(u64) -> Option<u32>) -> bool {
-        false
+    /// Whether the kernel answered the fault by emulating the instruction:
+    /// a `CPUID` (`0F A2`) of a cell whose profile hides features, which
+    /// runs with CPUID faulting and so raises `#GP(0)` (design D3 of
+    /// `add-cpu-profile`). The kernel runs `CPUID` for the cell's leaf and
+    /// subleaf, masks the answer to the profile, and the cell resumes after
+    /// the instruction. `seen` gives what the profile shows, asked only for
+    /// such a fault; `insn` reads the instruction at an address of the
+    /// cell.
+    pub fn emulate(
+        &self,
+        regs: &mut Registers,
+        seen: impl FnOnce() -> Seen,
+        insn: impl FnOnce(u64) -> Option<u32>,
+    ) -> bool {
+        let info = &self.0;
+        if info.vector != GENERAL_PROTECTION
+            || info.error_code != 0
+            || insn(info.rip).is_none_or(|w| w as u16 != 0xa20f)
+        {
+            return false;
+        }
+        // Only a cell that hides features runs with CPUID faulting.
+        let Some(seen) = seen().features else {
+            return false;
+        };
+        let (leaf, sub) = (regs.gpr[RAX] as u32, regs.gpr[RCX] as u32);
+        let r = core::arch::x86_64::__cpuid_count(leaf, sub);
+        let out = rhizo_cell::cpu::cpuid(leaf, sub, [r.eax, r.ebx, r.ecx, r.edx], seen);
+        for (reg, value) in [RAX, RBX, RCX, RDX].into_iter().zip(out) {
+            regs.gpr[reg] = value as u64;
+        }
+        regs.pc = info.rip + 2;
+        true
     }
 
     /// Prints `cell N killed: <report>`.
@@ -236,6 +272,7 @@ pub fn init_tags() -> u16 {
     enable_sse();
     enable_user_guards();
     FXSAVE_LEAK.store(fxsave_leaks(), Ordering::Relaxed);
+    init_cpu_features();
     if core::arch::x86_64::__cpuid(1).ecx & (1 << 17) == 0 {
         return 0;
     }
@@ -628,4 +665,77 @@ pub fn sync_code(_virt: u64, _len: u64) {}
 pub fn load_tables(root: u64) {
     USER_CR3[index()].store(root, Ordering::Relaxed);
     load_cr3(root);
+}
+
+/// The boot CPU's features ([`cpu_features`]), read once by [`init_tags`]:
+/// `CPUID` exits to the hypervisor, and snapshots read them each time.
+static FEATURES: [AtomicU32; rhizo_cell::cpu::WORDS] =
+    [const { AtomicU32::new(0) }; rhizo_cell::cpu::WORDS];
+/// Whether the CPU can fault on `CPUID` ([`can_hide`]).
+static CPUID_FAULTS: AtomicBool = AtomicBool::new(false);
+/// Whether `CPUID` faults on each CPU now ([`cpu_view`]).
+static CPUID_FAULTING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+fn init_cpu_features() {
+    use core::arch::x86_64::__cpuid_count;
+    let words = Features::of_cpuid(|leaf, sub| {
+        let r = __cpuid_count(leaf, sub);
+        [r.eax, r.ebx, r.ecx, r.edx]
+    });
+    for (slot, word) in FEATURES.iter().zip(words.0) {
+        slot.store(word, Ordering::Relaxed);
+    }
+    // SAFETY: KVM gives every guest `MSR_PLATFORM_INFO`, and QEMU's
+    // emulation implements it (reading 0): the only places the kernel runs
+    // (design D3 of `add-cpu-profile`). Reading it changes nothing.
+    let info = unsafe { super::cpu::rdmsr(PLATFORM_INFO) };
+    CPUID_FAULTS.store(info & (1 << 31) != 0, Ordering::Relaxed);
+}
+
+/// The instruction-set features of this host's CPU (change
+/// `add-cpu-profile`), as `rhizo_cell::cpu` lays them out.
+pub fn cpu_features() -> Features {
+    Features(core::array::from_fn(|i| {
+        FEATURES[i].load(Ordering::Relaxed)
+    }))
+}
+
+/// Whether the kernel can hide features from cells: only where the CPU
+/// faults on `CPUID` (KVM, not QEMU's emulation).
+pub fn can_hide() -> bool {
+    CPUID_FAULTS.load(Ordering::Relaxed)
+}
+
+/// Whether the kernel has made a profile that hides features since boot
+/// ([`hiding`]): until it does, every CPU's MSR holds its reset value and
+/// [`cpu_view`] costs one compare and branch (the `cell.switch` path).
+static MAY_FAULT: AtomicBool = AtomicBool::new(false);
+
+/// Says a cell may now run with a profile that hides features, before
+/// any does (called where such a profile is made).
+pub fn hiding() {
+    MAY_FAULT.store(true, Ordering::Relaxed);
+}
+
+/// Makes `CPUID` fault on this CPU or not, as `hide` says, for the cell
+/// about to run, writing the MSR only when that changes. `hide` is only
+/// ever true where [`can_hide`] holds and after [`hiding`]: the kernel
+/// refuses such cells elsewhere.
+#[inline(always)]
+pub fn cpu_view(hide: impl FnOnce() -> bool) {
+    if MAY_FAULT.load(Ordering::Relaxed) {
+        set_cpuid_faulting(hide());
+    }
+}
+
+#[inline(never)]
+fn set_cpuid_faulting(hide: bool) {
+    debug_assert!(!hide || can_hide(), "CPUID faulting without the CPU's");
+    if CPUID_FAULTING[index()].swap(hide, Ordering::Relaxed) == hide {
+        return;
+    }
+    // SAFETY: the CPU has CPUID faulting (`can_hide`) when `hide` is set,
+    // and clearing bit 0 is what the MSR holds from reset otherwise; the
+    // bit changes only what `CPUID` does at CPL 3.
+    unsafe { wrmsr(MISC_FEATURES_ENABLES, hide as u64) };
 }

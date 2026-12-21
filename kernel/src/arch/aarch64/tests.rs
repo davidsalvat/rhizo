@@ -5,6 +5,7 @@ use rhizo_core::ktest_case;
 
 /// Architecture-specific cases, run after the shared suite.
 pub static ALL: &[TestCase] = &[
+    ktest_case!(the_baseline_profile_hides_the_cpu_model),
     ktest_case!(device_tree_is_valid),
     ktest_case!(counter_frequency_is_known),
     ktest_case!(e0pd_is_on_where_present),
@@ -60,4 +61,18 @@ fn counter_frequency_is_known() {
 /// on whichever CPU it runs (change `add-node-workload`).
 fn a_cell_reads_the_counter() {
     crate::tests::run_expected("ticks");
+}
+
+/// Under the `baseline` CPU profile a cell reads `MIDR_EL1` as zero;
+/// under `host`, as the CPU has it (design D3 of `add-cpu-profile`).
+fn the_baseline_profile_hides_the_cpu_model() {
+    use rhizo_cell::cpu::Name;
+    let midr: u64;
+    // SAFETY: reading an ID register at EL1 has no side effect.
+    unsafe { core::arch::asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack)) };
+    assert_ne!(midr, 0);
+    let host = crate::tests::cpu_view(Name::Host).expect("the host profile is kept");
+    assert_eq!(host, alloc::format!("midr {midr:x} \n"));
+    let baseline = crate::tests::cpu_view(Name::Baseline).expect("the baseline is kept");
+    assert_eq!(baseline, "midr 0 \n");
 }

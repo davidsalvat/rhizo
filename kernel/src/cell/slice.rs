@@ -151,6 +151,9 @@ pub(super) fn run_slice(
     // The thread running, and whether this CPU's FP/SIMD registers hold its
     // state (design D1 of `lazy-fp-switch`).
     let (mut key, mut fp_mine);
+    // `CPUID` faults for a cell whose CPU profile hides features (design
+    // D3 of `add-cpu-profile`).
+    user::cpu_view(|| live.cell.cpu.hides());
     // Each thread that runs in the slice (design D2 of `add-threads`).
     let back = 'thread: loop {
         key = fp_key(live.cell.id, live.cell.threads.current().tid);
@@ -256,7 +259,14 @@ pub(super) fn run_slice(
                     continue;
                 }
                 Trap::Fault(fault)
-                    if fault.emulate(live.cell.regs_mut(), |pc| instruction(&pt, pc)) =>
+                    if {
+                        let cpu = live.cell.cpu;
+                        fault.emulate(
+                            live.cell.regs_mut(),
+                            || seen(cpu),
+                            |pc| instruction(&pt, pc),
+                        )
+                    } =>
                 {
                     continue;
                 }

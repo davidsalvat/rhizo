@@ -27,6 +27,7 @@ mod accel;
 mod boot;
 mod cells;
 mod collusion;
+mod cpu;
 mod cpython;
 mod density;
 mod dynamic;
@@ -62,6 +63,7 @@ mod wasm;
 use boot::*;
 pub(crate) use cells::run_expected;
 use cells::*;
+pub(crate) use cpu::cpu_view;
 use density::*;
 use fork::*;
 use threads::*;
@@ -76,6 +78,7 @@ const AREAS: &[&[TestCase]] = &[
     fork::ALL,
     stack::ALL,
     libc::ALL,
+    cpu::ALL,
     files::ALL,
     density::ALL,
     isolation::ALL,
