@@ -60,6 +60,10 @@
   "classes": {
     "ci": {
       "amd-epyc-7763-64-core-processor": {
+        "accel.token_rtt_us/rhizo/cloud-hypervisor": 138.409,
+        "accel.token_rtt_us/rhizo/firecracker": 137.467,
+        "accel.token_rtt_us/rhizo/qemu-microvm": 168.365,
+        "accel.token_rtt_us/rhizo/qemu-q35": 168.544,
         "cell.run_us/rhizo/cloud-hypervisor": 10.87,
         "cell.run_us/rhizo/firecracker": 11.12,
         "cell.run_us/rhizo/qemu-microvm": 10.9,
@@ -81,6 +85,10 @@
         "workload.agent_turn_us/rhizo/qemu-q35": 557.01
       },
       "intel-xeon-6975p-c": {
+        "accel.token_rtt_us/rhizo/cloud-hypervisor": 92.841,
+        "accel.token_rtt_us/rhizo/firecracker": 89.231,
+        "accel.token_rtt_us/rhizo/qemu-microvm": 69.874,
+        "accel.token_rtt_us/rhizo/qemu-q35": 69.24,
         "boot.kernel_cycles/rhizo/cloud-hypervisor": 4052915.0,
         "boot.kernel_cycles/rhizo/firecracker": 10217889.5,
         "boot.kernel_cycles/rhizo/qemu-microvm": 6349495.0,
@@ -329,6 +337,10 @@
     "ci": {
       "accel.kv_shared_bytes": 167936.0,
       "accel.resume_prefill_tokens": 0.0,
+      "accel.token_rtt_us/rhizo/cloud-hypervisor": 92.841,
+      "accel.token_rtt_us/rhizo/firecracker": 89.231,
+      "accel.token_rtt_us/rhizo/qemu-microvm": 69.874,
+      "accel.token_rtt_us/rhizo/qemu-q35": 69.24,
       "boot.kernel_cycles/rhizo/cloud-hypervisor": 2161614.0,
       "boot.kernel_cycles/rhizo/firecracker": 5207189.0,
       "boot.kernel_cycles/rhizo/qemu-microvm": 4192188.0,
@@ -742,7 +754,8 @@
       "density.syscall_p999_ns",
       "density.wasted_wakeups_pct",
       "breakdown.",
-      "lock."
+      "lock.",
+      "accel.session_open_us"
     ],
     "ci-arm": [
       "breakdown.",

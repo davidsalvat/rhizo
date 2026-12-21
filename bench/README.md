@@ -218,6 +218,12 @@ own load on a shared runner), the p99.9 latencies (`*_p999_*`: a
 handful of samples per run) and `density.wasted_wakeups_pct` (near 0,
 where a relative threshold means nothing; the in-kernel test
 `only_the_cells_waiting_on_a_socket_wake` requires none).
+`accel.session_open_us` is listed there too (task 1.6 of
+`add-accelerators`, decided by the coordinator). It includes the broker's
+`Open` on the host, and one of three runs on `amd-epyc-7763` took 2.1 times
+its median on every VMM. `accel.token_rtt_us` is gated: its `ci` defaults
+are the medians of four main runs on `intel-xeon-6975p-c`, and each class
+with entries of its own has its own medians.
 `density.oom_heap_kept_bytes` has no baseline for the same reason (0 on
 every VMM, where the spec allows up to 2 MiB; the in-kernel test
 `memory_full_of_cells_is_refused_cleanly` checks that bound).
