@@ -2,7 +2,8 @@
 //! `add-cell-hierarchy`): one record per handle the cell holds, and the
 //! messages queued on the endpoints of the channels a snapshot (or a
 //! bundle of a subtree) keeps whole. Version 13 adds views (D11), version
-//! 15 the cell's model sessions (design D10 of `add-accelerators`).
+//! 15 the cell's model sessions (design D10 of `add-accelerators`),
+//! version 17 the messages waiting on them.
 //!
 //! ```text
 //! handles  count u32, then per handle: kind u8 (0 cell, 1 channel
@@ -25,10 +26,17 @@
 //!          tokens u32, KV pages u32, label bytes, the token ids (u32
 //!          each), then each KV page as the address of a page record of
 //!          the snapshot (u64 each, increasing)
+//! queues   (version 17, only when a session has a message waiting) count
+//!          u32, then per message, oldest first on each session and way:
+//!          session u32 (its place among the sessions), way u8 (0: a turn
+//!          of the cell the kernel has not answered, 1: an answer the cell
+//!          has not read), length u32, bytes
 //! ```
 //!
 //! A section with no session ends after its messages, as a version-14
-//! section does: a version-14 snapshot reads as having no session.
+//! section does: a version-14 snapshot reads as having no session. One
+//! whose sessions have no message waiting ends after them, as a
+//! version-16 section does: a version-16 snapshot reads as having none.
 //!
 //! The section carries no authority: a record names no kernel object.
 //! The kernel that took the snapshot finds a cell handle or a view again
@@ -54,6 +62,8 @@ const NONE: u32 = u32::MAX;
 const RECORD: usize = 28;
 /// Bytes of a session record before its label, tokens and KV pages.
 const SESSION: usize = 57;
+/// Bytes of a waiting message before its bytes: session, way, length.
+const QUEUED: usize = 9;
 
 /// What a handle is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +125,18 @@ pub struct Session {
     /// Its KV blocks, as the addresses of the snapshot's page records that
     /// hold them, increasing: by reference, like any page.
     pub kv: Vec<u64>,
+    /// The turns the cell sent that the kernel had not answered, oldest
+    /// first (version 17): a snapshot loaded elsewhere takes them again.
+    pub turns: Vec<Vec<u8>>,
+    /// The answers the cell had not read, oldest first (version 17).
+    pub answers: Vec<Vec<u8>>,
+}
+
+impl Session {
+    /// Its two queues, turns (way 0) then answers (way 1).
+    fn queues(&self) -> [&Vec<Vec<u8>>; 2] {
+        [&self.turns, &self.answers]
+    }
 }
 
 /// The handles section: the records, then the messages queued on linked
@@ -161,6 +183,18 @@ pub(crate) fn encode(h: &Handles, out: &mut Vec<u8>) {
                 .iter()
                 .map(|x| SESSION + x.label.as_bytes().len() + 4 * x.tokens.len() + 8 * x.kv.len())
                 .sum::<usize>()
+        }
+        + match queued(h) {
+            0 => 0,
+            _ => {
+                4 + h
+                    .sessions
+                    .iter()
+                    .flat_map(Session::queues)
+                    .flatten()
+                    .map(|m| QUEUED + m.len())
+                    .sum::<usize>()
+            }
         };
     out.reserve(8 + len);
     out.extend_from_slice(&(len as u64).to_le_bytes());
@@ -210,6 +244,29 @@ pub(crate) fn encode(h: &Handles, out: &mut Vec<u8>) {
             out.extend_from_slice(&v.to_le_bytes());
         }
     }
+    let n = queued(h);
+    if n == 0 {
+        return; // as version 16 wrote it
+    }
+    out.extend_from_slice(&(n as u32).to_le_bytes());
+    for (i, x) in h.sessions.iter().enumerate() {
+        for (way, queue) in x.queues().into_iter().enumerate() {
+            for m in queue {
+                out.extend_from_slice(&(i as u32).to_le_bytes());
+                out.push(way as u8);
+                out.extend_from_slice(&(m.len() as u32).to_le_bytes());
+                out.extend_from_slice(m);
+            }
+        }
+    }
+}
+
+/// The messages waiting on the sessions of `h`.
+fn queued(h: &Handles) -> usize {
+    h.sessions
+        .iter()
+        .map(|x| x.turns.len() + x.answers.len())
+        .sum()
 }
 
 /// Reads `bytes` in order; every read is checked.
@@ -251,7 +308,11 @@ impl<'a> Reader<'a> {
 /// 0 (no session is written as none) or past a cell's descriptors, a
 /// session whose label is empty or too long, whose socket record is
 /// missing, of another type or named twice (by a handle too), or whose KV
-/// pages are not increasing page records; bytes left over.
+/// pages are not increasing page records; a waiting message on a session
+/// that does not exist or of another way, out of the order they are
+/// written in, past a message's bound, or
+/// past a queue's bounds on its session and way, or a count of 0 (none
+/// is written as none); bytes left over.
 pub(crate) fn decode(
     b: &[u8],
     sockets: &[Record],
@@ -374,7 +435,39 @@ pub(crate) fn decode(
                 seed,
                 tokens,
                 kv,
+                turns: Vec::new(),
+                answers: Vec::new(),
             });
+        }
+    }
+    if !r.0.is_empty() {
+        let n = r.u32()? as usize;
+        // Each message takes at least its header.
+        if n == 0 || n > r.0.len() / QUEUED {
+            return None;
+        }
+        // In the order they are written: one encoding each.
+        let mut last = (0, 0);
+        for _ in 0..n {
+            let (i, way, len) = (r.u32()? as usize, r.u8()?, r.u32()?);
+            if (i, way) < last {
+                return None;
+            }
+            last = (i, way);
+            let s = sessions.get_mut(i)?;
+            let queue = match way {
+                0 => &mut s.turns,
+                1 => &mut s.answers,
+                _ => return None,
+            };
+            let bytes: usize = queue.iter().map(Vec::len).sum();
+            if len > MESSAGE_MAX
+                || queue.len() >= QUEUE_MESSAGES_MAX as usize
+                || bytes + len as usize > QUEUE_BYTES_MAX as usize
+            {
+                return None;
+            }
+            queue.push(r.take(len as usize)?.to_vec());
         }
     }
     if !r.0.is_empty() {

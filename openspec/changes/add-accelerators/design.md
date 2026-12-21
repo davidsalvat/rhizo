@@ -809,6 +809,37 @@ the coordinator):
     with `Append`, before any turn; a refused block turns into a prefill
     of what is left. `Host::accel_reprefilled` counts the tokens
     prefilled again.
+- **Snapshot format version 17: the messages waiting on sessions**
+  (decided by the coordinator). A session's socket record is its
+  session record's alone, and the section's messages name only the links
+  of handle records, so a version-15 or 16 file cannot hold what waits on
+  a session: within one kernel the parked endpoints keep it, but a cell
+  loaded from the file lost its unanswered turns and unread answers.
+  Version 17 appends to the handles section, after the session records
+  and only when something waits, one list of messages, each naming its
+  session (its place among them), its way (0: a turn the kernel has not
+  answered, the ones it took but has not sent first, then those still
+  queued at its end; 1: an answer the cell has not read) and its bytes,
+  oldest first on each session and way, in that order, each queue within
+  `QUEUE_MESSAGES_MAX` and `QUEUE_BYTES_MAX`. A turn in flight when the
+  suspend stopped waiting is recorded as an answer `EIO`, since a copy
+  loaded elsewhere never gets its answer; a turn past the bound is
+  answered `EIO` the same way. A version-16 section ends after its
+  sessions, so it reads as one with nothing waiting (`from_16` changes
+  only the version); the kernel reads 16 and 17 (D20 of
+  `add-cell-hierarchy`).
+- **Sessions of a cell loaded from bytes** (`Host::resume_bound`). The
+  kernel drops the snapshot's KV range from any snapshot loaded from
+  bytes that holds handles, whatever is open in this kernel (a suspended
+  cell's resume keeps the single test it had while no session is open).
+  The host gives the loaded cell the accelerator handles it binds before
+  the cell first runs; each session recorded under a bound label gets a
+  new channel, the cell's end in place of the reset socket its record
+  names, the kernel's held as the session with the turns and answers the
+  snapshot kept queued; it is opened at the broker before any turn, gets
+  the KV blocks of its pages with `Import` when the handle reaches the
+  model the record names and the tokens no block covers with `Append`,
+  and on another model is prefilled from its tokens, importing nothing.
 - **Control protocol version 6** (5 went to `add-cell-modules`; the host
   speaks 6 and 5, as D20 of `add-cell-hierarchy` has it):
   - `rhizo up --accelerator SPEC` starts or connects the broker (`fake`,

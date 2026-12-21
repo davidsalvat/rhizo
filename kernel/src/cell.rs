@@ -72,6 +72,8 @@ mod transfer;
 mod tree;
 mod views;
 
+#[cfg(feature = "ktest")]
+pub use accel::AccelBind;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use accel::{FAKE_MODEL, hosted_model};
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]

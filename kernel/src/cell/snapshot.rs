@@ -2,6 +2,7 @@
 //! `snapshots` and `fork`).
 
 use super::*;
+use rhizo_cap::Error as CapError;
 use rhizo_snapshot::UNKNOWN_GENERATION;
 
 /// How [`Host::resume`] restores memory.
@@ -135,12 +136,28 @@ impl Host {
         capture: bool,
         echo: bool,
     ) -> Result<u32, Snapshot> {
+        self.resume_bound(snapshot, mode, capture, echo, &[], &mut None)
+    }
+
+    /// [`resume`](Self::resume) of a snapshot loaded from bytes whose model
+    /// sessions take the accelerator handles `binds` gives it under their
+    /// labels (design D10 of `add-accelerators`), before it first runs;
+    /// `refused` is the first grant refused, if any.
+    pub fn resume_bound(
+        &mut self,
+        snapshot: Snapshot,
+        mode: Resume,
+        capture: bool,
+        echo: bool,
+        binds: &[accel::AccelBind],
+        refused: &mut Option<CapError>,
+    ) -> Result<u32, Snapshot> {
         let _p = cost::scope(Part::Spawn);
         // A cell suspended here keeps its node, and its network's policy
         // (design D7); a loaded one starts with none, unless placed.
         let origin = snapshot.origin();
         let policy = has_policies() && self.suspended.contains(&origin);
-        let live = self.restore(snapshot, mode, capture, echo)?;
+        let live = self.restore(snapshot, mode, (capture, echo), binds, refused)?;
         if policy {
             resume_network(origin, live.cell.id);
         }
@@ -160,7 +177,7 @@ impl Host {
     )]
     pub fn load_template(&mut self, snapshot: Snapshot) -> Result<u32, Snapshot> {
         let _p = cost::scope(Part::Spawn);
-        let live = self.restore(snapshot, Resume::Eager, false, false)?;
+        let live = self.restore(snapshot, Resume::Eager, (false, false), &[], &mut None)?;
         if live.tag != 0 {
             self.locked(|s| s.tags.free(live.tag));
         }
@@ -172,13 +189,16 @@ impl Host {
         Ok(id)
     }
 
-    /// The live cell `snapshot` holds, not yet scheduled.
+    /// The live cell `snapshot` holds, not yet scheduled; loaded from
+    /// bytes, with the accelerator handles `binds` gives its sessions
+    /// ([`resume_bound`](Self::resume_bound)).
     pub(super) fn restore(
         &mut self,
         snapshot: Snapshot,
         mode: Resume,
-        capture: bool,
-        echo: bool,
+        (capture, echo): (bool, bool),
+        binds: &[accel::AccelBind],
+        refused: &mut Option<CapError>,
     ) -> Result<Box<Live>, Snapshot> {
         if mode == Resume::Eager {
             let bytes = (0..snapshot.pages())
@@ -225,8 +245,12 @@ impl Host {
         // The KV range the kernel mapped for the capture never comes back
         // (design D10 of `add-accelerators`): the cell never runs with it.
         // Only a suspend with sessions open maps it, and they stay open
-        // while the cell is suspended.
-        if accel::any_session() && accel::has_kv_pages(lazy.snapshot()) {
+        // while the cell is suspended; a snapshot from bytes may hold it
+        // whatever is open here, only if it holds handles.
+        if (origin == 0 || accel::any_session())
+            && lazy.snapshot().has_handles()
+            && accel::has_kv_pages(lazy.snapshot())
+        {
             lazy.discard(
                 rhizo_cell::KV_BASE,
                 rhizo_cell::KV_END - rhizo_cell::KV_BASE,
@@ -265,6 +289,8 @@ impl Host {
         } else if origin != 0 && any_handles() && self.tree.get().get(origin).is_some() {
             // A copy of a template (spec `fork`, what a copy holds).
             self.copy_handles(origin, &[], core::slice::from_mut(&mut live));
+        } else if !binds.is_empty() && origin == 0 {
+            *refused = self.load_sessions(&mut live, lazy.snapshot(), binds);
         }
         // Live mount points no view came back to (format version 13,
         // design D11): plain directories, holding the files of a volume it
