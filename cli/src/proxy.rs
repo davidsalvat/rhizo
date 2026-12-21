@@ -1,0 +1,1380 @@
+//! `rhizo proxy`, the package proxy of builder cells (design D5a of
+//! `add-cell-modules`): it serves exactly the files a build's lockfile
+//! pins, with exactly the hashes it pins, from exactly the configured
+//! index.
+//!
+//! A build registers its lockfile and gets a token; the builder's index
+//! is `http://<proxy>/<token>/simple/`. A simple page (PEP 503 HTML or
+//! PEP 691 JSON, as the client asks) lists only the files of a pinned
+//! project whose SHA-256 the lockfile pins, each at
+//! `/<token>/files/<sha256>/<filename>`. A file is streamed from upstream
+//! (HTTPS, verified, redirects only to the index's and the file host's
+//! origins) into a temporary file and hashed, and reaches the builder
+//! only once its hash matches the pin; verified files are kept in a
+//! content-addressed cache, which `--offline` serves alone. Every request
+//! is one JSON line in `<state>/proxy/proxy-<date>.jsonl`; a build's
+//! summary goes into the audit log when its token dies.
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The JSON form of a simple page (PEP 691).
+const JSON_PAGE: &str = "application/vnd.pypi.simple.v1+json";
+/// Redirects followed for one upstream request.
+const MAX_HOPS: usize = 5;
+/// Bytes of an upstream simple page.
+const MAX_PAGE: u64 = 64 << 20;
+/// Bytes of a request's head.
+const MAX_HEAD: usize = 8 << 10;
+
+/// The proxy's configuration (`~/.config/rhizo/proxy.toml`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// The simple index, ending in `/`.
+    pub index: String,
+    /// The host files are served from, ending in `/`.
+    pub files: String,
+    /// The CA certificates upstream is verified against, instead of the
+    /// system's.
+    pub ca: Option<PathBuf>,
+    /// Bytes of one file at most.
+    pub max_file: u64,
+    /// Requests of one build served at once.
+    pub max_connections: usize,
+    /// How long a build's token lives at most.
+    pub build_time: Duration,
+    /// Retries of a failed upstream request.
+    pub retries: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            index: "https://pypi.org/simple/".into(),
+            files: "https://files.pythonhosted.org/".into(),
+            ca: None,
+            max_file: 1 << 30,
+            max_connections: 8,
+            build_time: Duration::from_secs(3600),
+            retries: 2,
+        }
+    }
+}
+
+impl Config {
+    /// The configuration `text` holds: `key = value` lines (`index`,
+    /// `files`, `ca` as strings; `max_file_bytes`, `build_secs` as
+    /// numbers), `#` comments; keys not given keep their defaults.
+    pub fn parse(text: &str) -> Result<Config, String> {
+        let mut c = Config::default();
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (key, value) = line
+                .split_once('=')
+                .map(|(k, v)| (k.trim(), v.trim()))
+                .ok_or_else(|| format!("not a key and value: `{line}`"))?;
+            let text = || {
+                value
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .filter(|v| !v.contains('"'))
+                    .ok_or_else(|| format!("`{key}` needs a quoted string"))
+            };
+            let number = || {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| format!("`{key}` needs a number"))
+            };
+            match key {
+                "index" => c.index = text()?.into(),
+                "files" => c.files = text()?.into(),
+                "ca" => c.ca = Some(PathBuf::from(text()?)),
+                "max_file_bytes" => c.max_file = number()?,
+                "build_secs" => c.build_time = Duration::from_secs(number()?),
+                _ => return Err(format!("unknown key `{key}`")),
+            }
+        }
+        for url in [&c.index, &c.files] {
+            if origin(url).is_none() || !url.ends_with('/') {
+                return Err(format!("`{url}` is not an https:// URL ending in `/`"));
+            }
+        }
+        Ok(c)
+    }
+
+    /// `~/.config/rhizo/proxy.toml`, or the defaults without it.
+    pub fn load() -> Result<Config, String> {
+        let Some(home) = std::env::var_os("HOME") else {
+            return Ok(Config::default());
+        };
+        let path = Path::new(&home).join(".config/rhizo/proxy.toml");
+        match fs::read_to_string(&path) {
+            Ok(text) => Config::parse(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+        }
+    }
+}
+
+/// A project's name as the index compares it (PEP 503).
+pub fn normalize(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            if !out.ends_with('-') {
+                out.push('-');
+            }
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// What a lockfile pins of one project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pin {
+    pub version: String,
+    /// The SHA-256 of each file allowed, in hex.
+    pub hashes: BTreeSet<String>,
+}
+
+/// A lockfile: `name==version --hash=sha256:<hex>...` per project, as
+/// `pip install --require-hashes` reads it (`\` continues a line, `#`
+/// starts a comment).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Lock {
+    /// By normalized name.
+    pub pins: BTreeMap<String, Pin>,
+}
+
+fn is_sha256(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl Lock {
+    pub fn parse(text: &str) -> Result<Lock, String> {
+        let mut lock = Lock::default();
+        let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
+        for line in joined.lines() {
+            let line = line.split(" #").next().unwrap_or_default().trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut words = line.split_whitespace();
+            let first = words.next().unwrap_or_default();
+            let (name, version) = first
+                .split_once("==")
+                .filter(|(n, v)| {
+                    !n.is_empty()
+                        && n.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                        && !v.is_empty()
+                        && v.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._+!-".contains(&b))
+                })
+                .ok_or_else(|| format!("`{first}`: not a pinned `name==version`"))?;
+            let mut hashes = BTreeSet::new();
+            for word in words {
+                let hash = word
+                    .strip_prefix("--hash=sha256:")
+                    .filter(|h| is_sha256(h))
+                    .ok_or_else(|| format!("`{name}`: `{word}` is not --hash=sha256:<hex>"))?;
+                hashes.insert(hash.to_string());
+            }
+            if hashes.is_empty() {
+                return Err(format!("`{name}` pins no hash"));
+            }
+            let pin = Pin {
+                version: version.into(),
+                hashes,
+            };
+            if lock.pins.insert(normalize(name), pin).is_some() {
+                return Err(format!("`{name}` is pinned twice"));
+            }
+        }
+        Ok(lock)
+    }
+
+    fn pins(&self, sha: &str) -> bool {
+        self.pins.values().any(|p| p.hashes.contains(sha))
+    }
+}
+
+/// The origin (`host:port`) of an `https://` URL.
+fn origin(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let has_port = authority
+        .rsplit_once(':')
+        .is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    Some(match has_port {
+        true => authority.to_ascii_lowercase(),
+        false => format!("{}:443", authority.to_ascii_lowercase()),
+    })
+}
+
+/// `link` of the page at `base`, made absolute.
+fn resolve(base: &str, link: &str) -> String {
+    if link.contains("://") {
+        return link.into();
+    }
+    let scheme_end = base.find("://").map_or(0, |i| i + 3);
+    if link.starts_with('/') {
+        let host_end = base[scheme_end..]
+            .find('/')
+            .map_or(base.len(), |i| scheme_end + i);
+        return format!("{}{link}", &base[..host_end]);
+    }
+    let dir = base.split(['?', '#']).next().unwrap_or(base);
+    let dir = &dir[..dir.rfind('/').map_or(dir.len(), |i| i + 1)];
+    format!("{dir}{link}")
+}
+
+/// Whether `name` may be a file's name in a path.
+fn is_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+!-".contains(&b))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What a build fetched and was refused, for its summary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub build: String,
+    pub served: u64,
+    pub denied: u64,
+    pub mismatches: u64,
+    pub upstream_errors: u64,
+    /// Files served: name and SHA-256.
+    pub files: BTreeSet<(String, String)>,
+}
+
+#[derive(Debug)]
+struct Build {
+    lock: Lock,
+    started: Instant,
+    ended: bool,
+    connections: usize,
+    /// Files seen on pinned pages: SHA-256 to upstream URL and name.
+    seen: HashMap<String, (String, String)>,
+    summary: Summary,
+}
+
+/// The outcome of one request, for its log line.
+#[derive(Debug, Default)]
+struct Entry {
+    token: String,
+    build: String,
+    decision: &'static str,
+    reason: String,
+    upstream: String,
+    sha256: String,
+    bytes: u64,
+}
+
+/// A response: its status, type and body.
+enum Reply {
+    Bytes(u16, &'static str, Vec<u8>),
+    File(File, u64),
+}
+
+impl Reply {
+    fn status(status: u16, why: &str) -> Reply {
+        Reply::Bytes(status, "text/plain", format!("{why}\n").into_bytes())
+    }
+}
+
+/// Why an upstream request failed.
+enum Fail {
+    /// Refused here (its reason): a redirect elsewhere, a file too large.
+    Denied(String),
+    /// The file's SHA-256 is not its pin.
+    Mismatch(String),
+    Upstream(String),
+}
+
+#[derive(Debug)]
+struct Inner {
+    config: Config,
+    dir: PathBuf,
+    audit: PathBuf,
+    offline: bool,
+    agent: ureq::Agent,
+    builds: Mutex<HashMap<String, Build>>,
+    log: Mutex<()>,
+}
+
+/// A running proxy.
+#[derive(Debug, Clone)]
+pub struct Proxy {
+    inner: Arc<Inner>,
+    addr: SocketAddr,
+}
+
+impl Proxy {
+    /// Starts a proxy on `listen` (never an unspecified address), keeping
+    /// its cache and logs in `dir` and build summaries in the audit log in
+    /// `audit`; `offline`, it serves the cache alone.
+    pub fn start(
+        config: Config,
+        listen: SocketAddr,
+        dir: &Path,
+        audit: &Path,
+        offline: bool,
+    ) -> Result<Proxy, String> {
+        if listen.ip().is_unspecified() {
+            return Err(format!(
+                "{listen}: the proxy listens only where the guest reaches the host, never on all interfaces"
+            ));
+        }
+        fs::create_dir_all(dir.join("cache/sha256"))
+            .and_then(|()| fs::create_dir_all(dir.join("cache/tmp")))
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let agent = agent(&config)?;
+        let listener =
+            TcpListener::bind(listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let inner = Arc::new(Inner {
+            config,
+            dir: dir.to_path_buf(),
+            audit: audit.to_path_buf(),
+            offline,
+            agent,
+            builds: Mutex::new(HashMap::new()),
+            log: Mutex::new(()),
+        });
+        let serving = Arc::clone(&inner);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let inner = Arc::clone(&serving);
+                std::thread::spawn(move || inner.serve(&stream));
+            }
+        });
+        Ok(Proxy { inner, addr })
+    }
+
+    /// Where it listens.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Registers build `build` with its lockfile; returns its token.
+    pub fn register(&self, build: &str, lock: Lock) -> Result<String, String> {
+        let token = hex(&crate::keys::random::<16>()?);
+        let state = Build {
+            lock,
+            started: Instant::now(),
+            ended: false,
+            connections: 0,
+            seen: HashMap::new(),
+            summary: Summary {
+                build: build.into(),
+                ..Summary::default()
+            },
+        };
+        self.inner.builds().insert(token.clone(), state);
+        Ok(token)
+    }
+
+    /// Ends the build of `token`: its token dies, and its summary goes
+    /// into the audit log.
+    pub fn end(&self, token: &str) -> Result<Summary, String> {
+        let summary = {
+            let mut builds = self.inner.builds();
+            let build = builds
+                .get_mut(token)
+                .filter(|b| !b.ended)
+                .ok_or("no live build has this token")?;
+            build.ended = true;
+            build.summary.clone()
+        };
+        let files: Vec<Value> = summary
+            .files
+            .iter()
+            .map(|(name, sha)| json!({ "name": name, "sha256": sha }))
+            .collect();
+        crate::audit::append_host(
+            &self.inner.audit,
+            &json!({
+                "kind": "proxy-build",
+                "build": summary.build,
+                "served": summary.served,
+                "denied": summary.denied,
+                "hash_mismatches": summary.mismatches,
+                "upstream_errors": summary.upstream_errors,
+                "files": files,
+            }),
+        )?;
+        Ok(summary)
+    }
+}
+
+/// The HTTPS client: verified against the system's roots or the
+/// configured CA file, no redirect followed by itself, no proxy.
+fn agent(config: &Config) -> Result<ureq::Agent, String> {
+    use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, TlsProvider};
+    let roots: Vec<Certificate<'static>> = match &config.ca {
+        Some(path) => {
+            let pem = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            ureq::tls::parse_pem(&pem)
+                .filter_map(|item| match item {
+                    Ok(PemItem::Certificate(c)) => Some(c),
+                    _ => None,
+                })
+                .collect()
+        }
+        None => rustls_native_certs::load_native_certs()
+            .certs
+            .iter()
+            .map(|c| Certificate::from_der(c.as_ref()).to_owned())
+            .collect(),
+    };
+    if roots.is_empty() {
+        return Err("no CA certificate to verify the index with".into());
+    }
+    // ring rather than aws-lc-rs: much smaller, and the files are public,
+    // checked by their pinned hashes, so post-quantum key exchange (what
+    // the deprecation is about) buys nothing here.
+    #[allow(
+        deprecated,
+        reason = "ring has no post-quantum key exchange; not needed"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(RootCerts::Specific(Arc::new(roots)))
+        .unversioned_rustls_crypto_provider(Arc::new(provider))
+        .build();
+    Ok(ureq::Agent::config_builder()
+        .tls_config(tls)
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(config.build_time))
+        .build()
+        .new_agent())
+}
+
+/// A request's method, path and `Accept` header.
+fn read_head(stream: &TcpStream) -> Option<(String, String, String)> {
+    let mut reader = BufReader::new(stream.take(MAX_HEAD as u64));
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let mut words = line.split_whitespace();
+    let (method, path) = (words.next()?.to_string(), words.next()?.to_string());
+    let mut accept = String::new();
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header).ok()? == 0 {
+            return None;
+        }
+        let header = header.trim_end();
+        if header.is_empty() {
+            return Some((method, path, accept));
+        }
+        if let Some((k, v)) = header.split_once(':')
+            && k.eq_ignore_ascii_case("accept")
+        {
+            accept = v.trim().to_string();
+        }
+    }
+}
+
+fn status_text(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "",
+    }
+}
+
+fn send(mut stream: &TcpStream, reply: Reply) -> io::Result<u64> {
+    let (status, kind, len) = match &reply {
+        Reply::Bytes(s, k, b) => (*s, *k, b.len() as u64),
+        Reply::File(_, len) => (200, "application/octet-stream", *len),
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status} {}\r\nContent-Type: {kind}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
+        status_text(status)
+    )?;
+    match reply {
+        Reply::Bytes(_, _, body) => stream.write_all(&body)?,
+        Reply::File(mut file, _) => {
+            io::copy(&mut file, &mut stream)?;
+        }
+    }
+    stream.flush()?;
+    Ok(len)
+}
+
+/// The date of `secs` since 1970, `YYYY-MM-DD` (civil, UTC).
+fn date(secs: u64) -> String {
+    let days = (secs / 86_400) as i64 + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Counts a request of a build while it is served.
+struct Held<'a>(&'a Inner, String);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if let Some(b) = self.0.builds().get_mut(&self.1) {
+            b.connections -= 1;
+        }
+    }
+}
+
+impl Inner {
+    fn builds(&self) -> std::sync::MutexGuard<'_, HashMap<String, Build>> {
+        self.builds.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn serve(&self, stream: &TcpStream) {
+        let t0 = Instant::now();
+        let client = stream
+            .peer_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_default();
+        let mut entry = Entry::default();
+        let (method, path, reply) = match read_head(stream) {
+            Some((method, path, accept)) => {
+                let reply = self.route(&method, &path, &accept, &mut entry);
+                (method, path, reply)
+            }
+            None => (
+                String::new(),
+                String::new(),
+                Reply::status(400, "bad request"),
+            ),
+        };
+        if entry.decision.is_empty() {
+            entry.decision = "denied";
+        }
+        let failed = matches!(reply, Reply::Bytes(s, ..) if s != 200);
+        let sent = send(stream, reply).unwrap_or(0);
+        if !failed {
+            entry.bytes = sent;
+        }
+        self.count(&entry);
+        self.log(&json!({
+            "time": crate::keys::now(),
+            "build": entry.build,
+            "client": client,
+            "method": method,
+            "path": path,
+            "decision": entry.decision,
+            "reason": entry.reason,
+            "upstream": entry.upstream,
+            "sha256": entry.sha256,
+            "bytes": entry.bytes,
+            "ms": t0.elapsed().as_millis() as u64,
+        }));
+    }
+
+    /// Adds a request's outcome to its build's summary.
+    fn count(&self, entry: &Entry) {
+        let mut builds = self.builds();
+        let Some(b) = builds.get_mut(&entry.token) else {
+            return;
+        };
+        let s = &mut b.summary;
+        match entry.decision {
+            "served" => s.served += 1,
+            "hash-mismatch" => s.mismatches += 1,
+            "upstream-error" => s.upstream_errors += 1,
+            _ => s.denied += 1,
+        }
+    }
+
+    fn log(&self, line: &Value) {
+        let _held = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self
+            .dir
+            .join(format!("proxy-{}.jsonl", date(crate::keys::now())));
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    fn route(&self, method: &str, path: &str, accept: &str, entry: &mut Entry) -> Reply {
+        if method != "GET" {
+            entry.reason = "not a GET".into();
+            return Reply::status(405, "only GET");
+        }
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        let Some((token, rest)) = path.strip_prefix('/').and_then(|p| p.split_once('/')) else {
+            entry.reason = "no token".into();
+            return Reply::status(403, "no build's token");
+        };
+        let lock = {
+            let mut builds = self.builds();
+            let live = builds
+                .get_mut(token)
+                .filter(|b| !b.ended && b.started.elapsed() < self.config.build_time);
+            let Some(build) = live else {
+                entry.reason = "no live build's token".into();
+                return Reply::status(403, "no live build's token");
+            };
+            entry.build.clone_from(&build.summary.build);
+            entry.token = token.into();
+            if build.connections >= self.config.max_connections {
+                entry.reason = "too many connections".into();
+                return Reply::status(503, "too many connections");
+            }
+            build.connections += 1;
+            build.lock.clone()
+        };
+        let _held = Held(self, token.to_string());
+        let json = accept.contains(JSON_PAGE);
+        let parts: Vec<&str> = rest.split('/').collect();
+        match parts.as_slice() {
+            ["simple", ""] => {
+                let names: Vec<(String, String)> = lock
+                    .pins
+                    .keys()
+                    .map(|n| (n.clone(), format!("/{token}/simple/{n}/")))
+                    .collect();
+                entry.decision = "served";
+                page(json, None, &names)
+            }
+            ["simple", project, ""] => match lock.pins.get(*project) {
+                Some(pin) => self.project(token, project, pin, json, entry),
+                None => {
+                    entry.reason = format!("`{project}` is not in the lockfile");
+                    Reply::status(404, "not in the lockfile")
+                }
+            },
+            ["files", sha, name] if lock.pins(sha) && is_filename(name) => {
+                entry.sha256 = (*sha).into();
+                self.file(token, sha, entry)
+            }
+            ["files", ..] => {
+                entry.reason = "a file the lockfile does not pin".into();
+                Reply::status(404, "not pinned")
+            }
+            _ => {
+                entry.reason = "not a path of the index".into();
+                Reply::status(404, "not found")
+            }
+        }
+    }
+
+    /// The simple page of pinned project `project`.
+    fn project(
+        &self,
+        token: &str,
+        project: &str,
+        pin: &Pin,
+        json: bool,
+        entry: &mut Entry,
+    ) -> Reply {
+        let files: Vec<(String, String)> = if self.offline {
+            pin.hashes
+                .iter()
+                .filter_map(|sha| {
+                    let name = fs::read_to_string(self.cached(sha).with_extension("name")).ok()?;
+                    self.cached(sha).exists().then(|| (name, sha.clone()))
+                })
+                .collect()
+        } else {
+            let url = format!("{}{project}/", self.config.index);
+            entry.upstream.clone_from(&url);
+            let body = match self.fetch(&url, JSON_PAGE).and_then(|(r, at)| {
+                let bytes = r
+                    .into_body()
+                    .with_config()
+                    .limit(MAX_PAGE)
+                    .read_to_vec()
+                    .map_err(|e| Fail::Upstream(e.to_string()))?;
+                Ok((bytes, at))
+            }) {
+                Ok(b) => b,
+                Err(fail) => return fail_reply(fail, entry),
+            };
+            let (body, at) = body;
+            let Ok(page) = serde_json::from_slice::<Value>(&body) else {
+                entry.decision = "upstream-error";
+                entry.reason = "not a JSON simple page".into();
+                return Reply::status(502, "upstream page unreadable");
+            };
+            let mut found = Vec::new();
+            for f in page["files"].as_array().into_iter().flatten() {
+                let (Some(name), Some(link), Some(sha)) = (
+                    f["filename"].as_str(),
+                    f["url"].as_str(),
+                    f["hashes"]["sha256"].as_str(),
+                ) else {
+                    continue;
+                };
+                if pin.hashes.contains(sha) && is_filename(name) {
+                    found.push((name.to_string(), sha.to_string(), resolve(&at, link)));
+                }
+            }
+            let mut builds = self.builds();
+            if let Some(b) = builds.get_mut(token) {
+                for (name, sha, url) in &found {
+                    b.seen.insert(sha.clone(), (url.clone(), name.clone()));
+                }
+            }
+            found.into_iter().map(|(n, s, _)| (n, s)).collect()
+        };
+        entry.decision = "served";
+        let links: Vec<(String, String)> = files
+            .iter()
+            .map(|(name, sha)| {
+                (
+                    name.clone(),
+                    format!("/{token}/files/{sha}/{name}#sha256={sha}"),
+                )
+            })
+            .collect();
+        page(json, Some((project, &files)), &links)
+    }
+
+    fn cached(&self, sha: &str) -> PathBuf {
+        self.dir.join("cache/sha256").join(sha)
+    }
+
+    /// File `sha`: from the cache, else from upstream once its hash
+    /// matches.
+    fn file(&self, token: &str, sha: &str, entry: &mut Entry) -> Reply {
+        let path = self.cached(sha);
+        if !path.exists() {
+            if self.offline {
+                entry.reason = "not in the cache (offline)".into();
+                return Reply::status(404, "not in the cache");
+            }
+            let seen = self
+                .builds()
+                .get(token)
+                .and_then(|b| b.seen.get(sha).cloned());
+            let Some((url, name)) = seen else {
+                entry.reason = "not on a page this build read".into();
+                return Reply::status(404, "not on a page this build read");
+            };
+            entry.upstream.clone_from(&url);
+            match self.download(&url, sha) {
+                Ok(()) => {
+                    let _ = fs::write(path.with_extension("name"), &name);
+                }
+                Err(fail) => return fail_reply(fail, entry),
+            }
+        }
+        let name = fs::read_to_string(path.with_extension("name")).unwrap_or_default();
+        match File::open(&path).and_then(|f| Ok((f.metadata()?.len(), f))) {
+            Ok((len, f)) => {
+                entry.decision = "served";
+                if let Some(b) = self.builds().get_mut(token) {
+                    b.summary.files.insert((name, sha.into()));
+                }
+                Reply::File(f, len)
+            }
+            Err(e) => {
+                entry.reason = format!("cache: {e}");
+                Reply::status(502, "cache unreadable")
+            }
+        }
+    }
+
+    /// Streams `url` into the cache as `sha`, refusing it unless its
+    /// SHA-256 is `sha` and it fits the size limit.
+    fn download(&self, url: &str, sha: &str) -> Result<(), Fail> {
+        let (response, _) = self.fetch(url, "*/*")?;
+        let max = self.config.max_file;
+        if response.body().content_length().is_some_and(|n| n > max) {
+            return Err(Fail::Denied(format!("over the size limit of {max} bytes")));
+        }
+        let tmp = self
+            .dir
+            .join("cache/tmp")
+            .join(hex(&crate::keys::random::<8>().map_err(Fail::Upstream)?));
+        let written = (|| {
+            let mut out = File::create(&tmp).map_err(|e| Fail::Upstream(format!("cache: {e}")))?;
+            let mut reader = response.into_body().into_reader();
+            let (mut hasher, mut total, mut buf) = (Sha256::new(), 0u64, vec![0u8; 64 << 10]);
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| Fail::Upstream(e.to_string()))?;
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+                if total > max {
+                    return Err(Fail::Denied(format!("over the size limit of {max} bytes")));
+                }
+                hasher.update(&buf[..n]);
+                out.write_all(&buf[..n])
+                    .map_err(|e| Fail::Upstream(format!("cache: {e}")))?;
+            }
+            let got = hex(&hasher.finalize());
+            if got != sha {
+                return Err(Fail::Mismatch(format!("its SHA-256 is {got}")));
+            }
+            out.sync_all()
+                .and_then(|()| fs::rename(&tmp, self.cached(sha)))
+                .map_err(|e| Fail::Upstream(format!("cache: {e}")))
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        written
+    }
+
+    /// GETs `url` from upstream, following redirects only within the
+    /// index's and the file host's origins, retrying a failure up to the
+    /// configured number of times; returns the response and its URL.
+    fn fetch(
+        &self,
+        url: &str,
+        accept: &str,
+    ) -> Result<(ureq::http::Response<ureq::Body>, String), Fail> {
+        let allowed = [origin(&self.config.index), origin(&self.config.files)];
+        let mut last = Fail::Upstream(String::new());
+        for _ in 0..=self.config.retries {
+            let mut at = url.to_string();
+            let mut hops = 0;
+            let outcome = loop {
+                if !allowed.contains(&origin(&at)) || origin(&at).is_none() {
+                    return Err(Fail::Denied(format!("redirected to another host: {at}")));
+                }
+                let response = match self.agent.get(&at).header("Accept", accept).call() {
+                    Ok(r) => r,
+                    Err(e) => break Fail::Upstream(e.to_string()),
+                };
+                let status = response.status().as_u16();
+                if (300..400).contains(&status) {
+                    let Some(next) = response
+                        .headers()
+                        .get("location")
+                        .and_then(|l| l.to_str().ok())
+                    else {
+                        break Fail::Upstream(format!("{status} without a location"));
+                    };
+                    hops += 1;
+                    if hops > MAX_HOPS {
+                        break Fail::Upstream("too many redirects".into());
+                    }
+                    at = resolve(&at, next);
+                    continue;
+                }
+                if status == 200 {
+                    return Ok((response, at));
+                }
+                let fail = Fail::Upstream(format!("upstream answered {status}"));
+                if status < 500 {
+                    return Err(fail);
+                }
+                break fail;
+            };
+            last = outcome;
+        }
+        Err(last)
+    }
+}
+
+fn fail_reply(fail: Fail, entry: &mut Entry) -> Reply {
+    match fail {
+        Fail::Denied(why) => {
+            entry.decision = "denied";
+            entry.reason = why;
+        }
+        Fail::Mismatch(why) => {
+            entry.decision = "hash-mismatch";
+            entry.reason = why;
+        }
+        Fail::Upstream(why) => {
+            entry.decision = "upstream-error";
+            entry.reason = why;
+        }
+    }
+    Reply::status(502, &entry.reason.clone())
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// A simple page: the index (`project` none) or a project's, with its
+/// files' names and hashes; `links` are the names and their URLs.
+fn page(
+    json: bool,
+    project: Option<(&str, &[(String, String)])>,
+    links: &[(String, String)],
+) -> Reply {
+    if json {
+        let body = match project {
+            None => json!({
+                "meta": { "api-version": "1.0" },
+                "projects": links.iter().map(|(n, _)| json!({ "name": n })).collect::<Vec<_>>(),
+            }),
+            Some((name, files)) => json!({
+                "meta": { "api-version": "1.0" },
+                "name": name,
+                "files": files.iter().zip(links).map(|((n, sha), (_, url))| json!({
+                    "filename": n,
+                    "url": url,
+                    "hashes": { "sha256": sha },
+                })).collect::<Vec<_>>(),
+            }),
+        };
+        return Reply::Bytes(200, JSON_PAGE, body.to_string().into_bytes());
+    }
+    let mut html = String::from("<!DOCTYPE html>\n<html><body>\n");
+    for (name, url) in links {
+        html.push_str(&format!(
+            "<a href=\"{}\">{}</a><br>\n",
+            escape(url),
+            escape(name)
+        ));
+    }
+    html.push_str("</body></html>\n");
+    Reply::Bytes(200, "text/html", html.into_bytes())
+}
+
+/// `rhizo proxy`: serves the build of lockfile `lock` (as `build`) on
+/// `listen` until its standard input closes, then ends it.
+pub fn run(
+    dir: &Path,
+    lock: &Path,
+    listen: SocketAddr,
+    build: &str,
+    offline: bool,
+) -> Result<(), String> {
+    let text =
+        fs::read_to_string(lock).map_err(|e| format!("cannot read {}: {e}", lock.display()))?;
+    let lock = Lock::parse(&text).map_err(|e| format!("{}: {e}", lock.display()))?;
+    let proxy = Proxy::start(
+        Config::load()?,
+        listen,
+        &dir.join("proxy"),
+        &crate::audit::dir(dir),
+        offline,
+    )?;
+    let token = proxy.register(build, lock)?;
+    println!(
+        "build {build}: index http://{}/{token}/simple/",
+        proxy.addr()
+    );
+    println!("(close the standard input to end the build)");
+    let _ = io::copy(&mut io::stdin(), &mut io::sink());
+    let s = proxy.end(&token)?;
+    println!(
+        "build {build} ended: {} served, {} denied, {} hash mismatches, {} upstream errors",
+        s.served, s.denied, s.mismatches, s.upstream_errors
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    /// A test CA and the certificate of `127.0.0.1` and `localhost` it
+    /// signed (test only, valid for a century).
+    const CA: &[u8] = include_bytes!("../testdata/proxy/ca.pem");
+    const CERT: &[u8] = include_bytes!("../testdata/proxy/upstream.pem");
+    const KEY: &[u8] = include_bytes!("../testdata/proxy/upstream.key");
+
+    type Routes = HashMap<String, (u16, Vec<(String, String)>, Vec<u8>)>;
+
+    /// A fake index over HTTPS on 127.0.0.1, answering `routes` by path.
+    fn upstream(routes: impl FnOnce(u16) -> Routes) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let routes = Arc::new(routes(port));
+        let certs = vec![CertificateDer::from_pem_slice(CERT).unwrap()];
+        let key = PrivateKeyDer::from_pem_slice(KEY).unwrap();
+        #[allow(deprecated, reason = "the same provider as the proxy's")]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap(),
+        );
+        std::thread::spawn(move || {
+            for tcp in listener.incoming().flatten() {
+                let (config, routes) = (Arc::clone(&config), Arc::clone(&routes));
+                std::thread::spawn(move || {
+                    let conn = rustls::ServerConnection::new(config).unwrap();
+                    let mut tls = rustls::StreamOwned::new(conn, tcp);
+                    let mut head = Vec::new();
+                    let mut byte = [0u8];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if tls.read(&mut byte).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let (status, headers, body) =
+                        routes
+                            .get(&path)
+                            .cloned()
+                            .unwrap_or((404, Vec::new(), Vec::new()));
+                    let mut out = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        body.len()
+                    );
+                    for (k, v) in headers {
+                        out.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    out.push_str("\r\n");
+                    let _ = tls.write_all(out.as_bytes());
+                    let _ = tls.write_all(&body);
+                    let _ = tls.flush();
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                });
+            }
+        });
+        port
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        hex(&Sha256::digest(bytes))
+    }
+
+    fn temp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rhizo-proxy-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// GETs `path` from the proxy; the status and body.
+    fn get(proxy: &Proxy, path: &str, accept: &str) -> (u16, Vec<u8>) {
+        let mut s = TcpStream::connect(proxy.addr()).unwrap();
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nHost: proxy\r\nAccept: {accept}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).unwrap();
+        let end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let status = String::from_utf8_lossy(&out[9..12]).parse().unwrap();
+        (status, out[end + 4..].to_vec())
+    }
+
+    const GOOD: &[u8] = b"a pinned wheel";
+    const OTHER_VERSION: &[u8] = b"version 2.0, not pinned";
+    const BIG: &[u8] = &[7; 4096];
+
+    /// A proxy in front of a fake index with project `demo`: version 1.0
+    /// pinned (a good wheel, one served with other bytes than its pinned
+    /// hash, one too big, one redirected to another host), version 2.0
+    /// not; and its build's token.
+    fn setup(tag: &str) -> (Proxy, String, PathBuf) {
+        let bad_pin = sha(b"what the lockfile pins");
+        let redirected = sha(b"redirected");
+        let port = upstream(|port| {
+            let file = |name: &str, sha: &str| {
+                json!({
+                    "filename": name,
+                    "url": format!("/files/{name}"),
+                    "hashes": { "sha256": sha },
+                })
+            };
+            let page = json!({
+                "meta": { "api-version": "1.0" },
+                "name": "demo",
+                "files": [
+                    file("demo-1.0-py3-none-any.whl", &sha(GOOD)),
+                    file("demo-2.0-py3-none-any.whl", &sha(OTHER_VERSION)),
+                    file("demo-1.0-bad.whl", &bad_pin),
+                    file("demo-1.0-big.whl", &sha(BIG)),
+                    file("demo-1.0-moved.whl", &redirected),
+                ],
+            });
+            let ok = |body: &[u8]| (200, Vec::new(), body.to_vec());
+            let moved = vec![(
+                "Location".to_string(),
+                format!("https://localhost:{port}/files/demo-1.0-moved.whl"),
+            )];
+            HashMap::from([
+                ("/simple/demo/".into(), ok(page.to_string().as_bytes())),
+                ("/files/demo-1.0-py3-none-any.whl".into(), ok(GOOD)),
+                ("/files/demo-2.0-py3-none-any.whl".into(), ok(OTHER_VERSION)),
+                ("/files/demo-1.0-bad.whl".into(), ok(b"other bytes")),
+                ("/files/demo-1.0-big.whl".into(), ok(BIG)),
+                ("/files/demo-1.0-moved.whl".into(), (302, moved, Vec::new())),
+            ])
+        });
+        let dir = temp(tag);
+        let ca = dir.join("ca.pem");
+        fs::write(&ca, CA).unwrap();
+        let config = Config::parse(&format!(
+            "index = \"https://127.0.0.1:{port}/simple/\"\n\
+             files = \"https://127.0.0.1:{port}/\"\n\
+             ca = \"{}\"\n\
+             max_file_bytes = 1024\n",
+            ca.display()
+        ))
+        .unwrap();
+        let proxy = Proxy::start(
+            config,
+            "127.0.0.1:0".parse().unwrap(),
+            &dir.join("proxy"),
+            &dir.join("audit"),
+            false,
+        )
+        .unwrap();
+        let lock = Lock::parse(&format!(
+            "# pinned by hand\nDemo==1.0 \\\n    --hash=sha256:{} \\\n    --hash=sha256:{bad_pin} \\\n    --hash=sha256:{} --hash=sha256:{redirected}\n",
+            sha(GOOD),
+            sha(BIG)
+        ))
+        .unwrap();
+        let token = proxy.register("demo-build", lock).unwrap();
+        (proxy, token, dir)
+    }
+
+    fn file(token: &str, bytes: &[u8], name: &str) -> String {
+        format!("/{token}/files/{}/{name}", sha(bytes))
+    }
+
+    fn log(dir: &Path) -> Vec<Value> {
+        let path = dir
+            .join("proxy")
+            .join(format!("proxy-{}.jsonl", date(crate::keys::now())));
+        fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn proxy_serves_pinned_files_only_and_from_the_cache_offline() {
+        let (proxy, token, dir) = setup("serves");
+        let (status, html) = get(&proxy, &format!("/{token}/simple/demo/"), "text/html");
+        let html = String::from_utf8(html).unwrap();
+        assert_eq!(status, 200);
+        assert!(html.contains("demo-1.0-py3-none-any.whl"));
+        assert!(
+            !html.contains("demo-2.0"),
+            "an unpinned version is not listed"
+        );
+        let (status, page) = get(&proxy, &format!("/{token}/simple/demo/"), JSON_PAGE);
+        let page: Value = serde_json::from_slice(&page).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(page["files"].as_array().unwrap().len(), 4);
+        let good = file(&token, GOOD, "demo-1.0-py3-none-any.whl");
+        assert_eq!(get(&proxy, &good, "*/*"), (200, GOOD.to_vec()));
+        let summary = proxy.end(&token).unwrap();
+        assert_eq!((summary.served, summary.denied), (3, 0));
+        // Offline, from the cache alone.
+        let offline = Proxy::start(
+            Config::default(),
+            "127.0.0.1:0".parse().unwrap(),
+            &dir.join("proxy"),
+            &dir.join("audit"),
+            true,
+        )
+        .unwrap();
+        let lock = Lock::parse(&format!("demo==1.0 --hash=sha256:{}\n", sha(GOOD))).unwrap();
+        let token = offline.register("offline", lock).unwrap();
+        let (status, html) = get(&offline, &format!("/{token}/simple/demo/"), "text/html");
+        assert_eq!(status, 200);
+        assert!(
+            String::from_utf8(html)
+                .unwrap()
+                .contains("demo-1.0-py3-none-any.whl")
+        );
+        let good = file(&token, GOOD, "demo-1.0-py3-none-any.whl");
+        assert_eq!(get(&offline, &good, "*/*"), (200, GOOD.to_vec()));
+        assert_eq!(offline.end(&token).unwrap().served, 2);
+        assert!(log(&dir).iter().any(|l| l["decision"] == "served"
+            && l["sha256"] == sha(GOOD).as_str()
+            && l["build"] == "demo-build"));
+        let report = crate::audit::verify(&dir.join("audit")).unwrap();
+        assert_eq!((report.records, report.problems), (2, Vec::<String>::new()));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proxy_refuses_projects_and_versions_off_the_lockfile() {
+        let (proxy, token, dir) = setup("off-list");
+        assert_eq!(
+            get(&proxy, &format!("/{token}/simple/numpy/"), "text/html").0,
+            404
+        );
+        get(&proxy, &format!("/{token}/simple/demo/"), "text/html");
+        let v2 = file(&token, OTHER_VERSION, "demo-2.0-py3-none-any.whl");
+        assert_eq!(get(&proxy, &v2, "*/*").0, 404);
+        assert_eq!(proxy.end(&token).unwrap().denied, 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proxy_refuses_a_wrong_hash_before_serving_a_byte() {
+        let (proxy, token, dir) = setup("hash");
+        get(&proxy, &format!("/{token}/simple/demo/"), "text/html");
+        let bad = format!(
+            "/{token}/files/{}/demo-1.0-bad.whl",
+            sha(b"what the lockfile pins")
+        );
+        let (status, body) = get(&proxy, &bad, "*/*");
+        assert_eq!(status, 502);
+        assert!(!body.windows(11).any(|w| w == b"other bytes"));
+        assert!(
+            !dir.join("proxy/cache/sha256")
+                .join(sha(b"what the lockfile pins"))
+                .exists()
+        );
+        assert_eq!(proxy.end(&token).unwrap().mismatches, 1);
+        assert!(log(&dir).iter().any(|l| l["decision"] == "hash-mismatch"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proxy_refuses_a_redirect_to_another_host() {
+        let (proxy, token, dir) = setup("redirect");
+        get(&proxy, &format!("/{token}/simple/demo/"), "text/html");
+        let moved = file(&token, b"redirected", "demo-1.0-moved.whl");
+        assert_eq!(get(&proxy, &moved, "*/*").0, 502);
+        assert!(log(&dir).iter().any(|l| {
+            l["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("redirected to another host")
+        }));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proxy_refuses_a_missing_or_dead_token() {
+        let (proxy, token, dir) = setup("token");
+        assert_eq!(get(&proxy, "/simple/demo/", "text/html").0, 403);
+        assert_eq!(get(&proxy, "/0123/simple/demo/", "text/html").0, 403);
+        assert_eq!(
+            get(&proxy, &format!("/{token}/simple/demo/"), "text/html").0,
+            200
+        );
+        proxy.end(&token).unwrap();
+        // Once the install ended, its token is dead.
+        assert_eq!(
+            get(&proxy, &format!("/{token}/simple/demo/"), "text/html").0,
+            403
+        );
+        assert!(proxy.end(&token).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proxy_refuses_a_file_over_the_size_limit() {
+        let (proxy, token, dir) = setup("size");
+        get(&proxy, &format!("/{token}/simple/demo/"), "text/html");
+        let big = file(&token, BIG, "demo-1.0-big.whl");
+        assert_eq!(get(&proxy, &big, "*/*").0, 502);
+        assert!(!dir.join("proxy/cache/sha256").join(sha(BIG)).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proxy_listens_on_no_unspecified_address() {
+        let dir = temp("listen");
+        let refused = Proxy::start(
+            Config::default(),
+            "0.0.0.0:0".parse().unwrap(),
+            &dir,
+            &dir.join("audit"),
+            true,
+        );
+        assert!(refused.is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proxy_lockfiles_are_read() {
+        let h = "a".repeat(64);
+        let lock = Lock::parse(&format!(
+            "# comment\nNumPy==2.1.0 --hash=sha256:{h} # trailing\nzope.interface==7.0 \\\n  --hash=sha256:{h}\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            lock.pins.keys().collect::<Vec<_>>(),
+            ["numpy", "zope-interface"]
+        );
+        assert_eq!(lock.pins["numpy"].version, "2.1.0");
+        for bad in [
+            "numpy>=2\n".to_string(),
+            "numpy==2.1.0\n".into(),
+            format!("numpy==2.1.0 --hash=md5:{h}\n"),
+            format!("numpy==2.1.0 --hash=sha256:{}\n", "g".repeat(64)),
+            format!("numpy==2 --hash=sha256:{h}\nNumPy==2 --hash=sha256:{h}\n"),
+        ] {
+            assert!(Lock::parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn proxy_configuration_is_read() {
+        let c = Config::parse(
+            "# a mirror\nindex = \"https://mirror.example/simple/\"\nfiles = \"https://mirror.example:8443/\"\nbuild_secs = 60\n",
+        )
+        .unwrap();
+        assert_eq!(c.index, "https://mirror.example/simple/");
+        assert_eq!(c.build_time, Duration::from_secs(60));
+        assert!(Config::parse("index = \"http://plain.example/simple/\"\n").is_err());
+        assert!(Config::parse("port = 3\n").is_err());
+        assert_eq!(
+            origin("https://Files.Example/x"),
+            Some("files.example:443".into())
+        );
+        assert_eq!(origin("https://u@evil/x"), None);
+        assert_eq!(
+            resolve("https://h:1/simple/demo/", "../../files/a.whl"),
+            "https://h:1/simple/demo/../../files/a.whl"
+        );
+        assert_eq!(
+            resolve("https://h:1/simple/demo/", "/f/a.whl"),
+            "https://h:1/f/a.whl"
+        );
+        assert_eq!(date(0), "1970-01-01");
+        assert_eq!(date(1_766_275_200), "2025-12-21");
+    }
+}

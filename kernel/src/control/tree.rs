@@ -237,6 +237,31 @@ impl Server {
             .map_or(0, |e| e.id)
     }
 
+    /// Enters the module children the kernel made at their agents'
+    /// requests (design D1 of `add-cell-modules`) in the table, each under
+    /// the next identifier and named by its module, so that the host sees
+    /// and names them (`ps`, `module list`, approvals).
+    pub(super) fn adopt_modules(&mut self) {
+        let tree = self.host.tree();
+        let new: Vec<u32> = tree
+            .iter()
+            .filter(|n| n.is_module())
+            .map(|n| n.id())
+            .filter(|&c| self.host_id(c) == 0)
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        let table = self.host.module_table();
+        for cell in new {
+            let image = table
+                .iter()
+                .find(|m| m.children.contains(&cell))
+                .map_or_else(|| b"module".to_vec(), |m| m.name.clone());
+            self.add(image, cell);
+        }
+    }
+
     /// Where a placement puts a cell: its parent in the tree and its spec,
     /// checked before the cell is made.
     pub(super) fn target(&self, p: &Placement) -> Result<(u32, cap::Spec), (Error, String)> {
@@ -459,6 +484,12 @@ impl Server {
                     String::from("accelerator handles are the host's to give"),
                 ));
             }
+            Request::Run(run) if run.modules.is_some() => {
+                return Err((
+                    Error::Denied,
+                    String::from("module policies are the host's to give"),
+                ));
+            }
             Request::Load { placement, .. } if !placed(self, placement) => {
                 return out("the loaded cell's parent");
             }
@@ -560,7 +591,10 @@ impl Server {
             | Request::Approvals
             | Request::Answer { .. }
             | Request::Accel { .. }
-            | Request::Accels => {
+            | Request::Accels
+            | Request::LoadModule { .. }
+            | Request::Modules
+            | Request::UnloadModule { .. } => {
                 return Err((
                     Error::Denied,
                     String::from("not for a client scoped to a subtree"),

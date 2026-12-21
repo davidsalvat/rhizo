@@ -89,7 +89,7 @@ pub fn now() -> u64 {
 }
 
 /// `N` bytes from the kernel's random source.
-fn random<const N: usize>() -> Result<[u8; N], String> {
+pub fn random<const N: usize>() -> Result<[u8; N], String> {
     use std::io::Read;
     let mut out = [0; N];
     fs::File::open("/dev/urandom")
@@ -342,7 +342,7 @@ fn make_dir(dir: &Path, mode: u32) -> Result<(), String> {
 
 /// Writes `text` to `path` with `mode`: a new file if `new`, else in
 /// place of the old one at once (a temporary file renamed).
-fn write(path: &Path, text: &str, mode: u32, new: bool) -> Result<(), String> {
+pub fn write(path: &Path, text: &str, mode: u32, new: bool) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
     let at = |e: std::io::Error| format!("{}: {e}", path.display());
     let tmp = path.with_extension("new");

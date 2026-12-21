@@ -64,6 +64,10 @@ Commands:
       --accel-mem <size>     Device memory it reserves (default 256M)
       --accel-time <pct>     Share of device time (default 100%)
       --accel-sessions <n>   Sessions open at once (default 4)
+      --modules <file>       Its module policy (TOML: [budget], approver,
+                             [[allow]] entries), with a kernel endpoint to
+                             add modules on, before it first runs
+                             (protocol 6)
   run python-agent --llm <url> --model <name> [--turns <n>] [--transcript]
                              The CPython agent against an OpenAI-compatible
                              model: suspended and resumed after every turn,
@@ -154,6 +158,24 @@ Commands:
                              ~/.config/rhizo/signing, the public key trusted
                              in $RHIZO_TRUST (default ~/.rhizo/trust) with
                              its purpose and validity (--days: its end)
+  module load <file> [--unsigned]
+                             Verify a module file (<file>.minisig against
+                             the trust directory, its revocation list, its
+                             architecture and its base) and load it into
+                             the kernel's module table (protocol 6);
+                             --unsigned: without a signature, matched only
+                             by entries that allow unsigned modules
+  module list                The modules loaded, with their children
+  module check               Loaded modules the revocation list revokes,
+                             and catalogue files refused or whose key
+                             expires within 30 days
+  module unload <name>[@<version>] [--kill]
+                             Drop a module from the table (no new adds; its
+                             template goes when no other module uses it);
+                             --kill ends its children
+  module resign <file> [--key <id>]
+                             Sign a module file again with a module key (by
+                             default the only one trusted)
   keys rotate <key> [--grace <days>]
                              Make a new module key, re-sign the catalogue's
                              files signed by <key> ($RHIZO_CATALOGUE,
@@ -165,6 +187,16 @@ Commands:
                              with the revocation key; a signing command in
                              ~/.config/rhizo/signing.toml (signer = \"...\")
                              signs instead of key files
+  proxy --lock <file> [options]
+                             Serve a build the files its lockfile pins
+                             (pip --require-hashes format) and nothing
+                             else, until the standard input closes; the
+                             index is ~/.config/rhizo/proxy.toml's (default
+                             PyPI), the log and cache in <state>/proxy/
+      --listen <addr:port>   Where the guest reaches the host (default
+                             127.0.0.1:0; never all interfaces)
+      --build <id>           The build's name in the logs (default build)
+      --offline              Serve the cache alone
   accel ls                   List the accelerators, the handles the host
                              granted on them, their domains, budgets and
                              open sessions (protocol 6)
@@ -253,14 +285,24 @@ pub struct Run {
     pub place: Place,
     /// An accelerator handle it holds from its start (protocol 6).
     pub accel: Option<RunAccel>,
+    /// Its module policy file (protocol 6, design D3 of
+    /// `add-cell-modules`).
+    pub modules: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Up(Up),
+    Proxy {
+        lock: PathBuf,
+        listen: std::net::SocketAddr,
+        build: String,
+        offline: bool,
+    },
     /// The background server `up` starts (not for users).
     Serve(Up),
-    Run(Run),
+    /// Boxed: the largest options by far.
+    Run(Box<Run>),
     Chat(Chat),
     Ps,
     /// `ps --tree`.
@@ -355,7 +397,35 @@ pub enum Command {
     AccelLs,
     /// `keys generate`, `rotate` or `revoke`.
     Keys(Keys),
+    /// `module load`, `list`, `check`, `unload` or `resign`.
+    Module(Module),
     Help,
+}
+
+/// The module table and catalogue (task 2.2 of `add-cell-modules`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Module {
+    /// Verifies a module file and loads it (`unsigned`: without a
+    /// signature, for development).
+    Load {
+        file: PathBuf,
+        unsigned: bool,
+    },
+    List,
+    Check,
+    /// Drops `name` (at `version`, needed when several are loaded) from
+    /// the kernel's table; `kill` ends its children.
+    Unload {
+        name: String,
+        version: Option<String>,
+        kill: bool,
+    },
+    /// Signs a module file again with `key` (default: the only module key
+    /// trusted), its signature counting already.
+    Resign {
+        file: PathBuf,
+        key: Option<String>,
+    },
 }
 
 /// Key management (task 2.1a of `add-cell-modules`).
@@ -485,7 +555,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
     let command = match name.as_str() {
         "up" => Command::Up(parse_up(args)?),
         "__serve" => Command::Serve(parse_up(args)?),
-        "run" => Command::Run(parse_run(args)?),
+        "run" => Command::Run(Box::new(parse_run(args)?)),
         "chat" => Command::Chat(parse_chat(args)?),
         "ps" | "list" => match args {
             [] => Command::Ps,
@@ -669,6 +739,8 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         },
         "accel" => parse_accel(args)?,
         "keys" => Command::Keys(parse_keys(args)?),
+        "module" => Command::Module(parse_module(args)?),
+        "proxy" => parse_proxy(args)?,
         "help" | "--help" | "-h" => Command::Help,
         other => return Err(format!("unknown command `{other}`\n\n{USAGE}")),
     };
@@ -878,6 +950,84 @@ fn parse_keys(args: &[String]) -> Result<Keys, String> {
     }
 }
 
+fn parse_module(args: &[String]) -> Result<Module, String> {
+    const USAGE: &str = "usage: rhizo module load <file> [--unsigned], module list, module check, \
+                         module unload <name>[@<version>] [--kill], or module resign <file> \
+                         [--key <id>]";
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    Ok(match words.as_slice() {
+        ["load", file] => Module::Load {
+            file: PathBuf::from(file),
+            unsigned: false,
+        },
+        ["load", file, "--unsigned"] | ["load", "--unsigned", file] => Module::Load {
+            file: PathBuf::from(file),
+            unsigned: true,
+        },
+        ["list"] => Module::List,
+        ["check"] => Module::Check,
+        ["unload", rest @ ..] => {
+            let kill = rest.contains(&"--kill");
+            let names: Vec<&&str> = rest.iter().filter(|w| **w != "--kill").collect();
+            let [name] = names.as_slice() else {
+                return Err(USAGE.into());
+            };
+            if name.starts_with("--") {
+                return Err(format!("unknown option `{name}`; {USAGE}"));
+            }
+            let (name, version) = match name.split_once('@') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (**name, None),
+            };
+            Module::Unload {
+                name: name.into(),
+                version,
+                kill,
+            }
+        }
+        ["resign", file] => Module::Resign {
+            file: PathBuf::from(file),
+            key: None,
+        },
+        ["resign", file, "--key", key] => Module::Resign {
+            file: PathBuf::from(file),
+            key: Some(key.to_string()),
+        },
+        _ => return Err(USAGE.into()),
+    })
+}
+
+fn parse_proxy(args: &[String]) -> Result<Command, String> {
+    const USAGE: &str =
+        "usage: rhizo proxy --lock <file> [--listen <addr:port>] [--build <id>] [--offline]";
+    let (mut lock, mut listen, mut build, mut offline) =
+        (None, "127.0.0.1:0".to_string(), "build".to_string(), false);
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        if flag == "--offline" {
+            offline = true;
+            continue;
+        }
+        let value = it
+            .next()
+            .ok_or_else(|| format!("{flag} needs a value; {USAGE}"))?;
+        match flag.as_str() {
+            "--lock" => lock = Some(PathBuf::from(value)),
+            "--listen" => listen.clone_from(value),
+            "--build" => build.clone_from(value),
+            _ => return Err(format!("unknown option `{flag}`; {USAGE}")),
+        }
+    }
+    Ok(Command::Proxy {
+        lock: lock.ok_or(USAGE)?,
+        listen: listen
+            .parse()
+            .map_err(|_| format!("--listen: `{listen}` is not an address and port"))?,
+        build,
+        offline,
+    })
+}
+
 fn parse_accel(args: &[String]) -> Result<Command, String> {
     const USAGE: &str = "usage: rhizo accel serve [--listen <addr>] \
                          [--engine fake|llama|api [--mem <size>] [--server <url> \
@@ -1085,6 +1235,7 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
             flag @ ("--accel-mem" | "--accel-sessions" | "--accel-time") => {
                 accel_budget_flag(&mut budget, flag, &value(flag)?)?;
             }
+            "--modules" => run.modules = Some(PathBuf::from(value("--modules")?)),
             "--detach" | "-d" => run.detach = true,
             "--transcript" => run.transcript = true,
             "--llm" => run.llm = Some(value("--llm")?),
@@ -1188,6 +1339,69 @@ mod tests {
         assert!(parse_words("up --memory lots").is_err());
         assert!(parse_words("up --vmm").is_err());
         assert!(parse_words("up --frobnicate 1").is_err());
+    }
+
+    #[test]
+    fn module_commands_parse() {
+        let m = |words: &str| match command(words) {
+            Command::Module(m) => m,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            m("module load np.rzmod --unsigned"),
+            Module::Load {
+                file: "np.rzmod".into(),
+                unsigned: true
+            }
+        );
+        assert_eq!(
+            m("module load np.rzmod"),
+            Module::Load {
+                file: "np.rzmod".into(),
+                unsigned: false
+            }
+        );
+        assert_eq!(m("module list"), Module::List);
+        assert_eq!(m("module check"), Module::Check);
+        assert_eq!(
+            m("module unload net@1 --kill"),
+            Module::Unload {
+                name: "net".into(),
+                version: Some("1".into()),
+                kill: true
+            }
+        );
+        assert_eq!(
+            m("module unload net"),
+            Module::Unload {
+                name: "net".into(),
+                version: None,
+                kill: false
+            }
+        );
+        assert_eq!(
+            m("module resign np.rzmod --key 1122334455667788"),
+            Module::Resign {
+                file: "np.rzmod".into(),
+                key: Some("1122334455667788".into())
+            }
+        );
+        for bad in [
+            "module",
+            "module load",
+            "module unload",
+            "module unload a b",
+            "module unload --force",
+            "module resign",
+            "module what",
+        ] {
+            assert!(parse_words(bad).is_err(), "{bad}");
+        }
+        let Command::Run(run) = command("run asker --modules agent.toml -- root") else {
+            panic!("not run");
+        };
+        assert_eq!(run.modules, Some(PathBuf::from("agent.toml")));
+        assert_eq!(run.args, ["root"]);
     }
 
     #[test]

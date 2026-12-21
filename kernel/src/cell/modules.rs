@@ -129,8 +129,8 @@ impl Host {
     /// name or version that is no label, `Exists` if the table holds that
     /// name at that version.
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(dead_code, reason = "used by in-kernel tests")
+        not(any(feature = "control", feature = "ktest")),
+        allow(dead_code, reason = "used by the control kernel and in-kernel tests")
     )]
     #[allow(clippy::too_many_arguments)]
     pub fn load_module(
@@ -284,6 +284,66 @@ impl Host {
             base,
             release_frame,
         )
+    }
+
+    /// The module table (task 2.2): each module with its children alive,
+    /// by the kernel's identifiers (template 0: a file-only module).
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn module_table(&mut self) -> Vec<rhizo_control::ModuleInfo> {
+        let tree = self.tree.get();
+        self.modules
+            .iter_mut()
+            .map(|m| {
+                m.children.retain(|&c| tree.get(c).is_some());
+                rhizo_control::ModuleInfo {
+                    name: m.name.as_bytes().to_vec(),
+                    version: m.version.as_bytes().to_vec(),
+                    digest: m.digest,
+                    unsigned: m.unsigned,
+                    template: m.template,
+                    children: m.children.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// Drops module `name` at `version` from the table (task 2.2, design
+    /// D4a): no add makes it again, and a delta file no longer loads
+    /// against it; its children live on. Returns its template if no other
+    /// module uses it (0: one does, or files only), and its children
+    /// alive; `None` if the table holds no such module.
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn unload_module(&mut self, name: &[u8], version: &[u8]) -> Option<(u32, Vec<u32>)> {
+        let at = self
+            .modules
+            .iter()
+            .position(|m| m.name.as_bytes() == name && m.version.as_bytes() == version)?;
+        let m = self.modules.remove(at);
+        let tree = self.tree.get();
+        let children = m.children.into_iter().filter(|&c| tree.get(c).is_some());
+        let shared = self.modules.iter().any(|o| o.template == m.template);
+        Some((if shared { 0 } else { m.template }, children.collect()))
+    }
+
+    /// Gives cell `id`, which the host is starting (`run --modules`, task
+    /// 2.2), module policy `policy` and a kernel endpoint with the
+    /// `modules` right, before it first runs. Refused: `Invalid` for a
+    /// policy whose labels are no labels or with too many entries, as the
+    /// tree refuses the policy, and as [`Host::grant_kernel`] refuses.
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn give_modules(&mut self, id: u32, policy: &Modules) -> Result<(), CapError> {
+        let policy = delegation(policy).map_err(|_| CapError::Invalid)?;
+        self.set_modules(id, policy)?;
+        self.grant_kernel(id, kernel::MODULES).map(|_| ())
     }
 
     /// Forgets the modules of template `id`, which is dropped.

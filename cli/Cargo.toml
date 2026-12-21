@@ -46,12 +46,22 @@ blake2 = "0.11"
 # `salsa20`, `pbkdf2`, `hmac` and `sha2` of the same project). Without
 # defaults: no password-hash strings, no thread pool.
 scrypt = { version = "0.12", default-features = false }
+# `rhizo proxy`, the package proxy of builder cells (design D5a of
+# `add-cell-modules`), on the host only: `ureq` (MIT OR Apache-2.0) as the
+# HTTPS client of the index, without its defaults (no gzip, no bundled
+# roots); `rustls` (Apache-2.0 OR ISC OR MIT) with `ring` (Apache-2.0 AND
+# ISC) as its cryptography, much smaller than aws-lc-rs and built without
+# cmake; `rustls-native-certs` (Apache-2.0 OR ISC OR MIT) for the system's
+# roots; `sha2` (MIT OR Apache-2.0, already in the tree through `scrypt`)
+# for the pinned hashes, with the CPU's SHA extensions on files of up to
+# 1 GiB. Upstream is verified, and the proxy speaks no TLS to builders.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+sha2 = "0.11"
 
 [dev-dependencies]
 proptest = "1"
-# Checks the hand-written SHA-256 of the audit log against RustCrypto's
-# (MIT OR Apache-2.0); tests only, not in the `rhizo` binary.
-sha2 = "0.10"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

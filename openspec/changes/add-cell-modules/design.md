@@ -609,6 +609,36 @@ kernel.**
   whitelist entries with `unsigned = true` match it, and `rhizo ps`
   shows it.
 
+**How the host speaks to the module table** (task 2.2). Control protocol
+version 6 gains three requests, added in place as version 6 is not yet
+released: `load module` (a template the host loaded, with the module's
+name, version, digest, whether it is unsigned, its egress request and
+its minimum limits; replies nothing), `modules` (the table: name,
+version, digest, unsigned, template and live children, by the host's
+identifiers) and `unload module` (name and version, with `kill` ending
+its children; replies the cells it ended). Unloading drops the module's
+template too when no other module uses it. A client scoped to a subtree
+is refused all three. Audit records `module-loaded` (30) and
+`module-unloaded` (31) record them; `rhizo module check` reads and
+reports only, and records nothing.
+
+Decided by the coordinator, replacing a fourth request (`set modules`)
+of the approved plan: a root agent's module policy travels at the end
+of version 6's `run` payload, written only when present, and is given
+before the cell first runs. A policy set by a later request would race
+the agent's first add. A version-5 encoder refuses a `run` carrying one
+(`Error::Version`), as it does accelerator handles.
+
+The manifest's keys `rhizo module load` reads: `egress_request`, a string
+in `--egress` syntax (no `model`; none when absent), and `min_limits`, a
+table of `memory` (bytes, or a size such as `"4M"`), `cpu` (nanoseconds,
+or a time such as `"2s"`), `sockets` and `cells`. Children the kernel
+makes of a module enter the control kernel's table of cells when the
+host next lists cells, approvals or modules, so `rhizo ps`, `rhizo
+approvals` and `rhizo module list` name them. `rhizo module list` marks
+unsigned modules, and `rhizo ps --tree` marks unsigned entries of a
+policy.
+
 **Delta files.** A sub-template's file can refer to its base instead of
 repeating it. A page record "same as base page N" (a new record kind,
 snapshot format version 16: version 14 shipped the module policy alone,
@@ -931,6 +961,37 @@ Alternatives:
   builder no network.** Kept as `--offline` from the cache. The online
   path stays, because resolving which files a lockfile's pins name
   needs the index's pages.
+
+**Task 3.0, as built** (`cli/src/proxy.rs`, `rhizo proxy --lock <file>
+[--listen <addr:port>] [--build <id>] [--offline]`):
+
+- **Dependencies.** `ureq` 3 without its defaults (no gzip, no bundled
+  roots), `rustls` 0.23 with `ring` (Apache-2.0 AND ISC) as its
+  cryptography rather than aws-lc-rs (much larger, OpenSSL-licensed
+  parts): ring has no post-quantum key exchange, which buys nothing for
+  public files checked by pinned hashes. `rustls-native-certs` loads the
+  system's roots. `deny.toml` allows ISC for ring, `rustls-webpki` and
+  `untrusted`. `sha2` was already in the tree (through `scrypt`).
+- **Upstream** is read as PEP 691 JSON pages only (PyPI and current
+  mirrors serve them); the proxy serves HTML or JSON as the builder asks.
+  Upstream URLs must be `https://` and end in `/`; no HTTP proxy is used,
+  whatever the environment says.
+- **The cache** keeps each file's name beside it
+  (`cache/sha256/<hash>.name`), so that `--offline` can list a pinned
+  project's files from the cache alone.
+- **Tokens.** The host ends a build (`Proxy::end`, and `rhizo proxy`
+  when its standard input closes); a token also dies after the build time
+  limit (`build_secs`, default an hour). A file is served only if the
+  build's own lockfile pins its hash and, online, a page the build read
+  listed it.
+- **The build summary** is a host record in the audit log,
+  `{"prev": ..., "host": {"kind": "proxy-build", ...}}`, appended under
+  the log's lock to the file `audit/head` names; the background server
+  re-reads the head under the lock before each line, so the chain stays
+  whole. `rhizo audit verify` counts host records outside the kernel's
+  sequence numbers.
+- **Configuration** (`~/.config/rhizo/proxy.toml`): `index`, `files`,
+  `ca`, `max_file_bytes`, `build_secs`.
 
 ## D6. A small static chat agent
 

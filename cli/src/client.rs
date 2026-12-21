@@ -107,8 +107,8 @@ impl Client {
         self.next_id += 1;
         let frame = request.encode_as(self.protocol, id).map_err(|_| {
             format!(
-                "this needs control protocol {VERSION} (accelerators); the VM's kernel speaks \
-                 {}. {UPGRADE}",
+                "this needs control protocol {VERSION} (accelerators, modules); the VM's kernel \
+                 speaks {}. {UPGRADE}",
                 self.protocol
             )
         })?;

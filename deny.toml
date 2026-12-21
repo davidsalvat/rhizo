@@ -22,6 +22,10 @@ allow = [
     # curve25519-dalek's x86_64 backend), never in the kernel or shipped
     # code (design D4a of add-cell-modules).
     "Unicode-3.0",
+    # ring (Apache-2.0 AND ISC), rustls-webpki and untrusted (ISC): the
+    # TLS of `rhizo proxy`, the package proxy of builder cells, host tool
+    # only (design D5a of add-cell-modules).
+    "ISC",
 ]
 confidence-threshold = 0.9
 

@@ -1615,6 +1615,258 @@ fn accelerators(
     )
 }
 
+/// What the module part of [`check`] uses of it.
+struct ModulesPart<'a> {
+    ok: &'a dyn Fn(&[&str]) -> Result<String>,
+    must: &'a dyn Fn(bool, &str, &str) -> Result,
+    refused_with: &'a dyn Fn(&[&str], &str) -> Result,
+    started: &'a dyn Fn(String) -> String,
+    /// The run's files, the trust directory among them.
+    files: &'a Path,
+}
+
+/// A module file (task 2.1 of `add-cell-modules`): `snapshot`, then the
+/// canonical manifest of module `name` at version 1 for this
+/// architecture, asking for `egress` and running in at least `min`, then
+/// the manifest's length.
+fn module_file(snapshot: &[u8], name: &str, egress: &str, min: &str) -> Vec<u8> {
+    let manifest = format!(
+        "arch = \"{}\"\negress_request = \"{egress}\"\nname = \"{name}\"\nversion = \"1\"\n\n\
+         [min_limits]\nmemory = \"{min}\"\nsockets = 2\n",
+        arch::current().id()
+    );
+    let mut file = snapshot.to_vec();
+    file.extend_from_slice(manifest.as_bytes());
+    file.extend_from_slice(&(manifest.len() as u32).to_le_bytes());
+    file
+}
+
+/// Modules through `rhizo` (task 2.2 of `add-cell-modules`, protocol 6):
+/// two modules made of a frozen `idle` and loaded unsigned, `module list`
+/// and `module check` on them; a root agent started with a policy (`run
+/// --modules`) whose add waits for the operator, which `rhizo approvals`
+/// lists, `rhizo approve` makes and `rhizo deny` refuses the second,
+/// both in the audit log (moved from task 1.3); an agent delegating a
+/// policy to its module, which `rhizo ps --tree` shows on the module
+/// (moved from 1.3a); and `module unload --kill` ending the module's
+/// child.
+fn modules_part(p: &ModulesPart) -> Result {
+    let ModulesPart {
+        ok,
+        must,
+        refused_with,
+        started,
+        files,
+    } = *p;
+    let wait = |what: &str, expected: &str, words: &[&str], seen: &dyn Fn(&str) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let out = ok(words)?;
+            if seen(&out) {
+                return Ok(out);
+            }
+            if Instant::now() > deadline {
+                return must(false, what, expected).map(|()| out);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let at = |name: &str| files.join(name).to_string_lossy().into_owned();
+    let write = |name: &str, bytes: &[u8]| {
+        std::fs::write(files.join(name), bytes).map_err(|e| format!("cannot write {name}: {e}"))
+    };
+    let source = started(ok(&["run", "idle", "--detach"])?);
+    ok(&["freeze", &source])?;
+    ok(&["save", &source, &at("idle.rhz")])?;
+    ok(&["kill", &source])?;
+    let snapshot =
+        std::fs::read(files.join("idle.rhz")).map_err(|e| format!("cannot read idle.rhz: {e}"))?;
+    write("net.rzmod", &module_file(&snapshot, "net", "full", "4M"))?;
+    write(
+        "coder.rzmod",
+        &module_file(&snapshot, "coder", "none", "4M"),
+    )?;
+    std::fs::create_dir_all(files.join("trust/keys"))
+        .map_err(|e| format!("cannot make the trust directory: {e}"))?;
+    refused_with(&["module", "load", &at("net.rzmod")], "net.rzmod.minisig")?;
+    for name in ["net.rzmod", "coder.rzmod"] {
+        let out = ok(&["module", "load", &at(name), "--unsigned"])?;
+        must(
+            out.contains("loaded module") && out.contains("unsigned"),
+            "`rhizo module load --unsigned` loads the module",
+            "`loaded module ... unsigned as template N`",
+        )?;
+    }
+    refused_with(
+        &["module", "load", &at("net.rzmod"), "--unsigned"],
+        "loaded already",
+    )?;
+    let out = ok(&["module", "list"])?;
+    must(
+        out.lines()
+            .any(|l| l.starts_with("net 1 ") && l.contains("unsigned"))
+            && out.lines().any(|l| l.starts_with("coder 1 "))
+            && out.contains("2 loaded"),
+        "`rhizo module list` shows both modules, unsigned",
+        "`net 1 ... unsigned`, `coder 1 ...` and `2 loaded`",
+    )?;
+    let out = ok(&["module", "check"])?;
+    must(
+        out.contains("2 loaded and 0 catalogue modules checked, 0 findings"),
+        "`rhizo module check` finds nothing revoked in an empty trust directory",
+        "`2 loaded and 0 catalogue modules checked, 0 findings`",
+    )?;
+    // A root agent whose adds of `net`, which asks for egress, wait for
+    // the operator.
+    write(
+        "root.toml",
+        b"[budget]\nchildren = 2\nmemory = \"8M\"\nsockets = 4\n\n\
+          [[allow]]\nmodule = \"net\"\negress = \"granted\"\nunsigned = true\n",
+    )?;
+    let root = started(ok(&[
+        "run",
+        "asker",
+        "--detach",
+        "--modules",
+        &at("root.toml"),
+        "--egress",
+        "full",
+        "--mem",
+        "64M",
+        "--sockets",
+        "64",
+        "--cells",
+        "4",
+        "--",
+        "root",
+    ])?);
+    let asked = |out: &str| -> Option<String> {
+        out.lines()
+            .find(|l| l.contains(&format!(" {root}  net 1 as `")))
+            .and_then(|l| l.split_whitespace().next())
+            .map(String::from)
+    };
+    let out = wait(
+        "`rhizo approvals` lists the root agent's add of `net`",
+        "`N  CELL  net 1 as `n`, egress full` and `1 waiting`",
+        &["approvals"],
+        &|out| asked(out).is_some() && out.contains("1 waiting"),
+    )?;
+    must(
+        out.contains("net 1 as `n`, egress full"),
+        "the approval shows the module, its label and its egress",
+        "`net 1 as `n`, egress full`",
+    )?;
+    let first = asked(&out).unwrap_or_default();
+    ok(&["approve", &first])?;
+    // Its child, then the second add waiting.
+    // The module child's row: indented, its module as its image.
+    let row_of = |out: &str| {
+        out.lines()
+            .any(|l| l.starts_with("  ") && l.contains(" net ") && !l.contains("modules"))
+    };
+    let out = wait(
+        "`rhizo approve` makes the module child, and the second add waits",
+        "a child under the agent in `ps --tree`, then another approval",
+        &["approvals"],
+        &|out| asked(out).is_some_and(|n| n != first),
+    )?;
+    let second = asked(&out).unwrap_or_default();
+    let tree = ok(&["ps", "--tree"])?;
+    must(
+        row_of(&tree),
+        "the approved module child is under the agent",
+        "an indented row for `n`",
+    )?;
+    ok(&["deny", &second])?;
+    wait(
+        "`rhizo deny` refuses the second add",
+        "`0 waiting`",
+        &["approvals"],
+        &|out| out.contains("0 waiting"),
+    )?;
+    wait(
+        "the audit log records the operator's answers",
+        "`approved` and `approval-refused` lines for the agent",
+        &["audit", "tail"],
+        &|out| {
+            out.lines()
+                .any(|l| l.contains("approved") && l.contains("by the operator"))
+                && out.lines().any(|l| l.contains("approval-refused"))
+        },
+    )?;
+    // An agent delegating a policy to its module `coder`.
+    write(
+        "delegator.toml",
+        b"[budget]\nchildren = 4\nmemory = \"32M\"\nsockets = 16\n\n\
+          [[allow]]\nmodule = \"coder\"\nunsigned = true\n\
+          [[allow]]\nmodule = \"python\"\nversion = \"3\"\n\
+          [[allow]]\nmodule = \"numpy\"\n[[allow]]\nmodule = \"net\"\n",
+    )?;
+    let delegator = started(ok(&[
+        "run",
+        "asker",
+        "--detach",
+        "--modules",
+        &at("delegator.toml"),
+        "--mem",
+        "64M",
+        "--sockets",
+        "64",
+        "--cells",
+        "8",
+        "--",
+        "delegator",
+    ])?);
+    let shown =
+        "delegated modules python 3, numpy, net; 2 children, mem 8M, 4 sockets, approver parent";
+    let out = wait(
+        "`rhizo ps --tree` shows the policy the agent delegated to its module",
+        shown,
+        &["ps", "--tree"],
+        &|out| out.contains(shown),
+    )?;
+    must(
+        out.contains("modules coder (unsigned), python 3, numpy, net; 4 children, mem 32M"),
+        "`rhizo ps --tree` shows the agent's own policy",
+        "`modules coder (unsigned), python 3, numpy, net; 4 children, mem 32M`",
+    )?;
+    // Unloaded with `--kill`: the approved child ends, and the table
+    // holds `coder` alone.
+    let out = ok(&["module", "unload", "net", "--kill"])?;
+    let child = out.split(['[', ']']).nth(1).unwrap_or_default().to_string();
+    must(
+        out.contains("unloaded module net 1") && child.parse::<u32>().is_ok(),
+        "`rhizo module unload --kill` drops the module and ends its child",
+        "`unloaded module net 1` and `ended its children [N]`",
+    )?;
+    let out = ok(&["ps"])?;
+    must(
+        out.lines()
+            .any(|l| l.split_whitespace().next() == Some(child.as_str()) && l.contains("killed")),
+        "the module's child is ended",
+        &format!("a `killed` line for cell {child}"),
+    )?;
+    let out = ok(&["module", "list"])?;
+    must(
+        !out.contains("net 1 ") && out.contains("1 loaded"),
+        "`rhizo module list` no longer shows `net`",
+        "`coder` alone, `1 loaded`",
+    )?;
+    refused_with(&["module", "unload", "net"], "no module net is loaded")?;
+    for cell in [&root, &delegator] {
+        ok(&["kill", cell, "--tree"])?;
+    }
+    ok(&["module", "unload", "coder"])?;
+    wait(
+        "the audit log records the modules loaded and unloaded",
+        "`module-loaded` and `module-unloaded` lines",
+        &["audit", "tail"],
+        &|out| out.contains("module-loaded") && out.contains("module-unloaded"),
+    )?;
+    Ok(())
+}
+
 pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &str) -> Result {
     strangers_are_refused(vmm, accel, kernel, reproduce)?;
     let state = target_dir()
@@ -1630,6 +1882,13 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .arg("--state")
             .arg(&state)
             .args(words)
+            // A trust directory and catalogue of this run's own, beside
+            // the state, which `rhizo down` leaves with its logs only.
+            .env("RHIZO_TRUST", state.with_extension("files").join("trust"))
+            .env(
+                "RHIZO_CATALOGUE",
+                state.with_extension("files").join("catalogue"),
+            )
             .current_dir(workspace_root())
             .output()
             .map_err(|e| format!("cannot run {}: {e}", rhizo.display()))?;
@@ -1930,8 +2189,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         ok(&["reparent", &search, "--to", &agent])?;
         // Protocol 5: a CPU set on `reparent` to a root (this VM's one CPU
         // has none to give), and the adds waiting for the operator (none
-        // yet: modules load through the host from task 2.2 of
-        // `add-cell-modules` on).
+        // yet).
         refused_with(
             &["reparent", &search, "--to", "root", "--cpus", "1"],
             "an exclusive CPU set for a root",
@@ -1948,6 +2206,13 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "no add waits for the operator as approval 7",
             )?;
         }
+        modules_part(&ModulesPart {
+            ok: &ok,
+            must: &must,
+            refused_with: &refused_with,
+            started: &started,
+            files: &files,
+        })?;
         ok(&["policy", &agent, "--egress", "tcp:10.0.2.2:9"])?;
         ok(&[
             "policy",
@@ -2951,6 +3216,14 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     let result = scenario();
     let down = ok(&["down"]);
     result.and(down.map(|_| ()))?;
+    let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
+    let stack = stack_used(&console);
+    report::text(&format!("[xtask] control: kernel stack {stack:?}"));
+    must(
+        stack.is_some_and(|(used, size)| size - used >= STACK_MARGIN),
+        &format!("the control kernel's stack keeps {STACK_MARGIN} bytes unused"),
+        &format!("`kernel stack: N of M bytes used` with M - N >= {STACK_MARGIN} in `console.log`"),
+    )?;
     let mut left: Vec<String> = std::fs::read_dir(&state)
         .map_err(|e| format!("cannot read {}: {e}", state.display()))?
         .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
@@ -2965,6 +3238,24 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     let _ = std::fs::remove_dir_all(&state);
     let _ = std::fs::remove_dir_all(&files);
     Ok(())
+}
+
+/// Bytes of the control kernel's stack that the whole scenario must leave
+/// unused: a request path that grows deeper fails here, not in the guard
+/// page under the stack.
+const STACK_MARGIN: u64 = 16 * 1024;
+
+/// The bytes of its kernel stack a control kernel used and the stack's
+/// size, from the line it prints at the power off.
+fn stack_used(console: &str) -> Option<(u64, u64)> {
+    let line = console
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("kernel stack: "))?;
+    let (used, rest) = line.split_once(" of ")?;
+    let size = rest.strip_suffix(" bytes used")?;
+    let (used, size) = (used.parse().ok()?, size.parse().ok()?);
+    (used <= size).then_some((used, size))
 }
 
 /// Whether a turn of the chat agent against the fake model answers right:
@@ -3146,6 +3437,14 @@ mod tests {
             host.token,
             Transfer::new(Vmm::QemuMicrovm).unwrap().host.token
         );
+    }
+
+    #[test]
+    fn the_kernel_stack_line_is_read() {
+        let console = "boot\nkernel stack: 41000 of 65536 bytes used\n";
+        assert_eq!(stack_used(console), Some((41000, 65536)));
+        assert_eq!(stack_used("kernel stack: 9 of 8 bytes used"), None);
+        assert_eq!(stack_used("no line"), None);
     }
 
     #[test]
