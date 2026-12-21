@@ -50,12 +50,13 @@ unicodedata unicodedata.c
 zlib zlibmodule.c
 ";
 /// The scripts a CPython cell runs, from `cells/python` to `/app`.
-pub const SCRIPTS: [&str; 5] = [
+pub const SCRIPTS: [&str; 6] = [
     "agent_demo.py",
     "agent_loop.py",
     "agent_chat.py",
     "channel_pair.py",
     "rhizo_build.py",
+    "rhizo_module.py",
 ];
 /// Linked statically, with its segments on 2 MiB boundaries so the kernel
 /// maps whole 2 MiB pieces of them with 2 MiB pages (design D2 of

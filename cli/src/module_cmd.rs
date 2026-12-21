@@ -34,6 +34,7 @@ pub fn run(dir: &Dir, command: Module) -> Result<(), String> {
             kill,
         } => unload(dir, &name, version.as_deref(), kill),
         Module::Resign { file, key } => resign(&paths, &file, key.as_deref(), now),
+        Module::Build(options) => crate::build::build(dir, &options),
     }
 }
 

@@ -950,6 +950,13 @@ coordinator for task 3.2).**
   its `.minisig` into the catalogue directory; `rhizo module load` then
   accepts it. Both are audit records.
 
+**`module build`, as built** (`cli/src/build.rs`, `cells/python/rhizo_build.py`):
+
+- **The warm-up is the module server's.** After `ready` the installer asks the index for its token's root page until it gets `403`, so its token is dead before anything else runs. Then it serves `repl:python` as `rhizo_module.py` does: it imports the `--import` modules, prints `warm` and is frozen there. A copy of the module is therefore a `repl:python` module (`interface = "repl:python"` in the manifest). `rhizo_module.py` joins the static CPython cell's scripts; the standard library modules it imports were already packed.
+- **Pure-Python wheels only, in practice.** The static cell cannot load extension modules (no `dlopen`), so a wheel with one installs, but its import at the warm-up fails the build.
+- **The proxy's cache and log stay in the VM's state** (`<state>/proxy`, design D5a) after `rhizo down`, beside the audit log.
+- **`--twice` runs the builders one after the other.** The first is frozen as soon as it prints `warm`, the second is compared and killed; a difference writes nothing.
+
 ## D5a. The package proxy (`rhizo proxy`)
 
 The builder's only way out is a minimal proxy that Rhizo ships. It is a

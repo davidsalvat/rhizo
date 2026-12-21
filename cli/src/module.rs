@@ -265,9 +265,7 @@ impl<'a> ModuleFile<'a> {
         })
     }
 
-    /// The file of `snapshot` with `manifest` (tests only until `rhizo
-    /// module build`, task 3.2, writes module files).
-    #[cfg(test)]
+    /// The file of `snapshot` with `manifest`.
     pub fn build(snapshot: &[u8], manifest: &Manifest) -> Vec<u8> {
         let text = manifest.doc.encode();
         let mut out = Vec::with_capacity(snapshot.len() + text.len() + 4);

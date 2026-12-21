@@ -1,0 +1,308 @@
+//! `rhizo module build` (task 3.2 of `add-cell-modules`, design D5, "How
+//! `rhizo module build`, `review` and `approve` work"): one builder, or two
+//! independent ones with `--twice`, install a lockfile through the package
+//! proxy this command runs; the first is frozen and saved as an unsigned
+//! module file whose manifest records the lockfile's and the installed
+//! tree's digests.
+
+use crate::client::Client;
+use crate::module::{self, Manifest, ModuleFile, Toml, Value};
+use crate::proxy::{Config, Lock, Proxy};
+use crate::state::Dir;
+use rhizo_control::{Body, Egress, Message, Placement, Request, Run};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use xtask::vmm::Vmm;
+
+/// Where the lockfile is in a builder's files.
+const LOCK: &str = "/build/lock.txt";
+/// The time `SOURCE_DATE_EPOCH` fixes: 1980-01-01, the first a wheel's zip
+/// entries can hold.
+const EPOCH: &str = "315532800";
+
+/// What `rhizo module build` was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    pub lock: PathBuf,
+    pub name: String,
+    pub version: String,
+    pub twice: bool,
+    /// The modules imported as the warm-up.
+    pub imports: Vec<String>,
+    pub out: PathBuf,
+    /// The proxy serves its cache alone.
+    pub offline: bool,
+}
+
+/// Where the host listens for what the guest reaches at `rule`'s address:
+/// on QEMU's user network the gateway is the host's loopback, elsewhere
+/// the tap device's host address is the guest's view too.
+fn listen_address(rule: &rhizo_control::Rule, vmm: Vmm) -> SocketAddr {
+    let ip = match vmm {
+        Vmm::QemuVirt | Vmm::QemuMicrovm | Vmm::QemuQ35 => Ipv4Addr::LOCALHOST,
+        Vmm::Firecracker | Vmm::CloudHypervisor => Ipv4Addr::from(rule.addr),
+    };
+    SocketAddr::from((ip, rule.lo))
+}
+
+/// The manifest of a module built from `lock` (its bytes) into a tree of
+/// digest `tree`.
+fn manifest(o: &Options, arch: &str, lock: &[u8], tree: &str) -> Result<Manifest, String> {
+    let s = |v: &str| Value::Str(v.into());
+    let mut doc = Toml::default();
+    for (k, v) in [
+        ("name", o.name.as_str()),
+        ("version", o.version.as_str()),
+        ("arch", arch),
+        ("interface", "repl:python"),
+        ("egress_request", "none"),
+        ("builder", "rhizo_build.py"),
+        ("tree_digest", tree),
+    ] {
+        doc.top.insert(k.into(), s(v));
+    }
+    doc.top
+        .insert("lockfile_digest".into(), s(&module::digest(lock)));
+    if !o.imports.is_empty() {
+        doc.top.insert("warm_up".into(), s(&o.imports.join(",")));
+    }
+    doc.top
+        .insert("builds".into(), Value::Int(if o.twice { 2 } else { 1 }));
+    Manifest::new(doc)
+}
+
+/// Starts a builder for `url`, its output watched: its cell and the
+/// identifier its output comes with.
+fn start(
+    client: &mut Client,
+    egress: &Egress,
+    o: &Options,
+    lock: &[u8],
+    url: &str,
+) -> Result<(u32, u32), String> {
+    let mut argv = vec!["/usr/bin/python3", "/app/rhizo_build.py", url];
+    argv.extend(o.imports.iter().map(String::as_str));
+    let request = Request::Run(Run {
+        image: b"cpython".to_vec(),
+        files_from: b"cpython-files".to_vec(),
+        argv: argv.iter().map(|a| a.as_bytes().to_vec()).collect(),
+        envp: [
+            format!("SOURCE_DATE_EPOCH={EPOCH}"),
+            "PYTHONHASHSEED=0".into(),
+        ]
+        .map(String::into_bytes)
+        .to_vec(),
+        files: vec![(LOCK.as_bytes().to_vec(), lock.to_vec())],
+        placement: Placement {
+            label: b"builder".to_vec(),
+            egress: egress.clone(),
+            ..Placement::root()
+        },
+        watch: true,
+        builder: true,
+        ..Run::default()
+    });
+    let reply = client.call(&request)?;
+    match reply.body {
+        Body::Cell(id) => Ok((id, reply.id)),
+        other => Err(format!("unexpected reply {other:?}")),
+    }
+}
+
+/// Reads builder `id`'s output (watched as `watch`), shown with `tag`,
+/// until it prints `end`: the digest its `tree` line gave, if any.
+fn until(
+    client: &mut Client,
+    id: u32,
+    watch: u32,
+    tag: &str,
+    end: &str,
+) -> Result<Option<String>, String> {
+    let (mut partial, mut tree, mut last) = (Vec::new(), None, String::new());
+    loop {
+        match client.next()? {
+            (w, Message::Output { data, .. }) if w == watch => {
+                partial.extend_from_slice(&data);
+                while let Some(at) = partial.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = partial.drain(..=at).collect();
+                    let line = String::from_utf8_lossy(&line).trim_end().to_string();
+                    println!("[{tag}] {line}");
+                    if let Some(d) = line.strip_prefix("tree ") {
+                        tree = Some(d.to_string());
+                    }
+                    if line == end {
+                        return Ok(tree);
+                    }
+                    last = line;
+                }
+            }
+            (w, Message::Ended { .. }) if w == watch => {
+                return Err(format!("builder {id} ended before `{end}`: {last}"));
+            }
+            (w, Message::Failed { error, .. }) if w == watch => {
+                return Err(format!("builder {id}: {}", error.as_str()));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Where the module file goes: `out/<name>-<version>.rzmod`.
+pub fn file_name(out: &Path, name: &str, version: &str) -> PathBuf {
+    out.join(format!("{name}-{version}.rzmod"))
+}
+
+pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
+    let lock =
+        std::fs::read(&o.lock).map_err(|e| format!("cannot read {}: {e}", o.lock.display()))?;
+    let pins = std::str::from_utf8(&lock)
+        .map_err(|_| "the lockfile is not UTF-8".to_string())
+        .and_then(Lock::parse)
+        .map_err(|e| format!("{}: {e}", o.lock.display()))?;
+    let mut client = Client::connect(dir)?;
+    let index = crate::index_rules(&client, "module build")?;
+    let vmm = Vmm::parse(&client.info.vmm)?;
+    let proxy = Proxy::start(
+        Config::load()?,
+        listen_address(&index[0], vmm),
+        &dir.0.join("proxy"),
+        &crate::audit::dir(&dir.0),
+        o.offline,
+    )
+    .map_err(|e| format!("module build: the package proxy: {e}"))?;
+    let guest = &index[0];
+    let at = format!("{}:{}", Ipv4Addr::from(guest.addr), guest.lo);
+    let egress = Egress::Rules(index.clone());
+    let mut builders = Vec::new();
+    let result = (|| {
+        let mut trees = Vec::new();
+        for n in 1..=if o.twice { 2 } else { 1 } {
+            let tag = format!("builder {n}");
+            let token = proxy.register(&format!("{}-{} {tag}", o.name, o.version), pins.clone())?;
+            let url = format!("http://{at}/{token}/simple/");
+            let started = start(&mut client, &egress, o, &lock, &url);
+            let ready = started.and_then(|(id, watch)| {
+                builders.push(id);
+                Ok((id, watch, until(&mut client, id, watch, &tag, "ready")?))
+            });
+            // Its token dies once it is ready, or failed (design D5).
+            let ended = proxy.end(&token);
+            let (id, watch, tree) = ready?;
+            ended?;
+            let tree = tree.ok_or_else(|| format!("builder {id} printed no tree digest"))?;
+            println!("[rhizo] {tag}: cell {id}, tree {tree}");
+            // Frozen where it prints `warm`: its token is dead and its
+            // warm-up done (design D5).
+            until(&mut client, id, watch, &tag, "warm")?;
+            if n == 1 {
+                client.call(&Request::Freeze(id))?;
+            }
+            trees.push(tree);
+        }
+        if trees.iter().any(|t| *t != trees[0]) {
+            return Err(format!(
+                "the two builds differ: tree {} and tree {}; nothing written",
+                trees[0], trees[1]
+            ));
+        }
+        let (snapshot, _) = crate::receive(&mut client, |host| Request::Save {
+            cell: builders[0],
+            host,
+        })?;
+        let manifest = manifest(o, &client.info.arch, &lock, &trees[0])?;
+        let file = file_name(&o.out, &o.name, &o.version);
+        let bytes = ModuleFile::build(&snapshot, &manifest);
+        let tmp = file.with_extension("partial");
+        std::fs::write(&tmp, &bytes)
+            .and_then(|()| std::fs::rename(&tmp, &file))
+            .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        println!(
+            "built {} ({} bytes, tree {}, {} build{}), unsigned: review it with `rhizo module review`",
+            file.display(),
+            bytes.len(),
+            trees[0],
+            trees.len(),
+            if trees.len() == 2 { "s equal" } else { "" }
+        );
+        Ok(())
+    })();
+    // Every builder's domain goes, whatever happened.
+    for id in builders {
+        let _ = client.call(&Request::Kill(id));
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_manifests_record_the_build() {
+        let o = Options {
+            lock: "lock.txt".into(),
+            name: "demo".into(),
+            version: "1.0".into(),
+            twice: true,
+            imports: vec!["demo".into(), "json".into()],
+            out: ".".into(),
+            offline: false,
+        };
+        let tree = "ab".repeat(32);
+        let m = manifest(&o, "x86_64", b"demo==1.0 --hash=sha256:00\n", &tree).unwrap();
+        let text = m.doc.encode();
+        let back = ModuleFile::parse(&ModuleFile::build(b"snapshot", &m))
+            .unwrap()
+            .manifest;
+        assert_eq!(back, m);
+        for line in [
+            "name = \"demo\"",
+            "version = \"1.0\"",
+            "arch = \"x86_64\"",
+            "interface = \"repl:python\"",
+            "egress_request = \"none\"",
+            "warm_up = \"demo,json\"",
+            "builds = 2",
+            &format!("tree_digest = \"{tree}\""),
+            &format!(
+                "lockfile_digest = \"{}\"",
+                module::digest(b"demo==1.0 --hash=sha256:00\n")
+            ),
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line} in {text}");
+        }
+        let one = manifest(
+            &Options {
+                twice: false,
+                imports: Vec::new(),
+                ..o
+            },
+            "x86_64",
+            b"",
+            &tree,
+        )
+        .unwrap()
+        .doc
+        .encode();
+        assert!(one.contains("builds = 1") && !one.contains("warm_up"));
+    }
+
+    #[test]
+    fn the_proxy_listens_where_the_guest_reaches_the_host() {
+        let rule = rhizo_control::Rule {
+            proto: rhizo_control::Proto::Tcp,
+            addr: [172, 16, 0, 1],
+            prefix: 32,
+            lo: 3141,
+            hi: 3141,
+        };
+        assert_eq!(
+            listen_address(&rule, Vmm::QemuMicrovm),
+            "127.0.0.1:3141".parse().unwrap()
+        );
+        assert_eq!(
+            listen_address(&rule, Vmm::Firecracker),
+            "172.16.0.1:3141".parse().unwrap()
+        );
+    }
+}
