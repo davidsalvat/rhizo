@@ -12,9 +12,9 @@ version 21 is reserved for this change.
 
 ## 1. Libraries
 
-- [ ] 1.1 `rhizo-cap`: `tree/budgets.rs` with `NetBudget`, owners, carving, `set_net`, `own_net`, `has_budgets`, and deadlines (`OnDeadline`, the clock, `set_deadline`, `pause`, `resume`, `next_deadline`, `take_expired`), time passed in; the two `Node` fields and the checks in `reparent` and `add_copies` (D1, D3); property tests that every owner's carved budgets fit after any sequence of sets, moves, copies and ends, and that a refused change leaves the tree as it was; verify `cargo test -p rhizo-cap budgets`
+- [x] 1.1 `rhizo-cap`: `tree/budgets.rs` with `NetBudget`, owners, carving, `set_net`, `own_net`, promotion, and deadlines (`OnDeadline`, the clock, `set_deadline`, `pause`, `resume`, `next_deadline`, `take_expired`), time passed in, kept in `Tree::extras`; the calls in `add_copies`, `reparent`, `end`, `rekey` and `check` (D1, D3); property tests that every owner's carved budgets fit after any sequence of sets, moves, copies and ends, that a promotion creates no budget, and that a refused change leaves the tree as it was; verify `cargo test -p rhizo-cap budgets`
 - [x] 1.2 `rhizo-net`: `budget.rs` with buckets per owner, the table of networks, charges in the card arms of `send`, `recv`, `send_datagram` and `connect_out`, the refill and wake-up in `poll_wire`, `drop_network` and `rename_network` (D2); host tests of the bound over intervals, end of file, whole datagrams, `ENOBUFS` on connections, and loopback never charged; verify `cargo test -p rhizo-net budget`
-- [ ] 1.3 `rhizo-control`: `Budgets` and the trailing record on `limits` in version 6, refused by `encode_as(5)`, with every decoding check (D7); verify `cargo test -p rhizo-control`
+- [x] 1.3 `rhizo-control`: `Budgets` and the trailing record on `limits` in version 6, refused by `encode_as(5)`, with every decoding check (D7); verify `cargo test -p rhizo-control`
 
 ## 2. Kernel
 
@@ -36,7 +36,7 @@ version 21 is reserved for this change.
 A pull request of its own, ahead of the others (decision 9): it fixes a
 bug on main.
 
-- [ ] 5.1 A test, failing first on main, that a suspended cell's changed limits reach its saved file; the control kernel records the tree section and quotas into a suspended cell's snapshot before exporting it (D5); the budgets join that record with task 4.2; verify the test and the `control` test step on both architectures
+- [x] 5.1 A test, failing first on main, that a suspended cell's changed limits reach its saved file; the control kernel records the tree section and quotas into a suspended cell's snapshot before exporting it (D5); the budgets join that record with task 4.2; verify the test and the `control` test step on both architectures
 
 ## 6. Benchmarks and security
 

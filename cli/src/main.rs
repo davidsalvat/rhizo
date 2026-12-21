@@ -1049,7 +1049,11 @@ fn policy(client: &mut Client, id: u32, place: &tree::Place) -> Result<(), Strin
             sockets: place.sockets.unwrap_or(now.sockets),
             cells: place.cells.unwrap_or(now.cells),
         };
-        let reply = client.call(&Request::Limits { cell: id, limits })?;
+        let reply = client.call(&Request::Limits {
+            cell: id,
+            limits,
+            budgets: rhizo_control::Budgets::NONE,
+        })?;
         println!(
             "set {id}'s limits to {} in {}",
             tree::show_limits(&limits),

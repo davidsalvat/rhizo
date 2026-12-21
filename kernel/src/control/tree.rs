@@ -395,8 +395,19 @@ impl Server {
         Ok(Body::None)
     }
 
-    pub(super) fn limits(&mut self, target: u32, limits: &wire::Limits) -> Outcome {
+    pub(super) fn limits(
+        &mut self,
+        target: u32,
+        limits: &wire::Limits,
+        budgets: wire::Budgets,
+    ) -> Outcome {
         let cell = self.node_of(target)?;
+        // Until the kernel keeps them (tasks 2.x of `add-budgets-v2`).
+        if budgets != wire::Budgets::NONE {
+            return Err(invalid(String::from(
+                "this kernel keeps no network budget or deadline yet",
+            )));
+        }
         self.host
             .set_tree_limits(cell, limits_of(limits), Actor::Host)
             .map_err(tree_error)?;
@@ -567,7 +578,7 @@ impl Server {
                     return Err((Error::Denied, String::from("a scoped client only narrows")));
                 }
             }
-            Request::Limits { cell, limits } => {
+            Request::Limits { cell, limits, .. } => {
                 if !inside(self, *cell) {
                     return out(&format!("cell {cell}"));
                 }

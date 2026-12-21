@@ -79,9 +79,11 @@ its own.
   Connections are carved the same way. A budget that does not fit is
   refused with `Error::Budget` (`EDQUOT`), as limits are today.
   `Limits::left` already keeps "no limit" as it is.
-- **Use.** Open connections are counted per bucket, by `rhizo-net`, and
-  passed in as `Usage` is for limits. A change may not leave a bucket
-  fewer connections than it has open. A rate may always go down.
+- **Use.** Open connections are not usage the tree checks: they are
+  counted per bucket by `rhizo-net` (D2). A connection budget set
+  below what is open resets nothing; it refuses new connections until
+  enough close. A rate may always go down. So `reparent` and
+  `add_copies` keep their signatures.
 - **Moves.** Setting or removing a budget moves the carving of the
   cell's budgeted descendants to the cell, or back to its owner. The
   check runs on the result: every owner's carved budgets must fit it.
@@ -91,6 +93,13 @@ its own.
 - **Copies.** `add_copies` and a live fork give each copy its source's
   `net`. A copy that has its own budget is carved again from the owner,
   and the copies are refused if they do not fit.
+- **Promotion.** A cell made a root at a cell's request, or promoted
+  when its parent ends, moves budget and creates none, as `release`
+  does for limits. It keeps what its subtree took from its owner (its
+  own budget, or the budgets carved below it, so a cell that shared
+  its owner's keeps none of the card for itself). Every owner above
+  loses that for good. A cell made a root at the host's request keeps
+  its own budget, or none, and its old owner gets back what it took.
 - **Roots.** A root's budget is admitted against nothing. There is no
   card-wide budget (out of scope).
 
@@ -99,17 +108,26 @@ card is safer by default. But a parent that took a budget would cut off
 the children and modules it makes through its endpoint, which cannot
 set budgets (decision 4).
 
-`rhizo-cap` gains `tree/budgets.rs`, a child module of `tree` that sees
-the node's private fields:
-- `set_net(id, Option<NetBudget>, by, open)`;
+`rhizo-cap` gains `tree/budgets.rs`, a child module of `tree`. It
+offers:
+- `set_net(id, Option<NetBudget>)`, for the host only (decision 4);
+- `net(id)`;
 - `owner(id)`;
-- `own_net(id)`, a bucket's rate and connections;
-- `has_budgets()`, a counter kept on change, so the kernel skips
-  everything when no cell has a budget.
+- `own_net(id)`, a bucket's rate and connections.
 
-The fields go in `Node` and are initialized in `made`. `reparent` and
-`add_copies` call the check. These are the only edits to `tree.rs`.
-`Spec` is unchanged, so its 82 literals are untouched.
+**Where the budgets are kept.** A node must stay within a cache line
+(64 bytes, asserted: the kernel keeps one per cell, `cell.idle_bytes`),
+and it has no room left. So budgets and deadlines live beside the nodes
+in `Tree::extras`.
+- It is a vector sorted by identifier, holding only the cells that have
+  a budget or a deadline.
+- A tree without any pays one test per operation: `rekey` on resume and
+  copies on fork included.
+- `tree.rs` calls into it where a cell is copied, rekeyed, ended or
+  promoted, and `check` checks it.
+- The kernel keeps its own flag, "a budget was ever set", to skip
+  syncing networks entirely.
+- `Spec` and `Node` are unchanged, so their literals are untouched.
 
 ## D2. Enforcement in `rhizo-net`
 
@@ -222,8 +240,9 @@ A node has `deadline: Option<(Clock, OnDeadline)>`.
   - `set_deadline(id, Option<(u64, OnDeadline)>, now, by)`, where the
     `u64` is ns from now;
   - `pause(id, now)` and `resume(id, now)`;
-  - `next_deadline()`, cached and recomputed when the earliest goes.
-    The cache may be early (a cell ended), never late.
+  - `next_deadline()`, a scan of the extras. The kernel caches it in
+    `NEXT_DEADLINE` after each change. The cache may be early (a cell
+    ended), never late.
   - `take_expired(now) -> Vec<(u32, OnDeadline)>`: the expired cells,
     outermost first; a cell inside an expired subtree is left to its
     ancestor's action.
@@ -395,7 +414,7 @@ microseconds without it.
 | Card path, budgeted | a binary search of the table, a subtraction, a comparison | **new** `net.budget_check_insns` (10,000 charges of a budgeted bucket through `rhizo_net`, `-icount` only, like `net.egress_check_insns`; gated once in the baseline); **new** `net.tcp_rtt_budget_us` next to `net.tcp_rtt_us`, with a budget of 1 GiB/s and 16 connections that never binds |
 | Card poll | one loop over buckets, none without budgets | `net.tcp_rtt_us` |
 | Suspend, resume | `has_deadlines()`: one load; a tree lookup only when a deadline exists | `cell.suspend_insns`, `cell.resume_insns`: unchanged (x86_64 resume has about 2 % room; the check sits inside the tree access `record_tree` and `rekey` already make) |
-| Tree operations | the network checks only when `has_budgets()` | `cell.crowded_fork_insns` and the other crowded counts: unchanged |
+| Tree operations | one test of the empty extras | `cell.crowded_fork_insns` and the other crowded counts: unchanged |
 | Control loop | one relaxed load per look | `control.fork_us` (timing): unchanged |
 | Snapshot bytes | +24 | `cell.snapshot_bytes` in the results: +24, expected |
 
