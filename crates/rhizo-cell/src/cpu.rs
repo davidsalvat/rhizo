@@ -152,22 +152,46 @@ impl Name {
     }
 }
 
-/// A cell's CPU profile (design D1 and D2).
+/// A cell's CPU profile as the cell keeps it (design D1 and D2): two
+/// bytes, its name and which of the kernel's feature sets ([`Views`]) it
+/// sees, so that copying a cell copies no feature words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Profile {
     pub name: Name,
-    /// What it sees: `None`, everything the host has; otherwise these
-    /// words and no more.
-    pub features: Option<Features>,
+    /// Its feature set's place in [`Views`], from 1; 0: everything the
+    /// host has.
+    pub view: u8,
 }
 
 impl Profile {
     /// A fresh cell's: everything the host has.
     pub const HOST: Self = Self {
         name: Name::Host,
-        features: None,
+        view: 0,
     };
 
+    /// Whether it hides features the host has: on x86_64, its `CPUID`
+    /// must fault.
+    pub fn hides(&self) -> bool {
+        self.view != 0
+    }
+
+    /// Whether the CPU's identity is hidden (`MIDR_EL1` and `REVIDR_EL1`
+    /// read as zero on AArch64).
+    pub fn hides_identity(&self) -> bool {
+        self.name == Name::Baseline
+    }
+}
+
+/// What a profile shows a cell: its name and features, `None` for
+/// everything the host has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Seen {
+    pub name: Name,
+    pub features: Option<Features>,
+}
+
+impl Seen {
     /// The profile `name` on a host with features `host` (instruction-set
     /// bits only) of `machine`: `None` for its features when it hides
     /// nothing there.
@@ -184,7 +208,7 @@ impl Profile {
         self.features.unwrap_or(host)
     }
 
-    /// The profile of a cell loaded on a host with features `host` from a
+    /// What a cell loaded on a host with features `host` sees, from a
     /// snapshot recording `name` and `recorded` (`None`: unrecorded, a
     /// file upgraded from version 17, which loads as a fresh cell), or the
     /// features the host lacks (design D5).
@@ -209,16 +233,58 @@ impl Profile {
         }
     }
 
-    /// Whether it hides features the host has: on x86_64, its `CPUID`
-    /// must fault.
-    pub fn hides(&self) -> bool {
-        self.features.is_some()
-    }
-
-    /// Whether the CPU's identity is hidden (`MIDR_EL1` and `REVIDR_EL1`
-    /// read as zero on AArch64).
+    /// Whether the CPU's identity is hidden.
     pub fn hides_identity(&self) -> bool {
         self.name == Name::Baseline
+    }
+}
+
+/// The most feature sets [`Views`] holds.
+pub const MAX_VIEWS: usize = 255;
+
+/// The feature sets cells see, each kept once (design D2): a [`Profile`]
+/// names one by its place. Few ever exist: the baseline on this host, and
+/// one per distinct set loaded snapshots recorded.
+#[derive(Debug, Default)]
+pub struct Views(alloc::vec::Vec<Features>);
+
+impl Views {
+    pub const fn new() -> Self {
+        Self(alloc::vec::Vec::new())
+    }
+
+    /// The profile that shows `seen`, its feature set added if new;
+    /// `None` when the table is full.
+    pub fn profile(&mut self, seen: Seen) -> Option<Profile> {
+        let Some(f) = seen.features else {
+            return Some(Profile {
+                name: seen.name,
+                view: 0,
+            });
+        };
+        let at = match self.0.iter().position(|&v| v == f) {
+            Some(at) => at,
+            None if self.0.len() < MAX_VIEWS => {
+                self.0.push(f);
+                self.0.len() - 1
+            }
+            None => return None,
+        };
+        Some(Profile {
+            name: seen.name,
+            view: at as u8 + 1,
+        })
+    }
+
+    /// What `profile` shows.
+    pub fn seen(&self, profile: Profile) -> Seen {
+        Seen {
+            name: profile.name,
+            features: match profile.view {
+                0 => None,
+                v => self.0.get(v as usize - 1).copied(),
+            },
+        }
     }
 }
 
@@ -472,12 +538,12 @@ mod tests {
         let hwcap = Features::of_hwcap(Machine::Aarch64.hwcap(), 0);
         assert_eq!(hwcap, baseline(Machine::Aarch64));
         for name in [Name::Host, Name::Baseline] {
-            let p = Profile::resolve(name, Machine::Aarch64, hwcap);
+            let p = Seen::resolve(name, Machine::Aarch64, hwcap);
             assert_eq!(p.features, None, "{name:?} hides nothing");
             assert_eq!(p.recorded(hwcap), hwcap);
         }
-        assert!(!Profile::resolve(Name::Host, Machine::Aarch64, hwcap).hides_identity());
-        assert!(Profile::resolve(Name::Baseline, Machine::Aarch64, hwcap).hides_identity());
+        assert!(!Seen::resolve(Name::Host, Machine::Aarch64, hwcap).hides_identity());
+        assert!(Seen::resolve(Name::Baseline, Machine::Aarch64, hwcap).hides_identity());
     }
 
     /// A fake x86_64 CPU: leaves 0, 1, 7 (two subleaves) and the extended
@@ -520,7 +586,7 @@ mod tests {
     #[test]
     fn cpuid_masks_instruction_set_bits_only() {
         let host = Features::of_cpuid(fake_cpu);
-        let p = Profile::resolve(Name::Baseline, Machine::X86_64, host);
+        let p = Seen::resolve(Name::Baseline, Machine::X86_64, host);
         let seen = p.features.expect("hides AVX and more");
         let ask = |l, s| cpuid(l, s, fake_cpu(l, s), seen);
         let leaf1 = ask(1, 0);
@@ -542,9 +608,8 @@ mod tests {
         assert_eq!(ask(0x8000_0001, 0)[3] & (1 << 27), 0, "no rdtscp");
         assert_eq!(ask(0xd, 0), fake_cpu(0xd, 0), "other leaves untouched");
         // A host profile with nothing hidden reads the CPU.
-        let everything = Profile::resolve(Name::Host, Machine::X86_64, host);
-        assert_eq!(everything, Profile::HOST);
-        assert!(!everything.hides());
+        let everything = Seen::resolve(Name::Host, Machine::X86_64, host);
+        assert_eq!(everything.features, None);
     }
 
     /// Resolving gives `None` exactly when nothing the host has is hidden.
@@ -552,12 +617,12 @@ mod tests {
     fn resolving_against_a_host() {
         let m = Machine::X86_64;
         let small = baseline(m);
-        assert_eq!(Profile::resolve(Name::Baseline, m, small).features, None);
+        assert_eq!(Seen::resolve(Name::Baseline, m, small).features, None);
         let more = isa(m);
-        let p = Profile::resolve(Name::Baseline, m, more);
+        let p = Seen::resolve(Name::Baseline, m, more);
         assert_eq!(p.features, Some(small));
         assert_eq!(p.recorded(more), small);
-        assert_eq!(Profile::HOST.recorded(more), more);
+        assert_eq!(Seen::default().recorded(more), more);
     }
 
     /// A loaded profile: unrecorded loads as a fresh cell; recorded words
@@ -567,15 +632,15 @@ mod tests {
     fn loading_a_recorded_profile() {
         let m = Machine::X86_64;
         let host = named(m, &["sse2", "sse4_2", "avx2"]);
-        assert_eq!(Profile::loaded(Name::Host, None, host), Ok(Profile::HOST));
-        let same = Profile::loaded(Name::Host, Some(host), host).unwrap();
-        assert_eq!(same, Profile::HOST, "nothing to hide");
+        let fresh = Seen::default();
+        assert_eq!(Seen::loaded(Name::Host, None, host), Ok(fresh));
+        let same = Seen::loaded(Name::Host, Some(host), host).unwrap();
+        assert_eq!(same, fresh, "nothing to hide");
         let fewer = named(m, &["sse2"]);
-        let p = Profile::loaded(Name::Baseline, Some(fewer), host).unwrap();
+        let p = Seen::loaded(Name::Baseline, Some(fewer), host).unwrap();
         assert_eq!(p.features, Some(fewer));
-        assert!(p.hides());
         let needs = named(m, &["sse2", "sha_ni", "bmi2"]);
-        let missing = Profile::loaded(Name::Host, Some(needs), host).unwrap_err();
+        let missing = Seen::loaded(Name::Host, Some(needs), host).unwrap_err();
         assert_eq!(missing, named(m, &["sha_ni", "bmi2"]));
         let why = Needs {
             name: Name::Host,
@@ -588,6 +653,58 @@ mod tests {
         );
         let odd = Features([0, 0, 0, 0, 0, 0, 0, 1 << 3]);
         assert_eq!(odd.names(m).to_string(), "word7.3", "a bit no table names");
+    }
+
+    /// A profile is two bytes, and names each feature set once (design
+    /// D2): copying a cell copies no feature words.
+    #[test]
+    fn views_keep_each_set_once() {
+        assert_eq!(core::mem::size_of::<Profile>(), 2);
+        let mut views = Views::default();
+        let host = Seen::default();
+        assert_eq!(views.profile(host), Some(Profile::HOST));
+        assert!(!Profile::HOST.hides());
+        let a = Seen {
+            name: Name::Baseline,
+            features: Some(baseline(Machine::X86_64)),
+        };
+        let b = Seen {
+            name: Name::Host,
+            features: Some(Features::NONE),
+        };
+        let pa = views.profile(a).unwrap();
+        assert_eq!(
+            pa,
+            Profile {
+                name: Name::Baseline,
+                view: 1
+            }
+        );
+        assert!(pa.hides() && pa.hides_identity());
+        assert_eq!(views.profile(a), Some(pa), "kept once");
+        let pb = views.profile(b).unwrap();
+        assert_eq!(pb.view, 2);
+        assert_eq!(views.seen(pa), a);
+        assert_eq!(views.seen(pb), b);
+        assert_eq!(views.seen(Profile::HOST), host);
+        for i in 2..MAX_VIEWS {
+            let mut w = [0; WORDS];
+            w[0] = i as u32;
+            assert!(
+                views
+                    .profile(Seen {
+                        name: Name::Host,
+                        features: Some(Features(w))
+                    })
+                    .is_some()
+            );
+        }
+        let full = Seen {
+            name: Name::Host,
+            features: Some(Features([9; WORDS])),
+        };
+        assert_eq!(views.profile(full), None, "full");
+        assert_eq!(views.profile(a), Some(pa), "a kept set still found");
     }
 
     #[test]
