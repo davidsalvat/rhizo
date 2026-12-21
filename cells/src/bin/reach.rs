@@ -16,7 +16,12 @@
 //!   then, if the last one got `ENOBUFS`, closes the first and connects
 //!   again, retrying for up to five seconds while `ENOBUFS` lasts (the
 //!   card may take a moment to forget the closed one), prints that
-//!   letter; then a newline, and sleeps until it is ended.
+//!   letter; then a newline, and sleeps until it is ended;
+//! - `until ADDR:PORT`: connects to ADDR:PORT from its first instruction,
+//!   again every millisecond while the connection is denied, for up to
+//!   ten seconds; prints `D` if it was ever denied, then the last
+//!   attempt's letter and a newline (a cell whose egress opens once its
+//!   network budget is set, decision 5 of `add-budgets-v2`).
 //!
 //! Never run on Linux.
 #![no_std]
@@ -113,6 +118,23 @@ fn conns(n: usize, addr: &[u8; 16]) {
     sleep_ns(3_600_000_000_000);
 }
 
+fn until(addr: &[u8; 16]) {
+    let mut denied = false;
+    let mut l = try_connect(addr);
+    for _ in 0..10_000 {
+        if l != b'D' {
+            break;
+        }
+        denied = true;
+        sleep_ns(1_000_000);
+        l = try_connect(addr);
+    }
+    if denied {
+        print(b"D");
+    }
+    print(&[l, b'\n']);
+}
+
 fn take(n: usize, addr: &[u8; 16]) {
     for _ in 0..n {
         let s = tcp_socket(SOCK_NONBLOCK);
@@ -140,6 +162,10 @@ fn main() -> i32 {
             arg(2).map_or(0, number),
             &address(arg(3).unwrap_or_default()),
         );
+        return 0;
+    }
+    if arg(1) == Some(b"until") {
+        until(&address(arg(2).unwrap_or_default()));
         return 0;
     }
     if arg(1) == Some(b"conns") {

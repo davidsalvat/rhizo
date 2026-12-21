@@ -18,13 +18,13 @@ version 21 is reserved for this change.
 
 ## 2. Kernel
 
-- [x] 2.1 `kernel/src/cell/budgets.rs`: `Host::set_budgets` (network budget and deadline at the host's or a scoped request), networks given their buckets after every tree change once a budget was set (`tree_mut`), `Host::expired` (`NEXT_DEADLINE` and `deadline_due` come in 3.1 with their caller), the clock paused at suspend and `freeze` and resumed at resume and copies of templates; one call in `handles.rs`, one each in `snapshot.rs` (D3, D4, D5, D9); verify `cargo xtask check`
+- [x] 2.1 `kernel/src/cell/budgets.rs`: `Host::set_budgets` (network budget and deadline at the host's or a scoped request), networks given their buckets after every tree change once a budget was set (`tree_mut`), `NEXT_DEADLINE`, `deadline_due`, `Host::expired`, the clock paused at suspend and `freeze` and resumed at resume and copies of templates; one call in `handles.rs`, one each in `snapshot.rs` (D3, D4, D5, D9); verify `cargo xtask check`
 - [x] 2.2 `kernel/src/tests/budgets.rs`: the rate and connections held through the card and loopback not charged, children sharing and carving, a refused budget, the deadline's clock across suspend and resume, the action on a subtree, copies and templates (the scenarios of `networking` and `cell-hierarchy`); verify `cargo xtask test --only ktest` on both architectures
 
 ## 3. Control plane
 
-- [ ] 3.1 `kernel/src/control/budgets.rs`: the `limits` record applied, the scoped checks (`control/tree.rs`'s match on `limits` reads `budgets` too: a scoped client only narrows, so a higher rate or more connections, removing a budget (`Some(None)`), and a later or removed deadline are each refused, with a test each), `server.expire()` with the `expired` audit record (kind 33, as reserved by the coordinator), the stop condition (D4, D7); verify `cargo xtask check`
-- [ ] 3.2 `rhizo run|load|policy --net-rate --net-conns --deadline --on-deadline`, with `run` and `load` holding egress at `none` until the budget is set and killing the cell on a refusal (D7); verify `cargo test -p rhizo-cli` and the `control` test step on both architectures, with a cell killed at its deadline and its audit record, and a cell run with `--egress full --net-rate` that tries the card from its first instruction and reaches it only once its budget is set (decision 5)
+- [x] 3.1 `kernel/src/control/budgets.rs`: the `limits` record applied, the scoped checks (`control/tree.rs`'s match on `limits` reads `budgets` too: a scoped client only narrows, so a higher rate or more connections, removing a budget (`Some(None)`), a later or removed deadline, and `kill` traded for `suspend` are each refused, with a test each, in `Tree::narrows`), `server.expire()` with the `expired` audit record (kind 33, as reserved by the coordinator), the stop condition (D4, D7); verify `cargo xtask check`
+- [x] 3.2 `rhizo run|load|policy --net-rate --net-conns --deadline --on-deadline`, with `run` and `load` holding egress at `none` until the budget is set and killing the cell on a refusal (D7); verify `cargo test -p rhizo-cli` and the `control` test step on both architectures, with a cell killed at its deadline and its audit record, and a cell run with `--egress full --net-rate` that tries the card from its first instruction and reaches it only once its budget is set (decision 5)
 
 ## 4. Snapshot
 

@@ -29,6 +29,7 @@
 //! 2.7a).
 
 mod accel;
+mod budgets;
 mod grants;
 mod tree;
 
@@ -207,6 +208,7 @@ pub fn serve() {
             }
         }
         server.reap();
+        server.expire();
         server.flush();
         server.audit();
         let now = now_ns();
@@ -253,6 +255,7 @@ pub fn serve() {
                 || (!watched.is_empty() && now_ns() >= flush_at)
                 || watched.iter().any(|&cell| h.has_output(cell))
                 || audit::pending()
+                || cell::deadline_due()
         });
     }
 }
@@ -1465,7 +1468,15 @@ fn administered(request: &Request) -> Option<(Kind, String)> {
             Kind::Policy,
             format!("egress {egress:?}, ceiling {ceiling:?}"),
         )),
-        Request::Limits { limits, .. } => Some((Kind::Limits, format!("{limits:?}"))),
+        Request::Limits {
+            limits, budgets, ..
+        } => Some((
+            Kind::Limits,
+            match *budgets == rhizo_control::Budgets::NONE {
+                true => format!("{limits:?}"),
+                false => format!("{limits:?} {budgets:?}"),
+            },
+        )),
         // Design D4a: every module loaded and unloaded.
         Request::LoadModule {
             template,

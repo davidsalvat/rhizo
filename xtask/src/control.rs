@@ -3411,6 +3411,97 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             ],
             "--builder: a builder is a root whose egress is the package proxy alone",
         )?;
+        // Budgets v2 (decision 5 of `add-budgets-v2`): a cell run with
+        // `--egress full --net-rate` tries the card from its first
+        // instruction and reaches it only once its budget is set: the
+        // `limits` record comes before the `policy` that opens its egress.
+        let id_of = |out: &str| {
+            out.split("cell ")
+                .nth(1)
+                .and_then(|rest| rest.split(' ').next())
+                .filter(|id| id.parse::<u32>().is_ok())
+                .map(str::to_string)
+                .ok_or_else(|| fail("`rhizo run` names the cell", "`cell N started`"))
+        };
+        let out = ok(&[
+            "run",
+            "reach",
+            "--egress",
+            "full",
+            "--net-rate",
+            "1M",
+            "--net-conns",
+            "4",
+            "--",
+            "until",
+            &endpoint,
+        ])?;
+        must(
+            out.contains("C\n") && out.contains(" exited 0"),
+            "a cell run with `--egress full --net-rate` reaches the card",
+            "`C` (connected, perhaps after `D`) and `exited 0`",
+        )?;
+        // Records name the kernel's cell: the last `policy` line is this
+        // run's, and a `limits` line of the same cell comes before it.
+        let trail = ok(&["audit", "tail"])?;
+        let lines: Vec<&str> = trail.lines().collect();
+        fn kind_cell(l: &str) -> (Option<&str>, Option<&str>) {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let cell = w
+                .iter()
+                .position(|&x| x == "cell")
+                .and_then(|i| w.get(i + 1));
+            (w.get(2).copied(), cell.copied())
+        }
+        let policy = lines.iter().rposition(|l| kind_cell(l).0 == Some("policy"));
+        let limits_first = policy.is_some_and(|p| {
+            let cell = kind_cell(lines[p]).1;
+            lines[..p]
+                .iter()
+                .any(|l| kind_cell(l) == (Some("limits"), cell) && l.contains("NetBudget"))
+        });
+        must(
+            limits_first,
+            "`rhizo run` sets the budget before it opens the egress",
+            &format!("a `limits` line with the budget before the cell's `policy` line:\n{trail}"),
+        )?;
+        // Killed at its deadline, with an `expired` record.
+        let out = ok(&[
+            "run",
+            "idle",
+            "--detach",
+            "--deadline",
+            "1s",
+            "--on-deadline",
+            "kill",
+        ])?;
+        let doomed = id_of(&out)?;
+        thread::sleep(Duration::from_secs(1));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let killed = |out: &str| {
+            out.lines().any(|l| {
+                l.split_whitespace().next() == Some(doomed.as_str()) && l.contains("killed")
+            })
+        };
+        let out = loop {
+            let out = ok(&["ps"])?;
+            if killed(&out) || Instant::now() > deadline {
+                break out;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        must(
+            killed(&out),
+            "a cell run with `--deadline 1s --on-deadline kill` is killed at its deadline",
+            &format!("a `killed` line for cell {doomed}"),
+        )?;
+        let out = ok(&["audit", "tail", "--kind", "expired"])?;
+        must(
+            out.lines()
+                .any(|l| l.contains("expired") && l.contains(&format!("kill cell {doomed},"))),
+            "`rhizo audit tail` shows the expiry",
+            &format!("an `expired` line with `kill cell {doomed},`"),
+        )?;
         // The agent, against the host's fake model.
         if crate::cpython::root().join("usr/bin/python3").exists() {
             let port = crate::hostnet::llm_server(bind, 0)?;

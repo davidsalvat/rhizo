@@ -109,29 +109,13 @@ impl Budgets {
 }
 
 impl Net {
-    /// Network `net` charges the bucket of `owner`'s network, whose budget
-    /// is now `budget` (`None`: `net` is charged nowhere). A new bucket
-    /// starts full; a lower budget keeps no more tokens than its depth.
-    /// No connection is reset: a limit of connections below those open
-    /// refuses new ones until enough close.
-    pub fn set_budget(&mut self, net: u32, budget: Option<(u32, Budget)>) {
-        let b = &mut self.budgets;
-        b.nets.retain(|&(n, _)| n != net);
-        if let Some((owner, budget)) = budget {
-            let at = b.nets.partition_point(|&(n, _)| n < net);
-            b.nets.insert(at, (net, owner));
-            b.bucket_for(owner, budget);
-        }
-        b.tidy();
-        // Waiters on a budget raised or gone look again.
-        self.wake_budget(net);
-    }
-
     /// Sets the whole table: `rows` are `(network, owner, budget)`, sorted
     /// by network, every network charging the owner's bucket with that
-    /// budget; the networks not in it are charged nowhere. Buckets that
-    /// stay keep their tokens, as [`set_budget`](Self::set_budget) keeps
-    /// them. Waiters on card sockets look again only if something changed.
+    /// budget; the networks not in it are charged nowhere. A new bucket
+    /// starts full; one that stays keeps its tokens, no more than its
+    /// depth. No connection is reset: a limit of connections below those
+    /// open refuses new ones until enough close. Waiters on card sockets
+    /// look again only if something changed.
     pub fn set_budgets(&mut self, rows: &[(u32, u32, Budget)]) {
         let b = &mut self.budgets;
         let same = b.nets.len() == rows.len()
@@ -326,16 +310,6 @@ impl Net {
             self.wake_owner(owner);
         }
         delay
-    }
-
-    /// Wakes the waiters of the card sockets of the networks charging the
-    /// bucket network `net` charges.
-    fn wake_budget(&mut self, net: u32) {
-        if let Some(i) = self.bucket(net) {
-            self.wake_owner(self.budgets.buckets[i].owner);
-        } else {
-            self.wake_nets(|n| n == net);
-        }
     }
 
     /// Wakes the waiters of the card sockets of the networks charging
