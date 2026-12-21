@@ -14,6 +14,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_that_imported_numpy_suspends_resumes_and_forks),
     ktest_case!(numpy_as_a_capability),
     ktest_case!(module_children_reseed),
+    ktest_case!(pip_inside_an_agent_stays_private),
 ];
 
 /// The files of the packages' CPython, or `None` (said on the console)
@@ -369,4 +370,104 @@ fn draws(files: &rhizo_fs::Fs) {
         let own = host.charged_frames(child).expect("live") * 4096;
         assert!(own < 4 * MIB, "the module child holds {own} bytes");
     }
+}
+
+/// Spec `cell-modules`, "pip inside an agent" (task 3.3 of
+/// `add-cell-modules`, design D5): an agent whose egress allows the host's
+/// package index (the fake model server's) runs pip from its wheel and
+/// installs `rhizo-private` into its own `site-packages`, then imports it.
+/// Its sibling under the same parent and a cell of another domain, started
+/// from the same files, do not find it; once the parent ends, and the agent
+/// with it, a new cell does not find it either, the files it was started
+/// from never held it, and every frame and heap allocation is back (over a
+/// second round, as in [`numpy_as_a_capability`]).
+fn pip_inside_an_agent_stays_private() {
+    let Some(files) = packages() else { return };
+    let Some((ip, port)) = crate::wire::options().llm else {
+        arch::console::BootConsole.write_bytes(b"(no network card and model server: not run) ");
+        return;
+    };
+    let url = alloc::format!("http://{}.{}.{}.{}:{port}", ip[0], ip[1], ip[2], ip[3]);
+    installs(&files, &url);
+    let before = memory_balance();
+    installs(&files, &url);
+    assert_eq!(memory_balance(), before, "nothing of it remains");
+}
+
+/// One round of [`pip_inside_an_agent_stays_private`], from the index at
+/// `url`.
+fn installs(files: &rhizo_fs::Fs, url: &str) {
+    use rhizo_cap::{Actor, Limits, Spec};
+    use rhizo_cell::quota::Quota;
+    const MIB: u64 = 1 << 20;
+    const INSTALLED: &[u8] = b"/usr/lib/python3.13/site-packages/rhizo_private.py";
+    let mut host = Host::new();
+    assert!(
+        host.wire_address(10_000_000_000).is_some(),
+        "the card got an address"
+    );
+    let [python, flag, _] = expected::NUMPY_ARGV;
+    let look =
+        |host: &mut Host| spawn_python(host, files, &[python, flag, "app/pip_agent.py", "look"]);
+    let child = |egress: rhizo_cap::Egress| Spec {
+        limits: Limits {
+            memory: 192 * MIB,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells: 0,
+        },
+        ceiling: Some(egress.clone()),
+        egress,
+        ..Spec::default()
+    };
+    let parent = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 512 * MIB,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, quota, 2));
+    assert!(host.set_egress(parent, crate::wire::model_egress()));
+    let agent = spawn_python(
+        &mut host,
+        files,
+        &[
+            python,
+            flag,
+            "app/pip_agent.py",
+            "install",
+            url,
+            "/app/pip.whl",
+        ],
+    );
+    host.adopt(
+        agent,
+        parent,
+        child(crate::wire::model_egress()),
+        Actor::Host,
+    )
+    .expect("placed");
+    host.run(|h| {
+        h.finished(agent).is_some() || h.output(agent).is_some_and(|o| o.ends_with(b"done\n"))
+    });
+    let out = host
+        .output(agent)
+        .map(|o| alloc::string::String::from_utf8_lossy(o).into_owned());
+    let why = out.is_none().then(|| ended(&host, agent));
+    assert_eq!(out.as_deref(), Some("installed 42\ndone\n"), "{why:?}");
+    let sibling = look(&mut host);
+    host.adopt(sibling, parent, child(rhizo_cap::Egress::None), Actor::Host)
+        .expect("placed");
+    let other = look(&mut host);
+    assert_eq!(host.domain(sibling), host.domain(agent), "a sibling");
+    assert_ne!(host.domain(other), host.domain(agent), "another domain");
+    host.run(|h| h.finished(sibling).is_some() && h.finished(other).is_some());
+    for id in [sibling, other] {
+        assert_eq!(ended(&host, id), (Ending::Exit(0), "missing\n".into()));
+    }
+    assert!(host.kill(parent));
+    host.run(|h| h.finished(agent).is_some());
+    let after = look(&mut host);
+    host.run(|h| h.finished(after).is_some());
+    assert_eq!(ended(&host, after), (Ending::Exit(0), "missing\n".into()));
+    assert!(files.file_at(INSTALLED).is_err(), "the files never held it");
 }

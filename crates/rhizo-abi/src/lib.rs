@@ -104,6 +104,10 @@ enum Sys {
     Readlinkat,
     Ids,
     Getppid,
+    Umask,
+    Chmod,
+    Fchmod,
+    Fchmodat,
     Sigaltstack,
     Madvise,
     Futex,
@@ -214,6 +218,10 @@ impl Arch {
             // getuid, geteuid, getgid, getegid
             (Arch::Aarch64, 174..=177) | (Arch::X86_64, 102 | 104 | 107 | 108) => Ids,
             (Arch::Aarch64, 173) | (Arch::X86_64, 110) => Getppid,
+            (Arch::Aarch64, 166) | (Arch::X86_64, 95) => Umask,
+            (Arch::X86_64, 90) => Chmod,
+            (Arch::Aarch64, 52) | (Arch::X86_64, 91) => Fchmod,
+            (Arch::Aarch64, 53) | (Arch::X86_64, 268) => Fchmodat,
             (Arch::Aarch64, 132) | (Arch::X86_64, 131) => Sigaltstack,
             (Arch::Aarch64, 233) | (Arch::X86_64, 28) => Madvise,
             (Arch::Aarch64, 98) | (Arch::X86_64, 202) => Futex,
@@ -812,6 +820,14 @@ impl Abi {
             Some(Sys::Readlink | Sys::Readlinkat) => -ENOENT,
             // Cells run as root of their own world: uid, gid 0; no parent.
             Some(Sys::Ids | Sys::Getppid) => 0,
+            // Files keep fixed modes (0644, directories 0755): the mask
+            // they show, which a cell reads and cannot change.
+            Some(Sys::Umask) => 0o022,
+            // The same modes: a change of mode of a file that exists
+            // succeeds and changes nothing.
+            Some(Sys::Chmod) => files::fchmodat(cx, AT_FDCWD, a[0]),
+            Some(Sys::Fchmodat) => files::fchmodat(cx, a[0], a[1]),
+            Some(Sys::Fchmod) => cx.fs.fstat(a[0] as u32).map_or_else(files::err, |_| 0),
             Some(Sys::Sigaltstack) => 0,
             Some(Sys::Madvise) => madvise(cx, a[0], a[1], a[2]),
             Some(Sys::Futex) => match threads::futex(cell, cx, a) {

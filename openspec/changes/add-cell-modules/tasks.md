@@ -55,7 +55,8 @@ questions (proposal, "Decisions taken by the user").
   - `review` and `approve` (design D5, "`module review` and `approve`, as built"): verified by `cargo test -p rhizo-cli review` and `module_commands_parse`, and the `control` step with CPython (the review shows the manifest, the pinned hash and the installed files; a module key made with `keys generate` signs it into the catalogue; the catalogue file has the built file's bytes, loads with its signature, and its approval is in the audit log).
 - [x] 3.2b `rhizo module request`: an agent's lockfile on its kernel endpoint (at most 16 KiB, one pending per cell, audited), a `module requests` control request (an optional field of protocol version 6, refused by version 5) (D5); verify `cargo test -p rhizo-control` and the `control` test step
   - As built (design D5, "`module request`, as built"): verified by `cargo test -p rhizo-control lockfile_requests_stay_in_version_6` and the cell-request property tests, `cargo test -p rhizo-cli module_requests_are_saved_and_shown`, the in-kernel `lockfile_requests_wait_for_the_host`, and the `control` step on both architectures (refusals, the lockfile shown, asked again once taken, audited, the requests kept after `rhizo down`).
-- [ ] 3.3 Private `pip install` in an agent; verify the in-kernel `pip_inside_an_agent_stays_private`
+- [x] 3.3 Private `pip install` in an agent; verify the in-kernel `pip_inside_an_agent_stays_private`
+  - As built (design D5, "Private `pip install`, as built"): pip 26.3.1 from its wheel in the packages cell, the fake model server's index, and `umask`, `chmod`, `fchmod` and `fchmodat` with fixed modes (`linux-abi`, "Fixed file modes"). Verified by the in-kernel `pip_inside_an_agent_stays_private` (step `ktest-packages` with CPython) and `cargo test -p rhizo-abi file_modes_stay_fixed`.
 
 ## 4. Static chat agent
 

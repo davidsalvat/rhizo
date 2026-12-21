@@ -612,6 +612,22 @@ pub(crate) fn faccessat<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     run().unwrap_or_else(|e| e)
 }
 
+/// `fchmodat`/`chmod`: files keep fixed modes, so a change of mode of a
+/// file that exists succeeds and changes nothing.
+pub(crate) fn fchmodat<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    dir: u64,
+    addr: u64,
+) -> i64 {
+    let mut run = || -> Result<i64, i64> {
+        let dir = dirfd(dir)?;
+        let name = path(cx, addr)?;
+        cx.fs.stat(dir, &name).map_err(err)?;
+        Ok(0)
+    };
+    run().unwrap_or_else(|e| e)
+}
+
 pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
