@@ -188,10 +188,10 @@ on the same machine with the same timing method.
 
 | VMM | Rhizo median (ms) | Rhizo p90 (ms) | Linux median (ms) | Linux p90 (ms) | Runs |
 |---|---:|---:|---:|---:|---:|
-| Firecracker | 8.8 | 9.6 | 194.0 | 198.3 | 20 |
-| Cloud Hypervisor | 6.9 | 16.4 | 102.2 | 111.6 | 20 |
-| QEMU microvm | 44.8 | 45.0 | — | — | 20 |
-| QEMU q35 | 62.9 | 64.1 | 179.7 | 185.8 | 20 |
+| Firecracker | 5.8 | 6.4 | 172.3 | 176.3 | 20 |
+| Cloud Hypervisor | 8.4 | 11.4 | 95.7 | 108.6 | 20 |
+| QEMU microvm | 41.8 | 42.3 | — | — | 20 |
+| QEMU q35 | 53.5 | 56.2 | 162.9 | 169.1 | 20 |
 
 ### A cell against a Linux process, in the same kind of VM
 
@@ -199,10 +199,10 @@ Same machine, same run. Rhizo runs inside Firecracker, and so does the Linux gue
 
 | Operation | Rhizo cell | Linux process, same VM | Linux process, host |
 |---|---:|---:|---:|
-| The `fork` call, holding 50 MiB written | 2.2 µs | 87.7 µs | 649.9 µs |
-| Fork, then the child writes all 50 MiB and exits | 6.47 ms | 25.89 ms | 23.86 ms |
-| Start a program and run it to its exit (`hello`) | 4.5 µs | 595.9 µs | 99.0 µs |
-| Resume a suspended 8 MiB program: lazy / eager (CRIU on the host) | 0.9 µs / 3.4 µs | — | 2.89 ms (CRIU) |
+| The `fork` call, holding 50 MiB written | 2.2 µs | 254.8 µs | 805.4 µs |
+| Fork, then the child writes all 50 MiB and exits | 3.58 ms | 30.85 ms | 29.37 ms |
+| Start a program and run it to its exit (`hello`) | 8.4 µs | 668.2 µs | 136.3 µs |
+| Resume a suspended 8 MiB program: lazy / eager (CRIU on the host) | 0.6 µs / 2.4 µs | — | 4.82 ms (CRIU) |
 
 ### Whole VMs and sandboxes, for scale
 
@@ -210,8 +210,8 @@ A microVM or a sandbox starts or restores a whole environment (a VM, or a sandbo
 
 | Operation | Rhizo cell | Firecracker microVM | gVisor sandbox |
 |---|---:|---:|---:|
-| Start a program and run it to its exit (`hello`) | 4.5 µs | 193.98 ms | 69.96 ms |
-| Resume a suspended environment until it runs (eager for the cell) | 3.4 µs | 3.73 ms | 100.05 ms |
+| Start a program and run it to its exit (`hello`) | 8.4 µs | 172.34 ms | 76.86 ms |
+| Resume a suspended environment until it runs (eager for the cell) | 2.4 µs | 5.55 ms | 105.69 ms |
 
 ### A real interpreter
 
@@ -219,29 +219,29 @@ CPython (static, 3.13.18) answering one agent tool call (`cells/python/agent_dem
 
 | Started | Rhizo cell | Linux process |
 |---|---:|---:|
-| Cold, from its executable (interpreter start, imports, warm-up) | 17.53 ms | 18.85 ms |
-| Forked from an interpreter frozen (cell) or kept (process) after the warm-up | 3.89 ms (4.5× faster) | 5.62 ms |
+| Cold, from its executable (interpreter start, imports, warm-up) | 17.35 ms | 21.58 ms |
+| Forked from an interpreter frozen (cell) or kept (process) after the warm-up | 3.35 ms (5.2× faster) | 6.04 ms |
 
 MicroPython (static, v1.24.1) answering one request (`cells/python/rhizo_demo.py`, imported from the cell's own files), in a cell in Firecracker:
 
 | Started | Time |
 |---|---:|
-| Cold, from its executable (interpreter start, imports, warm-up) | 3.47 ms |
-| Forked from a template frozen after the warm-up | 545.8 µs (6.4× faster) |
+| Cold, from its executable (interpreter start, imports, warm-up) | 3.51 ms |
+| Forked from a template frozen after the warm-up | 448.9 µs (7.8× faster) |
 
 numpy and its OpenBLAS, installed from their PyPI wheels into a dynamically linked CPython, computing on arrays (`cells/python/numpy_demo.py`: a linear solve, a ufunc, a matrix product), in a cell and as a Linux process in the same Firecracker VM:
 
 | Started | Rhizo cell | Linux process |
 |---|---:|---:|
-| Cold (interpreter start, `import numpy`, compute) | 71.13 ms | 63.27 ms |
-| Forked from an interpreter frozen (cell) or kept (process) after `import numpy` | 15.73 ms (4.5× faster) | 16.62 ms |
+| Cold (interpreter start, `import numpy`, compute) | 66.10 ms | 72.68 ms |
+| Forked from an interpreter frozen (cell) or kept (process) after `import numpy` | 12.73 ms (5.2× faster) | 16.59 ms |
 
 Node.js (the official build, dynamically linked, run unmodified with `--jitless`) answering one agent tool call (`cells/node/demo.js`), in a cell and as a Linux process in the same Firecracker VM (Node.js cannot fork itself, so the process has no warm row):
 
 | Started | Rhizo cell | Linux process |
 |---|---:|---:|
-| Cold, from its executable (`ld.so`, V8 start-up, warm-up) | 44.08 ms | 40.22 ms |
-| Forked from Node.js frozen after its warm-up | 5.68 ms (7.8× faster) | — |
+| Cold, from its executable (`ld.so`, V8 start-up, warm-up) | 39.72 ms | 48.79 ms |
+| Forked from Node.js frozen after its warm-up | 4.92 ms (8.1× faster) | — |
 
 ### Both architectures, in instructions
 
@@ -250,17 +250,17 @@ Retired instructions per operation, counted under QEMU with `-icount` (the same 
 | Operation | x86_64 | AArch64 |
 |---|---:|---:|
 | One system call round trip (`getpid`) | 335 | 279 |
-| Switch between two cells | 868 | 737 |
-| Create the `hello` cell | 8,332 | 6,052 |
-| Run `hello` from start to exit | 59,065 | 72,500 |
-| Fork a cell holding 50 MiB | 3,051 | 3,008 |
-| Suspend an 8 MiB cell | 87,655 | 84,702 |
-| Resume it, lazily | 2,697 | 2,625 |
-| Resume it, eagerly | 13,597 | 12,341 |
+| Switch between two cells | 872 | 743 |
+| Create the `hello` cell | 8,334 | 6,056 |
+| Run `hello` from start to exit | 59,085 | 72,530 |
+| Fork a cell holding 50 MiB | 3,056 | 3,008 |
+| Suspend an 8 MiB cell | 87,749 | 84,780 |
+| Resume it, lazily | 2,698 | 2,628 |
+| Resume it, eagerly | 13,598 | 12,344 |
 | Pipe round trip | 1,663 | 1,501 |
-| Loopback TCP round trip | 7,350 | 7,044 |
-| A static glibc program, cold | 35,255,810 | 36,533,953 |
-| The same, forked from a warm template | 67,061 | 65,938 |
+| Loopback TCP round trip | 7,353 | 7,045 |
+| A static glibc program, cold | 35,255,675 | 36,534,000 |
+| The same, forked from a warm template | 66,895 | 65,952 |
 
 Environment: `ci`, KVM: yes, measured 2026-12-21. Regenerate with
 `cargo xtask bench --readme`.
@@ -355,7 +355,7 @@ and what is still open: [`docs/security.md`](docs/security.md).
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/roadmap-dark.svg">
-    <img src="docs/img/roadmap.svg" alt="Where Rhizo stands, in nine stages. Done: the foundations (boot in milliseconds on Arm and x86), the cell (ordinary Linux programs, each sealed off), native operations (pause, resume or copy a running cell in microseconds), real programs (threads, networking, Python, every core), proven with numbers (fair comparisons with Linux, VMs and sandboxes, and reviews), a real agent (calls a model, explores branches, pauses between turns) and scale and compatibility (ten thousand busy cells, Node.js, numpy from PyPI). In progress: families and modules. Vision: the product, ready agents in two clicks with your own model." width="800">
+    <img src="docs/img/roadmap.svg" alt="Where Rhizo stands, in nine stages. Done: the foundations (boot in milliseconds on Arm and x86), the cell (ordinary Linux programs, each sealed off), native operations (pause, resume or copy a running cell in microseconds), real programs (threads, networking, Python, every core), proven with numbers (fair comparisons with Linux, VMs and sandboxes, and reviews), a real agent (calls a model, explores branches, pauses between turns), scale and compatibility (ten thousand busy cells, Node.js, numpy from PyPI) and families and modules (agents in walled families, abilities added as signed modules). Vision: the product, ready agents in two clicks with your own model." width="800">
   </picture>
 </p>
 
@@ -378,9 +378,9 @@ phases:
 
 Snapshots carry a cell's place in the tree and its handles, and control
 protocol version 4 speaks it (`rhizo ps --tree`, `reparent`, `policy`,
-`grant`). Designed and coming after: abilities (data analysis,
-coding tools, a web browser, documents, your own tools) added to an agent as
-child cells from a signed catalogue, as each task needs them.
+`grant`). Built on it: modules, abilities added to an agent as child cells
+from a signed catalogue, as each task needs them (Python and numpy today;
+coding tools, a web browser, documents and your own tools are next).
 
 <p align="center">
   <picture>
@@ -392,7 +392,7 @@ child cells from a signed catalogue, as each task needs them.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/img/modules-dark.svg">
-    <img src="docs/img/modules.svg" alt="Designed, not built yet. A small static chat agent starts with egress to its model only. Each task that needs an ability adds a child cell, forked from a signed, warm template and reached only over a channel: “Analyse this sheet and chart it” adds data analysis (Python, pandas, plotting), egress: none; “Fix the failing test in my repo” adds coding tools (git, Node.js, a test runner), egress: proxy only; “Check this on a website” adds web browser (headless Chromium), egress: allowlist; “Read these invoices” adds documents (PDF reader, OCR), egress: none; “Update the customer record” adds your own tools (your MCP servers: CRM, database), egress: you set it, within the agent's. The web browser is the sensitive one: the parent or the operator approves it first, and it may reach only allowed sites. Children fork in milliseconds from templates that share their base runtime (measured for CPython and Node.js). Templates are built by a builder cell through rhizo proxy from a lockfile and signed by the operator. Every child talks only to its agent, over a channel, with a budget carved from the agent's and never more egress; what the browser reads stays in that agent's tree." width="800">
+    <img src="docs/img/modules.svg" alt="Built, with Python and numpy in the catalogue so far; the other abilities shown are next. A small static chat agent starts with egress to its model only. Each task that needs an ability adds a child cell, forked from a signed, warm template and reached only over a channel: “Analyse this sheet and chart it” adds data analysis (Python, pandas, plotting), egress: none; “Fix the failing test in my repo” adds coding tools (git, Node.js, a test runner), egress: proxy only; “Check this on a website” adds web browser (headless Chromium), egress: allowlist; “Read these invoices” adds documents (PDF reader, OCR), egress: none; “Update the customer record” adds your own tools (your MCP servers: CRM, database), egress: you set it, within the agent's. The web browser is the sensitive one: the parent or the operator approves it first, and it may reach only allowed sites. Children fork in milliseconds from templates that share their base runtime (measured for CPython and Node.js). Templates are built by a builder cell through rhizo proxy from a lockfile and signed by the operator. Every child talks only to its agent, over a channel, with a budget carved from the agent's and never more egress; what the browser reads stays in that agent's tree." width="800">
   </picture>
 </p>
 
@@ -431,8 +431,8 @@ any AI coding agent, or none, are welcome.
 Good first areas:
 
 - **Review the design** of modules
-  ([`add-cell-modules`](openspec/changes/add-cell-modules/)) before it is
-  built, and that of the cell hierarchy it builds on
+  ([`add-cell-modules`](openspec/changes/archive/2026-12-21-add-cell-modules/), built)
+  and that of the cell hierarchy it builds on
   ([`add-cell-hierarchy`](openspec/changes/archive/2026-12-20-add-cell-hierarchy/), built).
 - **Run your own agent or program in a cell** and report what breaks: a
   missing Linux system call is a well-scoped change.
@@ -454,7 +454,7 @@ Start with [`CONTRIBUTING.md`](CONTRIBUTING.md) (workflow, AI tools) and
 - [`docs/vision.md`](docs/vision.md): servers and personal computers, one
   engine.
 - [`docs/cell-hierarchy.md`](docs/cell-hierarchy.md): families, capabilities,
-  containment and modules (designed).
+  containment and modules.
 - [`docs/security.md`](docs/security.md) and
   [`docs/audit-scope.md`](docs/audit-scope.md): reviews, findings and the
   external audit's scope.
