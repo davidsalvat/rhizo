@@ -121,27 +121,36 @@ number):
   one frame;
 - two token counts, one out and one in;
 - the time of the last refill;
-- the limit of connections and the count open;
-- a `starved` bit.
+- the limit of connections;
+- a `starved` bit per direction.
 
 Each network that charges a bucket maps to it in a sorted table.
-`Net::set_budget(net, Option<Budget>)` sets one row. `drop_network` and
-`rename_network` keep the table as they keep policies today.
+`Net::set_budget(net, Option<(owner, Budget)>)` sets one row and the
+owner's budget. `drop_network` and `rename_network` keep the table as
+they keep policies today.
 
 **Charged, only for sockets through the card:**
 - `send` on a `State::Wire` socket writes at most the out tokens, and
   charges the bytes `smoltcp` took. With no tokens it returns `Again`:
   a blocking socket waits, a non-blocking one gets `EAGAIN`.
-- `send_datagram` outside: the whole datagram, or `Again`.
+- `send_datagram` outside: the whole datagram, or `Again`. A datagram
+  larger than the depth passes on a full bucket, which then owes the
+  rest (tokens below zero, paid by the refill first), so no size is
+  refused for good.
 - `recv` on a `State::Wire` socket takes at most the in tokens. A peer
   that closed with nothing left is still end of file. Unread bytes stay
   in `smoltcp`, whose window then closes, so the peer slows down.
-- UDP `recv` from outside: the whole datagram, or `Again`. The datagram
-  stays queued.
+- UDP `recv` from outside: the whole datagram once the bucket holds a
+  frame (no datagram from the card is larger: `smoltcp` reassembles no
+  fragments), or `Again`. The datagram stays queued.
 - `connect_out` (TCP) with the bucket's connections all open fails with
-  `ENOBUFS` (decision 7). The count goes up when a connection through
-  the card starts. It goes down when it is closed or reset, or when its
-  socket is freed.
+  `ENOBUFS` (decision 7). The open ones are counted when a connection
+  starts, among the sockets of the bucket's networks in `State::Wire`:
+  one started counts, one closed, reset or freed does not, with no
+  counter to keep right. The scan runs only with a connection limit.
+- `poll` hides `OUT`, and `IN` before an end of file, while the bucket
+  has no tokens in that direction, so a loop on readiness does not spin.
+  A charge that leaves less than a frame marks the direction starved.
 
 Loopback, Unix sockets, channels and the kernel's own network 0 are
 never looked at. With no budget anywhere, each charge point costs one
@@ -160,7 +169,8 @@ nothing in the kernel changes for the refill.
 **The bound.** Over any interval of length `T` a cell's sockets move
 at most `depth + bps × T` bytes through the card in each direction,
 plus one frame of `smoltcp`'s own (acknowledgements and
-retransmissions are not charged).
+retransmissions are not charged), plus what one datagram larger than
+the depth owes.
 
 **Not recorded.** The bucket's tokens are not part of the cell's state:
 a resumed, loaded or copied cell's bucket starts full (rule 6 holds:
