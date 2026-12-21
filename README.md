@@ -329,6 +329,13 @@ card.
   </picture>
 </p>
 
+A cell started with `rhizo run --cpu-profile baseline` sees only a fixed
+set of CPU features for its architecture, not everything its host has, and
+its snapshots record that set: it can then be loaded or resumed on another
+class of machine. A host that lacks a feature the snapshot needs refuses it
+with a clear error, never a crash. On x86_64 this needs CPUID faulting,
+which KVM gives every guest (Firecracker, Cloud Hypervisor, QEMU with KVM).
+
 The kernel is a set of library crates tested on the host, plus a thin
 platform layer for each architecture; [`AGENTS.md`](AGENTS.md) has the code
 map and [`openspec/specs/`](openspec/specs/) how each part behaves.
