@@ -211,7 +211,9 @@ impl Seen {
     /// What a cell loaded on a host with features `host` sees, from a
     /// snapshot recording `name` and `recorded` (`None`: unrecorded, a
     /// file upgraded from version 17, which loads as a fresh cell), or the
-    /// features the host lacks (design D5).
+    /// features the host lacks (design D5). A `host` cell then sees all
+    /// this host has, as it would have had it started here; any other
+    /// profile, no more than it saw.
     pub fn loaded(
         name: Name,
         recorded: Option<Features>,
@@ -227,7 +229,10 @@ impl Seen {
         match missing.is_empty() {
             true => Ok(Self {
                 name,
-                features: hidden(seen, host),
+                features: match name {
+                    Name::Host => None,
+                    Name::Baseline => hidden(seen, host),
+                },
             }),
             false => Err(missing),
         }
@@ -639,6 +644,12 @@ mod tests {
         let fewer = named(m, &["sse2"]);
         let p = Seen::loaded(Name::Baseline, Some(fewer), host).unwrap();
         assert_eq!(p.features, Some(fewer));
+        let grown = Seen::loaded(Name::Host, Some(fewer), host);
+        assert_eq!(
+            grown,
+            Ok(fresh),
+            "a host cell from a smaller CPU sees this one"
+        );
         let needs = named(m, &["sse2", "sha_ni", "bmi2"]);
         let missing = Seen::loaded(Name::Host, Some(needs), host).unwrap_err();
         assert_eq!(missing, named(m, &["sha_ni", "bmi2"]));

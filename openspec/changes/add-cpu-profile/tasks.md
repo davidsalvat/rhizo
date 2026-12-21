@@ -15,8 +15,8 @@
 
 ## 3. Snapshot
 
-- [ ] 3.1 `rhizo-snapshot`: format version 18, the tree section's `cpu` part, `set_cpu`, the profile in `Snapshot::cell`, the upgrade from 17 (D4); verify `cargo test -p rhizo-snapshot`
-- [ ] 3.2 The kernel records the resolved profile after each capture and refuses at restore what it cannot keep (D4, D5); in-kernel tests of the profile across suspend, resume, fork and template copies, and of a refused load; verify `cargo xtask test --only ktest` on both architectures
+- [x] 3.1 `rhizo-snapshot`: format version 18, the tree section's `cpu` part, `set_cpu`, the profile in `Snapshot::cell`, the upgrade from 17 (D4); verify `cargo test -p rhizo-snapshot`
+- [x] 3.2 The kernel records the resolved profile after each capture and refuses at restore what it cannot keep (D4, D5); in-kernel tests of the profile across suspend, resume, fork and template copies, and of a refused load; verify `cargo xtask test --only ktest` on both architectures
 
 ## 4. Control plane
 

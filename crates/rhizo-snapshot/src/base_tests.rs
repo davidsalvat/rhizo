@@ -287,7 +287,7 @@ fn base_pages_forged() {
     let snap = on(&delta, &base_file, DIGEST).unwrap();
     let records = snap.records();
     // The tree section ends the file, before its checksum: as the full
-    // file's, with the digest after it.
+    // file's, with the digest before its `cpu` part.
     let tree_len = snap.bytes.len() - snap.tree;
     let tree_at = delta.len() - CHECKSUM - tree_len - 64;
     let refused = |b: Vec<u8>, want: FormatError, what: &str| {
@@ -298,7 +298,9 @@ fn base_pages_forged() {
         );
     };
     // The delta without its base mark and digest.
-    let mut b = delta[..delta.len() - CHECKSUM - 64].to_vec();
+    let end = delta.len() - CHECKSUM;
+    let mut b = delta[..end - tree::CPU - 64].to_vec();
+    b.extend_from_slice(&delta[end - tree::CPU..end]);
     b[tree_at + 8 + 63] = 0;
     b[tree_at..tree_at + 8].copy_from_slice(&(tree_len as u64 - 8).to_le_bytes());
     b.extend_from_slice(&[0; CHECKSUM]);
@@ -335,7 +337,8 @@ fn base_pages_forged() {
 /// Spec `snapshots`, "Snapshot upgrades" (design D20): a file a version-15
 /// kernel saved (a cell with a file, handles of every kind, two model
 /// sessions and a module policy), recorded in `tests/data`, upgrades to
-/// bytes that differ only in the version: it names no base and has no
+/// bytes that differ only in the version and the `cpu` part version 18
+/// adds: it names no base and has no
 /// base page record, and everything else reads as it was. Read directly
 /// it is refused, being older than the previous version (version 17 made
 /// the kernel read 16 and 17 only, D20). A version-14 file goes through
@@ -345,12 +348,7 @@ fn version_15_file_upgrades() {
     let v15 = include_bytes!("../tests/data/version-15.rhz").to_vec();
     assert_eq!(u32::from_le_bytes(v15[8..12].try_into().unwrap()), 15);
     let upgraded = upgrade(v15.clone(), crc32c).unwrap();
-    assert_eq!(upgraded.len(), v15.len());
-    assert_eq!(upgraded[..8], v15[..8]);
-    assert_eq!(
-        upgraded[12..upgraded.len() - CHECKSUM],
-        v15[12..v15.len() - CHECKSUM]
-    );
+    super::cpu_tests::only_cpu_added(&v15, &upgraded);
     assert_eq!(
         u32::from_le_bytes(upgraded[8..12].try_into().unwrap()),
         VERSION
@@ -376,4 +374,29 @@ fn version_15_file_upgrades() {
     let mut bad = v15;
     bad[30] ^= 1;
     assert_eq!(upgrade(bad, crc32c), Err(FormatError::Checksum));
+}
+
+/// Spec `snapshots`, "A version-17 file" (design D4 of `add-cpu-profile`):
+/// a delta file of version 17, a version-18 delta without its `cpu` part
+/// (version 17 had none), upgrades to that delta exactly: the `cpu` part
+/// goes after the base digest, which stays where it was, and the file
+/// loads against its base.
+#[test]
+fn version_17_delta_upgrades() {
+    let base = [(0, 1), (1, 2)];
+    let (base_file, full_file) = files(&base, &base);
+    let delta = delta(&full_file, &base_file, &DIGEST, Machine::Aarch64, crc32c).unwrap();
+    let snap = on(&delta, &base_file, DIGEST).unwrap();
+    let tree_len = snap.bytes.len() - snap.tree;
+    let tree_at = delta.len() - CHECKSUM - tree_len - 64;
+    let mut v17 = delta[..delta.len() - CHECKSUM - tree::CPU].to_vec();
+    let len = u64_at(&v17, tree_at) - tree::CPU as u64;
+    v17[tree_at..tree_at + 8].copy_from_slice(&len.to_le_bytes());
+    v17[8..12].copy_from_slice(&17u32.to_le_bytes());
+    v17.extend_from_slice(&[0; CHECKSUM]);
+    let v17 = sealed(v17);
+    let up = upgrade(v17.clone(), crc32c).unwrap();
+    super::cpu_tests::only_cpu_added(&v17, &up);
+    assert_eq!(up, delta);
+    assert!(on(&up, &base_file, DIGEST).is_ok());
 }

@@ -130,6 +130,7 @@ impl Host {
             )
         });
         self.record_tree(&mut snapshot, id);
+        cpu::record(&mut snapshot, live.cell.cpu);
         // Files never changed: its resume shares them again without
         // comparing their bytes.
         if files.shares_with(&no_files()) {
@@ -223,6 +224,14 @@ impl Host {
         binds: &[accel::AccelBind],
         refused: &mut Option<CapError>,
     ) -> Result<Box<Live>, Snapshot> {
+        // Suspended here: it takes back what it held (design D13).
+        let origin = snapshot.origin();
+        let back = origin != 0 && self.suspended.contains(&origin);
+        // A profile this CPU cannot keep makes nothing (design D5 of
+        // `add-cpu-profile`).
+        let Ok(profile) = cpu::kept(&snapshot, back) else {
+            return Err(snapshot);
+        };
         if mode == Resume::Eager {
             let bytes = (0..snapshot.pages())
                 .map(|i| snapshot.page(i))
@@ -230,7 +239,6 @@ impl Host {
                 .map(|p| p.size.bytes())
                 .sum::<u64>();
             // A suspended cell's reservation, set aside, is its own.
-            let origin = snapshot.origin();
             let aside = self
                 .held_aside
                 .iter()
@@ -248,10 +256,8 @@ impl Host {
             pt.share_upper_half(&mut DirectMap, &user::cell_kernel_half());
         }
         let now = now_ns();
-        // Suspended here: it takes back what it held (design D13).
-        let origin = snapshot.origin();
-        let back = origin != 0 && self.suspended.contains(&origin);
         let mut cell = snapshot.cell(id, pt.root(), now);
+        cell.cpu = profile;
         // A resume or a load is a copy (design D22 of `add-cell-hierarchy`);
         // the snapshot holds its wipe ranges as zeros. Each load of bytes,
         // which may be loaded many times, draws its own generation.
@@ -575,6 +581,7 @@ impl Host {
             )
         });
         self.record_tree(&mut snapshot, id);
+        cpu::record(&mut snapshot, cell.cpu);
         close_parked(&snapshot);
         Some(snapshot)
     }

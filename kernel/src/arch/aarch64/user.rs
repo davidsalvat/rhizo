@@ -559,10 +559,6 @@ pub fn can_hide() -> bool {
     true
 }
 
-/// Says a cell may now run with a profile that hides features: nothing
-/// to prepare on AArch64.
-pub fn hiding() {}
-
 /// Sets up this CPU for a cell that does (`hide`) or does not hide
 /// features: nothing to do, the kernel answers every ID register read.
 #[inline(always)]

@@ -112,13 +112,18 @@ impl UserFault {
         {
             return false;
         }
-        // Only a cell that hides features runs with CPUID faulting.
-        let Some(seen) = seen().features else {
-            return false;
-        };
         let (leaf, sub) = (regs.gpr[RAX] as u32, regs.gpr[RCX] as u32);
         let r = core::arch::x86_64::__cpuid_count(leaf, sub);
-        let out = rhizo_cell::cpu::cpuid(leaf, sub, [r.eax, r.ebx, r.ecx, r.edx], seen);
+        let r = [r.eax, r.ebx, r.ecx, r.edx];
+        let out = match seen().features {
+            Some(seen) => rhizo_cell::cpu::cpuid(leaf, sub, r, seen),
+            // Faulting a cell that hides features left on this CPU
+            // ([`cpu_view`]): the answer in full, and no more faults.
+            None => {
+                set_cpuid_faulting(false);
+                r
+            }
+        };
         for (reg, value) in [RAX, RBX, RCX, RDX].into_iter().zip(out) {
             regs.gpr[reg] = value as u64;
         }
@@ -706,25 +711,16 @@ pub fn can_hide() -> bool {
     CPUID_FAULTS.load(Ordering::Relaxed)
 }
 
-/// Whether the kernel has made a profile that hides features since boot
-/// ([`hiding`]): until it does, every CPU's MSR holds its reset value and
-/// [`cpu_view`] costs one compare and branch (the `cell.switch` path).
-static MAY_FAULT: AtomicBool = AtomicBool::new(false);
-
-/// Says a cell may now run with a profile that hides features, before
-/// any does (called where such a profile is made).
-pub fn hiding() {
-    MAY_FAULT.store(true, Ordering::Relaxed);
-}
-
-/// Makes `CPUID` fault on this CPU or not, as `hide` says, for the cell
-/// about to run, writing the MSR only when that changes. `hide` is only
-/// ever true where [`can_hide`] holds and after [`hiding`]: the kernel
-/// refuses such cells elsewhere.
+/// Makes `CPUID` fault on this CPU for the cell about to run if it
+/// hides features (`hide`), writing the MSR only when that changes:
+/// one compare of the cell's byte otherwise (the `cell.switch` path).
+/// Faulting stays on after such a cell; a later cell's first `CPUID`
+/// turns it off ([`UserFault::emulate`]). `hide` is only ever true where
+/// [`can_hide`] holds: the kernel refuses such cells elsewhere.
 #[inline(always)]
 pub fn cpu_view(hide: impl FnOnce() -> bool) {
-    if MAY_FAULT.load(Ordering::Relaxed) {
-        set_cpuid_faulting(hide());
+    if hide() {
+        set_cpuid_faulting(true);
     }
 }
 
