@@ -1,0 +1,31 @@
+# Spec Delta
+
+## ADDED Requirements
+
+### Requirement: Processes stay in their family
+`kill`, `wait4`, `setpgid`, `getpgid` and `getsid` SHALL reach only the
+caller's family (and, for signals, its grants), and SHALL answer every
+other number as if no cell had it; no process SHALL be made in another
+domain.
+
+#### Scenario: Numbers of others
+- **WHEN** a process in each of two families of one domain, and one in another domain, call `kill`, `wait4`, `setpgid`, `getpgid` and `getsid` on every number from 1 to 1000
+- **THEN** only their own family answers, and nothing outside it changes
+
+### Requirement: Bounded processes
+A family SHALL never hold more cells, memory, sockets or CPU time than
+its root's reserved limits; a process clone past them SHALL fail with
+`EAGAIN` or `ENOMEM` and change nothing else.
+
+#### Scenario: Fork bomb in a family
+- **WHEN** a family root limited to 8 descendants and 64 MiB forks without end from every process, next to a cell of another domain
+- **THEN** at most 8 processes exist, the rest are refused with `EAGAIN`, the other cell runs undisturbed, and every frame comes back after the root is killed
+
+### Requirement: Hostile process calls
+Process calls with any flags, stacks and argument blocks, and `execve` of
+any file, SHALL return a value or an errno, and SHALL leave the kernel
+and other cells unchanged.
+
+#### Scenario: Clone flags fuzzed
+- **WHEN** a process makes 20000 `clone` and `clone3` calls from a fixed-seed generator next to another cell
+- **THEN** every result is a number or an errno, both cells finish, and every frame comes back

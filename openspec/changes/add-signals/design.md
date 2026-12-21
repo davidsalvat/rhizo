@@ -1,0 +1,584 @@
+# Design
+
+Signals are the first half of wave W9; processes (`add-cell-processes`)
+are the second and build on this one. The coordinator decided:
+
+1. Signals and processes are reinterpreted natively, not copied from
+   Linux's model of users and process tables.
+2. Snapshot format version 19 is this change's (version 22 is the
+   processes'); no other number is used.
+3. The control protocol gets no new version: additions are optional
+   trailing fields of version 6, which a version-5 frame cannot carry
+   (`encode_as(5)` returns `Error::Version` when one is set), as #286
+   did.
+4. Each part lives in new files: `kernel/src/cell/signals.rs`,
+   `crates/rhizo-abi/src/signals.rs` and `crates/rhizo-cell/src/signals.rs`.
+   The hotspots `kernel/src/cell/{live,sched,host}.rs` take one-line
+   hooks only, each named in D10.
+5. No benchmarked path regresses; the check for a pending signal costs
+   nothing on the return to a cell when none is pending.
+6. A signal never crosses a domain without a grant.
+
+## D1. A signal is a notice from the kernel to a cell
+
+Linux lets a process signal any process of the same user. Rhizo has no
+users: authority is the cell tree and the grant table
+(`add-cell-hierarchy`). So a signal is a **notice**: a small message
+from the kernel, carrying a number and a `siginfo_t`, that the kernel
+delivers to a cell's thread by running its handler or by applying the
+default action. It has three kinds of sender:
+
+- **The kernel itself**: a fault it does not resolve (`SIGSEGV`,
+  `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGTRAP`), a write without a reader
+  (`SIGPIPE`), the cell's timer (`SIGALRM`), and, with
+  `add-cell-processes`, a child's end (`SIGCHLD`).
+- **The host**: `rhizo kill --signal`, Ctrl-C in `rhizo attach` (D9).
+- **A cell**, through `kill`, `tgkill` and `tkill`, and only to:
+  - itself;
+  - its descendants in the cell tree: authority flows down (spec
+    `cell-hierarchy`), and a parent may already kill its subtree;
+  - a cell on which it holds a cell handle with the new **`signal`
+    right** (`Rights::SIGNAL`, bit 12 of `rhizo_cap::Rights`). This is
+    the only way a signal reaches an ancestor, a sibling or another
+    domain, and it needs a grant from the host or from a cell that
+    holds the right.
+
+The `signal` right is a flow to the cell, so it joins `TO_CELL` in
+`rhizo-cap`'s grants beside `input` and `control`: the exposure check
+(spec `cell-hierarchy`, exposure ceilings) applies to it, and it can be
+derived, passed over a channel and revoked like any right. It allows
+every signal, `SIGKILL` included, which ends the cell exactly as the
+`control` right's kill does; it allows nothing else.
+
+Alternatives:
+
+- **Linux's rule, every cell of the same domain**. Rejected: a domain
+  is a tenant, not a trust boundary between its agents; a module child
+  could then kill its agent's other modules.
+- **Reuse the `control` right**. Rejected: `control` also suspends,
+  re-parents and narrows. A supervisor that may interrupt a cell should
+  not be able to move it.
+- **Signals as channel messages** (the cell reads its signals from
+  `/run/rhizo/inbox`). Rejected as the only form: unmodified programs
+  install handlers and expect them to run. A later change may add a
+  descriptor form (`signalfd`) over the same state.
+
+## D2. Signal state is cell state
+
+Rule 6 of `AGENTS.md`: per-cell state must be serializable. The state is
+plain data in `crates/rhizo-cell/src/signals.rs`, so `rhizo-snapshot`
+encodes it without knowing the ABI:
+
+```text
+Signals
+  actions   [Action; 64]       handler, flags, mask, restorer per signal
+  pending   u64                signals sent to the cell (process-directed)
+  queued    Vec<Queued>        real-time signals with their siginfo,
+                               at most 64 (RT_QUEUED_MAX)
+  infos     [Info; 31]         the siginfo of each pending standard signal
+  threads   Vec<ThreadSignals> per thread: tid, mask, pending (thread-
+                               directed), alternate stack, the blocking
+                               call's saved mask, wait set or remaining-
+                               time pointer (D6)
+  interval  u64                ITIMER_REAL's interval, ns (0: one shot)
+```
+
+- `Cell` gets one field, `signals: Option<Box<Signals>>`. It stays
+  `None` until the cell first changes an action or a mask, arms its
+  timer, sets an alternate stack, or receives a signal whose default
+  action is not to ignore it. A cell that never touches signals has no
+  record, and a copy, snapshot or thread switch of it moves nothing
+  more.
+- The timer's deadline is the one piece the scheduler must see, so it
+  lives in `Threads` (`crates/rhizo-cell/src/threads.rs`) as
+  `alarm: u64` (`u64::MAX`: none), and `Threads::wake_at` folds it in.
+  Sleeping cells are then woken for their timer by the scheduler's
+  existing sleep list, and `kernel/src/cell/sched.rs` does not change.
+  `Threads::next(now)` reports a due timer as something to run, even
+  when every thread waits.
+- The record is kernel memory the cell causes: it counts against the
+  cell's memory limit as its thread records do (spec `cell-hierarchy`,
+  everything a cell takes is charged), about 2.5 KiB plus 48 bytes per
+  thread and 128 bytes per queued real-time signal. A call that would
+  create or grow it past the limit fails with `ENOMEM` (`EAGAIN` for a
+  queued signal, as Linux's queue limit).
+- Thread identifiers in `threads` follow the threads; a thread's entry
+  goes with the thread.
+
+Alternatives:
+
+- **Fields in `Thread`** for the per-thread mask and pending set.
+  Rejected: every thread switch copies `Thread` (spec `threads`, thread
+  switches copy little), and most threads never see a signal.
+- **State in `rhizo_abi::Abi`**. Rejected: `Abi` is not in snapshots, and
+  `rhizo-snapshot` does not depend on `rhizo-abi`.
+
+## D3. The calls
+
+All in `crates/rhizo-abi/src/signals.rs`, numbers of both conventions in
+the dispatch table of `lib.rs`:
+
+| Call | Behaviour |
+|---|---|
+| `rt_sigaction` | Linux's `struct kernel_sigaction` (`sa_handler`, `sa_flags`, `sa_restorer`, `sa_mask`), `sigsetsize` 8 (`EINVAL` otherwise). Flags kept: `SA_SIGINFO`, `SA_RESTART`, `SA_NODEFER`, `SA_RESETHAND`, `SA_ONSTACK`, `SA_RESTORER`, `SA_NOCLDSTOP`, `SA_NOCLDWAIT` (the last two used by processes). `SIGKILL` and `SIGSTOP` refuse a change (`EINVAL`). |
+| `rt_sigprocmask` | `SIG_BLOCK`, `SIG_UNBLOCK`, `SIG_SETMASK` on the calling thread's mask; `SIGKILL` and `SIGSTOP` never blocked. Unblocking a pending signal delivers it before the call returns to the cell (D4). |
+| `rt_sigreturn` | D5. |
+| `rt_sigpending` | The thread's and the cell's pending sets, blocked ones. |
+| `rt_sigsuspend`, `pause` (x86_64) | Wait with a temporary mask until a handled signal runs; `EINTR`. |
+| `rt_sigtimedwait` | Take a pending signal of the set, or wait for one until the timeout (`EAGAIN`), filling `siginfo_t`. |
+| `sigaltstack` | The thread's alternate stack (`SS_DISABLE`, `SS_ONSTACK` read back, `EPERM` while on it, `ENOMEM` below `MINSIGSTKSZ`). It returns 0 and does nothing today. |
+| `kill`, `tgkill`, `tkill` | D8. `kill(pid)` names a cell by its number in the caller's domain (spec `linux-abi`, identifiers per domain); `kill(0)` and negative numbers name process groups, which this change has not: they name the caller alone (`kill(0)`, `kill(-getpid())`) or nothing (`ESRCH`) until `add-cell-processes`. `tgkill` names a thread of a cell, `tkill` a thread of the caller. Signal 0 checks without sending. |
+| `pidfd_send_signal` | On a descriptor of a `/run/rhizo/cell/<label>` entry: signals the cell the handle names, if it holds `signal`; `info` must be null and `flags` 0 (`EINVAL`); `EBADF` on any other descriptor. The way to reach a cell of another domain, whose number is never visible. |
+| `setitimer`, `getitimer` | `ITIMER_REAL` with Linux's rounding to the timer's resolution; `ITIMER_VIRTUAL` and `ITIMER_PROF`: `EINVAL`. |
+| `alarm` (x86_64) | `ITIMER_REAL` in seconds, as glibc's AArch64 `alarm` does with `setitimer`. |
+| `ppoll`, `pselect6`, `epoll_pwait` | Their signal mask is the thread's while it waits and is put back on return, or after the handler of a signal that ended the wait (saved in the frame). |
+
+`timer_create`, `signalfd`, `rt_sigqueueinfo` and `rt_tgsigqueueinfo`
+stay unimplemented (`ENOSYS`, reported as unsupported calls): coreutils'
+`timeout` falls back to `alarm`, CPython and libuv use handlers and a
+wake-up pipe.
+
+## D4. Delivery, and why it costs nothing when nothing is pending
+
+A signal becomes **pending** on a cell or on one of its threads. It is
+**delivered** by the kernel, on the CPU running the cell, just before
+the cell's code runs again. The design keeps the per-call return path as
+it is: `run_slice` (`kernel/src/cell/slice.rs`) handles
+`Outcome::Resume` with `continue`, and that arm gets no new test.
+Instead, delivery happens only on paths that are already slow:
+
+1. **A call that makes a signal pending for its own cell** (`kill` of
+   itself, `tgkill`, `raise`, a write that raises `SIGPIPE`, a
+   `rt_sigprocmask` or `rt_sigreturn` that unblocks one) returns a new
+   `Outcome::Signal`. `run_slice` and the gang loop deliver it and go
+   on, in the same slice. The arm comes after `Resume`, so the common
+   arm's code does not change.
+2. **The start of a slice**: after `threads.next(now)` picks a thread,
+   one test of `cell.signals.is_some() || threads.alarm <= now` (the
+   timer is folded into a word `Threads` already reads). Signals posted
+   by the host (D8) while the cell was off the CPU, and a due timer, are
+   delivered here. A slice is thousands of calls long at most, not one.
+3. **A timer interrupt** (`Trap::Interrupt`): the same test, for a
+   thread that loops without calls while its timer expires or another
+   CPU's thread of its gang sends it a signal. Delivery latency is at
+   most one tick.
+4. **A fault** the kernel does not resolve (D7).
+
+Which thread: a thread-directed signal (`tgkill`, `tkill`, faults,
+`SIGPIPE`) goes to its thread. A cell-directed one goes to the current
+thread if it does not block it, else to the first thread in the cell's
+order that does not; if all block it, it stays pending on the cell.
+
+Delivery of one signal, in `kernel/src/cell/signals.rs` over the
+library's pure functions:
+
+- Ignored (`SIG_IGN`, or `SIG_DFL` whose default is to ignore): dropped.
+- Default action `terminate`: the cell ends (D7).
+- A handler: the thread's FP/SIMD state goes to memory if this CPU
+  holds it (`fp_save_thread`, design D1 of `lazy-fp-switch`), the frame
+  is written on the cell's stack (D5) through the cell's page tables
+  and its pager, so a lazily resumed or copy-on-write stack page comes
+  in as for any write, and the thread's registers are set to enter the
+  handler. If the frame cannot be written (no stack, unmapped, beyond
+  the memory limit), the cell gets `SIGSEGV` with its default action,
+  as on Linux.
+- Several pending signals: the lowest number first, synchronous faults
+  before everything; each handler entered builds its frame on the last
+  one's, so they run in that order as Linux runs them.
+
+Alternatives:
+
+- **A test on every return to the cell** (Linux's `TIF_SIGPENDING`).
+  Rejected: it adds instructions to every system call, which the
+  instruction gate (spec `benchmarks`) and `cell.syscall_ns` would
+  count, and Rhizo has slow paths that already see every way a signal
+  can become pending.
+- **Interrupting the target CPU at once** (an inter-processor interrupt
+  per signal). Rejected: one tick of latency is within what programs
+  expect of an asynchronous signal, and it adds no interrupt traffic.
+
+## D5. Frames and `rt_sigreturn`
+
+The frame has Linux's layout on each architecture, because programs read
+it: CPython's `faulthandler` and Rust's stack-overflow handler read
+`si_addr`, unwinders walk through `ucontext_t`, and glibc's restorers
+assume where the frame is.
+
+**AArch64** (`struct rt_sigframe`: `siginfo_t` then `ucontext_t`):
+
+- `uc_mcontext` holds `x0`–`x30`, `sp`, `pc`, `pstate` and
+  `fault_address`, then in `__reserved` a `fpsimd_context` record
+  (magic `0x46508001`, 528 bytes: `fpsr`, `fpcr`, `v0`–`v31`), an
+  `esr_context` for faults, and the terminating null record. No SVE
+  record: cells are not told of SVE (`AT_HWCAP`).
+- A frame record `{x29, x30}` above it, `sp` 16-byte aligned; the
+  handler starts with `x0` = signal, `x1` = `&info`, `x2` = `&uc`,
+  `x29` at the frame record, `x30` = the restorer.
+- **The return page.** glibc installs AArch64 handlers without
+  `SA_RESTORER` and relies on the vDSO's `__kernel_rt_sigreturn`.
+  Rhizo has no vDSO, so the kernel maps one read-only, executable page
+  at `USER_END` (`0x0000_7fff_ffff_f000`), the page just above every
+  address a cell can map, holding `mov x8, #139; svc #0`, and sets `x30`
+  to it when the action has no restorer. One frame for every cell,
+  filled once at boot, mapped into a cell at its first `rt_sigaction`
+  that installs a handler without `SA_RESTORER`; it holds no data,
+  is never in a snapshot, and is mapped again at resume and in copies.
+  `munmap` and `mprotect` cannot reach it (they stop at `USER_END`).
+
+**x86_64** (`struct rt_sigframe`: `pretcode`, `ucontext_t`,
+`siginfo_t`):
+
+- `uc_mcontext` is Linux's `struct sigcontext`; its `fpstate` points to
+  the FP area, 64-byte aligned below the frame, in the format the
+  kernel's FP switch saves (`fxsave`'s 512 bytes, or `xsave` with
+  Linux's software-reserved bytes, `FP_XSTATE_MAGIC1` and the trailing
+  `FP_XSTATE_MAGIC2`) so that glibc's and libgcc's readers find what
+  they expect.
+- 128 bytes of red zone are skipped below the interrupted `rsp`; at
+  entry `rsp + 8` is 16-byte aligned, `[rsp]` = `sa_restorer`,
+  `rdi`/`rsi`/`rdx` = signal, `&info`, `&uc`, `rax` = 0, the direction
+  flag clear and the FP state initialised, as on Linux.
+- `SA_RESTORER` is required: an action with a handler and no restorer
+  returns `EINVAL`. glibc and musl always set it, and a return page at
+  the top of the x86_64 lower half would expose the `SYSRET`
+  non-canonical return erratum (why Linux leaves that page unmapped).
+
+**`rt_sigreturn`** reads the frame at the thread's `sp` (AArch64) or
+`sp - 8` (x86_64, after the handler's `ret` popped `pretcode`) through
+`rhizo-cell`'s user-memory access, then loads **only what a cell may
+set** (spec `isolation`, state the kernel loads stays the cell's):
+
+- AArch64: `pstate` keeps only `NZCV` (and `SSBS`), and is forced to
+  EL0t with interrupts unmasked, exactly as `enter_user` builds it; `sp`
+  and `pc` must be in the lower half, else `SIGSEGV`. The
+  `fpsimd_context` must carry its magic and size, and `fpcr` only the
+  bits a cell may set (`msr fpcr` at EL0 sets them anyway).
+- x86_64: `rflags` takes only Linux's `FIX_EFLAGS` bits
+  (`AC|OF|DF|TF|SF|ZF|AF|PF|CF|RF`), `cs` and `ss` are forced to the
+  cell's selectors, `rip` and `rsp` must be canonical lower-half
+  addresses, else `SIGSEGV`; the FP area must pass the checks the CPU's
+  restore instruction would fault on (`MXCSR` reserved bits, `xsave`
+  header), checked before it is loaded, so the kernel never takes an
+  FP restore fault.
+- The mask comes back from `uc_sigmask` (never blocking `SIGKILL` or
+  `SIGSTOP`), and the alternate stack from `uc_stack`.
+
+A frame that fails any check is a `SIGSEGV` forced to its default
+action: the cell ends, the kernel is unchanged.
+
+Alternatives:
+
+- **A Rhizo-specific frame**. Rejected: unmodified binaries read it.
+- **A vDSO on AArch64**. Rejected for now: one page of two instructions
+  does the only thing glibc needs of it; a vDSO is a larger image to
+  build, map and keep in step with libc's expectations.
+
+## D6. Interrupted calls
+
+A handler that runs while a thread waits ends the wait as Linux does.
+The thread's wait kind (`rhizo_cell::Wait`) says what it was:
+
+- `Wait::Io` (reads, writes, `accept`, `connect`, `recv`, `send`,
+  `poll`, `select`, `epoll_wait`): the thread is already back at its
+  system-call instruction (design D3 of `add-sockets-and-poll`). With
+  `SA_RESTART`, and for calls Linux restarts, it stays there and makes
+  the call again after `rt_sigreturn`; otherwise its result is `EINTR`
+  and its `pc` moves past the instruction. The call number is read from
+  the saved registers, which still hold it.
+- `Wait::Sleep` from `nanosleep` and `clock_nanosleep`: `EINTR`, and the
+  remaining time is written where the call asked. The pointer is kept
+  in the thread's signal record when the sleep starts, only in a cell
+  that has a signal record: a cell without one has no handler, so no
+  sleep of it can be interrupted with `EINTR`.
+- `Wait::Futex`: `EINTR` (glibc's callers retry; POSIX allows a
+  spurious wake-up).
+- `rt_sigsuspend`, `pause`, `rt_sigtimedwait`: as D3.
+
+No new `Wait` kind is added: the signal calls that wait use
+`Wait::Sleep` with their deadline (`u64::MAX`: none), and the thread's
+signal record says which call it is.
+
+## D7. Signals the kernel raises, and how a cell ends by one
+
+- **Faults** (`Trap::Fault` that no lazy page, stack growth, copy on
+  write, emulation or write-or-execute range resolves): AArch64 data and
+  instruction aborts give `SIGSEGV` (`SEGV_MAPERR` for a translation
+  fault, `SEGV_ACCERR` for a permission fault), alignment faults
+  `SIGBUS`, undefined instructions `SIGILL`, `BRK` `SIGTRAP`; x86_64
+  `#PF` `SIGSEGV`, `#GP` `SIGSEGV` (address 0), `#UD` `SIGILL`, `#DE`
+  and `#XM` `SIGFPE`, `#BP` and `#DB` `SIGTRAP`, `#AC` `SIGBUS`. A fault
+  signal that is blocked or ignored takes its default action, as on
+  Linux, so a cell cannot loop on a fault it cannot handle. The
+  exception report on the console stays for faults that end the cell.
+- **`SIGPIPE`**: a write or `send` on a pipe or stream socket without a
+  reader raises it on the writing thread besides returning `EPIPE`,
+  except with `MSG_NOSIGNAL`. Writes to `/run/rhizo` entries (channels,
+  cell input) only return `EPIPE`: they are Rhizo objects, not Linux
+  pipes. Programs that ignore `SIGPIPE` (CPython, Node.js) see no
+  change. The programs of `cells/` are checked natively on Linux
+  (`cells/expected.rs`), so they already behave as Linux makes them.
+- **`SIGALRM`**: the timer of D3, delivered when `Threads::next` reports
+  it due (D4); `ITIMER_REAL` re-arms with its interval.
+- **Default actions**: terminate for `SIGHUP`, `SIGINT`, `SIGQUIT`,
+  `SIGILL`, `SIGTRAP`, `SIGABRT`, `SIGBUS`, `SIGFPE`, `SIGKILL`,
+  `SIGUSR1`, `SIGSEGV`, `SIGUSR2`, `SIGPIPE`, `SIGALRM`, `SIGTERM`,
+  `SIGSTKFLT`, `SIGXCPU`, `SIGXFSZ`, `SIGVTALRM`, `SIGPROF`, `SIGIO`,
+  `SIGPWR`, `SIGSYS` and the real-time signals; ignore for `SIGCHLD`,
+  `SIGURG`, `SIGWINCH` and the stop and continue signals (see out of
+  scope: no cell is stopped by a signal).
+- **Ending by a signal** is a new `Ending::Signal(n)` of the kernel's
+  cells (`kernel/src/cell.rs`). Faults keep `Ending::Fault` and record
+  their signal. Observers and the host read the state they read today
+  (`killed`, or `fault` for faults) and, in version 6, the signal number
+  in the trailing byte of `ended` (D9). The host's kill without a
+  signal stays `Ending::Killed` and means `SIGKILL` where a signal
+  number is shown.
+
+## D8. Signals between cells
+
+`kill`, `tgkill` and `tkill` run on whatever CPU runs the sender:
+
+1. **Resolve** under the sockets' lock, which already guards the tree
+   and the grant table for system calls (spec of `kernel/src/cell/
+   handles.rs`): the number names a cell of the caller's domain (spec
+   `linux-abi`, identifiers per domain). It is allowed if it is the
+   caller, one of its descendants, or a cell on which the caller holds
+   a grant with `signal`. Through a grant, `kill` takes the target's
+   number as the grant's holder sees it: a cell of another domain is
+   named through its handle's `/run/rhizo/cell/<label>` entry, opened
+   and given to `pidfd_send_signal` as Linux's process descriptors are
+   (D3), never by a number, because no number of another domain is
+   visible. Anything not
+   allowed is `ESRCH` (whether it exists or not, so nothing is learned
+   of cells the caller has no authority over), except a cell of the
+   caller's domain it can see in its own `/run/rhizo/cell/` without the
+   right, which is `EPERM`.
+2. **The caller itself**: pending at once, `Outcome::Signal` (D4).
+3. **Another cell**: a notice `{target, signal, siginfo}` goes into the
+   kernel's notice table (`kernel/src/cell/signals.rs`, a `Global`
+   behind the sockets' lock), and the atomic `NOTICES` is set; CPU 0 is
+   woken if it idles. Standard signals coalesce: at most one notice per
+   target and signal number, so the table cannot grow by repetition.
+   Real-time signals are queued up to 64 per target, then `EAGAIN`. The
+   table holds at most 4096 notices in all (`EAGAIN` past it).
+4. **The host posts them** in `Host::collect` (hook H1 of D10): for each
+   notice, `with_live(target)` puts the signal into the target's record
+   (creating it, charged to the target) and, if a thread waits in a way
+   the signal ends (D6), makes it runnable and files it again; the slice
+   that runs it delivers it (D4, 2). A target running on another CPU is
+   taken back at the end of its slice by `take_cell`, as for any host
+   operation. A suspended target keeps standard signals as a pending set
+   in the host's record of it, applied at its resume, and `SIGKILL` ends
+   it as `rhizo kill` does. A target that ended is skipped.
+
+`siginfo_t` says nothing of another domain: `si_pid` is the sender's
+number when sender and target share a domain, and 0 otherwise; `si_uid`
+is always 0; `si_code` is `SI_USER` for `kill`, `SI_TKILL` for `tgkill`
+and `tkill`, and `SI_KERNEL` for the host and the kernel's own signals.
+
+Alternatives:
+
+- **Post directly into the target's record from the sender's CPU.**
+  Rejected: the target may run on another CPU or sit in the scheduler,
+  whose state is the hotspot `sched.rs`; the host already has
+  `with_live` and `take_cell` for exactly this, and the round trip
+  stays well under a millisecond (`signal.rtt_us`).
+- **Refuse signals to suspended cells.** Rejected: `kill` would then
+  tell a sender whether its target is suspended, and a supervisor's
+  `SIGTERM` would be lost across an idle suspend (design of
+  `park-idle-cells`).
+
+## D9. Signals from the host
+
+- `rhizo kill --signal NAME|NUMBER <id>` sends one signal to the cell;
+  with `--tree`, to every live cell of its subtree (each target gets
+  `SI_KERNEL`, `si_pid` 0). Without `--signal`, `rhizo kill` is what it
+  is today.
+- `rhizo attach <id>` turns Ctrl-C into `SIGINT` and Ctrl-\ into
+  `SIGQUIT` for the attached cell's **process group**, and **Ctrl-]**
+  detaches, as `telnet` and `virsh console` do (decided by the
+  coordinator: one way to detach, no double Ctrl-C). Until
+  `add-cell-processes`, a cell's process group is the cell alone;
+  that change gives groups their members (its design D9). `rhizo
+  attach --help` and the banner `attach` prints name both keys.
+  `attach` reads the terminal in raw mode only while attached and
+  restores it on every exit.
+- **Protocol** (version 6, no new version): the `kill` request
+  (`Request::Kill`, `Request::KillTree`) gains an optional trailing
+  byte, written only when set: the signal number (1 to 64) in its low
+  seven bits, and bit 7 set to send it to the cell's process group
+  instead of the cell (what `attach` sends); a frame without it decodes
+  as today (the kernel's kill). `Message::Ended` gains an
+  optional trailing byte, the number of the signal that ended the
+  cell. `encode_as(5, ..)` of a `kill` with a signal returns
+  `Error::Version`; a version-5 `ended` never carries one. The kernel
+  refuses signal 0 and numbers above 64 (`EINVAL`).
+- The audit log records every host signal (`rhizo audit`), as it
+  records kills.
+
+## D10. Where the change touches shared code
+
+New files hold everything: `crates/rhizo-cell/src/signals.rs` (state),
+`crates/rhizo-abi/src/signals.rs` (calls, frames, `rt_sigreturn`),
+`kernel/src/cell/signals.rs` (notices, posting, delivery, the return
+page). Elsewhere, only these hooks, each one line unless stated:
+
+Hotspots:
+
+- **H1, `kernel/src/cell/host.rs`, `Host::collect`**, after the
+  `ASKED` test:
+  `if signals::NOTICES.load(Ordering::Relaxed) { self.serve_notices(); }`
+- `kernel/src/cell/live.rs`: none. `Live::expire_timers` already calls
+  `Threads::expire_timers`, which now also expires the timer of a
+  template's copy (a template keeps no time, spec `fork`).
+- `kernel/src/cell/sched.rs`: none. The timer is in `Threads::wake_at`
+  (D2), which `file` already calls.
+
+Other shared files (not hotspots, named so the coordinator can order
+them):
+
+- `kernel/src/cell/slice.rs`, `run_slice`: after
+  `if !live.cell.threads.next(now) { .. }`, the slice-start test of D4
+  (one `if` calling `signals::at_slice`, which gives the cell back when
+  only an ignored timer was due); in `Trap::Interrupt`, the same test
+  before `continue`; a new arm `Outcome::Signal => { signals::deliver(&mut live, fp_mine); continue; }`
+  after `Outcome::Resume => continue`; in the last `Trap::Fault` arm,
+  `signals::fault(&mut live, &fault)` before the report, which ends the
+  cell only when no handler takes the fault.
+- `kernel/src/cell/gang.rs`: the same three places of the gang loop.
+- `kernel/src/cell.rs`: `Ending::Signal(u8)`; `mod signals;`.
+- `kernel/src/cell/handles.rs`: `Ending::Signal` mapped to the
+  observers' last word with its number.
+- `crates/rhizo-cell/src/lib.rs`: the `signals` field of `Cell`.
+- `crates/rhizo-cell/src/threads.rs`: `alarm`, in `wake_at`, `next`,
+  `expire_timers`.
+- `crates/rhizo-abi/src/lib.rs`: dispatch lines, `Outcome::Signal`, and
+  `RtSigaction`/`RtSigprocmask`/`Sigaltstack` now calling the new module
+  instead of zeroing.
+- `crates/rhizo-cap/src/grants.rs`: `Rights::SIGNAL` and `TO_CELL`.
+- `crates/rhizo-snapshot`: version 19 (D11).
+- `crates/rhizo-control/src/lib.rs`: the two trailing bytes (D9).
+
+## D11. Snapshots, copies and resume (format version 19)
+
+Version 19 adds, after each thread's record, a flag byte and, when set,
+the thread's signal entry (mask, pending, alternate stack, the saved
+mask and the blocking call's record); and after the threads, a flag byte
+and, when set, the cell's actions, pending set, standard infos, queued
+real-time signals, and the timer as **time left** and interval (as
+deadlines become time left, `crates/rhizo-snapshot/src/lib.rs`). The
+host-held pending set of a suspended cell (D8) goes into its snapshot
+when it is saved. The upgrade step from the version before it (18) adds both flags as 0 (no
+signal state). Decoding refuses a handler or restorer outside the lower
+half, a queue past 64, signal numbers outside 1–64, and masks that block
+`SIGKILL` or `SIGSTOP`.
+
+What copies keep:
+
+- Suspend and resume, snapshot files, `rhizo save` and `load`:
+  everything, the timer as time left.
+- Native fork and template copies: everything but the timer of a
+  template copy, which is due at once as its other deadlines are, and
+  the queued signals, which stay with the source (a notice went to one
+  cell, not to its copies).
+- The AArch64 return page is mapped again, never recorded.
+
+The version number is the coordinator's (decided by the coordinator).
+The reserved numbers are 18 `add-cpu-profile` (W11), 19 this change, 20
+`incremental-suspend`'s difference files, 21 budgets, 22
+`add-cell-processes`, 23 volumes. Each upgrade is one step from the
+version before it, so version 19's step reads version 18 (CPU
+profiles), whatever 18 holds. The coordinator may renumber at merge
+time if another reserved version lands first; the step then follows
+the new number, and nothing else in this design changes.
+
+## D12. Performance
+
+- The return path of a system call gets no new instruction (D4):
+  `cell.syscall_ns`, `density.syscall_p50_ns` and every instruction
+  count of the `qemu-virt-icount` gate stay within their thresholds; a
+  pull request of this change that moves one is wrong.
+- A cell without a signal record costs nothing more to switch, copy,
+  suspend or resume (one `None`; one flag byte per thread and one per
+  cell in a snapshot).
+- New metrics, robust cell figures of the `bench-cell` kernel, gated
+  like their neighbours once they have a baseline:
+  - `signal.raise_us`: `raise(SIGUSR1)` with a handler, to the
+    handler's return through `rt_sigreturn`, per signal.
+  - `signal.rtt_us`: two cells, each holding a `signal` handle on the
+    other, ping-pong `SIGUSR1` through their handlers, per round trip.
+  - `signal.alarm_late_us`: how late `SIGALRM` arrives after
+    `setitimer` of 1 ms, median of 100.
+
+## D13. Isolation and hostile tests
+
+- `signals_stay_in_the_domain`: two domains with identical numbers; a
+  cell of each sends every signal to every number from 1 to 1000. Only
+  itself and its descendants receive; everything else is `ESRCH`; no
+  cell of the other domain sees anything (counted by handlers that
+  record).
+- `signal_right_grants_only_signals`: a grant with `signal` alone lets
+  its holder signal the target (`SIGKILL` included) and nothing else
+  (no input, no observe, no suspend); revoked, it refuses with `EACCES`;
+  a grant above the target's exposure ceiling is refused.
+- `forged_sigreturn`: `rt_sigreturn` on 20 000 frames from a fixed-seed
+  generator (kernel addresses in `pc` and `sp`, privileged `pstate` and
+  `rflags` bits, foreign `cs`/`ss`, bad FP magic, sizes and `MXCSR`
+  bits, misaligned and unmapped frames), next to another cell: the cell
+  only ever runs at EL0 or ring 3 with its own selectors, ends with
+  `SIGSEGV` on each bad frame, the neighbour runs undisturbed, and
+  every frame comes back.
+- `signal_frame_nowhere`: handlers with the stack and the alternate
+  stack unmapped, read-only, in the kernel half and past the memory
+  limit: the cell ends with `SIGSEGV`, nothing else changes.
+- `signal_storm`: a parent sends 100 000 standard and real-time signals
+  to a child that blocks them all: standard ones coalesce, real-time
+  ones stop at 64 with `EAGAIN`, the notice table never exceeds its
+  bound, and the kernel memory the child holds stays within its limit.
+- `siginfo_hides_the_sender`: a signal through a grant across domains
+  reads `si_pid` 0 and `si_uid` 0.
+- The random-calls test (spec `isolation`, hostile calls) runs with
+  handlers installed for every catchable signal.
+
+`docs/security.md` gets a section on notices: the authority rule of
+D1, what `rt_sigreturn` loads (D5), the bounds of D8, and the timing a
+signal can carry between cells that may already signal each other
+(listed, as the other timing channels).
+
+## D14. Testing on both architectures
+
+- Host tests in `rhizo-abi` (`cargo test -p rhizo-abi signals`): masks,
+  coalescing, queueing, thread choice, frames built and read back for
+  both architectures (byte layouts checked against Linux's uapi
+  offsets, written out in the tests), `rt_sigreturn` sanitising, and a
+  property test: any frame the builder writes, `rt_sigreturn` loads
+  back to the same registers.
+- Host tests in `rhizo-snapshot` (`version_18_file_upgrades`, a
+  recorded version-18 file; signal state round trip).
+- In-kernel tests in `kernel/src/tests/signals.rs` (new area file):
+  `raise_runs_the_handler`, `sigaltstack_handler`, `sa_restart_read`,
+  `eintr_nanosleep`, `sigsuspend_and_pending`, `sigtimedwait`,
+  `alarm_and_itimer`, `fault_to_handler` (`SIGSEGV` with `si_addr`,
+  `SIGILL`, `SIGFPE` on x86_64), `sigpipe_default_ends`,
+  `signal_between_cells`, `signal_state_across_suspend` (pending signal,
+  handlers, timer time left), and the hostile tests of D13; on 1 and 4
+  CPUs (`ktest-smp`, gangs).
+- C programs in `cells/c/` (`signals.c`) checked natively on Linux
+  through `cells/expected.rs`, and CPython's `signal` module
+  (`signal.alarm`, `signal.setitimer`, `faulthandler`) in the CPython
+  test cell.
+
+## Decided by the coordinator
+
+1. **Snapshot versions**: 19 is this change's, one step from the
+   version before it (18, `add-cpu-profile`); the coordinator may
+   renumber at merge time if another reserved version lands first
+   (D11).
+2. **Ctrl-C in `rhizo attach`** sends `SIGINT` to the attached cell's
+   process group, and Ctrl-] detaches; there is one way to detach, no
+   double Ctrl-C (D9).
+3. **`SIGCHLD`** is raised only for process children
+   (`add-cell-processes` D7), never for children made through the
+   kernel endpoint, whose end their handle reports.
+4. **Order**: `add-cell-processes` waits for phases 1 and 2 of this
+   change; hook H1 lands before H2, in separate pull requests.
