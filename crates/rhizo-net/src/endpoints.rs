@@ -860,11 +860,14 @@ impl Net {
     /// endpoints the kernel held for its observers and input close (its
     /// observers read end of file without a last word, its input senders'
     /// writes fail with `EPIPE`); its inbox stays, and channels opened to
-    /// it wait there, up to their bound, until it is resumed.
+    /// it wait there, up to their bound, until it is resumed. Its
+    /// accelerator sessions stay held with their parked ends, and their
+    /// turns wait (change `add-accelerators`, design D10): they end with
+    /// those ends, if its snapshot is dropped.
     pub fn cell_suspended(&mut self, cell: u32) {
         let mut i = 0;
         while let Some(x) = self.held.get(i) {
-            if x.cell == cell {
+            if x.cell == cell && !x.session {
                 self.unhold(i);
             } else {
                 i += 1;
@@ -874,9 +877,13 @@ impl Net {
         self.asked.retain(|&c| c != cell);
     }
 
-    /// Suspended cell `old` was resumed as `new`: its inbox, and the room
-    /// of channels it made that ended meanwhile, follow it.
+    /// Suspended cell `old` was resumed as `new`: its inbox, its
+    /// accelerator sessions and the room of channels it made that ended
+    /// meanwhile follow it.
     pub fn rekey_cell(&mut self, old: u32, new: u32) {
+        for x in self.held.iter_mut().filter(|x| x.session && x.cell == old) {
+            x.cell = new;
+        }
         if let Some(i) = self.inboxes.iter().position(|x| x.0 == old) {
             let h = self.inboxes[i].1;
             self.inboxes[i].0 = new;

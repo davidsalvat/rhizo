@@ -226,7 +226,10 @@ Memory layout, the same on both architectures (see
 
 - Lower half (`0x0000_…`): the running cell (image at its link address,
   anonymous mappings from `0x0000_4000_0000_0000`, stack below
-  `0x0000_7fff_ffff_f000`); empty while no cell runs.
+  `0x0000_7fff_ffff_f000`); empty while no cell runs. `0x0000_7f00_0000_0000`
+  to `0x0000_7f80_0000_0000` (`rhizo_cell::KV_BASE..KV_END`) holds a
+  suspended cell's model KV in its snapshot only: never handed out by
+  `mmap`, dropped before the cell runs again.
 - `0xffff_8000_0000_0000 + phys`: direct map of RAM (RW, NX). Access physical
   memory only through `PhysicalMemory` (kernel: `memory::DirectMap`).
 - `0xffff_ffff_8000_0000 + phys`: kernel image with W^X; the page under the

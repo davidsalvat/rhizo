@@ -625,6 +625,30 @@ mod kv {
     }
 
     proptest! {
+        /// Blocks laid end to end, then padding, as a snapshot's pages
+        /// hold them: each found again by its length.
+        #[test]
+        fn kv_blocks_end_to_end_are_found_by_their_length(
+            session in block(),
+            n in 1usize..10,
+            pad in 0usize..64,
+        ) {
+            let blocks = session.split(n).unwrap();
+            let mut bytes = Vec::new();
+            for b in &blocks {
+                b.encode(&mut bytes);
+            }
+            bytes.resize(bytes.len() + pad, 0);
+            let mut at = 0;
+            for b in &blocks {
+                let len = KvBlock::encoded_len(&bytes[at..]).unwrap();
+                prop_assert_eq!(&KvBlock::decode(&bytes[at..at + len]).unwrap(), b);
+                prop_assert!(KvBlock::encoded_len(&bytes[at..at + len - 1]).is_err());
+                at += len;
+            }
+            prop_assert!(KvBlock::encoded_len(&bytes[at..]).is_err(), "padding is no block");
+        }
+
         #[test]
         fn kv_export_then_import_gives_the_same_tokens(session in block(), n in 1usize..10) {
             let blocks = session.split(n).unwrap();
@@ -651,6 +675,9 @@ mod kv {
             let mut framed = b"KV\x01".to_vec();
             framed.extend_from_slice(&bytes);
             for input in [&bytes, &framed] {
+                if let Ok(len) = KvBlock::encoded_len(input) {
+                    prop_assert!(len <= input.len());
+                }
                 if let Ok(b) = KvBlock::decode(input) {
                     let mut out = Vec::new();
                     b.encode(&mut out);

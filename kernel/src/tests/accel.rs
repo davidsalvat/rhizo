@@ -13,12 +13,15 @@ use crate::cell::{FAKE_MODEL, hosted_model, no_files};
 use alloc::format;
 use alloc::string::String;
 use rhizo_cap::{AccelBudget, AccelTerms, Rights};
+use rhizo_snapshot::Session;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_chats_through_its_accelerator),
     ktest_case!(no_handle_no_accelerator),
     ktest_case!(forked_sessions_continue_without_prefill),
+    ktest_case!(suspended_sessions_resume_without_prefill),
+    ktest_case!(sessions_past_the_export_deadline_resume_by_prefill),
     ktest_case!(a_turn_of_max_0_appends_only),
     ktest_case!(ten_forks_one_cache_write),
 ];
@@ -149,6 +152,114 @@ fn forked_sessions_continue_without_prefill() {
     }
     assert_eq!(Host::accel_refilled(), refilled, "nothing prefilled again");
     assert!(host.tree().is_empty());
+}
+
+/// An `accel resume` cell that suspended with its session's context and
+/// resumed after its broker evicted the session, with the broker's export of its
+/// KV waited for `deadline` ns, and the output of a cell that went through
+/// the same turns unsuspended: the resumed cell's ending and output, the
+/// reference's, the session its snapshot recorded, and the tokens
+/// prefilled again to put it back (task 2.5).
+fn suspend_and_resume(deadline: u64) -> ((Ending, String), String, Session, u64) {
+    let mut host = Host::new();
+    let budget = AccelBudget {
+        mem: 64 << 20,
+        kv_host: 64 << 20,
+        time: 0,
+        sessions: 16,
+    };
+    host.register_accel(ACCEL, &[FAKE_MODEL], budget)
+        .expect("register the fake");
+    let terms = AccelTerms {
+        models: 1,
+        budget: AccelBudget {
+            mem: 1 << 20,
+            kv_host: 1 << 20,
+            ..HANDLE
+        },
+    };
+    let cell = waiting_cell(&mut host, terms);
+    host.run(|h| h.output(cell) == Some(b"ready\n"));
+    Host::set_export_deadline(deadline);
+    let snapshot = host.suspend(cell);
+    Host::set_export_deadline(5_000_000_000);
+    let snapshot = snapshot.expect("suspend");
+    let mut sessions = snapshot.handles().sessions;
+    assert_eq!(sessions.len(), 1, "the snapshot records the session");
+    // The reference, then the broker evicts every session.
+    let fresh = waiting_cell(&mut host, terms);
+    go(&mut host, fresh);
+    host.run(|_| false);
+    let (ending, out) = ended(&host, fresh);
+    assert_eq!(ending, Ending::Exit(0), "{out}");
+    let expected = out.strip_prefix("ready\n").expect("ready first").into();
+    Host::evict_accel_sessions();
+    let prefilled = Host::accel_reprefilled();
+    let id = host
+        .resume(snapshot, Resume::Eager, true, false)
+        .unwrap_or_else(|_| panic!("resume"));
+    go(&mut host, id);
+    host.run(|_| false);
+    let (ending, out) = ended(&host, id);
+    let out = out.strip_prefix("ready\n").unwrap_or(&out).into();
+    assert!(host.tree().is_empty());
+    let prefilled = Host::accel_reprefilled() - prefilled;
+    ((ending, out), expected, sessions.remove(0), prefilled)
+}
+
+/// An `accel resume` cell with standard input from the host and a handle
+/// on the fake under `terms`.
+fn waiting_cell(host: &mut Host, terms: AccelTerms) -> u32 {
+    let mut files = no_files();
+    files.host_input().expect("standard input");
+    let argv: [&[u8]; 3] = [b"accel", b"resume", b"chat"];
+    let id = host
+        .spawn_with_files(crate::cell::test_image("accel"), &argv, files, true, false)
+        .expect("spawn accel");
+    host.grant_accel(id, ACCEL, Rights::INFER, terms, b"chat")
+        .expect("a handle");
+    id
+}
+
+/// Task 2.5: a suspended cell's session, which its broker lost, resumes
+/// from the KV its snapshot kept in the cell's pages, nothing prefilled
+/// again, and goes on as a cell never suspended does.
+fn suspended_sessions_resume_without_prefill() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (resumed, expected, session, prefilled) = suspend_and_resume(5_000_000_000);
+    assert!(!session.kv.is_empty(), "the KV is in the snapshot's pages");
+    assert!(
+        session
+            .kv
+            .iter()
+            .all(|&a| (rhizo_cell::KV_BASE..rhizo_cell::KV_END).contains(&a)),
+        "{:x?}",
+        session.kv
+    );
+    assert!(session.tokens.len() >= 4096, "{}", session.tokens.len());
+    assert_eq!(resumed, (Ending::Exit(0), expected));
+    assert_eq!(prefilled, 0, "nothing prefilled again");
+}
+
+/// Task 2.5: a session whose KV the broker did not export by the deadline
+/// is saved with its token ids only, and resumes by prefilling them again,
+/// to the same tokens.
+fn sessions_past_the_export_deadline_resume_by_prefill() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (resumed, expected, session, prefilled) = suspend_and_resume(0);
+    assert!(session.kv.is_empty(), "no KV past the deadline");
+    assert_eq!(resumed, (Ending::Exit(0), expected));
+    assert_eq!(
+        prefilled,
+        session.tokens.len() as u64,
+        "every token prefilled"
+    );
 }
 
 /// An address and port.

@@ -26,6 +26,7 @@ use rhizo_accel::frame::{self, Failure, Header, Params, Reply, Request};
 use rhizo_accel::turn::{Answer, Turn};
 use rhizo_accel::{Budget, Fingerprint};
 use rhizo_cap::{AccelTerms, Actor, Ask, Error as CapError, Label, Object, Rights};
+use rhizo_hal::PhysicalMemory;
 use rhizo_net::{Addr, Error as NetError, Family, Type};
 
 const EACCES: u32 = 13;
@@ -71,6 +72,14 @@ pub fn hosted_model() -> Option<(Fingerprint, ([u8; 4], u16))> {
 /// How often the card is polled while the broker owes a reply.
 const IN_FLIGHT_POLL_NS: u64 = 100_000;
 
+/// How long a suspend waits for the broker's `Exported` replies (design
+/// D10, decided by the coordinator); past it, a session is saved with its
+/// token ids only. A test sets it.
+static EXPORT_NS: AtomicU64 = AtomicU64::new(5_000_000_000);
+
+/// Bytes of kernel memory a token id takes in a [`Session`].
+const TOKEN_BYTES: u64 = 4;
+
 /// The kernel's side of the broker: one connection, the models of each
 /// accelerator the host registered, and the sessions cells opened.
 struct Link {
@@ -94,6 +103,33 @@ struct Link {
         allow(dead_code, reason = "read by in-kernel tests")
     )]
     refilled: u64,
+    /// Tokens prefilled again to put back sessions a resume found closed
+    /// at the broker without their KV (`accel.resume_prefill_tokens`).
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(dead_code, reason = "read by in-kernel tests")
+    )]
+    reprefilled: u64,
+    /// Bytes of token ids the cells of ended sessions counted, by cell, to
+    /// give back to the cells still live.
+    credits: Vec<(u32, u64)>,
+}
+
+/// A session's `Export` in flight, and the blocks come back.
+struct Export {
+    id: u32,
+    blocks: Vec<Vec<u8>>,
+    done: bool,
+    failed: bool,
+}
+
+/// What a session is saved as.
+struct Saved {
+    end: u32,
+    grant: u32,
+    model: Fingerprint,
+    tokens: Vec<u32>,
+    blocks: Vec<Vec<u8>>,
 }
 
 /// One session, from its first turn.
@@ -120,6 +156,72 @@ struct Session {
     /// The `Append` of a turn of `max` 0 in flight, answered when its
     /// `Charge` comes back.
     append: Option<u32>,
+    /// The token ids of its context (design D10, decided by the
+    /// coordinator), while its cell's memory quota holds them: `None` once
+    /// it could not.
+    tokens: Option<Vec<u32>>,
+    /// The cell whose kernel memory counts them, and the bytes it counts
+    /// (counted when the cell sends a turn).
+    cell: u32,
+    counted: u64,
+    /// Being saved: no new turn is sent, so its export reads a context
+    /// that no longer changes.
+    hold: bool,
+    export: Option<Export>,
+    /// What a resume puts back first, as the broker lost the session: KV
+    /// blocks to import, then (`refill`) the tokens no import covered,
+    /// prefilled again.
+    restore: VecDeque<Vec<u8>>,
+    refill: bool,
+    /// Tokens the imports put back.
+    imported: usize,
+    /// The restoring request in flight: its identifier, whether it is an
+    /// import, and the tokens it puts back.
+    restoring: Option<(u32, bool, usize)>,
+}
+
+impl Session {
+    /// A session of `cell` at `end`, from its first turn.
+    fn new(end: u32, cell: u32, domain: u32, model: Fingerprint, grant: u32) -> Self {
+        Self {
+            end,
+            domain,
+            model,
+            mem: 0,
+            broker: None,
+            opening: false,
+            busy: false,
+            turns: VecDeque::new(),
+            held: 0,
+            grant,
+            fork: None,
+            append: None,
+            tokens: Some(Vec::new()),
+            cell,
+            counted: 0,
+            hold: false,
+            export: None,
+            restore: VecDeque::new(),
+            refill: false,
+            imported: 0,
+            restoring: None,
+        }
+    }
+
+    /// Adds `tokens` to the ids of its context, if it keeps them.
+    fn keep(&mut self, tokens: &[u32]) {
+        if let Some(t) = &mut self.tokens {
+            t.extend_from_slice(tokens);
+        }
+    }
+}
+
+/// The tokens of the KV block `bytes` (checked by
+/// [`KvBlock::encoded_len`](rhizo_accel::kv::KvBlock::encoded_len)).
+fn block_tokens(bytes: &[u8]) -> usize {
+    bytes
+        .get(50..54)
+        .map_or(0, |c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize)
 }
 
 static LINK: Global<Link> = Global::new(Link {
@@ -133,10 +235,23 @@ static LINK: Global<Link> = Global::new(Link {
     sessions: Vec::new(),
     waiting: Vec::new(),
     refilled: 0,
+    reprefilled: 0,
+    credits: Vec::new(),
 });
 
 /// Whether some session is open: the card is then polled for the broker.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// What a request [`Link::pump`] sends is for.
+enum Sent {
+    /// A turn's, answered to the cell.
+    Turn,
+    /// The `Append` of a turn of `max` 0, answered on its `Charge`.
+    Append,
+    /// Putting a session back: an import or not, and the tokens it puts
+    /// back.
+    Restore(bool, usize),
+}
 
 /// The error number a broker's failure gives the cell.
 fn errno(f: Failure) -> u32 {
@@ -168,19 +283,14 @@ impl Link {
             return false; // no turn taken yet: the copy's first opens one
         };
         let mut copy = Session {
-            end: to,
-            domain: s.domain,
-            model: s.model,
             mem: s.mem,
-            broker: None,
-            opening: false,
-            busy: false,
             turns: s.turns.clone(),
             held: s.held,
-            grant: s.grant,
-            fork: None,
             // The copy waits for its source's turn in flight.
             append: s.append,
+            // Its cell counts them at its first turn.
+            tokens: s.tokens.clone(),
+            ..Session::new(to, s.cell, s.domain, s.model, s.grant)
         };
         let Some(session) = s.broker else {
             self.sessions.push(copy);
@@ -208,8 +318,9 @@ impl Link {
     /// on their `Charge`, or at once when it has none.
     fn pump(&mut self, net: &mut Net) {
         let mut sends = Vec::new();
+        let mut refilled = 0;
         for s in &mut self.sessions {
-            if s.turns.is_empty() || s.busy || s.opening {
+            if (s.turns.is_empty() && !s.refill) || s.busy || s.opening || s.hold {
                 continue;
             }
             match s.broker {
@@ -226,7 +337,28 @@ impl Link {
                         rights,
                         budget,
                     };
-                    sends.push((false, s.domain, s.end, open));
+                    sends.push((Sent::Turn, s.domain, s.end, open));
+                }
+                // A resume puts back what the broker lost, before any turn.
+                Some(session) if s.refill => {
+                    let (request, sent) = match s.restore.pop_front() {
+                        Some(block) => {
+                            let n = block_tokens(&block);
+                            (Request::Import { session, block }, Sent::Restore(true, n))
+                        }
+                        None => {
+                            s.refill = false;
+                            let rest = s.tokens.as_deref().and_then(|t| t.get(s.imported..));
+                            let tokens = rest.unwrap_or_default().to_vec();
+                            if tokens.is_empty() {
+                                continue;
+                            }
+                            refilled += tokens.len() as u64;
+                            (Request::Append { session, tokens }, Sent::Restore(false, 0))
+                        }
+                    };
+                    s.busy = true;
+                    sends.push((sent, s.domain, s.end, request));
                 }
                 Some(session) => {
                     let turn = s.turns.pop_front().expect("a turn waits");
@@ -236,9 +368,15 @@ impl Link {
                     }
                     s.busy = true;
                     if !turn.tokens.is_empty() {
+                        s.keep(&turn.tokens);
                         let tokens = turn.tokens;
                         let append = Request::Append { session, tokens };
-                        sends.push((turn.max == 0, s.domain, s.end, append));
+                        let sent = if turn.max == 0 {
+                            Sent::Append
+                        } else {
+                            Sent::Turn
+                        };
+                        sends.push((sent, s.domain, s.end, append));
                     }
                     if turn.max > 0 {
                         let params = Params {
@@ -247,15 +385,21 @@ impl Link {
                             seed: 0,
                         };
                         let generate = Request::Generate { session, params };
-                        sends.push((false, s.domain, s.end, generate));
+                        sends.push((Sent::Turn, s.domain, s.end, generate));
                     }
                 }
             }
         }
-        for (answers, domain, end, r) in sends {
+        self.reprefilled += refilled;
+        for (sent, domain, end, r) in sends {
             let id = self.send(domain, end, &r);
-            if answers && let Some(s) = self.sessions.iter_mut().find(|s| s.end == end) {
-                s.append = Some(id);
+            let Some(s) = self.sessions.iter_mut().find(|s| s.end == end) else {
+                continue;
+            };
+            match sent {
+                Sent::Turn => {}
+                Sent::Append => s.append = Some(id),
+                Sent::Restore(import, n) => s.restoring = Some((id, import, n)),
             }
         }
     }
@@ -278,6 +422,14 @@ impl Link {
                 let _ = net.answer_turn(s.end, &Answer::Failed(errno).encode());
             }
             (s.broker, s.busy, s.opening, s.fork, s.append) = (None, false, false, None, None);
+            if let Some(x) = &mut s.export {
+                x.failed = true;
+            }
+            // A restore under way starts again from the tokens.
+            if s.restoring.take().is_some() || s.refill {
+                s.restore.clear();
+                (s.refill, s.imported) = (s.tokens.is_some(), 0);
+            }
         }
     }
 
@@ -290,7 +442,10 @@ impl Link {
             .filter(|w| w.0 == id)
             .map(|w| w.1)
             .collect();
-        if !matches!(reply, Reply::Tokens { .. }) {
+        if !matches!(
+            reply,
+            Reply::Tokens { .. } | Reply::Exported { done: false, .. }
+        ) {
             self.waiting.retain(|w| w.0 != id);
         }
         for end in ends {
@@ -312,26 +467,53 @@ impl Link {
             Reply::Tokens {
                 ref tokens, done, ..
             } => {
+                s.keep(tokens);
                 let _ = net.answer_turn(end, &Answer::Tokens(tokens.clone()).encode());
                 s.busy &= !done;
             }
             Reply::Charge { mem, .. } => {
                 s.held = mem;
-                if s.append == Some(id) {
+                if let Some((r, _, n)) = s.restoring
+                    && r == id
+                {
+                    (s.busy, s.restoring) = (false, None);
+                    s.imported += n;
+                } else if s.append == Some(id) {
                     let _ = net.answer_turn(end, &Answer::Tokens(Vec::new()).encode());
                     (s.busy, s.append) = (false, None);
                 }
             }
-            // The kernel exports no session yet (task 2.5).
-            Reply::Closed { .. } | Reply::Exported { .. } => {}
+            Reply::Exported {
+                done, ref block, ..
+            } => {
+                if let Some(x) = s.export.as_mut().filter(|x| x.id == id) {
+                    x.blocks.push(block.clone());
+                    x.done = done;
+                }
+            }
+            Reply::Closed { .. } => {}
             Reply::Failed { failure, .. } => {
                 let e = errno(failure);
-                if s.opening && (s.fork.is_none() || s.fork == Some(id)) {
-                    // Every turn waiting for the session fails with it.
+                if let Some((r, import, _)) = s.restoring
+                    && r == id
+                {
+                    // A refused import: what is left is prefilled again.
+                    (s.busy, s.restoring) = (false, None);
+                    if import {
+                        s.restore.clear();
+                        s.refill = true;
+                    }
+                } else if let Some(x) = s.export.as_mut().filter(|x| x.id == id) {
+                    x.failed = true;
+                } else if s.opening && (s.fork.is_none() || s.fork == Some(id)) {
+                    // Every turn waiting for the session fails with it, and
+                    // nothing is put back.
                     for _ in s.turns.drain(..) {
                         let _ = net.answer_turn(end, &Answer::Failed(e).encode());
                     }
                     (s.opening, s.fork) = (false, None);
+                    s.restore.clear();
+                    s.refill = false;
                 } else if s.busy {
                     let _ = net.answer_turn(end, &Answer::Failed(e).encode());
                     (s.busy, s.append) = (false, None);
@@ -420,6 +602,9 @@ impl Link {
             return;
         };
         let s = self.sessions.swap_remove(i);
+        if s.counted > 0 {
+            self.credits.push((s.cell, s.counted));
+        }
         self.waiting.retain(|w| w.1 != end);
         if let Some(session) = s.broker {
             self.send(s.domain, u32::MAX, &Request::Close { session });
@@ -430,10 +615,14 @@ impl Link {
     /// ended with their cell or handle).
     fn sweep(&mut self, net: &Net) {
         let mut closes = Vec::new();
+        let credits = &mut self.credits;
         self.sessions.retain(|s| {
             let open = net.session(s.end).is_some();
             if !open && let Some(session) = s.broker {
                 closes.push((s.domain, s.end, Request::Close { session }));
+            }
+            if !open && s.counted > 0 {
+                credits.push((s.cell, s.counted));
             }
             open
         });
@@ -550,6 +739,36 @@ impl Host {
         LINK.with(|l| l.refilled)
     }
 
+    /// Tokens prefilled again to put back sessions resumed without their
+    /// KV, since boot.
+    #[cfg(feature = "ktest")]
+    pub fn accel_reprefilled() -> u64 {
+        LINK.with(|l| l.reprefilled)
+    }
+
+    /// Sets how long a suspend waits for the broker's KV (tests).
+    #[cfg(feature = "ktest")]
+    pub fn set_export_deadline(ns: u64) {
+        EXPORT_NS.store(ns, Ordering::Relaxed);
+    }
+
+    /// Closes every open session at the broker, as a broker evicting them
+    /// would (design D6): the kernel keeps them, with their queued turns,
+    /// and a later turn opens each one again (tests).
+    #[cfg(feature = "ktest")]
+    pub fn evict_accel_sessions() {
+        LINK.with(|l| {
+            let open: Vec<(u32, u32)> = l
+                .sessions
+                .iter_mut()
+                .filter_map(|s| Some((s.domain, s.broker.take()?)))
+                .collect();
+            for (domain, session) in open {
+                l.send(domain, u32::MAX, &Request::Close { session });
+            }
+        });
+    }
+
     /// The sessions open under accelerator handle `grant`, those of its
     /// holder's copies among them.
     #[cfg(feature = "control")]
@@ -601,14 +820,16 @@ impl Host {
             LINK.with(|l| l.forget(end));
         }
         let turn = Turn::decode(bytes).ok_or(EINVAL)?;
+        let (cell, grant) = self.with_handles(|net, _, _| net.session(end)).ok_or(EIO)?;
         if !first {
-            return LINK.with(|l| {
+            LINK.with(|l| {
                 let s = l.sessions.iter_mut().find(|s| s.end == end).ok_or(EIO)?;
                 s.turns.push_back(turn);
-                Ok(())
-            });
+                Ok::<(), u32>(())
+            })?;
+            self.count_tokens(end, cell);
+            return Ok(());
         }
-        let (cell, grant) = self.with_handles(|net, _, _| net.session(end)).ok_or(EIO)?;
         let domain = self.domain(cell).ok_or(EIO)?;
         let (accel, terms) = self
             .with_handles(|_, _, grants| {
@@ -630,21 +851,55 @@ impl Host {
                 .map(|s| s.held)
                 .sum();
             l.sessions.push(Session {
-                end,
-                domain,
-                model,
                 mem: terms.budget.mem.saturating_sub(others),
-                broker: None,
-                opening: false,
-                busy: false,
                 turns: VecDeque::from([turn]),
-                held: 0,
-                grant,
-                fork: None,
-                append: None,
+                ..Session::new(end, cell, domain, model, grant)
             });
             Ok(())
         })
+    }
+
+    /// Counts the token ids the session at `end` keeps in the kernel
+    /// memory of its cell `cell`, a frame at a time (design D10, decided
+    /// by the coordinator); past the cell's memory quota, the session
+    /// keeps none and gives back what was counted.
+    fn count_tokens(&mut self, end: u32, cell: u32) {
+        let found = LINK.with(|l| {
+            let s = l.sessions.iter_mut().find(|s| s.end == end)?;
+            let want = s
+                .tokens
+                .as_ref()
+                .map_or(0, |t| t.len() as u64 * TOKEN_BYTES);
+            let was = core::mem::replace(&mut s.cell, cell);
+            Some((was, s.counted, want))
+        });
+        let Some((was, counted, want)) = found else {
+            return;
+        };
+        // A copy's tokens were counted for its source, if at all.
+        let counted = if was == cell { counted } else { 0 };
+        if want <= counted {
+            return LINK.with(|l| {
+                if let Some(s) = l.sessions.iter_mut().find(|s| s.end == end) {
+                    s.counted = counted;
+                }
+            });
+        }
+        let more = (want - counted).div_ceil(FRAME_SIZE) * FRAME_SIZE;
+        let Some(charged) = self.with_live(cell, |l| l.frames.charge(more)) else {
+            return; // counted at its next turn
+        };
+        if !charged && counted > 0 {
+            self.with_live(cell, |l| l.frames.credit(counted));
+        }
+        LINK.with(|l| {
+            if let Some(s) = l.sessions.iter_mut().find(|s| s.end == end) {
+                match charged {
+                    true => s.counted = counted + more,
+                    false => (s.tokens, s.counted) = (None, 0),
+                }
+            }
+        });
     }
 
     /// When the card is polled: the broker's replies to the sessions, and
@@ -667,6 +922,9 @@ impl Host {
         let Some(at) = LINK.with(|l| l.at.flatten()) else {
             return;
         };
+        for (cell, bytes) in LINK.with(|l| core::mem::take(&mut l.credits)) {
+            self.with_live(cell, |l| l.frames.credit(bytes));
+        }
         let owed = with_net(|net| {
             LINK.with(|l| {
                 l.sweep(net);
@@ -692,6 +950,272 @@ impl Host {
                     .map_or(IN_FLIGHT_POLL_NS, |d| d.min(IN_FLIGHT_POLL_NS)),
             );
             self.wire_due = self.wire_due.min(now_ns() + IN_FLIGHT_POLL_NS);
+        }
+    }
+}
+
+/// Whether some session is open ([`ACTIVE`]): otherwise no suspend has
+/// any to save.
+#[inline(always)]
+pub(super) fn any_session() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Whether `snapshot` has a page in the KV range ([`rhizo_cell::KV_BASE`]):
+/// its pages are in increasing order, so one search tells.
+pub(super) fn has_kv_pages(snapshot: &Snapshot) -> bool {
+    let (mut lo, mut hi) = (0, snapshot.pages());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let p = snapshot.page(mid);
+        if p.virt + p.size.bytes() <= rhizo_cell::KV_BASE {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo < snapshot.pages() && snapshot.page(lo).virt < rhizo_cell::KV_END
+}
+
+/// The KV blocks the pages at `kv` of `snapshot` hold end to end, as far
+/// as they cover `tokens` tokens and are whole.
+fn read_blocks(snapshot: &Snapshot, kv: &[u64], tokens: usize) -> VecDeque<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for &addr in kv {
+        let Some(i) = snapshot.find(addr) else { break };
+        let page = snapshot.page(i);
+        let at = bytes.len();
+        bytes.resize(at + FRAME_SIZE as usize, 0);
+        let off = (addr - page.virt) as usize;
+        match page.data {
+            Data::Bytes(b) => bytes[at..].copy_from_slice(&b[off..off + FRAME_SIZE as usize]),
+            Data::Frame(phys) => DirectMap.read_pages(phys + off as u64, &mut bytes[at..]),
+        }
+    }
+    let (mut blocks, mut at, mut covered) = (VecDeque::new(), 0, 0);
+    while covered < tokens {
+        let Ok(len) = rhizo_accel::kv::KvBlock::encoded_len(&bytes[at..]) else {
+            break;
+        };
+        let block = bytes[at..at + len].to_vec();
+        covered += block_tokens(&block);
+        blocks.push_back(block);
+        at += len;
+    }
+    blocks
+}
+
+impl Host {
+    /// The model sessions of cell `id` (`live`, off the scheduler), for its
+    /// snapshot (design D10, task 2.5; the three choices decided by the
+    /// coordinator): each one's KV exported by the broker, waited for until
+    /// [`EXPORT_NS`] has passed, polling the card as
+    /// [`exchange`](Self::exchange) does, and mapped read-only into the
+    /// cell's KV range, where the snapshot takes its pages; each with its
+    /// token ids. A session whose KV does not come in time, or does not
+    /// fit its handle's `accel.kv_host` or the cell's memory, is saved with
+    /// its token ids only. The sessions stay open at the broker.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn save_sessions(&mut self, id: u32, live: &Live) -> Vec<rhizo_snapshot::Session> {
+        let mine = with_net(|net| {
+            LINK.with(|l| {
+                let mut any = false;
+                for s in &mut l.sessions {
+                    s.hold = net.session(s.end).is_some_and(|x| x.0 == id);
+                    any |= s.hold;
+                }
+                any
+            })
+        });
+        if !mine {
+            return Vec::new();
+        }
+        let deadline = now_ns() + EXPORT_NS.load(Ordering::Relaxed);
+        while Self::export_step() && now_ns() < deadline {
+            self.wire_due = 0;
+            self.poll_wire(now_ns());
+        }
+        let saved = LINK.with(|l| {
+            let mut saved = Vec::new();
+            let mut late = Vec::new();
+            for s in l.sessions.iter_mut().filter(|s| s.hold) {
+                s.hold = false;
+                let blocks = match s.export.take() {
+                    Some(x) if x.done && !x.failed => x.blocks,
+                    Some(x) => {
+                        late.push(x.id); // its replies, if they come, are dropped
+                        Vec::new()
+                    }
+                    None => Vec::new(),
+                };
+                if let Some(tokens) = &s.tokens {
+                    saved.push(Saved {
+                        end: s.end,
+                        grant: s.grant,
+                        model: s.model,
+                        tokens: tokens.clone(),
+                        blocks,
+                    });
+                }
+            }
+            l.waiting.retain(|w| !late.contains(&w.0));
+            saved
+        });
+        self.map_sessions(live, saved)
+    }
+
+    /// One step of a save's exports: an `Export` for each held session
+    /// that can be exported now; whether some export is still owed.
+    fn export_step() -> bool {
+        LINK.with(|l| {
+            let mut owed = false;
+            let mut sends = Vec::new();
+            for s in l.sessions.iter_mut().filter(|s| s.hold) {
+                match (&s.export, s.broker) {
+                    (Some(x), _) => owed |= !x.done && !x.failed,
+                    (None, Some(session)) if !s.busy && !s.opening && !s.refill => {
+                        sends.push((s.domain, s.end, session));
+                        owed = true;
+                    }
+                    // Nothing at the broker: saved with its tokens only.
+                    (None, None) if !s.opening => {}
+                    (None, _) => owed = true, // a turn or an opening first
+                }
+            }
+            for (domain, end, session) in sends {
+                let id = l.send(domain, end, &Request::Export { session });
+                if let Some(s) = l.sessions.iter_mut().find(|s| s.end == end) {
+                    s.export = Some(Export {
+                        id,
+                        blocks: Vec::new(),
+                        done: false,
+                        failed: false,
+                    });
+                }
+            }
+            owed
+        })
+    }
+
+    /// The records of `saved`, the sessions of `live`: the KV blocks of
+    /// each mapped into its KV range, end to end from a page of its own,
+    /// in frames counted against its memory, while they fit its handle's
+    /// `accel.kv_host`.
+    fn map_sessions(&mut self, live: &Live, saved: Vec<Saved>) -> Vec<rhizo_snapshot::Session> {
+        let sockets: Vec<u32> = live.fs.sockets().collect();
+        let pt = PageTable::<Format>::from_root(live.cell.root);
+        let mut at = rhizo_cell::KV_BASE;
+        let mut used: Vec<(u32, u64)> = Vec::new();
+        let mut out = Vec::new();
+        for s in saved {
+            let found = self.with_handles(|net, _, grants| {
+                let x = grants.get(s.grant)?;
+                let socket = sockets
+                    .iter()
+                    .position(|&h| net.endpoint_of(h).is_some_and(|e| e.0 == s.end ^ 1))?;
+                Some((x.label().clone(), x.accel().budget.kv_host, socket as u32))
+            });
+            let Some((label, kv_host, socket)) = found else {
+                continue;
+            };
+            let bytes: Vec<u8> = s.blocks.concat();
+            let len = (bytes.len() as u64).div_ceil(FRAME_SIZE) * FRAME_SIZE;
+            let held = used.iter().find(|u| u.0 == s.grant).map_or(0, |u| u.1);
+            let fits = len > 0 && held + len <= kv_host && at + len <= rhizo_cell::KV_END;
+            let mapped = fits && {
+                let flags = PageFlags::USER | PageFlags::NO_EXECUTE;
+                let mut page = alloc::vec![0u8; FRAME_SIZE as usize];
+                space::map_frames(
+                    &pt,
+                    &mut DirectMap,
+                    &mut NewSpace,
+                    &mut cell_frames(&live.frames),
+                    at,
+                    len,
+                    flags,
+                    &mut |i, mem, frames| {
+                        let phys = frames.alloc()?;
+                        let from = (i * FRAME_SIZE) as usize;
+                        let chunk = &bytes[from..bytes.len().min(from + FRAME_SIZE as usize)];
+                        page.fill(0);
+                        page[..chunk.len()].copy_from_slice(chunk);
+                        mem.write_pages(phys, &page);
+                        Some(phys)
+                    },
+                )
+                .is_ok()
+            };
+            let kv = match mapped {
+                true => (0..len / FRAME_SIZE).map(|i| at + i * FRAME_SIZE).collect(),
+                false => Vec::new(),
+            };
+            if mapped {
+                match used.iter_mut().find(|u| u.0 == s.grant) {
+                    Some(u) => u.1 += len,
+                    None => used.push((s.grant, len)),
+                }
+                at += len;
+            }
+            out.push(rhizo_snapshot::Session {
+                label,
+                socket,
+                model: s.model,
+                temperature: 0,
+                seed: 0,
+                tokens: s.tokens,
+                kv,
+            });
+        }
+        out
+    }
+
+    /// Cell `id` (`live`) resumed from `snapshot`, which it was suspended
+    /// into here: each of its sessions the broker lost meanwhile is put
+    /// back before its next turn, its KV imported from the snapshot's pages
+    /// and the tokens they do not cover prefilled again; each one's token
+    /// ids are counted in its memory again. The snapshot's KV range was
+    /// dropped before the cell could run ([`Lazy::discard`]).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn resume_sessions(&mut self, id: u32, live: &Live, snapshot: &Snapshot) {
+        let records = snapshot.handles().sessions;
+        let sockets: Vec<u32> = live.fs.sockets().collect();
+        let ends: Vec<(u32, usize)> = self.with_handles(|net, _, _| {
+            records
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| {
+                    let h = *sockets.get(r.socket as usize)?;
+                    Some((net.endpoint_of(h)?.0 ^ 1, i))
+                })
+                .collect()
+        });
+        let mut put_back = false;
+        let mut count = 0;
+        LINK.with(|l| {
+            for s in &mut l.sessions {
+                let Some(&(_, i)) = ends.iter().find(|e| e.0 == s.end) else {
+                    continue;
+                };
+                let r = &records[i];
+                if s.broker.is_none() && !s.opening {
+                    s.restore = read_blocks(snapshot, &r.kv, r.tokens.len());
+                    (s.tokens, s.refill, s.imported) = (Some(r.tokens.clone()), true, 0);
+                    put_back = true;
+                }
+                // Its new memory meter counts nothing yet.
+                s.cell = id;
+                s.counted = s.tokens.as_ref().map_or(0, |t| {
+                    (t.len() as u64 * TOKEN_BYTES).div_ceil(FRAME_SIZE) * FRAME_SIZE
+                });
+                count += s.counted;
+            }
+        });
+        let _ = live.frames.charge(count);
+        if put_back {
+            ACTIVE.store(true, Ordering::Relaxed);
+            self.wire_due = 0;
         }
     }
 }

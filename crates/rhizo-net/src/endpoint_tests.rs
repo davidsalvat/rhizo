@@ -768,6 +768,30 @@ fn accelerator_sessions_take_turns_and_answer() {
     assert_eq!(net.hold_session(g, 5, 42), Err(Error::Invalid), "closed");
 }
 
+/// Change `add-accelerators` (design D10): a suspended cell's session
+/// stays held with its parked end, the turns queued on it waiting, and
+/// follows the cell resumed under a new identifier; it ends with that end
+/// if the snapshot is dropped.
+#[test]
+fn a_suspended_cells_sessions_wait_for_its_resume() {
+    let mut net = Net::new();
+    let [a, b] = channel(&mut net);
+    let cell = net.endpoint(a, 1, ALL).unwrap();
+    net.hold_session(b, 5, 40).unwrap();
+    net.send_message(cell, b"turn", &[]).unwrap();
+    net.cell_suspended(5);
+    assert_eq!(net.session(b), Some((5, 40)), "still held");
+    net.rekey_cell(5, 8);
+    assert_eq!(net.session(b), Some((8, 40)), "the resumed cell's");
+    assert_eq!(net.take_turn(), Some((b, b"turn".to_vec(), true)));
+    net.answer_turn(b, b"tokens").unwrap();
+    assert_eq!(take(&mut net, cell), Ok((b"tokens".to_vec(), vec![])));
+    // Dropped without a resume: its end closes, and the session with it.
+    net.cell_suspended(8);
+    net.release(cell);
+    assert_eq!(net.session(b), None);
+}
+
 /// Change `add-accelerators` (design D6): a session forked for a copy is
 /// held under its source's handle, for the copy, with the turns already
 /// queued waiting for the kernel, and its first turn taken as the

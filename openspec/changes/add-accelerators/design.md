@@ -757,7 +757,7 @@ the coordinator):
   - `Handles::keep_bound_sessions` keeps the sessions whose label the
     host binds and drops the others with their KV references; the
     kernel's capture and restore of sessions, and `--bind-accel`, are
-    task 2.5. Until then the kernel writes no session and restores none.
+    task 2.5.
 - **What task 2.5 does, the broker's part** (`rhizo-accel` frames
   version 3, `cli/src/accel.rs`). `Export` asks for a session's KV state;
   the broker answers with `Exported` replies, each one encoded
@@ -773,6 +773,42 @@ the coordinator):
   models refuse both for now, so their sessions resume from their
   tokens. The frame version moves from 2 to 3, so a broker of version 2
   reads the kernel's frames as foreign instead of misreading them.
+- **What task 2.5 does, the kernel's part** (`kernel/src/cell/accel.rs`,
+  `snapshot.rs`). Three choices were decided by the coordinator:
+  - **Where the KV lives in the snapshot.** At capture the exported
+    blocks are mapped, read-only and no-execute, into a range of the
+    cell's lower half kept for them, `rhizo_cell::KV_BASE` to `KV_END`
+    (`0x0000_7f00_0000_0000` to `0x0000_7f80_0000_0000`, below the
+    stack), as frames of the cell charged to its memory quota and,
+    per handle, within `accel.kv_host`. `mmap` never hands out that range
+    (a `MAP_FIXED` request reaching it is `EINVAL`) and no executable
+    segment may lie in it, so it is mapped only between capture and
+    restore. Each session's pages are one block after another
+    (`KvBlock::encoded_len` finds where each ends), and the session
+    record names them by address. On restore the kernel reads the
+    pages, drops the range before the cell runs, and sends the blocks to
+    the broker with `Import`; the format does not change.
+  - **Waiting for the export.** The suspend asks the broker for each
+    session's KV and waits for the `Exported` replies up to a deadline
+    (5 s), polling the network card as `Host::exchange` does and reading
+    time only through the kernel's clock. A session whose export is late
+    or refused is saved with its token ids only and is prefilled again
+    from them on resume. While the suspend waits, the cell's sessions
+    take no turn.
+  - **Token ids** are kept with each session in the kernel (a turn's
+    tokens and the tokens generated for it), counted as the cell's
+    kernel memory in whole frames through its memory quota; a session
+    whose tokens no longer fit stops keeping them, and is then saved
+    with its KV alone.
+  - A suspended cell's sessions stay held by the kernel with the parked
+    ends of their channels, and their queued turns wait; they follow the
+    cell resumed under a new identifier and end with those ends if the
+    snapshot is dropped. On resume a session whose broker session is
+    gone (evicted, or the broker restarted) is opened again and gets its
+    blocks with `Import`, then its tokens after the last imported one
+    with `Append`, before any turn; a refused block turns into a prefill
+    of what is left. `Host::accel_reprefilled` counts the tokens
+    prefilled again.
 - **Control protocol version 6** (5 went to `add-cell-modules`; the host
   speaks 6 and 5, as D20 of `add-cell-hierarchy` has it):
   - `rhizo up --accelerator SPEC` starts or connects the broker (`fake`,

@@ -67,6 +67,14 @@ same tokens as before.
 - **WHEN** a cell with a session is saved, `rhizo down` and `rhizo up` run, and the cell is loaded with its accelerator bound
 - **THEN** its next tokens match, and the broker prefilled zero tokens
 
+#### Scenario: Suspended and resumed after the broker lost the session
+- **WHEN** a cell with a session is suspended, the broker evicts the session, and the cell is resumed
+- **THEN** its next tokens match those of a cell never suspended, and the broker prefilled zero tokens
+
+#### Scenario: Export past the deadline
+- **WHEN** the broker does not export a session's KV before the suspend's deadline
+- **THEN** the snapshot keeps the session's token ids and no KV, and on resume the session is prefilled again from them, to the same tokens
+
 #### Scenario: Another model
 - **WHEN** the same file is loaded against a broker whose model fingerprint differs
 - **THEN** the session re-prefills from its token ids and reports it, and no KV block is imported

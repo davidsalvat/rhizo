@@ -211,7 +211,11 @@ impl<'a> Image<'a> {
                     // A relocatable image's addresses are checked once its
                     // bias is known (`map_file`).
                     let low = !relocatable && vaddr < FRAME_SIZE;
-                    if end > USER_END || low || file_size > mem_size {
+                    if end > USER_END
+                        || low
+                        || file_size > mem_size
+                        || crate::reaches_kv(vaddr, end)
+                    {
                         return Err(ElfError::BadSegment { vaddr });
                     }
                     // Pages map file pages: same offset within a page.
@@ -391,7 +395,9 @@ impl<'a> Image<'a> {
             .start
             .checked_add(bias)
             .zip(span.end.checked_add(bias))
-            .is_some_and(|(lo, hi)| lo >= FRAME_SIZE && hi <= USER_END);
+            .is_some_and(|(lo, hi)| {
+                lo >= FRAME_SIZE && hi <= USER_END && !crate::reaches_kv(lo, hi)
+            });
         let moved = bias != 0 && (!self.relocatable || !bias.is_multiple_of(FRAME_SIZE));
         if !fits || moved {
             return Err(ElfError::BadSegment { vaddr: span.start });
@@ -794,6 +800,21 @@ pub(crate) mod tests {
         );
         let below = elf(62, 2, &[(USER_END - 0x1000, R_X, &[0x0f, 0x05], 0x1000)]);
         assert!(Image::parse(&below, Machine::X86_64).is_ok());
+    }
+
+    /// No segment lies in the range the kernel keeps for model state.
+    #[test]
+    fn the_kv_range_holds_no_segment() {
+        use crate::{KV_BASE, KV_END};
+        for vaddr in [KV_BASE, KV_END - 0x1000, KV_BASE - 0x1000] {
+            let image = elf(62, 2, &[(vaddr, R_X, &[0x0f, 0x05], 0x2000)]);
+            assert_eq!(
+                Image::parse(&image, Machine::X86_64).unwrap_err(),
+                ElfError::BadSegment { vaddr }
+            );
+        }
+        let after = elf(62, 2, &[(KV_END, R_X, &[0x0f, 0x05], 0x1000)]);
+        assert!(Image::parse(&after, Machine::X86_64).is_ok());
     }
 
     proptest::proptest! {
