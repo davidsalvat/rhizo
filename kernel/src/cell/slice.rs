@@ -169,7 +169,7 @@ pub(super) fn run_slice(
         if live.cell.signals.is_some()
             && let Some(sig) = signals::deliver(&mut live, None, key)
         {
-            break 'thread Back::End(Ending::Signal(sig.into()));
+            break 'thread signaled(sig);
         }
         fp_mine = fp_enter(key, live.cell.regs());
         loop {
@@ -217,7 +217,7 @@ pub(super) fn run_slice(
                         }
                         Outcome::Exit(status) => break 'thread Back::End(Ending::Exit(status)),
                         Outcome::Signaled(sig) => {
-                            break 'thread Back::End(Ending::Signal(sig.into()));
+                            break 'thread signaled(sig);
                         }
                     }
                 }
@@ -336,6 +336,13 @@ pub(super) fn run_slice(
         fp_save_thread(&mut live, key);
     }
     give_back(shared, cpu, live, back);
+}
+
+/// How a slice ends when a signal ends the cell, out of the slice's code.
+#[cold]
+#[inline(never)]
+fn signaled(sig: u8) -> Back {
+    Back::End(Ending::Signal(sig.into()))
 }
 
 /// Reports in `live`'s output that it used up its CPU time quota.

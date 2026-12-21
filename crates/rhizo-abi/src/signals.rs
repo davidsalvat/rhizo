@@ -445,6 +445,8 @@ fn return_page<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
 /// D4): ignored ones are dropped, a default action that terminates ends
 /// the cell, and each handler gets a frame below the last, so they run
 /// lowest number first, as on Linux.
+#[cold]
+#[inline(never)]
 pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
@@ -523,6 +525,8 @@ pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servic
 /// set comes back from its frame; a frame that fails a check ends the cell
 /// with `SIGSEGV`. Returns [`Outcome::Signal`]: the thread's FP/SIMD state
 /// is the frame's, and a signal the old mask unblocks is delivered.
+#[cold]
+#[inline(never)]
 pub(crate) fn rt_sigreturn<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
