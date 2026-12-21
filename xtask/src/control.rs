@@ -3216,6 +3216,14 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     let result = scenario();
     let down = ok(&["down"]);
     result.and(down.map(|_| ()))?;
+    let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
+    let stack = stack_used(&console);
+    report::text(&format!("[xtask] control: kernel stack {stack:?}"));
+    must(
+        stack.is_some_and(|(used, size)| size - used >= STACK_MARGIN),
+        &format!("the control kernel's stack keeps {STACK_MARGIN} bytes unused"),
+        &format!("`kernel stack: N of M bytes used` with M - N >= {STACK_MARGIN} in `console.log`"),
+    )?;
     let mut left: Vec<String> = std::fs::read_dir(&state)
         .map_err(|e| format!("cannot read {}: {e}", state.display()))?
         .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
@@ -3230,6 +3238,24 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     let _ = std::fs::remove_dir_all(&state);
     let _ = std::fs::remove_dir_all(&files);
     Ok(())
+}
+
+/// Bytes of the control kernel's stack that the whole scenario must leave
+/// unused: a request path that grows deeper fails here, not in the guard
+/// page under the stack.
+const STACK_MARGIN: u64 = 16 * 1024;
+
+/// The bytes of its kernel stack a control kernel used and the stack's
+/// size, from the line it prints at the power off.
+fn stack_used(console: &str) -> Option<(u64, u64)> {
+    let line = console
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("kernel stack: "))?;
+    let (used, rest) = line.split_once(" of ")?;
+    let size = rest.strip_suffix(" bytes used")?;
+    let (used, size) = (used.parse().ok()?, size.parse().ok()?);
+    (used <= size).then_some((used, size))
 }
 
 /// Whether a turn of the chat agent against the fake model answers right:
@@ -3411,6 +3437,14 @@ mod tests {
             host.token,
             Transfer::new(Vmm::QemuMicrovm).unwrap().host.token
         );
+    }
+
+    #[test]
+    fn the_kernel_stack_line_is_read() {
+        let console = "boot\nkernel stack: 41000 of 65536 bytes used\n";
+        assert_eq!(stack_used(console), Some((41000, 65536)));
+        assert_eq!(stack_used("kernel stack: 9 of 8 bytes used"), None);
+        assert_eq!(stack_used("no line"), None);
     }
 
     #[test]

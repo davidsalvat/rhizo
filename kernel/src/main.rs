@@ -24,6 +24,8 @@ mod memory;
 mod prof;
 #[cfg(feature = "cells")]
 mod smp;
+#[cfg(feature = "control")]
+mod stack;
 mod sync;
 #[cfg(feature = "ktest")]
 mod tests;
@@ -47,6 +49,8 @@ use rhizo_hal::{ExitStatus, Power};
 /// `entry_cycles` the cycle counter read at the first kernel instruction.
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main(boot_arg: u64, entry_cycles: u64) -> ! {
+    #[cfg(feature = "control")]
+    stack::paint();
     arch::boot::record(boot_arg, entry_cycles);
     // Stage-1 tables map physical memory below 4 GiB at the direct map, so the
     // command line can be read before memory setup.
