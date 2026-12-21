@@ -376,7 +376,9 @@ def highlights(t):
           ("every CPU stopped", stopped, us(stopped), False)],
          f"{stopped / stall:.0f}× shorter"),
         ("10,000 busy cells, 1 vCPU", "99th percentile wait to wake",
-         f"{min(wake) / 1000:.1f}–{max(wake) / 1000:.1f} ms", None,
+         # Microseconds below a millisecond: "0.1–0.1 ms" would hide the range.
+         (f"{min(wake):.0f}–{max(wake):.0f} µs" if max(wake) < 1000
+          else f"{min(wake) / 1000:.1f}–{max(wake) / 1000:.1f} ms"), None,
          f"{min(ops) / 1000:.0f}k–{max(ops) / 1000:.0f}k operations/s"),
     ]
     cw, ch, gap, top = 240, 196, 16, 84
