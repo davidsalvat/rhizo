@@ -19,4 +19,4 @@
 
 ## 4. Comparison
 
-- [ ] 4.1 Run the `compare` workflow on the change and update `docs/comparison.md` with the run (its id, commit and runner class; wins and losses); verify the host memory per instance at 100 copies is read from the run's artifact
+- [x] 4.1 Run the `compare` workflow on the change and update `docs/comparison.md` with the run (its id, commit and runner class; wins and losses); verify the host memory per instance at 100 copies is read from the run's artifact

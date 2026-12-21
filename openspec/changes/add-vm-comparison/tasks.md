@@ -40,4 +40,4 @@
 
 ## 8. Checks
 
-- [ ] 8.1 Verify `openspec validate add-vm-comparison --strict`, `cargo xtask check`, `cargo xtask ci` on AArch64, and CI on each pull request
+- [x] 8.1 Verify `openspec validate add-vm-comparison --strict`, `cargo xtask check`, `cargo xtask ci` on AArch64, and CI on each pull request
