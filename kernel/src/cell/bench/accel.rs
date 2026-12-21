@@ -280,3 +280,86 @@ pub(super) fn accel_sessions() -> Result<SessionFigures, alloc::string::String> 
     host.run(|_| false);
     result
 }
+
+/// Copies `kv_shared` holds of one session.
+const KV_COPIES: usize = 10;
+
+/// `accel.kv_shared_bytes` (task 2.3 of `add-accelerators`, design D7 and
+/// D13): an `accel long` cell (a session of 8,192 tokens) on the fake,
+/// forked into [`KV_COPIES`] cells of its domain in all, each suspended.
+/// The bytes of the KV frames their snapshots hold, each frame counted
+/// once, and the bytes the same snapshots would hold unshared. Why not,
+/// where there is no broker.
+pub(super) fn kv_shared() -> Result<(u64, u64), alloc::string::String> {
+    use alloc::format;
+    crate::wire::options()
+        .accel
+        .ok_or("no accelerator broker on this VMM")?;
+    let mut host = Host::new();
+    host.wire_address(10_000_000_000)
+        .ok_or("the network card got no address")?;
+    let budget = AccelBudget {
+        mem: 64 << 20,
+        kv_host: 64 << 20,
+        time: 0,
+        sessions: KV_COPIES as u32,
+    };
+    host.register_accel(1, &[FAKE_MODEL], budget)
+        .map_err(|e| format!("register the fake: {e:?}"))?;
+    let terms = AccelTerms { models: 1, budget };
+    let mut files = no_files();
+    files.host_input().map_err(|e| format!("{e:?}"))?;
+    let argv: [&[u8]; 3] = [b"accel", b"long", b"m"];
+    let id = host
+        .spawn_with_files(test_image("accel"), &argv, files, true, false)
+        .expect("spawn");
+    let mut cells = alloc::vec![id];
+    let mut snapshots = Vec::new();
+    let result = (|| {
+        host.grant_accel(id, 1, Rights::INFER, terms, b"m")
+            .map_err(|e| format!("a handle: {e:?}"))?;
+        // A broker that never answers must not stop the benchmarks.
+        let end = now_ns().saturating_add(30_000_000_000);
+        host.run_until(end, |h| h.output(id) == Some(b"ready\n"));
+        if host.output(id) != Some(b"ready\n") {
+            return Err(format!(
+                "no answer from the broker in 30 s: {:?}",
+                host.output(id)
+            ));
+        }
+        let copies = host.fork(id, KV_COPIES - 1).ok_or("fork")?;
+        cells.extend_from_slice(&copies);
+        host.run_until(end, |_| Host::accel_settled());
+        for &c in &cells {
+            snapshots.push(host.suspend(c).ok_or("suspend")?);
+        }
+        let mut frames = Vec::new();
+        let mut copies_bytes = 0;
+        for snapshot in &snapshots {
+            for i in 0..snapshot.pages() {
+                let page = snapshot.page(i);
+                if !(rhizo_cell::KV_BASE..rhizo_cell::KV_END).contains(&page.virt) {
+                    continue;
+                }
+                copies_bytes += page.size.bytes();
+                match page.data {
+                    Data::Frame(phys) => frames.push(phys),
+                    // A page held as bytes is its snapshot's alone.
+                    Data::Bytes(_) => frames.push(u64::MAX - copies_bytes),
+                }
+            }
+        }
+        frames.sort_unstable();
+        frames.dedup();
+        Ok((frames.len() as u64 * FRAME_SIZE, copies_bytes))
+    })();
+    for snapshot in snapshots {
+        super::super::close_parked(&snapshot);
+        host.drop_snapshot(&snapshot);
+    }
+    for id in cells {
+        host.kill(id);
+    }
+    host.run(|_| false);
+    result
+}

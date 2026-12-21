@@ -89,6 +89,13 @@ impl Host {
             }
         }
         let (files, sockets) = export_sockets(&live.fs);
+        // KV frames the kernel keeps go with their last holder (task 2.3
+        // of `add-accelerators`).
+        let release: rhizo_snapshot::Release =
+            match handles.sessions.iter().any(|s| !s.kv.is_empty()) {
+                true => accel::release_kv,
+                false => release_frame,
+            };
         // Refers to the pages it shares instead of copying them (design D1
         // of `add-shared-snapshots`); its tables become its own first, under
         // the lock of shared tables when it has some.
@@ -104,7 +111,7 @@ impl Host {
                 now_ns(),
                 &mut DirectMap,
                 &mut KernelFrames,
-                release_frame,
+                release,
             )
         });
         self.record_tree(&mut snapshot, id);
