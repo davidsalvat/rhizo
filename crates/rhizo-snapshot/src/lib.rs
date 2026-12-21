@@ -137,6 +137,10 @@ const RANGE: usize = 16;
 const REFERS: usize = 18;
 /// The kind of a base page record (version 16).
 const BASE: u8 = 2;
+/// The kind of a record whose frame the snapshot gave back to the cell it
+/// restored (change `incremental-suspend`): in memory only, never
+/// released, never exported.
+const GIVEN: u8 = 3;
 /// "No deadline" in a thread's time left.
 const NO_DEADLINE: u64 = u64::MAX;
 /// Bytes of the checksum that ends the exported form.
@@ -213,8 +217,9 @@ pub struct Page<'a> {
 pub enum Data<'a> {
     /// In the snapshot.
     Bytes(&'a [u8]),
-    /// In the frame at this physical address, shared with other cells: the
-    /// snapshot holds a reference to it.
+    /// In the frame at this physical address, which the snapshot holds a
+    /// reference to: shared with other holders, or its own (taken from a
+    /// cell that ended, change `incremental-suspend`).
     Frame(u64),
 }
 
@@ -245,6 +250,9 @@ pub struct Snapshot {
     /// kernel says ([`mark_plain_files`](Self::mark_plain_files)); not
     /// encoded.
     plain_files: bool,
+    /// Restoring it gives back the frames it alone holds
+    /// ([`give_back`](Self::give_back)); not encoded.
+    gives: bool,
 }
 
 impl PartialEq for Snapshot {
@@ -368,11 +376,15 @@ impl Snapshot {
     ///
     /// Every table of the cell is made its own first, without copying a
     /// page ([`PageTable::unshare_tables`]); then a page other cells share
-    /// is referred to, with one more reference from `frames`, and every
-    /// other page is copied. The snapshot gives each reference back through
-    /// `release` when dropped. Short of frames for the tables, or with a
-    /// frame's count full, it copies instead. The cell's memory is left
-    /// mapped; the caller frees it.
+    /// read-only is referred to, with one more reference from `frames`.
+    /// With `ending` (the caller frees the cell right after: a suspend),
+    /// so is every page the cell holds alone, whose frame then passes to
+    /// the snapshot without a copy (design D2 of `incremental-suspend`);
+    /// otherwise those are copied. Pages of the wipe ranges are copied as
+    /// zeros. The snapshot gives each reference back through `release` when
+    /// dropped. Short of frames for the tables, or with a frame's count
+    /// full, it copies instead. The cell's memory is left mapped; the
+    /// caller frees it.
     #[allow(clippy::too_many_arguments)]
     pub fn capture<F: EntryFormat>(
         machine: Machine,
@@ -386,6 +398,7 @@ impl Snapshot {
         mem: &mut impl PhysicalMemory,
         frames: &mut impl Frames,
         release: Release,
+        ending: bool,
     ) -> Self {
         let pt = PageTable::<F>::from_root(cell.root);
         let own = pt.unshare_tables(mem, frames).is_ok();
@@ -398,12 +411,17 @@ impl Snapshot {
         };
         let (mut refers, mut data_len) = (Vec::new(), 0usize);
         pt.for_each_lower_leaf(mem, &mut |virt, phys, size, flags| {
-            // With every table its own and writable, a writable entry is
-            // the frame's only one (copy-on-write invariant): not shared.
+            // A frame the cell holds alone is no one else's to change once
+            // the cell ends: with `ending`, referred to. One it shares is
+            // referred to read-only only. With every table its own, a
+            // writable entry is the frame's only one (copy-on-write
+            // invariant): without `ending` it is copied, unasked.
             let refer = own
-                && !flags.is_writable()
                 && !wiped(virt, size)
-                && frames.is_shared(phys)
+                && match flags.is_writable() {
+                    true => ending && !frames.is_shared(phys),
+                    false => ending || frames.is_shared(phys),
+                }
                 && frames.try_share(phys);
             if !refer {
                 data_len += size.bytes() as usize;
@@ -519,6 +537,7 @@ impl Snapshot {
             domain: cell.domain,
             tree: tail,
             plain_files: false,
+            gives: false,
         }
     }
 
@@ -654,12 +673,17 @@ impl Snapshot {
         self.frames > 0
     }
 
-    /// Bytes of the frames it refers to.
+    /// Bytes it holds: in the kernel heap, and in the frames it refers to
+    /// (change `incremental-suspend`).
+    pub fn held_bytes(&self) -> u64 {
+        self.bytes.len() as u64 + self.shared_bytes()
+    }
+
+    /// Bytes of the frames it refers to (not those it gave back).
     pub fn shared_bytes(&self) -> u64 {
         (0..self.page_count())
-            .map(|i| self.page(i))
-            .filter(|p| matches!(p.data, Data::Frame(_)))
-            .map(|p| p.size.bytes())
+            .filter(|&i| self.bytes[self.records + i * RECORD + REFERS] == 1)
+            .map(|i| self.page(i).size.bytes())
             .sum()
     }
 
@@ -725,6 +749,7 @@ impl Snapshot {
             domain: 0,
             tree: 0,
             plain_files: false,
+            gives: false,
         };
         let pages = snapshot.page_count();
         // Counts are 32-bit: these products cannot overflow a 64-bit usize.
@@ -1263,7 +1288,8 @@ impl Snapshot {
         } else {
             PageSize::Small
         };
-        let data = if r.u8(REFERS) == 1 {
+        // A frame given back still reads as where the page is.
+        let data = if matches!(r.u8(REFERS), 1 | GIVEN) {
             Data::Frame(r.u64(8))
         } else {
             let start = self.records() + self.page_count() * RECORD + r.u64(8) as usize;
@@ -1294,20 +1320,57 @@ impl Snapshot {
         None
     }
 
-    /// Maps page `index` into `pt`: a frame the snapshot refers to is
-    /// shared once more, copy-on-write if the page is writable; any other
-    /// page goes into a fresh frame holding its contents (as does a shared
-    /// one whose count is full). A 2 MiB page comes back as 512 pages of
-    /// 4 KiB when no 2 MiB run of frames is free (as when it was first
-    /// mapped).
+    /// Makes [`restore_page`](Self::restore_page) give back the frames the
+    /// snapshot alone holds instead of sharing them (design D3 of
+    /// `incremental-suspend`): for a caller that restores it once and drops
+    /// it, never exporting or moving it after a page is restored.
+    pub fn give_back(&mut self) {
+        self.gives = true;
+    }
+
+    /// Maps page `index` into `pt`. After [`give_back`](Self::give_back), a
+    /// frame the snapshot alone refers to is given back: mapped with the page's own permissions, counted by
+    /// `frames` ([`Frames::adopt`]), the snapshot's reference becoming the
+    /// mapping's (design D3 of `incremental-suspend`). A frame another
+    /// holder shares when it is mapped (as one uncounted past the quota)
+    /// is shared once more, copy-on-write if the page is writable, so no
+    /// write of the restored cell reaches the other holder. Any other page
+    /// goes into a fresh frame holding its contents (as does a shared one
+    /// whose count is full). A 2 MiB page comes back as 512 pages of 4 KiB
+    /// when no 2 MiB run of frames is free (as when it was first mapped).
+    /// A page is restored once.
     pub fn restore_page<F: EntryFormat>(
-        &self,
+        &mut self,
         index: usize,
         pt: &PageTable<F>,
         mem: &mut impl PhysicalMemory,
         frames: &mut impl Frames,
     ) -> Result<(), MapError> {
         let page = self.page(index);
+        if let Data::Frame(phys) = page.data
+            && self.gives
+            && !frames.is_shared(phys)
+            && frames.adopt(phys, page.size)
+        {
+            if let Err(e) = pt.map(
+                mem,
+                &mut || frames.alloc(),
+                page.virt,
+                phys,
+                page.size,
+                page.flags,
+            ) {
+                // Not adopted after all: one more reference and its free
+                // give back the count, the snapshot keeping its own.
+                frames.share(phys);
+                frames.free(phys, page.size);
+                return Err(e);
+            }
+            let at = self.records + index * RECORD + REFERS;
+            self.bytes[at] = GIVEN;
+            self.frames -= 1;
+            return Ok(());
+        }
         if let Data::Frame(phys) = page.data
             && frames.try_share(phys)
         {
