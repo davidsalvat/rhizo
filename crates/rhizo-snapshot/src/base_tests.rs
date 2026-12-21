@@ -62,6 +62,7 @@ fn exported<F: EntryFormat>(
         mem,
         frames,
         release,
+        false,
     );
     let bytes = snap.export(mem, crc32c);
     drop(snap);
@@ -192,7 +193,7 @@ fn shares_frames<F: EntryFormat>(large: bool) {
     let delta = delta(&full_file, &base_file, &DIGEST, Machine::Aarch64, crc32c).unwrap();
     assert!(delta.len() < 3 * 0x1000, "{} bytes", delta.len());
     let mut asked = None;
-    let snap = {
+    let mut snap = {
         let loaded = Loaded {
             pt: &bpt,
             mem: &mem,

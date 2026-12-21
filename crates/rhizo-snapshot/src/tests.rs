@@ -84,6 +84,7 @@ fn round_trip<F: EntryFormat>() {
         &mut mem,
         &mut frames,
         unshared,
+        false,
     );
     assert_eq!(
         snap,
@@ -98,7 +99,8 @@ fn round_trip<F: EntryFormat>() {
             1000,
             &mut mem,
             &mut frames,
-            unshared
+            unshared,
+            false
         ),
         "deterministic"
     );
@@ -106,7 +108,8 @@ fn round_trip<F: EntryFormat>() {
     assert!(!snap.plain_files());
     snap.mark_plain_files();
     assert!(snap.plain_files(), "the kernel's note");
-    let snap = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
+    let mut snap =
+        Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
     assert!(!snap.plain_files(), "not in the bytes");
     assert_eq!(snap.pages(), 3);
     assert_eq!(snap.page(2).size, PageSize::Large);
@@ -170,6 +173,7 @@ fn round_trip<F: EntryFormat>() {
         &mut mem,
         &mut frames,
         unshared,
+        false,
     );
     assert_eq!(again, snap);
 }
@@ -211,8 +215,10 @@ fn wx_pages_and_ranges_travel<F: EntryFormat>() {
         &mut mem,
         &mut frames,
         unshared,
+        false,
     );
-    let snap = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
+    let mut snap =
+        Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
     assert_eq!(snap.wx(), wx);
     let pt = PageTable::<F>::new(&mut mem, &mut || frames.alloc()).unwrap();
     for i in 0..snap.pages() {
@@ -320,6 +326,7 @@ fn files_travel_with_the_snapshot() {
         &mut mem,
         &mut frames,
         unshared,
+        false,
     );
     let snap = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
     let back = snap.files();
@@ -368,6 +375,7 @@ fn socket_records_travel_one_per_descriptor() {
         &mut mem,
         &mut frames,
         unshared,
+        false,
     );
     let snap = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
     assert!(snap.has_sockets());
@@ -386,6 +394,7 @@ fn socket_records_travel_one_per_descriptor() {
         &mut mem,
         &mut frames,
         unshared,
+        false,
     );
     let none = Snapshot::from_bytes(none.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
     assert!(!none.has_sockets());
@@ -403,6 +412,7 @@ fn socket_records_travel_one_per_descriptor() {
             &mut mem,
             &mut frames,
             unshared,
+            false,
         );
         Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c)
     };
@@ -458,6 +468,7 @@ fn parked_connections_travel_as_their_key() {
         &mut mem,
         &mut frames,
         unshared,
+        false,
     );
     let mut bytes = snap.export(&mem, crc32c);
     let back = Snapshot::from_bytes(bytes.clone(), Machine::Aarch64, crc32c).unwrap();
@@ -493,6 +504,7 @@ fn sample() -> Vec<u8> {
         &mut mem,
         &mut frames,
         unshared,
+        false,
     )
     .export(&mem, crc32c)
 }
@@ -569,6 +581,7 @@ fn x86_64_state_that_would_fault_in_the_kernel_is_refused() {
         &mut mem,
         &mut frames,
         unshared,
+        false,
     )
     .export(&mem, crc32c);
     assert!(Snapshot::from_bytes(good.clone(), Machine::X86_64, crc32c).is_ok());
@@ -618,7 +631,7 @@ impl Frames for Fragmented {
 fn a_large_page_comes_back_in_small_pages_without_a_large_frame() {
     let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(4096));
     let original = cell::<X86_64>(&mut mem, &mut frames);
-    let snap = Snapshot::capture::<X86_64>(
+    let mut snap = Snapshot::capture::<X86_64>(
         Machine::Aarch64,
         &original,
         &[],
@@ -630,6 +643,7 @@ fn a_large_page_comes_back_in_small_pages_without_a_large_frame() {
         &mut mem,
         &mut frames,
         unshared,
+        false,
     );
     assert_eq!(snap.page(2).size, PageSize::Large);
     let mut frames = Fragmented(frames);
@@ -647,7 +661,7 @@ fn a_large_page_comes_back_in_small_pages_without_a_large_frame() {
 
 #[test]
 fn restore_failure_returns_the_frame() {
-    let snap = Snapshot::from_bytes(sample(), Machine::Aarch64, crc32c).unwrap();
+    let mut snap = Snapshot::from_bytes(sample(), Machine::Aarch64, crc32c).unwrap();
     let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(1024));
     let pt = PageTable::<Aarch64>::new(&mut mem, &mut || frames.alloc()).unwrap();
     snap.restore_page(0, &pt, &mut mem, &mut frames).unwrap();
@@ -675,6 +689,7 @@ fn rejects_malformed_threads() {
         &mut mem,
         &mut frames,
         unshared,
+        false,
     )
     .export(&mem, crc32c);
     assert!(Snapshot::from_bytes(good.clone(), Machine::Aarch64, crc32c).is_ok());
@@ -804,6 +819,7 @@ mod hostile {
             &mut mem,
             &mut frames,
             unshared,
+            false,
         )
         .export(&mem, crc32c)
     }
@@ -866,7 +882,7 @@ mod hostile {
     /// checks that kernel memory and the kernel half are unchanged, that
     /// every mapping and register stays in the cell's half, that its files
     /// answer, and that every frame comes back when the cell is gone.
-    fn restore_safely(snap: &Snapshot) {
+    fn restore_safely(snap: &mut Snapshot) {
         let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(1 << 16));
         let mut next = 0x1000_0000_0000u64;
         let mut ktake = || {
@@ -990,7 +1006,7 @@ mod hostile {
                 let at = tail - 1 - at % (tail.min(400));
                 bytes[at] = b;
             }
-            if let Ok(snap) = Snapshot::from_bytes(sealed(bytes), Machine::X86_64, crc32c) {
+            if let Ok(mut snap) = Snapshot::from_bytes(sealed(bytes), Machine::X86_64, crc32c) {
                 let t = snap.tree();
                 prop_assert!(tree::decode(&snap.bytes[snap.tree_at() + 8..]).is_some());
                 prop_assert!((1..=10_000).contains(&t.spec.weight));
@@ -1000,15 +1016,15 @@ mod hostile {
                 prop_assert_eq!(placed.ceiling, Some(rhizo_cap::Egress::None));
                 prop_assert!(placed.limits.memory <= 1 << 20 && placed.limits.cells <= 1);
                 prop_assert_eq!(placed.cpus, 0);
-                restore_safely(&snap);
+                restore_safely(&mut snap);
             }
         }
 
         #[test]
         fn tampered_snapshots_are_refused_or_contained(bytes in tampered()) {
-            if let Ok(snap) = Snapshot::from_bytes(bytes, Machine::X86_64, crc32c) {
+            if let Ok(mut snap) = Snapshot::from_bytes(bytes, Machine::X86_64, crc32c) {
                 decodes_as_bytes(&snap);
-                restore_safely(&snap);
+                restore_safely(&mut snap);
             }
         }
 
@@ -1028,9 +1044,9 @@ mod hostile {
                 bytes[16..20].copy_from_slice(&pages.to_le_bytes());
                 bytes[20..24].copy_from_slice(&threads.to_le_bytes());
             }
-            if let Ok(snap) = Snapshot::from_bytes(sealed(bytes), Machine::X86_64, crc32c) {
+            if let Ok(mut snap) = Snapshot::from_bytes(sealed(bytes), Machine::X86_64, crc32c) {
                 decodes_as_bytes(&snap);
-                restore_safely(&snap);
+                restore_safely(&mut snap);
             }
         }
     }
@@ -1070,7 +1086,7 @@ fn shared<F: EntryFormat>() {
         root: fork.root(),
         ..template
     };
-    let snap = Snapshot::capture::<F>(
+    let mut snap = Snapshot::capture::<F>(
         Machine::Aarch64,
         &child,
         &[],
@@ -1082,6 +1098,7 @@ fn shared<F: EntryFormat>() {
         &mut mem,
         &mut frames,
         release,
+        false,
     );
     let kinds: Vec<bool> = (0..3)
         .map(|i| matches!(snap.page(i).data, Data::Frame(_)))
@@ -1097,7 +1114,7 @@ fn shared<F: EntryFormat>() {
     // The template writes a page the snapshot refers to: it gets a copy.
     write(&mut mem, &mut frames, &tpt, 0x4000_001f_fff8, b"template");
 
-    let check = |snap: &Snapshot, mem: &mut FakePhysicalMemory, frames: &mut CountingFrames| {
+    let check = |snap: &mut Snapshot, mem: &mut FakePhysicalMemory, frames: &mut CountingFrames| {
         let pt = PageTable::<F>::new(mem, &mut || frames.alloc()).unwrap();
         for i in 0..snap.pages() {
             snap.restore_page(i, &pt, mem, frames).unwrap();
@@ -1110,7 +1127,7 @@ fn shared<F: EntryFormat>() {
         assert_eq!(pt.translate(mem, 0x40_0000).unwrap().flags, RX);
         pt
     };
-    let resumed = check(&snap, &mut mem, &mut frames);
+    let resumed = check(&mut snap, &mut mem, &mut frames);
     let big = resumed.translate(&mem, 0x4000_0000_0000).unwrap();
     assert_eq!(snap.page(2).data, Data::Frame(big.phys), "shared again");
     assert!(!big.flags.is_writable(), "copy-on-write");
@@ -1121,14 +1138,15 @@ fn shared<F: EntryFormat>() {
         0x4000_0000_0000,
         b"resumed!",
     );
-    let back = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
+    let mut back =
+        Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
     assert_eq!(back.shared_bytes(), 0, "an export stands alone");
     assert!(
         RELEASED.with(|r| r.borrow().is_empty()),
         "the export keeps them"
     );
     drop(snap);
-    let imported = check(&back, &mut mem, &mut frames);
+    let imported = check(&mut back, &mut mem, &mut frames);
     let released = RELEASED.with(|r| r.take());
     assert_eq!(released.len(), 2, "dropped, it gave both references back");
     for (phys, size) in released {
@@ -1178,6 +1196,7 @@ fn frames_stay_in_the_domain<F: EntryFormat>() {
         &mut mem,
         &mut frames,
         release,
+        false,
     );
     space::destroy(fork, &mut mem, &mut frames);
     assert_eq!(snap.domain(), 5);
@@ -1285,6 +1304,7 @@ fn waits_on_descriptors_keep_their_time_left() {
         &mut mem,
         &mut frames,
         unshared,
+        false,
     );
     let snap = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::X86_64, crc32c).unwrap();
     let threads = snap.threads(5000);
@@ -1381,7 +1401,7 @@ fn copy_state_travels_with_the_snapshot() {
     let mut wx = WxRanges::default();
     wx.add(0x90_0000, 0x90_2000).unwrap();
     wx.wipe(0x60_0000, 0x60_1000).unwrap();
-    let snap = Snapshot::capture::<Aarch64>(
+    let mut snap = Snapshot::capture::<Aarch64>(
         Machine::Aarch64,
         &c,
         &[],
@@ -1393,6 +1413,7 @@ fn copy_state_travels_with_the_snapshot() {
         &mut mem,
         &mut frames,
         unshared,
+        false,
     );
     assert_eq!(snap.wx(), wx);
     let restored = snap.cell(9, 0, 0);
@@ -1466,6 +1487,7 @@ fn tree_state_round_trip() {
         &mut mem,
         &mut frames,
         unshared,
+        false,
     );
     let defaults = snap.tree();
     assert_eq!(
@@ -1525,6 +1547,7 @@ fn the_largest_tree_section_is_written_in_place() {
         &mut mem,
         &mut frames,
         unshared,
+        false,
     );
     let rules = |port: u16| -> Vec<Rule> {
         (0..RULES_MAX as u8)
@@ -1593,6 +1616,7 @@ fn forged_tree_state_is_capped() {
         &mut mem,
         &mut frames,
         unshared,
+        false,
     );
     snap.set_tree(&rhizo_cap::Spec {
         limits: Limits {
@@ -1722,4 +1746,227 @@ fn version_10_file_upgrades() {
             Err(FormatError::Version(version))
         );
     }
+}
+
+/// Captures `cell` as a suspend does: the cell ends right after, so its
+/// frames pass to the snapshot (design D2 of `incremental-suspend`).
+fn suspend<F: EntryFormat>(
+    cell: &Cell,
+    mem: &mut FakePhysicalMemory,
+    frames: &mut CountingFrames,
+) -> Snapshot {
+    let snap = Snapshot::capture::<F>(
+        Machine::Aarch64,
+        cell,
+        &[],
+        &WxRanges::default(),
+        &Fs::new(),
+        &[],
+        &Handles::default(),
+        0,
+        mem,
+        frames,
+        release,
+        true,
+    );
+    space::destroy(PageTable::<F>::from_root(cell.root), mem, frames);
+    snap
+}
+
+/// Design D2 and D3 of `incremental-suspend`: a suspend refers to every
+/// page instead of copying it, and a resume gives each frame back mapped
+/// as it was, the frames the cell had, written in place, every one back
+/// once the resumed cell ends.
+fn frames_move_both_ways<F: EntryFormat>() {
+    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(1024));
+    let c = cell::<F>(&mut mem, &mut frames);
+    let pt = PageTable::<F>::from_root(c.root);
+    let held: Vec<u64> = [0x40_0000, 0x60_0000, 0x4000_0000_0000]
+        .map(|at| pt.translate(&mem, at).unwrap().phys)
+        .into();
+    let mut snap = suspend::<F>(&c, &mut mem, &mut frames);
+    assert_eq!(snap.shared_bytes(), 2 * 0x1000 + (2 << 20), "every page");
+    assert!(snap.heap_bytes() < 0x1000, "{} bytes", snap.heap_bytes());
+    assert_eq!(
+        snap.held_bytes(),
+        snap.heap_bytes() as u64 + snap.shared_bytes()
+    );
+    assert_eq!(
+        frames.outstanding(),
+        3,
+        "the snapshot holds its pages alone"
+    );
+    // Exported, it stands alone, with the same contents.
+    let mut back =
+        Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
+    assert_eq!(back.shared_bytes(), 0);
+    let pt = PageTable::<F>::new(&mut mem, &mut || frames.alloc()).unwrap();
+    for i in 0..back.pages() {
+        back.restore_page(i, &pt, &mut mem, &mut frames).unwrap();
+    }
+    let mut buf = [0u8; 8];
+    rhizo_cell::memory::copy_from(&pt, &mem, 0x4000_001f_fff8, &mut buf).unwrap();
+    assert_eq!(&buf, b"big page");
+    space::destroy(pt, &mut mem, &mut frames);
+    // Resumed: the same frames, with their permissions.
+    snap.give_back();
+    let pt = PageTable::<F>::new(&mut mem, &mut || frames.alloc()).unwrap();
+    for i in 0..snap.pages() {
+        snap.restore_page(i, &pt, &mut mem, &mut frames).unwrap();
+    }
+    for (at, phys) in [0x40_0000, 0x60_0000, 0x4000_0000_0000]
+        .into_iter()
+        .zip(held)
+    {
+        let t = pt.translate(&mem, at).unwrap();
+        assert_eq!(t.phys, phys, "{at:#x} given back");
+        assert_eq!(t.flags.is_writable(), at != 0x40_0000, "{at:#x}");
+    }
+    rhizo_cell::memory::copy_to(&pt, &mut mem, 0x4000_001f_fff8, b"written!").unwrap();
+    drop(snap);
+    assert!(
+        RELEASED.with(|r| r.take()).is_empty(),
+        "nothing left to give"
+    );
+    space::destroy(pt, &mut mem, &mut frames);
+    assert_eq!(frames.outstanding(), 0, "every frame back");
+}
+
+#[test]
+fn frames_move_both_ways_aarch64() {
+    frames_move_both_ways::<Aarch64>();
+}
+
+#[test]
+fn frames_move_both_ways_x86_64() {
+    frames_move_both_ways::<X86_64>();
+}
+
+/// The coordinator's requirement on D3 of `incremental-suspend`: a frame
+/// another holder shares when the cell resumes (here a copy made from the
+/// snapshot) comes back copy-on-write, so the resumed cell's write never
+/// reaches the copy; a frame no one else holds is given back.
+fn shared_after_the_suspend<F: EntryFormat>() {
+    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(1024));
+    let c = cell::<F>(&mut mem, &mut frames);
+    let mut snap = suspend::<F>(&c, &mut mem, &mut frames);
+    // A copy of the 2 MiB page only.
+    let copy = PageTable::<F>::new(&mut mem, &mut || frames.alloc()).unwrap();
+    snap.restore_page(2, &copy, &mut mem, &mut frames).unwrap();
+    snap.give_back();
+    let pt = PageTable::<F>::new(&mut mem, &mut || frames.alloc()).unwrap();
+    for i in 0..snap.pages() {
+        snap.restore_page(i, &pt, &mut mem, &mut frames).unwrap();
+    }
+    let big = pt.translate(&mem, 0x4000_0000_0000).unwrap();
+    assert!(!big.flags.is_writable(), "shared: copy-on-write");
+    assert!(
+        pt.translate(&mem, 0x60_0000).unwrap().flags.is_writable(),
+        "given back"
+    );
+    let at = 0x4000_001f_fff8;
+    let resolved = pt.resolve_write(&mut mem, &mut frames, &mut RecordingTlb::default(), at);
+    assert_eq!(resolved, Ok(true));
+    rhizo_cell::memory::copy_to(&pt, &mut mem, at, b"resumed!").unwrap();
+    let mut buf = [0u8; 8];
+    rhizo_cell::memory::copy_from(&copy, &mem, at, &mut buf).unwrap();
+    assert_eq!(&buf, b"big page", "the copy does not see the write");
+    rhizo_cell::memory::copy_from(&pt, &mem, at, &mut buf).unwrap();
+    assert_eq!(&buf, b"resumed!");
+    drop(snap);
+    for (phys, size) in RELEASED.with(|r| r.take()) {
+        frames.free(phys, size);
+    }
+    for pt in [pt, copy] {
+        space::destroy(pt, &mut mem, &mut frames);
+    }
+    assert_eq!(frames.outstanding(), 0, "every frame back");
+}
+
+#[test]
+fn shared_after_the_suspend_aarch64() {
+    shared_after_the_suspend::<Aarch64>();
+}
+
+#[test]
+fn shared_after_the_suspend_x86_64() {
+    shared_after_the_suspend::<X86_64>();
+}
+
+/// Design D2 of `incremental-suspend`: a suspend still copies the pages of
+/// its wipe ranges, as zeros, and a frame whose count is full; a capture
+/// of a cell that stays (a template) copies the pages it holds alone.
+#[test]
+fn what_a_suspend_still_copies() {
+    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(1024));
+    let c = cell::<Aarch64>(&mut mem, &mut frames);
+    let mut wx = WxRanges::default();
+    wx.wipe(0x60_0000, 0x60_1000).unwrap();
+    frames.max_refs = 1; // every count full: nothing can be referred to
+    let full = Snapshot::capture::<Aarch64>(
+        Machine::Aarch64,
+        &c,
+        &[],
+        &WxRanges::default(),
+        &Fs::new(),
+        &[],
+        &Handles::default(),
+        0,
+        &mut mem,
+        &mut frames,
+        unshared,
+        true,
+    );
+    assert_eq!(full.shared_bytes(), 0, "counts full: copied");
+    frames.max_refs = u32::MAX;
+    let stays = Snapshot::capture::<Aarch64>(
+        Machine::Aarch64,
+        &c,
+        &[],
+        &WxRanges::default(),
+        &Fs::new(),
+        &[],
+        &Handles::default(),
+        0,
+        &mut mem,
+        &mut frames,
+        unshared,
+        false,
+    );
+    assert_eq!(stays.shared_bytes(), 0, "a template's own pages copied");
+    let mut wiped = Snapshot::capture::<Aarch64>(
+        Machine::Aarch64,
+        &c,
+        &[],
+        &wx,
+        &Fs::new(),
+        &[],
+        &Handles::default(),
+        0,
+        &mut mem,
+        &mut frames,
+        release,
+        true,
+    );
+    assert_eq!(
+        wiped.shared_bytes(),
+        0x1000 + (2 << 20),
+        "all but the wiped page"
+    );
+    space::destroy(
+        PageTable::<Aarch64>::from_root(c.root),
+        &mut mem,
+        &mut frames,
+    );
+    wiped.give_back();
+    let pt = PageTable::<Aarch64>::new(&mut mem, &mut || frames.alloc()).unwrap();
+    for i in 0..wiped.pages() {
+        wiped.restore_page(i, &pt, &mut mem, &mut frames).unwrap();
+    }
+    let mut buf = [0xffu8; 4];
+    rhizo_cell::memory::copy_from(&pt, &mem, 0x60_0ffc, &mut buf).unwrap();
+    assert_eq!(buf, [0; 4], "wiped");
+    drop((full, stays, wiped));
+    space::destroy(pt, &mut mem, &mut frames);
+    assert_eq!(frames.outstanding(), 0, "every frame back");
 }

@@ -58,6 +58,7 @@ fn exported(fs: &Fs, handles: &Handles) -> Vec<u8> {
         &mut mem,
         &mut frames,
         |_, _| unreachable!("nothing shared"),
+        false,
     );
     snap.export(&mem, crc32c)
 }

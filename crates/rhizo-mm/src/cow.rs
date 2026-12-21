@@ -82,6 +82,15 @@ pub trait Frames {
         self.free(phys, size);
         true
     }
+    /// Counts the page at `phys`, whose reference the caller takes over
+    /// from a holder these frames never counted (a snapshot giving a frame
+    /// back to the cell it was taken from, change `incremental-suspend`),
+    /// against their quota; `false`, counting nothing, past it. Frames that
+    /// are not metered take any.
+    fn adopt(&mut self, phys: u64, size: PageSize) -> bool {
+        let _ = (phys, size);
+        true
+    }
     /// The frames counted against a quota and the quota's limit, in
     /// frames, when these frames are metered; `None` otherwise.
     fn metered(&self) -> Option<(u64, u64)> {
