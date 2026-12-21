@@ -3472,9 +3472,34 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 .and_then(|(_, rest)| rest.split_once(':'))
                 .map(|(id, _)| id.to_string())
                 .ok_or_else(|| fail("`rhizo chat` names its cell", "`chat cell N:`"))?;
+            // The static agent by default (design D6 of `add-cell-modules`),
+            // which adds module `python`, loaded by `rhizo chat`, at its
+            // first snippet only.
+            must(
+                started.contains(": the static agent, model")
+                    && started.contains("[rhizo] loaded module python 3.13 (unsigned)"),
+                "`rhizo chat` starts the static agent and loads module `python` for it",
+                "`loaded module python 3.13 (unsigned)` and `chat cell N: the static agent`",
+            )?;
+            let mut added = Vec::new();
             for message in &expected::CHAT_MESSAGES[..2] {
                 step(&mut first, message, "[rhizo] model ")?;
+                let out = ok(&["module", "list"])?;
+                added.push(
+                    out.lines()
+                        .find(|l| l.starts_with("python 3.13 "))
+                        .and_then(|l| l.split_once("children ["))
+                        .map(|(_, children)| children.to_string()),
+                );
             }
+            must(
+                added[0]
+                    .as_ref()
+                    .is_some_and(|c| !c.starts_with(']') && !c.contains(','))
+                    && added[0] == added[1],
+                "the static agent adds module `python` at its first snippet, and only then",
+                "one child of module `python` after the first message, the same after the second",
+            )?;
             let forked = step(&mut first, "/fork 2", "[rhizo] forked")?;
             let children: Vec<String> = forked
                 .split_once("into [")
@@ -3569,8 +3594,13 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             let template_file = files.join("agent-template.rhz");
             let cell_file = files.join("agent-cell.rhz");
             let path = |p: &Path| p.to_string_lossy().into_owned();
+            // The CPython agent: a loaded file holds no module policy
+            // (design D7 of `add-cell-modules`), which the static agent
+            // needs for its snippets.
             let one_turn = || -> Result<String> {
-                let mut c = chat(&["chat", "--llm", &llm, "--model", "fake"])?;
+                let mut c = chat(&[
+                    "chat", "--llm", &llm, "--model", "fake", "--agent", "python",
+                ])?;
                 let started = c.until("[rhizo] ready").map_err(|e| fail(&e, "ready"))?;
                 let id = started
                     .split_once("[rhizo] chat cell ")

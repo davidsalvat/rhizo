@@ -116,9 +116,11 @@ rhizo down
 ## Talk to an agent
 
 `rhizo chat` puts you in a conversation with an agent running in a cell:
-CPython with `cells/python/agent_chat.py`, which keeps the whole
-conversation in the cell and gives the model four tools that run inside
-it: a Python snippet (its output capped at 4000 characters, stopped after
+by default the static agent `cells/c/chat.c` (a C program of about
+800 KiB), with `--agent python` CPython with `cells/python/agent_chat.py`;
+both hold the same conversation. The agent keeps the whole conversation
+in the cell and gives the model four tools that run inside it: a Python
+snippet (its output capped at 4000 characters, stopped after
 10 s; as in the Python REPL, a last line that is an expression shows its
 value), read a file, write a file, list a directory. A call the model
 writes into its text instead of making it (`{"name": "run_python",
@@ -130,7 +132,8 @@ time, the model's apart from Rhizo's.
 ```text
 $ rhizo up
 $ rhizo chat --llm http://127.0.0.1:11434 --model qwen2.5:1.5b
-[rhizo] chat cell 1: CPython with `agent_chat.py`, model `qwen2.5:1.5b` at http://10.0.2.2:11434 as the guest sees it; started in 3481 us (round trip 10.4 ms)
+[rhizo] loaded module python 3.13 (unsigned) as template 1, for the agent's snippets
+[rhizo] chat cell 2: the static agent, model `qwen2.5:1.5b` at http://10.0.2.2:11434 as the guest sees it; started in 3481 us (round trip 10.4 ms)
 [rhizo] ready 586.2 ms after the request; type a message, /help for commands
 [1]> How many primes are there below 10000?
   [tool] run_python
@@ -201,8 +204,13 @@ token; a turn cannot be interrupted (a snippet stops by itself after 10 s,
 but a single long call into C runs to its end); a new `rhizo chat N` knows
 only cell `N` until you fork or switch.
 
-The agent's cell has `/app` (the agent), `/usr/lib/python3.13` (the
-standard library) and an empty `/tmp` for scratch files; files a tool
+The static agent runs its snippets in module `python`
+([modules](cell-hierarchy.md#modules-capabilities-as-child-cells)): `rhizo chat` loads the kernel's CPython,
+warmed up and frozen, as that module when none is loaded, and the agent
+adds it as a child cell at its first snippet; a conversation that never
+runs one never starts Python. The CPython agent's cell has `/app` (the
+agent), `/usr/lib/python3.13` (the standard library) and an empty `/tmp`
+for scratch files; files a tool
 writes stay in the cell, and travel with it through `/fork` and
 `/suspend`. Small models (1.5B) often answer without calling a tool,
 sometimes with an invented result or an empty answer (shown as

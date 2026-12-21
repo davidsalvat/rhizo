@@ -1,6 +1,8 @@
 //! `rhizo chat`: talk to an agent in a cell (design D5 of
 //! `add-interactive-chat`). Each line typed goes to the cell's standard
-//! input; the agent (`cells/python/agent_chat.py`) answers on its output and
+//! input; the agent (`cells/c/chat.c`, the static agent of design D6 of
+//! `add-cell-modules`, or `cells/python/agent_chat.py` with `--agent
+//! python`) answers on its output and
 //! ends each answer with a line giving its times, which this splits into
 //! the model's time and Rhizo's. Commands fork the conversation, switch
 //! between its branches, suspend or end it. The kernel only executes: which
@@ -11,7 +13,8 @@
 
 use crate::client::{Client, duration};
 use crate::{agent, args, describe};
-use rhizo_control::{Body, MAX_INPUT, Message, Request, Run, State};
+use rhizo_control::cell::{Allow, Modules, allow};
+use rhizo_control::{Body, Egress, Limits, MAX_INPUT, Message, Request, Run, State};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, IsTerminal, Write};
 use std::sync::mpsc::{self, Receiver};
@@ -192,7 +195,7 @@ struct Session<'a> {
 /// `rhizo chat`: starts or resumes the conversation, then talks.
 pub fn run(client: &mut Client, chat: &args::Chat) -> Result<(), String> {
     let mut session = match chat {
-        args::Chat::New { llm, model } => start(client, llm, model)?,
+        args::Chat::New { llm, model, python } => start(client, llm, model, *python)?,
         args::Chat::Cell(id) => {
             let mut session = Session::new(client, *id);
             let resumed = session.wake(*id)?;
@@ -206,28 +209,152 @@ pub fn run(client: &mut Client, chat: &args::Chat) -> Result<(), String> {
     session.talk()
 }
 
-fn start<'a>(client: &'a mut Client, llm: &str, model: &str) -> Result<Session<'a>, String> {
+/// What the `python` module the static agent adds needs at least, and
+/// the module budget `rhizo chat` gives the agent: room for one. A module
+/// child shares its template's frames (published) and holds little of its
+/// own.
+const PYTHON_MEMORY: u64 = 32 << 20;
+/// Its sockets: the channel to its agent, and one more.
+const PYTHON_SOCKETS: u32 = 2;
+/// The static agent's limits: its module budget, and as much again for
+/// itself and its conversation; a module budget needs limited memory,
+/// sockets and descendants (one: its module child).
+const STATIC_LIMITS: Limits = Limits {
+    memory: 2 * PYTHON_MEMORY,
+    cpu_ns: u64::MAX,
+    sockets: 8,
+    cells: 1,
+};
+/// The version `rhizo chat` loads it as: the kernel's CPython's.
+const PYTHON_VERSION: &str = "3.13";
+
+/// Makes sure the module table holds a `python` module for the static
+/// agent's snippets: when none is loaded, the CPython the kernel holds
+/// serving `repl:python` (`rhizo_module.py`), frozen where it prints
+/// `warm` and loaded unsigned (design D6 of
+/// `add-cell-modules`). It comes from no file, so its digest is zero.
+fn python_module(client: &mut Client) -> Result<(), String> {
+    if crate::module_cmd::table(client)?
+        .iter()
+        .any(|m| m.name == b"python")
+    {
+        return Ok(());
+    }
+    let reply = client.call(&Request::Run(Run {
+        image: b"cpython".to_vec(),
+        files_from: b"cpython-files".to_vec(),
+        argv: [
+            "/usr/bin/python3",
+            "/app/rhizo_module.py",
+            "serve",
+            "repl:python",
+        ]
+        .iter()
+        .map(|a| a.as_bytes().to_vec())
+        .collect(),
+        watch: true,
+        ..Run::default()
+    }))?;
+    let Body::Cell(id) = reply.body else {
+        return Err(format!("unexpected reply {:?}", reply.body));
+    };
+    let loaded = crate::build::until(client, id, reply.id, None, "warm")
+        .and_then(|_| client.call(&Request::Freeze(id)))
+        .and_then(|_| {
+            client.call(&Request::LoadModule {
+                template: id,
+                name: b"python".to_vec(),
+                version: PYTHON_VERSION.as_bytes().to_vec(),
+                digest: [0; 64],
+                unsigned: true,
+                egress: Egress::None,
+                min: Limits {
+                    memory: PYTHON_MEMORY,
+                    cpu_ns: u64::MAX,
+                    sockets: PYTHON_SOCKETS,
+                    cells: 0,
+                },
+            })
+        });
+    if let Err(e) = loaded {
+        let _ = client.call(&Request::Kill(id));
+        return Err(format!("cannot load module python: {e}"));
+    }
+    say(&format!(
+        "loaded module python {PYTHON_VERSION} (unsigned) as template {id}, for the agent's \
+         snippets"
+    ));
+    Ok(())
+}
+
+fn start<'a>(
+    client: &'a mut Client,
+    llm: &str,
+    model: &str,
+    python: bool,
+) -> Result<Session<'a>, String> {
     let t0 = Instant::now();
     let endpoint = agent::guest_endpoint(llm, Vmm::parse(&client.info.vmm)?)?;
     let url = format!("http://{endpoint}");
     let placement = agent::agent_placement(client, &endpoint)?;
-    let reply = client.call(&Request::Run(Run {
-        image: b"cpython".to_vec(),
-        files_from: b"cpython-files".to_vec(),
-        argv: ["/usr/bin/python3", "/app/agent_chat.py", &url, model]
-            .iter()
-            .map(|a| a.as_bytes().to_vec())
-            .collect(),
-        input: true,
-        placement,
-        ..Run::default()
-    }))?;
+    let run = if python {
+        Run {
+            image: b"cpython".to_vec(),
+            files_from: b"cpython-files".to_vec(),
+            argv: ["/usr/bin/python3", "/app/agent_chat.py", &url, model]
+                .iter()
+                .map(|a| a.as_bytes().to_vec())
+                .collect(),
+            input: true,
+            placement,
+            ..Run::default()
+        }
+    } else {
+        python_module(client)?;
+        // The agent may add `python`, unsigned as `rhizo chat` loads it,
+        // one at a time, approved by no one.
+        let policy = Modules {
+            children: 1,
+            memory: PYTHON_MEMORY,
+            cpu_ns: u64::MAX,
+            sockets: PYTHON_SOCKETS,
+            host: true,
+            entries: vec![Allow {
+                module: b"python".to_vec(),
+                version: Vec::new(),
+                memory: u64::MAX,
+                cpu_ns: u64::MAX,
+                sockets: u32::MAX,
+                flags: allow::UNSIGNED,
+            }],
+        };
+        let placement = rhizo_control::Placement {
+            limits: STATIC_LIMITS,
+            ..placement
+        };
+        Run {
+            image: b"chat".to_vec(),
+            argv: ["chat", &url, model]
+                .iter()
+                .map(|a| a.as_bytes().to_vec())
+                .collect(),
+            input: true,
+            placement,
+            modules: Some(Box::new(policy)),
+            ..Run::default()
+        }
+    };
+    let reply = client.call(&Request::Run(run))?;
     let &Body::Cell(id) = &reply.body else {
         return Err(format!("unexpected reply {:?}", reply.body));
     };
     say(&format!(
-        "chat cell {id}: CPython with `agent_chat.py`, model `{model}` at {url} as the guest \
-         sees it; started in {}",
+        "chat cell {id}: {}, model `{model}` at {url} as the guest sees it; started in {}",
+        if python {
+            "CPython with `agent_chat.py`"
+        } else {
+            "the static agent"
+        },
         reply.timing()
     ));
     let mut session = Session::new(client, id);

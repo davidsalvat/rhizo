@@ -90,7 +90,7 @@ pub fn requests(saved: &Path, taken: &[ModuleRequest]) -> Result<String, String>
 }
 
 /// The kernel's module table.
-fn table(client: &mut Client) -> Result<Vec<ModuleInfo>, String> {
+pub fn table(client: &mut Client) -> Result<Vec<ModuleInfo>, String> {
     match client.call(&Request::Modules)?.body {
         Body::Modules(rows) => Ok(rows),
         other => Err(format!("unexpected reply {other:?}")),

@@ -1132,6 +1132,37 @@ Alternative: a `no_std` Rust agent. Rejected for now: HTTP, JSON and
 `getaddrinfo`-free sockets are simpler with glibc. The C cells are built
 the same way already.
 
+**As built (task 4.1).**
+
+- **Byte for byte.** `chat.c` writes its requests as Python's
+  `json.dumps` does (`", "` and `": "`, `\uXXXX` escapes in lower case,
+  surrogate pairs), with `agent_chat.py`'s system prompt and tool list as
+  constant JSON, so the fake model, which answers by a hash of the
+  request, holds the same conversation with both agents. Its JSON parser
+  reads whole values (strict strings, depth 64), and the tool errors read
+  as Python's, except the "Did you mean" hint Python 3.13 adds to an
+  unexpected keyword.
+- **Module `python` comes from `rhizo chat`.** When no `python` is
+  loaded, `rhizo chat` runs the kernel's CPython serving `repl:python`
+  (`rhizo_module.py serve repl:python`), freezes it where it prints
+  `warm`, as builders are (D5), and loads it with `LoadModule` as
+  `python 3.13`: unsigned, digest zero (it comes from no file), no
+  egress, at least 32 MiB and two sockets (a child with none cannot open
+  its channel to its agent). The agent's module policy allows `python`,
+  unsigned, one child, with the host as approver (no add of it asks); its
+  limits are its module budget and as much again (64 MiB, 8 sockets, one
+  descendant), since a module budget needs limited memory, sockets and
+  descendants.
+- **One add per copy.** The first snippet adds `python` (`rz_add`) as
+  `python-1`; later snippets use its channel. A fork of the agent finds
+  the channel reset (D7): whenever the channel fails, the agent adds the
+  module again under the next label and sends the snippet again, once.
+- **The snapshot-file part of the `control` step keeps `--agent python`.**
+  A cell loaded from a file comes back with no module policy (D7), so the
+  static agent loaded from one could not add `python`.
+- **Only the control kernel embeds `chat`** (about 800 KiB); the test and
+  benchmark kernels read it as not built until a benchmark runs it.
+
 ## D7. State, snapshots and fork
 
 - The module policy, with its budget and what is in use, is cell state:

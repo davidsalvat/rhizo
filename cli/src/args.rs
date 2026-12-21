@@ -80,9 +80,11 @@ Commands:
                              The CPython agent against an OpenAI-compatible
                              model: suspended and resumed after every turn,
                              forked into 3 branches at its decision point
-  chat --llm <url> --model <name>
-                             Talk to a new agent in a cell (CPython with
-                             tools that run in the cell); /help inside
+  chat --llm <url> --model <name> [--agent static|python]
+                             Talk to a new agent in a cell, its tools
+                             running in the cell; /help inside. The static
+                             agent (default) adds module `python` at its
+                             first snippet; `--agent python` is CPython
   chat <id>                  Talk to it again, resuming it if suspended
   ps [--tree]                List the cells (--tree: under their parents,
                              with labels, egress, limits and module
@@ -289,8 +291,13 @@ pub enum FileValue {
 /// What `chat` talks to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Chat {
-    /// A new chat cell against this model.
-    New { llm: String, model: String },
+    /// A new chat cell against this model: the static agent, or the
+    /// CPython one with `--agent python` (`python`).
+    New {
+        llm: String,
+        model: String,
+        python: bool,
+    },
     /// An existing chat cell.
     Cell(u32),
 }
@@ -1294,8 +1301,9 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
 }
 
 fn parse_chat(args: &[String]) -> Result<Chat, String> {
-    const USAGE: &str = "usage: rhizo chat --llm http://HOST:PORT --model NAME, or rhizo chat <id>";
-    let (mut llm, mut model) = (None, None);
+    const USAGE: &str = "usage: rhizo chat --llm http://HOST:PORT --model NAME [--agent static|python], \
+                         or rhizo chat <id>";
+    let (mut llm, mut model, mut python) = (None, None, false);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = |flag: &str| {
@@ -1306,13 +1314,20 @@ fn parse_chat(args: &[String]) -> Result<Chat, String> {
         match arg.as_str() {
             "--llm" => llm = Some(value("--llm")?),
             "--model" => model = Some(value("--model")?),
+            "--agent" => {
+                python = match value("--agent")?.as_str() {
+                    "static" => false,
+                    "python" => true,
+                    other => return Err(format!("--agent: static or python, not `{other}`")),
+                }
+            }
             id if args.len() == 1 => return Ok(Chat::Cell(number("cell", id)?)),
             other => return Err(format!("unexpected `{other}`; {USAGE}")),
         }
     }
     match (llm, model) {
         (Some(llm), Some(model)) if !model.is_empty() && !model.contains(char::is_whitespace) => {
-            Ok(Chat::New { llm, model })
+            Ok(Chat::New { llm, model, python })
         }
         (Some(_), Some(_)) => Err("the model's name cannot be empty or hold spaces".into()),
         _ => Err(USAGE.into()),
@@ -2039,9 +2054,21 @@ mod tests {
             command("chat --llm http://127.0.0.1:8080 --model qwen2.5"),
             Command::Chat(Chat::New {
                 llm: "http://127.0.0.1:8080".into(),
-                model: "qwen2.5".into()
+                model: "qwen2.5".into(),
+                python: false,
             })
         );
+        assert_eq!(
+            command("chat --llm http://h:1 --model m --agent python"),
+            Command::Chat(Chat::New {
+                llm: "http://h:1".into(),
+                model: "m".into(),
+                python: true,
+            })
+        );
+        assert!(parse_words("chat --llm http://h:1 --model m --agent static").is_ok());
+        assert!(parse_words("chat --llm http://h:1 --model m --agent perl").is_err());
+        assert!(parse_words("chat --llm http://h:1 --model m --agent").is_err());
         assert_eq!(command("chat 12"), Command::Chat(Chat::Cell(12)));
         assert!(parse_words("chat").is_err());
         assert!(parse_words("chat x").is_err());
