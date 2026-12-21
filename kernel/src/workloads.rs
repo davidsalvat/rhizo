@@ -536,6 +536,8 @@ pub fn fill_memory() -> Oom {
     let (before, live_before) = balance();
     let heap_before = crate::heap::stats().pages as u64 * FRAME_SIZE;
     let mut host = Host::new();
+    // As before parking (change `park-idle-cells`): `density.oom_cells`.
+    host.park_under_pressure(false);
     let idle = test_image("idle");
     let template = host.spawn(idle, &[b"idle"], true, false).expect("spawn");
     wait_for(&mut host, template, b"idle\n", 1);

@@ -317,13 +317,38 @@ pub fn alloc_kept() -> Option<u64> {
     .flatten()
 }
 
+/// Frames free above those cells may not take under which the host parks
+/// waiting cells (design D4 of `park-idle-cells`): 4 MiB.
+#[cfg(feature = "cells")]
+const WATERMARK: u64 = 1024;
+
+/// Set when an allocation for cells left fewer than [`WATERMARK`] frames
+/// above those they may not take; cleared by whoever finds memory above
+/// it again ([`low`]).
+#[cfg(feature = "cells")]
+pub static LOW: AtomicBool = AtomicBool::new(false);
+
+/// Whether free memory is below the parking watermark now, which
+/// [`LOW`] then says.
+#[cfg(feature = "cells")]
+pub fn low() -> bool {
+    let low =
+        with_frames(|f| (f.free_frames() as u64) < kept_frames(f) + WATERMARK).unwrap_or(false);
+    LOW.store(low, Ordering::Relaxed);
+    low
+}
+
 /// Allocates `count` contiguous frames for a cell or a cache, keeping the
 /// reserve and what is set aside for reserved domains (a reserved cell's
 /// meter took these frames out of it before asking).
 #[cfg(feature = "cells")]
 pub fn alloc_for_cell(count: usize) -> Option<u64> {
     with_frames(|f| {
-        if (f.free_frames() as u64) < kept_frames(f) + count as u64 {
+        let (free, kept) = (f.free_frames() as u64, kept_frames(f) + count as u64);
+        if free < kept + WATERMARK {
+            LOW.store(true, Ordering::Relaxed);
+        }
+        if free < kept {
             return None;
         }
         match count {

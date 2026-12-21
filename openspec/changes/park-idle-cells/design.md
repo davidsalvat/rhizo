@@ -135,6 +135,42 @@ does not change (decided by the coordinator, in task 2.1).
   deadline wakes happen inside `rhizo-sched`'s `next`; the `ci` baseline
   moves to 872 (decided by the coordinator).
 
+**As implemented in task 2.2 (to confirm by the coordinator).**
+- The watermark is 1,024 frames (4 MiB) above what cells may not take
+  (the kernel's reserve and what reserved domains have set aside). An
+  allocation for cells that leaves less sets a flag; the host looks at
+  it when it files a cell into the scheduler (one load and a test), so
+  busy cells' paths do not change.
+- With the flag set and memory still low, the host parks waiting cells
+  in the order `rhizo-sched` gives them (`least_urgent`: waiters
+  without a deadline, then sleepers and waiters by deadline, the
+  furthest first) until memory is above the watermark. If every waiting
+  cell is parked and memory is still low, it parks each cell as it is
+  filed from then on, with no search, until memory is above the
+  watermark again: the search runs once per episode, not once per
+  allocation, which with 100,000 sleepers would be quadratic.
+- Cells with a memory limit are never parked under pressure: what their
+  limit leaves is set aside for them (design D4 of `add-cell-hierarchy`),
+  and tables they gave back would go to the others, so they could not
+  take them again when memory is full (`a_reserved_root_keeps_its_memory`
+  and `differential_colluders` found it). They are still parked on
+  request.
+- Ending a parked cell (kill, the end of a subtree) no longer unparks it
+  first: it gives back its list, so it ends with memory full too.
+- A parked cell whose tables do not fit when it is picked still ends as
+  a fault, as in task 2.1: with memory exhausted, a cell woken from
+  parking may be refused, as a live cell's next write would be. Taking
+  its tables from the kernel's reserve was tried and dropped: woken
+  cells then faulted on the first page they wrote instead.
+- `Host::park_under_pressure(false)` turns it off for one host: the
+  out-of-memory push behind `density.oom_cells` runs that way, as
+  before parking, and `density.oom_parked_cells` (task 3.1) with it on.
+- In `pressure_parks_waiting_cells_before_refusing` (12 MiB left to
+  cells), copies of a sleeping cell fit 3.8 times as often with
+  parking as without on AArch64 (1,275 against 338) and 3.7 times on
+  x86_64 (1,249 against 334), and every one wakes on its deadline once
+  the memory held is given back.
+
 ## D5. Later steps (not in this change)
 
 1. **Compress parked private pages** (zero runs, then a fast LZ). This

@@ -11,7 +11,7 @@
 ## 2. Kernel (hotspots `Live`, `Host`, scheduler: after W3, D6)
 
 - [x] 2.1 `Host::park`, unpark on pick, suspend from the parked form (D3, D4); verify the in-kernel `a_parked_cell_wakes_on_its_deadline`, `a_parked_cell_wakes_on_its_socket` and `a_parked_cell_suspends_and_resumes` on both architectures
-- [ ] 2.2 Parking under memory pressure, furthest deadline first (D4); verify the in-kernel `pressure_parks_waiting_cells_before_refusing` on both architectures
+- [x] 2.2 Parking under memory pressure, furthest deadline first (D4); verify the in-kernel `pressure_parks_waiting_cells_before_refusing` on both architectures
 
 - [ ] 2.3 Free page reporting (D8): `rhizo-mm`'s touched-since-reported bitmap per 2 MiB block and the choice of blocks (verify `cargo test -p rhizo-mm report`), `rhizo-virtio`'s balloon device with page reporting only (verify `cargo test -p rhizo-virtio balloon` against the host test double), the kernel's report at the threshold and `Host::report_free`, the device added by `xtask` on every VMM that offers it; verify the in-kernel `freed_blocks_are_reported_once` and `a_reported_block_is_allocated_again` on both architectures, and `cargo xtask ci` on both
 
