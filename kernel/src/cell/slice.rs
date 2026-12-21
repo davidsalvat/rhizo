@@ -155,13 +155,22 @@ pub(super) fn run_slice(
     let mut ticks = 0;
     // The thread running, and whether this CPU's FP/SIMD registers hold its
     // state (design D1 of `lazy-fp-switch`).
-    let (mut key, mut fp_mine);
+    let mut key;
+    let mut fp_mine = false;
     // `CPUID` faults for a cell whose CPU profile hides features (design
     // D3 of `add-cpu-profile`).
     user::cpu_view(|| live.cell.cpu.hides());
     // Each thread that runs in the slice (design D2 of `add-threads`).
     let back = 'thread: loop {
         key = fp_key(live.cell.id, live.cell.threads.current().tid);
+        // Signals the thread can take, before its code runs (design D4 of
+        // `add-signals`): at its turn, after a call that made one
+        // deliverable, and at a timer interrupt.
+        if live.cell.signals.is_some()
+            && let Some(sig) = signals::deliver(&mut live, None, key)
+        {
+            break 'thread Back::End(Ending::Signal(sig));
+        }
         fp_mine = fp_enter(key, live.cell.regs());
         loop {
             let flush = live.clean & (1 << cpu) == 0;
@@ -183,9 +192,7 @@ pub(super) fn run_slice(
                             break 'thread Back::Share;
                         }
                         Outcome::Resume => continue,
-                        // Delivery comes with task 2.1 of `add-signals`;
-                        // until then the signal stays pending.
-                        Outcome::Signal => continue,
+                        Outcome::Signal => continue 'thread,
                         Outcome::Yield => break 'thread Back::Requeue,
                         Outcome::Block => {
                             // Its FP/SIMD state goes to memory (the
@@ -209,6 +216,7 @@ pub(super) fn run_slice(
                             break 'thread Back::File;
                         }
                         Outcome::Exit(status) => break 'thread Back::End(Ending::Exit(status)),
+                        Outcome::Signaled(sig) => break 'thread Back::End(Ending::Signal(sig)),
                     }
                 }
                 Trap::FpUnavailable => {
@@ -224,6 +232,9 @@ pub(super) fn run_slice(
                     ticks += 1;
                     // The end of its slice, or the host waits for it.
                     if ticks < cost::ticks_per_slice() && !claimed(live.cell.id) {
+                        if live.cell.signals.is_some() {
+                            continue 'thread;
+                        }
                         continue;
                     }
                     break 'thread Back::Requeue;

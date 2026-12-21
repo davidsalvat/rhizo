@@ -247,7 +247,7 @@ fn last_word(ending: Ending) -> Vec<u8> {
     let state = match ending {
         Ending::Exit(code) => State::Exited(code),
         Ending::Fault => State::Fault,
-        Ending::Killed | Ending::OutOfCpu | Ending::Suspended => State::Killed,
+        Ending::Killed | Ending::OutOfCpu | Ending::Suspended | Ending::Signal(_) => State::Killed,
     };
     rhizo_control::Message::Ended { cell: 0, state }.encode(0)
 }

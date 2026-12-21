@@ -20,6 +20,10 @@ pub(super) struct Gang {
     clean: AtomicU32,
     /// The cell ended: the CPUs running its threads leave (design D6).
     ending: AtomicBool,
+    /// The cell has signal state: a CPU looks for signals its thread can
+    /// take at its turn and at timer interrupts (design D4 of
+    /// `add-signals`).
+    signals: AtomicBool,
     /// Its translations are shrinking: the other CPUs keep out of its code
     /// (design D7; x86_64 only).
     hold: AtomicBool,
@@ -216,11 +220,19 @@ impl GangCell {
         let fp_in_cpu = fp_owner() == fp_key(gang.id, tid);
         let (outcome, _) = syscall(&mut self.live, pt, fp_in_cpu, Some((gang, cpu)));
         match outcome {
-            // A signal stays pending until task 2.1 of `add-signals`
-            // delivers it.
-            Outcome::Resume | Outcome::Signal => {
+            Outcome::Resume => {
                 *regs = *self.live.cell.regs();
                 After::Resume
+            }
+            // Delivered as the thread's turn starts again (`run_gang`).
+            Outcome::Signal => {
+                gang.signals.store(true, Ordering::Relaxed);
+                *regs = *self.live.cell.regs();
+                After::Switch(Some(tid))
+            }
+            Outcome::Signaled(sig) => {
+                self.end(gang, cpu, Ending::Signal(sig));
+                After::Leave
             }
             Outcome::Yield => {
                 self.put_back(cpu, tid, None);
@@ -233,6 +245,28 @@ impl GangCell {
             Outcome::Exit(status) => {
                 self.end(gang, cpu, Ending::Exit(status));
                 After::Leave
+            }
+        }
+    }
+
+    /// Delivers the signals thread `tid`, whose registers are `regs`, can
+    /// take before it runs on `cpu`; returns whether it runs on (the cell
+    /// did not end).
+    fn deliver(&mut self, gang: &Gang, cpu: usize, tid: u32, regs: &mut Registers) -> bool {
+        if self.ending.is_some() {
+            return false;
+        }
+        let threads = &mut self.live.cell.threads;
+        threads.make_current(tid);
+        threads.current_mut().regs = *regs;
+        match signals::deliver(&mut self.live, Some((gang, cpu)), fp_key(gang.id, tid)) {
+            Some(sig) => {
+                self.end(gang, cpu, Ending::Signal(sig));
+                false
+            }
+            None => {
+                *regs = *self.live.cell.regs();
+                true
             }
         }
     }
@@ -371,6 +405,7 @@ pub(super) fn start_gang(shared: &Global<Shared>, cpu: usize, live: Box<Live>, k
         hides: live.cell.cpu.hides(),
         clean: AtomicU32::new(live.clean),
         ending: AtomicBool::new(false),
+        signals: AtomicBool::new(live.cell.signals.is_some()),
         hold: AtomicBool::new(false),
         cell: Global::new(GangCell {
             live,
@@ -438,6 +473,13 @@ fn run_gang(
     let mut next = first;
     user::cpu_view(|| gang.hides);
     while let Some(tid) = next.take() {
+        // Signals the thread can take before its code runs (design D4 of
+        // `add-signals`).
+        if gang.signals.load(Ordering::Relaxed)
+            && !gang.locked(shared, ptr, |cell| cell.deliver(gang, cpu, tid, &mut regs))
+        {
+            break;
+        }
         let key = fp_key(gang.id, tid);
         fp_enter(key, &regs);
         next = loop {
@@ -469,6 +511,10 @@ fn run_gang(
                         // queues again (a waiting cell goes first).
                         gang.locked(shared, ptr, |cell| cell.put_back(cpu, tid, Some(&regs)));
                         break None;
+                    }
+                    // A signal another CPU sent it, at most a tick late.
+                    if gang.signals.load(Ordering::Relaxed) {
+                        break Some(tid);
                     }
                 }
                 // Under the cell lock: no other CPU changes its tables.

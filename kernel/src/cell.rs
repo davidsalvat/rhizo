@@ -67,6 +67,7 @@ mod publish;
 mod sched;
 mod services;
 mod shares;
+mod signals;
 mod slice;
 mod snapshot;
 mod sockets;
@@ -134,6 +135,8 @@ pub enum Ending {
     Suspended,
     /// It used up its CPU time quota (spec `isolation`).
     OutOfCpu,
+    /// A signal's default action ended it (change `add-signals`, design D7).
+    Signal(u8),
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);

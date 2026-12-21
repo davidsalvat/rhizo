@@ -600,3 +600,20 @@ Phase 1 (tasks 1.1 to 1.4):
 - `Outcome::Signal` is returned when a call made a signal deliverable.
   The kernel resumes the cell on it like `Resume` until task 2.1 adds
   delivery and wires `rt_sigreturn` to `frame::restore`.
+
+Task 2.1:
+
+- The AArch64 return page is filled at the first delivery that needs it,
+  not at boot, and is mapped into a cell when the cell first enters a
+  handler without `SA_RESTORER`, not at its `rt_sigaction` (D5). A cell
+  that installs handlers but never receives a signal, such as CPython's
+  template, gets no page, so its snapshot and copies are unchanged.
+  Snapshot capture skips the page and a resumed cell maps it again at
+  its next delivery. A native fork shares it as it shares any other
+  page. The frame is kept like a page-cache frame, so no cell's memory
+  quota pays for it.
+- The random-calls test cell (`cells/src/bin/fuzz.rs`) no longer makes
+  the calls that send signals, wait for them, or return from a handler.
+  Signals are now delivered, and a signal with its default action ends
+  the cell. That test cell already skips calls that would end it. Task
+  2.5 adds a random-calls test with handlers installed.
