@@ -549,6 +549,7 @@ pub(super) fn idle_until(wake: u64) {
     }
     if irq::available() {
         prof::idle(|| irq::wait_ns(wake - now));
+        prof::wait_late(now_ns().saturating_sub(wake));
     } else {
         while now_ns() < wake {
             core::hint::spin_loop();

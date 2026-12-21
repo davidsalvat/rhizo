@@ -183,6 +183,7 @@ fn laptop(console: &mut impl Console) {
     let wakeups = prof::get(Count::IdleWakeups) - w0;
     let _ = writeln!(out, "rhizo-mark idle-end");
 
+    prof::take_wait_late_max();
     let mut turn = Vec::new();
     for round in 1..=TURNS {
         for &id in &agents {
@@ -192,6 +193,7 @@ fn laptop(console: &mut impl Console) {
             turn.push(ns(t0));
         }
     }
+    let turn_late = prof::take_wait_late_max();
     let (mut resume, mut resume_turn) = (Vec::new(), Vec::new());
     for snapshot in snapshots {
         let t0 = Counter.cycles();
@@ -207,12 +209,23 @@ fn laptop(console: &mut impl Console) {
         }
         agents.push(id);
     }
+    let resume_turn_late = prof::take_wait_late_max();
     assert_eq!(host.live(), AGENTS, "every agent is still live");
+    // Where a stalled phase of turns goes (design D3 of
+    // `steady-workload-timings`), before the medians sort them.
+    let stalls = |phase: &str, v: &[u64], late: u64| {
+        let slow = v.iter().filter(|&&t| t > 1_000_000).count();
+        let max = v.iter().copied().max().unwrap_or(0);
+        format!("{phase}_slow_turns={slow} {phase}_max_ns={max} {phase}_wait_late_max_ns={late}")
+    };
+    let turn_stalls = stalls("turn", &turn, turn_late);
+    let resume_turn_stalls = stalls("resume_turn", &resume_turn, resume_turn_late);
     let _ = writeln!(
         out,
         "rhizo-laptop agents={AGENTS} suspended={} open_ns={} suspend_ns={} resume_ns={} \
          turn_ns={} resume_turn_ns={} memory_bytes={} template_bytes={} live_bytes={} \
-         snapshot_bytes={snapshot_bytes} idle_ns={idle_ns} idle_wakeups={wakeups}",
+         snapshot_bytes={snapshot_bytes} idle_ns={idle_ns} idle_wakeups={wakeups} \
+         {turn_stalls} {resume_turn_stalls}",
         AGENTS - LIVE,
         median(&mut open),
         median(&mut suspend),

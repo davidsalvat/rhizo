@@ -356,6 +356,9 @@ pub struct Runner {
     /// The TSC frequency the host's kernel found at boot, where its log is
     /// readable.
     pub tsc_mhz: Option<f64>,
+    /// The host's memory latency ([`mem_latency_ns`]), measured before the
+    /// benchmarks; `None` when not measured (`--icount-only`, older results).
+    pub mem_latency_ns: Option<f64>,
 }
 
 impl Runner {
@@ -401,6 +404,7 @@ impl Runner {
             "cpu_family": self.cpu_family, "model": self.model, "stepping": self.stepping,
             "microcode": self.microcode, "cores": self.cores, "kvm": self.kvm,
             "guest_pmu": self.guest_pmu, "tsc_mhz": self.tsc_mhz,
+            "mem_latency_ns": self.mem_latency_ns,
         })
     }
 
@@ -416,6 +420,7 @@ impl Runner {
             kvm: v["kvm"].as_bool().unwrap_or(false),
             guest_pmu: v["guest_pmu"].as_bool(),
             tsc_mhz: v["tsc_mhz"].as_f64(),
+            mem_latency_ns: v["mem_latency_ns"].as_f64(),
         }
     }
 }
@@ -541,6 +546,8 @@ fn load_results(path: &std::path::Path) -> Result<Results> {
 }
 
 fn measure(opts: &Options) -> Result<Results> {
+    // Before the benchmarks; instruction counts alone need no timings.
+    let mem = (!opts.icount_only).then(mem_latency_ns);
     if opts.workload.is_some() || opts.icount_only {
         let (mut metrics, mut skipped) = (Vec::new(), Vec::new());
         if opts.icount_only {
@@ -552,7 +559,7 @@ fn measure(opts: &Options) -> Result<Results> {
         } else {
             crate::workloads::measure(opts, &mut metrics, &mut skipped)?;
         }
-        return Ok(finish(opts, metrics, skipped));
+        return Ok(finish(opts, metrics, skipped, mem));
     }
     let kernel = build_kernel(Profile::Release, &[])?;
     let size = fs::metadata(&kernel)
@@ -636,12 +643,85 @@ fn measure(opts: &Options) -> Result<Results> {
     crate::profile::measure(opts, &mut metrics, &mut skipped)?;
     crate::workloads::measure(opts, &mut metrics, &mut skipped)?;
     measure_comparisons(opts, &mut metrics, &mut skipped)?;
-    Ok(finish(opts, metrics, skipped))
+    Ok(finish(opts, metrics, skipped, mem))
 }
 
-/// The results of a measurement, labelled with this machine.
-fn finish(opts: &Options, metrics: Vec<Metric>, skipped: Vec<(String, String)>) -> Results {
-    results(&opts.env, metrics, skipped)
+/// The results of a measurement, labelled with this machine and its memory
+/// latency `mem` measured before the benchmarks.
+fn finish(
+    opts: &Options,
+    metrics: Vec<Metric>,
+    skipped: Vec<(String, String)>,
+    mem: Option<f64>,
+) -> Results {
+    let mut r = results(&opts.env, metrics, skipped);
+    if let Some(runner) = &mut r.runner {
+        runner.mem_latency_ns = mem;
+    }
+    r
+}
+
+/// Pages of the memory probe's buffer (256 MiB).
+const PROBE_PAGES: usize = 65_536;
+
+/// The host's memory latency (change `steady-workload-timings`, design
+/// D2): nanoseconds per load of dependent loads that visit one cache line
+/// of every 4 KiB page of a 256 MiB buffer in a fixed pseudo-random order,
+/// the median of five passes of a million loads after one untimed. Every
+/// load misses the caches and the TLB, as the large workloads' scattered
+/// accesses do; it runs on the host, outside any guest, so no kernel change
+/// can move it.
+fn mem_latency_ns() -> f64 {
+    probe_latency_ns(PROBE_PAGES, 1_000_000, 5)
+}
+
+fn probe_latency_ns(pages: usize, loads: usize, passes: usize) -> f64 {
+    let (buf, start) = chase_cycle(pages);
+    let chase = |n: usize| {
+        let mut i = start;
+        for _ in 0..n {
+            i = buf[i] as usize;
+        }
+        std::hint::black_box(i)
+    };
+    chase(loads);
+    let mut times: Vec<f64> = (0..passes)
+        .map(|_| {
+            let t0 = std::time::Instant::now();
+            chase(loads);
+            t0.elapsed().as_nanos() as f64 / loads as f64
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    times[times.len() / 2]
+}
+
+/// A buffer of `pages` 4 KiB pages in which one 8-byte word of each page
+/// holds the index of the next page's word, the pages in one cycle in a
+/// fixed pseudo-random order, each word on a pseudo-random cache line of
+/// its page; and the index of the first word.
+fn chase_cycle(pages: usize) -> (Vec<u64>, usize) {
+    const WORDS: usize = 4096 / 8;
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        // xorshift64: the same order on every run.
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut order: Vec<usize> = (0..pages).collect();
+    for i in (1..pages).rev() {
+        order.swap(i, (next() % (i as u64 + 1)) as usize);
+    }
+    let word: Vec<usize> = (0..pages)
+        .map(|p| p * WORDS + (next() % 64) as usize * 8)
+        .collect();
+    let mut buf = vec![0u64; pages * WORDS];
+    for k in 0..pages {
+        buf[word[order[k]]] = word[order[(k + 1) % pages]] as u64;
+    }
+    (buf, word[order[0]])
 }
 
 /// `metrics` and `skipped` labelled with `environment` and this machine.
@@ -1957,7 +2037,7 @@ fn print_table(results: &Results) {
         };
         report::text(&format!(
             "runner: class `{}` ({}; family {} model {} stepping {} microcode {}; {} CPUs; KVM: \
-             {}; guest PMU: {}; TSC: {})",
+             {}; guest PMU: {}; TSC: {}; memory latency: {})",
             r.class(),
             r.model_name,
             r.cpu_family,
@@ -1969,6 +2049,8 @@ fn print_table(results: &Results) {
             yes_no(r.guest_pmu),
             r.tsc_mhz
                 .map_or("unknown".to_string(), |mhz| format!("{mhz:.3} MHz")),
+            r.mem_latency_ns
+                .map_or("unknown".to_string(), |ns| format!("{ns:.1} ns")),
         ));
     }
 }
@@ -3483,6 +3565,41 @@ mod tests {
             tsc_mhz: Some(2445.4),
             ..Runner::default()
         }
+    }
+
+    #[test]
+    fn mem_latency_probe_visits_every_page_once() {
+        let pages = 1000;
+        let (buf, start) = chase_cycle(pages);
+        let mut seen = vec![false; pages];
+        let mut i = start;
+        for _ in 0..pages {
+            let page = i / 512;
+            assert!(!seen[page], "page {page} visited twice");
+            seen[page] = true;
+            i = buf[i] as usize;
+        }
+        assert_eq!(i, start, "one cycle through every page");
+        assert_eq!(
+            chase_cycle(pages),
+            chase_cycle(pages),
+            "the same order every run"
+        );
+    }
+
+    #[test]
+    fn mem_latency_is_recorded_with_the_runner() {
+        assert!(probe_latency_ns(256, 10_000, 3) > 0.0);
+        let r = Runner {
+            mem_latency_ns: Some(97.5),
+            ..runner("Intel(R) Xeon(R) 6975P-C")
+        };
+        let back = Runner::from_json(&r.to_json());
+        assert_eq!(back.mem_latency_ns, Some(97.5));
+        assert_eq!(
+            Runner::from_json(&json!({"model_name": "x"})).mem_latency_ns,
+            None
+        );
     }
 
     #[test]
