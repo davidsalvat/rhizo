@@ -49,7 +49,9 @@ questions (proposal, "Decisions taken by the user").
 - [x] 3.1 Builder template, `index` egress rule set (the proxy, carved out of the floor for builders only), lockfile install with hashes, tree digest, freeze (D5); verify the `control` step `builder_is_confined`, `builder_refuses_a_bad_hash` and `agents_cannot_reach_the_proxy`
   - In two steps: control protocol version 6 gains the `builder` flag at the end of `run` and the floor's `index` rules (design D5, "How the host marks a builder"), verified by `cargo test -p rhizo-control builder_fields_stay_in_version_6` (a control kernel refuses both until the second step); then the builder itself.
   - The builder is `rhizo run python --builder` with `cells/python/rhizo_build.py`, a wheel-only install that requires hashes (design D5, "Task 3.1, as built"); the proxy comes from `rhizo up --index`. Verified by the `control` step on both architectures against `rhizo proxy --offline` (the CPython part on x86_64 locally) and `cargo test -p rhizo-net index_rules_reach_builders_only`.
-- [ ] 3.2 `rhizo module build --twice` (with what 3.1 left to it: source distributions the lockfile allows, `SOURCE_DATE_EPOCH`, `PYTHONHASHSEED=0` and `compileall --invalidation-mode unchecked-hash`), `review`, `approve` (signing through minisign), `request`; verify the `control` test step (lockfile to signed catalogue file, digests equal)
+- [ ] 3.2 `rhizo module build --twice` (with what 3.1 left to it: `SOURCE_DATE_EPOCH`, `PYTHONHASHSEED=0` and `.pyc` files in `unchecked-hash` mode; source distributions refused, naming the project), `review`, `approve` (signing through minisign); verify the `control` test step (lockfile to signed catalogue file, digests equal)
+  - Decided by the coordinator (design D5, "How `rhizo module build`, `review` and `approve` work"): a full module file with no base, the proxy inside `module build`, one token per builder. In steps: the design and specs; `module build --twice`; `review` and `approve`.
+- [ ] 3.2b `rhizo module request`: an agent's lockfile on its kernel endpoint (at most 16 KiB, one pending per cell, audited), a `module requests` control request (an optional field of protocol version 6, refused by version 5) (D5); verify `cargo test -p rhizo-control` and the `control` test step
 - [ ] 3.3 Private `pip install` in an agent; verify the in-kernel `pip_inside_an_agent_stays_private`
 
 ## 4. Static chat agent
@@ -59,5 +61,6 @@ questions (proposal, "Decisions taken by the user").
 ## 5. Benchmarks, documentation, CI
 
 - [ ] 5.1 `module.add_us`, `module.extra_bytes`, `module.file_bytes`, `chat.static_bytes`, `chat.static_turn_us` (D8); verify `cargo xtask bench --env ci --check` with no gated regression
+  - Delta files of built modules (built against a loaded base module, D5, "How `rhizo module build`, `review` and `approve` work") are later work, beside these size metrics.
 - [ ] 5.2 `docs/security.md`: modules, signing, builder; verify by reading
 - [ ] 5.3 Everything CI runs; verify `cargo xtask ci` on both architectures and CI green

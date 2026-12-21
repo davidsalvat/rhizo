@@ -815,11 +815,12 @@ files, gone when its tree ends, and never shared across domains or put in
 the catalogue. To become a module for everyone, a package set goes through
 a **builder cell**:
 
-- **What it is.** A root cell in a domain of its own, a copy of a builder
-  template (the base module plus pip and the build tools), made by the
-  host with `rhizo module build`. It has no handles, no channels and no
-  views from agents. Its only input is the build request (a lockfile and
-  the base module), which the host writes into its files.
+- **What it is.** A root cell in a domain of its own, started by the host
+  with `rhizo module build` from the static CPython cell and its installer
+  (decided by the coordinator for task 3.2; it was to be a copy of a
+  builder template, the base module plus pip and the build tools). It has
+  no handles, no channels and no views from agents. Its only input is the
+  build request (a lockfile), which the host writes into its files.
 - **Egress: the package proxy only.** That is the host-defined rule set
   `index`, whose only entry is the address and port of Rhizo's package
   proxy (D5a) as the guest sees it, carved out of the deny floor (H-D7).
@@ -828,9 +829,11 @@ a **builder cell**:
 - **Input: a lockfile with pinned versions and hashes**
   (`pip install --require-hashes --only-binary :all: --no-deps -r
   lock.txt`), as `xtask` already pins numpy's wheel by SHA-256
-  (`add-pip-packages`). Source distributions are refused unless the
-  lockfile allows them per package, and then they are built with the
-  build dependencies the lockfile also pins.
+  (`add-pip-packages`). Source distributions are refused, with an error
+  naming the project (decided by the coordinator for task 3.2): building
+  them needs a build backend and often a compiler, which the static
+  CPython cell does not have. They wait for a builder with a toolchain,
+  in a later change.
 - **Reproducibility.** The build fixes `SOURCE_DATE_EPOCH`, sets
   `PYTHONHASHSEED=0` and compiles with `compileall --invalidation-mode
   unchecked-hash`. The **installed tree's digest** (`tree_digest`: the
@@ -864,7 +867,11 @@ a **builder cell**:
 - **An agent asks for a new module** by writing a lockfile. It cannot
   start a builder. Its request reaches the operator as data
   (`rhizo module request` shows it). Only the operator turns it into a
-  build.
+  build. (Task 3.2b, decided by the coordinator: a message on the cell's
+  kernel endpoint carrying the lockfile, at most 16 KiB, one pending per
+  cell and audited; the kernel keeps them and a `module requests` control
+  request, an optional field of protocol version 6 in place that version
+  5 refuses, lists them.)
 
 Alternative: let agents publish what they installed. Rejected: that is
 exactly the path by which an agent's tree could put code in front of every
@@ -901,6 +908,47 @@ a module built by a builder never reaches the proxy.
   - `agents_cannot_reach_the_proxy`: a cell allowed everywhere is denied the proxy.
   - `builder_is_confined`: a builder reaches the proxy and nothing else, not even the model endpoint.
   - With CPython (`builder_refuses_a_bad_hash`): a builder installs the wheel, prints its tree's digest and is frozen into a template. After the cached file is replaced, the next builder fails with `FAIL rhizo-demo: hash mismatch`.
+
+**How `rhizo module build`, `review` and `approve` work (decided by the
+coordinator for task 3.2).**
+
+- **A full module file.** The builder starts from the `cpython` image, not
+  from a loaded base module, so what `module build` writes is a full
+  snapshot with no `base` table. Delta files of built modules (D4, made on
+  the host with `rhizo_snapshot::delta`) are later work, beside task
+  5.1's size metrics; review's "difference from the base's file tree" is
+  meanwhile the list of installed files.
+- **The proxy runs inside `module build`.** It listens on the address
+  `rhizo up --index` named, and `module build` refuses, saying so, if
+  that port is taken (by a standalone `rhizo proxy`, which stays for
+  manual use). Each builder gets its own token, which the host ends once
+  the builder prints `ready`, before the freeze.
+- **`rhizo module build LOCK --name N --version V [--twice] [--import
+  M,...] [--out DIR]`**:
+  - writes the lockfile into the builder's files (`/build/lock.txt`) and
+    starts it with `SOURCE_DATE_EPOCH` fixed and `PYTHONHASHSEED=0`;
+  - the installer compiles what it installed with `py_compile` in
+    `unchecked-hash` mode, so the `.pyc` files depend on the sources
+    alone and the tree digest covers them;
+  - after the install it imports the modules `--import` names (the
+    warm-up, recorded in the manifest as `warm_up`), then prints `ready`;
+  - with `--twice` it runs two independent builders, each in a domain of
+    its own with its own token, and refuses to go on when their tree
+    digests differ;
+  - it freezes the first builder, saves it and kills every builder's
+    domain;
+  - it writes the unsigned `N-V.rzmod` into `DIR` (default: the current
+    directory), whose manifest holds `name`, `version`, `arch`,
+    `egress_request = "none"`, `lockfile_digest`, `tree_digest`,
+    `warm_up` and `builds` (1, or 2 with `--twice`).
+- **`rhizo module review FILE`** shows the manifest, the pinned packages
+  with their versions and hashes (from the lockfile kept in the module's
+  files), the file's size, the egress it requests and the files installed
+  under `site-packages`, read on the host from the snapshot's files.
+- **`rhizo module approve FILE`** signs the file with the operator's
+  module key (D4a: the key file or the signing command) and copies it and
+  its `.minisig` into the catalogue directory; `rhizo module load` then
+  accepts it. Both are audit records.
 
 ## D5a. The package proxy (`rhizo proxy`)
 
