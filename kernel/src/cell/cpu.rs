@@ -40,8 +40,11 @@ impl Host {
     /// (`run --cpu-profile`, design D2), or says why this CPU cannot keep
     /// it. `None` if there is no such cell.
     #[cfg_attr(
-        not(any(feature = "ktest", feature = "control")),
-        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
+        not(feature = "ktest"),
+        allow(
+            dead_code,
+            reason = "used by in-kernel tests; `run --cpu-profile` (task 4.2) adds the control kernel"
+        )
     )]
     pub fn set_cpu_profile(&mut self, id: u32, name: Name) -> Option<Result<(), String>> {
         let made = profile(Seen::resolve(name, user::MACHINE, user::cpu_features()));
