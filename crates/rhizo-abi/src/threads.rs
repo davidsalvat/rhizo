@@ -161,6 +161,7 @@ pub(crate) fn exit_thread<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S>(
         return;
     };
     cx.frames.credit(THREAD_BYTES);
+    crate::signals::thread_gone(cell, cx.frames, gone.tid);
     if gone.clear_tid != 0 && cx.write(gone.clear_tid, &0u32.to_le_bytes()).is_ok() {
         cell.threads.wake(gone.clear_tid, u32::MAX, 1);
     }

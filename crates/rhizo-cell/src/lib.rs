@@ -11,6 +11,7 @@ pub mod elf;
 pub mod images;
 pub mod memory;
 pub mod quota;
+pub mod signals;
 pub mod space;
 pub mod threads;
 pub mod words;
@@ -153,6 +154,10 @@ pub struct Cell {
     /// What it may learn of the CPU (change `add-cpu-profile`): kept by
     /// every cell made from it and recorded in its snapshots.
     pub cpu: cpu::Profile,
+    /// Its signal state (change `add-signals`, design D2): `None` until it
+    /// first changes an action or a mask, sets an alternate stack, arms its
+    /// timer or is sent a signal it does not ignore.
+    pub signals: Option<alloc::boxed::Box<signals::Signals>>,
 }
 
 impl Cell {
@@ -179,6 +184,7 @@ impl Cell {
             generation: 0,
             exposed: false,
             cpu: cpu::Profile::HOST,
+            signals: None,
         }
     }
 

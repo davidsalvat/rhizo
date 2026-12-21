@@ -125,7 +125,8 @@ Commands:
   grant cell <id> --to <holder> --rights <r,..> --label <name>
                              Give running cell <holder> a handle on cell
                              <id> as /run/rhizo/cell/<name>; rights:
-                             observe, input, message, control
+                             observe, input, message, control,
+                             signal (protocol 6)
   grant channel <a> <b> --label <name> [--rights <r,..>]
                              Make a channel between running cells <a> and
                              <b>, each holding one end as
@@ -878,6 +879,7 @@ fn rights(kind: &str, value: &str) -> Result<u16, String> {
             ("input", INPUT),
             ("message", MESSAGE),
             ("control", CONTROL),
+            ("signal", SIGNAL),
         ],
         "accelerator" => &[("infer", INFER), ("compute", COMPUTE), ("stats", STATS)],
         _ => &[("send", SEND), ("receive", RECEIVE), ("carry", CARRY)],
@@ -2232,6 +2234,12 @@ mod tests {
             panic!("not a grant");
         };
         assert_eq!(r, rights::SEND | rights::CARRY);
+        let Command::Grant { rights: r, .. } =
+            command("grant cell 4 --to 7 --rights signal --label peer")
+        else {
+            panic!("not a grant");
+        };
+        assert_eq!(r, rights::SIGNAL, "change `add-signals`");
         // An accelerator's reserves what `run --accel` would unless told.
         assert_eq!(
             command("grant accel 1 --to 7 --rights infer,stats --label chat"),

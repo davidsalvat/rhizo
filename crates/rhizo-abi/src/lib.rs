@@ -14,11 +14,13 @@ mod files;
 mod packets;
 mod pages;
 mod poll;
+mod signals;
 mod sockets;
 mod threads;
 
 pub use exec::{ExecError, exec};
 pub use pages::{FilePages, PUBLIC, PageCache, Share, own_copy};
+pub use signals::frame;
 
 use core::fmt;
 use rhizo_cell::memory::{self, Pager};
@@ -109,6 +111,10 @@ enum Sys {
     Fchmod,
     Fchmodat,
     Sigaltstack,
+    RtSigpending,
+    Kill,
+    Tkill,
+    Tgkill,
     Madvise,
     Futex,
     Fstat,
@@ -223,6 +229,10 @@ impl Arch {
             (Arch::Aarch64, 52) | (Arch::X86_64, 91) => Fchmod,
             (Arch::Aarch64, 53) | (Arch::X86_64, 268) => Fchmodat,
             (Arch::Aarch64, 132) | (Arch::X86_64, 131) => Sigaltstack,
+            (Arch::Aarch64, 136) | (Arch::X86_64, 127) => RtSigpending,
+            (Arch::Aarch64, 129) | (Arch::X86_64, 62) => Kill,
+            (Arch::Aarch64, 130) | (Arch::X86_64, 200) => Tkill,
+            (Arch::Aarch64, 131) | (Arch::X86_64, 234) => Tgkill,
             (Arch::Aarch64, 233) | (Arch::X86_64, 28) => Madvise,
             (Arch::Aarch64, 98) | (Arch::X86_64, 202) => Futex,
             (Arch::Aarch64, 80) | (Arch::X86_64, 5) => Fstat,
@@ -426,6 +436,9 @@ pub enum Outcome {
     Block,
     /// The cell exited with this status (0–255).
     Exit(i32),
+    /// Return to the cell once the kernel delivered the signals now
+    /// deliverable to its threads (change `add-signals`, design D4).
+    Signal,
 }
 
 pub use rhizo_cell::memory::NoPager;
@@ -788,9 +801,12 @@ impl Abi {
             // Declined on purpose, as `rseq`: libuv falls back to `epoll`.
             Some(Sys::IoUringSetup) => -ENOSYS,
             Some(Sys::Getrandom) => getrandom(cx, a[0], a[1]),
-            // Signals are not delivered yet: accept, report no previous state.
-            Some(Sys::RtSigaction) => zero_out(cx, a[2], 32),
-            Some(Sys::RtSigprocmask) => zero_out(cx, a[2], a[3].min(128)),
+            Some(Sys::RtSigaction) => signals::rt_sigaction(cell, cx, self.arch == Arch::X86_64, a),
+            Some(Sys::RtSigprocmask) => return signals::rt_sigprocmask(cell, cx, a),
+            Some(Sys::RtSigpending) => signals::rt_sigpending(cell, cx, a[0], a[1]),
+            Some(Sys::Kill) => return signals::kill(cell, cx, a[0], a[1]),
+            Some(Sys::Tkill) => return signals::tgkill(cell, cx, None, a[0], a[1]),
+            Some(Sys::Tgkill) => return signals::tgkill(cell, cx, Some(a[0]), a[1], a[2]),
             Some(Sys::Ioctl) => files::ioctl(cx, a[0], a[1], a[2]),
             Some(Sys::ArchPrctl) => arch_prctl(cell, cx, a[0], a[1]),
             Some(Sys::Mprotect) => mprotect(cell, cx, a[0], a[1], a[2]),
@@ -828,7 +844,9 @@ impl Abi {
             Some(Sys::Chmod) => files::fchmodat(cx, AT_FDCWD, a[0]),
             Some(Sys::Fchmodat) => files::fchmodat(cx, a[0], a[1]),
             Some(Sys::Fchmod) => cx.fs.fstat(a[0] as u32).map_or_else(files::err, |_| 0),
-            Some(Sys::Sigaltstack) => 0,
+            Some(Sys::Sigaltstack) => {
+                signals::sigaltstack(cell, cx, self.arch == Arch::X86_64, a[0], a[1])
+            }
             Some(Sys::Madvise) => madvise(cx, a[0], a[1], a[2]),
             Some(Sys::Futex) => match threads::futex(cell, cx, a) {
                 Some(result) => result,
@@ -1353,17 +1371,6 @@ fn put<F: EntryFormat, M: PhysicalMemory, T, A, S>(
         Ok(()) => 0,
         Err(_) => -EFAULT,
     }
-}
-
-fn zero_out<F: EntryFormat, M: PhysicalMemory, T, A, S>(
-    cx: &mut Context<'_, F, M, T, A, S>,
-    addr: u64,
-    len: u64,
-) -> i64 {
-    if addr == 0 {
-        return 0;
-    }
-    put(cx, addr, &[0; 128][..len.min(128) as usize])
 }
 
 fn uname<F: EntryFormat, M: PhysicalMemory, T, A, S>(

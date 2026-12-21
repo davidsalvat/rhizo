@@ -1,0 +1,534 @@
+//! A cell's signal state as plain data (change `add-signals`, design D2):
+//! actions, pending sets, the queue of real-time signals and each thread's
+//! mask and alternate stack. `rhizo-abi` gives it its system calls and the
+//! kernel delivers from it; nothing here knows the ABI, so snapshots encode
+//! it as it is.
+//!
+//! Signal `n` (1 to [`NSIG`]) is bit `n - 1` of a set, as in Linux's
+//! `sigset_t`.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+/// Number of signals.
+pub const NSIG: u8 = 64;
+/// Most real-time signals queued on a cell (design D8; `EAGAIN` past it).
+pub const RT_QUEUED_MAX: usize = 64;
+/// The first real-time signal (`SIGRTMIN` of the kernel).
+pub const SIGRTMIN: u8 = 32;
+
+pub const SIGHUP: u8 = 1;
+pub const SIGINT: u8 = 2;
+pub const SIGQUIT: u8 = 3;
+pub const SIGILL: u8 = 4;
+pub const SIGTRAP: u8 = 5;
+pub const SIGABRT: u8 = 6;
+pub const SIGBUS: u8 = 7;
+pub const SIGFPE: u8 = 8;
+pub const SIGKILL: u8 = 9;
+pub const SIGUSR1: u8 = 10;
+pub const SIGSEGV: u8 = 11;
+pub const SIGUSR2: u8 = 12;
+pub const SIGPIPE: u8 = 13;
+pub const SIGALRM: u8 = 14;
+pub const SIGTERM: u8 = 15;
+pub const SIGCHLD: u8 = 17;
+pub const SIGCONT: u8 = 18;
+pub const SIGSTOP: u8 = 19;
+pub const SIGTSTP: u8 = 20;
+pub const SIGTTIN: u8 = 21;
+pub const SIGTTOU: u8 = 22;
+pub const SIGURG: u8 = 23;
+pub const SIGWINCH: u8 = 28;
+
+/// `SIG_DFL`, the default action.
+pub const SIG_DFL: u64 = 0;
+/// `SIG_IGN`, ignore the signal.
+pub const SIG_IGN: u64 = 1;
+
+/// The set holding signal `sig` alone.
+pub const fn bit(sig: u8) -> u64 {
+    1 << (sig - 1)
+}
+
+/// Signals no mask blocks and no action changes.
+pub const UNBLOCKABLE: u64 = bit(SIGKILL) | bit(SIGSTOP);
+
+/// Whether `sig` is a signal number (1 to [`NSIG`]).
+pub const fn valid(sig: u8) -> bool {
+    sig >= 1 && sig <= NSIG
+}
+
+/// Whether `sig` is a real-time signal: queued, never coalesced.
+pub const fn realtime(sig: u8) -> bool {
+    sig >= SIGRTMIN
+}
+
+/// Whether the default action of `sig` is to ignore it (design D7): the
+/// signals whose Linux default is to ignore, stop or continue; every other
+/// one ends the cell.
+pub const fn ignored_by_default(sig: u8) -> bool {
+    matches!(
+        sig,
+        SIGCHLD | SIGCONT | SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU | SIGURG | SIGWINCH
+    )
+}
+
+/// What a signal does when delivered (Linux's `struct kernel_sigaction`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Action {
+    /// `SIG_DFL`, `SIG_IGN` or the handler's address.
+    pub handler: u64,
+    /// `SA_*` flags.
+    pub flags: u64,
+    /// Where the handler returns (`SA_RESTORER`), 0 for none.
+    pub restorer: u64,
+    /// Signals blocked while the handler runs.
+    pub mask: u64,
+}
+
+impl Action {
+    /// Whether delivering `sig` with this action does nothing.
+    pub const fn ignores(&self, sig: u8) -> bool {
+        self.handler == SIG_IGN || (self.handler == SIG_DFL && ignored_by_default(sig))
+    }
+}
+
+/// What `siginfo_t` says of one signal besides its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Info {
+    /// `si_code`.
+    pub code: i32,
+    /// `si_pid`: the sender's number in the target's domain, 0 otherwise.
+    pub pid: u32,
+    /// `si_addr` of a fault, or `si_value` of a queued signal.
+    pub addr: u64,
+}
+
+/// A real-time signal waiting with its information.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Queued {
+    pub sig: u8,
+    /// The thread it was sent to, 0 for the cell.
+    pub tid: u32,
+    pub info: Info,
+}
+
+/// An alternate signal stack (`stack_t`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AltStack {
+    pub sp: u64,
+    /// `SS_DISABLE` when there is none.
+    pub flags: u32,
+    pub size: u64,
+}
+
+/// `SS_DISABLE`.
+pub const SS_DISABLE: u32 = 2;
+
+/// The call a thread waits in when a signal can end it in a way of its
+/// own (design D6); other waits are interrupted by their [`Wait`] kind.
+///
+/// [`Wait`]: crate::threads::Wait
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Blocking {
+    /// None of these.
+    #[default]
+    None,
+    /// `nanosleep` or `clock_nanosleep`: where the remaining time goes (0:
+    /// nowhere).
+    Sleep { remaining: u64 },
+    /// `rt_sigsuspend` or `pause`.
+    Suspend,
+    /// `rt_sigtimedwait` for `set`, its `siginfo_t` at `info` (0: none).
+    TimedWait { set: u64, info: u64 },
+}
+
+/// One thread's signal entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadSignals {
+    pub tid: u32,
+    /// Signals it blocks.
+    pub mask: u64,
+    /// Signals sent to it alone (`tgkill`, `tkill`, faults, `SIGPIPE`).
+    pub pending: u64,
+    pub stack: AltStack,
+    /// The mask to put back after a call that waits with a mask of its own
+    /// (`rt_sigsuspend`, `ppoll`, `pselect6`, `epoll_pwait`).
+    pub saved: Option<u64>,
+    pub blocking: Blocking,
+}
+
+impl ThreadSignals {
+    /// The entry of a thread that never touched signals.
+    pub const fn new(tid: u32) -> Self {
+        Self {
+            tid,
+            mask: 0,
+            pending: 0,
+            stack: AltStack {
+                sp: 0,
+                flags: SS_DISABLE,
+                size: 0,
+            },
+            saved: None,
+            blocking: Blocking::None,
+        }
+    }
+}
+
+/// Why a signal could not be made pending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Full {
+    /// The cell already queues [`RT_QUEUED_MAX`] real-time signals.
+    Queue,
+}
+
+/// A cell's signal state (design D2). A cell that never uses signals has
+/// none (`Cell::signals` is `None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signals {
+    actions: [Action; NSIG as usize],
+    /// Standard signals sent to the cell.
+    pub pending: u64,
+    /// The information of each pending standard signal, sent to the cell
+    /// or to one of its threads (the last one sent).
+    pub infos: [Info; SIGRTMIN as usize - 1],
+    /// Real-time signals, in the order sent.
+    pub queued: Vec<Queued>,
+    /// Entries of the threads that touched signals.
+    pub threads: Vec<ThreadSignals>,
+    /// `ITIMER_REAL`'s interval in nanoseconds, 0 for a timer that fires
+    /// once. Its deadline is `Threads::alarm`.
+    pub interval: u64,
+}
+
+impl Default for Signals {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Signals {
+    /// Kernel memory the record takes with no thread entry and no queued
+    /// signal, counted against the cell's memory.
+    pub const BYTES: u64 = size_of::<Self>() as u64;
+    /// Kernel memory each thread entry adds.
+    pub const THREAD_BYTES: u64 = size_of::<ThreadSignals>() as u64;
+    /// Kernel memory each queued real-time signal adds.
+    pub const QUEUED_BYTES: u64 = size_of::<Queued>() as u64;
+
+    /// Every action the default, nothing pending.
+    pub fn new() -> Self {
+        Self {
+            actions: [Action::default(); NSIG as usize],
+            pending: 0,
+            infos: [Info::default(); SIGRTMIN as usize - 1],
+            queued: Vec::new(),
+            threads: Vec::new(),
+            interval: 0,
+        }
+    }
+
+    /// A new record on the heap.
+    pub fn boxed() -> Box<Self> {
+        Box::new(Self::new())
+    }
+
+    /// Kernel memory the record takes now.
+    pub fn bytes(&self) -> u64 {
+        Self::BYTES
+            + self.threads.len() as u64 * Self::THREAD_BYTES
+            + self.queued.len() as u64 * Self::QUEUED_BYTES
+    }
+
+    /// The action of `sig` (a valid number).
+    pub fn action(&self, sig: u8) -> Action {
+        self.actions[usize::from(sig - 1)]
+    }
+
+    /// Sets the action of `sig`; returns the old one. `None` for `SIGKILL`,
+    /// `SIGSTOP` and numbers outside 1 to [`NSIG`].
+    pub fn set_action(&mut self, sig: u8, action: Action) -> Option<Action> {
+        if !valid(sig) || bit(sig) & UNBLOCKABLE != 0 {
+            return None;
+        }
+        let slot = &mut self.actions[usize::from(sig - 1)];
+        let old = *slot;
+        *slot = Action {
+            mask: action.mask & !UNBLOCKABLE,
+            ..action
+        };
+        // An action that now ignores drops what is pending of it, as on
+        // Linux.
+        if slot.ignores(sig) {
+            self.discard(sig);
+        }
+        Some(old)
+    }
+
+    /// Drops every pending `sig`, of the cell and of its threads.
+    fn discard(&mut self, sig: u8) {
+        self.pending &= !bit(sig);
+        for t in &mut self.threads {
+            t.pending &= !bit(sig);
+        }
+        self.queued.retain(|q| q.sig != sig);
+    }
+
+    /// The entry of thread `tid`, if it has one.
+    pub fn thread(&self, tid: u32) -> Option<&ThreadSignals> {
+        self.threads.iter().find(|t| t.tid == tid)
+    }
+
+    /// The mask of thread `tid` (0 without an entry).
+    pub fn mask(&self, tid: u32) -> u64 {
+        self.thread(tid).map_or(0, |t| t.mask)
+    }
+
+    /// The entry of thread `tid`, made if it has none (the caller counts
+    /// [`THREAD_BYTES`](Self::THREAD_BYTES) for it).
+    pub fn thread_mut(&mut self, tid: u32) -> &mut ThreadSignals {
+        let i = match self.threads.iter().position(|t| t.tid == tid) {
+            Some(i) => i,
+            None => {
+                self.threads.push(ThreadSignals::new(tid));
+                self.threads.len() - 1
+            }
+        };
+        &mut self.threads[i]
+    }
+
+    /// Drops the entry of a thread that exited, and the real-time signals
+    /// queued for it alone (lost with it, as on Linux); returns the kernel
+    /// memory this frees.
+    pub fn remove_thread(&mut self, tid: u32) -> u64 {
+        let before = self.bytes();
+        self.threads.retain(|t| t.tid != tid);
+        self.queued.retain(|q| q.tid != tid);
+        before - self.bytes()
+    }
+
+    /// Makes `sig` pending on the cell (`tid` 0) or on thread `tid`, with
+    /// `info`. Standard signals coalesce: one already pending stays, with
+    /// the newer information. Ignored signals are dropped. Returns whether
+    /// a signal was added (`Ok(false)`: ignored or coalesced).
+    pub fn post(&mut self, sig: u8, tid: u32, info: Info) -> Result<bool, Full> {
+        debug_assert!(valid(sig));
+        if self.action(sig).ignores(sig) && bit(sig) & UNBLOCKABLE == 0 {
+            return Ok(false);
+        }
+        if realtime(sig) {
+            if self.queued.len() >= RT_QUEUED_MAX {
+                return Err(Full::Queue);
+            }
+            self.queued.push(Queued { sig, tid, info });
+            return Ok(true);
+        }
+        self.infos[usize::from(sig - 1)] = info;
+        let set = if tid == 0 {
+            &mut self.pending
+        } else {
+            &mut self.thread_mut(tid).pending
+        };
+        let new = *set & bit(sig) == 0;
+        *set |= bit(sig);
+        Ok(new)
+    }
+
+    /// The signals pending for thread `tid`: its own and the cell's,
+    /// blocked ones included (what `rt_sigpending` reports before masking).
+    pub fn pending_for(&self, tid: u32) -> u64 {
+        let own = self.thread(tid).map_or(0, |t| t.pending);
+        let queued = self
+            .queued
+            .iter()
+            .filter(|q| q.tid == 0 || q.tid == tid)
+            .fold(0, |s, q| s | bit(q.sig));
+        self.pending | own | queued
+    }
+
+    /// The lowest signal thread `tid` can take now (pending for it and not
+    /// blocked), if any.
+    pub fn deliverable(&self, tid: u32) -> Option<u8> {
+        let set = self.pending_for(tid) & !(self.mask(tid) & !UNBLOCKABLE);
+        (set != 0).then(|| set.trailing_zeros() as u8 + 1)
+    }
+
+    /// Takes pending `sig` for thread `tid`: its own first, then the
+    /// cell's; returns its information, `None` if it is not pending for it.
+    pub fn take(&mut self, tid: u32, sig: u8) -> Option<Info> {
+        if realtime(sig) {
+            let i = self
+                .queued
+                .iter()
+                .position(|q| q.sig == sig && (q.tid == 0 || q.tid == tid))?;
+            return Some(self.queued.remove(i).info);
+        }
+        let own = self
+            .threads
+            .iter_mut()
+            .find(|t| t.tid == tid && t.pending & bit(sig) != 0);
+        if let Some(t) = own {
+            t.pending &= !bit(sig);
+        } else if self.pending & bit(sig) != 0 {
+            self.pending &= !bit(sig);
+        } else {
+            return None;
+        }
+        Some(self.infos[usize::from(sig - 1)])
+    }
+
+    /// The thread a signal sent to the cell goes to (design D4): `current`
+    /// if it does not block `sig`, else the first of `order` that does not;
+    /// `None` if they all block it.
+    pub fn choose(&self, sig: u8, current: u32, order: impl Iterator<Item = u32>) -> Option<u32> {
+        let free = |tid: u32| self.mask(tid) & bit(sig) & !UNBLOCKABLE == 0;
+        if free(current) {
+            return Some(current);
+        }
+        order.into_iter().find(|&t| free(t))
+    }
+
+    /// Whether the record holds nothing a default record does not: no
+    /// action changed, nothing pending, no thread entry, no timer interval.
+    pub fn is_default(&self) -> bool {
+        *self == Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn from(pid: u32) -> Info {
+        Info {
+            code: 0,
+            pid,
+            addr: 0,
+        }
+    }
+
+    fn handler() -> Action {
+        Action {
+            handler: 0x40_1000,
+            ..Action::default()
+        }
+    }
+
+    #[test]
+    fn signals_standard_ones_coalesce() {
+        let mut s = Signals::new();
+        s.set_action(SIGUSR1, handler()).unwrap();
+        assert_eq!(s.post(SIGUSR1, 0, from(3)), Ok(true));
+        assert_eq!(s.post(SIGUSR1, 0, from(4)), Ok(false), "coalesced");
+        assert_eq!(s.post(SIGUSR1, 0, from(5)), Ok(false));
+        assert_eq!(s.take(1, SIGUSR1), Some(from(5)), "the newest information");
+        assert_eq!(s.take(1, SIGUSR1), None, "once");
+    }
+
+    #[test]
+    fn signals_realtime_queue_is_bounded() {
+        let mut s = Signals::new();
+        for i in 0..RT_QUEUED_MAX {
+            assert_eq!(
+                s.post(SIGRTMIN + (i % 8) as u8, 0, from(i as u32)),
+                Ok(true)
+            );
+        }
+        assert_eq!(s.post(SIGRTMIN, 0, from(99)), Err(Full::Queue));
+        assert_eq!(
+            s.bytes(),
+            Signals::BYTES + RT_QUEUED_MAX as u64 * Signals::QUEUED_BYTES
+        );
+        // Queued in order, each with its own information.
+        assert_eq!(s.take(1, SIGRTMIN), Some(from(0)));
+        assert_eq!(s.take(1, SIGRTMIN), Some(from(8)));
+        assert_eq!(s.post(SIGRTMIN, 0, from(99)), Ok(true), "room again");
+    }
+
+    #[test]
+    fn signals_kill_and_stop_keep_their_action_and_are_never_blocked() {
+        let mut s = Signals::new();
+        assert_eq!(s.set_action(SIGKILL, handler()), None);
+        assert_eq!(s.set_action(SIGSTOP, handler()), None);
+        assert_eq!(s.set_action(0, handler()), None);
+        assert_eq!(s.set_action(65, handler()), None);
+        s.thread_mut(1).mask = u64::MAX;
+        s.post(SIGKILL, 0, from(0)).unwrap();
+        assert_eq!(s.deliverable(1), Some(SIGKILL));
+        let old = s.set_action(
+            SIGUSR1,
+            Action {
+                mask: u64::MAX,
+                ..handler()
+            },
+        );
+        assert_eq!(old, Some(Action::default()));
+        assert_eq!(s.action(SIGUSR1).mask, !UNBLOCKABLE);
+    }
+
+    #[test]
+    fn signals_ignored_ones_are_dropped() {
+        let mut s = Signals::new();
+        assert_eq!(s.post(SIGCHLD, 0, from(1)), Ok(false), "ignored by default");
+        s.thread_mut(1).mask = bit(SIGUSR1);
+        s.post(SIGUSR1, 0, from(1)).unwrap();
+        assert_eq!(s.deliverable(1), None, "blocked");
+        assert_eq!(s.pending_for(1), bit(SIGUSR1));
+        s.set_action(
+            SIGUSR1,
+            Action {
+                handler: SIG_IGN,
+                ..Action::default()
+            },
+        );
+        assert_eq!(s.pending_for(1), 0, "ignoring drops it");
+    }
+
+    #[test]
+    fn signals_thread_directed_ones_reach_their_thread_only() {
+        let mut s = Signals::new();
+        s.set_action(SIGUSR2, handler()).unwrap();
+        s.post(SIGUSR2, 7, from(1)).unwrap();
+        assert_eq!(s.deliverable(8), None);
+        assert_eq!(s.deliverable(7), Some(SIGUSR2));
+        assert_eq!(s.take(8, SIGUSR2), None);
+        assert!(s.take(7, SIGUSR2).is_some());
+        // The lowest number first.
+        s.post(SIGTERM, 0, from(1)).unwrap();
+        s.post(SIGUSR2, 0, from(1)).unwrap();
+        assert_eq!(s.deliverable(7), Some(SIGUSR2));
+    }
+
+    #[test]
+    fn signals_go_to_a_thread_that_does_not_block_them() {
+        let mut s = Signals::new();
+        s.thread_mut(1).mask = bit(SIGUSR1);
+        s.thread_mut(2).mask = bit(SIGUSR1);
+        assert_eq!(s.choose(SIGUSR1, 1, [2, 3].into_iter()), Some(3));
+        assert_eq!(s.choose(SIGUSR2, 1, [2, 3].into_iter()), Some(1));
+        assert_eq!(s.choose(SIGUSR1, 1, [2].into_iter()), None);
+        assert_eq!(s.choose(SIGKILL, 1, [2].into_iter()), Some(1));
+    }
+
+    #[test]
+    fn signals_record_grows_with_its_threads() {
+        let mut s = Signals::new();
+        assert!(s.is_default());
+        s.thread_mut(4).mask = 1;
+        s.thread_mut(4).mask |= 2;
+        assert_eq!(s.bytes(), Signals::BYTES + Signals::THREAD_BYTES);
+        s.post(SIGRTMIN, 4, from(1)).unwrap();
+        assert_eq!(
+            s.remove_thread(4),
+            Signals::THREAD_BYTES + Signals::QUEUED_BYTES
+        );
+        assert_eq!(
+            s.bytes(),
+            Signals::BYTES,
+            "its entry and queued signal gone"
+        );
+        assert_eq!(s.remove_thread(4), 0);
+    }
+}

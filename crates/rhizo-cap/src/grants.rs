@@ -48,6 +48,9 @@ impl Rights {
     pub const READ: Self = Self(1 << 10);
     /// View: change the shared files.
     pub const WRITE: Self = Self(1 << 11);
+    /// Cell: send it signals, `SIGKILL` included, and nothing else (change
+    /// `add-signals`, design D1).
+    pub const SIGNAL: Self = Self(1 << 12);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -104,7 +107,8 @@ impl Object {
             Object::Cell(_) => Rights::OBSERVE
                 .union(Rights::INPUT)
                 .union(Rights::MESSAGE)
-                .union(Rights::CONTROL),
+                .union(Rights::CONTROL)
+                .union(Rights::SIGNAL),
             Object::Endpoint(_) => Rights::SEND.union(Rights::RECEIVE).union(Rights::CARRY),
             Object::Accel(_) => Rights::INFER.union(Rights::COMPUTE).union(Rights::STATS),
             Object::View(_) => Rights::READ.union(Rights::WRITE),
@@ -284,8 +288,9 @@ impl Default for Grants {
 }
 
 /// The flow rights of a cell handle, from the holder to the cell and back
-/// (design D8).
-const TO_CELL: Rights = Rights::INPUT.union(Rights::CONTROL);
+/// (design D8). A signal is a flow to the cell (design D1 of
+/// `add-signals`).
+const TO_CELL: Rights = Rights::INPUT.union(Rights::CONTROL).union(Rights::SIGNAL);
 const FROM_CELL: Rights = Rights::OBSERVE.union(Rights::CONTROL);
 
 impl Grants {

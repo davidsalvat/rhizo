@@ -1489,3 +1489,68 @@ proptest! {
         }
     }
 }
+
+/// Change `add-signals`, design D1: the signal right is a cell right and a
+/// flow to the cell. It is derived, passed over a channel and revoked like
+/// any right, and a grant of it is held to the exposure ceiling.
+#[test]
+fn signal_right() {
+    let mut t = root();
+    child(&mut t, 2, 1, Egress::None, Egress::None);
+    child(&mut t, 3, 1, Egress::None, Egress::None);
+    child(&mut t, 4, 1, Egress::Full, Egress::Full);
+    assert!(Object::Cell(3).rights().contains(Rights::SIGNAL));
+    assert!(!Object::Endpoint(0).rights().any(Rights::SIGNAL));
+    let mut ch = Channels::new();
+    let mut g = Grants::new();
+    let h = Actor::Host;
+    let signal = g
+        .grant(&t, &ch, h, Object::Cell(3), ask(Rights::SIGNAL, 2))
+        .unwrap();
+    assert!(g.holds(2, Object::Cell(3), Rights::SIGNAL));
+    assert!(
+        !g.holds(2, Object::Cell(3), Rights::CONTROL),
+        "nothing else"
+    );
+    // Derived: never more.
+    assert_eq!(
+        g.derive(
+            &t,
+            2,
+            signal,
+            ask(Rights::SIGNAL | Rights::INPUT, 2),
+            &no_use
+        ),
+        Err(Error::Denied)
+    );
+    let mine = g
+        .derive(&t, 2, signal, ask(Rights::SIGNAL, 2), &no_use)
+        .unwrap();
+    // Passed over a channel.
+    let c = ch.create(&t, Actor::Cell(1), &none).unwrap();
+    let [e0, e1] = Channels::endpoints(c);
+    let all = Rights::SEND | Rights::RECEIVE | Rights::CARRY;
+    let over = g
+        .grant(&t, &ch, Actor::Cell(1), Object::Endpoint(e0), ask(all, 2))
+        .unwrap();
+    g.grant(&t, &ch, Actor::Cell(1), Object::Endpoint(e1), ask(all, 3))
+        .unwrap();
+    let passed = g
+        .transfer(&t, 2, mine, over, ask(Rights::SIGNAL, 3), &no_use)
+        .unwrap();
+    assert!(g.holds(3, Object::Cell(3), Rights::SIGNAL));
+    // Revoked with what was derived from it.
+    let mut gone = Vec::new();
+    g.revoke(&t, h, signal, &mut collect(&mut gone)).unwrap();
+    assert!(gone.contains(&passed) && gone.contains(&mine));
+    assert!(!g.holds(3, Object::Cell(3), Rights::SIGNAL));
+    // A flow to the cell: from a cell without egress to one with egress,
+    // refused as input is; the other way, nothing leaves.
+    assert_eq!(
+        g.grant(&t, &ch, h, Object::Cell(4), ask(Rights::SIGNAL, 2)),
+        Err(Error::Denied)
+    );
+    g.grant(&t, &ch, h, Object::Cell(2), ask(Rights::SIGNAL, 4))
+        .unwrap();
+    g.check(&t, &ch).unwrap();
+}

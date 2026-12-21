@@ -922,6 +922,7 @@ fn grant_text(row: &rhizo_control::GrantInfo) -> String {
         ("input", INPUT),
         ("message", MESSAGE),
         ("control", CONTROL),
+        ("signal", SIGNAL),
         ("send", SEND),
         ("receive", RECEIVE),
         ("carry", CARRY),

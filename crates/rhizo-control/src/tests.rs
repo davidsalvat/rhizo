@@ -1660,10 +1660,12 @@ fn grant() -> impl Strategy<Value = Request> {
                 true => Grantable::Channel(of),
                 false => Grantable::Cell(of),
             };
+            // Rights version 5 can say: the signal right is version 6's
+            // (`signal_right`).
             Request::Grant {
                 to,
                 object,
-                rights: bits & object.rights(),
+                rights: bits & object.rights() & !rights::SIGNAL,
                 label,
             }
         })
@@ -1729,11 +1731,12 @@ fn grant_rows() -> impl Strategy<Value = Body> {
                         true => Held::Endpoint(of),
                         false => Held::Cell(of),
                     };
+                    // Rights version 5 can say (`signal_right`).
                     GrantInfo {
                         id,
                         holder,
                         object,
-                        rights: bits & object.rights(),
+                        rights: bits & object.rights() & !rights::SIGNAL,
                         label,
                         grantor,
                         parent,
@@ -2283,4 +2286,60 @@ fn lockfile_requests_stay_in_version_6() {
     let mut cut = found[0].clone();
     cut.payload.pop();
     assert_eq!(Message::decode(&cut), Err(Error::Malformed));
+}
+
+/// Change `add-signals`, task 1.4: the signal right is a cell right of
+/// version 6. A version-5 frame cannot grant it, and a version-5 listing
+/// does not show it.
+#[test]
+fn signal_right() {
+    let grant = Request::Grant {
+        to: 7,
+        object: Grantable::Cell(3),
+        rights: rights::SIGNAL,
+        label: b"peer".to_vec(),
+    };
+    let found = frames(&grant.encode(1));
+    assert_eq!(Request::decode(&found[0]), Ok(grant.clone()));
+    assert_eq!(grant.encode_as(PREVIOUS, 1), Err(Error::Version));
+    let mut old = found[0].clone();
+    old.version = PREVIOUS;
+    assert_eq!(Request::decode(&old), Err(Error::Malformed));
+    let on_channel = Request::Grant {
+        to: 7,
+        object: Grantable::Channel(3),
+        rights: rights::SIGNAL,
+        label: b"peer".to_vec(),
+    };
+    assert_eq!(
+        Request::decode(&frames(&on_channel.encode(1))[0]),
+        Err(Error::Malformed),
+        "a cell's right on a channel"
+    );
+    let row = GrantInfo {
+        id: 1,
+        holder: 2,
+        object: Held::Cell(3),
+        rights: rights::SIGNAL | rights::OBSERVE,
+        label: b"peer".to_vec(),
+        grantor: 0,
+        parent: None,
+    };
+    let reply = Message::Done {
+        ns: 1,
+        body: Body::Grants(vec![row.clone()]),
+    };
+    assert_eq!(
+        Message::decode(&frames(&reply.encode(3))[0]),
+        Ok(reply.clone())
+    );
+    let old = Message::decode(&host_frames(&reply.encode_as(PREVIOUS, 3))[0]).unwrap();
+    let shown = Message::Done {
+        ns: 1,
+        body: Body::Grants(vec![GrantInfo {
+            rights: rights::OBSERVE,
+            ..row
+        }]),
+    };
+    assert_eq!(old, shown, "version 5 does not name it");
 }

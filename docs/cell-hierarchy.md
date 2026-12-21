@@ -149,7 +149,7 @@ from its parent's budget when it is created, and come back when it ends.
 
 | Object | Rights |
 |---|---|
-| A cell | observe, input, message, control |
+| A cell | observe, input, message, control, signal |
 | A channel endpoint | send, receive, carry |
 | A view | read, write |
 
