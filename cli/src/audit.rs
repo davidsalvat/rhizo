@@ -315,9 +315,19 @@ impl Line {
 /// Every line of the log, oldest first.
 fn lines(dir: &Path) -> Result<Vec<Line>, String> {
     let mut out = Vec::new();
-    for path in files(dir) {
-        let text = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let file = name(&path);
+    let files = files(dir);
+    for (k, path) in files.iter().enumerate() {
+        let mut text =
+            fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if k + 1 == files.len() {
+            // A line without its newline at the very end is still being
+            // appended (`Log::line` writes a line and its newline at once):
+            // it is not read yet. A newline removed from the last line still
+            // shows, as `audit/head` then names no line that was read.
+            let whole = text.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            text.truncate(whole);
+        }
+        let file = name(path);
         for (k, raw) in text.split(|&b| b == b'\n').enumerate() {
             if raw.is_empty() {
                 continue;
@@ -346,12 +356,25 @@ pub struct Report {
 
 /// Walks the chain of the log in `dir`.
 pub fn verify(dir: &Path) -> Result<Report, String> {
+    // The head before the lines: the background server may append while
+    // this reads, and it writes a line before the head that names it. So
+    // the line a head read first names is in the files read after it, and
+    // lines past it are newer appends, chained like the rest.
+    let head = fs::read_to_string(dir.join("head")).ok();
+    walk(dir, head.as_deref())
+}
+
+/// Walks the chain of the log in `dir`, its end at the line `head` (as
+/// `audit/head` holds it) names.
+fn walk(dir: &Path, head: Option<&str>) -> Result<Report, String> {
     let lines = lines(dir)?;
     let mut report = Report::default();
     let mut prev = ZERO;
     let mut boot: Option<u64> = None;
     let mut seq: Option<u64> = None;
     let mut before: Option<&Line> = None;
+    let head = head.map(str::trim);
+    let mut named = false;
     for line in &lines {
         let Some(value) = &line.value else {
             report
@@ -408,22 +431,15 @@ pub fn verify(dir: &Path) -> Result<Report, String> {
             seq = Some(s);
         }
         prev = sha256(&line.raw);
+        named |= head == Some(format!("{} {}", line.file, hex(&prev)).as_str());
         before = Some(line);
     }
-    match fs::read_to_string(dir.join("head")) {
-        Ok(head) => {
-            let expected = before
-                .map(|b| format!("{} {}", b.file, hex(&prev)))
-                .unwrap_or_default();
-            if head.trim() != expected {
-                report.problems.push(format!(
-                    "the end of the log was removed or its last line edited (head: {})",
-                    head.trim()
-                ));
-            }
-        }
-        Err(_) if lines.is_empty() => {}
-        Err(_) => report.problems.push("audit/head is missing".into()),
+    match head {
+        Some(head) if !named => report.problems.push(format!(
+            "the end of the log was removed or its last line edited (head: {head})"
+        )),
+        None if !lines.is_empty() => report.problems.push("audit/head is missing".into()),
+        _ => {}
     }
     Ok(report)
 }
@@ -741,6 +757,78 @@ mod tests {
         drop(log);
         assert_eq!(files(&dir).len(), 2);
         assert_eq!(verify(&dir).unwrap().problems, Vec::<String>::new());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What `rhizo up` appends while `verify` reads: a record after the
+    /// head verify read, and a line still being written, are no problem;
+    /// a cut end or an edit still is.
+    #[test]
+    fn audit_verify_ignores_records_appended_while_it_reads() {
+        let dir = temp("racing");
+        written(&dir);
+        let mut log = Log::open(&dir, 300).unwrap();
+        log.append(&record(1, Kind::Limits, 7, 0)).unwrap();
+        // The head as `verify` reads it, before the lines.
+        let head = fs::read_to_string(dir.join("head")).unwrap();
+        log.append(&record(2, Kind::Limits, 7, 0)).unwrap();
+        let path = dir.join("audit-000002.jsonl");
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"prev\":\"ab").unwrap();
+        assert_eq!(
+            walk(&dir, Some(&head)).unwrap().problems,
+            Vec::<String>::new()
+        );
+        assert_eq!(verify(&dir).unwrap().problems, Vec::<String>::new());
+        // The line the head names, and the ones after it, cut.
+        let text = fs::read_to_string(&path).unwrap();
+        let kept: Vec<&str> = text.lines().take(1).collect();
+        fs::write(&path, kept.join("\n") + "\n").unwrap();
+        let report = walk(&dir, Some(&head)).unwrap();
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.starts_with("the end of the log")),
+            "{:?}",
+            report.problems
+        );
+        fs::remove_dir_all(&dir).unwrap();
+        // A line before the head's, edited.
+        let dir = temp("racing-edit");
+        written(&dir);
+        let head = fs::read_to_string(dir.join("head")).unwrap();
+        let mut log = Log::open(&dir, 300).unwrap();
+        log.append(&record(1, Kind::Limits, 7, 0)).unwrap();
+        edit(&dir.join("audit-000000.jsonl"), 3, |l| {
+            *l = l.replace("\"cell\":4", "\"cell\":9");
+        });
+        assert_eq!(
+            walk(&dir, Some(&head)).unwrap().problems,
+            ["audit-000000.jsonl:3: edited (the next line's hash does not match it)"]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `verify` run again and again while another thread appends.
+    #[test]
+    fn audit_verify_with_a_concurrent_appender() {
+        let dir = temp("concurrent");
+        let mut log = Log::open(&dir, 100).unwrap();
+        let writer = std::thread::spawn(move || {
+            for seq in 1..=2000 {
+                log.append(&record(seq, Kind::Created, 1, 0)).unwrap();
+            }
+        });
+        while !writer.is_finished() {
+            assert_eq!(verify(&dir).unwrap().problems, Vec::<String>::new());
+        }
+        writer.join().unwrap();
+        let report = verify(&dir).unwrap();
+        assert_eq!(
+            (report.problems, report.records),
+            (Vec::<String>::new(), 2000)
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
