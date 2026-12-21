@@ -565,8 +565,9 @@ engine, the engine's own prefix cache still does its job within a domain.
 
 ### What task 2.3 does (tier 1 shared within a domain)
 
-Proposed to the coordinator, in `kernel/src/cell/accel.rs` and
-`kernel/src/cell/snapshot.rs` only.
+Decided by the coordinator, in `kernel/src/cell/accel.rs` and
+`kernel/src/cell/snapshot.rs` only (a snapshot holding KV pages
+releases its frames through `accel::release_kv`).
 
 - **What is evicted.** The engines the kernel reaches today (the fake,
   llama.cpp on the CPU, hosted models) never evict a session's KV on

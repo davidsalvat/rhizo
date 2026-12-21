@@ -21,8 +21,9 @@
 //! blocks on its endpoint like on any socket (design D5).
 
 use super::*;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use rhizo_accel::frame::{self, Failure, Header, Params, Reply, Request};
+use rhizo_accel::kv::{BlockId, KvBlock, KvIndex};
 use rhizo_accel::turn::{Answer, Turn};
 use rhizo_accel::{Budget, Fingerprint};
 use rhizo_cap::{AccelTerms, Actor, Ask, Error as CapError, Label, Object, Rights};
@@ -830,6 +831,13 @@ impl Host {
         });
     }
 
+    /// Frames the kernel keeps for KV blocks of suspended cells (design
+    /// D7, task 2.3; tests).
+    #[cfg(feature = "ktest")]
+    pub fn kv_kept_frames() -> usize {
+        KEPT.with(|k| k.frames.len())
+    }
+
     /// The sessions open under accelerator handle `grant`, those of its
     /// holder's copies among them.
     #[cfg(feature = "control")]
@@ -1061,9 +1069,166 @@ fn read_blocks(snapshot: &Snapshot, kv: &[u64], tokens: usize) -> VecDeque<Vec<u
         let block = bytes[at..at + len].to_vec();
         covered += block_tokens(&block);
         blocks.push_back(block);
-        at += len;
+        // The next block starts on a page of its own (task 2.3).
+        at += (len as u64).div_ceil(FRAME_SIZE) as usize * FRAME_SIZE as usize;
     }
     blocks
+}
+
+/// Most bytes of a KV block in the cell's frames (design D7, task 2.3).
+const KV_BLOCK_BYTES: usize = 64 << 10;
+
+/// Tier 1 (design D7, task 2.3): the KV blocks in cells' frames by
+/// domain and content, each holding one reference of the kernel's own to
+/// its frames, charged to no cell; and the block each such frame is of.
+struct Kept {
+    index: KvIndex<Vec<u64>>,
+    frames: BTreeMap<u64, (u32, BlockId)>,
+}
+
+static KEPT: Global<Kept> = Global::new(Kept {
+    index: KvIndex::new(),
+    frames: BTreeMap::new(),
+});
+
+/// Whether [`KEPT`] holds a block: a snapshot's frames are looked up only
+/// then.
+static ANY_KEPT: AtomicBool = AtomicBool::new(false);
+
+impl Kept {
+    /// Drops the kernel's reference to each of `blocks` whose frames no
+    /// one else holds any more; what goes with it is freed.
+    fn sweep(&mut self, blocks: impl IntoIterator<Item = (u32, BlockId)>) {
+        for (domain, id) in blocks {
+            let alone = self
+                .index
+                .get(domain, id)
+                .is_some_and(|f| f.iter().all(|&p| !KernelFrames.is_shared(p)));
+            if !alone {
+                continue;
+            }
+            for frames in self.index.release(domain, id) {
+                for phys in frames {
+                    self.frames.remove(&phys);
+                    KernelFrames.free(phys, PageSize::Small);
+                }
+            }
+        }
+        ANY_KEPT.store(!self.index.is_empty(), Ordering::Relaxed);
+    }
+
+    /// Every block, for a [`sweep`](Self::sweep).
+    fn blocks(&self) -> Vec<(u32, BlockId)> {
+        let mut all: Vec<(u32, BlockId)> = self.frames.values().copied().collect();
+        all.dedup();
+        all
+    }
+}
+
+/// [`release_frame`] for a snapshot holding KV pages: the kernel's own
+/// reference to a block goes once no snapshot holds its frames (task 2.3).
+pub(super) fn release_kv(phys: u64, size: PageSize) {
+    release_frame(phys, size);
+    if ANY_KEPT.load(Ordering::Relaxed) {
+        KEPT.with(|k| {
+            let block = k.frames.get(&phys).copied();
+            k.sweep(block);
+        });
+    }
+}
+
+/// Maps `block` (encoded as `bytes`) read-only at `at` in the cell of
+/// `live` (its tables `pt`, its domain `domain`), after block `parent`,
+/// each frame counted in its memory: from the frames its domain keeps for
+/// the same block, or written into new ones the kernel then keeps (design
+/// D7, task 2.3). `None`, with nothing mapped, if the cell's memory does
+/// not hold it.
+fn map_block(
+    live: &Live,
+    pt: &PageTable<Format>,
+    at: u64,
+    domain: u32,
+    parent: Option<BlockId>,
+    block: &KvBlock,
+    bytes: &[u8],
+) -> Option<BlockId> {
+    let len = (bytes.len() as u64).div_ceil(FRAME_SIZE) * FRAME_SIZE;
+    let flags = PageFlags::USER | PageFlags::NO_EXECUTE;
+    let meter = &live.frames;
+    KEPT.with(|k| {
+        let found = k.index.find(domain, &block.model, parent, &block.tokens);
+        let mut frames = match found {
+            Some(id) => k.index.get(domain, id)?.clone(),
+            None => Vec::new(),
+        };
+        let mut page = alloc::vec![0u8; FRAME_SIZE as usize];
+        let mapped = space::map_frames(
+            pt,
+            &mut DirectMap,
+            &mut NewSpace,
+            &mut cell_frames(meter),
+            at,
+            len,
+            flags,
+            &mut |i, mem, cell| {
+                if let Some(&phys) = found.and(frames.get(i as usize)) {
+                    // Counted in full, as a frame a fork shares is.
+                    let used = meter.used().checked_add(1)?;
+                    if used > meter.limit() {
+                        return None;
+                    }
+                    meter.set_used(used);
+                    cell.share(phys);
+                    return Some(phys);
+                }
+                let phys = cell.alloc()?;
+                let from = (i * FRAME_SIZE) as usize;
+                let chunk = &bytes[from..bytes.len().min(from + FRAME_SIZE as usize)];
+                page.fill(0);
+                page[..chunk.len()].copy_from_slice(chunk);
+                mem.write_pages(phys, &page);
+                frames.push(phys);
+                Some(phys)
+            },
+        );
+        if mapped.is_err() {
+            return None;
+        }
+        if let Some(id) = found {
+            return Some(id);
+        }
+        // Mapped, so the index's parent is of the same domain and model.
+        let id = k
+            .index
+            .insert(domain, &block.model, parent, &block.tokens, || {
+                frames.clone()
+            })?;
+        for &phys in &frames {
+            KernelFrames.share(phys);
+            k.frames.insert(phys, (domain, id));
+        }
+        ANY_KEPT.store(true, Ordering::Relaxed);
+        Some(id)
+    })
+}
+
+/// `blocks` (a broker's `Exported` replies) cut into blocks of at most
+/// [`KV_BLOCK_BYTES`] each, in order; none past one that does not decode.
+fn kv_blocks(blocks: &[Vec<u8>]) -> Vec<KvBlock> {
+    let mut out = Vec::new();
+    for bytes in blocks {
+        let Ok(block) = KvBlock::decode(bytes) else {
+            break;
+        };
+        let token = rhizo_accel::kv::data_bytes(&block.layout, 1).map_or(usize::MAX, |b| b + 4);
+        let n = ((KV_BLOCK_BYTES - rhizo_accel::kv::HEADER_LEN) / token)
+            .clamp(1, rhizo_accel::kv::MAX_TOKENS);
+        match block.split(n) {
+            Some(parts) if !parts.is_empty() => out.extend(parts),
+            _ => break,
+        }
+    }
+    out
 }
 
 /// An accelerator handle the host gives a cell loaded from bytes under
@@ -1177,15 +1342,22 @@ impl Host {
     }
 
     /// The records of `saved`, the sessions of `live`: the KV blocks of
-    /// each mapped into its KV range, end to end from a page of its own,
-    /// in frames counted against its memory, while they fit its handle's
-    /// `accel.kv_host`.
+    /// each mapped into its KV range, each from a page of its own, while
+    /// they fit its handle's `accel.kv_host` and the cell's memory, every
+    /// one counted in full (design D7, task 2.3). A block its domain
+    /// already keeps is mapped from the same frames; any other is written
+    /// into new frames the kernel then keeps for the domain.
     fn map_sessions(&mut self, live: &Live, saved: Vec<Saved>) -> Vec<rhizo_snapshot::Session> {
         let sockets: Vec<u32> = live.fs.sockets().collect();
         let pt = PageTable::<Format>::from_root(live.cell.root);
+        let domain = live.cell.domain;
         let mut at = rhizo_cell::KV_BASE;
         let mut used: Vec<(u32, u64)> = Vec::new();
         let mut out = Vec::new();
+        KEPT.with(|k| {
+            let all = k.blocks();
+            k.sweep(all);
+        });
         for s in saved {
             let found = self.with_handles(|net, _, grants| {
                 let x = grants.get(s.grant)?;
@@ -1197,43 +1369,25 @@ impl Host {
             let Some((label, kv_host, socket)) = found else {
                 continue;
             };
-            let bytes: Vec<u8> = s.blocks.concat();
-            let len = (bytes.len() as u64).div_ceil(FRAME_SIZE) * FRAME_SIZE;
-            let held = used.iter().find(|u| u.0 == s.grant).map_or(0, |u| u.1);
-            let fits = len > 0 && held + len <= kv_host && at + len <= rhizo_cell::KV_END;
-            let mapped = fits && {
-                let flags = PageFlags::USER | PageFlags::NO_EXECUTE;
-                let mut page = alloc::vec![0u8; FRAME_SIZE as usize];
-                space::map_frames(
-                    &pt,
-                    &mut DirectMap,
-                    &mut NewSpace,
-                    &mut cell_frames(&live.frames),
-                    at,
-                    len,
-                    flags,
-                    &mut |i, mem, frames| {
-                        let phys = frames.alloc()?;
-                        let from = (i * FRAME_SIZE) as usize;
-                        let chunk = &bytes[from..bytes.len().min(from + FRAME_SIZE as usize)];
-                        page.fill(0);
-                        page[..chunk.len()].copy_from_slice(chunk);
-                        mem.write_pages(phys, &page);
-                        Some(phys)
-                    },
-                )
-                .is_ok()
-            };
-            let kv = match mapped {
-                true => (0..len / FRAME_SIZE).map(|i| at + i * FRAME_SIZE).collect(),
-                false => Vec::new(),
-            };
-            if mapped {
-                match used.iter_mut().find(|u| u.0 == s.grant) {
-                    Some(u) => u.1 += len,
-                    None => used.push((s.grant, len)),
+            let mut held = used.iter().find(|u| u.0 == s.grant).map_or(0, |u| u.1);
+            let mut kv = Vec::new();
+            let mut parent = None;
+            for block in kv_blocks(&s.blocks) {
+                let mut bytes = Vec::new();
+                block.encode(&mut bytes);
+                let len = (bytes.len() as u64).div_ceil(FRAME_SIZE) * FRAME_SIZE;
+                if held + len > kv_host || at + len > rhizo_cell::KV_END {
+                    break;
                 }
-                at += len;
+                let Some(id) = map_block(live, &pt, at, domain, parent, &block, &bytes) else {
+                    break;
+                };
+                kv.extend((0..len / FRAME_SIZE).map(|i| at + i * FRAME_SIZE));
+                (parent, held, at) = (Some(id), held + len, at + len);
+            }
+            match used.iter_mut().find(|u| u.0 == s.grant) {
+                Some(u) => u.1 = held,
+                None => used.push((s.grant, held)),
             }
             out.push(rhizo_snapshot::Session {
                 label,

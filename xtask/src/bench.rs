@@ -748,6 +748,7 @@ fn measure_cells(
     let mut density = None;
     // The most cache writes any run counted, or why none counted.
     let (mut api_writes, mut api_skipped) = (None::<u64>, None);
+    let (mut kv_shared, mut kv_shared_skipped) = (None::<u64>, None);
     // The most tokens any run prefilled again to restore a loaded session,
     // or why none was restored.
     let (mut prefilled, mut prefill_skipped) = (None::<u64>, None);
@@ -902,6 +903,17 @@ fn measure_cells(
                     match parse_api_line(&out.output) {
                         Some(Ok(writes)) => api_writes = api_writes.max(Some(writes)),
                         Some(Err(why)) => api_skipped = Some(format!("{why} ({})", vmm.id())),
+                        None => {}
+                    }
+                    match parse_shared_line(&out.output) {
+                        Some(Ok((shared, copies))) => {
+                            report::text(&format!(
+                                "accel.kv_shared_bytes on {}: {shared} bytes for 10 copies, {copies} unshared",
+                                vmm.id()
+                            ));
+                            kv_shared = kv_shared.max(Some(shared));
+                        }
+                        Some(Err(why)) => kv_shared_skipped = Some(format!("{why} ({})", vmm.id())),
                         None => {}
                     }
                     if let Some((c, w)) = parse_threads_line(&out.output) {
@@ -1202,6 +1214,16 @@ fn measure_cells(
             writes as f64,
         )),
         (None, Some(why)) => skipped.push(("accel.api_cache_writes".into(), why)),
+        (None, None) => {}
+    }
+    // Design D13 of `add-accelerators`: one copy's KV for ten.
+    match (kv_shared, kv_shared_skipped) {
+        (Some(bytes), _) => metrics.push(deterministic(
+            "accel.kv_shared_bytes",
+            "bytes",
+            bytes as f64,
+        )),
+        (None, Some(why)) => skipped.push(("accel.kv_shared_bytes".into(), why)),
         (None, None) => {}
     }
     if let Some(frames) = pt_frames {
@@ -1536,6 +1558,20 @@ fn parse_api_line(output: &str) -> Option<std::result::Result<u64, String>> {
         return Some(Err(why.trim().to_string()));
     }
     crate::profile::field(line, "rhizo-accel-api", "cache_writes").map(Ok)
+}
+
+/// `(kv_shared_bytes, copies_bytes)` of the line of a `bench-cell`
+/// kernel's ten suspended forks of one session, or why it was skipped (no
+/// broker on that VMM).
+fn parse_shared_line(output: &str) -> Option<std::result::Result<(u64, u64), String>> {
+    let line = output
+        .lines()
+        .find(|l| l.starts_with("rhizo-accel-shared "))?;
+    if let Some(why) = line.strip_prefix("rhizo-accel-shared skipped: ") {
+        return Some(Err(why.trim().to_string()));
+    }
+    let field = |key| crate::profile::field(line, "rhizo-accel-shared", key);
+    Some(Ok((field("kv_shared_bytes")?, field("copies_bytes")?)))
 }
 
 /// `(pipe_rtt_ns, loopback_rtt_ns, tcp_resume_ns)` of the network line of
@@ -4261,6 +4297,23 @@ mod tests {
             parse_accel_kv_line("rhizo-accel-api cache_writes=1\n"),
             None
         );
+    }
+
+    #[test]
+    fn shared_kv_line_is_parsed() {
+        assert_eq!(
+            parse_shared_line("rhizo-accel-shared kv_shared_bytes=167936 copies_bytes=1679360\n"),
+            Some(Ok((167_936, 1_679_360)))
+        );
+        assert_eq!(
+            parse_shared_line("rhizo-accel-shared skipped: no broker\n"),
+            Some(Err("no broker".into()))
+        );
+        assert_eq!(
+            parse_shared_line("rhizo-accel-shared kv_shared_bytes=1\n"),
+            None
+        );
+        assert_eq!(parse_shared_line("rhizo-accel-api cache_writes=1\n"), None);
     }
 
     #[test]
