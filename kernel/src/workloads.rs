@@ -139,6 +139,13 @@ fn laptop(console: &mut impl Console) {
     // `add-cell-hierarchy`); every agent opened from it inherits it.
     assert!(host.set_egress(template, crate::wire::model_egress()));
     wait_for(&mut host, template, b"ready\n", 1);
+    // Frozen only once in its hour's sleep, which its agents find expired:
+    // a slice that ends between `ready` and the sleep would leave every
+    // agent to start that sleep and never open (change
+    // `fix-laptop-template-freeze`, as the server's templates).
+    while !host.waits(template) {
+        host.step();
+    }
     assert!(host.freeze(template));
     let after_template = memory::free_bytes();
 
