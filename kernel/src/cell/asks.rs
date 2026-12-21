@@ -229,6 +229,11 @@ impl Host {
     #[inline(never)]
     pub(super) fn serve_requests(&mut self) {
         ASKED.store(false, Ordering::Release);
+        // Notices between cells raise `ASKED` too (hook H1 of `add-signals`,
+        // design D10): the host's loop tests one flag for both.
+        if signals::NOTICES.load(Ordering::Relaxed) {
+            self.serve_notices();
+        }
         // Whether turns wait on accelerator sessions, learned with the last
         // request taken: no more locking for them when none do.
         let mut turns = false;

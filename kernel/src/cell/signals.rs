@@ -11,8 +11,9 @@ use rhizo_abi::Delivered;
 use rhizo_hal::PhysicalMemory;
 
 /// Whether notices between cells wait for the host to post them (design
-/// D8): set by the sender, cleared by [`Host::serve_notices`], which
-/// [`Host::collect`] calls only while it is set (hook H1 of design D10).
+/// D8): set by the sender, who also raises the flag of requests on kernel
+/// endpoints, cleared by [`Host::serve_notices`], which
+/// [`Host::serve_requests`] calls while it is set (hook H1 of design D10).
 pub(super) static NOTICES: AtomicBool = AtomicBool::new(false);
 
 impl Host {
