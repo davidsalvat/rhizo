@@ -9,9 +9,18 @@ Given by the coordinator:
 - re-measure with `compare.yml` at the end and update
   `docs/comparison.md`.
 
-Open decisions are marked **Decision for the coordinator**, each with a
-recommendation. D2, D3 and D7 are the real choices; the rest follows
-from them.
+Decided by the coordinator on the proposal (#280), as recommended:
+- D2 (a): suspend moves the frames, as kind-1 references, with no copy;
+- D3 (a): resume gives them back mapped as they were, with one
+  requirement: a frame another holder shares after the suspend comes
+  back copy-on-write, never writable in place;
+- D7 (a): the on-disk diff is a later change; version 18 stays reserved
+  for it;
+- the moved frames count against the cell's quota while it is suspended
+  (D5);
+- `laptop.memory_bytes` and the density metrics must not get worse (D8).
+
+The options weighed are kept below each decision.
 
 ## D1. The suspend tail, measured
 
@@ -103,7 +112,7 @@ confirm.
 capture must not take its private writable frames. It passes "the cell
 stays" to capture.
 
-**Decision for the coordinator: how suspend stores pages.**
+**How suspend stores pages. Decided by the coordinator: (a).**
 
 - **(a) Move frames (recommended).** No copy and no buffer; it fixes the
   tail (D1) and the size, with no format change. One cost: a suspended
@@ -141,7 +150,18 @@ at resume (`Lazy::finish`, through the existing eager path in
 `snapshot.rs`). There are no faults to take and nothing to copy, so
 waiting for touches gains nothing.
 
-**Decision for the coordinator: how resume maps a moved frame.**
+**Shared after the suspend (decided by the coordinator).** The
+snapshot may gain holders between suspend and resume: a template made
+from it, copies of it, a view. Each takes its own reference to the
+frames. Resume therefore checks the count of each frame when it maps
+it, not when the snapshot was taken: a frame with any other holder is
+mapped copy-on-write, never writable in place, so a write of the
+resumed cell never reaches another holder. An export copies contents
+and takes no reference. A test covers it: suspend, copy from the
+snapshot, resume the original, write, and the copy does not see the
+write.
+
+**How resume maps a moved frame. Decided by the coordinator: (a).**
 
 - **(a) Give it back, mapped as it was (recommended).** Resume does work
   in proportion to the mappings, and the cell writes with no fault.
@@ -202,8 +222,12 @@ With moved frames:
   the bytes it will copy (wiped pages, frames whose count is full) and
   `2 ×` the pending pages held as bytes, as today. The frames are
   already counted.
-- **The set-aside stays as it is.** The frames the snapshot holds plus
-  the reservation still equal the cell's limit.
+- **The moved frames count against the cell's quota while it is
+  suspended (decided by the coordinator).** The cell's meter keeps
+  counting them through the suspend, and the set-aside stays as it is:
+  the frames the snapshot holds plus the reservation still equal the
+  cell's limit, so no one else can take that memory and the cell gets
+  no more than its limit back.
 - **Resume charges the cell for every frame given back to it (D3).**
   Under `Lazy::finish` this may go past the quota, as restored pages do
   today: they were the cell's already.
@@ -240,7 +264,8 @@ equal to the base's are BASE records, kind 2, and the base's digest
 ends the tree section. But the kernel resolves a base only among module
 templates.
 
-**Decision for the coordinator: the on-disk diff.**
+**The on-disk diff. Decided by the coordinator: (a), version 18 stays
+reserved for the later change.**
 
 - **(a) Not in this change (recommended).**
   - The comparison's losses are the in-kernel suspend's size, time and
@@ -293,7 +318,9 @@ templates.
 - `cell.resume_eager_us`: falls; nothing is copied.
 - `cell.resume_touch_us`: falls; there are no faults.
 - `laptop.memory_bytes`: about unchanged, since the frames replace heap
-  of the same size.
+  of the same size. It and the density metrics must not get worse
+  (decided by the coordinator); the implementation pull request shows
+  their before and after.
 - Every figure that rises is justified in the implementation pull
   request (rule 8).
 

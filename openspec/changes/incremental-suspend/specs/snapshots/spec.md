@@ -65,12 +65,17 @@ in the kernel heap and the frames it refers to.
 Resuming a snapshot taken by the kernel SHALL map each frame the
 snapshot alone holds into the resumed cell with the page's own
 permissions, without copying it, the snapshot's reference becoming the
-cell's; the cell's memory quota SHALL count those frames, as it counted
-them before the suspend.
+cell's; a frame another holder shares when the cell resumes SHALL be
+mapped copy-on-write. The cell's memory quota SHALL count its moved
+frames while it is suspended and after it resumes.
 
 #### Scenario: Write after resume
 - **WHEN** a suspended cell is resumed and writes to a page it held alone before the suspend
 - **THEN** the write takes no copy-on-write fault and no new frame
+
+#### Scenario: Shared after the suspend
+- **WHEN** a cell is suspended, a copy is made from its snapshot, the original is resumed and writes a page
+- **THEN** the write is copy-on-write, and the copy reads the page as it was at the suspend
 
 #### Scenario: Quota across suspend
 - **WHEN** a cell with a memory limit is suspended and resumed

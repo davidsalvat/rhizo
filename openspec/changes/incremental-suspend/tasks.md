@@ -4,7 +4,7 @@
 
 - [x] 0.1 Measure the suspend tail before proposing (D1): per-sample parts of suspend on the KVM runner (`compare.yml` run 50720319074 on the diagnostic branch `diag-suspend-tail`) and under TCG
 - [x] 0.2 Proposal, design and delta specs; verify `openspec validate incremental-suspend --strict`
-- [ ] 0.3 The coordinator's decisions on D2, D3 and D7 recorded in the design
+- [x] 0.3 The coordinator's decisions on D2, D3, D5, D7 and D8 recorded in the design
 
 ## 1. Snapshot crate
 
@@ -13,12 +13,12 @@
 
 ## 2. Kernel
 
-- [ ] 2.1 `kernel/src/cell/snapshot.rs`: suspend captures moving frames, its size check counts only the bytes it copies; resume maps a snapshot holding no bytes at once and charges the cell for frames given back (D3, D5); `Host::moved` keeps frames held alone (D6); `control.rs` reports the held size; verify the in-kernel tests of the new scenarios (8 MiB suspend, write after resume, quota across suspend, moved to another domain, one byte between two suspends, copy of a template suspended) and `cargo xtask ci` on both architectures
+- [ ] 2.1 `kernel/src/cell/snapshot.rs`: suspend captures moving frames, its size check counts only the bytes it copies; resume maps a snapshot holding no bytes at once and charges the cell for frames given back (D3, D5); `Host::moved` keeps frames held alone (D6); `control.rs` reports the held size; verify the in-kernel tests of the new scenarios (8 MiB suspend, write after resume, shared after the suspend (suspend, copy from the snapshot, resume the original, write: the copy does not see it), quota across suspend, moved to another domain, one byte between two suspends, copy of a template suspended) and `cargo xtask ci` on both architectures
 - [ ] 2.2 `kernel/src/tests/snapshots.rs`: the 8 MiB assertion measured on the held size, plus the heap-part bound (D9); verify `cargo xtask test --only ktest` on both architectures
 
 ## 3. Benchmarks
 
-- [ ] 3.1 `cell.suspend_p90_us`, `cell.suspend_diff_us`, `cell.suspend_diff_bytes` and the held `cell.snapshot_bytes` (D8), with baselines and the figures the change moves rebased with their justification; verify `cargo xtask bench --icount-only --check` on both architectures
+- [ ] 3.1 `cell.suspend_p90_us`, `cell.suspend_diff_us`, `cell.suspend_diff_bytes` and the held `cell.snapshot_bytes` (D8), with baselines and the figures the change moves rebased with their justification, `laptop.memory_bytes` and the density metrics not worse; verify `cargo xtask bench --icount-only --check` on both architectures
 - [ ] 3.2 `cargo xtask compare`: Rhizo's `suspend_diff_us` and `diff_bytes`, the held `snapshot_bytes`; verify `cargo test -p xtask` (the parser and the table)
 
 ## 4. Comparison
