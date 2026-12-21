@@ -133,6 +133,18 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
         Ending::Exit(0),
     ),
     (
+        "faults",
+        "segv ok\n\
+         accerr ok\n\
+         ill ok\n\
+         bus ok\n\
+         trap ok\n\
+         fpe ok\n\
+         thread segv ok\n\
+         sigpipe ok\n",
+        Ending::Exit(0),
+    ),
+    (
         "libc_threads",
         "ready\n\
          pool: 500500 2001000 4501500\n\

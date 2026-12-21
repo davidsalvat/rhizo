@@ -8,6 +8,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cpython_in_a_cell),
     ktest_case!(a_cpython_agent_talks_forks_and_survives_suspend),
     ktest_case!(copies_draw_different_random),
+    ktest_case!(faulthandler_reports_a_fault),
 ];
 
 /// A program using 4 MiB of stack, and a system call writing into stack it
@@ -157,4 +158,40 @@ fn copies_draw_different_random() {
             }
         }
     }
+}
+
+/// CPython with `faulthandler` on reads address 0: its handler for
+/// `SIGSEGV` prints the Python traceback on standard error, then raises
+/// the signal again at its default action, and the cell ends by `SIGSEGV`
+/// (spec `linux-abi`, scenario "faulthandler"; the cell's CPython has no
+/// `ctypes`, so `faulthandler._read_null` reads address 0 instead of
+/// `ctypes.string_at(0)`).
+fn faulthandler_reports_a_fault() {
+    let image = crate::cell::test_image("cpython");
+    let Some(files) = crate::cell::cpython_files() else {
+        arch::console::BootConsole.write_bytes(b"(CPython not built: not run) ");
+        return;
+    };
+    let argv: [&[u8]; 5] = [
+        b"/usr/bin/python3",
+        b"-X",
+        b"faulthandler",
+        b"-c",
+        b"import faulthandler\nfaulthandler._read_null()",
+    ];
+    let mut host = Host::new();
+    let id = host
+        .spawn_with_files(image, &argv, files, true, false)
+        .expect("spawn");
+    host.run(|h| h.finished(id).is_some());
+    let (ending, text) = ended(&host, id);
+    assert_eq!(ending, Ending::Signal(11), "{text}");
+    assert!(
+        text.starts_with("Fatal Python error: Segmentation fault"),
+        "{text}"
+    );
+    assert!(
+        text.contains("File \"<string>\", line 2 in <module>"),
+        "{text}"
+    );
 }

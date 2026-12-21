@@ -621,3 +621,53 @@ fn another_cells_binds_do_not_show_in_my_ports() {
     let a = observer.peek(OUT, 4);
     assert_eq!(u16::from_be_bytes([a[2], a[3]]), next + 1);
 }
+
+/// A write to a pipe without a reader, or a send on a stream socket shut
+/// for writing, returns `EPIPE` and raises `SIGPIPE` on the writing thread
+/// (change `add-signals`, design D7), unless `MSG_NOSIGNAL` or an ignored
+/// `SIGPIPE`.
+#[test]
+fn broken_pipes_raise_sigpipe() {
+    use rhizo_cell::signals::{SIG_IGN, SIGPIPE, bit};
+    let pending = |w: &World| {
+        let tid = w.cell.threads.current().tid;
+        w.cell
+            .signals
+            .as_deref()
+            .map_or(0, |s| s.pending_for(tid) & bit(SIGPIPE))
+    };
+    let mut w = World::new(Arch::Aarch64);
+    w.call(PIPE2, &[OUT, 0]);
+    let (r, wr) = w.fds_at(OUT);
+    w.call(CLOSE, &[r]);
+    w.poke(SEND, b"x");
+    assert_eq!(w.call(WRITE, &[wr, SEND, 1]), (-EPIPE, Outcome::Signal));
+    assert_ne!(pending(&w), 0, "SIGPIPE pending for the writer");
+    // Ignored: `EPIPE` alone.
+    let mut w = World::new(Arch::Aarch64);
+    w.poke(DATA, &SIG_IGN.to_le_bytes());
+    w.call(134, &[SIGPIPE.into(), DATA, 0, 8]);
+    w.call(PIPE2, &[OUT, 0]);
+    let (r, wr) = w.fds_at(OUT);
+    w.call(CLOSE, &[r]);
+    w.poke(SEND, b"x");
+    assert_eq!(w.call(WRITE, &[wr, SEND, 1]), (-EPIPE, Outcome::Resume));
+    assert_eq!(pending(&w), 0);
+    // A stream socket shut for writing: with and without MSG_NOSIGNAL.
+    let mut w = World::new(Arch::Aarch64);
+    assert_eq!(w.call(SOCKETPAIR, &[1, 1, 0, OUT]).0, 0);
+    let (a, _) = w.fds_at(OUT);
+    assert_eq!(w.call(SHUTDOWN, &[a, 1]).0, 0);
+    w.poke(SEND, b"x");
+    let nosignal = 0x4000;
+    assert_eq!(
+        w.call(SENDTO, &[a, SEND, 1, nosignal, 0, 0]),
+        (-EPIPE, Outcome::Resume)
+    );
+    assert_eq!(pending(&w), 0, "MSG_NOSIGNAL");
+    assert_eq!(
+        w.call(SENDTO, &[a, SEND, 1, 0, 0, 0]),
+        (-EPIPE, Outcome::Signal)
+    );
+    assert_ne!(pending(&w), 0);
+}

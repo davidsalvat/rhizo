@@ -459,6 +459,9 @@ pub use signals::Delivered;
 
 pub use rhizo_cell::memory::NoPager;
 
+/// A write's result on a broken pipe, matched in the dispatch.
+const EPIPE_RESULT: i64 = -EPIPE;
+
 /// Wakes the threads of `cell` waiting on descriptors if its pipes, event
 /// counters or `epoll` instances `changed` (kept off the common path).
 #[cold]
@@ -726,6 +729,26 @@ impl Abi {
         signals::deliver(cell, cx, self.arch)
     }
 
+    /// A fault of `cell`'s current thread that the kernel does not resolve
+    /// raised `sig` with `info` (`esr`: the AArch64 syndrome; change
+    /// `add-signals`, design D7): its handler is entered, or the cell ends.
+    pub fn fault<F, M, T, A, S>(
+        &mut self,
+        cell: &mut Cell,
+        cx: &mut Context<'_, F, M, T, A, S>,
+        sig: u8,
+        info: rhizo_cell::signals::Info,
+        esr: Option<u64>,
+    ) -> Delivered
+    where
+        F: EntryFormat,
+        M: PhysicalMemory,
+        A: Frames,
+        S: Services,
+    {
+        signals::fault(cell, cx, self.arch, sig, info, esr)
+    }
+
     /// Runs the system call saved in `cell`'s registers and stores its result
     /// there.
     pub fn handle<F, M, T, A, S>(
@@ -764,8 +787,14 @@ impl Abi {
                 Ok(args) => threads::clone(cell, cx, args),
                 Err(e) => e,
             },
-            Some(Sys::Write) => files::write(cx, cell.id, a[0], a[1], a[2], None),
-            Some(Sys::Writev) => writev(cx, cell.id, a[0], a[1], a[2], false),
+            Some(Sys::Write) => match files::write(cx, cell.id, a[0], a[1], a[2], None) {
+                EPIPE_RESULT => return signals::broken_pipe(cell, cx, a[0], 0),
+                r => r,
+            },
+            Some(Sys::Writev) => match writev(cx, cell.id, a[0], a[1], a[2], false) {
+                EPIPE_RESULT => return signals::broken_pipe(cell, cx, a[0], 0),
+                r => r,
+            },
             Some(Sys::Readv) => writev(cx, cell.id, a[0], a[1], a[2], true),
             Some(Sys::Pipe2) => poll::pipe2(cx, a[0], a[1]),
             Some(Sys::Pipe) => poll::pipe2(cx, a[0], 0),
@@ -802,11 +831,17 @@ impl Abi {
             }
             Some(Sys::Getsockname) => sockets::name(cx, a[0], a[1], a[2], false),
             Some(Sys::Getpeername) => sockets::name(cx, a[0], a[1], a[2], true),
-            Some(Sys::Sendto) => self.with_ports(cell, cx, |cx| sockets::sendto(cx, a)),
+            Some(Sys::Sendto) => match self.with_ports(cell, cx, |cx| sockets::sendto(cx, a)) {
+                EPIPE_RESULT => return signals::broken_pipe(cell, cx, a[0], a[3]),
+                r => r,
+            },
             Some(Sys::Recvfrom) => sockets::recvfrom(cx, a),
             Some(Sys::Sendmsg) => {
                 let id = cell.id;
-                self.with_ports(cell, cx, |cx| sockets::sendmsg(cx, id, a[0], a[1], a[2]))
+                match self.with_ports(cell, cx, |cx| sockets::sendmsg(cx, id, a[0], a[1], a[2])) {
+                    EPIPE_RESULT => return signals::broken_pipe(cell, cx, a[0], a[2]),
+                    r => r,
+                }
             }
             Some(Sys::Recvmsg) => sockets::recvmsg(cx, cell.id, a[0], a[1], a[2]),
             Some(Sys::Shutdown) => sockets::shutdown(cx, a[0], a[1]),

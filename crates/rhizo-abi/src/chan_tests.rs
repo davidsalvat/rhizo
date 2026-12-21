@@ -351,6 +351,7 @@ fn channels_carry_whole_messages() {
     assert_eq!((n, bytes, flags), (2, b"la".to_vec(), MSG_TRUNC as u32));
     assert_eq!(w.read_msg(y, 10), Ok(vec![]), "end of file");
     assert_eq!(w.write_msg(y, b"x"), -EPIPE);
+    assert!(w.cell.signals.is_none(), "a channel raises no SIGPIPE");
     assert_eq!(w.events(y), POLLIN | POLLOUT | POLLHUP);
 }
 
