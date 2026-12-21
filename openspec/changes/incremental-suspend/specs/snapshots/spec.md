@@ -79,7 +79,7 @@ frames while it is suspended and after it resumes.
 
 #### Scenario: Quota across suspend
 - **WHEN** a cell with a memory limit is suspended and resumed
-- **THEN** its memory in use after the resume is what it was before the suspend, and it cannot take more than its limit allows
+- **THEN** its memory in use after the resume counts every page it counted before the suspend, and its page tables, rebuilt, and it cannot take more than its limit allows
 
 #### Scenario: Moved to another domain
 - **WHEN** a suspended cell whose snapshot holds frames alone is moved by the host into another domain and resumed

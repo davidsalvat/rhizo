@@ -1,6 +1,8 @@
 //! Suspend and resume (spec `snapshots`).
 
 use super::*;
+use rhizo_cell::MMAP_BASE;
+use rhizo_snapshot::Data;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -13,7 +15,18 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(suspended_cells_hold_no_kernel_resources),
     ktest_case!(a_suspended_fork_refers_to_its_template),
     ktest_case!(snapshot_of_another_architecture_is_rejected),
+    ktest_case!(a_suspend_moves_frames_both_ways),
+    ktest_case!(a_second_suspend_stores_only_what_changed),
 ];
+
+/// `snapshot` as a file read back: its pages held as bytes, restored lazily
+/// (a snapshot the kernel took holds frames, mapped at resume, change
+/// `incremental-suspend`).
+fn from_file(snapshot: Snapshot) -> Snapshot {
+    let crc = crate::arch::mem::crc32c;
+    let bytes = snapshot.export(&DirectMap, crc);
+    Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("valid")
+}
 
 /// Runs `counter` to its end, suspending it after every scheduling step and
 /// resuming it from the snapshot's bytes; its whole output must be the one
@@ -73,7 +86,10 @@ fn suspend_returns_all_memory() {
     drop(cycle()); // warm the heap up for the host's small allocations
     let before = free_or_in_heap();
     let snapshot = cycle();
-    assert!(snapshot.heap_bytes() > 8 << 20, "8 MiB of pages captured");
+    // Captured as the frames it holds, not copied (design D9 of
+    // `incremental-suspend`).
+    assert!(snapshot.held_bytes() > 8 << 20, "8 MiB of pages captured");
+    assert!(snapshot.heap_bytes() < 64 << 10, "none copied");
     drop(snapshot);
     assert_eq!(
         free_or_in_heap(),
@@ -88,7 +104,7 @@ fn lazy_resume_restores_only_touched_pages() {
     while host.output(id) != Some(b"filled\n") {
         host.step();
     }
-    let snapshot = host.suspend(id).expect("live");
+    let snapshot = from_file(host.suspend(id).expect("live"));
     let pages = snapshot.pages();
     let id = host
         .resume(snapshot, Resume::Lazy, true, false)
@@ -122,7 +138,7 @@ fn a_fork_short_of_frames_loses_no_page() {
     while host.output(id) != Some(b"filled\n") {
         host.step();
     }
-    let snapshot = host.suspend(id).expect("live");
+    let snapshot = from_file(host.suspend(id).expect("live"));
     let pages = snapshot.pages();
     let id = host
         .resume(snapshot, Resume::Lazy, true, false)
@@ -263,4 +279,101 @@ fn suspend_between_parallel_runs_is_invisible() {
     for id in spinners {
         assert!(host.kill(id));
     }
+}
+
+/// Page tables a resume may build beyond those the cell had.
+const TABLES: u64 = 16;
+
+/// Spec `snapshots`, "Suspend copies no page" and "Frames given back on
+/// resume" (change `incremental-suspend`): a cell with a memory limit that
+/// wrote 8 MiB is suspended without taking a frame for its pages, resumed
+/// lazily with every page mapped at once and counted as before, and its
+/// writes after the resume take no frame.
+fn a_suspend_moves_frames_both_ways() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let id = spawn(&mut host, "ballast", &[b"first"]);
+    let quota = rhizo_cell::quota::Quota {
+        memory: 32 << 20,
+        ..rhizo_cell::quota::Quota::NONE
+    };
+    assert!(host.set_quota(id, quota));
+    while host.output(id) != Some(b"filled\n") {
+        host.step();
+    }
+    let charged = host.charged_frames(id).expect("live");
+    let free = memory::free_bytes();
+    let snapshot = host.suspend(id).expect("live");
+    assert!(snapshot.held_bytes() > 8 << 20, "its 8 MiB held");
+    assert!(
+        snapshot.heap_bytes() < 64 << 10,
+        "{} bytes copied",
+        snapshot.heap_bytes()
+    );
+    assert!(
+        memory::free_bytes() + (64 << 10) >= free,
+        "no frame taken for its pages"
+    );
+    let id = host
+        .resume(snapshot, Resume::Lazy, true, false)
+        .expect("resume");
+    assert_eq!(host.pending_pages(id), Some(0), "every page mapped at once");
+    // Its pages counted as before; its page tables are rebuilt (a resume
+    // from a file counts 7 more frames here, this one 5).
+    let counted = host.charged_frames(id).expect("live");
+    assert!(
+        counted >= charged && counted <= charged + TABLES,
+        "{counted} frames counted, {charged} before"
+    );
+    while host.output(id) != Some(b"checked\n") {
+        host.step();
+    }
+    assert_eq!(
+        host.charged_frames(id),
+        Some(counted),
+        "its write took no frame"
+    );
+    host.run(|_| false);
+    assert_eq!(ended(&host, id), (Ending::Exit(0), "checked\n".into()));
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame back");
+}
+
+/// Spec `snapshots`, "Incremental suspend": a cell holding 8 MiB suspended,
+/// resumed and suspended again after it wrote one word stores only what
+/// changed, and its snapshot holds every page as written.
+fn a_second_suspend_stores_only_what_changed() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "ballast", &[b"first"]);
+    while host.output(id) != Some(b"filled\n") {
+        host.step();
+    }
+    let snapshot = host.suspend(id).expect("live");
+    let id = host
+        .resume(snapshot, Resume::Lazy, true, false)
+        .expect("resume");
+    while host.output(id) != Some(b"checked\n") {
+        host.step();
+    }
+    let snapshot = host.suspend(id).expect("live");
+    assert!(
+        snapshot.heap_bytes() < 64 << 10,
+        "{} bytes stored",
+        snapshot.heap_bytes()
+    );
+    // Its first page written once (1 + 1), the next as filled (2).
+    let file = from_file(snapshot);
+    for (at, word) in [(MMAP_BASE, 2u64), (MMAP_BASE + FRAME_SIZE, 2)] {
+        let page = file.page(file.find(at).expect("mapped"));
+        let Data::Bytes(data) = page.data else {
+            panic!("a file holds bytes");
+        };
+        let off = (at - page.virt) as usize;
+        assert_eq!(data[off..off + 8], word.to_le_bytes(), "{at:#x}");
+    }
+    let id = host
+        .resume(file, Resume::Eager, true, false)
+        .expect("resume");
+    host.run(|_| false);
+    assert_eq!(ended(&host, id).0, Ending::Exit(0));
 }
