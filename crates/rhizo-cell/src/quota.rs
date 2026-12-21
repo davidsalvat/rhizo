@@ -305,6 +305,17 @@ impl<A: Frames> Frames for Metered<'_, A> {
         self.frames.is_shared(phys)
     }
 
+    /// Not counted: the page's frames stay the same (design D1 of
+    /// `cow-small-pages`).
+    fn split(&mut self, phys: u64, more: u64) -> bool {
+        self.frames.split(phys, more)
+    }
+
+    #[inline(always)]
+    fn is_shared_beyond(&self, phys: u64, alone: impl FnOnce(u64) -> bool) -> bool {
+        self.frames.is_shared_beyond(phys, alone)
+    }
+
     fn metered(&self) -> Option<(u64, u64)> {
         Some((self.meter.used(), self.meter.limit()))
     }

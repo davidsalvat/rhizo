@@ -40,6 +40,7 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.fork_us/rhizo/<vmm>` | timing | Forking a cell with 50 MiB written (frozen as a template): shares its page tables, copies nothing |
 | `cell.fork_touch_us/rhizo/<vmm>` | timing | That fork plus the child writing every page (copy-on-write of all 50 MiB) until it exits |
 | `cell.fork_pt_frames` | deterministic | Frames a fork allocates (the child's root only) |
+| `cell.large_write_bytes` | deterministic | Memory a copy of a template holding 8 MiB in 2 MiB pages (`ballast first 8`) takes from its spawn until it has written one byte of them, the second copy: the root, the tables made its own, the stack page and the one 4 KiB page written, since a copy-on-write of a 2 MiB page splits it and copies only the page written (change `cow-small-pages`) |
 | `cell.spawn_from_template_us/rhizo/<vmm>` | timing | Starting `hello` from a frozen template (a fork) and running it to its exit, against `cell.run_us` from the executable |
 | `workload.cold_us/rhizo/<vmm>` | timing | A real static glibc program (`libc_warm`: prime sieve warm-up, then one answer) started from its executable and run to its exit |
 | `workload.warm_us/rhizo/<vmm>` | timing | The same answer from a cell forked off a template frozen after the warm-up |

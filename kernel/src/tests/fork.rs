@@ -8,6 +8,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(children_outlive_their_parent_and_frames_return),
     ktest_case!(forks_of_forks),
     ktest_case!(fork_allocates_only_a_root),
+    ktest_case!(copy_writing_one_byte_of_a_large_page_takes_one_page),
     ktest_case!(spawn_from_template_runs_like_the_program),
     ktest_case!(wipeonfork_reads_zero_in_copies),
     ktest_case!(generation_changes_only_in_copies),
@@ -88,6 +89,45 @@ fn fork_allocates_only_a_root() {
         before - memory::free_bytes(),
         4096,
         "one root table, nothing else"
+    );
+}
+
+/// A copy that writes one byte of a 2 MiB page takes one 4 KiB frame for
+/// it (design D1 of `cow-small-pages`): against a copy that only reads the
+/// page, four frames more, which are the two tables on the path to it made
+/// the copy's own, the table that splits the 2 MiB page, and the page
+/// written. Copying the 2 MiB page whole took 2 MiB.
+fn copy_writing_one_byte_of_a_large_page_takes_one_page() {
+    /// Memory a copy of a template of `ballast mode 8` takes until it
+    /// checked, the second time (the first warms the heap up).
+    fn taken(host: &mut Host, mode: &[u8]) -> u64 {
+        let template = spawn(host, "ballast", &[mode, b"8"]);
+        while host.output(template) != Some(b"filled\n") {
+            host.step();
+        }
+        assert!(host.freeze(template));
+        let mut taken = 0;
+        for _ in 0..2 {
+            let before = memory::free_bytes();
+            let id = host
+                .spawn_from_template(template, true, false)
+                .expect("a copy");
+            while host.output(id) != Some(b"checked\n") {
+                host.step();
+            }
+            taken = before - memory::free_bytes();
+            assert!(host.kill(id));
+            host.run(|_| false);
+        }
+        taken
+    }
+    let mut host = Host::new();
+    let read = taken(&mut host, b"one");
+    let written = taken(&mut host, b"first");
+    assert_eq!(
+        written - read,
+        4 * 4096,
+        "two tables made its own, the splitting table and the page"
     );
 }
 

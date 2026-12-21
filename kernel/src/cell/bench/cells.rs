@@ -68,6 +68,40 @@ pub(super) fn fork_and_templates() -> [u64; 4] {
     ]
 }
 
+/// Memory a copy of a template holding 8 MiB in 2 MiB pages takes from
+/// its spawn until it has written one byte of them, the second time (the
+/// first warms the heap up): what a copy pays for a request that changes
+/// a little of its memory (design D1 of `cow-small-pages`).
+pub(super) fn large_write_bytes() -> u64 {
+    let mut host = Host::new();
+    let template = host
+        .spawn(
+            test_image("ballast"),
+            &[b"ballast", b"first", b"8"],
+            true,
+            false,
+        )
+        .expect("spawn ballast");
+    while host.output(template) != Some(b"filled\n") {
+        host.step();
+    }
+    assert!(host.freeze(template));
+    let mut bytes = 0;
+    for _ in 0..2 {
+        let before = memory::free_bytes();
+        let id = host
+            .spawn_from_template(template, true, false)
+            .expect("a copy");
+        while host.output(id) != Some(b"checked\n") {
+            host.step();
+        }
+        bytes = before - memory::free_bytes();
+        assert!(host.kill(id));
+        host.run(|_| false);
+    }
+    bytes
+}
+
 /// What the `threads` cell measures in its `bench` mode (design D10 of
 /// `add-threads`): creating and joining a thread, and one futex hand-off
 /// between two threads.

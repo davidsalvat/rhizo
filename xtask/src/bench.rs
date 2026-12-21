@@ -744,6 +744,7 @@ fn measure_cells(
     let mut pt_frames = None;
     let mut snapshot_bytes = None;
     let mut fork_pt_frames = None;
+    let mut large_write_bytes = None;
     let mut density = None;
     // The most cache writes any run counted, or why none counted.
     let (mut api_writes, mut api_skipped) = (None::<u64>, None);
@@ -817,6 +818,7 @@ fn measure_cells(
                         fork_touch.push(f.fork_touch_ns as f64 / 1000.0);
                         template.push(f.spawn_from_template_ns as f64 / 1000.0);
                         fork_pt_frames = Some(f.fork_pt_frames);
+                        large_write_bytes = Some(f.large_write_bytes);
                     }
                     if let Some((c, w)) = parse_python_line(&out.output) {
                         py_cold.push(c as f64 / 1000.0);
@@ -1192,6 +1194,13 @@ fn measure_cells(
             "cell.fork_pt_frames",
             "frames",
             frames as f64,
+        ));
+    }
+    if let Some(bytes) = large_write_bytes {
+        metrics.push(deterministic(
+            "cell.large_write_bytes",
+            "bytes",
+            bytes as f64,
         ));
     }
     Ok(())
@@ -1638,6 +1647,7 @@ struct ForkLine {
     fork_touch_ns: u64,
     fork_pt_frames: u64,
     spawn_from_template_ns: u64,
+    large_write_bytes: u64,
 }
 
 fn parse_fork_line(output: &str) -> Option<ForkLine> {
@@ -1653,6 +1663,7 @@ fn parse_fork_line(output: &str) -> Option<ForkLine> {
         fork_touch_ns: field("fork_touch_ns")?,
         fork_pt_frames: field("fork_pt_frames")?,
         spawn_from_template_ns: field("spawn_from_template_ns")?,
+        large_write_bytes: field("large_write_bytes")?,
     })
 }
 
@@ -4254,7 +4265,8 @@ mod tests {
 
     #[test]
     fn fork_line_is_parsed() {
-        let out = "rhizo-fork fork_ns=1 fork_touch_ns=2 fork_pt_frames=1 spawn_from_template_ns=4";
+        let out = "rhizo-fork fork_ns=1 fork_touch_ns=2 fork_pt_frames=1 spawn_from_template_ns=4 \
+                   large_write_bytes=5";
         assert_eq!(
             parse_fork_line(out),
             Some(ForkLine {
@@ -4262,6 +4274,7 @@ mod tests {
                 fork_touch_ns: 2,
                 fork_pt_frames: 1,
                 spawn_from_template_ns: 4,
+                large_write_bytes: 5,
             })
         );
     }

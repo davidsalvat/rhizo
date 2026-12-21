@@ -30,6 +30,16 @@ impl Tlb for CellTlb<'_> {
         CpuTlb.flush_page(virt);
         self.shrank = true;
     }
+
+    fn flush_pages(&mut self, virt: u64, count: u64) {
+        if let Some((gang, cpu)) = self.gang {
+            gang.hold_others(cpu);
+        }
+        for i in 0..count {
+            CpuTlb.flush_page(virt + i * FRAME_SIZE);
+        }
+        self.shrank = true;
+    }
 }
 
 /// The pager of system calls: a lazily resumed cell's pending pages, and
