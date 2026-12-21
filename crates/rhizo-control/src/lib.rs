@@ -449,6 +449,12 @@ impl Writer {
     fn accel_budget(&mut self, b: &AccelBudget) -> &mut Self {
         self.u64(b.mem).u64(b.kv_host).u32(b.time).u32(b.sessions)
     }
+    fn accel_grants(&mut self, grants: &[AccelGrant]) -> &mut Self {
+        self.list(grants, |w, a| {
+            w.bytes(&a.accel).u16(a.rights).bytes(&a.label);
+            w.accel_budget(&a.budget);
+        })
+    }
     fn egress(&mut self, e: &Egress) -> &mut Self {
         match e {
             Egress::None => self.u8(0),
@@ -542,6 +548,20 @@ impl<'a> Reader<'a> {
             kv_host: self.u64()?,
             time: self.u32()?,
             sessions: self.u32()?,
+        })
+    }
+    fn accel_grants(&mut self) -> Result<Vec<AccelGrant>, Error> {
+        self.list(|r| {
+            let grant = AccelGrant {
+                accel: r.bytes()?,
+                rights: r.u16()?,
+                label: r.bytes()?,
+                budget: r.accel_budget()?,
+            };
+            if grant.rights & !rights::ACCEL != 0 {
+                return Err(Error::Malformed); // unknown rights
+            }
+            Ok(grant)
         })
     }
     fn egress(&mut self) -> Result<Egress, Error> {
@@ -1074,6 +1094,14 @@ pub enum Request {
         /// --bind`): the only handles a loaded cell holds. Written only
         /// when there are some, so a load without them reads as before.
         bind: Vec<(Vec<u8>, u32)>,
+        /// Accelerator handles the host gives a loaded cell when it is
+        /// resumed, each under the label its snapshot's model sessions
+        /// were opened under, which they are put back on (version 6,
+        /// `load --bind-accel`, design D10 of `add-accelerators`). Written
+        /// only when there are some, after `bind` (then written even if
+        /// empty): a load without them reads as before, and version 5
+        /// cannot say them.
+        bind_accel: Vec<AccelGrant>,
     },
     /// The deny floor no egress policy reaches (version 4, design D7 of
     /// `add-cell-hierarchy`), in place of the one before: `deny`, beyond
@@ -1186,10 +1214,7 @@ impl Request {
                     .placement(&run.placement)
                     .u8(run.watch as u8);
                 if v6 {
-                    w.list(&run.accel, |w, a| {
-                        w.bytes(&a.accel).u16(a.rights).bytes(&a.label);
-                        w.accel_budget(&a.budget);
-                    });
+                    w.accel_grants(&run.accel);
                     if let Some(m) = &run.modules {
                         w.modules(m);
                     }
@@ -1265,13 +1290,20 @@ impl Request {
                 host,
                 placement,
                 bind,
+                bind_accel,
             } => {
                 w.u64(*size).u8(*template as u8).host(host);
                 w.placement(placement);
-                if !bind.is_empty() {
+                if !bind.is_empty() || !bind_accel.is_empty() {
                     w.list(bind, |w, (label, cell)| {
                         w.bytes(label).u32(*cell);
                     });
+                }
+                if !bind_accel.is_empty() {
+                    if !v6 {
+                        return Err(Error::Version);
+                    }
+                    w.accel_grants(bind_accel);
                 }
                 kind::LOAD
             }
@@ -1408,18 +1440,7 @@ impl Request {
                 placement: r.placement()?,
                 watch: r.flag()?,
                 accel: match v6 {
-                    true => r.list(|r| {
-                        let grant = AccelGrant {
-                            accel: r.bytes()?,
-                            rights: r.u16()?,
-                            label: r.bytes()?,
-                            budget: r.accel_budget()?,
-                        };
-                        if grant.rights & !rights::ACCEL != 0 {
-                            return Err(Error::Malformed); // unknown rights
-                        }
-                        Ok(grant)
-                    })?,
+                    true => r.accel_grants()?,
                     false => Vec::new(),
                 },
                 // Present only when there is one: one encoding each.
@@ -1488,22 +1509,34 @@ impl Request {
                     Some(_) => return Err(Error::Malformed),
                 }
             }
-            kind::LOAD => Request::Load {
-                size: r.u64()?,
-                template: r.flag()?,
-                host: r.host()?,
-                placement: r.placement()?,
-                bind: if !r.0.is_empty() {
-                    // Present only when there are some: one encoding each.
-                    let bind = r.list(|r| Ok((r.bytes()?, r.u32()?)))?;
-                    if bind.is_empty() {
-                        return Err(Error::Malformed);
-                    }
-                    bind
-                } else {
-                    Vec::new()
-                },
-            },
+            kind::LOAD => {
+                let (size, template, host) = (r.u64()?, r.flag()?, r.host()?);
+                let placement = r.placement()?;
+                // Each present only when there are some (`bind`, empty,
+                // when accelerator bindings follow): one encoding each.
+                let bind = match r.0.is_empty() {
+                    true => None,
+                    false => Some(r.list(|r| Ok((r.bytes()?, r.u32()?)))?),
+                };
+                let bind_accel = match v6 && !r.0.is_empty() {
+                    true => Some(r.accel_grants()?),
+                    false => None,
+                };
+                let bind = match (bind, &bind_accel) {
+                    (Some(b), None) if b.is_empty() => return Err(Error::Malformed),
+                    (_, Some(a)) if a.is_empty() => return Err(Error::Malformed),
+                    (b, _) => b.unwrap_or_default(),
+                };
+                let bind_accel = bind_accel.unwrap_or_default();
+                Request::Load {
+                    size,
+                    template,
+                    host,
+                    placement,
+                    bind,
+                    bind_accel,
+                }
+            }
             kind::REPARENT => Request::Reparent {
                 cell: r.u32()?,
                 to: r.u32()?,

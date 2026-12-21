@@ -64,6 +64,9 @@ Commands:
       --accel-mem <size>     Device memory it reserves (default 256M)
       --accel-time <pct>     Share of device time (default 100%)
       --accel-sessions <n>   Sessions open at once (default 4)
+      --accel-kv <size>      Memory of the cell its sessions' KV may take
+                             in its snapshots, so that a resume prefills
+                             nothing again (default 0)
       --modules <file>       Its module policy (TOML: [budget], approver,
                              [[allow]] entries), with a kernel endpoint to
                              add modules on, before it first runs
@@ -97,14 +100,21 @@ Commands:
                              with the channels between them, in one file;
                              --with-views: the live views it receives as
                              read-only copies of them as they are now)
-  load <file> [--template] [--bind <label>=<id>]... [options]
+  load <file> [--template] [--bind <label>=<id>]...
+       [--bind-accel <label>=<accelerator>]... [options]
                              Load a saved file as a suspended cell, or as a
                              template, into this VM, placed as `run`'s;
                              --bind gives the cell handle it recorded as
                              <label> again, on cell <id>, when it resumes
-                             (a loaded cell holds no handle otherwise); a
-                             subtree's file loads whole as running cells,
-                             its root a root
+                             (a loaded cell holds no handle otherwise);
+                             --bind-accel <label>=<accelerator> gives its
+                             model sessions opened under <label> a handle
+                             on that accelerator (right infer, reserving
+                             --accel-mem, --accel-time, --accel-sessions
+                             and --accel-kv as `run` does; protocol 6),
+                             their KV imported, or their tokens prefilled
+                             again on another model; a subtree's file
+                             loads whole as running cells, its root a root
   grant cell <id> --to <holder> --rights <r,..> --label <name>
                              Give running cell <holder> a handle on cell
                              <id> as /run/rhizo/cell/<name>; rights:
@@ -118,8 +128,9 @@ Commands:
                              Give running cell <holder> a handle on every
                              model of accelerator <n> (as `accel ls` numbers
                              it) as /run/rhizo/accel/<name>, reserving
-                             --accel-mem, --accel-time and --accel-sessions
-                             as `run` does; rights: infer, compute, stats
+                             --accel-mem, --accel-time, --accel-sessions and
+                             --accel-kv as `run` does; rights: infer,
+                             compute, stats
                              (protocol 6)
   revoke <grant>             Revoke a grant and everything derived from it
   grants [<id>]              List the grants cell <id> holds or that are on
@@ -322,6 +333,9 @@ pub enum Command {
         place: Place,
         /// Labels of its recorded cell handles bound to cells (`--bind`).
         bind: Vec<(String, u32)>,
+        /// Accelerator handles its model sessions take under their labels
+        /// (`--bind-accel`, protocol 6).
+        bind_accel: Vec<rhizo_control::AccelGrant>,
     },
     /// Grants running cell `to` `object` with `rights` under `label`.
     Grant {
@@ -608,9 +622,12 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         }
         "load" => {
             let (args, bind) = binds(args)?;
+            let (args, bind_accel) = accel_binds(&args)?;
             let (words, place, on) = split(&args, &["--template"], "load")?;
-            if on[0] && !bind.is_empty() {
-                return Err("a template holds no handle: --bind is for a cell".into());
+            if on[0] && !(bind.is_empty() && bind_accel.is_empty()) {
+                return Err(
+                    "a template holds no handle: --bind and --bind-accel are for a cell".into(),
+                );
             }
             match words.as_slice() {
                 [file] => Command::Load {
@@ -618,11 +635,12 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                     template: on[0],
                     place,
                     bind,
+                    bind_accel,
                 },
                 _ => {
                     return Err(
                         "usage: rhizo load <file> [--template] [--bind <label>=<id>]... \
-                                [options]"
+                         [--bind-accel <label>=<accelerator>]... [options]"
                             .into(),
                     );
                 }
@@ -752,6 +770,48 @@ fn binds(args: &[String]) -> Result<(Vec<String>, Binds), String> {
     Ok((rest, bind))
 }
 
+/// `args` without its `--bind-accel <label>=<accelerator>` options and
+/// the `--accel-mem`, `--accel-time`, `--accel-sessions` and `--accel-kv`
+/// that each of those handles reserves, and the handles (right `infer`).
+fn accel_binds(args: &[String]) -> Result<(Vec<String>, Vec<rhizo_control::AccelGrant>), String> {
+    let (mut rest, mut bind, mut budgeted) = (Vec::new(), Vec::new(), false);
+    let mut budget = default_accel_budget();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg != "--bind-accel" && !arg.starts_with("--accel-") {
+            rest.push(arg.clone());
+            continue;
+        }
+        let value = it.next().ok_or_else(|| format!("{arg} needs a value"))?;
+        if arg != "--bind-accel" {
+            accel_budget_flag(&mut budget, arg, value)?;
+            budgeted = true;
+            continue;
+        }
+        let (label, accel) = value
+            .split_once('=')
+            .filter(|(label, accel)| !label.is_empty() && !accel.is_empty())
+            .ok_or_else(|| format!("--bind-accel {value}: expected LABEL=ACCELERATOR"))?;
+        bind.push((label.to_string(), accel.to_string()));
+    }
+    if budgeted && bind.is_empty() {
+        return Err(
+            "--accel-mem, --accel-time, --accel-sessions and --accel-kv go with --bind-accel"
+                .into(),
+        );
+    }
+    let bind = bind
+        .into_iter()
+        .map(|(label, accel)| rhizo_control::AccelGrant {
+            accel: accel.into_bytes(),
+            rights: rhizo_control::rights::INFER,
+            label: label.into_bytes(),
+            budget,
+        })
+        .collect();
+    Ok((rest, bind))
+}
+
 /// Rights by name, those of `kind` (`cell`, `channel` or `accelerator`)
 /// only.
 fn rights(kind: &str, value: &str) -> Result<u16, String> {
@@ -784,7 +844,8 @@ fn parse_grant(args: &[String]) -> Result<Command, String> {
     const USAGE: &str = "usage: rhizo grant cell <id> --to <holder> --rights <r,..> --label \
                          <name>, rhizo grant channel <a> <b> --label <name> [--rights <r,..>], \
                          or rhizo grant accel <n> --to <holder> --rights <r,..> --label <name> \
-                         [--accel-mem <size>] [--accel-time <pct>] [--accel-sessions <n>]";
+                         [--accel-mem <size>] [--accel-time <pct>] [--accel-sessions <n>] \
+                         [--accel-kv <size>]";
     let (mut words, mut to, mut given, mut label) = (Vec::new(), None, None, None);
     let (mut budget, mut budgeted) = (default_accel_budget(), false);
     let mut it = args.iter();
@@ -827,7 +888,10 @@ fn parse_grant(args: &[String]) -> Result<Command, String> {
         _ => return Err(USAGE.into()),
     };
     if budgeted && kind != "accelerator" {
-        return Err("--accel-mem, --accel-time and --accel-sessions are for `grant accel`".into());
+        return Err(
+            "--accel-mem, --accel-time, --accel-sessions and --accel-kv are for `grant accel`"
+                .into(),
+        );
     }
     let rights = match (given, kind) {
         (Some(r), _) => rights(kind, &r)?,
@@ -1134,8 +1198,8 @@ fn default_accel_budget() -> rhizo_control::AccelBudget {
     }
 }
 
-/// Sets the part of `budget` that `--accel-mem`, `--accel-time` or
-/// `--accel-sessions` (`flag`) names to `value`.
+/// Sets the part of `budget` that `--accel-mem`, `--accel-time`,
+/// `--accel-sessions` or `--accel-kv` (`flag`) names to `value`.
 fn accel_budget_flag(
     budget: &mut rhizo_control::AccelBudget,
     flag: &str,
@@ -1143,6 +1207,7 @@ fn accel_budget_flag(
 ) -> Result<(), String> {
     match flag {
         "--accel-mem" => budget.mem = crate::tree::size(value)?,
+        "--accel-kv" => budget.kv_host = crate::tree::size(value)?,
         "--accel-sessions" => budget.sessions = number(flag, value)?,
         "--accel-time" => {
             let pct: u32 = number(flag, value.trim_end_matches('%'))?;
@@ -1184,7 +1249,7 @@ fn parse_run(args: &[String]) -> Result<Run, String> {
                 accel = Some((name.to_string(), rights("accelerator", r)?));
             }
             "--accel-label" => label = value("--accel-label")?,
-            flag @ ("--accel-mem" | "--accel-sessions" | "--accel-time") => {
+            flag @ ("--accel-mem" | "--accel-sessions" | "--accel-time" | "--accel-kv") => {
                 accel_budget_flag(&mut budget, flag, &value(flag)?)?;
             }
             "--modules" => run.modules = Some(PathBuf::from(value("--modules")?)),
@@ -1493,6 +1558,7 @@ mod tests {
                     template: true,
                     place: Place::default(),
                     bind: Vec::new(),
+                    bind_accel: Vec::new(),
                 }
             );
         }
@@ -1503,8 +1569,46 @@ mod tests {
                 template: false,
                 place: Place::default(),
                 bind: Vec::new(),
+                bind_accel: Vec::new(),
             }
         );
+        // Accelerator handles for its model sessions (protocol 6), each
+        // reserving what the `--accel-*` options say.
+        let Command::Load {
+            bind, bind_accel, ..
+        } = command(
+            "load agent.rhz --bind tools=3 --bind-accel chat=fake --accel-mem 1G --accel-kv 64M \
+             --bind-accel draft=gpu",
+        )
+        else {
+            panic!("not a load");
+        };
+        assert_eq!(bind, [("tools".to_string(), 3)]);
+        let budget = rhizo_control::AccelBudget {
+            mem: 1 << 30,
+            kv_host: 64 << 20,
+            ..default_accel_budget()
+        };
+        let handle = |label: &str, accel: &str| rhizo_control::AccelGrant {
+            accel: accel.into(),
+            rights: rhizo_control::rights::INFER,
+            label: label.into(),
+            budget,
+        };
+        assert_eq!(bind_accel, [handle("chat", "fake"), handle("draft", "gpu")]);
+        for refused in [
+            "load agent.rhz --bind-accel chat",
+            "load agent.rhz --bind-accel =fake",
+            "load agent.rhz --bind-accel chat=",
+            "load agent.rhz --bind-accel",
+            "load agent.rhz --accel-mem 1G",
+            "load agent.rhz --template --bind-accel chat=fake",
+            "load agent.rhz --bind-accel chat=fake --accel-time 0%",
+            "load agent.rhz --bind-accel chat=fake --accel-kv 20000000000G",
+            "load agent.rhz --bind-accel chat=fake --accel-kv lots",
+        ] {
+            assert!(parse_words(refused).is_err(), "{refused}");
+        }
         assert!(parse_words("save 7").is_err());
         assert!(parse_words("save x f").is_err());
         assert!(parse_words("save 7 f --tree --tree").is_err());
@@ -1566,6 +1670,23 @@ mod tests {
         };
         let accel = run.accel.expect("a handle");
         assert_eq!((accel.label.as_str(), accel.budget.mem), ("a", 256 << 20));
+        assert_eq!(
+            accel.budget.kv_host, 0,
+            "no KV kept in snapshots unless asked"
+        );
+        let Command::Run(run) = command("run accel --accel fake:infer --accel-kv 64M") else {
+            panic!("not run");
+        };
+        assert_eq!(run.accel.expect("a handle").budget.kv_host, 64 << 20);
+        assert!(parse_words("run accel --accel fake:infer --accel-kv 20000000000G").is_err());
+        let Command::Grant {
+            object: rhizo_control::Grantable::Accel { budget, .. },
+            ..
+        } = command("grant accel 1 --to 7 --rights infer --label chat --accel-kv 1G")
+        else {
+            panic!("not a grant");
+        };
+        assert_eq!(budget.kv_host, 1 << 30);
         let Command::Run(run) = command("run hello") else {
             panic!("not run");
         };

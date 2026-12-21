@@ -484,6 +484,12 @@ impl Server {
                     String::from("accelerator handles are the host's to give"),
                 ));
             }
+            Request::Load { bind_accel, .. } if !bind_accel.is_empty() => {
+                return Err((
+                    Error::Denied,
+                    String::from("accelerator handles are the host's to give"),
+                ));
+            }
             Request::Run(run) if run.modules.is_some() => {
                 return Err((
                     Error::Denied,

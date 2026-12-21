@@ -142,7 +142,8 @@ impl Host {
     /// [`resume`](Self::resume) of a snapshot loaded from bytes whose model
     /// sessions take the accelerator handles `binds` gives it under their
     /// labels (design D10 of `add-accelerators`), before it first runs;
-    /// `refused` is the first grant refused, if any.
+    /// `refused` is a handle refused, if one is: then it holds none of
+    /// them, and its sessions read as closed.
     pub fn resume_bound(
         &mut self,
         snapshot: Snapshot,

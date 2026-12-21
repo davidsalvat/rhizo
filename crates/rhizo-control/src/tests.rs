@@ -274,6 +274,7 @@ fn every_request_round_trips() {
             },
             placement: placed(),
             bind: Vec::new(),
+            bind_accel: Vec::new(),
         },
         Request::Load {
             size: 1,
@@ -281,6 +282,7 @@ fn every_request_round_trips() {
             host: Host::default(),
             placement: Placement::root(),
             bind: vec![(b"tools".to_vec(), 12), (b"model".to_vec(), 3)],
+            bind_accel: Vec::new(),
         },
         Request::Grant {
             to: 7,
@@ -544,6 +546,7 @@ fn input_is_bounded_and_its_flag_checked() {
         host: Host::default(),
         placement: Placement::root(),
         bind: Vec::new(),
+        bind_accel: Vec::new(),
     }
     .encode(5);
     let flag = load.len() - 15 - PLACEMENT_BYTES;
@@ -587,6 +590,7 @@ fn the_host_speaks_version_5() {
         },
         placement: placed(),
         bind: vec![(b"tools".to_vec(), 2)],
+        bind_accel: Vec::new(),
     };
     let requests = [
         (
@@ -717,6 +721,64 @@ fn accel_handle() -> Request {
     }
 }
 
+/// A load whose cell takes an accelerator handle under its sessions'
+/// label `chat` (`load --bind-accel`), and the cell handles `bind`.
+fn bound_load(bind: Vec<(Vec<u8>, u32)>) -> Request {
+    Request::Load {
+        size: 9,
+        template: false,
+        host: Host::default(),
+        placement: Placement::root(),
+        bind,
+        bind_accel: vec![accel_grant()],
+    }
+}
+
+/// A load's accelerator bindings are one list that holds some, after its
+/// cell bindings, written then even if there are none; anything else is
+/// refused.
+#[test]
+fn load_accel_bindings_have_one_encoding() {
+    let frame = |payload: Vec<u8>| Frame {
+        version: VERSION,
+        kind: 0x0f,
+        id: 1,
+        payload,
+    };
+    let plain = Request::Load {
+        size: 9,
+        template: false,
+        host: Host::default(),
+        placement: Placement::root(),
+        bind: Vec::new(),
+        bind_accel: Vec::new(),
+    }
+    .encode(1);
+    let plain = plain[HEADER_LEN..].to_vec();
+    let empty = 0u32.to_le_bytes().to_vec();
+    let bound = bound_load(Vec::new()).encode(1)[HEADER_LEN..].to_vec();
+    assert_eq!(bound[..plain.len()], plain[..]);
+    assert_eq!(bound[plain.len()..plain.len() + 4], empty[..]);
+    for refused in [
+        // No cell bindings, then an empty list of accelerator ones.
+        [plain.clone(), empty.clone(), empty].concat(),
+        // Accelerator bindings cut short.
+        bound[..bound.len() - 1].to_vec(),
+        // Bytes past them.
+        [bound.clone(), vec![0]].concat(),
+        // Rights an accelerator has not.
+        {
+            let mut b = bound.clone();
+            let at = plain.len() + 4 + 4 + 4 + 4;
+            b[at..at + 2].copy_from_slice(&0x8000u16.to_le_bytes());
+            b
+        },
+    ] {
+        assert_eq!(Request::decode(&frame(refused)), Err(Error::Malformed));
+    }
+    assert_eq!(Request::decode(&frame(bound)), Ok(bound_load(Vec::new())));
+}
+
 /// What version 5 cannot say is not written in it, and frames of other
 /// versions are read only as far as naming the kernel goes: version 4 is
 /// no longer spoken (spec `control-plane`, protocol versions on both
@@ -740,6 +802,8 @@ fn version_6_requests_stay_in_version_6() {
             request: Box::new(Request::Accels),
         },
         accel_handle(),
+        bound_load(Vec::new()),
+        bound_load(vec![(b"tools".to_vec(), 2)]),
     ] {
         assert_eq!(
             request.encode_as(PREVIOUS, 1),
@@ -771,6 +835,13 @@ fn version_6_requests_stay_in_version_6() {
     let old = Frame {
         version: PREVIOUS,
         ..frames(&accel_handle().encode(1)).remove(0)
+    };
+    assert_eq!(Request::decode(&old), Err(Error::Malformed));
+    // Nor accelerator bindings after a load's: a version-5 reader finds
+    // bytes past its bindings.
+    let old = Frame {
+        version: PREVIOUS,
+        ..frames(&bound_load(Vec::new()).encode(1)).remove(0)
     };
     assert_eq!(Request::decode(&old), Err(Error::Malformed));
     // Nor accelerators among grants, nor a list of them.
@@ -1004,6 +1075,7 @@ fn malformed_grant_frames_are_refused() {
         host: Host::default(),
         placement: Placement::root(),
         bind: Vec::new(),
+        bind_accel: Vec::new(),
     }
     .encode(1);
     let payload = load[HEADER_LEN..].to_vec();
@@ -1222,6 +1294,7 @@ fn request_v3() -> impl Strategy<Value = Request> {
             host,
             placement: Placement::root(),
             bind: Vec::new(),
+            bind_accel: Vec::new(),
         }),
     ]
 }
@@ -1253,6 +1326,7 @@ fn request_v4() -> impl Strategy<Value = Request> {
                 host,
                 placement: p,
                 bind: Vec::new(),
+                bind_accel: Vec::new(),
             },
             other => other,
         }),
@@ -1295,6 +1369,7 @@ fn request_v4() -> impl Strategy<Value = Request> {
                 host,
                 placement,
                 bind,
+                bind_accel: Vec::new(),
             }),
         grant(),
         any::<u32>().prop_map(Request::Revoke),
@@ -1417,6 +1492,21 @@ fn request() -> impl Strategy<Value = Request> {
         }),
         1 => (request_v5(), handles).prop_map(|(r, accel)| match r {
             Request::Run(run) => Request::Run(Run { accel, ..run }),
+            Request::Load {
+                size,
+                template,
+                host,
+                placement,
+                bind,
+                ..
+            } => Request::Load {
+                size,
+                template,
+                host,
+                placement,
+                bind,
+                bind_accel: accel,
+            },
             other => other,
         }),
         1 => (request_v5(), crate::cell::cell_requests::modules()).prop_map(|(r, m)| match r {
@@ -1833,6 +1923,7 @@ proptest! {
             host: Host::default(),
             placement: Placement::root(),
             bind,
+            bind_accel: Vec::new(),
         };
         let bytes = load.encode(1);
         let back = Request::decode(&frames(&bytes)[0]);
