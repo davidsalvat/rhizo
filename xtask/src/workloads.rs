@@ -141,6 +141,26 @@ fn parse_laptop(out: &VmRun) -> std::result::Result<Laptop, String> {
     if let Some(pct) = host_cpu_pct(&out.marks, "idle-start", "idle-end") {
         values.push(("laptop.idle_host_cpu_pct", "%", pct));
     }
+    // Where a stalled phase of turns went (design D3 of
+    // `steady-workload-timings`), not gated like every breakdown.
+    for (phase, slow, max, late) in [
+        (
+            "turn",
+            "breakdown.laptop.turn_slow_turns",
+            "breakdown.laptop.turn_max_us",
+            "breakdown.laptop.turn_wait_late_max_us",
+        ),
+        (
+            "resume_turn",
+            "breakdown.laptop.resume_turn_slow_turns",
+            "breakdown.laptop.resume_turn_max_us",
+            "breakdown.laptop.resume_turn_wait_late_max_us",
+        ),
+    ] {
+        values.push((slow, "turns", get(&format!("{phase}_slow_turns"))? as f64));
+        values.push((max, "us", us(&format!("{phase}_max_ns"))?));
+        values.push((late, "us", us(&format!("{phase}_wait_late_max_ns"))?));
+    }
     Ok(Laptop { values })
 }
 
@@ -369,7 +389,9 @@ mod tests {
              rhizo-laptop agents=50 suspended=45 open_ns=30000 suspend_ns=900000 \
              resume_ns=2000 turn_ns=150000 resume_turn_ns=400000 memory_bytes=60000000 \
              template_bytes=1200000 live_bytes=40000 snapshot_bytes=1100000 \
-             idle_ns=2000000000 idle_wakeups=4\n",
+             idle_ns=2000000000 idle_wakeups=4 turn_slow_turns=12 turn_max_ns=2100000 \
+             turn_wait_late_max_ns=1900000 resume_turn_slow_turns=0 resume_turn_max_ns=600000 \
+             resume_turn_wait_late_max_ns=3000\n",
             vec![mark("idle-start", 1000, 50), mark("idle-end", 3000, 60)],
         );
         let l = parse_laptop(&out).unwrap();
@@ -380,6 +402,28 @@ mod tests {
         assert_eq!(get("laptop.memory_bytes"), Some(60_000_000.0));
         assert_eq!(get("laptop.idle_wakeups_per_s"), Some(2.0));
         assert_eq!(get("laptop.idle_host_cpu_pct"), Some(0.5));
+        assert_eq!(get("breakdown.laptop.turn_slow_turns"), Some(12.0));
+        assert_eq!(get("breakdown.laptop.turn_max_us"), Some(2100.0));
+        assert_eq!(get("breakdown.laptop.turn_wait_late_max_us"), Some(1900.0));
+        assert_eq!(get("breakdown.laptop.resume_turn_slow_turns"), Some(0.0));
+        assert_eq!(
+            get("breakdown.laptop.resume_turn_wait_late_max_us"),
+            Some(3.0)
+        );
+    }
+
+    #[test]
+    fn laptop_line_without_its_stall_figures_is_refused() {
+        let out = run(
+            "rhizo-laptop agents=50 suspended=45 open_ns=30000 suspend_ns=900000 \
+             resume_ns=2000 turn_ns=150000 resume_turn_ns=400000 memory_bytes=60000000 \
+             idle_ns=2000000000 idle_wakeups=4\n",
+            vec![],
+        );
+        assert_eq!(
+            parse_laptop(&out),
+            Err("no `turn_slow_turns` in the laptop line".to_string())
+        );
     }
 
     #[test]

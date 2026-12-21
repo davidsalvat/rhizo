@@ -177,6 +177,7 @@ the VMM has no network card.
 | `laptop.memory_bytes/rhizo/<vmm>` | size | Memory the template and the 50 agents take (45 snapshots in the kernel heap included) |
 | `laptop.idle_wakeups_per_s/rhizo/<vmm>` | rate | While every agent waits (2 s, 60 s in the soak): returns of the guest's CPUs from waiting for an interrupt, per second. Idle CPUs have no tick, and only one of them programs its timer, for the earliest deadline (change `add-tickless-idle`); what still wakes them is that deadline, work handed over by another CPU, and the boot CPU polling the network card while a cell waits on a descriptor |
 | `laptop.idle_host_cpu_pct/rhizo/<vmm>` | rate | Over the same window, read on the host: the VMM process's CPU time (all threads, `/proc/PID/task/*/schedstat`) over wall time, in percent of one CPU |
+| `breakdown.laptop.<phase>_slow_turns`, `_max_us`, `_wait_late_max_us` | not gated | For the turns (`turn`) and the resumed turns (`resume_turn`) of a boot: how many took over 1 ms, the longest, and the longest a timed wait of any CPU ended after its deadline during them (change `steady-workload-timings`: on Cloud Hypervisor a boot now and then has a whole phase of turns at 1.5 or 2 ms; late waits point at the guest's wake-ups, waits on time at frames that come late) |
 
 **Server** (B2B, 1 vCPU, 1 GiB): up to 10,000 cells forked from four
 `worker` templates, in groups of ten: 4 computing (2,000 xorshift rounds),
@@ -441,9 +442,17 @@ timings are compared with baselines of the same class where it has some.
 `stepping` and `microcode` from `/proc/cpuinfo`, `cores`, `kvm`,
 `guest_pmu` (whether a guest had performance counters) and `tsc_mhz`.
 `tsc_mhz` is the TSC frequency in the host kernel's log, read with
-`dmesg` or `sudo -n dmesg`, and is `null` when neither works. `bench.yml`
-publishes `runner` as the `bench-runner` annotation, and the printed
-table ends with a `runner:` line.
+`dmesg` or `sudo -n dmesg`, and is `null` when neither works.
+`mem_latency_ns` is the host's memory latency, measured by `xtask` before
+the benchmarks, outside any guest (change `steady-workload-timings`):
+dependent loads that visit one cache line of every 4 KiB page of a
+256 MiB buffer in a fixed pseudo-random order, nanoseconds per load, the
+median of five passes of a million loads (about 0.7 s in all); `null`
+under `--icount-only`. It is recorded, not gated: on
+`intel-xeon-6975p-c` the large workloads' timings move together from one
+run to the next (issue #259), and the probe tells whether the machine
+moves them. `bench.yml` publishes `runner` as the `bench-runner`
+annotation, and the printed table ends with a `runner:` line.
 
 The class is the model name, normalized (`class` in `runner`): lower case,
 `(R)` and `(TM)` dropped, every other run of non-alphanumeric characters

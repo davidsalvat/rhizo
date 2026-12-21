@@ -179,6 +179,27 @@ pub fn idle(wait: impl FnOnce()) {
     add(Count::IdleWakeups, 1);
 }
 
+/// The longest a timed wait ended after its deadline since the last
+/// [`take_wait_late_max`] (nanoseconds; change `steady-workload-timings`).
+/// Only benchmark kernels record it.
+static WAIT_LATE_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// A timed wait ended `late_ns` after its deadline.
+#[cfg(feature = "bench-cell")]
+#[inline]
+pub fn wait_late(late_ns: u64) {
+    WAIT_LATE_MAX.fetch_max(late_ns, Ordering::Relaxed);
+}
+
+/// The longest lateness of a timed wait since the last call, and restarts.
+#[cfg_attr(
+    not(feature = "bench-cell"),
+    allow(dead_code, reason = "used by the laptop workload")
+)]
+pub fn take_wait_late_max() -> u64 {
+    WAIT_LATE_MAX.swap(0, Ordering::Relaxed)
+}
+
 /// The start of a system call (cycles; 0 while off).
 #[inline]
 pub fn syscall_start() -> u64 {

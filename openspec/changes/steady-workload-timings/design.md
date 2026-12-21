@@ -63,11 +63,13 @@ to 2.0 ms (against 0.2 to 0.3 ms) in runs 50619604119, 50695559999,
 
 `xtask`, before the first benchmark, allocates 256 MiB, links one
 cache line of every 4 KiB page into a single random cycle (seeded, so
-every run walks the same order), and times 4 million dependent loads,
-median of 5 passes, in nanoseconds per load. Every load misses the
+every run walks the same order), and times a million dependent loads,
+median of 5 passes after one untimed, in nanoseconds per load (about
+0.7 s in all). Every load misses the
 caches and the TLB, as the large workloads' scattered accesses do, and
 none of it depends on the kernel under test. It goes into `runner` as
-`mem_latency_ns` (`null` where the host is not Linux x86_64), and so
+`mem_latency_ns` (`null` under `--icount-only`, which records no
+timings), and so
 into the `bench-runner` annotation and the timing-gate issue.
 
 The probe runs on the host (the runner VM), outside any guest, so no
@@ -80,14 +82,16 @@ cancel itself out. No gate is divided by another gated metric.
 
 ## D3. Where a laptop turn's time goes on Cloud Hypervisor
 
-The laptop line adds, for the turns and for the resumed turns:
-`slow_turns` (turns over 1 ms) and `turn_max_ns`, and
-`wait_late_max_ns`: during the phase, the longest time a timed wait of
-the boot CPU (`idle_until`) ended after its deadline. `xtask` publishes
-them as `breakdown.laptop.<phase>_slow_turns`,
-`breakdown.laptop.<phase>_turn_max_us` and
-`breakdown.laptop.<phase>_wait_late_max_us`, ungated like every
-breakdown.
+The laptop line adds, for each phase (`turn`, `resume_turn`):
+`<phase>_slow_turns` (turns over 1 ms), `<phase>_max_ns` (the longest
+turn), and `<phase>_wait_late_max_ns`: during the phase, the longest
+time a timed wait of any CPU (`idle_until`) ended after its deadline
+(one `fetch_max` after each timed wait, compiled only into
+`bench-cell` kernels: the idle path of every other kernel is unchanged). `xtask`
+publishes them as `breakdown.laptop.<phase>_slow_turns`,
+`breakdown.laptop.<phase>_max_us` and
+`breakdown.laptop.<phase>_wait_late_max_us`, medians over the boots,
+ungated like every breakdown.
 
 A slow phase with `wait_late_max` near 1 to 2 ms means the guest's
 wake-ups come late (the timer or the vCPU, on the host); one with
