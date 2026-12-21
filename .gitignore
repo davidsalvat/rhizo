@@ -52,3 +52,6 @@ QWEN.md
 # --- Tool output ---
 mutants.out/
 mutants.out.old/
+
+# Python bytecode (host runs of cells/python scripts)
+__pycache__/
