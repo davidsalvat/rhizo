@@ -1280,3 +1280,41 @@ Benchmarks:
 - `chat.static_turn_us`, against `chat.turn_us`.
 - None of the gated metrics of `add-cell-hierarchy` may regress: modules
   add no path to system calls, switches, forks or the network.
+
+**Benchmarks as built (task 5.1).**
+
+- **Where they run.** The module metrics run in the numpy kernel
+  (`bench-cell` with `packages`, 1 GiB), after numpy's, on the
+  packages' dynamically linked CPython. It is the only kernel with numpy,
+  and it prints them on a `rhizo-modules` line. The chat metrics run in
+  the control benchmark beside `chat.turn_us`, through the control
+  protocol, as `rhizo chat` does.
+- **`module.add_us` and `module.add_numpy_us`.** Two metrics, since one
+  name holds one figure per VMM. The agent (`module_agent.py time 6`)
+  times each add itself with `time.monotonic_ns`, from the request to
+  the reply to an empty `repl:python` request. Every child stays, since a
+  closed channel does not end its module, so the six of each must fit
+  the module budget. Both modules are therefore loaded at least 32 MiB,
+  as `rhizo chat` loads `python`, so that twelve reservations fit the VM.
+- **`module.extra_bytes`.** The VM's free memory after the first
+  `python` child less that after the sixth, over five, each child idle
+  in its read.
+- **`module.file_bytes` and `module.full_file_bytes`.** The module
+  builder makes full files only (D5), so the sub-template is made
+  in-kernel: a base template (`module_agent.py base`, frozen at `warm`)
+  and a copy of it frozen after `import numpy`. Both are exported, and
+  the copy's file is made a delta against the base's with
+  `rhizo_snapshot::delta`, as the host would. The templates are dropped
+  before the delta, which holds both files twice.
+  - First measure (x86_64, QEMU `microvm`, TCG): 159 MB against 171 MB.
+    numpy's import (OpenBLAS's buffers among it) is most of the file,
+    and the interpreter's heap pages it touches differ from the base's.
+- **`chat.static_turn_us` and `chat.static_bytes`.** The turns of
+  `chat.turn_us`, with the static agent under the module policy and
+  limits `rhizo chat` gives it, after `python` is loaded as `rhizo chat`
+  loads it. The first turn's snippet adds the module. `chat.static_bytes`
+  is the static agent frozen once ready and saved, beside
+  `snapshot.file_bytes` (the CPython agent after a turn), on QEMU VMMs
+  as that is.
+  - First measure: 539 µs against 2,572 µs a turn, and 1.05 MB against
+    18.0 MB.
