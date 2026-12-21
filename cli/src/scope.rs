@@ -152,8 +152,8 @@ mod tests {
             })
         );
         // A version-5 client's request is scoped too, in its version.
-        let v5 = Request::Kill(9).encode_as(PREVIOUS, 8).unwrap();
-        let Wrapped::On(bytes) = wrap(&frame(&v5), 3) else {
+        let v6 = Request::Kill(9).encode_as(PREVIOUS, 8).unwrap();
+        let Wrapped::On(bytes) = wrap(&frame(&v6), 3) else {
             panic!("not sent on");
         };
         assert_eq!(frame(&bytes).version, PREVIOUS);

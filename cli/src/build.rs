@@ -215,6 +215,8 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
         let (snapshot, _) = crate::receive(&mut client, |host| Request::Save {
             cell: builders[0],
             host,
+            track: false,
+            since: None,
         })?;
         let manifest = manifest(o, &client.info.arch, &lock, &trees[0])?;
         let file = file_name(&o.out, &o.name, &o.version);

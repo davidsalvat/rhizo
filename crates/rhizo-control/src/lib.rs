@@ -56,11 +56,12 @@ use alloc::vec::Vec;
 /// module policy at `run`, design D4 of `add-cell-modules`, and builder
 /// cells: a flag at the end of `run`, the floor's `index` rules, and the
 /// lockfiles cells ask for modules with, design D5; and a CPU profile in
-/// the same byte at the end of `run`, design D6 of `add-cpu-profile`).
-pub const VERSION: u8 = 6;
+/// the same byte at the end of `run`, design D6 of `add-cpu-profile`; 7:
+/// tracked and diff saves, design D5 of `diff-save`).
+pub const VERSION: u8 = 7;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u8 = 5;
+pub const PREVIOUS: u8 = 6;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.
@@ -159,6 +160,9 @@ pub enum Error {
     /// A tree request the kernel cannot apply: a bad label, rule, limit or
     /// placement (version 4; the message says why).
     Invalid,
+    /// A diff save names an export id other than the cell's last tracked
+    /// save (version 7, design D2 of `diff-save`).
+    NotTracked,
 }
 
 impl Error {
@@ -177,6 +181,7 @@ impl Error {
             Error::BadSnapshot => 11,
             Error::Denied => 12,
             Error::Invalid => 13,
+            Error::NotTracked => 14,
         }
     }
 
@@ -195,6 +200,7 @@ impl Error {
             11 => Error::BadSnapshot,
             12 => Error::Denied,
             13 => Error::Invalid,
+            14 => Error::NotTracked,
             _ => return None,
         })
     }
@@ -215,6 +221,7 @@ impl Error {
             Error::BadSnapshot => "not a snapshot this kernel can load",
             Error::Denied => "not allowed",
             Error::Invalid => "invalid tree request",
+            Error::NotTracked => "not the cell's last tracked save",
         }
     }
 }
@@ -1066,6 +1073,10 @@ pub enum CpuProfile {
 /// The bits of `run`'s last byte (version 6): the builder flag, then the
 /// CPU profile in two bits; the others are zero.
 const BUILDER: u8 = 1;
+/// `save`'s flags (version 7, design D5 of `diff-save`): track the
+/// cell's pages after it, send only those changed since a tracked save.
+const SAVE_TRACK: u8 = 1;
+const SAVE_DIFF: u8 = 2;
 const PROFILE_SHIFT: u8 = 1;
 
 impl Default for Run {
@@ -1171,8 +1182,18 @@ pub enum Request {
     /// Send the snapshot of a suspended cell or a template, as bytes that
     /// stand alone, over TCP to `port` at `host` (the host as the guest
     /// reaches it, through the network card); replies [`Body::Bytes`],
-    /// their total, once the host has them all.
-    Save { cell: u32, host: Host },
+    /// their total, once the host has them all. With `track` (version 7,
+    /// design D5 of `diff-save`), the kernel then marks the cell's pages
+    /// clean under a new export id, and replies [`Body::Saved`]; with
+    /// `since`, the export id of the cell's last tracked save, it sends
+    /// only the pages written since, the others as references to that
+    /// save ([`Error::NotTracked`] if it is not the last).
+    Save {
+        cell: u32,
+        host: Host,
+        track: bool,
+        since: Option<u64>,
+    },
     /// Send, as [`Request::Save`] does, one bundle of a subtree every cell
     /// of which is suspended, with the channels between its members
     /// (version 4, design D13 of `add-cell-hierarchy`: `save`'s tree flag,
@@ -1233,8 +1254,7 @@ pub enum Request {
         /// were opened under, which they are put back on (version 6,
         /// `load --bind-accel`, design D10 of `add-accelerators`). Written
         /// only when there are some, after `bind` (then written even if
-        /// empty): a load without them reads as before, and version 5
-        /// cannot say them.
+        /// empty): a load without them reads as before.
         bind_accel: Vec<AccelGrant>,
     },
     /// The deny floor no egress policy reaches (version 4, design D7 of
@@ -1346,9 +1366,9 @@ impl Request {
 
     /// The frame of this request in `version` ([`VERSION`] or
     /// [`PREVIOUS`]); [`Error::Version`] if that version cannot say it
-    /// (approvals, a CPU set on `reparent`).
+    /// (a save's tracking flags).
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
-        let v6 = match version {
+        let v7 = match version {
             VERSION => true,
             PREVIOUS => false,
             _ => return Err(Error::Version),
@@ -1369,22 +1389,14 @@ impl Request {
                 w.u8(run.input as u8)
                     .placement(&run.placement)
                     .u8(run.watch as u8);
-                if v6 {
-                    w.accel_grants(&run.accel);
-                    if let Some(m) = &run.modules {
-                        w.modules(m);
-                    }
-                    let flags =
-                        (run.builder as u8 * BUILDER) | ((run.cpu_profile as u8) << PROFILE_SHIFT);
-                    if flags != 0 {
-                        w.u8(flags);
-                    }
-                } else if !run.accel.is_empty()
-                    || run.modules.is_some()
-                    || run.builder
-                    || run.cpu_profile != CpuProfile::Host
-                {
-                    return Err(Error::Version);
+                w.accel_grants(&run.accel);
+                if let Some(m) = &run.modules {
+                    w.modules(m);
+                }
+                let flags =
+                    (run.builder as u8 * BUILDER) | ((run.cpu_profile as u8) << PROFILE_SHIFT);
+                if flags != 0 {
+                    w.u8(flags);
                 }
                 kind::RUN
             }
@@ -1434,19 +1446,31 @@ impl Request {
                 w.u32(*cell);
                 kind::FREEZE
             }
-            Request::Save { cell, host }
-            | Request::SaveTree { cell, host }
-            | Request::SaveViews { cell, host } => {
+            Request::Save {
+                cell,
+                host,
+                track,
+                since,
+            } => {
                 w.u32(*cell).host(host);
-                match self {
-                    Request::SaveTree { .. } => {
-                        w.u8(1);
+                // The flags (version 7), after a tree flag of 0, are
+                // written only when set, and the export id only with the
+                // diff flag: one encoding each.
+                let flags = (*track as u8 * SAVE_TRACK) | (since.is_some() as u8 * SAVE_DIFF);
+                if flags != 0 {
+                    if !v7 {
+                        return Err(Error::Version);
                     }
-                    Request::SaveViews { .. } => {
-                        w.u8(2);
+                    w.u8(0).u8(flags);
+                    if let Some(since) = since {
+                        w.u64(*since);
                     }
-                    _ => {}
                 }
+                kind::SAVE
+            }
+            Request::SaveTree { cell, host } | Request::SaveViews { cell, host } => {
+                let tree = matches!(self, Request::SaveTree { .. });
+                w.u32(*cell).host(host).u8(if tree { 1 } else { 2 });
                 kind::SAVE
             }
             Request::Load {
@@ -1465,9 +1489,6 @@ impl Request {
                     });
                 }
                 if !bind_accel.is_empty() {
-                    if !v6 {
-                        return Err(Error::Version);
-                    }
                     w.accel_grants(bind_accel);
                 }
                 kind::LOAD
@@ -1491,9 +1512,6 @@ impl Request {
             } => {
                 w.u32(*cell).limits(limits);
                 if *budgets != Budgets::NONE {
-                    if !v6 {
-                        return Err(Error::Version);
-                    }
                     w.budgets(budgets);
                 }
                 kind::LIMITS
@@ -1504,12 +1522,8 @@ impl Request {
                 index,
             } => {
                 w.rules(deny).rules(carved);
-                match (v6, index.is_empty()) {
-                    (_, true) => {}
-                    (true, false) => {
-                        w.rules(index);
-                    }
-                    (false, false) => return Err(Error::Version),
+                if !index.is_empty() {
+                    w.rules(index);
                 }
                 kind::FLOOR
             }
@@ -1531,14 +1545,8 @@ impl Request {
                 match object {
                     Grantable::Cell(c) => w.u8(0).u32(*c),
                     Grantable::Channel(c) => w.u8(1).u32(*c),
-                    Grantable::Accel { accel, budget } if v6 => {
-                        w.u8(2).u32(*accel).accel_budget(budget)
-                    }
-                    Grantable::Accel { .. } => return Err(Error::Version),
+                    Grantable::Accel { accel, budget } => w.u8(2).u32(*accel).accel_budget(budget),
                 };
-                if !v6 && rights & rights::SIGNAL != 0 {
-                    return Err(Error::Version);
-                }
                 w.u16(*rights).bytes(label);
                 kind::GRANT
             }
@@ -1561,7 +1569,6 @@ impl Request {
                 w.u32(*id).u8(*approve as u8);
                 kind::ANSWER
             }
-            _ if !v6 => return Err(Error::Version),
             Request::Accel {
                 name,
                 models,
@@ -1605,19 +1612,19 @@ impl Request {
     /// The request a frame carries, in its version ([`VERSION`] or
     /// [`PREVIOUS`]).
     pub fn decode(frame: &Frame) -> Result<Self, Error> {
-        let v6 = match frame.version {
+        let v7 = match frame.version {
             VERSION => true,
             PREVIOUS => false,
             _ => return Err(Error::Version),
         };
         let mut r = Reader(&frame.payload);
-        let request = Self::read(frame.kind, &mut r, v6, true)?;
+        let request = Self::read(frame.kind, &mut r, v7, true)?;
         r.end()?;
         Ok(request)
     }
 
     /// A `run` request in `r`.
-    fn read_run(r: &mut Reader<'_>, v6: bool) -> Result<Run, Error> {
+    fn read_run(r: &mut Reader<'_>) -> Result<Run, Error> {
         let mut run = Run {
             image: r.bytes()?,
             files_from: r.bytes()?,
@@ -1627,20 +1634,17 @@ impl Request {
             input: r.flag()?,
             placement: r.placement()?,
             watch: r.flag()?,
-            accel: match v6 {
-                true => r.accel_grants()?,
-                false => Vec::new(),
-            },
+            accel: r.accel_grants()?,
             // Present only when there is one: one encoding each. A
             // policy takes more than the one byte of the flags.
-            modules: match v6 && r.0.len() > 1 {
+            modules: match r.0.len() > 1 {
                 true => Some(alloc::boxed::Box::new(r.modules()?)),
                 false => None,
             },
             ..Run::default()
         };
         // The flags byte, present only when a flag is set: one encoding.
-        if v6 && !r.0.is_empty() {
+        if !r.0.is_empty() {
             let flags = r.u8()?;
             run.builder = flags & BUILDER != 0;
             run.cpu_profile = match flags >> PROFILE_SHIFT {
@@ -1653,10 +1657,10 @@ impl Request {
     }
 
     /// The request of `kind` in `r`; `outer`: it may be a scoped one.
-    fn read(kind: u8, r: &mut Reader<'_>, v6: bool, outer: bool) -> Result<Self, Error> {
+    fn read(kind: u8, r: &mut Reader<'_>, v7: bool, outer: bool) -> Result<Self, Error> {
         let tree = Reader::flag;
         let request = match kind {
-            kind::RUN => Request::Run(Self::read_run(r, v6)?),
+            kind::RUN => Request::Run(Self::read_run(r)?),
             kind::LIST => Request::List,
             kind::SUSPEND => {
                 let cell = r.u32()?;
@@ -1709,9 +1713,31 @@ impl Request {
             kind::SAVE => {
                 let (cell, host) = (r.u32()?, r.host()?);
                 // The flag (1: the tree, 2: with views) is written only
-                // when set: one encoding each.
+                // when set, or before the save's flags (version 7): one
+                // encoding each.
                 match (!r.0.is_empty()).then(|| r.u8()).transpose()? {
-                    None => Request::Save { cell, host },
+                    None => Request::Save {
+                        cell,
+                        host,
+                        track: false,
+                        since: None,
+                    },
+                    Some(0) if v7 => {
+                        let flags = r.u8()?;
+                        if flags == 0 || flags & !(SAVE_TRACK | SAVE_DIFF) != 0 {
+                            return Err(Error::Malformed);
+                        }
+                        let since = match flags & SAVE_DIFF != 0 {
+                            true => Some(r.u64()?),
+                            false => None,
+                        };
+                        Request::Save {
+                            cell,
+                            host,
+                            track: flags & SAVE_TRACK != 0,
+                            since,
+                        }
+                    }
                     Some(1) => Request::SaveTree { cell, host },
                     Some(2) => Request::SaveViews { cell, host },
                     Some(_) => return Err(Error::Malformed),
@@ -1726,7 +1752,7 @@ impl Request {
                     true => None,
                     false => Some(r.list(|r| Ok((r.bytes()?, r.u32()?)))?),
                 };
-                let bind_accel = match v6 && !r.0.is_empty() {
+                let bind_accel = match !r.0.is_empty() {
                     true => Some(r.accel_grants()?),
                     false => None,
                 };
@@ -1759,7 +1785,7 @@ impl Request {
                 cell: r.u32()?,
                 limits: r.limits()?,
                 // Present only when it changes something: one encoding.
-                budgets: match v6 && !r.0.is_empty() {
+                budgets: match !r.0.is_empty() {
                     true => r.budgets()?,
                     false => Budgets::NONE,
                 },
@@ -1774,14 +1800,14 @@ impl Request {
                 let object = match r.u8()? {
                     0 => Grantable::Cell(r.u32()?),
                     1 => Grantable::Channel(r.u32()?),
-                    2 if v6 => Grantable::Accel {
+                    2 => Grantable::Accel {
                         accel: r.u32()?,
                         budget: r.accel_budget()?,
                     },
                     _ => return Err(Error::Malformed),
                 };
                 let rights = r.u16()?;
-                if rights & !object.rights() != 0 || !v6 && rights & rights::SIGNAL != 0 {
+                if rights & !object.rights() != 0 {
                     return Err(Error::Malformed); // unknown rights
                 }
                 Request::Grant {
@@ -1798,7 +1824,7 @@ impl Request {
                 let kind = r.u8()?;
                 let payload = r.bytes()?;
                 let mut inner = Reader(&payload);
-                let request = Self::read(kind, &mut inner, v6, false)?;
+                let request = Self::read(kind, &mut inner, v7, false)?;
                 inner.end()?;
                 Request::Scoped {
                     root,
@@ -1809,7 +1835,7 @@ impl Request {
             kind::FLOOR => Request::Floor {
                 deny: r.rules()?,
                 carved: r.rules()?,
-                index: match v6 && !r.0.is_empty() {
+                index: match !r.0.is_empty() {
                     true => match r.rules()? {
                         index if index.is_empty() => return Err(Error::Malformed),
                         index => index,
@@ -1822,7 +1848,6 @@ impl Request {
                 id: r.u32()?,
                 approve: r.flag()?,
             },
-            _ if !v6 => return Err(Error::UnknownKind),
             kind::ACCEL => Request::Accel {
                 name: r.bytes()?,
                 models: r.list(|r| {
@@ -1968,6 +1993,12 @@ pub enum Body {
     Cell(u32),
     Cells(Vec<u32>),
     Bytes(u64),
+    /// A tracked save's bytes and the export id it was given (version 7,
+    /// design D5 of `diff-save`): what a later diff save names.
+    Saved {
+        bytes: u64,
+        export_id: u64,
+    },
     List(Vec<CellInfo>),
     Stats(Stats),
     /// Grants (version 4).
@@ -2036,17 +2067,22 @@ impl Message {
                     Body::Bytes(n) => {
                         w.u8(3).u64(*n);
                     }
-                    // Version 5 says which cells are module children and
-                    // their policies, with a tag of its own (8) so that a
-                    // reader from before refuses it; a list without either
-                    // keeps tag 4, the bytes it always had.
+                    // The export id trails the bytes; version 6 has none.
+                    Body::Saved { bytes, export_id } => {
+                        w.u8(3).u64(*bytes);
+                        if version == VERSION {
+                            w.u64(*export_id);
+                        }
+                    }
+                    // Which cells are module children and their policies
+                    // (version 5) have a tag of their own (8); a list
+                    // without either keeps tag 4, the bytes it always had.
                     Body::List(cells) => {
-                        let more = version >= 5
-                            && cells.iter().any(|c| {
-                                c.tree
-                                    .as_ref()
-                                    .is_some_and(|t| t.module || t.modules.is_some())
-                            });
+                        let more = cells.iter().any(|c| {
+                            c.tree
+                                .as_ref()
+                                .is_some_and(|t| t.module || t.modules.is_some())
+                        });
                         w.u8(if more { 8 } else { 4 }).list(cells, |w, c| {
                             w.u32(c.id).bytes(&c.image);
                             c.state.write(w);
@@ -2086,26 +2122,19 @@ impl Message {
                                 Held::Endpoint(e) => w.u8(1).u32(e),
                                 Held::Accel(a) => w.u8(2).u32(a),
                             };
-                            // Version 5 has no signal right to name.
-                            let rights = match version {
-                                VERSION => g.rights,
-                                _ => g.rights & !rights::SIGNAL,
-                            };
-                            w.u16(rights).bytes(&g.label).u32(g.grantor);
+                            w.u16(g.rights).bytes(&g.label).u32(g.grantor);
                             match g.parent {
                                 None => w.u8(0),
                                 Some(p) => w.u8(1).u32(p),
                             };
                         });
                     }
-                    // Version 4 has none: its decoder refuses the tag.
                     Body::Approvals(waiting) => {
                         w.u8(7).list(waiting, |w, (id, a)| {
                             w.u32(*id);
                             a.write(w);
                         });
                     }
-                    // Version 5 has none: its decoder refuses the tag.
                     Body::Modules(modules) => {
                         w.u8(10).list(modules, |w, m| {
                             w.bytes(&m.name).bytes(&m.version);
@@ -2116,13 +2145,11 @@ impl Message {
                             });
                         });
                     }
-                    // Version 5 has none: its decoder refuses the tag.
                     Body::ModuleRequests(asked) => {
                         w.u8(11).list(asked, |w, m| {
                             w.u32(m.id).u32(m.cell).bytes(&m.lockfile);
                         });
                     }
-                    // Version 5 has none: its decoder refuses the tag.
                     Body::Accels(accels) => {
                         w.u8(9).list(accels, |w, a| {
                             w.u32(a.id).bytes(&a.name).u32(a.models);
@@ -2160,8 +2187,8 @@ impl Message {
     /// of any version (so that the host can name a kernel it does not
     /// speak), anything else in [`VERSION`] or [`PREVIOUS`].
     pub fn decode(frame: &Frame) -> Result<Self, Error> {
-        let v6 = frame.version == VERSION;
-        if !v6
+        let v7 = frame.version == VERSION;
+        if !v7
             && frame.version != PREVIOUS
             && frame.kind != kind::HELLO
             && frame.kind != kind::FAILED
@@ -2177,7 +2204,13 @@ impl Message {
                     0 => Body::None,
                     1 => Body::Cell(r.u32()?),
                     2 => Body::Cells(r.list(Reader::u32)?),
-                    3 => Body::Bytes(r.u64()?),
+                    3 => match (r.u64()?, v7 && !r.0.is_empty()) {
+                        (bytes, true) => Body::Saved {
+                            bytes,
+                            export_id: r.u64()?,
+                        },
+                        (bytes, false) => Body::Bytes(bytes),
+                    },
                     tag @ (4 | 8) => Body::List(r.list(|r| {
                         Ok(CellInfo {
                             id: r.u32()?,
@@ -2215,11 +2248,11 @@ impl Message {
                         let object = match r.u8()? {
                             0 => Held::Cell(r.u32()?),
                             1 => Held::Endpoint(r.u32()?),
-                            2 if v6 => Held::Accel(r.u32()?),
+                            2 => Held::Accel(r.u32()?),
                             _ => return Err(Error::Malformed),
                         };
                         let rights = r.u16()?;
-                        if rights & !object.rights() != 0 || !v6 && rights & rights::SIGNAL != 0 {
+                        if rights & !object.rights() != 0 {
                             return Err(Error::Malformed);
                         }
                         Ok(GrantInfo {
@@ -2233,7 +2266,7 @@ impl Message {
                         })
                     })?),
                     7 => Body::Approvals(r.list(|r| Ok((r.u32()?, cell::Approval::read(r)?)))?),
-                    9 if v6 => Body::Accels(r.list(|r| {
+                    9 => Body::Accels(r.list(|r| {
                         Ok(AccelInfo {
                             id: r.u32()?,
                             name: r.bytes()?,
@@ -2250,7 +2283,7 @@ impl Message {
                             })?,
                         })
                     })?),
-                    10 if v6 => Body::Modules(r.list(|r| {
+                    10 => Body::Modules(r.list(|r| {
                         Ok(ModuleInfo {
                             name: r.bytes()?,
                             version: r.bytes()?,
@@ -2264,7 +2297,7 @@ impl Message {
                             children: r.list(Reader::u32)?,
                         })
                     })?),
-                    11 if v6 => Body::ModuleRequests(r.list(|r| {
+                    11 => Body::ModuleRequests(r.list(|r| {
                         Ok(ModuleRequest {
                             id: r.u32()?,
                             cell: r.u32()?,

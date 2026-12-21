@@ -126,6 +126,23 @@ know, without comparing, which pages the cell has not written since.
   trailing. `encode_as(6)` returns `Error::Version` when any of them is
   set, and the host still speaks version 6 without them.
 
+As built (task 1.3):
+
+- The flags follow `save`'s existing tree flag as a 0 byte, then
+  `flags`, then `since` only with the diff bit: a plain `save` keeps its
+  bytes, and each request has one encoding (`Request::Save` gains
+  `track` and `since: Option<u64>`).
+- The reply is a new `Body::Saved { bytes, export_id }` under tag 3:
+  version 7 writes the id after the bytes, version 6 drops it.
+- `Error::NotTracked` (code 14) refuses a diff whose base is not the
+  last tracked save.
+- The host speaks 6 and 7 only, as it spoke 5 and 6 (`cef977a`'s
+  precedent, decided by the coordinator): version 5 frames are refused
+  with `Error::Version`, and the code for it is gone. The cells that
+  write kernel-endpoint frames take version 7.
+- Until task 2.1 the kernel refuses tracked saves (`Invalid`) and diff
+  saves (`NotTracked`: no cell has a tracked save).
+
 ## D6. Metrics
 
 **`cargo xtask bench`, both architectures:**

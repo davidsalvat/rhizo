@@ -808,7 +808,12 @@ fn save(
     let (bytes, reply) = receive(client, |host| match (tree, views) {
         (true, _) => Request::SaveTree { cell: id, host },
         (false, true) => Request::SaveViews { cell: id, host },
-        (false, false) => Request::Save { cell: id, host },
+        (false, false) => Request::Save {
+            cell: id,
+            host,
+            track: false,
+            since: None,
+        },
     })?;
     let tmp = file.with_extension("partial");
     std::fs::write(&tmp, &bytes)

@@ -584,7 +584,22 @@ impl Server {
                     )),
                 }
             }
-            Request::Save { cell, host } => self.save(cell, host, false),
+            Request::Save {
+                cell,
+                host,
+                track: false,
+                since: None,
+            } => self.save(cell, host, false),
+            // Tracked saves come with task 2.1 of `diff-save`: until then
+            // no cell has one to diff from.
+            Request::Save { since: Some(_), .. } => Err((
+                Error::NotTracked,
+                String::from("no cell has a tracked save"),
+            )),
+            Request::Save { .. } => Err((
+                Error::Invalid,
+                String::from("tracked saves are not supported yet"),
+            )),
             Request::SaveViews { cell, host } => self.save(cell, host, true),
             Request::SaveTree { cell, host } => self.save_tree(cell, host),
             Request::Load {

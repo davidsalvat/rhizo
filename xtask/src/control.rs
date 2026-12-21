@@ -1166,7 +1166,15 @@ fn save(vm: &mut Vm, vmm: Vmm, cell: u32) -> Result<(Vec<u8>, Duration)> {
     let host = transfer.host;
     let received = transfer.receive();
     let t0 = Instant::now();
-    done(vm, &Request::Save { cell, host })?;
+    done(
+        vm,
+        &Request::Save {
+            cell,
+            host,
+            track: false,
+            since: None,
+        },
+    )?;
     let took = t0.elapsed();
     let bytes = received.join().map_err(|_| "the transfer panicked")??;
     Ok((bytes, took))
