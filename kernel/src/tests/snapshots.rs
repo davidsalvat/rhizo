@@ -22,7 +22,7 @@ pub(super) const ALL: &[TestCase] = &[
 /// `snapshot` as a file read back: its pages held as bytes, restored lazily
 /// (a snapshot the kernel took holds frames, mapped at resume, change
 /// `incremental-suspend`).
-fn from_file(snapshot: Snapshot) -> Snapshot {
+fn from_file(snapshot: &Snapshot) -> Snapshot {
     let crc = crate::arch::mem::crc32c;
     let bytes = snapshot.export(&DirectMap, crc);
     Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("valid")
@@ -104,7 +104,7 @@ fn lazy_resume_restores_only_touched_pages() {
     while host.output(id) != Some(b"filled\n") {
         host.step();
     }
-    let snapshot = from_file(host.suspend(id).expect("live"));
+    let snapshot = from_file(&host.suspend(id).expect("live"));
     let pages = snapshot.pages();
     let id = host
         .resume(snapshot, Resume::Lazy, true, false)
@@ -138,7 +138,7 @@ fn a_fork_short_of_frames_loses_no_page() {
     while host.output(id) != Some(b"filled\n") {
         host.step();
     }
-    let snapshot = from_file(host.suspend(id).expect("live"));
+    let snapshot = from_file(&host.suspend(id).expect("live"));
     let pages = snapshot.pages();
     let id = host
         .resume(snapshot, Resume::Lazy, true, false)
@@ -362,7 +362,7 @@ fn a_second_suspend_stores_only_what_changed() {
         snapshot.heap_bytes()
     );
     // Its first page written once (1 + 1), the next as filled (2).
-    let file = from_file(snapshot);
+    let file = from_file(&snapshot);
     for (at, word) in [(MMAP_BASE, 2u64), (MMAP_BASE + FRAME_SIZE, 2)] {
         let page = file.page(file.find(at).expect("mapped"));
         let Data::Bytes(data) = page.data else {
