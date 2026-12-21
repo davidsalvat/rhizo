@@ -117,3 +117,27 @@ thread of Cloud Hypervisor, or the host's network path).
   `intel-xeon-6975p-c` after `cow-small-pages` (about 10 % faster on
   every class, D1) is a separate baseline pull request, sequenced by
   the coordinator, not part of this change.
+
+## D5. The chat turn split (decided by the coordinator on #259)
+
+`chat.turn_us` on Cloud Hypervisor is bimodal on `amd-epyc-7763`
+runners: 8 of 13 boots at 265–334 µs and 5 at 988–1656 µs, where
+the same runner's Firecracker and QEMU figures stay at 248–288 µs. A
+slow boot is slow on almost every turn (median 1656 µs, p90 1724 µs
+on 1700d7c): a state of the boot, not the occasional stall of the
+laptop's phases. The gate is neither widened nor re-learned to absorb
+the two modes: the cause is looked for.
+
+The figure leaves out the model's whole HTTP exchange, so the network
+card is not in it. What is left is the control channel (Cloud
+Hypervisor's vsock, both ways), waking the agent, and the agent's own
+work. The agent already reports `agent_ns`, its own time for the turn,
+so the host splits each turn at no cost to the guest:
+`breakdown.chat.channel_us` (the host's time less `agent_ns`: the
+channel both ways and the wake-up) and `breakdown.chat.agent_us`
+(`agent_ns` less `model_ns`: the agent's own work). Both are medians
+of the same 20 turns as `chat.turn_us`, and neither is gated. The
+part that carries the extra millisecond on a slow boot says where to
+look next: in the channel, Cloud Hypervisor's vsock device and the
+kernel's look at it; in the agent, the guest's CPU, its clock and
+timer, on that boot.
