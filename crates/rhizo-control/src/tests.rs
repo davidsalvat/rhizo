@@ -181,6 +181,7 @@ fn every_request_round_trips() {
         Request::Limits {
             cell: 7,
             limits: placed().limits,
+            budgets: Budgets::NONE,
         },
         Request::Floor {
             deny: Vec::new(),
@@ -1343,7 +1344,11 @@ fn request_v4() -> impl Strategy<Value = Request> {
                 ceiling
             }
         ),
-        (any::<u32>(), limits()).prop_map(|(cell, limits)| Request::Limits { cell, limits }),
+        (any::<u32>(), limits()).prop_map(|(cell, limits)| Request::Limits {
+            cell,
+            limits,
+            budgets: Budgets::NONE
+        }),
         (egress(), egress()).prop_map(|(d, c)| {
             let rules = |e: Egress| match e {
                 Egress::Rules(r) => r,
@@ -1405,6 +1410,20 @@ fn request_v5() -> impl Strategy<Value = Request> {
             request: Box::new(r)
         }),
     ]
+}
+
+/// A record that changes something, each part in the one way it is
+/// written: no budget of its own is `Some(None)`, never `NetBudget::NONE`.
+fn budgets() -> impl Strategy<Value = Budgets> {
+    let net =
+        proptest::option::of((any::<u64>(), any::<u32>()).prop_map(|(bps, conns)| {
+            Some(NetBudget { bps, conns }).filter(|b| *b != NetBudget::NONE)
+        }));
+    let on = prop_oneof![Just(OnDeadline::Suspend), Just(OnDeadline::Kill)];
+    let deadline = proptest::option::of(proptest::option::of((any::<u64>(), on)));
+    (net, deadline)
+        .prop_map(|(net, deadline)| Budgets { net, deadline })
+        .prop_filter("a record changes something", |b| *b != Budgets::NONE)
 }
 
 fn accel_budget() -> impl Strategy<Value = AccelBudget> {
@@ -1475,6 +1494,13 @@ fn request() -> impl Strategy<Value = Request> {
             }
         }),
         Just(Request::ModuleRequests),
+        (any::<u32>(), limits(), budgets()).prop_map(|(cell, limits, budgets)| {
+            Request::Limits {
+                cell,
+                limits,
+                budgets,
+            }
+        }),
     ];
     let handles = proptest::collection::vec(
         (bytes(), any::<u16>(), bytes(), accel_budget()).prop_map(
@@ -2378,4 +2404,106 @@ fn signal_right() {
         }]),
     };
     assert_eq!(old, shown, "version 5 does not name it");
+}
+
+/// The record on `limits` (version 6, design D7 of `add-budgets-v2`):
+/// written after the limits only when it changes something, so a
+/// `limits` without one keeps its bytes; version 5 cannot say it.
+#[test]
+fn limits_budgets_stay_in_version_6() {
+    let limits = |budgets| Request::Limits {
+        cell: 7,
+        limits: Limits::NONE,
+        budgets,
+    };
+    let plain = limits(Budgets::NONE);
+    let old = plain.encode_as(PREVIOUS, 1).unwrap();
+    assert_eq!(old[HEADER_LEN..], plain.encode(1)[HEADER_LEN..]);
+    for budgets in [
+        Budgets {
+            net: Some(Some(NetBudget {
+                bps: 256 << 10,
+                conns: 8,
+            })),
+            deadline: None,
+        },
+        Budgets {
+            net: Some(None),
+            deadline: Some(None),
+        },
+        Budgets {
+            net: None,
+            deadline: Some(Some((90_000_000_000, OnDeadline::Kill))),
+        },
+    ] {
+        let request = limits(budgets);
+        assert_eq!(request.encode_as(PREVIOUS, 1), Err(Error::Version));
+        let bytes = request.encode(1);
+        assert_eq!(bytes.len(), plain.encode(1).len() + 24);
+        assert_eq!(Request::decode(&frames(&bytes)[0]), Ok(request));
+    }
+    // No budget of its own is written one way only.
+    let unlimited = limits(Budgets {
+        net: Some(Some(NetBudget::NONE)),
+        deadline: None,
+    });
+    let none = limits(Budgets {
+        net: Some(None),
+        deadline: None,
+    });
+    assert_eq!(unlimited.encode(1), none.encode(1));
+    // A version-5 frame with a record has bytes left over.
+    let old = Frame {
+        version: PREVIOUS,
+        ..frames(&none.encode(1)).remove(0)
+    };
+    assert_eq!(Request::decode(&old), Err(Error::Malformed));
+}
+
+/// Every way a record can be wrong is refused: unknown bits, padding,
+/// nothing set, an unknown action, a time without an action, fields of a
+/// part not set, and a cut record.
+#[test]
+fn limits_budgets_are_checked() {
+    let good = Request::Limits {
+        cell: 7,
+        limits: Limits::NONE,
+        budgets: Budgets {
+            net: None,
+            deadline: Some(Some((5, OnDeadline::Suspend))),
+        },
+    };
+    let found = frames(&good.encode(1)).remove(0);
+    let at = found.payload.len() - 24;
+    // The record with byte `i` set to `v`.
+    let with = |i: usize, v: u8| {
+        let mut payload = found.payload.clone();
+        payload[at + i] = v;
+        Request::decode(&Frame {
+            payload,
+            ..found.clone()
+        })
+    };
+    assert_eq!(with(0, 2), Ok(good));
+    for (what, i, v) in [
+        ("an unknown bit", 0, 6),
+        ("nothing set", 0, 0),
+        ("padding", 2, 1),
+        ("padding", 3, 1),
+        ("an unknown action", 1, 3),
+        ("a time without an action", 1, 0),
+        ("connections of a budget not set", 4, 1),
+        ("a rate of a budget not set", 8, 1),
+        ("an action of a deadline not set", 0, 1),
+    ] {
+        assert_eq!(with(i, v), Err(Error::Malformed), "{what}");
+    }
+    // Cut anywhere in the record.
+    for len in at + 1..found.payload.len() {
+        let cut = Frame {
+            payload: found.payload[..len].to_vec(),
+            ..found.clone()
+        };
+        assert_eq!(Request::decode(&cut), Err(Error::Malformed), "{len}");
+    }
 }
