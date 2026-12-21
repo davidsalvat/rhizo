@@ -3,7 +3,8 @@
 //! reach, QEMU's user network, and a tap device each for Firecracker and
 //! Cloud Hypervisor when `sudo` allows it; and a fake model server, an
 //! HTTP chat API (design D1 of `add-reference-workloads` and of
-//! `add-agent-workload`); and `rhizo accel serve` with its fake engine and
+//! `add-agent-workload`) that is also a package index of one package
+//! (task 3.3 of `add-cell-modules`); and `rhizo accel serve` with its fake engine and
 //! a hosted model on a fake API server, the accelerator broker the kernel
 //! reaches with `accel=` (tasks 1.4 and 3.2 of `add-accelerators`).
 
@@ -416,14 +417,23 @@ fn serve_model(mut stream: TcpStream, delay: Duration) {
         let request: Vec<u8> = pending.drain(..end).collect();
         served += 1;
         thread::sleep(delay);
-        let body = model_answer(&request, served);
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-             Connection: {}\r\n\r\n{body}",
+        let (kind, body) = index_answer(&request).unwrap_or_else(|| {
+            (
+                "application/json",
+                model_answer(&request, served).into_bytes(),
+            )
+        });
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+             Connection: {}\r\n\r\n",
             body.len(),
             if close { "close" } else { "keep-alive" }
         );
-        if stream.write_all(reply.as_bytes()).is_err() || close {
+        if stream
+            .write_all(&[head.as_bytes(), &body].concat())
+            .is_err()
+            || close
+        {
             return;
         }
     }
@@ -606,6 +616,114 @@ fn tap_device(tap: &'static str, host: &str) -> Result<(), String> {
             Ok(())
         })
         .clone()
+}
+
+/// The package an agent installs with `pip` from the fake model server's
+/// package index (spec `cell-modules`, "Packages installed by an agent
+/// stay private"; task 3.3 of `add-cell-modules`): its index page (PEP
+/// 503) and its wheel's path.
+const PRIVATE_INDEX: &[u8] = b"GET /simple/rhizo-private/ ";
+const PRIVATE_WHEEL: &str = "/files/rhizo_private-1.0-py3-none-any.whl";
+
+/// The index's answer to `request` (content type and body), if it asks
+/// for the private package's index page or wheel.
+fn index_answer(request: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+    if request.starts_with(PRIVATE_INDEX) {
+        let page = format!("<a href=\"{PRIVATE_WHEEL}\">rhizo_private-1.0-py3-none-any.whl</a>\n");
+        return Some(("text/html", page.into_bytes()));
+    }
+    let wheel_request = format!("GET {PRIVATE_WHEEL} ");
+    request.starts_with(wheel_request.as_bytes()).then(|| {
+        let wheel = wheel(&[
+            ("rhizo_private.py", b"VALUE = 42\n"),
+            (
+                "rhizo_private-1.0.dist-info/METADATA",
+                b"Metadata-Version: 2.1\nName: rhizo-private\nVersion: 1.0\n",
+            ),
+            (
+                "rhizo_private-1.0.dist-info/WHEEL",
+                b"Wheel-Version: 1.0\nGenerator: rhizo\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            ),
+            (
+                "rhizo_private-1.0.dist-info/RECORD",
+                b"rhizo_private.py,,\nrhizo_private-1.0.dist-info/METADATA,,\n\
+                  rhizo_private-1.0.dist-info/WHEEL,,\nrhizo_private-1.0.dist-info/RECORD,,\n",
+            ),
+        ]);
+        ("application/octet-stream", wheel)
+    })
+}
+
+/// A wheel of `files` (name, contents), its entries stored: a zip file
+/// (APPNOTE 6.3), as a builder cell reads it.
+pub(crate) fn wheel(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let crc32 = |data: &[u8]| {
+        !data.iter().fold(!0u32, |mut crc, &b| {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+            }
+            crc
+        })
+    };
+    let (mut out, mut central) = (Vec::new(), Vec::new());
+    for (name, data) in files {
+        let at = u32::try_from(out.len()).expect("a small wheel");
+        let len = u32::try_from(data.len()).expect("a small file");
+        let name_len = u16::try_from(name.len()).expect("a short name");
+        // Version 2.0, no flags, stored, 1980-01-01 00:00, then the CRC and sizes.
+        let common = [
+            &20u16.to_le_bytes()[..],
+            &0u16.to_le_bytes(),
+            &0u16.to_le_bytes(),
+            &0u16.to_le_bytes(),
+            &0x21u16.to_le_bytes(),
+            &crc32(data).to_le_bytes(),
+            &len.to_le_bytes(),
+            &len.to_le_bytes(),
+            &name_len.to_le_bytes(),
+        ]
+        .concat();
+        out.extend(
+            [
+                &0x0403_4b50u32.to_le_bytes()[..],
+                &common,
+                &[0; 2],
+                name.as_bytes(),
+                data,
+            ]
+            .concat(),
+        );
+        // Made by 2.0, the same fields, no extra or comment, disk 0, no
+        // attributes, and where the entry starts.
+        central.extend(
+            [
+                &0x0201_4b50u32.to_le_bytes()[..],
+                &20u16.to_le_bytes(),
+                &common,
+                &[0; 12],
+                &at.to_le_bytes(),
+                name.as_bytes(),
+            ]
+            .concat(),
+        );
+    }
+    let count = u16::try_from(files.len()).expect("a few files");
+    let (size, at) = (central.len() as u32, out.len() as u32);
+    out.extend(central);
+    out.extend(
+        [
+            &0x0605_4b50u32.to_le_bytes()[..],
+            &[0; 4],
+            &count.to_le_bytes(),
+            &count.to_le_bytes(),
+            &size.to_le_bytes(),
+            &at.to_le_bytes(),
+            &[0; 2],
+        ]
+        .concat(),
+    );
+    out
 }
 
 #[cfg(test)]

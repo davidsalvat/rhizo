@@ -11,7 +11,8 @@
 //! (BSD-3-Clause, with OpenBLAS: BSD-3-Clause, and libgfortran: GPL-3.0
 //! with the GCC runtime library exception), requests (Apache-2.0), urllib3
 //! (MIT), idna (BSD-3-Clause), charset-normalizer (MIT) and certifi
-//! (MPL-2.0, a data file of certificates).
+//! (MPL-2.0, a data file of certificates); and pip (MIT), copied as its
+//! wheel for an agent to run (task 3.3 of `add-cell-modules`).
 
 use crate::Result;
 use crate::cpython;
@@ -77,14 +78,25 @@ const WHEELS: [Wheel; 7] = [
     },
 ];
 
+/// pip, which an agent runs from its wheel to install a package into its
+/// own files (task 3.3 of `add-cell-modules`): copied to `/app/pip.whl`,
+/// never installed into `site-packages`.
+const PIP: Wheel = Wheel {
+    file: "pip-26.3.1-py3-none-any.whl",
+    url: "81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4",
+    sha256: "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb",
+    arch: None,
+};
+
 /// The scripts a packages cell runs, from `cells/python` to `/app`: the
-/// first two by name below, the others (the modules' client and server,
-/// and an agent adding numpy) run with no argument.
-pub const SCRIPTS: [&str; 4] = [
+/// first two and the last by name below, the others (the modules' client
+/// and server, and an agent adding numpy) run with no argument.
+pub const SCRIPTS: [&str; 5] = [
     "numpy_demo.py",
     "requests_demo.py",
     "rhizo_module.py",
     "module_agent.py",
+    "pip_agent.py",
 ];
 
 /// Configured like the static CPython but linked dynamically: extension
@@ -147,6 +159,11 @@ pub fn build(out: &Path) -> Result {
         std::fs::copy(scripts.join(script), root.join("app").join(script))
             .map_err(|e| e.to_string())?;
     }
+    let pip = fetch(&PIP)?;
+    std::fs::copy(&pip, root.join("app/pip.whl")).map_err(|e| e.to_string())?;
+    // Where the packing run of the pip agent installs: thrown away.
+    let installed = dir().join("pip-root");
+    let _ = std::fs::remove_dir_all(&installed);
     // The requests script needs a server: the host's fake model.
     let server = crate::hostnet::llm_server("127.0.0.1", 0)?;
     // `-s`, as the scripts run: never a user's `site-packages`.
@@ -161,12 +178,19 @@ pub fn build(out: &Path) -> Result {
             "{}\nhttp://127.0.0.1:{server}",
             scripts.join(SCRIPTS[1]).display()
         ))
-        .args(SCRIPTS[2..].iter().map(|s| scripts.join(s)));
+        .args(SCRIPTS[2..4].iter().map(|s| scripts.join(s)))
+        .arg(format!(
+            "{}\ninstall\nhttp://127.0.0.1:{server}\n{}\n{}",
+            scripts.join(SCRIPTS[4]).display(),
+            pip.display(),
+            installed.display()
+        ));
     cpython::run(
         &mut cmd,
         "pack the standard library and packages",
         &dir().join("pack.log"),
     )?;
+    let _ = std::fs::remove_dir_all(&installed);
     let mut cmd = Command::new("strip");
     cmd.arg("-o").arg(root.join("usr/bin/python3")).arg(&python);
     cpython::run(&mut cmd, "strip python", &dir().join("strip.log"))?;

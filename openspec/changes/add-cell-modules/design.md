@@ -968,6 +968,13 @@ coordinator for task 3.2).**
 - **Taken by the host.** The control request `module requests` (kind `0x21`, version 6 only: `encode_as(5)` is `Error::Version`, and a version-5 reader refuses the reply's tag 11) replies the kept lockfiles with their numbers and askers, by the host's identifiers. The kernel then forgets them, gives their bytes back to the askers' memory, and each asker may ask again. A client scoped to a subtree is refused it.
 - **Kept on the host.** `rhizo module request` saves each lockfile taken as `<state>/requests/<number>-cell<asker>.lock`. It then shows every lockfile saved there, newly taken or from before, with its number, asker, size and text. The directory outlives `rhizo down`, beside the audit log, and the operator removes a file once dealt with. Building from one is `rhizo module build <file>`, by hand.
 
+**Private `pip install`, as built** (task 3.3):
+
+- **Privacy needs no new kernel code.** A cell's files are its own copy-on-write copy of the files it was started from, so what pip writes into the agent's `site-packages` lands in the agent's copy alone. A sibling, a cell of another domain and the files themselves never see it, and it goes with the agent's memory when its tree ends. Nothing of it reaches the module table: only the host loads modules.
+- **pip from its wheel.** The packages cell (the dynamically linked CPython of `add-pip-packages`, kernel feature `packages`) carries pip 26.3.1 (MIT, pinned by SHA-256 in `xtask/src/packages.rs`) as `/app/pip.whl`, run in the agent's interpreter from the wheel as `python pip.whl/pip` runs it. `cells/python/pip_agent.py` runs `pip install --isolated --no-cache-dir --no-compile`. At packing, the same script installs under a thrown-away `--root`, so the standard library modules pip imports are packed.
+- **Modes stay fixed.** pip reads the mask with `umask` and sets the modes of what it installs with `chmod`. Files in Rhizo keep fixed modes (0644, directories 0755), so `umask` answers 022, the mask they show, and a change of mode of a file that exists succeeds and changes nothing (`linux-abi`, "Fixed file modes"). No per-cell state is added, so nothing new goes into a snapshot.
+- **The index is the fake model server's.** For the test it serves one package, `rhizo-private`: a PEP 503 page and a stored wheel (`xtask/src/hostnet.rs`). The agent reaches it through its egress (`wire::model_egress`), its sibling has none.
+
 ## D5a. The package proxy (`rhizo proxy`)
 
 The builder's only way out is a minimal proxy that Rhizo ships. It is a

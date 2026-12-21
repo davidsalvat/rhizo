@@ -1968,3 +1968,36 @@ fn copy_generation_reads_in_run_rhizo() {
     assert_eq!(w.call(OPENAT, &[AT_FDCWD, p, 1]).0, -EROFS);
     assert_eq!(w.call(OPENAT, &[AT_FDCWD, p, 0x42]).0, -EROFS);
 }
+
+/// Spec `linux-abi`, "Fixed file modes": `umask` answers 022, the mask of
+/// the modes files show, whatever mask it is given; changing a file's mode
+/// succeeds on a file that exists and changes nothing (a file created
+/// after asking for 077 and changed to 0600 still shows 0644).
+#[test]
+fn file_modes_stay_fixed() {
+    for (arch, [umask, openat, fchmod, fchmodat]) in [
+        (Arch::Aarch64, [166, 56, 52, 53]),
+        (Arch::X86_64, [95, 257, 91, 268]),
+    ] {
+        let mut w = World::new(arch);
+        assert_eq!(w.call(umask, &[0o077]).0, 0o022);
+        assert_eq!(w.call(umask, &[0o022]).0, 0o022, "unchanged");
+        let p = name(&mut w, "/x");
+        assert_eq!(w.call(openat, &[AT_FDCWD, p, 0x41, 0o666]).0, 3);
+        assert_eq!(w.call(fchmod, &[3, 0o600]).0, 0);
+        assert_eq!(w.call(fchmod, &[9, 0o600]).0, -EBADF);
+        assert_eq!(w.call(fchmodat, &[AT_FDCWD, p, 0o600, 0]).0, 0);
+        let missing = name(&mut w, "/missing");
+        assert_eq!(w.call(fchmodat, &[AT_FDCWD, missing, 0o600, 0]).0, -ENOENT);
+        assert_eq!(
+            w.call(fchmodat, &[AT_FDCWD, 0xdead_0000, 0o600, 0]).0,
+            -EFAULT
+        );
+    }
+    let mut w = World::new(Arch::X86_64);
+    let p = name(&mut w, "/x");
+    assert_eq!(w.call(2 /* open */, &[p, 0x41, 0o666]).0, 3);
+    assert_eq!(w.call(90 /* chmod */, &[p, 0o600]).0, 0);
+    assert_eq!(w.call(4 /* stat */, &[p, DATA]).0, 0);
+    assert_eq!(w.peek(DATA + 24, 4), (0o100_644u32).to_le_bytes());
+}

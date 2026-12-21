@@ -2158,7 +2158,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         .map_err(|e| format!("cannot create {}: {e}", cache.display()))?;
     let wheel_name = "rhizo_demo-1.0-py3-none-any.whl";
     let unpinned = cache.join("unpinned");
-    let demo_wheel = wheel(&[
+    let demo_wheel = crate::hostnet::wheel(&[
         ("rhizo_demo/__init__.py", b"ANSWER = 42\n"),
         (
             "rhizo_demo-1.0.dist-info/METADATA",
@@ -3786,78 +3786,6 @@ fn prefilled_again(console: &str) -> Option<u64> {
         .strip_suffix(" tokens prefilled again")?
         .parse()
         .ok()
-}
-
-/// A wheel of `files` (name, contents), its entries stored: a zip file
-/// (APPNOTE 6.3), as a builder cell reads it.
-fn wheel(files: &[(&str, &[u8])]) -> Vec<u8> {
-    let crc32 = |data: &[u8]| {
-        !data.iter().fold(!0u32, |mut crc, &b| {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
-            }
-            crc
-        })
-    };
-    let (mut out, mut central) = (Vec::new(), Vec::new());
-    for (name, data) in files {
-        let at = u32::try_from(out.len()).expect("a small wheel");
-        let len = u32::try_from(data.len()).expect("a small file");
-        let name_len = u16::try_from(name.len()).expect("a short name");
-        // Version 2.0, no flags, stored, 1980-01-01 00:00, then the CRC and sizes.
-        let common = [
-            &20u16.to_le_bytes()[..],
-            &0u16.to_le_bytes(),
-            &0u16.to_le_bytes(),
-            &0u16.to_le_bytes(),
-            &0x21u16.to_le_bytes(),
-            &crc32(data).to_le_bytes(),
-            &len.to_le_bytes(),
-            &len.to_le_bytes(),
-            &name_len.to_le_bytes(),
-        ]
-        .concat();
-        out.extend(
-            [
-                &0x0403_4b50u32.to_le_bytes()[..],
-                &common,
-                &[0; 2],
-                name.as_bytes(),
-                data,
-            ]
-            .concat(),
-        );
-        // Made by 2.0, the same fields, no extra or comment, disk 0, no
-        // attributes, and where the entry starts.
-        central.extend(
-            [
-                &0x0201_4b50u32.to_le_bytes()[..],
-                &20u16.to_le_bytes(),
-                &common,
-                &[0; 12],
-                &at.to_le_bytes(),
-                name.as_bytes(),
-            ]
-            .concat(),
-        );
-    }
-    let count = u16::try_from(files.len()).expect("a few files");
-    let (size, at) = (central.len() as u32, out.len() as u32);
-    out.extend(central);
-    out.extend(
-        [
-            &0x0605_4b50u32.to_le_bytes()[..],
-            &[0; 4],
-            &count.to_le_bytes(),
-            &count.to_le_bytes(),
-            &size.to_le_bytes(),
-            &at.to_le_bytes(),
-            &[0; 2],
-        ]
-        .concat(),
-    );
-    out
 }
 
 /// Bytes of the control kernel's stack that the whole scenario must leave
