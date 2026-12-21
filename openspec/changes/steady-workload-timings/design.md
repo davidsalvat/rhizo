@@ -86,7 +86,8 @@ The laptop line adds, for each phase (`turn`, `resume_turn`):
 `<phase>_slow_turns` (turns over 1 ms), `<phase>_max_ns` (the longest
 turn), and `<phase>_wait_late_max_ns`: during the phase, the longest
 time a timed wait of any CPU (`idle_until`) ended after its deadline
-(one `fetch_max` after each timed wait, on the idle path). `xtask`
+(one `fetch_max` after each timed wait, compiled only into
+`bench-cell` kernels: the idle path of every other kernel is unchanged). `xtask`
 publishes them as `breakdown.laptop.<phase>_slow_turns`,
 `breakdown.laptop.<phase>_max_us` and
 `breakdown.laptop.<phase>_wait_late_max_us`, medians over the boots,

@@ -181,9 +181,11 @@ pub fn idle(wait: impl FnOnce()) {
 
 /// The longest a timed wait ended after its deadline since the last
 /// [`take_wait_late_max`] (nanoseconds; change `steady-workload-timings`).
+/// Only benchmark kernels record it.
 static WAIT_LATE_MAX: AtomicU64 = AtomicU64::new(0);
 
 /// A timed wait ended `late_ns` after its deadline.
+#[cfg(feature = "bench-cell")]
 #[inline]
 pub fn wait_late(late_ns: u64) {
     WAIT_LATE_MAX.fetch_max(late_ns, Ordering::Relaxed);

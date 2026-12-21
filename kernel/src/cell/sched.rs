@@ -549,6 +549,9 @@ pub(super) fn idle_until(wake: u64) {
     }
     if irq::available() {
         prof::idle(|| irq::wait_ns(wake - now));
+        // Only benchmark kernels measure how late waits end (design D3 of
+        // `steady-workload-timings`): nothing on other kernels' idle path.
+        #[cfg(feature = "bench-cell")]
         prof::wait_late(now_ns().saturating_sub(wake));
     } else {
         while now_ns() < wake {
