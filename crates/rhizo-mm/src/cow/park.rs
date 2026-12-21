@@ -10,7 +10,7 @@
 //! the same entry words back: the same frames, permissions and marks, and
 //! the same references. Nothing is copied.
 
-use super::{ENTRIES, Frames, index};
+use super::{ENTRIES, Frames, drop_entry, index};
 use crate::FRAME_SIZE;
 use crate::paging::{EntryFormat, MapError, PageSize, PageTable};
 use alloc::vec::Vec;
@@ -50,6 +50,15 @@ impl Parked {
         self.entries
             .iter()
             .map(|&(at, e)| (at & !LEVEL_BITS, (at & LEVEL_BITS) as u32, e))
+    }
+
+    /// Drops every reference the list holds, as destroying the parked
+    /// hierarchy would have (a parked cell that ends): frames and tables
+    /// no other holder has are freed. Allocates nothing.
+    pub fn release<F: EntryFormat>(self, mem: &mut impl PhysicalMemory, frames: &mut impl Frames) {
+        for (_, level, entry) in self.entries() {
+            drop_entry::<F>(mem, frames, entry, level);
+        }
     }
 
     /// Builds the user half again under a new root, with the kernel half

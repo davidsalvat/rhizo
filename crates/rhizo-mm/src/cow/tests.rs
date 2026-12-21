@@ -988,6 +988,8 @@ enum Op {
     Unpark(usize),
     /// Parks a cell and unparks it at once: everything as it was.
     RoundTrip(usize),
+    /// Drops a parked cell's list (a parked cell that ends).
+    Release(usize),
 }
 
 /// The operations, with 2 MiB pages if `large` (each of their copies is
@@ -1008,6 +1010,7 @@ fn op(large: bool) -> BoxedStrategy<Op> {
         (0..4usize).prop_map(Op::Park),
         (0..4usize).prop_map(Op::Unpark),
         (0..4usize).prop_map(Op::RoundTrip),
+        (0..4usize).prop_map(Op::Release),
     ];
     match large {
         true => prop_oneof![
@@ -1138,6 +1141,9 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
                 let (list, model) = parked.remove(p);
                 let pt = list.unpark(&mut w.mem, &mut w.frames, &kernel).unwrap();
                 cells.push((pt, model));
+            }
+            Op::Release(p) if p < parked.len() => {
+                parked.remove(p).0.release::<F>(&mut w.mem, &mut w.frames);
             }
             Op::RoundTrip(c) if c < n => {
                 let pt = PageTable::<F>::from_root(cells[c].0.root());

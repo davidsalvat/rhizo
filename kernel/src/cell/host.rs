@@ -196,6 +196,14 @@ impl Host {
     /// in [`finished`](Self::finished).
     pub(super) fn take_cell(&mut self, id: u32) -> Option<(Box<Live>, Option<u64>)> {
         let (running, idle) = self.locked(|s| {
+            // A parked cell gets its tables back first; short of memory it
+            // stays parked and the operation finds no live cell.
+            if s.sched
+                .find_mut(id)
+                .is_some_and(|l| l.parked.is_some() && !park::unpark(l))
+            {
+                return (Err(0), 0);
+            }
             let found = s.sched.remove(id);
             // This CPU works for the host now, not on the cells it left
             // runnable: an idle CPU takes them.
@@ -349,6 +357,7 @@ impl Host {
             last: 0,
             peak: 1,
             hold: false,
+            parked: None,
         })
     }
 
@@ -501,6 +510,7 @@ impl Host {
         let fits = addr.is_multiple_of(8) && addr % FRAME_SIZE + 8 * words as u64 <= FRAME_SIZE;
         let at = self
             .with_live(id, |live| {
+                park::unpark(live).then_some(())?;
                 PageTable::<Format>::from_root(live.cell.root).translate(&DirectMap, addr)
             })
             .flatten()?;

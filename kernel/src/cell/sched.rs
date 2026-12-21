@@ -471,18 +471,20 @@ fn ready_now() -> Ready {
 pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
     let _p = cost::scope(Part::Teardown);
     let ended = {
-        let live = *live;
+        let mut live = *live;
         if fp_owner() >> 32 == live.cell.id as u64 {
             set_fp_owner(FP_STALE);
         }
-        user::release_user(live.cell.root, live.tag);
-        sharing(live.shares, || {
-            space::destroy(
-                PageTable::<Format>::from_root(live.cell.root),
-                &mut DirectMap,
-                &mut KernelFrames,
-            )
-        });
+        if !park::release(&mut live) {
+            user::release_user(live.cell.root, live.tag);
+            sharing(live.shares, || {
+                space::destroy(
+                    PageTable::<Format>::from_root(live.cell.root),
+                    &mut DirectMap,
+                    &mut KernelFrames,
+                )
+            });
+        }
         release_sockets(&live.fs, live.cell.id, ending != Ending::Suspended);
         let finished = Finished {
             id: live.cell.id,

@@ -9,19 +9,8 @@ prints the answers. Then it prints whether numpy was ever imported into
 itself (never: the module runs in a child cell), `done`, and sleeps until
 it is ended. With the argument `random` it prints `ready`, adds module
 `python` as `py`, prints `draw` and the `random.random()` the module
-answers, and sleeps until it is ended.
-
-Benchmarks (`module.` metrics, task 5.1). With `time N` it prints
-`ready`, then adds module `python` N times and module `numpy` N times,
-each under a label of its own, timing each from its `add` request to
-the module's first reply (an empty request) and printing `add MODULE NS`.
-It prints `one` after the first `python` and `python` after the last,
-sleeping 50 ms after each (the host counts memory there), then `done`,
-and sleeps until it is ended; the children stay. With `base` it prints
-`warm` and sleeps 50 ms (the host freezes it there, a base template),
-then imports numpy, prints `numpy` and sleeps 50 ms (a copy of the base
-frozen there is its sub-template). Run with no argument (as
-`pack_stdlib.py` runs it), it only imports what it needs.
+answers, and sleeps until it is ended. Run with no argument (as `pack_stdlib.py` runs it), it only
+imports what it needs.
 """
 
 import sys
@@ -54,35 +43,7 @@ def draw():
     time.sleep(3600)
 
 
-def timed(n):
-    print("ready", flush=True)
-    for module in ("python", "numpy"):
-        for i in range(n):
-            t0 = time.monotonic_ns()
-            m = rhizo_module.add(module, "%s%d" % (module, i))
-            m.eval("None")
-            print("add", module, time.monotonic_ns() - t0, flush=True)
-            if module == "python" and i in (0, n - 1):
-                print("one" if i == 0 else "python", flush=True)
-                time.sleep(0.05)
-    print("done", flush=True)
-    time.sleep(3600)
-
-
-def base():
-    print("warm", flush=True)
-    time.sleep(0.05)
-    import numpy  # noqa: F401 (what the sub-template adds to its base)
-
-    print("numpy", flush=True)
-    time.sleep(0.05)
-
-
 if sys.argv[1:] == ["numpy"]:
     main()
 elif sys.argv[1:] == ["random"]:
     draw()
-elif sys.argv[1:2] == ["time"]:
-    timed(int(sys.argv[2]))
-elif sys.argv[1:] == ["base"]:
-    base()

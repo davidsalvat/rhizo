@@ -61,19 +61,6 @@ pub fn bench(console: &mut impl Console) {
             ),
             None => writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-numpy not packed"),
         };
-        // Modules on the same CPython (task 5.1 of `add-cell-modules`).
-        if let Some(m) = modules() {
-            let _ = writeln!(
-                rhizo_hal::ConsoleWriter(console),
-                "rhizo-modules add_python_ns={} add_numpy_ns={} extra_bytes={} \
-                 file_bytes={} full_file_bytes={}",
-                m.add_ns.0,
-                m.add_ns.1,
-                m.extra_bytes,
-                m.file_bytes.0,
-                m.file_bytes.1
-            );
-        }
         return;
     }
     if let Some(workload) = crate::wire::options().bench {

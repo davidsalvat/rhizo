@@ -625,42 +625,56 @@ impl<F: EntryFormat> PageTable<F> {
     /// and page it reaches, freeing those it held alone, then the root. A
     /// table still shared with another hierarchy is left to it whole.
     pub fn destroy_lower_half(self, mem: &mut impl PhysicalMemory, frames: &mut impl Frames) {
-        fn walk<F: EntryFormat>(
-            mem: &mut impl PhysicalMemory,
-            frames: &mut impl Frames,
-            table: u64,
-            level: u32,
-            entries: u64,
-        ) {
-            // Most entries are empty: four at a time.
-            for at in (table..table + entries * 8).step_by(32) {
-                let four = [0, 8, 16, 24].map(|off| mem.read_u64(at + off));
-                if four[0] | four[1] | four[2] | four[3] == 0 {
-                    continue;
-                }
-                for entry in four {
-                    if !F::is_valid(entry) {
-                        continue;
-                    }
-                    if F::is_leaf(entry, level) {
-                        let size = match level {
-                            0 => PageSize::Small,
-                            1 => PageSize::Large,
-                            _ => PageSize::Huge,
-                        };
-                        frames.free(F::address(entry) & !(size.bytes() - 1), size);
-                    } else {
-                        let next = F::address(entry);
-                        if !frames.is_shared(next) {
-                            walk::<F>(mem, frames, next, level - 1, ENTRIES);
-                        }
-                        frames.free(next, PageSize::Small);
-                    }
-                }
+        drop_below::<F>(mem, frames, self.root(), 3, ENTRIES / 2);
+        frames.free(self.root(), PageSize::Small);
+    }
+}
+
+/// Drops a hierarchy's reference to everything the first `entries` entries
+/// of `table` (at `level`) reach, as [`PageTable::destroy_lower_half`] does.
+fn drop_below<F: EntryFormat>(
+    mem: &mut impl PhysicalMemory,
+    frames: &mut impl Frames,
+    table: u64,
+    level: u32,
+    entries: u64,
+) {
+    // Most entries are empty: four at a time.
+    for at in (table..table + entries * 8).step_by(32) {
+        let four = [0, 8, 16, 24].map(|off| mem.read_u64(at + off));
+        if four[0] | four[1] | four[2] | four[3] == 0 {
+            continue;
+        }
+        for entry in four {
+            if F::is_valid(entry) {
+                drop_entry::<F>(mem, frames, entry, level);
             }
         }
-        walk::<F>(mem, frames, self.root(), 3, ENTRIES / 2);
-        frames.free(self.root(), PageSize::Small);
+    }
+}
+
+/// Drops the reference valid `entry`, of a table at `level`, holds: a
+/// page's, or a table's and, if no other hierarchy shares that table, those
+/// of everything below it.
+fn drop_entry<F: EntryFormat>(
+    mem: &mut impl PhysicalMemory,
+    frames: &mut impl Frames,
+    entry: u64,
+    level: u32,
+) {
+    if F::is_leaf(entry, level) {
+        let size = match level {
+            0 => PageSize::Small,
+            1 => PageSize::Large,
+            _ => PageSize::Huge,
+        };
+        frames.free(F::address(entry) & !(size.bytes() - 1), size);
+    } else {
+        let next = F::address(entry);
+        if !frames.is_shared(next) {
+            drop_below::<F>(mem, frames, next, level - 1, ENTRIES);
+        }
+        frames.free(next, PageSize::Small);
     }
 }
 

@@ -58,6 +58,9 @@ pub(super) struct Live {
     /// The host waits for it to pause ([`Host::run_to_pause`]): a call
     /// that blocks ends its slice, even when a thread could go on at once.
     pub(super) hold: bool,
+    /// Its tables while it is parked, and then `cell.root` is 0 (change
+    /// `park-idle-cells`, module [`park`]).
+    pub(super) parked: Option<rhizo_mm::cow::Parked>,
 }
 
 impl Live {

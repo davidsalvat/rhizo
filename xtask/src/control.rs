@@ -638,9 +638,7 @@ fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
     samples.extend(serial_probes(&mut vm)?);
     let cpython = crate::cpython::root().join("usr/bin/python3").exists();
     if cpython {
-        samples.push(("chat.turn_us", chat_turns(&mut vm, vmm, false)?));
-        python_module(&mut vm)?;
-        samples.push(("chat.static_turn_us", chat_turns(&mut vm, vmm, true)?));
+        samples.push(("chat.turn_us", chat_turns(&mut vm, vmm)?));
     }
     let metric = |name: &str, unit: &str, mut values: Vec<f64>| {
         let runs = values.len();
@@ -915,109 +913,6 @@ fn chat_agent(vm: &mut Vm, url: &str) -> Result<u32> {
     Ok(cell)
 }
 
-/// Least memory of module `python` and the module budget of the static
-/// chat agent, as `rhizo chat` gives them (design D6 of
-/// `add-cell-modules`).
-const PYTHON_MEMORY: u64 = 32 << 20;
-
-/// Loads the kernel's CPython serving `repl:python`, frozen at `warm`, as
-/// module `python`, as `rhizo chat` does when none is loaded.
-fn python_module(vm: &mut Vm) -> Result {
-    let (Body::Cell(cell), _) = done(
-        vm,
-        &Request::Run(Run {
-            image: b"cpython".to_vec(),
-            files_from: b"cpython-files".to_vec(),
-            argv: [
-                "/usr/bin/python3",
-                "/app/rhizo_module.py",
-                "serve",
-                "repl:python",
-            ]
-            .iter()
-            .map(|a| a.as_bytes().to_vec())
-            .collect(),
-            ..Run::default()
-        }),
-    )?
-    else {
-        return Err("`run` returned no cell".into());
-    };
-    done(vm, &Request::Output(cell))?;
-    let mut partial = Vec::new();
-    while chat_line(vm, cell, &mut partial)? != "warm" {}
-    done(vm, &Request::Freeze(cell))?;
-    done(
-        vm,
-        &Request::LoadModule {
-            template: cell,
-            name: b"python".to_vec(),
-            version: b"3.13".to_vec(),
-            digest: [0; 64],
-            unsigned: true,
-            egress: rhizo_control::Egress::None,
-            min: rhizo_control::Limits {
-                memory: PYTHON_MEMORY,
-                cpu_ns: u64::MAX,
-                sockets: 2,
-                cells: 0,
-            },
-        },
-    )?;
-    Ok(())
-}
-
-/// Starts the static chat agent (`cells/c/chat.c`) against the model at
-/// `url`, with the module policy and limits `rhizo chat` gives it, and
-/// watches it until it is ready; module `python` must be loaded.
-fn static_agent(vm: &mut Vm, url: &str, partial: &mut Vec<u8>) -> Result<u32> {
-    use rhizo_control::cell::{Allow, Modules, allow};
-    let policy = Modules {
-        children: 1,
-        memory: PYTHON_MEMORY,
-        cpu_ns: u64::MAX,
-        sockets: 2,
-        host: true,
-        entries: vec![Allow {
-            module: b"python".to_vec(),
-            version: Vec::new(),
-            memory: u64::MAX,
-            cpu_ns: u64::MAX,
-            sockets: u32::MAX,
-            flags: allow::UNSIGNED,
-        }],
-    };
-    let placement = Placement {
-        limits: rhizo_control::Limits {
-            memory: 2 * PYTHON_MEMORY,
-            cpu_ns: u64::MAX,
-            sockets: 8,
-            cells: 1,
-        },
-        ..Placement::root()
-    };
-    let (Body::Cell(cell), _) = done(
-        vm,
-        &Request::Run(Run {
-            image: b"chat".to_vec(),
-            argv: ["chat", url, "fake"]
-                .iter()
-                .map(|a| a.as_bytes().to_vec())
-                .collect(),
-            input: true,
-            placement,
-            modules: Some(Box::new(policy)),
-            ..Run::default()
-        }),
-    )?
-    else {
-        return Err("`run` returned no cell".into());
-    };
-    done(vm, &Request::Output(cell))?;
-    while chat_line(vm, cell, partial)? != CHAT_READY {}
-    Ok(cell)
-}
-
 /// Sends chat cell `cell` a message and waits for its turn to end.
 fn chat_turn(vm: &mut Vm, cell: u32, partial: &mut Vec<u8>, turn: usize) -> Result<ChatTurn> {
     done(
@@ -1192,12 +1087,6 @@ fn snapshot_files(
 ) -> Result<Vec<(&'static str, &'static str, f64)>> {
     let us = |d: Duration| d.as_secs_f64() * 1e6;
     let url = fake_model(vmm)?;
-    // The static agent's template, as ready as the CPython one below is
-    // before its turn (design D6 of `add-cell-modules`).
-    let fixed = static_agent(&mut vm, &url, &mut Vec::new())?;
-    done(&mut vm, &Request::Freeze(fixed))?;
-    let static_bytes = save(&mut vm, vmm, fixed)?.0.len();
-    done(&mut vm, &Request::Kill(fixed))?;
     let agent = chat_agent(&mut vm, &url)?;
     let mut partial = Vec::new();
     while chat_line(&mut vm, agent, &mut partial)? != CHAT_READY {}
@@ -1229,7 +1118,6 @@ fn snapshot_files(
         ("snapshot.file_bytes", "bytes", size as f64),
         ("snapshot.loaded_answer_us", "us", us(loaded_answer)),
         ("snapshot.cold_answer_us", "us", us(cold_answer)),
-        ("chat.static_bytes", "bytes", static_bytes as f64),
     ])
 }
 
@@ -1239,19 +1127,11 @@ const CHAT_TURNS: usize = 20;
 /// The Rhizo side of interactive turns (spec `benchmarks`, design D6 of
 /// `add-interactive-chat`): a chat agent against the host's fake model,
 /// each turn timed from the host's `input` request to the agent's last line
-/// read back, less the time the agent waited for the model. The CPython
-/// agent, or the static one (design D6 of `add-cell-modules`), whose first
-/// turn adds module `python`.
-fn chat_turns(vm: &mut Vm, vmm: Vmm, fixed: bool) -> Result<Vec<f64>> {
-    let url = fake_model(vmm)?;
+/// read back, less the time the agent waited for the model.
+fn chat_turns(vm: &mut Vm, vmm: Vmm) -> Result<Vec<f64>> {
+    let cell = chat_agent(vm, &fake_model(vmm)?)?;
     let mut partial = Vec::new();
-    let cell = if fixed {
-        static_agent(vm, &url, &mut partial)?
-    } else {
-        let cell = chat_agent(vm, &url)?;
-        while chat_line(vm, cell, &mut partial)? != CHAT_READY {}
-        cell
-    };
+    while chat_line(vm, cell, &mut partial)? != CHAT_READY {}
     let mut samples = Vec::new();
     for turn in 0..CHAT_TURNS {
         let t0 = Instant::now();

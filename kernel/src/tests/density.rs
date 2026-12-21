@@ -14,6 +14,11 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_wait_on_descriptors_keeps_no_time),
     ktest_case!(a_suspended_wait_on_descriptors_keeps_its_time_left, 40),
     ktest_case!(a_template_travels_as_bytes),
+    ktest_case!(only_waiting_cells_are_parked),
+    ktest_case!(a_parked_cell_wakes_on_its_deadline),
+    ktest_case!(a_parked_cell_wakes_on_its_socket),
+    ktest_case!(a_parked_cell_suspends_and_resumes),
+    ktest_case!(parked_cells_give_their_memory_back),
 ];
 
 /// Memory that is not leaked: frames free in the allocator plus frames the
@@ -379,4 +384,121 @@ fn a_template_travels_as_bytes() {
     assert!(host.drop_template(loaded));
     drop(host);
     assert_eq!(memory_balance(), before, "every frame back");
+}
+
+/// Parks cell `id` as soon as it waits (change `park-idle-cells`),
+/// stepping the host until then.
+fn park_when_waiting(host: &mut Host, id: u32) {
+    for _ in 0..100 {
+        if host.park(id) {
+            assert!(host.is_parked(id));
+            return;
+        }
+        host.step();
+    }
+    panic!("cell {id} never waited");
+}
+
+/// Spec `snapshots`, "A running cell is not parked": neither a cell with a
+/// runnable thread nor a frozen template is parked, and the call says so.
+fn only_waiting_cells_are_parked() {
+    let mut host = Host::new();
+    let spinner = spawn(&mut host, "spin", &[]);
+    assert!(!host.park(spinner), "a runnable cell");
+    host.step();
+    assert!(!host.park(spinner), "a cell preempted, still runnable");
+    assert!(!host.is_parked(spinner));
+    let template = spawn(&mut host, "idle", &[]);
+    while host.output(template) != Some(b"idle\n") {
+        host.step();
+    }
+    assert!(host.freeze(template));
+    assert!(!host.park(template), "a frozen template");
+    assert!(host.kill(spinner));
+}
+
+/// Spec `snapshots`, "Parked cells wake as live ones", deadline: a cell
+/// sleeping 50 ms, parked, runs again once its deadline passes and ends as
+/// the same cell left live does.
+fn a_parked_cell_wakes_on_its_deadline() {
+    let mut host = Host::new();
+    let parked = spawn(&mut host, "sleeper", &[b"50"]);
+    let live = spawn(&mut host, "sleeper", &[b"50"]);
+    park_when_waiting(&mut host, parked);
+    host.run(|h| h.finished(parked).is_some() && h.finished(live).is_some());
+    assert_eq!(ended(&host, parked), (Ending::Exit(0), "slept ok\n".into()));
+    assert_eq!(ended(&host, parked), ended(&host, live));
+}
+
+/// Spec `snapshots`, "Parked cells wake as live ones", socket: a server
+/// parked while it waits on its inbox wakes when another cell connects to
+/// it, and serves it as it would unparked.
+fn a_parked_cell_wakes_on_its_socket() {
+    use super::handles::handles;
+    use rhizo_cap::{Actor, Rights};
+    let mut host = Host::new();
+    let server = handles(&mut host, crate::cell::no_files(), &[b"serve"]);
+    park_when_waiting(&mut host, server);
+    let client = handles(&mut host, crate::cell::no_files(), &[b"client", b"server"]);
+    host.grant(Actor::Host, client, server, Rights::MESSAGE, b"server")
+        .expect("message right");
+    host.grant(Actor::Host, server, client, Rights::OBSERVE, b"client")
+        .expect("the server's handle on its client");
+    assert!(host.is_parked(server), "grants leave it parked");
+    host.run(|_| false);
+    assert_eq!(
+        super::handles::output(&host, server),
+        "peer client\ngot ping\nclosed\n"
+    );
+    assert_eq!(super::handles::output(&host, client), "reply pong\n");
+}
+
+/// Spec `snapshots`, "Suspend of a parked cell": a cell whose server
+/// thread waits in `accept` while its other thread sleeps, parked, then
+/// suspended and resumed, runs on as one suspended live does.
+fn a_parked_cell_suspends_and_resumes() {
+    let mut host = Host::new();
+    let pair = spawn(&mut host, "loopback", &[b"pair", b"7304", b"1", b"wait"]);
+    park_when_waiting(&mut host, pair);
+    let snapshot = host.suspend(pair).expect("live");
+    let pair = host
+        .resume(snapshot, Resume::Eager, true, true)
+        .expect("resume");
+    park_when_waiting(&mut host, pair);
+    assert!(host.wake(pair));
+    host.run(|_| false);
+    assert_eq!(ended(&host, pair), (Ending::Exit(0), "paired\n".into()));
+}
+
+/// Parked cells that end, killed or as their host goes, return every frame
+/// their list held, and parking frees the tables of a template's idle
+/// copy: it holds less parked than live.
+fn parked_cells_give_their_memory_back() {
+    let before = memory_balance();
+    {
+        let mut host = Host::new();
+        let template = spawn(&mut host, "idle", &[]);
+        while host.output(template) != Some(b"idle\n") {
+            host.step();
+        }
+        assert!(host.freeze(template));
+        let ids: Vec<u32> = (0..4)
+            .map(|_| {
+                host.spawn_from_template(template, false, false)
+                    .expect("fork")
+            })
+            .collect();
+        // Each runs once, into its sleep.
+        for _ in &ids {
+            host.step();
+        }
+        for &id in &ids {
+            let live = memory::free_bytes();
+            assert!(host.park(id), "an idle copy waits");
+            assert!(memory::free_bytes() > live, "parking frees its tables");
+        }
+        assert!(host.kill(ids[0]), "a parked cell killed");
+        // The others end with the host, still parked.
+    }
+    assert_eq!(memory_balance(), before, "nothing leaked");
 }
