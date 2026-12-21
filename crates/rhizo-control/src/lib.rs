@@ -783,8 +783,10 @@ pub mod rights {
     pub const RECEIVE: u16 = 1 << 5;
     /// Channel endpoint: move handles with messages.
     pub const CARRY: u16 = 1 << 6;
+    /// Cell: send it signals (version 6, change `add-signals`).
+    pub const SIGNAL: u16 = 1 << 12;
     /// Every right of a cell handle.
-    pub const CELL: u16 = OBSERVE | INPUT | MESSAGE | CONTROL;
+    pub const CELL: u16 = OBSERVE | INPUT | MESSAGE | CONTROL | SIGNAL;
     /// Every right of a channel endpoint.
     pub const CHANNEL: u16 = SEND | RECEIVE | CARRY;
     /// Accelerator: open model sessions (version 6).
@@ -1395,6 +1397,9 @@ impl Request {
                     }
                     Grantable::Accel { .. } => return Err(Error::Version),
                 };
+                if !v6 && rights & rights::SIGNAL != 0 {
+                    return Err(Error::Version);
+                }
                 w.u16(*rights).bytes(label);
                 kind::GRANT
             }
@@ -1622,7 +1627,7 @@ impl Request {
                     _ => return Err(Error::Malformed),
                 };
                 let rights = r.u16()?;
-                if rights & !object.rights() != 0 {
+                if rights & !object.rights() != 0 || !v6 && rights & rights::SIGNAL != 0 {
                     return Err(Error::Malformed); // unknown rights
                 }
                 Request::Grant {
@@ -1927,7 +1932,12 @@ impl Message {
                                 Held::Endpoint(e) => w.u8(1).u32(e),
                                 Held::Accel(a) => w.u8(2).u32(a),
                             };
-                            w.u16(g.rights).bytes(&g.label).u32(g.grantor);
+                            // Version 5 has no signal right to name.
+                            let rights = match version {
+                                VERSION => g.rights,
+                                _ => g.rights & !rights::SIGNAL,
+                            };
+                            w.u16(rights).bytes(&g.label).u32(g.grantor);
                             match g.parent {
                                 None => w.u8(0),
                                 Some(p) => w.u8(1).u32(p),
@@ -2055,7 +2065,7 @@ impl Message {
                             _ => return Err(Error::Malformed),
                         };
                         let rights = r.u16()?;
-                        if rights & !object.rights() != 0 {
+                        if rights & !object.rights() != 0 || !v6 && rights & rights::SIGNAL != 0 {
                             return Err(Error::Malformed);
                         }
                         Ok(GrantInfo {

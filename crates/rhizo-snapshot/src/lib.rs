@@ -1482,6 +1482,9 @@ impl Snapshot {
             // the snapshot records once it checks this host can keep it
             // ([`cpu`](Self::cpu)).
             cpu: rhizo_cell::cpu::Profile::HOST,
+            // Signal state is not recorded before format version 19
+            // (task 4.1 of `add-signals`).
+            signals: None,
         }
     }
 }

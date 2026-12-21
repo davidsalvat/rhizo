@@ -216,7 +216,9 @@ impl GangCell {
         let fp_in_cpu = fp_owner() == fp_key(gang.id, tid);
         let (outcome, _) = syscall(&mut self.live, pt, fp_in_cpu, Some((gang, cpu)));
         match outcome {
-            Outcome::Resume => {
+            // A signal stays pending until task 2.1 of `add-signals`
+            // delivers it.
+            Outcome::Resume | Outcome::Signal => {
                 *regs = *self.live.cell.regs();
                 After::Resume
             }

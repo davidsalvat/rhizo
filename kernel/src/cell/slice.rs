@@ -183,6 +183,9 @@ pub(super) fn run_slice(
                             break 'thread Back::Share;
                         }
                         Outcome::Resume => continue,
+                        // Delivery comes with task 2.1 of `add-signals`;
+                        // until then the signal stays pending.
+                        Outcome::Signal => continue,
                         Outcome::Yield => break 'thread Back::Requeue,
                         Outcome::Block => {
                             // Its FP/SIMD state goes to memory (the

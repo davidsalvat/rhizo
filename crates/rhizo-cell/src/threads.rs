@@ -86,6 +86,11 @@ pub struct Threads {
     /// The other threads, in the order they run after the current one.
     others: Vec<Thread>,
     next_tid: u32,
+    /// When the cell's timer (`ITIMER_REAL`, change `add-signals`) is due,
+    /// in monotonic nanoseconds; `u64::MAX` when it is not armed. Kept here
+    /// so the scheduler sees it through [`wake_at`](Self::wake_at) and
+    /// [`next`](Self::next) (design D2).
+    pub alarm: u64,
 }
 
 impl Threads {
@@ -96,6 +101,7 @@ impl Threads {
             current: first,
             others: Vec::new(),
             next_tid,
+            alarm: u64::MAX,
         }
     }
 
@@ -116,6 +122,7 @@ impl Threads {
             current,
             others: threads.collect(),
             next_tid,
+            alarm: u64::MAX,
         })
     }
 
@@ -262,7 +269,8 @@ impl Threads {
 
     /// Wakes the threads whose deadline is at or before `now`, then makes
     /// current the next runnable thread after the current one (the current
-    /// one last). Returns whether a thread can run.
+    /// one last). Returns whether a thread can run, or the cell's timer is
+    /// due (its signal may wake one: design D2 of `add-signals`).
     pub fn next(&mut self, now: u64) -> bool {
         self.current.expire(now);
         let mut found = None;
@@ -293,7 +301,7 @@ impl Threads {
                 self.others[i..].rotate_left(1);
                 true
             }
-            None => self.current.wait == Wait::Ready,
+            None => self.current.wait == Wait::Ready || self.alarm <= now,
         }
     }
 
@@ -321,16 +329,24 @@ impl Threads {
         self.iter().any(|t| t.wait == Wait::Ready)
     }
 
-    /// The earliest deadline among waiting threads.
+    /// The earliest deadline among waiting threads and the cell's timer.
     pub fn wake_at(&self) -> Option<u64> {
-        self.iter().filter_map(|t| t.wait.deadline()).min()
+        let alarm = (self.alarm != u64::MAX).then_some(self.alarm);
+        self.iter()
+            .filter_map(|t| t.wait.deadline())
+            .chain(alarm)
+            .min()
     }
 
-    /// Ends every sleep and times out every timed futex wait (a template is
-    /// instantiated at an arbitrary time: its deadlines mean nothing).
+    /// Ends every sleep, times out every timed futex wait and makes an
+    /// armed timer due (a template is instantiated at an arbitrary time: its
+    /// deadlines mean nothing).
     pub fn expire_timers(&mut self) {
         for t in core::iter::once(&mut self.current).chain(&mut self.others) {
             t.expire(u64::MAX);
+        }
+        if self.alarm != u64::MAX {
+            self.alarm = 0;
         }
     }
 }
@@ -389,6 +405,31 @@ mod tests {
         assert_eq!(t.wake_at(), Some(100));
         assert!(t.next(100));
         assert_eq!(t.wake_at(), None);
+    }
+
+    #[test]
+    fn signals_timer_due_while_every_thread_waits() {
+        let mut t = three();
+        for _ in 0..3 {
+            t.block(Wait::Futex {
+                addr: 8,
+                bitset: 1,
+                until: None,
+            });
+            t.next(0);
+        }
+        assert!(!t.next(0), "everyone waits");
+        assert_eq!(t.wake_at(), None);
+        t.alarm = 500;
+        assert_eq!(t.wake_at(), Some(500), "the scheduler wakes the cell");
+        assert!(!t.next(499));
+        assert!(t.next(500), "the timer is due: its signal may wake one");
+        t.alarm = 9_000;
+        t.expire_timers();
+        assert_eq!(t.alarm, 0, "a template's copy: due at once");
+        t.alarm = u64::MAX;
+        t.expire_timers();
+        assert_eq!(t.alarm, u64::MAX, "not armed stays not armed");
     }
 
     #[test]

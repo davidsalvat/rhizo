@@ -582,3 +582,21 @@ signal can carry between cells that may already signal each other
    kernel endpoint, whose end their handle reports.
 4. **Order**: `add-cell-processes` waits for phases 1 and 2 of this
    change; hook H1 lands before H2, in separate pull requests.
+
+## As built
+
+Phase 1 (tasks 1.1 to 1.4):
+
+- `rt_sigaction` refuses a handler or restorer at or above `USER_END`
+  with `EFAULT`. It checks this when the action is set rather than at
+  delivery, so a frame is never built toward the kernel half or the
+  AArch64 return page (D5).
+- The `siginfo` of pending standard signals is kept once per cell
+  (`infos`). A signal pending on one thread shares that record, as Linux
+  coalesces a standard signal already pending.
+- `kill`, `tgkill` and `tkill` reach only the caller's own cell and
+  threads in phase 1. Any other number is `ESRCH` until task 2.4 adds
+  signals between cells.
+- `Outcome::Signal` is returned when a call made a signal deliverable.
+  The kernel resumes the cell on it like `Resume` until task 2.1 adds
+  delivery and wires `rt_sigreturn` to `frame::restore`.
