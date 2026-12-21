@@ -681,6 +681,41 @@ fn placement(client: &mut Client, place: &tree::Place) -> Result<Option<Placemen
     place.placement(model).map(Some)
 }
 
+/// A builder's placement (design D5 of `add-cell-modules`): a root whose
+/// egress, and so its ceiling, is the package proxy `rhizo up --index`
+/// named and nothing else; its label and limits as given.
+fn builder_placement(client: &Client, run: &args::Run) -> Result<Placement, String> {
+    let p = &run.place;
+    if p.parent.is_some()
+        || p.egress.is_some()
+        || p.ceiling.is_some()
+        || run.llm.is_some()
+        || run.accel.is_some()
+        || run.modules.is_some()
+    {
+        return Err(
+            "--builder: a builder is a root whose egress is the package proxy alone \
+             (no --parent, --egress, --ceiling, --llm, --accel or --modules)"
+                .into(),
+        );
+    }
+    let index = client
+        .info
+        .floor
+        .as_ref()
+        .map(|f| f.index.clone())
+        .unwrap_or_default();
+    if index.is_empty() {
+        return Err(
+            "--builder: no package proxy; give it with `rhizo up --index HOST:PORT`".into(),
+        );
+    }
+    Ok(Placement {
+        egress: rhizo_control::Egress::Rules(index),
+        ..p.placement(None)?
+    })
+}
+
 fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
     let mut client = Client::connect(dir)?;
     let place = tree::Place {
@@ -695,10 +730,15 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
         label: a.label.clone().into_bytes(),
         budget: a.budget,
     });
+    let placement = match run.builder {
+        true => builder_placement(&client, run)?,
+        false => placement(&mut client, &place)?.unwrap_or_else(Placement::root),
+    };
     let request = Run {
-        placement: placement(&mut client, &place)?.unwrap_or_else(Placement::root),
+        placement,
         watch,
         accel: accel.collect(),
+        builder: run.builder,
         ..template(run)?
     };
     let reply = client.call(&Request::Run(request))?;

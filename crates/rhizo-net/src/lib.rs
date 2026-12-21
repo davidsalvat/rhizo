@@ -415,6 +415,11 @@ pub struct Net {
     /// and the destinations carved out of it.
     floor: Vec<Rule>,
     carved: Vec<Rule>,
+    /// The destinations carved out of the floor for builder networks only
+    /// (the package proxy, design D5 of `add-cell-modules`), and those
+    /// networks: never kept in a snapshot nor given to a copy.
+    index: Vec<Rule>,
+    builders: Vec<u32>,
     /// Card ports drawn so far.
     card_draws: u64,
     /// Sockets kept for the cells of reserved domains, which no other
@@ -528,6 +533,8 @@ impl Net {
             policies: Vec::new(),
             floor: Vec::new(),
             carved: Vec::new(),
+            index: Vec::new(),
+            builders: Vec::new(),
             card_draws: 0,
             reserved: 0,
             channels: Channels::new(),
@@ -578,11 +585,13 @@ impl Net {
     /// its policy goes.
     pub fn drop_network(&mut self, net: u32) {
         self.policies.retain(|(n, _)| *n != net);
+        self.builders.retain(|&n| n != net);
     }
 
     /// The cell of network `old` was resumed as `new`: its policy follows
     /// (a suspended cell's network keeps it meanwhile).
     pub fn rename_network(&mut self, old: u32, new: u32) {
+        self.builders.retain(|&n| n != old);
         if let Some((n, _)) = self.policies.iter_mut().find(|(n, _)| *n == old) {
             *n = new;
         }
@@ -609,6 +618,28 @@ impl Net {
         Ok(())
     }
 
+    /// Sets the destinations carved out of the floor for builder networks
+    /// only (the package proxy), at most
+    /// [`FLOOR_MAX`](rhizo_cap::limits::FLOOR_MAX). Connections they no
+    /// longer allow are reset.
+    pub fn set_index(&mut self, index: &[Rule]) -> Result<()> {
+        if index.len() > rhizo_cap::limits::FLOOR_MAX {
+            return Err(Error::Invalid);
+        }
+        self.index = index.to_vec();
+        self.enforce(None);
+        Ok(())
+    }
+
+    /// Network `net` is a builder's: the index rules are carved out of its
+    /// floor, until it is dropped or renamed (a resumed or copied cell is
+    /// no builder).
+    pub fn set_builder(&mut self, net: u32) {
+        if !self.builders.contains(&net) {
+            self.builders.push(net);
+        }
+    }
+
     /// Whether a socket of network `net` may reach `ip`:`port` outside with
     /// `proto` (TCP or UDP), or receive a datagram from it: never through
     /// the floor (unless carved out of it), then as the network's policy
@@ -621,8 +652,10 @@ impl Net {
             return false;
         };
         let host = self.wire.as_ref().is_some_and(|w| w.is_host(ip));
-        if (host || self.floor.iter().any(|r| r.allows(proto, ip, port)))
-            && !self.carved.iter().any(|r| r.allows(proto, ip, port))
+        let carved = |rules: &[Rule]| rules.iter().any(|r| r.allows(proto, ip, port));
+        if (host || carved(&self.floor))
+            && !carved(&self.carved)
+            && !(self.builders.contains(&net) && carved(&self.index))
         {
             return false;
         }

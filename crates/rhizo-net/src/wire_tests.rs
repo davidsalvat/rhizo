@@ -896,3 +896,62 @@ fn floor_holds_the_host_and_carves_the_model() {
     );
     assert_eq!(w.net.set_floor(&vec![net; max], &[]), Ok(()));
 }
+
+/// The index rules (design D5 of `add-cell-modules`): carved out of the
+/// floor for builder networks only, within their own policy; another
+/// network allowed everywhere, a builder's renamed network (resumed) and a
+/// dropped one never reach them.
+#[test]
+fn index_rules_reach_builders_only() {
+    let mut w = World::with_gateway(Some(PEER));
+    let proxy = tcp_rule(PEER, 8080);
+    w.net.set_index(&[proxy]).unwrap();
+    for net in [3, 4] {
+        w.net.set_egress(net, Egress::Full);
+    }
+    w.net.set_builder(3);
+    let connect = |w: &mut World, net: u32, port: u16| {
+        let s = w.socket_in(net, Type::Stream);
+        w.net.connect(s, &peer_at(port))
+    };
+    assert_eq!(
+        connect(&mut w, 3, 8080),
+        Err(Error::InProgress),
+        "a builder"
+    );
+    assert_eq!(
+        connect(&mut w, 3, 80),
+        Err(Error::Access),
+        "the rest of the host"
+    );
+    assert_eq!(
+        connect(&mut w, 4, 8080),
+        Err(Error::Access),
+        "an agent with Full"
+    );
+    w.net
+        .set_egress(5, Egress::rules(&[tcp_rule(PEER, 9)]).unwrap());
+    w.net.set_builder(5);
+    assert_eq!(
+        connect(&mut w, 5, 8080),
+        Err(Error::Access),
+        "its policy still holds"
+    );
+    w.net.rename_network(3, 6);
+    w.net.set_egress(6, Egress::Full);
+    assert_eq!(
+        connect(&mut w, 6, 8080),
+        Err(Error::Access),
+        "resumed: no builder"
+    );
+    w.net.set_builder(4);
+    w.net.drop_network(4);
+    w.net.set_egress(4, Egress::Full);
+    assert_eq!(
+        connect(&mut w, 4, 8080),
+        Err(Error::Access),
+        "dropped: no builder"
+    );
+    let max = rhizo_cap::limits::FLOOR_MAX;
+    assert_eq!(w.net.set_index(&vec![proxy; max + 1]), Err(Error::Invalid));
+}

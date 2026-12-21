@@ -886,6 +886,22 @@ cell's floor keeps the proxy denied. The flag is not kept in snapshots: a
 frozen builder, its template and every copy of it are ordinary cells, so
 a module built by a builder never reaches the proxy.
 
+**Task 3.1, as built.**
+
+- **The builder template is the static CPython cell started with `rhizo run python --builder`.** It has no pip and no `zipfile`, so the install is `cells/python/rhizo_build.py`. That script does for wheels what `pip install --require-hashes --only-binary :all: --no-deps -r /build/lock.txt` does, and no more:
+  - It reads each pinned project's PEP 691 page from the proxy.
+  - It takes the first wheel whose SHA-256 the lockfile pins, downloads it and checks the hash itself.
+  - It unpacks the wheel's stored and deflated entries into `site-packages`, refusing names that leave the tree.
+  - A missing pin, a hash that differs or such a name fails the whole build (`FAIL <why>`, exit 1).
+- **Two checks of every hash.** The builder checks hashes even though the proxy already does: a wheel reaches `site-packages` only if both the proxy and the builder agree with the lockfile.
+- **Tree digest.** After the install the script prints `tree <digest>`, which is `tree_digest` as defined above: BLAKE2b-256 over the files sorted by path, each as path, NUL, octal mode, NUL, 8-byte little-endian length and contents. It then prints `ready` and waits to be frozen.
+- **What waits for 3.2.** Source distributions and the reproducibility settings (`SOURCE_DATE_EPOCH`, `PYTHONHASHSEED`, `compileall`) come with `rhizo module build`, which runs the builder twice.
+- **The proxy reaches the kernel through `rhizo up --index HOST:PORT`.** The host computes the guest's view of that address as for `--model`, sends it as the floor's `index` rules and keeps it in its state. `rhizo run --builder` then gives the root exactly those rules as its egress (so its ceiling). It refuses `--parent`, `--egress`, `--ceiling`, `--llm`, `--accel` and `--modules`, and the kernel refuses the same combinations.
+- **The `control` step checks it on both architectures, against `rhizo proxy --offline` with a wheel it seeds in the proxy's cache:**
+  - `agents_cannot_reach_the_proxy`: a cell allowed everywhere is denied the proxy.
+  - `builder_is_confined`: a builder reaches the proxy and nothing else, not even the model endpoint.
+  - With CPython (`builder_refuses_a_bad_hash`): a builder installs the wheel, prints its tree's digest and is frozen into a template. After the cached file is replaced, the next builder fails with `FAIL rhizo-demo: hash mismatch`.
+
 ## D5a. The package proxy (`rhizo proxy`)
 
 The builder's only way out is a minimal proxy that Rhizo ships. It is a

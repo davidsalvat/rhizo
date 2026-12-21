@@ -14,6 +14,10 @@ struct Counted {
     no_large: bool,
     /// Small frames `alloc` still serves, if bounded.
     budget: Option<usize>,
+    /// 2 MiB pages counted through their 4 KiB frames (`split`).
+    split: std::collections::BTreeSet<u64>,
+    /// `split` refuses, as frames that cannot count so do.
+    no_split: bool,
 }
 
 impl Counted {
@@ -36,6 +40,21 @@ impl Counted {
     fn live(&self) -> usize {
         self.refs.len()
     }
+
+    /// The page whose count `phys` names: its split 2 MiB page if any.
+    fn key(&self, phys: u64) -> u64 {
+        let block = phys & !((2 << 20) - 1);
+        if self.split.contains(&block) {
+            block
+        } else {
+            phys
+        }
+    }
+
+    /// References to the page holding `phys`.
+    fn count(&self, phys: u64) -> u32 {
+        self.refs.get(&self.key(phys)).map_or(0, |r| r.0)
+    }
 }
 
 impl Frames for Counted {
@@ -49,27 +68,50 @@ impl Frames for Counted {
         (!self.no_large).then(|| self.take(PageSize::Large))
     }
     fn free(&mut self, phys: u64, size: PageSize) {
+        let key = self.key(phys);
+        let split = key != phys || self.split.contains(&phys);
         let (count, s) = self
             .refs
-            .get_mut(&phys)
+            .get_mut(&key)
             .unwrap_or_else(|| panic!("free of unknown {phys:#x}"));
-        assert_eq!(*s, size, "size of {phys:#x}");
+        // A split page goes back through any of its frames, at any size.
+        assert!(split || *s == size, "size of {phys:#x}");
         *count -= 1;
         if *count == 0 {
-            self.refs.remove(&phys);
+            let size = *s;
+            self.refs.remove(&key);
+            self.split.remove(&key);
             if size == PageSize::Small {
-                self.recycled.push(phys);
+                self.recycled.push(key);
             }
         }
     }
     fn share(&mut self, phys: u64) {
+        let key = self.key(phys);
         self.refs
-            .get_mut(&phys)
+            .get_mut(&key)
             .unwrap_or_else(|| panic!("share of unknown {phys:#x}"))
             .0 += 1;
     }
     fn is_shared(&self, phys: u64) -> bool {
-        self.refs.get(&phys).is_some_and(|r| r.0 > 1)
+        self.count(phys) > 1
+    }
+    fn split(&mut self, phys: u64, more: u64) -> bool {
+        if self.no_split {
+            return false;
+        }
+        let r = self.refs.get_mut(&phys).expect("split of unknown page");
+        assert_eq!(r.1, PageSize::Large, "split of a small page");
+        r.0 += u32::try_from(more).unwrap();
+        self.split.insert(phys);
+        true
+    }
+    fn is_shared_beyond(&self, phys: u64, alone: impl FnOnce(u64) -> bool) -> bool {
+        let refs = u64::from(self.count(phys));
+        match self.split.contains(&self.key(phys)) {
+            true => refs > 1 && !alone(refs),
+            false => self.is_shared(phys),
+        }
     }
 }
 
@@ -155,6 +197,15 @@ impl<F: EntryFormat> World<F> {
     fn page(&self, pt: &PageTable<F>, virt: u64) -> u64 {
         let t = pt.translate(&self.mem, virt).unwrap();
         t.phys & !(t.size.bytes() - 1)
+    }
+
+    /// The address of the last-level entry that maps `virt`.
+    fn slot(&self, pt: &PageTable<F>, virt: u64) -> u64 {
+        let mut table = pt.root();
+        for level in (1..4).rev() {
+            table = F::address(self.mem.read_u64(table + index(virt, level) * 8));
+        }
+        table + index(virt, 0) * 8
     }
 
     fn flags(&self, pt: &PageTable<F>, virt: u64) -> PageFlags {
@@ -407,6 +458,9 @@ fn large_page_copied_as_small_pages<F: EntryFormat>() {
     w.write(&parent, 0x4000_001f_f000, 23);
     let child = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
     w.frames.no_large = true;
+    // Frames that cannot split the page copy it whole (design D1 of
+    // `cow-small-pages`).
+    w.frames.no_split = true;
     assert!(w.write(&child, 0x4000_0000_0010, 5));
     let t = child.translate(&w.mem, 0x4000_001f_f000).unwrap();
     assert_eq!((t.size, t.flags.is_writable()), (PageSize::Small, true));
@@ -421,6 +475,181 @@ fn large_page_copied_as_small_pages<F: EntryFormat>() {
     for pt in [parent, child] {
         pt.destroy_lower_half(&mut w.mem, &mut w.frames);
     }
+    assert_eq!(w.frames.live(), 0, "every frame returned once");
+}
+
+/// A write to a shared 2 MiB page copies only the 4 KiB page written
+/// (design D1 of `cow-small-pages`): the large entry becomes a table whose
+/// other 511 entries still map the shared page, copy-on-write, counted as
+/// one reference each; the source keeps its large entry.
+fn large_page_split_on_write<F: EntryFormat>() {
+    let mut w = World::<F>::new();
+    let parent = w.table();
+    w.map(&parent, LARGE, PageSize::Large, RW);
+    w.write(&parent, LARGE + 0x8, 22);
+    w.write(&parent, LARGE + 0x1f_f000, 23);
+    let page = w.page(&parent, LARGE);
+    let child = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+    let live = w.frames.live();
+    assert!(w.write(&child, LARGE + 0x1010, 5));
+    // The two tables on the path made the child's own, the new last-level
+    // table and the copy: nothing of 2 MiB.
+    assert_eq!(w.frames.live(), live + 4, "two frames for the split");
+    let written = child.translate(&w.mem, LARGE + 0x1010).unwrap();
+    assert_eq!(
+        (written.size, written.flags.is_writable()),
+        (PageSize::Small, true)
+    );
+    assert_ne!(written.phys & !0xfff, page + 0x1000, "a private copy");
+    for at in [LARGE, LARGE + 0x2000, LARGE + 0x1f_f000] {
+        let t = child.translate(&w.mem, at).unwrap();
+        assert_eq!(t.size, PageSize::Small);
+        assert_eq!(t.phys, page + (at - LARGE), "still the shared frame");
+        assert!(!t.flags.is_writable() && t.flags.contains(PageFlags::COPY_ON_WRITE));
+    }
+    assert_eq!(
+        w.frames.count(page),
+        1 + 511,
+        "the parent's and 511 small entries"
+    );
+    assert_eq!(
+        parent.translate(&w.mem, LARGE).unwrap().size,
+        PageSize::Large
+    );
+    assert_eq!(
+        w.read(&parent, LARGE + 0x1010),
+        0,
+        "the parent's page unchanged"
+    );
+    assert_eq!(w.read(&child, LARGE + 0x8), 22);
+    assert_eq!(w.read(&child, LARGE + 0x1f_f000), 23);
+    // A second write in the child copies its page too; the parent, still
+    // sharing, splits its own large entry on its write.
+    assert!(w.write(&child, LARGE + 0x1f_f000, 24));
+    assert_eq!(w.frames.count(page), 511);
+    assert!(w.write(&parent, LARGE + 0x8, 7));
+    assert_eq!(
+        parent.translate(&w.mem, LARGE).unwrap().size,
+        PageSize::Small
+    );
+    assert_eq!(w.read(&child, LARGE + 0x8), 22);
+    assert_eq!(w.read(&parent, LARGE + 0x1f_f000), 23);
+    // The child alone holds the page's frames it maps after the parent
+    // ends: its writes go in place, without a copy.
+    parent.destroy_lower_half(&mut w.mem, &mut w.frames);
+    assert_eq!(w.frames.count(page), 510);
+    assert!(w.write(&child, LARGE + 0x2000, 9));
+    assert_eq!(
+        w.page(&child, LARGE + 0x2000),
+        page + 0x2000,
+        "written in place"
+    );
+    child.destroy_lower_half(&mut w.mem, &mut w.frames);
+    assert_eq!(w.frames.live(), 0, "every frame returned once");
+}
+
+/// A hierarchy that makes `PROMOTE` parts of a split page its own gets the
+/// rest copied too and the page mapped whole again, private (design D5 of
+/// `cow-small-pages`); one with a part of other permissions keeps copying
+/// 4 KiB parts.
+fn split_page_promoted_after_many_copies<F: EntryFormat>() {
+    let mut w = World::<F>::new();
+    let parent = w.table();
+    w.map(&parent, LARGE, PageSize::Large, RW);
+    w.map(&parent, LARGE + (2 << 20), PageSize::Large, RW);
+    w.write(&parent, LARGE + 0x1f_f000, 23);
+    let page = w.page(&parent, LARGE);
+    let child = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+    for i in 0..PROMOTE - 1 {
+        assert!(w.write(&child, LARGE + i * 0x1000, i + 100));
+    }
+    let live = w.frames.live();
+    assert_eq!(
+        child.translate(&w.mem, LARGE).unwrap().size,
+        PageSize::Small
+    );
+    // Bits the CPU sets on its own (x86_64's accessed and dirty bits; no
+    // flag reads them on AArch64) do not keep the page split.
+    let slot = w.slot(&child, LARGE);
+    let e = w.mem.read_u64(slot);
+    w.mem.write_u64(slot, e | 0x60);
+    assert!(w.write(&child, LARGE + (PROMOTE - 1) * 0x1000, 7));
+    let t = child.translate(&w.mem, LARGE).unwrap();
+    assert_eq!((t.size, t.flags.is_writable()), (PageSize::Large, true));
+    assert_ne!(t.phys & !((2 << 20) - 1), page, "a private 2 MiB page");
+    // The copies and the table went back, one 2 MiB page came.
+    assert_eq!(w.frames.live(), live - (PROMOTE as usize - 1) - 1 + 1);
+    assert_eq!(w.frames.count(page), 1, "the parent's alone");
+    for i in 0..PROMOTE - 1 {
+        assert_eq!(w.read(&child, LARGE + i * 0x1000), i + 100);
+    }
+    assert_eq!(w.read(&child, LARGE + (PROMOTE - 1) * 0x1000), 7);
+    assert_eq!(w.read(&child, LARGE + 0x1f_f000), 23);
+    assert_eq!(w.read(&parent, LARGE), 0, "the parent's page unchanged");
+    // A part made read-only keeps the second page split.
+    let second = LARGE + (2 << 20);
+    assert!(w.write(&child, second, 1));
+    child
+        .unshare_path(&mut w.mem, &mut w.frames, second)
+        .unwrap();
+    let ro = PageFlags::USER.union(PageFlags::NO_EXECUTE);
+    let mut tlb = RecordingTlb::default();
+    child
+        .protect(&mut w.mem, &mut tlb, second + 0x1f_f000, ro)
+        .unwrap();
+    for i in 1..PROMOTE + 4 {
+        assert!(w.write(&child, second + i * 0x1000, i));
+    }
+    assert_eq!(
+        child.translate(&w.mem, second).unwrap().size,
+        PageSize::Small
+    );
+    assert!(!w.write(&child, second + 0x1f_f000, 1), "still read-only");
+    // Left alone with it, the copy writes the rest in place.
+    parent.destroy_lower_half(&mut w.mem, &mut w.frames);
+    let live = w.frames.live();
+    assert!(w.write(&child, second + 0x10_0000, 9));
+    assert_eq!(w.frames.live(), live, "written in place");
+    assert_eq!(w.read(&child, second + 0x10_0000), 9);
+    child.destroy_lower_half(&mut w.mem, &mut w.frames);
+    assert_eq!(w.frames.live(), 0, "every frame returned once");
+}
+
+/// A split page is forked, parked and unparked, held as a snapshot holds
+/// its pages, and its 4 KiB pages unmapped one by one: every write stays
+/// private, and the page goes back with its last reference.
+fn split_page_forked_parked_and_unmapped<F: EntryFormat>() {
+    let mut w = World::<F>::new();
+    let kernel = w.table();
+    let parent = w.table();
+    w.map(&parent, LARGE, PageSize::Large, RW);
+    w.write(&parent, LARGE + 0x3000, 3);
+    let page = w.page(&parent, LARGE);
+    let child = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+    assert!(w.write(&child, LARGE, 1));
+    // A fork of the split range shares its table, then copies it on a write.
+    let grandchild = child.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+    assert!(w.write(&grandchild, LARGE + 0x3000, 33));
+    assert_eq!(w.frames.count(page), 1 + 511 + 510);
+    assert_eq!(w.read(&child, LARGE + 0x3000), 3);
+    assert_eq!(w.read(&parent, LARGE + 0x3000), 3);
+    assert_eq!(w.read(&grandchild, LARGE), 1, "the child's copy, shared");
+    let grandchild = round_trip(&mut w, grandchild, &kernel);
+    assert_eq!(w.read(&grandchild, LARGE + 0x3000), 33);
+    // Held through one of its frames, as a snapshot refers to it.
+    child.unshare_tables(&mut w.mem, &mut w.frames).unwrap();
+    assert!(w.frames.is_shared(page + 0x4000));
+    w.frames.share(page + 0x4000);
+    for at in (LARGE..LARGE + (2 << 20)).step_by(0x1000) {
+        w.unmap(&child, at);
+    }
+    assert!(child.translate(&w.mem, LARGE).is_none());
+    for pt in [parent, grandchild, kernel] {
+        pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+    }
+    assert_eq!(w.frames.count(page), 1, "the hold alone");
+    w.frames.free(page + 0x4000, PageSize::Small);
+    child.destroy_lower_half(&mut w.mem, &mut w.frames);
     assert_eq!(w.frames.live(), 0, "every frame returned once");
 }
 
@@ -687,6 +916,9 @@ fn fork_aarch64() {
     fork_shares_everything_and_writes_stay_private::<Aarch64>();
     mapping_in_a_child_is_not_seen_by_the_parent::<Aarch64>();
     large_page_copied_as_small_pages::<Aarch64>();
+    large_page_split_on_write::<Aarch64>();
+    split_page_forked_parked_and_unmapped::<Aarch64>();
+    split_page_promoted_after_many_copies::<Aarch64>();
     copies_are_break_before_make::<Aarch64>();
     unshare_tables_leaves_pages_shared::<Aarch64>();
     full_copy_shares_only_kept_pages::<Aarch64>();
@@ -698,20 +930,32 @@ fn fork_x86_64() {
     fork_shares_everything_and_writes_stay_private::<X86_64>();
     mapping_in_a_child_is_not_seen_by_the_parent::<X86_64>();
     large_page_copied_as_small_pages::<X86_64>();
+    large_page_split_on_write::<X86_64>();
+    split_page_forked_parked_and_unmapped::<X86_64>();
+    split_page_promoted_after_many_copies::<X86_64>();
     copies_are_break_before_make::<X86_64>();
     unshare_tables_leaves_pages_shared::<X86_64>();
     full_copy_shares_only_kept_pages::<X86_64>();
 }
 
-/// Addresses spread over different tables at every level.
-const ADDRS: [u64; 6] = [
+/// Addresses spread over different tables at every level, then three in
+/// the 2 MiB page at [`LARGE`] (the first, second and last of its 4 KiB
+/// frames), mapped only by [`Op::MapLarge`].
+const ADDRS: [u64; 9] = [
     0x1000,
     0x2000,
     0x20_0000,
     0x4000_0000,
     0x80_0000_0000,
     0x7f00_0000_0000,
+    LARGE + 0x8,
+    LARGE + 0x1000,
+    LARGE + 0x1f_f008,
 ];
+/// Where [`Op::MapLarge`] maps a 2 MiB page.
+const LARGE: u64 = 0x4000_0000_0000;
+/// The addresses of [`ADDRS`] that 4 KiB pages are mapped at.
+const SMALL: usize = 6;
 
 #[derive(Debug, Clone)]
 enum Op {
@@ -722,6 +966,10 @@ enum Op {
     Fetch(usize, usize),
     Write(usize, usize, u64),
     Unmap(usize, usize),
+    /// Maps a 2 MiB page at [`LARGE`] (design D1 of `cow-small-pages`).
+    MapLarge(usize),
+    /// Unmaps whatever is mapped of the 2 MiB at [`LARGE`].
+    UnmapLarge(usize),
     Fork(usize),
     Clone(usize),
     /// A full copy that shares no page (design D21 of
@@ -742,13 +990,15 @@ enum Op {
     RoundTrip(usize),
 }
 
-fn op() -> impl Strategy<Value = Op> {
-    prop_oneof![
-        (0..4usize, 0..ADDRS.len()).prop_map(|(c, a)| Op::Map(c, a)),
-        (0..4usize, 0..ADDRS.len()).prop_map(|(c, a)| Op::MapWx(c, a)),
+/// The operations, with 2 MiB pages if `large` (each of their copies is
+/// 2 MiB of the fake memory's words: these runs take fewer cases).
+fn op(large: bool) -> BoxedStrategy<Op> {
+    let small = prop_oneof![
+        (0..4usize, 0..SMALL).prop_map(|(c, a)| Op::Map(c, a)),
+        (0..4usize, 0..SMALL).prop_map(|(c, a)| Op::MapWx(c, a)),
         (0..4usize, 0..ADDRS.len()).prop_map(|(c, a)| Op::Fetch(c, a)),
         (0..4usize, 0..ADDRS.len(), 1..1000u64).prop_map(|(c, a, v)| Op::Write(c, a, v)),
-        (0..4usize, 0..ADDRS.len()).prop_map(|(c, a)| Op::Unmap(c, a)),
+        (0..4usize, 0..SMALL).prop_map(|(c, a)| Op::Unmap(c, a)),
         (0..4usize).prop_map(Op::Fork),
         (0..4usize).prop_map(Op::Clone),
         (0..4usize).prop_map(Op::Destroy),
@@ -758,7 +1008,19 @@ fn op() -> impl Strategy<Value = Op> {
         (0..4usize).prop_map(Op::Park),
         (0..4usize).prop_map(Op::Unpark),
         (0..4usize).prop_map(Op::RoundTrip),
-    ]
+    ];
+    match large {
+        true => prop_oneof![
+            8 => small,
+            2 => (0..4usize).prop_map(Op::MapLarge),
+            1 => (0..4usize).prop_map(Op::UnmapLarge),
+            2 => (0..4usize).prop_map(Op::Fork),
+            4 => (0..4usize, SMALL..ADDRS.len(), 1..1000u64)
+                .prop_map(|(c, a, v)| Op::Write(c, a, v)),
+        ]
+        .boxed(),
+        false => small.boxed(),
+    }
 }
 
 /// Random sequences on up to four cells against a model of each cell's
@@ -803,6 +1065,32 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
                 let pt = PageTable::<F>::from_root(cells[c].0.root());
                 w.unmap(&pt, ADDRS[a]);
                 cells[c].1.remove(&ADDRS[a]);
+            }
+            Op::MapLarge(c) if c < n && !cells[c].1.contains_key(&ADDRS[SMALL]) => {
+                let pt = PageTable::<F>::from_root(cells[c].0.root());
+                w.map(&pt, LARGE, PageSize::Large, RW);
+                for &a in &ADDRS[SMALL..] {
+                    cells[c].1.insert(a, 0);
+                }
+            }
+            Op::UnmapLarge(c) if c < n && cells[c].1.contains_key(&ADDRS[SMALL]) => {
+                let pt = PageTable::<F>::from_root(cells[c].0.root());
+                let mut at = LARGE;
+                while at < LARGE + (2 << 20) {
+                    let size = pt.translate(&w.mem, at).unwrap().size;
+                    w.unmap(&pt, at);
+                    at += size.bytes();
+                }
+                // The emptied last-level table of a split page goes too, as
+                // the kernel's unmapping frees it.
+                let frames = &mut w.frames;
+                let (range, tlb) = (LARGE..LARGE + (2 << 20), &mut RecordingTlb::default());
+                pt.free_empty_tables(&mut w.mem, tlb, range, &mut |t| {
+                    frames.free(t, PageSize::Small)
+                });
+                for a in &ADDRS[SMALL..] {
+                    cells[c].1.remove(a);
+                }
             }
             Op::Fork(c) if c < n && n < 4 => {
                 let child = cells[c]
@@ -899,12 +1187,28 @@ fn model_check<F: EntryFormat>(ops: &[Op]) {
 
 proptest! {
     #[test]
-    fn model_aarch64(ops in proptest::collection::vec(op(), 1..80)) {
+    fn model_aarch64(ops in proptest::collection::vec(op(false), 1..80)) {
         model_check::<Aarch64>(&ops);
     }
 
     #[test]
-    fn model_x86_64(ops in proptest::collection::vec(op(), 1..80)) {
+    fn model_x86_64(ops in proptest::collection::vec(op(false), 1..80)) {
+        model_check::<X86_64>(&ops);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// The model with 2 MiB pages, split by their first copy-on-write
+    /// (design D1 of `cow-small-pages`).
+    #[test]
+    fn model_large_aarch64(ops in proptest::collection::vec(op(true), 1..80)) {
+        model_check::<Aarch64>(&ops);
+    }
+
+    #[test]
+    fn model_large_x86_64(ops in proptest::collection::vec(op(true), 1..80)) {
         model_check::<X86_64>(&ops);
     }
 }
@@ -999,7 +1303,9 @@ fn dump<F: EntryFormat>(mem: &FakePhysicalMemory, pt: &PageTable<F>) -> Vec<(u64
             }
             let virt = base + i * (FRAME_SIZE << (9 * level));
             if !F::is_leaf(e, level) && F::table_writable(e) {
-                out.push((virt, level, F::with_address(e, 0), true));
+                // An unparked table starts its count of copies again
+                // (design D5 of `cow-small-pages`): an estimate, not kept.
+                out.push((virt, level, F::with_address(e, 0) & !COPIES_MASK, true));
                 walk::<F>(mem, F::address(e), level - 1, virt, ENTRIES, out);
             } else {
                 out.push((virt, level, e, false));
@@ -1150,8 +1456,8 @@ fn unpark_out_of_frames<F: EntryFormat>() {
     pt.destroy_lower_half(&mut w.mem, &mut w.frames);
     let pt = w.table();
     w.map(&pt, 0x40_0000, PageSize::Large, RW);
-    for virt in ADDRS {
-        w.map(&pt, virt, PageSize::Small, RO);
+    for virt in &ADDRS[..SMALL] {
+        w.map(&pt, *virt, PageSize::Small, RO);
     }
     let mut list = pt.park(&mut w.mem, &mut w.frames).ok().expect("parked");
     let live = w.frames.live();

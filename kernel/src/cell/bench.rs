@@ -188,11 +188,13 @@ fn benchmarks(console: &mut impl Console) {
         let f = fork_and_templates();
         let _ = writeln!(
             rhizo_hal::ConsoleWriter(console),
-            "rhizo-fork fork_ns={} fork_touch_ns={} fork_pt_frames={} spawn_from_template_ns={}",
+            "rhizo-fork fork_ns={} fork_touch_ns={} fork_pt_frames={} spawn_from_template_ns={} \
+             large_write_bytes={}",
             f[0],
             f[1],
             f[2],
-            f[3]
+            f[3],
+            large_write_bytes()
         );
     }
     // A switch while cells share by weight (design D23 of
