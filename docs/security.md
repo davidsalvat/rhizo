@@ -30,7 +30,10 @@ of the cell hierarchy (change `add-cell-hierarchy`: findings S29 and S30, sectio
 [Colluding cells](#colluding-cells-add-cell-hierarchy-phase-1)), then by a
 review of the requests a cell sends the kernel to make and move its
 children (phase 4 of the same change: finding S31, section
-[Cells creating cells](#cells-creating-cells-add-cell-hierarchy-phase-4)).
+[Cells creating cells](#cells-creating-cells-add-cell-hierarchy-phase-4)),
+then by a review of modules, their signing and the builder (change
+`add-cell-modules`: no new finding, section
+[Modules, signing and the builder](#modules-signing-and-the-builder-add-cell-modules)).
 
 The scope we would hand an external auditor (trust boundaries, components
 ranked by risk with their size, open questions and an effort estimate) is
@@ -1449,6 +1452,143 @@ In the kernel, on both architectures, with `asker` cells
   cell as a template, widening a child, and moving a promoted cell.
   Both also check that everything comes back when the cells end.
 
+## Modules, signing and the builder (`add-cell-modules`)
+
+Since `add-cell-modules`, an agent grows capabilities by adding
+**modules**: frozen templates the host loaded into the kernel's module
+table, each copied as a child cell of the agent and joined to it by a
+channel. A module child is the least trusted cell of a tree, because it
+runs code a model wrote. The catalogue the host loads from holds only
+signed files, and a file gets there only through a builder cell and the
+operator's review. This review covers boundary B1, the cell's kernel
+endpoint, which gains `add`, `answer`, `approvals` and `lockfile`
+requests. It also covers the host's half: signatures, keys, the builder
+and the package proxy. Code:
+
+- `crates/rhizo-cap/src/modules.rs`: policies, their order and
+  intersection.
+- `kernel/src/cell/modules.rs`: the table, `add`, approvals and
+  lockfiles.
+- `crates/rhizo-control/src/cell.rs`: the requests, decoded as hostile.
+- `cli/src/module.rs`, `keys.rs`, `review.rs`, `build.rs` and
+  `proxy.rs`: the host's side.
+- `cells/python/rhizo_build.py`: the builder's installer.
+
+Method: reading each path as an auditor, with the hostile tests below.
+
+### Threat model
+
+- **A hostile agent** holds a kernel endpoint with the `modules` right
+  and a module policy, and sends anything on it. It wants one of these:
+  - a module its policy does not name;
+  - more of its module budget than it has;
+  - egress beyond its own, for itself or for a module;
+  - an approval it was not given;
+  - kernel memory it never gives back;
+  - to put code in front of other agents.
+- **A hostile module child**, model-written code with an empty policy,
+  wants another capability, a handle on its siblings or its agent, or a
+  way out of its tree.
+- **A hostile package or index** wants a wheel that is not the pinned one
+  in a module, or a secret in a module's template.
+- **A thief of a signing key** wants a module loaded.
+- **The host is trusted** (H-D0). It verifies signatures, and the kernel
+  takes its word for them.
+
+### The boundary
+
+| Input | What holds it |
+|---|---|
+| **`add`** (module, version prefix, label, limits, optional delegation) | Decoded with checked reads and bounded lists (`rhizo_control::cell`). The checks run in this order: the `modules` right (`EACCES`); the policy's whitelist (`EACCES`, audited); a loaded module of that name, signed or allowed `unsigned` by the entry (`ENOENT`); its least limits, raised to what was asked and bounded by the entry's caps, within what is left of the module budget (`EDQUOT`); its egress within the agent's (`EACCES`, and no approval can widen it); a label free at `chan/` and `cell/` (`EEXIST`). A delegation is checked in full before any approval: budget first, then each entry within the delegator's (version prefix at least as long, caps no higher, `ask` kept, `egress = "granted"` and `unsigned` only where the delegator's entry has them), then the depth of 16 (`EMLINK`). A refusal makes nothing and takes nothing of the budget. |
+| **Approvals** | Needed for an `ask` entry or for any egress the entry does not grant. A root's always go to the operator, whatever its policy says. A parent approves only through the `approvals` channel the kernel made for it, and answers only the numbers it was sent (`ENOENT` otherwise). Each cell has one add waiting (`EBUSY`). A deadline (10 minutes) refuses it with `ETIMEDOUT`. Suspending or ending the requester or its approver cancels it (`ECANCELED`), so no snapshot holds one. An approved add is checked again in full before it is made. Every answer is an audit record naming who gave it. |
+| **The module child** | A copy of a published template, carved from the agent's module budget, with egress at most the agent's. It gets a kernel endpoint with the `modules` right only (no `spawn`) and an empty policy, so its own adds are refused with `EACCES` and audited. Its channel to the agent is its only handle. The agent may pass it its end of a channel to a sibling (`SCM_RIGHTS`), never a handle on the sibling. Killing it gives the budget back. |
+| **`lockfile`** (a request for a new module) | Needs the `modules` right. At most 16 KiB (`EMSGSIZE`), non-empty (`EINVAL`), one kept per cell (`EBUSY`), its bytes charged to the cell's memory, audited, and dropped when the cell ends or is suspended. It is data for the operator: no cell can start a builder. |
+| **Module templates across domains** | A loaded module is a public object (D21): immutable, its frames shared by copies in every domain, its files' pages loaded at publication so that no add shows in another domain's faults. Everything a copy writes is private to its domain. Copies reseed what they keep in memory when their generation changes (H-D22), so two module children never draw the same numbers. |
+| **Module files** (host) | `rhizo module load` verifies the minisign signature (Ed25519 over the file's BLAKE2b-512) against a trusted key of purpose `modules`, whose validity holds the signing time and has not ended. It refuses a revoked key or digest, a revocation list that is older (by sequence number) or badly signed, a trust directory or file that others can write, and a delta file whose base is not loaded with the digest it names. Only then does it send the bytes. The kernel still validates them as untrusted (`Snapshot::from_bytes`): a signature says who approved a module, not that it is harmless. `--unsigned` marks the module, and only entries with `unsigned = true` match it. |
+| **The module table** (host) | `load module`, `modules`, `unload module` and `module requests` are host-only control requests; a client scoped to a subtree is refused them. A template becomes a module only when the host names it: `rhizo module load` after verifying a file, or `rhizo chat`, which loads the kernel's own CPython, started with no egress and frozen at its warm-up, as an unsigned `python`. |
+| **The builder** (host and kernel) | A root in a domain of its own, with no handle, channel or view from agents. Its egress (and ceiling) is the floor's `index` rules, the package proxy only, which every other cell's floor keeps denied. The builder flag is not kept in snapshots, so neither its template nor any copy reaches the proxy. It installs wheels only, from a lockfile pinning each by SHA-256, and checks each hash itself as well as the proxy (two checks). It refuses names that leave `site-packages`. Its token, the only secret it holds, is dead before the warm-up and the freeze. `--twice` refuses two builds whose file trees differ. Nothing is signed before `rhizo module review` and `approve`. |
+| **The package proxy** (host) | Serves the read-only PEP 503 and 691 pages and files a build's lockfile names, with the hashes it pins, from the configured index only. Upstream TLS is verified, redirects go only to the index's hosts, and files are size-limited. Each request needs a live per-build token. Every refusal is logged. |
+| **`pip install` in an agent** | Private: it writes into the agent's own copy-on-write files, which no sibling and no other domain sees, and which go with its tree. Nothing of it reaches the module table. |
+
+### Findings
+
+This review found no new flaw at the boundary, so there is no S32. The
+change's hostile tests were written with each step (task 1.7 and those
+after it) and found their faults before release. One fault from
+building on modules, found with the static chat agent (task 4.1), is
+not a security finding but belongs here: a module loaded with no
+sockets in its least limits makes children that cannot open their
+channel to the agent, so each ends at once, silently. `rhizo chat`
+loads `python` with two sockets.
+
+What remains is by design, and is listed under
+[Known limitations](#known-limitations-and-open-findings) as O10:
+
+- **The host's verification is the kernel's only check of who approved a
+  module.** A compromised host loads anything, as it can do anything
+  (H-D0).
+- **What is attested is the file tree, not the memory.** The builder's
+  frozen memory is not byte-reproducible (seeds differ by design). Its
+  warm-up runs code from the reviewed tree, so the review of the tree
+  is the review of the module.
+- **A pinned wheel is trusted as pinned.** The proxy and the builder
+  make sure the bytes are the lockfile's. Whether those bytes are
+  benign is the operator's review.
+- **Shared frames across domains** are subject to the timing side
+  channels outside this review's scope (O3). The public-object rule
+  closes the page-fault channel (D21).
+
+### Hostile tests
+
+In the kernel, on both architectures (`kernel/src/tests/modules.rs`,
+`packages.rs`):
+
+- `module_refusals`: a module not named, one unsigned that the entry does
+  not allow, egress beyond the agent's, past the budget's memory and past
+  its children. Each is refused with its reason, makes nothing and is
+  audited.
+- `module_requests_fuzzed`: 3,000 mutated requests on the kernel
+  endpoint. Each gets one reply, every child made is within the tree's
+  rules, and the whole budget comes back.
+- `child_policy_is_a_subset`: no placement, move or delegation gives a
+  cell a policy wider than its parent's, and the tree's invariants hold.
+- `module_child_asks_its_agent`: a module child's add is refused and
+  audited. Its sibling's channel reaches it as an end, not a handle.
+- `module_approvals` and `root_adds_need_the_operator`: approve, deny,
+  deadline, one waiting per cell, a root's adds go to the operator, and
+  waiting adds are cancelled on suspend.
+- `delegated_grandchildren`: delegations within, and past, the
+  delegator's.
+- `requests_grants_no_internet`: an approved `requests` module reaches
+  the model and nothing else (`EACCES`, audited).
+- `module_children_reseed`: two domains' copies draw different numbers.
+- `delta_module_shares_its_base`: a delta is refused without its base
+  loaded as a module.
+- `lockfile_requests_wait_for_the_host`: the bounds of `lockfile`.
+- `pip_inside_an_agent_stays_private`: a sibling and another domain do
+  not see what an agent installed.
+
+On the host:
+
+- `cli/src/module.rs`: `module_files_are_verified` and
+  `module_loads_are_admitted` (a changed byte, an unknown key, a revoked
+  key or digest, the other architecture, a base not loaded).
+- `cli/src/keys.rs`: `keys_rollback_refused`,
+  `keys_writable_trust_directory_refused`,
+  `keys_signature_outside_validity_refused` and `keys_rotation` (the
+  grace period).
+- `cli/src/proxy.rs`: each of the proxy's refusals.
+- `cli/src/review.rs`: `approve_signs_what_module_load_accepts`.
+
+In the `control` step (`xtask/src/control.rs`), on both architectures:
+
+- A cell allowed everywhere cannot reach the package proxy.
+- A builder reaches the proxy and nothing else, not even the model.
+- A builder fails on a cached wheel whose hash changed
+  (`FAIL rhizo-demo: hash mismatch`).
+- `rhizo module build --twice` gives equal trees and leaves no builder.
+- `module load` refuses a file without its signature.
+
 ## Known limitations and open findings
 
 These are not fixed by this change; each needs its own design.
@@ -1462,6 +1602,7 @@ These are not fixed by this change; each needs its own design.
 | O5 | Low | **SMEP, SMAP and PAN closed by `add-user-access-guards`.** Left: SMAP and PAN cannot see accesses through the direct map (software checks guard it); on x86_64, NMI and machine-check have no stack of their own (IST): one arriving in the two instructions of the `SYSCALL` entry before the stack switch would be pushed onto the cell's stack (the platform sends neither today). |
 | O6 | — | **Closed by `add-cell-hierarchy`** (phase 1, see [Colluding cells](#colluding-cells-add-cell-hierarchy-phase-1)). Identifiers are numbered from 1 within each domain, and a copy's differs from its source's: nothing another domain does shows in them (`identifiers_are_per_domain`, `differential_colluders`). |
 | O9 | Low | **Memory the kernel takes unmetered** (`add-cell-hierarchy` phase 1). Copy-on-write copies of shared frames, the pages a domain keeps in the page cache, pipe buffers and the room of a channel the host makes, or one that outlives the cell that made it, are charged to no limit and come from the memory no reservation holds, so a reserved cell's first write to a page shared with its source, or its write into a pipe, can be refused once other domains have exhausted that memory (cells without a limit, and the unmetered pages of a reserved domain): a fault or an `ENOBUFS` another domain causes. The room of a channel a cell makes through a cell handle is metered since task 2.5: counted against the cell's memory before the channel is made (`ENOMEM` when its limit cannot hold it) and given back when the channel ends. `meter-unmetered-memory` counts each pipe at its 64 KiB capacity from `pipe2` to its last close (`ENOMEM` past the limit), and keeps a page-cache page while a cell maps it, so the pages a domain's cells map from the cache never exceed its kept pages (hostile tests `pipes_count`, `kept_file_pages_count`). Still open: copy-on-write copies (charging them to the writer charged a forked parent twice; design D1 of that change), a domain's kept pages charged to no limit (at most 65,536 per domain), and the room of channels the host makes or that outlive their maker. |
+| O10 | Low | **Modules** (`add-cell-modules`, see [Modules, signing and the builder](#modules-signing-and-the-builder-add-cell-modules)). The kernel trusts the host's verification of who signed a module (H-D0); a builder attests its file tree, not its frozen memory; a pinned wheel is trusted as pinned (the operator's review decides whether it is benign); frames of modules shared across domains are subject to the timing channels of O3. |
 | O7 | Low | **Host paths may panic.** Forking one cell, or spawning one kept image, more than 65535 times while every copy lives panics (frame reference counts are 16 bits; a cell's own path, mapping file pages, gives copies instead since S14); a frame lost when loading an executable fails half way. Only the host can do either. |
 | O8 | — | **Closed by `authenticate-control-channel`** (finding S28, see [The control channel over vsock](#the-control-channel-over-vsock-b7-b8)). What remains: a local user can keep the host from connecting (claiming the guest's CID, or replacing its connection before the secret arrives), without access to any cell; a CPU without a hardware random source keeps the control channel on the serial line. |
 | — | Low | **Hosts on the VM's network segment** (B5, above) can evict the card's neighbour-cache entries, delaying a connection's frames by about a second, and a rogue DHCP server can change or take away the card's address. Both come with sharing a segment; give the VM a network of its own. |
@@ -1539,6 +1680,8 @@ review:
   (`kernel/src/tests/hierarchy.rs`) `kernel_endpoint_requests`,
   `children_from_inside`, `fork_bomb_from_inside`,
   `child_cannot_escape` and `image_cache_untouched_by_cells`.
+- Modules, signing and the builder (`add-cell-modules`): the tests
+  listed in [their section](#modules-signing-and-the-builder-add-cell-modules).
 - The control channel over vsock (S27, S28), on the host in
   `rhizo-virtio`: `hostile_packets_are_survived`,
   `credit_is_never_exceeded`, `only_the_secret_admits`,
