@@ -17,3 +17,13 @@
 #### Scenario: Targets
 - **WHEN** the metrics are measured on either architecture
 - **THEN** `cell.parked_bytes` is at most 7,168, `cell.unpark_us` on `qemu-microvm` is at most 5 µs, and `density.oom_parked_cells` is at least three times `density.oom_cells` of the same run
+
+### Requirement: Memory returned to the host
+`cargo xtask bench` SHALL report `density.returned_bytes` per VMM that
+offers page reporting: the drop in the VMM process's proportional set
+size once 1,000 idle forks have ended and their frames were reported;
+and `cell.report_insns`, the instructions of one report.
+
+#### Scenario: Memory given back
+- **WHEN** the metric is measured with KVM
+- **THEN** `density.returned_bytes` is at least 90 % of the memory the forks touched

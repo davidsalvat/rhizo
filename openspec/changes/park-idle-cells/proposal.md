@@ -36,6 +36,12 @@ is out of the scheduler: its timers and sockets do not wake it.
   waiting cells by itself (furthest deadline first) only when free memory falls below
   a watermark, before it would refuse memory. No cost while memory is
   plentiful, and no clock read in core logic.
+- **Free frames back to the host (design D8, task 2.3).** The kernel
+  reports free 2 MiB blocks it has touched to the VMM through a
+  virtio-balloon device with page reporting only, so parked, suspended
+  and ended cells stop costing host memory. The report runs when enough
+  frames have been freed, never on a timer. A VM without the device
+  behaves as today.
 - **Metrics.**
   - `cell.parked_bytes`: memory per parked idle cell. Target: at most
     7 KiB on both architectures, from 22 KiB.
@@ -43,15 +49,23 @@ is out of the scheduler: its timers and sockets do not wake it.
     Target: at most 5 µs on `qemu-microvm`.
   - `density.oom_parked_cells`: idle cells held in 1 GiB with parking.
     Target: at least 3x `density.oom_cells`.
+  - `density.returned_bytes`: the drop in the VMM's PSS once 1,000
+    ended forks' frames are reported. Target: at least 90 % of what they
+    touched, with KVM.
+  - `cell.report_insns`: the cost of one report (icount).
 
 ## Impact
 
 - Specs: `snapshots` (parking, waking, memory returned while parked),
-  `benchmarks` (three metrics).
+  `physical-memory` (free blocks reported to the host), `benchmarks`
+  (five metrics).
 - Code (later, by tasks): `rhizo-mm` (a page list taken from and
   rebuilt into a page table, host-tested), `rhizo-cell`, and the
   kernel's cell host. The host part touches the hotspots `Live`, `Host`
   and the scheduler's waiting set (design D6).
+- Free page reporting (D8): `rhizo-mm` (the touched bitmap),
+  `rhizo-virtio` (the balloon device), `kernel/src/cell/frames.rs`, and
+  `xtask` (the device on each VMM).
 - No snapshot format change and no control protocol change in this
   step.
 - Not in this step (design D5, later changes):

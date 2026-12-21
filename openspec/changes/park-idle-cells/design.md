@@ -150,3 +150,76 @@ Snapshot format and control protocol: unchanged. A parked cell's
 `cell.idle_bytes`, `cell.suspended_bytes` and every timing stay within
 their gates. Parking does nothing while memory is above the watermark,
 so the paths of busy cells are unchanged.
+
+## D8. Free page reporting: frames given back to the host (task 2.3)
+
+**Why.** Parking, suspending and ending cells free frames inside the VM,
+but the host keeps backing them. The comparison with Firecracker found
+memory a tie at one instance (29.0 against 29.5 MiB at 16 MiB of
+state), and a suspended cell's memory stays in the VM
+(`docs/comparison.md`). Once memory is touched, the VMM's resident size
+only grows, even after a burst of cells has ended.
+
+**Mechanism.** The kernel drives a virtio-balloon device that offers
+only `VIRTIO_BALLOON_F_PAGE_REPORTING` (feature bit 5), with no inflate
+or deflate.
+- The kernel reports free 2 MiB blocks on the reporting queue, each as
+  one device-readable buffer.
+- The VMM discards their backing (`MADV_DONTNEED` or its equivalent).
+- The kernel neither reads nor writes a reported block until the device
+  has used the buffer.
+- A block allocated again later is backed again by the host on first
+  touch, as never-touched memory is today. It reads as zeros, or as
+  what it held: the allocator never assumes either.
+
+**What is reported.**
+- The frame allocator keeps one "touched since reported" bit per 2 MiB
+  block, set when a frame in it is allocated.
+- A block whose frames are all free and whose bit is set is reportable.
+  Reporting clears the bit.
+- Never-touched blocks are never reported.
+- 2 MiB matches Linux's default reporting order and the VMMs' huge
+  pages, and the bitmap costs 64 bytes per GiB.
+
+**When.** There is no timer and no clock read (rule 2).
+- A report runs when the free frames counted since the last one reach a
+  threshold. The default is 16 MiB, in frames.
+- It is checked where frames are freed in bulk: a cell's teardown, a
+  suspend that frees its tables, a park.
+- It is also run once on request (`Host::report_free`), for tests and
+  the benchmark.
+- One report takes at most the queue's size in blocks; a long run of
+  free memory takes several reports.
+
+**Placement (hardware boundary).**
+- `rhizo-virtio`: the device, with its feature negotiation and its
+  queue. It goes through `rhizo-hal` registers and memory, as the
+  network and vsock devices do.
+- `rhizo-mm`: the touched bitmap and the choice of blocks, plain data
+  tested on the host.
+- The kernel: wiring only, in `kernel/src/cell/frames.rs`, the file of
+  that concern.
+- `live.rs`, `host.rs` and `sched.rs` are not touched beyond one call
+  at most.
+
+**VMMs.** QEMU (`virtio-balloon-device,free-page-reporting=on` on
+virtio-mmio, `virtio-balloon-pci` on `q35` and with `virt` SMP), Cloud
+Hypervisor (`--balloon size=0,free_page_reporting=on`) and Firecracker
+(the balloon device with free page reporting, where version 1.15.1
+offers it; otherwise its tests and metric are skipped for that VMM and
+said so). `xtask` adds the device. A kernel that finds no balloon device
+reports nothing and behaves as today.
+
+**Metric.**
+- `density.returned_bytes` per VMM, with KVM: the VMM's proportional set
+  size (PSS) read from `/proc/PID/smaps_rollup`, as `add-vm-comparison`
+  D10 reads it, in two states:
+  - after 1,000 idle forks have run and ended, before the report;
+  - after `Host::report_free` and the device's answer.
+- The metric is the drop. Target: at least 90 % of the memory those
+  forks touched.
+- Under QEMU TCG it is measured too, but not gated: emulation backs
+  memory the same way, but the host is noisier.
+- The cost of a report, `cell.report_insns` (icount), is gated so that
+  reporting stays off the hot paths: nothing is reported while the
+  threshold is not reached.
