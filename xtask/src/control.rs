@@ -2670,6 +2670,28 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo resume --tree` resumes them where they were",
             "the helpers running under the agent",
         )?;
+        // A save writes the limits as they are now, not as they were at
+        // the suspension (design D5 of `add-budgets-v2`).
+        let narrowed = detached(&["--mem", "32M"])?;
+        ok(&["suspend", &narrowed])?;
+        ok(&["policy", &narrowed, "--mem", "16M"])?;
+        let file = files.join("narrowed.rhz").to_string_lossy().into_owned();
+        ok(&["save", &narrowed, &file])?;
+        ok(&["kill", &narrowed])?;
+        let out = ok(&["load", &file])?;
+        let loaded = out
+            .split_once(" as suspended cell ")
+            .and_then(|(_, rest)| rest.split(' ').next())
+            .map(String::from)
+            .ok_or_else(|| fail("`rhizo load` names the cell", "`as suspended cell N`"))?;
+        ok(&["resume", &loaded])?;
+        let out = ok(&["ps", "--tree"])?;
+        must(
+            row(&out, &loaded, 0, &["mem 16M"]),
+            "a suspended cell's limits changed before `rhizo save` reach its file",
+            "`mem 16M` in the loaded cell's row",
+        )?;
+        ok(&["kill", &loaded])?;
         // Publishing templates (spec `control-plane`, design D21 of
         // `add-cell-hierarchy`): copies of a template placed in other
         // domains share its memory once it is published, and are full

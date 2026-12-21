@@ -36,7 +36,7 @@ version 21 is reserved for this change.
 A pull request of its own, ahead of the others (decision 9): it fixes a
 bug on main.
 
-- [ ] 5.1 A test, failing first on main, that a suspended cell's changed limits reach its saved file; the control kernel records the tree section and quotas into a suspended cell's snapshot before exporting it (D5); the budgets join that record with task 4.2; verify the test and the `control` test step on both architectures
+- [x] 5.1 A test, failing first on main, that a suspended cell's changed limits reach its saved file; the control kernel records the tree section and quotas into a suspended cell's snapshot before exporting it (D5); the budgets join that record with task 4.2; verify the test and the `control` test step on both architectures
 
 ## 6. Benchmarks and security
 

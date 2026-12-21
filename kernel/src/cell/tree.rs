@@ -293,6 +293,26 @@ impl Host {
         snapshot.set_tree(&n.spec());
     }
 
+    /// Records in `snapshot`, of suspended cell `id`, its node and quotas
+    /// as they are now: limits and policies changed since the suspension
+    /// reach the file a save exports (design D5 of `add-budgets-v2`).
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn record_suspended(&self, snapshot: &mut Snapshot, id: u32) {
+        let Some(own) = self.tree.get().get(id).and(self.tree.get().own(id)) else {
+            return;
+        };
+        self.record_tree(snapshot, id);
+        snapshot.set_quota(Quota {
+            memory: own.memory,
+            cpu_ns: own.cpu_ns,
+            sockets: own.sockets,
+            ..snapshot.state().quota
+        });
+    }
+
     /// Places a cell restored from `snapshot`, not yet run: under the
     /// parent it had, in its domain, if it was suspended from this host; as
     /// a copy of the cell it was taken of (a template's snapshot), a
