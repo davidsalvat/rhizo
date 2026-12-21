@@ -5,6 +5,10 @@ use crate::{Egress, Error, alloc_point, modules, reserve};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+mod budgets;
+use budgets::Extra;
+pub use budgets::{NetBudget, OnDeadline};
+
 /// The parent of a root: the host, which is not a cell.
 pub const HOST: u32 = 0;
 
@@ -391,6 +395,10 @@ pub struct Tree {
     gone: usize,
     /// The default policies, shared by every cell that has them.
     default: Arc<Policy>,
+    /// Network budgets and deadlines, by identifier: only of the cells
+    /// that have one (design D1 and D3 of `add-budgets-v2`), so a node
+    /// stays within a cache line and a tree without any pays one test.
+    extras: Vec<Extra>,
 }
 
 /// The depth of a gone node, which no cell has.
@@ -407,6 +415,7 @@ impl PartialEq for Tree {
         self.iter().eq(other.iter())
             && self.domains == other.domains
             && self.default == other.default
+            && self.extras == other.extras
     }
 }
 
@@ -430,6 +439,7 @@ impl Tree {
             domains: Vec::new(),
             gone: 0,
             default: Arc::new(Policy::DEFAULT),
+            extras: Vec::new(),
         }
     }
 
@@ -1031,6 +1041,9 @@ impl Tree {
         let count = u32::try_from(ids.len()).map_err(|_| Error::Invalid)?;
         if parent != HOST {
             self.room_for(parent, s.module, s.limits.charge(), count, usage)?;
+            if !self.net_copies(source, count) {
+                return Err(Error::Budget);
+            }
         }
         // Where a single copy goes, found once.
         let (mut place, len) = (None, self.nodes.len());
@@ -1047,6 +1060,7 @@ impl Tree {
             false => self.index(source).expect("the source"),
         };
         reserve(&mut self.nodes, ids.len())?;
+        self.extras_room(ids.len())?;
         // An exclusive CPU set stays with one domain.
         let set = self.nodes[si].policy.cpus != 0;
         let policy = match set {
@@ -1077,6 +1091,7 @@ impl Tree {
             }
             let p = self.enroll(domain, pid);
             self.node_mut(id).pid = p;
+            self.copy_extra(source, id);
             placed(k, p, domain);
         }
         Ok(())
@@ -1130,6 +1145,7 @@ impl Tree {
         }
         let pid = self.number(self.nodes[at].domain, 0);
         self.nodes[at].pid = pid;
+        self.rekey_extra(old, new);
         if self.gone > self.len() {
             self.tidy();
             return self.get(new);
@@ -1160,6 +1176,7 @@ impl Tree {
     ) -> Result<(), Error> {
         if to == HOST {
             reserve(&mut self.domains, 1)?; // room for its new domain
+            self.extras_room(1)?; // and for its budget, if promoted
         }
         let n = self.get(id).ok_or(Error::NotFound)?;
         if !self.controls(by, id)
@@ -1210,7 +1227,7 @@ impl Tree {
             if p.children >= CHILDREN_MAX {
                 return Err(Error::TooManyChildren);
             }
-            if !charge.fits(room) {
+            if !charge.fits(room) || !self.net_moves(id, to) {
                 return Err(Error::Budget);
             }
             let top = p.policy.clone();
@@ -1239,6 +1256,7 @@ impl Tree {
         let old = n.parent;
         if to == HOST && old != HOST && matches!(by, Actor::Cell(_)) {
             self.release(old, charge);
+            self.net_promote(id);
         }
         self.unlink(id);
         let shift = i16::from(depth) - i16::from(self.node(id).depth);
@@ -1300,6 +1318,7 @@ impl Tree {
             let domain = n.domain;
             self.unlink(id);
             self.leave(domain);
+            self.drop_extras(&[id]);
             let i = self.index(id).expect("a cell of the tree");
             if self.nodes.len() - i > NEAR {
                 self.bury(i);
@@ -1332,6 +1351,7 @@ impl Tree {
             subs.push(self.subtree(p)?);
         }
         reserve(&mut self.domains, ended.promoted.len())?;
+        self.extras_room(ended.promoted.len())?;
         let domains: Vec<u32> = {
             let mut d = Vec::new();
             reserve(&mut d, ended.promoted.len())?;
@@ -1345,6 +1365,7 @@ impl Tree {
             if parent != HOST {
                 self.release(parent, charge);
             }
+            self.net_promote(p);
             self.unlink(p);
             let shift = self.node(p).depth - 1;
             for &c in &subs[k] {
@@ -1358,6 +1379,7 @@ impl Tree {
             self.leave(domain);
         }
         self.nodes.retain(|n| !ended.gone.contains(&n.id));
+        self.drop_extras(&ended.gone);
         ended.gone.swap_remove(0); // the cell itself
         ended.gone.sort_unstable_by(|a, b| b.cmp(a));
         Ok(ended)
@@ -1619,6 +1641,6 @@ impl Tree {
                 return Err("a domain's cells miscounted");
             }
         }
-        Ok(())
+        self.check_extras()
     }
 }
