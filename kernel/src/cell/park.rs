@@ -11,13 +11,7 @@ impl Host {
     /// changing nothing, if it is not waiting in the scheduler (it has a
     /// runnable thread, a CPU runs it, it is a template or not live), is
     /// parked already, or the list does not fit in memory.
-    #[cfg_attr(
-        not(feature = "ktest"),
-        allow(
-            dead_code,
-            reason = "in-kernel tests until parking under pressure (task 2.2)"
-        )
-    )]
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "in-kernel tests"))]
     pub fn park(&mut self, id: u32) -> bool {
         self.locked(|s| s.sched.find_mut(id).is_some_and(|live| park(live)))
     }
@@ -27,19 +21,77 @@ impl Host {
     pub fn is_parked(&mut self, id: u32) -> bool {
         self.locked(|s| s.sched.find(id).is_some_and(|l| l.parked.is_some()))
     }
+
+    /// Whether the host parks waiting cells by itself when memory runs low
+    /// (design D4; on by default). Off, memory fills as it did before
+    /// parking: what `density.oom_cells` measures.
+    #[cfg_attr(
+        not(any(feature = "ktest", feature = "bench-cell")),
+        allow(dead_code, reason = "used by in-kernel tests and benchmarks")
+    )]
+    pub fn park_under_pressure(&mut self, on: bool) {
+        self.locked(|s| s.pressure = if on { Pressure::On } else { Pressure::Off });
+    }
+}
+
+/// Parking under memory pressure (design D4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pressure {
+    /// Never: cells are parked only on request.
+    Off,
+    /// Waiting cells are parked, the least likely to run soon first, while
+    /// free memory is below the watermark.
+    On,
+    /// Every waiting cell was parked and memory is still low: each cell is
+    /// parked as it starts to wait, with no search, until memory is above
+    /// the watermark again.
+    Swept,
+}
+
+/// Parks waiting cells of `s` while free memory is below the watermark
+/// (design D4), once an allocation for cells found it so
+/// ([`memory::LOW`]): those without a deadline and those whose deadline
+/// is furthest first, or only cell `id`, just filed, once all the others
+/// are parked; never one with a memory limit ([`yields`]).
+#[cold]
+#[inline(never)]
+pub(super) fn relieve(s: &mut Shared, id: u32) {
+    if s.pressure == Pressure::Off {
+        return;
+    }
+    if !memory::low() {
+        s.pressure = Pressure::On;
+        return;
+    }
+    if s.pressure == Pressure::Swept {
+        if let Some(live) = s.sched.find_mut(id) {
+            yields(live);
+        }
+        return;
+    }
+    let mut low = true;
+    s.sched.least_urgent(|live| {
+        if yields(live) {
+            low = memory::low();
+        }
+        low
+    });
+    if low {
+        s.pressure = Pressure::Swept;
+    }
+}
+
+/// Parks `live` under pressure, unless its memory is set aside for it (it
+/// has a memory limit, design D4 of `add-cell-hierarchy`): tables it gave
+/// back would go to the others, and it could not take them again.
+fn yields(live: &mut Live) -> bool {
+    live.frames.limit() >= Quota::NONE.frames() && park(live)
 }
 
 /// Parks `live`, a cell in the scheduler that no CPU runs (see
 /// [`Host::park`]). Only its own tables change, and only counts it holds
 /// alone, so no [`SHARING`]. Its tag's translations are dropped on each
 /// CPU's next entry into it.
-#[cfg_attr(
-    not(feature = "ktest"),
-    allow(
-        dead_code,
-        reason = "in-kernel tests until parking under pressure (task 2.2)"
-    )
-)]
 pub(super) fn park(live: &mut Live) -> bool {
     if live.parked.is_some() || live.cell.threads.is_runnable() {
         return false;

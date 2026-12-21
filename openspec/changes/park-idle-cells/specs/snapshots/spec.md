@@ -34,11 +34,23 @@ status identical to a run where it was never parked.
 - **THEN** it runs on as a cell suspended live would
 
 ### Requirement: Parking under memory pressure
-When free memory falls below the kernel's parking watermark, the kernel
-SHALL park waiting cells, those without a deadline and those with the
-furthest deadline first, before it refuses memory to any cell. Above the watermark, it SHALL park no cell by
-itself.
+When a cell is filed into the scheduler and free memory is below the
+kernel's parking watermark (4 MiB above what cells may not take), the
+kernel SHALL park waiting cells without a memory limit, those without a
+deadline and those with the furthest deadline first, until free memory
+is above the watermark or every such cell is parked. Above the
+watermark, it SHALL park no cell by itself.
 
 #### Scenario: Pressure
 - **WHEN** idle cells are forked until memory runs out
 - **THEN** at least three times as many are held as without parking, and each one still wakes on its deadline
+
+### Requirement: What parking under pressure leaves out
+A cell with a memory limit SHALL be parked only on request, never under
+pressure: what its limit leaves is set aside for it. Parking runs only
+when a cell is filed, so a single allocation larger than the
+watermark's margin MAY be refused before any cell is parked.
+
+#### Scenario: A cell with a memory limit is not parked under pressure
+- **WHEN** a waiting cell with a memory limit is filed while free memory is below the watermark
+- **THEN** it is not parked, and it is woken and runs as it would with memory free

@@ -514,6 +514,35 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         self.waiting.len()
     }
 
+    /// Shows `f` the entries that are not runnable, the least likely to
+    /// run soon first, until it returns `false` (parking under memory
+    /// pressure, design D4 of `park-idle-cells`): waiters without a
+    /// deadline (the highest key first), then sleepers and waiters by
+    /// their time, the furthest first.
+    pub fn least_urgent(&mut self, mut f: impl FnMut(&mut T) -> bool) {
+        for (deadline, entry) in self.waiting.values_mut().rev() {
+            if deadline.is_none() && !f(entry) {
+                return;
+            }
+        }
+        let mut sleepers = self.sleeping.iter_mut().rev().peekable();
+        let mut deadlines = self.deadlines.iter().rev().peekable();
+        loop {
+            let entry = match (sleepers.peek(), deadlines.peek()) {
+                (Some(s), Some(&&(d, _))) if s.0 >= d => sleepers.next().map(|s| &mut s.2),
+                (Some(_), None) => sleepers.next().map(|s| &mut s.2),
+                (_, Some(_)) => deadlines
+                    .next()
+                    .and_then(|(_, key)| self.waiting.get_mut(key))
+                    .map(|w| &mut w.1),
+                (None, None) => None,
+            };
+            if !entry.is_some_and(&mut f) {
+                return;
+            }
+        }
+    }
+
     /// Moves the sleepers and waiters whose time has come to the end of
     /// `cpu`'s queue (sleepers, then waiters, each in time order), after `f`
     /// has seen each: what
@@ -1387,6 +1416,31 @@ mod tests {
         assert!(s.wake(0, 1, |_| {}));
         assert_eq!(s.waiting(), 0);
         assert_eq!(s.next(0, 0), Some('a'));
+    }
+
+    #[test]
+    fn the_least_urgent_come_first() {
+        let mut s = Scheduler::new(1);
+        s.place(1);
+        s.sleep(2, 50);
+        s.wait(3, 3, None);
+        s.wait(4, 4, Some(70));
+        s.sleep(5, u64::MAX);
+        s.wait(6, 6, Some(40));
+        s.wait(7, 7, None);
+        s.sleep(8, 60);
+        let mut seen = Vec::new();
+        s.least_urgent(|e| {
+            seen.push(*e);
+            true
+        });
+        assert_eq!(seen, [7, 3, 5, 4, 8, 2, 6], "the runnable one not shown");
+        let mut first = Vec::new();
+        s.least_urgent(|e| {
+            first.push(*e);
+            first.len() < 3
+        });
+        assert_eq!(first, [7, 3, 5], "until told to stop");
     }
 
     #[test]

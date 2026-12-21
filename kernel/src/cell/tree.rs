@@ -462,7 +462,7 @@ impl Host {
                         peak: 0,
                     });
                 } else if !self.remove_template(gone)
-                    && let Some((live, _)) = self.take_cell(gone)
+                    && let Some((live, _)) = self.take_to_end(gone)
                 {
                     self.end(live, Ending::Killed);
                 }

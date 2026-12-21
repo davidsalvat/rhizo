@@ -231,7 +231,7 @@ impl Host {
         allow(dead_code, reason = "used by in-kernel tests")
     )]
     pub fn kill(&mut self, id: u32) -> bool {
-        match self.take_cell(id) {
+        match self.take_to_end(id) {
             Some((live, _)) => {
                 self.end(live, Ending::Killed);
                 true
