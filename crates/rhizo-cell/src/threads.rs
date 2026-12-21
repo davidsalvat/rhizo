@@ -16,7 +16,9 @@ const ETIMEDOUT: u64 = -110i64 as u64;
 pub enum Wait {
     /// Nothing: it can run.
     Ready,
-    /// A sleep, until this monotonic time (nanoseconds).
+    /// A sleep, until this monotonic time (nanoseconds); `u64::MAX`: until
+    /// a signal ends it (`rt_sigsuspend`, `pause`, `rt_sigtimedwait`
+    /// without a timeout; change `add-signals`, design D6).
     Sleep(u64),
     /// A futex wake on the word at `addr` with a bitset intersecting
     /// `bitset`, or the monotonic time `until`.
@@ -36,7 +38,7 @@ impl Wait {
     fn deadline(self) -> Option<u64> {
         match self {
             Wait::Ready => None,
-            Wait::Sleep(until) => Some(until),
+            Wait::Sleep(until) => (until != u64::MAX).then_some(until),
             Wait::Futex { until, .. } | Wait::Io { until } => until,
         }
     }
@@ -405,6 +407,20 @@ mod tests {
         assert_eq!(t.wake_at(), Some(100));
         assert!(t.next(100));
         assert_eq!(t.wake_at(), None);
+    }
+
+    #[test]
+    fn signals_endless_sleep_has_no_deadline() {
+        let mut t = Threads::new(Thread::new(5, regs(0)));
+        t.block(Wait::Sleep(u64::MAX));
+        assert_eq!(t.wake_at(), None, "only a signal ends it");
+        assert!(!t.next(u64::MAX - 1));
+        t.expire_timers();
+        assert_eq!(
+            t.current().wait,
+            Wait::Sleep(u64::MAX),
+            "a template's copy keeps it"
+        );
     }
 
     #[test]

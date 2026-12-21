@@ -14,6 +14,11 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_fault_blocked_or_ignored_ends_the_cell),
     ktest_case!(sigpipe_default_ends),
     ktest_case!(sigpipe_ignored),
+    ktest_case!(sa_restart_read),
+    ktest_case!(eintr_nanosleep),
+    ktest_case!(sigsuspend_and_pending),
+    ktest_case!(sigtimedwait),
+    ktest_case!(waits_end_as_on_linux),
 ];
 
 /// One part of `cells/c/signals.c`, alone in its cell: how it ended and
@@ -96,4 +101,51 @@ fn sigpipe_ignored() {
         part_of("faults", b"pipe_ignored"),
         (Ending::Exit(0), "writing\nepipe ok\n".into())
     );
+}
+
+/// A read of an empty pipe interrupted by a handler with `SA_RESTART` is
+/// made again and returns what is written after; without it, `EINTR`
+/// (spec `linux-abi`, scenario "Read restarted"). The signal comes from
+/// another thread while the reader waits.
+fn sa_restart_read() {
+    assert_eq!(
+        part_of("waits", b"restart"),
+        (Ending::Exit(0), "restart ok\n".into())
+    );
+}
+
+/// A 10 s `nanosleep` interrupted after 100 ms returns `EINTR` with 9 s
+/// and some left (spec `linux-abi`, scenario "Sleep interrupted").
+fn eintr_nanosleep() {
+    assert_eq!(
+        part_of("waits", b"nanosleep"),
+        (Ending::Exit(0), "nanosleep ok\n".into())
+    );
+}
+
+/// A blocked signal stays pending until `sigsuspend` unblocks it; with
+/// nothing pending `sigsuspend`, `ppoll` with its own mask and `pause` wait
+/// for a signal another thread sends, and the mask comes back after (spec
+/// `linux-abi`, waiting for signals).
+fn sigsuspend_and_pending() {
+    assert_eq!(
+        part_of("waits", b"suspend"),
+        (Ending::Exit(0), "suspend ok\n".into())
+    );
+}
+
+/// `sigtimedwait` takes a blocked `SIGUSR2` another thread sends, with its
+/// `siginfo_t` and without its handler, and times out with `EAGAIN` (spec
+/// `linux-abi`, scenario "sigtimedwait").
+fn sigtimedwait() {
+    assert_eq!(
+        part_of("waits", b"timedwait"),
+        (Ending::Exit(0), "timedwait ok\n".into())
+    );
+}
+
+/// The whole program, futex and `poll` waits interrupted included, with
+/// the output Linux gives (`cells/expected.rs`).
+fn waits_end_as_on_linux() {
+    run_expected("waits");
 }

@@ -26,7 +26,13 @@
 //! - `client PORT`: connects to 127.0.0.1:`PORT`, sends `ping` and prints
 //!   `reply R` (`reply eof` if the connection ends first, and then exits),
 //!   sends a line of 100,000 bytes and prints `big ok` once its answer came
-//!   whole, then on a second connection sends `again` and prints `reply R`.
+//!   whole, then on a second connection sends `again` and prints `reply R`;
+//! - `late-client PORT`: `client`, but it sends `ping` only once its
+//!   connection has ended or has something to read: on a relay that
+//!   refuses it, after the relay closed the connection.
+//!
+//! The cell ignores `SIGPIPE`, as network programs do: a write to a
+//! connection its peer closed returns `EPIPE` and ends nothing.
 //!
 //! Never run on Linux.
 #![no_std]
@@ -42,11 +48,13 @@ use rhizo_cells::{
 mod more {
     pub const RECVFROM: usize = 207;
     pub const PPOLL: usize = 73;
+    pub const RT_SIGACTION: usize = 134;
 }
 #[cfg(target_arch = "x86_64")]
 mod more {
     pub const RECVFROM: usize = 45;
     pub const PPOLL: usize = 271;
+    pub const RT_SIGACTION: usize = 13;
 }
 use more::*;
 
@@ -60,6 +68,8 @@ const POLLOUT: i16 = 4;
 const EAGAIN: isize = -11;
 const EINTR: isize = -4;
 const ECONNREFUSED: isize = -111;
+const SIGPIPE: usize = 13;
+const SIG_IGN: usize = 1;
 
 /// Connections relayed at once; more wait to be accepted.
 const CONNS: usize = 4;
@@ -391,13 +401,24 @@ fn big(i: usize) -> u8 {
 
 const BIG: usize = 100_000;
 
-fn client(port: u16) -> i32 {
+fn client(port: u16, late: bool) -> i32 {
     let connect = || {
         let c = tcp_socket(0);
         check(c >= 0 && tcp_connect(c as usize, port) == 0, "connect");
         c as usize
     };
     let c = connect();
+    if late {
+        let mut fd = [PollFd {
+            fd: c as i32,
+            events: POLLIN,
+            revents: 0,
+        }];
+        while fd[0].revents == 0 {
+            let r = syscall(PPOLL, [fd.as_mut_ptr() as usize, 1, 0, 0, 8, 0]);
+            check(r >= 0 || r == EINTR, "poll");
+        }
+    }
     if !request(c, b"ping") {
         return 0;
     }
@@ -483,6 +504,14 @@ fn tool(port: u16) -> i32 {
 }
 
 fn main() -> i32 {
+    // `struct sigaction` as the kernel takes it: handler, flags, restorer
+    // and mask.
+    let ignore = [SIG_IGN, 0, 0, 0];
+    let r = syscall(
+        RT_SIGACTION,
+        [SIGPIPE, ignore.as_ptr() as usize, 0, 8, 0, 0],
+    );
+    check(r == 0, "ignore SIGPIPE");
     let (acceptor, app) = match arg(1) {
         Some(b"listen") => {
             let l = tcp_socket(0);
@@ -509,7 +538,8 @@ fn main() -> i32 {
     let port = arg(app + 1).map_or(0, number) as u16;
     match arg(app) {
         Some(b"tool") => tool(port),
-        Some(b"client") => client(port),
+        Some(b"client") => client(port, false),
+        Some(b"late-client") => client(port, true),
         _ => 2,
     }
 }
