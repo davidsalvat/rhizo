@@ -186,7 +186,9 @@ New catalogue modules SHALL come only from a builder cell: a root of its
 own domain with no handle from any agent, whose egress is the host's
 package-index rule set, installing from a lockfile with pinned versions
 and hashes, recording its installed tree's digest, frozen as a template,
-and signed by the host only after the operator approves it.
+and signed by the host only after the operator approves it. A builder
+SHALL install wheels only: a lockfile naming a source distribution SHALL
+fail the build, naming the project.
 
 #### Scenario: Builder confined
 - **WHEN** a builder installs from a lockfile and also connects to the model endpoint and to another address
