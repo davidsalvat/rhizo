@@ -130,6 +130,39 @@ struct Saved {
     model: Fingerprint,
     tokens: Vec<u32>,
     blocks: Vec<Vec<u8>>,
+    /// The turns the kernel has not answered and the answers the cell has
+    /// not read (format version 17).
+    turns: Vec<Vec<u8>>,
+    answers: Vec<Vec<u8>>,
+}
+
+/// The messages waiting on session `s`, for its snapshot (format version
+/// 17, decided by the coordinator): the turns the kernel took but has not
+/// sent, then those still queued at its end; the answers queued at the
+/// cell's end, then a failure for the turn in flight, whose answer a copy
+/// loaded elsewhere never gets. Within a queue's bounds: a turn past them
+/// is answered with a failure instead, while the answers have room.
+fn queues(net: &Net, s: &Session) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    use rhizo_cap::limits::{QUEUE_BYTES_MAX, QUEUE_MESSAGES_MAX};
+    let fits = |q: &[Vec<u8>], m: &[u8]| {
+        q.len() < QUEUE_MESSAGES_MAX as usize
+            && q.iter().map(Vec::len).sum::<usize>() + m.len() <= QUEUE_BYTES_MAX as usize
+    };
+    let mut answers = net.channels().messages(s.end ^ 1);
+    let failed = Answer::Failed(EIO).encode();
+    if s.busy && s.restoring.is_none() && fits(&answers, &failed) {
+        answers.push(failed.clone());
+    }
+    let mut turns = Vec::new();
+    let taken = s.turns.iter().map(Turn::encode);
+    for t in taken.chain(net.channels().messages(s.end)) {
+        if fits(&turns, &t) {
+            turns.push(t);
+        } else if fits(&answers, &failed) {
+            answers.push(failed.clone());
+        }
+    }
+    (turns, answers)
 }
 
 /// One session, from its first turn.
@@ -242,6 +275,10 @@ static LINK: Global<Link> = Global::new(Link {
 /// Whether some session is open: the card is then polled for the broker.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Turns the kernel took are left unsent (tests).
+#[cfg(feature = "ktest")]
+static TURNS_HELD: AtomicBool = AtomicBool::new(false);
+
 /// What a request [`Link::pump`] sends is for.
 enum Sent {
     /// A turn's, answered to the cell.
@@ -317,6 +354,10 @@ impl Link {
     /// generation (design D8): its tokens are appended and it is answered
     /// on their `Charge`, or at once when it has none.
     fn pump(&mut self, net: &mut Net) {
+        #[cfg(feature = "ktest")]
+        if TURNS_HELD.load(Ordering::Relaxed) {
+            return;
+        }
         let mut sends = Vec::new();
         let mut refilled = 0;
         for s in &mut self.sessions {
@@ -752,6 +793,26 @@ impl Host {
         EXPORT_NS.store(ns, Ordering::Relaxed);
     }
 
+    /// Leaves the turns cells send unsent to the broker while `hold`, as a
+    /// kernel that has not answered them yet (tests).
+    #[cfg(feature = "ktest")]
+    pub fn hold_accel_turns(hold: bool) {
+        TURNS_HELD.store(hold, Ordering::Relaxed);
+    }
+
+    /// Whether every turn sent was taken and answered, and nothing is owed
+    /// by the broker (tests).
+    #[cfg(feature = "ktest")]
+    pub fn accel_settled() -> bool {
+        let quiet = LINK.with(|l| {
+            l.waiting.is_empty()
+                && l.sessions
+                    .iter()
+                    .all(|s| s.turns.is_empty() && !s.busy && !s.opening)
+        });
+        quiet && !with_net(|net| net.has_turns())
+    }
+
     /// Closes every open session at the broker, as a broker evicting them
     /// would (design D6): the kernel keeps them, with their queued turns,
     /// and a later turn opens each one again (tests).
@@ -1005,6 +1066,18 @@ fn read_blocks(snapshot: &Snapshot, kv: &[u64], tokens: usize) -> VecDeque<Vec<u
     blocks
 }
 
+/// An accelerator handle the host gives a cell loaded from bytes under
+/// `label`, the label its snapshot's model sessions were opened under
+/// (`rhizo load --bind-accel`, design D10): on accelerator `accel` with
+/// `rights` and `terms`, as its `/run/rhizo/accel/<label>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccelBind {
+    pub label: Vec<u8>,
+    pub accel: u32,
+    pub rights: Rights,
+    pub terms: AccelTerms,
+}
+
 impl Host {
     /// The model sessions of cell `id` (`live`, off the scheduler), for its
     /// snapshot (design D10, task 2.5; the three choices decided by the
@@ -1036,31 +1109,36 @@ impl Host {
             self.wire_due = 0;
             self.poll_wire(now_ns());
         }
-        let saved = LINK.with(|l| {
-            let mut saved = Vec::new();
-            let mut late = Vec::new();
-            for s in l.sessions.iter_mut().filter(|s| s.hold) {
-                s.hold = false;
-                let blocks = match s.export.take() {
-                    Some(x) if x.done && !x.failed => x.blocks,
-                    Some(x) => {
-                        late.push(x.id); // its replies, if they come, are dropped
-                        Vec::new()
+        let saved = with_net(|net| {
+            LINK.with(|l| {
+                let mut saved = Vec::new();
+                let mut late = Vec::new();
+                for s in l.sessions.iter_mut().filter(|s| s.hold) {
+                    s.hold = false;
+                    let blocks = match s.export.take() {
+                        Some(x) if x.done && !x.failed => x.blocks,
+                        Some(x) => {
+                            late.push(x.id); // its replies, if they come, are dropped
+                            Vec::new()
+                        }
+                        None => Vec::new(),
+                    };
+                    if let Some(tokens) = &s.tokens {
+                        let (turns, answers) = queues(net, s);
+                        saved.push(Saved {
+                            end: s.end,
+                            grant: s.grant,
+                            model: s.model,
+                            tokens: tokens.clone(),
+                            blocks,
+                            turns,
+                            answers,
+                        });
                     }
-                    None => Vec::new(),
-                };
-                if let Some(tokens) = &s.tokens {
-                    saved.push(Saved {
-                        end: s.end,
-                        grant: s.grant,
-                        model: s.model,
-                        tokens: tokens.clone(),
-                        blocks,
-                    });
                 }
-            }
-            l.waiting.retain(|w| !late.contains(&w.0));
-            saved
+                l.waiting.retain(|w| !late.contains(&w.0));
+                saved
+            })
         });
         self.map_sessions(live, saved)
     }
@@ -1165,6 +1243,8 @@ impl Host {
                 seed: 0,
                 tokens: s.tokens,
                 kv,
+                turns: s.turns,
+                answers: s.answers,
             });
         }
         out
@@ -1217,5 +1297,161 @@ impl Host {
             ACTIVE.store(true, Ordering::Relaxed);
             self.wire_due = 0;
         }
+    }
+}
+
+impl Host {
+    /// Gives cell `live`, loaded from bytes and not yet run, the handles
+    /// `binds` name, and puts back the model sessions `snapshot` recorded
+    /// under their labels (design D10; the others read as closed, their KV
+    /// dropped with the snapshot's KV range): each on a new channel, the
+    /// cell's end in place of the reset socket its record names, the
+    /// kernel's held as the session with the turns and answers the
+    /// snapshot kept (format version 17), and, before any turn, opened at
+    /// the broker, given the KV blocks of its pages if the handle reaches
+    /// the model they were made by, and prefilled with the tokens no block
+    /// covers. The first refusal of a handle, if any.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn load_sessions(
+        &mut self,
+        live: &mut Live,
+        snapshot: &Snapshot,
+        binds: &[AccelBind],
+    ) -> Option<CapError> {
+        let mut refused = None;
+        let mut granted = Vec::new();
+        for b in binds {
+            match self.bind_accel(live, b) {
+                Ok(g) => granted.push((b, g)),
+                Err(e) => refused = refused.or(Some(e)),
+            }
+        }
+        let mut records = snapshot.handles().sessions;
+        records.retain(|r| granted.iter().any(|(b, _)| b.label == r.label.as_bytes()));
+        if records.is_empty() {
+            return refused;
+        }
+        let (id, domain) = (live.cell.id, live.cell.domain);
+        let mut replaced = Vec::new();
+        let mut count = 0;
+        for r in &records {
+            let Some(&(b, g)) = granted.iter().find(|(b, _)| b.label == r.label.as_bytes()) else {
+                continue;
+            };
+            let models = LINK.with(|l| {
+                l.at.get_or_insert_with(|| crate::wire::options().accel);
+                l.accels
+                    .iter()
+                    .find(|a| a.0 == b.accel)
+                    .map(|a| a.1.clone())
+            });
+            let reach = |i: usize| b.terms.models >> i & 1 == 1;
+            let models = models.unwrap_or_default();
+            let same = models
+                .iter()
+                .enumerate()
+                .any(|(i, m)| reach(i) && *m == r.model);
+            let first = models.get(b.terms.models.trailing_zeros() as usize);
+            let model = if same { Some(&r.model) } else { first };
+            let Some(&model) = model else {
+                continue;
+            };
+            let frames = &live.frames;
+            let made = self.with_handles(|net, tree, grants| {
+                let ch = super::held::new_channel(net, tree, id, frames)?;
+                let [e0, e1] = rhizo_cap::Channels::endpoints(ch);
+                for t in &r.turns {
+                    let _ = net.channels_mut().send(e0, t, &[]);
+                }
+                for a in &r.answers {
+                    let _ = net.channels_mut().send(e1, a, &[]);
+                }
+                let rights = Rights::SEND | Rights::RECEIVE;
+                let ask = Ask {
+                    rights,
+                    holder: id,
+                    ..Ask::default()
+                };
+                let object = Object::Endpoint(e0);
+                let Ok(mine) = grants.grant(tree, net.channels(), Actor::Host, object, ask) else {
+                    net.drop_channel(ch);
+                    return None;
+                };
+                let held = net.endpoint(e0, mine, rights);
+                match held.and_then(|s| net.restore_session(e1, id, g).map(|()| s)) {
+                    Ok(s) => Some((e1, s)),
+                    Err(_) => {
+                        if let Ok(s) = held {
+                            net.grant_gone(mine);
+                            net.release(s);
+                        }
+                        let _ = grants.revoke(tree, Actor::Host, mine, &mut |_, _| {});
+                        net.drop_channel(ch);
+                        None
+                    }
+                }
+            });
+            let Some((end, socket)) = made else {
+                continue;
+            };
+            replaced.push((r.socket as usize, socket));
+            let counted = (r.tokens.len() as u64 * TOKEN_BYTES).div_ceil(FRAME_SIZE) * FRAME_SIZE;
+            count += counted;
+            let restore = match same {
+                true => read_blocks(snapshot, &r.kv, r.tokens.len()),
+                false => VecDeque::new(),
+            };
+            LINK.with(|l| {
+                l.forget(end);
+                l.sessions.push(Session {
+                    mem: b.terms.budget.mem,
+                    tokens: Some(r.tokens.clone()),
+                    counted,
+                    restore,
+                    refill: true,
+                    ..Session::new(end, id, domain, model, g)
+                });
+            });
+        }
+        with_net(|net| super::held::replace_sockets(net, &mut live.fs, &replaced));
+        let _ = live.frames.charge(count);
+        if !replaced.is_empty() {
+            ACTIVE.store(true, Ordering::Relaxed);
+            self.wire_due = 0;
+            // The turns it kept are taken as any.
+            super::asks::asked();
+        }
+        refused
+    }
+
+    /// The handle `b` names, granted by the host to cell `live` (not yet
+    /// run) as its `/run/rhizo/accel/<label>`; refused as
+    /// [`grant_accel`](Self::grant_accel) refuses it.
+    fn bind_accel(&mut self, live: &mut Live, b: &AccelBind) -> Result<u32, CapError> {
+        let label = Label::new(&b.label)?;
+        if label.as_bytes().is_empty() {
+            return Err(CapError::Invalid);
+        }
+        let ask = Ask {
+            rights: b.rights,
+            holder: live.cell.id,
+            label: label.clone(),
+            accel: b.terms,
+        };
+        let object = Object::Accel(b.accel);
+        let g = self.with_handles(|net, tree, grants| {
+            grants.grant(tree, net.channels(), Actor::Host, object, ask)
+        })?;
+        let place = rhizo_fs::Place::Accel(label.as_bytes());
+        let refused = match live.fs.rhizo_put(place, rhizo_fs::Kept::Grant(g)) {
+            Ok(()) => return Ok(g),
+            Err(rhizo_fs::Error::Exists) => CapError::Exists,
+            Err(_) => CapError::NoMemory,
+        };
+        let _ = self.with_handles(|net, tree, grants| {
+            grants.revoke(tree, Actor::Host, g, &mut |x, _| net.grant_gone(x))
+        });
+        Err(refused)
     }
 }

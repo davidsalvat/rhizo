@@ -38,7 +38,9 @@
 //!          messages queued on the endpoints of channels kept whole
 //!          ([`Handles`], laid out in `handles.rs`; version 13: views,
 //!          each naming its live mount point; version 15: the cell's model
-//!          sessions, after the messages, only when there is one)
+//!          sessions, after the messages, only when there is one;
+//!          version 17: the turns and answers waiting on them, after the
+//!          sessions, only when there is one)
 //! tree     (version 11) length u64, then the cell's place in the cell tree,
 //!          its policies, copy generation, sticky bit and wipe ranges
 //!          ([`TreeState`], laid out in `tree.rs`; version 14: the module
@@ -46,7 +48,7 @@
 //!          file, last, in a file with base page records); always last
 //! ```
 //!
-//! This code writes version 16 and reads version 15 too, through
+//! This code writes version 17 and reads version 16 too, through
 //! [`upgrade`], which also converts older versions one step at a time
 //! (design D20 of `add-cell-hierarchy`), each step giving the new fields
 //! their safest values: version 10 to 11 the safest tree section (egress
@@ -58,8 +60,10 @@
 //! version 14), version 14 to 15 no model session (a version-14 handles
 //! section ends after its messages, as a version-15 one without a
 //! session does), version 15 to 16 no base (a version-15 file has zeros
-//! where version 16 marks base page records and a base digest). The
-//! kernel reads only the current and the previous version; `rhizo
+//! where version 16 marks base page records and a base digest), version
+//! 16 to 17 no message waiting on a model session (a version-16 handles
+//! section ends after its sessions, as a version-17 one whose sessions
+//! have none does). The kernel reads only the current and the previous version; `rhizo
 //! snapshot upgrade` converts older files.
 //!
 //! A delta file (version 16, design D4 of `add-cell-modules`) records the
@@ -114,10 +118,10 @@ const MAGIC: &[u8; 8] = b"RHZSNAP1";
 /// the cell a value its source cannot have seen.
 pub const UNKNOWN_GENERATION: u64 = u64::MAX;
 /// Format version written by this code.
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 17;
 /// The version before it, which the kernel also reads (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u32 = 15;
+pub const PREVIOUS: u32 = 16;
 /// The oldest version [`upgrade`] converts, one version at a time.
 pub const OLDEST: u32 = 10;
 const HEADER: usize = 24;
@@ -1424,7 +1428,7 @@ pub fn upgrade_file(bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError>
 /// needs (magic, version, checksum, the counts and lengths that place the
 /// sections); [`Snapshot::from_bytes`] checks the rest. Each step gives the
 /// fields it adds their safest values ([`from_10`], [`from_11`],
-/// [`from_12`], [`from_13`], [`from_14`], [`from_15`]).
+/// [`from_12`], [`from_13`], [`from_14`], [`from_15`], [`from_16`]).
 /// Deterministic: the same file always converts to the same bytes.
 pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> {
     if bytes.len() < HEADER + STATE + CHECKSUM {
@@ -1454,7 +1458,8 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
             12 => from_12(&bytes),
             13 => from_13(&bytes),
             14 => from_14(&bytes),
-            _ => from_15(&bytes),
+            15 => from_15(&bytes),
+            _ => from_16(&bytes),
         }
         version += 1;
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
@@ -1559,6 +1564,12 @@ fn from_14(_bytes: &[u8]) {}
 /// it reads as a file with no base page record and no base, the safest
 /// (it needs no other module).
 fn from_15(_bytes: &[u8]) {}
+
+/// Version 16 to 17 (`bytes` without their checksum): nothing to add. A
+/// version-16 handles section ends after its model sessions: it reads as
+/// one whose sessions have no turn or answer waiting, the safest (nothing
+/// for a broker to take again).
+fn from_16(_bytes: &[u8]) {}
 
 /// A function computing the CRC-32C of exported snapshots: [`crc32c`], or
 /// one with the same results that uses the CPU's CRC instructions, which

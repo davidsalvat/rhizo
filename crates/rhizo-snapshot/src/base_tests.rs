@@ -333,15 +333,16 @@ fn base_pages_forged() {
 
 /// Spec `snapshots`, "Snapshot upgrades" (design D20): a file a version-15
 /// kernel saved (a cell with a file, handles of every kind, two model
-/// sessions and a module policy), recorded in `tests/data`, reads as its
-/// upgrade, which changes only the version: it names no base and has no
-/// base page record, and everything else reads as it was. A version-14
-/// file goes through both steps; a damaged version-15 file is refused
-/// before conversion.
+/// sessions and a module policy), recorded in `tests/data`, upgrades to
+/// bytes that differ only in the version: it names no base and has no
+/// base page record, and everything else reads as it was. Read directly
+/// it is refused, being older than the previous version (version 17 made
+/// the kernel read 16 and 17 only, D20). A version-14 file goes through
+/// every step; a damaged version-15 file is refused before conversion.
 #[test]
 fn version_15_file_upgrades() {
     let v15 = include_bytes!("../tests/data/version-15.rhz").to_vec();
-    assert_eq!(u32::from_le_bytes(v15[8..12].try_into().unwrap()), PREVIOUS);
+    assert_eq!(u32::from_le_bytes(v15[8..12].try_into().unwrap()), 15);
     let upgraded = upgrade(v15.clone(), crc32c).unwrap();
     assert_eq!(upgraded.len(), v15.len());
     assert_eq!(upgraded[..8], v15[..8]);
@@ -354,9 +355,11 @@ fn version_15_file_upgrades() {
         VERSION
     );
     assert_eq!(upgrade_file(v15.clone(), crc32c), Ok(upgraded.clone()));
-    let direct = Snapshot::from_bytes(v15.clone(), Machine::Aarch64, crc32c).unwrap();
+    assert_eq!(
+        Snapshot::from_bytes(v15.clone(), Machine::Aarch64, crc32c),
+        Err(FormatError::Version(15))
+    );
     let via = Snapshot::from_bytes(upgraded, Machine::Aarch64, crc32c).unwrap();
-    assert_eq!(direct, via, "reading version 15 is its upgrade");
     assert!((0..via.pages()).all(|i| matches!(via.page(i).data, Data::Bytes(_))));
     let h = via.handles();
     assert_eq!(h.sessions.len(), 2);

@@ -28,6 +28,8 @@ fn session(label: &[u8], socket: u32, tokens: Vec<u32>, kv: Vec<u64>) -> Session
         seed: 0x5eed,
         tokens,
         kv,
+        turns: Vec::new(),
+        answers: Vec::new(),
     }
 }
 
@@ -110,7 +112,8 @@ fn accel_section_round_trip() {
 /// policy), recorded in `tests/data`, upgrades to bytes that differ only
 /// in the version: it has no session, and everything else reads as it
 /// was. Read directly it is refused, being older than the previous
-/// version (version 16 made the kernel read 15 and 16 only, D20). A
+/// version (version 16 made the kernel read 15 and 16 only, D20; version
+/// 17, 16 and 17). A
 /// version-13 file goes through every step; a damaged version-14 file is
 /// refused before conversion.
 #[test]
@@ -242,8 +245,8 @@ fn forged_accel_sections_are_refused() {
 }
 
 proptest! {
-    /// Sessions of any labels, models, sampling state, tokens and KV
-    /// pages round-trip.
+    /// Sessions of any labels, models, sampling state, tokens, KV pages
+    /// and waiting turns and answers round-trip.
     #[test]
     fn accel_sessions_round_trip(
         label in prop::collection::vec(b'a'..=b'z', 1..=rhizo_cap::limits::LABEL_MAX),
@@ -252,6 +255,8 @@ proptest! {
         seed in any::<u64>(),
         tokens in prop::collection::vec(any::<u32>(), 0..64),
         kv in prop::bool::ANY,
+        turns in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..64), 0..4),
+        answers in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..64), 0..4),
     ) {
         let s = Session {
             label: Label::new(&label).unwrap(),
@@ -261,6 +266,8 @@ proptest! {
             seed,
             tokens,
             kv: if kv { vec![PAGE, KV] } else { Vec::new() },
+            turns,
+            answers,
         };
         let h = Handles { sessions: vec![s], ..every_kind() };
         let snap = Snapshot::from_bytes(exported(&h), Machine::Aarch64, crc32c).unwrap();
@@ -304,4 +311,178 @@ proptest! {
             }
         }
     }
+}
+
+/// Two sessions, the first with two turns and an answer waiting, the
+/// second with an answer (format version 17).
+fn queued_sessions() -> Handles {
+    let mut h = two_sessions();
+    h.sessions[0].turns = vec![vec![8, 0, 0, 0, 1, 0, 0, 0], vec![4, 0, 0, 0]];
+    h.sessions[0].answers = vec![vec![0, 0, 0, 0, 9, 0, 0, 0]];
+    h.sessions[1].answers = vec![vec![5, 0, 0, 0]];
+    h
+}
+
+/// Spec `snapshots`, "Round trip" (version 17): the turns a session's
+/// kernel had not answered and the answers its cell had not read come
+/// back in order, with one encoding; a cell whose sessions have none
+/// writes its section as version 16 did.
+#[test]
+fn session_queues_round_trip() {
+    let h = queued_sessions();
+    let bytes = exported(&h);
+    let snap = Snapshot::from_bytes(bytes.clone(), Machine::Aarch64, crc32c).unwrap();
+    assert_eq!(snap.handles(), h);
+    let plain = exported(&two_sessions());
+    let messages = 8 + 4 + 8 + 4;
+    assert_eq!(bytes.len() - plain.len(), 4 + 4 * 9 + messages);
+    let mut v16 = Vec::new();
+    handles::encode(&two_sessions(), &mut v16);
+    assert_eq!(
+        section(&two_sessions()),
+        v16[8..],
+        "no queue: as version 16"
+    );
+}
+
+/// Hostile queues are refused, never a panic: a count of 0 or past what
+/// the bytes hold, a message on a session that does not exist or of
+/// another way, out of order, past a message's bound, more messages or
+/// bytes than a queue holds, a length past the bytes.
+#[test]
+fn forged_session_queues_are_refused() {
+    use rhizo_cap::limits::{MESSAGE_MAX, QUEUE_BYTES_MAX, QUEUE_MESSAGES_MAX};
+    let good = exported(&two_sessions());
+    let base = section(&two_sessions());
+    let message = |session: u32, way: u8, bytes: &[u8]| {
+        let mut m = session.to_le_bytes().to_vec();
+        m.push(way);
+        m.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        m.extend_from_slice(bytes);
+        m
+    };
+    let queues = |messages: &[Vec<u8>]| {
+        let mut b = base.clone();
+        b.extend_from_slice(&(messages.len() as u32).to_le_bytes());
+        b.extend(messages.iter().flatten());
+        b
+    };
+    let read = |b: &[u8]| Snapshot::from_bytes(with_section(&good, b), Machine::Aarch64, crc32c);
+    let refused = |b: Vec<u8>, what: &str| {
+        assert_eq!(read(&b).map(|_| ()), Err(FormatError::BadHandles), "{what}");
+    };
+    assert!(
+        read(&queues(&[message(1, 1, &[1])])).is_ok(),
+        "the base case"
+    );
+    refused(queues(&[]), "count 0");
+    let mut b = queues(&[message(0, 0, &[1])]);
+    let at = base.len();
+    b[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    refused(b, "count past the bytes");
+    refused(queues(&[message(2, 0, &[1])]), "a turn on no session");
+    refused(queues(&[message(0, 2, &[1])]), "way 2");
+    refused(
+        queues(&[message(1, 0, &[1]), message(0, 0, &[1])]),
+        "sessions out of order",
+    );
+    refused(
+        queues(&[message(0, 1, &[1]), message(0, 0, &[1])]),
+        "ways out of order",
+    );
+    let big = vec![0u8; MESSAGE_MAX as usize + 1];
+    refused(queues(&[message(0, 0, &big)]), "past a message's bound");
+    let many: Vec<_> = (0..=QUEUE_MESSAGES_MAX)
+        .map(|_| message(0, 0, &[1]))
+        .collect();
+    refused(queues(&many), "past a queue's messages");
+    let full = vec![0u8; MESSAGE_MAX as usize];
+    let n = QUEUE_BYTES_MAX / MESSAGE_MAX;
+    let fits: Vec<_> = (0..n).map(|_| message(0, 1, &full)).collect();
+    assert!(read(&queues(&fits)).is_ok(), "a full queue");
+    let past: Vec<_> = (0..n)
+        .map(|_| message(0, 1, &full))
+        .chain([message(0, 1, &[1])])
+        .collect();
+    refused(queues(&past), "past a queue's bytes");
+    let mut b = queues(&[message(0, 0, &[1, 2])]);
+    b.pop();
+    refused(b, "a length past the bytes");
+}
+
+proptest! {
+    /// Any bytes after a section's sessions, sealed: refused, or queues on
+    /// sessions that exist within their bounds, never a panic.
+    #[test]
+    fn tampered_session_queues_are_refused_or_contained(
+        tail in prop::collection::vec(any::<u8>(), 1..256),
+        edits in prop::collection::vec((any::<usize>(), any::<u8>()), 0..4),
+    ) {
+        let good = exported(&two_sessions());
+        let mut b = section(&two_sessions());
+        b.extend_from_slice(&tail);
+        let mut s = section(&queued_sessions());
+        for (k, v) in edits {
+            let k = k % s.len();
+            s[k] = v;
+        }
+        for body in [b, s] {
+            let bytes = with_section(&good, &body);
+            if let Ok(snap) = Snapshot::from_bytes(bytes, Machine::Aarch64, crc32c) {
+                for x in &snap.handles().sessions {
+                    for q in [&x.turns, &x.answers] {
+                        prop_assert!(q.len() <= rhizo_cap::limits::QUEUE_MESSAGES_MAX as usize);
+                        let bytes: usize = q.iter().map(Vec::len).sum();
+                        prop_assert!(bytes <= rhizo_cap::limits::QUEUE_BYTES_MAX as usize);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Spec `snapshots`, "Snapshot upgrades" (design D20): a file a version-16
+/// kernel saved (a cell with a file, handles of every kind, two model
+/// sessions and a module policy), recorded in `tests/data`, reads as its
+/// upgrade, which changes only the version: its sessions have no turn or
+/// answer waiting, and everything else reads as it was. A version-15 file
+/// goes through both steps; a damaged version-16 file is refused before
+/// conversion.
+#[test]
+fn version_16_has_no_session_queues() {
+    let v16 = include_bytes!("../tests/data/version-16.rhz").to_vec();
+    assert_eq!(u32::from_le_bytes(v16[8..12].try_into().unwrap()), PREVIOUS);
+    let upgraded = upgrade(v16.clone(), crc32c).unwrap();
+    assert_eq!(upgraded.len(), v16.len());
+    assert_eq!(upgraded[..8], v16[..8]);
+    assert_eq!(
+        upgraded[12..upgraded.len() - CHECKSUM],
+        v16[12..v16.len() - CHECKSUM]
+    );
+    assert_eq!(
+        u32::from_le_bytes(upgraded[8..12].try_into().unwrap()),
+        VERSION
+    );
+    assert_eq!(upgrade_file(v16.clone(), crc32c), Ok(upgraded.clone()));
+    let direct = Snapshot::from_bytes(v16.clone(), Machine::Aarch64, crc32c).unwrap();
+    let via = Snapshot::from_bytes(upgraded, Machine::Aarch64, crc32c).unwrap();
+    assert_eq!(direct, via, "reading version 16 is its upgrade");
+    let h = via.handles();
+    assert_eq!(h, two_sessions());
+    assert!(
+        h.sessions
+            .iter()
+            .all(|s| s.turns.is_empty() && s.answers.is_empty())
+    );
+    let t = via.tree();
+    assert_eq!(t.spec.label.as_bytes(), b"agent.v16");
+    assert!(!t.spec.modules.is_empty());
+    let size = via.files().stat(None, b"/data/note").unwrap().size;
+    assert_eq!(size, b"kept across versions".len() as u64);
+    let v15 = include_bytes!("../tests/data/version-15.rhz").to_vec();
+    let up = upgrade(v15, crc32c).unwrap();
+    assert_eq!(u32::from_le_bytes(up[8..12].try_into().unwrap()), VERSION);
+    let mut bad = v16;
+    bad[30] ^= 1;
+    assert_eq!(upgrade(bad, crc32c), Err(FormatError::Checksum));
 }
