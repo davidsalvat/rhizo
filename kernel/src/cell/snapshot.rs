@@ -299,9 +299,10 @@ impl Host {
         }
         let wx = snapshot.wx();
         let used = Meter::new(1, u64::MAX); // the root
-        // Frames are mapped at once, nothing to copy (design D3 of
-        // `incremental-suspend`): only pages held as bytes wait for a touch.
-        if mode == Resume::Eager || lazy.pending_bytes() == 0 {
+        // Lazily, each page comes back on its first touch: a frame given
+        // back is mapped then, without a copy (design D3 of
+        // `incremental-suspend`).
+        if mode == Resume::Eager {
             // Short of frames, what is left stays pending, restored lazily.
             let _ = lazy.finish(&pt, &used);
         }

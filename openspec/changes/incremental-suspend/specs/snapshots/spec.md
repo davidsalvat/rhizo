@@ -78,8 +78,12 @@ frames while it is suspended and after it resumes.
 - **THEN** the write is copy-on-write, and the copy reads the page as it was at the suspend
 
 #### Scenario: Quota across suspend
-- **WHEN** a cell with a memory limit is suspended and resumed
+- **WHEN** a cell with a memory limit is suspended and resumed eagerly
 - **THEN** its memory in use after the resume counts every page it counted before the suspend, and its page tables, rebuilt, and it cannot take more than its limit allows
+
+#### Scenario: Lazy resume of moved frames
+- **WHEN** a suspended cell whose snapshot holds frames alone is resumed lazily and touches a page
+- **THEN** the page comes back as the frame it was, without a copy, counted in its memory in use from that touch
 
 #### Scenario: Moved to another domain
 - **WHEN** a suspended cell whose snapshot holds frames alone is moved by the host into another domain and resumed

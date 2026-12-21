@@ -599,9 +599,16 @@ impl Snapshot {
                 _ if kept => {}
                 Data::Bytes(data) => b.extend_from_slice(data),
                 Data::Frame(phys) => {
-                    let at = b.len();
-                    b.resize(at + self.page(i).size.bytes() as usize, 0);
-                    mem.read_pages(phys, &mut b[at..]);
+                    let len = self.page(i).size.bytes() as usize;
+                    match mem.bytes_at(phys, len) {
+                        // One copy, the frame's bytes are not zeroed first.
+                        Some(bytes) => b.extend_from_slice(bytes),
+                        None => {
+                            let at = b.len();
+                            b.resize(at + len, 0);
+                            mem.read_pages(phys, &mut b[at..]);
+                        }
+                    }
                 }
             }
         }

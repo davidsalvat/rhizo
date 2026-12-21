@@ -104,7 +104,7 @@ fn lazy_resume_restores_only_touched_pages() {
     while host.output(id) != Some(b"filled\n") {
         host.step();
     }
-    let snapshot = from_file(&host.suspend(id).expect("live"));
+    let snapshot = host.suspend(id).expect("live");
     let pages = snapshot.pages();
     let id = host
         .resume(snapshot, Resume::Lazy, true, false)
@@ -138,7 +138,7 @@ fn a_fork_short_of_frames_loses_no_page() {
     while host.output(id) != Some(b"filled\n") {
         host.step();
     }
-    let snapshot = from_file(&host.suspend(id).expect("live"));
+    let snapshot = host.suspend(id).expect("live");
     let pages = snapshot.pages();
     let id = host
         .resume(snapshot, Resume::Lazy, true, false)
@@ -286,10 +286,17 @@ const TABLES: u64 = 16;
 
 /// Spec `snapshots`, "Suspend copies no page" and "Frames given back on
 /// resume" (change `incremental-suspend`): a cell with a memory limit that
-/// wrote 8 MiB is suspended without taking a frame for its pages, resumed
-/// lazily with every page mapped at once and counted as before, and its
-/// writes after the resume take no frame.
+/// wrote 8 MiB is suspended without taking a frame for its pages. Resumed
+/// eagerly, every page is mapped at once and counted as before; lazily, a
+/// page comes back on its first touch as the frame it was. Either way its
+/// write after the resume takes no frame.
 fn a_suspend_moves_frames_both_ways() {
+    for mode in [Resume::Eager, Resume::Lazy] {
+        moves_frames_both_ways(mode);
+    }
+}
+
+fn moves_frames_both_ways(mode: Resume) {
     let before = memory_balance();
     let mut host = Host::new();
     let id = spawn(&mut host, "ballast", &[b"first"]);
@@ -302,6 +309,7 @@ fn a_suspend_moves_frames_both_ways() {
         host.step();
     }
     let charged = host.charged_frames(id).expect("live");
+    let frame = host.frame_of(id, MMAP_BASE).expect("mapped");
     let free = memory::free_bytes();
     let snapshot = host.suspend(id).expect("live");
     assert!(snapshot.held_bytes() > 8 << 20, "its 8 MiB held");
@@ -314,25 +322,35 @@ fn a_suspend_moves_frames_both_ways() {
         memory::free_bytes() + (64 << 10) >= free,
         "no frame taken for its pages"
     );
-    let id = host
-        .resume(snapshot, Resume::Lazy, true, false)
-        .expect("resume");
-    assert_eq!(host.pending_pages(id), Some(0), "every page mapped at once");
-    // Its pages counted as before; its page tables are rebuilt (a resume
-    // from a file counts 7 more frames here, this one 5).
+    let id = host.resume(snapshot, mode, true, false).expect("resume");
+    // Its page tables are rebuilt (a resume from a file counts 7 more
+    // frames here, this one 5).
     let counted = host.charged_frames(id).expect("live");
-    assert!(
-        counted >= charged && counted <= charged + TABLES,
-        "{counted} frames counted, {charged} before"
-    );
+    if mode == Resume::Eager {
+        assert_eq!(host.pending_pages(id), Some(0), "every page mapped at once");
+        assert!(
+            counted >= charged && counted <= charged + TABLES,
+            "{counted} frames counted, {charged} before ({mode:?})"
+        );
+    } else {
+        assert!(host.pending_pages(id) > Some(0), "pages wait for a touch");
+    }
     while host.output(id) != Some(b"checked\n") {
         host.step();
     }
     assert_eq!(
-        host.charged_frames(id),
-        Some(counted),
-        "its write took no frame"
+        host.frame_of(id, MMAP_BASE),
+        Some(frame),
+        "its page given back as the frame it was ({mode:?})"
     );
+    let after = host.charged_frames(id).expect("live");
+    match mode {
+        Resume::Eager => assert_eq!(after, counted, "its write took no frame"),
+        Resume::Lazy => assert!(
+            after <= charged + TABLES,
+            "{after} frames counted, {charged} before"
+        ),
+    }
     host.run(|_| false);
     assert_eq!(ended(&host, id), (Ending::Exit(0), "checked\n".into()));
     drop(host);

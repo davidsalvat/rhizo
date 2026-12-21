@@ -52,6 +52,13 @@ impl PhysicalMemory for DirectMap {
         unsafe { core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), out.len()) }
     }
 
+    fn bytes_at(&self, phys: u64, len: usize) -> Option<&[u8]> {
+        // SAFETY: as for `read_u64`; the range is RAM owned by the caller,
+        // who does not write it while the slice lives (the trait's
+        // contract).
+        Some(unsafe { core::slice::from_raw_parts(Self::virt(phys) as *const u8, len) })
+    }
+
     fn write_bytes(&mut self, phys: u64, data: &[u8]) {
         let _copy = copying();
         let dst = Self::virt(phys) as *mut u8;
