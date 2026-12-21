@@ -1,0 +1,229 @@
+// Signal handlers through glibc (change `add-signals`, task 2.1): raise
+// with and without SA_SIGINFO, the mask while a handler runs and after it
+// returns, registers and FP state kept across a handler, an alternate
+// stack, a handler interrupted by another signal, SA_RESETHAND, a signal
+// raised by another thread and one sent to a thread that spins without a
+// system call. On AArch64 glibc installs handlers without SA_RESTORER, so
+// each handler returns through the kernel's return page. Checked natively
+// on Linux too (cells/expected.rs).
+//
+// With an argument, one part alone: `raise`, `altstack`, or `default`
+// (SIGUSR1 raised without a handler: the program ends by it).
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t hits, order;
+static volatile int seen_signo, seen_code, seen_pid, blocked_ok;
+static volatile pid_t handled_on;
+static volatile uintptr_t local_at;
+static volatile int on_alt;
+static volatile double clobber;
+
+static void fail(const char *what) {
+    printf("%s failed\n", what);
+    exit(1);
+}
+
+static void on(int sig, void (*fn)(int), int flags, int also) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = fn;
+    sa.sa_flags = flags;
+    sigemptyset(&sa.sa_mask);
+    if (also)
+        sigaddset(&sa.sa_mask, also);
+    if (sigaction(sig, &sa, NULL) != 0)
+        fail("sigaction");
+}
+
+static void count(int sig) {
+    (void)sig;
+    hits++;
+}
+
+static void part_raise(void) {
+    on(SIGUSR1, count, 0, 0);
+    hits = 0;
+    if (raise(SIGUSR1) != 0 || hits != 1)
+        fail("raise");
+    printf("raise ok\n");
+}
+
+static void info(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    seen_signo = si->si_signo;
+    seen_code = si->si_code;
+    seen_pid = si->si_pid;
+    sigset_t now;
+    sigprocmask(SIG_BLOCK, NULL, &now);
+    blocked_ok = sigismember(&now, sig) && sigismember(&now, SIGUSR2);
+    // FP/SIMD registers the interrupted code holds are the handler's to use.
+    double x = 1.0;
+    for (int i = 0; i < 100; i++)
+        x = x * 1.000001 + 0.5;
+    clobber = x;
+}
+
+static void part_info(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = info;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaddset(&sa.sa_mask, SIGUSR2);
+    if (sigaction(SIGUSR1, &sa, NULL) != 0)
+        fail("sigaction");
+    double a = 3.25, b = 0.125;
+    for (int i = 0; i < 3; i++) {
+        a = a * 2 + b;
+        raise(SIGUSR1);
+        b = b + a / 1024;
+    }
+    if (seen_signo != SIGUSR1 || seen_code != SI_TKILL || seen_pid != getpid())
+        fail("siginfo");
+    printf("siginfo ok\n");
+    sigset_t now;
+    sigprocmask(SIG_BLOCK, NULL, &now);
+    if (!blocked_ok || sigismember(&now, SIGUSR1) || sigismember(&now, SIGUSR2))
+        fail("mask");
+    printf("mask ok\n");
+    printf("fp kept: %.6f %.6f\n", a, b);
+}
+
+static void where(int sig) {
+    (void)sig;
+    int here;
+    local_at = (uintptr_t)&here;
+    stack_t ss;
+    sigaltstack(NULL, &ss);
+    on_alt = (ss.ss_flags & SS_ONSTACK) != 0;
+}
+
+static void part_altstack(void) {
+    size_t size = 64 * 1024;
+    char *mem = malloc(size);
+    stack_t ss = {.ss_sp = mem, .ss_size = size, .ss_flags = 0};
+    if (mem == NULL || sigaltstack(&ss, NULL) != 0)
+        fail("sigaltstack");
+    on(SIGUSR2, where, SA_ONSTACK, 0);
+    raise(SIGUSR2);
+    uintptr_t at = local_at;
+    if (at < (uintptr_t)mem || at >= (uintptr_t)mem + size || !on_alt)
+        fail("altstack");
+    // Without SA_ONSTACK: the thread's own stack.
+    on(SIGUSR2, where, 0, 0);
+    raise(SIGUSR2);
+    if (local_at >= (uintptr_t)mem && local_at < (uintptr_t)mem + size)
+        fail("own stack");
+    stack_t off = {.ss_flags = SS_DISABLE};
+    sigaltstack(&off, NULL);
+    printf("altstack ok\n");
+}
+
+static void second(int sig) {
+    (void)sig;
+    order = order * 10 + 2;
+}
+
+static void first(int sig) {
+    (void)sig;
+    order = order * 10 + 1;
+    raise(SIGUSR2);
+    order = order * 10 + 3;
+}
+
+static void part_nested(void) {
+    on(SIGUSR1, first, 0, 0);
+    on(SIGUSR2, second, 0, 0);
+    order = 0;
+    raise(SIGUSR1);
+    if (order != 123)
+        fail("nested");
+    printf("nested ok\n");
+}
+
+static void part_resethand(void) {
+    on(SIGUSR2, count, SA_RESETHAND, 0);
+    hits = 0;
+    raise(SIGUSR2);
+    struct sigaction now;
+    sigaction(SIGUSR2, NULL, &now);
+    if (hits != 1 || now.sa_handler != SIG_DFL)
+        fail("resethand");
+    printf("resethand ok\n");
+}
+
+static void mark(int sig) {
+    (void)sig;
+    handled_on = (pid_t)syscall(SYS_gettid);
+    hits++;
+}
+
+static volatile pid_t raiser;
+
+static void *raise_in_thread(void *arg) {
+    (void)arg;
+    raiser = (pid_t)syscall(SYS_gettid);
+    raise(SIGUSR1);
+    return NULL;
+}
+
+static void *kill_main(void *arg) {
+    pthread_kill(*(pthread_t *)arg, SIGUSR1);
+    return NULL;
+}
+
+static void part_threads(void) {
+    on(SIGUSR1, mark, 0, 0);
+    hits = 0;
+    pthread_t t;
+    if (pthread_create(&t, NULL, raise_in_thread, NULL) != 0)
+        fail("pthread_create");
+    pthread_join(t, NULL);
+    if (hits != 1 || handled_on != raiser)
+        fail("thread");
+    printf("thread ok\n");
+    // The main thread spins without a system call until its handler ran.
+    hits = 0;
+    pthread_t self = pthread_self();
+    if (pthread_create(&t, NULL, kill_main, &self) != 0)
+        fail("pthread_create");
+    while (hits == 0) {
+    }
+    pthread_join(t, NULL);
+    if (handled_on != (pid_t)syscall(SYS_gettid))
+        fail("pthread_kill");
+    printf("pthread_kill ok\n");
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && strcmp(argv[1], "raise") == 0) {
+        part_raise();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "altstack") == 0) {
+        part_altstack();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "default") == 0) {
+        printf("raising\n");
+        raise(SIGUSR1);
+        printf("still here\n");
+        return 0;
+    }
+    part_raise();
+    part_info();
+    part_altstack();
+    part_nested();
+    part_resethand();
+    part_threads();
+    return 0;
+}

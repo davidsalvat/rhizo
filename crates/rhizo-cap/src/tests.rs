@@ -625,6 +625,11 @@ enum Op {
     /// A module child of the first cell, asked by the second, taking
     /// eighths of what is left of the parent's module budget.
     Module(usize, Option<usize>, u8),
+    /// A network budget for the cell (`None`: none of its own), in
+    /// KiB/s and connections (design D1 of `add-budgets-v2`).
+    SetNet(usize, Option<(u64, u32)>),
+    /// A deadline for the cell, its clock running or not.
+    SetDeadline(usize, Option<u64>, bool),
 }
 
 fn arb_limits() -> impl Strategy<Value = Limits> {
@@ -657,6 +662,9 @@ fn arb_op() -> impl Strategy<Value = Op> {
         1 => i().prop_map(Op::Rekey),
         2 => (i(), 0u8..=8, any::<bool>()).prop_map(|(c, f, h)| Op::SetModules(c, f, h)),
         4 => (i(), prop::option::of(i()), 0u8..=8).prop_map(|(p, by, f)| Op::Module(p, by, f)),
+        3 => (i(), prop::option::of((0u64..64, 0u32..8))).prop_map(|(c, n)| Op::SetNet(c, n)),
+        1 => (i(), prop::option::of(0u64..100), any::<bool>())
+            .prop_map(|(c, d, live)| Op::SetDeadline(c, d, live)),
     ]
 }
 
@@ -794,7 +802,28 @@ fn apply(t: &mut Tree, op: &Op, next: &mut u32) -> Result<(), Error> {
             let egress = t.get(parent).unwrap().egress().clone();
             t.add_module(id, parent, Spec { egress, ..spec(l) }, actor(*by))
         }
+        Op::SetNet(c, n) => t.set_net(
+            pick(*c),
+            n.map(|(kib, conns)| NetBudget {
+                bps: kib << 10,
+                conns,
+            }),
+        ),
+        Op::SetDeadline(c, d, live) => {
+            t.set_deadline(pick(*c), d.map(|ns| (ns, OnDeadline::Kill)), 0, *live)
+        }
     }
+}
+
+/// The card budgets carved from no owner, together: rates and
+/// connections.
+fn card(t: &Tree) -> (u64, u64) {
+    t.iter()
+        .filter(|n| n.is_root() || t.owner(n.parent()).is_none())
+        .filter_map(|n| t.net(n.id()))
+        .fold((0, 0), |(r, c), b| {
+            (r.saturating_add(b.bps), c + u64::from(b.conns))
+        })
 }
 
 /// The budget invariants beyond [`Tree::check`]: no subtree holds more
@@ -816,6 +845,20 @@ fn budgets_hold(t: &Tree) {
             let (n, r) = (t.get(c).unwrap(), t.reserved(c).unwrap());
             assert!(r.memory <= n.limits().memory && r.cells <= n.limits().cells);
         }
+        // What the owners in a subtree hold for their own cells is within
+        // what its root's owner was given.
+        if let Some(b) = t.owner(root.id()).and_then(|o| t.net(o)) {
+            let own = sub
+                .iter()
+                .filter_map(|&c| t.own_net(c))
+                .fold((0u64, 0u32), |(r, n), o| {
+                    (r.saturating_add(o.bps), n.saturating_add(o.conns))
+                });
+            assert!(
+                (b.bps == u64::MAX || own.0 <= b.bps) && (b.conns == u32::MAX || own.1 <= b.conns),
+                "a subtree holds more of the card than its root"
+            );
+        }
     }
 }
 
@@ -828,6 +871,7 @@ proptest! {
     fn budgets_hold_under_any_operations(ops in prop::collection::vec(arb_op(), 1..60)) {
         let mut t = Tree::new();
         t.add_root(1, spec(timed(64 * MIB, 100_000, 32)), 0).unwrap();
+        t.set_net(1, Some(NetBudget { bps: 256 << 10, conns: 32 })).unwrap();
         let mut next = 1;
         for op in &ops {
             let before = t.clone();
@@ -836,6 +880,11 @@ proptest! {
             }
             prop_assert_eq!(t.check(), Ok(()), "after {:?}", op);
             budgets_hold(&t);
+            // A promotion moves budget, never creates it (design D1 of
+            // `add-budgets-v2`).
+            if matches!(op, Op::End(_) | Op::Reparent(_, _, Some(_))) {
+                prop_assert!(card(&t) <= card(&before), "{:?} created card budget", op);
+            }
         }
     }
 
@@ -845,6 +894,7 @@ proptest! {
     fn failed_allocations_change_nothing(ops in prop::collection::vec(arb_op(), 1..40)) {
         let mut t = Tree::new();
         t.add_root(1, spec(timed(64 * MIB, 100_000, 32)), 0).unwrap();
+        t.set_net(1, Some(NetBudget { bps: 256 << 10, conns: 32 })).unwrap();
         let mut next = 1;
         for op in &ops {
             for k in 0.. {
@@ -898,6 +948,7 @@ fn a_child_avoids_the_number_it_is_told() {
 }
 
 mod accelerators;
+mod budgets;
 mod channels;
 mod grants;
 mod modules;

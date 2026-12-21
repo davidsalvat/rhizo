@@ -99,8 +99,8 @@ needs are missing:
     the control kernel.
   - `kernel/src/tests/budgets.rs`, one test area.
 - Changed, a few lines each:
-  - `crates/rhizo-cap/src/tree.rs`: two `Node` fields, checks in
-    `reparent` and `add_copies`.
+  - `crates/rhizo-cap/src/tree.rs`: the extras beside the nodes, and
+    calls in `add_copies`, `reparent`, `end`, `rekey` and `check`.
   - `crates/rhizo-net/src/lib.rs`: charges in `send`, `recv`,
     `connect_out` and `send_datagram`, and the refill in `poll_wire`.
   - `crates/rhizo-snapshot`: the `budgets` part, version 21, and the

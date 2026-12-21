@@ -236,10 +236,11 @@ fn benchmarks(console: &mut impl Console) {
     // time limit, which the runtimes reach (change `gate-aarch64-resume`).
     let (pipe, loopback, tcp_resume) = net();
     let egress = egress_check();
+    let budget = budget_check();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-net pipe_rtt_ns={pipe} loopback_rtt_ns={loopback} tcp_resume_ns={tcp_resume} \
-         egress_check_ns={egress}"
+         egress_check_ns={egress} budget_check_ns={budget}"
     );
     let s = suspend_resume();
     let _ = writeln!(
@@ -340,10 +341,10 @@ fn benchmarks(console: &mut impl Console) {
         "rhizo-files write_read_ns={write_read} fork_ns={fork_files}"
     );
     match wire_rtts() {
-        Ok((rtt, rules)) => {
+        Ok((rtt, rules, budget)) => {
             let _ = writeln!(
                 rhizo_hal::ConsoleWriter(console),
-                "rhizo-wire tcp_rtt_ns={rtt} tcp_rtt_rules_ns={rules}"
+                "rhizo-wire tcp_rtt_ns={rtt} tcp_rtt_rules_ns={rules} tcp_rtt_budget_ns={budget}"
             );
         }
         Err(why) => {

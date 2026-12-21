@@ -66,8 +66,8 @@ rhizo_ap_pm:
     rdmsr
     orl $((1 << 0) | (1 << 8) | (1 << 11)), %eax
     wrmsr
-    movl %cr0, %eax                     /* PG, WP; caches on (CD, NW */
-    orl $0x80010001, %eax               /* are set after INIT) */
+    movl %cr0, %eax                     /* PG, AM, WP; caches on (CD, */
+    orl $0x80050001, %eax               /* NW are set after INIT) */
     andl $0x9fffffff, %eax
     movl %eax, %cr0
     ljmpl *(rhizo_ap_lm_target - rhizo_ap_trampoline)(%ebx)

@@ -29,6 +29,7 @@
 //! 2.7a).
 
 mod accel;
+mod budgets;
 mod grants;
 mod tree;
 
@@ -207,6 +208,7 @@ pub fn serve() {
             }
         }
         server.reap();
+        server.expire();
         server.flush();
         server.audit();
         let now = now_ns();
@@ -253,6 +255,7 @@ pub fn serve() {
                 || (!watched.is_empty() && now_ns() >= flush_at)
                 || watched.iter().any(|&cell| h.has_output(cell))
                 || audit::pending()
+                || cell::deadline_due()
         });
     }
 }
@@ -505,7 +508,11 @@ impl Server {
                 egress,
                 ceiling,
             } => self.policy(cell, &egress, ceiling.as_ref()),
-            Request::Limits { cell, limits } => self.limits(cell, &limits),
+            Request::Limits {
+                cell,
+                limits,
+                budgets,
+            } => self.limits(cell, &limits, budgets),
             Request::Scoped { root, request } => self.scoped(id, root, *request),
             Request::Floor {
                 deny,
@@ -870,8 +877,10 @@ impl Server {
             .iter()
             .position(|e| e.id == target)
             .ok_or((Error::NoCell, String::new()))?;
-        let bytes = match &self.cells[at].place {
+        let cell = self.cells[at].cell;
+        let bytes = match &mut self.cells[at].place {
             Place::Suspended(snapshot) => {
+                self.host.record_suspended(snapshot, cell);
                 let size = snapshot.held_bytes();
                 if !cell::cells_may_take(size) {
                     return Err(full());
@@ -881,7 +890,7 @@ impl Server {
                     false => snapshot.export(&crate::memory::DirectMap, crate::arch::mem::crc32c),
                 }
             }
-            &Place::Template(template) => {
+            &mut Place::Template(template) => {
                 let snapshot = self.host.template_snapshot(template).ok_or_else(full)?;
                 match views {
                     true => self.host.export_with_views(&snapshot).ok_or_else(full)?,
@@ -1300,7 +1309,9 @@ impl Server {
                 let state = match finished.ending {
                     Ending::Exit(code) => State::Exited(code),
                     Ending::Fault => State::Fault,
-                    Ending::Killed | Ending::OutOfCpu | Ending::Suspended => State::Killed,
+                    Ending::Killed | Ending::OutOfCpu | Ending::Suspended | Ending::Signal(_) => {
+                        State::Killed
+                    }
                 };
                 entry.place = Place::Ended(state);
                 ended(finished.id, state);
@@ -1457,7 +1468,15 @@ fn administered(request: &Request) -> Option<(Kind, String)> {
             Kind::Policy,
             format!("egress {egress:?}, ceiling {ceiling:?}"),
         )),
-        Request::Limits { limits, .. } => Some((Kind::Limits, format!("{limits:?}"))),
+        Request::Limits {
+            limits, budgets, ..
+        } => Some((
+            Kind::Limits,
+            match *budgets == rhizo_control::Budgets::NONE {
+                true => format!("{limits:?}"),
+                false => format!("{limits:?} {budgets:?}"),
+            },
+        )),
         // Design D4a: every module loaded and unloaded.
         Request::LoadModule {
             template,

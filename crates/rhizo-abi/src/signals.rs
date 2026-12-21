@@ -3,16 +3,24 @@
 //! deliverable to the cell returns [`Outcome::Signal`]; the kernel delivers
 //! it before the cell's code runs again.
 
-use crate::{Context, EAGAIN, EFAULT, EINVAL, ENOMEM, EPERM, ESRCH, Outcome, Services, put};
+use crate::{
+    Arch, Context, EAGAIN, EFAULT, EINVAL, ENOMEM, EPERM, EPIPE, ESRCH, Outcome, Services, put,
+};
+use frame::{BadFrame, Delivery, UserMemory};
 use rhizo_cell::signals::{
-    self, Action, Info, SIG_DFL, SIG_IGN, SS_DISABLE, Signals, UNBLOCKABLE, bit,
+    self, Action, Info, SIG_DFL, SIG_IGN, SIGPIPE, SIGSEGV, SS_DISABLE, Signals, UNBLOCKABLE, bit,
 };
 use rhizo_cell::space::Frames;
 use rhizo_cell::{Cell, USER_END};
+use rhizo_fs::Kind;
 use rhizo_hal::PhysicalMemory;
-use rhizo_mm::paging::EntryFormat;
+use rhizo_mm::paging::{EntryFormat, PageFlags, PageSize};
+use rhizo_net::Type;
 
 pub mod frame;
+mod waits;
+
+pub(crate) use waits::{masked, pselect6, rt_sigtimedwait, sleep, suspend};
 
 /// `sa_flags` bits kept (design D3); others are dropped.
 pub(crate) const SA_NOCLDSTOP: u64 = 1;
@@ -182,7 +190,11 @@ pub(crate) fn rt_sigaction<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
     }
     match record(&mut cell.signals, cx) {
         Ok(s) => {
+            // Queued signals an action that now ignores drops give back
+            // what they were counted for.
+            let before = s.bytes();
             s.set_action(sig, new);
+            cx.frames.credit(before - s.bytes());
             0
         }
         Err(e) => e,
@@ -380,7 +392,308 @@ fn post_own<F, M, T, A: Frames, S: Services>(
     }
 }
 
+/// The cell's memory, as frames are written and read through its pager.
+struct Memory<'c, 'a, F, M, T, A, S>(&'c mut Context<'a, F, M, T, A, S>);
+
+impl<F: EntryFormat, M: PhysicalMemory, T, A, S> UserMemory for Memory<'_, '_, F, M, T, A, S> {
+    fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), BadFrame> {
+        self.0.write(addr, data).map_err(|_| BadFrame)
+    }
+
+    fn read(&mut self, addr: u64, out: &mut [u8]) -> Result<(), BadFrame> {
+        self.0.read(addr, out).map_err(|_| BadFrame)
+    }
+}
+
+/// What [`deliver`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivered {
+    /// Nothing: no signal the thread can take.
+    Nothing,
+    /// Handlers were entered: the thread's registers, FP/SIMD state
+    /// included, changed in memory.
+    Handler,
+    /// The cell ends by this signal (its default action, or a frame that
+    /// could not be written: `SIGSEGV`).
+    Ends(u8),
+}
+
+/// Where an AArch64 handler without a restorer returns: the return page
+/// at [`USER_END`] (design D5), mapped read-only and executable the first
+/// time a handler needs it. `Err` if it cannot be.
+fn return_page<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+) -> Result<u64, BadFrame> {
+    if cx.pt.translate(cx.mem, USER_END).is_some() {
+        return Ok(USER_END);
+    }
+    let phys = cx.services.return_page().ok_or(BadFrame)?;
+    let mapped = cx
+        .pt
+        .unshare_path(cx.mem, cx.frames, USER_END)
+        .and_then(|()| {
+            cx.pt.map(
+                cx.mem,
+                &mut || cx.frames.alloc(),
+                USER_END,
+                phys,
+                PageSize::Small,
+                PageFlags::USER,
+            )
+        });
+    if mapped.is_err() {
+        cx.frames.free(phys, PageSize::Small);
+        return Err(BadFrame);
+    }
+    Ok(USER_END)
+}
+
+/// Delivers the signals the current thread of `cell` can take now (design
+/// D4): ignored ones are dropped, a default action that terminates ends
+/// the cell, and each handler gets a frame below the last, so they run
+/// lowest number first, as on Linux.
+#[cold]
+#[inline(never)]
+pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+    cell: &mut Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    arch: Arch,
+) -> Delivered {
+    let tid = cell.threads.current().tid;
+    let mut done = Delivered::Nothing;
+    loop {
+        let Some(s) = cell.signals.as_deref_mut() else {
+            return done;
+        };
+        let Some(sig) = s.deliverable(tid) else {
+            waits::running(s, tid);
+            return done;
+        };
+        let info = s.take(tid, sig).unwrap_or_default();
+        if signals::realtime(sig) {
+            cx.frames.credit(Signals::QUEUED_BYTES);
+        }
+        let action = s.action(sig);
+        if action.ignores(sig) {
+            continue;
+        }
+        if action.handler == SIG_DFL {
+            return Delivered::Ends(sig);
+        }
+        if done == Delivered::Nothing {
+            cx.services.save_fp(&mut cell.regs_mut().fp);
+        }
+        if enter(cell, cx, arch, sig, info, action, None).is_err() {
+            return Delivered::Ends(SIGSEGV);
+        }
+        done = Delivered::Handler;
+    }
+}
+
+/// Enters the handler of `sig` (whose action is `action`) on the current
+/// thread of `cell`, whose FP/SIMD state is in memory: the frame on its
+/// stack, the handler's mask, `SA_RESETHAND`. `Err` when the
+/// frame cannot be written: the cell ends with `SIGSEGV`.
+fn enter<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+    cell: &mut Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    arch: Arch,
+    sig: u8,
+    info: Info,
+    action: Action,
+    esr: Option<u64>,
+) -> Result<(), BadFrame> {
+    let tid = cell.threads.current().tid;
+    let Some(s) = cell.signals.as_deref() else {
+        return Err(BadFrame);
+    };
+    let thread = s.thread(tid).copied();
+    // After a call that waited with a mask of its own, the frame keeps the
+    // mask from before the call (design D3).
+    let mask = thread.and_then(|t| t.saved).unwrap_or_else(|| s.mask(tid));
+    let stack = thread.map_or(signals::ThreadSignals::new(tid).stack, |t| t.stack);
+    let return_page = match arch {
+        Arch::Aarch64 if action.flags & SA_RESTORER == 0 => match return_page(cx) {
+            Ok(at) => at,
+            Err(BadFrame) => return Err(BadFrame),
+        },
+        _ => 0,
+    };
+    let d = Delivery {
+        sig,
+        info,
+        handler: action.handler,
+        flags: action.flags,
+        restorer: action.restorer,
+        mask,
+        stack,
+        return_page,
+        esr,
+    };
+    let regs = *cell.regs();
+    match frame::build(arch, &regs, &d, &mut Memory(cx)) {
+        Ok(entered) => *cell.regs_mut() = entered,
+        Err(BadFrame) => return Err(BadFrame),
+    }
+    let blocked = action.mask
+        | if action.flags & SA_NODEFER == 0 {
+            bit(sig)
+        } else {
+            0
+        };
+    match entry(&mut cell.signals, cx, tid) {
+        Ok(t) => {
+            t.mask = (t.mask | blocked) & !UNBLOCKABLE;
+            t.saved = None;
+        }
+        Err(_) => return Err(BadFrame),
+    }
+    if action.flags & SA_RESETHAND != 0
+        && let Some(s) = cell.signals.as_deref_mut()
+    {
+        s.set_action(sig, Action::default());
+    }
+    Ok(())
+}
+
+/// A fault of the current thread of `cell` that the kernel does not
+/// resolve raised `sig` with `info` (`esr`: the AArch64 syndrome; design
+/// D7): its handler is entered, unless the signal is blocked, ignored or
+/// has its default action, which a fault cannot escape: the cell ends.
+#[cold]
+#[inline(never)]
+pub(crate) fn fault<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+    cell: &mut Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    arch: Arch,
+    sig: u8,
+    info: Info,
+    esr: Option<u64>,
+) -> Delivered {
+    let tid = cell.threads.current().tid;
+    let Some(s) = cell.signals.as_deref() else {
+        return Delivered::Ends(sig);
+    };
+    let action = s.action(sig);
+    if action.handler == SIG_DFL || action.ignores(sig) || s.mask(tid) & bit(sig) != 0 {
+        return Delivered::Ends(sig);
+    }
+    cx.services.save_fp(&mut cell.regs_mut().fp);
+    match enter(cell, cx, arch, sig, info, action, esr) {
+        Ok(()) => Delivered::Handler,
+        Err(BadFrame) => Delivered::Ends(SIGSEGV),
+    }
+}
+
+/// `rt_sigreturn()`: a handler returned (design D5). Only what a cell may
+/// set comes back from its frame; a frame that fails a check ends the cell
+/// with `SIGSEGV`. Returns [`Outcome::Signal`]: the thread's FP/SIMD state
+/// is the frame's, and a signal the old mask unblocks is delivered.
+#[cold]
+#[inline(never)]
+pub(crate) fn rt_sigreturn<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+    cell: &mut Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    arch: Arch,
+) -> Outcome {
+    let regs = *cell.regs();
+    let Ok(restored) = frame::restore(arch, &regs, &mut Memory(cx)) else {
+        return Outcome::Signaled(SIGSEGV);
+    };
+    *cell.regs_mut() = restored.regs;
+    cx.services.fp_replaced();
+    let tid = cell.threads.current().tid;
+    let current = cell
+        .signals
+        .as_deref()
+        .and_then(|s| s.thread(tid))
+        .copied()
+        .unwrap_or(signals::ThreadSignals::new(tid));
+    let stack = current.stack;
+    // The alternate stack the frame names, when it is one `sigaltstack`
+    // would set and the thread is not on the current one.
+    let sp = restored.regs.sp;
+    let on = stack.flags & SS_DISABLE == 0 && sp.wrapping_sub(stack.sp) < stack.size;
+    let new = restored.stack;
+    let stack = match new.flags & !SS_ONSTACK {
+        _ if on || new == stack => stack,
+        SS_DISABLE => signals::ThreadSignals::new(tid).stack,
+        0 if new.size >= min_stack(arch == Arch::X86_64)
+            && new.sp < USER_END
+            && USER_END - new.sp >= new.size =>
+        {
+            signals::AltStack { flags: 0, ..new }
+        }
+        _ => stack,
+    };
+    if (restored.mask, stack) != (current.mask, current.stack) {
+        match entry(&mut cell.signals, cx, tid) {
+            Ok(t) => {
+                t.mask = restored.mask;
+                t.stack = stack;
+            }
+            Err(_) => return Outcome::Signaled(SIGSEGV),
+        }
+    }
+    Outcome::Signal
+}
+
+/// `MSG_NOSIGNAL`: a `send` that raises no `SIGPIPE`.
+const MSG_NOSIGNAL: u64 = 0x4000;
+
+/// A write or send on `fd` (with `send` flags `flags`) returned `EPIPE`:
+/// on a pipe or stream socket, and without `MSG_NOSIGNAL`, it also raises
+/// `SIGPIPE` on the calling thread (design D7). Channels and the other
+/// entries of `/run/rhizo` are sequenced-packet sockets: they only return
+/// `EPIPE`. Stores the result and gives the outcome.
+#[cold]
+#[inline(never)]
+pub(crate) fn broken_pipe<F, M, T, A: Frames, S: Services>(
+    cell: &mut Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    fd: u64,
+    flags: u64,
+) -> Outcome {
+    cell.regs_mut().gpr[0] = (-EPIPE) as u64;
+    let fd = fd as u32;
+    let stream = match cx.fs.kind(fd) {
+        Ok(Kind::Pipe) => true,
+        Ok(Kind::Socket) => cx
+            .fs
+            .socket(fd)
+            .ok()
+            .and_then(|h| cx.net.net().kind(h).ok())
+            .is_some_and(|(_, ty)| ty == Type::Stream),
+        _ => false,
+    };
+    if !stream || flags & MSG_NOSIGNAL != 0 {
+        return Outcome::Resume;
+    }
+    let tid = cell.threads.current().tid;
+    // No room for the record: the call still returns `EPIPE`.
+    let _ = post_own(cell, cx, SIGPIPE, tid, SI_USER);
+    if deliverable(cell) {
+        Outcome::Signal
+    } else {
+        Outcome::Resume
+    }
+}
+
 /// A signal number from a call: `Ok(None)` for 0 (a check, nothing sent).
+/// A call that sent a signal to the caller's cell ended with `result`: the
+/// waits it ends end (design D6), and the result is stored.
+fn sent<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+    cell: &mut Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    arch: Arch,
+    result: i64,
+) -> Outcome {
+    if result == 0 && cell.threads.len() > 1 {
+        waits::wake_waiters(cell, cx, arch);
+    }
+    done(cell, result)
+}
+
 fn signal_number(sig: u64) -> Result<Option<u8>, i64> {
     match sig {
         0 => Ok(None),
@@ -392,9 +705,10 @@ fn signal_number(sig: u64) -> Result<Option<u8>, i64> {
 /// `kill(pid, sig)`. Only the caller itself is reached so far: its own
 /// number, 0 and its negated number (its process group, the cell alone);
 /// every other number is `ESRCH` (design D3, D8).
-pub(crate) fn kill<F, M, T, A: Frames, S: Services>(
+pub(crate) fn kill<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
+    arch: Arch,
     pid: u64,
     sig: u64,
 ) -> Outcome {
@@ -406,14 +720,15 @@ pub(crate) fn kill<F, M, T, A: Frames, S: Services>(
         Ok(None) => 0,
         Ok(Some(sig)) => post_own(cell, cx, sig, 0, SI_USER).map_or_else(|e| e, |()| 0),
     };
-    done(cell, result)
+    sent(cell, cx, arch, result)
 }
 
 /// `tgkill(tgid, tid, sig)` (`tgid` 0 for `tkill`, which names a thread of
 /// the caller): a thread of the caller's own cell.
-pub(crate) fn tgkill<F, M, T, A: Frames, S: Services>(
+pub(crate) fn tgkill<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
+    arch: Arch,
     tgid: Option<u64>,
     tid: u64,
     sig: u64,
@@ -427,15 +742,18 @@ pub(crate) fn tgkill<F, M, T, A: Frames, S: Services>(
         Ok(None) => 0,
         Ok(Some(sig)) => post_own(cell, cx, sig, tid as u32, SI_TKILL).map_or_else(|e| e, |()| 0),
     };
-    done(cell, result)
+    sent(cell, cx, arch, result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::{DATA, World};
-    use crate::{Arch, Outcome};
-    use rhizo_cell::signals::{SIGKILL, SIGRTMIN, SIGSTOP, SIGTERM, SIGUSR1, SIGUSR2};
+    use crate::{Arch, EINTR, Outcome};
+    use rhizo_cell::signals::{
+        SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGRTMIN, SIGSTOP, SIGTERM, SIGTRAP, SIGUSR1, SIGUSR2,
+    };
+    use rhizo_cell::threads::Wait;
 
     // AArch64 numbers.
     const RT_SIGACTION: u64 = 134;
@@ -733,5 +1051,505 @@ mod tests {
         w.cell.regs_mut().sp = 0x50_1000;
         assert_eq!(w.call(SIGALTSTACK, &[DATA + 64, DATA]).0, -EPERM);
         assert_eq!(w.peek(DATA + 8, 4), SS_ONSTACK.to_le_bytes());
+    }
+
+    /// A stack of four pages below `STACK`, the thread's `sp` at its top.
+    const STACK: u64 = 0x30_4000;
+
+    fn with_stack(arch: Arch) -> World {
+        let mut w = World::new(arch);
+        let rw = PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
+        w.map(STACK - 0x4000, 0x4000, rw);
+        w.cell.regs_mut().sp = STACK - 0x100;
+        w
+    }
+
+    /// Installs a handler for `sig` (with a restorer on x86_64).
+    fn handle(w: &mut World, x86: bool, sig: u8, flags: u64, mask: u64) {
+        let (flags, restorer) = if x86 {
+            (flags | SA_RESTORER, 0x40_3000)
+        } else {
+            (flags, 0)
+        };
+        act(w, DATA, 0x40_2000, flags, restorer, mask);
+        let nr = if x86 { 13 } else { RT_SIGACTION };
+        assert_eq!(w.call(nr, &[sig.into(), DATA, 0, 8]).0, 0);
+    }
+
+    fn raise(w: &mut World, x86: bool, sig: u8) -> Outcome {
+        let nr = if x86 { 62 } else { KILL };
+        w.call(nr, &[0, sig.into()]).1
+    }
+
+    #[test]
+    fn signals_handler_entered_and_returned() {
+        for arch in [Arch::Aarch64, Arch::X86_64] {
+            let x86 = arch == Arch::X86_64;
+            let mut w = with_stack(arch);
+            w.services.return_page = Some(w.frame());
+            handle(&mut w, x86, SIGUSR1, 0, bit(SIGUSR2));
+            assert_eq!(raise(&mut w, x86, SIGUSR1), Outcome::Signal);
+            w.cell.regs_mut().gpr[7] = 0x7777;
+            w.cell.regs_mut().fp.0[3] = 0x3333;
+            let before = *w.cell.regs();
+            assert_eq!(w.deliver(), Delivered::Handler);
+            let tid = w.cell.threads.current().tid;
+            let regs = *w.cell.regs();
+            assert_eq!(regs.pc, 0x40_2000, "{arch:?}");
+            assert!(regs.sp < before.sp && regs.sp >= STACK - 0x4000);
+            let s = w.cell.signals.as_deref().unwrap();
+            assert_eq!(
+                s.mask(tid),
+                bit(SIGUSR1) | bit(SIGUSR2),
+                "blocked meanwhile"
+            );
+            assert_eq!(s.deliverable(tid), None, "taken");
+            if x86 {
+                assert_eq!(regs.gpr[5], u64::from(SIGUSR1), "rdi");
+                assert_eq!(word(&w, regs.sp), 0x40_3000, "pretcode: the restorer");
+                // The handler's `ret` pops it.
+                w.cell.regs_mut().sp += 8;
+            } else {
+                assert_eq!(regs.gpr[0], u64::from(SIGUSR1));
+                assert_eq!(regs.gpr[30], USER_END, "the return page");
+                let page = w.translate(USER_END).expect("mapped");
+                assert_eq!(Some(page.phys), w.services.return_page);
+                assert!(!page.flags.is_writable());
+                assert!(!page.flags.contains(PageFlags::NO_EXECUTE));
+            }
+            // The handler clobbers registers, then returns.
+            w.cell.regs_mut().gpr[7] = 1;
+            let nr = if x86 { 15 } else { 139 };
+            assert_eq!(w.call(nr, &[]).1, Outcome::Signal);
+            assert_eq!(w.services.fp_replaced, 1);
+            let after = *w.cell.regs();
+            assert_eq!((after.pc, after.sp), (before.pc, before.sp), "{arch:?}");
+            assert_eq!(after.gpr[7], 0x7777);
+            assert_eq!(after.fp.0[3], 0x3333, "FP/SIMD state from the frame");
+            let s = w.cell.signals.as_deref().unwrap();
+            assert_eq!(s.mask(tid), 0, "the mask from before the handler");
+        }
+    }
+
+    #[test]
+    fn signals_several_handlers_lowest_first() {
+        let mut w = with_stack(Arch::Aarch64);
+        w.services.return_page = Some(w.frame());
+        handle(&mut w, false, SIGUSR1, 0, 0);
+        handle(&mut w, false, SIGUSR2, SA_NODEFER | SA_RESETHAND, 0);
+        w.poke(DATA + 64, &(bit(SIGUSR1) | bit(SIGUSR2)).to_le_bytes());
+        w.call(RT_SIGPROCMASK, &[0, DATA + 64, 0, 8]);
+        raise(&mut w, false, SIGUSR2);
+        raise(&mut w, false, SIGUSR1);
+        w.call(RT_SIGPROCMASK, &[1, DATA + 64, 0, 8]);
+        let sp = w.cell.regs().sp;
+        assert_eq!(w.deliver(), Delivered::Handler);
+        // SIGUSR1's frame first, then SIGUSR2's below it: SIGUSR2's handler
+        // runs first, with SIGUSR1 blocked from the first delivery.
+        let regs = *w.cell.regs();
+        assert_eq!(regs.gpr[0], u64::from(SIGUSR2));
+        assert!(regs.sp < sp - 2 * 4096);
+        let s = w.cell.signals.as_deref().unwrap();
+        let tid = w.cell.threads.current().tid;
+        assert_eq!(s.mask(tid), bit(SIGUSR1), "SA_NODEFER: SIGUSR2 not blocked");
+        assert_eq!(s.action(SIGUSR2), Action::default(), "SA_RESETHAND");
+        assert_eq!(s.action(SIGUSR1).handler, 0x40_2000);
+    }
+
+    #[test]
+    fn signals_default_and_bad_frames_end_the_cell() {
+        let mut w = with_stack(Arch::Aarch64);
+        assert_eq!(raise(&mut w, false, SIGTERM), Outcome::Signal);
+        assert_eq!(w.deliver(), Delivered::Ends(SIGTERM));
+        // A handler whose frame cannot be written: SIGSEGV.
+        let mut w = with_stack(Arch::Aarch64);
+        handle(&mut w, false, SIGUSR1, SA_RESTORER, 0);
+        w.cell.regs_mut().sp = 0x7000_0000;
+        raise(&mut w, false, SIGUSR1);
+        assert_eq!(w.deliver(), Delivered::Ends(SIGSEGV));
+        // Nothing to deliver: nothing changes.
+        let mut w = with_stack(Arch::Aarch64);
+        let before = *w.cell.regs();
+        assert_eq!(w.deliver(), Delivered::Nothing);
+        assert_eq!(*w.cell.regs(), before);
+        // A handler without a restorer and no return page: SIGSEGV.
+        handle(&mut w, false, SIGUSR1, 0, 0);
+        raise(&mut w, false, SIGUSR1);
+        assert_eq!(w.deliver(), Delivered::Ends(SIGSEGV));
+        // `rt_sigreturn` with no frame below the stack pointer.
+        let mut w = with_stack(Arch::Aarch64);
+        w.cell.regs_mut().sp = 0x7000_0000;
+        assert_eq!(w.call(139, &[]).1, Outcome::Signaled(SIGSEGV));
+    }
+
+    #[test]
+    fn signals_faults_enter_their_handler() {
+        for arch in [Arch::Aarch64, Arch::X86_64] {
+            let x86 = arch == Arch::X86_64;
+            let mut w = with_stack(arch);
+            handle(&mut w, x86, SIGSEGV, SA_SIGINFO | SA_RESTORER, 0);
+            let info = Info {
+                code: 1,
+                pid: 0,
+                addr: 0xdead_0000,
+            };
+            let esr = (!x86).then_some(0x9200_0046);
+            assert_eq!(w.fault(SIGSEGV, info, esr), Delivered::Handler, "{arch:?}");
+            let regs = *w.cell.regs();
+            assert_eq!(regs.pc, 0x40_2000);
+            // `si_code` and `si_addr` of the `siginfo_t` the handler gets.
+            let at = if x86 { regs.gpr[4] } else { regs.gpr[1] };
+            assert_eq!(w.peek(at + 8, 4), 1i32.to_le_bytes(), "SEGV_MAPERR");
+            assert_eq!(word(&w, at + 16), 0xdead_0000, "si_addr");
+            let tid = w.cell.threads.current().tid;
+            let s = w.cell.signals.as_deref().unwrap();
+            assert_eq!(s.mask(tid), bit(SIGSEGV), "blocked in its handler");
+        }
+    }
+
+    #[test]
+    fn signals_faults_cannot_be_blocked_or_ignored() {
+        let info = Info::default();
+        // No signal state, or the default action: the cell ends.
+        let mut w = with_stack(Arch::Aarch64);
+        assert_eq!(w.fault(SIGSEGV, info, None), Delivered::Ends(SIGSEGV));
+        handle(&mut w, false, SIGUSR1, SA_RESTORER, 0);
+        assert_eq!(w.fault(SIGBUS, info, None), Delivered::Ends(SIGBUS));
+        // A handler, but the signal blocked: as if it had none.
+        handle(&mut w, false, SIGILL, SA_RESTORER, 0);
+        w.poke(DATA + 64, &bit(SIGILL).to_le_bytes());
+        w.call(RT_SIGPROCMASK, &[0, DATA + 64, 0, 8]);
+        let before = *w.cell.regs();
+        assert_eq!(w.fault(SIGILL, info, None), Delivered::Ends(SIGILL));
+        assert_eq!(*w.cell.regs(), before, "no frame");
+        // Ignored.
+        act(&mut w, DATA, SIG_IGN, 0, 0, 0);
+        w.call(RT_SIGACTION, &[SIGFPE.into(), DATA, 0, 8]);
+        assert_eq!(w.fault(SIGFPE, info, None), Delivered::Ends(SIGFPE));
+        // A frame that cannot be written: SIGSEGV.
+        let mut w = with_stack(Arch::Aarch64);
+        handle(&mut w, false, SIGTRAP, SA_RESTORER, 0);
+        w.cell.regs_mut().sp = 0x7000_0000;
+        assert_eq!(w.fault(SIGTRAP, info, None), Delivered::Ends(SIGSEGV));
+    }
+
+    #[test]
+    fn signals_queued_ones_give_their_memory_back() {
+        let mut w = with_stack(Arch::Aarch64);
+        handle(&mut w, false, SIGRTMIN, SA_RESTORER, 0);
+        // The thread's entry first, so only the queue's memory moves.
+        w.poke(DATA + 64, &bit(SIGUSR2).to_le_bytes());
+        w.call(RT_SIGPROCMASK, &[0, DATA + 64, 0, 8]);
+        let used = w.frames.kernel;
+        raise(&mut w, false, SIGRTMIN);
+        assert!(w.frames.kernel > used);
+        let queued = w.frames.kernel;
+        assert_eq!(w.deliver(), Delivered::Handler);
+        assert!(w.frames.kernel < queued, "credited when taken");
+        // And when an action that ignores drops them.
+        w.cell.signals.as_mut().unwrap().threads[0].mask = bit(SIGRTMIN);
+        raise(&mut w, false, SIGRTMIN);
+        let queued = w.frames.kernel;
+        act(&mut w, DATA, SIG_IGN, 0, 0, 0);
+        w.call(RT_SIGACTION, &[SIGRTMIN.into(), DATA, 0, 8]);
+        assert!(w.frames.kernel < queued, "credited when dropped");
+    }
+
+    // Calls that wait (AArch64 numbers).
+    const PIPE2: u64 = 59;
+    const READ: u64 = 63;
+    const NANOSLEEP: u64 = 101;
+    const FUTEX: u64 = 98;
+    const PPOLL: u64 = 73;
+    const RT_SIGSUSPEND: u64 = 133;
+    const RT_SIGTIMEDWAIT: u64 = 137;
+
+    /// A world with a stack, a handler for `SIGUSR1` with `flags`, and a
+    /// second thread; returns the caller's thread and the other one.
+    fn two_threads(flags: u64) -> (World, u32, u32) {
+        let mut w = with_stack(Arch::Aarch64);
+        w.services.return_page = Some(w.frame());
+        handle(&mut w, false, SIGUSR1, flags, 0);
+        let me = w.cell.threads.current().tid;
+        let other = w.call(CLONE, &[0x0005_0f00, 0, 0, 0, 0]).0 as u32;
+        (w, me, other)
+    }
+
+    /// Thread `from` sends `sig` to thread `to` with `tgkill`.
+    fn send(w: &mut World, from: u32, to: u32, sig: u8) -> Outcome {
+        assert!(w.cell.threads.make_current(from));
+        let pid = w.cell.pid;
+        let out = w.call(TGKILL, &[pid.into(), to.into(), sig.into()]);
+        assert_eq!(out.0, 0);
+        out.1
+    }
+
+    /// The thread `tid`'s wait, result and program counter.
+    fn waiting(w: &World, tid: u32) -> (Wait, i64, u64) {
+        let t = w.cell.threads.get(tid).unwrap();
+        (t.wait, t.regs.gpr[0] as i64, t.regs.pc)
+    }
+
+    /// The current thread blocks reading an empty pipe; returns the
+    /// program counter of its call.
+    fn read_empty_pipe(w: &mut World) -> u64 {
+        assert_eq!(w.call(PIPE2, &[DATA + 0x100, 0]).0, 0);
+        let fd = u64::from(u32::from_le_bytes(
+            w.peek(DATA + 0x100, 4).try_into().unwrap(),
+        ));
+        let pc = w.cell.regs().pc;
+        assert_eq!(w.call(READ, &[fd, DATA + 0x200, 8]).1, Outcome::Block);
+        // The harness made it runnable again: it waits, as in the kernel.
+        w.cell.threads.current_mut().wait = Wait::Io { until: None };
+        pc
+    }
+
+    #[test]
+    fn signals_sa_restart_read() {
+        // With SA_RESTART the read is made again after the handler.
+        let (mut w, me, other) = two_threads(SA_RESTART);
+        let pc = read_empty_pipe(&mut w);
+        assert_eq!(send(&mut w, other, me, SIGUSR1), Outcome::Signal);
+        let (wait, _, at) = waiting(&w, me);
+        assert_eq!((wait, at), (Wait::Ready, pc - 4), "at its call again");
+        assert_eq!(w.cell.threads.get(me).unwrap().regs.gpr[8], READ);
+        // Without it, the read returns EINTR past its call.
+        let (mut w, me, other) = two_threads(0);
+        let pc = read_empty_pipe(&mut w);
+        send(&mut w, other, me, SIGUSR1);
+        assert_eq!(waiting(&w, me), (Wait::Ready, -EINTR, pc));
+        // The handler runs when the thread does.
+        assert!(w.cell.threads.make_current(me));
+        assert_eq!(w.deliver(), Delivered::Handler);
+    }
+
+    #[test]
+    fn signals_eintr_nanosleep_with_time_left() {
+        let (mut w, me, other) = two_threads(SA_RESTART);
+        w.poke(DATA, &[10u64.to_le_bytes(), 0u64.to_le_bytes()].concat());
+        w.services.clock = 1_000;
+        assert_eq!(w.call(NANOSLEEP, &[DATA, DATA + 16]).1, Outcome::Block);
+        w.services.clock += 100_000_000;
+        send(&mut w, other, me, SIGUSR1);
+        assert_eq!(waiting(&w, me).0, Wait::Ready);
+        assert_eq!(waiting(&w, me).1, -EINTR, "even with SA_RESTART");
+        assert_eq!(word(&w, DATA + 16), 9, "seconds left");
+        assert_eq!(word(&w, DATA + 24), 900_000_000);
+        // A sleep that ends at its time returns 0, and its record is
+        // cleared when it runs.
+        assert!(w.cell.threads.make_current(me));
+        w.deliver();
+        assert_eq!(w.call(NANOSLEEP, &[DATA, 0]).1, Outcome::Block);
+        w.services.clock += 10_000_000_000;
+        w.cell.threads.next(w.services.clock);
+        assert!(w.cell.threads.make_current(me));
+        assert_eq!(
+            w.cell.threads.current().wait,
+            Wait::Ready,
+            "woken at its time"
+        );
+        assert_eq!(w.cell.regs().gpr[0], 0);
+        w.deliver();
+        let s = w.cell.signals.as_deref().unwrap();
+        assert_eq!(s.thread(me).unwrap().blocking, signals::Blocking::None);
+    }
+
+    #[test]
+    fn signals_futex_wait_eintr() {
+        let (mut w, me, other) = two_threads(SA_RESTART);
+        w.poke(DATA, &7u32.to_le_bytes());
+        assert_eq!(w.call(FUTEX, &[DATA, 128, 7, 0]).1, Outcome::Block);
+        send(&mut w, other, me, SIGUSR1);
+        assert_eq!(waiting(&w, me).0, Wait::Ready);
+        assert_eq!(waiting(&w, me).1, -EINTR);
+    }
+
+    #[test]
+    fn signals_waits_stay_without_a_signal_for_them() {
+        let (mut w, me, other) = two_threads(0);
+        // The caller blocks SIGUSR2: blocked for the waiting thread too, it
+        // stays pending and the wait goes on.
+        w.poke(DATA, &bit(SIGUSR2).to_le_bytes());
+        w.call(RT_SIGPROCMASK, &[0, DATA, 0, 8]);
+        let pc = read_empty_pipe(&mut w);
+        let _ = pc;
+        send(&mut w, other, me, SIGUSR2);
+        assert!(matches!(waiting(&w, me).0, Wait::Io { .. }));
+        // A signal to the cell the caller does not block is the caller's.
+        assert!(w.cell.threads.make_current(other));
+        assert_eq!(raise(&mut w, false, SIGUSR1), Outcome::Signal);
+        assert!(matches!(waiting(&w, me).0, Wait::Io { .. }));
+        // One the caller blocks goes to the waiting thread.
+        w.poke(DATA, &bit(SIGUSR1).to_le_bytes());
+        w.call(RT_SIGPROCMASK, &[0, DATA, 0, 8]);
+        w.cell.signals.as_deref_mut().unwrap().pending = 0;
+        raise(&mut w, false, SIGUSR1);
+        assert_eq!(waiting(&w, me).0, Wait::Ready);
+        assert_eq!(waiting(&w, me).1, -EINTR);
+    }
+
+    #[test]
+    fn signals_sigsuspend_and_pending() {
+        for arch in [Arch::Aarch64, Arch::X86_64] {
+            let x86 = arch == Arch::X86_64;
+            let mut w = with_stack(arch);
+            w.services.return_page = Some(w.frame());
+            handle(&mut w, x86, SIGUSR1, 0, 0);
+            // Blocked, raised: pending, no handler.
+            w.poke(DATA, &bit(SIGUSR1).to_le_bytes());
+            let mask_call = if x86 { 14 } else { RT_SIGPROCMASK };
+            w.call(mask_call, &[0, DATA, 0, 8]);
+            assert_eq!(raise(&mut w, x86, SIGUSR1), Outcome::Resume);
+            assert_eq!(w.deliver(), Delivered::Nothing);
+            // sigsuspend with an empty mask takes it at once.
+            w.poke(DATA, &0u64.to_le_bytes());
+            let suspend = if x86 { 130 } else { RT_SIGSUSPEND };
+            assert_eq!(w.call(suspend, &[DATA, 8]), (-EINTR, Outcome::Signal));
+            let tid = w.cell.threads.current().tid;
+            assert_eq!(w.deliver(), Delivered::Handler);
+            if x86 {
+                w.cell.regs_mut().sp += 8;
+            }
+            w.call(if x86 { 15 } else { 139 }, &[]);
+            let s = w.cell.signals.as_deref().unwrap();
+            assert_eq!(s.mask(tid), bit(SIGUSR1), "{arch:?}: the mask from before");
+            assert_eq!(s.thread(tid).unwrap().saved, None);
+            // Nothing pending: it waits, with no deadline.
+            assert_eq!(w.call(suspend, &[DATA, 8]).1, Outcome::Block);
+            assert_eq!(w.cell.threads.current().wait, Wait::Sleep(u64::MAX));
+            assert_eq!(w.call(suspend, &[DATA, 4]).0, -EINVAL);
+        }
+        // pause (x86_64): the same, with the thread's own mask.
+        let mut w = with_stack(Arch::X86_64);
+        handle(&mut w, true, SIGUSR1, 0, 0);
+        assert_eq!(w.call(34, &[]), (-EINTR, Outcome::Block));
+        assert_eq!(w.cell.threads.current().wait, Wait::Sleep(u64::MAX));
+    }
+
+    #[test]
+    fn signals_sigsuspend_woken_by_another_thread() {
+        let (mut w, me, other) = two_threads(0);
+        w.poke(DATA, &bit(SIGUSR2).to_le_bytes());
+        assert_eq!(w.call(RT_SIGSUSPEND, &[DATA, 8]).1, Outcome::Block);
+        send(&mut w, other, me, SIGUSR1);
+        assert_eq!(waiting(&w, me).0, Wait::Ready);
+        assert_eq!(waiting(&w, me).1, -EINTR);
+        assert!(w.cell.threads.make_current(me));
+        assert_eq!(w.deliver(), Delivered::Handler);
+        w.call(139, &[]);
+        let s = w.cell.signals.as_deref().unwrap();
+        assert_eq!(s.mask(me), 0, "the mask from before the call");
+    }
+
+    #[test]
+    fn signals_sigtimedwait() {
+        let (mut w, me, other) = two_threads(0);
+        handle(&mut w, false, SIGUSR2, 0, 0);
+        assert!(w.cell.threads.make_current(me));
+        w.poke(DATA, &bit(SIGUSR2).to_le_bytes());
+        w.call(RT_SIGPROCMASK, &[0, DATA, 0, 8]);
+        // A zero timeout with nothing pending: EAGAIN.
+        w.poke(DATA + 0x40, &[0u8; 16]);
+        assert_eq!(
+            w.call(RT_SIGTIMEDWAIT, &[DATA, DATA + 0x100, DATA + 0x40, 8])
+                .0,
+            -EAGAIN
+        );
+        // It waits for SIGUSR2; another thread sends it.
+        assert_eq!(
+            w.call(RT_SIGTIMEDWAIT, &[DATA, DATA + 0x100, 0, 8]).1,
+            Outcome::Block
+        );
+        assert_eq!(
+            send(&mut w, other, me, SIGUSR2),
+            Outcome::Resume,
+            "no handler"
+        );
+        assert_eq!(waiting(&w, me).0, Wait::Ready);
+        assert_eq!(waiting(&w, me).1, i64::from(SIGUSR2));
+        let info = w.peek(DATA + 0x100, 24);
+        assert_eq!(
+            i32::from_le_bytes(info[..4].try_into().unwrap()),
+            i32::from(SIGUSR2)
+        );
+        assert_eq!(
+            i32::from_le_bytes(info[8..12].try_into().unwrap()),
+            SI_TKILL
+        );
+        assert_eq!(
+            w.cell.signals.as_deref().unwrap().pending_for(me),
+            0,
+            "taken"
+        );
+        assert!(w.cell.threads.make_current(me));
+        assert_eq!(w.deliver(), Delivered::Nothing);
+        // Already pending: taken at once.
+        let pid = w.cell.pid;
+        w.call(TGKILL, &[pid.into(), me.into(), SIGUSR2.into()]);
+        assert_eq!(
+            w.call(RT_SIGTIMEDWAIT, &[DATA, 0, 0, 8]).0,
+            i64::from(SIGUSR2)
+        );
+        // A timeout: EAGAIN when the thread wakes at its time.
+        w.poke(
+            DATA + 0x40,
+            &[1u64.to_le_bytes(), 0u64.to_le_bytes()].concat(),
+        );
+        assert_eq!(
+            w.call(RT_SIGTIMEDWAIT, &[DATA, 0, DATA + 0x40, 8]).1,
+            Outcome::Block
+        );
+        assert_eq!(w.cell.threads.current().regs.gpr[0] as i64, -EAGAIN);
+        // A handled signal outside the set ends the wait with EINTR.
+        assert_eq!(w.call(RT_SIGTIMEDWAIT, &[DATA, 0, 0, 8]).1, Outcome::Block);
+        send(&mut w, other, me, SIGUSR1);
+        assert_eq!(waiting(&w, me).1, -EINTR);
+    }
+
+    #[test]
+    fn signals_ppoll_mask() {
+        let (mut w, me, other) = two_threads(0);
+        w.poke(DATA, &bit(SIGUSR1).to_le_bytes());
+        w.call(RT_SIGPROCMASK, &[0, DATA, 0, 8]);
+        assert_eq!(w.call(PIPE2, &[DATA + 0x100, 0]).0, 0);
+        let fd = u64::from(u32::from_le_bytes(
+            w.peek(DATA + 0x100, 4).try_into().unwrap(),
+        ));
+        w.poke(
+            DATA + 0x200,
+            &[fd.to_le_bytes()[..4].to_vec(), vec![1, 0, 0, 0]].concat(),
+        );
+        w.poke(DATA + 0x300, &0u64.to_le_bytes());
+        let pc = w.cell.regs().pc;
+        let ppoll = [DATA + 0x200, 1, 0, DATA + 0x300, 8];
+        assert_eq!(w.call(PPOLL, &ppoll).1, Outcome::Block);
+        w.cell.threads.current_mut().wait = Wait::Io { until: None };
+        let s = w.cell.signals.as_deref().unwrap();
+        assert_eq!(
+            (s.mask(me), s.thread(me).unwrap().saved),
+            (0, Some(bit(SIGUSR1)))
+        );
+        send(&mut w, other, me, SIGUSR1);
+        assert_eq!(waiting(&w, me), (Wait::Ready, -EINTR, pc));
+        assert!(w.cell.threads.make_current(me));
+        assert_eq!(w.deliver(), Delivered::Handler);
+        w.call(139, &[]);
+        assert_eq!(w.cell.signals.as_deref().unwrap().mask(me), bit(SIGUSR1));
+        // Pending and unblocked by the call's mask: EINTR at once.
+        w.call(TGKILL, &[w.cell.pid.into(), me.into(), SIGUSR1.into()]);
+        assert_eq!(w.call(PPOLL, &ppoll), (-EINTR, Outcome::Signal));
+        // A call that does not wait puts the mask back.
+        w.deliver();
+        w.call(139, &[]);
+        assert_eq!(
+            w.call(PPOLL, &[DATA + 0x200, 1, DATA + 0x380, DATA + 0x300, 8])
+                .0,
+            0
+        );
+        assert_eq!(w.cell.signals.as_deref().unwrap().mask(me), bit(SIGUSR1));
+        assert_eq!(
+            w.call(PPOLL, &[DATA + 0x200, 1, 0, DATA + 0x300, 4]).0,
+            -EINVAL
+        );
     }
 }

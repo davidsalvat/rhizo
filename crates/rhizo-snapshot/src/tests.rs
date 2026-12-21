@@ -1970,3 +1970,44 @@ fn what_a_suspend_still_copies() {
     space::destroy(pt, &mut mem, &mut frames);
     assert_eq!(frames.outstanding(), 0, "every frame back");
 }
+
+/// The AArch64 return page of signal handlers, at `USER_END`, is the
+/// kernel's: a snapshot leaves it out, and decodes (design D5 of
+/// `add-signals`).
+#[test]
+fn signals_return_page_is_not_captured() {
+    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(1024));
+    let cell = cell::<Aarch64>(&mut mem, &mut frames);
+    let capture = |mem: &mut FakePhysicalMemory, frames: &mut CountingFrames| {
+        Snapshot::capture::<Aarch64>(
+            Machine::Aarch64,
+            &cell,
+            &[],
+            &WxRanges::default(),
+            &Fs::new(),
+            &[],
+            &Handles::default(),
+            1000,
+            mem,
+            frames,
+            unshared,
+            false,
+        )
+    };
+    let without = capture(&mut mem, &mut frames);
+    let pt = PageTable::<Aarch64>::from_root(cell.root);
+    let page = frames.alloc().unwrap();
+    pt.map(
+        &mut mem,
+        &mut || frames.alloc(),
+        USER_END,
+        page,
+        PageSize::Small,
+        RX,
+    )
+    .unwrap();
+    let with = capture(&mut mem, &mut frames);
+    assert_eq!(with.pages(), without.pages());
+    assert_eq!(with, without);
+    assert!(Snapshot::from_bytes(with.export(&mem, crc32c), Machine::Aarch64, crc32c).is_ok());
+}

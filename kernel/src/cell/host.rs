@@ -130,6 +130,7 @@ impl Host {
                 timer: IdleTimer::new(),
                 on_cpu: [0; MAX_CPUS],
                 claimed: None,
+                pressure: park::Pressure::On,
             }),
             finished: Vec::new(),
             templates: Vec::new(),
@@ -195,12 +196,23 @@ impl Host {
     /// live: if it ended, even meanwhile on another CPU, its record is then
     /// in [`finished`](Self::finished).
     pub(super) fn take_cell(&mut self, id: u32) -> Option<(Box<Live>, Option<u64>)> {
+        self.take(id, true)
+    }
+
+    /// [`take_cell`](Self::take_cell) for a cell about to end: parked, it
+    /// stays so, as ending needs no tables (`park::release`).
+    pub(super) fn take_to_end(&mut self, id: u32) -> Option<(Box<Live>, Option<u64>)> {
+        self.take(id, false)
+    }
+
+    fn take(&mut self, id: u32, tables: bool) -> Option<(Box<Live>, Option<u64>)> {
         let (running, idle) = self.locked(|s| {
             // A parked cell gets its tables back first; short of memory it
             // stays parked and the operation finds no live cell.
-            if s.sched
-                .find_mut(id)
-                .is_some_and(|l| l.parked.is_some() && !park::unpark(l))
+            if tables
+                && s.sched
+                    .find_mut(id)
+                    .is_some_and(|l| l.parked.is_some() && !park::unpark(l))
             {
                 return (Err(0), 0);
             }

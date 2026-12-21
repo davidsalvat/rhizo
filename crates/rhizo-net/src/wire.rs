@@ -260,6 +260,8 @@ impl Net {
     /// Returns when it wants to run again (nanoseconds from now; 0 when it
     /// took all it may and more may wait), if it knows.
     pub fn poll_wire(&mut self, link: &mut dyn NetLink, now_ns: u64) -> Option<u64> {
+        self.wire.as_ref()?;
+        let starved = self.refill(now_ns);
         let wire = self.wire.as_mut()?;
         let now = instant(now_ns);
         let mut phy = Phy::new(link);
@@ -346,9 +348,15 @@ impl Net {
         if more {
             return Some(0);
         }
-        wire.iface
+        let delay = wire
+            .iface
             .poll_delay(now, &wire.sockets)
-            .map(|d| d.total_micros() * 1000)
+            .map(|d| d.total_micros() * 1000);
+        // A starved bucket is looked at again when it has a frame.
+        match (delay, starved) {
+            (Some(d), Some(s)) => Some(d.min(s)),
+            (d, s) => d.or(s),
+        }
     }
 
     /// Turns Nagle's algorithm off (`no_delay`) or on for wire socket `handle`.
@@ -652,6 +660,13 @@ impl Net {
         self.wire
             .as_ref()
             .is_some_and(|w| w.sockets.get::<udp::Socket>(handle).can_recv())
+    }
+
+    /// Whether connection `handle` has bytes received and not read.
+    pub(crate) fn wire_can_recv(&self, handle: SocketHandle) -> bool {
+        self.wire
+            .as_ref()
+            .is_some_and(|w| w.sockets.get::<tcp::Socket>(handle).can_recv())
     }
 
     /// Drops UDP socket `handle` from `smoltcp`.

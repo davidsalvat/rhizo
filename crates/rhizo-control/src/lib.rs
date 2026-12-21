@@ -450,6 +450,22 @@ impl Writer {
     fn limits(&mut self, l: &Limits) -> &mut Self {
         self.u64(l.memory).u64(l.cpu_ns).u32(l.sockets).u32(l.cells)
     }
+    fn budgets(&mut self, b: &Budgets) -> &mut Self {
+        let (mut set, mut conns, mut bps) = (0, 0, 0);
+        if let Some(net) = b.net {
+            set |= budget_bits::NET;
+            let net = net.unwrap_or(NetBudget::NONE);
+            (conns, bps) = (net.conns, net.bps);
+        }
+        let (mut action, mut ns) = (0, 0);
+        if let Some(deadline) = b.deadline {
+            set |= budget_bits::DEADLINE;
+            if let Some((left, on)) = deadline {
+                (action, ns) = (on as u8, left);
+            }
+        }
+        self.u8(set).u8(action).u16(0).u32(conns).u64(bps).u64(ns)
+    }
     fn accel_budget(&mut self, b: &AccelBudget) -> &mut Self {
         self.u64(b.mem).u64(b.kv_host).u32(b.time).u32(b.sessions)
     }
@@ -544,6 +560,36 @@ impl<'a> Reader<'a> {
             cpu_ns: self.u64()?,
             sockets: self.u32()?,
             cells: self.u32()?,
+        })
+    }
+    fn budgets(&mut self) -> Result<Budgets, Error> {
+        let (set, action, pad) = (self.u8()?, self.u8()?, self.u16()?);
+        let (conns, bps, ns) = (self.u32()?, self.u64()?, self.u64()?);
+        let (net, deadline) = (
+            set & budget_bits::NET != 0,
+            set & budget_bits::DEADLINE != 0,
+        );
+        let on = match action {
+            0 => None,
+            1 => Some(OnDeadline::Suspend),
+            2 => Some(OnDeadline::Kill),
+            _ => return Err(Error::Malformed),
+        };
+        // Unknown bits, padding, nothing set (absent is its encoding), a
+        // time without an action, and fields of a part not set.
+        if set & !(budget_bits::NET | budget_bits::DEADLINE) != 0
+            || pad != 0
+            || set == 0
+            || on.is_none() && ns != 0
+            || !net && (conns, bps) != (0, 0)
+            || !deadline && (action, ns) != (0, 0)
+        {
+            return Err(Error::Malformed);
+        }
+        let budget = NetBudget { bps, conns };
+        Ok(Budgets {
+            net: net.then_some((budget != NetBudget::NONE).then_some(budget)),
+            deadline: deadline.then_some(on.map(|on| (ns, on))),
         })
     }
     fn accel_budget(&mut self) -> Result<AccelBudget, Error> {
@@ -684,6 +730,56 @@ impl Default for Limits {
     fn default() -> Self {
         Self::NONE
     }
+}
+
+/// A cell's own network budget on the card (version 6, design D1 of
+/// `add-budgets-v2`): bytes per second in each direction and connections
+/// open; `u64::MAX` or `u32::MAX` is no limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetBudget {
+    pub bps: u64,
+    pub conns: u32,
+}
+
+impl NetBudget {
+    /// No limit: as a cell's own budget, the same as none (it shares its
+    /// owner's), and written as none.
+    pub const NONE: Self = Self {
+        bps: u64::MAX,
+        conns: u32::MAX,
+    };
+}
+
+/// What a cell's deadline does to its subtree when it expires (version 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnDeadline {
+    Suspend = 1,
+    Kill = 2,
+}
+
+/// Changes to a cell's own network budget and deadline on a `limits`
+/// request (version 6, design D7 of `add-budgets-v2`). `None`: unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Budgets {
+    /// `Some(None)`: no budget of its own (it shares its owner's).
+    pub net: Option<Option<NetBudget>>,
+    /// `Some(None)`: no deadline; `Some(Some((ns from now, action)))`
+    /// counted in live time.
+    pub deadline: Option<Option<(u64, OnDeadline)>>,
+}
+
+impl Budgets {
+    /// Nothing changed: the `limits` request has no record.
+    pub const NONE: Self = Self {
+        net: None,
+        deadline: None,
+    };
+}
+
+/// The bits of the `set` byte of a [`Budgets`] record.
+mod budget_bits {
+    pub const NET: u8 = 1;
+    pub const DEADLINE: u8 = 2;
 }
 
 /// The protocol an egress rule allows.
@@ -1035,8 +1131,14 @@ pub enum Request {
         egress: Egress,
         ceiling: Option<Egress>,
     },
-    /// Set a cell's limits, within its parent's free budget (version 4).
-    Limits { cell: u32, limits: Limits },
+    /// Set a cell's limits, within its parent's free budget (version 4),
+    /// and its own network budget and deadline (version 6, a trailing
+    /// record written only when `budgets` changes something).
+    Limits {
+        cell: u32,
+        limits: Limits,
+        budgets: Budgets,
+    },
     /// `request` from a client limited to `root`'s subtree (version 4,
     /// `rhizo scope`): the kernel refuses any target outside it, a move
     /// out of it, and widening. Never nested.
@@ -1382,8 +1484,18 @@ impl Request {
                 w.u32(*cell).egress(egress).ceiling(ceiling);
                 kind::POLICY
             }
-            Request::Limits { cell, limits } => {
+            Request::Limits {
+                cell,
+                limits,
+                budgets,
+            } => {
                 w.u32(*cell).limits(limits);
+                if *budgets != Budgets::NONE {
+                    if !v6 {
+                        return Err(Error::Version);
+                    }
+                    w.budgets(budgets);
+                }
                 kind::LIMITS
             }
             Request::Floor {
@@ -1646,6 +1758,11 @@ impl Request {
             kind::LIMITS => Request::Limits {
                 cell: r.u32()?,
                 limits: r.limits()?,
+                // Present only when it changes something: one encoding.
+                budgets: match v6 && !r.0.is_empty() {
+                    true => r.budgets()?,
+                    false => Budgets::NONE,
+                },
             },
             kind::PUBLISH => Request::Publish {
                 cell: r.u32()?,

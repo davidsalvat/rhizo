@@ -65,6 +65,18 @@ impl ChatTurn {
         };
         fields.next().is_none().then_some(turn)
     }
+
+    /// A turn the host timed at `total_ns`: the time outside the model,
+    /// then that time's two parts, outside the agent (the control channel
+    /// and waking the agent) and inside it.
+    pub fn split(&self, total_ns: u64) -> [u64; 3] {
+        let agent = self.agent_ns.saturating_sub(self.model_ns);
+        [
+            total_ns.saturating_sub(self.model_ns),
+            total_ns.saturating_sub(self.agent_ns),
+            agent,
+        ]
+    }
 }
 
 /// What the VM sent.
@@ -638,9 +650,13 @@ fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
     samples.extend(serial_probes(&mut vm)?);
     let cpython = crate::cpython::root().join("usr/bin/python3").exists();
     if cpython {
-        samples.push(("chat.turn_us", chat_turns(&mut vm, vmm, false)?));
+        let [turn, channel, agent] = chat_turns(&mut vm, vmm, false)?;
+        samples.push(("chat.turn_us", turn));
+        samples.push(("breakdown.chat.channel_us", channel));
+        samples.push(("breakdown.chat.agent_us", agent));
         python_module(&mut vm)?;
-        samples.push(("chat.static_turn_us", chat_turns(&mut vm, vmm, true)?));
+        let [turn, ..] = chat_turns(&mut vm, vmm, true)?;
+        samples.push(("chat.static_turn_us", turn));
     }
     let metric = |name: &str, unit: &str, mut values: Vec<f64>| {
         let runs = values.len();
@@ -1241,8 +1257,11 @@ const CHAT_TURNS: usize = 20;
 /// each turn timed from the host's `input` request to the agent's last line
 /// read back, less the time the agent waited for the model. The CPython
 /// agent, or the static one (design D6 of `add-cell-modules`), whose first
-/// turn adds module `python`.
-fn chat_turns(vm: &mut Vm, vmm: Vmm, fixed: bool) -> Result<Vec<f64>> {
+/// turn adds module `python`. Each turn also split in two: the host's time
+/// less the agent's own (the control channel both ways and waking the
+/// agent), and the agent's own less the model's (task 3.3 of
+/// `steady-workload-timings`).
+fn chat_turns(vm: &mut Vm, vmm: Vmm, fixed: bool) -> Result<[Vec<f64>; 3]> {
     let url = fake_model(vmm)?;
     let mut partial = Vec::new();
     let cell = if fixed {
@@ -1252,12 +1271,14 @@ fn chat_turns(vm: &mut Vm, vmm: Vmm, fixed: bool) -> Result<Vec<f64>> {
         while chat_line(vm, cell, &mut partial)? != CHAT_READY {}
         cell
     };
-    let mut samples = Vec::new();
+    let mut samples: [Vec<f64>; 3] = Default::default();
     for turn in 0..CHAT_TURNS {
         let t0 = Instant::now();
         let turn = chat_turn(vm, cell, &mut partial, turn)?;
         let total = t0.elapsed().as_nanos() as u64;
-        samples.push(total.saturating_sub(turn.model_ns) as f64 / 1e3);
+        for (s, ns) in samples.iter_mut().zip(turn.split(total)) {
+            s.push(ns as f64 / 1e3);
+        }
     }
     done(vm, &Request::Kill(cell))?;
     done(vm, &Request::Kill(cell))?;
@@ -2670,6 +2691,28 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo resume --tree` resumes them where they were",
             "the helpers running under the agent",
         )?;
+        // A save writes the limits as they are now, not as they were at
+        // the suspension (design D5 of `add-budgets-v2`).
+        let narrowed = detached(&["--mem", "32M"])?;
+        ok(&["suspend", &narrowed])?;
+        ok(&["policy", &narrowed, "--mem", "16M"])?;
+        let file = files.join("narrowed.rhz").to_string_lossy().into_owned();
+        ok(&["save", &narrowed, &file])?;
+        ok(&["kill", &narrowed])?;
+        let out = ok(&["load", &file])?;
+        let loaded = out
+            .split_once(" as suspended cell ")
+            .and_then(|(_, rest)| rest.split(' ').next())
+            .map(String::from)
+            .ok_or_else(|| fail("`rhizo load` names the cell", "`as suspended cell N`"))?;
+        ok(&["resume", &loaded])?;
+        let out = ok(&["ps", "--tree"])?;
+        must(
+            row(&out, &loaded, 0, &["mem 16M"]),
+            "a suspended cell's limits changed before `rhizo save` reach its file",
+            "`mem 16M` in the loaded cell's row",
+        )?;
+        ok(&["kill", &loaded])?;
         // Publishing templates (spec `control-plane`, design D21 of
         // `add-cell-hierarchy`): copies of a template placed in other
         // domains share its memory once it is published, and are full
@@ -3367,6 +3410,97 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "any:0.0.0.0/0:0-65535",
             ],
             "--builder: a builder is a root whose egress is the package proxy alone",
+        )?;
+        // Budgets v2 (decision 5 of `add-budgets-v2`): a cell run with
+        // `--egress full --net-rate` tries the card from its first
+        // instruction and reaches it only once its budget is set: the
+        // `limits` record comes before the `policy` that opens its egress.
+        let id_of = |out: &str| {
+            out.split("cell ")
+                .nth(1)
+                .and_then(|rest| rest.split(' ').next())
+                .filter(|id| id.parse::<u32>().is_ok())
+                .map(str::to_string)
+                .ok_or_else(|| fail("`rhizo run` names the cell", "`cell N started`"))
+        };
+        let out = ok(&[
+            "run",
+            "reach",
+            "--egress",
+            "full",
+            "--net-rate",
+            "1M",
+            "--net-conns",
+            "4",
+            "--",
+            "until",
+            &endpoint,
+        ])?;
+        must(
+            out.contains("C\n") && out.contains(" exited 0"),
+            "a cell run with `--egress full --net-rate` reaches the card",
+            "`C` (connected, perhaps after `D`) and `exited 0`",
+        )?;
+        // Records name the kernel's cell: the last `policy` line is this
+        // run's, and a `limits` line of the same cell comes before it.
+        let trail = ok(&["audit", "tail"])?;
+        let lines: Vec<&str> = trail.lines().collect();
+        fn kind_cell(l: &str) -> (Option<&str>, Option<&str>) {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let cell = w
+                .iter()
+                .position(|&x| x == "cell")
+                .and_then(|i| w.get(i + 1));
+            (w.get(2).copied(), cell.copied())
+        }
+        let policy = lines.iter().rposition(|l| kind_cell(l).0 == Some("policy"));
+        let limits_first = policy.is_some_and(|p| {
+            let cell = kind_cell(lines[p]).1;
+            lines[..p]
+                .iter()
+                .any(|l| kind_cell(l) == (Some("limits"), cell) && l.contains("NetBudget"))
+        });
+        must(
+            limits_first,
+            "`rhizo run` sets the budget before it opens the egress",
+            &format!("a `limits` line with the budget before the cell's `policy` line:\n{trail}"),
+        )?;
+        // Killed at its deadline, with an `expired` record.
+        let out = ok(&[
+            "run",
+            "idle",
+            "--detach",
+            "--deadline",
+            "1s",
+            "--on-deadline",
+            "kill",
+        ])?;
+        let doomed = id_of(&out)?;
+        thread::sleep(Duration::from_secs(1));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let killed = |out: &str| {
+            out.lines().any(|l| {
+                l.split_whitespace().next() == Some(doomed.as_str()) && l.contains("killed")
+            })
+        };
+        let out = loop {
+            let out = ok(&["ps"])?;
+            if killed(&out) || Instant::now() > deadline {
+                break out;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        must(
+            killed(&out),
+            "a cell run with `--deadline 1s --on-deadline kill` is killed at its deadline",
+            &format!("a `killed` line for cell {doomed}"),
+        )?;
+        let out = ok(&["audit", "tail", "--kind", "expired"])?;
+        must(
+            out.lines()
+                .any(|l| l.contains("expired") && l.contains(&format!("kill cell {doomed},"))),
+            "`rhizo audit tail` shows the expiry",
+            &format!("an `expired` line with `kill cell {doomed},`"),
         )?;
         // The agent, against the host's fake model.
         if crate::cpython::root().join("usr/bin/python3").exists() {
@@ -4197,5 +4331,18 @@ mod tests {
         ] {
             assert_eq!(ChatTurn::parse(other), None, "{other:?}");
         }
+    }
+
+    #[test]
+    fn a_chat_turn_splits_into_channel_and_agent() {
+        let turn = ChatTurn {
+            model_ns: 100,
+            agent_ns: 400,
+        };
+        // 1,000 timed by the host: 900 outside the model, of which 600
+        // outside the agent and 300 inside it.
+        assert_eq!(turn.split(1_000), [900, 600, 300]);
+        // A host's time below the agent's (clocks apart) is no time.
+        assert_eq!(turn.split(50), [0, 0, 300]);
     }
 }

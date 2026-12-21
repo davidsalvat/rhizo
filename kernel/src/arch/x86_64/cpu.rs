@@ -429,6 +429,9 @@ fn load_idt() {
             };
             idt[vector] = IdtEntry::interrupt_gate(stub, ist);
         }
+        // `int3` in cell code raises `#BP` (then `SIGTRAP`, as on Linux),
+        // not `#GP`: its gate is open to ring 3.
+        idt[3].attributes |= 3 << 5;
         // SAFETY: as above, four more stubs (timer, wake-up, sampling and spurious
         // vectors).
         let [timer, wake, sample, spurious] = unsafe { *core::ptr::addr_of!(rhizo_isr_device) };

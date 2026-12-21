@@ -44,6 +44,7 @@ pub mod errno {
     pub const EFAULT: i64 = 14;
     pub const EINVAL: i64 = 22;
     pub const ESRCH: i64 = 3;
+    pub const EINTR: i64 = 4;
     pub const ENODEV: i64 = 19;
     pub const ENOTTY: i64 = 25;
     pub const ESPIPE: i64 = 29;
@@ -92,6 +93,7 @@ enum Sys {
     Getrandom,
     RtSigaction,
     RtSigprocmask,
+    RtSigreturn,
     Ioctl,
     ArchPrctl,
     SchedYield,
@@ -112,6 +114,9 @@ enum Sys {
     Fchmodat,
     Sigaltstack,
     RtSigpending,
+    RtSigsuspend,
+    RtSigtimedwait,
+    Pause,
     Kill,
     Tkill,
     Tgkill,
@@ -194,6 +199,8 @@ enum Sys {
 }
 
 impl Arch {
+    // Inlined into the call path, where `nr` is decoded once per call.
+    #[inline(always)]
     fn decode(self, nr: u64) -> Option<Sys> {
         use Sys::*;
         Some(match (self, nr) {
@@ -206,6 +213,7 @@ impl Arch {
             (Arch::Aarch64, 113) | (Arch::X86_64, 228) => ClockGettime,
             (Arch::Aarch64, 134) | (Arch::X86_64, 13) => RtSigaction,
             (Arch::Aarch64, 135) | (Arch::X86_64, 14) => RtSigprocmask,
+            (Arch::Aarch64, 139) | (Arch::X86_64, 15) => RtSigreturn,
             (Arch::Aarch64, 160) | (Arch::X86_64, 63) => Uname,
             (Arch::Aarch64, 172) | (Arch::X86_64, 39) => Getpid,
             (Arch::Aarch64, 178) | (Arch::X86_64, 186) => Gettid,
@@ -230,6 +238,9 @@ impl Arch {
             (Arch::Aarch64, 53) | (Arch::X86_64, 268) => Fchmodat,
             (Arch::Aarch64, 132) | (Arch::X86_64, 131) => Sigaltstack,
             (Arch::Aarch64, 136) | (Arch::X86_64, 127) => RtSigpending,
+            (Arch::Aarch64, 133) | (Arch::X86_64, 130) => RtSigsuspend,
+            (Arch::Aarch64, 137) | (Arch::X86_64, 128) => RtSigtimedwait,
+            (Arch::X86_64, 34) => Pause,
             (Arch::Aarch64, 129) | (Arch::X86_64, 62) => Kill,
             (Arch::Aarch64, 130) | (Arch::X86_64, 200) => Tkill,
             (Arch::Aarch64, 131) | (Arch::X86_64, 234) => Tgkill,
@@ -408,6 +419,15 @@ pub trait Services: Console {
     fn save_fp(&mut self, fp: &mut FpState) {
         let _ = fp;
     }
+    /// The calling thread's FP/SIMD state in memory replaced the CPU's copy
+    /// (`rt_sigreturn`): the CPU's registers no longer hold it.
+    fn fp_replaced(&mut self) {}
+    /// The frame of the AArch64 return page (design D5 of `add-signals`),
+    /// with a reference for the mapping that takes it; `None` if there is
+    /// none.
+    fn return_page(&mut self) -> Option<u64> {
+        None
+    }
     /// Cell `cell`'s call was refused `proto` to `ip`:`port` by its egress
     /// policy or the host's deny floor (`EACCES`): the kernel audits it
     /// (design D7 and D18 of `add-cell-hierarchy`).
@@ -437,11 +457,19 @@ pub enum Outcome {
     /// The cell exited with this status (0–255).
     Exit(i32),
     /// Return to the cell once the kernel delivered the signals now
-    /// deliverable to its threads (change `add-signals`, design D4).
+    /// deliverable to its threads ([`Abi::deliver`]; change `add-signals`,
+    /// design D4). The thread's FP/SIMD state may have changed in memory.
     Signal,
+    /// The cell ends by this signal's default action (design D7).
+    Signaled(u8),
 }
 
+pub use signals::Delivered;
+
 pub use rhizo_cell::memory::NoPager;
+
+/// A write's result on a broken pipe, matched in the dispatch.
+const EPIPE_RESULT: i64 = -EPIPE;
 
 /// Wakes the threads of `cell` waiting on descriptors if its pipes, event
 /// counters or `epoll` instances `changed` (kept off the common path).
@@ -693,6 +721,43 @@ impl Abi {
         }
     }
 
+    /// Delivers the signals `cell`'s current thread can take now (change
+    /// `add-signals`, design D4): handlers entered, one frame on another,
+    /// or the cell ends by a default action.
+    pub fn deliver<F, M, T, A, S>(
+        &mut self,
+        cell: &mut Cell,
+        cx: &mut Context<'_, F, M, T, A, S>,
+    ) -> Delivered
+    where
+        F: EntryFormat,
+        M: PhysicalMemory,
+        A: Frames,
+        S: Services,
+    {
+        signals::deliver(cell, cx, self.arch)
+    }
+
+    /// A fault of `cell`'s current thread that the kernel does not resolve
+    /// raised `sig` with `info` (`esr`: the AArch64 syndrome; change
+    /// `add-signals`, design D7): its handler is entered, or the cell ends.
+    pub fn fault<F, M, T, A, S>(
+        &mut self,
+        cell: &mut Cell,
+        cx: &mut Context<'_, F, M, T, A, S>,
+        sig: u8,
+        info: rhizo_cell::signals::Info,
+        esr: Option<u64>,
+    ) -> Delivered
+    where
+        F: EntryFormat,
+        M: PhysicalMemory,
+        A: Frames,
+        S: Services,
+    {
+        signals::fault(cell, cx, self.arch, sig, info, esr)
+    }
+
     /// Runs the system call saved in `cell`'s registers and stores its result
     /// there.
     pub fn handle<F, M, T, A, S>(
@@ -731,8 +796,14 @@ impl Abi {
                 Ok(args) => threads::clone(cell, cx, args),
                 Err(e) => e,
             },
-            Some(Sys::Write) => files::write(cx, cell.id, a[0], a[1], a[2], None),
-            Some(Sys::Writev) => writev(cx, cell.id, a[0], a[1], a[2], false),
+            Some(Sys::Write) => match files::write(cx, cell.id, a[0], a[1], a[2], None) {
+                EPIPE_RESULT => return signals::broken_pipe(cell, cx, a[0], 0),
+                r => r,
+            },
+            Some(Sys::Writev) => match writev(cx, cell.id, a[0], a[1], a[2], false) {
+                EPIPE_RESULT => return signals::broken_pipe(cell, cx, a[0], 0),
+                r => r,
+            },
             Some(Sys::Readv) => writev(cx, cell.id, a[0], a[1], a[2], true),
             Some(Sys::Pipe2) => poll::pipe2(cx, a[0], a[1]),
             Some(Sys::Pipe) => poll::pipe2(cx, a[0], 0),
@@ -742,16 +813,28 @@ impl Abi {
                 let ms = a[2] as i32;
                 poll::poll(cx, a[0], a[1], (ms >= 0).then(|| ms as u64 * 1_000_000))
             }
-            Some(Sys::Ppoll) => match poll::timespec_timeout(cx, a[2]) {
-                Ok(timeout) => poll::poll(cx, a[0], a[1], timeout),
-                Err(e) => e,
+            Some(Sys::Ppoll) => match signals::masked(cell, cx, a[3], a[4], |cx| {
+                match poll::timespec_timeout(cx, a[2]) {
+                    Ok(timeout) => poll::poll(cx, a[0], a[1], timeout),
+                    Err(e) => e,
+                }
+            }) {
+                Ok(r) => r,
+                Err(interrupted) => return interrupted,
             },
             Some(Sys::EpollCreate1) => poll::epoll_create(cx, a[0]),
             Some(Sys::EpollCreate) if (a[0] as i32) <= 0 => -EINVAL,
             Some(Sys::EpollCreate) => poll::epoll_create(cx, 0),
             Some(Sys::EpollCtl) => poll::epoll_ctl(cx, self.arch, a[0], a[1], a[2], a[3]),
-            Some(Sys::EpollWait | Sys::EpollPwait) => {
-                poll::epoll_wait(cx, self.arch, a[0], a[1], a[2], a[3])
+            Some(Sys::EpollWait) => poll::epoll_wait(cx, self.arch, a[0], a[1], a[2], a[3]),
+            Some(Sys::EpollPwait) => {
+                let arch = self.arch;
+                match signals::masked(cell, cx, a[4], a[5], |cx| {
+                    poll::epoll_wait(cx, arch, a[0], a[1], a[2], a[3])
+                }) {
+                    Ok(r) => r,
+                    Err(interrupted) => return interrupted,
+                }
             }
             // Sockets belong to the cell's own network (design D5 of
             // `add-cell-hierarchy`).
@@ -769,11 +852,17 @@ impl Abi {
             }
             Some(Sys::Getsockname) => sockets::name(cx, a[0], a[1], a[2], false),
             Some(Sys::Getpeername) => sockets::name(cx, a[0], a[1], a[2], true),
-            Some(Sys::Sendto) => self.with_ports(cell, cx, |cx| sockets::sendto(cx, a)),
+            Some(Sys::Sendto) => match self.with_ports(cell, cx, |cx| sockets::sendto(cx, a)) {
+                EPIPE_RESULT => return signals::broken_pipe(cell, cx, a[0], a[3]),
+                r => r,
+            },
             Some(Sys::Recvfrom) => sockets::recvfrom(cx, a),
             Some(Sys::Sendmsg) => {
                 let id = cell.id;
-                self.with_ports(cell, cx, |cx| sockets::sendmsg(cx, id, a[0], a[1], a[2]))
+                match self.with_ports(cell, cx, |cx| sockets::sendmsg(cx, id, a[0], a[1], a[2])) {
+                    EPIPE_RESULT => return signals::broken_pipe(cell, cx, a[0], a[2]),
+                    r => r,
+                }
             }
             Some(Sys::Recvmsg) => sockets::recvmsg(cx, cell.id, a[0], a[1], a[2]),
             Some(Sys::Shutdown) => sockets::shutdown(cx, a[0], a[1]),
@@ -803,10 +892,16 @@ impl Abi {
             Some(Sys::Getrandom) => getrandom(cx, a[0], a[1]),
             Some(Sys::RtSigaction) => signals::rt_sigaction(cell, cx, self.arch == Arch::X86_64, a),
             Some(Sys::RtSigprocmask) => return signals::rt_sigprocmask(cell, cx, a),
+            Some(Sys::RtSigreturn) => return signals::rt_sigreturn(cell, cx, self.arch),
             Some(Sys::RtSigpending) => signals::rt_sigpending(cell, cx, a[0], a[1]),
-            Some(Sys::Kill) => return signals::kill(cell, cx, a[0], a[1]),
-            Some(Sys::Tkill) => return signals::tgkill(cell, cx, None, a[0], a[1]),
-            Some(Sys::Tgkill) => return signals::tgkill(cell, cx, Some(a[0]), a[1], a[2]),
+            Some(Sys::Kill) => return signals::kill(cell, cx, self.arch, a[0], a[1]),
+            Some(Sys::Tkill) => return signals::tgkill(cell, cx, self.arch, None, a[0], a[1]),
+            Some(Sys::Tgkill) => {
+                return signals::tgkill(cell, cx, self.arch, Some(a[0]), a[1], a[2]);
+            }
+            Some(Sys::RtSigsuspend) => return signals::suspend(cell, cx, a[0], a[1]),
+            Some(Sys::Pause) => return signals::suspend(cell, cx, 0, 0),
+            Some(Sys::RtSigtimedwait) => return signals::rt_sigtimedwait(cell, cx, a),
             Some(Sys::Ioctl) => files::ioctl(cx, a[0], a[1], a[2]),
             Some(Sys::ArchPrctl) => arch_prctl(cell, cx, a[0], a[1]),
             Some(Sys::Mprotect) => mprotect(cell, cx, a[0], a[1], a[2]),
@@ -898,30 +993,26 @@ impl Abi {
                 return Outcome::Yield;
             }
             Some(Sys::Nanosleep) => match sleep_until(cx, 1, 0, a[0]) {
-                Ok(until) => return sleep(cell, until),
+                Ok(until) => return signals::sleep(cell, cx, until, a[1]),
                 Err(e) => e,
             },
-            Some(sys @ (Sys::Select | Sys::Pselect6)) if a[0] != 0 => {
-                let timeout = if sys == Sys::Select {
-                    poll::timeval_timeout(cx, a[4])
-                } else {
-                    poll::timespec_timeout(cx, a[4])
-                };
-                match timeout {
-                    Ok(timeout) => poll::select(cx, a, timeout),
-                    Err(e) => e,
-                }
-            }
+            Some(Sys::Select) if a[0] != 0 => match poll::timeval_timeout(cx, a[4]) {
+                Ok(timeout) => poll::select(cx, a, timeout),
+                Err(e) => e,
+            },
             // Without descriptors, `select` is a sleep (how MicroPython's
             // `time.sleep` waits).
-            Some(sys @ (Sys::Select | Sys::Pselect6)) => {
-                match select_sleep(cx, a[4], sys == Sys::Select) {
-                    Ok(until) => return sleep(cell, until),
-                    Err(e) => e,
-                }
-            }
+            Some(Sys::Select) => match select_sleep(cx, a[4], true) {
+                Ok(until) => return signals::sleep(cell, cx, until, 0),
+                Err(e) => e,
+            },
+            Some(Sys::Pselect6) => match signals::pselect6(cell, cx, a) {
+                Ok(r) => r,
+                Err(out) => return out,
+            },
             Some(Sys::ClockNanosleep) => match sleep_until(cx, a[0], a[1], a[2]) {
-                Ok(until) => return sleep(cell, until),
+                // An absolute sleep leaves no time to tell.
+                Ok(until) => return signals::sleep(cell, cx, until, (a[1] & 1 == 0) as u64 * a[3]),
                 Err(e) => e,
             },
             None => {
@@ -991,14 +1082,6 @@ impl Abi {
         *word |= 1 << (bit % 64);
         out.log(format_args!("cell {cell}: unimplemented syscall {nr}"));
     }
-}
-
-/// The calling thread sleeps until monotonic time `until`; the call
-/// returns 0.
-fn sleep(cell: &mut Cell, until: u64) -> Outcome {
-    cell.regs_mut().gpr[0] = 0;
-    cell.threads.block(Wait::Sleep(until));
-    Outcome::Block
 }
 
 /// `writev`, or `readv` with `read`.

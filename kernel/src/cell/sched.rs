@@ -47,6 +47,8 @@ pub(super) struct Shared {
     pub(super) on_cpu: [u32; MAX_CPUS],
     /// The cell [`CLAIM`] names, given back by the last CPU that ran it.
     pub(super) claimed: Option<Box<Live>>,
+    /// Parking under memory pressure (design D4 of `park-idle-cells`).
+    pub(super) pressure: park::Pressure,
 }
 
 /// The cell a host operation waits for while a CPU runs it (0: none): the
@@ -429,6 +431,7 @@ fn charge(s: &mut Shared, cpu: usize, id: u32) {
 /// waiting on descriptors waits for a socket it looked at to change (design
 /// D2 of `add-socket-wait-queues`).
 pub(super) fn file(s: &mut Shared, cpu: Option<usize>, mut live: Box<Live>) {
+    let id = live.cell.id;
     nudge(s, &mut live);
     if cpu.is_none() {
         // New to the scheduler (forked, resumed, woken by the host), it is
@@ -451,6 +454,9 @@ pub(super) fn file(s: &mut Shared, cpu: Option<usize>, mut live: Box<Live>) {
         let wake = live.cell.threads.wake_at().unwrap_or(u64::MAX);
         live.ready = Ready::event(if wake == u64::MAX { 0 } else { wake });
         sched.sleep(live, wake);
+    }
+    if memory::LOW.load(Ordering::Relaxed) {
+        park::relieve(s, id);
     }
 }
 

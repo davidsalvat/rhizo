@@ -40,6 +40,9 @@
 
 extern crate alloc;
 
+mod budget;
+use budget::Budgets;
+pub use budget::{Budget, Dir};
 mod endpoints;
 pub use endpoints::Request;
 mod record;
@@ -152,6 +155,9 @@ pub enum Error {
     /// The cell's egress policy or the host's deny floor forbids the
     /// destination (`EACCES`, as Landlock: "denied", not "no route").
     Access,
+    /// The cell's network budget has all its connections through the card
+    /// open (`ENOBUFS`).
+    NoBufs,
 }
 
 impl Error {
@@ -171,6 +177,7 @@ impl Error {
             Error::AddrNotAvail => 99,
             Error::NetUnreach => 101,
             Error::ConnReset => 104,
+            Error::NoBufs => 105,
             Error::IsConn => 106,
             Error::NotConn => 107,
             Error::ConnRefused => 111,
@@ -411,6 +418,8 @@ pub struct Net {
     woken: Vec<u32>,
     /// The egress policies of the networks that have one but `None`.
     policies: Vec<(u32, Egress)>,
+    /// The network budgets on the card (module `budget`).
+    budgets: Budgets,
     /// The host's deny floor beyond the card's gateway and name servers,
     /// and the destinations carved out of it.
     floor: Vec<Rule>,
@@ -531,6 +540,7 @@ impl Net {
             woken: Vec::new(),
             looked: RefCell::new(Vec::new()),
             policies: Vec::new(),
+            budgets: Budgets::new(),
             floor: Vec::new(),
             carved: Vec::new(),
             index: Vec::new(),
@@ -586,6 +596,7 @@ impl Net {
     pub fn drop_network(&mut self, net: u32) {
         self.policies.retain(|(n, _)| *n != net);
         self.builders.retain(|&n| n != net);
+        self.drop_budget(net);
     }
 
     /// The cell of network `old` was resumed as `new`: its policy follows
@@ -595,6 +606,7 @@ impl Net {
         if let Some((n, _)) = self.policies.iter_mut().find(|(n, _)| *n == old) {
             *n = new;
         }
+        self.rename_budget(old, new);
     }
 
     /// Whether a network has a policy other than `None`.
@@ -1291,8 +1303,10 @@ impl Net {
             return Ok(());
         }
         self.settle(h);
+        let full = self.conns_full(self.get(h)?.net);
         let s = self.get_mut(h)?;
         match &mut s.state {
+            State::Open if full => Err(Error::NoBufs),
             State::Open => self.wire_connect(h, ip, port),
             State::Wire {
                 ever_open, report, ..
@@ -1390,11 +1404,21 @@ impl Net {
                     handle, ever_open, ..
                 },
             ) => {
-                return if ever_open {
-                    self.wire_send(handle, data)
-                } else {
-                    Err(Error::Again)
+                if !ever_open {
+                    return Err(Error::Again);
+                }
+                let net = s.net;
+                let data = match self.tokens(net, Dir::Out) {
+                    None => data,
+                    Some(..=0) => {
+                        self.starve(net, Dir::Out);
+                        return Err(Error::Again);
+                    }
+                    Some(t) => &data[..data.len().min(t as usize)],
                 };
+                let n = self.wire_send(handle, data)?;
+                self.charge(net, Dir::Out, n);
+                return Ok(n);
             }
             _ => return Err(Error::NotConn),
         };
@@ -1428,9 +1452,15 @@ impl Net {
             if !self.allows(s.net, Proto::Udp, ip, port) {
                 return Err(self.deny(Proto::Udp, ip, port));
             }
+            let net = s.net;
             self.went_out();
+            if !self.datagram_fits(net, Dir::Out, data.len()) {
+                self.starve(net, Dir::Out);
+                return Err(Error::Again);
+            }
             self.autobind(h, ANY)?;
             self.wire_send_to(h, data, ip, port)?;
+            self.charge(net, Dir::Out, data.len());
             return Ok(data.len());
         }
         self.autobind(h, ANY)?;
@@ -1484,10 +1514,20 @@ impl Net {
                 self.drop_denied(h);
             }
             let s = self.get_mut(h)?;
+            let net = s.net;
             if let Some(udp) = s.udp
-                && let Some(got) = self.wire_recv_from(udp, len, peek, take)
+                && self.wire_udp_ready(udp)
             {
-                return Ok(got);
+                if !self.datagram_in_fits(net) {
+                    self.starve(net, Dir::In);
+                    return Err(Error::Again);
+                }
+                if let Some(got) = self.wire_recv_from(udp, len, peek, take) {
+                    if !peek {
+                        self.charge(net, Dir::In, got.full);
+                    }
+                    return Ok(got);
+                }
             }
             return Err(Error::Again);
         }
@@ -1539,13 +1579,27 @@ impl Net {
                     handle, ever_open, ..
                 },
             ) => {
-                let shut = s.shut_rd;
+                let (shut, net) = (s.shut_rd, s.net);
                 let len = if !ever_open {
                     return Err(Error::Again);
                 } else if shut {
                     0
                 } else {
-                    self.wire_recv(handle, len, peek, take)?
+                    let most = match self.tokens(net, Dir::In) {
+                        None => len,
+                        // What is left of a peer that closed is still
+                        // read as the end of file.
+                        Some(..=0) if self.wire_can_recv(handle) => {
+                            self.starve(net, Dir::In);
+                            return Err(Error::Again);
+                        }
+                        Some(t) => len.min(t.max(0) as usize),
+                    };
+                    let n = self.wire_recv(handle, most, peek, take)?;
+                    if !peek {
+                        self.charge(net, Dir::In, n);
+                    }
+                    n
                 };
                 return Ok(Received {
                     len,
@@ -1635,7 +1689,8 @@ impl Net {
         };
         match &s.state {
             State::Open if s.ty == Type::Dgram => {
-                let wire = s.udp.is_some_and(|u| self.wire_udp_ready(u));
+                let wire =
+                    s.udp.is_some_and(|u| self.wire_udp_ready(u)) && self.datagram_in_fits(s.net);
                 OUT | if s.dgrams.is_empty() && !s.shut_rd && !wire {
                     0
                 } else {
@@ -1645,7 +1700,10 @@ impl Net {
             &State::Wire { handle, .. } => match self.wire_progress(handle) {
                 Progress::Connecting => 0,
                 Progress::Failed => IN | OUT | HUP | RDHUP | ERR,
-                Progress::Open => self.wire_poll(handle) | if s.shut_rd { IN } else { 0 },
+                Progress::Open => {
+                    self.budget_events(s.net, self.wire_poll(handle))
+                        | if s.shut_rd { IN } else { 0 }
+                }
             },
             State::Open => OUT | HUP,
             State::Listening { queue, .. } => {
@@ -1947,6 +2005,8 @@ fn siphash24(key: [u64; 2], m: u64) -> u64 {
     v[0] ^ v[1] ^ v[2] ^ v[3]
 }
 
+#[cfg(test)]
+mod budget_tests;
 #[cfg(test)]
 mod endpoint_tests;
 #[cfg(test)]

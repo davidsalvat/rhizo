@@ -600,3 +600,60 @@ Phase 1 (tasks 1.1 to 1.4):
 - `Outcome::Signal` is returned when a call made a signal deliverable.
   The kernel resumes the cell on it like `Resume` until task 2.1 adds
   delivery and wires `rt_sigreturn` to `frame::restore`.
+
+Task 2.1:
+
+- The AArch64 return page is filled at the first delivery that needs it,
+  not at boot, and is mapped into a cell when the cell first enters a
+  handler without `SA_RESTORER`, not at its `rt_sigaction` (D5). A cell
+  that installs handlers but never receives a signal, such as CPython's
+  template, gets no page, so its snapshot and copies are unchanged.
+  Snapshot capture skips the page and a resumed cell maps it again at
+  its next delivery. A native fork shares it as it shares any other
+  page. The frame is kept like a page-cache frame, so no cell's memory
+  quota pays for it.
+- The random-calls test cell (`cells/src/bin/fuzz.rs`) no longer makes
+  the calls that send signals, wait for them, or return from a handler.
+  Signals are now delivered, and a signal with its default action ends
+  the cell. That test cell already skips calls that would end it. Task
+  2.5 adds a random-calls test with handlers installed.
+
+Task 2.2:
+
+- x86_64 sets `CR0.AM` on every CPU, as Linux does, so cell code that
+  sets `EFLAGS.AC` gets `#AC` and then `SIGBUS` for an access off its
+  alignment. QEMU's TCG never checks alignment, so the test program
+  checks `SIGBUS` on x86_64 only when the CPU raised `#AC` (with KVM). On
+  AArch64 it uses an exclusive load across a 16-byte boundary, which
+  faults on every CPU, `FEAT_LSE2` included.
+- The x86_64 `#BP` gate is open to ring 3, as on Linux. Before this,
+  `int3` in cell code raised `#GP` and so `SIGSEGV`; now it raises
+  `SIGTRAP`.
+- A fault on a CPU of a gang enters its handler under the cell lock, then
+  the thread's turn starts again so its FP/SIMD state is loaded, as after
+  a delivery at its turn.
+- The CPython test cell has no `ctypes`, so the `faulthandler` check
+  reads address 0 with `faulthandler._read_null()`. The cell ends with
+  `Ending::Signal(11)`: `faulthandler` restores the default action and
+  raises the signal again.
+
+Task 2.3:
+
+- A signal sent to the cell ends another thread's wait only when the
+  sender blocks it. Otherwise the sender takes it, as D4 chooses the
+  current thread first. A signal sent to a thread ends that thread's wait.
+- With `SA_RESTART`, these calls are made again: `read`, `readv`, `write`,
+  `writev`, `pread64`, `pwrite64`, `recvfrom`, `recvmsg`, `sendto`,
+  `sendmsg`, `accept` and `accept4`. Every other call waiting on
+  descriptors returns `EINTR`, `connect` included.
+- `ppoll`, `pselect6`, `epoll_pwait`, `rt_sigsuspend` and
+  `rt_sigtimedwait` return `EINTR` at once, without polling, when a
+  handled signal they unblock is already pending.
+- A sleep with no deadline (`Wait::Sleep(u64::MAX)`) reports none to the
+  scheduler. Instantiating a template does not end it, unlike a sleep
+  with a deadline.
+- When a thread runs again, the wait it was in is over. Its saved mask
+  comes back then, unless a handler's frame took it.
+- The test program checks `si_pid` rather than `si_code` for a signal
+  sent with `pthread_kill`. The Linux host that checks it reported
+  `SI_USER`, where Rhizo gives `SI_TKILL`.

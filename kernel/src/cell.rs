@@ -45,6 +45,7 @@ mod agent;
 mod asks;
 #[cfg(feature = "bench-cell")]
 mod bench;
+mod budgets;
 mod children;
 mod cpu;
 mod fault;
@@ -67,6 +68,7 @@ mod publish;
 mod sched;
 mod services;
 mod shares;
+mod signals;
 mod slice;
 mod snapshot;
 mod sockets;
@@ -85,6 +87,8 @@ pub use asks::wire_egress;
 use asks::{ASKED, asked};
 #[cfg(feature = "bench-cell")]
 pub use bench::*;
+#[cfg(feature = "control")]
+pub use budgets::deadline_due;
 use cpu::seen;
 use fault::*;
 pub use files::*;
@@ -134,6 +138,11 @@ pub enum Ending {
     Suspended,
     /// It used up its CPU time quota (spec `isolation`).
     OutOfCpu,
+    /// A signal's default action ended it (change `add-signals`, design
+    /// D7): its number, 1 to 64. An `i32` as in `Exit`: with the two the
+    /// same, the scheduler's paths count fewer instructions than with a
+    /// `u8` (`cell.switch_insns`).
+    Signal(i32),
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);

@@ -9,7 +9,19 @@
 //! - `take N ADDR:PORT`: starts N connections to ADDR:PORT through the
 //!   network card and binds N sockets to ephemeral ports, closing each,
 //!   prints `holding` and sleeps until the host wakes it (a neighbour that
-//!   uses card and loopback ports while another cell watches its own).
+//!   uses card and loopback ports while another cell watches its own);
+//! - `conns N ADDR:PORT`: opens N TCP connections to ADDR:PORT and keeps
+//!   them, printing one letter each as above or `N` for `ENOBUFS` (its
+//!   network budget's connections are all open, change `add-budgets-v2`);
+//!   then, if the last one got `ENOBUFS`, closes the first and connects
+//!   again, retrying for up to five seconds while `ENOBUFS` lasts (the
+//!   card may take a moment to forget the closed one), prints that
+//!   letter; then a newline, and sleeps until it is ended;
+//! - `until ADDR:PORT`: connects to ADDR:PORT from its first instruction,
+//!   again every millisecond while the connection is denied, for up to
+//!   ten seconds; prints `D` if it was ever denied, then the last
+//!   attempt's letter and a newline (a cell whose egress opens once its
+//!   network budget is set, decision 5 of `add-budgets-v2`).
 //!
 //! Never run on Linux.
 #![no_std]
@@ -20,6 +32,7 @@ use rhizo_cells::{arg, check, loopback, nr, number, print, sleep_ns, syscall, tc
 const SOCK_NONBLOCK: usize = 0x800;
 const EACCES: isize = -13;
 const EINPROGRESS: isize = -115;
+const ENOBUFS: isize = -105;
 
 /// A `sockaddr_in` for `ADDR:PORT`, as written in `text`.
 fn address(text: &[u8]) -> [u8; 16] {
@@ -52,6 +65,76 @@ fn try_connect(addr: &[u8; 16]) -> u8 {
     }
 }
 
+/// Connects a new socket to `addr`: the socket if connected, and its
+/// letter as [`try_connect`] says it, `N` for `ENOBUFS`.
+fn open(addr: &[u8; 16]) -> (Option<usize>, u8) {
+    let s = tcp_socket(0);
+    check(s >= 0, "socket");
+    let r = syscall(
+        nr::CONNECT,
+        [s as usize, addr.as_ptr() as usize, 16, 0, 0, 0],
+    );
+    if r == 0 {
+        return (Some(s as usize), b'C');
+    }
+    close(s as usize);
+    let said = match r {
+        EACCES => b'D',
+        ENOBUFS => b'N',
+        _ => b'R',
+    };
+    (None, said)
+}
+
+fn conns(n: usize, addr: &[u8; 16]) {
+    let mut held = [0usize; 15];
+    let mut said = [0u8; 17];
+    check(n < held.len(), "at most 14 connections");
+    let mut kept = 0;
+    for letter in &mut said[..n] {
+        let (s, l) = open(addr);
+        *letter = l;
+        if let Some(s) = s {
+            held[kept] = s;
+            kept += 1;
+        }
+    }
+    let mut end = n;
+    if n > 0 && said[n - 1] == b'N' && kept > 0 {
+        close(held[0]);
+        let mut l = b'N';
+        for _ in 0..500 {
+            l = open(addr).1;
+            if l != b'N' {
+                break;
+            }
+            sleep_ns(10_000_000);
+        }
+        said[end] = l;
+        end += 1;
+    }
+    said[end] = b'\n';
+    print(&said[..=end]);
+    sleep_ns(3_600_000_000_000);
+}
+
+fn until(addr: &[u8; 16]) {
+    let mut denied = false;
+    let mut l = try_connect(addr);
+    for _ in 0..10_000 {
+        if l != b'D' {
+            break;
+        }
+        denied = true;
+        sleep_ns(1_000_000);
+        l = try_connect(addr);
+    }
+    if denied {
+        print(b"D");
+    }
+    print(&[l, b'\n']);
+}
+
 fn take(n: usize, addr: &[u8; 16]) {
     for _ in 0..n {
         let s = tcp_socket(SOCK_NONBLOCK);
@@ -76,6 +159,17 @@ fn take(n: usize, addr: &[u8; 16]) {
 fn main() -> i32 {
     if arg(1) == Some(b"take") {
         take(
+            arg(2).map_or(0, number),
+            &address(arg(3).unwrap_or_default()),
+        );
+        return 0;
+    }
+    if arg(1) == Some(b"until") {
+        until(&address(arg(2).unwrap_or_default()));
+        return 0;
+    }
+    if arg(1) == Some(b"conns") {
+        conns(
             arg(2).map_or(0, number),
             &address(arg(3).unwrap_or_default()),
         );

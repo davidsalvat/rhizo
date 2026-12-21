@@ -21,6 +21,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(parked_cells_give_their_memory_back),
     ktest_case!(freed_blocks_are_reported_once),
     ktest_case!(a_reported_block_is_allocated_again),
+    ktest_case!(pressure_parks_waiting_cells_before_refusing),
 ];
 
 /// Memory that is not leaked: frames free in the allocator plus frames the
@@ -543,4 +544,69 @@ fn a_reported_block_is_allocated_again() {
     ballast_runs(b"8");
     let again = crate::balloon::report();
     assert!(again >= 4, "{again} blocks reportable again");
+}
+
+/// Spec `snapshots`, "Parking under memory pressure": with memory held down
+/// to 12 MiB above what cells may not take, copies of a sleeping cell
+/// forked until the kernel refuses memory to one. Parked under pressure,
+/// at least three times as many fit as with parking off, and every one
+/// still wakes on its deadline, given memory back, and ends as a live one.
+/// Their sleep is twenty times what filling memory without parking took,
+/// so that none wakes while memory is still full, on a loaded host too.
+fn pressure_parks_waiting_cells_before_refusing() {
+    const ROOM: u64 = 12 << 20;
+    let before = memory_balance();
+    // The frames held are listed in themselves: the heap stays as it is.
+    let mut held = u64::MAX;
+    while memory::cells_may_take(ROOM) {
+        let frame = memory::alloc_for_cell(1).expect("a frame");
+        DirectMap.write_u64(frame, held);
+        held = frame;
+    }
+    let fill = |park: bool, ms: u64| {
+        let mut host = Host::new();
+        host.park_under_pressure(park);
+        // Frozen before it runs: each copy sleeps from its own start.
+        let ms = alloc::format!("{ms}");
+        let template = spawn(&mut host, "sleeper", &[ms.as_bytes()]);
+        assert!(host.freeze(template));
+        let mut ids = Vec::new();
+        // Until a copy is refused: at its creation, or a page it writes.
+        while let Some(id) = host.spawn_from_template(template, true, false) {
+            // Into its sleep, even if preempted on the way (a loaded host).
+            while !host.waits(id) && host.finished(id).is_none() {
+                host.step();
+            }
+            match host.finished(id) {
+                None => ids.push(id),
+                Some(f) => {
+                    assert_eq!(f.ending, Ending::Fault, "refused, not woken early");
+                    break;
+                }
+            }
+        }
+        (host, ids)
+    };
+    let start = crate::cell::now_ns();
+    let without = fill(false, 3_600_000).1.len();
+    let sleep_ms = (20 * (crate::cell::now_ns() - start) / 1_000_000).max(1_000);
+    let (mut host, ids) = fill(true, sleep_ms);
+    let parked = ids.iter().filter(|&&id| host.is_parked(id)).count();
+    assert!(
+        ids.len() >= 3 * without,
+        "{} cells with parking ({parked} parked), {without} without",
+        ids.len()
+    );
+    // Memory back before their deadline: woken, each writes a page.
+    while held != u64::MAX {
+        let next = DirectMap.read_u64(held);
+        memory::with_frames(|f| f.free_contiguous(held, 1));
+        held = next;
+    }
+    host.run(|h| ids.iter().all(|&id| h.finished(id).is_some()));
+    for &id in &ids {
+        assert_eq!(ended(&host, id), (Ending::Exit(0), "slept ok\n".into()));
+    }
+    drop((host, ids));
+    assert_eq!(memory_balance(), before, "every frame back");
 }

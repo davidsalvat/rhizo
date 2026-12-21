@@ -86,10 +86,13 @@ pub enum Kind {
     /// A cell asked the operator for a new module with a lockfile: its
     /// number and size (version 6, design D5 of `add-cell-modules`).
     ModuleRequested = 32,
+    /// A cell's deadline expired: its action and the cells it reached
+    /// (design D4 of `add-budgets-v2`).
+    Expired = 33,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 23] = [
+    pub const ALL: [Kind; 24] = [
         Kind::Egress,
         Kind::Scope,
         Kind::Tree,
@@ -113,6 +116,7 @@ impl Kind {
         Kind::ModuleLoaded,
         Kind::ModuleUnloaded,
         Kind::ModuleRequested,
+        Kind::Expired,
     ];
 
     /// Whether it is a refusal (these fold).
@@ -150,6 +154,7 @@ impl Kind {
             Kind::ModuleLoaded => "module-loaded",
             Kind::ModuleUnloaded => "module-unloaded",
             Kind::ModuleRequested => "module-requested",
+            Kind::Expired => "expired",
         }
     }
 

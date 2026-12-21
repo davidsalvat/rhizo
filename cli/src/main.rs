@@ -742,6 +742,7 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
         true => builder_placement(&client, run)?,
         false => placement(&mut client, &place)?.unwrap_or_else(Placement::root),
     };
+    let (placement, asked) = held(placement, &place);
     let request = Run {
         placement,
         watch,
@@ -754,6 +755,7 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
     let &Body::Cell(id) = &reply.body else {
         return Err(format!("unexpected reply {:?}", reply.body));
     };
+    give_budgets(&mut client, id, &place, asked)?;
     println!("[rhizo] cell {id} started in {}", reply.timing());
     if run.detach {
         return Ok(());
@@ -890,6 +892,7 @@ fn load(
     (bind, bind_accel): (Vec<(String, u32)>, Vec<rhizo_control::AccelGrant>),
 ) -> Result<(), String> {
     let placement = placement(client, place)?.unwrap_or_else(Placement::root);
+    let (placement, asked) = held(placement, place);
     let bind = bind
         .into_iter()
         .map(|(label, cell)| (label.into_bytes(), cell))
@@ -905,6 +908,10 @@ fn load(
         (Body::Cells(cells), _) => format!("running cells {cells:?}"),
         _ => return Err(format!("unexpected reply {:?}", reply.body)),
     };
+    // A subtree's file takes no placement, so no budget either.
+    if let Body::Cell(cell) = reply.body {
+        give_budgets(client, cell, place, asked)?;
+    }
     println!(
         "loaded {} as {what} ({}) in {}, {}",
         file.display(),
@@ -1015,8 +1022,9 @@ fn subtree(dir: &Dir, request: &Request, done: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `rhizo policy`: the egress and ceiling given, then the limits given
-/// (those not given stay as they are).
+/// `rhizo policy`: the egress and ceiling given, then the limits,
+/// network budget and deadline given (limits not given stay as they
+/// are).
 fn policy(client: &mut Client, id: u32, place: &tree::Place) -> Result<(), String> {
     let model = model_rule(client, place.llm.as_deref())?;
     if let Some(egress) = &place.egress {
@@ -1032,24 +1040,14 @@ fn policy(client: &mut Client, id: u32, place: &tree::Place) -> Result<(), Strin
         })?;
         println!("set {id}'s egress in {}", reply.timing());
     }
-    if place.has_limits() {
-        let reply = client.call(&Request::List)?;
-        let Body::List(cells) = reply.body else {
-            return Err(format!("unexpected reply {:?}", reply.body));
-        };
-        let now = cells
-            .iter()
-            .find(|c| c.id == id)
-            .and_then(|c| c.tree.as_ref())
-            .ok_or_else(|| format!("cell {id} is not in the tree"))?
-            .limits;
-        let limits = rhizo_control::Limits {
-            memory: place.memory.unwrap_or(now.memory),
-            cpu_ns: place.cpu_ns.unwrap_or(now.cpu_ns),
-            sockets: place.sockets.unwrap_or(now.sockets),
-            cells: place.cells.unwrap_or(now.cells),
-        };
-        let reply = client.call(&Request::Limits { cell: id, limits })?;
+    let budgets = place.budgets()?;
+    if place.has_limits() || budgets != rhizo_control::Budgets::NONE {
+        let limits = limits_now(client, id, place)?;
+        let reply = client.call(&Request::Limits {
+            cell: id,
+            limits,
+            budgets,
+        })?;
         println!(
             "set {id}'s limits to {} in {}",
             tree::show_limits(&limits),
@@ -1057,6 +1055,83 @@ fn policy(client: &mut Client, id: u32, place: &tree::Place) -> Result<(), Strin
         );
     }
     Ok(())
+}
+
+/// Cell `id`'s limits with those `place` gives in place of its own.
+fn limits_now(
+    client: &mut Client,
+    id: u32,
+    place: &tree::Place,
+) -> Result<rhizo_control::Limits, String> {
+    let reply = client.call(&Request::List)?;
+    let Body::List(cells) = reply.body else {
+        return Err(format!("unexpected reply {:?}", reply.body));
+    };
+    let now = cells
+        .iter()
+        .find(|c| c.id == id)
+        .and_then(|c| c.tree.as_ref())
+        .ok_or_else(|| format!("cell {id} is not in the tree"))?
+        .limits;
+    Ok(rhizo_control::Limits {
+        memory: place.memory.unwrap_or(now.memory),
+        cpu_ns: place.cpu_ns.unwrap_or(now.cpu_ns),
+        sockets: place.sockets.unwrap_or(now.sockets),
+        cells: place.cells.unwrap_or(now.cells),
+    })
+}
+
+/// The placement to send for `run` or `load`: with a network budget its
+/// egress and ceiling are held at `none`, and given back as the second
+/// part, until [`give_budgets`] has set the budget (decision 5 of
+/// `add-budgets-v2`).
+fn held(mut placement: Placement, place: &tree::Place) -> (Placement, Option<Asked>) {
+    if !place.holds_egress() {
+        return (placement, None);
+    }
+    let egress = core::mem::replace(&mut placement.egress, rhizo_control::Egress::None);
+    let ceiling = placement.ceiling.take();
+    (placement, Some((egress, ceiling)))
+}
+
+/// An egress and ceiling held back.
+type Asked = (rhizo_control::Egress, Option<rhizo_control::Egress>);
+
+/// Gives cell `id`, just made by `run` or `load`, the network budget and
+/// deadline `place` asks for, then the egress `asked` held back (design
+/// D7 of `add-budgets-v2`). If either is refused the cell is killed.
+fn give_budgets(
+    client: &mut Client,
+    id: u32,
+    place: &tree::Place,
+    asked: Option<Asked>,
+) -> Result<(), String> {
+    let budgets = place.budgets()?;
+    let give = |client: &mut Client| -> Result<(), String> {
+        if budgets != rhizo_control::Budgets::NONE {
+            let limits = limits_now(client, id, place)?;
+            client.call(&Request::Limits {
+                cell: id,
+                limits,
+                budgets,
+            })?;
+        }
+        if let Some((egress, ceiling)) = asked {
+            client.call(&Request::Policy {
+                cell: id,
+                egress,
+                ceiling,
+            })?;
+        }
+        Ok(())
+    };
+    give(client).map_err(|e| {
+        let killed = match client.call(&Request::Kill(id)) {
+            Ok(_) => "killed".to_string(),
+            Err(k) => format!("not killed either: {k}"),
+        };
+        format!("cell {id}'s budget: {e}; the cell is {killed}")
+    })
 }
 
 fn cmd_stats(dir: &Dir) -> Result<(), String> {

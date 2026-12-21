@@ -22,6 +22,10 @@ pub(crate) struct FakeServices {
     pub(crate) denied: Vec<(u32, rhizo_net::Proto, [u8; 4], u16)>,
     /// Messages and handles received from other cells (`received`).
     pub(crate) received: u32,
+    /// The frame `return_page` gives (`None`: none).
+    pub(crate) return_page: Option<u64>,
+    /// Calls of `fp_replaced`.
+    pub(crate) fp_replaced: u32,
 }
 
 impl Console for FakeServices {
@@ -66,6 +70,12 @@ impl Services for FakeServices {
     }
     fn received(&mut self) {
         self.received += 1;
+    }
+    fn fp_replaced(&mut self) {
+        self.fp_replaced += 1;
+    }
+    fn return_page(&mut self) -> Option<u64> {
+        self.return_page
     }
 }
 
@@ -218,6 +228,81 @@ impl World {
             Wait::Sleep(until) => Some(until),
             _ => None,
         }
+    }
+
+    /// Delivers what the current thread can take, as the kernel does
+    /// before the cell's code runs again.
+    pub(crate) fn deliver(&mut self) -> Delivered {
+        let mut cx = Context {
+            pt: self.pt(),
+            mem: &mut self.mem,
+            tlb: &mut self.tlb,
+            frames: &mut self.frames,
+            services: &mut self.services,
+            fs: &mut self.fs,
+            net: &mut Noting(
+                &mut self.net,
+                &mut self.used_net,
+                &self.tree,
+                &mut self.grants,
+            ),
+            deadline: None,
+            pager: &mut self.pager,
+            pages: &mut self.pages,
+        };
+        self.abi.deliver(&mut self.cell, &mut cx)
+    }
+
+    /// A fault of the current thread raising `sig` (see [`Abi::fault`]).
+    pub(crate) fn fault(
+        &mut self,
+        sig: u8,
+        info: rhizo_cell::signals::Info,
+        esr: Option<u64>,
+    ) -> Delivered {
+        let mut cx = Context {
+            pt: self.pt(),
+            mem: &mut self.mem,
+            tlb: &mut self.tlb,
+            frames: &mut self.frames,
+            services: &mut self.services,
+            fs: &mut self.fs,
+            net: &mut Noting(
+                &mut self.net,
+                &mut self.used_net,
+                &self.tree,
+                &mut self.grants,
+            ),
+            deadline: None,
+            pager: &mut self.pager,
+            pages: &mut self.pages,
+        };
+        self.abi.fault(&mut self.cell, &mut cx, sig, info, esr)
+    }
+
+    /// Maps `len` bytes of fresh memory at `addr` with `flags`.
+    pub(crate) fn map(&mut self, addr: u64, len: u64, flags: PageFlags) {
+        let pt = self.pt();
+        space::map_anonymous(
+            &pt,
+            &mut self.mem,
+            &mut self.tlb,
+            &mut self.frames,
+            addr,
+            len,
+            flags,
+        )
+        .unwrap();
+    }
+
+    /// A frame of its own, as the kernel's return page is one.
+    pub(crate) fn frame(&mut self) -> u64 {
+        self.frames.alloc().unwrap()
+    }
+
+    /// Where `virt` is mapped, and with which flags.
+    pub(crate) fn translate(&self, virt: u64) -> Option<rhizo_mm::paging::Translation> {
+        self.pt().translate(&self.mem, virt)
     }
 
     pub(crate) fn poke(&mut self, addr: u64, data: &[u8]) {

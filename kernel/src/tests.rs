@@ -25,6 +25,7 @@ use rhizo_mm::paging::PageFlags;
 
 mod accel;
 mod boot;
+mod budgets;
 mod cells;
 mod collusion;
 mod cpu;
@@ -53,6 +54,7 @@ mod prof;
 mod quotas;
 mod shares;
 mod sharing;
+mod signals;
 mod smp;
 mod snapshots;
 mod stack;
@@ -93,12 +95,14 @@ const AREAS: &[&[TestCase]] = &[
     views::ALL,
     sharing::ALL,
     shares::ALL,
+    budgets::ALL,
     micropython::ALL,
     net::ALL,
     cpython::ALL,
     dynamic::ALL,
     wasm::ALL,
     threads::ALL,
+    signals::ALL,
     jit::ALL,
     smp::ALL,
     prof::ALL,
