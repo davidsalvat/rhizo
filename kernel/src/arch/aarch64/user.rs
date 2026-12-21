@@ -107,6 +107,12 @@ impl UserFault {
         true
     }
 
+    /// The signal this fault raises, with its syndrome for the signal
+    /// frame (change `add-signals`, design D7); `None` if it raises none.
+    pub fn signal(&self) -> Option<(exception::FaultSignal, Option<u64>)> {
+        self.0.signal().map(|s| (s, Some(self.0.esr)))
+    }
+
     /// Prints `cell N killed: <report>`.
     pub fn report(&self, console: &mut impl Console, cell: u32) {
         exception::report_cell_aarch64(console, cell, &self.0);

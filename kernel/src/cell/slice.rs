@@ -295,6 +295,9 @@ pub(super) fn run_slice(
                     if wx_fault(&mut live, &pt, cpu, &fault) {
                         continue;
                     }
+                    if live.cell.signals.is_some() && signals::fault(&mut live, None, key, &fault) {
+                        continue 'thread;
+                    }
                     let mut services = KernelServices {
                         capture: live.output.as_mut(),
                         echo: live.echo,

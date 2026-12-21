@@ -267,6 +267,82 @@ fn write_aarch64(console: &mut impl Console, prefix: fmt::Arguments<'_>, info: &
     }
 }
 
+/// The signal a fault of cell code raises (change `add-signals`, design
+/// D7): its number, `si_code` and `si_addr`, as Linux gives them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaultSignal {
+    pub sig: u8,
+    pub code: i32,
+    pub addr: u64,
+}
+
+const SIGILL: u8 = 4;
+const SIGTRAP: u8 = 5;
+const SIGBUS: u8 = 7;
+const SIGFPE: u8 = 8;
+const SIGSEGV: u8 = 11;
+const SEGV_MAPERR: i32 = 1;
+const SEGV_ACCERR: i32 = 2;
+const BUS_ADRALN: i32 = 1;
+const BUS_ADRERR: i32 = 2;
+const ILL_ILLOPC: i32 = 1;
+const ILL_ILLOPN: i32 = 2;
+const FPE_INTDIV: i32 = 1;
+const TRAP_BRKPT: i32 = 1;
+/// `si_code` of a signal the kernel raises with no address (`#GP`).
+const SI_KERNEL: i32 = 0x80;
+
+impl Aarch64Exception {
+    /// The signal of this exception from EL0, `None` for one that raises
+    /// none (the cell ends as faulted).
+    pub fn signal(&self) -> Option<FaultSignal> {
+        let fault = |sig, code, addr| Some(FaultSignal { sig, code, addr });
+        let fsc = self.esr & 0x3f;
+        match (self.esr >> 26) & 0x3f {
+            // Instruction and data aborts.
+            0x20 | 0x24 => match fsc >> 2 {
+                0b0001 => fault(SIGSEGV, SEGV_MAPERR, self.far),
+                0b0010 | 0b0011 => fault(SIGSEGV, SEGV_ACCERR, self.far),
+                _ if fsc == 0b10_0001 => fault(SIGBUS, BUS_ADRALN, self.far),
+                _ => fault(SIGBUS, BUS_ADRERR, self.far),
+            },
+            // Misaligned `pc` or `sp`.
+            0x22 => fault(SIGBUS, BUS_ADRALN, self.elr),
+            0x26 => fault(SIGBUS, BUS_ADRALN, self.far),
+            // Undefined instruction, illegal execution state.
+            0x00 => fault(SIGILL, ILL_ILLOPC, self.elr),
+            0x0e => fault(SIGILL, ILL_ILLOPN, self.elr),
+            // `BRK`.
+            0x3c => fault(SIGTRAP, TRAP_BRKPT, self.elr),
+            _ => None,
+        }
+    }
+}
+
+impl ExceptionInfo {
+    /// The signal of this exception from user mode, `None` for one that
+    /// raises none (the cell ends as faulted).
+    pub fn signal(&self) -> Option<FaultSignal> {
+        let fault = |sig, code, addr| Some(FaultSignal { sig, code, addr });
+        match self.vector {
+            0 => fault(SIGFPE, FPE_INTDIV, self.rip),
+            1 | 3 => fault(SIGTRAP, SI_KERNEL, 0),
+            6 => fault(SIGILL, ILL_ILLOPN, self.rip),
+            13 => fault(SIGSEGV, SI_KERNEL, 0),
+            PAGE_FAULT => {
+                let code = match self.error_code & 1 {
+                    0 => SEGV_MAPERR,
+                    _ => SEGV_ACCERR,
+                };
+                fault(SIGSEGV, code, self.fault_address.unwrap_or(0))
+            }
+            17 => fault(SIGBUS, BUS_ADRALN, 0),
+            19 => fault(SIGFPE, 0, self.rip),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,5 +593,46 @@ mod tests {
         for v in 0..32 {
             assert!(!name(v).is_empty());
         }
+    }
+
+    #[test]
+    fn aarch64_faults_raise_linux_signals() {
+        let at = |esr: u64| Aarch64Exception {
+            esr,
+            far: 0x1234,
+            elr: 0x40_1000,
+            stack_guard: (0, 0),
+        };
+        let s = |esr| at(esr).signal().map(|f| (f.sig, f.code, f.addr));
+        // Data aborts: translation, permission, alignment, external.
+        assert_eq!(s(0x24 << 26 | 0b00_0111), Some((11, 1, 0x1234)));
+        assert_eq!(s(0x24 << 26 | 1 << 6 | 0b00_1111), Some((11, 2, 0x1234)));
+        assert_eq!(s(0x24 << 26 | 0b10_0001), Some((7, 1, 0x1234)));
+        assert_eq!(s(0x24 << 26 | 0b01_0000), Some((7, 2, 0x1234)));
+        // Instruction abort, access flag.
+        assert_eq!(s(0x20 << 26 | 0b00_1011), Some((11, 2, 0x1234)));
+        assert_eq!(s(0x22 << 26), Some((7, 1, 0x40_1000)), "pc alignment");
+        assert_eq!(s(0), Some((4, 1, 0x40_1000)), "undefined");
+        assert_eq!(s(0x3c << 26), Some((5, 1, 0x40_1000)), "brk");
+        assert_eq!(s(0x15 << 26), None, "a call raises nothing");
+    }
+
+    #[test]
+    fn x86_64_faults_raise_linux_signals() {
+        let at = |vector, error_code, fault_address| ExceptionInfo {
+            vector,
+            error_code,
+            rip: 0x40_1000,
+            fault_address,
+        };
+        let s = |i: ExceptionInfo| i.signal().map(|f| (f.sig, f.code, f.addr));
+        assert_eq!(s(at(14, 0b100, Some(0x1234))), Some((11, 1, 0x1234)));
+        assert_eq!(s(at(14, 0b111, Some(0x1234))), Some((11, 2, 0x1234)));
+        assert_eq!(s(at(13, 0, None)), Some((11, 0x80, 0)));
+        assert_eq!(s(at(6, 0, None)), Some((4, 2, 0x40_1000)));
+        assert_eq!(s(at(0, 0, None)), Some((8, 1, 0x40_1000)));
+        assert_eq!(s(at(3, 0, None)), Some((5, 0x80, 0)));
+        assert_eq!(s(at(17, 0, None)), Some((7, 1, 0)));
+        assert_eq!(s(at(DOUBLE_FAULT, 0, None)), None);
     }
 }

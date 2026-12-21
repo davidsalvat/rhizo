@@ -18,6 +18,45 @@ use rhizo_hal::PhysicalMemory;
 #[cold]
 #[inline(never)]
 pub(super) fn deliver(live: &mut Live, gang: Option<(&Gang, usize)>, key: u64) -> Option<u8> {
+    match with_cell(live, gang, key, None) {
+        Delivered::Ends(sig) => Some(sig),
+        Delivered::Nothing | Delivered::Handler => None,
+    }
+}
+
+/// A fault of the current thread of `live` (key `key`) that the kernel
+/// does not resolve (design D7): returns whether the thread runs on in its
+/// handler; otherwise the cell ends as faulted. As for [`deliver`], the
+/// caller loads the thread's FP/SIMD state again.
+#[cold]
+#[inline(never)]
+pub(super) fn fault(
+    live: &mut Live,
+    gang: Option<(&Gang, usize)>,
+    key: u64,
+    fault: &user::UserFault,
+) -> bool {
+    let Some((raised, esr)) = fault.signal() else {
+        return false;
+    };
+    let info = rhizo_cell::signals::Info {
+        code: raised.code,
+        pid: 0,
+        addr: raised.addr,
+    };
+    with_cell(live, gang, key, Some((raised.sig, info, esr))) == Delivered::Handler
+}
+
+/// Delivers to the current thread of `live` (key `key`), with a context
+/// as a system call has, its pending signals or, with `fault`, the signal
+/// of its fault; a handler entered leaves the CPU's FP/SIMD registers
+/// stale.
+fn with_cell(
+    live: &mut Live,
+    gang: Option<(&Gang, usize)>,
+    key: u64,
+    fault: Option<(u8, rhizo_cell::signals::Info, Option<u64>)>,
+) -> Delivered {
     let pt = PageTable::<Format>::from_root(live.cell.root);
     let mut services = KernelServices {
         capture: live.output.as_mut(),
@@ -40,18 +79,15 @@ pub(super) fn deliver(live: &mut Live, gang: Option<(&Gang, usize)>, key: u64) -
             pager: &mut CellPager(&mut live.demand, &mut pager_tlb, &live.frames),
             pages: &mut KernelPages,
         };
-        live.abi.deliver(&mut live.cell, &mut cx)
-    });
-    match delivered {
-        Delivered::Nothing => None,
-        Delivered::Handler => {
-            if fp_owner() == key {
-                set_fp_owner(FP_STALE);
-            }
-            None
+        match fault {
+            None => live.abi.deliver(&mut live.cell, &mut cx),
+            Some((sig, info, esr)) => live.abi.fault(&mut live.cell, &mut cx, sig, info, esr),
         }
-        Delivered::Ends(sig) => Some(sig),
+    });
+    if delivered == Delivered::Handler && fp_owner() == key {
+        set_fp_owner(FP_STALE);
     }
+    delivered
 }
 
 /// The frame of the AArch64 return page (design D5): `mov x8, #139` (the

@@ -273,12 +273,21 @@ impl GangCell {
 
     /// A fault of thread code on `cpu`: resolved (a page brought in, the
     /// stack grown, a copy-on-write page copied, or a page another CPU
-    /// mapped meanwhile), or the cell ends. Returns whether the thread runs
-    /// on.
-    fn fault(&mut self, gang: &Gang, cpu: usize, fault: &UserFault, pc: u64) -> bool {
+    /// mapped meanwhile), its thread `tid` enters the handler of the
+    /// fault's signal (its turn starts again, to load its FP/SIMD state),
+    /// or the cell ends.
+    fn fault(
+        &mut self,
+        gang: &Gang,
+        cpu: usize,
+        tid: u32,
+        fault: &UserFault,
+        regs: &mut Registers,
+    ) -> After {
         if self.ending.is_some() {
-            return false;
+            return After::Leave;
         }
+        let pc = regs.pc;
         let live = &mut *self.live;
         let pt = PageTable::<Format>::from_root(gang.root);
         if let Some(addr) = fault.missing_page() {
@@ -289,17 +298,17 @@ impl GangCell {
                 if live.demand.lazy.as_ref().is_some_and(|l| l.left == 0) {
                     live.demand.lazy = None;
                 }
-                return true;
+                return After::Resume;
             }
             if sharing(live.shares, || {
                 grow_stack(&pt, &mut cell_frames(&live.frames), addr)
             }) || back_wx(live, &pt, addr)
             {
-                return true;
+                return After::Resume;
             }
             if pt.translate(&DirectMap, addr).is_some() {
                 CpuTlb.flush_page(addr & !(FRAME_SIZE - 1));
-                return true;
+                return After::Resume;
             }
         }
         if let Some(addr) = fault.write_denied()
@@ -307,7 +316,7 @@ impl GangCell {
                 resolve_write(&pt, &mut CellTlb::new(Some((gang, cpu))), addr)
             })
         {
-            return true;
+            return After::Resume;
         }
         // Write-or-execute pages (design D3 of `node-jit`).
         if let Some(addr) = fault.exec_denied()
@@ -315,7 +324,7 @@ impl GangCell {
                 resolve_exec(&pt, &mut CellTlb::new(Some((gang, cpu))), addr)
             })
         {
-            return true;
+            return After::Resume;
         }
         if let Some(addr) = fault.write_denied()
             && !writes_own_code(&pt, pc, addr)
@@ -323,7 +332,16 @@ impl GangCell {
                 resolve_write_wx(&pt, &mut CellTlb::new(Some((gang, cpu))), addr)
             })
         {
-            return true;
+            return After::Resume;
+        }
+        if live.cell.signals.is_some() {
+            let threads = &mut live.cell.threads;
+            threads.make_current(tid);
+            threads.current_mut().regs = *regs;
+            if signals::fault(live, Some((gang, cpu)), fp_key(gang.id, tid), fault) {
+                *regs = *live.cell.regs();
+                return After::Switch(Some(tid));
+            }
         }
         let mut services = KernelServices {
             capture: live.output.as_mut(),
@@ -333,7 +351,7 @@ impl GangCell {
         };
         fault.report(&mut services, live.cell.id);
         self.end(gang, cpu, Ending::Fault);
-        false
+        After::Leave
     }
 
     /// Counts `ns` of CPU time this CPU ran the cell's threads; ends the
@@ -528,8 +546,12 @@ fn run_gang(
                         )
                     }) => {}
                 Trap::Fault(fault) => {
-                    if !gang.locked(shared, ptr, |cell| cell.fault(gang, cpu, &fault, regs.pc)) {
-                        break None;
+                    match gang.locked(shared, ptr, |cell| {
+                        cell.fault(gang, cpu, tid, &fault, &mut regs)
+                    }) {
+                        After::Resume => {}
+                        After::Switch(next) => break next,
+                        After::Leave => break None,
                     }
                 }
             }

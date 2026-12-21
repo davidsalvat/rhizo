@@ -11,7 +11,9 @@
 //! 4. builds stage-1 page tables mapping physical 0–4 GiB as identity and as
 //!    the direct map, and the first 1 GiB at the kernel base, with 2 MiB pages;
 //! 5. enables PAE, long mode, no-execute (`EFER.NXE`), paging and
-//!    supervisor write protection (`CR0.WP`), loads a 64-bit GDT;
+//!    supervisor write protection (`CR0.WP`) and alignment checks of
+//!    cell code that sets `EFLAGS.AC` (`CR0.AM`, as Linux: `#AC` becomes
+//!    `SIGBUS`), loads a 64-bit GDT;
 //! 6. switches to the higher-half kernel stack and calls
 //!    `kernel_main(start_info_phys, entry_tsc)`.
 
@@ -103,7 +105,7 @@ pvh_start32:
     orl $0x3, %eax
     movl %eax, rhizo_boot_pml4 + 511 * 8
 
-    /* 5. PAE, CR3, EFER.LME | EFER.NXE, CR0.PG | CR0.WP | CR0.PE. */
+    /* 5. PAE, CR3, EFER.LME | EFER.NXE, CR0.PG | CR0.AM | CR0.WP | CR0.PE. */
     movl %cr4, %eax
     orl $(1 << 5), %eax
     movl %eax, %cr4
@@ -117,7 +119,7 @@ pvh_start32:
     wrmsr
 
     movl %cr0, %eax
-    orl $0x80010001, %eax
+    orl $0x80050001, %eax
     movl %eax, %cr0
 
     lgdt rhizo_boot_gdt_ptr

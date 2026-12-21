@@ -253,6 +253,33 @@ impl World {
         self.abi.deliver(&mut self.cell, &mut cx)
     }
 
+    /// A fault of the current thread raising `sig` (see [`Abi::fault`]).
+    pub(crate) fn fault(
+        &mut self,
+        sig: u8,
+        info: rhizo_cell::signals::Info,
+        esr: Option<u64>,
+    ) -> Delivered {
+        let mut cx = Context {
+            pt: self.pt(),
+            mem: &mut self.mem,
+            tlb: &mut self.tlb,
+            frames: &mut self.frames,
+            services: &mut self.services,
+            fs: &mut self.fs,
+            net: &mut Noting(
+                &mut self.net,
+                &mut self.used_net,
+                &self.tree,
+                &mut self.grants,
+            ),
+            deadline: None,
+            pager: &mut self.pager,
+            pages: &mut self.pages,
+        };
+        self.abi.fault(&mut self.cell, &mut cx, sig, info, esr)
+    }
+
     /// Maps `len` bytes of fresh memory at `addr` with `flags`.
     pub(crate) fn map(&mut self, addr: u64, len: u64, flags: PageFlags) {
         let pt = self.pt();

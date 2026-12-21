@@ -617,3 +617,22 @@ Task 2.1:
   Signals are now delivered, and a signal with its default action ends
   the cell. That test cell already skips calls that would end it. Task
   2.5 adds a random-calls test with handlers installed.
+
+Task 2.2:
+
+- x86_64 sets `CR0.AM` on every CPU, as Linux does, so cell code that
+  sets `EFLAGS.AC` gets `#AC` and then `SIGBUS` for an access off its
+  alignment. QEMU's TCG never checks alignment, so the test program
+  checks `SIGBUS` on x86_64 only when the CPU raised `#AC` (with KVM). On
+  AArch64 it uses an exclusive load across a 16-byte boundary, which
+  faults on every CPU, `FEAT_LSE2` included.
+- The x86_64 `#BP` gate is open to ring 3, as on Linux. Before this,
+  `int3` in cell code raised `#GP` and so `SIGSEGV`; now it raises
+  `SIGTRAP`.
+- A fault on a CPU of a gang enters its handler under the cell lock, then
+  the thread's turn starts again so its FP/SIMD state is loaded, as after
+  a delivery at its turn.
+- The CPython test cell has no `ctypes`, so the `faulthandler` check
+  reads address 0 with `faulthandler._read_null()`. The cell ends with
+  `Ending::Signal(11)`: `faulthandler` restores the default action and
+  raises the signal again.
