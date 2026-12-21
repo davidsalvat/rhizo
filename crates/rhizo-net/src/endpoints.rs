@@ -559,6 +559,25 @@ impl Net {
         Ok(())
     }
 
+    /// The kernel holds endpoint `end` as the kernel's end of a session of
+    /// cell `cell` under accelerator handle `grant` that a loaded snapshot
+    /// recorded (change `add-accelerators`, design D10): open already, so
+    /// its first turn is no opening, and the turns queued at `end` (those
+    /// its snapshot kept) waiting for the kernel. `Invalid` if `end` is
+    /// closed.
+    pub fn restore_session(&mut self, end: u32, cell: u32, grant: u32) -> Result<()> {
+        self.hold_session(end, cell, grant)?;
+        if let Some(y) = self.held.last_mut() {
+            y.taken = true;
+        }
+        if self.channels.peek(end).is_some() {
+            // Room reserved by `hold_session`.
+            self.turns.push(end);
+            self.after = true;
+        }
+        Ok(())
+    }
+
     /// The kernel holds endpoint `to` as the kernel's end of a session of
     /// cell `cell` forked from the session it holds at `from` (change
     /// `add-accelerators`, design D6): under the same handle, its first

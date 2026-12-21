@@ -834,3 +834,34 @@ fn forked_sessions_keep_their_handle_and_turns() {
     net.drop_channel(closed >> 1);
     assert_eq!(net.fork_session(h, closed, 6), Err(Error::Invalid));
 }
+
+/// Change `add-accelerators` (design D10): a session a loaded snapshot
+/// recorded is held under the handle the host bound, its first turn no
+/// opening, with the turns its snapshot kept waiting for the kernel; one
+/// with none waits for the cell's next.
+#[test]
+fn restored_sessions_take_their_kept_turns() {
+    let mut net = Net::new();
+    let [a, b] = channel(&mut net);
+    let cell = net.endpoint(a, 1, ALL).unwrap();
+    net.channels_mut().send(a, b"kept", &[]).unwrap();
+    net.restore_session(b, 5, 40).unwrap();
+    assert_eq!(net.session(b), Some((5, 40)));
+    assert!(net.has_turns() && net.take_after());
+    assert_eq!(
+        net.take_turn(),
+        Some((b, b"kept".to_vec(), false)),
+        "no opening"
+    );
+    let [c, d] = channel(&mut net);
+    let other = net.endpoint(c, 2, ALL).unwrap();
+    net.restore_session(d, 5, 41).unwrap();
+    assert!(!net.has_turns());
+    net.send_message(other, b"next", &[]).unwrap();
+    assert_eq!(net.take_turn(), Some((d, b"next".to_vec(), false)));
+    net.release(cell);
+    assert_eq!(net.session(b), None);
+    let [_, closed] = channel(&mut net);
+    net.drop_channel(closed >> 1);
+    assert_eq!(net.restore_session(closed, 5, 42), Err(Error::Invalid));
+}

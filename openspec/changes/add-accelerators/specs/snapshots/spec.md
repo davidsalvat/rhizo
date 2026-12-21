@@ -16,6 +16,22 @@ as having no sessions.
 - **WHEN** a file a version-14 kernel saved is loaded or upgraded
 - **THEN** only its version changes, it has no sessions, and everything else it held reads as before
 
+### Requirement: Messages waiting on sessions
+A snapshot (format version 17) SHALL contain, for each model session,
+the turns the cell sent that the kernel had not answered and the answers
+the cell had not read, oldest first, within a channel queue's bounds; a
+turn in flight whose answer the copy would never get SHALL be recorded
+as failed. A cell loaded with its sessions bound SHALL find them as it
+left them. A version 16 snapshot SHALL read as having none waiting.
+
+#### Scenario: Turn queued at capture
+- **WHEN** a cell sends a turn, is saved before the kernel takes it, and is loaded from the file with its accelerator bound
+- **THEN** the turn is answered as it would have been, and an answer the cell had not read is read as before
+
+#### Scenario: Version 16 file
+- **WHEN** a file a version-16 kernel saved is loaded or upgraded
+- **THEN** only its version changes, its sessions have nothing waiting, and everything else it held reads as before
+
 ### Requirement: Loaded snapshots carry no accelerator authority
 A snapshot loaded from a file SHALL get no accelerator handle from its
 contents. Its sessions SHALL be restored only for labels the host binds

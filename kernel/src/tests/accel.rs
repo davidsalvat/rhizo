@@ -9,7 +9,7 @@
 use super::cells::{ended, spawn};
 use super::handles::go;
 use super::*;
-use crate::cell::{FAKE_MODEL, hosted_model, no_files};
+use crate::cell::{AccelBind, FAKE_MODEL, hosted_model, no_files};
 use alloc::format;
 use alloc::string::String;
 use rhizo_cap::{AccelBudget, AccelTerms, Rights};
@@ -22,6 +22,10 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(forked_sessions_continue_without_prefill),
     ktest_case!(suspended_sessions_resume_without_prefill),
     ktest_case!(sessions_past_the_export_deadline_resume_by_prefill),
+    ktest_case!(loaded_sessions_resume_without_prefill),
+    ktest_case!(turns_queued_at_capture_come_back_after_a_load),
+    ktest_case!(loaded_sessions_need_a_binding),
+    ktest_case!(another_model_prefills_a_loaded_session_again),
     ktest_case!(a_turn_of_max_0_appends_only),
     ktest_case!(ten_forks_one_cache_write),
 ];
@@ -210,9 +214,15 @@ fn suspend_and_resume(deadline: u64) -> ((Ending, String), String, Session, u64)
 /// An `accel resume` cell with standard input from the host and a handle
 /// on the fake under `terms`.
 fn waiting_cell(host: &mut Host, terms: AccelTerms) -> u32 {
+    mode_cell(host, terms, b"resume")
+}
+
+/// An `accel MODE` cell with standard input from the host and a handle on
+/// the fake under `terms`.
+fn mode_cell(host: &mut Host, terms: AccelTerms, mode: &[u8]) -> u32 {
     let mut files = no_files();
     files.host_input().expect("standard input");
-    let argv: [&[u8]; 3] = [b"accel", b"resume", b"chat"];
+    let argv: [&[u8]; 3] = [b"accel", mode, b"chat"];
     let id = host
         .spawn_with_files(crate::cell::test_image("accel"), &argv, files, true, false)
         .expect("spawn accel");
@@ -375,4 +385,187 @@ fn ten_forks_one_cache_write() {
         "writes=1 reads=10 keys=1\n"
     );
     assert!(host.tree().is_empty());
+}
+
+/// How a cell is saved before it is loaded from its bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Saved {
+    /// `accel resume`, waiting before its turn.
+    Waiting,
+    /// `accel queue`, its turn sent and not answered by the kernel.
+    TurnQueued,
+    /// `accel queue`, its turn answered and the answer not read.
+    AnswerQueued,
+}
+
+/// A cell with a session on the fake, saved as `saved` says, its
+/// snapshot exported to bytes and loaded with the handles `binds` gives
+/// (models of accelerator [`ACCEL`] as `models` registers them), and the
+/// output of a cell that went through the same turns unsaved: the loaded
+/// cell's ending and last line, the reference's last line, the session
+/// the snapshot recorded, and the tokens prefilled again (task 2.5).
+fn save_and_load(
+    saved: Saved,
+    models: &[[u8; 32]],
+    binds: &dyn Fn(AccelTerms) -> Vec<AccelBind>,
+) -> ((Ending, String), String, Session, u64) {
+    let mut host = Host::new();
+    let budget = AccelBudget {
+        mem: 64 << 20,
+        kv_host: 64 << 20,
+        time: 0,
+        sessions: 16,
+    };
+    host.register_accel(ACCEL, models, budget)
+        .expect("register the broker's models");
+    let terms = AccelTerms {
+        models: 1,
+        budget: AccelBudget {
+            mem: 1 << 20,
+            kv_host: 1 << 20,
+            ..HANDLE
+        },
+    };
+    let mode: &[u8] = match saved {
+        Saved::Waiting => b"resume",
+        _ => b"queue",
+    };
+    let cell = mode_cell(&mut host, terms, mode);
+    let last = match saved {
+        Saved::Waiting => b"ready\n".as_slice(),
+        _ => b"sent\n",
+    };
+    // Its context first, answered; then its turn held, if it is to wait.
+    host.run(|h| h.output(cell).is_some_and(|o| o.starts_with(b"ready\n")));
+    Host::hold_accel_turns(saved == Saved::TurnQueued);
+    host.run(|h| h.output(cell).is_some_and(|o| o.ends_with(last)));
+    if saved == Saved::AnswerQueued {
+        host.run(|_| Host::accel_settled());
+    }
+    let snapshot = host.suspend(cell);
+    Host::hold_accel_turns(false);
+    let snapshot = snapshot.expect("suspend");
+    let mut sessions = snapshot.handles().sessions;
+    assert_eq!(sessions.len(), 1, "the snapshot records the session");
+    let crc = crate::arch::mem::crc32c;
+    let bytes = snapshot.export(&DirectMap, crc);
+    crate::cell::close_parked(&snapshot);
+    host.drop_snapshot(&snapshot);
+    drop(snapshot);
+    let fresh = mode_cell(&mut host, terms, mode);
+    go(&mut host, fresh);
+    host.run(|_| false);
+    let (ending, out) = ended(&host, fresh);
+    assert_eq!(ending, Ending::Exit(0), "{out}");
+    let expected = out.lines().last().unwrap_or_default().into();
+    let loaded = Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("valid");
+    let prefilled = Host::accel_reprefilled();
+    let mut refused = None;
+    let id = host
+        .resume_bound(
+            loaded,
+            Resume::Lazy,
+            true,
+            false,
+            &binds(terms),
+            &mut refused,
+        )
+        .unwrap_or_else(|_| panic!("load"));
+    assert_eq!(refused, None);
+    go(&mut host, id);
+    host.run(|_| false);
+    let (ending, out) = ended(&host, id);
+    let out = out.lines().last().unwrap_or_default().into();
+    assert!(host.tree().is_empty());
+    let prefilled = Host::accel_reprefilled() - prefilled;
+    ((ending, out), expected, sessions.remove(0), prefilled)
+}
+
+/// The fake under the label `chat`, on `terms`.
+fn chat(terms: AccelTerms) -> Vec<AccelBind> {
+    alloc::vec![AccelBind {
+        label: b"chat".to_vec(),
+        accel: ACCEL,
+        rights: Rights::INFER,
+        terms,
+    }]
+}
+
+/// Spec `accelerators`, "Saved and loaded across a restart": a cell
+/// loaded from its snapshot's bytes with its accelerator bound resumes
+/// its session from the KV the snapshot kept, nothing prefilled again,
+/// and goes on as a cell never saved does; its KV range never reaches it.
+fn loaded_sessions_resume_without_prefill() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (loaded, expected, session, prefilled) =
+        save_and_load(Saved::Waiting, &[FAKE_MODEL], &chat);
+    assert!(!session.kv.is_empty(), "the KV is in the snapshot's pages");
+    assert!(session.turns.is_empty() && session.answers.is_empty());
+    assert!(expected.starts_with("tokens "), "{expected}");
+    assert_eq!(loaded, (Ending::Exit(0), expected));
+    assert_eq!(prefilled, 0, "nothing prefilled again");
+}
+
+/// Format version 17: a turn the kernel had not answered when the cell was
+/// saved, and an answer the cell had not read, come back with the cell
+/// loaded from bytes: the turn is answered, the answer read, as a cell
+/// never saved has them.
+fn turns_queued_at_capture_come_back_after_a_load() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (loaded, expected, session, prefilled) =
+        save_and_load(Saved::TurnQueued, &[FAKE_MODEL], &chat);
+    assert_eq!((session.turns.len(), session.answers.len()), (1, 0));
+    assert!(expected.starts_with("tokens "), "{expected}");
+    assert_eq!(loaded, (Ending::Exit(0), expected));
+    assert_eq!(prefilled, 0, "nothing prefilled again");
+    let (loaded, expected, session, _) = save_and_load(Saved::AnswerQueued, &[FAKE_MODEL], &chat);
+    assert_eq!((session.turns.len(), session.answers.len()), (0, 1));
+    assert_eq!(loaded, (Ending::Exit(0), expected));
+}
+
+/// Spec `snapshots`, "Forged session": loaded with no accelerator bound,
+/// a cell's session reads as closed: its turn fails, and the broker is
+/// asked nothing.
+fn loaded_sessions_need_a_binding() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let ((ending, _), _, session, prefilled) =
+        save_and_load(Saved::Waiting, &[FAKE_MODEL], &|_| Vec::new());
+    assert!(!session.kv.is_empty());
+    assert_ne!(ending, Ending::Exit(0), "its session is closed");
+    assert_eq!(prefilled, 0);
+}
+
+/// Spec `accelerators`, "Another model": a cell loaded with its label
+/// bound to a handle on another model prefills its session again from
+/// its token ids, importing no KV block, and goes on.
+fn another_model_prefills_a_loaded_session_again() {
+    let Some((hosted, _)) = hosted_model().filter(|_| crate::wire::options().accel.is_some())
+    else {
+        arch::console::BootConsole.write_bytes(b"(no hosted model: not run) ");
+        return;
+    };
+    let other = |terms: AccelTerms| {
+        chat(AccelTerms {
+            models: 0b10,
+            ..terms
+        })
+    };
+    let ((ending, out), _, session, prefilled) =
+        save_and_load(Saved::Waiting, &[FAKE_MODEL, hosted], &other);
+    assert_eq!(ending, Ending::Exit(0), "{out}");
+    assert!(out.starts_with("tokens "), "{out}");
+    assert_eq!(
+        prefilled,
+        session.tokens.len() as u64,
+        "every token prefilled"
+    );
 }

@@ -16,6 +16,8 @@
 //! - `resume LABEL`: as `fork`, but waits for a line on its standard
 //!   input after `ready` (the host suspends and resumes it there) before
 //!   its turn;
+//! - `queue LABEL`: as `resume`, but sends its turn before it waits, and
+//!   prints `sent` then; it reads the answer after the line;
 //! - `hosted LABEL`: opens a session on its handle `LABEL`, on a hosted
 //!   model whose tokens are bytes, sends a turn of a long prompt that
 //!   generates none (max 0), starting with 16 random hex digits, prints
@@ -75,6 +77,12 @@ fn open(label: &[u8]) -> isize {
 /// Sends a turn of `max` and `tokens` on `fd` and reads its answer into
 /// `out`: the tokens' count, or the error number it carries as `Err`.
 fn turn(fd: usize, max: u32, tokens: &[u32], out: &mut [u32; 1024]) -> Result<usize, u32> {
+    send(fd, max, tokens);
+    answer(fd, out)
+}
+
+/// Sends a turn of `max` and `tokens` on `fd`.
+fn send(fd: usize, max: u32, tokens: &[u32]) {
     check(tokens.len() <= TURN_MAX, "turn length");
     let mut msg = [0u8; 4 + 4 * TURN_MAX];
     msg[..4].copy_from_slice(&max.to_le_bytes());
@@ -84,6 +92,11 @@ fn turn(fd: usize, max: u32, tokens: &[u32], out: &mut [u32; 1024]) -> Result<us
     let len = 4 + 4 * tokens.len();
     let sent = syscall(nr::WRITE, [fd, msg.as_ptr() as usize, len, 0, 0, 0]);
     check(sent == len as isize, "write a turn");
+}
+
+/// Reads the answer to a turn on `fd` into `out`: the tokens' count, or
+/// the error number it carries as `Err`.
+fn answer(fd: usize, out: &mut [u32; 1024]) -> Result<usize, u32> {
     let mut answer = [0u8; 4 + 4 * 1024];
     let n = syscall(
         nr::READ,
@@ -136,13 +149,14 @@ fn chat(label: &[u8]) {
 }
 
 fn fork(label: &[u8]) {
-    context(label, false);
+    context(label, false, false);
 }
 
 /// Sends a session on `LABEL` a turn of 4,096 tokens that generates none,
 /// prints `ready`, waits for a line on its standard input if `wait`, then
-/// takes a turn (max 8; token 5) and prints its tokens.
-fn context(label: &[u8], wait: bool) {
+/// takes a turn (max 8; token 5) and prints its tokens; if `early`, sends
+/// that turn and prints `sent` before it waits.
+fn context(label: &[u8], wait: bool, early: bool) {
     let fd = open(label);
     check(fd >= 0, "open a session");
     let fd = fd as usize;
@@ -153,6 +167,10 @@ fn context(label: &[u8], wait: bool) {
     }
     check(turn(fd, 0, &context, &mut out) == Ok(0), "the context");
     print(b"ready\n");
+    if early {
+        send(fd, 8, &[5]);
+        print(b"sent\n");
+    }
     let mut line = [0u8; 8];
     if wait {
         check(
@@ -160,7 +178,10 @@ fn context(label: &[u8], wait: bool) {
             "go",
         );
     }
-    let n = turn(fd, 8, &[5], &mut out);
+    let n = match early {
+        true => answer(fd, &mut out),
+        false => turn(fd, 8, &[5], &mut out),
+    };
     check(n == Ok(8), "eight tokens");
     print_tokens(b"tokens", &out[..8]);
 }
@@ -295,7 +316,8 @@ fn main() -> i32 {
     match arg(1) {
         Some(b"chat") => chat(label),
         Some(b"fork") => fork(label),
-        Some(b"resume") => context(label, true),
+        Some(b"resume") => context(label, true, false),
+        Some(b"queue") => context(label, true, true),
         Some(b"hosted") => hosted(label),
         Some(b"bench") => bench(label),
         Some(b"none") => none(

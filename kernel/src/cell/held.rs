@@ -33,7 +33,7 @@ fn key(net: &Net, g: u32, holder: u32, rights: Rights) -> u64 {
 
 /// A channel the kernel makes for `owner` (a copy, a loaded cell), its
 /// room charged to `frames`; `None` if the budget or the memory refuse it.
-fn new_channel(net: &mut Net, tree: &Tree, owner: u32, frames: &Meter) -> Option<u32> {
+pub(super) fn new_channel(net: &mut Net, tree: &Tree, owner: u32, frames: &Meter) -> Option<u32> {
     if !frames.charge(rhizo_cap::ROOM) {
         return None;
     }
@@ -57,7 +57,7 @@ fn queue(net: &mut Net, end: u32, messages: &[Vec<u8>]) {
 /// Makes the descriptors and entries of `fs` at socket positions `made`
 /// (index in [`Fs::sockets`] order, new socket) refer to the new sockets,
 /// releasing the ones they replace.
-fn replace_sockets(net: &mut Net, fs: &mut Fs, made: &[(usize, u32)]) {
+pub(super) fn replace_sockets(net: &mut Net, fs: &mut Fs, made: &[(usize, u32)]) {
     if made.is_empty() {
         return;
     }
@@ -530,7 +530,7 @@ impl Host {
             if parent.is_some() {
                 to_place(&mut snapshot);
             }
-            match self.restore(snapshot, Resume::Eager, true, false) {
+            match self.restore(snapshot, Resume::Eager, (true, false), &[], &mut None) {
                 Ok(live) => lives.push((parent, kept, live)),
                 Err(_) => return Err(fail(self, lives)),
             }
