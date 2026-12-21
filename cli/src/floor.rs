@@ -115,6 +115,7 @@ impl Floor {
         Request::Floor {
             deny: self.deny.clone(),
             carved: self.carved.clone(),
+            index: Vec::new(),
         }
     }
 

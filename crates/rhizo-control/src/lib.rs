@@ -53,7 +53,9 @@ use alloc::vec::Vec;
 /// `add-cell-modules`, and a CPU set on `reparent`, design D17 of
 /// `add-cell-hierarchy`; 6: accelerators, design D10 of
 /// `add-accelerators`, and the module table the host loads, a cell's
-/// module policy at `run`, design D4 of `add-cell-modules`).
+/// module policy at `run`, design D4 of `add-cell-modules`, and builder
+/// cells: a flag at the end of `run`, the floor's `index` rules, design
+/// D5).
 pub const VERSION: u8 = 6;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
@@ -920,6 +922,11 @@ pub struct Run {
     /// set before it first runs. Written only when there is one, so a run
     /// without it reads as before. Boxed, as [`TreeInfo::modules`].
     pub modules: Option<alloc::boxed::Box<cell::Modules>>,
+    /// A builder cell (version 6, design D5 of `add-cell-modules`): a root
+    /// whose network reaches the floor's `index` rules, the package proxy,
+    /// which every other cell's floor keeps denied. Written only when set,
+    /// after the module policy; never kept in a snapshot.
+    pub builder: bool,
 }
 
 impl Default for Run {
@@ -935,6 +942,7 @@ impl Default for Run {
             watch: false,
             accel: Vec::new(),
             modules: None,
+            builder: false,
         }
     }
 }
@@ -1079,8 +1087,15 @@ pub enum Request {
     /// `add-cell-hierarchy`), in place of the one before: `deny`, beyond
     /// the host's own addresses as the guest sees them (always in it), and
     /// the exact endpoints `carved` out of it (the model's). Sent by
-    /// `rhizo up` after the hello; never scoped.
-    Floor { deny: Vec<Rule>, carved: Vec<Rule> },
+    /// `rhizo up` after the hello; never scoped. `index`, carved out for
+    /// builder cells only (the package proxy, version 6, design D5 of
+    /// `add-cell-modules`), is written only when there are some, so a
+    /// floor without them reads as before.
+    Floor {
+        deny: Vec<Rule>,
+        carved: Vec<Rule>,
+        index: Vec<Rule>,
+    },
     /// Register accelerator `name`, served by the broker at the kernel's
     /// `accel=`: the models it serves and the budget its handles are
     /// carved from (version 6). Replies [`Body::None`].
@@ -1193,7 +1208,10 @@ impl Request {
                     if let Some(m) = &run.modules {
                         w.modules(m);
                     }
-                } else if !run.accel.is_empty() || run.modules.is_some() {
+                    if run.builder {
+                        w.u8(1);
+                    }
+                } else if !run.accel.is_empty() || run.modules.is_some() || run.builder {
                     return Err(Error::Version);
                 }
                 kind::RUN
@@ -1291,8 +1309,19 @@ impl Request {
                 w.u32(*cell).limits(limits);
                 kind::LIMITS
             }
-            Request::Floor { deny, carved } => {
+            Request::Floor {
+                deny,
+                carved,
+                index,
+            } => {
                 w.rules(deny).rules(carved);
+                match (v6, index.is_empty()) {
+                    (_, true) => {}
+                    (true, false) => {
+                        w.rules(index);
+                    }
+                    (false, false) => return Err(Error::Version),
+                }
                 kind::FLOOR
             }
             Request::Publish { cell, attest } => {
@@ -1422,10 +1451,18 @@ impl Request {
                     })?,
                     false => Vec::new(),
                 },
-                // Present only when there is one: one encoding each.
-                modules: match v6 && !r.0.is_empty() {
+                // Present only when there is one: one encoding each. A
+                // policy takes more than the one byte of the builder flag.
+                modules: match v6 && r.0.len() > 1 {
                     true => Some(alloc::boxed::Box::new(r.modules()?)),
                     false => None,
+                },
+                builder: match v6 && !r.0.is_empty() {
+                    true => match r.u8()? {
+                        1 => true,
+                        _ => return Err(Error::Malformed),
+                    },
+                    false => false,
                 },
             }),
             kind::LIST => Request::List,
@@ -1563,6 +1600,13 @@ impl Request {
             kind::FLOOR => Request::Floor {
                 deny: r.rules()?,
                 carved: r.rules()?,
+                index: match v6 && !r.0.is_empty() {
+                    true => match r.rules()? {
+                        index if index.is_empty() => return Err(Error::Malformed),
+                        index => index,
+                    },
+                    false => Vec::new(),
+                },
             },
             kind::APPROVALS => Request::Approvals,
             kind::ANSWER => Request::Answer {
