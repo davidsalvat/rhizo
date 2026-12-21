@@ -6,8 +6,8 @@
 A snapshot (format version 22) SHALL hold a cell's `procs` flag, budget
 mode, process group, session, exit signal, ended children and the
 family objects its descriptors refer to, the family root's holding the
-shared descriptions and pipes once. A version-21 snapshot SHALL upgrade
-to one with no process state. A pending fork or `execve` SHALL never be
+shared descriptions and pipes once. A snapshot of the version before it
+(21) SHALL upgrade to one with no process state. A pending fork or `execve` SHALL never be
 recorded.
 
 #### Scenario: A family saved and loaded

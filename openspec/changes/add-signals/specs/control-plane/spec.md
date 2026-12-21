@@ -6,8 +6,12 @@
 `rhizo kill --signal NAME|NUMBER <id>` SHALL send that signal to the
 cell, and with `--tree` to every live cell of its subtree. `rhizo
 attach` SHALL send `SIGINT` on Ctrl-C and `SIGQUIT` on Ctrl-\ to the
-attached cell's subtree, and SHALL detach on a second Ctrl-C within one
-second.
+attached cell's process group, SHALL detach on Ctrl-] and on no other
+key, and its help SHALL name these keys.
+
+#### Scenario: Detach
+- **WHEN** an operator attached to a running cell presses Ctrl-]
+- **THEN** `rhizo attach` exits, the terminal is restored, and the cell keeps running and receives no signal
 
 #### Scenario: Ctrl-C
 - **WHEN** an operator attached to a cell running a loop without a `SIGINT` handler presses Ctrl-C
@@ -15,7 +19,8 @@ second.
 
 ### Requirement: Signals in protocol version 6
 The control protocol SHALL stay at version 6: the `kill` request SHALL
-carry the signal as an optional trailing byte, `ended` SHALL carry the
+carry the signal, and whether it goes to the cell's process group, as
+an optional trailing byte, `ended` SHALL carry the
 signal that ended a cell as an optional trailing byte, and encoding
 either for version 5 SHALL fail with a version error.
 

@@ -16,7 +16,7 @@ children, SHALL be refused with `EBUSY`.
 
 ### Requirement: Ctrl-C to the process group
 Ctrl-C and Ctrl-\ in `rhizo attach` SHALL reach only the cells of the
-attached cell's subtree in its process group.
+attached cell's subtree in its process group; Ctrl-] SHALL detach.
 
 #### Scenario: Background job
 - **WHEN** a shell attached with `rhizo attach` runs a command in a new session with `setsid` and another in the foreground, and the operator presses Ctrl-C

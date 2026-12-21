@@ -89,7 +89,9 @@ from, or shared within, what its family root was given.
 
 `add-signals` (delivery, `SIGCHLD`, `SIGKILL` for `timeout`,
 `Ending::Signal`), the cell hierarchy and views of `add-cell-hierarchy`,
-and snapshot format versions 20 and 21 before 22.
+and snapshot format version 21 before 22 (each upgrade is one step
+from the version before it; the coordinator may renumber at merge
+time).
 
 ## Capabilities
 

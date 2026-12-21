@@ -36,7 +36,7 @@ Snapshot format version 22 is reserved for this change (task 4.1).
 
 ## 4. Snapshots
 
-- [ ] 4.1 Snapshot format version 22: the `procs` flag and mode in the tree section, the process section, shared descriptions and family pipes in the family root's snapshot, the decoding checks, the step from 21 and a recorded version-21 file; a family suspended, resumed, saved and loaded through its root (design D11, D12); verify `cargo test -p rhizo-snapshot procs` and `version_21_file_upgrades`, and the in-kernel `family_across_suspend` (a pipeline waiting on a full pipe; eager and lazy resume; `rhizo save --tree` and load) on both architectures
+- [ ] 4.1 Snapshot format version 22: the `procs` flag and mode in the tree section, the process section, shared descriptions and family pipes in the family root's snapshot, the decoding checks, the step from the version before it (21) and a recorded file of that version; a family suspended, resumed, saved and loaded through its root (design D11, D12); verify `cargo test -p rhizo-snapshot procs` and `version_21_file_upgrades`, and the in-kernel `family_across_suspend` (a pipeline waiting on a full pipe; eager and lazy resume; `rhizo save --tree` and load) on both architectures
 
 ## 5. Benchmarks and documents
 

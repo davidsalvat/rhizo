@@ -6,8 +6,8 @@
 A snapshot (format version 19) SHALL hold each thread's signal mask,
 pending signals, alternate stack and interrupted call, and the cell's
 actions, pending and queued signals and timer as time left and
-interval, only for cells and threads that have signal state. A
-version-18 snapshot SHALL upgrade to one with no signal state. Decoding
+interval, only for cells and threads that have signal state; one of
+the version before it SHALL upgrade to one with none. Decoding
 SHALL refuse handlers outside the lower half, more than 64 queued
 signals, signal numbers outside 1 to 64 and masks blocking `SIGKILL` or
 `SIGSTOP`.

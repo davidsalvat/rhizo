@@ -54,7 +54,7 @@ another domain.
   is `ESRCH`, whatever exists in another domain.
 - **From the host**: `rhizo kill --signal NAME [--tree] <id>`, and
   `rhizo attach` turning Ctrl-C into `SIGINT` for the attached cell's
-  subtree. The control protocol stays at version 6: the `kill` request
+  process group, with Ctrl-] to detach. The control protocol stays at version 6: the `kill` request
   gains an optional trailing signal byte, and `ended` an optional
   trailing byte naming the signal that ended the cell; a frame of
   version 5 cannot carry either (`Error::Version`).

@@ -349,8 +349,9 @@ A family root starts with both equal to its own number.
   `ENOTTY`, as on a descriptor that is not a terminal. `bash` started
   without a terminal runs without job control, as it does under a pipe
   on Linux.
-- Ctrl-C from `rhizo attach` (S-D9) goes to the attached cell's process
-  group: the live cells of its subtree whose `pgid` is the attached
+- Ctrl-C from `rhizo attach` (S-D9, decided by the coordinator; Ctrl-]
+  detaches) goes to the attached cell's process group, which this
+  change gives members: the live cells of its subtree whose `pgid` is the attached
   cell's. A process that called `setsid` or moved to another group is
   not interrupted, as a background job is not on a terminal. The
   protocol does not change.
@@ -434,14 +435,18 @@ budget mode `family`, and a process section after the handles section:
   ends), with the volume itself recorded as a live mount owned by the
   root (version 13's views).
 
-A pending fork or exec is never recorded (D3). The step from 21 writes
+A pending fork or exec is never recorded (D3). The step from the version before it (21) writes
 an empty process section and mode `reserved`. Decoding refuses records
 whose numbers are not in the bundle, pipes past `PIPE_CAP`, and a
 `family` mode on a cell without a family root above it in the same
 bundle.
 
-Version 22 is reserved by the coordinator; 20 and 21 must be in first
-(open question 3).
+Version 22 is reserved by the coordinator (decided by the coordinator:
+18 `add-cpu-profile`, 19 `add-signals`, 20 `incremental-suspend`'s
+difference files, 21 budgets, 22 this change, 23 volumes). The upgrade
+is one step from the version before it (21). The coordinator may
+renumber at merge time if another reserved version lands first; the
+step then follows the new number.
 
 ## D13. Where the change touches shared code
 
@@ -520,20 +525,21 @@ packed tree (the differential check):
 - `gcc`: compiles and links a C program (`cc1`, `as`, `collect2`, `ld`)
   and runs it.
 
-## Open questions for the coordinator
+## Decided by the coordinator
 
-1. **The family budget** (D5) extends "reserved children only" with a
-   second mode, which the spec left room for. The coordinator's brief
-   said "carved from the parent"; the family as a whole is carved, its
-   processes are not. If carving per process is required, the design
-   needs a rule for how much each fork takes, and every known rule
-   fails some target program.
-2. **`vfork` as a copy** (D2) loses glibc `posix_spawn`'s error report
-   (exit 127 instead). Acceptable for the target programs; the exact
-   alternative is recorded.
-3. **Versions 20 and 21** must be in before 22; if they are not when
-   task 4.1 starts, it waits.
-4. Whether `SIGCHLD` should also be raised for children made through
-   the kernel endpoint. This design raises it only for process children:
-   endpoint children report through their handle, and a POSIX program
-   would get `SIGCHLD` for children its `wait4` cannot see.
+1. **The family budget** (D5) is accepted as designed: the family is
+   carved from its root's parent, and its processes share it (budget
+   mode `family`).
+2. **`vfork` as a copy** (D2) is accepted. The exit status 127 on an
+   `execve` failure under glibc's `posix_spawn` is a recorded
+   limitation; CPython's `subprocess` reports exec errors through its
+   own error pipe (`_posixsubprocess`) and is unaffected. The exact
+   alternative (the child as a thread of its parent until `execve`)
+   stays recorded in D2.
+3. **Snapshot versions** (D12): 22 is this change's, one step from the
+   version before it; the coordinator may renumber at merge time.
+4. **Ctrl-C in `rhizo attach`** goes to the attached cell's process
+   group; Ctrl-] detaches (`add-signals` D9).
+5. **`SIGCHLD`** only for process children (D7).
+6. **Order**: this change waits for phases 1 and 2 of `add-signals`;
+   hook H1 lands before H2 (D13), in separate pull requests.

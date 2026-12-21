@@ -394,16 +394,21 @@ Alternatives:
   with `--tree`, to every live cell of its subtree (each target gets
   `SI_KERNEL`, `si_pid` 0). Without `--signal`, `rhizo kill` is what it
   is today.
-- `rhizo attach <id>` turns Ctrl-C into `SIGINT` for the attached
-  cell's subtree (`kill --tree --signal INT`), and Ctrl-\ into
-  `SIGQUIT`. A second Ctrl-C within one second leaves `attach` without
-  sending, so an operator can always detach. `add-cell-processes`
-  narrows the subtree to the attached cell's process group (its design
-  D9), with no protocol change.
+- `rhizo attach <id>` turns Ctrl-C into `SIGINT` and Ctrl-\ into
+  `SIGQUIT` for the attached cell's **process group**, and **Ctrl-]**
+  detaches, as `telnet` and `virsh console` do (decided by the
+  coordinator: one way to detach, no double Ctrl-C). Until
+  `add-cell-processes`, a cell's process group is the cell alone;
+  that change gives groups their members (its design D9). `rhizo
+  attach --help` and the banner `attach` prints name both keys.
+  `attach` reads the terminal in raw mode only while attached and
+  restores it on every exit.
 - **Protocol** (version 6, no new version): the `kill` request
   (`Request::Kill`, `Request::KillTree`) gains an optional trailing
-  byte, the signal number, written only when set; a frame without it
-  decodes as today (the kernel's kill). `Message::Ended` gains an
+  byte, written only when set: the signal number (1 to 64) in its low
+  seven bits, and bit 7 set to send it to the cell's process group
+  instead of the cell (what `attach` sends); a frame without it decodes
+  as today (the kernel's kill). `Message::Ended` gains an
   optional trailing byte, the number of the signal that ended the
   cell. `encode_as(5, ..)` of a `kill` with a signal returns
   `Error::Version`; a version-5 `ended` never carries one. The kernel
@@ -463,7 +468,7 @@ and, when set, the cell's actions, pending set, standard infos, queued
 real-time signals, and the timer as **time left** and interval (as
 deadlines become time left, `crates/rhizo-snapshot/src/lib.rs`). The
 host-held pending set of a suspended cell (D8) goes into its snapshot
-when it is saved. The upgrade step from 18 adds both flags as 0 (no
+when it is saved. The upgrade step from the version before it (18) adds both flags as 0 (no
 signal state). Decoding refuses a handler or restorer outside the lower
 half, a queue past 64, signal numbers outside 1–64, and masks that block
 `SIGKILL` or `SIGSTOP`.
@@ -478,10 +483,14 @@ What copies keep:
   cell, not to its copies).
 - The AArch64 return page is mapped again, never recorded.
 
-The version number is the coordinator's: 18 is reserved for
-`incremental-suspend` D7, so the step to 19 is written from 18. If 18
-has not merged when task 4.1 starts, the coordinator decides whether
-4.1 waits or 18 is reassigned (open question 1).
+The version number is the coordinator's (decided by the coordinator).
+The reserved numbers are 18 `add-cpu-profile` (W11), 19 this change, 20
+`incremental-suspend`'s difference files, 21 budgets, 22
+`add-cell-processes`, 23 volumes. Each upgrade is one step from the
+version before it, so version 19's step reads version 18 (CPU
+profiles), whatever 18 holds. The coordinator may renumber at merge
+time if another reserved version lands first; the step then follows
+the new number, and nothing else in this design changes.
 
 ## D12. Performance
 
@@ -559,13 +568,17 @@ signal can carry between cells that may already signal each other
   (`signal.alarm`, `signal.setitimer`, `faulthandler`) in the CPython
   test cell.
 
-## Open questions for the coordinator
+## Decided by the coordinator
 
-1. Version 19 is written as a step from 18 (`incremental-suspend` D7).
-   If 18 is not merged when task 4.1 starts, 4.1 waits, or the
-   coordinator reassigns 18; the rest of this change does not depend on
-   it (the snapshot task is the last of the library and kernel work).
-2. Ctrl-C in `rhizo attach` interrupts instead of detaching, with a
-   second Ctrl-C within one second to detach (D9). If operators rely on
-   Ctrl-C detaching today, the alternative is an explicit key
-   (`--signals` to opt in).
+1. **Snapshot versions**: 19 is this change's, one step from the
+   version before it (18, `add-cpu-profile`); the coordinator may
+   renumber at merge time if another reserved version lands first
+   (D11).
+2. **Ctrl-C in `rhizo attach`** sends `SIGINT` to the attached cell's
+   process group, and Ctrl-] detaches; there is one way to detach, no
+   double Ctrl-C (D9).
+3. **`SIGCHLD`** is raised only for process children
+   (`add-cell-processes` D7), never for children made through the
+   kernel endpoint, whose end their handle reports.
+4. **Order**: `add-cell-processes` waits for phases 1 and 2 of this
+   change; hook H1 lands before H2, in separate pull requests.
