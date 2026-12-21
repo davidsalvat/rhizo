@@ -5,7 +5,7 @@
 //! copies and templates, and its action reaching a subtree.
 
 use super::*;
-use crate::cell::{deadline_due, now_ns};
+use crate::cell::now_ns;
 use rhizo_cap::{Actor, Error as TreeError, Limits, NetBudget, OnDeadline, Spec};
 use rhizo_cell::quota::Quota;
 
@@ -199,7 +199,12 @@ fn wait_until(at: u64) {
 /// as the control kernel's loop does (design D4).
 fn due(host: &mut Host) -> bool {
     host.ask_by(now_ns() + 2 * MS);
-    deadline_due()
+    deadline_due(host)
+}
+
+/// Whether a running deadline is due now.
+fn deadline_due(host: &Host) -> bool {
+    host.tree().next_deadline().is_some_and(|at| now_ns() >= at)
 }
 
 /// Spec `cell-hierarchy`, "The clock stops while suspended": a cell with
@@ -217,9 +222,9 @@ fn the_deadline_counts_live_time() {
     let ts0 = now_ns();
     let snapshot = host.suspend(id).expect("live");
     let ts1 = now_ns();
-    assert!(!deadline_due());
+    assert!(!deadline_due(&host));
     wait_until(ts1 + 500 * MS);
-    assert!(!deadline_due(), "no clock runs while it is suspended");
+    assert!(!deadline_due(&host), "no clock runs while it is suspended");
     assert!(host.expired(now_ns()).is_empty());
     let tr0 = now_ns();
     let id = host
@@ -242,7 +247,7 @@ fn the_deadline_counts_live_time() {
         (due - tr1 - left_max) / MS
     );
     assert_eq!(host.expired(due), [(id, OnDeadline::Suspend)]);
-    assert!(!deadline_due(), "the deadline is removed");
+    assert!(!deadline_due(&host), "the deadline is removed");
     assert!(host.kill(id));
 }
 
@@ -279,7 +284,7 @@ fn the_action_reaches_the_subtree() {
     assert_eq!(expired, [(parent, OnDeadline::Suspend)], "the outermost");
     let snapshots = host.suspend_tree(parent, Actor::Host).expect("the host's");
     assert_eq!(snapshots.len(), 2, "the whole subtree");
-    assert!(!deadline_due());
+    assert!(!deadline_due(&host));
     assert!(host.expired(u64::MAX).is_empty(), "it does not come back");
 }
 

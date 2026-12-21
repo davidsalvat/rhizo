@@ -1,30 +1,16 @@
 //! Network budgets and deadlines of the host's cells (change
 //! `add-budgets-v2`, design D1 to D5): what the tree holds, given to the
-//! sockets' buckets and to the control kernel's clock. Until the host sets
+//! sockets' buckets and to the deadlines' clocks. Until the host sets
 //! a first budget or deadline, every hook here is one relaxed load.
 
 use super::*;
 use rhizo_cap::{Error as TreeError, NetBudget, OnDeadline};
 
 /// A budget or a deadline was ever set: only then do tree changes reach
-/// the sockets' buckets and the next deadline.
+/// the sockets' buckets. A static, not a field of the host: a control
+/// kernel has one host, and in tests a stale `true` costs work, never
+/// correctness.
 static ANY: AtomicBool = AtomicBool::new(false);
-
-/// The earliest running deadline, in the monotonic nanoseconds of
-/// [`now_ns`]; `u64::MAX` while there is none. It may be early (its cell
-/// ended), never late.
-static NEXT_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
-
-/// Whether a deadline is due (design D4): one relaxed load, and the clock
-/// read only while a deadline runs.
-#[cfg_attr(
-    not(feature = "control"),
-    allow(dead_code, reason = "used by the control kernel")
-)]
-pub fn deadline_due() -> bool {
-    let next = NEXT_DEADLINE.load(Ordering::Relaxed);
-    next != u64::MAX && now_ns() >= next
-}
 
 /// Whether a budget or deadline was ever set.
 pub(super) fn any() -> bool {
@@ -45,8 +31,8 @@ impl Host {
     /// them). Refused, changing nothing, if the budget does not fit its
     /// owner's or what is carved below it ([`TreeError::Budget`]).
     #[cfg_attr(
-        not(any(feature = "ktest", feature = "control")),
-        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
+        not(feature = "ktest"),
+        allow(dead_code, reason = "used by in-kernel tests")
     )]
     pub fn set_budgets(
         &mut self,
@@ -80,8 +66,8 @@ impl Host {
     /// acts on each one's subtree; a cell inside another due one is left
     /// to its ancestor's action.
     #[cfg_attr(
-        not(any(feature = "ktest", feature = "control")),
-        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
+        not(feature = "ktest"),
+        allow(dead_code, reason = "used by in-kernel tests")
     )]
     pub fn expired(&mut self, now: u64) -> Vec<(u32, OnDeadline)> {
         if !any() {
@@ -91,8 +77,8 @@ impl Host {
     }
 
     /// The tree changed: gives every network the bucket its cell charges
-    /// (design D2), and the next deadline to [`deadline_due`]. Called by
-    /// `tree_mut` once a budget or deadline was set.
+    /// (design D2). Called by `tree_mut` once a budget or deadline was
+    /// set.
     #[cold]
     #[inline(never)]
     pub(super) fn budgets_changed(&mut self) {
@@ -107,8 +93,6 @@ impl Host {
             }
         }
         rows.sort_unstable_by_key(|&(n, ..)| n);
-        let next = tree.next_deadline().unwrap_or(u64::MAX);
-        NEXT_DEADLINE.store(next, Ordering::Relaxed);
         with_net(|net| net.set_budgets(&rows));
     }
 
