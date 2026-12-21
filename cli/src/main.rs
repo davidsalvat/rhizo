@@ -241,7 +241,14 @@ fn main() -> ExitCode {
                 template,
                 place,
                 bind,
-            } => load(&mut Client::connect(&dir)?, &file, template, &place, bind),
+                bind_accel,
+            } => load(
+                &mut Client::connect(&dir)?,
+                &file,
+                template,
+                &place,
+                (bind, bind_accel),
+            ),
             Command::Grant {
                 to,
                 object,
@@ -477,14 +484,15 @@ fn accel_engine(engine: args::Engine) -> Result<Box<dyn accel::Engine>, String> 
 
 /// Registers the fake engine of the VM's broker as accelerator `fake`
 /// (`up --accelerator fake`): its one model, the device memory the broker
-/// starts with, all of its time and 64 sessions.
+/// starts with, as much of cells' memory for its sessions' KV in
+/// snapshots, all of its time and 64 sessions.
 fn register_fake(dir: &Dir) -> Result<(), String> {
     let request = Request::Accel {
         name: b"fake".to_vec(),
         models: vec![accel::fake_model()],
         budget: rhizo_control::AccelBudget {
             mem: 1 << 30,
-            kv_host: 0,
+            kv_host: 1 << 30,
             time: 1000,
             sessions: 64,
         },
@@ -843,6 +851,18 @@ fn send_load(
     placement: Placement,
     bind: Vec<(Vec<u8>, u32)>,
 ) -> Result<Reply, String> {
+    send_bound_load(client, bytes, template, placement, (bind, Vec::new()))
+}
+
+/// [`send_load`] whose cell's model sessions take accelerator handles
+/// (`--bind-accel`).
+fn send_bound_load(
+    client: &mut Client,
+    bytes: Vec<u8>,
+    template: bool,
+    placement: Placement,
+    (bind, bind_accel): (Vec<(Vec<u8>, u32)>, Vec<rhizo_control::AccelGrant>),
+) -> Result<Reply, String> {
     let size = bytes.len() as u64;
     let transfer = xtask::control::Transfer::new(Vmm::parse(&client.info.vmm)?)?;
     let host = transfer.host;
@@ -853,6 +873,7 @@ fn send_load(
         host,
         placement,
         bind,
+        bind_accel,
     })?;
     sent.join().map_err(|_| "the transfer panicked")??;
     Ok(reply)
@@ -864,7 +885,7 @@ fn load(
     file: &std::path::Path,
     template: bool,
     place: &tree::Place,
-    bind: Vec<(String, u32)>,
+    (bind, bind_accel): (Vec<(String, u32)>, Vec<rhizo_control::AccelGrant>),
 ) -> Result<(), String> {
     let placement = placement(client, place)?.unwrap_or_else(Placement::root);
     let bind = bind
@@ -873,7 +894,7 @@ fn load(
         .collect();
     let bytes = std::fs::read(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
     let n = bytes.len();
-    let reply = send_load(client, bytes, template, placement, bind)
+    let reply = send_bound_load(client, bytes, template, placement, (bind, bind_accel))
         .map_err(|e| format!("{}: {e}", file.display()))?;
     let what = match (&reply.body, template) {
         (Body::Cell(cell), true) => format!("template {cell}"),

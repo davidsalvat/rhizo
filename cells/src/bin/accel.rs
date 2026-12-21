@@ -18,6 +18,10 @@
 //!   its turn;
 //! - `queue LABEL`: as `resume`, but sends its turn before it waits, and
 //!   prints `sent` then; it reads the answer after the line;
+//! - `await LABEL`: as `resume`, but waits until `/run/rhizo/cell/go` is
+//!   there (looking every millisecond, at most a minute of its own time)
+//!   instead of a line: the host saves it, loads it into another VM and
+//!   grants it `go` there;
 //! - `hosted LABEL`: opens a session on its handle `LABEL`, on a hosted
 //!   model whose tokens are bytes, sends a turn of a long prompt that
 //!   generates none (max 0), starting with 16 random hex digits, prints
@@ -43,6 +47,10 @@ use rhizo_cells::{arg, check, loopback, now_ns, nr, number, print, syscall, tcp_
 const TURN_MAX: usize = 4096;
 
 const AT_FDCWD: usize = -100isize as usize;
+#[cfg(target_arch = "aarch64")]
+const FACCESSAT: usize = 48;
+#[cfg(target_arch = "x86_64")]
+const FACCESSAT: usize = 269;
 const O_RDWR: usize = 2;
 
 fn print_number(n: usize) {
@@ -149,14 +157,24 @@ fn chat(label: &[u8]) {
 }
 
 fn fork(label: &[u8]) {
-    context(label, false, false);
+    context(label, Wait::No, false);
+}
+
+/// What `context` waits for after `ready`.
+#[derive(Clone, Copy, PartialEq)]
+enum Wait {
+    No,
+    /// A line on its standard input.
+    Line,
+    /// `/run/rhizo/cell/go`.
+    Go,
 }
 
 /// Sends a session on `LABEL` a turn of 4,096 tokens that generates none,
-/// prints `ready`, waits for a line on its standard input if `wait`, then
-/// takes a turn (max 8; token 5) and prints its tokens; if `early`, sends
-/// that turn and prints `sent` before it waits.
-fn context(label: &[u8], wait: bool, early: bool) {
+/// prints `ready`, waits as `wait` says, then takes a turn (max 8; token
+/// 5) and prints its tokens; if `early`, sends that turn and prints `sent`
+/// before it waits.
+fn context(label: &[u8], wait: Wait, early: bool) {
     let fd = open(label);
     check(fd >= 0, "open a session");
     let fd = fd as usize;
@@ -172,11 +190,23 @@ fn context(label: &[u8], wait: bool, early: bool) {
         print(b"sent\n");
     }
     let mut line = [0u8; 8];
-    if wait {
-        check(
+    match wait {
+        Wait::No => {}
+        Wait::Line => check(
             syscall(nr::READ, [0, line.as_mut_ptr() as usize, 8, 0, 0, 0]) > 0,
             "go",
-        );
+        ),
+        Wait::Go => {
+            let go = b"/run/rhizo/cell/go\0";
+            let ms: [usize; 2] = [0, 1_000_000];
+            let there = || syscall(FACCESSAT, [AT_FDCWD, go.as_ptr() as usize, 0, 0, 0, 0]) == 0;
+            let mut waited = 0;
+            while !there() {
+                check(waited < 60_000, "go within a minute");
+                syscall(nr::NANOSLEEP, [ms.as_ptr() as usize, 0, 0, 0, 0, 0]);
+                waited += 1;
+            }
+        }
     }
     let n = match early {
         true => answer(fd, &mut out),
@@ -316,8 +346,9 @@ fn main() -> i32 {
     match arg(1) {
         Some(b"chat") => chat(label),
         Some(b"fork") => fork(label),
-        Some(b"resume") => context(label, true, false),
-        Some(b"queue") => context(label, true, true),
+        Some(b"resume") => context(label, Wait::Line, false),
+        Some(b"queue") => context(label, Wait::Line, true),
+        Some(b"await") => context(label, Wait::Go, false),
         Some(b"hosted") => hosted(label),
         Some(b"bench") => bench(label),
         Some(b"none") => none(

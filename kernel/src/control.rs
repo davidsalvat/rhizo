@@ -95,11 +95,14 @@ struct Entry {
 /// What a cell loaded from bytes takes when it is resumed: its placement
 /// (`None`: a root), the number its snapshot held (which it never takes
 /// again), and the labels of its recorded cell handles the host binds to
-/// cells of this kernel (`load --bind`, by the host's identifiers).
+/// cells of this kernel (`load --bind`, by the host's identifiers), and
+/// the accelerator handles its model sessions take under their labels
+/// (`load --bind-accel`).
 struct Pending {
     placement: Option<Placement>,
     skip: u32,
     bind: Vec<(Vec<u8>, u32)>,
+    bind_accel: Vec<rhizo_control::AccelGrant>,
 }
 
 struct Server {
@@ -197,6 +200,7 @@ pub fn serve() {
             if server.handle(item) {
                 // The reply to the power off goes out before the VM does.
                 link::finish();
+                accel::report();
                 crate::stack::report();
                 return;
             }
@@ -577,15 +581,21 @@ impl Server {
                 host,
                 placement,
                 bind,
+                bind_accel,
             } => {
                 // A bundle is loaded from here, past `load`'s frame: a
                 // debug build's stack holds the deeper path of its members.
+                self.accel_bindable(template, &bind_accel)?;
                 let bytes = self.fetch(size, template, host, &placement, &bind)?;
                 match bytes.starts_with(rhizo_snapshot::bundle::MAGIC) {
-                    true => {
-                        self.load_tree(&bytes, template || !placement.is_root() || !bind.is_empty())
-                    }
-                    false => self.load(bytes, template, placement, bind),
+                    true => self.load_tree(
+                        &bytes,
+                        template
+                            || !placement.is_root()
+                            || !bind.is_empty()
+                            || !bind_accel.is_empty(),
+                    ),
+                    false => self.load(bytes, template, placement, (bind, bind_accel)),
                 }
             }
             Request::Grant {
@@ -705,6 +715,9 @@ impl Server {
     /// then takes the placement it was loaded with, or, if the tree
     /// refuses it, is suspended again (a root) and the reply says why.
     fn resume(&mut self, target: u32) -> Outcome {
+        // The accelerator handles its sessions take, while its device is
+        // there.
+        let binds = self.accel_binds(target)?;
         let entry = self.entry(target)?;
         let snapshot = match core::mem::replace(&mut entry.place, Place::Ended(State::Killed)) {
             Place::Suspended(snapshot) => snapshot,
@@ -719,7 +732,15 @@ impl Server {
             .as_ref()
             .filter(|p| !p.bind.is_empty())
             .map(|_| snapshot.handles());
-        let cell = match self.host.resume(snapshot, Resume::Lazy, true, false) {
+        let mut refused = None;
+        let resumed = match binds.is_empty() {
+            true => self.host.resume(snapshot, Resume::Lazy, true, false),
+            false => {
+                self.host
+                    .resume_bound(snapshot, Resume::Lazy, true, false, &binds, &mut refused)
+            }
+        };
+        let cell = match resumed {
             Ok(cell) => cell,
             Err(snapshot) => {
                 self.entry(target)?.place = Place::Suspended(snapshot);
@@ -731,6 +752,13 @@ impl Server {
         let Some(pending) = entry.pending.take() else {
             return Ok(Body::None);
         };
+        if let Err((error, why)) = self.accel_bound(target, cell, &pending.bind_accel, refused) {
+            let left = self.suspend_again(target, cell)?;
+            return Err((
+                error,
+                format!("{why}; the cell is {left}, holding no accelerator handle"),
+            ));
+        }
         if let Some(placement) = pending.placement {
             let placed = self.target(&placement).and_then(|(parent, spec)| {
                 self.host
@@ -902,7 +930,7 @@ impl Server {
         bytes: Vec<u8>,
         template: bool,
         placement: Placement,
-        bind: Vec<(Vec<u8>, u32)>,
+        (bind, bind_accel): (Vec<(Vec<u8>, u32)>, Vec<rhizo_control::AccelGrant>),
     ) -> Outcome {
         // A delta file loads against its base module (design D4 of
         // `add-cell-modules`).
@@ -920,8 +948,10 @@ impl Server {
             cell::to_place(&mut snapshot);
         }
         let source = snapshot.tree().pid;
-        if !bind.is_empty() {
-            grants::recorded(&snapshot.handles(), &bind)?;
+        if !bind.is_empty() || !bind_accel.is_empty() {
+            let handles = snapshot.handles();
+            grants::recorded(&handles, &bind)?;
+            accel::recorded(&handles, &bind_accel)?;
         }
         let (place, cell, pending) = if template {
             let t = self
@@ -942,10 +972,12 @@ impl Server {
             }
             (Place::Template(t), t, None)
         } else {
-            let pending = (!placement.is_root() || !bind.is_empty()).then(|| Pending {
+            let more = !placement.is_root() || !bind.is_empty() || !bind_accel.is_empty();
+            let pending = more.then(|| Pending {
                 placement: (!placement.is_root()).then_some(placement),
                 skip: source,
                 bind,
+                bind_accel,
             });
             (Place::Suspended(snapshot), 0, pending)
         };
@@ -1037,7 +1069,7 @@ impl Server {
                 Error::Invalid,
                 String::from(
                     "a subtree's file loads as running cells, its root a root: no --template, \
-                     placement or --bind",
+                     placement, --bind or --bind-accel",
                 ),
             ));
         }

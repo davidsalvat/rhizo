@@ -840,6 +840,34 @@ the coordinator):
   the KV blocks of its pages with `Import` when the handle reaches the
   model the record names and the tokens no block covers with `Append`,
   and on another model is prefilled from its tokens, importing nothing.
+- **`rhizo load --bind-accel` (decided by the coordinator).** Control
+  protocol version 6's `load` gains a list at its end: the accelerator
+  handles (accelerator name, rights, label, budget, as `run` gives
+  them) the loaded cell's model sessions take under their labels.
+  Written only when there are some, after the cell bindings, which are
+  then written even if empty, so a load without them reads as before;
+  version 5 cannot say them (`encode_as` refuses with `Version`). The
+  control kernel refuses a template, an accelerator not registered and
+  a label the snapshot records no session under before any byte moves;
+  at the resume it gives the handles through `Host::resume_bound`, all
+  or none: if one is refused, none is given, no session is put back, and
+  the cell is suspended again. Each binding is audited as `granted`
+  (`bound at load`). The CLI gives each handle the right `infer` and
+  the budget `--accel-mem`, `--accel-time`, `--accel-sessions` and
+  `--accel-kv` say.
+- **`--accel-kv` (decided by the coordinator).** A handle's
+  `accel.kv_host` was 0 from every CLI command, so no KV reached a
+  snapshot and every loaded session prefilled again. `--accel-kv SIZE`
+  on `run`, `grant accel` and `load` (default 0) sets it, and `rhizo up
+  --accelerator fake` registers the fake with 1 GiB of it.
+- **What the `control` step reads of a prefill (decided by the
+  coordinator).** The host has no counter of the broker's prefills: the
+  control kernel prints `accel: N tokens prefilled again` at its power
+  off, as it prints its stack's use, and the step checks it is 0 in the
+  VM a saved cell's sessions were loaded into. A broker with another
+  fingerprint is checked in-kernel only
+  (`another_model_prefills_a_loaded_session_again`): `rhizo up` registers
+  the fake's one model.
 - **Control protocol version 6** (5 went to `add-cell-modules`; the host
   speaks 6 and 5, as D20 of `add-cell-hierarchy` has it):
   - `rhizo up --accelerator SPEC` starts or connects the broker (`fake`,
