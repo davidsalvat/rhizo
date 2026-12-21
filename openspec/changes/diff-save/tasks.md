@@ -7,7 +7,7 @@
 
 ## 1. Libraries
 
-- [ ] 1.1 `rhizo-mm`: the clean mark in `EntryFormat` on both architectures and the write-fault decision (clean: writable in place; clean and copy-on-write: copy, not clean); verify `cargo test -p rhizo-mm`
+- [x] 1.1 `rhizo-mm`: the clean mark in `EntryFormat` on both architectures and the write-fault decision (clean: writable in place; clean and copy-on-write: copy, not clean); verify `cargo test -p rhizo-mm`
 - [ ] 1.2 `rhizo-snapshot`: format version 20 (export id and base id in the tree section, the step from 19), the clean flag in records kept by capture and restore, export writing clean pages as base records with the flag cleared; verify `cargo test -p rhizo-snapshot`
 - [ ] 1.3 `rhizo-control`: `save`'s flags and base id, the export id in its reply, the previous version without them (`encode_as(6)` returns `Error::Version` when one is set); verify `cargo test -p rhizo-control`
 

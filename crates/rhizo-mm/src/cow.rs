@@ -480,7 +480,13 @@ impl<F: EntryFormat> PageTable<F> {
             return Ok(true); // already resolved (a stale TLB entry faulted)
         }
         let wx = WX && flags.contains(PageFlags::WRITE_OR_EXEC);
-        if !flags.contains(PageFlags::COPY_ON_WRITE) && !wx {
+        // A clean page is writable: its first write since a tracked save
+        // (change `diff-save`, design D1) makes it so in place, or copies
+        // it if its frame is shared, and it is no longer clean. A clean
+        // write-or-execute page is left to `resolve_write_wx`, as a running
+        // one is, so it is never made writable while executable.
+        let clean = F::is_clean(entry) && !flags.contains(PageFlags::WRITE_OR_EXEC);
+        if !flags.contains(PageFlags::COPY_ON_WRITE) && !wx && !clean {
             return Ok(false);
         }
         let size = match level {
@@ -489,7 +495,10 @@ impl<F: EntryFormat> PageTable<F> {
             _ => PageSize::Huge,
         };
         let page = F::address(entry) & !(size.bytes() - 1);
-        let mut writable = F::with_cow(F::with_leaf_writable(entry, true), false);
+        let mut writable = F::with_clean(
+            F::with_cow(F::with_leaf_writable(entry, true), false),
+            false,
+        );
         if wx {
             writable = F::with_leaf_executable(writable, false);
         }

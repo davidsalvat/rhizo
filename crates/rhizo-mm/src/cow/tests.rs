@@ -208,6 +208,19 @@ impl<F: EntryFormat> World<F> {
         table + index(virt, 0) * 8
     }
 
+    /// Whether the page at `virt`, of any size, carries the clean mark.
+    fn clean(&self, pt: &PageTable<F>, virt: u64) -> bool {
+        let mut table = pt.root();
+        for level in (0..4).rev() {
+            let entry = self.mem.read_u64(table + index(virt, level) * 8);
+            if F::is_leaf(entry, level) {
+                return F::is_clean(entry);
+            }
+            table = F::address(entry);
+        }
+        unreachable!("level 0 is a leaf")
+    }
+
     fn flags(&self, pt: &PageTable<F>, virt: u64) -> PageFlags {
         pt.translate(&self.mem, virt).unwrap().flags
     }
@@ -366,6 +379,138 @@ fn wx_pages_in_clones<F: EntryFormat>() {
         pt.destroy_lower_half(&mut w.mem, &mut w.frames);
     }
     assert_eq!(w.frames.live(), 0);
+}
+
+/// A clean page (change `diff-save`, design D1): unchanged since a tracked
+/// save, so read-only in its entry with the clean mark.
+const CLEAN: PageFlags = RO.union(PageFlags::CLEAN);
+
+/// Resolves a write fault on `virt` through `resolve_write` alone, as the
+/// kernel's copy-on-write path does.
+fn resolve<F: EntryFormat>(w: &mut World<F>, pt: &PageTable<F>, virt: u64) -> bool {
+    pt.resolve_write(
+        &mut w.mem,
+        &mut w.frames,
+        &mut RecordingTlb::default(),
+        virt,
+    )
+    .unwrap()
+}
+
+/// Its first write makes a clean page writable in place, same frame, no
+/// longer clean; a read-only page that is not clean stays refused.
+fn clean_pages_are_written_in_place<F: EntryFormat>() {
+    let mut w = World::<F>::new();
+    let pt = w.table();
+    w.map(&pt, 0x1000, PageSize::Small, CLEAN);
+    w.map(&pt, 0x2000, PageSize::Small, RO);
+    w.map(&pt, 0x4000_0000_0000, PageSize::Large, CLEAN);
+    let before = w.frames.live();
+    for at in [0x1000, 0x4000_0000_0000] {
+        let frame = w.page(&pt, at);
+        assert!(w.clean(&pt, at));
+        assert!(!w.flags(&pt, at).is_writable(), "read-only while clean");
+        assert!(resolve(&mut w, &pt, at));
+        let f = w.flags(&pt, at);
+        assert!(f.is_writable(), "writable after its first write: {f:?}");
+        assert!(!w.clean(&pt, at) && !f.contains(PageFlags::COPY_ON_WRITE));
+        assert_eq!(w.page(&pt, at), frame, "in place, no copy");
+        assert!(resolve(&mut w, &pt, at), "a stale fault changes nothing");
+    }
+    assert_eq!(w.frames.live(), before, "no frame taken");
+    assert!(
+        !resolve(&mut w, &pt, 0x2000),
+        "read-only, not clean: refused"
+    );
+    assert!(!w.flags(&pt, 0x2000).is_writable());
+    pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+    assert_eq!(w.frames.live(), 0);
+}
+
+/// A clean page whose frame is shared, by a fork or a clone, or marked
+/// copy-on-write too, is copied by its first write, and the copy is not
+/// clean; the other holder still reads the old bytes.
+fn shared_clean_pages_are_copied<F: EntryFormat>() {
+    let mut w = World::<F>::new();
+    let parent = w.table();
+    w.map(&parent, 0x1000, PageSize::Small, CLEAN);
+    w.map(&parent, 0x2000, PageSize::Small, RW);
+    w.mem.write_u64(w.page(&parent, 0x1000), 7);
+    assert!(w.write(&parent, 0x2000, 8));
+    let child = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+    // A clean page shared by the fork, without the copy-on-write mark.
+    let shared = w.page(&parent, 0x1000);
+    assert!(resolve(&mut w, &child, 0x1000));
+    assert_ne!(w.page(&child, 0x1000), shared, "copied");
+    w.mem.write_u64(w.page(&child, 0x1000), 70);
+    assert!(resolve(&mut w, &parent, 0x1000));
+    assert_eq!(w.page(&parent, 0x1000), shared, "alone again: in place");
+    assert_eq!((w.read(&parent, 0x1000), w.read(&child, 0x1000)), (7, 70));
+    // Clean and copy-on-write, as a resumed fork's page may be.
+    let slot = w.slot(&parent, 0x2000);
+    let entry = w.mem.read_u64(slot);
+    assert!(F::flags(entry).contains(PageFlags::COPY_ON_WRITE));
+    w.mem.write_u64(slot, F::with_clean(entry, true));
+    let shared = w.page(&parent, 0x2000);
+    assert!(resolve(&mut w, &parent, 0x2000));
+    let f = w.flags(&parent, 0x2000);
+    assert!(f.is_writable() && !w.clean(&parent, 0x2000), "{f:?}");
+    assert_ne!(w.page(&parent, 0x2000), shared, "copied");
+    assert_eq!(w.read(&child, 0x2000), 8);
+    // A clone shares a clean page as it shares read-only ones.
+    let copy = parent
+        .clone_lower_half(&mut w.mem, &mut w.frames, 0..LOWER_HALF_END)
+        .unwrap();
+    w.map(&parent, 0x3000, PageSize::Small, CLEAN);
+    let clean = parent
+        .clone_lower_half(&mut w.mem, &mut w.frames, 0..LOWER_HALF_END)
+        .unwrap();
+    let shared = w.page(&parent, 0x3000);
+    assert_eq!(w.page(&clean, 0x3000), shared);
+    assert!(resolve(&mut w, &clean, 0x3000));
+    assert_ne!(w.page(&clean, 0x3000), shared, "copied");
+    assert!(!w.clean(&clean, 0x3000));
+    assert!(
+        w.clean(&parent, 0x3000),
+        "the other holder's page stays clean"
+    );
+    for pt in [parent, child, copy, clean] {
+        pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+    }
+    assert_eq!(w.frames.live(), 0);
+}
+
+/// A clean write-or-execute page is never made writable by
+/// `resolve_write`, which could leave it executable: `resolve_write_wx`
+/// makes it writing, not executable and no longer clean.
+fn clean_wx_pages_go_through_the_wx_path<F: EntryFormat>() {
+    let mut w = World::<F>::new();
+    let pt = w.table();
+    let running = PageFlags::USER | PageFlags::WRITE_OR_EXEC | PageFlags::CLEAN;
+    w.map(&pt, 0x1000, PageSize::Small, running);
+    assert!(!resolve(&mut w, &pt, 0x1000));
+    assert!(w.flags(&pt, 0x1000).is_executable(), "unchanged");
+    assert!(w.write(&pt, 0x1000, 1));
+    let f = w.flags(&pt, 0x1000);
+    assert!(f.is_writable() && !f.is_executable(), "{f:?}");
+    assert!(!w.clean(&pt, 0x1000));
+    assert_never_wx(&w, &pt);
+    pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+    assert_eq!(w.frames.live(), 0);
+}
+
+#[test]
+fn clean_aarch64() {
+    clean_pages_are_written_in_place::<Aarch64>();
+    shared_clean_pages_are_copied::<Aarch64>();
+    clean_wx_pages_go_through_the_wx_path::<Aarch64>();
+}
+
+#[test]
+fn clean_x86_64() {
+    clean_pages_are_written_in_place::<X86_64>();
+    shared_clean_pages_are_copied::<X86_64>();
+    clean_wx_pages_go_through_the_wx_path::<X86_64>();
 }
 
 #[test]
