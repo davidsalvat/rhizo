@@ -232,14 +232,15 @@ fn benchmarks(console: &mut impl Console) {
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-snapshot suspend_ns={} resume_ns={} resume_eager_ns={} resume_touch_ns={} bytes={} \
-         export_ns={} import_ns={}",
+         export_ns={} import_ns={} suspend_p90_ns={}",
         s[0],
         s[1],
         s[2],
         s[3],
         s[4],
         s[5],
-        s[6]
+        s[6],
+        s[7]
     );
     // Channels and handles (task 2.9 of `add-cell-hierarchy`), still
     // before the language runtimes for the AArch64 instruction counts.
@@ -307,6 +308,13 @@ fn benchmarks(console: &mut impl Console) {
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-density idle_bytes={idle} suspended_bytes={suspended}"
+    );
+    // The second suspend of an agent (design D8 of `incremental-suspend`):
+    // after the figures the instruction counts keep, which it would move.
+    let [diff, diff_bytes] = suspend_diff();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-diff suspend_ns={diff} bytes={diff_bytes}"
     );
     let (create, wake) = threads();
     let _ = writeln!(
