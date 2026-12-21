@@ -782,7 +782,7 @@ impl Host {
 
     /// Tokens prefilled again to put back sessions resumed without their
     /// KV, since boot.
-    #[cfg(any(feature = "ktest", feature = "control"))]
+    #[cfg(any(feature = "ktest", feature = "control", feature = "bench-cell"))]
     pub fn accel_reprefilled() -> u64 {
         LINK.with(|l| l.reprefilled)
     }
@@ -801,8 +801,8 @@ impl Host {
     }
 
     /// Whether every turn sent was taken and answered, and nothing is owed
-    /// by the broker (tests).
-    #[cfg(feature = "ktest")]
+    /// by the broker (tests and benchmarks).
+    #[cfg(any(feature = "ktest", feature = "bench-cell"))]
     pub fn accel_settled() -> bool {
         let quiet = LINK.with(|l| {
             l.waiting.is_empty()

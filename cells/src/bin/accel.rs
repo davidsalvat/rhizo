@@ -18,6 +18,8 @@
 //!   its turn;
 //! - `queue LABEL`: as `resume`, but sends its turn before it waits, and
 //!   prints `sent` then; it reads the answer after the line;
+//! - `long LABEL`: as `resume`, but its context is two turns of 4,096
+//!   tokens (the session the accelerator benchmarks fork and restore);
 //! - `await LABEL`: as `resume`, but waits until `/run/rhizo/cell/go` is
 //!   there (looking every millisecond, at most a minute of its own time)
 //!   instead of a line: the host saves it, loads it into another VM and
@@ -157,7 +159,7 @@ fn chat(label: &[u8]) {
 }
 
 fn fork(label: &[u8]) {
-    context(label, Wait::No, false);
+    context(label, 1, Wait::No, false);
 }
 
 /// What `context` waits for after `ready`.
@@ -170,20 +172,22 @@ enum Wait {
     Go,
 }
 
-/// Sends a session on `LABEL` a turn of 4,096 tokens that generates none,
-/// prints `ready`, waits as `wait` says, then takes a turn (max 8; token
-/// 5) and prints its tokens; if `early`, sends that turn and prints `sent`
-/// before it waits.
-fn context(label: &[u8], wait: Wait, early: bool) {
+/// Sends a session on `LABEL` `rounds` turns of 4,096 tokens that
+/// generate none, prints `ready`, waits as `wait` says, then takes a turn
+/// (max 8; token 5) and prints its tokens; if `early`, sends that turn and
+/// prints `sent` before it waits.
+fn context(label: &[u8], rounds: u32, wait: Wait, early: bool) {
     let fd = open(label);
     check(fd >= 0, "open a session");
     let fd = fd as usize;
     let mut out = [0u32; 1024];
     let mut context = [0u32; TURN_MAX];
-    for (i, t) in context.iter_mut().enumerate() {
-        *t = (i as u32 * 7) % 32_000;
+    for round in 0..rounds {
+        for (i, t) in context.iter_mut().enumerate() {
+            *t = ((round as usize * TURN_MAX + i) as u32 * 7) % 32_000;
+        }
+        check(turn(fd, 0, &context, &mut out) == Ok(0), "the context");
     }
-    check(turn(fd, 0, &context, &mut out) == Ok(0), "the context");
     print(b"ready\n");
     if early {
         send(fd, 8, &[5]);
@@ -346,9 +350,10 @@ fn main() -> i32 {
     match arg(1) {
         Some(b"chat") => chat(label),
         Some(b"fork") => fork(label),
-        Some(b"resume") => context(label, Wait::Line, false),
-        Some(b"queue") => context(label, Wait::Line, true),
-        Some(b"await") => context(label, Wait::Go, false),
+        Some(b"resume") => context(label, 1, Wait::Line, false),
+        Some(b"queue") => context(label, 1, Wait::Line, true),
+        Some(b"await") => context(label, 1, Wait::Go, false),
+        Some(b"long") => context(label, 2, Wait::Line, false),
         Some(b"hosted") => hosted(label),
         Some(b"bench") => bench(label),
         Some(b"none") => none(
