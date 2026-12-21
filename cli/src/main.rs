@@ -747,6 +747,7 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
         watch,
         accel: accel.collect(),
         builder: run.builder,
+        cpu_profile: run.cpu_profile,
         ..template(run)?
     };
     let reply = client.call(&Request::Run(request))?;

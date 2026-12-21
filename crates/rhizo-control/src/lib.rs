@@ -55,7 +55,8 @@ use alloc::vec::Vec;
 /// `add-accelerators`, and the module table the host loads, a cell's
 /// module policy at `run`, design D4 of `add-cell-modules`, and builder
 /// cells: a flag at the end of `run`, the floor's `index` rules, and the
-/// lockfiles cells ask for modules with, design D5).
+/// lockfiles cells ask for modules with, design D5; and a CPU profile in
+/// the same byte at the end of `run`, design D6 of `add-cpu-profile`).
 pub const VERSION: u8 = 6;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
@@ -948,7 +949,26 @@ pub struct Run {
     /// which every other cell's floor keeps denied. Written only when set,
     /// after the module policy; never kept in a snapshot.
     pub builder: bool,
+    /// What it may learn of the CPU (version 6, design D6 of
+    /// `add-cpu-profile`): in the byte of the builder flag, written only
+    /// when either is set.
+    pub cpu_profile: CpuProfile,
 }
+
+/// A cell's CPU profile (change `add-cpu-profile`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CpuProfile {
+    /// Everything the host has.
+    #[default]
+    Host,
+    /// The host's features within a fixed baseline per architecture.
+    Baseline,
+}
+
+/// The bits of `run`'s last byte (version 6): the builder flag, then the
+/// CPU profile in two bits; the others are zero.
+const BUILDER: u8 = 1;
+const PROFILE_SHIFT: u8 = 1;
 
 impl Default for Run {
     fn default() -> Self {
@@ -964,6 +984,7 @@ impl Default for Run {
             accel: Vec::new(),
             modules: None,
             builder: false,
+            cpu_profile: CpuProfile::Host,
         }
     }
 }
@@ -1249,10 +1270,16 @@ impl Request {
                     if let Some(m) = &run.modules {
                         w.modules(m);
                     }
-                    if run.builder {
-                        w.u8(1);
+                    let flags =
+                        (run.builder as u8 * BUILDER) | ((run.cpu_profile as u8) << PROFILE_SHIFT);
+                    if flags != 0 {
+                        w.u8(flags);
                     }
-                } else if !run.accel.is_empty() || run.modules.is_some() || run.builder {
+                } else if !run.accel.is_empty()
+                    || run.modules.is_some()
+                    || run.builder
+                    || run.cpu_profile != CpuProfile::Host
+                {
                     return Err(Error::Version);
                 }
                 kind::RUN
@@ -1472,37 +1499,47 @@ impl Request {
         Ok(request)
     }
 
+    /// A `run` request in `r`.
+    fn read_run(r: &mut Reader<'_>, v6: bool) -> Result<Run, Error> {
+        let mut run = Run {
+            image: r.bytes()?,
+            files_from: r.bytes()?,
+            argv: r.list(Reader::bytes)?,
+            envp: r.list(Reader::bytes)?,
+            files: r.list(|r| Ok((r.bytes()?, r.bytes()?)))?,
+            input: r.flag()?,
+            placement: r.placement()?,
+            watch: r.flag()?,
+            accel: match v6 {
+                true => r.accel_grants()?,
+                false => Vec::new(),
+            },
+            // Present only when there is one: one encoding each. A
+            // policy takes more than the one byte of the flags.
+            modules: match v6 && r.0.len() > 1 {
+                true => Some(alloc::boxed::Box::new(r.modules()?)),
+                false => None,
+            },
+            ..Run::default()
+        };
+        // The flags byte, present only when a flag is set: one encoding.
+        if v6 && !r.0.is_empty() {
+            let flags = r.u8()?;
+            run.builder = flags & BUILDER != 0;
+            run.cpu_profile = match flags >> PROFILE_SHIFT {
+                0 if flags != 0 => CpuProfile::Host,
+                1 => CpuProfile::Baseline,
+                _ => return Err(Error::Malformed),
+            };
+        }
+        Ok(run)
+    }
+
     /// The request of `kind` in `r`; `outer`: it may be a scoped one.
     fn read(kind: u8, r: &mut Reader<'_>, v6: bool, outer: bool) -> Result<Self, Error> {
         let tree = Reader::flag;
         let request = match kind {
-            kind::RUN => Request::Run(Run {
-                image: r.bytes()?,
-                files_from: r.bytes()?,
-                argv: r.list(Reader::bytes)?,
-                envp: r.list(Reader::bytes)?,
-                files: r.list(|r| Ok((r.bytes()?, r.bytes()?)))?,
-                input: r.flag()?,
-                placement: r.placement()?,
-                watch: r.flag()?,
-                accel: match v6 {
-                    true => r.accel_grants()?,
-                    false => Vec::new(),
-                },
-                // Present only when there is one: one encoding each. A
-                // policy takes more than the one byte of the builder flag.
-                modules: match v6 && r.0.len() > 1 {
-                    true => Some(alloc::boxed::Box::new(r.modules()?)),
-                    false => None,
-                },
-                builder: match v6 && !r.0.is_empty() {
-                    true => match r.u8()? {
-                        1 => true,
-                        _ => return Err(Error::Malformed),
-                    },
-                    false => false,
-                },
-            }),
+            kind::RUN => Request::Run(Self::read_run(r, v6)?),
             kind::LIST => Request::List,
             kind::SUSPEND => {
                 let cell = r.u32()?;
