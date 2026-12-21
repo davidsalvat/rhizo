@@ -12,10 +12,18 @@
     `rhizo_snapshot::delta`, used by `rhizo module`.
   - The kernel resolves a delta only against a published module template
     (`Host::read_snapshot`).
-- **Decisions needed from the coordinator:** D1, D3 and D5's protocol
-  version. Each is marked with the option recommended.
+- **Decided by the coordinator** on the proposal (#303):
+  - D1 (a), the software clean bit: the fastest option, with no frames
+    kept for the base. The first-write fault after `--track` is gated
+    by `cell.track_fault_insns`, and nothing changes for cells that
+    never ask for `--track`.
+  - D3 (a), rebuild on the host: the kernel's load path stays as it is.
+  - D5: control protocol version 7 goes to this change (volumes, W10,
+    move to 8).
 
 ## D1. Knowing a page is unchanged since a save
+
+**Decided by the coordinator: (a).**
 
 After a save, the kernel no longer holds the bytes that went out. It must
 know, without comparing, which pages the cell has not written since.
@@ -82,6 +90,8 @@ know, without comparing, which pages the cell has not written since.
 
 ## D3. Loading a diff
 
+**Decided by the coordinator: (a).**
+
 - **(a) On the host (recommended).**
   - `rhizo load` finds each base by digest among the `.snap` files of
     `--base DIR`, or of the diff's directory.
@@ -112,8 +122,9 @@ know, without comparing, which pages the cell has not written since.
 - `save`'s payload gains `flags: u8` (bit 0 track, bit 1 diff) and
   `since: u64`.
 - Its reply `Bytes(len)` gains the export id.
-- The host still speaks the previous version, without these fields.
-- The version is the coordinator's to reserve (7 if free).
+- Version 7, decided by the coordinator. The fields are optional and
+  trailing. `encode_as(6)` returns `Error::Version` when any of them is
+  set, and the host still speaks version 6 without them.
 
 ## D6. Metrics
 

@@ -61,7 +61,8 @@ with snapshot format version 20 reserved for it.
 - **Control protocol (D5).**
   - `save` gains a flags byte (track, diff) and the base's export id.
   - Its reply gains the export id.
-  - This needs a protocol version from the coordinator, 7 if free.
+  - Control protocol version 7 (decided by the coordinator), with the
+    fields optional and trailing; `encode_as(6)` refuses them when set.
 - **Metrics (D6), on both architectures:**
   - `cell.save_diff_bytes` (deterministic): the file bytes of a diff
     save of `agent_state` with 8 MiB after one request;
@@ -100,6 +101,6 @@ with snapshot format version 20 reserved for it.
   - `xtask`: the metrics and the comparison column.
 - Hotspots:
   - snapshot format version 20, already reserved for this change;
-  - a control protocol version, to be reserved;
+  - control protocol version 7, reserved by the coordinator;
   - `bench/baseline.json`, for the new metrics.
   - This change does not touch `kernel/src/cell/{live,sched,host}.rs`.
