@@ -29,8 +29,8 @@ when the card is polled, waking the sockets that waited for it.
 
 ### Requirement: Connections budget on the card
 A TCP `connect` through the card while the budget's connections are all
-open SHALL fail with `EAGAIN`.
+open SHALL fail with `ENOBUFS`, whether the socket blocks or not.
 
 #### Scenario: Connections held
 - **WHEN** a cell with a budget of 2 connections opens a third TCP connection through the card while two are open
-- **THEN** the third fails with `EAGAIN`, and succeeds once one of the two is closed
+- **THEN** the third fails with `ENOBUFS`, and succeeds once one of the two is closed

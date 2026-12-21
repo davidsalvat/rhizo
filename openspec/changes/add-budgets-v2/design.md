@@ -18,40 +18,44 @@ Wave W12, budgets v2: roadmap items 12.1 (network budget), 12.2
 - The design says what each hot path costs and which metric shows it
   (D8).
 
-## Decisions for the coordinator
+## Decisions
 
-Each has a default, taken below; the alternative is in its section.
+Each was decided by the coordinator on #314.
 
-1. **Deadline clock (D3).** The clock counts live time only and stops
-   while the cell is suspended or a template. The alternative is a
-   wall-clock deadline that keeps running while suspended.
-2. **Action by default (D3).** `--on-deadline` defaults to `suspend`
-   (nothing lost). The alternative is `kill`.
-3. **A child with no budget of its own (D1)** shares its nearest
-   budgeted ancestor's budget. The alternative gives it none of the card.
-4. **Who changes budgets live (D5).** Only the host and scoped clients,
-   as for limits today. A cell request `limits` on the kernel endpoint
-   (kind `0x2b`, right `NARROW`) is left out. It would change the cell
-   protocol of version 6.
-5. **Where the protocol carries budgets (D7).** A trailing record on
-   `limits` only. `run` and `load` reach the same result in three steps,
-   with egress held at `none` until the budget is in place. A trailing
-   field on `run` would be ambiguous with `run`'s trailing module
-   policy. A new version is yours to give.
-6. **Audit kind.** `Expired = 33` in `rhizo-control`'s audit records,
-   to reserve. `add-signals` and `add-cell-processes` may want numbers
-   too.
-7. **Connections over budget (D2)** fail with `EAGAIN`. The
-   alternative is `ENOBUFS`.
-8. **Both directions (D2).** Each direction has its own bucket at the
-   same rate. The alternatives are egress only, or one bucket for both
-   directions.
-9. **Order of the pull requests (D9).** The snapshot step (task 4)
-   waits for versions 19 and 20 to merge. Every other task can go
-   first.
-10. **Hotspots in task 6:** new metrics in `bench/baseline.json`, and
-    row 25 and the threat model in `docs/security.md`. I will ask
-    before opening that pull request.
+1. **Deadline clock (D3): decided by the coordinator.** It counts live
+   time only and stops while the cell is suspended or a template: it is
+   deterministic and survives snapshots. A wall-clock deadline lost.
+2. **Action by default (D3): decided by the coordinator.**
+   `--on-deadline` defaults to `suspend`, so the cell's state is kept;
+   `kill` stays an option.
+3. **A child with no budget of its own (D1): decided by the
+   coordinator.** It shares its nearest budgeted ancestor's budget.
+   Giving it none of the card lost.
+4. **Who changes budgets live (D5): decided by the coordinator.** Only
+   the host and scoped clients, as for limits today. There is no cell
+   request `limits` (no kind `0x2b`) in this change.
+5. **Where the protocol carries budgets (D7): decided by the
+   coordinator.** A trailing record on `limits` only; no new protocol
+   version. `rhizo` makes the cell with egress `none`, sets the budget,
+   then opens the egress, and kills the cell if any step fails. The
+   cell cannot reach the card before its budget is set, and a test
+   covers that window (task 3.2).
+6. **Audit kind: decided by the coordinator.** `Expired = 33` is
+   reserved for this change (main ends at 32).
+7. **Connections over budget (D2): decided by the coordinator.**
+   `connect` fails with `ENOBUFS`: it names a missing resource, while
+   `EAGAIN` would invite a blocking connect to spin. Bytes over the
+   rate block, or fail with `EAGAIN`, as on an ordinary full socket.
+8. **Both directions (D2): decided by the coordinator.** One bucket per
+   direction, at the same rate.
+9. **Order of the pull requests (D9): decided by the coordinator.** The
+   snapshot task (4) waits for versions 19 and 20 to merge; the others
+   go first, tasks 1.1, 1.2 and 1.3 in parallel pull requests or one at
+   a time. The `save` fix (task 5.1) is a pull request of its own,
+   ahead of everything else, since it fixes a bug on main.
+10. **Hotspots in task 6: decided by the coordinator.** The pull request
+    that touches `bench/baseline.json` and `docs/security.md` is opened
+    only after asking the coordinator.
 
 ## D1. The network budget
 
@@ -135,7 +139,7 @@ Each network that charges a bucket maps to it in a sorted table.
 - UDP `recv` from outside: the whole datagram, or `Again`. The datagram
   stays queued.
 - `connect_out` (TCP) with the bucket's connections all open fails with
-  `EAGAIN` (decision 7). The count goes up when a connection through
+  `ENOBUFS` (decision 7). The count goes up when a connection through
   the card starts. It goes down when it is closed or reset, or when its
   socket is freed.
 
@@ -417,7 +421,7 @@ Pull requests, each with its tests:
 | 2.x | kernel wiring and in-kernel tests | 1.1, 1.2 | `kernel/src/cell/budgets.rs`, `tests/budgets.rs`, the hooks |
 | 3.x | control kernel and CLI | 1.3, 2.x | `kernel/src/control/budgets.rs`, `control.rs`, `cli/` |
 | 4.x | snapshot v21 | 1.1; v19 and v20 merged | `crates/rhizo-snapshot/src/{tree,lib}.rs`, a test file, the fixture |
-| 5.x | save re-records | 4.x | `control.rs`, a test |
+| 5.1 | save re-records (first: a bug on main) | — | `control.rs`, a test |
 | 6.x | metrics, baseline, security | 2.x, 3.x | `kernel/src/cell/bench/`, `bench/`, `docs/security.md` |
 
 Tasks 1.1, 1.2 and 1.3 run in parallel and share no file.
@@ -434,4 +438,4 @@ Tasks 1.1, 1.2 and 1.3 run in parallel and share no file.
   deadline. A hostile `limits` record is decoded with every check of
   D7, and fuzzed with the other control frames.
 - **The budget is not a secret:** a cell sees its own budget only
-  through `EAGAIN`.
+  through `EAGAIN` and `ENOBUFS`.
