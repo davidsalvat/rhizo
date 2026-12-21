@@ -197,6 +197,7 @@ pub fn serve() {
             if server.handle(item) {
                 // The reply to the power off goes out before the VM does.
                 link::finish();
+                crate::stack::report();
                 return;
             }
         }
