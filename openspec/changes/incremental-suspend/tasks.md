@@ -23,4 +23,4 @@
 
 ## 4. Comparison
 
-- [ ] 4.1 Run the `compare` workflow on the change and update `docs/comparison.md` with the run (its id, commit and runner class; the diff row, the tail, wins and losses); verify the figures are read from the run's artifact
+- [x] 4.1 Run the `compare` workflow on the change and update `docs/comparison.md` with the run (its id, commit and runner class; the diff row, the tail, wins and losses); verify the figures are read from the run's artifact
