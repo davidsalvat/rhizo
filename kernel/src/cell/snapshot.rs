@@ -48,9 +48,23 @@ impl Host {
         // a lazy resume need frames first: refuse what would not fit
         // (design D2 of `add-memory-accounting`); the cell keeps running.
         let (mut live, wake) = self.take_cell(id)?;
+        // Its writable pages are its own: their frames pass to the snapshot
+        // (design D2 of `incremental-suspend`), but for its wipe ranges'.
+        // Any other page may be copied.
+        let wiped = live.demand.wx.wiped();
+        let copied = |virt: u64, size: PageSize, flags: PageFlags| {
+            let end = virt + size.bytes();
+            !flags.is_writable() || wiped.iter().any(|&(s, e)| virt < e && s < end)
+        };
         let mut bytes = 0;
-        PageTable::<Format>::from_root(live.cell.root)
-            .for_each_lower_leaf(&DirectMap, &mut |_, _, size, _| bytes += size.bytes());
+        PageTable::<Format>::from_root(live.cell.root).for_each_lower_leaf(
+            &DirectMap,
+            &mut |virt, _, size, flags| {
+                if copied(virt, size, flags) {
+                    bytes += size.bytes();
+                }
+            },
+        );
         if let Some(lazy) = &live.demand.lazy {
             bytes += 2 * lazy.pending_bytes();
         }
@@ -112,7 +126,7 @@ impl Host {
                 &mut DirectMap,
                 &mut KernelFrames,
                 release,
-                false,
+                true,
             )
         });
         self.record_tree(&mut snapshot, id);
@@ -274,6 +288,9 @@ impl Host {
             space::destroy(pt, &mut DirectMap, &mut KernelFrames);
             return Err(lazy.into_snapshot());
         }
+        // Restored once and dropped: the frames it alone holds come back
+        // as they were (design D3 of `incremental-suspend`).
+        lazy.snapshot_mut().give_back();
         let snapshot = lazy.snapshot();
         let deadlines = snapshot.deadlines(now);
         let mut fs = files_of(snapshot);
@@ -282,6 +299,9 @@ impl Host {
         }
         let wx = snapshot.wx();
         let used = Meter::new(1, u64::MAX); // the root
+        // Lazily, each page comes back on its first touch: a frame given
+        // back is mapped then, without a copy (design D3 of
+        // `incremental-suspend`).
         if mode == Resume::Eager {
             // Short of frames, what is left stays pending, restored lazily.
             let _ = lazy.finish(&pt, &used);
@@ -684,12 +704,20 @@ impl Host {
     #[cold]
     #[inline(never)]
     fn moved(&mut self, snapshot: &mut Snapshot, cell: &Cell) -> bool {
-        if snapshot.refers() && !cells_may_take(snapshot.shared_bytes()) {
+        // Frames it alone holds are no domain's but its own (design D6 of
+        // `incremental-suspend`): kept, not copied.
+        let mut public = self.public_frames();
+        let mut keep = |phys| !KernelFrames.is_shared(phys) || public(phys);
+        let copied: u64 = (0..snapshot.pages())
+            .map(|i| snapshot.page(i))
+            .filter(|p| matches!(p.data, Data::Frame(phys) if !keep(phys)))
+            .map(|p| p.size.bytes())
+            .sum();
+        if !cells_may_take(copied) {
             self.leave_restored(cell, snapshot.origin());
             return false;
         }
-        let mut public = self.public_frames();
-        snapshot.move_to(cell.domain, &DirectMap, &mut public);
+        snapshot.move_to(cell.domain, &DirectMap, &mut keep);
         true
     }
 }

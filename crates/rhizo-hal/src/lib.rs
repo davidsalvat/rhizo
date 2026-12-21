@@ -85,6 +85,16 @@ pub trait PhysicalMemory {
         self.read_bytes(phys, out);
     }
 
+    /// The `len` bytes at physical address `phys`, read in place where the
+    /// implementation maps physical memory (the kernel's direct map), so a
+    /// caller copies them once; `None` where it does not, to read them with
+    /// [`Self::read_pages`]. The caller owns the range and does not write
+    /// it while it reads the slice.
+    fn bytes_at(&self, phys: u64, len: usize) -> Option<&[u8]> {
+        let _ = (phys, len);
+        None
+    }
+
     /// Copies `data`, whose length is a multiple of 4 KiB, to physical
     /// address `phys`: [`Self::write_bytes`] for whole pages.
     fn write_pages(&mut self, phys: u64, data: &[u8]) {

@@ -415,7 +415,7 @@ impl Server {
                     .host
                     .suspend(cell)
                     .ok_or((Error::NoMemory, String::from("the snapshot does not fit")))?;
-                let bytes = snapshot.heap_bytes() as u64;
+                let bytes = snapshot.held_bytes();
                 self.reap();
                 self.entry(target)?.place = Place::Suspended(snapshot);
                 Ok(Body::Bytes(bytes))
@@ -865,7 +865,7 @@ impl Server {
             .ok_or((Error::NoCell, String::new()))?;
         let bytes = match &self.cells[at].place {
             Place::Suspended(snapshot) => {
-                let size = snapshot.heap_bytes() as u64 + snapshot.shared_bytes();
+                let size = snapshot.held_bytes();
                 if !cell::cells_may_take(size) {
                     return Err(full());
                 }
@@ -1033,7 +1033,7 @@ impl Server {
             let k = self.cells.iter().position(|e| e.cell == c);
             match k.map(|k| (k, &self.cells[k].place)) {
                 Some((k, Place::Suspended(s))) => {
-                    size += s.heap_bytes() as u64 + s.shared_bytes();
+                    size += s.held_bytes();
                     at.push(k);
                 }
                 _ => {
@@ -1247,7 +1247,7 @@ impl Server {
                 Place::Live(_) => stats.running += 1,
                 Place::Suspended(s) => {
                     stats.suspended += 1;
-                    stats.snapshot_bytes += s.heap_bytes() as u64;
+                    stats.snapshot_bytes += s.held_bytes();
                 }
                 Place::Template(_) => stats.templates += 1,
                 Place::Ended(_) => stats.ended += 1,
@@ -1526,7 +1526,7 @@ fn state_of(place: &Place) -> State {
     match place {
         Place::Live(_) => State::Running,
         Place::Suspended(s) => State::Suspended {
-            bytes: s.heap_bytes() as u64,
+            bytes: s.held_bytes(),
         },
         Place::Template(_) => State::Template,
         Place::Ended(state) => *state,

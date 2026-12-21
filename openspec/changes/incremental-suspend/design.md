@@ -138,6 +138,12 @@ given back to the resumed cell:
 
 There is no copy, and no copy-on-write fault on the first write.
 
+An eager resume maps every frame before the cell runs. A lazy resume
+maps none: each frame comes back on the first touch of its page, as a
+page held as bytes does, and is counted against the quota from then on.
+Mapping them all at a lazy resume was measured and rejected: it raised
+`cell.resume_insns` from 2,672 to 12,421 on AArch64.
+
 Frames shared with another holder (template pages, the page cache) are
 mapped copy-on-write, as today. Pages held as bytes (snapshots read from
 files) are restored by copy, lazily or eagerly, as today.

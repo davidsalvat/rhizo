@@ -18,6 +18,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(template_dropped_under_two_domains),
     ktest_case!(promotion_unshares),
     ktest_case!(a_moved_snapshot_unshares),
+    ktest_case!(a_moved_snapshot_keeps_its_own_frames),
     ktest_case!(a_template_snapshot_resumes_lazily_elsewhere),
 ];
 
@@ -384,6 +385,32 @@ fn a_moved_snapshot_unshares() {
         "the resumed cell's writes copied {taken} bytes"
     );
     for id in [resumed, source, parent] {
+        assert!(host.kill(id));
+    }
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame back");
+}
+
+/// Spec `snapshots`, "Moved to another domain" (change
+/// `incremental-suspend`): the frames a suspended cell's snapshot alone
+/// holds are no domain's but its own, so moving it copies none of them.
+fn a_moved_snapshot_keeps_its_own_frames() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let source = spawn(&mut host, "scoped", &[b"write", b"2"]);
+    let parent = parent_of(&mut host, source);
+    until_asleep_with(&mut host, source, b"ready\n");
+    let frame = host.frame_of(source, MMAP_BASE);
+    let snapshot = host.suspend(source).expect("suspend");
+    host.reparent(source, HOST, Actor::Host).expect("promoted");
+    let free = memory::free_bytes();
+    let resumed = host
+        .resume(snapshot, Resume::Eager, true, true)
+        .expect("resume");
+    let taken = free.saturating_sub(memory::free_bytes());
+    assert!(taken < NOISE, "moving it copied {taken} bytes");
+    assert_eq!(host.frame_of(resumed, MMAP_BASE), frame, "its own frame");
+    for id in [resumed, parent] {
         assert!(host.kill(id));
     }
     drop(host);
