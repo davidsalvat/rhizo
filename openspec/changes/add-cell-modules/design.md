@@ -962,6 +962,12 @@ coordinator for task 3.2).**
 - **Review reads the snapshot on the host.** It decodes the module's snapshot with `rhizo-snapshot` and walks its files with `rhizo-fs`, the kernel's own code (two more workspace crates under `rhizo-cli`). It prints the manifest, the file's size and digest, the egress it requests, the lockfile from `/build/lock.txt`, and every file under `site-packages` with its size. A lockfile whose digest is not the manifest's `lockfile_digest` fails the review.
 - **Approve reviews first.** Then it signs with trusted comment `name@version timestamp:now` (with `base:<digest>` when the manifest has a base), checks the signature as `module load` does, and copies the file and its `.minisig` into the catalogue. It adds a `module-approved` host record (name, version, digest, key) to the audit log. The key is the one `--key` names, or else the only module key trusted, chosen as `module resign` chooses it.
 
+**`module request`, as built** (task 3.2b):
+
+- **On the kernel endpoint.** `lockfile` (kind `0x2a`) carries the lockfile's bytes and needs the `modules` right. The kernel replies the request's number (shared with approval numbers) and keeps it with the approvals state in `kernel/src/cell/modules.rs`, its bytes charged to the cell's memory. It is refused with `EINVAL` (empty), `EMSGSIZE` (past `LOCKFILE_MAX`, 16 KiB) or `EBUSY` (one kept already). Each one kept is a `module-requested` audit record (kind 32) with its number and size. Ending or suspending the cell drops it, as it cancels the cell's waiting add, so no snapshot holds one.
+- **Taken by the host.** The control request `module requests` (kind `0x21`, version 6 only: `encode_as(5)` is `Error::Version`, and a version-5 reader refuses the reply's tag 11) replies the kept lockfiles with their numbers and askers, by the host's identifiers. The kernel then forgets them, gives their bytes back to the askers' memory, and each asker may ask again. A client scoped to a subtree is refused it.
+- **Kept on the host.** `rhizo module request` saves each lockfile taken as `<state>/requests/<number>-cell<asker>.lock`. It then shows every lockfile saved there, newly taken or from before, with its number, asker, size and text. The directory outlives `rhizo down`, beside the audit log, and the operator removes a file once dealt with. Building from one is `rhizo module build <file>`, by hand.
+
 ## D5a. The package proxy (`rhizo proxy`)
 
 The builder's only way out is a minimal proxy that Rhizo ships. It is a

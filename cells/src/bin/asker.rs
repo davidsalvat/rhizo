@@ -131,6 +131,12 @@
 //!   with `EPERM`; prints `answered N`, `made M` (the replies `done`),
 //!   `unmoved U` (the frames refused) and `done`, sleeps until the host wakes it, then adds
 //!   `python` as `last` (`after 0 P`) and sleeps until it is ended.
+//! - `lockfile` (task 3.2b of `add-cell-modules`): is refused `big E`
+//!   for a lockfile past 16 KiB and `empty E` for an empty one; sends two
+//!   requests at once with a lockfile, printing `request 0 N` (`N` the
+//!   first's number) and `again E` for the second, refused while the
+//!   first is kept; prints `done`, then asks again every 50 ms until the
+//!   host has taken the first (`after 0 M`), and sleeps until it is ended.
 //! - `child` (task 4.4, `cell.child_spawn_us`): sleeps until the host
 //!   wakes it, then forks a child of 8 MiB, which exits at once; again
 //!   each time it is woken.
@@ -175,6 +181,7 @@ const APPROVALS: u8 = 0x28;
 /// The control protocol's version, in every frame (`rhizo_control::VERSION`).
 const VERSION: u8 = 6;
 const ANSWER: u8 = 0x29;
+const LOCKFILE: u8 = 0x2a;
 
 /// Prints `what`, `n` in decimal and a newline.
 fn line(what: &[u8], n: isize) {
@@ -1237,6 +1244,48 @@ fn child_each_wake() -> i32 {
     }
 }
 
+/// What `lockfile` asks for.
+const LOCK: &[u8] = b"rhizo-demo==1.0 \\\n    --hash=sha256:00\n";
+
+fn lockfile() -> i32 {
+    let k = open_kernel();
+    // A frame of its own: past `send`'s buffer.
+    let mut big = [0u8; 12 + 4 + (16 << 10) + 1];
+    let len = big.len() - 12;
+    big[..4].copy_from_slice(&[1, b'Z', VERSION, LOCKFILE]);
+    big[4..8].copy_from_slice(&7u32.to_le_bytes());
+    big[8..12].copy_from_slice(&(len as u32).to_le_bytes());
+    big[12..16].copy_from_slice(&((len - 4) as u32).to_le_bytes());
+    check(send_fds(k, &big, &[]) >= 0, "send a request");
+    line(b"big", reply(k).0);
+    line(b"empty", ask(k, LOCKFILE, &[0; 4], &[]).0);
+    // Two at once: the kernel answers both before the host can take the
+    // first.
+    let mut p = Payload::new();
+    p.bytes(LOCK);
+    send(k, LOCKFILE, p.get(), &[]);
+    send(k, LOCKFILE, p.get(), &[]);
+    let (_, buf, _, _) = reply_frame(k);
+    match errno_of(&buf) {
+        0 => line(b"request 0", value_of(&buf)),
+        e => line(b"request", e),
+    }
+    line(b"again", reply(k).0);
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(50_000_000);
+        send(k, LOCKFILE, p.get(), &[]);
+        let (_, buf, _, _) = reply_frame(k);
+        if errno_of(&buf) == 0 {
+            line(b"after 0", value_of(&buf));
+            break;
+        }
+    }
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
 fn main() -> i32 {
     match arg(1) {
         Some(b"basics") => basics(),
@@ -1261,6 +1310,7 @@ fn main() -> i32 {
         Some(b"subset") => subset(),
         Some(b"mid") => mid(),
         Some(b"fuzz") => fuzz(),
+        Some(b"lockfile") => lockfile(),
         _ => 2,
     }
 }

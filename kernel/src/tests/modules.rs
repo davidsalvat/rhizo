@@ -19,6 +19,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(module_refusals),
     ktest_case!(child_policy_is_a_subset),
     ktest_case!(module_requests_fuzzed),
+    ktest_case!(lockfile_requests_wait_for_the_host),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -1384,5 +1385,70 @@ fn fuzzed() {
     let last = out.lines().last().unwrap_or_default();
     assert!(last.starts_with("after 0 "), "{out}");
     assert!(host.drop_template(echo));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-modules`, "An agent asks for a new module" and "Lockfile
+/// request bounds" (task 3.2b, design D5): a cell asks the operator for a
+/// module with a lockfile on its kernel endpoint, with the `modules`
+/// right. The kernel keeps one per
+/// cell until the host takes it (`EBUSY` meanwhile), refuses one past
+/// 16 KiB (`EMSGSIZE`) or empty (`EINVAL`), audits each kept, and drops
+/// the one kept when the cell is suspended. Everything comes back.
+fn lockfile_requests_wait_for_the_host() {
+    lockfiles();
+    let before = memory_balance();
+    lockfiles();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// One round of [`lockfile_requests_wait_for_the_host`].
+fn lockfiles() {
+    use crate::audit::Kind;
+    use rhizo_control::cell::kernel;
+    const LOCK: &[u8] = b"rhizo-demo==1.0 \\\n    --hash=sha256:00\n";
+    let mut host = Host::new();
+    let agent = spawn(&mut host, "asker", &[b"lockfile"]);
+    host.grant_kernel(agent, kernel::MODULES)
+        .expect("kernel endpoint");
+    while crate::audit::take().is_some() {}
+    host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
+    let out =
+        alloc::string::String::from_utf8_lossy(host.output(agent).expect("live")).into_owned();
+    let n: u32 = out
+        .lines()
+        .find_map(|l| l.strip_prefix("request 0 ")?.parse().ok())
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(
+        out.starts_with("kernel 0\nbig 90\nempty 22\nrequest 0 ")
+            && out.ends_with("\nagain 16\ndone\n"),
+        "at most 16 KiB, none empty, one kept per cell: {out}"
+    );
+    let taken = host.take_lockfiles();
+    assert_eq!(taken.len(), 1);
+    assert_eq!((taken[0].id, taken[0].cell), (n, agent));
+    assert_eq!(taken[0].lockfile, LOCK);
+    // Taken, it is forgotten, and the cell may ask again.
+    let again = |o: &[u8]| o.windows(8).any(|w| w == b"after 0 ") && o.ends_with(b"\n");
+    host.run(|h| h.output(agent).is_some_and(again));
+    let records: Vec<_> = core::iter::from_fn(crate::audit::take)
+        .filter(|r| r.kind == Kind::ModuleRequested)
+        .collect();
+    assert_eq!(records.len(), 2, "each one kept is audited");
+    assert!(records.iter().all(|r| r.cell == agent));
+    let said = alloc::string::String::from_utf8_lossy(&records[0].detail).into_owned();
+    assert_eq!(
+        said,
+        alloc::format!("module request {n}: a lockfile of 39 bytes")
+    );
+    // Suspended, its lockfile is dropped.
+    let snapshot = host.suspend(agent).expect("suspended");
+    assert!(host.take_lockfiles().is_empty(), "dropped on the suspend");
+    let resumed = host
+        .resume(snapshot, Resume::Eager, true, true)
+        .expect("resumed");
+    assert!(host.kill(resumed));
+    host.run(|_| false);
+    assert!(host.take_lockfiles().is_empty());
     assert!(host.tree().is_empty());
 }
