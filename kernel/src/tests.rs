@@ -53,6 +53,7 @@ mod prof;
 mod quotas;
 mod shares;
 mod sharing;
+mod signals;
 mod smp;
 mod snapshots;
 mod stack;
@@ -99,6 +100,7 @@ const AREAS: &[&[TestCase]] = &[
     dynamic::ALL,
     wasm::ALL,
     threads::ALL,
+    signals::ALL,
     jit::ALL,
     smp::ALL,
     prof::ALL,

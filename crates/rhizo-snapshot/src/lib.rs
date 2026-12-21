@@ -417,6 +417,12 @@ impl Snapshot {
         };
         let (mut refers, mut data_len) = (Vec::new(), 0usize);
         pt.for_each_lower_leaf(mem, &mut |virt, phys, size, flags| {
+            // The AArch64 return page of signal handlers is the kernel's,
+            // mapped again when a handler needs it (design D5 of
+            // `add-signals`): never in a snapshot.
+            if virt >= USER_END {
+                return;
+            }
             // A frame the cell holds alone is no one else's to change once
             // the cell ends: with `ending`, referred to. One it shares is
             // referred to read-only only. With every table its own, a
@@ -513,6 +519,9 @@ impl Snapshot {
         // Records and data in one walk: both places are known now.
         let (mut offset, mut i) = (0u64, 0);
         pt.for_each_lower_leaf(mem, &mut |virt, phys, size, flags| {
+            if virt >= USER_END {
+                return; // the return page, as above
+            }
             let r = &mut b[rec..rec + RECORD];
             r[..8].copy_from_slice(&virt.to_le_bytes());
             if refers[i] {

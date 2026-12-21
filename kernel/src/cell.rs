@@ -67,6 +67,7 @@ mod publish;
 mod sched;
 mod services;
 mod shares;
+mod signals;
 mod slice;
 mod snapshot;
 mod sockets;
@@ -134,6 +135,11 @@ pub enum Ending {
     Suspended,
     /// It used up its CPU time quota (spec `isolation`).
     OutOfCpu,
+    /// A signal's default action ended it (change `add-signals`, design
+    /// D7): its number, 1 to 64. An `i32` as in `Exit`: with the two the
+    /// same, the scheduler's paths count fewer instructions than with a
+    /// `u8` (`cell.switch_insns`).
+    Signal(i32),
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);

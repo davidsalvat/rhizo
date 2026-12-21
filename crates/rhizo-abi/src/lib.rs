@@ -92,6 +92,7 @@ enum Sys {
     Getrandom,
     RtSigaction,
     RtSigprocmask,
+    RtSigreturn,
     Ioctl,
     ArchPrctl,
     SchedYield,
@@ -206,6 +207,7 @@ impl Arch {
             (Arch::Aarch64, 113) | (Arch::X86_64, 228) => ClockGettime,
             (Arch::Aarch64, 134) | (Arch::X86_64, 13) => RtSigaction,
             (Arch::Aarch64, 135) | (Arch::X86_64, 14) => RtSigprocmask,
+            (Arch::Aarch64, 139) | (Arch::X86_64, 15) => RtSigreturn,
             (Arch::Aarch64, 160) | (Arch::X86_64, 63) => Uname,
             (Arch::Aarch64, 172) | (Arch::X86_64, 39) => Getpid,
             (Arch::Aarch64, 178) | (Arch::X86_64, 186) => Gettid,
@@ -408,6 +410,15 @@ pub trait Services: Console {
     fn save_fp(&mut self, fp: &mut FpState) {
         let _ = fp;
     }
+    /// The calling thread's FP/SIMD state in memory replaced the CPU's copy
+    /// (`rt_sigreturn`): the CPU's registers no longer hold it.
+    fn fp_replaced(&mut self) {}
+    /// The frame of the AArch64 return page (design D5 of `add-signals`),
+    /// with a reference for the mapping that takes it; `None` if there is
+    /// none.
+    fn return_page(&mut self) -> Option<u64> {
+        None
+    }
     /// Cell `cell`'s call was refused `proto` to `ip`:`port` by its egress
     /// policy or the host's deny floor (`EACCES`): the kernel audits it
     /// (design D7 and D18 of `add-cell-hierarchy`).
@@ -437,9 +448,14 @@ pub enum Outcome {
     /// The cell exited with this status (0–255).
     Exit(i32),
     /// Return to the cell once the kernel delivered the signals now
-    /// deliverable to its threads (change `add-signals`, design D4).
+    /// deliverable to its threads ([`Abi::deliver`]; change `add-signals`,
+    /// design D4). The thread's FP/SIMD state may have changed in memory.
     Signal,
+    /// The cell ends by this signal's default action (design D7).
+    Signaled(u8),
 }
+
+pub use signals::Delivered;
 
 pub use rhizo_cell::memory::NoPager;
 
@@ -693,6 +709,23 @@ impl Abi {
         }
     }
 
+    /// Delivers the signals `cell`'s current thread can take now (change
+    /// `add-signals`, design D4): handlers entered, one frame on another,
+    /// or the cell ends by a default action.
+    pub fn deliver<F, M, T, A, S>(
+        &mut self,
+        cell: &mut Cell,
+        cx: &mut Context<'_, F, M, T, A, S>,
+    ) -> Delivered
+    where
+        F: EntryFormat,
+        M: PhysicalMemory,
+        A: Frames,
+        S: Services,
+    {
+        signals::deliver(cell, cx, self.arch)
+    }
+
     /// Runs the system call saved in `cell`'s registers and stores its result
     /// there.
     pub fn handle<F, M, T, A, S>(
@@ -803,6 +836,7 @@ impl Abi {
             Some(Sys::Getrandom) => getrandom(cx, a[0], a[1]),
             Some(Sys::RtSigaction) => signals::rt_sigaction(cell, cx, self.arch == Arch::X86_64, a),
             Some(Sys::RtSigprocmask) => return signals::rt_sigprocmask(cell, cx, a),
+            Some(Sys::RtSigreturn) => return signals::rt_sigreturn(cell, cx, self.arch),
             Some(Sys::RtSigpending) => signals::rt_sigpending(cell, cx, a[0], a[1]),
             Some(Sys::Kill) => return signals::kill(cell, cx, a[0], a[1]),
             Some(Sys::Tkill) => return signals::tgkill(cell, cx, None, a[0], a[1]),

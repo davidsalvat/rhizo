@@ -1306,7 +1306,9 @@ impl Server {
                 let state = match finished.ending {
                     Ending::Exit(code) => State::Exited(code),
                     Ending::Fault => State::Fault,
-                    Ending::Killed | Ending::OutOfCpu | Ending::Suspended => State::Killed,
+                    Ending::Killed | Ending::OutOfCpu | Ending::Suspended | Ending::Signal(_) => {
+                        State::Killed
+                    }
                 };
                 entry.place = Place::Ended(state);
                 ended(finished.id, state);

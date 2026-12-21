@@ -65,6 +65,18 @@ impl Services for KernelServices<'_> {
         }
     }
 
+    /// The CPU's registers no longer hold the thread's state: they are
+    /// loaded from it before its code runs again.
+    fn fp_replaced(&mut self) {
+        if core::mem::take(&mut self.fp_in_cpu) {
+            set_fp_owner(FP_STALE);
+        }
+    }
+
+    fn return_page(&mut self) -> Option<u64> {
+        signals::return_page()
+    }
+
     fn random(&mut self, out: &mut [u8]) {
         self.random
             .get_or_insert_with(|| RANDOM.with(Batched::split))

@@ -120,6 +120,19 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
     ),
     ("libc_deep_stack", "deep 130560\nbuffer ok\n", Ending::Exit(0)),
     (
+        "signals",
+        "raise ok\n\
+         siginfo ok\n\
+         mask ok\n\
+         fp kept: 26.907477 0.170814\n\
+         altstack ok\n\
+         nested ok\n\
+         resethand ok\n\
+         thread ok\n\
+         pthread_kill ok\n",
+        Ending::Exit(0),
+    ),
+    (
         "libc_threads",
         "ready\n\
          pool: 500500 2001000 4501500\n\
