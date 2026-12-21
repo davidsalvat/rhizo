@@ -37,6 +37,12 @@ impl PageFlags {
     /// executable), and faults change it from one to the other. A software
     /// bit of the entry; callers pass it with the writing state.
     pub const WRITE_OR_EXEC: Self = Self(1 << 5);
+    /// Writable, but unchanged since a tracked save (change `diff-save`,
+    /// design D1): read-only in the tables until its first write, which
+    /// makes it writable in place and clears the mark. A software bit of
+    /// the entry that [`EntryFormat::leaf`] sets, read back with
+    /// [`EntryFormat::is_clean`]; callers pass it without `WRITABLE`.
+    pub const CLEAN: Self = Self(1 << 6);
 
     /// Read-only, executable, kernel-only, normal memory.
     pub const fn empty() -> Self {
@@ -142,6 +148,13 @@ pub trait EntryFormat {
     /// A leaf entry with the copy-on-write mark set or cleared (a bit the
     /// hardware ignores).
     fn with_cow(entry: u64, cow: bool) -> u64;
+    /// Whether a leaf entry carries the clean mark ([`PageFlags::CLEAN`]).
+    /// Not in [`flags`](Self::flags), which every walk reads: only the
+    /// write fault and capture look for it.
+    fn is_clean(entry: u64) -> bool;
+    /// A leaf entry with the clean mark set or cleared (a bit the hardware
+    /// ignores).
+    fn with_clean(entry: u64, clean: bool) -> u64;
 }
 
 /// x86_64 4-level paging entries.
@@ -160,6 +173,8 @@ mod x86 {
     pub const COW: u64 = 1 << 9;
     /// Available to software: a write-or-execute page.
     pub const WX: u64 = 1 << 10;
+    /// Available to software: the clean mark (change `diff-save`).
+    pub const CLEAN: u64 = 1 << 11;
     pub const ADDR: u64 = 0x000f_ffff_ffff_f000;
 }
 
@@ -188,6 +203,9 @@ impl EntryFormat for X86_64 {
         }
         if flags.contains(PageFlags::WRITE_OR_EXEC) {
             e |= x86::WX;
+        }
+        if flags.contains(PageFlags::CLEAN) {
+            e |= x86::CLEAN;
         }
         e
     }
@@ -262,6 +280,18 @@ impl EntryFormat for X86_64 {
             entry & !x86::COW
         }
     }
+
+    fn is_clean(entry: u64) -> bool {
+        entry & x86::CLEAN != 0
+    }
+
+    fn with_clean(entry: u64, clean: bool) -> u64 {
+        if clean {
+            entry | x86::CLEAN
+        } else {
+            entry & !x86::CLEAN
+        }
+    }
 }
 
 /// AArch64 stage-1 translation entries (4 KiB granule, 48-bit VA).
@@ -293,6 +323,9 @@ mod a64 {
     pub const COW: u64 = 1 << 55;
     /// Reserved for software in leaf descriptors: a write-or-execute page.
     pub const WX: u64 = 1 << 56;
+    /// Reserved for software in leaf descriptors: the clean mark (change
+    /// `diff-save`).
+    pub const CLEAN: u64 = 1 << 57;
     /// Table descriptors: `APTable[1]`, no writes at the levels below.
     pub const AP_TABLE_READ_ONLY: u64 = 1 << 62;
     pub const ADDR: u64 = 0x0000_ffff_ffff_f000;
@@ -332,6 +365,9 @@ impl EntryFormat for Aarch64 {
         }
         if flags.contains(PageFlags::WRITE_OR_EXEC) {
             e |= a64::WX;
+        }
+        if flags.contains(PageFlags::CLEAN) {
+            e |= a64::CLEAN;
         }
         e
     }
@@ -413,6 +449,18 @@ impl EntryFormat for Aarch64 {
             entry | a64::COW
         } else {
             entry & !a64::COW
+        }
+    }
+
+    fn is_clean(entry: u64) -> bool {
+        entry & a64::CLEAN != 0
+    }
+
+    fn with_clean(entry: u64, clean: bool) -> u64 {
+        if clean {
+            entry | a64::CLEAN
+        } else {
+            entry & !a64::CLEAN
         }
     }
 }
@@ -1357,6 +1405,44 @@ mod tests {
         let cow = Aarch64::with_cow(Aarch64::leaf(0, PageSize::Small, writing), true);
         let both = Aarch64::flags(cow | 1 << 56);
         assert!(both.contains(PageFlags::COPY_ON_WRITE | PageFlags::WRITE_OR_EXEC));
+    }
+
+    /// The clean mark is a bit the hardware leaves to software (x86_64 bit
+    /// 11, AArch64 bit 57, next to the copy-on-write and write-or-execute
+    /// ones), changes no permission, and is set and cleared alone.
+    #[test]
+    fn clean_bit_in_both_encodings() {
+        let read_only = PageFlags::USER | PageFlags::NO_EXECUTE;
+        let clean = read_only | PageFlags::CLEAN;
+        let x = X86_64::leaf(0x5000, PageSize::Small, clean);
+        assert_eq!(
+            x,
+            X86_64::leaf(0x5000, PageSize::Small, read_only) | 1 << 11
+        );
+        let a = Aarch64::leaf(0x5000, PageSize::Small, clean);
+        assert_eq!(
+            a,
+            Aarch64::leaf(0x5000, PageSize::Small, read_only) | 1 << 57
+        );
+        assert!(X86_64::is_clean(x) && Aarch64::is_clean(a));
+        assert_eq!(X86_64::flags(x), read_only, "no permission changes");
+        assert_eq!(Aarch64::flags(a), read_only, "no permission changes");
+        assert_eq!(X86_64::with_clean(x, false), x & !(1 << 11));
+        assert_eq!(Aarch64::with_clean(a, false), a & !(1 << 57));
+        assert_eq!(X86_64::with_clean(x & !(1 << 11), true), x);
+        assert_eq!(Aarch64::with_clean(a & !(1 << 57), true), a);
+        // No mark hides another.
+        let marks = PageFlags::COPY_ON_WRITE | PageFlags::WRITE_OR_EXEC;
+        let x = X86_64::with_cow(x, true) | 1 << 10;
+        assert!(X86_64::flags(x).contains(marks) && X86_64::is_clean(x));
+        let a = Aarch64::with_cow(a, true) | 1 << 56;
+        assert!(Aarch64::flags(a).contains(marks) && Aarch64::is_clean(a));
+        assert!(!X86_64::is_clean(X86_64::with_clean(x, false)));
+        assert!(!Aarch64::is_clean(Aarch64::with_clean(a, false)));
+        let cow = X86_64::with_cow(X86_64::leaf(0, PageSize::Small, read_only), true);
+        assert!(!X86_64::is_clean(cow));
+        let cow = Aarch64::with_cow(Aarch64::leaf(0, PageSize::Small, read_only), true);
+        assert!(!Aarch64::is_clean(cow));
     }
 
     #[test]

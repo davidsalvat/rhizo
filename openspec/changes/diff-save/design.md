@@ -149,3 +149,23 @@ diff-on-disk size and time, beside the in-kernel diff of
   Firecracker's 1.2 MiB.
 - **Diff save time.** It follows the pages written: microseconds, not
   the 128 MiB export.
+
+## As built
+
+Task 1.1:
+
+- **`EntryFormat::is_clean`, not a bit of `flags`.** `flags` is read by
+  every walk and every translation, and only the write fault and capture
+  need the mark. `leaf` sets it from `PageFlags::CLEAN`, and `with_clean`
+  sets or clears it.
+- **Every path that rewrites an entry from its flags drops the mark:**
+  `protect`, the copies of a 2 MiB page, the private part of a split
+  one. A page that is not clean is saved whole, so dropping the mark is
+  always safe; it only costs diff size.
+- **A clean page shared without the copy-on-write mark** (a fork or a
+  clone shares a read-only entry as it is) is copied by its first write,
+  as a shared copy-on-write page is: the decision looks at the frame's
+  references, not only at the mark.
+- **A clean write-or-execute page** is refused by `resolve_write` and
+  left to `resolve_write_wx`, so a running page is never made writable
+  while executable.
