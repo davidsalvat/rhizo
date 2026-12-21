@@ -1407,7 +1407,7 @@ const NUMPY: Runtime = Runtime {
     feature: "packages",
     name: "numpy",
     parse: parse_numpy_line,
-    extra: |_| Vec::new(),
+    extra: parse_modules_line,
     title: "numpy",
     unavailable: crate::packages_unavailable_reason,
     memory_mib: crate::PACKAGES_MEMORY_MIB,
@@ -1525,6 +1525,36 @@ fn parse_node_jit_line(output: &str) -> Vec<(&'static str, &'static str, f64)> {
             ("workload.node_jit_cold_us", "us", cold as f64 / 1000.0),
             ("workload.node_jit_warm_us", "us", warm as f64 / 1000.0),
             ("workload.node_jit_flips", "flips", flips as f64),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// The module metrics the packages' kernel prints after numpy's (task 5.1
+/// of `add-cell-modules`, design D8); none when their line is missing.
+fn parse_modules_line(output: &str) -> Vec<(&'static str, &'static str, f64)> {
+    let field = |key| crate::profile::field(output, "rhizo-modules", key);
+    match [
+        "add_python_ns",
+        "add_numpy_ns",
+        "extra_bytes",
+        "file_bytes",
+        "full_file_bytes",
+    ]
+    .map(field)
+    {
+        [
+            Some(python),
+            Some(numpy),
+            Some(extra),
+            Some(file),
+            Some(full),
+        ] => vec![
+            ("module.add_us", "us", python as f64 / 1000.0),
+            ("module.add_numpy_us", "us", numpy as f64 / 1000.0),
+            ("module.extra_bytes", "bytes", extra as f64),
+            ("module.file_bytes", "bytes", file as f64),
+            ("module.full_file_bytes", "bytes", full as f64),
         ],
         _ => Vec::new(),
     }
@@ -4362,6 +4392,27 @@ mod tests {
         assert_eq!(parse_numpy_line(out), Some((90_000_000, 400_000)));
         assert_eq!(parse_numpy_line("rhizo-numpy cold_ns=1"), None);
         assert_eq!(parse_numpy_line("rhizo-numpyx cold_ns=1 warm_ns=2"), None);
+    }
+
+    #[test]
+    fn modules_line_is_parsed() {
+        let out = "rhizo-numpy cold_ns=1 warm_ns=2\nrhizo-modules add_python_ns=1500 \
+                   add_numpy_ns=2500 extra_bytes=40960 file_bytes=7 full_file_bytes=9\n";
+        let names: Vec<_> = parse_modules_line(out)
+            .into_iter()
+            .map(|(name, _, value)| (name, value))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("module.add_us", 1.5),
+                ("module.add_numpy_us", 2.5),
+                ("module.extra_bytes", 40960.0),
+                ("module.file_bytes", 7.0),
+                ("module.full_file_bytes", 9.0),
+            ]
+        );
+        assert!(parse_modules_line("rhizo-modules add_python_ns=1").is_empty());
     }
 
     #[test]
