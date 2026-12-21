@@ -65,6 +65,18 @@ impl ChatTurn {
         };
         fields.next().is_none().then_some(turn)
     }
+
+    /// A turn the host timed at `total_ns`: the time outside the model,
+    /// then that time's two parts, outside the agent (the control channel
+    /// and waking the agent) and inside it.
+    pub fn split(&self, total_ns: u64) -> [u64; 3] {
+        let agent = self.agent_ns.saturating_sub(self.model_ns);
+        [
+            total_ns.saturating_sub(self.model_ns),
+            total_ns.saturating_sub(self.agent_ns),
+            agent,
+        ]
+    }
 }
 
 /// What the VM sent.
@@ -638,9 +650,13 @@ fn measure_on(vmm: Vmm, kernel: &Path, accel: Accel) -> Result<Vec<Metric>> {
     samples.extend(serial_probes(&mut vm)?);
     let cpython = crate::cpython::root().join("usr/bin/python3").exists();
     if cpython {
-        samples.push(("chat.turn_us", chat_turns(&mut vm, vmm, false)?));
+        let [turn, channel, agent] = chat_turns(&mut vm, vmm, false)?;
+        samples.push(("chat.turn_us", turn));
+        samples.push(("breakdown.chat.channel_us", channel));
+        samples.push(("breakdown.chat.agent_us", agent));
         python_module(&mut vm)?;
-        samples.push(("chat.static_turn_us", chat_turns(&mut vm, vmm, true)?));
+        let [turn, ..] = chat_turns(&mut vm, vmm, true)?;
+        samples.push(("chat.static_turn_us", turn));
     }
     let metric = |name: &str, unit: &str, mut values: Vec<f64>| {
         let runs = values.len();
@@ -1241,8 +1257,11 @@ const CHAT_TURNS: usize = 20;
 /// each turn timed from the host's `input` request to the agent's last line
 /// read back, less the time the agent waited for the model. The CPython
 /// agent, or the static one (design D6 of `add-cell-modules`), whose first
-/// turn adds module `python`.
-fn chat_turns(vm: &mut Vm, vmm: Vmm, fixed: bool) -> Result<Vec<f64>> {
+/// turn adds module `python`. Each turn also split in two: the host's time
+/// less the agent's own (the control channel both ways and waking the
+/// agent), and the agent's own less the model's (task 3.3 of
+/// `steady-workload-timings`).
+fn chat_turns(vm: &mut Vm, vmm: Vmm, fixed: bool) -> Result<[Vec<f64>; 3]> {
     let url = fake_model(vmm)?;
     let mut partial = Vec::new();
     let cell = if fixed {
@@ -1252,12 +1271,14 @@ fn chat_turns(vm: &mut Vm, vmm: Vmm, fixed: bool) -> Result<Vec<f64>> {
         while chat_line(vm, cell, &mut partial)? != CHAT_READY {}
         cell
     };
-    let mut samples = Vec::new();
+    let mut samples: [Vec<f64>; 3] = Default::default();
     for turn in 0..CHAT_TURNS {
         let t0 = Instant::now();
         let turn = chat_turn(vm, cell, &mut partial, turn)?;
         let total = t0.elapsed().as_nanos() as u64;
-        samples.push(total.saturating_sub(turn.model_ns) as f64 / 1e3);
+        for (s, ns) in samples.iter_mut().zip(turn.split(total)) {
+            s.push(ns as f64 / 1e3);
+        }
     }
     done(vm, &Request::Kill(cell))?;
     done(vm, &Request::Kill(cell))?;
@@ -4197,5 +4218,18 @@ mod tests {
         ] {
             assert_eq!(ChatTurn::parse(other), None, "{other:?}");
         }
+    }
+
+    #[test]
+    fn a_chat_turn_splits_into_channel_and_agent() {
+        let turn = ChatTurn {
+            model_ns: 100,
+            agent_ns: 400,
+        };
+        // 1,000 timed by the host: 900 outside the model, of which 600
+        // outside the agent and 300 inside it.
+        assert_eq!(turn.split(1_000), [900, 600, 300]);
+        // A host's time below the agent's (clocks apart) is no time.
+        assert_eq!(turn.split(50), [0, 0, 300]);
     }
 }

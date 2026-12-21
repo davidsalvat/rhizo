@@ -15,5 +15,6 @@
 
 - [x] 3.1 The laptop line's stall figures and their breakdown metrics (D3); verify `cargo test -p xtask laptop_line` and `cargo xtask --arch x86_64 bench --workload laptop` under QEMU
 - [x] 3.2 `bench/README.md` describes them; verify `cargo xtask check`
+- [x] 3.3a `breakdown.chat.channel_us` and `breakdown.chat.agent_us` (D5), described in `bench/README.md`; verify `cargo test -p xtask a_chat_turn_splits` and `cargo xtask check`
 - [ ] 3.3 The stalled phases on Cloud Hypervisor over ten runs on main, with their late waits, in issue #259; verify against the runs' `bench-results` artifacts
 - [ ] 3.4 If the waits end late: a kernel change that fixes the wait, with a test that fails before it; else the numbers that rule it out in issue #259

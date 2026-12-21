@@ -28,3 +28,14 @@ phase. `cargo xtask bench` SHALL publish them as
 #### Scenario: A stalled phase
 - **WHEN** a boot of the laptop workload has 12 of its 20 turns over 1 ms
 - **THEN** its line reports `turn_slow_turns=12`, and the published `breakdown.laptop.turn_slow_turns` for that VMM is the median over the boots
+
+### Requirement: Chat turns split
+`cargo xtask bench` SHALL publish, beside `chat.turn_us` and from the
+same turns, `breakdown.chat.channel_us` (the host's time for a turn
+less the time the agent reports for it) and `breakdown.chat.agent_us`
+(the agent's time less the time it waited for the model), not gated.
+
+#### Scenario: A slow boot
+- **WHEN** a boot's chat turns take 1.6 ms on Cloud Hypervisor
+- **THEN** the run's results show which of the two parts holds that time
+
