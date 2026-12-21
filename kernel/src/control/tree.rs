@@ -402,15 +402,19 @@ impl Server {
         budgets: wire::Budgets,
     ) -> Outcome {
         let cell = self.node_of(target)?;
-        // Until the kernel keeps them (tasks 2.x of `add-budgets-v2`).
-        if budgets != wire::Budgets::NONE {
-            return Err(invalid(String::from(
-                "this kernel keeps no network budget or deadline yet",
-            )));
-        }
+        let old = self.host.tree().get(cell).map(|n| n.limits());
         self.host
             .set_tree_limits(cell, limits_of(limits), Actor::Host)
             .map_err(tree_error)?;
+        if budgets != wire::Budgets::NONE
+            && let Err(e) = self.set_budgets(cell, budgets)
+        {
+            // All or nothing: the old limits, which held, come back.
+            if let Some(old) = old {
+                let _ = self.host.set_tree_limits(cell, old, Actor::Host);
+            }
+            return Err(e);
+        }
         Ok(Body::None)
     }
 
@@ -578,22 +582,24 @@ impl Server {
                     return Err((Error::Denied, String::from("a scoped client only narrows")));
                 }
             }
-            Request::Limits { cell, limits, .. } => {
+            Request::Limits {
+                cell,
+                limits,
+                budgets,
+            } => {
                 if !inside(self, *cell) {
                     return out(&format!("cell {cell}"));
                 }
-                let now = self
-                    .host
-                    .tree()
-                    .get(self.node_of(*cell)?)
-                    .map(|n| n.limits());
+                let node = self.node_of(*cell)?;
+                let now = self.host.tree().get(node).map(|n| n.limits());
                 let l = limits_of(limits);
                 if !now.is_some_and(|n| {
                     l.memory <= n.memory
                         && l.cpu_ns <= n.cpu_ns
                         && l.sockets <= n.sockets
                         && l.cells <= n.cells
-                }) {
+                }) || !self.narrows(node, *budgets)
+                {
                     return Err((Error::Denied, String::from("a scoped client only narrows")));
                 }
             }

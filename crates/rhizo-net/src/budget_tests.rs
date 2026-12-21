@@ -13,7 +13,7 @@ const NET: u32 = 5;
 fn budgeted(bps: u64, conns: u32) -> World {
     let mut w = World::new();
     w.net.set_egress(NET, Egress::Full);
-    w.net.set_budget(NET, Some((NET, Budget { bps, conns })));
+    w.net.set_budgets(&[(NET, NET, Budget { bps, conns })]);
     w
 }
 
@@ -144,7 +144,12 @@ fn datagrams_pass_whole() {
     assert_eq!(take(&mut w.net, u, usize::MAX), Err(Error::Again));
     // A full bucket of another cell sends one larger than its depth once.
     w.net.set_egress(6, Egress::Full);
-    w.net.set_budget(6, Some((6, Budget { bps: 1, conns: 0 })));
+    let mine = Budget {
+        bps: 1,
+        conns: u32::MAX,
+    };
+    w.net
+        .set_budgets(&[(NET, NET, mine), (6, 6, Budget { bps: 1, conns: 0 })]);
     let big = w.socket_in(6, Type::Dgram);
     assert_eq!(w.net.send(big, &[1; 4000], Some(&to)), Ok(4000));
     assert_eq!(w.net.send(big, &[1; 1], Some(&to)), Err(Error::Again));
@@ -163,16 +168,11 @@ fn connections_beyond_the_budget_fail() {
     assert_eq!(w.net.send(u, b"q", Some(&peer_at(53))), Ok(1));
     // A network of the same owner shares the count.
     w.net.set_egress(7, Egress::Full);
-    w.net.set_budget(
-        7,
-        Some((
-            NET,
-            Budget {
-                bps: u64::MAX,
-                conns: 1,
-            },
-        )),
-    );
+    let one = Budget {
+        bps: u64::MAX,
+        conns: 1,
+    };
+    w.net.set_budgets(&[(NET, NET, one), (7, NET, one)]);
     let child = w.socket_in(7, Type::Stream);
     assert_eq!(w.net.connect(child, &peer_at(80)), Err(Error::NoBufs));
     w.net.release(first);
@@ -180,16 +180,11 @@ fn connections_beyond_the_budget_fail() {
     assert_eq!(w.net.connect(second, &peer_at(80)), Err(Error::InProgress));
     w.run(20);
     // A limit lowered below what is open resets nothing.
-    w.net.set_budget(
-        NET,
-        Some((
-            NET,
-            Budget {
-                bps: u64::MAX,
-                conns: 0,
-            },
-        )),
-    );
+    let none = Budget {
+        bps: u64::MAX,
+        conns: 0,
+    };
+    w.net.set_budgets(&[(NET, NET, none), (7, NET, none)]);
     assert_eq!(w.net.send(second, b"still up", None), Ok(8));
 }
 

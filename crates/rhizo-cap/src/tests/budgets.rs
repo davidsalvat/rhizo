@@ -219,3 +219,70 @@ fn copies_keep_the_deadline_and_children_start_without() {
     assert_eq!(t.deadline(31, 0), None);
     t.check().unwrap();
 }
+
+/// A scoped client may not widen a budget: a higher rate or more
+/// connections than the cell charges now (its owner's, without its own).
+#[test]
+fn a_wider_rate_or_more_connections_widen() {
+    let mut t = family();
+    t.set_net(2, net(1 << 19, 4)).unwrap();
+    assert!(t.narrows(2, Some(net(1 << 18, 4)), None, 0));
+    assert!(!t.narrows(2, Some(net((1 << 19) + 1, 4)), None, 0), "rate");
+    assert!(!t.narrows(2, Some(net(1 << 19, 5)), None, 0), "connections");
+    assert!(!t.narrows(2, Some(net(u64::MAX, 4)), None, 0), "no rate");
+    // Without its own, it charges its owner's.
+    assert!(t.narrows(3, Some(net(1 << 19, 4)), None, 0));
+    assert!(!t.narrows(3, Some(net(1 << 20, 4)), None, 0));
+    // Unlimited on the card: any budget narrows.
+    let mut lone = Tree::new();
+    lone.add_root(9, Spec::default(), 0).unwrap();
+    assert!(lone.narrows(9, Some(net(u64::MAX - 1, u32::MAX)), None, 0));
+}
+
+/// Removing a cell's own budget widens it to its owner's (or to none);
+/// removing what it does not have changes nothing.
+#[test]
+fn removing_a_budget_widens() {
+    let t = family();
+    assert!(!t.narrows(1, Some(None), None, 0));
+    assert!(!t.narrows(1, Some(Some(NetBudget::UNLIMITED)), None, 0));
+    assert!(t.narrows(2, Some(None), None, 0), "it has none of its own");
+}
+
+/// A later deadline widens; an earlier one, or a first one, narrows.
+#[test]
+fn a_later_deadline_widens() {
+    let mut t = family();
+    assert!(t.narrows(2, None, Some(Some((50, OnDeadline::Suspend))), 0));
+    t.set_deadline(2, Some((100, OnDeadline::Suspend)), 0, true)
+        .unwrap();
+    assert!(t.narrows(2, None, Some(Some((60, OnDeadline::Suspend))), 40));
+    assert!(!t.narrows(2, None, Some(Some((61, OnDeadline::Suspend))), 40));
+    t.pause(2, 40);
+    assert!(
+        !t.narrows(2, None, Some(Some((61, OnDeadline::Suspend))), 90),
+        "time left"
+    );
+}
+
+/// Removing a deadline widens.
+#[test]
+fn removing_a_deadline_widens() {
+    let mut t = family();
+    assert!(t.narrows(2, None, Some(None), 0), "it has none");
+    t.set_deadline(2, Some((100, OnDeadline::Kill)), 0, true)
+        .unwrap();
+    assert!(!t.narrows(2, None, Some(None), 0));
+}
+
+/// Trading `kill` for `suspend` keeps the cells: it widens.
+#[test]
+fn suspend_instead_of_kill_widens() {
+    let mut t = family();
+    t.set_deadline(2, Some((100, OnDeadline::Kill)), 0, true)
+        .unwrap();
+    assert!(!t.narrows(2, None, Some(Some((10, OnDeadline::Suspend))), 0));
+    t.set_deadline(2, Some((100, OnDeadline::Suspend)), 0, true)
+        .unwrap();
+    assert!(t.narrows(2, None, Some(Some((100, OnDeadline::Kill))), 0));
+}

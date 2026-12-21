@@ -59,6 +59,13 @@ Commands:
       --cpu-weight <n>       CPU weight among its siblings (1 to 10000)
       --cpu-max <cpus>       CPU cap of its subtree (1.5)
       --llm <url>            The model endpoint `--egress model` names
+      --net-rate <rate>      Network budget through the card, bytes per
+                             second each way (256K, 10M; none), shared
+                             with its children that have none of their own
+      --net-conns <n>        TCP connections through the card at once
+      --deadline <time>      Live time before --on-deadline acts on its
+                             subtree (90s, 10m)
+      --on-deadline <a>      suspend (default) or kill
                              An accelerator handle (protocol 6):
       --accel <name>:<r,..>  On accelerator <name> with rights infer,
                              compute, stats, as /run/rhizo/accel/<label>
@@ -158,8 +165,9 @@ Commands:
                              operator (protocol 5)
   approve <n>                Approve waiting add <n>
   deny <n>                   Deny waiting add <n>
-  policy <id> [--egress <p>] [--ceiling <p>] [--mem ...]
-                             Narrow or set a cell's egress and limits
+  policy <id> [--egress <p>] [--ceiling <p>] [--mem ...] [--net-rate ...]
+                             Narrow or set a cell's egress, limits, network
+                             budget and deadline
   scope <id> --socket <path> Serve on <path> requests limited to the cell's
                              subtree, until interrupted
   audit tail [--cell <id>] [--domain <id>] [--kind <k>] [--follow]
@@ -169,7 +177,9 @@ Commands:
                              publish-refused, auth-refused, created, ended,
                              moved, policy, limits, publish-attested,
                              scoped, granted, revoked, approval-asked,
-                             approved, approval-refused, delegated)
+                             approved, approval-refused, delegated,
+                             module-loaded, module-unloaded,
+                             module-requested, expired)
   audit verify               Check the audit log's hash chain: edited,
                              removed, reordered and missing records
   down                       Power the VM off
@@ -626,6 +636,13 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         "stats" => Command::Stats,
         "fork" => {
             let (words, place, _) = split(args, &[], "fork")?;
+            if place.budgets()? != rhizo_control::Budgets::NONE {
+                return Err(
+                    "fork: copies keep their source's network budget and deadline; change \
+                     them with `rhizo policy`"
+                        .into(),
+                );
+            }
             match words.as_slice() {
                 [id] => Command::Fork {
                     id: number("cell", id)?,
@@ -767,10 +784,17 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 sockets: place.sockets,
                 cells: place.cells,
                 llm: place.llm.clone(),
+                net_rate: place.net_rate,
+                net_conns: place.net_conns,
+                deadline: place.deadline,
+                on_deadline: place.on_deadline,
                 ..Place::default()
             };
+            let budgets = place.budgets()? != rhizo_control::Budgets::NONE;
             match words.as_slice() {
-                [id] if only == place && (place.egress.is_some() || place.has_limits()) => {
+                [id] if only == place
+                    && (place.egress.is_some() || place.has_limits() || budgets) =>
+                {
                     if place.ceiling.is_some() && place.egress.is_none() {
                         return Err("--ceiling goes with --egress".into());
                     }
@@ -781,7 +805,9 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 }
                 _ => {
                     return Err("usage: rhizo policy <id> [--egress <p>] [--ceiling <p>] \
-                                [--mem <size>] [--cpu-time <t>] [--sockets <n>] [--cells <n>]"
+                                [--mem <size>] [--cpu-time <t>] [--sockets <n>] [--cells <n>] \
+                                [--net-rate <r>] [--net-conns <n>] [--deadline <t>] \
+                                [--on-deadline suspend|kill]"
                         .into());
                 }
             }
@@ -2195,6 +2221,15 @@ mod tests {
         assert!(parse_words("policy 7").is_err());
         assert!(parse_words("policy 7 --parent 3").is_err());
         assert!(parse_words("policy 7 --ceiling none").is_err());
+        // A network budget or a deadline alone (design D7 of
+        // `add-budgets-v2`); copies keep their source's.
+        let Command::Policy { id: 7, place } = command("policy 7 --net-rate 1M --deadline 90s")
+        else {
+            panic!("not a policy");
+        };
+        assert_eq!(place.net_rate, Some(Some(1 << 20)));
+        assert!(parse_words("policy 7 --on-deadline kill").is_err());
+        assert!(parse_words("fork 7 --net-conns 2").is_err());
     }
 
     #[test]

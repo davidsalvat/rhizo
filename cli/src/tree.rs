@@ -3,7 +3,9 @@
 //! `load`, egress policies as people write them, and `rhizo ps --tree`.
 
 use rhizo_control::cell::{Modules, allow};
-use rhizo_control::{CellInfo, Egress, Limits, OnParentEnd, Placement, Proto, Rule};
+use rhizo_control::{
+    Budgets, CellInfo, Egress, Limits, NetBudget, OnDeadline, OnParentEnd, Placement, Proto, Rule,
+};
 use std::collections::HashMap;
 
 /// An egress policy as given: `none`, `full`, `model` (the model endpoint
@@ -34,6 +36,12 @@ pub struct Place {
     pub cpu_max: Option<u32>,
     /// `--llm`: the model endpoint `model` names.
     pub llm: Option<String>,
+    /// `--net-rate`, `--net-conns`, `--deadline` (`Some(None)`: `none`)
+    /// and `--on-deadline` (design D7 of `add-budgets-v2`).
+    pub net_rate: Option<Option<u64>>,
+    pub net_conns: Option<Option<u32>>,
+    pub deadline: Option<Option<u64>>,
+    pub on_deadline: Option<OnDeadline>,
 }
 
 impl Place {
@@ -70,6 +78,26 @@ impl Place {
             }
             "--cpu-max" => self.cpu_max = Some(cpu_max(value)?),
             "--llm" => self.llm = Some(value.into()),
+            "--net-rate" => {
+                self.net_rate = Some(none_or(value, |v| {
+                    size(v).map_err(|_| {
+                        format!("--net-rate {v}: bytes per second (256K, 10M) or none")
+                    })
+                })?)
+            }
+            "--net-conns" => self.net_conns = Some(none_or(value, n)?),
+            "--deadline" => {
+                self.deadline = Some(none_or(value, |v| {
+                    time(v).map_err(|_| format!("--deadline {v}: a time (90s, 10m) or none"))
+                })?)
+            }
+            "--on-deadline" => {
+                self.on_deadline = Some(match value {
+                    "suspend" => OnDeadline::Suspend,
+                    "kill" => OnDeadline::Kill,
+                    _ => return Err(format!("--on-deadline {value}: suspend or kill")),
+                })
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -100,6 +128,39 @@ impl Place {
             || self.cpu_ns.is_some()
             || self.sockets.is_some()
             || self.cells.is_some()
+    }
+
+    /// The network budget and deadline given, for a `limits` request: a
+    /// part of the budget not given has no limit, so `--net-rate none
+    /// --net-conns none` removes the cell's own; the action is `suspend`
+    /// unless given (decision 2).
+    pub fn budgets(&self) -> Result<Budgets, String> {
+        let net = match (self.net_rate, self.net_conns) {
+            (None, None) => None,
+            (rate, conns) => {
+                let b = NetBudget {
+                    bps: rate.flatten().unwrap_or(u64::MAX),
+                    conns: conns.flatten().unwrap_or(u32::MAX),
+                };
+                Some((b != NetBudget::NONE).then_some(b))
+            }
+        };
+        let deadline = match (self.deadline, self.on_deadline) {
+            (None, None) => None,
+            (None | Some(None), Some(_)) => {
+                return Err("--on-deadline goes with a --deadline time".into());
+            }
+            (Some(None), None) => Some(None),
+            (Some(Some(ns)), on) => Some(Some((ns, on.unwrap_or(OnDeadline::Suspend)))),
+        };
+        Ok(Budgets { net, deadline })
+    }
+
+    /// Whether a network budget is given: `run` and `load` then make the
+    /// cell with egress `none` and open it once the budget holds (decision
+    /// 5 of `add-budgets-v2`).
+    pub fn holds_egress(&self) -> bool {
+        self.budgets().is_ok_and(|b| matches!(b.net, Some(Some(_))))
     }
 
     /// The placement to send; `model` is the model endpoint's rule, when
@@ -137,6 +198,14 @@ impl EgressArg {
         } else {
             Egress::Rules(rules)
         })
+    }
+}
+
+/// `None` for `none`, else what `parse` makes of `value`.
+fn none_or<T>(value: &str, parse: impl Fn(&str) -> Result<T, String>) -> Result<Option<T>, String> {
+    match value {
+        "none" => Ok(None),
+        v => parse(v).map(Some),
     }
 }
 
@@ -575,6 +644,49 @@ mod tests {
         assert_eq!(Place::default().placement(None).unwrap(), Placement::root());
         assert!(!p.is_default());
         assert!(!Place::default().option("--detach", "x").unwrap());
+    }
+
+    /// Design D7 of `add-budgets-v2`: the flags make the `limits` record;
+    /// a part of the budget not given has no limit, both `none` remove
+    /// it, and the action is `suspend` unless given.
+    #[test]
+    fn budget_options_parse() {
+        let b = |w: &str| place(w).and_then(|p| p.budgets());
+        let net = |bps, conns| Some(Some(NetBudget { bps, conns }));
+        assert_eq!(b(""), Ok(Budgets::NONE));
+        assert_eq!(
+            b("--net-rate 10M --net-conns 4 --deadline 10m"),
+            Ok(Budgets {
+                net: net(10 << 20, 4),
+                deadline: Some(Some((600_000_000_000, OnDeadline::Suspend))),
+            })
+        );
+        assert_eq!(
+            b("--net-rate 256K --deadline 1s --on-deadline kill"),
+            Ok(Budgets {
+                net: net(256 << 10, u32::MAX),
+                deadline: Some(Some((1_000_000_000, OnDeadline::Kill))),
+            })
+        );
+        let none = Budgets {
+            net: Some(None),
+            deadline: Some(None),
+        };
+        assert_eq!(
+            b("--net-rate none --net-conns none --deadline none"),
+            Ok(none)
+        );
+        assert!(b("--on-deadline kill").is_err(), "an action without a time");
+        assert!(b("--deadline none --on-deadline kill").is_err());
+        assert!(place("--net-rate fast").is_err());
+        assert!(place("--deadline 3").is_err());
+        assert!(place("--on-deadline later").is_err());
+        assert!(place("--net-rate 1M").unwrap().holds_egress());
+        assert!(
+            !place("--deadline 1s").unwrap().holds_egress(),
+            "a deadline alone"
+        );
+        assert!(!place("--net-rate none").unwrap().holds_egress());
     }
 
     #[test]

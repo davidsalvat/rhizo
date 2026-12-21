@@ -355,6 +355,38 @@ impl Tree {
         Ok(())
     }
 
+    /// Whether setting cell `id`'s network budget to `net` and its
+    /// deadline to `deadline` (each `None`: unchanged) at `now` only
+    /// narrows what it may do, as a client scoped to a subtree must
+    /// (decision 4 of `add-budgets-v2`). A budget narrows if it fits the
+    /// one the cell charges now (its own, else its owner's; with neither
+    /// it is unlimited), and removing its own widens. A deadline narrows
+    /// if it is no later than the one it has, and removing it widens; so
+    /// does trading `kill` for `suspend`, which keeps the cells.
+    pub fn narrows(
+        &self,
+        id: u32,
+        net: Option<Option<NetBudget>>,
+        deadline: Option<Option<(u64, OnDeadline)>>,
+        now: u64,
+    ) -> bool {
+        let net = match net.map(normal) {
+            None => true,
+            Some(None) => self.net(id).is_none(),
+            Some(Some(b)) => self
+                .owner(id)
+                .is_none_or(|o| b.fits(self.net(o).expect("an owner"))),
+        };
+        let deadline = match (deadline, self.deadline(id, now)) {
+            (None, _) | (Some(_), None) => true,
+            (Some(None), Some(_)) => false,
+            (Some(Some((ns, on))), Some((left, was))) => {
+                ns <= left && (on == OnDeadline::Kill || was == OnDeadline::Suspend)
+            }
+        };
+        net && deadline
+    }
+
     /// Cell `id`'s deadline clock, to change in place.
     fn clock(&mut self, id: u32) -> Option<&mut Clock> {
         let i = self.extras.binary_search_by_key(&id, |e| e.id).ok()?;

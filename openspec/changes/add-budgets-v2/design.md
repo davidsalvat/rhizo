@@ -143,8 +143,9 @@ number):
 - a `starved` bit per direction.
 
 Each network that charges a bucket maps to it in a sorted table.
-`Net::set_budget(net, Option<(owner, Budget)>)` sets one row and the
-owner's budget. `drop_network` and `rename_network` keep the table as
+`Net::set_budgets(rows)` sets the whole table, each network with its
+owner and the owner's budget, keeping the tokens of the buckets that
+stay. `drop_network` and `rename_network` keep the table as
 they keep policies today.
 
 **Charged, only for sockets through the card:**
@@ -475,3 +476,43 @@ Tasks 1.1, 1.2 and 1.3 run in parallel and share no file.
   D7, and fuzzed with the other control frames.
 - **The budget is not a secret:** a cell sees its own budget only
   through `EAGAIN` and `ENOBUFS`.
+
+## As built
+
+Tasks 2.1 and 2.2:
+
+- **The hook is in `tree_mut`, not in `sync`: decided by the
+  coordinator.** Every tree change goes through `tree_mut`, and copies,
+  a resume's rekey and endings change networks as well as limits. Once a
+  budget or deadline was ever set, each change gives the sockets the
+  whole table (`Net::set_budgets`) and `NEXT_DEADLINE` the next
+  deadline. Before that, it costs one relaxed load.
+- **`ANY` and `NEXT_DEADLINE` are statics: decided by the
+  coordinator.** A control kernel has one host. In tests, a stale `true`
+  costs work, never correctness.
+- **`Net::set_budget` (one row) is removed in 3.x: decided by the
+  coordinator** (rule 10). Only tests used it. Its tests set the table
+  with `set_budgets` and keep every assertion.
+
+Tasks 3.1 and 3.2:
+
+- **A scoped client only narrows** (`Tree::narrows`, tested on the host
+  with one test per case). It may not ask for:
+  - a rate or a number of connections above what the cell charges now
+    (its own budget, else its owner's);
+  - the removal of its own budget (`Some(None)`, or one without a limit
+    on either part);
+  - a later deadline;
+  - the removal of a deadline.
+- **`kill` traded for `suspend` widens: decided by the coordinator.** It
+  keeps the cells, so a scoped client may not make that trade either.
+- **`limits` with a record is all or nothing.** The limits are set
+  first. If the budget or deadline is then refused, the old limits,
+  which held, are set back.
+- **Budget flags in the CLI.** A part of the budget not given has no
+  limit, so `policy` sets the whole own budget, as the record does.
+  `fork` refuses the flags, since copies keep their source's budget and
+  deadline. `--on-deadline` without a `--deadline` time is refused.
+- **The `expired` record** names the cell (its kernel cell and the
+  client's number in the detail), the action and the cells it reached.
+  A failed action is recorded too.

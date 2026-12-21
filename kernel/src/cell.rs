@@ -87,6 +87,8 @@ pub use asks::wire_egress;
 use asks::{ASKED, asked};
 #[cfg(feature = "bench-cell")]
 pub use bench::*;
+#[cfg(feature = "control")]
+pub use budgets::deadline_due;
 use cpu::seen;
 use fault::*;
 pub use files::*;
