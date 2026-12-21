@@ -327,6 +327,7 @@
   },
   "environments": {
     "ci": {
+      "accel.resume_prefill_tokens": 0.0,
       "boot.kernel_cycles/rhizo/cloud-hypervisor": 2161614.0,
       "boot.kernel_cycles/rhizo/firecracker": 5207189.0,
       "boot.kernel_cycles/rhizo/qemu-microvm": 4192188.0,

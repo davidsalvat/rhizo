@@ -748,6 +748,9 @@ fn measure_cells(
     let mut density = None;
     // The most cache writes any run counted, or why none counted.
     let (mut api_writes, mut api_skipped) = (None::<u64>, None);
+    // The most tokens any run prefilled again to restore a loaded session,
+    // or why none was restored.
+    let (mut prefilled, mut prefill_skipped) = (None::<u64>, None);
     for &vmm in &opts.vmms {
         if vmm.unavailable_reason(opts.accel).is_some() {
             continue; // already reported by the boot benchmark
@@ -766,6 +769,7 @@ fn measure_cells(
         let (mut wire_rtt, mut wire_skipped) = (Vec::new(), None);
         let mut wire_rtt_rules = Vec::new();
         let (mut accel_open, mut accel_token, mut accel_skipped) = (Vec::new(), Vec::new(), None);
+        let (mut session_fork, mut kv_restore) = (Vec::new(), Vec::new());
         let (mut channel_rtt, mut handle_pass) = (Vec::new(), Vec::new());
         let (mut revoke, mut grant) = (Vec::new(), Vec::new());
         let (mut py_cold, mut py_warm) = (Vec::new(), Vec::new());
@@ -880,6 +884,19 @@ fn measure_cells(
                             accel_token.push(token as f64 / 1000.0);
                         }
                         Some(Err(why)) => accel_skipped = Some(why),
+                        None => {}
+                    }
+                    match parse_accel_kv_line(&out.output) {
+                        Some(Ok(k)) => {
+                            session_fork.push(k.fork_ns as f64 / 1000.0);
+                            // Milliseconds per GiB of KV the broker took.
+                            if k.kv_bytes > 0 {
+                                let gib = k.kv_bytes as f64 / (1u64 << 30) as f64;
+                                kv_restore.push(k.restore_ns as f64 / 1e6 / gib);
+                            }
+                            prefilled = prefilled.max(Some(k.prefilled));
+                        }
+                        Some(Err(why)) => prefill_skipped = Some(format!("{why} ({})", vmm.id())),
                         None => {}
                     }
                     match parse_api_line(&out.output) {
@@ -1062,6 +1079,8 @@ fn measure_cells(
             ("net.tcp_rtt_rules_us", "us", &mut wire_rtt_rules),
             ("accel.session_open_us", "us", &mut accel_open),
             ("accel.token_rtt_us", "us", &mut accel_token),
+            ("accel.session_fork_us", "us", &mut session_fork),
+            ("accel.kv_restore_ms_per_gib", "ms/GiB", &mut kv_restore),
             ("workload.python_cold_us", "us", &mut py_cold),
             ("workload.python_warm_us", "us", &mut py_warm),
             ("workload.cpython_cold_us", "us", &mut cpy_cold),
@@ -1164,6 +1183,16 @@ fn measure_cells(
             }
         }
         Err(e) => skipped.push(("accel.*/direct/host".into(), e)),
+    }
+    // Design D13 of `add-accelerators`: 0 on a broker of the same model.
+    match (prefilled, prefill_skipped) {
+        (Some(tokens), _) => metrics.push(deterministic(
+            "accel.resume_prefill_tokens",
+            "tokens",
+            tokens as f64,
+        )),
+        (None, Some(why)) => skipped.push(("accel.resume_prefill_tokens".into(), why)),
+        (None, None) => {}
     }
     // Design D13 of `add-accelerators`: 1 on the fake API.
     match (api_writes, api_skipped) {
@@ -1471,6 +1500,32 @@ fn parse_accel_line(output: &str) -> Option<std::result::Result<(u64, u64), Stri
     let open = crate::profile::field(line, "rhizo-accel", "session_open_ns")?;
     let token = crate::profile::field(line, "rhizo-accel", "token_rtt_ns")?;
     Some(Ok((open, token)))
+}
+
+/// The figures of a session of 8,192 tokens forked, saved and loaded, as
+/// a `bench-cell` kernel prints them.
+#[derive(Debug, PartialEq)]
+struct AccelKv {
+    fork_ns: u64,
+    prefilled: u64,
+    restore_ns: u64,
+    kv_bytes: u64,
+}
+
+/// The line of a `bench-cell` kernel's long session, or why it was skipped
+/// (no broker on that VMM).
+fn parse_accel_kv_line(output: &str) -> Option<std::result::Result<AccelKv, String>> {
+    let line = output.lines().find(|l| l.starts_with("rhizo-accel-kv "))?;
+    if let Some(why) = line.strip_prefix("rhizo-accel-kv skipped: ") {
+        return Some(Err(why.trim().to_string()));
+    }
+    let field = |key| crate::profile::field(line, "rhizo-accel-kv", key);
+    Some(Ok(AccelKv {
+        fork_ns: field("fork_ns")?,
+        prefilled: field("prefilled")?,
+        restore_ns: field("restore_ns")?,
+        kv_bytes: field("kv_bytes")?,
+    }))
 }
 
 /// The provider cache writes of the hosted-model line of a `bench-cell`
@@ -3222,6 +3277,28 @@ mod tests {
         );
     }
 
+    /// A count whose baseline is 0 (`accel.resume_prefill_tokens`) fails
+    /// the gate at its first token.
+    #[test]
+    fn a_zero_baseline_gates_any_count() {
+        let baseline = json!({
+            "thresholds_pct": {"deterministic": 1, "timing": {"ci": 100}},
+            "environments": {"ci": {"accel.resume_prefill_tokens": 0.0}}
+        });
+        let count = |n| {
+            results(vec![metric(
+                "accel.resume_prefill_tokens",
+                "rhizo",
+                None,
+                n,
+            )])
+        };
+        assert!(regressions(&baseline, "ci", &count(0.0)).is_empty());
+        let found = regressions(&baseline, "ci", &count(1.0));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key, "accel.resume_prefill_tokens");
+    }
+
     #[test]
     fn instruction_counts_have_their_own_threshold() {
         let baseline = json!({
@@ -4160,6 +4237,30 @@ mod tests {
         );
         assert_eq!(parse_accel_line("rhizo-accel session_open_ns=1\n"), None);
         assert_eq!(parse_accel_line("nothing\n"), None);
+    }
+
+    #[test]
+    fn accel_kv_line_is_parsed() {
+        assert_eq!(
+            parse_accel_kv_line(
+                "rhizo-accel-kv fork_ns=900 prefilled=0 restore_ns=2000 kv_bytes=131072\n"
+            ),
+            Some(Ok(AccelKv {
+                fork_ns: 900,
+                prefilled: 0,
+                restore_ns: 2000,
+                kv_bytes: 131_072
+            }))
+        );
+        assert_eq!(
+            parse_accel_kv_line("rhizo-accel-kv skipped: no broker\n"),
+            Some(Err("no broker".into()))
+        );
+        assert_eq!(parse_accel_kv_line("rhizo-accel-kv fork_ns=1\n"), None);
+        assert_eq!(
+            parse_accel_kv_line("rhizo-accel-api cache_writes=1\n"),
+            None
+        );
     }
 
     #[test]

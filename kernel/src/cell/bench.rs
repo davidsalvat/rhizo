@@ -345,6 +345,22 @@ fn benchmarks(console: &mut impl Console) {
                 "rhizo-accel skipped: {why}"
             ),
         };
+        // A long session forked, then saved and loaded (task 2.6): the
+        // prefill a count, but through the broker on the host as well.
+        let _ = match accel_sessions() {
+            Ok(f) => writeln!(
+                rhizo_hal::ConsoleWriter(console),
+                "rhizo-accel-kv fork_ns={} prefilled={} restore_ns={} kv_bytes={}",
+                f.fork_ns,
+                f.prefilled,
+                f.restore_ns,
+                f.kv_bytes
+            ),
+            Err(why) => writeln!(
+                rhizo_hal::ConsoleWriter(console),
+                "rhizo-accel-kv skipped: {why}"
+            ),
+        };
         // Cache writes of forks on a hosted model (task 3.3): a count, but
         // through the broker on the host as well.
         let _ = match api_cache_writes() {

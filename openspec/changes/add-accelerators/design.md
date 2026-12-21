@@ -950,6 +950,16 @@ when its phase lands:
 | `accel.compute_fork_ms` | Fork of a compute session with 1 GiB of private device memory | E |
 | `covert.accel_bps` | Timing channel between two domains on two MIG instances | D |
 
+What task 2.6 does (decided by the coordinator): `accel.session_fork_us`,
+`accel.resume_prefill_tokens` and `accel.kv_restore_ms_per_gib` are
+measured in the `bench-cell` kernel against the fake broker, on an
+`accel long` cell (a session of 8,192 tokens) forked once, then
+suspended, exported, loaded from its bytes with its handle bound and
+resumed. The prefill is a count, gated at its baseline of 0; the two
+timings get their baselines from a run on main, as every new timing
+does. `accel.kv_shared_bytes` measures tier 1's sharing, so it moved to
+task 2.3, which adds it.
+
 CPU paths are untouched: no accelerator code runs on system calls,
 switches, ordinary forks or loopback, so their gated metrics must not
 move.

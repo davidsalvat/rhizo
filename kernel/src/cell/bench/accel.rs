@@ -164,3 +164,119 @@ pub(super) fn api_cache_writes() -> Result<u64, alloc::string::String> {
     host.run(|_| false);
     result
 }
+
+/// What [`accel_sessions`] measures of one session of 8,192 tokens on the
+/// fake (task 2.6 of `add-accelerators`, design D13).
+pub(super) struct SessionFigures {
+    /// Forking its cell into one copy, until the broker made the copy's
+    /// session.
+    pub fork_ns: u64,
+    /// Tokens the broker computed again to put it back once its cell was
+    /// loaded from bytes: 0 when its KV was imported.
+    pub prefilled: u64,
+    /// Resuming its cell loaded from bytes, its handle bound, until the
+    /// broker took the KV the snapshot kept.
+    pub restore_ns: u64,
+    /// The bytes of that KV.
+    pub kv_bytes: u64,
+}
+
+/// An `accel long` cell (a session whose context is 8,192 tokens) on the
+/// fake broker `xtask` starts: forked into one copy, then suspended,
+/// exported, loaded from its bytes with its handle bound and resumed, as
+/// `rhizo load --bind-accel` does after `rhizo down` and `rhizo up`, and
+/// run to its end. Why not, where there is no broker.
+pub(super) fn accel_sessions() -> Result<SessionFigures, alloc::string::String> {
+    use alloc::format;
+    crate::wire::options()
+        .accel
+        .ok_or("no accelerator broker on this VMM")?;
+    let mut host = Host::new();
+    host.wire_address(10_000_000_000)
+        .ok_or("the network card got no address")?;
+    let budget = AccelBudget {
+        mem: 64 << 20,
+        kv_host: 64 << 20,
+        time: 0,
+        sessions: 4,
+    };
+    host.register_accel(1, &[FAKE_MODEL], budget)
+        .map_err(|e| format!("register the fake: {e:?}"))?;
+    let terms = AccelTerms { models: 1, budget };
+    let mut files = no_files();
+    files.host_input().map_err(|e| format!("{e:?}"))?;
+    let argv: [&[u8]; 3] = [b"accel", b"long", b"m"];
+    let id = host
+        .spawn_with_files(test_image("accel"), &argv, files, true, false)
+        .expect("spawn");
+    let mut cells = alloc::vec![id];
+    let result = (|| {
+        host.grant_accel(id, 1, Rights::INFER, terms, b"m")
+            .map_err(|e| format!("a handle: {e:?}"))?;
+        // A broker that never answers must not stop the benchmarks.
+        let end = now_ns().saturating_add(30_000_000_000);
+        let late = |h: &mut Host| format!("no answer from the broker in 30 s: {:?}", h.output(id));
+        host.run_until(end, |h| h.output(id) == Some(b"ready\n"));
+        if host.output(id) != Some(b"ready\n") {
+            return Err(late(&mut host));
+        }
+        let start = now_ns();
+        let copies = host.fork(id, 1).ok_or("fork")?;
+        cells.extend_from_slice(&copies);
+        host.run_until(end, |_| Host::accel_settled());
+        let fork_ns = now_ns() - start;
+        let snapshot = host.suspend(id).ok_or("suspend")?;
+        let kv_bytes = snapshot
+            .handles()
+            .sessions
+            .iter()
+            .map(|s| s.kv.len() as u64 * FRAME_SIZE)
+            .sum();
+        let crc = crate::arch::mem::crc32c;
+        let bytes = snapshot.export(&crate::memory::DirectMap, crc);
+        super::super::close_parked(&snapshot);
+        host.drop_snapshot(&snapshot);
+        drop(snapshot);
+        let loaded = Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc)
+            .map_err(|e| format!("its bytes: {e:?}"))?;
+        let binds = [super::super::accel::AccelBind {
+            label: b"m".to_vec(),
+            accel: 1,
+            rights: Rights::INFER,
+            terms,
+        }];
+        let prefilled = Host::accel_reprefilled();
+        let start = now_ns();
+        let mut refused = None;
+        let id = host
+            .resume_bound(loaded, Resume::Lazy, true, false, &binds, &mut refused)
+            .map_err(|_| "the loaded cell does not fit")?;
+        cells.push(id);
+        if let Some(e) = refused {
+            return Err(format!("its handle: {e:?}"));
+        }
+        host.run_until(end, |_| Host::accel_settled());
+        let restore_ns = now_ns() - start;
+        let _ = host.input(id, Some(b"go\n"));
+        host.run_until(end, |h| h.finished(id).is_some());
+        match host.finished(id) {
+            Some(f) if f.ending == Ending::Exit(0) => {}
+            Some(f) => {
+                let out = alloc::string::String::from_utf8_lossy(&f.output).into_owned();
+                return Err(format!("the loaded cell failed: {}", out.trim()));
+            }
+            None => return Err(late(&mut host)),
+        }
+        Ok(SessionFigures {
+            fork_ns,
+            prefilled: Host::accel_reprefilled() - prefilled,
+            restore_ns,
+            kv_bytes,
+        })
+    })();
+    for id in cells {
+        host.kill(id);
+    }
+    host.run(|_| false);
+    result
+}
