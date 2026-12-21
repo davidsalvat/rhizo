@@ -64,7 +64,7 @@ questions (proposal, "Decisions taken by the user").
 
 ## 5. Benchmarks, documentation, CI
 
-- [ ] 5.1 `module.add_us`, `module.extra_bytes`, `module.file_bytes`, `chat.static_bytes`, `chat.static_turn_us` (D8); verify `cargo xtask bench --env ci --check` with no gated regression
+- [x] 5.1 `module.add_us`, `module.extra_bytes`, `module.file_bytes`, `chat.static_bytes`, `chat.static_turn_us` (D8); verify `cargo xtask bench --env ci --check` with no gated regression
   - Delta files of built modules (built against a loaded base module, D5, "How `rhizo module build`, `review` and `approve` work") are later work, beside these size metrics.
 - [ ] 5.2 `docs/security.md`: modules, signing, builder; verify by reading
 - [ ] 5.3 Everything CI runs; verify `cargo xtask ci` on both architectures and CI green
