@@ -1,0 +1,247 @@
+//! `rhizo module review` and `rhizo module approve` (task 3.2 of
+//! `add-cell-modules`, design D5, "How `rhizo module build`, `review` and
+//! `approve` work"): what a built module holds, read from its own
+//! snapshot, and the operator's signature that puts it in the catalogue.
+
+use crate::keys::{self, Paths, Signer};
+use crate::module::{self, ModuleFile, Purpose, Trust};
+use rhizo_fs::{Fs, Kind, OpenFlags};
+use serde_json::json;
+use std::path::Path;
+
+/// Where a builder writes its lockfile and installs.
+const LOCK: &[u8] = b"/build/lock.txt";
+const SITE: &[u8] = b"/usr/lib/python3.13/site-packages";
+
+/// The regular files under `dir` in `fs`, with their sizes, by path.
+fn files_under(fs: &mut Fs, dir: &[u8], out: &mut Vec<(Vec<u8>, u64)>) -> Result<(), String> {
+    let flags = OpenFlags {
+        read: true,
+        directory: true,
+        ..OpenFlags::default()
+    };
+    let fd = fs.open(None, dir, flags, 0).map_err(|e| format!("{e:?}"))?;
+    let mut entries = Vec::new();
+    let listed = fs.read_dir(fd, |e| {
+        entries.push(e.clone());
+        true
+    });
+    let _ = fs.close(fd);
+    listed.map_err(|e| format!("{e:?}"))?;
+    for e in entries.iter().filter(|e| e.name != b"." && e.name != b"..") {
+        let path = [dir, b"/", &e.name].concat();
+        match e.kind {
+            Kind::Dir => files_under(fs, &path, out)?,
+            _ => {
+                let size = fs.stat(None, &path).map_err(|e| format!("{e:?}"))?.size;
+                out.push((path, size));
+            }
+        }
+    }
+    out.sort();
+    Ok(())
+}
+
+/// File `path`'s contents in `fs`.
+fn read(fs: &mut Fs, path: &[u8]) -> Result<Vec<u8>, String> {
+    let size = fs.stat(None, path).map_err(|e| format!("{e:?}"))?.size;
+    let flags = OpenFlags {
+        read: true,
+        ..OpenFlags::default()
+    };
+    let fd = fs
+        .open(None, path, flags, 0)
+        .map_err(|e| format!("{e:?}"))?;
+    let mut data = vec![0; usize::try_from(size).map_err(|e| e.to_string())?];
+    let got = fs.read(fd, &mut data, Some(0));
+    let _ = fs.close(fd);
+    data.truncate(got.map_err(|e| format!("{e:?}"))?);
+    Ok(data)
+}
+
+/// The files of module file `bytes`' snapshot.
+fn snapshot_files(bytes: &[u8], arch: &str) -> Result<Fs, String> {
+    let machine = match arch {
+        "aarch64" => rhizo_cell::elf::Machine::Aarch64,
+        "x86_64" => rhizo_cell::elf::Machine::X86_64,
+        other => return Err(format!("no snapshots for architecture `{other}`")),
+    };
+    let snapshot =
+        rhizo_snapshot::Snapshot::from_bytes(bytes.to_vec(), machine, rhizo_snapshot::crc32c)
+            .map_err(|e| format!("not a snapshot of a full module: {e:?}"))?;
+    Ok(snapshot.files())
+}
+
+/// `rhizo module review FILE`: the manifest, the file's size and digest,
+/// the egress it requests, the lockfile the builder installed (checked
+/// against the manifest's digest of it) and the files installed.
+pub fn review(file: &Path) -> Result<String, String> {
+    let at = |e: String| format!("{}: {e}", file.display());
+    let bytes = std::fs::read(file).map_err(|e| at(e.to_string()))?;
+    let module = ModuleFile::parse(&bytes).map_err(at)?;
+    let m = &module.manifest;
+    let arch = m.doc.str("arch").unwrap_or_default();
+    let mut fs = snapshot_files(module.snapshot, arch).map_err(at)?;
+    let lock = read(&mut fs, LOCK).map_err(|e| at(format!("its lockfile: {e}")))?;
+    if m.doc.str("lockfile_digest") != Some(module::digest(&lock).as_str()) {
+        return Err(at(
+            "the lockfile in its files is not the one its manifest names".into(),
+        ));
+    }
+    let mut installed = Vec::new();
+    files_under(&mut fs, SITE, &mut installed).map_err(|e| at(format!("site-packages: {e}")))?;
+    let mut out = format!(
+        "module {} {} ({} bytes, digest {})\n\nmanifest:\n{}\negress requested: {}\n\nlockfile:\n{}\n",
+        m.name(),
+        m.version(),
+        bytes.len(),
+        module::digest(&bytes),
+        m.doc.encode(),
+        m.doc.str("egress_request").unwrap_or("none"),
+        String::from_utf8_lossy(&lock).trim_end()
+    );
+    out += &format!("installed ({} files):\n", installed.len());
+    for (path, size) in &installed {
+        out += &format!("  {size:>10}  {}\n", String::from_utf8_lossy(path));
+    }
+    Ok(out)
+}
+
+/// The module key `key` names, or the only one `trust` holds.
+pub fn module_key(trust: &Trust, key: Option<&str>) -> Result<String, String> {
+    if let Some(id) = key {
+        return Ok(id.to_string());
+    }
+    let ids: Vec<&String> = trust
+        .keys
+        .iter()
+        .filter(|(_, k)| k.sidecar.purpose == Purpose::Modules)
+        .map(|(id, _)| id)
+        .collect();
+    match ids.as_slice() {
+        [id] => Ok((*id).clone()),
+        [] => Err("no module key is trusted".into()),
+        _ => Err("several module keys are trusted: choose one with --key".into()),
+    }
+}
+
+/// The `.minisig` of module file `bytes` by `signer` at `trust.now`: its
+/// trusted comment `name@version`, `base:<digest>` when it has a base, and
+/// the time; checked as `rhizo module load` checks it.
+pub fn sign(trust: &Trust, signer: &Signer, bytes: &[u8]) -> Result<String, String> {
+    let m = ModuleFile::parse(bytes)?.manifest;
+    let id = signer.id();
+    let key = trust
+        .keys
+        .get(&id)
+        .filter(|k| k.sidecar.purpose == Purpose::Modules)
+        .ok_or_else(|| format!("key {id} is not trusted for modules"))?;
+    let mut trusted = format!("{}@{}", m.name(), m.version());
+    if let Some(base) = m.base_digest() {
+        trusted += &format!(" base:{base}");
+    }
+    trusted += &format!(" timestamp:{}", trust.now);
+    let sig = signer.minisig(&key.public, bytes, &trusted)?;
+    trust.verify(bytes, &sig)?;
+    Ok(sig)
+}
+
+/// `rhizo module approve FILE`: reviewed by the operator, it is signed
+/// with module key `key` (default: the only one trusted) and copied with
+/// its signature into the catalogue, as an audit record.
+pub fn approve(state: &Path, paths: &Paths, file: &Path, key: Option<&str>) -> Result<(), String> {
+    let at = |e: String| format!("{}: {e}", file.display());
+    let bytes = std::fs::read(file).map_err(|e| at(e.to_string()))?;
+    review(file)?;
+    let trust = paths.load(keys::now())?;
+    let id = module_key(&trust, key)?;
+    let signer = Signer::of(paths, &id, keys::read_passphrase)?;
+    let sig = sign(&trust, &signer, &bytes).map_err(at)?;
+    let name = file.file_name().ok_or_else(|| at("names no file".into()))?;
+    std::fs::create_dir_all(&paths.catalogue)
+        .map_err(|e| format!("{}: {e}", paths.catalogue.display()))?;
+    let to = paths.catalogue.join(name);
+    let tmp = to.with_extension("partial");
+    std::fs::write(&tmp, &bytes)
+        .and_then(|()| std::fs::rename(&tmp, &to))
+        .map_err(|e| format!("{}: {e}", to.display()))?;
+    let sig_to = crate::module_cmd::sig_path(&to);
+    keys::write(&sig_to, &sig, 0o644, false)?;
+    let m = ModuleFile::parse(&bytes)?.manifest;
+    crate::audit::append_host(
+        &crate::audit::dir(state),
+        &json!({
+            "kind": "module-approved",
+            "name": m.name(),
+            "version": m.version(),
+            "digest": module::digest(&bytes),
+            "key": id,
+        }),
+    )?;
+    println!(
+        "approved {} {}: signed with key {id} into {}",
+        m.name(),
+        m.version(),
+        to.display()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::SecretKey;
+    use crate::module::tests::trust;
+    use crate::module::{Manifest, Toml};
+
+    /// `module review` lists every file under site-packages, in
+    /// subdirectories too, with its size, and reads the lockfile whole.
+    #[test]
+    fn review_lists_installed_files_with_sizes() {
+        let mut fs = Fs::new();
+        let put = |fs: &mut Fs, path: &[u8], data: &[u8]| fs.put_file(path, data).unwrap();
+        put(&mut fs, &[SITE, b"/demo/__init__.py"].concat(), b"x = 1\n");
+        put(&mut fs, &[SITE, b"/top.py"].concat(), b"");
+        put(&mut fs, LOCK, b"demo==1.0 --hash=sha256:00\n");
+        let mut found = Vec::new();
+        files_under(&mut fs, SITE, &mut found).unwrap();
+        let site = |p: &str| [SITE, p.as_bytes()].concat();
+        assert_eq!(
+            found,
+            [(site("/demo/__init__.py"), 6), (site("/top.py"), 0)]
+        );
+        assert_eq!(
+            read(&mut fs, LOCK).unwrap(),
+            b"demo==1.0 --hash=sha256:00\n"
+        );
+        assert!(files_under(&mut fs, b"/none", &mut found).is_err());
+    }
+
+    /// `module approve` signs with the trusted comment `module load`
+    /// checks (`name@version timestamp:now`), by the only module key
+    /// trusted unless one is named; a key not trusted signs nothing.
+    #[test]
+    fn approve_signs_what_module_load_accepts() {
+        let key = SecretKey::generate().unwrap();
+        let other = SecretKey::generate().unwrap();
+        let t = trust("approve", &[&key.public().encode()], "");
+        let text = "arch = \"x86_64\"\nname = \"demo\"\nversion = \"1.0\"\n";
+        let manifest = Manifest::new(Toml::decode(text).unwrap()).unwrap();
+        let file = ModuleFile::build(b"snapshot", &manifest);
+        let id = key.public().id;
+        assert_eq!(module_key(&t, None).unwrap(), id);
+        assert_eq!(module_key(&t, Some("named")).unwrap(), "named");
+        let sig = sign(&t, &Signer::Key(key), &file).unwrap();
+        let (m, _) = t.verify(&file, &sig).unwrap();
+        assert_eq!((m.name(), m.version()), ("demo", "1.0"));
+        let comment = sig
+            .lines()
+            .find_map(|l| l.strip_prefix("trusted comment: "));
+        assert_eq!(
+            comment,
+            Some(format!("demo@1.0 timestamp:{}", t.now).as_str())
+        );
+        let e = sign(&t, &Signer::Key(other), &file).unwrap_err();
+        assert!(e.contains("not trusted"), "{e}");
+    }
+}

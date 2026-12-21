@@ -19,6 +19,7 @@ mod module;
 mod module_cmd;
 mod pin;
 mod proxy;
+mod review;
 mod scope;
 mod serve;
 mod state;

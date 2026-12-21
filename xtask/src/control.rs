@@ -1992,27 +1992,42 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     std::fs::create_dir_all(&state)
         .map_err(|e| format!("cannot create {}: {e}", state.display()))?;
     let log = std::cell::RefCell::new(String::new());
-    let rhizo_run = |words: &[&str]| -> Result<(bool, String)> {
-        let out = Command::new(rhizo)
+    // `rhizo words`, given `input` on its standard input (passphrases).
+    let rhizo_with = |words: &[&str], input: &str| -> Result<(bool, String)> {
+        let cannot = |e: stdio::Error| format!("cannot run {}: {e}", rhizo.display());
+        let mut child = Command::new(rhizo)
             .arg("--state")
             .arg(&state)
             .args(words)
-            // A trust directory and catalogue of this run's own, beside
-            // the state, which `rhizo down` leaves with its logs only.
+            // A trust directory, catalogue and signing keys of this run's
+            // own, beside the state, which `rhizo down` leaves with its
+            // logs only.
             .env("RHIZO_TRUST", state.with_extension("files").join("trust"))
             .env(
                 "RHIZO_CATALOGUE",
                 state.with_extension("files").join("catalogue"),
             )
+            .env("XDG_CONFIG_HOME", state.with_extension("files"))
             .current_dir(workspace_root())
-            .output()
-            .map_err(|e| format!("cannot run {}: {e}", rhizo.display()))?;
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(cannot)?;
+        // A command that reads nothing ends without it: not an error.
+        let _ = child
+            .stdin
+            .take()
+            .expect("piped")
+            .write_all(input.as_bytes());
+        let out = child.wait_with_output().map_err(cannot)?;
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr);
         log.borrow_mut()
             .push_str(&format!("$ rhizo {}\n{stdout}{stderr}", words.join(" ")));
         Ok((out.status.success(), format!("{stdout}{stderr}")))
     };
+    let rhizo_run = |words: &[&str]| rhizo_with(words, "");
     let fail = |what: &str, expected: &str| {
         let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
         Failure::new("control", what)
@@ -3293,6 +3308,53 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "a `demo 1.0` row in `rhizo module list`",
             )?;
             ok(&["module", "unload", "demo@1.0"])?;
+            // `rhizo module review` and `approve` (task 3.2): what the
+            // operator sees, read from the module's own files, then the
+            // operator's module key signs it into the catalogue.
+            let module_arg = module.to_string_lossy().into_owned();
+            let out = ok(&["module", "review", &module_arg])?;
+            must(
+                out.contains("module demo 1.0 (")
+                    && out.contains("builds = 2")
+                    && out.contains("egress requested: none")
+                    && out.contains(&format!("--hash=sha256:{wheel_sha}"))
+                    && out.contains("/site-packages/rhizo_demo"),
+                "`rhizo module review` shows the manifest, the lockfile and the installed files",
+                "`module demo 1.0 (`, `builds = 2`, `egress requested: none`, the pinned hash \
+                 and files under `site-packages/rhizo_demo`",
+            )?;
+            let pass = "control step passphrase\n";
+            let (made, out) = rhizo_with(
+                &["keys", "generate", "--purpose", "modules"],
+                &pass.repeat(2),
+            )?;
+            must(
+                made && out.contains("generated modules key "),
+                "`rhizo keys generate --purpose modules` makes the operator's module key",
+                "`generated modules key ID`",
+            )?;
+            let (approved, out) = rhizo_with(&["module", "approve", &module_arg], pass)?;
+            must(
+                approved && out.contains("approved demo 1.0: signed with key "),
+                "`rhizo module approve` signs the module into the catalogue",
+                "`approved demo 1.0: signed with key ID into ...`",
+            )?;
+            let signed = files.join("catalogue/demo-1.0.rzmod");
+            let same = std::fs::read(&signed).ok() == std::fs::read(&module).ok();
+            let out = ok(&["module", "load", &signed.to_string_lossy()])?;
+            must(
+                same && out.contains("loaded module demo 1.0 as template"),
+                "the approved module loads from the catalogue with its signature",
+                "the built file's bytes in the catalogue, and `loaded module demo 1.0 as template N`",
+            )?;
+            ok(&["module", "unload", "demo@1.0"])?;
+            let out = ok(&["audit", "tail"])?;
+            must(
+                out.lines()
+                    .any(|l| l.contains("host module-approved") && l.contains("\"demo\"")),
+                "`rhizo module approve` is an audit record",
+                "a `host module-approved` line naming `demo`",
+            )?;
             let turns = expected::AGENT_TURNS.to_string();
             let out = ok(&[
                 "run",

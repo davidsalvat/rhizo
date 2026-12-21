@@ -6,7 +6,7 @@
 use crate::args::Module;
 use crate::client::Client;
 use crate::keys::{self, Paths, Signer};
-use crate::module::{self, Purpose, Signature, Trust, Value};
+use crate::module::{self, Signature, Trust, Value};
 use crate::state::Dir;
 use rhizo_control::{Body, ModuleInfo, Placement, Request};
 use std::path::{Path, PathBuf};
@@ -35,6 +35,13 @@ pub fn run(dir: &Dir, command: Module) -> Result<(), String> {
         } => unload(dir, &name, version.as_deref(), kill),
         Module::Resign { file, key } => resign(&paths, &file, key.as_deref(), now),
         Module::Build(options) => crate::build::build(dir, &options),
+        Module::Review { file } => {
+            print!("{}", crate::review::review(&file)?);
+            Ok(())
+        }
+        Module::Approve { file, key } => {
+            crate::review::approve(&dir.0, &paths, &file, key.as_deref())
+        }
     }
 }
 
@@ -69,7 +76,7 @@ fn trust(paths: &Paths, now: u64, needed: bool) -> Result<Option<Trust>, String>
 }
 
 /// `<file>.minisig`.
-fn sig_path(file: &Path) -> PathBuf {
+pub fn sig_path(file: &Path) -> PathBuf {
     PathBuf::from(format!("{}.minisig", file.display()))
 }
 
@@ -257,22 +264,7 @@ fn check(dir: &Dir, paths: &Paths, now: u64) -> Result<(), String> {
 /// module key trusted), its signature counting already.
 fn resign(paths: &Paths, file: &Path, key: Option<&str>, now: u64) -> Result<(), String> {
     let trust = paths.load(now)?;
-    let id = match key {
-        Some(id) => id.to_string(),
-        None => {
-            let ids: Vec<&String> = trust
-                .keys
-                .iter()
-                .filter(|(_, k)| k.sidecar.purpose == Purpose::Modules)
-                .map(|(id, _)| id)
-                .collect();
-            match ids.as_slice() {
-                [id] => (*id).clone(),
-                [] => return Err("no module key is trusted".into()),
-                _ => return Err("several module keys are trusted: choose one with --key".into()),
-            }
-        }
-    };
+    let id = crate::review::module_key(&trust, key)?;
     let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let path = sig_path(file);
     let sig = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
