@@ -63,7 +63,7 @@ have the same root: suspend copies every page into a new heap buffer.
 - **What stays.**
   - The snapshot format: kind-1 records already refer to frames, and
     `export` already writes their contents. No new version is used;
-    version 18 stays reserved for D7.
+    version 20 is reserved for D7 (decided by the coordinator).
   - Exported and loaded snapshots, templates, forks and the control
     protocol.
 - **Metrics (D8), on both architectures.**
