@@ -851,6 +851,7 @@ fn measure_cells(
         let (mut pipe_rtt, mut loopback_rtt, mut tcp_resume) = (Vec::new(), Vec::new(), Vec::new());
         let (mut wire_rtt, mut wire_skipped) = (Vec::new(), None);
         let mut wire_rtt_rules = Vec::new();
+        let mut wire_rtt_budget = Vec::new();
         let (mut accel_open, mut accel_token, mut accel_skipped) = (Vec::new(), Vec::new(), None);
         let (mut session_fork, mut kv_restore) = (Vec::new(), Vec::new());
         let (mut channel_rtt, mut handle_pass) = (Vec::new(), Vec::new());
@@ -961,9 +962,10 @@ fn measure_cells(
                         grant.push(g as f64 / 1000.0);
                     }
                     match parse_wire_line(&out.output) {
-                        Some(Ok((rtt, rules))) => {
+                        Some(Ok((rtt, rules, budget))) => {
                             wire_rtt.push(rtt as f64 / 1000.0);
                             wire_rtt_rules.extend(rules.map(|r| r as f64 / 1000.0));
+                            wire_rtt_budget.extend(budget.map(|b| b as f64 / 1000.0));
                         }
                         Some(Err(why)) => wire_skipped = Some(why),
                         None => {}
@@ -1181,6 +1183,7 @@ fn measure_cells(
             ("cell.child_spawn_us", "us", &mut child_spawn),
             ("net.tcp_rtt_us", "us", &mut wire_rtt),
             ("net.tcp_rtt_rules_us", "us", &mut wire_rtt_rules),
+            ("net.tcp_rtt_budget_us", "us", &mut wire_rtt_budget),
             ("accel.session_open_us", "us", &mut accel_open),
             ("accel.token_rtt_us", "us", &mut accel_token),
             ("accel.session_fork_us", "us", &mut session_fork),
@@ -1630,16 +1633,23 @@ fn parse_density_line(output: &str) -> Option<(u64, u64)> {
 
 /// The network card line of a `bench-cell` kernel: the round trip to the
 /// host's echo server in nanoseconds with egress `full`, and with a policy
-/// of 16 rules when given (`tcp_rtt_rules_ns`), or why it was not measured.
-fn parse_wire_line(output: &str) -> Option<std::result::Result<(u64, Option<u64>), String>> {
+/// of 16 rules when given (`tcp_rtt_rules_ns`), and with a network budget
+/// that never binds when given (`tcp_rtt_budget_ns`), or why it was not
+/// measured.
+fn parse_wire_line(output: &str) -> Option<std::result::Result<Wire, String>> {
     let line = output.lines().find(|l| l.starts_with("rhizo-wire "))?;
     if let Some(why) = line.strip_prefix("rhizo-wire skipped: ") {
         return Some(Err(why.trim().to_string()));
     }
     let rtt = crate::profile::field(line, "rhizo-wire", "tcp_rtt_ns")?;
     let rules = crate::profile::field(line, "rhizo-wire", "tcp_rtt_rules_ns");
-    Some(Ok((rtt, rules)))
+    let budget = crate::profile::field(line, "rhizo-wire", "tcp_rtt_budget_ns");
+    Some(Ok((rtt, rules, budget)))
 }
+
+/// The round trips of [`parse_wire_line`]: without rules, with them, with
+/// a budget.
+type Wire = (u64, Option<u64>, Option<u64>);
 
 /// `(session_open_ns, token_rtt_ns)` of the accelerator line of a
 /// `bench-cell` kernel, or why it was skipped (no broker on that VMM).
@@ -4437,11 +4447,17 @@ mod tests {
     fn wire_line_is_parsed() {
         assert_eq!(
             parse_wire_line("rhizo-wire tcp_rtt_ns=52000\n"),
-            Some(Ok((52_000, None)))
+            Some(Ok((52_000, None, None)))
         );
         assert_eq!(
             parse_wire_line("rhizo-wire tcp_rtt_ns=52000 tcp_rtt_rules_ns=52100\n"),
-            Some(Ok((52_000, Some(52_100))))
+            Some(Ok((52_000, Some(52_100), None)))
+        );
+        assert_eq!(
+            parse_wire_line(
+                "rhizo-wire tcp_rtt_ns=52000 tcp_rtt_rules_ns=52100 tcp_rtt_budget_ns=52200\n"
+            ),
+            Some(Ok((52_000, Some(52_100), Some(52_200))))
         );
         assert_eq!(
             parse_wire_line("rhizo-wire skipped: no card\n"),

@@ -516,3 +516,18 @@ Tasks 3.1 and 3.2:
 - **The `expired` record** names the cell (its kernel cell and the
   client's number in the detail), the action and the cells it reached.
   A failed action is recorded too.
+
+Tasks 6.1 and 6.2:
+
+- **`Dir`, `Net::tokens` and `Net::charge` are public.**
+  `net.budget_check_insns` charges a bucket through them from the
+  kernel's benchmarks, as `net.egress_check_insns` does through
+  `Net::allows`. Their code is unchanged.
+- **`net.tcp_rtt_budget_us` gives the bucket to the sockets directly**
+  (`Net::set_budgets` with one row), not through `Host::set_budgets`.
+  That would set `ANY` for the rest of the boot, so every tree change
+  after it would resync the buckets. The counts of the later passes
+  (the PMU's, which win under `-icount`) would then move. The card path
+  it measures is the same.
+- **`cell.snapshot_bytes` +24 comes with task 4.2**, which adds the
+  budgets to the snapshot. This pull request leaves it unchanged.

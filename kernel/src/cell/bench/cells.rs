@@ -293,12 +293,43 @@ pub(super) fn egress_check() -> u64 {
     })
 }
 
+/// Nanoseconds of one charge of a budgeted bucket (design D8 of
+/// `add-budgets-v2`, `net.budget_check_insns` under QEMU's instruction
+/// counting): the tokens left looked up, then 64 bytes taken, as a write
+/// through the card does, in a table of 16 budgeted networks.
+pub(super) fn budget_check() -> u64 {
+    use rhizo_net::{Budget, Dir};
+    const CHARGES: u64 = 10_000;
+    // Networks no cell has: cells' identifiers count up from 1.
+    const NETWORK: u32 = u32::MAX;
+    // 1 GiB/s: a bucket 100 MiB deep that 10,000 charges never empty.
+    let budget = Budget {
+        bps: 1 << 30,
+        conns: 16,
+    };
+    let rows: Vec<(u32, u32, Budget)> = (NETWORK - 15..=NETWORK).map(|n| (n, n, budget)).collect();
+    with_net(|net| {
+        net.set_budgets(&rows);
+        let t0 = bench_clock();
+        for _ in 0..CHARGES {
+            let left = net.tokens(core::hint::black_box(NETWORK), Dir::Out);
+            assert!(core::hint::black_box(left).is_some_and(|t| t >= 64));
+            net.charge(core::hint::black_box(NETWORK), Dir::Out, 64);
+        }
+        let ns = bench_ns(bench_clock() - t0).unwrap_or(0) / CHARGES;
+        net.set_budgets(&[]);
+        ns
+    })
+}
+
 /// Robust figures (see [`robust`]) of the round trip of a 64-byte message
 /// between a `loopback` cell and the host's echo server, through the
 /// network card (`echo=` on the command line): with egress `full`, and
 /// with a policy of 16 rules allowing the echo server by its last (design
-/// D7 of `add-cell-hierarchy`: a connection is checked once, when made).
-pub(super) fn wire_rtts() -> Result<(u64, u64), alloc::string::String> {
+/// D7 of `add-cell-hierarchy`: a connection is checked once, when made),
+/// and with egress `full` and a budget of 1 GiB/s and 16 connections that
+/// never binds (design D8 of `add-budgets-v2`).
+pub(super) fn wire_rtts() -> Result<(u64, u64, u64), alloc::string::String> {
     use rhizo_net::{Egress, Proto, Rule};
     let (ip, port) = crate::wire::options()
         .echo
@@ -308,13 +339,28 @@ pub(super) fn wire_rtts() -> Result<(u64, u64), alloc::string::String> {
         .collect();
     rules.extend(Rule::new(Proto::Tcp, ip, 32, port, port));
     let sixteen = Egress::rules(&rules).map_err(|e| alloc::format!("{e:?}"))?;
-    Ok((wire_rtt(&Egress::Full)?, wire_rtt(&sixteen)?))
+    let budget = rhizo_net::Budget {
+        bps: 1 << 30,
+        conns: 16,
+    };
+    Ok((
+        wire_rtt(&Egress::Full, None)?,
+        wire_rtt(&sixteen, None)?,
+        wire_rtt(&Egress::Full, Some(budget))?,
+    ))
 }
 
 /// A robust figure (see [`robust`]) of the round trip of a 64-byte message
 /// between a `loopback` cell with egress `egress` and the host's echo
-/// server, through the network card.
-fn wire_rtt(egress: &rhizo_net::Egress) -> Result<u64, alloc::string::String> {
+/// server, through the network card; with `budget`, the cell's network
+/// charges a bucket of its own. The bucket is given to the sockets
+/// directly, not through `Host::set_budgets`, which would make every
+/// later tree change of this boot resync the buckets and so move the
+/// tree operations' counts measured after it.
+fn wire_rtt(
+    egress: &rhizo_net::Egress,
+    budget: Option<rhizo_net::Budget>,
+) -> Result<u64, alloc::string::String> {
     const RUNS: usize = 3 * ROUNDS;
     const TRIPS: u64 = 100;
     let (ip, port) = crate::wire::options()
@@ -333,6 +379,9 @@ fn wire_rtt(egress: &rhizo_net::Egress) -> Result<u64, alloc::string::String> {
         let t0 = bench_clock();
         let id = host.spawn(image, &argv, true, false).expect("spawn");
         host.set_egress(id, egress.clone());
+        if let Some(b) = budget {
+            with_net(|net| net.set_budgets(&[(id, id, b)]));
+        }
         // A connection that never answers must not stop the benchmarks.
         let end = now_ns().saturating_add(10_000_000_000);
         host.run_until(end, |h| h.finished(id).is_some());
@@ -357,6 +406,9 @@ fn wire_rtt(egress: &rhizo_net::Egress) -> Result<u64, alloc::string::String> {
             }
         }
         samples.push(bench_ns(bench_clock() - t0).unwrap_or(0) / TRIPS);
+    }
+    if budget.is_some() {
+        with_net(|net| net.set_budgets(&[]));
     }
     Ok(robust(&mut samples))
 }
