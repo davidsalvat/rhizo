@@ -198,6 +198,16 @@ Commands:
                              with the revocation key; a signing command in
                              ~/.config/rhizo/signing.toml (signer = \"...\")
                              signs instead of key files
+  proxy --lock <file> [options]
+                             Serve a build the files its lockfile pins
+                             (pip --require-hashes format) and nothing
+                             else, until the standard input closes; the
+                             index is ~/.config/rhizo/proxy.toml's (default
+                             PyPI), the log and cache in <state>/proxy/
+      --listen <addr:port>   Where the guest reaches the host (default
+                             127.0.0.1:0; never all interfaces)
+      --build <id>           The build's name in the logs (default build)
+      --offline              Serve the cache alone
   accel ls                   List the accelerators, the handles the host
                              granted on them, their domains, budgets and
                              open sessions (protocol 6)
@@ -294,6 +304,12 @@ pub struct Run {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Up(Up),
+    Proxy {
+        lock: PathBuf,
+        listen: std::net::SocketAddr,
+        build: String,
+        offline: bool,
+    },
     /// The background server `up` starts (not for users).
     Serve(Up),
     /// Boxed: the largest options by far.
@@ -742,6 +758,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         "accel" => parse_accel(args)?,
         "keys" => Command::Keys(parse_keys(args)?),
         "module" => Command::Module(parse_module(args)?),
+        "proxy" => parse_proxy(args)?,
         "help" | "--help" | "-h" => Command::Help,
         other => return Err(format!("unknown command `{other}`\n\n{USAGE}")),
     };
@@ -1041,6 +1058,37 @@ fn parse_module(args: &[String]) -> Result<Module, String> {
             key: Some(key.to_string()),
         },
         _ => return Err(USAGE.into()),
+    })
+}
+
+fn parse_proxy(args: &[String]) -> Result<Command, String> {
+    const USAGE: &str =
+        "usage: rhizo proxy --lock <file> [--listen <addr:port>] [--build <id>] [--offline]";
+    let (mut lock, mut listen, mut build, mut offline) =
+        (None, "127.0.0.1:0".to_string(), "build".to_string(), false);
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        if flag == "--offline" {
+            offline = true;
+            continue;
+        }
+        let value = it
+            .next()
+            .ok_or_else(|| format!("{flag} needs a value; {USAGE}"))?;
+        match flag.as_str() {
+            "--lock" => lock = Some(PathBuf::from(value)),
+            "--listen" => listen.clone_from(value),
+            "--build" => build.clone_from(value),
+            _ => return Err(format!("unknown option `{flag}`; {USAGE}")),
+        }
+    }
+    Ok(Command::Proxy {
+        lock: lock.ok_or(USAGE)?,
+        listen: listen
+            .parse()
+            .map_err(|_| format!("--listen: `{listen}` is not an address and port"))?,
+        build,
+        offline,
     })
 }
 

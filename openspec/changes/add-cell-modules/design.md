@@ -870,6 +870,22 @@ Alternative: let agents publish what they installed. Rejected: that is
 exactly the path by which an agent's tree could put code in front of every
 other agent.
 
+**How the host marks a builder (decided by the coordinator for task 3.1).**
+Control protocol version 6 gains two optional fields, in place, each
+written only when set, so a request without them has the bytes it had;
+`encode_as(PREVIOUS)` refuses them (`Error::Version`):
+
+- a `builder` flag at the end of `run`, after the module policy: the root
+  it starts is a builder;
+- `index` rules at the end of `floor`: the package proxy's address and
+  port as the guest sees it, carved out of the floor for builders only.
+
+The kernel keeps the builder networks in `rhizo-net`, whose `allows()`
+lets the `index` rules through the floor only for them; every other
+cell's floor keeps the proxy denied. The flag is not kept in snapshots: a
+frozen builder, its template and every copy of it are ordinary cells, so
+a module built by a builder never reaches the proxy.
+
 ## D5a. The package proxy (`rhizo proxy`)
 
 The builder's only way out is a minimal proxy that Rhizo ships. It is a
@@ -961,6 +977,37 @@ Alternatives:
   builder no network.** Kept as `--offline` from the cache. The online
   path stays, because resolving which files a lockfile's pins name
   needs the index's pages.
+
+**Task 3.0, as built** (`cli/src/proxy.rs`, `rhizo proxy --lock <file>
+[--listen <addr:port>] [--build <id>] [--offline]`):
+
+- **Dependencies.** `ureq` 3 without its defaults (no gzip, no bundled
+  roots), `rustls` 0.23 with `ring` (Apache-2.0 AND ISC) as its
+  cryptography rather than aws-lc-rs (much larger, OpenSSL-licensed
+  parts): ring has no post-quantum key exchange, which buys nothing for
+  public files checked by pinned hashes. `rustls-native-certs` loads the
+  system's roots. `deny.toml` allows ISC for ring, `rustls-webpki` and
+  `untrusted`. `sha2` was already in the tree (through `scrypt`).
+- **Upstream** is read as PEP 691 JSON pages only (PyPI and current
+  mirrors serve them); the proxy serves HTML or JSON as the builder asks.
+  Upstream URLs must be `https://` and end in `/`; no HTTP proxy is used,
+  whatever the environment says.
+- **The cache** keeps each file's name beside it
+  (`cache/sha256/<hash>.name`), so that `--offline` can list a pinned
+  project's files from the cache alone.
+- **Tokens.** The host ends a build (`Proxy::end`, and `rhizo proxy`
+  when its standard input closes); a token also dies after the build time
+  limit (`build_secs`, default an hour). A file is served only if the
+  build's own lockfile pins its hash and, online, a page the build read
+  listed it.
+- **The build summary** is a host record in the audit log,
+  `{"prev": ..., "host": {"kind": "proxy-build", ...}}`, appended under
+  the log's lock to the file `audit/head` names; the background server
+  re-reads the head under the lock before each line, so the chain stays
+  whole. `rhizo audit verify` counts host records outside the kernel's
+  sequence numbers.
+- **Configuration** (`~/.config/rhizo/proxy.toml`): `index`, `files`,
+  `ca`, `max_file_bytes`, `build_secs`.
 
 ## D6. A small static chat agent
 

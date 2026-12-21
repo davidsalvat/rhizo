@@ -44,8 +44,10 @@ questions (proposal, "Decisions taken by the user").
 
 ## 3. Builder
 
-- [ ] 3.0 `rhizo proxy`: lockfile allowlist, upstream over verified TLS, hash check before serving, per-build tokens, limits, listening only where the guest reaches the host, JSON-lines log and build summary in the audit log, `--offline` from the cache; justify `ureq`, `rustls` and `sha2` in `deny.toml` (D5a); verify `cargo test -p rhizo-cli proxy` against a fake upstream (off-list project and version, wrong hash, foreign redirect, missing token, token after the install ended, oversized file)
+- [x] 3.0 `rhizo proxy`: lockfile allowlist, upstream over verified TLS, hash check before serving, per-build tokens, limits, listening only where the guest reaches the host, JSON-lines log and build summary in the audit log, `--offline` from the cache; justify `ureq`, `rustls` and `sha2` in `deny.toml` (D5a); verify `cargo test -p rhizo-cli proxy` against a fake upstream (off-list project and version, wrong hash, foreign redirect, missing token, token after the install ended, oversized file)
+  - In `cli/src/proxy.rs`, with the build summary as a host record of the audit log (`cli/src/audit.rs`, verified by `cargo test -p rhizo-cli host_records`); what was decided while building it is in design D5a, "Task 3.0, as built". The fake upstream speaks TLS with a test CA (`cli/testdata/proxy/`). `cargo deny check` passes.
 - [ ] 3.1 Builder template, `index` egress rule set (the proxy, carved out of the floor for builders only), lockfile install with hashes, tree digest, freeze (D5); verify the `control` step `builder_is_confined`, `builder_refuses_a_bad_hash` and `agents_cannot_reach_the_proxy`
+  - In two steps: control protocol version 6 gains the `builder` flag at the end of `run` and the floor's `index` rules (design D5, "How the host marks a builder"), verified by `cargo test -p rhizo-control builder_fields_stay_in_version_6` (a control kernel refuses both until the second step); then the builder itself.
 - [ ] 3.2 `rhizo module build --twice`, `review`, `approve` (signing through minisign), `request`; verify the `control` test step (lockfile to signed catalogue file, digests equal)
 - [ ] 3.3 Private `pip install` in an agent; verify the in-kernel `pip_inside_an_agent_stays_private`
 

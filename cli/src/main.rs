@@ -17,6 +17,7 @@ mod keys;
 mod module;
 mod module_cmd;
 mod pin;
+mod proxy;
 mod scope;
 mod serve;
 mod state;
@@ -108,6 +109,12 @@ fn main() -> ExitCode {
             Command::AccelLs => accel_ls(&dir),
             Command::Keys(keys) => cmd_keys(&dir, keys),
             Command::Module(m) => module_cmd::run(&dir, m),
+            Command::Proxy {
+                lock,
+                listen,
+                build,
+                offline,
+            } => proxy::run(&dir.0, &lock, listen, &build, offline),
             Command::AccelServe(serve) => {
                 let engines = serve
                     .engines

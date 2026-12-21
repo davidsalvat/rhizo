@@ -604,9 +604,12 @@ fn image_cache_untouched_by_cells() {
     let kept = crate::cell::kept_images();
     assert_eq!(kept.len(), 2, "hello, then the asker");
     host.run(|h| {
-        h.output(asker)
-            .is_some_and(|o| o.split(|&b| b == b'\n').any(|l| l.starts_with(b"template")))
-            && h.tree().children(asker).next().is_none()
+        h.output(asker).is_some_and(|o| {
+            // A whole line: on several CPUs the kill below can
+            // otherwise land between "template 0" and its count.
+            o.split_inclusive(|&b| b == b'\n')
+                .any(|l| l.starts_with(b"template") && l.ends_with(b"\n"))
+        }) && h.tree().children(asker).next().is_none()
     });
     assert_eq!(crate::cell::kept_images(), kept, "the cache as it was");
     let mut theirs: Vec<_> = host

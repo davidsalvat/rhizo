@@ -185,6 +185,7 @@ fn every_request_round_trips() {
         Request::Floor {
             deny: Vec::new(),
             carved: Vec::new(),
+            index: Vec::new(),
         },
         Request::Floor {
             deny: vec![Rule {
@@ -201,6 +202,7 @@ fn every_request_round_trips() {
                 lo: 11434,
                 hi: 11434,
             }],
+            index: Vec::new(),
         },
         Request::Publish {
             cell: 7,
@@ -1350,6 +1352,7 @@ fn request_v4() -> impl Strategy<Value = Request> {
             Request::Floor {
                 deny: rules(d),
                 carved: rules(c),
+                index: Vec::new(),
             }
         }),
         (any::<u32>(), any::<bool>()).prop_map(|(cell, attest)| Request::Publish { cell, attest }),
@@ -1515,6 +1518,39 @@ fn request() -> impl Strategy<Value = Request> {
                 ..run
             }),
             other => other,
+        }),
+        1 => (
+            request_v5(),
+            proptest::option::of(crate::cell::cell_requests::modules())
+        )
+            .prop_map(|(r, m)| match r {
+                Request::Run(run) => Request::Run(Run {
+                    modules: m.map(Box::new),
+                    builder: true,
+                    ..run
+                }),
+                other => other,
+            }),
+        1 => (egress(), egress(), egress()).prop_map(|(d, c, i)| {
+            let rules = |e: Egress| match e {
+                Egress::Rules(r) => r,
+                _ => Vec::new(),
+            };
+            let index = match rules(i) {
+                r if r.is_empty() => vec![Rule {
+                    proto: Proto::Tcp,
+                    addr: [10, 0, 2, 2],
+                    prefix: 32,
+                    lo: 8080,
+                    hi: 8080,
+                }],
+                r => r,
+            };
+            Request::Floor {
+                deny: rules(d),
+                carved: rules(c),
+                index,
+            }
         }),
     ]
 }
@@ -2126,4 +2162,76 @@ fn module_requests_stay_in_version_6() {
         ..found[0].clone()
     };
     assert_eq!(Message::decode(&old), Err(Error::Malformed));
+}
+
+/// A builder's flag at the end of `run` and the floor's `index` rules
+/// (version 6, design D5 of `add-cell-modules`): written only when set,
+/// so a run or floor without them has the bytes it had; a kernel of
+/// version 5 is never sent them.
+#[test]
+fn builder_fields_stay_in_version_6() {
+    let index = vec![Rule {
+        proto: Proto::Tcp,
+        addr: [10, 0, 2, 2],
+        prefix: 32,
+        lo: 8080,
+        hi: 8080,
+    }];
+    let floor = Request::Floor {
+        deny: Vec::new(),
+        carved: Vec::new(),
+        index: index.clone(),
+    };
+    let builder = Request::Run(Run {
+        builder: true,
+        ..run_request()
+    });
+    let both = Request::Run(Run {
+        builder: true,
+        modules: Some(Box::new(crate::cell::Modules {
+            children: 1,
+            memory: 1 << 20,
+            cpu_ns: 1,
+            sockets: 1,
+            host: false,
+            entries: Vec::new(),
+        })),
+        ..run_request()
+    });
+    for request in [floor.clone(), builder.clone(), both] {
+        assert_eq!(
+            request.encode_as(PREVIOUS, 1),
+            Err(Error::Version),
+            "{request:?}"
+        );
+        let found = frames(&request.encode_as(VERSION, 1).unwrap());
+        assert_eq!(Request::decode(&found[0]), Ok(request));
+    }
+    // Without them, the bytes they had, in both versions.
+    let plain_floor = Request::Floor {
+        deny: Vec::new(),
+        carved: index,
+        index: Vec::new(),
+    };
+    let plain = plain_floor.encode_as(PREVIOUS, 1).unwrap();
+    assert_eq!(plain[HEADER_LEN..], plain_floor.encode(1)[HEADER_LEN..]);
+    let plain = Request::Run(run_request()).encode(1);
+    let more = builder.encode(1);
+    assert_eq!(more[HEADER_LEN..plain.len()], plain[HEADER_LEN..]);
+    assert_eq!(more.len(), plain.len() + 1);
+    // A version-5 frame carrying them, a flag other than 1 and an empty
+    // index list are refused.
+    for request in [&floor, &builder] {
+        let old = Frame {
+            version: PREVIOUS,
+            ..frames(&request.encode(1)).remove(0)
+        };
+        assert_eq!(Request::decode(&old), Err(Error::Malformed));
+    }
+    let mut flag = frames(&more).remove(0);
+    *flag.payload.last_mut().unwrap() = 2;
+    assert_eq!(Request::decode(&flag), Err(Error::Malformed));
+    let mut empty = frames(&plain_floor.encode(1)).remove(0);
+    empty.payload.extend_from_slice(&[0; 4]);
+    assert_eq!(Request::decode(&empty), Err(Error::Malformed));
 }
