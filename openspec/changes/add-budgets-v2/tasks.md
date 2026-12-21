@@ -40,5 +40,5 @@ bug on main.
 
 ## 6. Benchmarks and security
 
-- [ ] 6.1 `net.budget_check_insns` and `net.tcp_rtt_budget_us`; `cargo xtask bench --icount-only` on both architectures before and after, no gated count beyond its threshold, `cell.snapshot_bytes` +24 (D8); figures in the pull request; the new metrics in `bench/baseline.json` after asking the coordinator
-- [ ] 6.2 `docs/security.md`: row 25, the card's timing channel and the threat model (D10), after asking the coordinator; verify the `docs` job
+- [x] 6.1 `net.budget_check_insns` and `net.tcp_rtt_budget_us`; `cargo xtask bench --icount-only` on both architectures before and after, no gated count beyond its threshold, `cell.snapshot_bytes` +24 (D8); figures in the pull request; the new metrics in `bench/baseline.json` after asking the coordinator
+- [x] 6.2 `docs/security.md`: row 25, the card's timing channel and the threat model (D10), after asking the coordinator; verify the `docs` job
