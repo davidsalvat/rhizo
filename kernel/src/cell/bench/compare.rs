@@ -80,17 +80,42 @@ pub fn compare_with_vms(console: &mut impl Console) {
     print(&mut out, "request", &request);
 
     let (mut suspend, mut resume, mut bytes) = (Vec::new(), Vec::new(), 0);
-    for _ in 0..SAMPLES {
-        let t0 = bench_clock();
-        let snapshot = host.suspend(id).expect("suspend");
-        suspend.push(ns(t0));
-        bytes = snapshot.heap_bytes();
-        let t0 = bench_clock();
-        id = host
-            .resume(snapshot, Resume::Lazy, true, false)
-            .unwrap_or_else(|_| panic!("resume"));
-        check(&answer(&mut host, id), &digest);
-        resume.push(ns(t0));
+    for round in 0..3 {
+        if round > 0 {
+            assert!(host.kill(id));
+            host.run(|_| false);
+            host.finished.clear();
+            id = agent(&mut host, &argv, &ready);
+            check(&answer(&mut host, id), &digest);
+        }
+        for k in 0..SAMPLES {
+            let t0 = bench_clock();
+            let snapshot = host.suspend(id).expect("suspend");
+            suspend.push(ns(t0));
+            {
+                use crate::cell::snapshot::DBG;
+                let g = |i: usize| DBG[i].load(Ordering::Relaxed);
+                let _ = writeln!(
+                    out,
+                    "DBG round={round} k={k} total={} before={} finish={} pending={} capture={} end={} ptr={:#x} free={}",
+                    suspend.last().unwrap(),
+                    g(3),
+                    g(0),
+                    g(4),
+                    g(1),
+                    g(2),
+                    g(5),
+                    memory::free_bytes()
+                );
+            }
+            bytes = snapshot.heap_bytes();
+            let t0 = bench_clock();
+            id = host
+                .resume(snapshot, Resume::Lazy, true, false)
+                .unwrap_or_else(|_| panic!("resume"));
+            check(&answer(&mut host, id), &digest);
+            resume.push(ns(t0));
+        }
     }
     print(&mut out, "suspend", &suspend);
     print(&mut out, "resume", &resume);

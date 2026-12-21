@@ -196,6 +196,13 @@ fn rhizo(opts: &Options, guest: &Guest, mib: u16) -> Result<(Samples, String)> {
             .iter()
             .filter_map(|m| Some((m.name.clone(), m.pss_bytes?)))
             .collect();
+        for l in out
+            .output
+            .lines()
+            .filter(|l| l.contains("rhizo-compare") || l.contains("DBG"))
+        {
+            eprintln!("RAW {l}");
+        }
         digest = parse_rhizo(&out.output, &pss, &mut samples)?;
         if let Some(t) = out.time_to_ready {
             add(&mut samples, "boot_us", "us", t.as_secs_f64() * 1e6);

@@ -644,6 +644,11 @@ impl Snapshot {
         self.frames = kept;
     }
 
+    #[doc(hidden)]
+    pub fn dbg_ptr(&self) -> usize {
+        self.bytes.as_ptr() as usize
+    }
+
     /// Bytes the snapshot takes in the kernel heap.
     pub fn heap_bytes(&self) -> usize {
         self.bytes.len()

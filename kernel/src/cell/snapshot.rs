@@ -4,6 +4,8 @@
 use super::*;
 use rhizo_cap::Error as CapError;
 use rhizo_snapshot::UNKNOWN_GENERATION;
+/// Diagnostic: finish, capture, end, before, pending, ptr.
+pub static DBG: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// How [`Host::resume`] restores memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +46,8 @@ impl Host {
     /// (spec `snapshots`). Its captured output stays with the host.
     pub fn suspend(&mut self, id: u32) -> Option<Snapshot> {
         let _p = cost::scope(Part::Spawn);
+        let dt = || timer::cycles_to_ns(Counter.cycles()).unwrap_or(0);
+        let t0 = dt();
         // The snapshot lives in the kernel heap, and pages still pending from
         // a lazy resume need frames first: refuse what would not fit
         // (design D2 of `add-memory-accounting`); the cell keeps running.
@@ -61,6 +65,11 @@ impl Host {
             return None;
         }
         let pt = PageTable::<Format>::from_root(live.cell.root);
+        DBG[4].store(
+            live.demand.lazy.as_ref().map_or(0, |l| l.pending_bytes()),
+            Ordering::Relaxed,
+        );
+        let t1 = dt();
         if let Some(lazy) = live.demand.lazy.as_mut()
             && !lazy.finish(&pt, &live.frames)
         {
@@ -89,6 +98,7 @@ impl Host {
             }
         }
         let (files, sockets) = export_sockets(&live.fs);
+        let t2 = dt();
         // Refers to the pages it shares instead of copying them (design D1
         // of `add-shared-snapshots`); its tables become its own first, under
         // the lock of shared tables when it has some.
@@ -107,6 +117,7 @@ impl Host {
                 release_frame,
             )
         });
+        let t3 = dt();
         self.record_tree(&mut snapshot, id);
         // Files never changed: its resume shares them again without
         // comparing their bytes.
@@ -115,7 +126,14 @@ impl Host {
         }
         // What its limit leaves stays set aside for it (design D4).
         let (used, limit) = (live.frames.used(), live.frames.limit());
+        let t4 = dt();
         self.end(live, Ending::Suspended);
+        let t5 = dt();
+        DBG[0].store(t2 - t1, Ordering::Relaxed);
+        DBG[1].store(t3 - t2, Ordering::Relaxed);
+        DBG[2].store(t5 - t4, Ordering::Relaxed);
+        DBG[3].store(t1 - t0, Ordering::Relaxed);
+        DBG[5].store(snapshot.dbg_ptr() as u64, Ordering::Relaxed);
         if limit < Quota::NONE.frames() {
             let frames = limit.saturating_sub(used);
             memory::RESERVE.hold(frames);
