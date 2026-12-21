@@ -1,15 +1,19 @@
 //! The host's accelerators (protocol version 6, design D10 of
 //! `add-accelerators`): registering one served by the broker at the
 //! kernel's `accel=`, listing them with the handles the host granted on
-//! them, and the handles `run` gives its cell before it first runs.
+//! them, the handles `run` gives its cell before it first runs, and
+//! those a loaded cell's model sessions take under their labels when it
+//! is resumed (`load --bind-accel`).
 
 use super::{Body, Error, Outcome, Server};
 use crate::audit::{self, Kind};
+use crate::cell;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use rhizo_cap::{self as cap, AccelTerms, Object, Rights};
 use rhizo_control::{AccelBudget, AccelGrant, AccelInfo, AccelUse};
+use rhizo_snapshot::Handles;
 
 /// An accelerator the host registered.
 pub(super) struct Device {
@@ -189,6 +193,158 @@ impl Server {
         }
         Ok(())
     }
+}
+
+/// Refused unless every label of `asked` is one the model sessions
+/// `recorded` were opened under, each bound once.
+pub(super) fn recorded(recorded: &Handles, asked: &[AccelGrant]) -> Result<(), (Error, String)> {
+    for (i, a) in asked.iter().enumerate() {
+        let label = String::from_utf8_lossy(&a.label);
+        if !recorded
+            .sessions
+            .iter()
+            .any(|s| s.label.as_bytes() == a.label.as_slice())
+        {
+            return Err((
+                Error::Invalid,
+                format!("the snapshot records no model session under `{label}`"),
+            ));
+        }
+        if asked[..i].iter().any(|b| b.label == a.label) {
+            return Err((Error::Invalid, format!("`{label}` bound twice")));
+        }
+    }
+    Ok(())
+}
+
+impl Server {
+    /// Refused unless the accelerator bindings `asked` of a load (a
+    /// `template` or not) name accelerators the host registered, each with
+    /// a right; checked before any byte moves.
+    pub(super) fn accel_bindable(
+        &self,
+        template: bool,
+        asked: &[AccelGrant],
+    ) -> Result<(), (Error, String)> {
+        if asked.is_empty() {
+            return Ok(());
+        }
+        if template {
+            return Err((
+                Error::Invalid,
+                String::from("a template holds no handle: grant its copies theirs once they run"),
+            ));
+        }
+        for a in asked {
+            self.device(a)?;
+        }
+        Ok(())
+    }
+
+    /// The accelerator `a` names, if the host registered it, and `a` has
+    /// a right.
+    fn device(&self, a: &AccelGrant) -> Result<&Device, (Error, String)> {
+        if a.rights == 0 {
+            return Err((
+                Error::Invalid,
+                String::from("a grant holds at least one right"),
+            ));
+        }
+        self.accels
+            .iter()
+            .find(|d| d.name == a.accel)
+            .ok_or_else(|| {
+                (
+                    Error::Invalid,
+                    format!("no accelerator `{}`", String::from_utf8_lossy(&a.accel)),
+                )
+            })
+    }
+
+    /// The accelerator handles loaded cell `target` (host identifier)
+    /// gives its model sessions when it is resumed (`load --bind-accel`),
+    /// on every model of each accelerator; refused if one is no longer
+    /// registered.
+    #[inline(never)]
+    pub(super) fn accel_binds(
+        &mut self,
+        target: u32,
+    ) -> Result<Vec<cell::AccelBind>, (Error, String)> {
+        let asked = match &self.entry(target)?.pending {
+            Some(p) if !p.bind_accel.is_empty() => p.bind_accel.clone(),
+            _ => return Ok(Vec::new()),
+        };
+        asked
+            .iter()
+            .map(|a| {
+                let d = self.device(a)?;
+                Ok(cell::AccelBind {
+                    label: a.label.clone(),
+                    accel: d.id,
+                    rights: Rights::from_bits(a.rights),
+                    terms: AccelTerms {
+                        models: (1u64 << d.models).wrapping_sub(1),
+                        budget: cap_budget(&a.budget),
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// Kernel cell `cell`, host cell `id`, just resumed with the handles
+    /// `asked` (`refused`: the one refused, then it holds none): each
+    /// grant audited, or why it holds none.
+    #[inline(never)]
+    pub(super) fn accel_bound(
+        &mut self,
+        id: u32,
+        cell: u32,
+        asked: &[AccelGrant],
+        refused: Option<cap::Error>,
+    ) -> Result<(), (Error, String)> {
+        if let Some(e) = refused {
+            let names: Vec<String> = asked
+                .iter()
+                .map(|a| String::from_utf8_lossy(&a.accel).into_owned())
+                .collect();
+            return Err(accel_error(e, &names.join("`, `")));
+        }
+        for (g, x) in self.host.grant_list() {
+            let Some(a) = asked.iter().find(|a| a.label == x.label().as_bytes()) else {
+                continue;
+            };
+            if x.holder() != cell || !matches!(x.object(), Object::Accel(_)) {
+                continue;
+            }
+            let b = &a.budget;
+            let detail = format!(
+                "grant {g}: accelerator `{}` to cell {id}, rights {:#x}, label `{}` (bound at \
+                 load), mem {}, kv_host {}, time {} ms/s, sessions {}",
+                String::from_utf8_lossy(&a.accel),
+                a.rights,
+                String::from_utf8_lossy(&a.label),
+                b.mem,
+                b.kv_host,
+                b.time,
+                b.sessions
+            );
+            audit::record(Kind::Granted, cell, 0, detail.as_bytes());
+        }
+        Ok(())
+    }
+}
+
+/// Says on the console how many tokens the broker computed again to put
+/// back model sessions resumed without their KV, since boot, at the power
+/// off: what the `control` test step reads of a load
+/// (`accel.resume_prefill_tokens`).
+pub(super) fn report() {
+    use core::fmt::Write;
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole),
+        "accel: {} tokens prefilled again",
+        crate::cell::Host::accel_reprefilled()
+    );
 }
 
 /// A refusal of an accelerator handle, for people: [`Error::Denied`] or

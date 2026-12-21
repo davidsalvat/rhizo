@@ -1065,6 +1065,7 @@ fn load(vm: &mut Vm, vmm: Vmm, bytes: Vec<u8>, template: bool) -> Result<(u32, D
             host,
             placement: Placement::root(),
             bind: Vec::new(),
+            bind_accel: Vec::new(),
         },
     )?
     else {
@@ -1615,6 +1616,120 @@ fn accelerators(
     )
 }
 
+/// What [`sessions_across_restart`] uses of [`check`].
+struct Restart<'a> {
+    ok: &'a dyn Fn(&[&str]) -> Result<String>,
+    must: &'a dyn Fn(bool, &str, &str) -> Result,
+    refused: &'a dyn Fn(&[&str]) -> Result,
+    started: &'a dyn Fn(String) -> String,
+    /// `rhizo up` again, once the VM is down.
+    up: &'a dyn Fn() -> Result<String>,
+    /// `rhizo attach` to a cell, read up to a line that starts with the
+    /// second argument.
+    attach_until: &'a dyn Fn(&str, &str) -> Result<String>,
+    files: &'a Path,
+}
+
+/// Model sessions across `rhizo down` and `rhizo up` (spec
+/// `accelerators`, "Saved and loaded across a restart", task 2.5 of
+/// `add-accelerators`): a cell whose session on the fake took a context
+/// is saved, the VM restarted, and its file loaded with `--bind-accel`;
+/// resumed, it goes on as a cell never saved does (the same tokens), its
+/// binding audited; the console says at the power off that nothing was
+/// prefilled again. Labels its snapshot does not record, and accelerators
+/// not registered, are refused; a handle beyond what the accelerator has
+/// left leaves the cell suspended again.
+fn sessions_across_restart(r: &Restart) -> Result {
+    let (ok, must) = (r.ok, r.must);
+    let line = |out: &str| {
+        out.lines()
+            .find(|l| l.starts_with("tokens "))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let expected = line(&ok(&[
+        "run",
+        "accel",
+        "--accel",
+        "fake:infer",
+        "--",
+        "fork",
+        "chat",
+    ])?);
+    let handle = ["--accel", "fake:infer", "--accel-kv", "64M"];
+    let mut words = vec!["run", "accel", "--detach"];
+    words.extend(handle);
+    words.extend(["--", "await", "chat"]);
+    let saved = (r.started)(ok(&words)?);
+    (r.attach_until)(&saved, "ready")?;
+    ok(&["suspend", &saved])?;
+    let file = r.files.join("sessions.rhz").to_string_lossy().into_owned();
+    ok(&["save", &saved, &file])?;
+    ok(&["down"])?;
+    (r.up)()?;
+    (r.refused)(&["load", &file, "--bind-accel", "nothing=fake"])?;
+    (r.refused)(&["load", &file, "--bind-accel", "chat=none"])?;
+    let out = ok(&[
+        "load",
+        &file,
+        "--bind-accel",
+        "chat=fake",
+        "--accel-kv",
+        "64M",
+    ])?;
+    let loaded = out
+        .split_once(" as suspended cell ")
+        .and_then(|(_, rest)| rest.split(' ').next())
+        .map(String::from)
+        .unwrap_or_default();
+    ok(&["resume", &loaded])?;
+    let idle = (r.started)(ok(&["run", "idle", "--detach"])?);
+    ok(&[
+        "grant", "cell", &idle, "--to", &loaded, "--rights", "observe", "--label", "go",
+    ])?;
+    let out = ok(&["attach", &loaded])?;
+    must(
+        !expected.is_empty() && line(&out) == expected && out.contains(" exited 0"),
+        "a model session loaded with `--bind-accel` goes on as one never saved",
+        &format!("`{expected}` and `exited 0`"),
+    )?;
+    let out = ok(&["audit", "tail", "--kind", "granted"])?;
+    must(
+        out.contains(&format!("accelerator `fake` to cell {loaded}"))
+            && out.contains("label `chat` (bound at load)"),
+        "`rhizo audit tail` shows the accelerator handle bound at the load",
+        "a `granted` line with `label `chat` (bound at load)`",
+    )?;
+    // A handle the accelerator refuses at the resume: the cell is
+    // suspended again, holding none.
+    let out = ok(&[
+        "load",
+        &file,
+        "--bind-accel",
+        "chat=fake",
+        "--accel-mem",
+        "2G",
+    ])?;
+    let late = out
+        .split_once(" as suspended cell ")
+        .and_then(|(_, rest)| rest.split(' ').next())
+        .map(String::from)
+        .unwrap_or_default();
+    (r.refused)(&["resume", &late])?;
+    let out = ok(&["ps"])?;
+    must(
+        out.lines()
+            .any(|l| l.split_whitespace().next() == Some(late.as_str()) && l.contains("suspended")),
+        "a loaded cell whose accelerator binding is refused at its resume is suspended again",
+        &format!("a line `{late} suspended ...`"),
+    )?;
+    for c in [&idle, &loaded, &late] {
+        ok(&["kill", c])?;
+    }
+    let _ = std::fs::remove_file(&file);
+    Ok(())
+}
+
 /// What the module part of [`check`] uses of it.
 struct ModulesPart<'a> {
     ok: &'a dyn Fn(&[&str]) -> Result<String>,
@@ -2054,6 +2169,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     let _ = std::fs::remove_dir_all(&files);
     std::fs::create_dir_all(&files)
         .map_err(|e| format!("cannot create {}: {e}", files.display()))?;
+    // Whether the scenario loaded model sessions into a VM of its own.
+    let restarted = std::cell::Cell::new(false);
     let scenario = || -> Result {
         // A program the kernel holds, shown to its end.
         let out = ok(&["run", "hello"])?;
@@ -3371,6 +3488,25 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         } else {
             report::text("[xtask] control: CPython not built, the agent part did not run");
         }
+        if ok(&["accel", "ls"])?.contains("`fake`") {
+            sessions_across_restart(&Restart {
+                ok: &ok,
+                must: &must,
+                refused: &refused,
+                started: &started,
+                up: &up,
+                attach_until: &|cell: &str, end: &str| {
+                    let attached = std::cell::RefCell::new(String::new());
+                    let seen = Chat::start(rhizo, &state, &["attach", cell], &attached)
+                        .and_then(|mut c| c.until(end));
+                    log.borrow_mut()
+                        .push_str(&attached.borrow().replace("chat| ", "attach| "));
+                    seen.map_err(|e| fail(&e, end))
+                },
+                files: &files,
+            })?;
+            restarted.set(true);
+        }
         let out = ok(&["stats"])?;
         must(
             out.contains("memory:") && out.contains("MiB free"),
@@ -3390,6 +3526,13 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         "`build control ended: N served, 0 denied, ...`",
     )?;
     let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
+    // The VM the sessions were loaded into prefilled nothing again.
+    must(
+        !restarted.get() || prefilled_again(&console) == Some(0),
+        "a model session saved and loaded into another VM resumes without prefill \
+         (`accel.resume_prefill_tokens` is 0)",
+        "`accel: 0 tokens prefilled again` in `console.log`",
+    )?;
     let stack = stack_used(&console);
     report::text(&format!("[xtask] control: kernel stack {stack:?}"));
     must(
@@ -3412,6 +3555,19 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     let _ = std::fs::remove_dir_all(&files);
     let _ = std::fs::remove_dir_all(&proxy_state);
     Ok(())
+}
+
+/// The tokens a control kernel's broker computed again to put back model
+/// sessions resumed without their KV, from the line it prints at the power
+/// off.
+fn prefilled_again(console: &str) -> Option<u64> {
+    console
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("accel: "))?
+        .strip_suffix(" tokens prefilled again")?
+        .parse()
+        .ok()
 }
 
 /// A wheel of `files` (name, contents), its entries stored: a zip file
@@ -3691,6 +3847,19 @@ mod tests {
         assert_eq!(stack_used(console), Some((41000, 65536)));
         assert_eq!(stack_used("kernel stack: 9 of 8 bytes used"), None);
         assert_eq!(stack_used("no line"), None);
+    }
+
+    #[test]
+    fn the_prefill_line_is_read() {
+        let console =
+            "boot\r\naccel: 0 tokens prefilled again\r\nkernel stack: 9 of 9 bytes used\n";
+        assert_eq!(prefilled_again(console), Some(0));
+        assert_eq!(
+            prefilled_again("accel: 4096 tokens prefilled again"),
+            Some(4096)
+        );
+        assert_eq!(prefilled_again("accel: x tokens prefilled again"), None);
+        assert_eq!(prefilled_again("no line"), None);
     }
 
     #[test]

@@ -782,7 +782,7 @@ impl Host {
 
     /// Tokens prefilled again to put back sessions resumed without their
     /// KV, since boot.
-    #[cfg(feature = "ktest")]
+    #[cfg(any(feature = "ktest", feature = "control"))]
     pub fn accel_reprefilled() -> u64 {
         LINK.with(|l| l.reprefilled)
     }
@@ -1310,7 +1310,8 @@ impl Host {
     /// snapshot kept (format version 17), and, before any turn, opened at
     /// the broker, given the KV blocks of its pages if the handle reaches
     /// the model they were made by, and prefilled with the tokens no block
-    /// covers. The first refusal of a handle, if any.
+    /// covers. A handle refused, if one is: then none is given and no
+    /// session put back.
     #[cold]
     #[inline(never)]
     pub(super) fn load_sessions(
@@ -1319,18 +1320,24 @@ impl Host {
         snapshot: &Snapshot,
         binds: &[AccelBind],
     ) -> Option<CapError> {
-        let mut refused = None;
         let mut granted = Vec::new();
         for b in binds {
             match self.bind_accel(live, b) {
                 Ok(g) => granted.push((b, g)),
-                Err(e) => refused = refused.or(Some(e)),
+                Err(e) => {
+                    // All or none: what it was given goes.
+                    for (b, g) in granted {
+                        let _ = live.fs.rhizo_take(rhizo_fs::Place::Accel(&b.label));
+                        let _ = self.revoke(Actor::Host, g);
+                    }
+                    return Some(e);
+                }
             }
         }
         let mut records = snapshot.handles().sessions;
         records.retain(|r| granted.iter().any(|(b, _)| b.label == r.label.as_bytes()));
         if records.is_empty() {
-            return refused;
+            return None;
         }
         let (id, domain) = (live.cell.id, live.cell.domain);
         let mut replaced = Vec::new();
@@ -1422,7 +1429,7 @@ impl Host {
             // The turns it kept are taken as any.
             super::asks::asked();
         }
-        refused
+        None
     }
 
     /// The handle `b` names, granted by the host to cell `live` (not yet
