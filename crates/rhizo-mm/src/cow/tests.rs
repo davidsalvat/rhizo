@@ -405,6 +405,11 @@ fn clean_pages_are_written_in_place<F: EntryFormat>() {
     w.map(&pt, 0x1000, PageSize::Small, CLEAN);
     w.map(&pt, 0x2000, PageSize::Small, RO);
     w.map(&pt, 0x4000_0000_0000, PageSize::Large, CLEAN);
+    // The walk of its pages shows a clean page as its cell sees it:
+    // writable, and clean.
+    let shown = |w: &World<F>| w.leaves(&pt).iter().map(|l| l.3).collect::<Vec<_>>();
+    let clean = RW | PageFlags::CLEAN;
+    assert_eq!(shown(&w), [clean, RO, clean]);
     let before = w.frames.live();
     for at in [0x1000, 0x4000_0000_0000] {
         let frame = w.page(&pt, at);
@@ -418,6 +423,7 @@ fn clean_pages_are_written_in_place<F: EntryFormat>() {
         assert!(resolve(&mut w, &pt, at), "a stale fault changes nothing");
     }
     assert_eq!(w.frames.live(), before, "no frame taken");
+    assert_eq!(shown(&w), [RW, RO, RW]);
     assert!(
         !resolve(&mut w, &pt, 0x2000),
         "read-only, not clean: refused"

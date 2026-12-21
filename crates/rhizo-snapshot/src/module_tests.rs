@@ -180,6 +180,8 @@ proptest! {
             exposed: false,
             wiped: Vec::new(),
             cpu: rhizo_cell::cpu::Seen::default(),
+            export_id: 0,
+            since: 0,
         };
         let mut b = Vec::new();
         tree::encode(&state, &mut b);
@@ -240,7 +242,7 @@ fn forged_module_policy_is_refused() {
     let (snap, mem) = snapshot(&spec);
     let bytes = snap.export(&mem, crc32c);
     let fixed = snap.tree_at() + 8;
-    let modules = bytes.len() - CHECKSUM - tree::CPU - (24 + 24 + 6 + 4 + 24 + 5);
+    let modules = bytes.len() - CHECKSUM - tree::IDS - tree::CPU - (24 + 24 + 6 + 4 + 24 + 5);
     let refused = |b: Vec<u8>, what: &str| {
         let r = Snapshot::from_bytes(sealed(b), Machine::Aarch64, crc32c);
         assert!(
@@ -307,7 +309,7 @@ fn version_13_file_upgrades() {
     let v13 = include_bytes!("../tests/data/version-13.rhz").to_vec();
     assert_eq!(u32::from_le_bytes(v13[8..12].try_into().unwrap()), 13);
     let upgraded = upgrade(v13.clone(), crc32c).unwrap();
-    super::cpu_tests::only_cpu_added(&v13, &upgraded);
+    super::cpu_tests::only_tail_added(&v13, &upgraded);
     assert_eq!(
         u32::from_le_bytes(upgraded[8..12].try_into().unwrap()),
         VERSION

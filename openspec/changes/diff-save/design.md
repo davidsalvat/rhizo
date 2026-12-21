@@ -107,14 +107,14 @@ know, without comparing, which pages the cell has not written since.
     and it needs a digest the kernel cannot compute (no BLAKE2b in the
     kernel).
 
-## D4. Format version 20
+## D4. Format version 19
 
 - **Tree section.** It gains `export_id: u64` (0 if the save was not
   tracked) and `since: u64` (0 for a whole file). In a file the host
   wrote, `since` is replaced by the base's digest (the v16 field).
 - **Page records.** The clean flag is bit 0 of byte 19. It holds only in
   the kernel's snapshots, and `laid_out` writes 0 there.
-- **Upgrade.** The step from 19 to 20 adds two zero ids. Upgrades stay
+- **Upgrade.** The step from 18 to 19 adds two zero ids. Upgrades stay
   one step each.
 
 ## D5. Control protocol
@@ -186,3 +186,32 @@ Task 1.1:
 - **A clean write-or-execute page** is refused by `resolve_write` and
   left to `resolve_write_wx`, so a running page is never made writable
   while executable.
+
+Task 1.2:
+
+- **Version 19, not 20.** The coordinator swapped the two: `diff-save`
+  takes 19, its step from 18 (main's version then), and `add-signals`
+  takes 20, its step from 19.
+- **The tree section's `ids` part** (export id, since; 16 bytes) goes
+  between the base digest and the `cpu` part, so the `cpu` part stays the
+  section's last 40 bytes. A section names a diff's base by id or by
+  digest, never both: `add_base` zeroes `since` as it adds the digest.
+- **The cell carries its export id** (`Cell::tracked`), as it carries its
+  copy generation: capture writes it, `Snapshot::cell` reads it back, so
+  the id survives any number of resumes and suspends, and a fork keeps
+  it with the pages it shares.
+- **`for_each_lower_leaf` shows a clean page as its cell sees it**,
+  writable and `CLEAN`, so capture keeps both, and suspend still passes
+  its frame to the snapshot as a writable page's.
+- **`Snapshot::export_tracked`** writes the ids, lays the snapshot out
+  (with `since`, clean pages as base records), then marks every writable
+  page that is not write-or-execute clean. Read-only pages are never
+  marked: a clean entry becomes writable on its first write, so a diff
+  copies read-only pages (the code) every time.
+- **No file holds a clean mark.** Every export clears byte 19, and a
+  file with one is refused as before (`BadPage`). A move to another
+  domain keeps the marks: it stays in the kernel.
+- **The mark is read apart from `Snapshot::page`** (`Snapshot::clean`),
+  which every lookup of a lazy resume calls: read there, it cost an
+  eager resume 4% more instructions on x86_64; read only for writable
+  pages as they are restored, 1.4%.

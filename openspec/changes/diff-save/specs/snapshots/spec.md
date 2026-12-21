@@ -33,12 +33,12 @@ whole save of the same snapshot restores.
 - **WHEN** a diff save names an export id other than the cell's last tracked save
 - **THEN** it is refused and nothing is sent
 
-### Requirement: Format version 20
-Format version 20 SHALL record the export id of a tracked save and the
+### Requirement: Format version 19
+Format version 19 SHALL record the export id of a tracked save and the
 id or base digest a diff is relative to; a diff SHALL stand alone
 together with its base files, and end with its checksum like any file.
-Files of version 19 SHALL be upgraded with no ids.
+Files of version 18 SHALL be upgraded with no ids.
 
-#### Scenario: Upgrade from 19
-- **WHEN** a version 19 file is upgraded
+#### Scenario: Upgrade from 18
+- **WHEN** a version 18 file is upgraded
 - **THEN** it loads with no export id and no base, and restores what it restored before

@@ -692,7 +692,9 @@ impl<F: EntryFormat> PageTable<F> {
     }
 
     /// Calls `f(virt, phys, size, flags)` for every page mapped in the lower
-    /// (user) half, in ascending address order.
+    /// (user) half, in ascending address order. A clean page (change
+    /// `diff-save`, design D1) is reported as its cell sees it: writable,
+    /// with [`PageFlags::CLEAN`].
     pub fn for_each_lower_leaf(
         &self,
         mem: &impl PhysicalMemory,
@@ -720,12 +722,11 @@ impl<F: EntryFormat> PageTable<F> {
                     let virt = base + (i << (12 + 9 * level));
                     if F::is_leaf(entry, level) {
                         let size = PageSize::from_leaf_level(level);
-                        f(
-                            virt,
-                            F::address(entry) & !(size.bytes() - 1),
-                            size,
-                            F::flags(entry),
-                        );
+                        let flags = match F::is_clean(entry) {
+                            true => F::flags(entry) | PageFlags::WRITABLE | PageFlags::CLEAN,
+                            false => F::flags(entry),
+                        };
+                        f(virt, F::address(entry) & !(size.bytes() - 1), size, flags);
                     } else {
                         walk::<F>(mem, F::address(entry), level - 1, virt, 0..ENTRIES, f);
                     }
