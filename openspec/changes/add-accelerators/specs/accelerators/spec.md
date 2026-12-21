@@ -48,14 +48,21 @@ SHALL prefill the shared prefix again when its broker has the same model.
 - **THEN** the fake reports no tokens prefilled for the fork, and each copy's output equals a fresh session's output on the same tokens
 
 ### Requirement: Engine-neutral KV in the cell's frames
-KV blocks evicted from the engine SHALL be kept in frames owned by the
-cell and charged to its memory, in a container keyed by model fingerprint
-and token prefix. Identical blocks SHALL be shared only between cells of
-one domain, never across domains.
+KV blocks evicted from the engine (a suspend's export among them) SHALL
+be kept in frames of the cell, in a container keyed by model
+fingerprint and token prefix, and charged to the cell's memory and to
+its handle's `accel.kv_host` whether or not another cell shares them.
+Identical blocks SHALL be shared, one set of frames for every cell that
+holds them, only between cells of one domain, never across domains. A
+block's frames SHALL be freed once no cell holds them.
 
 #### Scenario: Same prompt in two domains
 - **WHEN** two cells of one domain and one cell of another evict KV for the same prompt
 - **THEN** the two cells of one domain share the frames, and the third cell holds its own copy
+
+#### Scenario: Suspended forks share their KV
+- **WHEN** a cell with a session on the fake broker is forked and the source and its copies are suspended
+- **THEN** their snapshots map the same KV frames, each cell's memory counts them in full, and once every snapshot is dropped every KV frame is free again
 
 ### Requirement: Resume without re-prefill
 A suspended, saved, loaded or moved cell SHALL resume its sessions from
