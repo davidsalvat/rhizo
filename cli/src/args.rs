@@ -428,7 +428,8 @@ pub enum Command {
     AccelLs,
     /// `keys generate`, `rotate` or `revoke`.
     Keys(Keys),
-    /// `module load`, `list`, `check`, `unload` or `resign`.
+    /// `module load`, `list`, `check`, `unload`, `resign`, `build`,
+    /// `review` or `approve`.
     Module(Module),
     Help,
 }
@@ -459,6 +460,16 @@ pub enum Module {
     },
     /// Builds a module from a lockfile (task 3.2).
     Build(crate::build::Options),
+    /// Shows what a built module file holds.
+    Review {
+        file: PathBuf,
+    },
+    /// Signs a reviewed module file with `key` (default: the only module
+    /// key trusted) into the catalogue.
+    Approve {
+        file: PathBuf,
+        key: Option<String>,
+    },
 }
 
 /// Key management (task 2.1a of `add-cell-modules`).
@@ -1036,8 +1047,9 @@ fn parse_keys(args: &[String]) -> Result<Keys, String> {
 fn parse_module(args: &[String]) -> Result<Module, String> {
     const USAGE: &str = "usage: rhizo module load <file> [--unsigned], module list, module check, \
                          module unload <name>[@<version>] [--kill], module resign <file> \
-                         [--key <id>], or module build <lock> --name <n> --version <v> \
-                         [--twice] [--import <m,...>] [--out <dir>] [--offline]";
+                         [--key <id>], module build <lock> --name <n> --version <v> \
+                         [--twice] [--import <m,...>] [--out <dir>] [--offline], \
+                         module review <file>, or module approve <file> [--key <id>]";
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     Ok(match words.as_slice() {
         ["load", file] => Module::Load {
@@ -1074,6 +1086,17 @@ fn parse_module(args: &[String]) -> Result<Module, String> {
             key: None,
         },
         ["resign", file, "--key", key] => Module::Resign {
+            file: PathBuf::from(file),
+            key: Some(key.to_string()),
+        },
+        ["review", file] => Module::Review {
+            file: PathBuf::from(file),
+        },
+        ["approve", file] => Module::Approve {
+            file: PathBuf::from(file),
+            key: None,
+        },
+        ["approve", file, "--key", key] => Module::Approve {
             file: PathBuf::from(file),
             key: Some(key.to_string()),
         },
@@ -1525,9 +1548,31 @@ mod tests {
                 key: Some("1122334455667788".into())
             }
         );
+        assert_eq!(
+            m("module review demo-1.0.rzmod"),
+            Module::Review {
+                file: "demo-1.0.rzmod".into()
+            }
+        );
+        assert_eq!(
+            m("module approve demo-1.0.rzmod"),
+            Module::Approve {
+                file: "demo-1.0.rzmod".into(),
+                key: None
+            }
+        );
+        assert_eq!(
+            m("module approve demo-1.0.rzmod --key 1122334455667788"),
+            Module::Approve {
+                file: "demo-1.0.rzmod".into(),
+                key: Some("1122334455667788".into())
+            }
+        );
         for bad in [
             "module",
-            "module load",
+            "module review",
+            "module approve",
+            "module approve a.rzmod --key",
             "module unload",
             "module unload a b",
             "module unload --force",

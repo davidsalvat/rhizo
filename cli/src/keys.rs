@@ -251,7 +251,7 @@ impl Signer {
         Ok(Signer::Key(key))
     }
 
-    fn id(&self) -> String {
+    pub fn id(&self) -> String {
         match self {
             Signer::Key(k) => k.public().id,
             Signer::Command { id, .. } => id.clone(),

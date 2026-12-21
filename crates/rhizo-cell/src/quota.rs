@@ -316,6 +316,10 @@ impl<A: Frames> Frames for Metered<'_, A> {
         self.frames.is_shared_beyond(phys, alone)
     }
 
+    fn adopt(&mut self, _phys: u64, size: PageSize) -> bool {
+        self.take(size.bytes() / FRAME_SIZE, |_| Some(0)).is_some()
+    }
+
     fn metered(&self) -> Option<(u64, u64)> {
         Some((self.meter.used(), self.meter.limit()))
     }
@@ -388,6 +392,28 @@ mod tests {
             3,
             "nothing allocated past the quota"
         );
+    }
+
+    /// A frame given back by a snapshot (change `incremental-suspend`) is
+    /// counted as the cell's own, within its limit, and credited when it
+    /// is freed.
+    #[test]
+    fn adopted_frames_count_within_the_limit() {
+        let _serial = serial();
+        let mut frames = CountingFrames::new(64);
+        let given = frames.alloc().unwrap();
+        let large = frames.alloc_large().unwrap();
+        let used = Meter::new(0, 2);
+        let mut m = Metered {
+            frames,
+            meter: &used,
+        };
+        assert!(m.adopt(given, PageSize::Small));
+        assert_eq!(used.used(), 1);
+        assert!(!m.adopt(large, PageSize::Large), "past the limit");
+        assert_eq!(used.used(), 1, "nothing counted when refused");
+        m.free(given, PageSize::Small);
+        assert_eq!((used.used(), m.frames.outstanding()), (0, 1));
     }
 
     #[test]

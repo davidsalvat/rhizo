@@ -8,8 +8,8 @@
 
 ## 1. Snapshot crate
 
-- [ ] 1.1 `rhizo-snapshot`: capture refers to every page of a cell that ends (frames taken with `try_share`, wipe ranges and full counts copied), a template's capture unchanged (D2); the held size (heap plus frames); verify `cargo test -p rhizo-snapshot` (moved frames, wipe ranges, full count, template capture, export of a snapshot that holds frames alone stands alone)
-- [ ] 1.2 `restore_page` gives a frame the snapshot alone holds back mapped with its permissions, the record marked given away and not released on drop; shared frames copy-on-write as before (D3); `move_to` keeps frames the snapshot alone holds (D6); verify `cargo test -p rhizo-snapshot`
+- [x] 1.1 `rhizo-snapshot`: capture refers to every page of a cell that ends (frames taken with `try_share`, wipe ranges and full counts copied), a template's capture unchanged (D2); the held size (heap plus frames); verify `cargo test -p rhizo-snapshot` (moved frames, wipe ranges, full count, template capture, export of a snapshot that holds frames alone stands alone); the kernel passes `ending: false` until task 2.1
+- [x] 1.2 `restore_page` gives a frame the snapshot alone holds back mapped with its permissions, the record marked given away and not released on drop; shared frames copy-on-write as before, only for a snapshot its caller restores once (`give_back`), and `Frames::adopt` to count a frame given back against the cell's quota (D3, D5); `move_to` needs no change, the kernel's `keep` naming the frames held alone (D6, task 2.1); verify `cargo test -p rhizo-snapshot`
 
 ## 2. Kernel
 

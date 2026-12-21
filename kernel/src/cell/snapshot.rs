@@ -112,6 +112,7 @@ impl Host {
                 &mut DirectMap,
                 &mut KernelFrames,
                 release,
+                false,
             )
         });
         self.record_tree(&mut snapshot, id);
@@ -550,6 +551,7 @@ impl Host {
                 &mut DirectMap,
                 &mut KernelFrames,
                 release_frame,
+                false,
             )
         });
         self.record_tree(&mut snapshot, id);

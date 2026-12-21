@@ -19,6 +19,12 @@ xtask = { path = "../xtask" }
 # `rhizo snapshot upgrade`: the same format code as the kernel's (design D20
 # of `add-cell-hierarchy`).
 rhizo-snapshot = { path = "../crates/rhizo-snapshot" }
+# `rhizo module review` (task 3.2 of `add-cell-modules`): the files a built
+# module's snapshot holds, read on the host with the kernel's own file
+# system code, and the machine its snapshot is for (both MIT, this
+# workspace, already beneath `rhizo-snapshot`).
+rhizo-fs = { path = "../crates/rhizo-fs" }
+rhizo-cell = { path = "../crates/rhizo-cell" }
 # `rhizo accel serve`, the accelerator broker (change `add-accelerators`):
 # the frames the kernel sends, and `rhizo-hal`'s deterministic fake engine,
 # whose `testing` feature is std-only test doubles (both MIT, this
