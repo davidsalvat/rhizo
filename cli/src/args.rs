@@ -429,7 +429,7 @@ pub enum Command {
     /// `keys generate`, `rotate` or `revoke`.
     Keys(Keys),
     /// `module load`, `list`, `check`, `unload`, `resign`, `build`,
-    /// `review` or `approve`.
+    /// `review`, `approve` or `request`.
     Module(Module),
     Help,
 }
@@ -470,6 +470,8 @@ pub enum Module {
         file: PathBuf,
         key: Option<String>,
     },
+    /// Shows the lockfiles cells asked for modules with (task 3.2b).
+    Request,
 }
 
 /// Key management (task 2.1a of `add-cell-modules`).
@@ -1049,7 +1051,8 @@ fn parse_module(args: &[String]) -> Result<Module, String> {
                          module unload <name>[@<version>] [--kill], module resign <file> \
                          [--key <id>], module build <lock> --name <n> --version <v> \
                          [--twice] [--import <m,...>] [--out <dir>] [--offline], \
-                         module review <file>, or module approve <file> [--key <id>]";
+                         module review <file>, module approve <file> [--key <id>], \
+                         or module request";
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     Ok(match words.as_slice() {
         ["load", file] => Module::Load {
@@ -1062,6 +1065,7 @@ fn parse_module(args: &[String]) -> Result<Module, String> {
         },
         ["list"] => Module::List,
         ["check"] => Module::Check,
+        ["request"] => Module::Request,
         ["unload", rest @ ..] => {
             let kill = rest.contains(&"--kill");
             let names: Vec<&&str> = rest.iter().filter(|w| **w != "--kill").collect();
@@ -1507,6 +1511,7 @@ mod tests {
             }
         );
         assert_eq!(m("module list"), Module::List);
+        assert_eq!(m("module request"), Module::Request);
         assert_eq!(
             m(
                 "module build lock.txt --name demo --version 1.0 --twice --import demo,json \
@@ -1572,6 +1577,7 @@ mod tests {
             "module",
             "module review",
             "module approve",
+            "module request x",
             "module approve a.rzmod --key",
             "module unload",
             "module unload a b",

@@ -361,6 +361,18 @@ fn benchmarks(console: &mut impl Console) {
                 "rhizo-accel-kv skipped: {why}"
             ),
         };
+        // Ten suspended forks of one session (task 2.3): their KV frames,
+        // a count.
+        let _ = match kv_shared() {
+            Ok((shared, copies)) => writeln!(
+                rhizo_hal::ConsoleWriter(console),
+                "rhizo-accel-shared kv_shared_bytes={shared} copies_bytes={copies}"
+            ),
+            Err(why) => writeln!(
+                rhizo_hal::ConsoleWriter(console),
+                "rhizo-accel-shared skipped: {why}"
+            ),
+        };
         // Cache writes of forks on a hosted model (task 3.3): a count, but
         // through the broker on the host as well.
         let _ = match api_cache_writes() {

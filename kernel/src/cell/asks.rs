@@ -291,6 +291,9 @@ impl Host {
         match request {
             CellRequest::Spawn(spawn) => self.spawn_for(asked, spawn),
             CellRequest::Add(add) => Ok((self.request_add(cell, id, add)?, Vec::new())),
+            CellRequest::Lockfile(lockfile) => {
+                Ok((self.request_lockfile(cell, lockfile)?, Vec::new()))
+            }
             CellRequest::Approvals => self.approvals_for(cell).map(|()| (0, Vec::new())),
             CellRequest::Answer { id, approve } => self
                 .answer_for(cell, *id, *approve)

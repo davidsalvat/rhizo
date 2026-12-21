@@ -398,7 +398,11 @@ impl Server {
     fn apply(&mut self, id: u32, request: Request) -> Outcome {
         if matches!(
             request,
-            Request::List | Request::Approvals | Request::Modules | Request::UnloadModule { .. }
+            Request::List
+                | Request::Approvals
+                | Request::Modules
+                | Request::UnloadModule { .. }
+                | Request::ModuleRequests
         ) {
             self.adopt_modules();
         }
@@ -627,6 +631,14 @@ impl Server {
                 ref version,
                 kill,
             } => self.unload_module(name, version, kill),
+            Request::ModuleRequests => {
+                let taken = self.host.take_lockfiles().into_iter();
+                let rows = taken.map(|m| rhizo_control::ModuleRequest {
+                    cell: self.host_id(m.cell),
+                    ..m
+                });
+                Ok(Body::ModuleRequests(rows.collect()))
+            }
         }
     }
 
@@ -1352,6 +1364,7 @@ fn about(request: &Request) -> (&'static str, u32) {
         Request::LoadModule { template, .. } => ("load module from", *template),
         Request::Modules => ("modules", 0),
         Request::UnloadModule { .. } => ("unload module", 0),
+        Request::ModuleRequests => ("module requests", 0),
         Request::List => ("list", 0),
         Request::Stats => ("stats", 0),
         Request::Shutdown => ("shutdown", 0),

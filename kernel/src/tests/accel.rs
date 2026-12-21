@@ -28,6 +28,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(another_model_prefills_a_loaded_session_again),
     ktest_case!(a_turn_of_max_0_appends_only),
     ktest_case!(ten_forks_one_cache_write),
+    ktest_case!(kv_frames_shared_within_a_domain),
+    ktest_case!(kv_frames_never_shared_across_domains),
 ];
 
 /// Accelerator 1, as the host registers it.
@@ -568,4 +570,136 @@ fn another_model_prefills_a_loaded_session_again() {
         session.tokens.len() as u64,
         "every token prefilled"
     );
+}
+
+/// The frames of `snapshot`'s KV range, in order; `None` for a page it
+/// holds as bytes rather than as a frame it refers to.
+fn kv_frames(snapshot: &Snapshot) -> Vec<Option<u64>> {
+    (0..snapshot.pages())
+        .map(|i| snapshot.page(i))
+        .filter(|p| (rhizo_cell::KV_BASE..rhizo_cell::KV_END).contains(&p.virt))
+        .map(|p| match p.data {
+            rhizo_snapshot::Data::Frame(phys) => Some(phys),
+            rhizo_snapshot::Data::Bytes(_) => None,
+        })
+        .collect()
+}
+
+/// A host with the fake registered, and `n` cells of `accel resume` with
+/// a handle each that may keep 1 MiB of KV, run until their sessions
+/// hold the context they wait with.
+fn kv_cells<const N: usize>(host: &mut Host) -> [u32; N] {
+    let budget = AccelBudget {
+        mem: 64 << 20,
+        kv_host: 64 << 20,
+        time: 0,
+        sessions: 16,
+    };
+    host.register_accel(ACCEL, &[FAKE_MODEL], budget)
+        .expect("register the fake");
+    let terms = AccelTerms {
+        models: 1,
+        budget: AccelBudget {
+            mem: 1 << 20,
+            kv_host: 1 << 20,
+            sessions: 4,
+            ..HANDLE
+        },
+    };
+    let cells = [0; N].map(|_| waiting_cell(host, terms));
+    host.run(|h| cells.iter().all(|&id| h.output(id) == Some(b"ready\n")));
+    cells
+}
+
+/// Suspends `cells`, once the broker made every session (task 2.3).
+fn suspend_all<const N: usize>(host: &mut Host, cells: [u32; N]) -> [Snapshot; N] {
+    while !Host::accel_settled() {
+        host.step();
+    }
+    cells.map(|id| host.suspend(id).expect("suspend"))
+}
+
+/// Drops suspended `snapshots`, their sessions closed.
+fn drop_all(host: &mut Host, snapshots: impl IntoIterator<Item = Snapshot>) {
+    for snapshot in snapshots {
+        crate::cell::close_parked(&snapshot);
+        host.drop_snapshot(&snapshot);
+    }
+}
+
+/// Spec `accelerators`, "Suspended forks share their KV" (task 2.3,
+/// design D7): a cell with a session, forked into two copies of its
+/// domain, then the three suspended. Their snapshots refer to the same KV
+/// frames, which the kernel keeps once; a copy resumed from its own goes
+/// on without prefill, and once every snapshot is gone the kernel keeps no
+/// KV frame.
+fn kv_frames_shared_within_a_domain() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let kept = Host::kv_kept_frames();
+    let mut host = Host::new();
+    let [source] = kv_cells(&mut host);
+    let copies = host.fork(source, 2).expect("fork");
+    assert!(
+        copies
+            .iter()
+            .all(|&c| host.domain(c) == host.domain(source))
+    );
+    let [a, b, c] = suspend_all(&mut host, [source, copies[0], copies[1]]);
+    let frames = [&a, &b, &c].map(kv_frames);
+    assert!(!frames[0].is_empty(), "the KV is in the snapshot's pages");
+    assert!(frames[0].iter().all(Option::is_some), "{:x?}", frames[0]);
+    assert_eq!(frames[1], frames[0], "one domain, the same frames");
+    assert_eq!(frames[2], frames[0], "one domain, the same frames");
+    assert_eq!(Host::kv_kept_frames(), kept + frames[0].len(), "kept once");
+    // One of the copies goes on from the shared KV, nothing prefilled.
+    Host::evict_accel_sessions();
+    let prefilled = Host::accel_reprefilled();
+    let id = host
+        .resume(c, Resume::Eager, true, false)
+        .unwrap_or_else(|_| panic!("resume"));
+    go(&mut host, id);
+    host.run(|h| h.finished(id).is_some());
+    let (ending, out) = ended(&host, id);
+    assert_eq!(ending, Ending::Exit(0), "{out}");
+    assert_eq!(
+        Host::accel_reprefilled(),
+        prefilled,
+        "nothing prefilled again"
+    );
+    assert_eq!(Host::kv_kept_frames(), kept + frames[0].len(), "still held");
+    drop_all(&mut host, [a, b]);
+    assert_eq!(Host::kv_kept_frames(), kept, "freed with the last holder");
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "Same prompt in two domains" (task 2.3, design
+/// D7 and D9): two cells of different domains with the same context,
+/// suspended. Each snapshot refers to KV frames of its own, none shared
+/// with the other, and the kernel keeps both sets until they are dropped.
+fn kv_frames_never_shared_across_domains() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let kept = Host::kv_kept_frames();
+    let mut host = Host::new();
+    let cells = kv_cells::<2>(&mut host);
+    assert_ne!(host.domain(cells[0]), host.domain(cells[1]), "two domains");
+    let [a, b] = suspend_all(&mut host, cells);
+    let frames = [&a, &b].map(kv_frames);
+    assert!(!frames[0].is_empty(), "the KV is in the snapshot's pages");
+    assert_eq!(frames[0].len(), frames[1].len(), "the same context");
+    assert!(
+        frames[0]
+            .iter()
+            .all(|f| f.is_some() && !frames[1].contains(f)),
+        "{frames:x?}"
+    );
+    assert_eq!(Host::kv_kept_frames(), kept + 2 * frames[0].len());
+    drop_all(&mut host, [a, b]);
+    assert_eq!(Host::kv_kept_frames(), kept, "freed with their holders");
+    assert!(host.tree().is_empty());
 }

@@ -76,6 +76,7 @@ fn each_request_needs_its_right() {
             },
             kernel::SPAWN,
         ),
+        (CellRequest::Lockfile(b"x==1".to_vec()), kernel::MODULES),
     ];
     for (request, right) in all {
         assert_eq!(request.right(), right, "{request:?}");
@@ -312,6 +313,7 @@ fn request() -> impl Strategy<Value = CellRequest> {
             }),
         Just(CellRequest::Approvals),
         (any::<u32>(), any::<bool>()).prop_map(|(id, approve)| CellRequest::Answer { id, approve }),
+        bytes().prop_map(CellRequest::Lockfile),
     ]
 }
 
@@ -414,7 +416,7 @@ proptest! {
     /// encodes to the same payload.
     #[test]
     fn hostile_payloads_are_checked(
-        kind in prop_oneof![0x20u8..=0x29, any::<u8>()],
+        kind in prop_oneof![0x20u8..=0x2a, any::<u8>()],
         id in any::<u32>(),
         payload in proptest::collection::vec(any::<u8>(), 0..160),
     ) {
@@ -427,7 +429,7 @@ proptest! {
             }
             Err((got, e)) => {
                 prop_assert_eq!(got, id);
-                let known = (0x20..=0x29).contains(&kind);
+                let known = (0x20..=0x2a).contains(&kind);
                 prop_assert_eq!(e, if known { Error::Malformed } else { Error::UnknownKind });
             }
         }

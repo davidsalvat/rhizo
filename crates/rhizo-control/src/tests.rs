@@ -1474,6 +1474,7 @@ fn request() -> impl Strategy<Value = Request> {
                 kill,
             }
         }),
+        Just(Request::ModuleRequests),
     ];
     let handles = proptest::collection::vec(
         (bytes(), any::<u16>(), bytes(), accel_budget()).prop_map(
@@ -1579,6 +1580,19 @@ fn table_rows() -> impl Strategy<Value = Body> {
         0..4,
     )
     .prop_map(Body::Modules)
+}
+
+/// Lockfiles cells asked for modules with, in a reply (version 6).
+fn lockfile_rows() -> impl Strategy<Value = Body> {
+    proptest::collection::vec(
+        (any::<[u32; 2]>(), bytes()).prop_map(|([id, cell], lockfile)| ModuleRequest {
+            id,
+            cell,
+            lockfile,
+        }),
+        0..4,
+    )
+    .prop_map(Body::ModuleRequests)
 }
 
 /// Accelerators and the host's handles on them, in a reply (version 6).
@@ -1856,6 +1870,7 @@ proptest! {
             1 => (any::<u64>(), accel_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
             1 => (any::<u64>(), accel_grant_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
             1 => (any::<u64>(), table_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
+            1 => (any::<u64>(), lockfile_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
         ],
         id in any::<u32>(),
     ) {
@@ -2234,4 +2249,38 @@ fn builder_fields_stay_in_version_6() {
     let mut empty = frames(&plain_floor.encode(1)).remove(0);
     empty.payload.extend_from_slice(&[0; 4]);
     assert_eq!(Request::decode(&empty), Err(Error::Malformed));
+}
+
+/// Taking the lockfiles cells asked for (version 6, design D5 of
+/// `add-cell-modules`): version 5 cannot say the request (`Version` when
+/// writing, an unknown kind when read), and refuses its reply's tag.
+#[test]
+fn lockfile_requests_stay_in_version_6() {
+    let request = Request::ModuleRequests;
+    assert_eq!(request.encode_as(PREVIOUS, 1), Err(Error::Version));
+    let found = frames(&request.encode(1));
+    assert_eq!(Request::decode(&found[0]), Ok(Request::ModuleRequests));
+    let old = Frame {
+        version: PREVIOUS,
+        ..found[0].clone()
+    };
+    assert_eq!(Request::decode(&old), Err(Error::UnknownKind));
+    let reply = Message::Done {
+        ns: 1,
+        body: Body::ModuleRequests(vec![ModuleRequest {
+            id: 3,
+            cell: 9,
+            lockfile: b"rhizo-demo==1.0 --hash=sha256:00\n".to_vec(),
+        }]),
+    };
+    let found = host_frames(&reply.encode(2));
+    assert_eq!(Message::decode(&found[0]), Ok(reply));
+    let old = Frame {
+        version: PREVIOUS,
+        ..found[0].clone()
+    };
+    assert_eq!(Message::decode(&old), Err(Error::Malformed));
+    let mut cut = found[0].clone();
+    cut.payload.pop();
+    assert_eq!(Message::decode(&cut), Err(Error::Malformed));
 }

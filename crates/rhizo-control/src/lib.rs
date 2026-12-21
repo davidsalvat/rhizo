@@ -54,8 +54,8 @@ use alloc::vec::Vec;
 /// `add-cell-hierarchy`; 6: accelerators, design D10 of
 /// `add-accelerators`, and the module table the host loads, a cell's
 /// module policy at `run`, design D4 of `add-cell-modules`, and builder
-/// cells: a flag at the end of `run`, the floor's `index` rules, design
-/// D5).
+/// cells: a flag at the end of `run`, the floor's `index` rules, and the
+/// lockfiles cells ask for modules with, design D5).
 pub const VERSION: u8 = 6;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
@@ -116,6 +116,7 @@ mod kind {
     pub const LOAD_MODULE: u8 = 0x1e;
     pub const MODULES: u8 = 0x1f;
     pub const UNLOAD_MODULE: u8 = 0x20;
+    pub const MODULE_REQUESTS: u8 = 0x21;
     // Kernel to host.
     pub const HELLO: u8 = 0x80;
     pub const DONE: u8 = 0x81;
@@ -1159,6 +1160,21 @@ pub enum Request {
         version: Vec<u8>,
         kill: bool,
     },
+    /// Take the lockfiles cells asked for modules with (version 6, design
+    /// D5 of `add-cell-modules`): the kernel forgets them once replied,
+    /// and each asker may ask again. Replies [`Body::ModuleRequests`].
+    ModuleRequests,
+}
+
+/// A lockfile a cell asked for a module with, in a
+/// [`Body::ModuleRequests`] (version 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleRequest {
+    /// The kernel's number for it, which the cell was replied.
+    pub id: u32,
+    /// The asker, by the host's identifier.
+    pub cell: u32,
+    pub lockfile: Vec<u8>,
 }
 
 /// One module of the kernel's table, in a [`Body::Modules`] (version 6).
@@ -1437,6 +1453,7 @@ impl Request {
                 w.bytes(name).bytes(version).u8(*kill as u8);
                 kind::UNLOAD_MODULE
             }
+            Request::ModuleRequests => kind::MODULE_REQUESTS,
         };
         Ok(encode_frame_as(version, kind, id, &w.0))
     }
@@ -1676,6 +1693,7 @@ impl Request {
                 version: r.bytes()?,
                 kill: r.flag()?,
             },
+            kind::MODULE_REQUESTS => Request::ModuleRequests,
             _ => return Err(Error::UnknownKind),
         };
         Ok(request)
@@ -1802,6 +1820,8 @@ pub enum Body {
     Accels(Vec<AccelInfo>),
     /// The kernel's module table (version 6).
     Modules(Vec<ModuleInfo>),
+    /// Lockfiles cells asked for modules with (version 6).
+    ModuleRequests(Vec<ModuleRequest>),
 }
 
 /// A message, kernel to host.
@@ -1930,6 +1950,12 @@ impl Message {
                             w.list(&m.children, |w, c| {
                                 w.u32(*c);
                             });
+                        });
+                    }
+                    // Version 5 has none: its decoder refuses the tag.
+                    Body::ModuleRequests(asked) => {
+                        w.u8(11).list(asked, |w, m| {
+                            w.u32(m.id).u32(m.cell).bytes(&m.lockfile);
                         });
                     }
                     // Version 5 has none: its decoder refuses the tag.
@@ -2072,6 +2098,13 @@ impl Message {
                             unsigned: r.flag()?,
                             template: r.u32()?,
                             children: r.list(Reader::u32)?,
+                        })
+                    })?),
+                    11 if v6 => Body::ModuleRequests(r.list(|r| {
+                        Ok(ModuleRequest {
+                            id: r.u32()?,
+                            cell: r.u32()?,
+                            lockfile: r.bytes()?,
                         })
                     })?),
                     _ => return Err(Error::Malformed),

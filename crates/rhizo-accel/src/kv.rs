@@ -279,15 +279,20 @@ pub struct KvIndex<T> {
 
 impl<T> Default for KvIndex<T> {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> KvIndex<T> {
+    /// An empty index (a `const` one, for the kernel's global).
+    pub const fn new() -> Self {
         Self {
             keys: BTreeMap::new(),
             entries: BTreeMap::new(),
             next: 1,
         }
     }
-}
 
-impl<T> KvIndex<T> {
     /// The block of `domain` with these tokens after `parent`.
     pub fn find(
         &self,

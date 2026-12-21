@@ -28,6 +28,12 @@
 //! goes or when it is suspended (`ECANCELED`), and an approved add is
 //! checked again and made as any other.
 //!
+//! A cell may also ask the operator for a module the table lacks (design
+//! D5, task 3.2b): a `lockfile` request, kept until the host takes it
+//! (`module requests`), one per cell (`EBUSY`), its bytes counted against
+//! the cell's memory meanwhile, audited, and dropped when the cell ends or
+//! is suspended.
+//!
 //! A delta file (design D4, task 2.3) loads against the module its base
 //! digest names: its base page records share that module's template's
 //! frames, public since the module was loaded ([`Host::read_snapshot`]).
@@ -38,8 +44,9 @@ use alloc::string::String;
 use rhizo_cap::HOST;
 use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy, version_prefix};
 use rhizo_cap::{Egress, Error as CapError, Label, Limits, Rights, Spec};
+use rhizo_control::ModuleRequest;
 use rhizo_control::audit::Kind;
-use rhizo_control::cell::{Add, Approval, CellReply, Modules, allow, kernel};
+use rhizo_control::cell::{Add, Approval, CellReply, LOCKFILE_MAX, Modules, allow, kernel};
 use rhizo_fs::{Kept, Place};
 use rhizo_snapshot::FormatError;
 
@@ -75,15 +82,18 @@ struct Files {
 /// How long an add waits for its approver by default: 10 minutes.
 const WAIT_NS: u64 = 600_000_000_000;
 
-/// Adds waiting for their approver, and the cells receiving their
-/// children's (design D2): made at the first of either.
+/// Adds waiting for their approver, the cells receiving their children's
+/// (design D2), and the lockfiles cells asked for modules with (design
+/// D5): made at the first of any.
 #[derive(Debug)]
 pub(super) struct Approvals {
     /// Each cell receiving its children's requests, and the kernel's
     /// socket on the other end of its `approvals` channel.
     approvers: Vec<(u32, u32)>,
     pending: Vec<Pending>,
-    /// The number of the next approval request.
+    /// Lockfiles waiting for the host: each one's number, asker and bytes.
+    lockfiles: Vec<ModuleRequest>,
+    /// The number of the next approval request or lockfile.
     next: u32,
     /// How long an add waits, from when it asked.
     wait_ns: u64,
@@ -732,6 +742,7 @@ impl Host {
             Box::new(Approvals {
                 approvers: Vec::new(),
                 pending: Vec::new(),
+                lockfiles: Vec::new(),
                 next: 1,
                 wait_ns: WAIT_NS,
             })
@@ -785,11 +796,74 @@ impl Host {
         }
     }
 
+    /// Cell `by` asks the operator for a module with `lockfile` (design
+    /// D5): kept until the host takes it, its bytes counted against the
+    /// cell's memory meanwhile. Returns its number. Refused: `EINVAL` if
+    /// empty, `EMSGSIZE` past [`LOCKFILE_MAX`] bytes, `EBUSY` while the
+    /// cell has one kept, `ENOMEM` past its memory.
+    #[inline(never)]
+    pub(super) fn request_lockfile(&mut self, by: u32, lockfile: &[u8]) -> Result<u32, u16> {
+        match lockfile.len() {
+            0 => return Err(EINVAL),
+            n if n > LOCKFILE_MAX => return Err(EMSGSIZE),
+            _ => {}
+        }
+        if self
+            .approvals
+            .as_ref()
+            .is_some_and(|x| x.lockfiles.iter().any(|m| m.cell == by))
+        {
+            return Err(EBUSY);
+        }
+        if self.with_live(by, |l| l.frames.charge(lockfile.len() as u64)) != Some(true) {
+            return Err(ENOMEM);
+        }
+        let x = self.approvals_mut();
+        let id = x.next;
+        x.next = x.next.wrapping_add(1).max(1);
+        x.lockfiles.push(ModuleRequest {
+            id,
+            cell: by,
+            lockfile: lockfile.to_vec(),
+        });
+        let detail = alloc::format!(
+            "module request {id}: a lockfile of {} bytes",
+            lockfile.len()
+        );
+        crate::audit::record(Kind::ModuleRequested, by, 0, detail.as_bytes());
+        Ok(id)
+    }
+
+    /// The lockfiles cells asked for modules with, taken: the kernel
+    /// forgets them, gives their bytes back to their askers' memory, and
+    /// each asker may ask again.
+    #[cfg_attr(
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
+    )]
+    pub fn take_lockfiles(&mut self) -> Vec<ModuleRequest> {
+        let taken = self
+            .approvals
+            .as_mut()
+            .map_or(Vec::new(), |x| core::mem::take(&mut x.lockfiles));
+        for m in &taken {
+            self.with_live(m.cell, |l| l.frames.credit(m.lockfile.len() as u64));
+        }
+        taken
+    }
+
     /// Cell `id` ended or was suspended: its waiting add is refused
     /// (`ECANCELED`), and so are those it was to approve, whose channel
-    /// goes.
+    /// goes; its lockfile is dropped.
     #[cold]
     pub(super) fn approvals_left(&mut self, id: u32) {
+        let mine = self.approvals.as_mut().and_then(|x| {
+            let at = x.lockfiles.iter().position(|m| m.cell == id)?;
+            Some(x.lockfiles.swap_remove(at))
+        });
+        if let Some(m) = mine {
+            self.with_live(id, |l| l.frames.credit(m.lockfile.len() as u64));
+        }
         while let Some(p) = self.take_pending(|p| p.cell == id || p.approver == id) {
             audit(
                 Kind::Refused,

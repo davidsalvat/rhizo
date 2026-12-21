@@ -83,10 +83,13 @@ pub enum Kind {
     /// A module the host dropped from the table, and the children it
     /// ended (design D4a).
     ModuleUnloaded = 31,
+    /// A cell asked the operator for a new module with a lockfile: its
+    /// number and size (version 6, design D5 of `add-cell-modules`).
+    ModuleRequested = 32,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 22] = [
+    pub const ALL: [Kind; 23] = [
         Kind::Egress,
         Kind::Scope,
         Kind::Tree,
@@ -109,6 +112,7 @@ impl Kind {
         Kind::Delegated,
         Kind::ModuleLoaded,
         Kind::ModuleUnloaded,
+        Kind::ModuleRequested,
     ];
 
     /// Whether it is a refusal (these fold).
@@ -145,6 +149,7 @@ impl Kind {
             Kind::Delegated => "delegated",
             Kind::ModuleLoaded => "module-loaded",
             Kind::ModuleUnloaded => "module-unloaded",
+            Kind::ModuleRequested => "module-requested",
         }
     }
 
