@@ -18,7 +18,7 @@
 
 ## 3. Benchmarks
 
-- [ ] 3.1 `cell.suspend_p90_us`, `cell.suspend_diff_us`, `cell.suspend_diff_bytes` and the held `cell.snapshot_bytes` (D8), with baselines and the figures the change moves rebased with their justification, `laptop.memory_bytes` and the density metrics not worse; verify `cargo xtask bench --icount-only --check` on both architectures
+- [x] 3.1 `cell.suspend_p90_us`, `cell.suspend_diff_us`, `cell.suspend_diff_bytes` and the held `cell.snapshot_bytes` (D8), with baselines and the figures the change moves rebased with their justification, `laptop.memory_bytes` and the density metrics not worse; verify `cargo xtask bench --icount-only --check` on both architectures
 - [x] 3.2 `cargo xtask compare`: Rhizo's `suspend_diff_us` and `diff_bytes`, the held `snapshot_bytes`; verify `cargo test -p xtask` (the parser and the table)
 
 ## 4. Comparison
