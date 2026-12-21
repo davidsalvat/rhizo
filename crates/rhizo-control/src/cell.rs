@@ -35,6 +35,7 @@ mod kind {
     pub const ADD: u8 = 0x27;
     pub const APPROVALS: u8 = 0x28;
     pub const ANSWER: u8 = 0x29;
+    pub const LOCKFILE: u8 = 0x2a;
     pub const APPROVAL: u8 = 0x30;
     pub const DONE: u8 = 0x81;
     pub const FAILED: u8 = 0x82;
@@ -61,6 +62,10 @@ pub mod kernel {
     /// Every right of a kernel endpoint.
     pub const ALL: u8 = SPAWN | CHANNEL | DERIVE | REVOKE | NARROW | MODULES;
 }
+
+/// Most bytes of a lockfile a cell asks for a module with
+/// ([`CellRequest::Lockfile`], design D5 of `add-cell-modules`).
+pub const LOCKFILE_MAX: usize = 16 << 10;
 
 /// Most handles one message carries (the channels' bound, design D10): a
 /// request names a handle by its position among them, below this.
@@ -236,6 +241,10 @@ pub enum CellRequest {
     Approvals,
     /// Approve or deny the [`Approval`] `id` the cell received.
     Answer { id: u32, approve: bool },
+    /// Ask the operator for a new module: a lockfile of at most
+    /// [`LOCKFILE_MAX`] bytes, kept by the kernel until the host takes it
+    /// (design D5 of `add-cell-modules`); replies the request's number.
+    Lockfile(Vec<u8>),
 }
 
 /// An add waiting for its approver (design D2 of `add-cell-modules`),
@@ -305,7 +314,7 @@ impl CellRequest {
             CellRequest::Narrow { .. }
             | CellRequest::Reparent { .. }
             | CellRequest::Promote { .. } => kernel::NARROW,
-            CellRequest::Add(_) => kernel::MODULES,
+            CellRequest::Add(_) | CellRequest::Lockfile(_) => kernel::MODULES,
             CellRequest::Approvals | CellRequest::Answer { .. } => kernel::SPAWN,
         }
     }
@@ -405,6 +414,10 @@ impl CellRequest {
             CellRequest::Answer { id, approve } => {
                 w.u32(*id).u8(*approve as u8);
                 kind::ANSWER
+            }
+            CellRequest::Lockfile(lockfile) => {
+                w.bytes(lockfile);
+                kind::LOCKFILE
             }
         };
         super::encode_frame(kind, id, &w.0)
@@ -592,6 +605,7 @@ fn read(kind: u8, r: &mut Reader<'_>) -> Result<CellRequest, Error> {
             id: r.u32()?,
             approve: r.flag()?,
         },
+        kind::LOCKFILE => CellRequest::Lockfile(r.bytes()?),
         _ => return Err(Error::UnknownKind),
     })
 }

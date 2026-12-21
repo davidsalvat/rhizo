@@ -1738,6 +1738,9 @@ struct ModulesPart<'a> {
     started: &'a dyn Fn(String) -> String,
     /// The run's files, the trust directory among them.
     files: &'a Path,
+    /// `rhizo` and the VM's state, to follow a cell's output.
+    rhizo: &'a Path,
+    state: &'a Path,
 }
 
 /// A module file (task 2.1 of `add-cell-modules`): `snapshot`, then the
@@ -1763,8 +1766,9 @@ fn module_file(snapshot: &[u8], name: &str, egress: &str, min: &str) -> Vec<u8> 
 /// lists, `rhizo approve` makes and `rhizo deny` refuses the second,
 /// both in the audit log (moved from task 1.3); an agent delegating a
 /// policy to its module, which `rhizo ps --tree` shows on the module
-/// (moved from 1.3a); and `module unload --kill` ending the module's
-/// child.
+/// (moved from 1.3a); `module unload --kill` ending the module's child;
+/// and an agent's lockfile, which `module request` takes and shows (task
+/// 3.2b).
 fn modules_part(p: &ModulesPart) -> Result {
     let ModulesPart {
         ok,
@@ -1772,6 +1776,8 @@ fn modules_part(p: &ModulesPart) -> Result {
         refused_with,
         started,
         files,
+        rhizo,
+        state,
     } = *p;
     let wait = |what: &str, expected: &str, words: &[&str], seen: &dyn Fn(&str) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -1973,6 +1979,70 @@ fn modules_part(p: &ModulesPart) -> Result {
         ok(&["kill", cell, "--tree"])?;
     }
     ok(&["module", "unload", "coder"])?;
+    // An agent asks the operator for a module with a lockfile (task
+    // 3.2b): `module request` takes and shows it, after which the agent
+    // asks again, and the second shows beside the first, kept on the host.
+    let asker = started(ok(&[
+        "run",
+        "asker",
+        "--detach",
+        "--modules",
+        &at("root.toml"),
+        "--mem",
+        "64M",
+        "--sockets",
+        "64",
+        "--cells",
+        "4",
+        "--",
+        "lockfile",
+    ])?);
+    // Its refusals and its first request answered before the host takes
+    // anything.
+    let attached = std::cell::RefCell::new(String::new());
+    let mut follow = Chat::start(rhizo, state, &["attach", &asker], &attached)?;
+    let first = follow.until("done");
+    must(
+        first.as_ref().is_ok_and(|out| {
+            out.contains("big 90\nempty 22\nrequest 0 ") && out.ends_with("\nagain 16\ndone\n")
+        }),
+        "the kernel keeps one lockfile per cell, at most 16 KiB and not empty",
+        "`big 90`, `empty 22`, `request 0 N`, `again 16`, then `done`",
+    )?;
+    let shown = |out: &str, n: usize| {
+        out.matches(&format!(" from cell {asker} (39 bytes, "))
+            .count()
+            == n
+            && out.contains("\n  rhizo-demo==1.0 \\\n      --hash=sha256:00\n")
+    };
+    let out = ok(&["module", "request"])?;
+    must(
+        shown(&out, 1) && out.ends_with("1 new, 1 waiting\n"),
+        "`rhizo module request` takes the agent's lockfile from the kernel and shows it",
+        &format!(
+            "`request N from cell {asker} (39 bytes, ...)`, the lockfile and `1 new, 1 waiting`"
+        ),
+    )?;
+    let again = follow.until("after 0 ");
+    must(
+        again.is_ok(),
+        "the agent asks again once its lockfile was taken",
+        "`after 0 M`",
+    )?;
+    wait(
+        "the second request shows beside the first, kept on the host",
+        "two requests from the agent, `2 waiting`",
+        &["module", "request"],
+        &|out| shown(out, 2) && out.ends_with("2 waiting\n"),
+    )?;
+    ok(&["kill", &asker])?;
+    let _ = follow.finish();
+    wait(
+        "the audit log records the module requests",
+        "`module-requested` lines for the agent",
+        &["audit", "tail", "--kind", "module-requested"],
+        &|out| out.matches("a lockfile of 39 bytes").count() == 2,
+    )?;
     wait(
         "the audit log records the modules loaded and unloaded",
         "`module-loaded` and `module-unloaded` lines",
@@ -2425,6 +2495,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             refused_with: &refused_with,
             started: &started,
             files: &files,
+            rhizo,
+            state: &state,
         })?;
         ok(&["policy", &agent, "--egress", "tcp:10.0.2.2:9"])?;
         ok(&[
@@ -3682,15 +3754,19 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         .collect();
     left.sort();
     // The audit log outlives every VM (design D18 of `add-cell-hierarchy`),
-    // and so do the package proxy's log and cache once `module build` ran
-    // it (design D5a): with CPython built.
+    // and so do the lockfiles `module request` took (design D5), and the
+    // package proxy's log and cache once `module build` ran it (design
+    // D5a): with CPython built.
     let kept = match crate::cpython::root().join("usr/bin/python3").exists() {
-        true => &["audit", "console.log", "proxy"][..],
-        false => &["audit", "console.log"][..],
+        true => &["audit", "console.log", "proxy", "requests"][..],
+        false => &["audit", "console.log", "requests"][..],
     };
     must(
         left == kept,
-        &format!("`rhizo down` leaves only the logs and the proxy's cache, not {left:?}"),
+        &format!(
+            "`rhizo down` leaves only the logs, the lockfiles taken and the proxy's cache, \
+             not {left:?}"
+        ),
         &format!("{kept:?}"),
     )?;
     let _ = std::fs::remove_dir_all(&state);

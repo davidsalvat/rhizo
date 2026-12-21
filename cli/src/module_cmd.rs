@@ -8,7 +8,7 @@ use crate::client::Client;
 use crate::keys::{self, Paths, Signer};
 use crate::module::{self, Signature, Trust, Value};
 use crate::state::Dir;
-use rhizo_control::{Body, ModuleInfo, Placement, Request};
+use rhizo_control::{Body, ModuleInfo, ModuleRequest, Placement, Request};
 use std::path::{Path, PathBuf};
 
 /// How soon a key's end counts as about to expire for `module check`.
@@ -42,7 +42,51 @@ pub fn run(dir: &Dir, command: Module) -> Result<(), String> {
         Module::Approve { file, key } => {
             crate::review::approve(&dir.0, &paths, &file, key.as_deref())
         }
+        Module::Request => {
+            let taken = match Client::connect(dir)?.call(&Request::ModuleRequests)?.body {
+                Body::ModuleRequests(taken) => taken,
+                other => return Err(format!("unexpected reply {other:?}")),
+            };
+            print!("{}", requests(&dir.0.join("requests"), &taken)?);
+            Ok(())
+        }
     }
+}
+
+/// `rhizo module request` (task 3.2b, design D5): the lockfiles `taken`
+/// from the kernel, which forgot them, saved in `saved` as
+/// `<number>-cell<asker>.lock`, then every lockfile saved there, for
+/// people: the operator builds one with `rhizo module build`, and removes
+/// its file once dealt with.
+pub fn requests(saved: &Path, taken: &[ModuleRequest]) -> Result<String, String> {
+    let at = |e: std::io::Error| format!("{}: {e}", saved.display());
+    std::fs::create_dir_all(saved).map_err(at)?;
+    for m in taken {
+        let path = saved.join(format!("{}-cell{}.lock", m.id, m.cell));
+        std::fs::write(&path, &m.lockfile).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(saved)
+        .map_err(at)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "lock"))
+        .collect();
+    files.sort();
+    let mut out = String::new();
+    for path in &files {
+        let text = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        let (id, cell) = name.split_once("-cell").unwrap_or((&name, "?"));
+        out += &format!(
+            "request {id} from cell {cell} ({} bytes, {}):\n",
+            text.len(),
+            path.display()
+        );
+        for line in String::from_utf8_lossy(&text).lines() {
+            out += &format!("  {line}\n");
+        }
+    }
+    out += &format!("{} new, {} waiting\n", taken.len(), files.len());
+    Ok(out)
 }
 
 /// The kernel's module table.
@@ -280,6 +324,40 @@ mod tests {
     use super::*;
     use crate::module::ModuleFile;
     use crate::module::tests::{NOW, manifest, pair, sign, trust};
+
+    /// `module request` saves the lockfiles taken from the kernel, which
+    /// forgot them, and shows every one saved, new or from before, with
+    /// its number, asker and size.
+    #[test]
+    fn module_requests_are_saved_and_shown() {
+        let dir = std::env::temp_dir().join(format!("rhizo-requests-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ask = |id, cell, text: &str| ModuleRequest {
+            id,
+            cell,
+            lockfile: text.as_bytes().to_vec(),
+        };
+        let first = [ask(3, 9, "demo==1.0 \\\n    --hash=sha256:00\n")];
+        let out = requests(&dir, &first).unwrap();
+        assert!(
+            out.starts_with("request 3 from cell 9 (33 bytes, "),
+            "{out}"
+        );
+        assert!(
+            out.contains("\n  demo==1.0 \\\n      --hash=sha256:00\n"),
+            "{out}"
+        );
+        assert!(out.ends_with("1 new, 1 waiting\n"), "{out}");
+        let out = requests(&dir, &[ask(4, 12, "x==2\n")]).unwrap();
+        assert!(
+            out.contains("request 3 from cell 9")
+                && out.contains("request 4 from cell 12 (5 bytes"),
+            "{out}"
+        );
+        assert!(out.ends_with("1 new, 2 waiting\n"), "{out}");
+        assert_eq!(std::fs::read(dir.join("4-cell12.lock")).unwrap(), b"x==2\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Spec `control-plane`, "Revoking a loaded module" (task 2.2, design
     /// D4a): `module check` names a loaded module whose digest is revoked,

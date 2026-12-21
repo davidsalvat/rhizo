@@ -600,7 +600,8 @@ impl Server {
             | Request::Accels
             | Request::LoadModule { .. }
             | Request::Modules
-            | Request::UnloadModule { .. } => {
+            | Request::UnloadModule { .. }
+            | Request::ModuleRequests => {
                 return Err((
                     Error::Denied,
                     String::from("not for a client scoped to a subtree"),

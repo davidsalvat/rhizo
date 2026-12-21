@@ -194,6 +194,26 @@ fail the build, naming the project.
 - **WHEN** a builder installs from a lockfile and also connects to the model endpoint and to another address
 - **THEN** both connections fail with `EACCES`, and a wheel whose hash differs from the lockfile fails the build
 
+### Requirement: An agent asks for a new module
+A cell SHALL ask the operator for a module by sending a lockfile on its
+kernel endpoint, with the `modules` right. The kernel SHALL reply its
+number, count its bytes against the cell's memory, audit it, and keep it
+until the host takes it with `rhizo module request`. The lockfile SHALL
+NOT start a build: only the operator builds from it.
+
+#### Scenario: Lockfile to the operator
+- **WHEN** an agent sends a lockfile, and `rhizo module request` runs
+- **THEN** it shows the lockfile, the audit log records it, and the agent may then ask again
+
+### Requirement: Lockfile request bounds
+A cell SHALL have at most one lockfile kept (`EBUSY`). An empty lockfile
+SHALL be refused with `EINVAL` and one past 16 KiB with `EMSGSIZE`. A
+kept lockfile SHALL be dropped when its cell ends or is suspended.
+
+#### Scenario: Refused lockfiles
+- **WHEN** an agent sends a lockfile and another at once, an empty one, and one of 16 KiB and a byte
+- **THEN** only the first is kept, and the others are refused with `EBUSY`, `EINVAL` and `EMSGSIZE`
+
 ### Requirement: Reproducible module trees
 Two builds from the same lockfile and base SHALL give the same installed
 tree digest, and `rhizo module build --twice` SHALL refuse to go on when
