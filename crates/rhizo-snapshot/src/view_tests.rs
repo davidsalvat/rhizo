@@ -195,7 +195,7 @@ fn forged_views_are_refused() {
 /// Spec `snapshots`, "Snapshot upgrades" (design D20): a file a version-12
 /// kernel saved (a cell holding every kind of handle of version 12),
 /// recorded in `tests/data`, upgrades to bytes that differ only in the
-/// version: it holds no view. Read directly it is refused, being older
+/// version and the `cpu` part version 18 adds: it holds no view. Read directly it is refused, being older
 /// than the previous version (version 14 made the kernel read 13 and 14
 /// only, D20).
 #[test]
@@ -203,12 +203,7 @@ fn version_12_file_upgrades_without_views() {
     let v12 = include_bytes!("../tests/data/version-12.rhz").to_vec();
     assert_eq!(u32::from_le_bytes(v12[8..12].try_into().unwrap()), 12);
     let upgraded = upgrade(v12.clone(), crc32c).unwrap();
-    assert_eq!(upgraded.len(), v12.len());
-    assert_eq!(upgraded[..8], v12[..8]);
-    assert_eq!(
-        upgraded[12..upgraded.len() - CHECKSUM],
-        v12[12..v12.len() - CHECKSUM]
-    );
+    super::cpu_tests::only_cpu_added(&v12, &upgraded);
     assert_eq!(
         u32::from_le_bytes(upgraded[8..12].try_into().unwrap()),
         VERSION

@@ -111,7 +111,7 @@ fn accel_section_round_trip() {
 /// Spec `snapshots`, "Snapshot upgrades" (design D20): a file a version-14
 /// kernel saved (a cell with a file, handles of every kind and a module
 /// policy), recorded in `tests/data`, upgrades to bytes that differ only
-/// in the version: it has no session, and everything else reads as it
+/// in the version and the `cpu` part version 18 adds: it has no session, and everything else reads as it
 /// was. Read directly it is refused, being older than the previous
 /// version (version 16 made the kernel read 15 and 16 only, D20; version
 /// 17, 16 and 17). A
@@ -122,12 +122,7 @@ fn version_14_has_no_sessions() {
     let v14 = include_bytes!("../tests/data/version-14.rhz").to_vec();
     assert_eq!(u32::from_le_bytes(v14[8..12].try_into().unwrap()), 14);
     let upgraded = upgrade(v14.clone(), crc32c).unwrap();
-    assert_eq!(upgraded.len(), v14.len());
-    assert_eq!(upgraded[..8], v14[..8]);
-    assert_eq!(
-        upgraded[12..upgraded.len() - CHECKSUM],
-        v14[12..v14.len() - CHECKSUM]
-    );
+    super::cpu_tests::only_cpu_added(&v14, &upgraded);
     assert_eq!(
         u32::from_le_bytes(upgraded[8..12].try_into().unwrap()),
         VERSION
@@ -444,30 +439,29 @@ proptest! {
 
 /// Spec `snapshots`, "Snapshot upgrades" (design D20): a file a version-16
 /// kernel saved (a cell with a file, handles of every kind, two model
-/// sessions and a module policy), recorded in `tests/data`, reads as its
-/// upgrade, which changes only the version: its sessions have no turn or
-/// answer waiting, and everything else reads as it was. A version-15 file
-/// goes through both steps; a damaged version-16 file is refused before
-/// conversion.
+/// sessions and a module policy), recorded in `tests/data`, upgrades to
+/// bytes that differ only in the version and the `cpu` part version 18
+/// adds: its sessions have no turn or answer waiting, and everything else
+/// reads as it was. Read directly it is refused, being older than the
+/// previous version (version 18 made the kernel read 17 and 18 only,
+/// D20). A version-15 file goes through every step; a damaged version-16
+/// file is refused before conversion.
 #[test]
 fn version_16_has_no_session_queues() {
     let v16 = include_bytes!("../tests/data/version-16.rhz").to_vec();
-    assert_eq!(u32::from_le_bytes(v16[8..12].try_into().unwrap()), PREVIOUS);
+    assert_eq!(u32::from_le_bytes(v16[8..12].try_into().unwrap()), 16);
     let upgraded = upgrade(v16.clone(), crc32c).unwrap();
-    assert_eq!(upgraded.len(), v16.len());
-    assert_eq!(upgraded[..8], v16[..8]);
-    assert_eq!(
-        upgraded[12..upgraded.len() - CHECKSUM],
-        v16[12..v16.len() - CHECKSUM]
-    );
+    super::cpu_tests::only_cpu_added(&v16, &upgraded);
     assert_eq!(
         u32::from_le_bytes(upgraded[8..12].try_into().unwrap()),
         VERSION
     );
     assert_eq!(upgrade_file(v16.clone(), crc32c), Ok(upgraded.clone()));
-    let direct = Snapshot::from_bytes(v16.clone(), Machine::Aarch64, crc32c).unwrap();
+    assert_eq!(
+        Snapshot::from_bytes(v16.clone(), Machine::Aarch64, crc32c),
+        Err(FormatError::Version(16))
+    );
     let via = Snapshot::from_bytes(upgraded, Machine::Aarch64, crc32c).unwrap();
-    assert_eq!(direct, via, "reading version 16 is its upgrade");
     let h = via.handles();
     assert_eq!(h, two_sessions());
     assert!(

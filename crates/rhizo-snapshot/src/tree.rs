@@ -2,7 +2,8 @@
 //! `add-cell-hierarchy`): a cell's place in the cell tree, its policies and
 //! what tells its copies apart; since version 14, its module policy
 //! (design D7 of `add-cell-modules`); since version 16, in a delta file,
-//! the digest of its base module (design D4 there).
+//! the digest of its base module (design D4 there); since version 18,
+//! last, the cell's CPU profile (design D4 of `add-cpu-profile`).
 //!
 //! ```text
 //! fixed    memory u64, CPU ns u64, sockets u32, descendants u32 (limits);
@@ -30,6 +31,9 @@
 //!          bytes and the version prefix's
 //! base     (version 16, base 1 only) the BLAKE2b-512 digest of the base
 //!          module's file                                   (64 bytes)
+//! cpu      (version 18) profile u8 (0 host, 1 baseline), recorded u8 (0:
+//!          unrecorded, 1: the words below), 6 zero bytes, feature words
+//!          [u32; 8] (zero when unrecorded)                 (40 bytes)
 //! ```
 //!
 //! A version-13 section has zeros where version 14 puts the module
@@ -37,12 +41,14 @@
 //! empty policy has one encoding, kind 0. A version-15 section has a zero
 //! where version 16 marks a base: it names none. A base is only ever in a
 //! file: a snapshot decoded from one has loaded its base pages and keeps
-//! no base, and [`encode`] writes none.
+//! no base, and [`encode`] writes none. The `cpu` part has one encoding
+//! per profile; it is always the section's last 40 bytes.
 
 use alloc::vec::Vec;
 use rhizo_cap::limits::{LABEL_MAX, MODULE_ENTRIES_MAX, RULES_MAX, WEIGHT_MAX, WEIGHT_MIN};
 use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy};
 use rhizo_cap::{Egress, Label, Limits, OnParentEnd, Proto, Rule, Spec};
+use rhizo_cell::cpu::{Features, Name, Seen, WORDS};
 use rhizo_cell::space::WxRanges;
 
 /// Bytes of the section's fixed part.
@@ -57,13 +63,15 @@ const UNSIGNED: u8 = 4;
 /// Where the fixed part marks a base digest, and the digest's bytes.
 const BASE_AT: usize = 63;
 pub(crate) const DIGEST: usize = 64;
+/// Bytes of the `cpu` part, last.
+pub(crate) const CPU: usize = 8 + 4 * WORDS;
 
 /// The most bytes a section without a module policy takes, its length
 /// included: every rule of an egress policy and a ceiling, the longest
 /// label and every wipe range. Every capture keeps this room, so that
 /// recording a node's policies rewrites the section in place.
 pub(crate) const ROOM: usize =
-    8 + FIXED + 2 * RULES_MAX * RULE + LABEL_MAX + rhizo_cell::space::MAX_WX_RANGES * 16;
+    8 + FIXED + 2 * RULES_MAX * RULE + LABEL_MAX + rhizo_cell::space::MAX_WX_RANGES * 16 + CPU;
 
 /// The most bytes a section takes: [`ROOM`] and the most module entries,
 /// with the longest labels.
@@ -85,6 +93,10 @@ pub struct TreeState {
     pub exposed: bool,
     /// Its `MADV_WIPEONFORK` ranges.
     pub wiped: Vec<(u64, u64)>,
+    /// Its CPU profile, with the feature words it was allowed to see when
+    /// recorded (`None`: unrecorded, a file of version 17 or a capture
+    /// the kernel has not resolved yet).
+    pub cpu: Seen,
 }
 
 fn proto_byte(p: Proto) -> u8 {
@@ -120,7 +132,8 @@ pub(crate) fn encode(t: &TreeState, out: &mut Vec<u8>) {
             BUDGET + entries.len() * ENTRY + labels
         }
     };
-    let len = FIXED + (er.len() + cr.len()) * RULE + label.len() + t.wiped.len() * 16 + module_len;
+    let len =
+        FIXED + (er.len() + cr.len()) * RULE + label.len() + t.wiped.len() * 16 + module_len + CPU;
     // Exactly: a snapshot's bytes grow only past [`ROOM`], by what the
     // module policy needs, never to twice their size.
     out.reserve_exact(8 + len);
@@ -157,9 +170,64 @@ pub(crate) fn encode(t: &TreeState, out: &mut Vec<u8>) {
         out.extend_from_slice(&start.to_le_bytes());
         out.extend_from_slice(&end.to_le_bytes());
     }
-    if m.is_empty() {
-        return;
+    if !m.is_empty() {
+        encode_modules(m, out);
     }
+    out.extend_from_slice(&cpu_part(t.cpu));
+}
+
+/// The `cpu` part of `cpu`.
+fn cpu_part(cpu: Seen) -> [u8; CPU] {
+    let mut b = [0; CPU];
+    b[0] = cpu.name as u8;
+    if let Some(f) = cpu.features {
+        b[1] = 1;
+        for (w, out) in f.0.iter().zip(b[8..].chunks_exact_mut(4)) {
+            out.copy_from_slice(&w.to_le_bytes());
+        }
+    }
+    b
+}
+
+/// The profile a `cpu` part holds; `None` if it is malformed.
+fn decode_cpu(b: &[u8; CPU]) -> Option<Seen> {
+    let name = Name::from_u8(b[0])?;
+    let mut words = [0; WORDS];
+    for (w, at) in words.iter_mut().zip(b[8..].chunks_exact(4)) {
+        *w = u32::from_le_bytes([at[0], at[1], at[2], at[3]]);
+    }
+    let features = match b[1] {
+        0 if words == [0; WORDS] => None,
+        1 => Some(Features(words)),
+        _ => return None,
+    };
+    (b[2..8] == [0; 6]).then_some(Seen { name, features })
+}
+
+/// The CPU profile of a section already validated, read in place from
+/// its last bytes.
+pub(crate) fn cpu(b: &[u8]) -> Seen {
+    b.last_chunk().and_then(decode_cpu).unwrap_or_default()
+}
+
+/// The CPU profile's name in a section already validated that ends `b`,
+/// read from its one byte (`Host` if `b` is too short).
+pub(crate) fn cpu_name(b: &[u8]) -> Name {
+    b.len()
+        .checked_sub(CPU)
+        .and_then(|at| Name::from_u8(b[at]))
+        .unwrap_or_default()
+}
+
+/// Records `cpu` in the section that ends `bytes`, in place.
+pub(crate) fn set_cpu(bytes: &mut [u8], cpu: Seen) {
+    if let Some(last) = bytes.last_chunk_mut::<CPU>() {
+        *last = cpu_part(cpu);
+    }
+}
+
+fn encode_modules(m: &Policy, out: &mut Vec<u8>) {
+    let entries = m.entries();
     let b = m.budget();
     out.extend_from_slice(&b.children.to_le_bytes());
     out.extend_from_slice(&b.sockets.to_le_bytes());
@@ -321,11 +389,12 @@ pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
         || !(WEIGHT_MIN..=WEIGHT_MAX).contains(&weight)
         || label_len > LABEL_MAX
         || b[BASE_AT] > 1
-        || b.len() < len + b[BASE_AT] as usize * DIGEST
+        || b.len() < len + b[BASE_AT] as usize * DIGEST + CPU
     {
         return None;
     }
-    let end = b.len() - b[BASE_AT] as usize * DIGEST;
+    let cpu = decode_cpu(b.last_chunk()?)?;
+    let end = b.len() - b[BASE_AT] as usize * DIGEST - CPU;
     let mut at = FIXED;
     let egress = decode_egress(ek, &b[at..at + en * RULE])?;
     at += en * RULE;
@@ -363,6 +432,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
         generation: u64_at(24),
         exposed: exposed == 1,
         wiped: ranges,
+        cpu,
     })
 }
 
@@ -370,7 +440,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
 /// length) names, if any.
 pub(crate) fn base(b: &[u8]) -> Option<[u8; DIGEST]> {
     match b.get(BASE_AT) {
-        Some(1) => b.last_chunk().copied(),
+        Some(1) => b[..b.len() - CPU].last_chunk().copied(),
         _ => None,
     }
 }
@@ -381,7 +451,8 @@ pub(crate) fn add_base(section: &mut Vec<u8>, digest: &[u8; DIGEST]) {
     let len = u64::from_le_bytes(section[..8].try_into().unwrap_or([0; 8])) + DIGEST as u64;
     section[..8].copy_from_slice(&len.to_le_bytes());
     section[8 + BASE_AT] = 1;
-    section.extend_from_slice(digest);
+    let at = section.len() - CPU;
+    section.splice(at..at, digest.iter().copied());
 }
 
 /// Drops the base digest from the section that starts at `at` and ends
@@ -390,5 +461,6 @@ pub(crate) fn drop_base(bytes: &mut Vec<u8>, at: usize) {
     let len = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8])) - DIGEST as u64;
     bytes[at..at + 8].copy_from_slice(&len.to_le_bytes());
     bytes[at + 8 + BASE_AT] = 0;
-    bytes.truncate(bytes.len() - DIGEST);
+    let end = bytes.len() - CPU;
+    bytes.drain(end - DIGEST..end);
 }

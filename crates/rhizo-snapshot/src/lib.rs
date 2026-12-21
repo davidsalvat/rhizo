@@ -45,10 +45,11 @@
 //!          its policies, copy generation, sticky bit and wipe ranges
 //!          ([`TreeState`], laid out in `tree.rs`; version 14: the module
 //!          policy; version 16: the BLAKE2b-512 digest of the base module's
-//!          file, last, in a file with base page records); always last
+//!          file, in a file with base page records; version 18: the
+//!          CPU profile and the features it allowed, last); always last
 //! ```
 //!
-//! This code writes version 17 and reads version 16 too, through
+//! This code writes version 18 and reads version 17 too, through
 //! [`upgrade`], which also converts older versions one step at a time
 //! (design D20 of `add-cell-hierarchy`), each step giving the new fields
 //! their safest values: version 10 to 11 the safest tree section (egress
@@ -63,7 +64,9 @@
 //! where version 16 marks base page records and a base digest), version
 //! 16 to 17 no message waiting on a model session (a version-16 handles
 //! section ends after its sessions, as a version-17 one whose sessions
-//! have none does). The kernel reads only the current and the previous version; `rhizo
+//! have none does), version 17 to 18 the `host` profile with its
+//! features unrecorded (what a version-17 cell saw is in no file; it
+//! loads as before, and its next capture records them). The kernel reads only the current and the previous version; `rhizo
 //! snapshot upgrade` converts older files.
 //!
 //! A delta file (version 16, design D4 of `add-cell-modules`) records the
@@ -118,10 +121,10 @@ const MAGIC: &[u8; 8] = b"RHZSNAP1";
 /// the cell a value its source cannot have seen.
 pub const UNKNOWN_GENERATION: u64 = u64::MAX;
 /// Format version written by this code.
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 18;
 /// The version before it, which the kernel also reads (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u32 = 16;
+pub const PREVIOUS: u32 = 17;
 /// The oldest version [`upgrade`] converts, one version at a time.
 pub const OLDEST: u32 = 10;
 const HEADER: usize = 24;
@@ -453,6 +456,12 @@ impl Snapshot {
                 generation: cell.generation,
                 exposed: cell.exposed,
                 wiped: wx.wiped().to_vec(),
+                // Unrecorded until the kernel, which holds what the
+                // profile shows, records it (`set_cpu`).
+                cpu: rhizo_cell::cpu::Seen {
+                    name: cell.cpu.name,
+                    features: None,
+                },
             },
             &mut tree,
         );
@@ -1204,6 +1213,7 @@ impl Snapshot {
             generation: UNKNOWN_GENERATION,
             exposed: true,
             wiped: Vec::new(),
+            cpu: rhizo_cell::cpu::Seen::default(),
         })
     }
 
@@ -1219,6 +1229,26 @@ impl Snapshot {
         // module policy; a module policy grows it by what it needs.
         self.bytes.truncate(self.tree_at());
         tree::encode(&state, &mut self.bytes);
+    }
+
+    /// The cell's CPU profile, with the features it was allowed to see
+    /// when recorded (format version 18, design D4 of `add-cpu-profile`),
+    /// read in place.
+    pub fn cpu(&self) -> rhizo_cell::cpu::Seen {
+        tree::cpu(&self.bytes[self.tree_at()..])
+    }
+
+    /// The name of the cell's CPU profile alone, read from one byte: what
+    /// a resume on the host that took the snapshot needs.
+    pub fn cpu_name(&self) -> rhizo_cell::cpu::Name {
+        tree::cpu_name(&self.bytes)
+    }
+
+    /// Records `cpu`, the cell's profile resolved against this host, in
+    /// place of the unrecorded one [`capture`](Self::capture) wrote. The
+    /// section is last and its `cpu` part fixed: nothing moves.
+    pub fn set_cpu(&mut self, cpu: rhizo_cell::cpu::Seen) {
+        tree::set_cpu(&mut self.bytes, cpu);
     }
 
     /// What a cell loaded from these bytes may have under a parent whose
@@ -1448,6 +1478,9 @@ impl Snapshot {
             cpu_ns: s.cpu_ns,
             generation,
             exposed,
+            // The kernel, which holds what profiles show, sets the profile
+            // the snapshot records once it checks this host can keep it
+            // ([`cpu`](Self::cpu)).
             cpu: rhizo_cell::cpu::Profile::HOST,
         }
     }
@@ -1490,7 +1523,8 @@ pub fn upgrade_file(bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError>
 /// needs (magic, version, checksum, the counts and lengths that place the
 /// sections); [`Snapshot::from_bytes`] checks the rest. Each step gives the
 /// fields it adds their safest values ([`from_10`], [`from_11`],
-/// [`from_12`], [`from_13`], [`from_14`], [`from_15`], [`from_16`]).
+/// [`from_12`], [`from_13`], [`from_14`], [`from_15`], [`from_16`],
+/// [`from_17`]).
 /// Deterministic: the same file always converts to the same bytes.
 pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> {
     if bytes.len() < HEADER + STATE + CHECKSUM {
@@ -1521,7 +1555,8 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
             13 => from_13(&bytes),
             14 => from_14(&bytes),
             15 => from_15(&bytes),
-            _ => from_16(&bytes),
+            16 => from_16(&bytes),
+            _ => from_17(&mut bytes)?,
         }
         version += 1;
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
@@ -1535,6 +1570,7 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
 /// tree section, the limits of its quotas, egress and ceiling `none`, no
 /// CPU set, an unknown number and generation, the sticky bit set.
 fn from_10(bytes: &mut Vec<u8>) {
+    let at = bytes.len();
     let w = |i: usize| u64_at(bytes, HEADER + i * 8);
     let quota = Quota {
         memory: w(4),
@@ -1552,9 +1588,14 @@ fn from_10(bytes: &mut Vec<u8>) {
             generation: UNKNOWN_GENERATION,
             exposed: true,
             wiped: Vec::new(),
+            cpu: rhizo_cell::cpu::Seen::default(),
         },
         bytes,
     );
+    // A version-11 section ends before the `cpu` part ([`from_17`] adds it).
+    let len = u64_at(bytes, at) - tree::CPU as u64;
+    bytes[at..at + 8].copy_from_slice(&len.to_le_bytes());
+    bytes.truncate(bytes.len() - tree::CPU);
 }
 
 /// Version 11 to 12 (`bytes` without their checksum): an empty handles
@@ -1562,6 +1603,20 @@ fn from_10(bytes: &mut Vec<u8>) {
 /// length that places it is checked: `Truncated` if they point past the
 /// bytes, `BadPage` for a record of no size.
 fn from_11(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
+    // Files, then sockets.
+    let at = section_after(bytes, 2)?;
+    let mut empty = Vec::with_capacity(handles::EMPTY);
+    handles::encode(&Handles::default(), &mut empty);
+    bytes.splice(at..at, empty);
+    Ok(())
+}
+
+/// Where the section after the first `skip` sections (files, sockets,
+/// handles: each a length and its bytes) starts in `bytes`, a snapshot
+/// without its checksum. Every count and length that places it is
+/// checked: `Truncated` if they point past the bytes, `BadPage` for a
+/// record of no size. A base page record (version 16) holds no data.
+fn section_after(bytes: &[u8], skip: usize) -> Result<usize, FormatError> {
     let short = FormatError::Truncated;
     let count = |at: usize| {
         u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
@@ -1576,14 +1631,17 @@ fn from_11(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
     }
     let mut at = data_start as u64;
     for index in 0..pages {
-        at += match bytes[records + index * RECORD + 16] {
+        let rec = records + index * RECORD;
+        let size = match bytes[rec + 16] {
             0 => PageSize::Small.bytes(),
             1 => PageSize::Large.bytes(),
             _ => return Err(FormatError::BadPage { index }),
         };
+        if bytes[rec + REFERS] != BASE {
+            at += size;
+        }
     }
-    // Files, then sockets: each a length and its bytes.
-    for _ in 0..2 {
+    for _ in 0..skip {
         let len = bytes.len() as u64;
         if len < at.saturating_add(8) {
             return Err(short);
@@ -1593,11 +1651,7 @@ fn from_11(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
             .filter(|&end| end <= len)
             .ok_or(short)?;
     }
-    let at = at as usize;
-    let mut empty = Vec::with_capacity(handles::EMPTY);
-    handles::encode(&Handles::default(), &mut empty);
-    bytes.splice(at..at, empty);
-    Ok(())
+    Ok(at as usize)
 }
 
 /// Version 12 to 13 (`bytes` without their checksum): nothing to add. A
@@ -1632,6 +1686,23 @@ fn from_15(_bytes: &[u8]) {}
 /// one whose sessions have no turn or answer waiting, the safest (nothing
 /// for a broker to take again).
 fn from_16(_bytes: &[u8]) {}
+
+/// Version 17 to 18 (`bytes` without their checksum): the `cpu` part at
+/// the end of the tree section, which is last, `host` with its features
+/// unrecorded (design D4 of `add-cpu-profile`). What a version-17 cell saw
+/// is in no file: it loads on any host as before, and its next capture
+/// records the features of the host it then runs on.
+fn from_17(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
+    // Files, sockets, then handles.
+    let at = section_after(bytes, 3)?;
+    if bytes.len() < at + 8 || u64_at(bytes, at) != (bytes.len() - at - 8) as u64 {
+        return Err(FormatError::Truncated);
+    }
+    let len = u64_at(bytes, at) + tree::CPU as u64;
+    bytes[at..at + 8].copy_from_slice(&len.to_le_bytes());
+    bytes.resize(bytes.len() + tree::CPU, 0);
+    Ok(())
+}
 
 /// A function computing the CRC-32C of exported snapshots: [`crc32c`], or
 /// one with the same results that uses the CPU's CRC instructions, which
@@ -1689,6 +1760,8 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
 mod accel_tests;
 #[cfg(test)]
 mod base_tests;
+#[cfg(test)]
+mod cpu_tests;
 #[cfg(test)]
 mod handle_tests;
 #[cfg(test)]

@@ -112,15 +112,19 @@ lives in `rhizo-cell` (`cpu.rs`), as plain data with host tests.
   for the cell's leaf and subleaf. It masks the instruction-set bits of
   the words above with the cell's features (`rhizo_cell::cpu::cpuid`)
   and steps over the instruction.
-- `user::cpu_view(hide)` sets the faulting state of this CPU. It writes
-  the MSR only when the state changes (per-CPU flag, as `fp_trap` does
-  for `CR0.TS`). `slice.rs` and `gang.rs` call it once per slice, before
-  their entry loops, not on every entry.
-  - Until the kernel first makes a profile that hides features
-    (`user::hiding()`, in `cell/cpu.rs`), it tests one global flag and
-    nothing else: one compare and branch per slice. A per-CPU compare
-    on every slice cost `cell.switch` 6 instructions on x86_64 (868 to
-    874), so the per-CPU flag is read only after that.
+- `user::cpu_view(hide)` turns faulting on for a cell that hides
+  features, before its slice's entry loop (`slice.rs`, `gang.rs`). It
+  writes the MSR only when the state changes (per-CPU flag, as
+  `fp_trap` does for `CR0.TS`). For any other cell it is one compare of
+  the cell's profile byte (`cmpb`, `je`): `cell.switch` pays 2
+  instructions.
+  - Faulting stays on after such a cell. When a later cell's `CPUID`
+    faults (`#GP(0)` at `0F A2`, which only faulting left on gives a
+    cell with a `None` profile), the kernel answers it in full and
+    turns faulting off on that CPU. One trap, once, and only where a
+    hiding cell ran.
+  - A global flag tested on every slice cost 3 instructions, and a
+    per-CPU compare 6 (`cell.switch` 868 to 874).
 - Whether the CPU can fault on `CPUID` is read once at boot:
   `MSR_PLATFORM_INFO` bit 31.
   - KVM gives it to every guest, so Firecracker, Cloud Hypervisor and
@@ -174,8 +178,10 @@ cpu      (version 18) profile u8 (0 host, 1 baseline), recorded u8 (0:
 `rhizo_cell::cpu::Profile::loaded(name, recorded, host)` gives:
 
 - an unrecorded profile: `host`, unresolved;
-- recorded words the host has: the profile resolved against this host
-  (`None` when it hides nothing);
+- recorded words the host has: for `host`, everything this host has
+  (`None`), as for a cell started here, so a `host` cell taken on a
+  smaller CPU never needs CPUID faulting; for `baseline`, the recorded
+  words (`None` when they hide nothing here);
 - otherwise the missing words: `Err(missing)`.
 
 The kernel's `Host::restore` refuses a snapshot whose profile cannot be

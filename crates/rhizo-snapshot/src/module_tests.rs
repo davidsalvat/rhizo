@@ -179,6 +179,7 @@ proptest! {
             generation: 1,
             exposed: false,
             wiped: Vec::new(),
+            cpu: rhizo_cell::cpu::Seen::default(),
         };
         let mut b = Vec::new();
         tree::encode(&state, &mut b);
@@ -239,7 +240,7 @@ fn forged_module_policy_is_refused() {
     let (snap, mem) = snapshot(&spec);
     let bytes = snap.export(&mem, crc32c);
     let fixed = snap.tree_at() + 8;
-    let modules = bytes.len() - CHECKSUM - (24 + 24 + 6 + 4 + 24 + 5);
+    let modules = bytes.len() - CHECKSUM - tree::CPU - (24 + 24 + 6 + 4 + 24 + 5);
     let refused = |b: Vec<u8>, what: &str| {
         let r = Snapshot::from_bytes(sealed(b), Machine::Aarch64, crc32c);
         assert!(
@@ -271,7 +272,7 @@ fn forged_module_policy_is_refused() {
     let mut b = bytes.clone();
     let len = u64_at(&b, snap.tree_at()) + 1;
     b[snap.tree_at()..snap.tree_at() + 8].copy_from_slice(&len.to_le_bytes());
-    b.insert(bytes.len() - CHECKSUM, 0);
+    b.insert(bytes.len() - CHECKSUM - tree::CPU, 0);
     refused(b, "a byte past the last entry");
     // The empty policy written as kind 1: a zero budget, the host, no
     // entry.
@@ -287,14 +288,16 @@ fn forged_module_policy_is_refused() {
     let len = u64_at(&b, empty.tree_at()) + 24;
     b[empty.tree_at()..empty.tree_at() + 8].copy_from_slice(&len.to_le_bytes());
     b[empty.tree_at() + 8 + 60] = 1;
-    b.extend_from_slice(&[0; 24 + CHECKSUM]);
+    let cpu = b.len() - tree::CPU;
+    b.splice(cpu..cpu, [0; 24]);
+    b.extend_from_slice(&[0; CHECKSUM]);
     refused(b, "the empty policy as kind 1");
 }
 
 /// Spec `snapshots`, "Snapshot upgrades" (design D20): a file a version-13
 /// kernel saved (a cell with a file, view handles, a snapshot view and
 /// live mounts), recorded in `tests/data`, upgrades to bytes that differ
-/// only in the version: it gets the empty module policy, and everything
+/// only in the version and the `cpu` part version 18 adds: it gets the empty module policy, and everything
 /// else reads as it was. Read directly it is refused, being older than the
 /// previous version (version 15 made the kernel read 14 and 15 only,
 /// D20). A version-12 file goes through every step; a damaged version-13
@@ -304,12 +307,7 @@ fn version_13_file_upgrades() {
     let v13 = include_bytes!("../tests/data/version-13.rhz").to_vec();
     assert_eq!(u32::from_le_bytes(v13[8..12].try_into().unwrap()), 13);
     let upgraded = upgrade(v13.clone(), crc32c).unwrap();
-    assert_eq!(upgraded.len(), v13.len());
-    assert_eq!(upgraded[..8], v13[..8]);
-    assert_eq!(
-        upgraded[12..upgraded.len() - CHECKSUM],
-        v13[12..v13.len() - CHECKSUM]
-    );
+    super::cpu_tests::only_cpu_added(&v13, &upgraded);
     assert_eq!(
         u32::from_le_bytes(upgraded[8..12].try_into().unwrap()),
         VERSION
