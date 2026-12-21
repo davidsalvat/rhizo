@@ -870,6 +870,22 @@ Alternative: let agents publish what they installed. Rejected: that is
 exactly the path by which an agent's tree could put code in front of every
 other agent.
 
+**How the host marks a builder (decided by the coordinator for task 3.1).**
+Control protocol version 6 gains two optional fields, in place, each
+written only when set, so a request without them has the bytes it had;
+`encode_as(PREVIOUS)` refuses them (`Error::Version`):
+
+- a `builder` flag at the end of `run`, after the module policy: the root
+  it starts is a builder;
+- `index` rules at the end of `floor`: the package proxy's address and
+  port as the guest sees it, carved out of the floor for builders only.
+
+The kernel keeps the builder networks in `rhizo-net`, whose `allows()`
+lets the `index` rules through the floor only for them; every other
+cell's floor keeps the proxy denied. The flag is not kept in snapshots: a
+frozen builder, its template and every copy of it are ordinary cells, so
+a module built by a builder never reaches the proxy.
+
 ## D5a. The package proxy (`rhizo proxy`)
 
 The builder's only way out is a minimal proxy that Rhizo ships. It is a

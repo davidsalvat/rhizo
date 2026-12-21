@@ -498,7 +498,11 @@ impl Server {
             } => self.policy(cell, &egress, ceiling.as_ref()),
             Request::Limits { cell, limits } => self.limits(cell, &limits),
             Request::Scoped { root, request } => self.scoped(id, root, *request),
-            Request::Floor { deny, carved } => {
+            Request::Floor { index, .. } if !index.is_empty() => Err((
+                Error::Invalid,
+                String::from("builder cells' index rules are not served yet"),
+            )),
+            Request::Floor { deny, carved, .. } => {
                 let (deny, carved) = (tree::floor_rules(&deny)?, tree::floor_rules(&carved)?);
                 crate::cell::set_floor(&deny, &carved)
                     .then_some(Body::None)
@@ -1086,6 +1090,9 @@ impl Server {
     }
 
     fn run(&mut self, id: u32, run: Run) -> Outcome {
+        if run.builder {
+            return refuse(Error::Invalid);
+        }
         // Checked before the cell is made; nothing to do for a root with
         // the defaults, as every cell before version 4.
         let to = if run.placement.is_root() {
@@ -1405,7 +1412,7 @@ fn administered(request: &Request) -> Option<(Kind, String)> {
             ),
         )),
         // Every change of the floor and every exception to it (design D18).
-        Request::Floor { deny, carved } => Some((
+        Request::Floor { deny, carved, .. } => Some((
             Kind::Floor,
             format!(
                 "deny {}, carved out {}",
