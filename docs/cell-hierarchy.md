@@ -1,17 +1,17 @@
 # Cell hierarchy, capabilities and containment
 
-This is a readable summary of two changes, one built and one proposed:
+This is a readable summary of two changes, both built:
 
 - [`add-cell-hierarchy`](../openspec/changes/archive/2026-12-20-add-cell-hierarchy/): the
   tree, budgets, egress, handles, channels, views and covert channels;
-- [`add-cell-modules`](../openspec/changes/add-cell-modules/): adding
+- [`add-cell-modules`](../openspec/changes/archive/2026-12-21-add-cell-modules/): adding
   capabilities as child cells.
 
 The decisions and the alternatives that lost are in each change's
-`design.md`, and the requirements in its `specs/`. `add-cell-hierarchy`
-is built and archived, its requirements folded into
-[`openspec/specs`](../openspec/specs/) (see [Phases](#phases)); modules
-are designed, not built. The user approved the design with one rule: **design
+`design.md`, and the requirements in its `specs/`. Both are built and
+archived, their requirements folded into
+[`openspec/specs`](../openspec/specs/) (see [Phases](#phases)). The user
+approved the design with one rule: **design
 for production, not just the proof of concept** (see
 [Decisions](#decisions)).
 
@@ -448,7 +448,7 @@ agent ◄── /run/rhizo/chan/np ── child cell (copy of python+numpy templ
 | 2 | Built | Handles (accelerators among them), channels, exposure ceilings, subtree snapshots | Forged handle numbers, rights cannot grow, sockets cannot be passed, proxy past the ceiling, revocation everywhere | `cell.channel_rtt_us` (not above loopback), `cell.handle_pass_us`, `cell.revoke_us`, `cell.grant_us` |
 | 3 | Built | Snapshot and live views | Renames do not signal, climbing out of a view, writing through read-only | `cell.view_grant_us`, `cell.view_read_us` |
 | 4 | Built | Cells creating cells | Fork bomb from inside, a child cannot escape | `cell.child_spawn_us` |
-| Modules | Designed | Module policy, approvals, signed catalogue with key management, package proxy, builder, static chat | `requests` grants no internet, signatures, confined builder, private pip | `module.add_us`, `module.extra_bytes`, `chat.static_bytes` |
+| Modules | Built | Module policy, approvals, signed catalogue with key management, package proxy, builder, static chat | `requests` grants no internet, signatures, confined builder, private pip | `module.add_us`, `module.extra_bytes`, `chat.static_bytes` |
 
 ## Decisions
 
