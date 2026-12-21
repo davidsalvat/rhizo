@@ -9,9 +9,12 @@
 //! allocation is deterministic.
 //!
 //! With a second bitmap ([`FrameAllocator::track_touched`]), it also keeps
-//! one bit per 2 MiB block, set when a frame in it is handed out: the
-//! blocks to report to the host once they are all free again (design D8 of
-//! `park-idle-cells`, [`FrameAllocator::take_reportable`]).
+//! one bit per 2 MiB block, set when a frame in it is freed: the blocks to
+//! report to the host once they are all free (design D8 of
+//! `park-idle-cells`, [`FrameAllocator::take_reportable`]). A block is
+//! reportable only once its frames are all free, so marking it when one is
+//! freed rather than handed out reports the same blocks, at no cost to
+//! allocation.
 
 use crate::{FRAME_SIZE, align_down, align_up};
 
@@ -75,7 +78,7 @@ impl<'a> FrameAllocator<'a> {
     }
 
     /// Keeps a bit per 2 MiB block in `touched` (all zeros: no block
-    /// touched yet), set when a frame of the block is handed out.
+    /// touched yet), set when a frame of the block is freed.
     ///
     /// # Panics
     /// If `touched` holds fewer bits than there are blocks.
@@ -87,7 +90,7 @@ impl<'a> FrameAllocator<'a> {
         self.touched = touched;
     }
 
-    /// Notes that frames `[first, last)` were handed out.
+    /// Notes that frames `[first, last)` were freed.
     #[inline(always)]
     fn touch(&mut self, first: usize, last: usize) {
         for block in first / BLOCK_FRAMES..last.div_ceil(BLOCK_FRAMES) {
@@ -187,7 +190,6 @@ impl<'a> FrameAllocator<'a> {
                     self.bitmap[i] = word & (word - 1);
                     self.free -= 1;
                     self.hint = frame + 1;
-                    self.touch(frame, frame + 1);
                     return Some(frame as u64 * FRAME_SIZE);
                 }
             }
@@ -213,7 +215,6 @@ impl<'a> FrameAllocator<'a> {
                     self.bitmap[i] &= !(1 << bit);
                     self.free -= 1;
                     self.top = i;
-                    self.touch(frame, frame + 1);
                     return Some(frame as u64 * FRAME_SIZE);
                 }
                 word &= !(1 << bit);
@@ -237,7 +238,6 @@ impl<'a> FrameAllocator<'a> {
         self.update_range(start, start + count, false);
         self.free -= count;
         self.hint = start + count;
-        self.touch(start, start + count);
         Some(start as u64 * FRAME_SIZE)
     }
 
@@ -258,7 +258,6 @@ impl<'a> FrameAllocator<'a> {
         })?;
         self.bitmap[block * WORDS..(block + 1) * WORDS].fill(0);
         self.free -= WORDS * BITS;
-        self.touch(block * WORDS * BITS, (block + 1) * WORDS * BITS);
         self.hint = (block + 1) * WORDS * BITS;
         Some((block * WORDS * BITS) as u64 * FRAME_SIZE)
     }
@@ -294,6 +293,10 @@ impl<'a> FrameAllocator<'a> {
                 panic!("double free of frame {addr:#x}");
             }
             self.bitmap[word] |= bit;
+            let block = first / BLOCK_FRAMES;
+            if let Some(word) = self.touched.get_mut(block / BITS) {
+                *word |= 1 << (block % BITS);
+            }
         } else {
             // A word at a time (change `fast-frame-free`): a 2 MiB page is
             // checked and freed in eight steps, not 512.
@@ -306,6 +309,7 @@ impl<'a> FrameAllocator<'a> {
                 panic!("double free of frame {:#x}", frame as u64 * FRAME_SIZE);
             }
             self.update_range(first, first + count, true);
+            self.touch(first, first + count);
         }
         self.free += count;
         self.freed += count;

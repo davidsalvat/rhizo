@@ -192,7 +192,9 @@ or deflate.
 
 **What is reported.**
 - The frame allocator keeps one "touched since reported" bit per 2 MiB
-  block, set when a frame in it is allocated.
+  block, set when a frame in it is freed (task 2.3 first set it on
+  allocation: that cost 5 % of `cell.spawn_insns`, and missed a block
+  whose frames were handed out before its last report and freed after).
 - A block whose frames are all free and whose bit is set is reportable.
   Reporting clears the bit.
 - Never-touched blocks are never reported.
