@@ -7,10 +7,19 @@
 //! handed out ([`FrameAllocator::reserve`]). Range operations work on whole
 //! 64-bit words. The search order depends only on the calls made, so
 //! allocation is deterministic.
+//!
+//! With a second bitmap ([`FrameAllocator::track_touched`]), it also keeps
+//! one bit per 2 MiB block, set when a frame in it is handed out: the
+//! blocks to report to the host once they are all free again (design D8 of
+//! `park-idle-cells`, [`FrameAllocator::take_reportable`]).
 
 use crate::{FRAME_SIZE, align_down, align_up};
 
 const BITS: usize = 64;
+/// Frames in a block reported to the host: 2 MiB.
+pub const BLOCK_FRAMES: usize = (crate::LARGE_PAGE_SIZE / FRAME_SIZE) as usize;
+/// Bitmap words of one block.
+const BLOCK_WORDS: usize = BLOCK_FRAMES / BITS;
 
 /// Bitmap allocator for 4 KiB physical frames.
 #[derive(Debug)]
@@ -29,6 +38,11 @@ pub struct FrameAllocator<'a> {
     /// Bitmap words above this one hold no free frame (where
     /// [`alloc_high`](Self::alloc_high) starts looking).
     top: usize,
+    /// One bit per block: a frame in it was handed out since it was last
+    /// reported (empty: not tracked).
+    touched: &'a mut [u64],
+    /// Frames freed since the last [`take_reportable`](Self::take_reportable).
+    freed: usize,
 }
 
 impl<'a> FrameAllocator<'a> {
@@ -55,7 +69,86 @@ impl<'a> FrameAllocator<'a> {
             free: 0,
             hint: 0,
             top: 0,
+            touched: &mut [],
+            freed: 0,
         }
+    }
+
+    /// Keeps a bit per 2 MiB block in `touched` (all zeros: no block
+    /// touched yet), set when a frame of the block is handed out.
+    ///
+    /// # Panics
+    /// If `touched` holds fewer bits than there are blocks.
+    pub fn track_touched(&mut self, touched: &'a mut [u64]) {
+        assert!(
+            touched.len() * BITS >= self.frames.div_ceil(BLOCK_FRAMES),
+            "touched bitmap too small"
+        );
+        self.touched = touched;
+    }
+
+    /// Notes that frames `[first, last)` were handed out.
+    #[inline(always)]
+    fn touch(&mut self, first: usize, last: usize) {
+        for block in first / BLOCK_FRAMES..last.div_ceil(BLOCK_FRAMES) {
+            if let Some(word) = self.touched.get_mut(block / BITS) {
+                *word |= 1 << (block % BITS);
+            }
+        }
+    }
+
+    /// Frames freed since the last [`take_reportable`](Self::take_reportable).
+    pub fn freed_since_report(&self) -> usize {
+        self.freed
+    }
+
+    /// Takes out of the free frames up to `out.len()` blocks that are free
+    /// and were touched since their last report, writing their addresses to
+    /// `out`, and returns how many: they are handed out to no one until
+    /// [`return_reported`](Self::return_reported) gives them back. Their
+    /// touched bits are cleared, and the count of frames freed starts
+    /// again.
+    pub fn take_reportable(&mut self, out: &mut [u64]) -> usize {
+        self.freed = 0;
+        let blocks = self.frames / BLOCK_FRAMES;
+        let mut n = 0;
+        for w in 0..self.touched.len() {
+            let mut bits = self.touched[w];
+            while bits != 0 && n < out.len() {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let block = w * BITS + bit;
+                let words = block * BLOCK_WORDS..(block + 1) * BLOCK_WORDS;
+                if block < blocks && self.bitmap[words.clone()].iter().all(|&x| x == u64::MAX) {
+                    self.bitmap[words].fill(0);
+                    self.free -= BLOCK_FRAMES;
+                    self.touched[w] &= !(1 << bit);
+                    out[n] = (block * BLOCK_FRAMES) as u64 * FRAME_SIZE;
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Gives back a block [`take_reportable`](Self::take_reportable) took,
+    /// free and untouched.
+    pub fn return_reported(&mut self, addr: u64) {
+        let first = (addr / FRAME_SIZE) as usize;
+        assert!(
+            first.is_multiple_of(BLOCK_FRAMES) && first + BLOCK_FRAMES <= self.frames,
+            "returning block {addr:#x}"
+        );
+        assert!(
+            self.bitmap[first / BITS..first / BITS + BLOCK_WORDS]
+                .iter()
+                .all(|&x| x == 0),
+            "returning block {addr:#x} with free frames"
+        );
+        self.update_range(first, first + BLOCK_FRAMES, true);
+        self.free += BLOCK_FRAMES;
+        self.hint = self.hint.min(first);
+        self.top = self.top.max((first + BLOCK_FRAMES - 1) / BITS);
     }
 
     /// Marks the frames fully inside `[start, end)` as free.
@@ -94,6 +187,7 @@ impl<'a> FrameAllocator<'a> {
                     self.bitmap[i] = word & (word - 1);
                     self.free -= 1;
                     self.hint = frame + 1;
+                    self.touch(frame, frame + 1);
                     return Some(frame as u64 * FRAME_SIZE);
                 }
             }
@@ -119,6 +213,7 @@ impl<'a> FrameAllocator<'a> {
                     self.bitmap[i] &= !(1 << bit);
                     self.free -= 1;
                     self.top = i;
+                    self.touch(frame, frame + 1);
                     return Some(frame as u64 * FRAME_SIZE);
                 }
                 word &= !(1 << bit);
@@ -142,6 +237,7 @@ impl<'a> FrameAllocator<'a> {
         self.update_range(start, start + count, false);
         self.free -= count;
         self.hint = start + count;
+        self.touch(start, start + count);
         Some(start as u64 * FRAME_SIZE)
     }
 
@@ -162,6 +258,7 @@ impl<'a> FrameAllocator<'a> {
         })?;
         self.bitmap[block * WORDS..(block + 1) * WORDS].fill(0);
         self.free -= WORDS * BITS;
+        self.touch(block * WORDS * BITS, (block + 1) * WORDS * BITS);
         self.hint = (block + 1) * WORDS * BITS;
         Some((block * WORDS * BITS) as u64 * FRAME_SIZE)
     }
@@ -211,6 +308,7 @@ impl<'a> FrameAllocator<'a> {
             self.update_range(first, first + count, true);
         }
         self.free += count;
+        self.freed += count;
         self.hint = self.hint.min(first);
         self.top = self.top.max((first + count - 1) / BITS);
     }
@@ -299,6 +397,91 @@ mod tests {
 
     fn allocator(bitmap: &mut [u64], frames: usize) -> FrameAllocator<'_> {
         FrameAllocator::new(bitmap, frames)
+    }
+
+    /// An allocator of 16 MiB (eight blocks), all free from 2 MiB up,
+    /// tracking touched blocks.
+    fn tracking<'a>(bits: &'a mut [u64], touched: &'a mut [u64]) -> FrameAllocator<'a> {
+        let mut fa = allocator(bits, 4096);
+        fa.add_free_region(2 * MIB, 16 * MIB);
+        fa.track_touched(touched);
+        fa
+    }
+
+    #[test]
+    fn report_takes_freed_blocks_once() {
+        let (mut bits, mut touched) = ([0u64; 64], [0u64; 1]);
+        let mut fa = tracking(&mut bits, &mut touched);
+        let mut out = [0u64; 8];
+        assert_eq!(fa.take_reportable(&mut out), 0, "nothing touched yet");
+        // Frames in the blocks at 2 and 4 MiB, and a large page at 6 MiB.
+        let frames: Vec<u64> = (0..600).map(|_| fa.alloc().unwrap()).collect();
+        let large = fa.alloc_large().unwrap();
+        assert_eq!(large, 6 * MIB);
+        assert_eq!(fa.take_reportable(&mut out), 0, "nothing free again");
+        for &f in &frames {
+            fa.free(f);
+        }
+        fa.free_contiguous(large, BLOCK_FRAMES);
+        assert_eq!(fa.freed_since_report(), 600 + BLOCK_FRAMES);
+        let free = fa.free_frames();
+        let n = fa.take_reportable(&mut out);
+        assert_eq!(&out[..n], &[2 * MIB, 4 * MIB, 6 * MIB]);
+        assert_eq!(
+            fa.free_frames(),
+            free - 3 * BLOCK_FRAMES,
+            "held while reported"
+        );
+        assert_eq!(fa.freed_since_report(), 0);
+        for &b in &out[..n] {
+            fa.return_reported(b);
+        }
+        assert_eq!(fa.free_frames(), free);
+        assert_eq!(fa.freed_since_report(), 0, "giving back frees nothing");
+        assert_eq!(fa.take_reportable(&mut out), 0, "reported once");
+    }
+
+    #[test]
+    fn report_skips_blocks_in_use_and_stops_at_room() {
+        let (mut bits, mut touched) = ([0u64; 64], [0u64; 1]);
+        let mut fa = tracking(&mut bits, &mut touched);
+        let kept = fa.alloc().unwrap(); // 2 MiB block stays in use
+        let blocks: Vec<u64> = (0..3).map(|_| fa.alloc_large().unwrap()).collect();
+        for &b in &blocks {
+            fa.free_contiguous(b, BLOCK_FRAMES);
+        }
+        let mut one = [0u64; 1];
+        assert_eq!(fa.take_reportable(&mut one), 1);
+        assert_eq!(one[0], blocks[0]);
+        let mut out = [0u64; 8];
+        let n = fa.take_reportable(&mut out);
+        assert_eq!(
+            &out[..n],
+            &blocks[1..],
+            "the others next time, not the used one"
+        );
+        for &b in one.iter().chain(&out[..n]) {
+            fa.return_reported(b);
+        }
+        // Handed out again, then freed: reportable again.
+        let again = fa.alloc_large().unwrap();
+        fa.free_contiguous(again, BLOCK_FRAMES);
+        assert_eq!(fa.take_reportable(&mut out), 1);
+        assert_eq!(out[0], again);
+        fa.return_reported(again);
+        fa.free(kept);
+        assert_eq!(fa.take_reportable(&mut out), 1);
+        assert_eq!(out[0], 2 * MIB);
+    }
+
+    #[test]
+    fn without_tracking_nothing_is_reported() {
+        let mut bits = [0u64; 64];
+        let mut fa = allocator(&mut bits, 4096);
+        fa.add_free_region(2 * MIB, 16 * MIB);
+        let f = fa.alloc_large().unwrap();
+        fa.free_contiguous(f, BLOCK_FRAMES);
+        assert_eq!(fa.take_reportable(&mut [0; 8]), 0);
     }
 
     #[test]

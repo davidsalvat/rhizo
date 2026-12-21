@@ -19,6 +19,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_parked_cell_wakes_on_its_socket),
     ktest_case!(a_parked_cell_suspends_and_resumes),
     ktest_case!(parked_cells_give_their_memory_back),
+    ktest_case!(freed_blocks_are_reported_once),
+    ktest_case!(a_reported_block_is_allocated_again),
 ];
 
 /// Memory that is not leaked: frames free in the allocator plus frames the
@@ -501,4 +503,44 @@ fn parked_cells_give_their_memory_back() {
         // The others end with the host, still parked.
     }
     assert_eq!(memory_balance(), before, "nothing leaked");
+}
+
+/// Runs `ballast` writing and reading back `mib` MiB until it ends, and
+/// checks what it read.
+fn ballast_runs(mib: &[u8]) {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "ballast", &[b"all", mib]);
+    host.run(|_| false);
+    assert_eq!(
+        ended(&host, id),
+        (Ending::Exit(0), "filled\nchecked\n".into())
+    );
+}
+
+/// The blocks of 8 MiB a cell wrote are reported once it ended, and only
+/// once; reporting keeps every frame (spec `physical-memory`, free blocks
+/// reported to the host).
+fn freed_blocks_are_reported_once() {
+    assert!(
+        crate::balloon::present(),
+        "xtask gives every VM a balloon device with page reporting"
+    );
+    crate::balloon::report(); // what earlier tests freed
+    let before = memory_balance();
+    ballast_runs(b"8");
+    let first = crate::balloon::report();
+    assert!(first >= 4, "{first} blocks reported, its 4 at least");
+    assert_eq!(crate::balloon::report(), 0, "each reported once");
+    assert_eq!(memory_balance(), before, "reported blocks are free again");
+}
+
+/// Frames of reported blocks are handed out again: a cell writes and
+/// reads back 8 MiB in them, and they are reportable again once it ends.
+fn a_reported_block_is_allocated_again() {
+    ballast_runs(b"8");
+    assert!(crate::balloon::report() >= 4);
+    // The lowest free frames go first: the blocks just reported.
+    ballast_runs(b"8");
+    let again = crate::balloon::report();
+    assert!(again >= 4, "{again} blocks reportable again");
 }

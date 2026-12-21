@@ -1,6 +1,7 @@
 //! Virtio devices: a network card (spec `networking`, design D1 and D3 of
-//! `add-virtio-net`, D1 of `add-virtio-pci`) and a socket device
-//! ([`vsock`], change `control-over-vsock`).
+//! `add-virtio-net`, D1 of `add-virtio-pci`), a socket device
+//! ([`vsock`], change `control-over-vsock`) and a balloon that takes
+//! reports of free memory ([`balloon`], design D8 of `park-idle-cells`).
 //!
 //! [`VirtioNet::probe`] brings up a virtio-mmio device (version 2, the
 //! modern interface) and [`VirtioNet::probe_pci`] a modern virtio-pci one
@@ -18,6 +19,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use rhizo_hal::{DeviceRegisters, NetLink, PhysicalMemory};
 
+pub mod balloon;
 pub mod pci;
 pub mod vsock;
 
@@ -51,6 +53,8 @@ pub const MAGIC: u32 = 0x7472_6976;
 pub const NET_DEVICE: u32 = 1;
 /// Device ID of a socket device (virtio-vsock).
 pub const VSOCK_DEVICE: u32 = 19;
+/// Device ID of a memory balloon.
+pub const BALLOON_DEVICE: u32 = 5;
 /// Bytes of registers a virtio-mmio device takes.
 pub const REGION: u64 = 0x200;
 
@@ -257,6 +261,8 @@ impl<R: DeviceRegisters> Transport<R> {
 #[derive(Debug)]
 struct Queue {
     index: u16,
+    /// Entries: a power of two, at most [`QUEUE_SIZE`].
+    size: u16,
     frame: u64,
     /// Next index of the available ring (ours).
     avail: u16,
@@ -283,8 +289,21 @@ impl Queue {
         flags: u16,
         chained: bool,
     ) {
+        self.describe_at(mem, id, self.bufs[id as usize], len, flags, chained);
+    }
+
+    /// [`describe`](Self::describe) with the buffer at `addr`.
+    fn describe_at(
+        &self,
+        mem: &mut impl PhysicalMemory,
+        id: u16,
+        addr: u64,
+        len: u32,
+        flags: u16,
+        chained: bool,
+    ) {
         let mut d = [0u8; 16];
-        d[..8].copy_from_slice(&self.bufs[id as usize].to_le_bytes());
+        d[..8].copy_from_slice(&addr.to_le_bytes());
         d[8..12].copy_from_slice(&len.to_le_bytes());
         let (flags, next) = if chained {
             (flags | DESC_F_NEXT, id + 1)
@@ -299,7 +318,7 @@ impl Queue {
     /// Offers descriptor `id` to the device (the index is published by
     /// [`publish`](Self::publish)).
     fn offer(&mut self, mem: &mut impl PhysicalMemory, id: u16) {
-        let slot = self.frame + AVAIL_AT + 4 + u64::from(self.avail % QUEUE_SIZE) * 2;
+        let slot = self.frame + AVAIL_AT + 4 + u64::from(self.avail & (self.size - 1)) * 2;
         mem.write_bytes(slot, &id.to_le_bytes());
         self.avail = self.avail.wrapping_add(1);
     }
@@ -322,12 +341,12 @@ impl Queue {
             return None;
         }
         let mut e = [0u8; 8];
-        let slot = self.frame + USED_AT + 4 + u64::from(self.used % QUEUE_SIZE) * 8;
+        let slot = self.frame + USED_AT + 4 + u64::from(self.used & (self.size - 1)) * 8;
         mem.read_bytes(slot, &mut e);
         self.used = self.used.wrapping_add(1);
         let id = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
         let len = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
-        Some(((id % u32::from(QUEUE_SIZE)) as u16, len))
+        Some(((id & u32::from(self.size - 1)) as u16, len))
     }
 }
 
@@ -448,32 +467,44 @@ fn queue<R: DeviceRegisters, M: PhysicalMemory>(
     alloc: &mut dyn FnMut() -> Option<u64>,
     index: u16,
 ) -> Result<Queue, ProbeError> {
+    let mut q = ring(regs, mem, alloc, index, QUEUE_SIZE)?;
+    q.bufs.reserve(QUEUE_SIZE as usize);
+    while q.bufs.len() < QUEUE_SIZE as usize {
+        let f = alloc().ok_or(ProbeError::OutOfMemory)?;
+        mem.zero_frame(f);
+        q.bufs.extend((0..FRAME / BUF).map(|i| f + i * BUF));
+    }
+    Ok(q)
+}
+
+/// Sets up queue `index` with `size` entries (a power of two, at most
+/// [`QUEUE_SIZE`]) in a new frame, with no buffers of its own.
+fn ring<R: DeviceRegisters, M: PhysicalMemory>(
+    regs: &mut Transport<R>,
+    mem: &mut M,
+    alloc: &mut dyn FnMut() -> Option<u64>,
+    index: u16,
+    size: u16,
+) -> Result<Queue, ProbeError> {
+    debug_assert!(size.is_power_of_two() && size <= QUEUE_SIZE);
     if regs
         .queue_max(index)
-        .is_none_or(|max| max < u32::from(QUEUE_SIZE))
+        .is_none_or(|max| max < u32::from(size))
     {
         return Err(ProbeError::Queue(index));
     }
-    let mut frame = || {
-        let f = alloc().ok_or(ProbeError::OutOfMemory)?;
-        mem.zero_frame(f);
-        Ok::<u64, ProbeError>(f)
-    };
-    let ring = frame()?;
-    let mut bufs = Vec::with_capacity(QUEUE_SIZE as usize);
-    while bufs.len() < QUEUE_SIZE as usize {
-        let f = frame()?;
-        bufs.extend((0..FRAME / BUF).map(|i| f + i * BUF));
-    }
+    let ring = alloc().ok_or(ProbeError::OutOfMemory)?;
+    mem.zero_frame(ring);
     // The driver polls: no interrupts, please.
     mem.write_bytes(ring + AVAIL_AT, &AVAIL_F_NO_INTERRUPT.to_le_bytes());
-    regs.enable_queue(index, QUEUE_SIZE, [ring, ring + AVAIL_AT, ring + USED_AT]);
+    regs.enable_queue(index, size, [ring, ring + AVAIL_AT, ring + USED_AT]);
     Ok(Queue {
         index,
+        size,
         frame: ring,
         avail: 0,
         used: 0,
-        bufs,
+        bufs: Vec::new(),
     })
 }
 

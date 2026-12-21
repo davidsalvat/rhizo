@@ -576,6 +576,7 @@ fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions) -> Command {
                 args += &cmdline;
             }
             qemu_vsock(&mut cmd, vmm, opts);
+            qemu_balloon(&mut cmd, vmm, opts);
             if let Some(bench) = opts.bench {
                 args += &bench.cmdline(vmm);
             }
@@ -607,6 +608,24 @@ fn qemu_vsock(cmd: &mut Command, vmm: Vmm, opts: &RunOptions) {
         cmd.args(["-device", &format!("vhost-vsock-pci,guest-cid={cid}")]);
     } else {
         cmd.args(["-device", &format!("vhost-vsock-device,guest-cid={cid}")])
+            .args(["-global", "virtio-mmio.force-legacy=false"]);
+    }
+}
+
+/// A balloon device that only takes reports of free memory (design D8 of
+/// `park-idle-cells`), for in-kernel tests and cell benchmarks (the VMs
+/// with a network card): virtio-pci on `q35`, virtio-mmio elsewhere.
+fn qemu_balloon(cmd: &mut Command, vmm: Vmm, opts: &RunOptions) {
+    if !opts.network {
+        return;
+    }
+    if vmm == Vmm::QemuQ35 {
+        cmd.args([
+            "-device",
+            "virtio-balloon-pci,free-page-reporting=on,disable-legacy=on",
+        ]);
+    } else {
+        cmd.args(["-device", "virtio-balloon-device,free-page-reporting=on"])
             .args(["-global", "virtio-mmio.force-legacy=false"]);
     }
 }
@@ -667,10 +686,16 @@ fn firecracker_config(guest: &Guest, opts: &RunOptions) -> String {
         ),
         None => String::new(),
     };
+    // As on QEMU (`qemu_balloon`).
+    let balloon = if opts.network && matches!(guest, Guest::Rhizo(_)) {
+        ", \"balloon\": {\"amount_mib\": 0, \"deflate_on_oom\": false, \"free_page_reporting\": true}"
+    } else {
+        ""
+    };
     format!(
         "{{\"boot-source\": {{\"kernel_image_path\": {:?}, \"boot_args\": {:?}{initrd_json}}}, \
          \"drives\": [], \"network-interfaces\": [{interfaces}], \
-         \"machine-config\": {{\"vcpu_count\": {}, \"mem_size_mib\": {}}}{vsock}}}",
+         \"machine-config\": {{\"vcpu_count\": {}, \"mem_size_mib\": {}}}{vsock}{balloon}}}",
         kernel.display().to_string(),
         args,
         opts.cpus,
@@ -709,6 +734,10 @@ fn cloud_hypervisor_args(cmd: &mut Command, guest: &Guest, opts: &RunOptions) {
                     "--vsock",
                     &format!("cid={},socket={}", v.cid(), socket.display()),
                 ]);
+            }
+            // As on QEMU (`qemu_balloon`).
+            if opts.network {
+                cmd.args(["--balloon", "size=0,free_page_reporting=on"]);
             }
             if let Some(bench) = opts.bench {
                 args += &bench.cmdline(Vmm::CloudHypervisor);
@@ -1020,6 +1049,29 @@ mod tests {
         let expected = format!("--vsock cid={},socket={}", b.cid(), b.socket().display());
         assert!(args.contains(&expected), "{args}");
         assert!(!firecracker_config(&guest, &control_options(None)).contains("vsock"));
+    }
+
+    #[test]
+    fn vms_with_a_network_card_get_a_reporting_balloon_on_qemu() {
+        let opts = |network| RunOptions {
+            network,
+            ..control_options(None)
+        };
+        let args = |vmm, network| {
+            let mut cmd = Command::new("qemu");
+            qemu_balloon(&mut cmd, vmm, &opts(network));
+            args_of(&cmd)
+        };
+        assert_eq!(
+            args(Vmm::QemuQ35, true),
+            "-device virtio-balloon-pci,free-page-reporting=on,disable-legacy=on"
+        );
+        for vmm in [Vmm::QemuMicrovm, Vmm::QemuVirt] {
+            assert!(
+                args(vmm, true).starts_with("-device virtio-balloon-device,free-page-reporting=on")
+            );
+            assert_eq!(args(vmm, false), "", "none without a network card");
+        }
     }
 
     #[test]
