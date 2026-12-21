@@ -563,6 +563,66 @@ that owns it, so it follows the cell through fork, suspend, save, load and
 move, is charged to its budget, and never crosses a domain. Inside one
 engine, the engine's own prefix cache still does its job within a domain.
 
+### What task 2.3 does (tier 1 shared within a domain)
+
+Proposed to the coordinator, in `kernel/src/cell/accel.rs` and
+`kernel/src/cell/snapshot.rs` only.
+
+- **What is evicted.** The engines the kernel reaches today (the fake,
+  llama.cpp on the CPU, hosted models) never evict a session's KV on
+  their own. A suspend's `Export` (task 2.5) is therefore the
+  eviction: the blocks it brings back are tier 1. An engine that evicts
+  by itself under memory pressure (phase D) sends its blocks the same
+  way.
+- **Blocks of their own frames.** The kernel cuts each session's
+  exported KV into blocks of `n` tokens, where `n` is the most tokens
+  whose encoded block fits 64 KiB in the model's layout, and at least 1
+  (`KvBlock::split`). The last block of a session may be shorter. Each
+  block starts on a page of its own in the cell's KV range, so a block
+  is a whole number of frames that nothing else shares. The session
+  record still names its pages by address. On restore the kernel reads
+  one block per run of pages, skipping the padding after each one. Only
+  this in-memory layout changes. A loaded snapshot drops its KV range,
+  and exported bytes stand alone, so the snapshot format does not
+  change and needs no version.
+- **The index.** One `rhizo_accel::kv::KvIndex` in the kernel maps
+  (domain, model fingerprint, the block before it, the block's own
+  tokens) to the frames of a block. When a session is saved, each of
+  its blocks is looked up under the cell's domain:
+  - Found: its frames are mapped read-only into the cell's KV range,
+    with one more reference each, and nothing is written.
+  - Not found: the block is written into new frames, mapped the same
+    way, and entered in the index with one reference of the index's
+    own.
+
+  The key holds the domain, so two domains never find each other's
+  blocks, even for the same prompt (D9). Sharing by provenance (a fork
+  or a template of a suspended cell) works as it does for any page and
+  is no content channel.
+- **Charging.** Every cell is charged for every KV frame its snapshot
+  maps, whether the frame is shared or not:
+  - The frame counts in the cell's memory quota, and against its
+    handle's `accel.kv_host`.
+  - This is how frames that forks share are counted, and giving one
+    back credits the cell.
+
+  A cell's quota therefore never depends on what another cell holds.
+  Sharing saves host memory, not quota.
+- **The index's reference** is the kernel's and is charged to no cell.
+  It is dropped once no snapshot holds the block's frames any more,
+  that is, when the frame is no longer shared beyond the index. The
+  kernel checks this at every save that maps KV, and when a snapshot
+  with KV pages is dropped, resumed or killed. So the index never keeps
+  frames no cell holds past that moment. The checks run only while the
+  index holds a block, so a host without accelerator sessions does no
+  work. Freed frames are zeroed like any frame (D9).
+- **`accel.kv_shared_bytes`** (D13): the bytes of KV frames held by ten
+  suspended copies of one `accel long` session (8,192 tokens), each
+  frame counted once. It is printed next to what ten unshared copies
+  would hold. It is a count, the same on every run, gated at its
+  baseline like `accel.resume_prefill_tokens`. Adding it to
+  `bench/baseline.json` waits for the coordinator to sequence that file.
+
 ## D8. Hosted model APIs
 
 The `model` egress of `add-cell-hierarchy` D7 names a host-side gateway.
