@@ -728,8 +728,8 @@ impl Host {
     /// does once the cell is made): see `rhizo_cap::Tree::set_modules`.
     /// Its own budget loses the policy's.
     #[cfg_attr(
-        not(feature = "ktest"),
-        allow(dead_code, reason = "used by in-kernel tests")
+        not(any(feature = "control", feature = "ktest")),
+        allow(dead_code, reason = "used by the control kernel and in-kernel tests")
     )]
     pub fn set_modules(
         &mut self,

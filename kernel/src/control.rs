@@ -39,9 +39,10 @@ use crate::memory;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use rhizo_cap as cap;
 use rhizo_cell::quota::Quota;
 use rhizo_control::{
-    Body, Decoder, Error, Item, Message, Placement, Request, Run, State, Stats, VERSION,
+    Body, Decoder, Error, Item, Message, ModuleInfo, Placement, Request, Run, State, Stats, VERSION,
 };
 use rhizo_hal::CycleCounter;
 use rhizo_mm::FRAME_SIZE;
@@ -390,6 +391,12 @@ impl Server {
     }
 
     fn apply(&mut self, id: u32, request: Request) -> Outcome {
+        if matches!(
+            request,
+            Request::List | Request::Approvals | Request::Modules | Request::UnloadModule { .. }
+        ) {
+            self.adopt_modules();
+        }
         match request {
             Request::Run(run) => self.run(id, run),
             Request::List => Ok(Body::List(self.cells.iter().map(|e| self.row(e)).collect())),
@@ -589,7 +596,103 @@ impl Server {
                 budget,
             } => self.register_accel(name, &models, budget),
             Request::Accels => self.accels(),
+            Request::LoadModule {
+                template,
+                ref name,
+                ref version,
+                ref digest,
+                unsigned,
+                ref egress,
+                min,
+            } => self.load_module(template, name, version, digest, unsigned, egress, min),
+            Request::Modules => self.modules(),
+            Request::UnloadModule {
+                ref name,
+                ref version,
+                kill,
+            } => self.unload_module(name, version, kill),
         }
+    }
+
+    /// Enters the cell `template` holds as module `name` at `version` in
+    /// the kernel's table (task 2.2 of `add-cell-modules`). Its own
+    /// function, like every request's, keeps `apply`'s stack frame small.
+    #[allow(clippy::too_many_arguments)]
+    fn load_module(
+        &mut self,
+        template: u32,
+        name: &[u8],
+        version: &[u8],
+        digest: &[u8; 64],
+        unsigned: bool,
+        egress: &rhizo_control::Egress,
+        min: rhizo_control::Limits,
+    ) -> Outcome {
+        let kept = self.template_of(template)?;
+        let egress = tree::egress_of(egress)?;
+        let min = cap::Limits {
+            memory: min.memory,
+            cpu_ns: min.cpu_ns,
+            sockets: min.sockets,
+            cells: min.cells,
+        };
+        match self
+            .host
+            .load_module(kept, name, version, digest, unsigned, egress, min)
+        {
+            Ok(()) => Ok(Body::None),
+            Err(cap::Error::Exists) => Err((
+                Error::Invalid,
+                String::from("a module of that name and version is loaded: unload it first"),
+            )),
+            Err(_) => Err((
+                Error::Invalid,
+                String::from("its name and version are labels ([A-Za-z0-9._-], at most 64 bytes)"),
+            )),
+        }
+    }
+
+    /// The kernel's module table, templates and children by the host's
+    /// identifiers.
+    fn modules(&mut self) -> Outcome {
+        let rows = self.host.module_table().into_iter().map(|m| ModuleInfo {
+            template: self.host_id(m.template),
+            children: m.children.iter().map(|&c| self.host_id(c)).collect(),
+            ..m
+        });
+        Ok(Body::Modules(rows.collect()))
+    }
+
+    /// Drops module `name` at `version` from the kernel's table (task 2.2
+    /// of `add-cell-modules`), and its template with it when no other
+    /// module uses it; with `kill`, ends its children: replies those
+    /// ended, by the host's identifiers.
+    fn unload_module(&mut self, name: &[u8], version: &[u8], kill: bool) -> Outcome {
+        let (template, children) = self.host.unload_module(name, version).ok_or_else(|| {
+            (
+                Error::Invalid,
+                format!(
+                    "no module {} at version {} is loaded",
+                    String::from_utf8_lossy(name),
+                    String::from_utf8_lossy(version)
+                ),
+            )
+        })?;
+        let mut gone = Vec::new();
+        if kill {
+            for cell in children {
+                gone.push(self.host_id(cell));
+                self.host.kill(cell);
+            }
+            self.reap();
+        }
+        let id = self.host_id(template);
+        if template != 0 && id != 0 {
+            self.host.drop_template(template);
+            ended(template, State::Killed);
+            self.entry(id)?.place = Place::Ended(State::Killed);
+        }
+        Ok(Body::Cells(gone))
     }
 
     /// Resumes suspended cell `target` under its identifier; a loaded one
@@ -1033,6 +1136,23 @@ impl Server {
             self.reap();
             return Err(refused);
         }
+        // Its module policy and kernel endpoint before it first runs
+        // (`run --modules`, task 2.2 of `add-cell-modules`).
+        if let Some(policy) = &run.modules
+            && let Err(e) = self.host.give_modules(cell, policy)
+        {
+            self.host.kill(cell);
+            self.reap();
+            return Err(match e {
+                cap::Error::Invalid => (
+                    Error::Invalid,
+                    String::from(
+                        "not a module policy: names and versions are labels, at most 64 entries",
+                    ),
+                ),
+                e => tree::tree_error(e),
+            });
+        }
         let host_id = self.add(run.image, cell);
         if run.watch {
             self.entry(host_id)?.watchers.push(id);
@@ -1178,6 +1298,9 @@ fn about(request: &Request) -> (&'static str, u32) {
         Request::Answer { .. } => ("answer", 0),
         Request::Accel { .. } => ("accel", 0),
         Request::Accels => ("accels", 0),
+        Request::LoadModule { template, .. } => ("load module from", *template),
+        Request::Modules => ("modules", 0),
+        Request::UnloadModule { .. } => ("unload module", 0),
         Request::List => ("list", 0),
         Request::Stats => ("stats", 0),
         Request::Shutdown => ("shutdown", 0),
@@ -1205,7 +1328,15 @@ fn administered(request: &Request) -> Option<(Kind, String)> {
     };
     match request {
         Request::Run(run) => made(
-            format!("run {}", String::from_utf8_lossy(&run.image)),
+            match &run.modules {
+                None => format!("run {}", String::from_utf8_lossy(&run.image)),
+                Some(m) => format!(
+                    "run {} with a module policy of {} entries, approver {}",
+                    String::from_utf8_lossy(&run.image),
+                    m.entries.len(),
+                    if m.host { "host" } else { "parent" }
+                ),
+            },
             &run.placement,
         ),
         Request::Fork {
@@ -1237,6 +1368,41 @@ fn administered(request: &Request) -> Option<(Kind, String)> {
             format!("egress {egress:?}, ceiling {ceiling:?}"),
         )),
         Request::Limits { limits, .. } => Some((Kind::Limits, format!("{limits:?}"))),
+        // Design D4a: every module loaded and unloaded.
+        Request::LoadModule {
+            template,
+            name,
+            version,
+            digest,
+            unsigned,
+            ..
+        } => Some((
+            Kind::ModuleLoaded,
+            format!(
+                "module {} {} from template {template}, digest {}...{}",
+                String::from_utf8_lossy(name),
+                String::from_utf8_lossy(version),
+                // The first 16 bytes: the whole would not fit a record.
+                digest[..16]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+                if *unsigned { ", unsigned" } else { "" }
+            ),
+        )),
+        Request::UnloadModule {
+            name,
+            version,
+            kill,
+        } => Some((
+            Kind::ModuleUnloaded,
+            format!(
+                "module {} {}{}",
+                String::from_utf8_lossy(name),
+                String::from_utf8_lossy(version),
+                if *kill { ", its children ended" } else { "" }
+            ),
+        )),
         // Every change of the floor and every exception to it (design D18).
         Request::Floor { deny, carved } => Some((
             Kind::Floor,

@@ -218,7 +218,7 @@ pub fn size(text: &str) -> Result<u64, String> {
 }
 
 /// `90s`, `500ms` or `2m`, in nanoseconds.
-fn time(text: &str) -> Result<u64, String> {
+pub fn time(text: &str) -> Result<u64, String> {
     let bad = || format!("--cpu-time {text}: a time such as 90s or 500ms");
     let (digits, ns) = if let Some(d) = text.strip_suffix("ms") {
         (d, 1_000_000)
@@ -314,6 +314,110 @@ pub fn show_limits(l: &Limits) -> String {
     } else {
         out.join(", ")
     }
+}
+
+/// A module policy file, `rhizo run --modules FILE` (design D3 of
+/// `add-cell-modules`): a `[budget]` table (`children`, `memory`, `cpu`
+/// and `sockets`; `cpu` unlimited if absent, the others 0), `approver`
+/// (`parent`, the default, or `host`) at the top or in `[budget]`, and an
+/// `[[allow]]` table per entry: `module`, `version` (a prefix; any if
+/// absent), caps `memory`, `cpu` and `sockets` (none if absent), `ask =
+/// true`, `egress = "granted"` and `unsigned = true`. Sizes are written
+/// as `--mem` takes them, times as `--cpu-time`; comments start with `#`.
+pub fn parse_policy(text: &str) -> Result<Modules, String> {
+    use rhizo_control::cell::Allow;
+    let mut m = Modules {
+        cpu_ns: u64::MAX,
+        ..Modules::default()
+    };
+    let mut table = "";
+    for (n, line) in text.lines().enumerate() {
+        let at = |why: String| format!("line {}: {why}", n + 1);
+        let line = match line.find('#') {
+            // A `#` inside a string is no comment.
+            Some(i) if line[..i].matches('"').count() % 2 == 0 => &line[..i],
+            _ => line,
+        }
+        .trim();
+        match line {
+            "" => continue,
+            "[budget]" => table = "budget",
+            "[[allow]]" => {
+                if m.entries.len() == 64 {
+                    return Err(at("more than 64 entries".into()));
+                }
+                table = "allow";
+                m.entries.push(Allow {
+                    memory: u64::MAX,
+                    cpu_ns: u64::MAX,
+                    sockets: u32::MAX,
+                    ..Allow::default()
+                });
+            }
+            _ if line.starts_with('[') => return Err(at(format!("unknown table `{line}`"))),
+            _ => {
+                let (key, value) = line
+                    .split_once('=')
+                    .map(|(k, v)| (k.trim(), v.trim()))
+                    .ok_or_else(|| at(format!("expected KEY = VALUE, not `{line}`")))?;
+                let text = value
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .unwrap_or(value);
+                let int = || {
+                    text.parse::<u32>()
+                        .map_err(|_| at(format!("{key}: a number, not `{value}`")))
+                };
+                let yes = || match value {
+                    "true" => Ok(true),
+                    "false" => Ok(false),
+                    _ => Err(at(format!("{key}: true or false, not `{value}`"))),
+                };
+                let size = || size(text).map_err(|_| at(format!("{key}: a size such as 256M")));
+                let cpu = || time(text).map_err(|_| at(format!("{key}: a time such as 90s")));
+                match (table, key) {
+                    ("" | "budget", "approver") => {
+                        m.host = match text {
+                            "host" => true,
+                            "parent" => false,
+                            _ => {
+                                return Err(at(format!("approver: parent or host, not `{value}`")));
+                            }
+                        }
+                    }
+                    ("budget", "children") => m.children = int()?,
+                    ("budget", "memory") => m.memory = size()?,
+                    ("budget", "cpu") => m.cpu_ns = cpu()?,
+                    ("budget", "sockets") => m.sockets = int()?,
+                    ("allow", key) => {
+                        let e = m.entries.last_mut().expect("an entry");
+                        let flag = |e: &mut Allow, bit: u8, on: bool| {
+                            e.flags = if on { e.flags | bit } else { e.flags & !bit };
+                        };
+                        match key {
+                            "module" => e.module = text.as_bytes().to_vec(),
+                            "version" => e.version = text.as_bytes().to_vec(),
+                            "memory" => e.memory = size()?,
+                            "cpu" => e.cpu_ns = cpu()?,
+                            "sockets" => e.sockets = int()?,
+                            "ask" => flag(e, allow::ASK, yes()?),
+                            "unsigned" => flag(e, allow::UNSIGNED, yes()?),
+                            "egress" if text == "granted" => flag(e, allow::EGRESS_GRANTED, true),
+                            "egress" => {
+                                return Err(at(format!("egress: only \"granted\", not `{value}`")));
+                            }
+                            _ => return Err(at(format!("unknown key `{key}` in [[allow]]"))),
+                        }
+                    }
+                    _ => return Err(at(format!("unknown key `{key}`"))),
+                }
+            }
+        }
+    }
+    if let Some(i) = m.entries.iter().position(|e| e.module.is_empty()) {
+        return Err(format!("entry {} has no `module`", i + 1));
+    }
+    Ok(m)
 }
 
 /// A module policy as `rhizo ps --tree` shows it under its cell: its
@@ -672,5 +776,72 @@ mod tests {
         );
         assert!(rows[5].starts_with("    3 "), "{rows:?}");
         assert_eq!(rows.len(), 6, "{rows:?}");
+    }
+
+    /// Design D3's policy file, as `run --modules` reads it.
+    #[test]
+    fn policy_files_are_read() {
+        let text = r#"
+# Budget for all modules together.
+[budget]
+children = 4          # modules alive at once
+memory   = "768M"
+cpu      = "10m"
+sockets  = 16
+
+approver = "host"
+
+[[allow]]
+module  = "python"
+version = "3.13"
+[[allow]]
+module  = "numpy"
+version = "2"
+memory  = "256M"
+[[allow]]
+module  = "requests"
+ask     = true
+[[allow]]
+module  = "net"
+egress  = "granted"
+unsigned = true
+"#;
+        let m = parse_policy(text).unwrap();
+        assert_eq!(
+            (m.children, m.memory, m.cpu_ns, m.sockets, m.host),
+            (4, 768 << 20, 600_000_000_000, 16, true)
+        );
+        let names: Vec<&[u8]> = m.entries.iter().map(|e| &e.module[..]).collect();
+        assert_eq!(names, [&b"python"[..], b"numpy", b"requests", b"net"]);
+        assert_eq!(m.entries[0].version, b"3.13");
+        assert_eq!(m.entries[0].memory, u64::MAX, "no cap");
+        assert_eq!(m.entries[1].memory, 256 << 20);
+        assert_eq!(m.entries[2].flags, allow::ASK);
+        assert_eq!(m.entries[3].flags, allow::EGRESS_GRANTED | allow::UNSIGNED);
+        let empty = parse_policy("").unwrap();
+        assert_eq!(
+            (empty.children, empty.cpu_ns, empty.host),
+            (0, u64::MAX, false)
+        );
+        assert!(empty.entries.is_empty());
+        for (bad, why) in [
+            ("[budget]\nchildren = many", "line 2: children: a number"),
+            ("[budget]\nmemory = \"lots\"", "a size"),
+            ("approver = \"agent\"", "parent or host"),
+            (
+                "[[allow]]\nmodule = \"x\"\negress = \"full\"",
+                "only \"granted\"",
+            ),
+            ("[[allow]]\nask = yes\nmodule = \"x\"", "true or false"),
+            ("[[allow]]\nversion = \"1\"", "entry 1 has no `module`"),
+            ("[limits]", "unknown table"),
+            ("colour = \"red\"", "unknown key"),
+            ("module", "expected KEY = VALUE"),
+        ] {
+            let e = parse_policy(bad).unwrap_err();
+            assert!(e.contains(why), "{bad:?}: {e}");
+        }
+        let many = "[[allow]]\nmodule = \"m\"\n".repeat(65);
+        assert!(parse_policy(&many).unwrap_err().contains("more than 64"));
     }
 }

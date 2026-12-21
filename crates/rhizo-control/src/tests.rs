@@ -1368,6 +1368,34 @@ fn request() -> impl Strategy<Value = Request> {
                 rights: bits & rights::ACCEL,
                 label,
             }),
+        (
+            any::<u32>(),
+            bytes(),
+            bytes(),
+            any::<[u8; 64]>(),
+            any::<bool>(),
+            egress(),
+            limits()
+        )
+            .prop_map(|(template, name, version, digest, unsigned, egress, min)| {
+                Request::LoadModule {
+                    template,
+                    name,
+                    version,
+                    digest,
+                    unsigned,
+                    egress,
+                    min,
+                }
+            }),
+        Just(Request::Modules),
+        (bytes(), bytes(), any::<bool>()).prop_map(|(name, version, kill)| {
+            Request::UnloadModule {
+                name,
+                version,
+                kill,
+            }
+        }),
     ];
     let handles = proptest::collection::vec(
         (bytes(), any::<u16>(), bytes(), accel_budget()).prop_map(
@@ -1391,7 +1419,40 @@ fn request() -> impl Strategy<Value = Request> {
             Request::Run(run) => Request::Run(Run { accel, ..run }),
             other => other,
         }),
+        1 => (request_v5(), crate::cell::cell_requests::modules()).prop_map(|(r, m)| match r {
+            Request::Run(run) => Request::Run(Run {
+                modules: Some(Box::new(m)),
+                ..run
+            }),
+            other => other,
+        }),
     ]
+}
+
+/// The kernel's module table, in a reply (version 6).
+fn table_rows() -> impl Strategy<Value = Body> {
+    proptest::collection::vec(
+        (
+            bytes(),
+            bytes(),
+            any::<[u8; 64]>(),
+            any::<bool>(),
+            any::<u32>(),
+            proptest::collection::vec(any::<u32>(), 0..4),
+        )
+            .prop_map(
+                |(name, version, digest, unsigned, template, children)| ModuleInfo {
+                    name,
+                    version,
+                    digest,
+                    unsigned,
+                    template,
+                    children,
+                },
+            ),
+        0..4,
+    )
+    .prop_map(Body::Modules)
 }
 
 /// Accelerators and the host's handles on them, in a reply (version 6).
@@ -1668,6 +1729,7 @@ proptest! {
             1 => (any::<u64>(), module_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
             1 => (any::<u64>(), accel_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
             1 => (any::<u64>(), accel_grant_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
+            1 => (any::<u64>(), table_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
         ],
         id in any::<u32>(),
     ) {
@@ -1875,4 +1937,102 @@ fn list_modules_are_an_addition_to_version_5() {
         host_frames(&plain_rows.encode_as(4, 12))[0].payload,
         "version 4 drops what it cannot say"
     );
+}
+
+/// The module table's requests and a policy at `run` are additions to
+/// version 6 (design D4 of `add-cell-modules`): version 5 cannot say them
+/// (`Version` when writing; a version-5 frame of their kinds is unknown,
+/// and a version-5 `run` has nothing after its watch flag), a `run`
+/// without a policy keeps the bytes it had, and a table in a reply is
+/// refused by a version-5 reader.
+#[test]
+fn module_requests_stay_in_version_6() {
+    let policy = crate::cell::Modules {
+        children: 1,
+        memory: 4 << 20,
+        cpu_ns: u64::MAX,
+        sockets: 2,
+        host: true,
+        entries: vec![crate::cell::Allow {
+            module: b"net".to_vec(),
+            version: Vec::new(),
+            memory: u64::MAX,
+            cpu_ns: u64::MAX,
+            sockets: u32::MAX,
+            flags: crate::cell::allow::UNSIGNED,
+        }],
+    };
+    let load = Request::LoadModule {
+        template: 4,
+        name: b"net".to_vec(),
+        version: b"1".to_vec(),
+        digest: [0xa5; 64],
+        unsigned: true,
+        egress: Egress::Full,
+        min: Limits::NONE,
+    };
+    let unload = Request::UnloadModule {
+        name: b"net".to_vec(),
+        version: b"1".to_vec(),
+        kill: true,
+    };
+    let with_policy = Request::Run(Run {
+        modules: Some(Box::new(policy)),
+        ..run_request()
+    });
+    for request in [load.clone(), Request::Modules, unload, with_policy.clone()] {
+        assert_eq!(
+            request.encode_as(PREVIOUS, 1),
+            Err(Error::Version),
+            "{request:?}"
+        );
+        let found = frames(&request.encode_as(VERSION, 1).unwrap());
+        assert_eq!(Request::decode(&found[0]), Ok(request));
+    }
+    for kind in [0x1e, 0x1f, 0x20] {
+        let old = Frame {
+            version: PREVIOUS,
+            kind,
+            ..frames(&load.encode(1)).remove(0)
+        };
+        assert_eq!(Request::decode(&old), Err(Error::UnknownKind));
+    }
+    // A run without a policy has the bytes it had; with one, they follow.
+    let plain = Request::Run(run_request()).encode(1);
+    let more = with_policy.encode(1);
+    assert_eq!(more[HEADER_LEN..plain.len()], plain[HEADER_LEN..]);
+    let old = Frame {
+        version: PREVIOUS,
+        ..frames(&more).remove(0)
+    };
+    assert_eq!(Request::decode(&old), Err(Error::Malformed));
+    // A policy cut short, or with an unknown flag, is refused.
+    let mut short = frames(&more).remove(0);
+    short.payload.pop();
+    assert_eq!(Request::decode(&short), Err(Error::Malformed));
+    let mut flags = frames(&more).remove(0);
+    *flags.payload.last_mut().unwrap() = 0x80;
+    assert_eq!(Request::decode(&flags), Err(Error::Malformed));
+    // A digest cut short.
+    let mut cut = frames(&load.encode(1)).remove(0);
+    cut.payload.truncate(4 + 4 + 3 + 4 + 1 + 40);
+    assert_eq!(Request::decode(&cut), Err(Error::Malformed));
+    let reply = Message::Done {
+        ns: 1,
+        body: Body::Modules(vec![ModuleInfo {
+            name: b"net".to_vec(),
+            version: b"1".to_vec(),
+            digest: [0xa5; 64],
+            unsigned: true,
+            template: 4,
+            children: vec![7, 9],
+        }]),
+    };
+    let found = host_frames(&reply.encode(2));
+    assert_eq!(Message::decode(&found[0]), Ok(reply));
+    let old = Frame {
+        version: PREVIOUS,
+        ..found[0].clone()
+    };
+    assert_eq!(Message::decode(&old), Err(Error::Malformed));
 }
