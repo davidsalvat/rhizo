@@ -22,7 +22,7 @@ pub(crate) struct Peer {
     tcp: SocketHandle,
     udp: SocketHandle,
     /// Whether it closes its side once the client closed its own.
-    closes: bool,
+    pub(crate) closes: bool,
     /// How long it thinks before echoing (nanoseconds), and what it holds
     /// meanwhile with the time it arrived.
     delay: u64,
@@ -145,15 +145,15 @@ impl Peer {
 }
 
 /// A kernel's sockets on a card with address 10.0.0.2/24, and the peer.
-struct World {
-    net: Net,
-    link: QueueLink,
-    peer: Peer,
-    now: u64,
+pub(crate) struct World {
+    pub(crate) net: Net,
+    pub(crate) link: QueueLink,
+    pub(crate) peer: Peer,
+    pub(crate) now: u64,
 }
 
 impl World {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::with_gateway(None)
     }
 
@@ -179,7 +179,7 @@ impl World {
     }
 
     /// A socket of `ty` made by a call of the cell with network `key`.
-    fn socket_in(&mut self, key: u32, ty: Type) -> Handle {
+    pub(crate) fn socket_in(&mut self, key: u32, ty: Type) -> Handle {
         self.net.enter(Ports::new(key));
         let s = self.net.socket(Family::Inet, ty).unwrap();
         self.net.leave();
@@ -187,7 +187,7 @@ impl World {
     }
 
     /// Lets frames cross the wire for `ms` milliseconds.
-    fn run(&mut self, ms: u64) {
+    pub(crate) fn run(&mut self, ms: u64) {
         for _ in 0..ms {
             self.now += MS;
             self.net.poll_wire(&mut self.link, self.now);
@@ -213,7 +213,7 @@ impl World {
     }
 }
 
-fn drain(net: &mut Net, h: Handle) -> Result<Vec<u8>> {
+pub(crate) fn drain(net: &mut Net, h: Handle) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     net.recv(h, usize::MAX, false, &mut |b| {
         out.extend_from_slice(b);
@@ -618,7 +618,7 @@ fn tcp_rule(ip: [u8; 4], port: u16) -> Rule {
     Rule::new(Proto::Tcp, ip, 32, port, port).unwrap()
 }
 
-fn peer_at(port: u16) -> Addr {
+pub(crate) fn peer_at(port: u16) -> Addr {
     Addr::Inet { ip: PEER, port }
 }
 

@@ -13,7 +13,7 @@ version 21 is reserved for this change.
 ## 1. Libraries
 
 - [x] 1.1 `rhizo-cap`: `tree/budgets.rs` with `NetBudget`, owners, carving, `set_net`, `own_net`, promotion, and deadlines (`OnDeadline`, the clock, `set_deadline`, `pause`, `resume`, `next_deadline`, `take_expired`), time passed in, kept in `Tree::extras`; the calls in `add_copies`, `reparent`, `end`, `rekey` and `check` (D1, D3); property tests that every owner's carved budgets fit after any sequence of sets, moves, copies and ends, that a promotion creates no budget, and that a refused change leaves the tree as it was; verify `cargo test -p rhizo-cap budgets`
-- [ ] 1.2 `rhizo-net`: `budget.rs` with buckets per owner, the table of networks, charges in the card arms of `send`, `recv`, `send_datagram` and `connect_out`, the refill and wake-up in `poll_wire`, `drop_network` and `rename_network` (D2); host tests of the bound over intervals, end of file, whole datagrams, `ENOBUFS` on connections, and loopback never charged; verify `cargo test -p rhizo-net budget`
+- [x] 1.2 `rhizo-net`: `budget.rs` with buckets per owner, the table of networks, charges in the card arms of `send`, `recv`, `send_datagram` and `connect_out`, the refill and wake-up in `poll_wire`, `drop_network` and `rename_network` (D2); host tests of the bound over intervals, end of file, whole datagrams, `ENOBUFS` on connections, and loopback never charged; verify `cargo test -p rhizo-net budget`
 - [x] 1.3 `rhizo-control`: `Budgets` and the trailing record on `limits` in version 6, refused by `encode_as(5)`, with every decoding check (D7); verify `cargo test -p rhizo-control`
 
 ## 2. Kernel
@@ -23,7 +23,7 @@ version 21 is reserved for this change.
 
 ## 3. Control plane
 
-- [ ] 3.1 `kernel/src/control/budgets.rs`: the `limits` record applied, the scoped checks, `server.expire()` with the `expired` audit record (kind 33, as reserved by the coordinator), the stop condition (D4, D7); verify `cargo xtask check`
+- [ ] 3.1 `kernel/src/control/budgets.rs`: the `limits` record applied, the scoped checks (`control/tree.rs`'s match on `limits` reads `budgets` too: a scoped client only narrows, so a higher rate or more connections, removing a budget (`Some(None)`), and a later or removed deadline are each refused, with a test each), `server.expire()` with the `expired` audit record (kind 33, as reserved by the coordinator), the stop condition (D4, D7); verify `cargo xtask check`
 - [ ] 3.2 `rhizo run|load|policy --net-rate --net-conns --deadline --on-deadline`, with `run` and `load` holding egress at `none` until the budget is set and killing the cell on a refusal (D7); verify `cargo test -p rhizo-cli` and the `control` test step on both architectures, with a cell killed at its deadline and its audit record, and a cell run with `--egress full --net-rate` that tries the card from its first instruction and reaches it only once its budget is set (decision 5)
 
 ## 4. Snapshot

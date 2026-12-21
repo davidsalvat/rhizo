@@ -5,7 +5,8 @@ Over any interval of length `T`, the sockets charging one network
 budget SHALL move at most its depth (a tenth of a second of its rate, at
 least 1,500 bytes) plus its rate times `T` bytes through the network
 card in each direction, `smoltcp`'s own acknowledgements and
-retransmissions not counted. Loopback, Unix sockets and channels SHALL
+retransmissions not counted, plus what a datagram larger than the depth
+owes (it passes on a full allowance). Loopback, Unix sockets and channels SHALL
 never be charged.
 
 #### Scenario: Rate held
