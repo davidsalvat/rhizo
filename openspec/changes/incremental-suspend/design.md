@@ -4,7 +4,7 @@ Given by the coordinator:
 - specs first, in this change;
 - snapshot format version 18 was reserved for this change if it needed
   one; it needed none, and the later on-disk diff (D7) takes version 20
-  (decided by the coordinator: 18 goes to a CPU-profile change, 19 to
+  (decided by the coordinator: 18 goes to `add-cpu-profile`, 19 to
   signals);
 - tell the coordinator before touching `kernel/src/cell/{live,sched,host}.rs`;
 - new metrics for the diff size, the suspend time and its 90th
@@ -274,8 +274,8 @@ ends the tree section. But the kernel resolves a base only among module
 templates.
 
 **The on-disk diff. Decided by the coordinator: (a), version 20 is
-reserved for the later change (it was 18; the coordinator gave 18 to a
-CPU-profile change and 19 to signals).**
+reserved for the later change (it was 18; the coordinator gave 18 to
+`add-cpu-profile` and 19 to signals).**
 
 - **(a) Not in this change (recommended).**
   - The comparison's losses are the in-kernel suspend's size, time and
