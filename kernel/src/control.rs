@@ -505,7 +505,11 @@ impl Server {
                 egress,
                 ceiling,
             } => self.policy(cell, &egress, ceiling.as_ref()),
-            Request::Limits { cell, limits } => self.limits(cell, &limits),
+            Request::Limits {
+                cell,
+                limits,
+                budgets,
+            } => self.limits(cell, &limits, budgets),
             Request::Scoped { root, request } => self.scoped(id, root, *request),
             Request::Floor {
                 deny,
