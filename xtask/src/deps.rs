@@ -76,6 +76,8 @@ pub const ALLOWED: &[(&str, &[&str])] = &[
             "rhizo-snapshot",
             "rhizo-accel",
             "rhizo-hal",
+            "rhizo-fs",
+            "rhizo-cell",
         ],
     ),
 ];

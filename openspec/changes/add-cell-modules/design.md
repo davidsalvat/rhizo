@@ -957,6 +957,11 @@ coordinator for task 3.2).**
 - **The proxy's cache and log stay in the VM's state** (`<state>/proxy`, design D5a) after `rhizo down`, beside the audit log.
 - **`--twice` runs the builders one after the other.** The first is frozen as soon as it prints `warm`, the second is compared and killed; a difference writes nothing.
 
+**`module review` and `approve`, as built** (`cli/src/review.rs`):
+
+- **Review reads the snapshot on the host.** It decodes the module's snapshot with `rhizo-snapshot` and walks its files with `rhizo-fs`, the kernel's own code (two more workspace crates under `rhizo-cli`). It prints the manifest, the file's size and digest, the egress it requests, the lockfile from `/build/lock.txt`, and every file under `site-packages` with its size. A lockfile whose digest is not the manifest's `lockfile_digest` fails the review.
+- **Approve reviews first.** Then it signs with trusted comment `name@version timestamp:now` (with `base:<digest>` when the manifest has a base), checks the signature as `module load` does, and copies the file and its `.minisig` into the catalogue. It adds a `module-approved` host record (name, version, digest, key) to the audit log. The key is the one `--key` names, or else the only module key trusted, chosen as `module resign` chooses it.
+
 ## D5a. The package proxy (`rhizo proxy`)
 
 The builder's only way out is a minimal proxy that Rhizo ships. It is a
