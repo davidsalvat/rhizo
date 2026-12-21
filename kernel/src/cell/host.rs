@@ -310,6 +310,9 @@ impl Host {
         if ASKED.load(Ordering::Relaxed) {
             self.serve_requests();
         }
+        if signals::NOTICES.load(Ordering::Relaxed) {
+            self.serve_notices();
+        }
     }
 
     /// [`collect`](Self::collect) once cells ended: out of line, so the run

@@ -10,6 +10,25 @@ use super::*;
 use rhizo_abi::Delivered;
 use rhizo_hal::PhysicalMemory;
 
+/// Whether notices between cells wait for the host to post them (design
+/// D8): set by the sender, cleared by [`Host::serve_notices`], which
+/// [`Host::collect`] calls only while it is set (hook H1 of design D10).
+pub(super) static NOTICES: AtomicBool = AtomicBool::new(false);
+
+impl Host {
+    /// Posts the notices between cells that wait (design D8, 4). Out of
+    /// line, so the host's loop pays one load while none wait.
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::unused_self,
+        reason = "the notice table it posts from comes in the next step of task 2.4"
+    )]
+    pub(super) fn serve_notices(&mut self) {
+        NOTICES.store(false, Ordering::Release);
+    }
+}
+
 /// Delivers what the current thread of `live` (whose key is `key`, see
 /// [`fp_key`]) can take now, through the TLB of `gang` when other CPUs may
 /// run the cell's code. Returns the signal the cell ends by, if one ends
