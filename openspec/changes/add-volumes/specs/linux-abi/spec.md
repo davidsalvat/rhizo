@@ -20,3 +20,12 @@ CPU, and other threads of its cell SHALL run meanwhile.
 #### Scenario: A read larger than the cache
 - **WHEN** a cell reads 16 MiB in one call from a file of a volume with a 1 MiB cache
 - **THEN** the call returns 16 MiB with the file's data
+
+### Requirement: File locks are refused
+The kernel has no advisory file locks: `flock`, and `fcntl` with a lock
+command, SHALL fail on every file, and SHALL NOT report a lock as held or
+as free.
+
+#### Scenario: A program that locks
+- **WHEN** a cell asks for an exclusive lock on a file, of its own or in a volume, through `flock` and through `fcntl(F_SETLK)`
+- **THEN** both calls fail

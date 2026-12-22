@@ -147,6 +147,20 @@ the log counts only if its record and all its data match; a commit cut by
 a power loss was never acknowledged. Its data is at most half the cache,
 so the check is short.
 
+**A commit that does not check** ends the log. A record names its
+generation and commit number in its first and its last block, so what was
+dropped can be told apart:
+
+- **The last one**: the volume attaches at the commit before it, and the
+  kernel reports "last commit dropped" with its number on the console, in
+  an audit record and in the volume's line of `rhizo volume ls`, until the
+  volume is detached. A power loss during a commit and later damage to an
+  acknowledged one look the same, so the report claims neither. If neither
+  block can be read, nothing shows that the commit existed.
+- **An earlier one**, with a later commit of the same generation behind
+  it: commits are written one at a time, so this is damage, not a power
+  loss. The volume is refused, not rolled back past acknowledged commits.
+
 **What a cell may rely on:**
 
 - After `fsync` or `fdatasync` returns 0 on any descriptor of a volume,
@@ -197,6 +211,14 @@ reserved root's memory passes, and the grant is refused if it does not
 fit. It returns when the volume is detached. Nobody pays per block, so a
 cell with a 16 MiB limit can hold gigabytes, and no other domain's memory
 figures move as a volume fills.
+
+**All volumes together** take at most a quarter of the memory cells share,
+fixed at boot, and at most 32 can be attached, the entries of the table.
+So neither one large volume nor many small ones can take the machine from
+the cells. **A refused attach changes nothing**: the memory is checked and
+set aside first, attaching only reads the disk, and the grant and the
+mount are made last. On any refusal (no room, a volume that breaks its
+format, the exposure check, the mount point) the memory goes back.
 
 The cache belongs to one volume. Clean blocks are evicted by a clock; a
 block read for a waiting thread stays until used once. Dirty blocks take
@@ -387,20 +409,29 @@ gives an error or lost data, never a wild access, a panic or a wait.
   thousands. The B-tree of D2 is the way out if a workload needs more.
 - **A flush per half cache** limits writing in order on slow disks;
   `--cache` raises it and `volume.write_mib_s` shows it.
-- **Damage to the last commit's data** by the host's disk looks like a
-  commit cut by a power loss, so that commit is dropped without a word.
-  Damage to older data is not detected at all: keeping data at rest whole
-  is the host's job.
+- **Damage by the host's disk** to the last commit drops it, with a report
+  that cannot tell it from a power loss (D4). Damage to older file data is
+  not detected at all: keeping data at rest whole is the host's job.
 - **Polling**: with other cells running, a finished read is seen when the
   boot CPU next polls. If `volume.read_us` shows it under load, the
   waiting CPU polls too.
 
-## Decided by the coordinator, to be confirmed
+## Next after this change
+
+Mapping and starting files of a volume (`mmap`, `execve`), and advisory
+locks (`flock`, `fcntl`), are the next change after this one. The obvious
+first uses of a volume need them: Python packages with compiled modules
+are mapped, and SQLite locks its database. Until then a mapping fails with
+`ENODEV` and **a lock is refused with an error, never granted falsely**: a
+program told that it holds a lock would corrupt what it shares.
+
+## Decided by the coordinator
 
 1. Copies (forks, templates) keep volumes read-only (D8).
-2. Loading a cell whose volume changed since the save is allowed and
-   reported (D8).
+2. Loading a cell whose volume is newer than the save is allowed and
+   reported; an older volume is refused (D8).
 3. `rhizo run --volume` is read-only unless `:rw` is written (D9).
-4. `mmap` and `execve` of files in a volume are left to a later change.
+4. `mmap` and `execve` of files in a volume, and file locks, go to the
+   next change (above).
 5. A volume's memory is set aside outside every cell's limit: about 9 MiB
    for 1 GiB and 18 MiB for 10 GiB with the default files and cache (D5).

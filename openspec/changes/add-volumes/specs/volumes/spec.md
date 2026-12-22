@@ -32,11 +32,17 @@ holds SHALL NOT fail for lack of space.
 The kernel SHALL set aside a volume's memory (its cache, maps and names),
 fixed when the volume is created, when it is first granted, refuse the
 grant if it does not fit, and take it back once no grant on the volume is
-left.
+left. All volumes together SHALL take at most a quarter of the memory
+cells share. A refused grant SHALL change neither memory, nor the disk,
+nor the cell.
 
 #### Scenario: Memory back
 - **WHEN** a volume is granted, filled, read and revoked from its only holder
 - **THEN** free memory is as before the grant
+
+#### Scenario: Too much for the machine
+- **WHEN** volumes are granted one after another until the next would take them past a quarter of the memory cells share
+- **THEN** that grant is refused, free memory and the store are as before it, and the volumes granted earlier work on
 
 ### Requirement: Durable commits
 Once `fsync` or `fdatasync` returned 0 on a file of a volume, every
@@ -55,6 +61,25 @@ changes kept whole and in order, later ones absent.
 #### Scenario: Power cut at every request
 - **WHEN** a sequence of writes, renames, removals and `fsync`s runs on a simulated disk whose power is cut at any request, keeping any subset of the writes not yet flushed
 - **THEN** the volume attaches and equals its state at a commit no older than the last acknowledged
+
+#### Scenario: Power cut again and in the log's change
+- **WHEN** the power is cut while a volume changes from one log to the other or writes a header, and cut a second time while it attaches
+- **THEN** the volume attaches at the third boot in the same state as it would have after the first cut
+
+### Requirement: Dropped commits are reported
+When the last commit of a volume's log does not check, the kernel SHALL
+attach the volume as at the commit before it and SHALL report the dropped
+commit's number on its console, in the audit log and in
+`rhizo volume ls`. When a commit that is not the last does not check, it
+SHALL refuse the volume.
+
+#### Scenario: Damaged last commit
+- **WHEN** a byte of the last commit's data is changed in the store while the VM is stopped, and the volume is granted at the next boot
+- **THEN** the volume is as at the commit before, and `rhizo volume ls` shows the last commit dropped with its number
+
+#### Scenario: Damaged earlier commit
+- **WHEN** a byte of an earlier commit's record is changed instead
+- **THEN** the volume is refused with the reason and the store is unchanged
 
 ### Requirement: Changes commit by themselves
 A change to a volume SHALL be committed at most 5 seconds after it was

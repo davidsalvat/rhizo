@@ -43,10 +43,11 @@ with another cell.
 
 - Mapping (`mmap`) or starting files of a volume: `ENODEV`, as for every
   live view. A Python environment with compiled modules, or a binary,
-  cannot run from a volume yet. `add-cell-processes` 1.4 lifts this for
-  family volumes; doing the same here is a later change.
+  cannot run from a volume yet.
 - Advisory file locks (`flock`, `fcntl(F_SETLK)`): the kernel has none
-  for any file today.
+  for any file today. Asking for one fails.
+- These two are the next change after this one (design, "Next after this
+  change").
 - Copy-on-write clones and snapshots of a volume, growing one, returning
   freed space to the host's file, checksums of data at rest, encryption
   (the host can encrypt the file), I/O rate limits per volume.
