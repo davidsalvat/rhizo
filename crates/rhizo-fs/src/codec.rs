@@ -399,7 +399,10 @@ impl Tables {
                 Target::Event(i) => (4, Some(i)),
                 Target::Epoll(i) => (5, Some(i)),
                 Target::Socket(h) => (6, Some(h)),
-                Target::View(_) | Target::Revoked => (7, None),
+                // A handle's descriptor has no record before format version
+                // 20 (`add-signals`): the kernel refuses to capture a cell
+                // holding one, so none reaches here.
+                Target::View(_) | Target::Revoked | Target::Handle(_) => (7, None),
             };
             out.push(tag);
             if let Some(i) = index {
@@ -422,12 +425,12 @@ impl Tables {
         }
         out.extend_from_slice(&(self.objects.len() as u32).to_le_bytes());
         for slot in &self.objects {
-            let Some(object) = slot else {
+            let Some(object) = slot.as_deref().filter(|o| !matches!(o, Object::Handle(_))) else {
                 out.push(0);
                 continue;
             };
             out.push(1);
-            match &**object {
+            match object {
                 Object::Pipe {
                     data,
                     readers,
@@ -455,6 +458,7 @@ impl Tables {
                         out.extend_from_slice(&e.data.to_le_bytes());
                     }
                 }
+                Object::Handle(_) => unreachable!("filtered out above"),
             }
         }
         out.extend_from_slice(&self.input.unwrap_or(u32::MAX).to_le_bytes());
@@ -794,17 +798,22 @@ impl Tables {
                     Some(e) => e[write as usize] += 1,
                     None => return false,
                 },
-                Target::Event(i) | Target::Epoll(i) => match ends.get_mut(i as usize) {
-                    Some(e) => e[0] += 1,
-                    None => return false,
-                },
+                Target::Event(i) | Target::Epoll(i) | Target::Handle(i) => {
+                    match ends.get_mut(i as usize) {
+                        Some(e) => e[0] += 1,
+                        None => return false,
+                    }
+                }
                 Target::Console | Target::Socket(_) | Target::View(_) | Target::Revoked => {}
             }
             let kind_ok = match (desc.target, self.objects.get(desc_object(desc.target))) {
                 (Target::Pipe(..), Some(Some(o))) => matches!(**o, Object::Pipe { .. }),
                 (Target::Event(_), Some(Some(o))) => matches!(**o, Object::Event { .. }),
                 (Target::Epoll(_), Some(Some(o))) => matches!(**o, Object::Epoll(_)),
-                (Target::Pipe(..) | Target::Event(_) | Target::Epoll(_), _) => false,
+                (Target::Handle(_), Some(Some(o))) => matches!(**o, Object::Handle(_)),
+                (Target::Pipe(..) | Target::Event(_) | Target::Epoll(_) | Target::Handle(_), _) => {
+                    false
+                }
                 _ => true,
             };
             if !kind_ok {
@@ -841,6 +850,7 @@ impl Tables {
                         && data.len() <= io::PIPE_CAP
                 }
                 Some(Object::Event { count, .. }) => held == [1, 0] && *count < u64::MAX,
+                Some(Object::Handle(label)) => held == [1, 0] && !label.is_empty(),
                 Some(Object::Epoll(list)) => {
                     held == [1, 0]
                         && list.iter().all(|e| (e.fd as usize) < FD_MAX)
@@ -923,7 +933,7 @@ impl Tables {
 /// targets).
 fn desc_object(target: Target) -> usize {
     match target {
-        Target::Pipe(i, _) | Target::Event(i) | Target::Epoll(i) => i as usize,
+        Target::Pipe(i, _) | Target::Event(i) | Target::Epoll(i) | Target::Handle(i) => i as usize,
         _ => usize::MAX,
     }
 }

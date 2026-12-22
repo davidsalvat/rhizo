@@ -48,6 +48,13 @@ impl Host {
         // a lazy resume need frames first: refuse what would not fit
         // (design D2 of `add-memory-accounting`); the cell keeps running.
         let (mut live, wake) = self.take_cell(id)?;
+        // A cell handle's descriptor opened with `O_PATH` has no record
+        // before format version 20 (task 4.1 of `add-signals`): refused,
+        // never dropped; the cell keeps running.
+        if live.fs.holds_handle_fds() {
+            self.requeue(live, wake);
+            return None;
+        }
         // Its writable pages are its own: their frames pass to the snapshot
         // (design D2 of `incremental-suspend`), but for its wipe ranges'.
         // Any other page may be copied.
@@ -566,6 +573,9 @@ impl Host {
             false => rhizo_snapshot::Handles::default(),
         };
         let (cell, fs, wx) = self.templates.iter().find(|(c, ..)| c.id == id)?;
+        if fs.holds_handle_fds() {
+            return None; // as `suspend` refuses it
+        }
         let mut bytes = 0;
         PageTable::<Format>::from_root(cell.root)
             .for_each_lower_leaf(&DirectMap, &mut |_, _, size, _| bytes += size.bytes());

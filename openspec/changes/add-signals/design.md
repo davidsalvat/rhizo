@@ -741,3 +741,28 @@ Task 2.4 (decided by the coordinator):
   for it therefore takes its default action: `signal_to_suspended_cell`
   sees `SIGTERM` end the resumed cell, and 4.1 turns that test into a
   handler running.
+- The `O_PATH` descriptor holds the label it was opened under, not the
+  grant. `pidfd_send_signal` finds the caller's cell handle under that
+  label when it is called:
+  - `EPERM` if that handle lacks the signal right;
+  - `ESRCH` once the caller holds none under that label (revoked, or
+    its entry unlinked).
+  Grant slots are reused, so a grant number kept in a descriptor could
+  later name another cell; a label cannot. A fork's copy holds a handle
+  derived from its source's under the same label, so the descriptor it
+  shares works in the copy too.
+- Opening a `/run/rhizo/cell/` entry with `O_PATH` needs no right, as on
+  Linux. `pidfd_send_signal` checks the right. Any other `/run/rhizo`
+  entry opened with `O_PATH` gives `ENXIO`, as before. The descriptor's
+  object counts as one file block against the cell's memory, as an event
+  counter's does.
+- `Host::suspend` and `Host::template_snapshot` refuse a cell holding
+  such a descriptor, and the cell keeps running. The control kernel's
+  `suspend` and `save` answer `Invalid` with the reason. `suspend --tree`
+  leaves such a cell running, as it leaves a cell whose snapshot does
+  not fit. Freezing into a template keeps the descriptor in memory, as a
+  fork does.
+- The spec scenario "Signal right alone" asks that the right not give
+  input or observation. `signal_through_a_grant` checks both. Asking to
+  suspend the target through the kernel endpoint is checked by 2.5's
+  `signal_right_grants_only_signals`.

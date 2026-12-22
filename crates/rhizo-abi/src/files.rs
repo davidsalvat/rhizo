@@ -94,6 +94,8 @@ pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     match cx.fs.kind(fd) {
         Err(e) => return err(e),
         Ok(Kind::File | Kind::Dir) => {}
+        // Opened with `O_PATH`: no input or output (change `add-signals`).
+        Ok(Kind::Handle) => return -EBADF,
         Ok(_) if offset.is_some() => return -ESPIPE,
         Ok(Kind::Console) => return 0, // standard input is empty
         Ok(Kind::Pipe) => return poll::read_pipe(cx, fd, addr, len),
@@ -143,6 +145,8 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
     match cx.fs.kind(fd) {
         Err(e) => return err(e),
         Ok(Kind::File | Kind::Dir) => {}
+        // Opened with `O_PATH`: no input or output (change `add-signals`).
+        Ok(Kind::Handle) => return -EBADF,
         Ok(_) if offset.is_some() => return -ESPIPE,
         Ok(Kind::Console) => return console(cx, cell, addr, len),
         Ok(Kind::Pipe) => return poll::write_pipe(cx, fd, addr, len),
@@ -256,6 +260,11 @@ pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Service
             Ok(fd) => fd,
             // An entry of `/run/rhizo` (design D9 of `add-cell-hierarchy`).
             Err(Error::NoDevice) => match cx.fs.rhizo_entry(dir, &name) {
+                // A cell handle's entry opened with `O_PATH`: a descriptor
+                // only signals go through (design D8 of `add-signals`).
+                Ok(rhizo_fs::Kept::Grant(g)) if flags & O_PATH != 0 => {
+                    return handle_fd(cx, cell, g, &name, flags);
+                }
                 Ok(rhizo_fs::Kept::Generation) => return generation(cx, cell, access, flags),
                 Ok(entry) => {
                     let nonblock = flags & O_NONBLOCK != 0;
@@ -274,6 +283,43 @@ pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Service
         Ok(fd as i64)
     };
     run().unwrap_or_else(|e| e)
+}
+
+/// `O_PATH`, the same on both architectures.
+const O_PATH: u64 = rhizo_fs::O_PATH_FLAG as u64;
+
+/// A descriptor of the entry `name` of grant `g` (its last component the
+/// handle's label), opened with `O_PATH`: `ENXIO` unless it is a cell
+/// handle still the cell's under that label. Its object counts as a file block against the cell's
+/// memory, as an event counter's does.
+fn handle_fd<F, M, T, A: Frames, S: Services>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    cell: &Cell,
+    g: u32,
+    name: &[u8],
+    flags: u64,
+) -> Result<i64, i64> {
+    const ENXIO: i64 = 6;
+    let label = name.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    let on_cell = cx
+        .net
+        .handles()
+        .and_then(|hs| hs.grants.get(g))
+        .is_some_and(|x| {
+            matches!(x.object(), rhizo_cap::Object::Cell(_))
+                && x.holder() == cell.id
+                && x.label().as_bytes() == label
+        });
+    if !on_cell {
+        return Err(-ENXIO);
+    }
+    let before = cx.held();
+    if !cx.store(FILE_BLOCK) {
+        return Err(-ENOMEM);
+    }
+    let opened = cx.fs.handle_fd(label, flags & O_CLOEXEC != 0);
+    cx.settle(FILE_BLOCK, before);
+    Ok(opened.map_err(err)?.into())
 }
 
 /// Where a cell reads its copy generation (design D22 of
@@ -660,7 +706,7 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A, S>(
             Kind::Console => DT_CHR,
             Kind::Socket => DT_SOCK,
             Kind::Pipe => DT_FIFO,
-            Kind::Event | Kind::Epoll => 0,
+            Kind::Event | Kind::Epoll | Kind::Handle => 0,
         });
         out.extend_from_slice(&e.name);
         out.resize(out.len() + reclen - 19 - e.name.len(), 0);
