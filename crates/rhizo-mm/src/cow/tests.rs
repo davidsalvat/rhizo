@@ -405,9 +405,13 @@ fn clean_pages_are_written_in_place<F: EntryFormat>() {
     w.map(&pt, 0x1000, PageSize::Small, CLEAN);
     w.map(&pt, 0x2000, PageSize::Small, RO);
     w.map(&pt, 0x4000_0000_0000, PageSize::Large, CLEAN);
-    // The walk of its pages shows a clean page as its cell sees it:
-    // writable, and clean.
-    let shown = |w: &World<F>| w.leaves(&pt).iter().map(|l| l.3).collect::<Vec<_>>();
+    // The walk of its pages that asks for the marks shows a clean page as
+    // its cell sees it: writable, and clean.
+    let shown = |w: &World<F>| {
+        let mut out = Vec::new();
+        pt.for_each_lower_leaf_marked(&w.mem, true, &mut |_, _, _, f| out.push(f));
+        out
+    };
     let clean = RW | PageFlags::CLEAN;
     assert_eq!(shown(&w), [clean, RO, clean]);
     let before = w.frames.live();

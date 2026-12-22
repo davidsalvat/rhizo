@@ -71,7 +71,8 @@ know, without comparing, which pages the cell has not written since.
 - **Which pages are copied.**
   - The kernel refuses with `NotTracked` if the cell's last tracked save
     did not have that id. A cell's tracking state is the id of its last
-    tracked save, kept with its suspended snapshot.
+    tracked save, kept by the control kernel's entry for the cell (see
+    As built, task 1.2).
   - `laid_out` writes a clean page as a BASE record and copies every
     other page.
   - Shared frames that are not clean are copied whole, as today.
@@ -194,15 +195,27 @@ Task 1.2:
   takes 20, its step from 19.
 - **The tree section's `ids` part** (export id, since; 16 bytes) goes
   between the base digest and the `cpu` part, so the `cpu` part stays the
-  section's last 40 bytes. A section names a diff's base by id or by
-  digest, never both: `add_base` zeroes `since` as it adds the digest.
-- **The cell carries its export id** (`Cell::tracked`), as it carries its
-  copy generation: capture writes it, `Snapshot::cell` reads it back, so
-  the id survives any number of resumes and suspends, and a fork keeps
-  it with the pages it shares.
-- **`for_each_lower_leaf` shows a clean page as its cell sees it**,
-  writable and `CLEAN`, so capture keeps both, and suspend still passes
-  its frame to the snapshot as a writable page's.
+  section's last 40 bytes. Only an export writes it, in place
+  (`tree::set_ids`); a capture writes zeros, and `TreeState` does not
+  hold the ids, so decoding the section, which every suspend and resume
+  does, costs what it did. A file names a diff's base by id or by
+  digest, never both: `add_base` zeroes `since` as it adds the digest,
+  and `from_bytes` refuses both.
+- **The export id is not the cell's.** The cell carries one bit,
+  `Cell::tracked` (saved with tracking: its pages may be clean), in the
+  padding after `exposed` and `cpu`, so `Cell` stays 1,024 bytes. A
+  `u64` id there grew it and cost a lazy resume 23 more instructions on
+  AArch64 (`cell.resume_insns`, over its gate on #333). The id of the
+  last tracked save is kept by the control kernel's entry for the cell
+  (task 2.1), which checks a diff's `since` against it.
+- **Only a tracked cell's walks look for marks.**
+  `for_each_lower_leaf` reports each entry's flags as they are;
+  `for_each_lower_leaf_marked(marks)` shows a clean page, with `marks`,
+  as its cell sees it: writable and `CLEAN`. Capture passes
+  `Cell::tracked`, so an untracked cell's suspend tests no entry for the
+  mark (testing every leaf cost `cell.crowded_suspend_insns` 2.1% on
+  AArch64). The snapshot keeps the bit (`Snapshot::tracked`, not
+  encoded): restore and export look for marks only then.
 - **`Snapshot::export_tracked`** writes the ids, lays the snapshot out
   (with `since`, clean pages as base records), then marks every writable
   page that is not write-or-execute clean. Read-only pages are never
@@ -213,5 +226,5 @@ Task 1.2:
   domain keeps the marks: it stays in the kernel.
 - **The mark is read apart from `Snapshot::page`** (`Snapshot::clean`),
   which every lookup of a lazy resume calls: read there, it cost an
-  eager resume 4% more instructions on x86_64; read only for writable
-  pages as they are restored, 1.4%.
+  eager resume 4% more instructions on x86_64. It is read only for a
+  tracked snapshot's writable pages as they are restored.

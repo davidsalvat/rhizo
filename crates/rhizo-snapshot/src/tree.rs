@@ -111,12 +111,6 @@ pub struct TreeState {
     /// recorded (`None`: unrecorded, a file of version 17 or a capture
     /// the kernel has not resolved yet).
     pub cpu: Seen,
-    /// The export id of the cell's last tracked save, 0 if none (version
-    /// 19, design D2 of `diff-save`).
-    pub export_id: u64,
-    /// The export id a diff the kernel wrote is relative to, 0 for a whole
-    /// file; never kept in the kernel's snapshots.
-    pub since: u64,
 }
 
 fn proto_byte(p: Proto) -> u8 {
@@ -198,8 +192,8 @@ pub(crate) fn encode(t: &TreeState, out: &mut Vec<u8>) {
     if !m.is_empty() {
         encode_modules(m, out);
     }
-    out.extend_from_slice(&t.export_id.to_le_bytes());
-    out.extend_from_slice(&t.since.to_le_bytes());
+    // No tracked save: only an export writes the ids ([`set_ids`]).
+    out.extend_from_slice(&[0; IDS]);
     out.extend_from_slice(&cpu_part(t.cpu));
 }
 
@@ -440,11 +434,6 @@ pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
         return None;
     }
     let cpu = decode_cpu(b.last_chunk()?)?;
-    let (export_id, since) = ids(b);
-    // A base by id or by digest, never both.
-    if since != 0 && b[BASE_AT] == 1 {
-        return None;
-    }
     let end = b.len() - b[BASE_AT] as usize * DIGEST - IDS - CPU;
     let mut at = FIXED;
     let egress = decode_egress(ek, &b[at..at + en * RULE])?;
@@ -484,8 +473,6 @@ pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
         exposed: exposed == 1,
         wiped: ranges,
         cpu,
-        export_id,
-        since,
     })
 }
 

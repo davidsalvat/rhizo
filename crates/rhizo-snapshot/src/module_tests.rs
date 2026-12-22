@@ -180,8 +180,6 @@ proptest! {
             exposed: false,
             wiped: Vec::new(),
             cpu: rhizo_cell::cpu::Seen::default(),
-            export_id: 0,
-            since: 0,
         };
         let mut b = Vec::new();
         tree::encode(&state, &mut b);

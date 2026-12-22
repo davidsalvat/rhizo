@@ -263,6 +263,10 @@ pub struct Snapshot {
     /// Restoring it gives back the frames it alone holds
     /// ([`give_back`](Self::give_back)); not encoded.
     gives: bool,
+    /// Taken from a cell saved with tracking, or saved so: its records may
+    /// hold clean marks (change `diff-save`), which restore looks for only
+    /// then; not encoded, false for one read from bytes.
+    tracked: bool,
 }
 
 impl PartialEq for Snapshot {
@@ -420,7 +424,7 @@ impl Snapshot {
             wx.wiped().iter().any(|&(s, e)| virt < e && s < end)
         };
         let (mut refers, mut data_len) = (Vec::new(), 0usize);
-        pt.for_each_lower_leaf(mem, &mut |virt, phys, size, flags| {
+        pt.for_each_lower_leaf_marked(mem, cell.tracked, &mut |virt, phys, size, flags| {
             // The AArch64 return page of signal handlers is the kernel's,
             // mapped again when a handler needs it (design D5 of
             // `add-signals`): never in a snapshot.
@@ -472,8 +476,6 @@ impl Snapshot {
                     name: cell.cpu.name,
                     features: None,
                 },
-                export_id: cell.tracked,
-                since: 0,
             },
             &mut tree,
         );
@@ -524,7 +526,7 @@ impl Snapshot {
         }
         // Records and data in one walk: both places are known now.
         let (mut offset, mut i) = (0u64, 0);
-        pt.for_each_lower_leaf(mem, &mut |virt, phys, size, flags| {
+        pt.for_each_lower_leaf_marked(mem, cell.tracked, &mut |virt, phys, size, flags| {
             if virt >= USER_END {
                 return; // the return page, as above
             }
@@ -543,7 +545,9 @@ impl Snapshot {
             }
             b[rec + 16] = (size == PageSize::Large) as u8;
             b[rec + 17] = encode_flags(flags);
-            b[rec + CLEAN_AT] = flags.contains(PageFlags::CLEAN) as u8;
+            if flags.contains(PageFlags::CLEAN) {
+                b[rec + CLEAN_AT] = 1;
+            }
             rec += RECORD;
             i += 1;
         });
@@ -567,6 +571,7 @@ impl Snapshot {
             tree: tail,
             plain_files: false,
             gives: false,
+            tracked: cell.tracked,
         }
     }
 
@@ -590,8 +595,10 @@ impl Snapshot {
     /// `b`, laid out from this snapshot, as a file: no page marked clean,
     /// then the checksum.
     fn sealed(&self, mut b: Vec<u8>, crc: Crc32c) -> Vec<u8> {
-        for i in 0..self.page_count() {
-            b[self.records + i * RECORD + CLEAN_AT] = 0;
+        if self.tracked {
+            for i in 0..self.page_count() {
+                b[self.records + i * RECORD + CLEAN_AT] = 0;
+            }
         }
         let sum = crc(&b);
         b.extend_from_slice(&sum.to_le_bytes());
@@ -622,6 +629,7 @@ impl Snapshot {
             self.bytes[at] =
                 (flags.is_writable() && !flags.contains(PageFlags::WRITE_OR_EXEC)) as u8;
         }
+        self.tracked = true;
         b
     }
 
@@ -839,6 +847,7 @@ impl Snapshot {
             tree: 0,
             plain_files: false,
             gives: false,
+            tracked: false,
         };
         let pages = snapshot.page_count();
         // Counts are 32-bit: these products cannot overflow a 64-bit usize.
@@ -918,7 +927,12 @@ impl Snapshot {
         {
             return Err(FormatError::Truncated);
         }
-        tree::decode(&snapshot.bytes[tree_at as usize + 8..]).ok_or(FormatError::BadTree)?;
+        let section = &snapshot.bytes[tree_at as usize + 8..];
+        tree::decode(section).ok_or(FormatError::BadTree)?;
+        // A diff names its base by id or by digest, never both.
+        if tree::ids(section).1 != 0 && tree::base(section).is_some() {
+            return Err(FormatError::BadTree);
+        }
         snapshot.files = files_at as usize;
         snapshot.tree = tree_at as usize;
         match (tree::base(&snapshot.bytes[tree_at as usize + 8..]), based) {
@@ -1281,8 +1295,6 @@ impl Snapshot {
             exposed: true,
             wiped: Vec::new(),
             cpu: rhizo_cell::cpu::Seen::default(),
-            export_id: 0,
-            since: 0,
         })
     }
 
@@ -1454,7 +1466,7 @@ impl Snapshot {
         let page = self.page(index);
         // A clean page is mapped read-only with the clean mark: its first
         // write makes it writable and not clean (design D1 of `diff-save`).
-        let flags = match page.flags.is_writable() && self.clean(index) {
+        let flags = match self.tracked && page.flags.is_writable() && self.clean(index) {
             true => PageFlags::USER | PageFlags::NO_EXECUTE | PageFlags::CLEAN,
             false => page.flags,
         };
@@ -1565,7 +1577,7 @@ impl Snapshot {
             // the snapshot records once it checks this host can keep it
             // ([`cpu`](Self::cpu)).
             cpu: rhizo_cell::cpu::Profile::HOST,
-            tracked: self.export_id(),
+            tracked: self.tracked,
             // Signal state is not recorded before format version 20
             // (task 4.1 of `add-signals`).
             signals: None,
@@ -1677,8 +1689,6 @@ fn from_10(bytes: &mut Vec<u8>) {
             exposed: true,
             wiped: Vec::new(),
             cpu: rhizo_cell::cpu::Seen::default(),
-            export_id: 0,
-            since: 0,
         },
         bytes,
     );
