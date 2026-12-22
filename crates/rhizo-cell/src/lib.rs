@@ -154,6 +154,10 @@ pub struct Cell {
     /// What it may learn of the CPU (change `add-cpu-profile`): kept by
     /// every cell made from it and recorded in its snapshots.
     pub cpu: cpu::Profile,
+    /// Saved with tracking (change `diff-save`, design D2): its pages may
+    /// carry clean marks, which only such a cell's suspend and resume
+    /// look for. Kept by every cell made from it, as are the marks.
+    pub tracked: bool,
     /// Its signal state (change `add-signals`, design D2): `None` until it
     /// first changes an action or a mask, sets an alternate stack, arms its
     /// timer or is sent a signal it does not ignore.
@@ -183,6 +187,7 @@ impl Cell {
             cpu_ns: 0,
             generation: 0,
             exposed: false,
+            tracked: false,
             cpu: cpu::Profile::HOST,
             signals: None,
         }

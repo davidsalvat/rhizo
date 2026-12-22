@@ -692,13 +692,37 @@ impl<F: EntryFormat> PageTable<F> {
     }
 
     /// Calls `f(virt, phys, size, flags)` for every page mapped in the lower
-    /// (user) half, in ascending address order.
+    /// (user) half, in ascending address order, with its entry's flags.
     pub fn for_each_lower_leaf(
         &self,
         mem: &impl PhysicalMemory,
         f: &mut impl FnMut(u64, u64, PageSize, PageFlags),
     ) {
-        fn walk<F: EntryFormat>(
+        self.walk_lower::<false>(mem, f);
+    }
+
+    /// [`for_each_lower_leaf`](Self::for_each_lower_leaf), but with
+    /// `marks`, a clean page (change `diff-save`, design D1) is reported as
+    /// its cell sees it: writable, with [`PageFlags::CLEAN`]. Only a cell
+    /// saved with tracking has clean pages: any other walk skips the test.
+    pub fn for_each_lower_leaf_marked(
+        &self,
+        mem: &impl PhysicalMemory,
+        marks: bool,
+        f: &mut impl FnMut(u64, u64, PageSize, PageFlags),
+    ) {
+        match marks {
+            true => self.walk_lower::<true>(mem, f),
+            false => self.walk_lower::<false>(mem, f),
+        }
+    }
+
+    fn walk_lower<const MARKS: bool>(
+        &self,
+        mem: &impl PhysicalMemory,
+        f: &mut impl FnMut(u64, u64, PageSize, PageFlags),
+    ) {
+        fn walk<F: EntryFormat, const MARKS: bool>(
             mem: &impl PhysicalMemory,
             table: u64,
             level: u32,
@@ -720,19 +744,18 @@ impl<F: EntryFormat> PageTable<F> {
                     let virt = base + (i << (12 + 9 * level));
                     if F::is_leaf(entry, level) {
                         let size = PageSize::from_leaf_level(level);
-                        f(
-                            virt,
-                            F::address(entry) & !(size.bytes() - 1),
-                            size,
-                            F::flags(entry),
-                        );
+                        let flags = match MARKS && F::is_clean(entry) {
+                            true => F::flags(entry) | PageFlags::WRITABLE | PageFlags::CLEAN,
+                            false => F::flags(entry),
+                        };
+                        f(virt, F::address(entry) & !(size.bytes() - 1), size, flags);
                     } else {
-                        walk::<F>(mem, F::address(entry), level - 1, virt, 0..ENTRIES, f);
+                        walk::<F, MARKS>(mem, F::address(entry), level - 1, virt, 0..ENTRIES, f);
                     }
                 }
             }
         }
-        walk::<F>(mem, self.root, 3, 0, 0..ENTRIES / 2, f);
+        walk::<F, MARKS>(mem, self.root, 3, 0, 0..ENTRIES / 2, f);
     }
 
     /// Number of table frames used by the lower (user) half, root included.
