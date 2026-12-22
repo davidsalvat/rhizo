@@ -120,7 +120,7 @@ pub struct Transport<R> {
     pub(crate) device: R,
     /// Each queue's `queue_notify_off`: its notification address is that
     /// times `notify_multiplier` into `notify`.
-    pub(crate) notify_off: [u16; 3],
+    pub(crate) notify_off: [u16; 4],
 }
 
 impl<R> Transport<R> {
@@ -132,7 +132,7 @@ impl<R> Transport<R> {
             notify,
             notify_multiplier,
             device,
-            notify_off: [0; 3],
+            notify_off: [0; 4],
         }
     }
 }
