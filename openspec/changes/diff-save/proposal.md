@@ -19,7 +19,8 @@ Two things are missing:
   earlier save.
 
 This is D7 of `incremental-suspend`, deferred there to a later change
-with snapshot format version 20 reserved for it.
+with a snapshot format version reserved for it (19, after the
+coordinator swapped 19 and 20 with `add-signals`).
 
 ## What Changes
 
@@ -52,12 +53,12 @@ with snapshot format version 20 reserved for it.
   - The kernel's load path is unchanged. Only module bases are resolved
     in the kernel, as now.
 - **Format (D4).**
-  - Snapshot format version 20, reserved by the coordinator.
+  - Snapshot format version 19, reserved by the coordinator.
   - The tree section gains the export id of a tracked save, and of the
     save a diff is relative to.
   - Page records gain the clean mark (a flag bit in a record's spare
     bytes), cleared in exported files.
-  - The step from 19 to 20 adds no id and no marks.
+  - The step from 18 to 19 adds no id and no marks.
 - **Control protocol (D5).**
   - `save` gains a flags byte (track, diff) and the base's export id.
   - Its reply gains the export id.
@@ -84,14 +85,14 @@ with snapshot format version 20 reserved for it.
 ## Impact
 
 - Specs:
-  - `snapshots`: tracked pages, diff saves and format version 20;
+  - `snapshots`: tracked pages, diff saves and format version 19;
   - `control-plane`: `save --track` and `--since`, and `load` of a diff.
 - Code:
   - `crates/rhizo-mm`: the clean mark, in `EntryFormat`, on both
     architectures;
   - `crates/rhizo-snapshot`: the clean flag in records; capture and
     restore keep it; export writes clean pages as BASE records; the
-    export id; the step from 19 to 20;
+    export id; the step from 18 to 19;
   - `kernel/src/cell/fault.rs`: the write fault on a clean page;
   - `kernel/src/cell/snapshot.rs`: marking clean after a tracked save;
   - `kernel/src/control.rs`: the new `save` fields;
@@ -100,7 +101,7 @@ with snapshot format version 20 reserved for it.
     `load`;
   - `xtask`: the metrics and the comparison column.
 - Hotspots:
-  - snapshot format version 20, already reserved for this change;
+  - snapshot format version 19, reserved for this change;
   - control protocol version 7, reserved by the coordinator;
   - `bench/baseline.json`, for the new metrics.
   - This change does not touch `kernel/src/cell/{live,sched,host}.rs`.

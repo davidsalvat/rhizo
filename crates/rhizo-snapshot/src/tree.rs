@@ -3,7 +3,9 @@
 //! what tells its copies apart; since version 14, its module policy
 //! (design D7 of `add-cell-modules`); since version 16, in a delta file,
 //! the digest of its base module (design D4 there); since version 18,
-//! last, the cell's CPU profile (design D4 of `add-cpu-profile`).
+//! last, the cell's CPU profile (design D4 of `add-cpu-profile`); since
+//! version 19, before it, the ids of a tracked save (design D4 of
+//! `diff-save`).
 //!
 //! ```text
 //! fixed    memory u64, CPU ns u64, sockets u32, descendants u32 (limits);
@@ -31,6 +33,9 @@
 //!          bytes and the version prefix's
 //! base     (version 16, base 1 only) the BLAKE2b-512 digest of the base
 //!          module's file                                   (64 bytes)
+//! ids      (version 19) export id u64 (0: no tracked save), since u64
+//!          (0: a whole file; else the export id of the tracked save a
+//!          diff the kernel wrote is relative to)           (16 bytes)
 //! cpu      (version 18) profile u8 (0 host, 1 baseline), recorded u8 (0:
 //!          unrecorded, 1: the words below), 6 zero bytes, feature words
 //!          [u32; 8] (zero when unrecorded)                 (40 bytes)
@@ -42,7 +47,9 @@
 //! where version 16 marks a base: it names none. A base is only ever in a
 //! file: a snapshot decoded from one has loaded its base pages and keeps
 //! no base, and [`encode`] writes none. The `cpu` part has one encoding
-//! per profile; it is always the section's last 40 bytes.
+//! per profile; it is always the section's last 40 bytes, the `ids` part
+//! the 16 before them. A diff names its base by id or, once the host
+//! rewrote it, by digest, never both.
 
 use alloc::vec::Vec;
 use rhizo_cap::limits::{LABEL_MAX, MODULE_ENTRIES_MAX, RULES_MAX, WEIGHT_MAX, WEIGHT_MIN};
@@ -65,13 +72,20 @@ const BASE_AT: usize = 63;
 pub(crate) const DIGEST: usize = 64;
 /// Bytes of the `cpu` part, last.
 pub(crate) const CPU: usize = 8 + 4 * WORDS;
+/// Bytes of the `ids` part, before the `cpu` part.
+pub(crate) const IDS: usize = 16;
 
 /// The most bytes a section without a module policy takes, its length
 /// included: every rule of an egress policy and a ceiling, the longest
 /// label and every wipe range. Every capture keeps this room, so that
 /// recording a node's policies rewrites the section in place.
-pub(crate) const ROOM: usize =
-    8 + FIXED + 2 * RULES_MAX * RULE + LABEL_MAX + rhizo_cell::space::MAX_WX_RANGES * 16 + CPU;
+pub(crate) const ROOM: usize = 8
+    + FIXED
+    + 2 * RULES_MAX * RULE
+    + LABEL_MAX
+    + rhizo_cell::space::MAX_WX_RANGES * 16
+    + IDS
+    + CPU;
 
 /// The most bytes a section takes: [`ROOM`] and the most module entries,
 /// with the longest labels.
@@ -132,8 +146,13 @@ pub(crate) fn encode(t: &TreeState, out: &mut Vec<u8>) {
             BUDGET + entries.len() * ENTRY + labels
         }
     };
-    let len =
-        FIXED + (er.len() + cr.len()) * RULE + label.len() + t.wiped.len() * 16 + module_len + CPU;
+    let len = FIXED
+        + (er.len() + cr.len()) * RULE
+        + label.len()
+        + t.wiped.len() * 16
+        + module_len
+        + IDS
+        + CPU;
     // Exactly: a snapshot's bytes grow only past [`ROOM`], by what the
     // module policy needs, never to twice their size.
     out.reserve_exact(8 + len);
@@ -173,6 +192,8 @@ pub(crate) fn encode(t: &TreeState, out: &mut Vec<u8>) {
     if !m.is_empty() {
         encode_modules(m, out);
     }
+    // No tracked save: only an export writes the ids ([`set_ids`]).
+    out.extend_from_slice(&[0; IDS]);
     out.extend_from_slice(&cpu_part(t.cpu));
 }
 
@@ -217,6 +238,25 @@ pub(crate) fn cpu_name(b: &[u8]) -> Name {
         .checked_sub(CPU)
         .and_then(|at| Name::from_u8(b[at]))
         .unwrap_or_default()
+}
+
+/// The `ids` part of a section already validated that ends `b`: export
+/// id and since (zeros if `b` is too short).
+pub(crate) fn ids(b: &[u8]) -> (u64, u64) {
+    let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap_or([0; 8]));
+    match b.len().checked_sub(CPU + IDS) {
+        Some(at) => (u64_at(at), u64_at(at + 8)),
+        None => (0, 0),
+    }
+}
+
+/// Records the ids of a tracked save in the section that ends `bytes`,
+/// in place.
+pub(crate) fn set_ids(bytes: &mut [u8], export_id: u64, since: u64) {
+    if let Some(at) = bytes.len().checked_sub(CPU + IDS) {
+        bytes[at..at + 8].copy_from_slice(&export_id.to_le_bytes());
+        bytes[at + 8..at + 16].copy_from_slice(&since.to_le_bytes());
+    }
 }
 
 /// Records `cpu` in the section that ends `bytes`, in place.
@@ -389,12 +429,12 @@ pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
         || !(WEIGHT_MIN..=WEIGHT_MAX).contains(&weight)
         || label_len > LABEL_MAX
         || b[BASE_AT] > 1
-        || b.len() < len + b[BASE_AT] as usize * DIGEST + CPU
+        || b.len() < len + b[BASE_AT] as usize * DIGEST + IDS + CPU
     {
         return None;
     }
     let cpu = decode_cpu(b.last_chunk()?)?;
-    let end = b.len() - b[BASE_AT] as usize * DIGEST - CPU;
+    let end = b.len() - b[BASE_AT] as usize * DIGEST - IDS - CPU;
     let mut at = FIXED;
     let egress = decode_egress(ek, &b[at..at + en * RULE])?;
     at += en * RULE;
@@ -440,18 +480,21 @@ pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
 /// length) names, if any.
 pub(crate) fn base(b: &[u8]) -> Option<[u8; DIGEST]> {
     match b.get(BASE_AT) {
-        Some(1) => b[..b.len() - CPU].last_chunk().copied(),
+        Some(1) => b[..b.len() - IDS - CPU].last_chunk().copied(),
         _ => None,
     }
 }
 
 /// Marks `section`, a section with its length, as naming the base of
-/// digest `digest` (a delta file, made on the host).
+/// digest `digest` (a delta file, made on the host), in place of the id
+/// a diff the kernel wrote named it by.
 pub(crate) fn add_base(section: &mut Vec<u8>, digest: &[u8; DIGEST]) {
+    let (export_id, _) = ids(section);
+    set_ids(section, export_id, 0);
     let len = u64::from_le_bytes(section[..8].try_into().unwrap_or([0; 8])) + DIGEST as u64;
     section[..8].copy_from_slice(&len.to_le_bytes());
     section[8 + BASE_AT] = 1;
-    let at = section.len() - CPU;
+    let at = section.len() - IDS - CPU;
     section.splice(at..at, digest.iter().copied());
 }
 
@@ -461,6 +504,6 @@ pub(crate) fn drop_base(bytes: &mut Vec<u8>, at: usize) {
     let len = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8])) - DIGEST as u64;
     bytes[at..at + 8].copy_from_slice(&len.to_le_bytes());
     bytes[at + 8 + BASE_AT] = 0;
-    let end = bytes.len() - CPU;
+    let end = bytes.len() - IDS - CPU;
     bytes.drain(end - DIGEST..end);
 }

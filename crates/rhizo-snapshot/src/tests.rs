@@ -337,7 +337,8 @@ fn files_travel_with_the_snapshot() {
     // the empty handles section, the tree section with the defaults, then
     // the checksum).
     let mut bytes = snap.export(&mem, crc32c);
-    let last = bytes.len() - 13 - handles::EMPTY - (8 + tree::FIXED + tree::CPU) - CHECKSUM;
+    let last =
+        bytes.len() - 13 - handles::EMPTY - (8 + tree::FIXED + tree::IDS + tree::CPU) - CHECKSUM;
     bytes[last] ^= 0xff;
     assert_eq!(
         Snapshot::from_bytes(sealed(bytes), Machine::Aarch64, crc32c),
@@ -1655,7 +1656,7 @@ fn forged_tree_state_is_capped() {
     snap.set_tree(&busy_spec());
     let bytes = snap.export(&mem, crc32c);
     assert!(Snapshot::from_bytes(bytes.clone(), Machine::Aarch64, crc32c).is_ok());
-    let tree_at = bytes.len() - CHECKSUM - (8 + tree::FIXED + 2 * 12 + 8 + tree::CPU);
+    let tree_at = bytes.len() - CHECKSUM - (8 + tree::FIXED + 2 * 12 + 8 + tree::IDS + tree::CPU);
     let fixed = tree_at + 8;
     for (at, value) in [
         (fixed + 50, 1),     // a budget mode other than reserved

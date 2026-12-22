@@ -15,19 +15,21 @@ const RW: PageFlags = PageFlags::USER
     .union(PageFlags::NO_EXECUTE);
 
 /// Asserts that `up`, the upgrade of `old` (an exported file of version 11
-/// or later, before 18), is `old` with the version changed and the `cpu`
-/// part version 18 adds: `host`, unrecorded (40 zero bytes), at the end of
-/// the tree section, its length raised by as much. Nothing else differs.
-pub(crate) fn only_cpu_added(old: &[u8], up: &[u8]) {
+/// or later, before 18), is `old` with the version changed and the parts
+/// versions 19 and 18 add at the end of the tree section: no ids (16 zero
+/// bytes) and the `cpu` part `host`, unrecorded (40 zero bytes), its
+/// length raised by as much. Nothing else differs.
+pub(crate) fn only_tail_added(old: &[u8], up: &[u8]) {
     let (old, up) = (&old[..old.len() - CHECKSUM], &up[..up.len() - CHECKSUM]);
-    assert_eq!(up.len(), old.len() + tree::CPU);
+    let tail = tree::IDS + tree::CPU;
+    assert_eq!(up.len(), old.len() + tail);
     assert_eq!(up[..8], old[..8]);
     assert_eq!(u32::from_le_bytes(up[8..12].try_into().unwrap()), VERSION);
     let at = section_after(old, 3).unwrap();
     assert_eq!(up[12..at], old[12..at]);
-    assert_eq!(u64_at(up, at), u64_at(old, at) + tree::CPU as u64);
+    assert_eq!(u64_at(up, at), u64_at(old, at) + tail as u64);
     assert_eq!(up[at + 8..old.len()], old[at + 8..]);
-    assert_eq!(up[old.len()..], [0; tree::CPU]);
+    assert!(up[old.len()..].iter().all(|&b| b == 0));
 }
 
 fn sealed(mut bytes: Vec<u8>) -> Vec<u8> {
@@ -165,22 +167,25 @@ fn forged_cpu_parts_are_refused() {
 /// Spec `snapshots`, "A version-17 file" (design D4 and D20): a file a
 /// version-17 kernel saved (a cell with a file, five endpoint sockets,
 /// two model sessions with turns and answers waiting and a module policy),
-/// recorded in `tests/data`, reads as its upgrade, which differs only in
-/// the version and the `cpu` part: `host`, its features unrecorded. It
-/// loads as before, and everything else reads as it was. A version-16
-/// file goes through every step; a damaged version-17 file is refused
-/// before conversion.
+/// recorded in `tests/data`, upgrades to bytes that differ only in the
+/// version, no ids (version 19) and the `cpu` part: `host`, its features
+/// unrecorded. Read directly it is refused, being older than the previous
+/// version (D20); upgraded it loads as before, and everything else reads
+/// as it was. A version-16 file goes through every step; a damaged
+/// version-17 file is refused before conversion.
 #[test]
 fn version_17_file_upgrades() {
     let v17 = include_bytes!("../tests/data/version-17.rhz").to_vec();
-    assert_eq!(u32::from_le_bytes(v17[8..12].try_into().unwrap()), PREVIOUS);
+    assert_eq!(u32::from_le_bytes(v17[8..12].try_into().unwrap()), 17);
     let upgraded = upgrade(v17.clone(), crc32c).unwrap();
-    only_cpu_added(&v17, &upgraded);
+    only_tail_added(&v17, &upgraded);
     assert_eq!(upgrade(upgraded.clone(), crc32c), Ok(upgraded.clone()));
     assert_eq!(upgrade_file(v17.clone(), crc32c), Ok(upgraded.clone()));
-    let direct = Snapshot::from_bytes(v17.clone(), Machine::Aarch64, crc32c).unwrap();
+    assert_eq!(
+        Snapshot::from_bytes(v17.clone(), Machine::Aarch64, crc32c),
+        Err(FormatError::Version(17))
+    );
     let via = Snapshot::from_bytes(upgraded, Machine::Aarch64, crc32c).unwrap();
-    assert_eq!(direct, via, "reading version 17 is its upgrade");
     assert_eq!(via.cpu(), Seen::default());
     let h = via.handles();
     assert_eq!(h.sessions.len(), 2);

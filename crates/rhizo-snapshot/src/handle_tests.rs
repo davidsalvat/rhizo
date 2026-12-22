@@ -277,7 +277,10 @@ fn version_11_file_upgrades_without_handles() {
     assert_eq!(u32::from_le_bytes(v11[8..12].try_into().unwrap()), 11);
     let upgraded = upgrade(v11.clone(), crc32c).unwrap();
     assert_eq!(upgraded, upgrade(v11.clone(), crc32c).unwrap());
-    assert_eq!(upgraded.len(), v11.len() + handles::EMPTY + tree::CPU);
+    assert_eq!(
+        upgraded.len(),
+        v11.len() + handles::EMPTY + tree::IDS + tree::CPU
+    );
     assert_eq!(
         u32::from_le_bytes(upgraded[8..12].try_into().unwrap()),
         VERSION
