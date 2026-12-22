@@ -33,6 +33,20 @@ const THRESHOLD: usize = (16 << 20) / rhizo_mm::FRAME_SIZE as usize;
 /// it holds while the device reads them never make an allocation fail.
 const ROOM: u64 = (4 << 20) / rhizo_mm::FRAME_SIZE;
 
+/// How long a report waits for the device before it is given up on.
+const WAIT_NS: u64 = 1_000_000_000;
+
+/// When a report stops waiting: [`WAIT_NS`] after it starts by the clock,
+/// or after 2^28 looks at the device if the clock's frequency is unknown.
+fn give_up() -> impl FnMut() -> bool {
+    let start = crate::cell::now_ns();
+    let mut looks = 0u32;
+    move || {
+        looks += 1;
+        crate::cell::now_ns().saturating_sub(start) >= WAIT_NS || looks >= 1 << 28
+    }
+}
+
 fn say(what: core::fmt::Arguments) {
     let _ = writeln!(ConsoleWriter(&mut BootConsole), "balloon: {what}");
 }
@@ -86,11 +100,19 @@ pub fn report() -> usize {
         if n == 0 {
             break;
         }
-        DEVICE.with(|d| {
-            if let Some(d) = d {
-                d.report(&blocks[..n]);
-            }
+        let used = DEVICE.with(|d| {
+            d.as_mut()
+                .is_some_and(|d| d.report(&blocks[..n], &mut give_up()))
         });
+        if !used {
+            // The device may still discard them: they stay out of the
+            // allocator, and nothing more is reported.
+            PRESENT.store(false, Ordering::Release);
+            say(format_args!(
+                "no answer in {WAIT_NS} ns: {n} blocks kept out, reporting stops"
+            ));
+            break;
+        }
         memory::with_frames(|f| {
             for &at in &blocks[..n] {
                 f.return_reported(at);

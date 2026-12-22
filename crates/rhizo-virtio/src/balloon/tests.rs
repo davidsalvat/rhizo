@@ -34,6 +34,8 @@ struct Balloon {
     queue_sel: usize,
     state: [QueueState; 5],
     reports: Vec<Report>,
+    /// Keeps every chain it is given, as a device that never answers.
+    stalled: bool,
 }
 
 impl Balloon {
@@ -49,6 +51,7 @@ impl Balloon {
             queue_sel: 0,
             state: [QueueState::default(); 5],
             reports: Vec::new(),
+            stalled: false,
         }
     }
 
@@ -60,6 +63,10 @@ impl Balloon {
 
     /// Takes every chain offered on queue `q` and gives it back used.
     fn notify(&mut self, q: usize) {
+        if self.stalled {
+            self.reports.push((q, Vec::new()));
+            return;
+        }
         let s = self.state[q];
         let mut next = s.next;
         while self.read16(s.avail + 2) != next {
@@ -196,19 +203,17 @@ fn balloon_reports_blocks_on_the_queue_after_statistics() {
             let d = dev.borrow();
             assert_eq!(d.driver, [offered, F_VERSION_1]);
             assert_eq!(d.status & FEATURES_OK, FEATURES_OK);
-            let ready: Vec<u32> = d.state[..=reporting].iter().map(|s| s.ready).collect();
-            let mut want = vec![1, 1, 0, 0];
-            want.truncate(reporting + 1);
-            want[reporting] = 1;
-            assert_eq!(ready, want, "inflate, deflate and reporting set up");
+            // Every queue up to the reporting one, as Cloud Hypervisor 54
+            // hands the enabled ones out in order.
+            assert!(d.state[..=reporting].iter().all(|s| s.ready == 1));
             assert_eq!(d.state[reporting].num, 32);
         }
         let blocks = [0x4000_0000, 0x4060_0000, 0x4020_0000];
         for _ in 0..40 {
-            b.report(&blocks);
+            assert!(b.report(&blocks, &mut || unreachable!("used at once")));
         }
-        b.report(&[]);
-        b.report(&blocks[..1]);
+        assert!(b.report(&[], &mut || unreachable!()));
+        assert!(b.report(&blocks[..1], &mut || unreachable!()));
         let d = dev.borrow();
         let want = |at: &[u64]| -> Vec<(u64, u32, u16)> {
             at.iter()
@@ -231,4 +236,23 @@ fn balloon_without_page_reporting_is_refused() {
     assert_eq!(b.err(), Some(ProbeError::Features));
     let (b, _) = balloon(Balloon::new(3, F_PAGE_REPORTING | STATS));
     assert_eq!(b.err(), Some(ProbeError::Queue(3)), "no reporting queue");
+}
+
+#[test]
+fn a_report_the_device_never_answers_is_given_up() {
+    let (b, dev) = balloon(Balloon::new(4, F_PAGE_REPORTING | STATS));
+    let mut b = b.expect("probe");
+    dev.borrow_mut().stalled = true;
+    let mut asked = 0;
+    let mut give_up = || {
+        asked += 1;
+        asked == 1000
+    };
+    assert!(!b.report(&[0x4000_0000], &mut give_up), "given up");
+    assert_eq!(asked, 1000, "waited until told to stop");
+    assert!(
+        !b.report(&[0x4020_0000], &mut || unreachable!("not sent")),
+        "nothing more is reported"
+    );
+    assert_eq!(dev.borrow().reports.len(), 1, "one notification only");
 }

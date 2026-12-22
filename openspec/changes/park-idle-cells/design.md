@@ -281,12 +281,20 @@ reports nothing and behaves as today.
 
 **As implemented in task 2.3.**
 - Queues. The statistics queue is negotiated when offered, as Linux
-  does, though it stays disabled: the reporting queue follows it. That
-  is index 3 on QEMU (which always has it) and Cloud Hypervisor, and 2
-  on Firecracker without statistics. Cloud Hypervisor refuses a balloon
-  whose inflate and deflate queues are not enabled, so they are, and
-  never used. Each queue has 32 entries, the reporting queue's size on
-  QEMU and Cloud Hypervisor, so a report holds at most 32 blocks.
+  does, and the reporting queue follows it: index 3 on QEMU (which
+  always has it) and Cloud Hypervisor, and 2 on Firecracker without
+  statistics. Every queue before the reporting one is enabled, the
+  statistics queue included, and none of them gets a buffer: Cloud
+  Hypervisor refuses a balloon whose inflate and deflate queues are not
+  enabled, and its version 54 hands the enabled queues out in order, so
+  with the statistics queue disabled it took the reporting queue for
+  it, never answered a report, and the reporting CPU waited forever.
+  Each queue has 32 entries, the reporting queue's size on QEMU and
+  Cloud Hypervisor, so a report holds at most 32 blocks.
+- A report the device does not answer within a second is given up on:
+  its blocks stay out of the allocator, as the device may still discard
+  them, and nothing more is reported. No CPU waits on the device for
+  longer.
 - Placement. The device is found and driven in `kernel/src/balloon.rs`,
   as the network card is in `kernel/src/wire.rs`: mmio transports
   first, then PCI bus 0. The threshold is checked at the end of
