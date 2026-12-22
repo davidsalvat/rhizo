@@ -1,0 +1,437 @@
+# Design
+
+## Context
+
+What this builds on:
+
+- `rhizo-fs`: a tree is a `Tables`. A live view shares a `Volume`, a
+  `Tables` behind a lock the kernel gives. A description opened through a
+  view holds one of the volume's own descriptors.
+- `kernel/src/cell/views.rs`: a live view is `Object::View` of the grant
+  table, with `READ` and `WRITE`, the exposure check, revocation and a
+  handle record in snapshots.
+- `rhizo-virtio`: both transports, the split queue, drivers that poll.
+- `kernel/src/cell/transfer.rs`: `poll_wire`, called by the host's loop
+  once a time is due; an idle CPU waits no longer than the wire asks.
+- `Wait::Io`: a thread that must wait goes back to its system-call
+  instruction and makes the call again when woken.
+
+Rules followed throughout: core logic reads no clock and touches no
+device (rule 2); state of a cell is plain data (rule 6); a cell without a
+volume runs the code it runs today.
+
+## D1. One disk, divided by the kernel
+
+`rhizo up --store FILE` attaches one virtio-blk disk. The kernel keeps a
+table of volumes on it; each has a **contiguous region of its own**.
+
+- Volumes can be made and removed while the VM runs, on every VMM.
+- Volumes share no allocator. How full one is cannot be seen from
+  another, and damage in one region cannot reach another.
+- The file is sparse, so its size (64 GiB unless given) costs nothing
+  until written.
+
+The host's file is opened by the VMM only. `rhizo up` holds a lock on it
+for the life of the VM, so two VMs never write one store.
+
+Alternatives:
+
+- **A disk per volume.** Rejected: Firecracker takes its disks before
+  boot, and `microvm` has few virtio-mmio slots, so volumes could not be
+  made at run time.
+- **A shared pool of blocks.** Rejected: "no space" in one domain would
+  depend on another's writes, a storage channel; every volume would have
+  to be read to know what is free. The cost of regions is that freed ones
+  can fragment the store: a new volume needs one hole large enough.
+- **A host folder over virtio-fs, or a file server on the host.**
+  Rejected: Firecracker has no virtio-fs; it puts a daemon and the host's
+  file system behind every call.
+
+## D2. Format on disk
+
+Blocks of 4 KiB; integers little endian; every record carries a CRC-32C.
+
+**Store.** Blocks 0 and 1 hold two slots of the volume table: magic,
+version, generation, store identity (16 random bytes), and at most 32
+entries of name, volume identity (16 random bytes), start, size, files
+and cache. The valid slot of the highest generation counts; a change
+writes the other slot, then flushes.
+
+**Volume region.**
+
+| Part | Size | Holds |
+|---|---|---|
+| Header slots 0 and 1 | 2 blocks | magic, version, generation |
+| Log 0 and log 1 | fixed at creation | records of commits |
+| Data | the volume's size, plus its cache's size | file blocks |
+
+The header slot with the highest valid generation `g` is slot `g % 2`,
+and the volume's state is what log `g % 2` says. Records carry `g`, so
+those of an earlier use of the same log are never taken for current ones.
+
+**Log.** A sequence of commits. Each holds changes to the tree: a file or
+directory made or freed, a name added or removed, a file's size, and runs
+of blocks (`file, first block, first disk block, count`) with the CRC of
+each block written by this commit. A log is twice the largest encoding
+the volume's size and files allow.
+
+**A full log.** Once a log is half full, the current tree is encoded into
+the other log, a piece per poll from a copy that shares its records (as a
+fork shares them); the commits made meanwhile are repeated after it. Then
+a flush, the header slot of generation `g + 1`, a flush. If a log fills
+before that ends, commits wait.
+
+The first use of a store whose blocks 0 and 1 are all zero writes an
+empty table. Anything else that is not a valid table is refused, never
+overwritten. A later format ships with the step from the one before it,
+as snapshots do.
+
+Alternatives:
+
+- **An existing format** (ext4, FAT). Rejected: ext4 is large and its
+  reference code is GPL; FAT has no crash consistency.
+- **A copy-on-write B-tree** with metadata read on demand. It would allow
+  millions of files and cheap clones. Rejected for now: every name
+  operation could wait on the disk half way, so each would need writing
+  again. D5 bounds what names in memory cost.
+- **A file per volume holding a snapshot of its tree** (today's codec).
+  Rejected: every `fsync` would write the whole tree.
+
+## D3. The driver
+
+`rhizo_virtio::blk`: one request queue with 64 entries, 16 requests at
+once, each up to 64 KiB, in buffers of the driver's own (1 MiB, one
+contiguous run, taken when the disk is first used). `submit` starts a
+read, write or flush and returns its tag, or nothing if all are in use;
+`poll` hands over the finished ones. **Neither ever waits.**
+
+- The kernel gives each request 30 s. After that it calls `lose`: every
+  request in flight fails, nothing more is sent, and the buffers are
+  never used again, as the device may still write to them.
+- `VIRTIO_BLK_F_FLUSH` is required: without it the kernel could not
+  promise what `fsync` says. A read-only disk is refused too.
+- Own buffers cost one copy of 4 KiB per block, against a VM exit per
+  request. In exchange the device never sees memory of a cell or of the
+  cache, and a lost device keeps 1 MiB, not cache pages.
+
+The disk is looked for at the first volume request, not at boot, so boot
+does not change. `kernel/src/disk.rs` finds it as `wire.rs` finds the
+card. `poll_wire_due` also polls the disk and answers "soon" while
+requests are in flight; the loop's compare against `wire_due` stays the
+only test, so a kernel without a disk pays nothing.
+
+| VMM | Disk | Setting that matters |
+|---|---|---|
+| QEMU `virt`, `microvm` | `virtio-blk-device` | `cache=writeback`, modern mmio |
+| QEMU `q35`, `virt` with PCI | `virtio-blk-pci` | `disable-legacy=on` |
+| Firecracker | `drives` entry | `cache_type: Writeback`; the default offers no flush |
+| Cloud Hypervisor | `--disk` | none |
+
+## D4. Commits, and what a cell may rely on
+
+Changes gather in memory as the volume's **next commit**. A commit
+starts at an `fsync`, when its data reaches half the cache, 5 s after its
+first change, before a cell is saved, when the volume is detached and at
+`rhizo down`. One commit of a volume is written at a time; the `fsync`s
+that arrive meanwhile share the next one.
+
+1. The commit's blocks and changes are set apart. Later writes make the
+   commit after it; one to a block being written copies it first.
+2. Data goes to **free** blocks, never over data a commit holds, and the
+   record goes to the log, at the same time.
+3. When all of it is written, one flush. The commit is then durable:
+   waiting calls return and the blocks it replaced become free.
+
+One flush is enough because of the CRCs. At attach, the last commit of
+the log counts only if its record and all its data match; a commit cut by
+a power loss was never acknowledged. Its data is at most half the cache,
+so the check is short.
+
+**A commit that does not check** ends the log. A record names its
+generation and commit number in its first and its last block, so what was
+dropped can be told apart:
+
+- **The last one**: the volume attaches at the commit before it, and the
+  kernel reports "last commit dropped" with its number on the console, in
+  an audit record and in the volume's line of `rhizo volume ls`, until the
+  volume is detached. A power loss during a commit and later damage to an
+  acknowledged one look the same, so the report claims neither. If neither
+  block can be read, nothing shows that the commit existed.
+- **An earlier one**, with a later commit of the same generation behind
+  it: commits are written one at a time, so this is damage, not a power
+  loss. The volume is refused, not rolled back past acknowledged commits.
+
+**What a cell may rely on:**
+
+- After `fsync` or `fdatasync` returns 0 on any descriptor of a volume,
+  every change made to that volume before the call survives a power loss.
+  The same holds after each `write` on a descriptor opened with `O_SYNC`
+  or `O_DSYNC`.
+- After a power loss the volume is as it was at one commit: changes are
+  kept in the order they were made, up to some point. A rename is whole
+  or absent, and never lands before data written earlier.
+- One `write` may be split between two commits.
+- Without `fsync`, at most the last 5 s or so of changes are lost.
+
+"Power loss" covers the end of the VM, of the VMM and of the host, as far
+as the host's file system keeps its own promise for `fdatasync`.
+
+**Errors.** The first write or flush that fails, or a request lost,
+**fails the volume**: `fsync` and every later call on it return `EIO`
+until the VM starts again, when it is as at its last durable commit. The
+other volumes go on, unless the device itself is lost. There is no retry:
+after a failed flush nobody knows what is on the disk.
+
+**Space.** A volume's size counts blocks its files hold. The data area is
+larger than the size by the cache's size, which bounds the blocks of the
+two commits that can hold old and new versions at once. So overwriting a
+file never fails for space, even in a full volume.
+
+Alternative: overwrite in place with a journal of metadata. Rejected: a
+power loss would leave a mix of old and new blocks, and the promise above
+would shrink to "each file is some mix".
+
+## D5. Memory: names and maps in memory, data in a fixed cache
+
+A volume's tree stays a `Tables`. Files gain a second representation,
+`Node::Stored`: a size and one `u32` per block, its place on disk. Every
+name operation is today's code and never waits. Only file data does.
+
+A volume takes this memory while attached, fixed when it is created:
+
+| Part | Bytes |
+|---|---|
+| Block maps and free-block bitmap | size / 1024 + size / 32768 |
+| Names and records | files × 512 |
+| Cache | 4 MiB unless given, at least 1 MiB |
+
+About 9 MiB for a 1 GiB volume with 8,192 files (the default). It is
+**set aside at attach, outside every cell's limit**, through the check a
+reserved root's memory passes, and the grant is refused if it does not
+fit. It returns when the volume is detached. Nobody pays per block, so a
+cell with a 16 MiB limit can hold gigabytes, and no other domain's memory
+figures move as a volume fills.
+
+**All volumes together** take at most a quarter of the memory cells share,
+fixed at boot, and at most 32 can be attached, the entries of the table.
+So neither one large volume nor many small ones can take the machine from
+the cells. **A refused attach changes nothing**: the memory is checked and
+set aside first, attaching only reads the disk, and the grant and the
+mount are made last. On any refusal (no room, a volume that breaks its
+format, the exposure check, the mount point) the memory goes back.
+
+The cache belongs to one volume. Clean blocks are evicted by a clock; a
+block read for a waiting thread stays until used once. Dirty blocks take
+at most the whole cache over two commits; a writer that finds it full
+waits. A read that misses brings the rest of what was asked, or 64 KiB
+when the file is read in order, as far as it is contiguous on disk.
+
+The file limit of 4,096 (`INODES_MAX`) is replaced by the volume's own,
+up to 1,048,576; free records are then found through a list, not a scan.
+
+Alternatives:
+
+- **Charge the cache to the cells that use the volume.** Rejected: with
+  two cells the charge would move as either reads, and end with either.
+- **One cache for all volumes.** Better hit rates, but one domain could
+  push out another's blocks and see it as time.
+
+## D6. Waiting for the disk
+
+`Wait` gains two forms, both plain data:
+
+- `Wait::Volume { done }`: the call needs a block that is not in memory,
+  or room in the cache. The thread is back at its instruction and makes
+  the call again. `done` is how many bytes the call moved already, so a
+  large `read` or `write` returns its full count, as on Linux, and an
+  appending `write` repeats nothing.
+- `Wait::Commit { result }`: the call is over and returns `result` once
+  the volume's current changes are durable, `EIO` if the volume fails.
+
+A signal ends the first with `done` if it is not 0, and leaves the second
+alone (`fsync` is not interrupted on Linux either).
+
+`rhizo-fs` stays without hardware and clock: the store lists the requests
+it wants, takes their results, and is told the time. Host tests run it on
+a disk in memory that can lose power at any request. A cell's call sends
+its requests to the device at once; the boot CPU's poll takes the results
+and wakes the cells through the path the network card uses.
+
+The commit's encoding and CRCs run in 64 KiB pieces, never all under one
+hold of the volume's lock.
+
+## D7. Grants
+
+A volume in use is a live view with the host as its owner:
+`Object::View`, numbered at attach. Everything views already do applies:
+the mount (`..` and `rename` stay inside), `READ` and `WRITE`, one grant
+per cell and view, the exposure check on every flow from a writer to a
+reader, `EIO` after revocation. What differs is in `views.rs`: a stored
+view has no owner's grant, ends with its **last** grant (final commit,
+then detach) and sets aside D5's memory.
+
+- **Who may attach.** Only the host's operator creates, removes and
+  grants volumes. A scoped client (`rhizo scope`) is refused. Removing an
+  attached volume is refused.
+- **Rights only shrink.** A grant has `read`, or `read` and `write`. No
+  derived grant holds a right its source lacks, and a copy's never holds
+  `write` (D8). A cell cannot pass its grant on.
+- **Several cells** may hold one volume, several of them read-write:
+  they see each other's changes at once, like processes on one machine.
+- **Between domains.** The exposure check covers those who hold the
+  volume together. A volume granted to one domain, revoked and granted to
+  another carries data from the first to the second. That is the
+  operator's act, as loading a saved cell elsewhere is; both grants are
+  audited, and a holder is marked exposed (`Cell::exposed`).
+
+## D8. Suspend, resume, copies and files
+
+The volume's **contents never enter a snapshot**: they outlive it by
+design. A snapshot holds how the cell reaches them.
+
+**Record (format version 23).** For each volume: label, rights, mount
+point, volume identity and the last commit when it was taken. For each
+description open on it: which volume, the file's number and the commit
+that made it (so a reused number is not taken for the same file), offset
+and flags. For each thread: the waits of D6. A step from the version
+before adds none of these.
+
+| Operation | What happens to a volume |
+|---|---|
+| Suspend, resume in one VM | The grant stays, the volume stays attached, and files open or removed while open are kept. Invisible to the cell, except for what others wrote |
+| Thread waiting in D6 | `Wait::Volume` makes its call again; `Wait::Commit` waits for a new commit, which holds its changes too |
+| `rhizo fork`, copies of a template | A derived grant with **`read` only**, at the same path; writes fail with `EROFS`, also through descriptors open for writing |
+| Freezing a template | The template keeps its grant and the volume stays attached; nothing writes through it |
+| `fork(2)` in a family (`add-cell-processes`) | The family shares the mount read-write, as it shares its other files |
+| `save` | First a commit, waited for, so that a file never knows more than the disk; then as today |
+| `save --since` (diff) | Pages only; the volume's record is written whole |
+| `save --with-views` | A volume is not copied into the file; its record stays |
+| `load`, bundles included | No authority: each mount point is empty and open files fail with `EIO`, unless bound |
+| `load --bind-volume LABEL=NAME` | Granted with at most the recorded rights and reopened. Refused if the identity differs or the volume is **older** than the record. If it is newer, it loads and the reply says so |
+
+In a bundle a binding applies to every member that holds the label.
+
+**Why copies only read.** Two copies of one agent believe they are the
+same process: same buffers, same open database, same position. Both
+writing one volume would corrupt what a single process would not, without
+either doing anything wrong. Reading is what most copies need (a dataset,
+a cache of packages). The host can grant one of them `write`, or a volume
+of its own.
+
+Alternatives:
+
+- **Copies share it read-write**, as live views do today. Rejected for
+  the reason above; live views in memory keep their rule.
+- **Copies get nothing.** Safe, but a template could then not carry a
+  dataset, which is the best use of both.
+- **Each copy gets a copy-on-write clone.** The right meaning of `fork`,
+  and the format allows it later (data is never overwritten in place). It
+  needs reference counts and blocks shared between regions, so it is a
+  change of its own.
+- **Refuse to load a cell whose volume moved on.** Rejected as a default:
+  another cell adding a file would make every saved cell unloadable.
+
+## D9. The host
+
+- `rhizo up --store FILE [--store-size SIZE]` makes the file if missing.
+- `rhizo volume create NAME --size SIZE [--files N] [--cache SIZE]`,
+  `rhizo volume ls`, `rhizo volume rm NAME`.
+- `rhizo run --volume NAME:PATH[:rw]`: granted before the first
+  instruction, read-only unless `rw`; the label is the volume's name.
+- `rhizo grant volume NAME --to CELL --at PATH --rights read[,write]
+  [--label L]` for a running cell; `rhizo revoke` as for any grant.
+- `rhizo load --bind-volume LABEL=NAME`.
+
+Protocol version 8: requests `volumes`, `volume-create` and
+`volume-remove`, a `Grantable` for volumes with a path, and lists of
+volumes at the end of `run` and `load`, written only when not empty.
+`encode_as(7)` refuses each. An attach that reads a large log answers
+when done, cells running meanwhile, as a `load` does.
+
+## D10. Cost
+
+- **Without a volume**: `Node::Stored` exists only in volumes, which are
+  reached through the test on `views` that every file call makes today.
+  The store hangs off the same box, so `Tables` does not grow. No system
+  call, switch or fork gains an instruction; the gated counts show it.
+- **With one**: a cached read is today's read through a view plus a
+  lookup in the cache.
+
+| Metric | What |
+|---|---|
+| `volume.hit_insns` | A cached 4 KiB `pread`, instructions |
+| `volume.read_us` | A 4 KiB `pread` from disk |
+| `volume.fsync_us` | A 4 KiB `write` and `fsync` |
+| `volume.read_mib_s`, `volume.write_mib_s` | 64 MiB in order, `fsync` at the end |
+| `volume.attach_ms` | Attach of a volume with 8,192 files and 1 GiB |
+
+## D11. Hostile inputs
+
+**A hostile store** (any file given to `--store`). A CRC proves nothing:
+whoever forges a record computes it. Every value is checked before use,
+and a volume is refused whole, never repaired:
+
+- table: regions inside the disk, apart from each other, sizes and counts
+  within bounds, names valid and distinct;
+- log: records inside the log, commits in order, lengths within the
+  record; at most the volume's files and blocks, so decoding never takes
+  more memory than was set aside;
+- tree: names valid (no `/`, no NUL, not `.` or `..`), each file and
+  directory named once from a directory that exists, no cycle, sizes
+  within the volume;
+- blocks: inside the data area, each held by one file.
+
+The kernel reads nothing outside the region through such a volume, and
+its files are never public (`Page::is_public`). A fuzzer covers table,
+log and tree, as for snapshots.
+
+**A hostile cell** reaches a volume only through file calls.
+
+- Its memory cost is fixed (D5) and its files and blocks are bounded.
+- `fsync` in a loop: each waits for a commit, and calls that arrive
+  together share one. One volume holds at most 8 of the 16 requests, and
+  volumes take turns, so another volume always gets the device.
+- A removed file's blocks, or a removed volume's, are never readable
+  again: a block never written reads as zeros without touching the disk.
+  The bytes stay in the host's file until overwritten.
+
+**Between domains.** With separate regions, caches and memory, nothing a
+domain can read depends on another's use of its volumes, except time: the
+disk is shared. It joins the timing channels listed in
+`docs/security.md`.
+
+**A hostile or stalled device**: any used-ring entry, length or status
+gives an error or lost data, never a wild access, a panic or a wait.
+
+## Risks
+
+- **Names in memory** limit a volume to files in the hundreds of
+  thousands. The B-tree of D2 is the way out if a workload needs more.
+- **A flush per half cache** limits writing in order on slow disks;
+  `--cache` raises it and `volume.write_mib_s` shows it.
+- **Damage by the host's disk** to the last commit drops it, with a report
+  that cannot tell it from a power loss (D4). Damage to older file data is
+  not detected at all: keeping data at rest whole is the host's job.
+- **Polling**: with other cells running, a finished read is seen when the
+  boot CPU next polls. If `volume.read_us` shows it under load, the
+  waiting CPU polls too.
+
+## Next after this change
+
+Mapping and starting files of a volume (`mmap`, `execve`), and advisory
+locks (`flock`, `fcntl`), are the next change after this one. The obvious
+first uses of a volume need them: Python packages with compiled modules
+are mapped, and SQLite locks its database. Until then a mapping fails with
+`ENODEV` and **a lock is refused with an error, never granted falsely**: a
+program told that it holds a lock would corrupt what it shares.
+
+## Decided by the coordinator
+
+1. Copies (forks, templates) keep volumes read-only (D8).
+2. Loading a cell whose volume is newer than the save is allowed and
+   reported; an older volume is refused (D8).
+3. `rhizo run --volume` is read-only unless `:rw` is written (D9).
+4. `mmap` and `execve` of files in a volume, and file locks, go to the
+   next change (above).
+5. A volume's memory is set aside outside every cell's limit: about 9 MiB
+   for 1 GiB and 18 MiB for 10 GiB with the default files and cache (D5).
