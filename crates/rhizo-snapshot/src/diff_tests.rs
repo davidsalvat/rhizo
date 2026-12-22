@@ -70,7 +70,11 @@ fn restored<F: EntryFormat>(
 /// Each page of `c` and how its cell sees it.
 fn leaves<F: EntryFormat>(c: &Cell, mem: &FakePhysicalMemory) -> Vec<(u64, PageFlags)> {
     let mut out = Vec::new();
-    PageTable::<F>::from_root(c.root).for_each_lower_leaf(mem, &mut |v, _, _, f| out.push((v, f)));
+    PageTable::<F>::from_root(c.root).for_each_lower_leaf_marked(
+        mem,
+        c.tracked,
+        &mut |v, _, _, f| out.push((v, f)),
+    );
     out
 }
 
@@ -107,7 +111,7 @@ fn tracked_saves_diff<F: EntryFormat>() {
     assert_eq!((snap.export_id(), clean(&snap)), (0, alloc::vec![false; 6]));
     let whole = snap.export_tracked(&mem, crc32c, Some(7), None);
     let file = Snapshot::from_bytes(whole.clone(), Machine::Aarch64, crc32c).unwrap();
-    assert_eq!((file.tree().export_id, file.tree().since), (7, 0));
+    assert_eq!(tree::ids(&whole[..whole.len() - CHECKSUM]), (7, 0));
     assert_eq!(clean(&file), alloc::vec![false; 6], "no mark in a file");
     assert_eq!(snap.export(&mem, crc32c), whole, "nor in any export");
     // Pages by address: the code page, read-only and never clean, the
@@ -115,7 +119,7 @@ fn tracked_saves_diff<F: EntryFormat>() {
     assert_eq!(snap.export_id(), 7);
     assert_eq!(clean(&snap), [false, true, true, true, true, true]);
     let mut r = restored::<F>(&mut snap, &mut mem, &mut frames);
-    assert_eq!(r.tracked, 7);
+    assert!(r.tracked);
     let shown = leaves::<F>(&r, &mem);
     assert_eq!(shown[0].1, RX);
     assert!(shown[1..].iter().all(|l| l.1 == RW | PageFlags::CLEAN));
@@ -134,7 +138,8 @@ fn tracked_saves_diff<F: EntryFormat>() {
     rhizo_cell::memory::copy_to(&pt, &mut mem, at, &[9; 8]).unwrap();
     r.generation += 1;
     let mut again = capture::<F>(&r, &mut mem, &mut frames);
-    assert_eq!(again.export_id(), 7);
+    // The cell keeps its marks, not the id: whoever saved it holds that.
+    assert_eq!(again.export_id(), 0);
     assert_eq!(clean(&again), [false, true, false, true, true, true]);
     let whole = again.export(&mem, crc32c);
     // A diff without tracking leaves the id and the marks as they were.
@@ -154,6 +159,16 @@ fn tracked_saves_diff<F: EntryFormat>() {
     assert_eq!(again.export_id(), 8);
     assert_eq!(clean(&again), [false, true, true, true, true, true]);
     let named = named(&diff);
+    // An id where the digest is: refused.
+    let mut both = named[..named.len() - CHECKSUM].to_vec();
+    tree::set_ids(&mut both, 8, 7);
+    let sum = crc32c(&both);
+    both.extend_from_slice(&sum.to_le_bytes());
+    let found = |d: &[u8; 64]| (*d == DIGEST).then_some(&file);
+    assert_eq!(
+        Snapshot::from_bytes_on(both, Machine::Aarch64, crc32c, found, |_, _| {}).err(),
+        Some(FormatError::BadTree)
+    );
     let base = Snapshot::from_bytes(file.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
     let found = |d: &[u8; 64]| (*d == DIGEST).then_some(&base);
     let rebuilt =
@@ -163,8 +178,7 @@ fn tracked_saves_diff<F: EntryFormat>() {
     for i in 0..whole.pages() {
         assert_eq!(rebuilt.page(i), whole.page(i), "page {i}");
     }
-    let t = rebuilt.tree();
-    assert_eq!((t.export_id, t.since), (8, 0));
+    assert_eq!(rebuilt.export_id(), 8);
 }
 
 #[test]
@@ -185,7 +199,7 @@ fn untracked_cells_have_no_marks() {
     let c = cell::<Aarch64>(&mut mem, &mut frames);
     let mut snap = capture::<Aarch64>(&c, &mut mem, &mut frames);
     let r = restored::<Aarch64>(&mut snap, &mut mem, &mut frames);
-    assert_eq!(r.tracked, 0);
+    assert!(!r.tracked);
     assert!(
         leaves::<Aarch64>(&r, &mem)
             .iter()
@@ -198,11 +212,11 @@ fn untracked_cells_have_no_marks() {
     );
 }
 
-/// A section names a diff's base by id or by digest, never both; the ids
-/// read back as written.
+/// A capture writes no ids; an export writes them in place, and the
+/// digest the host adds replaces the base's id.
 #[test]
-fn ids_have_one_encoding() {
-    let state = |export_id, since| TreeState {
+fn ids_are_written_in_place() {
+    let state = TreeState {
         spec: rhizo_cap::Spec {
             ceiling: Some(rhizo_cap::Egress::None),
             ..rhizo_cap::Spec::default()
@@ -212,23 +226,20 @@ fn ids_have_one_encoding() {
         exposed: false,
         wiped: Vec::new(),
         cpu: rhizo_cell::cpu::Seen::default(),
-        export_id,
-        since,
     };
-    for (export_id, since) in [(0, 0), (7, 0), (8, 7), (u64::MAX, 1)] {
-        let mut b = Vec::new();
-        tree::encode(&state(export_id, since), &mut b);
-        assert_eq!(tree::decode(&b[8..]), Some(state(export_id, since)));
-    }
     let mut b = Vec::new();
-    tree::encode(&state(8, 7), &mut b);
-    let mut both = b.clone();
-    tree::add_base(&mut both, &DIGEST);
-    assert_eq!(tree::ids(&both), (8, 0), "the digest replaces the id");
-    assert!(tree::decode(&both[8..]).is_some());
-    // An id where the digest is: refused.
-    tree::set_ids(&mut both, 8, 7);
-    assert_eq!(tree::decode(&both[8..]), None);
+    tree::encode(&state, &mut b);
+    assert_eq!(tree::ids(&b), (0, 0));
+    for (export_id, since) in [(7, 0), (8, 7), (u64::MAX, 1)] {
+        tree::set_ids(&mut b, export_id, since);
+        assert_eq!(tree::ids(&b), (export_id, since));
+        assert_eq!(tree::decode(&b[8..]), Some(state.clone()));
+    }
+    tree::set_ids(&mut b, 8, 7);
+    tree::add_base(&mut b, &DIGEST);
+    assert_eq!(tree::ids(&b), (8, 0), "the digest replaces the id");
+    assert_eq!(tree::base(&b[8..]), Some(DIGEST));
+    assert_eq!(tree::decode(&b[8..]), Some(state));
 }
 
 /// Spec `snapshots`, "Upgrade from 18" (design D4 of `diff-save`): a file
@@ -254,9 +265,8 @@ fn version_18_file_upgrades() {
     let direct = Snapshot::from_bytes(v18.clone(), Machine::Aarch64, crc32c).unwrap();
     let via = Snapshot::from_bytes(up, Machine::Aarch64, crc32c).unwrap();
     assert_eq!(direct, via, "reading version 18 is its upgrade");
-    let t = via.tree();
-    assert_eq!((t.export_id, t.since), (0, 0));
-    assert_eq!(t.spec.label.as_bytes(), b"agent.v17");
+    assert_eq!(via.export_id(), 0);
+    assert_eq!(via.tree().spec.label.as_bytes(), b"agent.v17");
     let mut bad = v18;
     bad[30] ^= 1;
     assert_eq!(upgrade(bad, crc32c), Err(FormatError::Checksum));
