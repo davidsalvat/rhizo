@@ -361,7 +361,6 @@ fn socket_records_travel_one_per_descriptor() {
         }),
         opts: Options::default(),
         parked: None,
-        peer: None,
     };
     let mut fs = Fs::new();
     let fd = fs.socket_fd(0, false, false).unwrap();
@@ -455,7 +454,6 @@ fn parked_connections_travel_as_their_key() {
             boot: 0x1234_5678_9abc_def0,
             key: 42,
         }),
-        peer: None,
     };
     let mut fs = Fs::new();
     let fd = fs.socket_fd(0, false, false).unwrap();
@@ -797,7 +795,6 @@ mod hostile {
                 }),
                 opts: Options::default(),
                 parked: None,
-                peer: None,
             },
             Record {
                 family: Family::Unix,
@@ -809,7 +806,6 @@ mod hostile {
                 }),
                 opts: Options::default(),
                 parked: None,
-                peer: None,
             },
         ];
         Snapshot::capture::<X86_64>(
@@ -2092,7 +2088,12 @@ fn version_20_file_upgrades() {
     let direct = read(&v20).unwrap();
     assert_eq!(direct, read(&up).unwrap(), "reading it is its upgrade");
     assert_eq!(direct.sockets().len(), 5);
-    assert!(direct.sockets().iter().all(|r| r.peer.is_none()));
+    assert!(
+        direct
+            .sockets()
+            .iter()
+            .all(|r| !matches!(r.state, Saved::Peer(..)))
+    );
     let mut bad = v20;
     bad[30] ^= 1;
     assert_eq!(upgrade(bad, crc32c), Err(FormatError::Checksum));

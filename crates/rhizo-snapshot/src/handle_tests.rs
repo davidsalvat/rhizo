@@ -27,7 +27,6 @@ pub(super) fn endpoint_record() -> Record {
         local: None,
         opts: Options::default(),
         parked: Some(Park { boot: 5, key: 6 }),
-        peer: None,
     }
 }
 

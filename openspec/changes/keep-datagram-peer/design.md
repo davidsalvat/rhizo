@@ -8,6 +8,9 @@ its records has it, and one without a peer is written as before. The
 upgrade from version 20 changes only the version number, and cells with no
 connected datagram socket pay nothing.
 
+In memory the peer is part of the saved state (`Saved::Peer`), so a record
+is no larger than it was and no other state can carry one.
+
 The bit is refused on a socket that is not an open datagram socket, and
 with the address 0.0.0.0, which `connect` never keeps.
 
@@ -26,3 +29,16 @@ an Inet stream may have it, and never parked, as there is no connection to
 come back to. Once told, the socket is as one never connected, so it is
 saved as open and needs no new state. Both keep the address the program
 bound, not the one a connection gave.
+
+## D4. A datagram socket is never reset
+
+Binding again can fail: the address was the card's and the card has
+another now, or the port is taken. The socket was then left reset, a state
+the format refuses for a datagram socket, so the next snapshot of its cell
+could not be read at all. It now comes back open without an address, with
+its peer, and takes a free port when it sends.
+
+The program is told nothing. An error reported once would need a state of
+its own in the record, and a datagram socket never reported this one on
+`send` or `recv`; `poll` showed a hang-up for ever instead. A server that
+must notice reads its address with `getsockname`.

@@ -781,7 +781,6 @@ fn records_round_trip_and_reject_damage() {
                 ..Options::default()
             },
             parked: park,
-            peer: None,
         },
         Record {
             family: Family::Unix,
@@ -790,7 +789,6 @@ fn records_round_trip_and_reject_damage() {
             local: Some(unix(9)),
             opts: Options::default(),
             parked: None,
-            peer: None,
         },
         Record {
             family: Family::Inet,
@@ -799,7 +797,6 @@ fn records_round_trip_and_reject_damage() {
             local: None,
             opts: Options::default(),
             parked: None,
-            peer: None,
         },
         Record {
             family: Family::Inet,
@@ -808,7 +805,6 @@ fn records_round_trip_and_reject_damage() {
             local: None,
             opts: Options::default(),
             parked: park,
-            peer: None,
         },
     ];
     let mut bytes = Vec::new();
@@ -818,7 +814,7 @@ fn records_round_trip_and_reject_damage() {
     let without = bytes.len();
     assert_eq!(decode_records(&bytes).as_ref(), Ok(&records));
     let mut records = records;
-    records[2].peer = Some(([10, 0, 0, 1], 53));
+    records[2].state = Saved::Peer([10, 0, 0, 1], 53);
     records.push(Record {
         state: Saved::Refused,
         local: Some(inet(ANY, 4000)),
@@ -857,14 +853,15 @@ fn records_round_trip_and_reject_damage() {
         ),
         (
             Record {
-                peer: Some((LOOPBACK, 80)),
+                state: Saved::Peer(LOOPBACK, 80),
+                parked: None,
                 ..records[3].clone()
             },
             "only a datagram socket has a peer",
         ),
         (
             Record {
-                peer: Some((ANY, 80)),
+                state: Saved::Peer(ANY, 80),
                 ..records[2].clone()
             },
             "a peer is one address",

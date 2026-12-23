@@ -14,6 +14,10 @@ so the program is told `ECONNRESET` for a refusal, or for one it already
 knew of, and every later `connect` answers `EISCONN`. A fork's copy does
 the same.
 
+A bound UDP socket whose address is taken, or is not the card's any more,
+comes back reset. The format refuses that state for a datagram socket, so
+the next snapshot of the cell cannot be read, and the cell is lost.
+
 ## What Changes
 
 - The socket record of a connected datagram socket holds its peer (format
@@ -22,17 +26,20 @@ the same.
 - The record of a refused socket says so if the program was not told yet
   (same version); once told it is saved as one that never connected.
   After a resume, and in a copy, it is told once and connects again.
+- A datagram socket that cannot be bound again comes back open without an
+  address, in a copy too.
 
 ## Capabilities
 
 ### Modified Capabilities
 
 - `networking`: a connected datagram socket keeps its peer across suspend,
-  and a refused socket connects again after one.
+  a refused socket connects again after one, and a datagram socket that
+  loses its address stays open.
 - `snapshots`: format version 21.
 
 ## Impact
 
-`rhizo-net` (`record.rs`, `import`, `export`, `fork`) and `rhizo-snapshot` (the
-version and its upgrade step). Datagrams queued at the suspend are still
+`rhizo-net` (`record.rs`, `import`, `export`, `fork`) and `rhizo-snapshot`
+(the version and its upgrade step). Datagrams queued at the suspend are still
 dropped, as the spec says today.

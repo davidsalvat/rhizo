@@ -10,8 +10,9 @@
 //! the address (`tag: u8`: 0 none; 1 Inet, `ip: [u8; 4]`, `port: u16`;
 //! 2 Unix, `name: u64`, `len: u16`, path; 3 unnamed Unix), then the options
 //! (`flags: u8`: 1 reuse address, 2 reuse port, 4 keepalive, 8 no delay,
-//! 16 broadcast, 32 linger, 64 a peer follows; `linger: u32`, `rcvbuf: u32`, `sndbuf: u32`,
-//! `rcv_timeout_ns: u64`, `snd_timeout_ns: u64`, `keep_idle: u32`,
+//! 16 broadcast, 32 linger, 64 a peer follows; `linger: u32`,
+//! `rcvbuf: u32`, `sndbuf: u32`, `rcv_timeout_ns: u64`,
+//! `snd_timeout_ns: u64`, `keep_idle: u32`,
 //! `keep_intvl: u32`, `keep_cnt: u32`), then the peer of a connected
 //! datagram socket, if it has one (`ip: [u8; 4]`, `port: u16`). A list is
 //! `count: u32` and records.
@@ -23,6 +24,9 @@ use super::*;
 pub enum Saved {
     /// Not connected (bound if it has an address).
     Open,
+    /// An open datagram socket connected to this address and port (change
+    /// `keep-datagram-peer`).
+    Peer([u8; 4], u16),
     /// Listening with this backlog.
     Listening(u32),
     /// A connection, reset.
@@ -50,8 +54,6 @@ pub struct Record {
     pub local: Option<Addr>,
     pub opts: Options,
     pub parked: Option<Park>,
-    /// Where a datagram socket is connected (change `keep-datagram-peer`).
-    pub peer: Option<([u8; 4], u16)>,
 }
 
 /// Why encoded records are refused.
@@ -77,7 +79,7 @@ pub fn encode_records(records: &[Record], out: &mut Vec<u8>) {
             Type::SeqPacket => 2,
         });
         let (state, backlog) = match r.state {
-            Saved::Open => (0, 0),
+            Saved::Open | Saved::Peer(..) => (0, 0),
             Saved::Listening(b) => (1, b),
             Saved::Reset => (2, 0),
             Saved::Refused => (3, 0),
@@ -114,7 +116,7 @@ pub fn encode_records(records: &[Record], out: &mut Vec<u8>) {
             | (o.no_delay as u8) << 3
             | (o.broadcast as u8) << 4
             | (o.linger.is_some() as u8) << 5
-            | (r.peer.is_some() as u8) << 6;
+            | (matches!(r.state, Saved::Peer(..)) as u8) << 6;
         out.push(flags);
         for v in [o.linger.unwrap_or(0), o.rcvbuf, o.sndbuf] {
             out.extend_from_slice(&v.to_le_bytes());
@@ -125,7 +127,7 @@ pub fn encode_records(records: &[Record], out: &mut Vec<u8>) {
         for v in [o.keep_idle, o.keep_intvl, o.keep_cnt] {
             out.extend_from_slice(&v.to_le_bytes());
         }
-        if let Some((ip, port)) = r.peer {
+        if let Saved::Peer(ip, port) = r.state {
             out.extend_from_slice(&ip);
             out.extend_from_slice(&port.to_le_bytes());
         }
@@ -260,16 +262,16 @@ pub fn decode_records(bytes: &[u8]) -> core::result::Result<Vec<Record>, DecodeE
             keep_intvl: r.u32()?,
             keep_cnt: r.u32()?,
         };
-        let peer = if connected {
+        let state = if connected {
             let b = r.take(4)?;
             let ip = [b[0], b[1], b[2], b[3]];
             // `connect` takes any address for loopback.
             if ip == ANY {
                 return Err(Corrupt);
             }
-            Some((ip, r.u16()?))
+            Saved::Peer(ip, r.u16()?)
         } else {
-            None
+            state
         };
         records.push(Record {
             family,
@@ -278,7 +280,6 @@ pub fn decode_records(bytes: &[u8]) -> core::result::Result<Vec<Record>, DecodeE
             local,
             opts,
             parked,
-            peer,
         });
     }
     if !r.0.is_empty() {
