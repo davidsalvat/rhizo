@@ -10,5 +10,6 @@
   leaves from is among those found.
 - [x] 1.3 The floor's audit in as many records as its rules take. Verify with a
   host test of the pieces, and the `control` step in CI.
-- [ ] 1.4 `net.egress_check_insns` no higher than on main. Verify with the
-  instruction counts of CI.
+- [ ] 1.4 `net.egress_check_insns` within its gate on both architectures, any rise
+  over main explained in the pull request. Verify with the instruction counts
+  of CI.

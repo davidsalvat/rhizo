@@ -22,7 +22,7 @@
 //! policy allows ([`Net::set_egress`]; `None`, the default, allows
 //! nothing), and never where the host's deny floor forbids
 //! ([`Net::set_floor`]; by default the card's gateway, name servers and
-//! network, and the private, loopback and link-local ranges). Connections and datagrams out are
+//! network, and the private, reserved, loopback and link-local ranges). Connections and datagrams out are
 //! checked, datagrams in are dropped unless their source is allowed, and
 //! narrowing a policy resets the connections it no longer allows. A socket
 //! through the card keeps its network's port for its cell, while the port
@@ -599,12 +599,17 @@ fn mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Whether `ip` is in a range no public host has: private networks (RFC
-/// 1918 and 6598), loopback, or link-local, where clouds serve credentials.
+/// Whether `ip` is in a range no public host has: "this" network, private
+/// networks (RFC 1918 and 6598), loopback, link-local, where clouds serve
+/// credentials, or the reserved 240.0.0.0/4, which some networks use inside.
 fn is_private(ip: [u8; 4]) -> bool {
     matches!(
         ip,
-        [10 | 127, ..] | [172, 16..=31, ..] | [192, 168, ..] | [100, 64..=127, ..] | [169, 254, ..]
+        [0 | 10 | 127 | 240.., ..]
+            | [172, 16..=31, ..]
+            | [192, 168, ..]
+            | [100, 64..=127, ..]
+            | [169, 254, ..]
     )
 }
 

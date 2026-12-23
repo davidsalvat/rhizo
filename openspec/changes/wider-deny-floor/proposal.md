@@ -11,8 +11,9 @@ cloud metadata service at 169.254.169.254, which gives out credentials.
 ## What Changes
 
 - The kernel always holds in the floor 10.0.0.0/8, 172.16.0.0/12,
-  192.168.0.0/16, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, and the card's
-  own address and network, public or not. The last two follow the lease.
+  192.168.0.0/16, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 0.0.0.0/8,
+  240.0.0.0/4, and the card's own address and network, public or not. The
+  last two follow the lease.
 - `rhizo up` adds the addresses of the host's interfaces.
 - `rhizo up --allow PROTO:CIDR:PORTS` opens an endpoint or a range. A range
   opens neither the host's own addresses nor what `--deny` holds; an exact
@@ -28,6 +29,11 @@ gets `EACCES` until the VM is started with `--allow`.
 - Opening a range on a VM that runs.
 - Addresses the host's interfaces get after `rhizo up`: private ones are held
   all the same, public ones are not.
+- The public address of a host behind NAT, as most cloud machines are: no
+  interface has it, so it is not found. `--deny` holds it.
+- Opening the floor for one cell. `--egress model --llm` on a private address
+  opens it for every cell whose policy allows it, and for good, as before
+  (change `floor-openings-per-cell`).
 - What an allowed public address forwards to a private one.
 
 ## Impact

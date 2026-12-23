@@ -91,7 +91,7 @@ pub(crate) struct Wire {
     dhcp: Option<SocketHandle>,
     addr: Option<[u8; 4]>,
     /// The first and last address of the card's network.
-    lan: Option<([u8; 4], [u8; 4])>,
+    lan: Option<(u32, u32)>,
     /// The host as the guest sees it: the gateway and the name servers
     /// (always in the deny floor, design D7 of `add-cell-hierarchy`).
     gateway: Option<[u8; 4]>,
@@ -259,13 +259,15 @@ impl Wire {
             || ip == [255; 4]
             || (224..240).contains(&ip[0])
             || self.addr == Some(ip)
-            || self.lan.is_some_and(|(_, last)| last == ip)
+            || self
+                .lan
+                .is_some_and(|(_, last)| last == u32::from_be_bytes(ip))
     }
 
     /// Whether `ip` is on the card's own network.
     pub(crate) fn on_lan(&self, ip: [u8; 4]) -> bool {
         self.lan
-            .is_some_and(|(first, last)| (first..=last).contains(&ip))
+            .is_some_and(|(first, last)| (first..=last).contains(&u32::from_be_bytes(ip)))
     }
 
     /// Drops `n` of the closing connections `of` picks, buffers and all,
@@ -380,7 +382,7 @@ impl Wire {
         self.lan = cidr.map(|(ip, prefix)| {
             let hosts = u32::MAX.checked_shr(prefix.into()).unwrap_or(0);
             let ip = u32::from_be_bytes(ip);
-            ((ip & !hosts).to_be_bytes(), (ip | hosts).to_be_bytes())
+            (ip & !hosts, ip | hosts)
         });
         self.gateway = gateway;
     }

@@ -1396,6 +1396,10 @@ fn floor_holds_private_addresses_until_opened() {
     let (open, shut) = ((true, true), (false, false));
     w.net.set_floor(&[], &[]).unwrap();
     for ip in [
+        [0, 0, 0, 1],
+        [0, 255, 255, 255],
+        [240, 0, 0, 0],
+        [255, 255, 255, 254],
         [10, 0, 0, 0],
         [10, 255, 255, 255],
         [172, 16, 0, 0],
@@ -1411,6 +1415,8 @@ fn floor_holds_private_addresses_until_opened() {
         assert_eq!(reach(&mut w, ip, 80), shut, "{ip:?}");
     }
     for ip in [
+        [1, 0, 0, 0],
+        [223, 255, 255, 255],
         [9, 255, 255, 255],
         [11, 0, 0, 0],
         [172, 15, 255, 255],
