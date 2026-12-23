@@ -7,13 +7,15 @@
 //!
 //! With the argument `bench` it measures instead, and prints
 //! `create_ns=<n> futex_wake_ns=<n>` (design D10 of `add-threads`). The
-//! in-kernel scheduling tests use six more modes: `starve` (a thread
+//! in-kernel scheduling tests use seven more modes: `starve` (a thread
 //! prints and ends the cell while the first spins), `spin <n>` (`n`
 //! threads spin forever), `park` (every thread waits forever), `crowd`
 //! ([`CROWD`] threads wait forever, each on a page of stack, after it
 //! prints `crowd`), `wake` (one thread waits for a byte on a socket,
 //! prints `woken` and ends the cell, while two others spin, one of which
-//! sends it first) and `pause`
+//! sends it first), `gang <ms>` (four threads spin, each giving up its CPU
+//! every `ms` milliseconds, or never with 0, while a fifth sleeps a
+//! millisecond at a time) and `pause`
 //! (it prints `ready`, wakes a thread that yields four times and then
 //! waits forever, sleeps 20 ms, prints `done` and ends: a template whose
 //! pause starts while another of its threads can still run, as Node.js's
@@ -23,7 +25,7 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rhizo_cells::{
-    THREAD_FLAGS, arg, check, futex_wait, futex_wake, join, now_ns, nr, print, read_full,
+    THREAD_FLAGS, arg, check, futex_wait, futex_wake, join, now_ns, nr, print, read_full, sleep_ns,
     spawn_thread, syscall, tcp_connect, tcp_listen, tcp_socket, write_all, yield_now,
 };
 
@@ -417,6 +419,27 @@ extern "C" fn spin(_: usize) -> usize {
     }
 }
 
+/// Milliseconds after which a thread of mode `gang` yields (0: never).
+static STINT_MS: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn spin_in_stints(_: usize) -> usize {
+    let stint = STINT_MS.load(Ordering::Relaxed) * 1_000_000;
+    if stint == 0 {
+        spin(0);
+    }
+    loop {
+        let end = now_ns() + stint;
+        while now_ns() < end {}
+        yield_now();
+    }
+}
+
+extern "C" fn nap(_: usize) -> usize {
+    loop {
+        sleep_ns(1_000_000);
+    }
+}
+
 extern "C" fn report_and_exit(_: usize) -> usize {
     print(b"not starved\n");
     rhizo_cells::exit(0)
@@ -497,6 +520,14 @@ fn main() -> i32 {
                 start(i, spin, 0);
             }
             spin(0);
+        }
+        (Some(b"gang"), Some(&[ms])) => {
+            STINT_MS.store((ms - b'0').into(), Ordering::Relaxed);
+            start(0, nap, 0);
+            for i in 1..THREADS {
+                start(i, spin_in_stints, 0);
+            }
+            spin_in_stints(0);
         }
         (Some(b"wake"), _) => send_and_spin(),
         (Some(b"park"), _) => {

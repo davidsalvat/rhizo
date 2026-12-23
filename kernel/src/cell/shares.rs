@@ -168,4 +168,11 @@ impl Host {
         let domain = self.domain(id)?;
         self.locked(|s| s.sched.shares().as_ref()?.domain_charged_ns(domain))
     }
+
+    /// The longest slice charged since cells share by weight (in-kernel
+    /// tests).
+    #[cfg(feature = "ktest")]
+    pub fn longest_slice_ns(&mut self) -> Option<u64> {
+        self.locked(|s| Some(s.sched.shares().as_ref()?.longest_slice_ns()))
+    }
 }

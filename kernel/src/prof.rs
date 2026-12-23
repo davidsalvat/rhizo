@@ -50,9 +50,12 @@ pub enum Count {
     /// `node-jit`); each was made writing by a write before, so the changes
     /// both ways are about twice as many.
     WxFlips,
+    /// A CPU found nothing to run and went to wait, whether or not it had
+    /// anything to wait for (always counted).
+    IdleLooks,
 }
 
-const COUNTS: usize = 11;
+const COUNTS: usize = 12;
 static COUNTERS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// When a system call last changed a socket (nanoseconds since boot).
 static NET_CHANGED_AT: AtomicU64 = AtomicU64::new(0);
@@ -157,7 +160,12 @@ pub fn stop() -> Report {
 /// Adds `n` to a count (only while on, except the idle counts).
 #[inline]
 pub fn add(count: Count, n: u64) {
-    if on() || matches!(count, Count::IdleWakeups | Count::IdleCycles) {
+    if on()
+        || matches!(
+            count,
+            Count::IdleWakeups | Count::IdleCycles | Count::IdleLooks
+        )
+    {
         COUNTERS[count as usize].fetch_add(n, Ordering::Relaxed);
     }
 }
