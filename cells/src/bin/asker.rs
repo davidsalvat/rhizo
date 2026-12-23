@@ -677,17 +677,29 @@ fn bomb() -> i32 {
 }
 
 /// Makes children that end at once or a little later, and asks for the
-/// promotion of each: it lands before, while or after the child ends.
+/// promotion of each: it lands before, while or after the child ends. The
+/// first one stays until it has been promoted.
 fn promoter() -> i32 {
     let k = kernel_now();
-    let mut promoted = 0;
     for round in 0..24u8 {
         let label = [b'p', b'0' + round / 10, b'0' + round % 10];
         let mut p = Payload::new();
         p.u8(0);
-        child(&mut p, &label, 1, 0, false, false, false);
+        let stays = round == 0;
+        // It has two sockets: the endpoint it was copied with, and `up`.
+        let mib = 1 + u64::from(stays);
+        child(&mut p, &label, mib, 0, false, false, stays);
         send(k, SPAWN, p.get(), &[]);
-        let (n, buf, _, _) = reply_frame(k);
+        let (n, buf, fds, _) = reply_frame(k);
+        if n <= 0 && stays {
+            let up = open_rhizo(b"/run/rhizo/chan/up\0");
+            check(up >= 0, "open its end");
+            let mut word = [0u8; 8];
+            let at = word.as_mut_ptr() as usize;
+            let n = syscall(nr::READ, [up as usize, at, word.len(), 0, 0, 0]);
+            check(n == 3, "its parent's word");
+            return 0;
+        }
         if n <= 0 {
             for _ in 0..u32::from(round % 16) * 2_000 {
                 core::hint::spin_loop();
@@ -698,9 +710,12 @@ fn promoter() -> i32 {
         let mut p = Payload::new();
         p.bytes(&label);
         // Refused if it is gone by now.
-        promoted += u32::from(ask(k, PROMOTE, p.get(), &[]).0 == 0);
+        let e = ask(k, PROMOTE, p.get(), &[]).0;
+        if stays {
+            check(e == 0, "a promotion");
+            check(write(fds[0] as usize, b"bye") == 3, "let it go");
+        }
     }
-    check(promoted > 0, "a promotion");
     print(b"done\n");
     0
 }

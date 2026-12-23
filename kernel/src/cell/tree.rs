@@ -472,6 +472,7 @@ impl Host {
 
     /// What cell `id` uses itself, as limits: its frames, CPU time and
     /// sockets while it is live or suspended, nothing otherwise.
+    #[inline(always)] // the copy of a root's: no call for nothing
     fn usage(&mut self, id: u32) -> Limits {
         if id == rhizo_cap::HOST {
             return Limits::ZERO; // not a cell (and 0 is no cell's identifier)

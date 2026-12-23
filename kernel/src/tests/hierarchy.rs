@@ -307,14 +307,16 @@ fn a_child_that_ends_during_its_move() {
     let mut host = Host::new();
     let parent = idle(&mut host);
     assert!(host.set_limits(parent, quota(64), 8));
-    let cell = spawn(&mut host, "sleeper", &[b"5"]);
+    let cell = super::handles::handles_in(&mut host, &[b"echo"]);
     host.adopt(cell, parent, child(8, 0), Actor::Host)
         .expect("placed");
     let mut looks = 0;
     host.run(|h| {
         looks += 1;
         if looks == 2 {
-            // The other CPUs run; this one looks away until it has ended.
+            // The other CPUs run; it ends at a line of input, and this one
+            // looks away until it has.
+            super::handles::go(h, cell);
             let until = crate::cell::now_ns() + 200_000_000;
             while crate::cell::now_ns() < until {
                 core::hint::spin_loop();
@@ -323,7 +325,7 @@ fn a_child_that_ends_during_its_move() {
         }
         looks > 1 && h.finished(cell).is_some()
     });
-    assert_eq!(ended(&host, cell).0, Ending::Exit(0));
+    assert_eq!(ended(&host, cell), (Ending::Exit(0), "echo go\n".into()));
     assert_eq!(host.tree().get(cell).map(|n| n.id()), None, "gone");
     assert!(host.kill(parent));
     assert!(host.tree().is_empty());
