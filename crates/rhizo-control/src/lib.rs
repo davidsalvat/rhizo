@@ -61,11 +61,12 @@ use alloc::vec::Vec;
 /// tracked and diff saves, design D5 of `diff-save`; 8: lists in parts,
 /// design D1 of `list-in-parts`; 9: `unwatch`, design D1 of
 /// `end-watches`; 10: signals from the host, the signal that ended a
-/// cell, design D9 of `add-signals`).
-pub const VERSION: u8 = 10;
+/// cell, design D9 of `add-signals`; 11: the key of the accelerator
+/// broker, design D2 of `authenticate-broker-link`).
+pub const VERSION: u8 = 11;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u8 = 9;
+pub const PREVIOUS: u8 = 10;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.
@@ -912,6 +913,18 @@ pub mod rights {
     pub const ACCEL: u16 = INFER | COMPUTE | STATS;
 }
 
+/// The key of the link between the kernel and its accelerator broker
+/// (version 11, design D2 of `authenticate-broker-link`). It prints no
+/// bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AccelKey(pub [u8; 32]);
+
+impl core::fmt::Debug for AccelKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("AccelKey")
+    }
+}
+
 /// What an accelerator handle may use, carved from what its accelerator
 /// was registered with (version 6, design D5 of `add-accelerators`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1297,12 +1310,14 @@ pub enum Request {
         index: Vec<Rule>,
     },
     /// Register accelerator `name`, served by the broker at the kernel's
-    /// `accel=`: the models it serves and the budget its handles are
-    /// carved from (version 6). Replies [`Body::None`].
+    /// `accel=`: the models it serves, the budget its handles are carved
+    /// from and the key the kernel and the broker prove to each other
+    /// (version 11). Replies [`Body::None`].
     Accel {
         name: Vec<u8>,
         models: Vec<[u8; 32]>,
         budget: AccelBudget,
+        key: AccelKey,
     },
     /// The accelerators and the handles on them; replies
     /// [`Body::Accels`] (version 6).
@@ -1397,7 +1412,7 @@ impl Request {
 
     /// The frame of this request in `version` ([`VERSION`] or
     /// [`PREVIOUS`]); [`Error::Version`] if that version cannot say it
-    /// (a signal from the host).
+    /// (an accelerator, which has a key since the current one).
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
         let current = match version {
             VERSION => true,
@@ -1461,9 +1476,6 @@ impl Request {
                 group,
                 tree,
             } => {
-                if !current {
-                    return Err(Error::Version);
-                }
                 w.u32(*cell)
                     .u8(*tree as u8)
                     .u8(sig & 0x7f | (*group as u8) << 7);
@@ -1621,11 +1633,16 @@ impl Request {
                 name,
                 models,
                 budget,
+                key,
             } => {
+                if !current {
+                    return Err(Error::Version);
+                }
                 w.bytes(name).list(models, |w, m| {
                     w.0.extend_from_slice(m);
                 });
                 w.accel_budget(budget);
+                w.0.extend_from_slice(&key.0);
                 kind::ACCEL
             }
             Request::Accels => kind::ACCELS,
@@ -1741,7 +1758,7 @@ impl Request {
             kind::KILL => {
                 let (cell, tree) = (r.u32()?, tree(r)?);
                 match r.0.first() {
-                    Some(&byte) if current => {
+                    Some(&byte) => {
                         r.u8()?;
                         Request::Signal {
                             cell,
@@ -1925,6 +1942,7 @@ impl Request {
                 id: r.u32()?,
                 approve: r.flag()?,
             },
+            kind::ACCEL if !current => return Err(Error::Version),
             kind::ACCEL => Request::Accel {
                 name: r.bytes()?,
                 models: r.list(|r| {
@@ -1933,6 +1951,11 @@ impl Request {
                     Ok(m)
                 })?,
                 budget: r.accel_budget()?,
+                key: {
+                    let mut k = [0; 32];
+                    k.copy_from_slice(r.take(32)?);
+                    AccelKey(k)
+                },
             },
             kind::ACCELS => Request::Accels,
             kind::LOAD_MODULE => Request::LoadModule {
@@ -2439,7 +2462,7 @@ impl Message {
             } => {
                 w.u32(*cell);
                 state.write(&mut w);
-                if let Some(sig) = signal.filter(|_| version == VERSION) {
+                if let Some(sig) = *signal {
                     w.u8(sig);
                 }
                 kind::ENDED
@@ -2495,7 +2518,7 @@ impl Message {
             kind::ENDED => Message::Ended {
                 cell: r.u32()?,
                 state: State::read(&mut r)?,
-                signal: match r.0.is_empty() || frame.version != VERSION {
+                signal: match r.0.is_empty() {
                     true => None,
                     false => Some(r.u8()?),
                 },

@@ -63,6 +63,7 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-crowd", "resume_ns", "cell.crowded_resume"),
     ("rhizo-crowd", "end_ns", "cell.crowded_end"),
     ("rhizo-crowd", "move_ns", "cell.crowded_move"),
+    ("rhizo-report", "work_ns", "cell.report"),
     ("rhizo-view", "grant_ns", "cell.view_grant"),
     ("rhizo-view", "read_ns", "cell.view_read"),
     ("rhizo-view", "end_ns", "cell.view_end"),
@@ -194,7 +195,7 @@ pub fn measure(
         shard: None,
         selfcheck: None,
         control: false,
-        broker: false,
+        broker: None,
         vsock: None,
     };
     for &vmm in &opts.vmms {
@@ -285,7 +286,7 @@ fn icount(
         shard: None,
         selfcheck: None,
         control: false,
-        broker: false,
+        broker: None,
         vsock: None,
     };
     let mut samples = Samples::default();
@@ -567,7 +568,7 @@ pub fn cmd(args: &ProfileArgs) -> Result {
         shard: None,
         selfcheck: None,
         control: false,
-        broker: false,
+        broker: None,
         vsock: None,
     };
     let run = vmm::run(args.vmm, &Guest::Rhizo(kernel), opts)?;
@@ -729,6 +730,12 @@ mod tests {
         assert_eq!(find(&c, "cell.crowded_kill_insns"), Some(3.0));
         assert_eq!(find(&c, "cell.crowded_suspend_insns"), Some(2.0));
         assert_eq!(find(&c, "cell.crowded_resume_insns"), Some(1.0));
+    }
+
+    #[test]
+    fn the_work_of_a_report_is_counted() {
+        let c = counted("rhizo-report work_ns=7\n", "insns");
+        assert_eq!(find(&c, "cell.report_insns"), Some(7.0));
     }
 
     #[test]

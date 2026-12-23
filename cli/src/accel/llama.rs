@@ -5,7 +5,7 @@
 //! not hold, and reports how many tokens it prefilled (`timings.prompt_n`).
 
 use super::gguf::Model;
-use super::{Engine, http};
+use super::{Engine, Owner, http};
 use rhizo_accel::Fingerprint;
 use rhizo_accel::frame::{Failure, Params};
 use serde_json::json;
@@ -51,7 +51,7 @@ impl Engine for Llama {
         self.model.kv_bytes()
     }
 
-    fn open(&mut self, _domain: u32) -> Result<u32, Failure> {
+    fn open(&mut self, _owner: Owner) -> Result<u32, Failure> {
         let id = self.next;
         self.next += 1;
         self.sessions.insert(id, Vec::new());

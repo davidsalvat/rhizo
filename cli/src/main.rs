@@ -132,7 +132,7 @@ fn main() -> ExitCode {
                     .into_iter()
                     .map(accel_engine)
                     .collect::<Result<_, _>>()?;
-                accel::serve(&serve.listen, engines)
+                accel::serve(&serve.listen, accel::key::read(&serve.key_file)?, engines)
             }
             Command::Run(run) if run.template == "python-agent" => {
                 agent::run(&mut Client::connect(&dir)?, &run)
@@ -277,10 +277,10 @@ fn main() -> ExitCode {
                 bind_accel,
             } => {
                 // A diff is made whole before anything is sent.
-                let bytes = whole(&file, base.as_deref())?;
+                let (digest, bytes) = whole(&file, base.as_deref())?;
                 load(
                     &mut Client::connect(&dir)?,
-                    (&file, bytes),
+                    (&file, &digest, bytes),
                     template,
                     &place,
                     (bind, bind_accel),
@@ -444,6 +444,10 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
     };
     std::fs::copy(&kernel, dir.kernel())
         .map_err(|e| format!("cannot copy {}: {e}", kernel.display()))?;
+    let key = match up.accelerator {
+        Some(_) => Some(accel::key::create(&dir.broker_key())?),
+        None => None,
+    };
     let log = std::fs::File::create(dir.log())
         .map_err(|e| format!("cannot create {}: {e}", dir.log().display()))?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
@@ -483,8 +487,8 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(10));
     };
     let reply = Client::connect(dir)?.list(&Request::List)?;
-    if up.accelerator.is_some()
-        && let Err(e) = register_fake(dir)
+    if let Some(key) = key
+        && let Err(e) = register_fake(dir, key)
     {
         screen::fail(&e);
     }
@@ -556,7 +560,7 @@ fn accel_engine(engine: args::Engine) -> Result<Box<dyn accel::Engine>, String> 
 /// (`up --accelerator fake`): its one model, the device memory the broker
 /// starts with, as much of cells' memory for its sessions' KV in
 /// snapshots, all of its time and 64 sessions.
-fn register_fake(dir: &Dir) -> Result<(), String> {
+fn register_fake(dir: &Dir, key: rhizo_accel::greet::Key) -> Result<(), String> {
     let request = Request::Accel {
         name: b"fake".to_vec(),
         models: vec![accel::fake_model()],
@@ -566,6 +570,7 @@ fn register_fake(dir: &Dir) -> Result<(), String> {
             time: 1000,
             sessions: 64,
         },
+        key: rhizo_control::AccelKey(key.0),
     };
     let reply = Client::connect(dir)?
         .call(&request)
@@ -951,6 +956,17 @@ fn save(
         ),
         None => (bytes, String::new()),
     };
+    // Recorded before any of it is on disk: no save is there unrecorded.
+    audit_file(
+        client,
+        file,
+        serde_json::json!({
+            "kind": "saved",
+            "cell": id,
+            "tree": tree,
+            "digest": module::digest(&bytes),
+        }),
+    )?;
     private::write(file, &bytes)?;
     println!(
         "saved {id} to {} ({}{diff}) in {}, {}",
@@ -962,6 +978,19 @@ fn save(
     Ok(())
 }
 
+/// Appends `record`, of a cell saved to `file` or loaded from it, to the
+/// audit log. The bytes never pass the control channel, so the kernel
+/// cannot tell which file it was.
+fn audit_file(
+    client: &Client,
+    file: &std::path::Path,
+    mut record: serde_json::Value,
+) -> Result<(), String> {
+    let at = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+    record["file"] = at.to_string_lossy().into();
+    audit::append_host(&audit::dir(&client.dir.0), &record)
+}
+
 /// The bytes request `request` (made for the host's end of a transfer)
 /// has the kernel send over TCP through the VM's network card, and its
 /// reply.
@@ -971,7 +1000,8 @@ pub(crate) fn receive(
 ) -> Result<(Vec<u8>, Reply), String> {
     let transfer = xtask::control::Transfer::new(Vmm::parse(&client.info.vmm)?)?;
     let host = transfer.host;
-    let received = transfer.receive();
+    // A snapshot is made whole in the VM's memory before it is sent.
+    let received = transfer.receive(u64::from(client.info.memory_mib) << 20);
     let reply = client.call(&request(host))?;
     let bytes = received.join().map_err(|_| "the transfer panicked")??;
     let sent = match reply.body {
@@ -1025,18 +1055,22 @@ fn send_bound_load(
     Ok(reply)
 }
 
-/// The bytes `rhizo load` sends for `file`: a diff naming its base by
-/// digest is rebuilt whole against the files of `base` or of its own
-/// directory that have the digests it and its bases name, following the
-/// chain (design D3 of `diff-save`); any other file as it is.
-fn whole(file: &std::path::Path, base: Option<&std::path::Path>) -> Result<Vec<u8>, String> {
+/// The digest of `file`, and the bytes `rhizo load` sends for it: a diff
+/// naming its base by digest is rebuilt whole against the files of `base`
+/// or of its own directory that have the digests it and its bases name,
+/// following the chain (design D3 of `diff-save`); any other file as it is.
+fn whole(
+    file: &std::path::Path,
+    base: Option<&std::path::Path>,
+) -> Result<(String, Vec<u8>), String> {
     let crc = rhizo_snapshot::crc32c;
     let read = |p: &std::path::Path| {
         std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()))
     };
     let bytes = read(file)?;
+    let digest = module::digest(&bytes);
     if !rhizo_snapshot::is_diff_save(&bytes, crc) {
-        return Ok(bytes);
+        return Ok((digest, bytes));
     }
     let dirs: Vec<&std::path::Path> = base
         .into_iter()
@@ -1070,6 +1104,7 @@ fn whole(file: &std::path::Path, base: Option<&std::path::Path>) -> Result<Vec<u
         |b| Blake2b512::digest(b).into(),
         crc,
     )
+    .map(|whole| (digest, whole))
     .map_err(|e| {
         let why = match e {
             ChainError::Missing(d) => {
@@ -1131,7 +1166,7 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// `rhizo load`: the file goes over TCP through the VM's network card.
 fn load(
     client: &mut Client,
-    (file, bytes): (&std::path::Path, Vec<u8>),
+    (file, digest, bytes): (&std::path::Path, &str, Vec<u8>),
     template: bool,
     place: &tree::Place,
     (bind, bind_accel): (Vec<(String, u32)>, Vec<rhizo_control::AccelGrant>),
@@ -1149,6 +1184,22 @@ fn load(
     };
     let reply = send_bound_load(client, bytes, template, placement, (bind, bind_accel))
         .map_err(|e| format!("{}: {e}", file.display()))?;
+    let made: &[u32] = match &reply.body {
+        Body::Cell(cell) => std::slice::from_ref(cell),
+        Body::Cells(cells) => cells,
+        _ => &[],
+    };
+    audit_file(
+        client,
+        file,
+        serde_json::json!({
+            "kind": "loaded",
+            "cells": made,
+            "template": template,
+            "digest": digest,
+        }),
+    )
+    .map_err(|e| format!("{} is loaded as {made:?}, unrecorded: {e}", file.display()))?;
     let what = match (&reply.body, template) {
         (Body::Cell(cell), true) => format!("template {cell}"),
         (Body::Cell(cell), false) => format!("suspended cell {cell}"),

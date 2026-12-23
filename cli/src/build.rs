@@ -17,10 +17,13 @@ use crate::unfinished::Unfinished;
 use rhizo_control::{Body, Egress, Message, Placement, Request, Run};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use xtask::vmm::Vmm;
 
 /// Where the lockfile is in a builder's files.
 const LOCK: &str = "/build/lock.txt";
+/// Most bytes of a line a builder prints.
+const LINE_MAX: usize = 64 << 10;
 /// The time `SOURCE_DATE_EPOCH` fixes: 1980-01-01, the first a wheel's zip
 /// entries can hold.
 const EPOCH: &str = "315532800";
@@ -126,17 +129,31 @@ fn start(
 }
 
 /// Reads builder `id`'s output (watched as `watch`), shown with `tag`
-/// unless it is `None`, until it prints `end`.
+/// unless it is `None`, until it prints `end`: an error once `deadline`
+/// passed, or if it prints a line longer than [`LINE_MAX`].
 pub fn until(
     client: &mut Client,
     id: u32,
     watch: u32,
     tag: Option<&str>,
     end: &str,
+    deadline: Option<Instant>,
 ) -> Result<(), String> {
     let (mut partial, mut last) = (Vec::new(), String::new());
     loop {
-        match client.next()? {
+        if let Some(deadline) = deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(format!("builder {id} took too long before `{end}`: {last}"));
+            }
+            client.wait_at_most(Some(left))?;
+        }
+        let next = match client.next() {
+            // The deadline passed: the next turn says so.
+            Err(_) if deadline.is_some_and(|d| d <= Instant::now()) => continue,
+            next => next?,
+        };
+        match next {
             (w, Message::Output { data, .. }) if w == watch => {
                 partial.extend_from_slice(&data);
                 while let Some(at) = partial.iter().position(|&b| b == b'\n') {
@@ -150,9 +167,12 @@ pub fn until(
                         );
                     }
                     if line == end {
-                        return Ok(());
+                        return client.wait_at_most(None);
                     }
                     last = line;
+                }
+                if partial.len() > LINE_MAX {
+                    return Err(format!("builder {id} prints a line over {LINE_MAX} bytes"));
                 }
             }
             (w, Message::Ended { .. }) if w == watch => {
@@ -183,8 +203,10 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
     let vmm = Vmm::parse(&client.info.vmm)?;
     // Every builder's domain goes, whatever happens.
     let builders = Unfinished::new(dir);
+    let config = Config::load()?;
+    let build_time = config.build_time;
     let proxy = Proxy::start(
-        Config::load()?,
+        config,
         listen_address(&index[0], vmm),
         &dir.0.join("proxy"),
         &crate::audit::dir(&dir.0),
@@ -198,6 +220,7 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
     let mut module: Option<(Vec<u8>, String)> = None;
     for n in 1..=if o.twice { 2 } else { 1 } {
         let tag = format!("builder {n}");
+        let deadline = Some(Instant::now() + build_time);
         let token = proxy.register(&format!("{}-{} {tag}", o.name, o.version), pins.clone())?;
         let url = format!("http://{at}/{token}/simple/");
         let started = builders.start(|| start(&mut client, &egress, o, &lock, &url));
@@ -206,7 +229,7 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
         // (`end` below fails if the token died before, of old age).
         // This save holds the token: it is never written, and dropped here.
         let ready = started.and_then(|(id, watch)| {
-            until(&mut client, id, watch, Some(&tag), "ready")?;
+            until(&mut client, id, watch, Some(&tag), "ready", deadline)?;
             client.call(&Request::Suspend(id))?;
             let mut files = review::snapshot_files(&save(&mut client, id)?, &arch)?;
             Ok((id, watch, review::contents(&mut files)?))
@@ -217,7 +240,7 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
         ended?;
         // Resumed it is no builder: its warm-up has no network.
         client.call(&Request::Resume(id))?;
-        until(&mut client, id, watch, Some(&tag), "warm")?;
+        until(&mut client, id, watch, Some(&tag), "warm", deadline)?;
         client.call(&Request::Freeze(id))?;
         let snapshot = save(&mut client, id)?;
         let mut files = review::snapshot_files(&snapshot, &arch)?;
@@ -257,6 +280,7 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn built_manifests_record_the_build() {
@@ -306,6 +330,54 @@ mod tests {
         .doc
         .encode();
         assert!(one.contains("builds = 1") && !one.contains("warm_up"));
+    }
+
+    /// A builder that prints a line without end, or nothing at all, ends the
+    /// wait.
+    #[test]
+    fn a_builder_is_not_waited_for_without_bound() {
+        use std::io::{Read, Write};
+        let wait = |line: Option<usize>, time: Duration| {
+            let dir = Dir(std::env::temp_dir().join(format!(
+                "rhizo-until-{}-{}",
+                line.is_some(),
+                std::process::id()
+            )));
+            let _ = std::fs::remove_dir_all(&dir.0);
+            std::fs::create_dir_all(&dir.0).unwrap();
+            let info = "pid=1\nvmm_pid=1\nvmm=fake\narch=x86_64\nmemory_mib=1\ncpus=1\nboot_ms=1\n";
+            let info = format!("{info}protocol={}\n", rhizo_control::VERSION);
+            crate::state::Info::decode(&info)
+                .unwrap()
+                .write(&dir)
+                .unwrap();
+            let vm = std::os::unix::net::UnixListener::bind(dir.socket()).unwrap();
+            let mut client = Client::connect(&dir).unwrap();
+            let (mut kernel, _) = vm.accept().unwrap();
+            let printing = std::thread::spawn(move || {
+                let output = Message::Output {
+                    cell: 7,
+                    data: vec![b'x'; 1000],
+                };
+                let output = output.encode(3);
+                for _ in 0..line.unwrap_or(0) / 1000 {
+                    if kernel.write_all(&output).is_err() {
+                        return;
+                    }
+                }
+                let _ = kernel.read(&mut [0]);
+            });
+            let deadline = Some(Instant::now() + time);
+            let e = until(&mut client, 7, 3, None, "ready", deadline).unwrap_err();
+            drop(client);
+            printing.join().unwrap();
+            let _ = std::fs::remove_dir_all(&dir.0);
+            e
+        };
+        let e = wait(Some(4 * LINE_MAX), Duration::from_secs(60));
+        assert!(e.contains("a line over"), "{e}");
+        let e = wait(None, Duration::from_millis(100));
+        assert!(e.contains("took too long before `ready`"), "{e}");
     }
 
     #[test]
