@@ -36,6 +36,27 @@ pub struct Limits {
     pub cells: u32,
 }
 
+/// Why a snapshot may not wait for a parent ([`Tree::may_wait`]): `cell`
+/// has no room for it beside the `waiting`. With `own`, `cell` is the
+/// parent and `room` its free budget; else `room` is the limit of `cell`
+/// over what waits in its subtree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waits {
+    Refused(Error),
+    Cells {
+        cell: u32,
+        own: bool,
+        room: u32,
+        waiting: u32,
+    },
+    Memory {
+        cell: u32,
+        own: bool,
+        room: u64,
+        waiting: u64,
+    },
+}
+
 impl Limits {
     pub const UNLIMITED: Self = Self {
         memory: u64::MAX,
@@ -912,6 +933,84 @@ impl Tree {
     /// its limits less what it uses and what its children reserved.
     pub fn free_budget(&self, id: u32, used: Limits) -> Option<Limits> {
         self.get(id).map(|_| self.free(id, used))
+    }
+
+    /// Whether a snapshot of `bytes` may wait for `parent`, which uses `used`
+    /// itself, beside those `waiting`, each the parent it waits for and its
+    /// bytes (design D1 of `bound-waiting-loads`): they fit the parent's
+    /// free budget, and those in the subtree of the parent and of each of
+    /// its ancestors fit that cell's own limits. One pass, with a walk up
+    /// for each.
+    pub fn may_wait(
+        &self,
+        parent: u32,
+        used: Limits,
+        bytes: u64,
+        waiting: impl Iterator<Item = (u32, u64)>,
+    ) -> Result<(), Waits> {
+        let p = self.get(parent).ok_or(Waits::Refused(Error::NotFound))?;
+        if !p.limits.bounded() {
+            return Err(Waits::Refused(Error::Unlimited));
+        }
+        // The parent and its ancestors, with what waits below each and not
+        // below the one before.
+        let mut chain = [(HOST, 0u32, 0u64); DEPTH_MAX as usize];
+        let mut at = parent;
+        for c in &mut chain {
+            c.0 = at;
+            at = self.get(at).map_or(HOST, |n| n.parent);
+        }
+        let (mut cells, mut held) = (0u32, 0u64);
+        let mut last = (HOST, None);
+        for (to, size) in waiting {
+            if to == parent {
+                (cells, held) = (cells + 1, held.saturating_add(size));
+            }
+            if last.0 != to {
+                // Nothing in another domain is below the parent's root.
+                let near = self.get(to).is_some_and(|n| n.domain == p.domain);
+                let mut at = if near { to } else { HOST };
+                last = (to, None);
+                while at != HOST && last.1.is_none() {
+                    last.1 = chain.iter().position(|c| c.0 == at);
+                    at = self.get(at).map_or(HOST, |n| n.parent);
+                }
+            }
+            if let Some(k) = last.1 {
+                chain[k].1 += 1;
+                chain[k].2 = chain[k].2.saturating_add(size);
+            }
+        }
+        let fits = |cell, own, room: Limits, cells, held: u64| {
+            if room.cells != u32::MAX && cells >= room.cells {
+                return Err(Waits::Cells {
+                    cell,
+                    own,
+                    room: room.cells,
+                    waiting: cells,
+                });
+            }
+            if room.memory != u64::MAX && held.saturating_add(bytes) > room.memory {
+                return Err(Waits::Memory {
+                    cell,
+                    own,
+                    room: room.memory,
+                    waiting: held,
+                });
+            }
+            Ok(())
+        };
+        let mut free = self.free(parent, used);
+        free.cells = free
+            .cells
+            .min(u32::from(CHILDREN_MAX.saturating_sub(p.children)));
+        fits(parent, true, free, cells, held)?;
+        (cells, held) = (0, 0);
+        for &(cell, more, size) in chain.iter().take_while(|c| c.0 != HOST) {
+            (cells, held) = (cells + more, held.saturating_add(size));
+            fits(cell, false, self.node(cell).limits, cells, held)?;
+        }
+        Ok(())
     }
 
     fn free(&self, id: u32, used: Limits) -> Limits {
