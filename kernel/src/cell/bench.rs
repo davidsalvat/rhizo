@@ -476,11 +476,15 @@ fn benchmarks(console: &mut impl Console) {
     // the first pass only, and last: after its full report, a later
     // benchmark would make the host back its memory again in its timings.
     if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME
-        && let Some(touched) = returned(&mut rhizo_hal::ConsoleWriter(console))
+        && let Some(r) = returned(&mut rhizo_hal::ConsoleWriter(console))
     {
         let _ = writeln!(
             rhizo_hal::ConsoleWriter(console),
-            "rhizo-returned touched_bytes={touched}"
+            "rhizo-returned touched_bytes={} held_bytes={} broken_bytes={} unreported_bytes={}",
+            r.touched,
+            r.held,
+            r.broken,
+            r.unreported
         );
     }
 }

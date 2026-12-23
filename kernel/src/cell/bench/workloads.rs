@@ -417,7 +417,7 @@ pub(super) fn density() -> (u64, u64) {
 /// killed and every free block reported (`balloon::report`), then a mark
 /// (`returned-after`). Returns the bytes the forks took in the VM, or
 /// `None` without a balloon device.
-pub(super) fn returned(out: &mut impl core::fmt::Write) -> Option<u64> {
+pub(super) fn returned(out: &mut impl core::fmt::Write) -> Option<Returned> {
     const N: usize = 1000;
     if !crate::balloon::present() {
         return None;
@@ -432,24 +432,59 @@ pub(super) fn returned(out: &mut impl core::fmt::Write) -> Option<u64> {
     // What earlier benchmarks freed goes back now: only what the forks
     // take is between the marks.
     crate::balloon::report();
-    let before = memory::free_bytes();
+    let before = free_kinds();
     let ids: Vec<u32> = (0..N)
         .map(|_| {
             host.spawn_from_template(template, false, false)
                 .expect("fork")
         })
         .collect();
-    for _ in 0..N {
-        host.step(); // each child runs into its sleep
+    // Each child runs into its sleep, even if preempted on the way.
+    for &id in &ids {
+        while !host.asleep(id) {
+            host.step();
+        }
     }
-    let touched = before - memory::free_bytes();
+    let touched = before[0] - memory::free_bytes() as i64;
     super::compare::mark(out, "returned-live");
     for id in ids {
         host.kill(id);
     }
     crate::balloon::report();
     super::compare::mark(out, "returned-after");
-    Some(touched)
+    let after = free_kinds();
+    let change = |k: usize| after[k] - before[k];
+    Some(Returned {
+        touched,
+        held: -change(0),
+        broken: change(0) - change(1),
+        unreported: change(2),
+    })
+}
+
+/// What [`returned`] measured, in bytes, beside the drop the host sees:
+/// where the memory the forks took is once they ended and every free block
+/// was reported (design D2 of `report-what-stays-free`).
+pub(super) struct Returned {
+    /// What the 1000 forks took.
+    pub touched: i64,
+    /// Not free again: kept by the kernel, or never given back.
+    pub held: i64,
+    /// Free, but in blocks partly in use, which no report can take.
+    pub broken: i64,
+    /// In whole free blocks left unreported, the reserve a report leaves.
+    pub unreported: i64,
+}
+
+/// Free bytes, those in whole free blocks, and those in whole blocks a
+/// report would take next.
+fn free_kinds() -> [i64; 3] {
+    let frame = rhizo_mm::FRAME_SIZE as i64;
+    memory::with_frames(|f| {
+        let blocks = f.free_blocks();
+        [f.free_frames(), blocks.whole, blocks.reportable].map(|n| n as i64 * frame)
+    })
+    .unwrap_or_default()
 }
 
 /// What [`modules`] measured (task 5.1 of `add-cell-modules`, design D8).

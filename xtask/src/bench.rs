@@ -1675,6 +1675,10 @@ fn returned_bytes(output: &str, marks: &[crate::vmm::Mark]) -> Option<u64> {
     let pss = |name: &str| marks.iter().find(|m| m.name == name)?.pss_bytes;
     let drop = pss("returned-live")?.saturating_sub(pss("returned-after")?);
     report::text(&returned_note(drop, touched));
+    // Where the rest is (design D2 of `report-what-stays-free`): shown.
+    if let Some(line) = output.lines().find(|l| l.starts_with("rhizo-returned ")) {
+        report::text(line);
+    }
     Some(drop)
 }
 

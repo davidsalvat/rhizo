@@ -336,7 +336,7 @@ pub fn report_work(n: usize) -> bool {
         taken
     })
     .unwrap_or(0);
-    give_back(&blocks[..taken]);
+    give_back(&blocks[..taken], false);
     taken == n
 }
 
