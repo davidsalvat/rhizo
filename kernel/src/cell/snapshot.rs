@@ -399,15 +399,17 @@ impl Host {
             import_sockets(&mut fs, &snapshot.sockets(), id, back.then_some(origin));
         }
         let wx = snapshot.wx();
-        let used = Meter::new(1, u64::MAX); // the root
         // Lazily, each page comes back on its first touch: a frame given
         // back is mapped then, without a copy (design D3 of
         // `incremental-suspend`).
+        let mut used = 1; // the root
         if mode == Resume::Eager {
+            let meter = Meter::new(used, u64::MAX);
             // Short of frames, what is left stays pending, restored lazily.
-            let _ = lazy.finish(&pt, &used);
+            let _ = lazy.finish(&pt, &meter);
+            used = meter.used();
         }
-        let mut live = self.new_live(cell, capture, echo, fs, used.used());
+        let mut live = self.new_live(cell, capture, echo, fs, used);
         if heap != 0 {
             live.frames.bring(heap);
             accel::credits_follow(origin, id);
@@ -442,7 +444,10 @@ impl Host {
         if live.frames.limit() < Quota::NONE.frames() {
             live.frames.expect(lazy.needs());
         }
-        live.demand.lazy = (lazy.left > 0).then_some(lazy);
+        // Not `then_some`, which copies it once more.
+        if lazy.left > 0 {
+            live.demand.lazy = Some(lazy);
+        }
         live.demand.wx = wx;
         live.deadlines = deadlines;
         if let Some(state) = signals {

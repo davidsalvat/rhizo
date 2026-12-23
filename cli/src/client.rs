@@ -134,6 +134,14 @@ impl Client {
         Ok(id)
     }
 
+    /// How long [`next`](Self::next) waits for bytes from the kernel
+    /// (`None`: for ever). After it gave up the connection is of no use.
+    pub fn wait_at_most(&self, time: Option<Duration>) -> Result<(), String> {
+        self.stream
+            .set_read_timeout(time)
+            .map_err(|e| format!("the VM's server: {e}"))
+    }
+
     /// The next message from the kernel, with the identifier of the request
     /// it answers.
     pub fn next(&mut self) -> Result<(u32, Message), String> {
