@@ -200,6 +200,14 @@ pub fn init(smp: Option<u16>) -> usize {
     }
     irq::init(SLICE_NS);
     MAX_TAG.store(user::init_tags(), Ordering::Relaxed);
+    let missing = crate::arch::speculation::init_cpu();
+    if missing.any() {
+        use core::fmt::Write;
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(&mut BootConsole),
+            "rhizo: speculation: this CPU lacks {missing}"
+        );
+    }
     // The network card comes up once, at boot, rather than with the first
     // host: what it allocates is never charged to a cell or a test.
     let mut seed = [0; 8];
