@@ -267,11 +267,14 @@ pub(super) fn run_slice(
                     continue;
                 }
                 Trap::Fault(fault)
-                    if fault
-                        .write_denied()
-                        .is_some_and(|addr| cow_fault(&mut live, &pt, cpu, addr)) =>
+                    if fault.write_denied().is_some_and(|addr| {
+                        sharing(live.shares, || {
+                            resolve_write(&pt, &mut CellTlb::new(None), addr)
+                        })
+                    }) =>
                 {
                     prof::add(Count::CowFaults, 1);
+                    live.clean = flushed_by_kernel_on(cpu);
                     continue;
                 }
                 Trap::Fault(fault)

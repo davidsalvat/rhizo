@@ -386,12 +386,8 @@ impl<F: EntryFormat> PageTable<F> {
         tlb: &mut impl Tlb,
         virt: u64,
     ) -> Result<(), MapError> {
-        let mut replaced = false;
-        let done = self.walk_private(mem, frames, virt, &mut replaced);
-        if replaced {
-            tlb.flush_page(virt & !(FRAME_SIZE - 1));
-        }
-        done.map(|_| ())
+        let flush = || tlb.flush_page(virt & !(FRAME_SIZE - 1));
+        self.walk_private(mem, frames, virt, flush).map(|_| ())
     }
 
     /// Makes every table of the user half private to this hierarchy and
@@ -438,9 +434,9 @@ impl<F: EntryFormat> PageTable<F> {
     /// references, or makes it writable again if not. Returns `false` if the
     /// write is refused for a real reason (no page, or a read-only one). The
     /// caller flushes the TLB entry for `virt` when the write is resolved;
-    /// otherwise `tlb` was flushed if a table on the path was replaced. A
-    /// write-or-execute page that is running is refused here:
-    /// [`resolve_write_wx`] changes it.
+    /// otherwise it was flushed through `tlb`, as a table on the path may
+    /// have been replaced. A write-or-execute page that is running is
+    /// refused here: [`resolve_write_wx`] changes it.
     ///
     /// A copied page replaces the old one break-before-make: the entry is
     /// cleared and flushed through `tlb` before it points at the copy, so
@@ -481,16 +477,15 @@ impl<F: EntryFormat> PageTable<F> {
         tlb: &mut impl Tlb,
         virt: u64,
     ) -> Result<bool, MapError> {
-        let mut replaced = false;
-        let done = self.resolve_walked::<WX>(mem, frames, tlb, virt, &mut replaced);
-        if replaced && done != Ok(true) {
+        let done = self.resolve_walked::<WX>(mem, frames, tlb, virt);
+        if done != Ok(true) {
             tlb.flush_page(virt & !(FRAME_SIZE - 1));
         }
         done
     }
 
-    /// [`resolve_write_as`](Self::resolve_write_as), setting `replaced` when
-    /// a table on the path was replaced by a copy.
+    /// [`resolve_write_as`](Self::resolve_write_as) without the flush of a
+    /// write not resolved.
     #[inline(always)]
     fn resolve_walked<const WX: bool>(
         &self,
@@ -498,9 +493,8 @@ impl<F: EntryFormat> PageTable<F> {
         frames: &mut impl Frames,
         tlb: &mut impl Tlb,
         virt: u64,
-        replaced: &mut bool,
     ) -> Result<bool, MapError> {
-        let Some((slot, level, above)) = self.walk_private(mem, frames, virt, replaced)? else {
+        let Some((slot, level, above)) = self.walk_private(mem, frames, virt, || ())? else {
             return Ok(false);
         };
         let entry = mem.read_u64(slot);
@@ -607,7 +601,7 @@ impl<F: EntryFormat> PageTable<F> {
         frames: &mut impl Frames,
         virt: u64,
     ) -> Result<bool, MapError> {
-        let Some((slot, ..)) = self.walk_private(mem, frames, virt, &mut false)? else {
+        let Some((slot, ..)) = self.walk_private(mem, frames, virt, || ())? else {
             return Ok(false);
         };
         let entry = mem.read_u64(slot);
@@ -629,16 +623,16 @@ impl<F: EntryFormat> PageTable<F> {
     /// the kernel's, shared by every cell on x86_64: never walked, so no cell
     /// write or mapping change reaches it (spec `isolation`). Inlined: it is
     /// most of a copy-on-write fault, and with `resolve_exec` calling it too
-    /// the compiler would otherwise make it a call of its own. Sets
-    /// `replaced`, on failure too, when a table on the way was replaced by a
-    /// copy: `virt` is then to be flushed.
+    /// the compiler would otherwise make it a call of its own. Calls
+    /// `replaced` after each table on the way it replaced by a copy: `virt`
+    /// is then to be flushed, on failure too.
     #[inline(always)]
     fn walk_private(
         &self,
         mem: &mut impl PhysicalMemory,
         frames: &mut impl Frames,
         virt: u64,
-        replaced: &mut bool,
+        mut replaced: impl FnMut(),
     ) -> Result<Option<(u64, u32, u64)>, MapError> {
         if virt >= LOWER_HALF_END {
             return Ok(None);
@@ -659,7 +653,9 @@ impl<F: EntryFormat> PageTable<F> {
                 true => F::address(entry),
                 false => {
                     let private = private_table::<F>(mem, frames, slot, entry, level)?;
-                    *replaced |= private != F::address(entry);
+                    if private != F::address(entry) {
+                        replaced();
+                    }
                     private
                 }
             };

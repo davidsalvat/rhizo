@@ -133,8 +133,8 @@ pub(super) fn grow_stack(
 }
 
 /// [`grow_stack`] for a fault of `live`'s code on `cpu`, run alone. Out of
-/// line, as [`cow_fault`]: the slice's code, which every system call goes
-/// through, carries none of it.
+/// line: the slice's code, which every system call goes through, carries
+/// none of it.
 #[inline(never)]
 pub(super) fn stack_fault(live: &mut Live, pt: &PageTable<Format>, cpu: usize, addr: u64) -> bool {
     let mut tlb = CellTlb::new(None);
@@ -145,17 +145,6 @@ pub(super) fn stack_fault(live: &mut Live, pt: &PageTable<Format>, cpu: usize, a
         live.clean = flushed_by_kernel_on(cpu);
     }
     grown
-}
-
-/// [`resolve_write`] for a fault of `live`'s code on `cpu`, run alone.
-#[inline(never)]
-pub(super) fn cow_fault(live: &mut Live, pt: &PageTable<Format>, cpu: usize, addr: u64) -> bool {
-    let mut tlb = CellTlb::new(None);
-    let resolved = sharing(live.shares, || resolve_write(pt, &mut tlb, addr));
-    if tlb.shrank {
-        live.clean = flushed_by_kernel_on(cpu);
-    }
-    resolved
 }
 
 /// Resolves a write refused because the page is shared (copy-on-write).
@@ -233,7 +222,8 @@ pub(super) fn wx_fault(
             !writes_own_code(pt, pc, addr)
                 && sharing(live.shares, || resolve_write_wx(pt, &mut tlb, addr))
         });
-    if tlb.shrank {
+    // A write refused as copy-on-write before may have replaced a table too.
+    if tlb.shrank || fault.write_denied().is_some() {
         live.clean = flushed_by_kernel_on(cpu);
     }
     resolved
