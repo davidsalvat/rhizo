@@ -714,7 +714,7 @@ impl Host {
                       network card",
                 );
             } else {
-                crate::audit::deny(
+                crate::audit::caused(
                     crate::audit::Kind::Publish,
                     id,
                     domain,

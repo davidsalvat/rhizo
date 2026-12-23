@@ -8,7 +8,7 @@ recorded at once, with a count of their repeats after the second; the others
 SHALL be counted in one record that names the last.
 
 #### Scenario: Denial storm
-- **WHEN** a cell with egress `none` tries 10,000 connections to the outside in one second
+- **WHEN** a cell with egress `none` tries 10,000 connections to the outside in one second and the audit ring has room
 - **THEN** the host's audit log holds at most nine records for that second, whose counts add up to 10,000
 
 #### Scenario: A harmless attempt first

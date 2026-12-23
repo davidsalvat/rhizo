@@ -12,20 +12,23 @@ use rhizo_control::audit::{Record, Ring};
 
 static RING: Global<Ring> = Global::new(Ring::new());
 
-/// Records `kind` about kernel cell `cell` of the domain whose root is
-/// kernel cell `domain` (0: none), with `detail` for people (cut at
-/// `DETAIL_MAX` bytes). Repeated denials of one kind by one cell fold
-/// into one record per second.
+/// Records `kind`, which the host caused, about kernel cell `cell` of the
+/// domain whose root is kernel cell `domain` (0: none), with `detail` for
+/// people (cut at `DETAIL_MAX` bytes). Repeated denials fold.
 pub fn record(kind: Kind, cell: u32, domain: u32, detail: &[u8]) {
     let now = crate::cell::now_ns();
     RING.with(|r| r.record(now, kind, cell, domain, detail));
 }
 
-/// Records denial `kind` (see [`record`]): the hook for refusals by egress
-/// policies and the floor, scopes, tree checks and publication.
-pub fn deny(kind: Kind, cell: u32, domain: u32, detail: &[u8]) {
-    debug_assert!(kind.is_denial());
-    record(kind, cell, domain, detail);
+/// [`record`] or [`caused`].
+pub type Recorder = fn(Kind, u32, u32, &[u8]);
+
+/// As [`record`], but for all a cell can bring about, by itself or by what
+/// it makes others do, and for every refusal: such records fill at most
+/// half of the ring.
+pub fn caused(kind: Kind, cell: u32, domain: u32, detail: &[u8]) {
+    let now = crate::cell::now_ns();
+    RING.with(|r| r.caused(now, kind, cell, domain, detail));
 }
 
 /// Whether a record waits to leave.

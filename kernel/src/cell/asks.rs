@@ -273,7 +273,7 @@ impl Host {
                         if e == EACCES && !told {
                             let detail = alloc::format!("{} refused: EACCES", request.name());
                             let kind = crate::audit::Kind::Tree;
-                            crate::audit::deny(kind, asked.cell, 0, detail.as_bytes());
+                            crate::audit::caused(kind, asked.cell, 0, detail.as_bytes());
                         }
                         (id, Err(e), Vec::new())
                     }

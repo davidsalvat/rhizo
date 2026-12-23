@@ -209,14 +209,15 @@ fn many_cells_denied_at_once_fold() {
     assert!(later.iter().all(|r| r.count == 99));
 }
 
-/// Cells denied without end while the host is away leave room for the
-/// record of what the host does next, which says how many were dropped
-/// (spec `control-plane`, cells flood the ring).
+/// What cells cause without end while the host is away, denials or not,
+/// leaves room for the record of what the host does next, which says how
+/// many were dropped (spec `control-plane`, cells flood the ring).
 #[test]
-fn denials_leave_room_for_the_hosts_records() {
+fn cells_leave_room_for_the_hosts_records() {
     let mut ring = Ring::new();
-    for k in 0..20_000u32 {
-        ring.record(0, Kind::Egress, k, 1, b"tcp 192.0.2.1:80");
+    for k in 0..10_000u32 {
+        ring.caused(0, Kind::Egress, k, 1, b"tcp 192.0.2.1:80");
+        ring.caused(0, Kind::Asked, 7, 1, b"approval 1 by its parent: waits");
     }
     ring.record(0, Kind::Policy, 1, 1, b"egress none");
     let got = all(&mut ring, 0);
@@ -291,7 +292,7 @@ proptest! {
     #[test]
     fn audit_gaps_are_drop_counts_and_counts_add_up(
         steps in proptest::collection::vec(
-            (kind(), 0u32..12, 0usize..300, 0u64..1_500_000_000, any::<bool>()), 1..300),
+            (kind(), 0u32..12, 0usize..300, 0u64..1_500_000_000, any::<[bool; 2]>()), 1..300),
     ) {
         let mut ring = Ring::new();
         let (mut now, mut last, mut dropped) = (0u64, 0u64, 0u64);
@@ -311,9 +312,13 @@ proptest! {
             prop_assert!(sum <= RING_BYTES);
             Ok(dropped)
         };
-        for (kind, cell, len, dt, take) in steps {
+        for (kind, cell, len, dt, [take, host]) in steps {
             now += dt;
-            ring.record(now, kind, cell, 0, &vec![b'd'; len]);
+            let detail = vec![b'd'; len];
+            match host {
+                true => ring.record(now, kind, cell, 0, &detail),
+                false => ring.caused(now, kind, cell, 0, &detail),
+            }
             *done.entry((kind as u8, cell)).or_default() += 1;
             if take {
                 dropped += drain(&mut ring, now, &mut seen)?;

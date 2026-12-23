@@ -10,8 +10,9 @@
 //! others are counted, and once that second is over one more record carries
 //! their count. A cell's denials of one kind past [`NAMED`] different ones
 //! in a second fold together, their record naming the last. So the counts
-//! of a cell's records add up to its denials. Time is passed in, never
-//! read.
+//! of a cell's records add up to its denials, unless records were dropped:
+//! a dropped one counts as one, whatever its count. What cells cause fills
+//! at most half of the ring. Time is passed in, never read.
 
 use super::{Error, Reader, Writer};
 use alloc::collections::VecDeque;
@@ -28,9 +29,9 @@ const FOLDS: usize = 64;
 /// Different denials of one kind by one cell in one second that get a fold
 /// of their own.
 const NAMED: usize = 4;
-/// Bytes of the ring that denials may fill: the rest is for what the host
-/// does, whatever cells do.
-const DENIALS_BYTES: usize = RING_BYTES / 2;
+/// Bytes of the ring that records cells cause may fill: the rest is for
+/// what the host does, whatever they do.
+const CAUSED_BYTES: usize = RING_BYTES / 2;
 const SECOND_NS: u64 = 1_000_000_000;
 /// Bytes of a record before its detail.
 const HEAD: usize = 41;
@@ -269,6 +270,8 @@ struct Fold {
     cell: u32,
     domain: u32,
     second: u64,
+    /// Whether the host caused it.
+    host: bool,
     /// Those no record carries yet.
     count: u32,
     /// Whether it holds what has no fold of its own.
@@ -336,16 +339,27 @@ impl Ring {
         }
     }
 
-    /// Records `kind` about `cell` of domain `domain` at `now` (ns). It
-    /// never waits: if the ring is full (half full, for a denial), the
-    /// record is counted as dropped.
+    /// Records `kind` about `cell` of domain `domain` at `now` (ns), which
+    /// the host caused. It never waits: if the ring is full, the record is
+    /// counted as dropped.
     pub fn record(&mut self, now: u64, kind: Kind, cell: u32, domain: u32, detail: &[u8]) {
+        self.put(now, true, kind, cell, domain, detail);
+    }
+
+    /// As [`record`](Self::record), but caused by a cell, or by a stranger
+    /// at the control channel: dropped once the ring is half full, so that
+    /// none can displace what the host does.
+    pub fn caused(&mut self, now: u64, kind: Kind, cell: u32, domain: u32, detail: &[u8]) {
+        self.put(now, false, kind, cell, domain, detail);
+    }
+
+    fn put(&mut self, now: u64, host: bool, kind: Kind, cell: u32, domain: u32, detail: &[u8]) {
         let detail = &detail[..detail.len().min(DETAIL_MAX)];
         self.expire(now);
         if kind.folds() {
             let (mut named, mut at) = (0, None);
             for (k, f) in self.folds.iter().enumerate() {
-                if f.kind != kind || f.cell != cell {
+                if (f.host, f.kind, f.cell) != (host, kind, cell) {
                     continue;
                 }
                 named += usize::from(!f.rest);
@@ -375,6 +389,7 @@ impl Ring {
                     cell,
                     domain,
                     second: now / SECOND_NS,
+                    host,
                     count: u32::from(rest),
                     rest,
                     detail: [0; DETAIL_MAX],
@@ -387,7 +402,7 @@ impl Ring {
                 }
             }
         }
-        self.push(now, kind, cell, domain, 1, detail);
+        self.push(now, host, kind, cell, domain, 1, detail);
     }
 
     /// Whether a record waits for the host at `now`.
@@ -420,11 +435,21 @@ impl Ring {
 
     fn flush(&mut self, f: &Fold, now: u64) {
         if f.count > 0 {
-            self.push(now, f.kind, f.cell, f.domain, f.count, f.detail());
+            self.push(now, f.host, f.kind, f.cell, f.domain, f.count, f.detail());
         }
     }
 
-    fn push(&mut self, now: u64, kind: Kind, cell: u32, domain: u32, count: u32, detail: &[u8]) {
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        now: u64,
+        host: bool,
+        kind: Kind,
+        cell: u32,
+        domain: u32,
+        count: u32,
+        detail: &[u8],
+    ) {
         self.seq += 1;
         let size = HEAD + detail.len();
         if self.bytes.capacity() < RING_BYTES
@@ -436,11 +461,7 @@ impl Ring {
             self.dropped += 1;
             return;
         }
-        let room = if kind.is_denial() {
-            DENIALS_BYTES
-        } else {
-            RING_BYTES
-        };
+        let room = if host { RING_BYTES } else { CAUSED_BYTES };
         if self.bytes.len() + 2 + size > room {
             self.dropped += 1;
             return;

@@ -40,6 +40,7 @@
 
 use super::asks::*;
 use super::*;
+use crate::audit::{Recorder, caused};
 use alloc::string::String;
 use rhizo_cap::HOST;
 use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy, version_prefix};
@@ -640,7 +641,7 @@ impl Host {
         if let Some(socket) = socket {
             self.show(socket, &p)?;
         }
-        audit(Kind::Asked, &p, "waits");
+        audit(caused, Kind::Asked, &p, "waits");
         let x = self.approvals_mut();
         x.next = x.next.wrapping_add(1).max(1);
         x.pending.push(p);
@@ -723,7 +724,7 @@ impl Host {
             match self.show(k, &p) {
                 Ok(()) => self.approvals_mut().pending.push(p),
                 Err(e) => {
-                    audit(Kind::Refused, &p, "its approver's channel is full");
+                    audit(caused, Kind::Refused, &p, "its approver's channel is full");
                     reply(&p, Err(e));
                 }
             }
@@ -843,19 +844,28 @@ impl Host {
                 }),
             false => Err(EACCES),
         };
+        // Only the operator's own answer is the host's: a cell and its
+        // parent can make adds wait, answer them and call them off without
+        // end.
+        let by = match p.approver {
+            HOST => crate::audit::record,
+            _ => caused,
+        };
         match (approve, made) {
-            (true, Ok(_)) => audit(Kind::Approved, p, "approved, made"),
+            (true, Ok(_)) => audit(by, Kind::Approved, p, "approved, made"),
             (true, Err(ESTALE)) => audit(
+                by,
                 Kind::Approved,
                 p,
                 "approved, refused: the module changed meanwhile",
             ),
             (true, Err(e)) => audit(
+                by,
                 Kind::Approved,
                 p,
                 &alloc::format!("approved, refused (errno {e})"),
             ),
-            (false, _) => audit(Kind::Refused, p, "denied"),
+            (false, _) => audit(by, Kind::Refused, p, "denied"),
         }
         reply(p, made);
     }
@@ -873,7 +883,7 @@ impl Host {
     pub(super) fn expire_approvals(&mut self, now: u64) {
         let wait = self.approvals.as_ref().map_or(u64::MAX, |x| x.wait_ns);
         while let Some(p) = self.take_pending(|p| p.asked.saturating_add(wait) <= now) {
-            audit(Kind::Refused, &p, "past its deadline");
+            audit(caused, Kind::Refused, &p, "past its deadline");
             reply(&p, Err(ETIMEDOUT));
         }
     }
@@ -912,7 +922,7 @@ impl Host {
             "module request {id}: a lockfile of {} bytes",
             lockfile.len()
         );
-        crate::audit::record(Kind::ModuleRequested, by, 0, detail.as_bytes());
+        caused(Kind::ModuleRequested, by, 0, detail.as_bytes());
         Ok(id)
     }
 
@@ -947,6 +957,7 @@ impl Host {
             self.take_pending(|p| p.cell == id && p.approver != HOST && p.approver != parent)
         {
             audit(
+                caused,
                 Kind::Refused,
                 &p,
                 "cancelled: its requester left its parent",
@@ -969,6 +980,7 @@ impl Host {
         }
         while let Some(p) = self.take_pending(|p| p.cell == id || p.approver == id) {
             audit(
+                caused,
                 Kind::Refused,
                 &p,
                 "cancelled: its requester or approver left",
@@ -987,7 +999,7 @@ impl Host {
 
 /// Audits what became of waiting add `p` (design D2: every answer, and
 /// who gave it).
-fn audit(kind: Kind, p: &Pending, what: &str) {
+fn audit(record: Recorder, kind: Kind, p: &Pending, what: &str) {
     let a = &p.approval;
     let by = match p.approver {
         HOST => "the operator",
@@ -1001,7 +1013,7 @@ fn audit(kind: Kind, p: &Pending, what: &str) {
         String::from_utf8_lossy(&a.label),
         a.egress,
     );
-    crate::audit::record(kind, p.cell, 0, detail.as_bytes());
+    record(kind, p.cell, 0, detail.as_bytes());
 }
 
 /// Audits add `a` of cell `by`, refused with `EACCES`: past its policy's
@@ -1015,7 +1027,7 @@ fn refused(by: u32, a: &Add) {
         String::from_utf8_lossy(&a.version),
         String::from_utf8_lossy(&a.label),
     );
-    crate::audit::record(Kind::Tree, by, 0, detail.as_bytes());
+    caused(Kind::Tree, by, 0, detail.as_bytes());
 }
 
 /// The policy delegation `d` gives, or `EINVAL` for labels that are no
@@ -1081,7 +1093,7 @@ fn delegated_to(by: u32, a: &Add, d: &Modules) {
             detail.push_str(&String::from_utf8_lossy(&e.version));
         }
     }
-    crate::audit::record(Kind::Delegated, by, 0, detail.as_bytes());
+    caused(Kind::Delegated, by, 0, detail.as_bytes());
 }
 
 /// Sends waiting add `p` its answer.
