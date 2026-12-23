@@ -1,21 +1,29 @@
-//! Volumes in the host (designs D2 and D5 of `add-volumes`): the store on
-//! the VM's disk, the volumes made in it, and those attached, each with the
-//! memory set aside for it.
+//! Volumes in the host (designs D2, D5, D6 and D7 of `add-volumes`): the
+//! store on the VM's disk, the volumes made in it, and those attached, each
+//! with the memory set aside for it.
 //!
-//! One request is under way at a time. It waits for the disk without a CPU:
-//! each time the boot CPU's poll finds an answer it takes one bounded step
-//! and sends the next read or write. What a request holds goes back when it
-//! is dropped, wherever it had come to.
+//! One request of the host is under way at a time. It waits for the disk
+//! without a CPU: each time the boot CPU's poll finds an answer it takes one
+//! bounded step and sends the next read or write. What a request holds goes
+//! back when it is dropped, wherever it had come to.
 //!
-//! Lock order: the disk's lock before [`STORE`], so nothing is sent to the
-//! disk with [`STORE`] taken.
+//! An attached volume lists the requests it wants ([`Volume::next`]). The
+//! CPU of a cell whose call waits sends them at once, the boot CPU's poll
+//! the rest: it takes the answers, wakes the cells that hold the volume,
+//! and commits changes nobody waits for. A volume is attached by its first
+//! grant and detached after its last, once its changes are durable or its
+//! disk failed.
+//!
+//! Lock order: a cell's or the host's lock, the disk's, [`STORE`], a
+//! volume's. Nothing is sent to the disk with [`STORE`] taken.
 
 use super::*;
 use crate::disk;
-use rhizo_fs::Volume;
-use rhizo_fs::store::Op;
-use rhizo_fs::store::attach::{Attach, TableError};
+use alloc::string::String;
+use rhizo_fs::store::attach::{Attach, Last, TableError};
 use rhizo_fs::store::format::{Entry, Refused, Shape, TABLE, Table};
+use rhizo_fs::store::{Op, Request};
+use rhizo_fs::{Lock, Tables, Volume};
 use rhizo_virtio::blk::{self, BLOCK, Done};
 
 /// Why a request on volumes failed. The store is then as it was, unless
@@ -39,6 +47,8 @@ pub enum VolumeError {
         needs: u64,
         left: u64,
     },
+    /// The grant was refused.
+    Grant(rhizo_cap::Error),
 }
 
 /// Frames set aside for a volume, less those it holds by now, until this is
@@ -80,11 +90,54 @@ impl Drop for Aside {
     }
 }
 
+/// The lock of a volume on disk. After each call on the volume it takes
+/// what the volume holds now out of what is set aside for it: its cache
+/// grows as cells read and write, on any CPU, and no byte counts twice.
+struct Spin(Global<(Tables, Aside)>);
+
+impl Lock for Spin {
+    fn with(&self, f: &mut dyn FnMut(&mut Tables)) {
+        self.0.with(|(t, aside)| {
+            f(t);
+            aside.used(t.held());
+            if t.wants_disk() {
+                disk::look();
+            }
+        });
+    }
+}
+
 struct Attached {
+    /// Names it in the requests at the disk; never reused.
+    number: u32,
     name: Vec<u8>,
-    /// Dropped before its memory is given back.
-    _volume: Volume,
-    aside: Aside,
+    /// Its identity in the store.
+    id: [u8; 16],
+    volume: Volume,
+    /// Frames set aside for it.
+    frames: u64,
+    /// Its live view, while cells hold it.
+    view: Option<u32>,
+    /// Requests it gave that the disk has not answered, or that are being
+    /// asked for or sent. It stays until there are none.
+    out: usize,
+    /// Those the disk had no room for.
+    unsent: Vec<Request>,
+    /// Whether cells have not been woken since an answer.
+    answered: bool,
+    /// Whether the console was told that it failed.
+    failed: bool,
+    /// It is detached once this commit is durable, or its disk failed.
+    leaving: Option<u64>,
+}
+
+/// Whom to grant a volume once it is attached.
+struct Receiver {
+    name: Vec<u8>,
+    cell: u32,
+    at: Vec<u8>,
+    write: bool,
+    label: Vec<u8>,
 }
 
 /// What was asked for.
@@ -104,6 +157,7 @@ enum Work {
     },
     Attach {
         name: Vec<u8>,
+        id: [u8; 16],
         attach: Box<Attach>,
         aside: Aside,
     },
@@ -113,6 +167,15 @@ struct Store {
     /// The volume table, once read.
     table: Option<Table>,
     attached: Vec<Attached>,
+    /// The number the next one takes, and the one asked first for its
+    /// requests: the last that found no room at the disk, so that none
+    /// keeps the others out.
+    next: u32,
+    first: usize,
+    /// The last commits of volumes detached after they failed.
+    lost: Vec<([u8; 16], Last)>,
+    /// Who the attach under way is for.
+    receiver: Option<Receiver>,
     work: Option<Work>,
     /// The blocks the request at the disk reads, until it is answered. One
     /// whose work was abandoned is waited for all the same: no later write
@@ -122,12 +185,16 @@ struct Store {
     answer: Option<Option<Vec<u8>>>,
     /// The request to send again, as the disk had no room for it.
     unsent: Option<Op>,
-    result: Option<Result<(), VolumeError>>,
+    result: Option<Result<Option<u32>, VolumeError>>,
 }
 
 static STORE: Global<Store> = Global::new(Store {
     table: None,
     attached: Vec::new(),
+    next: 1,
+    first: 0,
+    lost: Vec::new(),
+    receiver: None,
     work: None,
     sent: None,
     answer: None,
@@ -135,8 +202,8 @@ static STORE: Global<Store> = Global::new(Store {
     result: None,
 });
 
-/// Takes the disk's answer.
-fn answered(done: &Done<'_, DirectMap>) {
+/// Takes the disk's answer to the host's request.
+fn answered(done: &Done<'_, DirectMap>, _: u64) {
     STORE.with(|s| {
         let blocks = s.sent.take().unwrap_or(0);
         if s.work.is_none() {
@@ -180,13 +247,16 @@ fn plan(goal: Goal, table: Option<&Table>, disk: u64) -> Result<Work, VolumeErro
                 .clone();
             let others = STORE.with(|s| {
                 let known = s.attached.iter().any(|a| a.name == name);
-                (!known).then(|| s.attached.iter().map(|a| a.aside.frames).sum())
+                let last = s.lost.iter().find(|l| l.0 == entry.id).map(|l| l.1);
+                (!known).then(|| (s.attached.iter().map(|a| a.frames).sum(), last))
             });
-            let others = others.ok_or(VolumeError::Attached(true))?;
+            let (others, last) = others.ok_or(VolumeError::Attached(true))?;
             let aside = Aside::take(entry.shape.memory(), others)?;
-            let attach = Box::new(Attach::new(entry, None, crc));
+            let id = entry.id;
+            let attach = Box::new(Attach::new(entry, last, crc));
             Ok(Work::Attach {
                 name,
+                id,
                 attach,
                 aside,
             })
@@ -225,8 +295,9 @@ fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, Volume
         }
         Work::Attach {
             name,
+            id,
             mut attach,
-            mut aside,
+            aside,
         } => {
             if !blocks.is_empty() {
                 attach
@@ -236,27 +307,33 @@ fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, Volume
             if let Some(next) = attach.next() {
                 let work = Work::Attach {
                     name,
+                    id,
                     attach,
                     aside,
                 };
                 return Ok(Some((work, read(next))));
             }
             if let Some(commit) = attach.dropped() {
-                use core::fmt::Write;
-                let _ = writeln!(
-                    rhizo_hal::ConsoleWriter(&mut BootConsole),
-                    "volume {}: last commit dropped ({commit})",
-                    alloc::string::String::from_utf8_lossy(&name)
-                );
+                say(&name, format_args!("last commit dropped ({commit})"));
             }
-            let volume = attach.finish(spin).expect("all of it was read");
-            aside.used(volume.held());
-            let _volume = volume;
+            let frames = aside.frames;
+            let lock = |t| -> Box<dyn Lock> { Box::new(Spin(Global::new((t, aside)))) };
+            let volume = attach.finish(lock).expect("all of it was read");
+            volume.held(); // the first call: what it read comes out
             STORE.with(|s| {
+                s.next += 1;
                 s.attached.push(Attached {
+                    number: s.next,
                     name,
-                    _volume,
-                    aside,
+                    id,
+                    volume,
+                    frames,
+                    view: None,
+                    out: 0,
+                    unsent: Vec::new(),
+                    answered: false,
+                    failed: false,
+                    leaving: None,
                 });
             });
             Ok(None)
@@ -264,14 +341,20 @@ fn advance(work: Work, data: Option<&[u8]>) -> Result<Option<(Work, Op)>, Volume
     }
 }
 
-/// Sends `op` for `work`, which is then under way.
-fn send(work: Work, op: Op) -> Result<(), VolumeError> {
-    let reads = match op {
-        Op::Read { blocks, .. } => blocks,
-        _ => 0,
-    };
+/// Says `what` of volume `name` on the console.
+fn say(name: &[u8], what: core::fmt::Arguments<'_>) {
+    use core::fmt::Write;
+    let name = String::from_utf8_lossy(name);
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(&mut BootConsole),
+        "volume {name}: {what}"
+    );
+}
+
+/// Starts `op` on the disk; `to` takes its answer with `number`.
+fn submit(op: &Op, to: disk::Receiver, number: u64) -> Result<blk::Tag, blk::Refused> {
     let data: Vec<&[u8; BLOCK]>;
-    let request = match &op {
+    let request = match op {
         &Op::Read { at, blocks } => blk::Op::Read { block: at, blocks },
         Op::Write { at, data: d } => {
             data = d.iter().map(|d| &**d).collect();
@@ -282,8 +365,17 @@ fn send(work: Work, op: Op) -> Result<(), VolumeError> {
         }
         Op::Flush => blk::Op::Flush,
     };
+    disk::submit(request, to, number)
+}
+
+/// Sends `op` for `work`, which is then under way.
+fn send_for(work: Work, op: Op) -> Result<(), VolumeError> {
+    let reads = match op {
+        Op::Read { blocks, .. } => blocks,
+        _ => 0,
+    };
     // Its answer is taken by this CPU only, once this is over.
-    let unsent = match disk::submit(request, answered) {
+    let unsent = match submit(&op, answered, 0) {
         Ok(_) => None,
         // The requests that fill it bring the next poll.
         Err(blk::Refused::Busy) => Some(op),
@@ -299,27 +391,177 @@ fn send(work: Work, op: Op) -> Result<(), VolumeError> {
 /// Goes on with `work` after its answer `data`; gives whether it is over.
 fn go_on(work: Work, data: Option<&[u8]>) -> Result<bool, VolumeError> {
     match advance(work, data)? {
-        Some((work, op)) => send(work, op).map(|()| false),
+        Some((work, op)) => send_for(work, op).map(|()| false),
         None => Ok(true),
     }
 }
 
-/// One step of the request under way, if the disk answered it.
-fn step() {
+/// One step of the request under way, if the disk answered it; whether it
+/// is over.
+fn step() -> Option<Result<(), VolumeError>> {
     let (work, unsent, answer) = STORE.with(|s| {
         if s.answer.is_none() && s.unsent.is_none() {
             return (None, None, None);
         }
         (s.work.take(), s.unsent.take(), s.answer.take())
     });
-    let Some(work) = work else { return };
+    let work = work?;
     let over = match (unsent, answer) {
-        (Some(op), _) => send(work, op).map(|()| false),
+        (Some(op), _) => send_for(work, op).map(|()| false),
         (None, Some(Some(data))) => go_on(work, Some(&data)),
         (None, _) => Err(VolumeError::Disk),
     };
-    if over != Ok(false) {
-        STORE.with(|s| s.result = Some(over.map(|_| ())));
+    (over != Ok(false)).then(|| over.map(|_| ()))
+}
+
+/// Changes what is kept of attached volume `number`.
+fn change<R>(number: u32, f: impl FnOnce(&mut Attached) -> R) -> Option<R> {
+    STORE.with(|s| s.attached.iter_mut().find(|a| a.number == number).map(f))
+}
+
+/// Takes the disk's answer to request `at` of a volume: the volume's number
+/// and its tag.
+fn volume_answered(done: &Done<'_, DirectMap>, at: u64) {
+    let (number, tag) = ((at >> 32) as u32, at as u32);
+    let Some(volume) = change(number, |a| a.volume.clone()) else {
+        return; // never: it stays until this answer
+    };
+    let _ = volume.done(tag, done.ok, |i, block| done.block(i, block));
+    drop(volume);
+    change(number, |a| (a.out, a.answered) = (a.out - 1, true));
+}
+
+/// Sends the disk what the attached volumes ask for at `now`, until it has
+/// no room or they ask for nothing more. Any CPU may: a volume gives a
+/// request that must come after others only once those are answered.
+pub(super) fn send(now: u64) {
+    let mut asked = 0;
+    loop {
+        let next = STORE.with(|s| {
+            let n = s.attached.len();
+            if asked >= n {
+                return None;
+            }
+            let a = &mut s.attached[(s.first + asked) % n];
+            let unsent = a.unsent.pop();
+            a.out += usize::from(unsent.is_none());
+            Some((a.number, a.volume.clone(), unsent))
+        });
+        let Some((number, volume, unsent)) = next else {
+            return;
+        };
+        let Some(request) = unsent.or_else(|| volume.next(now / 1_000_000)) else {
+            drop(volume);
+            let leaving = change(number, |a| {
+                a.out -= 1;
+                a.leaving.is_some()
+            });
+            if leaving == Some(true) {
+                // The boot CPU may have passed it over for this count, and
+                // nothing else may make it look again.
+                disk::look();
+            }
+            asked += 1;
+            continue;
+        };
+        let at = u64::from(number) << 32 | u64::from(request.tag);
+        match submit(&request.op, volume_answered, at) {
+            Ok(_) => {}
+            Err(blk::Refused::Busy) => {
+                drop(volume);
+                STORE.with(|s| {
+                    let i = s.attached.iter().position(|a| a.number == number);
+                    let i = i.expect("it has a request");
+                    s.attached[i].unsent.push(request);
+                    s.first = i;
+                });
+                return;
+            }
+            // The disk is lost: so is the volume, until it is attached again.
+            Err(_) => {
+                let _ = volume.done(request.tag, false, |_, _| {});
+                drop(volume);
+                change(number, |a| (a.out, a.answered) = (a.out - 1, true));
+                disk::look();
+            }
+        }
+    }
+}
+
+/// The last grant on `volume` went: it is detached once what changed is
+/// durable, at once if nothing did.
+pub(super) fn leave(volume: &Volume) {
+    let commit = volume.finish().unwrap_or(0);
+    let number = STORE.with(|s| {
+        let a = s.attached.iter_mut().find(|a| a.volume.same(volume))?;
+        (a.view, a.leaving) = (None, Some(commit));
+        Some(a.number)
+    });
+    if let Some(number) = number {
+        tell_failed(number); // before it goes
+    }
+    detach_left();
+}
+
+/// Detaches the volumes that nothing holds any more and gives their memory
+/// back; whether there was one.
+fn detach_left() -> bool {
+    let mut any = false;
+    loop {
+        let gone = STORE.with(|s| {
+            let over = |a: &Attached| {
+                let behind = |n| a.volume.durable().is_ok_and(|d| d < n);
+                a.out == 0 && a.leaving.is_some_and(|n| !behind(n))
+            };
+            let at = s.attached.iter().position(over)?;
+            let gone = s.attached.swap_remove(at);
+            s.first = 0;
+            if s.attached.is_empty() {
+                s.attached = Vec::new(); // its room too
+            }
+            s.lost.retain(|l| l.0 != gone.id);
+            s.lost.extend(gone.volume.last().map(|l| (gone.id, l)));
+            Some(gone)
+        });
+        // Freed with no lock taken: it takes milliseconds.
+        match gone {
+            Some(gone) => drop(gone),
+            None => return any,
+        }
+        any = true;
+    }
+}
+
+/// The cells with threads that wait for a disk that answered, or lost a
+/// volume, while a CPU ran them: they look when they are next taken or given
+/// back, nudged ([`Shared::nudged`]).
+static ANSWERED: Global<BTreeSet<u32>> = Global::new(BTreeSet::new());
+/// Whether there is one: all that is read while no volume is in use.
+static ANY_ANSWERED: AtomicBool = AtomicBool::new(false);
+
+/// Whether cell `id` is in [`ANSWERED`], which it then leaves.
+pub(super) fn take_answered(id: u32) -> bool {
+    ANY_ANSWERED.load(Ordering::Relaxed)
+        && ANSWERED.with(|cells| {
+            let there = cells.remove(&id);
+            ANY_ANSWERED.store(!cells.is_empty(), Ordering::Relaxed);
+            there
+        })
+}
+
+/// Lets the threads of `live`, nudged, that wait for a volume's disk look
+/// again if it answered; nudged for anything else, they go on waiting.
+pub(super) fn disk_looked(live: &mut Live) {
+    if take_answered(live.cell.id) {
+        live.disk_answered();
+    }
+}
+
+impl Live {
+    /// A disk one of its volumes is on answered, or a volume went; whether a
+    /// thread can run now that could not.
+    pub(super) fn disk_answered(&mut self) -> bool {
+        self.abi.disk_answered(&mut self.cell, &self.fs)
     }
 }
 
@@ -330,6 +572,8 @@ fn step() {
 impl Host {
     /// Starts making volume `name`, empty; [`volume_result`] says how it
     /// went.
+    ///
+    /// [`volume_result`]: super::volume_result
     pub fn create_volume(&mut self, name: &[u8], shape: Shape) -> Result<(), VolumeError> {
         let name = name.to_vec();
         self.start_volume(Goal::Create { name, shape })
@@ -342,13 +586,51 @@ impl Host {
         self.start_volume(Goal::Attach { name })
     }
 
+    /// Starts granting live cell `cell` volume `name`, read-only or with
+    /// `write`, mounted at `at` and named `label` in its snapshots: attached
+    /// first if no cell holds it. [`volume_result`] gives the grant, as
+    /// [`grant_view`](Self::grant_view) makes or refuses it; refused, the
+    /// volume is attached only if other cells hold it.
+    ///
+    /// [`volume_result`]: super::volume_result
+    pub fn grant_volume(
+        &mut self,
+        name: &[u8],
+        cell: u32,
+        at: &[u8],
+        write: bool,
+        label: &[u8],
+    ) -> Result<(), VolumeError> {
+        let known = STORE.with(|s| {
+            if s.work.is_some() || s.sent.is_some() {
+                return Err(VolumeError::Busy);
+            }
+            Ok(s.attached.iter().any(|a| a.name == name))
+        })?;
+        let to = Receiver {
+            name: name.to_vec(),
+            cell,
+            at: at.to_vec(),
+            write,
+            label: label.to_vec(),
+        };
+        if known {
+            let g = self.grant_attached(&to)?;
+            STORE.with(|s| s.result = Some(Ok(Some(g))));
+            return Ok(());
+        }
+        self.attach_volume(name)?;
+        STORE.with(|s| s.receiver = Some(to));
+        Ok(())
+    }
+
     fn start_volume(&mut self, goal: Goal) -> Result<(), VolumeError> {
         let disk = disk::blocks().ok_or(VolumeError::NoDisk)?;
         let table = STORE.with(|s| {
             if s.work.is_some() || s.sent.is_some() {
                 return Err(VolumeError::Busy);
             }
-            s.result = None;
+            (s.result, s.receiver) = (None, None);
             Ok(s.table.clone())
         })?;
         let work = match table {
@@ -361,13 +643,13 @@ impl Host {
     }
 }
 
-/// How the last request ended; `None` while it is under way, and once
-/// this said it.
+/// How the last request ended, with the grant it made, if any; `None`
+/// while it is under way, and once this said it.
 #[cfg_attr(
     not(feature = "ktest"),
     allow(dead_code, reason = "used by in-kernel tests; grants use it next")
 )]
-pub fn volume_result() -> Option<Result<(), VolumeError>> {
+pub fn volume_result() -> Option<Result<Option<u32>, VolumeError>> {
     STORE.with(|s| s.result.take())
 }
 
@@ -375,46 +657,162 @@ pub fn volume_result() -> Option<Result<(), VolumeError>> {
 /// that goes does.
 pub fn abandon_volume_request() {
     let work = STORE.with(|s| {
-        (s.answer, s.unsent) = (None, None);
+        (s.answer, s.unsent, s.receiver) = (None, None, None);
         s.work.take()
     });
     drop(work);
 }
 
-/// Detaches volume `name`, which no cell has, and gives its memory
-/// back.
-#[cfg_attr(
-    not(feature = "ktest"),
-    allow(dead_code, reason = "used by in-kernel tests; grants use it next")
-)]
+/// Detaches volume `name`, which no cell holds, once its changes are
+/// durable.
+#[cfg(feature = "ktest")]
 pub fn detach_volume(name: &[u8]) -> Result<(), VolumeError> {
-    let gone = STORE.with(|s| {
-        let at = s.attached.iter().position(|a| a.name == name)?;
-        let gone = s.attached.swap_remove(at);
-        if s.attached.is_empty() {
-            s.attached = Vec::new(); // its room too
-        }
-        Some(gone)
+    let volume = STORE.with(|s| {
+        let free = |a: &&Attached| a.name == name && a.view.is_none() && a.leaving.is_none();
+        s.attached.iter().find(free).map(|a| a.volume.clone())
     });
-    // Freed with no lock taken: it takes milliseconds.
-    gone.map(drop).ok_or(VolumeError::Attached(false))
+    leave(&volume.ok_or(VolumeError::Attached(false))?);
+    Ok(())
 }
 
 impl Host {
-    /// Takes what the disk answered by `now` and does one step of the
-    /// request on volumes under way, with the next poll soon while the disk
-    /// is busy.
+    /// Takes what the disk answered by `now`, does one step of the request
+    /// on volumes under way, sends what volumes ask for, wakes the cells
+    /// they answer and detaches those nothing holds. The next poll is soon
+    /// while the disk is busy, else when a volume commits by itself.
     #[cold]
     #[inline(never)]
     pub fn poll_disk(&mut self, now: u64) {
         disk::poll(now);
-        step();
-        if disk::busy() {
-            self.wire_delay = Some(
-                self.wire_delay
-                    .map_or(WIRE_PERIOD_NS, |d| d.min(WIRE_PERIOD_NS)),
-            );
-            self.wire_due = self.wire_due.min(now + WIRE_PERIOD_NS);
+        let mut news = false;
+        if let Some(over) = step() {
+            let to = STORE.with(|s| s.receiver.take());
+            let over = over.and_then(|()| to.map(|to| self.grant_attached(&to)).transpose());
+            STORE.with(|s| s.result = Some(over));
+            news = true;
         }
+        send(now);
+        while let Some((number, view)) = STORE.with(|s| {
+            let a = s.attached.iter_mut().find(|a| a.answered)?;
+            a.answered = false;
+            Some((a.number, a.view))
+        }) {
+            tell_failed(number);
+            if let Some(v) = view {
+                news |= self.wake_holders(v);
+            }
+        }
+        news |= detach_left();
+        let busy = disk::busy();
+        let due = due(now);
+        let delay = match due {
+            _ if news => 0,
+            _ if busy => WIRE_PERIOD_NS,
+            Some(ms) => (ms * 1_000_000).max(WIRE_PERIOD_NS),
+            None => return,
+        };
+        if due.is_some() {
+            disk::look(); // polled again, whatever the cells wait for
+        }
+        self.wire_delay = Some(self.wire_delay.map_or(delay, |d| d.min(delay)));
+        self.wire_due = self.wire_due.min(now + delay.max(WIRE_PERIOD_NS));
+    }
+
+    /// Grants attached volume `to.name` as [`grant_volume`](Self::grant_volume)
+    /// says.
+    fn grant_attached(&mut self, to: &Receiver) -> Result<u32, VolumeError> {
+        let (volume, view, leaving) = STORE.with(|s| {
+            let a = s.attached.iter().find(|a| a.name == to.name);
+            let a = a.expect("attached, by this CPU alone");
+            (a.volume.clone(), a.view, a.leaving.is_some())
+        });
+        if volume.durable().is_err() {
+            // It goes with its last grant; attached again it works.
+            return Err(match leaving {
+                true => VolumeError::Busy,
+                false => VolumeError::Disk,
+            });
+        }
+        let v = view.unwrap_or_else(|| number_view(volume.clone(), 0, true));
+        STORE.with(|s| {
+            let a = s.attached.iter_mut().find(|a| a.volume.same(&volume));
+            let a = a.expect("still attached");
+            (a.view, a.leaving) = (Some(v), None);
+        });
+        let granted = self.grant_view(v, to.cell, &to.at, to.write, &to.label);
+        granted.map_err(|e| {
+            let object = rhizo_cap::Object::View(v);
+            if !self.with_handles(|_, _, grants| grants.on(object).next().is_some()) {
+                self.end_view(v, None);
+            }
+            VolumeError::Grant(e)
+        })
+    }
+
+    /// The disk answered live view `v`'s volume: the threads of the cells
+    /// that hold it look again. Returns whether a cell can run now that
+    /// could not.
+    fn wake_holders(&mut self, v: u32) -> bool {
+        let object = rhizo_cap::Object::View(v);
+        let holders: Vec<u32> = self.with_handles(|_, _, grants| {
+            let on = grants.on(object);
+            on.map(|(_, x)| x.holder()).collect()
+        });
+        let mut woken = false;
+        for id in holders {
+            let looked = self.locked(|s| {
+                if let Some(live) = s.sched.find_mut(id) {
+                    return !live.cell.threads.is_runnable() & live.disk_answered();
+                }
+                if running_on(s, id) != 0 {
+                    // Under the host's lock: before the cell is filed.
+                    ANSWERED.with(|cells| cells.insert(id));
+                    ANY_ANSWERED.store(true, Ordering::Relaxed);
+                    s.nudged.insert(id);
+                }
+                false
+            });
+            if looked {
+                self.rouse(id);
+                woken = true;
+            }
+        }
+        woken
+    }
+
+    /// Live cell `id`, in the scheduler as waiting, has a thread that can
+    /// run: it joins a run queue. Its other threads wait on.
+    pub(super) fn rouse(&mut self, id: u32) {
+        // Not `Scheduler::remove` here: with a second caller it is no longer
+        // inlined where every cell's end takes it out.
+        if let Some((live, _)) = self.take_to_end(id) {
+            self.requeue(live, None);
+        }
+    }
+}
+
+/// In how many milliseconds from `now` a volume is to be asked again.
+fn due(now: u64) -> Option<u64> {
+    let volume = |i: usize| STORE.with(|s| Some(s.attached.get(i)?.volume.clone()));
+    let due = (0..).map_while(volume);
+    due.filter_map(|v| v.due(now / 1_000_000)).min()
+}
+
+/// Whether an attached volume has changes that are not durable yet.
+#[cfg(feature = "ktest")]
+pub fn volumes_change() -> bool {
+    due(now_ns()).is_some()
+}
+
+/// Says on the console that volume `number` failed, once.
+fn tell_failed(number: u32) {
+    let news = change(number, |a| {
+        let news = !a.failed && a.volume.durable().is_err();
+        a.failed |= news;
+        news.then(|| a.name.clone())
+    });
+    if let Some(name) = news.flatten() {
+        let what = "the disk failed it: its calls fail until it is detached";
+        say(&name, format_args!("{what}"));
     }
 }

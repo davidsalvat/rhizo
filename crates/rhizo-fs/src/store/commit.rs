@@ -1078,8 +1078,30 @@ impl Tables {
         }
     }
 
+    /// Whether a volume on disk has something to ask for or to begin that
+    /// [`Volume::next`](crate::Volume::next) has not seen: for the lock to
+    /// look at after each call.
+    pub fn wants_disk(&self) -> bool {
+        self.disk().is_some_and(|d| {
+            let begins = d.wanted || d.commit.is_some() || d.since.is_none() && d.has_changes();
+            !d.failed && (begins || !d.reads.is_empty())
+        })
+    }
+
+    /// [`Volume::due`](crate::Volume::due).
+    pub(crate) fn due(&self, now: u64) -> Option<u64> {
+        let d = self.disk().filter(|d| !d.failed)?;
+        if d.is_committing() || d.wanted {
+            return Some(0);
+        }
+        d.has_changes().then(|| match d.since {
+            Some(since) => (since + COMMIT_MS).saturating_sub(now),
+            None => 0,
+        })
+    }
+
     /// [`Volume::held`](crate::Volume::held).
-    pub(crate) fn held(&self) -> u64 {
+    pub fn held(&self) -> u64 {
         let Some(d) = self.disk() else { return 0 };
         let nodes = self.inodes.len() - d.numbers.len();
         let bytes = d.cache.held() * BLOCK
@@ -1109,12 +1131,21 @@ impl Tables {
         }
     }
 
+    /// [`Volume::finish`](crate::Volume::finish).
+    pub(crate) fn finish(&mut self) -> u64 {
+        let changed = self.disk().is_some_and(Disk::has_changes);
+        self.sync_disk(changed)
+    }
+
     pub(crate) fn is_committing(&self) -> bool {
         self.disk().is_some_and(|d| d.is_committing() && !d.failed)
     }
 
     pub(crate) fn last(&self) -> Option<Last> {
         let d = self.disk()?;
+        if !d.failed {
+            return d.last.filter(|_| d.again.is_some());
+        }
         if d.again.is_some() {
             return Some(d.last.unwrap_or(Last::UNKNOWN));
         }
