@@ -160,7 +160,7 @@ fn arp(op: u16, sender: [u8; 4], target_mac: [u8; 6], target: [u8; 4]) -> Vec<u8
 }
 
 /// A DHCP reply of type `kind` from the attacker for transaction `xid`.
-fn dhcp(kind: u8, xid: [u8; 4], yiaddr: [u8; 4], lease: u32) -> Vec<u8> {
+pub(crate) fn dhcp(kind: u8, xid: [u8; 4], yiaddr: [u8; 4], lease: u32) -> Vec<u8> {
     let mut b = vec![0u8; 240];
     b[..3].copy_from_slice(&[2, 1, 6]);
     b[4..8].copy_from_slice(&xid);
@@ -184,7 +184,7 @@ fn dhcp(kind: u8, xid: [u8; 4], yiaddr: [u8; 4], lease: u32) -> Vec<u8> {
 
 /// Sets the IPv4 header checksum and the TCP, UDP or ICMP one of `f`, when
 /// its headers hold together enough to say where they are.
-fn fix_checksums(f: &mut [u8]) {
+pub(crate) fn fix_checksums(f: &mut [u8]) {
     if f.len() < 14 || f[12..14] != [8, 0] {
         return;
     }

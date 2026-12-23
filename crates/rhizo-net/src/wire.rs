@@ -50,6 +50,14 @@ pub(crate) const CLOSING_SHORT: usize = 16;
 /// Most connections still closing that go at once then, 8 MiB: the sockets'
 /// lock is let go before more do.
 pub(crate) const TRIMMED: usize = 64;
+/// Sockets the card's table grows by doubling to; the next growth is to
+/// [`PLACES_MAX`], the last. `smoltcp` looks for a free place from the
+/// first for each socket moved to a larger table, so moving `n` looks at
+/// `n * n / 2`, with the sockets' lock held.
+const PLACES_DOUBLED: usize = 128;
+/// Most sockets on the card: the cells', the connections of ended cells,
+/// DHCP's.
+const PLACES_MAX: usize = SOCKETS_MAX + ORPHANS_MAX + 1;
 /// Domains told apart when closing connections give way.
 const DOMAINS_SEEN: usize = 256;
 /// Whether more than [`CLOSING_SHORT`] connections are closing, for whoever
@@ -320,7 +328,10 @@ impl Wire {
     /// added, if it has no place left.
     fn more_places(&self) -> Option<usize> {
         let n = self.sockets.iter().count();
-        (n >= self.places).then_some((2 * n).max(8))
+        (n >= self.places).then_some(match n {
+            0..PLACES_DOUBLED => (2 * n).max(8),
+            _ => PLACES_MAX.max(n + 1),
+        })
     }
 
     /// Adds `socket`: its place is made here, since `smoltcp` would make it
@@ -332,9 +343,11 @@ impl Wire {
             made.map_err(|_| Error::NoMemory)?;
             let mut sockets = SocketSet::new(storage);
             // All its places are taken, so each socket keeps its handle.
-            loop {
-                let first = self.sockets.iter().next().map(|(h, _)| h);
-                let Some(h) = first else { break };
+            let mut taken = Vec::new();
+            let made = taken.try_reserve_exact(self.places);
+            made.map_err(|_| Error::NoMemory)?;
+            taken.extend(self.sockets.iter().map(|(h, _)| h));
+            for h in taken {
                 sockets.add(self.sockets.remove(h));
             }
             (self.sockets, self.places) = (sockets, places);
