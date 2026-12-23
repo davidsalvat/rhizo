@@ -19,6 +19,7 @@ use rhizo_snapshot::Session;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_chats_through_its_accelerator),
     ktest_case!(no_handle_no_accelerator),
+    ktest_case!(turns_nobody_answers_are_bounded),
     ktest_case!(forked_sessions_continue_without_prefill),
     ktest_case!(suspended_sessions_resume_without_prefill),
     ktest_case!(sessions_past_the_export_deadline_resume_by_prefill),
@@ -213,6 +214,32 @@ fn suspend_and_resume(deadline: u64) -> ((Ending, String), String, Session, u64)
     assert!(host.tree().is_empty());
     let prefilled = Host::accel_reprefilled() - prefilled;
     ((ending, out), expected, sessions.remove(0), prefilled)
+}
+
+/// A cell that sends turns faster than its broker answers them has those
+/// past a queue's bounds refused: the kernel does not keep them.
+fn turns_nobody_answers_are_bounded() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let mut host = Host::new();
+    host.register_accel(ACCEL, &[FAKE_MODEL], HANDLE)
+        .expect("register the fake");
+    Host::hold_accel_turns(true);
+    let terms = AccelTerms {
+        models: 1,
+        budget: HANDLE,
+    };
+    let id = mode_cell(&mut host, terms, b"flood");
+    let limit = crate::cell::now_ns() + 5_000_000_000;
+    host.run_until(limit, |h| h.finished(id).is_some());
+    Host::hold_accel_turns(false);
+    let done = host.finished(id).is_some();
+    host.kill(id);
+    assert!(done, "no turn was refused");
+    let (ending, out) = ended(&host, id);
+    assert_eq!((ending, out.as_str()), (Ending::Exit(0), "refused 36\n"));
 }
 
 /// An `accel resume` cell with standard input from the host and a handle

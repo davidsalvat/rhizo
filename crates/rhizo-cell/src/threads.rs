@@ -32,12 +32,25 @@ pub enum Wait {
     /// instruction and makes the call again when it runs (design D3 of
     /// `add-sockets-and-poll`).
     Io { until: Option<u64> },
+    /// The disk of a volume: a block to read, or room for one to write. The
+    /// thread is back at its system-call instruction and makes the call
+    /// again, from [`Thread::done`] on (design D6 of `add-volumes`).
+    Volume,
+    /// Commit `number` of the volume mounted as `mount` in the cell's
+    /// files. The call is over and returns `result` then; with
+    /// [`Thread::done`] other than 0 it is made again from there instead,
+    /// as for [`Wait::Volume`]. No signal ends it.
+    Commit {
+        result: i64,
+        mount: u32,
+        number: u64,
+    },
 }
 
 impl Wait {
     fn deadline(self) -> Option<u64> {
         match self {
-            Wait::Ready => None,
+            Wait::Ready | Wait::Volume | Wait::Commit { .. } => None,
             Wait::Sleep(until) => (until != u64::MAX).then_some(until),
             Wait::Futex { until, .. } | Wait::Io { until } => until,
         }
@@ -56,6 +69,11 @@ pub struct Thread {
     pub clear_tid: u64,
     /// What it waits for.
     pub wait: Wait,
+    /// Bytes the call the thread makes again has already moved, 0 at any
+    /// other time (design D1 of `complete-blocking-calls`). Half a word, as
+    /// no call moves more: it takes the room beside `tid`, and a switch of
+    /// threads copies no more than without it.
+    pub done: u32,
 }
 
 impl Thread {
@@ -66,6 +84,7 @@ impl Thread {
             regs,
             clear_tid: 0,
             wait: Wait::Ready,
+            done: 0,
         }
     }
 
@@ -141,6 +160,11 @@ impl Threads {
     /// Every thread, the current one first, then in the order they run.
     pub fn iter(&self) -> impl Iterator<Item = &Thread> {
         core::iter::once(&self.current).chain(&self.others)
+    }
+
+    /// Every thread, in the order of [`iter`](Self::iter), mutably.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Thread> {
+        core::iter::once(&mut self.current).chain(&mut self.others)
     }
 
     /// The thread `tid`.

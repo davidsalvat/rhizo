@@ -13,6 +13,7 @@
 //!   write E` through the end itself; `widen E` for deriving a right the
 //!   end lacks, `unsent E` for naming a handle the message does not carry
 //!   and `unnamed E` for a cell handle the cell does not hold;
+//! - `flood`: asks for channels without end and reads no answer;
 //! - `denied`: prints `channel E` for a channel asked without the right,
 //!   and `spawn E` for a child asked without the right;
 //! - `spawn`: forks itself into a child (16 MiB, egress `none`) passing
@@ -133,6 +134,8 @@
 //!   with `EPERM`; prints `answered N`, `made M` (the replies `done`),
 //!   `unmoved U` (the frames refused) and `done`, sleeps until the host wakes it, then adds
 //!   `python` as `last` (`after 0 P`) and sleeps until it is ended.
+//! - `full-lockfile`: sends one of 16 KiB, the longest, prints `full E` and
+//!   sleeps until it is ended.
 //! - `lockfile` (task 3.2b of `add-cell-modules`): is refused `big E`
 //!   for a lockfile past 16 KiB and `empty E` for an empty one; sends two
 //!   requests at once with a lockfile, printing `request 0 N` (`N` the
@@ -483,6 +486,21 @@ fn basics() -> i32 {
     let none = [1, 4, 0, 0, 0, b'n', b'o', b'n', b'e'];
     line(b"unnamed", ask(k, REVOKE, &none, &[]).0);
     0
+}
+
+fn flood() -> i32 {
+    const O_NONBLOCK: usize = 0o4000;
+    let path = c"/run/rhizo/kernel".as_ptr() as usize;
+    let k = syscall(nr::OPENAT, [AT_FDCWD, path, O_RDWR | O_NONBLOCK, 0, 0, 0]);
+    check(k >= 0, "open the kernel endpoint");
+    // A channel it never takes: more work to answer than to ask for.
+    let mut frame = [0u8; 14];
+    frame[..4].copy_from_slice(&[1, b'Z', VERSION, CHANNEL]);
+    frame[8] = 2;
+    frame[12..].copy_from_slice(&SEND.to_le_bytes());
+    loop {
+        send_fds(k as usize, &frame, &[]);
+    }
 }
 
 fn denied() -> i32 {
@@ -1252,6 +1270,22 @@ fn child_each_wake() -> i32 {
     }
 }
 
+/// Mode `full-lockfile`.
+fn full_lockfile() -> i32 {
+    let k = open_kernel();
+    let mut frame = [b'#'; 12 + 4 + (16 << 10)];
+    let len = frame.len() - 12;
+    frame[..4].copy_from_slice(&[1, b'Z', VERSION, LOCKFILE]);
+    frame[4..8].copy_from_slice(&7u32.to_le_bytes());
+    frame[8..12].copy_from_slice(&(len as u32).to_le_bytes());
+    frame[12..16].copy_from_slice(&((len - 4) as u32).to_le_bytes());
+    check(send_fds(k, &frame, &[]) >= 0, "send a request");
+    line(b"full", reply(k).0);
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
 /// What `lockfile` asks for.
 const LOCK: &[u8] = b"rhizo-demo==1.0 \\\n    --hash=sha256:00\n";
 
@@ -1298,6 +1332,7 @@ fn main() -> i32 {
     match arg(1) {
         Some(b"basics") => basics(),
         Some(b"denied") => denied(),
+        Some(b"flood") => flood(),
         Some(b"spawn") => spawn(),
         Some(b"bomb") => bomb(),
         Some(b"escape") => escape(),
@@ -1320,6 +1355,7 @@ fn main() -> i32 {
         Some(b"mid") => mid(),
         Some(b"fuzz") => fuzz(),
         Some(b"lockfile") => lockfile(),
+        Some(b"full-lockfile") => full_lockfile(),
         _ => 2,
     }
 }
