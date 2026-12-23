@@ -22,8 +22,8 @@ approve 3`, typed or scripted for one VM, approves another add in the next.
   code: `rhizo approve N CODE`. `deny` needs none.
 - The host's answer carries back what was shown, and the kernel approves only if
   that is what waits under the number. An approval makes one child, once.
-- The audit records of an approval name the module's digest, and the host logs
-  the code it approved.
+- The audit records of an approval name the module's digest; `rhizo`
+  prints the code it approved.
 - Control protocol version 12 (reserved; it follows version 11 of
   `authenticate-broker-link`).
 
