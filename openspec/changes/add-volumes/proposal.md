@@ -31,7 +31,7 @@ with another cell.
   view **read-only**; the original keeps writing (D8).
 - **Suspend and resume** keep the volume's open files. A saved cell takes
   its volumes back only when the host binds them at load (D8). Snapshot
-  format version 23, reserved.
+  in a format version of its own.
 - **Host commands**: `rhizo volume create|ls|rm`,
   `rhizo grant volume`, `rhizo run --volume`, `rhizo load --bind-volume`.
   Control protocol version 8, reserved (D9).
@@ -65,7 +65,7 @@ with another cell.
 - `linux-abi`: `fsync`, `O_SYNC` and waits on a volume's files.
 - `cell-hierarchy`: a volume is reached through a grant.
 - `fork`: copies read their source's volumes.
-- `snapshots`: volumes in snapshots, format version 23.
+- `snapshots`: volumes in snapshots, in a format version of its own.
 - `isolation`: hostile stores, hostile cells, volumes and domains.
 - `control-plane`: the store and volume commands, protocol version 8.
 - `benchmarks`: volume metrics.
@@ -81,7 +81,7 @@ with another cell.
   `rhizo-snapshot`, `rhizo-control`, `kernel/src/cell/{views,held,
   transfer,snapshot}.rs`, `kernel/src/control.rs`, `xtask/src/vmm.rs`,
   `cli`.
-- Hotspots: the snapshot format (23) and control protocol (8) versions,
+- Hotspots: the snapshot format and control protocol (8) versions,
   both reserved; `bench/baseline.json` and `docs/security.md` in the last
   phase only. `kernel/src/cell/{live,sched,host}.rs` are not touched.
 - No new dependency.

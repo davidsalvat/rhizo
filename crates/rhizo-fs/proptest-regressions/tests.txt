@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0e6201ccbf8dcf8182e4d67986a1034ae587ac056f207514b2d22c1b806353eb # shrinks to ops = [Make(None, "a"), Make(None, "b"), Chdir("/a"), Rename(None, "/b", None, "/a")]

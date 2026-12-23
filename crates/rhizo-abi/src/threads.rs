@@ -72,6 +72,15 @@ pub(crate) fn clone<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
     if !cx.store(THREAD_BYTES) {
         return -EAGAIN;
     }
+    // A larger table is held beside the old one while the records move.
+    let larger = cell.threads.grows_to() as u64 * THREAD_BYTES;
+    if larger != 0 {
+        if !cx.store(larger) {
+            cx.frames.credit(THREAD_BYTES);
+            return -EAGAIN;
+        }
+        cx.frames.credit(larger);
+    }
     let mut regs = *cell.regs();
     cx.services.save_fp(&mut regs.fp);
     regs.gpr[0] = 0;
@@ -233,4 +242,39 @@ pub(crate) fn futex<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
         until,
     });
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Arch;
+    use crate::tests::World;
+
+    /// A thread whose record fits but whose table must grow past what the
+    /// kernel has, or past what the cell's memory limit leaves, is refused
+    /// with `EAGAIN` and counts nothing.
+    #[test]
+    fn a_thread_table_that_cannot_grow_refuses_the_thread() {
+        const ROOM: u64 = 11 * THREAD_BYTES; // the record, not a larger table
+        let clone = |w: &mut World| w.call(220, &[THREAD, 0, 0, 0, 0]).0;
+        let mut w = World::new(Arch::Aarch64);
+        while w.cell.threads.len() < 9 {
+            assert!(clone(&mut w) > 0);
+        }
+        w.services.room = Some(ROOM);
+        assert_eq!(clone(&mut w), -EAGAIN, "the kernel is short");
+        assert_eq!(w.cell.threads.len(), 9);
+
+        // A cell with a memory limit has what the limit leaves, whatever
+        // the kernel has for others.
+        w.services.room = Some(0);
+        w.frames.metered = Some((0, 1024));
+        let counted = w.frames.kernel;
+        w.frames.kernel_limit = counted + ROOM;
+        assert_eq!(clone(&mut w), -EAGAIN, "past its limit");
+        assert_eq!(w.frames.kernel, counted, "a refusal counts nothing");
+        w.frames.kernel_limit = u64::MAX;
+        assert!(clone(&mut w) > 0, "within its limit");
+        assert_eq!(w.frames.kernel, counted + THREAD_BYTES);
+    }
 }

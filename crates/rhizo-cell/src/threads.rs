@@ -170,13 +170,25 @@ impl Threads {
         self.next_tid
     }
 
+    /// The threads a new, larger table would hold if the next
+    /// [`spawn`](Self::spawn) needs one, 0 if there is room.
+    pub fn grows_to(&self) -> usize {
+        match self.others.len() == self.others.capacity() {
+            true => (2 * self.others.len()).max(4),
+            false => 0,
+        }
+    }
+
     /// Adds a runnable thread with `regs`, after every other; returns its
-    /// identifier, or `None` when identifiers are exhausted.
+    /// identifier, or `None` when identifiers are exhausted or memory does
+    /// not hold a larger table.
     pub fn spawn(&mut self, regs: Registers, clear_tid: u64) -> Option<u32> {
         let tid = self.next_tid;
         if tid > i32::MAX as u32 {
             return None; // identifiers are positive `pid_t` values
         }
+        let more = self.grows_to().saturating_sub(self.others.len());
+        self.others.try_reserve_exact(more).ok()?;
         self.next_tid += 1;
         self.others.push(Thread {
             clear_tid,
