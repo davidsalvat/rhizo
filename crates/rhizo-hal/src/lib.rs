@@ -10,6 +10,8 @@
 
 use core::fmt;
 
+pub mod index;
+
 /// A byte-oriented output device, such as a serial port.
 pub trait Console {
     /// Writes all bytes to the device, blocking until they are accepted.

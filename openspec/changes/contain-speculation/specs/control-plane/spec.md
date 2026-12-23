@@ -5,12 +5,12 @@
 ### Requirement: Host checked at start
 `rhizo up` SHALL check the host before it starts the VM: vulnerabilities
 the host's kernel reports as open, hyperthreads shared by vCPUs, merging of
-equal pages, swap, and ECC memory. It SHALL name each finding with what to
-do about it, start the VM, and record the findings in the audit log.
+equal pages, swap, and ECC memory. It SHALL record each finding, with what
+to do about it, in the audit log, name them all in one line, and start the VM.
 
 #### Scenario: Open vulnerability
 - **WHEN** the host reports one as `Vulnerable` and `rhizo up` runs
-- **THEN** it warns, naming the vulnerability, the VM starts, and the audit log holds the finding
+- **THEN** one line names the vulnerability and every other finding in a few words each and says where the full text is, the VM starts, and the audit log holds the findings in full
 
 #### Scenario: Clean host
 - **WHEN** nothing is found
@@ -23,7 +23,7 @@ a warning.
 
 #### Scenario: Refused
 - **WHEN** the host merges equal pages and `rhizo up --production` runs
-- **THEN** it fails naming the setting, and no VM was started
+- **THEN** it prints every finding in full, fails naming the setting, and no VM was started
 
 #### Scenario: Unknown
 - **WHEN** a file the checks need cannot be read and `rhizo up --production` runs

@@ -30,6 +30,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Bound;
+use rhizo_hal::index;
 
 pub use codec::Base;
 pub use codec::DecodeError;
@@ -241,7 +242,7 @@ impl File {
         if n == 0 {
             return Some(0);
         }
-        let block = match self.blocks.get(b) {
+        let block = match index::get(&self.blocks, b) {
             Some(Some(block)) => &block[..],
             _ => &HOLE[..],
         };
@@ -713,7 +714,7 @@ impl Tables {
 
     /// The number of `fd`'s description.
     fn description(&self, fd: Fd) -> Result<u32> {
-        let slot = self.fds.get(fd as usize).copied().flatten();
+        let slot = index::get(&self.fds, fd as usize).copied().flatten();
         Ok(slot.ok_or(Error::BadFd)?.0)
     }
 
@@ -725,12 +726,7 @@ impl Tables {
     }
 
     fn desc_mut(&mut self, fd: Fd) -> Result<&mut Desc> {
-        let (d, _) = self
-            .fds
-            .get(fd as usize)
-            .copied()
-            .flatten()
-            .ok_or(Error::BadFd)?;
+        let d = self.description(fd)?;
         Ok(self.descs[d as usize]
             .as_mut()
             .expect("descriptions in use"))
@@ -1004,14 +1000,9 @@ impl Tables {
 
     /// `close`.
     pub fn close(&mut self, fd: Fd) -> Result<()> {
-        let (d, _) = self
-            .fds
-            .get(fd as usize)
-            .copied()
-            .flatten()
-            .ok_or(Error::BadFd)?;
+        let d = self.description(fd)?;
         self.may_close(fd, d)?;
-        self.fds[fd as usize] = None;
+        *index::get_mut(&mut self.fds, fd as usize).ok_or(Error::BadFd)? = None;
         self.forget_interest(fd);
         let desc = self.descs[d as usize]
             .as_mut()
@@ -1034,12 +1025,7 @@ impl Tables {
 
     /// `dup` (`F_DUPFD` from `min`) and `dup2`/`dup3` (`exact`).
     pub fn dup(&mut self, fd: Fd, min: Fd, exact: bool, cloexec: bool) -> Result<Fd> {
-        let (d, _) = self
-            .fds
-            .get(fd as usize)
-            .copied()
-            .flatten()
-            .ok_or(Error::BadFd)?;
+        let d = self.description(fd)?;
         if exact {
             if min as usize >= self.fd_limit {
                 return Err(Error::BadFd);
@@ -1047,7 +1033,7 @@ impl Tables {
             if min == fd {
                 return Ok(fd);
             }
-            if self.fds.get(min as usize).copied().flatten().is_some() {
+            if self.description(min).is_ok() {
                 self.close(min)?;
             }
         }
@@ -1082,9 +1068,7 @@ impl Tables {
 
     /// `fcntl(F_GETFD)` / `F_SETFD` (close-on-exec, kept only for `F_GETFD`).
     pub fn cloexec(&mut self, fd: Fd, set: Option<bool>) -> Result<bool> {
-        let slot = self
-            .fds
-            .get_mut(fd as usize)
+        let slot = index::get_mut(&mut self.fds, fd as usize)
             .and_then(Option::as_mut)
             .ok_or(Error::BadFd)?;
         if let Some(v) = set {
@@ -1197,7 +1181,7 @@ impl Tables {
         // Past the largest file the write fails.
         let b = (at.min(DATA_MAX) / BLOCK as u64) as usize;
         match self.file_of(fd) {
-            Ok((_, file, _)) => match file.blocks.get(b) {
+            Ok((_, file, _)) => match index::get(&file.blocks, b) {
                 Some(Some(_)) => 0,
                 Some(None) => BLOCK as u64,
                 None => BLOCK as u64 + (b - file.blocks.len()) as u64 * HOLE_COST,
@@ -1232,7 +1216,7 @@ impl Tables {
         if n == 0 {
             return Ok(Some(0));
         }
-        let new = file.blocks.get(b).is_none_or(Option::is_none);
+        let new = index::get(&file.blocks, b).is_none_or(Option::is_none);
         if new && self.used >= DATA_MAX / BLOCK as u64 {
             return Err(Error::NoSpace);
         }
@@ -1244,7 +1228,8 @@ impl Tables {
         if slots <= b {
             file.blocks.resize(b + 1, None);
         }
-        let block = file.blocks[b].get_or_insert_with(|| Arc::new(Box::new([0; BLOCK])));
+        let slot = index::get_mut(&mut file.blocks, b).expect("resized to hold it");
+        let block = slot.get_or_insert_with(|| Arc::new(Box::new([0; BLOCK])));
         if !fill(&mut Arc::make_mut(block)[off..off + n]) {
             if new {
                 // Nothing was written: no block, and no block list past the end.
@@ -1482,7 +1467,7 @@ impl Tables {
         let len = file.size.saturating_sub(at).min(BLOCK as u64) as usize;
         let block = usize::try_from(index)
             .ok()
-            .and_then(|i| file.blocks.get(i))
+            .and_then(|i| index::get(&file.blocks, i))
             .and_then(Clone::clone)
             .filter(|_| len > 0);
         Ok(Page {
