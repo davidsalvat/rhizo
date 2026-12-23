@@ -3241,18 +3241,21 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 .and_then(|n| n.parse().ok())
                 .ok_or_else(|| fail("`rhizo stats` gives free memory", "`memory: N MiB free`"))
         };
+        let attach_until = |cell: &str, end: &str| {
+            let attached = std::cell::RefCell::new(String::new());
+            let seen = Chat::start(rhizo, &state, &["attach", cell], &attached)
+                .and_then(|mut c| c.until(end));
+            log.borrow_mut()
+                .push_str(&attached.borrow().replace("chat| ", "attach| "));
+            seen.map_err(|e| fail(&e, end))
+        };
         let start = free_mib()?;
         let held = ok(&["run", "scoped", "--detach", "--", "hold", "16"]).map(started)?;
-        let mut written = false;
-        for _ in 0..200 {
-            if start - free_mib()? >= 15.0 {
-                written = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        // Its memory is taken when it is mapped, before it is written: a
+        // cell frozen in between has copies that go on writing.
+        attach_until(&held, "ready")?;
         must(
-            written,
+            start - free_mib()? >= 15.0,
             "the template's cell writes its 16 MiB",
             "16 MiB taken",
         )?;
@@ -4591,14 +4594,6 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         } else {
             report::text("[xtask] control: CPython not built, the agent part did not run");
         }
-        let attach_until = |cell: &str, end: &str| {
-            let attached = std::cell::RefCell::new(String::new());
-            let seen = Chat::start(rhizo, &state, &["attach", cell], &attached)
-                .and_then(|mut c| c.until(end));
-            log.borrow_mut()
-                .push_str(&attached.borrow().replace("chat| ", "attach| "));
-            seen.map_err(|e| fail(&e, end))
-        };
         let restart = Restart {
             ok: &ok,
             must: &must,

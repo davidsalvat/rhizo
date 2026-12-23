@@ -1231,7 +1231,8 @@ impl Grants {
     /// D13, D24), the handles they inherit: for each of the source's cell
     /// handles and views (D11: copies share its live mounts), a grant
     /// derived from it with the same grantor, rights and label, all or
-    /// none. A copy inherits no accelerator handle (D24), no
+    /// none; on a view `stored` names, a volume on disk, with the right to
+    /// read alone (design D8 of `add-volumes`). A copy inherits no accelerator handle (D24), no
     /// control handle on the source's descendants (D13) and no channel
     /// endpoint: an endpoint whose peer is outside the copy reads as reset
     /// there, and a channel within the source is copied as a new one with
@@ -1243,6 +1244,7 @@ impl Grants {
         tree: &Tree,
         source: u32,
         copies: &[u32],
+        stored: impl Fn(u32) -> bool,
     ) -> Result<Vec<(u32, u32, u32)>, Error> {
         if tree.get(source).is_none() || copies.iter().any(|&c| tree.get(c).is_none()) {
             return Err(Error::NotFound);
@@ -1265,9 +1267,13 @@ impl Grants {
         reserve(&mut new, n * copies.len())?;
         reserve(&mut edges, n * copies.len())?;
         for (id, g) in self.held_by(source).filter(|(_, g)| kept(g)) {
+            let rights = match g.object {
+                Object::View(v) if stored(v) => g.rights.intersection(Rights::READ),
+                _ => g.rights,
+            };
             for &c in copies {
                 let ask = Ask {
-                    rights: g.rights,
+                    rights,
                     holder: c,
                     label: g.label.clone(),
                     accel: AccelTerms::default(),

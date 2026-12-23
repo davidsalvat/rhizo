@@ -218,7 +218,7 @@ fn accelerators_not_inherited_by_copies() {
     )
     .unwrap();
     t.add_copies(2, &[4], &none, &mut |_, _, _| {}).unwrap();
-    g.inherit(&t, 2, &[4]).unwrap();
+    g.inherit(&t, 2, &[4], |_| false).unwrap();
     assert!(g.iter().all(|(_, x)| x.holder() != 4));
     g.check(&t, &ch).unwrap();
 }

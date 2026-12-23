@@ -114,6 +114,9 @@ enum Sys {
     Fchmodat,
     Sigaltstack,
     RtSigpending,
+    Getitimer,
+    Setitimer,
+    Alarm,
     RtSigsuspend,
     RtSigtimedwait,
     Pause,
@@ -239,6 +242,9 @@ impl Arch {
             (Arch::Aarch64, 53) | (Arch::X86_64, 268) => Fchmodat,
             (Arch::Aarch64, 132) | (Arch::X86_64, 131) => Sigaltstack,
             (Arch::Aarch64, 136) | (Arch::X86_64, 127) => RtSigpending,
+            (Arch::Aarch64, 102) | (Arch::X86_64, 36) => Getitimer,
+            (Arch::Aarch64, 103) | (Arch::X86_64, 38) => Setitimer,
+            (Arch::X86_64, 37) => Alarm,
             (Arch::Aarch64, 133) | (Arch::X86_64, 130) => RtSigsuspend,
             (Arch::Aarch64, 137) | (Arch::X86_64, 128) => RtSigtimedwait,
             (Arch::X86_64, 34) => Pause,
@@ -788,6 +794,22 @@ impl Abi {
         signals::notice(cell, cx, self.arch, notice)
     }
 
+    /// Fires `cell`'s timer if it is due, out of any thread's turn (task 3.1
+    /// of `add-signals`): its signal is posted and the threads it
+    /// interrupts wake.
+    pub fn fire_timer<F, M, T, A, S>(
+        &mut self,
+        cell: &mut Cell,
+        cx: &mut Context<'_, F, M, T, A, S>,
+    ) where
+        F: EntryFormat,
+        M: PhysicalMemory,
+        A: Frames,
+        S: Services,
+    {
+        signals::fire_timer(cell, cx, self.arch);
+    }
+
     /// A fault of `cell`'s current thread that the kernel does not resolve
     /// raised `sig` with `info` (`esr`: the AArch64 syndrome; change
     /// `add-signals`, design D7): its handler is entered, or the cell ends.
@@ -954,6 +976,9 @@ impl Abi {
             Some(Sys::RtSigprocmask) => return signals::rt_sigprocmask(cell, cx, a),
             Some(Sys::RtSigreturn) => return signals::rt_sigreturn(cell, cx, self.arch),
             Some(Sys::RtSigpending) => signals::rt_sigpending(cell, cx, a[0], a[1]),
+            Some(Sys::Getitimer) => signals::getitimer(cell, cx, a[0], a[1]),
+            Some(Sys::Setitimer) => return signals::setitimer(cell, cx, a[0], a[1], a[2]),
+            Some(Sys::Alarm) => return signals::alarm(cell, cx, a[0]),
             Some(Sys::Kill) => return signals::kill(cell, cx, self.arch, a[0], a[1]),
             Some(Sys::Tkill) => return signals::tgkill(cell, cx, self.arch, None, a[0], a[1]),
             Some(Sys::Tgkill) => {

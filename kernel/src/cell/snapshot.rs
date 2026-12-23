@@ -40,18 +40,6 @@ pub fn to_place(snapshot: &mut Snapshot) {
 }
 
 impl Host {
-    /// [`take_cell`](Self::take_cell) for a copy: `None`, the cell running
-    /// on, if it has a volume, which its copies may only read (the next step
-    /// of task 3.3 of `add-volumes`).
-    fn take_whole(&mut self, id: u32) -> Option<(Box<Live>, Option<u64>)> {
-        let (live, wake) = self.take_cell(id)?;
-        if !live.fs.on_disk() {
-            return Some((live, wake));
-        }
-        self.requeue(live, wake);
-        None
-    }
-
     /// Suspends live cell `id` into a snapshot and frees all its memory
     /// (spec `snapshots`). Its captured output stays with the host.
     pub fn suspend(&mut self, id: u32) -> Option<Snapshot> {
@@ -377,6 +365,7 @@ impl Host {
         } else if origin != 0 && any_handles() && self.tree.get().get(origin).is_some() {
             // A copy of a template (spec `fork`, what a copy holds).
             self.copy_handles(origin, &[], core::slice::from_mut(&mut live));
+            self.copy_views(&mut live, origin, lazy.snapshot());
         } else if !binds.is_empty() && origin == 0 {
             *refused = self.load_sessions(&mut live, lazy.snapshot(), binds);
         }
@@ -425,6 +414,8 @@ impl Host {
         // Copies have their source's egress policy (design D7).
         self.enter_networks(ids.iter().copied());
         for child in children {
+            // Asleep as the cell was, unless a call of its ended meanwhile.
+            let wake = wake.filter(|_| !child.cell.threads.is_runnable());
             self.requeue(child, wake);
         }
         Some(ids)
@@ -437,7 +428,7 @@ impl Host {
     /// take them.
     #[inline(always)]
     pub(super) fn copies(&mut self, id: u32, n: usize, siblings: bool) -> Option<Copies> {
-        let (mut parent, wake) = self.take_whole(id)?;
+        let (mut parent, wake) = self.take_cell(id)?;
         let limited = parent.cell.quota.memory != u64::MAX;
         if siblings && limited && !self.admits_copies(id, n) {
             self.requeue(parent, wake);
@@ -572,7 +563,7 @@ impl Host {
     )]
     pub fn freeze(&mut self, id: u32) -> bool {
         let _p = cost::scope(Part::Spawn);
-        let Some((mut live, wake)) = self.take_whole(id) else {
+        let Some((mut live, wake)) = self.take_cell(id) else {
             return false;
         };
         let pt = PageTable::<Format>::from_root(live.cell.root);
@@ -701,6 +692,7 @@ impl Host {
         self.forget_modules(template.id);
         self.end_template_memory(template.id, template.root);
         release_sockets(&fs, template.id, true);
+        drop(fs); // what it has open on volumes, while they are attached
         self.cell_left(template.id, Ending::Killed);
         Some(template.cpu_ns)
     }

@@ -177,10 +177,22 @@ pub(super) fn run_slice(
         // Signals the thread can take, before its code runs (design D4 of
         // `add-signals`): at its turn, after a call that made one
         // deliverable, and at a timer interrupt.
-        if live.cell.signals.is_some()
-            && let Some(sig) = signals::deliver(&mut live, None, key)
-        {
-            break 'thread signaled(sig);
+        // An armed timer makes the record. Only a due timer brings a turn to
+        // a thread that waits: it fires, and a thread it woke runs; with
+        // none, the cell goes back, its code not run (design D4).
+        if live.cell.signals.is_some() {
+            if live.cell.threads.current().wait != Wait::Ready {
+                let none = fp_key(live.cell.id, 0);
+                signals::fire_timer(&mut live, None, none);
+                live.cell.threads.next(now_ns());
+                if live.cell.threads.current().wait == Wait::Ready {
+                    continue 'thread;
+                }
+                break 'thread Back::File;
+            }
+            if let Some(sig) = signals::deliver(&mut live, None, key) {
+                break 'thread signaled(sig);
+            }
         }
         fp_mine = fp_enter(key, live.cell.regs());
         loop {
