@@ -419,9 +419,9 @@ fn connected_udp_keeps_its_peer_across_suspend() {
     let client = net.socket(Family::Inet, Type::Dgram).unwrap();
     net.connect(client, &inet(LOOPBACK, 5353)).unwrap();
     let at = net.local_addr(client).unwrap().unwrap();
-    let record = net.export(client).unwrap();
+    let record = net.export(client, 0).unwrap();
     net.release(client);
-    let (client, _) = net.import(&record, 0).unwrap();
+    let (client, _) = net.adopt(&record, 0, 0).unwrap();
     assert_eq!(net.peer_addr(client), Ok(inet(LOOPBACK, 5353)));
     assert_eq!(net.local_addr(client), Ok(Some(at.clone())));
     assert_eq!(net.send(client, b"query", None), Ok(5));
@@ -546,7 +546,7 @@ fn snapshot_records_park_listeners_and_connections() {
     o.no_delay = true;
     net.set_options(l, o).unwrap();
     net.send(c, b"before", None).unwrap();
-    let (rl, rs) = (net.export(l).unwrap(), net.export(s).unwrap());
+    let (rl, rs) = (net.export(l, 0).unwrap(), net.export(s, 0).unwrap());
     assert_eq!(rl.state, Saved::Listening(8));
     assert_eq!(rl.local, Some(inet(LOOPBACK, 13)));
     assert!(rl.parked.is_some());
@@ -563,17 +563,17 @@ fn snapshot_records_park_listeners_and_connections() {
     );
     assert_eq!(net.poll(c) & (ERR | HUP), 0, "the peer sees nothing");
     assert_eq!(net.send(c, b" during", None), Ok(7));
-    let (l2, renamed) = net.import(&rl, 0).unwrap();
+    let (l2, renamed) = net.adopt(&rl, 0, 0).unwrap();
     assert_eq!((l2, renamed), (l, None), "the same listener");
     assert!(net.options(l2).unwrap().no_delay);
     assert!(net.accept(l2).is_ok(), "the connection made meanwhile");
-    let (s2, _) = net.import(&rs, 0).unwrap();
+    let (s2, _) = net.adopt(&rs, 0, 0).unwrap();
     assert_eq!(s2, s);
     assert_eq!(drain(&mut net, s2).unwrap(), b"before during");
     assert_eq!(net.send(s2, b"back", None), Ok(4));
     assert_eq!(drain(&mut net, c).unwrap(), b"back", "the same peer");
     assert_eq!(net.peer_addr(s2), net.local_addr(c).map(Option::unwrap));
-    let (taken, _) = net.import(&rl, 0).unwrap();
+    let (taken, _) = net.adopt(&rl, 0, 0).unwrap();
     assert_ne!(taken, l);
     assert_eq!(
         net.poll(taken) & ERR,
@@ -587,7 +587,7 @@ fn a_listener_not_parked_here_is_bound_again() {
     let mut net = Net::new();
     net.set_boot(1);
     let l = listener(&mut net, 19);
-    let r = net.export(l).unwrap();
+    let r = net.export(l, 0).unwrap();
     net.release(l);
     let mut other = Net::new();
     other.set_boot(2);
@@ -613,11 +613,11 @@ fn assert_reset_sequence(net: &mut Net, h: Handle) {
 fn a_parked_connection_comes_back_once() {
     let mut net = Net::new();
     let (c, s, _) = connection(&mut net, 14);
-    let r = net.export(s).unwrap();
+    let r = net.export(s, 0).unwrap();
     net.release(s);
-    let (first, _) = net.import(&r, 0).unwrap();
+    let (first, _) = net.adopt(&r, 0, 0).unwrap();
     assert_eq!(first, s, "the same socket");
-    let (second, _) = net.import(&r, 0).unwrap();
+    let (second, _) = net.adopt(&r, 0, 0).unwrap();
     assert_ne!(second, s);
     assert_reset_sequence(&mut net, second);
     assert_eq!(net.send(c, b"ok", None), Ok(2));
@@ -629,7 +629,7 @@ fn a_parked_connection_comes_back_only_in_its_boot() {
     let mut net = Net::new();
     net.set_boot(1);
     let (c, s, _) = connection(&mut net, 15);
-    let r = net.export(s).unwrap();
+    let r = net.export(s, 0).unwrap();
     net.release(s);
     let Some(Park { boot: 1, key }) = r.parked else {
         panic!("parked in boot 1: {:?}", r.parked);
@@ -642,9 +642,9 @@ fn a_parked_connection_comes_back_only_in_its_boot() {
         parked: Some(Park { boot: 2, key }),
         ..r.clone()
     };
-    let (h, _) = net.import(&elsewhere, 0).unwrap();
+    let (h, _) = net.adopt(&elsewhere, 0, 0).unwrap();
     assert_reset_sequence(&mut net, h);
-    let (back, _) = net.import(&r, 0).unwrap();
+    let (back, _) = net.adopt(&r, 0, 0).unwrap();
     assert_eq!(back, s, "still parked for its own boot");
     net.send(c, b"x", None).unwrap();
     assert_eq!(drain(&mut net, back).unwrap(), b"x");
@@ -654,7 +654,7 @@ fn a_parked_connection_comes_back_only_in_its_boot() {
 fn a_parked_connection_buffers_up_to_its_bound() {
     let mut net = Net::new();
     let (c, s, _) = connection(&mut net, 16);
-    let r = net.export(s).unwrap();
+    let r = net.export(s, 0).unwrap();
     net.release(s);
     let chunk = vec![7u8; 4096];
     let mut sent = 0;
@@ -669,7 +669,7 @@ fn a_parked_connection_buffers_up_to_its_bound() {
     }
     assert_eq!(sent, STREAM_BUF);
     assert_eq!(net.poll(c) & OUT, 0);
-    let (s, _) = net.import(&r, 0).unwrap();
+    let (s, _) = net.adopt(&r, 0, 0).unwrap();
     assert_eq!(drain(&mut net, s).unwrap().len(), STREAM_BUF);
     assert_eq!(net.poll(c) & OUT, OUT);
 }
@@ -678,11 +678,11 @@ fn a_parked_connection_buffers_up_to_its_bound() {
 fn a_close_while_parked_is_seen_after() {
     let mut net = Net::new();
     let (c, s, _) = connection(&mut net, 17);
-    let r = net.export(s).unwrap();
+    let r = net.export(s, 0).unwrap();
     net.release(s);
     net.send(c, b"last", None).unwrap();
     net.release(c);
-    let (s, _) = net.import(&r, 0).unwrap();
+    let (s, _) = net.adopt(&r, 0, 0).unwrap();
     assert_eq!(drain(&mut net, s).unwrap(), b"last");
     assert_eq!(drain(&mut net, s).unwrap(), b"", "end of stream");
     assert_eq!(net.send(s, b"x", None), Err(Error::Pipe));
@@ -693,11 +693,11 @@ fn both_ends_of_a_pair_park_together() {
     let mut net = Net::new();
     let (a, b) = net.pair().unwrap();
     net.send(a, b"to b", None).unwrap();
-    let (ra, rb) = (net.export(a).unwrap(), net.export(b).unwrap());
+    let (ra, rb) = (net.export(a, 0).unwrap(), net.export(b, 0).unwrap());
     net.release(a);
     net.release(b);
     assert_eq!(net.open(), 2, "parked, not closed");
-    let ((a, _), (b, _)) = (net.import(&ra, 0).unwrap(), net.import(&rb, 0).unwrap());
+    let ((a, _), (b, _)) = (net.adopt(&ra, 0, 0).unwrap(), net.adopt(&rb, 0, 0).unwrap());
     assert_eq!(drain(&mut net, b).unwrap(), b"to b");
     net.send(b, b"to a", None).unwrap();
     assert_eq!(drain(&mut net, a).unwrap(), b"to a");
@@ -707,12 +707,12 @@ fn both_ends_of_a_pair_park_together() {
 fn unparking_closes_the_connection() {
     let mut net = Net::new();
     let (c, s, l) = connection(&mut net, 18);
-    let r = net.export(s).unwrap();
+    let r = net.export(s, 0).unwrap();
     net.release(s);
-    net.unpark(&r);
+    net.unpark(0);
     assert_eq!(drain(&mut net, c).unwrap(), b"", "the peer sees the end");
-    net.unpark(&r); // already gone: nothing
-    let (h, _) = net.import(&r, 0).unwrap();
+    net.unpark(0); // already gone: nothing
+    let (h, _) = net.adopt(&r, 0, 0).unwrap();
     assert_reset_sequence(&mut net, h);
     for h in [c, l, h] {
         net.release(h);
@@ -727,9 +727,9 @@ fn imported_unix_names_are_renumbered_unless_parked() {
     let l = net.socket(Family::Unix, Type::Stream).unwrap();
     net.bind(l, &unix(name)).unwrap();
     net.listen(l, 1).unwrap();
-    let r = net.export(l).unwrap();
+    let r = net.export(l, 0).unwrap();
     net.release(l);
-    let (l2, renamed) = net.import(&r, 0).unwrap();
+    let (l2, renamed) = net.adopt(&r, 0, 0).unwrap();
     assert_eq!((l2, renamed), (l, Some((name, name))), "parked: kept");
     let mut other = Net::new();
     other.set_boot(1);
@@ -1161,7 +1161,7 @@ fn a_parked_socket_answers_only_its_own_key() {
     net.set_secret([0x1234_5678, 0x9abc_def0]);
     let (_, s, _) = connection(&mut net, 14);
     let (_, s2, _) = connection(&mut net, 15);
-    let (r, r2) = (net.export(s).unwrap(), net.export(s2).unwrap());
+    let (r, r2) = (net.export(s, 0).unwrap(), net.export(s2, 0).unwrap());
     net.release(s);
     net.release(s2);
     let (park, park2) = (r.parked.unwrap(), r2.parked.unwrap());
@@ -1177,13 +1177,72 @@ fn a_parked_socket_answers_only_its_own_key() {
             parked: Some(Park { key, ..park }),
             ..r.clone()
         };
-        let (h, _) = net.import(&forged, 0).unwrap();
+        let (h, _) = net.adopt(&forged, 0, 0).unwrap();
         assert_ne!(h, s, "key {key} took the parked socket");
         assert_ne!(h, s2, "key {key} took the parked socket");
         net.release(h);
     }
-    assert_eq!(net.import(&r, 0).unwrap().0, s, "its own record");
-    assert_eq!(net.import(&r2, 0).unwrap().0, s2);
+    assert_eq!(net.adopt(&r, 0, 0).unwrap().0, s, "its own record");
+    assert_eq!(net.adopt(&r2, 0, 0).unwrap().0, s2);
+}
+
+/// Change `loaded-cells-own-nothing`: what a cell parked is there for that
+/// cell alone. A record that names it, as a file does, gives another cell
+/// nothing of it, whether it is made anew or claimed as another's; and the
+/// end of another cell closes none of it.
+#[test]
+fn a_parked_socket_is_its_cells_alone() {
+    let mut net = Net::new();
+    let (c, s, l) = connection(&mut net, 21);
+    let (rs, rl) = (net.export(s, 5).unwrap(), net.export(l, 5).unwrap());
+    net.release(s);
+    net.release(l);
+    net.send(c, b"secret", None).unwrap();
+    for owner in [None, Some(0), Some(6)] {
+        for r in [&rs, &rl] {
+            let (h, _) = match owner {
+                None => net.import(r, 6).unwrap(),
+                Some(owner) => net.adopt(r, owner, 6).unwrap(),
+            };
+            assert!(h != s && h != l, "{owner:?} took a parked socket");
+            if r == &rs {
+                assert_reset_sequence(&mut net, h);
+            } else {
+                assert!(net.is_listening(h), "bound in its own network");
+            }
+            net.release(h);
+        }
+        net.unpark(owner.unwrap_or(6));
+        assert_eq!(net.poll(c) & (ERR | HUP), 0, "still open");
+    }
+    assert_eq!(net.adopt(&rl, 5, 7).unwrap().0, l);
+    assert_eq!(net.adopt(&rs, 5, 7).unwrap().0, s, "its own");
+    assert_eq!(drain(&mut net, s).unwrap(), b"secret");
+    net.send(s, b"whole", None).unwrap();
+    assert_eq!(drain(&mut net, c).unwrap(), b"whole");
+}
+
+/// Every socket a cell parked closes with it, wherever they are among those
+/// of others.
+#[test]
+fn dropping_a_cell_closes_all_it_parked_and_no_more() {
+    let mut net = Net::new();
+    let owners = [5, 5, 6, 5, 6, 5, 5];
+    let parked = owners.map(|owner| {
+        let s = net.socket(Family::Inet, Type::Stream).unwrap();
+        net.listen(s, 1).unwrap();
+        let r = net.export(s, owner).unwrap();
+        net.release(s);
+        (owner, s, r)
+    });
+    assert_eq!(net.open(), 7);
+    net.unpark(5);
+    assert_eq!(net.open(), 2);
+    for (owner, s, r) in &parked {
+        if *owner == 6 {
+            assert_eq!(net.adopt(r, 6, 6).unwrap().0, *s);
+        }
+    }
 }
 
 /// The socket a call of the cell with network `key` makes.
@@ -1253,11 +1312,11 @@ fn networks_of_resumed_cells_hold_their_parked_sockets() {
     net.listen(l, 8).unwrap();
     let c = socket_in(&mut net, 1, Type::Stream);
     net.connect(c, &inet(LOOPBACK, 80)).unwrap();
-    let (rl, rc) = (net.export(l).unwrap(), net.export(c).unwrap());
+    let (rl, rc) = (net.export(l, 1).unwrap(), net.export(c, 1).unwrap());
     net.release(l);
     net.release(c);
-    let (l2, _) = net.import(&rl, 7).unwrap();
-    let (c2, _) = net.import(&rc, 7).unwrap();
+    let (l2, _) = net.adopt(&rl, 1, 7).unwrap();
+    let (c2, _) = net.adopt(&rc, 1, 7).unwrap();
     assert_eq!((l2, c2), (l, c), "the same sockets");
     assert_eq!((net.network(l2), net.network(c2)), (Ok(7), Ok(7)));
     let s = net.accept(l2).unwrap();
