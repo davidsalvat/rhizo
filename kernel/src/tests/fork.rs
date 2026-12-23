@@ -17,6 +17,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(parts_of_a_split_page_come_back_one_by_one),
     ktest_case!(a_page_split_alone_comes_back_whole),
     ktest_case!(a_templates_large_page_credits_nobody),
+    ktest_case!(sharing_a_page_takes_no_memory),
     ktest_case!(spawn_from_template_runs_like_the_program),
     ktest_case!(wipeonfork_reads_zero_in_copies),
     ktest_case!(generation_changes_only_in_copies),
@@ -213,6 +214,35 @@ fn a_templates_large_page_credits_nobody() {
     assert_eq!(rounds[0], rounds[1], "every frame returned");
     frames.free(own, PageSize::Small);
     assert_eq!(cell.used(), 0);
+}
+
+/// With no frame left, the highest pages in memory, which nobody shared
+/// before, can still be shared, split and kept: a fork cannot fail there.
+fn sharing_a_page_takes_no_memory() {
+    let mut page = None;
+    let mut taken = u64::MAX;
+    // Handed out from the lowest: the last is the highest.
+    while let Some(next) = memory::with_frames(|f| f.alloc_large()).flatten() {
+        if let Some(lower) = page.replace(next) {
+            DirectMap.write_u64(lower, taken);
+            taken = lower;
+        }
+    }
+    let page = page.expect("a 2 MiB page");
+    short_of_frames(0, || {
+        let cell = Meter::new(0, 0);
+        let mut frames = cell_frames(&cell).frames;
+        frames.share(page, PageSize::Large);
+        assert!(frames.split(page));
+        frames.keep(page, PageSize::Large);
+        frames.free_run(page, LARGE_PAGE_SIZE / FRAME_SIZE);
+        frames.free(page, PageSize::Large);
+    });
+    while taken != u64::MAX {
+        let next = DirectMap.read_u64(taken);
+        memory::with_frames(|f| f.free_contiguous(taken, (LARGE_PAGE_SIZE / FRAME_SIZE) as usize));
+        taken = next;
+    }
 }
 
 fn spawn_from_template_runs_like_the_program() {

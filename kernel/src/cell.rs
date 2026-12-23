@@ -110,6 +110,8 @@ pub use pause::*;
 pub use publish::*;
 use sched::*;
 use services::*;
+#[cfg(any(feature = "control", feature = "ktest"))]
+pub use signals::Posted;
 use slice::*;
 pub use snapshot::*;
 pub use sockets::*;

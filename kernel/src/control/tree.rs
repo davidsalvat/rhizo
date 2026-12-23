@@ -803,6 +803,7 @@ impl Server {
             }
             Request::Kill(cell)
             | Request::KillTree(cell)
+            | Request::Signal { cell, .. }
             | Request::Suspend(cell)
             | Request::SuspendTree(cell)
             | Request::Resume(cell)
