@@ -483,3 +483,20 @@ fn accel_entries_are_accelerator_handles() {
         list(&[b".", b"..", b"cell", b"chan", b"generation", b"inbox"])
     );
 }
+
+/// Files a snapshot holds where the kernel keeps its entries are not
+/// entries: taking every handle away leaves them.
+#[test]
+fn rhizo_clear_leaves_files_that_are_no_entries() {
+    let mut fs = Fs::new();
+    fs.put_file(b"/run/rhizo/chan/file", b"x").unwrap();
+    fs.mkdir(None, b"/run/rhizo/cell").unwrap();
+    fs.mkdir(None, b"/run/rhizo/cell/dir").unwrap();
+    fs.rhizo_put(Place::Chan(b"up"), Kept::Socket(3)).unwrap();
+    assert_eq!(fs.rhizo_clear(), [Kept::Socket(3)]);
+    assert_eq!(fs.rhizo_take(Place::Chan(b"file")), Err(Error::NotFound));
+    assert_eq!(
+        names(&mut fs, b"/run/rhizo/chan"),
+        list(&[b".", b"..", b"file"])
+    );
+}

@@ -368,7 +368,10 @@ impl Tables {
         for (at, tree, first) in &owned {
             let number = |c: Ino| if c == ROOT { *at } else { first + c - 1 };
             for slot in &tree[1..] {
-                let Some(inode) = slot.as_deref() else {
+                // What was unlinked in the volume and is still open there
+                // has no name: descriptions through a view come back
+                // revoked, so nothing would reach it.
+                let Some(inode) = slot.as_deref().filter(|i| i.links > 0) else {
                     out.push(0);
                     continue;
                 };
@@ -561,16 +564,17 @@ impl Tables {
                 1 => {
                     let size = r.u64()?;
                     let mut blocks = Vec::new();
-                    for _ in 0..r.count()? {
+                    let count = r.count()?;
+                    if size > DATA_MAX || count as u64 > size.div_ceil(BLOCK as u64) {
+                        return Err(DecodeError::Corrupt);
+                    }
+                    for _ in 0..count {
                         blocks.push(if r.flag()? {
                             let data: &Block = r.take(BLOCK)?.try_into().unwrap();
                             Some(Arc::new(Box::new(*data)))
                         } else {
                             None
                         });
-                    }
-                    if size > DATA_MAX || blocks.len() as u64 > size.div_ceil(BLOCK as u64) {
-                        return Err(DecodeError::Corrupt);
                     }
                     Node::File(File {
                         size,
@@ -592,7 +596,14 @@ impl Tables {
             }
             inodes.push(Some(Arc::new(Inode { links, node })));
         }
-        let count = r.count()?;
+        // Checked before anything is allocated: a slot takes more memory
+        // than its byte. Freed slots are used again, so there are never many
+        // more than descriptors.
+        let slots = |n: usize| match n <= 2 * FD_MAX {
+            true => Ok(n),
+            false => Err(DecodeError::Corrupt),
+        };
+        let count = slots(r.count()?)?;
         let mut descs = Vec::with_capacity(count);
         for _ in 0..count {
             if !r.flag()? {
@@ -617,7 +628,7 @@ impl Tables {
                 refs: r.u32()?,
             }));
         }
-        let count = r.count()?;
+        let count = slots(r.count()?)?;
         let mut fds = Vec::with_capacity(count);
         for _ in 0..count {
             fds.push(if r.flag()? {
@@ -626,7 +637,7 @@ impl Tables {
                 None
             });
         }
-        let count = r.count()?;
+        let count = slots(r.count()?)?;
         let mut objects = Vec::with_capacity(count);
         for _ in 0..count {
             if !r.flag()? {
@@ -727,6 +738,12 @@ impl Tables {
         })
     }
 
+    /// The names inode `ino` has (0 for a free slot).
+    fn links(&self, ino: Ino) -> u32 {
+        let slot = self.inodes.get(ino as usize);
+        slot.and_then(Option::as_deref).map_or(0, |i| i.links)
+    }
+
     /// Whether the tables satisfy every invariant the operations rely on.
     fn consistent(&self) -> bool {
         let is_dir = |ino: Ino| {
@@ -738,13 +755,16 @@ impl Tables {
         if !is_dir(ROOT)
             || !is_dir(self.cwd)
             || self.rhizo == Some(ROOT)
+            // Neither goes while it is one of these.
+            || self.links(self.cwd) != 1
+            || self.rhizo.is_some_and(|r| self.links(r) != 1)
             || self.fds.len() > FD_MAX
             || self.used > DATA_MAX / BLOCK as u64
         {
             return false;
         }
-        // Names: each directory other than the root has exactly one, in its
-        // parent; a file has as many as its link count.
+        // Names: each inode other than the root has as many as its link
+        // count, at most one (checked below), a directory's in its parent.
         let mut names = vec![0u32; self.inodes.len()];
         for (ino, slot) in self.inodes.iter().enumerate() {
             let Some(Node::Dir { entries, parent }) = slot.as_deref().map(|i| &i.node) else {
@@ -859,10 +879,17 @@ impl Tables {
             let Some(inode) = slot else { continue };
             let root = ino as Ino == ROOT;
             let expected = if root { 0 } else { inode.links };
-            let links_ok = match inode.node {
-                Node::Dir { .. } => inode.links == u32::from(root) || (!root && inode.links <= 1),
-                Node::File(_) | Node::Stored(_) => true,
-                Node::Socket(_) | Node::Kept(_) => !root,
+            let links_ok = match &inode.node {
+                // The root is its own parent, and so is a removed directory
+                // still open, which holds nothing.
+                Node::Dir { parent, .. } if root => inode.links == 1 && *parent == ROOT,
+                Node::Dir { entries, parent } => match inode.links {
+                    0 => *parent == ino as Ino && entries.is_empty(),
+                    n => n == 1,
+                },
+                Node::File(_) | Node::Stored(_) | Node::Socket(_) | Node::Kept(_) => {
+                    !root && inode.links <= 1
+                }
             };
             if names[ino] != expected || !links_ok || (names[ino] == 0 && !root && !open[ino]) {
                 return false;
@@ -870,52 +897,58 @@ impl Tables {
         }
         // Views (version 13): a mount or detached point is a directory
         // outside `/run/rhizo`, and none is under another.
+        let mut point = vec![false; self.inodes.len()];
+        let mut points = 0;
         if let Some(views) = self.views() {
-            let points: Vec<Ino> = views
-                .mounts
-                .iter()
-                .flatten()
-                .map(|m| m.at)
-                .chain(views.detached.iter().map(|d| d.0))
-                .collect();
-            for &p in &points {
-                if !is_dir(p) || p == ROOT || self.holds_rhizo(p) {
+            let mounts = views.mounts.iter().flatten().map(|m| m.at);
+            for p in mounts.chain(views.detached.iter().map(|d| d.0)) {
+                if !is_dir(p) || p == ROOT {
                     return false;
                 }
-                let mut at = p;
-                for _ in 0..=self.inodes.len() {
-                    let Some(Node::Dir { parent, .. }) =
-                        self.inodes[at as usize].as_deref().map(|i| &i.node)
-                    else {
-                        return false;
-                    };
-                    if *parent == at || at == ROOT {
-                        break;
-                    }
-                    at = *parent;
-                    if points.contains(&at) || self.rhizo == Some(at) {
-                        return false;
-                    }
-                }
+                point[p as usize] = true;
+                points += 1;
             }
         }
-        // The directory tree has no cycles: walking up reaches the root.
-        for ino in 0..self.inodes.len() {
-            let mut at = ino as Ino;
-            for _ in 0..=self.inodes.len() {
-                if at == ROOT {
-                    break;
+        // The directory tree has no cycles: walking down from the root,
+        // where each directory is met once (it has one name), meets every
+        // one that has a name. Each with whether a point or `/run/rhizo` is
+        // above it.
+        let mut met = vec![(ROOT, false)];
+        let mut next = 0;
+        while let Some(&(at, below)) = met.get(next) {
+            next += 1;
+            if point[at as usize] {
+                if below {
+                    return false;
                 }
-                match self.inodes[at as usize].as_deref().map(|i| &i.node) {
-                    Some(Node::Dir { parent, .. }) if names[at as usize] == 1 => at = *parent,
-                    _ => break,
-                }
+                points -= 1;
             }
-            if is_dir(ino as Ino) && names[ino] == 1 && at != ROOT {
-                return false;
+            let below = below || point[at as usize] || self.rhizo == Some(at);
+            if let Some(Node::Dir { entries, .. }) =
+                self.inodes[at as usize].as_deref().map(|i| &i.node)
+            {
+                met.extend(
+                    entries
+                        .values()
+                        .filter(|&&c| is_dir(c))
+                        .map(|&c| (c, below)),
+                );
             }
         }
-        true
+        let named = (0..names.len()).filter(|&i| names[i] == 1 && is_dir(i as Ino));
+        if met.len() != named.count() + 1 || points != 0 {
+            return false;
+        }
+        // No point is `/run/rhizo` or above it (the walk up ends: no
+        // cycles).
+        let mut at = self.rhizo.unwrap_or(ROOT);
+        while !point[at as usize]
+            && let Node::Dir { parent, .. } = &self.inode(at).node
+            && *parent != at
+        {
+            at = *parent;
+        }
+        !point[at as usize]
     }
 }
 
@@ -927,3 +960,7 @@ fn desc_object(target: Target) -> usize {
         _ => usize::MAX,
     }
 }
+
+#[cfg(test)]
+#[path = "codec_tests.rs"]
+mod tests;
