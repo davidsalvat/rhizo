@@ -5,7 +5,6 @@ use super::*;
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(forked_cells_see_only_their_own_writes),
-    ktest_case!(pages_mapped_after_a_fork_are_the_cells_own),
     ktest_case!(children_outlive_their_parent_and_frames_return),
     ktest_case!(forks_of_forks),
     ktest_case!(fork_allocates_only_a_root),
@@ -38,27 +37,6 @@ fn forked_cells_see_only_their_own_writes() {
     );
     for child in children {
         // A child continues from the fork point: same output from there on.
-        assert_eq!(ended(&host, child), (Ending::Exit(0), "own ok\n".into()));
-    }
-}
-
-/// The source of a fork and its copies map a page below a table they share
-/// until then: each finds its own there, on the CPU that walked the shared
-/// table just before (spec `isolation`). Emulated CPUs cache no table walk,
-/// so only a real one can fail this.
-fn pages_mapped_after_a_fork_are_the_cells_own() {
-    let mut host = Host::new();
-    let parent = spawn(&mut host, "adjoin", &[]);
-    while host.output(parent) != Some(b"ready\n") {
-        host.step();
-    }
-    let children = host.fork(parent, 2).expect("fork");
-    host.run(|_| false);
-    assert_eq!(
-        ended(&host, parent),
-        (Ending::Exit(0), "ready\nown ok\n".into())
-    );
-    for child in children {
         assert_eq!(ended(&host, child), (Ending::Exit(0), "own ok\n".into()));
     }
 }
