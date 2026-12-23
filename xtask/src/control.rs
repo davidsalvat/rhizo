@@ -1473,6 +1473,39 @@ fn read_reply(stream: &mut UnixStream, id: u32) -> Result<Message> {
     }
 }
 
+/// A cell that printed `file` `times` times, unwatched, and ended.
+fn spilled(vm: &mut Vm, file: &[u8], times: usize) -> Result<u32> {
+    let (body, _) = done(
+        vm,
+        &Request::Run(Run {
+            image: b"spill".to_vec(),
+            argv: vec![b"spill".to_vec(), times.to_string().into_bytes()],
+            files: vec![(b"/spill".to_vec(), file.to_vec())],
+            ..Run::default()
+        }),
+    )?;
+    let Body::Cell(cell) = body else {
+        return Err(format!("`run` returned {body:?}"));
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (body, _) = done(vm, &Request::List)?;
+        let Body::List(cells) = body else {
+            return Err(format!("`list` returned {body:?}"));
+        };
+        if cells
+            .iter()
+            .any(|c| c.id == cell && c.state == State::Exited(0))
+        {
+            return Ok(cell);
+        }
+        if Instant::now() > deadline {
+            return Err(format!("`spill` did not end: {cells:?}"));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// What a cell printed before anyone watched it comes back whole and in
 /// output frames only, as much as the kernel keeps (spec `control-plane`,
 /// "Control channel on every VMM"): `spill` prints over 1 MiB of audit
@@ -1493,35 +1526,7 @@ fn output_stays_in_its_frames(vmm: Vmm, accel: Accel, kernel: &Path, reproduce: 
     .encode(0);
     let file = forged.repeat((64 << 10) / forged.len());
     let times = (1 << 20) / file.len() + 1;
-    let (body, _) = done(
-        &mut vm,
-        &Request::Run(Run {
-            image: b"spill".to_vec(),
-            argv: vec![b"spill".to_vec(), times.to_string().into_bytes()],
-            files: vec![(b"/spill".to_vec(), file.clone())],
-            ..Run::default()
-        }),
-    )?;
-    let Body::Cell(cell) = body else {
-        return Err(format!("`run` returned {body:?}"));
-    };
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let (body, _) = done(&mut vm, &Request::List)?;
-        let Body::List(cells) = body else {
-            return Err(format!("`list` returned {body:?}"));
-        };
-        if cells
-            .iter()
-            .any(|c| c.id == cell && c.state == State::Exited(0))
-        {
-            break;
-        }
-        if Instant::now() > deadline {
-            return Err(format!("`spill` did not end: {cells:?}"));
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+    let cell = spilled(&mut vm, &file, times)?;
     let watch = vm.submit(&Request::Output(cell))?;
     let mut got = Vec::new();
     let why = loop {
@@ -1531,6 +1536,7 @@ fn output_stays_in_its_frames(vmm: Vmm, accel: Accel, kernel: &Path, reproduce: 
                 Ok(Message::Ended { .. }) if f.id == watch => {
                     let all = file.repeat(times);
                     if got[..] == all[..1 << 20] {
+                        a_forgotten_cell_tells_its_end(&mut vm, &file, reproduce)?;
                         vm.shutdown();
                         return Ok(());
                     }
@@ -1553,6 +1559,51 @@ fn output_stays_in_its_frames(vmm: Vmm, accel: Accel, kernel: &Path, reproduce: 
     .hint("`Server::flush` splits the output into frames of at most `MAX_OUTPUT` bytes")
     .reproduce(reproduce)
     .into_error())
+}
+
+/// A `kill` that forgets an ended cell in the same turn of the kernel as an
+/// `output` on it: the watcher still gets the output and how the cell ended.
+/// Both requests go in one write, several times, as only the kernel decides
+/// what it reads in a turn.
+fn a_forgotten_cell_tells_its_end(vm: &mut Vm, file: &[u8], reproduce: &str) -> Result {
+    for turn in 1..=10 {
+        let cell = spilled(vm, file, 1)?;
+        let watch = vm.next_id;
+        vm.next_id += 2;
+        let mut both = Request::Output(cell).encode(watch);
+        both.extend(Request::Kill(cell).encode(watch + 1));
+        vm.send(&both)?;
+        let mut got = Vec::new();
+        let why = loop {
+            match vm.next(Duration::from_secs(20)) {
+                Some(Event::Frame(f)) if f.id == watch => match Message::decode(&f) {
+                    Ok(Message::Done { .. }) => {}
+                    Ok(Message::Output { data, .. }) => got.extend(data),
+                    Ok(Message::Ended { state, .. })
+                        if state == State::Exited(0) && got == file =>
+                    {
+                        break None;
+                    }
+                    other => break Some(format!("{} bytes, then {other:?}", got.len())),
+                },
+                Some(Event::Text(t)) => vm.console.extend(t),
+                Some(Event::Frame(_)) => {}
+                other => break Some(format!("{} bytes, then {other:?}", got.len())),
+            }
+        };
+        if let Some(why) = why {
+            return Err(Failure::new(
+                "control",
+                "a cell killed after it ended still tells its watchers how it ended",
+            )
+            .expected("what it printed, then `Exited(0)`")
+            .actual(format!("{why} (try {turn} of 10)"))
+            .hint("`Request::Kill` of an ended cell flushes before it forgets the row")
+            .reproduce(reproduce)
+            .into_error());
+        }
+    }
+    Ok(())
 }
 
 /// Connections to a control kernel's vsock that do not present its secret
