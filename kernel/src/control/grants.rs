@@ -159,7 +159,7 @@ impl Server {
         let (part, end) = self.rows(from, |_, x| {
             cell.is_none_or(|c| x.holder() == c || x.object() == Object::Cell(c))
         })?;
-        Ok(part.body(end))
+        Ok(part.body(end, 0))
     }
 
     /// `approvals`: the adds waiting for the operator, from the one
@@ -185,7 +185,7 @@ impl Server {
         for (_, approval) in &mut part.rows {
             approval.cell = names.host(approval.cell);
         }
-        Ok(part.body(end))
+        Ok(part.body(end, 0))
     }
 
     /// Binds the labels `bind` names, of the cell handles `recorded`, of

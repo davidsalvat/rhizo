@@ -26,7 +26,7 @@ Sizes, from the encoding (the reply itself takes 13 bytes):
   in rising order. `from` itself is wanted because grants start at 0. The kernel refuses it around any other request, and
   `scoped` may hold it (never the reverse).
 - The reply is the body of the request it wraps, in a
-  `part { next, end, body }`. The kernel stops before the row that would
+  `part { next, end, left_out, body }`. The kernel stops before the row that would
   pass 64 KiB of rows, and after examining 2,048 entries (D4). The largest
   row is far below 64 KiB, which a compile-time check keeps true, so a part
   always gets further than the one before.
@@ -37,7 +37,7 @@ Sizes, from the encoding (the reply itself takes 13 bytes):
 - The host keeps the smallest `end` other than 0 it got, which is that of
   the first part once module children are entered (D4), and stops at a part with
   `end` 0 or whose `next` is at or past the `end` it kept. A part that gets
-  no further, or more than 64 that send it back to the start, is an error:
+  no further, or more than 256 that send it back to the start, is an error:
   a kernel cannot keep the host asking for ever. Cells that start
   faster than the host reads so never make a listing endless.
 - **Why not one long reply of several frames?** The kernel would hold the
@@ -111,7 +111,10 @@ cells, since module children enter it late.
   kernel keeps back from cells, and also what is set aside for reserved
   domains, which it gives back once the part is sent.
 - Module children that memory has no room for are left for a later request.
-  The list then shows the others.
+  A list of cells then shows the others, and each part says how many it leaves
+  out (`left_out`; for a scoped client, those of its subtree). `rhizo ps`
+  prints that on standard error. A list of grants or approvals is refused
+  instead, as it would name a child without a number.
 
 **No module child is missed.** The kernel looks only at the numbers above the
 last one it saw. That is enough because a cell enters the tree as a module

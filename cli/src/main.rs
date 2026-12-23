@@ -1157,6 +1157,9 @@ fn cmd_ps(dir: &Dir, as_tree: bool) -> Result<(), String> {
     let Body::List(cells) = &reply.body else {
         return Err(format!("unexpected reply {:?}", reply.body));
     };
+    if let Some(missing) = reply.missing() {
+        eprintln!("rhizo: {missing}");
+    }
     if as_tree {
         for row in tree::tree_rows(cells, |c| describe(c.state)) {
             println!("{row}");

@@ -447,13 +447,19 @@ impl Server {
             Some((from, list)) => {
                 let most = from.map_or(usize::MAX, |_| PART_ENTRIES);
                 // Children that memory has no room for are entered by a later
-                // request: this one lists the others, as an operator that
-                // looks for what to end needs.
-                if !self.adopt_modules(most).unwrap_or(true) {
+                // request: a part of the cells lists the others, as an
+                // operator that looks for what to end needs, and says how
+                // many it leaves out. A whole list cannot say it.
+                let all = match self.adopt_modules(most) {
+                    Err(_) if from.is_some() && *list == Request::List => true,
+                    all => all.map_err(no_memory)?,
+                };
+                if !all {
                     // More to enter before the first row: asked again.
                     return Ok(Body::Part {
                         next: 0,
                         end: u32::MAX,
+                        left_out: 0,
                         body: Box::new(match list {
                             Request::List => Body::List(Vec::new()),
                             Request::Grants(_) => Body::Grants(Vec::new()),

@@ -932,6 +932,7 @@ fn version_8_requests_stay_in_version_8() {
         body: Body::Part {
             next: 4,
             end: 9,
+            left_out: 0,
             body: Box::new(Body::List(Vec::new())),
         },
     };
@@ -2080,12 +2081,12 @@ proptest! {
             3 => message(),
             1 => (
                 any::<u64>(),
-                any::<[u32; 2]>(),
+                any::<[u32; 3]>(),
                 prop_oneof![module_rows(), grant_rows(), approval_rows()],
             )
-                .prop_map(|(ns, [next, end], body)| Message::Done {
+                .prop_map(|(ns, [next, end, left_out], body)| Message::Done {
                     ns,
-                    body: Body::Part { next, end, body: Box::new(body) },
+                    body: Body::Part { next, end, left_out, body: Box::new(body) },
                 }),
             1 => (any::<u64>(), grant_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
             1 => (any::<u64>(), approval_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),

@@ -29,10 +29,16 @@ SHALL appear. A listing SHALL end even if cells keep starting.
 ### Requirement: Lists when memory is short
 When memory is short, the parts of a list SHALL be smaller. A part SHALL be
 refused only when memory cannot hold one row, and the kernel keeps running.
+Module children that memory has no room to enter in the kernel's table SHALL
+be counted in the list, and `rhizo ps` SHALL print that count.
 
 #### Scenario: Little memory left
 - **WHEN** cells have taken nearly all memory and the operator runs `rhizo ps`
 - **THEN** it shows every cell, in more parts, and the kernel keeps running
+
+#### Scenario: Module children without room
+- **WHEN** agents have started three module children since the last request, memory has no room to enter them, and the operator runs `rhizo ps`
+- **THEN** it lists the other cells, and says on standard error that 3 module children are not listed because the kernel is short of memory
 
 ### Requirement: The tree shows every cell
 `rhizo ps --tree` SHALL print every cell the listing gave exactly once,

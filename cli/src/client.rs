@@ -31,9 +31,24 @@ pub struct Reply {
     pub body: Body,
     pub ns: u64,
     pub round_trip: Duration,
+    /// Module children a listing leaves out.
+    pub left_out: u32,
 }
 
 impl Reply {
+    /// What to tell of the cells a listing leaves out, if any.
+    pub fn missing(&self) -> Option<String> {
+        let n = self.left_out;
+        let what = match n {
+            0 => return None,
+            1 => "module child is",
+            _ => "module children are",
+        };
+        Some(format!(
+            "{n} {what} not listed: the kernel is short of memory"
+        ))
+    }
+
     /// `<what> in <kernel time> (round trip <host time>)`.
     pub fn timing(&self) -> String {
         format!(
@@ -185,6 +200,7 @@ impl Client {
                 body,
                 ns,
                 round_trip,
+                left_out: 0,
             }),
             Message::Failed { error, message, .. } => Err(crate::refusal(error, &message)),
             other => Err(format!("unexpected reply {other:?}")),
@@ -209,8 +225,20 @@ fn in_parts(
             request: Box::new(request.clone()),
         })?;
         let (more, body) = match reply.body {
-            Body::Part { next, end, body } => {
+            Body::Part {
+                next,
+                end,
+                left_out,
+                body,
+            } => {
                 let more = progress.more(next, end).map_err(|_| STUCK)?;
+                // A part that ends the kernel's table says what is missing;
+                // else those a part left out came after the listing's end.
+                if end != 0 {
+                    reply.left_out = left_out.max(all.as_ref().map_or(0, |a| a.left_out));
+                } else {
+                    reply.left_out = left_out;
+                }
                 (more, *body)
             }
             other => return Err(format!("unexpected reply {other:?}")),
@@ -227,6 +255,7 @@ fn in_parts(
                 }
                 done.ns += reply.ns;
                 done.round_trip += reply.round_trip;
+                done.left_out = reply.left_out;
                 done
             }
         };
@@ -259,7 +288,12 @@ mod tests {
 
     fn part(next: u32, end: u32, rows: Vec<CellInfo>) -> Body {
         let body = Box::new(Body::List(rows));
-        Body::Part { next, end, body }
+        Body::Part {
+            next,
+            end,
+            left_out: 0,
+            body,
+        }
     }
 
     /// What `list` returns from a kernel that gives `parts` in turn, with
@@ -278,6 +312,7 @@ mod tests {
                 body: parts.next().expect("no more parts were to be asked for"),
                 ns: 10,
                 round_trip: Duration::from_millis(1),
+                left_out: 0,
             })
         });
         (reply, asked)
@@ -304,6 +339,28 @@ mod tests {
         assert_eq!(asked, [0]);
     }
 
+    /// Children the kernel had no memory to enter are told of: those a part
+    /// left out, unless the last one reached the end of the table.
+    #[test]
+    fn a_list_says_what_it_leaves_out() {
+        let short = |next, end, n| {
+            let mut part = part(next, end, rows(next - 1..=next - 1));
+            if let Body::Part { left_out, .. } = &mut part {
+                *left_out = n;
+            }
+            part
+        };
+        let missing = |parts| listed(parts).0.unwrap().missing();
+        let line = |what| Some(format!("{what} not listed: the kernel is short of memory"));
+        let three = line("3 module children are");
+        assert_eq!(missing(vec![short(4, 0, 3)]), three);
+        assert_eq!(missing(vec![short(4, 0, 1)]), line("1 module child is"));
+        assert_eq!(missing(vec![short(4, 0, 0)]), None);
+        // Entered between two parts, above the end of the listing.
+        assert_eq!(missing(vec![short(4, 9, 3), short(9, 12, 0)]), three);
+        assert_eq!(missing(vec![short(4, 9, 3), short(12, 0, 0)]), None);
+    }
+
     /// A reply that is no part, or a part of another list, is refused.
     #[test]
     fn another_reply_is_no_part() {
@@ -312,6 +369,7 @@ mod tests {
         let other = Body::Part {
             next: 9,
             end: 0,
+            left_out: 0,
             body,
         };
         assert!(listed(vec![part(4, 9, rows(1..=3)), other]).0.is_err());

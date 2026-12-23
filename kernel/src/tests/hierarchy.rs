@@ -774,7 +774,7 @@ fn a_list_goes_in_small_parts_when_memory_is_short() {
         assert_eq!(names.host(from.max(1)), 7);
         let reply = Message::Done {
             ns: 1,
-            body: part.body(cells + 1),
+            body: part.body(cells + 1, 0),
         };
         let frame = reply.encode(1).len();
         let Message::Done { body, .. } = reply else {
@@ -815,7 +815,10 @@ fn a_list_goes_in_small_parts_when_memory_is_short() {
         };
         parts += 1;
         most = most.max(count(&body));
-        let Body::Part { next, end, body } = body else {
+        let Body::Part {
+            next, end, body, ..
+        } = body
+        else {
             break Err(Error::Malformed);
         };
         if let Body::List(rows) = *body {

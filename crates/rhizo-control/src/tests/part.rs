@@ -42,7 +42,7 @@ fn part(table: &[CellInfo], from: u32, end: u32) -> (u32, u32, Vec<CellInfo>) {
     }
     let reply = Message::Done {
         ns: 1,
-        body: part.body(end),
+        body: part.body(end, 0),
     }
     .encode(3);
     let payload = reply.len() - HEADER_LEN;
@@ -50,7 +50,9 @@ fn part(table: &[CellInfo], from: u32, end: u32) -> (u32, u32, Vec<CellInfo>) {
     assert!(payload <= PART_BYTES + 32, "{payload} bytes in a part");
     match Message::decode(&frames(&reply)[0]).unwrap() {
         Message::Done {
-            body: Body::Part { next, end, body },
+            body: Body::Part {
+                next, end, body, ..
+            },
             ..
         } => match *body {
             Body::List(rows) => (next, end, rows),
@@ -122,7 +124,10 @@ fn a_part_without_rows_goes_on() {
             }
             examined += 1;
         }
-        let Body::Part { next, end, body } = part.body(entries + 1) else {
+        let Body::Part {
+            next, end, body, ..
+        } = part.body(entries + 1, 0)
+        else {
             panic!("a part")
         };
         let Body::List(rows) = *body else {
@@ -159,8 +164,8 @@ fn a_part_may_only_enter_module_children() {
     assert_eq!(stuck.more(50, 100), Err(Error::Malformed));
     assert_eq!(stuck.more(0, 100), Err(Error::Malformed));
     let mut again = Progress::default();
-    let starts = (0..100).take_while(|_| again.more(0, u32::MAX) == Ok(true));
-    assert_eq!(starts.count(), 2 * 65_536 / PART_ENTRIES);
+    let starts = (0..1000).take_while(|_| again.more(0, u32::MAX) == Ok(true));
+    assert_eq!(starts.count(), 2 * 262_144 / PART_ENTRIES);
 }
 
 /// The largest row there can be takes what the kernel checks against a
@@ -236,6 +241,7 @@ fn only_lists_come_in_parts() {
         body: Body::Part {
             next: 1,
             end: 2,
+            left_out: 3,
             body: Box::new(body),
         },
     };

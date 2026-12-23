@@ -178,14 +178,16 @@ impl<T: Row> Part<T> {
     }
 
     /// The reply: the whole list, or the part with how far it goes. `end`
-    /// is above every number there is.
-    pub fn body(self, end: u32) -> Body {
+    /// is above every number there is, `left_out` how many module children
+    /// memory had no room to enter.
+    pub fn body(self, end: u32, left_out: u32) -> Body {
         let body = T::body(self.rows);
         match self.left {
             None => body,
             Some(_) => Body::Part {
                 next: self.next,
                 end: if self.full { end } else { 0 },
+                left_out,
                 body: Box::new(body),
             },
         }
@@ -225,8 +227,8 @@ impl Names {
 }
 
 /// Most parts in a row that may send the host back to the start: twice what
-/// entering the module children of a full table takes.
-const STARTS: usize = 2 * (1 << 16) / PART_ENTRIES;
+/// entering 262,144 module children takes, more than a kernel's table holds.
+const STARTS: usize = 2 * (1 << 18) / PART_ENTRIES;
 
 /// How far the host's reading of a listing is.
 #[derive(Debug, Default)]

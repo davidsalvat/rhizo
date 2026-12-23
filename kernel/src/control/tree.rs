@@ -269,10 +269,7 @@ impl Server {
         // and a cell enters it as a module child in the operation that drew
         // its number, never later: those up to `adopted` were looked at.
         let tree = self.host.tree();
-        let mut new = tree
-            .iter()
-            .filter(|n| n.id() > self.adopted && n.is_module())
-            .peekable();
+        let mut new = tree.modules_after(self.adopted, None).peekable();
         if new.peek().is_none() {
             return Ok(None);
         }
@@ -282,7 +279,7 @@ impl Server {
         let mut batch = Vec::new();
         for n in new.take(most) {
             batch.try_reserve(1).map_err(|_| Error::NoMemory)?;
-            batch.push((n.id(), None));
+            batch.push((n, None));
         }
         let root = |cell| tree.root_of(cell).unwrap_or(0);
         let mut names = Names::new(batch.iter().flat_map(|&(c, _)| [c, root(c)]))?;
@@ -308,6 +305,12 @@ impl Server {
             self.add(image, cell, root);
         }
         Ok(Some(entered))
+    }
+
+    /// Module children not in the table, as memory had no room for them; of
+    /// the subtree of kernel cell `top` only, if given.
+    pub(super) fn left_out(&self, top: Option<u32>) -> u32 {
+        self.host.tree().modules_after(self.adopted, top).count() as u32
     }
 
     /// Finds the host's numbers of `names`, in one pass over the table.
@@ -338,7 +341,7 @@ impl Server {
         for t in part.rows.iter_mut().filter_map(|r| r.tree.as_mut()) {
             (t.parent, t.root) = (names.host(t.parent), names.host(t.root));
         }
-        Ok(part.body(self.next))
+        Ok(part.body(self.next, self.left_out(top)))
     }
 
     /// Where a placement puts a cell: its parent in the tree and its spec,

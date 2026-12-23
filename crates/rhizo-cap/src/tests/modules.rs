@@ -392,6 +392,27 @@ fn agent_tree() -> Tree {
 /// Design D3: the module budget is carved from the agent's limits when it
 /// is given, module children are carved from it alone, and an ended
 /// module gives its part back.
+/// The module children above a number, as the host's table enters them: no
+/// other child, none that ended, and those of one subtree if asked.
+#[test]
+fn module_children_after_a_number() {
+    let mut t = agent_tree();
+    let module = || spec(limits(64 * MIB, 0));
+    t.add_module(2, 1, module(), Actor::Cell(1)).unwrap();
+    t.add_child(3, 1, module(), Actor::Cell(1), &no_use)
+        .unwrap();
+    t.add_module(4, 1, module(), Actor::Cell(1)).unwrap();
+    t.add_module(6, 1, module(), Actor::Cell(1)).unwrap();
+    let after = |t: &Tree, id, top| t.modules_after(id, top).collect::<Vec<_>>();
+    assert_eq!(after(&t, 0, None), [2, 4, 6]);
+    assert_eq!(after(&t, 2, None), [4, 6]);
+    assert_eq!(after(&t, 2, Some(1)), [4, 6]);
+    assert_eq!(after(&t, 0, Some(3)), []);
+    t.end(4, &mut super::fresh()).unwrap();
+    assert_eq!(after(&t, 2, None), [6]);
+    assert_eq!(after(&t, 6, None), []);
+}
+
 #[test]
 fn module_children_carve_from_the_module_budget() {
     let mut t = agent_tree();

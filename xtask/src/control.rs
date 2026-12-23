@@ -4522,7 +4522,13 @@ fn long_lists(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<String>
             from: progress.from,
             request: Box::new(Request::List),
         };
-        let Body::Part { next, end, body } = ask(&mut stream, parts, &request, None)?? else {
+        let Body::Part {
+            next,
+            end,
+            left_out: 0,
+            body,
+        } = ask(&mut stream, parts, &request, None)??
+        else {
             return Err("a scoped part is no part".into());
         };
         let Body::List(part) = *body else {

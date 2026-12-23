@@ -2050,6 +2050,9 @@ pub enum Body {
         next: u32,
         /// Above every number there is, or 0 when nothing is left.
         end: u32,
+        /// Module children the listing leaves out: memory had no room to
+        /// enter them in the kernel's table.
+        left_out: u32,
         body: alloc::boxed::Box<Body>,
     },
 }
@@ -2168,8 +2171,13 @@ impl Body {
                 });
             }
             // Version 7 has none: its decoder refuses the tag.
-            Body::Part { next, end, body } => {
-                w.u8(12).u32(*next).u32(*end);
+            Body::Part {
+                next,
+                end,
+                left_out,
+                body,
+            } => {
+                w.u8(12).u32(*next).u32(*end).u32(*left_out);
                 body.write(w);
             }
         }
@@ -2282,7 +2290,7 @@ impl Body {
                 })
             })?),
             12 if outer => {
-                let (next, end) = (r.u32()?, r.u32()?);
+                let (next, end, left_out) = (r.u32()?, r.u32()?, r.u32()?);
                 let body = Self::read(r, false)?;
                 if !matches!(body, Body::List(_) | Body::Grants(_) | Body::Approvals(_)) {
                     return Err(Error::Malformed);
@@ -2290,6 +2298,7 @@ impl Body {
                 Body::Part {
                     next,
                     end,
+                    left_out,
                     body: alloc::boxed::Box::new(body),
                 }
             }
