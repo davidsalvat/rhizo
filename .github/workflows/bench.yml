@@ -15,39 +15,14 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup
-        with:
-          qemu: qemu-system-x86
       - name: Measure
         run: |
-          {
-            grep -m1 'model name' /proc/cpuinfo
-            t=x86_64-unknown-none
-            rustup target add $t
-            cargo xtask --arch x86_64 build --release >/dev/null 2>&1 || true
-            export RHIZO_CELLS_DIR=$PWD/target/cells/$t/release CARGO_TARGET_DIR=$PWD/target
-            sep=$(printf '\037'); base="-C${sep}relocation-model=static"
-            build() {
-              touch kernel/build.rs kernel/src/main.rs
-              CARGO_ENCODED_RUSTFLAGS="$2" cargo build -p rhizo-kernel --target $t --release --features bench-cell >build.txt 2>&1 || tail -5 build.txt
-              cp target/$t/release/rhizo-kernel k-$1
-            }
-            build today "$base"
-            build tables "$base$sep-Cjump-tables=no"
-            objdump -d --no-show-raw-insn k-today > d.txt
-            python3 -I tools-probe/direct_calls.py k-today d.txt k-direct && chmod +x k-direct
-            objdump -d --no-show-raw-insn k-tables > d.txt
-            python3 -I tools-probe/direct_calls.py k-tables d.txt k-notables && chmod +x k-notables
-            build retpoline "$base$sep-Cjump-tables=no$sep-Ctarget-feature=+retpoline"
-            for k in today direct notables retpoline; do echo "INDIRECT $k $(objdump -d --no-show-raw-insn k-$k | grep -cE '(call|jmp) +\*')"; done
-            for round in 1 2 3; do
-              for k in today direct notables retpoline; do
-                echo "KERNEL $k round=$round"
-                timeout 200 sudo qemu-system-x86_64 -M microvm,rtc=off,pit=off,pic=off,isa-serial=on -cpu max -smp 1 -m 512M -nodefaults -no-user-config -display none -no-reboot -accel kvm -device isa-debug-exit,iobase=0xf4,iosize=0x04 -debugcon stdio -serial none -kernel k-$k -append 'console=e9 exit=debug-exit' </dev/null | grep -a '^rhizo-\(cell\|kpti\|fork\|shares\|net\|snapshot\|workload\) \|each_call=none\|panic' || true
-              done
-            done
-          } 2>&1 | tee probe.txt
-          echo "::notice title=probe::$(sed -e 's/%/%25/g' probe.txt | cut -c1-260 | tr '\n' '|')"
+          grep -m1 'model name' /proc/cpuinfo
+          grep -m1 hypervisor -c /proc/cpuinfo
+          grep . /sys/devices/system/cpu/vulnerabilities/spectre_v2
+          sudo dmesg | grep -i 'hypervisor detected' || true
+          gcc -o cpuid tools-probe/cpuid.c && sudo ./cpuid
+          gcc -o raw tools-probe/raw.c && ./raw
