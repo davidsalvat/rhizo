@@ -132,13 +132,17 @@ the rule changes for every cell, module child or not:
 where it was used, and it goes on with what is left.** For the cell and
 each of its descendants, having used `u` itself:
 
-- its own limit falls by `u`, and so does that of each cell above it, up to
-  the old root: `Tree::spend(cell, u)`, the rule of D1 one cell lower. A
+- its own limit falls by `u`, up to what the cell may use itself (its limit
+  less what is reserved from it), and so does that of each cell above it, up
+  to the old root: `Tree::spend(cell, u)`, the rule of D1 one cell lower. A
   module budget on the way falls too;
+- what is left of `u`, time past its limit, is spent by its parent as at a
+  cell's end (below);
 - its count starts again from zero.
 
 Then the move is the one of today, with the smaller limits. What each cell
-may still use does not change, in the subtree or above it. The old parent
+may still use does not change, in the subtree or above it, but for the
+parent of a cell that went past its limit. The old parent
 gets back only the rest of the reservation; the new one reserves that rest
 and pays only for what is used under it. At the root of a domain nobody
 above pays, and the limit falls all the same.
@@ -155,8 +159,34 @@ use itself, so its limit falls to what its children reserve, and to zero
 without any. Zero is a limit, not the lack of one (that is `u64::MAX`), and
 no move turns one into the other. The move is not refused, as the tree
 refuses nothing to a cell whose time is over: the cell ends after its next
-slice, as it would have without the move. What it used past its limit is
-paid by its old parent, as at its end (D1).
+slice, as it would have without the move.
+
+**Time past the limit.** A cell can have used `e` more than its limit let
+it: at most one slice for each CPU that ran its threads, or more if its
+limit was lowered below what it had used. No reservation covers `e`, so it
+comes out of what its parent may use itself, whose limit and those above it
+fall by `e` as well: here a parent does lose something it could still use.
+It is what happens at a cell's end today. The parent loses at most all it
+may use itself. If `e` is more than that, the rest is lost, as in D1: it is
+never taken from another child's reservation nor from the cells above. A
+parent left with nothing ends after its own next slice.
+
+**The exact sums.** For each cell, let `own` be its limit less what is
+reserved from it, and `u` its count. For each cell `c` of the subtree,
+`e(c) = u(c) - min(u(c), own(c))`. For each cell `p`, let `E(p)` be the sum
+of `e` over its children in the subtree that moves. Then after the spending
+and before the move, with `f(p) = own(p) - min(u(p), own(p))` in the
+subtree and `f(p) = own(p)` above it:
+
+- `own(p)` is `f(p) - min(f(p), E(p))`;
+- the limit of `p` is that plus what is reserved from it, each reservation
+  being its child's new limit (a module budget: less what its module
+  children spent);
+- a limit or budget without a bound stays without one.
+
+The order in which the cells are looked at does not matter: a cell's
+spending changes `own` only for itself, and its excess only for its parent.
+All own counts are spent first and then all excesses.
 
 **All or nothing.** `plan_reparent` gets the counts, checks the new parent
 with the limits as they will be, and changes nothing. `make`, which cannot

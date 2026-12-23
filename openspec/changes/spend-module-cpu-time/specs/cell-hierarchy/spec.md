@@ -4,8 +4,10 @@
 When a cell is moved to another parent or made a root on request, the CPU
 time that it and its descendants used so far SHALL leave their limits and
 those of the cells that were above them, and their use SHALL count from
-zero in the new place. What each cell may still use SHALL not change. A
-move that is refused SHALL change no limit and no count.
+zero in the new place. What each cell may still use SHALL not change, with
+one exception: time a cell used past its limit SHALL come out of what its
+parent may use itself, as at a cell's end, and no further than that. A move
+that is refused SHALL change no limit and no count.
 
 #### Scenario: Moved and ended
 - **WHEN** the host moves a cell that used CPU time, with a child that did too, from one parent to another, where both use more and end
@@ -18,6 +20,10 @@ move that is refused SHALL change no limit and no count.
 #### Scenario: Nothing left
 - **WHEN** a cell whose CPU time limit was lowered to no more than what it had used is moved before its next slice ends
 - **THEN** its limit is zero, not unlimited, and it ends after its next slice
+
+#### Scenario: Past the limit
+- **WHEN** a cell that used 10 ms more than its limit is moved away from a parent that may still use 50 ms itself, and another from a parent that may still use 4 ms
+- **THEN** the first parent may use 40 ms and the second nothing, and no other cell may use less
 
 #### Scenario: Moved while suspended
 - **WHEN** a suspended cell is moved and then resumed
