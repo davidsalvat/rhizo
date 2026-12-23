@@ -385,9 +385,13 @@ pub struct Ended {
     /// The descendants that ended with the cell (those whose policy was
     /// to cascade, below cells that ended), newest first.
     pub gone: Vec<u32>,
-    /// The cells that became roots, with their subtrees (each in a new
-    /// domain, numbered again).
+    /// The cells kept, with their subtrees: each a root now, in a new
+    /// domain and numbered again, or a child of the nearest living
+    /// ancestor with a CPU cap or an exclusive CPU set, in its domain.
     pub promoted: Vec<u32>,
+    /// The cells that were to be kept and ended (their subtrees are in
+    /// `gone`), with why.
+    pub unfit: Vec<(u32, &'static str)>,
 }
 
 /// A move or a narrowing of a subtree, checked whole and not yet made
@@ -419,10 +423,15 @@ pub struct Change {
 struct Move {
     to: u32,
     by: Actor,
+    /// When it was planned, for the deadline a promoted cell keeps.
+    now: u64,
     /// The top's depth there.
     depth: u8,
     /// The domain it joins, if it leaves its own.
     domain: Option<u32>,
+    /// Promoted at a cell's request: its root, and the policies of both
+    /// with their parts of the root's weight.
+    split: Option<(u32, Arc<Policy>, Arc<Policy>)>,
 }
 
 impl Change {
@@ -650,6 +659,10 @@ pub type Fresh<'a> = &'a mut dyn FnMut() -> u32;
 /// What a cell uses itself, as limits (descendants: 0).
 pub type Usage<'a> = &'a dyn Fn(u32) -> Limits;
 
+/// The whole of a domain's CPU time ([`Tree::part`]): parts are rounded up,
+/// an error far below what the least weight takes.
+const WHOLE: u128 = 1 << 64;
+
 impl Tree {
     pub fn new() -> Self {
         Self {
@@ -776,6 +789,16 @@ impl Tree {
         self.nodes.iter().filter(|n| n.depth != GONE)
     }
 
+    /// The module children numbered above `id`, in the order of their
+    /// numbers; of the subtree of cell `top` only, if given.
+    pub fn modules_after(&self, id: u32, top: Option<u32>) -> impl Iterator<Item = u32> + '_ {
+        let first = self.nodes.partition_point(|n| n.id <= id);
+        let after = self.nodes[first..].iter().filter(|n| n.depth != GONE);
+        after
+            .filter(move |n| n.module && top.is_none_or(|t| self.is_ancestor(t, n.id)))
+            .map(|n| n.id)
+    }
+
     /// The children of cell `id`, newest first ([`HOST`]: the roots).
     pub fn children(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
         let host = (id == HOST).then(|| self.iter().filter(|n| n.is_root()).map(|n| n.id));
@@ -887,7 +910,7 @@ impl Tree {
     /// comes from a module budget, so it never leaves it by promotion,
     /// which would take its charge out of limits that hold that budget
     /// whole.
-    fn in_module(&self, mut id: u32) -> bool {
+    pub fn in_module(&self, mut id: u32) -> bool {
         while let Some(n) = self.get(id) {
             if n.module {
                 return true;
@@ -1487,9 +1510,10 @@ impl Tree {
     /// hold the subtree. The subtree's egress and ceiling become their
     /// intersection with the new parent's. A cell made a root at a cell's
     /// request takes its reservation out of every ancestor's limits for
-    /// good, so promotion creates nothing; at the host's request the old
-    /// parent gets it back. A subtree that changes domain is numbered
-    /// again in it, its top cell first. Only the host moves a module child,
+    /// good, so promotion creates nothing, and keeps the earliest deadline
+    /// of its ancestors at `now` (design D2 of `bound-promotion`); at the
+    /// host's request the old parent gets the reservation back. A subtree
+    /// that changes domain is numbered again in it, its top cell first. Only the host moves a module child,
     /// which then is one no more; the cell's module policy must be within
     /// its new parent's (design D3 of `add-cell-modules`).
     pub fn reparent(
@@ -1498,9 +1522,10 @@ impl Tree {
         to: u32,
         by: Actor,
         usage: Usage,
+        now: u64,
         fresh: Fresh,
     ) -> Result<(), Error> {
-        let change = self.plan_reparent(id, to, by, usage, fresh)?;
+        let change = self.plan_reparent(id, to, by, usage, now, fresh)?;
         self.make(change);
         Ok(())
     }
@@ -1514,11 +1539,12 @@ impl Tree {
         to: u32,
         by: Actor,
         usage: Usage,
+        now: u64,
         fresh: Fresh,
     ) -> Result<Change, Error> {
         if to == HOST {
             reserve(&mut self.domains, 1)?; // room for its new domain
-            self.extras_room(1)?; // and for its budget, if promoted
+            reserve(&mut self.extras, 1)?; // and its budget, deadline and lender
         }
         let n = self.get(id).ok_or(Error::NotFound)?;
         if !self.controls(by, id)
@@ -1547,6 +1573,23 @@ impl Tree {
         }
         if n.parent == to {
             return Ok(Change::none(id));
+        }
+        // Out of a cap or an exclusive set, it would run beside it (design
+        // D3 and D4 of `bound-promotion`).
+        if to == HOST && by != Actor::Host && self.cpu_holder(n.parent).is_some() {
+            return Err(Error::Denied);
+        }
+        // Promoted at a cell's request, it takes its part of its root's
+        // weight (design D5 of `bound-promotion`).
+        let mut split = None;
+        if to == HOST && by != Actor::Host {
+            let root = self.root_of(id).expect("a cell's root");
+            let w = self.weight_part(id);
+            if w == 0 {
+                return Err(Error::Budget);
+            }
+            let rest = self.node(root).weight() - w;
+            split = Some((root, self.weighing(id, w)?, self.weighing(root, rest)?));
         }
         let sub = self.subtree(id)?;
         let depth = if to == HOST {
@@ -1603,8 +1646,10 @@ impl Tree {
             moved: Some(Move {
                 to,
                 by,
+                now,
                 depth,
                 domain,
+                split,
             }),
             cpus: None,
         })
@@ -1643,15 +1688,25 @@ impl Tree {
         if let Some(Move {
             to,
             by,
+            now,
             depth,
             domain,
+            split,
         }) = moved
         {
             let n = self.node(top);
             let (old, charge, was) = (n.parent, n.limits.charge(), unreserved(n));
             if to == HOST && old != HOST && matches!(by, Actor::Cell(_)) {
-                self.release(old, charge);
-                self.net_promote(top);
+                self.release(old, HOST, charge);
+                self.net_promote(top, HOST);
+                self.keep_deadline(top, HOST, now);
+            }
+            if let Some((root, policy, rest)) = split {
+                self.node_mut(top).policy = policy;
+                self.node_mut(root).policy = rest;
+                self.lend(top, root);
+            } else {
+                self.lend(top, HOST); // the host moved it: owed to nobody
             }
             self.unlink(top);
             let shift = i16::from(depth) - i16::from(self.node(top).depth);
@@ -1677,15 +1732,111 @@ impl Tree {
         sub
     }
 
-    /// Takes `charge` out of the limits of `from` and every ancestor of it
-    /// for good (a promotion at a cell's request, design D2), keeping each
-    /// one's free budget.
-    fn release(&mut self, from: u32, charge: Limits) {
-        let mut at = from;
+    /// What cell `id`'s subtree takes of its living root's weight when it
+    /// is promoted: its [`part`](Self::part) of it, rounded down.
+    fn weight_part(&self, id: u32) -> u16 {
+        let root = self.root_of(id).expect("a cell's root");
+        let part = self.part(id, &mut None);
+        (u128::from(self.node(root).weight()) * part / WHOLE) as u16
+    }
+
+    /// The part of its domain's CPU time cell `id`'s subtree has, of
+    /// [`WHOLE`]: each cell's is shared by it and its children by weight (as
+    /// `rhizo_sched::fair::flatten` does). `last` keeps the parent looked at
+    /// last, with its part and the weight it shares, for the next of its
+    /// children.
+    fn part(&self, id: u32, last: &mut Option<(u32, u128, u128)>) -> u128 {
+        let weight = |id: u32| u128::from(self.node(id).weight());
+        let shared = |id: u32| weight(id) + self.children(id).map(weight).sum::<u128>();
+        let parent = self.node(id).parent;
+        let (_, part, sum) = match *last {
+            Some(l) if l.0 == parent => l,
+            _ => {
+                // The path from the root down to the parent.
+                let mut path = [HOST; DEPTH_MAX as usize];
+                let (mut at, mut depth) = (parent, 0);
+                while at != HOST {
+                    path[depth] = at;
+                    (at, depth) = (self.node(at).parent, depth + 1);
+                }
+                let mut part = WHOLE;
+                for pair in path[..depth].windows(2).rev() {
+                    part = (part * weight(pair[0])).div_ceil(shared(pair[1]));
+                }
+                *last.insert((parent, part, shared(parent)))
+            }
+        };
+        (part * weight(id)).div_ceil(sum)
+    }
+
+    /// Cell `id`'s policies with weight `weight`.
+    fn weighing(&self, id: u32, weight: u16) -> Result<Arc<Policy>, Error> {
+        self.shared(Policy {
+            weight,
+            ..Policy::clone(&self.node(id).policy)
+        })
+    }
+
+    /// Root `id` ends: the weight it still has and gives nobody, `left`,
+    /// goes back to the root it was taken from, if it lives and is one, and
+    /// what was taken from `id` is owed to that one from now on (design D5
+    /// of `bound-promotion`). Without memory for it the weight is lost: it
+    /// never grows.
+    fn give_back(&mut self, id: u32, left: u16) {
+        if self.extras.is_empty() {
+            return; // nothing was promoted
+        }
+        let lender = self.owe_to_lender(id);
+        if let Some(l) = self.get(lender)
+            && l.is_root()
+            && let Ok(p) = self.weighing(lender, l.weight().saturating_add(left).min(WEIGHT_MAX))
+        {
+            self.node_mut(lender).policy = p;
+        }
+    }
+
+    /// The nearest of `at` and its ancestors with a CPU cap or an exclusive
+    /// CPU set, which its subtree does not leave by promotion.
+    pub fn cpu_holder(&self, mut at: u32) -> Option<u32> {
         while at != HOST {
+            let n = self.node(at);
+            if n.cpu_max() != u32::MAX || n.cpus() != 0 {
+                return Some(at);
+            }
+            at = n.parent;
+        }
+        None
+    }
+
+    /// Takes `charge` out of the limits of `from` and every ancestor of it
+    /// below `to` for good (a promotion, design D2), keeping each one's
+    /// free budget.
+    fn release(&mut self, from: u32, to: u32, charge: Limits) {
+        let mut at = from;
+        while at != to {
             let n = self.node_mut(at);
             n.limits = n.limits.left(charge);
             at = n.parent;
+        }
+    }
+
+    /// `ns` of CPU time, used by children of cell `id` that ended, are
+    /// spent: they leave its limit and those of its ancestors for good, each
+    /// one's free budget as it was with the children alive. At most what
+    /// `id` may still use itself: a child can end a time slice past its
+    /// limit. A module budget is counted whole in the limits above it, so
+    /// nothing changes above a module child.
+    pub fn spend(&mut self, id: u32, ns: u64) {
+        let Some(own) = self.own(id) else { return };
+        let spent = Limits {
+            cpu_ns: ns.min(own.cpu_ns),
+            ..Limits::ZERO
+        };
+        let mut at = id;
+        while at != HOST {
+            let n = self.node_mut(at);
+            n.limits = n.limits.left(spent);
+            at = if n.module { HOST } else { n.parent };
         }
     }
 
@@ -1707,20 +1858,72 @@ impl Tree {
         }
     }
 
+    /// The CPU cap each of the cells `kept` gets when the cells `gone` above
+    /// them end (design D3 of `bound-promotion`): the smaller of its own
+    /// and its even part of every cap that ends above it.
+    fn caps_left(&self, gone: &[u32], kept: &[u32]) -> Result<Vec<u32>, Error> {
+        let mut caps = Vec::new();
+        reserve(&mut caps, kept.len())?;
+        caps.extend(kept.iter().map(|&p| self.node(p).cpu_max()));
+        // The capped cells that end and how many are kept below each.
+        let mut capped = Vec::new();
+        for &g in gone {
+            if self.node(g).cpu_max() != u32::MAX {
+                reserve(&mut capped, 1)?;
+                capped.push((g, 0u32));
+            }
+        }
+        if capped.is_empty() {
+            return Ok(caps);
+        }
+        capped.sort_unstable();
+        let find = |capped: &[(u32, u32)], g: u32| capped.binary_search_by_key(&g, |c| c.0).ok();
+        let end = self.node(gone[0]).parent;
+        for &p in kept {
+            let mut at = self.node(p).parent;
+            while at != end {
+                if let Some(i) = find(&capped, at) {
+                    capped[i].1 += 1;
+                }
+                at = self.node(at).parent;
+            }
+        }
+        for (cap, &p) in caps.iter_mut().zip(kept) {
+            let mut at = self.node(p).parent;
+            while at != end {
+                if let Some(i) = find(&capped, at) {
+                    *cap = (*cap).min(self.node(at).cpu_max() / capped[i].1);
+                }
+                at = self.node(at).parent;
+            }
+        }
+        Ok(caps)
+    }
+
     /// Ends cell `id` (design D3): each child whose policy is `Promote`
-    /// becomes a root (its reservation leaving the surviving ancestors'
-    /// limits, as a promotion at a cell's request), every other descendant
-    /// ends with it, and the parent gets the reservation back. CPU time the
-    /// cells used is spent for the whole subtree: the kernel counts it as
-    /// the parent's own use ([`Ended::gone`] names whose).
-    pub fn end(&mut self, id: u32, fresh: Fresh) -> Result<Ended, Error> {
+    /// goes under the nearest living ancestor with a CPU cap or an
+    /// exclusive CPU set (design D3 and D4 of `bound-promotion`), or ends
+    /// if it has no room there or no part of an ended cap; with no such
+    /// ancestor it becomes a root (its reservation leaving the surviving
+    /// ancestors' limits and their deadlines kept, as a promotion at a
+    /// cell's request at `now`), every other descendant ends with it, and the parent
+    /// gets the reservation back. CPU time the cells used is spent for the
+    /// whole subtree: the kernel takes it out of the parent's limit
+    /// ([`spend`](Self::spend); [`Ended::gone`] names whose).
+    pub fn end(&mut self, id: u32, now: u64, fresh: Fresh) -> Result<Ended, Error> {
         let n = self.get(id).ok_or(Error::NotFound)?;
         if n.children == 0 {
             let domain = n.domain;
+            let given = n.is_root().then(|| n.weight());
             self.unreserved -= u32::from(unreserved(n));
+            if !self.extras.is_empty() {
+                if let Some(weight) = given {
+                    self.give_back(id, weight);
+                }
+                self.drop_extras(&[id]);
+            }
             self.unlink(id);
             self.leave(domain);
-            self.drop_extras(&[id]);
             let i = self.index(id).expect("a cell of the tree");
             if self.nodes.len() - i > NEAR {
                 self.bury(i);
@@ -1752,42 +1955,159 @@ impl Tree {
         for &p in &ended.promoted {
             subs.push(self.subtree(p)?);
         }
-        reserve(&mut self.domains, ended.promoted.len())?;
-        self.extras_room(ended.promoted.len())?;
-        let domains: Vec<u32> = {
-            let mut d = Vec::new();
-            reserve(&mut d, ended.promoted.len())?;
-            d.extend(ended.promoted.iter().map(|_| fresh()));
-            d
-        };
-        // Nothing fails from here.
+        // Where they go, and what they get of the caps that end.
         let parent = self.node(id).parent;
+        let to = self.cpu_holder(parent).unwrap_or(HOST);
+        let mut caps = self.caps_left(&ended.gone, &ended.promoted)?;
+        // As roots, they take their parts of their root's weight: of the
+        // domain's CPU time, or once the root itself ends and uses none, of
+        // what those kept had of it.
+        let root = self.root_of(id).expect("a cell's root");
+        let left = self.node(root).weight();
+        let mut parts = Vec::new();
+        reserve(&mut parts, ended.promoted.len())?;
+        let mut last = None;
+        parts.extend(
+            ended
+                .promoted
+                .iter()
+                .zip(&caps)
+                .map(|(&p, &cap)| match (to, cap) {
+                    (HOST, 1..) => self.part(p, &mut last),
+                    _ => 0,
+                }),
+        );
+        let whole = match root == id {
+            true => parts.iter().sum::<u128>().max(1),
+            false => WHOLE,
+        };
+        let mut weights = Vec::new();
+        reserve(&mut weights, ended.promoted.len())?;
+        // A hair more, so that what the parts were rounded up by takes no
+        // unit from another; all the hairs together are far below one.
+        let hair = whole >> 32;
+        weights.extend(
+            ended
+                .promoted
+                .iter()
+                .zip(&parts)
+                .map(|(&p, &part)| match to {
+                    HOST => ((u128::from(left) * part + hair) / whole) as u16,
+                    _ => self.node(p).weight(),
+                }),
+        );
+        let mut room = match to {
+            HOST => usize::MAX,
+            _ => usize::from(CHILDREN_MAX - self.node(to).children) + usize::from(to == parent),
+        };
+        // Those that fit move to the front, in one pass: an ending cell
+        // can leave tens of thousands that do not.
+        let mut fit = 0;
+        for k in 0..ended.promoted.len() {
+            let why = match (caps[k], weights[k], room) {
+                (0, ..) => "no part left of a CPU cap",
+                (_, 0, _) => "no part left of a CPU weight",
+                (.., 0) => "no room under its capped ancestor",
+                _ => {
+                    ended.promoted.swap(fit, k);
+                    subs.swap(fit, k);
+                    caps.swap(fit, k);
+                    weights.swap(fit, k);
+                    (fit, room) = (fit + 1, room - 1);
+                    continue;
+                }
+            };
+            reserve(&mut ended.unfit, 1)?;
+            reserve(&mut ended.gone, subs[k].len())?;
+            ended.unfit.push((ended.promoted[k], why));
+            ended.gone.extend_from_slice(&subs[k]);
+        }
+        ended.promoted.truncate(fit);
+        subs.truncate(fit);
+        caps.truncate(fit);
+        weights.truncate(fit);
+        let mut narrowed = Vec::new();
+        for ((sub, &cap), &weight) in subs.iter().zip(&caps).zip(&weights) {
+            for &c in sub {
+                let p = &self.node(c).policy;
+                let weight = if c == sub[0] { weight } else { p.weight };
+                if p.cpu_max > cap || p.weight != weight {
+                    reserve(&mut narrowed, 1)?;
+                    let policy = Policy {
+                        cpu_max: cap.min(p.cpu_max),
+                        weight,
+                        ..Policy::clone(p)
+                    };
+                    narrowed.push((c, self.shared(policy)?));
+                }
+            }
+        }
+        self.extras_room(ended.promoted.len())?;
+        // Whom the weight of new roots is taken from: the root above them,
+        // or once it ends too, the one it owed its own.
+        let mut lender = HOST;
+        let mut domains = Vec::new();
+        if to == HOST && !ended.promoted.is_empty() {
+            let left = left - weights.iter().sum::<u16>();
+            lender = match root == id {
+                true => self.lender(id),
+                false => {
+                    reserve(&mut narrowed, 1)?;
+                    narrowed.push((root, self.weighing(root, left)?));
+                    root
+                }
+            };
+            if lender != HOST {
+                reserve(&mut self.extras, ended.promoted.len())?;
+            }
+            reserve(&mut self.domains, ended.promoted.len())?;
+            reserve(&mut domains, ended.promoted.len())?;
+            domains.extend(ended.promoted.iter().map(|_| fresh()));
+        }
+        // Nothing fails from here.
+        for (c, policy) in narrowed {
+            self.node_mut(c).policy = policy;
+        }
         // Ended, a root without a memory limit leaves the table's count;
         // promoted, a cell under a reserved root joins it if it has none.
         self.unreserved -= u32::from(unreserved(self.node(id)));
         for (k, &p) in ended.promoted.iter().enumerate() {
             let charge = self.node(p).limits.charge();
-            if parent != HOST {
-                self.release(parent, charge);
+            self.release(parent, to, charge);
+            self.net_promote(p, to);
+            self.keep_deadline(p, to, now);
+            if to == HOST {
+                self.lend(p, lender);
             }
-            self.net_promote(p);
             self.unlink(p);
-            let shift = self.node(p).depth - 1;
+            let depth = match to {
+                HOST => 1,
+                _ => self.node(to).depth + 1,
+            };
+            let shift = self.node(p).depth - depth;
             for &c in &subs[k] {
                 self.node_mut(c).depth -= shift;
             }
-            self.renumber(&subs[k], domains[k], true);
+            match to {
+                HOST => self.renumber(&subs[k], domains[k], true),
+                _ => self.link(p, to),
+            }
             self.unreserved += u32::from(unreserved(self.node(p)));
+        }
+        if root == id {
+            self.give_back(id, left - weights.iter().sum::<u16>());
         }
         self.unlink(id);
         for k in 0..ended.gone.len() {
             let domain = self.node(ended.gone[k]).domain;
             self.leave(domain);
         }
-        self.nodes.retain(|n| !ended.gone.contains(&n.id));
-        self.drop_extras(&ended.gone);
-        ended.gone.swap_remove(0); // the cell itself
         ended.gone.sort_unstable_by(|a, b| b.cmp(a));
+        let gone = |c: u32| ended.gone.binary_search_by(|g| c.cmp(g));
+        self.nodes.retain(|n| gone(n.id).is_err());
+        let own = gone(id).expect("the cell itself");
+        self.drop_extras(&ended.gone);
+        ended.gone.remove(own);
         Ok(ended)
     }
 

@@ -389,6 +389,27 @@ fn agent_tree() -> Tree {
     t
 }
 
+/// The module children above a number, as the host's table enters them: no
+/// other child, none that ended, and those of one subtree if asked.
+#[test]
+fn module_children_after_a_number() {
+    let mut t = agent_tree();
+    let module = || spec(limits(64 * MIB, 0));
+    t.add_module(2, 1, module(), Actor::Cell(1)).unwrap();
+    t.add_child(3, 1, module(), Actor::Cell(1), &no_use)
+        .unwrap();
+    t.add_module(4, 1, module(), Actor::Cell(1)).unwrap();
+    t.add_module(6, 1, module(), Actor::Cell(1)).unwrap();
+    let after = |t: &Tree, id, top| t.modules_after(id, top).collect::<Vec<_>>();
+    assert_eq!(after(&t, 0, None), [2, 4, 6]);
+    assert_eq!(after(&t, 2, None), [4, 6]);
+    assert_eq!(after(&t, 2, Some(1)), [4, 6]);
+    assert_eq!(after(&t, 0, Some(3)), []);
+    t.end(4, 0, &mut super::fresh()).unwrap();
+    assert_eq!(after(&t, 2, None), [6]);
+    assert_eq!(after(&t, 6, None), []);
+}
+
 /// Design D3: the module budget is carved from the agent's limits when it
 /// is given, module children are carved from it alone, and an ended
 /// module gives its part back.
@@ -430,7 +451,7 @@ fn module_children_carve_from_the_module_budget() {
         Err(Error::Budget),
         "four modules at once"
     );
-    t.end(2, &mut || 100).unwrap();
+    t.end(2, 0, &mut || 100).unwrap();
     assert_eq!(t.modules_left(1).unwrap().memory, 384 * MIB);
     t.add_module(7, 1, module(1), Actor::Cell(1)).unwrap();
     // A module child's own limits change within what is left.
@@ -500,16 +521,17 @@ fn module_children_stay_with_their_agent() {
     }
     let mut fresh = || 100;
     assert_eq!(
-        t.reparent(3, 2, Actor::Cell(1), &no_use, &mut fresh),
+        t.reparent(3, 2, Actor::Cell(1), &no_use, 0, &mut fresh),
         Err(Error::Denied)
     );
     assert_eq!(
-        t.reparent(4, HOST, Actor::Cell(1), &no_use, &mut fresh),
+        t.reparent(4, HOST, Actor::Cell(1), &no_use, 0, &mut fresh),
         Err(Error::Denied)
     );
-    t.reparent(4, 1, Actor::Cell(1), &no_use, &mut fresh)
+    t.reparent(4, 1, Actor::Cell(1), &no_use, 0, &mut fresh)
         .unwrap();
-    t.reparent(3, 2, Actor::Host, &no_use, &mut fresh).unwrap();
+    t.reparent(3, 2, Actor::Host, &no_use, 0, &mut fresh)
+        .unwrap();
     assert!(!t.get(3).unwrap().is_module());
     assert_eq!(t.modules_left(1).unwrap().memory, 768 * MIB);
     assert_eq!(t.check(), Ok(()));

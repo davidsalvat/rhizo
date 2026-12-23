@@ -167,7 +167,8 @@ fn authority_flows_down() {
     assert!(t.controls(Actor::Cell(1), 4) && t.controls(Actor::Cell(2), 4));
     assert!(!t.controls(Actor::Cell(2), 2) && !t.controls(Actor::Cell(2), 1));
     assert!(!t.controls(Actor::Cell(2), 3), "a sibling");
-    let r = |t: &mut Tree, id, to, by, f: &mut dyn FnMut() -> u32| t.reparent(id, to, by, &none, f);
+    let r =
+        |t: &mut Tree, id, to, by, f: &mut dyn FnMut() -> u32| t.reparent(id, to, by, &none, 0, f);
     assert_eq!(
         r(&mut t, 2, HOST, Actor::Cell(2), &mut f),
         Err(Error::Denied),
@@ -222,7 +223,8 @@ fn promotion_moves_the_reservation() {
         .unwrap();
     t.add_child(3, 2, spec(limits(4 * MIB, 0)), Actor::Host, &none)
         .unwrap();
-    t.reparent(2, HOST, Actor::Cell(1), &none, &mut f).unwrap();
+    t.reparent(2, HOST, Actor::Cell(1), &none, 0, &mut f)
+        .unwrap();
     let (p, c) = (t.get(1).unwrap(), t.get(2).unwrap());
     assert_eq!(p.limits().memory, 48 * MIB);
     assert_eq!(p.limits().cells, 2);
@@ -261,7 +263,7 @@ fn roots_without_a_reservation_fit_the_room() {
         .unwrap();
     assert_eq!(t.unreserved(), 2, "reserved now");
     t.add_root(7, Spec::default(), 0).unwrap();
-    t.end(4, &mut fresh()).unwrap();
+    t.end(4, 0, &mut fresh()).unwrap();
     t.set_limits(5, Limits::UNLIMITED, Actor::Host, &none)
         .unwrap();
     assert_eq!(t.unreserved(), 3);
@@ -293,11 +295,11 @@ fn reserved_roots_add_up() {
     t.add_child(4, 1, spec(limits(16 * MIB, 1)), Actor::Host, &none)
         .unwrap();
     assert_eq!(t.reserved_roots(), both, "children are carved, not added");
-    t.reparent(4, HOST, Actor::Cell(1), &none, &mut fresh())
+    t.reparent(4, HOST, Actor::Cell(1), &none, 0, &mut fresh())
         .unwrap();
     assert_eq!(t.reserved_roots(), both, "a parent's promotion moves it");
-    t.end(4, &mut fresh()).unwrap();
-    t.end(1, &mut fresh()).unwrap();
+    t.end(4, 0, &mut fresh()).unwrap();
+    t.end(1, 0, &mut fresh()).unwrap();
     assert_eq!(
         t.reserved_roots(),
         Limits {
@@ -315,7 +317,7 @@ fn the_host_promotes_without_shrinking() {
     t.add_root(1, spec(limits(64 * MIB, 4)), 0).unwrap();
     t.add_child(2, 1, spec(limits(16 * MIB, 0)), Actor::Host, &none)
         .unwrap();
-    t.reparent(2, HOST, Actor::Host, &none, &mut fresh())
+    t.reparent(2, HOST, Actor::Host, &none, 0, &mut fresh())
         .unwrap();
     assert_eq!(t.get(1).unwrap().limits().memory, 64 * MIB);
     assert_eq!(t.own(1).unwrap().memory, 64 * MIB);
@@ -338,7 +340,7 @@ fn ending_cascades_or_promotes() {
     };
     t.add_child(5, 2, keep, Actor::Host, &none).unwrap();
     child(&mut t, 6, 5, timed(MIB, 1000, 0)).unwrap();
-    let ended = t.end(2, &mut fresh()).unwrap();
+    let ended = t.end(2, 0, &mut fresh()).unwrap();
     assert_eq!(ended.gone, [4, 3]);
     assert_eq!(ended.promoted, [5]);
     let root = t.get(1).unwrap();
@@ -354,7 +356,7 @@ fn ending_cascades_or_promotes() {
     assert!(p.is_root() && p.pid() == 1 && t.get(6).unwrap().pid() == 2);
     assert_eq!(t.len(), 3);
     t.check().unwrap();
-    assert_eq!(t.end(2, &mut fresh()), Err(Error::NotFound));
+    assert_eq!(t.end(2, 0, &mut fresh()), Err(Error::NotFound));
 }
 
 #[test]
@@ -365,7 +367,7 @@ fn cells_that_left_leave_no_trace() {
     }
     // Ends and resumes among many cells, as the kernel's.
     for id in (1..=80).step_by(2) {
-        t.end(id, &mut fresh()).unwrap();
+        t.end(id, 0, &mut fresh()).unwrap();
         assert!(t.rekey(id + 1, 1000 + id).is_some());
         t.check().unwrap();
     }
@@ -373,7 +375,7 @@ fn cells_that_left_leave_no_trace() {
     assert_eq!(t.iter().count(), 60);
     assert_eq!(t.children(HOST).count(), 60);
     assert!(t.get(79).is_none() && t.get(80).is_none() && t.get(1079).is_some());
-    assert_eq!(t.end(79, &mut fresh()), Err(Error::NotFound));
+    assert_eq!(t.end(79, 0, &mut fresh()), Err(Error::NotFound));
     // Identifiers that just left may come back, as any new cell.
     let (mut a, mut b, mut c) = (t.clone(), t.clone(), t);
     assert_eq!(a.add_root(79, spec(limits(MIB, 0)), 0), Ok(1));
@@ -423,7 +425,7 @@ fn copies_are_siblings_with_new_numbers() {
     t.check().unwrap();
     // The domain outlives the root it began with: numbers go on.
     let mut fresh = 100;
-    t.end(1, &mut || {
+    t.end(1, 0, &mut || {
         fresh += 1;
         fresh
     })
@@ -435,12 +437,12 @@ fn copies_are_siblings_with_new_numbers() {
     t.add_child(11, 7, spec(limits(MIB, 0)), Actor::Host, &none)
         .unwrap();
     assert_eq!(t.get(11).map(|n| (n.domain(), n.pid())), Some((1, 9)));
-    t.reparent(11, HOST, Actor::Host, &none, &mut || 200)
+    t.reparent(11, HOST, Actor::Host, &none, 0, &mut || 200)
         .unwrap();
     assert_eq!(t.get(11).map(|n| (n.domain(), n.pid())), Some((200, 1)));
     t.check().unwrap();
     for id in [7, 8, 10, 11] {
-        t.end(id, &mut || 0).unwrap();
+        t.end(id, 0, &mut || 0).unwrap();
     }
     assert!(t.is_empty());
     t.check().unwrap();
@@ -487,7 +489,8 @@ fn moves_across_domains_are_the_hosts() {
         .unwrap();
     t.set_egress(3, Egress::Full, Egress::Full, Actor::Host)
         .unwrap();
-    t.reparent(3, 1, Actor::Host, &none, &mut fresh()).unwrap();
+    t.reparent(3, 1, Actor::Host, &none, 0, &mut fresh())
+        .unwrap();
     let n = t.get(3).unwrap();
     assert_eq!((n.domain(), n.pid(), n.egress()), (1, 2, &Egress::None));
     assert_eq!(t.reserved(2), Some(Limits::ZERO));
@@ -547,10 +550,11 @@ fn exclusive_sets_stay_with_roots() {
     };
     t.add_root(2, set, 0).unwrap();
     assert_eq!(t.get(2).unwrap().cpus(), 0b1100);
-    t.reparent(2, 1, Actor::Host, &none, &mut fresh()).unwrap();
+    t.reparent(2, 1, Actor::Host, &none, 0, &mut fresh())
+        .unwrap();
     assert_eq!(t.get(2).unwrap().cpus(), 0, "in domain 1 now");
     assert_eq!(t.set_cpus(2, 0b11), Err(Error::Invalid), "not a root");
-    t.reparent(2, HOST, Actor::Host, &none, &mut fresh())
+    t.reparent(2, HOST, Actor::Host, &none, 0, &mut fresh())
         .unwrap();
     assert_eq!(t.get(2).unwrap().cpus(), 0);
     t.set_cpus(2, 0b110).unwrap();
@@ -769,9 +773,9 @@ fn apply(t: &mut Tree, op: &Op, next: &mut u32) -> Result<(), Error> {
         }
         Op::Reparent(c, to, by) => {
             let to = to.map_or(HOST, pick);
-            t.reparent(pick(*c), to, actor(*by), &usage, &mut fresh)
+            t.reparent(pick(*c), to, actor(*by), &usage, 0, &mut fresh)
         }
-        Op::End(c) => t.end(pick(*c), &mut fresh).map(|_| ()),
+        Op::End(c) => t.end(pick(*c), 0, &mut fresh).map(|_| ()),
         Op::SetLimits(c, by, l) => t.set_limits(pick(*c), *l, actor(*by), &usage),
         Op::SetEgress(c, by, e) => t.set_egress(pick(*c), e.clone(), e.clone(), actor(*by)),
         Op::Rekey(c) => {
@@ -948,6 +952,31 @@ proptest! {
     }
 }
 
+/// CPU time ended children used leaves the limits from their parent up, and
+/// what each ancestor may use itself stays as it was; a child that ended a
+/// slice past its limit takes no more than its parent has left.
+#[test]
+fn spent_cpu_time_leaves_every_limit_above() {
+    let mut t = Tree::new();
+    t.add_root(1, spec(timed(64 * MIB, 1000, 8)), 0).unwrap();
+    t.add_child(2, 1, spec(timed(8 * MIB, 500, 4)), Actor::Host, &none)
+        .unwrap();
+    t.add_child(3, 2, spec(timed(MIB, 300, 0)), Actor::Host, &none)
+        .unwrap();
+    t.end(3, 0, &mut || unreachable!()).unwrap();
+    t.spend(2, 120);
+    let cpu = |t: &Tree, id| {
+        (
+            t.get(id).unwrap().limits().cpu_ns,
+            t.own(id).unwrap().cpu_ns,
+        )
+    };
+    assert_eq!((cpu(&t, 1), cpu(&t, 2)), ((880, 500), (380, 380)));
+    t.spend(2, 400);
+    assert_eq!((cpu(&t, 1), cpu(&t, 2)), ((500, 500), (0, 0)));
+    assert_eq!(t.check(), Ok(()));
+}
+
 /// A child placed while avoiding a number never takes it, whatever the
 /// domain's counter says (a copy placed under another parent, design D22).
 #[test]
@@ -984,3 +1013,266 @@ mod channels;
 mod grants;
 mod modules;
 mod waiting;
+
+/// A tree of random caps and policies: cell 1 a root, each other cell under
+/// an earlier one, its cap in thousandths (`None`: none).
+fn capped_tree(cells: &[(usize, Option<u32>, bool)]) -> Tree {
+    let mut t = Tree::new();
+    for (k, &(under, cap, promote)) in cells.iter().enumerate() {
+        let id = k as u32 + 1;
+        let above = t.get((under % k.max(1)) as u32 + 1);
+        // A child's cap is within its parent's, its limits a part of them.
+        let depth = above.map_or(0, |n| n.depth());
+        let most = above.map_or(u32::MAX, |n| n.cpu_max());
+        let parent = above.map(|n| n.id());
+        let s = Spec {
+            cpu_max: cap.map_or(most, |c| c.min(most)),
+            on_parent_end: if promote {
+                OnParentEnd::Promote
+            } else {
+                OnParentEnd::Cascade
+            },
+            ..spec(limits((1 << 40) >> (5 * depth), (1 << 16) >> (4 * depth)))
+        };
+        match parent {
+            // One too deep to have a part of the limits is left out.
+            Some(p) => drop(t.add_child(id, p, s, Actor::Host, &none)),
+            None if k == 0 => drop(t.add_root(id, s, 0)),
+            None => {}
+        }
+    }
+    t.check().unwrap();
+    t
+}
+
+proptest! {
+    /// Over random trees and ends, the CPU caps of what is left of a capped
+    /// subtree never add up to more than its cap.
+    #[test]
+    fn promotion_keeps_the_cap(
+        cells in prop::collection::vec(
+            (0usize..8, prop::option::weighted(0.5, 1u32..1000), prop::bool::weighted(0.7)), 1..20),
+        ends in prop::collection::vec(0usize..20, 1..20),
+    ) {
+        let mut t = capped_tree(&cells);
+        let capped: Vec<(u32, Vec<u32>)> = t
+            .iter()
+            .filter(|n| n.cpu_max() != u32::MAX)
+            .map(|n| (n.cpu_max(), t.subtree(n.id()).unwrap()))
+            .collect();
+        let mut next = 100;
+        for &e in &ends {
+            let ids: Vec<u32> = t.iter().map(|n| n.id()).collect();
+            let Some(&id) = ids.get(e % ids.len().max(1)) else { break };
+            t.end(id, 0, &mut || { next += 1; next }).unwrap();
+            prop_assert_eq!(t.check(), Ok(()));
+            for (cap, sub) in &capped {
+                // The cells left with none of the subtree above them.
+                let tops = sub.iter().filter_map(|&c| t.get(c)).filter(|n| !sub.contains(&n.parent()));
+                let sum: u64 = tops.map(|n| u64::from(n.cpu_max())).sum();
+                prop_assert!(sum <= u64::from(*cap), "{} left of {}", sum, cap);
+            }
+        }
+    }
+}
+
+/// Spec `cell-hierarchy`, "Promotion stays within CPU caps and sets": a
+/// cell's request out of a cap or a set is refused, the host's is not, and
+/// at a parent's end the cell goes under the ancestor that has it, keeping
+/// its domain, number and reservation.
+#[test]
+fn cells_kept_stay_under_a_cap_or_set() {
+    for (cpu_max, cpus) in [(500, 0), (u32::MAX, 0b1100)] {
+        let mut t = Tree::new();
+        let root = Spec {
+            cpu_max,
+            cpus,
+            ..spec(limits(64 * MIB, 8))
+        };
+        t.add_root(1, root, 0).unwrap();
+        let below = Spec {
+            cpu_max,
+            ..spec(limits(32 * MIB, 4))
+        };
+        t.add_child(2, 1, below, Actor::Host, &none).unwrap();
+        let keep = Spec {
+            on_parent_end: OnParentEnd::Promote,
+            cpu_max,
+            ..spec(limits(8 * MIB, 0))
+        };
+        t.add_child(3, 2, keep, Actor::Host, &none).unwrap();
+        let before = t.clone();
+        assert_eq!(
+            t.reparent(3, HOST, Actor::Cell(2), &none, 0, &mut fresh()),
+            Err(Error::Denied)
+        );
+        assert_eq!(t, before);
+        let pid = t.get(3).unwrap().pid();
+        let ended = t.end(2, 0, &mut fresh()).unwrap();
+        assert_eq!((ended.promoted, ended.unfit), (vec![3], vec![]));
+        let n = t.get(3).unwrap();
+        assert_eq!((n.parent(), n.pid(), n.depth()), (1, pid, 2));
+        assert_eq!((n.domain(), n.cpu_max()), (1, cpu_max));
+        let r = t.reserved(1).unwrap();
+        assert_eq!((r.memory, r.cells), (8 * MIB, 1));
+        assert_eq!(t.get(1).unwrap().limits().memory, 64 * MIB);
+        t.check().unwrap();
+        t.reparent(3, HOST, Actor::Host, &none, 0, &mut fresh())
+            .expect("the host is bound by none of it");
+    }
+}
+
+/// The parts of a cap that ends: even and fixed, ending those who would
+/// get nothing.
+#[test]
+fn a_cap_that_ends_is_split() {
+    let tree = |cap, k: u32| {
+        let mut t = Tree::new();
+        let root = Spec {
+            cpu_max: cap,
+            ..spec(limits(64 * MIB, 8))
+        };
+        t.add_root(1, root, 0).unwrap();
+        for id in 2..2 + k {
+            let keep = Spec {
+                on_parent_end: OnParentEnd::Promote,
+                cpu_max: cap,
+                ..spec(limits(MIB, 0))
+            };
+            t.add_child(id, 1, keep, Actor::Host, &none).unwrap();
+        }
+        let ended = t.end(1, 0, &mut fresh()).unwrap();
+        t.check().unwrap();
+        (t, ended)
+    };
+    let (t, _) = tree(500, 2);
+    let caps: Vec<_> = t.iter().map(|n| (n.is_root(), n.cpu_max())).collect();
+    assert_eq!(caps, [(true, 250); 2]);
+    let (t, ended) = tree(2, 3);
+    assert!(t.is_empty() && ended.promoted.is_empty());
+    assert_eq!((ended.unfit.len(), ended.gone.len()), (3, 3));
+}
+
+/// The roots' weights by identifier.
+fn root_weights(t: &Tree) -> Vec<(u32, u16)> {
+    let roots = t.iter().filter(|n| n.is_root());
+    roots.map(|n| (n.id(), n.weight())).collect()
+}
+
+proptest! {
+    /// Over random trees, the roots' weights never add up to more after a
+    /// promotion or an end, and once every promoted cell ended while its
+    /// lender lives, each root has the weight it began with.
+    #[test]
+    fn promotion_splits_the_weight(
+        roots in prop::collection::vec(1u16..=10_000, 1..4),
+        cells in prop::collection::vec((0usize..16, 1u16..=10_000, any::<bool>()), 1..16),
+        promoted in prop::collection::vec((0usize..16, any::<bool>()), 1..16),
+        ends in prop::collection::vec(0usize..16, 16),
+    ) {
+        let mut t = Tree::new();
+        let count = roots.len() as u32;
+        for (k, &weight) in roots.iter().enumerate() {
+            let s = Spec { weight, ..spec(limits(1 << 40, 1 << 16)) };
+            t.add_root(k as u32 + 1, s, 0).unwrap();
+        }
+        for (k, &(under, weight, promote)) in cells.iter().enumerate() {
+            let ids: Vec<&Node> = t.iter().collect();
+            let above = ids[under % ids.len()];
+            let (parent, depth) = (above.id(), above.depth());
+            let on_parent_end = if promote { OnParentEnd::Promote } else { OnParentEnd::Cascade };
+            let l = limits((1 << 40) >> (5 * depth), (1 << 16) >> (4 * depth));
+            let s = Spec { weight, on_parent_end, ..spec(l) };
+            let _ = t.add_child(100 + k as u32, parent, s, Actor::Host, &none);
+        }
+        let began = root_weights(&t);
+        let sum = |t: &Tree| root_weights(t).iter().map(|w| u64::from(w.1)).sum::<u64>();
+        let mut next = 1000;
+        let mut fresh = || { next += 1; next };
+        for &(i, resumed) in &promoted {
+            let inner: Vec<u32> = t.iter().filter(|n| !n.is_root()).map(|n| n.id()).collect();
+            let Some(&id) = inner.get(i % inner.len().max(1)) else { break };
+            let (root, before) = (t.root_of(id).unwrap(), sum(&t));
+            match t.reparent(id, HOST, Actor::Cell(root), &none, 0, &mut fresh) {
+                Ok(()) | Err(Error::Budget) => {}
+                Err(e) => prop_assert!(false, "{:?}", e),
+            }
+            prop_assert_eq!(sum(&t), before);
+            if resumed && t.get(id).unwrap().is_root() {
+                t.rekey(id, 10_000 + id).unwrap();
+            }
+            prop_assert_eq!(t.check(), Ok(()));
+        }
+        for i in ends.into_iter().cycle() {
+            let ids: Vec<u32> = t
+                .iter()
+                .filter(|n| n.is_root() && n.id() > count)
+                .map(|n| n.id())
+                .collect();
+            let Some(&id) = ids.get(i % ids.len().max(1)) else { break };
+            let before = sum(&t);
+            t.end(id, 0, &mut fresh).unwrap();
+            prop_assert_eq!(sum(&t), before);
+            prop_assert_eq!(t.check(), Ok(()));
+        }
+        prop_assert_eq!(root_weights(&t), began);
+    }
+}
+
+/// A cell that promotes one copy keeps half its weight; a chain of
+/// promotions comes back link by link, and what a dead lender lent is
+/// lost.
+#[test]
+fn weight_comes_back_to_a_living_lender() {
+    let mut t = Tree::new();
+    t.add_root(1, spec(limits(64 * MIB, 16)), 0).unwrap();
+    let weights = |t: &Tree| -> Vec<u16> { root_weights(t).iter().map(|w| w.1).collect() };
+    for (id, by) in [(2, 1), (3, 2)] {
+        let l = limits((64 * MIB) >> (2 * by), 16 >> (2 * by));
+        // A child has its parent's weight.
+        let s = Spec {
+            weight: t.get(by).unwrap().weight(),
+            ..spec(l)
+        };
+        t.add_child(id, by, s, Actor::Host, &none).unwrap();
+        t.reparent(id, HOST, Actor::Cell(by), &none, 0, &mut fresh())
+            .unwrap();
+    }
+    assert_eq!(weights(&t), [50, 25, 25]);
+    let mut orphan = t.clone();
+    t.end(2, 0, &mut fresh()).unwrap();
+    assert_eq!(weights(&t), [75, 25]);
+    t.end(3, 0, &mut fresh()).unwrap();
+    assert_eq!(weights(&t), [100]);
+    orphan.end(1, 0, &mut fresh()).unwrap();
+    orphan.end(3, 0, &mut fresh()).unwrap();
+    assert_eq!(weights(&orphan), [50], "its lender's lender ended");
+}
+
+/// A program that hands over to a successor and exits, a hundred times:
+/// each successor has the whole weight, which nobody else used. Several
+/// share it by the parts they had, whatever the ended root's own was.
+#[test]
+fn successors_of_a_root_share_all_of_its_weight() {
+    let mut t = Tree::new();
+    t.add_root(1, spec(limits(1 << 40, 1 << 16)), 0).unwrap();
+    let mut fresh = fresh();
+    let successor = |weight, limits| Spec {
+        weight,
+        on_parent_end: OnParentEnd::Promote,
+        ..spec(limits)
+    };
+    for id in 1..=100 {
+        let l = limits((1 << 40) - u64::from(id) * MIB, (1 << 16) - 2 * id);
+        t.add_child(id + 1, id, successor(100, l), Actor::Host, &none)
+            .unwrap();
+        t.end(id, 0, &mut fresh).unwrap();
+        assert_eq!(root_weights(&t), [(id + 1, 100)]);
+    }
+    for (id, weight) in [(200, 100), (201, 300)] {
+        let s = successor(weight, limits(MIB, 0));
+        t.add_child(id, 101, s, Actor::Host, &none).unwrap();
+    }
+    t.end(101, 0, &mut fresh).unwrap();
+    assert_eq!(root_weights(&t), [(200, 25), (201, 75)]);
+}

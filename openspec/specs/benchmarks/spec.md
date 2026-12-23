@@ -680,8 +680,8 @@ Only that reporting step SHALL have write access to issues.
 - **THEN** the timing-gate issue names that metric, the runner's class and CPU model, links the run, and lists the commits since the last green benchmark run
 
 #### Scenario: Runner of an unknown class
-- **WHEN** a run on a runner whose class has no baselines is slower than the default baseline on any timing, and passes every other check
-- **THEN** the gate passes, prints `unknown runner class: <model>; timings recorded, not gated`, and no issue is opened or commented on
+- **WHEN** a run on a runner whose class has no baselines is slower than the default baseline on any timing, but within 3 times the slowest known class, and passes every other check
+- **THEN** the gate passes, prints `unknown runner class: <model>; timings checked against 3 times the slowest known class`, and no issue is opened or commented on
 
 ### Requirement: FP switch metric
 `cargo xtask bench` SHALL report `cell.switch_fp_ns`: the time per switch
@@ -803,14 +803,15 @@ be compared with the default.
 
 ### Requirement: Unknown runner class
 In an environment that holds runner classes, a run whose class has no
-baselines SHALL NOT gate its timings: it SHALL record them in its results
-and the gate SHALL say so. Its deterministic metrics, instruction counts
-and missing metrics SHALL still be gated. An environment that holds no
-runner classes SHALL gate timings against its default baseline.
+baselines SHALL NOT gate its timings against any one class's values: it
+SHALL record them in its results and the gate SHALL say so. Its
+deterministic metrics, instruction counts and missing metrics SHALL
+still be gated. An environment that holds no runner classes SHALL gate
+timings against its default baseline.
 
 #### Scenario: Unknown class
 - **WHEN** a run's CPU model has no baselines of its own, or its results do not name the runner
-- **THEN** its timings are not gated and the gate prints `unknown runner class: <model>; timings recorded, not gated` (`not recorded` for the model when the results do not name the runner)
+- **THEN** its timings are checked only against 3 times the slowest known class and the gate prints `unknown runner class: <model>; timings checked against 3 times the slowest known class` (`not recorded` for the model when the results do not name the runner)
 
 #### Scenario: Other checks of an unknown class
 - **WHEN** a run of an unknown class counts more instructions under `-icount` than the default threshold allows, or lacks a metric of the baseline
@@ -1039,3 +1040,31 @@ sleeps, so that every agent opened from it opens its session at once.
 #### Scenario: Under emulation
 - **WHEN** `cargo xtask --arch x86_64 bench --workload laptop` runs on QEMU TCG
 - **THEN** every agent opens and the `rhizo-laptop` line is printed, whenever the template's slice ends
+
+### Requirement: Unknown runner class far slower than every known one
+For a run whose class has no baselines, the gate SHALL fail each gated
+timing name whose values, in the geometric mean over its VMMs, are more
+than 3 times the slowest value any known class holds for it (the
+default's or a class's, inverted where higher is better).
+
+#### Scenario: Far slower than every known class
+- **WHEN** a run of an unknown class takes `cell.suspend_us` more than 3 times the slowest known class's value, in the geometric mean over its VMMs
+- **THEN** the gate fails naming `cell.suspend_us`, the run's CPU model and the ratio
+
+#### Scenario: Slower than the default only
+- **WHEN** a run of an unknown class takes `cell.fork_us` twice the default on one VMM and the slowest class's value on the others
+- **THEN** the gate does not fail on `cell.fork_us`
+
+### Requirement: One VMM of an unknown runner class far slower than every known one
+For a run whose class has no baselines, the gate SHALL fail each gated
+timing key (one metric on one VMM) whose value is more than 6 times the
+slowest value any known class holds for that key (the default's or a
+class's, inverted where higher is better), naming the key.
+
+#### Scenario: One VMM far slower
+- **WHEN** a run of an unknown class takes `cell.snapshot_export_us` 14 times the slowest known class's value on Firecracker and about the same on the other VMMs
+- **THEN** the gate fails naming `cell.snapshot_export_us/rhizo/firecracker`
+
+#### Scenario: One VMM somewhat slower
+- **WHEN** a run of an unknown class takes `cell.fork_us` 6 times the slowest known class's value on one VMM, or less
+- **THEN** the gate does not fail on that key

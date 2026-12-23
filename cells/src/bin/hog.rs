@@ -28,7 +28,10 @@
 //!   the first `mmap` and writes nothing until it has the file `/go`;
 //! - `recopies`: takes 6 MiB with `mmap`, does so 256 times, unmapping
 //!   each, then takes memory with `mmap` until refused, and prints
-//!   `mapped N`, the MiB it took.
+//!   `mapped N`, the MiB it took;
+//! - `connects`, `datagrams`: makes 250 sockets, takes memory as without
+//!   argument, and only then has each socket connect, or send its first
+//!   datagram, to 192.0.2.1 until refused, and prints `reached N`.
 //!
 //! With `keeps PORT IP TAG`, it opens a connection to the echo server, for
 //! as long as which the server keeps its side of others open, prints `keeps`
@@ -281,6 +284,37 @@ fn closes() {
     print(b"closed\n");
 }
 
+/// Internet sockets of type `ty`, non-blocking.
+fn sockets(ty: usize) -> [usize; 250] {
+    const O_NONBLOCK: usize = 0o4000;
+    core::array::from_fn(|_| {
+        let s = syscall(nr::SOCKET, [2, ty | O_NONBLOCK, 0, 0, 0, 0]);
+        check(s >= 0, "socket");
+        s as usize
+    })
+}
+
+/// Connects each of `socks`, or sends a byte on it, until the kernel has no
+/// memory for one; returns how many it had memory for.
+fn reach_out(socks: &[usize], stream: bool) -> usize {
+    const EINPROGRESS: isize = -115;
+    let to: [u8; 16] = [2, 0, 0, 9, 192, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    let to = to.as_ptr() as usize;
+    for (i, &s) in socks.iter().enumerate() {
+        let r = match stream {
+            true => syscall(nr::CONNECT, [s, to, 16, 0, 0, 0]),
+            false => syscall(nr::SENDTO, [s, b"!".as_ptr() as usize, 1, 0, to, 16]),
+        };
+        if r == ENOMEM {
+            return i;
+        }
+        if r != if stream { EINPROGRESS } else { 1 } {
+            hold(b"errno", -r as usize); // the host reads which
+        }
+    }
+    socks.len()
+}
+
 fn main() -> i32 {
     if arg(1) == Some(b"keeps") {
         tell(b"keep ");
@@ -321,8 +355,13 @@ fn main() -> i32 {
         yield_now();
         return 0;
     }
+    let socks = match arg(1) {
+        Some(b"connects") => Some((sockets(1), true)),
+        Some(b"datagrams") => Some((sockets(2), false)),
+        _ => None,
+    };
     let file = (arg(1) == Some(b"file")).then(one_byte_file);
-    let mut mapped = 0;
+    let (mut mapped, mut last) = (0, 0);
     loop {
         // Read-only and private for the file: its pages are mapped at once.
         let p = match file {
@@ -336,7 +375,7 @@ fn main() -> i32 {
         if file.is_none() {
             touch(p as usize, 1 << 20);
         }
-        mapped += 1;
+        (mapped, last) = (mapped + 1, p as usize);
     }
     let start = syscall(nr::BRK, [0; 6]) as usize;
     let mut end = start;
@@ -348,7 +387,7 @@ fn main() -> i32 {
         touch(end, 64 << 10);
         end = want;
     }
-    if arg(1) == Some(b"hold") {
+    if arg(1) == Some(b"hold") || socks.is_some() {
         // Then page by page: nothing is left over for the others.
         while syscall(nr::BRK, [end + 4096, 0, 0, 0, 0, 0]) as usize == end + 4096 {
             touch(end, 4096);
@@ -356,6 +395,13 @@ fn main() -> i32 {
         }
     }
     check(mapped > 0, "some memory was given");
+    if let Some((socks, stream)) = socks {
+        // Room for a call's own bytes, which it asks for first (`ENOBUFS`),
+        // but not for the buffers of the card.
+        let given = syscall(nr::MUNMAP, [last, 32 << 10, 0, 0, 0, 0]);
+        check(given == 0, "gives some back");
+        return hold(b"reached", reach_out(&socks, stream));
+    }
     print(b"exhausted\n");
     while matches!(arg(1), Some(b"hold" | b"closes")) || arg(2) == Some(b"hold") {
         sleep_ns(3_600_000_000_000);

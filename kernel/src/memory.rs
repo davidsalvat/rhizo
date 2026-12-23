@@ -126,9 +126,9 @@ fn copying() -> impl Sized {
 }
 
 static BITMAP: Global<[u64; BITMAP_WORDS]> = Global::new([0; BITMAP_WORDS]);
-/// One bit per 2 MiB block touched since it was reported to the host
-/// (design D8 of `park-idle-cells`).
-const TOUCHED_WORDS: usize = BITMAP_WORDS.div_ceil(rhizo_mm::frames::BLOCK_FRAMES);
+/// Two bits per 2 MiB block: freed since the last period, and before it
+/// (`FrameAllocator::track_touched`, design D8 of `park-idle-cells`).
+const TOUCHED_WORDS: usize = 2 * BITMAP_WORDS.div_ceil(rhizo_mm::frames::BLOCK_FRAMES);
 static TOUCHED: Global<[u64; TOUCHED_WORDS]> = Global::new([0; TOUCHED_WORDS]);
 static BITMAP_TAKEN: AtomicBool = AtomicBool::new(false);
 static FRAMES: Global<Option<FrameAllocator<'static>>> = Global::new(None);

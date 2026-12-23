@@ -96,6 +96,10 @@ numbers.
 - **WHEN** a cell with connections closing gives a child some of its sockets
 - **THEN** its connections closing give way, so that the two never hold more than the cell was given
 
+#### Scenario: Card buffers with no memory left
+- **WHEN** a cell without a memory limit makes sockets, takes all the memory it can, and then connects them through the network card or sends a first datagram on each
+- **THEN** each is refused with `-ENOMEM` and the kernel keeps running
+
 ### Requirement: No data crosses cells through memory
 Memory given to a cell (a fresh mapping, its heap, the private copy of a
 forked page, a resumed page) SHALL hold nothing written by another cell,

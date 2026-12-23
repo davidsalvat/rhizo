@@ -16,7 +16,7 @@ static ANSWERS: Global<Vec<Answer>> = Global::new(Vec::new());
 /// Blocks every request in flight reads: 0 for writes and flushes.
 static READING: AtomicUsize = AtomicUsize::new(0);
 
-fn answered(done: &Done<'_, DirectMap>) {
+fn answered(done: &Done<'_, DirectMap>, _: u64) {
     let blocks = if done.ok {
         READING.load(Ordering::Relaxed)
     } else {
@@ -61,17 +61,17 @@ fn disk_reads_what_it_wrote() {
     READING.store(0, Ordering::Relaxed);
     for (&block, data) in places.iter().zip(&data) {
         let data: Vec<&[u8; BLOCK]> = data.as_chunks().0.iter().collect();
-        disk::submit(Op::Write { block, data: &data }, answered).expect("a write");
+        disk::submit(Op::Write { block, data: &data }, answered, 0).expect("a write");
     }
     answers(places.len());
-    disk::submit(Op::Flush, answered).expect("a flush");
+    disk::submit(Op::Flush, answered, 0).expect("a flush");
     answers(1);
 
     READING.store(RUN, Ordering::Relaxed);
     let mut asked = Vec::new();
     for (place, &block) in places.iter().enumerate().rev() {
         let read = Op::Read { block, blocks: RUN };
-        asked.push((disk::submit(read, answered).expect("a read"), place));
+        asked.push((disk::submit(read, answered, 0).expect("a read"), place));
     }
     for (tag, _, read) in answers(places.len()) {
         let place = asked.iter().find(|a| a.0 == tag).expect("a tag asked").1;
@@ -84,12 +84,12 @@ fn disk_reads_what_it_wrote() {
         block: 0,
         data: &[&[0; BLOCK]; RUN],
     };
-    disk::submit(zeros, answered).expect("a write");
+    disk::submit(zeros, answered, 0).expect("a write");
     answers(1);
 
     let past = Op::Read {
         block: blocks,
         blocks: 1,
     };
-    assert_eq!(disk::submit(past, answered), Err(Refused::Range));
+    assert_eq!(disk::submit(past, answered, 0), Err(Refused::Range));
 }

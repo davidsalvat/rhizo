@@ -17,15 +17,16 @@ use rhizo_virtio::{BLOCK_DEVICE, ProbeError, pci};
 
 type Device = VirtioBlk<Mmio, DirectMap>;
 
-/// Takes a finished request. It runs under the disk's lock: it must not
-/// call this module.
-pub type Receiver = fn(&Done<'_, DirectMap>);
+/// Takes a finished request and the number it was submitted with. It runs
+/// under the disk's lock: of this module it may call [`look`] only.
+pub type Receiver = fn(&Done<'_, DirectMap>, u64);
 
 struct Disk {
     searched: bool,
     device: Option<Device>,
-    /// When each request in flight was started, and who takes its answer.
-    sent: [Option<(u64, Receiver)>; REQUESTS],
+    /// When each request in flight was started, who takes its answer, and
+    /// the number to give with it.
+    sent: [Option<(u64, Receiver, u64)>; REQUESTS],
 }
 
 static DISK: Global<Disk> = Global::new(Disk {
@@ -33,8 +34,11 @@ static DISK: Global<Disk> = Global::new(Disk {
     device: None,
     sent: [None; REQUESTS],
 });
-/// Whether a request is in flight: all a poll reads otherwise.
+/// Whether the host is to poll: all a poll reads otherwise.
 static BUSY: AtomicBool = AtomicBool::new(false);
+/// Whether the boot CPU may be about to wait, or waiting, and was not woken
+/// since it said so.
+static BOOT_WAITS: AtomicBool = AtomicBool::new(false);
 
 /// How long the disk has to answer a request before it is given up.
 const REQUEST_NS: u64 = 30_000_000_000;
@@ -77,48 +81,81 @@ pub fn blocks() -> Option<u64> {
     })
 }
 
-/// Starts `op` on the disk [`blocks`] found; `to` takes the answer, under
-/// the tag returned. The host's next poll must then be made due, so that
-/// it looks for the answer.
-pub fn submit(op: Op<'_>, to: Receiver) -> Result<Tag, Refused> {
-    DISK.with(|d| {
+/// Starts `op` on the disk [`blocks`] found; `to` takes the answer with
+/// `number`, under the tag returned. The boot CPU looks for the answer
+/// soon.
+pub fn submit(op: Op<'_>, to: Receiver, number: u64) -> Result<Tag, Refused> {
+    let tag = DISK.with(|d| {
         let tag = d.device.as_mut().ok_or(Refused::Lost)?.submit(op)?;
-        d.sent[tag] = Some((crate::cell::now_ns(), to));
-        BUSY.store(true, Ordering::Relaxed);
+        d.sent[tag] = Some((crate::cell::now_ns(), to, number));
         Ok(tag)
-    })
+    })?;
+    look();
+    Ok(tag)
 }
 
-/// Whether the host is to [`poll`]: requests are in flight, or the last
-/// poll handed over what there was. The host's run then looks at its stop
-/// condition before it waits for anything else.
+/// Makes the boot CPU [`poll`] soon, for what this CPU published before: a
+/// request in flight, or a change to a volume.
+///
+/// No wake-up is lost: this CPU stores [`BUSY`] and then reads
+/// [`BOOT_WAITS`]; the boot CPU stores [`BOOT_WAITS`] and then reads
+/// [`BUSY`] ([`busy_before_waiting`]). In the one order of these four
+/// (`SeqCst`: an acquire load may pass a release store before it), one of
+/// the two reads comes last and sees the other's store. Either the boot CPU
+/// polls before it waits, after this CPU published; or this CPU interrupts
+/// it, and an interrupt that comes before the wait stays pending, as the
+/// kernel masks them, and ends it at once.
+pub fn look() {
+    BUSY.store(true, Ordering::SeqCst);
+    if BOOT_WAITS.load(Ordering::SeqCst)
+        && crate::arch::cpu::index() != 0
+        && BOOT_WAITS.swap(false, Ordering::SeqCst)
+    {
+        crate::smp::wake(0);
+    }
+}
+
+/// Whether the host is to [`poll`]: requests are in flight, the last poll
+/// handed over what there was, or a CPU asked for it ([`look`]). The host's
+/// run then looks at its stop condition before it waits for anything else.
 #[inline(always)]
 pub fn busy() -> bool {
     BUSY.load(Ordering::Relaxed)
 }
 
+/// [`busy`], for the boot CPU before it waits: from here on a [`look`] on
+/// another CPU interrupts it.
+pub fn busy_before_waiting() -> bool {
+    BOOT_WAITS.store(true, Ordering::SeqCst);
+    BUSY.load(Ordering::SeqCst)
+}
+
 /// Hands over what the disk finished.
 pub fn poll(now_ns: u64) {
+    // First, so that a `look` during the poll counts for the next one.
+    BUSY.store(false, Ordering::SeqCst);
     DISK.with(|d| {
         let Some(device) = &mut d.device else {
             return;
         };
         let asked = d.sent.iter().any(Option::is_some);
         hand_over(device, &mut d.sent);
-        let late = |&(at, _): &(u64, Receiver)| now_ns.saturating_sub(at) >= REQUEST_NS;
+        let late = |&(at, ..): &(u64, Receiver, u64)| now_ns.saturating_sub(at) >= REQUEST_NS;
         if d.sent.iter().flatten().any(late) {
             say(format_args!("no answer in {REQUEST_NS} ns: given up"));
             device.lose();
             hand_over(device, &mut d.sent);
         }
-        BUSY.store(asked, Ordering::Relaxed);
+        if asked {
+            BUSY.store(true, Ordering::SeqCst);
+        }
     });
 }
 
-fn hand_over(device: &mut Device, sent: &mut [Option<(u64, Receiver)>; REQUESTS]) {
+fn hand_over(device: &mut Device, sent: &mut [Option<(u64, Receiver, u64)>; REQUESTS]) {
     while let Some(done) = device.poll() {
-        if let Some((_, to)) = sent[done.tag].take() {
-            to(&done);
+        if let Some((_, to, number)) = sent[done.tag].take() {
+            to(&done, number);
         }
     }
 }

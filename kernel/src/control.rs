@@ -37,11 +37,13 @@ use crate::arch::timer::{self, Counter};
 use crate::audit::{self, Kind};
 use crate::cell::{self, Ending, Host, Resume, now_ns};
 use crate::memory;
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use rhizo_cap as cap;
 use rhizo_cell::quota::Quota;
+use rhizo_control::part::PART_ENTRIES;
 use rhizo_control::{
     Body, CpuProfile, Decoder, Error, Item, MAX_OUTPUT, Message, ModuleInfo, Placement, Request,
     Run, State, Stats, VERSION,
@@ -138,6 +140,8 @@ struct Server {
     next: u32,
     /// The cells that ended, first the one that did first.
     ended: Vec<u32>,
+    /// Every module child up to this kernel cell is in the table.
+    adopted: u32,
     /// Some ended since [`end_waiting`](Self::end_waiting) and since
     /// [`forget`](Self::forget) looked.
     news: (bool, bool),
@@ -208,6 +212,7 @@ pub fn serve() {
         cells: Vec::new(),
         next: 1,
         ended: Vec::new(),
+        adopted: 0,
         news: (false, false),
         decoder: Decoder::new(),
         items: Vec::new(),
@@ -443,19 +448,48 @@ impl Server {
     }
 
     fn apply(&mut self, id: u32, request: Request) -> Outcome {
-        if matches!(
-            request,
-            Request::List
-                | Request::Approvals
-                | Request::Modules
-                | Request::UnloadModule { .. }
-                | Request::ModuleRequests
-        ) {
-            self.adopt_modules();
+        match listed(&request) {
+            Some((from, list)) => {
+                let most = from.map_or(usize::MAX, |_| PART_ENTRIES);
+                // Children that memory has no room for are entered by a later
+                // request: a part of the cells lists the others, as an
+                // operator that looks for what to end needs, and says how
+                // many it leaves out. A whole list cannot say it.
+                let all = match self.adopt_modules(most) {
+                    Err(_) if from.is_some() && *list == Request::List => true,
+                    all => all.map_err(no_memory)?,
+                };
+                if !all {
+                    // More to enter before the first row: asked again.
+                    return Ok(Body::Part {
+                        next: 0,
+                        end: u32::MAX,
+                        left_out: 0,
+                        body: Box::new(match list {
+                            Request::List => Body::List(Vec::new()),
+                            Request::Grants(_) => Body::Grants(Vec::new()),
+                            _ => Body::Approvals(Vec::new()),
+                        }),
+                    });
+                }
+            }
+            None if matches!(
+                request,
+                Request::Modules | Request::UnloadModule { .. } | Request::ModuleRequests
+            ) =>
+            {
+                self.adopt_modules(usize::MAX).map_err(no_memory)?;
+            }
+            None => {}
         }
         match request {
             Request::Run(run) => self.run(id, run),
-            Request::List => Ok(Body::List(self.cells.iter().map(|e| self.row(e)).collect())),
+            Request::List => self.list(None, None),
+            Request::From { from, request } => match *request {
+                Request::List => self.list(Some(from), None),
+                Request::Grants(cell) => self.grants(cell, Some(from)),
+                _ => self.approvals(Some(from)),
+            },
             Request::Suspend(target) => {
                 let cell = self.live(target)?;
                 if self.host.holds_handle_fds(cell) {
@@ -536,14 +570,7 @@ impl Server {
             Request::SuspendTree(target) => self.suspend_tree(target),
             Request::ResumeTree(target) => self.resume_tree(target),
             Request::Reparent { cell, to, cpus } => self.reparent(cell, to, cpus),
-            Request::Approvals => {
-                let waiting = self.host.host_approvals().into_iter();
-                let rows = waiting.map(|(n, a)| {
-                    let cell = self.host_id(a.cell);
-                    (n, rhizo_control::cell::Approval { cell, ..a })
-                });
-                Ok(Body::Approvals(rows.collect()))
-            }
+            Request::Approvals => self.approvals(None),
             Request::Answer { id: n, approve } => match self.host.answer_approval(n, approve) {
                 true => Ok(Body::None),
                 false => Err((
@@ -696,7 +723,7 @@ impl Server {
                 label,
             } => self.grant(to, object, rights, &label),
             Request::Revoke(grant) => self.revoke(grant),
-            Request::Grants(cell) => self.grants(cell),
+            Request::Grants(cell) => self.grants(cell, None),
             Request::Accel {
                 name,
                 models,
@@ -1651,6 +1678,22 @@ fn ended(cell: u32, state: State) {
     audit::record(Kind::Ended, cell, 0, format!("{state:?}").as_bytes());
 }
 
+/// The list `request` asks for, from which number on if in parts, whether
+/// a client's scope is around it or not.
+fn listed(request: &Request) -> Option<(Option<u32>, &Request)> {
+    match request {
+        Request::Scoped { request, .. } => listed(request),
+        Request::From { from, request } => Some((Some(*from), request)),
+        Request::List | Request::Approvals | Request::Grants(_) => Some((None, request)),
+        _ => None,
+    }
+}
+
+/// A listing that memory cannot hold.
+fn no_memory(error: Error) -> (Error, String) {
+    (error, String::from("the list does not fit"))
+}
+
 /// A request's name, and the host cell it is about (0: none), for the
 /// audit log.
 fn about(request: &Request) -> (&'static str, u32) {
@@ -1692,6 +1735,7 @@ fn about(request: &Request) -> (&'static str, u32) {
         Request::UnloadModule { .. } => ("unload module", 0),
         Request::ModuleRequests => ("module requests", 0),
         Request::List => ("list", 0),
+        Request::From { request, .. } => about(request),
         Request::Stats => ("stats", 0),
         Request::Shutdown => ("shutdown", 0),
     }

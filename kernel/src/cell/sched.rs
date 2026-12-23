@@ -320,6 +320,7 @@ fn nudged(s: &mut Shared, live: &mut Live) {
         // Input sent to it while it ran (task 2.5 of `add-cell-hierarchy`).
         take_input(live);
         live.cell.threads.wake_io();
+        disk_looked(live);
     }
 }
 
@@ -517,6 +518,7 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
             id: live.cell.id,
             ending,
             output: live.output.unwrap_or_default(),
+            cpu_ns: live.cell.cpu_ns,
             cpus: live.cpus,
             peak: live.peak,
         };

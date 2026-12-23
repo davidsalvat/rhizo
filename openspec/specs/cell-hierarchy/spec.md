@@ -90,13 +90,23 @@ be left without a parent.
 ### Requirement: Budgets carved from the parent
 A child's limits on memory, CPU time, sockets and descendants SHALL be
 carved from its parent's free budget when it is created: refused if they
-do not fit, given back when it ends (CPU time less what it used). A cell
-SHALL create children only while its limits on memory, sockets and
-descendants are finite, so a subtree never holds more than its root got.
+do not fit, given back when it ends (CPU time less what it used).
+What a cell used counts from where it is placed: a cell the host loads and
+places under a parent, and a copy, SHALL start from none. A cell SHALL
+create children only while its limits on memory, sockets and descendants
+are finite, so a subtree never holds more than its root got.
 
 #### Scenario: Fork bomb
 - **WHEN** a cell with a limit of 8 descendants and 64 MiB makes children that each try to make children without end
 - **THEN** at most 8 cells are made in its subtree, the rest are refused, another domain runs undisturbed, and everything comes back when the subtree ends
+
+#### Scenario: CPU time spent through children
+- **WHEN** a cell with a CPU time limit has children spin for it one after another, and each ends: killed, suspended and its snapshot dropped, made a template and dropped, with a parent below the cell, or while the cell is suspended
+- **THEN** the CPU time each used is gone from what the cell and its next children may use, and the rest of each child's limit comes back
+
+#### Scenario: CPU time used elsewhere
+- **WHEN** a file whose cell used more CPU time than the limit it gets is loaded and placed under a parent, runs there and ends, and so does a copy of a template whose cell used most of its limit
+- **THEN** each may use its whole limit there, and the parent pays only for what it used there
 
 ### Requirement: Reserved children only
 Every child's limits SHALL be reserved in full from its parent's budget

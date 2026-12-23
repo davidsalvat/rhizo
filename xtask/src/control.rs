@@ -3319,6 +3319,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         }
         ok(&["kill", &other])?;
         waiting_loads(rhizo, &state, &ok).map_err(|e| fail(&e, "what waits is bounded"))?;
+        long_lists(rhizo, &state, &ok).map_err(|e| fail(&e, "a long list comes whole"))?;
         ended_rows(rhizo, &state, &ok).map_err(|e| fail(&e, "each domain keeps its share"))?;
         // Host grants (spec `control-plane`, "Grant and revoke from the
         // host", task 2.7 of `add-cell-hierarchy`). Every cell waits for
@@ -4644,6 +4645,95 @@ fn send_with(stream: &UnixStream, bytes: &[u8], fd: std::os::fd::RawFd) -> Resul
     if sent != bytes.len() as isize {
         return Err(format!("cannot pass a descriptor: sent {sent}"));
     }
+    Ok(())
+}
+
+/// Spec `control-plane`, "Lists in parts" (change `list-in-parts`): `ok`
+/// runs `rhizo` as the operator, while cells whose rows pass 1 MiB run.
+fn long_lists(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<String>) -> Result {
+    const CELLS: usize = 110;
+    // The largest policy there is, 10 KiB of a cell's row.
+    let mut policy = String::new();
+    for i in 0..64 {
+        let (module, version) = (format!("{i:m>64}"), "v".repeat(64));
+        policy += &format!("[[allow]]\nmodule = \"{module}\"\nversion = \"{version}\"\n");
+    }
+    let file = std::env::temp_dir().join(format!("rhizo-policy-{}.toml", std::process::id()));
+    std::fs::write(&file, policy).map_err(|e| e.to_string())?;
+    let run = |more: &[&str]| -> Result<u32> {
+        let policy = file.to_string_lossy();
+        let words = [
+            "run",
+            "idle",
+            "--detach",
+            "--sockets",
+            "0",
+            "--modules",
+            &policy,
+        ];
+        cell_in(&ok(&[&words[..], more].concat())?)
+    };
+    let top = run(&["--mem", "120M", "--cells", "120"])?;
+    let mut cells = vec![top];
+    for _ in 0..CELLS {
+        let parent = top.to_string();
+        cells.push(run(&["--parent", &parent, "--mem", "1M", "--cells", "0"])?);
+    }
+    let _ = std::fs::remove_file(&file);
+    for words in [&["ps"][..], &["ps", "--tree"]] {
+        let out = ok(words)?;
+        for cell in &cells {
+            let id = cell.to_string();
+            let rows = out
+                .lines()
+                .filter(|l| l.split_whitespace().next() == Some(&id));
+            let rows = rows.count();
+            if rows != 1 {
+                return Err(format!("`{words:?}` shows cell {id} {rows} times"));
+            }
+        }
+    }
+    // The subtree alone, in parts, by a client scoped to it.
+    let scope = Scope::start(rhizo, state, top)?;
+    let mut stream = scope.connect()?;
+    let mut progress = rhizo_control::part::Progress::default();
+    let (mut rows, mut parts) = (Vec::new(), 0);
+    loop {
+        parts += 1;
+        let request = Request::From {
+            from: progress.from,
+            request: Box::new(Request::List),
+        };
+        let Body::Part {
+            next,
+            end,
+            left_out: 0,
+            body,
+        } = ask(&mut stream, parts, &request, None)??
+        else {
+            return Err("a scoped part is no part".into());
+        };
+        let Body::List(part) = *body else {
+            return Err("a part of a list lists something else".into());
+        };
+        rows.extend(part);
+        if !progress.more(next, end).map_err(|e| e.as_str())? {
+            break;
+        }
+    }
+    if !rows.iter().map(|r| r.id).eq(cells.iter().copied()) || parts < 17 {
+        return Err(format!("{} scoped rows in {parts} parts", rows.len()));
+    }
+    let named = |r: &rhizo_control::CellInfo| {
+        let parent = if r.id == top { 0 } else { top };
+        r.tree
+            .as_ref()
+            .is_some_and(|t| (t.parent, t.root) == (parent, top))
+    };
+    if let Some(r) = rows.iter().find(|r| !named(r)) {
+        return Err(format!("cell {} is not placed below cell {top}", r.id));
+    }
+    ok(&["kill", &top.to_string(), "--tree"])?;
     Ok(())
 }
 
