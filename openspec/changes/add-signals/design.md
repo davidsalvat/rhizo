@@ -871,23 +871,44 @@ Task 3.2 (control protocol version 10, reserved by the coordinator):
   the test of that branch.
 - The host posts its signal as `Host::signal` (`kernel/src/cell/signals.rs`),
   which a cell's notice would go through when the host takes it from
-  the table. The bounds are the same: standard signals coalesce in a
-  live cell's records, and a suspended cell's held set keeps at most 31
-  of them, so repeated kills grow nothing. A real-time signal to a
-  suspended cell is dropped and named in neither list, as it would be
-  for a cell's own. So is a signal to a cell loaded and never resumed,
-  which the kernel has no record for.
-- `SIGKILL` to a suspended cell ends it in the control kernel at once,
+  the table. The bounds are the same. Standard signals coalesce in a
+  live cell's pending bits and take no memory. Real-time ones are queued,
+  at most 64 (`RT_QUEUED_MAX`), each record (`Signals::QUEUED_BYTES`, 24
+  bytes) counted with the cell's kernel memory as it is queued: a full
+  queue is 1.5 KiB, so the first fill can count one frame more, never
+  two, and a flood past it counts nothing. A record the cell's limit or
+  the kernel's memory cannot hold is not queued (`EAGAIN` for a cell's
+  own call), and the signal is dropped. A suspended cell's held set
+  keeps at most 31 standard signals and drops real-time ones. A
+  real-time signal to a suspended cell is in neither list of the reply,
+  as it would be dropped for a cell's own.
+- `SIGKILL` needs no record: the host ends a live target as soon as the
+  notice is posted, before anything is allocated for it, so it gets
+  through to a cell at its limit or with no record of signals.
+  `SIGKILL` to a suspended cell ends it in the control kernel at once,
   as `rhizo kill` does.
+- A cell loaded and never resumed has no kernel number to hold a signal
+  under: it takes `SIGKILL`, which ends it, and any other signal is
+  refused with the reason (resume it first). It is never in a subtree,
+  as it joins the tree when it is resumed.
+- `--tree` takes the subtree once from the tree and goes through the
+  table once against it. Finding a host cell by its number is a binary
+  search of the table, which is kept in the order of the numbers. The
+  walk still holds the boot CPU for its whole length, as `kill --tree`
+  does (change `tree-in-parts`).
 - The group bit is read, and until `add-cell-processes` it names the
   cell alone.
 - The `ended` that observers' handles read carries no signal byte: what
   cells read is unchanged. The host's watchers get it.
 - Each signal from the host is recorded under the audit kind
-  `signaled` (34): which signal, which cell, and whether it was sent,
-  held or dropped. Records of that kind fold as denials do, but only
-  with the same detail, so a flood of one signal is one record and a
-  count, while signals that differ stay apart.
+  `signaled` (34). For one cell, the record holds which signal, which
+  cell, and whether it was sent, held or dropped. For `--tree`, one
+  record per request holds the signal, the root, and how many cells it
+  was sent to, held by or dropped for. A tree of any size cannot push
+  other records, denials among them, out of the 64 KiB ring. Records of
+  that kind fold as denials do, but only when the detail is the same:
+  a flood of one signal is one record and a count, and different
+  signals stay apart.
 - The control kernel embeds `peers` (a test-only C cell elsewhere), so
   that the `control` step can signal a cell that has a handler.
 - The cells that write the protocol's frames by hand (`asker`,

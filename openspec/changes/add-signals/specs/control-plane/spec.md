@@ -37,9 +37,14 @@ which SHALL end it at once.
 
 ### Requirement: Signals from the host in the audit log
 The audit log SHALL record each signal from the host: which signal, to
-which cell, and whether it was sent, held or dropped. Repeats of one
-record to one cell in one second SHALL fold into one record with their
-count, as denials do.
+which cell, and whether it was sent, held or dropped; with `--tree`,
+one record per request with the root and how many cells it was sent
+to, held by and dropped for. Repeats of one record to one cell in one
+second SHALL fold into one record with their count, as denials do.
+
+#### Scenario: A subtree larger than the ring
+- **WHEN** the host sends a signal with `--tree` to a subtree of more cells than the audit ring holds records of, then a tree request is denied
+- **THEN** the log holds one record for the signal and the denial after it
 
 #### Scenario: A flood of signals
 - **WHEN** the host sends one cell the same signal a thousand times in one second

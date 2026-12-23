@@ -6,6 +6,7 @@ use super::*;
 use crate::cell::{Posted, now_ns};
 use rhizo_cap::{Actor, Egress, Error as CapError, Limits, Rights, Spec};
 use rhizo_cell::quota::Quota;
+use rhizo_cell::signals::Signals;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -37,6 +38,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(signal_frame_nowhere),
     ktest_case!(signal_storm),
     ktest_case!(host_signals_are_bounded_as_cells_are),
+    ktest_case!(host_signals_at_the_memory_limit),
     ktest_case!(a_host_signal_to_a_suspended_cell_waits_for_its_resume),
     ktest_case!(syscall_fuzzer_with_handlers),
 ];
@@ -711,16 +713,28 @@ fn storm_next_to_a_neighbour() {
     assert_eq!(ended(&host, storm).0, Ending::Exit(0));
 }
 
-/// Signals from the host (design D9) take the bounds of a cell's: 10 000
-/// `SIGTERM`s and 1000 real-time signals to a cell that blocks them all
-/// leave one `SIGTERM` and 64 real-time ones pending, and every frame
-/// comes back once it ends.
+/// Signals from the host (design D9) take the bounds of a cell's. The
+/// queue of real-time signals is charged to the cell as it fills, at most
+/// 64 records (`Signals::QUEUED_BYTES` each), so the first fill may take
+/// one frame more; once full, 10 000 `SIGTERM`s and 1000 real-time signals
+/// take nothing, leave one `SIGTERM` and 64 real-time ones pending, and
+/// every frame comes back once the cell ends.
 fn host_signals_are_bounded_as_cells_are() {
     let before = memory_balance();
     {
         let mut host = Host::new();
         let blocker = ready(&mut host, &[b"blocker"]);
-        let charged = host.charged_frames(blocker);
+        let start = host.charged_frames(blocker).expect("live");
+        for i in 0..rhizo_cell::signals::RT_QUEUED_MAX as u8 {
+            assert_eq!(host.signal(blocker, 34 + i % 31), Posted::Live);
+        }
+        assert_eq!(host.signal(blocker, 15), Posted::Live);
+        let full = host.charged_frames(blocker).expect("live");
+        let bound = rhizo_cell::signals::RT_QUEUED_MAX as u64 * Signals::QUEUED_BYTES;
+        assert!(
+            full - start <= bound.div_ceil(FRAME_SIZE),
+            "the full queue took {start} to {full} frames, past {bound} bytes"
+        );
         for _ in 0..10_000 {
             assert_eq!(host.signal(blocker, 15), Posted::Live);
         }
@@ -728,13 +742,46 @@ fn host_signals_are_bounded_as_cells_are() {
             let sig = 34 + (i % 31) as u8;
             assert_eq!(host.signal(blocker, sig), Posted::Live);
         }
-        assert_eq!(host.charged_frames(blocker), charged, "nothing grew");
+        let flooded = host.charged_frames(blocker).expect("live");
+        assert_eq!(flooded, full, "nothing grew once the queue was full");
         assert!(host.write_file(blocker, b"/end", b""));
         host.run(|h| h.finished(blocker).is_some());
         let took = "ready\nstandard 1 realtime 64\n";
         assert_eq!(ended(&host, blocker), (Ending::Exit(0), took.into()));
     }
     assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// A cell at its memory limit takes no real-time signal past it (each is
+/// dropped, as `EAGAIN` would refuse a cell's), never more frames than its
+/// limit, and no panic; `SIGKILL` still ends it, as it does a cell that
+/// has no record of signals to hold one in.
+fn host_signals_at_the_memory_limit() {
+    let mut host = Host::new();
+    let blocker = ready(&mut host, &[b"blocker"]);
+    let idle = spawn(&mut host, "idle", &[]);
+    host.step();
+    for id in [blocker, idle] {
+        let frames = host.charged_frames(id).expect("live");
+        let quota = Quota {
+            memory: frames * FRAME_SIZE,
+            ..Quota::DEFAULT
+        };
+        assert!(host.set_limits(id, quota, 0), "limits of cell {id}");
+    }
+    let limit = host.charged_frames(blocker).expect("live");
+    for i in 0..1000u32 {
+        assert_eq!(host.signal(blocker, 34 + (i % 31) as u8), Posted::Live);
+    }
+    assert!(
+        host.charged_frames(blocker).expect("live") <= limit,
+        "within its limit"
+    );
+    for id in [blocker, idle] {
+        assert_eq!(host.signal(id, 9), Posted::Live);
+        host.run(|h| h.finished(id).is_some());
+        assert_eq!(ended(&host, id).0, Ending::Signal(9), "cell {id}");
+    }
 }
 
 /// A signal from the host to a suspended cell waits for its resume within

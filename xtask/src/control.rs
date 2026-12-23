@@ -3123,6 +3123,83 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         for c in [&handler, &plain, &held, &parent, &child] {
             ok(&["kill", c])?; // forget it
         }
+        // A subtree of more cells than the audit ring holds records of
+        // (64 KiB, about 780 of one per cell) takes one record, and a denial just after it is still in the
+        // log. `SIGWINCH`, which `idle` ignores, leaves them running.
+        let wide = detached(&[
+            "run",
+            "idle",
+            "--detach",
+            "--mem",
+            "152M",
+            "--sockets",
+            "0",
+            "--cells",
+            "800",
+        ])?;
+        let source = detached(&["run", "idle", "--detach", "--sockets", "0"])?;
+        ok(&["freeze", &source])?;
+        ok(&[
+            "fork",
+            &source,
+            "800",
+            "--parent",
+            &wide,
+            "--mem",
+            "192K",
+            "--sockets",
+            "0",
+            "--cells",
+            "0",
+        ])?;
+        let out = ok(&["kill", "--signal", "WINCH", &wide, "--tree"])?;
+        must(
+            out.contains("sent signal 28 to ") && out.matches(", ").count() == 800,
+            "`rhizo kill --signal --tree` reaches a subtree of 801 cells",
+            "`sent signal 28 to` 801 cells",
+        )?;
+        let beyond = [
+            "run",
+            "idle",
+            "--parent",
+            &wide,
+            "--mem",
+            "1G",
+            "--sockets",
+            "0",
+        ];
+        let (ran, _) = rhizo_run(&beyond)?;
+        must(
+            !ran,
+            "a child beyond its parent's budget is refused",
+            "a failure",
+        )?;
+        let tail = |kind: &str, what: &str| -> Result<String> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let out = ok(&["audit", "tail", "--kind", kind])?;
+                if out.contains(what) || Instant::now() > deadline {
+                    return Ok(out);
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let under = format!("run under cell {wide}: ");
+        let denied = tail("tree-denied", &under)?;
+        must(
+            denied.contains(&under),
+            "a denial just after a signal to 801 cells is in the audit log",
+            "a `tree-denied` line for `run under cell N`",
+        )?;
+        let whole = format!("signal 28 from the host to the subtree of cell {wide}: 801 sent");
+        let signaled = tail("signaled", &whole)?;
+        must(
+            signaled.contains(&whole) && signaled.matches("signal 28 ").count() == 1,
+            "a signal to a subtree is one audit record",
+            &format!("one `signaled` line: `{whole}`"),
+        )?;
+        ok(&["kill", &wide, "--tree"])?;
+        ok(&["kill", &source])?;
         // A CPU profile at `run` (change `add-cpu-profile`): `baseline`
         // runs where this CPU can hide features, and is refused with the
         // reason where it cannot (QEMU's emulation on x86_64).

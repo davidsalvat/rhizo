@@ -171,10 +171,10 @@ impl Host {
     /// [`Held`](rhizo_cell::signals::Held); any other target is gone, and
     /// the notice with it.
     ///
-    /// A parked one whose tables do not fit (change `park-idle-cells`)
-    /// stays parked: a notice that wakes none of its threads is posted
-    /// into its records, which needs no tables, and ends it if it is
-    /// `SIGKILL`; one that wakes a thread is kept, and the cell runs next,
+    /// `SIGKILL` ends a live one at once. A parked one whose tables do not
+    /// fit (change `park-idle-cells`) stays parked: a notice that wakes
+    /// none of its threads is posted into its records, which needs no
+    /// tables; one that wakes a thread is kept, and the cell runs next,
     /// to get it with its tables ([`post_kept`]), or end as a fault if
     /// they still do not fit, as it would at its deadline.
     fn post_notice(&mut self, notice: Notice) -> Posted {
@@ -185,12 +185,14 @@ impl Host {
             };
         }
         if let Some((mut live, wake)) = self.take_to_end(notice.target) {
+            // `SIGKILL` can be neither caught nor blocked: it ends the cell
+            // here, needing no record nor memory the cell may not have.
+            if notice.sig == SIGKILL {
+                self.end(live, Ending::Signal(SIGKILL.into()));
+                return Posted::Live;
+            }
             let mut runs = false;
             match park::unpark(&mut live) {
-                park::Unparked::Refused if notice.sig == SIGKILL => {
-                    self.end(live, Ending::Signal(SIGKILL.into()));
-                    return Posted::Live;
-                }
                 park::Unparked::Refused
                     if has_kept(live.cell.id) || live.abi.notice_wakes(&live.cell, &notice) =>
                 {

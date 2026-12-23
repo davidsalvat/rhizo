@@ -357,10 +357,16 @@ impl Server {
     }
 
     fn entry(&mut self, id: u32) -> Result<&mut Entry, (Error, String)> {
+        let i = self.index(id)?;
+        Ok(&mut self.cells[i])
+    }
+
+    /// Where host cell `id` is in the table, kept in the order of the
+    /// identifiers, which only grow.
+    fn index(&self, id: u32) -> Result<usize, (Error, String)> {
         self.cells
-            .iter_mut()
-            .find(|e| e.id == id)
-            .ok_or((Error::NoCell, String::new()))
+            .binary_search_by_key(&id, |e| e.id)
+            .map_err(|_| (Error::NoCell, String::new()))
     }
 
     fn live(&mut self, id: u32) -> Result<u32, (Error, String)> {
@@ -428,7 +434,7 @@ impl Server {
 
     /// The kernel cell of host cell `id` (0 if none).
     fn kernel_of(&self, id: u32) -> u32 {
-        self.cells.iter().find(|e| e.id == id).map_or(0, |e| e.cell)
+        self.at(id).map_or(0, |e| e.cell)
     }
 
     /// The host cell that kernel cell `cell` is or was (0 if none).
