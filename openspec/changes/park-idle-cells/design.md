@@ -296,6 +296,10 @@ host an EPT fault and a zeroed page (a 4 KiB one on Firecracker).
     the others keep their own wakes, so CPUs that nothing wakes do not
     each wake for a report already made. Limit: if that CPU stays busy,
     the report waits until any CPU looks;
+  - the decision is plain data in `rhizo_mm::quiet` (`Quiet::look`,
+    `start`, `reported`), the time and the CPU passed in, tested on the
+    host in every order. The kernel keeps it under one lock, so the end
+    of a period, the next start and which CPU answers never interleave;
   - a VM with nothing freed never wakes for it (no timer), and one
     without the device pays one load.
 

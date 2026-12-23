@@ -44,5 +44,9 @@ wakes it within a few seconds of that end, and then for the end of that
 slack.
 
 #### Scenario: The idle report waits for a wake-up
-- **WHEN** blocks were freed and an idle CPU's own next wake-up comes before the period's end or within the slack after it
-- **THEN** the CPU keeps that wake-up; with none or a later one, it wakes at the end of the slack; any other CPU keeps its own wake-up, or none
+- **WHEN** blocks were freed and the CPU that answers for the period has its own next wake-up before the period's end or within the slack after it
+- **THEN** the CPU keeps that wake-up; with none or a later one, it wakes at the end of the slack
+
+#### Scenario: One CPU answers for a period
+- **WHEN** a second CPU asks during a period another CPU answers for
+- **THEN** it keeps its own wake-up, or none, and any CPU that looks after the period's end reports
