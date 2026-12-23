@@ -162,14 +162,14 @@ fn a_cell_run_to_its_pause_is_charged_once() {
         host.place(id, HOST, spec, 0).expect("placed");
         id
     };
-    let (held, other) = (root(&[b"100", b"sleep"]), root(&[]));
+    let (held, other) = (root(&[b"ms", b"60"]), root(&[]));
     let charged = |host: &mut Host, id| host.charged_ns(id).expect("shared by weight");
     let t0 = now_ns();
     host.run_to_pause(held, b"spinning", Pause::Waits)
-        .expect("asleep after its rounds");
+        .expect("asleep after 60 ms");
     let elapsed = now_ns() - t0;
     let (used, before) = (charged(&mut host, held), charged(&mut host, other));
-    assert!(used >= 2 * SLICE_NS, "it ran for {used} ns: a slice or two");
+    assert!(used >= 2 * SLICE_NS, "it ran for {used} ns: several slices");
     assert!(used <= elapsed, "charged {used} ns in {elapsed} ns");
     host.step();
     assert!(charged(&mut host, other) > before, "the other cell runs");
