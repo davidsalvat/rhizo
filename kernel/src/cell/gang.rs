@@ -486,6 +486,7 @@ pub(super) fn join_gang(shared: &Global<Shared>, cpu: usize, ptr: GangPtr, nudge
         if nudged {
             take_input(&mut cell.live);
             cell.live.cell.threads.wake_io();
+            disk_looked(&mut cell.live);
         }
         cell.choose(cpu, now_ns(), &mut regs)
     });

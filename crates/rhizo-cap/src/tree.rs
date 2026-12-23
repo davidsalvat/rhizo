@@ -1689,6 +1689,26 @@ impl Tree {
         }
     }
 
+    /// `ns` of CPU time, used by children of cell `id` that ended, are
+    /// spent: they leave its limit and those of its ancestors for good, each
+    /// one's free budget as it was with the children alive. At most what
+    /// `id` may still use itself: a child can end a time slice past its
+    /// limit. A module budget is counted whole in the limits above it, so
+    /// nothing changes above a module child.
+    pub fn spend(&mut self, id: u32, ns: u64) {
+        let Some(own) = self.own(id) else { return };
+        let spent = Limits {
+            cpu_ns: ns.min(own.cpu_ns),
+            ..Limits::ZERO
+        };
+        let mut at = id;
+        while at != HOST {
+            let n = self.node_mut(at);
+            n.limits = n.limits.left(spent);
+            at = if n.module { HOST } else { n.parent };
+        }
+    }
+
     /// Puts the cells `sub` (a subtree, its top first) in domain `domain`
     /// and numbers them again there; with `fresh`, the domain is new and
     /// its top is its root.
@@ -1711,8 +1731,9 @@ impl Tree {
     /// becomes a root (its reservation leaving the surviving ancestors'
     /// limits, as a promotion at a cell's request), every other descendant
     /// ends with it, and the parent gets the reservation back. CPU time the
-    /// cells used is spent for the whole subtree: the kernel counts it as
-    /// the parent's own use ([`Ended::gone`] names whose).
+    /// cells used is spent for the whole subtree: the kernel takes it out
+    /// of the parent's limit ([`spend`](Self::spend); [`Ended::gone`] names
+    /// whose).
     pub fn end(&mut self, id: u32, fresh: Fresh) -> Result<Ended, Error> {
         let n = self.get(id).ok_or(Error::NotFound)?;
         if n.children == 0 {
