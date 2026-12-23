@@ -290,8 +290,8 @@ const O_PATH: u64 = rhizo_fs::O_PATH_FLAG as u64;
 
 /// A descriptor of the entry `name` of grant `g` (its last component the
 /// handle's label), opened with `O_PATH`: `ENXIO` unless it is a cell
-/// handle still the cell's under that label. Its object counts as a file block against the cell's
-/// memory, as an event counter's does.
+/// handle still the cell's under that label. Its object counts as a file
+/// block against the cell's memory, as an event counter's does.
 fn handle_fd<F, M, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     cell: &Cell,
