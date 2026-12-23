@@ -361,11 +361,14 @@ const MUNMAP: u64 = 215;
 /// A pager keeping write-or-execute ranges (design D5 of `node-jit`); with
 /// `backing`, it backs their missing pages from frames of its own (far from
 /// the world's, never given back), as the kernel's does from its allocator.
+/// `pending` is a page of a lazily resumed cell still in its snapshot, its
+/// size, and the frame it comes back in.
 #[derive(Default)]
 pub(crate) struct Ranges {
     pub(crate) wx: WxRanges,
     backing: bool,
     next: u64,
+    pending: Option<(u64, PageSize, u64)>,
 }
 
 impl Frames for Ranges {
@@ -391,6 +394,13 @@ impl Pager<Aarch64, FakePhysicalMemory> for Ranges {
         addr: u64,
         _: bool,
     ) -> bool {
+        if let Some((virt, size, phys)) = self.pending
+            && (virt..virt + size.bytes()).contains(&addr)
+        {
+            self.pending = None;
+            let mut table = || self.alloc();
+            return pt.map(mem, &mut table, virt, phys, size, user_rw()).is_ok();
+        }
         if !self.backing || !self.wx.contains(addr) || pt.translate(mem, addr).is_some() {
             return false;
         }
@@ -399,11 +409,58 @@ impl Pager<Aarch64, FakePhysicalMemory> for Ranges {
         space::map_anonymous(pt, mem, tlb, self, page, FRAME_SIZE, space::WX_WRITING).is_ok()
     }
 
+    fn discard(&mut self, addr: u64, len: u64) {
+        self.pending = self
+            .pending
+            .filter(|&(virt, size, _)| virt < addr || virt + size.bytes() > addr + len);
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     fn wx(&mut self) -> Option<&mut WxRanges> {
         Some(&mut self.wx)
     }
 }
 const MMAP: u64 = 222;
+
+/// A heap page still in the snapshot of a lazily resumed cell is gone once
+/// `brk` gives it back, as one in memory is.
+#[test]
+fn a_page_still_to_restore_goes_with_the_heap() {
+    let mut w = World::new(Arch::Aarch64);
+    let (page, top) = (HEAP + FRAME_SIZE, HEAP + 2 * FRAME_SIZE);
+    assert_eq!(w.call(BRK, &[top]).0, top as i64);
+    let (pt, tlb) = (w.pt(), &mut RecordingTlb::default());
+    space::unmap(&pt, &mut w.mem, tlb, &mut w.frames, page, FRAME_SIZE).unwrap();
+    let frame = w.frames.alloc().unwrap();
+    w.pager.pending = Some((page, PageSize::Small, frame));
+    assert_eq!(w.call(MPROTECT, &[0, 0, 0]).0, 0, "an empty range");
+    assert_eq!(w.call(BRK, &[page]).0, page as i64);
+    assert_eq!(w.call(WRITE, &[1, page, 1]).0, -EFAULT);
+}
+
+/// A 2 MiB page cannot be split, and one still in the snapshot of a lazily
+/// resumed cell is no different: what would unmap half of it is refused,
+/// and the page stays.
+#[test]
+fn half_a_page_still_to_restore_is_not_unmapped() {
+    const HALF: u64 = LARGE_PAGE_SIZE / 2;
+    let virt = MMAP_BASE + (1 << 30);
+    for start in [virt, virt + HALF] {
+        for (nr, args, refused) in [
+            (MUNMAP, [start, HALF, 0, 0, 0, 0], -EINVAL),
+            (MPROTECT, [start, HALF, 0, 0, 0, 0], -ENOMEM),
+            (MMAP, [start, HALF, 3, 0x32, u64::MAX, 0], -ENOMEM),
+        ] {
+            let mut w = World::new(Arch::Aarch64);
+            w.pager.pending = Some((virt, PageSize::Large, 2 << 40));
+            assert_eq!(w.call(nr, &args).0, refused, "call {nr}");
+            assert_eq!(w.call(WRITE, &[1, start, 1]).0, 1, "call {nr}");
+        }
+    }
+}
 
 #[test]
 fn write_to_stdout_reaches_the_console_and_returns_the_count() {
