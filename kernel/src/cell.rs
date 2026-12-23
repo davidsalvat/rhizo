@@ -162,7 +162,37 @@ pub enum Ending {
     Signal(i32),
 }
 
+/// The next identifier of a cell or a domain, which share one space.
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+/// Where the host stops getting identifiers for cells. The rest is for what
+/// cannot be refused, the domains of cells promoted as their parents end
+/// (change `refuse-to-reuse-ids`). It holds twice the cells there can be:
+/// with no new cell and no move each live cell is promoted once at most,
+/// and never the parent that ends, so fewer than `CELLS_MAX`; and each CPU
+/// can be past the check with one identifier still to take.
+const CELL_IDS: u32 = u32::MAX - 2 * rhizo_cap::limits::CELLS_MAX;
+const _: () = assert!(MAX_CPUS < rhizo_cap::limits::CELLS_MAX as usize);
+/// Where they stop for what a cell asks for (children, moves), so that no
+/// cell leaves the host without.
+const ASKED_IDS: u32 = 1 << 31;
+
+/// Whether fewer than `limit` identifiers were given.
+fn ids_below(limit: u32) -> bool {
+    NEXT_ID.load(Ordering::Relaxed) < limit
+}
+
+/// An identifier no cell or domain had in this boot; `None` once they run
+/// out. They key claims, grants, sockets and what a domain shares, so one
+/// used twice would give a cell what was another's.
+fn new_id() -> Option<u32> {
+    ids_below(CELL_IDS).then(|| NEXT_ID.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Makes `next` the next identifier; returns what it was.
+#[cfg(feature = "ktest")]
+pub fn set_next_id(next: u32) -> u32 {
+    NEXT_ID.swap(next, Ordering::Relaxed)
+}
 /// The kernel's generator, seeded from the hardware by [`init`]: each cell
 /// splits its own off it (design D2 of `add-crypto-random`).
 static RANDOM: Global<Batched> = Global::new(Batched::new(Generator::from_key([0; 32])));
