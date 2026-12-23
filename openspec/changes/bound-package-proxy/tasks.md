@@ -8,5 +8,5 @@
 - [x] 1.3 `until`'s deadline and line limit. Verify: a host test with a builder
   that prints without a newline and one that is silent
 - [x] 1.4 The size and stall limits of a received transfer. Verify: a host test
-- [ ] 1.5 The script waits for a file as long as the build lasts. Verify: the
+- [x] 1.5 The script waits for a file as long as the build lasts. Verify: the
   control step's builds pass; the wait itself is the host's deadline (1.3)
