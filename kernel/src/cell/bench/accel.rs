@@ -247,12 +247,15 @@ pub(super) fn accel_sessions() -> Result<SessionFigures, alloc::string::String> 
         }];
         let prefilled = Host::accel_reprefilled();
         let start = now_ns();
-        let mut refused = None;
+        let mut bound = super::super::Binds {
+            accels: &binds,
+            ..Default::default()
+        };
         let id = host
-            .resume_bound(loaded, Resume::Lazy, true, false, &binds, &mut refused)
+            .resume_bound(loaded, Resume::Lazy, true, false, &mut bound)
             .map_err(|_| "the loaded cell does not fit")?;
         cells.push(id);
-        if let Some(e) = refused {
+        if let Some(e) = bound.accel_refused {
             return Err(format!("its handle: {e:?}"));
         }
         host.run_until(end, |_| Host::accel_settled());
