@@ -18,6 +18,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(connections_are_held_and_shared_by_children, 30),
     ktest_case!(a_carved_budget_must_fit),
     ktest_case!(the_deadline_counts_live_time, 20),
+    ktest_case!(budgets_set_while_suspended_hold, 20),
     ktest_case!(the_action_reaches_the_subtree, 10),
     ktest_case!(promoted_cells_keep_the_deadline, 20),
     ktest_case!(copies_and_templates_keep_the_time_left, 10),
@@ -266,6 +267,41 @@ fn the_deadline_counts_live_time() {
     );
     assert_eq!(host.expired(due), [(id, OnDeadline::Suspend)]);
     assert!(!deadline_due(&host), "the deadline is removed");
+    assert!(host.kill(id));
+}
+
+/// Spec `cell-hierarchy`, "Limits changed while suspended": a deadline, a
+/// network budget and an egress policy given to a suspended cell hold once
+/// it is resumed.
+fn budgets_set_while_suspended_hold() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "idle", &[]);
+    let snapshot = host.suspend(id).expect("live");
+    host.set_budgets(id, None, Some(Some((100 * MS, OnDeadline::Suspend))))
+        .expect("a deadline");
+    let t0 = now_ns();
+    let id = host
+        .resume(snapshot, Resume::Lazy, true, true)
+        .expect("resume");
+    host.run_until(t0 + 10_000 * MS, due);
+    let at = now_ns();
+    assert!(at >= t0 + 100 * MS, "due early");
+    assert_eq!(host.expired(at), [(id, OnDeadline::Suspend)]);
+    assert!(host.kill(id));
+
+    let Some((ip, port)) = echo(&mut host) else {
+        return;
+    };
+    let at = alloc::format!("{}.{}.{}.{}:{port}", ip[0], ip[1], ip[2], ip[3]);
+    let id = spawn(&mut host, "reach", &[b"conns", b"3", at.as_bytes()]);
+    let snapshot = host.suspend(id).expect("live");
+    host.set_budgets(id, budget(u64::MAX, 2), None)
+        .expect("a budget");
+    assert!(host.set_egress(id, crate::wire::echo_egress()));
+    let id = host
+        .resume(snapshot, Resume::Lazy, true, true)
+        .expect("resume");
+    assert_eq!(said(&mut host, id), "CCNC\n");
     assert!(host.kill(id));
 }
 
