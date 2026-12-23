@@ -783,9 +783,6 @@ fn an_edited_file_names_no_endpoint() {
     // Both open their end and wait for a line.
     host.run_until(crate::cell::now_ns() + 20_000_000, |_| false);
     let mut original = host.suspend(holder).expect("suspended");
-    go(&mut host, peer);
-    host.run(|h| h.finished(peer).is_some());
-    assert_eq!(output(&host, peer), "after read -11 write 1\n");
     let crc = crate::arch::mem::crc32c;
     let kept = original.handles();
     original.set_handles(&Default::default());
@@ -822,11 +819,16 @@ fn an_edited_file_names_no_endpoint() {
         host.run(|h| h.finished(id).is_some());
         ends.push(output(&host, id));
     }
+    // The copy's is a stream that was reset: its write raises SIGPIPE. The
+    // original's is whole: empty, open, and its peer there to write to.
     assert_eq!(
         ends,
-        ["after read -104 write -32\n", "after read 1 write -32\n"],
+        ["after read -104", "after read -11 write 1\n"],
         "the edited file's cell, then the original"
     );
+    go(&mut host, peer);
+    host.run(|h| h.finished(peer).is_some());
+    assert_eq!(output(&host, peer), "after read 0 write -32\n");
     assert!(host.tree().is_empty());
 }
 
