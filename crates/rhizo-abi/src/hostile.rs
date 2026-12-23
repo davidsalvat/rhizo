@@ -193,7 +193,7 @@ impl<F: EntryFormat> Machine<F> {
             tlb,
             frames,
             services: Quiet {
-                room: 1 << 20,
+                room: 4 << 20, // a socket of each kind, and refusals after
                 ..Quiet::default()
             },
             fs,
@@ -202,6 +202,40 @@ impl<F: EntryFormat> Machine<F> {
             pager: Ranges::default(),
             kernel: kernel_frames,
             format: core::marker::PhantomData,
+        }
+    }
+
+    /// Opens, with the cell's own calls, a descriptor of every kind after
+    /// its file's: both ends of a pair of Unix sockets and of a pipe with
+    /// bytes waiting, a listening TCP socket, a UDP socket, an event
+    /// counter, an `epoll` instance, a directory and a fresh TCP socket;
+    /// and makes a directory to remove. The page holds [`SHAPES`] already.
+    fn open_every_kind(&mut self) {
+        for (x86, args) in [
+            (53, [1, 1, 0, FDS, 0, 0]),                // socketpair
+            (293, [FDS, 0, 0, 0, 0, 0]),               // pipe2
+            (41, [2, 1, 0, 0, 0, 0]),                  // socket, TCP
+            (50, [TCP, 4, 0, 0, 0, 0]),                // listen
+            (41, [2, 2, 0, 0, 0, 0]),                  // socket, UDP
+            (290, [1, 0, 0, 0, 0, 0]),                 // eventfd2
+            (291, [0; 6]),                             // epoll_create1
+            (257, [AT_FDCWD, ROOT, 0, 0, 0, 0]),       // openat
+            (41, [2, 1, 0, 0, 0, 0]),                  // socket, TCP
+            (258, [AT_FDCWD, SUBDIR, 0o755, 0, 0, 0]), // mkdirat
+            (1, [PAIR, PATH, 8, 0, 0, 0]),             // write
+            (1, [PIPE_IN, PATH, 8, 0, 0, 0]),          // write
+        ] {
+            let nr = same_call(x86, self.abi.arch).unwrap();
+            let (outcome, result) = self.call(nr, args);
+            assert!(outcome == Outcome::Resume && result >= 0, "{x86}: {result}");
+        }
+    }
+
+    /// Puts [`SHAPES`] and `words` in the cell's page.
+    fn fill(&mut self, words: &[u64]) {
+        let at = self.pt_translate(DATA).unwrap().phys;
+        for (i, &word) in SHAPES.iter().chain(words).enumerate() {
+            self.mem.write_u64(at + i as u64 * 8, word);
         }
     }
 
@@ -283,6 +317,7 @@ fn arg() -> impl Strategy<Value = u64> {
         0u64..0x0000_8000_0000_0000,
         DATA..DATA + FRAME_SIZE,
         (1u32..64).prop_map(|s| 1u64 << s),
+        (0u64..512).prop_map(|i| DATA + i * 8),
         prop::sample::select(vec![
             0,
             u64::MAX,
@@ -304,24 +339,175 @@ fn arg() -> impl Strategy<Value = u64> {
     ]
 }
 
-/// Any call number: mostly implemented ones, some never assigned.
-fn number() -> impl Strategy<Value = u64> {
-    prop_oneof![8 => 0u64..460, 1 => any::<u64>(), 1 => 1024u64..100_000]
+/// The numbers of `arch`'s implemented calls, as its decoder has them: a
+/// new call is among them from its first day.
+fn implemented(arch: Arch) -> Vec<u64> {
+    (0..1024).filter(|&nr| arch.decode(nr).is_some()).collect()
 }
 
-fn calls() -> impl Strategy<Value = Vec<(u64, [u64; 6])>> {
-    prop::collection::vec(
-        (number(), [arg(), arg(), arg(), arg(), arg(), arg()]),
-        1..40,
+/// The number on `arch` of the call x86_64 numbers `nr`, if it has it.
+fn same_call(nr: u64, arch: Arch) -> Option<u64> {
+    let call = Arch::X86_64.decode(nr);
+    let mut all = implemented(arch).into_iter();
+    all.find(|&n| arch.decode(n) == call)
+}
+
+/// Any call number: mostly implemented ones, some never assigned.
+fn number(arch: Arch) -> impl Strategy<Value = u64> {
+    prop_oneof![
+        8 => prop::sample::select(implemented(arch)),
+        1 => any::<u64>(),
+        1 => 0u64..100_000,
+    ]
+}
+
+/// What [`Machine::fill`] puts at the start of the cell's page, a word
+/// each; the rest is random.
+const SHAPES: [u64; 40] = {
+    let mut w = [0; 40];
+    w[0] = u64::from_le_bytes(*b"/f\0\0\0\0\0\0"); // PATH
+    w[1] = u64::from_le_bytes(*b"/new\0\0\0\0"); // NEW
+    w[2] = u64::from_le_bytes(*b"/\0\0\0\0\0\0\0"); // ROOT
+    w[3] = 2 | 0x5000 << 16 | 0x0100_007f << 32; // INET: 127.0.0.1:80
+    w[6] = 16; // LEN
+    w[7] = SPARE; // IOV
+    w[8] = 64;
+    w[9] = u64::from_le_bytes(*b"/d\0\0\0\0\0\0"); // SUBDIR
+    (w[12], w[13]) = (IOV, 1); // MSG
+    w[18] = 100_000; // TIME: 0.1 ms, or 0.1 s where it is a `timeval`
+    w[20] = 1 << 10; // SET: a signal
+    w[21] = 1; // EVENT: readable
+    w[23] = FILE_FD | 1 << 32; // POLL
+    w[24] = 0x0005_0f00; // CLONE: a thread's flags
+    (w[29], w[30]) = (SPARE, 256); // its stack
+    (w[35], w[36], w[37]) = (0x40_0000, 0x0400_0000, 0x40_0000); // ACTION
+    w
+};
+const PATH: u64 = DATA;
+const NEW: u64 = DATA + 8;
+const ROOT: u64 = DATA + 2 * 8;
+const INET: u64 = DATA + 3 * 8;
+const LEN: u64 = DATA + 6 * 8;
+const IOV: u64 = DATA + 7 * 8;
+const MSG: u64 = DATA + 10 * 8;
+const TIME: u64 = DATA + 17 * 8;
+const SET: u64 = DATA + 20 * 8;
+const EVENT: u64 = DATA + 21 * 8;
+const POLL: u64 = DATA + 23 * 8;
+const CLONE: u64 = DATA + 24 * 8;
+const ACTION: u64 = DATA + 35 * 8;
+const SUBDIR: u64 = DATA + 9 * 8;
+/// Room of the cell's own, for results.
+const SPARE: u64 = DATA + 2048;
+/// Where [`Machine::open_every_kind`] gets its descriptors.
+const FDS: u64 = DATA + 4088;
+
+// The descriptors [`Machine::open_every_kind`] opens after [`FILE_FD`].
+const PAIR: u64 = 4;
+const PEER: u64 = 5;
+const PIPE: u64 = 6;
+const PIPE_IN: u64 = 7;
+const TCP: u64 = 8;
+const UDP: u64 = 9;
+const COUNTER: u64 = 10;
+const EPOLL: u64 = 11;
+const DIR: u64 = 12;
+const STREAM: u64 = 13;
+
+/// Calls (x86_64 numbers) that get past the checks of their arguments, for
+/// [`calls`] to spoil one or two of them.
+#[rustfmt::skip]
+const SOUND: &[(u64, [u64; 6])] = &[
+    (0, [FILE_FD, SPARE, 64, 0, 0, 0]), (0, [PIPE, SPARE, 64, 0, 0, 0]), // read
+    (1, [FILE_FD, SPARE, 64, 0, 0, 0]), (1, [PIPE_IN, SPARE, 64, 0, 0, 0]), // write
+    (0, [COUNTER, SPARE, 8, 0, 0, 0]), (1, [COUNTER, LEN, 8, 0, 0, 0]),
+    (2, [PATH, 0, 0, 0, 0, 0]), (4, [PATH, SPARE, 0, 0, 0, 0]), // open, stat
+    (3, [PEER, 0, 0, 0, 0, 0]), (5, [FILE_FD, SPARE, 0, 0, 0, 0]), // close, fstat
+    (6, [PATH, SPARE, 0, 0, 0, 0]), (7, [POLL, 1, 0, 0, 0, 0]), // lstat, poll
+    (8, [FILE_FD, 9, 0, 0, 0, 0]), // lseek
+    (9, [0, 0x3000, 3, 0x22, u64::MAX, 0]), (9, [0, 0x1000, 1, 2, FILE_FD, 0]), // mmap
+    (10, [DATA, 0x1000, 3, 0, 0, 0]), (11, [HEAP, 0x1000, 0, 0, 0, 0]), // mprotect, munmap
+    (12, [HEAP + 0x3000, 0, 0, 0, 0, 0]), // brk
+    (13, [10, ACTION, 0, 8, 0, 0]), (14, [0, SET, SPARE, 8, 0, 0]), // rt_sigaction, _procmask
+    (15, [0; 6]), (16, [TCP, 0x5421, LEN, 0, 0, 0]), // rt_sigreturn, ioctl
+    (17, [FILE_FD, SPARE, 64, 0, 0, 0]), (18, [FILE_FD, SPARE, 64, 0, 0, 0]), // pread, pwrite
+    (19, [FILE_FD, IOV, 1, 0, 0, 0]), (20, [FILE_FD, IOV, 1, 0, 0, 0]), // readv, writev
+    (21, [PATH, 0, 0, 0, 0, 0]), (22, [SPARE, 0, 0, 0, 0, 0]), // access, pipe
+    (23, [0, 0, 0, 0, TIME, 0]), (28, [DATA, 0x1000, 3, 0, 0, 0]), // select, madvise
+    (32, [TCP, 0, 0, 0, 0, 0]), (33, [PAIR, 20, 0, 0, 0, 0]), // dup, dup2
+    (35, [TIME, 0, 0, 0, 0, 0]), (41, [2, 1, 0, 0, 0, 0]), // nanosleep, socket
+    (42, [UDP, INET, 16, 0, 0, 0]), // connect
+    (43, [TCP, SPARE, LEN, 0, 0, 0]), (288, [TCP, SPARE, LEN, 0x800, 0, 0]), // accept, accept4
+    (44, [PAIR, SPARE, 64, 0, 0, 0]), (44, [UDP, SPARE, 64, 0, INET, 16]), // sendto
+    (45, [PEER, SPARE, 64, 0x40, SPARE, LEN]), // recvfrom
+    (46, [PAIR, MSG, 0, 0, 0, 0]), (47, [PEER, MSG, 0x40, 0, 0, 0]), // sendmsg, recvmsg
+    (48, [PAIR, 1, 0, 0, 0, 0]), (49, [UDP, INET, 16, 0, 0, 0]), // shutdown, bind
+    (49, [STREAM, INET, 16, 0, 0, 0]), (50, [TCP, 4, 0, 0, 0, 0]), // bind, listen
+    (51, [UDP, SPARE, LEN, 0, 0, 0]), (52, [PAIR, SPARE, LEN, 0, 0, 0]), // getsockname, _peername
+    (53, [1, 1, 0, SPARE, 0, 0]), (54, [TCP, 1, 2, LEN, 4, 0]), // socketpair, setsockopt
+    (55, [TCP, 1, 4, SPARE, LEN, 0]), (56, [0x0005_0f00, SPARE + 256, 0, 0, 0, 0]), // getsockopt, clone
+    (435, [CLONE, 88, 0, 0, 0, 0]), (62, [9, 17, 0, 0, 0, 0]), // clone3, kill
+    (200, [9, 17, 0, 0, 0, 0]), (234, [9, 9, 17, 0, 0, 0]), // tkill, tgkill
+    (72, [FILE_FD, 3, 0, 0, 0, 0]), (77, [FILE_FD, 9000, 0, 0, 0, 0]), // fcntl, ftruncate
+    (217, [DIR, SPARE, 1024, 0, 0, 0]), (79, [SPARE, 64, 0, 0, 0, 0]), // getdents64, getcwd
+    (80, [ROOT, 0, 0, 0, 0, 0]), (82, [PATH, NEW, 0, 0, 0, 0]), // chdir, rename
+    (83, [NEW, 0o755, 0, 0, 0, 0]), (84, [SUBDIR, 0, 0, 0, 0, 0]), // mkdir, rmdir
+    (87, [PATH, 0, 0, 0, 0, 0]), (127, [SPARE, 8, 0, 0, 0, 0]), // unlink, rt_sigpending
+    (128, [SET, SPARE, TIME, 8, 0, 0]), (130, [SET, 8, 0, 0, 0, 0]), // rt_sigtimedwait, _suspend
+    (131, [0, SPARE, 0, 0, 0, 0]), (157, [15, PATH, 0, 0, 0, 0]), // sigaltstack, prctl
+    (202, [SPARE, 0x80, 0, TIME, 0, 0]), (202, [SPARE, 0x81, 1, 0, 0, 0]), // futex
+    (204, [0, 128, SPARE, 0, 0, 0]), (228, [1, SPARE, 0, 0, 0, 0]), // sched_getaffinity, clock_gettime
+    (230, [1, 0, TIME, 0, 0, 0]), (232, [EPOLL, SPARE, 4, 0, 0, 0]), // clock_nanosleep, epoll_wait
+    (233, [EPOLL, 1, PAIR, EVENT, 0, 0]), (233, [EPOLL, 1, TCP, EVENT, 0, 0]), // epoll_ctl
+    (281, [EPOLL, SPARE, 4, 0, 0, 0]), (290, [1, 0, 0, 0, 0, 0]), // epoll_pwait, eventfd2
+    (257, [AT_FDCWD, PATH, 2, 0, 0, 0]), (257, [AT_FDCWD, NEW, 0x42, 0, 0, 0]), // openat
+    (257, [AT_FDCWD, ROOT, 0x10000, 0, 0, 0]), (258, [AT_FDCWD, NEW, 0o755, 0, 0, 0]), // mkdirat
+    (262, [AT_FDCWD, PATH, SPARE, 0, 0, 0]), (263, [AT_FDCWD, PATH, 0, 0, 0, 0]), // newfstatat, unlinkat
+    (264, [AT_FDCWD, PATH, AT_FDCWD, NEW, 0, 0]), (269, [AT_FDCWD, PATH, 0, 0, 0, 0]), // renameat, faccessat
+    (316, [AT_FDCWD, PATH, AT_FDCWD, NEW, 1, 0]), (439, [AT_FDCWD, PATH, 0, 0, 0, 0]), // renameat2, faccessat2
+    (270, [0, 0, 0, 0, TIME, 0]), (271, [POLL, 1, TIME, 0, 0, 0]), // pselect6, ppoll
+    (291, [0; 6]), (292, [FILE_FD, 21, 0, 0, 0, 0]), (293, [SPARE, 0, 0, 0, 0, 0]), // epoll_create1, dup3, pipe2
+    (302, [0, 3, 0, SPARE, 0, 0]), (318, [SPARE, 64, 0, 0, 0, 0]), // prlimit64, getrandom
+    (332, [AT_FDCWD, PATH, 0, 0x7ff, SPARE, 0]), (63, [SPARE, 0, 0, 0, 0, 0]), // statx, uname
+];
+
+type Call = (u64, [u64; 6]);
+
+/// Calls of any number with any arguments, and as many [`SOUND`] ones, each
+/// with up to two arguments replaced by any.
+fn calls(arch: Arch) -> impl Strategy<Value = Vec<Call>> {
+    let sound = SOUND
+        .iter()
+        .filter_map(|&(nr, args)| Some((same_call(nr, arch)?, args)));
+    let spoilt = (
+        prop::sample::select(sound.collect::<Vec<Call>>()),
+        prop::collection::vec((0..6usize, arg()), 0..3),
     )
+        .prop_map(|((nr, mut args), spoil)| {
+            for (i, by) in spoil {
+                args[i] = by;
+            }
+            (nr, args)
+        });
+    let any = (number(arch), [arg(), arg(), arg(), arg(), arg(), arg()]);
+    prop::collection::vec(prop_oneof![spoilt, any], 1..40)
+}
+
+/// The words [`Machine::fill`] puts after [`SHAPES`].
+fn page() -> impl Strategy<Value = Vec<u64>> {
+    let word = prop_oneof![0u64..24, any::<u64>(), arg()];
+    prop::collection::vec(word, 512 - SHAPES.len())
 }
 
 /// Runs `calls` in a fresh machine and checks the kernel's promises: every
 /// result is a value or an errno, kernel memory is as before (a change would
 /// stay, so it is compared once at the end), the kernel's messages are
 /// bounded, and every frame comes back.
-fn survive<F: EntryFormat>(arch: Arch, shared: bool, calls: &[(u64, [u64; 6])]) {
-    survive_in(Machine::<F>::new(arch, shared), calls);
+fn survive<F: EntryFormat>(arch: Arch, shared: bool, page: &[u64], calls: &[Call]) {
+    let mut m = Machine::<F>::new(arch, shared);
+    m.fill(page);
+    m.open_every_kind();
+    survive_in(m, calls);
 }
 
 /// [`survive`] in machine `m`.
@@ -360,16 +546,16 @@ fn survive_in<F: EntryFormat>(mut m: Machine<F>, calls: &[(u64, [u64; 6])]) {
 
 proptest! {
     #[test]
-    fn x86_64_cells_cannot_hurt_the_kernel(calls in calls()) {
-        survive::<X86_64>(Arch::X86_64, true, &calls);
+    fn x86_64_cells_cannot_hurt_the_kernel(page in page(), calls in calls(Arch::X86_64)) {
+        survive::<X86_64>(Arch::X86_64, true, &page, &calls);
     }
 
     #[test]
-    fn aarch64_cells_cannot_hurt_the_kernel(calls in calls()) {
-        survive::<Aarch64>(Arch::Aarch64, false, &calls);
+    fn aarch64_cells_cannot_hurt_the_kernel(page in page(), calls in calls(Arch::Aarch64)) {
+        survive::<Aarch64>(Arch::Aarch64, false, &page, &calls);
     }
 
-    /// Every call that takes a pointer answers `EFAULT` for one outside the
+    /// Every call of [`pointer_calls`] answers `EFAULT` for one outside the
     /// cell: in the kernel half, non-canonical, the last page of the lower
     /// half, or simply unmapped.
     #[test]
@@ -384,6 +570,8 @@ proptest! {
     ) {
         for (arch, shared) in [(Arch::X86_64, true), (Arch::Aarch64, false)] {
             let mut m = Machine::<X86_64>::new(arch, shared);
+            m.fill(&[]);
+            m.open_every_kind();
             let kernel = m.kernel_memory();
             for (a64, x86, args) in pointer_calls(p, n) {
                 let nr = if arch == Arch::Aarch64 { a64 } else { x86 };
@@ -396,8 +584,8 @@ proptest! {
     }
 }
 
-/// (AArch64 number, x86_64 number, arguments) of every call that reads or
-/// writes user memory, with `p` as its pointer and `n` as its length.
+/// (AArch64 number, x86_64 number, arguments) of calls that read or write
+/// user memory, with `p` as its pointer and `n` as its length.
 fn pointer_calls(p: u64, n: u64) -> Vec<(u64, u64, [u64; 6])> {
     let cwd = AT_FDCWD;
     vec![
@@ -428,6 +616,28 @@ fn pointer_calls(p: u64, n: u64) -> Vec<(u64, u64, [u64; 6])> {
         (135, 14, [0, 0, p, 8, 0, 0]),               // rt_sigprocmask
         (261, 302, [0, 3, 0, p, 0, 0]),              // prlimit64
         (163, 97, [3, p, 0, 0, 0, 0]),               // getrlimit
+        (65, 19, [FILE_FD, p, 1, 0, 0, 0]),          // readv
+        (61, 217, [DIR, p, 1024, 0, 0, 0]),          // getdents64
+        (291, 332, [cwd, PATH, 0, 0x7ff, p, 0]),     // statx (result)
+        (59, 293, [p, 0, 0, 0, 0, 0]),               // pipe2
+        (73, 271, [p, 1, TIME, 0, 0, 0]),            // ppoll
+        (21, 233, [EPOLL, 1, PAIR, p, 0, 0]),        // epoll_ctl
+        (199, 53, [1, 1, 0, p, 0, 0]),               // socketpair
+        (200, 49, [UDP, p, 16, 0, 0, 0]),            // bind
+        (203, 42, [UDP, p, 16, 0, 0, 0]),            // connect
+        (204, 51, [UDP, p, LEN, 0, 0, 0]),           // getsockname
+        (208, 54, [TCP, 1, 2, p, 4, 0]),             // setsockopt
+        (209, 55, [TCP, 1, 4, p, LEN, 0]),           // getsockopt
+        (206, 44, [PAIR, p, n, 0, 0, 0]),            // sendto
+        (211, 46, [PAIR, p, 0, 0, 0, 0]),            // sendmsg
+        (212, 47, [PEER, p, 0x40, 0, 0, 0]),         // recvmsg
+        (134, 13, [10, p, 0, 8, 0, 0]),              // rt_sigaction (new)
+        (136, 127, [p, 8, 0, 0, 0, 0]),              // rt_sigpending
+        (133, 130, [p, 8, 0, 0, 0, 0]),              // rt_sigsuspend
+        (137, 128, [p, 0, TIME, 8, 0, 0]),           // rt_sigtimedwait
+        (132, 131, [p, 0, 0, 0, 0, 0]),              // sigaltstack
+        (435, 435, [p, 88, 0, 0, 0, 0]),             // clone3
+        (123, 204, [0, 128, p, 0, 0, 0]),            // sched_getaffinity
     ]
 }
 
@@ -593,15 +803,17 @@ fn rich_fs() -> rhizo_fs::Fs {
 
 /// Calls on descriptors and paths: any of them, with descriptors and
 /// small values most of the time.
-fn file_calls() -> impl Strategy<Value = Vec<(u64, [u64; 6])>> {
+fn file_calls(arch: Arch) -> impl Strategy<Value = Vec<Call>> {
     // x86_64: read, write, close, fstat, poll, lseek, mmap, pread64,
     // pwrite64, readv, writev, pipe, dup, dup2, fcntl, ftruncate,
     // getdents64, getcwd, chdir, epoll_wait, epoll_ctl, openat, mkdirat,
     // unlinkat, renameat, eventfd2, newfstatat, ioctl, connect, bind.
-    let nr = prop::sample::select(vec![
+    let nr = [
         0u64, 1, 3, 5, 7, 8, 9, 17, 18, 19, 20, 22, 32, 33, 72, 77, 217, 79, 80, 232, 233, 257,
         258, 263, 264, 290, 262, 16, 42, 49,
-    ]);
+    ];
+    let nr = nr.into_iter().filter_map(|nr| same_call(nr, arch));
+    let nr = prop::sample::select(nr.collect::<Vec<_>>());
     let small = || prop_oneof![4 => (0u64..24).boxed(), 1 => arg().boxed()].boxed();
     prop::collection::vec(
         (
@@ -619,12 +831,25 @@ fn file_calls() -> impl Strategy<Value = Vec<(u64, [u64; 6])>> {
     )
 }
 
-/// `bytes` with `edits` (position modulo the length, new byte) made and
+/// Where `bytes` hold structure: outside long runs of one byte, which are
+/// file contents and nearly all of an encoded file system.
+fn structure(bytes: &[u8]) -> Vec<usize> {
+    let (mut at, mut out) = (0, Vec::new());
+    for run in bytes.chunk_by(|a, b| a == b) {
+        if run.len() < 200 {
+            out.extend(at..at + run.len());
+        }
+        at += run.len();
+    }
+    out
+}
+
+/// `bytes` with `edits` (a place in its [`structure`], new byte) made and
 /// cut to `keep` bytes when given.
 fn mutated(mut bytes: Vec<u8>, edits: &[(usize, u8)], keep: Option<usize>) -> Vec<u8> {
+    let places = structure(&bytes);
     for &(at, b) in edits {
-        let n = bytes.len();
-        bytes[at % n] = b;
+        bytes[places[at % places.len()]] = b;
     }
     if let Some(k) = keep {
         bytes.truncate(k % (bytes.len() + 1));
@@ -640,7 +865,7 @@ proptest! {
     fn decoded_files_cannot_hurt_the_kernel(
         edits in prop::collection::vec((any::<usize>(), any::<u8>()), 0..4),
         keep in prop::option::weighted(0.1, any::<usize>()),
-        calls in file_calls(),
+        calls in file_calls(Arch::X86_64),
     ) {
         let mut bytes = Vec::new();
         rich_fs().encode(&mut bytes);
@@ -648,20 +873,54 @@ proptest! {
         if let Ok(fs) = rhizo_fs::Fs::decode(&bytes) {
             let mut m = Machine::<X86_64>::new(Arch::X86_64, true);
             m.fs = fs;
+            m.fill(&[]);
             survive_in(m, &calls);
         }
     }
 
-    /// Random bytes never decode into a file system that breaks.
+    /// Random bytes never decode into a file system that breaks: alone
+    /// (hardly ever accepted), or over a stretch of an encoded one.
     #[test]
     fn random_bytes_are_refused_or_work(
-        bytes in prop::collection::vec(any::<u8>(), 0..256),
-        calls in file_calls(),
+        alone in prop::collection::vec(any::<u8>(), 0..256),
+        at in any::<usize>(),
+        noise in prop::collection::vec(any::<u8>(), 1..16),
+        calls in file_calls(Arch::Aarch64),
     ) {
-        if let Ok(fs) = rhizo_fs::Fs::decode(&bytes) {
-            let mut m = Machine::<Aarch64>::new(Arch::Aarch64, false);
-            m.fs = fs;
-            survive_in(m, &calls);
+        let mut bytes = Vec::new();
+        rich_fs().encode(&mut bytes);
+        let at = structure(&bytes)[at % structure(&bytes).len()];
+        for (b, n) in bytes[at..].iter_mut().zip(noise) {
+            *b = n;
+        }
+        for bytes in [alone, bytes] {
+            if let Ok(fs) = rhizo_fs::Fs::decode(&bytes) {
+                let mut m = Machine::<Aarch64>::new(Arch::Aarch64, false);
+                m.fs = fs;
+                m.fill(&[]);
+                survive_in(m, &calls);
+            }
+        }
+    }
+}
+
+/// Every [`SOUND`] call does its work or waits in a fresh cell, or it would
+/// spend the fuzzers' cases on the first check of its arguments.
+#[test]
+fn sound_calls_get_past_their_checks() {
+    for arch in [Arch::X86_64, Arch::Aarch64] {
+        for &(x86, args) in SOUND {
+            let Some(nr) = same_call(x86, arch) else {
+                continue;
+            };
+            let mut m = Machine::<X86_64>::new(arch, true);
+            m.fill(&[]);
+            m.open_every_kind();
+            let (outcome, result) = m.call(nr, args);
+            assert!(
+                outcome != Outcome::Resume || result >= 0,
+                "{arch:?} {x86} {args:x?}: {result}"
+            );
         }
     }
 }

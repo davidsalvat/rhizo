@@ -23,6 +23,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(idle_cpus_outside_a_set_wait, 25),
     ktest_case!(deadlines_in_a_set_are_met, 25),
     ktest_case!(reparented_root_takes_its_set, 25),
+    ktest_case!(a_set_given_while_suspended_holds, 25),
     ktest_case!(cells_kept_stay_within_the_cap, 25),
     ktest_case!(promoted_copies_weigh_no_more, 25),
     ktest_case!(stopped_cells_keep_their_part_of_a_cap),
@@ -301,7 +302,8 @@ fn an_ended_cell_is_charged() {
 /// Whichever way each ends, what it used does not come back to the cell
 /// with its reservation; what it did not use does.
 fn cpu_time_children_used_is_spent() {
-    // Far apart: a host that stalls within a slice adds to what a cell used.
+    // Far apart: a cell that spins alone overruns by up to its slice of two
+    // ticks, 20 ms, and by whatever its host stalls.
     const SPIN: u64 = 20_000_000;
     const LIMIT: u64 = 400_000_000;
     let mut host = Host::new();
@@ -378,7 +380,8 @@ fn spin_for(host: &mut Host, id: u32, ns: u64) -> u64 {
 /// as a template, and a copy of a template's snapshot, whose cell used half
 /// of its own: each counts from its place, and the parent pays for that.
 fn cpu_time_used_elsewhere_is_not_the_parents() {
-    // Far apart: a host that stalls within a slice adds to what a cell used.
+    // Far apart: a cell that spins alone overruns by up to its slice of two
+    // ticks, 20 ms, and by whatever its host stalls.
     const SPIN: u64 = 20_000_000;
     const LIMIT: u64 = 400_000_000;
     let mut host = Host::new();
@@ -658,6 +661,32 @@ fn reparented_root_takes_its_set() {
         );
     }
     assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-hierarchy`, "Limits changed while suspended": a suspended
+/// cell given an exclusive CPU set runs only there once resumed. Needs a
+/// third CPU.
+fn a_set_given_while_suspended_holds() {
+    let cpus = crate::smp::count();
+    if cpus < 3 {
+        return;
+    }
+    let mut host = Host::new();
+    let root = spawn(&mut host, "idle", &[]);
+    parent(&mut host, root, 1);
+    let cell = spinner_under(&mut host, root, child(4, 1 << 55, 0, u32::MAX));
+    let snapshot = host.suspend(cell).expect("suspended");
+    let set = 1 << (cpus - 1);
+    host.reparent_on(cell, HOST, set, Actor::Host)
+        .expect("a root with its set");
+    let back = host
+        .resume(snapshot, Resume::Eager, false, false)
+        .expect("resumed");
+    host.run_until(now_ns() + 200_000_000, |_| false);
+    assert!(host.kill(back));
+    let on = u64::from(host.finished(back).expect("ended").cpus);
+    assert_eq!(on, set, "the CPUs it ran on");
+    assert!(host.kill(root));
 }
 
 /// A run ends only once no cell can ever run again: a cell alone in the

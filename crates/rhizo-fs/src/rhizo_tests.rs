@@ -420,7 +420,7 @@ fn rhizo_dir_keeps_the_inbox() {
     );
     assert_eq!(fs.rhizo_entry(None, b"/run/rhizo/inbox"), Ok(Kept::Inbox));
     assert!(!fs.has_sockets(), "no socket of its own");
-    assert_eq!(fs.sockets().count(), 0);
+    assert_eq!((fs.sockets().count(), fs.sockets_held()), (0, 0));
     assert_eq!(
         fs.unlink(None, b"/run/rhizo/inbox", false),
         Err(Error::ReadOnly)

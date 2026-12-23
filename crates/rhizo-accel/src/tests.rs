@@ -29,18 +29,21 @@ fn request() -> impl Strategy<Value = Request> {
         }),
         (any::<u32>(), proptest::collection::vec(any::<u32>(), 0..40))
             .prop_map(|(session, tokens)| Request::Append { session, tokens }),
-        (any::<u32>(), any::<u32>(), any::<u32>(), any::<u64>()).prop_map(
-            |(session, max, temperature, seed)| {
+        (
+            (any::<u32>(), proptest::collection::vec(any::<u32>(), 0..40)),
+            (any::<u32>(), any::<u32>(), any::<u64>())
+        )
+            .prop_map(|((session, tokens), (max, temperature, seed))| {
                 Request::Generate {
                     session,
+                    tokens,
                     params: Params {
                         max,
                         temperature,
                         seed,
                     },
                 }
-            }
-        ),
+            }),
         any::<u32>().prop_map(|session| Request::Close { session }),
         any::<u32>().prop_map(|session| Request::Fork { session }),
         any::<u32>().prop_map(|session| Request::Export { session }),
@@ -57,6 +60,7 @@ fn failure() -> impl Strategy<Value = Failure> {
         Just(Failure::DeviceLost),
         Just(Failure::OutOfMemory),
         Just(Failure::Refused),
+        Just(Failure::Unavailable),
     ]
 }
 
@@ -171,8 +175,7 @@ fn frames_follow_one_another_on_a_stream() {
 }
 
 /// The fork of version 2 and its reply, byte for byte, in a frame of
-/// version 3 (which adds export and import, task 2.5); a fork in a version
-/// 1 or 2 frame is another protocol's.
+/// version 4; a fork in an older frame is another protocol's.
 #[test]
 fn a_fork_and_its_reply_are_fixed() {
     let h = Header { id: 7, domain: 3 };
@@ -182,7 +185,7 @@ fn a_fork_and_its_reply_are_fixed() {
         fork,
         [
             b"RA".as_slice(),
-            &[3, 5, 7, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 9, 0, 0, 0]
+            &[4, 5, 7, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 9, 0, 0, 0]
         ]
         .concat()
     );
@@ -197,7 +200,7 @@ fn a_fork_and_its_reply_are_fixed() {
         &forked[frame::HEADER_LEN..],
         &[10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     );
-    for older in [1, 2] {
+    for older in [1, 2, 3] {
         fork[2] = older;
         assert_eq!(Request::decode(&fork), Err(frame::Error::Foreign));
     }
@@ -208,6 +211,37 @@ fn a_fork_and_its_reply_are_fixed() {
     short[12..16].copy_from_slice(&3u32.to_le_bytes());
     short.pop();
     assert_eq!(Request::decode(&short), Err(frame::Error::Malformed));
+}
+
+/// A turn of version 4 and the failure it adds, byte for byte.
+#[test]
+fn a_turn_and_its_failure_are_fixed() {
+    let h = Header { id: 7, domain: 3 };
+    let mut turn = Vec::new();
+    Request::Generate {
+        session: 9,
+        tokens: vec![5, 6],
+        params: Params {
+            max: 8,
+            temperature: 1,
+            seed: 2,
+        },
+    }
+    .encode(h, &mut turn);
+    assert_eq!(turn[2..4], [4, 3]);
+    let words: Vec<u32> = turn[frame::HEADER_LEN..]
+        .chunks(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+    assert_eq!(words, [9, 8, 1, 2, 0, 2, 5, 6]);
+    let mut failed = Vec::new();
+    let failure = Failure::Unavailable;
+    Reply::Failed {
+        session: 9,
+        failure,
+    }
+    .encode(h, &mut failed);
+    assert_eq!(failed[frame::HEADER_LEN..], [9, 0, 0, 0, 7, 0]);
 }
 
 proptest! {

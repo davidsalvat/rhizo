@@ -18,6 +18,11 @@
 //!   its turn;
 //! - `queue LABEL`: as `resume`, but sends its turn before it waits, and
 //!   prints `sent` then; it reads the answer after the line;
+//! - `retry LABEL`: as `queue`, but sends its turn again if it is answered
+//!   `EIO`;
+//! - `refused LABEL`: as `resume`, but first sends its turn twice with a
+//!   `max` past its handle's memory, and prints `failed E` for each (its
+//!   answer's error number, 0 for none) before it waits;
 //! - `long LABEL`: as `resume`, but its context is two turns of 4,096
 //!   tokens (the session the accelerator benchmarks fork and restore);
 //! - `await LABEL`: as `resume`, but waits until `/run/rhizo/cell/go` is
@@ -162,7 +167,7 @@ fn chat(label: &[u8]) {
 }
 
 fn fork(label: &[u8]) {
-    context(label, 1, Wait::No, false);
+    context(label, 1, Wait::No, Before::Nothing);
 }
 
 /// What `context` waits for after `ready`.
@@ -175,34 +180,91 @@ enum Wait {
     Go,
 }
 
+/// What `context` does with its last turn before it waits.
+#[derive(Clone, Copy, PartialEq)]
+enum Before {
+    Nothing,
+    /// Sends it and prints `sent`.
+    Sent,
+    /// As `Sent`, to send it again if it is answered `EIO`.
+    Retried,
+    /// Sends it twice asking for more than its handle holds, and prints
+    /// `failed` and the error number each time.
+    Refused,
+}
+
 /// Sends a session on `LABEL` `rounds` turns of 4,096 tokens that
 /// generate none, prints `ready`, waits as `wait` says, then takes a turn
-/// (max 8; token 5) and prints its tokens; if `early`, sends that turn and
-/// prints `sent` before it waits.
-fn context(label: &[u8], rounds: u32, wait: Wait, early: bool) {
+/// (max 8; token 5) and prints its tokens; `before` says what it does with
+/// that turn before it waits.
+fn context(label: &[u8], rounds: u32, wait: Wait, before: Before) {
     let fd = open(label);
     check(fd >= 0, "open a session");
-    let fd = fd as usize;
+    turns(fd as usize, rounds, wait, before, 8);
+}
+
+/// As `context` waiting for a line, its last turn of `max`: 0 is answered
+/// by no tokens, more than its handle holds by a failure.
+fn last(label: &[u8], max: u32) {
+    let fd = open(label);
+    check(fd >= 0, "open a session");
+    turns(fd as usize, 1, Wait::Line, Before::Nothing, max);
+}
+
+/// Opens a session on `LABEL`, prints `open` and waits for a line before
+/// its first turn, then goes on as `context`.
+fn opened(label: &[u8]) {
+    let fd = open(label);
+    check(fd >= 0, "open a session");
+    print(b"open\n");
+    line();
+    turns(fd as usize, 1, Wait::No, Before::Nothing, 8);
+}
+
+/// Waits for a line on standard input.
+fn line() {
+    let mut line = [0u8; 8];
+    check(
+        syscall(nr::READ, [0, line.as_mut_ptr() as usize, 8, 0, 0, 0]) > 0,
+        "go",
+    );
+}
+
+/// What `context` does on its session `fd`, its last turn of `max`.
+fn turns(fd: usize, rounds: u32, wait: Wait, before: Before, max: u32) {
     let mut out = [0u32; 1024];
     let mut context = [0u32; TURN_MAX];
     for round in 0..rounds {
         for (i, t) in context.iter_mut().enumerate() {
             *t = ((round as usize * TURN_MAX + i) as u32 * 7) % 32_000;
         }
-        check(turn(fd, 0, &context, &mut out) == Ok(0), "the context");
+        let answer = turn(fd, 0, &context, &mut out);
+        if let Err(e) = answer {
+            print(b"error ");
+            print_number(e as usize);
+            print(b"\n");
+        }
+        check(answer == Ok(0), "the context");
     }
     print(b"ready\n");
-    if early {
-        send(fd, 8, &[5]);
-        print(b"sent\n");
+    match before {
+        Before::Nothing => {}
+        Before::Sent | Before::Retried => {
+            send(fd, 8, &[5]);
+            print(b"sent\n");
+        }
+        Before::Refused => {
+            for _ in 0..2 {
+                let e = turn(fd, 1 << 20, &[5], &mut out).err().unwrap_or(0);
+                print(b"failed ");
+                print_number(e as usize);
+                print(b"\n");
+            }
+        }
     }
-    let mut line = [0u8; 8];
     match wait {
         Wait::No => {}
-        Wait::Line => check(
-            syscall(nr::READ, [0, line.as_mut_ptr() as usize, 8, 0, 0, 0]) > 0,
-            "go",
-        ),
+        Wait::Line => line(),
         Wait::Go => {
             let go = b"/run/rhizo/cell/go\0";
             let ms: [usize; 2] = [0, 1_000_000];
@@ -215,10 +277,13 @@ fn context(label: &[u8], rounds: u32, wait: Wait, early: bool) {
             }
         }
     }
-    let n = match early {
-        true => answer(fd, &mut out),
-        false => turn(fd, 8, &[5], &mut out),
+    let mut n = match before {
+        Before::Sent | Before::Retried => answer(fd, &mut out),
+        _ => turn(fd, max, &[5], &mut out),
     };
+    if before == Before::Retried && n == Err(5) {
+        n = turn(fd, 8, &[5], &mut out);
+    }
     check(n == Ok(8), "eight tokens");
     print_tokens(b"tokens", &out[..8]);
 }
@@ -372,10 +437,15 @@ fn main() -> i32 {
     match arg(1) {
         Some(b"chat") => chat(label),
         Some(b"fork") => fork(label),
-        Some(b"resume") => context(label, 1, Wait::Line, false),
-        Some(b"queue") => context(label, 1, Wait::Line, true),
-        Some(b"await") => context(label, 1, Wait::Go, false),
-        Some(b"long") => context(label, 2, Wait::Line, false),
+        Some(b"resume") => context(label, 1, Wait::Line, Before::Nothing),
+        Some(b"queue") => context(label, 1, Wait::Line, Before::Sent),
+        Some(b"retry") => context(label, 1, Wait::Line, Before::Retried),
+        Some(b"refused") => context(label, 1, Wait::Line, Before::Refused),
+        Some(b"await") => context(label, 1, Wait::Go, Before::Nothing),
+        Some(b"append") => last(label, 0),
+        Some(b"over") => last(label, 1 << 20),
+        Some(b"opened") => opened(label),
+        Some(b"long") => context(label, 2, Wait::Line, Before::Nothing),
         Some(b"hosted") => hosted(label),
         Some(b"bench") => bench(label),
         Some(b"flood") => flood(label),

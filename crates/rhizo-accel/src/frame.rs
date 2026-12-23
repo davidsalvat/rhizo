@@ -14,14 +14,16 @@
 //! 3 adds `Export`, its `Exported` and `Import`, which move a session's KV
 //! state out of the broker and back as engine-neutral blocks (design D7,
 //! task 2.5): a saved cell resumes its sessions on another broker of the
-//! same model without prefilling them again.
+//! same model without prefilling them again. Version 4 puts a turn's tokens
+//! in its `Generate`, which happens whole or not at all, and adds the
+//! failure `Unavailable` (design D5 of `broker-provider-calls`).
 
 use crate::kv::{self, KvBlock};
 use crate::{Budget, Fingerprint, Layout, Rights};
 use alloc::vec::Vec;
 
 /// The protocol's version, in every frame.
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = *b"RA";
 /// Bytes of a frame before its payload.
@@ -98,8 +100,13 @@ pub enum Request {
     },
     /// Appends tokens to a session's context.
     Append { session: u32, tokens: Vec<u32> },
-    /// Generates tokens after the context.
-    Generate { session: u32, params: Params },
+    /// A turn: appends its tokens, then generates after them. One that
+    /// fails leaves the session's context as it was.
+    Generate {
+        session: u32,
+        tokens: Vec<u32>,
+        params: Params,
+    },
     /// Ends a session: the broker frees what it holds for it.
     Close { session: u32 },
     /// Forks a session (design D6): a new session of the same domain, with
@@ -132,6 +139,9 @@ pub enum Failure {
     OutOfMemory = 5,
     /// The request was not valid for the session.
     Refused = 6,
+    /// No answer this time: the same request may work later, and the
+    /// session goes on.
+    Unavailable = 7,
 }
 
 /// Broker to kernel.
@@ -202,11 +212,16 @@ impl Request {
                 p.u32(*session).tokens(tokens);
                 kind::APPEND
             }
-            Request::Generate { session, params } => {
+            Request::Generate {
+                session,
+                tokens,
+                params,
+            } => {
                 p.u32(*session)
                     .u32(params.max)
                     .u32(params.temperature)
-                    .u64(params.seed);
+                    .u64(params.seed)
+                    .tokens(tokens);
                 kind::GENERATE
             }
             Request::Close { session } => {
@@ -251,6 +266,7 @@ impl Request {
                     temperature: r.u32()?,
                     seed: r.u64()?,
                 },
+                tokens: r.tokens()?,
             },
             kind::CLOSE => Request::Close { session: r.u32()? },
             kind::FORK => Request::Fork { session: r.u32()? },
@@ -351,6 +367,7 @@ impl Reply {
                     4 => Failure::DeviceLost,
                     5 => Failure::OutOfMemory,
                     6 => Failure::Refused,
+                    7 => Failure::Unavailable,
                     _ => return Err(Error::Malformed),
                 },
             },

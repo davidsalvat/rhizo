@@ -211,7 +211,7 @@ enum Sent {
 /// `add-cell-hierarchy`: it acts for the cell that holds it).
 fn movable(net: &rhizo_net::Net, s: Handle) -> Option<(u32, u32, Rights)> {
     net.endpoint_of(s)
-        .filter(|&(e, _, _)| !net.serves(e ^ 1) && net.session(e ^ 1).is_none())
+        .filter(|&(e, _, _)| !net.serves(e ^ 1) && net.session_at(e ^ 1).is_none())
 }
 
 /// `sendmsg` with handles (`fds`, from [`read_rights`]) of the cell `cell`

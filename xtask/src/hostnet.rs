@@ -254,7 +254,7 @@ fn accel_broker(addr: &str, tests: bool) -> Result<Broker, String> {
 /// A first session held; then 50 times a session opened (as the kernel
 /// opens a session at its first turn, answering an empty one once open),
 /// then closed; then 200 turns of one token appended and one generated,
-/// sent together as the kernel sends them. Each figure the minimum over 5
+/// as the kernel sends them. Each figure the minimum over 5
 /// rounds of each round's median.
 pub fn accel_direct() -> Result<(f64, f64), String> {
     use rhizo_accel::frame::{Header, Params, Reply, Request};
@@ -312,14 +312,6 @@ pub fn accel_direct() -> Result<(f64, f64), String> {
             ..rhizo_accel::Budget::ZERO
         },
     };
-    let generate = |session, max| Request::Generate {
-        session,
-        params: Params {
-            max,
-            temperature: 0,
-            seed: 0,
-        },
-    };
     let held = exchange(std::slice::from_ref(&open))?.ok_or("no session")?;
     let mut opens = Vec::new();
     for _ in 0..50 {
@@ -331,11 +323,16 @@ pub fn accel_direct() -> Result<(f64, f64), String> {
     let mut tokens = Vec::new();
     for i in 0..200 {
         let t0 = std::time::Instant::now();
-        let append = Request::Append {
+        let turn = Request::Generate {
             session: held,
             tokens: vec![i],
+            params: Params {
+                max: 1,
+                temperature: 0,
+                seed: 0,
+            },
         };
-        exchange(&[append, generate(held, 1)])?;
+        exchange(&[turn])?;
         tokens.push(t0.elapsed().as_nanos() as u64);
     }
     Ok((robust(&mut opens) / 1e3, robust(&mut tokens) / 1e3))
