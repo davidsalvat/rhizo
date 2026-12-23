@@ -564,6 +564,7 @@ fn loaded_copies_take_no_connection() {
                     .expect("resume");
                 let mut spec = rhizo_cap::Spec::default();
                 (spec.limits.memory, spec.limits.sockets) = (8 * MIB, 16);
+                spec.limits.cells = 0;
                 host.place(copy, parent, spec, 0).expect("placed");
                 Some(copy)
             }
