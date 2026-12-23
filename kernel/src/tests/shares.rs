@@ -295,7 +295,8 @@ fn an_ended_cell_is_charged() {
 /// Whichever way each ends, what it used does not come back to the cell
 /// with its reservation; what it did not use does.
 fn cpu_time_children_used_is_spent() {
-    // Far apart: a host that stalls within a slice adds to what a cell used.
+    // Far apart: a cell that spins alone overruns by up to its slice of two
+    // ticks, 20 ms, and by whatever its host stalls.
     const SPIN: u64 = 20_000_000;
     const LIMIT: u64 = 400_000_000;
     let mut host = Host::new();
@@ -372,7 +373,8 @@ fn spin_for(host: &mut Host, id: u32, ns: u64) -> u64 {
 /// as a template, and a copy of a template's snapshot, whose cell used half
 /// of its own: each counts from its place, and the parent pays for that.
 fn cpu_time_used_elsewhere_is_not_the_parents() {
-    // Far apart: a host that stalls within a slice adds to what a cell used.
+    // Far apart: a cell that spins alone overruns by up to its slice of two
+    // ticks, 20 ms, and by whatever its host stalls.
     const SPIN: u64 = 20_000_000;
     const LIMIT: u64 = 400_000_000;
     let mut host = Host::new();
