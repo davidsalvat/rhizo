@@ -1552,6 +1552,77 @@ mod tests {
         assert!(!Aarch64::is_kept(clean));
     }
 
+    /// Every combination of writable, user, no-execute, device and the
+    /// three marks, at each size, against the bits written out by hand:
+    /// `leaf` sets some of them by shifts, which would fail silently.
+    #[test]
+    fn every_leaf_bit_in_both_encodings() {
+        use PageFlags as F;
+        let named = [
+            F::WRITABLE,
+            F::USER,
+            F::NO_EXECUTE,
+            F::DEVICE,
+            F::WRITE_OR_EXEC,
+            F::CLEAN,
+            F::KEPT,
+        ];
+        for set in 0..1u32 << named.len() {
+            let has = |i: usize| set & 1 << i != 0;
+            let flags = (0..named.len())
+                .filter(|&i| has(i))
+                .fold(F::empty(), |f, i| f | named[i]);
+            for size in [PageSize::Small, PageSize::Large, PageSize::Huge] {
+                let phys = 0x4000_0000;
+                let large = size != PageSize::Small;
+                let mut x = phys | 1;
+                for (i, bit) in [(0, 1), (1, 2), (2, 63), (4, 10), (5, 11), (6, 52)] {
+                    if has(i) {
+                        x |= 1 << bit;
+                    }
+                }
+                if has(3) {
+                    x |= 1 << 3 | 1 << 4;
+                }
+                if large {
+                    x |= 1 << 7;
+                }
+                assert_eq!(
+                    X86_64::leaf(phys, size, flags),
+                    x,
+                    "x86_64 {flags:?} {size:?}"
+                );
+                let mut a = phys | 1 | 1 << 10;
+                if !large {
+                    a |= 1 << 1;
+                }
+                a |= match has(3) {
+                    true => 1 << 2,
+                    false => 0b11 << 8,
+                };
+                if !has(0) {
+                    a |= 1 << 7;
+                }
+                // User: EL0, not global, never kernel-executable; else
+                // never EL0-executable. No-execute: the other one too.
+                a |= match (has(1), has(2)) {
+                    (true, nx) => 1 << 6 | 1 << 11 | 1 << 53 | (nx as u64) << 54,
+                    (false, nx) => 1 << 54 | (nx as u64) << 53,
+                };
+                for (i, bit) in [(4, 56), (5, 57), (6, 58)] {
+                    if has(i) {
+                        a |= 1 << bit;
+                    }
+                }
+                assert_eq!(
+                    Aarch64::leaf(phys, size, flags),
+                    a,
+                    "aarch64 {flags:?} {size:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn flags_round_trip_through_both_encodings() {
         use PageFlags as F;
