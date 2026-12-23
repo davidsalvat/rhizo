@@ -666,6 +666,12 @@ impl Server {
                 kill,
             } => self.unload_module(name, version, kill),
             Request::ModuleRequests => {
+                // Room for the reply before anything is forgotten.
+                let mut room: Vec<u8> = Vec::new();
+                if room.try_reserve_exact(8 * cell::LOCKFILES_TAKEN).is_err() {
+                    return Err((Error::NoMemory, String::from("the reply does not fit")));
+                }
+                drop(room);
                 let taken = self.host.take_lockfiles().into_iter();
                 let rows = taken.map(|m| rhizo_control::ModuleRequest {
                     cell: self.host_id(m.cell),

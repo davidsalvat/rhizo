@@ -35,21 +35,24 @@ impl Host {
     /// policies their nodes now hold (after a placement, a re-parenting or a
     /// change of policy): connections a narrowed policy denies are reset.
     pub(super) fn sync_networks(&self, id: u32) {
-        let policies: Vec<(u32, rhizo_cap::Egress)> = self
-            .tree
-            .get()
-            .subtree(id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|c| Some((c, self.tree.get().get(c)?.egress().clone())))
-            .collect();
-        let none = policies.iter().all(|(_, e)| *e == rhizo_cap::Egress::None);
+        self.sync_networks_of(&self.tree.get().subtree(id).unwrap_or_default());
+    }
+
+    /// [`sync_networks`](Self::sync_networks) for the cells `cells`.
+    pub(super) fn sync_networks_of(&self, cells: &[u32]) {
+        let tree = self.tree.get();
+        let egress = |c| tree.get(c).map(|n| n.egress());
+        let none = cells
+            .iter()
+            .all(|&c| egress(c).is_none_or(|e| *e == rhizo_cap::Egress::None));
         if none && !POLICIES.load(Ordering::Acquire) {
             return; // nothing to set, nothing to clear
         }
         with_net(|net| {
-            for (c, egress) in policies {
-                net.set_egress(c, egress);
+            for &c in cells {
+                if let Some(e) = egress(c) {
+                    net.set_egress(c, e.clone());
+                }
             }
             POLICIES.store(net.has_policies(), Ordering::Release);
         });
@@ -211,8 +214,9 @@ pub fn close_parked(snapshot: &Snapshot) {
 /// ([`resume_network`]), or until its snapshot is dropped
 /// ([`forget_network`]).
 pub(super) fn release_sockets(fs: &Fs, id: u32, network_ends: bool) {
-    let policy = network_ends && POLICIES.load(Ordering::Acquire);
-    if fs.has_sockets() || policy {
+    let policies = POLICIES.load(Ordering::Acquire);
+    let policy = network_ends && policies;
+    if fs.has_sockets() || policies {
         with_net_noted(|net| {
             for h in fs.sockets() {
                 net.forget(h, id);
@@ -221,6 +225,8 @@ pub(super) fn release_sockets(fs: &Fs, id: u32, network_ends: bool) {
             if policy {
                 net.drop_network(id);
                 POLICIES.store(net.has_policies(), Ordering::Release);
+            } else {
+                net.wire_orphan(id);
             }
         });
     }

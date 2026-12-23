@@ -2,7 +2,7 @@
 //! talks to a `smoltcp` peer (10.0.0.1) over an in-memory wire.
 
 use super::tests::woken;
-use super::wire::Phy;
+use super::wire::{ORPHANS_MAX, Phy};
 use super::*;
 use rhizo_hal::testing::QueueLink;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -297,6 +297,147 @@ fn a_peer_that_never_closes_is_given_up() {
     assert!(w.net.wire_busy(), "waiting for the peer's FIN");
     w.run(61_000);
     assert!(!w.net.wire_busy(), "aborted after the linger time");
+}
+
+/// A connection of the cell with network `net`, in domain `domain`, open
+/// to a peer that never closes its side.
+fn open_in(w: &mut World, net: u32, domain: u32) -> Handle {
+    w.net.set_egress(net, Egress::Full);
+    let s = w.socket_in(net, Type::Stream);
+    let to = Addr::Inet { ip: PEER, port: 80 };
+    w.net.enter(Ports {
+        domain,
+        ..Ports::new(net)
+    });
+    assert_eq!(w.net.connect(s, &to), Err(Error::InProgress));
+    w.net.leave();
+    w.run(5);
+    assert_eq!(w.net.connect(s, &to), Ok(()));
+    // The peer keeps this one, and listens for the next.
+    w.peer.tcp = w.peer.sockets.add(listener());
+    s
+}
+
+/// Whether the kernel still has each connection the peer kept, in order:
+/// the peer sends on all of them, and is reset on those that are gone.
+fn kept(w: &mut World) -> Vec<bool> {
+    fn tcp<'a, 's>(s: &'a mut smoltcp::socket::Socket<'s>) -> Option<&'a mut tcp::Socket<'s>> {
+        match s {
+            smoltcp::socket::Socket::Tcp(t) if t.state() != tcp::State::Listen => Some(t),
+            _ => None,
+        }
+    }
+    for t in w.peer.sockets.iter_mut().filter_map(|(_, s)| tcp(s)) {
+        t.send_slice(b"?").unwrap();
+    }
+    w.run(20);
+    let sockets = w.peer.sockets.iter_mut().filter_map(|(_, s)| tcp(s));
+    sockets.map(|t| t.state() != tcp::State::Closed).collect()
+}
+
+/// Drops all but `left` of network `net`'s connections still closing.
+fn limit_closing(w: &mut World, net: u32, left: usize) {
+    w.net.enter(Ports::new(net));
+    w.net.limit_closing(left);
+    w.net.leave();
+}
+
+/// What a cell writes just before it ends reaches the peer.
+#[test]
+fn last_bytes_outlive_their_cell() {
+    let mut w = World::new();
+    let s = w.connect(80);
+    w.net.set_egress(0, Egress::Full);
+    // The peer keeps what arrives, its side open.
+    (w.peer.delay, w.peer.closes) = (u64::MAX / 2, false);
+    assert_eq!(w.net.send(s, b"last words", None), Ok(10));
+    w.net.release(s);
+    w.net.drop_network(0);
+    w.run(20);
+    let held = w.peer.held.as_ref().map(|h| h.1.clone());
+    assert_eq!(held.as_deref(), Some(&b"last words"[..]));
+}
+
+/// Connections still closing when their cell ended are bounded, and it is
+/// the domain with the most of them that loses its oldest: another's stay.
+#[test]
+fn connections_of_ended_cells_are_bounded_by_domain() {
+    let mut w = World::new();
+    let few = open_in(&mut w, 1, 1);
+    w.net.release(few);
+    w.net.drop_network(1);
+    // Cells of domain 2, one after another.
+    for net in 2..ORPHANS_MAX as u32 + 4 {
+        let s = open_in(&mut w, net, 2);
+        w.net.release(s);
+        w.net.drop_network(net);
+        w.run(2);
+    }
+    let kept = kept(&mut w);
+    assert!(kept[0], "the other domain's");
+    let mut want = vec![false; 3];
+    want.resize(ORPHANS_MAX + 2, true);
+    assert_eq!(kept[1..], want, "the oldest three of domain 2");
+}
+
+/// With as many domains as there may be such connections, one more costs
+/// one of them its own, and no more.
+#[test]
+fn connections_of_ended_cells_of_many_domains_stay_bounded() {
+    let mut w = World::new();
+    for net in 1..ORPHANS_MAX as u32 + 2 {
+        let s = open_in(&mut w, net, net);
+        w.net.release(s);
+        w.net.drop_network(net);
+        w.run(2);
+    }
+    let kept = kept(&mut w);
+    let lost = kept.iter().filter(|k| !**k).count();
+    assert_eq!((kept.len(), lost), (ORPHANS_MAX + 1, 1));
+}
+
+/// A cell's connections still closing leave at once when its sockets need
+/// their place, its own only and the oldest first.
+#[test]
+fn closing_connections_give_way_at_once() {
+    let mut w = World::new();
+    let other = open_in(&mut w, 2, 2);
+    let mine: Vec<_> = (0..4).map(|_| open_in(&mut w, 1, 1)).collect();
+    w.net.release(other);
+    for s in mine {
+        w.net.release(s);
+        limit_closing(&mut w, 1, 2); // the card is not polled between them
+    }
+    assert_eq!(kept(&mut w), [true, false, false, true, true]);
+}
+
+/// The one that leaves is one whose peer has all it was sent, if there is
+/// any, however old one still sending is.
+#[test]
+fn closing_connections_still_sending_stay_longest() {
+    let mut w = World::new();
+    let data = [7u8; 5000]; // more than the peer takes before it reads
+    let sending = open_in(&mut w, 1, 1);
+    let sent = open_in(&mut w, 1, 1);
+    assert_eq!(w.net.send(sending, &data, None), Ok(data.len()));
+    w.net.release(sending);
+    w.net.release(sent);
+    w.run(50);
+    limit_closing(&mut w, 1, 1);
+    let mut got = Vec::new();
+    for _ in 0..200 {
+        let first = w.peer.sockets.iter_mut().find_map(|(_, s)| match s {
+            smoltcp::socket::Socket::Tcp(t) => Some(t),
+            _ => None,
+        });
+        let _ = first.unwrap().recv(|b| {
+            got.extend_from_slice(b);
+            (b.len(), ())
+        });
+        w.run(10);
+    }
+    assert_eq!(got.len(), data.len());
+    assert_eq!(kept(&mut w), [true, false]);
 }
 
 #[test]

@@ -38,7 +38,8 @@ pub use channels::{Channels, ROOM, Recv};
 pub use egress::{Egress, Proto, Rule};
 pub use grants::{AccelBudget, AccelTerms, AccelUse, Ask, Gone, Grant, Grants, Object, Rights};
 pub use tree::{
-    Actor, Ended, HOST, Label, Limits, Mode, NetBudget, Node, OnDeadline, OnParentEnd, Spec, Tree,
+    Actor, Change, Ended, HOST, Label, Limits, Mode, NetBudget, Node, OnDeadline, OnParentEnd,
+    Spec, Tree,
 };
 
 #[cfg(test)]

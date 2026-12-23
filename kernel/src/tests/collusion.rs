@@ -5,7 +5,7 @@
 
 use super::*;
 use alloc::string::String;
-use rhizo_cap::{Actor, Egress, Error as TreeError, HOST, Limits, Spec};
+use rhizo_cap::{Actor, Egress, Error as TreeError, HOST, Limits, Rights, Spec};
 use rhizo_cell::quota::Quota;
 
 /// This area's tests, in execution order.
@@ -15,6 +15,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(colluders_on_loopback),
     ktest_case!(fork_bomb_in_a_subtree),
     ktest_case!(copies_leave_the_reserved_cells),
+    ktest_case!(tree_changes_with_no_memory_left),
     ktest_case!(forged_snapshot_authority),
 ];
 
@@ -352,6 +353,94 @@ fn copies_leave_the_reserved_cells() {
     host.run(|_| false);
     drop(host);
     assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Design D9 of `park-idle-cells`, item 1: a move and a narrowing a cell
+/// asks for while the kernel has no memory left, its reserve and its
+/// heap's free blocks taken too, are refused (`NoMemory`) instead of
+/// ending the kernel, and change nothing; with the memory back, both are
+/// made. (The kernel checked both on a copy of the whole tree, made
+/// whatever memory it took.)
+fn tree_changes_with_no_memory_left() {
+    // The kernel's tables (grants, sockets, shares) keep the room they
+    // grew to: a first round grows them, the second must give back all.
+    // The first is short of memory too: the heap's large blocks may then
+    // take the heap window for the first time, and freeing them frees the
+    // window's tables its `init` left (two frames), once.
+    changes_with_no_memory_left();
+    let before = memory_balance();
+    changes_with_no_memory_left();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// [`tree_changes_with_no_memory_left`]'s round, with no memory left for
+/// the first try.
+fn changes_with_no_memory_left() {
+    let mut host = Host::new();
+    let top = spawn(&mut host, "idle", &[]);
+    assert!(host.set_limits(top, reserved(16, 16), 4));
+    let a = spawn(&mut host, "idle", &[]);
+    host.adopt(a, top, child(8, 8, 1), Actor::Host)
+        .expect("placed");
+    let b = spawn(&mut host, "idle", &[]);
+    host.adopt(b, top, child(2, 2, 0), Actor::Host)
+        .expect("placed");
+    // A handle, so both are checked against the handles too.
+    host.grant(Actor::Host, a, b, Rights::OBSERVE, b"b")
+        .expect("granted");
+    let by = Actor::Cell(top);
+    let tree = host.tree().clone();
+    let (moved, narrowed) = short_of_memory(|| {
+        let moved = host.reparent(b, a, by);
+        (moved, host.set_policy(a, Egress::None, Egress::None, by))
+    });
+    assert_eq!(moved, Err(TreeError::NoMemory), "the move");
+    assert_eq!(narrowed, Err(TreeError::NoMemory), "the narrowing");
+    assert!(*host.tree() == tree, "refusals change nothing");
+    host.reparent(b, a, by).expect("moved");
+    host.set_policy(a, Egress::None, Egress::None, by)
+        .expect("narrowed");
+    host.tree().check().expect("a sound tree");
+    host.kill_tree(top, Actor::Host).expect("ended");
+    host.run(|_| false);
+}
+
+/// Runs `f` with every free frame taken, the kernel's reserve too, and
+/// every free block of the kernel heap, then gives them back: whatever `f`
+/// allocates fails.
+fn short_of_memory<T>(f: impl FnOnce() -> T) -> T {
+    // The blocks taken are listed in themselves: their next and their size.
+    const WORD: usize = core::mem::size_of::<usize>();
+    let layout = |size| Layout::from_size_align(size, WORD).expect("a layout");
+    super::fork::short_of_frames(0, || {
+        let mut taken: *mut usize = core::ptr::null_mut();
+        let mut size = 1 << 20;
+        while size >= 2 * WORD {
+            // SAFETY: a non-zero size; freed below with the same layout.
+            let block = unsafe { alloc::alloc::alloc(layout(size)) }.cast::<usize>();
+            if block.is_null() {
+                size /= 2;
+                continue;
+            }
+            // SAFETY: `block` holds at least two aligned words.
+            unsafe {
+                block.write(taken as usize);
+                block.add(1).write(size);
+            }
+            taken = block;
+        }
+        let out = f();
+        while !taken.is_null() {
+            // SAFETY: a block listed above, still allocated, freed once with
+            // the layout it was allocated with.
+            unsafe {
+                let (next, size) = (taken.read() as *mut usize, taken.add(1).read());
+                alloc::alloc::dealloc(taken.cast(), layout(size));
+                taken = next;
+            }
+        }
+        out
+    })
 }
 
 /// Hostile (spec `snapshots`, "Forged authority"): a cell's snapshot

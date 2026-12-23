@@ -50,6 +50,11 @@ use rhizo_control::cell::{Add, Approval, CellReply, LOCKFILE_MAX, Modules, allow
 use rhizo_fs::{Kept, Place};
 use rhizo_snapshot::FormatError;
 
+/// Most bytes of lockfiles one `module requests` reply carries: far below a
+/// frame's, so that the reply always fits one, and holds the longest.
+pub const LOCKFILES_TAKEN: usize = 64 << 10;
+const _: () = assert!(12 + LOCKFILE_MAX <= LOCKFILES_TAKEN);
+
 /// A module of the kernel's table (design D4): template `template`
 /// registered by the host as `name` at `version`, its file's digest
 /// `digest`, with the egress its manifest asks for and the least limits
@@ -868,18 +873,27 @@ impl Host {
         Ok(id)
     }
 
-    /// The lockfiles cells asked for modules with, taken: the kernel
-    /// forgets them, gives their bytes back to their askers' memory, and
-    /// each asker may ask again.
+    /// The oldest lockfiles cells asked for modules with, as many as
+    /// [`LOCKFILES_TAKEN`] bytes of a reply hold, taken: the kernel forgets
+    /// them, gives their bytes back to their askers' memory, and each asker
+    /// may ask again. The others wait for the next call.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn take_lockfiles(&mut self) -> Vec<ModuleRequest> {
-        let taken = self
-            .approvals
-            .as_mut()
-            .map_or(Vec::new(), |x| core::mem::take(&mut x.lockfiles));
+        let taken: Vec<ModuleRequest> = self.approvals.as_mut().map_or(Vec::new(), |x| {
+            let mut left = LOCKFILES_TAKEN;
+            let fit = x.lockfiles.iter().take_while(|m| {
+                // Its number, its asker and its length come before it.
+                let row = 12 + m.lockfile.len();
+                let fits = row <= left;
+                left = left.saturating_sub(row);
+                fits
+            });
+            let n = fit.count();
+            x.lockfiles.drain(..n).collect()
+        });
         for m in &taken {
             self.with_live(m.cell, |l| l.frames.credit(m.lockfile.len() as u64));
         }
@@ -893,7 +907,7 @@ impl Host {
     pub(super) fn approvals_left(&mut self, id: u32) {
         let mine = self.approvals.as_mut().and_then(|x| {
             let at = x.lockfiles.iter().position(|m| m.cell == id)?;
-            Some(x.lockfiles.swap_remove(at))
+            Some(x.lockfiles.remove(at))
         });
         if let Some(m) = mine {
             self.with_live(id, |l| l.frames.credit(m.lockfile.len() as u64));
