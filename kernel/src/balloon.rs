@@ -70,14 +70,17 @@ pub fn present() -> bool {
     PRESENT.load(Ordering::Acquire)
 }
 
-/// Reports the free blocks touched since their last report if frames
-/// freed since then reach the threshold. Called where frames are freed in
+/// Once frames freed since the last report reach the threshold, reports
+/// the free blocks that stayed free over the whole period before, and
+/// starts a new period. A block freed again within the period is being
+/// reused: reported, the host would back it anew on its next first touch
+/// (design D8 of `park-idle-cells`). Called where frames are freed in
 /// bulk, outside every lock.
 pub fn report_if_due() {
     if PRESENT.load(Ordering::Relaxed)
         && memory::with_frames(|f| f.freed_since_report() >= THRESHOLD).unwrap_or(false)
     {
-        report();
+        reports(true);
     }
 }
 
@@ -85,6 +88,12 @@ pub fn report_if_due() {
 /// most [`REPORT_MAX`] blocks at a time, and returns how many blocks it
 /// reported: 0 without the device, or while another CPU reports.
 pub fn report() -> usize {
+    reports(false)
+}
+
+/// Reports free blocks touched since their last report, those free over a
+/// whole period only if `aged`, which then starts the next period.
+fn reports(aged: bool) -> usize {
     if !PRESENT.load(Ordering::Acquire) || REPORTING.swap(true, Ordering::Acquire) {
         return 0;
     }
@@ -94,7 +103,10 @@ pub fn report() -> usize {
         let n = memory::with_frames(|f| {
             let spare = (f.free_frames() as u64).saturating_sub(memory::kept_frames(f) + ROOM);
             let room = (spare / BLOCK_FRAMES as u64).min(REPORT_MAX as u64) as usize;
-            f.take_reportable(&mut blocks[..room])
+            match aged {
+                true => f.take_aged(&mut blocks[..room]),
+                false => f.take_reportable(&mut blocks[..room]),
+            }
         })
         .unwrap_or(0);
         if n == 0 {
@@ -119,6 +131,9 @@ pub fn report() -> usize {
             }
         });
         total += n;
+    }
+    if aged {
+        memory::with_frames(|f| f.settle_aged());
     }
     REPORTING.store(false, Ordering::Release);
     total
