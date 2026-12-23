@@ -825,11 +825,15 @@ impl Host {
         self.sync_up(old);
         self.reshare_after(plain);
         self.refresh_reserved();
-        // A cell placed before it ran: its thread takes its new number.
+        // A cell that never ran (placed before its first slice): its thread
+        // takes its new number. One that ran, here or before a snapshot or
+        // copy it came from, keeps its thread's, which its program may hold
+        // (`Cell::ran`): neither its CPU time, which counts only under a
+        // quota, nor the CPUs it ran on here tell.
         let pid = self.tree.get().get(id).map_or(0, |n| n.pid());
         self.with_live(id, |live| {
             let t = &live.cell.threads;
-            if t.len() == 1 && t.current().tid == old_pid && live.cell.cpu_ns == 0 {
+            if t.len() == 1 && t.current().tid == old_pid && !live.cell.ran {
                 live.cell.renumber(pid);
             }
         });

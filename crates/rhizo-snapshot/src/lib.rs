@@ -1660,6 +1660,8 @@ impl Snapshot {
             // Signal state is not recorded before format version 20
             // (task 4.1 of `add-signals`).
             signals: None,
+            // A snapshot is taken of a cell that ran.
+            ran: true,
         }
     }
 }
