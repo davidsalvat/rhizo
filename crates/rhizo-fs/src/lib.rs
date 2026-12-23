@@ -36,7 +36,7 @@ pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
 pub use rhizo::{Kept, Place};
 use store::commit::Stored;
 use view::Route;
-pub use view::{Lock, Parked, Subtree, Volume};
+pub use view::{Lock, Parked, Subtree, Tree, Volume};
 
 /// Inode number (index in the inode table).
 pub type Ino = u32;
@@ -417,12 +417,6 @@ impl Fs {
     /// one was cloned from the other).
     pub fn shares_with(&self, other: &Fs) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl From<Tables> for Fs {
-    fn from(tables: Tables) -> Self {
-        Self(Arc::new(tables))
     }
 }
 

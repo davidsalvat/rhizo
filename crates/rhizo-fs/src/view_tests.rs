@@ -67,19 +67,20 @@ const DIR: OpenFlags = OpenFlags {
 const MIB: usize = 1 << 20;
 
 /// The host tests' lock: taking it twice is a bug, not a wait.
-impl Lock for Mutex<Fs> {
+impl Lock for Mutex<Tree> {
     fn with(&self, f: &mut dyn FnMut(&mut Tables)) {
-        f(&mut self.try_lock().expect("a volume is never locked twice"));
+        let mut tree = self.try_lock().expect("a volume is never locked twice");
+        f(tree.tables());
     }
 
     fn copy(&self) -> Option<Box<dyn Lock>> {
-        let tree = self.try_lock().expect("a volume is never locked twice");
-        Some(Box::new(Mutex::new(tree.clone())))
+        let mut tree = self.try_lock().expect("a volume is never locked twice");
+        Some(Box::new(Mutex::new(tree.copy())))
     }
 }
 
 fn lock(tree: Tables) -> Box<dyn Lock> {
-    Box::new(Mutex::new(Fs::from(tree)))
+    Box::new(Mutex::new(Tree::new(tree)))
 }
 
 fn read_fd(fs: &mut Fs, fd: Fd) -> Result<Vec<u8>> {

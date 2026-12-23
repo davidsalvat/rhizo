@@ -51,12 +51,47 @@ use core::sync::atomic::{AtomicU64, Ordering};
 pub trait Lock: Send + Sync {
     fn with(&self, f: &mut dyn FnMut(&mut Tables));
 
-    /// A lock of its own on a copy of the tree, for
-    /// [`Fs::keep_own`]: made without copying the tables, which the
-    /// first of the two to change does ([`Fs`]). `None` for a volume on
-    /// disk, which nobody copies.
+    /// A lock of its own on a copy of the tree ([`Tree::copy`]), for
+    /// [`Fs::keep_own`]. `None` for a volume on disk, which nobody copies.
     fn copy(&self) -> Option<Box<dyn Lock>> {
         None
+    }
+}
+
+/// The tree of a view in memory, for its [`Lock`] to hold: tables in place,
+/// so using them costs no reference count, but for those a copy left shared
+/// until each is used next.
+#[derive(Debug)]
+pub struct Tree {
+    own: Option<Tables>,
+    shared: Option<Arc<Tables>>,
+}
+
+impl Tree {
+    pub fn new(tables: Tables) -> Self {
+        Self {
+            own: Some(tables),
+            shared: None,
+        }
+    }
+
+    /// The tables, copied first if a copy still shares them.
+    pub fn tables(&mut self) -> &mut Tables {
+        let shared = &mut self.shared;
+        self.own.get_or_insert_with(|| {
+            Arc::unwrap_or_clone(shared.take().expect("tables, its own or shared"))
+        })
+    }
+
+    /// Another tree with the same tables, shared until either is used.
+    pub fn copy(&mut self) -> Self {
+        if let Some(tables) = self.own.take() {
+            self.shared = Some(Arc::new(tables));
+        }
+        Self {
+            own: None,
+            shared: self.shared.clone(),
+        }
     }
 }
 
@@ -444,7 +479,7 @@ impl Fs {
     /// The cell owns `volume`, a view it holds no grant on any more: from
     /// now on it has a copy of its own of it, as it is now, what it has open
     /// there and its working directory with it; and so has each copy of the
-    /// cell. Nothing is copied before the first change on either side.
+    /// cell. No tables are copied before their next use ([`Tree`]).
     /// Returns what it had open on `volume`, to close once every owner has
     /// its own. `Invalid` if it owns no such volume.
     ///

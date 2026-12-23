@@ -1,12 +1,14 @@
 # Design
 
-## D1. A copy each, made when something changes
+## D1. A copy each, made when it is used
 
-The tree of a volume in memory is an `Fs`, as a cell's files are: tables that
-several hold and that the first to change them copies. When an owner loses its
-grant (`Fs::keep_own`), its mount gets a volume of its own on the same tables.
-Files and blocks stay shared by reference count, and are copied one by one as
-they change.
+When an owner loses its grant (`Fs::keep_own`), its mount gets a volume of its
+own on the same tables, which stay shared until one of the copies is used.
+That one then copies them; a cell's own tables wait the same way after a fork.
+File blocks stay shared by reference count, and are copied one by one as they
+change. The tables of a view that was never copied stay in place (`Tree`), so a
+read or write through a view counts no references: with the tables in an `Fs`,
+reading 1 MiB through a view cost 3.5 % more instructions.
 
 - **Later copies.** The mount is marked as the cell's alone, and a copy of the
   cell's tables gives such a mount another volume. So forks and template
@@ -16,9 +18,9 @@ they change.
   records per owner and copies no tables of the volume, so there is no step
   that a memory limit could refuse. The empty directory with `EIO`, which a
   failed copy would call for, does not occur.
-- **Memory.** The copies share their blocks and tables until a change. The
-  first change copies the tables, as any fork's first change does, and what a
-  cell then writes counts against its own memory.
+- **Memory.** The copies share their blocks and tables until used. The
+  first use of a copy copies the tables, and what a cell then writes counts
+  against its own memory.
 - **What was open goes on** in the copy: the same offsets, files already
   removed, and the working directory. A copy also keeps files that were
   removed but that another owner had open at that moment; they counted

@@ -29,26 +29,26 @@
 
 use super::*;
 use rhizo_cap::{Actor, Ask, Error as CapError, Label, Object, Rights};
-use rhizo_fs::{Lock, Tables, Volume};
+use rhizo_fs::{Lock, Tables, Tree, Volume};
 use rhizo_snapshot::{HandleKind, Handles};
 
 /// A volume's lock: the kernel's spinlock across CPUs. A volume holds no
 /// view, so its lock is taken last and never twice (`rhizo_fs::Lock`).
-struct Spin(Global<Fs>);
+struct Spin(Global<Tree>);
 
 impl Lock for Spin {
     fn with(&self, f: &mut dyn FnMut(&mut Tables)) {
-        self.0.with(|t| f(t));
+        self.0.with(|t| f(t.tables()));
     }
 
     fn copy(&self) -> Option<Box<dyn Lock>> {
-        let tree = self.0.with(|t| t.clone());
+        let tree = self.0.with(Tree::copy);
         Some(Box::new(Spin(Global::new(tree))))
     }
 }
 
 fn spin(tree: Tables) -> Box<dyn Lock> {
-    Box::new(Spin(Global::new(Fs::from(tree))))
+    Box::new(Spin(Global::new(Tree::new(tree))))
 }
 
 /// A live view the kernel numbered: its volume, and the bytes of its
