@@ -109,6 +109,9 @@ remembers the new domain.
 - Domain identifiers come from the counter cells get theirs from and are
   not used again, so a new domain cannot pass for the last one.
 - Idling does not forget the domain: coming back to it costs nothing.
+- A CPU without a barrier does not compare: it reads one flag. Without
+  that, every change of domain there would pay 12 instructions more for
+  nothing. The tests always compare, so the rule is checked on any CPU.
 - The kernel's own work between two cells needs no barrier. No cell
   chooses what the kernel trains, so it cannot use it to steer another
   cell. What a cell trained is kept from the kernel by D1 and D6, not by

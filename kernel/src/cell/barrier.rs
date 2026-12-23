@@ -3,7 +3,7 @@
 //! issues one before it runs a cell of another.
 
 use super::*;
-use crate::arch::speculation::{self, HAS_BARRIER};
+use crate::arch::speculation;
 
 /// The domain whose cell each CPU ran last (0: none yet). Domain numbers
 /// are never used again, so one that ended stands for no other.
@@ -15,10 +15,13 @@ static LAST: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 static CHANGES: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 
 /// To call on `cpu` as it gets a cell to run, before anything of the cell
-/// is mapped or read, with the cell's domain at that time.
+/// is mapped or read, with the cell's domain at that time. A CPU without a
+/// barrier has nothing to compare for.
 #[inline(always)]
 pub(super) fn before(cpu: usize, domain: u32) {
-    if (HAS_BARRIER || cfg!(feature = "ktest")) && LAST[cpu].load(Ordering::Relaxed) != domain {
+    if (cfg!(feature = "ktest") || speculation::has_barrier())
+        && LAST[cpu].load(Ordering::Relaxed) != domain
+    {
         changed(cpu, domain);
     }
 }

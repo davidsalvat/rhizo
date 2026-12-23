@@ -15,17 +15,20 @@ const IA32_ARCH_CAPABILITIES: u32 = 0x10a;
 /// `EFER.AIBRSE`: automatic IBRS.
 const AIBRSE: u64 = 1 << 21;
 
-/// Some CPUs have a barrier for their predictors.
-pub const HAS_BARRIER: bool = true;
-
-/// Whether these do.
+/// Whether the CPUs have a barrier for their predictors.
 static BARRIER: AtomicBool = AtomicBool::new(false);
+
+/// Whether [`barrier`] does anything.
+#[inline(always)]
+pub fn has_barrier() -> bool {
+    BARRIER.load(Ordering::Relaxed)
+}
 
 /// Keeps indirect branches and returns from following what ran before, on
 /// a CPU that can: IBPB, then 32 harmless entries in the return stack,
 /// which not every CPU's IBPB empties.
 pub fn barrier() {
-    if !BARRIER.load(Ordering::Relaxed) {
+    if !has_barrier() {
         return;
     }
     // SAFETY: `BARRIER` is set only where CPUID offers IBPB, which changes

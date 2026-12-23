@@ -10,9 +10,12 @@ use rhizo_core::speculation::Missing;
 
 /// EL1 has no barrier to issue: each cell's address-space tag keeps its
 /// predictions apart (design D4).
-pub const HAS_BARRIER: bool = false;
+#[inline(always)]
+pub fn has_barrier() -> bool {
+    false
+}
 
-/// Nothing (see [`HAS_BARRIER`]).
+/// Nothing (see [`has_barrier`]).
 pub fn barrier() {}
 
 /// Nothing to turn off, for the benchmarks.
