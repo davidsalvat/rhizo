@@ -133,7 +133,7 @@ fn a_cell_leaves_the_host_identifiers() {
 
     let snapshot = host.suspend(asleep).expect("suspended");
     let resumed = host.resume(snapshot, Resume::Eager, true, true);
-    let resumed = resumed.ok().expect("resumed by the host");
+    let resumed = resumed.unwrap_or_else(|_| panic!("not resumed"));
     let made = idle(&mut host);
     let forks = host.fork(made, 1).expect("forked by the host");
     assert_eq!(host.reparent(moved, HOST, Actor::Host), Ok(()));
