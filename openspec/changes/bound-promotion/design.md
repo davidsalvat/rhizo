@@ -189,6 +189,22 @@ cell can cause it, so the rules hold; "operator" that only the host can.
 
 A copy of a promoted root that the host makes is owed to nobody (D5).
 
+## D9. What a limit on an inner cell means
+
+A deadline or a CPU cap that the operator puts on cell B, below cell A,
+holds against B and what B starts, not against the cells above B. A may
+move a child C of B under itself or another of its descendants
+(`reparent`). C then sheds B's deadline, and no longer shares B's cap,
+though it keeps the one it has. Nothing changes there (decided by the
+coordinator): every limit above A still holds, C's reservation is charged
+to its new parent, and A gains nothing it could not do by running the same
+program as its own child. A deadline that followed C would only look like
+protection. B itself cannot move a child out of its subtree, and the
+holder of a control handle on C only moves it deeper, below its parent.
+
+Whoever needs a limit to hold puts it on the root of the domain.
+`docs/cell-hierarchy.md` tells operators so.
+
 ## Risks
 
 - A cell with the policy `promote` may now stay in its domain under an
