@@ -35,20 +35,27 @@ The same machinery runs all three.
 
 ## D1. Closing: the mark and what it refuses (`rhizo-cap`)
 
-**The mark.** A walk's first act sets `closing` on its top node: one bit
-of plain data in `Tree`. It is never in a snapshot, because only the
-walk snapshots a closing cell, and the walk clears the bit at its end.
+**The seal, then the mark.** A walk's first act *seals* its top: the
+bit `sealed` on its node, plain data in `Tree`. Everything below D1
+refuses is refused from the seal on, but no cell is stopped. The walk
+then waits for the walks open inside it, and counts (D3, D5). Its mark
+sets `closing` beside it, and from then on the cells stop (D3). A walk
+small enough for one turn seals and marks in that turn. Neither bit is
+ever in a snapshot: only the walk snapshots a cell under them, and it
+clears both at its end.
 
-**The seal.** A walk larger than one part first *seals* its top (D3):
-`sealed`, a second bit beside `closing`, refusing everything below but
-stopping nothing, while the walk counts its cells. A cell that ends
-under a seal leaves a dead node, as under a mark, so the cursor's count
-stays good. The mark replaces the seal.
+The bits live in the node at no cost in bytes: `module` and `moduled`
+are two `bool`s today, and become one flags byte with `sealed`,
+`closing` and `pending` (D5). `Node` stays at 64 bytes.
+
+A cell that ends under a seal leaves a dead node, as under a mark, so
+the cursor's count stays good.
 
 **Finding the top.** `Tree::closing_top(id)` walks up the parents, at
-most 16 (`DEPTH_MAX`), and returns the closing top above `id`, if any.
+most 16 (`DEPTH_MAX`), and returns the sealed or closing top above `id`,
+if any, outermost first.
 
-**What is refused** under a closing top, the top included, with
+**What is refused** under a sealed or closing top, the top included, with
 `Error::Closing`:
 
 - making a child, module or copy (`insert_child`, `add_module`,
@@ -150,17 +157,18 @@ not go on sending and writing.
 `cell/sched.rs`. While it is 0, the pick pays one load and one branch,
 and nothing else.
 
-While it is not 0, a picked cell's domain is compared with the domains
-of `Shared::closing`, a short list of `(top, domain)` pairs:
+While it is not 0, a picked cell's domain is looked up in
+`Shared::closing`: the domains with a marked walk, each with its count
+of marked walks, sorted by domain.
 
-- **Another domain:** one comparison per open walk, and the cell runs.
+- **Another domain:** a binary search, and the cell runs.
 - **The same domain:** the pick looks the cell up in the tree. It does
   so under the sockets' lock, through the tree the host lends for the
   run (`handles::lent`, as system calls read it). The lock order, the
   host's lock then the sockets', is the one `wake_all` already uses. It
   walks at most 16 parents.
 - **Under a closing top:** the cell is filed as stopped (below), and the
-  CPU picks again.
+  CPU picks again. Under a sealed top it runs.
 
 A cell of the same domain outside the subtree pays that lookup at each
 pick while the walk is open: up to 16 binary searches, about 1 k to
@@ -524,6 +532,39 @@ Anything else is refused as busy:
 A kill inside a kill or an end walk is answered when that walk ends,
 with every cell of its subtree ended. A kill is never refused.
 
+**How long a kill from above takes to stop its cells.** From its seal,
+its cells keep running while the walks open inside it end and while it
+counts; then its mark stops them. Once the seal is on, nothing below
+can open a walk that it waits for (only a kill, which waits for its
+mark), and no cell can be added: only the walks already open at the
+seal lengthen the wait.
+- **The worst inner walk is a suspend of every cell below.** At 65,000
+  cells that is 1,016 suspend parts, about 0.4 s of the boot CPU on CI
+  (D6) and twice that in time: about 0.8 s, then about 30 ms of count.
+  At the bound of 261,120 cells, four times that.
+- **An inner kill of 65,000 cells** is 127 parts, about 165 ms of the
+  boot CPU, 0.33 s in time.
+- **One 1 GiB cell's suspend** is about 1.3 ms (D6); it is one part.
+- So a kill from above stops its cells within about a second at 65,000
+  cells, where it used to stop them at once. Cells inside cannot make
+  it longer, since the seal refuses everything that would.
+
+**Records, without memory.** A kill or an end is never refused, so
+opening one must not need memory:
+- **The bits** are in the node (D1).
+- **`Shared::closing`** has one entry per domain, made when the domain
+  is made (a domain is made by an operation that can fail) and kept
+  until it ends: a domain's count of marked walks. Opening a walk never
+  grows it.
+- **The walk's own record** (cursor, count, its table) is taken from
+  the heap as the cell takes memory, before the seal. A kill or an end
+  that cannot have one sets `pending` on its top instead (D1), and
+  opens nothing yet. The host keeps one record reserved at boot, and
+  when no walk is open in that domain, it uses it in turn for the
+  pending tops it finds by a scan of the domain's nodes in parts. So a
+  pending kill waits for memory or for the reserved record, never fails.
+  `pending` is a seal for what it refuses.
+
 **How many walks, and what the pick pays.** Walks that own a table are
 disjoint subtrees. A domain may have any number of them, plus kills
 inside suspends, plus walks waiting sealed. The pick finds a cell's
@@ -621,17 +662,17 @@ CPU on CI, spread over twice that time.
 
 **The host.**
 
-- `ps --tree` shows the cells not yet reached, stopped, under a top
-  marked closing.
+- `ps --tree` shows the subtree as closing from its seal on: its cells
+  run until the mark, then stop, until the walk reaches them.
 - Dead nodes are not listed: their cells have ended.
 - A request on a cell inside is refused "closing", except the walks D5
   lets open.
 
 **The audit log.** Two records per walk, none per part:
 
-- at the start: `kill cell N: closing`, `suspend cell N: closing` or
-  `end cell N: closing`. There is no count yet, because nothing counts
-  the subtree before the walk does;
+- at the seal: `kill cell N: closing`, `suspend cell N: closing` or
+  `end cell N: closing`. There is no count yet; the walk counts after
+  the seal;
 - at the end: how many cells were ended, suspended, promoted or refused.
 
 The expiry's `expired` record comes at the end, as today.
