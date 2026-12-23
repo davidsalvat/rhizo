@@ -40,12 +40,12 @@ pub fn to_place(snapshot: &mut Snapshot) {
 }
 
 impl Host {
-    /// [`take_cell`](Self::take_cell) for a capture or a copy: `None`, the
-    /// cell running on, if the snapshot format does not hold all of it
-    /// (a volume, task 3.3 of `add-volumes`).
+    /// [`take_cell`](Self::take_cell) for a copy: `None`, the cell running
+    /// on, if it has a volume, which its copies may only read (the next step
+    /// of task 3.3 of `add-volumes`).
     fn take_whole(&mut self, id: u32) -> Option<(Box<Live>, Option<u64>)> {
         let (live, wake) = self.take_cell(id)?;
-        if rhizo_snapshot::can_capture(&live.cell, &live.fs) {
+        if !live.fs.on_disk() {
             return Some((live, wake));
         }
         self.requeue(live, wake);
@@ -59,9 +59,9 @@ impl Host {
         // The snapshot lives in the kernel heap, and pages still pending from
         // a lazy resume need frames first: refuse what would not fit
         // (design D2 of `add-memory-accounting`); the cell keeps running.
-        let (mut live, wake) = self.take_whole(id)?;
-        // A cell handle's descriptor opened with `O_PATH` has no record
-        // before format version 20 (task 4.1 of `add-signals`): refused,
+        let (mut live, wake) = self.take_cell(id)?;
+        // A cell handle's descriptor opened with `O_PATH` has no record yet
+        // (task 4.1 of `add-signals`): refused,
         // never dropped; the cell keeps running.
         if live.fs.holds_handle_fds() {
             self.requeue(live, wake);
@@ -157,6 +157,7 @@ impl Host {
         self.record_tree(&mut snapshot, id);
         cpu::record(&mut snapshot, live.cell.cpu);
         self.pause_deadline(id);
+        volumes::park(id, &live.fs);
         // Files never changed: its resume shares them again without
         // comparing their bytes.
         if files.shares_with(&no_files()) {
@@ -361,6 +362,7 @@ impl Host {
         // design D11): plain directories, holding the files of a volume it
         // owned.
         if live.fs.has_detached() {
+            live.wait_again();
             live.fs.forget_detached();
         }
         live.demand.lazy = (lazy.left > 0).then_some(lazy);

@@ -181,6 +181,8 @@ impl Host {
             };
             (net.channels().owned(id), views)
         });
+        // Its files hold what they reopened by now.
+        volumes::unpark(origin);
         if !views.is_empty() {
             self.views_gone(&views);
         }

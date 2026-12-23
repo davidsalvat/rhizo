@@ -15,15 +15,18 @@
 //! disk failed.
 //!
 //! Lock order: a cell's or the host's lock, the disk's, [`STORE`], a
-//! volume's. Nothing is sent to the disk with [`STORE`] taken.
+//! volume's. Nothing is sent to the disk with [`STORE`] taken. [`PARKED`]
+//! is held with no other.
 
 use super::*;
 use crate::disk;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
+use rhizo_cell::threads::Wait;
 use rhizo_fs::store::attach::{Attach, Last, TableError};
 use rhizo_fs::store::format::{Entry, Refused, Shape, TABLE, Table};
 use rhizo_fs::store::{Op, Request};
-use rhizo_fs::{Lock, Tables, Volume};
+use rhizo_fs::{Fs, Lock, Parked, Tables, Volume};
 use rhizo_virtio::blk::{self, BLOCK, Done};
 
 /// Why a request on volumes failed. The store is then as it was, unless
@@ -557,7 +560,60 @@ pub(super) fn disk_looked(live: &mut Live) {
     }
 }
 
+/// What suspended cells have open on volumes: their files stay whatever
+/// their names do (design D8). A cell's go as it is resumed, as it ends, and
+/// those on a volume with its grant.
+static PARKED: Global<BTreeMap<u32, Parked>> = Global::new(BTreeMap::new());
+
+/// Cell `id`, with files `fs`, is suspended: what it has open on volumes is
+/// held for its resume.
+pub(super) fn park(id: u32, fs: &Fs) {
+    if fs.on_disk() {
+        let parked = fs.park();
+        if !parked.is_empty() {
+            PARKED.with(|p| p.insert(id, parked));
+        }
+    }
+}
+
+/// Cell `id` has its files open again, or gave them up.
+pub(super) fn unpark(id: u32) {
+    // Closed with the table free: a volume may go with it.
+    drop(PARKED.with(|p| p.remove(&id)));
+}
+
+/// Suspended cell `id` lost its grant on `volume`: what it had open there is
+/// closed.
+pub(super) fn close_parked(id: u32, volume: &Volume) {
+    let closed = PARKED.with(|p| {
+        let parked = p.get_mut(&id)?;
+        let closed = parked.take(volume);
+        if parked.is_empty() {
+            p.remove(&id);
+        }
+        Some(closed)
+    });
+    drop(closed);
+}
+
 impl Live {
+    /// Restored from a snapshot, its volumes attached again: its threads that
+    /// waited for a commit wait for one that holds their changes, or fail if
+    /// the volume did not come back.
+    pub(super) fn wait_again(&mut self) {
+        let mut any = false;
+        for t in self.cell.threads.iter_mut() {
+            if let Wait::Commit { mount, number, .. } = &mut t.wait {
+                (*mount, *number) = self.fs.sync_again(*mount).unwrap_or((u32::MAX, 0));
+                any = true;
+            }
+        }
+        if any {
+            self.disk_answered();
+            disk::look();
+        }
+    }
+
     /// A disk one of its volumes is on answered, or a volume went; whether a
     /// thread can run now that could not.
     pub(super) fn disk_answered(&mut self) -> bool {

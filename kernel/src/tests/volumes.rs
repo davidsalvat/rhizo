@@ -6,10 +6,13 @@ use crate::cell::{
     VolumeError, abandon_volume_request, detach_volume, volume_result, volumes_change,
 };
 use crate::disk;
+use alloc::string::String;
 use rhizo_cap::{Actor, Egress, Error as CapError, HOST, Limits, Spec};
 use rhizo_cell::quota::Quota;
+use rhizo_cell::threads::Wait;
 use rhizo_fs::store::attach::TableError;
 use rhizo_fs::store::format::Shape;
+use rhizo_snapshot::HandleKind;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -25,6 +28,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_revoked),
     ktest_case!(volume_refused_changes_nothing),
     ktest_case!(volume_flows_between_its_cells),
+    ktest_case!(volume_across_suspend),
+    ktest_case!(volume_gone_while_suspended),
+    ktest_case!(volume_stays_recorded_in_a_save_with_views),
     ktest_case!(volume_cell_is_not_copied),
     // Last: no test after it has a disk.
     ktest_case!(volume_attach_ends_with_the_disk),
@@ -499,10 +505,160 @@ fn volume_flows_between_its_cells() {
     detached(&mut host, before);
 }
 
-/// No way to copy a cell takes one the snapshot format does not hold whole
-/// (`rhizo_snapshot::can_capture`): one with a volume, in a call on it or
-/// not, goes on as it was, its volume in use (until task 3.3 of
-/// `add-volumes`). A save and a bundle are made of what a suspend gives.
+/// A cell with a volume in mode `across`, up to where it waits for `/go`.
+fn across(host: &mut Host) -> (u32, u32) {
+    let cell = spawn(host, "volume", &[b"across"]);
+    let g = grant(host, b"small", cell, true).expect("granted");
+    run_until(host, |h| h.output(cell) == Some(b"ready\n"));
+    (cell, g)
+}
+
+/// Lets `cell`, resumed, go on; what it says then.
+fn goes_on(host: &mut Host, cell: u32) -> String {
+    assert!(host.write_file(cell, b"/go", b""));
+    run_until(host, |h| h.finished(cell).is_some());
+    let (ending, says) = ended(host, cell);
+    assert_eq!(ending, Ending::Exit(0), "{says}");
+    says
+}
+
+fn resumed(host: &mut Host, snapshot: Snapshot, mode: Resume) -> u32 {
+    let cell = host.resume(snapshot, mode, true, false);
+    cell.unwrap_or_else(|_| panic!("resumed"))
+}
+
+/// Whether a thread of the cell waited for a commit.
+fn in_fsync(snapshot: &Snapshot) -> bool {
+    let mut threads = snapshot.threads(0);
+    threads
+        .iter_mut()
+        .any(|t| matches!(t.wait, Wait::Commit { .. }))
+}
+
+/// Spec `snapshots`, "Suspended with files open": a cell suspended and
+/// resumed reads on from its offset, reads the file it removed and works in
+/// the same directory, while another cell takes the numbers of the files
+/// that go; suspended again and again at any point of its calls, `fsync`
+/// among them, it goes on as if it had not been.
+fn volume_across_suspend() {
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let (cell, _) = across(&mut host);
+    let snapshot = host.suspend(cell).expect("suspended");
+    let other = spawn(&mut host, "volume", &[b"keep"]);
+    grant(&mut host, b"small", other, true).expect("granted");
+    run_until(&mut host, |h| h.finished(other).is_some());
+    assert_eq!(ended(&host, other), (Ending::Exit(0), "kept\n".into()));
+    assert!(memory::RESERVE.frames() > before, "still attached");
+    let cell = resumed(&mut host, snapshot, Resume::Lazy);
+    assert_eq!(goes_on(&mut host, cell), "across\n");
+    detached(&mut host, before);
+
+    let mut cell = spawn(&mut host, "volume", &[b"rounds", b"200"]);
+    grant(&mut host, b"small", cell, true).expect("granted");
+    let (mut commits, mut says) = (0, String::new());
+    for i in 0..60 {
+        host.run_until(crate::cell::now_ns() + i * 23_000, |_| false);
+        if host.finished(cell).is_some() {
+            break;
+        }
+        let snapshot = host.suspend(cell).expect("suspended");
+        says += &ended(&host, cell).1;
+        commits += u32::from(in_fsync(&snapshot));
+        let mode = [Resume::Lazy, Resume::Eager][i as usize % 2];
+        cell = resumed(&mut host, snapshot, mode);
+    }
+    assert!(commits > 0, "never suspended in an fsync");
+    run_until(&mut host, |h| h.finished(cell).is_some());
+    let (ending, last) = ended(&host, cell);
+    says += &last;
+    assert_eq!((ending, &says[..]), (Ending::Exit(0), "going\nrounds ok\n"));
+    detached(&mut host, before);
+}
+
+/// Spec `snapshots`, "Volumes in snapshots" and "Loaded without its volume":
+/// a cell whose grant is revoked while it is suspended, or loaded from bytes
+/// with no volume, finds an empty directory and `EIO`; the volume, whose
+/// last grant went or whose suspended cell was dropped, is detached.
+fn volume_gone_while_suspended() {
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let (cell, g) = across(&mut host);
+    let snapshot = host.suspend(cell).expect("suspended");
+    let loaded = resumed(&mut host, cpu::reloaded(&snapshot), Resume::Eager);
+    assert_eq!(goes_on(&mut host, loaded), "lost\n");
+    assert!(memory::RESERVE.frames() > before, "still attached");
+    host.revoke(Actor::Host, g).expect("revoked");
+    detached(&mut host, before);
+    let cell = resumed(&mut host, snapshot, Resume::Lazy);
+    assert_eq!(goes_on(&mut host, cell), "lost\n");
+
+    let (cell, _) = across(&mut host);
+    let snapshot = host.suspend(cell).expect("suspended");
+    host.drop_snapshot(&snapshot);
+    detached(&mut host, before);
+    // What the cell had open on it would keep the volume's memory.
+    drop(snapshot);
+
+    // One in an `fsync` that no commit will end.
+    let cell = spawn(&mut host, "volume", &[b"rounds", b"1000000"]);
+    let g = grant(&mut host, b"small", cell, true).expect("granted");
+    let (mut cell, mut tries) = (cell, 0);
+    let snapshot = loop {
+        host.run_until(crate::cell::now_ns() + tries * 23_000, |_| false);
+        let snapshot = host.suspend(cell).expect("suspended");
+        if in_fsync(&snapshot) {
+            break snapshot;
+        }
+        tries += 1;
+        assert!(tries < 100, "never suspended in an fsync");
+        cell = resumed(&mut host, snapshot, Resume::Lazy);
+    };
+    host.revoke(Actor::Host, g)
+        .expect("revoked, whoever holds it now");
+    let cell = resumed(&mut host, snapshot, Resume::Lazy);
+    run_until(&mut host, |h| h.finished(cell).is_some());
+    assert_eq!(ended(&host, cell).0, Ending::Exit(0));
+    detached(&mut host, before);
+}
+
+/// Design D8: a save with the cell's views in it holds their files, and of
+/// a volume its record alone, at the mount point that is now the first.
+fn volume_stays_recorded_in_a_save_with_views() {
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let (owner, cell) = (spawn(&mut host, "idle", &[]), spawn(&mut host, "idle", &[]));
+    assert!(host.write_file(owner, b"/d/x", b"in memory"));
+    let view = host.share_view(owner, b"/d", 4096).expect("shared");
+    let granted = host.grant_view(view, cell, b"/w", false, b"view");
+    granted.expect("granted");
+    grant(&mut host, b"small", cell, true).expect("granted");
+    let snapshot = host.suspend(cell).expect("suspended");
+    let volumes = |s: &Snapshot| {
+        let mut handles = s.handles().handles;
+        handles.retain(|h| matches!(h.kind, HandleKind::Volume { .. }));
+        handles
+    };
+    let mut recorded = volumes(&snapshot);
+    assert_eq!((recorded.len(), recorded[0].socket), (1, Some(1)));
+    let bytes = host.export_with_views(&snapshot).expect("saved");
+    let crc = crate::arch::mem::crc32c;
+    let saved = Snapshot::from_bytes(bytes, arch::user::MACHINE, crc).expect("valid");
+    recorded[0].socket = Some(0);
+    assert_eq!(volumes(&saved), recorded);
+    let files = saved.files();
+    assert_eq!(files.detached(), [(b"/v".to_vec(), true, false)]);
+    assert!(files.stat(None, b"/w/x").is_ok());
+    host.drop_snapshot(&snapshot);
+    detached(&mut host, before);
+}
+
+/// No way to copy a cell takes one with a volume, in a call on it or not: it
+/// goes on as it was, its volume in use (until the next step of task 3.3 of
+/// `add-volumes`, copies that only read).
 fn volume_cell_is_not_copied() {
     have(b"small", SMALL);
     let before = memory::RESERVE.frames();
@@ -511,9 +667,6 @@ fn volume_cell_is_not_copied() {
     let g = grant(&mut host, b"small", cell, true).expect("granted");
     for i in 0..10 {
         host.run_until(crate::cell::now_ns() + i * 23_000, |_| false);
-        assert!(host.suspend(cell).is_none());
-        let tree = host.suspend_tree(cell, Actor::Host).expect("the host's");
-        assert!(tree.is_empty(), "nothing to save or bundle");
         assert!(host.fork(cell, 1).is_none());
         assert!(!host.freeze(cell), "no template of it");
         assert_eq!(host.live(), 1);

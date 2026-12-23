@@ -15,7 +15,11 @@
 //!   then makes sure that every call on the file does;
 //! - `missing`: fills two buffers, prints `ready` and waits for a file `/go`
 //!   too; then writes one buffer into `/v/missing`, calls `fsync`, reads it
-//!   into the other and prints `moved`.
+//!   into the other and prints `moved`;
+//! - `across`: reads half of `/v/across`, removes `/v/gone` while it is open,
+//!   works in `/v`, prints `ready` and waits for `/go`; then reads the rest,
+//!   the removed file and its directory, and prints `across`, or `lost` if
+//!   nothing of the volume is left (`EIO`, an empty directory).
 //!
 //! Any other outcome prints what failed and exits with 1.
 #![no_std]
@@ -25,12 +29,21 @@ use rhizo_cells::{arg, check, nr, number, print, sleep_ns, syscall};
 
 #[cfg(target_arch = "aarch64")]
 const FSYNC: usize = 82;
+#[cfg(target_arch = "aarch64")]
+const UNLINKAT: usize = 35;
+#[cfg(target_arch = "aarch64")]
+const CHDIR: usize = 49;
 #[cfg(target_arch = "x86_64")]
 const FSYNC: usize = 74;
+#[cfg(target_arch = "x86_64")]
+const UNLINKAT: usize = 263;
+#[cfg(target_arch = "x86_64")]
+const CHDIR: usize = 80;
 
 const AT_FDCWD: usize = -100isize as usize;
 const O_RDWR: usize = 2;
 const O_CREAT: usize = 0o100;
+const ENOENT: isize = -2;
 const EIO: isize = -5;
 const EROFS: isize = -30;
 
@@ -57,6 +70,12 @@ fn pwrite(fd: usize, data: &[u8], at: usize) -> isize {
 fn pread(fd: usize, data: &mut [u8], at: usize) -> isize {
     let to = data.as_mut_ptr() as usize;
     syscall(nr::PREAD64, [fd, to, data.len(), at, 0, 0])
+}
+
+/// Reads on from the descriptor's offset.
+fn read(fd: usize, data: &mut [u8]) -> isize {
+    let to = data.as_mut_ptr() as usize;
+    syscall(nr::READ, [fd, to, data.len(), 0, 0, 0])
 }
 
 fn fsync(fd: usize) -> isize {
@@ -144,6 +163,51 @@ fn missing() {
     print(b"moved\n");
 }
 
+fn across() {
+    let (mut data, mut back) = ([0; BLOCK], [0; BLOCK]);
+    let (file, gone) = (made(c"/v/across"), made(c"/v/gone"));
+    for at in [0, BLOCK] {
+        fill(&mut data, at);
+        check(pwrite(file, &data, at) == BLOCK as isize, "a whole write");
+    }
+    check(read(file, &mut back) == BLOCK as isize, "half the file");
+    check(filled(&back, 0), "its first half");
+    check(pwrite(gone, &data, 0) == BLOCK as isize, "a whole write");
+    let path = c"/v/gone".as_ptr() as usize;
+    let removed = syscall(UNLINKAT, [AT_FDCWD, path, 0, 0, 0, 0]);
+    check(removed == 0, "unlink");
+    let path = c"/v".as_ptr() as usize;
+    check(syscall(CHDIR, [path, 0, 0, 0, 0, 0]) == 0, "chdir");
+    print(b"ready\n");
+    wait_for(c"/go");
+    let n = read(file, &mut back);
+    if n == EIO {
+        check(
+            pread(gone, &mut back, 0) == EIO,
+            "EIO from the file removed",
+        );
+        check(fsync(file) == EIO, "EIO from fsync");
+        check(open(c"across", 0) == ENOENT, "an empty directory");
+        print(b"lost\n");
+        return;
+    }
+    check(n == BLOCK as isize, "the rest of the file");
+    check(filled(&back, BLOCK), "its second half");
+    check(read(file, &mut back) == 0, "the end of the file");
+    check(
+        pread(gone, &mut back, 0) == BLOCK as isize,
+        "the file removed",
+    );
+    check(filled(&back, BLOCK), "what it held");
+    check(
+        open(c"across", 0) >= 0,
+        "a name in the directory it works in",
+    );
+    check(open(c"gone", 0) == ENOENT, "no name of the file removed");
+    check(fsync(file) == 0, "fsync");
+    print(b"across\n");
+}
+
 fn main() -> i32 {
     let n = arg(2).map_or(0, number);
     if arg(1) == Some(b"missing") {
@@ -178,6 +242,7 @@ fn main() -> i32 {
             }
         }
         Some(b"rounds") => rounds(n),
+        Some(b"across") => across(),
         _ => check(false, "a mode"),
     }
     0

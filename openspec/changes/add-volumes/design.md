@@ -478,7 +478,7 @@ As built (task 3.2b):
 The volume's **contents never enter a snapshot**: they outlive it by
 design. A snapshot holds how the cell reaches them.
 
-**Record (a format version of its own, given when the code starts).** For
+**Record (format version 20).** For
 each volume: label, rights, mount point, volume identity and the last commit when it was taken. For each
 description open on it: which volume, the file's number and the commit
 that made it (so a reused number is not taken for the same file), offset
@@ -499,6 +499,27 @@ before adds none of these.
 | `load --bind-volume LABEL=NAME` | Granted with at most the recorded rights and reopened. Refused if the identity differs or the volume is **older** than the record. If it is newer, it loads and the reply says so |
 
 In a bundle a binding applies to every member that holds the label.
+
+**As built (task 3.3).**
+
+- The commit recorded is the one that holds every change made when the
+  cell was suspended, durable or not: a file made since the last commit
+  is named by that one, so a volume that never reached it is older than
+  the record.
+- A mount is named by the inode of its mount point, in the files section
+  and in a thread's wait. An open file whose node is no longer the one
+  recorded fails with `EIO`, alone.
+- A thread's `done` takes the upper half of the word that holds its
+  identifier, which version 19 refused unless it was zero: the step from
+  19 changes the version alone. More than a call moves (`0x7ffff000`) is
+  refused.
+- While a cell is suspended the kernel holds the nodes it has open (a
+  table beside the store's), until its resume, its end or the end of its
+  grant. Without that, a file it removed goes, and another cell's file
+  can take its number **in the same commit**, which the record does not
+  tell apart. So `save` waits for the commit recorded while the cell is
+  still suspended, before its bytes leave the kernel (task 4.2).
+- `save --with-views` keeps a volume's record and what is open on it.
 
 **Why copies only read.** Two copies of one agent believe they are the
 same process: same buffers, same open database, same position. Both
