@@ -800,3 +800,19 @@ Task 2.5:
   An alternate stack in the kernel half is refused by `sigaltstack`
   itself with `EFAULT`, before any signal, so no frame is ever built
   there.
+- A cell at EL0 cannot read most of `PSTATE`, so what AArch64 loads of
+  a forged one is checked on the host:
+  `frames_load_only_the_pstate_bits_of_a_cell` sets each of its 64 bits
+  in turn and finds only `NZCV` and `SSBS` loaded. `forged_sigreturn`
+  shows the same frames come back in the kernel.
+- `signal_storm` cannot count how many real-time signals the sender gets
+  0 for. Notices wait up to 64 per target until the host posts them,
+  and the host drops those past the child's queue (task 2.4 above), so
+  the count depends on how often the host passes. The test checks what
+  is fixed: the sends and refusals add up, at least one is `EAGAIN`,
+  the child finds each standard signal once and exactly 64 real-time
+  ones, and its kernel memory stays within its limit.
+- The random-calls test with handlers is the fuzzer's `handlers` mode
+  (`syscall_fuzzer_with_handlers`). It sends signals with the calls
+  that do so, but `SIGKILL` and `SIGSTOP` are made `SIGUSR1`, and it
+  leaves out `rt_sigaction`, which could take a handler away.
