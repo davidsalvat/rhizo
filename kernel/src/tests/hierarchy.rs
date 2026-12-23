@@ -398,9 +398,10 @@ fn memory_raised_while_suspended_holds() {
 /// The same for sockets.
 fn sockets_limited_while_suspended_hold() {
     let mut host = Host::new();
-    let cell = spawn(&mut host, "limits", &[]);
+    let cell = spawn(&mut host, "limits", &[b"wait"]);
     host.run(|h| h.output(cell) == Some(b"ready\n"));
     let cell = limit_suspended(&mut host, cell, |l| l.sockets = 3);
+    assert!(host.write_file(cell, b"/go", b""));
     host.run(|_| false);
     let (ending, out) = ended(&host, cell);
     assert_eq!(ending, Ending::Exit(0));
@@ -467,10 +468,28 @@ fn a_suspended_cell_keeps_what_it_holds() {
     let left = 24 * MIB / FRAME_SIZE - host.charged_frames(back).expect("live");
     let others = before - (32 * MIB / FRAME_SIZE - used);
     assert_eq!(memory::RESERVE.frames(), others + left, "once, resumed");
-    for id in [back, other] {
-        assert!(host.kill(id));
-    }
+    assert!(host.kill(back));
     assert_eq!(memory::RESERVE.frames(), others, "given back");
+
+    // The same for the three sockets of another.
+    let cell = spawn(&mut host, "colluder", &[b"listen", b"7500"]);
+    assert!(host.set_limits(cell, quota(32), 1));
+    host.run(|h| h.output(cell) == Some(b"listening\n"));
+    let old = host.tree().get(cell).expect("in the tree").limits();
+    let refused = |host: &mut Host| {
+        let two = Limits { sockets: 2, ..old };
+        let lowered = host.set_tree_limits(cell, two, Actor::Host);
+        assert_eq!(lowered, Err(TreeError::Budget), "below what it holds");
+        let mut most = child(4, 0);
+        most.limits.sockets = old.sockets - 2;
+        let placed = host.place(other, cell, most, 0);
+        assert_eq!(placed, Err(TreeError::Budget), "a child with one of them");
+    };
+    refused(&mut host);
+    let snapshot = host.suspend(cell).expect("suspended");
+    refused(&mut host);
+    host.drop_snapshot(&snapshot);
+    assert!(host.kill(other));
 }
 
 /// A reserved root of 32 MiB maps a file, private and writable, before a cell

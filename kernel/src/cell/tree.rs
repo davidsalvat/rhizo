@@ -341,18 +341,19 @@ impl Host {
     /// quotas the host left it, no CPU set. Either way it is a copy and takes a new number (design
     /// D22), never the one the snapshot holds (1, its likeliest, when a
     /// version-10 file holds none). Its threads keep their identifiers.
-    /// `false` if the tree has no room.
+    /// `false` if the tree has no room. `back`: the host holds it suspended,
+    /// its record the last of [`suspended`](Host::suspended).
     pub(super) fn enter_restored(
         &mut self,
         cell: &mut Cell,
         snapshot: &Snapshot,
-        at: Option<usize>,
+        back: bool,
     ) -> bool {
         let origin = snapshot.origin();
         // A cell with a memory limit has it in its quota.
         let limited = cell.quota.memory != u64::MAX;
         let id = cell.id;
-        if let Some(at) = at
+        if back
             && let Some(n) = self.tree_mut(|t| {
                 let n = t.rekey(origin, id).map(|n| (n.pid(), n.domain()));
                 if n.is_some() {
@@ -362,7 +363,7 @@ impl Host {
             })
         {
             (cell.pid, cell.domain) = n;
-            if self.suspended[at].resized {
+            if self.suspended.last().is_some_and(|s| s.resized) {
                 let q = &mut cell.quota;
                 (q.memory, q.cpu_ns, q.sockets) = self.own_quota(id);
             }
@@ -438,14 +439,18 @@ impl Host {
         self.suspended.iter().any(|s| s.id == id)
     }
 
-    /// The cell `suspended[at]` is no longer: its meter counts what it
-    /// holds, or it is gone. Returns the CPU time it had used.
-    pub(super) fn drop_waiting(&mut self, at: usize) -> u64 {
+    /// The cell `suspended[at]` is gone. Returns the CPU time it had used.
+    fn drop_waiting(&mut self, at: usize) -> u64 {
         let Suspended { id, cpu_ns, .. } = self.suspended.swap_remove(at);
-        if !self.held_aside.is_empty() {
-            self.held_aside.retain(|h| h.0 != id);
-        }
+        self.drop_aside(id);
         cpu_ns
+    }
+
+    /// Nothing is set aside for cell `id` as a suspended one any more.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn drop_aside(&mut self, id: u32) {
+        self.held_aside.retain(|h| h.0 != id);
     }
 
     /// Takes `cell`, just entered by [`enter_restored`] from a snapshot of
@@ -466,8 +471,7 @@ impl Host {
     }
 
     /// What cell `id` uses itself, as limits: its frames, CPU time and
-    /// sockets while it is live, the first two while it is suspended,
-    /// nothing otherwise.
+    /// sockets while it is live or suspended, nothing otherwise.
     fn usage(&mut self, id: u32) -> Limits {
         if id == rhizo_cap::HOST {
             return Limits::ZERO; // not a cell (and 0 is no cell's identifier)
@@ -475,7 +479,7 @@ impl Host {
         self.with_live(id, |live| Limits {
             memory: live.frames.used() * FRAME_SIZE,
             cpu_ns: live.cell.cpu_ns,
-            sockets: live.fs.sockets().count() as u32,
+            sockets: live.fs.sockets_held(),
             cells: 0,
         })
         .unwrap_or_else(|| {
@@ -483,7 +487,8 @@ impl Host {
             held.map_or(Limits::ZERO, |s| Limits {
                 memory: s.frames * FRAME_SIZE,
                 cpu_ns: s.cpu_ns,
-                ..Limits::ZERO
+                sockets: s.sockets,
+                cells: 0,
             })
         })
     }

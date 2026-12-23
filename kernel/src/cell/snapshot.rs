@@ -176,6 +176,7 @@ impl Host {
             id,
             cpu_ns: live.cell.cpu_ns,
             frames: used,
+            sockets: live.fs.sockets_held(),
             resized: false,
         });
         self.end(live, Ending::Suspended);
@@ -266,10 +267,17 @@ impl Host {
         binds: &[accel::AccelBind],
         refused: &mut Option<CapError>,
     ) -> Result<Box<Live>, Snapshot> {
-        // Suspended here: it takes back what it held (design D13).
+        // Suspended here: it takes back what it held (design D13). Its record
+        // goes last, where it stays unless the cell is made.
         let origin = snapshot.origin();
         let at = self.suspended.iter().position(|s| s.id == origin);
         let back = at.is_some();
+        if let Some(at) = at {
+            let last = self.suspended.len() - 1;
+            if at != last {
+                self.suspended.swap(at, last);
+            }
+        }
         // A profile this CPU cannot keep makes nothing (design D5 of
         // `add-cpu-profile`).
         let Ok(profile) = cpu::kept(&snapshot, back) else {
@@ -305,7 +313,7 @@ impl Host {
         } else {
             cell.generation + 1
         };
-        if !self.enter_restored(&mut cell, &snapshot, at) {
+        if !self.enter_restored(&mut cell, &snapshot, back) {
             space::destroy(pt, &mut DirectMap, &mut KernelFrames);
             return Err(snapshot);
         }
@@ -333,8 +341,11 @@ impl Host {
             space::destroy(pt, &mut DirectMap, &mut KernelFrames);
             return Err(lazy.into_snapshot());
         }
-        if let Some(at) = at {
-            self.drop_waiting(at); // its meter counts it from now on
+        if back {
+            self.suspended.pop(); // its meter counts it from now on
+            if !self.held_aside.is_empty() {
+                self.drop_aside(origin);
+            }
         }
         // Restored once and dropped: the frames it alone holds come back
         // as they were (design D3 of `incremental-suspend`).
