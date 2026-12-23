@@ -27,6 +27,7 @@ fn what_exists_in_a_read_only_view(fs: &mut Fs, dir: &[u8]) {
         create: true,
         ..RDONLY
     };
+    assert_eq!(fs.open(None, dir, create, 0).err(), Some(Error::IsDir));
     let fd = fs.open(None, &file, create, 0).unwrap();
     assert!(read_fd(fs, fd).is_ok());
     fs.close(fd).unwrap();
