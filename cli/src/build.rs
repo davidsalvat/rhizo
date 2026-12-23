@@ -8,6 +8,7 @@
 use crate::client::Client;
 use crate::module::{self, Manifest, ModuleFile, Toml, Value};
 use crate::proxy::{Config, Lock, Proxy};
+use crate::screen;
 use crate::state::Dir;
 use crate::unfinished::Unfinished;
 use rhizo_control::{Body, Egress, Message, Placement, Request, Run};
@@ -129,7 +130,11 @@ pub fn until(
                     let line: Vec<u8> = partial.drain(..=at).collect();
                     let line = String::from_utf8_lossy(&line).trim_end().to_string();
                     if let Some(tag) = tag {
-                        println!("[{tag}] {}", crate::shown(line.as_bytes()));
+                        let line = crate::shown(line.as_bytes());
+                        println!(
+                            "{}",
+                            screen::line(Some(&format!("[{tag}]")), &line, screen::stdout())
+                        );
                     }
                     if let Some(d) = line.strip_prefix("tree ") {
                         tree = Some(d.to_string());
@@ -197,7 +202,7 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
         let (id, watch, tree) = ready?;
         ended?;
         let tree = tree.ok_or_else(|| format!("builder {id} printed no tree digest"))?;
-        println!("[rhizo] {tag}: cell {id}, tree {tree}");
+        screen::say(&format!("{tag}: cell {id}, tree {tree}"));
         // Frozen where it prints `warm`: its token is dead and its
         // warm-up done (design D5).
         until(&mut client, id, watch, Some(&tag), "warm")?;

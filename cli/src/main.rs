@@ -23,6 +23,7 @@ mod pin;
 mod proxy;
 mod review;
 mod scope;
+mod screen;
 mod serve;
 mod state;
 mod tree;
@@ -35,7 +36,7 @@ use client::{Client, Reply, duration};
 use rhizo_control::{Body, Message, Placement, Request, Rule, Run, State};
 use rhizo_snapshot::ChainError;
 use state::{Dir, Info};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 use xtask::vmm::Vmm;
@@ -359,7 +360,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("rhizo: {}", shown_lines(e.as_bytes()));
+            screen::fail(&e);
             ExitCode::FAILURE
         }
     }
@@ -482,7 +483,7 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
     if up.accelerator.is_some()
         && let Err(e) = register_fake(dir)
     {
-        eprintln!("rhizo: {}", shown_lines(e.as_bytes()));
+        screen::fail(&e);
     }
     println!(
         "rhizo is up: {} ({}), {} MiB, {} CPU{}, kernel answering {} ms after launch; \
@@ -804,7 +805,7 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
         return Err(format!("unexpected reply {:?}", reply.body));
     };
     give_budgets(&mut client, id, &place, asked)?;
-    println!("[rhizo] cell {id} started in {}", reply.timing());
+    screen::say(&format!("cell {id} started in {}", reply.timing()));
     if run.detach {
         return Ok(());
     }
@@ -849,21 +850,19 @@ fn attach_to(client: &mut Client, id: u32, watch: Option<u32>) -> Result<(), Str
         Some(w) => w,
         None => client.send(&Request::Output(id))?,
     };
-    let mut out = std::io::stdout();
+    let mut out = screen::Screen::new(std::io::stdout(), screen::stdout());
     loop {
         match client.next()? {
-            (w, Message::Output { data, .. }) if w == watch => {
-                let _ = out.write_all(&data);
-                let _ = out.flush();
-            }
+            (w, Message::Output { data, .. }) if w == watch => out.show(&data),
             (w, Message::Ended { state, signal, .. }) if w == watch => {
-                match signal {
+                let end = match signal {
                     Some(sig) => match args::signal_name(sig) {
-                        Some(name) => println!("[rhizo] cell {id} killed by signal {sig} ({name})"),
-                        None => println!("[rhizo] cell {id} killed by signal {sig}"),
+                        Some(name) => format!("killed by signal {sig} ({name})"),
+                        None => format!("killed by signal {sig}"),
                     },
-                    None => println!("[rhizo] cell {id} {}", describe(state)),
-                }
+                    None => describe(state),
+                };
+                out.end(&format!("cell {id} {end}"));
                 return Ok(());
             }
             (w, Message::Failed { error, .. }) if w == watch => {
