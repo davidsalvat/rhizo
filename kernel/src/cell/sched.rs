@@ -320,6 +320,7 @@ fn nudged(s: &mut Shared, live: &mut Live) {
         // Input sent to it while it ran (task 2.5 of `add-cell-hierarchy`).
         take_input(live);
         live.cell.threads.wake_io();
+        disk_looked(live);
     }
 }
 

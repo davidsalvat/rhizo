@@ -16,6 +16,11 @@
 //! receiver's with it, once no owner's grant is left (its owner ended, or
 //! the host revoked its grant).
 //!
+//! A volume on disk in use is a live view too (design D7 of `add-volumes`,
+//! module `volumes`): the host is its owner, so no grant on it is an
+//! owner's, no cell's memory is set aside for it, and it ends with its last
+//! grant.
+//!
 //! Lock order: the sockets' lock ([`NET`]) before the views' table
 //! ([`VIEWS`]), each volume's lock last; the table is taken by the host
 //! only, never by a system call.
@@ -35,7 +40,7 @@ impl Lock for Spin {
     }
 }
 
-pub(super) fn spin(tree: Tables) -> Box<dyn Lock> {
+fn spin(tree: Tables) -> Box<dyn Lock> {
     Box::new(Spin(Global::new(tree)))
 }
 
@@ -45,6 +50,8 @@ struct View {
     id: u32,
     volume: Volume,
     room: u64,
+    /// Whether the volume is on disk.
+    stored: bool,
 }
 
 /// The live views with grants on them, and the number the next takes.
@@ -61,6 +68,27 @@ static VIEWS: Global<Views> = Global::new(Views {
 /// The volume of live view `v`, while grants hold it.
 fn volume(v: u32) -> Option<Volume> {
     VIEWS.with(|t| t.live.iter().find(|x| x.id == v).map(|x| x.volume.clone()))
+}
+
+/// Whether live view `v` is of a volume on disk.
+fn stored(v: u32) -> bool {
+    VIEWS.with(|t| t.live.iter().any(|x| x.id == v && x.stored))
+}
+
+/// Numbers a live view of `volume`, with `room` bytes set aside by its
+/// owner, or on disk (`stored`).
+pub(super) fn number_view(volume: Volume, room: u64, stored: bool) -> u32 {
+    VIEWS.with(|t| {
+        SHARED.store(true, Ordering::Relaxed);
+        t.next += 1;
+        t.live.push(View {
+            id: t.next,
+            volume,
+            room,
+            stored,
+        });
+        t.next
+    })
 }
 
 /// Whether any live view is shared: while none is, suspends and resumes
@@ -184,16 +212,7 @@ impl Host {
             return Ok(v);
         }
         volume.set_limit(volume.charged().saturating_add(room));
-        let v = VIEWS.with(|t| {
-            SHARED.store(true, Ordering::Relaxed);
-            t.next += 1;
-            t.live.push(View {
-                id: t.next,
-                volume,
-                room,
-            });
-            t.next
-        });
+        let v = number_view(volume, room, false);
         let ask = Ask {
             rights: Rights::READ.union(Rights::WRITE),
             holder: owner,
@@ -283,7 +302,7 @@ impl Host {
     pub(super) fn views_gone(&mut self, gone: &[ViewGone]) {
         for &(v, holder, owner) in gone {
             if !owner && let Some(volume) = volume(v) {
-                self.with_live(holder, |l| l.fs.unmount_live(&volume));
+                self.unmount(holder, &volume);
             }
         }
         let mut ended: Vec<(u32, Option<u32>)> = Vec::new();
@@ -291,8 +310,11 @@ impl Host {
             if ended.iter().any(|e| e.0 == v) {
                 continue;
             }
-            let owned = self
-                .with_handles(|_, _, grants| grants.on(Object::View(v)).any(|(_, x)| is_owner(x)));
+            let stored = stored(v);
+            let owned = self.with_handles(|_, _, grants| {
+                let mut on = grants.on(Object::View(v));
+                on.any(|(_, x)| stored || is_owner(x))
+            });
             if !owned {
                 ended.push((v, owner.then_some(holder)));
             }
@@ -302,10 +324,24 @@ impl Host {
         }
     }
 
+    /// Live cell `holder` loses its mount of `volume`; calls of its threads
+    /// that wait for the volume's disk end, or are made again.
+    fn unmount(&mut self, holder: u32, volume: &Volume) {
+        let woken = self.with_live(holder, |l| {
+            l.fs.unmount_live(volume).is_ok() && l.disk_answered()
+        });
+        if woken.is_none() {
+            volumes::take_answered(holder); // it ended
+        }
+        if woken == Some(true) {
+            self.rouse(holder);
+        }
+    }
+
     /// Live view `v` ends: every grant left on it goes, each receiver
     /// still live loses its mount, its record goes, and its room back to
     /// `owner`, if given and live.
-    fn end_view(&mut self, v: u32, owner: Option<u32>) {
+    pub(super) fn end_view(&mut self, v: u32, owner: Option<u32>) {
         let rest = self.with_handles(|_, _, grants| {
             let mut rest = Vec::new();
             grants.object_gone(Object::View(v), &mut |_, x| {
@@ -315,18 +351,28 @@ impl Host {
             });
             rest
         });
-        let Some(View { volume, room, .. }) = VIEWS.with(|t| {
+        let Some(View {
+            volume,
+            room,
+            stored,
+            ..
+        }) = VIEWS.with(|t| {
             let at = t.live.iter().position(|x| x.id == v)?;
             let view = t.live.swap_remove(at);
             if t.live.is_empty() {
+                t.live = Vec::new(); // its room too
                 SHARED.store(false, Ordering::Relaxed);
             }
             Some(view)
-        }) else {
+        })
+        else {
             return;
         };
         for holder in rest {
-            self.with_live(holder, |l| l.fs.unmount_live(&volume));
+            self.unmount(holder, &volume);
+        }
+        if stored {
+            volumes::leave(&volume);
         }
         if let Some(owner) = owner {
             self.with_live(owner, |l| l.frames.credit(room));

@@ -28,7 +28,10 @@
 //!   the first `mmap` and writes nothing until it has the file `/go`;
 //! - `recopies`: takes 6 MiB with `mmap`, does so 256 times, unmapping
 //!   each, then takes memory with `mmap` until refused, and prints
-//!   `mapped N`, the MiB it took.
+//!   `mapped N`, the MiB it took;
+//! - `connects`, `datagrams`: makes 250 sockets, takes memory as without
+//!   argument, and only then has each socket connect, or send its first
+//!   datagram, to 192.0.2.1 until refused, and prints `reached N`.
 //!
 //! With `keeps PORT IP TAG`, it opens a connection to the echo server, for
 //! as long as which the server keeps its side of others open, prints `keeps`
@@ -281,6 +284,35 @@ fn closes() {
     print(b"closed\n");
 }
 
+/// Internet sockets of type `ty`, non-blocking.
+fn sockets(ty: usize) -> [usize; 250] {
+    const O_NONBLOCK: usize = 0o4000;
+    core::array::from_fn(|_| {
+        let s = syscall(nr::SOCKET, [2, ty | O_NONBLOCK, 0, 0, 0, 0]);
+        check(s >= 0, "socket");
+        s as usize
+    })
+}
+
+/// Connects each of `socks`, or sends a byte on it, until the kernel has no
+/// memory for one; returns how many it had memory for.
+fn reach_out(socks: &[usize], stream: bool) -> usize {
+    const EINPROGRESS: isize = -115;
+    let to: [u8; 16] = [2, 0, 0, 9, 192, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    let to = to.as_ptr() as usize;
+    for (i, &s) in socks.iter().enumerate() {
+        let r = match stream {
+            true => syscall(nr::CONNECT, [s, to, 16, 0, 0, 0]),
+            false => syscall(nr::SENDTO, [s, b"!".as_ptr() as usize, 1, 0, to, 16]),
+        };
+        if r == ENOMEM {
+            return i;
+        }
+        check(r == if stream { EINPROGRESS } else { 1 }, "reaches out");
+    }
+    socks.len()
+}
+
 fn main() -> i32 {
     if arg(1) == Some(b"keeps") {
         tell(b"keep ");
@@ -321,6 +353,11 @@ fn main() -> i32 {
         yield_now();
         return 0;
     }
+    let socks = match arg(1) {
+        Some(b"connects") => Some((sockets(1), true)),
+        Some(b"datagrams") => Some((sockets(2), false)),
+        _ => None,
+    };
     let file = (arg(1) == Some(b"file")).then(one_byte_file);
     let mut mapped = 0;
     loop {
@@ -356,6 +393,9 @@ fn main() -> i32 {
         }
     }
     check(mapped > 0, "some memory was given");
+    if let Some((socks, stream)) = socks {
+        return hold(b"reached", reach_out(&socks, stream));
+    }
     print(b"exhausted\n");
     while matches!(arg(1), Some(b"hold" | b"closes")) || arg(2) == Some(b"hold") {
         sleep_ns(3_600_000_000_000);

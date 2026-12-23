@@ -1890,10 +1890,10 @@ impl Tree {
     /// if it has no room there or no part of an ended cap; with no such
     /// ancestor it becomes a root (its reservation leaving the surviving
     /// ancestors' limits and their deadlines kept, as a promotion at a
-    /// cell's request at `now`), every other descendant ends with it, and the parent gets the reservation back. CPU time the
-    /// cells used is spent for the whole subtree: the kernel takes it out
-    /// of the parent's limit ([`spend`](Self::spend); [`Ended::gone`] names
-    /// whose).
+    /// cell's request at `now`), every other descendant ends with it, and the parent
+    /// gets the reservation back. CPU time the cells used is spent for the
+    /// whole subtree: the kernel takes it out of the parent's limit
+    /// ([`spend`](Self::spend); [`Ended::gone`] names whose).
     pub fn end(&mut self, id: u32, now: u64, fresh: Fresh) -> Result<Ended, Error> {
         let n = self.get(id).ok_or(Error::NotFound)?;
         if n.children == 0 {

@@ -1,8 +1,13 @@
-//! Volumes attached by the host (designs D2 and D5 of `add-volumes`).
+//! Volumes on disk (designs D2, D5, D6 and D7 of `add-volumes`): attached
+//! by the host, and granted to cells. The cell is `cells/src/bin/volume.rs`.
 
 use super::*;
-use crate::cell::{VolumeError, abandon_volume_request, detach_volume, volume_result};
+use crate::cell::{
+    VolumeError, abandon_volume_request, detach_volume, volume_result, volumes_change,
+};
 use crate::disk;
+use rhizo_cap::{Actor, Egress, Error as CapError, HOST, Limits, Spec};
+use rhizo_cell::quota::Quota;
 use rhizo_fs::store::attach::TableError;
 use rhizo_fs::store::format::Shape;
 
@@ -12,6 +17,15 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_refused_attach_changes_nothing),
     ktest_case!(volumes_share_a_quarter_of_memory),
     ktest_case!(volume_attach_abandoned_gives_all_back),
+    ktest_case!(volume_outlives_its_cell),
+    ktest_case!(volume_commits_without_being_asked),
+    ktest_case!(volume_larger_than_the_quota),
+    ktest_case!(volume_moves_missing_pages_short_of_memory),
+    ktest_case!(volume_wakes_an_idle_boot_cpu),
+    ktest_case!(volume_revoked),
+    ktest_case!(volume_refused_changes_nothing),
+    ktest_case!(volume_flows_between_its_cells),
+    ktest_case!(volume_cell_is_not_copied),
     // Last: no test after it has a disk.
     ktest_case!(volume_attach_ends_with_the_disk),
 ];
@@ -22,17 +36,38 @@ const SMALL: Shape = Shape {
     cache: 256,
 };
 
-/// Runs a sleeping cell until the request under way is over: the host's
-/// run loop is what makes its steps.
-fn wait(host: &mut Host) -> Result<(), VolumeError> {
+/// Runs a sleeping cell until `stop`: the host's run loop is what polls
+/// the disk.
+fn run_until(host: &mut Host, stop: impl FnMut(&mut Host) -> bool) {
     let cell = spawn(host, "sleeper", &[b"20000"]);
+    host.run(stop);
+    assert!(host.kill(cell), "over while the cell sleeps");
+}
+
+/// How the request under way ended, with the grant it made.
+fn granted(host: &mut Host) -> Result<Option<u32>, VolumeError> {
     let mut result = None;
-    host.run(|_| {
+    run_until(host, |_| {
         result = result.or_else(volume_result);
         result.is_some()
     });
-    assert!(host.kill(cell), "over while the cell sleeps");
-    result.expect("over while the cell sleeps")
+    result.expect("over")
+}
+
+fn wait(host: &mut Host) -> Result<(), VolumeError> {
+    granted(host).map(|g| assert_eq!(g, None))
+}
+
+/// Grants live cell `cell` volume `name` at `/v`.
+fn grant(host: &mut Host, name: &[u8], cell: u32, write: bool) -> Result<u32, VolumeError> {
+    host.grant_volume(name, cell, b"/v", write, b"volume")?;
+    granted(host).map(|g| g.expect("a grant"))
+}
+
+/// Runs `host` until the volumes no cell holds are detached: as much is set
+/// aside as when `before` was taken.
+fn detached(host: &mut Host, before: u64) {
+    run_until(host, |_| memory::RESERVE.frames() == before);
 }
 
 fn create(name: &[u8], shape: Shape) -> Result<(), VolumeError> {
@@ -59,6 +94,14 @@ fn balance() -> (u64, (u64, usize)) {
     (memory::RESERVE.frames(), memory_balance())
 }
 
+/// [`balance`] without the count of heap blocks: tables that cells use for
+/// the first time keep one, and the host what remains of cells that ended
+/// and what attaching a failed volume again needs.
+fn taken() -> (u64, u64) {
+    let (aside, (memory, _)) = balance();
+    (aside, memory)
+}
+
 /// Takes the answers of every request in flight.
 fn settle_disk() {
     while disk::busy() {
@@ -69,20 +112,20 @@ fn settle_disk() {
 /// The blocks of the store's table.
 fn table() -> Vec<u8> {
     use crate::sync::Global;
-    use rhizo_virtio::blk::{BLOCK, Op};
+    use rhizo_virtio::blk::{BLOCK, Done, Op};
     static READ: Global<Vec<u8>> = Global::new(Vec::new());
     let read = Op::Read {
         block: 0,
         blocks: 4,
     };
-    let sent = disk::submit(read, |done| {
+    let answer = |done: &Done<'_, memory::DirectMap>, _| {
         let mut data = alloc::vec![0; 4 * BLOCK];
         for (i, b) in data.as_chunks_mut().0.iter_mut().enumerate() {
             done.block(i, b);
         }
         READ.with(|r| *r = data);
-    });
-    sent.expect("a read");
+    };
+    disk::submit(read, answer, 0).expect("a read");
     settle_disk();
     READ.with(core::mem::take)
 }
@@ -183,13 +226,326 @@ fn volume_attach_abandoned_gives_all_back() {
     }
 }
 
+/// Spec `volumes`: what a cell wrote and synced, and what it only wrote
+/// before it was killed, is there for the next cell, which may only read;
+/// the volume is detached after each.
+fn volume_outlives_its_cell() {
+    for (name, mode, says) in [
+        (&b"kept"[..], &b"keep"[..], "kept\n"),
+        (b"left", b"change", "changed\n"),
+    ] {
+        have(name, SMALL);
+        let before = taken();
+        let mut host = Host::new();
+        let writer = spawn(&mut host, "volume", &[mode]);
+        grant(&mut host, name, writer, true).expect("granted");
+        run_until(&mut host, |h| {
+            h.finished(writer).is_some() || h.output(writer).is_some_and(|o| o == says.as_bytes())
+        });
+        if host.finished(writer).is_some() {
+            assert_eq!(ended(&host, writer), (Ending::Exit(0), says.into()));
+        } else {
+            assert!(host.kill(writer));
+        }
+        detached(&mut host, before.0);
+
+        let reader = spawn(&mut host, "volume", &[b"find"]);
+        grant(&mut host, name, reader, false).expect("granted again");
+        run_until(&mut host, |h| h.finished(reader).is_some());
+        assert_eq!(ended(&host, reader), (Ending::Exit(0), "found\n".into()));
+        detached(&mut host, before.0);
+        drop(host);
+        assert_eq!(taken(), before);
+    }
+}
+
+/// Changes nobody syncs are committed after a while, with every cell asleep.
+fn volume_commits_without_being_asked() {
+    have(b"kept", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let cell = spawn(&mut host, "volume", &[b"change"]);
+    grant(&mut host, b"kept", cell, true).expect("granted");
+    run_until(&mut host, |h| {
+        h.output(cell).is_some_and(|o| o == b"changed\n")
+    });
+    assert!(volumes_change(), "not yet");
+    run_until(&mut host, |_| !volumes_change());
+    assert!(host.kill(cell));
+    assert_eq!(memory::RESERVE.frames(), before, "detached at once");
+}
+
+/// Spec `volumes`: a cell with a memory quota of 8 MiB writes and reads
+/// back 24 MiB. What the volume caches meanwhile comes out of what was set
+/// aside for it: no byte counts twice.
+fn volume_larger_than_the_quota() {
+    let shape = Shape {
+        blocks: 8192,
+        ..SMALL
+    };
+    have(b"wide", shape);
+    let before = taken();
+    attach(b"wide").expect("attached");
+    let mut host = Host::new();
+    let holder = spawn(&mut host, "idle", &[]);
+    grant(&mut host, b"wide", holder, false).expect("granted");
+    let (aside, free) = (memory::RESERVE.frames(), memory::free_for_cells());
+    let cell = spawn(&mut host, "volume", &[b"large", b"24"]);
+    let quota = Quota {
+        memory: 8 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_quota(cell, quota));
+    grant(&mut host, b"wide", cell, true).expect("granted");
+    run_until(&mut host, |h| h.finished(cell).is_some());
+    assert_eq!(ended(&host, cell), (Ending::Exit(0), "large ok\n".into()));
+    let cached = aside - memory::RESERVE.frames();
+    assert!(cached >= 200, "{cached} frames of its cache in use");
+    let moved = memory::free_for_cells().abs_diff(free);
+    assert!(moved < 64, "{moved} frames of {cached} count twice");
+    assert!(host.kill(holder));
+    detached(&mut host, before.0);
+    drop(host);
+    assert_eq!(taken(), before);
+}
+
+/// A write and a read of a volume, from and into pages of a cell loaded
+/// lazily that are not there yet: each is brought in from what the cell's
+/// limit set aside, while another cell has all the memory that is left.
+fn volume_moves_missing_pages_short_of_memory() {
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let first = spawn(&mut host, "volume", &[b"missing"]);
+    host.run(|h| h.output(first) == Some(b"ready\n"));
+    let snapshot = host.suspend(first).expect("suspended");
+    let bytes = cpu::reloaded(&snapshot);
+    host.drop_snapshot(&snapshot);
+    drop(snapshot);
+    let cell = host.resume(bytes, Resume::Lazy, true, false);
+    let cell = cell.unwrap_or_else(|_| panic!("loaded"));
+    let limit = Quota {
+        memory: 4 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_quota(cell, limit), "its memory is set aside");
+    grant(&mut host, b"small", cell, true).expect("granted");
+
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    host.run(|h| h.output(hog) == Some(b"exhausted\n"));
+    assert_eq!(memory::free_for_cells(), 0, "none left for others");
+    let pages = |host: &mut Host| host.pending_pages(cell).expect("live");
+    let missing = pages(&mut host);
+    assert!(missing >= 50, "two buffers of 25 pages, of {missing}");
+    assert!(host.write_file(cell, b"/go", b""));
+    host.run(|h| h.finished(cell).is_some());
+    assert_eq!(ended(&host, cell), (Ending::Exit(0), "moved\n".into()));
+    assert!(host.kill(hog));
+    detached(&mut host, before);
+}
+
+/// A cell kept off the boot CPU, which has nothing else to do than wait for
+/// what the cell asks the disk: a wake-up lost costs seconds each time.
+/// First alone, when the run must not end while the disk works for it, then
+/// beside a cell that never stops on another CPU, when nothing but the
+/// request itself wakes the boot CPU. That part needs the CPUs: sharing one,
+/// the boot CPU never idles, and each round waits several slices of the
+/// other cell instead (task 3.4 of `add-volumes`).
+fn volume_wakes_an_idle_boot_cpu() {
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let cpus = crate::smp::count();
+    let alone_on = |host: &mut Host, cell, cpu: usize| {
+        if cpus > 3 {
+            host.reparent_on(cell, HOST, 1 << cpu, Actor::Host)
+                .expect("placed");
+        }
+    };
+    for beside in [false, true] {
+        if beside && cpus < 4 {
+            break;
+        }
+        let spin = beside.then(|| spawn(&mut host, "spin", &[]));
+        if let Some(spin) = spin {
+            alone_on(&mut host, spin, 2);
+        }
+        let cell = spawn(&mut host, "volume", &[b"rounds", b"200"]);
+        alone_on(&mut host, cell, 3);
+        grant(&mut host, b"small", cell, true).expect("granted");
+        host.run_until(crate::cell::now_ns() + 20_000_000_000, |h| {
+            h.finished(cell).is_some()
+        });
+        let says = "going\nrounds ok\n".into();
+        assert_eq!(ended(&host, cell), (Ending::Exit(0), says));
+        assert!(spin.is_none_or(|id| host.kill(id)));
+    }
+    detached(&mut host, before);
+}
+
+/// Spec `volumes`: a cell whose grant is revoked, running or in a call that
+/// waits for the disk, finds `EIO` in its calls and goes on; another holder
+/// keeps the volume, which goes with its last grant.
+fn volume_revoked() {
+    have(b"small", SMALL);
+    let before = taken();
+    let mut host = Host::new();
+    let other = spawn(&mut host, "idle", &[]);
+    grant(&mut host, b"small", other, false).expect("granted");
+    for i in 0..20 {
+        let cell = spawn(&mut host, "volume", &[b"rounds", b"1000000"]);
+        let g = grant(&mut host, b"small", cell, true).expect("granted");
+        run_until(&mut host, |h| h.output(cell).is_some_and(|o| !o.is_empty()));
+        // At another point of a round each time.
+        host.run_until(crate::cell::now_ns() + i * 37_000, |_| false);
+        host.revoke(Actor::Host, g).expect("revoked");
+        run_until(&mut host, |h| h.finished(cell).is_some());
+        let says = "going\neio\n".into();
+        assert_eq!(ended(&host, cell), (Ending::Exit(0), says));
+        assert!(memory::RESERVE.frames() > before.0, "still attached");
+    }
+    assert!(host.kill(other));
+    detached(&mut host, before.0);
+    drop(host);
+    assert_eq!(taken(), before);
+}
+
+/// Spec `volumes`: a grant refused leaves the cell, the memory and the
+/// volumes as they were; one attached only for it is detached.
+fn volume_refused_changes_nothing() {
+    have(b"small", SMALL);
+    let mut host = Host::new();
+    let cell = spawn(&mut host, "idle", &[]);
+    let other = spawn(&mut host, "idle", &[]);
+    let before = taken();
+    let invalid = VolumeError::Grant(CapError::Invalid);
+    let refusals = |host: &mut Host| {
+        let mut refused = |at: &[u8], cell, label: &[u8], e| {
+            let asked = host.grant_volume(b"small", cell, at, true, label);
+            assert_eq!(asked.and_then(|()| granted(host).map(|_| ())), Err(e));
+        };
+        refused(
+            b"/v",
+            12345,
+            b"volume",
+            VolumeError::Grant(CapError::NotFound),
+        );
+        refused(b"/v", cell, b"", invalid);
+        refused(b"/", cell, b"volume", VolumeError::Grant(CapError::Exists));
+    };
+    refusals(&mut host);
+    assert_eq!(
+        grant(&mut host, b"none", cell, true),
+        Err(VolumeError::Table(TableError::NotFound))
+    );
+    assert!(host.held(cell).is_empty());
+    assert_eq!(taken(), before);
+
+    // With the volume in use by another cell, it stays attached.
+    grant(&mut host, b"small", other, true).expect("granted");
+    let in_use = taken();
+    refusals(&mut host);
+    assert_eq!(
+        grant(&mut host, b"small", other, true),
+        Err(VolumeError::Grant(CapError::Exists))
+    );
+    assert!(host.held(cell).is_empty());
+    assert_eq!(taken(), in_use);
+    assert!(host.kill(other));
+    detached(&mut host, before.0);
+}
+
+/// A volume that one cell writes and another reads is a flow between them,
+/// as a live view is (design D7): a grant, or a promotion, that would let a
+/// cell with no egress reach one with more is refused.
+fn volume_flows_between_its_cells() {
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let root = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 32 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(root, quota, 8));
+    assert!(host.set_egress(root, Egress::Full));
+    let child = spawn(&mut host, "idle", &[]);
+    let narrow = Spec {
+        limits: Limits {
+            memory: 4 << 20,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells: 0,
+        },
+        egress: Egress::None,
+        ceiling: Some(Egress::None),
+        ..Spec::default()
+    };
+    host.adopt(child, root, narrow, Actor::Host)
+        .expect("placed");
+    grant(&mut host, b"small", child, true).expect("granted");
+    let g = grant(&mut host, b"small", root, false).expect("an ancestor may read it");
+    let promoted = host.reparent(child, HOST, Actor::Host);
+    assert_eq!(promoted, Err(CapError::Denied));
+    host.revoke(Actor::Host, g).expect("revoked");
+    host.reparent(child, HOST, Actor::Host).expect("promoted");
+    assert_eq!(
+        grant(&mut host, b"small", root, false),
+        Err(VolumeError::Grant(CapError::Denied)),
+        "what the child writes would leave the machine"
+    );
+    // What the root reserves for its children goes with it.
+    assert!(host.kill(child) && host.kill(root));
+    detached(&mut host, before);
+}
+
+/// No way to copy a cell takes one the snapshot format does not hold whole
+/// (`rhizo_snapshot::can_capture`): one with a volume, in a call on it or
+/// not, goes on as it was, its volume in use (until task 3.3 of
+/// `add-volumes`). A save and a bundle are made of what a suspend gives.
+fn volume_cell_is_not_copied() {
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let cell = spawn(&mut host, "volume", &[b"rounds", b"100"]);
+    let g = grant(&mut host, b"small", cell, true).expect("granted");
+    for i in 0..10 {
+        host.run_until(crate::cell::now_ns() + i * 23_000, |_| false);
+        assert!(host.suspend(cell).is_none());
+        let tree = host.suspend_tree(cell, Actor::Host).expect("the host's");
+        assert!(tree.is_empty(), "nothing to save or bundle");
+        assert!(host.fork(cell, 1).is_none());
+        assert!(!host.freeze(cell), "no template of it");
+        assert_eq!(host.live(), 1);
+    }
+    run_until(&mut host, |h| h.finished(cell).is_some());
+    let says = "going\nrounds ok\n".into();
+    assert_eq!(ended(&host, cell), (Ending::Exit(0), says));
+    assert_eq!(host.revoke(Actor::Host, g), Err(CapError::NotFound));
+
+    // Without its volume it is copied as any other.
+    let idle = spawn(&mut host, "idle", &[]);
+    let g = grant(&mut host, b"small", idle, true).expect("granted");
+    assert!(host.fork(idle, 1).is_none());
+    host.revoke(Actor::Host, g).expect("revoked");
+    assert!(host.fork(idle, 1).is_some());
+    detached(&mut host, before);
+}
+
 /// The disk given up under an attach, as after 30 s without an answer: the
 /// attach fails and gives back what it took, and every later request fails.
+/// So does every call of a cell on a volume it holds, with `EIO`; the
+/// volume is detached with its last grant.
 fn volume_attach_ends_with_the_disk() {
     have(b"small", SMALL);
-    let before = balance();
+    have(b"kept", SMALL);
+    let empty = taken();
     let late = || crate::cell::now_ns() + 31_000_000_000;
     let mut host = Host::new();
+    let cell = spawn(&mut host, "volume", &[b"rounds", b"1000000"]);
+    grant(&mut host, b"kept", cell, true).expect("granted");
+    run_until(&mut host, |h| h.output(cell).is_some_and(|o| !o.is_empty()));
+    let before = memory::RESERVE.frames();
     // A disk quick enough to answer every read at once gets another try.
     let failed = (0..100).any(|_| {
         host.attach_volume(b"small").expect("started");
@@ -199,15 +555,22 @@ fn volume_attach_ends_with_the_disk() {
                 break result;
             }
         };
-        if result == Ok(()) {
+        if result == Ok(None) {
             detach_volume(b"small").expect("detached");
         }
         result == Err(VolumeError::Disk)
     });
     assert!(failed, "given up");
     assert_eq!(host.attach_volume(b"small"), Err(VolumeError::Disk));
+    // Give or take what the volume in use held for its last requests.
+    let moved = memory::RESERVE.frames().abs_diff(before);
+    assert!(moved < 64, "{moved} frames of what it took are not back");
+
+    run_until(&mut host, |h| h.finished(cell).is_some());
+    let says = "going\neio\n".into();
+    assert_eq!(ended(&host, cell), (Ending::Exit(0), says));
     drop(host);
-    assert_eq!(balance(), before);
+    assert_eq!(taken(), empty, "detached all the same");
 
     let refused = || {
         assert_eq!(create(b"new", SMALL), Err(VolumeError::Disk));

@@ -160,7 +160,7 @@ fn ready(host: &mut Host, name: Name) -> Option<u32> {
 }
 
 /// Exported and decoded again: what a load reads.
-fn reloaded(snapshot: &Snapshot) -> Snapshot {
+pub(super) fn reloaded(snapshot: &Snapshot) -> Snapshot {
     let crc = crate::arch::mem::crc32c;
     let bytes = snapshot.export(&DirectMap, crc);
     Snapshot::from_bytes(bytes, arch::user::MACHINE, crc).expect("valid")
