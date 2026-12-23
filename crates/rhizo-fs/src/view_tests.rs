@@ -716,7 +716,7 @@ fn live_view_kept_by_its_owners() {
         Some(Error::Invalid)
     );
     assert_eq!(owner.charged(), charged, "as before");
-    let mut late = owner.clone();
+    let late = owner.clone();
     write_file(&mut receiver, b"/v/a", b"the receiver's").unwrap();
 
     let mut all = [owner, early, late, still];
