@@ -1173,10 +1173,10 @@ impl Kept {
     /// one else holds any more; what goes with it is freed.
     fn sweep(&mut self, blocks: impl IntoIterator<Item = (u32, BlockId)>) {
         for (domain, id) in blocks {
-            let alone = self.index.get(domain, id).is_some_and(|f| {
-                f.iter()
-                    .all(|&p| !KernelFrames.is_shared(p, PageSize::Small))
-            });
+            let alone = self
+                .index
+                .get(domain, id)
+                .is_some_and(|f| f.iter().all(|&p| !KernelFrames.is_shared(p)));
             if !alone {
                 continue;
             }
@@ -1251,7 +1251,7 @@ fn map_block(
                         return None;
                     }
                     meter.set_used(used);
-                    cell.share(phys, PageSize::Small);
+                    cell.share(phys);
                     return Some(phys);
                 }
                 let phys = cell.alloc()?;
@@ -1277,7 +1277,7 @@ fn map_block(
                 frames.clone()
             })?;
         for &phys in &frames {
-            KernelFrames.share(phys, PageSize::Small);
+            KernelFrames.share(phys);
             k.frames.insert(phys, (domain, id));
         }
         ANY_KEPT.store(true, Ordering::Relaxed);

@@ -28,7 +28,7 @@ fn surplus(root: u64) -> u64 {
     let pt = PageTable::<Format>::from_root(root);
     // One lock for the whole walk, which counts every page.
     let (shared, own) =
-        SHARED.with(|refs| pt.shared_and_own(&DirectMap, |phys, size| refs.is_shared(phys, size)));
+        SHARED.with(|refs| pt.shared_and_own(&DirectMap, |phys| refs.is_shared(phys)));
     shared.saturating_sub(own) / FRAME_SIZE
 }
 
@@ -213,16 +213,16 @@ impl Frames for ImageFrames {
         KernelFrames.free(phys, size);
     }
 
-    fn share(&mut self, phys: u64, size: PageSize) {
-        KernelFrames.share(phys, size);
+    fn share(&mut self, phys: u64) {
+        KernelFrames.share(phys);
     }
 
-    fn is_shared(&self, phys: u64, size: PageSize) -> bool {
-        KernelFrames.is_shared(phys, size)
+    fn is_shared(&self, phys: u64) -> bool {
+        KernelFrames.is_shared(phys)
     }
 
-    fn try_share(&mut self, phys: u64, size: PageSize) -> bool {
-        KernelFrames.try_share(phys, size)
+    fn try_share(&mut self, phys: u64) -> bool {
+        KernelFrames.try_share(phys)
     }
 }
 

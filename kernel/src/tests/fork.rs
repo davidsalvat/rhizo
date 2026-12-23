@@ -9,8 +9,6 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(forks_of_forks),
     ktest_case!(fork_allocates_only_a_root),
     ktest_case!(copy_writing_one_byte_of_a_large_page_takes_one_page),
-    ktest_case!(parts_of_a_split_page_come_back_one_by_one),
-    ktest_case!(a_page_split_alone_comes_back_whole),
     ktest_case!(spawn_from_template_runs_like_the_program),
     ktest_case!(wipeonfork_reads_zero_in_copies),
     ktest_case!(generation_changes_only_in_copies),
@@ -132,44 +130,6 @@ fn copy_writing_one_byte_of_a_large_page_takes_one_page() {
         4 * 4096,
         "two tables made its own, the splitting table and the page"
     );
-}
-
-/// A copy that split the 2 MiB pages it shares and unmapped half of each
-/// holds the other half once their source is gone, not the whole pages
-/// (design D2 of `count-inherited-memory`).
-fn parts_of_a_split_page_come_back_one_by_one() {
-    const MIB: u64 = 1 << 20;
-    let mut host = Host::new();
-    let template = spawn(&mut host, "ballast", &[b"half", b"8"]);
-    while host.output(template) != Some(b"filled\n") {
-        host.step();
-    }
-    assert!(host.freeze(template));
-    let copy = host
-        .spawn_from_template(template, true, false)
-        .expect("a copy");
-    while host.output(copy) != Some(b"checked\n") {
-        host.step();
-    }
-    let before = memory::free_bytes();
-    assert!(host.drop_template(template));
-    let freed = memory::free_bytes() - before;
-    assert!(
-        (4 * MIB..5 * MIB).contains(&freed),
-        "{freed} bytes free again"
-    );
-    assert!(host.kill(copy));
-    host.run(|_| false);
-    let freed = memory::free_bytes() - before;
-    assert!(freed >= 8 * MIB, "{freed} bytes free once both are gone");
-}
-
-/// The last holder of a 2 MiB page that splits it holds each frame alone.
-fn a_page_split_alone_comes_back_whole() {
-    crate::cell::split_a_page_alone(); // the counts have room now
-    let before = memory::free_bytes();
-    crate::cell::split_a_page_alone();
-    assert_eq!(memory::free_bytes(), before, "every frame returned");
 }
 
 fn spawn_from_template_runs_like_the_program() {

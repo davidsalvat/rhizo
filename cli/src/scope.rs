@@ -47,30 +47,6 @@ fn refusal(error: Error, why: &str) -> Message {
     }
 }
 
-/// Listens on `socket` for its user alone, whatever the umask. A socket of
-/// this user nobody listens on, left by a server that was killed, is
-/// replaced; whatever else is there stays, and is an error.
-pub fn listen(socket: &Path) -> Result<UnixListener, String> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-    let at = |why: String| format!("cannot listen on {}: {why}", socket.display());
-    if let Ok(there) = std::fs::symlink_metadata(socket) {
-        // SAFETY: `geteuid` only returns a number.
-        let ours = there.uid() == unsafe { libc::geteuid() };
-        if !there.file_type().is_socket() || !ours {
-            return Err(at("a file that is no socket of yours is there".into()));
-        }
-        match UnixStream::connect(socket) {
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
-            _ => return Err(at("another server listens there".into())),
-        }
-        std::fs::remove_file(socket).map_err(|e| at(e.to_string()))?;
-    }
-    let listener = UnixListener::bind(socket).map_err(|e| at(e.to_string()))?;
-    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| at(e.to_string()))?;
-    Ok(listener)
-}
-
 /// Serves cell `root`'s subtree on `socket` until interrupted.
 pub fn serve(dir: &Dir, root: u32, socket: &Path) -> Result<(), String> {
     let info = Info::read(dir).ok_or("no Rhizo VM is up: start one with `rhizo up`")?;
@@ -79,7 +55,9 @@ pub fn serve(dir: &Dir, root: u32, socket: &Path) -> Result<(), String> {
         other => return Err(upgrade(other.unwrap_or(3))),
     }
     let vmm = Vmm::parse(&info.vmm)?;
-    let listener = listen(socket)?;
+    let _ = std::fs::remove_file(socket);
+    let listener = UnixListener::bind(socket)
+        .map_err(|e| format!("cannot listen on {}: {e}", socket.display()))?;
     println!(
         "[rhizo] serving cell {root}'s subtree on {}; Ctrl-C to stop",
         socket.display()

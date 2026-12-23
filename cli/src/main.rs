@@ -346,16 +346,16 @@ fn main() -> ExitCode {
 /// ones as the background server appends them.
 fn audit_tail(dir: &Dir, filter: &audit::Filter, follow: bool) -> Result<(), String> {
     let log = audit::dir(&dir.0);
-    let mut from = 0;
+    let mut read = audit::Place::default();
     loop {
-        let (shown, lines) = audit::tail(&log, filter, from)?;
+        let (shown, now) = audit::tail(&log, filter, read)?;
         for line in shown {
             println!("{line}");
         }
         if !follow {
             return Ok(());
         }
-        from = lines;
+        read = now;
         std::thread::sleep(Duration::from_millis(200));
     }
 }

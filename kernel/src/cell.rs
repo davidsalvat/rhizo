@@ -94,8 +94,6 @@ use cpu::seen;
 use fault::*;
 pub use files::*;
 use fp::*;
-#[cfg(feature = "ktest")]
-pub use frames::split_a_page_alone;
 use frames::*;
 use gang::*;
 use handles::*;

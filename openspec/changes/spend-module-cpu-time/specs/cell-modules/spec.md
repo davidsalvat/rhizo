@@ -15,8 +15,8 @@ SHALL come back, and what each cell above may use itself SHALL not change.
 - **THEN** the copy and the loaded agent may use for modules what was left, and no more
 
 #### Scenario: The host moves a module
-- **WHEN** the host moves a module child that used CPU time under another cell, where it uses more and ends
-- **THEN** its former parent's module budget and the limits above it have lost what it used there and no more, and its new parent's limit pays only for what it used after the move
+- **WHEN** the host moves a module child that used CPU time under another cell, where it ends
+- **THEN** its former parent's module budget has its whole reservation back, and its new parent's limit pays for all it used, as with an ordinary child
 
 ### Requirement: No module time goes unpaid
 Time a module child used past its limit SHALL be spent too, as far as the

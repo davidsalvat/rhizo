@@ -536,13 +536,7 @@ impl Tables {
     ) -> Result<()> {
         match self.lookup(dirfd, path) {
             Ok(_) if flags.create && flags.exclusive => Err(Error::Exists),
-            // A directory is refused by `open` itself (`IsDir`).
-            Ok(ino)
-                if (flags.write || flags.truncate)
-                    && !matches!(self.inode(ino).node, Node::Dir { .. }) =>
-            {
-                Err(Error::ReadOnly)
-            }
+            Ok(_) if flags.write || flags.truncate => Err(Error::ReadOnly),
             Err(Error::NotFound) if flags.create => {
                 self.parent_of(dirfd, path)?;
                 Err(Error::ReadOnly)

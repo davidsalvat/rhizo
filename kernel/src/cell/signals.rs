@@ -250,7 +250,7 @@ pub(super) fn return_page() -> Option<u64> {
             keep(phys);
             *page = phys;
         }
-        KernelFrames.share(*page, PageSize::Small);
+        KernelFrames.share(*page);
         Some(*page)
     })
 }

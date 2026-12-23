@@ -22,10 +22,6 @@
 //!   ten seconds; prints `D` if it was ever denied, then the last
 //!   attempt's letter and a newline (a cell whose egress opens once its
 //!   network budget is set, decision 5 of `add-budgets-v2`).
-//! - `silent ADDR:PORT`: connects to an address nobody answers at, without
-//!   blocking and then blocking, checks that each call says what Linux
-//!   says (numbers taken there), prints `timed out`, `blocking` and
-//!   `timed out`.
 //!
 //! Never run on Linux.
 #![no_std]
@@ -37,17 +33,6 @@ const SOCK_NONBLOCK: usize = 0x800;
 const EACCES: isize = -13;
 const EINPROGRESS: isize = -115;
 const ENOBUFS: isize = -105;
-const ETIMEDOUT: isize = -110;
-const PPOLL: usize = if cfg!(target_arch = "aarch64") {
-    73
-} else {
-    271
-};
-const GETSOCKOPT: usize = if cfg!(target_arch = "aarch64") {
-    209
-} else {
-    55
-};
 
 /// A `sockaddr_in` for `ADDR:PORT`, as written in `text`.
 fn address(text: &[u8]) -> [u8; 16] {
@@ -171,40 +156,7 @@ fn take(n: usize, addr: &[u8; 16]) {
     sleep_ns(3_600_000_000_000);
 }
 
-fn silent(addr: &[u8; 16]) {
-    let connect = |s: usize| syscall(nr::CONNECT, [s, addr.as_ptr() as usize, 16, 0, 0, 0]);
-    let s = tcp_socket(SOCK_NONBLOCK) as usize;
-    check(connect(s) == EINPROGRESS, "started");
-    // `struct pollfd` for POLLOUT, no timeout: what it finds.
-    let poll = || {
-        let mut fd = [s as u64 | 4 << 32];
-        let r = syscall(PPOLL, [fd.as_mut_ptr() as usize, 1, 0, 0, 8, 0]);
-        check(r == 1, "poll");
-        core::hint::black_box(&fd)[0] >> 48
-    };
-    let error = || {
-        let (mut e, mut len) = ([0u32], [4u32]);
-        let at = [e.as_mut_ptr() as usize, len.as_mut_ptr() as usize];
-        let r = syscall(GETSOCKOPT, [s, 1, 4, at[0], at[1], 0]);
-        check(r == 0, "SO_ERROR");
-        core::hint::black_box(&e)[0]
-    };
-    check(poll() == 28, "POLLOUT, POLLERR and POLLHUP");
-    check(error() == 110, "SO_ERROR says ETIMEDOUT");
-    check(error() == 0, "once");
-    check(poll() == 20, "POLLOUT and POLLHUP");
-    print(b"timed out\n");
-    let s = tcp_socket(0) as usize;
-    print(b"blocking\n");
-    check(connect(s) == ETIMEDOUT, "a blocking connect");
-    print(b"timed out\n");
-}
-
 fn main() -> i32 {
-    if arg(1) == Some(b"silent") {
-        silent(&address(arg(2).unwrap_or_default()));
-        return 0;
-    }
     if arg(1) == Some(b"take") {
         take(
             arg(2).map_or(0, number),

@@ -17,9 +17,9 @@ use crate::state::{Dir, Info};
 use crate::watch::{Chunk, Client, Out, Watches};
 use rhizo_control::{Decoder, Error, Item, Message, PREVIOUS, VERSION};
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -83,9 +83,16 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
         let cpus = crate::pin::pin(vm.pid(), up.cpus as usize)?; // dropping the VM ends it
         let _ = writeln!(console, "[rhizo] vCPUs on host CPUs {cpus:?}");
     }
-    // It may be outside the state directory (a long path), where others can
-    // reach it.
-    let listener = crate::scope::listen(&dir.socket())?;
+    let _ = fs::remove_file(dir.socket());
+    let listener = UnixListener::bind(dir.socket())
+        .map_err(|e| format!("cannot listen on {}: {e}", dir.socket().display()))?;
+    // It may be outside the state directory (a long path): its user alone
+    // connects, whatever the umask.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.socket(), fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("cannot restrict {}: {e}", dir.socket().display()))?;
+    }
     Info {
         pid: std::process::id(),
         vmm_pid: vm.pid(),

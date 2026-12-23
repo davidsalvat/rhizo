@@ -50,7 +50,7 @@
 //!          CPU profile and the features it allowed, last); always last
 //! ```
 //!
-//! This code writes version 21 and reads version 20 too, through
+//! This code writes version 20 and reads version 19 too, through
 //! [`upgrade`], which also converts older versions one step at a time
 //! (design D20 of `add-cell-hierarchy`), each step giving the new fields
 //! their safest values: version 10 to 11 the safest tree section (egress
@@ -70,8 +70,7 @@
 //! loads as before, and its next capture records them), version 18 to 19
 //! no tracked save, version 19 to 20 no volume on disk (a version-19 file
 //! holds none, nor a call that moved a part of its bytes, and reads the
-//! same in version 20), version 20 to 21 no peer of a connected datagram
-//! socket and no refused connection (a version-20 file does not say them). The kernel reads only the current and the previous version; `rhizo
+//! same in version 20). The kernel reads only the current and the previous version; `rhizo
 //! snapshot upgrade` converts older files.
 //!
 //! A delta file (version 16, design D4 of `add-cell-modules`) records the
@@ -129,10 +128,10 @@ pub const MAGIC: &[u8; 8] = b"RHZSNAP1";
 /// the cell a value its source cannot have seen.
 pub const UNKNOWN_GENERATION: u64 = u64::MAX;
 /// Format version written by this code.
-pub const VERSION: u32 = 21;
+pub const VERSION: u32 = 20;
 /// The version before it, which the kernel also reads (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u32 = 20;
+pub const PREVIOUS: u32 = 19;
 /// The oldest version [`upgrade`] converts, one version at a time.
 pub const OLDEST: u32 = 10;
 const HEADER: usize = 24;
@@ -467,10 +466,10 @@ impl Snapshot {
             let refer = own
                 && !wiped(virt, size)
                 && match flags.is_writable() {
-                    true => ending && !frames.is_shared(phys, size),
-                    false => ending || frames.is_shared(phys, size),
+                    true => ending && !frames.is_shared(phys),
+                    false => ending || frames.is_shared(phys),
                 }
-                && frames.try_share(phys, size);
+                && frames.try_share(phys);
             if !refer {
                 data_len += size.bytes() as usize;
             }
@@ -618,7 +617,7 @@ impl Snapshot {
                 b.extend_from_slice(&self.bytes);
                 b
             }
-            _ => self.laid_out(mem, &mut |_, _| false, false),
+            _ => self.laid_out(mem, &mut |_| false, false),
         };
         self.sealed(b, crc)
     }
@@ -654,7 +653,7 @@ impl Snapshot {
     ) -> Vec<u8> {
         let kept = self.export_id();
         tree::set_ids(&mut self.bytes, id.unwrap_or(0), since.unwrap_or(0));
-        let b = self.laid_out(mem, &mut |_, _| false, since.is_some());
+        let b = self.laid_out(mem, &mut |_| false, since.is_some());
         tree::set_ids(&mut self.bytes, id.unwrap_or(kept), 0);
         let b = self.sealed(b, crc);
         if id.is_some() {
@@ -680,7 +679,7 @@ impl Snapshot {
     fn laid_out(
         &self,
         mem: &impl PhysicalMemory,
-        keep: &mut impl FnMut(u64, PageSize) -> bool,
+        keep: &mut impl FnMut(u64) -> bool,
         diff: bool,
     ) -> Vec<u8> {
         let (records, pages) = (self.records(), self.page_count());
@@ -690,7 +689,7 @@ impl Snapshot {
                 let page = self.page(i);
                 let kind = match page.data {
                     _ if diff && self.clean(i) => BASE,
-                    Data::Frame(phys) if keep(phys, page.size) => 1,
+                    Data::Frame(phys) if keep(phys) => 1,
                     _ => 0,
                 };
                 if kind == 0 {
@@ -754,7 +753,7 @@ impl Snapshot {
         &mut self,
         domain: u32,
         mem: &impl PhysicalMemory,
-        keep: &mut impl FnMut(u64, PageSize) -> bool,
+        keep: &mut impl FnMut(u64) -> bool,
     ) {
         self.domain = domain;
         if self.frames == 0 {
@@ -762,11 +761,12 @@ impl Snapshot {
         }
         // Every frame kept (a delta's base pages, which are public): nothing
         // to copy.
-        let mut pages = (0..self.page_count()).map(|i| self.page(i));
-        if pages.all(|p| match p.data {
-            Data::Frame(phys) => keep(phys, p.size),
-            Data::Bytes(_) => true,
-        }) {
+        let refs = (0..self.page_count()).map(|i| self.page(i).data);
+        let mut keeps = refs.filter_map(|d| match d {
+            Data::Frame(phys) => Some(phys),
+            Data::Bytes(_) => None,
+        });
+        if keeps.all(&mut *keep) {
             return;
         }
         let bytes = self.laid_out(mem, keep, false);
@@ -1583,7 +1583,7 @@ impl Snapshot {
         };
         if let Data::Frame(phys) = page.data
             && self.gives
-            && !frames.is_shared(phys, page.size)
+            && !frames.is_shared(phys)
             && frames.adopt(phys, page.size)
         {
             if let Err(e) = pt.map(
@@ -1596,7 +1596,7 @@ impl Snapshot {
             ) {
                 // Not adopted after all: one more reference and its free
                 // give back the count, the snapshot keeping its own.
-                frames.share(phys, page.size);
+                frames.share(phys);
                 frames.free(phys, page.size);
                 return Err(e);
             }
@@ -1606,7 +1606,7 @@ impl Snapshot {
             return Ok(());
         }
         if let Data::Frame(phys) = page.data
-            && frames.try_share(phys, page.size)
+            && frames.try_share(phys)
         {
             let flags = match flags.is_writable() {
                 true => flags | PageFlags::COPY_ON_WRITE,
@@ -1736,7 +1736,7 @@ pub fn upgrade_file(bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError>
 /// sections); [`Snapshot::from_bytes`] checks the rest. Each step gives the
 /// fields it adds their safest values ([`from_10`], [`from_11`],
 /// [`from_12`], [`from_13`], [`from_14`], [`from_15`], [`from_16`],
-/// [`from_17`], [`from_18`], [`from_19`], [`from_20`]).
+/// [`from_17`], [`from_18`], [`from_19`]).
 /// Deterministic: the same file always converts to the same bytes.
 pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> {
     if bytes.len() < HEADER + STATE + CHECKSUM {
@@ -1770,8 +1770,7 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
             16 => from_16(&bytes),
             17 => from_17(&mut bytes)?,
             18 => from_18(&mut bytes)?,
-            19 => from_19(&bytes),
-            _ => from_20(&mut bytes)?,
+            _ => from_19(&bytes),
         }
         version += 1;
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
@@ -1947,17 +1946,6 @@ fn from_18(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
 /// version-19 cell had a volume on disk or a call that moved a part of its
 /// bytes when it was saved, and what records them was refused in it.
 fn from_19(_bytes: &[u8]) {}
-
-/// Version 20 to 21 (`bytes` without their checksum): nothing to add. A
-/// version-20 socket record has no flag for a peer: it reads as a datagram
-/// socket that is not connected, and a refused connection as a reset one,
-/// as version 20 resumed them (change `keep-datagram-peer`). A datagram
-/// socket it marks reset, which made the file unreadable, becomes an open one.
-fn from_20(bytes: &mut [u8]) -> Result<(), FormatError> {
-    let sockets = section_after(bytes, 1)? + 8..section_after(bytes, 2)?;
-    rhizo_net::open_reset_datagrams(&mut bytes[sockets]);
-    Ok(())
-}
 
 /// A function computing the CRC-32C of exported snapshots: [`crc32c`], or
 /// one with the same results that uses the CPU's CRC instructions, which

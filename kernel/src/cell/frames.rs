@@ -2,7 +2,6 @@
 //! counts for frames that forks share, charged to a cell's quota.
 
 use super::*;
-use rhizo_mm::counts::{Bits, count_down, count_up};
 
 /// The kernel's frame allocator, as cells see it.
 #[derive(Debug)]
@@ -13,18 +12,17 @@ pub(super) struct KernelFrames;
 pub(super) struct Refs {
     /// Extra references per frame (design D1 of `add-fork`): index = frame
     /// number, value = references beyond the first. Grown on demand, so
-    /// cells that never fork cost nothing. Wide enough for every cell the
-    /// kernel can have (checked below).
-    extra: Vec<u32>,
+    /// cells that never fork cost nothing.
+    extra: Vec<u16>,
     /// One bit per frame the page cache filled, until the frame is freed:
     /// no cell was charged for it, so giving it back credits nobody, even
     /// after the cache let it go (finding S30 in `docs/security.md`,
     /// design D3 of `meter-unmetered-memory`). Grown on demand.
     kept: Vec<u64>,
-    /// References to each 2 MiB page as a whole, once a holder took it by
-    /// its 4 KiB frames, by its number (address / 2 MiB): 0 for any other
-    /// page. All of them together are one reference to each of its frames,
-    /// which counts its own in `extra`. Grown on demand.
+    /// References to each 2 MiB page split by copy-on-write (design D1 of
+    /// `cow-small-pages`), by its number (address / 2 MiB), whichever of
+    /// its frames they name: 0 for any other. Every frame of such a page
+    /// has [`SPLIT`] as its extra references. Grown on demand.
     split: Vec<u32>,
     /// Frames whose holders dropped a reference and left another: at most
     /// as many went from shared to one holder's alone (design D3 of
@@ -32,12 +30,11 @@ pub(super) struct Refs {
     pub(super) dropped: u64,
 }
 
+/// The extra references of every frame of a split 2 MiB page (see
+/// [`Refs::split`]): ordinary counts stop one below it.
+const SPLIT: u16 = u16::MAX;
 /// 4 KiB frames in a 2 MiB page.
 const LARGE_FRAMES: usize = (LARGE_PAGE_SIZE / FRAME_SIZE) as usize;
-
-// Every cell may hold a frame through its page tables and its snapshot, and
-// the kernel's caches hold it too.
-const _: () = assert!(rhizo_cap::limits::CELLS_MAX < u32::MAX / 4);
 
 /// The number of the 2 MiB page holding `phys` (see [`Refs::split`]).
 fn block(phys: u64) -> usize {
@@ -45,123 +42,53 @@ fn block(phys: u64) -> usize {
 }
 
 impl Refs {
-    /// The references to the 2 MiB page at `phys` as a whole, if it is
-    /// counted so (see [`split`](Self::split)).
-    fn wholes(&mut self, phys: u64) -> Option<&mut u32> {
-        self.split.get_mut(block(phys)).filter(|n| **n > 0)
-    }
-
-    /// One more reference to the page at `phys`, if its count can take it.
-    #[inline(always)]
-    fn try_share(&mut self, phys: u64, size: PageSize) -> bool {
-        if size == PageSize::Small
-            && let Some(n) = self.extra.get_mut((phys / FRAME_SIZE) as usize)
-        {
-            return n.checked_add(1).map(|m| *n = m).is_some();
-        }
-        self.try_share_rare(phys, size)
-    }
-
-    /// [`try_share`](Self::try_share) of a larger page, or of a frame that
-    /// has no count yet.
+    /// References to the split page holding frame `phys`.
     #[cold]
     #[inline(never)]
-    fn try_share_rare(&mut self, phys: u64, size: PageSize) -> bool {
+    fn split_refs(&self, phys: u64) -> u64 {
+        u64::from(self.split[block(phys)])
+    }
+
+    /// One more reference to the split page holding frame `phys`, if it
+    /// is one and its count can take it.
+    #[cold]
+    #[inline(never)]
+    fn share_split(&mut self, phys: u64) -> bool {
         let index = (phys / FRAME_SIZE) as usize;
-        if self.extra.len() <= index {
-            self.extra.resize(index + 1, 0);
+        if self.extra[index] != SPLIT {
+            return false;
         }
-        let n = match self.split.get_mut(block(phys)) {
-            Some(n) if size != PageSize::Small && *n > 0 => n,
-            _ => &mut self.extra[index],
-        };
+        let n = &mut self.split[block(phys)];
         n.checked_add(1).map(|m| *n = m).is_some()
     }
 
-    /// The counts of the frames of the 2 MiB page at `phys`.
-    fn parts(&mut self, phys: u64) -> &mut [u32] {
-        let first = (phys / FRAME_SIZE) as usize;
-        if self.extra.len() < first + LARGE_FRAMES {
-            self.extra.resize(first + LARGE_FRAMES, 0);
-        }
-        &mut self.extra[first..first + LARGE_FRAMES]
-    }
-
-    /// Drops one reference to each of the `count` frames from `phys`, at
-    /// most a 2 MiB page's. Returns those that had no other, a bit each,
-    /// and how many of the references nobody was charged for (a frame the
-    /// page cache filled).
-    fn drop_run(&mut self, phys: u64, count: usize) -> (Bits, u64) {
-        // As if each had another holder: it is a bound.
-        self.dropped += count as u64;
-        let first = (phys / FRAME_SIZE) as usize;
-        let marks = first / 64..self.kept.len().min((first + count).div_ceil(64));
-        let none_kept = self
-            .kept
-            .get(marks)
-            .is_none_or(|w| w.iter().all(|&w| w == 0));
-        if none_kept && let Some(counts) = self.extra.get_mut(first..first + count) {
-            return (count_down(counts), 0);
-        }
-        let (mut last, mut kept) = (Bits::default(), 0);
-        for i in 0..count {
-            let is_kept = self.is_kept(first + i);
-            kept += u64::from(is_kept);
-            match self.extra.get_mut(first + i) {
-                Some(extra) if *extra > 0 => *extra -= 1,
-                _ => {
-                    last[i / 64] |= 1 << (i % 64);
-                    if is_kept {
-                        self.set_kept(first + i, false);
-                    }
-                }
-            }
-        }
-        (last, kept)
-    }
-
-    /// Drops one reference to the page at `phys` as a whole; the last is
-    /// one of each of its frames. Returns those that had no other, a bit
-    /// each.
+    /// Drops one reference to the split page holding frame `phys`;
+    /// whether it was the last, its frames' marks then cleared.
     #[cold]
     #[inline(never)]
-    fn drop_whole(&mut self, phys: u64) -> Bits {
+    fn drop_split(&mut self, phys: u64) -> bool {
+        self.drop_splits(phys, 1)
+    }
+
+    /// [`drop_split`](Self::drop_split) `refs` times.
+    fn drop_splits(&mut self, phys: u64, refs: u64) -> bool {
         self.dropped += LARGE_FRAMES as u64;
-        match self.wholes(phys) {
-            Some(n) if *n > 1 => {
-                *n -= 1;
-                return Bits::default();
-            }
-            Some(n) => *n = 0,
-            None => {}
+        let at = block(phys);
+        self.split[at] -= refs as u32;
+        let last = self.split[at] == 0;
+        if last {
+            self.extra[at * LARGE_FRAMES..(at + 1) * LARGE_FRAMES].fill(0);
         }
-        count_down(self.parts(phys))
+        last
     }
 
-    /// Whether the page at `phys` has more than one reference, or one of
-    /// its frames has.
+    /// Whether frame `phys` has more than one reference.
     #[inline(always)]
-    pub(super) fn is_shared(&mut self, phys: u64, size: PageSize) -> bool {
-        if size != PageSize::Small && self.wholes(phys).is_some() {
-            return self.is_split_shared(phys);
+    pub(super) fn is_shared(&self, phys: u64) -> bool {
+        match self.extra.get((phys / FRAME_SIZE) as usize) {
+            Some(&e) => e > 0 && (e != SPLIT || self.split_refs(phys) > 1),
+            None => false,
         }
-        let extra = self.extra.get((phys / FRAME_SIZE) as usize);
-        extra.is_some_and(|&e| e > 0)
-    }
-
-    /// [`is_shared`](Self::is_shared) of a 2 MiB page counted as a whole.
-    #[cold]
-    #[inline(never)]
-    fn is_split_shared(&mut self, phys: u64) -> bool {
-        if self.wholes(phys).is_some_and(|n| *n > 1) {
-            return true;
-        }
-        if self.parts(phys).iter().any(|&e| e > 0) {
-            return true;
-        }
-        // No one holds a part of it any more.
-        self.split[block(phys)] = 0;
-        false
     }
 
     #[inline(always)]
@@ -254,20 +181,6 @@ impl Frames for KernelFrames {
         drop_ref(phys, size);
     }
 
-    fn free_run(&mut self, phys: u64, count: u64) {
-        self.release_run(phys, count);
-    }
-
-    fn release_run(&mut self, phys: u64, count: u64) -> u64 {
-        if count == 1 {
-            return u64::from(drop_ref(phys, PageSize::Small));
-        }
-        let _p = cost::scope(Part::Frames);
-        let (last, kept) = SHARED.with(|s| s.drop_run(phys, count as usize));
-        free_parts(phys, last);
-        count - kept
-    }
-
     /// A reference to a frame the page cache filled credits nothing, even
     /// after the cache let the frame go (design D3 of
     /// `meter-unmetered-memory`).
@@ -275,49 +188,94 @@ impl Frames for KernelFrames {
         drop_ref(phys, size)
     }
 
-    fn share(&mut self, phys: u64, size: PageSize) {
+    fn share(&mut self, phys: u64) {
         let _p = cost::scope(Part::Frames);
-        let shared = SHARED.with(|s| s.try_share(phys, size));
-        assert!(shared, "a frame has too many references");
-    }
-
-    fn is_shared(&self, phys: u64, size: PageSize) -> bool {
-        let _p = cost::scope(Part::Frames);
-        SHARED.with(|s| s.is_shared(phys, size))
-    }
-
-    fn try_share(&mut self, phys: u64, size: PageSize) -> bool {
-        let _p = cost::scope(Part::Frames);
-        SHARED.with(|s| s.try_share(phys, size))
-    }
-
-    fn split(&mut self, phys: u64) -> bool {
-        let _p = cost::scope(Part::Frames);
+        let index = (phys / FRAME_SIZE) as usize;
         SHARED.with(|s| {
+            if s.extra.len() <= index {
+                s.extra.resize(index + 1, 0);
+            }
+            match s.extra[index] {
+                e if e < SPLIT - 1 => s.extra[index] = e + 1,
+                _ => assert!(s.share_split(phys), "more than 65534 cells share a frame"),
+            }
+        });
+    }
+
+    fn is_shared(&self, phys: u64) -> bool {
+        let _p = cost::scope(Part::Frames);
+        SHARED.with(|s| s.is_shared(phys))
+    }
+
+    fn try_share(&mut self, phys: u64) -> bool {
+        let _p = cost::scope(Part::Frames);
+        let index = (phys / FRAME_SIZE) as usize;
+        SHARED.with(|s| {
+            if s.extra.len() <= index {
+                s.extra.resize(index + 1, 0);
+            }
+            match s.extra[index] {
+                e if e < SPLIT - 1 => {
+                    s.extra[index] = e + 1;
+                    true
+                }
+                _ => s.share_split(phys),
+            }
+        })
+    }
+
+    /// Every frame of the page takes [`SPLIT`], and the page's count goes
+    /// to [`Refs::split`] (design D1 of `cow-small-pages`).
+    fn split(&mut self, phys: u64, more: u64) -> bool {
+        let _p = cost::scope(Part::Frames);
+        let index = (phys / FRAME_SIZE) as usize;
+        SHARED.with(|s| {
+            let refs = match s.extra.get(index) {
+                Some(&SPLIT) => u64::from(s.split[block(phys)]),
+                e => 1 + e.map_or(0, |&e| u64::from(e)),
+            };
+            let Some(refs) = refs.checked_add(more).and_then(|n| u32::try_from(n).ok()) else {
+                return false;
+            };
+            if s.extra.len() < index + LARGE_FRAMES {
+                s.extra.resize(index + LARGE_FRAMES, 0);
+            }
+            s.extra[index..index + LARGE_FRAMES].fill(SPLIT);
             if s.split.len() <= block(phys) {
                 s.split.resize(block(phys) + 1, 0);
             }
-            let wholes = s.split[block(phys)];
-            let parts = s.parts(phys);
-            s.split[block(phys)] = match wholes {
-                // The others' references, as a whole: one to each part. None
-                // if they went since the caller asked (a snapshot's go
-                // without the lock of shared tables).
-                0 => {
-                    let others = parts[0];
-                    parts.fill(others.min(1));
-                    others
-                }
-                // The last one's reference to each part is the caller's now.
-                1 => 0,
-                // Never too many: each one is in a page table of its own.
-                _ => {
-                    count_up(parts);
-                    wholes - 1
-                }
-            };
+            s.split[block(phys)] = refs;
             true
         })
+    }
+
+    /// One operation for a split page (design D5 of `cow-small-pages`).
+    fn free_many(&mut self, phys: u64, size: PageSize, refs: u64) {
+        let _p = cost::scope(Part::Frames);
+        let split = SHARED.with(|s| match s.extra.get((phys / FRAME_SIZE) as usize) {
+            Some(&SPLIT) => Some(s.drop_splits(phys, refs)),
+            _ => None,
+        });
+        match split {
+            Some(true) => {
+                let first = phys & !(LARGE_PAGE_SIZE - 1);
+                memory::with_frames(|f| f.free_contiguous(first, LARGE_FRAMES));
+            }
+            Some(false) => {}
+            None => (0..refs).for_each(|_| release_frame(phys, size)),
+        }
+    }
+
+    fn is_shared_beyond(&self, phys: u64, alone: impl FnOnce(u64) -> bool) -> bool {
+        let _p = cost::scope(Part::Frames);
+        let refs = SHARED.with(|s| match s.extra.get((phys / FRAME_SIZE) as usize) {
+            Some(&SPLIT) => Err(s.split_refs(phys)),
+            e => Ok(e.is_some_and(|&e| e > 0)),
+        });
+        match refs {
+            Ok(shared) => shared,
+            Err(refs) => refs > 1 && !alone(refs),
+        }
     }
 }
 
@@ -328,21 +286,22 @@ impl Frames for KernelFrames {
 fn drop_ref(phys: u64, size: PageSize) -> bool {
     let _p = cost::scope(Part::Frames);
     let index = (phys / FRAME_SIZE) as usize;
+    // What goes with the last reference: for a frame of a split page, the
+    // whole page, given back through any of its frames (design D1 of
+    // `cow-small-pages`).
+    let (mut first, mut frames) = (phys, (size.bytes() / FRAME_SIZE) as usize);
     // Under the lock's guard rather than in a closure, which the compiler
     // keeps inlined here (where `free` drops the credit unread).
     let mut s = SHARED.lock();
-    let frames = (size.bytes() / FRAME_SIZE) as usize;
-    if size != PageSize::Small && s.wholes(phys).is_some() {
-        let last = s.drop_whole(phys);
-        drop(s);
-        free_parts(phys, last);
-        return true;
-    }
     let (shared, credit) = match s.extra.get_mut(index) {
-        Some(extra) if *extra > 0 => {
+        Some(extra) if *extra > 0 && *extra != SPLIT => {
             *extra -= 1;
             s.dropped += frames as u64;
             (true, !s.is_kept(index))
+        }
+        Some(&mut SPLIT) => {
+            (first, frames) = (phys & !(LARGE_PAGE_SIZE - 1), LARGE_FRAMES);
+            (!s.drop_split(phys), true)
         }
         // A frame that had references: the page cache's mark goes with it.
         Some(_) => {
@@ -356,28 +315,9 @@ fn drop_ref(phys: u64, size: PageSize) -> bool {
     };
     drop(s);
     if !shared {
-        memory::with_frames(|f| f.free_contiguous(phys, frames));
+        memory::with_frames(|f| f.free_contiguous(first, frames));
     }
     credit
-}
-
-/// Frees the frames from `phys` that `last` has a bit for.
-#[cold]
-#[inline(never)]
-fn free_parts(phys: u64, last: Bits) {
-    memory::with_frames(|f| {
-        for (i, mut word) in last.into_iter().enumerate() {
-            while word != 0 {
-                let from = word.trailing_zeros();
-                let run = (word >> from).trailing_ones();
-                f.free_contiguous(
-                    phys + (i as u64 * 64 + u64::from(from)) * FRAME_SIZE,
-                    run as usize,
-                );
-                word &= !((u64::MAX >> (64 - run)) << from);
-            }
-        }
-    });
 }
 
 /// Whether the cell of `meter` may take `bytes` more: what its memory
@@ -421,13 +361,4 @@ pub(super) fn sharing<R>(shares: bool, f: impl FnOnce() -> R) -> R {
 #[inline(never)]
 pub(super) fn release_frame(phys: u64, size: PageSize) {
     KernelFrames.free(phys, size);
-}
-
-/// A 2 MiB page split after its other holder went (a snapshot's reference
-/// goes without the lock of shared tables), and given back by its frames.
-#[cfg(feature = "ktest")]
-pub fn split_a_page_alone() {
-    let page = KernelFrames.alloc_large().expect("a 2 MiB page");
-    assert!(KernelFrames.split(page));
-    KernelFrames.free_run(page, LARGE_FRAMES as u64);
 }

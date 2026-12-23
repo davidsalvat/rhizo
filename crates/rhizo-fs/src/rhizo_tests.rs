@@ -235,8 +235,6 @@ fn rhizo_dir_unlink_drops() {
         fs.rhizo_put(Place::Chan(b"g"), Kept::Generation),
         Err(Error::Invalid)
     );
-    let slash = fs.unlink(None, b"/run/rhizo/chan/tools/", false);
-    assert_eq!(slash, Err(Error::NotDir), "an endpoint is no directory");
     fs.unlink(None, b"/run/rhizo/chan/tools", false).unwrap();
     assert_eq!(fs.take_released(), [7]);
     assert!(!fs.has_dropped());

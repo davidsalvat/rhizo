@@ -1101,7 +1101,7 @@ impl rhizo_snapshot::Base for BaseTemplate {
         // Its tables may be shared with its copies.
         sharing(true, || {
             let t = self.0.translate(&DirectMap, virt)?;
-            (t.size == size && KernelFrames.try_share(t.phys, size)).then_some(t.phys)
+            (t.size == size && KernelFrames.try_share(t.phys)).then_some(t.phys)
         })
     }
 

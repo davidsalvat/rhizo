@@ -164,11 +164,9 @@ impl Host {
             }
         });
         let views = self.with_handles(|_, _, grants| {
-            // Its files are a copy of either's.
-            [Some(by), template].into_iter().flatten().any(|c| {
-                let mut held = grants.held_by(c);
-                held.any(|(_, x)| matches!(x.object(), Object::View(_)))
-            })
+            grants
+                .held_by(by)
+                .any(|(_, x)| matches!(x.object(), Object::View(_)))
         });
         if views {
             child.fs = private_files(&child.fs);

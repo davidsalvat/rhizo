@@ -620,11 +620,11 @@ impl Frames for Fragmented {
     fn free(&mut self, phys: u64, size: PageSize) {
         self.0.free(phys, size);
     }
-    fn share(&mut self, phys: u64, size: PageSize) {
-        self.0.share(phys, size);
+    fn share(&mut self, phys: u64) {
+        self.0.share(phys);
     }
-    fn is_shared(&self, phys: u64, size: PageSize) -> bool {
-        self.0.is_shared(phys, size)
+    fn is_shared(&self, phys: u64) -> bool {
+        self.0.is_shared(phys)
     }
 }
 
@@ -1203,7 +1203,7 @@ fn frames_stay_in_the_domain<F: EntryFormat>() {
     assert_eq!(snap.domain(), 5);
     assert_eq!(snap.shared_bytes(), 2 * 0x1000 + (2 << 20), "all shared");
     let (exported, tree) = (snap.export(&mem, crc32c), snap.tree());
-    snap.move_to(9, &mem, &mut |phys, _| phys == code);
+    snap.move_to(9, &mem, &mut |phys| phys == code);
     assert_eq!(snap.domain(), 9);
     assert_eq!(snap.tree(), tree, "its tree section found again");
     assert_eq!(snap.shared_bytes(), 0x1000, "only the kept frame");
@@ -1248,7 +1248,7 @@ fn frames_stay_in_the_domain<F: EntryFormat>() {
     // From bytes: no domain and no frame, and nothing to move.
     let mut loaded = Snapshot::from_bytes(exported, Machine::Aarch64, crc32c).unwrap();
     assert!(loaded.domain() == 0 && !loaded.refers());
-    loaded.move_to(3, &mem, &mut |_, _| unreachable!("no frame"));
+    loaded.move_to(3, &mem, &mut |_| unreachable!("no frame"));
     assert_eq!((loaded.domain(), loaded.shared_bytes()), (3, 0));
     for pt in [pt, tpt] {
         space::destroy(pt, &mut mem, &mut frames);
@@ -2070,85 +2070,4 @@ fn decode_room_counts_holes() {
     let mut damaged = b;
     damaged[24..32].fill(0xff);
     assert!(bundle::decode_room(&damaged) <= 2 * member);
-}
-
-/// Change `keep-datagram-peer`, "Upgrade from 20": a version-20 file (the
-/// recorded version-19 one, as the last version-20 code upgraded it) reads
-/// the same in version 21, no socket of it connected to a peer; a damaged
-/// one is refused before conversion.
-#[test]
-fn version_20_file_upgrades() {
-    let v20 = include_bytes!("../tests/data/version-20.rhz").to_vec();
-    assert_eq!(u32::from_le_bytes(v20[8..12].try_into().unwrap()), PREVIOUS);
-    let read = |b: &[u8]| Snapshot::from_bytes(b.to_vec(), Machine::Aarch64, crc32c);
-    let up = upgrade(v20.clone(), crc32c).unwrap();
-    let (old, new) = (&v20[..v20.len() - CHECKSUM], &up[..up.len() - CHECKSUM]);
-    assert_eq!(u32::from_le_bytes(new[8..12].try_into().unwrap()), VERSION);
-    assert_eq!((&new[..8], &new[12..]), (&old[..8], &old[12..]));
-    let direct = read(&v20).unwrap();
-    assert_eq!(direct, read(&up).unwrap(), "reading it is its upgrade");
-    assert_eq!(direct.sockets().len(), 5);
-    assert!(
-        direct
-            .sockets()
-            .iter()
-            .all(|r| !matches!(r.state, rhizo_net::Saved::Peer(..)))
-    );
-    let mut bad = v20;
-    bad[30] ^= 1;
-    assert_eq!(upgrade(bad, crc32c), Err(FormatError::Checksum));
-}
-
-/// Change `keep-datagram-peer`, "Reset datagram socket in an older file":
-/// a datagram socket that lost its address was saved as reset, and its
-/// file refused.
-#[test]
-fn a_reset_datagram_socket_is_read_from_older_files_only() {
-    use rhizo_net::{Addr, Family, Options, Record, Saved, Type};
-    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(1024));
-    let c = cell::<Aarch64>(&mut mem, &mut frames);
-    let mut fs = Fs::new();
-    fs.socket_fd(0, false, false).unwrap();
-    let reset = Record {
-        family: Family::Inet,
-        ty: Type::Dgram,
-        state: Saved::Reset,
-        local: None,
-        opts: Options::default(),
-        parked: None,
-    };
-    let mut read = |record: &Record, version: u32| {
-        let snap = Snapshot::capture::<Aarch64>(
-            Machine::Aarch64,
-            &c,
-            &[],
-            &WxRanges::default(),
-            &fs,
-            std::slice::from_ref(record),
-            &Handles::default(),
-            0,
-            &mut mem,
-            &mut frames,
-            unshared,
-            false,
-        );
-        let mut bytes = snap.export(&mem, crc32c);
-        bytes[8..12].copy_from_slice(&version.to_le_bytes());
-        let read = Snapshot::from_bytes(sealed(bytes), Machine::Aarch64, crc32c);
-        read.map(|s| s.sockets())
-    };
-    let open = Record {
-        state: Saved::Open,
-        ..reset.clone()
-    };
-    assert_eq!(read(&reset, 20), Ok(vec![open]));
-    assert_eq!(read(&reset, 21), Err(FormatError::BadSockets));
-    let bound = Record {
-        local: Some(Addr::Inet {
-            ip: [127, 0, 0, 1],
-            port: 80,
-        }),
-        ..reset
-    };
-    assert_eq!(read(&bound, 20), Err(FormatError::BadSockets), "an address");
 }

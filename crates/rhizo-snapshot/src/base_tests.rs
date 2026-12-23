@@ -159,7 +159,7 @@ impl<F: EntryFormat> Base for Loaded<'_, F> {
     fn share(&mut self, virt: u64, size: PageSize) -> Option<u64> {
         let t = self.pt.translate(self.mem, virt)?;
         let one = t.size == size && (self.large || size == PageSize::Small);
-        (one && self.frames.try_share(t.phys, t.size)).then_some(t.phys)
+        (one && self.frames.try_share(t.phys)).then_some(t.phys)
     }
 
     fn read(&mut self, virt: u64, to: &mut [u8]) -> bool {

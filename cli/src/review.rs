@@ -76,11 +76,10 @@ fn snapshot_files(bytes: &[u8], arch: &str) -> Result<Fs, String> {
 /// `rhizo module review FILE`: the manifest, the file's size and digest,
 /// the egress it requests, the lockfile the builder installed (checked
 /// against the manifest's digest of it) and the files installed.
-/// `bytes` are what `file` held, read once by the caller: what is reviewed
-/// is what is signed.
-pub fn review(file: &Path, bytes: &[u8]) -> Result<String, String> {
+pub fn review(file: &Path) -> Result<String, String> {
     let at = |e: String| format!("{}: {e}", file.display());
-    let module = ModuleFile::parse(bytes).map_err(at)?;
+    let bytes = std::fs::read(file).map_err(|e| at(e.to_string()))?;
+    let module = ModuleFile::parse(&bytes).map_err(at)?;
     let m = &module.manifest;
     let arch = m.doc.str("arch").unwrap_or_default();
     let mut fs = snapshot_files(module.snapshot, arch).map_err(at)?;
@@ -97,7 +96,7 @@ pub fn review(file: &Path, bytes: &[u8]) -> Result<String, String> {
         shown(m.name().as_bytes()),
         shown(m.version().as_bytes()),
         bytes.len(),
-        module::digest(bytes),
+        module::digest(&bytes),
         shown_lines(m.doc.encode().as_bytes()),
         shown(m.doc.str("egress_request").unwrap_or("none").as_bytes()),
         shown_lines(lock.trim_ascii_end())
@@ -154,7 +153,7 @@ pub fn sign(trust: &Trust, signer: &Signer, bytes: &[u8]) -> Result<String, Stri
 pub fn approve(state: &Path, paths: &Paths, file: &Path, key: Option<&str>) -> Result<(), String> {
     let at = |e: String| format!("{}: {e}", file.display());
     let bytes = std::fs::read(file).map_err(|e| at(e.to_string()))?;
-    review(file, &bytes)?;
+    review(file)?;
     let trust = paths.load(keys::now())?;
     let id = module_key(&trust, key)?;
     let signer = Signer::of(paths, &id, keys::read_passphrase)?;
@@ -217,35 +216,6 @@ mod tests {
             b"demo==1.0 --hash=sha256:00\n"
         );
         assert!(files_under(&mut fs, b"/none", &mut found).is_err());
-    }
-
-    /// `module approve` reviews and signs what one read gave it: the file may
-    /// change after. A pipe written once has nothing for a second read.
-    #[test]
-    fn approve_reads_the_file_once() {
-        let dir = std::env::temp_dir().join(format!("rhizo-once-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let pipe = dir.join("demo.rhm");
-        let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: `name` is a valid NUL-terminated path for the call.
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        let text = "arch = \"x86_64\"\nname = \"demo\"\nversion = \"1.0\"\n";
-        let manifest = Manifest::new(Toml::decode(text).unwrap()).unwrap();
-        let file = ModuleFile::build(b"snapshot", &manifest);
-        let (tx, approved) = std::sync::mpsc::channel();
-        let (state, from) = (dir.clone(), pipe.clone());
-        std::thread::spawn(move || {
-            let paths = Paths::resolve(&state);
-            let _ = tx.send(approve(&state, &paths, &from, None));
-        });
-        std::fs::write(&pipe, file).unwrap();
-        let refused = approved
-            .recv_timeout(std::time::Duration::from_secs(20))
-            .expect("it waits to read the file again");
-        // Reviewed as far as these bytes go.
-        assert!(refused.unwrap_err().contains("not a snapshot"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `module approve` signs with the trusted comment `module load`

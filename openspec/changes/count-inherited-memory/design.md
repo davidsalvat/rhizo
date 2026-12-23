@@ -94,18 +94,15 @@ of each, count one frame and hold 512. From this change on:
 - All whole mappings of a page together are one reference to each of its
   512 frames. How many they are is one number per 2 MiB block
   (`Refs::split`, there today). A piece mapped on its own is one more
-  reference to its frame. `extra` counts both, four bytes a frame.
+  reference to its frame. `extra` counts both, two bytes a frame as today.
 - A frame is freed when its count goes, whoever else has other pieces. The
   allocator's bitmap already takes back single frames of a block.
 - `Frames::split` turns the caller's whole mapping into 512 references. The
   last whole mapping has nothing to change: its references become the
   caller's.
-- The end of the last whole mapping walks the 512 counts. Each page's walk is
-  one hold of the lock of the counts, and the frames nobody else has are
-  freed after it, those next to each other together.
-- The end of a page table gives back its pages in the same way: those next to
-  each other in memory are counted down in one hold of the lock and freed
-  together (`Frames::free_run`).
+- The end of the last whole mapping walks the 512 counts, four at a time,
+  1,100 to 1,300 instructions. Each page's walk is one hold of the lock of the
+  counts, and the frames are freed after it.
 - Whether a whole page is shared no longer shows in its first frame alone.
   So `share`, `try_share` and `is_shared` take the page's size.
 
@@ -133,29 +130,17 @@ and x86_64, writing one byte in each of the 25 large pages of a 50 MiB cell:
 |---|---|---|---|---|
 | Split as today | 212 / 228 KiB | 111k / 100k | 824k / 759k | 848k / 780k |
 | Copied whole | 50.0 MiB | 8,224k / 6,596k | 16k / 24k | 28k / 30k |
-| Pieces, two-byte counts, each frame freed apart | 212 / 228 KiB | 146k / 126k | 485k / 529k | 1,468k / 1,480k |
-| Pieces as built (task 1.4) | 212 / 228 KiB | 153k / 120k | 366k / 447k | 366k / 464k |
+| Pieces | 212 / 228 KiB | 146k / 126k | 485k / 529k | 1,468k / 1,480k |
 
-Freed apart, the frames cost the last holder about 50 instructions each,
-1.7 to 1.9 times today's end. Task 1.4 frees them in runs, and counts down
-eight neighbours at a time where they have the same count, as they nearly
-always do. It moves work from one end to the other, so both ends together,
-for the same 25 pages:
+The last holder of split pages pays more than today, as it frees each frame
+apart. That is about 50 instructions a frame.
 
-| | today | as built |
-|---|---|---|
-| Copy first, then its source | 856k / 793k | 489k / 603k |
-| Source first, then the copy | 856k / 793k | 503k / 613k |
-
-A write that splits a page pays for the walk of the counts: 1,700 and 800
-instructions more than today.
-
-**Counts of four bytes.** Two bytes hold 65,536 references to a frame, which
-is `CELLS_MAX`, and a cell's page tables hold a frame once: just enough, but
-`SPLIT` took one of the values, and at 65,536 references `share` panicked the
-kernel. Four bytes cost 0.05 % of memory more. The build fails if `CELLS_MAX`
-ever comes near what a count holds, so no split can pass its count and none
-is refused for it.
+**65,536 references to a frame** are the most two bytes hold. `CELLS_MAX`
+is 65,536 and a cell's page tables hold a frame once, so the count is just
+enough today. `SPLIT` takes one value of it today, and at 65,536 references
+`share` panics the kernel. Without `SPLIT` one more fits. A split that would
+pass the count is refused, and the page copied whole. A larger `CELLS_MAX`
+needs wider counts (four bytes: 0.05 % of memory more) before it is raised.
 
 **Page tables** a fork shares are counted and copied like pages. A copy of
 one made for an unmap also goes through the pot; today it needs one frame
@@ -224,20 +209,6 @@ Today the two are apart: a frame counted and not yet taken can go to
 another cell, as can one freed and not yet set aside again. For a 2 MiB
 page that is 512 frames per CPU, the kernel's whole reserve on four CPUs.
 With one step there is nothing under way to bound.
-
-**Measured** with a throwaway kernel, one frame taken and given back by a
-cell with a limit. Instructions under `-icount`, AArch64 and x86_64: 194.8
-and 190.6 today, 184.1 and 174.7 with one step. Time on x86_64 with KVM (AMD
-EPYC 7763, a runner of 4 CPUs, no steal, both variants taking turns in one
-kernel, 6 runs of 1,500 rounds each):
-
-| ns, lowest and highest of 6 runs | today, median and p90 | one step, median and p90 |
-|---|---|---|
-| 1 CPU | 12.7; 12.8 to 12.9 | 12.3; 12.4 to 12.5 |
-| 4 CPUs at once | 1,384 to 1,392; 1,409 to 1,412 | 1,122 to 1,147; 1,158 to 1,178 |
-
-That is one CPU model and one case: `RESERVE` and the allocator are global, so
-cells of one domain and of several take the same path.
 
 Changes that move no frame (a page given back that another cell maps, D4)
 leave `RESERVE` as it is and need no lock.

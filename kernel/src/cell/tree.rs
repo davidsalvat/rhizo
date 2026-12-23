@@ -358,6 +358,7 @@ impl Host {
             })
         {
             (cell.pid, cell.domain) = n;
+            // Its meter sets aside what was held for it while suspended.
             self.unsuspend(at);
             self.reshare_if_by_weight();
             return true;
@@ -406,27 +407,15 @@ impl Host {
         true
     }
 
-    /// Takes suspended cell `suspended[at]` off the list (resumed or gone);
-    /// returns the CPU time it had used. The frames set aside for it stay
-    /// so until [`release_aside`](Self::release_aside).
+    /// Takes suspended cell `suspended[at]` off the list (resumed or gone),
+    /// with the frames set aside for it; returns the CPU time it had used.
     fn unsuspend(&mut self, at: usize) -> u64 {
         let id = self.suspended.swap_remove(at);
-        let used = self.held_cpu.iter().position(|&(c, _)| c == id);
-        used.map_or(0, |i| self.held_cpu.swap_remove(i).1)
-    }
-
-    /// The frames set aside for cell `id` while it was suspended.
-    pub(super) fn aside(&self, id: u32) -> u64 {
-        let of = self.held_aside.iter().find(|&&(c, _)| c == id);
-        of.map_or(0, |&(_, frames)| frames)
-    }
-
-    /// Cell `id`, no longer suspended, needs nothing set aside: its meter
-    /// does it, or it is gone.
-    pub(super) fn release_aside(&mut self, id: u32) {
         if let Some(i) = self.held_aside.iter().position(|&(c, _)| c == id) {
             memory::RESERVE.release(self.held_aside.swap_remove(i).1);
         }
+        let used = self.held_cpu.iter().position(|&(c, _)| c == id);
+        used.map_or(0, |i| self.held_cpu.swap_remove(i).1)
     }
 
     /// Cell `id`, which used `cpu_ns` of CPU time, waits suspended.
@@ -438,8 +427,7 @@ impl Host {
     }
 
     /// Takes `cell`, just entered by [`enter_restored`] from a snapshot of
-    /// cell `origin`, out of the tree again: suspended as it was, with what
-    /// is set aside for it, or gone.
+    /// cell `origin`, out of the tree again: suspended as it was, or gone.
     ///
     /// [`enter_restored`]: Self::enter_restored
     pub(super) fn leave_restored(&mut self, cell: &Cell, origin: u32) {
@@ -522,7 +510,6 @@ impl Host {
     fn end_suspended(&mut self, at: usize) {
         let id = self.suspended[at];
         let used = self.unsuspend(at);
-        self.release_aside(id);
         self.forget_signals(id);
         self.cell_left(id, Ending::Killed);
         self.ends.push((id, used));
@@ -552,7 +539,6 @@ impl Host {
                 self.cell_left(gone, Ending::Killed);
                 if let Some(at) = self.suspended.iter().position(|&s| s == gone) {
                     used += self.unsuspend(at);
-                    self.release_aside(gone);
                     self.forget_signals(gone);
                     self.finished.push(Finished {
                         id: gone,

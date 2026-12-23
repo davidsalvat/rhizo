@@ -409,31 +409,6 @@ fn connected_udp_takes_only_its_peer() {
     assert_eq!(net.peer_addr(b), Ok(inet(LOOPBACK, 4000)));
 }
 
-/// Change `keep-datagram-peer`: a connected datagram socket comes back from
-/// a snapshot with its peer, and still takes nobody else's datagrams.
-#[test]
-fn connected_udp_keeps_its_peer_across_suspend() {
-    let mut net = Net::new();
-    let server = net.socket(Family::Inet, Type::Dgram).unwrap();
-    net.bind(server, &inet(LOOPBACK, 5353)).unwrap();
-    let client = net.socket(Family::Inet, Type::Dgram).unwrap();
-    net.connect(client, &inet(LOOPBACK, 5353)).unwrap();
-    let at = net.local_addr(client).unwrap().unwrap();
-    let record = net.export(client).unwrap();
-    net.release(client);
-    let (client, _) = net.import(&record, 0).unwrap();
-    assert_eq!(net.peer_addr(client), Ok(inet(LOOPBACK, 5353)));
-    assert_eq!(net.local_addr(client), Ok(Some(at.clone())));
-    assert_eq!(net.send(client, b"query", None), Ok(5));
-    let from = |net: &mut Net, h| net.recv(h, 9, false, &mut |_| true).map(|r| r.from);
-    assert_eq!(from(&mut net, server), Ok(Some(at.clone())));
-    let stranger = net.socket(Family::Inet, Type::Dgram).unwrap();
-    net.send(stranger, b"evil", Some(&at)).unwrap();
-    assert_eq!(from(&mut net, client), Err(Error::Again));
-    net.send(server, b"answer", Some(&at)).unwrap();
-    assert_eq!(from(&mut net, client), Ok(Some(inet(LOOPBACK, 5353))));
-}
-
 #[test]
 fn unix_sockets_by_name() {
     let mut net = Net::new();
@@ -755,13 +730,6 @@ fn an_empty_record_list_decodes_alone() {
     assert!(decode_records(&[0, 0, 0]).is_err(), "cut");
 }
 
-/// The bytes of record `r` in a list.
-fn encoded(r: &Record) -> Vec<u8> {
-    let mut b = Vec::new();
-    encode_records(core::slice::from_ref(r), &mut b);
-    b.split_off(4)
-}
-
 #[test]
 fn records_round_trip_and_reject_damage() {
     let park = Some(Park {
@@ -809,22 +777,6 @@ fn records_round_trip_and_reject_damage() {
     ];
     let mut bytes = Vec::new();
     encode_records(&records, &mut bytes);
-    // Without a peer nothing says so: what older formats wrote reads as
-    // having none.
-    let without = bytes.len();
-    assert_eq!(decode_records(&bytes).as_ref(), Ok(&records));
-    let mut records = records;
-    records[2].state = Saved::Peer([10, 0, 0, 1], 53);
-    records.push(Record {
-        state: Saved::Refused,
-        local: Some(inet(ANY, 4000)),
-        parked: None,
-        ..records[3].clone()
-    });
-    let refused = 6 + encoded(&records[4]).len();
-    bytes.clear();
-    encode_records(&records, &mut bytes);
-    assert_eq!(bytes.len(), without + refused);
     assert_eq!(decode_records(&bytes).as_ref(), Ok(&records));
     assert_eq!(
         decode_records(&bytes[..bytes.len() - 1]),
@@ -850,35 +802,6 @@ fn records_round_trip_and_reject_damage() {
                 ..records[2].clone()
             },
             "only listeners and connections park",
-        ),
-        (
-            Record {
-                state: Saved::Peer(LOOPBACK, 80),
-                parked: None,
-                ..records[3].clone()
-            },
-            "only a datagram socket has a peer",
-        ),
-        (
-            Record {
-                state: Saved::Peer(ANY, 80),
-                ..records[2].clone()
-            },
-            "a peer is one address",
-        ),
-        (
-            Record {
-                ty: Type::Dgram,
-                ..records[4].clone()
-            },
-            "only a stream is refused",
-        ),
-        (
-            Record {
-                parked: park,
-                ..records[4].clone()
-            },
-            "a refused one does not park",
         ),
     ] {
         let mut b = Vec::new();

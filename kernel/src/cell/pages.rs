@@ -131,16 +131,16 @@ impl Frames for KeptFrames {
         ImageFrames.free(phys, size);
     }
 
-    fn share(&mut self, phys: u64, size: PageSize) {
-        ImageFrames.share(phys, size);
+    fn share(&mut self, phys: u64) {
+        ImageFrames.share(phys);
     }
 
-    fn is_shared(&self, phys: u64, size: PageSize) -> bool {
-        ImageFrames.is_shared(phys, size)
+    fn is_shared(&self, phys: u64) -> bool {
+        ImageFrames.is_shared(phys)
     }
 
-    fn try_share(&mut self, phys: u64, size: PageSize) -> bool {
-        ImageFrames.try_share(phys, size)
+    fn try_share(&mut self, phys: u64) -> bool {
+        ImageFrames.try_share(phys)
     }
 }
 

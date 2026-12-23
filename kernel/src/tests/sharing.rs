@@ -19,7 +19,6 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(promotion_unshares),
     ktest_case!(a_moved_snapshot_unshares),
     ktest_case!(a_moved_snapshot_keeps_its_own_frames),
-    ktest_case!(a_moved_snapshot_refused_keeps_its_reservation),
     ktest_case!(a_template_snapshot_resumes_lazily_elsewhere),
 ];
 
@@ -412,46 +411,6 @@ fn a_moved_snapshot_keeps_its_own_frames() {
     assert!(taken < NOISE, "moving it copied {taken} bytes");
     assert_eq!(host.frame_of(resumed, MMAP_BASE), frame, "its own frame");
     for id in [resumed, parent] {
-        assert!(host.kill(id));
-    }
-    drop(host);
-    assert_eq!(memory_balance(), before, "every frame back");
-}
-
-/// Spec `cell-hierarchy`, "Reserved roots": a suspended cell
-/// moved into another domain whose resume is refused, as memory cannot hold
-/// its private copies, keeps what its limit sets aside, and resumes later.
-fn a_moved_snapshot_refused_keeps_its_reservation() {
-    let before = memory_balance();
-    let mut host = Host::new();
-    let (parent, source, sibling) = siblings(&mut host);
-    // Much less left of its limit than the 2 MiB it shares.
-    let used = host.charged_frames(sibling).expect("live");
-    let limit = Quota {
-        memory: (used + 16) * FRAME_SIZE,
-        sockets: 16,
-        ..Quota::DEFAULT
-    };
-    assert!(host.set_quota(sibling, limit));
-    let snapshot = host.suspend(sibling).expect("suspend");
-    host.reparent(sibling, HOST, Actor::Host).expect("promoted");
-    let small = spawn(&mut host, "scoped", &[b"write", b"1"]);
-    until_asleep_with(&mut host, small, b"ready\n");
-    let hog = spawn(&mut host, "hog", &[b"hold"]);
-    host.run(|h| h.output(hog) == Some(b"exhausted\n"));
-    // Room for its page tables, not for its copies.
-    assert!(host.kill(small));
-    assert!(memory::free_for_cells() > 0);
-    let aside = memory::RESERVE.frames();
-    let snapshot = host
-        .resume(snapshot, Resume::Eager, true, true)
-        .expect_err("no memory for its copies");
-    assert_eq!(memory::RESERVE.frames(), aside, "still set aside");
-    assert!(host.kill(hog));
-    let resumed = host
-        .resume(snapshot, Resume::Eager, true, true)
-        .expect("resume");
-    for id in [resumed, source, parent] {
         assert!(host.kill(id));
     }
     drop(host);

@@ -138,7 +138,7 @@ pub fn map_frames<F: EntryFormat, M: PhysicalMemory, A: Frames>(
         let Some(phys) = frame(done / FRAME_SIZE, mem, frames) else {
             break Err(MapError::OutOfFrames);
         };
-        let shared = frames.is_shared(phys, PageSize::Small);
+        let shared = frames.is_shared(phys);
         let first = if shared { read_only } else { flags };
         if let Err(e) = pt.map(
             mem,
@@ -502,7 +502,7 @@ pub fn protect<F: EntryFormat>(
         // becomes writable only through a private copy (spec `isolation`).
         let shared = pt
             .translate(mem, at)
-            .is_some_and(|t| frames.is_shared(t.phys & !(t.size.bytes() - 1), t.size));
+            .is_some_and(|t| frames.is_shared(t.phys & !(t.size.bytes() - 1)));
         let flags = if shared && flags.is_writable() {
             flags | PageFlags::COPY_ON_WRITE
         } else {

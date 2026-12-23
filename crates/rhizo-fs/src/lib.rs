@@ -1518,10 +1518,8 @@ impl Tables {
             return Err(Error::NotDir);
         };
         let ino = *entries.get(name).ok_or(Error::NotFound)?;
-        // A slash after the name asks for a directory.
-        let slash = path.ends_with(b"/");
         if self.kept_dir(dir) || Some(ino) == self.rhizo {
-            return self.unlink_kept(dir, ino, rmdir || slash);
+            return self.unlink_kept(dir, ino, rmdir);
         }
         if self.views.is_some() {
             if self.mount_root(ino) {
@@ -1539,7 +1537,6 @@ impl Tables {
             (Node::Dir { .. }, false) => return Err(Error::IsDir),
             (Node::Dir { .. }, true) => {}
             (_, true) => return Err(Error::NotDir),
-            _ if slash => return Err(Error::NotDir),
             _ => {}
         }
         self.unlink_name(dir, name);
@@ -1594,9 +1591,6 @@ impl Tables {
             }
         }
         let moving_dir = matches!(self.inode(ino).node, Node::Dir { .. });
-        if !moving_dir && (old.ends_with(b"/") || new.ends_with(b"/")) {
-            return Err(Error::NotDir);
-        }
         if moving_dir {
             // A directory cannot move into itself or below.
             let mut at = to_dir;

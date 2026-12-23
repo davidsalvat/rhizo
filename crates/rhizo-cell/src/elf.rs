@@ -927,11 +927,11 @@ pub(crate) mod tests {
         fn free(&mut self, phys: u64, size: PageSize) {
             self.0.free(phys, size)
         }
-        fn share(&mut self, phys: u64, size: PageSize) {
-            self.0.share(phys, size)
+        fn share(&mut self, phys: u64) {
+            self.0.share(phys)
         }
-        fn is_shared(&self, phys: u64, size: PageSize) -> bool {
-            self.0.is_shared(phys, size)
+        fn is_shared(&self, phys: u64) -> bool {
+            self.0.is_shared(phys)
         }
     }
 

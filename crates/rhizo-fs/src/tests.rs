@@ -836,45 +836,6 @@ fn a_removed_directory_takes_no_names() {
     assert_eq!(encoded(&fs).charged(), before, "nothing is left behind");
 }
 
-/// A slash after a name asks for a directory: with it, `unlink` and
-/// `rename` leave a file alone. The answers are Linux's (6.18), from a C
-/// program with these paths.
-#[test]
-fn a_slash_after_a_files_name_neither_removes_nor_moves_it() {
-    let mut fs = Fs::new();
-    for file in [&b"/f"[..], b"/g", b"/full/x"] {
-        fs.put_file(file, file).unwrap();
-    }
-    fs.mkdir(None, b"/d").unwrap();
-    let not_dir = Err(Error::NotDir);
-    assert_eq!(fs.unlink(None, b"/f/", false), not_dir);
-    assert_eq!(fs.unlink(None, b"/f/", true), not_dir);
-    assert_eq!(fs.unlink(None, b"/d/", false), Err(Error::IsDir));
-    assert_eq!(fs.unlink(None, b"/no/", false), Err(Error::NotFound));
-    assert_eq!(fs.open(None, b"/f/x/", RW, 2), Err(Error::NotDir));
-    for (from, to, answer) in [
-        ("/f/", "/h", not_dir),
-        ("/f", "/h/", not_dir),
-        ("/f", "/g/", not_dir),
-        ("/f/", "/f", not_dir),
-        ("/f", "/f/", not_dir),
-        ("/f", "/d/", not_dir),
-        ("/f/", "/d", not_dir),
-        ("/f", "/d", Err(Error::IsDir)),
-        ("/d", "/f/", not_dir),
-        ("/f/", "/no/x", Err(Error::NotFound)),
-        ("/no/", "/h", Err(Error::NotFound)),
-        ("/d", "/full/", Err(Error::NotEmpty)),
-        ("/d/", "/e/", Ok(())),
-        ("/e/", "/d", Ok(())),
-    ] {
-        let got = fs.rename(None, from.as_bytes(), None, to.as_bytes());
-        assert_eq!(got, answer, "{from} to {to}");
-    }
-    assert_eq!(read_all(&mut fs, b"/f").unwrap(), b"/f");
-    assert_eq!(read_all(&mut fs, b"/g").unwrap(), b"/g");
-}
-
 /// A rename does not replace the working directory, as `rmdir` does not
 /// remove it (`EBUSY`): the cell stayed in a directory that was gone.
 #[test]
