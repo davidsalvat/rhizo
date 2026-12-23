@@ -31,6 +31,7 @@ mod collusion;
 mod cpu;
 mod cpython;
 mod density;
+mod disk;
 mod dynamic;
 mod files;
 mod fork;
@@ -82,6 +83,7 @@ const AREAS: &[&[TestCase]] = &[
     libc::ALL,
     cpu::ALL,
     files::ALL,
+    disk::ALL,
     density::ALL,
     isolation::ALL,
     quotas::ALL,

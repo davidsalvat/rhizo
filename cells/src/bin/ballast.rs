@@ -2,11 +2,13 @@
 //! argument 2 MiB (default 8), fills it, prints `filled`, yields; then reads
 //! back every page (argument 1 `all`, the default), only the first one
 //! (`one`), or writes every page (`write`) or only the first (`first`),
-//! prints `checked`, yields, and exits.
+//! prints `checked`, yields, and exits. With `hold` as argument 3 it
+//! sleeps an hour instead of its first yield, keeping its memory until the
+//! host wakes it (`memory_pressure_fails_cells_not_the_kernel`).
 #![no_std]
 #![no_main]
 
-use rhizo_cells::{arg, check, nr, print, syscall, yield_now};
+use rhizo_cells::{arg, check, nr, print, sleep_ns, syscall, yield_now};
 
 fn main() -> i32 {
     let mib = arg(2).map_or(8, |a| {
@@ -21,7 +23,10 @@ fn main() -> i32 {
         unsafe { words.add(page * 512).write_volatile(page as u64 + 1) };
     }
     print(b"filled\n");
-    yield_now();
+    match arg(3) {
+        Some(b"hold") => sleep_ns(3_600_000_000_000),
+        _ => yield_now(),
+    }
     let mode = arg(1).unwrap_or(b"all");
     let pages = match mode {
         b"one" | b"first" => 1,

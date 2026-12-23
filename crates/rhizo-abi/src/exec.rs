@@ -204,6 +204,41 @@ mod tests {
         assert_eq!(m.frames.outstanding(), 0);
     }
 
+    /// Memory running out at any step of a start, among them the tables of a
+    /// data segment whose file part and `.bss` share the first page of a new
+    /// 2 MiB region, and those of the stack, gives back every frame once.
+    #[test]
+    fn a_start_short_of_memory_gives_every_frame_back_once() {
+        let mut fs = Fs::new();
+        let segments: [(u64, u32, &[u8], u64); 2] =
+            [(0x40_0000, 5, b"CODE", 4), (0x80_0000, 6, b"DATA", 0x2000)];
+        fs.put_file(b"/prog", &elf_with(183, 2, &segments, None))
+            .unwrap();
+        let mut m = Machine {
+            fs,
+            mem: FakePhysicalMemory::new(),
+            frames: CountingFrames::new(1024),
+            cache: PageCache::new(64),
+        };
+        let mut limit = 0;
+        let cell = loop {
+            m.frames.limit = limit;
+            match m.exec(b"/prog") {
+                Ok(cell) => break cell,
+                Err(e) => assert_eq!(e, ExecError::Elf(ElfError::OutOfMemory)),
+            }
+            m.cache.trim(&mut m.frames);
+            assert_eq!(m.frames.outstanding(), 0, "limit {limit}");
+            limit += 1;
+        };
+        assert!(limit > 8, "each step ran out once");
+        assert_eq!(&m.read(&cell, 0x80_0000), b"DATA");
+        let pt = PageTable::<Aarch64>::from_root(cell.root);
+        space::destroy(pt, &mut m.mem, &mut m.frames);
+        m.cache.trim(&mut m.frames);
+        assert_eq!(m.frames.outstanding(), 0);
+    }
+
     /// Finding S18: an entry point past the cell's addresses, the
     /// executable's or its interpreter's, is refused (entering there would
     /// fault in the kernel on x86_64) and leaves nothing behind.

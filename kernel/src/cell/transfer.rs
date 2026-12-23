@@ -17,7 +17,8 @@ impl Host {
     }
 
     /// [`poll_wire`](Self::poll_wire) once due; also refuses the adds
-    /// waiting past their deadline.
+    /// waiting past their deadline, and polls the accelerators' link and the
+    /// disk.
     #[inline(never)]
     fn poll_wire_due(&mut self, now: u64) {
         if self.approvals.is_some() {
@@ -31,6 +32,13 @@ impl Host {
         self.wire_delay = delay;
         self.wire_addr = addr;
         self.poll_accel();
+        if crate::disk::poll(now) {
+            self.wire_delay = Some(
+                self.wire_delay
+                    .map_or(WIRE_PERIOD_NS, |d| d.min(WIRE_PERIOD_NS)),
+            );
+            self.wire_due = self.wire_due.min(now + WIRE_PERIOD_NS);
+        }
         let packed = addr.map_or(0, u32::from_be_bytes);
         if WIRE_ADDR.swap(packed, Ordering::Relaxed) != packed
             && let Some(a) = addr

@@ -325,6 +325,66 @@ fn udp_datagrams_keep_their_bounds_and_sender() {
     );
 }
 
+/// Connections a cell opens and closes without accepting them stay for
+/// `accept`, with what they carried, but not without end: a cell with a
+/// few sockets of its own cannot take every socket of the kernel.
+#[test]
+fn connections_closed_before_accept_are_bounded() {
+    let mut net = Net::new();
+    net.enter(Ports::new(1));
+    let to = inet(LOOPBACK, 80);
+    let l = net.socket(Family::Inet, Type::Stream).unwrap();
+    net.bind(l, &to).unwrap();
+    net.listen(l, usize::MAX).unwrap();
+    let mut refused = 0;
+    for _ in 0..SOCKETS_MAX {
+        let c = net.socket(Family::Inet, Type::Stream).unwrap();
+        match net.connect(c, &to) {
+            Ok(()) => assert_eq!(net.send(c, b"x", None), Ok(1)),
+            Err(e) => {
+                assert_eq!(e, Error::ConnRefused);
+                refused += 1;
+            }
+        }
+        net.release(c);
+    }
+    let kept = SOCKETS_MAX - refused;
+    assert!((1..=SOCKETS_MAX / 16).contains(&kept), "{kept} kept");
+    for _ in 0..kept {
+        let s = net.accept(l).unwrap();
+        let got = net.recv(s, 8, false, &mut |_| true).map(|r| r.len);
+        assert_eq!(got, Ok(1), "what it carried");
+        net.release(s);
+    }
+    let c = net.socket(Family::Inet, Type::Stream).unwrap();
+    assert_eq!(net.connect(c, &to), Ok(()), "room again");
+}
+
+/// A queue nobody reads is bounded for empty datagrams too: each takes
+/// memory of the kernel's, whatever it carries.
+#[test]
+fn empty_datagrams_fill_a_queue() {
+    let mut net = Net::new();
+    let to = inet(LOOPBACK, 5353);
+    let b = net.socket(Family::Inet, Type::Dgram).unwrap();
+    net.bind(b, &to).unwrap();
+    let a = net.socket(Family::Inet, Type::Dgram).unwrap();
+    for _ in 0..DGRAM_BUF {
+        assert_eq!(net.send(a, b"", Some(&to)), Ok(0));
+    }
+    let mut queued = 0;
+    while net.recv(b, 1, false, &mut |_| true).is_ok() {
+        queued += 1;
+    }
+    assert!((1..=DGRAM_BUF / 32).contains(&queued), "{queued} queued");
+    assert_eq!(net.send(a, b"x", Some(&to)), Ok(1));
+    assert_eq!(
+        net.recv(b, 1, false, &mut |_| true).map(|r| r.len),
+        Ok(1),
+        "room again once read"
+    );
+}
+
 #[test]
 fn connected_udp_takes_only_its_peer() {
     let mut net = Net::new();
