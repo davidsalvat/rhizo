@@ -129,7 +129,7 @@ pub fn until(
                     let line: Vec<u8> = partial.drain(..=at).collect();
                     let line = String::from_utf8_lossy(&line).trim_end().to_string();
                     if let Some(tag) = tag {
-                        println!("[{tag}] {line}");
+                        println!("[{tag}] {}", crate::shown(line.as_bytes()));
                     }
                     if let Some(d) = line.strip_prefix("tree ") {
                         tree = Some(d.to_string());
