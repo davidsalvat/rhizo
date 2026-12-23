@@ -322,6 +322,38 @@ host an EPT fault and a zeroed page (a 4 KiB one on Firecracker).
   is not enough. It waits apart because the idle loop is in
   `kernel/src/cell/sched.rs`, held by another change.
 
+**Short of frames during a report.** The blocks under report are out
+of the allocator for as long as the device takes to use them. Another
+CPU that finds frames short meanwhile was refused at first. A forked
+cell's first write to a shared page (`exec_module` in CI, job
+158517197372) was then killed with a page fault: a limited child made
+just before had grown what is set aside past the room the report left
+(`ROOM`, 4 MiB). Fix:
+- `memory::OUT` counts the frames out with the device. It changes under
+  the frames lock, in the same step as the blocks leave or come back,
+  and when a report gives up on the device (those blocks never return).
+- `memory::ROUNDS` counts the rounds of a report that ended, raised
+  under the frames lock with a round's blocks given back or given up.
+- The last try of a single frame or of room, after the images kept
+  loaded were dropped and closing sockets gave way
+  (`KernelFrames::alloc`, the last try of `KernelFrames::alloc_set_aside`,
+  `KeptFrames::alloc`, `cell::cells_may_take`), goes through
+  `memory::after_report`. It reads `OUT` and `ROUNDS` under the frames
+  lock and tries again. While it is refused with frames out, it waits
+  outside the lock for the next round to end and tries again. A report
+  gives blocks back in rounds, and may take the next round's at once:
+  a waiter that waited for every frame to be back could miss every zero
+  and wait for the whole report. The wait is bounded by the report's own
+  `WAIT_NS` (1 s) or 2^28 looks, then a last try. A 2 MiB request is
+  refused at once: its caller falls back to 4 KiB pages.
+- The wait ends: the reporting CPU holds no lock a waiter holds, and
+  allocates nothing until the blocks are back. A CPU never waits for
+  its own report.
+- Cost: none where an allocation fits. The four checks in `memory` are
+  as before, and only a refusal reaches the cold `after_report` (the
+  `-icount` gate caught about 16 instructions per frame taken in a first
+  version that read `OUT` in the checks).
+
 **Placement (hardware boundary).**
 - `rhizo-virtio`: the device, with its feature negotiation and its
   queue. It goes through `rhizo-hal` registers and memory, as the
