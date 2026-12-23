@@ -575,7 +575,10 @@ fn loaded_copies_take_no_connection() {
                         .expect("a copy"),
                 )
             }
-            _ => Some(host.load_bundle(&bytes).expect("loaded")[0]),
+            _ => Some(
+                host.load_bundle(&bytes, &mut Binds::default())
+                    .expect("loaded")[0],
+            ),
         };
         if let Some(copy) = copy {
             host.run(|h| h.finished(copy).is_some());
