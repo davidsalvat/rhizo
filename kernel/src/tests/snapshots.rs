@@ -10,7 +10,6 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(suspend_resume_after_every_step_is_invisible_lazy),
     ktest_case!(suspend_between_parallel_runs_is_invisible),
     ktest_case!(suspend_returns_all_memory),
-    ktest_case!(a_cell_in_a_call_on_a_volume_is_not_copied),
     ktest_case!(lazy_resume_restores_only_touched_pages),
     ktest_case!(a_fork_short_of_frames_loses_no_page),
     ktest_case!(suspended_cells_hold_no_kernel_resources),
@@ -102,29 +101,6 @@ fn suspend_returns_all_memory() {
         before,
         "the suspended cell held nothing but its snapshot"
     );
-}
-
-/// No way to copy a cell takes one the snapshot format does not hold whole
-/// (`rhizo_snapshot::can_capture`); it runs on as it was. A save and a
-/// bundle are made of what a suspend gives.
-fn a_cell_in_a_call_on_a_volume_is_not_copied() {
-    let mut host = Host::new();
-    let id = spawn(&mut host, "counter", &[]);
-    host.step();
-    host.set_done(id, 4096);
-    assert!(host.suspend(id).is_none());
-    let tree = host
-        .suspend_tree(id, rhizo_cap::Actor::Host)
-        .expect("the host's");
-    assert!(tree.is_empty(), "nothing to save or bundle");
-    assert!(host.fork(id, 1).is_none());
-    assert!(!host.freeze(id), "no template of it");
-    assert_eq!(host.live(), 1);
-    host.set_done(id, 0);
-    let copy = host.fork(id, 1).expect("whole again")[0];
-    host.run(|_| false);
-    assert_eq!(ended(&host, id).0, Ending::Exit(0));
-    assert_eq!(ended(&host, copy).0, Ending::Exit(0));
 }
 
 fn lazy_resume_restores_only_touched_pages() {

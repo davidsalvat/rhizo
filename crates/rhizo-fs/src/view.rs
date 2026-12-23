@@ -150,6 +150,22 @@ impl Volume {
         })
     }
 
+    /// In how many milliseconds from `now` [`next`](Self::next) is to be
+    /// asked again though no call on the volume or result came: 0 for soon,
+    /// `None` for never.
+    pub fn due(&self, now: u64) -> Option<u64> {
+        self.with(|t| t.due(now))
+    }
+
+    /// As [`sync`](Self::sync) before the volume is detached: a volume with
+    /// no change since its last commit is not written.
+    pub fn finish(&self) -> Result<u64> {
+        self.with(|t| {
+            t.disk_works()?;
+            Ok(t.finish())
+        })
+    }
+
     /// The last commit a power loss leaves whole.
     pub fn durable(&self) -> Result<u64> {
         self.with(|t| {
@@ -159,10 +175,11 @@ impl Volume {
     }
 
     /// What [`Attach`](store::attach::Attach) needs to attach this volume
-    /// again if it failed; `None` if it did not. Nothing of it may be in
-    /// flight then.
+    /// again if it failed, or if it was attached with such a `Last` and
+    /// wrote nothing since; else `None`. Nothing of it may be in flight
+    /// then.
     pub fn last(&self) -> Option<store::attach::Last> {
-        self.with(|t| t.disk_works().err().and_then(|_| t.last()))
+        self.with(|t| t.last())
     }
 
     /// `NoSpace` unless tree `t` has room for `more` bytes under `limit`.

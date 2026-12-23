@@ -113,8 +113,9 @@ pub use snapshot::*;
 pub use sockets::*;
 use views::*;
 pub use volumes::abandon_volume_request;
+use volumes::disk_looked;
 #[cfg(feature = "ktest")]
-pub use volumes::{VolumeError, detach_volume, volume_result};
+pub use volumes::{VolumeError, detach_volume, volume_result, volumes_change};
 
 /// How long a snapshot transfer through the network card may go without
 /// moving a byte.

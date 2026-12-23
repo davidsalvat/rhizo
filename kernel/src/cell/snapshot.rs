@@ -52,13 +52,6 @@ impl Host {
         None
     }
 
-    /// Makes the call of cell `id`'s current thread have moved `done` bytes
-    /// (tests; no cell has a volume before task 3.2b of `add-volumes`).
-    #[cfg(feature = "ktest")]
-    pub fn set_done(&mut self, id: u32, done: u32) {
-        self.with_live(id, |l| l.cell.threads.current_mut().done = done);
-    }
-
     /// Suspends live cell `id` into a snapshot and frees all its memory
     /// (spec `snapshots`). Its captured output stays with the host.
     pub fn suspend(&mut self, id: u32) -> Option<Snapshot> {

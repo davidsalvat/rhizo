@@ -650,7 +650,7 @@ impl Host {
             (Some(w), Some(every)) => Some(w.min(now.saturating_add(every))),
             (w, every) => w.or(every.map(|e| now.saturating_add(e))),
         };
-        let disk = crate::disk::busy();
+        let disk = crate::disk::busy_before_waiting();
         if disk || waiting && self.wire_delay.is_some() {
             self.wire_due = 0;
             self.poll_wire(now);

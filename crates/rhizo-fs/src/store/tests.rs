@@ -1070,16 +1070,40 @@ fn changes_commit_after_a_while() {
     let (disk, entry) = made(SMALL);
     let mut m = Machine::new(disk, &entry);
     assert!(m.volume.next(0).is_none(), "nothing to do");
+    assert_eq!(m.volume.due(0), None);
     m.call(|fs| fs.mkdir(None, b"/v/d")).unwrap();
     m.now = 1000;
+    let wants = |m: &Machine| m.volume.with(|t| t.wants_disk());
+    assert!(wants(&m), "a change to count from");
     assert!(!m.answer(0));
+    assert!(!wants(&m), "nothing until it is due");
+    assert_eq!(m.volume.due(m.now), Some(COMMIT_MS));
     m.now += COMMIT_MS - 1;
     assert!(!m.answer(0));
+    assert_eq!(m.volume.due(m.now), Some(1));
     m.now += 1;
+    assert_eq!(m.volume.due(m.now), Some(0));
     while m.answer(0) {}
+    assert_eq!(m.volume.due(m.now), None);
     assert_eq!(m.volume.durable(), Ok(2));
     m.now += 10 * COMMIT_MS;
     assert!(!m.answer(0), "one commit was enough");
+    m.disk.cut(|| false);
+    assert_eq!(names(&m.disk, &entry), ["/v/d"]);
+}
+
+#[test]
+fn a_volume_finishes_with_a_commit_only_if_it_changed() {
+    let (disk, entry) = made(SMALL);
+    let mut m = Machine::new(disk, &entry);
+    let durable = m.volume.durable().unwrap();
+    assert_eq!(m.volume.finish(), Ok(durable));
+    assert!(m.volume.next(m.now).is_none(), "nothing to write");
+    m.call(|fs| fs.mkdir(None, b"/v/d")).unwrap();
+    let last = m.volume.finish().unwrap();
+    assert!(last > durable);
+    while m.answer(0) {}
+    assert_eq!(m.volume.durable(), Ok(last));
     m.disk.cut(|| false);
     assert_eq!(names(&m.disk, &entry), ["/v/d"]);
 }
@@ -1217,8 +1241,10 @@ fn a_commit_whose_flush_failed_is_dropped() {
     m.now += 2 * COMMIT_MS;
     m.send();
     assert!(m.flying.is_empty() && !m.volume.is_committing());
+    assert_eq!(m.volume.last(), last, "still needed to attach it again");
     m.fs.mkdir(None, b"/v/d").unwrap();
     m.sync();
+    assert_eq!(m.volume.last(), None, "a later commit is durable");
     m.disk.cut(|| false);
     let mut m = Machine::new(m.disk, &entry);
     let dump = m.dump();
