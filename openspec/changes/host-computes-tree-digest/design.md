@@ -25,9 +25,27 @@ Lost alternatives:
 
 At `ready` the script polls the proxy until its token is refused, and only
 then imports the package. So the host suspends it first, saves it, ends the
-token, then resumes it. No package code can run before the save. A resumed
-cell is no builder: its next connection gets `EACCES`, which the script takes
-as the end of the build, like the 403.
+token, then resumes it.
+
+The builder goes on running between `ready` and the suspend, in a loop that
+only two things end, and no package code runs before it ends:
+
+- *A 403.* The proxy gives it only for a token that is not alive. The token
+  lives until `Proxy::end`, called after the save, or until the build's time
+  passes (one hour). In the second case it could die before the suspend, so
+  `end` fails for a build past its time, and the build with it: a build whose
+  `end` succeeds had a live token at the suspend.
+- *`EACCES`.* The kernel gives it on a connection only where the cell's egress
+  policy or the host's deny floor refuses the address. An index that cannot be
+  reached does not cause it: the cell connects to the proxy alone, which
+  answers `502` for an index that fails. A proxy that is gone refuses or
+  resets, and the loop tries again. The floor is fixed at boot. What is left
+  is the operator taking the builder's network away through the control socket
+  in that moment (`rhizo policy`, or a suspend and resume of their own). They
+  can load any module as they please, so this gives nobody anything new.
+
+A resumed cell is no builder: its next connection gets `EACCES`, which the
+script takes as the end of the build, like the 403.
 
 ## D3. The same digest
 

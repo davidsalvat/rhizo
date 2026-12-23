@@ -74,9 +74,10 @@ fn read(fs: &mut Fs, path: &[u8]) -> Result<Vec<u8>, String> {
 /// Fails when `sizes` add up to more than a cell's files can hold: only
 /// holes do, and hashing them would take for ever.
 fn bounded(sizes: impl Iterator<Item = u64>) -> Result<(), String> {
-    match sizes.sum::<u64>() > rhizo_fs::DATA_MAX {
-        true => Err("its files are larger than a cell's can be: holes".into()),
-        false => Ok(()),
+    let mut sizes = sizes;
+    match sizes.try_fold(0u64, u64::checked_add) {
+        Some(sum) if sum <= rhizo_fs::DATA_MAX => Ok(()),
+        _ => Err("its files are larger than a cell's can be: holes".into()),
     }
 }
 
@@ -369,6 +370,9 @@ mod tests {
         fs.truncate(fd, rhizo_fs::DATA_MAX).unwrap();
         assert!(contents(&mut fs).unwrap_err().contains("holes"));
         assert!(tree_digest(&mut fs).unwrap_err().contains("holes"));
+        // Two sizes that add up to nothing in 64 bits.
+        assert!(bounded([1 << 63, 1 << 63].into_iter()).is_err());
+        assert!(bounded([rhizo_fs::DATA_MAX].into_iter()).is_ok());
     }
 
     /// `module approve` reviews and signs what one read gave it: the file may
