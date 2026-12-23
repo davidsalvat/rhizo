@@ -953,6 +953,8 @@ fn shares_without_memory_are_refused() {
     moves_with_nothing_left_are_refused();
     part("asked");
     a_cell_moves_its_children_beside_a_full_machine();
+    part("full");
+    a_cell_with_nothing_left_is_refused();
     part("limit");
     a_limit_holds_after_a_move();
     part("end");
@@ -993,48 +995,18 @@ fn moves_with_nothing_left_are_refused() {
 /// A cell that has memory of its limit left, which is set aside for it,
 /// asks to move and to promote its child with no other memory free.
 fn a_cell_moves_its_children_beside_a_full_machine() {
-    use rhizo_control::cell::kernel;
     let mut host = Host::new();
     // The boot CPU may idle while others run the cells, with nothing to wake
     // it: it would never see what this waits for.
     host.look_every(Some(1_000_000));
-    let mut files = rhizo_fs::Fs::new();
-    files
-        .put_file(b"/hello", crate::cell::test_image("hello"))
-        .expect("a program in its files");
-    let asker = host
-        .spawn_with_files(
-            crate::cell::test_image("asker"),
-            &[b"asker", b"spawn"],
-            files,
-            true,
-            false,
-        )
-        .expect("spawn asker");
-    let budget = Quota {
-        memory: 48 * MIB,
-        sockets: 64,
-        ..Quota::DEFAULT
-    };
-    assert!(host.set_limits(asker, budget, 5), "a budget for children");
-    host.grant_kernel(asker, kernel::ALL)
-        .expect("kernel endpoint");
-    let template = spawn(&mut host, "spin", &[]);
-    assert!(host.freeze(template));
-    let control = rhizo_cap::Rights::CONTROL;
-    host.grant(Actor::Host, asker, template, control, b"tpl")
-        .expect("a control handle on the template");
-    let said = |h: &mut Host, what: &str| {
-        let out = h.output(asker).unwrap_or_default();
-        core::str::from_utf8(out).is_ok_and(|o| o.contains(what))
-    };
-    host.run(|h| said(h, "\nnarrow "));
+    let (asker, template) = asker(&mut host, b"spawn", 48);
+    host.run(|h| said(h, asker, "\nnarrow "));
     host.crowd(CROWD);
     let full = Full::new(true);
-    host.run(|h| said(h, "\ngone "));
+    host.run(|h| said(h, asker, "\ngone "));
     full.free();
-    assert!(said(&mut host, "\nreparent 0\n"), "a move");
-    assert!(said(&mut host, "\npromote 0\n"), "a promotion");
+    assert!(said(&mut host, asker, "\nreparent 0\n"), "a move");
+    assert!(said(&mut host, asker, "\npromote 0\n"), "a promotion");
     host.kill_tree(asker, Actor::Host).expect("ended");
     host.crowd(0);
     assert!(host.drop_template(template));
@@ -1042,6 +1014,81 @@ fn a_cell_moves_its_children_beside_a_full_machine() {
     let left: Vec<u32> = host.tree().iter().map(|n| n.id()).collect();
     assert_eq!(left.len(), 1);
     assert!(left.into_iter().all(|id| host.kill(id)));
+}
+
+/// The same asked by a cell that used up its own limit, with no memory free:
+/// both refused, and done once there is memory. It sleeps while the host
+/// takes the memory, so it asks nothing before.
+fn a_cell_with_nothing_left_is_refused() {
+    let mut host = Host::new();
+    host.look_every(Some(1_000_000));
+    let (asker, template) = asker(&mut host, b"full", 16);
+    host.run(|h| said(h, asker, "\nfull\n") && h.asleep(asker));
+    host.crowd(CROWD);
+    let before = host.tree().clone();
+    // What the kernel could still drop for a request goes first.
+    crate::cell::drop_images();
+    let full = Full::new(true);
+    assert!(
+        !crate::cell::cells_may_take(FRAME_SIZE),
+        "only the reserve is left"
+    );
+    assert!(host.wake(asker));
+    let refused = "\nfull\nreparent 12\npromote 12\nasked\n";
+    host.run(|h| said(h, asker, "\nasked\n") && h.asleep(asker));
+    let after = host.tree().clone();
+    full.free();
+    assert!(said(&mut host, asker, refused), "a move and a promotion");
+    assert_eq!(after, before, "a refused move changes nothing");
+    assert!(host.wake(asker));
+    let done = "\nasked\nreparent 0\npromote 0\nasked\n";
+    host.run(|h| said(h, asker, "\nasked\nreparent") && h.asleep(asker));
+    assert!(said(&mut host, asker, done), "both, with memory");
+    host.kill_tree(asker, Actor::Host).expect("ended");
+    host.crowd(0);
+    assert!(host.drop_template(template));
+    let left: Vec<u32> = host.tree().iter().map(|n| n.id()).collect();
+    assert_eq!(left.len(), 1, "the promoted child");
+    assert!(left.into_iter().all(|id| host.kill(id)));
+}
+
+/// An `asker` in `role` with `mib` MiB, room for children and a template to
+/// copy, which is returned too.
+fn asker(host: &mut Host, role: &[u8], mib: u64) -> (u32, u32) {
+    use rhizo_control::cell::kernel;
+    let mut files = rhizo_fs::Fs::new();
+    files
+        .put_file(b"/hello", crate::cell::test_image("hello"))
+        .expect("a program in its files");
+    let asker = host
+        .spawn_with_files(
+            crate::cell::test_image("asker"),
+            &[b"asker", role],
+            files,
+            true,
+            false,
+        )
+        .expect("spawn asker");
+    let budget = Quota {
+        memory: mib * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(asker, budget, 5), "a budget for children");
+    host.grant_kernel(asker, kernel::ALL)
+        .expect("kernel endpoint");
+    let template = spawn(host, "spin", &[]);
+    assert!(host.freeze(template));
+    let control = rhizo_cap::Rights::CONTROL;
+    host.grant(Actor::Host, asker, template, control, b"tpl")
+        .expect("a control handle on the template");
+    (asker, template)
+}
+
+/// Whether live `cell` has printed `what`.
+fn said(host: &mut Host, cell: u32, what: &str) -> bool {
+    let out = host.output(cell).unwrap_or_default();
+    core::str::from_utf8(out).is_ok_and(|o| o.contains(what))
 }
 
 /// A cell that promoted its child beside a full machine still takes all the
@@ -1083,17 +1130,17 @@ fn a_parent_ends_beside_a_full_machine() {
     let mut host = Host::new();
     host.look_every(Some(1_000_000));
     let family = spawn(&mut host, "spin", &[]);
-    // It keeps the boot CPU, which finds the shares again, for itself: they
-    // reach a cell that runs on others only.
-    let others = crate::smp::count() > 1;
-    let spec = Spec {
-        cpus: u64::from(others),
-        ..Spec::default()
-    };
-    host.place(family, HOST, spec, 0).expect("its set");
     parent(&mut host, family, 1);
     spinner_under(&mut host, family, child(8, 1 << 60, 0, u32::MAX));
     let root = spawn(&mut host, "spin", &[]);
+    // CPU 1 is its own: the boot CPU, which finds the shares again, does so
+    // for a cell on another one.
+    let others = crate::smp::count() > 1;
+    let spec = Spec {
+        cpus: u64::from(others) << 1,
+        ..Spec::default()
+    };
+    host.place(root, HOST, spec, 0).expect("its set");
     parent(&mut host, root, 1);
     // It holds nearly all its parent does: the end frees next to nothing.
     let kept = Spec {
@@ -1102,6 +1149,7 @@ fn a_parent_ends_beside_a_full_machine() {
     };
     let kept = spinner_under(&mut host, root, kept);
     assert!(host.shares_by_weight());
+    host.run(|h| h.cpu_ns(kept).is_some_and(|ns| ns > 0));
     host.crowd(CROWD);
     let full = Full::new(false);
     assert!(host.kill(root));
@@ -1118,7 +1166,7 @@ fn a_parent_ends_beside_a_full_machine() {
     assert!(!host.shares_late(), "nothing to wake for any more");
     assert!(host.kill(kept));
     let cpus = host.finished(kept).expect("ended").cpus;
-    assert!(!others || cpus & 1 == 0, "never on the boot CPU: {cpus:b}");
+    assert!(!others || cpus & 0b10 != 0, "it ran on CPU 1: {cpus:b}");
     host.kill_tree(family, Actor::Host).expect("ended");
     host.crowd(0);
 }
