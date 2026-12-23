@@ -181,28 +181,18 @@ impl<const ASIDE: bool> Frames for CopyFrames<'_, ASIDE> {
     }
 
     #[inline(always)]
-    fn share(&mut self, phys: u64) {
-        KernelFrames.share(phys);
+    fn share(&mut self, phys: u64, size: PageSize) {
+        KernelFrames.share(phys, size);
     }
 
     #[inline(always)]
-    fn is_shared(&self, phys: u64) -> bool {
-        KernelFrames.is_shared(phys)
+    fn is_shared(&self, phys: u64, size: PageSize) -> bool {
+        KernelFrames.is_shared(phys, size)
     }
 
     #[inline(always)]
-    fn split(&mut self, phys: u64, more: u64) -> bool {
-        KernelFrames.split(phys, more)
-    }
-
-    #[inline(always)]
-    fn free_many(&mut self, phys: u64, size: PageSize, refs: u64) {
-        KernelFrames.free_many(phys, size, refs);
-    }
-
-    #[inline(always)]
-    fn is_shared_beyond(&self, phys: u64, alone: impl FnOnce(u64) -> bool) -> bool {
-        KernelFrames.is_shared_beyond(phys, alone)
+    fn split(&mut self, phys: u64) -> bool {
+        KernelFrames.split(phys)
     }
 }
 

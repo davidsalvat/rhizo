@@ -145,16 +145,16 @@ impl Frames for ImageFrames {
         KernelFrames.free(phys, size);
     }
 
-    fn share(&mut self, phys: u64) {
-        KernelFrames.share(phys);
+    fn share(&mut self, phys: u64, size: PageSize) {
+        KernelFrames.share(phys, size);
     }
 
-    fn is_shared(&self, phys: u64) -> bool {
-        KernelFrames.is_shared(phys)
+    fn is_shared(&self, phys: u64, size: PageSize) -> bool {
+        KernelFrames.is_shared(phys, size)
     }
 
-    fn try_share(&mut self, phys: u64) -> bool {
-        KernelFrames.try_share(phys)
+    fn try_share(&mut self, phys: u64, size: PageSize) -> bool {
+        KernelFrames.try_share(phys, size)
     }
 }
 

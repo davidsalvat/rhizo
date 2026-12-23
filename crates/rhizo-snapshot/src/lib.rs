@@ -455,10 +455,10 @@ impl Snapshot {
             let refer = own
                 && !wiped(virt, size)
                 && match flags.is_writable() {
-                    true => ending && !frames.is_shared(phys),
-                    false => ending || frames.is_shared(phys),
+                    true => ending && !frames.is_shared(phys, size),
+                    false => ending || frames.is_shared(phys, size),
                 }
-                && frames.try_share(phys);
+                && frames.try_share(phys, size);
             if !refer {
                 data_len += size.bytes() as usize;
             }
@@ -606,7 +606,7 @@ impl Snapshot {
                 b.extend_from_slice(&self.bytes);
                 b
             }
-            _ => self.laid_out(mem, &mut |_| false, false),
+            _ => self.laid_out(mem, &mut |_, _| false, false),
         };
         self.sealed(b, crc)
     }
@@ -641,7 +641,7 @@ impl Snapshot {
     ) -> Vec<u8> {
         let kept = self.export_id();
         tree::set_ids(&mut self.bytes, id.unwrap_or(0), since.unwrap_or(0));
-        let b = self.laid_out(mem, &mut |_| false, since.is_some());
+        let b = self.laid_out(mem, &mut |_, _| false, since.is_some());
         tree::set_ids(&mut self.bytes, id.unwrap_or(kept), 0);
         let b = self.sealed(b, crc);
         if id.is_some() {
@@ -668,7 +668,7 @@ impl Snapshot {
     fn laid_out(
         &self,
         mem: &impl PhysicalMemory,
-        keep: &mut impl FnMut(u64) -> bool,
+        keep: &mut impl FnMut(u64, PageSize) -> bool,
         diff: bool,
     ) -> Vec<u8> {
         let (records, pages) = (self.records(), self.page_count());
@@ -678,7 +678,7 @@ impl Snapshot {
                 let page = self.page(i);
                 let kind = match page.data {
                     _ if diff && self.clean(i) => BASE,
-                    Data::Frame(phys) if keep(phys) => 1,
+                    Data::Frame(phys) if keep(phys, page.size) => 1,
                     _ => 0,
                 };
                 if kind == 0 {
@@ -742,7 +742,7 @@ impl Snapshot {
         &mut self,
         domain: u32,
         mem: &impl PhysicalMemory,
-        keep: &mut impl FnMut(u64) -> bool,
+        keep: &mut impl FnMut(u64, PageSize) -> bool,
     ) {
         self.domain = domain;
         if self.frames == 0 {
@@ -750,12 +750,11 @@ impl Snapshot {
         }
         // Every frame kept (a delta's base pages, which are public): nothing
         // to copy.
-        let refs = (0..self.page_count()).map(|i| self.page(i).data);
-        let mut keeps = refs.filter_map(|d| match d {
-            Data::Frame(phys) => Some(phys),
-            Data::Bytes(_) => None,
-        });
-        if keeps.all(&mut *keep) {
+        let mut pages = (0..self.page_count()).map(|i| self.page(i));
+        if pages.all(|p| match p.data {
+            Data::Frame(phys) => keep(phys, p.size),
+            Data::Bytes(_) => true,
+        }) {
             return;
         }
         let bytes = self.laid_out(mem, keep, false);
@@ -1551,7 +1550,7 @@ impl Snapshot {
         };
         if let Data::Frame(phys) = page.data
             && self.gives
-            && !frames.is_shared(phys)
+            && !frames.is_shared(phys, page.size)
             && frames.adopt(phys, page.size)
         {
             if let Err(e) = pt.map(
@@ -1564,7 +1563,7 @@ impl Snapshot {
             ) {
                 // Not adopted after all: one more reference and its free
                 // give back the count, the snapshot keeping its own.
-                frames.share(phys);
+                frames.share(phys, page.size);
                 frames.free(phys, page.size);
                 return Err(e);
             }
@@ -1574,7 +1573,7 @@ impl Snapshot {
             return Ok(());
         }
         if let Data::Frame(phys) = page.data
-            && frames.try_share(phys)
+            && frames.try_share(phys, page.size)
         {
             let flags = match flags.is_writable() {
                 true => flags | PageFlags::COPY_ON_WRITE,
