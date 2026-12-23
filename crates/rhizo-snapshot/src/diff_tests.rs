@@ -99,7 +99,9 @@ fn named(diff: &[u8]) -> Vec<u8> {
 /// Spec `snapshots`, "Tracked pages" and "Diff saves" (design D1, D2 and
 /// D4 of `diff-save`), on both encodings: a tracked save writes its id and
 /// no clean mark, then marks the writable pages clean, which restore maps
-/// read-only and clean, writable on their first write without a copy.
+/// read-only and clean, writable on their first write without a copy, and
+/// the read-only code page too, which restore maps with the kept mark
+/// (spec "Unchanged read-only pages", change `smaller-diffs`).
 /// The next capture keeps the marks of the pages not written and the id;
 /// a diff of it holds only the page written, names the save it is
 /// relative to, and, its base named by digest, restores what a whole save
@@ -114,14 +116,14 @@ fn tracked_saves_diff<F: EntryFormat>() {
     assert_eq!(tree::ids(&whole[..whole.len() - CHECKSUM]), (7, 0));
     assert_eq!(clean(&file), alloc::vec![false; 6], "no mark in a file");
     assert_eq!(snap.export(&mem, crc32c), whole, "nor in any export");
-    // Pages by address: the code page, read-only and never clean, the
-    // four data pages, the 2 MiB page.
+    // Pages by address: the code page, read-only, the four data pages,
+    // the 2 MiB page.
     assert_eq!(snap.export_id(), 7);
-    assert_eq!(clean(&snap), [false, true, true, true, true, true]);
+    assert_eq!(clean(&snap), [true; 6]);
     let mut r = restored::<F>(&mut snap, &mut mem, &mut frames);
     assert!(r.tracked);
     let shown = leaves::<F>(&r, &mem);
-    assert_eq!(shown[0].1, RX);
+    assert_eq!(shown[0].1, RX | PageFlags::CLEAN, "kept, not writable");
     assert!(shown[1..].iter().all(|l| l.1 == RW | PageFlags::CLEAN));
     // The cell writes its second data page.
     let pt = PageTable::<F>::from_root(r.root);
@@ -140,24 +142,24 @@ fn tracked_saves_diff<F: EntryFormat>() {
     let mut again = capture::<F>(&r, &mut mem, &mut frames);
     // The cell keeps its marks, not the id: whoever saved it holds that.
     assert_eq!(again.export_id(), 0);
-    assert_eq!(clean(&again), [false, true, false, true, true, true]);
+    assert_eq!(clean(&again), [true, true, false, true, true, true]);
     let whole = again.export(&mem, crc32c);
     // A diff without tracking leaves the id and the marks as they were.
     let untracked = again.export_tracked(&mem, crc32c, None, Some(7));
     assert_eq!(tree::ids(&untracked[..untracked.len() - CHECKSUM]), (0, 7));
     assert_eq!(again.export_id(), 0);
-    assert_eq!(clean(&again), [false, true, false, true, true, true]);
+    assert_eq!(clean(&again), [true, true, false, true, true, true]);
     let diff = again.export_tracked(&mem, crc32c, Some(8), Some(7));
     assert_eq!(diff.len(), untracked.len());
-    // The code page and the page written, no other.
-    assert_eq!(diff.len() + (2 << 20) + 3 * 0x1000, whole.len());
+    // The page written, no other.
+    assert_eq!(diff.len() + (2 << 20) + 4 * 0x1000, whole.len());
     assert_eq!(
         Snapshot::from_bytes(diff.clone(), Machine::Aarch64, crc32c).err(),
-        Some(FormatError::BadPage { index: 1 }),
+        Some(FormatError::BadPage { index: 0 }),
         "a diff loads only against its base"
     );
     assert_eq!(again.export_id(), 8);
-    assert_eq!(clean(&again), [false, true, true, true, true, true]);
+    assert_eq!(clean(&again), [true; 6]);
     let named = named(&diff);
     // An id where the digest is: refused.
     let mut both = named[..named.len() - CHECKSUM].to_vec();

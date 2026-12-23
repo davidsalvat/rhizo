@@ -39,7 +39,8 @@ Two pull requests, in this order:
     reports it as clean (`CLEAN` in its flags, without `WRITABLE`), so
     the record's clean bit is set; any other walk ignores it;
   - cleared by every new leaf (`EntryFormat::leaf` is given it only by
-    `restore_page`), and by `with_clean(.., false)`;
+    `restore_page`); `with_clean`, used only on the way to a writable
+    entry, never meets a kept one, which is never writable;
   - kept, with the rest of the word, by the paths that keep `CLEAN`: a
     fork (tables shared, words unchanged), parking (the same words
     back), and `unshare_tables` (words copied).
@@ -151,6 +152,40 @@ Every reader of bits 52 to 58 of an entry, checked:
     If any entry no longer maps its own frame (a fork shared the table
     since), the rest of the clean entries are made writable in place
     instead.
+
+- **The two counts share bits.** The clean faults and `cow-small-pages`'
+  copies are both counted in bits 52 to 58 of the entry above, so either
+  count can be read as the other: a fork between the first clean fault
+  and the `N`th, then copies, add to the same count. The count therefore
+  only says when to look. Mapping whole again is decided by a check of
+  the table itself, whatever the count says:
+  - each of the 512 entries maps frame `page + i * 4 KiB` of the page the
+    first entry belongs to, in order;
+  - each is valid, and writable or clean, with the same flags otherwise;
+  - the page is held by this table alone: its count of references
+    (`is_shared_beyond`) is 512, all of them this table's entries
+    (`own_in_table`);
+  - the table itself is this hierarchy's own: the entry above it is
+    writable and the table frame is not shared. A table that a fork
+    shares is not this hierarchy's to change, even if every frame in it
+    counts 1.
+
+  If any of these fails, nothing is mapped whole. The fault resolves as
+  it would below `N`, and the count is set to full (`COPIES_FULL`), so
+  the table is never checked again. A table a copy was made in has an
+  entry that maps a frame of another page, so it fails the first check.
+  `promote` keeps its own checks, so a count of clean faults read as
+  copies can only make it try and give up, never map wrong memory.
+  - **Hostile test (host, `rhizo-mm`):**
+    1. clean-fault a split page once;
+    2. fork;
+    3. write in the child and in the parent, so each copies;
+    4. take clean faults past `N`.
+
+    Neither hierarchy's mapping ever changes frame for an address it
+    did not write, each reads its own bytes, and every frame goes back
+    at the end. The same test in the kernel then saves both as diffs and
+    compares them rebuilt.
 
   `N` is chosen from a measure before the D1 code leaves draft, not by
   feel. Two cells are measured, each on main and with D1, in time and
