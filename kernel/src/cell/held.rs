@@ -453,11 +453,11 @@ impl Host {
         self.with_handles(|net, _, grants| {
             // Each member's endpoint records, with the endpoint they hold.
             let mut ends: Vec<(usize, usize, u32)> = Vec::new();
-            for (k, (_, snapshot)) in members.iter().enumerate() {
+            for (k, (id, snapshot)) in members.iter().enumerate() {
                 let records = snapshot.sockets();
                 for (i, h) in handles[k].handles.iter().enumerate() {
                     let at = h.socket.and_then(|s| records.get(s as usize));
-                    if let Some((end, ..)) = at.and_then(|r| net.parked_endpoint(r)) {
+                    if let Some((end, ..)) = at.and_then(|r| net.parked_endpoint(r, *id)) {
                         ends.push((k, i, end));
                     }
                 }

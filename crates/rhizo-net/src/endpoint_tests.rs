@@ -271,7 +271,7 @@ fn endpoint_copies_read_closed() {
     assert_eq!(net.endpoint_of(copy), None);
     assert_eq!(net.send_message(copy, b"x", &[]), Err(Error::Pipe));
     assert_eq!(net.take_error(copy), Ok(None), "no reset reported");
-    let r = net.export(y).unwrap();
+    let r = net.export(y, 0).unwrap();
     assert_eq!((r.ty, r.state), (Type::SeqPacket, Saved::Reset));
     let park = r.parked.expect("parked for its cell's resume");
     let mut bytes = Vec::new();
@@ -285,13 +285,13 @@ fn endpoint_copies_read_closed() {
         }),
         ..r.clone()
     };
-    assert_eq!(net.parked_endpoint(&elsewhere), None);
+    assert_eq!(net.parked_endpoint(&elsewhere, 0), None);
     assert_eq!(
-        net.parked_endpoint(&r),
+        net.parked_endpoint(&r, 0),
         Some((b, 2, ALL)),
         "named, still parked"
     );
-    let (back, _) = net.import(&elsewhere, 9).unwrap();
+    let (back, _) = net.adopt(&elsewhere, 0, 9).unwrap();
     let mut hs = [0; H];
     assert_eq!(
         net.recv_message(back, 8, &mut hs, &mut |_| true),
@@ -301,11 +301,11 @@ fn endpoint_copies_read_closed() {
     // sent to it meanwhile; once only.
     net.release(y);
     net.send_message(x, b"meanwhile", &[]).unwrap();
-    let (again, _) = net.import(&r, 9).unwrap();
+    let (again, _) = net.adopt(&r, 0, 9).unwrap();
     assert_eq!(again, y);
     assert_eq!(take(&mut net, y), Ok((b"meanwhile".to_vec(), vec![])));
-    assert_eq!(net.parked_endpoint(&r), None, "taken back");
-    let (twice, _) = net.import(&r, 9).unwrap();
+    assert_eq!(net.parked_endpoint(&r, 0), None, "taken back");
+    let (twice, _) = net.adopt(&r, 0, 9).unwrap();
     assert_ne!(twice, y);
     assert_eq!(
         net.recv_message(twice, 8, &mut hs, &mut |_| true),
@@ -381,7 +381,7 @@ fn inbox_queues_channels_until_accepted() {
     // The inbox of a copy is its own; the one it inherited reads closed.
     let copy = net.fork(inbox, 9).unwrap();
     assert_eq!(net.accept(copy), Err(Error::Invalid));
-    let r = net.export(inbox).unwrap();
+    let r = net.export(inbox, 0).unwrap();
     assert_eq!((r.state, r.parked), (Saved::Reset, None), "never parked");
     // With the cell, the inbox and its waiting channels go.
     let before = net.open();
