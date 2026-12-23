@@ -2785,6 +2785,30 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             )),
         }
     };
+    // MEASURE: the VM's free memory, and the largest memory limit a new root
+    // is admitted with, in MiB.
+    let probe = |what: &str| -> Result {
+        let said = rhizo_run(&["stats"])?.1;
+        let (mut low, mut high) = (0u32, 256u32);
+        while low + 1 < high {
+            let mid = u32::midpoint(low, high);
+            let limit = format!("{mid}M");
+            let (good, out) = rhizo_run(&["run", "idle", "--detach", "--mem", &limit])?;
+            if good {
+                low = mid;
+                let id = out.split("cell ").nth(1).and_then(|r| r.split(' ').next());
+                rhizo_run(&["kill", id.unwrap_or_default()])?;
+            } else {
+                high = mid;
+            }
+        }
+        println!(
+            "MEASURE {} {what}: admits {low} MiB; {}",
+            vmm.id(),
+            said.replace('\n', " ")
+        );
+        Ok(())
+    };
     let must = |cond: bool, what: &str, expected: &str| -> Result {
         if cond {
             Ok(())
@@ -4400,6 +4424,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "an interrupted `rhizo module build` leaves no builder",
                 "status 143, and the last cell killed in `rhizo ps`",
             )?;
+            probe("before numpy")?;
             // TEMPORARY: how long a build of numpy's wheel takes.
             let wheels = target_dir().join("cpython/wheels");
             let numpy = std::fs::read_dir(&wheels).ok().and_then(|d| {
@@ -4445,6 +4470,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                         t0.elapsed(),
                         said.join(" | ")
                     );
+                    probe("after a numpy build")?;
                 }
             }
             // What a package's import may do to its build, the builder being
@@ -4662,6 +4688,9 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "the static agent adds module `python` at its first snippet, and only then",
                 "one child of module `python` after the first message, the same after the second",
             )?;
+            for i in 0..3 {
+                probe(&format!("before /fork 2, look {i}"))?;
+            }
             let forked = step(&mut first, "/fork 2", "[rhizo] forked")?;
             let children: Vec<String> = forked
                 .split_once("into [")
