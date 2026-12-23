@@ -27,6 +27,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(promoted_copies_weigh_no_more, 25),
     ktest_case!(stopped_cells_keep_their_part_of_a_cap),
     ktest_case!(a_run_waits_for_every_set),
+    ktest_case!(shares_without_memory_are_refused, 25),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -869,4 +870,105 @@ fn stopped_cells_keep_their_part_of_a_cap() {
     }
     assert!(host.drop_template(template));
     assert!(host.tree().is_empty());
+}
+
+/// Every frame cells may take, taken, until [`Full::free`].
+struct Full(u64);
+
+impl Full {
+    fn new() -> Self {
+        // The frames are listed in themselves: the heap stays as it is.
+        let mut taken = u64::MAX;
+        while let Some(frame) = memory::alloc_for_cell(1) {
+            DirectMap.write_u64(frame, taken);
+            taken = frame;
+        }
+        Self(taken)
+    }
+
+    fn free(mut self) {
+        while self.0 != u64::MAX {
+            let next = DirectMap.read_u64(self.0);
+            memory::with_frames(|f| f.free_contiguous(self.0, 1));
+            self.0 = next;
+        }
+    }
+}
+
+/// Spec `scheduling`, "A move and a promotion without memory" and "A parent
+/// ends without memory".
+fn shares_without_memory_are_refused() {
+    use rhizo_control::cell::kernel;
+    const CROWD: u32 = 20_000;
+    let mut host = Host::new();
+    let mut files = rhizo_fs::Fs::new();
+    files
+        .put_file(b"/hello", crate::cell::test_image("hello"))
+        .expect("a program in its files");
+    let asker = host
+        .spawn_with_files(
+            crate::cell::test_image("asker"),
+            &[b"asker", b"spawn"],
+            files,
+            true,
+            false,
+        )
+        .expect("spawn asker");
+    let budget = Quota {
+        memory: 48 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(asker, budget, 5), "a budget for children");
+    host.grant_kernel(asker, kernel::ALL)
+        .expect("kernel endpoint");
+    let template = spawn(&mut host, "spin", &[]);
+    assert!(host.freeze(template));
+    let control = rhizo_cap::Rights::CONTROL;
+    host.grant(Actor::Host, asker, template, control, b"tpl")
+        .expect("a control handle on the template");
+    let said = |h: &mut Host, what: &str| {
+        let out = h.output(asker).unwrap_or_default();
+        core::str::from_utf8(out).is_ok_and(|o| o.contains(what))
+    };
+    host.run(|h| said(h, "\nnarrow "));
+    host.crowd(CROWD);
+    let full = Full::new();
+    host.run(|h| said(h, "\ngone "));
+    full.free();
+    assert!(said(&mut host, "\nreparent 12\n"), "a move is refused");
+    assert!(said(&mut host, "\npromote 12\n"), "so is a promotion");
+    host.kill_tree(asker, Actor::Host).expect("ended");
+    host.crowd(0);
+    assert!(host.drop_template(template));
+
+    // The end of a parent, which nothing can refuse, while another family
+    // keeps the weights in use.
+    let family = spawn(&mut host, "spin", &[]);
+    parent(&mut host, family, 1);
+    spinner_under(&mut host, family, child(8, 1 << 60, 0, u32::MAX));
+    let root = spawn(&mut host, "spin", &[]);
+    parent(&mut host, root, 1);
+    // It holds nearly all its parent does: the end frees next to nothing.
+    let kept = Spec {
+        on_parent_end: OnParentEnd::Promote,
+        ..child(19, 1 << 60, 0, u32::MAX)
+    };
+    let kept = spinner_under(&mut host, root, kept);
+    assert!(host.shares_by_weight());
+    host.crowd(CROWD);
+    let full = Full::new();
+    assert!(host.kill(root));
+    assert!(host.tree().get(kept).is_some_and(|n| n.is_root()));
+    assert_eq!(host.charged_ns(kept), None, "still in its old domain");
+    full.free();
+    let end = now_ns() + 10_000_000_000;
+    host.run(|h| h.charged_ns(kept).is_some_and(|ns| ns > 0) || now_ns() > end);
+    assert!(
+        host.charged_ns(kept).is_some_and(|ns| ns > 0),
+        "in its own domain once there is memory"
+    );
+    assert!(host.kill(kept));
+    host.kill_tree(family, Actor::Host).expect("ended");
+    host.crowd(0);
 }

@@ -841,6 +841,11 @@ impl Tree {
         }
     }
 
+    /// Every domain with a cell, by identifier, and how many cells it has.
+    pub fn domains(&self) -> impl Iterator<Item = (u32, usize)> + Clone {
+        self.domains.iter().map(|d| (d.id, d.members as usize))
+    }
+
     /// Every node, by identifier.
     pub fn iter(&self) -> impl Iterator<Item = &Node> {
         self.nodes.iter().filter(|n| n.depth != GONE)

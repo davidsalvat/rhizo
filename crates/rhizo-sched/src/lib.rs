@@ -199,6 +199,8 @@ pub struct Scheduler<T, F = ()> {
     share: F,
     /// Which CPUs each entry may run on (design D17 there); `None`: all.
     sets: Option<Sets>,
+    /// How many entries the queues have [`room`](Self::room) for.
+    room_for: usize,
 }
 
 impl<T: Keyed> Scheduler<T> {
@@ -238,7 +240,7 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     pub fn charge(&mut self, cpu: usize, key: u32, ns: u64, now: u64) {
         self.refresh();
         if self.share.charge(cpu, key, ns, now) {
-            for node in self.share.spent() {
+            while let Some(node) = self.share.spent() {
                 self.hold(node);
             }
         }
@@ -247,22 +249,21 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// Moves the queued entries under `node`'s used-up cap to sleep.
     #[cold]
     fn hold(&mut self, node: u32) {
-        let mut held = Vec::new();
         for cpu in 0..self.queues.len() {
             let mut i = 0;
             while i < self.queues[cpu].len() {
                 let key = self.queues[cpu][i].1;
                 if self.share.under(key, node) {
                     let until = self.share.held(key).unwrap_or(0);
-                    held.extend(self.queues[cpu].remove(i).map(|(_, _, e)| (e, until)));
+                    let entry = self.queues[cpu].remove(i);
                     self.share.dequeued(cpu, key);
+                    if let Some((_, _, entry)) = entry {
+                        self.sleep(entry, until);
+                    }
                 } else {
                     i += 1;
                 }
             }
-        }
-        for (entry, until) in held {
-            self.sleep(entry, until);
         }
     }
 
@@ -283,6 +284,38 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
 }
 
 impl<T: Keyed, F: Share> Scheduler<T, F> {
+    /// Whether there is [`room`](Self::room) for `n` entries already.
+    #[inline(always)]
+    pub fn has_room(&self, n: usize) -> bool {
+        n <= self.room_for
+    }
+
+    /// Room for `n` entries in all, in any one CPU's queue or asleep.
+    pub fn room(&mut self, room: &mut fair::Room, n: usize) {
+        for queue in &mut self.queues {
+            room.deque(queue, n);
+        }
+        room.deque(&mut self.sleeping, n);
+        if n > self.hints.slots.len() {
+            let mut slots = Vec::new();
+            room.vec(&mut slots, (2 * n).next_power_of_two());
+            if room.take && !room.short {
+                slots.resize(
+                    slots.capacity().min((2 * n).next_power_of_two()),
+                    Hint::default(),
+                );
+                self.hints.slots = slots;
+                self.number_again();
+            }
+        }
+        if room.take && !room.short {
+            // The tables grow by doubling: what the least of them holds.
+            let queues = self.queues.iter().map(VecDeque::capacity);
+            let least = queues.chain([self.sleeping.capacity(), self.hints.slots.len()]);
+            self.room_for = least.min().unwrap_or(n);
+        }
+    }
+
     fn with(cpus: usize) -> Self {
         let cpus = cpus.max(1);
         Self {
@@ -295,6 +328,7 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             deadlines: BTreeSet::new(),
             share: F::new(cpus),
             sets: None,
+            room_for: 0,
         }
     }
 
@@ -304,21 +338,19 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// when it is put back.
     pub fn set_sets(&mut self, sets: Option<Sets>) {
         self.sets = sets;
-        let mut moved = Vec::new();
         for cpu in 0..self.queues.len() {
             let mut i = 0;
             while i < self.queues[cpu].len() {
                 let key = self.queues[cpu][i].1;
                 if self.allowed(key) & 1 << cpu == 0 {
-                    moved.extend(self.queues[cpu].remove(i));
+                    if let Some((_, key, entry)) = self.queues[cpu].remove(i) {
+                        let to = self.shortest_in(self.allowed(key));
+                        self.queue(to, key, entry);
+                    }
                 } else {
                     i += 1;
                 }
             }
-        }
-        for (_, key, entry) in moved {
-            let to = self.shortest_in(self.allowed(key));
-            self.queue(to, key, entry);
         }
         self.relearn();
     }
@@ -577,8 +609,10 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// slots as sleepers or more.
     #[cold]
     fn number_again(&mut self) {
-        let slots = (2 * self.sleeping.len()).next_power_of_two();
-        self.hints.slots = alloc::vec![Hint::default(); slots.max(self.hints.slots.len())];
+        if self.sleeping.len() > self.hints.slots.len() {
+            let slots = (2 * self.sleeping.len()).next_power_of_two();
+            self.hints.slots = alloc::vec![Hint::default(); slots];
+        }
         for (e, order) in self.sleeping.iter_mut().zip(0..) {
             e.1 = order;
             self.hints.set(e.2, e.0, order);
