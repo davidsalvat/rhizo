@@ -825,7 +825,9 @@ Task 2.5:
 - The random-calls test with handlers is the fuzzer's `handlers` mode
   (`syscall_fuzzer_with_handlers`). It sends signals with the calls
   that do so, but `SIGKILL` and `SIGSTOP` are made `SIGUSR1`, and it
-  leaves out `rt_sigaction`, which could take a handler away.
+  leaves out `rt_sigaction`, which could take a handler away. Every
+  other such call is aimed at the fuzzer itself: on x86_64 none of the
+  random targets the seed gives named it, so no handler ran.
 - The storm's child finds all 29 standard signals a cell may block.
   Linux gives 28 for the same program: there a stop signal sent after
   `SIGCONT` discards the pending `SIGCONT`, and one `SIGCONT` discards

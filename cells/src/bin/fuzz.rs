@@ -12,7 +12,9 @@
 //! installs a handler for every signal it may catch, and then also makes
 //! the calls that send signals, to itself or anyone: only `SIGKILL` and
 //! `SIGSTOP` are made `SIGUSR1`, and `rt_sigaction`, which could take a
-//! handler away, stays out. It checks that a handler ran.
+//! handler away, stays out. Every other such call is aimed at itself (its
+//! number as process and thread), as random targets seldom name it. It
+//! checks that a handler ran.
 #![no_std]
 #![no_main]
 
@@ -167,6 +169,7 @@ fn main() -> i32 {
     if handlers {
         install_handlers();
     }
+    let me = syscall(nr::GETPID, [0; 6]) as usize;
     let mut rng = Rng(0x0005_eed0_fa11_ce11);
     for _ in 0..CALLS {
         let number = match rng.below(10) {
@@ -194,10 +197,16 @@ fn main() -> i32 {
             a[1] = a[1].min(SCRATCH_LEN);
         }
         // A signal that no handler takes becomes one that a handler does.
-        if let Some(&(_, at)) = send.filter(|_| handlers)
-            && [SIGKILL, SIGSTOP].contains(&(a[at] as u32 as usize))
-        {
-            a[at] = SIGUSR1;
+        if let Some(&(_, at)) = send.filter(|_| handlers) {
+            if [SIGKILL, SIGSTOP].contains(&(a[at] as u32 as usize)) {
+                a[at] = SIGUSR1;
+            }
+            if rng.below(2) == 0 {
+                a[0] = me;
+                if at == 2 {
+                    a[1] = me; // tgkill, rt_tgsigqueueinfo: process, thread
+                }
+            }
         }
         let r = syscall(number, a);
         if r < -4095 {
