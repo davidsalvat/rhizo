@@ -262,10 +262,12 @@ pub(super) fn run_slice(
                 Trap::Fault(fault)
                     if fault.missing_page().is_some_and(|addr| {
                         sharing(live.shares, || {
-                            grow_stack(&pt, &mut cell_frames(&live.frames), addr)
+                            let frames = &mut cell_frames(&live.frames);
+                            grow_stack(&pt, &mut CellTlb::new(None), frames, addr)
                         })
                     }) =>
                 {
+                    live.clean = flushed_by_kernel_on(cpu);
                     continue;
                 }
                 Trap::Fault(fault)

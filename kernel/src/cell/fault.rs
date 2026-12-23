@@ -67,7 +67,7 @@ impl Pager<Format, DirectMap> for CellPager<'_, '_> {
             return true;
         }
         (write && resolve_write(pt, self.1, addr))
-            || grow_stack(pt, &mut cell_frames(self.2), addr)
+            || grow_stack(pt, self.1, &mut cell_frames(self.2), addr)
             || wx_page_in(&self.0.wx, self.1, self.2, pt, addr, write)
     }
 
@@ -104,7 +104,7 @@ fn wx_page_in(
         return true;
     }
     let (mem, frames) = (&mut DirectMap, &mut cell_frames(meter));
-    may_take(meter, FRAME_SIZE) && space::back_wx(pt, mem, &mut CpuTlb, frames, wx, addr)
+    may_take(meter, FRAME_SIZE) && space::back_wx(pt, mem, tlb, frames, wx, addr)
 }
 
 /// The instruction at `pc` in the cell with tables `pt`, if it is mapped
@@ -118,14 +118,18 @@ pub(super) fn instruction(pt: &PageTable<Format>, pc: u64) -> Option<u32> {
 /// Grows the stack of the cell with tables `pt` to cover `addr` (design D5
 /// of `add-cpython`), if memory allows. Its tables may be shared with a
 /// fork's: callers hold [`SHARING`] when the cell shares (design D3 of
-/// `lazy-cell-stack`).
-pub(super) fn grow_stack(pt: &PageTable<Format>, frames: &mut impl Frames, addr: u64) -> bool {
+/// `lazy-cell-stack`), and `tlb` flushes those it replaced.
+pub(super) fn grow_stack(
+    pt: &PageTable<Format>,
+    tlb: &mut CellTlb<'_>,
+    frames: &mut impl Frames,
+    addr: u64,
+) -> bool {
     let _p = cost::scope(Part::Fault);
     let room = frames
         .metered()
         .is_some_and(|(used, limit)| limit < Quota::NONE.frames() && used < limit);
-    (room || cells_may_take(FRAME_SIZE))
-        && space::grow_stack(pt, &mut DirectMap, &mut CpuTlb, frames, addr)
+    (room || cells_may_take(FRAME_SIZE)) && space::grow_stack(pt, &mut DirectMap, tlb, frames, addr)
 }
 
 /// Resolves a write refused because the page is shared (copy-on-write).
@@ -162,14 +166,19 @@ pub(super) fn resolve_write_wx(pt: &PageTable<Format>, tlb: &mut CellTlb<'_>, ad
 /// Backs the page of `live`'s write-or-execute ranges holding `addr` with
 /// a zeroed page, writing, if it is not mapped and memory and the cell's
 /// quota allow (design D5 of `node-jit`).
-pub(super) fn back_wx(live: &Live, pt: &PageTable<Format>, addr: u64) -> bool {
+pub(super) fn back_wx(
+    live: &Live,
+    pt: &PageTable<Format>,
+    tlb: &mut CellTlb<'_>,
+    addr: u64,
+) -> bool {
     let _p = cost::scope(Part::Fault);
     let (mem, frames) = (&mut DirectMap, &mut cell_frames(&live.frames));
     let wx = &live.demand.wx;
     wx.contains(addr)
         && may_take(&live.frames, FRAME_SIZE)
         && sharing(live.shares, || {
-            space::back_wx(pt, mem, &mut CpuTlb, frames, wx, addr)
+            space::back_wx(pt, mem, tlb, frames, wx, addr)
         })
 }
 
@@ -186,26 +195,21 @@ pub(super) fn wx_fault(
     cpu: usize,
     fault: &UserFault,
 ) -> bool {
-    if fault
-        .missing_page()
-        .is_some_and(|addr| back_wx(live, pt, addr))
-    {
-        return true;
-    }
+    let mut tlb = CellTlb::new(None);
     let pc = live.cell.regs().pc;
-    let resolved = fault.exec_denied().is_some_and(|addr| {
-        sharing(live.shares, || {
-            resolve_exec(pt, &mut CellTlb::new(None), addr)
-        })
-    }) || fault.write_denied().is_some_and(|addr| {
-        !writes_own_code(pt, pc, addr)
-            && sharing(live.shares, || {
-                resolve_write_wx(pt, &mut CellTlb::new(None), addr)
-            })
-    });
-    if resolved {
-        live.clean = flushed_by_kernel_on(cpu);
-    }
+    let resolved = fault
+        .missing_page()
+        .is_some_and(|addr| back_wx(live, pt, &mut tlb, addr))
+        || fault
+            .exec_denied()
+            .is_some_and(|addr| sharing(live.shares, || resolve_exec(pt, &mut tlb, addr)))
+        || fault.write_denied().is_some_and(|addr| {
+            !writes_own_code(pt, pc, addr)
+                && sharing(live.shares, || resolve_write_wx(pt, &mut tlb, addr))
+        });
+    // Whatever came of it: a stack that could not grow, or a write refused
+    // as copy-on-write, may have replaced a table before it came here.
+    live.clean = flushed_by_kernel_on(cpu);
     resolved
 }
 
@@ -216,10 +220,11 @@ pub(super) fn wx_fault(
 /// Returns `false` for any other page.
 pub(super) fn resolve_exec(pt: &PageTable<Format>, tlb: &mut CellTlb<'_>, addr: u64) -> bool {
     let _p = cost::scope(Part::Fault);
-    if pt.resolve_exec(&mut DirectMap, &mut KernelFrames, addr) != Ok(true) {
+    let resolved = pt.resolve_exec(&mut DirectMap, &mut KernelFrames, addr) == Ok(true);
+    tlb.flush_page(addr);
+    if !resolved {
         return false;
     }
-    tlb.flush_page(addr);
     if let Some(t) = pt.translate(&DirectMap, addr) {
         let size = t.size.bytes();
         user::sync_code(DirectMap::virt(t.phys & !(size - 1)), size);
