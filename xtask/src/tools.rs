@@ -184,9 +184,9 @@ pub struct LlamaServer {
 }
 
 impl LlamaServer {
-    /// Starts the pinned `llama-server` on `model` (one slot, a
-    /// 1024-token context) and waits until it serves.
-    pub fn start(model: &Path) -> Result<Self> {
+    /// Starts the pinned `llama-server` on `model` with `slots` slots of
+    /// 1024 tokens and the arguments `more`, and waits until it serves.
+    pub fn start(model: &Path, slots: u32, more: &[&str]) -> Result<Self> {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())
             .map_err(|e| format!("no free port: {e}"))?
@@ -198,7 +198,9 @@ impl LlamaServer {
             .arg("-m")
             .arg(model)
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-            .args(["-c", "1024", "-np", "1", "-t", "2", "--no-webui"])
+            .args(["-c", &(1024 * slots).to_string()])
+            .args(["-np", &slots.to_string(), "-t", "2", "--no-webui"])
+            .args(more)
             .stdout(out)
             .stderr(err)
             .spawn()
