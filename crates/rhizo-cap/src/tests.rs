@@ -237,9 +237,6 @@ fn promotion_moves_the_reservation() {
     t.check().unwrap();
 }
 
-/// Design D4, roots and admission: only roots with a memory limit count,
-/// with their socket limits and descendant charges; promotion by a parent
-/// moves a reservation, the host's adds one.
 /// Roots without a memory limit take the room the kernel's table has left
 /// beside the reservations, copies all or none; reserved roots and the
 /// cells under them are not counted, and a root changes sides with its
@@ -271,6 +268,9 @@ fn roots_without_a_reservation_fit_the_room() {
     t.check().unwrap();
 }
 
+/// Design D4, roots and admission: only roots with a memory limit count,
+/// with their socket limits and descendant charges; promotion by a parent
+/// moves a reservation, the host's adds one.
 #[test]
 fn reserved_roots_add_up() {
     let mut t = Tree::new();
