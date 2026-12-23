@@ -427,9 +427,8 @@ impl Host {
             live.frames.bring(rhizo_abi::files_hold(&live.fs));
         }
         // So are its tables, unless it shares them (`bound-file-copies`).
-        let tables = live.fs.count_tables();
-        if tables != 0 {
-            live.frames.bring(tables);
+        if !live.fs.is_shared() {
+            live.frames.bring(live.fs.count_tables());
         }
         if live.frames.limit() < Quota::NONE.frames() {
             live.frames.expect(lazy.needs());
