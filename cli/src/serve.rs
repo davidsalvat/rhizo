@@ -48,7 +48,10 @@ pub fn vmm_of(up: &Up) -> Result<Vmm, String> {
 pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
     xtask::arch::select(up.arch);
     let vmm = vmm_of(up)?;
-    let opts = xtask::control::run_options(up.accel, up.cpus, up.memory_mib);
+    let opts = xtask::vmm::RunOptions {
+        broker: up.accelerator.is_some(),
+        ..xtask::control::run_options(up.accel, up.cpus, up.memory_mib)
+    };
     let mut console = File::create(dir.console())
         .map_err(|e| format!("cannot create {}: {e}", dir.console().display()))?;
     let t0 = Instant::now();

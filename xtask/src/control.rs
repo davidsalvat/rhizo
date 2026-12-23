@@ -348,6 +348,7 @@ pub fn run_options(accel: Accel, cpus: u32, memory_mib: u32) -> RunOptions {
         shard: None,
         selfcheck: None,
         control: true,
+        broker: false,
         vsock: None,
     }
 }
@@ -1680,6 +1681,52 @@ fn strangers_are_refused(vmm: Vmm, accel: Accel, kernel: &Path, reproduce: &str)
     Ok(())
 }
 
+/// What the background server of the VM in `state` started beside its own
+/// threads: TCP listeners of its own, children, and builds, which its log
+/// tells of.
+fn server_starts(state: &Path) -> Result<String> {
+    let read = |path: &Path| {
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    };
+    let info = read(&state.join("state"))?;
+    let pid = info.lines().find_map(|l| l.strip_prefix("pid="));
+    let proc = Path::new("/proc").join(pid.ok_or("the state names no server")?);
+    let mut sockets = Vec::new();
+    let fds = std::fs::read_dir(proc.join("fd")).map_err(|e| e.to_string())?;
+    for fd in fds.flatten() {
+        let to = std::fs::read_link(fd.path()).unwrap_or_default();
+        let inode = to.to_str().and_then(|t| t.strip_prefix("socket:["));
+        sockets.extend(inode.map(|i| i.trim_end_matches(']').to_string()));
+    }
+    // Fields 4 and 10: the state (0A: listening) and the inode.
+    let listeners = read(Path::new("/proc/net/tcp"))?
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .filter(|f| {
+            f.get(3) == Some(&"0A") && f.get(9).is_some_and(|i| sockets.contains(&i.to_string()))
+        })
+        .count();
+    let mut children = 0;
+    for task in std::fs::read_dir(proc.join("task"))
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        children += read(&task.path().join("children"))?
+            .split_whitespace()
+            .count();
+    }
+    let built = read(&state.join("server.log"))?.contains("Finished `");
+    Ok(format!(
+        "{}, {children} child{}, {}",
+        match listeners {
+            0 => "no listener".into(),
+            n => format!("{n} listeners"),
+        },
+        if children == 1 { "" } else { "ren" },
+        if built { "cargo ran" } else { "nothing built" }
+    ))
+}
+
 /// Builds the `rhizo` tool (debug) and returns its path.
 pub fn build_rhizo() -> Result<PathBuf> {
     crate::cargo(&["build", "-p", "rhizo-cli", "--bin", "rhizo"])?;
@@ -2731,17 +2778,14 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         .ok_or_else(|| format!("`rhizo proxy` names no index: {started}"))?;
     let (proxy_port, token) = (proxy_port.to_string(), token.to_string());
     let index = format!("{bind}:{proxy_port}");
+    let up_with = |options: &[&str]| {
+        let mut args = vec!["up", "--vmm", vmm.id(), "--arch", arch::current().id()];
+        args.extend(["--accel", accel.id(), "--kernel", &kernel_path]);
+        args.extend(options);
+        ok(&args)
+    };
     let up = || {
-        ok(&[
-            "up",
-            "--vmm",
-            vmm.id(),
-            "--arch",
-            arch::current().id(),
-            "--accel",
-            accel.id(),
-            "--kernel",
-            &kernel_path,
+        up_with(&[
             "--model",
             &model,
             "--accelerator",
@@ -4491,6 +4535,15 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         stack.is_some_and(|(used, size)| size - used >= STACK_MARGIN),
         &format!("the control kernel's stack keeps {STACK_MARGIN} bytes unused"),
         &format!("`kernel stack: N of M bytes used` with M - N >= {STACK_MARGIN} in `console.log`"),
+    )?;
+    // A plain `rhizo up`, as a user's: its VMM alone on the host.
+    up_with(&[])?;
+    let started = server_starts(&state);
+    ok(&["down"])?;
+    must(
+        started.as_deref() == Ok("no listener, 1 child, nothing built"),
+        &format!("`rhizo up` starts its VMM and nothing else (it started: {started:?})"),
+        "no listener, 1 child, nothing built",
     )?;
     let mut left: Vec<String> = std::fs::read_dir(&state)
         .map_err(|e| format!("cannot read {}: {e}", state.display()))?
