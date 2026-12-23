@@ -15,6 +15,7 @@ mod build;
 mod chat;
 mod client;
 mod floor;
+mod hostcheck;
 mod keys;
 mod module;
 mod module_cmd;
@@ -24,6 +25,7 @@ mod private;
 mod proxy;
 mod review;
 mod scope;
+mod screen;
 mod serve;
 mod state;
 mod tree;
@@ -36,7 +38,7 @@ use client::{Client, Reply, duration};
 use rhizo_control::{Body, Message, Placement, Request, Rule, Run, State};
 use rhizo_snapshot::ChainError;
 use state::{Dir, Info};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 use xtask::vmm::Vmm;
@@ -360,7 +362,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("rhizo: {}", shown_lines(e.as_bytes()));
+            screen::fail(&e);
             ExitCode::FAILURE
         }
     }
@@ -430,6 +432,7 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
     // What a server that did not end cleanly left.
     dir.clean();
     dir.create()?;
+    check_host(dir, up, std::path::Path::new("/"))?;
     xtask::arch::select(up.arch);
     let vmm = serve::vmm_of(up)?;
     if let Some(reason) = vmm.unavailable_reason(up.accel) {
@@ -483,7 +486,7 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
     if up.accelerator.is_some()
         && let Err(e) = register_fake(dir)
     {
-        eprintln!("rhizo: {}", shown_lines(e.as_bytes()));
+        screen::fail(&e);
     }
     println!(
         "rhizo is up: {} ({}), {} MiB, {} CPU{}, kernel answering {} ms after launch; \
@@ -497,6 +500,23 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         duration(reply.round_trip.as_nanos() as u64),
         dir.0.display()
     );
+    Ok(())
+}
+
+/// Checks the host whose `/sys` and `/proc` are under `root`, records what
+/// it found in the audit log, and says it: an error under `--production`,
+/// for a host unfit for it (design D2 of `contain-speculation`).
+fn check_host(dir: &Dir, up: &args::Up, root: &std::path::Path) -> Result<(), String> {
+    let found = hostcheck::check(root, up.pin);
+    let record = hostcheck::record(&found, up.production);
+    let log = audit::dir(&dir.0);
+    audit::append_host(&log, &record)?;
+    for warning in hostcheck::warnings(&found, up.production, &log) {
+        eprintln!("rhizo: warning: {warning}");
+    }
+    if hostcheck::refuses(&found, up.production) {
+        return Err("this host is not fit for --production (see above); no VM was started".into());
+    }
     Ok(())
 }
 
@@ -804,7 +824,7 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
         return Err(format!("unexpected reply {:?}", reply.body));
     };
     give_budgets(&mut client, id, &place, asked)?;
-    println!("[rhizo] cell {id} started in {}", reply.timing());
+    screen::say(&format!("cell {id} started in {}", reply.timing()));
     if run.detach {
         return Ok(());
     }
@@ -849,21 +869,19 @@ fn attach_to(client: &mut Client, id: u32, watch: Option<u32>) -> Result<(), Str
         Some(w) => w,
         None => client.send(&Request::Output(id))?,
     };
-    let mut out = std::io::stdout();
+    let mut out = screen::Screen::new(std::io::stdout(), screen::stdout());
     loop {
         match client.next()? {
-            (w, Message::Output { data, .. }) if w == watch => {
-                let _ = out.write_all(&data);
-                let _ = out.flush();
-            }
+            (w, Message::Output { data, .. }) if w == watch => out.show(&data),
             (w, Message::Ended { state, signal, .. }) if w == watch => {
-                match signal {
+                let end = match signal {
                     Some(sig) => match args::signal_name(sig) {
-                        Some(name) => println!("[rhizo] cell {id} killed by signal {sig} ({name})"),
-                        None => println!("[rhizo] cell {id} killed by signal {sig}"),
+                        Some(name) => format!("killed by signal {sig} ({name})"),
+                        None => format!("killed by signal {sig}"),
                     },
-                    None => println!("[rhizo] cell {id} {}", describe(state)),
-                }
+                    None => describe(state),
+                };
+                out.end(&format!("cell {id} {end}"));
                 return Ok(());
             }
             (w, Message::Failed { error, .. }) if w == watch => {
@@ -1459,6 +1477,36 @@ mod tests {
         // It goes on, to a kernel that is not there (or a VMM).
         let e = up_again();
         assert!(!e.contains("already up"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir.0);
+    }
+
+    /// A host that cannot be read is unfit: `--production` starts nothing,
+    /// without it `up` goes on, and the log holds both checks.
+    #[test]
+    fn production_refuses_an_unfit_host() {
+        use super::*;
+        let dir = Dir(std::env::temp_dir().join(format!("rhizo-unfit-{}", std::process::id())));
+        dir.create().unwrap();
+        let nothing = std::path::Path::new("/nonexistent");
+        let mut results = Vec::new();
+        for words in [&["up"][..], &["up", "--production"]] {
+            let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            let Command::Up(up) = args::parse(&words).unwrap().command else {
+                panic!("not `up`");
+            };
+            results.push(check_host(&dir, &up, nothing));
+        }
+        assert_eq!(results[0], Ok(()));
+        assert!(
+            results[1]
+                .as_ref()
+                .is_err_and(|e| e.contains("--production"))
+        );
+        let log = audit::dir(&dir.0);
+        audit::verify(&log).expect("chained");
+        let filter = audit::Filter::default();
+        let (lines, _) = audit::tail(&log, &filter, Default::default()).unwrap();
+        assert_eq!(lines.iter().filter(|l| l.contains("host-check")).count(), 2);
         let _ = std::fs::remove_dir_all(&dir.0);
     }
 

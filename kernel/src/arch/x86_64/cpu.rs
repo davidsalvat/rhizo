@@ -518,7 +518,7 @@ pub(super) fn init_cpu(double_fault_stack: u64, trap_stack: u64) {
     }
 }
 
-const EFER: u32 = 0xC000_0080;
+pub(super) const EFER: u32 = 0xC000_0080;
 const STAR: u32 = 0xC000_0081;
 const LSTAR: u32 = 0xC000_0082;
 const SFMASK: u32 = 0xC000_0084;

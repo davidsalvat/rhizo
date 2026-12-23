@@ -38,11 +38,20 @@ fn capture<F: EntryFormat>(
     mem: &mut FakePhysicalMemory,
     frames: &mut CountingFrames,
 ) -> Snapshot {
+    capture_with::<F>(c, &WxRanges::default(), mem, frames)
+}
+
+fn capture_with<F: EntryFormat>(
+    c: &Cell,
+    wx: &WxRanges,
+    mem: &mut FakePhysicalMemory,
+    frames: &mut CountingFrames,
+) -> Snapshot {
     Snapshot::capture::<F>(
         Machine::Aarch64,
         c,
         &[],
-        &WxRanges::default(),
+        wx,
         &Fs::new(),
         &[],
         &Handles::default(),
@@ -349,6 +358,55 @@ fn tracked_saves_diff_aarch64() {
 #[test]
 fn tracked_saves_diff_x86_64() {
     tracked_saves_diff::<X86_64>();
+}
+
+/// Spec `snapshots`, "A saved page marked to be wiped" (change
+/// `wiped-pages-are-never-clean`), on both encodings and page sizes: a
+/// page saved with tracking, then marked `MADV_WIPEONFORK` and not
+/// written, reads zeros from the diff rebuilt against that save, as from a
+/// whole save of the same snapshot; the pages not marked are still the
+/// base's.
+fn a_page_wiped_after_a_tracked_save_reads_zeros<F: EntryFormat>(at: u64, size: u64) {
+    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(4096));
+    let c = cell::<F>(&mut mem, &mut frames);
+    let pt = PageTable::<F>::from_root(c.root);
+    rhizo_cell::memory::copy_to(&pt, &mut mem, at, b"secret").unwrap();
+    let mut snap = capture::<F>(&c, &mut mem, &mut frames);
+    let first = snap.export_tracked(&mem, crc32c, Some(7), None);
+    let r = restored::<F>(&mut snap, &mut mem, &mut frames);
+    let mut wx = WxRanges::default();
+    wx.wipe(at, at + size).unwrap();
+    let mut snap = capture_with::<F>(&r, &wx, &mut mem, &mut frames);
+    let whole = snap.export(&mem, crc32c);
+    let diff = snap.export_tracked(&mem, crc32c, Some(8), Some(7));
+    let left_out = whole.len() - diff.len();
+    let diff = name_base(&diff, &DIGEST, crc32c).unwrap();
+    for file in [whole, rebuild(&diff, &first, crc32c).unwrap()] {
+        let mut loaded = Snapshot::from_bytes(file, Machine::Aarch64, crc32c).unwrap();
+        let l = restored::<F>(&mut loaded, &mut mem, &mut frames);
+        let mut seen = alloc::vec![1; size as usize];
+        let pt = PageTable::<F>::from_root(l.root);
+        rhizo_cell::memory::copy_from(&pt, &mem, at, &mut seen).unwrap();
+        assert!(
+            seen.iter().all(|&b| b == 0),
+            "{at:#x} holds {:?}",
+            &seen[..6]
+        );
+    }
+    let others = (2 << 20) + 5 * 0x1000 - size as usize;
+    assert_eq!(left_out, others, "every other page is the base's");
+}
+
+#[test]
+fn a_small_page_wiped_after_a_tracked_save_reads_zeros() {
+    a_page_wiped_after_a_tracked_save_reads_zeros::<Aarch64>(DATA, 0x1000);
+    a_page_wiped_after_a_tracked_save_reads_zeros::<X86_64>(DATA, 0x1000);
+}
+
+#[test]
+fn a_large_page_wiped_after_a_tracked_save_reads_zeros() {
+    a_page_wiped_after_a_tracked_save_reads_zeros::<Aarch64>(BIG, 2 << 20);
+    a_page_wiped_after_a_tracked_save_reads_zeros::<X86_64>(BIG, 2 << 20);
 }
 
 /// Spec `snapshots`, "Untracked cells": a cell never saved with tracking
