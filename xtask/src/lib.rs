@@ -508,8 +508,9 @@ fn cmd_test(args: &RunArgs) -> Result {
     // self-check, chosen at boot (change `fewer-kernel-builds`).
     let self_checks: Vec<&SelfCheck> = SELF_CHECKS.iter().filter(|c| args.wants(c.step)).collect();
     // Only QEMU hides a feature of the CPU.
-    let no_smap =
-        arch::current() == arch::Arch::X86_64 && !args.vmm.requires_kvm() && args.wants("ktest-no-smap");
+    let no_smap = arch::current() == arch::Arch::X86_64
+        && !args.vmm.requires_kvm()
+        && args.wants("ktest-no-smap");
     let ktest_kernel =
         if args.wants("ktest") || args.wants("ktest-smp") || no_smap || !self_checks.is_empty() {
             Some(keep_kernel(
