@@ -18,6 +18,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(an_ended_cell_is_charged),
     ktest_case!(exclusive_sets_hold, 25),
     ktest_case!(reparented_root_takes_its_set, 25),
+    ktest_case!(a_run_waits_for_every_set),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -428,4 +429,25 @@ fn reparented_root_takes_its_set() {
         );
     }
     assert!(host.tree().is_empty());
+}
+
+/// A run ends only once no cell can ever run again: a cell alone in the
+/// host, on a CPU of its own, sleeps, and whichever CPU finds it due, the
+/// run waits until it ends. The boot CPU stepping alone, which may not run
+/// it, does not wait for it.
+fn a_run_waits_for_every_set() {
+    let cpus = crate::smp::count();
+    let mut host = Host::new();
+    for round in 0..100 {
+        let cell = spawn(&mut host, "sleeper", &[b"1"]);
+        if cpus >= 3 {
+            host.reparent_on(cell, HOST, 1 << (cpus - 1), Actor::Host)
+                .expect("its set");
+            for _ in 0..round % 4 {
+                assert!(host.step(), "still live");
+            }
+        }
+        host.run(|_| false);
+        assert_eq!(ended(&host, cell).0, Ending::Exit(0));
+    }
 }

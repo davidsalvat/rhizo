@@ -792,24 +792,40 @@ impl Snapshot {
         self.frames > 0
     }
 
-    /// The bytes decoding `file`, an exported snapshot, copies besides
-    /// the file, one copy at a time: its files section (checked, then
-    /// restored; [`Fs::decode_room`]), or all of it when it must be
-    /// upgraded first (the upgrade moves it) and that is more, and nothing
-    /// for bytes [`from_bytes`](Self::from_bytes) refuses before copying.
+    /// The bytes decoding `file`, an exported snapshot, takes besides the
+    /// file, one copy at a time (checked, then restored): its files
+    /// ([`Fs::decode_room`]), sockets, handles and tree sections, threads
+    /// and ranges; or all of it when it must be upgraded first (the upgrade
+    /// moves it) and that is more; and nothing for bytes
+    /// [`from_bytes`](Self::from_bytes) refuses before that.
     pub fn decode_room(file: &[u8]) -> u64 {
         if file.len() < HEADER + STATE + CHECKSUM || &file[..8] != MAGIC {
             return 0;
         }
-        let files = || {
-            let bytes = &file[..file.len() - CHECKSUM];
-            let at = section_after(bytes, 0).ok()? + 8;
-            let len = u64_at(bytes.get(..at)?, at - 8).min((bytes.len() - at) as u64);
-            Some(Fs::decode_room(&bytes[at..at + len as usize]))
+        let bytes = &file[..file.len() - CHECKSUM];
+        let sections = || {
+            let mut at = section_after(bytes, 0).ok()?;
+            let threads = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as u64;
+            let ranges = u16::from_le_bytes([bytes[14], bytes[15]]) as u64;
+            // A number and a place for each thread, and the ranges.
+            let mut room = 16 * threads + 2 * RANGE as u64 * ranges;
+            let rooms: [fn(&[u8]) -> u64; 4] = [
+                Fs::decode_room,
+                rhizo_net::records_room,
+                handles::decode_room,
+                tree::decode_room,
+            ];
+            for of in rooms {
+                let rest = bytes.get(at + 8..)?;
+                let section = rest.get(..usize::try_from(u64_at(bytes, at)).ok()?)?;
+                room += of(section);
+                at += 8 + section.len();
+            }
+            Some(room)
         };
         match u32::from_le_bytes([file[8], file[9], file[10], file[11]]) {
-            VERSION => files().unwrap_or(0),
-            PREVIOUS => files().unwrap_or(0).max(file.len() as u64),
+            VERSION => sections().unwrap_or(0),
+            PREVIOUS => sections().unwrap_or(0).max(file.len() as u64),
             _ => 0,
         }
     }
