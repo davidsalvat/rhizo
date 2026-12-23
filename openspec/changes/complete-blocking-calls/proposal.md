@@ -24,7 +24,7 @@ review of the calls a hostile cell controls:
   blocking write to a pipe or stream socket goes on until all is written; a
   long console write gives up the CPU every 64 KiB and goes on.
 - `futex` gains `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE`.
-- Snapshots carry the count (one format version).
+- Snapshots carry the count, as `add-volumes` made them do (format 20).
 
 ### Out of scope
 
