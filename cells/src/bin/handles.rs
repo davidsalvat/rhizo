@@ -36,6 +36,7 @@
 //!   the reply, or `old eof` then `new M` of the reply to `new` on a new
 //!   channel to `tool`; then reads its own channel's message and prints
 //!   `inner M`;
+//! - `sockets N`: opens `N` sockets, prints `open` and waits;
 //! - `tool`: accepts a channel, answers one message `M` with `re:M`,
 //!   accepts a second, answers one on it, then one more on the first, and
 //!   prints `served`;
@@ -905,6 +906,14 @@ fn run(at: usize) -> i32 {
         }
         Some(b"agent") => agent(),
         Some(b"tool") => tool(),
+        Some(b"sockets") => {
+            for _ in 0..number(label) {
+                let s = syscall(nr::SOCKET, [AF_UNIX, SOCK_SEQPACKET, 0, 0, 0, 0]);
+                check(s >= 0, "socket");
+            }
+            print(b"open\n");
+            wait();
+        }
         Some(b"send") => send(label),
         Some(b"answer") => answer(),
         Some(b"talk") => talk(label),
