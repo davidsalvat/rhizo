@@ -117,7 +117,8 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
                     continue;
                 };
                 let relay = Arc::clone(&relay);
-                thread::spawn(move || relay.client(stream));
+                // Without a thread to give it, the connection closes.
+                let _ = thread::Builder::new().spawn(move || relay.client(stream));
             }
         });
     }
@@ -302,7 +303,7 @@ mod tests {
     /// A client that watches [`CELL`], as the kernel accepted.
     fn attach(relay: &Arc<Relay>, requests: &Receiver<Frame>) -> (UnixStream, u32) {
         let (mut client, id) = ask(relay, requests, &Request::Output(CELL));
-        relay.back(&frame(&done(), id));
+        without_waiting(relay, vec![frame(&done(), id)]);
         assert_eq!(read(&mut client), done());
         (client, id)
     }
@@ -348,16 +349,23 @@ mod tests {
         }
     }
 
-    /// Runs `send`, which must not wait for a client to read.
-    fn without_waiting(send: impl FnOnce() + Send + 'static) {
+    /// Gives the relay `frames`, for which it must not wait for a client to
+    /// read. The frames are made before the time counts.
+    fn without_waiting(relay: &Arc<Relay>, frames: Vec<Frame>) {
+        let relay = Arc::clone(relay);
         let (tx, finished) = channel();
         thread::spawn(move || {
-            send();
+            frames.iter().for_each(|f| relay.back(f));
             let _ = tx.send(());
         });
         finished
             .recv_timeout(SOON)
             .expect("the relay waited for a client that does not read");
+    }
+
+    /// The first `n` pieces of output for `watch`.
+    fn pieces(n: usize, watch: u32) -> Vec<Frame> {
+        (0..n).map(|i| frame(&piece(i), watch)).collect()
     }
 
     /// A client that watches a cell and stops reading holds up no other
@@ -373,12 +381,10 @@ mod tests {
             cell: CELL,
             state: State::Exited(0),
         };
-        let end = ended.clone();
-        without_waiting(move || {
-            (0..PIECES).for_each(|i| relay.back(&frame(&piece(i), watch)));
-            relay.back(&frame(&end, watch));
-            relay.back(&frame(&done(), list));
-        });
+        let mut frames = pieces(PIECES, watch);
+        frames.push(frame(&ended, watch));
+        frames.push(frame(&done(), list));
+        without_waiting(&relay, frames);
         assert_eq!(read(&mut other), done());
         let mut got = Vec::new();
         while got.last() != Some(&ended) {
@@ -403,10 +409,18 @@ mod tests {
         const AHEAD: usize = QUEUED / PIECE / 2;
         let (relay, requests) = relay();
         let (mut slow, watch) = attach(&relay, &requests);
-        (0..AHEAD).for_each(|i| relay.back(&frame(&piece(i), watch)));
+        without_waiting(&relay, pieces(AHEAD, watch));
+        // One more piece for each read. A relay that waits makes a read end
+        // in an error.
+        let (read_one, more) = channel();
+        thread::spawn(move || {
+            for i in more {
+                relay.back(&frame(&piece(i), watch));
+            }
+        });
         for i in 0..2 * QUEUED / PIECE {
             assert!(read(&mut slow) == piece(i), "piece {i}");
-            relay.back(&frame(&piece(AHEAD + i), watch));
+            read_one.send(AHEAD + i).unwrap();
         }
     }
 
@@ -420,10 +434,7 @@ mod tests {
             ns: 1,
             body: Body::Cells(vec![0; 1 << 17]),
         };
-        let from = Arc::clone(&relay);
-        without_waiting(move || {
-            (0..80).for_each(|_| from.back(&frame(&reply, request)));
-        });
+        without_waiting(&relay, vec![frame(&reply, request); 80]);
         assert!(lock(&relay.clients).is_empty());
     }
 
@@ -434,7 +445,7 @@ mod tests {
     fn output_a_client_left_unread_goes_to_the_next() {
         let (relay, requests) = relay();
         let (gone, watch) = attach(&relay, &requests);
-        (0..8).for_each(|i| relay.back(&frame(&piece(i), watch)));
+        without_waiting(&relay, pieces(8, watch));
         drop(gone);
         let unwatch = requests.recv_timeout(SOON).unwrap();
         assert!(matches!(

@@ -77,7 +77,7 @@ impl Peer {
 
     /// Sends one frame, of a cell's `output` or not, without waiting for the
     /// client to read it. `false`: the client is gone, or left too much
-    /// unread, and the frame was not sent.
+    /// unread, or there is no thread to write to it: the frame was not sent.
     pub fn send(self: &Arc<Self>, bytes: &Arc<Vec<u8>>, output: Option<u32>) -> bool {
         let mut queue = self.queue();
         if queue.gone {
@@ -90,9 +90,13 @@ impl Peer {
                 Err(_) => return false,
             };
             if sent < bytes.len() {
-                queue.push(Arc::clone(bytes), sent, output);
                 let peer = Arc::clone(self);
-                thread::spawn(move || peer.drain());
+                // It waits for the lock held here.
+                let drain = thread::Builder::new().spawn(move || peer.drain());
+                if drain.is_err() {
+                    return false;
+                }
+                queue.push(Arc::clone(bytes), sent, output);
             }
             return true;
         }
@@ -130,27 +134,25 @@ impl Peer {
         usize::try_from(n).map_err(|_| std::io::Error::last_os_error())
     }
 
-    /// Writes the queue as the client reads, until it is empty.
+    /// Writes the queue as the client reads, until it is empty. The last
+    /// frame goes and the thread's end is decided under one lock: a frame
+    /// that comes after finds the queue empty, and no other thread at it.
     fn drain(&self) {
-        loop {
-            let (bytes, at) = {
-                let mut queue = self.queue();
-                if queue.frames.is_empty() {
-                    queue.tell_lost();
-                }
-                let Some(first) = queue.frames.front() else {
-                    return;
-                };
-                (Arc::clone(&first.bytes), first.at)
-            };
+        let mut queue = self.queue();
+        while let Some(first) = queue.frames.front() {
+            let (bytes, at) = (Arc::clone(&first.bytes), first.at);
+            drop(queue);
             if (&self.stream).write_all(&bytes[at..]).is_err() {
                 // Whoever reads its requests finds it gone.
                 let _ = self.stream.shutdown(Shutdown::Both);
                 return;
             }
-            let mut queue = self.queue();
+            queue = self.queue();
             if queue.frames.pop_front().is_some() {
                 queue.size -= bytes.len();
+            }
+            if queue.frames.is_empty() {
+                queue.tell_lost();
             }
         }
     }
@@ -177,4 +179,49 @@ fn watch(bytes: &[u8]) -> (u8, u32) {
 /// How much output the frame `bytes` of a cell's output carries.
 fn payload(bytes: &[u8]) -> usize {
     bytes.len() - HEADER_LEN - (MAX_PAYLOAD - MAX_OUTPUT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::time::Duration;
+
+    /// More comes at the very moment the queue empties, again and again: the
+    /// client still reads every byte once, in order.
+    #[test]
+    fn a_queue_emptied_as_more_comes_keeps_the_order() {
+        const FRAMES: usize = 1_000;
+        const SIZE: usize = 16 << 10;
+        let (mut client, ours) = UnixStream::pair().unwrap();
+        let wait = Some(Duration::from_secs(20));
+        client.set_read_timeout(wait).unwrap();
+        // The socket holds less than a frame, so that each needs the queue.
+        let holds: libc::c_int = 4 << 10;
+        // SAFETY: `holds` is a readable `int` of the length given, and the
+        // descriptor is open while `ours` is.
+        let set = unsafe {
+            libc::setsockopt(
+                ours.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const holds).cast(),
+                size_of_val(&holds) as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0);
+        let peer = Peer::new(ours);
+        let frame = |i: usize| vec![i as u8; SIZE];
+        let reader = thread::spawn(move || {
+            let mut got = vec![0; SIZE];
+            (0..FRAMES).position(|i| client.read_exact(&mut got).is_err() || got != frame(i))
+        });
+        for i in 0..FRAMES {
+            while !peer.queue().frames.is_empty() && !reader.is_finished() {
+                std::hint::spin_loop();
+            }
+            peer.send(&Arc::new(frame(i)), None);
+        }
+        assert_eq!(reader.join().unwrap(), None, "the first frame read wrong");
+    }
 }
