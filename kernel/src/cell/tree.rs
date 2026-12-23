@@ -2,7 +2,7 @@
 //! to D3 of `add-cell-hierarchy`): where each cell goes when it is made,
 //! its domain and its number there, and what its end does to its subtree.
 
-use super::shares::{Joins, To};
+use super::shares::{Joins, Ready, To};
 use super::*;
 use alloc::string::String;
 use rhizo_cap::{Actor, Egress, Error as TreeError, HOST, Limits, Spec, Tree};
@@ -90,7 +90,7 @@ impl Host {
             limits: root_limits(&cell.quota),
             ..Spec::default()
         };
-        let Ok(ready) = self.ready(Joins::ROOT) else {
+        let Ok(ready) = self.ready(1, true, |_| Joins::ROOT) else {
             return false;
         };
         let Ok(pid) = self.tree_mut(|t| t.add_root(cell.id, spec, 0)) else {
@@ -122,13 +122,13 @@ impl Host {
         let id = child.cell.id;
         let used = self.usage(parent);
         let by = Actor::Cell(parent);
-        let domain = self.tree.get().domain(parent).ok_or(TreeError::NotFound)?;
-        let ready = self.ready(Joins {
+        let capped = usize::from(spec.cpu_max != u32::MAX);
+        let ready = self.ready(1, true, move |h| Joins {
             enter: 1,
-            to: To::Domain(domain, 1),
-            capped: usize::from(spec.cpu_max != u32::MAX),
+            to: h.joining(parent, 1),
+            capped,
             plain: true,
-            own: self.left(parent, used),
+            own: h.left(parent, used),
         })?;
         self.tree_mut(|t| match module {
             true => t.add_module(id, parent, spec, by),
@@ -201,23 +201,13 @@ impl Host {
         ids: &[u32],
         placed: &mut dyn FnMut(usize, u32, u32),
     ) -> bool {
-        let Some(n) = self.tree.get().get(source) else {
-            return false;
-        };
-        let (parent, count) = (n.parent(), ids.len());
-        let joins = Joins {
-            enter: count,
-            to: match n.is_root() {
-                true => To::New(count, 1),
-                false => To::Domain(n.domain(), count),
-            },
-            capped: usize::from(n.cpu_max() != u32::MAX) * count,
-            plain: true,
-            own: 0,
-        };
+        let parent = self.tree.get().get(source).map_or(0, |n| n.parent());
         let used = self.usage(parent);
-        let own = self.left(parent, used);
-        let Ok(ready) = self.ready(Joins { own, ..joins }) else {
+        let ready = match self.enters(ids.len(), true) {
+            true => Ok(None),
+            false => self.ready_copies(source, ids.len(), parent, &used),
+        };
+        let Ok(ready) = ready else {
             return false;
         };
         let entered = self
@@ -382,20 +372,16 @@ impl Host {
         // A cell with a memory limit has it in its quota.
         let limited = cell.quota.memory != u64::MAX;
         let id = cell.id;
-        let waiting = match back {
-            true => self.tree.get().get(origin),
-            false => None,
+        let ready = match back {
+            true => self.ready(1, true, move |h| Joins {
+                to: h.joining(origin, 1),
+                own: h.aside(origin) * FRAME_SIZE,
+                ..Joins::ROOT
+            }),
+            false => Ok(None),
         };
-        let joins = waiting.map(|n| Joins {
-            enter: 1,
-            to: To::Domain(n.domain(), 1),
-            own: self.aside(origin) * FRAME_SIZE,
-            ..Joins::ROOT
-        });
-        let ready = match joins.map(|j| self.ready(j)) {
-            Some(Err(_)) => return false,
-            Some(Ok(ready)) => ready,
-            None => None,
+        let Ok(ready) = ready else {
+            return false;
         };
         if back
             && let Some(n) = self.tree_mut(|t| {
@@ -448,11 +434,12 @@ impl Host {
             return false;
         }
         let capped = usize::from(spec.cpu_max != u32::MAX);
-        let Ok(ready) = self.ready(Joins {
+        let ready = self.ready(1, plain, move |_| Joins {
             capped,
             plain,
             ..Joins::ROOT
-        }) else {
+        });
+        let Ok(ready) = ready else {
             return false;
         };
         let Ok(pid) = self.tree_mut(|t| t.add_root(cell.id, spec, source)) else {
@@ -543,6 +530,39 @@ impl Host {
                 cells: 0,
             })
         })
+    }
+
+    /// [`ready`](Self::ready) for `n` copies of `source`, a child of
+    /// `parent`, which uses `used`: past its one test, and out of the way
+    /// of every other fork.
+    #[cold]
+    #[inline(never)]
+    fn ready_copies(
+        &mut self,
+        source: u32,
+        n: usize,
+        parent: u32,
+        used: &Limits,
+    ) -> Result<Option<Box<Ready>>, TreeError> {
+        let node = self.tree.get().get(source);
+        let capped = node.is_some_and(|n| n.cpu_max() != u32::MAX);
+        let joins = Joins {
+            enter: n,
+            to: self.joining(source, n),
+            capped: usize::from(capped) * n,
+            plain: true,
+            own: self.left(parent, *used),
+        };
+        self.ready_for(joins)
+    }
+
+    /// `n` cells joining the domain of cell `with`, or making one of their
+    /// own ([`HOST`]).
+    fn joining(&self, with: u32, n: usize) -> To {
+        match self.tree.get().domain(with) {
+            Some(domain) => To::Domain(domain, n),
+            None => To::New(1, n),
+        }
     }
 
     /// What cell `id`, using `used`, may still use of its memory limit,
@@ -904,15 +924,13 @@ impl Host {
             return Err(TreeError::Budget);
         }
         let used = self.usage(parent);
-        let ready = self.ready(Joins {
+        let capped = usize::from(spec.cpu_max != u32::MAX);
+        let ready = self.ready(0, plain, move |h| Joins {
             enter: 0,
-            to: match self.tree.get().domain(parent) {
-                Some(domain) => To::Domain(domain, 1),
-                None => To::New(1, 1),
-            },
-            capped: usize::from(spec.cpu_max != u32::MAX),
+            to: h.joining(parent, 1),
+            capped,
             plain,
-            own: self.left(parent, used),
+            own: h.left(parent, used),
         })?;
         self.tree_mut(|t| t.end(id, 0, &mut fresh_domain))?; // a leaf: allocates nothing
         let placed = if parent == HOST {
@@ -1109,26 +1127,26 @@ impl Host {
         if leaves {
             self.unshare_subtree(id)?;
         }
-        let moved = self.tree.get().subtree(id)?.len();
         // The memory of the cell that asks; for the host, of the one moved.
         let whose = match by {
             Actor::Cell(cell) => cell,
             Actor::Host => id,
         };
-        let holds = self.usage(whose);
-        let ready = self.ready(Joins {
-            enter: 0,
-            to: match self.tree.get().domain(to) {
-                Some(domain) => To::Domain(domain, moved),
-                None => To::New(1, moved),
-            },
-            capped: 0,
-            // A cell without children promoted with its weight whole.
-            plain: to == HOST
-                && cpus == 0
-                && !change.splits_weight()
-                && super::shares::plain_as_root(self.tree.get(), id),
-            own: self.left(whose, holds),
+        // A cell without children promoted with its weight whole.
+        let plain = to == HOST
+            && cpus == 0
+            && !change.splits_weight()
+            && super::shares::plain_as_root(self.tree.get(), id);
+        let ready = self.ready(0, plain, move |h| {
+            let holds = h.usage(whose);
+            let moved = h.tree.get().subtree(id).map_or(0, |s| s.len());
+            Joins {
+                enter: 0,
+                to: h.joining(to, moved),
+                capped: 0,
+                plain,
+                own: h.left(whose, holds),
+            }
         })?;
         // What changed is listed already: nothing to allocate for it.
         let sub = self.tree_mut(|t| t.make(change));

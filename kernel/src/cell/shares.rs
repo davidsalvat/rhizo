@@ -12,6 +12,9 @@ use rhizo_cap::{Error as TreeError, Node};
 use rhizo_sched::fair::{self, DEPTH, Flat, PERIOD_NS, Room, with_room};
 use rhizo_sched::{Sets, Share as _};
 
+/// How many cells may enter before the queues' room is looked at again.
+const AHEAD: usize = 64;
+
 /// The longest wait before shares left for lack of memory are computed.
 const RETRY_NS: u64 = 1_000_000_000;
 
@@ -71,7 +74,8 @@ pub(super) struct Joins {
     pub capped: usize,
     /// Whether they are all [`plain`]: the change alone keeps round robin.
     pub plain: bool,
-    /// Bytes set aside for the cell that asks, which it may use first.
+    /// Bytes set aside for the cell that asks: they may serve what the
+    /// change only borrows.
     pub own: u64,
 }
 
@@ -132,32 +136,34 @@ fn members(
     (tree.domains().map(of), new)
 }
 
-/// Whether `bytes` may be taken: `own`, what is set aside for the cell that
-/// asks, first, and only the rest must be free for cells ([`may_take`] says
-/// the same of a cell's frames).
-fn may_use(own: &mut u64, bytes: u64) -> bool {
-    let part = bytes.min(*own);
-    *own -= part;
-    part == bytes || cells_may_take(bytes - part)
-}
-
-/// Takes the room `walk` asks for: first measured, and refused if the cell
-/// that asks may not take that much, so the kernel keeps its reserve.
-fn take_room(own: &mut u64, mut walk: impl FnMut(&mut Room)) -> Result<(), TreeError> {
+/// Takes the room `walk` asks for, which the kernel keeps: first measured,
+/// and refused if cells may not take that much. For a cell with memory left
+/// of its limit (`own`), the kernel's reserve gives it instead, down to a
+/// quarter of it: its limit is not used up by tables that serve every cell,
+/// and what cells print, which leaves half, cannot take it all first.
+fn take_room(own: u64, mut walk: impl FnMut(&mut Room)) -> Result<(), TreeError> {
     let mut room = Room::default();
     walk(&mut room);
-    if room.bytes > 0 {
-        if !may_use(own, room.bytes as u64) {
+    let bytes = room.bytes as u64;
+    if bytes > 0 {
+        let spared = !cells_may_take(bytes);
+        if spared && (own == 0 || !memory::spare(bytes, 4)) {
             return Err(TreeError::NoMemory);
         }
         room.take = true;
         walk(&mut room);
+        if spared {
+            memory::spared(bytes);
+        }
     }
     match room.short {
         true => Err(TreeError::NoMemory),
         false => Ok(()),
     }
 }
+
+/// The scheduler places a cell however deep the tree lets it be.
+const _: () = assert!(DEPTH == rhizo_cap::limits::DEPTH_MAX as usize);
 
 impl Host {
     /// Takes the memory that `joins` will need of the scheduler, before the
@@ -169,10 +175,38 @@ impl Host {
     /// a cell in between may settle another's end, which shares the CPUs
     /// again and may use this room for the cells it promotes.
     #[inline(always)]
-    pub(super) fn ready(&mut self, mut joins: Joins) -> Result<Option<Box<Ready>>, TreeError> {
+    pub(super) fn ready(
+        &mut self,
+        enter: usize,
+        plain: bool,
+        joins: impl FnOnce(&mut Self) -> Joins,
+    ) -> Result<Option<Box<Ready>>, TreeError> {
+        if self.enters(enter, plain) {
+            return Ok(None);
+        }
+        let joins = joins(self);
+        self.ready_for(joins)
+    }
+
+    /// Whether `n` cells enter with nothing to get ready: a `plain` change
+    /// on round robin, with room in the queues, which they take.
+    #[inline(always)]
+    pub(super) fn enters(&mut self, n: usize, plain: bool) -> bool {
+        let left = self.room_left.checked_sub(n);
+        let enters = !self.by_weight && plain && left.is_some();
+        if enters {
+            self.room_left = left.unwrap_or(0);
+        }
+        enters
+    }
+
+    /// [`ready`](Self::ready) past its one test.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn ready_for(&mut self, joins: Joins) -> Result<Option<Box<Ready>>, TreeError> {
         match self.room_left.checked_sub(joins.enter) {
             Some(left) => self.room_left = left,
-            None => self.queue_room(joins.enter, &mut joins.own)?,
+            None => self.queue_room(joins.enter, joins.own)?,
         }
         if !self.by_weight && joins.plain {
             return Ok(None);
@@ -181,31 +215,37 @@ impl Host {
     }
 
     /// Room for `more` live cells in every CPU's queue and among the
-    /// sleepers, so that queueing one never needs memory. The tables grow
-    /// one at a time, the lock let go in between.
+    /// sleepers, so that queueing one never needs memory, and for [`AHEAD`]
+    /// others while there is memory for them.
     #[cold]
     #[inline(never)]
-    fn queue_room(&mut self, more: usize, own: &mut u64) -> Result<(), TreeError> {
-        let live = |s: &mut Shared| s.sched.len() + s.running + more;
-        let mut n = self.locked(|s| live(s));
-        if n > self.locked(|s| s.sched.room_for()) {
-            take_room(own, |room| {
-                let mut table = 0;
-                while self.locked(|s| s.sched.room(room, table, n)) {
-                    table += 1;
-                }
-            })?;
+    fn queue_room(&mut self, more: usize, own: u64) -> Result<(), TreeError> {
+        let (n, room) = self.locked(|s| {
+            let live = s.sched.len() + s.running;
+            (live + more, s.sched.room_for())
+        });
+        if room < n + AHEAD && self.grow_queues(n + AHEAD, 0).is_err() && room < n {
+            self.grow_queues(n, own)?;
         }
-        // Cells only end meanwhile: this many more may enter.
-        (n, self.room_left) = self.locked(|s| (live(s), s.sched.room_for()));
-        self.room_left = self.room_left.saturating_sub(n);
+        // Cells only end meanwhile: at least this many more may enter.
+        self.room_left = self.locked(|s| s.sched.room_for()) - n;
         Ok(())
+    }
+
+    /// Room for `n` live cells in the queues, which grow one at a time, the
+    /// lock let go in between.
+    fn grow_queues(&mut self, n: usize, own: u64) -> Result<(), TreeError> {
+        take_room(own, |room| {
+            let mut table = 0;
+            while self.locked(|s| s.sched.room(room, table, n)) {
+                table += 1;
+            }
+        })
     }
 
     #[cold]
     #[inline(never)]
     fn ready_shares(&mut self, joins: Joins) -> Result<Box<Ready>, TreeError> {
-        let own = &mut { joins.own };
         let tree = self.tree.get();
         let n = tree.len() + joins.enter;
         let (mut caps, mut sets) = (joins.capped, !joins.plain);
@@ -216,23 +256,19 @@ impl Host {
         let above = caps.min(DEPTH);
         let (sets, lists) = (if sets { n } else { 0 }, if caps > 0 { n } else { 0 });
         let each = Flat::NODE + size_of::<Shares>();
-        let bytes = n * each
-            + sets * size_of::<(u32, u64)>()
-            + lists * (size_of::<Vec<u32>>() + above * size_of::<u32>());
-        if !may_use(own, bytes as u64) {
+        let bytes = n * each + sets * size_of::<(u32, u64)>() + lists * size_of::<Vec<u32>>();
+        // Given back at the end of the change.
+        if bytes as u64 > joins.own && !cells_may_take(bytes as u64 - joins.own) {
             return Err(TreeError::NoMemory);
         }
-        let list = |lists: &mut Vec<Vec<u32>>| with_room(above).map(|l| lists.push(l));
         let taken = || {
-            let mut ready = Ready {
+            Some(Ready {
                 flat: Flat::with_room(n)?,
                 shares: with_room(n)?,
                 lists: with_room(lists)?,
                 sets: with_room(sets)?,
                 fair: None,
-            };
-            (0..lists).try_for_each(|_| list(&mut ready.lists))?;
-            Some(ready)
+            })
         };
         let mut ready = taken().ok_or(TreeError::NoMemory)?;
         let (domains, new) = members(tree, joins);
@@ -247,7 +283,15 @@ impl Host {
         // Shared beside the tree: other CPUs run cells meanwhile.
         let (shared, others) = (&mut self.shared, self.others);
         let mut fair = None;
-        take_room(own, |room| {
+        take_room(joins.own, |room| {
+            // The cells keep their lists of capped nodes.
+            room.bytes += lists * above * size_of::<u32>();
+            while room.take && !room.short && ready.lists.len() < lists {
+                match with_room(above) {
+                    Some(list) => ready.lists.push(list),
+                    None => room.short = true,
+                }
+            }
             let mut take = |f: &mut Fair| {
                 let cells = f.len().max(tree.len()) + more;
                 let every = every || f.len() == 0;

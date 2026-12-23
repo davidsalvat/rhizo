@@ -904,8 +904,9 @@ fn stopped_cells_keep_their_part_of_a_cap() {
 /// Every frame cells may take, taken, until [`Full::free`].
 struct Full(u64);
 
-/// Frames left free where the kernel's reserve is used up too: 1 MiB.
-const FEW: usize = 256;
+/// Frames left free where the kernel's reserve is used up too: 256 KiB,
+/// less than the shares of [`CROWD`] cells take.
+const FEW: usize = 64;
 
 impl Full {
     /// With `reserve`, the kernel keeps its reserve; without, all but
@@ -940,17 +941,46 @@ impl Full {
 /// Spec `scheduling`, "A move and a promotion without memory" and "A parent
 /// ends without memory".
 fn shares_without_memory_are_refused() {
-    moves_beside_a_full_machine(false);
-    moves_beside_a_full_machine(true);
+    moves_with_nothing_left_are_refused();
+    a_cell_moves_its_children_beside_a_full_machine();
+    a_limit_holds_after_a_move();
     a_parent_ends_beside_a_full_machine();
 }
 
 /// Plain roots in the tree beside a test's cells.
-const CROWD: u32 = 10_000;
+const CROWD: u32 = 2_000;
 
-/// A cell moves and promotes its children with no memory free: refused,
-/// unless it `has` memory of its limit left, which is set aside for it.
-fn moves_beside_a_full_machine(has: bool) {
+/// With no memory free and nothing left of its limit, a cell's move and
+/// promotion of a child are refused, and change nothing. Made for the cell,
+/// as its requests are: the cell itself may be parked for lack of memory,
+/// and then asks nothing.
+fn moves_with_nothing_left_are_refused() {
+    let mut host = Host::new();
+    let asker = spawn(&mut host, "spin", &[]);
+    parent(&mut host, asker, 3);
+    let to = spinner_under(&mut host, asker, child(4, 1 << 60, 1, u32::MAX));
+    let moved = spinner_under(&mut host, asker, child(1, 1 << 50, 0, u32::MAX));
+    let own = host.tree().own(asker).expect("live").memory;
+    let given = Quota {
+        memory: 20 * MIB - own,
+        cpu_ns: u64::MAX - 1,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(asker, given, 3), "nothing left of its own");
+    host.crowd(CROWD);
+    let before = host.tree().clone();
+    let full = Full::new(false);
+    let refused = [to, HOST].map(|to| host.reparent(moved, to, Actor::Cell(asker)));
+    full.free();
+    assert_eq!(refused, [Err(TreeError::NoMemory); 2]);
+    assert_eq!(*host.tree(), before, "a refused move changes nothing");
+    host.kill_tree(asker, Actor::Host).expect("ended");
+    host.crowd(0);
+}
+
+/// A cell that has memory of its limit left, which is set aside for it,
+/// asks to move and to promote its child with no other memory free.
+fn a_cell_moves_its_children_beside_a_full_machine() {
     use rhizo_control::cell::kernel;
     let mut host = Host::new();
     let mut files = rhizo_fs::Fs::new();
@@ -984,31 +1014,51 @@ fn moves_beside_a_full_machine(has: bool) {
         core::str::from_utf8(out).is_ok_and(|o| o.contains(what))
     };
     host.run(|h| said(h, "\nnarrow "));
-    if !has {
-        let own = host.tree().own(asker).expect("live").memory;
-        let given = Quota {
-            memory: budget.memory - own,
-            ..budget
-        };
-        assert!(host.set_limits(asker, given, 5), "nothing left of its own");
-    }
     host.crowd(CROWD);
-    let full = Full::new(has);
+    let full = Full::new(true);
     host.run(|h| said(h, "\ngone "));
     full.free();
-    let (moved, promoted) = match has {
-        true => ("\nreparent 0\n", "\npromote 0\n"),
-        false => ("\nreparent 12\n", "\npromote 12\n"),
-    };
-    assert!(said(&mut host, moved), "a move, with memory left: {has}");
-    assert!(said(&mut host, promoted), "a promotion, the same: {has}");
+    assert!(said(&mut host, "\nreparent 0\n"), "a move");
+    assert!(said(&mut host, "\npromote 0\n"), "a promotion");
     host.kill_tree(asker, Actor::Host).expect("ended");
     host.crowd(0);
     assert!(host.drop_template(template));
-    // The child it promoted, if any, stays.
+    // The child it promoted stays.
     let left: Vec<u32> = host.tree().iter().map(|n| n.id()).collect();
-    assert_eq!(left.len(), usize::from(has));
+    assert_eq!(left.len(), 1);
     assert!(left.into_iter().all(|id| host.kill(id)));
+}
+
+/// A cell that promoted its child beside a full machine still takes all the
+/// memory its limit leaves it: the shares' tables took none of it for good.
+fn a_limit_holds_after_a_move() {
+    let mut host = Host::new();
+    let hog = spawn(&mut host, "hog", &[b"wait"]);
+    parent(&mut host, hog, 1);
+    let below = spinner_under(&mut host, hog, child(8, 1 << 60, 0, u32::MAX));
+    // Another family: the weights stay in use.
+    let family = spawn(&mut host, "spin", &[]);
+    parent(&mut host, family, 1);
+    spinner_under(&mut host, family, child(8, 1 << 60, 0, u32::MAX));
+    host.crowd(CROWD);
+    let full = Full::new(true);
+    host.reparent(below, HOST, Actor::Cell(hog))
+        .expect("promoted with its own memory");
+    let left = host.tree().own(hog).expect("live").memory;
+    assert_eq!(left, 12 * MIB);
+    assert!(host.write_file(hog, b"/go", b""));
+    let done = |h: &mut Host| h.output(hog) == Some(b"exhausted\n");
+    let end = now_ns() + 20_000_000_000;
+    host.run(|h| done(h) || now_ns() > end);
+    assert!(done(&mut host), "it took what it could");
+    let charged = host.charged_frames(hog).expect("live") * FRAME_SIZE;
+    full.free();
+    // `mmap` takes 1 MiB at a time, then `brk` 64 KiB.
+    assert!(charged <= left && charged > left - (128 << 10), "{charged}");
+    for cell in [hog, below, family] {
+        host.kill_tree(cell, Actor::Host).expect("ended");
+    }
+    host.crowd(0);
 }
 
 /// The end of a parent, which nothing can refuse, while another family
