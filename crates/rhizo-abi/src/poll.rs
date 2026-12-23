@@ -398,7 +398,8 @@ pub(crate) fn epoll_ctl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Serv
         if cx.read(event, &mut e[..size]).is_err() {
             return -EFAULT;
         }
-        events = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
+        // Errors and hang-ups are always asked for.
+        events = u32::from_le_bytes([e[0], e[1], e[2], e[3]]) | POLLERR | POLLHUP;
         data = u64::from_le_bytes(e[at..at + 8].try_into().unwrap_or_default());
     }
     // A new entry counts against the cell's memory (spec `isolation`).
@@ -446,8 +447,10 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
         Err(e) => return err(e),
     };
     let mut out = Vec::new();
-    for e in interests {
+    let mut unseen = 0; // the first entry a full answer left out
+    for (i, e) in interests.into_iter().enumerate() {
         if out.len() == max as usize {
+            unseen = i;
             break;
         }
         if e.events & !EPOLL_FLAGS == 0 {
@@ -479,6 +482,9 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     }
     if cx.write(addr, &bytes).is_err() {
         return -EFAULT;
+    }
+    if unseen > 0 {
+        let _ = cx.fs.epoll_rotate(epfd as u32, unseen);
     }
     for &(_, _, fd, oneshot) in &out {
         if oneshot {

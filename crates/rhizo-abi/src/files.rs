@@ -865,26 +865,29 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ser
     // `isolation`). A cell with none left, which may be about to remove its
     // files, still reads what needs no place.
     let before = cx.held();
-    let read = if cx.store(PLACE_MAX) {
-        let read = cx.fs.read_dir(fd as u32, emit);
-        cx.settle(PLACE_MAX, before);
-        read
-    } else {
-        let read = cx.fs.read_dir_to_end(fd as u32, emit);
-        cx.settle(0, before);
-        match read.transpose() {
-            Some(read) => read,
-            None => return -ENOMEM,
-        }
+    let was = cx.fs.dir_place(fd as u32);
+    let counted = if cx.store(PLACE_MAX) { PLACE_MAX } else { 0 };
+    let read = match counted {
+        0 => cx.fs.read_dir_to_end(fd as u32, emit),
+        _ => cx.fs.read_dir(fd as u32, emit).map(Some),
     };
-    match read {
+    let done = match read {
         Err(e) => err(e),
-        Ok(0) if full => -EINVAL, // the next entry does not fit
-        Ok(_) => match cx.write(addr, &out) {
+        Ok(None) => -ENOMEM,
+        Ok(Some(0)) if full => -EINVAL, // the next entry does not fit
+        Ok(Some(_)) => match cx.write(addr, &out) {
             Ok(()) => out.len() as i64,
-            Err(_) => -EFAULT,
+            Err(_) => {
+                // The next answer has the entries this one lost.
+                if let Ok(was) = was {
+                    cx.fs.set_dir_place(fd as u32, was);
+                }
+                -EFAULT
+            }
         },
-    }
+    };
+    cx.settle(counted, before);
+    done
 }
 
 pub(crate) fn mkdirat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
