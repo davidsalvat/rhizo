@@ -503,7 +503,7 @@ impl Host {
     pub fn load_bundle(&mut self, bytes: &[u8]) -> Result<Vec<u32>, BundleError> {
         // Its members are copied out of it, and each one's files once more
         // as they are checked: refused `NoMemory` when that does not fit.
-        if !cells_may_take(2 * bytes.len() as u64) {
+        if !cells_may_take(bundle::decode_room(bytes)) {
             return Err(BundleError::Bundle(rhizo_snapshot::FormatError::NoMemory));
         }
         let mut members = bundle::decode(bytes, user::MACHINE, crate::arch::mem::crc32c)?;
