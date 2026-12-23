@@ -330,7 +330,9 @@ What task 1.4 builds of it:
   cell's kernel endpoint). One message is one turn, `max:u32` then the
   token ids (`u32`, little endian); one message answers it, `0:u32` then
   the tokens, or a Linux error number alone (`EDQUOT` over a budget,
-  `EIO` when the broker is gone or sends garbage). Turns are taken where
+  `EAGAIN` when the turns it left unanswered would overfill a channel's
+  queue, 64 messages or its bytes, `EIO` when the broker is gone or sends
+  garbage). Turns are taken where
   kernel-endpoint requests are, between slices, never on the switch
   path; the broker's replies are read when the card is polled, every
   100 µs while one is owed.
