@@ -1,5 +1,6 @@
 //! Which executables stay loaded (design D3 of `add-image-cache`): a few,
-//! by image, the least recently used dropped first.
+//! by image, the least recently used of those `spare` names dropped first
+//! (design D1 of `keep-mapped-images`).
 
 /// An executable: its address and length (images are `'static`, so the
 /// pair names one image for as long as the kernel runs).
@@ -30,9 +31,11 @@ impl<const N: usize> Images<N> {
     }
 
     /// Adds `root` as the space of `key` (not loaded yet), the most
-    /// recently used; returns the space it pushes out when full.
-    pub fn insert(&mut self, key: Key, root: u64) -> Option<u64> {
-        let out = (self.len == N).then(|| self.remove_at(0));
+    /// recently used; returns the space it pushes out when full: one that
+    /// is `spare`, or the least recently used if none is.
+    pub fn insert(&mut self, key: Key, root: u64, spare: impl FnMut(u64) -> bool) -> Option<u64> {
+        let out =
+            (self.len == N).then(|| self.pop_spare(spare).unwrap_or_else(|| self.remove_at(0)));
         self.slots[self.len] = (key, root);
         self.len += 1;
         out
@@ -54,9 +57,10 @@ impl<const N: usize> Images<N> {
         self.slots[..self.len].iter().map(|s| s.0)
     }
 
-    /// Takes the least recently used space out.
-    pub fn pop(&mut self) -> Option<u64> {
-        (self.len > 0).then(|| self.remove_at(0))
+    /// Takes out the least recently used space that is `spare`.
+    pub fn pop_spare(&mut self, mut spare: impl FnMut(u64) -> bool) -> Option<u64> {
+        let i = self.slots[..self.len].iter().position(|s| spare(s.1))?;
+        Some(self.remove_at(i))
     }
 
     fn remove_at(&mut self, i: usize) -> u64 {
@@ -79,14 +83,15 @@ mod tests {
 
     #[test]
     fn least_recently_used_goes_first() {
+        let any = |_| true;
         let mut images = Images::<3>::new();
         assert_eq!(images.get((1, 10)), None);
         for (n, root) in [(1, 0x1000), (2, 0x2000), (3, 0x3000)] {
-            assert_eq!(images.insert((n, 10), root), None);
+            assert_eq!(images.insert((n, 10), root, any), None);
         }
         assert_eq!(images.get((1, 10)), Some(0x1000), "1 is now the newest");
         assert_eq!(images.get((1, 11)), None, "the length is part of the key");
-        assert_eq!(images.insert((4, 10), 0x4000), Some(0x2000));
+        assert_eq!(images.insert((4, 10), 0x4000, any), Some(0x2000));
         let keys: Vec<Key> = images.keys().collect();
         assert_eq!(keys, [(3, 10), (1, 10), (4, 10)], "in order of use");
         let mut roots: Vec<u64> = images.roots().collect();
@@ -95,10 +100,24 @@ mod tests {
         assert_eq!(images.get((2, 10)), None);
         assert_eq!(images.remove((3, 10)), Some(0x3000));
         assert_eq!(images.remove((3, 10)), None);
-        assert_eq!(images.pop(), Some(0x1000));
-        assert_eq!(images.pop(), Some(0x4000));
-        assert_eq!(images.pop(), None);
-        assert_eq!(images.insert((5, 10), 0x5000), None);
+        assert_eq!(images.pop_spare(any), Some(0x1000));
+        assert_eq!(images.pop_spare(any), Some(0x4000));
+        assert_eq!(images.pop_spare(any), None);
+        assert_eq!(images.insert((5, 10), 0x5000, any), None);
         assert_eq!(images.get((5, 10)), Some(0x5000));
+    }
+
+    #[test]
+    fn what_is_not_spare_goes_last() {
+        let mut images = Images::<2>::new();
+        images.insert((1, 10), 0x1000, |_| true);
+        images.insert((2, 10), 0x2000, |_| true);
+        assert_eq!(images.pop_spare(|_| false), None);
+        let out = images.insert((3, 10), 0x3000, |root| root != 0x1000);
+        assert_eq!(out, Some(0x2000), "the oldest is not spare");
+        let out = images.insert((4, 10), 0x4000, |_| false);
+        assert_eq!(out, Some(0x1000), "none is: the oldest");
+        assert_eq!(images.pop_spare(|root| root == 0x4000), Some(0x4000));
+        assert_eq!(images.pop_spare(|_| true), Some(0x3000));
     }
 }

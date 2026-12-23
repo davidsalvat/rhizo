@@ -10,29 +10,43 @@ const KEPT_IMAGES: usize = 4;
 /// `cells`, design D1 of `add-image-cache`): each a hierarchy holding only
 /// its segments, never run, whose tables and pages are only read once it is
 /// here. Its frames are the kernel's, taken like a cell's (never from the
-/// reserve) and given back before any cell is refused memory (D4).
+/// reserve) and given back before any cell is refused memory (D4), but
+/// for those [`spare`] keeps.
 static IMAGES: Global<Images<KEPT_IMAGES>> = Global::new(Images::new());
 
-/// Drops every image kept loaded and every file page kept whose dropping
-/// frees memory (design D3 of `close-cross-cell-leaks`); returns whether
-/// there was one. Pages that cells map stay kept.
+/// Whether the image kept at `root` may go: not while cells map more of it
+/// than its end would free (design D1 of `keep-mapped-images`). They would
+/// go on holding those pages, which would no longer be public: a cell of it
+/// that changes domain would then need a copy of them.
+fn spare(root: u64) -> bool {
+    let (shared, own) =
+        PageTable::<Format>::from_root(root).shared_and_own(&DirectMap, &ImageFrames);
+    shared <= own
+}
+
+/// Drops the [`spare`] images; returns whether there was one.
+fn drop_spare(images: &mut Images<KEPT_IMAGES>) -> bool {
+    let mut any = false;
+    while let Some(root) = images.pop_spare(spare) {
+        space::destroy(
+            PageTable::<Format>::from_root(root),
+            &mut DirectMap,
+            &mut ImageFrames,
+        );
+        any = true;
+    }
+    any
+}
+
+/// Drops every [`spare`] image kept loaded and every file page kept whose
+/// dropping frees memory (design D3 of `close-cross-cell-leaks`); returns
+/// whether there was one. Pages that cells map stay kept.
 #[cfg_attr(
     not(feature = "ktest"),
     allow(dead_code, reason = "also used by in-kernel tests")
 )]
 pub fn drop_images() -> bool {
-    let any = IMAGES.with(|images| {
-        let mut any = false;
-        while let Some(root) = images.pop() {
-            space::destroy(
-                PageTable::<Format>::from_root(root),
-                &mut DirectMap,
-                &mut ImageFrames,
-            );
-            any = true;
-        }
-        any
-    });
+    let any = IMAGES.with(drop_spare);
     PAGES.with(|pages| pages.trim(&mut ImageFrames)) || any
 }
 
@@ -89,7 +103,7 @@ pub(super) fn image_space(
             if images.get(key).is_some() {
                 // Another CPU loaded it meanwhile.
                 space::destroy(loaded, &mut DirectMap, &mut ImageFrames);
-            } else if let Some(old) = images.insert(key, loaded.root()) {
+            } else if let Some(old) = images.insert(key, loaded.root(), spare) {
                 space::destroy(
                     PageTable::<Format>::from_root(old),
                     &mut DirectMap,
@@ -103,8 +117,8 @@ pub(super) fn image_space(
 
 /// A copy of the space kept for `key`: its read-only pages shared, its
 /// tables and writable pages the copy's own. Short of frames for that, the
-/// kept space itself, taken out, with every other image dropped: a spawn
-/// never needs more memory than a load. `None` if `key` is not kept.
+/// kept space itself, taken out, with every other [`spare`] image dropped:
+/// a spawn never needs more memory than a load. `None` if `key` is not kept.
 fn copy_image(
     images: &mut Images<KEPT_IMAGES>,
     key: images::Key,
@@ -115,13 +129,7 @@ fn copy_image(
         return Some(copy);
     }
     images.remove(key);
-    while let Some(root) = images.pop() {
-        space::destroy(
-            PageTable::<Format>::from_root(root),
-            &mut DirectMap,
-            &mut ImageFrames,
-        );
-    }
+    drop_spare(images);
     Some(kept)
 }
 

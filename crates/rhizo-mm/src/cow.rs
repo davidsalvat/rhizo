@@ -373,6 +373,18 @@ impl<F: EntryFormat> PageTable<F> {
         walk::<F>(mem, frames, skip, self.root(), 3, ENTRIES / 2)
     }
 
+    /// Bytes of the user half's pages that another hierarchy maps too, and
+    /// bytes that destroying it would free: its other pages and its tables,
+    /// which it must not share (design D1 of `keep-mapped-images`).
+    pub fn shared_and_own(&self, mem: &impl PhysicalMemory, frames: &impl Frames) -> (u64, u64) {
+        let (mut shared, mut own) = (0, self.lower_half_tables(mem) as u64 * FRAME_SIZE);
+        self.for_each_lower_leaf(mem, &mut |_, phys, size, _| match frames.is_shared(phys) {
+            true => shared += size.bytes(),
+            false => own += size.bytes(),
+        });
+        (shared, own)
+    }
+
     /// Makes the tables on the way to `virt` private to this hierarchy and
     /// writable, down to the level above the leaf (or above the first empty
     /// entry). Called before changing a mapping, so the change is not seen
