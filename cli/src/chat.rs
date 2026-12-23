@@ -11,7 +11,8 @@
 //! waits for the turn to end, and the chat says so (change
 //! `fix-chat-tools`).
 
-use crate::client::{Client, duration};
+use crate::client::{Client, Reply, duration};
+use crate::unfinished::Unfinished;
 use crate::{agent, args, describe};
 use rhizo_control::cell::{Allow, Modules, allow};
 use rhizo_control::{Body, Egress, Limits, MAX_INPUT, Message, Request, Run, State};
@@ -240,7 +241,8 @@ fn python_module(client: &mut Client) -> Result<(), String> {
     {
         return Ok(());
     }
-    let reply = client.call(&Request::Run(Run {
+    let server = Unfinished::new(&client.dir);
+    let run = Request::Run(Run {
         image: b"cpython".to_vec(),
         files_from: b"cpython-files".to_vec(),
         argv: [
@@ -254,11 +256,16 @@ fn python_module(client: &mut Client) -> Result<(), String> {
         .collect(),
         watch: true,
         ..Run::default()
-    }))?;
-    let Body::Cell(id) = reply.body else {
-        return Err(format!("unexpected reply {:?}", reply.body));
-    };
-    let loaded = crate::build::until(client, id, reply.id, None, "warm")
+    });
+    let (id, watch) = server.start(|| match client.call(&run)? {
+        Reply {
+            id: watch,
+            body: Body::Cell(id),
+            ..
+        } => Ok((id, watch)),
+        other => Err(format!("unexpected reply {:?}", other.body)),
+    })?;
+    crate::build::until(client, id, watch, None, "warm")
         .and_then(|_| client.call(&Request::Freeze(id)))
         .and_then(|_| {
             client.call(&Request::LoadModule {
@@ -275,11 +282,9 @@ fn python_module(client: &mut Client) -> Result<(), String> {
                     cells: 0,
                 },
             })
-        });
-    if let Err(e) = loaded {
-        let _ = client.call(&Request::Kill(id));
-        return Err(format!("cannot load module python: {e}"));
-    }
+        })
+        .map_err(|e| format!("cannot load module python: {e}"))?;
+    server.keep();
     say(&format!(
         "loaded module python {PYTHON_VERSION} (unsigned) as template {id}, for the agent's \
          snippets"

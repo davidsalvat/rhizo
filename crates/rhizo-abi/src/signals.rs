@@ -16,7 +16,7 @@ use rhizo_cell::space::Frames;
 use rhizo_cell::threads::Wait;
 use rhizo_cell::{Cell, USER_END};
 use rhizo_fs::Kind;
-use rhizo_hal::PhysicalMemory;
+use rhizo_hal::{PhysicalMemory, Tlb};
 use rhizo_mm::paging::{EntryFormat, PageFlags, PageSize};
 use rhizo_net::Type;
 
@@ -429,7 +429,7 @@ pub enum Delivered {
 /// Where an AArch64 handler without a restorer returns: the return page
 /// at [`USER_END`] (design D5), mapped read-only and executable the first
 /// time a handler needs it. `Err` if it cannot be.
-fn return_page<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+fn return_page<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
 ) -> Result<u64, BadFrame> {
     if cx.pt.translate(cx.mem, USER_END).is_some() {
@@ -438,7 +438,7 @@ fn return_page<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     let phys = cx.services.return_page().ok_or(BadFrame)?;
     let mapped = cx
         .pt
-        .unshare_path(cx.mem, cx.frames, USER_END)
+        .unshare_path(cx.mem, cx.frames, cx.tlb, USER_END)
         .and_then(|()| {
             cx.pt.map(
                 cx.mem,
@@ -462,7 +462,7 @@ fn return_page<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
 /// lowest number first, as on Linux.
 #[cold]
 #[inline(never)]
-pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
@@ -502,7 +502,7 @@ pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servic
 /// thread of `cell`, whose FP/SIMD state is in memory: the frame on its
 /// stack, the handler's mask, `SA_RESETHAND`. `Err` when the
 /// frame cannot be written: the cell ends with `SIGSEGV`.
-fn enter<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+fn enter<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
@@ -570,7 +570,7 @@ fn enter<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
 /// has its default action, which a fault cannot escape: the cell ends.
 #[cold]
 #[inline(never)]
-pub(crate) fn fault<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn fault<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,

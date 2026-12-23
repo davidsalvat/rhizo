@@ -1,6 +1,7 @@
 //! Modules (spec `cell-modules`, change `add-cell-modules`).
 
 use super::*;
+use crate::cell::now_ns;
 use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy};
 use rhizo_cap::{Actor, Egress, Error as TreeError, Label, Limits, Spec};
 use rhizo_cell::quota::Quota;
@@ -642,7 +643,8 @@ fn delegations() {
 /// requests: standard input; a file the request writes and one missing
 /// (status 1, its error on standard error, the run count kept from the
 /// first run); and a message that is no request. Everything comes back
-/// when they end.
+/// when they end. The host may take any time to freeze the server once it
+/// printed `warm`: it waits for its parent.
 fn exec_module() {
     runs_wc();
     let before = memory_balance();
@@ -657,7 +659,8 @@ fn runs_wc() {
     let wc = spawn(&mut host, "exec_wc", &[b"--rhizo-serve"]);
     host.run_to_pause(wc, b"warm", Pause::Waits)
         .unwrap_or_else(|why| panic!("{why}"));
-    assert!(host.freeze(wc));
+    host.run_until(now_ns() + 300_000_000, |_| false);
+    assert!(host.freeze(wc), "the server still waits to be frozen");
     let room = Limits {
         memory: 8 * MIB,
         cpu_ns: 10_000_000_000,

@@ -327,10 +327,15 @@ impl Server {
     }
 
     fn live(&mut self, id: u32) -> Result<u32, (Error, String)> {
-        match self.entry(id)?.place {
-            Place::Live(cell) => Ok(cell),
-            _ => refuse(Error::NotRunning),
-        }
+        let why = match &self.entry(id)?.place {
+            Place::Live(cell) => return Ok(*cell),
+            Place::Suspended(_) => String::from("it is suspended"),
+            Place::Template(_) => String::from("it is a template"),
+            Place::Ended(State::Exited(status)) => format!("it exited with status {status}"),
+            Place::Ended(State::Fault) => String::from("it faulted"),
+            Place::Ended(_) => String::from("it was killed"),
+        };
+        Err((Error::NotRunning, why))
     }
 
     /// Does `request` and audits it: a refusal by the tree, or what the
@@ -569,12 +574,18 @@ impl Server {
             Request::Freeze(target) => {
                 let cell = self.live(target)?;
                 let out = self.host.take_output(cell).unwrap_or_default();
+                keep(&mut self.entry(target)?.out, &out);
                 if !self.host.freeze(cell) {
-                    return refuse(Error::NotRunning);
+                    // It ended meanwhile, or memory is short.
+                    self.reap();
+                    self.live(target)?;
+                    let what = match self.host.is_parked(cell) {
+                        true => "the page tables it gave up while it slept",
+                        false => "the pages its resume left for later",
+                    };
+                    return Err((Error::NoMemory, format!("no room for {what}")));
                 }
-                let entry = self.entry(target)?;
-                keep(&mut entry.out, &out);
-                entry.place = Place::Template(cell);
+                self.entry(target)?.place = Place::Template(cell);
                 Ok(Body::None)
             }
             Request::Publish { cell, attest } => self.publish(cell, attest),

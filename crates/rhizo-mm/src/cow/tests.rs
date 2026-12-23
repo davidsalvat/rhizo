@@ -143,8 +143,13 @@ impl<F: EntryFormat> World<F> {
     }
 
     fn map(&mut self, pt: &PageTable<F>, virt: u64, size: PageSize, flags: PageFlags) {
-        pt.unshare_path(&mut self.mem, &mut self.frames, virt)
-            .unwrap();
+        pt.unshare_path(
+            &mut self.mem,
+            &mut self.frames,
+            &mut RecordingTlb::default(),
+            virt,
+        )
+        .unwrap();
         let page = match size {
             PageSize::Small => self.frames.alloc(),
             _ => self.frames.alloc_large(),
@@ -164,8 +169,13 @@ impl<F: EntryFormat> World<F> {
     }
 
     fn unmap(&mut self, pt: &PageTable<F>, virt: u64) {
-        pt.unshare_path(&mut self.mem, &mut self.frames, virt)
-            .unwrap();
+        pt.unshare_path(
+            &mut self.mem,
+            &mut self.frames,
+            &mut RecordingTlb::default(),
+            virt,
+        )
+        .unwrap();
         let (phys, size) = pt
             .unmap(&mut self.mem, &mut RecordingTlb::default(), virt)
             .unwrap();
@@ -745,7 +755,12 @@ fn split_page_promoted_after_many_copies<F: EntryFormat>() {
     let second = LARGE + (2 << 20);
     assert!(w.write(&child, second, 1));
     child
-        .unshare_path(&mut w.mem, &mut w.frames, second)
+        .unshare_path(
+            &mut w.mem,
+            &mut w.frames,
+            &mut RecordingTlb::default(),
+            second,
+        )
         .unwrap();
     let ro = PageFlags::USER.union(PageFlags::NO_EXECUTE);
     let mut tlb = RecordingTlb::default();
@@ -1438,7 +1453,13 @@ fn kernel_half_is_never_made_writable_or_private() {
             ),
             Ok(false)
         );
-        cell.unshare_path(&mut w.mem, &mut w.frames, virt).unwrap();
+        cell.unshare_path(
+            &mut w.mem,
+            &mut w.frames,
+            &mut RecordingTlb::default(),
+            virt,
+        )
+        .unwrap();
     }
     assert!(w.mem == before, "no kernel entry changed");
 }
