@@ -175,6 +175,11 @@ impl std::fmt::Debug for Writer {
 }
 
 impl Writer {
+    /// One that writes to `link`.
+    pub fn new(link: Link) -> Self {
+        Self(Arc::new(Mutex::new(link)))
+    }
+
     /// Sends bytes (whole frames) to the kernel.
     pub fn send(&self, bytes: &[u8]) -> Result {
         let mut link = self.0.lock().unwrap_or_else(|e| e.into_inner());
