@@ -19,6 +19,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(fork_bomb_from_inside),
     ktest_case!(child_cannot_escape),
     ktest_case!(image_cache_untouched_by_cells),
+    ktest_case!(a_part_of_a_list_without_memory_is_refused),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -745,4 +746,44 @@ fn image_cache_untouched_by_cells() {
     );
     assert!(host.drop_template(template));
     assert!(host.tree().is_empty());
+}
+
+/// Spec `control-plane`, "Lists in parts": with no memory left, a part of
+/// a list and the names of its rows are refused instead of stopping the
+/// kernel, and the same part is made once there is memory.
+fn a_part_of_a_list_without_memory_is_refused() {
+    use rhizo_control::part::{Names, Part};
+    use rhizo_control::{CellInfo, Error, State};
+    let part = || -> Result<(usize, u32), Error> {
+        let mut part = Part::new(Some(1));
+        for id in 1..100 {
+            let row = || CellInfo {
+                id,
+                image: b"idle".to_vec(),
+                state: State::Running,
+                tree: None,
+            };
+            part.offer(id, || Some(row()))?;
+        }
+        let mut names = Names::new(part.rows.iter().map(|r| r.id))?;
+        names.found(99, 7);
+        Ok((part.rows.len(), names.host(99)))
+    };
+    assert_eq!(part(), Ok((99, 7)));
+    let mut held: Vec<Vec<u8>> = Vec::with_capacity(4096);
+    let mut size = 1 << 20;
+    while size >= 64 {
+        let mut more = Vec::new();
+        match held.len() < held.capacity() && more.try_reserve_exact(size).is_ok() {
+            true => held.push(more),
+            false => size /= 2,
+        }
+    }
+    assert!(held.len() < held.capacity(), "memory is not all held");
+    let refused = part();
+    let names = Names::new(1..1000).map(|_| ());
+    drop(held);
+    assert_eq!(refused, Err(Error::NoMemory));
+    assert_eq!(names, Err(Error::NoMemory));
+    assert_eq!(part(), Ok((99, 7)));
 }

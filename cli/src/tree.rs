@@ -6,7 +6,7 @@ use rhizo_control::cell::{Modules, allow};
 use rhizo_control::{
     Budgets, CellInfo, Egress, Limits, NetBudget, OnDeadline, OnParentEnd, Placement, Proto, Rule,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// An egress policy as given: `none`, `full`, `model` (the model endpoint
 /// as the guest reaches it, from `--llm`), or rules `PROTO:CIDR:PORTS`
@@ -555,8 +555,17 @@ pub fn tree_rows(cells: &[CellInfo], state: impl Fn(&CellInfo) -> String) -> Vec
         "{:<10} {:<22} {:<10} {:<10} {:<24} LIMITS",
         "ID", "STATE", "IMAGE", "LABEL", "EGRESS"
     )];
-    let mut stack: Vec<(&CellInfo, usize)> = roots.iter().rev().map(|&c| (c, 0)).collect();
-    while let Some((c, depth)) = stack.pop() {
+    // Each once: a list read in parts may have two cells that name each
+    // other as parents, which no root leads to.
+    let mut shown = HashSet::new();
+    let rest = cells.iter().filter(|c| c.tree.is_some());
+    let tops = roots.into_iter().chain(rest);
+    let mut tops = tops.map(|c| (c, 0));
+    let mut stack: Vec<(&CellInfo, usize)> = Vec::new();
+    while let Some((c, depth)) = stack.pop().or_else(|| tops.next()) {
+        if !shown.insert(c.id) {
+            continue;
+        }
         let t = c.tree.as_ref().expect("in the tree");
         let id = format!("{}{}", "  ".repeat(depth), c.id);
         rows.push(format!(
@@ -827,6 +836,34 @@ mod tests {
             "{rows:?}"
         );
         assert_eq!(ids.len(), 5);
+    }
+
+    /// Cells a list read in parts shows as each other's parents, moved
+    /// between two parts, are each shown, once.
+    #[test]
+    fn ps_tree_shows_each_cell_once() {
+        let cell = |id, parent| CellInfo {
+            id,
+            image: b"idle".to_vec(),
+            state: State::Running,
+            tree: Some(TreeInfo {
+                parent,
+                root: 1,
+                label: Vec::new(),
+                limits: Limits::NONE,
+                egress: Egress::None,
+                module: false,
+                modules: None,
+            }),
+        };
+        let cells = [cell(1, 0), cell(2, 3), cell(3, 2), cell(4, 4)];
+        let rows = tree_rows(&cells, |_| "running".into());
+        let ids: Vec<&str> = rows[1..].iter().map(|r| &r[..r.len().min(4)]).collect();
+        let ids: Vec<_> = ids
+            .iter()
+            .map(|r| r.split_whitespace().next().unwrap())
+            .collect();
+        assert_eq!(ids, ["1", "2", "3", "4"], "{rows:?}");
     }
 
     /// Spec `cell-modules`, "Delegation is visible": a module holding a

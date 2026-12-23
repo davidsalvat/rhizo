@@ -1,10 +1,10 @@
 # Tasks
 
-## 1. After the protocol version is assigned
+## 1. Protocol version 8
 
-- [ ] 1.1 Protocol: `after` and `part`, and the largest row checked against
+- [ ] 1.1 Protocol: `from` and `part`, and the largest row checked against
   the part's size. Verify: round trips and hostile bytes in the property
-  tests of `rhizo-control`; the kernel refuses `after` around another
+  tests of `rhizo-control`; the kernel refuses `from` around another
   request.
 - [ ] 1.2 Kernel: parts of `list`, `grants` and `approvals`, plain and
   scoped, with the lookup of D4. Verify:

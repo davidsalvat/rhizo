@@ -192,7 +192,7 @@ fn main() -> ExitCode {
                 Ok(())
             }
             Command::Approvals => {
-                let reply = Client::connect(&dir)?.call(&Request::Approvals)?;
+                let reply = Client::connect(&dir)?.list(&Request::Approvals)?;
                 let Body::Approvals(rows) = &reply.body else {
                     return Err(format!("unexpected reply {:?}", reply.body));
                 };
@@ -299,7 +299,7 @@ fn main() -> ExitCode {
                 Ok(())
             }
             Command::Grants(id) => {
-                let reply = Client::connect(&dir)?.call(&Request::Grants(id))?;
+                let reply = Client::connect(&dir)?.list(&Request::Grants(id))?;
                 let Body::Grants(rows) = &reply.body else {
                     return Err(format!("unexpected reply {:?}", reply.body));
                 };
@@ -446,7 +446,7 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let reply = Client::connect(dir)?.call(&Request::List)?;
+    let reply = Client::connect(dir)?.list(&Request::List)?;
     if up.accelerator.is_some()
         && let Err(e) = register_fake(dir)
     {
@@ -1153,7 +1153,7 @@ fn describe(state: State) -> String {
 
 fn cmd_ps(dir: &Dir, as_tree: bool) -> Result<(), String> {
     let mut client = Client::connect(dir)?;
-    let reply: Reply = client.call(&Request::List)?;
+    let reply: Reply = client.list(&Request::List)?;
     let Body::List(cells) = &reply.body else {
         return Err(format!("unexpected reply {:?}", reply.body));
     };
@@ -1228,7 +1228,7 @@ fn limits_now(
     id: u32,
     place: &tree::Place,
 ) -> Result<rhizo_control::Limits, String> {
-    let reply = client.call(&Request::List)?;
+    let reply = client.list(&Request::List)?;
     let Body::List(cells) = reply.body else {
         return Err(format!("unexpected reply {:?}", reply.body));
     };

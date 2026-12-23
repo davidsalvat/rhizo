@@ -4,7 +4,7 @@
 
 ### Requirement: Lists in parts
 `list`, `grants` and `approvals` SHALL be answerable in parts: the rows
-numbered after a given one, in rising order, at most 64 KiB of them, with
+numbered from a given one on, in rising order, at most 64 KiB of them, with
 how far the listing goes. Whatever the number of cells and what they hold,
 the host SHALL be able to list all of them. Over one listing a cell SHALL
 appear at most once, and one that is there from the first part to the last

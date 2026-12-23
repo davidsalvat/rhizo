@@ -7,7 +7,7 @@
 frame`), so the operator sees nothing at all. The cells decide how long
 the reply is:
 
-- **`list`** (`rhizo ps`) takes from 53 bytes a cell to 10,898, when its
+- **`list`** (`rhizo ps`) takes from 47 bytes a cell to 10,898, when its
   label, egress rules and delegated module policy are the longest allowed.
   About 19,800 plain cells fill the frame, and 96 of the largest.
 - **`grants`** without a cell takes up to 92 bytes a grant: 11,397 fill

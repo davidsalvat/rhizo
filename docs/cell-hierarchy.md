@@ -359,6 +359,12 @@ rhizo audit tail --cell 7                # who granted what, what was denied
 rhizo snapshot upgrade old.snap new.snap
 ```
 
+`rhizo ps`, `rhizo grants` and `rhizo approvals` read the list in parts,
+so it has no size limit. It is not a picture of one instant: a cell that
+was there throughout is shown, once, and one that started or ended
+meanwhile may or may not be. `rhizo ps --tree` shows a cell whose parent
+moved or ended meanwhile at the top level.
+
 A client of a `rhizo scope` socket speaks the control protocol. With a
 `save` or a `load` it passes a file or a pipe (`SCM_RIGHTS`), which the
 bytes go to or come from. The address in its request is not used: the
