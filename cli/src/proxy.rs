@@ -415,8 +415,11 @@ impl Proxy {
     }
 
     /// Ends the build of `token`: its token dies, and its summary goes
-    /// into the audit log.
+    /// into the audit log. An error if the build took longer than it may:
+    /// its token was dead already, perhaps before the caller was ready for
+    /// that (change `host-computes-tree-digest`).
     pub fn end(&self, token: &str) -> Result<Summary, String> {
+        let late;
         let summary = {
             let mut builds = self.inner.builds();
             let build = builds
@@ -424,6 +427,7 @@ impl Proxy {
                 .filter(|b| !b.ended)
                 .ok_or("no live build has this token")?;
             build.ended = true;
+            late = build.started.elapsed() >= self.inner.config.build_time;
             build.summary.clone()
         };
         let files: Vec<Value> = summary
@@ -443,7 +447,13 @@ impl Proxy {
                 "files": files,
             }),
         )?;
-        Ok(summary)
+        match late {
+            true => Err(format!(
+                "the build took longer than {:?}",
+                self.inner.config.build_time
+            )),
+            false => Ok(summary),
+        }
     }
 }
 
@@ -1510,6 +1520,21 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(t0.elapsed() >= Duration::from_millis(500), "too soon");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A build longer than it may be is an error, not a build that ended.
+    #[test]
+    fn proxy_fails_a_build_past_its_time() {
+        let config = Config {
+            build_time: Duration::from_millis(1),
+            ..Config::default()
+        };
+        let (proxy, path, dir) = cached("late", config, 1);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(get(&proxy, &path, "*/*").0, 403);
+        let e = proxy.end(path.split('/').nth(1).unwrap()).unwrap_err();
+        assert!(e.contains("took longer"), "{e}");
         let _ = fs::remove_dir_all(dir);
     }
 

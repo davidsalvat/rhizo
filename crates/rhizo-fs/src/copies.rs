@@ -86,15 +86,32 @@ impl Fs {
     /// and bytes of tables this cell has not counted against its memory.
     pub fn own_cost(&self) -> (u64, u64) {
         let size = self.tables.size();
-        let counted = match self.shared.get() {
-            COPY => 0, // by its source
-            _ => self.tables.own_bytes,
-        };
         let copied = match Arc::strong_count(&self.tables) {
             1 => 0,
             _ => size,
         };
-        (copied, size.saturating_sub(counted))
+        (copied, size.saturating_sub(self.own_bytes()))
+    }
+
+    /// Bytes of these tables counted against this cell's memory
+    /// ([`own_cost`](Self::own_cost)).
+    pub fn own_bytes(&self) -> u64 {
+        match self.shared.get() {
+            COPY => 0, // by its source
+            _ => self.tables.own_bytes,
+        }
+    }
+
+    /// Takes the tables of restored files as counted; returns the bytes to
+    /// count, 0 if they are shared (its first change counts them) or were
+    /// counted before.
+    pub fn count_tables(&mut self) -> u64 {
+        if self.is_shared() || self.tables.own_bytes != 0 {
+            return 0;
+        }
+        let size = self.tables.size();
+        self.own_bytes = size;
+        size
     }
 
     /// Makes the tables this cell's own. From then on, an operation that

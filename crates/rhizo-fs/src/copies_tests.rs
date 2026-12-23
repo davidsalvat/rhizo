@@ -305,3 +305,22 @@ fn owners_of_a_lost_view_count_their_names_once() {
         assert_eq!(counted, (0, names), "copy first: {copy_first}");
     }
 }
+
+/// Tables restored from a snapshot's bytes are counted once: at the
+/// restore, and not again by the first change after a copy was made.
+#[test]
+fn restored_tables_are_counted_once() {
+    let mut fs = Fs::new();
+    fs.put_file(b"/f", b"text").unwrap();
+    let mut bytes = Vec::new();
+    fs.encode(&mut bytes);
+    let mut back = Fs::decode(&bytes).unwrap();
+    assert_eq!(back.own_bytes(), 0);
+    let tables = back.count_tables();
+    assert!(tables > 0);
+    assert_eq!((back.own_bytes(), back.count_tables()), (tables, 0));
+    let mut copy = back.clone();
+    assert_eq!((copy.own_bytes(), copy.count_tables()), (0, 0));
+    assert_eq!(back.own_cost(), (tables, 0));
+    assert_eq!(copy.own_cost(), (tables, tables));
+}

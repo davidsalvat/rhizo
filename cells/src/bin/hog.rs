@@ -29,6 +29,11 @@
 //! - `recopies`: takes 6 MiB with `mmap`, does so 256 times, unmapping
 //!   each, then takes memory with `mmap` until refused, and prints
 //!   `mapped N`, the MiB it took;
+//! - `again`: takes 4 MiB with `mmap`, writes a file until refused and
+//!   prints `full`; once it has the file `/go`, writes on until refused,
+//!   prints `more N`, the KiB it wrote then, unmaps the second half of the
+//!   4 MiB and maps the first anew in its place, writes on until refused,
+//!   and prints the KiB again;
 //! - `connects`, `datagrams`: makes 250 sockets, takes memory as without
 //!   argument, and only then has each socket connect, or send its first
 //!   datagram, to 192.0.2.1 until refused, and prints `reached N`.
@@ -43,6 +48,7 @@
 #![no_std]
 #![no_main]
 
+use core::ffi::CStr;
 use rhizo_cells::{arg, check, nr, number, print, sleep_ns, syscall, yield_now};
 
 const ENOMEM: isize = -12;
@@ -75,7 +81,11 @@ fn touch(start: usize, len: usize) {
 
 /// Writes a file until the kernel refuses.
 fn write_file() {
-    let fd = one_byte_file();
+    check(fill(one_byte_file()) > 0, "some data was written");
+}
+
+/// Writes on in file `fd` until the kernel refuses; returns the bytes.
+fn fill(fd: usize) -> isize {
     let mut written = 0;
     loop {
         let n = syscall(
@@ -87,16 +97,15 @@ fn write_file() {
                 n == ENOSPC || n == ENOMEM,
                 "write fails with ENOSPC or ENOMEM",
             );
-            break;
+            return written;
         }
         written += n;
     }
-    check(written > 0, "some data was written");
 }
 
-/// Waits until the host gives the cell a file `/go`.
-fn wait_for_go() {
-    let path = c"/go".as_ptr() as usize;
+/// Waits until the host gives the cell the file `path`.
+fn wait_for(path: &CStr) {
+    let path = path.as_ptr() as usize;
     loop {
         let fd = syscall(nr::OPENAT, [AT_FDCWD, path, 0, 0, 0, 0]);
         if fd >= 0 {
@@ -200,7 +209,7 @@ fn copies(times: usize, unmap: bool) -> usize {
         }
         if made == 0 && arg(2) == Some(b"wait") {
             print(b"mapped\n");
-            wait_for_go();
+            wait_for(c"/go");
         }
         touch(p as usize, CHUNK.len());
         if unmap {
@@ -228,6 +237,15 @@ fn take(times: usize) -> usize {
 
 /// Prints `what N` and `exhausted`, and keeps everything until ended.
 fn hold(what: &[u8], n: usize) -> i32 {
+    say(what, n);
+    print(b"\nexhausted\n");
+    loop {
+        sleep_ns(3_600_000_000_000);
+    }
+}
+
+/// Prints `what N`.
+fn say(what: &[u8], n: usize) {
     print(what);
     let mut digits = [0u8; 20];
     let mut at = digits.len();
@@ -242,10 +260,6 @@ fn hold(what: &[u8], n: usize) -> i32 {
     }
     print(b" ");
     print(&digits[at..]);
-    print(b"\nexhausted\n");
-    loop {
-        sleep_ns(3_600_000_000_000);
-    }
 }
 
 /// A connection to the echo server at the arguments' port and address, told
@@ -323,10 +337,10 @@ fn main() -> i32 {
     }
     if arg(1) == Some(b"closes") {
         closes();
-        wait_for_go();
+        wait_for(c"/go");
     }
     if arg(1) == Some(b"wait") {
-        wait_for_go();
+        wait_for(c"/go");
     }
     if arg(1) == Some(b"pipes") {
         return hold(b"pipes", pipes());
@@ -344,6 +358,28 @@ fn main() -> i32 {
         let held = take(6);
         copies(256, true);
         return hold(b"mapped", held + take(usize::MAX));
+    }
+    if arg(1) == Some(b"again") {
+        const HALF: usize = 2 << 20;
+        let fd = one_byte_file();
+        let p = syscall(nr::MMAP, [0, 2 * HALF, 3, 0x22, usize::MAX, 0]);
+        check(p > 0, "mmap");
+        touch(p as usize, 2 * HALF);
+        fill(fd);
+        print(b"full\n");
+        wait_for(c"/go");
+        say(b"more", fill(fd) as usize >> 10);
+        if arg(2) == Some(b"touch") {
+            print(b"\n");
+            wait_for(c"/touch");
+            touch(p as usize, 2 * HALF);
+            return hold(b"more", fill(fd) as usize >> 10);
+        }
+        let half = [p as usize + HALF, HALF, 0, 0, 0, 0];
+        check(syscall(nr::MUNMAP, half) == 0, "munmap");
+        let anew = [p as usize, HALF, 3, 0x32, usize::MAX, 0];
+        check(syscall(nr::MMAP, anew) == p, "mmap in its place");
+        return hold(b"\nmore", fill(fd) as usize >> 10);
     }
     let write = Some(&b"write"[..]);
     if arg(1) == write || arg(2) == write || arg(5) == write {

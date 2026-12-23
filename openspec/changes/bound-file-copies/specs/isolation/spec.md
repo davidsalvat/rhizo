@@ -34,6 +34,10 @@ NOT be refused them, whatever other cells took.
 - **WHEN** a cell with a memory limit writes a file of its own while all other memory is set aside for others
 - **THEN** it can fill its limit
 
+#### Scenario: Tables counted once after a resume
+- **WHEN** a cell with a memory limit is copied, changes its files, is suspended and is resumed, several times
+- **THEN** what it counts does not grow from one resume to the next
+
 ### Requirement: Closing without memory
 Unlike on Linux, a `close` refused because there is no memory for a copy
 SHALL leave the descriptor open, and `dup2` and `dup3` over an open

@@ -62,7 +62,7 @@ impl Pager<Format, DirectMap> for CellPager<'_, '_> {
             .0
             .lazy
             .as_mut()
-            .is_some_and(|lazy| lazy.page_in(pt, &mut cell_frames(self.2), addr))
+            .is_some_and(|lazy| lazy.page_in(pt, self.2, addr))
         {
             return true;
         }
@@ -73,7 +73,7 @@ impl Pager<Format, DirectMap> for CellPager<'_, '_> {
 
     fn discard(&mut self, addr: u64, len: u64) {
         if let Some(lazy) = self.0.lazy.as_mut() {
-            lazy.discard(addr, len);
+            lazy.unmapped(self.2, addr, len);
         }
     }
 
@@ -158,7 +158,7 @@ impl CopyFrames<'_> {
 impl Frames for CopyFrames<'_> {
     #[inline(always)]
     fn alloc(&mut self) -> Option<u64> {
-        if self.meter.used() >= self.meter.limit() && self.copies_kept() {
+        if self.meter.is_full() && self.copies_kept() {
             return None;
         }
         KernelFrames.alloc()

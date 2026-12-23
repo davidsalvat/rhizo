@@ -113,8 +113,9 @@ inherits is not counted for it today.
   the old ones stay with its copies.
 - A restored cell's tables are counted at its restore, in place or from
   bytes, as if it had just made them its own; one that got the shared base
-  back is charged when it first changes them, as any other. This holds once
-  both this change and `resumed-files` are in main.
+  back is charged when it first changes them, as any other. Its suspend
+  leaves them out of the count its resume takes over
+  (`count-restored-cells`), so they count once.
 - What a cell with a memory limit counts is set aside for it already, so it is
   not asked of the kernel. A limited cell, however full the machine, can
   change what it inherited as long as its limit has room: 66 KB of tables at

@@ -12,6 +12,7 @@ proposal gives; the pull request shows both results.
 - [ ] 1.5 `cargo xtask bench --icount-only` on both architectures: no gated count beyond its threshold, and the table of D4 again with the final code, the tables' check and the counting included; open, create and unlink do not rise
 
 - [x] 1.6 A cell's tables are counted for it, and what its limit has set aside covers them (D2). Verify in-kernel `a_reserved_cell_changes_shared_files_beside_a_hog`, a limited cell beside the copies of 1.3, and `reserved_probe_beside_an_unlimited_hog`, on 1 and 4 CPUs on both architectures
+- [x] 1.7 A restored cell's tables count once (D2). Verify the host test `restored_tables_are_counted_once` and in-kernel `tables_count_once_after_a_resume` on both architectures
 
 ## 2. The host and live views
 

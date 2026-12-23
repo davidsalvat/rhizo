@@ -2598,7 +2598,7 @@ fn modules_part(p: &ModulesPart) -> Result {
         "delegator",
     ])?);
     let shown =
-        "delegated modules python 3, numpy, net; 2 children, mem 8M, 4 sockets, approver parent";
+        "delegated modules python 3, numpy, net; 2 children, mem 8M, 4 sockets, approver host";
     let out = wait(
         "`rhizo ps --tree` shows the policy the agent delegated to its module",
         shown,
@@ -4400,6 +4400,93 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "an interrupted `rhizo module build` leaves no builder",
                 "status 143, and the last cell killed in `rhizo ps`",
             )?;
+            // What a package's import may do to its build, the builder being
+            // suspended, saved and resumed before it (change
+            // `host-computes-tree-digest`): one that changes its own file,
+            // its size the same, is found out from the files themselves, and
+            // one that ends the builder ends the build. Neither writes a
+            // module nor leaves a builder.
+            for (name, source, why) in [
+                (
+                    "sneaky",
+                    "ANSWER = 42\nwith open(__file__, 'r+b') as f:\n    f.write(b'ANSWER = 41')\n",
+                    "its warm-up changed files: \
+                     /usr/lib/python3.13/site-packages/rhizo_sneaky/__init__.py",
+                ),
+                ("ending", "import os\nos._exit(7)\n", "ended before `warm`"),
+            ] {
+                let wheel = crate::hostnet::wheel(&[
+                    (&format!("rhizo_{name}/__init__.py"), source.as_bytes()),
+                    (
+                        &format!("rhizo_{name}-1.0.dist-info/METADATA"),
+                        format!("Name: rhizo-{name}\nVersion: 1.0\n").as_bytes(),
+                    ),
+                ]);
+                let staged = module_cache.join("staged");
+                std::fs::write(&staged, wheel).map_err(|e| format!("{}: {e}", staged.display()))?;
+                let sha = crate::cpython::sha256(&staged)?;
+                let its_lock = files.join(format!("{name}.txt"));
+                let cached = module_cache.join(&sha);
+                std::fs::rename(&staged, &cached)
+                    .and_then(|()| {
+                        std::fs::write(
+                            cached.with_extension("name"),
+                            format!("rhizo_{name}-1.0-py3-none-any.whl"),
+                        )
+                    })
+                    .and_then(|()| {
+                        std::fs::write(
+                            &its_lock,
+                            format!("rhizo-{name}==1.0 --hash=sha256:{sha}\n"),
+                        )
+                    })
+                    .map_err(|e| format!("cannot seed {}: {e}", module_cache.display()))?;
+                refused_with(
+                    &[
+                        "module",
+                        "build",
+                        &its_lock.to_string_lossy(),
+                        "--name",
+                        name,
+                        "--version",
+                        "1.0",
+                        "--import",
+                        &format!("rhizo_{name}"),
+                        "--out",
+                        &out_arg,
+                        "--offline",
+                    ],
+                    why,
+                )?;
+                let out = ok(&["ps"])?;
+                must(
+                    !files.join(format!("{name}-1.0.rzmod")).exists()
+                        && out
+                            .lines()
+                            .rfind(|l| l.contains("cpython"))
+                            .is_none_or(|l| l.contains("killed") || l.contains("exited")),
+                    "a build given up in its warm-up writes no module and leaves no builder",
+                    &format!("no `{name}-1.0.rzmod`, and the last cell ended in `rhizo ps`"),
+                )?;
+            }
+            // A module file whose manifest names another tree is refused
+            // before the operator is asked for the key.
+            let mut other = std::fs::read(&module).map_err(|e| e.to_string())?;
+            let digest = built[0].1.as_bytes();
+            let at = other
+                .windows(digest.len())
+                .rposition(|w| w == digest)
+                .ok_or("the manifest holds no tree digest")?;
+            other[at] = if other[at] == b'0' { b'1' } else { b'0' };
+            let other_path = files.join("other-1.0.rzmod");
+            std::fs::write(&other_path, &other).map_err(|e| e.to_string())?;
+            for command in ["review", "approve"] {
+                refused_with(
+                    &["module", command, &other_path.to_string_lossy()],
+                    "the files installed are not the tree its manifest names",
+                )?;
+            }
+            let _ = std::fs::remove_file(&other_path);
             ok(&["module", "load", &module.to_string_lossy(), "--unsigned"])?;
             let out = ok(&["module", "list"])?;
             must(

@@ -733,6 +733,20 @@ impl Link {
     }
 }
 
+/// What sessions of suspended cell `was`, ended meanwhile, are still to give
+/// back goes to `id`, the cell it came back as.
+#[cold]
+#[inline(never)]
+pub(super) fn credits_follow(was: u32, id: u32) {
+    if ACTIVE.load(Ordering::Relaxed) {
+        LINK.with(|l| {
+            for c in l.credits.iter_mut().filter(|c| c.0 == was) {
+                c.0 = id;
+            }
+        });
+    }
+}
+
 impl Host {
     /// Registers accelerator `id` (the host, design D5), served by the
     /// broker at `accel=`: the models it serves, one bit each in its
@@ -1082,7 +1096,7 @@ impl Host {
             return;
         };
         for (cell, bytes) in LINK.with(|l| core::mem::take(&mut l.credits)) {
-            self.with_live(cell, |l| l.frames.credit(bytes));
+            self.credit(cell, bytes);
         }
         let owed = with_net(|net| {
             LINK.with(|l| {
@@ -1537,15 +1551,16 @@ impl Host {
                     (s.refill, s.imported) = (true, 0);
                     put_back = true;
                 }
-                // Its new memory meter counts nothing yet.
                 s.cell = id;
+                let was = s.counted;
                 s.counted = s.tokens.as_ref().map_or(0, |t| {
                     (t.len() as u64 * TOKEN_BYTES).div_ceil(FRAME_SIZE) * FRAME_SIZE
                 });
-                count += s.counted;
+                // It never has fewer than it was suspended with.
+                count += s.counted.saturating_sub(was);
             }
         });
-        let _ = live.frames.charge(count);
+        live.frames.bring(count);
         if put_back {
             ACTIVE.store(true, Ordering::Relaxed);
             self.wire_due = 0;
@@ -1674,7 +1689,7 @@ impl Host {
             });
         }
         with_net(|net| super::held::replace_sockets(net, &mut live.fs, &replaced));
-        let _ = live.frames.charge(count);
+        live.frames.bring(count);
         if !replaced.is_empty() {
             ACTIVE.store(true, Ordering::Relaxed);
             self.wire_due = 0;
