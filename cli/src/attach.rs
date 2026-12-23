@@ -204,8 +204,9 @@ mod tests {
     }
 
     /// A server that takes the connection (in its backlog) and never
-    /// answers: the sender waits on the first Ctrl-C for good, and keys are still read; the
-    /// ones past the queue are dropped, and Ctrl-] still detaches.
+    /// answers: the sender waits on the first Ctrl-C for good, and keys
+    /// are still read; the ones past the queue are dropped, and Ctrl-]
+    /// still detaches.
     #[test]
     fn attach_signals_detach_while_the_server_hangs() {
         let dir = Dir(std::env::temp_dir().join(format!("rhizo-attach-{}", std::process::id())));
