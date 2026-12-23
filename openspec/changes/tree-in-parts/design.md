@@ -66,6 +66,13 @@ nodes out of it (D2).
 
 ## D2. The cursor (no queue)
 
+**The common case opens no walk.** When no walk is open, a cell that
+exits above a few descendants has them ended or promoted in `settle`
+itself, as the walk's first part, within the same bounds (512 cells,
+5 ms). A walk opens only for what is left after that. So what `run`,
+`ps` and a waiting parent see at once does not change, and
+`crowded_end` and `crowded_kill` stay level.
+
 The tree has `parent`, `first_child` and `next_sibling`. A post-order
 walk keeps only `cursor`, the next node to act on, and `top`.
 
@@ -159,6 +166,16 @@ sleepers with the wake time `u64::MAX`, at the back of their list: no
 copy, no shift. `next_wake` ignores that time. The walk finds the cell
 there as it finds any sleeper, through the scheduler's hints, with
 `take_cell`. No new container and no new lookup.
+
+**A risk measured first (task 1.0).** The sleepers' list is a `VecDeque`.
+Taking a cell from its middle shifts the shorter side. With 65,000
+stopped cells taken in the walk's order, not the list's, one end could
+move up to about 0.75 MiB (24-byte entries) instead of costing 2.5 µs.
+Task 1.0 measures a kill with all 65,000 cells stopped among the
+sleepers. If the shifts show, the order changes before task 3.1 is
+written. Either the walk takes the stopped cells of its part in the
+list's order, or a stopped cell's entry is left as a hole that the next
+compaction drops, as the tree's gone nodes are.
 
 **Room for them.** At its mark, before anything is stopped, the walk
 reserves room in the sleepers' list for every live cell then (8 bytes a
@@ -259,8 +276,15 @@ deadline that meets a busy subtree is spent anyway, with an `expired`
 record saying it was left to the walk that was open. A suspended cell
 resumes with it spent, as today.
 
-**Turns.** The open walks that are not waiting take turns, round robin:
-one part per turn of the host's loop in all.
+**Turns.** A part belongs to the turn of the host's loop, not to one
+walk: one part per turn in all. The open walks that are not waiting take
+turns at starting it, round robin. When a walk ends, or has nothing left
+to do, before the part's 512 cells or 5 ms, the next open walk goes on
+within the same part. Otherwise a domain whose cells keep exiting above
+one child each would open a stream of tiny end walks, each worth a turn,
+and a host's `kill --tree` would wait behind them. Test: a kill of 4,000
+cells beside a domain that does that ends in as many parts as it would
+alone, give or take one.
 
 **The wrappers.** `Host::kill_tree` and `Host::suspend_tree` remain, and
 run every part at once.
