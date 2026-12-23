@@ -84,7 +84,7 @@ impl Services for FakeServices {
 pub(crate) struct World {
     pub(crate) cell: Cell,
     abi: Abi,
-    mem: FakePhysicalMemory,
+    pub(crate) mem: FakePhysicalMemory,
     tlb: RecordingTlb,
     pub(crate) frames: CountingFrames,
     pub(crate) services: FakeServices,
@@ -373,7 +373,12 @@ pub(crate) struct Ranges {
     pub(crate) wx: WxRanges,
     backing: bool,
     next: u64,
-    pending: Option<(u64, PageSize, u64)>,
+    pub(crate) pending: Option<(u64, PageSize, u64)>,
+}
+
+std::thread_local! {
+    /// Whether the thread of a test holds a volume's lock.
+    pub(crate) static VOLUME_HELD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 impl Frames for Ranges {
@@ -399,6 +404,10 @@ impl Pager<Aarch64, FakePhysicalMemory> for Ranges {
         addr: u64,
         _: bool,
     ) -> bool {
+        assert!(
+            !VOLUME_HELD.get(),
+            "a page brought in under a volume's lock"
+        );
         if let Some((virt, size, phys)) = self.pending
             && (virt..virt + size.bytes()).contains(&addr)
         {

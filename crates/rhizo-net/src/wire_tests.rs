@@ -2,7 +2,7 @@
 //! talks to a `smoltcp` peer (10.0.0.1) over an in-memory wire.
 
 use super::tests::woken;
-use super::wire::{ORPHANS_MAX, Phy};
+use super::wire::{CLOSING_SHORT, ORPHANS_MAX, Phy};
 use super::*;
 use rhizo_hal::testing::QueueLink;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -424,7 +424,7 @@ fn closing_connections_of_a_domain_with_few_stay_when_the_kernel_is_short() {
     many.into_iter().for_each(|s| w.net.release(s));
     w.net.drop_network(3);
     w.run(2);
-    w.net.trim_closing(CLOSING_SHORT);
+    w.net.trim_closing();
     let mut want = vec![false; 5];
     want.resize(CLOSING_SHORT + 4, true);
     want.insert(0, true);
