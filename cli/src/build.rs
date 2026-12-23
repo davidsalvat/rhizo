@@ -238,10 +238,7 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
     let manifest = manifest(o, &arch, &lock, &tree)?;
     let file = file_name(&o.out, &o.name, &o.version);
     let bytes = ModuleFile::build(&snapshot, &manifest);
-    let tmp = file.with_extension("partial");
-    std::fs::write(&tmp, &bytes)
-        .and_then(|()| std::fs::rename(&tmp, &file))
-        .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    crate::private::write(&file, &bytes)?;
     println!(
         "built {} ({} bytes, tree {tree}, {}), unsigned: review it with `rhizo module review`",
         file.display(),

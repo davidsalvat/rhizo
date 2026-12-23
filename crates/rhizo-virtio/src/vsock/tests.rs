@@ -1140,13 +1140,10 @@ fn a_hostile_device_cannot_overrun_buffers() {
     }));
     assert_eq!(got, PAYLOAD_MAX, "clipped to the buffer");
     // A used entry naming a descriptor out of range or in the middle of a
-    // chain.
+    // chain: no packet.
     for id in [u16::MAX, 3] {
-        let mut dd = d.borrow_mut();
-        dd.next_chain(0);
-        dd.give_back(0, id, HEADER as u32);
-        drop(dd);
-        assert!(dev.recv(&mut |_, _| {}));
+        d.borrow_mut().give_back(0, id, HEADER as u32);
+        assert!(!dev.recv(&mut |_, _| panic!("not a packet")));
     }
     // Nothing is left to read, and the slots still work.
     assert!(!dev.recv(&mut |_, _| {}));

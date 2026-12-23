@@ -251,10 +251,7 @@ pub fn approve(state: &Path, paths: &Paths, file: &Path, key: Option<&str>) -> R
     std::fs::create_dir_all(&paths.catalogue)
         .map_err(|e| format!("{}: {e}", paths.catalogue.display()))?;
     let to = paths.catalogue.join(name);
-    let tmp = to.with_extension("partial");
-    std::fs::write(&tmp, &bytes)
-        .and_then(|()| std::fs::rename(&tmp, &to))
-        .map_err(|e| format!("{}: {e}", to.display()))?;
+    crate::private::write(&to, &bytes)?;
     let sig_to = crate::module_cmd::sig_path(&to);
     keys::write(&sig_to, &sig, 0o644, false)?;
     let m = ModuleFile::parse(&bytes)?.manifest;
