@@ -42,6 +42,7 @@ never committed.
 | One request | a request to a running agent | the same, over the serial console |
 | Suspend | `Host::suspend` | `PATCH /vm Paused` and `PUT /snapshot/create` (full) |
 | Diff snapshot | suspend, resume (lazy), one request, then the second `Host::suspend` timed; its size is that snapshot's heap bytes | on boots with dirty-page tracking: full snapshot, resume, one request, pause, diff snapshot |
+| Diff saved as a file | a tracked save, then resume (lazy), one request, suspend, and the save as a diff of the save before timed (`export_tracked`, as `cell.save_diff_us`); its size is that file's bytes, made in the kernel's memory, not sent to the host | the same diff snapshot: it is a file already, so the same figures |
 | Resume until the answer | `Host::resume` (lazy), one request | a new Firecracker process, `PUT /snapshot/load` (`File` backend, `resume_vm`), one request |
 | Fork N (1, 10, 100) until all answered | N copies of a frozen template, one after the other | N restores of one snapshot, one after the other, all kept running |
 | Host memory per instance at N | the Rhizo VM's PSS divided by N | the summed PSS of the N Firecracker processes divided by N |
@@ -55,95 +56,101 @@ what that path costs.
 
 ## Results
 
-Run [50753062780](https://github.com/davidsalvat/rhizo/actions/runs/50753062780)
-on commit `da24ba3`, 2026-12-21, GitHub-hosted `ubuntu-24.04`, runner
-class `amd-epyc-9v45-96-core-processor` (4 CPUs, KVM). It is the first
-run after change `incremental-suspend`. A suspend now moves the cell's
-frames into its snapshot instead of copying them, and a resume gives
-them back. Each cell of the tables reads: median (90th percentile,
-number of samples).
+Run [51296154062](https://github.com/davidsalvat/rhizo/actions/runs/51296154062)
+on commit `d68e763` (branch `w12-diff-compare`: `main` at `43cdbe0` and
+the two new rows), 2026-12-23, GitHub-hosted `ubuntu-24.04`, runner
+class `amd-epyc-9v74-80-core-processor` (4 CPUs, KVM). It is the first
+run with a diff saved as a file (change `diff-save`). Each cell of the
+tables reads: median (90th percentile, number of samples).
 - Rhizo: 3 boots per state size, 7 samples of each operation per boot,
   forks once per boot.
 - Firecracker: 7 boots and 7 restores per state size, 3 requests per
   boot, 3 diff snapshots, 3 rounds of forks.
 
 The previous run,
-[50716273851](https://github.com/davidsalvat/rhizo/actions/runs/50716273851)
-(commit `5ea52c1`, runner class `amd-epyc-9v74-80-core-processor`), came
-before that change. It ran on another class of machine. Only figures that
-do not depend on the machine compare across the two runs (memory and
-snapshot sizes), or figures that moved by far more than a machine could
-move them (suspend and resume).
+[50753062780](https://github.com/davidsalvat/rhizo/actions/runs/50753062780)
+(commit `da24ba3`, runner class `amd-epyc-9v45-96-core-processor`), ran
+on another class of machine. Only figures that do not depend on the
+machine compare across the two runs (memory and snapshot sizes).
 
 ### 16 MiB of state
 
 | Operation | Rhizo | Firecracker | Firecracker / Rhizo |
 |---|---|---|---|
-| Cold start until the answer | 907 µs (1.5 ms, 21) | 192.9 ms (195.3 ms, 7) | 213× |
-| One request to a running agent | 23 µs (24 µs, 21) | 787 µs (993 µs, 21) | 34× |
-| Suspend (full snapshot) | 18 µs (120 µs, 21) | 2,543 ms (3,520 ms, 7) | about 141,000× |
-| Diff snapshot after one request | 17 µs (17 µs, 21) | 15.6 ms (34.2 ms, 3) | 935× |
+| Cold start until the answer | 1.1 ms (1.4 ms, 21) | 222.6 ms (225.8 ms, 7) | 205× |
+| One request to a running agent | 24 µs (24 µs, 21) | 850 µs (1.1 ms, 21) | 36× |
+| Suspend (full snapshot) | 23 µs (172 µs, 21) | 2,478 ms (3,165 ms, 7) | about 110,000× |
+| Diff snapshot after one request | 21 µs (25 µs, 21) | 10.6 ms (22.8 ms, 3) | 515× |
+| Diff saved as a file after one request | 395 µs (476 µs, 21) | 10.6 ms (22.8 ms, 3) | 27× |
 | Snapshot size | 16.8 MiB | 512.0 MiB | 30× |
-| Diff snapshot size | 6 KiB | 534 KiB (1.0 MiB, 3) | 83× |
-| Resume until the answer | 39 µs (118 µs, 21) | 50.0 ms (51.0 ms, 7) | 1,274× |
-| Fork 1 until it answered | 420 µs (432 µs, 3) | 49.3 ms (51.9 ms, 3) | 117× |
-| Fork 10 until all answered | 1.7 ms (1.7 ms, 3) | 479 ms (551 ms, 3) | 288× |
-| Fork 100 until all answered | 15.2 ms (15.2 ms, 3) | 5,036 ms (5,204 ms, 3) | 332× |
-| Host memory per instance at 1 | 29.0 MiB | 29.5 MiB | 1.0× |
-| Host memory per instance at 10 | 3.0 MiB | 4.0 MiB | 1.4× |
-| Host memory per instance at 100 | 358 KiB | 2.1 MiB | 6.0× |
-| Kernel memory per cell at 1, 10, 100 | 72, 63, 63 KiB | — | — |
-| Rhizo VM boot, once per machine | 10.2 ms (10.8 ms, 3) | — | — |
+| Diff snapshot size | 7 KiB | 530 KiB (534 KiB, 3) | 82× |
+| Diff file size | 2.7 MiB | 530 KiB (534 KiB, 3) | 0.2× |
+| Resume until the answer | 42 µs (141 µs, 21) | 49.4 ms (51.5 ms, 7) | 1,166× |
+| Fork 1 until it answered | 419 µs (442 µs, 3) | 49.5 ms (50.3 ms, 3) | 118× |
+| Fork 10 until all answered | 1.7 ms (1.7 ms, 3) | 492 ms (501 ms, 3) | 295× |
+| Fork 100 until all answered | 15.4 ms (15.6 ms, 3) | 5,176 ms (5,571 ms, 3) | 337× |
+| Host memory per instance at 1 | 30.3 MiB | 29.6 MiB | 1.0× |
+| Host memory per instance at 10 | 3.1 MiB | 4.6 MiB | 1.5× |
+| Host memory per instance at 100 | 372 KiB | 2.1 MiB | 5.8× |
+| Kernel memory per cell at 1, 10, 100 | 72, 64, 63 KiB | — | — |
+| Rhizo VM boot, once per machine | 10.7 ms (11.1 ms, 3) | — | — |
 
 ### 128 MiB of state
 
 | Operation | Rhizo | Firecracker | Firecracker / Rhizo |
 |---|---|---|---|
-| Cold start until the answer | 10.2 ms (10.4 ms, 21) | 518.7 ms (525.7 ms, 7) | 51× |
-| One request to a running agent | 238 µs (293 µs, 21) | 1.2 ms (1.3 ms, 21) | 4.9× |
-| Suspend (full snapshot) | 24 µs (145 µs, 21) | 2,460 ms (3,010 ms, 7) | about 101,000× |
-| Diff snapshot after one request | 23 µs (23 µs, 21) | 4.4 ms (41.5 ms, 3) | 194× |
+| Cold start until the answer | 9.8 ms (9.9 ms, 21) | 561.6 ms (637.0 ms, 7) | 57× |
+| One request to a running agent | 249 µs (314 µs, 21) | 1.1 ms (1.2 ms, 21) | 4.5× |
+| Suspend (full snapshot) | 26 µs (182 µs, 21) | 2,355 ms (3,020 ms, 7) | about 91,000× |
+| Diff snapshot after one request | 25 µs (28 µs, 21) | 43.6 ms (131.6 ms, 3) | 1,767× |
+| Diff saved as a file after one request | 406 µs (516 µs, 21) | 43.6 ms (131.6 ms, 3) | 107× |
 | Snapshot size | 128.8 MiB | 512.0 MiB | 4.0× |
-| Diff snapshot size | 8 KiB | 1.2 MiB (1.2 MiB, 3) | 162× |
-| Resume until the answer | 316 µs (421 µs, 21) | 325.9 ms (345.4 ms, 7) | 1,031× |
-| Fork 1 until it answered | 919 µs (2.3 ms, 3) | 321 ms (328 ms, 3) | 350× |
-| Fork 10 until all answered | 4.2 ms (10.5 ms, 3) | 3,246 ms (3,291 ms, 3) | 781× |
-| Fork 100 until all answered | 38.0 ms (39.4 ms, 3) | 32,256 ms (32,966 ms, 3) | 849× |
-| Host memory per instance at 1 | 141.0 MiB | 147.0 MiB | 1.0× |
-| Host memory per instance at 10 | 14.2 MiB | 16.5 MiB | 1.2× |
-| Host memory per instance at 100 | 1.5 MiB | 3.5 MiB | 2.4× |
-| Kernel memory per cell at 1, 10, 100 | 132, 69, 63 KiB | — | — |
-| Rhizo VM boot, once per machine | 9.4 ms (11.5 ms, 3) | — | — |
+| Diff snapshot size | 8 KiB | 1.2 MiB (1.2 MiB, 3) | 159× |
+| Diff file size | 2.7 MiB | 1.2 MiB (1.2 MiB, 3) | 0.5× |
+| Resume until the answer | 288 µs (399 µs, 21) | 312.8 ms (329.6 ms, 7) | 1,086× |
+| Fork 1 until it answered | 978 µs (980 µs, 3) | 310 ms (325 ms, 3) | 317× |
+| Fork 10 until all answered | 3.7 ms (4.0 ms, 3) | 3,173 ms (3,295 ms, 3) | 860× |
+| Fork 100 until all answered | 35.2 ms (37.8 ms, 3) | 31,679 ms (32,029 ms, 3) | 900× |
+| Host memory per instance at 1 | 142.4 MiB | 146.6 MiB | 1.0× |
+| Host memory per instance at 10 | 14.3 MiB | 16.5 MiB | 1.2× |
+| Host memory per instance at 100 | 1.5 MiB | 3.5 MiB | 2.3× |
+| Kernel memory per cell at 1, 10, 100 | 144, 71, 63 KiB | — | — |
+| Rhizo VM boot, once per machine | 12.1 ms (13.1 ms, 3) | — | — |
 
 ## Reading
 
 ### Where Rhizo wins
 
-- **Time, everywhere a whole VM is involved.** Cold start is 51 to 213
-  times faster. Booting Linux is most of Firecracker's 193 ms at 16 MiB.
-  A copy until it answers is 117 to 849 times faster.
-- **Suspend and resume, since change `incremental-suspend`.**
-  - **Suspend.** Rhizo's suspend takes 18 and 24 µs. Before the change
-    it took 2.0 and 14.9 ms, in the previous run. It moves the cell's
-    frames into the snapshot instead of copying them, so its time hardly
-    depends on the state.
-  - **Resume until the answer.** It takes 39 and 316 µs, 1,031 to 1,274
-    times faster than Firecracker. Before the change it took 1.5 and
-    12.4 ms. Frames come back without a copy on the first touch, and
-    the answer reads every page.
-- **The diff row, now with Rhizo's column.** Rhizo's second suspend,
-  after one request, takes 17 and 23 µs. Firecracker's diff snapshot
-  takes 15.6 and 4.4 ms. Rhizo's diff size is 6 and 8 KiB: its records
-  and sections, every page staying in a frame. Firecracker's diff is 534
-  KiB and 1.2 MiB. See "What to keep in mind" for what the two hold.
+- **Time, everywhere a whole VM is involved.** Cold start is 57 to 205
+  times faster. Booting Linux is most of Firecracker's 223 ms at 16 MiB.
+  A copy until it answers is 118 to 900 times faster.
+- **Suspend and resume** (change `incremental-suspend`). Rhizo's suspend
+  takes 23 and 26 µs: it moves the cell's frames into the snapshot
+  instead of copying them, so its time hardly depends on the state.
+  Resume until the answer takes 42 and 288 µs, 1,086 to 1,166 times
+  faster than Firecracker; frames come back without a copy on the first
+  touch, and the answer reads every page.
+- **The diff in memory.** Rhizo's second suspend, after one request,
+  takes 21 and 25 µs; Firecracker's diff snapshot takes 10.6 and
+  43.6 ms. Rhizo's diff size is 7 and 8 KiB: its records and sections,
+  every page staying in a frame. Firecracker's diff is 530 KiB and
+  1.2 MiB. See "What to keep in mind" for what the two hold.
+- **The diff as a file, in time** (change `diff-save`). Saving it as a
+  diff of the last tracked save takes 395 and 406 µs, and its time
+  hardly depends on the state. Firecracker's diff snapshot takes 27 and
+  107 times that. The two do not do the same work: Rhizo's figure is
+  the file's bytes made in the Rhizo VM's memory, not yet sent to the
+  host, while Firecracker's includes writing its files to the host's
+  page cache. Firecracker's 128 MiB figure is also uncertain (see "One
+  run on a shared runner").
 - **Copies, in time and in memory.** A Rhizo copy writes one byte of
   its state per request, and pays one 4 KiB page for it (change
   `cow-small-pages`; `cell.large_write_bytes` in `bench/README.md` is
   36 KiB for such a copy).
   - Kernel memory per cell is 63 KiB at 100 copies, the same as in the
     previous run. That figure does not depend on the machine.
-  - Host memory per instance at 100 copies is 6.0 times smaller than
-    Firecracker's at 16 MiB of state (358 KiB against 2.1 MiB), and 2.4
+  - Host memory per instance at 100 copies is 5.8 times smaller than
+    Firecracker's at 16 MiB of state (372 KiB against 2.1 MiB), and 2.3
     times smaller at 128 MiB (1.5 against 3.5 MiB). Both sides count the
     shared state once, so 1/100 of it is in each figure (0.16 and
     1.28 MiB).
@@ -155,42 +162,48 @@ move them (suspend and resume).
   These per-copy figures are estimated from the rows above, not
   measured apart.
 - **A copy is cheaper than a cold start.** At 16 MiB a copy answers in
-  420 µs against 907 µs for a cold start.
+  419 µs against 1.1 ms for a cold start.
 - **Cost that hardly grows with the state.** A Rhizo copy costs 0.42 ms
-  at 16 MiB and 0.92 ms at 128 MiB. A Firecracker restore grows from 49 to
-  321 ms, because the guest faults its state back from the memory file
+  at 16 MiB and 0.98 ms at 128 MiB. A Firecracker restore grows from 49 to
+  310 ms, because the guest faults its state back from the memory file
   page by page when the agent reads it. Design D7 makes every answer read
   every page on purpose: a lazy restore that never touches its memory
   would look free until the agent works.
 
 ### Where Rhizo loses or ties
 
+- **The diff file is larger than Firecracker's.** Rhizo's diff file is
+  2.7 MiB at 16 and at 128 MiB of state (2,816,519 and 2,817,863 bytes;
+  `cell.save_diff_bytes`, at 8 MiB, is 2,816,423): 5.2 and 2.2 times
+  Firecracker's diff. It does not grow with the state, so the pages the
+  request wrote are a small part of it. What the rest is has not been
+  measured apart. By the code, a page is marked clean at a tracked save
+  only if it is writable and not writable-or-executable
+  (`rhizo_snapshot::Snapshot::export_tracked`), so the agent's read-only
+  and executable pages are written whole in every diff.
 - **Memory with a single instance: a tie.** At one copy both sides hold
-  the agent's whole state once (29.0 against 29.5 MiB at 16 MiB, 141.0
-  against 147.0 MiB at 128 MiB). Rhizo's advantage grows with the number
-  of copies; at 10 copies it is only 1.2 to 1.4 times.
-- **A suspended Rhizo cell keeps its memory.** Since the change, a
-  suspended cell's frames stay in the Rhizo VM, held by its snapshot and
-  counted against its quota. A paused Firecracker VM whose snapshot is
-  on disk can exit and give its memory back to the host. Rhizo gives a
-  suspended cell's memory back only when the snapshot is exported to a
-  file and dropped. Export copies every page, like the full suspend
-  before the change, and this comparison does not time it.
-- **No diff on disk.** Firecracker's diff is a file, merged into its
-  base before a restore. Rhizo's second snapshot is in kernel memory. An
-  export of only what changed since an earlier export is a later change
-  (snapshot format version 20).
-- **Spread of Rhizo's suspend.** The 90th percentile is 6 to 7 times the
-  median (120 against 18 µs at 16 MiB, 145 against 24 µs at 128 MiB).
-  Before the change it was 18 to 20 times, in milliseconds. The cause
-  of that tail was measured on the diagnostic branch: the first suspends
-  of a boot wrote their heap buffer into guest memory the host had never
-  backed. That buffer is gone. What is left is a tail of about 100 µs
-  that has not been investigated. The diff suspend has none (17 against
-  17 µs).
-- **A request to a running agent with 128 MiB of state** takes 238 µs:
-  the digest reads one word of each of its 32,768 pages. It is only 4.9
-  times faster than Firecracker's 1.2 ms, of which the serial console is
+  the agent's whole state once (30.3 against 29.6 MiB at 16 MiB, 142.4
+  against 146.6 MiB at 128 MiB). Rhizo's advantage grows with the number
+  of copies; at 10 copies it is only 1.2 to 1.5 times.
+- **A suspended Rhizo cell keeps its memory.** A suspended cell's frames
+  stay in the Rhizo VM, held by its snapshot and counted against its
+  quota. A paused Firecracker VM whose snapshot is on disk can exit and
+  give its memory back to the host. Rhizo gives a suspended cell's
+  memory back only when the snapshot is saved to a file and dropped. A
+  whole save copies every page, and this comparison does not time it;
+  a diff save copies the pages written since the last tracked save, and
+  the rows above time it.
+- **The diff file stays in the kernel's memory here.** The row times
+  the file's bytes made in the Rhizo VM. `rhizo save` then sends them to
+  the host over TCP, which this comparison does not time. Firecracker's
+  figure includes writing its files to the host's page cache.
+- **Spread of Rhizo's suspend.** The 90th percentile is 7 to 8 times the
+  median (172 against 23 µs at 16 MiB, 182 against 26 µs at 128 MiB).
+  The tail of about 150 µs has not been investigated. The diff suspend
+  has almost none (25 against 21 µs, 28 against 25 µs).
+- **A request to a running agent with 128 MiB of state** takes 249 µs:
+  the digest reads one word of each of its 32,768 pages. It is only 4.5
+  times faster than Firecracker's 1.1 ms, of which the serial console is
   about 1 ms.
 
 ### What to keep in mind
@@ -214,17 +227,26 @@ move them (suspend and resume).
 - **Snapshots in the page cache.** No `fsync`; the first restore after a
   snapshot is dropped. A restore from a cold disk is slower for
   Firecracker and is not measured.
-- **One run on a shared runner**, with small sample counts for the fork
-  and memory rows. Ratios of 10× and more are robust to that. The memory
-  ratios at 1 and 10 copies (1.0 to 1.4×) are within what another run
-  could move; those at 100 copies (2.4 and 6.0×) did not move across
+- **One run on a shared runner**, with small sample counts for the fork,
+  memory and Firecracker diff rows. Ratios of 10× and more are robust to
+  that, except for Firecracker's diff snapshot at 128 MiB: its 3
+  samples do not agree between runs. It was 4.4 ms (p90 41.5 ms) in the
+  previous run and 43.6 ms (p90 131.6 ms) in this one, on another class
+  of machine. So the 1,767× of the in-memory diff and the 107× of the
+  diff file rest on that spread. Against the previous run's 4.4 ms they
+  would be about 180× and 11×. The results keep only the median and
+  the 90th percentile, not each sample. The memory
+  ratios at 1 and 10 copies (1.0 to 1.5×) are within what another run
+  could move; those at 100 copies (2.3 and 5.8×) did not move across
   the three rounds of this run.
 - **What a snapshot size means.** Rhizo's snapshot size is the bytes it
   holds: its heap bytes plus the frames it refers to. Its diff size is
   its heap bytes alone: the records and sections it adds, the pages it
-  copied among them. Firecracker's sizes are the files it wrote.
+  copied among them. Its diff file size is the bytes of the file
+  `rhizo save --since` would write. Firecracker's sizes are the files it
+  wrote.
 - **Not yet measured:** gVisor checkpoint and restore, a CPython agent,
-  AArch64, parallel restores, and a Rhizo snapshot exported to a file
+  AArch64, parallel restores, and a whole Rhizo snapshot saved to a file
   (tasks 7.1 to 7.4 of change `add-vm-comparison`).
 
 ## Reproducing
