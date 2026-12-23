@@ -25,11 +25,17 @@ refused tree request with that reason.
 - **THEN** checks in another domain, joined to it by no handle of the host's, do the same work as before
 
 ### Requirement: Cutting authority is never too complex
-Revoking, killing, ending, and lowering a cell's egress without changing
-its ceiling SHALL never be refused for the exposure check's work. A
-promotion at a parent's end whose check passes the bound SHALL end the
-cell instead.
+Revoking, killing, ending, closing a handle, and lowering a cell's egress
+without changing its ceiling SHALL never be refused for the exposure
+check's work. The bound SHALL hold for each hold of the kernel's lock,
+however many checks it runs. Promotions at a parent's end SHALL be
+checked together after the end, and a promoted child whose check finds
+the bound spent SHALL end instead, whichever sibling spent it.
 
 #### Scenario: The parent cuts a tangle
 - **WHEN** a child has made its component too complex to check
 - **THEN** its parent still lowers the child's egress to `none`, revokes its handles and kills it
+
+#### Scenario: A sibling spends the promotions' budget
+- **WHEN** a parent ends with two children to promote, one of them in a component too complex to check
+- **THEN** that child ends, and the other may end too if the first spent the budget; neither ends the parent's ancestors' cells

@@ -553,11 +553,101 @@ parent with network, each with one channel. The PR measures each at
 | Hub is the workers' parent | 8N: workers reach only themselves, since the hub is their ancestor | ~4,000 |
 | Hub is the workers' sibling | 11N: one group, which reaches all through the hub | ~3,000 |
 | Pipeline: each worker to the next | 10N | ~3,200 |
+| N agents holding one accelerator, or N readers of one view with one writer | 6N, each object expanded once per walk (point 1) | ~5,000 |
 | Tree of managers, depth d, each worker's channel to its manager | (5 + 5d)N: each cell is walked once per manager above it | d = 3: ~1,600; d = 6: ~900 |
 
 A tree of managers six levels deep falls under 1,000 cells. Reported to
 the coordinator before the code; options are P5 (fewer lookups per unit)
 or a higher bound.
+
+### Decided after review (the coordinator's six points)
+
+**1. An object's holders are expanded once per walk (needed).** Today each
+holder reached enumerates every holder of its object: N² for N agents on
+one accelerator or N readers of one view. A walk marks each expansion in a
+sorted set of `(object, side)` it carries:
+- an endpoint's or an accelerator's holders are joined, so expanded once;
+- the peer endpoint's holders once, from the first holder that may send
+  (any, undirected);
+- a view's readers once, from the first writer (all holders once,
+  undirected).
+
+Each expansion counts its holders as work. The table below gets both
+shapes.
+
+**2. `ends` sees what is about to change.** `ends` counts the grants as
+they are, but a check runs before its grant is made (the records in
+`extra`) and, since C1, against the tree after a move (`After`). Entering
+a subtree is never wrong, since Lemma 2 only allows skipping. So a
+subtree is skipped only when sure:
+- a cell is taken to have ends if `ends` says so, if it is an ancestor
+  or self of a cell named in `extra` (holder, or object cell), or, under
+  `After`, if it is an ancestor or self of the moved top's new parent
+  while `ends(top)` is not zero;
+- the old ancestors keep their count, which only enters more.
+
+The walkers of Lemma 1 are chosen by the same rule. The property test
+covers it: with the rule removed, it fails, a grant whose new record is
+the only end in its subtree being admitted where the oracle refuses.
+
+**3. The bound is per hold of the lock.** `Grants` keeps the work left in
+the current hold. The kernel refills it each time it takes the lock under
+which grants are checked (`with_handles`, and `handles_admit` and
+`handles_admit_change`), and nowhere else.
+
+These operations run more than one check in one hold, and so share one
+budget:
+- a fork into many copies (`inherit`, one check over all of them);
+- copying a bundle's or a fork's channels (`copy_endpoints`, one per
+  channel);
+- a message carrying up to 16 handles (`transfer` and `rehome`, one per
+  handle).
+
+The PR lists any other found while coding. **Promotions at an end** are
+checked after everything that ends has gone (as today, `ended.promoted`
+after `Tree::end`), all in one hold, each subtree's walkers in the same
+groups (P3), so walks are shared.
+
+When the budget runs out, the promoted subtrees not yet admitted end, in
+the order of `ended.promoted`. **An honest child may then end because a
+hostile sibling used the budget.** The spec says so. Its parent chose to
+end with both children promoting.
+
+**4. Two domains joined by a grant of the host's.** A tangled side makes
+the other side's checks fail in every part of its domain that has
+handles, since the host joined their components. The way out is on that
+side: it drops (`close`) or revokes the handle that joins them, and
+neither runs a check. The text for `docs/security.md` says it.
+
+**5. Cost of `ends`.** Up to 16 insertions into a sorted vector per grant
+and per revocation. The PR gives the time of one grant and one revocation
+with 261,120 cells that all have a count, against today.
+
+A field in the tree's node is not free: `Node` is 64 bytes, a cache line,
+with no byte to spare. A side vector beside `nodes` would have to follow
+every insertion, burial and tidy of the nodes. So the count stays in
+`Grants`, and the tree's changes reach it through the kernel:
+- **A move or promotion** passes the old parent in its `Change`, and
+  `Grants::moved` subtracts `ends(top)` along the old ancestors and adds
+  it along the new ones.
+- **An end** subtracts `ends` of the ended cell along its surviving
+  ancestors and drops the entries of the cells that went. Records of a
+  gone cell later removed update only the side still in the tree.
+- **A rekey** moves the entry.
+
+`Grants::check` compares the kept counts with fresh ones, so the
+in-kernel tests that call it see a missed path.
+
+**6. The bound and the lock.**
+- `CHECK_WORK_MAX` is set so that a full hold takes at most 10 ms on the
+  slower architecture, from the measured cost of a unit. If the tree of
+  managers six deep stays under 1,000 cells, the walk carries each node's
+  place instead of looking it up (the part of P5 that does that). If it
+  is still under 1,000 after that, the figure goes to the coordinator,
+  and the bound is not raised past 10 ms.
+- The lock: the median and worst wait of a cell of another domain on
+  4 CPUs, while a cell repeats the most expensive admitted check, is
+  measured with the code and shown before any remedy.
 
 ### Not changed
 
