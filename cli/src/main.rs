@@ -1125,14 +1125,18 @@ fn grant_text(row: &rhizo_control::GrantInfo) -> String {
 }
 
 /// Text a cell or a module chose, for the operator's terminal: characters
-/// that move the cursor, colour the text or change its order are written as
-/// `\u{...}`, so that no name or line passes for another.
+/// that move the cursor, colour the text, change its order or cannot be seen
+/// are written as `\u{...}`. Letters that look alike stay as they are.
 pub(crate) fn shown(text: &[u8]) -> String {
     let mut out = String::new();
     for c in String::from_utf8_lossy(text).chars() {
-        let order = matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}'
-            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-        if (c.is_control() && c != '\t') || order {
+        let unseen = matches!(
+            c,
+            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                | '\u{feff}' | '\u{e0000}'..='\u{e007f}'
+        );
+        if (c.is_control() && c != '\t') || unseen {
             out.extend(c.escape_unicode());
         } else {
             out.push(c);
@@ -1348,7 +1352,8 @@ fn cmd_stats(dir: &Dir) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     /// What moves the cursor, colours or reorders text is written out, from
-    /// ESC to C1 controls and bidirectional overrides; the rest stays.
+    /// ESC to C1 controls, bidirectional overrides and characters nobody
+    /// sees; the rest stays.
     #[test]
     fn shown_text_only_prints() {
         let shown = |b: &[u8]| super::shown(b);
@@ -1361,6 +1366,11 @@ mod tests {
             shown(turned.as_bytes()),
             r"\u{202e}txt\u{2066}\u{200f}\u{61c}"
         );
+        for c in "\u{ad}\u{180e}\u{200b}\u{200d}\u{2028}\u{2060}\u{feff}\u{e0041}".chars() {
+            let name = format!("num{c}py");
+            let out = format!("num{}py", c.escape_unicode());
+            assert_eq!(shown(name.as_bytes()), out);
+        }
         assert_eq!(shown(b"\x9b\xff!"), "\u{fffd}\u{fffd}!");
         assert_eq!(
             super::shown_lines(b"one\r\ntwo\x1bc\rx\n"),
