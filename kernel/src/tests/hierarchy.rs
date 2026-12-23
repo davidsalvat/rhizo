@@ -7,6 +7,8 @@ use rhizo_cell::quota::Quota;
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(identifiers_are_per_domain),
+    ktest_case!(identifiers_are_never_used_twice),
+    ktest_case!(a_cell_leaves_the_host_identifiers),
     ktest_case!(a_placed_cell_keeps_its_thread),
     ktest_case!(a_restored_cell_keeps_its_thread),
     ktest_case!(tree_operations),
@@ -57,6 +59,91 @@ fn child(mib: u64, cells: u32) -> Spec {
 /// A cell that sleeps until it is ended.
 fn idle(host: &mut Host) -> u32 {
     spawn(host, "idle", &[])
+}
+
+/// Spec `cells`, "Identifiers are never used twice": past the last one no
+/// cell is made in any way or moved, and cells still end, their children
+/// promoted into domains of their own.
+fn identifiers_are_never_used_twice() {
+    // The four made below, then none.
+    let next = crate::cell::set_next_id(u32::MAX - 2 * rhizo_cap::limits::CELLS_MAX - 4);
+    let mut host = Host::new();
+    let [parent, a, b, asleep] = [(); 4].map(|()| idle(&mut host));
+    assert!(host.set_limits(parent, quota(64), 8));
+    let spec = Spec {
+        on_parent_end: OnParentEnd::Promote,
+        ..child(16, 0)
+    };
+    for id in [a, b] {
+        host.adopt(id, parent, spec.clone(), Actor::Host)
+            .expect("placed");
+    }
+    let snapshot = host.suspend(asleep).expect("suspended");
+
+    let image = crate::cell::test_image("idle");
+    let refused = Err(rhizo_cell::elf::ElfError::OutOfMemory);
+    assert_eq!(host.spawn(image, &[b"idle"], true, true), refused);
+    assert_eq!(host.fork(a, 2).unwrap_or_default(), []);
+    let resumed = host.resume(snapshot, Resume::Eager, true, true);
+    assert!(resumed.is_err(), "resumed with an identifier used before");
+    let moved = host.reparent(a, HOST, Actor::Host);
+    assert_eq!(moved, Err(TreeError::NoMemory));
+
+    assert!(host.kill(parent));
+    let domain = |id| host.tree().get(id).expect("promoted").domain();
+    let mut ids = [parent, a, b, asleep, domain(a), domain(b)];
+    ids.sort_unstable();
+    assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?} has one twice");
+    assert!(ids[0] != 0);
+    for id in [a, b] {
+        assert!(host.kill(id));
+    }
+    drop(host);
+    crate::cell::set_next_id(next);
+}
+
+/// Hostile, spec `cells`, "A cell leaves the host identifiers": once half
+/// are given, a cell gets no child and moves none, and the host still
+/// makes, forks, resumes and moves cells.
+fn a_cell_leaves_the_host_identifiers() {
+    const HALF: u32 = 1 << 31;
+    // The four made below, one child, then none for a cell.
+    let next = crate::cell::set_next_id(HALF - 5);
+    let mut host = Host::new();
+    let asker = spawn(&mut host, "asker", &[b"child"]);
+    let [parent, moved, asleep] = [(); 3].map(|()| idle(&mut host));
+    assert!(host.set_limits(asker, quota(32), 1), "room for a child");
+    host.grant_kernel(asker, rhizo_control::cell::kernel::SPAWN)
+        .expect("kernel endpoint");
+    assert!(host.set_limits(parent, quota(64), 8));
+    host.adopt(moved, parent, child(16, 0), Actor::Host)
+        .expect("placed");
+    let mut children = 0;
+    while host.finished(asker).is_none() {
+        if host.asleep(asker) && host.tree().children(asker).next().is_none() {
+            children += host.take_finished().len();
+            assert!(children < 2, "a second child was made");
+            assert!(host.wake(asker));
+        }
+        host.step();
+    }
+    assert_eq!(children, 1, "one child was made and ended");
+    let refused = (Ending::Exit(1), "FAIL a child\n".into());
+    assert_eq!(ended(&host, asker), refused, "the second child");
+    let by_cell = host.reparent(moved, HOST, Actor::Cell(parent));
+    assert_eq!(by_cell, Err(TreeError::NoMemory));
+
+    let snapshot = host.suspend(asleep).expect("suspended");
+    let resumed = host.resume(snapshot, Resume::Eager, true, true);
+    let resumed = resumed.unwrap_or_else(|_| panic!("not resumed"));
+    let made = idle(&mut host);
+    let forks = host.fork(made, 1).expect("forked by the host");
+    assert_eq!(host.reparent(moved, HOST, Actor::Host), Ok(()));
+    for id in [parent, moved, resumed, made, forks[0]] {
+        assert!(id >= HALF - 5 && host.kill(id));
+    }
+    drop(host);
+    crate::cell::set_next_id(next);
 }
 
 /// Spec `linux-abi`, "Identifiers per domain": `getpid` and the first
