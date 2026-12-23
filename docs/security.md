@@ -375,7 +375,7 @@ relies on:
 | `getdents64` (61/217) | fd, buffer, size | a directory fd; at most min(size, 64 KiB) built (S5) |
 | `mkdirat` (34/258), `mkdir` (—/83) | dirfd, path | memory asked first, file limit (S5) |
 | `unlinkat` (35/263), `unlink` (—/87), `rmdir` (—/84) | dirfd, path, flags | only `AT_REMOVEDIR`; non-empty directories refused |
-| `renameat` (38/264), `renameat2` (276/316), `rename` (—/82) | two dirfds and paths, flags | flags must be 0; a directory cannot move into itself |
+| `renameat` (38/264), `renameat2` (276/316), `rename` (—/82) | two dirfds and paths, flags | flags 0 or `RENAME_NOREPLACE` (else `EINVAL`), looked for under the volume's lock in a live view; a directory cannot move into itself |
 | `getcwd` (17/79) | buffer, size | `ERANGE` if too small; the path is bounded by the file limit |
 | `chdir` (49/80) | path | must be a directory |
 | `ftruncate` (46/77) | fd, length | a file; 0 ≤ length (`EINVAL`) ≤ 256 MiB (`EFBIG`) |

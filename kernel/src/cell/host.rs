@@ -634,7 +634,7 @@ impl Host {
         // after it ended is forgotten.
         let state = self.state();
         if !state.nudged.is_empty() {
-            let sched = &state.sched;
+            let sched = &mut state.sched;
             state.nudged.retain(|&id| sched.find(id).is_some());
         }
         self.collect();

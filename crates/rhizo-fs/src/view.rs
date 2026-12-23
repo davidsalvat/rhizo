@@ -674,6 +674,7 @@ impl Tables {
         let limit = &self.live(m).volume.0.limit;
         let fd = self.in_volume(m, change, 0, |t| {
             if !write {
+                t.makes_no_dir(base, rest, flags)?;
                 t.without_change(base, rest, flags)?;
             }
             if flags.create && t.lookup(base, rest).is_err() {
@@ -722,7 +723,7 @@ impl Tables {
     }
 
     /// `rename` with a side in a live view: only within one volume.
-    pub(crate) fn rename_view(&self, from: Route<'_>, to: Route<'_>) -> Result<()> {
+    pub(crate) fn rename_view(&self, from: Route<'_>, to: Route<'_>, replace: bool) -> Result<()> {
         match (from, to) {
             (
                 Route::View {
@@ -735,7 +736,9 @@ impl Tables {
                     base: to_base,
                     rest: to,
                 },
-            ) if a == b => self.in_volume(a, true, 0, |t| t.rename(from_base, from, to_base, to)),
+            ) if a == b => self.in_volume(a, true, 0, |t| {
+                t.rename_with(from_base, from, to_base, to, replace)
+            }),
             _ => Err(Error::CrossDevice),
         }
     }
