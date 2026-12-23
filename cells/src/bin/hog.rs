@@ -6,8 +6,9 @@
 //! With argument `write`, it writes a file of its own 64 KiB at a time
 //! until refused (`ENOSPC` or `ENOMEM`) instead (design D4 of
 //! `add-cell-hierarchy`: files count in its memory). With argument `wait`,
-//! it starts only once the host gave it a file `/go`; with `hold`, it
-//! keeps what it took until it is ended (a reserved root's neighbour).
+//! it starts only once the host gave it a file `/go`; with `hold`, it takes
+//! the last pages one at a time and keeps what it took until it is ended (a
+//! reserved root's neighbour).
 //! Memory the kernel takes for it besides its pages (change
 //! `meter-unmetered-memory`), each followed by `exhausted` and kept until
 //! it is ended:
@@ -20,7 +21,8 @@
 //! - `copies`: maps one 64 KiB file writable and private and writes every
 //!   page, 1024 times or until refused, keeping every mapping (its own
 //!   copies of the file's pages), printing `.` for each, and prints
-//!   `copies N`;
+//!   `copies N`; with a second argument `wait`, it prints `mapped` after
+//!   the first `mmap` and writes nothing until it has the file `/go`;
 //! - `recopies`: takes 6 MiB with `mmap`, does so 256 times, unmapping
 //!   each, then takes memory with `mmap` until refused, and prints
 //!   `mapped N`, the MiB it took.
@@ -161,6 +163,10 @@ fn copies(times: usize, unmap: bool) -> usize {
             check(p == ENOMEM, "mmap fails with ENOMEM");
             return made;
         }
+        if made == 0 && arg(2) == Some(b"wait") {
+            print(b"mapped\n");
+            wait_for_go();
+        }
         touch(p as usize, CHUNK.len());
         if unmap {
             let r = syscall(nr::MUNMAP, [p as usize, CHUNK.len(), 0, 0, 0, 0]);
@@ -257,6 +263,13 @@ fn main() -> i32 {
         }
         touch(end, 64 << 10);
         end = want;
+    }
+    if arg(1) == Some(b"hold") {
+        // Then page by page: nothing is left over for the others.
+        while syscall(nr::BRK, [end + 4096, 0, 0, 0, 0, 0]) as usize == end + 4096 {
+            touch(end, 4096);
+            end += 4096;
+        }
     }
     check(mapped > 0, "some memory was given");
     print(b"exhausted\n");

@@ -11,6 +11,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cascade_and_promote),
     ktest_case!(files_count_in_the_memory_limit),
     ktest_case!(a_reserved_root_keeps_its_memory),
+    ktest_case!(a_reserved_root_copies_file_pages),
     ktest_case!(kernel_endpoint_requests),
     ktest_case!(children_from_inside),
     ktest_case!(a_revoked_handle_reaches_no_other_cell),
@@ -281,6 +282,46 @@ fn a_reserved_root_keeps_its_memory() {
     );
     drop(host);
     assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// A reserved root of 32 MiB maps a file, private and writable, before a cell
+/// without a memory limit takes memory until refused; it still writes that
+/// mapping and more until its own limit stops it: its copies of the file's
+/// pages come from what its limit set aside. The first round grows the
+/// kernel's tables, which keep their room.
+fn a_reserved_root_copies_file_pages() {
+    copies_beside_a_hog();
+    let before = memory_balance();
+    copies_beside_a_hog();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// One round of [`a_reserved_root_copies_file_pages`].
+fn copies_beside_a_hog() {
+    let mut host = Host::new();
+    let reserved = spawn(&mut host, "hog", &[b"copies", b"wait"]);
+    assert!(host.set_quota(reserved, quota(32)));
+    while host.output(reserved) != Some(b"mapped\n") {
+        host.step();
+    }
+    let unlimited = spawn(&mut host, "hog", &[b"hold"]);
+    while host.output(unlimited) != Some(b"exhausted\n") {
+        host.step();
+    }
+    assert!(host.write_file(reserved, b"/go", b""));
+    while host.finished(reserved).is_none()
+        && !host
+            .output(reserved)
+            .is_some_and(|o| o.ends_with(b"exhausted\n"))
+    {
+        host.step();
+    }
+    let out = match host.finished(reserved) {
+        Some(f) => f.output.clone(),
+        None => host.output(reserved).expect("still live").to_vec(),
+    };
+    let maps = out.iter().filter(|&&b| b == b'.').count();
+    assert!(maps >= 480, "of 512 its limit has room for: {maps}");
 }
 
 /// Spec `cell-hierarchy`, "Kernel endpoint" (task 4.2, design D10): a cell
