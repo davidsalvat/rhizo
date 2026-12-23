@@ -111,11 +111,12 @@ mod base;
 pub mod bundle;
 mod handles;
 mod tree;
-pub use base::{Base, delta};
+pub use base::{Base, ChainError, Saved, delta, name_base, rebuild, rebuild_chain, saved};
 pub use handles::{Handle, Handles, Kind as HandleKind, Session};
 pub use tree::TreeState;
 
-const MAGIC: &[u8; 8] = b"RHZSNAP1";
+/// The first bytes of a snapshot file.
+pub const MAGIC: &[u8; 8] = b"RHZSNAP1";
 /// The copy generation of a cell loaded from a version-10 file, which does
 /// not hold it (design D22 of `add-cell-hierarchy`): the kernel then gives
 /// the cell a value its source cannot have seen.

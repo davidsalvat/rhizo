@@ -4,11 +4,29 @@
 //! (`one`), or writes every page (`write`) or only the first (`first`),
 //! prints `checked`, yields, and exits. With `hold` as argument 3 it
 //! sleeps an hour instead of its first yield, keeping its memory until the
-//! host wakes it (`memory_pressure_fails_cells_not_the_kernel`).
+//! host wakes it (`memory_pressure_fails_cells_not_the_kernel`). With
+//! `await` it is driven by the host instead (change `diff-save`): it
+//! waits until `/run/rhizo/cell/go` is there, writes its first page and
+//! prints `wrote`; waits until `/run/rhizo/cell/check` is there, reads
+//! back every page, the first one written, and prints `checked`.
 #![no_std]
 #![no_main]
 
 use rhizo_cells::{arg, check, nr, print, sleep_ns, syscall, yield_now};
+
+const AT_FDCWD: usize = -100isize as usize;
+#[cfg(target_arch = "aarch64")]
+const FACCESSAT: usize = 48;
+#[cfg(target_arch = "x86_64")]
+const FACCESSAT: usize = 269;
+
+/// Yields until `path` (ending in a zero byte) is there, with no bound
+/// of its own: the host's wait for the next line bounds it.
+fn until_there(path: &[u8]) {
+    while syscall(FACCESSAT, [AT_FDCWD, path.as_ptr() as usize, 0, 0, 0, 0]) != 0 {
+        yield_now();
+    }
+}
 
 fn main() -> i32 {
     let mib = arg(2).map_or(8, |a| {
@@ -28,6 +46,20 @@ fn main() -> i32 {
         _ => yield_now(),
     }
     let mode = arg(1).unwrap_or(b"all");
+    if mode == b"await" {
+        until_there(b"/run/rhizo/cell/go\0");
+        // SAFETY: inside the mapping.
+        unsafe { words.write_volatile(2) };
+        print(b"wrote\n");
+        until_there(b"/run/rhizo/cell/check\0");
+        for page in 0..size / 4096 {
+            // SAFETY: inside the mapping.
+            let v = unsafe { words.add(page * 512).read_volatile() };
+            check(v == page as u64 + 1 + (page == 0) as u64, "page contents");
+        }
+        print(b"checked\n");
+        return 0;
+    }
     let pages = match mode {
         b"one" | b"first" => 1,
         _ => size / 4096,

@@ -1866,6 +1866,99 @@ struct Restart<'a> {
     files: &'a Path,
 }
 
+/// Tracked and diff saves (spec `control-plane`, "Diff save" and "Diff
+/// load", task 3.1 of `diff-save`): `ballast await` with 8 MiB is saved
+/// with `--track`, resumed, made to write one page (granted `go`),
+/// suspended and saved with `--since`, then again with `--since` that
+/// diff (a chain). The first diff is under half the whole file; a base
+/// that is not the last tracked save, or no tracked save, is refused; a
+/// diff whose base is not in reach is refused. The cell killed, the last
+/// diff loads, rebuilt on the host, and the loaded cell, granted `check`
+/// once resumed, reads its memory back as the killed one had it.
+fn diff_saves(r: &Restart) -> Result {
+    let (ok, must, refused) = (r.ok, r.must, r.refused);
+    let path = |name: &str| r.files.join(name).to_string_lossy().into_owned();
+    let size = |name: &str| std::fs::metadata(r.files.join(name)).map_or(0, |m| m.len());
+    let idle = (r.started)(ok(&["run", "idle", "--detach"])?);
+    let cell = (r.started)(ok(&["run", "ballast", "--detach", "--", "await"])?);
+    (r.attach_until)(&cell, "filled")?;
+    ok(&["suspend", &cell])?;
+    ok(&["save", &cell, &path("plain.rhz")])?;
+    refused(&[
+        "save",
+        &cell,
+        &path("never.rhz"),
+        "--since",
+        &path("plain.rhz"),
+    ])?;
+    ok(&["save", &cell, &path("first.rhz"), "--track"])?;
+    ok(&["resume", &cell])?;
+    ok(&[
+        "grant", "cell", &idle, "--to", &cell, "--rights", "observe", "--label", "go",
+    ])?;
+    (r.attach_until)(&cell, "wrote")?;
+    ok(&["suspend", &cell])?;
+    let out = ok(&[
+        "save",
+        &cell,
+        &path("diff.rhz"),
+        "--since",
+        &path("first.rhz"),
+    ])?;
+    must(
+        out.contains(&format!("a diff of {}", path("first.rhz")))
+            && 2 * size("diff.rhz") < size("first.rhz"),
+        "`rhizo save --since` writes a diff of the tracked save, under half of it",
+        "`saved N to FILE (... MiB, a diff of BASE)`, under half of BASE's size",
+    )?;
+    refused(&[
+        "save",
+        &cell,
+        &path("never.rhz"),
+        "--since",
+        &path("first.rhz"),
+    ])?;
+    ok(&[
+        "save",
+        &cell,
+        &path("diff2.rhz"),
+        "--since",
+        &path("diff.rhz"),
+    ])?;
+    ok(&["kill", &cell])?;
+    let alone = r.files.join("alone");
+    std::fs::create_dir_all(&alone)
+        .and_then(|()| std::fs::copy(r.files.join("diff2.rhz"), alone.join("diff2.rhz")))
+        .map_err(|e| format!("cannot copy diff2.rhz: {e}"))?;
+    refused(&["load", &alone.join("diff2.rhz").to_string_lossy()])?;
+    refused(&[
+        "load",
+        &alone.join("diff2.rhz").to_string_lossy(),
+        "--base",
+        &alone.to_string_lossy(),
+    ])?;
+    let out = ok(&[
+        "load",
+        &alone.join("diff2.rhz").to_string_lossy(),
+        "--base",
+        &r.files.to_string_lossy(),
+        "--bind",
+        &format!("go={idle}"),
+    ])?;
+    let loaded = out
+        .split_once(" as suspended cell ")
+        .and_then(|(_, rest)| rest.split(' ').next())
+        .map(String::from)
+        .ok_or_else(|| String::from("`rhizo load` names no cell"))?;
+    ok(&["resume", &loaded])?;
+    ok(&[
+        "grant", "cell", &idle, "--to", &loaded, "--rights", "observe", "--label", "check",
+    ])?;
+    (r.attach_until)(&loaded, "checked")?;
+    ok(&["kill", &idle])?;
+    Ok(())
+}
+
 /// Model sessions across `rhizo down` and `rhizo up` (spec
 /// `accelerators`, "Saved and loaded across a restart", task 2.5 of
 /// `add-accelerators`): a cell whose session on the fake took a context
@@ -4133,25 +4226,28 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         } else {
             report::text("[xtask] control: CPython not built, the agent part did not run");
         }
+        let attach_until = |cell: &str, end: &str| {
+            let attached = std::cell::RefCell::new(String::new());
+            let seen = Chat::start(rhizo, &state, &["attach", cell], &attached)
+                .and_then(|mut c| c.until(end));
+            log.borrow_mut()
+                .push_str(&attached.borrow().replace("chat| ", "attach| "));
+            seen.map_err(|e| fail(&e, end))
+        };
+        let restart = Restart {
+            ok: &ok,
+            must: &must,
+            refused: &refused,
+            started: &started,
+            up: &up,
+            attach_until: &attach_until,
+            files: &files,
+        };
         if ok(&["accel", "ls"])?.contains("`fake`") {
-            sessions_across_restart(&Restart {
-                ok: &ok,
-                must: &must,
-                refused: &refused,
-                started: &started,
-                up: &up,
-                attach_until: &|cell: &str, end: &str| {
-                    let attached = std::cell::RefCell::new(String::new());
-                    let seen = Chat::start(rhizo, &state, &["attach", cell], &attached)
-                        .and_then(|mut c| c.until(end));
-                    log.borrow_mut()
-                        .push_str(&attached.borrow().replace("chat| ", "attach| "));
-                    seen.map_err(|e| fail(&e, end))
-                },
-                files: &files,
-            })?;
+            sessions_across_restart(&restart)?;
             restarted.set(true);
         }
+        diff_saves(&restart)?;
         let out = ok(&["stats"])?;
         must(
             out.contains("memory:") && out.contains("MiB free"),

@@ -181,6 +181,149 @@ fn tracked_saves_diff<F: EntryFormat>() {
     assert_eq!(rebuilt.export_id(), 8);
 }
 
+/// Design D2 and D3 of `diff-save`, on the host: a tracked save's file
+/// tells its id; a diff the kernel wrote, the save it is relative to,
+/// until the host names that save's file by digest; a chain of two diffs
+/// rebuilt against the first whole file restores what a whole save of
+/// the cell restores, and keeps the last id.
+#[test]
+fn the_host_names_and_rebuilds_diffs() {
+    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(4096));
+    let c = cell::<Aarch64>(&mut mem, &mut frames);
+    let mut snap = capture::<Aarch64>(&c, &mut mem, &mut frames);
+    let first = snap.export_tracked(&mem, crc32c, Some(7), None);
+    let whole = |export_id| Saved {
+        export_id,
+        since: 0,
+        base: None,
+    };
+    assert_eq!(saved(&first, crc32c), Ok(whole(7)));
+    // Two rounds of a write and a diff, each naming the file before by
+    // digest (`digest[0]` its round, a stand-in for BLAKE2b-512).
+    let mut files = Vec::new();
+    let mut digest = [0xd0; 64];
+    for (round, id) in [(1u8, 8), (2, 9)] {
+        digest[0] = round;
+        let mut r = restored::<Aarch64>(&mut snap, &mut mem, &mut frames);
+        let pt = PageTable::<Aarch64>::from_root(r.root);
+        let at = DATA + u64::from(round) * 0x1000;
+        let mut tlb = RecordingTlb::default();
+        pt.resolve_write(&mut mem, &mut frames, &mut tlb, at)
+            .unwrap();
+        rhizo_cell::memory::copy_to(&pt, &mut mem, at, &[round + 10; 8]).unwrap();
+        r.generation += 1;
+        snap = capture::<Aarch64>(&r, &mut mem, &mut frames);
+        let diff = snap.export_tracked(&mem, crc32c, Some(id), Some(id - 1));
+        let found = saved(&diff, crc32c).unwrap();
+        assert_eq!(
+            (found.export_id, found.since, found.base),
+            (id, id - 1, None)
+        );
+        let named = name_base(&diff, &digest, crc32c).unwrap();
+        assert_eq!(
+            saved(&named, crc32c),
+            Ok(Saved {
+                export_id: id,
+                since: 0,
+                base: Some(digest),
+            })
+        );
+        assert_eq!(
+            name_base(&named, &digest, crc32c),
+            Err(FormatError::BadTree)
+        );
+        files.push(named);
+    }
+    assert_eq!(
+        name_base(&first, &digest, crc32c),
+        Err(FormatError::BadTree)
+    );
+    assert_eq!(rebuild(&first, &first, crc32c), Err(FormatError::NoBase));
+    let rebuilt = rebuild(&files[0], &first, crc32c).unwrap();
+    assert_eq!(saved(&rebuilt, crc32c), Ok(whole(8)));
+    let rebuilt = rebuild(&files[1], &rebuilt, crc32c).unwrap();
+    assert_eq!(saved(&rebuilt, crc32c), Ok(whole(9)));
+    let rebuilt = Snapshot::from_bytes(rebuilt, Machine::Aarch64, crc32c).unwrap();
+    let now = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
+    assert_eq!(rebuilt.pages(), now.pages());
+    for i in 0..now.pages() {
+        assert_eq!(rebuilt.page(i), now.page(i), "page {i}");
+    }
+    let mut cut = files[0].clone();
+    cut.truncate(cut.len() - 1);
+    assert_eq!(saved(&cut, crc32c), Err(FormatError::Checksum));
+}
+
+/// Design D3 of `diff-save`: a chain of diffs is rebuilt from the files
+/// found by digest, each checked to be the one named; a missing or
+/// swapped base, and a chain that loops, are refused by name.
+#[test]
+fn chains_rebuild_only_from_their_own_bases() {
+    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(4096));
+    let c = cell::<Aarch64>(&mut mem, &mut frames);
+    let mut snap = capture::<Aarch64>(&c, &mut mem, &mut frames);
+    let first = snap.export_tracked(&mem, crc32c, Some(7), None);
+    let d = |n: u8| [n; 64];
+    // Files and their stand-in digests.
+    let mut table: Vec<(Vec<u8>, [u8; 64])> = alloc::vec![(first.clone(), d(1))];
+    let mut raw = Vec::new();
+    for (round, id) in [(1u8, 8), (2, 9)] {
+        let mut r = restored::<Aarch64>(&mut snap, &mut mem, &mut frames);
+        let pt = PageTable::<Aarch64>::from_root(r.root);
+        let at = DATA + u64::from(round) * 0x1000;
+        let mut tlb = RecordingTlb::default();
+        pt.resolve_write(&mut mem, &mut frames, &mut tlb, at)
+            .unwrap();
+        rhizo_cell::memory::copy_to(&pt, &mut mem, at, &[round + 10; 8]).unwrap();
+        r.generation += 1;
+        snap = capture::<Aarch64>(&r, &mut mem, &mut frames);
+        let diff = snap.export_tracked(&mem, crc32c, Some(id), Some(id - 1));
+        table.push((name_base(&diff, &d(round), crc32c).unwrap(), d(round + 1)));
+        raw.push(diff);
+    }
+    // Files found by digest in `found`; their digests as `digests` has them.
+    type Table = [(Vec<u8>, [u8; 64])];
+    let chain_in = |file: &[u8], found: &Table, digests: &Table| {
+        rebuild_chain(
+            file.to_vec(),
+            |want| found.iter().find(|t| t.1 == *want).map(|t| t.0.clone()),
+            |b| {
+                digests
+                    .iter()
+                    .find(|t| t.0 == b)
+                    .map_or([0xff; 64], |t| t.1)
+            },
+            crc32c,
+        )
+    };
+    let chain = |file: &[u8], found: &Table| chain_in(file, found, &table);
+    let last = table[2].0.clone();
+    let whole = chain(&last, &table).unwrap();
+    let now = Snapshot::from_bytes(snap.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
+    let whole = Snapshot::from_bytes(whole, Machine::Aarch64, crc32c).unwrap();
+    for i in 0..now.pages() {
+        assert_eq!(whole.page(i), now.page(i), "page {i}");
+    }
+    assert_eq!(chain(&first, &[]), Ok(first.clone()), "a whole file");
+    // The first file missing.
+    assert_eq!(chain(&last, &table[1..]), Err(ChainError::Missing(d(1))));
+    // Swapped: the second diff where the first should be.
+    let mut swapped = table.clone();
+    swapped[1].0 = last.clone();
+    swapped.pop();
+    assert_eq!(chain(&last, &swapped), Err(ChainError::NotItsBase(d(2))));
+    // A loop: one diff named twice, each copy naming the other.
+    let (x, y) = (
+        name_base(&raw[0], &d(21), crc32c).unwrap(),
+        name_base(&raw[0], &d(20), crc32c).unwrap(),
+    );
+    let looping = [(x.clone(), d(20)), (y, d(21))];
+    assert_eq!(
+        chain_in(&x, &looping, &looping),
+        Err(ChainError::Loop(d(21)))
+    );
+}
+
 #[test]
 fn tracked_saves_diff_aarch64() {
     tracked_saves_diff::<Aarch64>();
