@@ -307,17 +307,17 @@ impl Host {
     /// holds any more ends, with every receiver's grant on it. The room of
     /// a view an owner lost goes back to that owner, if live.
     pub(super) fn views_gone(&mut self, gone: &[ViewGone]) {
-        let mut open = Vec::new();
+        let (mut open, mut last) = (Vec::new(), None);
         for &(v, holder, owner) in gone {
             match volume(v) {
-                Some(volume) if owner => open.extend(self.keep_own(holder, &volume)),
+                Some(volume) if owner => open.extend(self.keep_own(holder, &volume, &mut last)),
                 Some(volume) => self.unmount(holder, &volume),
                 None => {}
             }
         }
         // What the owners had open there: closed once, after the last of
         // them took its copy, or each would copy the tables again.
-        drop(open);
+        drop((open, last));
         let mut ended: Vec<(u32, Option<u32>)> = Vec::new();
         for &(v, holder, owner) in gone {
             if ended.iter().any(|e| e.0 == v) {
@@ -339,9 +339,15 @@ impl Host {
 
     /// Live cell or template `holder`, an owner of `volume` with no grant on
     /// it any more, has its own copy of it from now on; returns what it had
-    /// open there, to close. `None` if it is neither.
-    fn keep_own(&mut self, holder: u32, volume: &Volume) -> Option<rhizo_fs::Parked> {
-        let own = |fs: &mut Fs| fs.keep_own(volume).ok();
+    /// open there, to close, and `last` as [`Fs::keep_own`] does. `None` if
+    /// it is neither.
+    fn keep_own(
+        &mut self,
+        holder: u32,
+        volume: &Volume,
+        last: &mut Option<(Fs, Fs)>,
+    ) -> Option<rhizo_fs::Parked> {
+        let mut own = |fs: &mut Fs| fs.keep_own(volume, last).ok();
         if let Some(open) = self.with_live(holder, |l| own(&mut l.fs)) {
             return open;
         }

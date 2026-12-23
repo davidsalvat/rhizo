@@ -52,7 +52,7 @@ pub trait Lock: Send + Sync {
     fn with(&self, f: &mut dyn FnMut(&mut Tables));
 
     /// A lock of its own on a copy of the tree, for
-    /// [`Tables::keep_own`]: made without copying the tables, which the
+    /// [`Fs::keep_own`]: made without copying the tables, which the
     /// first of the two to change does ([`Fs`]). `None` for a volume on
     /// disk, which nobody copies.
     fn copy(&self) -> Option<Box<dyn Lock>> {
@@ -242,7 +242,7 @@ pub(crate) struct Live {
     /// Whether this cell's subtree is the volume: it is charged for it.
     pub(crate) owner: bool,
     /// Whether the volume is this cell's alone, no view any more
-    /// ([`Tables::keep_own`]): a copy of the cell's files gets its own.
+    /// ([`Fs::keep_own`]): a copy of the cell's files gets its own.
     pub(crate) alone: bool,
 }
 
@@ -294,7 +294,7 @@ pub(crate) struct Reopen {
 
 /// What a cell has open on volumes on disk, held for it while it is
 /// suspended: no node of it goes, removed or not. Or what it had open on a
-/// view that is its own now ([`Tables::keep_own`]).
+/// view that is its own now ([`Fs::keep_own`]).
 #[derive(Debug)]
 pub struct Parked(Vec<Option<ViewFd>>);
 
@@ -438,6 +438,31 @@ fn view_ino(m: u32, ino: u64) -> u64 {
 /// Bytes the names of a directory's entries take.
 pub(crate) fn names_of(entries: &BTreeMap<Vec<u8>, Ino>) -> u64 {
     entries.keys().map(|n| NAME_COST + n.len() as u64).sum()
+}
+
+impl Fs {
+    /// The cell owns `volume`, a view it holds no grant on any more: from
+    /// now on it has a copy of its own of it, as it is now, what it has open
+    /// there and its working directory with it; and so has each copy of the
+    /// cell. Nothing is copied before the first change on either side.
+    /// Returns what it had open on `volume`, to close once every owner has
+    /// its own. `Invalid` if it owns no such volume.
+    ///
+    /// `last` carries from one owner to the next the last tables more than
+    /// one of them shares, before and after: forks that changed nothing yet
+    /// go on sharing theirs.
+    pub fn keep_own(&mut self, volume: &Volume, last: &mut Option<(Fs, Fs)>) -> Result<Parked> {
+        if let Some((_, after)) = last.as_ref().filter(|(b, _)| self.shares_with(b)) {
+            *self = after.clone();
+            return Ok(Parked(Vec::new()));
+        }
+        let before = (Arc::strong_count(&self.0) > 1).then(|| self.clone());
+        let open = (**self).keep_own(volume)?;
+        if let Some(before) = before {
+            *last = Some((before, self.clone()));
+        }
+        Ok(open)
+    }
 }
 
 impl Tables {
@@ -1153,13 +1178,8 @@ impl Tables {
         Ok(volume)
     }
 
-    /// The cell owns `volume`, a view it holds no grant on any more: from
-    /// now on it has a copy of its own of it, as it is now, what it has open
-    /// there and its working directory with it; and so has each copy of the
-    /// cell. Nothing is copied before the first change on either side.
-    /// Returns what it had open on `volume`, to close once every owner has
-    /// its own. `Invalid` if it owns no such volume.
-    pub fn keep_own(&mut self, volume: &Volume) -> Result<Parked> {
+    /// [`Fs::keep_own`] of these tables.
+    fn keep_own(&mut self, volume: &Volume) -> Result<Parked> {
         let views = self.views.as_mut().ok_or(Error::Invalid)?;
         let mut mounts = views.mounts.iter_mut().enumerate();
         let (m, live) = mounts

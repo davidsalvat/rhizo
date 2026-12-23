@@ -672,18 +672,26 @@ fn live_view_kept_by_its_owners() {
     let charged = owner.charged();
     assert_eq!(open_in(&volume), none + 6, "three each");
 
-    let old: Vec<_> = [&mut owner, &mut early]
-        .map(|fs| fs.keep_own(&volume).expect("an owner"))
-        .into();
-    drop(old);
+    // A fork that changed nothing yet goes on sharing its tables.
+    let (mut still, mut last) = (early.clone(), None);
+    let old = [&mut owner, &mut early, &mut still]
+        .map(|fs| fs.keep_own(&volume, &mut last).expect("an owner"));
+    assert!(still.shares_with(&early));
+    drop((old, last));
     assert_eq!(open_in(&volume), none, "nothing left open on the volume");
-    assert_eq!(receiver.keep_own(&volume).err(), Some(Error::Invalid));
-    assert_eq!(owner.keep_own(&volume).err(), Some(Error::Invalid));
+    assert_eq!(
+        receiver.keep_own(&volume, &mut None).err(),
+        Some(Error::Invalid)
+    );
+    assert_eq!(
+        owner.keep_own(&volume, &mut None).err(),
+        Some(Error::Invalid)
+    );
     assert_eq!(owner.charged(), charged, "as before");
     let mut late = owner.clone();
     write_file(&mut receiver, b"/v/a", b"the receiver's").unwrap();
 
-    let mut all = [owner, early, late];
+    let mut all = [owner, early, late, still];
     for (i, fs) in all.iter_mut().enumerate() {
         assert_eq!(read_all(fs, b"/work/a").unwrap(), b"A");
         assert_eq!(read_all(fs, b"/work/both").unwrap(), b"before");
