@@ -6,8 +6,9 @@
 use alloc::sync::Arc;
 use core::cell::Cell as Counter;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use rhizo_hal::PhysicalMemory;
 use rhizo_mm::cow::Frames;
-use rhizo_mm::paging::PageSize;
+use rhizo_mm::paging::{EntryFormat, PageSize, PageTable};
 use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE};
 
 /// Most descriptors any cell may have open (`rhizo_fs::FD_MAX`).
@@ -205,15 +206,79 @@ impl Meter {
         RESERVE.add(self.leave() + more);
     }
 
+    /// Makes the pages and page tables of `pt`, the memory of a cell that
+    /// becomes a template, the host's (design D3 of
+    /// `count-inherited-memory`): they count for nobody from now on, and
+    /// the meter counts nothing and has no limit left. `false`, changing
+    /// nothing, if another cell counts one of them too: the template then
+    /// stays a member of its family.
+    pub fn freeze<F: EntryFormat>(
+        &self,
+        pt: &PageTable<F>,
+        mem: &impl PhysicalMemory,
+        frames: &mut impl Frames,
+    ) -> bool {
+        let (mut large, mut counted_twice) = (0, false);
+        if self.pot.is_some() {
+            pt.for_each_held(mem, frames, &mut |frames, phys, size, shared| {
+                if !frames.is_kept(phys) {
+                    counted_twice |= shared;
+                    large += u64::from(size != PageSize::Small);
+                }
+            });
+        }
+        if counted_twice {
+            return false;
+        }
+        pt.for_each_held(mem, frames, &mut |frames, phys, size, _| {
+            frames.keep(phys, size);
+        });
+        RESERVE.add(self.give_up(large));
+        true
+    }
+
+    /// Makes this meter, of a cell without a limit whose memory is `pt`, the
+    /// first of a family, still without a limit (design D2 of
+    /// `count-inherited-memory`): what the cell shares becomes the host's,
+    /// and it counts the rest. The caller has made sure of a free frame for
+    /// each 2 MiB page the cell maps.
+    pub fn start_family<F: EntryFormat>(
+        &mut self,
+        pt: &PageTable<F>,
+        mem: &impl PhysicalMemory,
+        frames: &mut impl Frames,
+    ) {
+        let (mut pages, mut large) = (0, 0);
+        pt.for_each_held(mem, frames, &mut |frames, phys, size, shared| {
+            if frames.is_kept(phys) {
+                return;
+            }
+            match size {
+                _ if shared => frames.keep(phys, size),
+                PageSize::Small => pages += 1,
+                _ => large += 1,
+            }
+        });
+        self.used
+            .set(pages + large * LARGE_COUNT + self.heap.get().div_ceil(FRAME_SIZE));
+        self.pot = Some(Arc::new(Pot(AtomicI64::new(large as i64))));
+        RESERVE.add(large as i64);
+    }
+
     /// Leaves the family with a count of zero and no limit left. What was
     /// still counted is mapped by others, or the frames would have come
     /// back. Returns the change of the [`RESERVE`] this makes.
     #[cold]
     #[inline(never)]
     fn leave(&self) -> i64 {
+        self.give_up(self.pages())
+    }
+
+    /// Counts nothing and has no limit left, with `shared` frames less in
+    /// the pot. Returns the change of the [`RESERVE`] this makes.
+    fn give_up(&self, shared: u64) -> i64 {
         let mut less = held(self.used(), self.limit());
         if let Some(pot) = &self.pot {
-            let shared = self.pages();
             pot.0.fetch_sub(shared as i64, Ordering::Relaxed);
             less += shared;
         }
