@@ -579,6 +579,25 @@ fn volume_across_suspend() {
     assert_eq!(goes_on(&mut host, cell), "across\n");
     detached(&mut host, before);
 
+    // From its start on, while it writes blocks that no commit holds yet.
+    let mut cell = spawn(&mut host, "volume", &[b"rounds", b"1000000"]);
+    grant(&mut host, b"small", cell, true).expect("granted");
+    let mut says = String::new();
+    for i in 0..20 {
+        host.run_until(crate::cell::now_ns() + i * 23_000, |_| false);
+        let snapshot = host.suspend(cell).expect("suspended");
+        says += &ended(&host, cell).1;
+        let mode = [Resume::Lazy, Resume::Eager][i as usize % 2];
+        cell = resumed(&mut host, snapshot, mode);
+    }
+    run_until(&mut host, |h| {
+        !says.is_empty() || h.output(cell).is_some_and(|o| !o.is_empty())
+    });
+    assert!(host.kill(cell), "it goes on");
+    says += &ended(&host, cell).1;
+    assert_eq!(says, "going\n");
+    detached(&mut host, before);
+
     let mut cell = spawn(&mut host, "volume", &[b"rounds", b"200"]);
     grant(&mut host, b"small", cell, true).expect("granted");
     run_until(&mut host, |h| h.output(cell) == Some(b"going\n"));
