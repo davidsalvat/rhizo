@@ -139,7 +139,7 @@ pub(super) fn image_frames() -> Vec<u64> {
 pub(super) fn set_aside(bytes: u64, counted: u64) -> bool {
     memory::set_aside(bytes, counted) || {
         drop_images();
-        memory::set_aside(bytes, counted)
+        memory::after_report(|| memory::set_aside(bytes, counted).then_some(())).is_some()
     }
 }
 

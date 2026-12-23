@@ -117,6 +117,12 @@ inherits is not counted for it today.
   longer promised.
 - Block lists, pipes and `epoll` lists are asked for and not counted, as
   today.
+- A file that is the cell's own needs a longer block list as it grows. In a
+  cell with a memory limit that comes out of the room its limit leaves, held
+  during the call and not counted after it: at most twice 8 bytes for each
+  4 KiB block or hole it does count. Only what does not fit is asked of the
+  kernel. The copy of a list that others share is always asked of the kernel:
+  a copy after each fork would otherwise take memory without end.
 
 **Known gap** (accepted by the coordinator until then). Until file data goes
 through the family's pot (D7 of `count-inherited-memory`), the source's copy

@@ -698,23 +698,31 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     /// what its memory limit leaves is set aside for it (design D4 of
     /// `add-cell-hierarchy`), so only the rest is asked of the kernel.
     fn can_map(&mut self, bytes: u64) -> bool {
-        let room = match self.frames.metered() {
-            Some((used, limit)) if limit < Quota::NONE.frames() => {
-                limit.saturating_sub(used).saturating_mul(FRAME_SIZE)
-            }
-            _ => 0,
-        };
+        let room = self.limit_left().unwrap_or(0);
         bytes <= room || self.services.can_store(bytes - room)
+    }
+
+    /// Bytes the cell's memory limit leaves it, set aside for it; `None`
+    /// without one.
+    fn limit_left(&self) -> Option<u64> {
+        match self.frames.metered() {
+            Some((used, limit)) if limit < Quota::NONE.frames() => {
+                Some(limit.saturating_sub(used).saturating_mul(FRAME_SIZE))
+            }
+            _ => None,
+        }
     }
 
     /// Counts `counted` against the cell's memory and holds the memory of a
     /// copy of `bytes`, until `release`. What a cell with a memory limit
-    /// counts is set aside for it already, so only the rest is asked of the
-    /// kernel (design D2 of `bound-file-copies`).
-    fn take_copy(&mut self, bytes: u64, counted: u64) -> bool {
-        let limited =
-            matches!(self.frames.metered(), Some((_, limit)) if limit < Quota::NONE.frames());
-        let own = if limited { counted.min(bytes) } else { 0 };
+    /// counts is set aside for it already, and so is the room its limit
+    /// leaves, which a longer block `list` of its own file may take: only
+    /// the rest is asked of the kernel (design D2 of `bound-file-copies`).
+    fn take_copy(&mut self, bytes: u64, counted: u64, list: u64) -> bool {
+        let own = match self.limit_left() {
+            Some(left) => (counted + list.min(left)).min(bytes),
+            None => 0,
+        };
         if own > 0 {
             self.services.make_room();
         }
@@ -744,7 +752,7 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     #[inline(never)]
     fn own_tables(&mut self) -> bool {
         let (bytes, counted) = self.fs.own_cost();
-        let given = self.take_copy(bytes, counted);
+        let given = self.take_copy(bytes, counted, 0);
         if given {
             self.fs.own();
             self.services.release();
@@ -798,7 +806,7 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     #[inline(never)]
     fn give_copies(&mut self) -> bool {
         let copies = self.fs.copies();
-        let given = self.take_copy(copies.bytes, copies.names);
+        let given = self.take_copy(copies.bytes, copies.names, copies.list);
         if given {
             self.fs.grant();
         }

@@ -30,6 +30,10 @@ NOT be refused them, whatever other cells took.
 - **WHEN** a cell without a limit took every frame it could, or 200 copies changed their files until refused, and a copy with a memory limit makes its first directory and its first file
 - **THEN** both calls work
 
+#### Scenario: Limited cell with a long file
+- **WHEN** a cell with a memory limit writes a file of its own while all other memory is set aside for others
+- **THEN** it can fill its limit
+
 ### Requirement: Closing without memory
 Unlike on Linux, a `close` refused because there is no memory for a copy
 SHALL leave the descriptor open, and `dup2` and `dup3` over an open

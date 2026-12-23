@@ -201,6 +201,29 @@ fn a_reserved_cell_copies_within_its_limit_when_the_kernel_is_short() {
     }
 }
 
+/// The block list of a cell's own long file grows within what its memory
+/// limit leaves, whatever others took; without room there, or a limit, the
+/// kernel is asked.
+#[test]
+fn a_reserved_cell_grows_its_file_when_the_kernel_is_short() {
+    const LONG: u64 = 4096 * 4096; // a list past the size that is not asked for
+    for (limit, works) in [
+        (None, false),
+        (Some((0, 1024)), true),
+        (Some((1024, 1024)), false),
+    ] {
+        let mut w = world(Arch::Aarch64);
+        // As every cell starts: a copy, whose files are its own since.
+        w.fs = w.fs.clone();
+        assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "tables of its own");
+        w.services.room = Some(0);
+        w.frames.metered = limit;
+        let got = w.call(68, &[FILE, DATA, 1, LONG]).0;
+        assert_eq!(got, if works { 1 } else { -28 }, "{limit:?}");
+        assert_eq!(w.services.aside, None);
+    }
+}
+
 /// `bind` makes a name: refused, nothing is left of it.
 #[test]
 fn bind_on_a_shared_directory_is_refused_and_then_works() {

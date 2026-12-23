@@ -34,6 +34,9 @@ pub struct Copies {
     /// Bytes of inherited names to count against the cell's memory: those
     /// of the directories it changes, or what is left of all of them.
     pub names: u64,
+    /// How many of `bytes` are the longer block list of a file that is the
+    /// cell's own, which it needs for what its memory may hold.
+    pub list: u64,
 }
 
 impl Clone for Fs {
@@ -198,6 +201,7 @@ impl Tables {
         self.ask(Copies {
             bytes: list(copied + grown),
             names: 0,
+            list: if own { list(grown) } else { 0 },
         })
     }
 
@@ -230,7 +234,10 @@ impl Tables {
             changes.then(|| o.size())
         };
         let bytes = self.objects.iter().enumerate().filter_map(copied).sum();
-        self.ask(Copies { bytes, names: 0 })
+        self.ask(Copies {
+            bytes,
+            ..Copies::default()
+        })
     }
 
     /// As [`may_change`](Self::may_change), for object `i`.
@@ -239,7 +246,10 @@ impl Tables {
         match &self.objects[i as usize] {
             Some(o) if Arc::strong_count(o) > 1 => {
                 let bytes = o.size();
-                self.ask(Copies { bytes, names: 0 })
+                self.ask(Copies {
+                    bytes,
+                    ..Copies::default()
+                })
             }
             _ => Ok(()),
         }
