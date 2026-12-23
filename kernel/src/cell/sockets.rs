@@ -260,15 +260,15 @@ pub fn set_wire_timeout(ns: u64) {
 
 /// Closes the connections parked for `snapshot`, which the host drops
 /// without resuming it (spec `networking`, design D3 of
-/// `keep-tcp-across-suspend`); resumed later, it finds them reset.
+/// `keep-tcp-across-suspend`); resumed later, it finds them reset. A
+/// snapshot loaded from bytes parked nothing.
 #[cfg_attr(
     not(feature = "ktest"),
     allow(dead_code, reason = "used by in-kernel tests")
 )]
 pub fn close_parked(snapshot: &Snapshot) {
-    let records = snapshot.sockets();
-    if !records.is_empty() {
-        with_net(|net| records.iter().for_each(|r| net.unpark(r)));
+    if snapshot.origin() != 0 && snapshot.has_sockets() {
+        with_net(|net| net.unpark(snapshot.origin()));
     }
 }
 
@@ -318,9 +318,9 @@ pub(super) fn forget_network(id: u32) {
 }
 
 /// `fs` with its sockets replaced by indices into the records returned, for
-/// a snapshot; its connections are parked in the kernel (design D1 of
-/// `keep-tcp-across-suspend`).
-pub(super) fn export_sockets(fs: &Fs) -> (Fs, Vec<rhizo_net::Record>) {
+/// a snapshot of cell `id`; its connections are parked in the kernel as
+/// `id`'s (design D1 of `keep-tcp-across-suspend`).
+pub(super) fn export_sockets(fs: &Fs, id: u32) -> (Fs, Vec<rhizo_net::Record>) {
     let mut records = Vec::new();
     if !fs.has_sockets() {
         return (fs.clone(), records);
@@ -328,7 +328,7 @@ pub(super) fn export_sockets(fs: &Fs) -> (Fs, Vec<rhizo_net::Record>) {
     let mut out = fs.clone();
     with_net(|net| {
         out.map_sockets(|h| {
-            let record = net.export(h).unwrap_or(rhizo_net::Record {
+            let record = net.export(h, id).unwrap_or(rhizo_net::Record {
                 family: rhizo_net::Family::Inet,
                 ty: rhizo_net::Type::Stream,
                 state: rhizo_net::Saved::Reset,
@@ -343,14 +343,19 @@ pub(super) fn export_sockets(fs: &Fs) -> (Fs, Vec<rhizo_net::Record>) {
     (out, records)
 }
 
-/// Makes the sockets of resumed cell `id` from its snapshot's records, in
-/// its network (its parked connections come back, and its parked channel
-/// endpoints if `endpoints`: a snapshot of a cell suspended here, design
-/// D13 of `add-cell-hierarchy`; one loaded from bytes holds no handle, and
-/// its endpoints read as reset), and points its descriptors and Unix
-/// socket names at them. A socket that cannot be made at all is left out:
-/// its descriptor reads as reset.
-pub(super) fn import_sockets(fs: &mut Fs, records: &[rhizo_net::Record], id: u32, endpoints: bool) {
+/// Makes the sockets of cell `id` from its snapshot's records, in its
+/// network, and points its descriptors and Unix socket names at them:
+/// suspended cell `back`, resumed, takes back what it parked (spec
+/// `networking`, "Loaded cells take no parked socket"); one loaded from
+/// bytes or copied from a template takes nothing parked, whatever its
+/// records say. A socket that cannot be made at all is left out: its
+/// descriptor reads as reset.
+pub(super) fn import_sockets(
+    fs: &mut Fs,
+    records: &[rhizo_net::Record],
+    id: u32,
+    back: Option<u32>,
+) {
     if records.is_empty() {
         return;
     }
@@ -358,19 +363,19 @@ pub(super) fn import_sockets(fs: &mut Fs, records: &[rhizo_net::Record], id: u32
     let mut renamed = Vec::new();
     with_net(|net| {
         for r in records {
-            let reset = || rhizo_net::Record {
-                state: rhizo_net::Saved::Reset,
-                local: None,
-                parked: None,
-                ..r.clone()
+            let made = match back {
+                Some(owner) => net.adopt(r, owner, id),
+                None => net.import(r, id),
             };
-            // Only channel endpoints are parked sequenced-packet sockets.
-            let endpoint = !endpoints && r.ty == rhizo_net::Type::SeqPacket && r.parked.is_some();
-            let made = match endpoint {
-                true => net.import(&reset(), id),
-                false => net.import(r, id),
-            };
-            let made = made.or_else(|_| net.import(&reset(), id));
+            let made = made.or_else(|_| {
+                let reset = rhizo_net::Record {
+                    state: rhizo_net::Saved::Reset,
+                    local: None,
+                    parked: None,
+                    ..r.clone()
+                };
+                net.import(&reset, id)
+            });
             let (h, name) = made.unwrap_or((u32::MAX, None));
             handles.push(h);
             renamed.extend(name);

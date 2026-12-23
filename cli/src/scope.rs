@@ -65,7 +65,13 @@ pub fn listen(socket: &Path) -> Result<UnixListener, String> {
         }
         std::fs::remove_file(socket).map_err(|e| at(e.to_string()))?;
     }
-    let listener = UnixListener::bind(socket).map_err(|e| at(e.to_string()))?;
+    // Its user's alone from the start, not only once its mode is set.
+    // SAFETY: `umask` only swaps the process's file mode mask.
+    let mask = unsafe { libc::umask(0o077) };
+    let listener = UnixListener::bind(socket);
+    // SAFETY: as above.
+    unsafe { libc::umask(mask) };
+    let listener = listener.map_err(|e| at(e.to_string()))?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| at(e.to_string()))?;
     Ok(listener)
