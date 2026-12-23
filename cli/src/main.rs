@@ -277,10 +277,10 @@ fn main() -> ExitCode {
                 bind_accel,
             } => {
                 // A diff is made whole before anything is sent.
-                let bytes = whole(&file, base.as_deref())?;
+                let (digest, bytes) = whole(&file, base.as_deref())?;
                 load(
                     &mut Client::connect(&dir)?,
-                    (&file, bytes),
+                    (&file, &digest, bytes),
                     template,
                     &place,
                     (bind, bind_accel),
@@ -951,6 +951,17 @@ fn save(
         ),
         None => (bytes, String::new()),
     };
+    // Recorded before any of it is on disk: no save is there unrecorded.
+    audit_file(
+        client,
+        file,
+        serde_json::json!({
+            "kind": "saved",
+            "cell": id,
+            "tree": tree,
+            "digest": module::digest(&bytes),
+        }),
+    )?;
     private::write(file, &bytes)?;
     println!(
         "saved {id} to {} ({}{diff}) in {}, {}",
@@ -960,6 +971,19 @@ fn save(
         rate(bytes.len(), reply.round_trip)
     );
     Ok(())
+}
+
+/// Appends `record`, of a cell saved to `file` or loaded from it, to the
+/// audit log. The bytes never pass the control channel, so the kernel
+/// cannot tell which file it was.
+fn audit_file(
+    client: &Client,
+    file: &std::path::Path,
+    mut record: serde_json::Value,
+) -> Result<(), String> {
+    let at = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+    record["file"] = at.to_string_lossy().into();
+    audit::append_host(&audit::dir(&client.dir.0), &record)
 }
 
 /// The bytes request `request` (made for the host's end of a transfer)
@@ -1025,18 +1049,22 @@ fn send_bound_load(
     Ok(reply)
 }
 
-/// The bytes `rhizo load` sends for `file`: a diff naming its base by
-/// digest is rebuilt whole against the files of `base` or of its own
-/// directory that have the digests it and its bases name, following the
-/// chain (design D3 of `diff-save`); any other file as it is.
-fn whole(file: &std::path::Path, base: Option<&std::path::Path>) -> Result<Vec<u8>, String> {
+/// The digest of `file`, and the bytes `rhizo load` sends for it: a diff
+/// naming its base by digest is rebuilt whole against the files of `base`
+/// or of its own directory that have the digests it and its bases name,
+/// following the chain (design D3 of `diff-save`); any other file as it is.
+fn whole(
+    file: &std::path::Path,
+    base: Option<&std::path::Path>,
+) -> Result<(String, Vec<u8>), String> {
     let crc = rhizo_snapshot::crc32c;
     let read = |p: &std::path::Path| {
         std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()))
     };
     let bytes = read(file)?;
+    let digest = module::digest(&bytes);
     if !rhizo_snapshot::is_diff_save(&bytes, crc) {
-        return Ok(bytes);
+        return Ok((digest, bytes));
     }
     let dirs: Vec<&std::path::Path> = base
         .into_iter()
@@ -1070,6 +1098,7 @@ fn whole(file: &std::path::Path, base: Option<&std::path::Path>) -> Result<Vec<u
         |b| Blake2b512::digest(b).into(),
         crc,
     )
+    .map(|whole| (digest, whole))
     .map_err(|e| {
         let why = match e {
             ChainError::Missing(d) => {
@@ -1131,7 +1160,7 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// `rhizo load`: the file goes over TCP through the VM's network card.
 fn load(
     client: &mut Client,
-    (file, bytes): (&std::path::Path, Vec<u8>),
+    (file, digest, bytes): (&std::path::Path, &str, Vec<u8>),
     template: bool,
     place: &tree::Place,
     (bind, bind_accel): (Vec<(String, u32)>, Vec<rhizo_control::AccelGrant>),
@@ -1145,6 +1174,22 @@ fn load(
     let n = bytes.len();
     let reply = send_bound_load(client, bytes, template, placement, (bind, bind_accel))
         .map_err(|e| format!("{}: {e}", file.display()))?;
+    let made: &[u32] = match &reply.body {
+        Body::Cell(cell) => std::slice::from_ref(cell),
+        Body::Cells(cells) => cells,
+        _ => &[],
+    };
+    audit_file(
+        client,
+        file,
+        serde_json::json!({
+            "kind": "loaded",
+            "cells": made,
+            "template": template,
+            "digest": digest,
+        }),
+    )
+    .map_err(|e| format!("{} is loaded as {made:?}, unrecorded: {e}", file.display()))?;
     let what = match (&reply.body, template) {
         (Body::Cell(cell), true) => format!("template {cell}"),
         (Body::Cell(cell), false) => format!("suspended cell {cell}"),

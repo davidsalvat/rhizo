@@ -2279,6 +2279,26 @@ fn diff_saves(r: &Restart) -> Result {
         .and_then(|(_, rest)| rest.split(' ').next())
         .map(String::from)
         .ok_or_else(|| String::from("`rhizo load` names no cell"))?;
+    // Spec `control-plane`, "A file saved and loaded" (change
+    // `record-saved-files`): the same digest in both records.
+    let out = ok(&["audit", "tail"])?;
+    let recorded = |kind: &str, file: &Path| -> Option<(String, String)> {
+        let file = format!("\"file\":{:?}", file.to_string_lossy());
+        let line = (out.lines().rev()).find(|l| l.contains(kind) && l.contains(&file))?;
+        let digest = line.split_once("\"digest\":\"")?.1.get(..128)?;
+        Some((digest.into(), line.into()))
+    };
+    let saved = recorded("host saved", &r.files.join("diff2.rhz"));
+    let back = recorded("host loaded", &alone.join("diff2.rhz"));
+    must(
+        saved.zip(back).is_some_and(|((s, from), (l, to))| {
+            s == l
+                && from.contains(&format!("\"cell\":{cell},"))
+                && to.contains(&format!("\"cells\":[{loaded}]"))
+        }),
+        "`rhizo audit tail` shows the file saved and loaded, with one digest",
+        "a `host saved` and a `host loaded` line naming the cells, the files and the same digest",
+    )?;
     ok(&["resume", &loaded])?;
     ok(&[
         "grant", "cell", &idle, "--to", &loaded, "--rights", "observe", "--label", "check",
