@@ -122,6 +122,7 @@ mod kind {
     pub const MODULES: u8 = 0x1f;
     pub const UNLOAD_MODULE: u8 = 0x20;
     pub const MODULE_REQUESTS: u8 = 0x21;
+    pub const UNWATCH: u8 = 0x23;
     // Kernel to host.
     pub const HELLO: u8 = 0x80;
     pub const DONE: u8 = 0x81;
@@ -1312,6 +1313,12 @@ pub enum Request {
     /// D5 of `add-cell-modules`): the kernel forgets them once replied,
     /// and each asker may ask again. Replies [`Body::ModuleRequests`].
     ModuleRequests,
+    /// End the watch of request `id` (an `output`, or a watching `run` or
+    /// `fork`) on `cells` (the current version only, design D1 of
+    /// `end-watches`): sent by the host's relay when its client is gone.
+    /// Cells that are gone, or outside a scoped request's subtree, are
+    /// skipped. Replies `Done` with no body, listed or not.
+    Unwatch { id: u32, cells: Vec<u32> },
 }
 
 /// A lockfile a cell asked for a module with, in a
@@ -1608,6 +1615,15 @@ impl Request {
                 kind::UNLOAD_MODULE
             }
             Request::ModuleRequests => kind::MODULE_REQUESTS,
+            Request::Unwatch { id, cells } => {
+                if !v7 {
+                    return Err(Error::Version);
+                }
+                w.u32(*id).list(cells, |w, c| {
+                    w.u32(*c);
+                });
+                kind::UNWATCH
+            }
         };
         Ok(encode_frame_as(version, kind, id, &w.0))
     }
@@ -1881,6 +1897,10 @@ impl Request {
                 kill: r.flag()?,
             },
             kind::MODULE_REQUESTS => Request::ModuleRequests,
+            kind::UNWATCH if v7 => Request::Unwatch {
+                id: r.u32()?,
+                cells: r.list(Reader::u32)?,
+            },
             _ => return Err(Error::UnknownKind),
         };
         Ok(request)

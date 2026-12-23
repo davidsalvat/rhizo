@@ -895,6 +895,40 @@ fn load_accel_bindings_have_one_encoding() {
 /// versions are read only as far as naming the kernel goes: version 5 is
 /// no longer spoken (spec `control-plane`, protocol versions on both
 /// sides).
+/// `unwatch` (design D1 of `end-watches`) is said in the current version
+/// only, alone or scoped, and a reader of the version before does not
+/// know its kind.
+#[test]
+fn unwatch_is_only_in_the_current_version() {
+    let unwatch = Request::Unwatch {
+        id: 0x1234_5678,
+        cells: vec![3, 9],
+    };
+    let scoped = Request::Scoped {
+        root: 3,
+        request: Box::new(unwatch.clone()),
+    };
+    for request in [unwatch, scoped, Request::Unwatch { id: 1, cells: vec![] }] {
+        let found = frames(&request.encode_as(VERSION, 1).unwrap());
+        assert_eq!(Request::decode(&found[0]), Ok(request.clone()));
+        assert_eq!(
+            request.encode_as(PREVIOUS, 1),
+            Err(Error::Version),
+            "{request:?}"
+        );
+        let old = Frame {
+            version: PREVIOUS,
+            ..found[0].clone()
+        };
+        assert!(Request::decode(&old).is_err(), "{request:?}");
+    }
+    // A forged count allocates nothing.
+    let mut f = Request::Unwatch { id: 1, cells: vec![] }.encode(1);
+    let n = f.len();
+    f[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(Request::decode(&frames(&f)[0]), Err(Error::Malformed));
+}
+
 #[test]
 fn version_7_requests_stay_in_version_7() {
     for request in [save(true, None), save(true, Some(3)), save(false, Some(3))] {
