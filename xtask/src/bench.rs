@@ -858,6 +858,7 @@ fn measure_cells(
         let (mut accel_open, mut accel_token, mut accel_skipped) = (Vec::new(), Vec::new(), None);
         let (mut session_fork, mut kv_restore) = (Vec::new(), Vec::new());
         let (mut channel_rtt, mut handle_pass) = (Vec::new(), Vec::new());
+        let mut handle_pass_policed = Vec::new();
         let (mut revoke, mut grant) = (Vec::new(), Vec::new());
         let (mut py_cold, mut py_warm) = (Vec::new(), Vec::new());
         let (mut cpy_cold, mut cpy_warm) = (Vec::new(), Vec::new());
@@ -873,6 +874,7 @@ fn measure_cells(
         let mut crowded: [Vec<f64>; 6] = Default::default();
         let mut viewed: [Vec<f64>; 4] = Default::default();
         let mut child_spawn = Vec::new();
+        let mut exposure_check = Vec::new();
         let (mut syscall_kpti, mut switch_kpti, mut run_kpti) =
             (Vec::new(), Vec::new(), Vec::new());
         // The PMU's passes, where the guest has one (spec `profiling`).
@@ -972,6 +974,9 @@ fn measure_cells(
                         revoke.push(v as f64 / 1000.0);
                         grant.push(g as f64 / 1000.0);
                     }
+                    if let Some(p) = chan("handle_pass_policed_ns") {
+                        handle_pass_policed.push(p as f64 / 1000.0);
+                    }
                     match parse_wire_line(&out.output) {
                         Some(Ok((rtt, rules, budget))) => {
                             wire_rtt.push(rtt as f64 / 1000.0);
@@ -1048,6 +1053,9 @@ fn measure_cells(
                         if let Some(ns) = field("rhizo-view", key) {
                             v.push(ns as f64 / 1000.0);
                         }
+                    }
+                    if let Some(ns) = field("rhizo-exposure", "check_ns") {
+                        exposure_check.push(ns as f64 / 1000.0);
                     }
                     if let Some(ns) = field("rhizo-child", "spawn_ns") {
                         child_spawn.push(ns as f64 / 1000.0);
@@ -1187,6 +1195,11 @@ fn measure_cells(
             ("cell.tcp_resume_us", "us", &mut tcp_resume),
             ("cell.channel_rtt_us", "us", &mut channel_rtt),
             ("cell.handle_pass_us", "us", &mut handle_pass),
+            (
+                "cell.handle_pass_policed_us",
+                "us",
+                &mut handle_pass_policed,
+            ),
             ("cell.revoke_us", "us", &mut revoke),
             ("cell.grant_us", "us", &mut grant),
             ("cell.view_grant_us", "us", view_grant),
@@ -1194,6 +1207,7 @@ fn measure_cells(
             ("cell.view_end_us", "us", view_end),
             ("cell.own_read_us", "us", own_read),
             ("cell.child_spawn_us", "us", &mut child_spawn),
+            ("cell.exposure_check_us", "us", &mut exposure_check),
             ("net.tcp_rtt_us", "us", &mut wire_rtt),
             ("net.tcp_rtt_rules_us", "us", &mut wire_rtt_rules),
             ("net.tcp_rtt_budget_us", "us", &mut wire_rtt_budget),

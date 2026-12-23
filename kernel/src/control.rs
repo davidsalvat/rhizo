@@ -382,16 +382,21 @@ impl Server {
         let admin = administered(&request);
         let outcome = self.apply(id, request);
         match &outcome {
-            Err((Error::Denied | Error::Invalid, why)) => audit::deny(
-                Kind::Tree,
-                self.kernel_of(target),
-                0,
-                match target {
-                    0 => format!("{name}: {why}"),
-                    _ => format!("{name} cell {target}: {why}"),
-                }
-                .as_bytes(),
-            ),
+            Err((error, why))
+                if matches!(error, Error::Denied | Error::Invalid)
+                    || (*error == Error::Failed && why.starts_with(tree::TOO_COMPLEX)) =>
+            {
+                audit::deny(
+                    Kind::Tree,
+                    self.kernel_of(target),
+                    0,
+                    match target {
+                        0 => format!("{name}: {why}"),
+                        _ => format!("{name} cell {target}: {why}"),
+                    }
+                    .as_bytes(),
+                )
+            }
             Ok(body) => {
                 if let Some((kind, detail)) = admin {
                     let (cell, detail) = match body {
