@@ -962,10 +962,10 @@ fn live_view_encoded_and_attached() {
     assert_eq!(names(&mut r2, b"/v"), list(&[".", ".."]));
     // Attached again: one volume for both.
     let mut o3 = o2.clone();
-    o2.attach(0, &volume).unwrap();
-    r2.attach(0, &volume).unwrap();
-    assert_eq!(o2.attach(0, &volume), Err(Error::Exists));
-    assert_eq!(r2.attach(1, &volume), Err(Error::Invalid));
+    o2.attach(0, &volume, true).unwrap();
+    r2.attach(0, &volume, true).unwrap();
+    assert_eq!(o2.attach(0, &volume, true), Err(Error::Exists));
+    assert_eq!(r2.attach(1, &volume, true), Err(Error::Invalid));
     write_file(&mut o2, b"/work/d", b"D").unwrap();
     assert_eq!(read_all(&mut r2, b"/v/d").unwrap(), b"D");
     assert_eq!(read_all(&mut owner, b"/work/d").unwrap(), b"D");

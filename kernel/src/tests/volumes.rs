@@ -3,16 +3,16 @@
 
 use super::*;
 use crate::cell::{
-    VolumeError, abandon_volume_request, detach_volume, volume_result, volumes_change,
+    VolumeBind, VolumeError, abandon_volume_request, detach_volume, volume_result, volumes_change,
 };
 use crate::disk;
 use alloc::string::String;
-use rhizo_cap::{Actor, Egress, Error as CapError, HOST, Limits, Spec};
+use rhizo_cap::{Actor, Egress, Error as CapError, HOST, Limits, Object, Rights, Spec};
 use rhizo_cell::quota::Quota;
 use rhizo_cell::threads::Wait;
 use rhizo_fs::store::attach::TableError;
 use rhizo_fs::store::format::Shape;
-use rhizo_snapshot::HandleKind;
+use rhizo_snapshot::{Handle, HandleKind};
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -34,6 +34,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_copies_only_read),
     ktest_case!(volume_in_a_template),
     ktest_case!(volume_is_not_passed_to_a_child),
+    ktest_case!(volume_bound_at_load),
+    ktest_case!(volume_refused_at_load),
+    ktest_case!(volume_bound_in_a_bundle),
     // Last: no test after it has a disk.
     ktest_case!(volume_attach_ends_with_the_disk),
 ];
@@ -550,6 +553,19 @@ fn in_fsync(snapshot: &Snapshot) -> bool {
         .any(|t| matches!(t.wait, Wait::Commit { .. }))
 }
 
+/// A cell in mode `rounds` with the volume, suspended in an `fsync` after
+/// its first round, and its grant.
+fn stopped_in_fsync(host: &mut Host, rounds: &[u8]) -> (Snapshot, u32) {
+    let cell = spawn(host, "volume", &[b"rounds", rounds]);
+    let g = grant(host, b"small", cell, true).expect("granted");
+    run_until(host, |h| h.output(cell) == Some(b"going\n"));
+    hold_in_fsync(host, cell);
+    let snapshot = host.suspend(cell).expect("suspended");
+    disk::hold_answers(false);
+    assert!(in_fsync(&snapshot));
+    (snapshot, g)
+}
+
 /// Spec `snapshots`, "Suspended with files open": a cell suspended and
 /// resumed reads on from its offset, reads the file it removed and works in
 /// the same directory, while another cell takes the numbers of the files
@@ -598,15 +614,9 @@ fn volume_across_suspend() {
     assert_eq!(says, "going\n");
     detached(&mut host, before);
 
-    let mut cell = spawn(&mut host, "volume", &[b"rounds", b"200"]);
-    grant(&mut host, b"small", cell, true).expect("granted");
-    run_until(&mut host, |h| h.output(cell) == Some(b"going\n"));
-    hold_in_fsync(&mut host, cell);
-    let snapshot = host.suspend(cell).expect("suspended");
-    disk::hold_answers(false);
-    assert!(in_fsync(&snapshot));
-    let mut says = ended(&host, cell).1;
-    cell = resumed(&mut host, snapshot, Resume::Lazy);
+    let (snapshot, _) = stopped_in_fsync(&mut host, b"200");
+    let mut says = String::from("going\n");
+    let mut cell = resumed(&mut host, snapshot, Resume::Lazy);
     for i in 0..60 {
         host.run_until(crate::cell::now_ns() + i * 23_000, |_| false);
         if host.finished(cell).is_some() {
@@ -650,13 +660,7 @@ fn volume_gone_while_suspended() {
     drop(snapshot);
 
     // One in an `fsync` that no commit will end.
-    let cell = spawn(&mut host, "volume", &[b"rounds", b"1000000"]);
-    let g = grant(&mut host, b"small", cell, true).expect("granted");
-    run_until(&mut host, |h| h.output(cell) == Some(b"going\n"));
-    hold_in_fsync(&mut host, cell);
-    let snapshot = host.suspend(cell).expect("suspended");
-    disk::hold_answers(false);
-    assert!(in_fsync(&snapshot));
+    let (snapshot, g) = stopped_in_fsync(&mut host, b"1000000");
     host.revoke(Actor::Host, g)
         .expect("revoked, whoever holds it now");
     let cell = resumed(&mut host, snapshot, Resume::Lazy);
@@ -694,6 +698,256 @@ fn volume_stays_recorded_in_a_save_with_views() {
     assert_eq!(files.detached(), [(b"/v".to_vec(), true, false)]);
     assert!(files.stat(None, b"/w/x").is_ok());
     host.drop_snapshot(&snapshot);
+    detached(&mut host, before);
+}
+
+/// `snapshot` as a file holds it; its cell is gone and its volume detached.
+fn saved(host: &mut Host, snapshot: Snapshot, before: u64) -> Snapshot {
+    let file = cpu::reloaded(&snapshot);
+    host.drop_snapshot(&snapshot);
+    drop(snapshot);
+    detached(host, before);
+    file
+}
+
+/// Volume `name` for the cells that recorded one as [`grant`] labels it.
+fn bind(name: &[u8], write: bool) -> VolumeBind {
+    VolumeBind {
+        label: b"volume".to_vec(),
+        name: name.to_vec(),
+        write,
+    }
+}
+
+/// Resumes `file` with `volumes`, attached first: the cell and which of them
+/// are newer than it, or why one is refused.
+fn load(
+    host: &mut Host,
+    file: Snapshot,
+    volumes: &[VolumeBind],
+) -> Result<(u32, Vec<Vec<u8>>), (Snapshot, VolumeError)> {
+    for v in volumes {
+        let known = host.attach_volume(&v.name) == Err(VolumeError::Attached(true));
+        assert!(known || wait(host) == Ok(()));
+    }
+    let mut binds = Binds {
+        volumes,
+        ..Binds::default()
+    };
+    match host.resume_bound(file, Resume::Lazy, true, false, &mut binds) {
+        Ok(cell) => {
+            assert_eq!(binds.volume_refused, None);
+            Ok((cell, binds.newer))
+        }
+        Err(file) => {
+            let (label, why) = binds.volume_refused.expect("a volume refused");
+            assert_eq!(label, volumes[0].label);
+            Err((file, why))
+        }
+    }
+}
+
+/// Changes the volume's record in `file`.
+fn forge(file: &mut Snapshot, change: impl FnOnce(&mut Handle)) {
+    let mut handles = file.handles();
+    change(&mut handles.handles[0]);
+    file.set_handles(&handles);
+}
+
+/// Spec `snapshots`, "Loaded in another VM": a cell loaded from bytes with
+/// its volume, detached and attached meanwhile, reads on from the same offset
+/// and works in the same directory, or goes on after the `fsync` it was in;
+/// it is told if the volume changed since; and it writes only if both the
+/// record and the host say so, whatever its descriptors were open for.
+fn volume_bound_at_load() {
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let (cell, _) = across(&mut host);
+    let snapshot = host.suspend(cell).expect("suspended");
+    let file = saved(&mut host, snapshot, before);
+    let again = cpu::reloaded(&file);
+    let (cell, newer) = load(&mut host, file, &[bind(b"small", true)])
+        .map_err(|e| e.1)
+        .expect("loaded");
+    assert!(newer.is_empty());
+    assert_eq!(goes_on(&mut host, cell), "loaded\n");
+    detached(&mut host, before);
+    let other = spawn(&mut host, "volume", &[b"keep"]);
+    grant(&mut host, b"small", other, true).expect("granted");
+    run_until(&mut host, |h| h.finished(other).is_some());
+    let (cell, newer) = load(&mut host, again, &[bind(b"small", true)])
+        .map_err(|e| e.1)
+        .expect("a newer volume loads");
+    assert_eq!(newer, [b"small"]);
+    assert_eq!(goes_on(&mut host, cell), "loaded\n");
+    detached(&mut host, before);
+
+    let (snapshot, _) = stopped_in_fsync(&mut host, b"200");
+    let file = saved(&mut host, snapshot, before);
+    let (cell, _) = load(&mut host, file, &[bind(b"small", true)])
+        .map_err(|e| e.1)
+        .expect("loaded");
+    run_until(&mut host, |h| h.finished(cell).is_some());
+    let (ending, says) = ended(&host, cell);
+    assert_eq!(ending, Ending::Exit(0), "{says}");
+    assert!(says.ends_with("rounds ok\n"), "{says}");
+    detached(&mut host, before);
+
+    let (cell, _) = sharer(&mut host);
+    let snapshot = host.suspend(cell).expect("suspended");
+    let file = saved(&mut host, snapshot, before);
+    let mut read_only = cpu::reloaded(&file);
+    // What the files say of the mount and the descriptors stays: to write.
+    forge(&mut read_only, |h| h.rights = Rights::READ);
+    let (writer, _) = sharer(&mut host);
+    assert_eq!(goes_on(&mut host, writer), "ready\nwrote\n");
+    for (file, write, says) in [
+        (cpu::reloaded(&file), false, "only reads\n"),
+        (read_only, true, "only reads\n"),
+        (file, true, "wrote\n"),
+    ] {
+        let (cell, _) = load(&mut host, file, &[bind(b"small", write)])
+            .map_err(|e| e.1)
+            .expect("loaded");
+        assert_eq!(goes_on(&mut host, cell), says);
+    }
+    detached(&mut host, before);
+}
+
+/// Spec `snapshots`, "An older volume": a load is refused, and leaves nothing
+/// of the cell and no volume attached, if the volume is older than the
+/// record, is another, is not attached, was never recorded, or would carry
+/// what the cell writes out of its reach. The file is still good.
+fn volume_refused_at_load() {
+    have(b"small", SMALL);
+    have(b"other", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let (cell, _) = across(&mut host);
+    let snapshot = host.suspend(cell).expect("suspended");
+    let mut file = saved(&mut host, snapshot, before);
+    let HandleKind::Volume { commit, .. } = file.handles().handles[0].kind else {
+        panic!("a volume");
+    };
+
+    let mut newer = cpu::reloaded(&file);
+    forge(&mut newer, |h| {
+        if let HandleKind::Volume { commit, .. } = &mut h.kind {
+            *commit += 1;
+        }
+    });
+    let older = VolumeError::Older {
+        recorded: commit + 1,
+        last: commit,
+    };
+    let refused = load(&mut host, newer, &[bind(b"small", true)]);
+    assert_eq!(refused.err().expect("older").1, older);
+    detached(&mut host, before);
+
+    let unknown = VolumeBind {
+        label: b"unknown".to_vec(),
+        ..bind(b"small", true)
+    };
+    for (bind, why) in [
+        (bind(b"other", true), VolumeError::Other),
+        (unknown, VolumeError::Unrecorded),
+    ] {
+        let refused = load(&mut host, file, &[bind]).err().expect("refused");
+        assert_eq!(refused.1, why);
+        file = refused.0;
+        assert!(host.tree().is_empty(), "nothing left of the cell");
+        detached(&mut host, before);
+    }
+    let volumes = [bind(b"small", true)];
+    let mut binds = Binds {
+        volumes: &volumes,
+        ..Binds::default()
+    };
+    let Err(file) = host.resume_bound(file, Resume::Eager, true, false, &mut binds) else {
+        panic!("not attached");
+    };
+    let why = binds.volume_refused.expect("refused").1;
+    assert_eq!(why, VolumeError::Attached(false));
+
+    let reader = spawn(&mut host, "idle", &[]);
+    assert!(host.set_egress(reader, Egress::Full));
+    grant(&mut host, b"small", reader, false).expect("granted");
+    let refused = load(&mut host, file, &volumes).err().expect("refused");
+    assert_eq!(refused.1, VolumeError::Grant(CapError::Denied));
+    let (cell, _) = load(&mut host, refused.0, &[bind(b"small", false)])
+        .map_err(|e| e.1)
+        .expect("it may read");
+    assert_eq!(goes_on(&mut host, cell), "loaded\n");
+    assert!(host.kill(reader));
+    detached(&mut host, before);
+}
+
+/// Design D8: in a bundle a volume goes to every member that recorded its
+/// label, or the load is refused whole.
+fn volume_bound_in_a_bundle() {
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let parent = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 32 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, quota, 8));
+    let child = spawn(&mut host, "volume", &[b"across"]);
+    let spec = Spec {
+        limits: Limits {
+            memory: 8 << 20,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells: 0,
+        },
+        ..Spec::default()
+    };
+    host.adopt(child, parent, spec, Actor::Host)
+        .expect("placed");
+    grant(&mut host, b"small", parent, false).expect("granted");
+    grant(&mut host, b"small", child, true).expect("granted");
+    run_until(&mut host, |h| h.output(child) == Some(b"ready\n"));
+    let mut members = host.suspend_tree(parent, Actor::Host).expect("suspended");
+    let good = host.bundle(&mut members).expect("a bundle");
+    forge(&mut members[1].1, |h| {
+        if let HandleKind::Volume { commit, .. } = &mut h.kind {
+            *commit += 1;
+        }
+    });
+    let bad = host.bundle(&mut members).expect("a bundle");
+    for (_, snapshot) in &members {
+        host.drop_snapshot(snapshot);
+    }
+    drop(members);
+    detached(&mut host, before);
+
+    let volumes = [bind(b"small", true)];
+    for (bytes, loads) in [(bad, false), (good, true)] {
+        host.attach_volume(b"small").expect("started");
+        wait(&mut host).expect("attached");
+        let mut binds = Binds {
+            volumes: &volumes,
+            ..Binds::default()
+        };
+        let loaded = host.load_bundle(&bytes, &mut binds);
+        assert_eq!(loaded.is_ok(), loads);
+        let Ok(ids) = loaded else {
+            let why = binds.volume_refused.expect("refused").1;
+            assert!(matches!(why, VolumeError::Older { .. }), "{why:?}");
+            assert!(host.tree().is_empty(), "nothing left of them");
+            detached(&mut host, before);
+            continue;
+        };
+        for &id in &ids {
+            let held = host.held(id);
+            assert!(matches!(held[..], [(_, Object::View(_))]), "{held:?}");
+        }
+        assert_eq!(goes_on(&mut host, ids[1]), "loaded\n");
+        assert!(host.kill(ids[0]));
+    }
     detached(&mut host, before);
 }
 

@@ -186,29 +186,48 @@ impl Host {
         capture: bool,
         echo: bool,
     ) -> Result<u32, Snapshot> {
-        self.resume_bound(snapshot, mode, capture, echo, &[], &mut None)
+        self.resume_with(snapshot, mode, (capture, echo), None)
     }
 
-    /// [`resume`](Self::resume) of a snapshot loaded from bytes whose model
-    /// sessions take the accelerator handles `binds` gives it under their
-    /// labels (design D10 of `add-accelerators`), before it first runs;
-    /// `refused` is a handle refused, if one is: then it holds none of
-    /// them, and its sessions read as closed.
+    /// [`resume`](Self::resume) of a snapshot loaded from bytes with what
+    /// `binds` gives it under its labels, before it first runs: accelerator
+    /// handles for its model sessions (design D10 of `add-accelerators`) and
+    /// volumes, attached by now, for those it recorded (design D8 of
+    /// `add-volumes`). A volume refused gives the snapshot back; those that
+    /// no cell holds then are detached.
     pub fn resume_bound(
         &mut self,
         snapshot: Snapshot,
         mode: Resume,
         capture: bool,
         echo: bool,
-        binds: &[accel::AccelBind],
-        refused: &mut Option<CapError>,
+        binds: &mut Binds<'_>,
+    ) -> Result<u32, Snapshot> {
+        let recorded =
+            binds.volumes.is_empty() || Self::volumes_recorded(&[snapshot.handles()], binds);
+        let resumed = match recorded {
+            true => self.resume_with(snapshot, mode, (capture, echo), Some(binds)),
+            false => Err(snapshot),
+        };
+        if resumed.is_err() {
+            self.unbind_volumes(binds);
+        }
+        resumed
+    }
+
+    fn resume_with(
+        &mut self,
+        snapshot: Snapshot,
+        mode: Resume,
+        output: (bool, bool),
+        binds: Option<&mut Binds<'_>>,
     ) -> Result<u32, Snapshot> {
         let _p = cost::scope(Part::Spawn);
         // A cell suspended here keeps its node, and its network's policy
         // (design D7); a loaded one starts with none, unless placed.
         let origin = snapshot.origin();
         let policy = has_policies() && self.is_suspended(origin);
-        let mut live = self.restore(snapshot, mode, (capture, echo), binds, refused)?;
+        let mut live = self.restore(snapshot, mode, output, binds)?;
         if !self.held_signals.is_empty() {
             self.post_held(origin, &mut live);
         }
@@ -232,7 +251,7 @@ impl Host {
     )]
     pub fn load_template(&mut self, snapshot: Snapshot) -> Result<u32, Snapshot> {
         let _p = cost::scope(Part::Spawn);
-        let live = self.restore(snapshot, Resume::Eager, (false, false), &[], &mut None)?;
+        let live = self.restore(snapshot, Resume::Eager, (false, false), None)?;
         if live.tag != 0 {
             self.locked(|s| s.tags.free(live.tag));
         }
@@ -245,15 +264,14 @@ impl Host {
     }
 
     /// The live cell `snapshot` holds, not yet scheduled; loaded from
-    /// bytes, with the accelerator handles `binds` gives its sessions
+    /// bytes, with what `binds` gives it
     /// ([`resume_bound`](Self::resume_bound)).
     pub(super) fn restore(
         &mut self,
         snapshot: Snapshot,
         mode: Resume,
         (capture, echo): (bool, bool),
-        binds: &[accel::AccelBind],
-        refused: &mut Option<CapError>,
+        mut binds: Option<&mut Binds<'_>>,
     ) -> Result<Box<Live>, Snapshot> {
         // Suspended here: it takes back what it held (design D13). Its record
         // goes last, where it stays unless the cell is made: until then
@@ -343,6 +361,19 @@ impl Host {
         let snapshot = lazy.snapshot();
         let deadlines = snapshot.deadlines(now);
         let mut fs = files_of(snapshot);
+        // Before its memory: refused, the snapshot is still whole.
+        if let Some(binds) = binds.as_deref_mut()
+            && !binds.volumes.is_empty()
+            && origin == 0
+        {
+            if !self.bind_volumes(id, &mut fs, &snapshot.handles().handles, binds) {
+                self.cell_left(id, Ending::Killed);
+                self.leave_restored(&cell, origin);
+                space::destroy(pt, &mut DirectMap, &mut KernelFrames);
+                return Err(lazy.into_snapshot());
+            }
+            cell.exposed |= fs.on_disk();
+        }
         if snapshot.has_sockets() {
             import_sockets(&mut fs, &snapshot.sockets(), id, back);
         }
@@ -368,8 +399,11 @@ impl Host {
             // A copy of a template (spec `fork`, what a copy holds).
             self.copy_handles(origin, &[], core::slice::from_mut(&mut live));
             self.copy_views(&mut live, origin, lazy.snapshot());
-        } else if !binds.is_empty() && origin == 0 {
-            *refused = self.load_sessions(&mut live, lazy.snapshot(), binds);
+        } else if let Some(binds) = binds
+            && !binds.accels.is_empty()
+            && origin == 0
+        {
+            binds.accel_refused = self.load_sessions(&mut live, lazy.snapshot(), binds.accels);
         }
         // Live mount points no view came back to (format version 13,
         // design D11): plain directories, holding the files of a volume it

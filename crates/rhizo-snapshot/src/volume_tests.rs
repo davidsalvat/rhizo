@@ -95,7 +95,7 @@ fn volume_round_trips() {
     assert_eq!(files.detached(), [(b"/a/v".to_vec(), true, false)]);
     assert_eq!(files.kind(file), Err(rhizo_fs::Error::Io));
     assert_eq!(files.kind(own), Ok(rhizo_fs::Kind::File));
-    files.attach(0, &volume).unwrap();
+    files.attach(0, &volume, true).unwrap();
     assert_eq!(files.kind(file), Ok(rhizo_fs::Kind::File));
     assert_eq!(files.write_position(file, None), Ok(77));
 }
@@ -187,7 +187,7 @@ fn forged_volume_records_are_refused() {
     let node = start + files.len() - 12;
     let b = forged(&bytes, node, &1u32.to_le_bytes());
     let mut point = read(&b).expect("only its volume can tell").files();
-    point.attach(0, &on_disk()).unwrap();
+    point.attach(0, &on_disk(), true).unwrap();
     assert_eq!(point.getcwd(), b"/a/v", "the volume's root");
     let no_label = Handles {
         handles: vec![Handle {

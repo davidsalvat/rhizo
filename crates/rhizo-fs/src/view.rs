@@ -1425,13 +1425,17 @@ impl Tables {
     }
 
     /// Mounts `volume` at detached point `index` (of
-    /// [`detached`](Self::detached)) as it was: the files decoded there for
-    /// its owner go, the volume's take their place. `Invalid` for no such
-    /// point, `Exists` for one already attached, `Busy` for another's
-    /// mount point holding files.
-    pub fn attach(&mut self, index: usize, volume: &Volume) -> Result<()> {
+    /// [`detached`](Self::detached)) as it was, written only if `write` too:
+    /// the files decoded there for its owner go, the volume's take their
+    /// place. `Invalid` for no such point, or an owner's of a volume on
+    /// disk, which has none; `Exists` for one already attached, `Busy` for
+    /// another's mount point holding files.
+    pub fn attach(&mut self, index: usize, volume: &Volume, write: bool) -> Result<()> {
         let views = self.views().ok_or(Error::Invalid)?;
-        let &(at, write, owner) = views.detached.get(index).ok_or(Error::Invalid)?;
+        let &(at, wrote, owner) = views.detached.get(index).ok_or(Error::Invalid)?;
+        if owner && volume.stored().is_some() {
+            return Err(Error::Invalid);
+        }
         if views.at(at).is_some() {
             return Err(Error::Exists);
         }
@@ -1447,7 +1451,7 @@ impl Tables {
             at,
             live: Some(Live {
                 volume: volume.clone(),
-                write,
+                write: write && wrote,
                 owner,
                 alone: false,
             }),

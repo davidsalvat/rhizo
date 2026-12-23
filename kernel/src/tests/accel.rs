@@ -518,18 +518,21 @@ fn save_and_load(
     let expected = out.lines().last().unwrap_or_default().into();
     let loaded = Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("valid");
     let prefilled = Host::accel_reprefilled();
-    let mut refused = None;
+    let given = binds(terms);
+    let mut bound = Binds {
+        accels: &given,
+        ..Binds::default()
+    };
     let id = host
         .resume_bound(
             loaded,
             Resume::Lazy,
             true,
             false,
-            &binds(terms),
-            &mut refused,
+            &mut bound,
         )
         .unwrap_or_else(|_| panic!("load"));
-    assert_eq!(refused, None);
+    assert_eq!(bound.accel_refused, None);
     go(&mut host, id);
     host.run(|_| false);
     let (ending, out) = ended(&host, id);
