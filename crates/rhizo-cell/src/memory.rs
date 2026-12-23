@@ -2,7 +2,7 @@
 //! checks the kernel needs for system calls (`EFAULT` instead of a crash).
 
 use crate::USER_END;
-use rhizo_hal::PhysicalMemory;
+use rhizo_hal::{PhysicalMemory, index};
 use rhizo_mm::paging::{EntryFormat, PageFlags, PageTable};
 
 /// A user address that is not mapped, or not with the needed permission.
@@ -11,14 +11,16 @@ pub struct Fault(pub u64);
 
 /// Physical address of user address `addr` and how many bytes from there
 /// stay in the same page, if the page is mapped for the user (and writable
-/// when `write`).
+/// when `write`). `addr` is below [`USER_END`].
 fn user_phys<F: EntryFormat>(
     pt: &PageTable<F>,
     mem: &impl PhysicalMemory,
     addr: u64,
     write: bool,
 ) -> Result<(u64, u64), Fault> {
-    let t = pt.translate(mem, addr).ok_or(Fault(addr))?;
+    let t = pt
+        .translate(mem, index::lower_half(addr))
+        .ok_or(Fault(addr))?;
     if !t.flags.contains(PageFlags::USER) || (write && !t.flags.is_writable()) {
         return Err(Fault(addr));
     }
