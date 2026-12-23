@@ -50,7 +50,7 @@
 //!          CPU profile and the features it allowed, last); always last
 //! ```
 //!
-//! This code writes version 20 and reads version 19 too, through
+//! This code writes version 21 and reads version 20 too, through
 //! [`upgrade`], which also converts older versions one step at a time
 //! (design D20 of `add-cell-hierarchy`), each step giving the new fields
 //! their safest values: version 10 to 11 the safest tree section (egress
@@ -70,7 +70,8 @@
 //! loads as before, and its next capture records them), version 18 to 19
 //! no tracked save, version 19 to 20 no volume on disk (a version-19 file
 //! holds none, nor a call that moved a part of its bytes, and reads the
-//! same in version 20). The kernel reads only the current and the previous version; `rhizo
+//! same in version 20), version 20 to 21 no peer of a connected datagram
+//! socket (a version-20 file does not say it). The kernel reads only the current and the previous version; `rhizo
 //! snapshot upgrade` converts older files.
 //!
 //! A delta file (version 16, design D4 of `add-cell-modules`) records the
@@ -128,10 +129,10 @@ pub const MAGIC: &[u8; 8] = b"RHZSNAP1";
 /// the cell a value its source cannot have seen.
 pub const UNKNOWN_GENERATION: u64 = u64::MAX;
 /// Format version written by this code.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 21;
 /// The version before it, which the kernel also reads (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u32 = 19;
+pub const PREVIOUS: u32 = 20;
 /// The oldest version [`upgrade`] converts, one version at a time.
 pub const OLDEST: u32 = 10;
 const HEADER: usize = 24;
@@ -1729,7 +1730,7 @@ pub fn upgrade_file(bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError>
 /// sections); [`Snapshot::from_bytes`] checks the rest. Each step gives the
 /// fields it adds their safest values ([`from_10`], [`from_11`],
 /// [`from_12`], [`from_13`], [`from_14`], [`from_15`], [`from_16`],
-/// [`from_17`], [`from_18`], [`from_19`]).
+/// [`from_17`], [`from_18`], [`from_19`], [`from_20`]).
 /// Deterministic: the same file always converts to the same bytes.
 pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> {
     if bytes.len() < HEADER + STATE + CHECKSUM {
@@ -1763,7 +1764,8 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
             16 => from_16(&bytes),
             17 => from_17(&mut bytes)?,
             18 => from_18(&mut bytes)?,
-            _ => from_19(&bytes),
+            19 => from_19(&bytes),
+            _ => from_20(&bytes),
         }
         version += 1;
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
@@ -1939,6 +1941,12 @@ fn from_18(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
 /// version-19 cell had a volume on disk or a call that moved a part of its
 /// bytes when it was saved, and what records them was refused in it.
 fn from_19(_bytes: &[u8]) {}
+
+/// Version 20 to 21 (`bytes` without their checksum): nothing to add. A
+/// version-20 socket record has no flag for a peer: it reads as a datagram
+/// socket that is not connected, as version 20 resumed it (change
+/// `keep-datagram-peer`).
+fn from_20(_bytes: &[u8]) {}
 
 /// A function computing the CRC-32C of exported snapshots: [`crc32c`], or
 /// one with the same results that uses the CPU's CRC instructions, which

@@ -1,0 +1,4 @@
+# Tasks
+
+- [x] 1.1 The peer in the record, checked on decode, and back on `import` (D1, D2); verify `cargo test -p rhizo-net`: `connected_udp_keeps_its_peer_across_suspend` and `a_resumed_peer_is_under_the_policy_of_now` fail without it
+- [x] 1.2 Format version 21 and its upgrade step, with a recorded version-20 file; verify `cargo test -p rhizo-snapshot`

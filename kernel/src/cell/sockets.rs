@@ -335,6 +335,7 @@ pub(super) fn export_sockets(fs: &Fs) -> (Fs, Vec<rhizo_net::Record>) {
                 local: None,
                 opts: rhizo_net::Options::default(),
                 parked: None,
+                peer: None,
             });
             records.push(record);
             (records.len() - 1) as u32

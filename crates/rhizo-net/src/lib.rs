@@ -1911,6 +1911,10 @@ impl Net {
             }
             _ => (Saved::Reset, None),
         };
+        let peer = match s.remote {
+            Some(Addr::Inet { ip, port }) if s.ty == Type::Dgram => Some((ip, port)),
+            _ => None,
+        };
         let mut record = Record {
             family: s.family,
             ty: s.ty,
@@ -1918,6 +1922,7 @@ impl Net {
             local,
             opts: s.opts,
             parked: None,
+            peer,
         };
         // A channel endpoint is parked too: its queue keeps taking messages
         // while its cell is suspended (design D13 of `add-cell-hierarchy`).
@@ -1969,7 +1974,7 @@ impl Net {
     /// resumed cell's: one parked in this boot comes back as it is now
     /// (once), moved into `net`; otherwise a connection is reset and others
     /// are bound and listening again where they were (reset if their
-    /// address is taken). A Unix name gets a new number: returned as `(old,
+    /// address is taken), a datagram socket connected to its peer. A Unix name gets a new number: returned as `(old,
     /// new)` so the cell's files can follow (the same number for a listener
     /// that came back).
     pub fn import(&mut self, r: &Record, net: u32) -> Result<(Handle, Option<(u64, u64)>)> {
@@ -2007,6 +2012,11 @@ impl Net {
             _ => None,
         };
         self.bind_again(h, local.as_ref(), backlog);
+        // Only a default destination and a filter: what it sends passes the
+        // policy `net` has then.
+        if let Some((ip, port)) = r.peer {
+            self.get_mut(h)?.remote = Some(Addr::Inet { ip, port });
+        }
         Ok((h, renamed))
     }
 

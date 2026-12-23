@@ -1236,3 +1236,31 @@ fn index_rules_reach_builders_only() {
     let max = rhizo_cap::limits::FLOOR_MAX;
     assert_eq!(w.net.set_index(&vec![proxy; max + 1]), Err(Error::Invalid));
 }
+
+/// Change `keep-datagram-peer`: the peer in a snapshot's record gives no
+/// right to it. What is sent there after the resume passes the policy in
+/// force then, whether the record is the cell's own or forged.
+#[test]
+fn a_resumed_peer_is_under_the_policy_of_now() {
+    let mut w = World::new();
+    w.net.set_egress(2, Egress::Full);
+    let u = w.socket_in(2, Type::Dgram);
+    w.net.enter(Ports::new(2));
+    assert_eq!(w.net.connect(u, &peer_at(53)), Ok(()));
+    let record = w.net.export(u).unwrap();
+    w.net.release(u);
+    let sent = |w: &mut World| {
+        let (h, _) = w.net.import(&record, 2).unwrap();
+        assert_eq!(w.net.peer_addr(h), Ok(peer_at(53)));
+        let sent = w.net.send(h, b"query", None);
+        w.run(20);
+        let got = w.net.recv(h, 9, false, &mut |_| true).map(|r| r.from);
+        w.net.release(h);
+        (sent, got)
+    };
+    assert_eq!(sent(&mut w), (Ok(5), Ok(Some(peer_at(53)))));
+    let other = Rule::new(Proto::Udp, PEER, 32, 54, 54).unwrap();
+    w.net.set_egress(2, Egress::rules(&[other]).unwrap());
+    assert_eq!(sent(&mut w), (Err(Error::Access), Err(Error::Again)));
+    w.net.leave();
+}

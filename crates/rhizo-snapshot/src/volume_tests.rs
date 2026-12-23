@@ -191,21 +191,22 @@ fn forged_volume_records_are_refused() {
 
 /// Spec `snapshots`, "Upgrade from 19" (design D8): a version-19 file (the
 /// recorded version-18 one, as the last version-19 code upgraded it) reads
-/// the same in version 20, with no volume and no call in progress; a
-/// damaged one is refused before conversion.
+/// the same upgraded, with no volume and no call in progress; a damaged one
+/// is refused before conversion. Read directly it is refused, being older
+/// than the previous version (D20 of `add-cell-hierarchy`).
 #[test]
 fn version_19_file_upgrades_without_volumes() {
     let v19 = include_bytes!("../tests/data/version-19.rhz").to_vec();
-    assert_eq!(u32::from_le_bytes(v19[8..12].try_into().unwrap()), PREVIOUS);
+    assert_eq!(u32::from_le_bytes(v19[8..12].try_into().unwrap()), 19);
     let up = upgrade(v19.clone(), crc32c).unwrap();
     let (old, new) = (&v19[..v19.len() - CHECKSUM], &up[..up.len() - CHECKSUM]);
     assert_eq!(u32::from_le_bytes(new[8..12].try_into().unwrap()), VERSION);
     assert_eq!((&new[..8], &new[12..]), (&old[..8], &old[12..]));
-    let direct = read(&v19).unwrap();
-    assert_eq!(direct, read(&up).unwrap(), "reading it is its upgrade");
-    assert_eq!(direct.tree().spec.label.as_bytes(), b"agent.v17");
-    assert!(direct.handles().handles.iter().all(|h| !h.kind.is_view()));
-    assert!(direct.threads(0).iter().all(|t| t.done == 0));
+    assert_eq!(read(&v19), Err(FormatError::Version(19)));
+    let via = read(&up).unwrap();
+    assert_eq!(via.tree().spec.label.as_bytes(), b"agent.v17");
+    assert!(via.handles().handles.iter().all(|h| !h.kind.is_view()));
+    assert!(via.threads(0).iter().all(|t| t.done == 0));
     let mut bad = v19;
     bad[30] ^= 1;
     assert_eq!(upgrade(bad, crc32c), Err(FormatError::Checksum));

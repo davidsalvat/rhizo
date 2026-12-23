@@ -159,6 +159,7 @@ fn a_cell_at_its_bounds_is_read() {
         local: None,
         opts: Options::default(),
         parked: Some(Park { boot: 5, key: 6 }),
+        peer: None,
     };
     let sockets = vec![record; n as usize];
     let label = |i: u32| Label::new(format!("{i:064}").as_bytes()).unwrap();

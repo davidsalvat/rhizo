@@ -361,6 +361,7 @@ fn socket_records_travel_one_per_descriptor() {
         }),
         opts: Options::default(),
         parked: None,
+        peer: None,
     };
     let mut fs = Fs::new();
     let fd = fs.socket_fd(0, false, false).unwrap();
@@ -454,6 +455,7 @@ fn parked_connections_travel_as_their_key() {
             boot: 0x1234_5678_9abc_def0,
             key: 42,
         }),
+        peer: None,
     };
     let mut fs = Fs::new();
     let fd = fs.socket_fd(0, false, false).unwrap();
@@ -795,6 +797,7 @@ mod hostile {
                 }),
                 opts: Options::default(),
                 parked: None,
+                peer: None,
             },
             Record {
                 family: Family::Unix,
@@ -806,6 +809,7 @@ mod hostile {
                 }),
                 opts: Options::default(),
                 parked: None,
+                peer: None,
             },
         ];
         Snapshot::capture::<X86_64>(
@@ -2070,4 +2074,26 @@ fn decode_room_counts_holes() {
     let mut damaged = b;
     damaged[24..32].fill(0xff);
     assert!(bundle::decode_room(&damaged) <= 2 * member);
+}
+
+/// Change `keep-datagram-peer`, "Upgrade from 20": a version-20 file (the
+/// recorded version-19 one, as the last version-20 code upgraded it) reads
+/// the same in version 21, no socket of it connected to a peer; a damaged
+/// one is refused before conversion.
+#[test]
+fn version_20_file_upgrades() {
+    let v20 = include_bytes!("../tests/data/version-20.rhz").to_vec();
+    assert_eq!(u32::from_le_bytes(v20[8..12].try_into().unwrap()), PREVIOUS);
+    let read = |b: &[u8]| Snapshot::from_bytes(b.to_vec(), Machine::Aarch64, crc32c);
+    let up = upgrade(v20.clone(), crc32c).unwrap();
+    let (old, new) = (&v20[..v20.len() - CHECKSUM], &up[..up.len() - CHECKSUM]);
+    assert_eq!(u32::from_le_bytes(new[8..12].try_into().unwrap()), VERSION);
+    assert_eq!((&new[..8], &new[12..]), (&old[..8], &old[12..]));
+    let direct = read(&v20).unwrap();
+    assert_eq!(direct, read(&up).unwrap(), "reading it is its upgrade");
+    assert_eq!(direct.sockets().len(), 5);
+    assert!(direct.sockets().iter().all(|r| r.peer.is_none()));
+    let mut bad = v20;
+    bad[30] ^= 1;
+    assert_eq!(upgrade(bad, crc32c), Err(FormatError::Checksum));
 }
