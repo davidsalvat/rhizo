@@ -442,8 +442,11 @@ impl Net {
         let Some(wire) = self.wire.as_ref() else {
             return Progress::Failed;
         };
-        match wire.sockets.get::<tcp::Socket>(handle).state() {
+        let s = wire.sockets.get::<tcp::Socket>(handle);
+        match s.state() {
             tcp::State::SynSent | tcp::State::SynReceived => Progress::Connecting,
+            // What came before the end is still read.
+            tcp::State::Closed if s.can_recv() => Progress::Open,
             tcp::State::Closed | tcp::State::Listen => Progress::Failed,
             _ => Progress::Open,
         }

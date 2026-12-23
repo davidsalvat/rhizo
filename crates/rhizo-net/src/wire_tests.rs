@@ -546,6 +546,25 @@ fn reconnect(w: &mut World, ms: u64) -> Handle {
     s
 }
 
+/// An answer that came before both sides finished closing is still read,
+/// then the end of file, however long the cell takes.
+#[test]
+fn an_answer_outlives_its_connection() {
+    let mut w = World::new();
+    w.peer.hangs_up = true;
+    let s = w.connect(80);
+    assert_eq!(w.net.send(s, b"question", None), Ok(8));
+    w.run(20);
+    w.net.shutdown(s, Shutdown::Write).unwrap();
+    w.run(20);
+    assert_eq!(w.net.poll(s) & (IN | ERR), IN);
+    assert_eq!(drain(&mut w.net, s), Ok(b"question".to_vec()));
+    assert_eq!(drain(&mut w.net, s), Ok(Vec::new()), "end of file");
+    w.net.release(s);
+    w.run(20);
+    assert!(!w.net.wire_busy(), "nothing left in smoltcp");
+}
+
 #[test]
 fn a_connection_reset_by_the_peer_is_replaced_at_once() {
     let mut w = World::new();
