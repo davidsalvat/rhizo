@@ -2066,3 +2066,94 @@ fn honest_shapes_of_a_thousand_cells() {
         assert!(units < CHECK_WORK_MAX, "{kind}: {units} units");
     }
 }
+
+/// A channel between cells `a` and `b`, made by the root.
+fn link(t: &Tree, ch: &mut Channels, g: &mut Grants, a: u32, b: u32) -> Result<(), Error> {
+    let c = ch.create(t, Actor::Cell(1), &none)?;
+    let [e0, e1] = Channels::endpoints(c);
+    let all = Rights::SEND | Rights::RECEIVE;
+    g.grant(t, ch, Actor::Cell(1), Object::Endpoint(e0), ask(all, a))?;
+    g.grant(t, ch, Actor::Cell(1), Object::Endpoint(e1), ask(all, b))
+        .map(|_| ())
+}
+
+/// The exposure check around every cell answers as the oracle.
+fn as_the_oracle(t: &Tree, g: &Grants) {
+    for id in t.iter().map(|n| n.id()) {
+        assert_eq!(
+            g.admits(t, &[id]),
+            oracle::admits(g, t, &[id]),
+            "around {id}"
+        );
+    }
+}
+
+/// Design D10 of `park-idle-cells`: a group of walkers skips its walk when
+/// the cells its ceiling does not hold are all above it, and walks when
+/// they are too many to keep, around 8 and 9 of them: a manager with
+/// `full` linked to `extra` cells with `full`, and workers with `none`
+/// below it, one linked to the manager.
+#[test]
+fn groups_with_their_offenders_few_or_many_as_the_oracle() {
+    for extra in 4..=9 {
+        let mut t = root();
+        child(&mut t, 2, 1, Egress::Full, Egress::Full);
+        child(&mut t, 3, 2, Egress::None, Egress::None);
+        child(&mut t, 4, 2, Egress::None, Egress::None);
+        let mut ch = Channels::new();
+        let mut g = Grants::new();
+        for k in 0..extra {
+            child(&mut t, 10 + k, 1, Egress::Full, Egress::Full);
+            link(&t, &mut ch, &mut g, 2, 10 + k).unwrap();
+        }
+        // The offenders reach the workers only through their manager.
+        assert_eq!(link(&t, &mut ch, &mut g, 3, 2), Ok(()), "{extra} linked");
+        as_the_oracle(&t, &g);
+        // One reaching a worker directly is refused, few or many.
+        assert_eq!(
+            link(&t, &mut ch, &mut g, 4, 10),
+            Err(Error::Denied),
+            "{extra} linked"
+        );
+        as_the_oracle(&t, &g);
+    }
+}
+
+/// Design D10 of `park-idle-cells`: an offender that stops being above a
+/// group, by a move of the group or by its parent's end, makes it walk.
+#[test]
+fn an_offender_no_longer_above_as_the_oracle() {
+    let mut t = root();
+    child(&mut t, 2, 1, Egress::Full, Egress::Full);
+    child(&mut t, 5, 2, Egress::None, Egress::None);
+    let s = Spec {
+        egress: Egress::None,
+        ceiling: Some(Egress::None),
+        on_parent_end: OnParentEnd::Promote,
+        ..spec(limits(MIB, 2))
+    };
+    t.add_child(3, 5, s, Actor::Host, &none).unwrap();
+    let mut ch = Channels::new();
+    let mut g = Grants::new();
+    link(&t, &mut ch, &mut g, 3, 2).unwrap();
+    as_the_oracle(&t, &g);
+
+    // Moved beside its manager's parent: the manager is no longer above.
+    let change = t
+        .plan_reparent(3, 1, Actor::Host, &none, &mut || 999)
+        .unwrap();
+    let after = After::new(&t, &change);
+    assert_eq!(
+        oracle::admits(&g, after, change.cells()),
+        Err(Error::Denied)
+    );
+    assert_eq!(g.admits_change(&t, &change), Err(Error::Denied));
+
+    // Its parent ends and it is promoted: the same.
+    let ended = t.end(5, &mut || 999).unwrap();
+    assert_eq!(ended.promoted, [3]);
+    g.moved(&t, 3);
+    g.cell_gone(5, &mut |_, _| {});
+    assert_eq!(g.admits(&t, &[3]), Err(Error::Denied));
+    as_the_oracle(&t, &g);
+}
