@@ -331,7 +331,8 @@ impl Host {
             l.fs.unmount_live(volume).is_ok() && l.disk_answered()
         });
         if woken.is_none() {
-            volumes::take_answered(holder); // it ended
+            volumes::take_answered(holder); // it ended, or is suspended
+            volumes::close_parked(holder, volume);
         }
         if woken == Some(true) {
             self.rouse(holder);
@@ -395,13 +396,15 @@ impl Host {
             let Object::View(v) = x.object() else {
                 continue;
             };
-            let at = volumes
-                .iter()
-                .find(|w| w.0 == v)
-                .and_then(|w| fs.live_mount(&w.1));
-            if let Some(at) = at {
+            let volume = volumes.iter().find(|w| w.0 == v).map(|w| &w.1);
+            let at = volume.and_then(|w| fs.live_mount(w));
+            if let (Some(at), Some(volume)) = (at, volume) {
+                let stored = volume.stored();
                 out.handles.push(rhizo_snapshot::Handle {
-                    kind: HandleKind::View,
+                    kind: stored.map_or(HandleKind::View, |(id, commit)| HandleKind::Volume {
+                        id,
+                        commit,
+                    }),
                     rights: x.rights(),
                     label: x.label().clone(),
                     socket: Some(at as u32),
@@ -436,7 +439,7 @@ impl Host {
         let mut dropped = Vec::new();
         for (g, v, rights, label) in held {
             let at = records.iter().find(|r| {
-                r.kind == HandleKind::View
+                r.kind.is_view()
                     && r.rights == rights
                     && r.label == label
                     && r.park == Some((boot, view_key(net, g, origin, rights)))
@@ -456,8 +459,9 @@ impl Host {
     /// The bytes of `snapshot`, of a suspended cell or a template, with the
     /// live views it receives exported as snapshot views of their volumes
     /// as they are now, read-only where they were mounted, and no record
-    /// of a live view (`rhizo save --with-views`, design D11). The files
-    /// of a volume it owns are in its files either way. `None` if memory
+    /// of one (`rhizo save --with-views`, design D11). The files
+    /// of a volume it owns are in its files either way; a volume on disk
+    /// stays recorded, its contents out (design D8 of `add-volumes`). `None` if memory
     /// cannot hold it.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
@@ -475,7 +479,13 @@ impl Host {
         let mut handles = out.handles();
         let mut fs = out.files();
         let points = fs.detached();
-        fs.forget_detached();
+        let stored = |h: &rhizo_snapshot::Handle| {
+            let volume = matches!(h.kind, HandleKind::Volume { .. });
+            h.socket.filter(|_| volume).map(|at| at as usize)
+        };
+        let mut kept: Vec<usize> = handles.handles.iter().filter_map(stored).collect();
+        kept.sort_unstable();
+        fs.keep_detached(&kept);
         let volumes = all_volumes();
         let holder = snapshot.origin();
         // The volume each record names, if its grant is still held.
@@ -510,6 +520,12 @@ impl Host {
             fs.mount_snapshot(path, &view).ok()?;
         }
         handles.handles.retain(|h| h.kind != HandleKind::View);
+        for h in &mut handles.handles {
+            // Numbered among the mount points kept.
+            if let Some(at) = stored(h) {
+                h.socket = kept.binary_search(&at).ok().map(|at| at as u32);
+            }
+        }
         out.set_files(&fs);
         out.set_handles(&handles);
         Some(out.export(&DirectMap, crc))

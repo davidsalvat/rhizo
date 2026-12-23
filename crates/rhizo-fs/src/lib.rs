@@ -36,7 +36,7 @@ pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
 pub use rhizo::{Kept, Place};
 use store::commit::Stored;
 use view::Route;
-pub use view::{Lock, Subtree, Volume};
+pub use view::{Lock, Parked, Subtree, Volume};
 
 /// Inode number (index in the inode table).
 pub type Ino = u32;
@@ -1170,6 +1170,7 @@ impl Tables {
         if self.views.is_some()
             && let Some(file) = self.through(fd)?
         {
+            self.may_write(fd, file)?;
             return Self::write_view(file, at, len, fill);
         }
         let (ino, file, _) = self.file_of(fd)?;
@@ -1300,6 +1301,7 @@ impl Tables {
         if self.views.is_some()
             && let Some(file) = self.through(fd)?
         {
+            self.may_write(fd, file)?;
             return file.with(|t, fd| match t.disk() {
                 Some(_) => t.truncate_stored(fd, size),
                 None => t.truncate(fd, size),

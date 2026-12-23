@@ -421,7 +421,9 @@ proptest! {
                         prop_assert!(!core::mem::replace(&mut named[s], true));
                     }
                     // Its files hold no live mount point a view could name.
-                    HandleKind::View => prop_assert!(false, "a view with no mount point"),
+                    HandleKind::View | HandleKind::Volume { .. } => {
+                        prop_assert!(false, "a view with no mount point")
+                    }
                 }
             }
             for (link, bytes) in &h.messages {
