@@ -1850,13 +1850,6 @@ fn vsock_required(vmm: Vmm, accel: Accel) -> bool {
     std::env::var_os("CI").is_some() && (vmm.requires_kvm() || accel.uses_kvm())
 }
 
-/// The `control` test step (spec `control-plane`): boots `kernel` with
-/// `rhizo up` on `vmm` and drives it with `rhizo` as a user would: a
-/// program run to its end, an idle cell suspended, resumed, forked, killed
-/// and listed, a small cell tree placed, moved, narrowed, suspended,
-/// resumed, reached through a scoped socket and killed as one, and the
-/// CPython agent against the host's fake model, its transcript checked.
-/// First, connections to its vsock without the secret are refused.
 /// The key of the broker's link (spec `control-plane`, "The broker's key"):
 /// in a file of mode 0600, and in no other file of the state directory, no
 /// command line and no environment of a process that can be read.
@@ -2742,6 +2735,13 @@ fn modules_part(p: &ModulesPart) -> Result {
     Ok(())
 }
 
+/// The `control` test step (spec `control-plane`): boots `kernel` with
+/// `rhizo up` on `vmm` and drives it with `rhizo` as a user would: a
+/// program run to its end, an idle cell suspended, resumed, forked, killed
+/// and listed, a small cell tree placed, moved, narrowed, suspended,
+/// resumed, reached through a scoped socket and killed as one, and the
+/// CPython agent against the host's fake model, its transcript checked.
+/// First, connections to its vsock without the secret are refused.
 pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &str) -> Result {
     strangers_are_refused(vmm, accel, kernel, reproduce)?;
     output_stays_in_its_frames(vmm, accel, kernel, reproduce)?;

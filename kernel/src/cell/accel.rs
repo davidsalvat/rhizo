@@ -84,6 +84,10 @@ const IN_FLIGHT_POLL_NS: u64 = 100_000;
 /// token ids only. A test sets it.
 static EXPORT_NS: AtomicU64 = AtomicU64::new(5_000_000_000);
 
+/// How long a broker has to prove itself, from the start of a connection
+/// (design D1 of `authenticate-broker-link`). A test sets it.
+static PROOF_NS: AtomicU64 = AtomicU64::new(10_000_000_000);
+
 /// The end of requests whose reply no session waits for: a close, or one
 /// whose session ended.
 const NOBODY: SessionEnd = SessionEnd {
@@ -109,6 +113,14 @@ struct Link {
     /// itself, and the `Hello` still to send.
     said: Option<Greeting>,
     hello: Vec<u8>,
+    /// When this connection was started.
+    since: u64,
+    /// The last broker that answered did not hold the key, which the
+    /// console was told.
+    foreign: bool,
+    /// Times the console was told so.
+    #[cfg(feature = "ktest")]
+    told: u32,
     /// The broker proved itself on this connection: `out` may go.
     proved: bool,
     /// Requests, sent once the broker proved itself.
@@ -322,6 +334,10 @@ static LINK: Global<Link> = Global::new(Link {
     connected: false,
     said: None,
     hello: Vec::new(),
+    since: 0,
+    foreign: false,
+    #[cfg(feature = "ktest")]
+    told: 0,
     proved: false,
     out: Vec::new(),
     inbound: Vec::new(),
@@ -680,12 +696,15 @@ impl Link {
                         ..net.options(h).unwrap_or_default()
                     };
                     let _ = net.set_options(h, opts);
-                    self.socket = Some(h);
+                    (self.socket, self.since) = (Some(h), now_ns());
                     h
                 }
                 Err(_) => return false,
             },
         };
+        if !self.proved && now_ns() - self.since > PROOF_NS.load(Ordering::Relaxed) {
+            return false;
+        }
         if !self.connected {
             let to = Addr::Inet {
                 ip: at.0,
@@ -806,7 +825,20 @@ impl Link {
             broker: *broker,
             ..said
         };
-        if !said.proves(key, Side::Broker, proof) {
+        let foreign = !said.proves(key, Side::Broker, proof);
+        if foreign && !self.foreign {
+            use core::fmt::Write;
+            let _ = writeln!(
+                rhizo_hal::ConsoleWriter(&mut BootConsole),
+                "accel: the accelerator broker does not hold this VM's key"
+            );
+            #[cfg(feature = "ktest")]
+            {
+                self.told += 1;
+            }
+        }
+        self.foreign = foreign;
+        if foreign {
             return false;
         }
         let proof = said.proof(key, Side::Kernel);
@@ -974,6 +1006,19 @@ impl Host {
     #[cfg(feature = "ktest")]
     pub fn set_export_deadline(ns: u64) {
         EXPORT_NS.store(ns, Ordering::Relaxed);
+    }
+
+    /// Sets how long a broker has to prove itself (tests).
+    #[cfg(feature = "ktest")]
+    pub fn set_proof_deadline(ns: u64) {
+        PROOF_NS.store(ns, Ordering::Relaxed);
+    }
+
+    /// Times the console was told that the broker does not hold the key
+    /// (tests).
+    #[cfg(feature = "ktest")]
+    pub fn accel_told() -> u32 {
+        LINK.with(|l| l.told)
     }
 
     /// Leaves the turns cells send unsent to the broker while `hold`, as a
@@ -1224,10 +1269,6 @@ impl Host {
                     // Nothing open, nothing owed: the connection closes, and
                     // the next session opens another.
                     l.hang_up(net);
-                    #[cfg(feature = "ktest")]
-                    {
-                        l.made = 0;
-                    }
                     ACTIVE.store(false, Ordering::Relaxed);
                 }
                 !l.waiting.is_empty() || !l.out.is_empty()

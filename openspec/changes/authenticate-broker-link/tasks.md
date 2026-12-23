@@ -6,11 +6,13 @@
 - [x] 1.2 The broker serves nobody who has not proved itself (D1, D2), and
   a session only its own connection (D3). Verify, each failing without its
   part:
-  "A client without the key", "A replayed proof", "Another connection's
+  "A client without the key", "A replayed proof", "Many clients
+  that prove nothing", "Another connection's
   session" and "A connection ends".
 - [x] 1.3 The kernel's side, the key in `accel` (control protocol 11) and
   `broker.key` (D1, D2). Verify: in-kernel tests on both architectures of
-  "A false broker" and of a turn sent before the proof ends; the `control`
+  "A false broker", "A broker of another VM", "A broker that says
+  nothing" and of a turn sent before the proof ends; the `control`
   step registers and uses an accelerator, and its key is in no log, no
   command line and no environment; `accel.token_rtt_us` before and after.
 - [x] 1.4 Hosted caches by boot and domain (D4). Verify: the host test of

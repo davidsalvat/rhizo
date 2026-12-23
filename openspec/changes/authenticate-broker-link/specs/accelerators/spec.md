@@ -31,6 +31,32 @@ SHALL refuse accelerators if it has no hardware random source.
 - **THEN** the turn fails with `EIO`, and the kernel sent it no request, so
   no token of the turn
 
+### Requirement: An end that does not prove itself costs little
+
+Each side SHALL end a connection whose other end did not prove itself in
+10 s, and the broker SHALL bound how many are proving themselves at once.
+The kernel SHALL say on its console, once until a broker proves itself,
+that the broker does not hold the key.
+
+#### Scenario: A broker of another VM
+
+- **WHEN** two turns in a row reach a broker that holds another key
+- **THEN** both fail with `EIO`, and the console says once that the broker
+  does not hold this VM's key
+
+#### Scenario: A broker that says nothing
+
+- **WHEN** a cell sends a turn and the broker accepts the connection and
+  sends nothing
+- **THEN** the turn fails with `EIO` after 10 s
+
+#### Scenario: Many clients that prove nothing
+
+- **WHEN** as many connections as the broker allows say nothing, and
+  another one comes
+- **THEN** that one is closed, a kernel that already proved itself is
+  served, and a new one gets in once the time of the others is up
+
 ### Requirement: Sessions end with their connection
 
 A broker's session SHALL be reached only from the connection that opened

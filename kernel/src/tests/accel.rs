@@ -21,6 +21,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_chats_through_its_accelerator),
     ktest_case!(no_handle_no_accelerator),
     ktest_case!(a_false_broker_gets_no_request),
+    ktest_case!(a_silent_broker_ends_a_turn),
     ktest_case!(a_turn_waits_for_the_brokers_proof),
     ktest_case!(turns_nobody_answers_are_bounded),
     ktest_case!(forked_sessions_continue_without_prefill),
@@ -120,29 +121,63 @@ fn no_handle_no_accelerator() {
 }
 
 /// Spec `accelerators`, "A false broker": one that holds another key than
-/// the kernel gets no byte of a turn, which fails with `EIO`. The next
-/// cell, with the broker's key, chats.
+/// the kernel gets no byte of a turn, which fails with `EIO`, and the
+/// console says so once, not at each turn. The next cell, with the
+/// broker's key, chats; a broker that is false after that is told again.
 fn a_false_broker_gets_no_request() {
     if crate::wire::options().accel.is_none() {
         arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
         return;
     }
     let (mut host, terms) = fake_host();
-    let id = mode_cell(&mut host, terms, b"opened");
-    host.run(|h| h.output(id) == Some(b"open\n"));
-    // No session has sent a turn: the link is closed.
-    pass(&mut host);
-    let sent = Host::accel_sent();
-    Host::set_accel_key(Key([0; 32]));
-    go(&mut host, id);
-    host.run(|_| false);
-    Host::set_accel_key(TEST_KEY);
-    let (ending, out) = ended(&host, id);
-    assert!(out.starts_with("open\nerror 5\n"), "{ending:?} {out}");
-    assert_eq!(Host::accel_sent(), sent, "bytes of requests it got");
+    for told in [1, 0, 1] {
+        if told == 1 {
+            opened_alone(&mut host, terms);
+        }
+        let before = Host::accel_told();
+        let sent = refused_turn(&mut host, terms, || Host::set_accel_key(Key([0; 32])));
+        Host::set_accel_key(TEST_KEY);
+        assert_eq!(sent, 0, "bytes of requests it got");
+        assert_eq!(Host::accel_told() - before, told);
+    }
     opened_alone(&mut host, terms);
-    assert!(Host::accel_sent() > sent);
     assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "A broker that says nothing": the turn fails with
+/// `EIO` once the broker's time to prove itself is up.
+fn a_silent_broker_ends_a_turn() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let sent = refused_turn(&mut host, terms, || {
+        Host::set_proof_deadline(100_000_000);
+        Host::hold_accel_replies(true);
+    });
+    Host::set_proof_deadline(10_000_000_000);
+    Host::hold_accel_replies(false);
+    assert_eq!(sent, 0, "bytes of requests it got");
+    opened_alone(&mut host, terms);
+    assert!(host.tree().is_empty());
+}
+
+/// An `accel opened` cell whose first turn, on a link that is closed and
+/// after `spoil`, fails with `EIO`: the bytes of requests sent for it.
+fn refused_turn(host: &mut Host, terms: AccelTerms, spoil: impl Fn()) -> u64 {
+    let id = mode_cell(host, terms, b"opened");
+    host.run(|h| h.output(id) == Some(b"open\n"));
+    // No session has sent a turn: the link closes.
+    pass(host);
+    let sent = Host::accel_sent();
+    spoil();
+    go(host, id);
+    host.run_until(now_ns() + 20_000_000_000, |h| h.finished(id).is_some());
+    let out = host.finished(id).map(|_| ended(host, id).1);
+    let out = out.expect("the turn never ended");
+    assert!(out.starts_with("open\nerror 5\n"), "{out}");
+    Host::accel_sent() - sent
 }
 
 /// A turn sent before the broker proved itself waits, with nothing of it

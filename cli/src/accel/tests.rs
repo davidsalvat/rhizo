@@ -80,11 +80,16 @@ const KEY: Key = Key([9; 32]);
 
 /// A broker listening on a port of its own.
 fn listening() -> (SocketAddr, Arc<Mutex<Broker<Fake>>>) {
+    listening_for(GREETING_TIME)
+}
+
+/// One whose clients have `time` to prove themselves.
+fn listening_for(time: Duration) -> (SocketAddr, Arc<Mutex<Broker<Fake>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let broker = Arc::new(Mutex::new(Broker::new(Fake::new(1 << 20))));
     let served = Arc::clone(&broker);
-    std::thread::spawn(move || run_listener(&listener, KEY, &served));
+    std::thread::spawn(move || run_listener(&listener, KEY, time, &served));
     (address, broker)
 }
 
@@ -211,6 +216,46 @@ fn a_client_has_so_long_to_prove_itself() {
     let (mut stream, _) = listener.accept().unwrap();
     let why = greet(&mut stream, &KEY, Duration::from_millis(50)).unwrap_err();
     assert!(why.contains("in time"), "{why}");
+}
+
+/// Spec `accelerators`, "Many clients that prove nothing": over the limit a
+/// connection is closed, a kernel that proved itself is served meanwhile,
+/// and a new one gets in once the others' time is up.
+#[test]
+fn clients_that_prove_nothing_are_bounded() {
+    let (address, _) = listening_for(Duration::from_secs(3));
+    let mut first = kernel(address);
+    // It is no longer counted once it was served.
+    assert_eq!(
+        ask(&mut first, 1, &open_fake()),
+        Reply::Opened { session: 1 }
+    );
+    let silent: Vec<TcpStream> = (0..PROVING_MAX)
+        .map(|_| TcpStream::connect(address).unwrap())
+        .collect();
+    let refused = |address| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        matches!(stream.read(&mut [0; 1]), Ok(0))
+    };
+    assert!(refused(address), "one more than the limit");
+    let charge = ask(&mut first, 1, &append(1, &[1]));
+    assert!(matches!(charge, Reply::Charge { .. }), "{charge:?}");
+    // Each silent one is let go when its time is up.
+    for mut stream in silent {
+        assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+    }
+    let end = Instant::now() + Duration::from_secs(10);
+    while refused(address) {
+        assert!(Instant::now() < end, "still full");
+    }
+    let mut second = kernel(address);
+    assert_eq!(
+        ask(&mut second, 1, &open_fake()),
+        Reply::Opened { session: 2 }
+    );
 }
 
 /// Spec `accelerators`, "Another connection's session" and "A connection

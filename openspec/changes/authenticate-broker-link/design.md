@@ -33,8 +33,17 @@
   - *Rejected: sending the key*, as the vsock channel does with its secret:
     a false broker would receive it.
 - Proofs are compared in constant time.
-- **The broker gives a client 10 s in all** to prove itself, and reads
-  only the two short frames meanwhile.
+- **Each side gives the other 10 s.** The broker reads only the two short
+  frames meanwhile. The kernel counts from the start of the connection.
+  Past it, the connection ends and the turns waiting fail with `EIO`.
+- **At most 64 connections prove themselves at once**, each a thread of
+  the broker. One more is closed. Those that did are not counted, so an
+  agent that is connected goes on. A local program that keeps opening
+  connections can still delay a new one.
+- **The kernel says it when the keys differ**, on its console, once until
+  a broker proves itself: "the accelerator broker does not hold this VM's
+  key". A broker started with the file of an earlier `rhizo up` is the
+  usual cause. Nothing from the wire is in the text.
 
 ## D2. The key
 
@@ -46,6 +55,9 @@
 - **The kernel gets it in `accel`**, the control request that registers
   the accelerator (protocol 11). It is never on a command line, in the
   VMM's environment, in a log or in an error: its type prints no bytes.
+- **One key, one VM, one broker.** A broker serves the VM whose key it
+  read. `rhizo up` again makes a new key, so a broker started by hand is
+  started again too. Two VMs take two brokers, on two ports.
 - Version 10 cannot register an accelerator any more: such a kernel could
   not prove itself.
 - The kernel's own tests and benchmarks have no control channel. They and

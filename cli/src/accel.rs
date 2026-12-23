@@ -34,6 +34,7 @@ use rhizo_hal::testing::{FAKE_KV_BYTES, FakeAccelerator, FakeError};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -485,6 +486,7 @@ pub fn serve(listen: &str, key: Key, engines: Vec<Box<dyn Engine>>) -> Result<()
     run_listener(
         &listener,
         key,
+        GREETING_TIME,
         &Arc::new(Mutex::new(Broker::serving(engines))),
     );
     Ok(())
@@ -493,13 +495,22 @@ pub fn serve(listen: &str, key: Key, engines: Vec<Box<dyn Engine>>) -> Result<()
 fn run_listener<E: Engine + 'static>(
     listener: &TcpListener,
     key: Key,
+    time: Duration,
     broker: &Arc<Mutex<Broker<E>>>,
 ) {
-    for (number, stream) in (1..).zip(listener.incoming().flatten()) {
-        let broker = Arc::clone(broker);
+    let proving = Arc::new(AtomicUsize::new(0));
+    for (number, mut stream) in (1..).zip(listener.incoming().flatten()) {
+        // Counted here and not in its thread: no thread starts past the
+        // limit.
+        if proving.fetch_add(1, Ordering::Relaxed) >= PROVING_MAX {
+            proving.fetch_sub(1, Ordering::Relaxed);
+            continue; // closed
+        }
+        let (broker, proving) = (Arc::clone(broker), Arc::clone(&proving));
         std::thread::spawn(move || {
-            let mut stream = stream;
-            let served = greet(&mut stream, &key, GREETING_TIME).and_then(|boot| {
+            let proved = greet(&mut stream, &key, time);
+            proving.fetch_sub(1, Ordering::Relaxed);
+            let served = proved.and_then(|boot| {
                 let peer = Peer {
                     connection: number,
                     boot,
@@ -519,6 +530,9 @@ fn run_listener<E: Engine + 'static>(
 
 /// How long a client may take to prove itself.
 const GREETING_TIME: Duration = Duration::from_secs(10);
+/// Connections that may be proving themselves at once, each a thread; one
+/// more is closed.
+const PROVING_MAX: usize = 64;
 
 /// The next frame of a client's proof, by `until`. It reads no more than
 /// that frame: what follows is not for who has not proved itself.
