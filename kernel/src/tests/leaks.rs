@@ -6,6 +6,7 @@ use super::*;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(sysinfo_shows_a_cell_only_itself),
     ktest_case!(ephemeral_ports_do_not_show_other_cells_binds),
+    ktest_case!(socket_numbers_do_not_show_other_cells_sockets),
     ktest_case!(memory_pressure_keeps_the_pages_other_cells_map),
     ktest_case!(cells_run_alike_with_and_without_kpti),
     ktest_case!(threads_racing_on_several_cpus_cannot_hurt_the_kernel, 42),
@@ -103,6 +104,40 @@ fn ephemeral_ports_do_not_show_other_cells_binds() {
         ended(&host, observer),
         (Ending::Exit(0), "ready\nports +1\n".into())
     );
+    assert_eq!(crate::cell::open_sockets(), 0);
+}
+
+/// Hostile (change `socket-numbers-per-cell`): the inode numbers a cell
+/// reads for its sockets, from `fstat` and `statx`, are the same whatever
+/// sockets a cell of another domain opened before its first or between its
+/// two (they were places in the kernel's one table of sockets).
+fn socket_numbers_do_not_show_other_cells_sockets() {
+    let seen = |before: bool, between: bool| {
+        let mut host = Host::new();
+        let others = |host: &mut Host| {
+            let id = super::handles::handles_in(host, &[b"sockets", b"5"]);
+            super::handles::until_printed(host, id, "open\n");
+            id
+        };
+        let first = before.then(|| others(&mut host));
+        let observer = spawn(&mut host, "observer", &[b"sockets"]);
+        host.run_to_pause(observer, b"ready", Pause::Waits)
+            .unwrap_or_else(|why| panic!("{why}"));
+        let second = between.then(|| others(&mut host));
+        assert!(host.wake(observer));
+        host.run(|h| h.finished(observer).is_some());
+        for id in [first, second].into_iter().flatten() {
+            assert_ne!(host.domain(id), host.domain(observer));
+            assert!(host.kill(id));
+        }
+        ended(&host, observer)
+    };
+    let alone = seen(false, false);
+    assert_eq!(alone.0, Ending::Exit(0), "{}", alone.1);
+    for (before, between) in [(true, false), (false, true), (true, true)] {
+        let beside = seen(before, between);
+        assert_eq!(alone, beside, "before {before}, between {between}");
+    }
     assert_eq!(crate::cell::open_sockets(), 0);
 }
 

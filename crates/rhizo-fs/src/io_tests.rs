@@ -194,6 +194,31 @@ fn socket_descriptors_hand_back_released_handles() {
     assert_eq!(fs.fstat(other).unwrap().unwrap().kind, Kind::Socket);
 }
 
+/// Change `socket-numbers-per-cell`: a socket's inode number does not say
+/// which socket of the kernel it is; it is the same through every
+/// descriptor of it, another socket's is not, and it stays when the
+/// kernel's number changes (a resume, a fork).
+#[test]
+fn socket_numbers_are_the_cells_own() {
+    let ino = |fs: &Fs, fd| fs.fstat(fd).unwrap().unwrap().ino;
+    let cell = |first: u32| {
+        let mut fs = Fs::new();
+        let a = fs.socket_fd(first, false, false).unwrap();
+        let b = fs.socket_fd(first + 7, false, false).unwrap();
+        let copy = fs.dup(a).unwrap();
+        assert_eq!(ino(&fs, a), ino(&fs, copy));
+        assert_ne!(ino(&fs, a), ino(&fs, b));
+        let before = (ino(&fs, a), ino(&fs, b));
+        fs.map_sockets(|h| h + 100);
+        let mut bytes = Vec::new();
+        fs.encode(&mut bytes);
+        let back = Fs::decode(&bytes).unwrap();
+        assert_eq!((ino(&back, a), ino(&back, b)), before);
+        before
+    };
+    assert_eq!(cell(0), cell(3000), "whatever the kernel's numbers are");
+}
+
 #[test]
 fn socket_names_are_files_of_type_socket() {
     let mut fs = Fs::new();
