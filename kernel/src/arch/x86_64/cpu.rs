@@ -253,7 +253,7 @@ fn load_gdt_and_tss(stack_top: u64, trap_top: u64) {
     // SAFETY: the GDT is static and well-formed (same code/data selectors as
     // the boot GDT), so reloading CS through a far return and the data
     // segments keeps executing the same code; the TSS descriptor points to a
-    // static TSS.
+    // static TSS; a null LDT is always valid, and nothing uses one.
     unsafe {
         asm!(
             "lgdt [{ptr}]",
@@ -270,6 +270,10 @@ fn load_gdt_and_tss(stack_top: u64, trap_top: u64) {
             "mov ds, {tmp:x}",
             "mov es, {tmp:x}",
             "ltr {tss:x}",
+            // No local descriptor table: a CPU starts with one of 64 KiB at
+            // address 0, where a cell can map memory and write descriptors
+            // of its own (change `null-local-table`).
+            "lldt {tmp:x}",
             ptr = in(reg) &pointer,
             code = const KERNEL_CODE as u64,
             tmp = out(reg) _,

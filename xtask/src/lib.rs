@@ -431,6 +431,9 @@ fn test_steps() -> Vec<&'static str> {
         "ktest-packages",
         "control",
     ];
+    if arch::current() == arch::Arch::X86_64 {
+        steps.push("ktest-no-smap");
+    }
     steps.extend(SELF_CHECKS.iter().map(|c| c.step));
     steps
 }
@@ -504,15 +507,18 @@ fn cmd_test(args: &RunArgs) -> Result {
     // One test kernel runs the suite, on one CPU and on several, and every
     // self-check, chosen at boot (change `fewer-kernel-builds`).
     let self_checks: Vec<&SelfCheck> = SELF_CHECKS.iter().filter(|c| args.wants(c.step)).collect();
-    let ktest_kernel = if args.wants("ktest") || args.wants("ktest-smp") || !self_checks.is_empty()
-    {
-        Some(keep_kernel(
-            "ktest",
-            &build_kernel(Profile::Debug, &["ktest"])?,
-        )?)
-    } else {
-        None
-    };
+    // Only QEMU hides a feature of the CPU.
+    let no_smap =
+        arch::current() == arch::Arch::X86_64 && !args.vmm.requires_kvm() && args.wants("ktest-no-smap");
+    let ktest_kernel =
+        if args.wants("ktest") || args.wants("ktest-smp") || no_smap || !self_checks.is_empty() {
+            Some(keep_kernel(
+                "ktest",
+                &build_kernel(Profile::Debug, &["ktest"])?,
+            )?)
+        } else {
+            None
+        };
     if let (true, Some(kernel)) = (args.wants("ktest"), &ktest_kernel) {
         let shards = shards(parallel);
         for i in 0..shards {
@@ -555,6 +561,24 @@ fn cmd_test(args: &RunArgs) -> Result {
                     egress: true,
                 },
                 shard_reproduce(args.reproduce("ktest-smp"), shards),
+            ));
+        }
+    }
+    if let (true, Some(kernel)) = (no_smap, &ktest_kernel) {
+        for cpus in [1, SMP_CPUS] {
+            jobs.push(Job::vm(
+                format!("hostile cells without SMAP and SMEP, CPUs: {cpus}"),
+                kernel.clone(),
+                RunOptions {
+                    cpus,
+                    selfcheck: Some(vmm::NO_SMAP),
+                    ..opts
+                },
+                Check::Ktest {
+                    cpus,
+                    egress: false,
+                },
+                args.reproduce("ktest-no-smap"),
             ));
         }
     }
