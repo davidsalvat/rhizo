@@ -97,13 +97,23 @@ decides. Same domain: nothing. Another: a cold function issues IBPB, fills
 the return stack, and runs `VERW` where the CPU needs it (D5), then
 remembers the new domain.
 
-- `Live` carries its domain, set where the tree sets it: at spawn, resume,
-  re-parenting and promotion. A fork copies it with the rest. Goal: 1 instruction on
-  `cell.fork_insns`, which has 11 of room on x86_64.
+- The compare is at the start of `run_slice` and of `join_gang`, the only
+  two ways a CPU starts to run a cell, before anything of the cell is
+  mapped. It reads `cell.domain`, which the tree already keeps current: at
+  spawn, resume, re-parenting and promotion, and a fork copies it. So
+  `cell.fork_insns` does not move.
+- The domain compared is the cell's as it enters. A host operation that
+  moves a cell takes it off its CPUs first, so no CPU runs it on under its
+  old number; a CPU that remembers the old one sees another when the cell
+  comes back.
 - Domain identifiers come from the counter cells get theirs from and are
   not used again, so a new domain cannot pass for the last one.
 - Idling does not forget the domain: coming back to it costs nothing.
-- Host work between two cells of one domain is no change of domain.
+- The kernel's own work between two cells needs no barrier. No cell
+  chooses what the kernel trains, so it cannot use it to steer another
+  cell. What a cell trained is kept from the kernel by D1 and D6, not by
+  this barrier. So host work between two cells of one domain is no change
+  of domain either.
 - Threads of one cell that join on another CPU go through the same
   compare.
 

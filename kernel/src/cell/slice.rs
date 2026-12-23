@@ -130,6 +130,7 @@ pub(super) fn run_slice(
     now: u64,
     share: bool,
 ) {
+    barrier::before(cpu, live.cell.domain);
     if live.parked.is_some() {
         match park::unpark(&mut live) {
             // Its tables do not fit: it ends as a fault on memory would.

@@ -643,8 +643,9 @@ pub(super) fn hello_runs() -> (u64, u64, usize) {
 
 /// Median over 5 rounds of the time per switch between two cells that
 /// yield to each other 2000 times each (system call in, scheduler, system
-/// call out to the other cell).
-pub(super) fn switch_ns(mut host: Host) -> u64 {
+/// call out to the other cell). They are two roots, so of two domains, or
+/// with `same_domain` a root and its fork.
+pub(super) fn switch_ns(mut host: Host, same_domain: bool) -> u64 {
     const YIELDS: u64 = 2000;
     let image = test_image("yielder");
     let mut rounds = [0u64; 5];
@@ -652,9 +653,12 @@ pub(super) fn switch_ns(mut host: Host) -> u64 {
         let a = host
             .spawn(image, &[b"yielder"], false, false)
             .expect("spawn yielder");
-        let b = host
-            .spawn(image, &[b"yielder"], false, false)
-            .expect("spawn yielder");
+        let b = if same_domain {
+            host.fork(a, 1).expect("fork yielder")[0]
+        } else {
+            host.spawn(image, &[b"yielder"], false, false)
+                .expect("spawn yielder")
+        };
         let t0 = bench_clock();
         host.run(|h| h.finished(a).is_some() && h.finished(b).is_some());
         let t1 = bench_clock();

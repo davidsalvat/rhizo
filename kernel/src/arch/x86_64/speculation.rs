@@ -2,13 +2,58 @@
 //! once per CPU (change `contain-speculation`, design D1).
 
 use super::cpu::{EFER, rdmsr, wrmsr};
+use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count};
+use core::sync::atomic::{AtomicBool, Ordering};
 use rhizo_core::speculation::{Missing, Plan, X86};
 
 const IA32_SPEC_CTRL: u32 = 0x48;
+/// Writing [`IBPB`] here is the indirect branch predictor barrier.
+const IA32_PRED_CMD: u32 = 0x49;
+const IBPB: u64 = 1;
 const IA32_ARCH_CAPABILITIES: u32 = 0x10a;
 /// `EFER.AIBRSE`: automatic IBRS.
 const AIBRSE: u64 = 1 << 21;
+
+/// Some CPUs have a barrier for their predictors.
+pub const HAS_BARRIER: bool = true;
+
+/// Whether these do.
+static BARRIER: AtomicBool = AtomicBool::new(false);
+
+/// Keeps indirect branches and returns from following what ran before, on
+/// a CPU that can: IBPB, then 32 harmless entries in the return stack,
+/// which not every CPU's IBPB empties.
+pub fn barrier() {
+    if !BARRIER.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: `BARRIER` is set only where CPUID offers IBPB, which changes
+    // predictions alone. Each call goes to the next `3:` and never returns
+    // (a guess that it does waits at `4:`); its return address goes on the
+    // stack, which `add` gives back: 256 bytes, no red zone on this target.
+    unsafe {
+        wrmsr(IA32_PRED_CMD, IBPB);
+        asm!(
+            "mov {left:e}, 32",
+            "2: call 3f",
+            "4: pause",
+            "lfence",
+            "jmp 4b",
+            "3: dec {left:e}",
+            "jnz 2b",
+            "add rsp, 32 * 8",
+            "lfence",
+            left = out(reg) _,
+        );
+    }
+}
+
+/// Turns [`barrier`] on, where the CPU has one, or off.
+#[cfg(feature = "bench-cell")]
+pub fn set_barrier(on: bool) {
+    BARRIER.store(on && !plan().missing.barrier, Ordering::Relaxed);
+}
 
 /// What this CPU turns on and what it lacks.
 fn plan() -> Plan {
@@ -39,6 +84,7 @@ fn plan() -> Plan {
 /// before it runs a cell.
 pub fn init_cpu() -> Missing {
     let plan = plan();
+    BARRIER.store(!plan.missing.barrier, Ordering::Relaxed);
     // SAFETY: CPUID offers each bit set, so its register exists and takes
     // it; they only restrict what the CPU predicts.
     unsafe {
