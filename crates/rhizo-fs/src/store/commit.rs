@@ -14,7 +14,7 @@ use super::attach::Last;
 use super::cache::{Cache, Key, State};
 use super::format::{self, Change, Checksum, HOLE, Id, Log, Shape, Writer, grow};
 use super::{Data, Op, REQUEST_MAX, Request};
-use crate::{BLOCK, Block, Error, Fd, Ino, Node, ROOT, Result, Shared, Tables};
+use crate::{BLOCK, Block, Error, Fd, Ino, Inode, Node, ROOT, Result, Shared, Tables};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
@@ -31,7 +31,7 @@ const READS_MAX: usize = FLYING_MAX / 2;
 /// Bytes that changed names and sizes may take in memory before a commit
 /// must take them.
 const CHANGES_MAX: usize = 64 << 10;
-/// Steps of an encoding in one call at most: of a tree of a million files,
+/// Steps of an encoding in one call at most: of a tree of many files,
 /// whole passes may put nothing in the record.
 const STEPS_MAX: usize = 1024;
 /// What one takes besides a name.
@@ -1076,6 +1076,16 @@ impl Tables {
             Some(d) => d.done(tag, ok, read),
             None => Ok(()),
         }
+    }
+
+    /// [`Volume::held`](crate::Volume::held).
+    pub(crate) fn held(&self) -> u64 {
+        let Some(d) = self.disk() else { return 0 };
+        let nodes = self.inodes.len() - d.numbers.len();
+        let bytes = d.cache.held() * BLOCK
+            + d.span as usize * size_of::<u32>()
+            + nodes * size_of::<Inode>();
+        bytes as u64
     }
 
     /// `Io` if these tables' disk failed: so does every call on them then.

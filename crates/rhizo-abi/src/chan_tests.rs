@@ -779,6 +779,35 @@ impl World {
     }
 }
 
+/// A message whose control data cannot be written back gives the cell no
+/// handle, and counts nothing for it: with room for three descriptors, a
+/// cell that lost three so still has room for a socket.
+#[test]
+fn handles_lost_to_a_bad_address_count_nothing() {
+    let mut c = Cells::roots(&[Egress::None, Egress::None]);
+    let [c0, c1] = c.channel();
+    let [t0, _] = c.channel();
+    c.grant(0, c0, ALL, "carry");
+    c.grant(1, c1, ALL, "carry");
+    c.grant(0, t0, TALK, "tool");
+    let carry = c.on(0).open_chan("carry", 2);
+    let tool = c.on(0).open_chan("tool", 2);
+    let y = c.on(1).open_chan("carry", 2);
+    let w = c.on(1);
+    w.frames.kernel_limit = w.frames.kernel + 3 * rhizo_net::SOCKET_BYTES;
+    for _ in 0..3 {
+        assert_eq!(c.on(0).send_fds(carry, b"take", &[tool]), 4);
+        c.settle();
+        let w = c.on(1);
+        w.poke(IOV, &[BUF.to_le_bytes(), 64u64.to_le_bytes()].concat());
+        w.msghdr(64);
+        w.poke(MSG + 32, &16u64.to_le_bytes()); // nothing is mapped there
+        assert_eq!(w.call(RECVMSG, &[y as u64, MSG, 0]).0, -EFAULT);
+        c.settle();
+    }
+    assert!(c.on(1).call(SOCKET, &[2, 1, 0]).0 >= 0, "room for a socket");
+}
+
 /// Spec `cell-hierarchy`, "Accepting from the inbox": a cell with the
 /// message right on another connects to its handle and the other accepts
 /// on its inbox; both ends exchange messages, the accepting end's peer is

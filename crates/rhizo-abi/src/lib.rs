@@ -120,6 +120,7 @@ enum Sys {
     Kill,
     Tkill,
     Tgkill,
+    PidfdSendSignal,
     Madvise,
     Futex,
     Fstat,
@@ -244,6 +245,7 @@ impl Arch {
             (Arch::Aarch64, 129) | (Arch::X86_64, 62) => Kill,
             (Arch::Aarch64, 130) | (Arch::X86_64, 200) => Tkill,
             (Arch::Aarch64, 131) | (Arch::X86_64, 234) => Tgkill,
+            (Arch::Aarch64, 424) | (Arch::X86_64, 424) => PidfdSendSignal,
             (Arch::Aarch64, 233) | (Arch::X86_64, 28) => Madvise,
             (Arch::Aarch64, 98) | (Arch::X86_64, 202) => Futex,
             (Arch::Aarch64, 80) | (Arch::X86_64, 5) => Fstat,
@@ -926,6 +928,7 @@ impl Abi {
             Some(Sys::Tgkill) => {
                 return signals::tgkill(cell, cx, self.arch, Some(a[0]), a[1], a[2]);
             }
+            Some(Sys::PidfdSendSignal) => signals::pidfd_send_signal(cell, cx, a),
             Some(Sys::RtSigsuspend) => return signals::suspend(cell, cx, a[0], a[1]),
             Some(Sys::Pause) => return signals::suspend(cell, cx, 0, 0),
             Some(Sys::RtSigtimedwait) => return signals::rt_sigtimedwait(cell, cx, a),
