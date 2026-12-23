@@ -257,20 +257,26 @@ fn cpu_cap_holds_a_gang() {
 }
 
 /// Spec `cell-hierarchy`, "A cell that ends within its slice": the time it
-/// ran is charged to its domain, whose root idles.
+/// ran is charged to its domain, whose other cells sleep (one of them a
+/// child, so the domain is still shared by weight once the cell ended).
 fn an_ended_cell_is_charged() {
     let mut host = Host::new();
     let root = spawn(&mut host, "idle", &[]);
-    parent(&mut host, root, 1);
-    host.run_until(now_ns() + 20_000_000, |_| false); // it sleeps
-    let ended = spawn(&mut host, "hello", &[]);
+    parent(&mut host, root, 2);
     let spec = child(1, 1 << 60, 0, u32::MAX);
+    let sleeper = spawn(&mut host, "idle", &[]);
+    host.adopt(sleeper, root, spec.clone(), Actor::Host)
+        .expect("placed");
+    host.run_until(now_ns() + 20_000_000, |_| false); // both sleep
+    let ended = spawn(&mut host, "hello", &[]);
     host.adopt(ended, root, spec, Actor::Host).expect("placed");
     let before = host.charged_ns(root).expect("shared by weight");
     host.run_until(now_ns() + 1_000_000_000, |h| h.finished(ended).is_some());
     let after = host.charged_ns(root).expect("shared by weight");
     assert!(after > before, "charged {before} ns, then {after} ns");
-    assert!(host.kill(root));
+    for id in [sleeper, root] {
+        assert!(host.kill(id));
+    }
 }
 
 /// Spec `isolation`, "Exclusive CPU sets per domain" (design D17),
