@@ -17,6 +17,7 @@ mod floor;
 mod keys;
 mod module;
 mod module_cmd;
+mod peer;
 mod pin;
 mod proxy;
 mod review;
