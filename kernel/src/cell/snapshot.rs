@@ -605,11 +605,13 @@ impl Host {
             return None;
         }
         live.shares = true;
-        let wiped = !wx.wiped().is_empty();
-        live.demand.wx = wx;
-        if wiped && !wipe_copy(&live) {
-            self.discard(&live);
-            return None;
+        // One check for a cell without ranges, as most: `live` has none yet.
+        if !wx.is_empty() {
+            live.demand.wx = wx;
+            if !live.demand.wx.wiped().is_empty() && !wipe_copy(&live) {
+                self.discard(&live);
+                return None;
+            }
         }
         Some(live)
     }
