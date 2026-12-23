@@ -195,13 +195,19 @@ hour: the 30 s stalls of issue #486. Now:
   `unpark`'s `#[must_use]` answer (`Unparked::Kept`) makes them do; the
   two looks at a cell's memory under that lock (tests and benchmarks)
   leave such a cell parked. A suspend goes through `Host::take`.
-- The kept table has the senders' bounds: standard signals kept for the
-  same target and thread merge, at most `DIRECTED_MAX` naming a thread or
-  real-time per target and `DOMAIN_NOTICES_MAX` per sending domain, and
-  its room is reserved before each push. Past a bound, or with no room
-  in the heap, the notice is dropped and counted (`KEPT_DROPPED`), as a
-  full senders' table refuses with `EAGAIN`. Notices kept for cells that
-  ended first are dropped when the host next serves notices.
+- The kept table is a `Notices`, as the senders' table is, with its
+  bounds: standard signals kept for the same target and thread merge, at
+  most `DIRECTED_MAX` naming a thread or real-time per target and
+  `DOMAIN_NOTICES_MAX` per sending domain, and `push` reserves its room
+  first. Past a bound, or with no room in the heap, the notice is
+  dropped and counted (`KEPT_DROPPED`), as a full senders' table refuses
+  with `EAGAIN`. Kept notices are taken out one at a time to be posted,
+  so nothing is allocated while memory is short.
+- A cell's kept notices leave the table only where it gets its tables
+  back (posted) or where it ends (`sched::end`, dropped): a notice is kept
+  while its cell is in hand, so it is in the table before the cell can
+  run or end, and no sweep looks at the table while a CPU holds the
+  cell.
 - Ordinary slices pay nothing: the kept table is looked at only where a
   parked cell gets its tables back.
 

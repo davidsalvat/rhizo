@@ -20,6 +20,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_parked_cell_is_signalled_short_of_memory),
     ktest_case!(a_signal_that_wakes_nothing_leaves_a_parked_cell),
     ktest_case!(sigkill_ends_a_parked_cell_short_of_memory),
+    ktest_case!(notices_kept_for_a_parked_cell_stay_bounded),
     ktest_case!(parking_leaves_the_tables_it_frees),
     ktest_case!(a_parked_cell_wakes_on_its_socket),
     ktest_case!(a_parked_cell_suspends_and_resumes),
@@ -563,6 +564,34 @@ fn sigkill_ends_a_parked_cell_short_of_memory() {
     give_back(held);
     assert!(finished, "ended with memory full");
     assert_eq!(ended(&host, id).0, Ending::Signal(9));
+}
+
+/// Spec `snapshots`, "Woken short of memory", the bound: notices kept for
+/// a parked cell whose tables do not fit stay within the senders' own
+/// bound per target, the one past it dropped and counted, and the cell
+/// takes the first once memory is back.
+fn notices_kept_for_a_parked_cell_stay_bounded() {
+    use rhizo_cell::signals::{DIRECTED_MAX, SIGRTMIN};
+    let mut host = Host::new();
+    let id = spawn(&mut host, "sleeper", &[b"3600000"]);
+    park_when_waiting(&mut host, id);
+    let held = take_all();
+    let before = Host::kept_dropped();
+    // Filed in two goes: the senders' table has the same bound.
+    let filed = (0..DIRECTED_MAX).all(|_| Host::file_signal(id, SIGRTMIN));
+    host.post_notices();
+    let kept = (host.is_parked(id), Host::kept_dropped() - before);
+    let past = Host::file_signal(id, SIGRTMIN);
+    host.post_notices();
+    let dropped = Host::kept_dropped() - before;
+    give_back(held);
+    assert!(filed && past, "filed");
+    assert_eq!(kept, (true, 0), "kept, the cell parked");
+    assert_eq!(dropped, 1, "the one past the bound");
+    host.run_until(crate::cell::now_ns() + 2_000_000_000, |h| {
+        h.finished(id).is_some()
+    });
+    assert_eq!(ended(&host, id).0, Ending::Signal(SIGRTMIN.into()));
 }
 
 /// Parking frees a cell's tables only once this CPU has left them: a cell

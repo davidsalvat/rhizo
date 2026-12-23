@@ -23,77 +23,62 @@ static TABLE: Global<Notices> = Global::new(Notices::new());
 
 /// Notices posted to parked cells whose tables did not fit and that wake
 /// one of their threads (posting may write their memory), kept for when
-/// they have their tables again (`park::Unparked::Kept`); oldest first.
-static KEPT: Global<Vec<Notice>> = Global::new(Vec::new());
+/// they have their tables again (`park::Unparked::Kept`), oldest first,
+/// within the senders' bounds ([`Notices::push`]). A cell's are posted
+/// before it runs or the host takes it ([`post_kept`]), or dropped where
+/// it ends ([`forget_kept`]): never in between, so no look can miss them.
+static KEPT: Global<Notices> = Global::new(Notices::new());
 
 /// Whether [`KEPT`] holds a notice: one load where a parked cell gets its
-/// tables back.
+/// tables back or ends.
 static KEPT_ANY: AtomicBool = AtomicBool::new(false);
 
-/// Notices dropped because [`KEPT`] was full: within the senders' own
+/// Notices dropped because [`KEPT`] was full: past the senders' own
 /// bounds per domain and per target, or with no room left in the heap.
-pub(super) static KEPT_DROPPED: AtomicU64 = AtomicU64::new(0);
+static KEPT_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether notices are kept for cell `id`.
 pub(super) fn has_kept(id: u32) -> bool {
-    KEPT_ANY.load(Ordering::Acquire) && KEPT.with(|k| k.iter().any(|n| n.target == id))
+    KEPT_ANY.load(Ordering::Acquire) && KEPT.with(|k| k.holds(id))
 }
 
-/// Keeps `n` for its parked target, within the bounds of the senders'
-/// table: a standard signal already kept for the same thread merges with
-/// it, at most [`DIRECTED_MAX`] naming a thread or real-time per target
-/// and [`DOMAIN_NOTICES_MAX`] per sending domain. Past them, or with no
-/// room in the heap, it is dropped and counted in [`KEPT_DROPPED`].
+/// Keeps `n` for its parked target; past a bound it is dropped and
+/// counted in [`KEPT_DROPPED`].
 fn keep_notice(n: Notice) {
-    use rhizo_cell::signals::{DIRECTED_MAX, DOMAIN_NOTICES_MAX, realtime};
-    let kept = KEPT.with(|k| {
-        let rt = realtime(n.sig);
-        if let Some(m) = k
-            .iter_mut()
-            .find(|m| !rt && (m.target, m.tid, m.sig) == (n.target, n.tid, n.sig))
-        {
-            m.info = n.info;
-            return true;
-        }
-        let directed = |m: &Notice| m.target == n.target && (m.tid != 0 || realtime(m.sig));
-        let fits = !((n.tid != 0 || rt)
-            && k.iter().filter(|m| directed(m)).count() >= DIRECTED_MAX)
-            && k.iter().filter(|m| m.domain == n.domain).count() < DOMAIN_NOTICES_MAX
-            && k.try_reserve(1).is_ok();
-        if fits {
-            k.push(n);
-            KEPT_ANY.store(true, Ordering::Release);
-        }
-        fits
-    });
-    if !kept {
+    if KEPT.with(|k| k.push(n)).is_ok() {
+        KEPT_ANY.store(true, Ordering::Release);
+    } else {
         KEPT_DROPPED.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// Posts the notices kept for `live`, which has its tables again, oldest
-/// first: whether a thread of it can run now.
+/// first, taking them out one at a time (no allocation, memory being
+/// short): whether a thread of it can run now.
 #[cold]
 #[inline(never)]
 pub(super) fn post_kept(live: &mut Live) -> bool {
-    let id = live.cell.id;
-    let mine = KEPT.with(|k| {
-        let mut mine = Vec::new();
-        k.retain(|n| {
-            let other = n.target != id;
-            if !other {
-                mine.push(*n);
-            }
-            other
-        });
-        KEPT_ANY.store(!k.is_empty(), Ordering::Release);
-        mine
-    });
     let mut runs = false;
-    for notice in mine {
+    while let Some(notice) = KEPT.with(|k| {
+        let n = k.take_first(live.cell.id);
+        KEPT_ANY.store(!k.is_empty(), Ordering::Release);
+        n
+    }) {
         runs |= post(live, notice);
     }
     runs
+}
+
+/// Drops the notices kept for cell `id`, which ends: called where every
+/// cell ends (`sched::end`), its record still in hand, so that no notice
+/// is kept for it after.
+pub(super) fn forget_kept(id: u32) {
+    if KEPT_ANY.load(Ordering::Acquire) {
+        KEPT.with(|k| {
+            k.forget(id);
+            KEPT_ANY.store(!k.is_empty(), Ordering::Release);
+        });
+    }
 }
 
 /// A system call files `notice` for the host: whether it fit. The boot
@@ -122,6 +107,13 @@ pub(super) fn retarget(old: u32, new: u32) {
 }
 
 impl Host {
+    /// How many notices kept for parked cells were dropped past their
+    /// bounds (tests).
+    #[cfg(feature = "ktest")]
+    pub fn kept_dropped() -> u64 {
+        KEPT_DROPPED.load(Ordering::Relaxed)
+    }
+
     /// Posts the notices filed, as the host's loop does, without running a
     /// cell (tests).
     #[cfg(feature = "ktest")]
@@ -157,24 +149,6 @@ impl Host {
         for notice in TABLE.with(Notices::take) {
             self.post_notice(notice);
         }
-        if KEPT_ANY.load(Ordering::Acquire) {
-            self.forget_kept();
-        }
-    }
-
-    /// Drops the notices kept for cells that ended before they could take
-    /// them.
-    #[cold]
-    #[inline(never)]
-    fn forget_kept(&mut self) {
-        let mut kept = KEPT.with(core::mem::take);
-        kept.retain(|n| self.locked(|s| s.sched.find(n.target).is_some()));
-        KEPT.with(|k| {
-            // Kept meanwhile: none, on this CPU, which alone keeps them.
-            kept.append(k);
-            KEPT_ANY.store(!kept.is_empty(), Ordering::Release);
-            *k = kept;
-        });
     }
 
     /// Posts `notice` into its target: a live one is taken out of the

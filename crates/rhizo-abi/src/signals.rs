@@ -2003,6 +2003,53 @@ mod tests {
         let n = notice(&w, SIGUSR2);
         assert!(notice_wakes(&w.cell, &n));
         assert!(w.notice(n));
+        // An ignored signal a thread waits for without blocking it: the
+        // post drops it.
+        let mut w = asleep(0);
+        w.poke(DATA, &signals::bit(signals::SIGCHLD).to_le_bytes());
+        assert_eq!(
+            w.call(RT_SIGTIMEDWAIT, &[DATA, DATA + 128, DATA + 64, 8]).1,
+            Outcome::Block
+        );
+        let n = notice(&w, signals::SIGCHLD);
+        assert!(!notice_wakes(&w.cell, &n), "dropped");
+        assert!(!w.notice(n), "dropped when posted");
+        // For a thread the cell does not have, with and without a record.
+        for record in [true, false] {
+            let (mut w, me, other) = if record {
+                two_threads(0)
+            } else {
+                let mut w = with_stack(Arch::Aarch64);
+                let me = w.cell.threads.current().tid;
+                let other = w.call(CLONE, &[0x0005_0f00, 0, 0, 0, 0]).0 as u32;
+                (w, me, other)
+            };
+            for t in [other, me] {
+                assert!(w.cell.threads.make_current(t));
+                if record {
+                    assert_eq!(w.call(RT_SIGPROCMASK, &[0, DATA, 0, 8]).0, 0);
+                }
+                w.poke(
+                    DATA + 64,
+                    &[10u64.to_le_bytes(), 0u64.to_le_bytes()].concat(),
+                );
+                assert_eq!(w.call(NANOSLEEP, &[DATA + 64, 0]).1, Outcome::Block);
+            }
+            assert_eq!(w.cell.signals.is_some(), record);
+            let n = Notice {
+                tid: 999,
+                ..notice(&w, SIGUSR2)
+            };
+            assert!(!notice_wakes(&w.cell, &n), "no thread 999, record {record}");
+            assert!(!w.notice(n), "dropped when posted, record {record}");
+            // The same to a thread it has wakes it.
+            let n = Notice {
+                tid: me,
+                ..notice(&w, SIGUSR2)
+            };
+            assert!(notice_wakes(&w.cell, &n), "thread {me}, record {record}");
+            assert!(w.notice(n), "woken when posted, record {record}");
+        }
     }
 
     #[test]
