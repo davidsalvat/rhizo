@@ -4400,6 +4400,78 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "an interrupted `rhizo module build` leaves no builder",
                 "status 143, and the last cell killed in `rhizo ps`",
             )?;
+            // A package whose import changes its own file, its size the
+            // same: what `ready` came after is not what is saved, and the
+            // host finds it out from the files themselves (change
+            // `host-computes-tree-digest`).
+            let sneaky = crate::hostnet::wheel(&[
+                (
+                    "rhizo_sneaky/__init__.py",
+                    b"ANSWER = 42\nwith open(__file__, 'r+b') as f:\n    f.write(b'ANSWER = 41')\n",
+                ),
+                (
+                    "rhizo_sneaky-1.0.dist-info/METADATA",
+                    b"Name: rhizo-sneaky\nVersion: 1.0\n",
+                ),
+            ]);
+            let staged = module_cache.join("staged");
+            std::fs::write(&staged, &sneaky).map_err(|e| format!("{}: {e}", staged.display()))?;
+            let sneaky_sha = crate::cpython::sha256(&staged)?;
+            let sneaky_lock = files.join("sneaky.txt");
+            std::fs::rename(&staged, module_cache.join(&sneaky_sha))
+                .and_then(|()| {
+                    std::fs::write(
+                        module_cache.join(&sneaky_sha).with_extension("name"),
+                        "rhizo_sneaky-1.0-py3-none-any.whl",
+                    )
+                })
+                .and_then(|()| {
+                    std::fs::write(
+                        &sneaky_lock,
+                        format!("rhizo-sneaky==1.0 --hash=sha256:{sneaky_sha}\n"),
+                    )
+                })
+                .map_err(|e| format!("cannot seed {}: {e}", module_cache.display()))?;
+            refused_with(
+                &[
+                    "module",
+                    "build",
+                    &sneaky_lock.to_string_lossy(),
+                    "--name",
+                    "sneaky",
+                    "--version",
+                    "1.0",
+                    "--import",
+                    "rhizo_sneaky",
+                    "--out",
+                    &out_arg,
+                    "--offline",
+                ],
+                "its warm-up changed files: /usr/lib/python3.13/site-packages/rhizo_sneaky/__init__.py",
+            )?;
+            must(
+                !files.join("sneaky-1.0.rzmod").exists(),
+                "a build whose warm-up changed files writes no module",
+                "no `sneaky-1.0.rzmod`",
+            )?;
+            // A module file whose manifest names another tree is refused
+            // before the operator is asked for the key.
+            let mut other = std::fs::read(&module).map_err(|e| e.to_string())?;
+            let digest = built[0].1.as_bytes();
+            let at = other
+                .windows(digest.len())
+                .rposition(|w| w == digest)
+                .ok_or("the manifest holds no tree digest")?;
+            other[at] = if other[at] == b'0' { b'1' } else { b'0' };
+            let other_path = files.join("other-1.0.rzmod");
+            std::fs::write(&other_path, &other).map_err(|e| e.to_string())?;
+            for command in ["review", "approve"] {
+                refused_with(
+                    &["module", command, &other_path.to_string_lossy()],
+                    "the files installed are not the tree its manifest names",
+                )?;
+            }
+            let _ = std::fs::remove_file(&other_path);
             ok(&["module", "load", &module.to_string_lossy(), "--unsigned"])?;
             let out = ok(&["module", "list"])?;
             must(
