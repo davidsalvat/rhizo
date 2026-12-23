@@ -29,7 +29,7 @@ use rhizo_cell::space::{self, Frames, TooManyRanges, WxRanges};
 use rhizo_cell::threads::{Thread, Wait};
 use rhizo_cell::{Cell, FpState, MMAP_BASE, STACK_LIMIT, STACK_TOP, USER_END};
 use rhizo_hal::{Console, PhysicalMemory, Tlb};
-use rhizo_mm::paging::{EntryFormat, PageFlags, PageTable};
+use rhizo_mm::paging::{EntryFormat, MapError, PageFlags, PageTable};
 use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE, align_up};
 use rhizo_net::Ports;
 
@@ -677,13 +677,9 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
         bytes <= room || self.services.can_store(bytes - room)
     }
 
-    /// Kernel memory the cell's files hold for it: file blocks and names,
-    /// each socket it holds at its full size (`rhizo_net::SOCKET_BYTES`) and
-    /// each pipe at its capacity ([`PIPE_BYTES`]).
+    /// [`files_hold`] of the cell's files.
     fn held(&self) -> u64 {
-        self.fs.charged()
-            + u64::from(self.fs.socket_count()) * rhizo_net::SOCKET_BYTES
-            + u64::from(self.fs.pipe_count()) * PIPE_BYTES
+        files_hold(self.fs)
     }
 
     /// After a change to the cell's files for which [`store`](Self::store)
@@ -723,6 +719,15 @@ pub struct Abi {
 /// the close of its last end (design D2 of `meter-unmetered-memory`): the
 /// most it buffers.
 pub const PIPE_BYTES: u64 = rhizo_fs::PIPE_CAP as u64;
+
+/// Kernel memory the files `fs` hold for their cell: file blocks and names,
+/// each socket it holds at its full size (`rhizo_net::SOCKET_BYTES`) and
+/// each pipe at its capacity ([`PIPE_BYTES`]).
+pub fn files_hold(fs: &rhizo_fs::Fs) -> u64 {
+    fs.charged()
+        + u64::from(fs.socket_count()) * rhizo_net::SOCKET_BYTES
+        + u64::from(fs.pipe_count()) * PIPE_BYTES
+}
 
 /// `AT_FDCWD` as a system-call argument.
 const AT_FDCWD: u64 = -100i64 as u64;
@@ -1376,6 +1381,22 @@ fn wx_after(
     Ok(Some(after))
 }
 
+/// Called before the wipe ranges change at `addr` and at `end`: a 2 MiB
+/// page around either that is split stays so, as part of it may be in a
+/// range and part not (change `wiped-parts-stay-split`).
+fn keep_split<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    addr: u64,
+    end: u64,
+) -> Result<(), MapError> {
+    for edge in [addr, end] {
+        if !edge.is_multiple_of(LARGE_PAGE_SIZE) {
+            cx.pt.keep_split(cx.mem, cx.frames, cx.tlb, edge)?;
+        }
+    }
+    Ok(())
+}
+
 /// Makes `ranges` (from [`wx_after`]) the cell's write-or-execute ranges.
 fn set_wx<F: EntryFormat, M: PhysicalMemory>(
     pager: &mut dyn Pager<F, M>,
@@ -1470,6 +1491,9 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
         return -ENOMEM;
     };
     if fixed {
+        if ranges.is_some() && keep_split(cx, addr, addr + len).is_err() {
+            return -ENOMEM;
+        }
         // What was mapped there goes, as on Linux.
         if unmap(cx, addr, len).is_err() {
             return -ENOMEM;
@@ -1541,6 +1565,9 @@ fn munmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
     let Ok(ranges) = wx_after(cx.pager.wx(), addr, end, false, true) else {
         return -ENOMEM; // as Linux, when a split needs one area too many
     };
+    if ranges.is_some() && keep_split(cx, addr, end).is_err() {
+        return -ENOMEM;
+    }
     match unmap(cx, addr, end - addr) {
         Ok(()) => {
             set_wx(cx.pager, ranges);
@@ -1556,7 +1583,7 @@ fn munmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
 /// zero in every copy of the cell, or take it out. As on Linux, the range
 /// must be mapped (`ENOMEM`); here no 2 MiB page may lie partly outside it
 /// (`EINVAL`).
-fn madvise<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn madvise<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     len: u64,
@@ -1590,6 +1617,9 @@ fn madvise<F: EntryFormat, M: PhysicalMemory, T, A, S>(
             return -EINVAL;
         }
         at = base + t.size.bytes();
+    }
+    if keep_split(cx, addr, end).is_err() {
+        return -ENOMEM;
     }
     let Some(marks) = cx.pager.wx() else {
         return -EINVAL;
@@ -1945,7 +1975,10 @@ fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
         let hole = at;
         let batch_end =
             (hole.saturating_add(BATCH) & !(LARGE_PAGE_SIZE - 1)).max(hole + FRAME_SIZE);
-        let limit = end.min(cell.mmap_next).min(batch_end);
+        // And where a wipe range starts or ends: no 2 MiB page lies partly
+        // in one.
+        let edge = cx.pager.wx().map_or(u64::MAX, |wx| wx.wiped_until(hole));
+        let limit = end.min(cell.mmap_next).min(batch_end).min(edge);
         while at < limit && !present(cx, at) {
             at += FRAME_SIZE;
         }

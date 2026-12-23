@@ -50,7 +50,11 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
     xtask::arch::select(up.arch);
     let vmm = vmm_of(up)?;
     let opts = xtask::vmm::RunOptions {
-        broker: up.accelerator.is_some(),
+        // For as long as this process, which serves one VM.
+        broker: up
+            .accelerator
+            .as_ref()
+            .map(|_| &*Box::leak(dir.broker_key().into_boxed_path())),
         ..xtask::control::run_options(up.accel, up.cpus, up.memory_mib)
     };
     let mut console = File::create(dir.console())
@@ -64,7 +68,7 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
     let _ = console.write_all(&std::mem::take(&mut vm.console));
     // The deny floor, before any client can start a cell (design D7 of
     // `add-cell-hierarchy`).
-    let floor = up.floor.floor(vmm)?;
+    let floor = up.floor.floor(vmm, &crate::floor::own_addresses()?)?;
     let floor = match vm.call(&floor.request())?.0 {
         Message::Done { .. } => Some(floor),
         other => return Err(format!("the kernel refused the deny floor: {other:?}")),

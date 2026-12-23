@@ -418,7 +418,13 @@ impl Server {
                         Body::Cells(c) => (c.first().copied().unwrap_or(0), detail),
                         _ => (target, detail),
                     };
-                    audit::record(kind, self.kernel_of(cell), 0, detail.as_bytes());
+                    let (cell, detail) = (self.kernel_of(cell), detail.as_bytes());
+                    let record = |text| audit::record(kind, cell, 0, text);
+                    match kind {
+                        // Every rule of the floor shows.
+                        Kind::Floor => rhizo_control::audit::pieces(detail).for_each(record),
+                        _ => record(detail),
+                    }
                 }
             }
             Err(_) => {}
@@ -749,7 +755,8 @@ impl Server {
                 name,
                 models,
                 budget,
-            } => self.register_accel(name, &models, budget),
+                key,
+            } => self.register_accel(name, &models, budget, key),
             Request::Accels => self.accels(),
             Request::LoadModule {
                 template,
@@ -1894,10 +1901,10 @@ fn administered(request: &Request) -> Option<(Kind, String)> {
         } => Some((
             Kind::Floor,
             format!(
-                "deny {}, carved out {}, for builders {}",
-                rules_text(deny),
+                "carved out {}, for builders {}, deny {}",
                 rules_text(carved),
-                rules_text(index)
+                rules_text(index),
+                rules_text(deny)
             ),
         )),
         _ => None,

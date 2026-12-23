@@ -10,7 +10,10 @@ use rhizo_control::audit::Kind;
 /// A fresh domain identifier: from the cells' own counter, so never 0 and
 /// never one another domain had in this boot.
 fn fresh_domain() -> u32 {
-    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    let next = |id: u32| id.checked_add(1);
+    NEXT_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, next)
+        .expect("more promotions than cells")
 }
 
 /// Sockets the reserved roots of every host hold (design D4 of
@@ -477,7 +480,7 @@ impl Host {
             return Limits::ZERO; // not a cell (and 0 is no cell's identifier)
         }
         self.with_live(id, |live| Limits {
-            memory: live.frames.used() * FRAME_SIZE,
+            memory: live.frames.counted() * FRAME_SIZE,
             cpu_ns: live.cell.cpu_ns,
             sockets: live.fs.sockets_held(),
             cells: 0,
@@ -680,6 +683,14 @@ impl Host {
         self.with_live(id, |live| {
             apply(&mut live.cell);
             let q = live.cell.quota;
+            let limited = |frames: u64| frames < Quota::NONE.frames();
+            if let Some(lazy) = &live.demand.lazy
+                && limited(q.frames()) != limited(live.frames.limit())
+            {
+                // Its first limit counts the pages not restored yet.
+                let ahead = if limited(q.frames()) { lazy.needs() } else { 0 };
+                live.frames.expect(ahead);
+            }
             live.frames.set_limit(q.frames());
             live.fs.set_limits(q.files() as usize, q.sockets as usize);
             if has_policies() {
@@ -972,6 +983,12 @@ impl Host {
     /// exclusive CPU set `cpus` (design D17; 0: none), which only the host
     /// gives (control protocol version 5).
     pub fn reparent_on(&mut self, id: u32, to: u32, cpus: u64, by: Actor) -> Result<(), TreeError> {
+        // A move can take an identifier for a new domain, again and again:
+        // refused where making a cell is.
+        let host = by == Actor::Host;
+        if !ids_below(if host { CELL_IDS } else { ASKED_IDS }) {
+            return Err(TreeError::NoMemory);
+        }
         let n = self.tree.get().get(id).ok_or(TreeError::NotFound)?;
         if cpus != 0
             && (to != HOST

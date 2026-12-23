@@ -423,7 +423,7 @@ impl Host {
             volumes::leave(&volume);
         }
         if let Some(owner) = owner {
-            self.with_live(owner, |l| l.frames.credit(room));
+            self.credit(owner, room);
         }
     }
 

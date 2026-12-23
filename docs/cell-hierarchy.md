@@ -138,11 +138,12 @@ from its parent's budget when it is created, and come back when it ends.
   `EACCES` and are recorded in the audit log. Inbound datagrams from
   outside the policy are dropped.
 - **A deny floor under every policy**, `full` included. By default it
-  holds the host's own addresses as the guest sees them. On QEMU's user
+  holds the host's own addresses, private and reserved networks, loopback,
+  link-local addresses (cloud metadata) and the card's network. On QEMU's user
   network the gateway leads to the host's 127.0.0.1, so no cell can
   reach a database or development server on the host. The only
-  exceptions are the model endpoint the host grants, and the package
-  proxy for builder cells.
+  exceptions are the model endpoint the host grants, the package proxy
+  for builder cells, and what `rhizo up --allow` opens.
 - **The kernel knows addresses, not names.**
   - Allowing a DNS resolver allows exfiltration through DNS names.
   - An address shared by a CDN reaches every site behind it.
@@ -374,6 +375,11 @@ A client of a `rhizo scope` socket speaks the control protocol. With a
 bytes go to or come from. The address in its request is not used: the
 kernel connects to `rhizo scope` only. A transfer without a descriptor is
 refused, and at most 4 run at once.
+
+Giving someone a scope's socket lets them take the memory of the cells in
+its subtree out, keys included: they can suspend a cell and save it to a
+file of their own. The audit log then has the cell and that it was saved
+through the scope, but not the file.
 
 A cell creates children (phase 4) through `/run/rhizo/kernel`, a channel
 to the kernel granted with rights (`spawn`, `channel`, `derive`,

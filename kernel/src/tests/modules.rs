@@ -15,6 +15,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(approvals_are_of_the_module_shown),
     ktest_case!(module_child_asks_its_agent),
     ktest_case!(delegated_grandchildren),
+    ktest_case!(a_delegated_modules_adds_wait_for_the_operator),
     ktest_case!(exec_module),
     ktest_case!(file_only_module),
     ktest_case!(delta_module_shares_its_base),
@@ -713,7 +714,7 @@ fn delegations() {
     assert_eq!(
         detail,
         "add of coder (version ``) as `coder` delegated: 2 children, 8 MiB, 4 sockets, \
-         approver parent; entries: python 3, numpy, net"
+         approver host; entries: python 3, numpy, net"
     );
     for cell in [agent, coder_cell] {
         assert!(
@@ -743,6 +744,104 @@ fn delegations() {
     assert!(host.drop_template(coder));
     assert!(host.drop_template(echo));
     assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-modules`, "The delegator approves nothing" (change
+/// `operator-approves-delegated-adds`): a root whose own `ask` adds wait
+/// for the operator delegates that entry to its module, naming itself as
+/// approver. The module's add waits for the operator all the same, under
+/// a root and under a cell whose parent approves for it; the delegator's
+/// answer is refused, and the operator's makes the module.
+fn a_delegated_modules_adds_wait_for_the_operator() {
+    use rhizo_control::cell::kernel;
+    for under_a_parent in [false, true] {
+        let mut host = Host::new();
+        let agent = spawn(&mut host, "asker", &[b"overseer"]);
+        let ask = Entry {
+            ask: true,
+            ..entry(b"python", b"3", None)
+        };
+        let entries = [entry(b"coder", b"", None), ask];
+        let budget = Budget {
+            children: 4,
+            memory: 32 * MIB,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+        };
+        let policy = Policy::new(budget, Approver::Parent, &entries).expect("a policy");
+        let limits = Quota {
+            memory: 64 * MIB,
+            sockets: 64,
+            ..Quota::DEFAULT
+        };
+        let mut top = agent;
+        if under_a_parent {
+            let parent = idle(&mut host);
+            top = parent;
+            // Room for the agent's cells beside its own modules'.
+            assert!(host.set_limits(parent, limits, 16));
+            host.set_modules(parent, policy.clone()).expect("a policy");
+            let spec = Spec {
+                limits: Limits {
+                    memory: 28 * MIB,
+                    cpu_ns: u64::MAX,
+                    sockets: 32,
+                    cells: 4,
+                },
+                modules: Policy::new(
+                    Budget {
+                        children: 2,
+                        memory: 16 * MIB,
+                        ..budget
+                    },
+                    Approver::Parent,
+                    &entries,
+                )
+                .expect("a policy"),
+                ..Spec::default()
+            };
+            host.adopt(agent, parent, spec, Actor::Host)
+                .expect("under its approver");
+        } else {
+            assert!(host.set_limits(agent, limits, 8));
+            host.set_modules(agent, policy).expect("its policy");
+        }
+        host.grant_kernel(agent, kernel::MODULES | kernel::SPAWN)
+            .expect("kernel endpoint");
+        let coder = spawn(&mut host, "asker", &[b"once"]);
+        let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
+        // Its kernel endpoint, its channel to the agent and the one to its
+        // module, with their descriptors.
+        let room = Limits {
+            memory: 8 * MIB,
+            sockets: 8,
+            ..MIN
+        };
+        for (template, name, least) in [(coder, &b"coder"[..], room), (echo, b"python", MIN)] {
+            assert!(host.freeze(template));
+            host.load_module(template, name, b"3", &[0; 64], false, Egress::None, least)
+                .expect("a module");
+        }
+        let child = |h: &Host| h.tree().children(agent).next();
+        host.run(|h| h.asleep(agent) && child(h).is_some_and(|m| h.waits(m)));
+        let module = child(&host).expect("coder");
+        let waiting = host.host_approvals();
+        assert_eq!(waiting.len(), 1, "its add waits for the operator");
+        assert_eq!((waiting[0].0, waiting[0].1.cell), (1, module));
+        assert!(host.wake(agent));
+        host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
+        // `ENOENT`: no request of its to answer. Its module's number is
+        // the next in the domain.
+        let pid = if under_a_parent { 3 } else { 2 };
+        let said = alloc::format!("kernel 0\napprovals 0\ncoder 0 {pid}\nyes 2\ndone\n");
+        assert_eq!(host.output(agent), Some(said.as_bytes()));
+        assert_eq!(host.tree().children(module).count(), 0, "still waiting");
+        assert!(host.answer_approval(1, true));
+        host.run(|h| h.output(module).is_some_and(|o| o.ends_with(b"done\n")));
+        assert_eq!(host.tree().children(module).count(), 1, "approved, made");
+        assert!(host.kill(top));
+        host.run(|_| false);
+    }
 }
 
 /// Spec `cell-modules`, "Modules are connected child cells", with the

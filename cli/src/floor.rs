@@ -1,9 +1,12 @@
 //! The host's deny floor (design D7 of `add-cell-hierarchy`): what no
-//! egress policy reaches. The kernel always holds the host's own addresses
-//! as the guest sees them in it; `rhizo up` adds `--deny` rules and carves
-//! out the model endpoint (`--model`) and `--allow-host-port` exceptions,
-//! each an exact TCP endpoint, and for builder cells only the package
-//! proxy (`--index`, design D5 of `add-cell-modules`). A client giving a cell `--egress model` for
+//! egress policy reaches. The kernel always holds in it the host's own
+//! addresses as the guest sees them, the card's network and every private,
+//! loopback and link-local range (change `wider-deny-floor`); `rhizo up`
+//! adds the addresses of the host's interfaces and `--deny` rules, and
+//! carves out the model endpoint (`--model`) and `--allow-host-port`
+//! exceptions, each an exact TCP endpoint, what `--allow` names, and for
+//! builder cells only the package proxy (`--index`, design D5 of
+//! `add-cell-modules`). A client giving a cell `--egress model` for
 //! an endpoint not carved out yet carves out that endpoint too: the host
 //! names it on its command line, and the kernel audits every change.
 //!
@@ -15,6 +18,7 @@ use crate::client::Client;
 use crate::state::{Dir, Info};
 use crate::tree::{endpoint_rule, parse_rule};
 use rhizo_control::{Proto, Request, Rule};
+use std::net::Ipv4Addr;
 use xtask::vmm::Vmm;
 
 /// Most rules in each part of the floor (`rhizo_cap::limits::FLOOR_MAX`).
@@ -27,6 +31,8 @@ pub struct Options {
     pub model: Option<String>,
     /// `--deny CIDR`.
     pub deny: Vec<String>,
+    /// `--allow RULE`: an endpoint or a range.
+    pub allow: Vec<String>,
     /// `--allow-host-port PORT`.
     pub allow_host_ports: Vec<u16>,
     /// `--index HOST:PORT`: the package proxy, for builders only.
@@ -42,6 +48,10 @@ impl Options {
             "--deny" => {
                 deny_rule(value)?;
                 self.deny.push(value.into());
+            }
+            "--allow" => {
+                parse_rule(value)?;
+                self.allow.push(value.into());
             }
             "--allow-host-port" => self.allow_host_ports.push(
                 value
@@ -64,6 +74,9 @@ impl Options {
         for cidr in &self.deny {
             args.extend(["--deny".into(), cidr.clone()]);
         }
+        for rule in &self.allow {
+            args.extend(["--allow".into(), rule.clone()]);
+        }
         for port in &self.allow_host_ports {
             args.extend(["--allow-host-port".into(), port.to_string()]);
         }
@@ -73,13 +86,20 @@ impl Options {
         args
     }
 
-    /// The floor these options give on `vmm`.
-    pub fn floor(&self, vmm: Vmm) -> Result<Floor, String> {
-        let deny = self
+    /// The floor these options give on `vmm`, on a host whose interfaces
+    /// have the addresses `own`.
+    pub fn floor(&self, vmm: Vmm, own: &[Ipv4Addr]) -> Result<Floor, String> {
+        let mut deny = self
             .deny
             .iter()
             .map(|c| deny_rule(c))
             .collect::<Result<Vec<_>, _>>()?;
+        for ip in own {
+            let rule = deny_rule(&ip.to_string())?;
+            if !deny.iter().any(|d| within(rule.addr, d)) {
+                deny.push(rule);
+            }
+        }
         let model = self
             .model
             .as_deref()
@@ -92,12 +112,18 @@ impl Options {
             .transpose()?;
         let host = xtask::hostnet::host_address(vmm);
         let mut carved: Vec<Rule> = model.into_iter().collect();
+        for rule in &self.allow {
+            carved.push(parse_rule(rule)?);
+        }
         for port in &self.allow_host_ports {
             carved.push(endpoint_rule(&format!("{host}:{port}"))?);
         }
         if deny.len() > MAX || carved.len() > MAX {
             return Err(format!(
-                "the deny floor holds at most {MAX} rules of each kind"
+                "the deny floor holds at most {MAX} rules of each kind, the {} addresses of \
+                 this host's interfaces among those denied (a `--deny` range that holds them \
+                 takes one rule for all)",
+                own.len()
             ));
         }
         Ok(Floor {
@@ -112,6 +138,45 @@ impl Options {
 /// `--deny CIDR`: every protocol and port of `A.B.C.D[/N]`.
 fn deny_rule(cidr: &str) -> Result<Rule, String> {
     parse_rule(&format!("any:{cidr}:0-65535")).map_err(|_| format!("--deny {cidr}: A.B.C.D/N"))
+}
+
+/// Whether `ip` is in the network of `rule`.
+fn within(ip: [u8; 4], rule: &Rule) -> bool {
+    let bits = |ip: [u8; 4]| u32::from(Ipv4Addr::from(ip));
+    let mask = u32::MAX
+        .checked_shl(32 - u32::from(rule.prefix))
+        .unwrap_or(0);
+    (bits(ip) ^ bits(rule.addr)) & mask == 0
+}
+
+/// The IPv4 addresses of this host's interfaces but its loopback's, which
+/// the kernel holds in the floor itself.
+pub fn own_addresses() -> Result<Vec<Ipv4Addr>, String> {
+    let mut list = std::ptr::null_mut();
+    // SAFETY: `list` is where `getifaddrs` puts the list it makes.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(format!("cannot list this host's addresses: {e}"));
+    }
+    let (mut own, mut at) = (Vec::new(), list);
+    // SAFETY: `at` is an entry of the list, which is freed only below, or
+    // null at its end.
+    while let Some(entry) = unsafe { at.as_ref() } {
+        // SAFETY: an entry's address is null or a socket address.
+        let family = unsafe { entry.ifa_addr.as_ref() }.map(|a| a.sa_family);
+        if family == Some(libc::AF_INET as libc::sa_family_t) {
+            // SAFETY: a socket address of `AF_INET` is a `sockaddr_in`.
+            let addr = unsafe { entry.ifa_addr.cast::<libc::sockaddr_in>().read_unaligned() };
+            let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+            if !ip.is_loopback() {
+                own.push(ip);
+            }
+        }
+        at = entry.ifa_next;
+    }
+    // SAFETY: `list` came from `getifaddrs`, and nothing refers to it now.
+    unsafe { libc::freeifaddrs(list) };
+    Ok(own)
 }
 
 /// The floor the kernel holds, and the model endpoint `rhizo up` named.
@@ -221,6 +286,54 @@ mod tests {
         Ok(o)
     }
 
+    /// The floor holds the addresses of the host's interfaces beside
+    /// `--deny`, one rule for those a range holds; `--allow` opens an
+    /// endpoint or a range (change `wider-deny-floor`).
+    #[test]
+    fn the_floor_holds_this_hosts_addresses_and_opens_what_is_named() {
+        let o = options(
+            "--deny 203.0.113.0/24 --allow tcp:192.168.1.5:5432 --allow any:10.8.0.0/16:0-65535",
+        )
+        .unwrap();
+        let own = [[203, 0, 113, 7], [198, 51, 100, 7], [192, 168, 1, 20]].map(Ipv4Addr::from);
+        let floor = o.floor(Vmm::QemuMicrovm, &own).unwrap();
+        let rules = |t: &[&str]| t.iter().map(|t| parse_rule(t).unwrap()).collect::<Vec<_>>();
+        assert_eq!(
+            floor.deny,
+            rules(&[
+                "any:203.0.113.0/24:0-65535",
+                "any:198.51.100.7:0-65535",
+                "any:192.168.1.20:0-65535"
+            ])
+        );
+        assert_eq!(
+            floor.carved,
+            rules(&["tcp:192.168.1.5:5432", "any:10.8.0.0/16:0-65535"])
+        );
+        assert_eq!(options(&o.args().join(" ")).unwrap(), o);
+        assert!(options("--allow 10.0.0.0/8").is_err());
+        let many: Vec<Ipv4Addr> = (0..=MAX as u32).map(|i| Ipv4Addr::from(i << 8)).collect();
+        let e = o.floor(Vmm::QemuMicrovm, &many).unwrap_err();
+        assert!(e.contains("65 addresses of this host"), "{e}");
+        let all = options("--deny 0.0.0.0/0").unwrap();
+        assert_eq!(all.floor(Vmm::QemuMicrovm, &many).unwrap().deny.len(), 1);
+    }
+
+    /// The address this host would send from is one of its interfaces'.
+    #[test]
+    fn own_addresses_have_the_one_packets_leave_from() {
+        let own = own_addresses().unwrap();
+        assert!(own.iter().all(|ip| !ip.is_loopback()), "{own:?}");
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        // Connecting a UDP socket sends nothing. Without a route, no check.
+        if s.connect("192.0.2.1:9").is_ok()
+            && let std::net::IpAddr::V4(from) = s.local_addr().unwrap().ip()
+            && !from.is_loopback()
+        {
+            assert!(own.contains(&from), "{from} in {own:?}");
+        }
+    }
+
     #[test]
     fn up_options_give_the_floor() {
         let o = options(
@@ -228,7 +341,7 @@ mod tests {
              --allow-host-port 5432 --index 127.0.0.1:3141",
         )
         .unwrap();
-        let floor = o.floor(Vmm::QemuMicrovm).unwrap();
+        let floor = o.floor(Vmm::QemuMicrovm, &[]).unwrap();
         let rule = |t: &str| parse_rule(t).unwrap();
         assert_eq!(
             floor.deny,
@@ -258,7 +371,7 @@ mod tests {
         assert!(
             options(&many.join(" "))
                 .unwrap()
-                .floor(Vmm::QemuMicrovm)
+                .floor(Vmm::QemuMicrovm, &[])
                 .is_err()
         );
     }
@@ -270,7 +383,7 @@ mod tests {
              --index 127.0.0.1:3141",
         )
         .unwrap()
-        .floor(Vmm::QemuMicrovm)
+        .floor(Vmm::QemuMicrovm, &[])
         .unwrap();
         assert_eq!(Floor::decode(&floor.encode()), Some(floor));
         let empty = Floor::default();

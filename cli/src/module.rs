@@ -237,7 +237,7 @@ pub fn digest(bytes: &[u8]) -> String {
     hex(&Blake2b512::digest(bytes))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

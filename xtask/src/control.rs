@@ -353,7 +353,7 @@ pub fn run_options(accel: Accel, cpus: u32, memory_mib: u32) -> RunOptions {
         shard: None,
         selfcheck: None,
         control: true,
-        broker: false,
+        broker: None,
         vsock: None,
     }
 }
@@ -1070,6 +1070,13 @@ pub const TRANSFER_WAIT: Duration = Duration::from_secs(60);
 /// its token.
 const TOKEN_WAIT: Duration = Duration::from_secs(2);
 
+/// How long the guest may send nothing of a transfer it began.
+const STALL_WAIT: Duration = Duration::from_secs(60);
+
+/// How much longer than [`STALL_WAIT`] a whole transfer may take for each
+/// MiB it brought: what the kernel gives itself (`TRANSFER_STALL_NS`).
+const MIB_WAIT: Duration = Duration::from_secs(10);
+
 /// The host's end of a snapshot transfer (design D2 of `snapshots-on-disk`):
 /// a TCP listener the guest on a VMM reaches through its network card. It
 /// takes only a connection from the guest's address that first sends the
@@ -1153,15 +1160,11 @@ impl Transfer {
         }
     }
 
-    /// Receives, in a thread, everything the guest sends until it closes.
-    pub fn receive(self) -> thread::JoinHandle<Result<Vec<u8>>> {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            self.accept()?
-                .read_to_end(&mut bytes)
-                .map_err(|e| format!("transfer: {e}"))?;
-            Ok(bytes)
-        })
+    /// Receives, in a thread, everything the guest sends until it closes: an
+    /// error past `most` bytes, once it sends nothing for [`STALL_WAIT`],
+    /// or once it is that much behind a MiB in [`MIB_WAIT`].
+    pub fn receive(self, most: u64) -> thread::JoinHandle<Result<Vec<u8>>> {
+        thread::spawn(move || receive(&self.accept()?, most, STALL_WAIT))
     }
 
     /// Sends `bytes` to the guest, in a thread.
@@ -1173,6 +1176,31 @@ impl Transfer {
                 .and_then(|()| stream.shutdown(std::net::Shutdown::Write))
                 .map_err(|e| format!("transfer: {e}"))
         })
+    }
+}
+
+/// What `stream` sends until it closes, as [`Transfer::receive`] takes it.
+fn receive(mut stream: &std::net::TcpStream, most: u64, stall: Duration) -> Result<Vec<u8>> {
+    let started = Instant::now();
+    let (mut bytes, mut buf) = (Vec::new(), vec![0; 1 << 16]);
+    loop {
+        let due = stall + MIB_WAIT * (bytes.len() >> 20) as u32;
+        let left = due.saturating_sub(started.elapsed()).min(stall);
+        if left.is_zero() {
+            return Err("transfer: the guest sends too slowly".into());
+        }
+        let read = stream
+            .set_read_timeout(Some(left))
+            .and_then(|()| stream.read(&mut buf));
+        match read {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => bytes.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("transfer: {e}")),
+        }
+        if bytes.len() as u64 > most {
+            return Err(format!("transfer: the guest sends more than {most} bytes"));
+        }
     }
 }
 
@@ -1188,7 +1216,7 @@ impl std::os::fd::AsRawFd for Transfer {
 fn save(vm: &mut Vm, vmm: Vmm, cell: u32) -> Result<(Vec<u8>, Duration)> {
     let transfer = Transfer::new(vmm)?;
     let host = transfer.host;
-    let received = transfer.receive();
+    let received = transfer.receive(u64::from(vmm::DEFAULT_MEMORY_MIB) << 20);
     let t0 = Instant::now();
     done(
         vm,
@@ -1850,13 +1878,38 @@ fn vsock_required(vmm: Vmm, accel: Accel) -> bool {
     std::env::var_os("CI").is_some() && (vmm.requires_kvm() || accel.uses_kvm())
 }
 
-/// The `control` test step (spec `control-plane`): boots `kernel` with
-/// `rhizo up` on `vmm` and drives it with `rhizo` as a user would: a
-/// program run to its end, an idle cell suspended, resumed, forked, killed
-/// and listed, a small cell tree placed, moved, narrowed, suspended,
-/// resumed, reached through a scoped socket and killed as one, and the
-/// CPython agent against the host's fake model, its transcript checked.
-/// First, connections to its vsock without the secret are refused.
+/// The key of the broker's link (spec `control-plane`, "The broker's key"):
+/// in a file of mode 0600, and in no other file of the state directory, no
+/// command line and no environment of a process that can be read.
+fn broker_key(must: &dyn Fn(bool, &str, &str) -> Result, state: &Path) -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let path = state.join("broker.key");
+    let key = std::fs::read(&path).unwrap_or_default();
+    let mode = std::fs::metadata(&path).map_or(0, |m| m.permissions().mode() & 0o777);
+    must(
+        key.len() == 65 && mode == 0o600,
+        "`rhizo up --accelerator` makes the broker's key, its user's alone",
+        "a `broker.key` of 65 bytes and mode 0600",
+    )?;
+    let files = |dir: &Path| -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.map(|e| e.path()).collect()
+    };
+    let processes = files(Path::new("/proc"))
+        .into_iter()
+        .flat_map(|p| [p.join("cmdline"), p.join("environ")]);
+    let shown = files(state)
+        .into_iter()
+        .filter(|p| *p != path && p.is_file())
+        .chain(processes)
+        .find(|p| std::fs::read(p).is_ok_and(|b| b.windows(64).any(|w| *w == key[..64])));
+    must(
+        shown.is_none(),
+        "the broker's key is in its file only",
+        &format!("no copy of it, found one in {shown:?}"),
+    )
+}
+
 /// Accelerators through `rhizo` (spec `control-plane`, "Listing devices",
 /// and spec `accelerators`, "A granted model session"; task 1.5 of
 /// `add-accelerators`), on the fake engine `rhizo up --accelerator fake`
@@ -2279,6 +2332,26 @@ fn diff_saves(r: &Restart) -> Result {
         .and_then(|(_, rest)| rest.split(' ').next())
         .map(String::from)
         .ok_or_else(|| String::from("`rhizo load` names no cell"))?;
+    // Spec `control-plane`, "A file saved and loaded" (change
+    // `record-saved-files`): the same digest in both records.
+    let out = ok(&["audit", "tail"])?;
+    let recorded = |kind: &str, file: &Path| -> Option<(String, String)> {
+        let file = format!("\"file\":{:?}", file.to_string_lossy());
+        let line = (out.lines().rev()).find(|l| l.contains(kind) && l.contains(&file))?;
+        let digest = line.split_once("\"digest\":\"")?.1.get(..128)?;
+        Some((digest.into(), line.into()))
+    };
+    let saved = recorded("host saved", &r.files.join("diff2.rhz"));
+    let back = recorded("host loaded", &alone.join("diff2.rhz"));
+    must(
+        saved.zip(back).is_some_and(|((s, from), (l, to))| {
+            s == l
+                && from.contains(&format!("\"cell\":{cell},"))
+                && to.contains(&format!("\"cells\":[{loaded}]"))
+        }),
+        "`rhizo audit tail` shows the file saved and loaded, with one digest",
+        "a `host saved` and a `host loaded` line naming the cells, the files and the same digest",
+    )?;
     ok(&["resume", &loaded])?;
     ok(&[
         "grant", "cell", &idle, "--to", &loaded, "--rights", "observe", "--label", "check",
@@ -2598,7 +2671,7 @@ fn modules_part(p: &ModulesPart) -> Result {
         "delegator",
     ])?);
     let shown =
-        "delegated modules python 3, numpy, net; 2 children, mem 8M, 4 sockets, approver parent";
+        "delegated modules python 3, numpy, net; 2 children, mem 8M, 4 sockets, approver host";
     let out = wait(
         "`rhizo ps --tree` shows the policy the agent delegated to its module",
         shown,
@@ -2710,6 +2783,13 @@ fn modules_part(p: &ModulesPart) -> Result {
     Ok(())
 }
 
+/// The `control` test step (spec `control-plane`): boots `kernel` with
+/// `rhizo up` on `vmm` and drives it with `rhizo` as a user would: a
+/// program run to its end, an idle cell suspended, resumed, forked, killed
+/// and listed, a small cell tree placed, moved, narrowed, suspended,
+/// resumed, reached through a scoped socket and killed as one, and the
+/// CPython agent against the host's fake model, its transcript checked.
+/// First, connections to its vsock without the secret are refused.
 pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &str) -> Result {
     strangers_are_refused(vmm, accel, kernel, reproduce)?;
     output_stays_in_its_frames(vmm, accel, kernel, reproduce)?;
@@ -3795,6 +3875,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo audit tail` shows the revocations",
             &format!("a `revoked` line with `grant {spare}`"),
         )?;
+        broker_key(&must, &state)?;
         accelerators(&ok, &must, vmm)?;
         // A loaded cell holds no handle until the host binds its labels
         // (spec `snapshots`): saved holding `server`, it is loaded without
@@ -4400,6 +4481,93 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "an interrupted `rhizo module build` leaves no builder",
                 "status 143, and the last cell killed in `rhizo ps`",
             )?;
+            // What a package's import may do to its build, the builder being
+            // suspended, saved and resumed before it (change
+            // `host-computes-tree-digest`): one that changes its own file,
+            // its size the same, is found out from the files themselves, and
+            // one that ends the builder ends the build. Neither writes a
+            // module nor leaves a builder.
+            for (name, source, why) in [
+                (
+                    "sneaky",
+                    "ANSWER = 42\nwith open(__file__, 'r+b') as f:\n    f.write(b'ANSWER = 41')\n",
+                    "its warm-up changed files: \
+                     /usr/lib/python3.13/site-packages/rhizo_sneaky/__init__.py",
+                ),
+                ("ending", "import os\nos._exit(7)\n", "ended before `warm`"),
+            ] {
+                let wheel = crate::hostnet::wheel(&[
+                    (&format!("rhizo_{name}/__init__.py"), source.as_bytes()),
+                    (
+                        &format!("rhizo_{name}-1.0.dist-info/METADATA"),
+                        format!("Name: rhizo-{name}\nVersion: 1.0\n").as_bytes(),
+                    ),
+                ]);
+                let staged = module_cache.join("staged");
+                std::fs::write(&staged, wheel).map_err(|e| format!("{}: {e}", staged.display()))?;
+                let sha = crate::cpython::sha256(&staged)?;
+                let its_lock = files.join(format!("{name}.txt"));
+                let cached = module_cache.join(&sha);
+                std::fs::rename(&staged, &cached)
+                    .and_then(|()| {
+                        std::fs::write(
+                            cached.with_extension("name"),
+                            format!("rhizo_{name}-1.0-py3-none-any.whl"),
+                        )
+                    })
+                    .and_then(|()| {
+                        std::fs::write(
+                            &its_lock,
+                            format!("rhizo-{name}==1.0 --hash=sha256:{sha}\n"),
+                        )
+                    })
+                    .map_err(|e| format!("cannot seed {}: {e}", module_cache.display()))?;
+                refused_with(
+                    &[
+                        "module",
+                        "build",
+                        &its_lock.to_string_lossy(),
+                        "--name",
+                        name,
+                        "--version",
+                        "1.0",
+                        "--import",
+                        &format!("rhizo_{name}"),
+                        "--out",
+                        &out_arg,
+                        "--offline",
+                    ],
+                    why,
+                )?;
+                let out = ok(&["ps"])?;
+                must(
+                    !files.join(format!("{name}-1.0.rzmod")).exists()
+                        && out
+                            .lines()
+                            .rfind(|l| l.contains("cpython"))
+                            .is_none_or(|l| l.contains("killed") || l.contains("exited")),
+                    "a build given up in its warm-up writes no module and leaves no builder",
+                    &format!("no `{name}-1.0.rzmod`, and the last cell ended in `rhizo ps`"),
+                )?;
+            }
+            // A module file whose manifest names another tree is refused
+            // before the operator is asked for the key.
+            let mut other = std::fs::read(&module).map_err(|e| e.to_string())?;
+            let digest = built[0].1.as_bytes();
+            let at = other
+                .windows(digest.len())
+                .rposition(|w| w == digest)
+                .ok_or("the manifest holds no tree digest")?;
+            other[at] = if other[at] == b'0' { b'1' } else { b'0' };
+            let other_path = files.join("other-1.0.rzmod");
+            std::fs::write(&other_path, &other).map_err(|e| e.to_string())?;
+            for command in ["review", "approve"] {
+                refused_with(
+                    &["module", command, &other_path.to_string_lossy()],
+                    "the files installed are not the tree its manifest names",
+                )?;
+            }
+            let _ = std::fs::remove_file(&other_path);
             ok(&["module", "load", &module.to_string_lossy(), "--unsigned"])?;
             let out = ok(&["module", "list"])?;
             must(
@@ -4485,6 +4653,11 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "one `suspended between turns` per turn, `forked the agent`, `rhizo-demo done`",
             )?;
             // A conversation through `rhizo chat`, typed through a pipe.
+            // In a VM as `rhizo up` leaves it: `/fork 2` needs 128 MiB that
+            // nothing holds, and a default VM has little more, less still
+            // after the thousands of cells above.
+            ok(&["down"])?;
+            up()?;
             let chat = |words: &[&str]| {
                 Chat::start(rhizo, &state, words, &log).map_err(|e| fail(&e, "a chat"))
             };
@@ -5863,7 +6036,7 @@ mod tests {
         // Save: the impostor's bytes are dropped, the guest's kept.
         let t = Transfer::new(Vmm::QemuMicrovm).unwrap();
         let host = t.host;
-        let received = t.receive();
+        let received = t.receive(1 << 20);
         let mut impostor = connect(&host, host.token ^ 1, b"not the cell");
         let mut rest = Vec::new();
         let _ = impostor.read_to_end(&mut rest); // closed, or reset
@@ -5888,6 +6061,40 @@ mod tests {
             host.token,
             Transfer::new(Vmm::QemuMicrovm).unwrap().host.token
         );
+    }
+
+    /// A guest that sends without end, or stops without closing, does not
+    /// hold the host's memory or its thread.
+    #[test]
+    fn a_received_transfer_is_bounded() {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let pair = || {
+            let guest = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            (guest, listener.accept().unwrap().0)
+        };
+        let long = Duration::from_secs(20);
+        let (mut guest, host) = pair();
+        guest.write_all(b"12345").unwrap();
+        assert!(receive(&host, 4, long).is_err());
+        let (mut guest, host) = pair();
+        guest.write_all(b"1234").unwrap();
+        drop(guest);
+        assert_eq!(receive(&host, 4, long).unwrap(), b"1234");
+        let (_guest, host) = pair();
+        let t0 = Instant::now();
+        assert!(receive(&host, 4, Duration::from_millis(100)).is_err());
+        assert!(t0.elapsed() < long);
+        // A byte now and then does not keep it going.
+        let (mut guest, host) = pair();
+        thread::spawn(move || {
+            while guest.write_all(b"1").is_ok() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let t0 = Instant::now();
+        assert!(receive(&host, 1 << 20, Duration::from_millis(300)).is_err());
+        assert!(t0.elapsed() < long);
     }
 
     #[test]
