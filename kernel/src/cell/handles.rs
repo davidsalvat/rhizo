@@ -83,10 +83,6 @@ impl GrantsCell {
 static TREE_AT: AtomicUsize = AtomicUsize::new(0);
 static GRANTS_AT: AtomicUsize = AtomicUsize::new(0);
 
-/// Words of the bits [`Host::handles_admit_promoted`] returns, one per
-/// child a cell can have.
-pub(super) const PROMOTED_WORDS: usize = rhizo_cap::limits::CHILDREN_MAX as usize / 64;
-
 /// Whether any cell ever had handle state in the kernel (a grant, an
 /// inbox, an endpoint the kernel holds): until then a cell's end has no
 /// handles to drop.
@@ -569,18 +565,17 @@ impl Host {
             .read(|g| g.iter().next().is_none() || g.admits(tree, cells).is_ok())
     }
 
-    /// The cells `roots` were promoted at their parent's end: their handle
-    /// ends leave the parent's chain, and each subtree is checked as
-    /// [`handles_admit`](Self::handles_admit) does, all in one hold of the
-    /// lock that shares one bound of work (design D10 of
-    /// `park-idle-cells`): a root whose check finds it spent, by its own
-    /// subtree or a sibling's, is refused as one that breaks a ceiling.
-    /// One bit per root, by its place in `roots` (at most
-    /// `CHILDREN_MAX`), set if admitted.
-    pub(super) fn handles_admit_promoted(&mut self, roots: &[u32]) -> [u64; PROMOTED_WORDS] {
-        let mut admitted = [!0; PROMOTED_WORDS];
+    /// Cells `roots` were promoted at their parent's end: their subtrees'
+    /// handle ends follow them, and a subtree whose handles would now break
+    /// an exposure ceiling (design D8), or whose check passes the bound of
+    /// work the promotions share in one hold of the lock (D10 of
+    /// `park-idle-cells`), has its root put in `refused`, which has room
+    /// for all of `roots` (`Ended::refused`). A root with no handle end in
+    /// its subtree costs nothing. They are checked in the order of `roots`:
+    /// the first take the work.
+    pub(super) fn handles_admit_promoted(&mut self, roots: &[u32], refused: &mut Vec<u32>) {
         if !HANDLES.load(Ordering::Relaxed) {
-            return admitted;
+            return;
         }
         self.with_handles(|_, tree, g| {
             // Nothing to allocate: a promoted cell stays under ancestors
@@ -594,19 +589,13 @@ impl Host {
                 return;
             }
             g.begin_hold();
-            for (k, &r) in roots.iter().enumerate() {
-                // A subtree that cannot be listed for want of memory cannot
-                // be checked: refused, as one past the bound.
-                let ok = tree
-                    .subtree(r)
-                    .is_ok_and(|sub| g.admits(tree, &sub).is_ok());
-                if !ok {
-                    admitted[k / 64] &= !(1 << (k % 64));
+            for &r in roots {
+                if g.admits_promoted(tree, r).is_err() && refused.len() < refused.capacity() {
+                    refused.push(r);
                 }
             }
             g.end_hold();
         });
-        admitted
     }
 
     /// Makes room in the grant table to follow a move of a cell

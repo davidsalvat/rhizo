@@ -1388,6 +1388,21 @@ impl Grants {
         self.admits_after(tree, cells)
     }
 
+    /// Whether cell `root`, just promoted ([`Ended::promoted`]), may keep
+    /// its handles: [`admits`](Self::admits) over its subtree. One with no
+    /// handle end in its subtree passes on its own (lemma 1 of design D10
+    /// of `park-idle-cells`): it costs nothing and is never refused for
+    /// work. One whose subtree cannot be listed for want of memory is
+    /// refused.
+    ///
+    /// [`Ended::promoted`]: crate::Ended::promoted
+    pub fn admits_promoted(&self, tree: &Tree, root: u32) -> Result<(), Error> {
+        if self.ends_of(root) == 0 {
+            return Ok(());
+        }
+        self.admits(tree, &tree.subtree(root)?)
+    }
+
     /// [`admits`](Self::admits) for the tree as `change`, planned on
     /// `tree`, would leave it, looked up through the change rather than
     /// made on a copy (design D9 of `park-idle-cells`).

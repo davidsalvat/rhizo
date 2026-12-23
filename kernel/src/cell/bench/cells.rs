@@ -870,8 +870,8 @@ fn round_trips(
         let full = rhizo_cap::Egress::Full;
         host.set_policy(c, full.clone(), full, rhizo_cap::Actor::Host)
             .expect("a policy");
-        // It sleeps, and counts among the waiting from here on.
-        while host.waiting() == 0 {
+        // It sleeps from here on.
+        while !host.waits(c) {
             host.step();
         }
         c

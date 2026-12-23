@@ -67,6 +67,7 @@ fn cell_handles() {
     control_handles();
     promotion_keeps_exposure();
     promotion_under_a_cap_keeps_handles();
+    more_promoted_than_a_parents_children();
 }
 
 /// Spec `cell-hierarchy`, "Accepting from the inbox": a cell with the
@@ -370,6 +371,83 @@ fn promotion_under_a_cap_keeps_handles() {
     for cell in [kept, root] {
         assert!(host.kill(cell));
     }
+    assert!(host.tree().is_empty());
+}
+
+/// Design D10 of `park-idle-cells`: a cell whose two `cascade` children
+/// have 513 `promote` children each ends, which promotes 1,026 cells, more
+/// than a cell can have children, while handles exist. The one its root
+/// observes would leave its ceiling and ends; the other 1,025, with no
+/// handle, are kept, whatever the bound of work.
+fn more_promoted_than_a_parents_children() {
+    const EACH: usize = 513;
+    // What each idle copy may take: 1,026 of them fit a 192 MiB VM.
+    const LEAF: u64 = 64 << 10;
+    let mut host = Host::new();
+    let root = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 80 * MIB,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(root, quota, 2 * EACH as u32 + 8));
+    let wide = Spec {
+        limits: host.tree().get(root).expect("live").limits(),
+        egress: Egress::Full,
+        weight: rhizo_cap::limits::WEIGHT_MAX,
+        ..Spec::default()
+    };
+    host.place(root, HOST, wide, 0).expect("placed");
+    let narrow = |cells: u32, on_parent_end| Spec {
+        limits: Limits {
+            memory: u64::from(cells + 1) * LEAF,
+            cpu_ns: u64::MAX,
+            sockets: 0,
+            cells,
+        },
+        egress: Egress::None,
+        ceiling: Some(Egress::None),
+        on_parent_end,
+        // Each promoted root takes a part of its root's weight.
+        weight: rhizo_cap::limits::WEIGHT_MAX,
+        ..Spec::default()
+    };
+    let place = |host: &mut Host, under, spec| {
+        let cell = spawn(host, "idle", &[]);
+        host.adopt(cell, under, spec, Actor::Host).expect("placed");
+        cell
+    };
+    let top = place(
+        &mut host,
+        root,
+        narrow(2 * EACH as u32 + 4, OnParentEnd::Cascade),
+    );
+    let mut kept = Vec::new();
+    for _ in 0..2 {
+        let mid = place(
+            &mut host,
+            top,
+            narrow(EACH as u32 + 1, OnParentEnd::Cascade),
+        );
+        let first = place(&mut host, mid, narrow(0, OnParentEnd::Promote));
+        host.run_until(crate::cell::now_ns() + 5_000_000, |_| false);
+        kept.push(first);
+        kept.extend(host.fork(first, EACH - 1).expect("copies"));
+    }
+    let watched = kept[0];
+    host.grant(Actor::Host, root, watched, Rights::OBSERVE, b"watched")
+        .expect("an ancestor observes");
+    assert!(host.kill(top));
+    assert_eq!(
+        host.finished(watched).map(|f| f.ending),
+        Some(Ending::Killed),
+        "it would have left its ceiling: it ends"
+    );
+    for &cell in &kept[1..] {
+        let n = host.tree().get(cell).expect("kept");
+        assert!(n.is_root(), "cell {cell} promoted");
+        assert!(host.kill(cell));
+    }
+    assert!(host.kill(root));
     assert!(host.tree().is_empty());
 }
 

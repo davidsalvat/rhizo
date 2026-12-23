@@ -2158,3 +2158,77 @@ fn an_offender_no_longer_above_as_the_oracle() {
     assert_eq!(g.admits(&t, &[3]), Err(Error::Denied));
     as_the_oracle(&t, &g);
 }
+
+/// Design D10 of `park-idle-cells`: a cell whose two `cascade` children
+/// have 513 `promote` children each ends: its end promotes 1,026 cells,
+/// more than a cell can have children, and leaves room to refuse every
+/// one of them. Their check in one hold costs only the one with handles:
+/// the others, with no handle end, pass on their own.
+#[test]
+fn promotions_past_a_parents_children_are_checked_for_free() {
+    let mut t = Tree::new();
+    let s = Spec {
+        egress: Egress::Full,
+        weight: crate::limits::WEIGHT_MAX,
+        ..spec(limits(4096 * MIB, 2048))
+    };
+    t.add_root(1, s, 0).unwrap();
+    let narrow = |l, on_parent_end| Spec {
+        egress: Egress::None,
+        ceiling: Some(Egress::None),
+        on_parent_end,
+        // Each promoted root takes a part of the root's weight.
+        weight: crate::limits::WEIGHT_MAX,
+        ..spec(l)
+    };
+    let add = |t: &mut Tree, id, parent, s| t.add_child(id, parent, s, Actor::Host, &none).unwrap();
+    add(
+        &mut t,
+        2,
+        1,
+        narrow(limits(2048 * MIB, 1100), OnParentEnd::Cascade),
+    );
+    let mut kept = Vec::new();
+    for b in [3, 4] {
+        add(
+            &mut t,
+            b,
+            2,
+            narrow(limits(1024 * MIB, 520), OnParentEnd::Cascade),
+        );
+        for k in 0..513 {
+            let id = 100 + 1000 * (b - 2) + k;
+            add(&mut t, id, b, narrow(limits(MIB, 0), OnParentEnd::Promote));
+            kept.push(id);
+        }
+    }
+    let mut ch = Channels::new();
+    let mut g = Grants::new();
+    link(&t, &mut ch, &mut g, kept[0], kept[1]).unwrap();
+    let ended = t.end(2, 0, &mut || 999).unwrap();
+    assert_eq!(ended.unfit.first(), None);
+    assert_eq!(ended.promoted.len(), 1026);
+    assert!(ended.refused.is_empty() && ended.refused.capacity() >= 1026);
+    for &p in &ended.promoted {
+        g.moved(&t, p);
+    }
+    for gone in ended.gone.iter().chain([&2]) {
+        g.cell_gone(*gone, &mut |_, _| {});
+    }
+    g.begin_hold();
+    for &p in &ended.promoted {
+        assert_eq!(g.admits_promoted(&t, p), Ok(()), "cell {p} kept");
+    }
+    let all = g.work_spent();
+    g.end_hold();
+    g.begin_hold();
+    for &p in &kept[..2] {
+        g.admits_promoted(&t, p).unwrap();
+    }
+    assert_eq!(
+        all,
+        g.work_spent(),
+        "the cells without handles cost nothing"
+    );
+    g.end_hold();
+}

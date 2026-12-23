@@ -575,8 +575,10 @@ impl Host {
             // (design D8), or whose check passes the bound of work the
             // promotions share (D10 of `park-idle-cells`), ends, as a
             // promotion asked for is refused.
-            let admitted = self.handles_admit_promoted(&ended.promoted);
-            for (k, &root) in ended.promoted.iter().enumerate() {
+            let mut refused = ended.refused;
+            self.handles_admit_promoted(&ended.promoted, &mut refused);
+            refused.sort_unstable();
+            for &root in &ended.promoted {
                 self.pause_if_stopped(root);
                 self.adds_moved(root);
                 let sub = self.tree.get().subtree(root).unwrap_or_default();
@@ -589,7 +591,7 @@ impl Host {
                     );
                     crate::audit::record(Kind::Moved, root, 0, detail.as_bytes());
                 }
-                let admitted = admitted[k / 64] & 1 << (k % 64) != 0;
+                let admitted = refused.binary_search(&root).is_err();
                 for cell in sub {
                     self.sync(cell);
                     // It left its domain (design D21): a cell that cannot

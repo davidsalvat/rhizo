@@ -392,6 +392,10 @@ pub struct Ended {
     /// The cells that were to be kept and ended (their subtrees are in
     /// `gone`), with why.
     pub unfit: Vec<(u32, &'static str)>,
+    /// Empty, with room for as many cells as `promoted`, made before the
+    /// tree changed: for the kernel to list those of `promoted` it refuses
+    /// without allocating once the cells ended.
+    pub refused: Vec<u32>,
 }
 
 /// A move or a narrowing of a subtree, checked whole and not yet made
@@ -2076,6 +2080,7 @@ impl Tree {
             ended.gone.extend_from_slice(&subs[k]);
         }
         ended.promoted.truncate(fit);
+        reserve(&mut ended.refused, fit)?;
         subs.truncate(fit);
         caps.truncate(fit);
         weights.truncate(fit);

@@ -161,7 +161,7 @@ enum Pending {
 
 impl Pending {
     /// Adds `x`, with room made for `most` if it no longer fits the stack.
-    fn insert(&mut self, grants: &Grants, x: u32, most: usize) -> Result<(), Error> {
+    fn insert(&mut self, x: u32, most: usize) -> Result<(), Error> {
         match self {
             Pending::Few(c) => {
                 if !c.insert(x) {
@@ -174,7 +174,6 @@ impl Pending {
             }
             Pending::Many(v) => v.push(x),
         }
-        let _ = grants;
         Ok(())
     }
 
@@ -280,7 +279,7 @@ impl<'g, 't, S: Shape<'t>> Flows<'g, S> {
                 while x != HOST {
                     grants.spend(1)?;
                     step(1);
-                    pending.insert(grants, x, 2 * n * (DEPTH_MAX as usize + 1))?;
+                    pending.insert(x, 2 * n * (DEPTH_MAX as usize + 1))?;
                     x = tree.parent(x);
                 }
             }

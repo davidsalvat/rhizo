@@ -800,7 +800,20 @@ which the D9 shortcut caught only for leaves.
 
 **Holds.**
 - A check outside a hold has the whole bound.
-- The kernel opens one hold for the promotions at a parent's end.
+- The kernel opens one hold for the promotions at a parent's end, and
+  checks them in the order of `ended.promoted`: the cells that fit under
+  their new parent first, as `Tree::end` leaves them, each child of a
+  cell that ended in the order of its parent's children, the parents in
+  the order they ended (the cell itself, then its descendants breadth
+  first). The first take the work. A promoted root with no handle end
+  in its subtree passes on its own (lemma 1): it costs nothing and is
+  never refused, however many there are
+  (`promotions_past_a_parents_children_are_checked_for_free`).
+- Those refused go in `Ended::refused`, which `Tree::end` reserves as
+  long as `promoted` before the tree changes. A cascade can promote more
+  cells than a cell can have children (two children with 513 to keep
+  each: 1,026), and toward the host there is no bound, so no fixed array
+  holds them (`more_promoted_than_a_parents_children`).
 - Each check of `copy_endpoints`, one per channel, still has its own
   bound, so a fork's copies are bounded per channel, not per fork.
 
