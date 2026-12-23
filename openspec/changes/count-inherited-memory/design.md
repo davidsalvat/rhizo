@@ -26,6 +26,8 @@ today, plus the pots.
 | Step | count | pot | `RESERVE` | free |
 |---|---|---|---|---|
 | Takes a frame | +1 | 0 | -1 | -1 |
+| Maps a 2 MiB page (below) | +513 | +1 | -512 | -512 |
+| Splits a shared one: the table | 0 | -1 | -1 | -1 |
 | Gives back a page nobody else maps | -1 | 0 | +1 | +1 |
 | Gives back a page another cell maps | -1 | -1 | 0 | 0 |
 | Writes a shared page: copy | 0 | -1 | -1 | -1 |
@@ -45,7 +47,8 @@ one. A copy of a cell past its limit is admitted for `U`.
 One frame per family member, the root table, is never shared; the fork
 steps above count it in `U` and take it from the child's limit.
 
-The pot is exact: it holds `n - 1` for each page. A member draws on it only
+The pot is exact: it holds `n - 1` for each page, and one table for each
+2 MiB page a cell maps whole. A member draws on it only
 for a page it shares, once: by copying it or by giving it back. So no
 member can use up what another needs, and nobody competes for frames that
 come back. There is no debt, claim or order between cells.
@@ -84,18 +87,60 @@ aside. Set again, its count is right, and only `rest(M)` is asked for: no
 too, and the host's fork of it asks for `U`. That is the one fork by the
 host that can newly be refused.
 
-**Split 2 MiB pages.** A write to a shared 2 MiB page splits it, and the
-whole page stays until its last 4 KiB piece is given back. A cell could
-keep one piece of each, count one frame and hold 512. So a cell with a
-limit does not split a page that is counted: `CopyFrames` refuses the
-split, and the page is copied whole, the fallback `Frames::split` has
-today. The pot has the 512 frames. A template's page is still split:
-nobody counts it, and the pieces written are counted. Cost: the first write
-of a fork with a limit to a 2 MiB page copies 2 MiB and not 4 KiB. Copies
-of templates and cells without a limit keep the split.
+**2 MiB pages come back in pieces.** Today a page that a write split stays
+whole until its last 4 KiB piece is given back. A cell could keep one piece
+of each, count one frame and hold 512. From this change on:
 
-If no 2 MiB run is free, the copy is 512 small pages and one page table,
-which is counted and refused at the limit.
+- All whole mappings of a page together are one reference to each of its
+  512 frames. How many they are is one number per 2 MiB block
+  (`Refs::split`, there today). A piece mapped on its own is one more
+  reference to its frame. `extra` counts both, two bytes a frame as today.
+- A frame is freed when its count goes, whoever else has other pieces. The
+  allocator's bitmap already takes back single frames of a block.
+- `Frames::split` turns the caller's whole mapping into 512 references. The
+  last whole mapping has nothing to change: its references become the
+  caller's.
+- The end of the last whole mapping walks the 512 counts, four at a time,
+  1,100 to 1,300 instructions. Each page's walk is one hold of the lock of the
+  counts, and the frames are freed after it.
+- Whether a whole page is shared no longer shows in its first frame alone.
+  So `share`, `try_share` and `is_shared` take the page's size.
+
+The table of steps then holds for pieces as for any 4 KiB page. `SPLIT`,
+`is_shared_beyond` and `free_many` go.
+
+**A 2 MiB page counts 513 frames**, from when it is mapped until it is
+given back: its own and the page table a split needs. That frame goes into
+the pot, also for a cell that never forked. A split takes it from there and
+leaves the count as it is. So a cell at its limit can always split, with or
+without a free 2 MiB block. Mapping 2 MiB in small pages costs 513 today,
+so what fits in a limit in small pages still fits. Neither a fork nor its
+source has anything to add, so a source at its limit is forked as today.
+Promotion takes the copy's 513 from the cell's limit and gives back the
+pieces and the table. A cell whose limit does not leave that keeps its
+pieces.
+
+A template's whole page counts for nobody. Its split counts a table and
+the piece written, from the copy's own limit.
+
+**Measured** with a throwaway kernel, instructions under `-icount`, AArch64
+and x86_64, writing one byte in each of the 25 large pages of a 50 MiB cell:
+
+| | copy's memory | writes | copy ends first | copy ends last |
+|---|---|---|---|---|
+| Split as today | 212 / 228 KiB | 111k / 100k | 824k / 759k | 848k / 780k |
+| Copied whole | 50.0 MiB | 8,224k / 6,596k | 16k / 24k | 28k / 30k |
+| Pieces | 212 / 228 KiB | 146k / 126k | 485k / 529k | 1,468k / 1,480k |
+
+The last holder of split pages pays more than today, as it frees each frame
+apart. That is about 50 instructions a frame.
+
+**65,536 references to a frame** are the most two bytes hold. `CELLS_MAX`
+is 65,536 and a cell's page tables hold a frame once, so the count is just
+enough today. `SPLIT` takes one value of it today, and at 65,536 references
+`share` panics the kernel. Without `SPLIT` one more fits. A split that would
+pass the count is refused, and the page copied whole. A larger `CELLS_MAX`
+needs wider counts (four bytes: 0.05 % of memory more) before it is raised.
 
 **Page tables** a fork shares are counted and copied like pages. A copy of
 one made for an unmap also goes through the pot; today it needs one frame
@@ -240,8 +285,11 @@ from a cell look alike.
   holder nobody counts left pages counted with no frame in the pot. At that
   cell's end they cannot be told from pages others share, and they would be
   taken from what a later fork put there.
-- **Splitting 2 MiB pages of a family.** Each way to count the pieces was
-  wrong once the other holder ended.
+- **Copying a family's 2 MiB pages whole.** Exact with today's counts, but a
+  fork that writes one byte in each page of 50 MiB takes 50 MiB (above).
+- **The table counted when a page becomes shared.** A fork shares page
+  tables in constant time. It does not know how many large pages are below
+  them, nor does a cell learn that the other holder of one ended.
 - **Counting a template's pages in every copy.** A module child would need
   a limit above the module's size.
 
@@ -254,6 +302,15 @@ step but in the middle of a copy, the subtree within its limit, `RESERVE`
 never above free memory, and no take or write within a limit was refused.
 Four rules taken out one at a time each broke it: the frame given back to
 the pot after a copy for nothing, children's templates as members, the
-first limit's marks, and members staying when their limit is removed. Page
-tables, 2 MiB pages, the KV index and file data were not in the model; the
-property test of task 1.1 has the first two.
+first limit's marks, and members staying when their limit is removed. The
+KV index and file data were not in the model.
+
+2 MiB pages and page tables have a model of their own, with the counts of
+D2 as the kernel will hold them and 8 pieces a page: 3,000 histories of 300
+steps, 119,074 forks and 4,004 splits, with templates, suspended members,
+children, promotion and a neighbour that takes everything nobody was
+promised. After every step the counts, the free frames, the pots and
+`RESERVE` matched the mappings, and no write failed for lack of a frame.
+775 splits were made by cells exactly at their limit, 11 of them with no
+whole block free. It does not have limits that change, cells without a
+limit or a snapshot dropped in the middle of a copy.

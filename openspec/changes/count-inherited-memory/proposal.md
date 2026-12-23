@@ -33,6 +33,9 @@ none. Two more gaps come from it or sit beside it:
   it (D1).
 - The frames for the copies such cells may still make are set aside at the
   fork, in a pot the family shares (D2).
+- The 4 KiB parts of a split 2 MiB page are freed one by one, so a cell
+  counts all it holds. A 2 MiB page counts the page table its split needs
+  (D2).
 - Pages of a root's template are the host's, as those of the page cache are the
   kernel's: a copy with a memory limit counts what it writes of them (D3).
 - A cell that asks for a child of itself gives it a limit of at least its
@@ -46,7 +49,7 @@ none. Two more gaps come from it or sit beside it:
 
 - `isolation`: a fork has its source's memory count; memory set aside is
   free memory.
-- `fork`: a fork with a memory limit copies a 2 MiB page whole.
+- `virtual-memory`: the parts of a split 2 MiB page come back one by one.
 
 ## Impact
 
@@ -57,9 +60,11 @@ none. Two more gaps come from it or sit beside it:
 - **Forks by the host** see no new refusal: a copy has its source's limit
   and is admitted in full today. The one exception is a fork of a cell that
   shares since a fork and whose limit the host then removed.
-- **A fork with a limit copies a shared 2 MiB page whole** on its first
-  write to it, and not 4 KiB. The cost is measured before the kernel's part
-  is written (task 1.2).
+- **A 2 MiB page counts 513 frames**, 0.2 % more than today. A cell with a
+  limit that fits 2 MiB pages to the last frame maps the last of them in
+  small pages.
+- **The end of the last holder of split 2 MiB pages** frees their frames one
+  by one and costs more than today; the other holders' ends cost less (D2).
 - **Copies of a template made of a child with a limit** count its pages, as
   forks do.
 - **Copies of templates and modules with a limit** count the template's

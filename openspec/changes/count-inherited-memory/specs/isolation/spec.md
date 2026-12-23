@@ -63,11 +63,16 @@ cell counts SHALL be refused with `ENOMEM`, and SHALL make nothing.
 ### Requirement: Writes to shared pages are set aside for
 A write by a cell with a memory limit to a page it shares since a fork
 SHALL succeed whatever memory other cells took, and SHALL NOT take memory
-set aside for a cell outside its family of forks.
+set aside for a cell outside its family of forks. A 2 MiB page SHALL count
+in a cell's memory with the page table that splitting it needs.
 
 #### Scenario: A forked cell beside a full machine
 - **WHEN** a reserved root of 32 MiB holding 24 MiB is forked, a cell without a limit takes memory until refused, and the root and its fork each write every page of the 24 MiB
 - **THEN** every write succeeds, and another reserved root still takes all of its limit
+
+#### Scenario: At its limit, no 2 MiB block free
+- **WHEN** a reserved root holding 2 MiB pages is at its limit and forked, no 2 MiB block is free, and the root and its fork each write one byte in each page
+- **THEN** every write succeeds, and both still count their limit
 
 ### Requirement: Resume within the memory set aside
 A suspended cell with a memory limit SHALL be resumed within what was set
