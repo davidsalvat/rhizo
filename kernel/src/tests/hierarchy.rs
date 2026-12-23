@@ -13,6 +13,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_reserved_root_keeps_its_memory),
     ktest_case!(kernel_endpoint_requests),
     ktest_case!(children_from_inside),
+    ktest_case!(a_revoked_handle_reaches_no_other_cell),
     ktest_case!(fork_bomb_from_inside),
     ktest_case!(child_cannot_escape),
     ktest_case!(image_cache_untouched_by_cells),
@@ -458,6 +459,46 @@ fn spawns() {
         assert_eq!(ended(&host, cell), (Ending::Killed, "idle\n".into()));
     }
     assert!(host.drop_template(template));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-hierarchy`, "Revocation": a control handle on a template,
+/// revoked, stays refused (`EACCES`) once the host grants another cell a
+/// handle on another template, whose grant takes the revoked one's number:
+/// the first holder never gets a copy of that template.
+fn a_revoked_handle_reaches_no_other_cell() {
+    use rhizo_control::cell::kernel;
+    let control = rhizo_cap::Rights::CONTROL;
+    let mut host = Host::new();
+    let asker = spawn(&mut host, "asker", &[b"stale"]);
+    assert!(
+        host.set_limits(asker, quota(48), 5),
+        "a budget for children"
+    );
+    host.grant_kernel(asker, kernel::ALL)
+        .expect("kernel endpoint");
+    let other = idle(&mut host);
+    let templates = [idle(&mut host), idle(&mut host)];
+    for t in templates {
+        assert!(host.freeze(t));
+    }
+    let g = host
+        .grant(Actor::Host, asker, templates[0], control, b"tpl")
+        .expect("a control handle");
+    host.revoke(Actor::Host, g).expect("revoked");
+    let reused = host
+        .grant(Actor::Host, other, templates[1], control, b"tpl")
+        .expect("a control handle");
+    assert_eq!(reused, g, "the revoked grant's number, taken again");
+    host.run(|h| h.finished(asker).is_some());
+    assert_eq!(
+        ended(&host, asker),
+        (Ending::Exit(0), "kernel 0\ntemplate 13\n".into())
+    );
+    assert!(host.kill(other));
+    for t in templates {
+        assert!(host.drop_template(t));
+    }
     assert!(host.tree().is_empty());
 }
 
