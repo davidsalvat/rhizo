@@ -40,6 +40,8 @@ pub struct State {
     /// Each answered request's first message, cache key, and whether it
     /// wrote and read a prefix.
     log: Vec<(String, String, bool, bool)>,
+    /// The next requests are answered with these statuses instead.
+    pub failing: Vec<u16>,
 }
 
 /// Starts the fake on a free port of `addr` for `model`, taking API key
@@ -136,6 +138,9 @@ impl State {
         self.auth.push(auth.clone());
         if auth != format!("Bearer {}", self.key) {
             return (401, json!({"error": "bad key"}));
+        }
+        if !self.failing.is_empty() {
+            return (self.failing.remove(0), json!({"error": "a test asked"}));
         }
         let Ok(request) = serde_json::from_slice::<Value>(body) else {
             return (400, json!({"error": "not JSON"}));
