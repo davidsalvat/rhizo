@@ -1,0 +1,138 @@
+# Design: lists in parts
+
+## Context
+
+- A frame's payload is at most 1 MiB (`MAX_PAYLOAD`). A reply past it goes
+  out as a refusal.
+- The host numbers cells from a counter that only rises in a boot. The
+  kernel's table keeps them in that order, and a number is never used
+  again. Grants and approvals are numbered from counters of their own.
+- A scoped client gets `list` of its subtree through the same reply.
+
+Sizes, from the encoding (the reply itself takes 13 bytes):
+
+| Reply | Smallest row | Largest row | Rows of the largest in 1 MiB |
+|---|---|---|---|
+| `list` | 20 (ended), 53 (running) | 10,898 | 96 |
+| `grants` | 24 | 92 | 11,397 |
+| `approvals` | 21 | 857 | 1,223 |
+| `modules` | 81 | 209, and 4 for each child | see D5 |
+
+## D1. The request and the reply
+
+- `after { from, request }` wraps one of `list`, `grants` and `approvals`,
+  as `scoped` wraps a request: only rows numbered above `from` are wanted,
+  in rising order. The kernel refuses it around any other request, and
+  `scoped` may hold it (never the reverse).
+- The reply is the body of the request it wraps, in a
+  `part { next, end, body }`. The kernel stops before the row that would
+  pass 64 KiB of rows, and after examining 8,192 entries (D4). The largest
+  row is far below 64 KiB, which a compile-time check keeps true, so a part
+  always gets further than the one before.
+- `next` is the number of the last entry examined, which the next request
+  gives as `from`. A scoped part can hold no row and still go on.
+- `end` is the highest number there is when the part is made, or 0 when
+  this part examined every entry.
+- The host keeps the smallest `end` other than 0 it got, which is that of
+  the first part once module children are entered (D4), and stops at a part with
+  `end` 0 or whose `next` is at or past the `end` it kept. Cells that start
+  faster than the host reads so never make a listing endless.
+- **Why not one long reply of several frames?** The kernel would hold the
+  whole list, or its loop, until the last frame left. A part is a request
+  like any other, so others are served between two.
+- **Why 64 KiB?** It holds 1,236 plain cells, so a small host's `ps` stays
+  one round trip and 65,536 cells take 54. It also bounds how long a part
+  keeps the kernel (D4) and the serial line.
+
+## D2. What a listing shows
+
+- A cell appears at most once: numbers rise from part to part and are
+  never used again.
+- A cell that is there from the first part to the last appears: its number
+  does not change, so the part that passes it holds it.
+- A cell that starts meanwhile may appear, and one that ends may appear as
+  running, ended or not at all. Each row is true when its part was made.
+- Module children enter the host's table when the host asks for a list, at
+  its end (D4). One that was there before the listing but not yet entered
+  gets its number before the first row is sent, so the listing reaches it.
+
+## D3. `ps --tree`
+
+- The host collects every part, then draws the tree.
+- Between two parts a cell can move, so the rows can name a parent that is
+  missing or, after two moves, name each other as parents. Today's drawing
+  starts from the roots, and would leave such a pair out. It prints a row
+  no root leads to at the top level, once.
+- `ps` stays a list of what was seen, not a snapshot of one instant. An
+  exact one would need the kernel to stop every cell for the whole listing.
+
+## D4. What a part costs the kernel
+
+Today each row finds the host's numbers of its parent and root by walking
+the table of cells, so a list of `n` cells takes `n * n` steps. Entering
+module children does the same, and a scoped list walks the table for each
+cell once more.
+
+**No table of every cell.** A sorted table from kernel cell to host number
+would take 8 bytes a cell, 512 KiB at 65,536 cells, for each part, and `ps`
+is what an operator runs when memory is short. Two ways without it do not
+work: a tree node has no room for the host's number (it fills its 64 bytes,
+`cell.idle_bytes`), and the host's table is not in the order of kernel
+cells, since module children enter it late.
+
+**One pass for what the part names.**
+- The part starts at `from` by binary search, since the table is in number
+  order.
+- It writes its rows with the kernel's identifiers of parent and root, and
+  collects those: at most two a row, 2,472 in all. Sorted, they take 20 KiB
+  with their numbers, whatever the number of cells.
+- One pass over the table then finds the number of each.
+- **Entering module children** uses the same pass. Kernel identifiers only
+  rise and the tree is in their order, so the kernel remembers the highest
+  it has looked at and considers only the module children after it. It
+  looks them up 2,472 at a time and enters those the table does not have.
+- The rows and the lookup are reserved before they are filled. If they
+  cannot be, the request is refused `no memory`; it never panics.
+
+**Time expected at 65,536 cells**, counted from the steps, not measured:
+
+| Work of one part | Steps |
+|---|---|
+| One pass over the table, each cell sought among 2,472 | about 0.8 million |
+| Roots of 1,236 rows at the deepest level (16), by binary search | about 0.3 million |
+| Scoped: 8,192 entries examined, each at the deepest level | about 2.2 million more |
+
+At 1 to 3 ns a step that is 1 to 4 ms a part, and up to 10 ms scoped at the
+worst. A first part takes one more pass for every 2,472 new module
+children, so it enters at most 8,192 of them. While more are left, it
+sends no row, with `next` 0 and `end` the highest 32-bit number, and the
+host asks again from 0. Making 8,192 cells takes far longer than a part, so
+this ends. The bound is **10 ms for one part**: the benchmark measures a
+part with as many cells as the VM holds, plain and scoped, and gives the
+figure for 65,536 from it. Above 10 ms the lookup changes before the code
+goes in.
+
+## D5. The other replies that grow
+
+- **`module request`** forgets the lockfiles it replies with, so it needs
+  no `after`: the kernel gives those that fit and keeps the others for the
+  next request. Fixed on its own, without a protocol change.
+- **`modules`**: the operator alone loads modules, and 65,536 children take
+  256 KiB of it, which leaves room for over 3,700 modules. Kept in one
+  frame. A `CELLS_MAX` of 262,000 would fill the
+  frame with children alone, so well before that it would need parts too.
+- **`cells`** (the replies of `fork`, `resume --tree` and others) takes 4
+  bytes a cell: 65,536 fit, and up to 262,000 would.
+
+## Versions
+
+- The host uses parts only with a kernel that says the new version in its
+  hello. With one before, it sends today's `list`, `grants` and
+  `approvals`, whose replies a full frame still refuses.
+- A client of the version before, on a new kernel, gets today's replies.
+
+## Risks
+
+- `rhizo ps` on a host with many cells takes several round trips, each the
+  time of a request. 65,536 plain cells take 54 parts. The benchmark of D4
+  records the whole listing too.

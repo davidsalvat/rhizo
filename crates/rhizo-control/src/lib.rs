@@ -68,6 +68,9 @@ pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 pub const HEADER_LEN: usize = 12;
 /// Largest payload a frame may carry.
 pub const MAX_PAYLOAD: usize = 1 << 20;
+/// Most bytes one [`Message::Output`] carries: what fits [`MAX_PAYLOAD`]
+/// after its cell and length.
+pub const MAX_OUTPUT: usize = MAX_PAYLOAD - 8;
 /// Most bytes one `input` request may carry: what a cell's standard input
 /// holds (a pipe of 64 KiB), so an accepted request always fits an empty
 /// one.
@@ -2043,6 +2046,9 @@ impl Message {
 
     /// The frame of this message in `version` (a relay keeps the version
     /// it read: a kernel of [`PREVIOUS`] sends nothing [`VERSION`] added).
+    /// One that does not fit a frame goes out as a refusal: past
+    /// [`MAX_PAYLOAD`] the host reads the payload as text, and what a cell
+    /// put in it as frames.
     pub fn encode_as(&self, version: u8, id: u32) -> Vec<u8> {
         let mut w = Writer::default();
         let kind = match self {
@@ -2180,6 +2186,18 @@ impl Message {
                 kind::AUDIT
             }
         };
+        if w.0.len() > MAX_PAYLOAD {
+            let ns = match self {
+                Message::Done { ns, .. } | Message::Failed { ns, .. } => *ns,
+                _ => 0,
+            };
+            return Message::Failed {
+                ns,
+                error: Error::TooLarge,
+                message: b"the reply does not fit a frame".to_vec(),
+            }
+            .encode_as(version, id);
+        }
         encode_frame_as(version, kind, id, &w.0)
     }
 

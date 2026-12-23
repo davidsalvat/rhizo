@@ -233,9 +233,37 @@ pub(crate) fn skip_inode(r: &mut Reader) -> core::result::Result<(), DecodeError
     Ok(())
 }
 
+/// Where an encoding goes: bytes, or only their count
+/// ([`Tables::encoded_len`]): one encoder for both.
+trait Sink {
+    fn push(&mut self, byte: u8);
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+}
+
+impl Sink for Vec<u8> {
+    fn push(&mut self, byte: u8) {
+        Vec::push(self, byte);
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Vec::extend_from_slice(self, bytes);
+    }
+}
+
+/// Counts the bytes an encoding writes.
+struct Count(usize);
+
+impl Sink for Count {
+    fn push(&mut self, _: u8) {
+        self.0 += 1;
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.0 += bytes.len();
+    }
+}
+
 /// Appends a directory's entries, each child numbered by `number`.
 fn encode_entries<'a>(
-    out: &mut Vec<u8>,
+    out: &mut impl Sink,
     entries: impl Iterator<Item = (&'a Vec<u8>, &'a Ino)> + Clone,
     number: &dyn Fn(Ino) -> Ino,
 ) {
@@ -248,7 +276,7 @@ fn encode_entries<'a>(
 }
 
 /// Appends an inode other than a directory: its kind, links and contents.
-fn encode_node(out: &mut Vec<u8>, links: u32, node: &Node) {
+fn encode_node(out: &mut impl Sink, links: u32, node: &Node) {
     match node {
         Node::Dir { .. } => unreachable!("directories are encoded with their entries"),
         Node::Stored(_) => unreachable!("no cell owns a volume on disk"),
@@ -295,6 +323,20 @@ type Owned = (Ino, Vec<Option<Arc<Inode>>>, Ino);
 impl Tables {
     /// Appends the encoding of this file system to `out`.
     pub fn encode(&self, out: &mut Vec<u8>) {
+        self.encode_to(out);
+    }
+
+    /// The length of [`encode`](Self::encode)'s bytes, so that a snapshot
+    /// is allocated once, with room for them, before they are written. A
+    /// volume the cell owns may change before they are: the bytes written
+    /// then tell their own length.
+    pub fn encoded_len(&self) -> usize {
+        let mut count = Count(0);
+        self.encode_to(&mut count);
+        count.0
+    }
+
+    fn encode_to(&self, out: &mut impl Sink) {
         // The trees of the volumes this cell owns, each taken whole under
         // its lock, and the number its first inode takes after the cell's.
         let mut owned: Vec<Owned> = Vec::new();

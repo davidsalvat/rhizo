@@ -317,7 +317,12 @@ impl GangCell {
         }
         if let Some(addr) = fault.write_denied()
             && sharing(live.shares, || {
-                resolve_write(&pt, &mut CellTlb::new(Some((gang, cpu))), addr)
+                resolve_write(
+                    &pt,
+                    &mut CellTlb::new(Some((gang, cpu))),
+                    &live.frames,
+                    addr,
+                )
             })
         {
             return After::Resume;
@@ -333,7 +338,12 @@ impl GangCell {
         if let Some(addr) = fault.write_denied()
             && !writes_own_code(&pt, pc, addr)
             && sharing(live.shares, || {
-                resolve_write_wx(&pt, &mut CellTlb::new(Some((gang, cpu))), addr)
+                resolve_write_wx(
+                    &pt,
+                    &mut CellTlb::new(Some((gang, cpu))),
+                    &live.frames,
+                    addr,
+                )
             })
         {
             return After::Resume;
