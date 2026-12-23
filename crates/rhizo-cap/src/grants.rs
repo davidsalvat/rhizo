@@ -1511,11 +1511,6 @@ impl<'t, S: Shape<'t>> Flows<'_, S> {
             self.next(x, from.is_some(), &mut |y| visit(&mut order, y))?;
             i += 1;
         }
-        // Cleared for the next walk, at the cost of this one.
-        for &y in &order {
-            let at = self.tree.place(y);
-            seen[at / 64] &= !(1 << (at % 64));
-        }
         Ok(order)
     }
 }

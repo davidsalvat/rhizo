@@ -1577,6 +1577,10 @@ proptest! {
         steps in prop::collection::vec(arb_op(), 1..60),
     ) {
         let mut w = world_state();
+        // Past 64 places, so the walk's marks take more than one word.
+        for id in 1_000_000..1_000_080 {
+            w.tree.add_root(id, spec(limits(MIB, 0)), 0).unwrap();
+        }
         for op in &steps {
             let _ = apply(&mut w, op);
         }
