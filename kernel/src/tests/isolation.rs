@@ -30,11 +30,12 @@ fn cell_cannot_write_kernel_memory() {
 
 /// On x86_64 a cell finds the same selectors of privilege 3 (`cs` 0x33,
 /// `ss` 0x2b) however the kernel came back to it: by `SYSRET` after a
-/// system call or by `IRETQ` after a fault. On AArch64 there is nothing to
-/// see.
+/// system call or by `IRETQ` after a signal handler (`sigframes
+/// selectors` says why that return is by `IRETQ`). On AArch64 there is
+/// nothing to see.
 fn a_cell_keeps_its_own_selectors() {
     let want = if cfg!(target_arch = "x86_64") {
-        "system call: cs 0x33 ss 0x2b\npage fault: cs 0x33 ss 0x2b\n"
+        "system call: cs 0x33 ss 0x2b\nsignal return: cs 0x33 ss 0x2b\n"
     } else {
         ""
     };
