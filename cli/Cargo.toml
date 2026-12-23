@@ -65,6 +65,10 @@ ureq = { version = "3.6", default-features = false, features = ["rustls-no-provi
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 sha2 = "0.11"
+# The index's pages, read into the fields the proxy uses instead of a tree
+# of every value a hostile page holds (change `bound-package-proxy`); MIT OR
+# Apache-2.0, in the tree already beneath `serde_json`.
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 proptest = "1"

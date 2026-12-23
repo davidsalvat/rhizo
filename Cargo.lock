@@ -677,6 +677,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "scrypt",
+ "serde",
  "serde_json",
  "sha2",
  "ureq",

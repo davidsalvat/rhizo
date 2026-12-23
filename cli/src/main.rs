@@ -956,7 +956,8 @@ pub(crate) fn receive(
 ) -> Result<(Vec<u8>, Reply), String> {
     let transfer = xtask::control::Transfer::new(Vmm::parse(&client.info.vmm)?)?;
     let host = transfer.host;
-    let received = transfer.receive();
+    // A snapshot is made whole in the VM's memory before it is sent.
+    let received = transfer.receive(u64::from(client.info.memory_mib) << 20);
     let reply = client.call(&request(host))?;
     let bytes = received.join().map_err(|_| "the transfer panicked")??;
     let sent = match reply.body {
