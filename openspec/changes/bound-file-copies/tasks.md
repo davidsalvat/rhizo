@@ -11,10 +11,13 @@ proposal gives; the pull request shows both results.
 - [ ] 1.4 In-kernel, on 4 CPUs: copies that change a large directory at once leave the kernel's reserve untouched, and a copy with no memory left ends and gives everything back. Verify `cargo xtask test --only ktest-smp` on both architectures
 - [ ] 1.5 `cargo xtask bench --icount-only` on both architectures: no gated count beyond its threshold, and the table of D4 again with the final code, the tables' check and the counting included; open, create and unlink do not rise
 
+- [x] 1.6 A cell's tables are counted for it, and what its limit has set aside covers them (D2). Verify in-kernel `a_reserved_cell_changes_shared_files_beside_a_hog`, a limited cell beside the copies of 1.3, and `reserved_probe_beside_an_unlimited_hog`, on 1 and 4 CPUs on both architectures
+
 ## 2. The host and live views
 
 - [ ] 2.1 The host's operations ask (D3). Verify an in-kernel test that puts a file and a handle into copies until refused, on both architectures
-- [ ] 2.2 A live view's tables and directories (D3). Verify a host test with a lock that fails if memory is asked for while it is held, and an in-kernel test of copies that end while a view is shared, on both architectures
+- [ ] 2.2 A source's own copies (a directory, a block list, a pipe) are counted for it while a copy of it holds the old ones, or left to D7 of `count-inherited-memory`, whichever is in main first. Verify an in-kernel test of a limited source, forked, beside a cell that took every frame it could
+- [ ] 2.3 A live view's tables and directories (D3). Verify a host test with a lock that fails if memory is asked for while it is held, and an in-kernel test of copies that end while a view is shared, on both architectures
 
 ## 3. Cheaper copies
 

@@ -33,14 +33,26 @@ gives the room and runs the operation again. A count of 1 is stable: only
 this cell can raise it.
 
 **The tables** are asked for before the call runs, in the calls that change
-files or descriptors. A cell that shares its tables with no fork pays for one
-test of a flag.
+files or descriptors. One list in the dispatch of system calls names them
+(`Abi::handle`); any other call pays nothing, and on tables of its own one of
+the list pays for one test of a flag. Every spawned cell starts on the tables
+of one common empty file system, so this matters to all cells, not to forks
+alone. A call missing from the list would copy tables unasked: debug builds,
+which the in-kernel tests are, stop there.
 
 **Asked and held.** Several CPUs could each be told yes for the same memory.
 So what is granted is set aside in `RESERVE` in the same hold of the
 allocator's lock that checks it, and released once the operation is over. In
-between the memory is counted twice, set aside and taken. Another cell may be
-refused for that moment; the kernel's reserve is never spent.
+between, each frame the kernel heap takes on that CPU leaves what is held, so
+it is not counted twice. The kernel's reserve is never spent.
+
+**What others see.** While a copy is being made, a page fault or a call of
+another cell can be refused for memory that is promised and not taken yet. A
+fault without memory ends its cell, as on any full machine. The promise is
+for memory the copy takes within the same call. What it asked too much, by
+frames the heap had free, comes back when the call ends. The alternative is to
+let the fault have the frame, and the copy would then take the kernel's
+reserve.
 
 **It ends.** An operation on the cell's own files runs at most twice. The
 first run names everything it would copy, the cell is locked in between, and
@@ -90,8 +102,21 @@ inherits is not counted for it today.
 - The source has counted its names already. When it copies a directory a
   fork still holds, the kernel is asked for the memory and nothing more is
   counted.
-- Tables, block lists, pipes and `epoll` lists are asked for and not
-  counted, as today.
+- The tables a cell makes its own are counted for it: their whole size for a
+  copy, and for a source only what they grew since it last counted them, as
+  the old ones stay with its copies.
+- A restored cell's tables are counted at its restore, in place or from
+  bytes, as if it had just made them its own; one that got the shared base
+  back is charged when it first changes them, as any other. This holds once
+  both this change and `resumed-files` are in main.
+- What a cell with a memory limit counts is set aside for it already, so it is
+  not asked of the kernel. A limited cell, however full the machine, can
+  change what it inherited as long as its limit has room: 66 KB of tables at
+  most, and the names of the directory. Its limit then has that much less. It
+  is not refused memory it was promised later, because the same frames are no
+  longer promised.
+- Block lists, pipes and `epoll` lists are asked for and not counted, as
+  today.
 
 **Known gap** (accepted by the coordinator until then). Until file data goes
 through the family's pot (D7 of `count-inherited-memory`), the source's copy
