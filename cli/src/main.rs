@@ -203,9 +203,9 @@ fn main() -> ExitCode {
                     println!(
                         "{n:>6} {:>6}  {} {} as `{}`, egress {}",
                         a.cell,
-                        String::from_utf8_lossy(&a.module),
-                        String::from_utf8_lossy(&a.version),
-                        String::from_utf8_lossy(&a.label),
+                        shown(&a.module),
+                        shown(&a.version),
+                        shown(&a.label),
                         tree::show_egress(&a.egress)
                     );
                 }
@@ -336,7 +336,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("rhizo: {e}");
+            eprintln!("rhizo: {}", shown_lines(e.as_bytes()));
             ExitCode::FAILURE
         }
     }
@@ -453,7 +453,7 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
     if up.accelerator.is_some()
         && let Err(e) = register_fake(dir)
     {
-        eprintln!("rhizo: {e}");
+        eprintln!("rhizo: {}", shown_lines(e.as_bytes()));
     }
     println!(
         "rhizo is up: {} ({}), {} MiB, {} CPU{}, kernel answering {} ms after launch; \
@@ -536,7 +536,7 @@ fn accel_ls(dir: &Dir) -> Result<(), String> {
         println!(
             "accelerator {} `{}`: {} model{}, {} device memory, {}% of its time, {} sessions",
             a.id,
-            String::from_utf8_lossy(&a.name),
+            shown(&a.name),
             a.models,
             if a.models == 1 { "" } else { "s" },
             bytes_text(b.mem),
@@ -1116,12 +1116,36 @@ fn grant_text(row: &rhizo_control::GrantInfo) -> String {
         rhizo_control::Held::Endpoint(e) => (format!("channel {} end {}", e >> 1, e & 1), "chan"),
         rhizo_control::Held::Accel(a) => (format!("accelerator {a}"), "accel"),
     };
-    let label = String::from_utf8_lossy(&row.label);
+    let label = shown(&row.label);
     let at = match label.is_empty() {
         true => "(no label)".to_string(),
         false => format!("/run/rhizo/{dir}/{label}"),
     };
     format!("{what} [{}] as {at}", rights.join(","))
+}
+
+/// Text a cell or a module chose, for the operator's terminal: characters
+/// that move the cursor, colour the text or change its order are written as
+/// `\u{...}`, so that no name or line passes for another.
+pub(crate) fn shown(text: &[u8]) -> String {
+    let mut out = String::new();
+    for c in String::from_utf8_lossy(text).chars() {
+        let order = matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        if (c.is_control() && c != '\t') || order {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `text` with each of its lines as [`shown`].
+pub(crate) fn shown_lines(text: &[u8]) -> String {
+    let lines = text.split(|&b| b == b'\n');
+    let lines = lines.map(|l| shown(l.strip_suffix(b"\r").unwrap_or(l)));
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 fn refusal(error: rhizo_control::Error, message: &[u8]) -> String {
@@ -1172,12 +1196,7 @@ fn cmd_ps(dir: &Dir, as_tree: bool) -> Result<(), String> {
     }
     println!("{:<6} {:<22} IMAGE", "ID", "STATE");
     for c in cells {
-        println!(
-            "{:<6} {:<22} {}",
-            c.id,
-            describe(c.state),
-            String::from_utf8_lossy(&c.image)
-        );
+        println!("{:<6} {:<22} {}", c.id, describe(c.state), shown(&c.image));
     }
     println!("({} cells, listed in {})", cells.len(), reply.timing());
     Ok(())
@@ -1328,6 +1347,26 @@ fn cmd_stats(dir: &Dir) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// What moves the cursor, colours or reorders text is written out, from
+    /// ESC to C1 controls and bidirectional overrides; the rest stays.
+    #[test]
+    fn shown_text_only_prints() {
+        let shown = |b: &[u8]| super::shown(b);
+        assert_eq!(shown("a\tñ 猫 -_".as_bytes()), "a\tñ 猫 -_");
+        assert_eq!(shown(b"\x1b[2K\x07\x7f"), r"\u{1b}[2K\u{7}\u{7f}");
+        assert_eq!(shown("\u{9b}1A\u{85}".as_bytes()), r"\u{9b}1A\u{85}");
+        assert_eq!(shown(b"good\rbad\n"), r"good\u{d}bad\u{a}");
+        let turned = "\u{202e}txt\u{2066}\u{200f}\u{61c}";
+        assert_eq!(
+            shown(turned.as_bytes()),
+            r"\u{202e}txt\u{2066}\u{200f}\u{61c}"
+        );
+        assert_eq!(shown(b"\x9b\xff!"), "\u{fffd}\u{fffd}!");
+        assert_eq!(
+            super::shown_lines(b"one\r\ntwo\x1bc\rx\n"),
+            "one\ntwo\\u{1b}c\\u{d}x\n"
+        );
+    }
     /// `rhizo load` finds a diff's bases among regular snapshot files only,
     /// never waiting on a FIFO beside them, and `rhizo save --since`
     /// knows its base however the two files are named (change
