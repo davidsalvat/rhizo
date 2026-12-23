@@ -11,7 +11,7 @@ use crate::sync::Global;
 use alloc::format;
 use alloc::string::String;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use rhizo_hal::ConsoleWriter;
 use rhizo_mm::frames::BLOCK_FRAMES;
 use rhizo_virtio::balloon::{self, REPORT_MAX, VirtioBalloon};
@@ -25,6 +25,57 @@ static DEVICE: Global<Option<Device>> = Global::new(None);
 static PRESENT: AtomicBool = AtomicBool::new(false);
 /// Whether a CPU is reporting: another skips its report rather than wait.
 static REPORTING: AtomicBool = AtomicBool::new(false);
+
+// DIAGNOSTIC ONLY (branch diag-ir, never merged): blocks reported on the
+// running path and on the idle path, blocks reported a second time (so
+// taken and freed again in between), and one bit per block reported.
+static DIAG_RUNNING: AtomicUsize = AtomicUsize::new(0);
+static DIAG_IDLE: AtomicUsize = AtomicUsize::new(0);
+static DIAG_AGAIN: AtomicUsize = AtomicUsize::new(0);
+static DIAG_ON_RUNNING: AtomicBool = AtomicBool::new(false);
+static DIAG_BITS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
+fn diag_note(blocks: &[u64]) {
+    let running = DIAG_ON_RUNNING.load(Ordering::Relaxed);
+    let c = if running { &DIAG_RUNNING } else { &DIAG_IDLE };
+    c.fetch_add(blocks.len(), Ordering::Relaxed);
+    for &at in blocks {
+        let b = (at / (BLOCK_FRAMES as u64 * 4096)) as usize;
+        if let Some(w) = DIAG_BITS.get(b / 64)
+            && w.fetch_or(1 << (b % 64), Ordering::Relaxed) & (1 << (b % 64)) != 0
+        {
+            DIAG_AGAIN.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// DIAGNOSTIC ONLY: `(running, idle, again, in_use)`, `in_use` the blocks
+/// reported once that hold an allocated frame now.
+pub fn diag() -> [usize; 4] {
+    let in_use = memory::with_frames(|f| {
+        let mut n = 0;
+        for (wi, w) in DIAG_BITS.iter().enumerate() {
+            let mut bits = w.load(Ordering::Relaxed);
+            while bits != 0 {
+                let b = wi * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let base = (b * BLOCK_FRAMES) as u64 * 4096;
+                if (0..BLOCK_FRAMES as u64).any(|i| f.is_allocated(base + i * 4096)) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    })
+    .unwrap_or(0);
+    [
+        DIAG_RUNNING.load(Ordering::Relaxed),
+        DIAG_IDLE.load(Ordering::Relaxed),
+        DIAG_AGAIN.load(Ordering::Relaxed),
+        in_use,
+    ]
+}
+
 
 /// Frames freed since the last report that start one: 16 MiB.
 const THRESHOLD: usize = (16 << 20) / rhizo_mm::FRAME_SIZE as usize;
@@ -80,7 +131,9 @@ pub fn report_if_due() {
     if PRESENT.load(Ordering::Relaxed)
         && memory::with_frames(|f| f.freed_since_report() >= THRESHOLD).unwrap_or(false)
     {
+        DIAG_ON_RUNNING.store(true, Ordering::Relaxed);
         reports(true);
+        DIAG_ON_RUNNING.store(false, Ordering::Relaxed);
     }
 }
 
@@ -126,6 +179,7 @@ fn reports(aged: bool) -> usize {
             ));
             break;
         }
+        diag_note(&blocks[..n]);
         give_back(&blocks[..n]);
         total += n;
     }

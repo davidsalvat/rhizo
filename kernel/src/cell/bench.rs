@@ -54,7 +54,10 @@ pub fn bench(console: &mut impl Console) {
     }
     // The packages' kernel measures numpy only (its VM has the memory).
     if cfg!(feature = "packages") {
-        let _ = match numpy() {
+        bdiag(console, "before-numpy");
+        let numpy = numpy();
+        bdiag(console, "after-numpy");
+        let _ = match numpy {
             Some((cold, warm)) => writeln!(
                 rhizo_hal::ConsoleWriter(console),
                 "rhizo-numpy cold_ns={cold} warm_ns={warm}"
@@ -303,7 +306,10 @@ fn benchmarks(console: &mut impl Console) {
             "rhizo-cpython cold_ns={cold} warm_ns={warm}"
         );
     }
-    match agent_figures() {
+    bdiag(console, "before-agent");
+    let agent = agent_figures();
+    bdiag(console, "after-agent");
+    match agent {
         Ok([turn, model, suspend_resume, fork]) => {
             let _ = writeln!(
                 rhizo_hal::ConsoleWriter(console),
@@ -464,4 +470,15 @@ fn robust(samples: &mut [u64]) -> u64 {
         })
         .min()
         .unwrap_or(0)
+}
+
+/// DIAGNOSTIC ONLY (branch diag-ir): the balloon's counts.
+fn bdiag(console: &mut impl Console, at: &str) {
+    use core::fmt::Write;
+    let [running, idle, again, in_use] = crate::balloon::diag();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-bdiag at={at} running={running} idle={idle} again={again} in_use={in_use} t_ms={}",
+        crate::cell::now_ns() / 1_000_000
+    );
 }
