@@ -3,7 +3,6 @@
 //! dependency. It speaks plain `http://` only, to a local engine or a
 //! local TLS-terminating proxy; HTTPS is left to a later change.
 
-use rhizo_accel::frame::Failure;
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -21,18 +20,20 @@ pub fn address(url: &str) -> Result<String, String> {
         .to_string())
 }
 
+/// Why a request got no JSON answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// The server answered with this status, not 200.
+    Status(u16),
+    /// It could not be reached, or its answer read.
+    NoAnswer,
+}
+
 /// POSTs `body` as JSON to `path` on `address`, with `bearer` as its
-/// `Authorization`; the reply's JSON body. An unreachable or failing
-/// server is [`Failure::DeviceLost`]; a request it refuses (4xx),
-/// [`Failure::Refused`].
-pub fn post(
-    address: &str,
-    path: &str,
-    bearer: Option<&str>,
-    body: &Value,
-) -> Result<Value, Failure> {
+/// `Authorization`; the reply's JSON body.
+pub fn post(address: &str, path: &str, bearer: Option<&str>, body: &Value) -> Result<Value, Error> {
     let body = body.to_string();
-    let mut stream = TcpStream::connect(address).map_err(|_| Failure::DeviceLost)?;
+    let mut stream = TcpStream::connect(address).map_err(|_| Error::NoAnswer)?;
     let _ = stream.set_read_timeout(Some(TIMEOUT));
     let auth = bearer.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
     let request = format!(
@@ -42,16 +43,15 @@ pub fn post(
     );
     stream
         .write_all(request.as_bytes())
-        .map_err(|_| Failure::DeviceLost)?;
+        .map_err(|_| Error::NoAnswer)?;
     let mut reply = Vec::new();
     stream
         .read_to_end(&mut reply)
-        .map_err(|_| Failure::DeviceLost)?;
-    let (status, body) = response(&reply).ok_or(Failure::DeviceLost)?;
+        .map_err(|_| Error::NoAnswer)?;
+    let (status, body) = response(&reply).ok_or(Error::NoAnswer)?;
     match status {
-        200 => serde_json::from_slice(body).map_err(|_| Failure::DeviceLost),
-        400..=499 => Err(Failure::Refused),
-        _ => Err(Failure::DeviceLost),
+        200 => serde_json::from_slice(body).map_err(|_| Error::NoAnswer),
+        _ => Err(Error::Status(status)),
     }
 }
 

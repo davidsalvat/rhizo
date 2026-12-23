@@ -45,8 +45,13 @@ fn append(session: u32, tokens: &[u32]) -> Request {
 }
 
 fn generate(session: u32, max: u32) -> Request {
+    turn(session, &[], max)
+}
+
+fn turn(session: u32, tokens: &[u32], max: u32) -> Request {
     Request::Generate {
         session,
+        tokens: tokens.to_vec(),
         params: greedy(max),
     }
 }
@@ -579,6 +584,34 @@ fn accel_llama_server_reuses_its_prompt_cache() {
         broker.handle(at(1), generate(s, 1)),
         failed(s, Failure::DeviceLost)
     );
+}
+
+/// Design D5 of `broker-provider-calls`: a turn past the session's budget
+/// or the device's memory leaves nothing, its tokens among it, and the
+/// next turn goes on from the context before it.
+#[test]
+fn accel_a_failed_turn_leaves_nothing() {
+    let kv = FAKE_KV_BYTES as u64;
+    let mut expected = FakeAccelerator::new(vec![fake_model()], 1 << 20);
+    let e = expected.open(fake_model()).unwrap();
+    expected.append(e, &[1, 2]).unwrap();
+    let want = expected.turn(e, &[3], 4).unwrap();
+    // 16 tokens of budget on a large device, then of device memory.
+    let budget = Budget {
+        mem: 16 * kv,
+        ..BIG
+    };
+    for (device, budget, failure) in [
+        (1 << 20, budget, Failure::OverBudget),
+        (16 * kv, BIG, Failure::OutOfMemory),
+    ] {
+        let mut broker = Broker::new(Fake::new(device));
+        let s = open(&mut broker, 1, Rights::INFER, budget);
+        broker.handle(at(1), append(s, &[1, 2]));
+        assert_eq!(broker.handle(at(1), turn(s, &[3], 14)), failed(s, failure));
+        assert_eq!(broker.engines[0].0.prefilled(), 2, "nothing computed");
+        assert_eq!(tokens(&broker.handle(at(1), turn(s, &[3], 4))), want);
+    }
 }
 
 /// The kernel's accelerator tests register the fake engine's model by its

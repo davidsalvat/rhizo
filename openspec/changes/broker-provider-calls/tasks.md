@@ -1,13 +1,13 @@
 # Tasks
 
-- [ ] 1.1 A turn is one frame and leaves nothing when it fails (D5, frames
+- [x] 1.1 A turn is one frame and leaves nothing when it fails (D5, frames
   version 4): in the broker and its engines, and in the kernel, with the
   mark where a turn began, a copy made during the turn and the saved
   record. Verify: `cargo test -p rhizo-accel`; a host test where the fake
   API answers 500 once, the turn is sent again and the provider sees its
   text once; and the in-kernel test of "Saved after a failed turn" on both
   architectures, which fails before the change.
-- [ ] 1.2 A provider's error fails its request only (D4). Verify: the host
+- [x] 1.2 A provider's error fails its request only (D4). Verify: the host
   test of "A provider's error", which fails on main.
 - [ ] 1.3 No lock and no reader waits for a call; queues and closes (D1,
   D2). Verify: the host test of "A provider that takes its time", which
