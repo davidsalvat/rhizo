@@ -265,10 +265,21 @@ host an EPT fault and a zeroed page (a 4 KiB one on Firecracker).
   left out until a period passes without it being freed.
 - Why this one: it needs no timer and no clock (rule 2), no reserve to
   size, and no change to the allocator's order or its hot path; the cost
-  is one pass over the bitmap per report. Memory that stays free is
-  given back one period later, which `density.returned_bytes` does not
-  see: its report is the explicit one (`balloon::report`), which still
-  takes every touched block.
+  is one pass over the bitmap per report. The explicit report
+  (`balloon::report`, which `density.returned_bytes` and the tests call)
+  still takes every touched block.
+- Limit: memory that stays free is given back one period later only
+  while cells keep freeing. Outside tests only `report_if_due` runs, so
+  memory freed as the last thing before the VM goes quiet stays with
+  the host until another 16 MiB is freed, perhaps never; first built,
+  it was reported at that same teardown. That is the case parking and
+  ending cells on a quiet machine is for, and `density.returned_bytes`
+  cannot show it. Task 2.7 closes it before 3.2: a CPU about to idle
+  ends the period, and a later idle look after about a second with
+  nothing freed since reports, the time coming in through the idle
+  loop's deadlines (rule 2), so that a benchmark's pause between rounds
+  is not enough. It waits apart because the idle loop is in
+  `kernel/src/cell/sched.rs`, held by another change.
 
 **Placement (hardware boundary).**
 - `rhizo-virtio`: the device, with its feature negotiation and its
