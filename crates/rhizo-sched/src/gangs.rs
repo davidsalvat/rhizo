@@ -17,6 +17,14 @@ struct Gang<T> {
     wake: Option<u64>,
 }
 
+impl<T> Gang<T> {
+    /// Whether it has something for another CPU at `now`: a thread, or a
+    /// deadline that has come.
+    fn offers(&self, now: u64) -> bool {
+        self.spare > 0 || self.wake.is_some_and(|w| w <= now)
+    }
+}
+
 /// The entries running on one or more CPUs that other CPUs may join, in
 /// the order they started.
 #[derive(Debug, Clone)]
@@ -83,10 +91,8 @@ impl<T: Copy + PartialEq> Gangs<T> {
     /// [`join`](Self::join), among the entries `may` allows `cpu` to run
     /// (exclusive CPU sets, design D17 of `add-cell-hierarchy`).
     pub fn join_where(&mut self, cpu: usize, now: u64, may: impl Fn(T) -> bool) -> Option<T> {
-        let g = self
-            .gangs
-            .iter_mut()
-            .find(|g| (g.spare > 0 || g.wake.is_some_and(|w| w <= now)) && may(g.entry))?;
+        let mut gangs = self.gangs.iter_mut();
+        let g = gangs.find(|g| g.offers(now) && may(g.entry))?;
         if g.spare > 0 {
             g.spare -= 1;
         } else {
@@ -96,11 +102,17 @@ impl<T: Copy + PartialEq> Gangs<T> {
         Some(g.entry)
     }
 
-    /// The earliest deadline offered by the entries `may` allows to be
-    /// joined.
-    pub fn next_wake(&self, may: impl Fn(T) -> bool) -> Option<u64> {
-        let gangs = self.gangs.iter().filter(|g| may(g.entry));
-        gangs.filter_map(|g| g.wake).min()
+    /// The entries a CPU could join at `now`.
+    pub fn offering(&self, now: u64) -> impl Iterator<Item = T> + '_ {
+        let gangs = self.gangs.iter().filter(move |g| g.offers(now));
+        gangs.map(|g| g.entry)
+    }
+
+    /// The earliest of the deadlines offered that `counts`, given the entry
+    /// and its deadline, accepts.
+    pub fn next_wake(&self, counts: impl Fn(T, u64) -> bool) -> Option<u64> {
+        let wakes = self.gangs.iter().filter_map(|g| Some((g.entry, g.wake?)));
+        wakes.filter(|&(e, at)| counts(e, at)).map(|w| w.1).min()
     }
 
     /// The CPUs running `entry` (bit `n` for CPU `n`).
@@ -131,6 +143,19 @@ impl<T: Copy + PartialEq> Gangs<T> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn an_entry_offers_a_spare_thread_or_a_deadline_that_has_come() {
+        let mut g = Gangs::new();
+        for (cpu, entry) in ['a', 'b', 'c'].into_iter().enumerate() {
+            g.start(cpu, entry);
+        }
+        g.offer('a', 0, Some(100));
+        g.offer('b', 1, None);
+        assert!(g.offering(99).eq(['b']));
+        assert!(g.offering(100).eq(['a', 'b']));
+        assert_eq!(g.next_wake(|_, at| at > 100), None, "only those counted");
+    }
 
     #[test]
     fn idle_cpus_join_what_is_offered_and_the_last_leaver_owns_it() {
@@ -175,11 +200,11 @@ mod tests {
         let mut g = Gangs::new();
         g.start(0, 'a');
         g.offer('a', 0, Some(100));
-        assert_eq!(g.next_wake(|_| true), Some(100));
+        assert_eq!(g.next_wake(|_, _| true), Some(100));
         assert_eq!(g.join(1, 99), None, "not yet");
         assert_eq!(g.join(1, 100), Some('a'));
         assert_eq!(g.join(2, 100), None, "the first CPU takes the deadline");
-        assert_eq!(g.next_wake(|_| true), None);
+        assert_eq!(g.next_wake(|_, _| true), None);
     }
 
     /// A step of a simulated CPU.
@@ -263,7 +288,7 @@ mod tests {
                     prop_assert_eq!(g.cpus(e), mask);
                     prop_assert!(mask != 0, "a live entry has a CPU");
                 }
-                prop_assert_eq!(g.next_wake(|_| true), offers.iter().filter_map(|o| o.2).min());
+                prop_assert_eq!(g.next_wake(|_, _| true), offers.iter().filter_map(|o| o.2).min());
             }
         }
     }
