@@ -382,7 +382,7 @@ static void on_usr1(int sig) {
 }
 
 static int nowhere(const char *stack, const char *where) {
-    int alt = strcmp(stack, "alt") == 0;
+    int alt = strcmp(stack, "alt") == 0, limit = 0;
     uint64_t at;
     size_t size = 64 << 10;
     if (strcmp(where, "unmapped") == 0) {
@@ -398,23 +398,13 @@ static int nowhere(const char *stack, const char *where) {
         at = KERNEL;
     } else if (strcmp(where, "limit") == 0) {
         // Its own stack 1 MiB below where it is, which the kernel grows on
-        // demand, once the cell holds every page it may have.
+        // demand, once the cell holds every page it may have (below).
         at = (((uint64_t)&size - (1 << 20)) & ~15ULL) - size;
-        for (;;) {
-            char *q = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (q == MAP_FAILED) {
-                break;
-            }
-            for (int i = 0; i < 1 << 20; i += 4096) {
-                q[i] = 1;
-            }
-        }
-        while (sbrk(4096) != (void *)-1) {
-            *((char *)sbrk(0) - 1) = 1;
-        }
+        limit = 1;
     } else {
         return 2;
     }
+    // The handler and its stack first: they take kernel memory too.
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_usr1;
@@ -429,12 +419,26 @@ static int nowhere(const char *stack, const char *where) {
             printf("sigaltstack refused: errno %d\n", errno);
             return 0;
         }
-        printf("%s %s\n", stack, where);
-        fflush(stdout);
+    }
+    printf("%s %s\n", stack, where);
+    fflush(stdout);
+    if (limit) {
+        for (;;) {
+            char *q = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (q == MAP_FAILED) {
+                break;
+            }
+            for (int i = 0; i < 1 << 20; i += 4096) {
+                q[i] = 1;
+            }
+        }
+        while (sbrk(4096) != (void *)-1) {
+            *((char *)sbrk(0) - 1) = 1;
+        }
+    }
+    if (alt) {
         raise(SIGUSR1);
     } else {
-        printf("%s %s\n", stack, where);
-        fflush(stdout);
         kill_with_sp(at + size);
     }
     printf(handled ? "handled\n" : "not handled\n");
