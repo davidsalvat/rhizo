@@ -125,7 +125,7 @@ pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
         Ok(Kind::File | Kind::Dir) => read_file(cx, thread, fd, addr, len, offset),
         _ if thread.done != 0 => moved(thread),
         Err(e) => err(e),
-        // Opened with `O_PATH`: no input or output (change `add-signals`).
+        // Opened with `O_PATH`: no input or output.
         Ok(Kind::Handle) => -EBADF,
         Ok(_) if offset.is_some() => -ESPIPE,
         Ok(Kind::Console) => 0, // standard input is empty
@@ -209,7 +209,7 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
         }
         _ if thread.done != 0 => moved(thread),
         Err(e) => err(e),
-        // Opened with `O_PATH`: no input or output (change `add-signals`).
+        // Opened with `O_PATH`: no input or output.
         Ok(Kind::Handle) => -EBADF,
         Ok(_) if offset.is_some() => -ESPIPE,
         Ok(Kind::Console) => console(cx, cell, addr, len),
@@ -381,10 +381,10 @@ pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Service
     addr: u64,
     flags: u64,
 ) -> i64 {
-    // As on Linux, `O_PATH` makes and empties nothing.
+    // As on Linux, `O_PATH` leaves out every flag but these.
     let flags = match flags & O_PATH {
         0 => flags,
-        _ => flags & !(O_CREAT | O_EXCL | O_TRUNC),
+        _ => flags & (O_PATH | arch.o_directory() | O_CLOEXEC),
     };
     let mut run = || -> Result<i64, i64> {
         if flags & O_CREAT != 0 && flags & arch.o_directory() != 0 {
@@ -413,7 +413,7 @@ pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Service
         if most != 0 && !cx.store(most) {
             return Err(-ENOSPC);
         }
-        let kept = (flags & (O_ACCMODE | O_APPEND | O_SYNC)) as u32;
+        let kept = (flags & (O_ACCMODE | O_APPEND | O_SYNC | O_PATH)) as u32;
         let opened = cx.fs.open(dir, &name, how, kept);
         cx.settle(most, before);
         let fd = match opened {
@@ -551,6 +551,7 @@ pub(crate) fn lseek<F, M, T, A: Frames, S: Services>(
                 Err(e) => err(e),
             }
         }
+        Ok(Kind::Handle) => -EBADF,
         Ok(_) => -ESPIPE,
     }
 }
@@ -571,6 +572,7 @@ pub(crate) fn ftruncate<F, M, T, A: Frames, S: Services>(
                 Err(e) => err(e),
             }
         }
+        Ok(Kind::Handle) => -EBADF,
         Ok(_) => -EINVAL,
     }
 }
@@ -586,6 +588,7 @@ pub(crate) fn fsync<F, M, T, A, S>(
     match cx.fs.kind(fd as u32) {
         Ok(Kind::File | Kind::Dir) => commit(cx, thread, fd as u32, 0),
         Ok(Kind::Console) => 0,
+        Ok(Kind::Handle) => -EBADF,
         Ok(_) => -EINVAL,
         Err(e) => err(e),
     }
@@ -640,6 +643,9 @@ pub(crate) fn ioctl<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     const FIOCLEX: u64 = 0x5451;
     let fd32 = fd as u32;
     let done = |r: Result<(), Error>| r.map_or_else(err, |()| 0);
+    if cx.fs.kind(fd32) == Ok(Kind::Handle) {
+        return -EBADF;
+    }
     match request {
         FIONBIO => {
             let mut on = [0u8; 4];
@@ -679,6 +685,7 @@ pub(crate) fn fcntl<F, M, T, A: Frames, S: Services>(
         4 => done(cx.fs.set_status_flags(fd32, arg as u32).map(|_| 0)), // F_SETFL
         _ => match cx.fs.kind(fd32) {
             Err(e) => err(e),
+            Ok(Kind::Handle) => -EBADF,
             Ok(_) => -EINVAL,
         },
     }

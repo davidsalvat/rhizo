@@ -47,6 +47,10 @@ fn what_exists_in_a_read_only_view(fs: &mut Fs, dir: &[u8]) {
     };
     assert_eq!(fs.open(None, &file, new, 2).err(), Some(Error::Exists));
     let missing = [dir, b"/no/x"].concat();
+    let new_dir = [dir, b"/new/"].concat();
+    assert_eq!(fs.open(None, &new_dir, create, 0).err(), Some(Error::IsDir));
+    assert_eq!(fs.mkdir(None, &new_dir), Err(Error::ReadOnly));
+    assert_eq!(fs.open(None, &slash, create, 0).err(), Some(Error::IsDir));
     assert_eq!(fs.open(None, &missing, RW, 2).err(), Some(Error::NotFound));
     assert_eq!(fs.mkdir(None, &missing), Err(Error::NotFound));
 }

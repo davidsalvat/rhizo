@@ -565,6 +565,7 @@ impl Tables {
         let limit = &self.live(m).volume.0.limit;
         let fd = self.in_volume(m, change, 0, |t| {
             if !write {
+                t.makes_no_dir(base, rest, flags)?;
                 t.without_change(base, rest, flags)?;
             }
             if flags.create && t.lookup(base, rest).is_err() {
