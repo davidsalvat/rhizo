@@ -312,7 +312,9 @@ fn volume_larger_than_the_quota() {
 /// what the cell asks the disk: a wake-up lost costs seconds each time.
 /// First alone, when the run must not end while the disk works for it, then
 /// beside a cell that never stops on another CPU, when nothing but the
-/// request itself wakes the boot CPU.
+/// request itself wakes the boot CPU. That part needs the CPUs: sharing one,
+/// the boot CPU never idles, and each round waits several slices of the
+/// other cell instead (task 3.4 of `add-volumes`).
 fn volume_wakes_an_idle_boot_cpu() {
     have(b"small", SMALL);
     let before = memory::RESERVE.frames();
@@ -325,6 +327,9 @@ fn volume_wakes_an_idle_boot_cpu() {
         }
     };
     for beside in [false, true] {
+        if beside && cpus < 4 {
+            break;
+        }
         let spin = beside.then(|| spawn(&mut host, "spin", &[]));
         if let Some(spin) = spin {
             alone_on(&mut host, spin, 2);

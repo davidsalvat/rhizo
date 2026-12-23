@@ -203,8 +203,9 @@ impl Host {
         self.take(id, true)
     }
 
-    /// [`take_cell`](Self::take_cell) for a cell about to end: parked, it
-    /// stays so, as ending needs no tables (`park::release`).
+    /// [`take_cell`](Self::take_cell) for a cell about to end or only moved
+    /// to a run queue: parked, it stays so, as neither needs its tables
+    /// (`park::release`).
     pub(super) fn take_to_end(&mut self, id: u32) -> Option<(Box<Live>, Option<u64>)> {
         self.take(id, false)
     }

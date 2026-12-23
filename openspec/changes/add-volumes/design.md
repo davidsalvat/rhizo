@@ -462,6 +462,13 @@ As built (task 3.2b):
 - The steps that take milliseconds (the tree's check at the end of an
   attach, the free at a detach) follow a grant by the host, once each: no
   cell can ask for another.
+- An `fsync` beside a cell that never stops, on the same CPU, waits for
+  slices of about 20 ms: the boot CPU takes an answer only between slices,
+  and a commit is three requests, one after another. The next one leaves as
+  soon as an answer is taken; the cell then waits its turn too. Measured
+  (x86_64, one CPU, emulated): a write, an `fsync`, a read and a short sleep
+  take 72 ms, 3.5 slices of the other cell, against 4 ms alone. At worst
+  they are 5 slices: three requests and two wake-ups. Task 3.4 takes it up.
 - When a volume fails, the console says so once. It detaches with its last
   grant, without its last commit. The host keeps what attaching it again
   needs.

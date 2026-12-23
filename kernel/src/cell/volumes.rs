@@ -783,11 +783,11 @@ impl Host {
     /// Live cell `id`, in the scheduler as waiting, has a thread that can
     /// run: it joins a run queue. Its other threads wait on.
     pub(super) fn rouse(&mut self, id: u32) {
-        self.admit(|s| {
-            if let Some((live, _)) = s.sched.remove(id) {
-                s.sched.place(live);
-            }
-        });
+        // Not `Scheduler::remove` here: with a second caller it is no longer
+        // inlined where every cell's end takes it out.
+        if let Some((live, _)) = self.take_to_end(id) {
+            self.requeue(live, None);
+        }
     }
 }
 
