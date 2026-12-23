@@ -358,7 +358,7 @@ impl RunArgs {
             shard: None,
             selfcheck: None,
             control: false,
-            broker: false,
+            broker: None,
             vsock: None,
         }
     }

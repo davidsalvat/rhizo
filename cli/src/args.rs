@@ -556,6 +556,8 @@ pub enum Keys {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccelServe {
     pub listen: String,
+    /// The file with the key of the VM it serves.
+    pub key_file: PathBuf,
     /// One at least; each serves models the others do not.
     pub engines: Vec<Engine>,
 }
@@ -1310,7 +1312,7 @@ fn parse_proxy(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_accel(args: &[String]) -> Result<Command, String> {
-    const USAGE: &str = "usage: rhizo accel serve [--listen <addr>] \
+    const USAGE: &str = "usage: rhizo accel serve --key-file <file> [--listen <addr>] \
                          [--engine fake|llama|api [--mem <size>] [--server <url> \
                          --model <file|name>] [--api-key-env <var>] \
                          [--lifetime short|long]]...";
@@ -1322,6 +1324,7 @@ fn parse_accel(args: &[String]) -> Result<Command, String> {
     // Each `--engine` starts the options of an engine of its own; options
     // before the first are the first engine's.
     let mut listen = "127.0.0.1:7070".to_string();
+    let mut key_file = None;
     let mut groups: Vec<(String, Vec<(String, String)>)> = vec![("fake".into(), Vec::new())];
     let mut named = false;
     let mut it = rest.iter();
@@ -1329,6 +1332,7 @@ fn parse_accel(args: &[String]) -> Result<Command, String> {
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
             "--listen" => listen.clone_from(value),
+            "--key-file" => key_file = Some(PathBuf::from(value)),
             "--engine" if named => groups.push((value.clone(), Vec::new())),
             "--engine" => {
                 groups[0].0.clone_from(value);
@@ -1345,7 +1349,11 @@ fn parse_accel(args: &[String]) -> Result<Command, String> {
         .into_iter()
         .map(|(name, options)| engine(&name, &options).map_err(|e| format!("{e}; {USAGE}")))
         .collect::<Result<_, _>>()?;
-    Ok(Command::AccelServe(AccelServe { listen, engines }))
+    Ok(Command::AccelServe(AccelServe {
+        listen,
+        key_file: key_file.ok_or(USAGE)?,
+        engines,
+    }))
 }
 
 /// Engine `name` with its `options`.
@@ -2076,36 +2084,42 @@ mod tests {
     #[test]
     fn accel_serve_parses_its_engines() {
         assert_eq!(
-            command("accel serve"),
+            command("accel serve --key-file k"),
             Command::AccelServe(AccelServe {
                 listen: "127.0.0.1:7070".into(),
+                key_file: "k".into(),
                 engines: vec![Engine::Fake { mem: 1 << 30 }],
             })
         );
         assert_eq!(
-            command("accel serve --engine fake --mem 64M --listen 0.0.0.0:9"),
+            command("accel serve --key-file k --engine fake --mem 64M --listen 0.0.0.0:9"),
             Command::AccelServe(AccelServe {
                 listen: "0.0.0.0:9".into(),
+                key_file: "k".into(),
                 engines: vec![Engine::Fake { mem: 64 << 20 }],
             })
         );
         assert_eq!(
-            command("accel serve --engine llama --server http://h:8 --model m.gguf"),
+            command("accel serve --key-file k --engine llama --server http://h:8 --model m.gguf"),
             Command::AccelServe(AccelServe {
                 listen: "127.0.0.1:7070".into(),
+                key_file: "k".into(),
                 engines: vec![Engine::Llama {
                     server: "http://h:8".into(),
                     model: "m.gguf".into(),
                 }],
             })
         );
-        assert!(parse_words("accel serve --engine llama --model m.gguf").is_err());
-        assert!(parse_words("accel serve --engine fake --server http://h:8").is_err());
-        assert!(parse_words("accel serve --engine gpu").is_err());
+        assert!(parse_words("accel serve --key-file k --engine llama --model m.gguf").is_err());
+        assert!(parse_words("accel serve --key-file k --engine fake --server http://h:8").is_err());
+        assert!(parse_words("accel serve --key-file k --engine gpu").is_err());
         assert_eq!(
-            command("accel serve --engine api --server http://h:8 --model m --api-key-env K"),
+            command(
+                "accel serve --key-file k --engine api --server http://h:8 --model m --api-key-env K"
+            ),
             Command::AccelServe(AccelServe {
                 listen: "127.0.0.1:7070".into(),
+                key_file: "k".into(),
                 engines: vec![Engine::Api {
                     server: "http://h:8".into(),
                     model: "m".into(),
@@ -2116,7 +2130,7 @@ mod tests {
         );
         assert!(matches!(
             command(
-                "accel serve --engine api --server s --model m --api-key-env K --lifetime long"
+                "accel serve --key-file k --engine api --server s --model m --api-key-env K --lifetime long"
             ),
             Command::AccelServe(AccelServe {
                 ref engines,
@@ -2126,11 +2140,12 @@ mod tests {
         // Several engines, each with the options after its `--engine`.
         assert_eq!(
             command(
-                "accel serve --engine fake --mem 1M --engine api --server s --model m \
+                "accel serve --key-file k --engine fake --mem 1M --engine api --server s --model m \
                      --api-key-env K --listen 0.0.0.0:9"
             ),
             Command::AccelServe(AccelServe {
                 listen: "0.0.0.0:9".into(),
+                key_file: "k".into(),
                 engines: vec![
                     Engine::Fake { mem: 1 << 20 },
                     Engine::Api {
@@ -2144,25 +2159,30 @@ mod tests {
         );
         assert!(
             parse_words(
-                "accel serve --engine api --server s --model m --engine fake \
+                "accel serve --key-file k --engine api --server s --model m --engine fake \
                              --api-key-env K"
             )
             .is_err(),
             "options belong to their engine"
         );
-        assert!(parse_words("accel serve --engine api --server s --model m").is_err());
-        assert!(
-            parse_words("accel serve --engine llama --server s --model m --lifetime long").is_err()
-        );
+        assert!(parse_words("accel serve --key-file k --engine api --server s --model m").is_err());
         assert!(
             parse_words(
-                "accel serve --engine api --server s --model m --api-key-env K --lifetime 1h"
+                "accel serve --key-file k --engine llama --server s --model m --lifetime long"
             )
             .is_err()
         );
-        assert!(parse_words("accel serve --mem").is_err());
+        assert!(
+            parse_words(
+                "accel serve --key-file k --engine api --server s --model m --api-key-env K --lifetime 1h"
+            )
+            .is_err()
+        );
+        assert!(parse_words("accel serve --key-file k --mem").is_err());
         assert_eq!(command("accel ls"), Command::AccelLs);
         assert!(parse_words("accel ls -l").is_err());
+        // Whose VM it serves is never left out.
+        assert!(parse_words("accel serve --engine fake").is_err());
     }
 
     /// `publish` and `withdraw` name a template; only `--attest` follows.

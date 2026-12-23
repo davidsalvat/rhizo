@@ -12,6 +12,7 @@ use super::*;
 use crate::cell::{AccelBind, FAKE_MODEL, hosted_model, no_files, now_ns};
 use alloc::format;
 use alloc::string::String;
+use rhizo_accel::greet::{Key, TEST_KEY};
 use rhizo_cap::{AccelBudget, AccelTerms, Rights};
 use rhizo_snapshot::Session;
 
@@ -19,6 +20,8 @@ use rhizo_snapshot::Session;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_chats_through_its_accelerator),
     ktest_case!(no_handle_no_accelerator),
+    ktest_case!(a_false_broker_gets_no_request),
+    ktest_case!(a_turn_waits_for_the_brokers_proof),
     ktest_case!(turns_nobody_answers_are_bounded),
     ktest_case!(forked_sessions_continue_without_prefill),
     ktest_case!(suspended_sessions_resume_without_prefill),
@@ -114,6 +117,57 @@ fn no_handle_no_accelerator() {
         ended(&host, id),
         (Ending::Exit(0), "open 2 connect 13\n".into())
     );
+}
+
+/// Spec `accelerators`, "A false broker": one that holds another key than
+/// the kernel gets no byte of a turn, which fails with `EIO`. The next
+/// cell, with the broker's key, chats.
+fn a_false_broker_gets_no_request() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let id = mode_cell(&mut host, terms, b"opened");
+    host.run(|h| h.output(id) == Some(b"open\n"));
+    // No session has sent a turn: the link is closed.
+    pass(&mut host);
+    let sent = Host::accel_sent();
+    Host::set_accel_key(Key([0; 32]));
+    go(&mut host, id);
+    host.run(|_| false);
+    Host::set_accel_key(TEST_KEY);
+    let (ending, out) = ended(&host, id);
+    assert!(out.starts_with("open\nerror 5\n"), "{ending:?} {out}");
+    assert_eq!(Host::accel_sent(), sent, "bytes of requests it got");
+    opened_alone(&mut host, terms);
+    assert!(Host::accel_sent() > sent);
+    assert!(host.tree().is_empty());
+}
+
+/// A turn sent before the broker proved itself waits, with nothing of it
+/// sent, and is answered after.
+fn a_turn_waits_for_the_brokers_proof() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let expected = opened_alone(&mut host, terms);
+    let id = mode_cell(&mut host, terms, b"opened");
+    host.run(|h| h.output(id) == Some(b"open\n"));
+    pass(&mut host);
+    let sent = Host::accel_sent();
+    Host::hold_accel_replies(true);
+    go(&mut host, id);
+    pass(&mut host);
+    let (early, said) = (Host::accel_sent(), host.output(id).map(<[u8]>::to_vec));
+    Host::hold_accel_replies(false);
+    host.run(|_| false);
+    assert_eq!(early, sent, "bytes of requests sent before its proof");
+    assert_eq!(said.as_deref(), Some(b"open\n".as_slice()));
+    assert_eq!(ended(&host, id), (Ending::Exit(0), expected));
+    assert!(host.tree().is_empty());
 }
 
 /// Spec `accelerators`, "Fork without prefill": a cell with a 4,096-token

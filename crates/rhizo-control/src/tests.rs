@@ -597,39 +597,40 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Frames the version-9 code (`fac0030`) wrote: a placed and watched
+/// Frames the version-10 code (`a0b8267`) wrote: a placed and watched
 /// `run` with an accelerator handle, a `fork`, a subtree `kill`, a placed
 /// `load` with a cell and an accelerator binding, a `reparent` with a CPU
 /// set, an `answer`, the host's grant of an accelerator handle, a `save`,
 /// its reply, a tracked diff `save`, its reply, a `list` reply with a
 /// place in the tree, a `list` from a number on, a part of a listing
-/// and an `unwatch`.
-const V9_RUN: &str = "015a090107000000b50000000500000068656c6c6f00000000010000000500000068656c6c6f0100000003000000413d3101000000020000002f66010000007801010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc05000001010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
-const V9_FORK: &str = "015a0905080000000a00000003000000020000000000";
-const V9_KILL_TREE: &str = "015a090609000000050000000400000001";
-const V9_LOAD: &str = "015a090f0a000000a70000000010000000000000010202000a88138877665544332211010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc0500000100000005000000746f6f6c7302000000010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
-const V9_REPARENT: &str = "015a09100c0000001000000005000000000000000c00000000000000";
-const V9_ANSWER: &str = "015a091b0d000000050000000200000001";
-const V9_GRANT: &str = "015a09170e0000002b00000007000000020100000000000040000000000000000000000000f40100000400000080020400000063686174";
-const V9_SAVE: &str = "015a090e0f00000012000000050000000202000a89130900000000000000";
-const V9_SAVED: &str = "015a09810f000000110000000700000000000000030000100000000000";
-const V9_SAVE_DIFF: &str =
-    "015a090e100000001c000000050000000202000a8913090000000000000000030300000000000000";
-const V9_SAVED_DIFF: &str =
-    "015a098110000000190000000700000000000000030000100000000000edfe000000000000";
-const V9_LIST: &str = "015a09810b00000058000000dc050000000000000402000000010000000500000068656c6c6f000100000000010000000100000061ffffffffffffffffffffffffffffffffffffffffffffffff00020000000400000069646c6501002000000000000000";
+/// an `unwatch` and a signal from the host.
+const V10_RUN: &str = "015a0a0107000000b50000000500000068656c6c6f00000000010000000500000068656c6c6f0100000003000000413d3101000000020000002f66010000007801010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc05000001010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
+const V10_FORK: &str = "015a0a05080000000a00000003000000020000000000";
+const V10_KILL_TREE: &str = "015a0a0609000000050000000400000001";
+const V10_LOAD: &str = "015a0a0f0a000000a70000000010000000000000010202000a88138877665544332211010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc0500000100000005000000746f6f6c7302000000010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
+const V10_REPARENT: &str = "015a0a100c0000001000000005000000000000000c00000000000000";
+const V10_ANSWER: &str = "015a0a1b0d000000050000000200000001";
+const V10_GRANT: &str = "015a0a170e0000002b00000007000000020100000000000040000000000000000000000000f40100000400000080020400000063686174";
+const V10_SAVE: &str = "015a0a0e0f00000012000000050000000202000a89130900000000000000";
+const V10_SAVED: &str = "015a0a810f000000110000000700000000000000030000100000000000";
+const V10_SAVE_DIFF: &str =
+    "015a0a0e100000001c000000050000000202000a8913090000000000000000030300000000000000";
+const V10_SAVED_DIFF: &str =
+    "015a0a8110000000190000000700000000000000030000100000000000edfe000000000000";
+const V10_LIST: &str = "015a0a810b00000058000000dc050000000000000402000000010000000500000068656c6c6f000100000000010000000100000061ffffffffffffffffffffffffffffffffffffffffffffffff00020000000400000069646c6501002000000000000000";
 
-const V9_FROM: &str = "015a09221100000009000000030000000200000000";
-const V9_UNWATCH: &str = "015a0923120000001000000078563412020000000300000009000000";
-const V9_PART: &str = "015a0981110000002800000009000000000000000c0500000009000000010000000401000000040000000400000069646c650000";
+const V10_FROM: &str = "015a0a221100000009000000030000000200000000";
+const V10_UNWATCH: &str = "015a0a23120000001000000078563412020000000300000009000000";
+const V10_SIGNAL: &str = "015a0a06130000000600000007000000000f";
+const V10_PART: &str = "015a0a81110000002800000009000000000000000c0500000009000000010000000401000000040000000400000069646c650000";
 
-/// The host speaks version 9 as the version-9 code did (design D20 of
+/// The host speaks version 10 as the version-10 code did (design D20 of
 /// `add-cell-hierarchy`): its requests are the same bytes, and it reads
-/// that code's frames. Version 10 writes them alike: what it adds
-/// (signals from the host and the signal that ended a cell, design D9 of
-/// `add-signals`) is never in them.
+/// that code's frames. Version 11 writes them alike: what it adds (the
+/// key in `accel`, design D2 of `authenticate-broker-link`) is never in
+/// them.
 #[test]
-fn the_host_speaks_version_9() {
+fn the_host_speaks_version_10() {
     let load = Request::Load {
         size: 4096,
         template: true,
@@ -644,7 +645,7 @@ fn the_host_speaks_version_9() {
     };
     let requests = [
         (
-            V9_RUN,
+            V10_RUN,
             7,
             Request::Run(Run {
                 image: b"hello".to_vec(),
@@ -658,11 +659,11 @@ fn the_host_speaks_version_9() {
                 ..Run::default()
             }),
         ),
-        (V9_FORK, 8, Request::fork(3, 2)),
-        (V9_KILL_TREE, 9, Request::KillTree(4)),
-        (V9_LOAD, 10, load),
+        (V10_FORK, 8, Request::fork(3, 2)),
+        (V10_KILL_TREE, 9, Request::KillTree(4)),
+        (V10_LOAD, 10, load),
         (
-            V9_REPARENT,
+            V10_REPARENT,
             12,
             Request::Reparent {
                 cell: 5,
@@ -671,18 +672,18 @@ fn the_host_speaks_version_9() {
             },
         ),
         (
-            V9_ANSWER,
+            V10_ANSWER,
             13,
             Request::Answer {
                 id: 2,
                 approve: true,
             },
         ),
-        (V9_GRANT, 14, accel_handle()),
-        (V9_SAVE, 15, save(false, None)),
-        (V9_SAVE_DIFF, 16, save(true, Some(3))),
+        (V10_GRANT, 14, accel_handle()),
+        (V10_SAVE, 15, save(false, None)),
+        (V10_SAVE_DIFF, 16, save(true, Some(3))),
         (
-            V9_FROM,
+            V10_FROM,
             17,
             Request::From {
                 from: 3,
@@ -690,11 +691,21 @@ fn the_host_speaks_version_9() {
             },
         ),
         (
-            V9_UNWATCH,
+            V10_UNWATCH,
             18,
             Request::Unwatch {
                 id: 0x1234_5678,
                 cells: vec![3, 9],
+            },
+        ),
+        (
+            V10_SIGNAL,
+            19,
+            Request::Signal {
+                cell: 7,
+                sig: 15,
+                group: false,
+                tree: false,
             },
         ),
     ];
@@ -704,7 +715,7 @@ fn the_host_speaks_version_9() {
             Ok(unhex(hex)),
             "{request:?}"
         );
-        // Version 10: the same frame.
+        // Version 11: the same frame.
         let mut same = unhex(hex);
         same[2] = VERSION;
         assert_eq!(request.encode(*id), same, "{request:?}");
@@ -720,6 +731,15 @@ fn the_host_speaks_version_9() {
             }
         );
     }
+    let ended = Message::Ended {
+        cell: 4,
+        state: State::Killed,
+        signal: Some(15),
+    };
+    assert_eq!(
+        Message::decode(&host_frames(&ended.encode_as(PREVIOUS, 2))[0]),
+        Ok(ended)
+    );
     let saved = Message::Done {
         ns: 7,
         body: Body::Saved {
@@ -728,19 +748,19 @@ fn the_host_speaks_version_9() {
         },
     };
     assert_eq!(
-        Message::decode(&host_frames(&unhex(V9_SAVED_DIFF))[0]),
+        Message::decode(&host_frames(&unhex(V10_SAVED_DIFF))[0]),
         Ok(saved.clone())
     );
-    assert_eq!(saved.encode_as(PREVIOUS, 16), unhex(V9_SAVED_DIFF));
+    assert_eq!(saved.encode_as(PREVIOUS, 16), unhex(V10_SAVED_DIFF));
     let saved = Message::Done {
         ns: 7,
         body: Body::Bytes(1 << 20),
     };
     assert_eq!(
-        Message::decode(&host_frames(&unhex(V9_SAVED))[0]),
+        Message::decode(&host_frames(&unhex(V10_SAVED))[0]),
         Ok(saved.clone())
     );
-    assert_eq!(saved.encode_as(PREVIOUS, 15), unhex(V9_SAVED));
+    assert_eq!(saved.encode_as(PREVIOUS, 15), unhex(V10_SAVED));
     let list = Message::Done {
         ns: 1500,
         body: Body::List(vec![
@@ -766,9 +786,9 @@ fn the_host_speaks_version_9() {
             },
         ]),
     };
-    let found = host_frames(&unhex(V9_LIST));
+    let found = host_frames(&unhex(V10_LIST));
     assert_eq!(Message::decode(&found[0]), Ok(list.clone()));
-    assert_eq!(list.encode_as(PREVIOUS, 11), unhex(V9_LIST));
+    assert_eq!(list.encode_as(PREVIOUS, 11), unhex(V10_LIST));
     let part = Message::Done {
         ns: 9,
         body: Body::Part {
@@ -783,9 +803,9 @@ fn the_host_speaks_version_9() {
             }])),
         },
     };
-    let found = host_frames(&unhex(V9_PART));
+    let found = host_frames(&unhex(V10_PART));
     assert_eq!(Message::decode(&found[0]), Ok(part.clone()));
-    assert_eq!(part.encode_as(PREVIOUS, 17), unhex(V9_PART));
+    assert_eq!(part.encode_as(PREVIOUS, 17), unhex(V10_PART));
 }
 
 /// Frames the version-7 code (`ade5278`) wrote: a placed and watched
@@ -795,7 +815,7 @@ const V7_REPARENT: &str = "015a07100c0000001000000005000000000000000c00000000000
 const V7_ANSWER: &str = "015a071b0d000000050000000200000001";
 
 /// Version 7 is refused as a whole (design D20 of `add-cell-hierarchy`:
-/// the host speaks 8 and 9): nothing is written in it, and none of its
+/// the host speaks 10 and 11): nothing is written in it, and none of its
 /// frames is read, the version-7 code's own nor one of any kind of a
 /// later version, request or reply.
 #[test]
@@ -950,11 +970,9 @@ fn load_accel_bindings_have_one_encoding() {
 }
 
 /// A signal from the host (design D9 of `add-signals`) is a `kill` frame
-/// with one more byte, said in the current version only, alone or scoped:
-/// version 9 refuses to write it and a reader of version 9 finds a byte
-/// too many. Without that byte the frame is the kill it always was.
+/// with one more byte. Without it the frame is the kill it always was.
 #[test]
-fn kill_signal_is_only_in_the_current_version() {
+fn kill_signal_is_a_kill_with_one_more_byte() {
     let signal = Request::Signal {
         cell: 7,
         sig: 15,
@@ -992,26 +1010,14 @@ fn kill_signal_is_only_in_the_current_version() {
         request: Box::new(tree.clone()),
     };
     for request in [signal, group, tree, scoped] {
-        let found = frames(&request.encode_as(VERSION, 1).unwrap());
-        assert_eq!(Request::decode(&found[0]), Ok(request.clone()));
-        assert_eq!(
-            request.encode_as(PREVIOUS, 1),
-            Err(Error::Version),
-            "{request:?}"
-        );
-        let old = Frame {
-            version: PREVIOUS,
-            ..found[0].clone()
-        };
-        assert_eq!(Request::decode(&old), Err(Error::Malformed), "{request:?}");
+        in_both_versions(&request);
     }
 }
 
-/// The signal that ended a cell rides at the end of `ended` in the
-/// current version only: absent when none did, never written for
-/// version 9, and a version-9 frame reads without it.
+/// The signal that ended a cell rides at the end of `ended`: absent when
+/// none did.
 #[test]
-fn ended_carries_its_signal_in_the_current_version() {
+fn ended_carries_its_signal() {
     let ended = |signal| Message::Ended {
         cell: 4,
         state: State::Killed,
@@ -1021,13 +1027,42 @@ fn ended_carries_its_signal_in_the_current_version() {
     let without = ended(None).encode(2);
     assert_eq!(with.len(), without.len() + 1);
     assert_eq!(with[with.len() - 1], 15);
-    assert_eq!(Message::decode(&host_frames(&with)[0]), Ok(ended(Some(15))));
-    assert_eq!(Message::decode(&host_frames(&without)[0]), Ok(ended(None)));
-    let old = ended(Some(15)).encode_as(PREVIOUS, 2);
-    let mut same = without;
-    same[2] = PREVIOUS;
-    assert_eq!(old, same, "no byte in version 9");
-    assert_eq!(Message::decode(&host_frames(&old)[0]), Ok(ended(None)));
+    for signal in [Some(15), None] {
+        reply_in_both_versions(&ended(signal));
+    }
+}
+
+/// `accel` carries the broker's key, last, in the current version only: a
+/// kernel of version 10 could not prove itself, so nothing registers an
+/// accelerator with it. No text of the request shows the key.
+#[test]
+fn accel_carries_its_key_in_the_current_version() {
+    let accel = Request::Accel {
+        name: b"fake".to_vec(),
+        models: vec![[3; 32]],
+        budget: AccelBudget::default(),
+        key: AccelKey([0xab; 32]),
+    };
+    let f = accel.encode(1);
+    assert_eq!(f[f.len() - 32..], [0xab; 32]);
+    assert_eq!(Request::decode(&frames(&f)[0]).as_ref(), Ok(&accel));
+    let shown = std::format!("{accel:?}");
+    assert!(
+        shown.contains("key: AccelKey,") || shown.contains("key: AccelKey }"),
+        "{shown}"
+    );
+    let scoped = Request::Scoped {
+        root: 3,
+        request: Box::new(accel.clone()),
+    };
+    for request in [accel, scoped] {
+        assert_eq!(request.encode_as(PREVIOUS, 1), Err(Error::Version));
+        let old = Frame {
+            version: PREVIOUS,
+            ..frames(&request.encode(1))[0].clone()
+        };
+        assert_eq!(Request::decode(&old), Err(Error::Version));
+    }
 }
 
 /// A forged count in `unwatch` (design D1 of `end-watches`) allocates
@@ -1044,7 +1079,7 @@ fn unwatch_counts_are_checked() {
     assert_eq!(Request::decode(&frames(&f)[0]), Err(Error::Malformed));
 }
 
-/// Frames of other versions than 8 and 9 are read only as far as naming
+/// Frames of other versions than 10 and 11 are read only as far as naming
 /// the kernel goes: version 7 is no longer spoken (spec `control-plane`,
 /// protocol versions on both sides).
 #[test]
@@ -1685,16 +1720,6 @@ fn accel_budget() -> impl Strategy<Value = AccelBudget> {
 /// builders, the floor's index rules.
 fn request_v6() -> impl Strategy<Value = Request> {
     let v6 = prop_oneof![
-        (
-            bytes(),
-            proptest::collection::vec(any::<[u8; 32]>(), 0..3),
-            accel_budget()
-        )
-            .prop_map(|(name, models, budget)| Request::Accel {
-                name,
-                models,
-                budget
-            }),
         Just(Request::Accels),
         (
             any::<u32>(),
@@ -1875,14 +1900,34 @@ fn request_v9() -> impl Strategy<Value = Request> {
     ]
 }
 
-/// Requests of any version the host speaks, signals from the host among
-/// them (version 10).
-fn request() -> impl Strategy<Value = Request> {
+/// Requests of version 10: signals from the host among them.
+fn request_v10() -> impl Strategy<Value = Request> {
     prop_oneof![
         8 => request_v9(),
         1 => (any::<u32>(), 0u8..128, any::<bool>(), any::<bool>()).prop_map(
             |(cell, sig, group, tree)| Request::Signal { cell, sig, group, tree }
         ),
+    ]
+}
+
+/// Requests of any version the host speaks, accelerators with their key
+/// among them (version 11).
+fn request() -> impl Strategy<Value = Request> {
+    prop_oneof![
+        // Boxed: one more level of nesting overflows a test's stack.
+        8 => request_v10().boxed(),
+        1 => (
+            bytes(),
+            proptest::collection::vec(any::<[u8; 32]>(), 0..3),
+            accel_budget(),
+            any::<[u8; 32]>(),
+        )
+            .prop_map(|(name, models, budget, key)| Request::Accel {
+                name,
+                models,
+                budget,
+                key: AccelKey(key),
+            }),
     ]
 }
 
@@ -2178,7 +2223,7 @@ proptest! {
     }
 
     #[test]
-    fn version_9_requests_round_trip(request in request_v9(), id in any::<u32>()) {
+    fn version_10_requests_round_trip(request in request_v10(), id in any::<u32>()) {
         let bytes = request.encode_as(PREVIOUS, id).unwrap();
         let found = host_frames(&bytes);
         prop_assert_eq!(found.len(), 1);
@@ -2186,7 +2231,7 @@ proptest! {
     }
 
     #[test]
-    fn version_9_messages_round_trip(
+    fn version_10_messages_round_trip(
         message in prop_oneof![
             3 => message(),
             1 => any::<[u64; 3]>().prop_map(|[ns, bytes, export_id]| Message::Done {
@@ -2204,11 +2249,6 @@ proptest! {
         id in any::<u32>(),
     ) {
         let found = host_frames(&message.encode_as(PREVIOUS, id));
-        // Version 9 has no signal in `ended`.
-        let message = match message {
-            Message::Ended { cell, state, .. } => Message::Ended { cell, state, signal: None },
-            m => m,
-        };
         prop_assert_eq!(Message::decode(&found[0]).unwrap(), message);
     }
 
@@ -2444,11 +2484,11 @@ fn list_modules_keep_tag_4_without_them() {
     assert_eq!(found[0].payload[8], 8, "tag 8");
     assert_eq!(Message::decode(&found[0]), Ok(delegated.clone()));
     let found = host_frames(&delegated.encode_as(PREVIOUS, 12));
-    assert_eq!(found[0].payload[8], 8, "tag 8 in version 9");
+    assert_eq!(found[0].payload[8], 8, "tag 8 in version 10");
     assert_eq!(Message::decode(&found[0]), Ok(delegated));
 }
 
-/// What version 6 added, written alike in versions 9 and 10 and read in
+/// What version 6 added, written alike in versions 10 and 11 and read in
 /// both: the host still speaks it (design D20 of `add-cell-hierarchy`).
 fn in_both_versions(request: &Request) {
     let mut old = request.encode(1);

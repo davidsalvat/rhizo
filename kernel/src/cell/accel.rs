@@ -11,6 +11,10 @@
 //! never reaches the broker itself: its address is in the host's deny
 //! floor like every host address, and not carved out of it.
 //!
+//! On each connection the broker proves that it holds the VM's key before
+//! the kernel sends it any request, then the kernel does (change
+//! `authenticate-broker-link`, design D1).
+//!
 //! A copy of a cell holding sessions holds forks of them (design D6,
 //! [`Host::fork_sessions`]): each forked at the broker with one `Fork`
 //! frame, sent after what the source sent before, its unsent turns its
@@ -23,6 +27,7 @@
 use super::*;
 use alloc::collections::{BTreeMap, VecDeque};
 use rhizo_accel::frame::{self, Failure, Header, Params, Reply, Request};
+use rhizo_accel::greet::{Greeting, Key, NONCE_LEN, Side};
 use rhizo_accel::kv::{BlockId, KvBlock, KvIndex};
 use rhizo_accel::turn::{Answer, Turn};
 use rhizo_accel::{Budget, Fingerprint};
@@ -94,8 +99,19 @@ const TOKEN_BYTES: u64 = 4;
 struct Link {
     /// The broker's address (`accel=`), once read.
     at: Option<Option<([u8; 4], u16)>>,
+    /// The key the broker must hold and the kernel proves it holds.
+    key: Option<Key>,
+    /// The number of this boot, made at its first connection.
+    boot: Option<[u8; NONCE_LEN]>,
     socket: Option<rhizo_net::Handle>,
     connected: bool,
+    /// What the kernel said on this connection, until the broker proved
+    /// itself, and the `Hello` still to send.
+    said: Option<Greeting>,
+    hello: Vec<u8>,
+    /// The broker proved itself on this connection: `out` may go.
+    proved: bool,
+    /// Requests, sent once the broker proved itself.
     out: Vec<u8>,
     inbound: Vec<u8>,
     next: u32,
@@ -123,6 +139,9 @@ struct Link {
     /// this connection.
     #[cfg(feature = "ktest")]
     made: u32,
+    /// Bytes of requests sent to any broker, since boot.
+    #[cfg(feature = "ktest")]
+    sent: u64,
     /// Bytes of token ids the cells of ended sessions counted, by cell, to
     /// give back to the cells still live.
     credits: Vec<(u32, u64)>,
@@ -292,8 +311,18 @@ fn block_tokens(bytes: &[u8]) -> usize {
 
 static LINK: Global<Link> = Global::new(Link {
     at: None,
+    // The kernels that run tests and benchmarks have no control channel to
+    // get a key by (design D2 of `authenticate-broker-link`).
+    #[cfg(any(feature = "ktest", feature = "bench-cell"))]
+    key: Some(rhizo_accel::greet::TEST_KEY),
+    #[cfg(not(any(feature = "ktest", feature = "bench-cell")))]
+    key: None,
+    boot: None,
     socket: None,
     connected: false,
+    said: None,
+    hello: Vec::new(),
+    proved: false,
     out: Vec::new(),
     inbound: Vec::new(),
     next: 1,
@@ -304,6 +333,8 @@ static LINK: Global<Link> = Global::new(Link {
     reprefilled: 0,
     #[cfg(feature = "ktest")]
     made: 0,
+    #[cfg(feature = "ktest")]
+    sent: 0,
     credits: Vec::new(),
 });
 
@@ -488,19 +519,25 @@ impl Link {
         }
     }
 
-    /// Ends every session's turns with `errno`: the broker is gone.
-    fn lost(&mut self, net: &mut Net, errno: u32) {
+    /// Closes the connection; the next one starts with a new proof.
+    fn hang_up(&mut self, net: &mut Net) {
         if let Some(h) = self.socket.take() {
             net.release(h);
         }
-        self.connected = false;
-        self.out.clear();
-        self.inbound.clear();
-        self.waiting.clear();
+        (self.connected, self.proved, self.said) = (false, false, None);
+        self.hello.clear();
+        self.inbound = Vec::new();
         #[cfg(feature = "ktest")]
         {
             self.made = 0;
         }
+    }
+
+    /// Ends every session's turns with `errno`: the broker is gone.
+    fn lost(&mut self, net: &mut Net, errno: u32) {
+        self.hang_up(net);
+        self.out.clear();
+        self.waiting.clear();
         for s in &mut self.sessions {
             // An opening session's turn is still queued.
             if s.busy {
@@ -594,7 +631,7 @@ impl Link {
                     x.done = done;
                 }
             }
-            Reply::Closed { .. } => {}
+            Reply::Closed { .. } | Reply::Challenge { .. } => {}
             Reply::Failed { failure, .. } => {
                 let e = errno(failure);
                 if let Some((r, import, _)) = s.restoring
@@ -662,10 +699,22 @@ impl Link {
                 Err(_) => return false,
             }
         }
-        while !self.out.is_empty() {
-            match net.send(h, &self.out, None) {
+        if !self.proved && self.said.is_none() && !self.greet(at.1) {
+            return false;
+        }
+        // Until the broker proved itself, the hello only.
+        let out = match self.proved {
+            true => &mut self.out,
+            false => &mut self.hello,
+        };
+        while !out.is_empty() {
+            match net.send(h, out, None) {
                 Ok(n) => {
-                    self.out.drain(..n);
+                    out.drain(..n);
+                    #[cfg(feature = "ktest")]
+                    if self.proved {
+                        self.sent += n as u64;
+                    }
                 }
                 Err(NetError::Again) => break,
                 Err(_) => return false,
@@ -676,8 +725,16 @@ impl Link {
             return true;
         }
         loop {
+            // Of a broker that has not proved itself, its proof only.
+            let room = match self.proved {
+                true => 64 << 10,
+                false => frame::CHALLENGE_LEN - self.inbound.len(),
+            };
+            if room == 0 {
+                break;
+            }
             let inbound = &mut self.inbound;
-            match net.recv(h, 64 << 10, false, &mut |b| {
+            match net.recv(h, room, false, &mut |b| {
                 inbound.extend_from_slice(b);
                 true
             }) {
@@ -691,13 +748,73 @@ impl Link {
             match Reply::decode(&self.inbound) {
                 Ok((header, reply, used)) => {
                     self.inbound.drain(..used);
-                    self.reply(net, header, &reply);
+                    if self.proved {
+                        self.reply(net, header, &reply);
+                    } else if !self.challenged(&reply) {
+                        return false;
+                    }
                 }
-                Err(frame::Error::Short) => return true,
+                Err(frame::Error::Short) => {
+                    return self.proved || self.inbound.len() < frame::CHALLENGE_LEN;
+                }
                 // Spec `accelerators`, "A broker sends garbage".
                 Err(_) => return false,
             }
         }
+    }
+
+    /// Starts the proof on a new connection to `port` (design D1 of
+    /// `authenticate-broker-link`); `false` without a key, or without a
+    /// hardware random source: a number that can be guessed lets a false
+    /// broker replay an old proof.
+    fn greet(&mut self, port: u16) -> bool {
+        let mut fresh = [[0; NONCE_LEN]; 2];
+        if self.key.is_none() || !random_bytes(fresh.as_flattened_mut()) {
+            return false;
+        }
+        let [boot, kernel] = fresh;
+        let boot = *self.boot.get_or_insert(boot);
+        let hello = Request::Hello {
+            boot,
+            nonce: kernel,
+        };
+        hello.encode(Header { id: 0, domain: 0 }, &mut self.hello);
+        self.said = Some(Greeting {
+            boot,
+            kernel,
+            broker: [0; NONCE_LEN],
+            port,
+        });
+        true
+    }
+
+    /// Checks the broker's proof `reply`: right, the kernel's own goes
+    /// before the requests that wait.
+    fn challenged(&mut self, reply: &Reply) -> bool {
+        let (
+            Reply::Challenge {
+                nonce: broker,
+                proof,
+            },
+            Some(said),
+            Some(key),
+        ) = (reply, self.said, &self.key)
+        else {
+            return false;
+        };
+        let said = Greeting {
+            broker: *broker,
+            ..said
+        };
+        if !said.proves(key, Side::Broker, proof) {
+            return false;
+        }
+        let proof = said.proof(key, Side::Kernel);
+        let mut out = Vec::with_capacity(frame::GREETING_LEN + self.out.len());
+        Request::Prove { proof }.encode(Header { id: 0, domain: 0 }, &mut out);
+        out.append(&mut self.out);
+        (self.out, self.proved) = (out, true);
+        true
     }
 
     /// Session `s` ended: closed at the broker, now or once the broker made
@@ -761,6 +878,12 @@ impl Host {
             l.accels.push((id, models.to_vec()));
         });
         Ok(())
+    }
+
+    /// The key of the link to the broker, for its next connection.
+    #[cfg(any(feature = "ktest", feature = "control"))]
+    pub fn set_accel_key(key: Key) {
+        LINK.with(|l| l.key = Some(key));
     }
 
     /// Grants cell `holder` a handle on accelerator `id` with `rights` and
@@ -891,6 +1014,12 @@ impl Host {
                     .all(|s| s.turns.is_empty() && !s.busy && !s.opening)
         });
         quiet && !with_net(|net| net.has_turns())
+    }
+
+    /// Bytes of requests sent to any broker, since boot (tests).
+    #[cfg(feature = "ktest")]
+    pub fn accel_sent() -> u64 {
+        LINK.with(|l| l.sent)
     }
 
     /// Closes every open session at the broker, as a broker evicting them
@@ -1094,10 +1223,7 @@ impl Host {
                 if l.sessions.is_empty() && l.waiting.is_empty() && l.out.is_empty() {
                     // Nothing open, nothing owed: the connection closes, and
                     // the next session opens another.
-                    if let Some(h) = l.socket.take() {
-                        net.release(h);
-                    }
-                    (l.connected, l.inbound) = (false, Vec::new());
+                    l.hang_up(net);
                     #[cfg(feature = "ktest")]
                     {
                         l.made = 0;

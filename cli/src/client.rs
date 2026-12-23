@@ -123,7 +123,7 @@ impl Client {
         self.next_id += 1;
         let frame = request.encode_as(self.protocol, id).map_err(|_| {
             format!(
-                "this needs control protocol {VERSION} (signals from the host); the VM's kernel \
+                "this needs control protocol {VERSION} (accelerators); the VM's kernel \
                  speaks {}. {UPGRADE}",
                 self.protocol
             )
@@ -420,11 +420,11 @@ mod tests {
         }
     }
 
-    /// A signal from the host to a kernel of the version before is refused
-    /// before anything is sent, saying the kernel must be newer; a plain
-    /// kill still goes (design D9 of `add-signals`).
+    /// An accelerator for a kernel of the version before is refused before
+    /// anything is sent, its key among it, saying the kernel must be newer;
+    /// a kill still goes (design D2 of `authenticate-broker-link`).
     #[test]
-    fn kill_signal_needs_a_newer_kernel() {
+    fn an_accelerator_needs_a_newer_kernel() {
         let (ours, mut kernel) = UnixStream::pair().unwrap();
         let info = "pid=1\nvmm_pid=1\nvmm=fake\narch=x86_64\nmemory_mib=1\ncpus=1\nboot_ms=1\n";
         let mut client = Client {
@@ -436,13 +436,13 @@ mod tests {
             protocol: PREVIOUS,
             dir: Dir(std::path::PathBuf::new()),
         };
-        let signal = Request::Signal {
-            cell: 3,
-            sig: 15,
-            group: false,
-            tree: false,
+        let accel = Request::Accel {
+            name: b"fake".to_vec(),
+            models: vec![[1; 32]],
+            budget: rhizo_control::AccelBudget::default(),
+            key: rhizo_control::AccelKey([7; 32]),
         };
-        let why = client.send(&signal).unwrap_err();
+        let why = client.send(&accel).unwrap_err();
         assert!(
             why.contains(&format!("needs control protocol {VERSION}"))
                 && why.contains(&format!("kernel speaks {PREVIOUS}")),

@@ -9,6 +9,9 @@ rust-version.workspace = true
 # Not published to crates.io (workspace path dependencies only).
 publish = false
 
+[dependencies]
+rhizo-core = { path = "../rhizo-core" }
+
 [dev-dependencies]
 proptest = "1"
 
