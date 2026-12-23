@@ -534,7 +534,8 @@ In a bundle a binding applies to every member that holds the label.
   right is looked at where each call reaches the volume, so descriptors that
   were open for writing get `EROFS` too. A copy of a copy is the same.
 - A copy takes over a call its source was making. It repeats the call from
-  the bytes already moved: a write then fails with `EROFS`, a read goes on.
+  the bytes already moved: a read goes on; a write returns those bytes, or
+  `EROFS` if there were none.
   A thread waiting for a commit waits for it in the copy as well.
 - A template keeps the source's grant, so the volume stays attached while no
   copy runs. Revoking that grant takes the volume from the template and from

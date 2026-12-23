@@ -669,8 +669,9 @@ fn volume_stays_recorded_in_a_save_with_views() {
 
 /// Lets the cells and the disk go on for a while.
 fn pause(host: &mut Host) {
-    let until = crate::cell::now_ns() + 20_000_000;
-    run_until(host, |_| crate::cell::now_ns() >= until);
+    let cell = spawn(host, "sleeper", &[b"20000"]);
+    host.run_until(crate::cell::now_ns() + 20_000_000, |_| false);
+    assert!(host.kill(cell), "over while the cell sleeps");
 }
 
 /// A cell with a volume in mode `share`, up to where it waits for `/go`.
