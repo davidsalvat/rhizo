@@ -223,10 +223,7 @@ fn signal_to_suspended_cell() {
 /// cell (design D8): the resume renames it where the tree rekeys the cell.
 fn a_notice_filed_before_a_resume_follows_the_cell() {
     let mut host = Host::new();
-    let target = spawn(&mut host, "peers", &[b"target"]);
-    while host.output(target) != Some(b"ready\n") {
-        host.step();
-    }
+    let target = target_root(&mut host);
     let snapshot = host.suspend(target).expect("suspend");
     assert!(Host::file_signal(target, 15), "filed");
     let resumed = host
@@ -235,6 +232,8 @@ fn a_notice_filed_before_a_resume_follows_the_cell() {
     assert_ne!(resumed, target, "a new number");
     host.run(|h| h.finished(resumed).is_some());
     assert_eq!(ended(&host, resumed), (Ending::Signal(15), "".into()));
+}
+
 /// What `peers grant` and `peers hold` print before sending: an `O_PATH`
 /// descriptor reads nothing, and the signal right alone opens no channel.
 const THROUGH: &str = "read: -1 errno 9\nobserve: -1 errno 13\ninput: -1 errno 13\n";
