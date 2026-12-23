@@ -25,6 +25,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(kept_pages_through_forks_and_saves),
     ktest_case!(a_one_word_write_diffs_one_small_page),
     ktest_case!(two_threads_write_one_clean_large_page),
+    ktest_case!(a_large_page_partly_wiped_stays_split),
     ktest_case!(large_files_suspend_with_one_copy_of_room),
     ktest_case!(a_file_with_no_room_to_decode_is_refused),
     ktest_case!(a_file_of_holes_with_no_room_to_decode_is_refused),
@@ -771,6 +772,22 @@ fn two_threads_write_one_clean_large_page() {
         assert_eq!(written(&snapshot), [MMAP_BASE], "joined ({how:?})");
         let at = snapshot.find(MMAP_BASE).expect("mapped");
         assert_eq!(snapshot.page(at).size, PageSize::Large, "{how:?}");
+        ballast_end(&mut host, snapshot, how);
+    }
+}
+
+/// Design D1 of `smaller-diffs` with a wipe range (design D22 of
+/// `add-cell-hierarchy`): a cell saved with tracking marks one 4 KiB page
+/// of a clean 2 MiB page `MADV_WIPEONFORK` and writes 40 others, past the
+/// clean faults that join a page. The page stays split, so that only the
+/// marked page is captured as zeros: saved and resumed, every other page
+/// keeps its contents.
+fn a_large_page_partly_wiped_stays_split() {
+    for how in [Resume::Eager, Resume::Lazy] {
+        let mut host = Host::new();
+        let (snapshot, _) = ballast_diffed(&mut host, b"wipe", how);
+        let at = snapshot.find(MMAP_BASE).expect("mapped");
+        assert_eq!(snapshot.page(at).size, PageSize::Small, "{how:?}");
         ballast_end(&mut host, snapshot, how);
     }
 }

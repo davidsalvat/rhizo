@@ -296,7 +296,13 @@ pub(super) fn run_slice(
                 Trap::Fault(fault)
                     if fault.write_denied().is_some_and(|addr| {
                         sharing(live.shares, || {
-                            resolve_write(&pt, &mut CellTlb::new(None), &live.frames, addr)
+                            resolve_write(
+                                &pt,
+                                &mut CellTlb::new(None),
+                                &live.frames,
+                                &live.demand.wx,
+                                addr,
+                            )
                         })
                     }) =>
                 {
