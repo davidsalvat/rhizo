@@ -60,8 +60,18 @@ They are the tests of tasks 1.2 and 1.3.
 - **Bound: 1,024 requests and 4 MiB of payload for each session.** The
   kernel has at most one turn, one restore or one `Export` there; the rest
   are forks, one for each copy made during the call, and 1,024 is what one
-  cell may have in children. A request past the bound is answered
-  `Refused` at once and the session goes on. A `Close` is always taken.
+  cell may have in children.
+- **Bound for the whole broker: 64 MiB, and 16 MiB for one domain.** It
+  counts the frames that wait: behind a busy session, or for a place in
+  D3. No cell pays for this memory of the host, so it needs a total.
+- A request past any of these is answered `Unavailable` (D4) at once and
+  its session goes on: the same request may work later. A `Close` is
+  always taken.
+- **One domain cannot use it all; four together can.** The others then
+  still have every turn that can start at once answered, since only what
+  waits counts. A turn that would have to wait fails with `EIO`, a save
+  keeps a session's token ids without its KV, and a fork is refused: its
+  copy starts from its token ids at its next turn (D5).
 - **`Close` is answered at once.** The session takes no more requests.
   - With no `Fork` waiting, it ends there: its call's late answer is
     dropped, and the call and the queued requests are answered
@@ -144,7 +154,11 @@ again. The cell would also have to know whether its text was kept.
   has nothing to put back: every later turn on that session gets `EIO`,
   and the cell opens another. This applies to local engines too.
 
-## Known gap
+## Known gaps
+
+**A hosted session's transcript has no limit of its own.** The broker
+keeps it whole, and `accel.mem` bounds nothing there, as in D3. That is so
+today, and this change bounds only what waits.
 
 **A failed turn is charged to nobody.** A provider may work, and bill, for
 a turn whose answer never came, as when the time ran out. The operator

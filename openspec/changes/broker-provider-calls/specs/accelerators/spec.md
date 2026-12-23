@@ -6,10 +6,7 @@
 While the broker waits for a hosted model's answer on one session, it
 SHALL go on answering every other session, those of the same connection
 among them. A provider's error, a timeout or an answer it cannot read
-SHALL fail only the request that met it, and SHALL end no session. The
-calls in flight SHALL be bounded, in all and for each domain, and the
-domains whose calls wait SHALL be served in turn.
-
+SHALL fail only the request that met it, and SHALL end no session.
 #### Scenario: A provider that takes its time
 - **WHEN** a provider holds back its answer to one session's turn and a session of another domain sends a turn on the same connection
 - **THEN** the second is answered first, and the first once its provider answers
@@ -18,10 +15,6 @@ domains whose calls wait SHALL be served in turn.
 - **WHEN** a provider answers one turn with status 500 and answers the next
 - **THEN** the first turn fails, the same session's next turn is answered, and the sessions of other domains never notice
 
-#### Scenario: One domain asks for too much
-- **WHEN** one domain has more turns waiting for a provider than it may have in flight and another domain sends a turn
-- **THEN** the other domain's turn goes to its provider at once
-
 #### Scenario: Closed while its provider thinks
 - **WHEN** a cell closes a session whose turn is in flight
 - **THEN** the broker answers the close at once, the late answer reaches nobody, and a copy forked from the session before the close goes on
@@ -29,6 +22,20 @@ domains whose calls wait SHALL be served in turn.
 #### Scenario: A warm-up that fails
 - **WHEN** a session on a hosted model is forked and the provider fails the request that warms its cache
 - **THEN** the copy is made and its turns are answered
+
+### Requirement: What waits for providers is bounded
+The calls in flight SHALL be bounded, in all and for each domain, and the
+domains whose calls wait SHALL be served in turn. The memory of the
+requests that wait SHALL be bounded, for each session, for each domain and
+in all; a request past a bound SHALL fail at once and end no session.
+
+#### Scenario: One domain asks for too much
+- **WHEN** one domain has more turns waiting for a provider than it may have in flight and another domain sends a turn
+- **THEN** the other domain's turn goes to its provider at once
+
+#### Scenario: Too much waiting
+- **WHEN** one domain's waiting requests take all the memory a domain may have there, and it sends one more that has to wait
+- **THEN** that request fails, its session goes on, and a request of another domain may still wait
 
 ### Requirement: A failed turn leaves nothing
 A turn that fails SHALL leave the session's context as it was before the
