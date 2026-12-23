@@ -35,7 +35,7 @@ impl Lock for Spin {
     }
 }
 
-fn spin(tree: Tables) -> Box<dyn Lock> {
+pub(super) fn spin(tree: Tables) -> Box<dyn Lock> {
     Box::new(Spin(Global::new(tree)))
 }
 
@@ -419,6 +419,11 @@ impl Host {
     )]
     pub fn export_with_views(&mut self, snapshot: &Snapshot) -> Option<Vec<u8>> {
         let crc = crate::arch::mem::crc32c;
+        // A first export, and its files decoded from it.
+        let held = snapshot.held_bytes();
+        if !cells_may_take(2 * held) {
+            return None;
+        }
         let bytes = snapshot.export(&DirectMap, crc);
         let mut out = Snapshot::from_bytes(bytes, user::MACHINE, crc).ok()?;
         let mut handles = out.handles();
@@ -446,6 +451,11 @@ impl Host {
             }
             named
         });
+        // Then the export grows by the volumes, and is exported again.
+        let volumes: u64 = named.iter().map(|(_, v)| v.charged()).sum();
+        if !cells_may_take(held + 2 * volumes) {
+            return None;
+        }
         for (at, volume) in named {
             let Some((path, _, false)) = points.get(at) else {
                 continue; // its own volume: its files are there already

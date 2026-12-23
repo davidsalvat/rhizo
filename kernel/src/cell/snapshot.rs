@@ -78,6 +78,9 @@ impl Host {
         if let Some(lazy) = &live.demand.lazy {
             bytes += 2 * lazy.pending_bytes();
         }
+        // Its files are copied into the snapshot too, encoded: as many
+        // bytes as the pages that hold them, or more.
+        bytes += live.fs.encoded_len() as u64;
         // What its memory limit leaves is its own (design D4 of
         // `add-cell-hierarchy`): its snapshot stays charged to it.
         if !may_take(&live.frames, bytes) {
@@ -421,6 +424,9 @@ impl Host {
         };
         let mut children = Vec::with_capacity(n);
         for _ in 0..n {
+            if !may_copy(&parent.cell) {
+                break;
+            }
             let Some(child) = self.child_of(
                 parent.cell.clone(),
                 parent.fs.clone(),
@@ -579,7 +585,8 @@ impl Host {
         let mut bytes = 0;
         PageTable::<Format>::from_root(cell.root)
             .for_each_lower_leaf(&DirectMap, &mut |_, _, size, _| bytes += size.bytes());
-        if !cells_may_take(2 * bytes) {
+        // The snapshot and its export each hold its pages and its files.
+        if !cells_may_take(2 * (bytes + fs.encoded_len() as u64)) {
             return None;
         }
         let (files, sockets) = export_sockets(fs);
@@ -682,6 +689,9 @@ impl Host {
             return None;
         }
         let (cell, fs, wx) = &self.templates[index];
+        if !may_copy(cell) {
+            return None;
+        }
         let (cell, fs, wx) = (cell.clone(), fs.clone(), wx.clone());
         let ends: Vec<u32> = match any_handles() {
             true => fs.sockets().collect(),
@@ -779,4 +789,23 @@ fn loaded_generation(saved: u64) -> u64 {
             return generation;
         }
     }
+}
+
+/// Threads a copy takes without asking: their table (under 60 KiB) fits
+/// in what the kernel keeps free for itself.
+const FEW_THREADS: usize = 64;
+
+/// Whether `cell` may be copied: its thread table, which a cell of
+/// thousands of threads makes megabytes long, fits. Otherwise the copy
+/// fails as it does for lack of frames, instead of an allocation the
+/// kernel heap cannot grow for ending the kernel.
+#[inline]
+pub(super) fn may_copy(cell: &Cell) -> bool {
+    cell.threads.len() <= FEW_THREADS || room_for_threads(cell.threads.len())
+}
+
+#[cold]
+#[inline(never)]
+fn room_for_threads(threads: usize) -> bool {
+    cells_may_take((threads * core::mem::size_of::<rhizo_cell::threads::Thread>()) as u64)
 }

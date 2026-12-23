@@ -501,6 +501,11 @@ impl Host {
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn load_bundle(&mut self, bytes: &[u8]) -> Result<Vec<u32>, BundleError> {
+        // Its members are copied out of it, and each one's files once more
+        // as they are checked: refused `NoMemory` when that does not fit.
+        if !cells_may_take(2 * bytes.len() as u64) {
+            return Err(BundleError::Bundle(rhizo_snapshot::FormatError::NoMemory));
+        }
         let mut members = bundle::decode(bytes, user::MACHINE, crate::arch::mem::crc32c)?;
         let refused = BundleError::Bundle(rhizo_snapshot::FormatError::BadTree);
         let mut lives: Vec<(Option<u32>, Recorded, Box<Live>)> = Vec::new();

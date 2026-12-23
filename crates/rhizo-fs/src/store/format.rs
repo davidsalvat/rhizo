@@ -47,7 +47,7 @@ pub const VOLUMES: usize = 32;
 /// Longest volume name.
 pub const VOLUME_NAME_MAX: usize = 63;
 /// Most files and directories a volume may be created with.
-pub const FILES_MAX: u32 = 1 << 20;
+pub const FILES_MAX: u32 = 1 << 15;
 /// Smallest and largest cache of a volume, in blocks (1 MiB, 1 GiB).
 pub const CACHE_MIN: u32 = 256;
 pub const CACHE_MAX: u32 = 1 << 18;

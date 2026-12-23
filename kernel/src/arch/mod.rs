@@ -5,8 +5,8 @@
 //!   text, rodata, data, stack_guard, virt_to_phys}`
 //! - `platform`: `Format` (page-table entry format), `cmdline`,
 //!   `for_each_ram`, `for_each_reserved`, `map_devices`; in builds that run
-//!   cells, `for_each_virtio_mmio`, `pci_ecam`, `pci_window`, `map_device`
-//!   and `Mmio` (a device's registers)
+//!   cells, `for_each_virtio_mmio`, `pci_ecam`, `pci_window`, `map_device`,
+//!   `late_device` and `Mmio` (a device's registers)
 //! - `console`: `init`, `BootConsole`; in control builds, `control::{read_byte,
 //!   write}` (the UART both ways); `power`: `init`, `Machine`
 //! - `cpu`: `init`, `supports_1gib_pages`, `activate`, `CpuTlb`, `flush_all`

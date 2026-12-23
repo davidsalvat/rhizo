@@ -43,8 +43,8 @@ use alloc::vec::Vec;
 use rhizo_cap as cap;
 use rhizo_cell::quota::Quota;
 use rhizo_control::{
-    Body, CpuProfile, Decoder, Error, Item, Message, ModuleInfo, Placement, Request, Run, State,
-    Stats, VERSION,
+    Body, CpuProfile, Decoder, Error, Item, MAX_OUTPUT, Message, ModuleInfo, Placement, Request,
+    Run, State, Stats, VERSION,
 };
 use rhizo_hal::CycleCounter;
 use rhizo_mm::FRAME_SIZE;
@@ -1055,10 +1055,7 @@ impl Server {
     ) -> Outcome {
         // A delta file loads against its base module (design D4 of
         // `add-cell-modules`).
-        let mut snapshot = self
-            .host
-            .read_snapshot(bytes)
-            .map_err(|e| (Error::BadSnapshot, describe(e)))?;
+        let mut snapshot = self.host.read_snapshot(bytes).map_err(refused)?;
         // A CPU profile this CPU cannot keep, said before anything is made
         // (design D5 of `add-cpu-profile`).
         Host::cpu_kept(&snapshot).map_err(|why| (Error::BadSnapshot, why))?;
@@ -1200,6 +1197,9 @@ impl Server {
         }
         let cells = self.host.load_bundle(bytes).map_err(|e| {
             let why = match e {
+                BundleError::Bundle(FormatError::NoMemory) => {
+                    return refused(FormatError::NoMemory);
+                }
                 BundleError::Bundle(FormatError::BadTree) => {
                     String::from("its tree is malformed, or a member does not fit under its parent")
                 }
@@ -1426,10 +1426,10 @@ impl Server {
             {
                 keep(&mut entry.out, &new);
             }
-            if !entry.out.is_empty() {
+            for data in core::mem::take(&mut entry.out).chunks(MAX_OUTPUT) {
                 let message = Message::Output {
                     cell: entry.id,
-                    data: core::mem::take(&mut entry.out),
+                    data: data.to_vec(),
                 };
                 for &w in &entry.watchers {
                     send(w, &message);
@@ -1681,6 +1681,18 @@ fn transfer(e: cell::Transfer) -> (Error, String) {
         cell::Transfer::Stalled => String::from("the transfer stalled"),
     };
     (Error::Failed, why)
+}
+
+/// A file the kernel does not load: `NoMemory` when it has no room to
+/// decode it, else why the bytes are not a snapshot it loads.
+fn refused(e: FormatError) -> (Error, String) {
+    match e {
+        FormatError::NoMemory => (
+            Error::NoMemory,
+            String::from("the kernel has no room to decode the file"),
+        ),
+        e => (Error::BadSnapshot, describe(e)),
+    }
 }
 
 /// Why bytes are not a snapshot this kernel loads, for people (spec

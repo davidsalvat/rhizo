@@ -86,6 +86,13 @@ impl Volume {
         self.with(|t| t.charged())
     }
 
+    /// Bytes of its memory ([`Shape::memory`](store::format::Shape::memory))
+    /// this volume on disk holds now, at least: its cached blocks, its
+    /// block maps and its nodes, without their names.
+    pub fn held(&self) -> u64 {
+        self.with(|t| t.held())
+    }
+
     /// Whether `self` and `other` are the same volume.
     pub fn same(&self, other: &Volume) -> bool {
         Arc::ptr_eq(&self.0, &other.0)

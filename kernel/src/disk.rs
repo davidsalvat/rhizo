@@ -34,7 +34,7 @@ static DISK: Global<Disk> = Global::new(Disk {
     sent: [None; REQUESTS],
 });
 /// Whether a request is in flight: all a poll reads otherwise.
-static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// How long the disk has to answer a request before it is given up.
 const REQUEST_NS: u64 = 30_000_000_000;
@@ -58,10 +58,6 @@ fn say(what: core::fmt::Arguments) {
 
 /// The size of the disk in blocks, `None` without one. The first call
 /// looks for it; one that finds no memory for its buffers looks again.
-#[cfg_attr(
-    not(feature = "ktest"),
-    allow(dead_code, reason = "used by in-kernel tests; volumes use it next")
-)]
 pub fn blocks() -> Option<u64> {
     DISK.with(|d| {
         if !d.searched {
@@ -84,33 +80,30 @@ pub fn blocks() -> Option<u64> {
 /// Starts `op` on the disk [`blocks`] found; `to` takes the answer, under
 /// the tag returned. The host's next poll must then be made due, so that
 /// it looks for the answer.
-#[cfg_attr(
-    not(feature = "ktest"),
-    allow(dead_code, reason = "used by in-kernel tests; volumes use it next")
-)]
 pub fn submit(op: Op<'_>, to: Receiver) -> Result<Tag, Refused> {
     DISK.with(|d| {
         let tag = d.device.as_mut().ok_or(Refused::Lost)?.submit(op)?;
         d.sent[tag] = Some((crate::cell::now_ns(), to));
-        IN_FLIGHT.store(true, Ordering::Relaxed);
+        BUSY.store(true, Ordering::Relaxed);
         Ok(tag)
     })
 }
 
-/// Hands over what the disk finished; returns whether requests are still
-/// in flight.
+/// Whether the host is to [`poll`]: requests are in flight, or the last
+/// poll handed over what there was. The host's run then looks at its stop
+/// condition before it waits for anything else.
 #[inline(always)]
-pub fn poll(now_ns: u64) -> bool {
-    IN_FLIGHT.load(Ordering::Relaxed) && poll_in_flight(now_ns)
+pub fn busy() -> bool {
+    BUSY.load(Ordering::Relaxed)
 }
 
-#[cold]
-#[inline(never)]
-fn poll_in_flight(now_ns: u64) -> bool {
+/// Hands over what the disk finished.
+pub fn poll(now_ns: u64) {
     DISK.with(|d| {
         let Some(device) = &mut d.device else {
-            return false;
+            return;
         };
+        let asked = d.sent.iter().any(Option::is_some);
         hand_over(device, &mut d.sent);
         let late = |&(at, _): &(u64, Receiver)| now_ns.saturating_sub(at) >= REQUEST_NS;
         if d.sent.iter().flatten().any(late) {
@@ -118,10 +111,8 @@ fn poll_in_flight(now_ns: u64) -> bool {
             device.lose();
             hand_over(device, &mut d.sent);
         }
-        let in_flight = d.sent.iter().any(Option::is_some);
-        IN_FLIGHT.store(in_flight, Ordering::Relaxed);
-        in_flight
-    })
+        BUSY.store(asked, Ordering::Relaxed);
+    });
 }
 
 fn hand_over(device: &mut Device, sent: &mut [Option<(u64, Receiver)>; REQUESTS]) {

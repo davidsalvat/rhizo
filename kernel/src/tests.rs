@@ -61,6 +61,7 @@ mod snapshots;
 mod stack;
 mod threads;
 mod views;
+mod volumes;
 mod wasm;
 
 use boot::*;
@@ -84,6 +85,7 @@ const AREAS: &[&[TestCase]] = &[
     cpu::ALL,
     files::ALL,
     disk::ALL,
+    volumes::ALL,
     density::ALL,
     isolation::ALL,
     quotas::ALL,
