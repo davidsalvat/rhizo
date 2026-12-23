@@ -519,6 +519,13 @@ In a bundle a binding applies to every member that holds the label.
   can take its number **in the same commit**, which the record does not
   tell apart. So `save` waits for the commit recorded while the cell is
   still suspended, before its bytes leave the kernel (task 4.2).
+- Those nodes move out of the cell's files as it is suspended: nothing is
+  allocated for them in the volume. What they take in the kernel counts
+  against the memory of the suspended cell; past its limit, or without
+  room for the table's entry, the suspend is refused and the cell runs on.
+- A write or truncation through a live view needs the view's right to
+  write, whatever the descriptor's flags say: a snapshot's flags come
+  from bytes anyone may have written.
 - `save --with-views` keeps a volume's record and what is open on it.
 
 **Why copies only read.** Two copies of one agent believe they are the

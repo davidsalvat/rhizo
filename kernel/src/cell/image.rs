@@ -37,19 +37,18 @@ fn surplus(root: u64) -> u64 {
 /// [`IMAGES`] lock.
 static NEXT_LOOK: AtomicU64 = AtomicU64::new(0);
 
-/// Drops the [`spare`] images; returns whether there was one. A cell that
-/// lets go of a page takes it from what cells map and adds it to what the
-/// image's end would free, so an image with a surplus of `n` frames is not
-/// spare before `n / 2` were let go: until then nothing is walked, and a
-/// cell whose allocations fail in a loop costs no walk each (design D3 of
-/// `keep-mapped-images`).
-fn drop_spare(images: &mut Images<KEPT_IMAGES>) -> bool {
+/// Drops the [`spare`] images. A cell that lets go of a page takes it from
+/// what cells map and adds it to what the image's end would free, so an
+/// image with a surplus of `n` frames is not spare before `n / 2` were let
+/// go: until then nothing is walked, and a cell whose allocations fail in a
+/// loop costs no walk each (design D3 of `keep-mapped-images`).
+fn drop_spare(images: &mut Images<KEPT_IMAGES>) {
     let dropped = SHARED.with(|refs| refs.dropped);
     if dropped < NEXT_LOOK.load(Ordering::Relaxed) {
-        return false;
+        return;
     }
     let mut least = u64::MAX;
-    let any = images.take_spare(
+    images.take_spare(
         |root| {
             let surplus = surplus(root);
             if surplus > 0 {
@@ -66,19 +65,45 @@ fn drop_spare(images: &mut Images<KEPT_IMAGES>) -> bool {
         },
     );
     NEXT_LOOK.store(dropped.saturating_add(least.div_ceil(2)), Ordering::Relaxed);
-    any
 }
 
 /// Drops every [`spare`] image kept loaded and every file page kept whose
-/// dropping frees memory (design D3 of `close-cross-cell-leaks`); returns
-/// whether there was one. Pages that cells map stay kept.
+/// dropping frees memory (design D3 of `close-cross-cell-leaks`). Pages
+/// that cells map stay kept. Whoever is short of memory tries again after
+/// it, whatever it dropped: another CPU may have dropped it all while this
+/// one waited for the locks.
 #[cfg_attr(
     not(feature = "ktest"),
     allow(dead_code, reason = "also used by in-kernel tests")
 )]
-pub fn drop_images() -> bool {
-    let any = IMAGES.with(drop_spare);
-    PAGES.with(|pages| pages.trim(&mut ImageFrames)) || any
+pub fn drop_images() {
+    IMAGES.with(drop_spare);
+    PAGES.with(|pages| pages.trim(&mut ImageFrames));
+}
+
+/// Whether CPU 1 gets a frame from [`KernelFrames`] when its first try
+/// finds none and this CPU, which holds the lock of what is kept loaded as
+/// one that drops it does, frees `spare` before CPU 1 can look for more.
+/// Called with no frame free but `spare`, and nothing left to drop.
+#[cfg(feature = "ktest")]
+pub fn takes_what_another_cpu_drops(spare: u64) -> bool {
+    fn take(_: u64) -> u64 {
+        KernelFrames.alloc().unwrap_or(0)
+    }
+    IMAGES.with(|_| {
+        memory::LOW.store(false, Ordering::Relaxed);
+        crate::smp::post(1, take, 0);
+        // Set by the try that finds none, with the allocator's lock held.
+        while !memory::LOW.load(Ordering::Relaxed) {
+            core::hint::spin_loop();
+        }
+        KernelFrames.free(spare, PageSize::Small);
+    });
+    let taken = crate::smp::join(1);
+    if taken != 0 {
+        KernelFrames.free(taken, PageSize::Small);
+    }
+    taken != 0
 }
 
 /// The executables kept loaded, in order of use, the most recent last.
@@ -112,7 +137,10 @@ pub(super) fn image_frames() -> Vec<u64> {
 /// Whether cells may take `bytes` more, dropping the images kept loaded if
 /// that is what it takes (design D4 of `add-image-cache`).
 pub(crate) fn cells_may_take(bytes: u64) -> bool {
-    memory::cells_may_take(bytes) || (drop_images() && memory::cells_may_take(bytes))
+    memory::cells_may_take(bytes) || {
+        drop_images();
+        memory::cells_may_take(bytes)
+    }
 }
 
 /// A space of its own holding the segments of the executable `data`, parsed

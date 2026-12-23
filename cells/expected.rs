@@ -32,6 +32,7 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
     ("peek", "", Ending::Fault),
     ("yielder", "", Ending::Exit(0)),
     ("ballast", "filled\nchecked\n", Ending::Exit(0)),
+    ("keeper", "ready\ndone\n", Ending::Exit(0)),
     ("forkme", "ready\nown ok\n", Ending::Exit(0)),
     ("deep", "deep\ndeep ok\n", Ending::Exit(0)),
     ("diary", "ready\nown ok\n", Ending::Exit(0)),

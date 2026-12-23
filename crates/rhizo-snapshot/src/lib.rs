@@ -71,7 +71,7 @@
 //! no tracked save, version 19 to 20 no volume on disk (a version-19 file
 //! holds none, nor a call that moved a part of its bytes, and reads the
 //! same in version 20), version 20 to 21 no peer of a connected datagram
-//! socket (a version-20 file does not say it). The kernel reads only the current and the previous version; `rhizo
+//! socket and no refused connection (a version-20 file does not say them). The kernel reads only the current and the previous version; `rhizo
 //! snapshot upgrade` converts older files.
 //!
 //! A delta file (version 16, design D4 of `add-cell-modules`) records the
@@ -642,7 +642,8 @@ impl Snapshot {
     /// of it, every clean page a base page record (the host names the base
     /// by digest before loading it). With `id`, the file's export id: then
     /// the snapshot holds `id` as the cell's last tracked save, and every
-    /// writable page is clean, unchanged since this save. A diff without
+    /// page but write-or-execute ones is clean, unchanged since this save
+    /// (read-only ones too: change `smaller-diffs`, design D2). A diff without
     /// `id` changes neither, so the next diff is still against `since`.
     pub fn export_tracked(
         &mut self,
@@ -660,8 +661,7 @@ impl Snapshot {
             for i in 0..self.page_count() {
                 let flags = self.page(i).flags;
                 let at = self.records + i * RECORD + CLEAN_AT;
-                self.bytes[at] =
-                    (flags.is_writable() && !flags.contains(PageFlags::WRITE_OR_EXEC)) as u8;
+                self.bytes[at] = !flags.contains(PageFlags::WRITE_OR_EXEC) as u8;
             }
             self.tracked = true;
         }
@@ -1573,8 +1573,13 @@ impl Snapshot {
         let page = self.page(index);
         // A clean page is mapped read-only with the clean mark: its first
         // write makes it writable and not clean (design D1 of `diff-save`).
-        let flags = match self.tracked && page.flags.is_writable() && self.clean(index) {
-            true => PageFlags::USER | PageFlags::NO_EXECUTE | PageFlags::CLEAN,
+        // A clean read-only page keeps its flags, with the kept mark
+        // (design D2 of `smaller-diffs`).
+        let flags = match self.tracked && self.clean(index) {
+            true if page.flags.is_writable() => {
+                PageFlags::USER | PageFlags::NO_EXECUTE | PageFlags::CLEAN
+            }
+            true => page.flags | PageFlags::KEPT,
             false => page.flags,
         };
         if let Data::Frame(phys) = page.data
@@ -1946,8 +1951,8 @@ fn from_19(_bytes: &[u8]) {}
 
 /// Version 20 to 21 (`bytes` without their checksum): nothing to add. A
 /// version-20 socket record has no flag for a peer: it reads as a datagram
-/// socket that is not connected, as version 20 resumed it (change
-/// `keep-datagram-peer`).
+/// socket that is not connected, and a refused connection as a reset one,
+/// as version 20 resumed them (change `keep-datagram-peer`).
 fn from_20(_bytes: &[u8]) {}
 
 /// A function computing the CRC-32C of exported snapshots: [`crc32c`], or

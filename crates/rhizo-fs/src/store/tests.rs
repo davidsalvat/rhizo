@@ -1591,6 +1591,10 @@ fn forged_open_files_are_refused_or_closed() {
         b[cwd..cwd + 4].copy_from_slice(&at.to_le_bytes());
         assert!(Fs::decode(&b).is_err(), "at {at}");
     }
+    // A working directory elsewhere than its record says.
+    let elsewhere = [&0u32.to_le_bytes(), &good[4..]].concat();
+    assert_eq!(good[..4], point.to_le_bytes());
+    assert!(Fs::decode(&elsewhere).is_err());
     assert!(Fs::decode(&good[..good.len() - 1]).is_err());
     assert!(Fs::decode(&[&good[..], &[0]].concat()).is_err());
     let file = m.fs.fstat(f).unwrap().unwrap().ino as u32;
@@ -1601,4 +1605,39 @@ fn forged_open_files_are_refused_or_closed() {
         fs.attach(0, &m.volume).unwrap();
         assert_eq!(fs.getcwd(), b"/v", "no directory there");
     }
+}
+
+/// Design D8: a descriptor open for writing, as bytes from anyone may say it
+/// was, writes nothing through a view that may only read.
+#[test]
+fn a_read_only_view_is_not_written_through_a_forged_descriptor() {
+    let (disk, entry) = made(SMALL);
+    let mut m = Machine::new(disk, &entry);
+    let f = m.open("/v/f", CREATE).unwrap();
+    m.write(f, 0, b"as it was").unwrap();
+    let mut reader = Fs::new();
+    reader.mount_live(b"/v", &m.volume, false).unwrap();
+    let read = OpenFlags {
+        read: true,
+        ..OpenFlags::default()
+    };
+    let r = reader.open(None, b"/v/f", read, 0).unwrap();
+    let (honest, mut forged) = (encoded(&reader), encoded(&reader));
+    // The one description's flags, before its volume's record: found as the
+    // only byte that makes them `O_RDWR` when set.
+    let at = (0..honest.len()).find(|&i| {
+        forged[i] ^= 2;
+        let there = Fs::decode(&forged).is_ok_and(|fs| fs.status_flags(r) == Ok(2));
+        if !there {
+            forged[i] ^= 2;
+        }
+        there
+    });
+    assert!(at.is_some(), "no flags in the encoding");
+    let mut fs = Fs::decode(&forged).unwrap();
+    fs.attach(0, &m.volume).unwrap();
+    std::mem::swap(&mut m.fs, &mut fs);
+    assert_eq!(m.write(r, 0, b"forged"), Err(Error::ReadOnly));
+    assert_eq!(m.call(|fs| fs.truncate(r, 0)), Err(Error::ReadOnly));
+    assert_eq!(rest(&mut m, r).unwrap(), b"as it was");
 }

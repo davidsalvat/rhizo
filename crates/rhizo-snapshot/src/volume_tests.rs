@@ -172,6 +172,23 @@ fn forged_volume_records_are_refused() {
         let b = forged(&bytes, at, &with.to_le_bytes());
         assert_eq!(read(&b).err(), bad, "{with} at {at}");
     }
+    // A working directory in the volume, recorded elsewhere, or in a node
+    // that is no directory of it.
+    let (mut fs, _, _) = holder(&on_disk());
+    fs.chdir(b"/a/v").unwrap();
+    let bytes = exported_as(|_| {}, &fs, &h);
+    let mut files = Vec::new();
+    fs.encode(&mut files);
+    let start = bytes.windows(files.len()).position(|w| w == files);
+    let start = start.expect("the files as encoded");
+    assert!(read(&bytes).is_ok());
+    let b = forged(&bytes, start, &0u32.to_le_bytes());
+    assert!(read(&b).is_err(), "the root, not the volume");
+    let node = start + files.len() - 12;
+    let b = forged(&bytes, node, &1u32.to_le_bytes());
+    let mut point = read(&b).expect("only its volume can tell").files();
+    point.attach(0, &on_disk()).unwrap();
+    assert_eq!(point.getcwd(), b"/a/v", "the volume's root");
     let no_label = Handles {
         handles: vec![Handle {
             label: rhizo_cap::Label::default(),

@@ -20,7 +20,6 @@
 
 use super::*;
 use crate::disk;
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use rhizo_cell::threads::Wait;
 use rhizo_fs::store::attach::{Attach, Last, TableError};
@@ -563,37 +562,54 @@ pub(super) fn disk_looked(live: &mut Live) {
 /// What suspended cells have open on volumes: their files stay whatever
 /// their names do (design D8). A cell's go as it is resumed, as it ends, and
 /// those on a volume with its grant.
-static PARKED: Global<BTreeMap<u32, Parked>> = Global::new(BTreeMap::new());
+static PARKED: Global<Vec<(u32, Parked)>> = Global::new(Vec::new());
 
-/// Cell `id`, with files `fs`, is suspended: what it has open on volumes is
-/// held for its resume.
-pub(super) fn park(id: u32, fs: &Fs) {
-    if fs.on_disk() {
-        let parked = fs.park();
-        if !parked.is_empty() {
-            PARKED.with(|p| p.insert(id, parked));
-        }
+/// Before `live`, which has volumes, is suspended: counts what it has open
+/// on them against its memory and makes room for it in [`PARKED`]. `false`,
+/// having changed nothing, if there is no memory for that.
+pub(super) fn may_park(live: &Live) -> bool {
+    let cost = live.fs.parked_cost();
+    if !live.frames.charge(cost) {
+        return false;
     }
+    let room = PARKED.with(|p| p.try_reserve(1).is_ok());
+    if !room {
+        live.frames.credit(cost);
+    }
+    room
+}
+
+/// Cell `id`, captured, is about to end, suspended: what its files `fs` have
+/// open on volumes is held for its resume ([`may_park`] made the room).
+pub(super) fn park(id: u32, fs: &mut Fs) {
+    let parked = fs.park();
+    if !parked.is_empty() {
+        PARKED.with(|p| p.push((id, parked)));
+    }
+}
+
+fn take_parked(id: u32) -> Option<Parked> {
+    PARKED.with(|p| {
+        let at = p.iter().position(|x| x.0 == id)?;
+        Some(p.swap_remove(at).1)
+    })
 }
 
 /// Cell `id` has its files open again, or gave them up.
 pub(super) fn unpark(id: u32) {
     // Closed with the table free: a volume may go with it.
-    drop(PARKED.with(|p| p.remove(&id)));
+    drop(take_parked(id));
 }
 
 /// Suspended cell `id` lost its grant on `volume`: what it had open there is
 /// closed.
 pub(super) fn close_parked(id: u32, volume: &Volume) {
-    let closed = PARKED.with(|p| {
-        let parked = p.get_mut(&id)?;
-        let closed = parked.take(volume);
-        if parked.is_empty() {
-            p.remove(&id);
+    if let Some(mut parked) = take_parked(id) {
+        parked.close(volume);
+        if !parked.is_empty() {
+            PARKED.with(|p| p.push((id, parked))); // where it was: room for it
         }
-        Some(closed)
-    });
-    drop(closed);
+    }
 }
 
 impl Live {

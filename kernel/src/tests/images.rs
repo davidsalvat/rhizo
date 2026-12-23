@@ -8,6 +8,7 @@ use rhizo_cell::quota::Quota;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(an_image_spawned_again_starts_fresh),
     ktest_case!(kept_images_give_way_to_cells),
+    ktest_case!(what_another_cpu_drops_is_enough),
     ktest_case!(a_mapped_image_stays_public_short_of_memory),
     ktest_case!(a_mapped_image_stays_public_as_others_load),
     ktest_case!(a_cell_from_a_kept_image_suspends_resumes_and_forks, 167),
@@ -113,6 +114,19 @@ fn kept_images_give_way_to_cells() {
     assert_eq!(output, b"hello from a cell\n");
     drop(output);
     assert_eq!(memory_balance(), before, "nothing leaked");
+}
+
+/// A CPU short of frames while another one drops what is kept loaded gets
+/// a frame of those, though it finds nothing left to drop itself.
+fn what_another_cpu_drops_is_enough() {
+    if crate::smp::count() == 1 {
+        return;
+    }
+    crate::cell::drop_images();
+    let spare = memory::alloc_for_cell(1).expect("a frame");
+    assert!(without_free_frames(|| {
+        crate::cell::takes_what_another_cpu_drops(spare)
+    }));
 }
 
 /// A cell started from a kept executable is a cell like any other: it is
