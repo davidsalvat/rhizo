@@ -1176,7 +1176,7 @@ impl Server {
             (false, Some(p)) => self.at(p.parent).map(|e| e.root),
             (false, None) => None,
         };
-        self.cells.push(Entry {
+        self.enter(Entry {
             id,
             image: b"loaded".to_vec(),
             place,
@@ -1425,13 +1425,12 @@ impl Server {
     }
 
     /// Enters kernel cell `cell`, running `image`, in the table under the
-    /// next identifier, and returns it.
-    /// Enters running cell `cell` in the table; its row counts for the
-    /// domain of `root`, its own without one.
+    /// next identifier, and returns it. Its row counts for the domain of
+    /// `root`, its own without one.
     fn add(&mut self, image: Vec<u8>, cell: u32, root: Option<u32>) -> u32 {
         let id = self.next;
         self.next += 1;
-        self.cells.push(Entry {
+        self.enter(Entry {
             id,
             image,
             place: Place::Live(cell),
@@ -1469,7 +1468,6 @@ impl Server {
     /// Takes the cells that ended (or were suspended) from the kernel: their
     /// last output, and how they ended.
     fn reap(&mut self) {
-        let mut over = Vec::new();
         for finished in self.host.take_finished() {
             let Some(entry) = self.cells.iter_mut().find(|e| e.cell == finished.id) else {
                 continue;
@@ -1487,16 +1485,21 @@ impl Server {
                         State::Killed
                     }
                 };
-                over.push((entry.id, state));
+                let id = entry.id;
                 ended(finished.id, state);
+                self.end(id, state);
             }
-        }
-        for (id, state) in over {
-            self.end(id, state);
         }
         if core::mem::take(&mut self.news.0) {
             self.end_waiting();
         }
+    }
+
+    /// Adds a row, with room for its end in the list of those that ended:
+    /// a cell ends also when there is no memory.
+    fn enter(&mut self, entry: Entry) {
+        self.cells.push(entry);
+        self.ended.reserve(self.cells.len() - self.ended.len());
     }
 
     /// Host cell `id` ended as `state`: its row waits to be forgotten.
@@ -1527,8 +1530,8 @@ impl Server {
     /// `bound-waiting-loads`), and the rows of templates that went with
     /// theirs, which leave no ending behind.
     fn end_waiting(&mut self) {
-        let mut gone = Vec::new();
-        for e in &self.cells {
+        for i in 0..self.cells.len() {
+            let e = &self.cells[i];
             let over = |id| {
                 self.at(id)
                     .is_none_or(|p| matches!(p.place, Place::Ended(_)))
@@ -1538,13 +1541,12 @@ impl Server {
                 Place::Template(t) => self.host.tree().get(*t).is_none(),
                 _ => false,
             };
-            if end {
-                gone.push(e.id);
+            if !end {
+                continue;
             }
-        }
-        for id in gone {
-            let Ok(entry) = self.entry(id) else { continue };
-            match core::mem::replace(&mut entry.place, Place::Ended(State::Killed)) {
+            let id = e.id;
+            let ended = Place::Ended(State::Killed);
+            match core::mem::replace(&mut self.cells[i].place, ended) {
                 Place::Suspended(snapshot) => self.end_suspended(id, &snapshot),
                 _ => self.end(id, State::Killed),
             }
@@ -1555,24 +1557,31 @@ impl Server {
 
     /// Forgets rows of ended cells past the bounds (design D6 of
     /// `bound-waiting-loads`), once their watchers and the audit log had
-    /// their ends.
+    /// their ends. Without the memory to look, the next turn does.
     fn forget(&mut self) {
         if !core::mem::take(&mut self.news.1) {
             return;
         }
         let row = |&id: &u32| self.at(id).map_or((0, 0), |e| (e.root, e.out.len()));
-        let rows: Vec<(u32, usize)> = self.ended.iter().map(row).collect();
+        let mut rows: Vec<(u32, usize)> = Vec::new();
+        if rows.try_reserve_exact(self.ended.len()).is_err() {
+            self.news.1 = true;
+            return;
+        }
+        rows.extend(self.ended.iter().map(row));
         let max = (cap::limits::ENDED_MAX, cap::limits::ENDED_OUTPUT_MAX);
-        let Ok(gone) = cap::forgotten(&rows, max) else {
-            self.news.1 = true; // no memory now: the next turn looks again
+        let Ok(mut gone) = cap::forgotten(&rows, max) else {
+            self.news.1 = true;
             return;
         };
         if gone.is_empty() {
             return;
         }
-        let mut ids: Vec<u32> = gone.iter().map(|&i| self.ended[i]).collect();
-        ids.sort_unstable();
-        let kept = |id: &u32| ids.binary_search(id).is_err();
+        for row in &mut gone {
+            *row = self.ended[*row] as usize;
+        }
+        gone.sort_unstable();
+        let kept = |id: &u32| gone.binary_search(&(*id as usize)).is_err();
         self.cells.retain(|e| kept(&e.id));
         self.ended.retain(kept);
     }

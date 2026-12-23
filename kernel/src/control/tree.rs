@@ -447,22 +447,24 @@ impl Server {
             0 => HOST,
             id => self.node_of(id)?,
         };
+        // Taken before the move, which nothing after it can refuse.
+        let mut moved = self.host.tree().subtree(cell).map_err(tree_error)?;
+        moved.sort_unstable();
         self.host
             .reparent_on(cell, to, cpus, Actor::Host)
             .map_err(tree_error)?;
         // Their rows, and those of the cells that wait for them, count for
         // the domain they are in now.
         let root = self.domain_of(cell).unwrap_or(target);
-        let mut moved = self.host.tree().subtree(cell).map_err(tree_error)?;
-        moved.sort_unstable();
-        let mut hosts = Vec::new();
-        for e in &mut self.cells {
-            let waits = e
-                .waits_for()
-                .is_some_and(|p| hosts.binary_search(&p).is_ok());
-            if waits || moved.binary_search(&e.cell).is_ok() {
-                e.root = root;
-                hosts.push(e.id);
+        for i in 0..self.cells.len() {
+            let e = &self.cells[i];
+            let new = match e.waits_for() {
+                // Its parent's row is before its own.
+                Some(parent) => self.at(parent).map(|p| p.root),
+                None => moved.binary_search(&e.cell).is_ok().then_some(root),
+            };
+            if let Some(root) = new {
+                self.cells[i].root = root;
             }
         }
         Ok(Body::None)
