@@ -7,7 +7,9 @@
 //! makes both durable. If the log has no room for the record, the whole
 //! tree is written to the other log instead, then the header that names
 //! it; calls that change the volume wait while the tree is read for that.
+//! Before the first commit the last one is written [`Again`].
 
+use super::again::Again;
 use super::attach::Last;
 use super::cache::{Cache, Key, State};
 use super::format::{self, Change, Checksum, HOLE, Id, Log, Shape, Writer, grow};
@@ -112,10 +114,12 @@ pub(crate) struct Disk {
     number: u64,
     durable: u64,
     commit: Option<Commit>,
-    /// Whether the volume failed before it was attached: its headers may
-    /// not be as durable as they look, so a commit writes them again before
-    /// anything else.
-    headers: bool,
+    /// Until the first commit: the last one, to be written again, and
+    /// whether that began.
+    again: Option<Again>,
+    writes_again: bool,
+    /// What was known of the volume when it was attached, if it had failed.
+    last: Option<Last>,
     /// The log in use, its blocks taken and the chain of its next record.
     generation: u64,
     log_end: u64,
@@ -145,6 +149,8 @@ enum Flying {
     /// Other blocks of the commit.
     Log,
     Flush,
+    /// What [`Again`] asked for.
+    Again,
 }
 
 /// A block of a commit's data; `data` until it is on disk.
@@ -162,7 +168,6 @@ struct Changed {
 /// The commit under way.
 #[derive(Clone)]
 struct Commit {
-    before: Before,
     data: Vec<Changed>,
     /// How many of them were sent.
     sent: usize,
@@ -191,15 +196,6 @@ enum Rest {
     Runs(usize),
     /// The tree, from here on: the record goes to the other log.
     Tree(Cursor),
-}
-
-/// What comes before everything else.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Before {
-    /// Both headers again, then a flush.
-    Headers,
-    Flush,
-    Over,
 }
 
 /// What is left once everything is written.
@@ -248,7 +244,7 @@ impl Disk {
         used: Vec<u64>,
         made: Vec<u64>,
         numbers: Vec<Ino>,
-        failed_before: bool,
+        last: Option<Last>,
     ) -> Self {
         let shape = entry.shape;
         Self {
@@ -271,7 +267,9 @@ impl Disk {
             number: end.commit,
             durable: end.commit,
             commit: None,
-            headers: failed_before,
+            again: Some(Again::new(crc, entry, generation, end)),
+            writes_again: false,
+            last,
             generation,
             log_end: end.blocks,
             chain: end.chain,
@@ -348,6 +346,10 @@ impl Disk {
 
     fn has_changes(&self) -> bool {
         !self.names.is_empty() || !self.files.is_empty()
+    }
+
+    fn is_committing(&self) -> bool {
+        self.commit.is_some() || self.again.is_some() && self.writes_again
     }
 
     /// Whether the tree is being read for the other log.
@@ -443,23 +445,6 @@ impl Disk {
     fn commit_request(&mut self, tables: &Tables) -> Option<Request> {
         let data_at = self.start + self.shape.data_at();
         let c = self.commit.as_mut()?;
-        if c.before != Before::Over {
-            if c.writes > 0 {
-                return None;
-            }
-            c.writes += 1;
-            if c.before == Before::Flush {
-                return self.send(Flying::Flush, Op::Flush);
-            }
-            c.before = Before::Flush;
-            let (now, before) = (self.generation, self.generation - 1);
-            let slots = [now & !1, now | 1].map(|g| if g == now { now } else { before });
-            let data = slots
-                .map(|g| Data(Arc::new(format::header(g, &self.id, self.crc))))
-                .to_vec();
-            let at = self.start;
-            return self.send(Flying::Log, Op::Write { at, data });
-        }
         if c.sent < c.data.len() {
             let first = c.sent;
             let at = c.data[first].place;
@@ -514,11 +499,6 @@ impl Disk {
             return;
         };
         c.writes -= 1;
-        if c.before == Before::Flush {
-            c.before = Before::Over;
-            self.commit = Some(c);
-            return;
-        }
         if c.is_whole() {
             if c.end == End::Flush {
                 c.end = End::Header;
@@ -533,15 +513,21 @@ impl Disk {
     }
 
     /// The result of request `tag`; `read` gives each block of a read.
-    fn done(&mut self, tag: u32, ok: bool, mut read: impl FnMut(usize, &mut Block)) {
+    /// Says why if the volume fails though the request did not.
+    fn done(
+        &mut self,
+        tag: u32,
+        ok: bool,
+        mut read: impl FnMut(usize, &mut Block),
+    ) -> core::result::Result<(), &'static str> {
         let Some(what) = self.flying.remove(&tag) else {
-            return;
+            return Ok(());
         };
         if !ok {
             self.failed = true;
         }
         if self.failed {
-            return;
+            return Ok(());
         }
         match what {
             Flying::Read(r) => {
@@ -564,7 +550,16 @@ impl Disk {
                 c.writes -= 1;
             }
             Flying::Flush => self.flushed(),
+            Flying::Again => {
+                let again = self.again.as_mut().expect("under way");
+                let over = again.done(read);
+                self.failed = over.is_err();
+                if over? {
+                    self.again = None;
+                }
+            }
         }
+        Ok(())
     }
 }
 
@@ -783,10 +778,12 @@ impl Tables {
     /// if nothing it holds stays.
     fn admit_write(&mut self, d: &mut Disk, fd: Fd, key: Key, whole: bool) -> Result<()> {
         if d.cache.is_full_of_changes() && d.cache.state(key) != Some(State::Dirty) {
-            if d.commit.is_some() {
+            if d.commit.is_none() {
+                self.begin(d);
+            }
+            if d.cache.is_full_of_changes() {
                 return Err(Error::Wait);
             }
-            self.begin(d);
         }
         self.admit(d)?;
         let (_, file) = self.stored(d, fd)?;
@@ -902,8 +899,13 @@ impl Tables {
         });
     }
 
-    /// Begins a commit of the changes there are.
+    /// Begins a commit of the changes there are, or what comes before the
+    /// first one.
     fn begin(&mut self, d: &mut Disk) {
+        if d.again.is_some() {
+            d.writes_again = true;
+            return;
+        }
         d.number += 1;
         d.since = None;
         d.wanted = false;
@@ -1013,12 +1015,7 @@ impl Tables {
                 writer.push(c, &mut |b| queue(&mut ready, b));
             }
         }
-        let before = match core::mem::take(&mut d.headers) {
-            true => Before::Headers,
-            false => Before::Over,
-        };
         d.commit = Some(Commit {
-            before,
             data,
             sent: 0,
             writer: Some(writer),
@@ -1048,7 +1045,7 @@ impl Tables {
                 }
             }
             let is_read = |f: &&Flying| matches!(f, Flying::Read(_));
-            if (d.commit.is_none() || d.flying.values().filter(is_read).count() < READS_MAX)
+            if (!d.is_committing() || d.flying.values().filter(is_read).count() < READS_MAX)
                 && let Some((tag, read)) = d.reads.pop_front()
             {
                 d.flying.insert(tag, Flying::Read(read));
@@ -1058,14 +1055,26 @@ impl Tables {
                 };
                 return Some(Request { tag, op });
             }
-            d.commit_request(t)
+            match &mut d.again {
+                Some(again) if d.writes_again => {
+                    let op = again.next()?;
+                    d.send(Flying::Again, op)
+                }
+                _ => d.commit_request(t),
+            }
         })?
     }
 
     /// [`Volume::done`](crate::Volume::done).
-    pub(crate) fn request_done(&mut self, tag: u32, ok: bool, read: impl FnMut(usize, &mut Block)) {
-        if let Some(d) = self.disk_mut() {
-            d.done(tag, ok, read);
+    pub(crate) fn request_done(
+        &mut self,
+        tag: u32,
+        ok: bool,
+        read: impl FnMut(usize, &mut Block),
+    ) -> core::result::Result<(), &'static str> {
+        match self.disk_mut() {
+            Some(d) => d.done(tag, ok, read),
+            None => Ok(()),
         }
     }
 
@@ -1079,7 +1088,8 @@ impl Tables {
         let Some(d) = self.disk_mut() else {
             return 0;
         };
-        match d.has_changes() || d.headers {
+        // The last commit may not be as durable as it looks.
+        match d.has_changes() || d.again.is_some() {
             true => {
                 d.wanted = true;
                 d.number + 1
@@ -1089,11 +1099,14 @@ impl Tables {
     }
 
     pub(crate) fn is_committing(&self) -> bool {
-        self.disk().is_some_and(|d| d.commit.is_some() && !d.failed)
+        self.disk().is_some_and(|d| d.is_committing() && !d.failed)
     }
 
     pub(crate) fn last(&self) -> Option<Last> {
         let d = self.disk()?;
+        if d.again.is_some() {
+            return Some(d.last.unwrap_or(Last::UNKNOWN));
+        }
         let flushed = match &d.commit {
             Some(c) if c.end != End::Flush => d.number,
             _ => d.durable,

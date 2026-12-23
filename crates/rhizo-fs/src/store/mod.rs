@@ -13,6 +13,7 @@
 //! with [`Error::Wait`](crate::Error::Wait), having changed nothing, and is
 //! made again later.
 
+mod again;
 pub mod attach;
 pub(crate) mod cache;
 pub(crate) mod commit;

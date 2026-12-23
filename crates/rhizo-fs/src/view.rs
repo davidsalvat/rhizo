@@ -117,9 +117,16 @@ impl Volume {
 
     /// The result of request `tag`: whether the disk did it, and `read`,
     /// which copies block `i` of what a read read. A request that failed,
-    /// or that the disk never answered, fails the volume for good.
-    pub fn done(&self, tag: u32, ok: bool, read: impl FnMut(usize, &mut [u8; BLOCK])) {
-        self.with(|t| t.request_done(tag, ok, read));
+    /// or that the disk never answered, fails the volume for good; so does
+    /// a last commit that no longer reads as it was attached, and then this
+    /// says so.
+    pub fn done(
+        &self,
+        tag: u32,
+        ok: bool,
+        read: impl FnMut(usize, &mut [u8; BLOCK]),
+    ) -> core::result::Result<(), &'static str> {
+        self.with(|t| t.request_done(tag, ok, read))
     }
 
     /// Whether a commit is under way.
