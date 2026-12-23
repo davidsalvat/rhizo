@@ -306,13 +306,19 @@ Task 4.1:
   - The agent is saved with tracking once, then it takes 7 rounds of a
     lazy resume, one request, a suspend and a diff of the save before.
   - `cell.save_diff_bytes` is the last diff's length.
-- **`cell.track_fault_insns` is a difference.** `ballast first` with
-  1 MiB (small pages only) is resumed eagerly. It is run until it has
-  written its first page, once after a tracked save and once after a
-  plain suspend.
-  - With eager resume, the plain cell takes no fault at all, so the
-    difference of the two medians is the trap plus the write fault on
-    the clean page.
+- **`cell.track_fault_insns` is a double difference.** `ballast` with
+  1 MiB (small pages only) is suspended once it filled it, resumed
+  eagerly and run until it checked its pages, once after a tracked save
+  and once after a plain suspend, in two modes: `write` (every page) and
+  `first` (only the first).
+  - With eager resume, the plain cell takes no fault at all, so each
+    mode's tracked run less its plain one is its clean-page faults.
+  - A tracked save leaves the stack page clean too. Counted once on
+    x86_64 (clean pages before the resume less those after): `first`
+    takes 2 faults, `write` 257.
+  - So `write`'s extra less `first`'s, over 255, is one fault with its
+    trap and nothing else of the cell. Both differences are asserted
+    positive, so a broken measurement fails instead of reading 0.
   - Only the instruction count is a metric (it is in `COUNTED`). The
     timed figure is printed but not published, as for
     `net.egress_check`.

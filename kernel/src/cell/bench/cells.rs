@@ -547,10 +547,11 @@ pub(super) fn save_diff() -> [u64; 3] {
 /// `ballast` with 1 MiB is suspended once it filled it, resumed eagerly
 /// and run until it checked its pages, after a tracked save and after a
 /// plain suspend: writing every page (`write`) and only the first
-/// (`first`). After a tracked save its stack and data pages are clean
-/// too, so each tracked run takes their faults as well; the difference
-/// between the two modes' extra costs leaves the faults of the 255 pages
-/// `write` writes beyond `first`, with no other work of the cell. Medians
+/// (`first`). After a tracked save its stack page is clean too, so a
+/// tracked run takes its fault as well (counted once on x86_64: 2 faults
+/// for `first`, 257 for `write`); the difference between the two modes'
+/// extra costs leaves the faults of the 255 pages `write` writes beyond
+/// `first`, with no other work of the cell. Medians
 /// over 7 rounds. Its trap is counted with the fault, as a cell pays both.
 fn track_fault() -> u64 {
     const ROUNDS: usize = 7;
@@ -598,8 +599,6 @@ fn ballast_after_resume(host: &mut Host, mode: &[u8], tracked: bool) -> u64 {
     if tracked {
         drop(snapshot.export_tracked(&DirectMap, crc, Some(1), None));
     }
-    let clean = |s: &Snapshot| (0..s.pages()).filter(|&i| s.clean(i)).count();
-    let before = clean(&snapshot);
     let id = host
         .resume(snapshot, Resume::Eager, true, false)
         .unwrap_or_else(|_| panic!("resume"));
@@ -608,21 +607,6 @@ fn ballast_after_resume(host: &mut Host, mode: &[u8], tracked: bool) -> u64 {
         host.step();
     }
     let ns = bench_ns(bench_clock() - t0).unwrap_or(0);
-    // DIAG: clean pages written, once.
-    let snapshot = host.suspend(id).expect("suspend");
-    let after = clean(&snapshot);
-    {
-        use core::fmt::Write;
-        let _ = writeln!(
-            rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole),
-            "rhizo-diag-clean mode={} tracked={tracked} faults={}",
-            core::str::from_utf8(mode).unwrap_or("?"),
-            before - after
-        );
-    }
-    let id = host
-        .resume(snapshot, Resume::Eager, true, false)
-        .unwrap_or_else(|_| panic!("resume"));
     host.run(|h| h.finished(id).is_some());
     assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
     host.finished.clear();
