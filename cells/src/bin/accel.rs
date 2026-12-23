@@ -37,6 +37,9 @@
 //!   turn (max 0, no tokens: the broker's `Open` alone) and closed, and [`TOKENS`] one-token turns (max 1; one token) on the
 //!   first; each figure the minimum over [`ROUNDS`] rounds of each
 //!   round's median;
+//! - `flood LABEL`: sends [`FLOOD`] turns before it reads any answer, then
+//!   reads answers while they are `EAGAIN`, up to those past the 64 the
+//!   kernel keeps, and prints `refused N`;
 //! - `none LABEL PORT ADDR`: opens `/run/rhizo/accel/LABEL` and connects a
 //!   TCP socket to ADDR:PORT, the broker's address, and prints `open E
 //!   connect E`, each an error number (0 for none).
@@ -335,6 +338,25 @@ fn none(label: &[u8], port: u16, ip: [u8; 4]) {
     print(b"\n");
 }
 
+/// Turns `flood` sends.
+const FLOOD: usize = 100;
+
+fn flood(label: &[u8]) {
+    let fd = open(label);
+    check(fd >= 0, "open a session");
+    for _ in 0..FLOOD {
+        send(fd as usize, 1, &[]);
+    }
+    let mut out = [0u32; 1024];
+    let mut refused = 0;
+    while refused < FLOOD - 64 && answer(fd as usize, &mut out) == Err(11) {
+        refused += 1;
+    }
+    print(b"refused ");
+    print_number(refused);
+    print(b"\n");
+}
+
 /// A dotted IPv4 address.
 fn ipv4(text: &[u8]) -> [u8; 4] {
     let mut out = [0u8; 4];
@@ -356,6 +378,7 @@ fn main() -> i32 {
         Some(b"long") => context(label, 2, Wait::Line, false),
         Some(b"hosted") => hosted(label),
         Some(b"bench") => bench(label),
+        Some(b"flood") => flood(label),
         Some(b"none") => none(
             label,
             arg(3).map_or(0, number) as u16,
