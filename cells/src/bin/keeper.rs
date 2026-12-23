@@ -65,6 +65,31 @@ fn write(at: usize, v: u64) {
     unsafe { word(at).write_volatile(v) }
 }
 
+/// Makes code written at `at` visible to instruction fetch: on AArch64
+/// the data cache is cleaned and the instruction cache invalidated to the
+/// point of unification, as a JIT does (on Rhizo the page's flip to
+/// running does it too; on Linux the page stays writable and
+/// executable, so only this does). x86_64 keeps them coherent.
+fn sync_code(at: usize) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: cache maintenance by address on memory this cell can read
+    // (`SCTLR_EL1.UCI` lets EL0 do it, on Linux and on Rhizo); it changes
+    // no memory.
+    unsafe {
+        core::arch::asm!(
+            "dc cvau, {a}",
+            "dsb ish",
+            "ic ivau, {a}",
+            "dsb ish",
+            "isb",
+            a = in(reg) at,
+            options(nostack)
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    let _ = at;
+}
+
 /// Runs the write-or-execute page at `at`, a `ret`.
 fn run(at: usize) {
     // SAFETY: the page holds a `ret` and is executable once faulted in.
@@ -86,6 +111,7 @@ fn main() -> i32 {
     let wx = wx as usize;
     // SAFETY: the page was just mapped writable.
     unsafe { (wx as *mut u32).write_volatile(RET) };
+    sync_code(wx);
     run(wx);
     let path = b"kept.bin\0";
     let fd = syscall(
@@ -158,6 +184,7 @@ fn main() -> i32 {
         b"wx" => {
             // SAFETY: a write-or-execute page: writing it makes it writable.
             unsafe { (wx as *mut u64).add(1).write_volatile(me) };
+            sync_code(wx);
             run(wx);
         }
         b"file" => {
