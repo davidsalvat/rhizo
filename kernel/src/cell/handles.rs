@@ -583,7 +583,10 @@ impl Host {
             return admitted;
         }
         self.with_handles(|_, tree, g| {
-            // Promoted roots have no parent: nothing to allocate.
+            // Nothing to allocate: a promoted cell stays under ancestors
+            // it already had (one with a CPU cap or an exclusive set, in
+            // its domain) or none, and every ancestor that counts its
+            // handle ends already has its entry.
             for &r in roots {
                 g.moved(tree, r);
             }
@@ -592,12 +595,9 @@ impl Host {
             }
             g.begin_hold();
             for (k, &r) in roots.iter().enumerate() {
-                // A subtree not listed for want of memory is not checked,
-                // as before.
-                let ok = match tree.subtree(r) {
-                    Ok(sub) => g.admits(tree, &sub).is_ok(),
-                    Err(_) => true,
-                };
+                // A subtree that cannot be listed for want of memory cannot
+                // be checked: refused, as one past the bound.
+                let ok = tree.subtree(r).is_ok_and(|sub| g.admits(tree, &sub).is_ok());
                 if !ok {
                     admitted[k / 64] &= !(1 << (k % 64));
                 }
