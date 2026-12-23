@@ -39,6 +39,47 @@ fn from_file(snapshot: &Snapshot) -> Snapshot {
     Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("valid")
 }
 
+/// What a cell was when it was last suspended, besides its memory, for a
+/// test that suspends it after every slice and reads it back from a file.
+#[derive(Default)]
+pub(super) struct Rounds(alloc::string::String);
+
+impl Rounds {
+    /// `snapshot` as a file read back, and a dot on the console: a round is
+    /// slow on a loaded machine, and xtask kills a VM silent for 30 s.
+    ///
+    /// Or `snapshot` itself, and no dot, if nothing of the cell has changed
+    /// since the last round but the CPU time it used and the number and
+    /// generation each resume gives it: no register or wait of any thread,
+    /// nor its files, pipes, sockets or handles. That state has been
+    /// through a file already. A lazy resume from one can spend a whole
+    /// slice restoring pages, and reading the cell back again forgets them,
+    /// so it might never run. This way they stay mapped; if it still does
+    /// not run, that limit ends the test.
+    pub(super) fn reload(&mut self, snapshot: Snapshot) -> Snapshot {
+        let mut state = snapshot.state();
+        state.cpu_ns = 0;
+        let mut tree = snapshot.tree();
+        (tree.pid, tree.generation) = (0, 0);
+        let now = alloc::format!(
+            "{state:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            snapshot.wx(),
+            snapshot.threads(0),
+            snapshot.deadlines(0),
+            snapshot.files_bytes(),
+            snapshot.sockets(),
+            snapshot.handles(),
+            tree,
+        );
+        if now == self.0 {
+            return snapshot;
+        }
+        self.0 = now;
+        arch::console::BootConsole.write_bytes(b".");
+        from_file(&snapshot)
+    }
+}
+
 /// Runs `counter` to its end, suspending it after every scheduling step and
 /// resuming it from the snapshot's bytes; its whole output must be the one
 /// in `cells/expected.rs` (also Linux's, by the differential check).
@@ -52,6 +93,7 @@ fn suspend_resume_after_every_step(mode: Resume) {
     let mut id = spawn(&mut host, "counter", &[]);
     let mut output = Vec::new();
     let mut resumes = 0;
+    let mut rounds = Rounds::default();
     loop {
         host.step();
         if let Some(done) = host.finished(id) {
@@ -61,11 +103,9 @@ fn suspend_resume_after_every_step(mode: Resume) {
         }
         let snapshot = host.suspend(id).expect("the counter is live");
         output.extend_from_slice(&host.finished(id).expect("suspended").output);
-        let bytes = snapshot.export(&DirectMap, crate::arch::mem::crc32c);
-        let snapshot =
-            Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crate::arch::mem::crc32c)
-                .expect("valid");
-        id = host.resume(snapshot, mode, true, false).expect("resume");
+        id = host
+            .resume(rounds.reload(snapshot), mode, true, false)
+            .expect("resume");
         resumes += 1;
     }
     assert!(

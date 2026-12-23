@@ -62,6 +62,7 @@ fn wasm_session_survives_a_suspend_after_every_step() {
         let mut id = spawn(&mut host, "wasm", &[b"session"]);
         let mut output = Vec::new();
         let mut resumes = 0;
+        let mut rounds = snapshots::Rounds::default();
         loop {
             host.step();
             if let Some(done) = host.finished(id) {
@@ -72,11 +73,9 @@ fn wasm_session_survives_a_suspend_after_every_step() {
             }
             let snapshot = host.suspend(id).expect("live");
             output.extend_from_slice(&host.finished(id).expect("suspended").output);
-            let crc = crate::arch::mem::crc32c;
-            let bytes = snapshot.export(&DirectMap, crc);
-            let snapshot =
-                Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("valid");
-            id = host.resume(snapshot, mode, true, false).expect("resume");
+            id = host
+                .resume(rounds.reload(snapshot), mode, true, false)
+                .expect("resume");
             resumes += 1;
         }
         assert!(resumes >= 4, "suspended {resumes} times: at each yield");

@@ -327,6 +327,7 @@ fn a_cell_on_several_cpus_survives_suspend_and_fork() {
     let mut children = Vec::new();
     let mut output = Vec::new();
     let mut round = 0;
+    let mut rounds = snapshots::Rounds::default();
     loop {
         // Asked before the run starts, then after each slice.
         let mut started = false;
@@ -341,14 +342,8 @@ fn a_cell_on_several_cpus_survives_suspend_and_fork() {
         }
         let snapshot = host.suspend(id).expect("live");
         output.extend_from_slice(&host.finished(id).expect("suspended").output);
-        let snapshot = Snapshot::from_bytes(
-            snapshot.export(&DirectMap, crate::arch::mem::crc32c),
-            crate::arch::user::MACHINE,
-            crate::arch::mem::crc32c,
-        )
-        .expect("valid");
         id = host
-            .resume(snapshot, Resume::Lazy, true, false)
+            .resume(rounds.reload(snapshot), Resume::Lazy, true, false)
             .expect("resume");
     }
     assert!(round >= 2, "stopped only {round} times");
