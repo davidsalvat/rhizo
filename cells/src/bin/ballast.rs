@@ -14,10 +14,7 @@
 //! (or `twomany`) two threads write 8 (or 40) pages each of the first
 //! 2 MiB, interleaved and starting together (change `smaller-diffs`,
 //! design D1), then every page is read back, `checked` printed, and it
-//! yields and exits. With `wipe` it marks the last 4 KiB page of the
-//! first 2 MiB `MADV_WIPEONFORK`, writes the first 40 pages, prints
-//! `checked` and yields; then reads back every page but the marked one
-//! and exits. With `beat` as argument 1 it maps, writes and unmaps a
+//! yields and exits. With `beat` as argument 1 it maps, writes and unmaps a
 //! page every 200 ms, for ever.
 #![no_std]
 #![no_main]
@@ -93,31 +90,6 @@ fn two(words: *mut u64, size: usize, n: usize) {
     yield_now();
 }
 
-/// Mode `wipe` on the mapping at `words` of `size` bytes, apart from
-/// `main` as [`two`] is.
-#[inline(never)]
-fn wipe(words: *mut u64, size: usize) -> i32 {
-    const MADV_WIPEONFORK: usize = 18;
-    let marked = 511;
-    let at = words as usize + marked * 4096;
-    let advice = [at, 4096, MADV_WIPEONFORK, 0, 0, 0];
-    check(syscall(nr::MADVISE, advice) == 0, "madvise");
-    for page in 0..40 {
-        // SAFETY: inside the mapping.
-        let w = unsafe { words.add(page * 512) };
-        // SAFETY: as above.
-        unsafe { w.write_volatile(w.read_volatile() + 1) };
-    }
-    print(b"checked\n");
-    yield_now();
-    for page in (0..size / 4096).filter(|&p| p != marked) {
-        // SAFETY: inside the mapping.
-        let v = unsafe { words.add(page * 512).read_volatile() };
-        check(v == page as u64 + 1 + (page < 40) as u64, "page contents");
-    }
-    0
-}
-
 fn main() -> i32 {
     if arg(1) == Some(b"beat") {
         // A heartbeat: a page mapped, written and unmapped every 200 ms.
@@ -167,9 +139,6 @@ fn main() -> i32 {
     if mode == b"two" || mode == b"twomany" {
         two(words, size, if mode == b"two" { 8 } else { 40 });
         return 0;
-    }
-    if mode == b"wipe" {
-        return wipe(words, size);
     }
     if mode == b"half" {
         for at in (p as usize..p as usize + size).step_by(2 << 20) {

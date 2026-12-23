@@ -11,10 +11,18 @@
 //!   copies), then as without argument;
 //! - `connect PORT ADDR`: connects to ADDR:PORT through the network card,
 //!   prints `connected` and sleeps 10 s (where a host freezes it).
+//! - `large`: maps 4 MiB and writes every 4 KiB page, prints `filled`
+//!   and yields (where a host saves it with tracking and resumes it);
+//!   marks the last 4 KiB page of the first 2 MiB `MADV_WIPEONFORK`,
+//!   writes the first 40 pages again, prints `checked` and yields (where
+//!   a host suspends and resumes it); then reads back every page but the
+//!   marked one and exits (change `smaller-diffs`, design D1).
 #![no_std]
 #![no_main]
 
-use rhizo_cells::{arg, check, loopback, nr, number, print, sleep_ns, syscall, tcp_socket};
+use rhizo_cells::{
+    arg, check, loopback, nr, number, print, sleep_ns, syscall, tcp_socket, yield_now,
+};
 
 const MADV_WIPEONFORK: usize = 18;
 
@@ -96,6 +104,36 @@ fn connect(port: u16, ip: [u8; 4]) -> i32 {
     0
 }
 
+/// Mode `large`.
+fn large() -> i32 {
+    const SIZE: usize = 4 << 20;
+    const MARKED: usize = 511;
+    let p = syscall(nr::MMAP, [0, SIZE, 3, 0x22, usize::MAX, 0]);
+    check(p > 0, "mmap");
+    let words = p as *mut u64;
+    let at = |page: usize| words.wrapping_add(page * 512);
+    for page in 0..SIZE / 4096 {
+        // SAFETY: inside the mapping.
+        unsafe { at(page).write_volatile(page as u64 + 1) };
+    }
+    print(b"filled\n");
+    yield_now();
+    let advice = [p as usize + MARKED * 4096, 4096, MADV_WIPEONFORK, 0, 0, 0];
+    check(syscall(nr::MADVISE, advice) == 0, "madvise");
+    for page in 0..40 {
+        // SAFETY: as above.
+        unsafe { at(page).write_volatile(page as u64 + 2) };
+    }
+    print(b"checked\n");
+    yield_now();
+    for page in (0..SIZE / 4096).filter(|&p| p != MARKED) {
+        // SAFETY: as above.
+        let v = unsafe { at(page).read_volatile() };
+        check(v == page as u64 + 1 + (page < 40) as u64, "page contents");
+    }
+    0
+}
+
 fn main() -> i32 {
     match arg(1) {
         Some(b"connect") => {
@@ -106,6 +144,7 @@ fn main() -> i32 {
             }
             connect(arg(2).map_or(0, number) as u16, ip)
         }
+        Some(b"large") => large(),
         Some(b"wait") => {
             print(b"start\n");
             sleep_ns(20_000_000);

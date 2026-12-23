@@ -714,8 +714,13 @@ fn kept_pages_through_forks_and_saves() {
 /// the snapshot, its diff against the first save checked whole, and the
 /// diff's length.
 fn ballast_diffed(host: &mut Host, mode: &[u8], how: Resume) -> (Snapshot, usize) {
+    diffed(host, "ballast", mode, how)
+}
+
+/// [`ballast_diffed`] of cell `name`, which prints as `ballast` does.
+fn diffed(host: &mut Host, name: &str, mode: &[u8], how: Resume) -> (Snapshot, usize) {
     let crc = crate::arch::mem::crc32c;
-    let id = spawn(host, "ballast", &[mode]);
+    let id = spawn(host, name, &[mode]);
     while host.output(id) != Some(b"filled\n") {
         host.step();
     }
@@ -780,15 +785,15 @@ fn two_threads_write_one_clean_large_page() {
 }
 
 /// Design D1 of `smaller-diffs` with a wipe range (design D22 of
-/// `add-cell-hierarchy`): a cell saved with tracking marks one 4 KiB page
-/// of a clean 2 MiB page `MADV_WIPEONFORK` and writes 40 others, past the
-/// clean faults that join a page. The page stays split, so that only the
-/// marked page is captured as zeros: saved and resumed, every other page
-/// keeps its contents.
+/// `add-cell-hierarchy`): a cell saved with tracking (`copies large`)
+/// marks one 4 KiB page of a clean 2 MiB page `MADV_WIPEONFORK` and
+/// writes 40 others, past the clean faults that join a page. The page
+/// stays split, so that only the marked page is captured as zeros: saved
+/// and resumed, every other page keeps its contents.
 fn a_large_page_partly_wiped_stays_split() {
     for how in [Resume::Eager, Resume::Lazy] {
         let mut host = Host::new();
-        let (snapshot, _) = ballast_diffed(&mut host, b"wipe", how);
+        let (snapshot, _) = diffed(&mut host, "copies", b"large", how);
         let at = snapshot.find(MMAP_BASE).expect("mapped");
         assert_eq!(snapshot.page(at).size, PageSize::Small, "{how:?}");
         ballast_end(&mut host, snapshot, how);
