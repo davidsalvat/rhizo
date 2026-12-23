@@ -77,6 +77,16 @@ pub const SOCKETS_MAX: usize = 4096;
 /// through the card both ways.
 pub const SOCKET_BYTES: u64 = (STREAM_BUF + size_of::<Socket>()) as u64;
 const _: () = assert!(STREAM_BUF >= 2 * wire::TCP_BUF && DGRAM_BUF <= STREAM_BUF);
+/// What a queued datagram counts of [`DGRAM_BUF`]: its bytes, and at least
+/// its place in the queue, so that empty ones fill it too.
+fn dgram_cost(data: &[u8]) -> usize {
+    data.len().max(size_of::<(Addr, Vec<u8>)>())
+}
+
+/// Most connections of one network that wait to be accepted though their
+/// client closed: as many as a cell may have sockets by default, so with
+/// them it still holds at most an eighth of [`SOCKETS_MAX`] (S21).
+const ABANDONED_MAX: usize = SOCKETS_MAX / 16;
 /// Largest accepted `listen` backlog.
 pub const BACKLOG_MAX: usize = 4096;
 /// Longest Unix socket path (`sun_path` without its NUL).
@@ -300,6 +310,7 @@ struct Socket {
     shut_rd: bool,
     shut_wr: bool,
     dgrams: VecDeque<(Addr, Vec<u8>)>,
+    /// What `dgrams` take ([`dgram_cost`]).
     dgram_bytes: usize,
     /// The `smoltcp` socket of a UDP socket that sent to the wire.
     udp: Option<SocketHandle>,
@@ -602,11 +613,16 @@ impl Net {
     /// The cell of network `old` was resumed as `new`: its policy follows
     /// (a suspended cell's network keeps it meanwhile).
     pub fn rename_network(&mut self, old: u32, new: u32) {
+        let builder = self.builders.contains(&old);
         self.builders.retain(|&n| n != old);
         if let Some((n, _)) = self.policies.iter_mut().find(|(n, _)| *n == old) {
             *n = new;
         }
         self.rename_budget(old, new);
+        if builder {
+            // What only a builder reaches is no longer its to keep.
+            self.enforce(Some(new));
+        }
     }
 
     /// Whether a network has a policy other than `None`.
@@ -1203,6 +1219,26 @@ impl Net {
         found.map(|i| i as Handle).ok_or(Error::ConnRefused)
     }
 
+    /// How many connections of network `net` wait to be accepted though
+    /// their client closed: sockets of the kernel's that no cell's quota
+    /// counts.
+    #[cold]
+    fn abandoned(&self, net: u32) -> usize {
+        let queues = self
+            .sockets
+            .iter()
+            .flatten()
+            .filter_map(|s| match &s.state {
+                State::Listening { queue, .. } if s.net == net => Some(queue),
+                _ => None,
+            });
+        let gone = |&&q: &&Handle| {
+            let state = self.get(q).map(|q| &q.state);
+            matches!(state, Ok(State::Connected { peer: None }))
+        };
+        queues.flatten().filter(gone).count()
+    }
+
     /// `connect`. A stream connection is established at once (queued on the
     /// listener); a datagram socket only records its default destination.
     pub fn connect(&mut self, h: Handle, addr: &Addr) -> Result<()> {
@@ -1237,7 +1273,7 @@ impl Net {
         let State::Listening { backlog, queue } = &l.state else {
             return Err(Error::ConnRefused);
         };
-        if queue.len() > *backlog {
+        if queue.len() > *backlog || (!queue.is_empty() && self.abandoned(net) >= ABANDONED_MAX) {
             return Err(Error::ConnRefused);
         }
         let (server_local, opts) = (
@@ -1481,10 +1517,10 @@ impl Net {
             bound.then_some((i as Handle, r))
         });
         if let Some((i, r)) = receiver
-            && r.dgram_bytes + data.len() <= DGRAM_BUF
+            && r.dgram_bytes + dgram_cost(data) <= DGRAM_BUF
             && !r.shut_rd
         {
-            r.dgram_bytes += data.len();
+            r.dgram_bytes += dgram_cost(data);
             r.dgrams.push_back((from, data.to_vec()));
             self.touch(i);
         }
@@ -1558,7 +1594,7 @@ impl Net {
                 from: Some(from.clone()),
             };
             if !peek {
-                s.dgram_bytes -= data.len();
+                s.dgram_bytes -= dgram_cost(data);
                 s.dgrams.pop_front();
             }
             return Ok(got);
