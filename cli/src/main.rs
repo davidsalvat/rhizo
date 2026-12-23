@@ -21,6 +21,7 @@ mod module;
 mod module_cmd;
 mod peer;
 mod pin;
+mod private;
 mod proxy;
 mod review;
 mod scope;
@@ -640,8 +641,7 @@ fn snapshot_upgrade(input: &std::path::Path, output: &std::path::Path) -> Result
             rhizo_snapshot::VERSION
         )
     })?;
-    std::fs::write(output, &upgraded)
-        .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+    private::write(output, &upgraded)?;
     println!(
         "upgraded {} (format version {}) to {} (version {})",
         input.display(),
@@ -952,10 +952,7 @@ fn save(
         ),
         None => (bytes, String::new()),
     };
-    let tmp = file.with_extension("partial");
-    std::fs::write(&tmp, &bytes)
-        .and_then(|()| std::fs::rename(&tmp, file))
-        .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    private::write(file, &bytes)?;
     println!(
         "saved {id} to {} ({}{diff}) in {}, {}",
         file.display(),

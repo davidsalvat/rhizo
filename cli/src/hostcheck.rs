@@ -32,14 +32,18 @@ pub fn check(root: &Path, pinned: bool) -> Vec<Finding> {
     let cpu = root.join("sys/devices/system/cpu");
     match vulnerabilities(&cpu.join("vulnerabilities")) {
         Ok(open) => open.into_iter().for_each(|(name, state)| {
-            unfit(&format!("open to {name}"), format!(
-                "the CPU is open to {name} ({state}): update its microcode and the host's kernel, \
-                 or use another machine"
-            ));
+            unfit(
+                &format!("open to {name}"),
+                format!(
+                    "the CPU is open to {name} ({state}): update its microcode and the host's \
+                     kernel, or use another machine"
+                ),
+            );
         }),
-        Err(e) => unfit("unknown CPU vulnerabilities", format!(
-            "cannot tell which CPU vulnerabilities are open: {e}"
-        )),
+        Err(e) => unfit(
+            "unknown CPU vulnerabilities",
+            format!("cannot tell which CPU vulnerabilities are open: {e}"),
+        ),
     }
     match read(&cpu.join("smt/active")) {
         Ok(on) if on == "1" && !pinned => unfit(

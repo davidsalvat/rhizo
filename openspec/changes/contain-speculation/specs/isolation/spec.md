@@ -42,6 +42,10 @@ table. A number out of range SHALL get the same answer as before.
 - **WHEN** an index is bounded to a table of any length, zero included
 - **THEN** an index below the length is unchanged and any other becomes 0
 
+#### Scenario: Address outside the cell's half
+- **WHEN** a system call copies to or from an address past the end of the cell's half
+- **THEN** it returns `-EFAULT`, and an address that a wrongly guessed check lets through has the bits above that half cleared before a table is read
+
 #### Scenario: Descriptor out of range
 - **WHEN** a cell passes a descriptor past its table, up to 2^32 - 1, to a call that takes one
 - **THEN** the call returns `-EBADF`
