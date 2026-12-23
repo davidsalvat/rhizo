@@ -16,10 +16,12 @@ pub(super) struct Refs {
     /// cells that never fork cost nothing. Wide enough for every cell the
     /// kernel can have (checked below).
     extra: Vec<u32>,
-    /// One bit per frame the page cache filled, until the frame is freed:
-    /// no cell was charged for it, so giving it back credits nobody, even
+    /// One bit per frame the page cache filled or a template's pages took
+    /// (design D3 of `count-inherited-memory`), until the frame is freed:
+    /// no cell is charged for it, so giving it back credits nobody, even
     /// after the cache let it go (finding S30 in `docs/security.md`,
-    /// design D3 of `meter-unmetered-memory`). Grown on demand.
+    /// design D3 of `meter-unmetered-memory`). The frames of a 2 MiB page
+    /// mapped whole have it alike. Grown on demand.
     kept: Vec<u64>,
     /// References to each 2 MiB page as a whole, once a holder took it by
     /// its 4 KiB frames, by its number (address / 2 MiB): 0 for any other
@@ -123,20 +125,29 @@ impl Refs {
 
     /// Drops one reference to the page at `phys` as a whole; the last is
     /// one of each of its frames. Returns those that had no other, a bit
-    /// each.
+    /// each, and whether nobody was charged for the page.
     #[cold]
     #[inline(never)]
-    fn drop_whole(&mut self, phys: u64) -> Bits {
+    fn drop_whole(&mut self, phys: u64) -> (Bits, bool) {
         self.dropped += LARGE_FRAMES as u64;
+        let first = (phys / FRAME_SIZE) as usize;
+        let kept = self.is_kept(first);
         match self.wholes(phys) {
             Some(n) if *n > 1 => {
                 *n -= 1;
-                return Bits::default();
+                return (Bits::default(), kept);
             }
             Some(n) => *n = 0,
             None => {}
         }
-        count_down(self.parts(phys))
+        let last = count_down(self.parts(phys));
+        if kept {
+            // The pieces others still map stay kept.
+            for (word, last) in self.kept[first / 64..].iter_mut().zip(last) {
+                *word &= !last;
+            }
+        }
+        (last, kept)
     }
 
     /// Whether the page at `phys` has more than one reference, or one of
@@ -183,6 +194,17 @@ impl Refs {
             *w &= !bit;
         }
     }
+
+    /// [`set_kept`](Self::set_kept) of the frames of a 2 MiB page.
+    #[cold]
+    #[inline(never)]
+    fn set_kept_large(&mut self, first: usize, kept: bool) {
+        let words = first / 64..(first + LARGE_FRAMES) / 64;
+        if self.kept.len() < words.end {
+            self.kept.resize(words.end, 0);
+        }
+        self.kept[words].fill(if kept { u64::MAX } else { 0 });
+    }
 }
 
 pub(super) static SHARED: Global<Refs> = Global::new(Refs {
@@ -202,20 +224,12 @@ pub(super) fn init_refs() {
     });
 }
 
-/// Marks frame `phys` as one the page cache filled (see [`Refs::kept`]),
-/// with a count of references, so that only frames that have one are
-/// looked up when freed.
+/// Marks frame `phys` as one no cell is charged for (see [`Refs::kept`]).
 pub(super) fn keep(phys: u64) {
-    let index = (phys / FRAME_SIZE) as usize;
-    SHARED.with(|s| {
-        if s.extra.len() <= index {
-            s.extra.resize(index + 1, 0);
-        }
-        s.set_kept(index, true);
-    });
+    KernelFrames.keep(phys, PageSize::Small);
 }
 
-/// Whether frame `phys` is one the page cache filled (see [`Refs::kept`]).
+/// Whether no cell is charged for frame `phys` (see [`Refs::kept`]).
 pub(super) fn is_kept(phys: u64) -> bool {
     SHARED.with(|s| s.is_kept((phys / FRAME_SIZE) as usize))
 }
@@ -281,7 +295,23 @@ impl Frames for KernelFrames {
         is_kept(phys)
     }
 
-    /// A reference to a frame the page cache filled credits nothing, even
+    /// With a count of references, so that only frames that have one are
+    /// looked up when freed.
+    fn keep(&mut self, phys: u64, size: PageSize) {
+        let (index, count) = (phys / FRAME_SIZE, size.bytes() / FRAME_SIZE);
+        let (index, count) = (index as usize, count as usize);
+        SHARED.with(|s| {
+            if s.extra.len() < index + count {
+                s.extra.resize(index + count, 0);
+            }
+            match size {
+                PageSize::Small => s.set_kept(index, true),
+                _ => s.set_kept_large(index, true),
+            }
+        });
+    }
+
+    /// A reference to a [kept](Refs::kept) frame credits nothing, even
     /// after the cache let the frame go (design D3 of
     /// `meter-unmetered-memory`).
     #[inline(always)]
@@ -338,7 +368,7 @@ impl Frames for KernelFrames {
 /// Drops one reference to the frame at `phys`, and frees the frame with
 /// the last; tells `back`, before anyone else can take them, how many
 /// frames it freed, or `None` if whoever gave it back is not credited for
-/// it: a frame the page cache filled, which nobody was charged for.
+/// it: a [kept](Refs::kept) frame, which nobody was charged for.
 #[inline(always)]
 fn drop_ref(phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
     let _p = cost::scope(Part::Frames);
@@ -348,9 +378,9 @@ fn drop_ref(phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
     let mut s = SHARED.lock();
     let frames = (size.bytes() / FRAME_SIZE) as usize;
     if size != PageSize::Small && s.wholes(phys).is_some() {
-        let last = s.drop_whole(phys);
+        let (last, kept) = s.drop_whole(phys);
         drop(s);
-        return free_parts(phys, last, |freed| back(Some(freed)));
+        return free_parts(phys, last, |freed| back((!kept).then_some(freed)));
     }
     let (shared, credit) = match s.extra.get_mut(index) {
         Some(extra) if *extra > 0 => {
@@ -358,11 +388,14 @@ fn drop_ref(phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
             s.dropped += frames as u64;
             (true, !s.is_kept(index))
         }
-        // A frame that had references: the page cache's mark goes with it.
+        // A frame that had references: the mark goes with it.
         Some(_) => {
             let kept = s.is_kept(index);
             if kept {
-                s.set_kept(index, false);
+                match size {
+                    PageSize::Small => s.set_kept(index, false),
+                    _ => s.set_kept_large(index, false),
+                }
             }
             (false, !kept)
         }
