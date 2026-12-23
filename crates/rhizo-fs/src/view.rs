@@ -97,6 +97,67 @@ impl Volume {
         self.with(|t| t.snapshot_in(None, b"/"))
     }
 
+    /// Volume `t` on disk, as [`store::attach`] read it, behind `lock`.
+    pub(crate) fn on_disk(t: Tables, lock: impl FnOnce(Tables) -> Box<dyn Lock>) -> Self {
+        Volume(Arc::new(Shared {
+            tree: lock(t),
+            limit: AtomicU64::new(u64::MAX),
+        }))
+    }
+
+    /// The next request for the disk of this volume, at `now` milliseconds
+    /// of any clock; `None` if there is nothing to ask for now. To be asked
+    /// again after each call on the volume and each result, once more
+    /// [`COMMIT_MS`](store::commit::COMMIT_MS) after a change, and soon
+    /// while the volume [is committing](Self::is_committing): a call does a
+    /// bounded part of the work, with or without a request to show.
+    pub fn next(&self, now: u64) -> Option<store::Request> {
+        self.with(|t| t.next_request(now))
+    }
+
+    /// The result of request `tag`: whether the disk did it, and `read`,
+    /// which copies block `i` of what a read read. A request that failed,
+    /// or that the disk never answered, fails the volume for good; so does
+    /// a last commit that no longer reads as it was attached, and then this
+    /// says so.
+    pub fn done(
+        &self,
+        tag: u32,
+        ok: bool,
+        read: impl FnMut(usize, &mut [u8; BLOCK]),
+    ) -> core::result::Result<(), &'static str> {
+        self.with(|t| t.request_done(tag, ok, read))
+    }
+
+    /// Whether a commit is under way.
+    pub fn is_committing(&self) -> bool {
+        self.with(|t| t.is_committing())
+    }
+
+    /// Asks for a commit of every change made so far: they are durable once
+    /// [`durable`](Self::durable) reaches the number returned.
+    pub fn sync(&self) -> Result<u64> {
+        self.with(|t| {
+            t.disk_works()?;
+            Ok(t.sync())
+        })
+    }
+
+    /// The last commit a power loss leaves whole.
+    pub fn durable(&self) -> Result<u64> {
+        self.with(|t| {
+            t.disk_works()?;
+            Ok(t.durable())
+        })
+    }
+
+    /// What [`Attach`](store::attach::Attach) needs to attach this volume
+    /// again if it failed; `None` if it did not. Nothing of it may be in
+    /// flight then.
+    pub fn last(&self) -> Option<store::attach::Last> {
+        self.with(|t| t.disk_works().err().and_then(|_| t.last()))
+    }
+
     /// `NoSpace` unless tree `t` has room for `more` bytes under `limit`.
     fn room(t: &Tables, limit: &AtomicU64, more: u64) -> Result<()> {
         match t.charged().checked_add(more) {
@@ -177,6 +238,8 @@ pub(crate) struct Views {
     /// whether the cell owned its volume, until the kernel attaches a
     /// volume to it or forgets them ([`Tables::detached`]).
     pub(crate) detached: Vec<(Ino, bool, bool)>,
+    /// In the tree of a volume on disk, which mounts nothing: its disk.
+    pub(crate) disk: Option<Box<store::commit::Disk>>,
 }
 
 impl Views {
@@ -232,7 +295,7 @@ fn view_ino(m: u32, ino: u64) -> u64 {
 }
 
 /// Bytes the names of a directory's entries take.
-fn names_of(entries: &BTreeMap<Vec<u8>, Ino>) -> u64 {
+pub(crate) fn names_of(entries: &BTreeMap<Vec<u8>, Ino>) -> u64 {
     entries.keys().map(|n| NAME_COST + n.len() as u64).sum()
 }
 
@@ -346,6 +409,10 @@ impl Tables {
         }
         let limit = &live.volume.0.limit;
         live.volume.with(|t| {
+            t.disk_works()?;
+            if change {
+                t.admit_change()?;
+            }
             if grow > 0 {
                 Volume::room(t, limit, grow)?;
             }
@@ -477,7 +544,10 @@ impl Tables {
 
     /// `fstat` of a descriptor opened through a live view.
     pub(crate) fn fstat_view(file: &ViewFd) -> Result<Option<Stat>> {
-        let stat = file.with(|t, fd| t.fstat(fd))?;
+        let stat = file.with(|t, fd| {
+            t.disk_works()?;
+            t.fstat(fd)
+        })?;
         Ok(stat.map(|s| Stat {
             ino: view_ino(file.mount, s.ino),
             ..s
@@ -494,6 +564,7 @@ impl Tables {
         let file = self.through(fd)?.ok_or(Error::NotDir)?;
         let m = file.mount;
         let taken = file.with(|t, vfd| {
+            t.disk_works()?;
             t.desc_mut(vfd)?.offset = offset;
             t.read_dir(vfd, |e| {
                 emit(&DirEntry {
@@ -516,6 +587,9 @@ impl Tables {
         let limit = &file.volume.0.limit;
         file.with(|t, fd| {
             if !t.holds_block(fd, at) {
+                if t.disk().is_some() {
+                    return t.write_stored(fd, at, len, fill);
+                }
                 Volume::room(t, limit, BLOCK as u64)?;
             }
             t.write_with(fd, at, len, fill)
@@ -578,6 +652,9 @@ impl Tables {
     }
 
     fn snapshot_in(&self, dirfd: Option<Fd>, path: &[u8]) -> Result<Subtree> {
+        if self.disk().is_some() {
+            return Err(Error::Invalid); // its data is not in memory
+        }
         let root = self.lookup(dirfd, path)?;
         if !matches!(self.inode(root).node, Node::Dir { .. }) {
             return Err(Error::NotDir);
@@ -764,7 +841,7 @@ impl Tables {
                     }
                 }
                 Node::File(_) => {}
-                Node::Socket(_) | Node::Kept(_) => return Err(Error::Invalid),
+                Node::Stored(_) | Node::Socket(_) | Node::Kept(_) => return Err(Error::Invalid),
             }
             next += 1;
         }
@@ -1064,7 +1141,7 @@ impl Tables {
             match &self.inode(ino).node {
                 Node::Dir { entries, .. } => self.names -= names_of(entries),
                 Node::File(f) => self.used -= f.held(),
-                Node::Socket(_) | Node::Kept(_) => {}
+                Node::Stored(_) | Node::Socket(_) | Node::Kept(_) => {}
             }
             if ino != root {
                 self.inodes[ino as usize] = None;

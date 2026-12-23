@@ -343,6 +343,12 @@ impl Queue {
 
     /// The next descriptor the device used, and how many bytes it wrote.
     fn take_used(&mut self, mem: &impl PhysicalMemory) -> Option<(u16, u32)> {
+        let (id, len) = self.take_used_entry(mem)?;
+        Some(((id & u32::from(self.size - 1)) as u16, len))
+    }
+
+    /// The next used entry as the device wrote it: any descriptor number.
+    fn take_used_entry(&mut self, mem: &impl PhysicalMemory) -> Option<(u32, u32)> {
         if Self::read16(mem, self.frame + USED_AT + 2) == self.used {
             return None;
         }
@@ -352,7 +358,7 @@ impl Queue {
         self.used = self.used.wrapping_add(1);
         let id = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
         let len = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
-        Some(((id & u32::from(self.size - 1)) as u16, len))
+        Some((id, len))
     }
 }
 

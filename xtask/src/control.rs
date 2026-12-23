@@ -375,8 +375,13 @@ impl Vm {
         }
         opts.vsock = vsock;
         let scratch = crate::tools::dir()?;
-        let mut cmd: Command =
-            vmm::command(vmm, &Guest::Rhizo(kernel.to_path_buf()), &opts, &scratch)?;
+        let mut cmd: Command = vmm::command(
+            vmm,
+            &Guest::Rhizo(kernel.to_path_buf()),
+            &opts,
+            None,
+            &scratch,
+        )?;
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(stderr);
@@ -2914,6 +2919,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "the scoped kill ended the child, and the other domain's cell runs on",
             "`killed` for the helper, `running` for the other",
         )?;
+        refused_with(&["freeze", &tools], "it was killed")?;
         // The whole subtree ends.
         ok(&["kill", &agent, "--tree"])?;
         let out = ok(&["ps"])?;
@@ -3644,6 +3650,44 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 }),
                 "`rhizo module build` leaves no builder",
                 "each builder killed or gone in `rhizo ps`",
+            )?;
+            // Interrupted, it ends its builder too, whose server would wait
+            // for a parent for ever.
+            let cut = std::cell::RefCell::new(String::new());
+            let mut build = Chat::start(
+                rhizo,
+                &state,
+                &[
+                    "module",
+                    "build",
+                    &lock_arg,
+                    "--name",
+                    "cut",
+                    "--version",
+                    "1.0",
+                    "--out",
+                    &out_arg,
+                    "--offline",
+                ],
+                &cut,
+            )?;
+            build.until("[builder 1] ready")?;
+            // SAFETY: the child is not waited for yet, so its number is its
+            // own.
+            unsafe { libc::kill(build.child.id() as i32, libc::SIGTERM) };
+            let status = build.child.wait().map_err(|e| e.to_string())?;
+            drop(build);
+            log.borrow_mut()
+                .push_str(&cut.take().replace("chat| ", "build| "));
+            let out = ok(&["ps"])?;
+            must(
+                status.code() == Some(128 + libc::SIGTERM)
+                    && out
+                        .lines()
+                        .rfind(|l| l.contains("cpython"))
+                        .is_some_and(|l| l.contains("killed")),
+                "an interrupted `rhizo module build` leaves no builder",
+                "status 143, and the last cell killed in `rhizo ps`",
             )?;
             ok(&["module", "load", &module.to_string_lossy(), "--unsigned"])?;
             let out = ok(&["module", "list"])?;

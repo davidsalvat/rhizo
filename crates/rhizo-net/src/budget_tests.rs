@@ -126,6 +126,26 @@ fn a_refill_wakes_the_waiters() {
     assert_eq!(take(&mut w.net, s, usize::MAX), Ok(300), "the rest");
 }
 
+/// A direction refills at its rate while the other's tokens are all
+/// there, however often the card is polled: here every 20 us, a third of
+/// the time one byte takes.
+#[test]
+fn a_direction_refills_beside_a_full_one() {
+    let mut w = budgeted(15_000, u32::MAX);
+    let s = connected(&mut w);
+    assert_eq!(w.net.send(s, &[1; 1500], None), Ok(1500), "all of them");
+    assert_eq!(w.net.send(s, &[1; 1], None), Err(Error::Again));
+    for _ in 0..5_000 {
+        w.now += 20_000;
+        w.net.poll_wire(&mut w.link, w.now);
+    }
+    let sent = w.net.send(s, &[1; 1500], None);
+    assert!(
+        sent.is_ok_and(|n| (1490..=1500).contains(&n)),
+        "{sent:?} after 100 ms"
+    );
+}
+
 /// Datagrams pass whole or not at all; one larger than what is left
 /// passes on a full bucket and is owed.
 #[test]

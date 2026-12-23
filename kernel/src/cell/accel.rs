@@ -78,6 +78,10 @@ const IN_FLIGHT_POLL_NS: u64 = 100_000;
 /// token ids only. A test sets it.
 static EXPORT_NS: AtomicU64 = AtomicU64::new(5_000_000_000);
 
+/// The end of requests whose reply no session waits for: a close, or one
+/// whose session ended.
+const NOBODY: u32 = u32::MAX;
+
 /// Bytes of kernel memory a token id takes in a [`Session`].
 const TOKEN_BYTES: u64 = 4;
 
@@ -111,6 +115,10 @@ struct Link {
         allow(dead_code, reason = "read by in-kernel tests")
     )]
     reprefilled: u64,
+    /// Sessions the broker said it made less those it said it closed, on
+    /// this connection.
+    #[cfg(feature = "ktest")]
+    made: u32,
     /// Bytes of token ids the cells of ended sessions counted, by cell, to
     /// give back to the cells still live.
     credits: Vec<(u32, u64)>,
@@ -270,6 +278,8 @@ static LINK: Global<Link> = Global::new(Link {
     waiting: Vec::new(),
     refilled: 0,
     reprefilled: 0,
+    #[cfg(feature = "ktest")]
+    made: 0,
     credits: Vec::new(),
 });
 
@@ -279,6 +289,10 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Turns the kernel took are left unsent (tests).
 #[cfg(feature = "ktest")]
 static TURNS_HELD: AtomicBool = AtomicBool::new(false);
+
+/// The broker's replies are left unread (tests).
+#[cfg(feature = "ktest")]
+static REPLIES_HELD: AtomicBool = AtomicBool::new(false);
 
 /// What a request [`Link::pump`] sends is for.
 enum Sent {
@@ -455,6 +469,10 @@ impl Link {
         self.out.clear();
         self.inbound.clear();
         self.waiting.clear();
+        #[cfg(feature = "ktest")]
+        {
+            self.made = 0;
+        }
         for s in &mut self.sessions {
             // An opening session's turn is still queued.
             if s.busy {
@@ -478,6 +496,12 @@ impl Link {
     /// One reply from the broker, to each session its request was for.
     fn reply(&mut self, net: &mut Net, header: Header, reply: &Reply) {
         let id = header.id;
+        #[cfg(feature = "ktest")]
+        match reply {
+            Reply::Opened { .. } | Reply::Forked { .. } => self.made += 1,
+            Reply::Closed { .. } => self.made = self.made.saturating_sub(1),
+            _ => {}
+        }
         let ends: Vec<u32> = self
             .waiting
             .iter()
@@ -490,6 +514,12 @@ impl Link {
         ) {
             self.waiting.retain(|w| w.0 != id);
         }
+        if let Reply::Opened { session } | Reply::Forked { session, .. } = *reply
+            && ends.iter().all(|&end| end == NOBODY)
+        {
+            // Made for a session that ended meanwhile.
+            self.send(header.domain, NOBODY, &Request::Close { session });
+        }
         for end in ends {
             self.answer(net, id, end, reply);
         }
@@ -498,7 +528,7 @@ impl Link {
     /// Reply `reply` to request `id` of the session at `end`.
     fn answer(&mut self, net: &mut Net, id: u32, end: u32, reply: &Reply) {
         let Some(s) = self.sessions.iter_mut().find(|s| s.end == end) else {
-            return; // it ended meanwhile; its close follows
+            return; // it ended meanwhile, or the reply is a close's
         };
         match *reply {
             Reply::Opened { session } => (s.broker, s.opening) = (Some(session), false),
@@ -613,6 +643,10 @@ impl Link {
                 Err(_) => return false,
             }
         }
+        #[cfg(feature = "ktest")]
+        if REPLIES_HELD.load(Ordering::Relaxed) {
+            return true;
+        }
         loop {
             let inbound = &mut self.inbound;
             match net.recv(h, 64 << 10, false, &mut |b| {
@@ -644,32 +678,35 @@ impl Link {
             return;
         };
         let s = self.sessions.swap_remove(i);
+        self.ended(&s);
+    }
+
+    /// Session `s` ended: closed at the broker, now or once the broker made
+    /// it ([`reply`](Self::reply)). What the broker still owes it goes to
+    /// nobody, and so never to the session that takes its end next.
+    fn ended(&mut self, s: &Session) {
         if s.counted > 0 {
             self.credits.push((s.cell, s.counted));
         }
-        self.waiting.retain(|w| w.1 != end);
+        for w in self.waiting.iter_mut().filter(|w| w.1 == s.end) {
+            w.1 = NOBODY;
+        }
         if let Some(session) = s.broker {
-            self.send(s.domain, u32::MAX, &Request::Close { session });
+            self.send(s.domain, NOBODY, &Request::Close { session });
         }
     }
 
     /// Closes at the broker the sessions whose cell closed them (or that
     /// ended with their cell or handle).
     fn sweep(&mut self, net: &Net) {
-        let mut closes = Vec::new();
-        let credits = &mut self.credits;
-        self.sessions.retain(|s| {
-            let open = net.session(s.end).is_some();
-            if !open && let Some(session) = s.broker {
-                closes.push((s.domain, s.end, Request::Close { session }));
+        let mut i = 0;
+        while let Some(s) = self.sessions.get(i) {
+            if net.session(s.end).is_some() {
+                i += 1;
+                continue;
             }
-            if !open && s.counted > 0 {
-                credits.push((s.cell, s.counted));
-            }
-            open
-        });
-        for (domain, end, r) in closes {
-            self.send(domain, end, &r);
+            let s = self.sessions.swap_remove(i);
+            self.ended(&s);
         }
     }
 }
@@ -801,6 +838,19 @@ impl Host {
         TURNS_HELD.store(hold, Ordering::Relaxed);
     }
 
+    /// Leaves the broker's replies unread while `hold`, as a broker slow to
+    /// answer (tests).
+    #[cfg(feature = "ktest")]
+    pub fn hold_accel_replies(hold: bool) {
+        REPLIES_HELD.store(hold, Ordering::Relaxed);
+    }
+
+    /// Sessions open at the broker, as its replies tell (tests).
+    #[cfg(feature = "ktest")]
+    pub fn accel_sessions_made() -> u32 {
+        LINK.with(|l| l.made)
+    }
+
     /// Whether every turn sent was taken and answered, and nothing is owed
     /// by the broker (tests and benchmarks).
     #[cfg(any(feature = "ktest", feature = "bench-cell"))]
@@ -826,7 +876,7 @@ impl Host {
                 .filter_map(|s| Some((s.domain, s.broker.take()?)))
                 .collect();
             for (domain, session) in open {
-                l.send(domain, u32::MAX, &Request::Close { session });
+                l.send(domain, NOBODY, &Request::Close { session });
             }
         });
     }
@@ -1008,6 +1058,10 @@ impl Host {
                         net.release(h);
                     }
                     (l.connected, l.inbound) = (false, Vec::new());
+                    #[cfg(feature = "ktest")]
+                    {
+                        l.made = 0;
+                    }
                     ACTIVE.store(false, Ordering::Relaxed);
                 }
                 !l.waiting.is_empty() || !l.out.is_empty()

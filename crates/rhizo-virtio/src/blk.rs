@@ -85,14 +85,17 @@ pub struct Done<'a, M> {
     pub tag: Tag,
     /// Whether the device did it. Whatever it did otherwise is unknown.
     pub ok: bool,
+    /// Blocks it read: 0 if it failed or was no read.
+    blocks: usize,
     mem: &'a M,
     buffer: u64,
 }
 
 impl<M: PhysicalMemory> Done<'_, M> {
-    /// Copies block `index` of what a read that succeeded read.
+    /// Copies block `index` of what a read that succeeded read. Panics
+    /// past what the request asked for, where another's data may be.
     pub fn block(&self, index: usize, out: &mut [u8; BLOCK]) {
-        assert!(index < REQUEST_MAX, "block {index} of a request");
+        assert!(index < self.blocks, "block {index} of {} read", self.blocks);
         self.mem
             .read_pages(self.buffer + (index * BLOCK) as u64, out);
     }
@@ -109,6 +112,8 @@ pub struct VirtioBlk<R, M> {
     blocks: u64,
     /// Requests in flight, one bit each.
     busy: u16,
+    /// Blocks each request reads.
+    reads: [usize; REQUESTS],
     lost: bool,
 }
 
@@ -172,6 +177,7 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioBlk<R, M> {
             headers: run + FRAME,
             blocks: sectors / SECTORS,
             busy: 0,
+            reads: [0; REQUESTS],
             lost: false,
         })
     }
@@ -205,6 +211,7 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioBlk<R, M> {
             return Err(Refused::Busy);
         }
         self.busy |= 1 << tag;
+        self.reads[tag] = if kind == T_IN { blocks } else { 0 };
         let (header, buffer) = (self.header(tag), self.buffer(tag));
         let mut h = [0u8; 16];
         h[..4].copy_from_slice(&kind.to_le_bytes());
@@ -238,11 +245,19 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioBlk<R, M> {
     /// The next finished request, if there is one. A device that hands
     /// back what was not in flight is lost, as nothing it says can be
     /// trusted; a lost device's requests are handed over as failed.
+    ///
+    /// A read that says it wrote less than was asked failed, whatever its
+    /// status: the rest of its buffer is what an earlier request left. The
+    /// VMMs count the data and the status byte. Cloud Hypervisor answers a
+    /// short read `S_OK` with what it read, and Firecracker an error. QEMU
+    /// always counts the whole buffer, so this cannot see one there; its
+    /// backend for files reads on, or fills the rest with zeros at the end
+    /// of the file, or fails.
     pub fn poll(&mut self) -> Option<Done<'_, M>> {
         if self.busy == 0 {
             return None;
         }
-        let tag = match self.lost {
+        let answer = match self.lost {
             true => None,
             false => {
                 self.regs.barrier();
@@ -252,19 +267,19 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioBlk<R, M> {
                 // The entry, the status and the data after the index.
                 self.regs.barrier();
                 self.queue
-                    .take_used(&self.mem)
-                    .map(|(id, _)| (id / CHAIN, id % CHAIN))
-                    .filter(|&(tag, rest)| rest == 0 && usize::from(tag) < REQUESTS)
-                    .map(|(tag, _)| usize::from(tag))
-                    .filter(|&tag| self.busy & 1 << tag != 0)
+                    .take_used_entry(&self.mem)
+                    .filter(|(id, _)| id % u32::from(CHAIN) == 0)
+                    .map(|(id, len)| (id as usize / usize::from(CHAIN), len as usize))
+                    .filter(|&(tag, _)| tag < REQUESTS && self.busy & 1 << tag != 0)
             }
         };
-        let (tag, ok) = match tag {
-            Some(tag) => {
+        let (tag, ok) = match answer {
+            Some((tag, len)) => {
                 let mut status = [0];
                 self.mem
                     .read_bytes(self.header(tag) + STATUS_AT, &mut status);
-                (tag, status[0] == S_OK)
+                let whole = self.reads[tag] == 0 || len > self.reads[tag] * BLOCK;
+                (tag, status[0] == S_OK && whole)
             }
             None => {
                 self.lost = true;
@@ -275,6 +290,7 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioBlk<R, M> {
         Some(Done {
             tag,
             ok,
+            blocks: if ok { self.reads[tag] } else { 0 },
             buffer: self.buffer(tag),
             mem: &self.mem,
         })

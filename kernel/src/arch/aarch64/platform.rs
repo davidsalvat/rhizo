@@ -159,6 +159,13 @@ pub fn pci_window() -> Option<rhizo_virtio::pci::Window> {
 #[cfg(feature = "cells")]
 const PCI_HOST: &[u8] = b"pci-host-ecam-generic";
 
+/// Whether [`map_device`] can still map registers at `phys` once cells
+/// exist: always, as the kernel half has its own root.
+#[cfg(feature = "cells")]
+pub fn late_device(_phys: u64) -> bool {
+    true
+}
+
 /// Maps the `len` bytes of device registers at physical `phys` as device
 /// memory in the MMIO window, where [`Mmio::new`] reaches them.
 #[cfg(feature = "cells")]
