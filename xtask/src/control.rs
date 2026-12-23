@@ -1764,15 +1764,7 @@ fn server_starts(state: &Path) -> Result<String> {
             f.get(3) == Some(&"0A") && f.get(9).is_some_and(|i| sockets.contains(&i.to_string()))
         })
         .count();
-    let mut children = 0;
-    for task in std::fs::read_dir(proc.join("task"))
-        .map_err(|e| e.to_string())?
-        .flatten()
-    {
-        children += read(&task.path().join("children"))?
-            .split_whitespace()
-            .count();
-    }
+    let children = children(&proc)?;
     let built = read(&state.join("server.log"))?.contains("Finished `");
     Ok(format!(
         "{}, {children} child{}, {}",
@@ -1782,6 +1774,35 @@ fn server_starts(state: &Path) -> Result<String> {
         },
         if children == 1 { "" } else { "ren" },
         if built { "cargo ran" } else { "nothing built" }
+    ))
+}
+
+/// The number of children of the process at `proc` (`/proc/PID`). Each is
+/// listed under one of its threads, and passes to another when that one
+/// ends: what was read counts only if every thread is still there after.
+fn children(proc: &Path) -> Result<usize> {
+    let task = proc.join("task");
+    let gone = |e| format!("cannot read {}: {e}", task.display());
+    let mut why = String::new();
+    for _ in 0..1000 {
+        let threads: Vec<PathBuf> = std::fs::read_dir(&task)
+            .map_err(gone)?
+            .map(|t| Ok(t?.path()))
+            .collect::<std::io::Result<_>>()
+            .map_err(gone)?;
+        let count = threads.iter().try_fold(0, |n, thread| {
+            let children = std::fs::read_to_string(thread.join("children"))?;
+            Ok::<_, std::io::Error>(n + children.split_whitespace().count())
+        });
+        match count {
+            Ok(n) if threads.iter().all(|t| t.exists()) => return Ok(n),
+            Ok(_) => why = "its threads keep ending".into(),
+            Err(e) => why = e.to_string(),
+        }
+    }
+    Err(format!(
+        "cannot read the children of {}: {why}",
+        proc.display()
     ))
 }
 
@@ -3220,18 +3241,21 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 .and_then(|n| n.parse().ok())
                 .ok_or_else(|| fail("`rhizo stats` gives free memory", "`memory: N MiB free`"))
         };
+        let attach_until = |cell: &str, end: &str| {
+            let attached = std::cell::RefCell::new(String::new());
+            let seen = Chat::start(rhizo, &state, &["attach", cell], &attached)
+                .and_then(|mut c| c.until(end));
+            log.borrow_mut()
+                .push_str(&attached.borrow().replace("chat| ", "attach| "));
+            seen.map_err(|e| fail(&e, end))
+        };
         let start = free_mib()?;
         let held = ok(&["run", "scoped", "--detach", "--", "hold", "16"]).map(started)?;
-        let mut written = false;
-        for _ in 0..200 {
-            if start - free_mib()? >= 15.0 {
-                written = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        // Its memory is taken when it is mapped, before it is written: a
+        // cell frozen in between has copies that go on writing.
+        attach_until(&held, "ready")?;
         must(
-            written,
+            start - free_mib()? >= 15.0,
             "the template's cell writes its 16 MiB",
             "16 MiB taken",
         )?;
@@ -4570,14 +4594,6 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         } else {
             report::text("[xtask] control: CPython not built, the agent part did not run");
         }
-        let attach_until = |cell: &str, end: &str| {
-            let attached = std::cell::RefCell::new(String::new());
-            let seen = Chat::start(rhizo, &state, &["attach", cell], &attached)
-                .and_then(|mut c| c.until(end));
-            log.borrow_mut()
-                .push_str(&attached.borrow().replace("chat| ", "attach| "));
-            seen.map_err(|e| fail(&e, end))
-        };
         let restart = Restart {
             ok: &ok,
             must: &must,
@@ -5503,6 +5519,49 @@ fn scoped_transfers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const AS_PARENT: &str = "RHIZO_TEST_THREADS_COME_AND_GO";
+
+    /// One child of a process whose threads come and go, the one that
+    /// started it among them, is one child at every look; a process that is
+    /// gone is an error.
+    #[test]
+    fn children_are_counted_while_threads_come_and_go() {
+        if std::env::var_os(AS_PARENT).is_some() {
+            // Until the test, or its end, closes the standard input.
+            let sleep = || Command::new("sleep").arg("60").spawn().unwrap();
+            let mut child = thread::spawn(sleep).join().unwrap();
+            for _ in 0..4 {
+                thread::spawn(|| {
+                    loop {
+                        thread::spawn(|| ()).join().unwrap();
+                    }
+                });
+            }
+            println!("ready");
+            let _ = std::io::stdin().read(&mut [0]);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            std::process::exit(0);
+        }
+        let mut parent = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("control::tests::children_are_counted_while_threads_come_and_go")
+            .env(AS_PARENT, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = stdio::BufReader::new(parent.stdout.take().unwrap());
+        assert!(stdio::BufRead::lines(out).any(|l| l.unwrap().contains("ready")));
+        let proc = Path::new("/proc").join(parent.id().to_string());
+        for look in 0..3000 {
+            assert_eq!(children(&proc), Ok(1), "look {look}");
+        }
+        drop(parent.stdin.take());
+        parent.wait().unwrap();
+        assert!(children(&proc).is_err(), "gone");
+    }
 
     /// A fake VMM's vsock socket that answers `CONNECT 1024` with `answer`,
     /// then sends `hello` and returns the `back` bytes it reads back.

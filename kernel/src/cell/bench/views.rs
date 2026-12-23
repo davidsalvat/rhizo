@@ -11,8 +11,8 @@ const MIB: usize = 1 << 20;
 /// snapshot view of another's directory of 16 files of 1 MiB (each
 /// receiver killed untimed); and a `viewer read` cell, woken by the host,
 /// reading a 1 MiB file to its end and exiting, through a read-only live
-/// view, then from its own files.
-pub(super) fn views() -> [u64; 3] {
+/// view, then from its own files. Then [`view_end`].
+pub(super) fn views() -> [u64; 4] {
     const RUNS: usize = 5 * ROUNDS;
     let idle = test_image("idle");
     let mut host = Host::new();
@@ -63,5 +63,31 @@ pub(super) fn views() -> [u64; 3] {
     assert!(host.kill(owner));
     drop(host);
     no_handles_left();
-    [robust(&mut grant), through_view, own]
+    [robust(&mut grant), through_view, own, view_end()]
+}
+
+/// `cell.view_end_us`: the host revoking the grant of a view's owner that
+/// has 100 forks, each of them left with its own copy of a directory of
+/// 1,000 files; the median of [`ROUNDS`] rounds.
+fn view_end() -> u64 {
+    let idle = test_image("idle");
+    let mut samples = Vec::with_capacity(ROUNDS);
+    for _ in 0..ROUNDS {
+        let mut host = Host::new();
+        let owner = host.spawn(idle, &[b"idle"], false, false).expect("spawn");
+        for i in 0..1000 {
+            assert!(host.write_file(owner, alloc::format!("/work/{i}").as_bytes(), b""));
+        }
+        host.share_view(owner, b"/work", 0).expect("shared");
+        host.fork(owner, 100).expect("forked");
+        let g = host.with_handles(|_, _, grants| grants.held_by(owner).next().map(|(g, _)| g));
+        let t0 = bench_clock();
+        host.revoke(rhizo_cap::Actor::Host, g.expect("its own"))
+            .expect("revoked");
+        samples.push(bench_ns(bench_clock() - t0).unwrap_or(0));
+        drop(host);
+        no_handles_left();
+    }
+    samples.sort_unstable();
+    samples[samples.len() / 2]
 }

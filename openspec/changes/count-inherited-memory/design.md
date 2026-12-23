@@ -117,7 +117,9 @@ given back: its own and the page table a split needs. That frame goes into
 the pot, also for a cell that never forked. A split takes it from there and
 leaves the count as it is. So a cell at its limit can always split, with or
 without a free 2 MiB block. Mapping 2 MiB in small pages costs 513 today,
-so what fits in a limit in small pages still fits. Neither a fork nor its
+so what fits in a limit in small pages still fits. It also ends a
+difference there is today: 2 MiB taken as a whole count 512, so a cell exactly
+at its limit gets them only while a whole block is free. Neither a fork nor its
 source has anything to add, so a source at its limit is forked as today.
 Promotion takes the copy's 513 from the cell's limit and gives back the
 pieces and the table. A cell whose limit does not leave that keeps its
@@ -238,6 +240,11 @@ kernel, 6 runs of 1,500 rounds each):
 
 That is one CPU model and one case: `RESERVE` and the allocator are global, so
 cells of one domain and of several take the same path.
+
+It is built in two parts. Task 1.3 does the first two points, for every
+frame a cell takes, gives back or copies. Until task 1.6 does the third,
+admission checks first and sets aside when the cell's meter gets its limit;
+a cell without a limit on another CPU can take those frames in between.
 
 Changes that move no frame (a page given back that another cell maps, D4)
 leave `RESERVE` as it is and need no lock.

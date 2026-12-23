@@ -584,6 +584,16 @@ impl Host {
                 let detail = alloc::format!("not kept at its parent's end: {why}");
                 crate::audit::record(Kind::Ended, cell, 0, detail.as_bytes());
             }
+            // Their former ancestors are no longer their trusted base: a
+            // subtree whose handles would now break an exposure ceiling
+            // (design D8), or whose check passes the bound of work the
+            // promotions share (D10 of `park-idle-cells`), ends, as a
+            // promotion asked for is refused.
+            let mut refused = ended.refused;
+            self.handles_admit_promoted(&ended.promoted, &mut refused);
+            if refused.len() > 1 {
+                refused.sort_unstable();
+            }
             for &root in &ended.promoted {
                 self.pause_if_stopped(root);
                 self.adds_moved(root);
@@ -597,10 +607,7 @@ impl Host {
                     );
                     crate::audit::record(Kind::Moved, root, 0, detail.as_bytes());
                 }
-                // Its former ancestors are no longer its trusted base: a
-                // subtree whose handles would now break an exposure ceiling
-                // (design D8) ends, as a promotion asked for is refused.
-                let admitted = self.handles_admit(self.tree.get(), &sub);
+                let admitted = refused.binary_search(&root).is_err();
                 for cell in sub {
                     self.sync(cell);
                     // It left its domain (design D21): a cell that cannot
@@ -906,8 +913,16 @@ impl Host {
         let by = self.acting(by, id)?;
         // A narrower ceiling must still hold what its cell's handles let
         // reach it (design D8): checked before it is made.
+        let n = self.tree.get().get(id).ok_or(TreeError::NotFound)?;
+        // Lowering the egress with the ceiling as it is needs no check
+        // (design D10 of `park-idle-cells`): no edge and no ceiling
+        // changes, and egresses only shrink, so whatever held holds. A
+        // parent can always cut its child's network.
+        let lowered = ceiling == *n.ceiling() && egress.within(n.egress());
         let change = self.tree.get().plan_egress(id, egress, ceiling, by)?;
-        self.handles_admit_change(&change)?;
+        if !lowered {
+            self.handles_admit_change(&change)?;
+        }
         let sub = self.tree_mut(|t| t.make(change));
         // Enforced from now on (design D7): narrowed connections reset.
         self.sync_networks_of(&sub);
@@ -985,6 +1000,7 @@ impl Host {
         }
         // Leaving its domain, its subtree first takes private copies of
         // what it shares there, or the move is refused (design D21).
+        self.handles_room_to_move()?;
         let leaves = match to {
             HOST => old != HOST,
             _ => self.tree.get().domain(to) != self.tree.get().domain(id),
@@ -994,6 +1010,7 @@ impl Host {
         }
         // What changed is listed already: nothing to allocate for it.
         let sub = self.tree_mut(|t| t.make(change));
+        self.handles_moved(id);
         self.pause_if_stopped(id);
         self.adds_moved(id);
         if by == Actor::Host && !left.is_empty() {

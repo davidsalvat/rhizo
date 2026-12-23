@@ -25,6 +25,9 @@ const _: () = {
 
 /// A tree refusal, for people.
 pub(super) fn tree_error(e: cap::Error) -> (Error, String) {
+    if e == cap::Error::TooComplex {
+        return too_complex();
+    }
     let (error, why) = match e {
         cap::Error::NotFound => (Error::NoCell, "no such cell in the tree"),
         cap::Error::Denied => (
@@ -60,8 +63,20 @@ pub(super) fn tree_error(e: cap::Error) -> (Error, String) {
         | cap::Error::Pipe
         | cap::Error::TooBig
         | cap::Error::TooManyRefs => (Error::Failed, "not a tree refusal"),
+        cap::Error::TooComplex => unreachable!("answered above"),
     };
     (error, String::from(why))
+}
+
+/// How the refusal of an exposure check past its bound begins.
+pub(super) const TOO_COMPLEX: &str = "exposure check too complex";
+
+/// An exposure check past its bound of work (design D10 of
+/// `park-idle-cells`): `Failed`, which the request's audit records as a
+/// tree denial.
+pub(super) fn too_complex() -> (Error, String) {
+    let why = format!("{TOO_COMPLEX}: past {} units", cap::CHECK_WORK_MAX);
+    (Error::Failed, why)
 }
 
 fn invalid(why: String) -> (Error, String) {

@@ -384,23 +384,31 @@ pub fn alloc_for_cell(count: usize) -> Option<u64> {
     .flatten()
 }
 
-/// Allocates `count` contiguous frames that a reserved cell's meter took
-/// out of what is set aside for it (design D4 of `add-cell-hierarchy`),
-/// keeping only what is set aside for the other reserved domains. The
-/// kernel's own reserve may serve them: the kernel heap draws on that
-/// reserve for what no meter counts (a cell's output, the kernel's tables,
-/// the rounding of each meter to whole frames), and those frames are not
-/// the reserved cell's to lose (finding S30 in `docs/security.md`).
+/// Allocates `count` contiguous frames set aside for a reserved cell
+/// (design D4 of `add-cell-hierarchy`), which leave `aside` under the same
+/// lock, so that no other CPU sees them free (design D5 of
+/// `count-inherited-memory`). Without `keep`, the kernel's own reserve may
+/// serve them: the kernel heap draws on that reserve for what no meter
+/// counts (a cell's output, the kernel's tables, the rounding of each meter
+/// to whole frames), and those frames are not the reserved cell's to lose
+/// (finding S30 in `docs/security.md`).
 #[cfg(feature = "cells")]
-pub fn alloc_set_aside(count: usize) -> Option<u64> {
+pub fn alloc_set_aside(count: usize, aside: &AtomicU64, keep: bool) -> Option<u64> {
     with_frames(|f| {
-        if (f.free_frames() as u64) < RESERVE.frames() + count as u64 {
+        // The `count` frames are among those kept.
+        let (free, kept) = (f.free_frames() as u64, kept_frames(f));
+        if free < kept + WATERMARK {
+            LOW.store(true, Ordering::Relaxed);
+        }
+        if free < if keep { kept } else { RESERVE.frames() } {
             return None;
         }
-        match count {
+        let phys = match count {
             1 => f.alloc(),
             _ => f.alloc_large(),
-        }
+        }?;
+        aside.fetch_sub(count as u64, Ordering::Relaxed);
+        Some(phys)
     })
     .flatten()
 }
@@ -444,4 +452,39 @@ pub fn unmap_page(virt: u64) -> Result<u64, UnmapError> {
     kernel_tables()
         .unmap(&mut DirectMap, &mut CpuTlb, virt)
         .map(|(phys, _)| phys)
+}
+
+/// Bytes [`spare`] found and their caller has not yet said it took:
+/// added under the frames lock.
+#[cfg(feature = "cells")]
+static SPARED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the kernel has `bytes` for what it can do without (what cells
+/// print), leaving one part in `parts` of its reserve for allocations that
+/// cannot fail, and all that is set aside for reserved domains. If so they
+/// count as taken, so that CPUs asking at once never get more together,
+/// until the caller, having taken them or not, calls [`spared`].
+#[cfg(feature = "cells")]
+pub fn spare(bytes: u64, parts: usize) -> bool {
+    with_frames(|f| {
+        let kept = (reserve_frames(f) / parts) as u64 + RESERVE.frames();
+        let bytes = bytes.next_multiple_of(FRAME_SIZE);
+        let asked = SPARED.load(Ordering::Relaxed) + bytes;
+        let fits = f.free_frames() as u64 >= kept + asked / FRAME_SIZE;
+        if fits {
+            // Not a store: `spared` subtracts without the lock. What was
+            // read may be too much by then, which only refuses.
+            SPARED.fetch_add(bytes, Ordering::Relaxed);
+        }
+        fits
+    })
+    .unwrap_or(false)
+}
+
+/// The `bytes` [`spare`] found are taken from the free frames now, or not
+/// needed. (Whoever sees them gone from [`SPARED`] under the frames lock
+/// sees the frames gone too: they were taken under that lock before.)
+#[cfg(feature = "cells")]
+pub fn spared(bytes: u64) {
+    SPARED.fetch_sub(bytes.next_multiple_of(FRAME_SIZE), Ordering::Relaxed);
 }

@@ -763,6 +763,13 @@ impl Abi {
         signals::deliver(cell, cx, self.arch)
     }
 
+    /// Whether [`notice`](Self::notice) of `n` would wake a thread of
+    /// `cell`, which may write its memory: decided from its records alone,
+    /// for a cell whose tables are not there (a parked one).
+    pub fn notice_wakes(&self, cell: &Cell, n: &rhizo_cell::signals::Notice) -> bool {
+        signals::notice_wakes(cell, n)
+    }
+
     /// Posts a signal another cell or the host sent `cell` (change
     /// `add-signals`, design D8): the threads it interrupts wake. Returns
     /// whether a thread of `cell` can run now.

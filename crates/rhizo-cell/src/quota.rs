@@ -375,21 +375,23 @@ pub struct Metered<'a, A> {
 }
 
 impl<A: Frames> Metered<'_, A> {
-    /// Counts `count` frames, then takes them: a meter with a limit has
-    /// them out of what is set aside for it before they are asked for.
+    /// Takes a page of `size` that counts `count` frames. A meter with a
+    /// limit takes frames its limit set aside: the source serves them even
+    /// from a reserve of its own (finding S30 in `docs/security.md`).
     #[inline(always)]
-    fn take(&mut self, count: u64, alloc: impl FnOnce(&mut A) -> Option<u64>) -> Option<u64> {
-        let was = self.meter.used();
-        let used = was.checked_add(count)?;
-        if used > self.meter.limit() {
+    fn take(&mut self, size: PageSize, count: u64) -> Option<u64> {
+        let used = self.meter.used().checked_add(count)?;
+        let limit = self.meter.limit();
+        if used > limit {
             return None;
         }
-        self.meter.set_used(used);
-        let phys = alloc(&mut self.frames);
-        if phys.is_none() {
-            self.meter.set_used(was);
-        }
-        phys
+        let phys = match size {
+            _ if limit < Quota::NONE.frames() => self.frames.alloc_set_aside(size, &RESERVE.0),
+            PageSize::Small => self.frames.alloc(),
+            _ => self.frames.alloc_large(),
+        }?;
+        self.meter.used.set(used);
+        Some(phys)
     }
 
     /// Whether the meter is of a family, which counts the page at `phys`.
@@ -403,52 +405,35 @@ impl<A: Frames> Metered<'_, A> {
     #[cold]
     #[inline(never)]
     fn alloc_shared(&mut self, size: PageSize) -> Option<u64> {
-        let (used, frames) = (self.meter.used(), (size.bytes() / FRAME_SIZE) as i64);
-        self.meter.set_shared(used, -frames);
-        let copy = match size {
-            PageSize::Small => self.frames.alloc_set_aside(),
-            _ => self.frames.alloc_large_set_aside(),
-        };
-        if copy.is_none() {
-            self.meter.set_shared(used, frames);
-        }
-        copy
+        let pot = self.meter.pot.as_ref()?;
+        let copy = self.frames.alloc_set_aside(size, &RESERVE.0)?;
+        pot.0
+            .fetch_sub((size.bytes() / FRAME_SIZE) as i64, Ordering::Relaxed);
+        Some(copy)
     }
 }
 
 impl<A: Frames> Frames for Metered<'_, A> {
-    /// A meter with a limit takes frames its limit set aside: the source
-    /// serves them even from a reserve of its own (finding S30 in
-    /// `docs/security.md`).
     #[inline(always)]
     fn alloc(&mut self) -> Option<u64> {
-        let set_aside = self.meter.limit() < Quota::NONE.frames();
-        self.take(1, |f| match set_aside {
-            true => f.alloc_set_aside(),
-            false => f.alloc(),
-        })
+        self.take(PageSize::Small, 1)
     }
 
     #[inline(always)]
     fn alloc_large(&mut self) -> Option<u64> {
-        let set_aside = self.meter.limit() < Quota::NONE.frames();
-        let alloc = |f: &mut A| match set_aside {
-            true => f.alloc_large_set_aside(),
-            false => f.alloc_large(),
-        };
         if self.meter.pot.is_none() {
-            return self.take(LARGE_PAGE_SIZE / FRAME_SIZE, alloc);
+            return self.take(PageSize::Large, LARGE_PAGE_SIZE / FRAME_SIZE);
         }
-        let used = self.meter.used();
-        if used + LARGE_COUNT > self.meter.limit() {
-            return None;
+        let phys = self.take(PageSize::Large, LARGE_COUNT)?;
+        // The page table's frame stays set aside, now for the pot: a new
+        // promise only without a limit.
+        if let Some(pot) = &self.meter.pot {
+            pot.0.fetch_add(1, Ordering::Relaxed);
         }
-        self.meter.set_shared(used + LARGE_COUNT, 1);
-        let phys = alloc(&mut self.frames);
-        if phys.is_none() {
-            self.meter.set_shared(used, -1);
+        if self.meter.limit() >= Quota::NONE.frames() {
+            RESERVE.add(1);
         }
-        phys
+        Some(phys)
     }
 
     #[inline(always)]
@@ -467,8 +452,10 @@ impl<A: Frames> Frames for Metered<'_, A> {
         if !self.counts(phys) {
             return self.free(phys, size);
         }
-        let freed = self.frames.release(phys, size).unwrap_or(0);
-        self.meter.set_shared(self.meter.used(), freed as i64);
+        let meter = self.meter;
+        self.frames.release(phys, size, |freed| {
+            meter.set_shared(meter.used(), freed.unwrap_or(0) as i64);
+        });
     }
 
     fn undo_copy(&mut self, of: u64, copy: u64) {
@@ -488,31 +475,31 @@ impl<A: Frames> Frames for Metered<'_, A> {
     /// time, below what it held (finding S30 in `docs/security.md`).
     #[inline(always)]
     fn free(&mut self, phys: u64, size: PageSize) {
-        if let Some(freed) = self.frames.release(phys, size) {
-            let used = self.meter.used();
-            if self.meter.pot.is_none() {
+        let meter = self.meter;
+        self.frames.release(phys, size, |freed| {
+            let Some(freed) = freed else { return };
+            let used = meter.used();
+            if meter.pot.is_none() {
                 let count = size.bytes() / FRAME_SIZE;
-                return self.meter.set_used(used.saturating_sub(count));
+                return meter.set_used(used.saturating_sub(count));
             }
             let count = match size {
                 PageSize::Small => 1,
                 _ => LARGE_COUNT,
             };
-            let less = freed as i64 - count as i64;
-            self.meter.set_shared(used - count, less);
-        }
+            meter.set_shared(used - count, freed as i64 - count as i64);
+        });
     }
 
     fn free_run(&mut self, phys: u64, count: u64) {
-        let (counted, freed) = self.frames.release_run(phys, count);
-        let used = self.meter.used();
-        match self.meter.pot {
-            None => self.meter.set_used(used.saturating_sub(counted)),
-            Some(_) => {
-                let less = freed as i64 - counted as i64;
-                self.meter.set_shared(used - counted, less);
+        let meter = self.meter;
+        self.frames.release_run(phys, count, |counted, freed| {
+            let used = meter.used();
+            match meter.pot {
+                None => meter.set_used(used.saturating_sub(counted)),
+                Some(_) => meter.set_shared(used - counted, freed as i64 - counted as i64),
             }
-        }
+        });
     }
 
     #[inline(always)]
@@ -531,7 +518,12 @@ impl<A: Frames> Frames for Metered<'_, A> {
     }
 
     fn adopt(&mut self, _phys: u64, size: PageSize) -> bool {
-        self.take(size.bytes() / FRAME_SIZE, |_| Some(0)).is_some()
+        let used = self.meter.used() + size.bytes() / FRAME_SIZE;
+        let fits = used <= self.meter.limit();
+        if fits {
+            self.meter.set_used(used);
+        }
+        fits
     }
 
     fn metered(&self) -> Option<(u64, u64)> {
