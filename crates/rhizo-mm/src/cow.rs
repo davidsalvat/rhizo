@@ -376,14 +376,18 @@ impl<F: EntryFormat> PageTable<F> {
     /// Makes the tables on the way to `virt` private to this hierarchy and
     /// writable, down to the level above the leaf (or above the first empty
     /// entry). Called before changing a mapping, so the change is not seen
-    /// by a hierarchy sharing these tables.
+    /// by a hierarchy sharing these tables. A table replaced by a copy is
+    /// flushed through `tlb`, on failure too: a CPU may keep walking the
+    /// old one, now another hierarchy's alone.
     pub fn unshare_path(
         &self,
         mem: &mut impl PhysicalMemory,
         frames: &mut impl Frames,
+        tlb: &mut impl Tlb,
         virt: u64,
     ) -> Result<(), MapError> {
-        self.walk_private(mem, frames, virt).map(|_| ())
+        let flush = || tlb.flush_page(virt & !(FRAME_SIZE - 1));
+        self.walk_private(mem, frames, virt, flush).map(|_| ())
     }
 
     /// Makes every table of the user half private to this hierarchy and
@@ -429,8 +433,10 @@ impl<F: EntryFormat> PageTable<F> {
     /// shared tables on the path and the page if it still has other
     /// references, or makes it writable again if not. Returns `false` if the
     /// write is refused for a real reason (no page, or a read-only one). The
-    /// caller flushes the TLB entry for `virt`. A write-or-execute page that
-    /// is running is refused here: [`resolve_write_wx`] changes it.
+    /// caller flushes the TLB entry for `virt` when the write is resolved;
+    /// otherwise it was flushed through `tlb`, as a table on the path may
+    /// have been replaced. A write-or-execute page that is running is
+    /// refused here: [`resolve_write_wx`] changes it.
     ///
     /// A copied page replaces the old one break-before-make: the entry is
     /// cleared and flushed through `tlb` before it points at the copy, so
@@ -471,7 +477,24 @@ impl<F: EntryFormat> PageTable<F> {
         tlb: &mut impl Tlb,
         virt: u64,
     ) -> Result<bool, MapError> {
-        let Some((slot, level, above)) = self.walk_private(mem, frames, virt)? else {
+        let done = self.resolve_walked::<WX>(mem, frames, tlb, virt);
+        if done != Ok(true) {
+            tlb.flush_page(virt & !(FRAME_SIZE - 1));
+        }
+        done
+    }
+
+    /// [`resolve_write_as`](Self::resolve_write_as) without the flush of a
+    /// write not resolved.
+    #[inline(always)]
+    fn resolve_walked<const WX: bool>(
+        &self,
+        mem: &mut impl PhysicalMemory,
+        frames: &mut impl Frames,
+        tlb: &mut impl Tlb,
+        virt: u64,
+    ) -> Result<bool, MapError> {
+        let Some((slot, level, above)) = self.walk_private(mem, frames, virt, || ())? else {
             return Ok(false);
         };
         let entry = mem.read_u64(slot);
@@ -567,7 +590,8 @@ impl<F: EntryFormat> PageTable<F> {
     /// executable (running), its copy-on-write mark cleared: a frame still
     /// shared is copied when the page is written next ([`resolve_write`]).
     /// Returns `false` for any other page. The caller flushes the TLB entry
-    /// for `virt` on every CPU and makes the page's contents visible to
+    /// for `virt` on every CPU, whatever this returns (a table on the path
+    /// may have been replaced), and makes the page's contents visible to
     /// instruction fetches before the cell runs it.
     ///
     /// [`resolve_write`]: Self::resolve_write
@@ -577,7 +601,7 @@ impl<F: EntryFormat> PageTable<F> {
         frames: &mut impl Frames,
         virt: u64,
     ) -> Result<bool, MapError> {
-        let Some((slot, ..)) = self.walk_private(mem, frames, virt)? else {
+        let Some((slot, ..)) = self.walk_private(mem, frames, virt, || ())? else {
             return Ok(false);
         };
         let entry = mem.read_u64(slot);
@@ -599,13 +623,16 @@ impl<F: EntryFormat> PageTable<F> {
     /// the kernel's, shared by every cell on x86_64: never walked, so no cell
     /// write or mapping change reaches it (spec `isolation`). Inlined: it is
     /// most of a copy-on-write fault, and with `resolve_exec` calling it too
-    /// the compiler would otherwise make it a call of its own.
+    /// the compiler would otherwise make it a call of its own. Calls
+    /// `replaced` after each table on the way it replaced by a copy: `virt`
+    /// is then to be flushed, on failure too.
     #[inline(always)]
     fn walk_private(
         &self,
         mem: &mut impl PhysicalMemory,
         frames: &mut impl Frames,
         virt: u64,
+        mut replaced: impl FnMut(),
     ) -> Result<Option<(u64, u32, u64)>, MapError> {
         if virt >= LOWER_HALF_END {
             return Ok(None);
@@ -624,7 +651,13 @@ impl<F: EntryFormat> PageTable<F> {
             above = slot;
             table = match F::table_writable(entry) {
                 true => F::address(entry),
-                false => private_table::<F>(mem, frames, slot, entry, level)?,
+                false => {
+                    let private = private_table::<F>(mem, frames, slot, entry, level)?;
+                    if private != F::address(entry) {
+                        replaced();
+                    }
+                    private
+                }
             };
         }
         Ok(None)
@@ -709,24 +742,30 @@ fn private_table<F: EntryFormat>(
     }
     let copy = frames.alloc().ok_or(MapError::OutOfFrames)?;
     mem.copy(next, copy, FRAME_SIZE);
-    for i in 0..ENTRIES {
-        let e = mem.read_u64(next + i * 8);
-        if !F::is_valid(e) {
+    // Most entries are empty: four at a time.
+    for at in (0..FRAME_SIZE).step_by(32) {
+        let four = [0, 8, 16, 24].map(|off| mem.read_u64(next + at + off));
+        if four[0] | four[1] | four[2] | four[3] == 0 {
             continue;
         }
-        frames.share(F::address(e) & !(leaf_bytes::<F>(e, level - 1) - 1));
-        let shared = if F::is_leaf(e, level - 1) {
-            let f = F::flags(e);
-            if f.is_writable() {
-                F::with_cow(F::with_leaf_writable(e, false), true)
-            } else {
-                e
+        for (at, e) in (at..).step_by(8).zip(four) {
+            if !F::is_valid(e) {
+                continue;
             }
-        } else {
-            F::with_table_writable(e, false)
-        };
-        mem.write_u64(next + i * 8, shared);
-        mem.write_u64(copy + i * 8, shared);
+            frames.share(F::address(e) & !(leaf_bytes::<F>(e, level - 1) - 1));
+            let shared = if F::is_leaf(e, level - 1) {
+                let f = F::flags(e);
+                if f.is_writable() {
+                    F::with_cow(F::with_leaf_writable(e, false), true)
+                } else {
+                    e
+                }
+            } else {
+                F::with_table_writable(e, false)
+            };
+            mem.write_u64(next + at, shared);
+            mem.write_u64(copy + at, shared);
+        }
     }
     mem.write_u64(
         slot,
