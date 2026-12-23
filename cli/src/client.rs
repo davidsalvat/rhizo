@@ -170,12 +170,10 @@ impl Client {
         }
     }
 
-    /// Calls `list`, `grants` or `approvals`, in parts when the kernel knows
-    /// them: every row, and the time of all the parts together.
+    /// Calls `list`, `grants` or `approvals` in parts (both versions this
+    /// `rhizo` speaks know them): every row, and the time of all the parts
+    /// together.
     pub fn list(&mut self, request: &Request) -> Result<Reply, String> {
-        if self.protocol != VERSION {
-            return self.call(request);
-        }
         in_parts(request, &mut |r| self.call(r))
     }
 
@@ -380,10 +378,10 @@ mod tests {
         assert_eq!(listed(back).0.unwrap_err(), STUCK);
     }
 
-    /// A kernel of the version before gets the whole request, one of this
-    /// version its parts.
+    /// A kernel of either version the host speaks is asked in parts: version
+    /// 8 brought them, and it is the version before.
     #[test]
-    fn only_a_kernel_of_this_version_is_asked_in_parts() {
+    fn both_versions_are_asked_in_parts() {
         for protocol in [PREVIOUS, VERSION] {
             let (ours, mut kernel) = UnixStream::pair().unwrap();
             let served = std::thread::spawn(move || {
@@ -418,7 +416,7 @@ mod tests {
             let reply = client.list(&Request::List).unwrap();
             assert_eq!(reply.body, Body::List(rows(1..=2)));
             let whole = served.join().unwrap() == Request::List;
-            assert_eq!(whole, protocol == PREVIOUS, "protocol {protocol}");
+            assert!(!whole, "protocol {protocol}");
         }
     }
 }
