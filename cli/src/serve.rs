@@ -65,6 +65,9 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
     if vm.protocol != VERSION && vm.protocol != PREVIOUS {
         return Err(crate::client::upgrade(vm.protocol)); // dropping the VM ends it
     }
+    // Before the kernel's hello no cell exists: all of this text is the
+    // kernel's own. What comes after is never looked at for this.
+    let unseen = crate::hostcheck::unseen(&vm.console);
     let _ = console.write_all(&std::mem::take(&mut vm.console));
     // The deny floor, before any client can start a cell (design D7 of
     // `add-cell-hierarchy`).
@@ -100,6 +103,7 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
         boot_ms,
         protocol: Some(vm.protocol),
         floor,
+        unseen,
     }
     .write(dir)?;
     let relay = Arc::new(Relay {

@@ -33,7 +33,9 @@ a warning.
 When the kernel reports at start that a speculation protection is not
 visible to it, `rhizo up` SHALL print the report as a warning, with what
 one cell could read and what to do about it, and SHALL record it in the
-audit log.
+audit log. It SHALL NOT refuse to start for it, with `--production` or
+without. Only what the kernel printed before it answered the host, when no
+cell exists, SHALL count as its report.
 
 #### Scenario: Predictions not kept apart
 - **WHEN** a VM starts whose CPU shows the kernel no separate predictions
@@ -42,6 +44,10 @@ audit log.
 #### Scenario: Clearing hidden
 - **WHEN** a VM starts on a CPU that leaks its buffers and does not show that it can clear them
 - **THEN** `rhizo up` names the problem, says that the hypervisor does not show the clearing and what a cell could read, and names `--clear-buffers`
+
+#### Scenario: A cell prints the report
+- **WHEN** a cell prints exactly the line the kernel's report has
+- **THEN** `rhizo up`'s state and the audit log's reports stay as they were
 
 #### Scenario: Nothing missing
 - **WHEN** the kernel reports nothing

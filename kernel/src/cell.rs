@@ -238,7 +238,8 @@ pub fn init(smp: Option<u16>) -> usize {
         use core::fmt::Write;
         let _ = writeln!(
             rhizo_hal::ConsoleWriter(&mut BootConsole),
-            "rhizo: speculation: this CPU lacks {missing}{}",
+            "{}{missing}{}",
+            rhizo_core::speculation::REPORT,
             missing.remedy()
         );
     }
