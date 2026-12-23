@@ -50,6 +50,14 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// round, and never twice: a volume holds no view.
 pub trait Lock: Send + Sync {
     fn with(&self, f: &mut dyn FnMut(&mut Tables));
+
+    /// A lock of its own on a copy of the tree, for
+    /// [`Tables::keep_own`]: made without copying the tables, which the
+    /// first of the two to change does ([`Fs`]). `None` for a volume on
+    /// disk, which nobody copies.
+    fn copy(&self) -> Option<Box<dyn Lock>> {
+        None
+    }
 }
 
 /// The tree of a live view, shared by its owner and its receivers: only
@@ -75,6 +83,16 @@ impl Volume {
         let mut out = None;
         self.0.tree.with(&mut |t| out = f.take().map(|f| f(t)));
         out.expect("a volume's lock runs the closure")
+    }
+
+    /// A volume of its own with what this one holds ([`Lock::copy`]), its
+    /// descriptors under the same numbers; what it may grow by is for the
+    /// memory of the cell that holds it to say.
+    fn copy(&self) -> Option<Self> {
+        Some(Volume(Arc::new(Shared {
+            tree: self.0.tree.copy()?,
+            limit: AtomicU64::new(u64::MAX),
+        })))
     }
 
     /// Sets the bytes the volume may hold, data blocks and names (what the
@@ -223,6 +241,9 @@ pub(crate) struct Live {
     pub(crate) write: bool,
     /// Whether this cell's subtree is the volume: it is charged for it.
     pub(crate) owner: bool,
+    /// Whether the volume is this cell's alone, no view any more
+    /// ([`Tables::keep_own`]): a copy of the cell's files gets its own.
+    pub(crate) alone: bool,
 }
 
 /// One of a volume's descriptors, held by a description opened through a
@@ -272,7 +293,8 @@ pub(crate) struct Reopen {
 }
 
 /// What a cell has open on volumes on disk, held for it while it is
-/// suspended: no node of it goes, removed or not.
+/// suspended: no node of it goes, removed or not. Or what it had open on a
+/// view that is its own now ([`Tables::keep_own`]).
 #[derive(Debug)]
 pub struct Parked(Vec<Option<ViewFd>>);
 
@@ -315,7 +337,7 @@ impl Drop for ViewFd {
 
 /// A cell's views: its mounts and what is open through its live ones.
 /// Boxed in [`Tables`], absent until the first mount.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Views {
     pub(crate) mounts: Vec<Option<Mount>>,
     /// Descriptions through live views ([`Target::View`] indexes it).
@@ -332,6 +354,33 @@ pub(crate) struct Views {
     pub(crate) reopen: Vec<Reopen>,
     /// In the tree of a volume on disk, which mounts nothing: its disk.
     pub(crate) disk: Option<Box<store::commit::Disk>>,
+}
+
+impl Clone for Views {
+    /// Shares the live views; a volume that is the cell's alone is copied,
+    /// as its other files are.
+    fn clone(&self) -> Self {
+        let mut mounts = self.mounts.clone();
+        let live = mounts.iter_mut().flatten().filter_map(|m| m.live.as_mut());
+        for live in live.filter(|l| l.alone) {
+            live.volume = live.volume.copy().expect("copied before");
+        }
+        let open = |f: &ViewFd| match &mounts[f.mount as usize] {
+            Some(Mount { live: Some(l), .. }) if l.alone => ViewFd {
+                volume: l.volume.clone(),
+                ..*f
+            },
+            _ => f.clone(),
+        };
+        Self {
+            open: self.open.iter().map(|f| f.as_ref().map(open)).collect(),
+            mounts,
+            cwd: self.cwd,
+            detached: self.detached.clone(),
+            reopen: self.reopen.clone(),
+            disk: self.disk.clone(),
+        }
+    }
 }
 
 impl Views {
@@ -956,9 +1005,13 @@ impl Tables {
     ) -> Result<Volume> {
         let root = match self.route(None, path)? {
             Route::View { mount, rest, .. } => {
-                let live = self.live(mount);
-                return match rest {
-                    b"." if live.owner => Ok(live.volume.clone()),
+                let views = self.views.as_mut().expect("routed to a live view");
+                let live = views.mounts[mount as usize].as_mut();
+                return match live.and_then(|m| m.live.as_mut()) {
+                    Some(live) if live.owner && rest == b"." => {
+                        live.alone = false;
+                        Ok(live.volume.clone())
+                    }
                     _ => Err(Error::Busy),
                 };
             }
@@ -1079,6 +1132,7 @@ impl Tables {
                 volume: volume.clone(),
                 write: true,
                 owner: true,
+                alone: false,
             }),
         });
         let views = self.views.as_mut().expect("just mounted");
@@ -1097,6 +1151,34 @@ impl Tables {
             }
         }
         Ok(volume)
+    }
+
+    /// The cell owns `volume`, a view it holds no grant on any more: from
+    /// now on it has a copy of its own of it, as it is now, what it has open
+    /// there and its working directory with it; and so has each copy of the
+    /// cell. Nothing is copied before the first change on either side.
+    /// Returns what it had open on `volume`, to close once every owner has
+    /// its own. `Invalid` if it owns no such volume.
+    pub fn keep_own(&mut self, volume: &Volume) -> Result<Parked> {
+        let views = self.views.as_mut().ok_or(Error::Invalid)?;
+        let mut mounts = views.mounts.iter_mut().enumerate();
+        let (m, live) = mounts
+            .find_map(|(m, x)| {
+                let live = x.as_mut()?.live.as_mut()?;
+                (live.owner && live.volume.same(volume)).then_some((m as u32, live))
+            })
+            .ok_or(Error::Invalid)?;
+        live.volume = volume.copy().ok_or(Error::Invalid)?;
+        live.alone = true;
+        let mut old = Vec::new();
+        for file in views.open.iter_mut().flatten().filter(|f| f.mount == m) {
+            let own = ViewFd {
+                volume: live.volume.clone(),
+                ..*file
+            };
+            old.push(Some(core::mem::replace(file, own)));
+        }
+        Ok(Parked(old))
     }
 
     /// Mounts live view `volume` at `at` (an empty directory, made if
@@ -1122,6 +1204,7 @@ impl Tables {
                 volume: volume.clone(),
                 write,
                 owner: false,
+                alone: false,
             }),
         });
         Ok(())
@@ -1249,6 +1332,7 @@ impl Tables {
                 volume: volume.clone(),
                 write,
                 owner,
+                alone: false,
             }),
         });
         if cwd_here || self.cwd == at {

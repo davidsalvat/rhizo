@@ -420,6 +420,12 @@ impl Fs {
     }
 }
 
+impl From<Tables> for Fs {
+    fn from(tables: Tables) -> Self {
+        Self(Arc::new(tables))
+    }
+}
+
 impl Default for Fs {
     fn default() -> Self {
         Self::new()

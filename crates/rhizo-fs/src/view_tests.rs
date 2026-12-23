@@ -30,14 +30,19 @@ const DIR: OpenFlags = OpenFlags {
 const MIB: usize = 1 << 20;
 
 /// The host tests' lock: taking it twice is a bug, not a wait.
-impl Lock for Mutex<Tables> {
+impl Lock for Mutex<Fs> {
     fn with(&self, f: &mut dyn FnMut(&mut Tables)) {
         f(&mut self.try_lock().expect("a volume is never locked twice"));
+    }
+
+    fn copy(&self) -> Option<Box<dyn Lock>> {
+        let tree = self.try_lock().expect("a volume is never locked twice");
+        Some(Box::new(Mutex::new(tree.clone())))
     }
 }
 
 fn lock(tree: Tables) -> Box<dyn Lock> {
-    Box::new(Mutex::new(tree))
+    Box::new(Mutex::new(Fs::from(tree)))
 }
 
 fn read_fd(fs: &mut Fs, fd: Fd) -> Result<Vec<u8>> {
@@ -641,6 +646,77 @@ fn live_view_in_forks() {
     owner.encode(&mut bytes);
     assert_eq!(owner.encoded_len(), bytes.len(), "with the volume it owns");
     Fs::decode(&bytes).expect("consistent");
+}
+
+/// An owner with no grant left (design D11, "as built"): it and each of its
+/// copies, made before or after, have their own copy of the volume as it
+/// was, what they had open there with it (offset, a file removed) and their
+/// working directory; a receiver stays on the volume. Shared again, it is a
+/// view again, its copies' too.
+#[test]
+fn live_view_kept_by_its_owners() {
+    let (mut owner, volume) = shared();
+    let none = open_in(&volume);
+    let mut receiver = Fs::new();
+    receiver.mount_live(b"/v", &volume, true).unwrap();
+    write_file(&mut owner, b"/work/long", b"0123456789").unwrap();
+    write_file(&mut owner, b"/work/gone", b"still here").unwrap();
+    owner.chdir(b"/work/sub").unwrap();
+    let long = owner.open(None, b"/work/long", RW, 2).unwrap();
+    let gone = owner.open(None, b"/work/gone", RDONLY, 0).unwrap();
+    owner.unlink(None, b"/work/gone", false).unwrap();
+    let mut four = [0; 4];
+    assert_eq!(owner.read(long, &mut four, None), Ok(4));
+    let mut early = owner.clone();
+    write_file(&mut early, b"/work/both", b"before").unwrap();
+    let charged = owner.charged();
+    assert_eq!(open_in(&volume), none + 6, "three each");
+
+    let old: Vec<_> = [&mut owner, &mut early]
+        .map(|fs| fs.keep_own(&volume).expect("an owner"))
+        .into();
+    drop(old);
+    assert_eq!(open_in(&volume), none, "nothing left open on the volume");
+    assert_eq!(receiver.keep_own(&volume).err(), Some(Error::Invalid));
+    assert_eq!(owner.keep_own(&volume).err(), Some(Error::Invalid));
+    assert_eq!(owner.charged(), charged, "as before");
+    let mut late = owner.clone();
+    write_file(&mut receiver, b"/v/a", b"the receiver's").unwrap();
+
+    let mut all = [owner, early, late];
+    for (i, fs) in all.iter_mut().enumerate() {
+        assert_eq!(read_all(fs, b"/work/a").unwrap(), b"A");
+        assert_eq!(read_all(fs, b"/work/both").unwrap(), b"before");
+        assert_eq!(read_fd(fs, gone).unwrap(), b"still here");
+        assert_eq!(fs.getcwd(), b"/work/sub");
+        assert_eq!(read_all(fs, b"b").unwrap(), b"B");
+        assert_eq!(fs.read(long, &mut four, None), Ok(4), "goes on");
+        assert_eq!(&four, b"4567");
+        let mine = [b'a' + i as u8];
+        assert_eq!(fs.write(long, &mine, Some(0)), Ok(1));
+        write_file(fs, b"/work/mine", &mine).unwrap();
+        assert!(fs.write_cost(long, 1 << 20) > 0, "its memory's to pay");
+    }
+    for (i, fs) in all.iter_mut().enumerate() {
+        let mine = [b'a' + i as u8];
+        assert_eq!(read_all(fs, b"/work/mine").unwrap(), mine);
+        assert_eq!(read_all(fs, b"/work/long").unwrap()[..1], mine);
+        // One encoding, and the same files from it.
+        let mut bytes = Vec::new();
+        fs.encode(&mut bytes);
+        let mut back = Fs::decode(&bytes).unwrap();
+        back.forget_detached();
+        assert_eq!(read_all(&mut back, b"/work/mine").unwrap(), mine);
+    }
+    assert!(read_all(&mut receiver, b"/v/mine").is_err());
+
+    let [mut owner, ..] = all;
+    let volume = owner.share(b"/work", lock).unwrap();
+    let mut copy = owner.clone();
+    receiver.mount_live(b"/again", &volume, false).unwrap();
+    write_file(&mut owner, b"/work/new", b"N").unwrap();
+    assert_eq!(read_all(&mut copy, b"/work/new").unwrap(), b"N");
+    assert_eq!(read_all(&mut receiver, b"/again/new").unwrap(), b"N");
 }
 
 /// Format version 13: a snapshot view decodes read-only, as it was
