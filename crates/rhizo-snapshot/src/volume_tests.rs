@@ -95,9 +95,37 @@ fn volume_round_trips() {
     assert_eq!(files.detached(), [(b"/a/v".to_vec(), true, false)]);
     assert_eq!(files.kind(file), Err(rhizo_fs::Error::Io));
     assert_eq!(files.kind(own), Ok(rhizo_fs::Kind::File));
-    files.attach(0, &volume).unwrap();
+    files.attach(0, &volume, true).unwrap();
     assert_eq!(files.kind(file), Ok(rhizo_fs::Kind::File));
     assert_eq!(files.write_position(file, None), Ok(77));
+}
+
+/// The files of a snapshot say whether their cell owned a volume, which none
+/// does of one on disk: revoked, the owner would keep it. Nor do they give
+/// the right to write: who attaches the volume does.
+#[test]
+fn files_give_no_right_on_a_volume() {
+    let volume = on_disk();
+    let (mut fs, h, [file, _]) = holder(&volume);
+    let bytes = exported_as(|_| {}, &fs, &h);
+    let mut files = read(&bytes).unwrap().files();
+    files.attach(0, &volume, false).unwrap();
+    assert_eq!(files.truncate(file, 0), Err(rhizo_fs::Error::ReadOnly));
+
+    // With nothing open there: an owner's file open on it does not decode.
+    fs.close(file).unwrap();
+    let bytes = exported_as(|_| {}, &fs, &h);
+    let mut encoded = Vec::new();
+    fs.encode(&mut encoded);
+    let start = bytes.windows(encoded.len()).position(|w| w == encoded);
+    let start = start.expect("the files as encoded");
+    let zeros = (start..start + encoded.len()).filter(|&at| bytes[at] == 0);
+    let mut owners = zeros
+        .filter_map(|at| Some(read(&forged(&bytes, at, &[1])).ok()?.files()))
+        .filter(|files| matches!(files.detached()[..], [(_, _, true)]));
+    let mut owner = owners.next().expect("the owner's flag");
+    let refused = owner.attach(0, &volume, true);
+    assert_eq!(refused, Err(rhizo_fs::Error::Invalid));
 }
 
 /// Of every thread, what its call had moved, whatever it waits for; one
@@ -187,7 +215,7 @@ fn forged_volume_records_are_refused() {
     let node = start + files.len() - 12;
     let b = forged(&bytes, node, &1u32.to_le_bytes());
     let mut point = read(&b).expect("only its volume can tell").files();
-    point.attach(0, &on_disk()).unwrap();
+    point.attach(0, &on_disk(), true).unwrap();
     assert_eq!(point.getcwd(), b"/a/v", "the volume's root");
     let no_label = Handles {
         handles: vec![Handle {

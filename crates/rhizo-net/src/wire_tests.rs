@@ -145,6 +145,12 @@ impl Peer {
     }
 }
 
+/// The card's network in these tests, which is private: opened as the host
+/// opens a range of it, for the cells that are to reach the peer.
+pub(crate) fn lan() -> Rule {
+    Rule::new(Proto::Any, [10, 0, 0, 0], 24, 0, u16::MAX).unwrap()
+}
+
 /// A kernel's sockets on a card with address 10.0.0.2/24, and the peer.
 pub(crate) struct World {
     pub(crate) net: Net,
@@ -171,6 +177,7 @@ impl World {
             gateway,
         };
         net.attach(&mut link, config, 0, 7);
+        net.set_floor(&[], &[lan()]).unwrap();
         Self {
             net,
             link,
@@ -553,7 +560,7 @@ fn a_connection_nobody_answers_times_out() {
             deaf(&mut w, 10_000);
             // Suspended, it goes on opening, and its time with it; a copy
             // and another boot get no part of it, as of any connection.
-            let parked = (way == "suspended").then(|| w.net.export(s).unwrap());
+            let parked = (way == "suspended").then(|| w.net.export(s, 0).unwrap());
             if let Some(record) = &parked {
                 let (copy, mut later) = (w.net.fork(s, 0).unwrap(), Net::new());
                 let (loaded, _) = later.import(record, 0).unwrap();
@@ -576,15 +583,15 @@ fn a_connection_nobody_answers_times_out() {
                 }
                 "resume" => {
                     let mut bytes = Vec::new();
-                    encode_records(&[w.net.export(s).unwrap()], &mut bytes);
+                    encode_records(&[w.net.export(s, 0).unwrap()], &mut bytes);
                     let record = decode_records(&bytes).unwrap().remove(0);
                     w.net.release(s);
-                    w.net.import(&record, 0).unwrap().0
+                    w.net.adopt(&record, 0, 0).unwrap().0
                 }
                 "fork" => w.net.fork(s, 0).unwrap(),
                 "suspended" => {
                     w.net.release(s);
-                    w.net.import(&parked.unwrap(), 0).unwrap().0
+                    w.net.adopt(&parked.unwrap(), 0, 0).unwrap().0
                 }
                 _ => s,
             };
@@ -787,7 +794,7 @@ fn wire_connections_stay_up_while_parked() {
     w.net.poll_wire(&mut w.link, w.now);
     assert!(!w.link.sent.is_empty());
     w.link.sent.clear();
-    let r = w.net.export(s).unwrap();
+    let r = w.net.export(s, 0).unwrap();
     assert!(r.parked.is_some());
     w.net.release(s);
     assert!(w.net.wire_busy(), "the card is still polled for it");
@@ -797,7 +804,7 @@ fn wire_connections_stay_up_while_parked() {
     let peer = w.peer.sockets.get::<tcp::Socket>(w.peer.tcp);
     assert_eq!(peer.state(), tcp::State::Established);
     assert_eq!(peer.send_queue(), 0, "the peer's echo was acknowledged");
-    let (s2, _) = w.net.import(&r, 0).unwrap();
+    let (s2, _) = w.net.adopt(&r, 0, 0).unwrap();
     assert_eq!(s2, s);
     assert_eq!(drain(&mut w.net, s).unwrap(), b"lost once");
     assert_eq!(w.net.send(s, b"after", None), Ok(5));
@@ -809,12 +816,12 @@ fn wire_connections_stay_up_while_parked() {
 fn a_reset_while_parked_is_reported_after() {
     let mut w = World::new();
     let s = w.connect(80);
-    let r = w.net.export(s).unwrap();
+    let r = w.net.export(s, 0).unwrap();
     w.net.release(s);
     let peer = w.peer.tcp;
     w.peer.sockets.get_mut::<tcp::Socket>(peer).abort();
     w.run(20);
-    let (s, _) = w.net.import(&r, 0).unwrap();
+    let (s, _) = w.net.adopt(&r, 0, 0).unwrap();
     assert_eq!(drain(&mut w.net, s), Err(Error::ConnReset));
     assert_eq!(drain(&mut w.net, s).unwrap(), b"");
 }
@@ -1219,16 +1226,16 @@ fn closing_connections_follow_the_policy() {
     assert_eq!(sent(&|w| w.net.set_egress(4, Egress::None)), data.len());
     assert_eq!(sent(&|w| w.net.drop_network(3)), data.len());
     assert_eq!(sent(&|w| w.net.set_egress(3, Egress::None)), 0, "policy");
-    let floor = |w: &mut World| w.net.set_floor(&[peer], &[]).unwrap();
+    let floor = |w: &mut World| w.net.set_floor(&[peer], &[lan()]).unwrap();
     assert_eq!(sent(&floor), 0, "floor");
     let ended = |w: &mut World| {
         w.net.drop_network(3);
-        w.net.set_floor(&[], &[]).unwrap();
+        w.net.set_floor(&[], &[lan()]).unwrap();
     };
     assert_eq!(sent(&ended), data.len(), "a floor that does not hold it");
     let denied = |w: &mut World| {
         w.net.drop_network(3);
-        w.net.set_floor(&[peer], &[]).unwrap();
+        w.net.set_floor(&[peer], &[lan()]).unwrap();
     };
     assert_eq!(sent(&denied), 0, "the floor holds an ended cell's too");
 }
@@ -1371,6 +1378,84 @@ fn floor_holds_what_the_host_hears_too() {
     assert_eq!(w.net.send(u, b"q", Some(&other)), Ok(1), "a neighbour");
 }
 
+/// By default no policy reaches a private address, whatever the card's own
+/// network is; the host opens an exact endpoint or a range, and a range
+/// opens neither the card's hosts nor what the host denies in it (change
+/// `wider-deny-floor`). Connections and datagrams alike.
+#[test]
+fn floor_holds_private_addresses_until_opened() {
+    let mut w = World::with_gateway(Some(PEER));
+    let reach = |w: &mut World, ip: [u8; 4], port: u16| {
+        w.net.set_egress(3, Egress::Full);
+        let to = Addr::Inet { ip, port };
+        let (s, u) = (w.socket_in(3, Type::Stream), w.socket_in(3, Type::Dgram));
+        let tcp = w.net.connect(s, &to) != Err(Error::Access);
+        let udp = w.net.send(u, b"q", Some(&to)) != Err(Error::Access);
+        (tcp, udp)
+    };
+    let (open, shut) = ((true, true), (false, false));
+    w.net.set_floor(&[], &[]).unwrap();
+    for ip in [
+        [0, 0, 0, 1],
+        [0, 255, 255, 255],
+        [240, 0, 0, 0],
+        [255, 255, 255, 254],
+        [10, 0, 0, 0],
+        [10, 255, 255, 255],
+        [172, 16, 0, 0],
+        [172, 31, 255, 255],
+        [192, 168, 0, 0],
+        [192, 168, 255, 255],
+        [100, 64, 0, 0],
+        [100, 127, 255, 255],
+        [169, 254, 0, 0],
+        [169, 254, 169, 254],
+        [169, 254, 255, 255],
+    ] {
+        assert_eq!(reach(&mut w, ip, 80), shut, "{ip:?}");
+    }
+    for ip in [
+        [1, 0, 0, 0],
+        [223, 255, 255, 255],
+        [9, 255, 255, 255],
+        [11, 0, 0, 0],
+        [172, 15, 255, 255],
+        [172, 32, 0, 0],
+        [192, 167, 255, 255],
+        [192, 169, 0, 0],
+        [100, 63, 255, 255],
+        [100, 128, 0, 0],
+        [169, 253, 255, 255],
+        [169, 255, 0, 0],
+    ] {
+        assert_eq!(reach(&mut w, ip, 80), open, "{ip:?}");
+    }
+    // An exact endpoint.
+    let db = [192, 168, 1, 5];
+    w.net.set_floor(&[], &[tcp_rule(db, 5432)]).unwrap();
+    assert_eq!(reach(&mut w, db, 5432), (true, false), "TCP alone");
+    assert_eq!(reach(&mut w, db, 5433), shut);
+    assert_eq!(reach(&mut w, [192, 168, 1, 6], 5432), shut);
+    // A range, with a host of it denied by name.
+    let ten = Rule::new(Proto::Any, [10, 0, 0, 0], 8, 0, u16::MAX).unwrap();
+    let mine = Rule::new(Proto::Any, [10, 9, 9, 9], 32, 0, u16::MAX).unwrap();
+    w.net.set_floor(&[mine], &[ten]).unwrap();
+    assert_eq!(reach(&mut w, [10, 1, 2, 3], 80), open);
+    assert_eq!(reach(&mut w, [10, 0, 0, 7], 80), open, "a neighbour");
+    for (ip, what) in [
+        ([10, 9, 9, 9], "denied by name"),
+        (PEER, "the gateway"),
+        (ME, "the card"),
+        ([10, 0, 0, 255], "its broadcast"),
+    ] {
+        assert_eq!(reach(&mut w, ip, 80), shut, "{what}");
+    }
+    w.net
+        .set_floor(&[mine], &[ten, tcp_rule(PEER, 80)])
+        .unwrap();
+    assert_eq!(reach(&mut w, PEER, 80), (true, false), "named exactly");
+}
+
 /// The index rules (design D5 of `add-cell-modules`): carved out of the
 /// floor for builder networks only, within their own policy; another
 /// network allowed everywhere, a builder's renamed network (resumed) and a
@@ -1431,9 +1516,9 @@ fn index_rules_reach_builders_only() {
     w.net.set_egress(7, Egress::Full);
     let open = w.socket_in(7, Type::Stream);
     assert_eq!(w.net.connect(open, &peer_at(8080)), Err(Error::InProgress));
-    let r = w.net.export(open).unwrap();
+    let r = w.net.export(open, 7).unwrap();
     w.net.release(open);
-    let (open, _) = w.net.import(&r, 8).unwrap();
+    let (open, _) = w.net.adopt(&r, 7, 8).unwrap();
     w.net.rename_network(7, 8);
     assert_eq!(drain(&mut w.net, open), Err(Error::ConnReset), "resumed");
     let max = rhizo_cap::limits::FLOOR_MAX;
@@ -1450,10 +1535,10 @@ fn a_resumed_peer_is_under_the_policy_of_now() {
     let u = w.socket_in(2, Type::Dgram);
     w.net.enter(Ports::new(2));
     assert_eq!(w.net.connect(u, &peer_at(53)), Ok(()));
-    let record = w.net.export(u).unwrap();
+    let record = w.net.export(u, 0).unwrap();
     w.net.release(u);
     let sent = |w: &mut World| {
-        let (h, _) = w.net.import(&record, 2).unwrap();
+        let (h, _) = w.net.adopt(&record, 0, 2).unwrap();
         assert_eq!(w.net.peer_addr(h), Ok(peer_at(53)));
         let sent = w.net.send(h, b"query", None);
         w.run(20);
@@ -1495,14 +1580,14 @@ fn a_refused_socket_connects_again_after_a_resume() {
                 w.net.fork(s, 5).unwrap()
             } else {
                 let mut bytes = Vec::new();
-                encode_records(&[w.net.export(s).unwrap()], &mut bytes);
+                encode_records(&[w.net.export(s, 0).unwrap()], &mut bytes);
                 let mut record = decode_records(&bytes).unwrap().remove(0);
                 w.net.release(s);
                 if way == "another boot" {
-                    w.net.unpark(&record);
+                    w.net.unpark(0);
                     record.parked = None;
                 }
-                w.net.import(&record, 0).unwrap().0
+                w.net.adopt(&record, 0, 0).unwrap().0
             };
             let error = (!told).then_some(Error::ConnRefused);
             assert_eq!(w.net.take_error(again), Ok(error), "{case}");
@@ -1529,7 +1614,7 @@ fn a_refused_socket_connects_again_after_a_resume() {
 fn a_datagram_socket_that_loses_its_address_stays_open() {
     let saved = |net: &mut Net, h| {
         let mut bytes = Vec::new();
-        encode_records(&[net.export(h).unwrap()], &mut bytes);
+        encode_records(&[net.export(h, 0).unwrap()], &mut bytes);
         decode_records(&bytes).map(|mut r| r.remove(0))
     };
     let mut w = World::new();
@@ -1626,12 +1711,12 @@ fn every_state_of_a_socket_is_saved_readably() {
     all.push(("inbox", w.net.inbox(1).unwrap()));
     for (what, h) in all {
         let kind = w.net.kind(h).unwrap();
-        let record = w.net.export(h).unwrap();
+        let record = w.net.export(h, 0).unwrap();
         // Read as it is in this boot; and again after another boot made
         // of it what it could.
         let mut later = Net::new();
         let (back, _) = later.import(&record, 0).unwrap();
-        for r in [record, later.export(back).unwrap()] {
+        for r in [record, later.export(back, 0).unwrap()] {
             let mut bytes = Vec::new();
             encode_records(core::slice::from_ref(&r), &mut bytes);
             assert_eq!(decode_records(&bytes), Ok(vec![r]), "{what} {kind:?}");

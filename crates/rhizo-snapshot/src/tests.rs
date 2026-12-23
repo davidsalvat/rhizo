@@ -437,7 +437,7 @@ fn socket_records_travel_one_per_descriptor() {
 }
 
 #[test]
-fn parked_connections_travel_as_their_key() {
+fn parked_connections_stay_with_their_cell() {
     use rhizo_net::{Family, Options, Park, Record, Saved, Type};
     let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(1024));
     let c = cell::<Aarch64>(&mut mem, &mut frames);
@@ -471,9 +471,15 @@ fn parked_connections_travel_as_their_key() {
         unshared,
         false,
     );
+    // The cell suspended here names what it parked; its bytes do not.
+    assert_eq!(snap.sockets(), std::slice::from_ref(&parked));
     let mut bytes = snap.export(&mem, crc32c);
     let back = Snapshot::from_bytes(bytes.clone(), Machine::Aarch64, crc32c).unwrap();
-    assert_eq!(back.sockets(), std::slice::from_ref(&parked));
+    let unparked = Record {
+        parked: None,
+        ..parked
+    };
+    assert_eq!(back.sockets(), [unparked]);
     assert_eq!(back.files().socket(fd), Ok(0));
     // The last byte of the section belongs to the record: cut, it is refused.
     bytes.remove(bytes.len() - CHECKSUM - 1);

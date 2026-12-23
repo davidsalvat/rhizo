@@ -526,6 +526,54 @@ impl<F: EntryFormat> PageTable<F> {
         self.walk_private(mem, frames, virt, flush).map(|_| ())
     }
 
+    /// Keeps the 2 MiB page around `virt` split for as long as the table
+    /// splitting it lives: no copy maps it whole again. For a page whose
+    /// 4 KiB parts must stay apart (part of it in a wipe range, change
+    /// `wiped-parts-stay-split`). Does nothing to a page that is whole, or
+    /// that was never split.
+    pub fn keep_split(
+        &self,
+        mem: &mut impl PhysicalMemory,
+        frames: &mut impl Frames,
+        tlb: &mut impl Tlb,
+        virt: u64,
+    ) -> Result<(), MapError> {
+        if self.counting_slot(mem, virt).is_none() {
+            return Ok(());
+        }
+        self.unshare_path(mem, frames, tlb, virt)?;
+        if let Some(slot) = self.counting_slot(mem, virt) {
+            // Bits the CPU ignores: nothing to flush.
+            mem.write_u64(slot, with_copies(mem.read_u64(slot), COPIES_FULL));
+        }
+        Ok(())
+    }
+
+    /// The slot of the entry for the last-level table on the way to `virt`,
+    /// an address of the user half, if there is one and it still counts
+    /// the copies made in it.
+    ///
+    /// A count of 0 needs nothing: that table split no page, and one with 0
+    /// is never made a 2 MiB page again. Whatever splits a page must
+    /// therefore start its count at 1, as [`split_large`] does; started at
+    /// 0, the table would be passed over here, and joined later if its
+    /// count ever moved.
+    fn counting_slot(&self, mem: &impl PhysicalMemory, virt: u64) -> Option<u64> {
+        let mut table = self.root();
+        for level in (1..=3).rev() {
+            let slot = table + index(virt, level) * 8;
+            let entry = mem.read_u64(slot);
+            if !F::is_valid(entry) || F::is_leaf(entry, level) {
+                return None;
+            }
+            if level == 1 {
+                return (!matches!(copies_in(entry), 0 | COPIES_FULL)).then_some(slot);
+            }
+            table = F::address(entry);
+        }
+        None
+    }
+
     /// Makes every table of the user half private to this hierarchy and
     /// writable, as writes everywhere would, without copying a page (design
     /// D1 of `add-shared-snapshots`): afterwards a page another hierarchy
@@ -1212,7 +1260,8 @@ fn join<F: EntryFormat>(
 /// page matters.
 const COPIES_SHIFT: u32 = 52;
 const COPIES_MASK: u64 = 0x7f << COPIES_SHIFT;
-/// A count that no copy changes any more: the page was not promoted.
+/// A count that no copy changes any more: the page was not promoted, or is
+/// to stay split ([`PageTable::keep_split`]).
 const COPIES_FULL: u64 = 0x7f;
 /// The copy at which the rest of a split page is copied too and the page
 /// mapped whole again (design D5 of `cow-small-pages`).

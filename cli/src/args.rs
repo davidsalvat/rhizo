@@ -29,11 +29,20 @@ Commands:
                              shared hyperthreads, merged pages, swap)
                              instead of warning
                              The deny floor no egress policy reaches holds
-                             the host's own addresses as the guest sees them:
+                             the host's own addresses, private networks
+                             (10/8, 172.16/12, 192.168/16, 100.64/10),
+                             loopback, link-local 169.254/16, 0/8 and
+                             240/4 (behind NAT, a host does not know its
+                             public address: add it with --deny):
       --model <host:port>    The model endpoint, carved out of the floor
                              (and what `--egress model` names); `rhizo chat`
-                             and `--egress model --llm` carve theirs too
+                             and `--egress model --llm` carve theirs too,
+                             for every cell whose policy allows it
       --deny <cidr>          More addresses in the floor (A.B.C.D/N)
+      --allow <rule>         Carve an endpoint or a range out of the floor:
+                             PROTO:CIDR:PORTS (tcp:192.168.1.5:5432,
+                             any:10.8.0.0/16:0-65535); a range opens neither
+                             the host's own addresses nor what --deny holds
       --allow-host-port <p>  One more host port carved out of the floor
       --index <host:port>    The package proxy (`rhizo proxy --listen`),
                              carved out of the floor for builders only
