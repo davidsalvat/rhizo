@@ -26,6 +26,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(files_fill_a_limit_beside_closing_connections),
     ktest_case!(closing_connections_of_an_ended_child_give_way),
     ktest_case!(closing_connections_stay_within_a_domains_sockets),
+    ktest_case!(the_card_takes_only_memory_the_kernel_has),
     ktest_case!(egress_levels_against_the_echo_server),
     ktest_case!(ports_of_other_domains_do_not_show),
 ];
@@ -186,6 +187,42 @@ fn closing_connections_stay_within_a_domains_sockets() {
     let closing = crate::cell::wire_sockets() - 1; // not the keeper's
     assert!(closing <= 20, "{closing} beside a child's 90, of 110");
     end(host, &[child, parent, keeper]);
+}
+
+/// A cell without a memory limit makes 250 sockets, takes all the memory
+/// it can, and then connects them, or sends a first datagram on each: the
+/// buffers of the card are refused (`ENOMEM`), the next cell runs, and every
+/// frame comes back. Not run without a card.
+fn the_card_takes_only_memory_the_kernel_has() {
+    if crate::wire::options().echo.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no network card and echo server: not run) ");
+        return;
+    }
+    let before = memory_balance();
+    for how in [&b"connects"[..], b"datagrams"] {
+        let mut host = Host::new();
+        assert!(
+            host.wire_address(10_000_000_000).is_some(),
+            "the card gets an address"
+        );
+        let hog = spawn(&mut host, "hog", &[how]);
+        assert!(host.set_egress(hog, rhizo_cap::Egress::Full));
+        while !host
+            .output(hog)
+            .is_some_and(|o| o.ends_with(b"exhausted\n"))
+        {
+            host.step();
+        }
+        assert_eq!(host.output(hog), Some(&b"reached 0\nexhausted\n"[..]));
+        assert!(host.kill(hog));
+        let hello = spawn(&mut host, "hello", &[]);
+        host.run(|_| false);
+        assert_eq!(
+            ended(&host, hello),
+            (Ending::Exit(0), "hello from a cell\n".into())
+        );
+    }
+    assert_eq!(memory_balance(), before, "every frame came back");
 }
 
 /// `ADDR:PORT` of `at`.
