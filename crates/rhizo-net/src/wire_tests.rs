@@ -528,6 +528,61 @@ fn a_refused_socket_connects_again() {
     }
 }
 
+/// Spec `networking`, "Nobody answers": a connection whose peer never
+/// answers, or is no machine at all, reports a timeout and not a refusal,
+/// after the 20 s and no earlier, also once resumed or in a copy, and the
+/// socket connects again.
+#[test]
+fn a_connection_nobody_answers_times_out() {
+    for ip in [PEER, [10, 0, 0, 77]] {
+        for way in ["unnoticed", "noticed", "resume", "fork"] {
+            let case = format!("{ip:?}, {way}");
+            let mut w = World::new();
+            w.connect(80); // the peer's address is known
+            w.run(30_000); // and the card quiet for longer than the timeout
+            let deaf = |w: &mut World, ms: u64| {
+                for _ in 0..ms {
+                    w.now += MS;
+                    w.net.poll_wire(&mut w.link, w.now);
+                    w.link.sent.clear();
+                }
+            };
+            let s = w.net.socket(Family::Inet, Type::Stream).unwrap();
+            let to = Addr::Inet { ip, port: 80 };
+            assert_eq!(w.net.connect(s, &to), Err(Error::InProgress));
+            deaf(&mut w, 19_000);
+            assert_eq!(w.net.take_error(s), Ok(None), "{case}: still trying");
+            w.net.poll(s);
+            w.net.end_call(|| Some(1));
+            deaf(&mut w, 2_000);
+            assert!(woken(&mut w.net).contains(&1), "{case}: its waiter");
+            let s = match way {
+                "noticed" => {
+                    assert_eq!(w.net.shutdown(s, Shutdown::Read), Err(Error::NotConn));
+                    s
+                }
+                "resume" => {
+                    let mut bytes = Vec::new();
+                    encode_records(&[w.net.export(s).unwrap()], &mut bytes);
+                    let record = decode_records(&bytes).unwrap().remove(0);
+                    w.net.release(s);
+                    w.net.import(&record, 0).unwrap().0
+                }
+                "fork" => w.net.fork(s, 0).unwrap(),
+                _ => s,
+            };
+            let told = w.net.take_error(s);
+            assert_eq!(told, Ok(Some(Error::TimedOut)), "{case}");
+            assert_eq!(w.net.take_error(s), Ok(None), "{case}: told once");
+            let started = Err(Error::InProgress);
+            assert_eq!(w.net.connect(s, &peer_at(81)), started, "{case}");
+            w.run(20);
+            let told = w.net.connect(s, &peer_at(81));
+            assert_eq!(told, Err(Error::ConnRefused), "{case}: nobody listens");
+        }
+    }
+}
+
 #[test]
 fn without_an_address_the_outside_is_unreachable() {
     let mut net = Net::new();
