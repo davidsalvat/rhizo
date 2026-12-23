@@ -11,6 +11,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(modules_are_child_cells),
     ktest_case!(module_approvals),
     ktest_case!(root_adds_need_the_operator),
+    ktest_case!(an_add_waits_for_no_former_parent),
     ktest_case!(approvals_are_of_the_module_shown),
     ktest_case!(module_child_asks_its_agent),
     ktest_case!(delegated_grandchildren),
@@ -447,6 +448,55 @@ fn root_adds_need_the_operator() {
         .expect("resumed");
     assert!(host.kill(resumed));
     host.run(|_| false);
+    assert!(host.drop_template(echo));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-modules`, "The requester left its parent": an add that waits
+/// for the requester's parent is refused with `ECANCELED` once the parent
+/// has the requester promoted, and the module is not made.
+fn an_add_waits_for_no_former_parent() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let parent = idle(&mut host);
+    let limits = Quota {
+        memory: 20 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, limits, 8));
+    let ask = Entry {
+        ask: true,
+        ..entry(b"python", b"3", None)
+    };
+    let policy = Policy::new(ONE, Approver::Parent, &[ask]).expect("a policy");
+    host.set_modules(parent, policy.clone())
+        .expect("its policy");
+    let cell = spawn(&mut host, "asker", &[b"once"]);
+    let spec = Spec {
+        limits: Limits {
+            memory: 12 * MIB,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells: 4,
+        },
+        modules: policy,
+        ..Spec::default()
+    };
+    host.adopt(cell, parent, spec, Actor::Host).expect("placed");
+    host.grant_kernel(cell, kernel::MODULES)
+        .expect("kernel endpoint");
+    let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
+    assert!(host.freeze(echo));
+    host.load_module(echo, b"python", b"3.13", &[0; 64], false, Egress::None, MIN)
+        .expect("a module");
+    host.run(|h| h.waits(cell) && h.output(cell) == Some(b"kernel 0\n".as_slice()));
+    host.reparent(cell, rhizo_cap::HOST, Actor::Cell(parent))
+        .expect("promoted");
+    host.run(|h| h.output(cell).is_some_and(|o| o.ends_with(b"done\n")));
+    assert_eq!(host.output(cell), Some(&b"kernel 0\nfirst 125\ndone\n"[..]));
+    assert_eq!(host.tree().children(cell).count(), 0);
+    assert!(host.kill(cell) && host.kill(parent));
     assert!(host.drop_template(echo));
     assert!(host.tree().is_empty());
 }

@@ -199,27 +199,37 @@ fn card_room<F, M, T, A: Frames, S: Services>(
     bytes == 0 || cx.reserved() || cx.services.can_store(bytes)
 }
 
-/// A descriptor for new socket `h` (released if none is free), the
+/// A descriptor for new socket `h`, released if none is free
+/// ([`try_open_fd`]).
+fn open_fd<F, M, T, A: Frames, S: Services>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    h: Handle,
+    flags: u64,
+) -> i64 {
+    let fd = try_open_fd(cx, h, flags);
+    if fd < 0 {
+        cx.net.net().release(h);
+    }
+    fd
+}
+
+/// A descriptor for socket `h`, or the error that leaves it as it is, the
 /// socket counted against the cell's memory at its full size (design D4
 /// and D23 of `add-cell-hierarchy`) until its last descriptor closes.
-fn open_fd<F, M, T, A: Frames, S: Services>(
+fn try_open_fd<F, M, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     h: Handle,
     flags: u64,
 ) -> i64 {
     let before = cx.held();
     if !cx.store(rhizo_net::SOCKET_BYTES) {
-        cx.net.net().release(h);
         return -ENOMEM;
     }
     let opened = socket_fd(cx, h, flags & SOCK_NONBLOCK != 0, flags & SOCK_CLOEXEC != 0);
     cx.settle(rhizo_net::SOCKET_BYTES, before);
     match opened {
         Ok(fd) => fd as i64,
-        Err(e) => {
-            cx.net.net().release(h);
-            err(e)
-        }
+        Err(e) => err(e),
     }
 }
 
@@ -352,13 +362,18 @@ pub(crate) fn accept<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Service
         }
         Err(e) => return net_err(e),
     };
-    let new = open_fd(cx, conn, flags);
+    let new = try_open_fd(cx, conn, flags);
+    if new < 0 {
+        // It waits for a call with room, as on Linux.
+        cx.net.net().unaccept(h, conn);
+        return new;
+    }
     // A channel taken from the inbox is a handle received from another
     // cell (design D22 of `add-cell-hierarchy`).
-    if ty == Type::SeqPacket && new >= 0 {
+    if ty == Type::SeqPacket {
         cx.services.received();
     }
-    if new < 0 || addr == 0 {
+    if addr == 0 {
         return new;
     }
     let peer = peer_of(cx, conn);

@@ -5,10 +5,13 @@ A watch (an `output` request, or `run` and `fork` with `watch`) SHALL
 end when the client that made it is gone (a read of its connection
 gives 0 bytes or an error, its write side shut down included, or a write
 to it fails): the server of `rhizo up` SHALL send the kernel an
-`unwatch` naming it and its cells, and the kernel SHALL stop sending
-output to it. Only the server SHALL send `unwatch`,
-refusing one from a client; in a scoped request it SHALL touch only
-cells in the scope's subtree.
+`unwatch` naming it and its cells, unscoped, and the kernel SHALL stop
+sending output to it. Only the server SHALL send `unwatch`, refusing
+one from a client, and the kernel SHALL refuse a scoped one.
+
+#### Scenario: A scoped watch ends with its client
+- **WHEN** a scoped client's `attach` ends after the scope's root has ended or the cell has left the subtree
+- **THEN** its watch ends all the same
 
 #### Scenario: One copy per watch
 - **WHEN** the host attaches to a running cell and ends the `attach` ten times, then attaches again and the cell prints
@@ -34,6 +37,10 @@ with no watcher SHALL keep its newest 1 MiB of output for the next one.
 #### Scenario: A live watcher saw it
 - **WHEN** one `attach` to a cell is open and another has ended, the cell prints a line, then the open one ends and the host attaches again
 - **THEN** the last `attach` does not show the line
+
+#### Scenario: Output not written to a client that went
+- **WHEN** the server cannot write a line of a cell's output to an `attach` that has just ended, and no other `attach` of the cell is open
+- **THEN** the next `attach` shows the line, once
 
 #### Scenario: Output right after a detach
 - **WHEN** an `attach` ends and the next command, on another connection, makes the cell print at once

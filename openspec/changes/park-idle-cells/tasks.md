@@ -14,6 +14,7 @@
 - [x] 2.2 Parking under memory pressure, furthest deadline first (D4); verify the in-kernel `pressure_parks_waiting_cells_before_refusing` on both architectures
 
 - [x] 2.3 Free page reporting (D8): `rhizo-mm`'s touched-since-reported bitmap per 2 MiB block and the choice of blocks (verify `cargo test -p rhizo-mm report`), `rhizo-virtio`'s balloon device with page reporting only (verify `cargo test -p rhizo-virtio balloon` against the host test double), the kernel's report at the threshold and `balloon::report`, the device added by `xtask` on every VMM that offers it; verify the in-kernel `freed_blocks_are_reported_once` and `a_reported_block_is_allocated_again` on both architectures, and `cargo xtask ci` on both
+- [ ] 2.7 Blocks freed before the VM goes quiet reported (D8, "Limit"): when a CPU is about to idle with blocks due or a period not ended, the period ends, and a later idle look after about a second with nothing freed since reports them, the time coming in through the idle loop's deadlines (rule 2); verify an in-kernel test where a cell frees memory, the VM stays idle, and the blocks are reported with no explicit call, on both architectures
 
 ## 3. Benchmarks
 

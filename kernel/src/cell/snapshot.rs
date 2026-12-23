@@ -663,26 +663,24 @@ impl Host {
     /// Drops template `id`: its memory and sockets go back once no copy
     /// shares them. Returns whether it existed.
     pub fn drop_template(&mut self, id: u32) -> bool {
-        if !self.remove_template(id) {
+        let Some(used) = self.remove_template(id) else {
             return false;
-        }
-        self.ends.push(id);
+        };
+        self.ends.push((id, used));
         self.settle();
         true
     }
 
-    /// Drops template `id` without applying it to the tree; returns whether
-    /// it existed.
-    pub(super) fn remove_template(&mut self, id: u32) -> bool {
-        let Some(index) = self.templates.iter().position(|(c, ..)| c.id == id) else {
-            return false;
-        };
+    /// Drops template `id` without applying it to the tree; returns the CPU
+    /// time it used before it was one, `None` if it did not exist.
+    pub(super) fn remove_template(&mut self, id: u32) -> Option<u64> {
+        let index = self.templates.iter().position(|(c, ..)| c.id == id)?;
         let (template, fs, _) = self.templates.swap_remove(index);
         self.forget_modules(template.id);
         self.end_template_memory(template.id, template.root);
         release_sockets(&fs, template.id, true);
         self.cell_left(template.id, Ending::Killed);
-        true
+        Some(template.cpu_ns)
     }
 
     /// Starts a new cell from template `id`: a fork of the frozen cell, with

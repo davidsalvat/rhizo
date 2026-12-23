@@ -1209,6 +1209,21 @@ impl Net {
         Ok(conn)
     }
 
+    /// Puts `conn`, which this call [`accept`](Self::accept)ed from `h` and
+    /// the cell has no room for, back in front of those that wait.
+    pub fn unaccept(&mut self, h: Handle, conn: Handle) {
+        self.take_received();
+        let Ok(s) = self.get_mut(conn) else { return };
+        s.refs = 0;
+        if let Ok(Socket {
+            state: State::Listening { queue, .. },
+            ..
+        }) = self.get_mut(h)
+        {
+            queue.push_front(conn); // the place it left
+        }
+    }
+
     /// The listener a stream connection to `addr` reaches in network
     /// `net`: a Unix name is keyed by (network, name), so a name number
     /// forged into a snapshot reaches nothing outside its own network.
@@ -1275,7 +1290,8 @@ impl Net {
             self.get_mut(h)?.remote = Some(addr);
             return Ok(());
         }
-        match s.state {
+        self.reopen(h)?;
+        match self.get(h)?.state {
             State::Open => {}
             State::Listening { .. } => return Err(Error::Invalid),
             _ => return Err(Error::IsConn),
@@ -1350,7 +1366,7 @@ impl Net {
             self.get_mut(h)?.remote = Some(Addr::Inet { ip, port });
             return Ok(());
         }
-        self.settle(h);
+        self.reopen(h)?;
         let full = self.conns_full(self.get(h)?.net);
         let s = self.get_mut(h)?;
         match &mut s.state {
@@ -1368,15 +1384,33 @@ impl Net {
             },
             State::Reset { pending: true } => {
                 s.state = State::Reset { pending: false };
-                Err(if s.refused {
-                    Error::ConnRefused
-                } else {
-                    Error::ConnReset
-                })
+                Err(Error::ConnReset)
             }
             State::Listening { .. } => Err(Error::Invalid),
             _ => Err(Error::IsConn),
         }
+    }
+
+    /// Makes stream socket `h`, whose connection was refused, connect anew,
+    /// as on Linux: `ConnRefused` first, if nothing reported it yet.
+    fn reopen(&mut self, h: Handle) -> Result<()> {
+        self.settle(h);
+        let s = self.get_mut(h)?;
+        let State::Reset { pending } = s.state else {
+            return Ok(());
+        };
+        if !s.refused {
+            return Ok(());
+        }
+        (s.state, s.refused) = (State::Open, false);
+        (s.remote, s.eof) = (None, false);
+        if let Some(Addr::Inet { ip, .. }) = &mut s.local {
+            *ip = ANY; // the card's, given by the connection
+        }
+        if pending {
+            return Err(Error::ConnRefused);
+        }
+        Ok(())
     }
 
     /// Brings a connection through the card up to date: open once it

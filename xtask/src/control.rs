@@ -348,6 +348,7 @@ pub fn run_options(accel: Accel, cpus: u32, memory_mib: u32) -> RunOptions {
         shard: None,
         selfcheck: None,
         control: true,
+        broker: false,
         vsock: None,
     }
 }
@@ -1680,6 +1681,52 @@ fn strangers_are_refused(vmm: Vmm, accel: Accel, kernel: &Path, reproduce: &str)
     Ok(())
 }
 
+/// What the background server of the VM in `state` started beside its own
+/// threads: TCP listeners of its own, children, and builds, which its log
+/// tells of.
+fn server_starts(state: &Path) -> Result<String> {
+    let read = |path: &Path| {
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    };
+    let info = read(&state.join("state"))?;
+    let pid = info.lines().find_map(|l| l.strip_prefix("pid="));
+    let proc = Path::new("/proc").join(pid.ok_or("the state names no server")?);
+    let mut sockets = Vec::new();
+    let fds = std::fs::read_dir(proc.join("fd")).map_err(|e| e.to_string())?;
+    for fd in fds.flatten() {
+        let to = std::fs::read_link(fd.path()).unwrap_or_default();
+        let inode = to.to_str().and_then(|t| t.strip_prefix("socket:["));
+        sockets.extend(inode.map(|i| i.trim_end_matches(']').to_string()));
+    }
+    // Fields 4 and 10: the state (0A: listening) and the inode.
+    let listeners = read(Path::new("/proc/net/tcp"))?
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .filter(|f| {
+            f.get(3) == Some(&"0A") && f.get(9).is_some_and(|i| sockets.contains(&i.to_string()))
+        })
+        .count();
+    let mut children = 0;
+    for task in std::fs::read_dir(proc.join("task"))
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        children += read(&task.path().join("children"))?
+            .split_whitespace()
+            .count();
+    }
+    let built = read(&state.join("server.log"))?.contains("Finished `");
+    Ok(format!(
+        "{}, {children} child{}, {}",
+        match listeners {
+            0 => "no listener".into(),
+            n => format!("{n} listeners"),
+        },
+        if children == 1 { "" } else { "ren" },
+        if built { "cargo ran" } else { "nothing built" }
+    ))
+}
+
 /// Builds the `rhizo` tool (debug) and returns its path.
 pub fn build_rhizo() -> Result<PathBuf> {
     crate::cargo(&["build", "-p", "rhizo-cli", "--bin", "rhizo"])?;
@@ -1875,6 +1922,169 @@ struct Restart<'a> {
     /// second argument.
     attach_until: &'a dyn Fn(&str, &str) -> Result<String>,
     files: &'a Path,
+}
+
+/// A raw client of `rhizo up`'s socket asks for cell `cell`'s output
+/// under identifier `id`: the kernel's `Done`, or its refusal.
+fn watch_on(stream: &mut UnixStream, id: u32, cell: &str) -> Result<Message> {
+    let cell = cell.parse().map_err(|_| format!("no cell `{cell}`"))?;
+    stream
+        .write_all(&Request::Output(cell).encode(id))
+        .map_err(|e| e.to_string())?;
+    read_reply(stream, id)
+}
+
+/// Reads output frames from `stream` until one holds `text`.
+fn output_with(stream: &mut UnixStream, text: &str) -> Result {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let (mut decoder, mut seen) = (Decoder::any_version(), Vec::new());
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = stream
+            .read(&mut buf)
+            .map_err(|e| format!("no `{text}`: {e}"))?;
+        if n == 0 {
+            return Err(format!("no `{text}`: the socket closed"));
+        }
+        for &byte in &buf[..n] {
+            if let Some(Item::Frame(f)) = decoder.push(byte)
+                && let Ok(Message::Output { data, .. }) = Message::decode(&f)
+            {
+                seen.extend(data);
+                if String::from_utf8_lossy(&seen).contains(text) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// Watches that end with their client (change `end-watches`, spec
+/// `control-plane`), on `ballast await` with 1 MiB:
+/// - output printed while nobody watches, after two watches closed, is
+///   shown once by the next `attach`, then the end;
+/// - output a live watcher saw is not shown by a later `attach`;
+/// - a scoped client's 9th `output` on a cell is refused, the operator's
+///   still accepted up to its 16th and refused at its 17th; once all
+///   closed, the operator's is accepted again, as their unwatches took
+///   them out of the kernel's list.
+fn watches_end(r: &Restart, socket: &Path, scope: &dyn Fn(&str) -> Result<Scope>) -> Result {
+    let (ok, must) = (r.ok, r.must);
+    let connect = || UnixStream::connect(socket).map_err(|e| e.to_string());
+    let accepted = |m: Result<Message>| matches!(m, Ok(Message::Done { .. }));
+    let refused = |m: Result<Message>| {
+        matches!(
+            m,
+            Ok(Message::Failed {
+                error: rhizo_control::Error::Invalid,
+                ..
+            })
+        )
+    };
+    let idle = (r.started)(ok(&["run", "idle", "--detach"])?);
+    let grant = |cell: &str, label: &str| {
+        ok(&[
+            "grant", "cell", &idle, "--to", cell, "--rights", "observe", "--label", label,
+        ])
+    };
+    let ballast = || -> Result<String> {
+        let cell = (r.started)(ok(&["run", "ballast", "--detach", "--", "await", "1"])?);
+        (r.attach_until)(&cell, "filled")?;
+        Ok(cell)
+    };
+    // Two closed watches, then the cell prints and ends.
+    let cell = ballast()?;
+    for id in [1, 2] {
+        must(
+            accepted(watch_on(&mut connect()?, id, &cell)),
+            "an `output` on a running cell is accepted",
+            "`Done`",
+        )?;
+    }
+    grant(&cell, "go")?;
+    grant(&cell, "check")?;
+    let shown = (r.attach_until)(&cell, "[rhizo] cell")?;
+    must(
+        shown.matches("wrote").count() == 1
+            && shown.matches("checked").count() == 1
+            && shown.ends_with(&format!("[rhizo] cell {cell} exited 0\n")),
+        "output while nobody watched, after two closed watches, is shown once, then the end",
+        "`wrote` and `checked` once each, then `[rhizo] cell N exited 0`",
+    )?;
+    // A live watcher saw it: a later `attach` does not show it.
+    let cell = ballast()?;
+    let mut live = connect()?;
+    must(
+        accepted(watch_on(&mut live, 1, &cell)),
+        "a live watch",
+        "`Done`",
+    )?;
+    must(
+        accepted(watch_on(&mut connect()?, 1, &cell)),
+        "a watch that closes",
+        "`Done`",
+    )?;
+    grant(&cell, "go")?;
+    output_with(&mut live, "wrote")?;
+    drop(live);
+    grant(&cell, "check")?;
+    let shown = (r.attach_until)(&cell, "[rhizo] cell")?;
+    must(
+        !shown.contains("wrote") && shown.contains("checked"),
+        "output a live watcher saw is not shown to a later `attach`",
+        "`checked` and no `wrote`",
+    )?;
+    // Bounds: 8 for a scoped client, 16 in all.
+    let cell = ballast()?;
+    let scoped = scope(&cell)?;
+    let mut held = Vec::new();
+    for n in 1..=9 {
+        let mut stream = scoped.connect()?;
+        let reply = watch_on(&mut stream, n, &cell);
+        must(
+            if n <= 8 {
+                accepted(reply)
+            } else {
+                refused(reply)
+            },
+            "a scoped client's 9th watch of a cell is refused",
+            "8 accepted, the 9th `Invalid`",
+        )?;
+        held.push(stream);
+    }
+    for n in 9..=17 {
+        let mut stream = connect()?;
+        let reply = watch_on(&mut stream, n, &cell);
+        must(
+            if n <= 16 {
+                accepted(reply)
+            } else {
+                refused(reply)
+            },
+            "the operator's watches go on to 16, and the 17th is refused",
+            "8 more accepted, the 17th `Invalid`",
+        )?;
+        held.push(stream);
+    }
+    drop(held);
+    drop(scoped);
+    // The unwatches race the next request: wait for them.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut again = connect()?;
+    let mut n = 100;
+    while !accepted(watch_on(&mut again, n, &cell)) {
+        must(
+            Instant::now() < deadline,
+            "closed watches leave the kernel's list",
+            "an `output` accepted again once the 16 closed",
+        )?;
+        thread::sleep(Duration::from_millis(50));
+        n += 1;
+    }
+    drop(again);
+    ok(&["kill", &cell])?;
+    ok(&["kill", &idle])?;
+    Ok(())
 }
 
 /// Tracked and diff saves (spec `control-plane`, "Diff save" and "Diff
@@ -2568,17 +2778,14 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         .ok_or_else(|| format!("`rhizo proxy` names no index: {started}"))?;
     let (proxy_port, token) = (proxy_port.to_string(), token.to_string());
     let index = format!("{bind}:{proxy_port}");
+    let up_with = |options: &[&str]| {
+        let mut args = vec!["up", "--vmm", vmm.id(), "--arch", arch::current().id()];
+        args.extend(["--accel", accel.id(), "--kernel", &kernel_path]);
+        args.extend(options);
+        ok(&args)
+    };
     let up = || {
-        ok(&[
-            "up",
-            "--vmm",
-            vmm.id(),
-            "--arch",
-            arch::current().id(),
-            "--accel",
-            accel.id(),
-            "--kernel",
-            &kernel_path,
+        up_with(&[
             "--model",
             &model,
             "--accelerator",
@@ -3156,6 +3363,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         }
         ok(&["kill", &other])?;
         waiting_loads(rhizo, &state, &ok).map_err(|e| fail(&e, "what waits is bounded"))?;
+        long_lists(rhizo, &state, &ok).map_err(|e| fail(&e, "a long list comes whole"))?;
         ended_rows(rhizo, &state, &ok).map_err(|e| fail(&e, "each domain keeps its share"))?;
         // Host grants (spec `control-plane`, "Grant and revoke from the
         // host", task 2.7 of `add-cell-hierarchy`). Every cell waits for
@@ -4297,6 +4505,11 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             restarted.set(true);
         }
         diff_saves(&restart)?;
+        let scope = |cell: &str| {
+            let cell = cell.parse().map_err(|_| format!("no cell `{cell}`"))?;
+            Scope::start(rhizo, &state, cell)
+        };
+        watches_end(&restart, &socket_in(&state), &scope)?;
         let out = ok(&["stats"])?;
         must(
             out.contains("memory:") && out.contains("MiB free"),
@@ -4322,6 +4535,15 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         stack.is_some_and(|(used, size)| size - used >= STACK_MARGIN),
         &format!("the control kernel's stack keeps {STACK_MARGIN} bytes unused"),
         &format!("`kernel stack: N of M bytes used` with M - N >= {STACK_MARGIN} in `console.log`"),
+    )?;
+    // A plain `rhizo up`, as a user's: its VMM alone on the host.
+    up_with(&[])?;
+    let started = server_starts(&state);
+    ok(&["down"])?;
+    must(
+        started.as_deref() == Ok("no listener, 1 child, nothing built"),
+        &format!("`rhizo up` starts its VMM and nothing else (it started: {started:?})"),
+        "no listener, 1 child, nothing built",
     )?;
     let mut left: Vec<String> = std::fs::read_dir(&state)
         .map_err(|e| format!("cannot read {}: {e}", state.display()))?
@@ -4398,6 +4620,20 @@ fn answers_right(turn: &str) -> bool {
     }
 }
 
+/// The control socket of `rhizo up` with state directory `dir`: in it, or
+/// in the system's temporary directory when that path is too long for a
+/// Unix socket.
+pub fn socket_in(dir: &Path) -> PathBuf {
+    let path = dir.join("control.sock");
+    if path.as_os_str().len() < 100 {
+        return path;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    dir.hash(&mut hasher);
+    std::env::temp_dir().join(format!("rhizo-{:016x}.sock", hasher.finish()))
+}
+
 /// `rhizo scope` serving one cell's subtree, until it is dropped.
 struct Scope(Child, PathBuf);
 
@@ -4462,6 +4698,95 @@ fn send_with(stream: &UnixStream, bytes: &[u8], fd: std::os::fd::RawFd) -> Resul
     if sent != bytes.len() as isize {
         return Err(format!("cannot pass a descriptor: sent {sent}"));
     }
+    Ok(())
+}
+
+/// Spec `control-plane`, "Lists in parts" (change `list-in-parts`): `ok`
+/// runs `rhizo` as the operator, while cells whose rows pass 1 MiB run.
+fn long_lists(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<String>) -> Result {
+    const CELLS: usize = 110;
+    // The largest policy there is, 10 KiB of a cell's row.
+    let mut policy = String::new();
+    for i in 0..64 {
+        let (module, version) = (format!("{i:m>64}"), "v".repeat(64));
+        policy += &format!("[[allow]]\nmodule = \"{module}\"\nversion = \"{version}\"\n");
+    }
+    let file = std::env::temp_dir().join(format!("rhizo-policy-{}.toml", std::process::id()));
+    std::fs::write(&file, policy).map_err(|e| e.to_string())?;
+    let run = |more: &[&str]| -> Result<u32> {
+        let policy = file.to_string_lossy();
+        let words = [
+            "run",
+            "idle",
+            "--detach",
+            "--sockets",
+            "0",
+            "--modules",
+            &policy,
+        ];
+        cell_in(&ok(&[&words[..], more].concat())?)
+    };
+    let top = run(&["--mem", "120M", "--cells", "120"])?;
+    let mut cells = vec![top];
+    for _ in 0..CELLS {
+        let parent = top.to_string();
+        cells.push(run(&["--parent", &parent, "--mem", "1M", "--cells", "0"])?);
+    }
+    let _ = std::fs::remove_file(&file);
+    for words in [&["ps"][..], &["ps", "--tree"]] {
+        let out = ok(words)?;
+        for cell in &cells {
+            let id = cell.to_string();
+            let rows = out
+                .lines()
+                .filter(|l| l.split_whitespace().next() == Some(&id));
+            let rows = rows.count();
+            if rows != 1 {
+                return Err(format!("`{words:?}` shows cell {id} {rows} times"));
+            }
+        }
+    }
+    // The subtree alone, in parts, by a client scoped to it.
+    let scope = Scope::start(rhizo, state, top)?;
+    let mut stream = scope.connect()?;
+    let mut progress = rhizo_control::part::Progress::default();
+    let (mut rows, mut parts) = (Vec::new(), 0);
+    loop {
+        parts += 1;
+        let request = Request::From {
+            from: progress.from,
+            request: Box::new(Request::List),
+        };
+        let Body::Part {
+            next,
+            end,
+            left_out: 0,
+            body,
+        } = ask(&mut stream, parts, &request, None)??
+        else {
+            return Err("a scoped part is no part".into());
+        };
+        let Body::List(part) = *body else {
+            return Err("a part of a list lists something else".into());
+        };
+        rows.extend(part);
+        if !progress.more(next, end).map_err(|e| e.as_str())? {
+            break;
+        }
+    }
+    if !rows.iter().map(|r| r.id).eq(cells.iter().copied()) || parts < 17 {
+        return Err(format!("{} scoped rows in {parts} parts", rows.len()));
+    }
+    let named = |r: &rhizo_control::CellInfo| {
+        let parent = if r.id == top { 0 } else { top };
+        r.tree
+            .as_ref()
+            .is_some_and(|t| (t.parent, t.root) == (parent, top))
+    };
+    if let Some(r) = rows.iter().find(|r| !named(r)) {
+        return Err(format!("cell {} is not placed below cell {top}", r.id));
+    }
+    ok(&["kill", &top.to_string(), "--tree"])?;
     Ok(())
 }
 
