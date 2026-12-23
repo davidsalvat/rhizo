@@ -7,7 +7,9 @@ pub type Bits = [u64; 8];
 /// One in each of the two counts of a word.
 const ONES: u64 = 1 << 32 | 1;
 
-/// Adds a reference to each frame of `counts`, none of which is full.
+/// Adds a reference to each frame of `counts`, none of which is full: a
+/// carry would go into its neighbour. The kernel's build fails if as many
+/// cells as there may be could fill one (`CELLS_MAX`).
 pub fn count_up(counts: &mut [u32]) {
     // SAFETY: any two `u32` are a `u64` and the other way round.
     let (head, words, tail) = unsafe { counts.align_to_mut::<u64>() };
