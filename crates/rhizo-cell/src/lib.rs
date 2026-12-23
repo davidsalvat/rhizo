@@ -18,7 +18,7 @@ pub mod words;
 
 use quota::Quota;
 use rhizo_hal::{PhysicalMemory, Tlb};
-use rhizo_mm::paging::{EntryFormat, PageTable};
+use rhizo_mm::paging::{EntryFormat, PageSize, PageTable};
 use space::Frames;
 use threads::{Thread, Threads};
 
@@ -398,7 +398,17 @@ pub fn start_at<F: EntryFormat>(
         hwcap: machine.hwcap(),
         ..layout.aux
     };
-    let stack = elf::build_stack(&pt, mem, frames, &aux, argv, envp, random);
+    let mut left = None;
+    let stack = elf::build_stack(
+        &pt,
+        mem,
+        &mut || frames.alloc(),
+        &mut left,
+        &aux,
+        argv,
+        envp,
+        random,
+    );
     match stack {
         Ok(sp) => {
             let mut cell = Cell::new(id, pt.root(), layout.pc, sp, layout.brk_start);
@@ -407,6 +417,9 @@ pub fn start_at<F: EntryFormat>(
             Ok(cell)
         }
         Err(e) => {
+            if let Some(frame) = left {
+                frames.free(frame, PageSize::Small);
+            }
             space::destroy(pt, mem, frames);
             Err(e)
         }
