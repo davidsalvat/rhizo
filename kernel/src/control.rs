@@ -43,8 +43,8 @@ use alloc::vec::Vec;
 use rhizo_cap as cap;
 use rhizo_cell::quota::Quota;
 use rhizo_control::{
-    Body, CpuProfile, Decoder, Error, Item, Message, ModuleInfo, Placement, Request, Run, State,
-    Stats, VERSION,
+    Body, CpuProfile, Decoder, Error, Item, MAX_OUTPUT, Message, ModuleInfo, Placement, Request,
+    Run, State, Stats, VERSION,
 };
 use rhizo_hal::CycleCounter;
 use rhizo_mm::FRAME_SIZE;
@@ -1420,10 +1420,10 @@ impl Server {
             {
                 keep(&mut entry.out, &new);
             }
-            if !entry.out.is_empty() {
+            for data in core::mem::take(&mut entry.out).chunks(MAX_OUTPUT) {
                 let message = Message::Output {
                     cell: entry.id,
-                    data: core::mem::take(&mut entry.out),
+                    data: data.to_vec(),
                 };
                 for &w in &entry.watchers {
                     send(w, &message);
