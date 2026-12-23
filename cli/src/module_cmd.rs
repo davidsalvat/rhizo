@@ -373,14 +373,14 @@ mod tests {
         };
         // A kernel that holds `waiting` and replies with one at a time.
         let kernel = |waiting: &[ModuleRequest]| {
-            let mut waiting = waiting.to_vec().into_iter();
+            let mut waiting = std::collections::VecDeque::from(waiting.to_vec());
             move |request: &Request| {
                 Ok(match request {
                     Request::Stats => Body::Stats(rhizo_control::Stats {
                         running: 2,
                         ..Default::default()
                     }),
-                    _ => Body::ModuleRequests(waiting.next().into_iter().collect()),
+                    _ => Body::ModuleRequests(waiting.pop_front().into_iter().collect()),
                 })
             }
         };
