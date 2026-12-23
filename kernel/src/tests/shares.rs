@@ -244,6 +244,7 @@ fn cpu_cap_holds_a_gang() {
     let cpus = crate::smp::count() as u64;
     for stint_ms in [b"0", b"3"] {
         let mut host = Host::new();
+        host.wait_unwatched();
         let root = spawn(&mut host, "idle", &[]);
         parent(&mut host, root, 1);
         let gang = spawn(&mut host, "threads", &[b"gang", stint_ms]);
@@ -547,6 +548,7 @@ fn idle_cpus_outside_a_set_wait() {
         return;
     }
     let mut host = Host::new();
+    host.wait_unwatched();
     let gang = spawn(&mut host, "threads", &[b"gang", b"0"]);
     let spec = Spec {
         cpus: 0b1100,
@@ -568,6 +570,7 @@ fn idle_cpus_outside_a_set_wait() {
 fn lateness(set: bool, outside: bool) -> u64 {
     let run = |_| {
         let mut host = Host::new();
+        host.wait_unwatched();
         let other = outside.then(|| spawn(&mut host, "threads", &[b"nap"]));
         let id = spawn(&mut host, "threads", &[b"late"]);
         if set {
@@ -696,6 +699,7 @@ fn a_set_given_while_suspended_holds() {
 fn a_run_waits_for_every_set() {
     let cpus = crate::smp::count();
     let mut host = Host::new();
+    host.wait_unwatched();
     for round in 0..100 {
         let cell = spawn(&mut host, "sleeper", &[b"1"]);
         if cpus >= 3 {

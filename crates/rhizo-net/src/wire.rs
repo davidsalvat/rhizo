@@ -19,7 +19,7 @@ use rhizo_hal::NetLink;
 use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult};
 use smoltcp::iface::{SocketHandle, SocketSet, SocketStorage};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::{AnySocket, dhcpv4, tcp, udp};
+use smoltcp::socket::{AnySocket, Socket, dhcpv4, tcp, udp};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
 
@@ -448,6 +448,14 @@ impl Net {
     pub fn wire_sockets(&self) -> usize {
         let sockets = |w: &Wire| w.sockets.iter().count() - usize::from(w.dhcp.is_some());
         self.wire.as_ref().map_or(0, sockets)
+    }
+
+    /// The card's TCP connections open in both directions.
+    pub fn wire_connected(&self) -> usize {
+        let open =
+            |s: &Socket<'_>| matches!(s, Socket::Tcp(s) if s.state() == tcp::State::Established);
+        let count = |w: &Wire| w.sockets.iter().filter(|(_, s)| open(s)).count();
+        self.wire.as_ref().map_or(0, count)
     }
 
     /// Gives up the connections nobody answered for the timeout, which runs

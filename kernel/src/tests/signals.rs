@@ -52,6 +52,7 @@ fn part(arg: &[u8]) -> (Ending, alloc::string::String) {
 /// One part of the C program `name`, alone in its cell.
 fn part_of(name: &str, arg: &[u8]) -> (Ending, alloc::string::String) {
     let mut host = Host::new();
+    host.wait_unwatched();
     let id = spawn(&mut host, name, &[arg]);
     host.run(|h| h.finished(id).is_some());
     ended(&host, id)

@@ -374,6 +374,7 @@ fn volume_wakes_an_idle_boot_cpu() {
     have(b"small", SMALL);
     let before = memory::RESERVE.frames();
     let mut host = Host::new();
+    host.wait_unwatched();
     let cpus = crate::smp::count();
     let alone_on = |host: &mut Host, cell, cpu: usize| {
         if cpus > 3 {

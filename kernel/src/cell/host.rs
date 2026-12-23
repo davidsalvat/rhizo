@@ -35,6 +35,11 @@ pub(super) struct Suspended {
     pub(super) resized: bool,
 }
 
+/// How often an idle boot CPU looks at a run's stop condition in in-kernel
+/// tests ([`Host::wait_unwatched`]).
+#[cfg(feature = "ktest")]
+const WATCH_NS: u64 = 10_000_000;
+
 /// The cells of the machine: the live ones in the shared scheduler (or on
 /// the CPU running them), ended ones kept until the caller looks at them.
 /// [`run`](Self::run) uses every CPU. Every other operation acts on one
@@ -71,6 +76,10 @@ pub struct Host {
     /// its stop condition again, even with nothing to run (a control
     /// kernel's poll of the serial line, design D4 of `add-control-plane`).
     look_every: Option<u64>,
+    /// Whether the boot CPU waits as outside in-kernel tests: see
+    /// [`wait_unwatched`](Self::wait_unwatched).
+    #[cfg(feature = "ktest")]
+    unwatched: bool,
     /// The output [`output`](Self::output) copied last.
     pub(super) peeked: Vec<u8>,
     /// Whether other CPUs run cells: during a run on several CPUs (see
@@ -161,6 +170,8 @@ impl Host {
             wire_delay: None,
             wire_addr: None,
             look_every: None,
+            #[cfg(feature = "ktest")]
+            unwatched: false,
             peeked: Vec::new(),
             others: false,
             by_weight: false,
@@ -182,6 +193,16 @@ impl Host {
     /// again).
     pub fn look_every(&mut self, ns: Option<u64>) {
         self.look_every = ns;
+    }
+
+    /// In-kernel tests: the boot CPU, idle in a run on several CPUs, waits
+    /// until something wakes it, as outside tests. For tests of wake-ups, or
+    /// of how often idle CPUs look: in every other test it looks each
+    /// [`WATCH_NS`], since a condition that comes true while other CPUs run
+    /// every cell wakes nobody.
+    #[cfg(feature = "ktest")]
+    pub fn wait_unwatched(&mut self) {
+        self.unwatched = true;
     }
 
     /// A host whose cells get no address-space tag: every switch flushes the
@@ -697,13 +718,20 @@ impl Host {
         }
         // Never past the run's time limit: another CPU's timer may hold the
         // cells' deadline, and nothing else may wake this CPU.
+        let until = self.until;
+        #[cfg(feature = "ktest")]
+        let until = if self.others && !self.unwatched {
+            Some(until.map_or(now + WATCH_NS, |until| until.min(now + WATCH_NS)))
+        } else {
+            until
+        };
         match wake {
             Some(at) => {
-                wait(Some(self.until.map_or(at, |until| at.min(until))));
+                wait(Some(until.map_or(at, |until| at.min(until))));
                 true
             }
             None if !done || self.shared.with(|s| s.running) > 0 => {
-                wait(self.until);
+                wait(until);
                 true
             }
             None => false,

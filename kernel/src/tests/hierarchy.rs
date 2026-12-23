@@ -476,9 +476,13 @@ fn files_count_after_a_resume() {
             hog = host
                 .resume(snapshot, mode, true, false)
                 .unwrap_or_else(|_| panic!("not resumed"));
-            for _ in 0..4 {
-                host.step(); // some of its pages are back
-            }
+            // It looks for its file once and sleeps again: some of its pages
+            // are back.
+            let pending = host.pending_pages(hog).expect("live");
+            assert!(host.wake(hog));
+            step_until(&mut host, "the cell to look and sleep", |h| h.asleep(hog));
+            let left = host.pending_pages(hog).expect("live");
+            assert!(left < pending || pending == 0, "{left} of {pending}");
             *count = host.counted_frames(hog).expect("live");
         }
         // Its program's pages, shared until its first suspend, are its own
