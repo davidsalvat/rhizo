@@ -6,20 +6,20 @@ without the maintainers' word, asked with the figures.
 ## 1. Mode bits at boot (D1, D2)
 
 - [x] 1.1 `rhizo-core`: which bits a CPU gets and what it lacks, from the CPUID and capability values; verify host tests with the values of Zen 3, Zen 4, Zen 5, Ice Lake, Granite Rapids, a CPU with nothing, and Neoverse N1, N2 and V2
-- [ ] 1.2 Each CPU sets its bits at bring-up and `PMUSERENR_EL0 = 0`; verify an in-kernel test that reads them back on every CPU before and after cells ran, and one where a cell reads a performance counter and is killed
-- [ ] 1.3 The boot line; verify its words in host tests and the line in the console of `ktest-smp` on x86_64, whose emulated CPU lacks two, and that `boot.*` counts stay within their gates
+- [x] 1.2 Each CPU sets its bits at bring-up and `PMUSERENR_EL0 = 0`; verify an in-kernel test that reads them back on every CPU before and after cells ran, and one where a cell reads a performance counter and is killed
+- [x] 1.3 The boot line; verify its words in host tests and the line in the console of `ktest-smp` on x86_64, whose emulated CPU lacks two, and that `boot.*` counts stay within their gates
 - [x] 1.4 Timings before and after on a KVM runner (`cell.syscall_ns`, `cell.switch_ns`, `cell.run_us`), in the pull request; STIBP kept or limited by them
 
 ## 2. Host checks (D2)
 
 - [x] 2.1 `cli/src/hostcheck.rs`; verify host tests on made-up trees: clean, each finding alone, a missing file
 - [x] 2.2 `rhizo up` warns, `--production` refuses, both record to the audit log; verify a test that a refused start leaves no VM and that `rhizo audit verify` accepts the log
-- [ ] 2.3 `mem-merge=off` for QEMU; verify a test of the command line and the boot step on both architectures
+- [x] 2.3 `mem-merge=off` for QEMU; verify a test of the command line and the boot step on both architectures
 
 ## 3. Masked indices (D3)
 
-- [ ] 3.1 `masked` in `rhizo-hal`; verify a property test against the plain rule, and its assembly on both targets holds no branch
-- [ ] 3.2 A list, in the pull request, of the tables indexed by a cell's number, each through one lookup that masks; verify the scenario "Descriptor out of range"
+- [x] 3.1 `masked` in `rhizo-hal`; verify a property test against the plain rule, and its assembly on both targets holds no branch
+- [x] 3.2 A list, in the pull request, of the tables indexed by a cell's number, each through one lookup that masks; verify the scenario "Descriptor out of range"
 - [ ] 3.3 `cell.syscall_insns` and a call that takes a descriptor, before and after, on both architectures, in the pull request
 
 ## 4. Barrier between domains (D4, D9)

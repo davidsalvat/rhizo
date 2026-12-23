@@ -85,11 +85,15 @@ pub struct Missing {
 }
 
 impl Missing {
-    /// What an AArch64 CPU lacks: `csv2` is `ID_AA64PFR0_EL1.CSV2`, 0 if
-    /// predictions are not known to be kept apart by context.
-    pub fn aarch64(csv2: u64) -> Self {
+    /// What an AArch64 CPU lacks, or does not disclose. `csv2` is
+    /// `ID_AA64PFR0_EL1.CSV2`: from 1 on, branch targets are kept apart by
+    /// context, from 3 on (FEAT_CSV2_3) branch history too. `ecbhb` is
+    /// `ID_AA64MMFR1_EL1.ECBHB`: from 1 on, history from before an
+    /// exception does not steer the code after it.
+    pub fn aarch64(csv2: u64, ecbhb: u64) -> Self {
         Self {
             separation: csv2 == 0,
+            history: csv2 < 3 && ecbhb == 0,
             ..Self::default()
         }
     }
@@ -229,9 +233,17 @@ mod tests {
 
     #[test]
     fn arm_separates_by_context_or_is_reported() {
-        assert!(!Missing::aarch64(1).any()); // Neoverse N1, V1
-        assert!(!Missing::aarch64(2).any()); // Neoverse N2, V2
-        assert!(Missing::aarch64(0).separation);
+        let history = Missing {
+            history: true,
+            ..NONE
+        };
+        // The values are those of Arm's Spectre-BHB white paper, table 1.
+        assert_eq!(Missing::aarch64(1, 0), history); // Neoverse N1, V1
+        assert_eq!(Missing::aarch64(2, 0), history); // N2, V2 before r0p1
+        assert_eq!(Missing::aarch64(2, 1), NONE); // V2 from r0p1
+        assert_eq!(Missing::aarch64(3, 0), NONE); // FEAT_CSV2_3
+        let nothing = Missing::aarch64(0, 0); // Cortex-A57, A72 before r1p0
+        assert!(nothing.separation && nothing.history);
     }
 
     #[test]
