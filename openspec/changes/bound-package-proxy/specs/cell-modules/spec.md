@@ -1,3 +1,17 @@
+## MODIFIED Requirements
+
+### Requirement: Package proxy
+`rhizo proxy` SHALL serve a builder only the projects, versions and files
+the build's lockfile names, fetched from the configured index over
+verified TLS, each checked against its pinned SHA-256 before any byte is
+served; requests without a live build token SHALL get `403`. It SHALL
+listen only where the guest reaches the host and log every request, up to
+the limits of "Package proxy limits".
+
+#### Scenario: Off-list and tampered files
+- **WHEN** a builder asks the proxy for a project outside its lockfile, and upstream serves a pinned file with other bytes
+- **THEN** the first gets `404`, the second `502` with no byte served, the build fails, and both are in the proxy's log
+
 ## ADDED Requirements
 
 ### Requirement: Package proxy limits
