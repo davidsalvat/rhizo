@@ -40,14 +40,7 @@ impl Dir {
     /// The control socket: in the state directory, or in the system's
     /// temporary directory when that path is too long for a Unix socket.
     pub fn socket(&self) -> PathBuf {
-        let path = self.0.join("control.sock");
-        if path.as_os_str().len() < 100 {
-            return path;
-        }
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.0.hash(&mut hasher);
-        std::env::temp_dir().join(format!("rhizo-{:016x}.sock", hasher.finish()))
+        xtask::control::socket_in(&self.0)
     }
     /// The kernel's console text.
     pub fn console(&self) -> PathBuf {

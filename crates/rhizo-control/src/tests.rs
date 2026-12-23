@@ -596,33 +596,36 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Frames the version-7 code (`ade5278`) wrote: a placed and watched
+/// Frames the version-8 code (`c137869`) wrote: a placed and watched
 /// `run` with an accelerator handle, a `fork`, a subtree `kill`, a placed
 /// `load` with a cell and an accelerator binding, a `reparent` with a CPU
 /// set, an `answer`, the host's grant of an accelerator handle, a `save`,
-/// its reply, a tracked diff `save`, its reply and a `list` reply with a
-/// place in the tree.
-const V7_RUN: &str = "015a070107000000b50000000500000068656c6c6f00000000010000000500000068656c6c6f0100000003000000413d3101000000020000002f66010000007801010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc05000001010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
-const V7_FORK: &str = "015a0705080000000a00000003000000020000000000";
-const V7_KILL_TREE: &str = "015a070609000000050000000400000001";
-const V7_LOAD: &str = "015a070f0a000000a70000000010000000000000010202000a88138877665544332211010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc0500000100000005000000746f6f6c7302000000010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
-const V7_REPARENT: &str = "015a07100c0000001000000005000000000000000c00000000000000";
-const V7_ANSWER: &str = "015a071b0d000000050000000200000001";
-const V7_GRANT: &str = "015a07170e0000002b00000007000000020100000000000040000000000000000000000000f40100000400000080020400000063686174";
-const V7_SAVE: &str = "015a070e0f00000012000000050000000202000a89130900000000000000";
-const V7_SAVED: &str = "015a07810f000000110000000700000000000000030000100000000000";
-const V7_SAVE_DIFF: &str =
-    "015a070e100000001c000000050000000202000a8913090000000000000000030300000000000000";
-const V7_SAVED_DIFF: &str =
-    "015a078110000000190000000700000000000000030000100000000000edfe000000000000";
-const V7_LIST: &str = "015a07810b00000058000000dc050000000000000402000000010000000500000068656c6c6f000100000000010000000100000061ffffffffffffffffffffffffffffffffffffffffffffffff00020000000400000069646c6501002000000000000000";
+/// its reply, a tracked diff `save`, its reply, a `list` reply with a
+/// place in the tree, a `list` from a number on and a part of a listing.
+const V8_RUN: &str = "015a080107000000b50000000500000068656c6c6f00000000010000000500000068656c6c6f0100000003000000413d3101000000020000002f66010000007801010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc05000001010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
+const V8_FORK: &str = "015a0805080000000a00000003000000020000000000";
+const V8_KILL_TREE: &str = "015a080609000000050000000400000001";
+const V8_LOAD: &str = "015a080f0a000000a70000000010000000000000010202000a88138877665544332211010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc0500000100000005000000746f6f6c7302000000010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
+const V8_REPARENT: &str = "015a08100c0000001000000005000000000000000c00000000000000";
+const V8_ANSWER: &str = "015a081b0d000000050000000200000001";
+const V8_GRANT: &str = "015a08170e0000002b00000007000000020100000000000040000000000000000000000000f40100000400000080020400000063686174";
+const V8_SAVE: &str = "015a080e0f00000012000000050000000202000a89130900000000000000";
+const V8_SAVED: &str = "015a08810f000000110000000700000000000000030000100000000000";
+const V8_SAVE_DIFF: &str =
+    "015a080e100000001c000000050000000202000a8913090000000000000000030300000000000000";
+const V8_SAVED_DIFF: &str =
+    "015a088110000000190000000700000000000000030000100000000000edfe000000000000";
+const V8_LIST: &str = "015a08810b00000058000000dc050000000000000402000000010000000500000068656c6c6f000100000000010000000100000061ffffffffffffffffffffffffffffffffffffffffffffffff00020000000400000069646c6501002000000000000000";
 
-/// The host speaks version 7 as the version-7 code did (design D20 of
+const V8_FROM: &str = "015a08221100000009000000030000000200000000";
+const V8_PART: &str = "015a0881110000002800000009000000000000000c0500000009000000010000000401000000040000000400000069646c650000";
+
+/// The host speaks version 8 as the version-8 code did (design D20 of
 /// `add-cell-hierarchy`): its requests are the same bytes, and it reads
-/// that code's frames. Version 8 writes them alike: what it adds (parts,
-/// design D1 of `list-in-parts`) is never in them.
+/// that code's frames. Version 9 writes them alike: what it adds
+/// (`unwatch`, design D1 of `end-watches`) is never in them.
 #[test]
-fn the_host_speaks_version_7() {
+fn the_host_speaks_version_8() {
     let load = Request::Load {
         size: 4096,
         template: true,
@@ -637,7 +640,7 @@ fn the_host_speaks_version_7() {
     };
     let requests = [
         (
-            V7_RUN,
+            V8_RUN,
             7,
             Request::Run(Run {
                 image: b"hello".to_vec(),
@@ -651,11 +654,11 @@ fn the_host_speaks_version_7() {
                 ..Run::default()
             }),
         ),
-        (V7_FORK, 8, Request::fork(3, 2)),
-        (V7_KILL_TREE, 9, Request::KillTree(4)),
-        (V7_LOAD, 10, load),
+        (V8_FORK, 8, Request::fork(3, 2)),
+        (V8_KILL_TREE, 9, Request::KillTree(4)),
+        (V8_LOAD, 10, load),
         (
-            V7_REPARENT,
+            V8_REPARENT,
             12,
             Request::Reparent {
                 cell: 5,
@@ -664,16 +667,24 @@ fn the_host_speaks_version_7() {
             },
         ),
         (
-            V7_ANSWER,
+            V8_ANSWER,
             13,
             Request::Answer {
                 id: 2,
                 approve: true,
             },
         ),
-        (V7_GRANT, 14, accel_handle()),
-        (V7_SAVE, 15, save(false, None)),
-        (V7_SAVE_DIFF, 16, save(true, Some(3))),
+        (V8_GRANT, 14, accel_handle()),
+        (V8_SAVE, 15, save(false, None)),
+        (V8_SAVE_DIFF, 16, save(true, Some(3))),
+        (
+            V8_FROM,
+            17,
+            Request::From {
+                from: 3,
+                request: Box::new(Request::List),
+            },
+        ),
     ];
     for (hex, id, request) in &requests {
         assert_eq!(
@@ -681,7 +692,7 @@ fn the_host_speaks_version_7() {
             Ok(unhex(hex)),
             "{request:?}"
         );
-        // Version 8: the same frame.
+        // Version 9: the same frame.
         let mut same = unhex(hex);
         same[2] = VERSION;
         assert_eq!(request.encode(*id), same, "{request:?}");
@@ -705,19 +716,19 @@ fn the_host_speaks_version_7() {
         },
     };
     assert_eq!(
-        Message::decode(&host_frames(&unhex(V7_SAVED_DIFF))[0]),
+        Message::decode(&host_frames(&unhex(V8_SAVED_DIFF))[0]),
         Ok(saved.clone())
     );
-    assert_eq!(saved.encode_as(PREVIOUS, 16), unhex(V7_SAVED_DIFF));
+    assert_eq!(saved.encode_as(PREVIOUS, 16), unhex(V8_SAVED_DIFF));
     let saved = Message::Done {
         ns: 7,
         body: Body::Bytes(1 << 20),
     };
     assert_eq!(
-        Message::decode(&host_frames(&unhex(V7_SAVED))[0]),
+        Message::decode(&host_frames(&unhex(V8_SAVED))[0]),
         Ok(saved.clone())
     );
-    assert_eq!(saved.encode_as(PREVIOUS, 15), unhex(V7_SAVED));
+    assert_eq!(saved.encode_as(PREVIOUS, 15), unhex(V8_SAVED));
     let list = Message::Done {
         ns: 1500,
         body: Body::List(vec![
@@ -743,24 +754,41 @@ fn the_host_speaks_version_7() {
             },
         ]),
     };
-    let found = host_frames(&unhex(V7_LIST));
+    let found = host_frames(&unhex(V8_LIST));
     assert_eq!(Message::decode(&found[0]), Ok(list.clone()));
-    assert_eq!(list.encode_as(PREVIOUS, 11), unhex(V7_LIST));
+    assert_eq!(list.encode_as(PREVIOUS, 11), unhex(V8_LIST));
+    let part = Message::Done {
+        ns: 9,
+        body: Body::Part {
+            next: 5,
+            end: 9,
+            left_out: 1,
+            body: Box::new(Body::List(vec![CellInfo {
+                id: 4,
+                image: b"idle".to_vec(),
+                state: State::Running,
+                tree: None,
+            }])),
+        },
+    };
+    let found = host_frames(&unhex(V8_PART));
+    assert_eq!(Message::decode(&found[0]), Ok(part.clone()));
+    assert_eq!(part.encode_as(PREVIOUS, 17), unhex(V8_PART));
 }
 
-/// Frames the version-6 code (`d2915f4`) wrote: a placed and watched
+/// Frames the version-7 code (`ade5278`) wrote: a placed and watched
 /// `run`, a `reparent` with a CPU set and an `answer`.
-const V6_RUN: &str = "015a060107000000b50000000500000068656c6c6f00000000010000000500000068656c6c6f0100000003000000413d3101000000020000002f66010000007801010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc05000001010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
-const V6_REPARENT: &str = "015a06100c0000001000000005000000000000000c00000000000000";
-const V6_ANSWER: &str = "015a061b0d000000050000000200000001";
+const V7_RUN: &str = "015a070107000000b50000000500000068656c6c6f00000000010000000500000068656c6c6f0100000003000000413d3101000000020000002f66010000007801010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc05000001010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
+const V7_REPARENT: &str = "015a07100c0000001000000005000000000000000c00000000000000";
+const V7_ANSWER: &str = "015a071b0d000000050000000200000001";
 
-/// Version 6 is refused as a whole (design D20 of `add-cell-hierarchy`:
-/// the host speaks 7 and 8): nothing is written in it, and none of its
-/// frames is read, the version-6 code's own nor one of any kind of a
+/// Version 7 is refused as a whole (design D20 of `add-cell-hierarchy`:
+/// the host speaks 8 and 9): nothing is written in it, and none of its
+/// frames is read, the version-7 code's own nor one of any kind of a
 /// later version, request or reply.
 #[test]
-fn version_6_is_refused_whole() {
-    let mut old = vec![unhex(V6_RUN), unhex(V6_REPARENT), unhex(V6_ANSWER)];
+fn version_7_is_refused_whole() {
+    let mut old = vec![unhex(V7_RUN), unhex(V7_REPARENT), unhex(V7_ANSWER)];
     let later = [
         Request::Run(run_request()),
         Request::Accels,
@@ -774,14 +802,14 @@ fn version_6_is_refused_whole() {
         save(true, Some(3)),
     ];
     for request in &later {
-        assert_eq!(request.encode_as(6, 1), Err(Error::Version), "{request:?}");
+        assert_eq!(request.encode_as(7, 1), Err(Error::Version), "{request:?}");
         let mut f = request.encode(1);
-        f[2] = 6;
+        f[2] = 7;
         old.push(f);
     }
     for f in &old {
         let found = host_frames(f);
-        assert_eq!(found[0].version, 6);
+        assert_eq!(found[0].version, 7);
         assert_eq!(Request::decode(&found[0]), Err(Error::Version), "{f:x?}");
     }
     for reply in [
@@ -799,7 +827,7 @@ fn version_6_is_refused_whole() {
         },
     ] {
         let mut f = reply.encode(2);
-        f[2] = 6;
+        f[2] = 7;
         assert_eq!(
             Message::decode(&host_frames(&f)[0]),
             Err(Error::Version),
@@ -909,58 +937,74 @@ fn load_accel_bindings_have_one_encoding() {
     assert_eq!(Request::decode(&frame(bound)), Ok(bound_load(Vec::new())));
 }
 
-/// What version 7 cannot say is not written in it and not read in it, and
-/// frames of other versions are read only as far as naming the kernel
-/// goes: version 6 is no longer spoken (spec `control-plane`, protocol
-/// versions on both sides).
+/// `unwatch` (design D1 of `end-watches`) is said in the current version
+/// only, alone or scoped, and a reader of the version before does not
+/// know its kind.
 #[test]
-fn version_8_requests_stay_in_version_8() {
-    let request = Request::From {
-        from: 3,
-        request: Box::new(Request::List),
+fn unwatch_is_only_in_the_current_version() {
+    let unwatch = Request::Unwatch {
+        id: 0x1234_5678,
+        cells: vec![3, 9],
     };
-    assert_eq!(request.encode_as(PREVIOUS, 1), Err(Error::Version));
-    let found = frames(&request.encode(1));
-    assert_eq!(Request::decode(&found[0]), Ok(request));
-    let old = Frame {
-        version: PREVIOUS,
-        ..found[0].clone()
+    let scoped = Request::Scoped {
+        root: 3,
+        request: Box::new(unwatch.clone()),
     };
-    assert_eq!(Request::decode(&old), Err(Error::UnknownKind));
-    let part = Message::Done {
-        ns: 1,
-        body: Body::Part {
-            next: 4,
-            end: 9,
-            left_out: 0,
-            body: Box::new(Body::List(Vec::new())),
+    for request in [
+        unwatch,
+        scoped,
+        Request::Unwatch {
+            id: 1,
+            cells: vec![],
         },
-    };
-    let found = host_frames(&part.encode(3));
-    assert_eq!(Message::decode(&found[0]), Ok(part));
-    let old = Frame {
-        version: PREVIOUS,
-        ..found[0].clone()
-    };
-    assert_eq!(Message::decode(&old), Err(Error::Malformed));
-    assert_eq!(Request::List.encode_as(6, 1), Err(Error::Version));
-    // A version-6 kernel's hello and refusals name it; nothing else of it
+    ] {
+        let found = frames(&request.encode_as(VERSION, 1).unwrap());
+        assert_eq!(Request::decode(&found[0]), Ok(request.clone()));
+        assert_eq!(
+            request.encode_as(PREVIOUS, 1),
+            Err(Error::Version),
+            "{request:?}"
+        );
+        let old = Frame {
+            version: PREVIOUS,
+            ..found[0].clone()
+        };
+        assert!(Request::decode(&old).is_err(), "{request:?}");
+    }
+    // A forged count allocates nothing.
+    let mut f = Request::Unwatch {
+        id: 1,
+        cells: vec![],
+    }
+    .encode(1);
+    let n = f.len();
+    f[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(Request::decode(&frames(&f)[0]), Err(Error::Malformed));
+}
+
+/// Frames of other versions than 8 and 9 are read only as far as naming
+/// the kernel goes: version 7 is no longer spoken (spec `control-plane`,
+/// protocol versions on both sides).
+#[test]
+fn version_7_kernels_are_only_named() {
+    assert_eq!(Request::List.encode_as(7, 1), Err(Error::Version));
+    // A version-7 kernel's hello and refusals name it; nothing else of it
     // is read.
-    let mut hello = Message::Hello { version: 6 }.encode(0);
-    hello[2] = 6;
+    let mut hello = Message::Hello { version: 7 }.encode(0);
+    hello[2] = 7;
     let mut failed = Message::Failed {
         ns: 0,
         error: Error::Version,
         message: Vec::new(),
     }
     .encode(4);
-    failed[2] = 6;
+    failed[2] = 7;
     let mut done = Message::Done {
         ns: 0,
         body: Body::None,
     }
     .encode(5);
-    done[2] = 6;
+    done[2] = 7;
     let mut stream = hello;
     stream.extend(failed);
     stream.extend(done);
@@ -968,7 +1012,7 @@ fn version_8_requests_stay_in_version_8() {
     assert_eq!(found.len(), 3);
     assert_eq!(
         Message::decode(&found[0]),
-        Ok(Message::Hello { version: 6 })
+        Ok(Message::Hello { version: 7 })
     );
     assert!(matches!(
         Message::decode(&found[1]),
@@ -1740,9 +1784,8 @@ fn request_v7() -> impl Strategy<Value = Request> {
     ]
 }
 
-/// Requests of any version the host speaks, lists in parts among them
-/// (version 8).
-fn request() -> impl Strategy<Value = Request> {
+/// Requests of version 8: lists in parts among them.
+fn request_v8() -> impl Strategy<Value = Request> {
     prop_oneof![
         6 => request_v7(),
         1 => (
@@ -1757,6 +1800,17 @@ fn request() -> impl Strategy<Value = Request> {
                 from,
                 request: Box::new(request),
             }),
+    ]
+}
+
+/// Requests of any version the host speaks, `unwatch` among them
+/// (version 9).
+fn request() -> impl Strategy<Value = Request> {
+    prop_oneof![
+        // Boxed: one more level of nesting overflows a test's stack.
+        8 => request_v8().boxed(),
+        1 => (any::<u32>(), proptest::collection::vec(any::<u32>(), 0..4))
+            .prop_map(|(id, cells)| Request::Unwatch { id, cells }),
     ]
 }
 
@@ -2046,7 +2100,7 @@ proptest! {
     }
 
     #[test]
-    fn version_7_requests_round_trip(request in request_v7(), id in any::<u32>()) {
+    fn version_8_requests_round_trip(request in request_v8(), id in any::<u32>()) {
         let bytes = request.encode_as(PREVIOUS, id).unwrap();
         let found = host_frames(&bytes);
         prop_assert_eq!(found.len(), 1);
@@ -2054,7 +2108,7 @@ proptest! {
     }
 
     #[test]
-    fn version_7_messages_round_trip(
+    fn version_8_messages_round_trip(
         message in prop_oneof![
             3 => message(),
             1 => any::<[u64; 3]>().prop_map(|[ns, bytes, export_id]| Message::Done {
@@ -2298,11 +2352,11 @@ fn list_modules_keep_tag_4_without_them() {
     assert_eq!(found[0].payload[8], 8, "tag 8");
     assert_eq!(Message::decode(&found[0]), Ok(delegated.clone()));
     let found = host_frames(&delegated.encode_as(PREVIOUS, 12));
-    assert_eq!(found[0].payload[8], 8, "tag 8 in version 7");
+    assert_eq!(found[0].payload[8], 8, "tag 8 in version 8");
     assert_eq!(Message::decode(&found[0]), Ok(delegated));
 }
 
-/// What version 6 added, written alike in versions 7 and 8 and read in
+/// What version 6 added, written alike in versions 8 and 9 and read in
 /// both: the host still speaks it (design D20 of `add-cell-hierarchy`).
 fn in_both_versions(request: &Request) {
     let mut old = request.encode(1);

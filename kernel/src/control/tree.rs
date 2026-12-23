@@ -645,6 +645,15 @@ impl Server {
             let room = self.may_wait(placement.parent, *size, top);
             checked = room.map(|()| None);
         }
+        // A scoped client never takes the operator's last places (design
+        // D4 of `end-watches`), asked once the cell is known inside.
+        if let (Ok(None), Request::Output(cell)) = (&checked, &request)
+            && self
+                .at(*cell)
+                .is_some_and(|e| e.watchers.len() >= super::SCOPED_WATCHERS)
+        {
+            checked = Err((Error::Invalid, String::from("too many watchers")));
+        }
         match checked {
             Ok(None) => {
                 audit::record(
@@ -749,6 +758,11 @@ impl Server {
                 if let Some((_, cell)) = bind.iter().find(|(_, c)| !inside(self, *c)) {
                     return out(&format!("cell {cell}"));
                 }
+            }
+            // The host's server ends its clients' watches, unscoped
+            // (design D1 of `end-watches`).
+            Request::Unwatch { .. } => {
+                return Err((Error::Denied, String::from("unwatch is the host's")));
             }
             Request::Grants(0) => return out("the whole grant table"),
             Request::Grants(cell) if !inside(self, *cell) => {
