@@ -71,6 +71,11 @@ const KEPT_OUTPUT: usize = 1 << 20;
 const FINISH_NS: u64 = 1_000_000_000;
 /// Most cells one fork makes.
 const MAX_FORK: u32 = 1024;
+/// Most watchers a cell has before an `output` is refused (design D4 of
+/// `end-watches`): an operator's, and a scoped client's, which can never
+/// take the operator's last places.
+const WATCHERS: usize = 16;
+pub(super) const SCOPED_WATCHERS: usize = 8;
 
 /// Where a cell is.
 enum Place {
@@ -619,7 +624,22 @@ impl Server {
                 Ok(Body::None)
             }
             Request::Output(target) => {
-                self.entry(target)?.watchers.push(id);
+                let watchers = &mut self.entry(target)?.watchers;
+                if watchers.len() >= WATCHERS {
+                    return Err((Error::Invalid, String::from("too many watchers")));
+                }
+                watchers.push(id);
+                Ok(Body::None)
+            }
+            // Listed or not, gone or not: an end racing the cell's is no
+            // error. One lookup a cell, the table in order of identifier
+            // (design D1 of `end-watches`).
+            Request::Unwatch { id: watch, cells } => {
+                for cell in cells {
+                    if let Ok(i) = self.cells.binary_search_by_key(&cell, |e| e.id) {
+                        self.cells[i].watchers.retain(|&w| w != watch);
+                    }
+                }
                 Ok(Body::None)
             }
             Request::WriteFile { cell, path, data } => {
@@ -1693,6 +1713,7 @@ fn about(request: &Request) -> (&'static str, u32) {
         Request::Resume(cell) => ("resume", *cell),
         Request::ResumeTree(cell) => ("resume --tree", *cell),
         Request::Output(cell) => ("output", *cell),
+        Request::Unwatch { .. } => ("unwatch", 0),
         Request::CloseInput(cell) => ("close input", *cell),
         Request::Freeze(cell) => ("freeze", *cell),
         Request::WriteFile { cell, .. } => ("write file", *cell),

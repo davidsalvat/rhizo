@@ -476,6 +476,47 @@ fn a_port_nobody_listens_on_refuses() {
     );
 }
 
+/// Once a refusal was reported, by `connect` or `SO_ERROR`, the socket
+/// connects again, outside or in the cell.
+#[test]
+fn a_refused_socket_connects_again() {
+    let mut w = World::new();
+    let out = |port| Addr::Inet { ip: PEER, port };
+    let l = w.net.socket(Family::Inet, Type::Stream).unwrap();
+    let inside = Addr::Inet {
+        ip: LOOPBACK,
+        port: 7,
+    };
+    w.net.bind(l, &inside).unwrap();
+    w.net.listen(l, 1).unwrap();
+    for (told_by_connect, to) in [(true, out(80)), (false, out(80)), (true, inside.clone())] {
+        let s = w.connect(81);
+        if told_by_connect {
+            assert_eq!(w.net.connect(s, &to), Err(Error::ConnRefused));
+        } else {
+            assert_eq!(w.net.take_error(s), Ok(Some(Error::ConnRefused)));
+        }
+        let first = w.net.connect(s, &to);
+        if to != inside {
+            assert_eq!(first, Err(Error::InProgress));
+            w.run(20);
+            assert_eq!(w.net.connect(s, &to), Ok(()));
+            assert_eq!(w.net.send(s, b"hello", None), Ok(5));
+            w.run(20);
+            assert_eq!(drain(&mut w.net, s), Ok(b"hello".to_vec()));
+        } else {
+            assert_eq!(first, Ok(()));
+            let c = w.net.accept(l).unwrap();
+            assert!(matches!(
+                w.net.peer_addr(c),
+                Ok(Addr::Inet { ip: LOOPBACK, .. })
+            ));
+        }
+        w.net.release(s);
+        w.run(20);
+    }
+}
+
 #[test]
 fn without_an_address_the_outside_is_unreachable() {
     let mut net = Net::new();
@@ -1100,6 +1141,37 @@ fn egress_drops_datagrams_from_strangers() {
         "allowed once the policy is"
     );
     assert_eq!(got.last().map(Vec::as_slice), Some(&b"now"[..]));
+}
+
+/// A connected UDP socket takes datagrams from its peer only, from the card
+/// as over loopback.
+#[test]
+fn a_connected_udp_socket_takes_only_its_peer_from_the_card() {
+    let mut w = World::new();
+    w.net.set_egress(2, Egress::Full);
+    let u = w.socket_in(2, Type::Dgram);
+    w.net.enter(Ports::new(2));
+    assert_eq!(w.net.connect(u, &peer_at(53)), Ok(()));
+    assert_eq!(w.net.send(u, b"query", None), Ok(5));
+    w.net.leave();
+    let card = w.net.card_of(u);
+    w.run(20);
+    w.peer.send_from(54, ME, card, b"evil");
+    w.run(20);
+    let mut got = Vec::new();
+    let mut take = |net: &mut Net| {
+        net.recv(u, 100, false, &mut |d| {
+            got.push(d.to_vec());
+            true
+        })
+        .map(|r| r.from)
+    };
+    assert_eq!(take(&mut w.net), Ok(Some(peer_at(53))));
+    assert_eq!(take(&mut w.net), Err(Error::Again));
+    w.peer.send_from(55, ME, card, b"evil");
+    w.run(20);
+    assert_eq!(w.net.poll(u) & IN, 0, "dropped as it came");
+    assert_eq!(got, [b"query".to_vec()]);
 }
 
 /// The deny floor (design D7, spec "Host services behind the gateway"): the

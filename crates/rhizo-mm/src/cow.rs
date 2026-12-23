@@ -754,7 +754,10 @@ fn drop_entry<F: EntryFormat>(
     entry: u64,
     level: u32,
 ) {
-    if F::is_leaf(entry, level) {
+    if level == 0 {
+        // The size is a constant here, which `free` is inlined with.
+        frames.free(F::address(entry), PageSize::Small);
+    } else if F::is_leaf(entry, level) {
         let size = leaf_size(level);
         frames.free(F::address(entry) & !(size.bytes() - 1), size);
     } else {

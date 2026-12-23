@@ -819,6 +819,7 @@ fn measure_cells(
         shard: None,
         selfcheck: None,
         control: false,
+        broker: false,
         vsock: None,
     };
     let mut pt_frames = None;
@@ -1237,7 +1238,7 @@ fn measure_cells(
             ),
         ] {
             if values.is_empty() && name == "net.tcp_rtt_us" {
-                let why = match crate::hostnet::for_vmm(vmm) {
+                let why = match crate::hostnet::for_vmm(vmm, crate::hostnet::Servers::Tests) {
                     crate::hostnet::Network::None(why) => why,
                     _ => wire_skipped
                         .clone()
@@ -1458,6 +1459,7 @@ fn measure_runtime(
         shard: None,
         selfcheck: None,
         control: false,
+        broker: false,
         vsock: None,
     };
     for &vmm in &opts.vmms {
@@ -2033,6 +2035,7 @@ fn sample(vmm: Vmm, guest: &Guest, runs: usize, accel: Accel) -> Result<Samples>
         shard: None,
         selfcheck: None,
         control: false,
+        broker: false,
         vsock: None,
     };
     let mut samples = Samples {
