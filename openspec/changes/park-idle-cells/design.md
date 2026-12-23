@@ -649,6 +649,45 @@ in-kernel tests that call it see a missed path.
   4 CPUs, while a cell repeats the most expensive admitted check, is
   measured with the code and shown before any remedy.
 
+### As built (measured)
+
+- **The bound is 100,000 units** (decided by the coordinator). Each of
+  the seven shapes passes at 1,000 cells in a test
+  (`honest_shapes_of_a_thousand_cells`), at most:
+
+  | Shape at 1,000 cells | Units |
+  |---|---|
+  | Hub is the workers' parent | 20,098 |
+  | Hub is the workers' sibling | 20,103 |
+  | Pipeline | 24,077 |
+  | One accelerator | 18,085 |
+  | One view, one writer | 17,086 |
+  | Managers, 3 deep | 49,101 |
+  | Managers, 6 deep | 75,654 |
+
+  The estimates above were low by about 2.5: a cell is visited from its
+  parent's children and from its object's holders, and sorting counts
+  its comparisons. On the host (release, loaded machine) a unit costs 33
+  to 77 ns, so the bound is 7.7 ms at most. `cell.exposure_check_us` and
+  `_insns` measure managers six deep in the VM. If a unit costs more
+  there and the bound passes 10 ms, the unit is made cheaper before the
+  bound is lowered.
+- **A move needs no pending chain.** What a new ancestor of a moved
+  subtree reaches through it, a cell of the subtree with a handle end
+  reaches too. That cell's ceiling is within the ancestor's, because
+  ceilings are clamped to the parent's on every add, move and policy
+  change (`ceilings_stay_within_the_parents` holds this). So only the
+  records of `extra` mark cells as pending. With that rule removed, the
+  property test fails.
+- **A cell without ends is not walked.** It is checked on its own: its
+  egress within its ceiling, since its subtree's egress is within its
+  own (a non-leaf with egress wider than its ceiling, which only the D9
+  shortcut caught for leaves).
+- **Holds.** A check outside a hold has the whole bound. The kernel opens
+  one hold for the promotions at a parent's end. Each check of
+  `copy_endpoints`, one per channel, still has its own bound: a fork's
+  copies are bounded per channel, not per fork.
+
 ### Not changed
 
 Snapshot format, control protocol version, audit record format,
