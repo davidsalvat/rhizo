@@ -14,6 +14,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(root_weights_share_a_cpu, 25),
     ktest_case!(a_cell_run_to_its_pause_is_charged_once),
     ktest_case!(cpu_cap_holds, 25),
+    ktest_case!(cpu_cap_holds_a_gang, 25),
+    ktest_case!(an_ended_cell_is_charged),
     ktest_case!(exclusive_sets_hold, 25),
     ktest_case!(reparented_root_takes_its_set, 25),
 ];
@@ -213,6 +215,62 @@ fn cpu_cap_holds() {
         assert!(host.kill(id));
     }
     assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-hierarchy`, "Threads on several CPUs": a cell capped at 0.25
+/// CPU spins with four threads next to idle CPUs. Together they get at most
+/// 25 % of one CPU plus a slice per period for each CPU, whether every
+/// thread keeps its CPU for its slice or they take turns at leaving, so that
+/// some CPU always runs the cell. Meanwhile a fifth thread's deadlines pass:
+/// the CPUs held out of the cell do not look for work over and over.
+fn cpu_cap_holds_a_gang() {
+    use crate::prof::{self, Count};
+    const PERIOD: u64 = rhizo_sched::fair::PERIOD_NS;
+    let cpus = crate::smp::count() as u64;
+    for stint_ms in [b"0", b"3"] {
+        let mut host = Host::new();
+        let root = spawn(&mut host, "idle", &[]);
+        parent(&mut host, root, 1);
+        let gang = spawn(&mut host, "threads", &[b"gang", stint_ms]);
+        let spec = child(8, 1 << 60, 0, 250);
+        host.adopt(gang, root, spec, Actor::Host).expect("placed");
+        let (looks, t0) = (prof::get(Count::IdleLooks), now_ns());
+        host.run_until(t0 + 1_000_000_000, |_| false);
+        let (looks, elapsed) = (prof::get(Count::IdleLooks) - looks, now_ns() - t0);
+        let used = cpu_of(&mut host, &[gang]);
+        let periods = elapsed.div_ceil(PERIOD) + 1;
+        let most = periods * (PERIOD / 4 + cpus.min(4) * 2 * SLICE_NS);
+        assert!(
+            used <= most,
+            "used {used} ns in {elapsed} ns (at most {most})"
+        );
+        assert!(
+            used >= elapsed / 5,
+            "it still ran: {used} ns in {elapsed} ns"
+        );
+        let most = periods * cpus * 100;
+        assert!(looks <= most, "{looks} looks for work (at most {most})");
+        for id in [gang, root] {
+            assert!(host.kill(id));
+        }
+    }
+}
+
+/// Spec `cell-hierarchy`, "A cell that ends within its slice": the time it
+/// ran is charged to its domain, whose root idles.
+fn an_ended_cell_is_charged() {
+    let mut host = Host::new();
+    let root = spawn(&mut host, "idle", &[]);
+    parent(&mut host, root, 1);
+    host.run_until(now_ns() + 20_000_000, |_| false); // it sleeps
+    let ended = spawn(&mut host, "hello", &[]);
+    let spec = child(1, 1 << 60, 0, u32::MAX);
+    host.adopt(ended, root, spec, Actor::Host).expect("placed");
+    let before = host.charged_ns(root).expect("shared by weight");
+    host.run_until(now_ns() + 1_000_000_000, |h| h.finished(ended).is_some());
+    let after = host.charged_ns(root).expect("shared by weight");
+    assert!(after > before, "charged {before} ns, then {after} ns");
+    assert!(host.kill(root));
 }
 
 /// Spec `isolation`, "Exclusive CPU sets per domain" (design D17),

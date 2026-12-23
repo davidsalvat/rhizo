@@ -320,6 +320,7 @@ fn nudged(s: &mut Shared, live: &mut Live) {
 /// the CPU's timer is off for the wait (design D2 of `add-tickless-idle`):
 /// another idle CPU's timer covers the earliest deadline, or there is none.
 pub(super) fn wait(wake: Option<u64>) {
+    prof::add(Count::IdleLooks, 1);
     let _p = cost::scope(Part::Idle);
     match wake {
         Some(at) => idle_until(at),
