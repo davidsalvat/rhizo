@@ -3,6 +3,7 @@
 //! and `SIGPIPE` raised by the kernel; and signals between cells.
 
 use super::*;
+use crate::cell::now_ns;
 use rhizo_cap::{Actor, Egress, Error as CapError, Limits, Rights, Spec};
 use rhizo_cell::quota::Quota;
 
@@ -12,6 +13,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_signal_without_a_handler_ends_the_cell),
     ktest_case!(a_handler_runs_on_the_alternate_stack),
     ktest_case!(alarm_and_itimer),
+    ktest_case!(a_timer_wakes_a_cell_whose_threads_all_wait),
+    ktest_case!(a_timer_every_microsecond_costs_what_sleeps_do),
     ktest_case!(glibc_handlers_behave_as_on_linux),
     ktest_case!(fault_to_handler),
     ktest_case!(a_fault_blocked_or_ignored_ends_the_cell),
@@ -727,4 +730,85 @@ fn syscall_fuzzer_with_handlers() {
     let before = memory_balance();
     round();
     assert_eq!(memory_balance(), before, "nothing leaked");
+}
+
+/// Task 3.1 of `add-signals`: a 50 ms timer fires while every thread of
+/// the cell waits, one in `pause` and one in `sem_wait`, and the one that
+/// takes it returns with `EINTR`; with `SIGALRM` blocked in the thread
+/// waiting in `pthread_join`, the one in `pause` takes it. With several
+/// CPUs the cell's threads run as a gang, whose CPUs choose its threads.
+fn a_timer_wakes_a_cell_whose_threads_all_wait() {
+    for arg in [&b""[..], b"blocked"] {
+        let mut host = Host::new();
+        let args: &[&[u8]] = if arg.is_empty() {
+            &[b"timer-threads"]
+        } else {
+            &[b"timer-threads", arg]
+        };
+        let id = spawn(&mut host, "signals", args);
+        host.run(|h| h.finished(id).is_some());
+        assert_eq!(
+            ended(&host, id),
+            (Ending::Exit(0), "timer threads ok\n".into())
+        );
+    }
+}
+
+/// How long `parsum` takes, in ms, beside the part `storm` of `signals`
+/// (`None`: alone), which the host suspends, resumes and kills meanwhile.
+fn parsum_beside(storm: Option<&[u8]>) -> u64 {
+    let mut host = Host::new();
+    let storm = storm.map(|part| {
+        let id = spawn(&mut host, "signals", &[part]);
+        host.run(|h| h.output(id) == Some(b"storming\n"));
+        id
+    });
+    let t0 = now_ns();
+    let sum = spawn(&mut host, "parsum", &[b"1", b"8"]);
+    let mut storm = storm;
+    let mut steps = 0;
+    host.run(|h| {
+        steps += 1;
+        h.finished(sum).is_some() || steps == 20
+    });
+    if let Some(id) = storm.take() {
+        let snapshot = host.suspend(id).expect("the storm suspends");
+        storm = Some(
+            host.resume(snapshot, Resume::Eager, true, false)
+                .expect("resume"),
+        );
+    }
+    host.run(|h| h.finished(sum).is_some());
+    let took = (now_ns() - t0) / 1_000_000;
+    assert_eq!(ended(&host, sum).0, Ending::Exit(0));
+    if let Some(id) = storm {
+        assert!(host.kill(id), "the storm is killed");
+    }
+    took
+}
+
+/// A cell whose timer fires every microsecond, with `SIGALRM` ignored and
+/// every thread in `pause`, costs the cells beside it no more than one
+/// whose threads sleep 1 ns at a time: it never holds a CPU in the kernel,
+/// the host suspends, resumes and kills it, and with a CPU time quota it
+/// ends by it (the slices its timer takes count as its time).
+fn a_timer_every_microsecond_costs_what_sleeps_do() {
+    let alone = parsum_beside(None);
+    let sleeps = parsum_beside(Some(b"sleep-storm"));
+    let timer = parsum_beside(Some(b"timer-storm"));
+    let line = alloc::format!(
+        "(parsum alone {alone} ms, beside sleeps {sleeps} ms, beside the timer {timer} ms) "
+    );
+    arch::console::BootConsole.write_bytes(line.as_bytes());
+    assert!(timer <= sleeps * 2, "{timer} ms, {sleeps} ms beside sleeps");
+    let mut host = Host::new();
+    let id = spawn(&mut host, "signals", &[b"timer-storm"]);
+    let quota = Quota {
+        cpu_ns: 30_000_000,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(id, quota));
+    host.run(|h| h.finished(id).is_some());
+    let (ending, out) = ended(&host, id);
+    assert_eq!(ending, Ending::OutOfCpu, "{out}");
 }

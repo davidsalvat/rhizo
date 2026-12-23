@@ -843,10 +843,14 @@ Task 2.5:
   `setitimer` with a null setting stops the timer, as Linux takes it.
   Arming returns `Outcome::Signal`, so the CPUs of a cell whose threads
   run on several look at the turn start for the timer too.
-- `run_slice`'s turn-start test also runs for a cell with an armed
-  timer, and when only the timer was due and its signal woke no thread
-  (ignored, or blocked by every thread), the cell is filed again, not
-  run: `Threads::next` reported it runnable for the timer alone.
+- A due timer is the one thing that gives a turn to a thread that
+  waits (`Threads::next` counts it). At such a turn `run_slice` fires
+  the timer alone and runs a thread it woke; if it woke none (the
+  signal ignored, or blocked by every thread), the cell is filed again
+  with its next deadline, its code not run, so a timer every
+  microsecond costs what a loop of 1 ns sleeps does. A cell whose
+  threads run on several CPUs fires it under the cell lock where a CPU
+  chooses a thread and finds none, then chooses once more.
 - The CPython cell's files gain `cells/python/alarm_demo.py`, which
   CPython's test runs: the standard library is packed from what the
   scripts import, and none imported `signal` before.

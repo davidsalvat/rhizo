@@ -787,6 +787,22 @@ impl Abi {
         signals::notice(cell, cx, self.arch, notice)
     }
 
+    /// Fires `cell`'s timer if it is due, out of any thread's turn (task 3.1
+    /// of `add-signals`): its signal is posted and the threads it
+    /// interrupts wake.
+    pub fn fire_timer<F, M, T, A, S>(
+        &mut self,
+        cell: &mut Cell,
+        cx: &mut Context<'_, F, M, T, A, S>,
+    ) where
+        F: EntryFormat,
+        M: PhysicalMemory,
+        A: Frames,
+        S: Services,
+    {
+        signals::fire_timer(cell, cx, self.arch);
+    }
+
     /// A fault of `cell`'s current thread that the kernel does not resolve
     /// raised `sig` with `info` (`esr`: the AArch64 syndrome; change
     /// `add-signals`, design D7): its handler is entered, or the cell ends.

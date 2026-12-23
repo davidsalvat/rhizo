@@ -25,7 +25,7 @@ pub mod frame;
 mod timer;
 mod waits;
 
-pub(crate) use timer::{alarm, getitimer, setitimer};
+pub(crate) use timer::{alarm, fire as fire_timer, getitimer, setitimer};
 pub(crate) use waits::{masked, pselect6, rt_sigtimedwait, sleep, suspend};
 
 /// `sa_flags` bits kept (design D3); others are dropped.

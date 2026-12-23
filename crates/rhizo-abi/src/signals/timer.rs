@@ -163,7 +163,7 @@ fn done(cell: &mut Cell, result: i64) -> Outcome {
 /// Posts `SIGALRM` if the timer is due, and arms it again with its
 /// interval, past now (missed periods are skipped, as Linux's timer
 /// forwarding does): the waits it ends end (design D6).
-pub(super) fn fire<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn fire<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,

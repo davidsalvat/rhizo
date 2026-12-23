@@ -12,10 +12,12 @@
 //
 // With an argument, one part alone: `raise`, `altstack`, `default`
 // (SIGUSR1 raised without a handler: the program ends by it), or `timer`
-// (which also prints how long `pause` and the busy loop waited, in ms).
+// (which also prints how long `pause` and the busy loop waited, in ms),
+// or `timer-threads`, `timer-storm` and `sleep-storm` (below).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -326,6 +328,75 @@ static void part_timer(int verbose) {
     printf("timer ok\n");
 }
 
+// `timer-threads`: a timer every 50 ms while every thread waits, one in
+// `pause` and the main one in `sem_wait`; whichever takes `SIGALRM`
+// returns with `EINTR` and ends the program. With `blocked`, the main
+// thread blocks `SIGALRM` and waits in `pthread_join`: the one in `pause`
+// takes it. The timer repeats, as a thread may take it before it waits.
+static sem_t never;
+
+static void *pauses(void *arg) {
+    (void)arg;
+    if (pause() != -1 || errno != EINTR)
+        fail("pause");
+    printf("timer threads ok\n");
+    exit(0);
+}
+
+static void part_timer_threads(int blocked) {
+    struct itimerval it;
+    pthread_t t;
+    on(SIGALRM, on_alarm, 0, 0);
+    if (pthread_create(&t, NULL, pauses, NULL) != 0)
+        fail("start");
+    if (blocked) {
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGALRM);
+        pthread_sigmask(SIG_BLOCK, &set, NULL);
+    }
+    memset(&it, 0, sizeof it);
+    it.it_value.tv_usec = 50000;
+    it.it_interval.tv_usec = 50000;
+    if (setitimer(ITIMER_REAL, &it, NULL) != 0)
+        fail("setitimer");
+    if (blocked) {
+        pthread_join(t, NULL);
+        fail("join");
+    }
+    sem_init(&never, 0, 0);
+    if (sem_wait(&never) != -1 || errno != EINTR)
+        fail("sem_wait");
+    printf("timer threads ok\n");
+    exit(0);
+}
+
+// `timer-storm`: `SIGALRM` ignored, a timer every microsecond, and both
+// threads in `pause` for ever. `sleep-storm`: both threads sleep 1 ns at
+// a time for ever, what the first should cost at most.
+static void *sleeps(void *arg) {
+    struct timespec ns = {0, 1};
+    if (arg)
+        for (;;)
+            pause();
+    for (;;)
+        nanosleep(&ns, NULL);
+    return NULL;
+}
+
+static void part_storm(int timer) {
+    pthread_t t;
+    if (timer) {
+        struct itimerval it = {{0, 1}, {0, 1}};
+        signal(SIGALRM, SIG_IGN);
+        setitimer(ITIMER_REAL, &it, NULL);
+    }
+    if (pthread_create(&t, NULL, sleeps, timer ? &t : NULL) != 0)
+        fail("start");
+    printf("storming\n");
+    sleeps(timer ? &t : NULL);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && strcmp(argv[1], "raise") == 0) {
@@ -340,6 +411,12 @@ int main(int argc, char **argv) {
         part_timer(1);
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "timer-threads") == 0)
+        part_timer_threads(argc > 2);
+    if (argc > 1 && strcmp(argv[1], "timer-storm") == 0)
+        part_storm(1);
+    if (argc > 1 && strcmp(argv[1], "sleep-storm") == 0)
+        part_storm(0);
     if (argc > 1 && strcmp(argv[1], "default") == 0) {
         printf("raising\n");
         raise(SIGUSR1);

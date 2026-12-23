@@ -148,6 +148,16 @@ pub(super) fn deliver(live: &mut Live, gang: Option<(&Gang, usize)>, key: u64) -
     }
 }
 
+/// Fires the timer of `live` if it is due while none of its threads runs
+/// (task 3.1 of `add-signals`), through the TLB of `gang` when other CPUs
+/// may run the cell's code: its signal is posted and the threads it
+/// interrupts wake. `key` is a key no thread's FP/SIMD state is under.
+#[cold]
+#[inline(never)]
+pub(super) fn fire_timer(live: &mut Live, gang: Option<(&Gang, usize)>, key: u64) {
+    with_cell(live, gang, key, |abi, cell, cx| abi.fire_timer(cell, cx));
+}
+
 /// A fault of the current thread of `live` (key `key`) that the kernel
 /// does not resolve (design D7): returns whether the thread runs on in its
 /// handler; otherwise the cell ends as faulted. As for [`deliver`], the
