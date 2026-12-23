@@ -781,6 +781,20 @@ fn clean_large_pages_join<F: EntryFormat>() {
     assert!(!flags.is_writable() && clean, "the rest still clean");
     pt.destroy_lower_half(&mut w.mem, &mut w.frames);
     assert_eq!(w.frames.live(), 0);
+    // Nor is a split page kept split (`keep_split`, change
+    // `wiped-parts-stay-split`).
+    let mut w = World::<F>::new();
+    let pt = w.table();
+    clean_big(&mut w, &pt);
+    assert!(resolve(&mut w, &pt, BIG));
+    pt.keep_split(&mut w.mem, &mut w.frames, &mut RecordingTlb::default(), BIG)
+        .unwrap();
+    for i in 1..JOIN + 4 {
+        assert!(resolve(&mut w, &pt, BIG + i * FRAME_SIZE));
+    }
+    assert_eq!(mapped(&w, &pt, BIG).1, PageSize::Small, "kept split");
+    pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+    assert_eq!(w.frames.live(), 0);
 }
 
 /// Design D1 of `smaller-diffs`, hostile: a split page clean-faulted once,
