@@ -23,6 +23,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(freed_blocks_are_reported_once),
     ktest_case!(a_reported_block_is_allocated_again),
     ktest_case!(blocks_freed_before_quiet_are_reported),
+    ktest_case!(the_idle_report_waits_for_a_wake_up),
     ktest_case!(pressure_parks_waiting_cells_before_refusing),
 ];
 
@@ -613,6 +614,41 @@ fn blocks_freed_before_quiet_are_reported() {
         "{reported} blocks reported in {took} ns, its 4 at least"
     );
     assert!(host.kill(id));
+}
+
+/// Spec `physical-memory`, "The idle report waits for a wake-up": with
+/// blocks freed, an idle CPU whose own wake-up comes before the period's
+/// end or within the slack after it keeps it; one with none, or a later
+/// one, wakes once at the end of the slack (task 2.7 of `park-idle-cells`).
+fn the_idle_report_waits_for_a_wake_up() {
+    use crate::balloon::idle;
+    ballast_runs(b"8");
+    let t = crate::cell::now_ns();
+    // A period due earlier is reported first, one report a look.
+    let late = loop {
+        match idle(None, || t) {
+            Some(at) if at == t => {}
+            Some(at) => break at,
+            None => panic!("8 MiB freed and no period"),
+        }
+    };
+    assert!(late > t, "the end of the slack, ahead");
+    assert_eq!(
+        idle(Some(t + 1), || t),
+        Some(t + 1),
+        "a wake before the end"
+    );
+    assert_eq!(
+        idle(Some(late - 1), || t),
+        Some(late - 1),
+        "one within the slack"
+    );
+    assert_eq!(idle(None, || t), Some(late), "none: the slack's end");
+    assert_eq!(
+        idle(Some(late + 1), || t),
+        Some(late),
+        "a later one: the same"
+    );
 }
 
 /// Spec `snapshots`, "Parking under memory pressure": with memory held down
