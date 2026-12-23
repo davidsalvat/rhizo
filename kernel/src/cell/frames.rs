@@ -6,7 +6,7 @@ use rhizo_mm::counts::{Bits, count_down, count_up};
 
 /// The kernel's frame allocator, as cells see it.
 #[derive(Debug)]
-pub(super) struct KernelFrames;
+pub struct KernelFrames;
 
 /// Reference counts of frames, and which frames the page cache keeps.
 #[derive(Debug)]
@@ -237,38 +237,44 @@ impl Frames for KernelFrames {
     }
 
     /// What the kernel keeps for itself only once nothing else is left.
-    fn alloc_set_aside(&mut self) -> Option<u64> {
-        self.alloc().or_else(|| {
-            closing_gives_way(0);
-            memory::alloc_set_aside(1)
-        })
-    }
-
-    fn alloc_large_set_aside(&mut self) -> Option<u64> {
-        self.alloc_large().or_else(|| {
-            closing_gives_way(0);
-            memory::alloc_set_aside((LARGE_PAGE_SIZE / FRAME_SIZE) as usize)
-        })
+    fn alloc_set_aside(&mut self, size: PageSize, aside: &AtomicU64) -> Option<u64> {
+        let _p = cost::scope(Part::Frames);
+        let count = (size.bytes() / FRAME_SIZE) as usize;
+        memory::alloc_set_aside(count, aside, true)
+            .or_else(|| {
+                if size != PageSize::Small {
+                    return None; // as in `alloc_large`
+                }
+                drop_images();
+                memory::alloc_set_aside(count, aside, true)
+            })
+            .or_else(|| {
+                closing_gives_way(0);
+                memory::alloc_set_aside(count, aside, false)
+            })
     }
 
     fn free(&mut self, phys: u64, size: PageSize) {
-        drop_ref(phys, size);
+        drop_ref(phys, size, |_| ());
     }
 
     fn free_run(&mut self, phys: u64, count: u64) {
         match count {
-            1 => self.free(phys, PageSize::Small),
-            _ => _ = self.release_run(phys, count),
+            1 => drop_ref(phys, PageSize::Small, |_| ()),
+            _ => self.release_run(phys, count, |_, _| ()),
         }
     }
 
-    fn release_run(&mut self, phys: u64, count: u64) -> (u64, u64) {
+    fn release_run(&mut self, phys: u64, count: u64, back: impl FnOnce(u64, u64)) {
         if count == 1 {
-            return drop_ref(phys, PageSize::Small).map_or((0, 0), |freed| (1, freed));
+            return drop_ref(phys, PageSize::Small, |freed| match freed {
+                Some(freed) => back(1, freed),
+                None => back(0, 0),
+            });
         }
         let _p = cost::scope(Part::Frames);
         let (last, kept, kept_last) = SHARED.with(|s| s.drop_run(phys, count as usize));
-        (count - kept, free_parts(phys, last) - kept_last)
+        free_parts(phys, last, |freed| back(count - kept, freed - kept_last));
     }
 
     fn is_kept(&self, phys: u64) -> bool {
@@ -278,8 +284,9 @@ impl Frames for KernelFrames {
     /// A reference to a frame the page cache filled credits nothing, even
     /// after the cache let the frame go (design D3 of
     /// `meter-unmetered-memory`).
-    fn release(&mut self, phys: u64, size: PageSize) -> Option<u64> {
-        drop_ref(phys, size)
+    #[inline(always)]
+    fn release(&mut self, phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
+        drop_ref(phys, size, back);
     }
 
     fn share(&mut self, phys: u64, size: PageSize) {
@@ -329,11 +336,11 @@ impl Frames for KernelFrames {
 }
 
 /// Drops one reference to the frame at `phys`, and frees the frame with
-/// the last; returns how many frames it freed, or `None` if whoever gave
-/// it back is not credited for it: a frame the page cache filled, which
-/// nobody was charged for.
+/// the last; tells `back`, before anyone else can take them, how many
+/// frames it freed, or `None` if whoever gave it back is not credited for
+/// it: a frame the page cache filled, which nobody was charged for.
 #[inline(always)]
-fn drop_ref(phys: u64, size: PageSize) -> Option<u64> {
+fn drop_ref(phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
     let _p = cost::scope(Part::Frames);
     let index = (phys / FRAME_SIZE) as usize;
     // Under the lock's guard rather than in a closure, which the compiler
@@ -343,7 +350,7 @@ fn drop_ref(phys: u64, size: PageSize) -> Option<u64> {
     if size != PageSize::Small && s.wholes(phys).is_some() {
         let last = s.drop_whole(phys);
         drop(s);
-        return Some(free_parts(phys, last));
+        return free_parts(phys, last, |freed| back(Some(freed)));
     }
     let (shared, credit) = match s.extra.get_mut(index) {
         Some(extra) if *extra > 0 => {
@@ -362,18 +369,22 @@ fn drop_ref(phys: u64, size: PageSize) -> Option<u64> {
         None => (false, true),
     };
     drop(s);
-    if !shared {
-        memory::with_frames(|f| f.free_contiguous(phys, frames));
+    if shared {
+        return back(credit.then_some(0));
     }
-    credit.then_some(if shared { 0 } else { frames as u64 })
+    memory::with_frames(|f| {
+        f.free_contiguous(phys, frames);
+        back(credit.then_some(frames as u64));
+    });
 }
 
-/// Frees the frames from `phys` that `last` has a bit for. Returns how many.
+/// Frees the frames from `phys` that `last` has a bit for, and tells `back`
+/// how many before anyone else can take them.
 #[cold]
 #[inline(never)]
-fn free_parts(phys: u64, last: Bits) -> u64 {
-    let mut freed = 0;
+fn free_parts(phys: u64, last: Bits, back: impl FnOnce(u64)) {
     memory::with_frames(|f| {
+        let mut freed = 0;
         for (i, mut word) in last.into_iter().enumerate() {
             while word != 0 {
                 let from = word.trailing_zeros();
@@ -386,8 +397,8 @@ fn free_parts(phys: u64, last: Bits) -> u64 {
                 word &= !((u64::MAX >> (64 - run)) << from);
             }
         }
+        back(freed);
     });
-    freed
 }
 
 /// Whether the cell of `meter` may take `bytes` more: what its memory
@@ -406,7 +417,7 @@ pub(super) fn may_take(meter: &Meter, bytes: u64) -> bool {
 
 /// The frames of a cell, counted by its meter against its memory quota
 /// (design D1 of `add-cell-quotas`).
-pub(super) fn cell_frames(meter: &Meter) -> Metered<'_, KernelFrames> {
+pub fn cell_frames(meter: &Meter) -> Metered<'_, KernelFrames> {
     Metered {
         frames: KernelFrames,
         meter,
