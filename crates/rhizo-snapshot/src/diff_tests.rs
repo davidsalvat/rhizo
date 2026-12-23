@@ -510,20 +510,7 @@ fn a_large_page_wiped_in_part_keeps_the_rest<F: EntryFormat>() {
     for (s, e) in wiped {
         wx.wipe(BIG + s * 0x1000, BIG + e * 0x1000).unwrap();
     }
-    let mut snap = Snapshot::capture::<F>(
-        Machine::Aarch64,
-        &c,
-        &[],
-        &wx,
-        &Fs::new(),
-        &[],
-        &Handles::default(),
-        0,
-        &mut mem,
-        &mut frames,
-        |_, _| {},
-        false,
-    );
+    let mut snap = capture_with::<F>(&c, &wx, &mut mem, &mut frames);
     let copy = PageTable::<F>::from_root(restored::<F>(&mut snap, &mut mem, &mut frames).root);
     for (i, &at) in (0u64..).zip(&parts) {
         let mut seen = [9; 4];
