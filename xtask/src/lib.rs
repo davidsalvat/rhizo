@@ -1052,9 +1052,10 @@ fn verify(vmm: Vmm, check: Check, reproduce: &str, run: &VmRun) -> Result {
     }
 }
 
-/// Validates `.github/workflows` with actionlint when it is installed.
+/// Validates `.github/workflows` with actionlint when it is installed, or
+/// with the pinned one when `RHIZO_ACTIONLINT` is set.
 fn check_workflows() -> Result {
-    let status = Command::new("actionlint")
+    let status = Command::new(tools::actionlint()?)
         .current_dir(workspace_root())
         .stdout(report::child_stdout())
         .status();
