@@ -439,6 +439,17 @@ fn places(sub: &[u32], policies: &[Arc<Policy>]) -> Result<Vec<(u32, u32)>, Erro
 /// is, or as a [`Change`] would leave it ([`After`]). A walk is compiled
 /// for each, so the tree as it is pays nothing for the other.
 pub(crate) trait Shape<'a>: Copy {
+    /// The tree as it is.
+    fn tree(self) -> &'a Tree;
+    /// Cell `x`'s place among the tree's nodes, below
+    /// [`places`](Self::places): a key for marks kept by cell.
+    fn place(self, x: u32) -> usize {
+        self.tree().index(x).expect("a cell of the tree")
+    }
+    /// How many places the tree's nodes take.
+    fn places(self) -> usize {
+        self.tree().nodes.len()
+    }
     /// Cell `x`'s parent ([`HOST`] for a root).
     fn parent(self, x: u32) -> u32;
     /// Cell `x`'s children.
@@ -450,6 +461,10 @@ pub(crate) trait Shape<'a>: Copy {
 }
 
 impl<'a> Shape<'a> for &'a Tree {
+    fn tree(self) -> &'a Tree {
+        self
+    }
+
     fn parent(self, x: u32) -> u32 {
         self.node(x).parent
     }
@@ -501,6 +516,10 @@ impl<'a> After<'a> {
 }
 
 impl<'a> Shape<'a> for After<'a> {
+    fn tree(self) -> &'a Tree {
+        self.tree
+    }
+
     fn parent(self, x: u32) -> u32 {
         match self.moved() {
             Some((top, to)) if top == x => to,
