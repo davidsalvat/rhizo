@@ -835,6 +835,7 @@ pub(crate) fn pidfd_send_signal<F, M, T, A: Frames, S: Services>(
         target,
         tid: 0,
         sig,
+        domain: cell.domain,
         info,
     };
     if cx.net.notify(notice) { 0 } else { -EAGAIN }
@@ -1854,6 +1855,7 @@ mod tests {
             target: 7,
             tid: 0,
             sig: SIGTERM,
+            domain: w.cell.domain,
             info: Info {
                 code: SI_USER,
                 pid: 0,
