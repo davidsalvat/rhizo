@@ -59,14 +59,15 @@ use alloc::vec::Vec;
 /// lockfiles cells ask for modules with, design D5; and a CPU profile in
 /// the same byte at the end of `run`, design D6 of `add-cpu-profile`; 7:
 /// tracked and diff saves, design D5 of `diff-save`; 8: lists in parts,
-/// design D1 of `list-in-parts`).
-pub const VERSION: u8 = 8;
+/// design D1 of `list-in-parts`; 9: `unwatch`, design D1 of
+/// `end-watches`).
+pub const VERSION: u8 = 9;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u8 = 7;
+pub const PREVIOUS: u8 = 8;
 /// The version that brought `unwatch` (change `end-watches`): a kernel
 /// of an older one keeps a watch until its cell ends.
-pub const UNWATCH_VERSION: u8 = 7;
+pub const UNWATCH_VERSION: u8 = 9;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.
@@ -1390,7 +1391,7 @@ impl Request {
     /// [`PREVIOUS`]); [`Error::Version`] if that version cannot say it
     /// (a listing in parts).
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
-        let v8 = match version {
+        let current = match version {
             VERSION => true,
             PREVIOUS => false,
             _ => return Err(Error::Version),
@@ -1583,7 +1584,6 @@ impl Request {
                 w.u32(*root).u8(inner[3]).bytes(&inner[HEADER_LEN..]);
                 kind::SCOPED
             }
-            Request::From { .. } if !v8 => return Err(Error::Version),
             Request::From { from, request } => {
                 // Another than a list is written, and refused when read.
                 let inner = request.encode_as(version, 0)?;
@@ -1632,7 +1632,7 @@ impl Request {
             }
             Request::ModuleRequests => kind::MODULE_REQUESTS,
             Request::Unwatch { id, cells } => {
-                if !v7 {
+                if !current {
                     return Err(Error::Version);
                 }
                 w.u32(*id).list(cells, |w, c| {
@@ -1647,13 +1647,13 @@ impl Request {
     /// The request a frame carries, in its version ([`VERSION`] or
     /// [`PREVIOUS`]).
     pub fn decode(frame: &Frame) -> Result<Self, Error> {
-        let v8 = match frame.version {
+        let current = match frame.version {
             VERSION => true,
             PREVIOUS => false,
             _ => return Err(Error::Version),
         };
         let mut r = Reader(&frame.payload);
-        let request = Self::read(frame.kind, &mut r, v8, true)?;
+        let request = Self::read(frame.kind, &mut r, current, true)?;
         r.end()?;
         Ok(request)
     }
@@ -1692,7 +1692,7 @@ impl Request {
     }
 
     /// The request of `kind` in `r`; `outer`: it may be a scoped one.
-    fn read(kind: u8, r: &mut Reader<'_>, v8: bool, outer: bool) -> Result<Self, Error> {
+    fn read(kind: u8, r: &mut Reader<'_>, current: bool, outer: bool) -> Result<Self, Error> {
         let tree = Reader::flag;
         let request = match kind {
             kind::RUN => Request::Run(Self::read_run(r)?),
@@ -1859,7 +1859,7 @@ impl Request {
                 let kind = r.u8()?;
                 let payload = r.bytes()?;
                 let mut inner = Reader(&payload);
-                let request = Self::read(kind, &mut inner, v8, false)?;
+                let request = Self::read(kind, &mut inner, current, false)?;
                 inner.end()?;
                 Request::Scoped {
                     root,
@@ -1867,7 +1867,7 @@ impl Request {
                 }
             }
             kind::SCOPED => return Err(Error::Malformed), // nested
-            kind::FROM if v8 => {
+            kind::FROM => {
                 let from = r.u32()?;
                 let kind = r.u8()?;
                 if !matches!(kind, kind::LIST | kind::GRANTS | kind::APPROVALS) {
@@ -1875,7 +1875,7 @@ impl Request {
                 }
                 let payload = r.bytes()?;
                 let mut inner = Reader(&payload);
-                let request = Self::read(kind, &mut inner, v8, false)?;
+                let request = Self::read(kind, &mut inner, current, false)?;
                 inner.end()?;
                 Request::From {
                     from,
@@ -1928,7 +1928,7 @@ impl Request {
                 kill: r.flag()?,
             },
             kind::MODULE_REQUESTS => Request::ModuleRequests,
-            kind::UNWATCH if v7 => Request::Unwatch {
+            kind::UNWATCH if current => Request::Unwatch {
                 id: r.u32()?,
                 cells: r.list(Reader::u32)?,
             },
@@ -2193,7 +2193,6 @@ impl Body {
                     });
                 });
             }
-            // Version 7 has none: its decoder refuses the tag.
             Body::Part {
                 next,
                 end,
@@ -2411,8 +2410,7 @@ impl Message {
     /// of any version (so that the host can name a kernel it does not
     /// speak), anything else in [`VERSION`] or [`PREVIOUS`].
     pub fn decode(frame: &Frame) -> Result<Self, Error> {
-        let v8 = frame.version == VERSION;
-        if !v8
+        if frame.version != VERSION
             && frame.version != PREVIOUS
             && frame.kind != kind::HELLO
             && frame.kind != kind::FAILED
@@ -2424,7 +2422,7 @@ impl Message {
             kind::HELLO => Message::Hello { version: r.u8()? },
             kind::DONE => {
                 let ns = r.u64()?;
-                let body = Body::read(&mut r, v8)?;
+                let body = Body::read(&mut r, true)?;
                 Message::Done { ns, body }
             }
             kind::FAILED => Message::Failed {

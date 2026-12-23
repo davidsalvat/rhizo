@@ -225,7 +225,10 @@ fn only_lists_come_in_parts() {
     for list in [Request::List, Request::Grants(4), Request::Approvals] {
         for ok in [from(list.clone()), scoped(from(list))] {
             assert_eq!(read(ok.clone()), Ok(ok.clone()));
-            assert_eq!(ok.encode_as(PREVIOUS, 1), Err(Error::Version));
+            // Version 8, which brought them, is the one before.
+            let mut previous = ok.encode(1);
+            previous[2] = PREVIOUS;
+            assert_eq!(ok.encode_as(PREVIOUS, 1), Ok(previous));
         }
     }
     for wrong in [
