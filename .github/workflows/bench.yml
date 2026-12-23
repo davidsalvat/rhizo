@@ -42,6 +42,7 @@ jobs:
             objdump -d --no-show-raw-insn k-tables > d.txt
             python3 -I tools-probe/direct_calls.py k-tables d.txt k-notables && chmod +x k-notables
             build retpoline "$base$sep-Cjump-tables=no$sep-Ctarget-feature=+retpoline"
+            for k in today direct notables retpoline; do echo "INDIRECT $k $(objdump -d --no-show-raw-insn k-$k | grep -cE '(call|jmp) +\*')"; done
             for round in 1 2 3; do
               for k in today direct notables retpoline; do
                 echo "KERNEL $k round=$round"

@@ -35,10 +35,7 @@ pub fn bench(console: &mut impl Console) {
     use core::fmt::Write;
     #[cfg(feature = "profile")]
     return profiled(console);
-    if true {
-        probe::run(console);
-        return;
-    }
+    probe::run(console);
     // The Node.js kernel measures Node.js only (its VM has the memory).
     if cfg!(feature = "node") {
         let _ = match node(false) {
