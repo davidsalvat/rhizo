@@ -446,14 +446,34 @@ pub fn unmap_page(virt: u64) -> Result<u64, UnmapError> {
         .map(|(phys, _)| phys)
 }
 
+/// Bytes [`spare`] found and their caller has not yet said it took:
+/// added under the frames lock.
+#[cfg(feature = "cells")]
+static SPARED: AtomicU64 = AtomicU64::new(0);
+
 /// Whether the kernel has `bytes` for what it can do without (what cells
 /// print), leaving one part in `parts` of its reserve for allocations that
-/// cannot fail, and all that is set aside for reserved domains.
+/// cannot fail, and all that is set aside for reserved domains. If so they
+/// count as taken, so that CPUs asking at once never get more together,
+/// until the caller, having taken them or not, calls [`spared`].
 #[cfg(feature = "cells")]
 pub fn spare(bytes: u64, parts: usize) -> bool {
     with_frames(|f| {
         let kept = (reserve_frames(f) / parts) as u64 + RESERVE.frames();
-        f.free_frames() as u64 >= kept + bytes.div_ceil(FRAME_SIZE)
+        let asked = SPARED.load(Ordering::Relaxed) + bytes.next_multiple_of(FRAME_SIZE);
+        let fits = f.free_frames() as u64 >= kept + asked / FRAME_SIZE;
+        if fits {
+            SPARED.store(asked, Ordering::Relaxed);
+        }
+        fits
     })
     .unwrap_or(false)
+}
+
+/// The `bytes` [`spare`] found are taken from the free frames now, or not
+/// needed. (Whoever sees them gone from [`SPARED`] under the frames lock
+/// sees the frames gone too: they were taken under that lock before.)
+#[cfg(feature = "cells")]
+pub fn spared(bytes: u64) {
+    SPARED.fetch_sub(bytes.next_multiple_of(FRAME_SIZE), Ordering::Relaxed);
 }

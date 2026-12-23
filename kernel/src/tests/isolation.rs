@@ -13,6 +13,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(fresh_memory_never_holds_another_cells_data, 32),
     ktest_case!(names_cannot_fill_kernel_memory, 91),
     ktest_case!(output_cannot_fill_kernel_memory),
+    ktest_case!(growths_at_once_share_what_is_spare),
     ktest_case!(shared_read_only_pages_stay_shared_after_mprotect),
 ];
 
@@ -242,6 +243,7 @@ fn output_cannot_fill_kernel_memory() {
     // What the last refused growths left of the loud cells' half.
     let mut rest = Vec::new();
     while memory::spare(FRAME_SIZE, 2) {
+        memory::spared(FRAME_SIZE);
         rest.push(Vec::<u8>::with_capacity(FRAME_SIZE as usize));
     }
     assert!(host.wake(quiet));
@@ -250,4 +252,16 @@ fn output_cannot_fill_kernel_memory() {
         ended(&host, quiet),
         (Ending::Exit(0), "filled\nchecked\n".into())
     );
+}
+
+/// Two captures that grow at once, each to two thirds of the memory to
+/// spare: the second is refused until the first has taken its part, or
+/// given it up.
+fn growths_at_once_share_what_is_spare() {
+    let part = (memory::free_bytes() - (8 << 20)) / 3 * 2;
+    assert!(memory::spare(part, 2), "the first");
+    assert!(!memory::spare(part, 2), "the second meanwhile");
+    memory::spared(part);
+    assert!(memory::spare(part, 2), "the second after it");
+    memory::spared(part);
 }

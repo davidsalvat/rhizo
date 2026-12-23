@@ -15,7 +15,8 @@ that grows, then ends the kernel. No limit has to be raised for it.
   kernel's reserve stays free, and the first 4 KiB only while a quarter
   does. What is set aside for reserved domains is not used for it.
 - Output that does not fit is dropped as output past 1 MiB is today: the
-  cell's call succeeds, and nothing marks the loss.
+  cell's call succeeds, and nothing marks the loss. Telling the host of
+  both losses needs the control protocol: issue #503.
 
 ## Who loses output
 

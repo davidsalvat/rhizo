@@ -10,10 +10,18 @@ const CAPTURE_MAX: usize = 1 << 20;
 /// rest: a cell that prints little is heard beside cells that print much.
 const CAPTURE_SMALL: usize = 4 << 10;
 
-/// Whether the kernel has memory to spare for a capture of `size` bytes.
+/// Makes room for `n` more bytes in `capture`, if the kernel has memory to
+/// spare for it.
 #[cold]
-fn may_capture(size: usize) -> bool {
-    memory::spare(size as u64, if size <= CAPTURE_SMALL { 4 } else { 2 })
+fn grow(capture: &mut Vec<u8>, n: usize) -> bool {
+    let size = (capture.len() + n).max(2 * capture.capacity());
+    let parts = if size <= CAPTURE_SMALL { 4 } else { 2 };
+    if !memory::spare(size as u64, parts) {
+        return false;
+    }
+    let grown = capture.try_reserve(n).is_ok();
+    memory::spared(size as u64);
+    grown
 }
 
 /// Console output of a cell: echoed to the console and/or copied into
@@ -37,9 +45,7 @@ impl Console for KernelServices<'_> {
         // allocation that could fail (and panic); the rest is dropped.
         if let Some(capture) = self.capture.as_deref_mut() {
             let n = bytes.len().min(CAPTURE_MAX.saturating_sub(capture.len()));
-            let (len, room) = (capture.len() + n, capture.capacity());
-            let fits = len <= room || may_capture(len.max(2 * room));
-            if fits && capture.try_reserve(n).is_ok() {
+            if n <= capture.capacity() - capture.len() || grow(capture, n) {
                 capture.extend_from_slice(&bytes[..n]);
             }
         }
