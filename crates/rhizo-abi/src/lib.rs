@@ -785,19 +785,28 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
         mut op: impl FnMut(&mut Self) -> rhizo_fs::Result<R>,
     ) -> rhizo_fs::Result<R> {
         let mut given = false;
-        // One call of `op` in the code, so that it is inlined.
+        // One call of `op` in the code, so that it is inlined, and its
+        // success looked at first: most calls copy nothing.
         loop {
             match op(self) {
+                Ok(done) if !given => return Ok(done),
                 Err(rhizo_fs::Error::NoMemory) if !given && self.give_copies() => given = true,
                 done => {
                     if given {
-                        self.fs.end_grant();
-                        self.services.release();
+                        self.end_copies();
                     }
                     return done;
                 }
             }
         }
+    }
+
+    /// What [`give_copies`](Self::give_copies) held and gave is over.
+    #[cold]
+    #[inline(never)]
+    fn end_copies(&mut self) {
+        self.fs.end_grant();
+        self.services.release();
     }
 
     /// Holds and counts what the last operation would copy, for its next
