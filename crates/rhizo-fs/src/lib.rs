@@ -36,7 +36,7 @@ pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
 pub use rhizo::{Kept, Place};
 use store::commit::Stored;
 use view::Route;
-pub use view::{Lock, Parked, Subtree, Volume};
+pub use view::{Lock, Parked, Subtree, Tree, Volume};
 
 /// Inode number (index in the inode table).
 pub type Ino = u32;

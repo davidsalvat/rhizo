@@ -96,7 +96,7 @@ pub use files::*;
 use fp::*;
 use frames::*;
 #[cfg(feature = "ktest")]
-pub use frames::{shared_runs_agree, split_a_page_alone};
+pub use frames::{cell_frames, shared_runs_agree, split_a_page_alone};
 use gang::*;
 use handles::*;
 pub use host::*;

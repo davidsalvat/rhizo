@@ -9,6 +9,7 @@
 
 use crate::FRAME_SIZE;
 use crate::paging::{EntryFormat, MapError, PageFlags, PageSize, PageTable};
+use core::sync::atomic::{AtomicU64, Ordering};
 use rhizo_hal::{PhysicalMemory, Tlb};
 
 mod park;
@@ -22,16 +23,20 @@ pub trait Frames {
     /// 512 contiguous frames aligned to 2 MiB (contents undefined), with one
     /// reference.
     fn alloc_large(&mut self) -> Option<u64>;
-    /// [`alloc`](Self::alloc) for a cell whose memory limit set the frame
-    /// aside (design D4 of `add-cell-hierarchy`): an allocator that keeps
-    /// a reserve of its own may serve it from that reserve, since the
-    /// frame is the cell's whatever the kernel itself took meanwhile.
-    fn alloc_set_aside(&mut self) -> Option<u64> {
-        self.alloc()
-    }
-    /// [`alloc_large`](Self::alloc_large), as [`alloc_set_aside`](Self::alloc_set_aside).
-    fn alloc_large_set_aside(&mut self) -> Option<u64> {
-        self.alloc_large()
+    /// [`alloc`](Self::alloc) or [`alloc_large`](Self::alloc_large) for a
+    /// cell whose memory limit set the frames aside in `aside`, which they
+    /// leave as they are taken: an allocator several CPUs use does both in
+    /// one step, so that no other takes them for free (design D5 of
+    /// `count-inherited-memory`). One that keeps a reserve of its own may
+    /// serve them from it, since they are the cell's whatever the kernel
+    /// itself took meanwhile (design D4 of `add-cell-hierarchy`).
+    fn alloc_set_aside(&mut self, size: PageSize, aside: &AtomicU64) -> Option<u64> {
+        let phys = match size {
+            PageSize::Small => self.alloc(),
+            _ => self.alloc_large(),
+        }?;
+        aside.fetch_sub(size.bytes() / FRAME_SIZE, Ordering::Relaxed);
+        Some(phys)
     }
     /// Drops one reference to a page obtained from `alloc` (`Small`) or
     /// `alloc_large` (`Large`); the page is freed with the last one.
@@ -73,21 +78,28 @@ pub trait Frames {
         self.share(phys, size);
         true
     }
-    /// [`free`](Self::free), and how many frames that freed, or `None` if
-    /// the reference was not counted for whoever these frames are for: one
-    /// to a page [kept](Self::is_kept) for nobody.
-    fn release(&mut self, phys: u64, size: PageSize) -> Option<u64> {
+    /// [`free`](Self::free), telling `back` how many frames that freed, or
+    /// `None` if the reference was not counted for whoever these frames are
+    /// for: one to a page [kept](Self::is_kept) for nobody. An allocator
+    /// several CPUs use calls `back` in the step that frees them, which may
+    /// then set them aside before any other takes them.
+    fn release(&mut self, phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
         let last = !self.is_shared(phys, size);
         self.free(phys, size);
-        Some(if last { size.bytes() / FRAME_SIZE } else { 0 })
+        back(Some(if last { size.bytes() / FRAME_SIZE } else { 0 }));
     }
-    /// [`free_run`](Self::free_run), and how many of the references given
-    /// back were counted, and how many frames those freed, as
-    /// [`release`](Self::release) says.
-    fn release_run(&mut self, phys: u64, count: u64) -> (u64, u64) {
-        (0..count)
-            .filter_map(|i| self.release(phys + i * FRAME_SIZE, PageSize::Small))
-            .fold((0, 0), |(n, freed), f| (n + 1, freed + f))
+    /// [`free_run`](Self::free_run), telling `back` how many of the
+    /// references given back were counted, and how many frames those freed,
+    /// as [`release`](Self::release) does.
+    fn release_run(&mut self, phys: u64, count: u64, back: impl FnOnce(u64, u64)) {
+        let (mut counted, mut freed) = (0, 0);
+        for i in 0..count {
+            self.release(phys + i * FRAME_SIZE, PageSize::Small, |f| {
+                counted += u64::from(f.is_some());
+                freed += f.unwrap_or(0);
+            });
+        }
+        back(counted, freed);
     }
     /// Whether the page or table at `phys` is one the kernel keeps for
     /// itself, which no cell that maps it is charged for (a page of its

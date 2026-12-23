@@ -606,14 +606,14 @@ pub mod testing {
             (0..count).any(|i| self.is_shared(phys + i * FRAME_SIZE, PageSize::Small))
         }
 
-        fn release(&mut self, phys: u64, size: PageSize) -> Option<u64> {
+        fn release(&mut self, phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
             let shared = self.is_shared(phys, size);
             self.free(phys, size);
-            match shared {
+            back(match shared {
                 true if self.kept.contains(&phys) => None,
                 true => Some(0),
                 false => Some(size.bytes() / FRAME_SIZE),
-            }
+            });
         }
 
         fn is_kept(&self, phys: u64) -> bool {

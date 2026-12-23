@@ -33,6 +33,8 @@
 // - `kept`: blocks SIGUSR1 and sends it to itself, prints `ready`, waits
 //   for the file `/go`, then prints its pid, its thread's id, and whether
 //   SIGUSR1 is still blocked and pending (the host placed it meanwhile).
+// - `nap`: blocks SIGUSR1, prints `ready`, sleeps 100 ms, then prints
+//   whether SIGUSR1 is pending.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -271,7 +273,23 @@ static int kept(void) {
     return 0;
 }
 
+static int nap(void) {
+    sigset_t usr1, pending;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &usr1, NULL);
+    printf("ready\n");
+    fflush(stdout);
+    usleep(100000);
+    sigpending(&pending);
+    printf("pending %d\n", sigismember(&pending, SIGUSR1));
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "nap") == 0) {
+        return nap();
+    }
     if (argc > 1 && strcmp(argv[1], "kept") == 0) {
         return kept();
     }

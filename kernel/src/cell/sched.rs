@@ -533,6 +533,7 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
             });
         }
         release_sockets(&live.fs, live.cell.id, ending != Ending::Suspended);
+        signals::forget_kept(live.cell.id);
         let finished = Finished {
             id: live.cell.id,
             ending,

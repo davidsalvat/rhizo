@@ -136,19 +136,17 @@ pub(super) fn grow_stack(
 /// frame or table it was charged for by its own, so the meter stays as it
 /// is (design D1 of `add-cell-quotas`), but nobody was charged for a page
 /// of the page cache: its copy counts for the cell, and is refused at the
-/// cell's limit. With `ASIDE`, a frame may be one the cell's limit set
-/// aside: only for a copy that counts. A frame that replaces nothing, the
-/// table of a clean 2 MiB page split on its first write (design D1 of
-/// `smaller-diffs`), counts for the cell as any frame it takes, and
-/// credits it when given back.
-struct CopyFrames<'a, const ASIDE: bool> {
+/// cell's limit. A frame that replaces nothing, the table of a clean 2 MiB
+/// page split on its first write (design D1 of `smaller-diffs`), counts
+/// for the cell as any frame it takes, and credits it when given back.
+struct CopyFrames<'a> {
     meter: &'a Meter,
     pt: &'a PageTable<Format>,
     /// The address written.
     addr: u64,
 }
 
-impl<const ASIDE: bool> CopyFrames<'_, ASIDE> {
+impl CopyFrames<'_> {
     /// Whether the page written is the page cache's.
     #[cold]
     #[inline(never)]
@@ -163,13 +161,16 @@ impl<const ASIDE: bool> CopyFrames<'_, ASIDE> {
     /// cache, which nobody was charged for, replaced by a copy that is.
     #[inline(always)]
     fn give_back(&mut self, phys: u64, size: PageSize) {
-        if KernelFrames.release(phys, size).is_none() {
-            self.meter.set_used(self.meter.used() + 1);
-        }
+        let meter = self.meter;
+        KernelFrames.release(phys, size, |freed| {
+            if freed.is_none() {
+                meter.set_used(meter.used() + 1);
+            }
+        });
     }
 }
 
-impl<const ASIDE: bool> Frames for CopyFrames<'_, ASIDE> {
+impl Frames for CopyFrames<'_> {
     fn alloc(&mut self) -> Option<u64> {
         cell_frames(self.meter).alloc()
     }
@@ -182,10 +183,7 @@ impl<const ASIDE: bool> Frames for CopyFrames<'_, ASIDE> {
         if self.meter.used() >= self.meter.limit() && self.copies_kept() {
             return None;
         }
-        match ASIDE {
-            true => KernelFrames.alloc_set_aside(),
-            false => KernelFrames.alloc(),
-        }
+        KernelFrames.alloc()
     }
 
     /// Only `promote`'s page, which replaces the parts it copies.
@@ -213,8 +211,10 @@ impl<const ASIDE: bool> Frames for CopyFrames<'_, ASIDE> {
     }
 
     fn free_run(&mut self, phys: u64, count: u64) {
-        let (counted, _) = KernelFrames.release_run(phys, count);
-        self.meter.set_used(self.meter.used() + count - counted);
+        let meter = self.meter;
+        KernelFrames.release_run(phys, count, |counted, _| {
+            meter.set_used(meter.used() + count - counted);
+        });
     }
 
     #[inline(always)]
@@ -249,7 +249,7 @@ pub(super) fn resolve_write(
 ) -> bool {
     let _p = cost::scope(Part::Cow);
     let shrank = core::mem::replace(&mut tlb.shrank, false);
-    let mut frames = CopyFrames::<false> { meter, pt, addr };
+    let mut frames = CopyFrames { meter, pt, addr };
     let resolved = pt.resolve_write(&mut DirectMap, &mut frames, tlb, addr) == Ok(true)
         || copy_set_aside(pt, tlb, meter, addr);
     // A copied page was flushed between its two entries: once is enough.
@@ -267,13 +267,12 @@ pub(super) fn resolve_write(
 #[cold]
 #[inline(never)]
 fn copy_set_aside(pt: &PageTable<Format>, tlb: &mut CellTlb<'_>, meter: &Meter, addr: u64) -> bool {
-    let mut frames = CopyFrames::<true> { meter, pt, addr };
     meter.limit() < Quota::NONE.frames()
-        && frames.copies_kept()
+        && CopyFrames { meter, pt, addr }.copies_kept()
         && pt
             .unshare_path(&mut DirectMap, &mut KernelFrames, tlb, addr)
             .is_ok()
-        && pt.resolve_write(&mut DirectMap, &mut frames, tlb, addr) == Ok(true)
+        && pt.resolve_write(&mut DirectMap, &mut cell_frames(meter), tlb, addr) == Ok(true)
 }
 
 /// Makes the running write-or-execute page holding `addr` writing for a
@@ -290,7 +289,7 @@ pub(super) fn resolve_write_wx(
     let _p = cost::scope(Part::Fault);
     let resolved = pt.resolve_write_wx(
         &mut DirectMap,
-        &mut CopyFrames::<false> { meter, pt, addr },
+        &mut CopyFrames { meter, pt, addr },
         tlb,
         addr,
     ) == Ok(true);
