@@ -16,6 +16,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_template_travels_as_bytes),
     ktest_case!(only_waiting_cells_are_parked),
     ktest_case!(a_parked_cell_wakes_on_its_deadline),
+    ktest_case!(parking_leaves_the_tables_it_frees),
     ktest_case!(a_parked_cell_wakes_on_its_socket),
     ktest_case!(a_parked_cell_suspends_and_resumes),
     ktest_case!(parked_cells_give_their_memory_back),
@@ -431,6 +432,38 @@ fn a_parked_cell_wakes_on_its_deadline() {
     host.run(|h| h.finished(parked).is_some() && h.finished(live).is_some());
     assert_eq!(ended(&host, parked), (Ending::Exit(0), "slept ok\n".into()));
     assert_eq!(ended(&host, parked), ended(&host, live));
+}
+
+/// Parking frees a cell's tables only once this CPU has left them: a cell
+/// that just ran here is parked, then every frame cells may take, its
+/// tables' frames among them, is taken and zeroed, which also walks the
+/// kernel's mappings of all of them. On tables still loaded, a kernel
+/// translation missed from then on would read the zeroed root and fault.
+/// The cell then wakes and ends as a live one. Without KPTI, as most CPUs
+/// run: with it, the kernel runs on its own tables on x86_64.
+fn parking_leaves_the_tables_it_frees() {
+    arch::user::set_kpti(false);
+    let before = memory_balance();
+    let mut host = Host::new();
+    let id = spawn(&mut host, "sleeper", &[b"50"]);
+    park_when_waiting(&mut host, id);
+    let mut held = u64::MAX;
+    while memory::cells_may_take(FRAME_SIZE) {
+        let frame = memory::alloc_for_cell(1).expect("a frame");
+        DirectMap.zero_frame(frame);
+        DirectMap.write_u64(frame, held);
+        held = frame;
+    }
+    while held != u64::MAX {
+        let next = DirectMap.read_u64(held);
+        memory::with_frames(|f| f.free_contiguous(held, 1));
+        held = next;
+    }
+    host.run(|h| h.finished(id).is_some());
+    assert_eq!(ended(&host, id), (Ending::Exit(0), "slept ok\n".into()));
+    drop(host);
+    arch::user::set_kpti(true);
+    assert_eq!(memory_balance(), before, "every frame back");
 }
 
 /// Spec `snapshots`, "Parked cells wake as live ones", socket: a server
