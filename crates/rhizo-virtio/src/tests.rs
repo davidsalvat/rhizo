@@ -540,3 +540,20 @@ fn firecracker_gets_enough_receive_buffers() {
     }
     assert_eq!(got, sent, "every frame delivered is received");
 }
+
+#[test]
+fn a_descriptor_given_back_twice_is_free_once() {
+    let (card, dev) = card(Device::new());
+    let mut card = card.unwrap();
+    assert!(card.send(b"one"));
+    {
+        let mut d = dev.borrow_mut();
+        let q = d.queues[1];
+        let id = d.read16(q.avail + 4 + u64::from(q.next - 1) * 2);
+        d.give_back(1, id, 0);
+        // No notifications: what is sent from here on stays in the queue.
+        d.mem.write_bytes(q.used, &USED_F_NO_NOTIFY.to_le_bytes());
+    }
+    let queued = (0..=QUEUE_SIZE).take_while(|_| card.send(b"next")).count();
+    assert_eq!(queued, usize::from(QUEUE_SIZE), "one frame per buffer");
+}
