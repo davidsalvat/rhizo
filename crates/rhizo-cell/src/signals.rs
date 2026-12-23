@@ -8,6 +8,7 @@
 //! `sigset_t`.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 /// Number of signals.
@@ -397,9 +398,14 @@ impl Signals {
     }
 }
 
-/// Most notices between cells waiting for the host in all (design D8;
-/// `EAGAIN` past it).
-pub const NOTICES_MAX: usize = 4096;
+/// Most notices one domain's cells may have waiting for the host at once
+/// (design D8; `EAGAIN` past it): one domain never uses up another's room.
+pub const DOMAIN_NOTICES_MAX: usize = 1024;
+
+/// Most notices naming a thread, or carrying a real-time signal, waiting
+/// or held per target (design D8): their thread numbers come from the
+/// sender, so they do not coalesce away.
+pub const DIRECTED_MAX: usize = RT_QUEUED_MAX;
 
 /// A signal one cell sent another, waiting for the host to post it into
 /// the target's record (design D8).
@@ -410,13 +416,30 @@ pub struct Notice {
     /// The thread it was sent to, 0 for the cell.
     pub tid: u32,
     pub sig: u8,
+    /// The sender's domain, which the table's room is shared by.
+    pub domain: u32,
     pub info: Info,
 }
 
-/// The notices between cells waiting for the host, bounded (design D8):
-/// a standard signal already waiting for the same target and thread
-/// coalesces with it, at most [`RT_QUEUED_MAX`] real-time ones wait per
-/// target and at most [`NOTICES_MAX`] in all.
+impl Notice {
+    /// Whether it names a thread or carries a real-time signal: bounded
+    /// per target rather than coalesced away.
+    fn directed(&self) -> bool {
+        self.tid != 0 || realtime(self.sig)
+    }
+
+    /// Whether `self` and `n` are the same standard signal for the same
+    /// target and thread, which coalesce.
+    fn same(&self, n: &Notice) -> bool {
+        !realtime(n.sig) && (self.target, self.tid, self.sig) == (n.target, n.tid, n.sig)
+    }
+}
+
+/// The notices between cells waiting for the host, bounded (design D8): a
+/// standard signal already waiting for the same target and thread
+/// coalesces with it, at most [`DIRECTED_MAX`] naming a thread or
+/// real-time wait per target, and at most [`DOMAIN_NOTICES_MAX`] per
+/// sending domain.
 #[derive(Debug, Default)]
 pub struct Notices(Vec<Notice>);
 
@@ -427,26 +450,20 @@ impl Notices {
 
     /// Files `n`; `Err(Full::Queue)` past a bound.
     pub fn push(&mut self, n: Notice) -> Result<(), Full> {
-        let same_target = |m: &&Notice| m.target == n.target;
-        if realtime(n.sig) {
-            let queued = self
-                .0
-                .iter()
-                .filter(same_target)
-                .filter(|m| realtime(m.sig))
-                .count();
-            if queued >= RT_QUEUED_MAX {
-                return Err(Full::Queue);
-            }
-        } else if let Some(m) = self
-            .0
-            .iter_mut()
-            .find(|m| m.target == n.target && m.tid == n.tid && m.sig == n.sig)
-        {
+        if let Some(m) = self.0.iter_mut().find(|m| m.same(&n)) {
             m.info = n.info;
             return Ok(());
         }
-        if self.0.len() >= NOTICES_MAX {
+        let directed = || {
+            self.0
+                .iter()
+                .filter(|m| m.target == n.target && m.directed())
+                .count()
+        };
+        if n.directed() && directed() >= DIRECTED_MAX {
+            return Err(Full::Queue);
+        }
+        if self.0.iter().filter(|m| m.domain == n.domain).count() >= DOMAIN_NOTICES_MAX {
             return Err(Full::Queue);
         }
         self.0.push(n);
@@ -456,6 +473,46 @@ impl Notices {
     /// Every notice waiting, oldest first; none wait after.
     pub fn take(&mut self) -> Vec<Notice> {
         core::mem::take(&mut self.0)
+    }
+}
+
+/// Standard signals sent to suspended cells, each held for its target's
+/// resume (design D8): per target, those to the cell coalesce by signal
+/// (at most 31) and at most [`DIRECTED_MAX`] naming a thread, coalesced by
+/// thread and signal, the next ones dropped as real-time ones are.
+#[derive(Debug, Default)]
+pub struct Held(BTreeMap<u32, Vec<Notice>>);
+
+impl Held {
+    pub const fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Holds `n` for its target; `false` if it is dropped (real-time, or
+    /// past the bound of those naming a thread).
+    pub fn hold(&mut self, n: Notice) -> bool {
+        if realtime(n.sig) {
+            return false;
+        }
+        let held = self.0.entry(n.target).or_default();
+        if let Some(m) = held.iter_mut().find(|m| m.same(&n)) {
+            m.info = n.info;
+            return true;
+        }
+        if n.tid != 0 && held.iter().filter(|m| m.tid != 0).count() >= DIRECTED_MAX {
+            return false;
+        }
+        held.push(n);
+        true
+    }
+
+    /// The signals held for `target`, oldest first; none are held after.
+    pub fn take(&mut self, target: u32) -> Vec<Notice> {
+        self.0.remove(&target).unwrap_or_default()
     }
 }
 
@@ -599,6 +656,7 @@ mod tests {
             target,
             tid: 0,
             sig,
+            domain: 1,
             info: from(pid),
         }
     }
@@ -619,10 +677,56 @@ mod tests {
         assert_eq!(all.len(), 2 + RT_QUEUED_MAX + 1);
         assert_eq!(all[0], notice(7, SIGUSR1, 3), "the newest information");
         assert!(n.take().is_empty());
-        for t in 0..NOTICES_MAX as u32 {
+        // Threads named by the sender: bounded per target as real-time
+        // ones are, one thread's standard signal coalescing.
+        let to = |tid| Notice {
+            tid,
+            ..notice(7, SIGTERM, 1)
+        };
+        for tid in 1..=DIRECTED_MAX as u32 {
+            n.push(to(tid)).unwrap();
+        }
+        n.push(to(1)).unwrap();
+        assert_eq!(n.push(to(10_000)), Err(Full::Queue));
+        n.push(notice(7, SIGTERM, 1)).unwrap();
+        assert_eq!(n.take().len(), DIRECTED_MAX + 1);
+    }
+
+    #[test]
+    fn signals_a_full_domain_leaves_the_others_room() {
+        let mut n = Notices::new();
+        for t in 0..DOMAIN_NOTICES_MAX as u32 {
             n.push(notice(t, SIGTERM, 1)).unwrap();
         }
         assert_eq!(n.push(notice(u32::MAX, SIGTERM, 1)), Err(Full::Queue));
+        let other = Notice {
+            domain: 2,
+            ..notice(u32::MAX, SIGTERM, 1)
+        };
+        assert_eq!(n.push(other), Ok(()), "another domain's kill");
         n.push(notice(0, SIGTERM, 2)).unwrap();
+    }
+
+    #[test]
+    fn signals_held_for_a_suspended_cell_stay_bounded() {
+        let mut h = Held::new();
+        for tid in 1..10_000 {
+            h.hold(Notice {
+                tid,
+                ..notice(7, SIGTERM, 1)
+            });
+        }
+        assert!(!h.hold(notice(7, SIGRTMIN, 1)), "real-time: dropped");
+        assert!(h.hold(notice(7, SIGTERM, 1)), "to the cell: kept");
+        assert!(h.hold(notice(7, SIGTERM, 2)), "coalesced");
+        h.hold(notice(8, SIGUSR1, 1));
+        let held = h.take(7);
+        assert_eq!(held.len(), DIRECTED_MAX + 1);
+        assert_eq!(held.last(), Some(&notice(7, SIGTERM, 2)));
+        assert!(h.take(7).is_empty());
+        assert_eq!(h.take(8), [notice(8, SIGUSR1, 1)]);
+        assert!(h.is_empty());
+        // What design D8 states: at most 31 + 64 notices of 32 bytes.
+        assert_eq!(core::mem::size_of::<Notice>(), 32);
     }
 }

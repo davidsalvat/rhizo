@@ -357,10 +357,15 @@ signal record says which call it is.
 3. **Another cell**: a notice `{target, signal, siginfo}` goes into the
    kernel's notice table (`kernel/src/cell/signals.rs`, a `Global`
    behind the sockets' lock), and the atomic `NOTICES` is set; CPU 0 is
-   woken if it idles. Standard signals coalesce: at most one notice per
-   target and signal number, so the table cannot grow by repetition.
-   Real-time signals are queued up to 64 per target, then `EAGAIN`. The
-   table holds at most 4096 notices in all (`EAGAIN` past it).
+   woken if it idles. A standard signal to the cell coalesces with one
+   already waiting for the same target and signal, so the table cannot
+   grow by repetition. Notices that name a thread or carry a real-time
+   signal do not coalesce away, since the thread numbers come from the
+   sender: at most 64 of them wait per target, then `EAGAIN`. Each
+   sending domain may have at most 1024 notices waiting (`EAGAIN` past
+   it), so one domain never uses up another's room. The table is bounded
+   by 32 KiB per domain with notices waiting (a notice is 32 bytes), and
+   the host empties it at every pass.
 4. **The host posts them** from `Host::serve_notices` (hook H1 of D10,
    see As built): for each
    notice, `with_live(target)` puts the signal into the target's record
@@ -369,9 +374,16 @@ signal record says which call it is.
    that runs it delivers it (D4, 2). A target running on another CPU is
    taken back at the end of its slice by `take_cell`, as for any host
    operation. A suspended target keeps standard signals as a pending set
-   in the host's record of it, one per thread named (0 for the cell) and
-   signal, applied at its resume. Real-time signals to a suspended
-   target are dropped, although the sender's call returned 0. `SIGKILL` waits
+   in the host's record of it (`rhizo_cell::signals::Held`), applied at
+   its resume:
+   - those to the cell coalesce by signal, at most 31;
+   - at most 64 name a thread, coalesced by thread and signal; the next
+     ones are dropped.
+   That is at most 95 notices of 32 bytes per suspended cell, 3040
+   bytes. Real-time signals to a suspended target are dropped, although
+   the sender's call returned 0. The host does not know a suspended
+   cell's threads, since its snapshot is the control kernel's, so it
+   cannot drop a thread the cell does not have before the resume. `SIGKILL` waits
    there as the others do and ends the cell at its resume: the host holds
    no snapshot to drop, the control kernel does. Once the host tells the
    control kernel (task 3.2), `SIGKILL` ends a suspended cell at once, as
@@ -705,6 +717,16 @@ Task 2.4 (decided by the coordinator):
 - A suspended target holds one standard signal per thread named and
   signal, as the notice table coalesces them: a `tgkill` to one thread
   is kept beside the same signal for another thread or for the cell.
+  Those naming a thread are at most 64 per target (D8, 4).
+- What one domain can see of another through the notice table: nothing
+  through its room, since each sending domain has its own 1024. Within
+  a target's 64 directed notices, a sender with a handle on the target
+  can fill them, and another sender to that target then gets `EAGAIN`
+  until the next pass. Only senders the target's owner gave the signal
+  right to, or its ancestors, can do that.
+- A notice filed for a cell that is then resumed names the identifier
+  the resume replaces. `resume_bound` serves the waiting notices first,
+  so they are held for it and posted after its restore, never lost.
   Real-time signals to a suspended target are dropped although `kill`
   returned 0, as the sender cannot tell a suspended cell from a running
   one (D8, the rejected refusal), and the host's pending set has no

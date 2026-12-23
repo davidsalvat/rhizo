@@ -48,17 +48,12 @@ impl Host {
 
     /// Posts `notice` into its target: a live one is taken out of the
     /// scheduler and filed again, runnable if a thread of it can run now;
-    /// a suspended one keeps it for its resume (one per thread and signal,
-    /// standard ones only); any other target is gone, and the notice with it.
+    /// a suspended one keeps it for its resume, within the bounds of
+    /// [`Held`](rhizo_cell::signals::Held); any other target is gone, and
+    /// the notice with it.
     fn post_notice(&mut self, notice: Notice) {
         if self.suspended.contains(&notice.target) {
-            let held = self
-                .held_signals
-                .iter()
-                .any(|h| (h.target, h.tid, h.sig) == (notice.target, notice.tid, notice.sig));
-            if !held && !rhizo_cell::signals::realtime(notice.sig) {
-                self.held_signals.push(notice);
-            }
+            self.held_signals.hold(notice);
         } else if let Some((mut live, wake)) = self.take_cell(notice.target) {
             let runs = post(&mut live, notice);
             self.requeue(live, if runs { None } else { wake });
@@ -70,11 +65,7 @@ impl Host {
     #[cold]
     #[inline(never)]
     pub(super) fn post_held(&mut self, origin: u32, live: &mut Live) {
-        let (held, others): (Vec<_>, _) = core::mem::take(&mut self.held_signals)
-            .into_iter()
-            .partition(|n| n.target == origin);
-        self.held_signals = others;
-        for notice in held {
+        for notice in self.held_signals.take(origin) {
             post(live, notice);
         }
     }
@@ -82,7 +73,7 @@ impl Host {
     /// Suspended cell `id` is gone: so are the signals held for it.
     pub(super) fn forget_signals(&mut self, id: u32) {
         if !self.held_signals.is_empty() {
-            self.held_signals.retain(|n| n.target != id);
+            self.held_signals.take(id);
         }
     }
 }

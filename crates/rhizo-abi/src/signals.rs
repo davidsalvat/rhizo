@@ -776,6 +776,7 @@ fn to_cell<F, M, T, A, S>(
         target,
         tid,
         sig,
+        domain: cell.domain,
         info: from(cell, code),
     };
     if cx.net.notify(notice) { 0 } else { -EAGAIN }
@@ -1717,6 +1718,7 @@ mod tests {
             target: 6,
             tid: 0,
             sig: SIGTERM,
+            domain: w.cell.domain,
             info: Info {
                 code: SI_USER,
                 pid: 1,
@@ -1780,6 +1782,7 @@ mod tests {
             target: w.cell.id,
             tid: 0,
             sig: SIGUSR1,
+            domain: 0,
             info: Info::default(),
         };
         assert!(w.notice(notice), "a thread runs");
