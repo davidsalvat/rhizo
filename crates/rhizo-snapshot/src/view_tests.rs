@@ -203,7 +203,7 @@ fn version_12_file_upgrades_without_views() {
     let v12 = include_bytes!("../tests/data/version-12.rhz").to_vec();
     assert_eq!(u32::from_le_bytes(v12[8..12].try_into().unwrap()), 12);
     let upgraded = upgrade(v12.clone(), crc32c).unwrap();
-    super::cpu_tests::only_cpu_added(&v12, &upgraded);
+    super::cpu_tests::only_tail_added(&v12, &upgraded);
     assert_eq!(
         u32::from_le_bytes(upgraded[8..12].try_into().unwrap()),
         VERSION

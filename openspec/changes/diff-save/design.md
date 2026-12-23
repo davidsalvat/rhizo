@@ -71,7 +71,8 @@ know, without comparing, which pages the cell has not written since.
 - **Which pages are copied.**
   - The kernel refuses with `NotTracked` if the cell's last tracked save
     did not have that id. A cell's tracking state is the id of its last
-    tracked save, kept with its suspended snapshot.
+    tracked save, kept by the control kernel's entry for the cell (see
+    As built, task 1.2).
   - `laid_out` writes a clean page as a BASE record and copies every
     other page.
   - Shared frames that are not clean are copied whole, as today.
@@ -107,14 +108,14 @@ know, without comparing, which pages the cell has not written since.
     and it needs a digest the kernel cannot compute (no BLAKE2b in the
     kernel).
 
-## D4. Format version 20
+## D4. Format version 19
 
 - **Tree section.** It gains `export_id: u64` (0 if the save was not
   tracked) and `since: u64` (0 for a whole file). In a file the host
   wrote, `since` is replaced by the base's digest (the v16 field).
 - **Page records.** The clean flag is bit 0 of byte 19. It holds only in
   the kernel's snapshots, and `laid_out` writes 0 there.
-- **Upgrade.** The step from 19 to 20 adds two zero ids. Upgrades stay
+- **Upgrade.** The step from 18 to 19 adds two zero ids. Upgrades stay
   one step each.
 
 ## D5. Control protocol
@@ -186,3 +187,44 @@ Task 1.1:
 - **A clean write-or-execute page** is refused by `resolve_write` and
   left to `resolve_write_wx`, so a running page is never made writable
   while executable.
+
+Task 1.2:
+
+- **Version 19, not 20.** The coordinator swapped the two: `diff-save`
+  takes 19, its step from 18 (main's version then), and `add-signals`
+  takes 20, its step from 19.
+- **The tree section's `ids` part** (export id, since; 16 bytes) goes
+  between the base digest and the `cpu` part, so the `cpu` part stays the
+  section's last 40 bytes. Only an export writes it, in place
+  (`tree::set_ids`); a capture writes zeros, and `TreeState` does not
+  hold the ids, so decoding the section, which every suspend and resume
+  does, costs what it did. A file names a diff's base by id or by
+  digest, never both: `add_base` zeroes `since` as it adds the digest,
+  and `from_bytes` refuses both.
+- **The export id is not the cell's.** The cell carries one bit,
+  `Cell::tracked` (saved with tracking: its pages may be clean), in the
+  padding after `exposed` and `cpu`, so `Cell` stays 1,024 bytes. A
+  `u64` id there grew it and cost a lazy resume 23 more instructions on
+  AArch64 (`cell.resume_insns`, over its gate on #333). The id of the
+  last tracked save is kept by the control kernel's entry for the cell
+  (task 2.1), which checks a diff's `since` against it.
+- **Only a tracked cell's walks look for marks.**
+  `for_each_lower_leaf` reports each entry's flags as they are;
+  `for_each_lower_leaf_marked(marks)` shows a clean page, with `marks`,
+  as its cell sees it: writable and `CLEAN`. Capture passes
+  `Cell::tracked`, so an untracked cell's suspend tests no entry for the
+  mark (testing every leaf cost `cell.crowded_suspend_insns` 2.1% on
+  AArch64). The snapshot keeps the bit (`Snapshot::tracked`, not
+  encoded): restore and export look for marks only then.
+- **`Snapshot::export_tracked`** writes the ids, lays the snapshot out
+  (with `since`, clean pages as base records), then marks every writable
+  page that is not write-or-execute clean. Read-only pages are never
+  marked: a clean entry becomes writable on its first write, so a diff
+  copies read-only pages (the code) every time.
+- **No file holds a clean mark.** Every export clears byte 19, and a
+  file with one is refused as before (`BadPage`). A move to another
+  domain keeps the marks: it stays in the kernel.
+- **The mark is read apart from `Snapshot::page`** (`Snapshot::clean`),
+  which every lookup of a lazy resume calls: read there, it cost an
+  eager resume 4% more instructions on x86_64. It is read only for a
+  tracked snapshot's writable pages as they are restored.

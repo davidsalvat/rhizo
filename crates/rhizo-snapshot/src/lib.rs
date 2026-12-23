@@ -121,10 +121,10 @@ const MAGIC: &[u8; 8] = b"RHZSNAP1";
 /// the cell a value its source cannot have seen.
 pub const UNKNOWN_GENERATION: u64 = u64::MAX;
 /// Format version written by this code.
-pub const VERSION: u32 = 18;
+pub const VERSION: u32 = 19;
 /// The version before it, which the kernel also reads (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u32 = 17;
+pub const PREVIOUS: u32 = 18;
 /// The oldest version [`upgrade`] converts, one version at a time.
 pub const OLDEST: u32 = 10;
 const HEADER: usize = 24;
@@ -140,6 +140,10 @@ const RANGE: usize = 16;
 const REFERS: usize = 18;
 /// The kind of a base page record (version 16).
 const BASE: u8 = 2;
+/// The byte of a record whose bit 0 marks the page clean (change
+/// `diff-save`, design D4): unchanged since the cell's last tracked save.
+/// In the kernel's snapshots only: a file has 0 there.
+const CLEAN_AT: usize = REFERS + 1;
 /// The kind of a record whose frame the snapshot gave back to the cell it
 /// restored (change `incremental-suspend`): in memory only, never
 /// released, never exported.
@@ -259,6 +263,10 @@ pub struct Snapshot {
     /// Restoring it gives back the frames it alone holds
     /// ([`give_back`](Self::give_back)); not encoded.
     gives: bool,
+    /// Taken from a cell saved with tracking, or saved so: its records may
+    /// hold clean marks (change `diff-save`), which restore looks for only
+    /// then; not encoded, false for one read from bytes.
+    tracked: bool,
 }
 
 impl PartialEq for Snapshot {
@@ -416,7 +424,7 @@ impl Snapshot {
             wx.wiped().iter().any(|&(s, e)| virt < e && s < end)
         };
         let (mut refers, mut data_len) = (Vec::new(), 0usize);
-        pt.for_each_lower_leaf(mem, &mut |virt, phys, size, flags| {
+        pt.for_each_lower_leaf_marked(mem, cell.tracked, &mut |virt, phys, size, flags| {
             // The AArch64 return page of signal handlers is the kernel's,
             // mapped again when a handler needs it (design D5 of
             // `add-signals`): never in a snapshot.
@@ -518,7 +526,7 @@ impl Snapshot {
         }
         // Records and data in one walk: both places are known now.
         let (mut offset, mut i) = (0u64, 0);
-        pt.for_each_lower_leaf(mem, &mut |virt, phys, size, flags| {
+        pt.for_each_lower_leaf_marked(mem, cell.tracked, &mut |virt, phys, size, flags| {
             if virt >= USER_END {
                 return; // the return page, as above
             }
@@ -537,6 +545,9 @@ impl Snapshot {
             }
             b[rec + 16] = (size == PageSize::Large) as u8;
             b[rec + 17] = encode_flags(flags);
+            if flags.contains(PageFlags::CLEAN) {
+                b[rec + CLEAN_AT] = 1;
+            }
             rec += RECORD;
             i += 1;
         });
@@ -560,6 +571,7 @@ impl Snapshot {
             tree: tail,
             plain_files: false,
             gives: false,
+            tracked: cell.tracked,
         }
     }
 
@@ -569,56 +581,110 @@ impl Snapshot {
     /// `snapshots-on-disk`), computed by `crc` (a [`Crc32c`]). The snapshot
     /// keeps its references.
     pub fn export(&self, mem: &impl PhysicalMemory, crc: Crc32c) -> Vec<u8> {
-        let mut b = self.standalone(mem);
+        let b = match self.frames {
+            0 => {
+                let mut b = Vec::with_capacity(self.bytes.len() + CHECKSUM);
+                b.extend_from_slice(&self.bytes);
+                b
+            }
+            _ => self.laid_out(mem, &mut |_| false, false),
+        };
+        self.sealed(b, crc)
+    }
+
+    /// `b`, laid out from this snapshot, as a file: no page marked clean,
+    /// then the checksum.
+    fn sealed(&self, mut b: Vec<u8>, crc: Crc32c) -> Vec<u8> {
+        if self.tracked {
+            for i in 0..self.page_count() {
+                b[self.records + i * RECORD + CLEAN_AT] = 0;
+            }
+        }
         let sum = crc(&b);
         b.extend_from_slice(&sum.to_le_bytes());
         b
     }
 
-    /// The snapshot's bytes with its frames' contents in place.
-    fn standalone(&self, mem: &impl PhysicalMemory) -> Vec<u8> {
-        if self.frames == 0 {
-            let mut b = Vec::with_capacity(self.bytes.len() + CHECKSUM);
-            b.extend_from_slice(&self.bytes);
-            return b;
+    /// A tracked save (change `diff-save`, design D2): the snapshot as
+    /// bytes that stand alone, as [`export`](Self::export), its tree
+    /// section holding export id `id`; with `since`, the export id of the
+    /// cell's last tracked save, a diff of it, every clean page a base page
+    /// record (the host names the base by digest before loading it). Then
+    /// the snapshot holds `id` as the cell's last tracked save, and every
+    /// writable page is clean, unchanged since this save.
+    pub fn export_tracked(
+        &mut self,
+        mem: &impl PhysicalMemory,
+        crc: Crc32c,
+        id: u64,
+        since: Option<u64>,
+    ) -> Vec<u8> {
+        tree::set_ids(&mut self.bytes, id, since.unwrap_or(0));
+        let b = self.laid_out(mem, &mut |_| false, since.is_some());
+        tree::set_ids(&mut self.bytes, id, 0);
+        let b = self.sealed(b, crc);
+        for i in 0..self.page_count() {
+            let flags = self.page(i).flags;
+            let at = self.records + i * RECORD + CLEAN_AT;
+            self.bytes[at] =
+                (flags.is_writable() && !flags.contains(PageFlags::WRITE_OR_EXEC)) as u8;
         }
-        self.laid_out(mem, &mut |_| false)
+        self.tracked = true;
+        b
+    }
+
+    /// The export id of the cell's last tracked save, 0 if none (format
+    /// version 19, design D2 of `diff-save`).
+    pub fn export_id(&self) -> u64 {
+        tree::ids(&self.bytes).0
     }
 
     /// The snapshot's bytes with the contents of the frames it refers to in
-    /// place, except those `keep` names, which stay references.
-    fn laid_out(&self, mem: &impl PhysicalMemory, keep: &mut impl FnMut(u64) -> bool) -> Vec<u8> {
+    /// place, except those `keep` names, which stay references; with
+    /// `diff`, a clean page becomes a base page record.
+    fn laid_out(
+        &self,
+        mem: &impl PhysicalMemory,
+        keep: &mut impl FnMut(u64) -> bool,
+        diff: bool,
+    ) -> Vec<u8> {
         let (records, pages) = (self.records(), self.page_count());
         let mut data_len = 0;
-        let kept: Vec<bool> = (0..pages)
+        let kinds: Vec<u8> = (0..pages)
             .map(|i| {
                 let page = self.page(i);
-                let kept = matches!(page.data, Data::Frame(phys) if keep(phys));
-                if !kept {
+                let kind = match page.data {
+                    _ if diff && self.clean(i) => BASE,
+                    Data::Frame(phys) if keep(phys) => 1,
+                    _ => 0,
+                };
+                if kind == 0 {
                     data_len += page.size.bytes() as usize;
                 }
-                kept
+                kind
             })
             .collect();
         let tail = &self.bytes[self.files_at()..];
         let mut b = Vec::with_capacity(records + pages * RECORD + data_len + tail.len() + CHECKSUM);
         b.extend_from_slice(&self.bytes[..records]);
         let mut offset = 0u64;
-        for (i, &kept) in kept.iter().enumerate() {
+        for (i, &kind) in kinds.iter().enumerate() {
             let rec = &self.bytes[records + i * RECORD..][..RECORD];
             b.extend_from_slice(&rec[..8]);
-            if kept {
-                b.extend_from_slice(&rec[8..16]); // the frame's address
-            } else {
-                b.extend_from_slice(&offset.to_le_bytes());
-                offset += self.page(i).size.bytes();
+            match kind {
+                1 => b.extend_from_slice(&rec[8..16]), // the frame's address
+                BASE => b.extend_from_slice(&[0; 8]),
+                _ => {
+                    b.extend_from_slice(&offset.to_le_bytes());
+                    offset += self.page(i).size.bytes();
+                }
             }
             b.extend_from_slice(&rec[16..REFERS]);
-            b.extend_from_slice(&[kept as u8, 0, 0, 0, 0, 0]);
+            b.extend_from_slice(&[kind, rec[CLEAN_AT], 0, 0, 0, 0]);
         }
-        for (i, &kept) in kept.iter().enumerate() {
+        for (i, &kind) in kinds.iter().enumerate() {
             match self.page(i).data {
-                _ if kept => {}
+                _ if kind != 0 => {}
                 Data::Bytes(data) => b.extend_from_slice(data),
                 Data::Frame(phys) => {
                     let len = self.page(i).size.bytes() as usize;
@@ -669,7 +735,7 @@ impl Snapshot {
         if keeps.all(&mut *keep) {
             return;
         }
-        let bytes = self.laid_out(mem, keep);
+        let bytes = self.laid_out(mem, keep, false);
         let old = core::mem::replace(&mut self.bytes, bytes);
         // The sections after the pages end both, unchanged.
         self.files = self.bytes.len() - (old.len() - self.files);
@@ -781,6 +847,7 @@ impl Snapshot {
             tree: 0,
             plain_files: false,
             gives: false,
+            tracked: false,
         };
         let pages = snapshot.page_count();
         // Counts are 32-bit: these products cannot overflow a 64-bit usize.
@@ -860,7 +927,12 @@ impl Snapshot {
         {
             return Err(FormatError::Truncated);
         }
-        tree::decode(&snapshot.bytes[tree_at as usize + 8..]).ok_or(FormatError::BadTree)?;
+        let section = &snapshot.bytes[tree_at as usize + 8..];
+        tree::decode(section).ok_or(FormatError::BadTree)?;
+        // A diff names its base by id or by digest, never both.
+        if tree::ids(section).1 != 0 && tree::base(section).is_some() {
+            return Err(FormatError::BadTree);
+        }
         snapshot.files = files_at as usize;
         snapshot.tree = tree_at as usize;
         match (tree::base(&snapshot.bytes[tree_at as usize + 8..]), based) {
@@ -1340,6 +1412,14 @@ impl Snapshot {
         }
     }
 
+    /// Whether page `index` is unchanged since the cell's last tracked save
+    /// (change `diff-save`): restored read-only with the clean mark,
+    /// writable on first write. Read apart from [`page`](Self::page), which
+    /// every lookup calls.
+    pub fn clean(&self, index: usize) -> bool {
+        self.bytes[self.records() + index * RECORD + CLEAN_AT] & 1 != 0
+    }
+
     /// Index of the page containing user address `addr`, if any.
     pub fn find(&self, addr: u64) -> Option<usize> {
         let (mut lo, mut hi) = (0, self.page_count());
@@ -1384,6 +1464,12 @@ impl Snapshot {
         frames: &mut impl Frames,
     ) -> Result<(), MapError> {
         let page = self.page(index);
+        // A clean page is mapped read-only with the clean mark: its first
+        // write makes it writable and not clean (design D1 of `diff-save`).
+        let flags = match self.tracked && page.flags.is_writable() && self.clean(index) {
+            true => PageFlags::USER | PageFlags::NO_EXECUTE | PageFlags::CLEAN,
+            false => page.flags,
+        };
         if let Data::Frame(phys) = page.data
             && self.gives
             && !frames.is_shared(phys)
@@ -1395,7 +1481,7 @@ impl Snapshot {
                 page.virt,
                 phys,
                 page.size,
-                page.flags,
+                flags,
             ) {
                 // Not adopted after all: one more reference and its free
                 // give back the count, the snapshot keeping its own.
@@ -1411,9 +1497,9 @@ impl Snapshot {
         if let Data::Frame(phys) = page.data
             && frames.try_share(phys)
         {
-            let flags = match page.flags.is_writable() {
-                true => page.flags | PageFlags::COPY_ON_WRITE,
-                false => page.flags,
+            let flags = match flags.is_writable() {
+                true => flags | PageFlags::COPY_ON_WRITE,
+                false => flags,
             };
             return pt
                 .map(
@@ -1448,7 +1534,7 @@ impl Snapshot {
                 Data::Frame(from) => mem.copy(from + at, phys, n),
             }
             let virt = page.virt + at;
-            pt.map(mem, &mut || frames.alloc(), virt, phys, size, page.flags)
+            pt.map(mem, &mut || frames.alloc(), virt, phys, size, flags)
                 .inspect_err(|_| frames.free(phys, size))?;
         }
         Ok(())
@@ -1491,7 +1577,8 @@ impl Snapshot {
             // the snapshot records once it checks this host can keep it
             // ([`cpu`](Self::cpu)).
             cpu: rhizo_cell::cpu::Profile::HOST,
-            // Signal state is not recorded before format version 19
+            tracked: self.tracked,
+            // Signal state is not recorded before format version 20
             // (task 4.1 of `add-signals`).
             signals: None,
         }
@@ -1536,7 +1623,7 @@ pub fn upgrade_file(bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError>
 /// sections); [`Snapshot::from_bytes`] checks the rest. Each step gives the
 /// fields it adds their safest values ([`from_10`], [`from_11`],
 /// [`from_12`], [`from_13`], [`from_14`], [`from_15`], [`from_16`],
-/// [`from_17`]).
+/// [`from_17`], [`from_18`]).
 /// Deterministic: the same file always converts to the same bytes.
 pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> {
     if bytes.len() < HEADER + STATE + CHECKSUM {
@@ -1568,7 +1655,8 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
             14 => from_14(&bytes),
             15 => from_15(&bytes),
             16 => from_16(&bytes),
-            _ => from_17(&mut bytes)?,
+            17 => from_17(&mut bytes)?,
+            _ => from_18(&mut bytes)?,
         }
         version += 1;
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
@@ -1604,10 +1692,11 @@ fn from_10(bytes: &mut Vec<u8>) {
         },
         bytes,
     );
-    // A version-11 section ends before the `cpu` part ([`from_17`] adds it).
-    let len = u64_at(bytes, at) - tree::CPU as u64;
+    // A version-11 section ends before the `ids` and `cpu` parts
+    // ([`from_18`] and [`from_17`] add them).
+    let len = u64_at(bytes, at) - (tree::IDS + tree::CPU) as u64;
     bytes[at..at + 8].copy_from_slice(&len.to_le_bytes());
-    bytes.truncate(bytes.len() - tree::CPU);
+    bytes.truncate(bytes.len() - tree::IDS - tree::CPU);
 }
 
 /// Version 11 to 12 (`bytes` without their checksum): an empty handles
@@ -1716,6 +1805,24 @@ fn from_17(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
     Ok(())
 }
 
+/// Version 18 to 19 (`bytes` without their checksum): the `ids` part
+/// before the `cpu` part of the tree section, which is last, both zero
+/// (design D4 of `diff-save`): no tracked save, a whole file. A
+/// version-18 cell was never saved with tracking, and its next save is
+/// whole.
+fn from_18(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
+    // Files, sockets, then handles.
+    let at = section_after(bytes, 3)?;
+    if bytes.len() < at + 8 + tree::CPU || u64_at(bytes, at) != (bytes.len() - at - 8) as u64 {
+        return Err(FormatError::Truncated);
+    }
+    let len = u64_at(bytes, at) + tree::IDS as u64;
+    bytes[at..at + 8].copy_from_slice(&len.to_le_bytes());
+    let cpu = bytes.len() - tree::CPU;
+    bytes.splice(cpu..cpu, [0; tree::IDS]);
+    Ok(())
+}
+
 /// A function computing the CRC-32C of exported snapshots: [`crc32c`], or
 /// one with the same results that uses the CPU's CRC instructions, which
 /// the kernel passes in (change `fast-mem-primitives`).
@@ -1774,6 +1881,8 @@ mod accel_tests;
 mod base_tests;
 #[cfg(test)]
 mod cpu_tests;
+#[cfg(test)]
+mod diff_tests;
 #[cfg(test)]
 mod handle_tests;
 #[cfg(test)]

@@ -1,0 +1,115 @@
+## ADDED Requirements
+
+### Requirement: Volumes outlive cells and the VM
+A volume SHALL be a named tree of files on the VM's disk that keeps its
+contents when every cell that used it has ended and when the VM stops and
+starts again with the same store.
+
+#### Scenario: Another cell, another boot
+- **WHEN** a cell writes a file in a volume, calls `fsync` and ends, the VM is stopped and started with the same store, and another cell is granted the volume
+- **THEN** the second cell reads the file's contents
+
+### Requirement: Volume data outside the memory quota
+File data in a volume SHALL NOT count against the memory limit of any
+cell, and SHALL be bounded by the volume's size, not by the bound on a
+cell's own files.
+
+#### Scenario: More data than memory
+- **WHEN** a cell with a 16 MiB memory limit writes 512 MiB into one file of a 1 GiB volume and reads it back
+- **THEN** every byte is as written and the cell never fails for memory
+
+### Requirement: Volume limits
+A volume SHALL hold at most its size in file data and at most its number
+of files and directories, both fixed when it is created; past either, a
+write or a new name SHALL fail with `ENOSPC`. Overwriting data a file
+holds SHALL NOT fail for lack of space.
+
+#### Scenario: Full volume
+- **WHEN** a cell fills a volume, writes one block more, and then overwrites a file and calls `fsync`
+- **THEN** the extra write fails with `ENOSPC` and the overwrite is kept
+
+### Requirement: Volume memory set aside
+The kernel SHALL set aside a volume's memory (its cache, maps and names),
+fixed when the volume is created, when it is first granted, refuse the
+grant if it does not fit, and take it back once no grant on the volume is
+left. All volumes together SHALL take at most a quarter of the memory
+cells share. A refused grant SHALL change neither memory, nor the disk,
+nor the cell.
+
+#### Scenario: Memory back
+- **WHEN** a volume is granted, filled, read and revoked from its only holder
+- **THEN** free memory is as before the grant
+
+#### Scenario: Too much for the machine
+- **WHEN** volumes are granted one after another until the next would take them past a quarter of the memory cells share
+- **THEN** that grant is refused, free memory and the store are as before it, and the volumes granted earlier work on
+
+### Requirement: Durable commits
+Once `fsync` or `fdatasync` returned 0 on a file of a volume, every
+change made to that volume before the call SHALL survive the loss of the
+VM, of its VMM or of power.
+
+#### Scenario: Killed after fsync
+- **WHEN** a cell writes a file, renames it and calls `fsync`, and the VMM is killed as soon as the call returns
+- **THEN** the next boot finds the file under its new name with its data
+
+### Requirement: Volumes are consistent after a power loss
+After a power loss at any moment a volume SHALL be exactly as it was at
+one of its commits, no older than the last one acknowledged: earlier
+changes kept whole and in order, later ones absent.
+
+#### Scenario: Power cut at every request
+- **WHEN** a sequence of writes, renames, removals and `fsync`s runs on a simulated disk whose power is cut at any request, keeping any subset of the writes not yet flushed
+- **THEN** the volume attaches and equals its state at a commit no older than the last acknowledged
+
+#### Scenario: Power cut again and in the log's change
+- **WHEN** the power is cut while a volume changes from one log to the other or writes a header, and cut a second time while it attaches
+- **THEN** the volume attaches at the third boot in the same state as it would have after the first cut
+
+### Requirement: Dropped commits are reported
+When the last commit of a volume's log does not check, the kernel SHALL
+attach the volume as at the commit before it and SHALL report the dropped
+commit's number on its console, in the audit log and in
+`rhizo volume ls`. When a commit that is not the last does not check, it
+SHALL refuse the volume.
+
+#### Scenario: Damaged last commit
+- **WHEN** a byte of the last commit's data is changed in the store while the VM is stopped, and the volume is granted at the next boot
+- **THEN** the volume is as at the commit before, and `rhizo volume ls` shows the last commit dropped with its number
+
+#### Scenario: Damaged earlier commit
+- **WHEN** a byte of an earlier commit's record is changed instead
+- **THEN** the volume is refused with the reason and the store is unchanged
+
+### Requirement: Changes commit by themselves
+A change to a volume SHALL be committed at most 5 seconds after it was
+made, without any call from the cell, as long as the disk keeps up, and
+before `rhizo down` ends the VM.
+
+#### Scenario: No fsync
+- **WHEN** a cell writes a file without `fsync` and the VM is stopped with `rhizo down`
+- **THEN** the next boot finds the file whole
+
+### Requirement: A failed disk fails its volumes only
+After a write or flush of a volume failed, or a request had no answer for
+30 seconds, every call on the volume SHALL fail with `EIO` until the VM
+starts again. No CPU SHALL wait for the disk, and cells that use no
+failed volume SHALL run on.
+
+#### Scenario: Stalled disk
+- **WHEN** the disk stops answering while one cell reads a volume and another computes
+- **THEN** the first cell's `read` fails with `EIO` and the second keeps its pace throughout
+
+### Requirement: The store
+The kernel SHALL keep its volumes on one virtio block device, in regions
+apart from each other, and SHALL format a store only when its first two
+blocks are all zero. It SHALL refuse a device that is read-only or cannot
+flush, and any store it does not recognise, leaving it unchanged.
+
+#### Scenario: A disk of something else
+- **WHEN** the store is a file holding another file system
+- **THEN** volume requests are refused with a message and the file is unchanged
+
+#### Scenario: Every VMM
+- **WHEN** a volume is written, flushed and read back on QEMU, Firecracker and Cloud Hypervisor on each architecture the VMM runs on
+- **THEN** the data is the same on all of them
