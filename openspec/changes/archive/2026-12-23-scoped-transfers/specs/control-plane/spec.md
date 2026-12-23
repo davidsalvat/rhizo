@@ -7,7 +7,8 @@
 `N`'s subtree: the kernel SHALL refuse any whose target is outside it,
 that moves a cell out of it, or that widens a policy or a limit. A cell
 loaded suspended under a parent in the subtree SHALL count as inside it
-before it resumes.
+before it resumes, and still after a resume whose placement is refused,
+which SHALL NOT leave it running outside that parent.
 
 #### Scenario: Out of scope
 - **WHEN** a client of a socket scoped to cell 3 kills cell 3's child, then asks to kill cell 9 of another domain
@@ -16,6 +17,10 @@ before it resumes.
 #### Scenario: A loaded cell before it resumes
 - **WHEN** a client of a socket scoped to cell 3 loads a suspended cell under cell 3
 - **THEN** it can list, save, resume and kill it, and a client of a socket scoped to another cell is refused each
+
+#### Scenario: A loaded cell whose placement is refused
+- **WHEN** a client of a socket scoped to cell 3 loads a cell under cell 3 with more memory than cell 3 may give, and resumes it
+- **THEN** the resume is refused, and the same client still lists the cell, suspended, and kills it
 
 ## ADDED Requirements
 

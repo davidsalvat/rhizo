@@ -136,15 +136,16 @@ pub(super) fn grow_stack(
 /// reference to a frame or table it was charged for by its own, so the
 /// meter stays as it is (design D1 of `add-cell-quotas`), but nobody was
 /// charged for a page of the page cache: its copy counts for the cell, and
-/// is refused at the cell's limit.
-struct CopyFrames<'a> {
+/// is refused at the cell's limit. With `ASIDE`, a frame may be one the
+/// cell's limit set aside: only for a copy that counts.
+struct CopyFrames<'a, const ASIDE: bool> {
     meter: &'a Meter,
     pt: &'a PageTable<Format>,
     /// The address written.
     addr: u64,
 }
 
-impl CopyFrames<'_> {
+impl<const ASIDE: bool> CopyFrames<'_, ASIDE> {
     /// Whether the page written is the page cache's.
     #[cold]
     #[inline(never)]
@@ -155,13 +156,16 @@ impl CopyFrames<'_> {
     }
 }
 
-impl Frames for CopyFrames<'_> {
+impl<const ASIDE: bool> Frames for CopyFrames<'_, ASIDE> {
     #[inline(always)]
     fn alloc(&mut self) -> Option<u64> {
         if self.meter.used() >= self.meter.limit() && self.copies_kept() {
             return None;
         }
-        KernelFrames.alloc()
+        match ASIDE {
+            true => KernelFrames.alloc_set_aside(),
+            false => KernelFrames.alloc(),
+        }
     }
 
     #[inline(always)]
@@ -214,18 +218,31 @@ pub(super) fn resolve_write(
 ) -> bool {
     let _p = cost::scope(Part::Cow);
     let shrank = core::mem::replace(&mut tlb.shrank, false);
-    let resolved = pt.resolve_write(
-        &mut DirectMap,
-        &mut CopyFrames { meter, pt, addr },
-        tlb,
-        addr,
-    ) == Ok(true);
+    let mut frames = CopyFrames::<false> { meter, pt, addr };
+    let resolved = pt.resolve_write(&mut DirectMap, &mut frames, tlb, addr) == Ok(true)
+        || copy_set_aside(pt, tlb, meter, addr);
     // A copied page was flushed between its two entries: once is enough.
     if resolved && !tlb.shrank {
         tlb.flush_page(addr);
     }
     tlb.shrank |= shrank;
     resolved
+}
+
+/// [`resolve_write`] again, when it may have found no frame: a copy of a page of the
+/// page cache counts for the cell, so one with a memory limit has a frame
+/// set aside for it. The tables on the way do not count: they are made the
+/// cell's own first, without that memory.
+#[cold]
+#[inline(never)]
+fn copy_set_aside(pt: &PageTable<Format>, tlb: &mut CellTlb<'_>, meter: &Meter, addr: u64) -> bool {
+    let mut frames = CopyFrames::<true> { meter, pt, addr };
+    meter.limit() < Quota::NONE.frames()
+        && frames.copies_kept()
+        && pt
+            .unshare_path(&mut DirectMap, &mut KernelFrames, tlb, addr)
+            .is_ok()
+        && pt.resolve_write(&mut DirectMap, &mut frames, tlb, addr) == Ok(true)
 }
 
 /// Makes the running write-or-execute page holding `addr` writing for a
@@ -242,7 +259,7 @@ pub(super) fn resolve_write_wx(
     let _p = cost::scope(Part::Fault);
     let resolved = pt.resolve_write_wx(
         &mut DirectMap,
-        &mut CopyFrames { meter, pt, addr },
+        &mut CopyFrames::<false> { meter, pt, addr },
         tlb,
         addr,
     ) == Ok(true);

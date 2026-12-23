@@ -578,27 +578,29 @@ impl Tables {
         }))
     }
 
-    /// `getdents64` through a live view, from this cell's offset.
-    pub(crate) fn read_dir_view(
-        &mut self,
+    /// [`entries_from`](Self::entries_from) of a directory opened through a
+    /// live view: this cell's offset and place, the volume's entries.
+    pub(crate) fn entries_of_view(
+        &self,
         fd: Fd,
+        start: u64,
+        place: Option<&[u8]>,
         emit: &mut dyn FnMut(&DirEntry) -> bool,
-    ) -> Result<usize> {
-        let offset = self.desc(fd)?.offset;
+    ) -> Result<(usize, Option<Vec<u8>>)> {
         let file = self.through(fd)?.ok_or(Error::NotDir)?;
         let m = file.mount;
-        let taken = file.with(|t, vfd| {
+        file.with(|t, vfd| {
             t.disk_works()?;
-            t.desc_mut(vfd)?.offset = offset;
-            t.read_dir(vfd, |e| {
+            let Target::Inode(ino) = t.desc(vfd)?.target else {
+                return Err(Error::NotDir);
+            };
+            t.entries_from(ino, start, place, &mut |e| {
                 emit(&DirEntry {
                     ino: view_ino(m, e.ino),
                     ..e.clone()
                 })
             })
-        })?;
-        self.desc_mut(fd)?.offset = offset + taken as u64;
-        Ok(taken)
+        })
     }
 
     /// `write_with` through a live view, within its volume's limit.

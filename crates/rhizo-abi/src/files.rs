@@ -4,7 +4,7 @@
 
 use super::*;
 use alloc::vec::Vec;
-use rhizo_fs::{DirEntry, Error, Kind, OpenFlags, Stat, Whence};
+use rhizo_fs::{DirEntry, Error, Kind, OpenFlags, PLACE_MAX, Stat, Whence};
 
 /// `AT_FDCWD`, as the low 32 bits of the argument.
 const AT_FDCWD: i32 = -100;
@@ -502,7 +502,7 @@ pub(crate) fn close<F, M, T, A: Frames, S: Services>(
     }
 }
 
-pub(crate) fn lseek<F, M, T, A, S>(
+pub(crate) fn lseek<F, M, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     offset: u64,
@@ -516,10 +516,18 @@ pub(crate) fn lseek<F, M, T, A, S>(
     };
     match cx.fs.kind(fd as u32) {
         Err(e) => err(e),
-        Ok(Kind::File | Kind::Dir) => match cx.fs.seek(fd as u32, offset as i64, whence) {
-            Ok(at) => at as i64,
-            Err(e) => err(e),
-        },
+        Ok(kind @ (Kind::File | Kind::Dir)) => {
+            // A directory's place may go.
+            let before = if kind == Kind::Dir { cx.held() } else { 0 };
+            let at = cx.fs.seek(fd as u32, offset as i64, whence);
+            if kind == Kind::Dir {
+                cx.settle(0, before);
+            }
+            match at {
+                Ok(at) => at as i64,
+                Err(e) => err(e),
+            }
+        }
         Ok(_) => -ESPIPE,
     }
 }
@@ -817,7 +825,7 @@ pub(crate) fn fchmodat<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     run().unwrap_or_else(|e| e)
 }
 
-pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     addr: u64,
@@ -830,7 +838,6 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     const DT_SOCK: u8 = 12;
     let count = count.min(DIRENTS_MAX);
     let mut out = Vec::new();
-    let mut next = 0u64;
     let mut full = false;
     let emit = |e: &DirEntry| {
         // d_ino, d_off, d_reclen, d_type, name, NUL, padded to 8 bytes.
@@ -839,9 +846,8 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A, S>(
             full = true;
             return false;
         }
-        next += 1;
         out.extend_from_slice(&e.ino.to_le_bytes());
-        out.extend_from_slice(&next.to_le_bytes());
+        out.extend_from_slice(&e.next.to_le_bytes());
         out.extend_from_slice(&(reclen as u16).to_le_bytes());
         out.push(match e.kind {
             Kind::Dir => DT_DIR,
@@ -855,7 +861,23 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A, S>(
         out.resize(out.len() + reclen - 19 - e.name.len(), 0);
         true
     };
-    match cx.fs.read_dir(fd as u32, emit) {
+    // Its place in the directory counts against the cell's memory (spec
+    // `isolation`). A cell with none left, which may be about to remove its
+    // files, still reads what needs no place.
+    let before = cx.held();
+    let read = if cx.store(PLACE_MAX) {
+        let read = cx.fs.read_dir(fd as u32, emit);
+        cx.settle(PLACE_MAX, before);
+        read
+    } else {
+        let read = cx.fs.read_dir_to_end(fd as u32, emit);
+        cx.settle(0, before);
+        match read.transpose() {
+            Some(read) => read,
+            None => return -ENOMEM,
+        }
+    };
+    match read {
         Err(e) => err(e),
         Ok(0) if full => -EINVAL, // the next entry does not fit
         Ok(_) => match cx.write(addr, &out) {

@@ -780,3 +780,23 @@ Task 2.5:
   descendant only the signals a cell may catch, so that both keep
   running and record what arrives. Every other number gets every signal
   from 1 to 64, `SIGKILL` included.
+- `forged_sigreturn` forges each frame in a copy of one cell made by a
+  host fork, because a refused frame ends its cell. The copy reads its
+  seed from a file, forges inside a handler, and returns through glibc.
+  Frames at an address of its choosing (misaligned, unmapped, in the
+  kernel half) are returned to with a raw `rt_sigreturn` from that
+  `sp`. A frame the kernel loads must come back with privilege,
+  interrupt and selector bits left out, and with `SIGKILL` and `SIGSTOP`
+  unblocked. A refused one ends the copy with `SIGSEGV`.
+  - The forgeries follow each architecture's frame. AArch64 has no
+    selectors and its FP state lives in the frame's records, so it is
+    forged as a wrong magic or size, reserved `FPSR` or `FPCR` bits, or
+    an unknown record. x86_64's FXSAVE area has a fixed size, so its FP
+    state is forged as reserved `MXCSR` bits or an area out of reach.
+- `signal_frame_nowhere` points the handler's stack at a place with no
+  room for a frame, through `sp` itself (moved there for one `kill`)
+  or through `sigaltstack`. "Past the memory limit" is stack the kernel
+  would grow on demand once the cell holds every page its limit allows.
+  An alternate stack in the kernel half is refused by `sigaltstack`
+  itself with `EFAULT`, before any signal, so no frame is ever built
+  there.

@@ -1273,15 +1273,7 @@ fn brk<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
             )
             .is_ok()
     } else {
-        space::unmap(
-            &cx.pt,
-            cx.mem,
-            cx.tlb,
-            cx.frames,
-            new_end,
-            old_end - new_end,
-        )
-        .is_ok()
+        new_end == old_end || munmap(cx, new_end, old_end - new_end) == 0
     };
     if ok {
         cell.brk = want;
@@ -1435,10 +1427,9 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
     };
     if fixed {
         // What was mapped there goes, as on Linux.
-        if space::unmap(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, len).is_err() {
+        if unmap(cx, addr, len).is_err() {
             return -ENOMEM;
         }
-        cx.pager.discard(addr, len);
     }
     set_wx(cx.pager, ranges);
     let pf = page_flags(prot);
@@ -1474,6 +1465,28 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
     addr as i64
 }
 
+/// [`space::unmap`] for a cell that may be lazily resumed: its pages still
+/// in the snapshot go too. One that `addr..addr + len` would split is
+/// brought in first, to be refused as any other.
+fn unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    addr: u64,
+    len: u64,
+) -> Result<(), space::UnmapError> {
+    if cx.pager.has_pending() {
+        let end = addr + len;
+        if !addr.is_multiple_of(LARGE_PAGE_SIZE) {
+            cx.pager.page_in(&cx.pt, cx.mem, addr, false);
+        }
+        if !end.is_multiple_of(LARGE_PAGE_SIZE) {
+            cx.pager.page_in(&cx.pt, cx.mem, end - 1, false);
+        }
+    }
+    space::unmap(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, len)?;
+    cx.pager.discard(addr, len);
+    Ok(())
+}
+
 fn munmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
@@ -1486,9 +1499,8 @@ fn munmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
     let Ok(ranges) = wx_after(cx.pager.wx(), addr, end, false, true) else {
         return -ENOMEM; // as Linux, when a split needs one area too many
     };
-    match space::unmap(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, end - addr) {
+    match unmap(cx, addr, end - addr) {
         Ok(()) => {
-            cx.pager.discard(addr, end - addr);
             set_wx(cx.pager, ranges);
             0
         }
@@ -1857,9 +1869,8 @@ fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
         // Inaccessible pages hold nothing: their memory goes, and in the
         // mapping area their addresses stay reserved (design D4 of
         // `add-dynamic-linking`).
-        return match space::unmap(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, end - addr) {
+        return match unmap(cx, addr, end - addr) {
             Ok(()) => {
-                cx.pager.discard(addr, end - addr);
                 set_wx(cx.pager, ranges);
                 0
             }
