@@ -222,19 +222,20 @@ fn wake_classes(s: &Shared, cpu: usize) {
 }
 
 /// A gang `cpu` joins at `now`: one of a cell it may run (design D17 of
-/// `add-cell-hierarchy`).
+/// `add-cell-hierarchy`) and no used-up cap holds (design D2 of
+/// `charge-gangs`).
 fn join(s: &mut Shared, cpu: usize, now: u64) -> Option<GangPtr> {
-    if s.sched.sets().is_none() {
-        return s.gangs.join(cpu, now);
-    }
     let sched = &s.sched;
-    s.gangs
-        .join_where(cpu, now, |g| sched.allowed(g.1) & 1 << cpu != 0)
+    s.gangs.join_where(cpu, now, |g| {
+        sched.allowed(g.1) & 1 << cpu != 0 && !sched.held(g.1)
+    })
 }
 
-/// The earliest deadline of the cells that are not running.
+/// The earliest deadline of the cells that are not running, but for the
+/// gangs a used-up cap holds: no CPU may join them for it.
 fn next_wake(s: &Shared) -> Option<u64> {
-    match (s.sched.next_wake(), s.gangs.next_wake()) {
+    let gangs = s.gangs.next_wake(|g| !s.sched.held(g.1));
+    match (s.sched.next_wake(), gangs) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     }
@@ -342,7 +343,12 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
     // The cell back, and whether it is filed (else requeued).
     let (ended, back) = match how {
         Back::End(ending) => {
-            shared.with(|s| s.nudged.remove(&live.cell.id));
+            shared.with(|s| {
+                s.nudged.remove(&live.cell.id);
+                // Its last slice, without its teardown (design D3 of
+                // `charge-gangs`).
+                charge_if_shared(s, cpu, live.cell.id);
+            });
             (Some(end(live, ending)), None)
         }
         Back::Requeue => {
@@ -361,9 +367,7 @@ pub(super) fn give_back(shared: &Global<Shared>, cpu: usize, mut live: Box<Live>
             }
             let taken = s.taken[cpu];
             if claimed(live.cell.id) || filed {
-                if s.sched.shares().is_some() {
-                    charge(s, cpu, live.cell.id);
-                }
+                charge_if_shared(s, cpu, live.cell.id);
                 if claimed(live.cell.id) {
                     s.claimed = Some(live);
                 } else {
@@ -416,6 +420,14 @@ fn within_classes(s: &mut Shared, cpu: usize, others: u32, was_end: bool) -> u32
 fn slice(taken: u64) -> (u64, u64) {
     let now = now_ns();
     (now.saturating_sub(taken), now)
+}
+
+/// [`charge`], only while cells share by weight.
+#[inline(always)]
+pub(super) fn charge_if_shared(s: &mut Shared, cpu: usize, id: u32) {
+    if s.sched.shares().is_some() {
+        charge(s, cpu, id);
+    }
 }
 
 /// Charges cell `id` the slice it just ran on `cpu`, before it is put back

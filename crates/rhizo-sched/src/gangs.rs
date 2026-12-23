@@ -45,11 +45,6 @@ impl<T> Gangs<T> {
     pub fn is_empty(&self) -> bool {
         self.gangs.is_empty()
     }
-
-    /// The earliest deadline any entry offers.
-    pub fn next_wake(&self) -> Option<u64> {
-        self.gangs.iter().filter_map(|g| g.wake).min()
-    }
 }
 
 impl<T: Copy + PartialEq> Gangs<T> {
@@ -99,6 +94,13 @@ impl<T: Copy + PartialEq> Gangs<T> {
         }
         g.cpus |= 1 << cpu;
         Some(g.entry)
+    }
+
+    /// The earliest deadline offered by the entries `may` allows to be
+    /// joined.
+    pub fn next_wake(&self, may: impl Fn(T) -> bool) -> Option<u64> {
+        let gangs = self.gangs.iter().filter(|g| may(g.entry));
+        gangs.filter_map(|g| g.wake).min()
     }
 
     /// The CPUs running `entry` (bit `n` for CPU `n`).
@@ -173,11 +175,11 @@ mod tests {
         let mut g = Gangs::new();
         g.start(0, 'a');
         g.offer('a', 0, Some(100));
-        assert_eq!(g.next_wake(), Some(100));
+        assert_eq!(g.next_wake(|_| true), Some(100));
         assert_eq!(g.join(1, 99), None, "not yet");
         assert_eq!(g.join(1, 100), Some('a'));
         assert_eq!(g.join(2, 100), None, "the first CPU takes the deadline");
-        assert_eq!(g.next_wake(), None);
+        assert_eq!(g.next_wake(|_| true), None);
     }
 
     /// A step of a simulated CPU.
@@ -261,7 +263,7 @@ mod tests {
                     prop_assert_eq!(g.cpus(e), mask);
                     prop_assert!(mask != 0, "a live entry has a CPU");
                 }
-                prop_assert_eq!(g.next_wake(), offers.iter().filter_map(|o| o.2).min());
+                prop_assert_eq!(g.next_wake(|_| true), offers.iter().filter_map(|o| o.2).min());
             }
         }
     }

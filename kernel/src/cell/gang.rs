@@ -587,6 +587,9 @@ fn leave_gang(shared: &Global<Shared>, cpu: usize, ptr: GangPtr) {
     let last = shared.with(|s| {
         let last = s.gangs.leave(cpu, ptr);
         if !last {
+            // The last one charges its own as it gives the cell back
+            // (design D1 of `charge-gangs`).
+            charge_if_shared(s, cpu, id);
             s.on_cpu[cpu] = 0;
         }
         last
