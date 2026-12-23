@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: Signals in snapshots
-A snapshot (format version 19) SHALL hold each thread's signal mask,
+A snapshot (format version 20) SHALL hold each thread's signal mask,
 pending signals, alternate stack and interrupted call, and the cell's
 actions, pending and queued signals and timer as time left and
 interval, only for cells and threads that have signal state; one of
@@ -16,8 +16,8 @@ signals, signal numbers outside 1 to 64 and masks blocking `SIGKILL` or
 - **WHEN** a cell arms a 2 s `ITIMER_REAL`, is saved to a file 500 ms later, and the file is loaded in another VM
 - **THEN** its `SIGALRM` arrives about 1.5 s after the load
 
-#### Scenario: A version-18 file
-- **WHEN** a snapshot file saved by a version-18 kernel is upgraded and loaded
+#### Scenario: A version-19 file
+- **WHEN** a snapshot file saved by a version-19 kernel is upgraded and loaded
 - **THEN** the cell resumes with default actions, empty masks and no timer
 
 #### Scenario: Forged handler

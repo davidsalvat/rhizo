@@ -7,11 +7,13 @@
 //!
 //! With the argument `bench` it measures instead, and prints
 //! `create_ns=<n> futex_wake_ns=<n>` (design D10 of `add-threads`). The
-//! in-kernel scheduling tests use four more modes: `starve` (a thread
+//! in-kernel scheduling tests use six more modes: `starve` (a thread
 //! prints and ends the cell while the first spins), `spin <n>` (`n`
 //! threads spin forever), `park` (every thread waits forever), `crowd`
 //! ([`CROWD`] threads wait forever, each on a page of stack, after it
-//! prints `crowd`) and `pause`
+//! prints `crowd`), `wake` (one thread waits for a byte on a socket,
+//! prints `woken` and ends the cell, while two others spin, one of which
+//! sends it first) and `pause`
 //! (it prints `ready`, wakes a thread that yields four times and then
 //! waits forever, sleeps 20 ms, prints `done` and ends: a template whose
 //! pause starts while another of its threads can still run, as Node.js's
@@ -21,8 +23,8 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rhizo_cells::{
-    THREAD_FLAGS, arg, check, futex_wait, futex_wake, join, now_ns, nr, print, spawn_thread,
-    syscall, yield_now,
+    THREAD_FLAGS, arg, check, futex_wait, futex_wake, join, now_ns, nr, print, read_full,
+    spawn_thread, syscall, tcp_connect, tcp_listen, tcp_socket, write_all, yield_now,
 };
 
 const EAGAIN: isize = -11;
@@ -420,6 +422,32 @@ extern "C" fn report_and_exit(_: usize) -> usize {
     rhizo_cells::exit(0)
 }
 
+extern "C" fn read_and_exit(fd: usize) -> usize {
+    check(read_full(fd, &mut [0]) == 1, "read");
+    print(b"woken\n");
+    rhizo_cells::exit(0)
+}
+
+/// Sends the waiting thread its byte once every thread has run for a
+/// while, and spins.
+fn send_and_spin() -> ! {
+    const PORT: u16 = 7000;
+    let (listener, out) = (tcp_socket(0), tcp_socket(0));
+    check(listener > 0 && out > 0, "socket");
+    check(tcp_listen(listener as usize, PORT) == 0, "listen");
+    check(tcp_connect(out as usize, PORT) == 0, "connect");
+    let end = syscall(nr::ACCEPT4, [listener as usize, 0, 0, 0, 0, 0]);
+    check(end > 0, "accept");
+    let tid = spawn_thread(read_and_exit, end as usize, stack(0), 0, &TIDS[0]);
+    check(tid > 0, "clone");
+    start(1, spin, 0);
+    let at = now_ns() + 100_000_000;
+    while now_ns() < at {}
+    check(write_all(out as usize, b"!") == 1, "write");
+    spin(0);
+    unreachable!()
+}
+
 static PARKED: AtomicU32 = AtomicU32::new(0);
 
 /// Threads of `crowd`: thousands, as a cell may have, whose table takes
@@ -470,6 +498,7 @@ fn main() -> i32 {
             }
             spin(0);
         }
+        (Some(b"wake"), _) => send_and_spin(),
         (Some(b"park"), _) => {
             start(0, park, 0);
             park(0);

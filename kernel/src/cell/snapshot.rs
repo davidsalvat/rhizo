@@ -188,7 +188,10 @@ impl Host {
         // (design D7); a loaded one starts with none, unless placed.
         let origin = snapshot.origin();
         let policy = has_policies() && self.suspended.contains(&origin);
-        let live = self.restore(snapshot, mode, (capture, echo), binds, refused)?;
+        let mut live = self.restore(snapshot, mode, (capture, echo), binds, refused)?;
+        if !self.held_signals.is_empty() {
+            self.post_held(origin, &mut live);
+        }
         if policy {
             resume_network(origin, live.cell.id);
         }

@@ -28,8 +28,13 @@ the kernel and other cells unchanged.
 The kernel memory signals take SHALL be bounded and charged: a cell's
 signal state SHALL count against its memory limit, at most 64
 real-time signals SHALL be queued per cell, and signals in flight
-between cells SHALL be bounded in all, refused with `EAGAIN` past the
-bound.
+between cells SHALL be bounded per target and per sending domain,
+refused with `EAGAIN` past the bound, so that one domain never uses up
+the room of another.
+
+#### Scenario: Another domain's room
+- **WHEN** the cells of one domain have as many signals in flight as their domain may
+- **THEN** their next one is refused with `EAGAIN`, and a cell of another domain still sends its own
 
 #### Scenario: Storm
 - **WHEN** a parent sends 100000 standard and real-time signals to a child that blocks them all

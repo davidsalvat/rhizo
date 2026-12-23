@@ -7,10 +7,13 @@ use crate::{
     Arch, Context, EAGAIN, EFAULT, EINVAL, ENOMEM, EPERM, EPIPE, ESRCH, Outcome, Services, put,
 };
 use frame::{BadFrame, Delivery, UserMemory};
+use rhizo_cap::{Object, Rights};
 use rhizo_cell::signals::{
-    self, Action, Info, SIG_DFL, SIG_IGN, SIGPIPE, SIGSEGV, SS_DISABLE, Signals, UNBLOCKABLE, bit,
+    self, Action, Info, Notice, SIG_DFL, SIG_IGN, SIGPIPE, SIGSEGV, SS_DISABLE, Signals,
+    UNBLOCKABLE, bit,
 };
 use rhizo_cell::space::Frames;
+use rhizo_cell::threads::Wait;
 use rhizo_cell::{Cell, USER_END};
 use rhizo_fs::Kind;
 use rhizo_hal::{PhysicalMemory, Tlb};
@@ -338,15 +341,25 @@ pub(crate) fn sigaltstack<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Se
     }
 }
 
-/// Makes `sig` pending on the caller's own cell (`tid` 0) or one of its
-/// threads, from the caller: `Ok(())` also when it is ignored or
+/// What `siginfo_t` says of a signal `cell` sends with `code`: its number
+/// as the sender.
+fn from(cell: &Cell, code: i32) -> Info {
+    Info {
+        code,
+        pid: cell.pid,
+        addr: 0,
+    }
+}
+
+/// Makes `sig` pending on `cell` (`tid` 0) or one of its threads, with
+/// `info`, its record charged to it: `Ok(())` also when it is ignored or
 /// coalesced.
-fn post_own<F, M, T, A: Frames, S: Services>(
+fn post<F, M, T, A: Frames, S: Services>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     sig: u8,
     tid: u32,
-    code: i32,
+    info: Info,
 ) -> Result<(), i64> {
     let ignored = cell
         .signals
@@ -356,11 +369,6 @@ fn post_own<F, M, T, A: Frames, S: Services>(
     if ignored && bit(sig) & UNBLOCKABLE == 0 {
         return Ok(()); // dropped: no record for it
     }
-    let info = Info {
-        code,
-        pid: cell.pid,
-        addr: 0,
-    };
     let rt = signals::realtime(sig);
     if rt && !cx.store(Signals::QUEUED_BYTES) {
         return Err(-EAGAIN);
@@ -671,7 +679,8 @@ pub(crate) fn broken_pipe<F, M, T, A: Frames, S: Services>(
     }
     let tid = cell.threads.current().tid;
     // No room for the record: the call still returns `EPIPE`.
-    let _ = post_own(cell, cx, SIGPIPE, tid, SI_USER);
+    let info = from(cell, SI_USER);
+    let _ = post(cell, cx, SIGPIPE, tid, info);
     if deliverable(cell) {
         Outcome::Signal
     } else {
@@ -702,9 +711,81 @@ fn signal_number(sig: u64) -> Result<Option<u8>, i64> {
     }
 }
 
-/// `kill(pid, sig)`. Only the caller itself is reached so far: its own
-/// number, 0 and its negated number (its process group, the cell alone);
-/// every other number is `ESRCH` (design D3, D8).
+/// `sig` (`None`: only the check) made pending on the caller's own cell
+/// (`tid` 0) or one of its threads, sent with `code`; the call's result.
+fn own<F, M, T, A: Frames, S: Services>(
+    cell: &mut Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    sig: Option<u8>,
+    tid: u32,
+    code: i32,
+) -> i64 {
+    let Some(sig) = sig else {
+        return 0;
+    };
+    let info = from(cell, code);
+    post(cell, cx, sig, tid, info).map_or_else(|e| e, |()| 0)
+}
+
+/// The cell numbered `pid` in the caller's domain, if the caller may
+/// signal it (design D8): one of its descendants, or a cell on which it
+/// holds a handle with the signal right. `EPERM` for a cell whose handle
+/// it holds without that right, `ESRCH` for every other number, whether a
+/// cell has it or not.
+fn reach<F, M, T, A, S>(
+    cell: &Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    pid: u32,
+) -> Result<u32, i64> {
+    let hs = cx.net.handles().ok_or(-ESRCH)?;
+    let target = hs
+        .tree
+        .iter()
+        .find(|n| n.domain() == cell.domain && n.pid() == pid)
+        .map(rhizo_cap::Node::id)
+        .ok_or(-ESRCH)?;
+    let on = Object::Cell(target);
+    if hs.tree.is_ancestor(cell.id, target) || hs.grants.holds(cell.id, on, Rights::SIGNAL) {
+        Ok(target)
+    } else if hs.grants.holds(cell.id, on, Rights::NONE) {
+        Err(-EPERM)
+    } else {
+        Err(-ESRCH)
+    }
+}
+
+/// `sig` (`None`: only the check) sent with `code` to thread `tid` (0: the
+/// cell) of the cell numbered `pid` in the caller's domain: a notice the
+/// kernel posts (design D8); `EAGAIN` past its bounds.
+fn to_cell<F, M, T, A, S>(
+    cell: &Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    pid: u32,
+    tid: u32,
+    sig: Option<u8>,
+    code: i32,
+) -> i64 {
+    let target = match reach(cell, cx, pid) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let Some(sig) = sig else {
+        return 0;
+    };
+    let notice = Notice {
+        target,
+        tid,
+        sig,
+        domain: cell.domain,
+        info: from(cell, code),
+    };
+    if cx.net.notify(notice) { 0 } else { -EAGAIN }
+}
+
+/// `kill(pid, sig)`: the caller itself (its own number, 0, and its negated
+/// number: its process group, the cell alone), or another cell of its
+/// domain by its number, negated or not (design D3, D8). `-1` (every cell
+/// it may signal) is `ESRCH`.
 pub(crate) fn kill<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
@@ -713,18 +794,19 @@ pub(crate) fn kill<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>
     sig: u64,
 ) -> Outcome {
     let pid = pid as i64 as i32;
-    let own = pid == 0 || pid.unsigned_abs() == cell.pid;
     let result = match signal_number(sig) {
         Err(e) => e,
-        Ok(_) if !own || pid == -1 => -ESRCH,
-        Ok(None) => 0,
-        Ok(Some(sig)) => post_own(cell, cx, sig, 0, SI_USER).map_or_else(|e| e, |()| 0),
+        Ok(_) if pid == -1 => -ESRCH,
+        Ok(sig) if pid == 0 || pid.unsigned_abs() == cell.pid => own(cell, cx, sig, 0, SI_USER),
+        Ok(sig) => to_cell(cell, cx, pid.unsigned_abs(), 0, sig, SI_USER),
     };
     sent(cell, cx, arch, result)
 }
 
-/// `tgkill(tgid, tid, sig)` (`tgid` 0 for `tkill`, which names a thread of
-/// the caller): a thread of the caller's own cell.
+/// `tgkill(tgid, tid, sig)` (`tgid` `None` for `tkill`, which names a thread
+/// of the caller): a thread of the caller's own cell, or thread `tid` of
+/// another cell of its domain (design D8); the kernel drops a signal for
+/// a thread that cell does not have.
 pub(crate) fn tgkill<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
@@ -737,12 +819,35 @@ pub(crate) fn tgkill<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Service
     let result = match signal_number(sig) {
         Err(e) => e,
         Ok(_) if tid <= 0 || tgid.is_some_and(|g| g <= 0) => -EINVAL,
-        Ok(_) if tgid.is_some_and(|g| g != i64::from(cell.pid)) => -ESRCH,
-        Ok(_) if cell.threads.get(tid as u32).is_none() => -ESRCH,
-        Ok(None) => 0,
-        Ok(Some(sig)) => post_own(cell, cx, sig, tid as u32, SI_TKILL).map_or_else(|e| e, |()| 0),
+        Ok(sig) if tgid.is_none_or(|g| g == i64::from(cell.pid)) => match u32::try_from(tid) {
+            Ok(t) if cell.threads.get(t).is_some() => own(cell, cx, sig, t, SI_TKILL),
+            _ => -ESRCH,
+        },
+        Ok(sig) => match (tgid.map(u32::try_from), u32::try_from(tid)) {
+            (Some(Ok(pid)), Ok(t)) => to_cell(cell, cx, pid, t, sig, SI_TKILL),
+            _ => -ESRCH,
+        },
     };
     sent(cell, cx, arch, result)
+}
+
+/// A notice from another cell or the host (design D8): `sig` made pending
+/// on `cell` or its thread `tid`, its record charged to it, and the
+/// threads it interrupts woken (design D6). A signal for a thread the cell
+/// does not have, or past its queue, is dropped. Returns whether a thread
+/// of `cell` can run now.
+pub(crate) fn notice<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+    cell: &mut Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    arch: Arch,
+    n: Notice,
+) -> bool {
+    if (n.tid == 0 || cell.threads.get(n.tid).is_some())
+        && post(cell, cx, n.sig, n.tid, n.info).is_ok()
+    {
+        waits::wake_waiters(cell, cx, arch);
+    }
+    cell.threads.iter().any(|t| t.wait == Wait::Ready)
 }
 
 #[cfg(test)]
@@ -1551,5 +1656,143 @@ mod tests {
             w.call(PPOLL, &[DATA + 0x200, 1, 0, DATA + 0x300, 4]).0,
             -EINVAL
         );
+    }
+
+    /// A root (identifier 5, number 1 in its domain), its child 6 (number
+    /// 2) and another root 7, the world calling as cell `caller`.
+    fn family(caller: u32) -> World {
+        use rhizo_cap::{Actor, Limits, Spec};
+        let mut w = World::new(Arch::Aarch64);
+        let limits = Limits {
+            memory: 1 << 30,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells: 4,
+        };
+        let spec = |limits| Spec {
+            limits,
+            ..Spec::default()
+        };
+        w.tree.add_root(5, spec(limits), 0).unwrap();
+        let half = Limits {
+            memory: 1 << 29,
+            cells: 1,
+            sockets: 8,
+            ..limits
+        };
+        w.tree
+            .add_child(6, 5, spec(half), Actor::Host, &|_| Limits::ZERO)
+            .unwrap();
+        w.tree.add_root(7, Spec::default(), 0).unwrap();
+        let node = w.tree.get(caller).unwrap();
+        (w.cell.id, w.cell.pid, w.cell.domain) = (caller, node.pid(), node.domain());
+        w
+    }
+
+    /// The host grants cell `holder` a handle on cell `on` with `rights`.
+    fn handle_on(w: &mut World, holder: u32, on: u32, rights: Rights) {
+        let ask = rhizo_cap::Ask {
+            rights,
+            holder,
+            label: rhizo_cap::Label::new(b"peer").unwrap(),
+            ..rhizo_cap::Ask::default()
+        };
+        w.grants
+            .grant(
+                &w.tree,
+                w.net.channels(),
+                rhizo_cap::Actor::Host,
+                Object::Cell(on),
+                ask,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn signals_kill_reaches_descendants() {
+        let mut w = family(5);
+        assert_eq!(w.call(KILL, &[2, SIGTERM.into()]).0, 0);
+        assert_eq!(w.call(KILL, &[-2i64 as u64, 0]).0, 0, "its group, checked");
+        let sent = w.notices.take();
+        let want = Notice {
+            target: 6,
+            tid: 0,
+            sig: SIGTERM,
+            domain: w.cell.domain,
+            info: Info {
+                code: SI_USER,
+                pid: 1,
+                addr: 0,
+            },
+        };
+        assert_eq!(sent, [want]);
+        assert!(w.cell.signals.is_none(), "nothing pending on the sender");
+        assert_eq!(w.call(TGKILL, &[2, 9, SIGUSR1.into()]).0, 0);
+        assert_eq!(w.notices.take()[0].tid, 9, "the thread named");
+        // No other number reaches a cell, the other root's included.
+        assert_eq!(w.call(KILL, &[3, SIGTERM.into()]).0, -ESRCH);
+        assert_eq!(w.call(TGKILL, &[3, 1, SIGTERM.into()]).0, -ESRCH);
+        assert!(w.notices.take().is_empty());
+    }
+
+    #[test]
+    fn signals_parent_out_of_reach() {
+        let mut w = family(6);
+        assert_eq!(w.call(KILL, &[1, SIGTERM.into()]).0, -ESRCH);
+        assert_eq!(w.call(KILL, &[1, 0]).0, -ESRCH, "not even its existence");
+        handle_on(&mut w, 6, 5, Rights::OBSERVE);
+        assert_eq!(
+            w.call(KILL, &[1, SIGTERM.into()]).0,
+            -EPERM,
+            "its entry, without the right"
+        );
+        handle_on(&mut w, 6, 5, Rights::SIGNAL);
+        assert_eq!(
+            w.call(KILL, &[1, SIGTERM.into()]).0,
+            0,
+            "through the signal right"
+        );
+        assert_eq!(w.notices.take().len(), 1);
+    }
+
+    #[test]
+    fn signals_between_cells_bounded() {
+        let mut w = family(5);
+        for _ in 0..3 {
+            assert_eq!(w.call(KILL, &[2, SIGUSR1.into()]).0, 0);
+        }
+        for _ in 0..signals::RT_QUEUED_MAX {
+            assert_eq!(w.call(KILL, &[2, SIGRTMIN.into()]).0, 0);
+        }
+        assert_eq!(w.call(KILL, &[2, SIGRTMIN.into()]).0, -EAGAIN);
+        assert_eq!(
+            w.notices.take().len(),
+            1 + signals::RT_QUEUED_MAX,
+            "coalesced"
+        );
+    }
+
+    #[test]
+    fn signals_notice_interrupts_a_sleep() {
+        let (mut w, me, _) = two_threads(0);
+        w.poke(DATA, &[10u64.to_le_bytes(), 0u64.to_le_bytes()].concat());
+        assert_eq!(w.call(NANOSLEEP, &[DATA, 0]).1, Outcome::Block);
+        assert_eq!(waiting(&w, me).0, Wait::Sleep(10_000_000_000));
+        let notice = Notice {
+            target: w.cell.id,
+            tid: 0,
+            sig: SIGUSR1,
+            domain: 0,
+            info: Info::default(),
+        };
+        assert!(w.notice(notice), "a thread runs");
+        assert_eq!(waiting(&w, me).0, Wait::Ready);
+        assert_eq!(waiting(&w, me).1, -EINTR);
+        assert!(w.cell.threads.make_current(me));
+        assert_eq!(w.deliver(), Delivered::Handler);
+        // To a thread it does not have: dropped.
+        let gone = Notice { tid: 999, ..notice };
+        w.notice(gone);
+        assert_eq!(w.cell.signals.as_deref().unwrap().pending_for(me), 0);
     }
 }

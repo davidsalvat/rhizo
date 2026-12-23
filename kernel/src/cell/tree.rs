@@ -330,7 +330,13 @@ impl Host {
         let limited = cell.quota.memory != u64::MAX;
         let id = cell.id;
         if let Some(at) = self.suspended.iter().position(|&s| s == origin)
-            && let Some(n) = self.tree_mut(|t| t.rekey(origin, id).map(|n| (n.pid(), n.domain())))
+            && let Some(n) = self.tree_mut(|t| {
+                let n = t.rekey(origin, id).map(|n| (n.pid(), n.domain()));
+                if n.is_some() {
+                    signals::retarget(origin, id);
+                }
+                n
+            })
         {
             (cell.pid, cell.domain) = n;
             // Its meter sets aside what was held for it while suspended.
@@ -397,7 +403,13 @@ impl Host {
     pub(super) fn leave_restored(&mut self, cell: &Cell, origin: u32) {
         if cell.domain == cell.id || self.tree.get().get(origin).is_some() {
             let _ = self.tree_mut(|t| t.end(cell.id, &mut fresh_domain)); // a new root or a copy
-        } else if self.tree_mut(|t| t.rekey(cell.id, origin).is_some()) {
+        } else if self.tree_mut(|t| {
+            let back = t.rekey(cell.id, origin).is_some();
+            if back {
+                signals::retarget(cell.id, origin);
+            }
+            back
+        }) {
             self.suspended.push(origin);
         }
     }
@@ -451,6 +463,7 @@ impl Host {
     fn end_suspended(&mut self, at: usize) {
         let id = self.suspended[at];
         self.unsuspend(at);
+        self.forget_signals(id);
         self.cell_left(id, Ending::Killed);
         self.ends.push(id);
     }
@@ -474,6 +487,7 @@ impl Host {
                 self.cell_left(gone, Ending::Killed);
                 if let Some(at) = self.suspended.iter().position(|&s| s == gone) {
                     self.unsuspend(at);
+                    self.forget_signals(gone);
                     self.finished.push(Finished {
                         id: gone,
                         ending: Ending::Killed,
