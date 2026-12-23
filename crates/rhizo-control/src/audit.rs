@@ -5,11 +5,14 @@
 //! The ring never blocks and never grows: a record that does not fit is
 //! counted as dropped, and the next one that fits carries the count. Every
 //! record takes a sequence number, dropped ones too, so the host also sees
-//! the gap. Repeated denials of one kind by one cell fold, and so do the
-//! host's signals to one cell with the same detail: the first of a second
-//! goes in at once, the others are counted, and once that second is over
-//! one more record carries their count, so that the counts of a cell's
-//! records add up to its denials. Time is passed in, never read.
+//! the gap. Repeats of a denial, or of a signal of the host, to one cell
+//! with the same detail fold: the first of a second goes in at once, the
+//! others are counted, and once that second is over one more record carries
+//! their count. A cell's denials of one kind past [`NAMED`] different ones
+//! in a second fold together, their record naming the last. So the counts
+//! of a cell's records add up to its denials, unless records were dropped:
+//! a dropped one counts as one, whatever its count. What cells cause fills
+//! at most half of the ring. Time is passed in, never read.
 
 use super::{Error, Reader, Writer};
 use alloc::collections::VecDeque;
@@ -21,8 +24,14 @@ pub const RING_BYTES: usize = 64 << 10;
 pub const DETAIL_MAX: usize = 200;
 // A fold keeps its detail's length in a byte.
 const _: () = assert!(DETAIL_MAX <= u8::MAX as usize);
-/// Cells whose denials fold at the same time; one more flushes the oldest.
-const FOLDS: usize = 8;
+/// Folds at the same time; one more flushes the oldest.
+const FOLDS: usize = 64;
+/// Different denials of one kind by one cell in one second that get a fold
+/// of their own.
+const NAMED: usize = 4;
+/// Bytes of the ring that records cells cause may fill: the rest is for
+/// what the host does, whatever they do.
+const CAUSED_BYTES: usize = RING_BYTES / 2;
 const SECOND_NS: u64 = 1_000_000_000;
 /// Bytes of a record before its detail.
 const HEAD: usize = 41;
@@ -131,8 +140,8 @@ impl Kind {
     }
 
     /// Whether repeats of it by one cell in one second fold: denials, and
-    /// the host's signals with the same detail, which a script of the
-    /// host's could send by the thousand.
+    /// the host's signals, which a script of the host's could send by the
+    /// thousand.
     fn folds(self) -> bool {
         self.is_denial() || self == Kind::Signaled
     }
@@ -189,9 +198,9 @@ pub struct Record {
     /// can name).
     pub cell: u32,
     pub domain: u32,
-    /// How many times it happened: 1, or for a folded record the denials
-    /// of this kind by this cell (or the same signals to it) in that
-    /// second after the first.
+    /// How many times it happened: 1, or for a folded record its repeats
+    /// in that second after the first, or the denials of this kind by this
+    /// cell past the first few different ones.
     pub count: u32,
     /// Records dropped, the ring being full, since the record before.
     pub dropped: u64,
@@ -253,19 +262,36 @@ impl Record {
     }
 }
 
-/// Denials of one kind by one cell in one second, after the first.
+/// Repeats of one denial by one cell in one second, after the first, or
+/// all those past [`NAMED`] different ones.
 #[derive(Debug)]
 struct Fold {
     kind: Kind,
     cell: u32,
     domain: u32,
     second: u64,
+    /// Whether the host caused it.
+    host: bool,
+    /// Those no record carries yet.
     count: u32,
-    /// The first one's detail (the first destination), its first `len`
-    /// bytes: kept in place, so that a denial takes no allocation of its
-    /// own and a fold holds none while it waits.
+    /// Whether it holds what has no fold of its own.
+    rest: bool,
+    /// Its detail (the last one's, for the rest), its first `len` bytes:
+    /// kept in place, so that a denial takes no allocation of its own and a
+    /// fold holds none while it waits.
     detail: [u8; DETAIL_MAX],
     len: u8,
+}
+
+impl Fold {
+    fn detail(&self) -> &[u8] {
+        &self.detail[..usize::from(self.len)]
+    }
+
+    fn set_detail(&mut self, detail: &[u8]) {
+        self.detail[..detail.len()].copy_from_slice(detail);
+        self.len = detail.len() as u8;
+    }
 }
 
 /// The records the host has not taken, at most [`RING_BYTES`] of them.
@@ -313,39 +339,70 @@ impl Ring {
         }
     }
 
-    /// Records `kind` about `cell` of domain `domain` at `now` (ns). It
-    /// never waits: if the ring is full, the record is counted as dropped.
+    /// Records `kind` about `cell` of domain `domain` at `now` (ns), which
+    /// the host caused. It never waits: if the ring is full, the record is
+    /// counted as dropped.
     pub fn record(&mut self, now: u64, kind: Kind, cell: u32, domain: u32, detail: &[u8]) {
+        self.put(now, true, kind, cell, domain, detail);
+    }
+
+    /// As [`record`](Self::record), but caused by a cell, or by a stranger
+    /// at the control channel: dropped once the ring is half full, so that
+    /// none can displace what the host does.
+    pub fn caused(&mut self, now: u64, kind: Kind, cell: u32, domain: u32, detail: &[u8]) {
+        self.put(now, false, kind, cell, domain, detail);
+    }
+
+    fn put(&mut self, now: u64, host: bool, kind: Kind, cell: u32, domain: u32, detail: &[u8]) {
         let detail = &detail[..detail.len().min(DETAIL_MAX)];
         self.expire(now);
         if kind.folds() {
-            if let Some(f) = self.folds.iter_mut().find(|f| {
-                f.kind == kind
-                    && f.cell == cell
-                    && (kind.is_denial() || f.detail[..usize::from(f.len)] == *detail)
-            }) {
+            let (mut named, mut at) = (0, None);
+            for (k, f) in self.folds.iter().enumerate() {
+                if (f.host, f.kind, f.cell) != (host, kind, cell) {
+                    continue;
+                }
+                named += usize::from(!f.rest);
+                // The rest, unless one of its own is found.
+                if !f.rest && f.detail() == detail {
+                    at = Some(k);
+                    break;
+                }
+                at = if f.rest { Some(k) } else { at };
+            }
+            if let Some(k) = at {
+                let f = &mut self.folds[k];
                 f.count = f.count.saturating_add(1);
+                if f.rest {
+                    f.set_detail(detail);
+                }
                 return;
             }
+            let rest = kind.is_denial() && named == NAMED;
             if self.folds.len() == FOLDS {
                 let oldest = self.folds.remove(0);
                 self.flush(&oldest, now);
             }
-            if self.folds.try_reserve(FOLDS).is_ok() {
-                let mut first = [0; DETAIL_MAX];
-                first[..detail.len()].copy_from_slice(detail);
-                self.folds.push(Fold {
+            if self.folds.try_reserve(FOLDS - self.folds.len()).is_ok() {
+                let mut f = Fold {
                     kind,
                     cell,
                     domain,
                     second: now / SECOND_NS,
-                    count: 1,
-                    detail: first,
-                    len: detail.len() as u8,
-                });
+                    host,
+                    count: u32::from(rest),
+                    rest,
+                    detail: [0; DETAIL_MAX],
+                    len: 0,
+                };
+                f.set_detail(detail);
+                self.folds.push(f);
+                if rest {
+                    return;
+                }
             }
         }
-        self.push(now, kind, cell, domain, 1, detail);
+        self.push(now, host, kind, cell, domain, 1, detail);
     }
 
     /// Whether a record waits for the host at `now`.
@@ -354,7 +411,7 @@ impl Ring {
             || self
                 .folds
                 .iter()
-                .any(|f| f.count > 1 && f.second < now / SECOND_NS)
+                .any(|f| f.count > 0 && f.second < now / SECOND_NS)
     }
 
     /// The oldest record not taken, folded counts of past seconds first
@@ -377,13 +434,22 @@ impl Ring {
     }
 
     fn flush(&mut self, f: &Fold, now: u64) {
-        if f.count > 1 {
-            let detail = &f.detail[..usize::from(f.len)];
-            self.push(now, f.kind, f.cell, f.domain, f.count - 1, detail);
+        if f.count > 0 {
+            self.push(now, f.host, f.kind, f.cell, f.domain, f.count, f.detail());
         }
     }
 
-    fn push(&mut self, now: u64, kind: Kind, cell: u32, domain: u32, count: u32, detail: &[u8]) {
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        now: u64,
+        host: bool,
+        kind: Kind,
+        cell: u32,
+        domain: u32,
+        count: u32,
+        detail: &[u8],
+    ) {
         self.seq += 1;
         let size = HEAD + detail.len();
         if self.bytes.capacity() < RING_BYTES
@@ -395,7 +461,8 @@ impl Ring {
             self.dropped += 1;
             return;
         }
-        if self.bytes.len() + 2 + size > RING_BYTES {
+        let room = if host { RING_BYTES } else { CAUSED_BYTES };
+        if self.bytes.len() + 2 + size > room {
             self.dropped += 1;
             return;
         }

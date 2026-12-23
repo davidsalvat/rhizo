@@ -122,7 +122,7 @@ impl Services for KernelServices<'_> {
         // The domain is filled in by the control kernel (0); repeats are
         // folded per cell, kind and second (spec `networking`, "Denial
         // storm").
-        crate::audit::deny(
+        crate::audit::caused(
             rhizo_control::audit::Kind::Egress,
             cell,
             0,
