@@ -833,6 +833,13 @@ fn message_right_opens_a_channel_to_the_inbox() {
     let inbox = w.call(OPENAT, &[AT_FDCWD, p, 2 | O_NONBLOCK]).0;
     assert!(inbox >= 0);
     assert_eq!(w.events(inbox), POLLIN, "a channel waits");
+    // Without a socket left the channel waits, and nothing was received.
+    let net = &mut w.net;
+    let _ = net.take_received();
+    w.fs.set_limits(64, 0);
+    assert_eq!(w.call(ACCEPT4, &[inbox as u64, 0, 0, 0]).0, -23, "ENFILE");
+    assert!(!w.net.take_received() && w.services.received == 0);
+    w.fs.set_limits(64, 64);
     let y = w.call(ACCEPT4, &[inbox as u64, 0, 0, 0]).0;
     assert!(y >= 0);
     assert_eq!(w.services.received, 1, "a handle received");

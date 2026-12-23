@@ -21,6 +21,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(fork_bomb_from_inside),
     ktest_case!(child_cannot_escape),
     ktest_case!(image_cache_untouched_by_cells),
+    ktest_case!(a_list_goes_in_small_parts_when_memory_is_short),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -811,4 +812,105 @@ fn image_cache_untouched_by_cells() {
     );
     assert!(host.drop_template(template));
     assert!(host.tree().is_empty());
+}
+
+/// Spec `control-plane`, "Lists in parts": with little memory left, a list
+/// comes in smaller parts that show every cell once, and with none a part
+/// is refused instead of stopping the kernel.
+fn a_list_goes_in_small_parts_when_memory_is_short() {
+    use rhizo_control::part::{Names, Part, Progress};
+    use rhizo_control::{Body, CellInfo, Error, Message, State};
+    // The frame of the part from `from` on of a table of `cells`, all but
+    // the walk of the tree as the control kernel makes it.
+    let part = |cells: u32, from: u32| -> Result<(Body, usize), Error> {
+        let mut part = Part::new(Some(from));
+        for id in from.max(1)..=cells {
+            let row = || CellInfo {
+                id,
+                image: b"idle".to_vec(),
+                state: State::Running,
+                tree: None,
+            };
+            if !part.offer(id, Some(4), row)? {
+                break;
+            }
+        }
+        let mut names = Names::new(part.rows.iter().map(|r| r.id))?;
+        names.found(from.max(1), 7);
+        assert_eq!(names.host(from.max(1)), 7);
+        let reply = Message::Done {
+            ns: 1,
+            body: part.body(cells + 1, 0),
+        };
+        let frame = reply.encode(1).len();
+        let Message::Done { body, .. } = reply else {
+            unreachable!()
+        };
+        Ok((body, frame))
+    };
+    let count = |body: &Body| match body {
+        Body::Part { body, .. } => match &**body {
+            Body::List(rows) => rows.len(),
+            _ => 0,
+        },
+        _ => 0,
+    };
+    const CELLS: u32 = 5000;
+    let full = part(CELLS, 0).map(|(body, _)| count(&body)).unwrap();
+    // Each block holds the one before, as no table has room for all the
+    // holes that earlier tests left.
+    struct Block(Vec<Block>);
+    let mut held: Vec<Block> = Vec::new();
+    let spare: Vec<u8> = Vec::with_capacity(200 << 10);
+    let mut seen = alloc::vec![0u8; CELLS as usize + 1];
+    let mut size = 1 << 20;
+    while size >= 64 {
+        let mut more = Vec::new();
+        if more.try_reserve_exact(size / size_of::<Block>()).is_ok() {
+            more.push(Block(held));
+            held = more;
+        } else {
+            size /= 2;
+        }
+    }
+    let refused = part(3, 0).map(|_| ());
+    let names = Names::new(1..1000).map(|_| ());
+    // With 200 KiB: three rows, then the long list, in more parts.
+    drop(spare);
+    let three = part(3, 0).map(|(body, _)| count(&body));
+    let (mut progress, mut parts, mut most) = (Progress::default(), 0, 0);
+    let ended = loop {
+        let Ok((body, _)) = part(CELLS, progress.from) else {
+            break Err(Error::NoMemory);
+        };
+        parts += 1;
+        most = most.max(count(&body));
+        let Body::Part {
+            next, end, body, ..
+        } = body
+        else {
+            break Err(Error::Malformed);
+        };
+        if let Body::List(rows) = *body {
+            rows.iter().for_each(|r| seen[r.id as usize] += 1);
+        }
+        match progress.more(next, end) {
+            Ok(true) => {}
+            Ok(false) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+    // One by one: dropped whole, each block would drop the next inside.
+    while let Some(Block(before)) = held.pop() {
+        held = before;
+    }
+    assert_eq!(refused, Err(Error::NoMemory));
+    assert_eq!(names, Err(Error::NoMemory));
+    assert_eq!(three, Ok(3));
+    assert_eq!(ended, Ok(()));
+    assert!(seen[1..].iter().all(|&n| n == 1), "each cell once");
+    assert!(
+        (1..full).contains(&most),
+        "{parts} parts of at most {most} rows, {full} with memory"
+    );
 }

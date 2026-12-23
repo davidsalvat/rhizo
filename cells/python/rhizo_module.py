@@ -40,10 +40,10 @@ import sys
 import time
 import traceback
 
-# Control protocol (crate `rhizo-control`): magic, version 6, and the kinds
+# Control protocol (crate `rhizo-control`): magic, version, and the kinds
 # of `add` and of its replies.
 MAGIC = b"\x01Z"
-VERSION = 7
+VERSION = 9
 ADD, DONE, FAILED = 0x27, 0x81, 0x82
 # A message's most bytes on a channel.
 MESSAGE = 1 << 16
