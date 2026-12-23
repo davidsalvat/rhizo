@@ -488,6 +488,58 @@ fn tsc_mhz(log: &str) -> Option<f64> {
 
 /// Entry point for `cargo xtask bench`.
 pub fn cmd(opts: &Options) -> Result {
+    probe(opts)
+}
+
+fn probe(opts: &Options) -> Result {
+    let kernel = build_kernel(Profile::Release, &["bench-cell"])?;
+    for l in fs::read_to_string("/proc/cpuinfo")
+        .unwrap_or_default()
+        .lines()
+    {
+        if l.starts_with("model name") {
+            report::text(l);
+        }
+    }
+    let steal = || {
+        let s = fs::read_to_string("/proc/stat").unwrap_or_default();
+        s.lines().next().unwrap_or("").to_string()
+    };
+    for turn in 0..3 {
+        for cpus in [1, 4] {
+            let run = RunOptions {
+                stop_at_ready: false,
+                timeout: RUN_TIMEOUT,
+                echo: false,
+                accel: opts.accel,
+                gdb: false,
+                network: false,
+                pci_card: false,
+                cpus,
+                memory_mib: CELL_BENCH_MEMORY_MIB,
+                bench: None,
+                shard: None,
+                selfcheck: None,
+                control: false,
+                vsock: None,
+            };
+            report::text(&format!("probe turn {turn} vcpus {cpus} host {}", steal()));
+            let out = vmm::run(
+                crate::vmm::Vmm::QemuMicrovm,
+                &Guest::Rhizo(kernel.clone()),
+                run,
+            )?;
+            for l in out.output.lines().filter(|l| l.starts_with("probe")) {
+                report::text(l);
+            }
+            report::text(&format!("host after {}", steal()));
+        }
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn cmd_whole(opts: &Options) -> Result {
     if let Some(class) = &opts.learn_class {
         let runs = opts
             .from

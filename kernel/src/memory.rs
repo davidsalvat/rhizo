@@ -445,3 +445,16 @@ pub fn unmap_page(virt: u64) -> Result<u64, UnmapError> {
         .unmap(&mut DirectMap, &mut CpuTlb, virt)
         .map(|(phys, _)| phys)
 }
+
+#[cfg(feature = "bench-cell")]
+pub fn take_locked(aside: &core::sync::atomic::AtomicU64) -> Option<u64> {
+    with_frames(|f| {
+        if (f.free_frames() as u64) < aside.load(Ordering::Relaxed) {
+            return None;
+        }
+        let phys = f.alloc()?;
+        aside.fetch_sub(1, Ordering::Relaxed);
+        Some(phys)
+    })
+    .flatten()
+}

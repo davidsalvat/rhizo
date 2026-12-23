@@ -279,3 +279,76 @@ pub(super) fn covert() -> (u64, u64, u64, u64) {
     };
     (COVERT_PERIOD_NS, COVERT_BITS, shared, sets)
 }
+
+const PAIRS: u64 = 16 * 256;
+fn today(_: u64) -> u64 {
+    let meter = Meter::new(0, 64);
+    let mut f = cell_frames(&meter);
+    let mut held = [0; 16];
+    let t0 = bench_clock();
+    for _ in 0..PAIRS / 16 {
+        for h in &mut held {
+            *h = f.alloc().expect("a frame");
+        }
+        for h in &held {
+            f.free(*h, PageSize::Small);
+        }
+    }
+    bench_clock() - t0
+}
+fn locked(_: u64) -> u64 {
+    let meter = Meter::new(0, 64);
+    let mut f = rhizo_cell::quota::Locked {
+        frames: KernelFrames,
+        meter: &meter,
+    };
+    let mut held = [0; 16];
+    let t0 = bench_clock();
+    for _ in 0..PAIRS / 16 {
+        for h in &mut held {
+            *h = f.alloc().expect("a frame");
+        }
+        for h in &held {
+            f.free(*h);
+        }
+    }
+    bench_clock() - t0
+}
+
+/// `RESERVE` outside the allocator's lock (today) and under it, taking
+/// turns; the two runs of today in each round say how much is noise.
+pub(super) fn probe(console: &mut impl Console) {
+    use core::fmt::Write;
+    const ROUNDS: usize = 1500;
+    let all = crate::smp::count();
+    for cpus in [1, all] {
+        let mut times: [Vec<u64>; 4] = Default::default();
+        for _ in 0..ROUNDS {
+            for (i, f) in [today, locked, locked, today].into_iter().enumerate() {
+                let f: fn(u64) -> u64 = f;
+                for cpu in 1..cpus {
+                    crate::smp::post(cpu, f, 0);
+                }
+                let mut sum = f(0);
+                for cpu in 1..cpus {
+                    sum += crate::smp::join(cpu);
+                }
+                times[i].push(sum / cpus as u64);
+            }
+        }
+        for (t, name) in times.iter_mut().zip(["today", "locked", "locked", "today"]) {
+            t.sort_unstable();
+            let at = |p: usize| bench_ns(t[ROUNDS * p / 100]).unwrap_or(0) * 100 / PAIRS;
+            let _ = writeln!(
+                rhizo_hal::ConsoleWriter(console),
+                "probe cpus={cpus} {name} pair_ns_x100 p10={} p50={} p90={}",
+                at(10),
+                at(50),
+                at(90)
+            );
+        }
+        if all == 1 {
+            break;
+        }
+    }
+}

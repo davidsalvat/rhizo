@@ -271,6 +271,11 @@ impl Frames for KernelFrames {
 /// for a frame the page cache filled, which nobody was charged for.
 #[inline(always)]
 fn drop_ref(phys: u64, size: PageSize) -> bool {
+    drop_ref_with(phys, size, |_| ())
+}
+
+#[inline(always)]
+fn drop_ref_with(phys: u64, size: PageSize, raise: impl FnOnce(bool)) -> bool {
     let _p = cost::scope(Part::Frames);
     let index = (phys / FRAME_SIZE) as usize;
     // What goes with the last reference: for a frame of a split page, the
@@ -301,7 +306,10 @@ fn drop_ref(phys: u64, size: PageSize) -> bool {
     };
     drop(s);
     if !shared {
-        memory::with_frames(|f| f.free_contiguous(first, frames));
+        memory::with_frames(|f| {
+            f.free_contiguous(first, frames);
+            raise(credit);
+        });
     }
     credit
 }
@@ -347,4 +355,21 @@ pub(super) fn sharing<R>(shares: bool, f: impl FnOnce() -> R) -> R {
 #[inline(never)]
 pub(super) fn release_frame(phys: u64, size: PageSize) {
     KernelFrames.free(phys, size);
+}
+
+#[cfg(feature = "bench-cell")]
+impl rhizo_cell::quota::Aside for KernelFrames {
+    #[inline(always)]
+    fn take(&mut self, aside: &core::sync::atomic::AtomicU64) -> Option<u64> {
+        let _p = cost::scope(Part::Frames);
+        memory::take_locked(aside)
+    }
+    #[inline(always)]
+    fn give(&mut self, phys: u64, aside: &core::sync::atomic::AtomicU64, more: u64) -> bool {
+        drop_ref_with(phys, PageSize::Small, |credit| {
+            if credit {
+                aside.fetch_add(more, core::sync::atomic::Ordering::Relaxed);
+            }
+        })
+    }
 }

@@ -195,7 +195,7 @@ impl Drop for Meter {
 
 /// Frames set aside ([`RESERVE`]).
 #[derive(Debug, Default)]
-pub struct Reserve(AtomicU64);
+pub struct Reserve(pub AtomicU64);
 
 impl Reserve {
     pub const fn new() -> Self {
@@ -545,5 +545,40 @@ mod tests {
                 ..Quota::NONE
             }
         );
+    }
+}
+
+/// Probe: `Metered` with the reserve changed under the allocator's lock.
+pub trait Aside {
+    fn take(&mut self, aside: &AtomicU64) -> Option<u64>;
+    fn give(&mut self, phys: u64, aside: &AtomicU64, more: u64) -> bool;
+}
+pub struct Locked<'a, A> {
+    pub frames: A,
+    pub meter: &'a Meter,
+}
+impl<A: Aside> Locked<'_, A> {
+    #[inline(always)]
+    pub fn alloc(&mut self) -> Option<u64> {
+        let was = self.meter.used.get();
+        let used = was.checked_add(1)?;
+        if used > self.meter.limit.get() {
+            return None;
+        }
+        self.meter.used.set(used);
+        let phys = self.frames.take(&RESERVE.0);
+        if phys.is_none() {
+            self.meter.used.set(was);
+        }
+        phys
+    }
+    #[inline(always)]
+    pub fn free(&mut self, phys: u64) {
+        let (used, limit) = (self.meter.used.get(), self.meter.limit.get());
+        let less = used.saturating_sub(1);
+        let more = held(less, limit) - held(used, limit);
+        if self.frames.give(phys, &RESERVE.0, more) {
+            self.meter.used.set(less);
+        }
     }
 }
