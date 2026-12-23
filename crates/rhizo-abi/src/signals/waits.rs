@@ -338,7 +338,7 @@ pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
             .threads
             .get(tid)
             .map(|t| t.wait)
-            .filter(|&w| tid != current && w != Wait::Ready)
+            .filter(|&w| w != Wait::Ready)
         else {
             continue;
         };
