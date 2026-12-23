@@ -103,6 +103,17 @@ pub fn pci_window() -> Option<rhizo_virtio::pci::Window> {
     None
 }
 
+/// Whether [`map_device`] can still map registers at `phys` once cells
+/// exist: only under a top-level entry the kernel had before, which their
+/// roots copied.
+#[cfg(feature = "cells")]
+pub fn late_device(phys: u64) -> bool {
+    use rhizo_hal::PhysicalMemory;
+    use rhizo_mm::paging::EntryFormat;
+    let slot = (DirectMap::virt(phys) >> 39 & 511) * 8;
+    Format::is_valid(DirectMap.read_u64(crate::memory::kernel_tables().root() + slot))
+}
+
 /// Maps the `len` bytes of device registers at physical `phys` uncached
 /// where [`Mmio::new`] reaches them (pages the direct map already covers
 /// are left as they are). Call before the first cell exists: cell roots
