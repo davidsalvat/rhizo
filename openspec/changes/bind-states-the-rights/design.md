@@ -34,6 +34,15 @@ tools on cell 3: observe (the file asked for observe,message,control)
 same checks as the kernel. The audit record says both too, from the kernel's
 own reading.
 
+The file is untrusted, and so is what is printed of it. Rights are printed from
+`rhizo`'s fixed list of names, one for each bit it knows, and unknown bits as
+their number, never as bytes of the file. The label goes through the filter
+that cells' text goes through before a terminal.
+
+The file is read twice, by `rhizo` for the line and by the kernel for the
+grant. A test holds the two together: the rights in the line are those that
+`rhizo grants` lists once the cell has resumed.
+
 If the intersection is empty, the kernel refuses the load, as it does a label
 the file does not record, so nothing is left to fail at the resume:
 

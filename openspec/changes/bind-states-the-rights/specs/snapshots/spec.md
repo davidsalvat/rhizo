@@ -19,7 +19,7 @@ be refused.
 
 #### Scenario: A file that asks for more
 - **WHEN** a file is changed to record every right under `server`, and is loaded once with `--bind server=S:message` and once with `--bind server=S`, and each is resumed
-- **THEN** the first holds `message` on `S` and nothing else, the second `observe` and nothing else, and each `rhizo load` prints the rights the file asked for
+- **THEN** the first holds `message` on `S` and nothing else, the second `observe` and nothing else, and each `rhizo load` prints the rights the file asked for, by name, and those granted, which are the ones `rhizo grants` then lists
 
 #### Scenario: No right left
 - **WHEN** a file that records only `message` under `server` is loaded with `--bind server=S`
