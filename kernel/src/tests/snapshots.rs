@@ -43,8 +43,10 @@ fn from_file(snapshot: &Snapshot) -> Snapshot {
 /// slice.
 #[derive(Default)]
 pub(super) struct Rounds {
-    /// What the cell was at the last round, besides its memory.
-    last: alloc::string::String,
+    /// The last file up to its files section's end: threads, memory, files.
+    file: Vec<u8>,
+    /// The rest of the cell then.
+    rest: alloc::string::String,
     /// Rounds that went through a file.
     pub(super) files: u32,
 }
@@ -53,37 +55,28 @@ impl Rounds {
     /// `snapshot` as a file read back, and a dot on the console: a round is
     /// slow on a loaded machine, and xtask kills a VM silent for 30 s.
     ///
-    /// Or `snapshot` itself, and no dot, if nothing of the cell besides its
-    /// memory has changed since the last round: no register or wait of any
-    /// thread, nor its files, pipes, sockets or handles. (The CPU time it
-    /// used and the number and generation each resume gives it are not
-    /// looked at.) A lazy resume from a file can spend a whole slice
-    /// restoring pages, and reading the cell back again forgets them, so it
-    /// might never run. This way they stay mapped; if it still does not
-    /// run, that limit ends the test. Memory a slice changed and nothing
-    /// else goes through a file with the next change of the rest.
+    /// Or `snapshot` itself, and no dot, if the file would hold the cell as
+    /// the last one did, but for the number and generation each resume
+    /// gives it. A lazy resume from a file can spend a whole slice restoring
+    /// pages, and reading the cell back again forgets them, so it might
+    /// never run. This way they stay mapped; if it still does not run, that
+    /// limit ends the test.
     pub(super) fn reload(&mut self, snapshot: Snapshot) -> Snapshot {
-        let mut state = snapshot.state();
-        state.cpu_ns = 0;
+        let crc = crate::arch::mem::crc32c;
+        let bytes = snapshot.export(&DirectMap, crc);
+        let files = snapshot.files_bytes();
+        let at = bytes.windows(files.len()).rposition(|w| w == files);
+        let file = &bytes[..at.expect("its files") + files.len()];
         let mut tree = snapshot.tree();
         (tree.pid, tree.generation) = (0, 0);
-        let now = alloc::format!(
-            "{state:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
-            snapshot.wx(),
-            snapshot.threads(0),
-            snapshot.deadlines(0),
-            snapshot.files_bytes(),
-            snapshot.sockets(),
-            snapshot.handles(),
-            tree,
-        );
-        if now == self.last {
+        let rest = alloc::format!("{:?} {:?} {tree:?}", snapshot.sockets(), snapshot.handles());
+        if file == self.file && rest == self.rest {
             return snapshot;
         }
-        self.last = now;
+        (self.file, self.rest) = (file.to_vec(), rest);
         self.files += 1;
         arch::console::BootConsole.write_bytes(b".");
-        from_file(&snapshot)
+        Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("valid")
     }
 }
 
