@@ -474,7 +474,7 @@ fn an_oversized_frame_is_refused_and_the_next_one_found() {
 #[test]
 fn a_message_too_long_for_a_frame_is_a_refusal() {
     let forged = Message::Hello { version: 9 }.encode(0);
-    let mut data = forged.repeat(MAX_PAYLOAD / forged.len());
+    let mut data = forged.repeat(MAX_PAYLOAD / forged.len() + 1);
     let bytes = Message::Output {
         cell: 1,
         data: data.clone(),

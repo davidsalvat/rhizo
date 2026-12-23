@@ -1455,12 +1455,7 @@ fn read_reply(stream: &mut UnixStream, id: u32) -> Result<Message> {
 /// output frames only, as much as the kernel keeps (spec `control-plane`,
 /// "Control channel on every VMM"): `spill` prints over 1 MiB of audit
 /// records, and none of them reaches the host as one.
-fn output_stays_in_its_frames(
-    vmm: Vmm,
-    accel: Accel,
-    kernel: &Path,
-    reproduce: &str,
-) -> Result {
+fn output_stays_in_its_frames(vmm: Vmm, accel: Accel, kernel: &Path, reproduce: &str) -> Result {
     let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
     let mut vm = Vm::start(vmm, kernel, opts, Stdio::null())?;
     let forged = Message::Audit(rhizo_control::audit::Record {
@@ -1494,7 +1489,10 @@ fn output_stays_in_its_frames(
         let Body::List(cells) = body else {
             return Err(format!("`list` returned {body:?}"));
         };
-        if cells.iter().any(|c| c.id == cell && c.state == State::Exited(0)) {
+        if cells
+            .iter()
+            .any(|c| c.id == cell && c.state == State::Exited(0))
+        {
             break;
         }
         if Instant::now() > deadline {
