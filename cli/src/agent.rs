@@ -140,13 +140,13 @@ pub fn run(client: &mut Client, run: &args::Run) -> Result<(), String> {
         let (_, message) = client.next()?;
         let (cell, data) = match message {
             Message::Output { cell, data } => (cell, data),
-            Message::Ended { cell, state } if cell == agent => {
+            Message::Ended { cell, state, .. } if cell == agent => {
                 if branches.is_empty() {
                     return Err(format!("the agent ended before its fork: {state:?}"));
                 }
                 continue;
             }
-            Message::Ended { cell, state } => {
+            Message::Ended { cell, state, .. } => {
                 if state != State::Exited(0) {
                     return Err(format!("branch cell {cell} ended: {state:?}"));
                 }

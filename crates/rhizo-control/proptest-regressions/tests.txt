@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc ac22085d308ab695447bd3678f25868b997bd5997b47b7e702e53b5e9e28c46c # shrinks to message = Done { ns: 0, body: Grants([GrantInfo { id: 0, holder: 0, object: Cell(0), rights: 4096, label: [], grantor: 0, parent: None }]) }, id = 0
 cc 888fa0d63f60e71e403962f69b392d5f5f6977fe26b65d5077e562241bfa42e9 # shrinks to request = Scoped { root: 0, request: Grant { to: 0, object: Cell(0), rights: 4096, label: [] } }, id = 0
+cc 419d0463c32661c674ce72440ca4050c05546275e7b7b0f0e4ac0bba8058070c # shrinks to request = Unwatch { id: 0, cells: [] }, id = 0

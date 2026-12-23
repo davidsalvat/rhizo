@@ -106,6 +106,20 @@ pub(super) fn retarget(old: u32, new: u32) {
     }
 }
 
+/// Where a signal from the host went ([`Host::signal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Posted {
+    /// Into a live cell's records.
+    Live,
+    /// Held for a suspended cell's resume.
+    Held,
+    /// Past the bounds of a suspended cell's held signals (a real-time
+    /// one, or one more for a thread), as a cell's notice would be.
+    Dropped,
+    /// To a cell that is neither live nor suspended.
+    Gone,
+}
+
 impl Host {
     /// How many notices kept for parked cells were dropped past their
     /// bounds (tests).
@@ -163,29 +177,60 @@ impl Host {
     /// `SIGKILL`; one that wakes a thread is kept, and the cell runs next,
     /// to get it with its tables ([`post_kept`]), or end as a fault if
     /// they still do not fit, as it would at its deadline.
-    fn post_notice(&mut self, notice: Notice) {
+    fn post_notice(&mut self, notice: Notice) -> Posted {
         if self.suspended.contains(&notice.target) {
-            self.held_signals.hold(notice);
-        } else if let Some((mut live, wake)) = self.take_to_end(notice.target) {
+            return match self.held_signals.hold(notice) {
+                true => Posted::Held,
+                false => Posted::Dropped,
+            };
+        }
+        if let Some((mut live, wake)) = self.take_to_end(notice.target) {
             let mut runs = false;
             match park::unpark(&mut live) {
                 park::Unparked::Refused if notice.sig == SIGKILL => {
                     self.end(live, Ending::Signal(SIGKILL.into()));
-                    return;
+                    return Posted::Live;
                 }
                 park::Unparked::Refused
                     if has_kept(live.cell.id) || live.abi.notice_wakes(&live.cell, &notice) =>
                 {
                     keep_notice(notice);
                     self.requeue(live, None);
-                    return;
+                    return Posted::Live;
                 }
                 park::Unparked::Refused | park::Unparked::Back => {}
                 park::Unparked::Kept => runs = post_kept(&mut live),
             }
             runs |= post(&mut live, notice);
             self.requeue(live, if runs { None } else { wake });
+            return Posted::Live;
         }
+        Posted::Gone
+    }
+
+    /// Sends signal `sig` from the host to cell `target` (design D9): as
+    /// a notice between cells, within the same bounds, with `si_code`
+    /// `SI_KERNEL` and `si_pid` 0.
+    #[cfg_attr(
+        not(any(feature = "control", feature = "ktest")),
+        allow(dead_code, reason = "used by the control kernel and in-kernel tests")
+    )]
+    pub fn signal(&mut self, target: u32, sig: u8) -> Posted {
+        // `SI_KERNEL`, as for the kernel's own signals.
+        let info = rhizo_cell::signals::Info {
+            code: 0x80,
+            pid: 0,
+            addr: 0,
+        };
+        // The host's domain, 0: it shares no room with a cell's.
+        let domain = 0;
+        self.post_notice(Notice {
+            target,
+            tid: 0,
+            sig,
+            domain,
+            info,
+        })
     }
 
     /// Posts the signals held for suspended cell `origin` into `live`,

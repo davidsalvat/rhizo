@@ -3,7 +3,7 @@
 //! and `SIGPIPE` raised by the kernel; and signals between cells.
 
 use super::*;
-use crate::cell::now_ns;
+use crate::cell::{Posted, now_ns};
 use rhizo_cap::{Actor, Egress, Error as CapError, Limits, Rights, Spec};
 use rhizo_cell::quota::Quota;
 
@@ -36,6 +36,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(forged_sigreturn),
     ktest_case!(signal_frame_nowhere),
     ktest_case!(signal_storm),
+    ktest_case!(host_signals_are_bounded_as_cells_are),
+    ktest_case!(a_host_signal_to_a_suspended_cell_waits_for_its_resume),
     ktest_case!(syscall_fuzzer_with_handlers),
 ];
 
@@ -707,6 +709,53 @@ fn storm_next_to_a_neighbour() {
     assert!(host.write_file(storm, b"/end", b""));
     host.run(|h| h.finished(storm).is_some());
     assert_eq!(ended(&host, storm).0, Ending::Exit(0));
+}
+
+/// Signals from the host (design D9) take the bounds of a cell's: 10 000
+/// `SIGTERM`s and 1000 real-time signals to a cell that blocks them all
+/// leave one `SIGTERM` and 64 real-time ones pending, and every frame
+/// comes back once it ends.
+fn host_signals_are_bounded_as_cells_are() {
+    let before = memory_balance();
+    {
+        let mut host = Host::new();
+        let blocker = ready(&mut host, &[b"blocker"]);
+        let charged = host.charged_frames(blocker);
+        for _ in 0..10_000 {
+            assert_eq!(host.signal(blocker, 15), Posted::Live);
+        }
+        for i in 0..1000u32 {
+            let sig = 34 + (i % 31) as u8;
+            assert_eq!(host.signal(blocker, sig), Posted::Live);
+        }
+        assert_eq!(host.charged_frames(blocker), charged, "nothing grew");
+        assert!(host.write_file(blocker, b"/end", b""));
+        host.run(|h| h.finished(blocker).is_some());
+        let took = "ready\nstandard 1 realtime 64\n";
+        assert_eq!(ended(&host, blocker), (Ending::Exit(0), took.into()));
+    }
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// A signal from the host to a suspended cell waits for its resume within
+/// the bounds of a cell's (design D8, D9): any number of `SIGTERM`s are
+/// one held signal, a real-time one is dropped, a cell gone takes none,
+/// and the resumed cell gets `SIGTERM` (it has no handler until signal
+/// state is in snapshots, task 4.1).
+fn a_host_signal_to_a_suspended_cell_waits_for_its_resume() {
+    let mut host = Host::new();
+    let target = target_root(&mut host);
+    let snapshot = host.suspend(target).expect("suspend");
+    for _ in 0..1000 {
+        assert_eq!(host.signal(target, 15), Posted::Held);
+    }
+    assert_eq!(host.signal(target, 40), Posted::Dropped);
+    assert_eq!(host.signal(9999, 15), Posted::Gone);
+    let resumed = host
+        .resume(snapshot, Resume::Eager, true, false)
+        .expect("resume");
+    host.run(|h| h.finished(resumed).is_some());
+    assert_eq!(ended(&host, resumed), (Ending::Signal(15), "".into()));
 }
 
 /// Spec `isolation`, "Random calls with handlers": the fuzzer of

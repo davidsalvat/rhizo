@@ -165,6 +165,9 @@ Commands:
                              line says how much)
   kill <id> [--tree]         End a cell, or forget one that ended (--tree:
                              its whole subtree)
+  kill --signal <sig> <id> [--tree]
+                             Send a cell a signal (TERM, SIGTERM or 1 to 64;
+                             --tree: every cell of its subtree; protocol 10)
   reparent <id> --to <id|root> [--cpus <set>]
                              Move a cell under another, or make it a root
                              (--cpus: with an exclusive CPU set, protocol 5)
@@ -422,6 +425,12 @@ pub enum Command {
     Attach(u32),
     Kill(u32),
     KillTree(u32),
+    /// Sends signal `sig` to a cell, or with `tree` to its subtree.
+    Signal {
+        id: u32,
+        sig: u8,
+        tree: bool,
+    },
     /// Moves a cell under `to` (0: makes it a root, with the exclusive
     /// CPU set `cpus`, 0 for none).
     Reparent {
@@ -577,6 +586,24 @@ fn number<T: std::str::FromStr>(what: &str, value: &str) -> Result<T, String> {
     value
         .parse()
         .map_err(|_| format!("{what}: `{value}` is not a number"))
+}
+
+/// Names of the standard signals, from 1 (Linux's numbers, as in a cell).
+const SIGNALS: [&str; 31] = [
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2",
+    "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG",
+    "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
+];
+
+/// A signal by name (`TERM`, `SIGTERM`, any case) or number (1 to 64).
+fn signal(value: &str) -> Result<u8, String> {
+    let upper = value.to_ascii_uppercase();
+    let name = upper.strip_prefix("SIG").unwrap_or(&upper);
+    let found = match SIGNALS.iter().position(|&s| s == name) {
+        Some(i) => Some(i as u8 + 1),
+        None => value.parse().ok().filter(|n| (1..=64).contains(n)),
+    };
+    found.ok_or_else(|| format!("signal: `{value}` is neither a signal's name nor 1 to 64"))
 }
 
 fn id(args: &[String], command: &str) -> Result<u32, String> {
@@ -758,9 +785,18 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             _ => return Err("usage: rhizo grants [<id>]".into()),
         }),
         "attach" => Command::Attach(id(args, "attach")?),
-        "kill" => match id_tree(args, "kill")? {
-            (id, false) => Command::Kill(id),
-            (id, true) => Command::KillTree(id),
+        "kill" => match args.iter().position(|a| a == "--signal") {
+            Some(at) => {
+                let usage = "usage: rhizo kill --signal <sig> <id> [--tree]";
+                let sig = signal(args.get(at + 1).ok_or(usage)?)?;
+                let rest: Vec<String> = [&args[..at], &args[at + 2..]].concat();
+                let (id, tree) = id_tree(&rest, "kill --signal <sig>")?;
+                Command::Signal { id, sig, tree }
+            }
+            None => match id_tree(args, "kill")? {
+                (id, false) => Command::Kill(id),
+                (id, true) => Command::KillTree(id),
+            },
         },
         "reparent" => {
             let usage = "usage: rhizo reparent <id> --to <id|root> [--cpus <set>]";
@@ -2229,6 +2265,20 @@ mod tests {
         assert_eq!(command("ps --tree"), Command::PsTree);
         assert!(parse_words("ps --forest").is_err());
         assert_eq!(command("kill 3 --tree"), Command::KillTree(3));
+        let signal = |id, sig, tree| Command::Signal { id, sig, tree };
+        assert_eq!(command("kill --signal TERM 3"), signal(3, 15, false));
+        assert_eq!(command("kill 3 --signal sigint --tree"), signal(3, 2, true));
+        assert_eq!(command("kill --tree --signal 64 3"), signal(3, 64, true));
+        assert_eq!(command("kill --signal KILL 3"), signal(3, 9, false));
+        for bad in [
+            "kill --signal 0 3",
+            "kill --signal 65 3",
+            "kill --signal TEA 3",
+        ] {
+            assert!(parse_words(bad).is_err(), "{bad}");
+        }
+        assert!(parse_words("kill 3 --signal").is_err());
+        assert!(parse_words("kill --signal TERM").is_err());
         assert_eq!(command("suspend --tree 3"), Command::SuspendTree(3));
         assert_eq!(command("resume 3 --tree"), Command::ResumeTree(3));
         assert!(parse_words("kill 3 --all").is_err());

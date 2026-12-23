@@ -99,7 +99,7 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
     }
     .write(dir)?;
     let relay = Arc::new(Relay {
-        watches: Mutex::new(Watches::new(vm.protocol)),
+        watches: Mutex::new(Watches::new()),
         clients: Mutex::new(HashMap::new()),
         next: AtomicU64::new(1),
         kernel: vm.writer(),
@@ -280,7 +280,7 @@ mod tests {
     fn relay() -> (Arc<Relay>, Receiver<Frame>) {
         let (tx, requests) = channel();
         let relay = Relay {
-            watches: Mutex::new(Watches::new(VERSION)),
+            watches: Mutex::new(Watches::new()),
             clients: Mutex::default(),
             next: AtomicU64::new(1),
             kernel: Writer::new(Box::new(Kernel(tx, Decoder::new()))),
@@ -378,6 +378,7 @@ mod tests {
         let ended = Message::Ended {
             cell: CELL,
             state: State::Exited(0),
+            signal: None,
         };
         let mut frames = pieces(PIECES, watch);
         frames.push(frame(&ended, watch));

@@ -181,6 +181,20 @@ fn main() -> ExitCode {
                 println!("killed {id} and its subtree in {}", reply.timing());
                 Ok(())
             }
+            Command::Signal { id, sig, tree } => {
+                let request = Request::Signal {
+                    cell: id,
+                    sig,
+                    group: false,
+                    tree,
+                };
+                let reply = Client::connect(&dir)?.call(&request)?;
+                let Body::Signaled { sent, pending } = &reply.body else {
+                    return Err(format!("unexpected reply {:?}", reply.body));
+                };
+                println!("{} in {}", signaled(sig, sent, pending), reply.timing());
+                Ok(())
+            }
             Command::Reparent { id, to, cpus } => {
                 let request = Request::Reparent { cell: id, to, cpus };
                 let reply = Client::connect(&dir)?.call(&request)?;
@@ -789,6 +803,32 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
 }
 
 /// Shows cell `id`'s output until it ends.
+/// What `kill --signal` reached, for people: the cells it was sent to and
+/// the suspended ones that hold it until they are resumed.
+fn signaled(sig: u8, sent: &[u32], pending: &[u32]) -> String {
+    let cells = |ids: &[u32]| {
+        ids.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match (sent, pending) {
+        ([], []) => {
+            format!("signal {sig} reached no cell (a suspended cell holds no real-time signal)")
+        }
+        (sent, []) => format!("sent signal {sig} to {}", cells(sent)),
+        ([], pending) => format!(
+            "signal {sig} pending in suspended {} until resumed",
+            cells(pending)
+        ),
+        (sent, pending) => format!(
+            "sent signal {sig} to {}; pending in suspended {} until resumed",
+            cells(sent),
+            cells(pending)
+        ),
+    }
+}
+
 fn attach(client: &mut Client, id: u32) -> Result<(), String> {
     attach_to(client, id, None)
 }
@@ -807,8 +847,11 @@ fn attach_to(client: &mut Client, id: u32, watch: Option<u32>) -> Result<(), Str
                 let _ = out.write_all(&data);
                 let _ = out.flush();
             }
-            (w, Message::Ended { state, .. }) if w == watch => {
-                println!("[rhizo] cell {id} {}", describe(state));
+            (w, Message::Ended { state, signal, .. }) if w == watch => {
+                match signal {
+                    Some(sig) => println!("[rhizo] cell {id} killed by signal {sig}"),
+                    None => println!("[rhizo] cell {id} {}", describe(state)),
+                }
                 return Ok(());
             }
             (w, Message::Failed { error, .. }) if w == watch => {
@@ -1357,6 +1400,22 @@ fn cmd_stats(dir: &Dir) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// What `kill --signal` prints of its reply.
+    #[test]
+    fn kill_signal_names_what_it_reached() {
+        use super::signaled;
+        assert_eq!(signaled(15, &[3, 4], &[]), "sent signal 15 to 3, 4");
+        assert_eq!(
+            signaled(2, &[3], &[5]),
+            "sent signal 2 to 3; pending in suspended 5 until resumed"
+        );
+        assert_eq!(
+            signaled(15, &[], &[5]),
+            "signal 15 pending in suspended 5 until resumed"
+        );
+        assert!(signaled(40, &[], &[]).starts_with("signal 40 reached no cell"));
+    }
+
     /// The state a host left when it went down names a process: another has
     /// its number after the reboot, and nobody listens on the socket.
     #[test]
