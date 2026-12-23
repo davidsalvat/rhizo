@@ -165,6 +165,39 @@ pub trait EntryFormat {
     fn is_kept(entry: u64) -> bool;
 }
 
+/// The software marks of a leaf: write-or-execute, clean and kept.
+const MARKS: PageFlags =
+    PageFlags(PageFlags::WRITE_OR_EXEC.0 | PageFlags::CLEAN.0 | PageFlags::KEPT.0);
+
+/// The bits of an entry, `wx`, `clean` and `kept` in one architecture's
+/// encoding, for the marks among `flags`.
+#[cold]
+#[inline(never)]
+fn marks(flags: PageFlags, wx: u64, clean: u64, kept: u64) -> u64 {
+    let mut e = 0;
+    if flags.contains(PageFlags::WRITE_OR_EXEC) {
+        e |= wx;
+    }
+    if flags.contains(PageFlags::CLEAN) {
+        e |= clean;
+    }
+    if flags.contains(PageFlags::KEPT) {
+        e |= kept;
+    }
+    e
+}
+
+/// The bits of an x86_64 leaf for its device flag and marks.
+#[cold]
+#[inline(never)]
+fn rare_x86(flags: PageFlags) -> u64 {
+    let mut e = marks(flags, x86::WX, x86::CLEAN, x86::KEPT);
+    if flags.contains(PageFlags::DEVICE) {
+        e |= x86::WRITE_THROUGH | x86::CACHE_DISABLE;
+    }
+    e
+}
+
 /// x86_64 4-level paging entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct X86_64;
@@ -197,30 +230,19 @@ impl EntryFormat for X86_64 {
     }
 
     fn leaf(phys: u64, size: PageSize, flags: PageFlags) -> u64 {
-        let mut e = phys | x86::PRESENT;
-        if flags.contains(PageFlags::WRITABLE) {
-            e |= x86::WRITABLE;
-        }
-        if flags.contains(PageFlags::USER) {
-            e |= x86::USER;
-        }
-        if flags.contains(PageFlags::NO_EXECUTE) {
-            e |= x86::NO_EXECUTE;
-        }
-        if flags.contains(PageFlags::DEVICE) {
-            e |= x86::WRITE_THROUGH | x86::CACHE_DISABLE;
-        }
+        // Every page a resume maps comes through here: writable and user
+        // are moved in place by one shift (`PageFlags` bits 0 and 1 are
+        // entry bits 1 and 2), no-execute by another (bit 2 to 63), and
+        // the rare flags (device memory, the marks) take one test.
+        const _: () = assert!(x86::WRITABLE == 1 << 1 && x86::USER == 1 << 2);
+        const _: () = assert!(x86::NO_EXECUTE == 1 << 63 && PageFlags::NO_EXECUTE.0 == 1 << 2);
+        let f = u64::from(flags.0);
+        let mut e = phys | x86::PRESENT | (f & 3) << 1 | (f >> 2 & 1) << 63;
         if size != PageSize::Small {
             e |= x86::HUGE;
         }
-        if flags.contains(PageFlags::WRITE_OR_EXEC) {
-            e |= x86::WX;
-        }
-        if flags.contains(PageFlags::CLEAN) {
-            e |= x86::CLEAN;
-        }
-        if flags.contains(PageFlags::KEPT) {
-            e |= x86::KEPT;
+        if flags.0 & (MARKS.0 | PageFlags::DEVICE.0) != 0 {
+            e |= rare_x86(flags);
         }
         e
     }
@@ -385,14 +407,10 @@ impl EntryFormat for Aarch64 {
                 e |= a64::PXN;
             }
         }
-        if flags.contains(PageFlags::WRITE_OR_EXEC) {
-            e |= a64::WX;
-        }
-        if flags.contains(PageFlags::CLEAN) {
-            e |= a64::CLEAN;
-        }
-        if flags.contains(PageFlags::KEPT) {
-            e |= a64::KEPT;
+        // The marks are rare: one test on the common path (every page a
+        // resume maps), and each set apart.
+        if flags.0 & MARKS.0 != 0 {
+            e |= marks(flags, a64::WX, a64::CLEAN, a64::KEPT);
         }
         e
     }
