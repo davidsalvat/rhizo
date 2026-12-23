@@ -12,7 +12,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(tree_operations),
     ktest_case!(cascade_and_promote),
     ktest_case!(a_child_that_ends_during_its_move),
+    ktest_case!(an_end_told_to_the_host_leaves_its_room),
     ktest_case!(children_promoted_as_they_end),
+    ktest_case!(a_child_told_gone_leaves_its_room),
     ktest_case!(files_count_in_the_memory_limit),
     ktest_case!(a_reserved_root_keeps_its_memory),
     ktest_case!(memory_lowered_while_suspended_holds),
@@ -331,6 +333,39 @@ fn a_child_that_ends_during_its_move() {
     assert!(host.tree().is_empty());
 }
 
+/// The host finds that a child ended in the middle of one operation, and is
+/// told of it: the next one, before another look, has the child's budget.
+fn an_end_told_to_the_host_leaves_its_room() {
+    if crate::smp::count() == 1 {
+        return;
+    }
+    let mut host = Host::new();
+    let parent = idle(&mut host);
+    assert!(host.set_limits(parent, quota(64), 1));
+    let cell = super::handles::handles_in(&mut host, &[b"echo"]);
+    host.adopt(cell, parent, child(8, 0), Actor::Host)
+        .expect("placed");
+    let next = idle(&mut host);
+    let mut looks = 0;
+    host.run(|h| {
+        looks += 1;
+        if looks == 2 {
+            super::handles::go(h, cell);
+            let until = crate::cell::now_ns() + 200_000_000;
+            while crate::cell::now_ns() < until {
+                core::hint::spin_loop();
+            }
+            assert!(h.suspend(cell).is_none(), "it ended");
+            assert!(h.take_finished().iter().any(|f| f.id == cell), "told");
+            h.adopt(next, parent, child(8, 0), Actor::Host)
+                .expect("room for one child");
+        }
+        looks > 1
+    });
+    assert!(host.kill(parent));
+    assert!(host.tree().is_empty());
+}
+
 /// Hostile (spec `cell-hierarchy`, promotion): cells that promote their
 /// children as these end, on every CPU, leave a tree without them. Both
 /// budgets twice over fit in memory: a copy holds its maker's whole limit
@@ -350,6 +385,45 @@ fn children_promoted_as_they_end() {
         for asker in askers {
             assert_eq!(ended(&host, asker), (Ending::Exit(0), "done\n".into()));
         }
+        assert!(host.tree().is_empty());
+        host.take_finished();
+    }
+    // Each of these ends once promoted, so all 24 are, and each takes its MiB
+    // from the budget for good: with the 276 KiB of the asker itself, the most
+    // it is asked for.
+    let asker = spawn(&mut host, "asker", &[b"keeper"]);
+    assert!(host.set_limits(asker, quota(26), 26), "a budget");
+    host.grant_kernel(asker, kernel::SPAWN | kernel::NARROW)
+        .expect("kernel endpoint");
+    host.run(|_| false);
+    assert_eq!(
+        ended(&host, asker),
+        (Ending::Exit(0), "promoted 24\n".into())
+    );
+    assert!(host.tree().is_empty());
+}
+
+/// A cell told that a child is gone gets another in its room by a request it
+/// sent already: the budget is back with the answer (spec `cell-hierarchy`,
+/// budgets).
+fn a_child_told_gone_leaves_its_room() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    for _ in 0..12 {
+        let asker = spawn(&mut host, "asker", &[b"refill"]);
+        assert!(host.set_limits(asker, quota(4), 2), "a budget");
+        host.grant_kernel(asker, kernel::SPAWN | kernel::NARROW)
+            .expect("kernel endpoint");
+        host.run(|_| {
+            // Looks away, so that what the cell asks in one go is there in
+            // one go.
+            let until = crate::cell::now_ns() + 1_000_000;
+            while crate::cell::now_ns() < until {
+                core::hint::spin_loop();
+            }
+            false
+        });
+        assert_eq!(ended(&host, asker), (Ending::Exit(0), "done\n".into()));
         assert!(host.tree().is_empty());
         host.take_finished();
     }

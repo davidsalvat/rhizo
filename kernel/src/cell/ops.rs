@@ -271,6 +271,7 @@ impl Host {
         )
     )]
     pub fn take_finished(&mut self) -> Vec<Finished> {
+        self.settle(); // an end told of has given its budget back
         core::mem::take(&mut self.finished)
     }
 

@@ -236,7 +236,8 @@ impl Host {
     pub(super) fn serve_requests(&mut self) {
         ASKED.store(false, Ordering::Release);
         // Ends found in the middle of another change of the tree come first
-        // (`Host::gather`).
+        // (`Host::gather`), here and before each request: a cell that knows
+        // of an end asks with the budget it gave back.
         self.settle();
         // Notices between cells raise `ASKED` too (hook H1 of `add-signals`,
         // design D10): the host's loop tests one flag for both.
@@ -253,6 +254,7 @@ impl Host {
         };
         let mut served = 0;
         while let Some(asked) = self.with_handles(|net, _, _| take(net)) {
+            self.settle();
             served += 1;
             let (id, reply, give) = match CellRequest::decode(&asked.bytes) {
                 Err((id, rhizo_control::Error::UnknownKind)) => (id, Err(EOPNOTSUPP), Vec::new()),

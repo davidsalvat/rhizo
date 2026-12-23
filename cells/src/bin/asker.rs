@@ -323,13 +323,17 @@ fn ask(k: usize, kind: u8, payload: &[u8], fds: &[u32]) -> (isize, [u32; 4], usi
 
 /// Sends request `kind` with `payload` and the descriptors `fds` on `k`.
 fn send(k: usize, kind: u8, payload: &[u8], fds: &[u32]) {
+    check(try_send(k, kind, payload, fds), "send a request");
+}
+
+/// [`send`], or `false` when the endpoint takes nothing.
+fn try_send(k: usize, kind: u8, payload: &[u8], fds: &[u32]) -> bool {
     let mut frame = [0u8; 256];
     frame[..4].copy_from_slice(&[1, b'Z', VERSION, kind]);
     frame[4..8].copy_from_slice(&7u32.to_le_bytes());
     frame[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     frame[12..12 + payload.len()].copy_from_slice(payload);
-    let sent = send_fds(k, &frame[..12 + payload.len()], fds);
-    check(sent >= 0, "send a request");
+    send_fds(k, &frame[..12 + payload.len()], fds) >= 0
 }
 
 /// A request's payload, written field by field as `rhizo_control` encodes
@@ -677,48 +681,119 @@ fn bomb() -> i32 {
 }
 
 /// Makes children that end at once or a little later, and asks for the
-/// promotion of each: it lands before, while or after the child ends. The
-/// first one stays until it has been promoted.
-fn promoter() -> i32 {
+/// promotion of each: it lands before, while or after the child ends. If they
+/// `stay`, each ends once it has been promoted.
+fn promoter(stay: bool) -> i32 {
     let k = kernel_now();
+    let mut promoted = 0;
     for round in 0..24u8 {
         let label = [b'p', b'0' + round / 10, b'0' + round % 10];
         let mut p = Payload::new();
         p.u8(0);
-        let stays = round == 0;
-        // It has two sockets: the endpoint it was copied with, and `up`.
-        let mib = 1 + u64::from(stays);
-        child(&mut p, &label, mib, 0, false, false, stays);
+        child(&mut p, &label, 1, 0, false, false, false);
         send(k, SPAWN, p.get(), &[]);
-        let (n, buf, fds, _) = reply_frame(k);
-        if n <= 0 && stays {
-            let up = open_rhizo(b"/run/rhizo/chan/up\0");
-            check(up >= 0, "open its end");
-            let mut word = [0u8; 8];
-            let at = word.as_mut_ptr() as usize;
-            let n = syscall(nr::READ, [up as usize, at, word.len(), 0, 0, 0]);
-            check(n == 3, "its parent's word");
-            return 0;
-        }
+        let (n, buf, _, _) = reply_frame(k);
         if n <= 0 {
-            for _ in 0..u32::from(round % 16) * 2_000 {
-                core::hint::spin_loop();
+            // A promoted cell is the first of a domain of its own.
+            while stay && syscall(nr::GETPID, [0; 6]) != 1 {
+                rhizo_cells::sleep_ns(100_000);
             }
-            return 0;
+            return if stay { 0 } else { spin_for(round) };
         }
-        check(errno_of(&buf) == 0, "a child");
+        if errno_of(&buf) != 0 {
+            line(b"FAIL a child", errno_of(&buf));
+            return 1;
+        }
         let mut p = Payload::new();
         p.bytes(&label);
-        // Refused if it is gone by now.
-        let e = ask(k, PROMOTE, p.get(), &[]).0;
-        if stays {
-            check(e == 0, "a promotion");
-            check(write(fds[0] as usize, b"bye") == 3, "let it go");
+        // Refused if it is gone by now, or while those promoted before it
+        // hold too much of the CPU weight, which they give back as they end.
+        let mut e = ask(k, PROMOTE, p.get(), &[]).0;
+        while stay && e != 0 {
+            rhizo_cells::sleep_ns(100_000);
+            e = ask(k, PROMOTE, p.get(), &[]).0;
         }
+        promoted += isize::from(e == 0);
+    }
+    match stay {
+        true => line(b"promoted", promoted),
+        false => print(b"done\n"),
+    }
+    0
+}
+
+/// A child that ends after a time of its own.
+fn spin_for(round: u8) -> i32 {
+    for _ in 0..u32::from(round % 16) * 2_000 {
+        core::hint::spin_loop();
+    }
+    0
+}
+
+/// With room for two children, which end by themselves at about the same
+/// time: asks in one go for the promotion of both and for the next two. A
+/// promotion refused, as the child is gone, leaves room for one of these.
+fn refill() -> i32 {
+    let k = kernel_now();
+    let spawn = |n: u8| {
+        let mut p = Payload::new();
+        p.u8(0);
+        child(&mut p, &[b'A' + n], 1, 0, false, false, false);
+        if !try_send(k, SPAWN, p.get(), &[]) {
+            rhizo_cells::exit(0); // the first child, copied between the two
+        }
+    };
+    let promote = |label: &[u8]| {
+        let mut p = Payload::new();
+        p.bytes(label);
+        send(k, PROMOTE, p.get(), &[]);
+    };
+    let mut took = 0;
+    let mut since = rhizo_cells::now_ns();
+    (0..2).for_each(spawn);
+    for round in 0..24u8 {
+        // The answers to the promotions and to the spawns; none in a new
+        // child.
+        let mut e = [0; 4];
+        for _ in 0..if round == 0 { 2 } else { REFUSED + 4 } {
+            let (n, buf, _, _) = reply_frame(k);
+            if n <= 0 {
+                // Runs a growing part of the time the last requests took,
+                // until both end among the next.
+                let until = rhizo_cells::now_ns() + took * u64::from(round) / 16;
+                while rhizo_cells::now_ns() < until {}
+                return 0;
+            }
+            e = [e[1], e[2], e[3], errno_of(&buf)];
+        }
+        let room = if round == 0 {
+            2
+        } else {
+            e[..2].iter().filter(|&&e| e != 0).count()
+        };
+        let made = e[2..].iter().filter(|&&e| e == 0).count();
+        if made != room {
+            line(b"FAIL gone children", room as isize);
+            line(b"new ones", made as isize);
+            return 1;
+        }
+        if room < 2 {
+            break; // the room of the one promoted went with it
+        }
+        let now = rhizo_cells::now_ns();
+        (took, since) = (now - since, now);
+        // Of no child: they take the time in which these two end.
+        (0..REFUSED).for_each(|_| promote(b"none"));
+        let first = 2 * round;
+        (first..first + 2).for_each(|n| promote(&[b'A' + n]));
+        (first + 2..first + 4).for_each(spawn);
     }
     print(b"done\n");
     0
 }
+
+/// Requests of [`refill`] that only take time.
+const REFUSED: usize = 8;
 
 fn escape() -> i32 {
     let k = kernel_now();
@@ -1380,7 +1455,9 @@ fn main() -> i32 {
         Some(b"spawn") => spawn(),
         Some(b"bomb") => bomb(),
         Some(b"escape") => escape(),
-        Some(b"promoter") => promoter(),
+        Some(b"promoter") => promoter(false),
+        Some(b"keeper") => promoter(true),
+        Some(b"refill") => refill(),
         Some(b"kinds") => kinds(),
         Some(b"stale") => stale(),
         Some(b"child") => child_each_wake(),
