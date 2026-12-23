@@ -15,11 +15,15 @@ replaced, so its place gives Linux's order:
 | an entry of `/run/rhizo` on either side | `EROFS`, as `rename` |
 | across two views, or a view and the cell's own files | `EXDEV`, even if the name is taken |
 | within a read-only view | `EROFS`, even if the name is taken |
-| the new name is taken: by a file, a directory, a view's mount point or the old file itself; or it is `.`, `..` or `/` | `EEXIST` |
+| the new name is taken: by a file, a directory, a snapshot view's mount point or the old file itself; or it is `.`, `..` or `/` | `EEXIST` |
 | a file, with a slash after either name | `ENOTDIR` |
-| a view's mount point as the old name | `EBUSY` |
+| a snapshot view's mount point as the old name | `EBUSY` |
 | a directory into itself | `EINVAL` |
 | otherwise | moved |
+
+The mount point of a live view gives `EXDEV` on either side, as with
+`rename`: a path to it goes on inside the view. Linux says `EEXIST` or
+`EBUSY` there.
 
 `rename` of a file onto itself succeeds without the flag and is `EEXIST`
 with it.

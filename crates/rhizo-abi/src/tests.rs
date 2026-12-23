@@ -1187,10 +1187,41 @@ fn directories_names_and_metadata() {
     let root = name(&mut w, "work");
     assert_eq!(w.call(35, &[AT_FDCWD, root, 0x200]).0, 0);
     assert_eq!(
-        w.call(276 /* renameat2 */, &[AT_FDCWD, up, AT_FDCWD, up, 1])
+        w.call(276 /* renameat2 */, &[AT_FDCWD, up, AT_FDCWD, up, 2])
             .0,
         -EINVAL
     );
+}
+
+/// Spec `linux-abi`, "Renaming without replacing": `RENAME_NOREPLACE` alone
+/// among the flags, on both architectures' numbers, and what it costs.
+#[test]
+fn renameat2_flags() {
+    for (arch, nr) in [(Arch::Aarch64, 276), (Arch::X86_64, 316)] {
+        let mut w = World::new(arch);
+        w.fs.put_file(b"/a", b"one").unwrap();
+        w.fs.put_file(b"/b", b"two").unwrap();
+        let (a, b, long) = (DATA + 0x900, DATA + 0x910, DATA + 0x920);
+        w.poke(a, b"/a\0");
+        w.poke(b, b"/b\0");
+        w.poke(long, b"/a longer name\0");
+        let mut rename = |from, to, flags| {
+            let args = [AT_FDCWD, from, AT_FDCWD, to, flags];
+            let before = w.frames.kernel;
+            (w.call(nr, &args).0, w.frames.kernel as i64 - before as i64)
+        };
+        // Exchange, whiteout, both, and unknown ones.
+        for flags in [2, 4, 3, 5, 8, 1 << 32, 1 << 63] {
+            assert_eq!(rename(a, b, flags), (-EINVAL, 0), "{flags:#x}");
+        }
+        assert_eq!(rename(a, b, 1), (-EEXIST, 0));
+        assert_eq!(rename(a, 8, 1), (-EFAULT, 0));
+        assert_eq!(rename(a, long, 1).0, 0);
+        assert_eq!(rename(a, b, 1), (-ENOENT, 0));
+        assert_eq!(rename(b, long, 0).0, 0, "without it, replaced");
+        assert!(w.fs.stat(None, b"/b").is_err());
+        assert_eq!(w.fs.stat(None, b"/a longer name").unwrap().size, 3);
+    }
 }
 
 /// `openat` with `O_CREAT` where a directory is, or with a slash after the
