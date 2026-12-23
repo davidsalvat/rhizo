@@ -465,6 +465,9 @@ pub struct Tables {
     /// Bytes of [`names`](Self::names) inherited from the cell this one is a
     /// copy of and not counted against its memory yet (module `copies`).
     owed: u64,
+    /// Bytes of these tables the cell counted against its memory when it
+    /// [made them its own](Fs::own).
+    own_bytes: u64,
     /// Bytes an operation may copy of what other cells share: any amount
     /// until [`Fs::own`], then only what [`grant`](Self::grant) gives.
     room: u64,
@@ -513,6 +516,7 @@ impl Tables {
 
             changes: 0,
             owed: 0,
+            own_bytes: 0,
             room: u64::MAX,
             copies: Copies::default(),
         }

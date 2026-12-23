@@ -136,10 +136,10 @@ pub(super) fn image_frames() -> Vec<u64> {
 
 /// Sets memory aside for a copy a cell is about to make, dropping the images
 /// kept loaded if that is what it takes ([`memory::set_aside`]).
-pub(super) fn set_aside(bytes: u64, room: u64, counted: u64) -> bool {
-    memory::set_aside(bytes, room, counted) || {
+pub(super) fn set_aside(bytes: u64, counted: u64) -> bool {
+    memory::set_aside(bytes, counted) || {
         drop_images();
-        memory::set_aside(bytes, room, counted)
+        memory::set_aside(bytes, counted)
     }
 }
 

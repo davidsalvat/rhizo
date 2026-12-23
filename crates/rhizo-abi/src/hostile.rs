@@ -48,7 +48,7 @@ impl Services for Quiet {
         }
         ok
     }
-    fn set_aside(&mut self, bytes: u64, _: u64, _: u64) -> bool {
+    fn set_aside(&mut self, bytes: u64, _: u64) -> bool {
         bytes <= self.room
     }
     fn release(&mut self) {}

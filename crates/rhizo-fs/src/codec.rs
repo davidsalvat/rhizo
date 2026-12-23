@@ -915,6 +915,7 @@ impl Tables {
             place_bytes: 0,
             changes: 0,
             owed: 0,
+            own_bytes: 0,
             room: u64::MAX,
             copies: Default::default(),
         })

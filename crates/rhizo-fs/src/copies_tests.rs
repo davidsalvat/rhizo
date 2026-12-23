@@ -121,7 +121,7 @@ proptest! {
                 continue;
             }
             fs.own();
-            prop_assert_eq!(fs.own_cost(), 0);
+            prop_assert_eq!(fs.own_cost(), (0, 0));
             let (before, charged) = (encoded(fs), fs.charged());
             let shared = shared_records(fs);
             let result = apply(fs, &op);

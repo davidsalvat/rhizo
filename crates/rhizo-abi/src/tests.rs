@@ -59,16 +59,14 @@ impl Services for FakeServices {
             Some(_) => false,
         }
     }
-    fn set_aside(&mut self, bytes: u64, room: u64, counted: u64) -> bool {
+    fn set_aside(&mut self, bytes: u64, _: u64) -> bool {
         assert_eq!(self.aside, None, "released before");
-        assert!(counted <= room);
-        let rest = bytes.saturating_sub(room);
-        let ok = self.can_store(rest);
-        self.aside = ok.then_some(rest);
+        let ok = self.can_store(bytes);
+        self.aside = ok.then_some(bytes);
         ok
     }
     fn release(&mut self) {
-        let bytes = self.aside.take().expect("set aside");
+        let bytes = self.aside.take().unwrap_or(0);
         if let Some(room) = &mut self.room {
             *room += bytes;
         }

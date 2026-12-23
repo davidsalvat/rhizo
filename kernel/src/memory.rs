@@ -333,30 +333,20 @@ pub fn cells_may_take(bytes: u64) -> bool {
 #[cfg(feature = "cells")]
 static ASIDE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
-/// Sets memory aside for `bytes` a cell copies. Its limit has set `room`
-/// aside already; the rest is held in [`RESERVE`] if cells may take it
-/// ([`cells_may_take`]), under one hold of the allocator's lock, with
-/// `counted` more, which the cell is about to count and so take out of its
-/// room: no other CPU sees them free until this one takes them for its heap
-/// or calls [`release_aside`]. One at a time on a CPU.
-///
-/// The copies are counted for no cell, so those within `room` come out of
-/// the kernel's reserve in the end: they leave it half.
+/// Sets `bytes` aside in [`RESERVE`] if cells may take them
+/// ([`cells_may_take`]), under one hold of the allocator's lock, and
+/// `counted` more, which a memory limit has set aside already for a cell
+/// that is about to count them: no other CPU sees them free, until this one
+/// takes them for its heap or calls [`release_aside`]. One at a time on a
+/// CPU.
 #[cfg(feature = "cells")]
-pub fn set_aside(bytes: u64, room: u64, counted: u64) -> bool {
-    let within = bytes.min(room).div_ceil(FRAME_SIZE);
-    let (asked, counted) = (
-        bytes.saturating_sub(room).div_ceil(FRAME_SIZE),
-        counted.div_ceil(FRAME_SIZE),
-    );
+pub fn set_aside(bytes: u64, counted: u64) -> bool {
+    let (bytes, counted) = (bytes.div_ceil(FRAME_SIZE), counted.div_ceil(FRAME_SIZE));
     with_frames(|f| {
-        let free = f.free_frames() as u64;
-        let half = reserve_frames(f) as u64 / 2 + RESERVE.frames();
-        let fits = (asked == 0 || free >= kept_frames(f) + asked)
-            && (within == 0 || free >= half + within + asked);
+        let fits = bytes == 0 || f.free_frames() as u64 >= kept_frames(f) + bytes;
         if fits {
-            RESERVE.hold(asked + counted);
-            ASIDE[cpu::index()].store(asked + counted, Ordering::Relaxed);
+            RESERVE.hold(bytes + counted);
+            ASIDE[cpu::index()].store(bytes + counted, Ordering::Relaxed);
         }
         fits
     })

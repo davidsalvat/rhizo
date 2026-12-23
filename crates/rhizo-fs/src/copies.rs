@@ -74,12 +74,25 @@ impl Fs {
         self.shared.load(Ordering::Relaxed) != OWN
     }
 
-    /// Bytes [`own`](Self::own) copies: 0 if nothing shares the tables now.
-    pub fn own_cost(&self) -> u64 {
-        match Arc::strong_count(&self.tables) {
+    /// Which tables these are: two that differ are different copies.
+    #[cfg(debug_assertions)]
+    pub fn tables(&self) -> *const Tables {
+        Arc::as_ptr(&self.tables)
+    }
+
+    /// Bytes [`own`](Self::own) copies, 0 if nothing shares the tables now,
+    /// and bytes of tables this cell has not counted against its memory.
+    pub fn own_cost(&self) -> (u64, u64) {
+        let size = self.tables.size();
+        let counted = match self.shared.load(Ordering::Relaxed) {
+            COPY => 0, // by its source
+            _ => self.tables.own_bytes,
+        };
+        let copied = match Arc::strong_count(&self.tables) {
             1 => 0,
-            _ => self.tables.size(),
-        }
+            _ => size,
+        };
+        (copied, size.saturating_sub(counted))
     }
 
     /// Makes the tables this cell's own. From then on, an operation that
@@ -89,8 +102,9 @@ impl Fs {
         let copy = core::mem::replace(self.shared.get_mut(), OWN) == COPY;
         let t = Arc::make_mut(&mut self.tables);
         if copy {
-            t.owed = t.names;
+            (t.owed, t.own_bytes) = (t.names, 0);
         }
+        t.own_bytes = t.own_bytes.max(t.size());
         t.room = 0;
     }
 }

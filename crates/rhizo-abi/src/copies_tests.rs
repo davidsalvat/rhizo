@@ -145,6 +145,8 @@ fn calls_on_shared_files_are_refused_and_then_work() {
         w.services.room = None;
         assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "F_SETFD");
         assert!(!w.fs.shares_with(&source), "{what}");
+        let counted = w.frames.kernel;
+        assert!(counted > 0, "the tables");
         let (room, refused) = match what {
             // Room for the name (without it: `ENOSPC`) or the bytes on their
             // way (`ENOBUFS`), not for the directory or the pipe.
@@ -155,7 +157,7 @@ fn calls_on_shared_files_are_refused_and_then_work() {
         w.services.room = Some(room);
         assert_eq!(w.call(nr, args).0, refused, "{what}: what it changes");
         assert_eq!(encoded(&w.fs), before, "{what} changed something");
-        assert_eq!(w.frames.kernel, 0, "{what}: counted, and refused");
+        assert_eq!(w.frames.kernel, counted, "{what}: counted, and refused");
 
         w.services.room = None;
         assert_eq!(w.call(nr, args).0, works, "{what}: with memory");
@@ -177,9 +179,9 @@ fn a_write_without_memory_for_the_block_list_is_refused() {
     assert_eq!(w.call(64, &[FILE, DATA, 1]).0, 1);
 }
 
-/// Finding S30: a cell with a memory limit copies what it shares within
-/// what its limit leaves, whatever others took; past that the rest is asked
-/// for, and a cell without a limit asks for all.
+/// Finding S30: a cell with a memory limit copies what it inherited within
+/// what its limit leaves, whatever others took, and no more; a cell without
+/// a limit asks for all.
 #[test]
 fn a_reserved_cell_copies_within_its_limit_when_the_kernel_is_short() {
     for (limit, works) in [
@@ -188,7 +190,8 @@ fn a_reserved_cell_copies_within_its_limit_when_the_kernel_is_short() {
         (Some((0, 0)), false),
     ] {
         let mut w = world(Arch::Aarch64);
-        let _source = w.fs.clone();
+        let copy = w.fs.clone();
+        let _source = core::mem::replace(&mut w.fs, copy);
         w.services.room = Some(0);
         w.frames.metered = limit;
         let got = w.call(35, &[AT_FDCWD, B, 0x200]).0;
@@ -220,18 +223,22 @@ fn inherited_names_count_against_the_limit_once() {
     let mut w = world(Arch::Aarch64);
     let all = w.fs.charged();
     w.fs = w.fs.clone();
-    w.frames.kernel_limit = 1000;
+    let (_, tables) = w.fs.own_cost();
+    w.frames.kernel_limit = tables - 1;
     assert_eq!(w.call(35, &[AT_FDCWD, B, 0x200]).0, -ENOMEM);
     assert_eq!(w.frames.kernel, 0, "a refusal counts nothing");
+    w.frames.kernel_limit = tables + 1000;
+    assert_eq!(w.call(35, &[AT_FDCWD, B, 0x200]).0, -ENOMEM);
+    assert_eq!(w.frames.kernel, tables, "nor one of the names");
     w.frames.kernel_limit = u64::MAX;
     assert_eq!(w.call(35, &[AT_FDCWD, B, 0x200]).0, 0);
-    let counted = w.frames.kernel;
+    let counted = w.frames.kernel - tables;
     assert!(counted > 0 && counted < all, "{counted} of {all}");
     for i in 0..20 {
         let copy = w.fs.clone();
         assert_eq!(w.call(34, &[AT_FDCWD, A, 0]).0, 0, "round {i}");
         drop(copy);
         assert_eq!(w.call(35, &[AT_FDCWD, A, 0x200]).0, 0, "round {i}");
-        assert!(w.frames.kernel <= w.fs.charged(), "round {i}");
+        assert!(w.frames.kernel <= w.fs.charged() + tables, "round {i}");
     }
 }

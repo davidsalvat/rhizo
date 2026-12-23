@@ -283,10 +283,17 @@ fn copies_of_names_cannot_fill_kernel_memory() {
     let id = spawn(&mut host, "namer", &[b"change"]);
     host.run(|h| h.output(id).is_some_and(|o| !o.is_empty()));
     let ids = host.fork(id, 200).expect("fork namer");
+    // Its memory is set aside: the copies take none of it.
+    let reserved = spawn(&mut host, "namer", &[b"make"]);
+    let own = rhizo_cell::quota::Quota {
+        memory: 1 << 20,
+        ..rhizo_cell::quota::Quota::DEFAULT
+    };
+    assert!(host.set_quota(reserved, own));
     assert!(host.kill(id));
     // Every copy has the pages it writes before any changes a file: from
     // here on memory goes to the copies of files alone, and none may end.
-    host.run(|h| ids.iter().all(|&c| h.asleep(c)));
+    host.run(|h| h.asleep(reserved) && ids.iter().all(|&c| h.asleep(c)));
     for &c in &ids {
         assert!(host.wake(c));
     }
@@ -309,6 +316,10 @@ fn copies_of_names_cannot_fill_kernel_memory() {
         removed > 0 && refused > 0,
         "{removed} removed, {refused} refused"
     );
+    assert!(host.wake(reserved));
+    host.run(|h| h.finished(reserved).is_some());
+    let made = (Ending::Exit(0), "ready\nmade\n".into());
+    assert_eq!(ended(&host, reserved), made, "beside them");
     let reserve =
         memory::with_frames(|f| memory::kept_frames(f) * FRAME_SIZE).expect("memory is set up");
     // The kernel's own small needs may take a little of it; a copy is over
