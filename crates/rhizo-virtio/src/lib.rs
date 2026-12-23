@@ -91,7 +91,7 @@ const _: () = assert!((QUEUE_SIZE as u64 - 1) * BUF >= RX_MIN_OFFERED);
 /// Largest frame sent or received (without the header).
 pub const FRAME_MAX: usize = BUF as usize - HDR;
 const FRAME: u64 = 4096;
-const _: () = assert!(QUEUE_SIZE as u32 == u64::BITS); // `VirtioNet::tx_free`
+const _: () = assert!(QUEUE_SIZE as u32 == u64::BITS); // `Queue::in_flight`
 /// Frames [`VirtioNet::probe`] takes: per queue, its rings and its buffers.
 pub const FRAMES: usize = 2 * (1 + (QUEUE_SIZE as u64 * BUF / FRAME) as usize);
 /// Layout of a queue in its frame: descriptors, then the available ring,
@@ -282,6 +282,9 @@ struct Queue {
     avail: u16,
     /// Next index of the used ring to read.
     used: u16,
+    /// Buffers offered and not handed back: bit `id` of the first
+    /// descriptor of each. Only these are the device's to hand back.
+    in_flight: u64,
     /// Buffer of each descriptor.
     bufs: Vec<u64>,
 }
@@ -335,6 +338,7 @@ impl Queue {
         let slot = self.frame + AVAIL_AT + 4 + u64::from(self.avail & (self.size - 1)) * 2;
         mem.write_bytes(slot, &id.to_le_bytes());
         self.avail = self.avail.wrapping_add(1);
+        self.in_flight |= 1 << id;
     }
 
     /// Publishes the offered descriptors and tells the device, unless it
@@ -349,34 +353,44 @@ impl Queue {
         }
     }
 
-    /// The next descriptor the device used, and how many bytes it wrote:
-    /// both, and those bytes, are read after the index that says so.
+    /// The next buffer the device used (its first descriptor), and how many
+    /// bytes it wrote, passing over what [`take_entry`](Self::take_entry)
+    /// does not take.
     fn take_used<R: DeviceRegisters>(
         &mut self,
         mem: &impl PhysicalMemory,
         t: &mut Transport<R>,
     ) -> Option<(u16, u32)> {
-        t.barrier();
-        if Self::read16(mem, self.frame + USED_AT + 2) == self.used {
-            return None;
+        loop {
+            if let Some(used) = self.take_entry(mem, t)? {
+                return Some(used);
+            }
         }
-        t.barrier();
-        let (id, len) = self.take_used_entry(mem)?;
-        Some(((id & u32::from(self.size - 1)) as u16, len))
     }
 
-    /// The next used entry as the device wrote it: any descriptor number.
-    fn take_used_entry(&mut self, mem: &impl PhysicalMemory) -> Option<(u32, u32)> {
+    /// The next used entry: the first descriptor of the buffer it hands
+    /// back and how many bytes the device wrote, or `Some(None)` if it
+    /// names no buffer in flight. The entry and those bytes are read after
+    /// the index that says so.
+    fn take_entry<R: DeviceRegisters>(
+        &mut self,
+        mem: &impl PhysicalMemory,
+        t: &mut Transport<R>,
+    ) -> Option<Option<(u16, u32)>> {
+        t.barrier();
         if Self::read16(mem, self.frame + USED_AT + 2) == self.used {
             return None;
         }
+        t.barrier();
         let mut e = [0u8; 8];
         let slot = self.frame + USED_AT + 4 + u64::from(self.used & (self.size - 1)) * 8;
         mem.read_bytes(slot, &mut e);
         self.used = self.used.wrapping_add(1);
         let id = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
         let len = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
-        Some((id, len))
+        let bit = 1u64.checked_shl(id).unwrap_or(0) & self.in_flight;
+        self.in_flight &= !bit;
+        Some((bit != 0).then_some((id as u16, len)))
     }
 }
 
@@ -388,8 +402,6 @@ pub struct VirtioNet<R, M> {
     mac: [u8; 6],
     rx: Queue,
     tx: Queue,
-    /// Transmit descriptors the device gave back: bit `id` for each.
-    tx_free: u64,
     frame: Vec<u8>,
 }
 
@@ -436,7 +448,6 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioNet<R, M> {
             mac,
             rx,
             tx,
-            tx_free: !0,
             frame: vec![0; FRAME_MAX],
         };
         for id in 0..QUEUE_SIZE {
@@ -547,6 +558,7 @@ fn ring<R: DeviceRegisters, M: PhysicalMemory>(
         frame: ring,
         avail: 0,
         used: 0,
+        in_flight: 0,
         bufs: Vec::new(),
     })
 }
@@ -557,17 +569,11 @@ impl<R: DeviceRegisters, M: PhysicalMemory> NetLink for VirtioNet<R, M> {
     }
 
     fn send(&mut self, frame: &[u8]) -> bool {
-        while let Some((id, _)) = self.tx.take_used(&self.mem, &mut self.regs) {
-            self.tx_free |= 1 << id;
-        }
-        if frame.len() > FRAME_MAX {
+        while self.tx.take_used(&self.mem, &mut self.regs).is_some() {}
+        let id = self.tx.in_flight.trailing_ones() as u16;
+        if frame.len() > FRAME_MAX || id == QUEUE_SIZE {
             return false;
         }
-        if self.tx_free == 0 {
-            return false;
-        }
-        let id = self.tx_free.trailing_zeros() as u16;
-        self.tx_free &= self.tx_free - 1;
         let buf = self.tx.bufs[id as usize];
         self.mem.write_bytes(buf, &[0; HDR]);
         self.mem.write_bytes(buf + HDR as u64, frame);

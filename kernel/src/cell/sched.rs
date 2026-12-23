@@ -349,7 +349,9 @@ fn nudged(s: &mut Shared, live: &mut Live) {
 pub(super) fn wait(wake: Option<u64>) {
     prof::add(Count::IdleLooks, 1);
     let _p = cost::scope(Part::Idle);
-    match wake {
+    // Memory freed before the VM goes quiet is reported a second later
+    // (design D8 of `park-idle-cells`).
+    match crate::balloon::idle(wake, crate::arch::cpu::index(), now_ns) {
         Some(at) => idle_until(at),
         None => {
             irq::stop_tick();
