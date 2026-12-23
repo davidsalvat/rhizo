@@ -719,13 +719,16 @@ fn bind(name: &[u8], write: bool) -> VolumeBind {
     }
 }
 
+/// What a load refused gives back, and why.
+type Refusal = (Snapshot, VolumeError);
+
 /// Resumes `file` with `volumes`, attached first: the cell and which of them
 /// are newer than it, or why one is refused.
 fn load(
     host: &mut Host,
     file: Snapshot,
     volumes: &[VolumeBind],
-) -> Result<(u32, Vec<Vec<u8>>), (Snapshot, VolumeError)> {
+) -> Result<(u32, Vec<Vec<u8>>), Refusal> {
     for v in volumes {
         let known = host.attach_volume(&v.name) == Err(VolumeError::Attached(true));
         assert!(known || wait(host) == Ok(()));
@@ -745,6 +748,12 @@ fn load(
             Err((file, why))
         }
     }
+}
+
+/// [`load`] with one volume, which is not refused.
+fn loaded(host: &mut Host, file: Snapshot, volume: VolumeBind) -> (u32, Vec<Vec<u8>>) {
+    let loaded = load(host, file, &[volume]);
+    loaded.map_err(|e| e.1).expect("loaded")
 }
 
 /// Changes the volume's record in `file`.
@@ -767,27 +776,21 @@ fn volume_bound_at_load() {
     let snapshot = host.suspend(cell).expect("suspended");
     let file = saved(&mut host, snapshot, before);
     let again = cpu::reloaded(&file);
-    let (cell, newer) = load(&mut host, file, &[bind(b"small", true)])
-        .map_err(|e| e.1)
-        .expect("loaded");
+    let (cell, newer) = loaded(&mut host, file, bind(b"small", true));
     assert!(newer.is_empty());
     assert_eq!(goes_on(&mut host, cell), "loaded\n");
     detached(&mut host, before);
     let other = spawn(&mut host, "volume", &[b"keep"]);
     grant(&mut host, b"small", other, true).expect("granted");
     run_until(&mut host, |h| h.finished(other).is_some());
-    let (cell, newer) = load(&mut host, again, &[bind(b"small", true)])
-        .map_err(|e| e.1)
-        .expect("a newer volume loads");
+    let (cell, newer) = loaded(&mut host, again, bind(b"small", true));
     assert_eq!(newer, [b"small"]);
     assert_eq!(goes_on(&mut host, cell), "loaded\n");
     detached(&mut host, before);
 
     let (snapshot, _) = stopped_in_fsync(&mut host, b"200");
     let file = saved(&mut host, snapshot, before);
-    let (cell, _) = load(&mut host, file, &[bind(b"small", true)])
-        .map_err(|e| e.1)
-        .expect("loaded");
+    let (cell, _) = loaded(&mut host, file, bind(b"small", true));
     run_until(&mut host, |h| h.finished(cell).is_some());
     let (ending, says) = ended(&host, cell);
     assert_eq!(ending, Ending::Exit(0), "{says}");
@@ -807,9 +810,7 @@ fn volume_bound_at_load() {
         (read_only, true, "only reads\n"),
         (file, true, "wrote\n"),
     ] {
-        let (cell, _) = load(&mut host, file, &[bind(b"small", write)])
-            .map_err(|e| e.1)
-            .expect("loaded");
+        let (cell, _) = loaded(&mut host, file, bind(b"small", write));
         assert_eq!(goes_on(&mut host, cell), says);
     }
     detached(&mut host, before);
@@ -842,7 +843,7 @@ fn volume_refused_at_load() {
         last: commit,
     };
     let refused = load(&mut host, newer, &[bind(b"small", true)]);
-    assert_eq!(refused.err().expect("older").1, older);
+    assert_eq!(refused.expect_err("older").1, older);
     detached(&mut host, before);
 
     let unknown = VolumeBind {
@@ -853,7 +854,7 @@ fn volume_refused_at_load() {
         (bind(b"other", true), VolumeError::Other),
         (unknown, VolumeError::Unrecorded),
     ] {
-        let refused = load(&mut host, file, &[bind]).err().expect("refused");
+        let refused = load(&mut host, file, &[bind]).expect_err("refused");
         assert_eq!(refused.1, why);
         file = refused.0;
         assert!(host.tree().is_empty(), "nothing left of the cell");
@@ -873,11 +874,9 @@ fn volume_refused_at_load() {
     let reader = spawn(&mut host, "idle", &[]);
     assert!(host.set_egress(reader, Egress::Full));
     grant(&mut host, b"small", reader, false).expect("granted");
-    let refused = load(&mut host, file, &volumes).err().expect("refused");
+    let refused = load(&mut host, file, &volumes).expect_err("refused");
     assert_eq!(refused.1, VolumeError::Grant(CapError::Denied));
-    let (cell, _) = load(&mut host, refused.0, &[bind(b"small", false)])
-        .map_err(|e| e.1)
-        .expect("it may read");
+    let (cell, _) = loaded(&mut host, refused.0, bind(b"small", false));
     assert_eq!(goes_on(&mut host, cell), "loaded\n");
     assert!(host.kill(reader));
     detached(&mut host, before);

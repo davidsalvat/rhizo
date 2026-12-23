@@ -728,7 +728,9 @@ fn a_bundle_keeps_its_channels() {
     }
     drop(members);
     assert!(host.tree().is_empty(), "nothing left of them");
-    let ids = host.load_bundle(&bytes, &mut Binds::default()).expect("loaded whole");
+    let ids = host
+        .load_bundle(&bytes, &mut Binds::default())
+        .expect("loaded whole");
     let [p, c] = ids[..] else {
         panic!("two members: {ids:?}")
     };
@@ -755,7 +757,10 @@ fn a_bundle_keeps_its_channels() {
     let mut forged = bytes.clone();
     let at = forged.len() - 5;
     forged[at] ^= 1;
-    assert!(host.load_bundle(&forged, &mut Binds::default()).is_err(), "a damaged bundle");
+    assert!(
+        host.load_bundle(&forged, &mut Binds::default()).is_err(),
+        "a damaged bundle"
+    );
     assert!(host.tree().is_empty());
     assert!(
         host.load_bundle(&too_big, &mut Binds::default()).is_err(),

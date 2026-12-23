@@ -26,6 +26,7 @@ use rhizo_fs::store::attach::{Attach, Last, TableError};
 use rhizo_fs::store::format::{Entry, Refused, Shape, TABLE, Table};
 use rhizo_fs::store::{Op, Request};
 use rhizo_fs::{Fs, Lock, Parked, Tables, Volume};
+use rhizo_snapshot::{HandleKind, Handles};
 use rhizo_virtio::blk::{self, BLOCK, Done};
 
 /// Why a request on volumes failed. The store is then as it was, unless
@@ -827,7 +828,7 @@ impl Host {
     /// Grants attached volume `to.name` as [`grant_volume`](Self::grant_volume)
     /// says.
     fn grant_attached(&mut self, to: &Receiver) -> Result<u32, VolumeError> {
-        let (v, _) = self.view_on(&to.name)?;
+        let (v, _) = Self::view_on(&to.name)?;
         let granted = self.grant_view(v, to.cell, &to.at, to.write, &to.label);
         granted.map_err(|e| {
             self.leave_unheld(&to.name);
@@ -837,7 +838,7 @@ impl Host {
 
     /// The live view of attached volume `name`, numbered if it has none, and
     /// the volume, which is no longer about to go.
-    fn view_on(&mut self, name: &[u8]) -> Result<(u32, Volume), VolumeError> {
+    fn view_on(name: &[u8]) -> Result<(u32, Volume), VolumeError> {
         let (volume, view, leaving) = STORE.with(|s| {
             let a = s.attached.iter().find(|a| a.name == name);
             let a = a.ok_or(VolumeError::Attached(false))?;
@@ -931,7 +932,7 @@ impl Host {
         (of, commit): ([u8; 16], u64),
         b: &VolumeBind,
     ) -> Result<bool, VolumeError> {
-        let (v, volume) = self.view_on(&b.name)?;
+        let (v, volume) = Self::view_on(&b.name)?;
         let last = volume.durable().map_err(|_| VolumeError::Disk)?;
         let (now, made) = volume.stored().expect("a volume on disk");
         if now != of {

@@ -100,6 +100,34 @@ fn volume_round_trips() {
     assert_eq!(files.write_position(file, None), Ok(77));
 }
 
+/// The files of a snapshot say whether their cell owned a volume, which none
+/// does of one on disk: revoked, the owner would keep it. Nor do they give
+/// the right to write: who attaches the volume does.
+#[test]
+fn files_give_no_right_on_a_volume() {
+    let volume = on_disk();
+    let (mut fs, h, [file, _]) = holder(&volume);
+    let bytes = exported_as(|_| {}, &fs, &h);
+    let mut files = read(&bytes).unwrap().files();
+    files.attach(0, &volume, false).unwrap();
+    assert_eq!(files.truncate(file, 0), Err(rhizo_fs::Error::ReadOnly));
+
+    // With nothing open there: an owner's file open on it does not decode.
+    fs.close(file).unwrap();
+    let bytes = exported_as(|_| {}, &fs, &h);
+    let mut encoded = Vec::new();
+    fs.encode(&mut encoded);
+    let start = bytes.windows(encoded.len()).position(|w| w == encoded);
+    let start = start.expect("the files as encoded");
+    let zeros = (start..start + encoded.len()).filter(|&at| bytes[at] == 0);
+    let mut owners = zeros
+        .filter_map(|at| Some(read(&forged(&bytes, at, &[1])).ok()?.files()))
+        .filter(|files| matches!(files.detached()[..], [(_, _, true)]));
+    let mut owner = owners.next().expect("the owner's flag");
+    let refused = owner.attach(0, &volume, true);
+    assert_eq!(refused, Err(rhizo_fs::Error::Invalid));
+}
+
 /// Of every thread, what its call had moved, whatever it waits for; one
 /// waiting for a volume's disk is back at its call, and one waiting for a
 /// commit names the mount point and the result it will give.

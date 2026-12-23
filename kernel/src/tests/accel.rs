@@ -524,13 +524,7 @@ fn save_and_load(
         ..Binds::default()
     };
     let id = host
-        .resume_bound(
-            loaded,
-            Resume::Lazy,
-            true,
-            false,
-            &mut bound,
-        )
+        .resume_bound(loaded, Resume::Lazy, true, false, &mut bound)
         .unwrap_or_else(|_| panic!("load"));
     assert_eq!(bound.accel_refused, None);
     go(&mut host, id);

@@ -2,7 +2,6 @@
 //! `snapshots` and `fork`).
 
 use super::*;
-use rhizo_cap::Error as CapError;
 use rhizo_snapshot::UNKNOWN_GENERATION;
 
 /// How [`Host::resume`] restores memory.
