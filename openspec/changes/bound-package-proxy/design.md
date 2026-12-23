@@ -7,7 +7,8 @@
   downloads in parallel (`pip` through `rhizo proxy`) does. A `rhizo proxy`
   that serves several builds makes them wait for each other: one build's slow
   file delays the others' until it ends, or until the 30 minutes of its request,
-  and theirs count that wait. Files in the cache wait for nobody. Lost: a mutex per
+  and theirs count that wait. A file in the cache waits for nobody, but the page
+  that names it does, unless the proxy is offline. Lost: a mutex per
   hash plus a limit of pages at once.
 - **D2. `503` for a build past its requests, never `403`.** The builder's
   script reads `403` as the end of its build and goes on to run the package's
