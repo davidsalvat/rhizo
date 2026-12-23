@@ -362,14 +362,18 @@ fn copies_leave_the_reserved_cells() {
 /// made. (The kernel checked both on a copy of the whole tree, made
 /// whatever memory it took.)
 fn tree_changes_with_no_memory_left() {
-    let mut host = Host::new();
-    // The grant table keeps the room it grew to: grown before the count.
-    let (x, y) = (spawn(&mut host, "idle", &[]), spawn(&mut host, "idle", &[]));
-    host.grant(Actor::Host, x, y, Rights::OBSERVE, b"y")
-        .expect("granted");
-    assert!(host.kill(x) && host.kill(y));
-    host.run(|_| false);
+    // The kernel's tables (grants, sockets, shares) keep the room they
+    // grew to: a first round grows them, the second must give back all.
+    changes_with_no_memory_left(false);
     let before = memory_balance();
+    changes_with_no_memory_left(true);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// [`tree_changes_with_no_memory_left`]'s round, with no memory left for
+/// the first try if `short`.
+fn changes_with_no_memory_left(short: bool) {
+    let mut host = Host::new();
     let top = spawn(&mut host, "idle", &[]);
     assert!(host.set_limits(top, reserved(16, 16), 4));
     let a = spawn(&mut host, "idle", &[]);
@@ -381,23 +385,23 @@ fn tree_changes_with_no_memory_left() {
     // A handle, so both are checked against the handles too.
     host.grant(Actor::Host, a, b, Rights::OBSERVE, b"b")
         .expect("granted");
-    let tree = host.tree().clone();
     let by = Actor::Cell(top);
-    let (moved, narrowed) = short_of_memory(|| {
-        let moved = host.reparent(b, a, by);
-        (moved, host.set_policy(a, Egress::None, Egress::None, by))
-    });
-    assert_eq!(moved, Err(TreeError::NoMemory), "the move");
-    assert_eq!(narrowed, Err(TreeError::NoMemory), "the narrowing");
-    assert!(*host.tree() == tree, "refusals change nothing");
+    if short {
+        let tree = host.tree().clone();
+        let (moved, narrowed) = short_of_memory(|| {
+            let moved = host.reparent(b, a, by);
+            (moved, host.set_policy(a, Egress::None, Egress::None, by))
+        });
+        assert_eq!(moved, Err(TreeError::NoMemory), "the move");
+        assert_eq!(narrowed, Err(TreeError::NoMemory), "the narrowing");
+        assert!(*host.tree() == tree, "refusals change nothing");
+    }
     host.reparent(b, a, by).expect("moved");
     host.set_policy(a, Egress::None, Egress::None, by)
         .expect("narrowed");
     host.tree().check().expect("a sound tree");
     host.kill_tree(top, Actor::Host).expect("ended");
     host.run(|_| false);
-    drop(host);
-    assert_eq!(memory_balance(), before, "every frame came back");
 }
 
 /// Runs `f` with every free frame taken, the kernel's reserve too, and

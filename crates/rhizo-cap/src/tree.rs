@@ -435,51 +435,86 @@ fn places(sub: &[u32], policies: &[Arc<Policy>]) -> Result<Vec<(u32, u32)>, Erro
     Ok(places)
 }
 
+/// What the exposure check reads of the tree (design D8): the tree as it
+/// is, or as a [`Change`] would leave it ([`After`]). A walk is compiled
+/// for each, so the tree as it is pays nothing for the other.
+pub(crate) trait Shape<'a>: Copy {
+    /// Cell `x`'s parent ([`HOST`] for a root).
+    fn parent(self, x: u32) -> u32;
+    /// Cell `x`'s children.
+    fn children(self, x: u32) -> impl Iterator<Item = u32> + 'a;
+    /// Whether `a` is a strict ancestor of `b`.
+    fn is_ancestor(self, a: u32, b: u32) -> bool;
+    fn egress(self, x: u32) -> &'a Egress;
+    fn ceiling(self, x: u32) -> &'a Egress;
+}
+
+impl<'a> Shape<'a> for &'a Tree {
+    fn parent(self, x: u32) -> u32 {
+        self.node(x).parent
+    }
+
+    fn children(self, x: u32) -> impl Iterator<Item = u32> + 'a {
+        Tree::children(self, x)
+    }
+
+    fn is_ancestor(self, a: u32, b: u32) -> bool {
+        Tree::is_ancestor(self, a, b)
+    }
+
+    fn egress(self, x: u32) -> &'a Egress {
+        self.node(x).egress()
+    }
+
+    fn ceiling(self, x: u32) -> &'a Egress {
+        self.node(x).ceiling()
+    }
+}
+
 /// The tree as a [`Change`] would leave it, for the exposure check
 /// (design D8): parents, children and egress policies looked up through
 /// the change.
 #[derive(Clone, Copy)]
 pub(crate) struct After<'a> {
     tree: &'a Tree,
-    change: Option<&'a Change>,
+    change: &'a Change,
 }
 
 impl<'a> After<'a> {
-    /// The tree as it is.
-    pub(crate) fn now(tree: &'a Tree) -> Self {
-        Self { tree, change: None }
-    }
-
-    pub(crate) fn with(tree: &'a Tree, change: &'a Change) -> Self {
-        Self {
-            tree,
-            change: Some(change),
-        }
+    pub(crate) fn new(tree: &'a Tree, change: &'a Change) -> Self {
+        Self { tree, change }
     }
 
     /// The moved cell and its new parent.
-    fn moved(&self) -> Option<(u32, u32)> {
-        let c = self.change?;
+    fn moved(self) -> Option<(u32, u32)> {
+        let c = self.change;
         c.moved.as_ref().map(|m| (c.top, m.to))
     }
 
-    /// Cell `x`'s parent ([`HOST`] for a root).
-    pub(crate) fn parent(&self, x: u32) -> u32 {
+    fn policy(self, x: u32) -> &'a Policy {
+        let c = self.change;
+        match c.places.binary_search_by_key(&x, |p| p.0) {
+            Ok(at) => &c.policies[c.places[at].1 as usize],
+            Err(_) => &self.tree.node(x).policy,
+        }
+    }
+}
+
+impl<'a> Shape<'a> for After<'a> {
+    fn parent(self, x: u32) -> u32 {
         match self.moved() {
             Some((top, to)) if top == x => to,
             _ => self.tree.node(x).parent,
         }
     }
 
-    /// Cell `x`'s children.
-    pub(crate) fn children(&self, x: u32) -> impl Iterator<Item = u32> + 'a {
+    fn children(self, x: u32) -> impl Iterator<Item = u32> + 'a {
         let (top, to) = self.moved().unwrap_or((HOST, HOST));
         let came = (x == to && top != HOST).then_some(top);
         self.tree.children(x).filter(move |&c| c != top).chain(came)
     }
 
-    /// Whether `a` is a strict ancestor of `b`.
-    pub(crate) fn is_ancestor(&self, a: u32, b: u32) -> bool {
+    fn is_ancestor(self, a: u32, b: u32) -> bool {
         let mut at = b;
         while a != HOST && self.tree.get(at).is_some() {
             at = self.parent(at);
@@ -490,20 +525,11 @@ impl<'a> After<'a> {
         false
     }
 
-    fn policy(&self, x: u32) -> &'a Policy {
-        if let Some(c) = self.change
-            && let Ok(at) = c.places.binary_search_by_key(&x, |p| p.0)
-        {
-            return &c.policies[c.places[at].1 as usize];
-        }
-        &self.tree.node(x).policy
-    }
-
-    pub(crate) fn egress(&self, x: u32) -> &'a Egress {
+    fn egress(self, x: u32) -> &'a Egress {
         &self.policy(x).egress
     }
 
-    pub(crate) fn ceiling(&self, x: u32) -> &'a Egress {
+    fn ceiling(self, x: u32) -> &'a Egress {
         &self.policy(x).ceiling
     }
 }

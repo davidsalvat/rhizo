@@ -14,7 +14,7 @@
 //! fail.
 
 use crate::limits::{CHAIN_MAX, CHANNELS_MAX, DEPTH_MAX, HANDLES_MAX};
-use crate::tree::After;
+use crate::tree::{After, Shape};
 use crate::{Actor, Change, Channels, Egress, Error, HOST, Label, Tree, put, reserve, take, under};
 use alloc::vec::Vec;
 
@@ -1102,17 +1102,17 @@ impl Grants {
     /// theirs are checked, through the holder index (change
     /// `grant-gone-index`).
     pub fn admits(&self, tree: &Tree, cells: &[u32]) -> Result<(), Error> {
-        self.admits_after(After::now(tree), cells)
+        self.admits_after(tree, cells)
     }
 
     /// [`admits`](Self::admits) for the tree as `change`, planned on
     /// `tree`, would leave it, looked up through the change rather than
     /// made on a copy (design D9 of `park-idle-cells`).
     pub fn admits_change(&self, tree: &Tree, change: &Change) -> Result<(), Error> {
-        self.admits_after(After::with(tree, change), change.cells())
+        self.admits_after(After::new(tree, change), change.cells())
     }
 
-    fn admits_after(&self, tree: After, cells: &[u32]) -> Result<(), Error> {
+    fn admits_after<'a>(&self, tree: impl Shape<'a>, cells: &[u32]) -> Result<(), Error> {
         for (_, g) in cells.iter().flat_map(|&c| self.held_by(c)) {
             if let Object::Cell(x) = g.object
                 && g.rights.any(Rights::CONTROL)
@@ -1130,11 +1130,16 @@ impl Grants {
     /// egress within its ceiling. Only cells connected to `starts` can have
     /// a reach that changed, so only they are checked.
     fn exposed(&self, tree: &Tree, starts: &[u32], extra: &[Rec]) -> Result<(), Error> {
-        self.exposed_after(After::now(tree), starts, extra)
+        self.exposed_after(tree, starts, extra)
     }
 
     /// [`exposed`](Self::exposed) under the tree as a change leaves it.
-    fn exposed_after(&self, tree: After, starts: &[u32], extra: &[Rec]) -> Result<(), Error> {
+    fn exposed_after<'a>(
+        &self,
+        tree: impl Shape<'a>,
+        starts: &[u32],
+        extra: &[Rec],
+    ) -> Result<(), Error> {
         let flows = Flows::new(tree, self, extra);
         let near = flows.reach(starts, None)?;
         // The policies the connected cells have, each once: a cell whose
@@ -1292,14 +1297,14 @@ impl Rec {
 
 /// The flow edges of design D8: the tree's, the table's through its
 /// indices, and `extra`, grants about to be added.
-struct Flows<'a> {
-    tree: After<'a>,
-    grants: &'a Grants,
-    extra: &'a [Rec],
+struct Flows<'g, S> {
+    tree: S,
+    grants: &'g Grants,
+    extra: &'g [Rec],
 }
 
-impl<'a> Flows<'a> {
-    fn new(tree: After<'a>, grants: &'a Grants, extra: &'a [Rec]) -> Self {
+impl<'g, 't, S: Shape<'t>> Flows<'g, S> {
+    fn new(tree: S, grants: &'g Grants, extra: &'g [Rec]) -> Self {
         Self {
             tree,
             grants,
