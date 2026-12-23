@@ -203,10 +203,9 @@ enum Sys {
 }
 
 impl Sys {
-    /// Whether the call, with arguments `a`, may change the tables of
-    /// the cell's files: its files, its descriptors or their offsets.
-    #[cold]
-    #[inline(never)]
+    /// Whether the call, one of those that [`Abi::handle`] asks about, may
+    /// change the tables of the cell's files with arguments `a`: its files,
+    /// its descriptors or their offsets.
     fn changes_files(self, fs: &rhizo_fs::Fs, a: [u64; 6]) -> bool {
         use rhizo_fs::Kind;
         match self {
@@ -217,18 +216,9 @@ impl Sys {
                     Ok(Kind::Console | Kind::Socket) | Err(_)
                 )
             }
-            Sys::Openat | Sys::Open | Sys::Close | Sys::Lseek | Sys::Getdents64 => true,
-            Sys::Mkdirat | Sys::Mkdir | Sys::Unlinkat | Sys::Unlink | Sys::Rmdir => true,
-            Sys::Renameat | Sys::Renameat2 | Sys::Rename | Sys::Chdir | Sys::Ftruncate => true,
-            Sys::Dup | Sys::Dup2 | Sys::Dup3 => true,
             Sys::Fcntl => a[1] != 3, // F_GETFL
             Sys::Ioctl => matches!(a[1], files::FIONBIO | files::FIOCLEX | files::FIONCLEX),
-            Sys::Pipe2 | Sys::Pipe | Sys::Eventfd2 | Sys::Eventfd => true,
-            Sys::EpollCreate1 | Sys::EpollCreate | Sys::EpollCtl => true,
-            Sys::Socket | Sys::Socketpair | Sys::Bind | Sys::Connect => true,
-            Sys::Accept | Sys::Accept4 | Sys::Recvmsg => true,
-            // `epoll_wait` asks once it has something to change.
-            _ => false,
+            _ => true,
         }
     }
 }
@@ -764,16 +754,12 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
         given
     }
 
-    /// The error of call `nr`, with arguments `a`, on a cell that shares its
+    /// The error of call `sys`, with arguments `a`, on a cell that shares its
     /// tables, if it may change them and there is no memory to copy them.
-    /// Out of the way of cells that share none.
     #[cold]
     #[inline(never)]
-    fn without_tables(&mut self, arch: Arch, nr: u64, a: [u64; 6]) -> Option<i64> {
-        let sys = arch
-            .decode(nr)
-            .filter(|sys| sys.changes_files(self.fs, a))?;
-        if self.own_tables() {
+    fn without_tables(&mut self, sys: Sys, a: [u64; 6]) -> Option<i64> {
+        if !sys.changes_files(self.fs, a) || self.own_tables() {
             return None;
         }
         // As a write without memory for a block.
@@ -993,13 +979,56 @@ impl Abi {
         // counters and `epoll` instances (design D3 of
         // `add-socket-wait-queues`).
         let fs_seen = (cell.threads.len() > 1).then(|| cx.fs.changes());
-        // The first change after a copy of the cell was made.
-        let refused = match cx.fs.is_shared() {
-            true => cx.without_tables(self.arch, nr, a),
-            false => None,
-        };
         let result = match self.arch.decode(nr) {
-            _ if let Some(refused) = refused => refused,
+            // The first change after a copy of the cell was made. Other calls
+            // pay nothing for it; `epoll_wait` asks once it has something to
+            // change.
+            Some(
+                sys @ (Sys::Write
+                | Sys::Writev
+                | Sys::Read
+                | Sys::Readv
+                | Sys::Pread
+                | Sys::Pwrite
+                | Sys::Openat
+                | Sys::Open
+                | Sys::Close
+                | Sys::Lseek
+                | Sys::Getdents64
+                | Sys::Mkdirat
+                | Sys::Mkdir
+                | Sys::Unlinkat
+                | Sys::Unlink
+                | Sys::Rmdir
+                | Sys::Renameat
+                | Sys::Renameat2
+                | Sys::Rename
+                | Sys::Chdir
+                | Sys::Ftruncate
+                | Sys::Dup
+                | Sys::Dup2
+                | Sys::Dup3
+                | Sys::Fcntl
+                | Sys::Ioctl
+                | Sys::Pipe2
+                | Sys::Pipe
+                | Sys::Eventfd2
+                | Sys::Eventfd
+                | Sys::EpollCreate1
+                | Sys::EpollCreate
+                | Sys::EpollCtl
+                | Sys::Socket
+                | Sys::Socketpair
+                | Sys::Bind
+                | Sys::Connect
+                | Sys::Accept
+                | Sys::Accept4
+                | Sys::Recvmsg),
+            ) if cx.fs.is_shared()
+                && let Some(refused) = cx.without_tables(sys, a) =>
+            {
+                refused
+            }
             // One thread of several: only it ends.
             Some(Sys::Exit) if cell.threads.len() > 1 => {
                 threads::exit_thread(cell, cx);
