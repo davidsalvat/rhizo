@@ -2414,6 +2414,14 @@ pub fn group_regressions(baseline: &Value, env: &str, results: &Results) -> Vec<
 /// of December 2026 (6.3 to 12.9 on every unknown class).
 pub const UNKNOWN_CLASS_FACTOR: f64 = 3.0;
 
+/// How many times the slowest known class one timing of a run on an
+/// unknown class may take on its own VMM (change `unknown-key-factor`):
+/// a fault of one VMM hides in the mean over the VMMs (Firecracker's
+/// `cell.snapshot_export_us`, 12 to 18 times its value in December
+/// 2026), while no single key of 48 runs on main before it read more
+/// than 3.53.
+pub const UNKNOWN_KEY_FACTOR: f64 = 6.0;
+
 /// The slowest value any known class has for each gated timing of `env`:
 /// the default's or a class's, whichever is worse.
 fn slowest_known(baseline: &Value, env: &str) -> Map<String, Value> {
@@ -2446,7 +2454,8 @@ fn slowest_known(baseline: &Value, env: &str) -> Map<String, Value> {
 
 /// The timings of a run on an unknown class that are more than
 /// [`UNKNOWN_CLASS_FACTOR`] times the slowest known class's, over the VMMs
-/// together ([`group_ratio`]): no class's speed is that far from the
+/// together ([`group_ratio`]), or more than [`UNKNOWN_KEY_FACTOR`] times
+/// on one VMM (named by key): no class's speed is that far from the
 /// others', a fault is.
 pub fn unknown_class_regressions(
     baseline: &Value,
@@ -2472,6 +2481,18 @@ pub fn unknown_class_regressions(
                 allowed_pct,
             })
         })
+        .chain(values.iter().filter_map(|(key, value)| {
+            let name = key.split('/').next()?;
+            let one = Map::from_iter([(key.clone(), value.clone())]);
+            let worse_pct = (group_ratio(name, &one, &slowest)? - 1.0) * 100.0;
+            let allowed_pct = (UNKNOWN_KEY_FACTOR - 1.0) * 100.0;
+            (worse_pct > allowed_pct).then(|| GroupRegression {
+                name: key.clone(),
+                class: model.clone(),
+                worse_pct,
+                allowed_pct,
+            })
+        }))
         .collect()
 }
 
@@ -2757,18 +2778,26 @@ fn check_baseline(env: &str, results: &Results) -> Result {
                 .into_error()
         }))
         .chain(unknown.iter().map(|g| {
+            // A name is checked over its VMMs, a key on its own one.
+            let over = |g: &GroupRegression| match g.name.contains('/') {
+                true => "on its VMM",
+                false => "over the VMMs together (geometric mean)",
+            };
             Failure::new("bench", format!("benchmark regression: {}", g.name))
                 .location(format!(
                     "{BASELINE} (`environments.{env}` and `classes.{env}`)"
                 ))
                 .expected(format!(
-                    "at most {UNKNOWN_CLASS_FACTOR} times the slowest known runner class over \
-                     the VMMs together, on unknown runner class {}",
+                    "at most {} times the slowest known runner class {}, on unknown runner \
+                     class {}",
+                    1.0 + g.allowed_pct / 100.0,
+                    over(g),
                     g.class
                 ))
                 .actual(format!(
-                    "{:.2} times (geometric mean over the VMMs)",
-                    1.0 + g.worse_pct / 100.0
+                    "{:.2} times, {}",
+                    1.0 + g.worse_pct / 100.0,
+                    over(g)
                 ))
                 .hint(
                     "no runner class is that slow: find what made it slower (bench/README.md, \
@@ -4010,6 +4039,24 @@ mod tests {
         let mut plain = baseline;
         plain.as_object_mut().unwrap().remove("classes");
         assert!(unknown_class_regressions(&plain, "ci", &slow).is_empty());
+    }
+
+    /// Change `unknown-key-factor`: one VMM far slower than the slowest
+    /// known class fails by its key, though the mean over the VMMs passes.
+    #[test]
+    fn an_unknown_class_fails_on_one_vmm_far_beyond_the_slowest_known_one() {
+        let baseline = gated_baseline();
+        let mut run = forks_on_z([20.0, 20.0, 260.0]);
+        run.runner = Some(runner("Y"));
+        let found = unknown_class_regressions(&baseline, "ci", &run);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].name, "cell.fork_us/rhizo/cloud-hypervisor");
+        assert_eq!(found[0].allowed_pct, 500.0);
+        assert!((found[0].worse_pct - 1200.0).abs() < 1e-9);
+        // Six times on one VMM is within it.
+        let mut run = forks_on_z([20.0, 20.0, 120.0]);
+        run.runner = Some(runner("Y"));
+        assert!(unknown_class_regressions(&baseline, "ci", &run).is_empty());
     }
 
     #[test]

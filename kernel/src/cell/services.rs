@@ -81,6 +81,10 @@ impl Services for KernelServices<'_> {
         signals::return_page()
     }
 
+    fn disk_wanted(&mut self) {
+        volumes::send(now_ns());
+    }
+
     fn random(&mut self, out: &mut [u8]) {
         self.random
             .get_or_insert_with(|| RANDOM.with(Batched::split))

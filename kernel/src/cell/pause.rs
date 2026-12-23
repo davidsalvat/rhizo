@@ -82,6 +82,7 @@ impl Host {
             let mut live = s.sched.take(id)?;
             if s.nudged.remove(&id) {
                 live.cell.threads.wake_io();
+                disk_looked(&mut live);
             }
             live.ready.ran(now);
             live.ready = Ready::default();

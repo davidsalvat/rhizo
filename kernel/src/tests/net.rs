@@ -211,6 +211,7 @@ fn the_card_takes_only_memory_the_kernel_has() {
             .output(hog)
             .is_some_and(|o| o.ends_with(b"exhausted\n"))
         {
+            assert_eq!(host.finished(hog).map(|f| &f.output), None, "it ended");
             host.step();
         }
         assert_eq!(host.output(hog), Some(&b"reached 0\nexhausted\n"[..]));

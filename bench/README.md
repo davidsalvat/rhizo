@@ -498,7 +498,10 @@ unknown classes, all green, while no earlier run read more than 1.63. So
 each gated timing name of an unknown class is compared, over its VMMs
 together (geometric mean, as the learned gates below), with the slowest
 value any known class holds for it (the default's or a class's), and
-fails beyond 3 times. The gate prints:
+fails beyond 3 times. A fault of one VMM hides in that mean, so each key
+(one VMM) also fails beyond 6 times its slowest known value (change
+`unknown-key-factor`; no single key of those earlier runs read more than
+3.53, Firecracker's `cell.snapshot_export_us` about 14). The gate prints:
 
 ```
 unknown runner class: <model>; timings checked against 3 times the slowest known class
