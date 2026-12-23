@@ -517,6 +517,7 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
             id: live.cell.id,
             ending,
             output: live.output.unwrap_or_default(),
+            cpu_ns: live.cell.cpu_ns,
             cpus: live.cpus,
             peak: live.peak,
         };

@@ -948,6 +948,31 @@ proptest! {
     }
 }
 
+/// CPU time ended children used leaves the limits from their parent up, and
+/// what each ancestor may use itself stays as it was; a child that ended a
+/// slice past its limit takes no more than its parent has left.
+#[test]
+fn spent_cpu_time_leaves_every_limit_above() {
+    let mut t = Tree::new();
+    t.add_root(1, spec(timed(64 * MIB, 1000, 8)), 0).unwrap();
+    t.add_child(2, 1, spec(timed(8 * MIB, 500, 4)), Actor::Host, &none)
+        .unwrap();
+    t.add_child(3, 2, spec(timed(MIB, 300, 0)), Actor::Host, &none)
+        .unwrap();
+    t.end(3, &mut || unreachable!()).unwrap();
+    t.spend(2, 120);
+    let cpu = |t: &Tree, id| {
+        (
+            t.get(id).unwrap().limits().cpu_ns,
+            t.own(id).unwrap().cpu_ns,
+        )
+    };
+    assert_eq!((cpu(&t, 1), cpu(&t, 2)), ((880, 500), (380, 380)));
+    t.spend(2, 400);
+    assert_eq!((cpu(&t, 1), cpu(&t, 2)), ((500, 500), (0, 0)));
+    assert_eq!(t.check(), Ok(()));
+}
+
 /// A child placed while avoiding a number never takes it, whatever the
 /// domain's counter says (a copy placed under another parent, design D22).
 #[test]

@@ -98,6 +98,10 @@ descendants are finite, so a subtree never holds more than its root got.
 - **WHEN** a cell with a limit of 8 descendants and 64 MiB makes children that each try to make children without end
 - **THEN** at most 8 cells are made in its subtree, the rest are refused, another domain runs undisturbed, and everything comes back when the subtree ends
 
+#### Scenario: CPU time spent through children
+- **WHEN** a cell with a CPU time limit has children spin for it one after another, and each ends: killed, suspended and its snapshot dropped, made a template and dropped, with a parent below the cell, or while the cell is suspended
+- **THEN** the CPU time each used is gone from what the cell and its next children may use, and the rest of each child's limit comes back
+
 ### Requirement: Reserved children only
 Every child's limits SHALL be reserved in full from its parent's budget
 when it is made; no child SHALL draw from a pool shared with its

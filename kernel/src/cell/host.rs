@@ -9,6 +9,8 @@ pub struct Finished {
     pub id: u32,
     pub ending: Ending,
     pub output: Vec<u8>,
+    /// The CPU time it used, while it had a quota on it.
+    pub cpu_ns: u64,
     /// The CPUs it ran on (bit `n` for CPU `n`).
     #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "in-kernel tests"))]
     pub cpus: u32,
@@ -72,8 +74,9 @@ pub struct Host {
     /// Cells suspended into a snapshot the caller holds, whose node waits
     /// for their resume.
     pub(super) suspended: Vec<u32>,
-    /// Cells that ended, their end not yet applied to the tree.
-    pub(super) ends: Vec<u32>,
+    /// Cells that ended, their end not yet applied to the tree, and the CPU
+    /// time each used.
+    pub(super) ends: Vec<(u32, u64)>,
     /// Ends are being applied (not again from inside).
     pub(super) settling: bool,
     /// What this host's reserved roots hold of the kernel's sockets and
@@ -84,6 +87,8 @@ pub struct Host {
     /// stay charged to their reservation (design D4): the cell, and what
     /// its limit left unused when it was suspended.
     pub(super) held_aside: Vec<(u32, u64)>,
+    /// The CPU time cells suspended with a limit on it had used.
+    pub(super) held_cpu: Vec<(u32, u64)>,
     /// Standard signals sent to suspended cells, bounded per cell (design
     /// D8 of `add-signals`), posted at their resume.
     pub(super) held_signals: rhizo_cell::signals::Held,
@@ -154,6 +159,7 @@ impl Host {
             settling: false,
             reserved: rhizo_cap::Limits::ZERO,
             held_aside: Vec::new(),
+            held_cpu: Vec::new(),
             held_signals: rhizo_cell::signals::Held::new(),
             published: Published::default(),
         }
@@ -323,7 +329,7 @@ impl Host {
         for f in &ended {
             self.cell_left(f.id, f.ending);
         }
-        self.ends.extend(ended.iter().map(|f| f.id));
+        self.ends.extend(ended.iter().map(|f| (f.id, f.cpu_ns)));
         self.finished.extend(ended);
         self.settle();
     }
@@ -692,7 +698,7 @@ impl Host {
         if tag != 0 {
             self.locked(|s| s.tags.free(tag));
         }
-        self.ended(finished.id, ending);
+        self.ended(finished.id, ending, finished.cpu_ns);
         self.finished.push(finished);
         self.settle();
     }
