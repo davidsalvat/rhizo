@@ -579,11 +579,10 @@ impl Net {
             .iface
             .poll_delay(now, &wire.sockets)
             .map(|d| d.total_micros() * 1000);
-        // A starved bucket is looked at again when it has a frame.
-        match (delay, starved) {
-            (Some(d), Some(s)) => Some(d.min(s)),
-            (d, s) => d.or(s),
-        }
+        // A starved bucket is looked at again when it has a frame, and a
+        // connection still opening when it is given up.
+        let opens = wire.opens_by.map(|by| (by - now).total_micros() * 1000);
+        [delay, starved, opens].into_iter().flatten().min()
     }
 
     /// Turns Nagle's algorithm off (`no_delay`) or on for wire socket `handle`.
