@@ -9,9 +9,10 @@
 //!   and prints `large ok`;
 //! - `change`: as `keep` without `fsync`, prints `changed` and sleeps until
 //!   it is ended;
-//! - `rounds N`: N times writes a block of `/v/rounds`, calls `fsync`, reads
-//!   the block back and sleeps up to 0.2 ms, printing `going` after the
-//!   first; prints `rounds ok`, or `eio` once a call fails with `EIO`, and
+//! - `rounds [N]`: fills the 64 blocks of `/v/rounds`; then N times, or
+//!   until there is a file `/go`, writes the next of them, calls `fsync`,
+//!   reads the block back and sleeps up to 0.2 ms, printing `going` after
+//!   the first; prints `rounds ok`, or `eio` once a call fails with `EIO`, and
 //!   then makes sure that every call on the file does;
 //! - `missing`: fills two buffers, prints `ready` and waits for a file `/go`
 //!   too; then writes one buffer into `/v/missing`, calls `fsync`, reads it
@@ -26,7 +27,8 @@
 //!   half once `/v/written` is there and prints `only reads`; or prints
 //!   `lost` on `EIO`.
 //!
-//! `rounds` in a copy prints `only reads` at its first write.
+//! `rounds` in a copy prints `only reads` at its first write, having read
+//! what its source wrote there last or since.
 //!
 //! Any other outcome prints what failed and exits with 1.
 #![no_std]
@@ -130,11 +132,37 @@ fn read_pieces(fd: usize, pieces: usize) {
     }
 }
 
-fn rounds(n: usize) {
+/// Blocks of `/v/rounds`: round `i` writes block `i % PLACES`.
+const PLACES: usize = 64;
+
+/// The round that wrote `data`, read at `at` in round `i`: one that writes
+/// this block, and no earlier than `from`.
+fn round_of(data: &[u8; BLOCK], at: usize, i: usize, from: usize) -> usize {
+    let mut rounds = (0..).map(|laps| i % PLACES + laps * PLACES);
+    let first = &data[..8];
+    let round = rounds.find(|r| filled(first, at + r * 8) || *r > i + (1 << 20));
+    let round = round.unwrap_or_default();
+    check(filled(data, at + round * 8), "a block as a round wrote it");
+    check(round >= from, "no block older than the round before");
+    round
+}
+
+fn rounds(n: Option<usize>) {
     let fd = made(c"/v/rounds");
     let (mut data, mut back) = ([0; BLOCK], [0; BLOCK]);
-    for i in 0..n {
-        let at = i % 64 * BLOCK;
+    for i in 0..PLACES {
+        fill(&mut data, i * BLOCK + i * 8);
+        let wrote = pwrite(fd, &data, i * BLOCK);
+        check(wrote == BLOCK as isize, "a whole write");
+    }
+    let mut overtaken = false;
+    for i in PLACES.. {
+        if n.map_or_else(|| open(c"/go", 0) >= 0, |n| i == PLACES + n) {
+            break;
+        }
+        // Whoever starts it makes `/go` within a few rounds.
+        check(n.is_some() || i < 2000, "told to stop");
+        let at = i % PLACES * BLOCK;
         fill(&mut data, at + i * 8);
         let calls = [
             pwrite(fd, &data, at) - BLOCK as isize,
@@ -144,6 +172,7 @@ fn rounds(n: usize) {
         if calls[0] == EROFS - BLOCK as isize {
             check(fsync(fd) == 0, "fsync of a copy");
             check(calls[2] == 0, "a copy reads");
+            round_of(&back, at, i, i - PLACES);
             print(b"only reads\n");
             return;
         }
@@ -155,12 +184,14 @@ fn rounds(n: usize) {
             return;
         }
         check(calls == [0; 3], "a round");
-        check(back == data, "the block of the round");
-        if i == 0 {
+        // A copy made since the write may find its source a lap ahead.
+        overtaken |= round_of(&back, at, i, i) != i;
+        if i == PLACES {
             print(b"going\n");
         }
         sleep_ns(i as u64 % 40 * 5_000);
     }
+    check(!overtaken, "the block of each round");
     print(b"rounds ok\n");
 }
 
@@ -300,7 +331,7 @@ fn main() -> i32 {
                 sleep_ns(1_000_000_000);
             }
         }
-        Some(b"rounds") => rounds(n),
+        Some(b"rounds") => rounds(arg(2).map(number)),
         Some(b"across") => across(),
         Some(b"share") => share(),
         _ => check(false, "a mode"),
