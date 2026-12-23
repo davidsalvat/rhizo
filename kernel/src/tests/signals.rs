@@ -21,6 +21,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(waits_end_as_on_linux),
     ktest_case!(signal_between_cells),
     ktest_case!(signal_to_suspended_cell),
+    ktest_case!(a_notice_filed_before_a_resume_follows_the_cell),
 ];
 
 /// One part of `cells/c/signals.c`, alone in its cell: how it ended and
@@ -212,4 +213,23 @@ fn signal_to_suspended_cell() {
     host.run(|h| h.finished(resumed).is_some());
     assert_eq!(ended(&host, resumed), (Ending::Signal(15), "".into()));
     assert!(host.kill(sender));
+}
+
+/// A notice filed for a suspended cell's number that the host has not
+/// served when the cell is resumed under a new number reaches the resumed
+/// cell (design D8): the resume renames it where the tree rekeys the cell.
+fn a_notice_filed_before_a_resume_follows_the_cell() {
+    let mut host = Host::new();
+    let target = spawn(&mut host, "peers", &[b"target"]);
+    while host.output(target) != Some(b"ready\n") {
+        host.step();
+    }
+    let snapshot = host.suspend(target).expect("suspend");
+    assert!(Host::file_signal(target, 15), "filed");
+    let resumed = host
+        .resume(snapshot, Resume::Eager, true, false)
+        .expect("resume");
+    assert_ne!(resumed, target, "a new number");
+    host.run(|h| h.finished(resumed).is_some());
+    assert_eq!(ended(&host, resumed), (Ending::Signal(15), "".into()));
 }

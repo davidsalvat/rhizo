@@ -47,6 +47,24 @@ pub(super) fn retarget(old: u32, new: u32) {
 }
 
 impl Host {
+    /// Files signal `sig` for cell `target` as another cell's system call
+    /// would, without the host posting it yet (tests).
+    #[cfg(feature = "ktest")]
+    pub fn file_signal(target: u32, sig: u8) -> bool {
+        let info = rhizo_cell::signals::Info {
+            code: 0,
+            pid: 0,
+            addr: 0,
+        };
+        notify(Notice {
+            target,
+            tid: 0,
+            sig,
+            domain: target,
+            info,
+        })
+    }
+
     /// Posts the notices between cells that wait (design D8, 4), from
     /// [`serve_requests`](Self::serve_requests): the host's loop pays
     /// nothing more for them.
