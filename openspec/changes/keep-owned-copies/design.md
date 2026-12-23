@@ -46,20 +46,28 @@ directory does not multiply that:
 - **A fork that did change something** has its own tables, and nothing is
   copied.
 
-Counted on x86_64 (`-icount`), with 10 files, instructions per fork: about 540
-from 200 to 1,600 forks, of which 160 in the grant table. A receiver with
-forks costs 1,430. That is with forks that wake at different times. When they
-wake at the same time or are runnable, the scheduler finds each by a search
-over the others, and the total grows with their square: 11.0 million
-instructions at 1,600 forks against 0.9 million. That search is the
-scheduler's to fix, for every operation that visits cells.
+Counted on x86_64 (`-icount`), with 10 files, instructions of one revocation:
 
-At the most cells a kernel can hold (65,536) the linear part is about
-35 million instructions: some 14 ms at 2.5 GHz and one instruction per cycle,
-which is an estimate and leaves out cache misses. If that is ever too long,
-the volume can carry an "ended" mark, set once under its lock, and each owner
-take its copy at its next access. Not built: it adds a check to every access
-through a view.
+| Forks | Waking at different times | At the same time | Runnable |
+|---|---|---|---|
+| 100 | 57,925 | 60,025 | 61,472 |
+| 400 | 223,113 | 235,765 | 236,078 |
+| 1,600 | 911,236 | 974,836 | 955,369 |
+
+So about 600 per fork, of which 160 in the grant table. Revoking a receiver
+that has forks costs about 1,550 per fork, as before this change. Until the
+scheduler found a cell without walking the others (#484), the last two columns
+grew with the square: 11.0 and 9.7 million at 1,600 forks.
+
+With 1,000 files and 100 forks (`cell.view_end_insns`), giving the forks the
+same changed tables takes 97,884 instructions, and a copy for each 1,200,282.
+
+At the most cells a kernel can hold (65,536) one revocation would be about
+40 million instructions: some 16 ms at 2.5 GHz and one instruction per cycle.
+That is extrapolated, not measured, and leaves out cache misses. If it is ever
+too long, the volume can carry an "ended" mark, set once under its lock, and
+each owner take its copy at its next access. Not built: it adds a check to
+every access through a view.
 
 `CELLS_MAX` must not rise to 261,120 before this is looked at again.
 
