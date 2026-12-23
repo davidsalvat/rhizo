@@ -132,7 +132,7 @@ fn main() -> ExitCode {
                     .into_iter()
                     .map(accel_engine)
                     .collect::<Result<_, _>>()?;
-                accel::serve(&serve.listen, engines)
+                accel::serve(&serve.listen, accel::key::read(&serve.key_file)?, engines)
             }
             Command::Run(run) if run.template == "python-agent" => {
                 agent::run(&mut Client::connect(&dir)?, &run)
@@ -444,6 +444,10 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
     };
     std::fs::copy(&kernel, dir.kernel())
         .map_err(|e| format!("cannot copy {}: {e}", kernel.display()))?;
+    let key = match up.accelerator {
+        Some(_) => Some(accel::key::create(&dir.broker_key())?),
+        None => None,
+    };
     let log = std::fs::File::create(dir.log())
         .map_err(|e| format!("cannot create {}: {e}", dir.log().display()))?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
@@ -483,8 +487,8 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(10));
     };
     let reply = Client::connect(dir)?.list(&Request::List)?;
-    if up.accelerator.is_some()
-        && let Err(e) = register_fake(dir)
+    if let Some(key) = key
+        && let Err(e) = register_fake(dir, key)
     {
         screen::fail(&e);
     }
@@ -556,7 +560,7 @@ fn accel_engine(engine: args::Engine) -> Result<Box<dyn accel::Engine>, String> 
 /// (`up --accelerator fake`): its one model, the device memory the broker
 /// starts with, as much of cells' memory for its sessions' KV in
 /// snapshots, all of its time and 64 sessions.
-fn register_fake(dir: &Dir) -> Result<(), String> {
+fn register_fake(dir: &Dir, key: rhizo_accel::greet::Key) -> Result<(), String> {
     let request = Request::Accel {
         name: b"fake".to_vec(),
         models: vec![accel::fake_model()],
@@ -566,6 +570,7 @@ fn register_fake(dir: &Dir) -> Result<(), String> {
             time: 1000,
             sessions: 64,
         },
+        key: rhizo_control::AccelKey(key.0),
     };
     let reply = Client::connect(dir)?
         .call(&request)
@@ -1143,6 +1148,10 @@ fn load(
         .map(|(label, cell)| (label.into_bytes(), cell))
         .collect();
     let n = bytes.len();
+    let over = match (place.memory, template) {
+        (Some(limit), false) => past_limit(&bytes, limit),
+        _ => None,
+    };
     let reply = send_bound_load(client, bytes, template, placement, (bind, bind_accel))
         .map_err(|e| format!("{}: {e}", file.display()))?;
     let what = match (&reply.body, template) {
@@ -1163,7 +1172,35 @@ fn load(
         reply.timing(),
         rate(n, reply.round_trip)
     );
+    if let Some(over) = over {
+        println!("{over}");
+    }
     Ok(())
+}
+
+/// What to say of a cell whose snapshot `bytes` hold more pages and files
+/// than its memory limit of `limit` bytes: resumed, it keeps them (spec
+/// `cell-hierarchy`, "What a restored cell counts").
+fn past_limit(bytes: &[u8], limit: u64) -> Option<String> {
+    use rhizo_cell::elf::Machine;
+    // A subtree's file is none of these: the kernel places it.
+    let snapshot = [Machine::Aarch64, Machine::X86_64]
+        .into_iter()
+        .find_map(|m| {
+            rhizo_snapshot::Snapshot::from_bytes(bytes.to_vec(), m, rhizo_snapshot::crc32c).ok()
+        })?;
+    let pages: u64 = (0..snapshot.pages())
+        .map(|i| snapshot.page(i).size.bytes())
+        .sum();
+    let held = pages + snapshot.files().charged();
+    (held > limit).then(|| {
+        format!(
+            "its pages and files take {}, past its memory limit of {}: it keeps them and gets \
+             no more memory until it frees some or the limit is raised",
+            size(held as usize),
+            size(limit as usize)
+        )
+    })
 }
 
 /// What a grant is on, its rights and its label, for people.
@@ -1568,6 +1605,18 @@ mod tests {
         assert!(super::same_file(&old, &link));
         assert!(!super::same_file(&old, &text) && !super::same_file(&old, &dir.join("none")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `rhizo load --memory` says when the cell's pages and files are more
+    /// than the limit, and nothing otherwise.
+    #[test]
+    fn a_load_past_its_limit_is_told() {
+        let v10 = include_bytes!("../../crates/rhizo-snapshot/tests/data/version-10.rhz");
+        let bytes = rhizo_snapshot::upgrade_file(v10.to_vec(), rhizo_snapshot::crc32c).unwrap();
+        let said = super::past_limit(&bytes, 4096).expect("past one page");
+        assert!(said.contains("past its memory limit of 0.0 MiB"), "{said}");
+        assert_eq!(super::past_limit(&bytes, 1 << 30), None);
+        assert_eq!(super::past_limit(b"a subtree's file", 0), None);
     }
 
     /// `rhizo snapshot upgrade` converts a file a version-10 kernel saved

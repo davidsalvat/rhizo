@@ -17,6 +17,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(publication_decides_what_copies_share),
     ktest_case!(template_dropped_under_two_domains),
     ktest_case!(promotion_unshares),
+    ktest_case!(files_count_after_a_promotion),
     ktest_case!(a_moved_snapshot_unshares),
     ktest_case!(a_moved_snapshot_keeps_its_own_frames),
     ktest_case!(a_moved_snapshot_refused_keeps_its_reservation),
@@ -357,6 +358,24 @@ fn promotion_unshares() {
     }
     drop(host);
     assert_eq!(memory_balance(), before, "every frame back");
+}
+
+/// Spec `cell-hierarchy`, "Promoted beside its files": the private copies
+/// a cell takes as it leaves its domain count beside its files, not
+/// instead of them.
+fn files_count_after_a_promotion() {
+    let mut host = Host::new();
+    let hog = spawn(&mut host, "hog", &[b"again"]);
+    parent_of(&mut host, hog);
+    until_asleep_with(&mut host, hog, b"full\n");
+    host.fork(hog, 1).expect("fork");
+    let full = host.charged_frames(hog).expect("live");
+    host.reparent(hog, HOST, Actor::Host).expect("promoted");
+    let now = host.charged_frames(hog).expect("live");
+    assert!(
+        (full..full + 64).contains(&now),
+        "{full} frames, then {now}"
+    );
 }
 
 /// Spec `snapshots`, "Suspended cell moved by the host": a suspended fork

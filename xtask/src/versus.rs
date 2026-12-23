@@ -171,7 +171,7 @@ fn rhizo(opts: &Options, guest: &Guest, mib: u16) -> Result<(Samples, String)> {
         shard: None,
         selfcheck: None,
         control: false,
-        broker: false,
+        broker: None,
         vsock: None,
     };
     let (mut samples, mut digest) = (Samples::new(), String::new());

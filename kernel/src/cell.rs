@@ -171,7 +171,6 @@ static RANDOM_STRONG: AtomicBool = AtomicBool::new(false);
 
 /// Fills `out` from the kernel's generator (after [`init`]); `false` if it
 /// was not seeded from the hardware, so `out` is predictable.
-#[cfg(feature = "control")]
 pub fn random_bytes(out: &mut [u8]) -> bool {
     RANDOM.with(|g| g.fill(out));
     RANDOM_STRONG.load(Ordering::Relaxed)

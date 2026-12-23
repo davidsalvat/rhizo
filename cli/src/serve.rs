@@ -50,7 +50,11 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
     xtask::arch::select(up.arch);
     let vmm = vmm_of(up)?;
     let opts = xtask::vmm::RunOptions {
-        broker: up.accelerator.is_some(),
+        // For as long as this process, which serves one VM.
+        broker: up
+            .accelerator
+            .as_ref()
+            .map(|_| &*Box::leak(dir.broker_key().into_boxed_path())),
         ..xtask::control::run_options(up.accel, up.cpus, up.memory_mib)
     };
     let mut console = File::create(dir.console())

@@ -755,7 +755,8 @@ impl Server {
                 name,
                 models,
                 budget,
-            } => self.register_accel(name, &models, budget),
+                key,
+            } => self.register_accel(name, &models, budget, key),
             Request::Accels => self.accels(),
             Request::LoadModule {
                 template,

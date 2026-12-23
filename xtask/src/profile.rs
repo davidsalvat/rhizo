@@ -194,7 +194,7 @@ pub fn measure(
         shard: None,
         selfcheck: None,
         control: false,
-        broker: false,
+        broker: None,
         vsock: None,
     };
     for &vmm in &opts.vmms {
@@ -285,7 +285,7 @@ fn icount(
         shard: None,
         selfcheck: None,
         control: false,
-        broker: false,
+        broker: None,
         vsock: None,
     };
     let mut samples = Samples::default();
@@ -567,7 +567,7 @@ pub fn cmd(args: &ProfileArgs) -> Result {
         shard: None,
         selfcheck: None,
         control: false,
-        broker: false,
+        broker: None,
         vsock: None,
     };
     let run = vmm::run(args.vmm, &Guest::Rhizo(kernel), opts)?;
