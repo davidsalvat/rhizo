@@ -252,6 +252,11 @@ impl Tables {
             .any(|o| matches!(o.as_deref(), Some(Object::Handle(_))))
     }
 
+    /// Sockets the cell may still open.
+    pub fn sockets_left(&self) -> usize {
+        self.socket_limit.saturating_sub(self.socket_descs as usize)
+    }
+
     /// A descriptor for kernel socket `handle`. On failure the caller still
     /// holds the handle.
     pub fn socket_fd(&mut self, handle: u32, nonblock: bool, cloexec: bool) -> Result<Fd> {

@@ -1088,6 +1088,7 @@ impl Abi {
         let ports = Ports {
             next: self.next_port,
             reserved,
+            domain: cell.domain,
             ..Ports::new(cell.id)
         };
         cx.net.net().enter(ports);
