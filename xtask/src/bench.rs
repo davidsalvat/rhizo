@@ -1614,6 +1614,9 @@ fn parse_cpython_line(output: &str) -> Option<(u64, u64)> {
 /// `[turn_ns, model_ns, suspend_resume_ns, fork_ns]` of the CPython agent's line of
 /// a `bench-cell` kernel, or why the kernel skipped it.
 fn parse_agent_line(output: &str) -> Option<Result<[u64; 4]>> {
+    for l in output.lines().filter(|l| l.starts_with("rhizo-bdiag")) {
+        eprintln!("{l}");
+    }
     let line = output
         .lines()
         .find_map(|l| l.strip_prefix("rhizo-agent "))?;
@@ -1651,6 +1654,9 @@ fn parse_dynamic_line(output: &str) -> Option<(u64, u64)> {
 /// `(cold_ns, warm_ns)` of the numpy line of a `bench-cell` kernel (absent
 /// when the packages were not packed).
 fn parse_numpy_line(output: &str) -> Option<(u64, u64)> {
+    for l in output.lines().filter(|l| l.starts_with("rhizo-bdiag")) {
+        eprintln!("{l}");
+    }
     let field = |key| crate::profile::field(output, "rhizo-numpy", key);
     Some((field("cold_ns")?, field("warm_ns")?))
 }
