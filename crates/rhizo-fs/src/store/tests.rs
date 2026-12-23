@@ -203,6 +203,14 @@ impl Machine {
         Self::again(disk, entry, None)
     }
 
+    /// One whose volume has written its last commit again, as it does
+    /// before the first new one.
+    fn started(disk: Disk, entry: &Entry) -> Self {
+        let mut m = Self::new(disk, entry);
+        m.sync();
+        m
+    }
+
     fn again(disk: Disk, entry: &Entry, last: Option<Last>) -> Self {
         let (volume, _) = attach_again(&disk, entry, last).expect("attaches");
         let mut fs = Fs::new();
@@ -226,9 +234,11 @@ impl Machine {
         }
         let r = self.flying.swap_remove(which % self.flying.len());
         self.disk.fail(keep);
-        self.volume.done(r.tag, false, |_, _| unreachable!());
+        self.volume
+            .done(r.tag, false, |_, _| unreachable!())
+            .unwrap();
         for r in std::mem::take(&mut self.flying) {
-            self.volume.done(r.tag, true, |_, _| ());
+            self.volume.done(r.tag, true, |_, _| ()).unwrap();
         }
         assert!(self.volume.next(self.now).is_none());
         Some(self.volume.last().expect("it failed"))
@@ -262,15 +272,20 @@ impl Machine {
             Op::Read { at, .. } => {
                 let disk = &self.disk;
                 self.volume
-                    .done(r.tag, true, |i, b| *b = disk.read(at + i as u64));
+                    .done(r.tag, true, |i, b| *b = disk.read(at + i as u64))
+                    .unwrap();
             }
             Op::Write { .. } => {
                 self.disk.answer(r.tag);
-                self.volume.done(r.tag, true, |_, _| unreachable!());
+                self.volume
+                    .done(r.tag, true, |_, _| unreachable!())
+                    .unwrap();
             }
             Op::Flush => {
                 self.disk.flush();
-                self.volume.done(r.tag, true, |_, _| unreachable!());
+                self.volume
+                    .done(r.tag, true, |_, _| unreachable!())
+                    .unwrap();
             }
         }
         self.send();
@@ -629,13 +644,14 @@ proptest! {
     }
 
     /// The disk fails any request, and shows blocks of the flush it failed
-    /// that it does not keep; the volume is attached again and goes on, or
-    /// the power goes. No commit that was acknowledged is ever missing, and
+    /// that it does not keep; the volume is attached again, by the same
+    /// kernel or by one that knows nothing of it, and goes on, or the power
+    /// goes. No commit that was acknowledged is ever missing, and
     /// the volume is never refused.
     #[test]
     fn a_failed_flush_loses_nothing_acknowledged(
         rounds in prop::collection::vec(
-            (prop::collection::vec(any_step(), 1..30), any::<u64>(), 0usize..4), 1..8)
+            (prop::collection::vec(any_step(), 1..30), any::<u64>(), 0usize..6), 1..8)
     ) {
         let (disk, entry) = made(SMALL);
         let mut both = Both::new(Machine::new(disk, &entry), Vec::new());
@@ -649,7 +665,7 @@ proptest! {
                 _ => {
                     both.m.volume.sync().unwrap();
                     // As far as its header, at times.
-                    for _ in 0..keep % 12 {
+                    for _ in 0..keep % 48 {
                         both.m.answer(keep as usize);
                     }
                     from = both.acknowledged();
@@ -660,7 +676,8 @@ proptest! {
             if last.is_none() {
                 disk.cut(coin(keep));
             }
-            let mut m = Machine::again(disk, &entry, last);
+            let known = last.filter(|_| how < 4);
+            let mut m = Machine::again(disk, &entry, known);
             let found = m.dump();
             let at = both.states[from..].iter().position(|s| *s == found);
             prop_assert!(at.is_some(), "{:?}", found);
@@ -940,7 +957,7 @@ fn a_file_removed_around_a_commit() {
 #[test]
 fn names_that_come_and_go_cost_nothing() {
     let (disk, entry) = made(SMALL);
-    let mut m = Machine::new(disk, &entry);
+    let mut m = Machine::started(disk, &entry);
     for i in 0..5000 {
         let name = format!("/v/{i}");
         m.fs.mkdir(None, name.as_bytes()).unwrap();
@@ -1061,17 +1078,17 @@ fn changes_commit_after_a_while() {
 #[test]
 fn calls_that_wait_together_share_a_commit() {
     let (disk, entry) = made(SMALL);
-    let mut m = Machine::new(disk, &entry);
-    assert_eq!(m.volume.sync(), Ok(1), "nothing to wait for");
+    let mut m = Machine::started(disk, &entry);
+    assert_eq!(m.volume.sync(), Ok(2), "nothing to wait for");
     m.call(|fs| fs.mkdir(None, b"/v/a")).unwrap();
-    assert_eq!(m.volume.sync(), Ok(2));
-    assert_eq!(m.volume.sync(), Ok(2));
-    m.send(); // commit 2 is under way
-    assert_eq!(m.volume.sync(), Ok(2));
-    m.call(|fs| fs.mkdir(None, b"/v/b")).unwrap();
     assert_eq!(m.volume.sync(), Ok(3));
+    assert_eq!(m.volume.sync(), Ok(3));
+    m.send(); // commit 3 is under way
+    assert_eq!(m.volume.sync(), Ok(3));
+    m.call(|fs| fs.mkdir(None, b"/v/b")).unwrap();
+    assert_eq!(m.volume.sync(), Ok(4));
     while m.answer(0) {}
-    assert_eq!(m.volume.durable(), Ok(3));
+    assert_eq!(m.volume.durable(), Ok(4));
 }
 
 #[test]
@@ -1118,7 +1135,7 @@ fn a_failed_request_fails_the_volume_for_good() {
     m.volume.sync().unwrap();
     m.send();
     let r = m.flying.pop().unwrap();
-    m.volume.done(r.tag, false, |_, _| unreachable!());
+    m.volume.done(r.tag, false, |_, _| unreachable!()).unwrap();
     let io = Error::Io;
     assert_eq!(m.volume.sync(), Err(io));
     assert_eq!(m.volume.durable(), Err(io));
@@ -1153,7 +1170,7 @@ fn a_failed_request_fails_the_volume_for_good() {
 #[test]
 fn a_commit_without_a_place_for_its_data_fails_the_volume() {
     let (disk, entry) = made(SMALL);
-    let mut m = Machine::new(disk, &entry);
+    let mut m = Machine::started(disk, &entry);
     let fd = m.open("/v/f", CREATE).unwrap();
     m.write(fd, 0, b"data").unwrap();
     m.volume.with(|t| t.take_all_places());
@@ -1201,9 +1218,94 @@ fn a_commit_whose_flush_failed_is_dropped() {
 }
 
 #[test]
-fn a_failed_copy_leaves_the_file_as_it_was() {
+fn a_new_kernel_makes_the_last_commit_durable_before_the_next() {
     let (disk, entry) = made(SMALL);
     let mut m = Machine::new(disk, &entry);
+    let fd = m.open("/v/f", CREATE).unwrap();
+    m.write(fd, 0, b"kept").unwrap();
+    m.sync();
+    m.write(fd, 0, &pattern(3, 9000)).unwrap();
+    m.volume.sync().unwrap();
+    while !matches!(m.flying[..], [Request { op: Op::Flush, .. }]) {
+        m.answer(0);
+    }
+    m.fail(0, || false).unwrap();
+    // The host shows the commit it has not on disk, and nothing tells.
+    for change in [false, true] {
+        let mut m = Machine::new(m.disk.clone(), &entry);
+        assert_eq!(m.dump()["/v/f"], Some(pattern(3, 9000)));
+        m.now += 2 * COMMIT_MS;
+        m.send();
+        assert!(m.flying.is_empty(), "only read, so never written");
+        // An `fsync` that finds nothing to write must not trust it either.
+        if change {
+            m.fs.mkdir(None, b"/v/d").unwrap();
+        }
+        m.sync();
+        m.disk.cut(|| false);
+        let dump = Machine::new(m.disk, &entry).dump();
+        assert_eq!(dump["/v/f"], Some(pattern(3, 9000)));
+        assert_eq!(dump.contains_key("/v/d"), change);
+    }
+}
+
+#[test]
+fn a_commit_never_acknowledged_may_go_when_writing_it_again_fails() {
+    let (disk, entry) = made(SMALL);
+    let mut m = Machine::new(disk, &entry);
+    m.fs.mkdir(None, b"/v/a").unwrap();
+    m.sync();
+    m.fs.mkdir(None, b"/v/b").unwrap();
+    m.volume.sync().unwrap();
+    while !matches!(m.flying[..], [Request { op: Op::Flush, .. }]) {
+        m.answer(0);
+    }
+    m.fail(0, || false).unwrap();
+    let mut m = Machine::new(m.disk, &entry);
+    assert_eq!(names(&m.disk, &entry), ["/v/a", "/v/b"]);
+    m.volume.sync().unwrap();
+    let last = m.fail(0, || false);
+    // Now the host shows what the disk has.
+    m.disk.shown.clear();
+    let mut m = Machine::again(m.disk, &entry, last);
+    assert_eq!(m.dump().keys().collect::<Vec<_>>(), ["/v/a"]);
+    m.sync();
+}
+
+#[test]
+fn a_last_commit_that_changes_fails_the_volume_unwritten() {
+    let (good, entry) = three_commits();
+    let log = entry.start + entry.shape.log_at(1);
+    let data = entry.start + entry.shape.data_at();
+    // Its record, then its data.
+    for at in [log + 3, data + 2] {
+        let mut m = Machine::new(good.clone(), &entry);
+        m.disk.kept.get_mut(&at).unwrap()[99] ^= 1;
+        m.fs.mkdir(None, b"/v/d").unwrap();
+        m.volume.sync().unwrap();
+        let why = loop {
+            let r = m.volume.next(m.now).expect("it goes on");
+            let Op::Read { at, .. } = r.op else {
+                panic!("{:?}", r.op);
+            };
+            let disk = &m.disk;
+            let out = m
+                .volume
+                .done(r.tag, true, |i, b| *b = disk.read(at + i as u64));
+            if let Err(why) = out {
+                break why;
+            }
+        };
+        assert_eq!(why, "its last commit does not read back as it was");
+        assert_eq!(m.volume.durable(), Err(Error::Io));
+        assert!(m.volume.next(m.now).is_none());
+    }
+}
+
+#[test]
+fn a_failed_copy_leaves_the_file_as_it_was() {
+    let (disk, entry) = made(SMALL);
+    let mut m = Machine::started(disk, &entry);
     let fd = m.open("/v/f", CREATE).unwrap();
     let data = pattern(1, BLOCK);
     m.write(fd, 0, &data).unwrap();
