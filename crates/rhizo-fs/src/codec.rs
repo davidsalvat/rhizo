@@ -251,6 +251,7 @@ fn encode_entries<'a>(
 fn encode_node(out: &mut Vec<u8>, links: u32, node: &Node) {
     match node {
         Node::Dir { .. } => unreachable!("directories are encoded with their entries"),
+        Node::Stored(_) => unreachable!("no cell owns a volume on disk"),
         Node::Kept(kept) => {
             out.push(3);
             out.extend_from_slice(&links.to_le_bytes());
@@ -886,7 +887,9 @@ impl Tables {
                     0 => *parent == ino as Ino && entries.is_empty(),
                     n => n == 1,
                 },
-                Node::File(_) | Node::Socket(_) | Node::Kept(_) => !root && inode.links <= 1,
+                Node::File(_) | Node::Stored(_) | Node::Socket(_) | Node::Kept(_) => {
+                    !root && inode.links <= 1
+                }
             };
             if names[ino] != expected || !links_ok || (names[ino] == 0 && !root && !open[ino]) {
                 return false;

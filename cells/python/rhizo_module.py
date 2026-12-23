@@ -11,10 +11,11 @@ sends one JSON message carrying an `id` and returns the reply with that
 `id`; `Module.eval(code)` is the `repl:python` request.
 
 Server. `python rhizo_module.py serve repl:python [MODULE...]` imports
-each `MODULE` (its warm-up), prints `warm` and sleeps 50 ms, where the
-host freezes it as the module's template; each copy then serves its
-parent on `/run/rhizo/chan/parent` until end of file, first reseeding
-`random` when its copy generation is no longer the template's. A request is
+each `MODULE` (its warm-up), prints `warm` and sleeps until it has a
+parent, however late the host freezes it as the module's template; each
+copy then serves its parent on `/run/rhizo/chan/parent` until end of file,
+first reseeding `random` when its copy generation is no longer the
+template's. A request is
 `{"id": N, "code": TEXT}`, with `"seconds"` for its time limit (10 by
 default); the reply is `{"id": N, "output": TEXT}`, what the code printed
 and, as in the REPL, the `repr` of a last expression that is not None,
@@ -203,8 +204,14 @@ def serve(interface, modules):
         importlib.import_module(m)
     seen = generation()
     print("warm", flush=True)
-    time.sleep(0.05)
-    fd = os.open("/run/rhizo/chan/parent", os.O_RDWR)
+    # A copy starts to serve at the end of the sleep it was frozen in, so
+    # the step is short. A server never frozen wakes up at each until its
+    # host ends it: a builder's life is short.
+    fd = None
+    while fd is None:
+        time.sleep(0.05)
+        with contextlib.suppress(FileNotFoundError):  # no copy yet
+            fd = os.open("/run/rhizo/chan/parent", os.O_RDWR)
     namespace = {"__name__": "__module__"}
     while message := os.read(fd, MESSAGE):
         # Every add is a copy of the template (design D1 of

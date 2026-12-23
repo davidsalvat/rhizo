@@ -354,8 +354,8 @@ impl Host {
     }
 
     /// The cell `asked.cell`'s handle `cell/<label>` names, which must
-    /// carry the control right (`EACCES` without it, `ENOENT` for no such
-    /// handle or a cell gone).
+    /// carry the control right (`EACCES` without it or once revoked,
+    /// `ENOENT` for no such handle).
     pub(super) fn controlled(
         &mut self,
         asked: &rhizo_net::Request,
@@ -373,7 +373,8 @@ impl Host {
 
     /// The grant `r` names for `asked.cell`: an endpoint its message
     /// carries (`EBADF` once it reads as closed), or its cell handle
-    /// `cell/<label>` (`ENOENT` if it has none).
+    /// `cell/<label>` (`ENOENT` if it has none, `EACCES` once revoked or
+    /// gone with its cell).
     pub(super) fn named(&mut self, asked: &rhizo_net::Request, r: &Ref) -> Result<u32, u16> {
         match r {
             Ref::Sent(i) => {
@@ -387,10 +388,20 @@ impl Host {
                     return Err(EINVAL);
                 }
                 let p = path(Place::Cell(l.as_bytes()));
-                match self.with_live(asked.cell, |live| live.fs.rhizo_entry(None, &p)) {
-                    Some(Ok(Kept::Grant(g))) => Ok(g),
-                    _ => Err(ENOENT),
-                }
+                let entry = self.with_live(asked.cell, |live| live.fs.rhizo_entry(None, &p));
+                let Some(Ok(Kept::Grant(g))) = entry else {
+                    return Err(ENOENT);
+                };
+                // The entry outlives its grant, whose number another
+                // cell's grant may have taken since.
+                let held = self.with_handles(|_, _, grants| {
+                    grants.get(g).is_some_and(|x| {
+                        matches!(x.object(), Object::Cell(_))
+                            && x.holder() == asked.cell
+                            && *x.label() == l
+                    })
+                });
+                if held { Ok(g) } else { Err(EACCES) }
             }
         }
     }
