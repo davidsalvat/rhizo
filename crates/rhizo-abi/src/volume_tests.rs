@@ -65,7 +65,10 @@ struct Alone(Mutex<Tables>);
 
 impl Lock for Alone {
     fn with(&self, f: &mut dyn FnMut(&mut Tables)) {
-        f(&mut self.0.lock().unwrap());
+        let mut tables = self.0.lock().unwrap();
+        crate::tests::VOLUME_HELD.set(true);
+        f(&mut tables);
+        crate::tests::VOLUME_HELD.set(false);
     }
 }
 
@@ -568,4 +571,37 @@ fn lock_requests_fail_on_every_kind_of_file() {
             assert_eq!(r.w.peek(DATA, 32), lock, "no lock reported as free");
         }
     }
+}
+
+/// Bringing a page in may take memory, and wait for the locks that takes,
+/// which another CPU may hold while it waits for the volume's: the page a
+/// copy misses is brought in with the volume unlocked (the pager checks),
+/// and the piece that missed it is moved once.
+#[test]
+fn pages_are_brought_in_with_the_volume_unlocked() {
+    const FROM_SNAPSHOT: u64 = 0x300_0000;
+    const TO_SNAPSHOT: u64 = 0x301_0000;
+    const PAGE: usize = FRAME_SIZE as usize;
+    let mut r = Rig::new();
+    let missing = |r: &mut Rig, at: u64, bytes: &[u8]| {
+        let frame = r.w.frames.alloc().unwrap();
+        r.w.mem.write_bytes(frame, bytes);
+        r.w.pager.pending = Some((at, rhizo_mm::paging::PageSize::Small, frame));
+    };
+    let want = data(100 + PAGE);
+    let fd = r.open("/v/a", O_CREAT | O_APPEND);
+    assert_eq!(r.call(WRITE, &[fd, FROM, 100]), 100);
+    missing(&mut r, FROM_SNAPSHOT, &want[100..]);
+    let len = PAGE as u64;
+    assert_eq!(r.call(WRITE, &[fd, FROM_SNAPSHOT, len]), PAGE as i64);
+    assert_eq!(r.call(LSEEK, &[fd, 0, 2]), want.len() as i64);
+
+    missing(&mut r, TO_SNAPSHOT, &[0; PAGE]);
+    // Two pages asked for: the second cannot be brought in.
+    assert_eq!(r.call(PREAD, &[fd, TO_SNAPSHOT, 2 * len, 0]), PAGE as i64);
+    assert!(r.w.peek(TO_SNAPSHOT, PAGE) == want[..PAGE]);
+    assert_eq!(r.call(PREAD, &[fd, TO_SNAPSHOT, 100, len]), 100);
+    assert!(r.w.peek(TO_SNAPSHOT, 100) == want[PAGE..]);
+    assert_eq!(r.call(PREAD, &[fd, TO_SNAPSHOT + len, 1, 0]), -EFAULT);
+    assert_eq!(r.call(PWRITE, &[fd, TO_SNAPSHOT + len, 1, 0]), -EFAULT);
 }
