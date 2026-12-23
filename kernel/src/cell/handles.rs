@@ -13,7 +13,7 @@
 use super::*;
 use core::cell::UnsafeCell;
 use core::sync::atomic::AtomicUsize;
-use rhizo_cap::{Actor, Ask, Error as CapError, Grants, Label, Object, Rights, Tree};
+use rhizo_cap::{Actor, Ask, Change, Error as CapError, Grants, Label, Object, Rights, Tree};
 
 /// The tree of a host ([`Host::tree`]): read by the host without a lock,
 /// changed only through [`Host::tree_mut`], read by system calls under
@@ -276,18 +276,25 @@ impl Host {
     /// deadline was set, the sockets' buckets and the next deadline follow
     /// (module `budgets`).
     pub(super) fn tree_mut<R>(&mut self, f: impl FnOnce(&mut Tree) -> R) -> R {
-        let others = self.others;
-        let tree = self.tree.get_mut();
-        tree.set_room(super::tree::table_room());
-        let r = if others {
-            NET.with(|_| f(tree))
-        } else {
-            f(tree)
-        };
+        self.tree.get_mut().set_room(super::tree::table_room());
+        let r = self.tree_room(f);
         if budgets::any() {
             self.budgets_changed();
         }
         r
+    }
+
+    /// [`tree_mut`](Self::tree_mut) for what grows the tree's room and
+    /// leaves its contents as they were (a change planned, design D9 of
+    /// `park-idle-cells`): the budgets have nothing to follow.
+    pub(super) fn tree_room<R>(&mut self, f: impl FnOnce(&mut Tree) -> R) -> R {
+        let others = self.others;
+        let tree = self.tree.get_mut();
+        if others {
+            NET.with(|_| f(tree))
+        } else {
+            f(tree)
+        }
     }
 
     /// Runs `f` on the sockets, the tree and the grant table, under the
@@ -556,6 +563,21 @@ impl Host {
         }
         self.grants
             .read(|g| g.iter().next().is_none() || g.admits(tree, cells).is_ok())
+    }
+
+    /// [`handles_admit`](Self::handles_admit) for the tree as `change`
+    /// would leave it, checked through the change rather than on a copy
+    /// of the tree (design D9 of `park-idle-cells`): `Denied`, or
+    /// `NoMemory` if the check could not be made.
+    pub(super) fn handles_admit_change(&self, change: &Change) -> Result<(), CapError> {
+        if !HANDLES.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let tree = self.tree.get();
+        self.grants.read(|g| match g.iter().next() {
+            None => Ok(()),
+            Some(_) => g.admits_change(tree, change),
+        })
     }
 
     /// Cell `id` left (ended as `ending`, or was suspended): its observers

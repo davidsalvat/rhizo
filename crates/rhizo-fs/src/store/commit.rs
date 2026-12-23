@@ -1093,15 +1093,16 @@ impl Tables {
         self.disk().map_or(Ok(()), Disk::works)
     }
 
-    /// [`Volume::sync`](crate::Volume::sync).
-    pub(crate) fn sync(&mut self) -> u64 {
+    /// [`Volume::sync`](crate::Volume::sync); without `ask`, the commit that
+    /// holds every change so far, which nothing is asked for.
+    pub(crate) fn sync_disk(&mut self, ask: bool) -> u64 {
         let Some(d) = self.disk_mut() else {
             return 0;
         };
         // The last commit may not be as durable as it looks.
-        match d.has_changes() || d.again.is_some() {
+        match d.has_changes() || ask && d.again.is_some() {
             true => {
-                d.wanted = true;
+                d.wanted |= ask;
                 d.number + 1
             }
             false => d.number,

@@ -369,6 +369,171 @@ pub struct Ended {
     pub promoted: Vec<u32>,
 }
 
+/// A move or a narrowing of a subtree, checked whole and not yet made
+/// ([`Tree::plan_reparent`], [`Tree::plan_egress`]). [`Tree::make`] makes
+/// it without failing or allocating, and [`Grants::admits_change`] checks
+/// the handles against the tree as it would leave it, so refusing one
+/// needs no copy of the tree (design D9 of `park-idle-cells`). Made only
+/// on the tree it was planned on, unchanged since.
+///
+/// [`Grants::admits_change`]: crate::Grants::admits_change
+#[derive(Debug)]
+pub struct Change {
+    top: u32,
+    /// The subtree that changes, its top first (empty: nothing does).
+    sub: Vec<u32>,
+    /// The subtree's policies after the change, in its order (empty: as
+    /// they are).
+    policies: Vec<Arc<Policy>>,
+    /// `sub` sorted, each with its place there, while `policies` is not
+    /// empty: the new policies looked up by cell.
+    places: Vec<(u32, u32)>,
+    moved: Option<Move>,
+    /// The top's policies with its exclusive CPU set, if that changes.
+    cpus: Option<Arc<Policy>>,
+}
+
+/// Where a moved subtree goes.
+#[derive(Debug)]
+struct Move {
+    to: u32,
+    by: Actor,
+    /// The top's depth there.
+    depth: u8,
+    /// The domain it joins, if it leaves its own.
+    domain: Option<u32>,
+}
+
+impl Change {
+    /// A change of cell `id` that changes nothing.
+    fn none(id: u32) -> Self {
+        Self {
+            top: id,
+            sub: Vec::new(),
+            policies: Vec::new(),
+            places: Vec::new(),
+            moved: None,
+            cpus: None,
+        }
+    }
+
+    /// The cells whose ancestors or policies change: the subtree, its top
+    /// first.
+    pub fn cells(&self) -> &[u32] {
+        &self.sub
+    }
+}
+
+/// `sub` sorted with each one's place in it, if `policies` change.
+fn places(sub: &[u32], policies: &[Arc<Policy>]) -> Result<Vec<(u32, u32)>, Error> {
+    let mut places = Vec::new();
+    if !policies.is_empty() {
+        reserve(&mut places, sub.len())?;
+        places.extend(sub.iter().enumerate().map(|(k, &c)| (c, k as u32)));
+        places.sort_unstable();
+    }
+    Ok(places)
+}
+
+/// What the exposure check reads of the tree (design D8): the tree as it
+/// is, or as a [`Change`] would leave it ([`After`]). A walk is compiled
+/// for each, so the tree as it is pays nothing for the other.
+pub(crate) trait Shape<'a>: Copy {
+    /// Cell `x`'s parent ([`HOST`] for a root).
+    fn parent(self, x: u32) -> u32;
+    /// Cell `x`'s children.
+    fn children(self, x: u32) -> impl Iterator<Item = u32> + 'a;
+    /// Whether `a` is a strict ancestor of `b`.
+    fn is_ancestor(self, a: u32, b: u32) -> bool;
+    fn egress(self, x: u32) -> &'a Egress;
+    fn ceiling(self, x: u32) -> &'a Egress;
+}
+
+impl<'a> Shape<'a> for &'a Tree {
+    fn parent(self, x: u32) -> u32 {
+        self.node(x).parent
+    }
+
+    fn children(self, x: u32) -> impl Iterator<Item = u32> + 'a {
+        Tree::children(self, x)
+    }
+
+    fn is_ancestor(self, a: u32, b: u32) -> bool {
+        Tree::is_ancestor(self, a, b)
+    }
+
+    fn egress(self, x: u32) -> &'a Egress {
+        self.node(x).egress()
+    }
+
+    fn ceiling(self, x: u32) -> &'a Egress {
+        self.node(x).ceiling()
+    }
+}
+
+/// The tree as a [`Change`] would leave it, for the exposure check
+/// (design D8): parents, children and egress policies looked up through
+/// the change.
+#[derive(Clone, Copy)]
+pub(crate) struct After<'a> {
+    tree: &'a Tree,
+    change: &'a Change,
+}
+
+impl<'a> After<'a> {
+    pub(crate) fn new(tree: &'a Tree, change: &'a Change) -> Self {
+        Self { tree, change }
+    }
+
+    /// The moved cell and its new parent.
+    fn moved(self) -> Option<(u32, u32)> {
+        let c = self.change;
+        c.moved.as_ref().map(|m| (c.top, m.to))
+    }
+
+    fn policy(self, x: u32) -> &'a Policy {
+        let c = self.change;
+        match c.places.binary_search_by_key(&x, |p| p.0) {
+            Ok(at) => &c.policies[c.places[at].1 as usize],
+            Err(_) => &self.tree.node(x).policy,
+        }
+    }
+}
+
+impl<'a> Shape<'a> for After<'a> {
+    fn parent(self, x: u32) -> u32 {
+        match self.moved() {
+            Some((top, to)) if top == x => to,
+            _ => self.tree.node(x).parent,
+        }
+    }
+
+    fn children(self, x: u32) -> impl Iterator<Item = u32> + 'a {
+        let (top, to) = self.moved().unwrap_or((HOST, HOST));
+        let came = (x == to && top != HOST).then_some(top);
+        self.tree.children(x).filter(move |&c| c != top).chain(came)
+    }
+
+    fn is_ancestor(self, a: u32, b: u32) -> bool {
+        let mut at = b;
+        while a != HOST && self.tree.get(at).is_some() {
+            at = self.parent(at);
+            if at == a {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn egress(self, x: u32) -> &'a Egress {
+        &self.policy(x).egress
+    }
+
+    fn ceiling(self, x: u32) -> &'a Egress {
+        &self.policy(x).ceiling
+    }
+}
+
 /// A domain's numbering: the number the next cell to join it gets, and
 /// how many cells it has (it goes with its last).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1217,6 +1382,22 @@ impl Tree {
         usage: Usage,
         fresh: Fresh,
     ) -> Result<(), Error> {
+        let change = self.plan_reparent(id, to, by, usage, fresh)?;
+        self.make(change);
+        Ok(())
+    }
+
+    /// [`reparent`](Self::reparent) checked whole, not yet made: the
+    /// tree's contents are as they were (only its room for the move
+    /// grew).
+    pub fn plan_reparent(
+        &mut self,
+        id: u32,
+        to: u32,
+        by: Actor,
+        usage: Usage,
+        fresh: Fresh,
+    ) -> Result<Change, Error> {
         if to == HOST {
             reserve(&mut self.domains, 1)?; // room for its new domain
             self.extras_room(1)?; // and for its budget, if promoted
@@ -1247,7 +1428,7 @@ impl Tree {
             }
         }
         if n.parent == to {
-            return Ok(());
+            return Ok(Change::none(id));
         }
         let sub = self.subtree(id)?;
         let depth = if to == HOST {
@@ -1288,38 +1469,94 @@ impl Tree {
                 return Err(Error::Denied);
             }
         }
-        let new_domain = if to == HOST {
+        let domain = if to == HOST {
             Some(fresh())
         } else if self.node(to).domain != n.domain {
             Some(self.node(to).domain)
         } else {
             None
         };
-        // Nothing fails from here.
-        let old = n.parent;
-        let was = unreserved(n);
-        if to == HOST && old != HOST && matches!(by, Actor::Cell(_)) {
-            self.release(old, charge);
-            self.net_promote(id);
+        let places = places(&sub, &narrowed)?;
+        Ok(Change {
+            top: id,
+            sub,
+            policies: narrowed,
+            places,
+            moved: Some(Move {
+                to,
+                by,
+                depth,
+                domain,
+            }),
+            cpus: None,
+        })
+    }
+
+    /// Gives `change`, a move of a cell to the host's, the exclusive CPU
+    /// set `set` for the root it makes, as [`set_cpus`](Self::set_cpus)
+    /// would once made: `Invalid` unless the cell is a root then.
+    pub fn plan_cpus(&self, change: &mut Change, set: u64) -> Result<(), Error> {
+        let n = self.get(change.top).ok_or(Error::NotFound)?;
+        let root = change.moved.as_ref().map_or(n.is_root(), |m| m.to == HOST);
+        if !root {
+            return Err(Error::Invalid); // exclusive sets go to roots
         }
-        self.unlink(id);
-        let shift = i16::from(depth) - i16::from(self.node(id).depth);
-        for (k, &c) in sub.iter().enumerate() {
-            let c = self.node_mut(c);
-            c.depth = (i16::from(c.depth) + shift) as u8;
-            if let Some(policy) = narrowed.get(k) {
-                c.policy = policy.clone();
-            }
-        }
-        if to != HOST {
-            self.link(id, to);
-        }
-        let now = unreserved(self.node(id));
-        self.unreserved = self.unreserved + u32::from(now) - u32::from(was);
-        if let Some(domain) = new_domain {
-            self.renumber(&sub, domain, to == HOST);
+        if n.policy.cpus != set {
+            change.cpus = Some(self.shared(Policy {
+                cpus: set,
+                ..Policy::clone(&n.policy)
+            })?);
         }
         Ok(())
+    }
+
+    /// Makes `change`, planned on this tree as it is: nothing fails and
+    /// nothing is allocated. Returns the cells whose ancestors or policies
+    /// changed ([`Change::cells`]).
+    pub fn make(&mut self, change: Change) -> Vec<u32> {
+        let Change {
+            top,
+            sub,
+            policies,
+            moved,
+            cpus,
+            ..
+        } = change;
+        if let Some(Move {
+            to,
+            by,
+            depth,
+            domain,
+        }) = moved
+        {
+            let n = self.node(top);
+            let (old, charge, was) = (n.parent, n.limits.charge(), unreserved(n));
+            if to == HOST && old != HOST && matches!(by, Actor::Cell(_)) {
+                self.release(old, charge);
+                self.net_promote(top);
+            }
+            self.unlink(top);
+            let shift = i16::from(depth) - i16::from(self.node(top).depth);
+            for &c in &sub {
+                let c = self.node_mut(c);
+                c.depth = (i16::from(c.depth) + shift) as u8;
+            }
+            if to != HOST {
+                self.link(top, to);
+            }
+            let now = unreserved(self.node(top));
+            self.unreserved = self.unreserved + u32::from(now) - u32::from(was);
+            if let Some(domain) = domain {
+                self.renumber(&sub, domain, to == HOST);
+            }
+        }
+        for (&c, policy) in sub.iter().zip(policies) {
+            self.node_mut(c).policy = policy;
+        }
+        if let Some(policy) = cpus {
+            self.node_mut(top).policy = policy;
+        }
+        sub
     }
 
     /// Takes `charge` out of the limits of `from` and every ancestor of it
@@ -1492,6 +1729,19 @@ impl Tree {
         ceiling: Egress,
         by: Actor,
     ) -> Result<(), Error> {
+        let change = self.plan_egress(id, egress, ceiling, by)?;
+        self.make(change);
+        Ok(())
+    }
+
+    /// [`set_egress`](Self::set_egress) checked whole, not yet made.
+    pub fn plan_egress(
+        &self,
+        id: u32,
+        egress: Egress,
+        ceiling: Egress,
+        by: Actor,
+    ) -> Result<Change, Error> {
         let n = self.get(id).ok_or(Error::NotFound)?;
         if !self.controls(by, id) {
             return Err(Error::Denied);
@@ -1518,13 +1768,17 @@ impl Tree {
             );
             narrowed.push(self.narrowed(c, e, ce, c.cpu_max())?);
         }
-        let top = self.node(id);
-        let policy = self.narrowed(top, egress, ceiling, top.cpu_max())?;
-        for (&c, policy) in sub[1..].iter().zip(narrowed) {
-            self.node_mut(c).policy = policy;
-        }
-        self.node_mut(id).policy = policy;
-        Ok(())
+        narrowed.push(self.narrowed(n, egress, ceiling, n.cpu_max())?);
+        narrowed.rotate_right(1); // in the subtree's order, its top first
+        let places = places(&sub, &narrowed)?;
+        Ok(Change {
+            top: id,
+            sub,
+            policies: narrowed,
+            places,
+            moved: None,
+            cpus: None,
+        })
     }
 
     /// Gives root `id` the exclusive CPU set `set` (design D17; 0: none),

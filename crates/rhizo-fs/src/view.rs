@@ -146,7 +146,7 @@ impl Volume {
     pub fn sync(&self) -> Result<u64> {
         self.with(|t| {
             t.disk_works()?;
-            Ok(t.sync())
+            Ok(t.sync_disk(true))
         })
     }
 
@@ -599,6 +599,51 @@ impl Tables {
                 more => Volume::room(t, limit, more)?,
             }
             t.write_with(fd, at, len, fill)
+        })
+    }
+
+    /// Whether a write through `fd` must be durable: it has the status flag
+    /// `dsync` and may be on a volume.
+    #[inline]
+    pub fn syncs(&self, fd: Fd, dsync: u32) -> bool {
+        self.views.is_some() && self.desc(fd).is_ok_and(|d| d.flags & dsync != 0)
+    }
+
+    /// The commit after which every change so far to the volume `fd` is open
+    /// on is durable: its mount and number, for
+    /// [`is_durable`](Self::is_durable); `None` if they all are, or `fd` is
+    /// on no disk. A writable view asks for the commit, a read-only one
+    /// waits until it comes by itself.
+    pub fn sync(&self, fd: Fd) -> Result<Option<(u32, u64)>> {
+        let Some(file) = self.through(fd)? else {
+            return Ok(None);
+        };
+        let (mount, write) = (file.mount, self.live(file.mount).write);
+        file.with(|t, _| {
+            t.disk_works()?;
+            let number = t.sync_disk(write);
+            Ok((number > t.durable()).then_some((mount, number)))
+        })
+    }
+
+    /// Whether commit `number` of the volume mounted as `mount` is durable;
+    /// `Io` if it never will be: the disk failed, or the view is revoked.
+    pub fn is_durable(&self, mount: u32, number: u64) -> Result<bool> {
+        let live = self
+            .views()
+            .and_then(|v| v.mounts.get(mount as usize)?.as_ref()?.live.as_ref())
+            .ok_or(Error::Io)?;
+        live.volume.with(|t| match t.durable() >= number {
+            true => Ok(true),
+            false => t.disk_works().map(|()| false),
+        })
+    }
+
+    /// Whether a volume on disk is mounted.
+    pub fn on_disk(&self) -> bool {
+        self.views().is_some_and(|v| {
+            let mut live = v.mounts.iter().flatten().filter_map(|m| m.live.as_ref());
+            live.any(|l| l.volume.with(|t| t.disk().is_some()))
         })
     }
 

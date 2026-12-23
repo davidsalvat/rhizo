@@ -41,6 +41,10 @@ pub(super) const WAITS: u16 = 0;
 /// before it waits.
 pub(super) static ASKED: AtomicBool = AtomicBool::new(false);
 
+/// Most requests, and turns, the boot CPU serves before it goes on with the
+/// cells and the host: cells on other CPUs may ask as fast as it answers.
+pub(super) const SERVED_MAX: usize = rhizo_cap::limits::QUEUE_MESSAGES_MAX as usize;
+
 /// A call left a request: the boot CPU is told, and woken if another CPU
 /// made the call (it may be waiting for nothing else).
 #[cold]
@@ -222,9 +226,10 @@ impl Host {
         })
     }
 
-    /// Takes and answers every request waiting on a cell's kernel endpoint,
-    /// the oldest asker's first: each answered with `done` or with the
-    /// error number that refused it, and the endpoints it gives.
+    /// Takes and answers the requests waiting on cells' kernel endpoints,
+    /// one of each asker in turn: each answered with `done` or with the
+    /// error number that refused it, and the endpoints it gives. Past
+    /// [`SERVED_MAX`] the rest wait for the next look.
     #[cold]
     #[inline(never)]
     pub(super) fn serve_requests(&mut self) {
@@ -242,7 +247,9 @@ impl Host {
             turns = net.has_turns();
             asked
         };
+        let mut served = 0;
         while let Some(asked) = self.with_handles(|net, _, _| take(net)) {
+            served += 1;
             let (id, reply, give) = match CellRequest::decode(&asked.bytes) {
                 Err((id, rhizo_control::Error::UnknownKind)) => (id, Err(EOPNOTSUPP), Vec::new()),
                 Err((id, _)) => (id, Err(EBADMSG), Vec::new()),
@@ -252,6 +259,9 @@ impl Host {
                         self.with_handles(|net, _, _| {
                             asked.handles.iter().for_each(|&h| net.release(h));
                         });
+                        if served == SERVED_MAX {
+                            break;
+                        }
                         continue;
                     }
                     Err(e) => (id, Err(e), Vec::new()),
@@ -267,6 +277,12 @@ impl Host {
                 // A cell that reads no answers loses those past its queue.
                 let _ = net.answer(asked.cell, &frame, &give);
             });
+            if served == SERVED_MAX {
+                break;
+            }
+        }
+        if served == SERVED_MAX {
+            ASKED.store(true, Ordering::Release);
         }
         if turns {
             self.serve_turns();

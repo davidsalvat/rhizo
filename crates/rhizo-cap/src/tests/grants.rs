@@ -1490,6 +1490,67 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
+
+    /// Design D9 of `park-idle-cells`: after any operations, the check of
+    /// a planned move or narrowing, looked up through the change, answers
+    /// as the check on the tree the change makes; planning changes nothing
+    /// in the tree and is refused as the change itself is.
+    #[test]
+    fn a_planned_change_is_checked_as_made(
+        steps in prop::collection::vec(
+            (arb_op(), 0usize..64, 0usize..64, any::<bool>()),
+            1..60,
+        ),
+    ) {
+        let mut w = world_state();
+        for (op, c, to, wide) in &steps {
+            let _ = apply(&mut w, op);
+            let cells: Vec<u32> = w.tree.iter().map(|n| n.id()).collect();
+            let id = cells[c % cells.len()];
+            let to = cells.get(to % (cells.len() + 1)).copied().unwrap_or(HOST);
+            let ceiling = if *wide { Egress::Full } else { Egress::None };
+            for narrow in [false, true] {
+                let before = w.tree.clone();
+                let mut t = w.tree.clone();
+                let planned = match narrow {
+                    false => t.plan_reparent(id, to, Actor::Host, &none, &mut || 999),
+                    true => t.plan_egress(id, Egress::None, ceiling.clone(), Actor::Host),
+                };
+                prop_assert_eq!(&t, &before, "planning changes nothing");
+                let mut made = before.clone();
+                let done = match narrow {
+                    false => made.reparent(id, to, Actor::Host, &none, &mut || 999),
+                    true => made.set_egress(id, Egress::None, ceiling.clone(), Actor::Host),
+                };
+                let change = match planned {
+                    Ok(change) => change,
+                    Err(e) => {
+                        prop_assert_eq!(done, Err(e));
+                        continue;
+                    }
+                };
+                prop_assert_eq!(done, Ok(()));
+                let looked_up = w.grants.admits_change(&t, &change);
+                let sub = change.cells().to_vec();
+                t.make(change);
+                prop_assert_eq!(&t, &made);
+                t.check().unwrap();
+                prop_assert_eq!(
+                    looked_up,
+                    w.grants.admits(&t, &sub),
+                    "{} {} {} after {:?}",
+                    if narrow { "narrowing" } else { "move" },
+                    id,
+                    to,
+                    op
+                );
+            }
+        }
+    }
+}
+
 /// Change `add-signals`, design D1: the signal right is a cell right and a
 /// flow to the cell. It is derived, passed over a channel and revoked like
 /// any right, and a grant of it is held to the exposure ceiling.
