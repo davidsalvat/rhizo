@@ -129,6 +129,7 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
          altstack ok\n\
          nested ok\n\
          resethand ok\n\
+         ignored ok\n\
          thread ok\n\
          pthread_kill ok\n",
         Ending::Exit(0),
