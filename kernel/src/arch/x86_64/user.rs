@@ -510,13 +510,15 @@ fn prepare_entry(cpu: usize, other: bool, regs: &Registers) -> bool {
     let user_flags = (regs.flags & 0xdd5) | 0x202;
     let sysret =
         regs.pc < 0x0000_8000_0000_0000 && regs.gpr[2] == regs.pc && regs.gpr[10] == user_flags;
+    let tls = regs.tls | TIMING_TLS.load(Ordering::Relaxed);
+    let mut force = false;
     if other {
-        clear_segments();
+        force = timed_reset(TIMING_MODE.load(Ordering::Relaxed), tls);
     }
-    if LAST_FS[cpu].swap(regs.tls, Ordering::Relaxed) != regs.tls || other {
+    if LAST_FS[cpu].swap(tls, Ordering::Relaxed) != tls || force {
         // SAFETY: the FS base is the cell's thread pointer; the kernel does
         // not use FS.
-        unsafe { wrmsr(FS_BASE, regs.tls) };
+        unsafe { wrmsr(FS_BASE, tls) };
     }
     sysret
 }
@@ -527,7 +529,7 @@ fn prepare_entry(cpu: usize, other: bool, regs: &Registers) -> bool {
 /// this. The user GS base is 0 already: ring 3 can only load it from the
 /// GDT, whose data segments all start at 0.
 #[inline(always)]
-fn clear_segments() {
+pub fn clear_segments() {
     // SAFETY: null is valid in these registers at any privilege, and the
     // kernel uses none but GS, for its base: `SWAPGS` puts that aside while
     // the selector loads (which may clear the base in use) and back.
@@ -779,4 +781,117 @@ fn set_cpuid_faulting(hide: bool) {
     // and clearing bit 0 is what the MSR holds from reset otherwise; the
     // bit changes only what `CPUID` does at CPL 3.
     unsafe { wrmsr(MISC_FEATURES_ENABLES, hide as u64) };
+}
+
+/// Timing branch: what a change of cell does, and a thread pointer for all.
+pub static TIMING_MODE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+pub static TIMING_TLS: AtomicU64 = AtomicU64::new(0);
+
+#[inline(always)]
+fn selectors() -> (u32, u32) {
+    let (ds, es, fs, gs): (u32, u32, u32, u32);
+    // SAFETY: reads selectors.
+    unsafe {
+        asm!("mov {:e}, ds", "mov {:e}, es", "mov {:e}, fs", "mov {:e}, gs",
+             out(reg) ds, out(reg) es, out(reg) fs, out(reg) gs,
+             options(nomem, nostack, preserves_flags));
+    }
+    (ds | es | gs, fs)
+}
+
+/// What each mode does; whether the FS base must be written.
+#[inline(always)]
+fn timed_reset(mode: u8, tls: u64) -> bool {
+    match mode {
+        // main: four loads, two SWAPGS, WRMSR
+        0 => {
+            clear_segments();
+            true
+        }
+        // nothing: before #546
+        1 => false,
+        // the three loads without SWAPGS
+        2 => {
+            // SAFETY: as in `clear_segments`.
+            unsafe {
+                asm!("mov ds, {z:x}", "mov es, {z:x}", "mov fs, {z:x}", z = in(reg) 0u32,
+                     options(nostack, preserves_flags));
+            }
+            false
+        }
+        // the two SWAPGS alone
+        3 => {
+            // SAFETY: swapped and back.
+            unsafe { asm!("swapgs", "swapgs", options(nostack, preserves_flags)) };
+            false
+        }
+        // SWAPGS around the load of GS
+        4 => {
+            // SAFETY: as in `clear_segments`.
+            unsafe {
+                asm!("swapgs", "mov gs, {z:x}", "swapgs", z = in(reg) 0u32,
+                     options(nostack, preserves_flags));
+            }
+            false
+        }
+        // WRMSR alone
+        5 => true,
+        // the four reads and their test
+        6 => {
+            let (three, fs) = selectors();
+            if three | fs != 0 {
+                clear_segments();
+            }
+            false
+        }
+        // the reads, and RDMSR compared unless the pointer is 0
+        7 => {
+            let (three, fs) = selectors();
+            if three | fs != 0 {
+                clear_segments();
+                return true;
+            }
+            // SAFETY: reads the FS base.
+            tls != 0 && unsafe { super::cpu::rdmsr(FS_BASE) } != tls
+        }
+        // the reads, and WRMSR unless the pointer is 0
+        8 => {
+            let (three, fs) = selectors();
+            if three | fs != 0 {
+                clear_segments();
+            }
+            tls != 0
+        }
+        // the reads, and FS holding a selector ring 3 cannot load
+        _ => {
+            let (three, fs) = selectors();
+            if three != 0 || fs != 0x3b {
+                clear_segments();
+                super::cpu::load_marker();
+                return true;
+            }
+            false
+        }
+    }
+}
+
+/// The FS base after loading null, a write before it; the CPU keeps or
+/// clears it. Then FS after a marker load, and the base after a write.
+pub fn timing_probe() -> [u64; 3] {
+    // SAFETY: the kernel does not use FS; the next entry writes its base.
+    unsafe {
+        wrmsr(FS_BASE, 0x1000);
+        asm!("mov fs, {:x}", in(reg) 0u32, options(nostack, preserves_flags));
+        let null = super::cpu::rdmsr(FS_BASE);
+        super::cpu::load_marker();
+        wrmsr(FS_BASE, 0x2000);
+        let base = super::cpu::rdmsr(FS_BASE);
+        let fs = selectors().1 as u64;
+        wrmsr(FS_BASE, 0);
+        asm!("mov fs, {:x}", in(reg) 0u32, options(nostack, preserves_flags));
+        for l in &LAST_FS {
+            l.store(u64::MAX, Ordering::Relaxed);
+        }
+        [null, fs, base]
+    }
 }

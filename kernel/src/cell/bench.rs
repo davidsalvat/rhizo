@@ -168,6 +168,41 @@ fn bench_ns(ticks: u64) -> Option<u64> {
 /// The benchmarks of one CPU, each printed as a `rhizo-…` line.
 fn benchmarks(console: &mut impl Console) {
     use core::fmt::Write;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::arch::user as u;
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "TIMING probe [null_base, marker_fs, base]={:x?}",
+            u::timing_probe()
+        );
+        for tls in [0u64, 0x10000] {
+            let mut all = [[0u64; 9]; 10];
+            for r in 0..9 {
+                for (m, of) in all.iter_mut().enumerate() {
+                    u::TIMING_TLS.store(tls, Ordering::Relaxed);
+                    u::TIMING_MODE.store(m as u8, Ordering::Relaxed);
+                    of[r] = switch_ns(Host::new());
+                }
+            }
+            for (m, of) in all.iter_mut().enumerate() {
+                of.sort_unstable();
+                let _ = writeln!(
+                    rhizo_hal::ConsoleWriter(console),
+                    "TIMING tls={tls:#x} mode={m} min={} median={} max={}",
+                    of[0],
+                    of[4],
+                    of[8]
+                );
+            }
+        }
+        u::TIMING_TLS.store(0, Ordering::Relaxed);
+        u::TIMING_MODE.store(0, Ordering::Relaxed);
+        let _ = writeln!(rhizo_hal::ConsoleWriter(console), "TIMING end");
+        if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME {
+            return;
+        }
+    }
     let (spawn_ns, run_ns, tables) = hello_runs();
     let tagged = switch_ns(Host::new());
     let untagged = switch_ns(Host::new_untagged());

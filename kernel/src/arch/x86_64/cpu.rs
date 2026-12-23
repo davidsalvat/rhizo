@@ -67,7 +67,8 @@ static TRAP_STACK: Global<Stack> = Global::new(Stack([0; TRAP_STACK_SIZE]));
 /// null, kernel code (0x08), kernel data (0x10), TSS (0x18, two slots,
 /// filled per CPU), user data (0x28), user code (0x30): the order
 /// `SYSCALL`/`SYSRET` need.
-const GDT: [u64; 7] = [
+const GDT: [u64; 8] = [
+    // (timing branch: slot 7 is the marker, valid only while loaded)
     0,
     0x00af_9a00_0000_ffff,
     0x00cf_9200_0000_ffff,
@@ -75,13 +76,14 @@ const GDT: [u64; 7] = [
     0,
     0x00cf_f200_0000_ffff,
     0x00af_fa00_0000_ffff,
+    0,
 ];
 
 /// A CPU's GDT and TSS: each CPU needs its own TSS (its stacks, and the
 /// busy bit of its descriptor). Zero until the CPU loads them (so they
 /// cost no image space).
 struct Tables {
-    gdt: [u64; 7],
+    gdt: [u64; 8],
     tss: TaskStateSegment,
 }
 
@@ -95,7 +97,7 @@ struct AllTables([Global<Tables>; MAX_CPUS]);
 static TABLES: AllTables = AllTables(
     [const {
         Global::new(Tables {
-            gdt: [0; 7],
+            gdt: [0; 8],
             tss: TaskStateSegment {
                 reserved0: 0,
                 rsp: [0; 3],
@@ -246,7 +248,7 @@ fn load_gdt_and_tss(stack_top: u64, trap_top: u64) {
         t.gdt[3] = low;
         t.gdt[4] = high;
         DescriptorPointer {
-            limit: (size_of::<[u64; 7]>() - 1) as u16,
+            limit: (size_of::<[u64; 8]>() - 1) as u16,
             base: t.gdt.as_ptr() as u64,
         }
     });
@@ -849,4 +851,17 @@ pub fn flush_all() {
             options(nostack, preserves_flags)
         );
     }
+}
+
+/// Timing branch: loads FS with a selector ring 3 cannot load.
+pub fn load_marker() {
+    TABLES.0[index()].with(|t| {
+        let slot = &raw mut t.gdt[7];
+        // SAFETY: this CPU's own GDT, a data segment at 0 while it loads.
+        unsafe {
+            slot.write_volatile(0x00cf_f200_0000_ffff);
+            asm!("mov fs, {:x}", in(reg) 0x3bu32, options(nostack, preserves_flags));
+            slot.write_volatile(0);
+        }
+    });
 }

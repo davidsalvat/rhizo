@@ -822,6 +822,21 @@ fn measure_cells(
         broker: false,
         vsock: None,
     };
+    for &vmm in &opts.vmms {
+        if let Some(why) = vmm.unavailable_reason(opts.accel) {
+            println!("TIMING {} skipped: {why}", vmm.id());
+            continue;
+        }
+        for boot in 0..3 {
+            let out = vmm::run(vmm, &guest, run_opts)?;
+            for l in out.output.lines().filter(|l| l.starts_with("TIMING")) {
+                println!("{} boot={boot} {l}", vmm.id());
+            }
+        }
+    }
+    if true {
+        std::process::exit(0);
+    }
     let mut pt_frames = None;
     let mut snapshot_bytes = None;
     let mut diff_bytes = None;
