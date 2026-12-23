@@ -30,14 +30,15 @@
 //!          counters, `epoll` instances, working directory; version 7:
 //!          the pipe of the host's standard input; version 13: snapshot
 //!          views marked read-only, live mount points, an owner's volume
-//!          files)
+//!          files; version 20: what is open on a volume on disk)
 //! sockets  length u64, then one record per socket as `rhizo_net` encodes
 //!          them (version 6: a connection may be parked in the kernel);
 //!          a socket descriptor's index is its record's
 //! handles  (version 12) length u64, then the handles the cell held and the
 //!          messages queued on the endpoints of channels kept whole
 //!          ([`Handles`], laid out in `handles.rs`; version 13: views,
-//!          each naming its live mount point; version 15: the cell's model
+//!          each naming its live mount point; version 20: volumes on
+//!          disk; version 15: the cell's model
 //!          sessions, after the messages, only when there is one;
 //!          version 17: the turns and answers waiting on them, after the
 //!          sessions, only when there is one)
@@ -49,7 +50,7 @@
 //!          CPU profile and the features it allowed, last); always last
 //! ```
 //!
-//! This code writes version 18 and reads version 17 too, through
+//! This code writes version 20 and reads version 19 too, through
 //! [`upgrade`], which also converts older versions one step at a time
 //! (design D20 of `add-cell-hierarchy`), each step giving the new fields
 //! their safest values: version 10 to 11 the safest tree section (egress
@@ -66,7 +67,10 @@
 //! section ends after its sessions, as a version-17 one whose sessions
 //! have none does), version 17 to 18 the `host` profile with its
 //! features unrecorded (what a version-17 cell saw is in no file; it
-//! loads as before, and its next capture records them). The kernel reads only the current and the previous version; `rhizo
+//! loads as before, and its next capture records them), version 18 to 19
+//! no tracked save, version 19 to 20 no volume on disk (a version-19 file
+//! holds none, nor a call that moved a part of its bytes, and reads the
+//! same in version 20). The kernel reads only the current and the previous version; `rhizo
 //! snapshot upgrade` converts older files.
 //!
 //! A delta file (version 16, design D4 of `add-cell-modules`) records the
@@ -124,17 +128,21 @@ pub const MAGIC: &[u8; 8] = b"RHZSNAP1";
 /// the cell a value its source cannot have seen.
 pub const UNKNOWN_GENERATION: u64 = u64::MAX;
 /// Format version written by this code.
-pub const VERSION: u32 = 19;
+pub const VERSION: u32 = 20;
 /// The version before it, which the kernel also reads (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u32 = 18;
+pub const PREVIOUS: u32 = 19;
 /// The oldest version [`upgrade`] converts, one version at a time.
 pub const OLDEST: u32 = 10;
 const HEADER: usize = 24;
 const STATE: usize = 8 * 8;
-/// Words per thread: 6 of identity and wait, then the registers.
+/// Words per thread: 6 of identity and wait (the first one's upper half,
+/// version 20, the bytes its call in progress moved already), then the
+/// registers.
 const THREAD_WORDS: usize = 6 + 35 + 66;
 const THREAD: usize = THREAD_WORDS * 8;
+/// Most bytes one call moves, as on Linux.
+const DONE_MAX: u64 = 0x7fff_f000;
 const RECORD: usize = 24;
 /// Bytes of a write-or-execute range: start and end.
 const RANGE: usize = 16;
@@ -351,18 +359,16 @@ fn decode_flags(b: u8) -> Option<PageFlags> {
     ok.then_some(f)
 }
 
-/// Whether the format holds all of `cell` and its `files`: not yet a volume
-/// on disk, nor a call a thread has in progress on one (task 3.3 of
-/// `add-volumes`). Such a cell is neither captured nor copied.
-pub fn can_capture(cell: &Cell, files: &Fs) -> bool {
-    let in_call = |t: &Thread| t.done != 0 || matches!(t.wait, Wait::Volume | Wait::Commit { .. });
-    !files.on_disk() && !cell.threads.iter().any(in_call)
-}
-
 /// The words of thread `t` in the format; deadlines become time left after
 /// `now` (at least 1 ns, so a due deadline stays a deadline). `kept` is the
-/// deadline of the call on descriptors a runnable thread makes again.
-fn thread_words(t: &Thread, kept: Option<u64>, now: u64) -> impl Iterator<Item = u64> + '_ {
+/// deadline of the call on descriptors a runnable thread makes again. A
+/// mount is named by its mount point in `files`.
+fn thread_words<'t>(
+    t: &'t Thread,
+    files: &Fs,
+    kept: Option<u64>,
+    now: u64,
+) -> impl Iterator<Item = u64> + use<'t> {
     let left = |until: u64| until.saturating_sub(now).max(1);
     let (kind, addr, bitset, time) = match t.wait {
         // A thread waiting on descriptors is back at its system-call
@@ -376,11 +382,17 @@ fn thread_words(t: &Thread, kept: Option<u64>, now: u64) -> impl Iterator<Item =
             bitset,
             until,
         } => (2, addr, bitset as u64, until.map_or(NO_DEADLINE, left)),
-        Wait::Volume | Wait::Commit { .. } => unreachable!("see `can_capture`"),
+        // Back at its system-call instruction, which asks the disk again.
+        Wait::Volume => (0, 0, 0, NO_DEADLINE),
+        // The commit is another by the time the cell runs again.
+        Wait::Commit { result, mount, .. } => {
+            let at = files.mount_point_of(mount).unwrap_or(u32::MAX);
+            (4, at.into(), 0, result as u64)
+        }
     };
     let r = &t.regs;
     [
-        t.tid as u64,
+        t.tid as u64 | (t.done as u64) << 32,
         t.clear_tid,
         kind,
         addr,
@@ -413,7 +425,7 @@ impl Snapshot {
     /// zeros. The snapshot gives each reference back through `release` when
     /// dropped. Short of frames for the tables, or with a frame's count
     /// full, it copies instead. The cell's memory is left mapped; the
-    /// caller frees it. Panics unless [`can_capture`].
+    /// caller frees it.
     #[allow(clippy::too_many_arguments)]
     pub fn capture<F: EntryFormat>(
         machine: Machine,
@@ -429,7 +441,6 @@ impl Snapshot {
         release: Release,
         ending: bool,
     ) -> Self {
-        assert!(can_capture(cell, files), "a cell the format does not hold");
         let pt = PageTable::<F>::from_root(cell.root);
         let own = pt.unshare_tables(mem, frames).is_ok();
         let mem = &*mem;
@@ -538,7 +549,7 @@ impl Snapshot {
         let words = cell
             .threads
             .iter()
-            .flat_map(|t| thread_words(t, kept(t.tid), now));
+            .flat_map(|t| thread_words(t, files, kept(t.tid), now));
         let ranges = ranges.iter().flat_map(|&(start, end)| [start, end]);
         for v in state.into_iter().chain(words).chain(ranges) {
             put(&v.to_le_bytes());
@@ -1018,6 +1029,12 @@ impl Snapshot {
         if held.contains(&false) {
             return Err(FormatError::BadSockets);
         }
+        for index in 0..snapshot.thread_count() {
+            let w = |i: usize| u64_at(&snapshot.bytes, thread_at(index) + i * 8);
+            if w(2) == 4 && !fs.is_received(w(3) as u32) {
+                return Err(FormatError::BadThread { index });
+            }
+        }
         let page = |virt| snapshot.has_page(virt);
         handles::decode(
             snapshot.handles_bytes(),
@@ -1114,7 +1131,8 @@ impl Snapshot {
         // The first thread whose identifier an earlier one has, found by
         // sorting: comparing every pair is quadratic in a count only the
         // file's size bounds.
-        let tid_of = |index: usize| u64_at(&self.bytes, HEADER + STATE + index * THREAD);
+        let first = |index: usize| u64_at(&self.bytes, HEADER + STATE + index * THREAD);
+        let tid_of = |index: usize| first(index) & u64::from(u32::MAX);
         let mut by_tid: Vec<(u64, usize)> =
             (0..self.thread_count()).map(|i| (tid_of(i), i)).collect();
         by_tid.sort_unstable();
@@ -1125,7 +1143,7 @@ impl Snapshot {
             .min();
         for index in 0..self.thread_count() {
             let w = |i: usize| u64_at(&self.bytes, HEADER + STATE + index * THREAD + i * 8);
-            let (tid, kind, addr, bitset, time) = (w(0), w(2), w(3), w(4), w(5));
+            let (tid, kind, addr, bitset, time) = (tid_of(index), w(2), w(3), w(4), w(5));
             let wait_ok = match kind {
                 0 | 3 => addr == 0 && bitset == 0,
                 1 => addr == 0 && bitset == 0 && time != NO_DEADLINE,
@@ -1135,9 +1153,12 @@ impl Snapshot {
                         && bitset != 0
                         && bitset <= u32::MAX as u64
                 }
+                // Its mount point is checked with the files.
+                4 => addr <= u32::MAX as u64 && bitset == 0,
                 _ => false,
             };
             if !wait_ok
+                || first(index) >> 32 > DONE_MAX
                 || tid == 0
                 || tid >= next_tid
                 || next_tid > 1 << 31
@@ -1206,7 +1227,8 @@ impl Snapshot {
     }
 
     /// The cell's threads, their deadlines taken as time left after
-    /// monotonic time `now`.
+    /// monotonic time `now`. One waiting for a commit names, for its mount,
+    /// the mount point ([`Fs::sync_again`]).
     pub fn threads(&self, now: u64) -> Threads {
         let thread = |index: usize| {
             let t = record::<THREAD>(&self.bytes, thread_at(index));
@@ -1220,6 +1242,11 @@ impl Snapshot {
                     until: until(w(5)),
                 },
                 3 => Wait::Io { until: until(w(5)) },
+                4 => Wait::Commit {
+                    result: w(5) as i64,
+                    mount: w(3) as u32,
+                    number: u64::MAX,
+                },
                 _ => Wait::Ready,
             };
             let mut regs = Registers {
@@ -1240,7 +1267,7 @@ impl Snapshot {
                 regs,
                 clear_tid: w(1),
                 wait,
-                done: 0,
+                done: (w(0) >> 32) as u32,
             }
         };
         let next_tid = u64_at(&self.bytes, HEADER + 24) as u32;
@@ -1702,7 +1729,7 @@ pub fn upgrade_file(bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError>
 /// sections); [`Snapshot::from_bytes`] checks the rest. Each step gives the
 /// fields it adds their safest values ([`from_10`], [`from_11`],
 /// [`from_12`], [`from_13`], [`from_14`], [`from_15`], [`from_16`],
-/// [`from_17`], [`from_18`]).
+/// [`from_17`], [`from_18`], [`from_19`]).
 /// Deterministic: the same file always converts to the same bytes.
 pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> {
     if bytes.len() < HEADER + STATE + CHECKSUM {
@@ -1735,7 +1762,8 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
             15 => from_15(&bytes),
             16 => from_16(&bytes),
             17 => from_17(&mut bytes)?,
-            _ => from_18(&mut bytes)?,
+            18 => from_18(&mut bytes)?,
+            _ => from_19(&bytes),
         }
         version += 1;
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
@@ -1907,6 +1935,11 @@ fn from_18(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
     Ok(())
 }
 
+/// Version 19 to 20 (`bytes` without their checksum): nothing to add. No
+/// version-19 cell had a volume on disk or a call that moved a part of its
+/// bytes when it was saved, and what records them was refused in it.
+fn from_19(_bytes: &[u8]) {}
+
 /// A function computing the CRC-32C of exported snapshots: [`crc32c`], or
 /// one with the same results that uses the CPU's CRC instructions, which
 /// the kernel passes in (change `fast-mem-primitives`).
@@ -1975,3 +2008,5 @@ mod module_tests;
 mod tests;
 #[cfg(test)]
 mod view_tests;
+#[cfg(test)]
+mod volume_tests;

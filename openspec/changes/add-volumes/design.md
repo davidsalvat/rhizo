@@ -531,10 +531,10 @@ Alternatives:
   [--label L]` for a running cell; `rhizo revoke` as for any grant.
 - `rhizo load --bind-volume LABEL=NAME`.
 
-Protocol version 8: requests `volumes`, `volume-create` and
-`volume-remove`, a `Grantable` for volumes with a path, and lists of
+The next free protocol version (given when task 4.1 starts): requests
+`volumes`, `volume-create` and `volume-remove`, a `Grantable` for volumes with a path, and lists of
 volumes at the end of `run` and `load`, written only when not empty.
-`encode_as(7)` refuses each. An attach that reads a large log answers
+Encoded for the version before, each is refused. An attach that reads a large log answers
 when done, cells running meanwhile, as a `load` does.
 
 ## D10. Cost

@@ -403,11 +403,12 @@ fn ids_are_written_in_place() {
 /// Spec `snapshots`, "Upgrade from 18" (design D4 of `diff-save`): a file
 /// a version-18 kernel wrote, recorded in `tests/data`, upgrades to bytes
 /// that differ only in the version and the `ids` part, zeros, before the
-/// `cpu` part; it reads as its upgrade, with no export id and no base.
+/// `cpu` part; upgraded it reads with no export id and no base. Read
+/// directly it is refused, being older than the previous version (D20).
 #[test]
 fn version_18_file_upgrades() {
     let v18 = include_bytes!("../tests/data/version-18.rhz").to_vec();
-    assert_eq!(u32::from_le_bytes(v18[8..12].try_into().unwrap()), PREVIOUS);
+    assert_eq!(u32::from_le_bytes(v18[8..12].try_into().unwrap()), 18);
     let up = upgrade(v18.clone(), crc32c).unwrap();
     let (old, new) = (&v18[..v18.len() - CHECKSUM], &up[..up.len() - CHECKSUM]);
     assert_eq!(new.len(), old.len() + tree::IDS);
@@ -420,9 +421,11 @@ fn version_18_file_upgrades() {
     assert_eq!(new[cpu..cpu + tree::IDS], [0; tree::IDS]);
     assert_eq!(new[cpu + tree::IDS..], old[cpu..]);
     assert_eq!(upgrade_file(v18.clone(), crc32c), Ok(up.clone()));
-    let direct = Snapshot::from_bytes(v18.clone(), Machine::Aarch64, crc32c).unwrap();
+    assert_eq!(
+        Snapshot::from_bytes(v18.clone(), Machine::Aarch64, crc32c),
+        Err(FormatError::Version(18))
+    );
     let via = Snapshot::from_bytes(up, Machine::Aarch64, crc32c).unwrap();
-    assert_eq!(direct, via, "reading version 18 is its upgrade");
     assert_eq!(via.export_id(), 0);
     assert_eq!(via.tree().spec.label.as_bytes(), b"agent.v17");
     let mut bad = v18;
