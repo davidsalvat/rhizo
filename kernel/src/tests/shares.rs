@@ -221,8 +221,9 @@ fn cpu_cap_holds() {
 /// CPU spins with four threads next to idle CPUs. Together they get at most
 /// 25 % of one CPU plus a slice per period for each CPU, whether every
 /// thread keeps its CPU for its slice or they take turns at leaving, so that
-/// some CPU always runs the cell, and all of it is charged. Meanwhile a fifth thread's deadlines pass:
-/// the CPUs held out of the cell do not look for work over and over.
+/// some CPU always runs the cell, and all their time is charged. Meanwhile a
+/// fifth thread's deadlines pass: the CPUs held out of the cell do not look
+/// for work over and over.
 fn cpu_cap_holds_a_gang() {
     use crate::prof::{self, Count};
     const PERIOD: u64 = rhizo_sched::fair::PERIOD_NS;
