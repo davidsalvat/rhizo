@@ -42,13 +42,14 @@ use super::asks::*;
 use super::*;
 use crate::audit::{Recorder, caused};
 use alloc::string::String;
+use core::fmt::Write as _;
 use rhizo_cap::HOST;
 use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy, version_prefix};
 use rhizo_cap::{Egress, Error as CapError, Label, Limits, Rights, Spec};
 use rhizo_control::ModuleRequest;
 use rhizo_control::audit::Kind;
 use rhizo_control::cell::{
-    Add, Approval, CellReply, LOCKFILE_MAX, Modules, allow, kernel, lockfiles_taken,
+    Add, Approval, CellReply, Grants, LOCKFILE_MAX, Modules, allow, kernel, lockfiles_taken,
 };
 use rhizo_fs::{Kept, Place};
 use rhizo_snapshot::FormatError;
@@ -375,8 +376,8 @@ impl Host {
     /// module uses it (0: one does, or files only), and its children
     /// alive; `None` if the table holds no such module.
     #[cfg_attr(
-        not(feature = "control"),
-        allow(dead_code, reason = "used by the control kernel")
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn unload_module(&mut self, name: &[u8], version: &[u8]) -> Option<(u32, Vec<u32>)> {
         let at = self
@@ -489,6 +490,8 @@ impl Host {
         // requester's (design D3a), checked before anyone is asked.
         let (limits, delegated) = match &a.delegate {
             None => (limits, Policy::EMPTY),
+            // Files take no policy: they make no child (design D1).
+            Some(_) if m.files.is_some() => return Err(EINVAL.into()),
             Some(d) => {
                 let delegated = delegation(d)?;
                 let limits = with_slice(limits, delegated.budget());
@@ -517,20 +520,34 @@ impl Host {
         // grant (a root's always goes to the operator).
         let egress = m.egress != Egress::None;
         if shown.is_none() && (entry.ask || (egress && (root || !entry.egress_granted))) {
+            // The figures charged and the policy given (design D1 of
+            // `show-whole-approvals`); files take nothing of the budget.
+            let grants = Grants {
+                digest: m.digest,
+                unsigned: m.unsigned,
+                limits: match m.files {
+                    None => wire_limits(limits),
+                    Some(_) => wire_limits(Limits::ZERO),
+                },
+                files: (m.files.as_ref()).map(|f| {
+                    f.into
+                        .as_ref()
+                        .map_or(Vec::new(), |l| l.as_bytes().to_vec())
+                }),
+                delegate: wire_modules(&delegated),
+            };
             let approval = Approval {
                 cell: by,
                 label: a.label.clone(),
                 module: m.name.as_bytes().to_vec(),
                 version: m.version.as_bytes().to_vec(),
                 egress: wire_egress(&m.egress),
+                grants: Some(Box::new(grants)),
             };
             return Err(Refused::Ask(approval, m.load));
         }
         if let Some(files) = &m.files {
             // Files only: no child, nothing of the budget (design D1).
-            if a.delegate.is_some() {
-                return Err(EINVAL.into());
-            }
             let (name, files) = (
                 m.name.clone(),
                 Box::new(Files {
@@ -789,20 +806,23 @@ impl Host {
         Ok(rows)
     }
 
-    /// The operator answers approval request `id`; `false` if no such
-    /// request waits for the operator.
+    /// The operator answers approval request `id`: approves what it was
+    /// `shown`, the requester by kernel identifier, or denies it (`None`).
+    /// Whether it did: `false` if it was shown another than the one that
+    /// waits, which goes on waiting; `None` if no such request waits for
+    /// the operator.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
-    pub fn answer_approval(&mut self, id: u32, approve: bool) -> bool {
-        match self.take_pending(|p| p.id == id && p.approver == HOST) {
-            Some(p) => {
-                self.decide(&p, approve);
-                true
-            }
-            None => false,
+    pub fn answer_approval(&mut self, id: u32, shown: Option<&Approval>) -> Option<bool> {
+        let p = self.take_pending(|p| p.id == id && p.approver == HOST)?;
+        if shown.is_some_and(|a| *a != p.approval) {
+            self.approvals_mut().pending.push(p);
+            return Some(false);
         }
+        self.decide(&p, shown.is_some());
+        Some(true)
     }
 
     /// How long adds wait for their approver, those waiting included.
@@ -1009,10 +1029,18 @@ fn audit(record: Recorder, kind: Kind, p: &Pending, what: &str) {
         _ => "its parent",
     };
     let detail = alloc::format!(
-        "approval {} by {by} of {} {} as `{}`, egress {:?}: {what}",
+        "approval {} by {by} of {} {} (digest {}...) as `{}`, egress {:?}: {what}",
         p.id,
         String::from_utf8_lossy(&a.module),
         String::from_utf8_lossy(&a.version),
+        // The first 16 bytes, as `module-loaded` has it.
+        a.grants
+            .iter()
+            .flat_map(|g| &g.digest[..16])
+            .fold(String::new(), |mut s, b| {
+                let _ = write!(s, "{b:02x}");
+                s
+            }),
         String::from_utf8_lossy(&a.label),
         a.egress,
     );

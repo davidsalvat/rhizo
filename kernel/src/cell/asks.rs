@@ -112,6 +112,46 @@ pub(super) fn egress(e: &rhizo_control::Egress) -> Result<rhizo_cap::Egress, u16
     })
 }
 
+pub fn wire_limits(l: rhizo_cap::Limits) -> rhizo_control::Limits {
+    rhizo_control::Limits {
+        memory: l.memory,
+        cpu_ns: l.cpu_ns,
+        sockets: l.sockets,
+        cells: l.cells,
+    }
+}
+
+/// A module policy on the wire, `None` for the empty one (version 5).
+pub fn wire_modules(p: &rhizo_cap::modules::Policy) -> Option<Box<rhizo_control::cell::Modules>> {
+    use rhizo_control::cell::{Allow, allow};
+    if p.is_empty() {
+        return None;
+    }
+    let b = p.budget();
+    let bit = |on: bool, bit: u8| if on { bit } else { 0 };
+    Some(Box::new(rhizo_control::cell::Modules {
+        children: b.children,
+        memory: b.memory,
+        cpu_ns: b.cpu_ns,
+        sockets: b.sockets,
+        host: p.approver() == rhizo_cap::modules::Approver::Host,
+        entries: p
+            .entries()
+            .iter()
+            .map(|e| Allow {
+                module: e.module.as_bytes().to_vec(),
+                version: e.version.as_bytes().to_vec(),
+                memory: e.caps.memory,
+                cpu_ns: e.caps.cpu_ns,
+                sockets: e.caps.sockets,
+                flags: bit(e.ask, allow::ASK)
+                    | bit(e.egress_granted, allow::EGRESS_GRANTED)
+                    | bit(e.unsigned, allow::UNSIGNED),
+            })
+            .collect(),
+    }))
+}
+
 /// The wire's egress policy from the tree's.
 pub fn wire_egress(e: &rhizo_cap::Egress) -> rhizo_control::Egress {
     use rhizo_cap::{Egress, Proto};
