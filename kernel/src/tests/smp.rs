@@ -102,7 +102,7 @@ fn kernel_globals_are_safe_across_cpus() {
 
 /// Asks for `bytes` for a copy; 1 if they were set aside.
 fn ask(bytes: u64) -> u64 {
-    memory::set_aside(bytes).into()
+    memory::set_aside(bytes, 0, 0).into()
 }
 
 /// CPUs that ask at once for more than half of what cells may take are not

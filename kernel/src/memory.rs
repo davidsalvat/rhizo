@@ -6,6 +6,8 @@ use crate::arch::mem;
 use crate::arch::platform::{self, Format};
 use crate::sync::Global;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "cells")]
+use rhizo_core::smp::MAX_CPUS;
 use rhizo_hal::PhysicalMemory;
 use rhizo_mm::frames::FrameAllocator;
 use rhizo_mm::paging::{MapError, PageFlags, PageSize, PageTable, Translation, UnmapError};
@@ -326,20 +328,60 @@ pub fn cells_may_take(bytes: u64) -> bool {
         .unwrap_or(false)
 }
 
-/// Sets `bytes` aside in [`RESERVE`] if cells may take them
-/// ([`cells_may_take`]), under one hold of the allocator's lock: no other
-/// CPU sees them free, until `RESERVE.release` of as many whole frames.
+/// Frames each CPU holds in [`RESERVE`] for a copy it is making
+/// ([`set_aside`]), less those the kernel heap took for it since.
 #[cfg(feature = "cells")]
-pub fn set_aside(bytes: u64) -> bool {
-    let frames = bytes.div_ceil(FRAME_SIZE);
+static ASIDE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Sets memory aside for `bytes` a cell copies. Its limit has set `room`
+/// aside already; the rest is held in [`RESERVE`] if cells may take it
+/// ([`cells_may_take`]), under one hold of the allocator's lock, with
+/// `counted` more, which the cell is about to count and so take out of its
+/// room: no other CPU sees them free until this one takes them for its heap
+/// or calls [`release_aside`]. One at a time on a CPU.
+///
+/// The copies are counted for no cell, so those within `room` come out of
+/// the kernel's reserve in the end: they leave it half.
+#[cfg(feature = "cells")]
+pub fn set_aside(bytes: u64, room: u64, counted: u64) -> bool {
+    let within = bytes.min(room).div_ceil(FRAME_SIZE);
+    let (asked, counted) = (
+        bytes.saturating_sub(room).div_ceil(FRAME_SIZE),
+        counted.div_ceil(FRAME_SIZE),
+    );
     with_frames(|f| {
-        let free = f.free_frames() as u64 >= kept_frames(f) + frames;
-        if free {
-            RESERVE.hold(frames);
+        let free = f.free_frames() as u64;
+        let half = reserve_frames(f) as u64 / 2 + RESERVE.frames();
+        let fits = (asked == 0 || free >= kept_frames(f) + asked)
+            && (within == 0 || free >= half + within + asked);
+        if fits {
+            RESERVE.hold(asked + counted);
+            ASIDE[cpu::index()].store(asked + counted, Ordering::Relaxed);
         }
-        free
+        fits
     })
     .unwrap_or(false)
+}
+
+/// The copy this CPU [set memory aside](set_aside) for is made, or not:
+/// what it did not take goes back.
+#[cfg(feature = "cells")]
+pub fn release_aside() {
+    RESERVE.release(ASIDE[cpu::index()].swap(0, Ordering::Relaxed));
+}
+
+/// The kernel heap took `count` frames, with the allocator's lock held:
+/// those set aside for the copy this CPU is making are no longer counted
+/// twice, taken and set aside.
+#[cfg(feature = "cells")]
+pub fn heap_took(count: usize) {
+    let aside = &ASIDE[cpu::index()];
+    let held = aside.load(Ordering::Relaxed);
+    if held > 0 {
+        let taken = held.min(count as u64);
+        aside.store(held - taken, Ordering::Relaxed);
+        RESERVE.release(taken);
+    }
 }
 
 /// Allocates one frame kept for as long as the kernel runs or nearly (a

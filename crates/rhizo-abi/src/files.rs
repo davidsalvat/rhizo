@@ -23,7 +23,7 @@ const O_DSYNC: u64 = 0x1000;
 const O_SYNC: u64 = 0x10_1000;
 const PATH_MAX: usize = 4096;
 const ERANGE: i64 = 34;
-const ENOSPC: i64 = 28;
+pub(crate) const ENOSPC: i64 = 28;
 /// Kernel heap a new name and inode may take (an estimate, on the high
 /// side): asked of [`Services::can_store`] before one is made, so names
 /// count against memory like file data (spec `isolation`).
@@ -178,7 +178,6 @@ fn read_file<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
             }
             Ok(None) if done == 0 => return -EFAULT,
             Ok(None) => break,
-            Err(Error::NoMemory) if done == 0 => return -ENOSPC,
             Err(e) if done == 0 => return err(e),
             Err(_) => break,
         }
@@ -299,6 +298,7 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
             }
             Ok(None) if done == 0 => return -EFAULT,
             Ok(None) => break,
+            Err(Error::NoMemory) if done == 0 => return -ENOSPC,
             Err(e) if done == 0 => return err(e),
             Err(_) => break,
         }

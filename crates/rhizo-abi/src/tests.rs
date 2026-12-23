@@ -25,7 +25,7 @@ pub(crate) struct FakeServices {
     /// The frame `return_page` gives (`None`: none).
     pub(crate) return_page: Option<u64>,
     /// Bytes `set_aside` and not released.
-    pub(crate) aside: u64,
+    pub(crate) aside: Option<u64>,
     /// Calls of `fp_replaced`.
     pub(crate) fp_replaced: u32,
 }
@@ -59,13 +59,16 @@ impl Services for FakeServices {
             Some(_) => false,
         }
     }
-    fn set_aside(&mut self, bytes: u64) -> bool {
-        let ok = self.can_store(bytes);
-        self.aside += if ok { bytes } else { 0 };
+    fn set_aside(&mut self, bytes: u64, room: u64, counted: u64) -> bool {
+        assert_eq!(self.aside, None, "released before");
+        assert!(counted <= room);
+        let rest = bytes.saturating_sub(room);
+        let ok = self.can_store(rest);
+        self.aside = ok.then_some(rest);
         ok
     }
-    fn release(&mut self, bytes: u64) {
-        self.aside -= bytes;
+    fn release(&mut self) {
+        let bytes = self.aside.take().expect("set aside");
         if let Some(room) = &mut self.room {
             *room += bytes;
         }

@@ -284,24 +284,27 @@ fn copies_of_names_cannot_fill_kernel_memory() {
     host.run(|h| h.output(id).is_some_and(|o| !o.is_empty()));
     let ids = host.fork(id, 200).expect("fork namer");
     assert!(host.kill(id));
+    // Every copy has the pages it writes before any changes a file: from
+    // here on memory goes to the copies of files alone, and none may end.
+    host.run(|h| ids.iter().all(|&c| h.asleep(c)));
+    for &c in &ids {
+        assert!(host.wake(c));
+    }
     let mut lowest = u64::MAX;
+    let ready = b"ready\n".len();
     host.run(|h| {
         lowest = lowest.min(memory::free_bytes());
-        let mut over = |c| h.finished(c).is_some() || h.output(c).is_some_and(|o| !o.is_empty());
+        let mut over = |c| h.finished(c).is_some() || h.output(c).is_some_and(|o| o.len() > ready);
         ids.iter().all(|&c| over(c))
     });
-    let (mut removed, mut refused, mut ended) = (0, 0, 0);
+    let (mut removed, mut refused) = (0, 0);
     for &c in &ids {
-        let ending = host.finished(c).map(|f| f.ending);
-        match host.output(c) {
+        match host.output(c).map(|o| &o[ready..]) {
             Some(b"removed\n") => removed += 1,
             Some(b"refused\n") => refused += 1,
-            // On several CPUs one may find no memory for a page it writes.
-            _ if ending == Some(Ending::Fault) => ended += 1,
-            _ => panic!("cell {c} says nothing"),
+            _ => panic!("cell {c}: {:?}", host.finished(c).map(|f| f.ending)),
         }
     }
-    assert!(ended < 20, "{ended} ended without memory for a page");
     assert!(
         removed > 0 && refused > 0,
         "{removed} removed, {refused} refused"

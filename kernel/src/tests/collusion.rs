@@ -12,6 +12,7 @@ use rhizo_cell::quota::Quota;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(differential_colluders, 60),
     ktest_case!(reserved_probe_beside_an_unlimited_hog),
+    ktest_case!(a_reserved_cell_changes_shared_files_beside_a_hog),
     ktest_case!(colluders_on_loopback),
     ktest_case!(fork_bomb_in_a_subtree),
     ktest_case!(copies_leave_the_reserved_cells),
@@ -210,6 +211,28 @@ fn reserved_probe_beside_an_unlimited_hog() {
     assert!(alone.contains("memory mib=11"), "{alone}");
     assert!(host.kill(hog));
     host.run(|_| false);
+}
+
+/// Hostile (spec `isolation`, "Copies of shared files ask for memory";
+/// finding S30): a cell with a memory limit that shares its files with a
+/// copy of it changes them, a directory and then a file, beside a cell
+/// without a limit that took every frame it could: the copy of its tables
+/// fits what its limit set aside for it. All of that comes back.
+fn a_reserved_cell_changes_shared_files_beside_a_hog() {
+    let mut host = Host::new();
+    let aside = memory::RESERVE.frames();
+    let id = spawn(&mut host, "namer", &[b"make"]);
+    let copy = host.fork(id, 1).expect("fork namer")[0];
+    assert!(host.set_quota(id, reserved(4, 1)));
+    host.run(|h| h.asleep(id) && h.asleep(copy));
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    until_said(&mut host, hog, b"exhausted\n");
+    assert!(host.wake(id));
+    host.run(|h| h.finished(id).is_some());
+    assert_eq!(ended(&host, id), (Ending::Exit(0), "ready\nmade\n".into()));
+    assert!(host.kill(copy) && host.kill(hog));
+    host.run(|_| false);
+    assert_eq!(memory::RESERVE.frames(), aside, "nothing still set aside");
 }
 
 /// Hostile (spec `networking`, "Echo between two cells", design D5): a

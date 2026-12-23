@@ -134,7 +134,11 @@ fn calls_on_shared_files_are_refused_and_then_work() {
         let source = w.fs.clone();
         let (before, kept) = (encoded(&w.fs), encoded(&source));
         w.services.room = Some(0);
-        assert_eq!(w.call(nr, args).0, -ENOMEM, "{what}: the tables");
+        let tables = match what {
+            "write" | "pwrite64" | "ftruncate" => -28, // ENOSPC
+            _ => -ENOMEM,
+        };
+        assert_eq!(w.call(nr, args).0, tables, "{what}: the tables");
         assert!(w.fs.shares_with(&source), "{what}");
 
         // Tables of its own, by a call that changes nothing else.
@@ -155,8 +159,41 @@ fn calls_on_shared_files_are_refused_and_then_work() {
 
         w.services.room = None;
         assert_eq!(w.call(nr, args).0, works, "{what}: with memory");
-        assert_eq!(w.services.aside, 0, "{what}: memory still set aside");
+        assert_eq!(w.services.aside, None, "{what}: memory still set aside");
         assert_eq!(encoded(&source), kept, "{what} changed the source");
+    }
+}
+
+/// A write with room for its bytes and not for the copy of the file's block
+/// list fails as one without room for a block does.
+#[test]
+fn a_write_without_memory_for_the_block_list_is_refused() {
+    let mut w = world(Arch::Aarch64);
+    let _source = w.fs.clone();
+    assert_eq!(w.call(25, &[FILE, 2, 0]).0, 0, "tables of its own");
+    w.services.room = Some(1);
+    assert_eq!(w.call(64, &[FILE, DATA, 1]).0, -28, "ENOSPC");
+    w.services.room = Some(1000);
+    assert_eq!(w.call(64, &[FILE, DATA, 1]).0, 1);
+}
+
+/// Finding S30: a cell with a memory limit copies what it shares within
+/// what its limit leaves, whatever others took; past that the rest is asked
+/// for, and a cell without a limit asks for all.
+#[test]
+fn a_reserved_cell_copies_within_its_limit_when_the_kernel_is_short() {
+    for (limit, works) in [
+        (None, false),
+        (Some((0, 1024)), true),
+        (Some((0, 0)), false),
+    ] {
+        let mut w = world(Arch::Aarch64);
+        let _source = w.fs.clone();
+        w.services.room = Some(0);
+        w.frames.metered = limit;
+        let got = w.call(35, &[AT_FDCWD, B, 0x200]).0;
+        assert_eq!(got == 0, works, "{limit:?}: {got}");
+        assert_eq!(w.services.aside, None);
     }
 }
 

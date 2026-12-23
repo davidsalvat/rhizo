@@ -449,13 +449,16 @@ pub trait Services: Console {
     /// data such as file blocks, names and thread records) without eating
     /// into the memory the kernel keeps for itself.
     fn can_store(&mut self, bytes: u64) -> bool;
-    /// Sets `bytes` of memory aside for a copy the cell is about to make,
-    /// if it may take them ([`can_store`](Self::can_store)): asked and held
-    /// at once, so no other CPU is told yes for the same memory, until
-    /// [`release`](Self::release).
-    fn set_aside(&mut self, bytes: u64) -> bool;
-    /// Gives back `bytes` [`set_aside`](Self::set_aside).
-    fn release(&mut self, bytes: u64);
+    /// Sets memory aside for `bytes` the cell is about to copy, until
+    /// [`release`](Self::release): `room` of them are already set aside for
+    /// it, within its memory limit, and the cell may take the rest
+    /// ([`can_store`](Self::can_store)), asked and held at once, so that no
+    /// other CPU is told yes for the same memory. The caller counts
+    /// `counted` of `room` against the limit next; they stay set aside.
+    fn set_aside(&mut self, bytes: u64, room: u64, counted: u64) -> bool;
+    /// The copy is made, or not: what is still [set
+    /// aside](Self::set_aside) for it goes back.
+    fn release(&mut self);
     /// The cell takes memory its limit has set aside for it: if the kernel
     /// is short, what it holds beyond the limits (connections still
     /// closing) gives way.
@@ -706,13 +709,32 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     /// what its memory limit leaves is set aside for it (design D4 of
     /// `add-cell-hierarchy`), so only the rest is asked of the kernel.
     fn can_map(&mut self, bytes: u64) -> bool {
-        let room = match self.frames.metered() {
-            Some((used, limit)) if limit < Quota::NONE.frames() => {
-                limit.saturating_sub(used).saturating_mul(FRAME_SIZE)
-            }
-            _ => 0,
-        };
+        let room = self.limit_left().unwrap_or(0);
         bytes <= room || self.services.can_store(bytes - room)
+    }
+
+    /// Bytes the cell's memory limit leaves it, set aside for it; `None`
+    /// without a limit.
+    fn limit_left(&self) -> Option<u64> {
+        match self.frames.metered() {
+            Some((used, limit)) if limit < Quota::NONE.frames() => {
+                Some(limit.saturating_sub(used).saturating_mul(FRAME_SIZE))
+            }
+            _ => None,
+        }
+    }
+
+    /// Sets memory aside for a copy of `bytes`, `names` of which are
+    /// counted against the cell's memory next.
+    fn set_aside(&mut self, bytes: u64, names: u64) -> bool {
+        match self.limit_left() {
+            None => self.services.set_aside(bytes, 0, 0),
+            Some(room) => {
+                self.services.make_room();
+                self.services
+                    .set_aside(bytes, room, names.min(room).min(bytes))
+            }
+        }
     }
 
     /// Kernel memory the cell's files hold for it: file blocks and names,
@@ -730,12 +752,36 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     #[inline(never)]
     fn own_tables(&mut self) -> bool {
         let bytes = self.fs.own_cost();
-        if bytes > 0 && !self.services.set_aside(bytes) {
-            return false;
+        if bytes == 0 {
+            self.fs.own();
+            return true;
         }
-        self.fs.own();
-        self.services.release(bytes);
-        true
+        let given = self.set_aside(bytes, 0);
+        if given {
+            self.fs.own();
+            self.services.release();
+        }
+        given
+    }
+
+    /// The error of call `nr`, with arguments `a`, on a cell that shares its
+    /// tables, if it may change them and there is no memory to copy them.
+    /// Out of the way of cells that share none.
+    #[cold]
+    #[inline(never)]
+    fn without_tables(&mut self, arch: Arch, nr: u64, a: [u64; 6]) -> Option<i64> {
+        let sys = arch
+            .decode(nr)
+            .filter(|sys| sys.changes_files(self.fs, a))?;
+        if self.own_tables() {
+            return None;
+        }
+        // As a write without memory for a block.
+        let file = self.fs.kind(a[0] as u32) == Ok(rhizo_fs::Kind::File);
+        Some(match sys {
+            Sys::Write | Sys::Writev | Sys::Pwrite | Sys::Ftruncate if file => -files::ENOSPC,
+            _ => -ENOMEM,
+        })
     }
 
     /// Runs `op` on the cell's files. If it would copy what other cells
@@ -747,32 +793,40 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
         mut op: impl FnMut(&mut Self) -> rhizo_fs::Result<R>,
     ) -> rhizo_fs::Result<R> {
         match op(self) {
-            Err(rhizo_fs::Error::NoMemory) if self.hold_copies() => {
-                let bytes = self.fs.copies().bytes;
-                self.fs.grant();
-                let done = op(self);
-                self.fs.end_grant();
-                self.services.release(bytes);
-                done
-            }
+            Err(rhizo_fs::Error::NoMemory) => self.copy_given(op),
             done => done,
         }
     }
 
-    /// Counts the inherited names the last operation asked for against the
-    /// cell's memory, and holds the memory of its copies.
+    /// The second run of [`copying`](Self::copying).
     #[cold]
     #[inline(never)]
+    fn copy_given<R>(
+        &mut self,
+        mut op: impl FnMut(&mut Self) -> rhizo_fs::Result<R>,
+    ) -> rhizo_fs::Result<R> {
+        if !self.hold_copies() {
+            return Err(rhizo_fs::Error::NoMemory);
+        }
+        self.fs.grant();
+        let done = op(self);
+        self.fs.end_grant();
+        self.services.release();
+        done
+    }
+
+    /// Holds the memory of the copies the last operation asked for, and
+    /// counts the inherited names among them against the cell's memory.
     fn hold_copies(&mut self) -> bool {
         let copies = self.fs.copies();
-        if !self.frames.charge(copies.names) {
+        if !self.set_aside(copies.bytes, copies.names) {
             return false;
         }
-        if copies.bytes == 0 || self.services.set_aside(copies.bytes) {
-            return true;
+        let counted = self.frames.charge(copies.names);
+        if !counted {
+            self.services.release();
         }
-        self.frames.credit(copies.names);
-        false
+        counted
     }
 
     /// After a change to the cell's files for which [`store`](Self::store)
@@ -939,11 +993,13 @@ impl Abi {
         // counters and `epoll` instances (design D3 of
         // `add-socket-wait-queues`).
         let fs_seen = (cell.threads.len() > 1).then(|| cx.fs.changes());
+        // The first change after a copy of the cell was made.
+        let refused = match cx.fs.is_shared() {
+            true => cx.without_tables(self.arch, nr, a),
+            false => None,
+        };
         let result = match self.arch.decode(nr) {
-            // The first change after a copy of the cell was made.
-            Some(sys) if cx.fs.is_shared() && sys.changes_files(cx.fs, a) && !cx.own_tables() => {
-                -ENOMEM
-            }
+            _ if let Some(refused) = refused => refused,
             // One thread of several: only it ends.
             Some(Sys::Exit) if cell.threads.len() > 1 => {
                 threads::exit_thread(cell, cx);
