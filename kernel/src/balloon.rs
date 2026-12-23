@@ -75,8 +75,8 @@ pub fn init() {
 
 /// Whether the VM has a balloon device that takes reports.
 #[cfg_attr(
-    not(feature = "ktest"),
-    allow(dead_code, reason = "used by in-kernel tests")
+    not(any(feature = "ktest", feature = "bench-cell")),
+    allow(dead_code, reason = "used by in-kernel tests and the cell benchmarks")
 )]
 pub fn present() -> bool {
     PRESENT.load(Ordering::Acquire)
@@ -175,8 +175,8 @@ pub fn reported() -> usize {
 /// most [`REPORT_MAX`] blocks at a time, and returns how many blocks it
 /// reported: 0 without the device, or while another CPU reports.
 #[cfg_attr(
-    not(feature = "ktest"),
-    allow(dead_code, reason = "used by in-kernel tests")
+    not(any(feature = "ktest", feature = "bench-cell")),
+    allow(dead_code, reason = "used by in-kernel tests and the cell benchmarks")
 )]
 pub fn report() -> usize {
     reports(false)

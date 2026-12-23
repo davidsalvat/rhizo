@@ -323,6 +323,16 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-density idle_bytes={idle} suspended_bytes={suspended}"
     );
+    // Memory given back to the host, in the first pass only: the host
+    // reads the VMM's memory at its two marks.
+    if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME
+        && let Some(touched) = returned(&mut rhizo_hal::ConsoleWriter(console))
+    {
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-returned touched_bytes={touched}"
+        );
+    }
     // The second suspend of an agent (design D8 of `incremental-suspend`):
     // after the figures the instruction counts keep, which it would move.
     let [diff, diff_bytes] = suspend_diff();
