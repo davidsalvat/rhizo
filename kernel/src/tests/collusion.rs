@@ -215,15 +215,16 @@ fn reserved_probe_beside_an_unlimited_hog() {
 
 /// Hostile (spec `isolation`, "Copies of shared files ask for memory";
 /// finding S30): a cell with a memory limit that shares its files with the
-/// cell it was copied from changes them, a directory and then a file, beside a cell
-/// without a limit that took every frame it could: the copy of its tables
-/// fits what its limit set aside for it. All of that comes back.
+/// cell it was copied from changes them, a directory and then a file, beside
+/// a cell without a limit that took every frame it could: the copy of its
+/// tables fits what its limit set aside for it. All of that comes back.
 fn a_reserved_cell_changes_shared_files_beside_a_hog() {
     let mut host = Host::new();
     let aside = memory::RESERVE.frames();
     let source = spawn(&mut host, "namer", &[b"make"]);
+    // Before the fork: the host setting a limit makes a cell's tables its own.
+    assert!(host.set_quota(source, reserved(4, 1)));
     let id = host.fork(source, 1).expect("fork namer")[0];
-    assert!(host.set_quota(id, reserved(4, 1)));
     host.run(|h| h.asleep(id) && h.asleep(source));
     let hog = spawn(&mut host, "hog", &[b"hold"]);
     until_said(&mut host, hog, b"exhausted\n");
