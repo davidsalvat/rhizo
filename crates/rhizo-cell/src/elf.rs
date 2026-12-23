@@ -456,6 +456,9 @@ impl<'a> Image<'a> {
                 }
                 frames.free(source, PageSize::Small);
                 let copy = copy.ok_or(ElfError::OutOfMemory)?;
+                // `map_frames` frees the copy if it cannot map it, unless it
+                // failed before taking it.
+                let mut left = Some(copy);
                 if let Err(e) = space::map_frames(
                     pt,
                     mem,
@@ -464,9 +467,11 @@ impl<'a> Image<'a> {
                     zero_from,
                     FRAME_SIZE,
                     s.flags,
-                    &mut |_, _, _| Some(copy),
+                    &mut |_, _, _| left.take(),
                 ) {
-                    frames.free(copy, PageSize::Small);
+                    if let Some(copy) = left {
+                        frames.free(copy, PageSize::Small);
+                    }
                     return Err(error(s.vaddr)(e));
                 }
                 if s.flags.is_executable() {
@@ -532,11 +537,14 @@ impl Aux {
 /// most [`STACK_ARGS_PAGES`] pages. Maps exactly the pages they take,
 /// zeroed, from the top down (change `lazy-cell-stack`): the rest of the
 /// stack grows on first touch ([`crate::space::grow_stack`]). Returns the
-/// initial stack pointer (16-byte aligned, pointing at `argc`).
+/// initial stack pointer (16-byte aligned, pointing at `argc`). On failure,
+/// `left` is the frame it took but could not map, for the caller to free.
+#[allow(clippy::too_many_arguments)]
 pub fn build_stack<F: EntryFormat, M: PhysicalMemory>(
     pt: &PageTable<F>,
     mem: &mut M,
     alloc: &mut impl FnMut() -> Option<u64>,
+    left: &mut Option<u64>,
     aux: &Aux,
     argv: &[&[u8]],
     envp: &[&[u8]],
@@ -599,7 +607,10 @@ pub fn build_stack<F: EntryFormat, M: PhysicalMemory>(
             PageSize::Small,
             rw,
         )
-        .map_err(|_| ElfError::OutOfMemory)?;
+        .map_err(|_| {
+            *left = Some(frame);
+            ElfError::OutOfMemory
+        })?;
         *slot = frame;
     }
     // The physical address of stack address `addr` (below the top, at or
@@ -959,6 +970,7 @@ pub(crate) mod tests {
             &pt,
             &mut mem,
             &mut alloc,
+            &mut None,
             &Aux::of(&image, 0),
             &[b"hello", b"-v"],
             &[b"A=1"],
@@ -1036,7 +1048,17 @@ pub(crate) mod tests {
         // strings, the words below them still in the second page.
         let long = alloc::vec![b'q'; 5000];
         let (pt, mut mem, mut alloc) = table();
-        let sp = build_stack(&pt, &mut mem, &mut alloc, &aux, &[&long], &[], [0; 16]).unwrap();
+        let sp = build_stack(
+            &pt,
+            &mut mem,
+            &mut alloc,
+            &mut None,
+            &aux,
+            &[&long],
+            &[],
+            [0; 16],
+        )
+        .unwrap();
         assert_eq!(align_down(sp, FRAME_SIZE), STACK_TOP - 2 * FRAME_SIZE);
         assert_eq!(
             mapped_stack(&pt, &mem),
@@ -1058,7 +1080,17 @@ pub(crate) mod tests {
         let aux = Aux::of(&image, 0);
         let long: Vec<u8> = (0..9000u32).map(|i| b'a' + (i % 26) as u8).collect();
         let (pt, mut mem, mut alloc) = table();
-        let sp = build_stack(&pt, &mut mem, &mut alloc, &aux, &[&long], &[], [0; 16]).unwrap();
+        let sp = build_stack(
+            &pt,
+            &mut mem,
+            &mut alloc,
+            &mut None,
+            &aux,
+            &[&long],
+            &[],
+            [0; 16],
+        )
+        .unwrap();
         let mut b = [0u8; 8];
         memory::copy_from(&pt, &mem, sp + 8, &mut b).unwrap();
         let mut got = alloc::vec![0u8; long.len() + 1];
@@ -1068,13 +1100,31 @@ pub(crate) mod tests {
         let huge = alloc::vec![b'x'; (STACK_ARGS_PAGES * FRAME_SIZE) as usize];
         let (pt, mut mem, mut alloc) = table();
         assert_eq!(
-            build_stack(&pt, &mut mem, &mut alloc, &aux, &[&huge], &[], [0; 16]),
+            build_stack(
+                &pt,
+                &mut mem,
+                &mut alloc,
+                &mut None,
+                &aux,
+                &[&huge],
+                &[],
+                [0; 16]
+            ),
             Err(ElfError::OutOfMemory)
         );
         let many: Vec<&[u8]> = alloc::vec![&long[..7000]; 10];
         let (pt, mut mem, mut alloc) = table();
         assert_eq!(
-            build_stack(&pt, &mut mem, &mut alloc, &aux, &many, &[], [0; 16]),
+            build_stack(
+                &pt,
+                &mut mem,
+                &mut alloc,
+                &mut None,
+                &aux,
+                &many,
+                &[],
+                [0; 16]
+            ),
             Err(ElfError::OutOfMemory)
         );
         // Refused before a page of it is mapped.
@@ -1096,7 +1146,7 @@ pub(crate) mod tests {
             let argv: Vec<&[u8]> = argv.iter().map(|s| &s[..]).collect();
             let envp: Vec<&[u8]> = envp.iter().map(|s| &s[..]).collect();
             let (pt, mut mem, mut alloc) = table();
-            let got = build_stack(&pt, &mut mem, &mut alloc, &Aux::of(&image, 0), &argv, &envp, [9; 16]);
+            let got = build_stack(&pt, &mut mem, &mut alloc, &mut None, &Aux::of(&image, 0), &argv, &envp, [9; 16]);
             let Ok(sp) = got else {
                 proptest::prop_assert_eq!(got, Err(ElfError::OutOfMemory));
                 proptest::prop_assert!(mapped_stack(&pt, &mem).is_empty());
@@ -1138,7 +1188,17 @@ pub(crate) mod tests {
             hwcap: Machine::Aarch64.hwcap(),
             ..Aux::of(&image, 0)
         };
-        let sp = build_stack(&pt, &mut mem, &mut alloc, &aux, &[b"a"], &[], [0; 16]).unwrap();
+        let sp = build_stack(
+            &pt,
+            &mut mem,
+            &mut alloc,
+            &mut None,
+            &aux,
+            &[b"a"],
+            &[],
+            [0; 16],
+        )
+        .unwrap();
         let word = |at: u64| {
             let mut b = [0u8; 8];
             memory::copy_from(&pt, &mem, at, &mut b).unwrap();
