@@ -834,3 +834,23 @@ Task 2.5:
   `SIGCONT` discards the pending `SIGCONT`, and one `SIGCONT` discards
   the pending stop signals. No cell is ever stopped here, so neither
   discards the other.
+- The timer's calls are in `crates/rhizo-abi/src/signals/timer.rs`. A
+  timer is posted as `SIGALRM` with `si_code` `SI_KERNEL` when the
+  thread's turn starts, before what it can take is delivered; one with
+  an interval is armed again past now, periods missed skipped as
+  Linux's timer forwarding does. `getitimer` truncates to microseconds
+  and shows 1 µs left on a running timer that is due, as Linux does;
+  `setitimer` with a null setting stops the timer, as Linux takes it.
+  Arming returns `Outcome::Signal`, so the CPUs of a cell whose threads
+  run on several look at the turn start for the timer too.
+- `run_slice`'s turn-start test also runs for a cell with an armed
+  timer, and when only the timer was due and its signal woke no thread
+  (ignored, or blocked by every thread), the cell is filed again, not
+  run: `Threads::next` reported it runnable for the timer alone.
+- The CPython cell's files gain `cells/python/alarm_demo.py`, which
+  CPython's test runs: the standard library is packed from what the
+  scripts import, and none imported `signal` before.
+- `alarm_and_itimer` holds the medians of 5 pauses and of 9 busy loops
+  to the spec's bounds, and fails on any one timer that is early: on a
+  loaded host the virtual CPU stops while its clock runs, and single
+  tries came late (38 ms for a 20 ms timer once on x86_64 TCG).

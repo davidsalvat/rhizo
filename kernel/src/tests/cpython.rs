@@ -9,6 +9,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cpython_agent_talks_forks_and_survives_suspend),
     ktest_case!(copies_draw_different_random),
     ktest_case!(faulthandler_reports_a_fault),
+    ktest_case!(cpython_alarm_and_setitimer),
 ];
 
 /// A program using 4 MiB of stack, and a system call writing into stack it
@@ -193,5 +194,28 @@ fn faulthandler_reports_a_fault() {
     assert!(
         text.contains("File \"<string>\", line 2 in <module>"),
         "{text}"
+    );
+}
+
+/// CPython's `signal.setitimer`, `signal.pause`, `signal.getitimer` and
+/// `signal.alarm` (task 3.1 of `add-signals`), running
+/// `cells/python/alarm_demo.py`: a 50 ms timer ends `pause` after its
+/// handler, a 10 ms one re-arms while Python loops, and `alarm` returns
+/// the seconds left, as on Linux.
+fn cpython_alarm_and_setitimer() {
+    let image = crate::cell::test_image("cpython");
+    let Some(files) = crate::cell::cpython_files() else {
+        arch::console::BootConsole.write_bytes(b"(CPython not built: not run) ");
+        return;
+    };
+    let argv: [&[u8]; 2] = [b"/usr/bin/python3", b"/app/alarm_demo.py"];
+    let mut host = Host::new();
+    let id = host
+        .spawn_with_files(image, &argv, files, true, false)
+        .expect("spawn");
+    host.run(|h| h.finished(id).is_some());
+    assert_eq!(
+        ended(&host, id),
+        (Ending::Exit(0), "[14]\n0.01\n0 5\n".into())
     );
 }

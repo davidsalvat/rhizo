@@ -11,6 +11,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_raised_signal_runs_its_handler),
     ktest_case!(a_signal_without_a_handler_ends_the_cell),
     ktest_case!(a_handler_runs_on_the_alternate_stack),
+    ktest_case!(alarm_and_itimer),
     ktest_case!(glibc_handlers_behave_as_on_linux),
     ktest_case!(fault_to_handler),
     ktest_case!(a_fault_blocked_or_ignored_ends_the_cell),
@@ -65,6 +66,29 @@ fn a_signal_without_a_handler_ends_the_cell() {
 /// gave (spec `linux-abi`, delivery to handlers).
 fn a_handler_runs_on_the_alternate_stack() {
     assert_eq!(part(b"altstack"), (Ending::Exit(0), "altstack ok\n".into()));
+}
+
+/// Spec `linux-abi`, "Alarm in a sleeping cell": `pause` ends with
+/// `EINTR` after the handler of a 50 ms `setitimer`, between 50 and 60
+/// ms later; a loop without system calls is interrupted by a 20 ms one
+/// within a tick (10 ms); a 10 ms timer re-arms, `getitimer` reads it, and
+/// `alarm` returns the seconds left (design D3, D4). The cell checks that
+/// no timer is early and prints the median of 5 and of 9 tries: a loaded
+/// host that stops the virtual CPU while its clock runs makes single tries
+/// late, not the median.
+fn alarm_and_itimer() {
+    let (ending, out) = part(b"timer");
+    let n: alloc::vec::Vec<u64> = out
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|w| w.parse().ok())
+        .collect();
+    assert_eq!(ending, Ending::Exit(0), "{out}");
+    let [slept, busy] = n[..] else {
+        panic!("timer printed {out:?}")
+    };
+    assert!((50..=60).contains(&slept), "{out}");
+    assert!((20..=30).contains(&busy), "{out}");
+    assert!(out.ends_with("timer ok\n"), "{out}");
 }
 
 /// Every part of the program, with the output Linux gives

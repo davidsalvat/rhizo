@@ -22,8 +22,10 @@ use rhizo_mm::paging::{EntryFormat, PageFlags, PageSize};
 use rhizo_net::Type;
 
 pub mod frame;
+mod timer;
 mod waits;
 
+pub(crate) use timer::{alarm, getitimer, setitimer};
 pub(crate) use waits::{masked, pselect6, rt_sigtimedwait, sleep, suspend};
 
 /// `sa_flags` bits kept (design D3); others are dropped.
@@ -471,6 +473,9 @@ pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: S
 ) -> Delivered {
     let tid = cell.threads.current().tid;
     let mut done = Delivered::Nothing;
+    if cell.threads.alarm != u64::MAX {
+        timer::fire(cell, cx, arch);
+    }
     drop_ignored(cell, cx, tid);
     loop {
         let Some(s) = cell.signals.as_deref_mut() else {
