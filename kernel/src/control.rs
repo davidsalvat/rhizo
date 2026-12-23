@@ -92,6 +92,10 @@ struct Entry {
     watchers: Vec<u32>,
     /// What a loaded cell takes when it is resumed.
     pending: Option<Pending>,
+    /// The export id of its last tracked save, 0 if none (design D2 of
+    /// `diff-save`): what a diff save of it must name. Kept here, not in
+    /// the cell, whose clean marks only need one bit (`Cell::tracked`).
+    tracked: u64,
 }
 
 /// What a cell loaded from bytes takes when it is resumed: its placement
@@ -323,10 +327,15 @@ impl Server {
     }
 
     fn live(&mut self, id: u32) -> Result<u32, (Error, String)> {
-        match self.entry(id)?.place {
-            Place::Live(cell) => Ok(cell),
-            _ => refuse(Error::NotRunning),
-        }
+        let why = match &self.entry(id)?.place {
+            Place::Live(cell) => return Ok(*cell),
+            Place::Suspended(_) => String::from("it is suspended"),
+            Place::Template(_) => String::from("it is a template"),
+            Place::Ended(State::Exited(status)) => format!("it exited with status {status}"),
+            Place::Ended(State::Fault) => String::from("it faulted"),
+            Place::Ended(_) => String::from("it was killed"),
+        };
+        Err((Error::NotRunning, why))
     }
 
     /// Does `request` and audits it: a refusal by the tree, or what the
@@ -565,12 +574,18 @@ impl Server {
             Request::Freeze(target) => {
                 let cell = self.live(target)?;
                 let out = self.host.take_output(cell).unwrap_or_default();
+                keep(&mut self.entry(target)?.out, &out);
                 if !self.host.freeze(cell) {
-                    return refuse(Error::NotRunning);
+                    // It ended meanwhile, or memory is short.
+                    self.reap();
+                    self.live(target)?;
+                    let what = match self.host.is_parked(cell) {
+                        true => "the page tables it gave up while it slept",
+                        false => "the pages its resume left for later",
+                    };
+                    return Err((Error::NoMemory, format!("no room for {what}")));
                 }
-                let entry = self.entry(target)?;
-                keep(&mut entry.out, &out);
-                entry.place = Place::Template(cell);
+                self.entry(target)?.place = Place::Template(cell);
                 Ok(Body::None)
             }
             Request::Publish { cell, attest } => self.publish(cell, attest),
@@ -587,19 +602,12 @@ impl Server {
             Request::Save {
                 cell,
                 host,
-                track: false,
-                since: None,
-            } => self.save(cell, host, false),
-            // Tracked saves come with task 2.1 of `diff-save`: until then
-            // no cell has one to diff from.
-            Request::Save { since: Some(_), .. } => Err((
-                Error::NotTracked,
-                String::from("no cell has a tracked save"),
-            )),
-            Request::Save { .. } => Err((
-                Error::Invalid,
-                String::from("tracked saves are not supported yet"),
-            )),
+                track,
+                since,
+            } => match (track, since) {
+                (false, None) => self.save(cell, host, false),
+                _ => self.save_tracked(cell, host, track, since),
+            },
             Request::SaveViews { cell, host } => self.save(cell, host, true),
             Request::SaveTree { cell, host } => self.save_tree(cell, host),
             Request::Load {
@@ -925,6 +933,70 @@ impl Server {
         Ok(Body::Bytes(bytes.len() as u64))
     }
 
+    /// A tracked or diff save of suspended cell `target` (design D2 of
+    /// `diff-save`): a diff names the cell's last tracked save, else it is
+    /// refused and nothing is sent; with `track`, the save draws a new
+    /// export id and the cell's pages are clean from it on. A template is
+    /// never tracked: its copies would share its marks.
+    fn save_tracked(
+        &mut self,
+        target: u32,
+        to: rhizo_control::Host,
+        track: bool,
+        since: Option<u64>,
+    ) -> Outcome {
+        let full = || (Error::NoMemory, String::from("the file does not fit"));
+        let at = self
+            .cells
+            .iter()
+            .position(|e| e.id == target)
+            .ok_or((Error::NoCell, String::new()))?;
+        let Entry {
+            cell,
+            place,
+            tracked,
+            ..
+        } = &mut self.cells[at];
+        let Place::Suspended(snapshot) = place else {
+            return Err((
+                Error::NotSuspended,
+                String::from("only a suspended cell is saved with tracking or as a diff"),
+            ));
+        };
+        if since.is_some_and(|since| since == 0 || since != *tracked) {
+            return Err((
+                Error::NotTracked,
+                String::from("not the cell's last tracked save: save it whole"),
+            ));
+        }
+        self.host.record_suspended(snapshot, *cell);
+        if !cell::cells_may_take(snapshot.held_bytes()) {
+            return Err(full());
+        }
+        let id = track.then(|| {
+            let mut id = [0; 8];
+            while id == [0; 8] {
+                cell::random_bytes(&mut id);
+            }
+            u64::from_le_bytes(id)
+        });
+        let (mem, crc) = (&crate::memory::DirectMap, crate::arch::mem::crc32c);
+        let bytes = snapshot.export_tracked(mem, crc, id, since);
+        // Its pages are clean from this save on, whether the host gets it
+        // or not: an id the host never got is never named.
+        if let Some(id) = id {
+            *tracked = id;
+        }
+        self.host
+            .send_bytes(to.ip, to.port, to.token, &bytes)
+            .map_err(transfer)?;
+        let bytes = bytes.len() as u64;
+        Ok(match id {
+            Some(export_id) => Body::Saved { bytes, export_id },
+            None => Body::Bytes(bytes),
+        })
+    }
+
     /// Fetches the `size` bytes of a load from the host, once its
     /// placement and bindings are checked (design D2 of
     /// `snapshots-on-disk`).
@@ -1037,6 +1109,7 @@ impl Server {
             out: Vec::new(),
             watchers: Vec::new(),
             pending,
+            tracked: 0,
         });
         if narrowed {
             audit::deny(
@@ -1283,6 +1356,7 @@ impl Server {
             out: Vec::new(),
             watchers: Vec::new(),
             pending: None,
+            tracked: 0,
         });
         id
     }

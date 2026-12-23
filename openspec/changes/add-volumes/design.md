@@ -51,11 +51,13 @@ Alternatives:
 
 Blocks of 4 KiB; integers little endian; every record carries a CRC-32C.
 
-**Store.** Blocks 0 and 1 hold two slots of the volume table: magic,
-version, generation, store identity (16 random bytes), and at most 32
-entries of name, volume identity (16 random bytes), start, size, files
-and cache. The valid slot of the highest generation counts; a change
-writes the other slot, then flushes.
+**Store.** The first four blocks are two slots of the volume table, each a
+header (blocks 0 and 1) and its entries (blocks 2 and 3). A header holds
+magic, version, generation, store identity (16 random bytes), how many
+entries there are and their CRC. An entry, of at most 32, holds name,
+volume identity (16 random bytes), start, size, files and cache. The slot
+of the highest generation counts. A change writes the other slot: the
+entries, a flush, the header, a flush.
 
 **Volume region.**
 
@@ -65,23 +67,63 @@ writes the other slot, then flushes.
 | Log 0 and log 1 | fixed at creation | records of commits |
 | Data | the volume's size, plus its cache's size | file blocks |
 
-The header slot with the highest valid generation `g` is slot `g % 2`,
-and the volume's state is what log `g % 2` says. Records carry `g`, so
-those of an earlier use of the same log are never taken for current ones.
+The header slot with the highest generation `g` is slot `g % 2`, and the
+volume's state is what log `g % 2` says.
+
+**Damaged or interrupted.** A disk writes a sector of 512 bytes whole or
+not at all, but a power loss can leave some sectors of a block old and
+some new.
+
+- A header, of the table or of a volume, says all it says in its first
+  sector, so it is the old one or the new one. One that is neither is
+  damage. The store, or the volume, is refused: the other slot is older,
+  and taking it could undo what was acknowledged.
+- The table's entries take up to seven sectors. Those of the header that
+  counts were flushed before it was written: if they do not match its CRC
+  that is damage too. Those of the older header may be a write that was
+  cut, so nobody looks at them.
+- The first table of a store has no entries, so its entries block is zero
+  before and after: until its header is written the store is unused.
+
+A refusal says which slot of the table or of which volume it is about,
+and that nothing was written.
 
 **Log.** A sequence of commits. Each holds changes to the tree: a file or
 directory made or freed, a name added or removed, a file's size, and runs
 of blocks (`file, first block, first disk block, count`) with the CRC of
 each block written by this commit. A log is twice the largest encoding
-the volume's size and files allow.
+the volume's size and files allow. Every block of a record carries the
+generation, the commit's number, its place in the record and the CRC of
+the block before it in the log, and its own CRC is combined with the
+volume's identity. So a block counts only after exactly the blocks it was
+written after: nothing an earlier use of the log, a dropped commit or a
+removed volume left there is taken for current.
 
-**A full log.** Once a log is half full, the current tree is encoded into
-the other log, a piece per poll from a copy that shares its records (as a
-fork shares them); the commits made meanwhile are repeated after it. Then
-a flush, the header slot of generation `g + 1`, a flush. If a log fills
-before that ends, commits wait.
+**A full log.** When a commit's record has no room left, the whole tree
+as of that commit is its record, in the other log. Then a flush, the
+header slot of generation `g + 1`, a flush. Reads go on meanwhile; calls
+that change the volume wait until the tree was read. A tree takes at most
+half a log, so this comes at most once for as many bytes of records as the
+tree has. The tree is read a bounded piece at a time, as the disk takes
+it.
 
-The first use of a store whose blocks 0 and 1 are all zero writes an
+Measured with the library alone, in a release build on an x86_64 host
+that other work shared, with a disk in memory that answers at once, so
+without the disk's own time (names of 16 and of 200 bytes):
+
+| Files | Tree to write | CPU time | Longest call | Attach, CPU time |
+|---|---|---|---|---|
+| 8,192 (default) | 0.3 to 1.9 MB | 1 to 5 ms | 0.1 to 4 ms | 10 to 20 ms |
+| 1,048,576 (most) | 42 to 241 MB | 0.2 to 0.35 s | 2 to 3 ms | 0.8 to 1.5 s |
+
+So changes wait for milliseconds with the default and, with the most
+files, for 0.2 s or as long as the disk takes for 241 MB, whichever is
+longer. With the most files three steps are single calls that hold a CPU:
+the check of the tree (50 ms) and its handover (140 to 170 ms) at attach,
+and freeing it at detach (90 to 145 ms). 3.2, which decides where they
+run, either cuts them into pieces or lowers the most files.
+
+The first use of a store whose first four blocks are all zero writes an
 empty table. Anything else that is not a valid table is refused, never
 overwritten. A later format ships with the step from the one before it,
 as snapshots do.
@@ -94,6 +136,10 @@ Alternatives:
   millions of files and cheap clones. Rejected for now: every name
   operation could wait on the disk half way, so each would need writing
   again. D5 bounds what names in memory cost.
+- **Writing the tree beside the commits**, from a copy, so that no call
+  waits. Rejected: the copy takes the memory of the names and maps again
+  (512 MiB with the most files), set aside for the life of the volume, to
+  save a rare wait.
 - **A file per volume holding a snapshot of its tree** (today's codec).
   Rejected: every `fsync` would write the whole tree.
 
@@ -142,21 +188,24 @@ that arrive meanwhile share the next one.
 3. When all of it is written, one flush. The commit is then durable:
    waiting calls return and the blocks it replaced become free.
 
+At most 8 of a volume's requests are in flight, and while a commit is
+under way at most 4 of them are reads, so readers never hold up a commit.
+
 One flush is enough because of the CRCs. At attach, the last commit of
 the log counts only if its record and all its data match; a commit cut by
 a power loss was never acknowledged. Its data is at most half the cache,
 so the check is short.
 
-**A commit that does not check** ends the log. A record names its
-generation and commit number in its first and its last block, so what was
-dropped can be told apart:
+**A commit that does not check** ends the log. Every block of a record
+names its generation and commit number, so what was dropped can be told
+apart:
 
 - **The last one**: the volume attaches at the commit before it, and the
   kernel reports "last commit dropped" with its number on the console, in
   an audit record and in the volume's line of `rhizo volume ls`, until the
   volume is detached. A power loss during a commit and later damage to an
-  acknowledged one look the same, so the report claims neither. If neither
-  block can be read, nothing shows that the commit existed.
+  acknowledged one look the same, so the report claims neither. If none of
+  its blocks can be read, nothing shows that the commit existed.
 - **An earlier one**, with a later commit of the same generation behind
   it: commits are written one at a time, so this is damage, not a power
   loss. The volume is refused, not rolled back past acknowledged commits.
@@ -176,16 +225,41 @@ dropped can be told apart:
 "Power loss" covers the end of the VM, of the VMM and of the host, as far
 as the host's file system keeps its own promise for `fdatasync`.
 
-**Errors.** The first write or flush that fails, or a request lost,
+**Errors.** The first request that fails or is lost, a read included,
 **fails the volume**: `fsync` and every later call on it return `EIO`
-until the VM starts again, when it is as at its last durable commit. The
-other volumes go on, unless the device itself is lost. There is no retry:
-after a failed flush nobody knows what is on the disk.
+until it is detached and attached again, or the VM starts again. The other
+volumes go on, unless the device itself is lost. There is no retry: after
+a failed flush nobody knows what is on the disk.
 
-**Space.** A volume's size counts blocks its files hold. The data area is
-larger than the size by the cache's size, which bounds the blocks of the
-two commits that can hold old and new versions at once. So overwriting a
-file never fails for space, even in a full volume.
+In the same VM the volume is attached again as at the last commit whose
+flush succeeded, which the kernel keeps for each failed volume. The commit
+that failed is dropped even if it reads as whole, and reported as a
+dropped last commit is: the host may show blocks from its cache that it
+will never write. For the same reason both headers are written and flushed
+again before the next commit, which takes the dropped one's place in the
+log. If only the header after a change of log is in doubt, the volume is
+as at the commit of either log; neither lacks an acknowledged one. The
+kernel attaches once none of the volume's requests is in flight, so no
+late write lands in the volume.
+
+**A limit.** After a restart of the VM on a host that kept running, the
+kernel no longer knows that a flush failed. If the host still shows blocks
+it dropped, the failed commit looks whole, later commits build on it, and
+a later power loss of the host can find it missing and the volume refused.
+That takes an error of the host's disk first, and then a power loss.
+
+The console and the audit log say what failed: the device's status for a
+request, a short read, no answer in 30 s, or a device that broke the
+protocol. A lost device stays lost until the VM starts again.
+
+**Space.** A volume's size counts, for each file, the blocks up to the
+last one written, holes before it included: that is what its block map
+takes in memory. A file made longer with `ftruncate` alone counts nothing
+for it. `du` counts the blocks a file holds, so for a sparse file it shows
+less than `df`; the user documents say so. The data area is larger than
+the size by the cache's size, which bounds the blocks of the two commits
+that can hold old and new versions at once. So overwriting a file never
+fails for space, even in a full volume.
 
 Alternative: overwrite in place with a journal of metadata. Rejected: a
 power loss would leave a mix of old and new blocks, and the promise above
@@ -195,17 +269,19 @@ would shrink to "each file is some mix".
 
 A volume's tree stays a `Tables`. Files gain a second representation,
 `Node::Stored`: a size and one `u32` per block, its place on disk. Every
-name operation is today's code and never waits. Only file data does.
+name operation is today's code and does not wait for the disk, but for
+two cases: the tree is being read for the other log (D2), or 64 KiB of
+changed names wait for a commit under way to end.
 
 A volume takes this memory while attached, fixed when it is created:
 
 | Part | Bytes |
 |---|---|
-| Block maps and free-block bitmap | size / 1024 + size / 32768 |
+| Block maps (4 bytes a block, twice while one grows) and two bitmaps | 9 bytes a block + 2 bits a block |
 | Names and records | files × 512 |
 | Cache | 4 MiB unless given, at least 1 MiB |
 
-About 9 MiB for a 1 GiB volume with 8,192 files (the default). It is
+About 10 MiB for a 1 GiB volume with 8,192 files (the default). It is
 **set aside at attach, outside every cell's limit**, through the check a
 reserved root's memory passes, and the grant is refused if it does not
 fit. It returns when the volume is detached. Nobody pays per block, so a
@@ -218,7 +294,8 @@ So neither one large volume nor many small ones can take the machine from
 the cells. **A refused attach changes nothing**: the memory is checked and
 set aside first, attaching only reads the disk, and the grant and the
 mount are made last. On any refusal (no room, a volume that breaks its
-format, the exposure check, the mount point) the memory goes back.
+format, the exposure check, the mount point) the memory goes back. A
+refusal for memory gives what the volume needs and what is left.
 
 The cache belongs to one volume. Clean blocks are evicted by a clock; a
 block read for a waiting thread stays until used once. Dirty blocks take
@@ -240,16 +317,17 @@ Alternatives:
 
 `Wait` gains two forms, both plain data:
 
-- `Wait::Volume { done }`: the call needs a block that is not in memory,
-  or room in the cache. The thread is back at its instruction and makes
-  the call again. `done` is how many bytes the call moved already, so a
-  large `read` or `write` returns its full count, as on Linux, and an
-  appending `write` repeats nothing.
+- `Wait::Volume`: the call needs a block that is not in memory, or room in
+  the cache. The thread is back at its instruction and makes the call
+  again. How many bytes the call moved already is in the thread
+  (`Thread::done`, change `complete-blocking-calls`), so a large `read` or
+  `write` returns its full count, as on Linux, and an appending `write`
+  repeats nothing.
 - `Wait::Commit { result }`: the call is over and returns `result` once
   the volume's current changes are durable, `EIO` if the volume fails.
 
-A signal ends the first with `done` if it is not 0, and leaves the second
-alone (`fsync` is not interrupted on Linux either).
+A signal ends the first with that count if it is not 0, and leaves the
+second alone (`fsync` is not interrupted on Linux either).
 
 `rhizo-fs` stays without hardware and clock: the store lists the requests
 it wants, takes their results, and is told the time. Host tests run it on
@@ -289,8 +367,8 @@ then detach) and sets aside D5's memory.
 The volume's **contents never enter a snapshot**: they outlive it by
 design. A snapshot holds how the cell reaches them.
 
-**Record (format version 23).** For each volume: label, rights, mount
-point, volume identity and the last commit when it was taken. For each
+**Record (a format version of its own, given when the code starts).** For
+each volume: label, rights, mount point, volume identity and the last commit when it was taken. For each
 description open on it: which volume, the file's number and the commit
 that made it (so a reused number is not taken for the same file), offset
 and flags. For each thread: the waits of D6. A step from the version
@@ -435,3 +513,5 @@ program told that it holds a lock would corrupt what it shares.
    next change (above).
 5. A volume's memory is set aside outside every cell's limit: about 9 MiB
    for 1 GiB and 18 MiB for 10 GiB with the default files and cache (D5).
+   Writing the code of 2.1 and 2.2 corrected these to about 10 MiB and
+   31 MiB: a map takes its size twice while it grows.

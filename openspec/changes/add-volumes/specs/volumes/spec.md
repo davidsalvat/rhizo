@@ -19,8 +19,9 @@ cell's own files.
 - **THEN** every byte is as written and the cell never fails for memory
 
 ### Requirement: Volume limits
-A volume SHALL hold at most its size in file data and at most its number
-of files and directories, both fixed when it is created; past either, a
+A volume SHALL hold at most its size in file data, holes before a file's
+last written block included, and at most its number of files and
+directories, both fixed when it is created; past either, a
 write or a new name SHALL fail with `ENOSPC`. Overwriting data a file
 holds SHALL NOT fail for lack of space.
 
@@ -34,7 +35,8 @@ fixed when the volume is created, when it is first granted, refuse the
 grant if it does not fit, and take it back once no grant on the volume is
 left. All volumes together SHALL take at most a quarter of the memory
 cells share. A refused grant SHALL change neither memory, nor the disk,
-nor the cell.
+nor the cell, and one refused for memory SHALL say how much the volume
+needs and how much is left.
 
 #### Scenario: Memory back
 - **WHEN** a volume is granted, filled, read and revoked from its only holder
@@ -92,8 +94,9 @@ before `rhizo down` ends the VM.
 
 ### Requirement: A failed disk fails its volumes only
 After a write or flush of a volume failed, or a request had no answer for
-30 seconds, every call on the volume SHALL fail with `EIO` until the VM
-starts again. No CPU SHALL wait for the disk, and cells that use no
+30 seconds, every call on the volume SHALL fail with `EIO` until it is
+detached and attached again, which SHALL keep every acknowledged commit
+and drop and report the one that failed, or the VM starts again. The console SHALL say what the device did. No CPU SHALL wait for the disk, and cells that use no
 failed volume SHALL run on.
 
 #### Scenario: Stalled disk
@@ -102,9 +105,16 @@ failed volume SHALL run on.
 
 ### Requirement: The store
 The kernel SHALL keep its volumes on one virtio block device, in regions
-apart from each other, and SHALL format a store only when its first two
+apart from each other, and SHALL format a store only when its first four
 blocks are all zero. It SHALL refuse a device that is read-only or cannot
-flush, and any store it does not recognise, leaving it unchanged.
+flush, and any store it does not recognise, leaving it unchanged. A
+refusal SHALL say what is damaged, down to the slot, and that nothing was
+written. A power loss while a volume is created or removed SHALL leave
+the store with that volume or without it, never refused.
+
+#### Scenario: Power cut while a volume is created
+- **WHEN** the power is cut at any request of a create or a remove, keeping any sectors of the blocks not yet flushed, in a store of up to 32 volumes
+- **THEN** the store lists its volumes as before the request or as after it, and each attaches
 
 #### Scenario: A disk of something else
 - **WHEN** the store is a file holding another file system

@@ -732,6 +732,7 @@ impl Abi {
     where
         F: EntryFormat,
         M: PhysicalMemory,
+        T: Tlb,
         A: Frames,
         S: Services,
     {
@@ -752,6 +753,7 @@ impl Abi {
     where
         F: EntryFormat,
         M: PhysicalMemory,
+        T: Tlb,
         A: Frames,
         S: Services,
     {

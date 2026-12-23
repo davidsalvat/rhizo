@@ -47,6 +47,8 @@
 //!   (the fork prints `forked` and exits), `program E P` for `/hello` and
 //!   `template E P` for a copy of the template `cell/tpl` controls, then
 //!   sleeps until it is ended.
+//! - `stale`: prints `template E` for a copy of the template its handle
+//!   `cell/tpl` controlled until it was revoked.
 //! - `modules` (task 1.2 of `add-cell-modules`): adds module `python` as
 //!   `py`, printing `add 0 P`, sends `ping` on `chan/py` and prints `py M`
 //!   of the echo; then is refused `again E` for the label `py` once more,
@@ -704,6 +706,12 @@ fn kinds() -> i32 {
     }
 }
 
+fn stale() -> i32 {
+    let k = open_kernel();
+    done(k, b"template", SPAWN, template(b"t", 8, 0).get());
+    0
+}
+
 /// An `add` of `module` at version prefix `version` as `label`, asking
 /// for 1 MiB, one socket and no descendants.
 fn add(module: &[u8], version: &[u8], label: &[u8]) -> Payload {
@@ -1294,6 +1302,7 @@ fn main() -> i32 {
         Some(b"bomb") => bomb(),
         Some(b"escape") => escape(),
         Some(b"kinds") => kinds(),
+        Some(b"stale") => stale(),
         Some(b"child") => child_each_wake(),
         Some(b"modules") => modules(),
         Some(b"approver") => approver(),
