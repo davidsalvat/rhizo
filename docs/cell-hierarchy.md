@@ -359,6 +359,12 @@ rhizo audit tail --cell 7                # who granted what, what was denied
 rhizo snapshot upgrade old.snap new.snap
 ```
 
+A client of a `rhizo scope` socket speaks the control protocol. With a
+`save` or a `load` it passes a file or a pipe (`SCM_RIGHTS`), which the
+bytes go to or come from. The address in its request is not used: the
+kernel connects to `rhizo scope` only. A transfer without a descriptor is
+refused, and at most 4 run at once.
+
 A cell creates children (phase 4) through `/run/rhizo/kernel`, a channel
 to the kernel granted with rights (`spawn`, `channel`, `derive`,
 `revoke`, `narrow`).

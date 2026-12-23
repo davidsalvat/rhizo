@@ -1056,7 +1056,7 @@ fn chat_turn(vm: &mut Vm, cell: u32, partial: &mut Vec<u8>, turn: usize) -> Resu
 }
 
 /// How long the host's end of a snapshot transfer waits for the guest.
-const TRANSFER_WAIT: Duration = Duration::from_secs(60);
+pub const TRANSFER_WAIT: Duration = Duration::from_secs(60);
 
 /// How long a connection to the host's end of a transfer may take to send
 /// its token.
@@ -1112,32 +1112,36 @@ impl Transfer {
         })
     }
 
-    /// The guest's connection, within [`TRANSFER_WAIT`]: from its address
-    /// and with the token first; any other is closed unanswered.
+    /// The guest's connection, within [`TRANSFER_WAIT`].
     fn accept(&self) -> Result<std::net::TcpStream> {
         let deadline = Instant::now() + TRANSFER_WAIT;
         loop {
-            match self.listener.accept() {
-                Ok((mut stream, peer)) => {
-                    let mut got = [0u8; 8];
-                    let admitted = peer.ip() == self.guest
-                        && stream.set_nonblocking(false).is_ok()
-                        && stream.set_read_timeout(Some(TOKEN_WAIT)).is_ok()
-                        && stream.read_exact(&mut got).is_ok()
-                        && u64::from_le_bytes(got) == self.host.token
-                        && stream.set_read_timeout(None).is_ok();
-                    if admitted {
-                        return Ok(stream);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if Instant::now() > deadline {
-                        return Err("the guest did not connect for the transfer".into());
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => return Err(format!("transfer: {e}")),
+            if let Some(stream) = self.admit()? {
+                return Ok(stream);
             }
+            if Instant::now() > deadline {
+                return Err("the guest did not connect for the transfer".into());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The next connection waiting, if it is the guest's: from its address
+    /// and with the token first; any other is closed unanswered.
+    pub fn admit(&self) -> Result<Option<std::net::TcpStream>> {
+        match self.listener.accept() {
+            Ok((mut stream, peer)) => {
+                let mut got = [0u8; 8];
+                let admitted = peer.ip() == self.guest
+                    && stream.set_nonblocking(false).is_ok()
+                    && stream.set_read_timeout(Some(TOKEN_WAIT)).is_ok()
+                    && stream.read_exact(&mut got).is_ok()
+                    && u64::from_le_bytes(got) == self.host.token
+                    && stream.set_read_timeout(None).is_ok();
+                Ok(admitted.then_some(stream))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(format!("transfer: {e}")),
         }
     }
 
@@ -1161,6 +1165,13 @@ impl Transfer {
                 .and_then(|()| stream.shutdown(std::net::Shutdown::Write))
                 .map_err(|e| format!("transfer: {e}"))
         })
+    }
+}
+
+/// The listener, which has a connection once it is readable.
+impl std::os::fd::AsRawFd for Transfer {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.listener.as_raw_fd()
     }
 }
 
@@ -2985,26 +2996,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         // Scoped access: a client of a socket scoped to the agent kills
         // the agent's child, and is refused the cell of another domain,
         // and a rule with a prefix over 32 (spec `control-plane`).
-        let socket = std::env::temp_dir().join(format!("rhizo-scope-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&socket);
-        let mut scope = Command::new(rhizo)
-            .arg("--state")
-            .arg(&state)
-            .args(["scope", &agent, "--socket"])
-            .arg(&socket)
-            .stdout(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("cannot run {}: {e}", rhizo.display()))?;
+        let id = |s: &str| s.parse::<u32>().unwrap_or(0);
+        let scope = Scope::start(rhizo, &state, id(&agent))?;
         let scoped = (|| -> Result<Vec<Message>> {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut stream = loop {
-                match UnixStream::connect(&socket) {
-                    Ok(s) => break s,
-                    Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-                    Err(e) => return Err(format!("cannot reach {}: {e}", socket.display())),
-                }
-            };
-            let id = |s: &str| s.parse::<u32>().unwrap_or(0);
+            let mut stream = scope.connect()?;
+            scoped_transfers(
+                rhizo,
+                &state,
+                &mut stream,
+                [id(&agent), id(&search), id(&other)],
+                &free_mib,
+            )?;
             let wide = Request::Run(Run {
                 image: b"idle".to_vec(),
                 placement: Placement {
@@ -3030,9 +3032,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             }
             Ok(replies)
         })();
-        let _ = scope.kill();
-        let _ = scope.wait();
-        let _ = std::fs::remove_file(&socket);
+        drop(scope);
         let replies = scoped.map_err(|e| fail(&e, "replies on the scoped socket"))?;
         let refused_because = |m: &Message, error: rhizo_control::Error, why: &str| {
             matches!(m, Message::Failed { error: e, message, .. }
@@ -3076,6 +3076,15 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 .any(|l| l.contains("tree-denied") && l.contains(&widening)),
             "`rhizo audit tail` shows the widening policy refused",
             &format!("a `tree-denied` line with `{widening}`"),
+        )?;
+        // A scoped transfer names where the kernel connected (design D3 of
+        // `scoped-transfers`).
+        let went = format!("save cell {search}, scoped to cell {agent}, to ");
+        let to = out.lines().find_map(|l| l.split_once(&went));
+        must(
+            to.is_some_and(|(_, to)| to.trim().parse::<std::net::SocketAddrV4>().is_ok()),
+            "`rhizo audit tail` shows where a scoped save went, and no token",
+            &format!("`{went}`, an address and a port, and nothing after them"),
         )?;
         let out = ok(&["audit", "tail", "--kind", "scope-denied"])?;
         must(
@@ -4347,6 +4356,236 @@ fn answers_right(turn: &str) -> bool {
         (Some(n), Some(sum)) => n > 0 && sum == (n - 1) * n * (2 * n - 1) / 6,
         _ => false,
     }
+}
+
+/// `rhizo scope` serving one cell's subtree, until it is dropped.
+struct Scope(Child, PathBuf);
+
+impl Scope {
+    fn start(rhizo: &Path, state: &Path, cell: u32) -> Result<Self> {
+        let name = format!("rhizo-scope-{}-{cell}.sock", std::process::id());
+        let socket = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&socket);
+        let child = Command::new(rhizo)
+            .arg("--state")
+            .arg(state)
+            .args(["scope", &cell.to_string(), "--socket"])
+            .arg(&socket)
+            .stdout(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("cannot run {}: {e}", rhizo.display()))?;
+        Ok(Self(child, socket))
+    }
+
+    fn connect(&self) -> Result<UnixStream> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match UnixStream::connect(&self.1) {
+                Ok(s) => return Ok(s),
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                Err(e) => return Err(format!("cannot reach {}: {e}", self.1.display())),
+            }
+        }
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        let _ = std::fs::remove_file(&self.1);
+    }
+}
+
+/// Sends `bytes` on `stream`, descriptor `fd` passed with them.
+fn send_with(stream: &UnixStream, bytes: &[u8], fd: std::os::fd::RawFd) -> Result {
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr().cast_mut().cast(),
+        iov_len: bytes.len(),
+    };
+    let mut control = [0u64; 4];
+    // SAFETY: an all-zero `msghdr` names nothing; the one message built in
+    // `control`, which is aligned and has room for it, holds a descriptor.
+    let sent = unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = libc::CMSG_SPACE(4) as _;
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        (*c).cmsg_level = libc::SOL_SOCKET;
+        (*c).cmsg_type = libc::SCM_RIGHTS;
+        (*c).cmsg_len = libc::CMSG_LEN(4) as _;
+        libc::CMSG_DATA(c).cast::<i32>().write_unaligned(fd);
+        libc::sendmsg(std::os::fd::AsRawFd::as_raw_fd(stream), &msg, 0)
+    };
+    if sent != bytes.len() as isize {
+        return Err(format!("cannot pass a descriptor: sent {sent}"));
+    }
+    Ok(())
+}
+
+/// Spec `control-plane`, "Scoped transfers" and "Minimum transfer rate"
+/// (change `scoped-transfers`): over `stream`, scoped to cell `root`, cell
+/// `child` is saved to a file the client passes, while the address it names
+/// gets no connection; loaded back under `root`, where it can be listed and
+/// killed before it resumes, but not by a client scoped to `other`; and a
+/// load given one byte a second ends as stalled, and leaves the kernel's
+/// memory as it was.
+fn scoped_transfers(
+    rhizo: &Path,
+    state: &Path,
+    stream: &mut UnixStream,
+    [root, child, other]: [u32; 3],
+    free_mib: &dyn Fn() -> Result<f64>,
+) -> Result {
+    use std::os::fd::AsRawFd;
+    let mut next = 100;
+    let mut call = |stream: &mut UnixStream, request: &Request, fd: Option<i32>| {
+        next += 1;
+        match fd {
+            Some(fd) => send_with(stream, &request.encode(next), fd)?,
+            None => stream
+                .write_all(&request.encode(next))
+                .map_err(|e| e.to_string())?,
+        }
+        match read_reply(stream, next)? {
+            Message::Done { body, .. } => Ok(Ok(body)),
+            Message::Failed { message, .. } => {
+                Ok(Err(String::from_utf8_lossy(&message).into_owned()))
+            }
+            other => Err(format!("{request:?}: unexpected reply {other:?}")),
+        }
+    };
+    let own = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.set_nonblocking(true).map(|()| l))
+        .map_err(|e| e.to_string())?;
+    let host = rhizo_control::Host {
+        ip: [10, 0, 2, 2],
+        port: own.local_addr().map_err(|e| e.to_string())?.port(),
+        token: 1,
+    };
+    let path = std::env::temp_dir().join(format!("rhizo-scoped-{}.rhz", std::process::id()));
+    let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    let fail = |what: &str, got: String| Err(format!("scoped to cell {root}: {what}: {got}"));
+
+    if let Err(why) = call(stream, &Request::Suspend(child), None)? {
+        return fail("suspend", why);
+    }
+    let save = Request::Save {
+        cell: child,
+        host,
+        track: false,
+        since: None,
+    };
+    let size = match call(stream, &save, Some(file.as_raw_fd()))? {
+        Ok(Body::Bytes(n)) => n,
+        got => return fail("save to a descriptor", format!("{got:?}")),
+    };
+    let kept = std::fs::metadata(&path).map_or(0, |m| m.len());
+    if kept != size || own.accept().is_ok() {
+        return fail(
+            "a save goes to the descriptor passed, whole, and to no address the client names",
+            format!("{kept} of {size} bytes in the file"),
+        );
+    }
+    if let Err(why) = call(stream, &Request::Resume(child), None)? {
+        return fail("resume", why);
+    }
+
+    let load = |size| Request::Load {
+        size,
+        template: false,
+        host,
+        placement: Placement {
+            parent: root,
+            limits: rhizo_control::Limits {
+                memory: 8 << 20,
+                cpu_ns: u64::MAX,
+                sockets: 0,
+                cells: 0,
+            },
+            ..Placement::root()
+        },
+        bind: Vec::new(),
+        bind_accel: Vec::new(),
+    };
+    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let loaded = match call(stream, &load(size), Some(file.as_raw_fd()))? {
+        Ok(Body::Cell(id)) => id,
+        got => return fail("load from a descriptor", format!("{got:?}")),
+    };
+    let _ = std::fs::remove_file(&path);
+    let stranger = Scope::start(rhizo, state, other)?;
+    let mut outside = stranger.connect()?;
+    let save = Request::Save {
+        cell: loaded,
+        host,
+        track: false,
+        since: None,
+    };
+    let (mut from, into) = std::io::pipe().map_err(|e| e.to_string())?;
+    if call(&mut outside, &save, Some(into.as_raw_fd()))?.is_ok() {
+        return fail("another subtree's client saved", format!("cell {loaded}"));
+    }
+    drop(into);
+    // Its end comes once `rhizo scope` let go of the descriptor.
+    if from.read(&mut [0]).map_err(|e| e.to_string())? > 0 {
+        return fail("a refused save gave bytes", format!("cell {loaded}"));
+    }
+    let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    let again = call(stream, &save, Some(file.as_raw_fd()))?;
+    let _ = std::fs::remove_file(&path);
+    if let Err(why) = again {
+        return fail("save of the loaded cell", why);
+    }
+    for request in [Request::Resume(loaded), Request::Kill(loaded)] {
+        if call(&mut outside, &request, None)?.is_ok() {
+            return fail(
+                "another subtree's client reached the loaded cell",
+                format!("{request:?}"),
+            );
+        }
+    }
+    for (stream, seen) in [(&mut *stream, true), (&mut outside, false)] {
+        match call(stream, &Request::List, None)? {
+            Ok(Body::List(rows)) if rows.iter().any(|c| c.id == loaded) == seen => {}
+            got => {
+                return fail(
+                    "only its own subtree lists the loaded cell",
+                    format!("{got:?}"),
+                );
+            }
+        }
+    }
+    for request in [Request::Resume(loaded), Request::Kill(loaded)] {
+        if let Err(why) = call(stream, &request, None)? {
+            return fail(&format!("{request:?} of the loaded cell"), why);
+        }
+    }
+
+    let (from, mut into) = std::io::pipe().map_err(|e| e.to_string())?;
+    let fed = thread::spawn(move || {
+        while into.write_all(&[0]).is_ok() {
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
+    let (before, t0) = (free_mib()?, Instant::now());
+    let slow = call(stream, &load(1 << 20), Some(from.as_raw_fd()))?;
+    drop(from);
+    let _ = fed.join();
+    let took = t0.elapsed();
+    if !matches!(&slow, Err(why) if why.contains("stalled")) || took > Duration::from_secs(20) {
+        return fail(
+            "a load of a byte a second ends as stalled within 20 s",
+            format!("{slow:?} after {took:?}"),
+        );
+    }
+    let kept = before - free_mib()?;
+    if kept > 0.25 {
+        return fail("a stalled load keeps memory", format!("{kept:.1} MiB"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

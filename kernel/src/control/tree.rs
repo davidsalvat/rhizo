@@ -418,8 +418,19 @@ impl Server {
         Ok(Body::None)
     }
 
-    /// Whether host cell `id` is `root` (a kernel cell) or below it.
+    /// Whether host cell `id` is `root` (a kernel cell) or below it: a
+    /// loaded cell that waits for its place in the tree is where the parent
+    /// it will take is (design D4 of `scoped-transfers`).
     fn inside(&self, root: u32, id: u32) -> bool {
+        let waits = self
+            .cells
+            .iter()
+            .find(|e| e.id == id && matches!(e.place, Place::Suspended(_)))
+            .and_then(|e| e.pending.as_ref()?.placement.as_ref());
+        if let Some(placement) = waits {
+            // Loaded before the cell, so never the cell itself.
+            return self.inside(root, placement.parent);
+        }
         self.node_of(id)
             .is_ok_and(|c| c == root || self.host.tree().is_ancestor(root, c))
     }
@@ -433,13 +444,24 @@ impl Server {
     pub(super) fn scoped(&mut self, id: u32, root: u32, request: Request) -> Outcome {
         let top = self.node_of(root)?;
         let (name, target) = super::about(&request);
+        // Where a transfer goes, never its token.
+        let to = match &request {
+            Request::Save { host, .. }
+            | Request::SaveTree { host, .. }
+            | Request::SaveViews { host, .. }
+            | Request::Load { host, .. } => {
+                let [a, b, c, d] = host.ip;
+                format!(", to {a}.{b}.{c}.{d}:{}", host.port)
+            }
+            _ => String::new(),
+        };
         match self.within(top, root, &request) {
             Ok(None) => {
                 audit::record(
                     Kind::Scoped,
                     top,
                     0,
-                    format!("{name} cell {target}, scoped to cell {root}").as_bytes(),
+                    format!("{name} cell {target}, scoped to cell {root}{to}").as_bytes(),
                 );
                 self.execute(id, request)
             }

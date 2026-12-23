@@ -4,48 +4,46 @@
 //! client gets its own connection to the VM's server, and every request it
 //! sends goes on as `scoped {N, request}`: the kernel refuses any whose
 //! target is outside the subtree, that moves a cell out of it, or that
-//! widens a policy or a limit. Replies come back as they are.
+//! widens a policy or a limit. Replies come back as they are. A `save` or
+//! a `load` goes on with an address of the relay's own in place of the
+//! client's, and its bytes through a descriptor the client passes
+//! ([`transfer`]).
+
+mod transfer;
 
 use crate::client::upgrade;
 use crate::state::{Dir, Info};
-use rhizo_control::{Decoder, Error, Frame, Item, Message, PREVIOUS, Request, VERSION};
+use rhizo_control::{
+    Decoder, Error, Frame, Item, Message, PREVIOUS, Request, VERSION, encode_frame_as,
+};
+use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+use transfer::Running;
+use xtask::vmm::Vmm;
 
-/// What to do with a client's frame: send these bytes on to the VM, or
-/// back to the client (a refusal).
-#[derive(Debug, PartialEq, Eq)]
-pub enum Wrapped {
-    On(Vec<u8>),
-    Back(Vec<u8>),
+/// The client's frame `request` as one scoped to host cell `root`'s
+/// subtree, or its refusal. Its identifier stays: the client's connection
+/// to the server is its own.
+fn wrap(frame: &Frame, request: Request, root: u32) -> Result<Vec<u8>, Error> {
+    // A scoped request inside is the kernel's to refuse (never nested).
+    Request::Scoped {
+        root,
+        request: Box::new(request),
+    }
+    .encode_as(frame.version, frame.id)
 }
 
-/// The client's frame as a request scoped to host cell `root`'s subtree.
-/// Its identifier stays: the client's connection to the server is its own.
-pub fn wrap(frame: &Frame, root: u32) -> Wrapped {
-    let refuse = |error: Error| {
-        Wrapped::Back(
-            Message::Failed {
-                ns: 0,
-                error,
-                message: Vec::new(),
-            }
-            .encode(frame.id),
-        )
-    };
-    let scoped = Request::decode(frame).and_then(|request| {
-        // A scoped request inside is the kernel's to refuse (never nested).
-        Request::Scoped {
-            root,
-            request: Box::new(request),
-        }
-        .encode_as(frame.version, frame.id)
-    });
-    match scoped {
-        Ok(bytes) => Wrapped::On(bytes),
-        Err(error) => refuse(error),
+fn refusal(error: Error, why: &str) -> Message {
+    Message::Failed {
+        ns: 0,
+        error,
+        message: why.as_bytes().to_vec(),
     }
 }
 
@@ -56,6 +54,7 @@ pub fn serve(dir: &Dir, root: u32, socket: &Path) -> Result<(), String> {
         Some(VERSION | PREVIOUS) => {}
         other => return Err(upgrade(other.unwrap_or(3))),
     }
+    let vmm = Vmm::parse(&info.vmm)?;
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket)
         .map_err(|e| format!("cannot listen on {}: {e}", socket.display()))?;
@@ -64,124 +63,148 @@ pub fn serve(dir: &Dir, root: u32, socket: &Path) -> Result<(), String> {
         socket.display()
     );
     let server = dir.socket();
+    let slots = Arc::new(AtomicUsize::new(0));
     for client in listener.incoming().flatten() {
-        let server = server.clone();
+        let (server, slots) = (server.clone(), Arc::clone(&slots));
         thread::spawn(move || {
             if let Ok(vm) = UnixStream::connect(&server) {
-                relay(client, vm, root);
+                relay(&client, &vm, root, vmm, &slots);
             }
         });
     }
     Ok(())
 }
 
-/// Relays one client: its requests scoped, the replies as they are.
-fn relay(client: UnixStream, vm: UnixStream, root: u32) {
-    let (Ok(mut back), Ok(mut replies)) = (client.try_clone(), vm.try_clone()) else {
+/// What the two threads of a client share.
+struct Client {
+    /// Written one whole frame at a time.
+    back: Mutex<UnixStream>,
+    /// Its transfers under way, by their requests' identifiers.
+    running: Mutex<HashMap<u32, Running>>,
+}
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Relays one client: its requests scoped, the replies as they are, until
+/// it or the VM is gone.
+fn relay(client: &UnixStream, vm: &UnixStream, root: u32, vmm: Vmm, slots: &Arc<AtomicUsize>) {
+    let (Ok(back), Ok(replies)) = (client.try_clone(), vm.try_clone()) else {
         return;
     };
-    let mut to_client = match client.try_clone() {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    thread::spawn(move || {
-        let _ = std::io::copy(&mut replies, &mut to_client);
+    let shared = Arc::new(Client {
+        back: Mutex::new(back),
+        running: Mutex::default(),
     });
-    let (mut from, mut to_vm) = (client, vm);
-    let mut decoder = Decoder::any_version();
-    let mut buf = [0u8; 4096];
-    while let Ok(n) = from.read(&mut buf) {
-        if n == 0 {
-            break;
-        }
-        for &byte in &buf[..n] {
-            let wrapped = match decoder.push(byte) {
-                Some(Item::Frame(frame)) => wrap(&frame, root),
-                Some(Item::Bad { id, error }) => Wrapped::Back(
-                    Message::Failed {
-                        ns: 0,
-                        error,
-                        message: Vec::new(),
-                    }
-                    .encode(id),
-                ),
-                Some(Item::Text(_)) | None => continue,
-            };
-            let sent = match wrapped {
-                Wrapped::On(bytes) => to_vm.write_all(&bytes),
-                Wrapped::Back(bytes) => back.write_all(&bytes),
-            };
-            if sent.is_err() {
-                return;
+    let to_client = Arc::clone(&shared);
+    thread::spawn(move || {
+        let _ = to_client.replies(replies);
+        // The VM is gone, or the client: neither waits for the other, and
+        // no transfer goes on.
+        let _ = lock(&to_client.back).shutdown(std::net::Shutdown::Both);
+        lock(&to_client.running).clear();
+    });
+    let _ = shared.requests(client, vm, root, vmm, slots);
+    let _ = vm.shutdown(std::net::Shutdown::Both);
+}
+
+impl Client {
+    /// Sends the client's requests on, until it sends no more.
+    fn requests(
+        &self,
+        client: &UnixStream,
+        mut vm: &UnixStream,
+        root: u32,
+        vmm: Vmm,
+        slots: &Arc<AtomicUsize>,
+    ) -> std::io::Result<()> {
+        let mut decoder = Decoder::any_version();
+        let mut buf = [0u8; 4096];
+        // The descriptor of the next request that transfers: at most one
+        // waits, so a client cannot fill the relay's table.
+        let mut passed: Option<OwnedFd> = None;
+        loop {
+            let (n, fds) = transfer::receive(client, &mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            for fd in fds {
+                if passed.replace(fd).is_some() {
+                    return self.answer(0, &refusal(Error::Invalid, "two descriptors at once"));
+                }
+            }
+            for &byte in &buf[..n] {
+                let (id, scoped) = match decoder.push(byte) {
+                    Some(Item::Frame(frame)) => (
+                        frame.id,
+                        self.scoped(&frame, root, |size| {
+                            let none = "a save or a load over a scoped socket takes a \
+                                        descriptor passed with it (SCM_RIGHTS)";
+                            let fd = passed.take().ok_or((Error::Invalid, none.into()))?;
+                            transfer::start(vmm, client, fd, size, slots)
+                        }),
+                    ),
+                    Some(Item::Bad { id, error }) => (id, Err(refusal(error, ""))),
+                    Some(Item::Text(_)) | None => continue,
+                };
+                match scoped {
+                    Ok(bytes) => vm.write_all(&bytes)?,
+                    Err(refusal) => self.answer(id, &refusal)?,
+                }
             }
         }
     }
-    let _ = to_vm.shutdown(std::net::Shutdown::Both);
+
+    /// The request of `frame`, scoped to `root`, to send on; one that
+    /// transfers names the listener `start` opened for it.
+    fn scoped(
+        &self,
+        frame: &Frame,
+        root: u32,
+        start: impl FnOnce(Option<u64>) -> Result<(rhizo_control::Host, Running), (Error, String)>,
+    ) -> Result<Vec<u8>, Message> {
+        let mut request = Request::decode(frame).map_err(|e| refusal(e, ""))?;
+        if let Some((host, size)) = transfer::endpoint(&mut request) {
+            let (own, running) = start(size).map_err(|(error, why)| refusal(error, &why))?;
+            *host = own;
+            lock(&self.running).insert(frame.id, running);
+        }
+        wrap(frame, request, root).map_err(|e| {
+            lock(&self.running).remove(&frame.id);
+            refusal(e, "")
+        })
+    }
+
+    fn answer(&self, id: u32, message: &Message) -> std::io::Result<()> {
+        lock(&self.back).write_all(&message.encode(id))
+    }
+
+    /// Copies the kernel's frames to the client until either is gone. The
+    /// reply to a transfer ends it, and gives way to what went wrong with
+    /// the client's descriptor.
+    fn replies(&self, mut from: UnixStream) -> std::io::Result<()> {
+        let mut decoder = Decoder::any_version();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = from.read(&mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            for &byte in &buf[..n] {
+                let Some(Item::Frame(f)) = decoder.push(byte) else {
+                    continue;
+                };
+                let running = lock(&self.running).remove(&f.id);
+                match running.and_then(|r| r.failure()) {
+                    Some(why) => self.answer(f.id, &refusal(Error::Failed, &why))?,
+                    None => lock(&self.back)
+                        .write_all(&encode_frame_as(f.version, f.kind, f.id, &f.payload))?,
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn frame(bytes: &[u8]) -> Frame {
-        let mut d = Decoder::any_version();
-        bytes
-            .iter()
-            .find_map(|&b| match d.push(b) {
-                Some(Item::Frame(f)) => Some(f),
-                _ => None,
-            })
-            .expect("a frame")
-    }
-
-    /// Every request goes on scoped to the subtree, under the client's
-    /// identifier; what is not a request comes back refused; a scoped one
-    /// goes on nested, for the kernel to refuse.
-    #[test]
-    fn requests_go_on_scoped() {
-        let Wrapped::On(bytes) = wrap(&frame(&Request::KillTree(9).encode(7)), 3) else {
-            panic!("not sent on");
-        };
-        let on = frame(&bytes);
-        assert_eq!(on.id, 7);
-        assert_eq!(
-            Request::decode(&on),
-            Ok(Request::Scoped {
-                root: 3,
-                request: Box::new(Request::KillTree(9))
-            })
-        );
-        // A version-5 client's request is scoped too, in its version.
-        let v6 = Request::Kill(9).encode_as(PREVIOUS, 8).unwrap();
-        let Wrapped::On(bytes) = wrap(&frame(&v6), 3) else {
-            panic!("not sent on");
-        };
-        assert_eq!(frame(&bytes).version, PREVIOUS);
-        assert!(matches!(
-            Request::decode(&frame(&bytes)),
-            Ok(Request::Scoped { root: 3, .. })
-        ));
-        // A reply is no request.
-        let reply = Message::Hello { version: 4 }.encode(5);
-        let Wrapped::Back(bytes) = wrap(&frame(&reply), 3) else {
-            panic!("sent on");
-        };
-        assert!(matches!(
-            Message::decode(&frame(&bytes)),
-            Ok(Message::Failed {
-                error: Error::UnknownKind,
-                ..
-            })
-        ));
-        // Nested: the kernel refuses it when it reads it.
-        let nested = Request::Scoped {
-            root: 9,
-            request: Box::new(Request::List),
-        }
-        .encode(6);
-        let Wrapped::On(bytes) = wrap(&frame(&nested), 3) else {
-            panic!("a client's scoped request was not sent on");
-        };
-        assert_eq!(Request::decode(&frame(&bytes)), Err(Error::Malformed));
-    }
-}
+mod tests;
