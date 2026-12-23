@@ -64,7 +64,15 @@ of a cell's records add up to its denials only while there was room.
 denial. Beyond that the oldest fold leaves early, as now. So more than twelve
 cells, one owner's say, can still fill the cells' half and have the denials of
 other cells dropped: counted, without a name. Only the host's own records are
-safe from them. Memory: 15 KiB for the folds instead of 2, taken once at the
+safe from them.
+
+**Known limit: who holds a scoped socket counts as the host.** Its requests
+(`scoped`, and the `created`, `moved` or `limits` they bring) come from the host,
+so their records may fill the whole ring, though the program that holds the
+socket may be one the operator trusts less. The kernel sends its records out
+after each batch of requests it reads, so such a program can displace what is
+recorded in the same batch as its own: counted as dropped, without a name.
+ Memory: 15 KiB for the folds instead of 2, taken once at the
 first denial.
 
 ## D4. Cost

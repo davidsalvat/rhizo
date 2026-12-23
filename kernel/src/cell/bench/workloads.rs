@@ -410,6 +410,48 @@ pub(super) fn density() -> (u64, u64) {
     (idle, suspended)
 }
 
+/// Memory given back to the host (design D8 of `park-idle-cells`): every
+/// free block reported first, then 1000 forks of a template of `idle`,
+/// each run into its sleep, then a mark
+/// (`returned-live`, the host reads the VMM's memory), then every fork
+/// killed and every free block reported (`balloon::report`), then a mark
+/// (`returned-after`). Returns the bytes the forks took in the VM, or
+/// `None` without a balloon device.
+pub(super) fn returned(out: &mut impl core::fmt::Write) -> Option<u64> {
+    const N: usize = 1000;
+    if !crate::balloon::present() {
+        return None;
+    }
+    let image = test_image("idle");
+    let mut host = Host::new();
+    let template = host.spawn(image, &[b"idle"], true, false).expect("spawn");
+    while host.output(template) != Some(b"idle\n") {
+        host.step();
+    }
+    assert!(host.freeze(template));
+    // What earlier benchmarks freed goes back now: only what the forks
+    // take is between the marks.
+    crate::balloon::report();
+    let before = memory::free_bytes();
+    let ids: Vec<u32> = (0..N)
+        .map(|_| {
+            host.spawn_from_template(template, false, false)
+                .expect("fork")
+        })
+        .collect();
+    for _ in 0..N {
+        host.step(); // each child runs into its sleep
+    }
+    let touched = before - memory::free_bytes();
+    super::compare::mark(out, "returned-live");
+    for id in ids {
+        host.kill(id);
+    }
+    crate::balloon::report();
+    super::compare::mark(out, "returned-after");
+    Some(touched)
+}
+
 /// What [`modules`] measured (task 5.1 of `add-cell-modules`, design D8).
 pub(super) struct ModuleFigures {
     /// Robust figures of an add to its first reply: `python`, `numpy`.
