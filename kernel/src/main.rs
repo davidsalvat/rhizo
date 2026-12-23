@@ -20,6 +20,8 @@ mod cell;
 mod control;
 #[cfg(feature = "cells")]
 mod cost;
+#[cfg(feature = "cells")]
+mod disk;
 mod heap;
 mod memory;
 #[cfg(feature = "cells")]

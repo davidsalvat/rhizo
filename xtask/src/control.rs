@@ -375,8 +375,13 @@ impl Vm {
         }
         opts.vsock = vsock;
         let scratch = crate::tools::dir()?;
-        let mut cmd: Command =
-            vmm::command(vmm, &Guest::Rhizo(kernel.to_path_buf()), &opts, &scratch)?;
+        let mut cmd: Command = vmm::command(
+            vmm,
+            &Guest::Rhizo(kernel.to_path_buf()),
+            &opts,
+            None,
+            &scratch,
+        )?;
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(stderr);

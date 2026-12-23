@@ -476,12 +476,44 @@ pub fn parse_ready_cycles(output: &str) -> Option<u64> {
     value.split_whitespace().next()?.parse().ok()
 }
 
-/// Builds the command that launches `guest` on `vmm`.
-pub fn command(vmm: Vmm, guest: &Guest, opts: &RunOptions, scratch: &Path) -> Result<Command> {
+/// An empty disk for one VM (design D3 of `add-volumes`), a sparse file
+/// removed with it.
+struct Disk(PathBuf);
+
+impl Disk {
+    const BYTES: u64 = 64 << 20;
+
+    fn create(scratch: &Path) -> Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = scratch.join(format!("disk-{}-{n}.img", std::process::id()));
+        let disk = Disk(path);
+        fs::File::create(&disk.0)
+            .and_then(|f| f.set_len(Self::BYTES))
+            .map_err(|e| format!("cannot create {}: {e}", disk.0.display()))?;
+        Ok(disk)
+    }
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Builds the command that launches `guest` on `vmm`, with the raw image
+/// `disk` as its disk, if any.
+pub fn command(
+    vmm: Vmm,
+    guest: &Guest,
+    opts: &RunOptions,
+    disk: Option<&Path>,
+    scratch: &Path,
+) -> Result<Command> {
     match vmm {
-        Vmm::QemuVirt | Vmm::QemuMicrovm | Vmm::QemuQ35 => Ok(qemu_command(vmm, guest, opts)),
-        Vmm::Firecracker => firecracker_command(guest, opts, scratch),
-        Vmm::CloudHypervisor => cloud_hypervisor_command(guest, opts),
+        Vmm::QemuVirt | Vmm::QemuMicrovm | Vmm::QemuQ35 => Ok(qemu_command(vmm, guest, opts, disk)),
+        Vmm::Firecracker => firecracker_command(guest, opts, disk, scratch),
+        Vmm::CloudHypervisor => cloud_hypervisor_command(guest, opts, disk),
     }
 }
 
@@ -502,7 +534,7 @@ pub(crate) fn linux_cmdline(vmm: Vmm) -> &'static str {
     }
 }
 
-fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions) -> Command {
+fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions, disk: Option<&Path>) -> Command {
     let kvm = opts.accel.uses_kvm();
     let mut cmd = Command::new(arch::current().qemu());
     // The microvm option ROM must stay enabled: it implements PVH boot for
@@ -577,6 +609,9 @@ fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions) -> Command {
             }
             qemu_vsock(&mut cmd, vmm, opts);
             qemu_balloon(&mut cmd, vmm, opts);
+            if let Some(disk) = disk {
+                qemu_disk(&mut cmd, vmm, opts, disk);
+            }
             if let Some(bench) = opts.bench {
                 args += &bench.cmdline(vmm);
             }
@@ -630,10 +665,31 @@ fn qemu_balloon(cmd: &mut Command, vmm: Vmm, opts: &RunOptions) {
     }
 }
 
-fn firecracker_command(guest: &Guest, opts: &RunOptions, scratch: &Path) -> Result<Command> {
+/// `disk` as a modern virtio disk whose flushes reach the host's file, on
+/// the transport the network card has.
+fn qemu_disk(cmd: &mut Command, vmm: Vmm, opts: &RunOptions, disk: &Path) {
+    let drive = format!(
+        "file={},if=none,id=d0,format=raw,cache=writeback",
+        disk.display()
+    );
+    cmd.args(["-drive", &drive]);
+    if vmm == Vmm::QemuQ35 || (vmm == Vmm::QemuVirt && opts.pci_card) {
+        cmd.args(["-device", "virtio-blk-pci,drive=d0,disable-legacy=on"]);
+    } else {
+        cmd.args(["-device", "virtio-blk-device,drive=d0"])
+            .args(["-global", "virtio-mmio.force-legacy=false"]);
+    }
+}
+
+fn firecracker_command(
+    guest: &Guest,
+    opts: &RunOptions,
+    disk: Option<&Path>,
+    scratch: &Path,
+) -> Result<Command> {
     let binary = tools::firecracker()?;
     let path = scratch.join(format!("firecracker-{}.json", std::process::id()));
-    fs::write(&path, firecracker_config(guest, opts))
+    fs::write(&path, firecracker_config(guest, opts, disk))
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     let mut cmd = Command::new(binary);
     cmd.arg("--no-api")
@@ -644,7 +700,7 @@ fn firecracker_command(guest: &Guest, opts: &RunOptions, scratch: &Path) -> Resu
 }
 
 /// Firecracker's configuration file for `guest`.
-fn firecracker_config(guest: &Guest, opts: &RunOptions) -> String {
+fn firecracker_config(guest: &Guest, opts: &RunOptions, disk: Option<&Path>) -> String {
     let (kernel, initrd, mut args) = match guest {
         Guest::Rhizo(kernel) => (
             kernel.clone(),
@@ -692,9 +748,17 @@ fn firecracker_config(guest: &Guest, opts: &RunOptions) -> String {
     } else {
         ""
     };
+    // Without `Writeback` the device takes no flush.
+    let drive = disk.map_or(String::new(), |disk| {
+        format!(
+            "{{\"drive_id\": \"disk\", \"path_on_host\": {:?}, \"is_root_device\": false, \
+             \"is_read_only\": false, \"cache_type\": \"Writeback\"}}",
+            disk.display().to_string()
+        )
+    });
     format!(
         "{{\"boot-source\": {{\"kernel_image_path\": {:?}, \"boot_args\": {:?}{initrd_json}}}, \
-         \"drives\": [], \"network-interfaces\": [{interfaces}], \
+         \"drives\": [{drive}], \"network-interfaces\": [{interfaces}], \
          \"machine-config\": {{\"vcpu_count\": {}, \"mem_size_mib\": {}}}{vsock}{balloon}}}",
         kernel.display().to_string(),
         args,
@@ -703,14 +767,18 @@ fn firecracker_config(guest: &Guest, opts: &RunOptions) -> String {
     )
 }
 
-fn cloud_hypervisor_command(guest: &Guest, opts: &RunOptions) -> Result<Command> {
+fn cloud_hypervisor_command(
+    guest: &Guest,
+    opts: &RunOptions,
+    disk: Option<&Path>,
+) -> Result<Command> {
     let mut cmd = Command::new(tools::cloud_hypervisor()?);
-    cloud_hypervisor_args(&mut cmd, guest, opts);
+    cloud_hypervisor_args(&mut cmd, guest, opts, disk);
     Ok(cmd)
 }
 
 /// Cloud Hypervisor's arguments for `guest`.
-fn cloud_hypervisor_args(cmd: &mut Command, guest: &Guest, opts: &RunOptions) {
+fn cloud_hypervisor_args(cmd: &mut Command, guest: &Guest, opts: &RunOptions, disk: Option<&Path>) {
     cmd.args(["--cpus", &format!("boot={}", opts.cpus)])
         .args(["--memory", &format!("size={}M", opts.memory_mib)])
         .args(["--console", "off"]);
@@ -738,6 +806,11 @@ fn cloud_hypervisor_args(cmd: &mut Command, guest: &Guest, opts: &RunOptions) {
             // As on QEMU (`qemu_balloon`).
             if opts.network {
                 cmd.args(["--balloon", "size=0,free_page_reporting=on"]);
+            }
+            // An image whose type it guesses keeps its first sector read-only.
+            if let Some(disk) = disk {
+                let disk = format!("path={},image_type=raw", disk.display());
+                cmd.args(["--disk", &disk]);
             }
             if let Some(bench) = opts.bench {
                 args += &bench.cmdline(Vmm::CloudHypervisor);
@@ -768,7 +841,12 @@ pub fn run(vmm: Vmm, guest: &Guest, opts: RunOptions) -> Result<VmRun> {
         return Err(format!("{} is not available: {reason}", vmm.id()));
     }
     let scratch = tools::dir()?;
-    let mut cmd = command(vmm, guest, &opts, &scratch)?;
+    // As the balloon device, for in-kernel tests and cell benchmarks.
+    let disk = (opts.network && opts.bench.is_none() && matches!(guest, Guest::Rhizo(_)))
+        .then(|| Disk::create(&scratch))
+        .transpose()?;
+    let disk = disk.as_ref().map(|d| d.0.as_path());
+    let mut cmd = command(vmm, guest, &opts, disk, &scratch)?;
     cmd.stdin(if opts.gdb {
         Stdio::inherit()
     } else {
@@ -1036,7 +1114,7 @@ mod tests {
         assert!(matches!(a, Vsock::Unix { .. }) && matches!(b, Vsock::Unix { .. }));
         assert_ne!(a.cid(), b.cid(), "each VM its own");
         assert!(a.cid() > 2, "0 to 2 are reserved");
-        let config = firecracker_config(&guest, &control_options(Some(a)));
+        let config = firecracker_config(&guest, &control_options(Some(a)), None);
         let expected = format!(
             "\"vsock\": {{\"guest_cid\": {}, \"uds_path\": {:?}}}",
             a.cid(),
@@ -1044,11 +1122,11 @@ mod tests {
         );
         assert!(config.contains(&expected), "{config}");
         let mut cmd = Command::new("cloud-hypervisor");
-        cloud_hypervisor_args(&mut cmd, &guest, &control_options(Some(b)));
+        cloud_hypervisor_args(&mut cmd, &guest, &control_options(Some(b)), None);
         let args = args_of(&cmd);
         let expected = format!("--vsock cid={},socket={}", b.cid(), b.socket().display());
         assert!(args.contains(&expected), "{args}");
-        assert!(!firecracker_config(&guest, &control_options(None)).contains("vsock"));
+        assert!(!firecracker_config(&guest, &control_options(None), None).contains("vsock"));
     }
 
     #[test]
@@ -1075,11 +1153,51 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_takes_flushes_and_writes_everywhere_on_every_vmm() {
+        let guest = Guest::Rhizo(PathBuf::from("/k"));
+        let opts = control_options(None);
+        let qemu = |vmm, pci_card, disk| {
+            let opts = RunOptions { pci_card, ..opts };
+            args_of(&qemu_command(vmm, &guest, &opts, disk))
+        };
+        let disk = Some(Path::new("/d"));
+        let drive = "-drive file=/d,if=none,id=d0,format=raw,cache=writeback";
+        for (vmm, pci_card, device) in [
+            (Vmm::QemuVirt, false, "virtio-blk-device,drive=d0"),
+            (Vmm::QemuMicrovm, false, "virtio-blk-device,drive=d0"),
+            (
+                Vmm::QemuVirt,
+                true,
+                "virtio-blk-pci,drive=d0,disable-legacy=on",
+            ),
+            (
+                Vmm::QemuQ35,
+                false,
+                "virtio-blk-pci,drive=d0,disable-legacy=on",
+            ),
+        ] {
+            let args = qemu(vmm, pci_card, disk);
+            assert!(
+                args.contains(&format!("{drive} -device {device}")),
+                "{args}"
+            );
+            assert!(!qemu(vmm, pci_card, None).contains("virtio-blk"));
+        }
+        let config = firecracker_config(&guest, &opts, disk);
+        assert!(config.contains("\"path_on_host\": \"/d\""), "{config}");
+        assert!(config.contains("\"cache_type\": \"Writeback\""), "{config}");
+        assert!(firecracker_config(&guest, &opts, None).contains("\"drives\": []"));
+        let mut cmd = Command::new("cloud-hypervisor");
+        cloud_hypervisor_args(&mut cmd, &guest, &opts, disk);
+        assert!(args_of(&cmd).contains("--disk path=/d,image_type=raw"));
+    }
+
+    #[test]
     fn control_kernels_on_qemu_get_vhost_vsock() {
         let guest = Guest::Rhizo(PathBuf::from("/k"));
         let opts = control_options(Some(Vsock::Vhost { cid: 77 }));
         let scratch = Path::new("/tmp");
-        let args = |vmm| args_of(&command(vmm, &guest, &opts, scratch).unwrap());
+        let args = |vmm| args_of(&command(vmm, &guest, &opts, None, scratch).unwrap());
         let microvm = args(Vmm::QemuMicrovm);
         assert!(microvm.contains("-device vhost-vsock-device,guest-cid=77"));
         assert!(
@@ -1090,7 +1208,7 @@ mod tests {
         assert!(args(Vmm::QemuQ35).contains("-device vhost-vsock-pci,guest-cid=77"));
         assert!(args(Vmm::QemuVirt).contains("-device vhost-vsock-device,guest-cid=77"));
         let none =
-            args_of(&command(Vmm::QemuQ35, &guest, &control_options(None), scratch).unwrap());
+            args_of(&command(Vmm::QemuQ35, &guest, &control_options(None), None, scratch).unwrap());
         assert!(!none.contains("vsock"));
     }
 
