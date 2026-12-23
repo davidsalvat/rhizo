@@ -178,7 +178,7 @@ impl Host {
     /// to get it with its tables ([`post_kept`]), or end as a fault if
     /// they still do not fit, as it would at its deadline.
     fn post_notice(&mut self, notice: Notice) -> Posted {
-        if self.suspended.contains(&notice.target) {
+        if self.is_suspended(notice.target) {
             return match self.held_signals.hold(notice) {
                 true => Posted::Held,
                 false => Posted::Dropped,

@@ -203,6 +203,9 @@ struct Session {
     /// coordinator), while its cell's memory quota holds them: `None` once
     /// it could not.
     tokens: Option<Vec<u32>>,
+    /// How many of them came before the turn in flight: all it leaves if
+    /// it fails (design D5 of `broker-provider-calls`).
+    before: Option<usize>,
     /// The cell whose kernel memory counts them, and the bytes it counts
     /// (counted when the cell sends a turn).
     cell: u32,
@@ -240,6 +243,7 @@ impl Session {
             fork: None,
             append: None,
             tokens: Some(Vec::new()),
+            before: None,
             cell,
             counted: 0,
             hold: false,
@@ -264,6 +268,13 @@ impl Session {
     fn keep(&mut self, tokens: &[u32]) {
         if let Some(t) = &mut self.tokens {
             t.extend_from_slice(tokens);
+        }
+    }
+
+    /// The turn in flight failed: its tokens go.
+    fn undo(&mut self) {
+        if let (Some(n), Some(t)) = (self.before.take(), &mut self.tokens) {
+            t.truncate(n);
         }
     }
 }
@@ -322,7 +333,7 @@ fn errno(f: Failure) -> u32 {
         Failure::NoModel => ENOENT,
         Failure::OutOfMemory => ENOMEM,
         Failure::Refused => EINVAL,
-        Failure::NoSession | Failure::DeviceLost => EIO,
+        Failure::NoSession | Failure::DeviceLost | Failure::Unavailable => EIO,
     }
 }
 
@@ -352,6 +363,7 @@ impl Link {
             append: s.append,
             // Its cell counts them at its first turn.
             tokens: s.tokens.clone(),
+            before: s.before,
             ..Session::new(to, s.cell, s.domain, s.model, s.grant)
         };
         let Some(session) = s.broker else {
@@ -433,26 +445,25 @@ impl Link {
                         continue;
                     }
                     s.busy = true;
-                    if !turn.tokens.is_empty() {
-                        s.keep(&turn.tokens);
-                        let tokens = turn.tokens;
-                        let append = Request::Append { session, tokens };
-                        let sent = if turn.max == 0 {
-                            Sent::Append
-                        } else {
-                            Sent::Turn
-                        };
-                        sends.push((sent, s.domain, s.end, append));
-                    }
-                    if turn.max > 0 {
+                    s.before = s.tokens.as_ref().map(Vec::len);
+                    s.keep(&turn.tokens);
+                    let tokens = turn.tokens;
+                    let (sent, request) = if turn.max == 0 {
+                        (Sent::Append, Request::Append { session, tokens })
+                    } else {
                         let params = Params {
                             max: turn.max,
                             temperature: 0,
                             seed: 0,
                         };
-                        let generate = Request::Generate { session, params };
-                        sends.push((Sent::Turn, s.domain, s.end, generate));
-                    }
+                        let generate = Request::Generate {
+                            session,
+                            tokens,
+                            params,
+                        };
+                        (Sent::Turn, generate)
+                    };
+                    sends.push((sent, s.domain, s.end, request));
                 }
             }
         }
@@ -486,6 +497,7 @@ impl Link {
         for s in &mut self.sessions {
             // An opening session's turn is still queued.
             if s.busy {
+                s.undo();
                 let _ = net.answer_turn(s.end, &Answer::Failed(errno).encode());
             }
             for _ in s.turns.drain(..) {
@@ -551,7 +563,9 @@ impl Link {
             } => {
                 s.keep(tokens);
                 let _ = net.answer_turn(end, &Answer::Tokens(tokens.clone()).encode());
-                s.busy &= !done;
+                if done {
+                    (s.busy, s.before) = (false, None);
+                }
             }
             Reply::Charge { mem, .. } => {
                 s.held = mem;
@@ -562,7 +576,7 @@ impl Link {
                     s.imported += n;
                 } else if s.append == Some(id) {
                     let _ = net.answer_turn(end, &Answer::Tokens(Vec::new()).encode());
-                    (s.busy, s.append) = (false, None);
+                    (s.busy, s.append, s.before) = (false, None, None);
                 }
             }
             Reply::Exported {
@@ -597,12 +611,9 @@ impl Link {
                     s.restore.clear();
                     s.refill = false;
                 } else if s.busy {
+                    s.undo();
                     let _ = net.answer_turn(end, &Answer::Failed(e).encode());
                     (s.busy, s.append) = (false, None);
-                    // The rest of the turn's requests fail with it, not
-                    // the fork that makes the session.
-                    let fork = s.fork;
-                    self.waiting.retain(|w| w.1 != end || Some(w.0) == fork);
                 }
                 if failure == Failure::DeviceLost || failure == Failure::NoSession {
                     s.broker = None; // a later turn opens a new session
@@ -1362,12 +1373,14 @@ impl Host {
                         None => Vec::new(),
                     };
                     if let Some(tokens) = &s.tokens {
+                        // Without the turn in flight, answered as failed.
+                        let tokens = &tokens[..s.before.unwrap_or(tokens.len())];
                         let (turns, answers) = queues(net, s);
                         saved.push(Saved {
                             end: s.end,
                             grant: s.grant,
                             model: s.model,
-                            tokens: tokens.clone(),
+                            tokens: tokens.to_vec(),
                             blocks,
                             turns,
                             answers,
@@ -1507,8 +1520,10 @@ impl Host {
                 };
                 let r = &records[i];
                 if s.broker.is_none() && !s.opening {
+                    // Its own token ids, which an answer that came after
+                    // the suspend may have added to.
                     s.restore = read_blocks(snapshot, &r.kv, r.tokens.len());
-                    (s.tokens, s.refill, s.imported) = (Some(r.tokens.clone()), true, 0);
+                    (s.refill, s.imported) = (true, 0);
                     put_back = true;
                 }
                 // Its new memory meter counts nothing yet.
