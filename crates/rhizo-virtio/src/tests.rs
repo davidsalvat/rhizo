@@ -3,7 +3,7 @@
 
 use super::*;
 use rhizo_hal::testing::FakePhysicalMemory;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -31,6 +31,11 @@ struct Device {
     queues: [QueueState; 2],
     sent: Vec<Vec<u8>>,
     notifies: [usize; 2],
+    /// The used index of each queue as last read, and whether one was new
+    /// and no barrier followed: a CPU may have read what comes next before
+    /// it.
+    seen: [Cell<u16>; 2],
+    unordered: Cell<bool>,
 }
 
 impl Device {
@@ -48,6 +53,8 @@ impl Device {
             queues: [QueueState::default(); 2],
             sent: Vec::new(),
             notifies: [0; 2],
+            seen: Default::default(),
+            unordered: Cell::new(false),
         }
     }
 
@@ -203,7 +210,9 @@ impl DeviceRegisters for Regs {
         unreachable!("virtio-mmio registers are 32-bit")
     }
 
-    fn barrier(&mut self) {}
+    fn barrier(&mut self) {
+        self.0.borrow_mut().unordered.set(false);
+    }
 }
 
 /// The same device behind the virtio-pci structures: common configuration,
@@ -321,7 +330,11 @@ impl DeviceRegisters for PciRegs {
         }
     }
 
-    fn barrier(&mut self) {}
+    fn barrier(&mut self) {
+        if let Self::Common(d) = self {
+            d.borrow_mut().unordered.set(false);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -333,6 +346,21 @@ impl PhysicalMemory for Mem {
     }
     fn write_u64(&mut self, phys: u64, value: u64) {
         self.0.borrow_mut().mem.write_u64(phys, value);
+    }
+    fn read_bytes(&self, phys: u64, out: &mut [u8]) {
+        let d = self.0.borrow();
+        d.mem.read_bytes(phys, out);
+        for (q, seen) in d.queues.iter().zip(&d.seen).filter(|(q, _)| q.ready == 1) {
+            let entries = q.used + 4..q.used + 4 + u64::from(q.num) * 8;
+            if phys == q.used + 2 {
+                let index = u16::from_le_bytes([out[0], out[1]]);
+                if seen.replace(index) != index {
+                    d.unordered.set(true);
+                }
+            } else if entries.contains(&phys) {
+                assert!(!d.unordered.get(), "a used entry read before its index");
+            }
+        }
     }
 }
 
@@ -398,6 +426,22 @@ fn frames_go_out_and_descriptors_come_back() {
     assert_eq!(d.sent[99], [99; 60]);
     drop(d);
     assert!(!card.send(&vec![0; FRAME_MAX + 1]), "too large");
+}
+
+/// What the device wrote with a used index is read after the index: a
+/// weakly ordered CPU may otherwise read an entry, or a frame, as it was
+/// before.
+#[test]
+fn used_entries_are_read_after_their_index() {
+    let (card, dev) = card(Device::new());
+    let mut card = card.unwrap();
+    let mut got = 0;
+    for i in 0..3 {
+        assert!(card.send(&[i; 60]));
+        assert!(dev.borrow_mut().deliver(&[i; 60]));
+        assert!(card.recv(&mut |f| got += f.len()));
+    }
+    assert_eq!((got, dev.borrow().sent.len()), (180, 3));
 }
 
 #[test]
