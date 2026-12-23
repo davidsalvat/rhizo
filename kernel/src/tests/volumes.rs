@@ -838,8 +838,8 @@ fn volume_is_not_passed_to_a_child() {
     detached(&mut host, before);
 }
 
-/// The disk given up under an attach, as after 30 s without an answer: the
-/// attach fails and gives back what it took, and every later request fails.
+/// The disk given up under an attach, as after 30 s without an answer (but
+/// not if it answered, however late the host looks): the attach fails and gives back what it took, and every later request fails.
 /// So does every call of a cell on a volume it holds, with `EIO`; the
 /// volume is detached with its last grant.
 fn volume_attach_ends_with_the_disk() {
@@ -852,21 +852,21 @@ fn volume_attach_ends_with_the_disk() {
     grant(&mut host, b"kept", cell, true).expect("granted");
     run_until(&mut host, |h| h.output(cell).is_some_and(|o| !o.is_empty()));
     let before = memory::RESERVE.frames();
-    // A disk quick enough to answer every read at once gets another try.
-    let failed = (0..100).any(|_| {
-        host.attach_volume(b"small").expect("started");
-        let result = loop {
-            host.poll_disk(late());
-            if let Some(result) = volume_result() {
-                break result;
-            }
-        };
-        if result == Ok(None) {
-            detach_volume(b"small").expect("detached");
+    host.attach_volume(b"small").expect("started");
+    let result = loop {
+        settle_disk();
+        host.poll_disk(late());
+        if let Some(result) = volume_result() {
+            break result;
         }
-        result == Err(VolumeError::Disk)
-    });
-    assert!(failed, "given up");
+    };
+    assert_eq!(result, Ok(None), "every request was answered");
+    detach_volume(b"small").expect("detached");
+    disk::hold_answers(true);
+    host.attach_volume(b"small").expect("started");
+    host.poll_disk(late());
+    disk::hold_answers(false);
+    assert_eq!(volume_result(), Some(Err(VolumeError::Disk)), "given up");
     assert_eq!(host.attach_volume(b"small"), Err(VolumeError::Disk));
     // Give or take what the volume in use held for its last requests.
     let moved = memory::RESERVE.frames().abs_diff(before);
