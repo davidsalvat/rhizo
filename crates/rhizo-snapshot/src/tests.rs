@@ -2098,3 +2098,57 @@ fn version_20_file_upgrades() {
     bad[30] ^= 1;
     assert_eq!(upgrade(bad, crc32c), Err(FormatError::Checksum));
 }
+
+/// Change `keep-datagram-peer`, "Reset datagram socket in an older file":
+/// a datagram socket that lost its address was saved as reset, and its
+/// file refused.
+#[test]
+fn a_reset_datagram_socket_is_read_from_older_files_only() {
+    use rhizo_net::{Addr, Family, Options, Record, Saved, Type};
+    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(1024));
+    let c = cell::<Aarch64>(&mut mem, &mut frames);
+    let mut fs = Fs::new();
+    fs.socket_fd(0, false, false).unwrap();
+    let reset = Record {
+        family: Family::Inet,
+        ty: Type::Dgram,
+        state: Saved::Reset,
+        local: None,
+        opts: Options::default(),
+        parked: None,
+    };
+    let mut read = |record: &Record, version: u32| {
+        let snap = Snapshot::capture::<Aarch64>(
+            Machine::Aarch64,
+            &c,
+            &[],
+            &WxRanges::default(),
+            &fs,
+            std::slice::from_ref(record),
+            &Handles::default(),
+            0,
+            &mut mem,
+            &mut frames,
+            unshared,
+            false,
+        );
+        let mut bytes = snap.export(&mem, crc32c);
+        bytes[8..12].copy_from_slice(&version.to_le_bytes());
+        let read = Snapshot::from_bytes(sealed(bytes), Machine::Aarch64, crc32c);
+        read.map(|s| s.sockets())
+    };
+    let open = Record {
+        state: Saved::Open,
+        ..reset.clone()
+    };
+    assert_eq!(read(&reset, 20), Ok(vec![open]));
+    assert_eq!(read(&reset, 21), Err(FormatError::BadSockets));
+    let bound = Record {
+        local: Some(Addr::Inet {
+            ip: [127, 0, 0, 1],
+            port: 80,
+        }),
+        ..reset
+    };
+    assert_eq!(read(&bound, 20), Err(FormatError::BadSockets), "an address");
+}

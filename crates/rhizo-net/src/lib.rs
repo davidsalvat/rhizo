@@ -53,7 +53,8 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 pub use record::{
-    DecodeError, Park, RECORDS_MAX, Record, Saved, decode_records, encode_records, records_room,
+    DecodeError, Park, RECORDS_MAX, Record, Saved, decode_records, encode_records,
+    open_reset_datagrams, records_room,
 };
 use rhizo_cap::{Channels, Rights};
 pub use rhizo_cap::{Egress, Proto, Rule};

@@ -42,3 +42,7 @@ The program is told nothing. An error reported once would need a state of
 its own in the record, and a datagram socket never reported this one on
 `send` or `recv`; `poll` showed a hang-up for ever instead. A server that
 must notice reads its address with `getsockname`.
+
+Files up to version 20 may hold such a socket: the step to version 21
+makes it an open one, if it has no address and no peer. A version-21 file
+that holds one is refused.

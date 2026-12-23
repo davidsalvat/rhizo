@@ -1772,7 +1772,7 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
             17 => from_17(&mut bytes)?,
             18 => from_18(&mut bytes)?,
             19 => from_19(&bytes),
-            _ => from_20(&bytes),
+            _ => from_20(&mut bytes)?,
         }
         version += 1;
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
@@ -1952,8 +1952,13 @@ fn from_19(_bytes: &[u8]) {}
 /// Version 20 to 21 (`bytes` without their checksum): nothing to add. A
 /// version-20 socket record has no flag for a peer: it reads as a datagram
 /// socket that is not connected, and a refused connection as a reset one,
-/// as version 20 resumed them (change `keep-datagram-peer`).
-fn from_20(_bytes: &[u8]) {}
+/// as version 20 resumed them (change `keep-datagram-peer`). A datagram
+/// socket it marks reset, which made the file unreadable, becomes an open one.
+fn from_20(bytes: &mut [u8]) -> Result<(), FormatError> {
+    let sockets = section_after(bytes, 1)? + 8..section_after(bytes, 2)?;
+    rhizo_net::open_reset_datagrams(&mut bytes[sockets]);
+    Ok(())
+}
 
 /// A function computing the CRC-32C of exported snapshots: [`crc32c`], or
 /// one with the same results that uses the CPU's CRC instructions, which

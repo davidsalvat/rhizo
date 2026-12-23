@@ -175,6 +175,33 @@ pub fn records_room(bytes: &[u8]) -> u64 {
 /// Decodes a list written by [`encode_records`]; `bytes` must hold exactly
 /// one, of at most [`RECORDS_MAX`].
 pub fn decode_records(bytes: &[u8]) -> core::result::Result<Vec<Record>, DecodeError> {
+    decode(bytes, false)
+}
+
+/// Makes the datagram sockets a list older than format version 21 marks
+/// reset, which lost their address, open ones as [`Net::import`] makes them
+/// now (design D4 of `keep-datagram-peer`). A list that does not decode for
+/// anything else stays as it is, to be refused.
+pub fn open_reset_datagrams(bytes: &mut [u8]) {
+    let Ok(mut records) = decode(bytes, true) else {
+        return;
+    };
+    let mut found = false;
+    for r in &mut records {
+        if (r.ty, r.state) == (Type::Dgram, Saved::Reset) {
+            (r.state, found) = (Saved::Open, true);
+        }
+    }
+    if found {
+        let mut out = Vec::with_capacity(bytes.len());
+        encode_records(&records, &mut out);
+        bytes.copy_from_slice(&out); // a state is one byte, whichever
+    }
+}
+
+/// [`decode_records`]; with `old`, a datagram socket with no address and no
+/// peer may be reset.
+fn decode(bytes: &[u8], old: bool) -> core::result::Result<Vec<Record>, DecodeError> {
     use DecodeError::Corrupt;
     // Most cells resumed have no socket: an empty list, at once.
     if bytes == [0; 4] {
@@ -205,7 +232,7 @@ pub fn decode_records(bytes: &[u8]) -> core::result::Result<Vec<Record>, DecodeE
         let state = match state {
             0 => Saved::Open,
             1 if ty == Type::Stream && backlog as usize <= BACKLOG_MAX => Saved::Listening(backlog),
-            2 if ty != Type::Dgram => Saved::Reset,
+            2 if ty != Type::Dgram || old => Saved::Reset,
             3 if (family, ty) == (Family::Inet, Type::Stream) => Saved::Refused,
             _ => return Err(Corrupt),
         };
@@ -238,7 +265,10 @@ pub fn decode_records(bytes: &[u8]) -> core::result::Result<Vec<Record>, DecodeE
             (3, Family::Unix) => Some(Addr::UnixUnnamed),
             _ => return Err(Corrupt),
         };
-        if parked.is_some() && state == Saved::Reset && local.is_some() {
+        let bare = parked.is_none() && local.is_none();
+        if state == Saved::Reset
+            && (parked.is_some() && local.is_some() || ty == Type::Dgram && !bare)
+        {
             return Err(Corrupt);
         }
         let flags = r.u8()?;
