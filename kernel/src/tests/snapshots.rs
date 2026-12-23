@@ -645,7 +645,8 @@ fn keeper_done(host: &mut Host, id: u32, base: &[u8]) -> (Snapshot, Vec<u64>) {
 /// saved with tracking, changes its read-only pages each way it can, and
 /// the diff rebuilt against the first save is the cell's memory, page for
 /// page. A page changed is not kept, and nothing else is: with nothing
-/// changed, a diff holds no read-only page.
+/// changed, a diff holds no read-only page. A page marked to be wiped
+/// (change `wiped-pages-are-never-clean`) is changed too.
 fn read_only_pages_changed_between_saves() {
     let cases: &[(&[u8], Resume, bool)] = &[
         (b"none", Resume::Eager, false),
@@ -657,6 +658,8 @@ fn read_only_pages_changed_between_saves() {
         (b"kernel", Resume::Eager, false),
         (b"wx", Resume::Eager, false),
         (b"file", Resume::Eager, false),
+        (b"wipe", Resume::Eager, true),
+        (b"wipe", Resume::Lazy, true),
     ];
     for &(mode, how, one) in cases {
         let mut host = Host::new();

@@ -168,7 +168,10 @@ Commands:
                              a reader over 16 MiB behind loses output, and a
                              line says how much); from a terminal, Ctrl-C
                              sends SIGINT and Ctrl-\\ SIGQUIT to the cell,
-                             and Ctrl-] detaches, leaving it running
+                             and Ctrl-] detaches, leaving it running; on a
+                             terminal, control characters are written out and
+                             only rhizo's own words are in reverse video: for
+                             the exact bytes, `rhizo attach <id> | cat`
   kill <id> [--tree]         End a cell, or forget one that ended (--tree:
                              its whole subtree)
   kill --signal <sig> <id> [--tree]
