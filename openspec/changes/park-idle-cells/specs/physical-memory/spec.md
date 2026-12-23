@@ -27,12 +27,21 @@ SHALL report nothing without the device.
 
 ### Requirement: Free blocks reported when the VM goes quiet
 With the device, a CPU about to idle that finds a block freed since the
-last period SHALL start a period that ends about a second later. When
-it ends, the kernel SHALL report from the idle loop the blocks that
-stayed free over the whole period, whatever else was freed meanwhile,
-at most one report at a time between two looks for work, and SHALL
-start the next period once none is left.
+last period SHALL start a period that ends about a second later. At the
+first look of an idle CPU after it ends, the kernel SHALL report the
+blocks that stayed free over the whole period, whatever else was freed
+meanwhile, at most one report at a time between two looks for work, and
+SHALL start the next period once none is left.
 
 #### Scenario: Memory freed before the VM goes quiet is reported
-- **WHEN** a cell that touched 8 MiB ends, fewer frames than the threshold, and the VM then stays idle for a few seconds but for a cell that frees a page every 200 ms
-- **THEN** the four blocks are reported with no request from the host
+- **WHEN** a cell that touched 8 MiB ends, fewer frames than the threshold, and the VM then stays idle but for a cell that frees a page every 200 ms
+- **THEN** the four blocks are reported within about five seconds, with no request from the host
+
+### Requirement: The idle report wakes no CPU of its own
+A CPU SHALL set its timer for the look after a period's end only if
+nothing else wakes it within a few seconds of that end, and then for the
+end of that slack.
+
+#### Scenario: The idle report waits for a wake-up
+- **WHEN** blocks were freed and an idle CPU's own next wake-up comes before the period's end or within the slack after it
+- **THEN** the CPU keeps that wake-up; with none or a later one, it wakes at the end of the slack

@@ -36,6 +36,11 @@ const ROOM: u64 = (4 << 20) / rhizo_mm::FRAME_SIZE;
 /// The length of a period of the idle loop's reports ([`idle`]).
 const QUIET_NS: u64 = 1_000_000_000;
 
+/// How long after a period's end its report may wait for a CPU to wake for
+/// something else ([`idle`]): only a CPU nothing else wakes in that time
+/// sets its timer for it.
+const SLACK_NS: u64 = 4_000_000_000;
+
 /// When the period an idle CPU started ends ([`idle`]), or [`NONE`], or
 /// [`DUE`]: ended, its blocks being reported.
 static QUIET_UNTIL: AtomicU64 = AtomicU64::new(NONE);
@@ -110,13 +115,17 @@ pub fn report_if_due() {
 /// A CPU is about to idle until `wake` (`None`: until woken), at `now`:
 /// returns when it wakes at the latest (task 2.7 of `park-idle-cells`).
 /// With a block freed since the last period, the period starts and ends
-/// [`QUIET_NS`] later. Then the blocks free over the whole of it are
+/// [`QUIET_NS`] later. At the first look after that, the blocks free over the whole of it are
 /// reported, whatever was freed meanwhile (a block freed again is left
 /// out: being reused), one report of at most [`REPORT_MAX`] blocks per
 /// look, the CPU looking for work between two; the next period starts
 /// once none is left. Memory freed just before the VM goes quiet is given
 /// back, and a cell freeing a page now and then holds back only the
-/// blocks it frees. Called outside every lock.
+/// blocks it frees. The report is not punctual: a CPU woken for something
+/// else within [`SLACK_NS`] of the period's end looks then, and only one
+/// that nothing wakes so soon sets its timer for it, once a period, so
+/// the idle loop adds at most one wake-up after the last frame freed.
+/// Called outside every lock.
 pub fn idle(wake: Option<u64>, now: impl FnOnce() -> u64) -> Option<u64> {
     if !PRESENT.load(Ordering::Relaxed) {
         return wake;
@@ -159,7 +168,8 @@ pub fn idle(wake: Option<u64>, now: impl FnOnce() -> u64) -> Option<u64> {
         until = now.saturating_add(QUIET_NS);
         QUIET_UNTIL.store(until, Ordering::Relaxed);
     }
-    Some(wake.map_or(until, |w| w.min(until)))
+    let late = until.saturating_add(SLACK_NS);
+    Some(wake.map_or(late, |w| w.min(late)))
 }
 
 /// The longest look of [`idle`] with the device, and the longest report

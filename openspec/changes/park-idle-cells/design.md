@@ -284,6 +284,14 @@ host an EPT fault and a zeroed page (a 4 KiB one on Firecracker).
     ready waits for one report, not for all. The state stays "due"
     while blocks are left, another CPU reports, or `ROOM` stops it;
   - the next period starts once none is left;
+  - the report is not punctual. A CPU woken for something else within
+    4 s of the period's end (`SLACK_NS`) looks then. Only one that
+    nothing wakes so soon sets its timer, for the end of that slack.
+    With the period's own timer, `laptop.idle_wakeups_per_s` went from
+    1.0 to 2.0 to 2.5 (bench run 51299563238), since its agents free at
+    each beat. Now a heartbeat costs no wake-up, and a machine with
+    nothing to do gets one more in all, after the last frame freed. A
+    report comes at most about 5 s after the frames were freed;
   - a VM with nothing freed never wakes for it (no timer), and one
     without the device pays one load.
 
