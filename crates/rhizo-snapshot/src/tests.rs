@@ -2050,12 +2050,14 @@ fn decode_room_counts_holes() {
     let now = snap.export(&mem, crc32c);
     let room = Fs::decode_room(snap.files_bytes());
     assert!(room > lists);
-    assert_eq!(Snapshot::decode_room(&now), room);
+    // And a little for the other sections, all of them small.
+    let whole = Snapshot::decode_room(&now);
+    assert!((room..room + 4096).contains(&whole), "{whole} for {room}");
     // The previous version has the same bytes up to the tree section.
     let mut previous = now.clone();
     previous[8..12].copy_from_slice(&PREVIOUS.to_le_bytes());
-    assert_eq!(Snapshot::decode_room(&previous), room);
-    let member = now.len() as u64 + room;
+    assert_eq!(Snapshot::decode_room(&previous), whole);
+    let member = now.len() as u64 + whole;
     let two = [(None, now.clone()), (Some(0), now.clone())];
     let b = bundle::encode(Machine::Aarch64, &two, crc32c);
     let needs = bundle::decode_room(&b);

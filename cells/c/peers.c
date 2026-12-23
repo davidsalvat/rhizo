@@ -30,6 +30,9 @@
 //   CHILD 100 000 signals, every one from 1 to 64 in turn but SIGKILL and
 //   SIGSTOP, prints how many were sent, refused with EAGAIN and refused
 //   otherwise, and waits for the file `/end`.
+// - `kept`: blocks SIGUSR1 and sends it to itself, prints `ready`, waits
+//   for the file `/go`, then prints its pid, its thread's id, and whether
+//   SIGUSR1 is still blocked and pending (the host placed it meanwhile).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -252,7 +255,26 @@ static int storm(int child) {
     return 0;
 }
 
+static int kept(void) {
+    sigset_t usr1, now, pending;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &usr1, NULL);
+    raise(SIGUSR1);
+    printf("ready\n");
+    fflush(stdout);
+    wait_for("/go");
+    sigprocmask(SIG_BLOCK, NULL, &now);
+    sigpending(&pending);
+    printf("pid %d tid %ld blocked %d pending %d\n", getpid(), syscall(SYS_gettid),
+           sigismember(&now, SIGUSR1), sigismember(&pending, SIGUSR1));
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "kept") == 0) {
+        return kept();
+    }
     if (argc > 1 && strcmp(argv[1], "target") == 0) {
         return target();
     }

@@ -29,6 +29,7 @@ extern crate alloc;
 
 mod channels;
 pub mod egress;
+mod ended;
 mod grants;
 pub mod limits;
 pub mod modules;
@@ -36,10 +37,11 @@ mod tree;
 
 pub use channels::{Channels, ROOM, Recv};
 pub use egress::{Egress, Proto, Rule};
+pub use ended::forgotten;
 pub use grants::{AccelBudget, AccelTerms, AccelUse, Ask, Gone, Grant, Grants, Object, Rights};
 pub use tree::{
     Actor, Change, Ended, HOST, Label, Limits, Mode, NetBudget, Node, OnDeadline, OnParentEnd,
-    Spec, Tree,
+    Spec, Tree, Waits,
 };
 
 #[cfg(test)]

@@ -344,7 +344,7 @@ fn ready(host: &mut Host, args: &[&[u8]]) -> u32 {
 /// every signal (4), the sweeper's only descendant.
 fn swept_domain(host: &mut Host) -> [u32; 4] {
     let top = ready(host, &[b"sink"]);
-    root(host, top, 48, 3);
+    root(host, top, 40, 3);
     let sweeper = ready(host, &[b"sweep", b"4"]);
     host.place(sweeper, top, child(20, 1), 0).expect("number 2");
     let sibling = ready(host, &[b"sink"]);

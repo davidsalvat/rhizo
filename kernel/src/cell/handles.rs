@@ -132,7 +132,7 @@ impl rhizo_abi::Sockets for CallNet {
         &mut self
             .0
             .get_or_insert_with(|| {
-                let net = NET.lock();
+                let net = lock_net();
                 let changes = net.changes();
                 (net, changes)
             })
@@ -517,6 +517,20 @@ impl Host {
             return Vec::new();
         }
         self.with_handles(|_, _, grants| grants.iter().map(|(g, x)| (g, x.clone())).collect())
+    }
+
+    /// Every grant from the one numbered `from` on.
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn grants_from(&mut self, from: u32, mut each: impl FnMut(u32, &rhizo_cap::Grant)) {
+        if HANDLES.load(Ordering::Relaxed) {
+            self.with_handles(|_, _, grants| {
+                let from = grants.iter().skip_while(|(g, _)| *g < from);
+                from.for_each(|(g, x)| each(g, x));
+            });
+        }
     }
 
     /// Whether `by` controls cell `id` (design D2): the host, an ancestor,

@@ -55,6 +55,13 @@ pub enum EpollOp {
     Delete,
 }
 
+/// Gives back the memory of an interest list that became much shorter.
+fn trim(list: &mut Vec<Interest>) {
+    if list.capacity() > 2 * list.len() + 8 {
+        list.shrink_to_fit();
+    }
+}
+
 impl Tables {
     fn alloc_object(&mut self, object: Object) -> u32 {
         if matches!(object, Object::Pipe { .. }) {
@@ -92,7 +99,7 @@ impl Tables {
     }
 
     /// Whether `n` descriptors are free.
-    fn fds_free(&self, n: usize) -> bool {
+    pub(crate) fn fds_free(&self, n: usize) -> bool {
         (0..self.fd_limit)
             .filter(|&i| self.fds.get(i).is_none_or(Option::is_none))
             .take(n)
@@ -371,7 +378,13 @@ impl Tables {
                 self.pipes -= 1;
                 i
             }
-            Target::Event(i) | Target::Epoll(i) | Target::Handle(i) => i,
+            Target::Event(i) | Target::Handle(i) => i,
+            Target::Epoll(i) => {
+                if let Object::Epoll(list) = self.object(i) {
+                    self.interests -= list.len() as u64;
+                }
+                i
+            }
             _ => return,
         };
         self.objects[i as usize] = None;
@@ -590,6 +603,7 @@ impl Tables {
             (EpollOp::Add, Some(_)) => Err(Error::Exists),
             (EpollOp::Add, None) => {
                 list.push(Interest { fd, events, data });
+                self.interests += 1;
                 Ok(())
             }
             (_, None) => Err(Error::NotFound),
@@ -599,6 +613,8 @@ impl Tables {
             }
             (EpollOp::Delete, Some(at)) => {
                 list.remove(at);
+                trim(list);
+                self.interests -= 1;
                 Ok(())
             }
         }
@@ -625,6 +641,17 @@ impl Tables {
         Ok(())
     }
 
+    /// Moves the first `n` entries of `epfd` behind the others, so that the
+    /// next wait looks at those first.
+    pub fn epoll_rotate(&mut self, epfd: Fd, n: usize) -> Result<()> {
+        let i = self.epoll_of(epfd)?;
+        if let Object::Epoll(list) = self.object_mut(i) {
+            let n = n.min(list.len());
+            list.rotate_left(n);
+        }
+        Ok(())
+    }
+
     /// Drops `fd` from every interest list (it was closed).
     pub(crate) fn forget_interest(&mut self, fd: Fd) {
         for i in 0..self.objects.len() {
@@ -634,6 +661,8 @@ impl Tables {
             );
             if listed && let Object::Epoll(list) = self.object_mut(i as u32) {
                 list.retain(|e| e.fd != fd);
+                trim(list);
+                self.interests -= 1; // a descriptor is listed once
             }
         }
     }

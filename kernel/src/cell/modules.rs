@@ -46,14 +46,11 @@ use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy, version_prefix};
 use rhizo_cap::{Egress, Error as CapError, Label, Limits, Rights, Spec};
 use rhizo_control::ModuleRequest;
 use rhizo_control::audit::Kind;
-use rhizo_control::cell::{Add, Approval, CellReply, LOCKFILE_MAX, Modules, allow, kernel};
+use rhizo_control::cell::{
+    Add, Approval, CellReply, LOCKFILE_MAX, Modules, allow, kernel, lockfiles_taken,
+};
 use rhizo_fs::{Kept, Place};
 use rhizo_snapshot::FormatError;
-
-/// Most bytes of lockfiles one `module requests` reply carries: far below a
-/// frame's, so that the reply always fits one, and holds the longest.
-pub const LOCKFILES_TAKEN: usize = 64 << 10;
-const _: () = assert!(12 + LOCKFILE_MAX <= LOCKFILES_TAKEN);
 
 /// A module of the kernel's table (design D4): template `template`
 /// registered by the host as `name` at `version`, its file's digest
@@ -319,6 +316,32 @@ impl Host {
             base,
             release_frame,
         )
+    }
+
+    /// Puts beside each cell of `cells`, in rising order, which module of
+    /// the table it is a child of ([`module_name`](Self::module_name)).
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn modules_of(&self, cells: &mut [(u32, Option<usize>)]) {
+        for (i, m) in self.modules.iter().enumerate() {
+            for c in &m.children {
+                if let Ok(at) = cells.binary_search_by_key(c, |x| x.0) {
+                    cells[at].1 = Some(i);
+                }
+            }
+        }
+    }
+
+    /// The name of a module of the table; `module` for one that left it.
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn module_name(&self, module: Option<usize>) -> &[u8] {
+        let m = module.and_then(|i| self.modules.get(i));
+        m.map_or(b"module", |m| m.name.as_bytes())
     }
 
     /// The module table (task 2.2): each module with its children alive,
@@ -729,17 +752,32 @@ impl Host {
     /// The adds waiting for the operator: each approval request's number
     /// and what it shows (the requester by kernel identifier).
     #[cfg_attr(
+        not(feature = "ktest"),
+        allow(dead_code, reason = "used by in-kernel tests")
+    )]
+    pub fn host_approvals(&self) -> Vec<(u32, Approval)> {
+        self.approvals_from(0)
+            .expect("room for the approvals")
+            .into_iter()
+            .map(|(id, a)| (id, a.clone()))
+            .collect()
+    }
+
+    /// Those numbered from `from` on, in the order of their numbers.
+    #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
-    pub fn host_approvals(&self) -> Vec<(u32, Approval)> {
-        self.approvals.as_ref().map_or(Vec::new(), |x| {
-            x.pending
-                .iter()
-                .filter(|p| p.approver == HOST)
-                .map(|p| (p.id, p.approval.clone()))
-                .collect()
-        })
+    pub fn approvals_from(&self, from: u32) -> Result<Vec<(u32, &Approval)>, rhizo_control::Error> {
+        let mut rows = Vec::new();
+        let pending = self.approvals.iter().flat_map(|x| &x.pending);
+        for p in pending.filter(|p| p.approver == HOST && p.id >= from) {
+            rows.try_reserve(1)
+                .map_err(|_| rhizo_control::Error::NoMemory)?;
+            rows.push((p.id, &p.approval));
+        }
+        rows.sort_unstable_by_key(|r| r.0);
+        Ok(rows)
     }
 
     /// The operator answers approval request `id`; `false` if no such
@@ -873,8 +911,8 @@ impl Host {
         Ok(id)
     }
 
-    /// The oldest lockfiles cells asked for modules with, as many as
-    /// [`LOCKFILES_TAKEN`] bytes of a reply hold, taken: the kernel forgets
+    /// The oldest lockfiles cells asked for modules with, as many as one
+    /// reply holds ([`lockfiles_taken`]), taken: the kernel forgets
     /// them, gives their bytes back to their askers' memory, and each asker
     /// may ask again. The others wait for the next call.
     #[cfg_attr(
@@ -883,21 +921,33 @@ impl Host {
     )]
     pub fn take_lockfiles(&mut self) -> Vec<ModuleRequest> {
         let taken: Vec<ModuleRequest> = self.approvals.as_mut().map_or(Vec::new(), |x| {
-            let mut left = LOCKFILES_TAKEN;
-            let fit = x.lockfiles.iter().take_while(|m| {
-                // Its number, its asker and its length come before it.
-                let row = 12 + m.lockfile.len();
-                let fits = row <= left;
-                left = left.saturating_sub(row);
-                fits
-            });
-            let n = fit.count();
+            let n = lockfiles_taken(x.lockfiles.iter().map(|m| m.lockfile.len()));
             x.lockfiles.drain(..n).collect()
         });
         for m in &taken {
             self.with_live(m.cell, |l| l.frames.credit(m.lockfile.len() as u64));
         }
         taken
+    }
+
+    /// Cell `id` moved in the tree: its add waiting for the parent it had
+    /// is refused (`ECANCELED`, design D6 of `bound-promotion`), and may be
+    /// asked again.
+    pub(super) fn adds_moved(&mut self, id: u32) {
+        if self.approvals.is_none() {
+            return;
+        }
+        let parent = self.tree.get().get(id).map_or(HOST, |n| n.parent());
+        while let Some(p) =
+            self.take_pending(|p| p.cell == id && p.approver != HOST && p.approver != parent)
+        {
+            audit(
+                Kind::Refused,
+                &p,
+                "cancelled: its requester left its parent",
+            );
+            reply(&p, Err(ECANCELED));
+        }
     }
 
     /// Cell `id` ended or was suspended: its waiting add is refused

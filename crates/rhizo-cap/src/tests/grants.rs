@@ -523,7 +523,7 @@ fn ancestors_do_not_count() {
     g.check(&t, &ch).unwrap();
     // Moved out from under them, the grandchild would be a proxy.
     let fresh = &mut || 77;
-    t.reparent(3, HOST, Actor::Host, &none, fresh).unwrap();
+    t.reparent(3, HOST, Actor::Host, &none, 0, fresh).unwrap();
     assert_eq!(g.admits(&t, &[3]), Err(Error::Denied));
 }
 
@@ -574,7 +574,7 @@ fn a_cell_that_ends_takes_its_handles() {
         )
         .unwrap();
     let mut out = Vec::new();
-    t.end(2, &mut || 50).unwrap();
+    t.end(2, 0, &mut || 50).unwrap();
     g.cell_gone(2, &mut collect(&mut out));
     out.sort_unstable();
     let mut want = vec![on2, passed, held, kept];
@@ -932,7 +932,7 @@ fn apply(w: &mut World, op: &Op) -> Result<Vec<u32>, Error> {
             if id == 1 {
                 return Err(Error::Denied);
             }
-            let ended = tree.end(id, &mut || 999)?;
+            let ended = tree.end(id, 0, &mut || 999)?;
             for gone in ended.gone.iter().chain([&id]) {
                 grants.cell_gone(*gone, &mut |_, _| {});
             }
@@ -945,7 +945,7 @@ fn apply(w: &mut World, op: &Op) -> Result<Vec<u32>, Error> {
             tree.add_copies(source, &[copy], &none, &mut |_, _, _| {})?;
             let r = grants.inherit(tree, source, &[copy]);
             if r.is_err() {
-                tree.end(copy, &mut || 999).unwrap();
+                tree.end(copy, 0, &mut || 999).unwrap();
             }
             r.map(|_| vec![])
         }
@@ -1472,7 +1472,7 @@ proptest! {
                 ),
             };
             let mut moved = w.tree.clone();
-            if moved.reparent(id, to, Actor::Host, &none, &mut || 999).is_err() {
+            if moved.reparent(id, to, Actor::Host, &none, 0, &mut || 999).is_err() {
                 continue;
             }
             let sub = moved.subtree(id).unwrap();
@@ -1515,13 +1515,13 @@ proptest! {
                 let before = w.tree.clone();
                 let mut t = w.tree.clone();
                 let planned = match narrow {
-                    false => t.plan_reparent(id, to, Actor::Host, &none, &mut || 999),
+                    false => t.plan_reparent(id, to, Actor::Host, &none, 0, &mut || 999),
                     true => t.plan_egress(id, Egress::None, ceiling.clone(), Actor::Host),
                 };
                 prop_assert_eq!(&t, &before, "planning changes nothing");
                 let mut made = before.clone();
                 let done = match narrow {
-                    false => made.reparent(id, to, Actor::Host, &none, &mut || 999),
+                    false => made.reparent(id, to, Actor::Host, &none, 0, &mut || 999),
                     true => made.set_egress(id, Egress::None, ceiling.clone(), Actor::Host),
                 };
                 let change = match planned {
@@ -1545,6 +1545,62 @@ proptest! {
                     id,
                     to,
                     op
+                );
+            }
+        }
+    }
+}
+
+/// Design D9 of `park-idle-cells`: a leaf holding no handle whose egress
+/// is not within its own ceiling is refused without the walk, as the walk
+/// refuses it.
+#[test]
+fn a_bare_leaf_past_its_ceiling() {
+    let mut t = root();
+    child(&mut t, 2, 1, Egress::Full, Egress::None);
+    let g = Grants::new();
+    assert_eq!(g.admits(&t, &[2]), Err(Error::Denied));
+    assert_eq!(g.exposed_by_walk(&t, 2), Err(Error::Denied));
+    child(&mut t, 3, 1, Egress::None, Egress::None);
+    assert_eq!(g.admits(&t, &[3]), Ok(()));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
+
+    /// Design D9 of `park-idle-cells`: after any operations, the exposure
+    /// check's walk reaches the cells the walk before it did, in the same
+    /// order, from every cell, either way; and a leaf holding no handle,
+    /// with none on it, is admitted as the walk would admit it.
+    #[test]
+    fn walks_and_bare_leaves_as_before(
+        steps in prop::collection::vec(arb_op(), 1..60),
+    ) {
+        let mut w = world_state();
+        // A root with 80 children: its walk passes the sorted array's
+        // room into marks, and the places pass 64, the marks' first word.
+        w.tree.add_root(1_000_000, spec(limits(64 * MIB, 80)), 0).unwrap();
+        for id in 1_000_001..=1_000_080 {
+            let s = spec(limits(MIB / 2, 0));
+            w.tree.add_child(id, 1_000_000, s, Actor::Host, &none).unwrap();
+        }
+        for op in &steps {
+            let _ = apply(&mut w, op);
+        }
+        for id in w.tree.iter().map(|n| n.id()) {
+            for from in [None, Some(id)] {
+                let (now, before) = w.grants.reach_both(&w.tree, id, from);
+                prop_assert_eq!(now, before, "from {}", id);
+            }
+            let bare = w.tree.children(id).next().is_none()
+                && w.grants.held_by(id).next().is_none()
+                && w.grants.on(Object::Cell(id)).next().is_none();
+            if bare {
+                prop_assert_eq!(
+                    w.grants.admits(&w.tree, &[id]),
+                    w.grants.exposed_by_walk(&w.tree, id),
+                    "leaf {}",
+                    id
                 );
             }
         }

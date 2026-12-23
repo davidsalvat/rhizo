@@ -3105,6 +3105,44 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`killed` for the helper, `running` for the other",
         )?;
         refused_with(&["freeze", &tools], "it was killed")?;
+        // No new cell of a scoped client leaves the subtree when its parent
+        // ends; one the operator started so does. After the audit's checks:
+        // these refusals would fold into the one above.
+        let run_under = |parent: &str, more: &[&str]| -> Result<u32> {
+            let small = [
+                "run",
+                "idle",
+                "--parent",
+                parent,
+                "--sockets",
+                "0",
+                "--detach",
+            ];
+            ok(&[&small[..], more].concat()).map(|out| id(&started(out)))
+        };
+        let operator = || -> Result<(u32, u32)> {
+            let above = run_under(&agent, &["--mem", "8M", "--cells", "1"])?;
+            let promote = ["--mem", "4M", "--cells", "0", "--on-parent-end", "promote"];
+            Ok((above, run_under(&above.to_string(), &promote)?))
+        };
+        let scope = Scope::start(rhizo, &state, id(&agent))?;
+        let leaver = scope
+            .connect()
+            .and_then(|mut stream| scoped_promotions(&mut stream, id(&agent), &operator))
+            .map_err(|e| {
+                fail(
+                    &e,
+                    "refused as denied, and the operator's promotion as before",
+                )
+            })?;
+        drop(scope);
+        let out = ok(&["ps"])?;
+        must(
+            line_of(&out, &leaver.to_string(), "running"),
+            "a cell the operator started with `--on-parent-end promote` outlives its parent",
+            &format!("a line `{leaver} running ...`"),
+        )?;
+        ok(&["kill", &leaver.to_string()])?;
         // The whole subtree ends.
         ok(&["kill", &agent, "--tree"])?;
         let out = ok(&["ps"])?;
@@ -3117,6 +3155,9 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             ok(&["kill", c])?; // forget it
         }
         ok(&["kill", &other])?;
+        waiting_loads(rhizo, &state, &ok).map_err(|e| fail(&e, "what waits is bounded"))?;
+        long_lists(rhizo, &state, &ok).map_err(|e| fail(&e, "a long list comes whole"))?;
+        ended_rows(rhizo, &state, &ok).map_err(|e| fail(&e, "each domain keeps its share"))?;
         // Host grants (spec `control-plane`, "Grant and revoke from the
         // host", task 2.7 of `add-cell-hierarchy`). Every cell waits for
         // its entry to appear, so nothing hangs on the order things run.
@@ -4425,6 +4466,532 @@ fn send_with(stream: &UnixStream, bytes: &[u8], fd: std::os::fd::RawFd) -> Resul
     Ok(())
 }
 
+/// Spec `control-plane`, "Lists in parts" (change `list-in-parts`): `ok`
+/// runs `rhizo` as the operator, while cells whose rows pass 1 MiB run.
+fn long_lists(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<String>) -> Result {
+    const CELLS: usize = 110;
+    // The largest policy there is, 10 KiB of a cell's row.
+    let mut policy = String::new();
+    for i in 0..64 {
+        let (module, version) = (format!("{i:m>64}"), "v".repeat(64));
+        policy += &format!("[[allow]]\nmodule = \"{module}\"\nversion = \"{version}\"\n");
+    }
+    let file = std::env::temp_dir().join(format!("rhizo-policy-{}.toml", std::process::id()));
+    std::fs::write(&file, policy).map_err(|e| e.to_string())?;
+    let run = |more: &[&str]| -> Result<u32> {
+        let policy = file.to_string_lossy();
+        let words = [
+            "run",
+            "idle",
+            "--detach",
+            "--sockets",
+            "0",
+            "--modules",
+            &policy,
+        ];
+        cell_in(&ok(&[&words[..], more].concat())?)
+    };
+    let top = run(&["--mem", "120M", "--cells", "120"])?;
+    let mut cells = vec![top];
+    for _ in 0..CELLS {
+        let parent = top.to_string();
+        cells.push(run(&["--parent", &parent, "--mem", "1M", "--cells", "0"])?);
+    }
+    let _ = std::fs::remove_file(&file);
+    for words in [&["ps"][..], &["ps", "--tree"]] {
+        let out = ok(words)?;
+        for cell in &cells {
+            let id = cell.to_string();
+            let rows = out
+                .lines()
+                .filter(|l| l.split_whitespace().next() == Some(&id));
+            let rows = rows.count();
+            if rows != 1 {
+                return Err(format!("`{words:?}` shows cell {id} {rows} times"));
+            }
+        }
+    }
+    // The subtree alone, in parts, by a client scoped to it.
+    let scope = Scope::start(rhizo, state, top)?;
+    let mut stream = scope.connect()?;
+    let mut progress = rhizo_control::part::Progress::default();
+    let (mut rows, mut parts) = (Vec::new(), 0);
+    loop {
+        parts += 1;
+        let request = Request::From {
+            from: progress.from,
+            request: Box::new(Request::List),
+        };
+        let Body::Part {
+            next,
+            end,
+            left_out: 0,
+            body,
+        } = ask(&mut stream, parts, &request, None)??
+        else {
+            return Err("a scoped part is no part".into());
+        };
+        let Body::List(part) = *body else {
+            return Err("a part of a list lists something else".into());
+        };
+        rows.extend(part);
+        if !progress.more(next, end).map_err(|e| e.as_str())? {
+            break;
+        }
+    }
+    if !rows.iter().map(|r| r.id).eq(cells.iter().copied()) || parts < 17 {
+        return Err(format!("{} scoped rows in {parts} parts", rows.len()));
+    }
+    let named = |r: &rhizo_control::CellInfo| {
+        let parent = if r.id == top { 0 } else { top };
+        r.tree
+            .as_ref()
+            .is_some_and(|t| (t.parent, t.root) == (parent, top))
+    };
+    if let Some(r) = rows.iter().find(|r| !named(r)) {
+        return Err(format!("cell {} is not placed below cell {top}", r.id));
+    }
+    ok(&["kill", &top.to_string(), "--tree"])?;
+    Ok(())
+}
+
+/// The reply to `request`, sent as `id` with descriptor `fd`: its body, or
+/// why it was refused.
+fn ask(
+    stream: &mut UnixStream,
+    id: u32,
+    request: &Request,
+    fd: Option<i32>,
+) -> Result<Result<Body>> {
+    match fd {
+        Some(fd) => send_with(stream, &request.encode(id), fd)?,
+        None => stream
+            .write_all(&request.encode(id))
+            .map_err(|e| e.to_string())?,
+    }
+    match read_reply(stream, id)? {
+        Message::Done { body, .. } => Ok(Ok(body)),
+        Message::Failed { message, .. } => Ok(Err(String::from_utf8_lossy(&message).into_owned())),
+        other => Err(format!("{request:?}: unexpected reply {other:?}")),
+    }
+}
+
+/// The number of the cell `out` says was started or loaded.
+fn cell_in(out: &str) -> Result<u32> {
+    let mut words = out.split_whitespace().skip_while(|w| *w != "cell");
+    let id = words.nth(1).and_then(|n| n.parse().ok());
+    id.ok_or_else(|| format!("no cell in {out:?}"))
+}
+
+/// Spec `control-plane`, "Cells that wait for a parent" and "Waiting cells
+/// and changes of their parent" (change `bound-waiting-loads`): `ok` runs
+/// `rhizo` as the operator, and a client scoped to a cell loads cells that
+/// it never resumes.
+fn waiting_loads(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<String>) -> Result {
+    use std::os::fd::AsRawFd;
+    let expect = |got: Result<Body>, what: &str, why: &str| match got {
+        Err(message) if message.contains(why) => Ok(()),
+        got => Err(format!("{what}: not refused with `{why}`: {got:?}")),
+    };
+    let run = |more: &[&str]| -> Result<u32> {
+        cell_in(&ok(&[
+            &["run", "idle", "--detach", "--sockets", "0"],
+            more,
+        ]
+        .concat())?)
+    };
+    // A file of an idle cell, and one of over 4 MiB.
+    let path = |name: &str| {
+        std::env::temp_dir().join(format!("rhizo-waiting-{name}-{}.rhz", std::process::id()))
+    };
+    let (small, large) = (path("small"), path("large"));
+    let save = |cell: u32, to: &Path| -> Result<u64> {
+        ok(&["save", &cell.to_string(), &to.to_string_lossy()])?;
+        ok(&["kill", &cell.to_string()])?;
+        std::fs::metadata(to)
+            .map(|m| m.len())
+            .map_err(|e| e.to_string())
+    };
+    let idle = run(&[])?;
+    ok(&["suspend", &idle.to_string()])?;
+    let small_size = save(idle, &small)?;
+    let holds = cell_in(&ok(&["run", "scoped", "--detach", "--", "hold", "4"])?)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let large_size = loop {
+        ok(&["suspend", &holds.to_string()])?;
+        ok(&["save", &holds.to_string(), &large.to_string_lossy()])?;
+        let size = std::fs::metadata(&large).map_err(|e| e.to_string())?.len();
+        if size > 4 << 20 {
+            break save(holds, &large)?;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("the cell that writes 4 MiB saved {size} bytes"));
+        }
+        ok(&["resume", &holds.to_string()])?;
+        thread::sleep(Duration::from_millis(50));
+    };
+    // One to be a root with an egress of its own waits for no parent: it
+    // stays as other cells end, below.
+    let alone = cell_in(&ok(&[
+        "load",
+        &small.to_string_lossy(),
+        "--egress",
+        "full",
+    ])?)?;
+    let mut next = 300;
+    let mut load = |stream: &mut UnixStream, parent: u32, size: u64, from: &std::fs::File| {
+        next += 1;
+        let request = Request::Load {
+            size,
+            template: false,
+            host: rhizo_control::Host {
+                ip: [10, 0, 2, 2],
+                port: 9,
+                token: 1,
+            },
+            placement: Placement {
+                parent,
+                limits: rhizo_control::Limits {
+                    memory: 1 << 20,
+                    cpu_ns: u64::MAX,
+                    sockets: 0,
+                    cells: 0,
+                },
+                ..Placement::root()
+            },
+            bind: Vec::new(),
+            bind_accel: Vec::new(),
+        };
+        ask(stream, next, &request, Some(from.as_raw_fd()))
+    };
+    let open = |p: &Path| std::fs::File::open(p).map_err(|e| e.to_string());
+    let loaded = |got: Result<Body>| match got {
+        Ok(Body::Cell(id)) => Ok(id),
+        got => Err(format!("a load with room: {got:?}")),
+    };
+
+    let top = run(&["--mem", "8M", "--cells", "4"])?;
+    let place = top.to_string();
+    let parent = run(&["--parent", &place, "--mem", "2M", "--cells", "2"])?;
+    let scope = Scope::start(rhizo, state, top)?;
+    let mut stream = scope.connect()?;
+    let stream = &mut stream;
+    let first = loaded(load(stream, parent, small_size, &open(&small)?)?)?;
+    let second = loaded(load(stream, parent, small_size, &open(&small)?)?)?;
+    let full = format!("cell {parent} has room for 2 more cells, and 2 wait for it already");
+    let got = load(stream, parent, small_size, &open(&small)?)?;
+    expect(got, "a third cell for room for two", &full)?;
+    if let Err(why) = ask(stream, 1, &Request::Kill(first), None)? {
+        return Err(format!("kill of a waiting cell: {why}"));
+    }
+    // Too large for what the parent has free: not a byte is read.
+    let (from, mut into) = std::io::pipe().map_err(|e| e.to_string())?;
+    into.write_all(b"whole").map_err(|e| e.to_string())?;
+    drop(into);
+    let from = std::fs::File::from(std::os::fd::OwnedFd::from(from));
+    let got = load(stream, parent, 3 << 20, &from)?;
+    let why = "wait for it, and this file is 3.0 MiB";
+    expect(got, "a load over the free memory", why)?;
+    let mut left = Vec::new();
+    (&from).read_to_end(&mut left).map_err(|e| e.to_string())?;
+    if left != b"whole" {
+        return Err(format!("a refused load took bytes: {left:?} left"));
+    }
+    let third = loaded(load(stream, parent, small_size, &open(&small)?)?)?;
+    // The parent narrowed: they stay, and no more come.
+    ok(&["policy", &parent.to_string(), "--cells", "0"])?;
+    let got = ask(stream, 2, &Request::Resume(second), None)?;
+    expect(got, "resume under a narrowed parent", "free budget")?;
+    let got = load(stream, parent, small_size, &open(&small)?)?;
+    expect(
+        got,
+        "a load under a narrowed parent",
+        "room for 0 more cells",
+    )?;
+    let suspended = |out: &str, id: u32| {
+        out.lines()
+            .any(|l| l.starts_with(&format!("{id} ")) && l.contains("suspended"))
+    };
+    let out = ok(&["ps"])?;
+    if !suspended(&out, second) || !suspended(&out, third) {
+        return Err(format!(
+            "{second} and {third} wait on under a narrowed parent: {out}"
+        ));
+    }
+    drop(scope);
+    // The parent's parent ends, and they end too.
+    ok(&["kill", &place])?;
+    let out = ok(&["ps"])?;
+    for id in [second, third] {
+        if !out
+            .lines()
+            .any(|l| l.starts_with(&format!("{id} ")) && l.contains("killed"))
+        {
+            return Err(format!("{id} ends with the parent it waits for: {out}"));
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let record = format!("Killed: loaded cell {third}");
+    while !ok(&["audit", "tail", "--kind", "ended"])?.contains(&record) {
+        if Instant::now() > deadline {
+            return Err(format!("no `{record}` in the audit log"));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let out = ok(&["ps"])?;
+    if !suspended(&out, alone) {
+        return Err(format!(
+            "loaded cell {alone} ended though it waits for no parent: {out}"
+        ));
+    }
+    ok(&["resume", &alone.to_string()])?;
+    ok(&["kill", &alone.to_string()])?;
+
+    // Load, start a child, load under the child: the room is the same.
+    let top = run(&["--mem", "8M", "--cells", "4"])?;
+    let place = top.to_string();
+    let file = large.to_string_lossy();
+    let limits = ["--mem", "1M", "--sockets", "0", "--cells", "0"];
+    ok(&[&["load", &file, "--parent", &place][..], &limits].concat())?;
+    let below = run(&["--parent", &place, "--mem", "7M", "--cells", "2"])?;
+    let mut above = Scope::start(rhizo, state, top)?;
+    let got = load(&mut above.connect()?, below, large_size, &open(&large)?)?;
+    let why = format!("cell {top} may hold 8.0 MiB: ");
+    expect(got, "a load under a child started since", &why)?;
+    above = Scope::start(rhizo, state, below)?;
+    let got = load(&mut above.connect()?, below, large_size, &open(&large)?)?;
+    let why = "a cell above has no room for more";
+    expect(got, "the same, scoped to the child", why)?;
+    drop(above);
+    ok(&["kill", &place])?;
+    // One without limits may have no child: refused before the load.
+    let free = run(&[])?;
+    let scope = Scope::start(rhizo, state, free)?;
+    let got = load(&mut scope.connect()?, free, 1 << 20, &open(&small)?)?;
+    expect(got, "a load under a cell without limits", "unlimited")?;
+    drop(scope);
+    ok(&["kill", &free.to_string()])?;
+    let _ = std::fs::remove_file(&small);
+    let _ = std::fs::remove_file(&large);
+    Ok(())
+}
+
+/// Spec `control-plane`, "Rows of ended cells" (change
+/// `bound-waiting-loads`): a cell of one domain prints and ends, then over
+/// 1,100 end in another, the first of them promoted to roots before. The
+/// table keeps its bound, the quiet domain's row and its output, and a
+/// client watching one of the cells gets its end.
+fn ended_rows(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<String>) -> Result {
+    const ROUNDS: usize = 11;
+    const COPIES: usize = 100;
+    const PROMOTED: usize = 10;
+    let over = |l: &str| {
+        ["exited", "killed", "faulted"]
+            .iter()
+            .any(|s| l.contains(s))
+    };
+    let row = |out: &str, id: &str| {
+        let line = out
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some(id));
+        line.map(String::from)
+    };
+    let ends =
+        || -> Result<usize> { Ok(ok(&["audit", "tail", "--kind", "ended"])?.lines().count()) };
+    let run = |more: &[&str]| -> Result<String> {
+        let words = ["run", "idle", "--detach", "--sockets", "0"];
+        cell_in(&ok(&[&words[..], more].concat())?).map(|id| id.to_string())
+    };
+    let quiet = cell_in(&ok(&["run", "hello", "--detach"])?)?.to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !row(&ok(&["ps"])?, &quiet).is_some_and(|l| l.contains("exited 0")) {
+        if Instant::now() > deadline {
+            return Err("`hello` did not end".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let template = run(&[])?;
+    ok(&["freeze", &template])?;
+    let busy = run(&["--mem", "40M", "--cells", "120"])?;
+    let copies = |n: usize, parent: &str, more: &[&str]| -> Result<Vec<String>> {
+        let n = n.to_string();
+        let words = [
+            "fork",
+            &template,
+            &n,
+            "--parent",
+            parent,
+            "--mem",
+            "256K",
+            "--sockets",
+            "0",
+            "--cells",
+            "0",
+        ];
+        let out = ok(&[&words[..], more].concat())?;
+        let ids = out.split(['[', ']']).nth(1).unwrap_or_default();
+        Ok(ids.split(", ").map(String::from).collect())
+    };
+    let before = ends()?;
+    let parent = run(&["--parent", &busy, "--mem", "4M", "--cells", "10"])?;
+    let promoted = copies(PROMOTED, &parent, &["--on-parent-end", "promote"])?;
+    ok(&["kill", &parent])?;
+    for cell in &promoted {
+        ok(&["kill", cell])?;
+    }
+    for round in 0..ROUNDS {
+        let parent = run(&["--parent", &busy, "--mem", "30M", "--cells", "100"])?;
+        let cells = copies(COPIES, &parent, &[])?;
+        let watch = (round == 0)
+            .then(|| {
+                Command::new(rhizo)
+                    .arg("--state")
+                    .arg(state)
+                    .args(["attach", &cells[0]])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| e.to_string())
+            })
+            .transpose()?;
+        ok(&["kill", &parent])?;
+        if let Some(watch) = watch {
+            let out = watch.wait_with_output().map_err(|e| e.to_string())?;
+            let said = [out.stdout, out.stderr].concat();
+            let said = String::from_utf8_lossy(&said);
+            if !said.contains("killed") {
+                return Err(format!("the end of watched cell {}: {said}", cells[0]));
+            }
+        }
+    }
+    let ended = 1 + PROMOTED + ROUNDS * (COPIES + 1);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ends()? < before + ended {
+        if Instant::now() > deadline {
+            return Err(format!("{} of {ended} ends audited", ends()? - before));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let out = ok(&["ps"])?;
+    let kept = out.lines().filter(|l| over(l)).count();
+    if kept != 1024 {
+        return Err(format!("{kept} rows of ended cells after {ended} ends"));
+    }
+    if let Some(cell) = promoted.iter().find(|c| row(&out, c).is_some()) {
+        return Err(format!(
+            "promoted cell {cell} counts for a domain of its own"
+        ));
+    }
+    let left = ok(&["attach", &quiet])?;
+    if !row(&out, &quiet).is_some_and(|l| l.contains("exited 0")) || !left.contains("hello") {
+        return Err(format!(
+            "cell {quiet} of a quiet domain lost its end or {left:?}"
+        ));
+    }
+    for cell in [&busy, &template] {
+        ok(&["kill", cell])?;
+    }
+    Ok(())
+}
+
+/// Spec `control-plane`, "Promotion under a scope" (change
+/// `refuse-scoped-promotion`): over `stream`, scoped to cell `root`, no new
+/// cell may be one that is promoted when its parent ends, nor a copy of a
+/// cell the `operator` gave that policy; ending its parent is allowed, and
+/// the cell, returned, goes by the operator's decision.
+fn scoped_promotions(
+    stream: &mut UnixStream,
+    root: u32,
+    operator: &dyn Fn() -> Result<(u32, u32)>,
+) -> Result<u32> {
+    use std::os::fd::AsRawFd;
+    let mut next = 200;
+    let mut call = |request: &Request, fd: Option<i32>| {
+        next += 1;
+        match fd {
+            Some(fd) => send_with(stream, &request.encode(next), fd)?,
+            None => stream
+                .write_all(&request.encode(next))
+                .map_err(|e| e.to_string())?,
+        }
+        read_reply(stream, next)
+    };
+    let cells = |call: &mut dyn FnMut(&Request, Option<i32>) -> Result<Message>| match call(
+        &Request::List,
+        None,
+    )? {
+        Message::Done {
+            body: Body::List(rows),
+            ..
+        } => Ok(rows.iter().map(|c| c.id).collect::<Vec<_>>()),
+        other => Err(format!("a scoped list: {other:?}")),
+    };
+    let promoted = Placement {
+        parent: root,
+        on_parent_end: rhizo_control::OnParentEnd::Promote,
+        limits: rhizo_control::Limits {
+            memory: 1 << 20,
+            cpu_ns: u64::MAX,
+            sockets: 0,
+            cells: 0,
+        },
+        ..Placement::root()
+    };
+    let fork = |cell, placement: &Placement| Request::Fork {
+        cell,
+        n: 1,
+        watch: false,
+        placement: placement.clone(),
+    };
+    let (from, _into) = std::io::pipe().map_err(|e| e.to_string())?;
+    let load = Request::Load {
+        size: 4096,
+        template: false,
+        host: rhizo_control::Host {
+            ip: [10, 0, 2, 2],
+            port: 9,
+            token: 1,
+        },
+        placement: promoted.clone(),
+        bind: Vec::new(),
+        bind_accel: Vec::new(),
+    };
+    let run = Request::Run(Run {
+        image: b"idle".to_vec(),
+        placement: promoted.clone(),
+        ..Run::default()
+    });
+    let last = cells(&mut call)?.into_iter().max().unwrap_or(0);
+    let mut denied = |request: &Request, fd| match call(request, fd)? {
+        Message::Failed {
+            error: rhizo_control::Error::Denied,
+            message,
+            ..
+        } if String::from_utf8_lossy(&message).contains("promoted at its parent's end") => Ok(()),
+        got => Err(format!(
+            "scoped to cell {root}: {request:?} would leave the subtree: {got:?}"
+        )),
+    };
+    denied(&run, None)?;
+    denied(&load, Some(from.as_raw_fd()))?;
+    let (above, leaver) = operator()?;
+    denied(&fork(leaver, &promoted), None)?;
+    denied(&fork(leaver, &Placement::root()), None)?;
+    let now = cells(&mut call)?;
+    if now.last() != Some(&leaver) || now.iter().filter(|&&c| c > last).count() != 2 {
+        return Err(format!("refused promotions made cells: {now:?}"));
+    }
+    match call(&Request::Kill(above), None)? {
+        Message::Done { .. } => {}
+        got => return Err(format!("scoped to cell {root}: kill {above}: {got:?}")),
+    }
+    match cells(&mut call)? {
+        left if left.contains(&leaver) => Err(format!("cell {leaver} was not promoted")),
+        _ => Ok(leaver),
+    }
+}
+
 /// Spec `control-plane`, "Scoped transfers" and "Minimum transfer rate"
 /// (change `scoped-transfers`): over `stream`, scoped to cell `root`, cell
 /// `child` is saved to a file the client passes, while the address it names
@@ -4443,19 +5010,7 @@ fn scoped_transfers(
     let mut next = 100;
     let mut call = |stream: &mut UnixStream, request: &Request, fd: Option<i32>| {
         next += 1;
-        match fd {
-            Some(fd) => send_with(stream, &request.encode(next), fd)?,
-            None => stream
-                .write_all(&request.encode(next))
-                .map_err(|e| e.to_string())?,
-        }
-        match read_reply(stream, next)? {
-            Message::Done { body, .. } => Ok(Ok(body)),
-            Message::Failed { message, .. } => {
-                Ok(Err(String::from_utf8_lossy(&message).into_owned()))
-            }
-            other => Err(format!("{request:?}: unexpected reply {other:?}")),
-        }
+        ask(stream, next, request, fd)
     };
     let own = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.set_nonblocking(true).map(|()| l))
@@ -4493,14 +5048,14 @@ fn scoped_transfers(
         return fail("resume", why);
     }
 
-    let load = |size| Request::Load {
+    let load = |size, memory| Request::Load {
         size,
         template: false,
         host,
         placement: Placement {
             parent: root,
             limits: rhizo_control::Limits {
-                memory: 8 << 20,
+                memory,
                 cpu_ns: u64::MAX,
                 sockets: 0,
                 cells: 0,
@@ -4511,7 +5066,7 @@ fn scoped_transfers(
         bind_accel: Vec::new(),
     };
     let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-    let loaded = match call(stream, &load(size), Some(file.as_raw_fd()))? {
+    let loaded = match call(stream, &load(size, 8 << 20), Some(file.as_raw_fd()))? {
         Ok(Body::Cell(id)) => id,
         got => return fail("load from a descriptor", format!("{got:?}")),
     };
@@ -4535,9 +5090,34 @@ fn scoped_transfers(
     }
     let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
     let again = call(stream, &save, Some(file.as_raw_fd()))?;
-    let _ = std::fs::remove_file(&path);
     if let Err(why) = again {
         return fail("save of the loaded cell", why);
+    }
+    // More than its parent may give: each resume is refused, and it waits
+    // under that parent still.
+    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&path);
+    let wide = match call(stream, &load(size, 1 << 30), Some(file.as_raw_fd()))? {
+        Ok(Body::Cell(id)) => id,
+        got => return fail("load of a cell too big for its parent", format!("{got:?}")),
+    };
+    for _ in 0..2 {
+        match call(stream, &Request::Resume(wide), None)? {
+            Err(why) if why.contains("suspended again") => {}
+            got => {
+                return fail(
+                    "resume of a cell too big for its parent",
+                    format!("{got:?}"),
+                );
+            }
+        }
+        match call(stream, &Request::List, None)? {
+            Ok(Body::List(rows)) if rows.iter().any(|c| c.id == wide) => {}
+            got => return fail("a refused resume left the subtree", format!("{got:?}")),
+        }
+    }
+    if let Err(why) = call(stream, &Request::Kill(wide), None)? {
+        return fail("kill of a cell whose resume was refused", why);
     }
     for request in [Request::Resume(loaded), Request::Kill(loaded)] {
         if call(&mut outside, &request, None)?.is_ok() {
@@ -4571,7 +5151,7 @@ fn scoped_transfers(
         }
     });
     let (before, t0) = (free_mib()?, Instant::now());
-    let slow = call(stream, &load(1 << 20), Some(from.as_raw_fd()))?;
+    let slow = call(stream, &load(1 << 20, 8 << 20), Some(from.as_raw_fd()))?;
     drop(from);
     let _ = fed.join();
     let took = t0.elapsed();

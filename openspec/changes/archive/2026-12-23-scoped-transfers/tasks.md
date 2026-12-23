@@ -32,3 +32,7 @@
     before (`/proc/self/task`, `/proc/self/fd`).
 - [x] 1.5 Docs: `docs/cell-hierarchy.md` says how a scoped client saves and
   loads.
+- [x] 1.6 Kernel: a resume whose placement is refused keeps the cell
+  waiting for the same parent (D4). Verify: the `control` step loads a cell
+  too big for its parent through a scoped socket; two resumes are refused,
+  and the same client lists and kills it.

@@ -11,9 +11,12 @@ use rhizo_hal::{ExitStatus, Power, Tlb};
 
 const KERNEL_CODE: u16 = 0x08;
 const TSS_SELECTOR: u16 = 0x18;
-/// `STAR` base for `SYSRET`: user data = base + 8 (0x28), user code =
-/// base + 16 (0x30), both with RPL 3.
-const SYSRET_BASE: u64 = 0x20;
+/// `STAR` base for `SYSRET`: user data = base + 8 (0x2b), user code =
+/// base + 16 (0x33), both with RPL 3. The RPL is in the base itself: Intel
+/// forces it onto both selectors, AMD onto `cs` only, so a base of 0x20
+/// left a cell's `ss` 0x28 after a system call on AMD and 0x2b after any
+/// other return (`IRETQ`).
+const SYSRET_BASE: u64 = 0x23;
 const DOUBLE_FAULT_IST: u8 = 1;
 const DOUBLE_FAULT_STACK_SIZE: usize = 16 * 1024;
 /// Stack the CPU switches to (TSS `RSP0`) on an exception from a cell.

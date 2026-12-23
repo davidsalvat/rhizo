@@ -412,6 +412,10 @@ pub trait Services: Console {
     /// data such as file blocks, names and thread records) without eating
     /// into the memory the kernel keeps for itself.
     fn can_store(&mut self, bytes: u64) -> bool;
+    /// The cell takes memory its limit has set aside for it: if the kernel
+    /// is short, what it holds beyond the limits (connections still
+    /// closing) gives way.
+    fn make_room(&mut self) {}
     /// The memory cells share in bytes, for `sysinfo` (fixed at boot).
     fn memory(&mut self) -> u64 {
         0
@@ -430,6 +434,9 @@ pub trait Services: Console {
     fn return_page(&mut self) -> Option<u64> {
         None
     }
+    /// The calling thread waits for the disk of a volume: what volumes ask
+    /// for is to be sent.
+    fn disk_wanted(&mut self) {}
     /// Cell `cell`'s call was refused `proto` to `ip`:`port` by its egress
     /// policy or the host's deny floor (`EACCES`): the kernel audits it
     /// (design D7 and D18 of `add-cell-hierarchy`).
@@ -637,7 +644,11 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     /// reservation holds, make its file names, file data, sockets and
     /// threads fail (finding S30 in `docs/security.md`).
     fn has_counted(&mut self, bytes: u64) -> bool {
-        self.reserved() || self.services.can_store(bytes)
+        if self.reserved() {
+            self.services.make_room();
+            return true;
+        }
+        self.services.can_store(bytes)
     }
 
     /// Whether the cell has a memory limit, so is in a reserved domain.
@@ -1085,7 +1096,9 @@ impl Abi {
         // is that low.
         if result <= -4096 {
             if result != BLOCK {
-                return self.wait_for_disk(cell, result);
+                let outcome = self.wait_for_disk(cell, result);
+                cx.services.disk_wanted();
+                return outcome;
             }
             cell.regs_mut().pc -= self.arch.syscall_len();
             cell.threads.block(Wait::Io { until: cx.deadline });
@@ -1452,9 +1465,7 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
     if mapped.is_err() {
         return -ENOMEM;
     }
-    if !fixed
-        || (addr >= MMAP_BASE && addr + len > cell.mmap_next && addr + len <= rhizo_cell::KV_BASE)
-    {
+    if !fixed || (addr + len > cell.mmap_next && addr + len <= rhizo_cell::KV_BASE) {
         cell.mmap_next = addr + len;
     }
     addr as i64

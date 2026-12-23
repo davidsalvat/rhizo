@@ -1070,18 +1070,67 @@ fn changes_commit_after_a_while() {
     let (disk, entry) = made(SMALL);
     let mut m = Machine::new(disk, &entry);
     assert!(m.volume.next(0).is_none(), "nothing to do");
+    assert_eq!(m.volume.due(0), None);
     m.call(|fs| fs.mkdir(None, b"/v/d")).unwrap();
     m.now = 1000;
+    let wants = |m: &Machine| m.volume.with(|t| t.wants_disk());
+    assert!(wants(&m), "a change to count from");
     assert!(!m.answer(0));
+    assert!(!wants(&m), "nothing until it is due");
+    assert_eq!(m.volume.due(m.now), Some(COMMIT_MS));
     m.now += COMMIT_MS - 1;
     assert!(!m.answer(0));
+    assert_eq!(m.volume.due(m.now), Some(1));
     m.now += 1;
+    assert_eq!(m.volume.due(m.now), Some(0));
     while m.answer(0) {}
+    assert_eq!(m.volume.due(m.now), None);
     assert_eq!(m.volume.durable(), Ok(2));
     m.now += 10 * COMMIT_MS;
     assert!(!m.answer(0), "one commit was enough");
     m.disk.cut(|| false);
     assert_eq!(names(&m.disk, &entry), ["/v/d"]);
+}
+
+#[test]
+fn a_volume_finishes_with_a_commit_only_if_it_changed() {
+    let (disk, entry) = made(SMALL);
+    let mut m = Machine::new(disk, &entry);
+    let durable = m.volume.durable().unwrap();
+    assert_eq!(m.volume.finish(), Ok(durable));
+    assert!(m.volume.next(m.now).is_none(), "nothing to write");
+    m.call(|fs| fs.mkdir(None, b"/v/d")).unwrap();
+    let last = m.volume.finish().unwrap();
+    assert!(last > durable);
+    while m.answer(0) {}
+    assert_eq!(m.volume.durable(), Ok(last));
+    m.disk.cut(|| false);
+    assert_eq!(names(&m.disk, &entry), ["/v/d"]);
+}
+
+/// What the kernel does with a cell's files besides calls: the copy a child
+/// starts with, and views of them for other cells.
+#[test]
+fn a_volume_stays_out_of_copies_of_a_cells_files() {
+    let (disk, entry) = made(SMALL);
+    let mut m = Machine::new(disk, &entry);
+    let fd = m.open("/v/f", CREATE).unwrap();
+    m.write(fd, 0, b"data").unwrap();
+    m.fs.put_file(b"/own", b"x").unwrap();
+    let mut bytes = Vec::new();
+    m.fs.encode(&mut bytes);
+    let mut copy = Fs::decode(&bytes).unwrap();
+    copy.forget_detached();
+    assert!(!copy.on_disk());
+    assert!(copy.read(fd, &mut [0; 4], None).is_err());
+    assert_eq!(copy.stat(None, b"/v/f").err(), Some(Error::NotFound));
+    assert!(copy.stat(None, b"/own").is_ok());
+
+    let invalid = Some(Error::Invalid);
+    assert_eq!(m.fs.snapshot(b"/v").err(), invalid);
+    let lock = |t| -> Box<dyn Lock> { Box::new(Alone(Mutex::new(t))) };
+    assert!(m.fs.share(b"/v", lock).is_err());
+    assert_eq!(m.dump()["/v/f"].as_deref(), Some(&b"data"[..]));
 }
 
 #[test]
@@ -1217,8 +1266,10 @@ fn a_commit_whose_flush_failed_is_dropped() {
     m.now += 2 * COMMIT_MS;
     m.send();
     assert!(m.flying.is_empty() && !m.volume.is_committing());
+    assert_eq!(m.volume.last(), last, "still needed to attach it again");
     m.fs.mkdir(None, b"/v/d").unwrap();
     m.sync();
+    assert_eq!(m.volume.last(), None, "a later commit is durable");
     m.disk.cut(|| false);
     let mut m = Machine::new(m.disk, &entry);
     let dump = m.dump();

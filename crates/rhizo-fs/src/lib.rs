@@ -28,6 +28,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Bound;
 
 pub use codec::Base;
 pub use codec::DecodeError;
@@ -65,7 +66,22 @@ pub const NAME_COST: u64 = 256;
 /// list that grew may have room for as many again. A block's slot is left
 /// out, small beside its bytes.
 pub const HOLE_COST: u64 = 16;
+/// Kernel memory that keeping a description's place in a directory takes
+/// besides the name, counted against the cell's memory
+/// ([`Tables::charged`]): its entry in a list with room to grow.
+const PLACE_COST: u64 = 128;
+/// The most a description's place in a directory counts.
+pub const PLACE_MAX: u64 = PLACE_COST + NAME_MAX as u64;
+/// Kernel memory a descriptor watched by an `epoll` instance takes, counted
+/// against the cell's memory ([`Tables::charged`]): its entry, twice, as a
+/// list that grew may have room for as many again.
+pub const INTEREST_COST: u64 = 2 * core::mem::size_of::<io::Interest>() as u64;
 const ROOT: Ino = 0;
+
+/// A place in a directory being read ([`Fs::dir_place`]): its offset, and
+/// the last name given.
+#[derive(Debug)]
+pub struct DirPlace(u64, Option<Vec<u8>>);
 
 /// Why an operation failed, with its Linux error number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,6 +348,7 @@ enum Target {
 #[derive(Debug, Clone)]
 struct Desc {
     target: Target,
+    /// Of a directory, the entries read (`.` and `..` included).
     offset: u64,
     flags: u32,
     refs: u32,
@@ -364,6 +381,8 @@ pub struct DirEntry {
     pub ino: u64,
     pub kind: Kind,
     pub name: Vec<u8>,
+    /// The offset after it, to go on from there.
+    pub next: u64,
 }
 
 /// Origin of `lseek`.
@@ -440,6 +459,8 @@ pub struct Tables {
     socket_descs: u32,
     /// Pipes, each counted at its capacity against the cell's memory.
     pipes: u32,
+    /// Entries of the `epoll` interest lists, [`INTEREST_COST`] each.
+    interests: u64,
     /// Pipes, event counters and `epoll` instances.
     objects: Vec<Option<Arc<io::Object>>>,
     /// Socket handles whose last description closed, for the kernel to
@@ -464,6 +485,12 @@ pub struct Tables {
     /// Views mounted in the tree, once there is one (module `view`).
     views: Option<Box<view::Views>>,
 
+    /// Of each description in the middle of a directory, the last name it
+    /// gave: reading goes on after it, whatever was made or removed since.
+    /// None once its offset is moved. Most cells have none.
+    places: Vec<(u32, Box<[u8]>)>,
+    /// Bytes they take: [`PLACE_COST`] and the name each.
+    place_bytes: u64,
     /// Counts changes to pipes, event counters and `epoll` instances
     /// ([`Tables::changes`]).
     changes: u64,
@@ -492,9 +519,12 @@ impl Tables {
             cwd: ROOT,
             used: 0,
             holes: 0,
+            places: Vec::new(),
+            place_bytes: 0,
             names: 0,
             socket_descs: 0,
             pipes: 0,
+            interests: 0,
             objects: Vec::new(),
             released: Vec::new(),
             fd_limit: FD_MAX,
@@ -603,8 +633,33 @@ impl Tables {
         }
     }
 
+    /// The last name description `d` gave of its directory, if it is in the
+    /// middle of one.
+    fn place(&self, d: u32) -> Option<&[u8]> {
+        let place = self.places.iter().find(|p| p.0 == d)?;
+        Some(&place.1)
+    }
+
+    /// Keeps `name` as the place of description `d`, or none.
+    fn set_place(&mut self, d: u32, name: Option<Vec<u8>>) {
+        if let Some(at) = self.places.iter().position(|p| p.0 == d) {
+            let (_, old) = self.places.swap_remove(at);
+            self.place_bytes -= PLACE_COST + old.len() as u64;
+        }
+        if let Some(name) = name {
+            self.place_bytes += PLACE_COST + name.len() as u64;
+            self.places.push((d, name.into_boxed_slice()));
+        }
+        if self.places.capacity() > 4 * self.places.len() {
+            self.places.shrink_to(2 * self.places.len());
+        }
+    }
+
     /// Frees description `d`.
     fn free_desc(&mut self, d: u32) {
+        if !self.places.is_empty() {
+            self.set_place(d, None);
+        }
         match self.descs[d as usize].take().map(|d| d.target) {
             Some(Target::Socket(_)) => self.socket_descs -= 1,
             Some(Target::View(slot)) => self.drop_view_slot(slot),
@@ -614,11 +669,16 @@ impl Tables {
 
     /// Kernel memory these tables hold for the cell, counted against its
     /// memory (design D4 of `add-cell-hierarchy`): its file blocks, shared
-    /// ones included, the holes between them, and its names. A fork starts
-    /// with its parent's. The volumes of its live views it owns count too (design D11), and
-    /// views of others' files do not.
+    /// ones included, the holes between them, its names, its `epoll`
+    /// interests, and its places in the directories it reads. A fork starts
+    /// with its parent's. The volumes of its live views it owns count too
+    /// (design D11), and views of others' files do not.
     pub fn charged(&self) -> u64 {
-        let own = self.used * BLOCK as u64 + self.holes * HOLE_COST + self.names;
+        let own = self.used * BLOCK as u64
+            + self.holes * HOLE_COST
+            + self.names
+            + self.interests * INTEREST_COST
+            + self.place_bytes;
         match self.views {
             None => own,
             Some(_) => own + self.owned_volumes(),
@@ -638,13 +698,14 @@ impl Tables {
         self.pipes
     }
 
+    /// The number of `fd`'s description.
+    fn description(&self, fd: Fd) -> Result<u32> {
+        let slot = self.fds.get(fd as usize).copied().flatten();
+        Ok(slot.ok_or(Error::BadFd)?.0)
+    }
+
     fn desc(&self, fd: Fd) -> Result<&Desc> {
-        let (d, _) = self
-            .fds
-            .get(fd as usize)
-            .copied()
-            .flatten()
-            .ok_or(Error::BadFd)?;
+        let d = self.description(fd)?;
         Ok(self.descs[d as usize]
             .as_ref()
             .expect("descriptions in use"))
@@ -801,6 +862,10 @@ impl Tables {
         flags: OpenFlags,
         access: u32,
     ) -> Result<Fd> {
+        // As on Linux, nothing is made or emptied without a descriptor for it.
+        if (flags.create || flags.truncate) && !self.fds_free(1) {
+            return Err(Error::TooManyFiles);
+        }
         if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
             return self.open_view(mount, base, rest, flags, access);
         }
@@ -1221,7 +1286,12 @@ impl Tables {
             .checked_add(offset)
             .filter(|&o| o >= 0)
             .ok_or(Error::Invalid)?;
+        let moved = desc.offset != new as u64;
         desc.offset = new as u64;
+        if moved && !self.places.is_empty() {
+            let d = self.description(fd)?;
+            self.set_place(d, None);
+        }
         Ok(new as u64)
     }
 
@@ -1598,37 +1668,116 @@ impl Tables {
 
     /// `getdents64`: entries of directory `fd` from its offset (an entry
     /// index; `.` and `..` first), handed to `emit` until it returns `false`
-    /// (no room); the offset advances past those taken.
-    pub fn read_dir(&mut self, fd: Fd, mut emit: impl FnMut(&DirEntry) -> bool) -> Result<usize> {
+    /// (no room); the offset advances past those taken. Names come in their
+    /// order from the one after the last given, so one that stays is given
+    /// once, whatever else is made or removed. Holds at most [`PLACE_MAX`]
+    /// bytes more ([`charged`](Self::charged)).
+    pub fn read_dir(&mut self, fd: Fd, emit: impl FnMut(&DirEntry) -> bool) -> Result<usize> {
+        Ok(self.read_dir_with(fd, true, emit)?.unwrap_or(0))
+    }
+
+    /// [`read_dir`](Self::read_dir) that holds nothing more, for a cell with
+    /// no memory left: `None`, moving nothing, if it would stop among the
+    /// names, with no place to go on from. At the end the offset is the
+    /// entries given, as if none had gone: a cell that removes what it read
+    /// then reads nothing more, and one that makes names may miss some or
+    /// read some again.
+    pub fn read_dir_to_end(
+        &mut self,
+        fd: Fd,
+        emit: impl FnMut(&DirEntry) -> bool,
+    ) -> Result<Option<usize>> {
+        self.read_dir_with(fd, false, emit)
+    }
+
+    fn read_dir_with(
+        &mut self,
+        fd: Fd,
+        keep: bool,
+        mut emit: impl FnMut(&DirEntry) -> bool,
+    ) -> Result<Option<usize>> {
+        let mut ended = true;
+        let mut emit = |e: &DirEntry| {
+            ended = emit(e);
+            ended
+        };
+        let d = self.description(fd)?;
         let desc = self.desc(fd)?;
-        let ino = match desc.target {
-            Target::Inode(ino) => ino,
-            Target::View(_) | Target::Revoked => return self.read_dir_view(fd, &mut emit),
+        let (start, place) = (desc.offset, self.place(d));
+        let (taken, last) = match desc.target {
+            Target::Inode(ino) => self.entries_from(ino, start, place, &mut emit)?,
+            Target::View(_) | Target::Revoked => {
+                self.entries_of_view(fd, start, place, &mut emit)?
+            }
             _ => return Err(Error::NotDir),
         };
+        if taken > 0 {
+            let offset = start + taken as u64;
+            // `.` and `..` are no place among the names.
+            let among = offset > 2;
+            if among && !keep && !ended {
+                return Ok(None);
+            }
+            self.desc_mut(fd)?.offset = offset;
+            self.set_place(d, last.filter(|_| among && keep));
+        }
+        Ok(Some(taken))
+    }
+
+    /// Where [`read_dir`](Self::read_dir) of `fd` goes on from, to go back
+    /// to with [`set_dir_place`](Self::set_dir_place).
+    pub fn dir_place(&self, fd: Fd) -> Result<DirPlace> {
+        let place = self.place(self.description(fd)?).map(<[u8]>::to_vec);
+        Ok(DirPlace(self.desc(fd)?.offset, place))
+    }
+
+    /// Takes `fd` back to `place`, which [`dir_place`](Self::dir_place) gave.
+    pub fn set_dir_place(&mut self, fd: Fd, DirPlace(offset, place): DirPlace) {
+        if let (Ok(d), Ok(desc)) = (self.description(fd), self.desc_mut(fd)) {
+            desc.offset = offset;
+            self.set_place(d, place);
+        }
+    }
+
+    /// The entries of directory `ino` after `place`, or from the entry
+    /// `start` without one, handed to `emit` until it returns `false`: how
+    /// many, and the last one's name.
+    pub(crate) fn entries_from(
+        &self,
+        ino: Ino,
+        start: u64,
+        place: Option<&[u8]>,
+        emit: &mut dyn FnMut(&DirEntry) -> bool,
+    ) -> Result<(usize, Option<Vec<u8>>)> {
         let Node::Dir { entries, parent } = &self.inode(ino).node else {
             return Err(Error::NotDir);
         };
-        let start = desc.offset as usize;
-        let dots = [(b".".to_vec(), ino), (b"..".to_vec(), *parent)];
+        let (skip, from) = match place {
+            Some(name) => (0, Bound::Excluded(name)),
+            None => ((start as usize).saturating_sub(2), Bound::Unbounded),
+        };
+        let dots = [(&b"."[..], ino), (&b".."[..], *parent)];
+        let named = entries.range::<[u8], _>((from, Bound::Unbounded));
         let all = dots
-            .iter()
-            .cloned()
-            .chain(entries.iter().map(|(n, &i)| (n.clone(), i)));
+            .into_iter()
+            .skip(start as usize)
+            .chain(named.skip(skip).map(|(n, &i)| (&n[..], i)));
         let mut taken = 0;
-        for (name, i) in all.skip(start) {
+        let mut last = None;
+        for (name, i) in all {
             let entry = DirEntry {
                 ino: i as u64 + 1,
                 kind: kind_of(self.inode(i)),
-                name,
+                name: name.to_vec(),
+                next: start + taken as u64 + 1,
             };
             if !emit(&entry) {
                 break;
             }
             taken += 1;
+            last = Some(entry.name);
         }
-        self.desc_mut(fd)?.offset = (start + taken) as u64;
-        Ok(taken)
+        Ok((taken, last))
     }
 
     /// Creates `path` with `data`, making its directories (host seeding of a

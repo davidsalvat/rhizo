@@ -560,9 +560,29 @@ fn json_string(rest: &str) -> &str {
 }
 
 fn echo(mut stream: TcpStream) {
+    // The connections held for each tag; `None` once its keeper ended, as
+    // they may be read after it.
+    type Held = BTreeMap<Vec<u8>, Option<Vec<TcpStream>>>;
+    static HELD: Mutex<Held> = Mutex::new(BTreeMap::new());
     let _ = stream.set_nodelay(true);
     let mut buf = [0u8; 4096];
     while let Ok(n) = stream.read(&mut buf) {
+        // `hold TAG`: a peer that does not close when its client does, but
+        // once the connection that said `keep TAG` ends.
+        if let Some(tag) = buf[..n].strip_prefix(b"hold ") {
+            if let Ok(mut held) = HELD.lock()
+                && let Some(held) = held.entry(tag.to_vec()).or_insert(Some(Vec::new()))
+            {
+                held.push(stream);
+            }
+            return;
+        }
+        if let Some(tag) = buf[..n].strip_prefix(b"keep ") {
+            let tag = tag.to_vec();
+            while stream.read(&mut buf).is_ok_and(|n| n > 0) {}
+            let _ = HELD.lock().map(|mut held| held.insert(tag, None));
+            return;
+        }
         if n == 0 || stream.write_all(&buf[..n]).is_err() {
             break;
         }

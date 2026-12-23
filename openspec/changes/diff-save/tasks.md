@@ -17,9 +17,9 @@
 
 ## 3. Control plane
 
-- [ ] 3.1 `rhizo save --track` and `--since`, `rhizo load` rebuilding a chain of diffs on the host (D3); verify `cargo test -p rhizo-cli` and the `control` test step's new scenarios
+- [x] 3.1 `rhizo save --track` and `--since`, `rhizo load` rebuilding a chain of diffs on the host (D3); verify `cargo test -p rhizo-cli` and the `control` test step's new scenarios
 
 ## 4. Benchmarks and comparison
 
 - [ ] 4.1 `cell.save_diff_bytes`, `cell.save_diff_us`, `cell.track_fault_insns` with baselines, existing metrics not worse (D6); verify `cargo xtask bench --icount-only --check` on both architectures
-- [ ] 4.2 The diff-on-disk column in `cargo xtask compare` and `docs/comparison.md` from a `compare` run; verify the figures are read from the run's artifact
+- [x] 4.2 The diff-on-disk column in `cargo xtask compare` and `docs/comparison.md` from a `compare` run; verify the figures are read from the run's artifact

@@ -128,6 +128,11 @@ a secret of the transfer and is never written.
 - `inside` answers for such an entry from that parent: inside when the
   parent is. `list`, `resume`, `save`, `kill` and `output` follow.
 - A cell loaded as a root by the operator stays outside every subtree.
+- A resume whose placement is refused leaves the cell suspended, waiting
+  for the same parent, and so inside where it was; its bindings are
+  dropped, as a refused binding drops them. If the cell cannot be
+  suspended again (no memory for it), it is ended: it would run as a root,
+  outside its parent's limits and policies.
 - If the parent ended meanwhile, the entry is outside, and `resume` fails
   as it does today for the operator.
 

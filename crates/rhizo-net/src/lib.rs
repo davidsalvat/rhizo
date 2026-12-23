@@ -52,11 +52,13 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-pub use record::{DecodeError, Park, Record, Saved, decode_records, encode_records};
+pub use record::{
+    DecodeError, Park, RECORDS_MAX, Record, Saved, decode_records, encode_records, records_room,
+};
 use rhizo_cap::{Channels, Rights};
 pub use rhizo_cap::{Egress, Proto, Rule};
 use smoltcp::iface::SocketHandle;
-pub use wire::WireConfig;
+pub use wire::{MANY_CLOSING, WireConfig};
 use wire::{Progress, Wire};
 
 /// A socket, as a descriptor holds it.

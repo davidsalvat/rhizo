@@ -530,11 +530,22 @@ starts, so that the first cell to use one tells no other domain anything.
 ### Requirement: Scoped host access
 `rhizo scope N --socket PATH` SHALL serve on PATH requests limited to
 `N`'s subtree: the kernel SHALL refuse any whose target is outside it,
-that moves a cell out of it, or that widens a policy or a limit.
+that moves a cell out of it, or that widens a policy or a limit. A cell
+loaded suspended under a parent in the subtree SHALL count as inside it
+before it resumes, and still after a resume whose placement is refused,
+which SHALL NOT leave it running outside that parent.
 
 #### Scenario: Out of scope
 - **WHEN** a client of a socket scoped to cell 3 kills cell 3's child, then asks to kill cell 9 of another domain
 - **THEN** the first succeeds and the second is refused, and cell 9 runs on
+
+#### Scenario: A loaded cell before it resumes
+- **WHEN** a client of a socket scoped to cell 3 loads a suspended cell under cell 3
+- **THEN** it can list, save, resume and kill it, and a client of a socket scoped to another cell is refused each
+
+#### Scenario: A loaded cell whose placement is refused
+- **WHEN** a client of a socket scoped to cell 3 loads a cell under cell 3 with more memory than cell 3 may give, and resumes it
+- **THEN** the resume is refused, and the same client still lists the cell, suspended, and kills it
 
 ### Requirement: Audit log
 The kernel SHALL send the host an audit record, with a sequence number,
@@ -617,3 +628,106 @@ existing `Failed` and `BadSnapshot` errors with their message.
 #### Scenario: Load refused
 - **WHEN** `rhizo load` is given a file whose recorded CPU features this host lacks
 - **THEN** it fails, saying `cpu profile` with the profile name and the features missing
+
+### Requirement: Scoped transfers
+A scoped client SHALL NOT choose where the kernel connects. `rhizo scope`
+SHALL open the listener of each `save` and `load` itself, put its own
+address and token in the request, and copy the bytes between it and a file
+descriptor the client passes with the request; a transfer request without
+one SHALL be refused. The audit record of a scoped transfer SHALL name the
+address and port, never the token.
+
+#### Scenario: A client names an address
+- **WHEN** a scoped client saves a cell of its subtree, naming a listener of its own, and passes a descriptor
+- **THEN** the listener gets no connection, the descriptor holds the file, and the audit record names the relay's address and port
+
+#### Scenario: No descriptor
+- **WHEN** a scoped client asks for a `save` and passes no descriptor
+- **THEN** it is refused with the reason, and the kernel gets no request
+
+### Requirement: Scoped transfers end
+A scoped transfer SHALL end, and its listener, its thread and the client's
+descriptor with it, when the kernel's connection closes, when the kernel
+replies, and when the client disconnects, whatever the client's descriptor
+does. A `load` whose descriptor ends before the announced size SHALL fail
+with an error that says so. One `rhizo scope` SHALL run at most 4
+transfers at once and refuse more.
+
+#### Scenario: A pipe that never gives a byte
+- **WHEN** a scoped client loads from a pipe nobody writes to, then disconnects
+- **THEN** the transfer ends, and `rhizo scope` holds no thread or descriptor more than before it
+
+#### Scenario: A short file
+- **WHEN** a scoped client announces a load of 1 MiB and its descriptor ends after 1,000 bytes
+- **THEN** the load is refused, saying how many bytes came of how many
+
+### Requirement: Minimum transfer rate
+The kernel SHALL end a `save` or a `load` that moves less than 1 MiB in
+10 s before its last byte, and reply that it stalled.
+
+#### Scenario: One byte at a time
+- **WHEN** the host's end of a `load` sends one byte every 9 s
+- **THEN** the load is refused within 20 s and the next request is served
+
+### Requirement: Promotion under a scope
+The kernel SHALL count as moved out of the subtree, and refuse to a scoped
+client, a new cell that would be promoted when its parent ends. A cell to
+which the operator or another cell gave that policy SHALL still be promoted
+when a scoped client ends its parent.
+
+#### Scenario: A cell that would leave at its parent's end
+- **WHEN** a client scoped to cell 3 asks for a cell under cell 3 with the policy `promote`, by `run`, `load` or `fork`, or forks a running cell that has it
+- **THEN** each is refused as denied, and no cell is made
+
+#### Scenario: The operator's promotion
+- **WHEN** the operator starts a cell with the policy `promote` in cell 3's subtree, and a client scoped to cell 3 ends its parent
+- **THEN** the cell runs on as a root
+
+### Requirement: Cells that wait for a parent
+The kernel SHALL refuse a `load` of a suspended cell under a parent, before
+any byte moves and with the figure passed, when the parent may have no
+children, when the cells waiting for it would be, with the new one, more
+than the children it may still have, or when their snapshots would together
+be larger than the memory it has free. What waits in the whole subtree of
+each ancestor with limits SHALL fit that ancestor's own limits too. A load
+being received SHALL count as waiting.
+
+#### Scenario: More cells than the parent may have
+- **WHEN** a scoped client loads idle cells under a parent with room for 2 more, and resumes none
+- **THEN** the third load is refused saying so, and after one of the two is killed another load succeeds
+
+#### Scenario: More memory than the parent has
+- **WHEN** a client loads under a parent a snapshot larger than the memory the parent has free
+- **THEN** the load is refused with both sizes, and the host's end of the transfer gets no connection
+
+#### Scenario: Load, start a child, load under the child
+- **WHEN** snapshots that fill a cell's memory limit wait for it, a child is then started under it with room of its own, and a snapshot is loaded under that child
+- **THEN** the load is refused with the ancestor's figure
+
+### Requirement: Rows of ended cells
+The control kernel SHALL keep the rows of at most 1,024 ended cells and
+4 MiB of their output. Past either, the domain with the most of it SHALL
+forget its cell that ended first, only after that cell's watchers got its
+last output and its end, and the host its audit record. A promoted cell
+SHALL count for the domain it came from.
+
+#### Scenario: Run and kill for ever
+- **WHEN** a client runs and kills an idle cell 1,100 times
+- **THEN** the list holds 1,024 ended cells, and the audit log has 1,100 ends
+
+#### Scenario: A quiet neighbour
+- **WHEN** a cell of one domain prints and ends, and a client in another domain then runs and kills 1,100 cells, some of them promoted to roots first
+- **THEN** the first cell is still listed with its exit status, and its output is still read
+
+### Requirement: Waiting cells and changes of their parent
+Cells already waiting for a parent SHALL stay when its room shrinks, their
+resume refused if they no longer fit, and SHALL be ended when it ends, also
+when its own parent's end ended it.
+
+#### Scenario: A parent narrowed
+- **WHEN** a cell waits for a parent whose limits are then lowered below what the cell asks for
+- **THEN** the cell is still listed, its resume is refused, and it still waits
+
+#### Scenario: A parent that ends
+- **WHEN** a cell waits for a parent, and the parent of that parent is killed
+- **THEN** `ps` shows the waiting cell killed, and the audit log has its end

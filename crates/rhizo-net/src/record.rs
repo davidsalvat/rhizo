@@ -146,8 +146,20 @@ impl Reader<'_> {
     }
 }
 
+/// Most records of one cell: one for each open description, and one for
+/// each channel in `/run/rhizo`, which are fewer.
+pub const RECORDS_MAX: usize = 2 * rhizo_cap::limits::DESCRIPTORS_MAX as usize;
+
+/// The bytes [`decode_records`] takes at most in memory for `bytes`: a
+/// record each, and the paths.
+pub fn records_room(bytes: &[u8]) -> u64 {
+    let count = Reader(bytes).u32().unwrap_or(0) as usize;
+    let count = if count > RECORDS_MAX { 0 } else { count };
+    (count * size_of::<Record>() + 2 * bytes.len()) as u64
+}
+
 /// Decodes a list written by [`encode_records`]; `bytes` must hold exactly
-/// one.
+/// one, of at most [`RECORDS_MAX`].
 pub fn decode_records(bytes: &[u8]) -> core::result::Result<Vec<Record>, DecodeError> {
     use DecodeError::Corrupt;
     // Most cells resumed have no socket: an empty list, at once.
@@ -158,6 +170,9 @@ pub fn decode_records(bytes: &[u8]) -> core::result::Result<Vec<Record>, DecodeE
     let count = r.u32()? as usize;
     if count > bytes.len() {
         return Err(DecodeError::Truncated);
+    }
+    if count > RECORDS_MAX {
+        return Err(Corrupt);
     }
     let mut records = Vec::with_capacity(count);
     for _ in 0..count {

@@ -324,6 +324,58 @@ fn epoll_reports_ready_entries_with_their_data() {
     }
 }
 
+/// An `epoll` instance holding the read ends of `n` pipes, each entry with
+/// `events` and its number as data; the pipes' write ends.
+fn epoll_of_pipes(w: &mut World, n: u64, events: u32) -> (u64, Vec<u64>) {
+    let ep = w.call(EPOLL_CREATE1, &[0]).0 as u64;
+    let writers = (0..n).map(|i| {
+        w.call(PIPE2, &[OUT, 0]);
+        let (r, wr) = w.fds_at(OUT);
+        w.poke(BUF, &u64::from(events).to_le_bytes());
+        w.poke(BUF + 8, &i.to_le_bytes());
+        assert_eq!(w.call(EPOLL_CTL, &[ep, 1, r, BUF]).0, 0);
+        wr
+    });
+    let writers = writers.collect();
+    (ep, writers)
+}
+
+/// With more descriptors ready than a call takes, the calls that follow
+/// report the others first: a descriptor always ready hides none.
+#[test]
+fn epoll_reports_every_ready_entry_in_turn() {
+    let mut w = World::new(Arch::Aarch64);
+    let (ep, writers) = epoll_of_pipes(&mut w, 5, EPOLLIN);
+    for i in [0, 2, 4] {
+        w.call(WRITE, &[writers[i], BUF, 1]);
+    }
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        assert_eq!(w.call(EPOLL_PWAIT, &[ep, OUT, 2, 0, 0]).0, 2);
+        seen.push([w.peek(OUT + 8, 1)[0], w.peek(OUT + 24, 1)[0]]);
+    }
+    assert_eq!(seen, [[0, 2], [4, 0], [2, 4]]);
+}
+
+/// Errors and hang-ups are reported whatever events an entry asks for, none
+/// included, but not for a one-shot entry that fired.
+#[test]
+fn epoll_reports_hang_ups_to_an_entry_without_events() {
+    let mut w = World::new(Arch::Aarch64);
+    let (ep, writers) = epoll_of_pipes(&mut w, 1, 0);
+    w.call(WRITE, &[writers[0], BUF, 1]);
+    let wait = [ep, OUT, 4, 0, 0];
+    assert_eq!(w.call(EPOLL_PWAIT, &wait).0, 0, "readable is not asked for");
+    w.call(CLOSE, &[writers[0]]);
+    assert_eq!(w.call(EPOLL_PWAIT, &wait).0, 1);
+    assert_eq!(w.peek(OUT, 4), 0x10u32.to_le_bytes(), "EPOLLHUP");
+    let (ep, writers) = epoll_of_pipes(&mut w, 1, EPOLLONESHOT);
+    w.call(CLOSE, &[writers[0]]);
+    let wait = [ep, OUT, 4, 0, 0];
+    assert_eq!(w.call(EPOLL_PWAIT, &wait).0, 1);
+    assert_eq!(w.call(EPOLL_PWAIT, &wait).0, 0, "one-shot");
+}
+
 #[test]
 fn tcp_over_loopback_in_one_cell() {
     let mut w = World::new(Arch::Aarch64);
@@ -670,6 +722,40 @@ fn broken_pipes_raise_sigpipe() {
         (-EPIPE, Outcome::Signal)
     );
     assert_ne!(pending(&w), 0);
+}
+
+/// What the card takes for a connection, or for a UDP socket at its first
+/// datagram, is asked of the kernel when it is taken: a cell without a
+/// memory limit is refused if the kernel is short, and one with a limit has
+/// it set aside.
+#[test]
+fn the_card_takes_memory_the_kernel_has() {
+    for limited in [false, true] {
+        let mut w = World::new(Arch::Aarch64);
+        let mut link = rhizo_hal::testing::QueueLink::default();
+        let config = rhizo_net::WireConfig::Static {
+            addr: [10, 0, 0, 2],
+            prefix: 24,
+            gateway: None,
+        };
+        w.net.attach(&mut link, config, 0, 7);
+        w.net.set_egress(w.cell.id, rhizo_cap::Egress::Full);
+        if limited {
+            w.frames.metered = Some((0, 1024));
+        }
+        w.poke(ADDR, &sin([10, 0, 0, 1], 80));
+        let tcp = w.call(SOCKET, &[2, 1 | O_NONBLOCK, 0]).0 as u64;
+        let udp = w.call(SOCKET, &[2, 2 | O_NONBLOCK, 0]).0 as u64;
+        w.services.room = Some(4096);
+        let send = [udp, DATA, 8, 0, ADDR, 16];
+        if !limited {
+            assert_eq!(w.call(CONNECT, &[tcp, ADDR, 16]).0, -12, "ENOMEM");
+            assert_eq!(w.call(SENDTO, &send).0, -12, "ENOMEM");
+            w.services.room = None;
+        }
+        assert_eq!(w.call(SENDTO, &send).0, 8);
+        assert_eq!(w.call(CONNECT, &[tcp, ADDR, 16]).0, -115);
+    }
 }
 
 /// A connection through the card that is still closing counts as one of its

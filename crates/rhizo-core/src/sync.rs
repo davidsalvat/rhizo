@@ -72,6 +72,11 @@ impl<T> SpinLock<T> {
         Guard(self)
     }
 
+    /// Whether CPU `cpu`, the one asking, holds the lock.
+    pub fn is_held_by(&self, cpu: usize) -> bool {
+        self.holder.load(Ordering::Relaxed) == cpu as u32 + 1
+    }
+
     /// Takes the lock for CPU `cpu`, waiting while another CPU holds it.
     #[inline(always)]
     fn acquire(&self, cpu: usize) {

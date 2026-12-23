@@ -24,6 +24,10 @@ pub(super) struct Refs {
     /// its frames they name: 0 for any other. Every frame of such a page
     /// has [`SPLIT`] as its extra references. Grown on demand.
     split: Vec<u32>,
+    /// Frames whose holders dropped a reference and left another: at most
+    /// as many went from shared to one holder's alone (design D3 of
+    /// `keep-mapped-images`).
+    pub(super) dropped: u64,
 }
 
 /// The extra references of every frame of a split 2 MiB page (see
@@ -68,6 +72,7 @@ impl Refs {
 
     /// [`drop_split`](Self::drop_split) `refs` times.
     fn drop_splits(&mut self, phys: u64, refs: u64) -> bool {
+        self.dropped += LARGE_FRAMES as u64;
         let at = block(phys);
         self.split[at] -= refs as u32;
         let last = self.split[at] == 0;
@@ -75,6 +80,15 @@ impl Refs {
             self.extra[at * LARGE_FRAMES..(at + 1) * LARGE_FRAMES].fill(0);
         }
         last
+    }
+
+    /// Whether frame `phys` has more than one reference.
+    #[inline(always)]
+    pub(super) fn is_shared(&self, phys: u64) -> bool {
+        match self.extra.get((phys / FRAME_SIZE) as usize) {
+            Some(&e) => e > 0 && (e != SPLIT || self.split_refs(phys) > 1),
+            None => false,
+        }
     }
 
     #[inline(always)]
@@ -101,6 +115,7 @@ pub(super) static SHARED: Global<Refs> = Global::new(Refs {
     extra: Vec::new(),
     kept: Vec::new(),
     split: Vec::new(),
+    dropped: 0,
 });
 
 /// Makes the bitmap of kept frames and the counts of split pages at boot:
@@ -148,12 +163,17 @@ impl Frames for KernelFrames {
 
     /// What the kernel keeps for itself only once nothing else is left.
     fn alloc_set_aside(&mut self) -> Option<u64> {
-        self.alloc().or_else(|| memory::alloc_set_aside(1))
+        self.alloc().or_else(|| {
+            closing_gives_way(0);
+            memory::alloc_set_aside(1)
+        })
     }
 
     fn alloc_large_set_aside(&mut self) -> Option<u64> {
-        self.alloc_large()
-            .or_else(|| memory::alloc_set_aside((LARGE_PAGE_SIZE / FRAME_SIZE) as usize))
+        self.alloc_large().or_else(|| {
+            closing_gives_way(0);
+            memory::alloc_set_aside((LARGE_PAGE_SIZE / FRAME_SIZE) as usize)
+        })
     }
 
     fn free(&mut self, phys: u64, size: PageSize) {
@@ -183,10 +203,7 @@ impl Frames for KernelFrames {
 
     fn is_shared(&self, phys: u64) -> bool {
         let _p = cost::scope(Part::Frames);
-        SHARED.with(|s| match s.extra.get((phys / FRAME_SIZE) as usize) {
-            Some(&e) => e > 0 && (e != SPLIT || s.split_refs(phys) > 1),
-            None => false,
-        })
+        SHARED.with(|s| s.is_shared(phys))
     }
 
     fn try_share(&mut self, phys: u64) -> bool {
@@ -278,6 +295,7 @@ fn drop_ref(phys: u64, size: PageSize) -> bool {
     let (shared, credit) = match s.extra.get_mut(index) {
         Some(extra) if *extra > 0 && *extra != SPLIT => {
             *extra -= 1;
+            s.dropped += frames as u64;
             (true, !s.is_kept(index))
         }
         Some(&mut SPLIT) => {

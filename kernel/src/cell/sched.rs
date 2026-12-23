@@ -200,7 +200,13 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
         if s.running == 0 && prof::on() {
             prof::nothing_runs(now);
         }
-        if s.running == 0 && wake.is_none() {
+        // A cell queued for another class of CPUs (exclusive sets) will run:
+        // one of them looks after this one lets go of the lock, as each is
+        // either idle, and `wake_classes` woke one, or on its way here, with
+        // no cell (`running` counts those). They all take part in a run, but
+        // none in a step (`oldest`), which must not wait for them.
+        let elsewhere = || !oldest && s.sched.runnable() > 0;
+        if s.running == 0 && wake.is_none() && !elsewhere() {
             // Only parked cells are left: nothing will wake them (but the
             // network card, or the end of the run).
             return Take::Done;
@@ -314,6 +320,7 @@ fn nudged(s: &mut Shared, live: &mut Live) {
         // Input sent to it while it ran (task 2.5 of `add-cell-hierarchy`).
         take_input(live);
         live.cell.threads.wake_io();
+        disk_looked(live);
     }
 }
 
@@ -511,6 +518,7 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
             id: live.cell.id,
             ending,
             output: live.output.unwrap_or_default(),
+            cpu_ns: live.cell.cpu_ns,
             cpus: live.cpus,
             peak: live.peak,
         };

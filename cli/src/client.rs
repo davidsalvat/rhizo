@@ -2,6 +2,7 @@
 //! control kernel.
 
 use crate::state::{Dir, Info};
+use rhizo_control::part::Progress;
 use rhizo_control::{Body, Decoder, Item, Message, PREVIOUS, Request, VERSION};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -30,9 +31,24 @@ pub struct Reply {
     pub body: Body,
     pub ns: u64,
     pub round_trip: Duration,
+    /// Module children a listing leaves out.
+    pub left_out: u32,
 }
 
 impl Reply {
+    /// What to tell of the cells a listing leaves out, if any.
+    pub fn missing(&self) -> Option<String> {
+        let n = self.left_out;
+        let what = match n {
+            0 => return None,
+            1 => "module child is",
+            _ => "module children are",
+        };
+        Some(format!(
+            "{n} {what} not listed: the kernel is short of memory"
+        ))
+    }
+
     /// `<what> in <kernel time> (round trip <host time>)`.
     pub fn timing(&self) -> String {
         format!(
@@ -154,6 +170,15 @@ impl Client {
         }
     }
 
+    /// Calls `list`, `grants` or `approvals`, in parts when the kernel knows
+    /// them: every row, and the time of all the parts together.
+    pub fn list(&mut self, request: &Request) -> Result<Reply, String> {
+        if self.protocol != VERSION {
+            return self.call(request);
+        }
+        in_parts(request, &mut |r| self.call(r))
+    }
+
     /// Sends `request` and waits for its reply; other messages wait in
     /// line for [`next`](Self::next). A refusal is an error.
     pub fn call(&mut self, request: &Request) -> Result<Reply, String> {
@@ -175,9 +200,225 @@ impl Client {
                 body,
                 ns,
                 round_trip,
+                left_out: 0,
             }),
             Message::Failed { error, message, .. } => Err(crate::refusal(error, &message)),
             other => Err(format!("unexpected reply {other:?}")),
+        }
+    }
+}
+
+/// A kernel whose parts do not go on.
+const STUCK: &str = "the kernel's list does not go on";
+
+/// Every row `request` lists, asked with `call` part after part (design D1
+/// of `list-in-parts`).
+fn in_parts(
+    request: &Request,
+    call: &mut dyn FnMut(&Request) -> Result<Reply, String>,
+) -> Result<Reply, String> {
+    let mut progress = Progress::default();
+    let mut all: Option<Reply> = None;
+    loop {
+        let mut reply = call(&Request::From {
+            from: progress.from,
+            request: Box::new(request.clone()),
+        })?;
+        let (more, body) = match reply.body {
+            Body::Part {
+                next,
+                end,
+                left_out,
+                body,
+            } => {
+                let more = progress.more(next, end).map_err(|_| STUCK)?;
+                // A part that ends the kernel's table says what is missing;
+                // else those a part left out came after the listing's end.
+                if end != 0 {
+                    reply.left_out = left_out.max(all.as_ref().map_or(0, |a| a.left_out));
+                } else {
+                    reply.left_out = left_out;
+                }
+                (more, *body)
+            }
+            other => return Err(format!("unexpected reply {other:?}")),
+        };
+        reply.body = body;
+        let done = match &mut all {
+            None => all.insert(reply),
+            Some(done) => {
+                match (&mut done.body, reply.body) {
+                    (Body::List(a), Body::List(b)) => a.extend(b),
+                    (Body::Grants(a), Body::Grants(b)) => a.extend(b),
+                    (Body::Approvals(a), Body::Approvals(b)) => a.extend(b),
+                    (_, other) => return Err(format!("unexpected reply {other:?}")),
+                }
+                done.ns += reply.ns;
+                done.round_trip += reply.round_trip;
+                done.left_out = reply.left_out;
+                done
+            }
+        };
+        if !more {
+            let done = Reply {
+                id: done.id,
+                body: core::mem::replace(&mut done.body, Body::None),
+                ..*done
+            };
+            return Ok(done);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rhizo_control::{CellInfo, State};
+    use std::ops::RangeInclusive;
+
+    fn rows(ids: RangeInclusive<u32>) -> Vec<CellInfo> {
+        ids.map(|id| CellInfo {
+            id,
+            image: b"idle".to_vec(),
+            state: State::Running,
+            tree: None,
+        })
+        .collect()
+    }
+
+    fn part(next: u32, end: u32, rows: Vec<CellInfo>) -> Body {
+        let body = Box::new(Body::List(rows));
+        Body::Part {
+            next,
+            end,
+            left_out: 0,
+            body,
+        }
+    }
+
+    /// What `list` returns from a kernel that gives `parts` in turn, with
+    /// the numbers it asked from.
+    fn listed(parts: Vec<Body>) -> (Result<Reply, String>, Vec<u32>) {
+        let mut asked = Vec::new();
+        let mut parts = parts.into_iter();
+        let reply = in_parts(&Request::List, &mut |request| {
+            let Request::From { from, request } = request else {
+                panic!("{request:?}")
+            };
+            assert_eq!(**request, Request::List);
+            asked.push(*from);
+            Ok(Reply {
+                id: asked.len() as u32,
+                body: parts.next().expect("no more parts were to be asked for"),
+                ns: 10,
+                round_trip: Duration::from_millis(1),
+                left_out: 0,
+            })
+        });
+        (reply, asked)
+    }
+
+    /// The parts of a list make one reply, with the time of all; one that
+    /// first only enters module children is asked again from the start,
+    /// and cells that keep starting do not keep the listing going.
+    #[test]
+    fn parts_make_one_list() {
+        let (reply, asked) = listed(vec![
+            part(0, u32::MAX, Vec::new()),
+            part(4, 9, rows(1..=3)),
+            part(7, 40, rows(4..=4)),
+            part(12, 80, rows(7..=11)),
+        ]);
+        let reply = reply.unwrap();
+        let expected = [rows(1..=3), rows(4..=4), rows(7..=11)].concat();
+        assert_eq!(reply.body, Body::List(expected));
+        assert_eq!(asked, [0, 0, 4, 7]);
+        assert_eq!((reply.ns, reply.round_trip.as_millis()), (40, 4));
+        let (reply, asked) = listed(vec![part(4, 0, rows(1..=3))]);
+        assert_eq!(reply.unwrap().body, Body::List(rows(1..=3)));
+        assert_eq!(asked, [0]);
+    }
+
+    /// Children the kernel had no memory to enter are told of: those a part
+    /// left out, unless the last one reached the end of the table.
+    #[test]
+    fn a_list_says_what_it_leaves_out() {
+        let short = |next, end, n| {
+            let mut part = part(next, end, rows(next - 1..=next - 1));
+            if let Body::Part { left_out, .. } = &mut part {
+                *left_out = n;
+            }
+            part
+        };
+        let missing = |parts| listed(parts).0.unwrap().missing();
+        let line = |what| Some(format!("{what} not listed: the kernel is short of memory"));
+        let three = line("3 module children are");
+        assert_eq!(missing(vec![short(4, 0, 3)]), three);
+        assert_eq!(missing(vec![short(4, 0, 1)]), line("1 module child is"));
+        assert_eq!(missing(vec![short(4, 0, 0)]), None);
+        // Entered between two parts, above the end of the listing.
+        assert_eq!(missing(vec![short(4, 9, 3), short(9, 12, 0)]), three);
+        assert_eq!(missing(vec![short(4, 9, 3), short(12, 0, 0)]), None);
+    }
+
+    /// A reply that is no part, or a part of another list, is refused.
+    #[test]
+    fn another_reply_is_no_part() {
+        assert!(listed(vec![Body::List(Vec::new())]).0.is_err());
+        let body = Box::new(Body::Approvals(Vec::new()));
+        let other = Body::Part {
+            next: 9,
+            end: 0,
+            left_out: 0,
+            body,
+        };
+        assert!(listed(vec![part(4, 9, rows(1..=3)), other]).0.is_err());
+        // Nor does a list end that starts again for ever, or goes back.
+        let again = vec![part(0, 9, Vec::new()); 1000];
+        assert_eq!(listed(again).0.unwrap_err(), STUCK);
+        let back = vec![part(4, 9, rows(1..=3)), part(4, 9, Vec::new())];
+        assert_eq!(listed(back).0.unwrap_err(), STUCK);
+    }
+
+    /// A kernel of the version before gets the whole request, one of this
+    /// version its parts.
+    #[test]
+    fn only_a_kernel_of_this_version_is_asked_in_parts() {
+        for protocol in [PREVIOUS, VERSION] {
+            let (ours, mut kernel) = UnixStream::pair().unwrap();
+            let served = std::thread::spawn(move || {
+                let mut decoder = Decoder::any_version();
+                let mut byte = [0];
+                let frame = loop {
+                    kernel.read_exact(&mut byte).unwrap();
+                    if let Some(Item::Frame(f)) = decoder.push(byte[0]) {
+                        break f;
+                    }
+                };
+                let request = Request::decode(&frame).unwrap();
+                let body = match &request {
+                    Request::List => Body::List(rows(1..=2)),
+                    _ => part(3, 0, rows(1..=2)),
+                };
+                let reply = Message::Done { ns: 1, body };
+                let bytes = reply.encode_as(frame.version, frame.id);
+                kernel.write_all(&bytes).unwrap();
+                request
+            });
+            let info = "pid=1\nvmm_pid=1\nvmm=fake\narch=x86_64\nmemory_mib=1\ncpus=1\nboot_ms=1\n";
+            let mut client = Client {
+                stream: ours,
+                decoder: Decoder::any_version(),
+                next_id: 1,
+                pending: VecDeque::new(),
+                info: Info::decode(info).unwrap(),
+                protocol,
+                dir: Dir(std::path::PathBuf::new()),
+            };
+            let reply = client.list(&Request::List).unwrap();
+            assert_eq!(reply.body, Body::List(rows(1..=2)));
+            let whole = served.join().unwrap() == Request::List;
+            assert_eq!(whole, protocol == PREVIOUS, "protocol {protocol}");
         }
     }
 }

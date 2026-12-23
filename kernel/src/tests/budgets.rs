@@ -6,7 +6,9 @@
 
 use super::*;
 use crate::cell::now_ns;
-use rhizo_cap::{Actor, Error as TreeError, Limits, NetBudget, OnDeadline, Spec};
+use rhizo_cap::{
+    Actor, Error as TreeError, HOST, Limits, NetBudget, OnDeadline, OnParentEnd, Spec,
+};
 use rhizo_cell::quota::Quota;
 
 /// This area's tests, in execution order.
@@ -17,6 +19,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_carved_budget_must_fit),
     ktest_case!(the_deadline_counts_live_time, 20),
     ktest_case!(the_action_reaches_the_subtree, 10),
+    ktest_case!(promoted_cells_keep_the_deadline, 20),
     ktest_case!(copies_and_templates_keep_the_time_left, 10),
 ];
 
@@ -56,14 +59,15 @@ fn pinger(host: &mut Host, (ip, port): ([u8; 4], u16), n: &str) -> u32 {
 /// Spec `networking`, "Rate held": `ECHOES` echoes of 64 bytes at `BPS`
 /// bytes per second each way take at least the time the rate gives the
 /// bytes beyond the full bucket's; a cell without a budget beside it is
-/// not slowed and ends first. A stream through the card is charged its
-/// payload only, never past the tokens it has, and the bucket starts full
-/// at its depth: no run can be faster than that bound.
+/// not slowed: it takes less than that, which leaves a busy host 41 ms for
+/// each round trip. A stream through the card is charged its payload only,
+/// never past the tokens it has, and the bucket starts full at its depth:
+/// no run can be faster than that bound.
 fn the_rate_is_held_through_the_card() {
-    const ECHOES: u64 = 200;
-    const BPS: u64 = 4096;
+    const ECHOES: u64 = 70;
+    const BPS: u64 = 1024;
     let depth = (BPS / 10).max(1500); // `rhizo_net`'s bucket
-    let fastest = (ECHOES * 64 - depth) * 1_000 * MS / BPS; // 2.76 s
+    let fastest = (ECHOES * 64 - depth) * 1_000 * MS / BPS; // 2.91 s
     let mut host = Host::new();
     let Some(at) = echo(&mut host) else { return };
     let echoes = alloc::format!("{ECHOES}");
@@ -95,7 +99,12 @@ fn the_rate_is_held_through_the_card() {
         (slow_at - start) / MS,
         fastest / MS
     );
-    assert!(fast_at < slow_at, "the cell without a budget is not slowed");
+    assert!(
+        fast_at - start < fastest,
+        "without a budget: {} ms, less than {} ms",
+        (fast_at - start) / MS,
+        fastest / MS
+    );
 }
 
 /// Spec `networking`, "Loopback not charged": a cell with a budget of
@@ -295,6 +304,60 @@ fn the_action_reaches_the_subtree() {
     assert_eq!(snapshots.len(), 2, "the whole subtree");
     assert!(!deadline_due(&host));
     assert!(host.expired(u64::MAX).is_empty(), "it does not come back");
+}
+
+/// Spec `cell-hierarchy`, "Promotion sheds no limit": a cell promoted at
+/// its parent's request gets the time the parent had left, and so does a
+/// suspended one whose parent ends, counted from its resume.
+fn promoted_cells_keep_the_deadline() {
+    let mut host = Host::new();
+    let parent = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 32 * MIB,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(parent, quota, 2), "a budget");
+    let spec = Spec {
+        limits: Limits {
+            memory: 8 * MIB,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells: 0,
+        },
+        on_parent_end: OnParentEnd::Promote,
+        ..Spec::default()
+    };
+    let children = [(); 2].map(|()| {
+        let child = spawn(&mut host, "idle", &[]);
+        host.place(child, parent, spec.clone(), 0).expect("placed");
+        child
+    });
+    let ten_s = 10_000 * MS;
+    host.set_budgets(parent, None, Some(Some((ten_s, OnDeadline::Kill))))
+        .expect("a deadline");
+    host.run_until(now_ns() + 20 * MS, |_| false);
+    let left = |host: &Host, id| host.tree().deadline(id, now_ns());
+
+    host.reparent(children[0], HOST, Actor::Cell(parent))
+        .expect("promoted");
+    let (got, on) = left(&host, children[0]).expect("the parent's");
+    assert_eq!(on, OnDeadline::Kill);
+    assert!(got < ten_s, "{got}");
+
+    let snapshot = host.suspend(children[1]).expect("suspended");
+    let most = left(&host, parent).expect("its own").0;
+    assert!(host.kill(parent));
+    let got = left(&host, children[1]).expect("the parent's");
+    assert!(got.0 <= most && got.1 == OnDeadline::Kill, "{got:?}");
+    wait_until(now_ns() + 100 * MS);
+    assert_eq!(left(&host, children[1]), Some(got), "its clock is stopped");
+    let id = host
+        .resume(snapshot, Resume::Lazy, true, false)
+        .expect("resumed");
+    wait_until(now_ns() + 20 * MS);
+    let now = left(&host, id).expect("kept").0;
+    assert!(now < got.0 && got.0 - now < 1_000 * MS, "{now} of {got:?}");
+    assert!(host.kill(id) && host.kill(children[0]));
 }
 
 /// Spec `cell-hierarchy`, "A deadline counts live time": a live copy keeps

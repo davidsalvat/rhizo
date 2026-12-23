@@ -34,6 +34,9 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.suspend_p90_us/rhizo/<vmm>` | timing | The 90th percentile of those 14 suspends, the boot's first included: where memory the host never backed shows (design D1 of `incremental-suspend`) |
 | `cell.suspend_diff_us/rhizo/<vmm>` | timing | The second suspend of the comparison's agent with 8 MiB of state, suspended, resumed and sent one request first, median of 7 (design D4 of `incremental-suspend`) |
 | `cell.suspend_diff_bytes` | deterministic | That second snapshot's diff size: its heap bytes, which hold the pages it copied |
+| `cell.save_diff_us/rhizo/<vmm>` | timing | A diff save of the comparison's agent with 8 MiB of state (task 4.1 of `diff-save`): saved with tracking, then resumed, sent one request, suspended and saved as a diff of the save before, the kernel's export alone (the file laid out, sealed and its pages marked clean, not sent), median of 7 |
+| `cell.save_diff_bytes` | deterministic | The last of those diffs' file bytes |
+| `cell.track_fault_insns/rhizo/<vmm>-icount` | instructions | A cell's first write to a clean page, its trap included: `ballast` with 1 MiB resumed eagerly and run until it checked its pages, after a tracked save less after a plain suspend, for `write` (every page) less `first` (only the first), over the 255 pages between them; medians of 7 (counted under `-icount` and by a PMU only) |
 | `cell.resume_us/rhizo/<vmm>` | timing | Lazy resume of that snapshot until the cell can run (pages come back on first touch) |
 | `cell.resume_eager_us/rhizo/<vmm>` | timing | Eager resume: every page restored before the cell runs (the baseline lazy resume is measured against) |
 | `cell.resume_touch_us/rhizo/<vmm>` | timing | Lazy resume plus the cell reading every page and exiting |
@@ -481,15 +484,27 @@ instruction counts with the default. A class may hold only timings that
 `environments.<env>` has. Any other entry fails the gate, so a class can
 neither loosen an instruction count nor add a metric.
 
-A run whose class has no baselines records its timings and does not gate
-them (change `bench-class-gates`): over 40 runs on main, seven CPU models
-served the job, each at its own level (median ratio of its timings to the
-default from 0.68 to 1.04), and every timing failure but one was a class
-compared against another class's values. Its deterministic metrics,
-instruction counts and missing metrics still gate. The gate prints:
+A run whose class has no baselines does not gate its timings against
+any one class's values (change `bench-class-gates`): over 40 runs on main,
+seven CPU models served the job, each at its own level (median ratio of
+its timings to the default from 0.68 to 1.04), and every timing failure
+but one was a class compared against another class's values. Its
+deterministic metrics, instruction counts and missing metrics still gate.
+
+No class runs several times slower than every known one, though, and a
+fault does (change `gate-unknown-classes`): in December 2026 a suspend
+regression read 6.3 to 12.9 times the slowest known class on 12 runs of
+unknown classes, all green, while no earlier run read more than 1.63. So
+each gated timing name of an unknown class is compared, over its VMMs
+together (geometric mean, as the learned gates below), with the slowest
+value any known class holds for it (the default's or a class's), and
+fails beyond 3 times. A fault of one VMM hides in that mean, so each key
+(one VMM) also fails beyond 6 times its slowest known value (change
+`unknown-key-factor`; no single key of those earlier runs read more than
+3.53, Firecracker's `cell.snapshot_export_us` about 14). The gate prints:
 
 ```
-unknown runner class: <model>; timings recorded, not gated
+unknown runner class: <model>; timings checked against 3 times the slowest known class
 ```
 
 An environment with no classes at all (`dedicated`) gates timings against

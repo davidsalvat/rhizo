@@ -292,3 +292,52 @@ Task 3.1:
   looks rather than sleeping: with a 1 ms `nanosleep`, a resumed cell
   missed `go` in two of the `control` step's runs (to look into apart).
 
+
+Task 4.1:
+
+- **One line, `rhizo-save`, after `rhizo-ops`.** It comes after every
+  figure that the instruction counts gate, so no existing count moves,
+  and before the figures of timed runs only. The AArch64 run reaches
+  it, as it reaches `cell.syscall_insns` just before.
+- **`cell.save_diff_us` times the kernel's export only.** That is
+  `export_tracked` with `since`: the file laid out, sealed and its pages
+  marked clean. Sending it over TCP is the host's part, as in
+  `snapshot.save_us`.
+  - The agent is saved with tracking once, then it takes 7 rounds of a
+    lazy resume, one request, a suspend and a diff of the save before.
+  - `cell.save_diff_bytes` is the last diff's length.
+- **`cell.track_fault_insns` is a double difference.** `ballast` with
+  1 MiB (small pages only) is suspended once it filled it, resumed
+  eagerly and run until it checked its pages, once after a tracked save
+  and once after a plain suspend, in two modes: `write` (every page) and
+  `first` (only the first).
+  - With eager resume, the plain cell takes no fault at all, so each
+    mode's tracked run less its plain one is its clean-page faults.
+  - A tracked save leaves the stack page clean too. Counted once on
+    x86_64 (clean pages before the resume less those after): `first`
+    takes 2 faults, `write` 257.
+  - So `write`'s extra less `first`'s, over 255, is one fault with its
+    trap and nothing else of the cell. Both differences are asserted
+    positive, so a broken measurement fails instead of reading 0.
+  - Only the instruction count is a metric (it is in `COUNTED`). The
+    timed figure is printed but not published, as for
+    `net.egress_check`.
+
+Task 4.2:
+
+- **Rows, not a column.** The table has one column per side. So the
+  diff file gets two rows of its own, "Diff saved as a file after one
+  request" and "Diff file size", next to the in-memory diff of
+  `incremental-suspend`. Firecracker's diff snapshot is a file already,
+  so its figures appear in both pairs of rows.
+- **Rhizo's side is `cell.save_diff_us`'s measure, on the comparison's
+  agent.** A tracked save, then 7 rounds of a lazy resume, one request,
+  a suspend and `export_tracked` as a diff of the save before. The time
+  is the export in the kernel. The transfer to the host is not timed.
+- **The file is not tens of KiB, as estimated.** It is 2.7 MiB at 8, 16
+  and 128 MiB of state (run 51296154062), against Firecracker's 0.5 and
+  1.2 MiB. It does not grow with the state. At a tracked save only
+  writable pages that are not writable-or-executable are marked clean,
+  so every diff writes the read-only and executable pages whole. How
+  much of the 2.7 MiB they make up has not been measured apart. A
+  smaller file is a later change, and `docs/comparison.md` says so.

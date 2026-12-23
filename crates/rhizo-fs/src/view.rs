@@ -150,6 +150,22 @@ impl Volume {
         })
     }
 
+    /// In how many milliseconds from `now` [`next`](Self::next) is to be
+    /// asked again though no call on the volume or result came: 0 for soon,
+    /// `None` for never.
+    pub fn due(&self, now: u64) -> Option<u64> {
+        self.with(|t| t.due(now))
+    }
+
+    /// As [`sync`](Self::sync) before the volume is detached: a volume with
+    /// no change since its last commit is not written.
+    pub fn finish(&self) -> Result<u64> {
+        self.with(|t| {
+            t.disk_works()?;
+            Ok(t.finish())
+        })
+    }
+
     /// The last commit a power loss leaves whole.
     pub fn durable(&self) -> Result<u64> {
         self.with(|t| {
@@ -159,10 +175,11 @@ impl Volume {
     }
 
     /// What [`Attach`](store::attach::Attach) needs to attach this volume
-    /// again if it failed; `None` if it did not. Nothing of it may be in
-    /// flight then.
+    /// again if it failed, or if it was attached with such a `Last` and
+    /// wrote nothing since; else `None`. Nothing of it may be in flight
+    /// then.
     pub fn last(&self) -> Option<store::attach::Last> {
-        self.with(|t| t.disk_works().err().and_then(|_| t.last()))
+        self.with(|t| t.last())
     }
 
     /// `NoSpace` unless tree `t` has room for `more` bytes under `limit`.
@@ -561,27 +578,29 @@ impl Tables {
         }))
     }
 
-    /// `getdents64` through a live view, from this cell's offset.
-    pub(crate) fn read_dir_view(
-        &mut self,
+    /// [`entries_from`](Self::entries_from) of a directory opened through a
+    /// live view: this cell's offset and place, the volume's entries.
+    pub(crate) fn entries_of_view(
+        &self,
         fd: Fd,
+        start: u64,
+        place: Option<&[u8]>,
         emit: &mut dyn FnMut(&DirEntry) -> bool,
-    ) -> Result<usize> {
-        let offset = self.desc(fd)?.offset;
+    ) -> Result<(usize, Option<Vec<u8>>)> {
         let file = self.through(fd)?.ok_or(Error::NotDir)?;
         let m = file.mount;
-        let taken = file.with(|t, vfd| {
+        file.with(|t, vfd| {
             t.disk_works()?;
-            t.desc_mut(vfd)?.offset = offset;
-            t.read_dir(vfd, |e| {
+            let Target::Inode(ino) = t.desc(vfd)?.target else {
+                return Err(Error::NotDir);
+            };
+            t.entries_from(ino, start, place, &mut |e| {
                 emit(&DirEntry {
                     ino: view_ino(m, e.ino),
                     ..e.clone()
                 })
             })
-        })?;
-        self.desc_mut(fd)?.offset = offset + taken as u64;
-        Ok(taken)
+        })
     }
 
     /// `write_with` through a live view, within its volume's limit.

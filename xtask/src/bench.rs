@@ -824,6 +824,7 @@ fn measure_cells(
     let mut pt_frames = None;
     let mut snapshot_bytes = None;
     let mut diff_bytes = None;
+    let mut save_diff_bytes = None;
     let mut fork_pt_frames = None;
     let mut large_write_bytes = None;
     let mut density = None;
@@ -845,6 +846,7 @@ fn measure_cells(
         let (mut fork, mut fork_touch, mut template) = (Vec::new(), Vec::new(), Vec::new());
         let (mut export, mut import) = (Vec::new(), Vec::new());
         let (mut suspend_p90, mut suspend_diff) = (Vec::new(), Vec::new());
+        let mut save_diff = Vec::new();
         let (mut cold, mut warm) = (Vec::new(), Vec::new());
         let (mut wasm_cold, mut wasm_warm) = (Vec::new(), Vec::new());
         let (mut file_write_read, mut fork_files) = (Vec::new(), Vec::new());
@@ -939,6 +941,14 @@ fn measure_cells(
                     }
                     if let Some(bytes) = crate::profile::field(&out.output, "rhizo-diff", "bytes") {
                         diff_bytes = Some(bytes);
+                    }
+                    if let Some(ns) = crate::profile::field(&out.output, "rhizo-save", "diff_ns") {
+                        save_diff.push(ns as f64 / 1000.0);
+                    }
+                    if let Some(bytes) =
+                        crate::profile::field(&out.output, "rhizo-save", "diff_bytes")
+                    {
+                        save_diff_bytes = Some(bytes);
                     }
                     if let Some((w, f)) = parse_files_line(&out.output) {
                         file_write_read.push(w as f64 / 1000.0);
@@ -1156,6 +1166,7 @@ fn measure_cells(
             ("cell.suspend_us", "us", &mut suspend),
             ("cell.suspend_p90_us", "us", &mut suspend_p90),
             ("cell.suspend_diff_us", "us", &mut suspend_diff),
+            ("cell.save_diff_us", "us", &mut save_diff),
             ("cell.resume_us", "us", &mut resume),
             ("cell.resume_eager_us", "us", &mut eager),
             ("cell.resume_touch_us", "us", &mut touch),
@@ -1333,6 +1344,9 @@ fn measure_cells(
             "bytes",
             bytes as f64,
         ));
+    }
+    if let Some(bytes) = save_diff_bytes {
+        metrics.push(deterministic("cell.save_diff_bytes", "bytes", bytes as f64));
     }
     if let Some((idle, suspended)) = density {
         metrics.push(deterministic("cell.idle_bytes", "bytes", idle as f64));
@@ -2205,8 +2219,9 @@ pub enum Comparison {
     /// The baselines of its runner class, `classes.<env>.<class>`.
     Class(String),
     /// None: the environment has classes and the run's has none (the
-    /// model, or why it is not known); timings are recorded, not gated
-    /// (change `bench-class-gates`).
+    /// model, or why it is not known); timings are checked only against
+    /// a wide multiple of the slowest known class (changes
+    /// `bench-class-gates`, `gate-unknown-classes`).
     Unknown(String),
     /// The default baselines: the environment holds no runner classes.
     Default,
@@ -2230,7 +2245,10 @@ impl Comparison {
                 format!("runner class `{class}`: timings compared against its own baselines")
             }
             Self::Unknown(model) => {
-                format!("unknown runner class: {model}; timings recorded, not gated")
+                format!(
+                    "unknown runner class: {model}; timings checked against \
+                     {UNKNOWN_CLASS_FACTOR} times the slowest known class"
+                )
             }
             Self::Default => {
                 "no runner classes in this environment: timings compared against its default".into()
@@ -2386,6 +2404,95 @@ pub fn group_regressions(baseline: &Value, env: &str, results: &Results) -> Vec<
                 allowed_pct,
             })
         })
+        .collect()
+}
+
+/// How many times the slowest known class a run on an unknown class may
+/// take, over the VMMs together, before the gate fails (change
+/// `gate-unknown-classes`): wide enough for a class's own speed (at most
+/// 1.63 over 48 runs on main), narrow enough for the suspend regression
+/// of December 2026 (6.3 to 12.9 on every unknown class).
+pub const UNKNOWN_CLASS_FACTOR: f64 = 3.0;
+
+/// How many times the slowest known class one timing of a run on an
+/// unknown class may take on its own VMM (change `unknown-key-factor`):
+/// a fault of one VMM hides in the mean over the VMMs (Firecracker's
+/// `cell.snapshot_export_us`, 12 to 18 times its value in December
+/// 2026), while no single key of 48 runs on main before it read more
+/// than 3.53.
+pub const UNKNOWN_KEY_FACTOR: f64 = 6.0;
+
+/// The slowest value any known class has for each gated timing of `env`:
+/// the default's or a class's, whichever is worse.
+fn slowest_known(baseline: &Value, env: &str) -> Map<String, Value> {
+    let mut out = Map::new();
+    let classes = baseline["classes"][env].as_object();
+    for (key, value) in baseline["environments"][env]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        let name = key.split('/').next().unwrap_or_default();
+        if !is_timing_key(key) || !is_gated(baseline, env, name) {
+            continue;
+        }
+        let worst = classes
+            .into_iter()
+            .flat_map(|c| c.values())
+            .filter_map(|own| own[key].as_f64())
+            .chain(value.as_f64())
+            .reduce(|a, b| match HIGHER_IS_BETTER.contains(&name) {
+                true => a.min(b),
+                false => a.max(b),
+            });
+        if let Some(worst) = worst {
+            out.insert(key.clone(), json!(worst));
+        }
+    }
+    out
+}
+
+/// The timings of a run on an unknown class that are more than
+/// [`UNKNOWN_CLASS_FACTOR`] times the slowest known class's, over the VMMs
+/// together ([`group_ratio`]), or more than [`UNKNOWN_KEY_FACTOR`] times
+/// on one VMM (named by key): no class's speed is that far from the
+/// others', a fault is.
+pub fn unknown_class_regressions(
+    baseline: &Value,
+    env: &str,
+    results: &Results,
+) -> Vec<GroupRegression> {
+    let Comparison::Unknown(model) = Comparison::of(baseline, env, results) else {
+        return Vec::new();
+    };
+    let slowest = slowest_known(baseline, env);
+    let values = timing_values(results);
+    let mut names: Vec<&str> = values.keys().filter_map(|k| k.split('/').next()).collect();
+    names.dedup();
+    let allowed_pct = (UNKNOWN_CLASS_FACTOR - 1.0) * 100.0;
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let worse_pct = (group_ratio(name, &values, &slowest)? - 1.0) * 100.0;
+            (worse_pct > allowed_pct).then(|| GroupRegression {
+                name: name.to_string(),
+                class: model.clone(),
+                worse_pct,
+                allowed_pct,
+            })
+        })
+        .chain(values.iter().filter_map(|(key, value)| {
+            let name = key.split('/').next()?;
+            let one = Map::from_iter([(key.clone(), value.clone())]);
+            let worse_pct = (group_ratio(name, &one, &slowest)? - 1.0) * 100.0;
+            let allowed_pct = (UNKNOWN_KEY_FACTOR - 1.0) * 100.0;
+            (worse_pct > allowed_pct).then(|| GroupRegression {
+                name: key.clone(),
+                class: model.clone(),
+                worse_pct,
+                allowed_pct,
+            })
+        }))
         .collect()
 }
 
@@ -2618,8 +2725,9 @@ fn check_baseline(env: &str, results: &Results) -> Result {
     };
     let found = regressions(&baseline, env, results);
     let grouped = group_regressions(&baseline, env, results);
+    let unknown = unknown_class_regressions(&baseline, env, results);
     let lost = missing(&baseline, env, results);
-    if found.is_empty() && grouped.is_empty() && lost.is_empty() {
+    if found.is_empty() && grouped.is_empty() && unknown.is_empty() && lost.is_empty() {
         report::text(&format!(
             "benchmark gate: every metric is within its threshold for `{env}`"
         ));
@@ -2666,6 +2774,35 @@ fn check_baseline(env: &str, results: &Results) -> Result {
                      --learn-class {} --from ...`, bench/README.md)",
                     g.class
                 ))
+                .reproduce(format!("cargo xtask bench --env {env} --check"))
+                .into_error()
+        }))
+        .chain(unknown.iter().map(|g| {
+            // A name is checked over its VMMs, a key on its own one.
+            let over = |g: &GroupRegression| match g.name.contains('/') {
+                true => "on its VMM",
+                false => "over the VMMs together (geometric mean)",
+            };
+            Failure::new("bench", format!("benchmark regression: {}", g.name))
+                .location(format!(
+                    "{BASELINE} (`environments.{env}` and `classes.{env}`)"
+                ))
+                .expected(format!(
+                    "at most {} times the slowest known runner class {}, on unknown runner \
+                     class {}",
+                    1.0 + g.allowed_pct / 100.0,
+                    over(g),
+                    g.class
+                ))
+                .actual(format!(
+                    "{:.2} times, {}",
+                    1.0 + g.worse_pct / 100.0,
+                    over(g)
+                ))
+                .hint(
+                    "no runner class is that slow: find what made it slower (bench/README.md, \
+                     \"Runner classes\")",
+                )
                 .reproduce(format!("cargo xtask bench --env {env} --check"))
                 .into_error()
         }))
@@ -3801,12 +3938,13 @@ mod tests {
         for (model, note) in [
             (
                 Some("AMD EPYC 9V74 80-Core Processor"),
-                "unknown runner class: AMD EPYC 9V74 80-Core Processor; timings recorded, not \
-                 gated",
+                "unknown runner class: AMD EPYC 9V74 80-Core Processor; timings checked \
+                 against 3 times the slowest known class",
             ),
             (
                 None,
-                "unknown runner class: not recorded; timings recorded, not gated",
+                "unknown runner class: not recorded; timings checked against 3 times the \
+                 slowest known class",
             ),
         ] {
             // 0.9 µs is +125 % on the default: no failure on an unknown
@@ -3869,6 +4007,56 @@ mod tests {
                 .push(metric("cell.fork_us", "rhizo", Some(vmm), value));
         }
         run
+    }
+
+    /// Change `gate-unknown-classes`: an unknown class is checked
+    /// against the slowest known class (`z`'s 20 here, not the default's
+    /// 10), over its VMMs together, at three times.
+    #[test]
+    fn an_unknown_class_fails_only_far_beyond_the_slowest_known_one() {
+        let baseline = gated_baseline();
+        let on = |fork: [f64; 3]| {
+            let mut run = forks_on_z(fork);
+            run.runner = Some(runner("Y"));
+            run
+        };
+        let runs_known = forks_on_z([100.0, 100.0, 100.0]);
+        assert!(unknown_class_regressions(&baseline, "ci", &runs_known).is_empty());
+        // Twice the default and the slowest class's on one VMM: a class's
+        // own speed.
+        assert!(unknown_class_regressions(&baseline, "ci", &on([20.0, 20.0, 120.0])).is_empty());
+        let slow = on([65.0, 60.0, 62.0]);
+        let found = unknown_class_regressions(&baseline, "ci", &slow);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].name, "cell.fork_us");
+        assert_eq!(found[0].allowed_pct, 200.0);
+        assert!(found[0].worse_pct > 200.0);
+        // An ungated name is never checked.
+        let mut ungated = baseline.clone();
+        ungated["ungated"] = json!({"ci": ["cell.fork_us"]});
+        assert!(unknown_class_regressions(&ungated, "ci", &slow).is_empty());
+        // Nor is a known class or an environment with no classes.
+        let mut plain = baseline;
+        plain.as_object_mut().unwrap().remove("classes");
+        assert!(unknown_class_regressions(&plain, "ci", &slow).is_empty());
+    }
+
+    /// Change `unknown-key-factor`: one VMM far slower than the slowest
+    /// known class fails by its key, though the mean over the VMMs passes.
+    #[test]
+    fn an_unknown_class_fails_on_one_vmm_far_beyond_the_slowest_known_one() {
+        let baseline = gated_baseline();
+        let mut run = forks_on_z([20.0, 20.0, 260.0]);
+        run.runner = Some(runner("Y"));
+        let found = unknown_class_regressions(&baseline, "ci", &run);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].name, "cell.fork_us/rhizo/cloud-hypervisor");
+        assert_eq!(found[0].allowed_pct, 500.0);
+        assert!((found[0].worse_pct - 1200.0).abs() < 1e-9);
+        // Six times on one VMM is within it.
+        let mut run = forks_on_z([20.0, 20.0, 120.0]);
+        run.runner = Some(runner("Y"));
+        assert!(unknown_class_regressions(&baseline, "ci", &run).is_empty());
     }
 
     #[test]

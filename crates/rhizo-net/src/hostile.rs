@@ -27,6 +27,8 @@ struct Counting;
 
 std::thread_local! {
     static LIVE: Cell<isize> = const { Cell::new(0) };
+    /// The largest allocation this thread gets.
+    static LARGEST: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
 fn track(delta: isize) {
@@ -37,9 +39,24 @@ fn live() -> isize {
     LIVE.with(Cell::get)
 }
 
-// SAFETY: every call goes to `System` unchanged; this only counts sizes.
+/// Runs `f` with no memory for allocations above `largest` bytes.
+pub(crate) fn without_memory<T>(largest: usize, f: impl FnOnce() -> T) -> T {
+    LARGEST.set(largest);
+    let got = f();
+    LARGEST.set(usize::MAX);
+    got
+}
+
+// SAFETY: every call goes to `System` unchanged or, where allocating may
+// fail, returns null; the rest only counts sizes.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if LARGEST
+            .try_with(Cell::get)
+            .is_ok_and(|most| layout.size() > most)
+        {
+            return std::ptr::null_mut();
+        }
         // SAFETY: the caller keeps `alloc`'s contract, passed on as is.
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
@@ -160,7 +177,7 @@ fn arp(op: u16, sender: [u8; 4], target_mac: [u8; 6], target: [u8; 4]) -> Vec<u8
 }
 
 /// A DHCP reply of type `kind` from the attacker for transaction `xid`.
-fn dhcp(kind: u8, xid: [u8; 4], yiaddr: [u8; 4], lease: u32) -> Vec<u8> {
+pub(crate) fn dhcp(kind: u8, xid: [u8; 4], yiaddr: [u8; 4], lease: u32) -> Vec<u8> {
     let mut b = vec![0u8; 240];
     b[..3].copy_from_slice(&[2, 1, 6]);
     b[4..8].copy_from_slice(&xid);
@@ -184,7 +201,7 @@ fn dhcp(kind: u8, xid: [u8; 4], yiaddr: [u8; 4], lease: u32) -> Vec<u8> {
 
 /// Sets the IPv4 header checksum and the TCP, UDP or ICMP one of `f`, when
 /// its headers hold together enough to say where they are.
-fn fix_checksums(f: &mut [u8]) {
+pub(crate) fn fix_checksums(f: &mut [u8]) {
     if f.len() < 14 || f[12..14] != [8, 0] {
         return;
     }

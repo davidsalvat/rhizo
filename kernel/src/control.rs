@@ -37,11 +37,13 @@ use crate::arch::timer::{self, Counter};
 use crate::audit::{self, Kind};
 use crate::cell::{self, Ending, Host, Resume, now_ns};
 use crate::memory;
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use rhizo_cap as cap;
 use rhizo_cell::quota::Quota;
+use rhizo_control::part::PART_ENTRIES;
 use rhizo_control::{
     Body, CpuProfile, Decoder, Error, Item, MAX_OUTPUT, Message, ModuleInfo, Placement, Request,
     Run, State, Stats, VERSION,
@@ -87,6 +89,10 @@ struct Entry {
     place: Place,
     /// The kernel cell it was last (to match it when it ends).
     cell: u32,
+    /// The root of the domain its row counts for once it ended (design D6
+    /// of `bound-waiting-loads`): itself for a root the host makes, else
+    /// what its parent's row says. A cell promoted keeps it.
+    root: u32,
     out: Vec<u8>,
     /// Requests streaming its output.
     watchers: Vec<u32>,
@@ -96,6 +102,17 @@ struct Entry {
     /// `diff-save`): what a diff save of it must name. Kept here, not in
     /// the cell, whose clean marks only need one bit (`Cell::tracked`).
     tracked: u64,
+}
+
+impl Entry {
+    /// The host cell a loaded cell, not yet resumed, waits for as its
+    /// parent, if its placement names one.
+    fn waits_for(&self) -> Option<u32> {
+        let pending = self.pending.as_ref()?;
+        let suspended = matches!(self.place, Place::Suspended(_));
+        let placement = pending.placement.as_ref().filter(|_| suspended)?;
+        (placement.parent != 0).then_some(placement.parent)
+    }
 }
 
 /// What a cell loaded from bytes takes when it is resumed: its placement
@@ -116,6 +133,13 @@ struct Server {
     cells: Vec<Entry>,
     /// The identifier of the next cell the host starts or forks.
     next: u32,
+    /// The cells that ended, first the one that did first.
+    ended: Vec<u32>,
+    /// Every module child up to this kernel cell is in the table.
+    adopted: u32,
+    /// Some ended since [`end_waiting`](Self::end_waiting) and since
+    /// [`forget`](Self::forget) looked.
+    news: (bool, bool),
     decoder: Decoder,
     /// Frames and refusals read, not yet handled.
     items: Vec<Item>,
@@ -182,6 +206,9 @@ pub fn serve() {
         host: Host::new(),
         cells: Vec::new(),
         next: 1,
+        ended: Vec::new(),
+        adopted: 0,
+        news: (false, false),
         decoder: Decoder::new(),
         items: Vec::new(),
         vsock: None,
@@ -215,6 +242,7 @@ pub fn serve() {
         server.expire();
         server.flush();
         server.audit();
+        server.forget();
         let now = now_ns();
         if busy {
             fast_until = now + FAST_FOR_NS;
@@ -378,6 +406,12 @@ impl Server {
         outcome
     }
 
+    /// The row of host cell `id`: they are in the order of their numbers.
+    fn at(&self, id: u32) -> Option<&Entry> {
+        let i = self.cells.binary_search_by_key(&id, |e| e.id).ok()?;
+        self.cells.get(i)
+    }
+
     /// The kernel cell of host cell `id` (0 if none).
     fn kernel_of(&self, id: u32) -> u32 {
         self.cells.iter().find(|e| e.id == id).map_or(0, |e| e.cell)
@@ -409,19 +443,48 @@ impl Server {
     }
 
     fn apply(&mut self, id: u32, request: Request) -> Outcome {
-        if matches!(
-            request,
-            Request::List
-                | Request::Approvals
-                | Request::Modules
-                | Request::UnloadModule { .. }
-                | Request::ModuleRequests
-        ) {
-            self.adopt_modules();
+        match listed(&request) {
+            Some((from, list)) => {
+                let most = from.map_or(usize::MAX, |_| PART_ENTRIES);
+                // Children that memory has no room for are entered by a later
+                // request: a part of the cells lists the others, as an
+                // operator that looks for what to end needs, and says how
+                // many it leaves out. A whole list cannot say it.
+                let all = match self.adopt_modules(most) {
+                    Err(_) if from.is_some() && *list == Request::List => true,
+                    all => all.map_err(no_memory)?,
+                };
+                if !all {
+                    // More to enter before the first row: asked again.
+                    return Ok(Body::Part {
+                        next: 0,
+                        end: u32::MAX,
+                        left_out: 0,
+                        body: Box::new(match list {
+                            Request::List => Body::List(Vec::new()),
+                            Request::Grants(_) => Body::Grants(Vec::new()),
+                            _ => Body::Approvals(Vec::new()),
+                        }),
+                    });
+                }
+            }
+            None if matches!(
+                request,
+                Request::Modules | Request::UnloadModule { .. } | Request::ModuleRequests
+            ) =>
+            {
+                self.adopt_modules(usize::MAX).map_err(no_memory)?;
+            }
+            None => {}
         }
         match request {
             Request::Run(run) => self.run(id, run),
-            Request::List => Ok(Body::List(self.cells.iter().map(|e| self.row(e)).collect())),
+            Request::List => self.list(None, None),
+            Request::From { from, request } => match *request {
+                Request::List => self.list(Some(from), None),
+                Request::Grants(cell) => self.grants(cell, Some(from)),
+                _ => self.approvals(Some(from)),
+            },
             Request::Suspend(target) => {
                 let cell = self.live(target)?;
                 if self.host.holds_handle_fds(cell) {
@@ -485,9 +548,11 @@ impl Server {
                     }
                 }
                 let image = self.entry(target)?.image.clone();
+                // Copies are siblings.
+                let root = children.first().and_then(|&c| self.domain_of(c));
                 let ids: Vec<u32> = children
                     .into_iter()
-                    .map(|child| self.add(image.clone(), child))
+                    .map(|child| self.add(image.clone(), child, root))
                     .collect();
                 if watch {
                     for &child in &ids {
@@ -500,14 +565,7 @@ impl Server {
             Request::SuspendTree(target) => self.suspend_tree(target),
             Request::ResumeTree(target) => self.resume_tree(target),
             Request::Reparent { cell, to, cpus } => self.reparent(cell, to, cpus),
-            Request::Approvals => {
-                let waiting = self.host.host_approvals().into_iter();
-                let rows = waiting.map(|(n, a)| {
-                    let cell = self.host_id(a.cell);
-                    (n, rhizo_control::cell::Approval { cell, ..a })
-                });
-                Ok(Body::Approvals(rows.collect()))
-            }
+            Request::Approvals => self.approvals(None),
             Request::Answer { id: n, approve } => match self.host.answer_approval(n, approve) {
                 true => Ok(Body::None),
                 false => Err((
@@ -545,16 +603,18 @@ impl Server {
                         self.reap();
                     }
                     Place::Suspended(snapshot) => {
-                        cell::close_parked(&snapshot);
-                        self.host.drop_snapshot(&snapshot);
-                        ended(self.kernel_of(target), State::Killed);
+                        self.end_suspended(target, &snapshot);
                     }
                     Place::Template(template) => {
                         self.host.drop_template(template);
                         ended(template, State::Killed);
+                        self.end(target, State::Killed);
                     }
                     // Killing a cell that ended forgets it.
-                    Place::Ended(_) => self.cells.retain(|e| e.id != target),
+                    Place::Ended(_) => {
+                        self.cells.retain(|e| e.id != target);
+                        self.ended.retain(|&id| id != target);
+                    }
                 }
                 Ok(Body::None)
             }
@@ -643,7 +703,7 @@ impl Server {
                 label,
             } => self.grant(to, object, rights, &label),
             Request::Revoke(grant) => self.revoke(grant),
-            Request::Grants(cell) => self.grants(cell),
+            Request::Grants(cell) => self.grants(cell, None),
             Request::Accel {
                 name,
                 models,
@@ -668,7 +728,10 @@ impl Server {
             Request::ModuleRequests => {
                 // Room for the reply before anything is forgotten.
                 let mut room: Vec<u8> = Vec::new();
-                if room.try_reserve_exact(8 * cell::LOCKFILES_TAKEN).is_err() {
+                if room
+                    .try_reserve_exact(8 * rhizo_control::cell::LOCKFILES_TAKEN)
+                    .is_err()
+                {
                     return Err((Error::NoMemory, String::from("the reply does not fit")));
                 }
                 drop(room);
@@ -758,7 +821,7 @@ impl Server {
         if template != 0 && id != 0 {
             self.host.drop_template(template);
             ended(template, State::Killed);
-            self.entry(id)?.place = Place::Ended(State::Killed);
+            self.end(id, State::Killed);
         }
         Ok(Body::Cells(gone))
     }
@@ -811,21 +874,18 @@ impl Server {
             return Ok(Body::None);
         };
         if let Err((error, why)) = self.accel_bound(target, cell, &pending.bind_accel, refused) {
-            let left = self.suspend_again(target, cell)?;
-            return Err((
-                error,
-                format!("{why}; the cell is {left}, holding no accelerator handle"),
-            ));
+            let left = self.suspend_unplaced(target, cell, pending)?;
+            return Err((error, format!("{why}; the cell is {left}")));
         }
-        if let Some(placement) = pending.placement {
-            let placed = self.target(&placement).and_then(|(parent, spec)| {
+        if let Some(placement) = &pending.placement {
+            let placed = self.target(placement).and_then(|(parent, spec)| {
                 self.host
                     .place(cell, parent, spec, pending.skip)
                     .map_err(tree::tree_error)
             });
             if let Err((error, why)) = placed {
-                let left = self.suspend_again(target, cell)?;
-                return Err((error, format!("{why}; the cell is {left}, a root")));
+                let left = self.suspend_unplaced(target, cell, pending)?;
+                return Err((error, format!("{why}; the cell is {left}")));
             }
         }
         let recorded = recorded.unwrap_or_default();
@@ -850,6 +910,33 @@ impl Server {
             }
             None => "running",
         })
+    }
+
+    /// [`suspend_again`](Self::suspend_again) before the cell got its
+    /// place: it waits for the same one, without its bindings. One that was
+    /// to have a parent never runs outside it: what cannot be suspended is
+    /// ended.
+    fn suspend_unplaced(
+        &mut self,
+        target: u32,
+        cell: u32,
+        pending: Pending,
+    ) -> Result<&'static str, (Error, String)> {
+        let left = self.suspend_again(target, cell)?;
+        let suspended = matches!(self.entry(target)?.place, Place::Suspended(_));
+        if pending.placement.is_none() {
+            return Ok(left);
+        }
+        if !suspended {
+            self.host.kill(cell);
+            return Ok("ended: it could not be suspended again");
+        }
+        self.entry(target)?.pending = Some(Pending {
+            bind: Vec::new(),
+            bind_accel: Vec::new(),
+            ..pending
+        });
+        Ok("suspended again, without its bindings")
     }
 
     /// The kernel's identifier of template `target`.
@@ -1038,6 +1125,10 @@ impl Server {
                 self.node_of(*cell)?;
             }
         }
+        // One to be a root waits for no cell, whatever else it is given.
+        if placement.parent != 0 && !template {
+            self.may_wait(placement.parent, size, cap::HOST)?;
+        }
         let size = usize::try_from(size).unwrap_or(usize::MAX);
         let mut bytes = Vec::new();
         if !cell::cells_may_take(size as u64) || bytes.try_reserve_exact(size).is_err() {
@@ -1110,11 +1201,18 @@ impl Server {
         };
         let id = self.next;
         self.next += 1;
-        self.cells.push(Entry {
+        let parent = pending.as_ref().and_then(|p| p.placement.as_ref());
+        let root = match (template, parent) {
+            (true, _) => self.domain_of(cell),
+            (false, Some(p)) => self.at(p.parent).map(|e| e.root),
+            (false, None) => None,
+        };
+        self.enter(Entry {
             id,
             image: b"loaded".to_vec(),
             place,
             cell,
+            root: root.unwrap_or(id),
             out: Vec::new(),
             watchers: Vec::new(),
             pending,
@@ -1218,9 +1316,10 @@ impl Server {
             };
             (Error::BadSnapshot, why)
         })?;
+        let top = self.next;
         let ids = cells
             .into_iter()
-            .map(|c| self.add(b"loaded".to_vec(), c))
+            .map(|c| self.add(b"loaded".to_vec(), c, Some(top)))
             .collect();
         Ok(Body::Cells(ids))
     }
@@ -1348,7 +1447,8 @@ impl Server {
         if run.builder {
             cell::set_builder(cell);
         }
-        let host_id = self.add(run.image, cell);
+        let root = self.domain_of(cell);
+        let host_id = self.add(run.image, cell, root);
         if run.watch {
             self.entry(host_id)?.watchers.push(id);
         }
@@ -1356,15 +1456,17 @@ impl Server {
     }
 
     /// Enters kernel cell `cell`, running `image`, in the table under the
-    /// next identifier, and returns it.
-    fn add(&mut self, image: Vec<u8>, cell: u32) -> u32 {
+    /// next identifier, and returns it. Its row counts for the domain of
+    /// `root`, its own without one.
+    fn add(&mut self, image: Vec<u8>, cell: u32, root: Option<u32>) -> u32 {
         let id = self.next;
         self.next += 1;
-        self.cells.push(Entry {
+        self.enter(Entry {
             id,
             image,
             place: Place::Live(cell),
             cell,
+            root: root.unwrap_or(id),
             out: Vec::new(),
             watchers: Vec::new(),
             pending: None,
@@ -1414,10 +1516,105 @@ impl Server {
                         State::Killed
                     }
                 };
-                entry.place = Place::Ended(state);
+                let id = entry.id;
                 ended(finished.id, state);
+                self.end(id, state);
             }
         }
+        if core::mem::take(&mut self.news.0) {
+            self.end_waiting();
+        }
+    }
+
+    /// Adds a row, with room for its end in the list of those that ended:
+    /// a cell ends also when there is no memory.
+    fn enter(&mut self, entry: Entry) {
+        self.cells.push(entry);
+        self.ended.reserve(self.cells.len() - self.ended.len());
+    }
+
+    /// Host cell `id` ended as `state`: its row waits to be forgotten.
+    fn end(&mut self, id: u32, state: State) {
+        if let Ok(entry) = self.entry(id) {
+            entry.place = Place::Ended(state);
+            self.ended.push(id);
+            self.news = (true, true);
+        }
+    }
+
+    /// Suspended host cell `id` is killed with its `snapshot`.
+    fn end_suspended(&mut self, id: u32, snapshot: &Snapshot) {
+        cell::close_parked(snapshot);
+        self.host.drop_snapshot(snapshot);
+        match self.kernel_of(id) {
+            // Never resumed: the kernel has no cell to name.
+            0 => {
+                let detail = format!("Killed: loaded cell {id}");
+                audit::record(Kind::Ended, 0, 0, detail.as_bytes());
+            }
+            cell => ended(cell, State::Killed),
+        }
+        self.end(id, State::Killed);
+    }
+
+    /// Ends the cells that wait for a parent that ended (design D5 of
+    /// `bound-waiting-loads`), and the rows of templates that went with
+    /// theirs, which leave no ending behind.
+    fn end_waiting(&mut self) {
+        for i in 0..self.cells.len() {
+            let e = &self.cells[i];
+            let over = |id| {
+                self.at(id)
+                    .is_none_or(|p| matches!(p.place, Place::Ended(_)))
+            };
+            let end = match &e.place {
+                Place::Suspended(_) => e.waits_for().is_some_and(over),
+                Place::Template(t) => self.host.tree().get(*t).is_none(),
+                _ => false,
+            };
+            if !end {
+                continue;
+            }
+            let id = e.id;
+            let ended = Place::Ended(State::Killed);
+            match core::mem::replace(&mut self.cells[i].place, ended) {
+                Place::Suspended(snapshot) => self.end_suspended(id, &snapshot),
+                _ => self.end(id, State::Killed),
+            }
+        }
+        // None of them has cells waiting for it.
+        self.news.0 = false;
+    }
+
+    /// Forgets rows of ended cells past the bounds (design D6 of
+    /// `bound-waiting-loads`), once their watchers and the audit log had
+    /// their ends. Without the memory to look, the next turn does.
+    fn forget(&mut self) {
+        if !core::mem::take(&mut self.news.1) {
+            return;
+        }
+        let row = |&id: &u32| self.at(id).map_or((0, 0), |e| (e.root, e.out.len()));
+        let mut rows: Vec<(u32, usize)> = Vec::new();
+        if rows.try_reserve_exact(self.ended.len()).is_err() {
+            self.news.1 = true;
+            return;
+        }
+        rows.extend(self.ended.iter().map(row));
+        let max = (cap::limits::ENDED_MAX, cap::limits::ENDED_OUTPUT_MAX);
+        let Ok(mut gone) = cap::forgotten(&rows, max) else {
+            self.news.1 = true;
+            return;
+        };
+        if gone.is_empty() {
+            return;
+        }
+        for row in &mut gone {
+            *row = self.ended[*row] as usize;
+        }
+        gone.sort_unstable();
+        let kept = |id: &u32| gone.binary_search(&(*id as usize)).is_err();
+        self.cells.retain(|e| kept(&e.id));
+        self.ended.retain(kept);
     }
 
     /// Sends watched cells' new output, and tells their watchers when they
@@ -1461,6 +1658,22 @@ fn ended(cell: u32, state: State) {
     audit::record(Kind::Ended, cell, 0, format!("{state:?}").as_bytes());
 }
 
+/// The list `request` asks for, from which number on if in parts, whether
+/// a client's scope is around it or not.
+fn listed(request: &Request) -> Option<(Option<u32>, &Request)> {
+    match request {
+        Request::Scoped { request, .. } => listed(request),
+        Request::From { from, request } => Some((Some(*from), request)),
+        Request::List | Request::Approvals | Request::Grants(_) => Some((None, request)),
+        _ => None,
+    }
+}
+
+/// A listing that memory cannot hold.
+fn no_memory(error: Error) -> (Error, String) {
+    (error, String::from("the list does not fit"))
+}
+
 /// A request's name, and the host cell it is about (0: none), for the
 /// audit log.
 fn about(request: &Request) -> (&'static str, u32) {
@@ -1501,6 +1714,7 @@ fn about(request: &Request) -> (&'static str, u32) {
         Request::UnloadModule { .. } => ("unload module", 0),
         Request::ModuleRequests => ("module requests", 0),
         Request::List => ("list", 0),
+        Request::From { request, .. } => about(request),
         Request::Stats => ("stats", 0),
         Request::Shutdown => ("shutdown", 0),
     }
