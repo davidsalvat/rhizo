@@ -61,7 +61,6 @@ fn wasm_session_survives_a_suspend_after_every_step() {
         let mut host = Host::new();
         let mut id = spawn(&mut host, "wasm", &[b"session"]);
         let mut output = Vec::new();
-        let mut resumes = 0;
         let mut rounds = snapshots::Rounds::default();
         loop {
             host.step();
@@ -76,9 +75,9 @@ fn wasm_session_survives_a_suspend_after_every_step() {
             id = host
                 .resume(rounds.reload(snapshot), mode, true, false)
                 .expect("resume");
-            resumes += 1;
         }
-        assert!(resumes >= 4, "suspended {resumes} times: at each yield");
+        let files = rounds.files;
+        assert!(files >= 4, "read back {files} times: at each yield");
         assert_eq!(
             alloc::string::String::from_utf8_lossy(&output),
             WASM_SESSION_STDOUT,
