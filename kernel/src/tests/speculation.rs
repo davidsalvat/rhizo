@@ -154,8 +154,9 @@ fn a_thread_joining_takes_a_barrier() {
     assert_eq!(ended.ending, Ending::Exit(0));
     for (cpu, (was, is)) in before.iter().zip(every_cpu()).enumerate() {
         let ran = ended.cpus & 1 << cpu != 0;
-        assert_eq!(is.0 == domain, ran, "CPU {cpu}");
-        assert_eq!(is.1 - was.1, u32::from(ran), "CPU {cpu}");
+        let entered = is.0 == domain; // it may find no thread left to run
+        assert!(entered || !ran, "CPU {cpu} ran a thread");
+        assert_eq!(is.1 - was.1, u32::from(entered), "CPU {cpu}");
     }
     if crate::smp::count() > 1 {
         assert!(ended.cpus.count_ones() > 1, "threads ran on several CPUs");

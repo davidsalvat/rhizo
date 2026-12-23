@@ -20,7 +20,7 @@ without the maintainers' word, asked with the figures.
 
 - [x] 3.1 `masked` in `rhizo-hal`; verify a property test against the plain rule, and its assembly on both targets holds no branch
 - [x] 3.2 A list, in the pull request, of the tables indexed by a cell's number, each through one lookup that masks; verify the scenario "Descriptor out of range"
-- [ ] 3.3 `cell.syscall_insns` and a call that takes a descriptor, before and after, on both architectures, in the pull request
+- [x] 3.3 `cell.syscall_insns` and a call that takes a descriptor, before and after, on both architectures, in the pull request
 
 ## 4. Barrier between domains (D4, D9)
 
