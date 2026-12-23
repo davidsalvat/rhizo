@@ -200,14 +200,7 @@ fn accel_broker(addr: &str, tests: bool) -> Result<Broker, String> {
                         .args(["--api-key-env", "RHIZO_FAKE_API_KEY"])
                         .env("RHIZO_FAKE_API_KEY", FAKE_API_KEY);
                 }
-                // SAFETY: `prctl` is async-signal-safe and touches no memory
-                // of the parent.
-                unsafe {
-                    std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
-                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                        Ok(())
-                    });
-                }
+                crate::vmm::ends_with_this_thread(&mut cmd, libc::SIGTERM);
                 let mut child = match cmd.spawn() {
                     Ok(c) => c,
                     Err(e) => {

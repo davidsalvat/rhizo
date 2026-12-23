@@ -150,9 +150,12 @@ impl Info {
     }
 }
 
-/// Whether process `pid` exists.
+/// Whether process `pid` runs: one that ended is not, though its parent has
+/// yet to wait for it (state `Z`, after the name in brackets).
 pub fn alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    stat.rsplit_once(") ")
+        .is_some_and(|(_, rest)| !rest.starts_with('Z'))
 }
 
 #[cfg(test)]
@@ -244,5 +247,21 @@ mod tests {
     #[test]
     fn this_process_is_alive() {
         assert!(alive(std::process::id()));
+    }
+
+    /// A server that was killed is no VM that is up, waited for or not.
+    #[test]
+    fn a_process_that_ended_is_not_alive() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        // SAFETY: `info` is writable, and `WNOWAIT` leaves the child unwaited.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let how = libc::WEXITED | libc::WNOWAIT;
+            assert_eq!(libc::waitid(libc::P_PID, pid, &mut info, how), 0);
+        }
+        assert!(!alive(pid));
+        child.wait().unwrap();
+        assert!(!alive(pid));
     }
 }
