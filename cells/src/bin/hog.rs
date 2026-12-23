@@ -308,7 +308,9 @@ fn reach_out(socks: &[usize], stream: bool) -> usize {
         if r == ENOMEM {
             return i;
         }
-        check(r == if stream { EINPROGRESS } else { 1 }, "reaches out");
+        if r != if stream { EINPROGRESS } else { 1 } {
+            hold(b"errno", -r as usize); // the host reads which
+        }
     }
     socks.len()
 }
@@ -359,7 +361,7 @@ fn main() -> i32 {
         _ => None,
     };
     let file = (arg(1) == Some(b"file")).then(one_byte_file);
-    let mut mapped = 0;
+    let (mut mapped, mut last) = (0, 0);
     loop {
         // Read-only and private for the file: its pages are mapped at once.
         let p = match file {
@@ -373,7 +375,7 @@ fn main() -> i32 {
         if file.is_none() {
             touch(p as usize, 1 << 20);
         }
-        mapped += 1;
+        (mapped, last) = (mapped + 1, p as usize);
     }
     let start = syscall(nr::BRK, [0; 6]) as usize;
     let mut end = start;
@@ -385,7 +387,7 @@ fn main() -> i32 {
         touch(end, 64 << 10);
         end = want;
     }
-    if arg(1) == Some(b"hold") {
+    if arg(1) == Some(b"hold") || socks.is_some() {
         // Then page by page: nothing is left over for the others.
         while syscall(nr::BRK, [end + 4096, 0, 0, 0, 0, 0]) as usize == end + 4096 {
             touch(end, 4096);
@@ -394,6 +396,10 @@ fn main() -> i32 {
     }
     check(mapped > 0, "some memory was given");
     if let Some((socks, stream)) = socks {
+        // Room for a call's own bytes, which it asks for first (`ENOBUFS`),
+        // but not for the buffers of the card.
+        let given = syscall(nr::MUNMAP, [last, 32 << 10, 0, 0, 0, 0]);
+        check(given == 0, "gives some back");
         return hold(b"reached", reach_out(&socks, stream));
     }
     print(b"exhausted\n");
