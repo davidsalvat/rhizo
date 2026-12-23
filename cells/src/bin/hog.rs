@@ -21,8 +21,9 @@
 //!   page, 1024 times or until refused, keeping every mapping (its own
 //!   copies of the file's pages), printing `.` for each, and prints
 //!   `copies N`;
-//! - `recopies`: does so 256 times, unmapping each, then takes memory with
-//!   `mmap` until refused, and prints `mapped N`.
+//! - `recopies`: takes 6 MiB with `mmap`, does so 256 times, unmapping
+//!   each, then takes memory with `mmap` until refused, and prints
+//!   `mapped N`, the MiB it took.
 //!
 //! Never run on Linux.
 #![no_std]
@@ -171,18 +172,17 @@ fn copies(times: usize, unmap: bool) -> usize {
     times
 }
 
-/// Maps and writes 1 MiB at a time until refused; returns the times.
-fn take_all() -> usize {
-    let mut mapped = 0;
-    loop {
+/// Maps and writes 1 MiB `times` times or until refused; returns the times.
+fn take(times: usize) -> usize {
+    for mapped in 0..times {
         let p = syscall(nr::MMAP, [0, 1 << 20, 3, 0x22, usize::MAX, 0]);
         if p < 0 {
             check(p == ENOMEM, "mmap fails with ENOMEM");
             return mapped;
         }
         touch(p as usize, 1 << 20);
-        mapped += 1;
     }
+    times
 }
 
 /// Prints `what N` and `exhausted`, and keeps everything until ended.
@@ -221,8 +221,9 @@ fn main() -> i32 {
         return hold(b"copies", copies(1024, false));
     }
     if arg(1) == Some(b"recopies") {
+        let held = take(6);
         copies(256, true);
-        return hold(b"mapped", take_all());
+        return hold(b"mapped", held + take(usize::MAX));
     }
     if arg(1) == Some(b"write") {
         write_file();

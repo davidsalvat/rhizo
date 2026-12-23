@@ -109,7 +109,7 @@ fn copies_of_file_pages_count() {
         "the kernel lost {took} bytes to a cell of {QUOTA}"
     );
     let out = match host.finished(hog) {
-        Some(f) => f.output.clone(),
+        Some(f) => Some(f.output.clone()),
         None => host.output(hog).map(<[u8]>::to_vec),
     };
     let maps = out.map_or(0, |o| o.iter().filter(|&&b| b == b'.').count());
@@ -118,9 +118,10 @@ fn copies_of_file_pages_count() {
     assert_eq!(memory_balance(), before, "every frame came back");
 }
 
-/// A cell with an 8 MiB memory quota writes and unmaps copies of a file's
-/// pages 256 times, then takes all the memory it is given: what it gave
-/// back was counted, so it gets no more than its quota.
+/// A cell with an 8 MiB memory quota holds 6 MiB, writes and unmaps copies
+/// of a file's pages 256 times, then takes all the memory it is given: the
+/// copies it gave back credit it only for themselves, so it gets no more
+/// than its quota.
 fn copies_of_file_pages_unmapped_credit_what_they_took() {
     const QUOTA: u64 = 8 << 20;
     let before = memory_balance();
