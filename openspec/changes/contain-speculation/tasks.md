@@ -5,10 +5,10 @@ without the maintainers' word, asked with the figures.
 
 ## 1. Mode bits at boot (D1, D2)
 
-- [ ] 1.1 `rhizo-core`: which bits a CPU gets and what it lacks, from the CPUID and capability values; verify host tests with the values of Zen 3, Zen 4, Zen 5, Ice Lake, Granite Rapids, a CPU with nothing, and Neoverse N1, N2 and V2
+- [x] 1.1 `rhizo-core`: which bits a CPU gets and what it lacks, from the CPUID and capability values; verify host tests with the values of Zen 3, Zen 4, Zen 5, Ice Lake, Granite Rapids, a CPU with nothing, and Neoverse N1, N2 and V2
 - [ ] 1.2 Each CPU sets its bits at bring-up and `PMUSERENR_EL0 = 0`; verify an in-kernel test that reads them back on every CPU before and after cells ran, and one where a cell reads a performance counter and is killed
-- [ ] 1.3 The boot line; verify it in the boot step's console on both architectures, and that `boot.*` counts stay within their gates
-- [ ] 1.4 Timings before and after on a KVM runner (`cell.syscall_ns`, `cell.switch_ns`, `cell.run_us`), in the pull request; STIBP kept or limited by them
+- [ ] 1.3 The boot line; verify its words in host tests and the line in the console of `ktest-smp` on x86_64, whose emulated CPU lacks two, and that `boot.*` counts stay within their gates
+- [x] 1.4 Timings before and after on a KVM runner (`cell.syscall_ns`, `cell.switch_ns`, `cell.run_us`), in the pull request; STIBP kept or limited by them
 
 ## 2. Host checks (D2)
 

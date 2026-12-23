@@ -94,6 +94,17 @@ impl Missing {
         }
     }
 
+    /// What the lack of a barrier means for whoever reads the boot line, to
+    /// follow the names: the common case in a cloud's nested VMs.
+    pub fn remedy(self) -> &'static str {
+        if self.barrier {
+            "; no predictor barrier keeps cells of different domains apart: \
+             give domains that do not trust each other a VM each"
+        } else {
+            ""
+        }
+    }
+
     /// Whether anything is.
     pub fn any(self) -> bool {
         self != Self::default()
@@ -235,5 +246,7 @@ mod tests {
             "separate kernel predictions, separate branch history, a predictor barrier"
         );
         assert_eq!(NONE.to_string(), "");
+        assert!(all.remedy().contains("a VM each"));
+        assert_eq!(NONE.remedy(), "");
     }
 }

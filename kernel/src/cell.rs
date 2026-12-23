@@ -205,7 +205,8 @@ pub fn init(smp: Option<u16>) -> usize {
         use core::fmt::Write;
         let _ = writeln!(
             rhizo_hal::ConsoleWriter(&mut BootConsole),
-            "rhizo: speculation: this CPU lacks {missing}"
+            "rhizo: speculation: this CPU lacks {missing}{}",
+            missing.remedy()
         );
     }
     // The network card comes up once, at boot, rather than with the first
