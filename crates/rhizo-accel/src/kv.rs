@@ -158,7 +158,7 @@ impl KvBlock {
             rope_theta: u32_at(42),
         };
         let (first, count) = (u32_at(46), u32_at(50) as usize);
-        if count > MAX_TOKENS {
+        if count > MAX_TOKENS || first.checked_add(count as u32).is_none() {
             return Err(Error::Malformed);
         }
         Ok((layout, first, count))

@@ -720,6 +720,10 @@ mod kv {
         let mut many = bytes.clone();
         many[50..54].copy_from_slice(&(MAX_TOKENS as u32 + 1).to_le_bytes());
         assert_eq!(KvBlock::decode(&many), Err(kv::Error::Malformed));
+        // Positions past the last a session can have.
+        let mut late = bytes.clone();
+        late[46..50].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(KvBlock::decode(&late), Err(kv::Error::Malformed));
 
         let parts = whole.split(2).unwrap();
         assert_eq!(parts[1].first, 12);
