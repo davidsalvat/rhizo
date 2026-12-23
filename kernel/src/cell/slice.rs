@@ -130,10 +130,18 @@ pub(super) fn run_slice(
     now: u64,
     share: bool,
 ) {
-    if live.parked.is_some() && !park::unpark(&mut live) {
-        // Its tables do not fit: it ends as a fault on memory would.
-        give_back(shared, cpu, live, Back::End(Ending::Fault));
-        return;
+    if live.parked.is_some() {
+        match park::unpark(&mut live) {
+            // Its tables do not fit: it ends as a fault on memory would.
+            park::Unparked::Refused => {
+                give_back(shared, cpu, live, Back::End(Ending::Fault));
+                return;
+            }
+            park::Unparked::Kept => {
+                signals::post_kept(&mut live);
+            }
+            park::Unparked::Back => {}
+        }
     }
     if share && live.cell.threads.len() > 1 {
         start_gang(shared, cpu, live, false);

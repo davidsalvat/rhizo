@@ -117,7 +117,9 @@ given back: its own and the page table a split needs. That frame goes into
 the pot, also for a cell that never forked. A split takes it from there and
 leaves the count as it is. So a cell at its limit can always split, with or
 without a free 2 MiB block. Mapping 2 MiB in small pages costs 513 today,
-so what fits in a limit in small pages still fits. Neither a fork nor its
+so what fits in a limit in small pages still fits. It also ends a
+difference there is today: 2 MiB taken as a whole count 512, so a cell exactly
+at its limit gets them only while a whole block is free. Neither a fork nor its
 source has anything to add, so a source at its limit is forked as today.
 Promotion takes the copy's 513 from the cell's limit and gives back the
 pieces and the table. A cell whose limit does not leave that keeps its
@@ -134,7 +136,7 @@ and x86_64, writing one byte in each of the 25 large pages of a 50 MiB cell:
 | Split as today | 212 / 228 KiB | 111k / 100k | 824k / 759k | 848k / 780k |
 | Copied whole | 50.0 MiB | 8,224k / 6,596k | 16k / 24k | 28k / 30k |
 | Pieces, two-byte counts, each frame freed apart | 212 / 228 KiB | 146k / 126k | 485k / 529k | 1,468k / 1,480k |
-| Pieces as built (task 1.4) | 212 / 228 KiB | 153k / 120k | 366k / 447k | 366k / 464k |
+| Pieces as built (task 1.4) | 212 / 228 KiB | 133k / 107k | 211k / 228k | 318k / 337k |
 
 Freed apart, the frames cost the last holder about 50 instructions each,
 1.7 to 1.9 times today's end. Task 1.4 frees them in runs, and counts down
@@ -144,10 +146,10 @@ for the same 25 pages:
 
 | | today | as built |
 |---|---|---|
-| Copy first, then its source | 856k / 793k | 489k / 603k |
-| Source first, then the copy | 856k / 793k | 503k / 613k |
+| Copy first, then its source | 856k / 793k | 468k / 514k |
+| Source first, then the copy | 856k / 793k | 365k / 394k |
 
-A write that splits a page pays for the walk of the counts: 1,700 and 800
+A write that splits a page pays for the walk of the counts: 900 and 300
 instructions more than today.
 
 **Counts of four bytes.** Two bytes hold 65,536 references to a frame, which
@@ -238,6 +240,11 @@ kernel, 6 runs of 1,500 rounds each):
 
 That is one CPU model and one case: `RESERVE` and the allocator are global, so
 cells of one domain and of several take the same path.
+
+It is built in two parts. Task 1.3 does the first two points, for every
+frame a cell takes, gives back or copies. Until task 1.6 does the third,
+admission checks first and sets aside when the cell's meter gets its limit;
+a cell without a limit on another CPU can take those frames in between.
 
 Changes that move no frame (a page given back that another cell maps, D4)
 leave `RESERVE` as it is and need no lock.

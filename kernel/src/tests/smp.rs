@@ -1,6 +1,12 @@
 //! Several CPUs (spec `multi-core`).
 
 use super::*;
+use crate::cell::cell_frames;
+use core::sync::atomic::{AtomicU64, Ordering};
+use rhizo_cell::quota::Meter;
+use rhizo_mm::LARGE_PAGE_SIZE;
+use rhizo_mm::cow::Frames;
+use rhizo_mm::paging::PageSize;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -18,6 +24,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(host_operations_leave_other_cells_running, 143),
     ktest_case!(mixed_host_operations_during_a_run_are_invisible),
     ktest_case!(threads_of_a_cell_run_on_several_cpus_at_once),
+    ktest_case!(reserved_cells_take_large_pages_at_once),
 ];
 
 /// The current stack pointer, roughly: the address of a local.
@@ -530,4 +537,138 @@ fn mixed_host_operations_during_a_run_are_invisible() {
     assert!(calls > 3, "only {calls} rounds of operations");
     assert!(host.kill(spinner));
     assert_eq!(host.live(), 0);
+}
+
+/// How far `reserved_cells_take_large_pages_at_once` is: 0, the CPUs set
+/// their limits aside; 1, they take and give back; 2, all counted.
+static STEP: AtomicU64 = AtomicU64::new(0);
+/// CPUs done with the step.
+static DONE: AtomicU64 = AtomicU64::new(0);
+
+fn wait_for_step(step: u64) {
+    DONE.fetch_add(1, Ordering::SeqCst);
+    while STEP.load(Ordering::SeqCst) < step {
+        core::hint::spin_loop();
+    }
+}
+
+/// Adds `frame` to a list in which each frame holds the address of the one
+/// before.
+fn chain(last: &mut u64, frame: u64) {
+    DirectMap.write_u64(frame, *last);
+    *last = frame;
+}
+
+fn unchain(last: &mut u64) -> Option<u64> {
+    let frame = Some(*last).filter(|&f| f != 0)?;
+    *last = DirectMap.read_u64(frame);
+    Some(frame)
+}
+
+/// Takes the memory of a 2 MiB page and gives it back, in 4 KiB frames when
+/// no whole block is free, as cells do: a limit sets frames aside, not
+/// blocks. Returns how many rounds of [`take_and_give_back`] that is worth,
+/// or `None` if a frame is refused.
+fn take_large(frames: &mut impl Frames) -> Option<u64> {
+    if let Some(page) = frames.alloc_large() {
+        frames.free(page, PageSize::Large);
+        return Some(1);
+    }
+    let (mut last, mut taken) = (0, 0);
+    while taken < LARGE_PAGE_SIZE / FRAME_SIZE
+        && let Some(frame) = frames.alloc()
+    {
+        chain(&mut last, frame);
+        taken += 1;
+    }
+    while let Some(frame) = unchain(&mut last) {
+        frames.free(frame, PageSize::Small);
+    }
+    (taken == LARGE_PAGE_SIZE / FRAME_SIZE).then_some(100)
+}
+
+/// Takes and gives back, `rounds` times, a 2 MiB page's memory and a copy of
+/// a page a fork shares, both within a limit, until one is refused; returns
+/// the rounds left then.
+fn take_and_give_back(rounds: u64) -> u64 {
+    let cell = Meter::family(2 * (LARGE_PAGE_SIZE / FRAME_SIZE + 1));
+    let mut frames = cell_frames(&cell);
+    let root = frames.alloc().expect("its first frame");
+    let shared = frames.alloc().expect("its second");
+    let copy = cell.fork(8).expect("of a family");
+    frames.share(shared, PageSize::Small);
+    wait_for_step(1);
+    let mut left = rounds;
+    while left > 0 {
+        let Some(worth) = take_large(&mut frames) else {
+            break;
+        };
+        let Some(page) = frames.alloc_copy(shared, PageSize::Small) else {
+            break;
+        };
+        frames.undo_copy(shared, page);
+        left = left.saturating_sub(worth);
+    }
+    wait_for_step(2);
+    cell_frames(&copy).free(shared, PageSize::Small);
+    frames.free(shared, PageSize::Small);
+    frames.free(root, PageSize::Small);
+    left
+}
+
+/// Frames a limit sets aside are never free for another CPU to take, not
+/// even between being freed and being set aside again (design D5 of
+/// `count-inherited-memory`): with all memory cells may take held without a
+/// limit, and one more frame asked for all the time, every other CPU takes
+/// and gives back 2 MiB pages and copies of shared pages within a limit.
+/// The second time no whole 2 MiB block is free.
+fn reserved_cells_take_large_pages_at_once() {
+    beside_a_hog(false);
+    beside_a_hog(true);
+}
+
+fn beside_a_hog(split_blocks: bool) {
+    STEP.store(0, Ordering::SeqCst);
+    DONE.store(0, Ordering::SeqCst);
+    let others = crate::smp::count() as u64 - 1;
+    for cpu in 1..=others {
+        crate::smp::post(cpu as usize, take_and_give_back, 5_000);
+    }
+    let all_done = || DONE.load(Ordering::SeqCst) == others;
+    while !all_done() {
+        core::hint::spin_loop();
+    }
+    DONE.store(0, Ordering::SeqCst);
+    let mut last = 0;
+    if split_blocks {
+        // One frame out of each whole block.
+        memory::with_frames(|f| {
+            let mut blocks = 0;
+            while let Some(block) = f.alloc_large() {
+                chain(&mut blocks, block);
+            }
+            while let Some(block) = unchain(&mut blocks) {
+                f.free_contiguous(
+                    block + FRAME_SIZE,
+                    (LARGE_PAGE_SIZE / FRAME_SIZE) as usize - 1,
+                );
+                chain(&mut last, block);
+            }
+        });
+    }
+    let take = |last: &mut u64| memory::alloc_for_cell(1).map(|frame| chain(last, frame));
+    while take(&mut last).is_some() {}
+    STEP.store(1, Ordering::SeqCst);
+    while !all_done() {
+        take(&mut last);
+    }
+    let (free, kept) = memory::with_frames(|f| (f.free_frames() as u64, memory::kept_frames(f)))
+        .expect("memory is set up");
+    STEP.store(2, Ordering::SeqCst);
+    let left: u64 = (1..=others).map(|cpu| crate::smp::join(cpu as usize)).sum();
+    while let Some(frame) = unchain(&mut last) {
+        memory::with_frames(|f| f.free_contiguous(frame, 1));
+    }
+    assert!(free >= kept, "{free} frames free, {kept} set aside or kept");
+    assert_eq!(left, 0, "refused within a limit");
 }

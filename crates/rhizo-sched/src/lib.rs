@@ -40,6 +40,119 @@ pub trait Keyed {
     fn key(&self) -> u32;
 }
 
+/// Runnable entries of one CPU: `(arrival, key, entry)`.
+type Queue<T> = VecDeque<(u64, u32, T)>;
+
+/// Sleeping entries: `(wake, order, key, entry)`.
+type Sleepers<T> = VecDeque<(u64, u32, u32, T)>;
+
+/// Where an entry was put: 12 bytes, as there are up to four for each
+/// sleeper.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C, packed(4))]
+struct Hint {
+    /// Its wake time, or its arrival number in a queue.
+    at: u64,
+    /// Its number among sleepers, or [`QUEUED`] and its queue's CPU.
+    order: u32,
+}
+
+/// The first [`Hint::order`] of queued entries, one for each of 64 CPUs;
+/// sleepers are numbered below.
+const QUEUED: u32 = u32::MAX - 63;
+
+/// Where to find an entry by its key without searching (design D2 of
+/// `heap-caches-cell-index`): at the slot of the key's low bits, where the
+/// last entry with such a key was put, which a binary search then finds,
+/// however many sleepers share its wake time (cells asleep for good, forks
+/// of a sleeping cell). Written as an entry goes to sleep, and for the
+/// queued ones only once lookups walked past enough of them to pay for it
+/// ([`walked`](Self::walked)), so that queueing costs nothing. Never written
+/// as entries move, so a slot may be stale (the entry left, or another key
+/// took the slot): a lookup checks the key it finds there, and searches
+/// when it is not the right one. At least as many slots as sleepers, a
+/// power of two.
+#[derive(Debug, Clone, Default)]
+struct Hints {
+    slots: Vec<Hint>,
+    /// Queued entries lookups walked past since the last time where they
+    /// are was noted.
+    passed: usize,
+}
+
+impl Hints {
+    #[inline(always)]
+    fn set(&mut self, key: u32, at: u64, order: u32) {
+        let slot = key as usize & self.slots.len().wrapping_sub(1);
+        if let Some(h) = self.slots.get_mut(slot) {
+            *h = Hint { at, order };
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, key: u32) -> Option<Hint> {
+        let slot = key as usize & self.slots.len().wrapping_sub(1);
+        self.slots.get(slot).copied()
+    }
+
+    /// A lookup walked past `passed` queued entries. Once lookups passed
+    /// four times as many as there are entries, about what it costs, notes
+    /// where every queued entry is, in more slots if there are fewer than
+    /// entries. Without memory for those, it keeps the ones it has.
+    fn walked<T>(&mut self, passed: usize, queues: &[Queue<T>], sleeping: &Sleepers<T>) {
+        self.passed += passed;
+        let entries = sleeping.len() + queues.iter().map(Queue::len).sum::<usize>();
+        if self.passed <= 4 * entries {
+            return;
+        }
+        self.passed = 0;
+        let mut more = Vec::new();
+        let slots = entries.next_power_of_two();
+        if slots > self.slots.len() && more.try_reserve_exact(slots).is_ok() {
+            more.resize(slots, Hint::default());
+            self.slots = more;
+            for &(wake, order, key, _) in sleeping {
+                self.set(key, wake, order);
+            }
+        }
+        for (cpu, queue) in queues.iter().enumerate().take(64) {
+            for &(arrival, key, _) in queue {
+                self.set(key, arrival, QUEUED + cpu as u32);
+            }
+        }
+    }
+}
+
+/// Where a lookup by key found an entry: its index there.
+enum Place {
+    Asleep(usize),
+    Queued(usize, usize),
+}
+
+/// The CPU and index of the queued entry known by `key`, by looking at each,
+/// and how many it passed.
+fn walk<T>(queues: &[Queue<T>], key: u32) -> Option<(usize, usize, usize)> {
+    let mut passed = 0;
+    for (cpu, queue) in queues.iter().enumerate() {
+        let at = queue.iter().position(|e| {
+            looked();
+            e.1 == key
+        });
+        if let Some(i) = at {
+            return Some((cpu, i, passed + i));
+        }
+        passed += queue.len();
+    }
+    None
+}
+
+/// Counts an entry a lookup by key looked at, in tests.
+#[inline(always)]
+fn looked() {
+    #[cfg(test)]
+    tests::LOOKS.set(tests::LOOKS.get() + 1);
+}
+
 /// Runnable entries in one queue per CPU, and sleeping ones by wake time.
 ///
 /// Every runnable entry carries the order in which it became runnable, so
@@ -65,23 +178,18 @@ pub trait Keyed {
 #[derive(Debug, Clone)]
 pub struct Scheduler<T, F = ()> {
     /// Per CPU: entries in arrival order, with their arrival number and key.
-    queues: Vec<VecDeque<(u64, u32, T)>>,
+    queues: Vec<Queue<T>>,
     /// Arrival number of the next entry made runnable.
     arrivals: u64,
-    /// Sorted by wake time, with their key; equal times keep the order they
-    /// were added in. A deque: the due ones leave from the front and a new
-    /// deadline, most often the latest, joins at the back, neither moving
-    /// the others (change `host-ops-per-cell`).
-    sleeping: VecDeque<(u64, u32, T)>,
-    /// Where to find a sleeper by its key without searching the sleep list
-    /// (design D2 of `heap-caches-cell-index`): at the slot of the key's low
-    /// bits, the wake time of the last entry put to sleep with such a key,
-    /// whose place a binary search then finds. Written only by
-    /// [`sleep`](Self::sleep), never as entries move, so a slot may be stale
-    /// (the sleeper woke, or another key took the slot): a lookup checks the
-    /// key it finds there, and searches the list when it is not the right
-    /// one. At least as many slots as sleepers, a power of two.
-    hints: Vec<u64>,
+    /// Sorted by wake time, then by the number each was given as it was
+    /// added, so equal times keep the order they were added in; with their
+    /// key. A deque: the due ones leave from the front and a new deadline,
+    /// most often the latest, joins at the back, neither moving the others
+    /// (change `host-ops-per-cell`).
+    sleeping: Sleepers<T>,
+    /// The number of the next entry put to sleep.
+    order: u32,
+    hints: Hints,
     /// By key (design D2 of `add-socket-wait-queues`), with their deadline
     /// if any.
     waiting: BTreeMap<u32, (Option<u64>, T)>,
@@ -181,7 +289,8 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             queues: (0..cpus).map(|_| VecDeque::new()).collect(),
             arrivals: 0,
             sleeping: VecDeque::new(),
-            hints: Vec::new(),
+            order: 0,
+            hints: Hints::default(),
             waiting: BTreeMap::new(),
             deadlines: BTreeSet::new(),
             share: F::new(cpus),
@@ -453,34 +562,48 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// `now`).
     pub fn sleep(&mut self, entry: T, wake_at: u64) {
         let key = entry.key();
-        let at = self.sleeping.partition_point(|&(t, _, _)| t <= wake_at);
-        self.sleeping.insert(at, (wake_at, key, entry));
-        if self.sleeping.len() > self.hints.len() {
-            self.grow_hints();
+        let at = self.sleeping.partition_point(|e| e.0 <= wake_at);
+        let order = self.order;
+        self.sleeping.insert(at, (wake_at, order, key, entry));
+        self.order = order + 1;
+        if self.sleeping.len() > self.hints.slots.len() || self.order == QUEUED {
+            return self.number_again();
         }
-        let slot = key as usize & (self.hints.len() - 1);
-        self.hints[slot] = wake_at;
+        self.hints.set(key, wake_at, order);
     }
 
-    /// Doubles the hints' slots, filled again from the sleep list.
+    /// More sleepers than hints, or no number left: numbers the sleepers
+    /// again in their order and notes where they are again, in twice as many
+    /// slots as sleepers or more.
     #[cold]
-    fn grow_hints(&mut self) {
+    fn number_again(&mut self) {
         let slots = (2 * self.sleeping.len()).next_power_of_two();
-        self.hints = alloc::vec![0; slots];
-        for &(wake, key, _) in &self.sleeping {
-            self.hints[key as usize & (slots - 1)] = wake;
+        self.hints.slots = alloc::vec![Hint::default(); slots.max(self.hints.slots.len())];
+        for (e, order) in self.sleeping.iter_mut().zip(0..) {
+            e.1 = order;
+            self.hints.set(e.2, e.0, order);
         }
+        self.order = self.sleeping.len() as u32;
     }
 
-    /// The place in the sleep list of the sleeper known by `key`, if its
-    /// hint still tells it: the entries waking at the hinted time are
-    /// contiguous, found by a binary search.
-    fn hinted(&self, key: u32) -> Option<usize> {
-        let slots = self.hints.len();
-        let wake = *self.hints.get(key as usize & slots.checked_sub(1)?)?;
-        let first = self.sleeping.partition_point(|&(t, _, _)| t < wake);
-        let mut run = self.sleeping.range(first..).take_while(|e| e.0 == wake);
-        run.position(|e| e.1 == key).map(|i| first + i)
+    /// Where the sleeping or queued entry known by `key` is, if its hint
+    /// still tells it.
+    fn hinted(&self, key: u32) -> Option<Place> {
+        let Hint { at, order } = self.hints.get(key)?;
+        if order >= QUEUED {
+            let cpu = (order - QUEUED) as usize;
+            let queue = self.queues.get(cpu)?;
+            let i = queue.partition_point(|e| {
+                looked();
+                e.0 < at
+            });
+            return (queue.get(i)?.1 == key).then_some(Place::Queued(cpu, i));
+        }
+        let i = self.sleeping.partition_point(|e| {
+            looked();
+            (e.0, e.1) < (at, order)
+        });
+        (self.sleeping.get(i)?.2 == key).then_some(Place::Asleep(i))
     }
 
     /// Makes `entry`, known by `key` (unique among waiting entries), wait
@@ -535,8 +658,8 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         let mut deadlines = self.deadlines.iter().rev().peekable();
         loop {
             let entry = match (sleepers.peek(), deadlines.peek()) {
-                (Some(s), Some(&&(d, _))) if s.0 >= d => sleepers.next().map(|s| &mut s.2),
-                (Some(_), None) => sleepers.next().map(|s| &mut s.2),
+                (Some(s), Some(&&(d, _))) if s.0 >= d => sleepers.next().map(|s| &mut s.3),
+                (Some(_), None) => sleepers.next().map(|s| &mut s.3),
                 (_, Some(_)) => deadlines
                     .next()
                     .and_then(|(_, key)| self.waiting.get_mut(key))
@@ -565,7 +688,7 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     fn wake_sleepers(&mut self, cpu: usize, now: u64, mut f: impl FnMut(&mut T)) {
         // The due ones are at the front: no search, nothing else moves (an
         // entry a cap still holds goes back to sleep, later than `now`).
-        while let Some((_, key, mut entry)) = self.sleeping.pop_front_if(|e| e.0 <= now) {
+        while let Some((_, _, key, mut entry)) = self.sleeping.pop_front_if(|e| e.0 <= now) {
             f(&mut entry);
             self.push(cpu, key, entry, true);
         }
@@ -643,7 +766,7 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// Earliest wake-up time among sleepers and waiters with a deadline.
     pub fn next_wake(&self) -> Option<u64> {
         let waiter = self.deadlines.first().map(|&(d, _)| d);
-        match (self.sleeping.front().map(|&(t, _, _)| t), waiter) {
+        match (self.sleeping.front().map(|e| e.0), waiter) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
@@ -658,15 +781,15 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// with its wake time if it was sleeping (a waiting entry is returned
     /// as runnable: what it waits for is checked again when it runs).
     pub fn remove(&mut self, key: u32) -> Option<(T, Option<u64>)> {
-        if let Some(i) = self.hinted(key) {
-            let (wake, _, entry) = self.sleeping.remove(i)?;
+        if let Some(Place::Asleep(i)) = self.hinted(key) {
+            let (wake, _, _, entry) = self.sleeping.remove(i)?;
             return Some((entry, Some(wake)));
         }
-        if let Some(entry) = self.take(key).or_else(|| self.take_waiting(key)) {
+        if let Some(entry) = self.take_waiting(key).or_else(|| self.take(key)) {
             return Some((entry, None));
         }
-        let i = self.sleeping.iter().position(|e| e.1 == key)?;
-        let (wake, _, entry) = self.sleeping.remove(i)?;
+        let i = self.sleeping.iter().position(|e| e.2 == key)?;
+        let (wake, _, _, entry) = self.sleeping.remove(i)?;
         Some((entry, Some(wake)))
     }
 
@@ -676,13 +799,16 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// sleeps, waits or is unknown: a sleeper whose time has come is
     /// runnable only once [`wake_due`](Self::wake_due) has moved it.
     pub fn take(&mut self, key: u32) -> Option<T> {
-        for cpu in 0..self.queues.len() {
-            if let Some(i) = self.queues[cpu].iter().position(|e| e.1 == key) {
-                self.share.dequeued(cpu, key);
-                return self.queues[cpu].remove(i).map(|(_, _, e)| e);
+        let (cpu, i) = match self.hinted(key) {
+            Some(Place::Queued(cpu, i)) => (cpu, i),
+            _ => {
+                let (cpu, i, passed) = walk(&self.queues, key)?;
+                self.hints.walked(passed, &self.queues, &self.sleeping);
+                (cpu, i)
             }
-        }
-        None
+        };
+        self.share.dequeued(cpu, key);
+        self.queues[cpu].remove(i).map(|(_, _, e)| e)
     }
 
     /// Removes some entry, if there is one (to empty the scheduler).
@@ -697,40 +823,31 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             Some(e)
         });
         queued
-            .or_else(|| self.sleeping.pop_back())
             .map(|(_, _, e)| e)
+            .or_else(|| self.sleeping.pop_back().map(|e| e.3))
     }
 
     /// The entry known by `key` (runnable, waiting or sleeping).
-    pub fn find(&self, key: u32) -> Option<&T> {
-        if let Some(i) = self.hinted(key) {
-            return self.sleeping.get(i).map(|(_, _, e)| e);
-        }
-        if let Some((_, e)) = self.waiting.get(&key) {
-            return Some(e);
-        }
-        self.queues
-            .iter()
-            .flatten()
-            .chain(self.sleeping.iter())
-            .find(|e| e.1 == key)
-            .map(|(_, _, e)| e)
+    pub fn find(&mut self, key: u32) -> Option<&T> {
+        self.find_mut(key).map(|e| &*e)
     }
 
     /// The entry known by `key` (runnable, waiting or sleeping), mutably.
     pub fn find_mut(&mut self, key: u32) -> Option<&mut T> {
-        if let Some(i) = self.hinted(key) {
-            return self.sleeping.get_mut(i).map(|(_, _, e)| e);
+        match self.hinted(key) {
+            Some(Place::Asleep(i)) => return self.sleeping.get_mut(i).map(|e| &mut e.3),
+            Some(Place::Queued(cpu, i)) => return self.queues[cpu].get_mut(i).map(|e| &mut e.2),
+            None => {}
         }
         if let Some((_, e)) = self.waiting.get_mut(&key) {
             return Some(e);
         }
-        self.queues
-            .iter_mut()
-            .flatten()
-            .chain(self.sleeping.iter_mut())
-            .find(|e| e.1 == key)
-            .map(|(_, _, e)| e)
+        if let Some((cpu, i, passed)) = walk(&self.queues, key) {
+            self.hints.walked(passed, &self.queues, &self.sleeping);
+            return self.queues[cpu].get_mut(i).map(|e| &mut e.2);
+        }
+        let mut asleep = self.sleeping.iter_mut();
+        asleep.find(|e| e.2 == key).map(|e| &mut e.3)
     }
 
     /// Number of entries, runnable, waiting and sleeping.
@@ -833,12 +950,102 @@ mod tests {
             if let Some((_, e)) = self.waiting.get(&key) {
                 return Some((e, None));
             }
-            let queued = self.queues.iter().flatten().map(|e| (e, None));
-            let asleep = self.sleeping.iter().map(|e| (e, Some(e.0)));
-            queued
-                .chain(asleep)
-                .find(|(e, _)| e.1 == key)
-                .map(|((_, _, e), wake)| (e, wake))
+            let queued = self.queues.iter().flatten().map(|e| (e.1, &e.2, None));
+            let asleep = self.sleeping.iter().map(|e| (e.2, &e.3, Some(e.0)));
+            let (_, e, wake) = queued.chain(asleep).find(|e| e.0 == key)?;
+            Some((e, wake))
+        }
+    }
+
+    std::thread_local! {
+        /// How many sleepers the lookups by key looked at.
+        pub(super) static LOOKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    /// Forks of a sleeping cell, or cells asleep for good, share a wake
+    /// time: finding or removing any one looks at no more of them than a
+    /// binary search does (11 of 1,600, and a few as a deque lies in two
+    /// parts), and they wake in the order they went to sleep.
+    #[test]
+    fn sleepers_with_one_wake_time_are_found_without_a_walk() {
+        const N: u32 = 1600;
+        let mut s = Scheduler::new(1);
+        // In an order that is not their keys'.
+        let keys: Vec<u32> = (0..N).map(|i| i * 7 % N).collect();
+        for &key in &keys {
+            s.sleep(key, 500);
+        }
+        let looks = |f: &mut dyn FnMut()| {
+            let before = LOOKS.get();
+            f();
+            LOOKS.get() - before
+        };
+        for &key in &keys {
+            let looks = looks(&mut || assert_eq!(s.find_mut(key), Some(&mut { key })));
+            assert!(looks <= 16, "{looks} sleepers looked at for key {key}");
+        }
+        let gone = keys[N as usize / 2];
+        let looks = looks(&mut || assert_eq!(s.remove(gone), Some((gone, Some(500)))));
+        assert!(looks <= 16, "{looks} sleepers looked at to remove one");
+        for &key in keys.iter().filter(|&&k| k != gone) {
+            assert_eq!(s.next(0, 500), Some(key), "in the order they slept");
+        }
+        assert!(s.is_empty());
+    }
+
+    /// Visiting each of `n` runnable entries by key, then removing each,
+    /// looks at `most` of them for each at most, not at all of them; an
+    /// entry that ran in between is found too.
+    fn found_and_removed<F: Share>(mut s: Scheduler<u32, F>, n: u32, most: u32) {
+        s.sleep(n, 500); // kept beside them
+        for key in 0..n {
+            s.place(key);
+        }
+        let keys = || (0..n).map(|i| i * 7 % n);
+        let before = LOOKS.get();
+        for key in keys() {
+            assert_eq!(s.find_mut(key), Some(&mut { key }));
+        }
+        let ran = s.next(1, 0).unwrap();
+        s.requeue(1, ran);
+        assert_eq!(s.find(ran), Some(&ran));
+        assert_eq!(s.find(n), Some(&n));
+        for key in keys() {
+            assert_eq!(s.remove(key), Some((key, None)));
+        }
+        let looks = (LOOKS.get() - before) as u32;
+        assert!(looks <= most * n, "{looks} entries looked at");
+        assert_eq!(s.remove(n), Some((n, Some(500))));
+        assert!(s.is_empty());
+    }
+
+    #[test]
+    fn runnable_entries_are_found_without_a_walk_each() {
+        const N: u32 = 1600;
+        // Two binary searches in 800 each, and walks past 4 times all.
+        found_and_removed(Scheduler::new(2), N, 48);
+        let mut by_weight = Scheduler::fair(2);
+        by_weight.shares().set_domain(1, 100);
+        for key in 0..=N {
+            by_weight.shares().set_cell(key, 1, fair::WHOLE, Vec::new());
+        }
+        // And walks in the domain's heaps past 64 times all.
+        found_and_removed(by_weight, N, 128);
+    }
+
+    #[test]
+    fn sleepers_are_numbered_again_when_numbers_run_out() {
+        let mut s = Scheduler::new(1);
+        s.order = QUEUED - 3;
+        for key in 0..6u32 {
+            s.sleep(key, 500);
+        }
+        assert!(s.order < 10, "numbered again");
+        for key in 0..6 {
+            assert!(matches!(s.hinted(key), Some(Place::Asleep(i)) if i == key as usize));
+        }
+        for key in 0..6 {
+            assert_eq!(s.next(0, 500), Some(key), "in the order they slept");
         }
     }
 
@@ -849,7 +1056,7 @@ mod tests {
         for key in [1u32, 2, 3, 9] {
             s.sleep(key, 100 + key as u64);
         }
-        assert_eq!(s.hints.len(), 8);
+        assert_eq!(s.hints.slots.len(), 8);
         assert_eq!(s.find(1), Some(&1), "its slot holds 9's time");
         assert_eq!(s.find(9), Some(&9));
         // Woken: its slot still tells where it slept.
@@ -1553,7 +1760,10 @@ mod tests {
         /// Whatever entries come and go, finding, changing and removing by
         /// key give what a search of every place gives.
         #[test]
-        fn hints_agree_with_a_search(moves in proptest::collection::vec(a_move(), 1..200)) {
+        fn hints_agree_with_a_search(
+            moves in proptest::collection::vec(a_move(), 1..200),
+            left in 0u32..100,
+        ) {
             // Entries are (key, version): the key is what the scheduler
             // keeps, the version what a change made.
             #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1564,6 +1774,7 @@ mod tests {
                 }
             }
             let mut s = Scheduler::new(2);
+            s.order = QUEUED - 1 - left; // the numbers run out on the way
             let mut held = std::collections::BTreeSet::new();
             let mut now = 0;
             for m in moves {
@@ -1592,8 +1803,8 @@ mod tests {
                     _ => {}
                 }
                 for k in (0..12).flat_map(|k| [k, k + 64, k + 128]) {
-                    let want = s.find_linear(k).map(|(e, _)| e);
-                    prop_assert_eq!(s.find(k), want, "key {}", k);
+                    let want = s.find_linear(k).map(|(&e, _)| e);
+                    prop_assert_eq!(s.find(k).copied(), want, "key {}", k);
                     prop_assert_eq!(want.is_some(), held.contains(&k), "key {}", k);
                 }
             }

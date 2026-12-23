@@ -579,6 +579,58 @@ impl Host {
             .read(|g| g.iter().next().is_none() || g.admits(tree, cells).is_ok())
     }
 
+    /// Cells `roots` were promoted at their parent's end: their subtrees'
+    /// handle ends follow them, and a subtree whose handles would now break
+    /// an exposure ceiling (design D8), or whose check passes the bound of
+    /// work the promotions share in one hold of the lock (D10 of
+    /// `park-idle-cells`), has its root put in `refused`, which has room
+    /// for all of `roots` (`Ended::refused`). A root with no handle end in
+    /// its subtree costs nothing. They are checked in the order of `roots`:
+    /// the first take the work.
+    pub(super) fn handles_admit_promoted(&mut self, roots: &[u32], refused: &mut Vec<u32>) {
+        if roots.is_empty() || !HANDLES.load(Ordering::Relaxed) {
+            return;
+        }
+        self.with_handles(|_, tree, g| {
+            // Nothing to allocate: a promoted cell stays under ancestors
+            // it already had (one with a CPU cap or an exclusive set, in
+            // its domain) or none, and every ancestor that counts its
+            // handle ends already has its entry.
+            for &r in roots {
+                g.moved(tree, r);
+            }
+            if g.iter().next().is_none() {
+                return;
+            }
+            g.begin_hold();
+            for &r in roots {
+                if g.admits_promoted(tree, r).is_err() {
+                    debug_assert!(refused.len() < refused.capacity(), "room for every root");
+                    refused.push(r);
+                }
+            }
+            g.end_hold();
+        });
+    }
+
+    /// Makes room in the grant table to follow a move of a cell
+    /// ([`handles_moved`](Self::handles_moved)), before it is made.
+    pub(super) fn handles_room_to_move(&mut self) -> Result<(), CapError> {
+        if !HANDLES.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.with_handles(|_, _, g| g.room_to_move())
+    }
+
+    /// Cell `top` moved under another parent: its subtree's handle ends
+    /// follow it (design D10 of `park-idle-cells`), in the room
+    /// [`handles_room_to_move`](Self::handles_room_to_move) made.
+    pub(super) fn handles_moved(&mut self, top: u32) {
+        if HANDLES.load(Ordering::Relaxed) {
+            self.with_handles(|_, tree, g| g.moved(tree, top));
+        }
+    }
+
     /// [`handles_admit`](Self::handles_admit) for the tree as `change`
     /// would leave it, checked through the change rather than on a copy
     /// of the tree (design D9 of `park-idle-cells`): `Denied`, or

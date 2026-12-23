@@ -343,26 +343,27 @@ fn make_dir(dir: &Path, mode: u32) -> Result<(), String> {
 /// Writes `text` to `path` with `mode`: a new file if `new`, else in
 /// place of the old one at once (a temporary file renamed).
 pub fn write(path: &Path, text: &str, mode: u32, new: bool) -> Result<(), String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let at = |e: std::io::Error| format!("{}: {e}", path.display());
+    if new {
+        return create(path, text, mode).map_err(|e| format!("{}: {e}", path.display()));
+    }
+    let staged = stage(path, text, mode)?;
+    fs::rename(&staged, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Writes `text` beside `path`, whose place the file returned is to take.
+fn stage(path: &Path, text: &str, mode: u32) -> Result<PathBuf, String> {
     let tmp = path.with_extension("new");
-    if !new {
-        let _ = fs::remove_file(&tmp);
-    }
-    let target = if new { path } else { &tmp };
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(new)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(target)
-        .map_err(at)?;
-    f.write_all(text.as_bytes()).map_err(at)?;
-    if !new {
-        fs::rename(&tmp, path).map_err(at)?;
-    }
-    Ok(())
+    let _ = fs::remove_file(&tmp);
+    create(&tmp, text, mode).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(tmp)
+}
+
+/// Writes `text` to a file of `mode` that is not there yet.
+fn create(path: &Path, text: &str, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = fs::OpenOptions::new();
+    let mut f = options.write(true).create_new(true).mode(mode).open(path)?;
+    f.write_all(text.as_bytes())
 }
 
 /// `rhizo keys generate`: a new key pair for `purpose`. The secret key is
@@ -569,13 +570,17 @@ pub fn revoke(
         text.as_bytes(),
         &format!("revoked.toml timestamp:{now}"),
     )?;
-    write(
-        &paths.trust.join("revoked.toml.minisig"),
-        &sig,
-        0o644,
-        false,
-    )?;
-    write(&paths.trust.join("revoked.toml"), &text, 0o644, false)?;
+    // Both on disk before either takes its place: one without the other
+    // fits nothing, and every module would be refused.
+    let list = paths.trust.join("revoked.toml");
+    let list_sig = paths.trust.join("revoked.toml.minisig");
+    let staged = [
+        (stage(&list_sig, &sig, 0o644)?, &list_sig),
+        (stage(&list, &text, 0o644)?, &list),
+    ];
+    for (new, to) in staged {
+        fs::rename(&new, to).map_err(|e| format!("{}: {e}", to.display()))?;
+    }
     paths.load(now)?;
     Ok(sequence)
 }
@@ -820,6 +825,29 @@ mod tests {
         assert!(p.load(1300).unwrap_err().contains("purpose"));
         put(&current);
         assert!(p.load(1300).is_ok());
+        fs::remove_dir_all(p.trust.parent().unwrap()).unwrap();
+    }
+
+    /// A revocation that cannot be written whole (a full disk, here a
+    /// directory in the way) changes nothing: the list before it still loads
+    /// and can be added to.
+    #[test]
+    fn keys_a_revocation_is_written_whole_or_not_at_all() {
+        let p = paths("whole");
+        generate(&p, Purpose::Revocation, "ops", None, PASS, 1000, LOW).unwrap();
+        let revoked = |digest: char, now| {
+            let digest = [digest.to_string().repeat(128)];
+            revoke(&p, &[], &digest, "bad module", None, pass, now)
+        };
+        assert_eq!(revoked('a', 1100), Ok(1));
+        for in_the_way in ["revoked.toml.new", "revoked.new"] {
+            let in_the_way = p.trust.join(in_the_way);
+            fs::create_dir(&in_the_way).unwrap();
+            assert!(revoked('b', 1200).is_err());
+            fs::remove_dir(&in_the_way).unwrap();
+            assert_eq!(p.load(1200).map(|t| t.sequence()), Ok(1));
+        }
+        assert_eq!(revoked('b', 1300), Ok(2));
         fs::remove_dir_all(p.trust.parent().unwrap()).unwrap();
     }
 

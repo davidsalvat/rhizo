@@ -3,11 +3,12 @@
 //! CPU time. Quotas are plain data in the [`Cell`](crate::Cell), so forks,
 //! templates and snapshots carry them.
 
+use alloc::sync::Arc;
 use core::cell::Cell as Counter;
-use core::sync::atomic::{AtomicU64, Ordering};
-use rhizo_mm::FRAME_SIZE;
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use rhizo_mm::cow::Frames;
 use rhizo_mm::paging::PageSize;
+use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE};
 
 /// Most descriptors any cell may have open (`rhizo_fs::FD_MAX`).
 pub const FILES_MAX: u32 = 1024;
@@ -81,6 +82,10 @@ impl Default for Quota {
 ///
 /// While a meter with a limit lives, the part of its limit it does not
 /// use is set aside for it in the kernel's [`RESERVE`].
+///
+/// A meter of a *family* ([`family`](Self::family), and its forks) counts
+/// every page and page table its cell maps, shared or not (design D1 and D2
+/// of `count-inherited-memory`), but those kept for nobody.
 #[derive(Debug)]
 pub struct Meter {
     used: Counter<u64>,
@@ -88,7 +93,23 @@ pub struct Meter {
     /// Bytes of kernel memory counted besides frames (their whole frames
     /// are in `used`).
     heap: Counter<u64>,
+    /// The pot of its family.
+    pot: Option<Arc<Pot>>,
 }
+
+/// Frames the cells of one family of forks count and have not taken: what
+/// they need to make their own copies of what they share, set aside in
+/// [`RESERVE`]. A page `n` of them count is there `n - 1` times, and a
+/// 2 MiB page mapped whole once more, for the page table a split needs.
+///
+/// Below zero only within a step, or while a copy is made of a page whose
+/// other holder goes meanwhile.
+#[derive(Debug, Default)]
+struct Pot(AtomicI64);
+
+/// Frames a 2 MiB page counts in a family: its own, and the page table a
+/// split needs, so that a cell at its limit can always split one.
+const LARGE_COUNT: u64 = LARGE_PAGE_SIZE / FRAME_SIZE + 1;
 
 /// Memory set aside for the cells of reserved domains (design D4 of
 /// `add-cell-hierarchy`): what the limits of every live [`Meter`] leave
@@ -118,7 +139,106 @@ impl Meter {
             used: Counter::new(used),
             limit: Counter::new(limit),
             heap: Counter::new(0),
+            pot: None,
         }
+    }
+
+    /// The meter of the first cell of a new family, which maps nothing yet,
+    /// with a limit of `limit` frames.
+    pub fn family(limit: u64) -> Self {
+        let mut first = Self::new(0, limit);
+        first.pot = Some(Arc::default());
+        first
+    }
+
+    /// The meter of a copy of this cell, made by the host with a limit of
+    /// its own: it counts all its source maps but the root table, which the
+    /// copy takes next. The host has made sure of `limit` free frames.
+    /// `None` if this meter is not of a family.
+    pub fn fork(&self, limit: u64) -> Option<Self> {
+        self.child(limit, self.limit())
+    }
+
+    /// The meter of a copy of itself this cell asks for, whose limit comes
+    /// out of this cell's at once: no other CPU sees those frames as free.
+    /// `None`, changing nothing, if the limit is below what the copy counts
+    /// from the start, or above what this cell's leaves, or if this meter
+    /// is not of a family.
+    pub fn carve(&self, limit: u64) -> Option<Self> {
+        let left = match self.limit() {
+            own if own < Quota::NONE.frames() => {
+                own.checked_sub(limit).filter(|&l| l >= self.used())?
+            }
+            none => none,
+        };
+        (limit >= self.pages())
+            .then(|| self.child(limit, left))
+            .flatten()
+    }
+
+    /// A copy's meter with `limit`, this one's limit becoming `own`.
+    fn child(&self, limit: u64, own: u64) -> Option<Self> {
+        let pot = self.pot.as_ref()?;
+        let shared = self.pages() - 1;
+        let more = held(shared, limit) as i64 + held(self.used(), own) as i64
+            - held(self.used(), self.limit()) as i64;
+        pot.0.fetch_add(shared as i64, Ordering::Relaxed);
+        RESERVE.add(more + shared as i64);
+        self.limit.set(own);
+        Some(Self {
+            used: Counter::new(shared),
+            limit: Counter::new(limit),
+            heap: Counter::new(0),
+            pot: Some(pot.clone()),
+        })
+    }
+
+    /// Ends the meter of a cell made with [`carve`](Self::carve), whose page
+    /// tables are gone: its limit goes back to `parent` at once.
+    pub fn end_into(self, parent: &Self) {
+        let limit = match parent.limit() {
+            own if own < Quota::NONE.frames() => own + self.limit(),
+            none => none,
+        };
+        let more = held(parent.used(), limit) as i64 - held(parent.used(), parent.limit()) as i64;
+        parent.limit.set(limit);
+        RESERVE.add(self.leave() + more);
+    }
+
+    /// Leaves the family with a count of zero and no limit left. What was
+    /// still counted is mapped by others, or the frames would have come
+    /// back. Returns the change of the [`RESERVE`] this makes.
+    #[cold]
+    #[inline(never)]
+    fn leave(&self) -> i64 {
+        let mut less = held(self.used(), self.limit());
+        if let Some(pot) = &self.pot {
+            let shared = self.pages();
+            pot.0.fetch_sub(shared as i64, Ordering::Relaxed);
+            less += shared;
+        }
+        self.used.set(0);
+        self.heap.set(0);
+        self.limit.set(0);
+        -(less as i64)
+    }
+
+    /// Frames of the count that are pages and page tables.
+    fn pages(&self) -> u64 {
+        self.used() - self.heap.get().div_ceil(FRAME_SIZE)
+    }
+
+    /// Sets the frames counted, `pot` of them more now in the pot of the
+    /// family, in one change of the [`RESERVE`]. Out of the way of the
+    /// cells of no family.
+    #[cold]
+    #[inline(never)]
+    fn set_shared(&self, used: u64, pot: i64) {
+        let Some(own) = &self.pot else { return };
+        let limit = self.limit();
+        own.0.fetch_add(pot, Ordering::Relaxed);
+        RESERVE.add(held(used, limit) as i64 - held(self.used(), limit) as i64 + pot);
+        self.used.set(used);
     }
 
     /// Frames counted.
@@ -189,7 +309,10 @@ impl Meter {
 
 impl Drop for Meter {
     fn drop(&mut self) {
-        RESERVE.shift(held(self.used(), self.limit()), 0);
+        match self.pot {
+            None => RESERVE.shift(held(self.used(), self.limit()), 0),
+            Some(_) => RESERVE.add(self.leave()),
+        }
     }
 }
 
@@ -202,10 +325,17 @@ impl Reserve {
         Self(AtomicU64::new(0))
     }
 
-    /// Frames set aside.
+    /// Frames set aside. The pot of a family may be a frame or a 2 MiB
+    /// page short for a moment.
     #[inline]
     pub fn frames(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        (self.0.load(Ordering::Relaxed) as i64).max(0) as u64
+    }
+
+    fn add(&self, more: i64) {
+        if more != 0 {
+            self.0.fetch_add(more as u64, Ordering::Relaxed);
+        }
     }
 
     /// Sets `frames` aside for a holder that is not a meter (a suspended
@@ -245,44 +375,98 @@ pub struct Metered<'a, A> {
 }
 
 impl<A: Frames> Metered<'_, A> {
-    /// Counts `count` frames, then takes them: a meter with a limit has
-    /// them out of what is set aside for it before they are asked for.
+    /// Takes a page of `size` that counts `count` frames. A meter with a
+    /// limit takes frames its limit set aside: the source serves them even
+    /// from a reserve of its own (finding S30 in `docs/security.md`).
     #[inline(always)]
-    fn take(&mut self, count: u64, alloc: impl FnOnce(&mut A) -> Option<u64>) -> Option<u64> {
-        let was = self.meter.used();
-        let used = was.checked_add(count)?;
-        if used > self.meter.limit() {
+    fn take(&mut self, size: PageSize, count: u64) -> Option<u64> {
+        let used = self.meter.used().checked_add(count)?;
+        let limit = self.meter.limit();
+        if used > limit {
             return None;
         }
-        self.meter.set_used(used);
-        let phys = alloc(&mut self.frames);
-        if phys.is_none() {
-            self.meter.set_used(was);
-        }
-        phys
+        let phys = match size {
+            _ if limit < Quota::NONE.frames() => self.frames.alloc_set_aside(size, &RESERVE.0),
+            PageSize::Small => self.frames.alloc(),
+            _ => self.frames.alloc_large(),
+        }?;
+        self.meter.used.set(used);
+        Some(phys)
+    }
+
+    /// Whether the meter is of a family, which counts the page at `phys`.
+    #[inline(always)]
+    fn counts(&self, phys: u64) -> bool {
+        self.meter.pot.is_some() && !self.frames.is_kept(phys)
+    }
+
+    /// [`alloc_copy`](Frames::alloc_copy) of a page a family counts: the
+    /// count stays, and the frames come out of the pot, whatever the limit.
+    #[cold]
+    #[inline(never)]
+    fn alloc_shared(&mut self, size: PageSize) -> Option<u64> {
+        let pot = self.meter.pot.as_ref()?;
+        let copy = self.frames.alloc_set_aside(size, &RESERVE.0)?;
+        pot.0
+            .fetch_sub((size.bytes() / FRAME_SIZE) as i64, Ordering::Relaxed);
+        Some(copy)
     }
 }
 
 impl<A: Frames> Frames for Metered<'_, A> {
-    /// A meter with a limit takes frames its limit set aside: the source
-    /// serves them even from a reserve of its own (finding S30 in
-    /// `docs/security.md`).
     #[inline(always)]
     fn alloc(&mut self) -> Option<u64> {
-        let set_aside = self.meter.limit() < Quota::NONE.frames();
-        self.take(1, |f| match set_aside {
-            true => f.alloc_set_aside(),
-            false => f.alloc(),
-        })
+        self.take(PageSize::Small, 1)
     }
 
     #[inline(always)]
     fn alloc_large(&mut self) -> Option<u64> {
-        let set_aside = self.meter.limit() < Quota::NONE.frames();
-        self.take(PageSize::Large.bytes() / FRAME_SIZE, |f| match set_aside {
-            true => f.alloc_large_set_aside(),
-            false => f.alloc_large(),
-        })
+        if self.meter.pot.is_none() {
+            return self.take(PageSize::Large, LARGE_PAGE_SIZE / FRAME_SIZE);
+        }
+        let phys = self.take(PageSize::Large, LARGE_COUNT)?;
+        // The page table's frame stays set aside, now for the pot: a new
+        // promise only without a limit.
+        if let Some(pot) = &self.meter.pot {
+            pot.0.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.meter.limit() >= Quota::NONE.frames() {
+            RESERVE.add(1);
+        }
+        Some(phys)
+    }
+
+    #[inline(always)]
+    fn alloc_copy(&mut self, of: u64, size: PageSize) -> Option<u64> {
+        match size {
+            _ if self.counts(of) => self.alloc_shared(size),
+            PageSize::Small => self.alloc(),
+            _ => self.alloc_large(),
+        }
+    }
+
+    /// In a family, frames that no one else holds any more go back to the
+    /// pot: the copy was for nothing.
+    #[inline(always)]
+    fn free_copied(&mut self, phys: u64, size: PageSize) {
+        if !self.counts(phys) {
+            return self.free(phys, size);
+        }
+        let meter = self.meter;
+        self.frames.release(phys, size, |freed| {
+            meter.set_shared(meter.used(), freed.unwrap_or(0) as i64);
+        });
+    }
+
+    fn undo_copy(&mut self, of: u64, copy: u64) {
+        match self.counts(of) {
+            false => self.free(copy, PageSize::Small),
+            true => self.free_copied(copy, PageSize::Small),
+        }
+    }
+
+    fn is_kept(&self, phys: u64) -> bool {
+        self.frames.is_kept(phys)
     }
 
     /// A reference to a frame the kernel keeps (a page of its page cache)
@@ -291,16 +475,31 @@ impl<A: Frames> Frames for Metered<'_, A> {
     /// time, below what it held (finding S30 in `docs/security.md`).
     #[inline(always)]
     fn free(&mut self, phys: u64, size: PageSize) {
-        if self.frames.release(phys, size) {
-            let count = size.bytes() / FRAME_SIZE;
-            self.meter.set_used(self.meter.used().saturating_sub(count));
-        }
+        let meter = self.meter;
+        self.frames.release(phys, size, |freed| {
+            let Some(freed) = freed else { return };
+            let used = meter.used();
+            if meter.pot.is_none() {
+                let count = size.bytes() / FRAME_SIZE;
+                return meter.set_used(used.saturating_sub(count));
+            }
+            let count = match size {
+                PageSize::Small => 1,
+                _ => LARGE_COUNT,
+            };
+            meter.set_shared(used - count, freed as i64 - count as i64);
+        });
     }
 
     fn free_run(&mut self, phys: u64, count: u64) {
-        let counted = self.frames.release_run(phys, count);
-        self.meter
-            .set_used(self.meter.used().saturating_sub(counted));
+        let meter = self.meter;
+        self.frames.release_run(phys, count, |counted, freed| {
+            let used = meter.used();
+            match meter.pot {
+                None => meter.set_used(used.saturating_sub(counted)),
+                Some(_) => meter.set_shared(used - counted, freed as i64 - counted as i64),
+            }
+        });
     }
 
     #[inline(always)]
@@ -319,7 +518,12 @@ impl<A: Frames> Frames for Metered<'_, A> {
     }
 
     fn adopt(&mut self, _phys: u64, size: PageSize) -> bool {
-        self.take(size.bytes() / FRAME_SIZE, |_| Some(0)).is_some()
+        let used = self.meter.used() + size.bytes() / FRAME_SIZE;
+        let fits = used <= self.meter.limit();
+        if fits {
+            self.meter.set_used(used);
+        }
+        fits
     }
 
     fn metered(&self) -> Option<(u64, u64)> {
@@ -336,13 +540,16 @@ impl<A: Frames> Frames for Metered<'_, A> {
 }
 
 #[cfg(test)]
+mod family_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::CountingFrames;
 
     /// Held by the tests that make meters with a limit: they share the
     /// [`RESERVE`], which one of them checks.
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }

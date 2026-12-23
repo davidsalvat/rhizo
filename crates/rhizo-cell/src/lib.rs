@@ -602,10 +602,18 @@ pub mod testing {
             self.live.get(&phys).is_some_and(|e| e.1 > 1)
         }
 
-        fn release(&mut self, phys: u64, size: PageSize) -> bool {
-            let kept = self.kept.contains(&phys) && self.is_shared(phys, size);
+        fn release(&mut self, phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
+            let shared = self.is_shared(phys, size);
             self.free(phys, size);
-            !kept
+            back(match shared {
+                true if self.kept.contains(&phys) => None,
+                true => Some(0),
+                false => Some(size.bytes() / FRAME_SIZE),
+            });
+        }
+
+        fn is_kept(&self, phys: u64) -> bool {
+            self.kept.contains(&phys)
         }
 
         fn try_share(&mut self, phys: u64, size: PageSize) -> bool {
