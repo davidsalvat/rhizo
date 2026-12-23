@@ -52,7 +52,8 @@ pub struct Config {
     pub max_clients: usize,
     /// How long a build's token lives at most.
     pub build_time: Duration,
-    /// How long a client may send or take nothing.
+    /// How long a client has to send its request, and may then take nothing
+    /// of the reply.
     pub idle: Duration,
     /// Retries of a failed upstream request.
     pub retries: u32,
@@ -492,9 +493,21 @@ fn agent(config: &Config) -> Result<ureq::Agent, String> {
         .new_agent())
 }
 
-/// A request's method, path and `Accept` header.
-fn read_head(stream: &TcpStream) -> Option<(String, String, String)> {
-    let mut reader = BufReader::new(stream.take(MAX_HEAD as u64));
+/// Reads from a client until a deadline, however often it sends.
+struct Until<'a>(&'a TcpStream, Instant);
+
+impl Read for Until<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.1.saturating_duration_since(Instant::now());
+        // No time left is an error of its own.
+        self.0.set_read_timeout(Some(left))?;
+        self.0.read(buf)
+    }
+}
+
+/// A request's method, path and `Accept` header, sent by `deadline`.
+fn read_head(stream: &TcpStream, deadline: Instant) -> Option<(String, String, String)> {
+    let mut reader = BufReader::new(Until(stream, deadline).take(MAX_HEAD as u64));
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
     let mut words = line.split_whitespace();
@@ -588,11 +601,10 @@ impl Inner {
             .unwrap_or_default();
         let mut entry = Entry::default();
         // A client that stalls gives its place back.
-        let _ = stream.set_read_timeout(Some(self.config.idle));
         let _ = stream.set_write_timeout(Some(self.config.idle));
         // Counted until the reply is sent.
         let mut held = None;
-        let (method, path, reply) = match read_head(stream) {
+        let (method, path, reply) = match read_head(stream, t0 + self.config.idle) {
             Some((method, path, accept)) => {
                 let reply = self.route(&method, &path, &accept, &mut entry, &mut held);
                 (method, path, reply)
@@ -1363,10 +1375,11 @@ mod tests {
         (proxy, path, dir)
     }
 
+    /// A client that asked for `path`, if the proxy did not close it first.
     fn ask(proxy: &Proxy, path: &str) -> TcpStream {
         let mut s = TcpStream::connect(proxy.addr()).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        write!(s, "GET {path} HTTP/1.1\r\n\r\n").unwrap();
+        let _ = write!(s, "GET {path} HTTP/1.1\r\n\r\n");
         s
     }
 
@@ -1404,7 +1417,10 @@ mod tests {
         let mut third = ask(&proxy, &path);
         let closed = match third.read(&mut [0]) {
             Ok(n) => n == 0,
-            Err(e) => e.kind() == io::ErrorKind::ConnectionReset,
+            Err(e) => !matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
         };
         assert!(closed, "a third is served");
         drop(silent);
@@ -1441,6 +1457,25 @@ mod tests {
         let mut got = Vec::new();
         let _ = full.read_to_end(&mut got);
         assert!(got.len() < LARGE, "the rest was not sent");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proxy_gives_a_whole_request_one_deadline() {
+        let config = Config {
+            idle: Duration::from_millis(500),
+            ..Config::default()
+        };
+        let (proxy, _, dir) = cached("deadline", config, 1);
+        let mut slow = TcpStream::connect(proxy.addr()).unwrap();
+        let t0 = Instant::now();
+        // A byte well within `idle`, for forty times as long.
+        while log(&dir).is_empty() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "it is still heard");
+            let _ = slow.write_all(b"G");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(t0.elapsed() >= Duration::from_millis(500), "too soon");
         let _ = fs::remove_dir_all(dir);
     }
 
