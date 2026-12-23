@@ -291,17 +291,18 @@ fn an_ended_cell_is_charged() {
 }
 
 /// Spec `cell-hierarchy`, "CPU time spent through children", hostile: a
-/// cell with 1 s of CPU time has children spin for it, one after another.
+/// cell with 2 s of CPU time has children spin for it, one after another.
 /// Whichever way each ends, what it used does not come back to the cell
 /// with its reservation; what it did not use does.
 fn cpu_time_children_used_is_spent() {
+    // Far apart: a host that stalls within a slice adds to what a cell used.
     const SPIN: u64 = 20_000_000;
-    const LIMIT: u64 = 100_000_000;
+    const LIMIT: u64 = 400_000_000;
     let mut host = Host::new();
     let mut root = spawn(&mut host, "idle", &[]);
     let quota = Quota {
         memory: 20 * MIB,
-        cpu_ns: 1_000_000_000,
+        cpu_ns: 2_000_000_000,
         ..Quota::DEFAULT
     };
     assert!(host.set_limits(root, quota, 4));
@@ -328,7 +329,7 @@ fn cpu_time_children_used_is_spent() {
                 assert!(host.drop_template(cell));
             }
             "with its parent" => {
-                let below = spinner_under(&mut host, cell, child(1, SPIN * 2, 0, u32::MAX));
+                let below = spinner_under(&mut host, cell, child(1, LIMIT / 2, 0, u32::MAX));
                 used = spins(&mut host, below) + host.cpu_ns(cell).expect("live");
                 assert!(host.kill(cell));
             }
@@ -340,13 +341,10 @@ fn cpu_time_children_used_is_spent() {
             }
         }
         let after = left(&host, root);
-        assert!(
-            after <= before - used,
+        assert_eq!(
+            before - after,
+            used,
             "{how}: {after} ns left of {before}, {used} used"
-        );
-        assert!(
-            after >= before - LIMIT,
-            "{how}: {after} ns left of {before}"
         );
     }
     assert!(host.kill(root));
