@@ -29,6 +29,34 @@ a warning.
 - **WHEN** a file the checks need cannot be read and `rhizo up --production` runs
 - **THEN** it fails naming the file
 
+### Requirement: What the kernel misses reaches the host
+When the kernel reports at start that a speculation protection is not
+visible to it, `rhizo up` SHALL print the report as a warning, with what
+one cell could read and what to do about it, and SHALL record it in the
+audit log.
+
+#### Scenario: Predictions not kept apart
+- **WHEN** a VM starts whose CPU shows the kernel no separate predictions
+- **THEN** `rhizo up` warns that no such protection is visible to the kernel, names another VMM or CPU model and a VM per tenant as the ways out, and the audit log holds it
+
+#### Scenario: Clearing hidden
+- **WHEN** a VM starts on a CPU that leaks its buffers and does not show that it can clear them
+- **THEN** `rhizo up` names the problem, says that the hypervisor does not show the clearing and what a cell could read, and names `--clear-buffers`
+
+#### Scenario: Nothing missing
+- **WHEN** the kernel reports nothing
+- **THEN** `rhizo up` prints nothing about it
+
+### Requirement: Buffer clearing forced by the host
+`rhizo up --clear-buffers` SHALL make the kernel clear the CPU's buffers on
+every return to a cell, for the whole VM, even where the CPU does not show
+that it can. No cell SHALL be told of it or able to change it. Its help SHALL
+say that the effect cannot be confirmed there.
+
+#### Scenario: Forced
+- **WHEN** a VM starts with `--clear-buffers` on a CPU that hides the clearing
+- **THEN** the kernel clears on every return to a cell and `rhizo up` no longer names the option as missing
+
 ### Requirement: Guest memory never offered for merging
 The VM's memory SHALL NOT be offered to the host for merging with equal
 pages, on any VMM.

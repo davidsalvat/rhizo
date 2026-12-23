@@ -9,6 +9,7 @@ pub static ALL: &[TestCase] = &[
     ktest_case!(pvh_start_info_is_valid),
     ktest_case!(kpti_leaves_cells_only_the_entry_pages),
     ktest_case!(user_guards_are_on),
+    ktest_case!(no_cpu_has_a_local_descriptor_table),
     ktest_case!(a_cell_reads_the_counter),
     ktest_case!(the_timer_is_never_periodic_with_a_short_count),
     ktest_case!(the_clock_runs_at_the_apic_timer_s_rate),
@@ -174,6 +175,33 @@ fn user_guards_are_on() {
     if guards != 0b11 << 20 {
         use rhizo_hal::Console;
         super::console::BootConsole.write_bytes(b"(SMEP or SMAP missing on this CPU) ");
+    }
+}
+
+/// Whether this CPU can read a descriptor through its LDTR, which holds 0.
+fn has_a_local_table(_: u64) -> u64 {
+    let (selector, readable): (u32, u8);
+    // SAFETY: reads LDTR, and asks for the first descriptor of its table:
+    // without a table that only clears ZF. With the one a CPU starts with
+    // it reads address 0, which no kernel mapping has: the fault fails the
+    // test.
+    unsafe {
+        core::arch::asm!(
+            "sldt {:e}", "verr {:x}", "setz {}",
+            out(reg) selector, in(reg) 4u32, out(reg_byte) readable,
+        );
+    }
+    assert_eq!(selector, 0, "LDTR");
+    u64::from(readable)
+}
+
+/// Spec `isolation`, "No descriptor table in a cell's memory", on every
+/// CPU. LDTR reads 0 as a CPU starts too, so its table is asked for.
+fn no_cpu_has_a_local_descriptor_table() {
+    assert_eq!(has_a_local_table(0), 0, "CPU 0");
+    for cpu in 1..crate::smp::count() {
+        crate::smp::post(cpu, has_a_local_table, 0);
+        assert_eq!(crate::smp::join(cpu), 0, "CPU {cpu}");
     }
 }
 

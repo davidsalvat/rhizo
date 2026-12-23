@@ -604,7 +604,7 @@ impl Host {
             }
             for &(cell, why) in &ended.unfit {
                 let detail = alloc::format!("not kept at its parent's end: {why}");
-                crate::audit::record(Kind::Ended, cell, 0, detail.as_bytes());
+                crate::audit::caused(Kind::Ended, cell, 0, detail.as_bytes());
             }
             // Their former ancestors are no longer their trusted base: a
             // subtree whose handles would now break an exposure ceiling
@@ -627,7 +627,7 @@ impl Host {
                     let detail = alloc::format!(
                         "under cell {to}, whose CPU cap or set it stays in, at its parent's end"
                     );
-                    crate::audit::record(Kind::Moved, root, 0, detail.as_bytes());
+                    crate::audit::caused(Kind::Moved, root, 0, detail.as_bytes());
                 }
                 let admitted = refused.binary_search(&root).is_err();
                 for cell in sub {
@@ -1030,7 +1030,7 @@ impl Host {
             };
             if let Some(limit) = limit {
                 let detail = alloc::format!("promotion refused: {limit}");
-                crate::audit::deny(Kind::Tree, id, 0, detail.as_bytes());
+                crate::audit::caused(Kind::Tree, id, 0, detail.as_bytes());
             }
         }
         let mut change = planned?;
