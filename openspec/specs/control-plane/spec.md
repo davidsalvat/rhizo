@@ -731,3 +731,108 @@ when its own parent's end ended it.
 #### Scenario: A parent that ends
 - **WHEN** a cell waits for a parent, and the parent of that parent is killed
 - **THEN** `ps` shows the waiting cell killed, and the audit log has its end
+
+### Requirement: Watches end with their client
+A watch (an `output` request, or `run` and `fork` with `watch`) SHALL
+end when the client that made it is gone (a read of its connection
+gives 0 bytes or an error, its write side shut down included, or a write
+to it fails): the server of `rhizo up` SHALL send the kernel an
+`unwatch` naming it and its cells, unscoped, and the kernel SHALL stop
+sending output to it. Only the server SHALL send `unwatch`, refusing
+one from a client, and the kernel SHALL refuse a scoped one.
+
+#### Scenario: A scoped watch ends with its client
+- **WHEN** a scoped client's `attach` ends after the scope's root has ended or the cell has left the subtree
+- **THEN** its watch ends all the same
+
+#### Scenario: One copy per watch
+- **WHEN** the host attaches to a running cell and ends the `attach` ten times, then attaches again and the cell prints
+- **THEN** the kernel sends the cell's output once
+
+### Requirement: Output kept between watches
+Output the kernel sent to a watch whose client had gone, before its
+`unwatch` took effect and while no live watcher of the cell had it,
+SHALL go once to the next accepted `output` request on that cell, after
+its reply and before the kernel's kept output. Output written to a
+client before it went is that client's. The server SHALL hold at most
+1 MiB per cell and 16 MiB in all, and drop a forgotten cell's. A cell
+with no watcher SHALL keep its newest 1 MiB of output for the next one.
+
+#### Scenario: Output while nobody watches
+- **WHEN** an `attach` to a cell ends, then the cell prints a line and ends, then the host attaches again
+- **THEN** the second `attach` shows the line, then the cell's end
+
+#### Scenario: Two closed watches
+- **WHEN** two `attach`es to a cell end, then the cell prints a line, then the host attaches again
+- **THEN** the third `attach` shows the line once
+
+#### Scenario: A live watcher saw it
+- **WHEN** one `attach` to a cell is open and another has ended, the cell prints a line, then the open one ends and the host attaches again
+- **THEN** the last `attach` does not show the line
+
+#### Scenario: Output not written to a client that went
+- **WHEN** the server cannot write a line of a cell's output to an `attach` that has just ended, and no other `attach` of the cell is open
+- **THEN** the next `attach` shows the line, once
+
+#### Scenario: Output right after a detach
+- **WHEN** an `attach` ends and the next command, on another connection, makes the cell print at once
+- **THEN** the next `attach` shows the line, once
+
+### Requirement: Watchers per cell
+The kernel SHALL refuse, with the reason, a scoped `output` request on
+a cell that has 8 watchers or more, and an unscoped one on a cell that
+has 16 or more.
+
+#### Scenario: Too many watchers
+- **WHEN** a cell already has 16 watchers and another `output` request names it
+- **THEN** the kernel refuses it with the reason and keeps the other watches
+
+#### Scenario: A scoped client cannot lock the operator out
+- **WHEN** a scoped client has 8 watches open on a cell and asks for a 9th
+- **THEN** the kernel refuses it, and the operator's `attach` to the cell is accepted
+
+### Requirement: Lists in parts
+`list`, `grants` and `approvals` SHALL be answerable in parts: the rows
+numbered from a given one on, in rising order, at most 64 KiB of them, with
+how far the listing goes. Whatever the number of cells and what they hold,
+the host SHALL be able to list all of them. Over one listing a cell SHALL
+appear at most once, and one that is there from the first part to the last
+SHALL appear. A listing SHALL end even if cells keep starting.
+
+#### Scenario: More cells than one frame holds
+- **WHEN** a kernel holds cells whose rows together pass 1 MiB, and the operator runs `rhizo ps`
+- **THEN** it shows each of them once
+
+#### Scenario: Cells come and go between parts
+- **WHEN** a cell ends and another starts between two parts of a list
+- **THEN** every cell that lived through the listing is shown once, and neither of the two is shown twice
+
+#### Scenario: A scoped list
+- **WHEN** a client scoped to a cell lists in parts
+- **THEN** it gets the cells of that subtree only, in every part
+
+#### Scenario: A kernel of the version before
+- **WHEN** the host lists the cells of a kernel that does not know parts
+- **THEN** it asks for the whole list, as before
+
+### Requirement: Lists when memory is short
+When memory is short, the parts of a list SHALL be smaller. A part SHALL be
+refused only when memory cannot hold one row, and the kernel keeps running.
+Module children that memory has no room to enter in the kernel's table SHALL
+be counted in the list, and `rhizo ps` SHALL print that count.
+
+#### Scenario: Little memory left
+- **WHEN** cells have taken nearly all memory and the operator runs `rhizo ps`
+- **THEN** it shows every cell, in more parts, and the kernel keeps running
+
+#### Scenario: Module children without room
+- **WHEN** agents have started three module children since the last request, memory has no room to enter them, and the operator runs `rhizo ps`
+- **THEN** it lists the other cells, and says on standard error that 3 module children are not listed because the kernel is short of memory
+
+### Requirement: The tree shows every cell
+`rhizo ps --tree` SHALL print every cell the listing gave exactly once,
+also when a cell moved, or its parent ended, while the list was read.
+
+#### Scenario: Two cells swap places
+- **WHEN** the list was read while a parent and its child changed places, so that each names the other as its parent
+- **THEN** both are printed, once each

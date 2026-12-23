@@ -537,11 +537,55 @@ fn clean_wx_pages_go_through_the_wx_path<F: EntryFormat>() {
     assert_eq!(w.frames.live(), 0);
 }
 
+/// A kept page (change `smaller-diffs`, design D2) is read-only for its
+/// cell: a write to it is refused, mark and frame unchanged. The marked
+/// walk shows it with its own flags and `CLEAN`; a fork keeps the mark
+/// on both sides, and `protect` drops it.
+fn kept_pages_stay_read_only<F: EntryFormat>() {
+    let mut w = World::<F>::new();
+    let parent = w.table();
+    let kept = RO | PageFlags::KEPT;
+    w.map(&parent, 0x1000, PageSize::Small, kept);
+    w.map(&parent, 0x4000_0000_0000, PageSize::Large, kept);
+    let shown = |w: &World<F>, pt: &PageTable<F>| {
+        let mut out = Vec::new();
+        pt.for_each_lower_leaf_marked(&w.mem, true, &mut |_, _, _, f| out.push(f));
+        out
+    };
+    let marked = RO | PageFlags::CLEAN;
+    assert_eq!(shown(&w, &parent), [marked, marked]);
+    let mut plain = Vec::new();
+    parent.for_each_lower_leaf(&w.mem, &mut |_, _, _, f| plain.push(f));
+    assert_eq!(plain, [RO, RO], "no mark in any other walk");
+    for at in [0x1000, 0x4000_0000_0000] {
+        let (frame, entry) = (w.page(&parent, at), w.flags(&parent, at));
+        assert!(!resolve(&mut w, &parent, at), "a write is refused");
+        assert_eq!((w.page(&parent, at), w.flags(&parent, at)), (frame, entry));
+    }
+    let child = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+    assert_eq!(shown(&w, &child), [marked, marked], "kept by a fork");
+    assert!(!resolve(&mut w, &child, 0x1000));
+    parent
+        .protect(&mut w.mem, &mut RecordingTlb::default(), 0x1000, RO)
+        .unwrap();
+    assert_eq!(shown(&w, &parent), [RO, marked], "dropped by protect");
+    assert_eq!(
+        shown(&w, &child),
+        [marked, marked],
+        "the other holder's kept"
+    );
+    for pt in [parent, child] {
+        pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+    }
+    assert_eq!(w.frames.live(), 0);
+}
+
 #[test]
 fn clean_aarch64() {
     clean_pages_are_written_in_place::<Aarch64>();
     shared_clean_pages_are_copied::<Aarch64>();
     clean_wx_pages_go_through_the_wx_path::<Aarch64>();
+    kept_pages_stay_read_only::<Aarch64>();
 }
 
 #[test]
@@ -549,6 +593,7 @@ fn clean_x86_64() {
     clean_pages_are_written_in_place::<X86_64>();
     shared_clean_pages_are_copied::<X86_64>();
     clean_wx_pages_go_through_the_wx_path::<X86_64>();
+    kept_pages_stay_read_only::<X86_64>();
 }
 
 #[test]

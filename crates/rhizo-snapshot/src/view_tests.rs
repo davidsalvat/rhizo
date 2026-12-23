@@ -23,12 +23,12 @@ impl Lock for Locked {
     }
 }
 
-fn lock(tree: Tables) -> Box<dyn Lock> {
+pub(super) fn lock(tree: Tables) -> Box<dyn Lock> {
     Box::new(Locked(Mutex::new(tree)))
 }
 
 /// A view record for live mount point `mount`.
-fn view(rights: Rights, label: &[u8], mount: u32, key: u64) -> Handle {
+pub(super) fn view(rights: Rights, label: &[u8], mount: u32, key: u64) -> Handle {
     Handle {
         kind: HandleKind::View,
         rights,
@@ -41,11 +41,17 @@ fn view(rights: Rights, label: &[u8], mount: u32, key: u64) -> Handle {
 
 /// The exported bytes of a one-page cell with files `fs` and `handles`.
 fn exported(fs: &Fs, handles: &Handles) -> Vec<u8> {
+    exported_as(|_| {}, fs, handles)
+}
+
+/// [`exported`] of a cell changed by `change`.
+pub(super) fn exported_as(change: impl FnOnce(&mut Cell), fs: &Fs, handles: &Handles) -> Vec<u8> {
     let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(64));
     let mut tlb = RecordingTlb::default();
     let pt = PageTable::<Aarch64>::new(&mut mem, &mut || frames.alloc()).unwrap();
     space::map_anonymous(&pt, &mut mem, &mut tlb, &mut frames, 0x60_0000, 0x1000, RW).unwrap();
-    let c = Cell::new(3, pt.root(), 0x40_0000, 0x7fff_0000, 0x61_0000);
+    let mut c = Cell::new(3, pt.root(), 0x40_0000, 0x7fff_0000, 0x61_0000);
+    change(&mut c);
     let snap = Snapshot::capture::<Aarch64>(
         Machine::Aarch64,
         &c,
@@ -270,60 +276,4 @@ fn views_exported_as_snapshot_views() {
         assert_eq!(back.stat(None, path).map(|s| s.size), Ok(1));
     }
     assert_eq!(back.stat(None, b"/s/d").map(|s| s.size), Ok(1));
-}
-
-/// A volume on a disk that holds nothing but it.
-fn on_disk() -> Volume {
-    use rhizo_fs::store::Op;
-    use rhizo_fs::store::attach::Attach;
-    use rhizo_fs::store::format::{CACHE_MIN, Shape, Table};
-    let sum = |bytes: &[u8]| {
-        bytes
-            .iter()
-            .fold(1, |s: u32, &b| s.rotate_left(5) ^ u32::from(b))
-    };
-    let shape = Shape {
-        blocks: 8,
-        files: 8,
-        cache: CACHE_MIN,
-    };
-    let first = Table::first([7; 16]);
-    let (table, ops) = first.create(b"v", [1; 16], shape, 1 << 16, sum).unwrap();
-    let mut disk = std::collections::BTreeMap::new();
-    for op in ops {
-        if let Op::Write { at, data } = op {
-            disk.extend((at..).zip(data.iter().map(|b| **b)));
-        }
-    }
-    let mut a = Attach::new(table.volumes[0].clone(), None, sum);
-    while let Some((at, _)) = a.next() {
-        a.done(|i, b| *b = disk.get(&(at + i as u64)).copied().unwrap_or([0; _]))
-            .unwrap();
-    }
-    a.finish(lock).unwrap()
-}
-
-#[test]
-fn views_of_a_disk_and_calls_on_one_are_not_captured() {
-    let mut cell = Cell::new(3, 0, 0, 0, 0);
-    let (_, plain, _) = cells();
-    assert!(can_capture(&cell, &plain), "a view of files in memory");
-    let volume = on_disk();
-    let mut fs = Fs::new();
-    fs.mount_live(b"/v", &volume, true).unwrap();
-    assert!(!can_capture(&cell, &fs));
-    fs.unmount(b"/v").unwrap();
-    assert!(can_capture(&cell, &fs));
-    // Of any thread, not only of the one that ran last.
-    let other = cell.threads.spawn(Registers::default(), 0).unwrap();
-    let commit = Wait::Commit {
-        result: 0,
-        mount: 0,
-        number: 1,
-    };
-    for (done, wait) in [(1, Wait::Ready), (0, Wait::Volume), (0, commit)] {
-        let t = cell.threads.get_mut(other).unwrap();
-        (t.done, t.wait) = (done, wait);
-        assert!(!can_capture(&cell, &fs), "{done} {wait:?}");
-    }
 }

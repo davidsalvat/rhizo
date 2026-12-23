@@ -34,7 +34,7 @@ with another cell.
   in a format version of its own.
 - **Host commands**: `rhizo volume create|ls|rm`,
   `rhizo grant volume`, `rhizo run --volume`, `rhizo load --bind-volume`.
-  Control protocol version 8, reserved (D9).
+  The next free control protocol version (D9).
 - **Metrics** of cold and cached reads, `fsync`, sequential throughput
   and attach time. Cells without a volume pay nothing: no gated metric
   may get worse (D10).
@@ -67,7 +67,8 @@ with another cell.
 - `fork`: copies read their source's volumes.
 - `snapshots`: volumes in snapshots, in a format version of its own.
 - `isolation`: hostile stores, hostile cells, volumes and domains.
-- `control-plane`: the store and volume commands, protocol version 8.
+- `control-plane`: the store and volume commands, in a protocol version of their
+  own.
 - `benchmarks`: volume metrics.
 
 ## Impact
@@ -81,7 +82,7 @@ with another cell.
   `rhizo-snapshot`, `rhizo-control`, `kernel/src/cell/{views,held,
   transfer,snapshot}.rs`, `kernel/src/control.rs`, `xtask/src/vmm.rs`,
   `cli`.
-- Hotspots: the snapshot format and control protocol (8) versions,
-  both reserved; `bench/baseline.json` and `docs/security.md` in the last
+- Hotspots: the snapshot format and control protocol versions,
+  each given when its code starts; `bench/baseline.json` and `docs/security.md` in the last
   phase only. `kernel/src/cell/{live,sched,host}.rs` are not touched.
 - No new dependency.

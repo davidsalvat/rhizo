@@ -280,27 +280,39 @@ impl Threads {
     /// bitset intersecting `bitset`, in the order they run after the
     /// current one; their wait returns 0. Returns how many it woke.
     pub fn wake(&mut self, addr: u64, bitset: u32, n: u32) -> u32 {
-        let mut woken = 0;
+        self.requeue(addr, bitset, n, 0, addr)
+    }
+
+    /// [`wake`](Self::wake), then moves up to `moves` of the other threads
+    /// it could have woken to the word at `to`, where they go on waiting
+    /// with their bitset and deadline. Returns how many it woke and moved.
+    pub fn requeue(&mut self, addr: u64, bitset: u32, wakes: u32, moves: u32, to: u64) -> u32 {
+        let (mut woken, mut moved) = (0, 0);
         for t in self
             .others
             .iter_mut()
             .chain(core::iter::once(&mut self.current))
         {
-            if woken == n {
+            if woken == wakes && moved == moves {
                 break;
             }
             if let Wait::Futex {
                 addr: a, bitset: b, ..
-            } = t.wait
-                && a == addr
-                && b & bitset != 0
+            } = &mut t.wait
+                && *a == addr
+                && *b & bitset != 0
             {
+                if woken == wakes {
+                    *a = to;
+                    moved += 1;
+                    continue;
+                }
                 t.wait = Wait::Ready;
                 t.regs.gpr[0] = 0;
                 woken += 1;
             }
         }
-        woken
+        woken + moved
     }
 
     /// Makes thread `tid` the current one (the caller of a system call, when

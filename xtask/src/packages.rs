@@ -278,10 +278,8 @@ fn fetch(wheel: &Wheel) -> Result<PathBuf> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let url = format!("{PYPI}/{}/{}", wheel.url, wheel.file);
     let part = dir.join(format!("{}.part", wheel.file));
-    let mut curl = Command::new("curl");
-    curl.args(["--fail", "--silent", "--show-error", "--location", "-o"])
-        .arg(&part)
-        .arg(&url);
+    let mut curl = crate::tools::curl();
+    curl.arg("-o").arg(&part).arg(&url);
     cpython::run(&mut curl, "download a wheel", &dir.join("curl.log"))?;
     let got = cpython::sha256(&part)?;
     if got != wheel.sha256 {

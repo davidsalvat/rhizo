@@ -16,14 +16,18 @@
 //! the descriptions (`count: u32`, per slot a present byte, then the target
 //! (`tag: u8`: 0 console, 1 inode, 2 pipe read end, 3 pipe write end,
 //! 4 event counter, 5 `epoll`, 6 socket, 7 (version 13) opened through a
-//! live view or revoked; then `index: u32` but for the console and 7), `offset: u64`, `flags: u32`, `refs: u32`), the descriptors
+//! live view or revoked, 8 (version 20) open on a volume on disk; then
+//! `index: u32` but for the console, 7 and 8, and for 8 `at: u32`, the
+//! inode of its live mount point, `ino: u32` and `made: u64`, the node in
+//! the volume and the commit that made it), `offset: u64`, `flags: u32`, `refs: u32`), the descriptors
 //! (`count: u32`, per slot a present byte, then `desc: u32`, `cloexec: u8`)
 //! and the objects (`count: u32`, per slot a present byte, then `kind: u8`:
 //! 0 pipe, `readers: u32`, `writers: u32`, `len: u32`, bytes; 1 event
 //! counter, `count: u64`, `semaphore: u8`; 2 `epoll`, `entries: u32`, each
 //! `fd: u32`, `events: u32`, `data: u64`), then the host's input pipe
 //! (`u32`: the object index, `u32::MAX` for none; design D1 of
-//! `add-interactive-chat`). A socket target's index is the kernel's
+//! `add-interactive-chat`), and last, only for a working directory on a
+//! volume on disk (version 20), its `at`, `ino` and `made`. A socket target's index is the kernel's
 //! business (a snapshot's socket record). A cell handle of `/run/rhizo`
 //! (a grant) is not encoded: grants carry no authority across a snapshot
 //! (design D13 of `add-cell-hierarchy`), so its name and inode are left
@@ -36,7 +40,8 @@
 //! decodes as a plain directory (the owner's files its own again) listed
 //! as detached ([`Tables::detached`]) until the kernel attaches a volume
 //! to it. Descriptions opened through a live view come back revoked: they
-//! fail with `EIO`.
+//! fail with `EIO`. Those on a volume on disk do too, until it is attached
+//! again at their mount point.
 
 use super::*;
 
@@ -50,7 +55,7 @@ pub enum DecodeError {
 }
 
 use io::Object;
-use view::{Mount, Views};
+use view::{Mount, Reopen, Views};
 
 pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
@@ -81,6 +86,14 @@ impl Reader<'_> {
     }
     fn u64(&mut self) -> core::result::Result<u64, DecodeError> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn reopen(&mut self, desc: Option<u32>) -> core::result::Result<Reopen, DecodeError> {
+        Ok(Reopen {
+            desc,
+            at: self.u32()?,
+            ino: self.u32()?,
+            made: self.u64()?,
+        })
     }
     /// A slot count, bounded by the bytes left (each slot takes at least one).
     fn count(&mut self) -> core::result::Result<usize, DecodeError> {
@@ -359,7 +372,31 @@ fn encode_node(out: &mut impl Sink, links: u32, node: &Node) {
 /// number its first inode after the root takes.
 type Owned = (Ino, Vec<Option<Arc<Inode>>>, Ino);
 
+/// Appends where something is open on a volume on disk.
+fn encode_reopen(out: &mut impl Sink, r: &Reopen) {
+    out.extend_from_slice(&r.at.to_le_bytes());
+    out.extend_from_slice(&r.ino.to_le_bytes());
+    out.extend_from_slice(&r.made.to_le_bytes());
+}
+
 impl Tables {
+    /// What is open on a volume on disk: through live view slot `slot`, or
+    /// before the snapshot these files are decoded from, as `desc`.
+    fn reopened(&self, slot: Option<u32>, desc: Option<u32>) -> Option<Reopen> {
+        let views = self.views()?;
+        let Some(file) = slot.and_then(|s| views.file(s)) else {
+            return views.reopen.iter().find(|r| r.desc == desc).copied();
+        };
+        let (ino, made) = file.node()?;
+        let at = views.mount(file.mount()).at;
+        Some(Reopen {
+            desc,
+            at,
+            ino,
+            made,
+        })
+    }
+
     /// Appends the encoding of this file system to `out`.
     pub fn encode(&self, out: &mut Vec<u8>) {
         self.encode_to(out);
@@ -432,6 +469,16 @@ impl Tables {
                     out.push(l.write as u8);
                     out.push(l.owner as u8);
                 }
+                // A volume no one attached yet: as it was decoded.
+                (Node::Dir { entries, parent }, None) if self.detached_at(i as Ino).is_some() => {
+                    out.push(6);
+                    out.extend_from_slice(&inode.links.to_le_bytes());
+                    out.extend_from_slice(&parent.to_le_bytes());
+                    encode_entries(out, entries.iter(), &|c| c);
+                    let (write, owner) = self.detached_at(i as Ino).unwrap_or_default();
+                    out.push(write as u8);
+                    out.push(owner as u8);
+                }
                 (Node::Dir { entries, parent }, mount) => {
                     out.push(match mount {
                         Some(_) => 5,
@@ -475,6 +522,14 @@ impl Tables {
                 continue;
             };
             out.push(1);
+            let slot = match d.target {
+                Target::View(slot) => Some(slot),
+                _ => None,
+            };
+            let reopen = match d.target {
+                Target::View(_) | Target::Revoked => self.reopened(slot, Some(at as u32)),
+                _ => None,
+            };
             let (tag, index) = match d.target {
                 Target::Console => (0, None),
                 Target::Inode(i) => (1, Some(i)),
@@ -483,14 +538,18 @@ impl Tables {
                 Target::Event(i) => (4, Some(i)),
                 Target::Epoll(i) => (5, Some(i)),
                 Target::Socket(h) => (6, Some(h)),
-                // A handle's descriptor has no record before format version
-                // 20 (`add-signals`): the kernel refuses to capture a cell
+                Target::View(_) | Target::Revoked if reopen.is_some() => (8, None),
+                // A handle's descriptor has no record yet
+                // (`add-signals`): the kernel refuses to capture a cell
                 // holding one, so none reaches here.
                 Target::View(_) | Target::Revoked | Target::Handle(_) => (7, None),
             };
             out.push(tag);
             if let Some(i) = index {
                 out.extend_from_slice(&i.to_le_bytes());
+            }
+            if let Some(r) = &reopen {
+                encode_reopen(out, r);
             }
             // Where a directory's reading goes on, as its entries are now.
             let offset = match (self.place(at as u32), d.target) {
@@ -556,6 +615,9 @@ impl Tables {
             }
         }
         out.extend_from_slice(&self.input.unwrap_or(u32::MAX).to_le_bytes());
+        if let Some(r) = self.reopened(self.views().and_then(|v| v.cwd), None) {
+            encode_reopen(out, &r);
+        }
     }
 
     fn decode(bytes: &[u8]) -> core::result::Result<Self, DecodeError> {
@@ -718,6 +780,11 @@ impl Tables {
                 5 => Target::Epoll(r.u32()?),
                 6 => Target::Socket(r.u32()?),
                 7 => Target::Revoked,
+                8 => {
+                    let desc = Some(descs.len() as u32);
+                    views.reopen.push(r.reopen(desc)?);
+                    Target::Revoked
+                }
                 _ => return Err(DecodeError::Corrupt),
             };
             descs.push(Some(Desc {
@@ -782,6 +849,9 @@ impl Tables {
             objects.push(Some(Arc::new(object)));
         }
         let input = Some(r.u32()?).filter(|&i| i != u32::MAX);
+        if !r.0.is_empty() {
+            views.reopen.push(r.reopen(None)?);
+        }
         if !r.0.is_empty() {
             return Err(DecodeError::Truncated);
         }
@@ -1049,6 +1119,15 @@ impl Tables {
                         .map(|&c| (c, below)),
                 );
             }
+        }
+        if let Some(views) = self.views()
+            // The working directory is in the volume mounted there.
+            && !views
+                .reopen
+                .iter()
+                .all(|r| self.is_received(r.at) && (r.desc.is_some() || r.at == self.cwd))
+        {
+            return false;
         }
         let named = (0..names.len()).filter(|&i| names[i] == 1 && is_dir(i as Ino));
         if met.len() != named.count() + 1 || points != 0 {

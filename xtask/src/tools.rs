@@ -4,8 +4,9 @@
 //! Overrides: `RHIZO_FIRECRACKER`, `RHIZO_CLOUD_HYPERVISOR` and
 //! `RHIZO_REFERENCE_KERNEL` point at local files instead of downloading.
 //! Node.js is downloaded only when `RHIZO_NODE` is set (change
-//! `add-node-workload`), llama.cpp's server and its tiny model only when
-//! `RHIZO_LLAMA` is (change `add-accelerators`).
+//! `add-node-workload`), llama.cpp's server only when
+//! `RHIZO_LLAMA` is (change `add-accelerators`), actionlint only when
+//! `RHIZO_ACTIONLINT` is.
 
 use crate::Result;
 use crate::arch::{self, Arch};
@@ -144,15 +145,6 @@ fn llama_artifact() -> Result<Artifact> {
     })
 }
 
-/// The smallest model `llama-server` runs: llama2.c's `stories260K`
-/// (MIT, Andrej Karpathy's tinyllamas), as GGUF from ggml-org's models at
-/// a fixed commit; 1.2 MB, a 512-token vocabulary.
-const TINY_MODEL: Artifact = Artifact {
-    file: "stories260K.gguf",
-    url: "https://huggingface.co/ggml-org/models/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories260K.gguf",
-    sha256: "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d",
-};
-
 /// The `llama-server` of [`LLAMA_VERSION`], unmodified from its archive,
 /// its `LICENSE` next to it.
 pub fn llama_server() -> Result<PathBuf> {
@@ -176,9 +168,10 @@ pub fn llama_server() -> Result<PathBuf> {
     Ok(server)
 }
 
-/// The tiny GGUF model `llama-server` runs in tests.
-pub fn tiny_model() -> Result<PathBuf> {
-    fetch(&TINY_MODEL)
+/// The tiny GGUF model `llama-server` runs in tests, kept in the repository
+/// with its licence (`cli/testdata/stories260K.LICENSE`).
+pub fn tiny_model() -> PathBuf {
+    crate::workspace_root().join("cli/testdata/stories260K.gguf")
 }
 
 /// A `llama-server` running a model on the CPU, on a free local port,
@@ -253,6 +246,42 @@ fn healthy(port: u16) -> bool {
         && reply.starts_with(b"HTTP/1.1 200")
 }
 
+/// The pinned actionlint release (MIT) for the host's architecture.
+fn actionlint_artifact() -> Result<Artifact> {
+    Ok(match std::env::consts::ARCH {
+        "x86_64" => Artifact {
+            file: "actionlint_1.7.7_linux_amd64.tar.gz",
+            url: "https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz",
+            sha256: "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757",
+        },
+        "aarch64" => Artifact {
+            file: "actionlint_1.7.7_linux_arm64.tar.gz",
+            url: "https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_arm64.tar.gz",
+            sha256: "401942f9c24ed71e4fe71b76c7d638f66d8633575c4016efd2977ce7c28317d0",
+        },
+        other => return Err(format!("no actionlint build for {other}")),
+    })
+}
+
+/// The pinned actionlint when `RHIZO_ACTIONLINT` is set, else the installed
+/// one, if any.
+pub fn actionlint() -> Result<PathBuf> {
+    if env::var_os("RHIZO_ACTIONLINT").is_none() {
+        return Ok(PathBuf::from("actionlint"));
+    }
+    let artifact = actionlint_artifact()?;
+    let archive = fetch(&artifact)?;
+    let dir = dir()?.join(artifact.file.trim_end_matches(".tar.gz"));
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    run(Command::new("tar")
+        .arg("-xzf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&dir)
+        .arg("actionlint"))?;
+    Ok(dir.join("actionlint"))
+}
+
 /// The tools directory, created if needed.
 pub fn dir() -> Result<PathBuf> {
     let dir = crate::target_dir().join("tools");
@@ -308,16 +337,7 @@ fn fetch(artifact: &Artifact) -> Result<PathBuf> {
     if !path.exists() {
         crate::report::text(&format!("[xtask] downloading {}", artifact.url));
         let partial = path.with_extension("partial");
-        run(Command::new("curl")
-            .args([
-                "--fail",
-                "--location",
-                "--silent",
-                "--show-error",
-                "--output",
-            ])
-            .arg(&partial)
-            .arg(artifact.url))?;
+        download(artifact.url, &partial)?;
         fs::rename(&partial, &path).map_err(|e| format!("cannot store download: {e}"))?;
     }
     let actual = sha256(&path)?;
@@ -345,6 +365,23 @@ fn fetch(artifact: &Artifact) -> Result<PathBuf> {
         ));
     }
     Ok(path)
+}
+
+/// `curl` as every download runs it: a passing error of the network or the
+/// server (a timeout, 408, 429, 500, 502, 503, 504) is tried again, and a
+/// host that does not answer, or stops, fails in a little over two minutes.
+pub(crate) fn curl() -> Command {
+    let mut curl = Command::new("curl");
+    curl.args(["--fail", "--location", "--silent", "--show-error"])
+        .args(["--connect-timeout", "10"])
+        .args(["--speed-limit", "1", "--speed-time", "20"])
+        .args(["--retry", "5", "--retry-max-time", "120"]);
+    curl
+}
+
+/// Downloads `url` into `to`, whose checksum is the caller's to check.
+fn download(url: &str, to: &Path) -> Result {
+    run(curl().arg("--output").arg(to).arg(url)).map_err(|e| format!("cannot download {url}: {e}"))
 }
 
 fn sha256(path: &Path) -> Result<String> {
@@ -377,5 +414,33 @@ fn run(cmd: &mut Command) -> Result {
         Ok(())
     } else {
         Err(format!("{:?} failed with {status}", cmd.get_program()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// A server that answers 504 once costs a second try, not the download.
+    #[test]
+    fn a_passing_server_error_is_tried_again() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/model", listener.local_addr().unwrap());
+        // Ends with the test's process if nobody asks a second time.
+        std::thread::spawn(move || {
+            for reply in [
+                "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmodel",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 1024]);
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let to = env::temp_dir().join(format!("rhizo-download-{}", std::process::id()));
+        let got = download(&url, &to).map(|()| fs::read(&to).unwrap());
+        let _ = fs::remove_file(&to);
+        assert_eq!(got, Ok(b"model".to_vec()));
     }
 }

@@ -615,8 +615,11 @@ impl Server {
                         ended(template, State::Killed);
                         self.end(target, State::Killed);
                     }
-                    // Killing a cell that ended forgets it.
-                    Place::Ended(_) => {
+                    // Killing a cell that ended forgets it, once those who
+                    // watch it have its output and its end.
+                    Place::Ended(state) => {
+                        entry.place = Place::Ended(state);
+                        self.flush();
                         self.cells.retain(|e| e.id != target);
                         self.ended.retain(|&id| id != target);
                     }
