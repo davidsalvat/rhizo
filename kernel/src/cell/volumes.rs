@@ -807,7 +807,13 @@ impl Host {
             STORE.with(|s| s.result = Some(over));
             news = true;
         }
-        send(now, None);
+        #[cfg(feature = "ktest")]
+        let held = SENDS_HELD.load(Ordering::Relaxed);
+        #[cfg(not(feature = "ktest"))]
+        let held = false;
+        if !held {
+            send(now, None);
+        }
         while let Some((number, view)) = STORE.with(|s| {
             let a = s.attached.iter_mut().find(|a| a.answered)?;
             a.answered = false;
@@ -1017,6 +1023,27 @@ fn due(now: u64) -> Option<u64> {
     let volume = |i: usize| STORE.with(|s| Some(s.attached.get(i)?.volume.clone()));
     let due = (0..).map_while(volume);
     due.filter_map(|v| v.due(now / 1_000_000)).min()
+}
+
+/// The boot CPU's poll sends nothing for volumes (tests).
+#[cfg(feature = "ktest")]
+static SENDS_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Leaves what volumes ask for to the calls that wait for it, while `hold`
+/// (tests).
+#[cfg(feature = "ktest")]
+pub fn hold_volume_sends(hold: bool) {
+    SENDS_HELD.store(hold, Ordering::Relaxed);
+}
+
+/// Whether a commit of attached volume `name` is under way (tests).
+#[cfg(feature = "ktest")]
+pub fn volume_commits(name: &[u8]) -> bool {
+    let volume = STORE.with(|s| {
+        let a = s.attached.iter().find(|a| a.name == name);
+        a.expect("attached").volume.clone()
+    });
+    volume.is_committing()
 }
 
 /// Whether an attached volume has changes that are not durable yet.

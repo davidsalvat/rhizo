@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::cell::{
-    VolumeBind, VolumeError, abandon_volume_request, detach_volume, volume_result, volumes_change,
+    VolumeBind, VolumeError, abandon_volume_request, detach_volume, hold_volume_sends,
+    volume_commits, volume_result, volumes_change,
 };
 use crate::disk;
 use alloc::string::String;
@@ -22,6 +23,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_attach_abandoned_gives_all_back),
     ktest_case!(volume_outlives_its_cell),
     ktest_case!(volume_commits_without_being_asked),
+    ktest_case!(volume_commit_is_not_paid_by_another_domain),
     ktest_case!(volume_larger_than_the_quota),
     ktest_case!(volume_moves_missing_pages_short_of_memory),
     ktest_case!(volume_wakes_an_idle_boot_cpu),
@@ -292,6 +294,32 @@ fn volume_commits_without_being_asked() {
     run_until(&mut host, |_| !volumes_change());
     assert!(host.kill(cell));
     assert_eq!(memory::RESERVE.frames(), before, "detached at once");
+}
+
+/// Hostile (design D11): a commit that is due, of a volume whose cell ended,
+/// is not begun by a cell of another domain that waits for its own volume's:
+/// that takes milliseconds with interrupts masked. The boot CPU, kept from
+/// it meanwhile, begins it.
+fn volume_commit_is_not_paid_by_another_domain() {
+    have(b"kept", SMALL);
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    hold_volume_sends(true);
+    let writer = spawn(&mut host, "volume", &[b"change"]);
+    grant(&mut host, b"kept", writer, true).expect("granted");
+    run_until(&mut host, |h| h.output(writer) == Some(b"changed\n"));
+    assert!(host.kill(writer));
+    let other = spawn(&mut host, "volume", &[b"rounds", b"1"]);
+    grant(&mut host, b"small", other, true).expect("granted");
+    run_until(&mut host, |h| h.waits(other) && !h.asleep(other));
+    assert!(volume_commits(b"small"), "its own is begun by its call");
+    assert!(!volume_commits(b"kept"), "begun by another domain's call");
+    hold_volume_sends(false);
+    run_until(&mut host, |h| h.finished(other).is_some());
+    let says = "going\nrounds ok\n".into();
+    assert_eq!(ended(&host, other), (Ending::Exit(0), says));
+    detached(&mut host, before);
 }
 
 /// Spec `volumes`: a cell with a memory quota of 8 MiB writes and reads

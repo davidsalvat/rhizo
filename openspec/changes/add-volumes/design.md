@@ -660,7 +660,9 @@ As built (task 3.4a), what a volume's requests cost others:
   a cell could pay for another domain's commit. Now it asks only the volumes
   its cell mounts, and the boot CPU's poll asks the rest.
 - **A commit begins once 8,192 blocks changed** (32 MiB), or half the cache
-  if that is less. Each commit is one whole state of the volume, never a
+  if that is less. While one is written, writers wait once as many blocks
+  again changed, so the next is bounded too. Each commit is one whole state
+  of the volume, never a
   larger one cut in two, so what a crash can show does not change. A large
   `write` changes one block after another and spans several commits, as it
   did before past half a cache; `truncate` changes one block at most, and
@@ -683,7 +685,7 @@ kernel (x86_64, `-icount`, cache of 512 MiB filled to its limit), the longest
 masked send went from 9.2 to 2.5 million instructions, and writing 254 MiB
 and committing it all from 782 to 804 ms of virtual time (3 %). That counts
 instructions: the time a real disk takes for its flush, one more every
-32 MiB, is not in it.
+32 MiB, is not in it (`volume.write_mib_s`, task 5.1, will show it).
 
 **Between domains.** With separate regions, caches and memory, nothing a
 domain can read depends on another's use of its volumes, except time: the
