@@ -50,6 +50,9 @@ pub fn cycles_to_ns(cycles: u64) -> Option<u64> {
     Some(((u128::from(cycles) * u128::from(mul)) >> 32) as u64)
 }
 
+/// Out of line: inlined, every clock read saved the registers only this uses.
+#[cold]
+#[inline(never)]
 fn calibrate() -> Option<(u32, i8)> {
     kvm_clock().or_else(|| {
         cpuid_frequency()
