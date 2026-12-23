@@ -129,6 +129,7 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
          altstack ok\n\
          nested ok\n\
          resethand ok\n\
+         ignored ok\n\
          thread ok\n\
          pthread_kill ok\n",
         Ending::Exit(0),
@@ -151,7 +152,9 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
          nanosleep ok\n\
          futex and poll ok\n\
          suspend ok\n\
-         timedwait ok\n",
+         timedwait ok\n\
+         requeue 4, left 0, woken 3\n\
+         broadcast woke 3\n",
         Ending::Exit(0),
     ),
     (

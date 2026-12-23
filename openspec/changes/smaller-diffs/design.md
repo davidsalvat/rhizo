@@ -73,6 +73,8 @@ its frame changed. Each way, from the coordinator's list and the code:
 | A `Lazy` page never touched | the suspend finishes the lazy resume first (`Lazy::finish`), through `restore_page`, which maps it with `KEPT` | kept, and correctly: nothing wrote it |
 | The kernel's own writes into cell memory | all go through `rhizo_cell::memory::copy_to`, which checks that the page is writable (`user_phys`); a write fault it raises on a kept page is not resolved (`resolve_walked` returns `false`), so `EFAULT`. The other kernel writes into cell frames (the ELF loader, the initial stack, the page cache, `restore_page`) fill frames before they are mapped, under new entries | no write reaches a kept page |
 | Its frame written by someone else | file pages are read-only frames kept by content, and a write to a file makes a new one (`rhizo-abi`'s `pages.rs`); shared file mappings are refused (`ENODEV`); a frame shared with a snapshot is never written | no such write exists |
+| `execve` | a new address space: every entry is new | none |
+| `mremap` | does not exist today: nothing moves a page to another address. Whoever adds it must drop `CLEAN` and `KEPT` on the pages it moves, because a base page record is found by address: a moved page that kept its mark would be rebuilt from the bytes at its old address, silently | — |
 | A 2 MiB page split by `cow-small-pages` | the small entries are written from the large entry's flags (`F::flags`), which never include the marks | dropped |
 
 The hostile tests below check each row.

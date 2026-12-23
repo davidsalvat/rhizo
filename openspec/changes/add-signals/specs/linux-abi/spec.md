@@ -137,3 +137,14 @@ is to stop or to continue a process SHALL be ignored.
 #### Scenario: SIGSTOP ignored
 - **WHEN** a cell receives `SIGSTOP` and then `SIGCONT`
 - **THEN** it keeps running throughout
+
+### Requirement: Blocked signals that are ignored
+A signal that is blocked SHALL stay pending although its action ignores
+it (`SIG_IGN`, or a default action that ignores), as on Linux, for
+`sigwait`, `sigtimedwait` and `signalfd` to take. It SHALL be dropped,
+waking nothing, once no block holds it while it is still ignored, and
+when an action that ignores it is set.
+
+#### Scenario: A blocked SIGCHLD waits to be taken
+- **WHEN** a cell blocks `SIGCHLD`, keeps its default action, and receives it
+- **THEN** `sigtimedwait` for `SIGCHLD` returns it; had the cell unblocked it first, it would have been dropped and the wait would have timed out

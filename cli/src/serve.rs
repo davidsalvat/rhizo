@@ -12,9 +12,10 @@
 
 use crate::args::Up;
 use crate::audit::Log;
+use crate::peer::Peer;
 use crate::state::{Dir, Info};
-use crate::watch::{Client, Out, Watches};
-use rhizo_control::{Decoder, Item, Message, PREVIOUS, VERSION};
+use crate::watch::{Chunk, Client, Out, Watches};
+use rhizo_control::{Decoder, Error, Item, Message, PREVIOUS, VERSION};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -31,7 +32,7 @@ use xtask::vmm::Vmm;
 /// `end-watches`).
 struct Relay {
     watches: Mutex<Watches>,
-    clients: Mutex<HashMap<Client, Arc<Mutex<UnixStream>>>>,
+    clients: Mutex<HashMap<Client, Arc<Peer>>>,
     next: AtomicU64,
     kernel: Writer,
 }
@@ -72,6 +73,11 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let mut audit = Log::open(&crate::audit::dir(&dir.0), boot)?;
+    // What the kernel recorded while the host waited for its hello and for
+    // its reply, refused connections to its vsock among them.
+    for record in std::mem::take(&mut vm.audit) {
+        audit.append(&record)?;
+    }
     let _ = writeln!(console, "[rhizo] control frames over {}", vm.channel);
     if up.pin {
         let cpus = crate::pin::pin(vm.pid(), up.cpus as usize)?; // dropping the VM ends it
@@ -108,9 +114,16 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
     {
         let relay = Arc::clone(&relay);
         thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else {
+                    // Out of descriptors: the connection still waits, so
+                    // asking again at once would spin.
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
                 let relay = Arc::clone(&relay);
-                thread::spawn(move || relay.client(stream));
+                // Without a thread to give it, the connection closes.
+                let _ = thread::Builder::new().spawn(move || relay.client(stream));
             }
         });
     }
@@ -131,6 +144,7 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
             Some(Event::Frame(frame)) => relay.back(&frame),
             Some(Event::Bad { id, error }) => {
                 let _ = writeln!(console, "[rhizo] unreadable frame {id}: {}", error.as_str());
+                relay.unreadable(id, error);
             }
             Some(Event::Exited) => break,
             None => {}
@@ -154,6 +168,13 @@ impl Relay {
         self.run(out);
     }
 
+    /// The kernel's reply to request `id` could not be read: its client gets
+    /// the error, so that it does not wait for one.
+    fn unreadable(&self, id: u32, error: Error) {
+        let out = lock(&self.watches).unreadable(id, error);
+        self.run(out);
+    }
+
     /// Does what the relay's state returned: a client that cannot be
     /// written to is gone, and the output it missed is given back.
     fn run(&self, out: Vec<Out>) {
@@ -166,8 +187,10 @@ impl Relay {
                 Out::Client(c, bytes) => (c, bytes, None),
                 Out::Watch(c, chunk, bytes) => (c, bytes, Some(chunk)),
             };
-            let stream = lock(&self.clients).get(&c).cloned();
-            if stream.is_some_and(|s| lock(&s).write_all(&bytes).is_ok()) {
+            let output = chunk.map(|(Chunk::Copy(cell) | Chunk::Held(cell))| cell);
+            let peer = lock(&self.clients).get(&c).cloned();
+            let bytes = Arc::new(bytes);
+            if peer.is_some_and(|p| p.send(&bytes, output)) {
                 continue;
             }
             // In turn: a later copy of the same chunk may still go to a
@@ -183,8 +206,15 @@ impl Relay {
     /// watches end. The relay's state knows first, so that no output
     /// for it is lost unwritten and no watch it asks for after stays.
     fn gone(&self, c: Client) {
-        let out = lock(&self.watches).gone(c);
-        lock(&self.clients).remove(&c);
+        let peer = lock(&self.clients).remove(&c);
+        let out = {
+            let mut watches = lock(&self.watches);
+            let out = watches.gone(c);
+            for (cell, bytes) in peer.iter().flat_map(|p| p.end()) {
+                watches.missed(Chunk::Held(cell), &bytes);
+            }
+            out
+        };
         self.run(out);
     }
 
@@ -193,10 +223,10 @@ impl Relay {
         let Ok(writer) = stream.try_clone() else {
             return;
         };
-        let writer = Arc::new(Mutex::new(writer));
+        let peer = Peer::new(writer);
         let c = self.next.fetch_add(1, Ordering::Relaxed);
         lock(&self.watches).client(c);
-        lock(&self.clients).insert(c, Arc::clone(&writer));
+        lock(&self.clients).insert(c, Arc::clone(&peer));
         let mut reader = stream;
         let mut decoder = Decoder::any_version();
         let mut buf = [0u8; 4096];
@@ -220,9 +250,251 @@ impl Relay {
                     .encode(id),
                     Some(Item::Text(_)) | None => continue,
                 };
-                let _ = lock(&writer).write_all(&refusal);
+                peer.send(&Arc::new(refusal), None);
             }
         }
         self.gone(c);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::peer::{QUEUED, lost};
+    use rhizo_control::{Body, Frame, HEADER_LEN, Request, State};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    /// Gives the requests a relay sends on, as frames.
+    struct Kernel(Sender<Frame>, Decoder);
+
+    impl Write for Kernel {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            for &b in bytes {
+                if let Some(Item::Frame(f)) = self.1.push(b) {
+                    let _ = self.0.send(f);
+                }
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const SOON: Duration = Duration::from_secs(20);
+    const CELL: u32 = 5;
+
+    fn relay() -> (Arc<Relay>, Receiver<Frame>) {
+        let (tx, requests) = channel();
+        let relay = Relay {
+            watches: Mutex::new(Watches::new(VERSION)),
+            clients: Mutex::default(),
+            next: AtomicU64::new(1),
+            kernel: Writer::new(Box::new(Kernel(tx, Decoder::new()))),
+        };
+        (Arc::new(relay), requests)
+    }
+
+    /// A client that sent `request`, and the relay's identifier for it.
+    fn ask(relay: &Arc<Relay>, requests: &Receiver<Frame>, request: &Request) -> (UnixStream, u32) {
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(SOON)).unwrap();
+        let relay = Arc::clone(relay);
+        thread::spawn(move || relay.client(theirs));
+        ours.write_all(&request.encode(1)).unwrap();
+        (ours, requests.recv_timeout(SOON).unwrap().id)
+    }
+
+    /// A client that watches [`CELL`], as the kernel accepted.
+    fn attach(relay: &Arc<Relay>, requests: &Receiver<Frame>) -> (UnixStream, u32) {
+        let (mut client, id) = ask(relay, requests, &Request::Output(CELL));
+        without_waiting(relay, vec![frame(&done(), id)]);
+        assert_eq!(read(&mut client), done());
+        (client, id)
+    }
+
+    /// `message` as the kernel sends it in answer to `id`.
+    fn frame(message: &Message, id: u32) -> Frame {
+        decoded(&message.encode(id))
+    }
+
+    fn decoded(bytes: &[u8]) -> Frame {
+        let mut decoder = Decoder::new();
+        let mut items = bytes.iter().filter_map(|&b| decoder.push(b));
+        let Some(Item::Frame(frame)) = items.next() else {
+            panic!("no frame");
+        };
+        frame
+    }
+
+    /// The next message a client reads.
+    fn read(client: &mut UnixStream) -> Message {
+        let mut bytes = vec![0; HEADER_LEN];
+        client.read_exact(&mut bytes).unwrap();
+        let len = bytes[HEADER_LEN - 4..].try_into().unwrap();
+        bytes.resize(HEADER_LEN + u32::from_le_bytes(len) as usize, 0);
+        client.read_exact(&mut bytes[HEADER_LEN..]).unwrap();
+        Message::decode(&decoded(&bytes)).unwrap()
+    }
+
+    fn done() -> Message {
+        Message::Done {
+            ns: 1,
+            body: Body::None,
+        }
+    }
+
+    const PIECE: usize = 1 << 18;
+
+    /// Piece `i` of the cell's output.
+    fn piece(i: usize) -> Message {
+        Message::Output {
+            cell: CELL,
+            data: vec![i as u8; PIECE],
+        }
+    }
+
+    /// Gives the relay `frames`, for which it must not wait for a client to
+    /// read. The frames are made before the time counts.
+    fn without_waiting(relay: &Arc<Relay>, frames: Vec<Frame>) {
+        let relay = Arc::clone(relay);
+        let (tx, finished) = channel();
+        thread::spawn(move || {
+            frames.iter().for_each(|f| relay.back(f));
+            let _ = tx.send(());
+        });
+        finished
+            .recv_timeout(SOON)
+            .expect("the relay waited for a client that does not read");
+    }
+
+    /// The first `n` pieces of output for `watch`.
+    fn pieces(n: usize, watch: u32) -> Vec<Frame> {
+        (0..n).map(|i| frame(&piece(i), watch)).collect()
+    }
+
+    /// A client that watches a cell and stops reading holds up no other
+    /// client. Once it reads again it gets the output up to 16 MiB, how much
+    /// was lost after it, and the cell's end.
+    #[test]
+    fn a_client_that_stops_reading_holds_up_nobody() {
+        const PIECES: usize = 2 * QUEUED / PIECE;
+        let (relay, requests) = relay();
+        let (mut stopped, watch) = attach(&relay, &requests);
+        let (mut other, list) = ask(&relay, &requests, &Request::List);
+        let ended = Message::Ended {
+            cell: CELL,
+            state: State::Exited(0),
+        };
+        let mut frames = pieces(PIECES, watch);
+        frames.push(frame(&ended, watch));
+        frames.push(frame(&done(), list));
+        without_waiting(&relay, frames);
+        assert_eq!(read(&mut other), done());
+        let mut got = Vec::new();
+        while got.last() != Some(&ended) {
+            got.push(read(&mut stopped));
+        }
+        let kept = got.len() - 2;
+        assert!((QUEUED / PIECE - 1..PIECES).contains(&kept), "{kept}");
+        for (i, message) in got[..kept].iter().enumerate() {
+            assert!(*message == piece(i), "piece {i}");
+        }
+        let notice = Message::Output {
+            cell: CELL,
+            data: lost((PIECES - kept) * PIECE).into_bytes(),
+        };
+        assert_eq!(got[kept], notice);
+    }
+
+    /// A client slower than a cell's output reads it all, in order, while
+    /// it is less than 16 MiB behind.
+    #[test]
+    fn a_slow_client_reads_everything_in_order() {
+        const AHEAD: usize = QUEUED / PIECE / 2;
+        let (relay, requests) = relay();
+        let (mut slow, watch) = attach(&relay, &requests);
+        without_waiting(&relay, pieces(AHEAD, watch));
+        // One more piece for each read. A relay that waits makes a read end
+        // in an error.
+        let (read_one, more) = channel();
+        thread::spawn(move || {
+            for i in more {
+                relay.back(&frame(&piece(i), watch));
+            }
+        });
+        for i in 0..2 * QUEUED / PIECE {
+            assert!(read(&mut slow) == piece(i), "piece {i}");
+            read_one.send(AHEAD + i).unwrap();
+        }
+    }
+
+    /// A client that reads no reply to its requests is gone once 32 MiB
+    /// wait for it.
+    #[test]
+    fn unread_replies_end_the_connection() {
+        let (relay, requests) = relay();
+        let (_client, request) = ask(&relay, &requests, &Request::Output(CELL));
+        let reply = Message::Done {
+            ns: 1,
+            body: Body::Cells(vec![0; 1 << 17]),
+        };
+        without_waiting(&relay, vec![frame(&reply, request); 80]);
+        assert!(lock(&relay.clients).is_empty());
+    }
+
+    /// Output that waited for a client that then went is given to the next
+    /// one, up to what the server holds for a cell (spec `control-plane`,
+    /// "Output kept between watches").
+    #[test]
+    fn output_a_client_left_unread_goes_to_the_next() {
+        let (relay, requests) = relay();
+        let (gone, watch) = attach(&relay, &requests);
+        without_waiting(&relay, pieces(8, watch));
+        drop(gone);
+        let unwatch = requests.recv_timeout(SOON).unwrap();
+        assert!(matches!(
+            Request::decode(&unwatch),
+            Ok(Request::Unwatch { .. })
+        ));
+        relay.back(&frame(&done(), unwatch.id));
+        let (mut next, _) = attach(&relay, &requests);
+        let mut got = Vec::new();
+        while got.len() < 4 * PIECE {
+            let Message::Output { data, .. } = read(&mut next) else {
+                panic!("not output");
+            };
+            got.extend(data);
+        }
+        let last: Vec<u8> = (4..8).flat_map(|i| vec![i; PIECE]).collect();
+        assert!(got == last, "not the newest 1 MiB, in order");
+    }
+
+    /// A reply the server cannot read is an error for the client that waits
+    /// for it, and an accepted watch ends in the kernel.
+    #[test]
+    fn an_unreadable_reply_is_a_refusal() {
+        let (relay, requests) = relay();
+        let refused = |client: &mut UnixStream| {
+            assert!(matches!(
+                read(client),
+                Message::Failed {
+                    error: Error::TooLarge,
+                    ..
+                }
+            ));
+        };
+        let (mut waits, list) = ask(&relay, &requests, &Request::List);
+        relay.unreadable(list, Error::TooLarge);
+        refused(&mut waits);
+        let (mut watches, watch) = attach(&relay, &requests);
+        relay.unreadable(watch, Error::TooLarge);
+        refused(&mut watches);
+        let unwatch = Request::Unwatch {
+            id: watch,
+            cells: vec![CELL],
+        };
+        let sent = requests.recv_timeout(SOON).unwrap();
+        assert_eq!(Request::decode(&sent), Ok(unwatch));
     }
 }
