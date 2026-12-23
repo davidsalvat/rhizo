@@ -677,13 +677,9 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
         bytes <= room || self.services.can_store(bytes - room)
     }
 
-    /// Kernel memory the cell's files hold for it: file blocks and names,
-    /// each socket it holds at its full size (`rhizo_net::SOCKET_BYTES`) and
-    /// each pipe at its capacity ([`PIPE_BYTES`]).
+    /// [`files_hold`] of the cell's files.
     fn held(&self) -> u64 {
-        self.fs.charged()
-            + u64::from(self.fs.socket_count()) * rhizo_net::SOCKET_BYTES
-            + u64::from(self.fs.pipe_count()) * PIPE_BYTES
+        files_hold(self.fs)
     }
 
     /// After a change to the cell's files for which [`store`](Self::store)
@@ -723,6 +719,15 @@ pub struct Abi {
 /// the close of its last end (design D2 of `meter-unmetered-memory`): the
 /// most it buffers.
 pub const PIPE_BYTES: u64 = rhizo_fs::PIPE_CAP as u64;
+
+/// Kernel memory the files `fs` hold for their cell: file blocks and names,
+/// each socket it holds at its full size (`rhizo_net::SOCKET_BYTES`) and
+/// each pipe at its capacity ([`PIPE_BYTES`]).
+pub fn files_hold(fs: &rhizo_fs::Fs) -> u64 {
+    fs.charged()
+        + u64::from(fs.socket_count()) * rhizo_net::SOCKET_BYTES
+        + u64::from(fs.pipe_count()) * PIPE_BYTES
+}
 
 /// `AT_FDCWD` as a system-call argument.
 const AT_FDCWD: u64 = -100i64 as u64;

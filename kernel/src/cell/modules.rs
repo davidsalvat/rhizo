@@ -965,7 +965,7 @@ impl Host {
             Some(x.lockfiles.remove(at))
         });
         if let Some(m) = mine {
-            self.with_live(id, |l| l.frames.credit(m.lockfile.len() as u64));
+            self.credit(id, m.lockfile.len() as u64);
         }
         while let Some(p) = self.take_pending(|p| p.cell == id || p.approver == id) {
             audit(
