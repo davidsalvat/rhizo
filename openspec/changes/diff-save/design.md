@@ -247,3 +247,48 @@ Task 2.1:
 - **A written 2 MiB page is copied whole** in a diff: ballast's 8 MiB
   may be mapped in 2 MiB pages, so its in-kernel diff holds up to one of
   them.
+
+Task 3.1:
+
+- **The host's part is in `rhizo-snapshot`** (`saved`, `name_base`,
+  `rebuild`, `rebuild_chain`), tested on the host with the kernel's own
+  export; the CLI only reads files and computes digests.
+  - `saved` reads a file's export id, `since` and base digest, its
+    checksum and tree section checked, its pages not.
+  - `name_base` swaps the kernel's `since` for the base file's digest
+    (`tree::add_base`) and re-seals the file.
+  - `rebuild` decodes the base whole and resolves the diff against it
+    (`from_bytes_on`), keeping the diff's export id.
+  - `rebuild_chain` follows the digests back to a whole file. It checks
+    each base's digest before using a page of it, and refuses a missing
+    base, a file that is not the base it stands for, and a chain that
+    names a digest twice (`ChainError`), each by digest.
+- **`rhizo save --since <base>`** reads `base`'s export id from the
+  file (`--track` is implied: a diff is tracked in turn, so the next one
+  is relative to it). A file with id 0 is refused before anything is
+  sent, saying to save whole with `--track`. `--track` and `--since` go
+  with neither `--tree` nor `--with-views`. No new request or field:
+  protocol 7 as task 1.3 built it.
+- **Bases are found by content, not by name.** `rhizo load` reads every
+  file starting with the snapshot magic in `--base` and in the diff's
+  directory, and keys them by digest; D3's `.snap` suffix is not
+  needed: only regular files are opened, never to wait (a FIFO beside
+  them is passed over), and each is opened once for its magic and its
+  digest.
+- **A diff save is a file that names a base by digest and has an export
+  id** (`is_diff_save`): only those are rebuilt. A module's delta file
+  (design D4 of `add-cell-modules`) names its base too, but `delta`
+  writes no export id, even from a tracked save, so it is sent byte for
+  byte and the kernel loads it against the module it holds, sharing its
+  frames. Any other file (a whole file, a bundle) is sent as it is.
+- **`--since` refuses a base that is the file it would write** (the
+  same device and inode, however named) before anything is sent: the
+  diff would replace the base it names.
+- **`ballast await`** is the `control` step's cell: it writes its first
+  page when `/run/rhizo/cell/go` appears (a grant of `observe` on an
+  idle cell, labelled `go`), and checks every page once
+  `/run/rhizo/cell/check` appears, granted once the loaded cell runs (a
+  load binds only the labels its snapshot holds). It yields between
+  looks rather than sleeping: with a 1 ms `nanosleep`, a resumed cell
+  missed `go` in two of the `control` step's runs (to look into apart).
+
