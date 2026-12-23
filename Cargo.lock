@@ -634,6 +634,7 @@ name = "rhizo-accel"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "rhizo-core",
 ]
 
 [[package]]

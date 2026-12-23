@@ -105,6 +105,12 @@
 //!   `python` (`python 0 P`) and `numpy` (`numpy 0 P`), is refused `third
 //!   E` for a third module past its slice and `net E` for `net`, whose
 //!   egress it lacks; prints `done` and sleeps until it is ended.
+//! - `overseer` (change `operator-approves-delegated-adds`): asks for its
+//!   children's approval requests (`approvals 0`), adds `coder` as `coder`
+//!   delegating it `python` 3 marked `ask`, which its parent approves
+//!   (`coder 0 P`), and sleeps until the host wakes it; then approves the
+//!   first request there was (`yes E`), prints `done` and sleeps until it
+//!   is ended.
 //! - `requests` (task 1.7 of `add-cell-modules`): adds `requests` as `rq`
 //!   (`requests 0 P` once approved), prints `done` and sleeps until it is
 //!   ended.
@@ -184,7 +190,7 @@ const PROMOTE: u8 = 0x26;
 const ADD: u8 = 0x27;
 const APPROVALS: u8 = 0x28;
 /// The control protocol's version, in every frame (`rhizo_control::VERSION`).
-const VERSION: u8 = 10;
+const VERSION: u8 = 11;
 const ANSWER: u8 = 0x29;
 const LOCKFILE: u8 = 0x2a;
 
@@ -937,6 +943,25 @@ fn delegator() -> i32 {
     }
 }
 
+fn overseer() -> i32 {
+    let k = open_kernel();
+    line(b"approvals", ask(k, APPROVALS, &[], &[]).0);
+    let entries = [(&b"python"[..], &b"3"[..], NO_CAP, ASK)];
+    let slice = (1, 4, 2);
+    done(
+        k,
+        b"coder",
+        ADD,
+        delegate(b"coder", b"coder", slice, false, &entries).get(),
+    );
+    rhizo_cells::sleep_ns(3_600_000_000_000);
+    line(b"yes", ask(k, ANSWER, answer(1, true).get(), &[]).0);
+    print(b"done\n");
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
 fn coder() -> i32 {
     let k = open_kernel();
     done(k, b"python", ADD, add(b"python", b"", b"py").get());
@@ -1470,6 +1495,7 @@ fn main() -> i32 {
         Some(b"files") => files(),
         Some(b"requester") => requester(),
         Some(b"delegator") => delegator(),
+        Some(b"overseer") => overseer(),
         Some(b"coder") => coder(),
         Some(b"requests") => requests(),
         Some(b"refusals") => refusals(),

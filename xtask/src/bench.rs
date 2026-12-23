@@ -819,7 +819,7 @@ fn measure_cells(
         shard: None,
         selfcheck: None,
         control: false,
-        broker: false,
+        broker: None,
         vsock: None,
     };
     let mut pt_frames = None;
@@ -1480,7 +1480,7 @@ fn measure_runtime(
         shard: None,
         selfcheck: None,
         control: false,
-        broker: false,
+        broker: None,
         vsock: None,
     };
     for &vmm in &opts.vmms {
@@ -2056,7 +2056,7 @@ fn sample(vmm: Vmm, guest: &Guest, runs: usize, accel: Accel) -> Result<Samples>
         shard: None,
         selfcheck: None,
         control: false,
-        broker: false,
+        broker: None,
         vsock: None,
     };
     let mut samples = Samples {

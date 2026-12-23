@@ -18,7 +18,7 @@
 //! with a request of one token, before the copies run: copies sent at
 //! once would otherwise each miss and each write it.
 
-use super::{Engine, http};
+use super::{Engine, Owner, http};
 use crate::audit::sha256;
 use rhizo_accel::frame::{Failure, Params};
 use rhizo_accel::routing::Routing;
@@ -69,7 +69,7 @@ enum Role {
 
 #[derive(Debug, Clone)]
 struct Session {
-    domain: u32,
+    owner: Owner,
     turns: Vec<(Role, Vec<u8>)>,
 }
 
@@ -86,7 +86,7 @@ pub struct Api {
     url: String,
     model: String,
     key: String,
-    /// Mixed with the domain into the provider's cache key.
+    /// Mixed with the owner into the provider's cache key.
     secret: [u8; 32],
     lifetime: Lifetime,
     sessions: HashMap<u32, Session>,
@@ -130,11 +130,13 @@ impl Api {
         })
     }
 
-    /// The provider's cache key for the cells of `domain`.
-    pub fn cache_key(&self, domain: u32) -> String {
-        let mut input = b"rhizo-cache-key/v1".to_vec();
+    /// The provider's cache key for the cells of `owner`: domains count
+    /// from 1 at each boot, so the boot is in it too.
+    pub fn cache_key(&self, owner: Owner) -> String {
+        let mut input = b"rhizo-cache-key/v2".to_vec();
         input.extend_from_slice(&self.secret);
-        input.extend_from_slice(&domain.to_le_bytes());
+        input.extend_from_slice(&owner.boot);
+        input.extend_from_slice(&owner.domain.to_le_bytes());
         super::hex(&sha256(&input))
     }
 
@@ -152,7 +154,7 @@ impl Api {
         if !matches!(s.turns.last(), Some((Role::User, _))) {
             return Err(Failure::Refused);
         }
-        let breakpoints = self.routing.breakpoints(s.domain, session);
+        let breakpoints = self.routing.breakpoints(s.owner.domain, session);
         let mut end = 0;
         let messages: Vec<Value> = s
             .turns
@@ -176,7 +178,7 @@ impl Api {
             "max_tokens": params.max,
             "temperature": f64::from(params.temperature) / 1000.0,
             "seed": params.seed,
-            "prompt_cache_key": self.cache_key(s.domain),
+            "prompt_cache_key": self.cache_key(s.owner),
             "prompt_cache_retention": self.lifetime.name(),
         });
         let reply = http::post(
@@ -233,14 +235,16 @@ impl Engine for Api {
         0
     }
 
-    fn open(&mut self, domain: u32) -> Result<u32, Failure> {
+    fn open(&mut self, owner: Owner) -> Result<u32, Failure> {
         let id = self.next;
-        self.routing.open(domain, id).ok_or(Failure::Refused)?;
+        self.routing
+            .open(owner.domain, id)
+            .ok_or(Failure::Refused)?;
         self.next += 1;
         self.sessions.insert(
             id,
             Session {
-                domain,
+                owner,
                 turns: Vec::new(),
             },
         );
@@ -256,7 +260,7 @@ impl Engine for Api {
         // A message ends at each fork point.
         let at_fork = self
             .routing
-            .breakpoints(s.domain, session)
+            .breakpoints(s.owner.domain, session)
             .contains(&s.len());
         match s.turns.last_mut() {
             Some((Role::User, text)) if !at_fork => text.extend_from_slice(&bytes),
@@ -299,7 +303,7 @@ impl Engine for Api {
 
     fn close(&mut self, session: u32) -> Result<(), Failure> {
         let s = self.sessions.remove(&session).ok_or(Failure::NoSession)?;
-        self.routing.close(s.domain, session);
+        self.routing.close(s.owner.domain, session);
         Ok(())
     }
 
@@ -310,9 +314,12 @@ impl Engine for Api {
             .ok_or(Failure::NoSession)?
             .clone();
         let (id, at) = (self.next, s.len());
-        let new = !self.routing.breakpoints(s.domain, session).contains(&at);
+        let new = !self
+            .routing
+            .breakpoints(s.owner.domain, session)
+            .contains(&at);
         self.routing
-            .fork(s.domain, session, id, at)
+            .fork(s.owner.domain, session, id, at)
             .ok_or(Failure::Refused)?;
         self.next += 1;
         let user_last = matches!(s.turns.last(), Some((Role::User, _)));
@@ -337,7 +344,8 @@ impl Engine for Api {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Broker, Engine};
+    use super::super::tests::{PEER, owner};
+    use super::super::{Broker, Engine, Peer};
     use super::*;
     use rhizo_accel::frame::{Header, Reply, Request};
     use rhizo_accel::{Budget, Rights};
@@ -364,6 +372,10 @@ mod tests {
     }
 
     fn open(broker: &mut Broker<Api>, domain: u32) -> u32 {
+        open_as(broker, PEER, domain)
+    }
+
+    fn open_as(broker: &mut Broker<Api>, peer: Peer, domain: u32) -> u32 {
         let model = broker.engines[0].model();
         let budget = Budget {
             mem: 0,
@@ -372,6 +384,7 @@ mod tests {
             sessions: 1,
         };
         match broker.handle(
+            peer,
             at(domain),
             Request::Open {
                 model,
@@ -386,6 +399,16 @@ mod tests {
     }
 
     fn say(broker: &mut Broker<Api>, domain: u32, session: u32, text: &str) -> Vec<Reply> {
+        say_as(broker, PEER, domain, session, text)
+    }
+
+    fn say_as(
+        broker: &mut Broker<Api>,
+        peer: Peer,
+        domain: u32,
+        session: u32,
+        text: &str,
+    ) -> Vec<Reply> {
         let tokens = text.bytes().map(u32::from).collect();
         let params = rhizo_accel::frame::Params {
             max: 64,
@@ -393,6 +416,7 @@ mod tests {
             seed: 1,
         };
         broker.handle(
+            peer,
             at(domain),
             Request::Generate {
                 session,
@@ -430,6 +454,7 @@ mod tests {
         // Byte tokens only; a session must end on the user's turn to
         // generate.
         let wide = broker.handle(
+            PEER,
             at(1),
             Request::Append {
                 session: s,
@@ -450,6 +475,7 @@ mod tests {
         };
         assert_eq!(
             broker.handle(
+                PEER,
                 at(1),
                 Request::Generate {
                     session: s,
@@ -465,7 +491,7 @@ mod tests {
         // A hosted model's KV state stays with its provider: its session
         // resumes from its tokens alone (design D7).
         assert_eq!(
-            broker.handle(at(1), Request::Export { session: s }),
+            broker.handle(PEER, at(1), Request::Export { session: s }),
             vec![Reply::Failed {
                 session: s,
                 failure: Failure::Refused
@@ -477,7 +503,7 @@ mod tests {
             tokens: vec![b'x'.into()],
             params,
         };
-        match &broker.handle(at(1), short)[..] {
+        match &broker.handle(PEER, at(1), short)[..] {
             [Reply::Tokens { tokens, .. }, _] => assert_eq!(tokens.len(), 4, "at most max"),
             other => panic!("{other:?}"),
         }
@@ -562,8 +588,8 @@ mod tests {
             "domain 2 did not read domain 1's cache"
         );
         let expected: std::collections::BTreeSet<String> = [
-            broker.engines[0].cache_key(1),
-            broker.engines[0].cache_key(2),
+            broker.engines[0].cache_key(owner(1)),
+            broker.engines[0].cache_key(owner(2)),
         ]
         .into();
         assert_eq!(st.keys, expected);
@@ -576,7 +602,22 @@ mod tests {
             [6; 32],
             Lifetime::Short,
         );
-        assert_ne!(other.unwrap().cache_key(1), broker.engines[0].cache_key(1));
+        assert_ne!(
+            other.unwrap().cache_key(owner(1)),
+            broker.engines[0].cache_key(owner(1))
+        );
+
+        // Spec `accelerators`, "The same prompt in two VMs": domain 1 of
+        // another boot is another owner.
+        let vm = Peer {
+            connection: 2,
+            boot: [2; 16],
+        };
+        let d = open_as(&mut broker, vm, 1);
+        say_as(&mut broker, vm, 1, d, same);
+        let st = state.lock().unwrap();
+        assert_eq!((st.writes, st.reads, st.keys.len()), (3, 0, 3));
+        drop(st);
 
         // Sessions of one domain share its cache.
         let c = open(&mut broker, 1);
@@ -594,10 +635,10 @@ mod tests {
         let s = open(&mut broker, 1);
         let long = LONG.repeat(40);
         let tokens = long.bytes().map(u32::from).collect();
-        broker.handle(at(1), Request::Append { session: s, tokens });
+        broker.handle(PEER, at(1), Request::Append { session: s, tokens });
         let copies: Vec<u32> = (0..10)
             .map(
-                |_| match broker.handle(at(1), Request::Fork { session: s })[..] {
+                |_| match broker.handle(PEER, at(1), Request::Fork { session: s })[..] {
                     [Reply::Forked { session, .. }] => session,
                     ref other => panic!("{other:?}"),
                 },
@@ -612,7 +653,7 @@ mod tests {
             .collect();
         let st = state.lock().unwrap();
         assert_eq!((st.writes, st.reads), (1, 10));
-        assert_eq!(st.keys, [broker.engines[0].cache_key(1)].into());
+        assert_eq!(st.keys, [broker.engines[0].cache_key(owner(1))].into());
         drop(st);
         let own = (broker.engines[0].prefilled() - warmed) / 10;
         assert!(own < 64, "{own} tokens computed per copy");
@@ -637,7 +678,7 @@ mod tests {
             // follows the tokens of a turn of `max` 0, which stay.
             for session in [s, sound] {
                 let tokens = b"Listen. ".iter().map(|&b| b.into()).collect();
-                broker.handle(at(1), Request::Append { session, tokens });
+                broker.handle(PEER, at(1), Request::Append { session, tokens });
             }
             for status in statuses {
                 state.lock().unwrap().failing.push(status);
@@ -689,6 +730,7 @@ mod tests {
         let mut open = |model| {
             let rights = Rights::INFER;
             broker.handle(
+                PEER,
                 at(1),
                 Request::Open {
                     model,
@@ -723,7 +765,7 @@ mod tests {
                 tokens,
                 params,
             };
-            match &broker.handle(at(1), turn)[..] {
+            match &broker.handle(PEER, at(1), turn)[..] {
                 [Reply::Tokens { tokens, .. }, Reply::Charge { .. }] => tokens.clone(),
                 other => panic!("{other:?}"),
             }
@@ -737,7 +779,7 @@ mod tests {
             "the fake's turn never reached the API"
         );
         let [Reply::Forked { session: copy, .. }] =
-            broker.handle(at(1), Request::Fork { session: hosted })[..]
+            broker.handle(PEER, at(1), Request::Fork { session: hosted })[..]
         else {
             panic!("the hosted session forks on its engine");
         };

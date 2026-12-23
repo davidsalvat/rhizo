@@ -418,7 +418,13 @@ impl Server {
                         Body::Cells(c) => (c.first().copied().unwrap_or(0), detail),
                         _ => (target, detail),
                     };
-                    audit::record(kind, self.kernel_of(cell), 0, detail.as_bytes());
+                    let (cell, detail) = (self.kernel_of(cell), detail.as_bytes());
+                    let record = |text| audit::record(kind, cell, 0, text);
+                    match kind {
+                        // Every rule of the floor shows.
+                        Kind::Floor => rhizo_control::audit::pieces(detail).for_each(record),
+                        _ => record(detail),
+                    }
                 }
             }
             Err(_) => {}
@@ -749,7 +755,8 @@ impl Server {
                 name,
                 models,
                 budget,
-            } => self.register_accel(name, &models, budget),
+                key,
+            } => self.register_accel(name, &models, budget, key),
             Request::Accels => self.accels(),
             Request::LoadModule {
                 template,
@@ -894,13 +901,15 @@ impl Server {
             .as_ref()
             .filter(|p| !p.bind.is_empty())
             .map(|_| snapshot.handles());
-        let mut refused = None;
+        let mut bound = cell::Binds {
+            accels: &binds,
+            ..cell::Binds::default()
+        };
         let resumed = match binds.is_empty() {
             true => self.host.resume(snapshot, Resume::Lazy, true, false),
-            false => {
-                self.host
-                    .resume_bound(snapshot, Resume::Lazy, true, false, &binds, &mut refused)
-            }
+            false => self
+                .host
+                .resume_bound(snapshot, Resume::Lazy, true, false, &mut bound),
         };
         let cell = match resumed {
             Ok(cell) => cell,
@@ -914,7 +923,9 @@ impl Server {
         let Some(pending) = entry.pending.take() else {
             return Ok(Body::None);
         };
-        if let Err((error, why)) = self.accel_bound(target, cell, &pending.bind_accel, refused) {
+        if let Err((error, why)) =
+            self.accel_bound(target, cell, &pending.bind_accel, bound.accel_refused)
+        {
             let left = self.suspend_unplaced(target, cell, pending)?;
             return Err((error, format!("{why}; the cell is {left}")));
         }
@@ -1341,23 +1352,26 @@ impl Server {
                 ),
             ));
         }
-        let cells = self.host.load_bundle(bytes).map_err(|e| {
-            let why = match e {
-                BundleError::Bundle(FormatError::NoMemory) => {
-                    return refused(FormatError::NoMemory);
-                }
-                BundleError::Bundle(FormatError::BadTree) => {
-                    String::from("its tree is malformed, or a member does not fit under its parent")
-                }
-                BundleError::Bundle(FormatError::Version(v)) => format!(
-                    "bundle format version {v}; this kernel reads version {}",
-                    rhizo_snapshot::bundle::VERSION
-                ),
-                BundleError::Bundle(e) => describe(e),
-                BundleError::Member(k, e) => format!("member {k}: {}", describe(e)),
-            };
-            (Error::BadSnapshot, why)
-        })?;
+        let cells = self
+            .host
+            .load_bundle(bytes, &mut cell::Binds::default())
+            .map_err(|e| {
+                let why = match e {
+                    BundleError::Bundle(FormatError::NoMemory) => {
+                        return refused(FormatError::NoMemory);
+                    }
+                    BundleError::Bundle(FormatError::BadTree) => String::from(
+                        "its tree is malformed, or a member does not fit under its parent",
+                    ),
+                    BundleError::Bundle(FormatError::Version(v)) => format!(
+                        "bundle format version {v}; this kernel reads version {}",
+                        rhizo_snapshot::bundle::VERSION
+                    ),
+                    BundleError::Bundle(e) => describe(e),
+                    BundleError::Member(k, e) => format!("member {k}: {}", describe(e)),
+                };
+                (Error::BadSnapshot, why)
+            })?;
         let top = self.next;
         let ids = cells
             .into_iter()
@@ -1887,10 +1901,10 @@ fn administered(request: &Request) -> Option<(Kind, String)> {
         } => Some((
             Kind::Floor,
             format!(
-                "deny {}, carved out {}, for builders {}",
-                rules_text(deny),
+                "carved out {}, for builders {}, deny {}",
                 rules_text(carved),
-                rules_text(index)
+                rules_text(index),
+                rules_text(deny)
             ),
         )),
         _ => None,

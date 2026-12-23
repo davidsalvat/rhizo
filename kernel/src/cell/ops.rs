@@ -219,6 +219,23 @@ impl Host {
         })?
     }
 
+    /// Gives cell `id` back `bytes` of kernel memory counted for it, live or
+    /// suspended.
+    pub(super) fn credit(&mut self, id: u32, bytes: u64) {
+        if self.with_live(id, |l| l.frames.credit(bytes)).is_some() {
+            return;
+        }
+        let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) else {
+            return;
+        };
+        let heap = s.heap.saturating_sub(bytes);
+        s.frames -= s.heap.div_ceil(FRAME_SIZE) - heap.div_ceil(FRAME_SIZE);
+        s.heap = heap;
+        if let Some((_, aside)) = self.held_aside.iter().find(|h| h.0 == id) {
+            aside.set_used(s.frames);
+        }
+    }
+
     /// Frames counted against the memory quota of live cell `id`.
     #[cfg_attr(
         not(feature = "ktest"),
@@ -226,6 +243,13 @@ impl Host {
     )]
     pub fn charged_frames(&mut self, id: u32) -> Option<u64> {
         self.with_live(id, |live| live.frames.used())
+    }
+
+    /// Frames live cell `id` counts: those charged and those its pages not
+    /// restored yet will take.
+    #[cfg(feature = "ktest")]
+    pub fn counted_frames(&mut self, id: u32) -> Option<u64> {
+        self.with_live(id, |live| live.frames.counted())
     }
 
     /// Ends live cell `id` if it exists; returns whether it did.

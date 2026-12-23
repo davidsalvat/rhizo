@@ -478,7 +478,7 @@ impl Host {
             return Limits::ZERO; // not a cell (and 0 is no cell's identifier)
         }
         self.with_live(id, |live| Limits {
-            memory: live.frames.used() * FRAME_SIZE,
+            memory: live.frames.counted() * FRAME_SIZE,
             cpu_ns: live.cell.cpu_ns,
             sockets: live.fs.sockets_held(),
             cells: 0,
@@ -681,6 +681,14 @@ impl Host {
         self.with_live(id, |live| {
             apply(&mut live.cell);
             let q = live.cell.quota;
+            let limited = |frames: u64| frames < Quota::NONE.frames();
+            if let Some(lazy) = &live.demand.lazy
+                && limited(q.frames()) != limited(live.frames.limit())
+            {
+                // Its first limit counts the pages not restored yet.
+                let ahead = if limited(q.frames()) { lazy.needs() } else { 0 };
+                live.frames.expect(ahead);
+            }
             live.frames.set_limit(q.frames());
             live.fs.set_limits(q.files() as usize, q.sockets as usize);
             if has_policies() {

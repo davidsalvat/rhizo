@@ -90,6 +90,8 @@ pub(crate) struct Wire {
     places: usize,
     dhcp: Option<SocketHandle>,
     addr: Option<[u8; 4]>,
+    /// The first and last address of the card's network.
+    lan: Option<(u32, u32)>,
     /// The host as the guest sees it: the gateway and the name servers
     /// (always in the deny floor, design D7 of `add-cell-hierarchy`).
     gateway: Option<[u8; 4]>,
@@ -250,17 +252,22 @@ impl Wire {
 
     /// Whether the host hears what is sent to `ip`: the gateway, a name
     /// server, a multicast group, or the broadcast address, everyone's or
-    /// the card's subnet's.
+    /// the card's network's; or it is the card's own address.
     pub(crate) fn is_host(&self, ip: [u8; 4]) -> bool {
-        let subnet = |c: &IpCidr| {
-            let IpCidr::Ipv4(c) = c;
-            c.broadcast() == Some(ip.into())
-        };
         self.gateway == Some(ip)
             || self.dns.contains(&Some(ip))
             || ip == [255; 4]
             || (224..240).contains(&ip[0])
-            || self.iface.ip_addrs().iter().any(subnet)
+            || self.addr == Some(ip)
+            || self
+                .lan
+                .is_some_and(|(_, last)| last == u32::from_be_bytes(ip))
+    }
+
+    /// Whether `ip` is on the card's own network.
+    pub(crate) fn on_lan(&self, ip: [u8; 4]) -> bool {
+        self.lan
+            .is_some_and(|(first, last)| (first..=last).contains(&u32::from_be_bytes(ip)))
     }
 
     /// Drops `n` of the closing connections `of` picks, buffers and all,
@@ -372,6 +379,11 @@ impl Wire {
             let _ = self.iface.routes_mut().add_default_ipv4_route(v4(gw));
         }
         self.addr = cidr.map(|(ip, _)| ip);
+        self.lan = cidr.map(|(ip, prefix)| {
+            let hosts = u32::MAX.checked_shr(prefix.into()).unwrap_or(0);
+            let ip = u32::from_be_bytes(ip);
+            (ip & !hosts, ip | hosts)
+        });
         self.gateway = gateway;
     }
 }
@@ -391,6 +403,7 @@ impl Net {
             sockets: SocketSet::new(Vec::new()),
             dhcp: None,
             addr: None,
+            lan: None,
             gateway: None,
             dns: [None; 3],
             places: 0,
@@ -538,7 +551,7 @@ impl Net {
                     wire.set_address(Some((ip, prefix)), router.map(|r| r.octets()));
                     self.changes += 1;
                     self.reset_moved();
-                    // Its gateway and name servers are in the floor.
+                    // Its network, gateway and name servers are in the floor.
                     self.enforce(None);
                 }
                 Some(None) => {

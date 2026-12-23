@@ -13,7 +13,7 @@
 //! authentication a host that can impersonate the peer may reset or
 //! redirect that connection on any TCP/IP stack (design D3).
 
-use super::wire_tests::{ME, MS, PEER, Peer};
+use super::wire_tests::{ME, MS, PEER, Peer, lan};
 use super::*;
 use proptest::prelude::*;
 use rhizo_hal::testing::QueueLink;
@@ -465,6 +465,7 @@ impl World {
             gateway: None,
         };
         net.attach(&mut link, config, 0, 7);
+        net.set_floor(&[], &[lan()]).unwrap();
         Self {
             net,
             link,
@@ -928,6 +929,7 @@ impl Leased {
         };
         let mut net = Net::new();
         net.attach(&mut link, WireConfig::Dhcp, 0, 3);
+        net.set_floor(&[], &[lan()]).unwrap();
         let h = net.socket(Family::Inet, Type::Stream).unwrap();
         let mut w = Self {
             link,
@@ -1235,4 +1237,54 @@ fn seeds_reach_what_they_aim_at() {
     };
     assert_eq!(w.net.connect(s.c, &crafted), Ok(()), "a handshake");
     assert_eq!(len(&mut w.net, s.c), Ok(50), "data in order");
+}
+
+/// The card's own network is in the floor, public or not, and follows the
+/// lease: a new address moves it, and a wider prefix resets the connections
+/// to the hosts it takes in (change `wider-deny-floor`).
+#[test]
+fn a_lease_moves_the_cards_network_in_the_floor() {
+    let mut w = Leased::new();
+    w.net.set_floor(&[], &[]).unwrap();
+    w.net.set_egress(3, Egress::Full);
+    let lease = |w: &mut Leased, kind: u8, me: [u8; 4], mask: u8| {
+        let mut reply = dhcp(kind, w.xid, me, 4);
+        let at = reply.windows(6).position(|o| o == [1, 4, 255, 255, 255, 0]);
+        reply[at.unwrap() + 5] = mask;
+        fix_checksums(&mut reply);
+        w.link.inbox.push_back(reply);
+        w.run(1);
+        w.net.wire_addr()
+    };
+    let reach = |w: &mut Leased, ip: [u8; 4]| {
+        w.net.enter(Ports::new(3));
+        let s = w.net.socket(Family::Inet, Type::Stream).unwrap();
+        w.net.leave();
+        (s, w.net.connect(s, &Addr::Inet { ip, port: 80 }))
+    };
+    let (started, denied) = (Err(Error::InProgress), Err(Error::Access));
+    let me = [203, 0, 113, 9];
+    lease(&mut w, 2, me, 128);
+    assert_eq!(lease(&mut w, 5, me, 128), Some(me));
+    assert_eq!(reach(&mut w, [203, 0, 113, 7]).1, denied, "a neighbour");
+    assert_eq!(reach(&mut w, me).1, denied, "the card");
+    let far = [203, 0, 113, 200];
+    let (s, r) = reach(&mut w, far);
+    assert_eq!(r, started, "past its network");
+    // Renewed at half the lease, with a wider network.
+    w.run(250);
+    assert_eq!(lease(&mut w, 5, me, 0), Some(me), "the same address");
+    let to = Addr::Inet { ip: far, port: 80 };
+    assert_ne!(
+        w.net.connect(s, &to),
+        Err(Error::Again),
+        "no longer opening"
+    );
+    assert_eq!(reach(&mut w, far).1, denied, "now a neighbour");
+    // Another network.
+    w.run(250);
+    let moved = [198, 51, 100, 9];
+    assert_eq!(lease(&mut w, 5, moved, 0), Some(moved));
+    assert_eq!(reach(&mut w, [198, 51, 100, 7]).1, denied);
+    assert_eq!(reach(&mut w, far).1, started, "no longer the card's");
 }

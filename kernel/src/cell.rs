@@ -116,10 +116,14 @@ use slice::*;
 pub use snapshot::*;
 pub use sockets::*;
 use views::*;
+#[cfg(any(feature = "ktest", feature = "control", feature = "bench-cell"))]
+pub use volumes::Binds;
+#[cfg(not(any(feature = "ktest", feature = "control", feature = "bench-cell")))]
+use volumes::Binds;
 pub use volumes::abandon_volume_request;
 use volumes::disk_looked;
 #[cfg(feature = "ktest")]
-pub use volumes::{VolumeError, detach_volume, volume_result, volumes_change};
+pub use volumes::{VolumeBind, VolumeError, detach_volume, volume_result, volumes_change};
 
 /// How long a snapshot transfer through the network card may take for each
 /// [`TRANSFER_STEP`] bytes, to connect and to end (design D2 of
@@ -167,7 +171,6 @@ static RANDOM_STRONG: AtomicBool = AtomicBool::new(false);
 
 /// Fills `out` from the kernel's generator (after [`init`]); `false` if it
 /// was not seeded from the hardware, so `out` is predictable.
-#[cfg(feature = "control")]
 pub fn random_bytes(out: &mut [u8]) -> bool {
     RANDOM.with(|g| g.fill(out));
     RANDOM_STRONG.load(Ordering::Relaxed)
