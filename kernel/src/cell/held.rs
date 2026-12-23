@@ -181,6 +181,10 @@ impl Host {
             };
             (net.channels().owned(id), views)
         });
+        let volume = |r: &Handle| matches!(r.kind, HandleKind::Volume { .. });
+        if records.iter().any(volume) {
+            volumes::unpark(origin); // its files hold what they reopened by now
+        }
         if !views.is_empty() {
             self.views_gone(&views);
         }
@@ -190,7 +194,8 @@ impl Host {
     /// Gives `copies` of cell `source`, just entered the tree and not yet
     /// run, what they hold of its handles (spec `fork`, what a copy holds):
     /// its cell handles but control on its descendants, and its live views
-    /// (design D11: its files' mounts, shared), as grants derived from its
+    /// (design D11: its files' mounts, shared; volumes on disk to read them
+    /// alone, design D8 of `add-volumes`), as grants derived from its
     /// own, cell handles in place of its entries; and for each channel both of
     /// whose ends `source` holds, a new channel of the copy's own with its
     /// messages, in place of the endpoints that read as reset. `sockets`
@@ -215,7 +220,7 @@ impl Host {
                 .filter(|(_, x)| matches!(x.object(), Object::Cell(_)))
                 .map(|(_, x)| x.label().clone())
                 .collect();
-            let inherited = grants.inherit(tree, source, &ids);
+            let inherited = grants.inherit(tree, source, &ids, views::stored);
             // Copies inheriting no view hold no live mount (design D11).
             let viewless = inherited.is_err()
                 && grants
@@ -294,6 +299,7 @@ impl Host {
                         net.drop_channel(ch);
                         continue;
                     };
+                    let (first, mut fits) = (replaced.len(), true);
                     for (i, &h) in sockets.iter().enumerate() {
                         let Some((end, g, rights)) = net.endpoint_of(h) else {
                             continue;
@@ -302,8 +308,19 @@ impl Host {
                             continue;
                         };
                         let to = if end & 1 == 0 { a } else { b };
-                        if let Ok(s) = net.endpoint(to, new, rights) {
-                            replaced.push((i, s));
+                        match net.endpoint(to, new, rights) {
+                            Ok(s) => replaced.push((i, s)),
+                            Err(_) => fits = false,
+                        }
+                    }
+                    // No room for one of its sockets: none of the channel.
+                    if !fits {
+                        for (_, new) in pairs {
+                            let _ = grants
+                                .revoke(tree, Actor::Host, new, &mut |id, _| net.grant_gone(id));
+                        }
+                        for (_, s) in replaced.drain(first..) {
+                            net.release(s);
                         }
                     }
                     // An end no socket took closes now.
@@ -355,6 +372,14 @@ impl Host {
         });
         if !forked.is_empty() {
             self.fork_sessions(&forked);
+        }
+        for copy in copies.iter_mut() {
+            copy.fs.only_read_volumes();
+            // The disk may have answered since the source was frozen, or the
+            // copy have no volume. One restored looks once it has them.
+            if !copy.fs.has_detached() {
+                copy.disk_answered();
+            }
         }
         // The kernel endpoint is inherited, with the source's rights
         // (design D13); a copy it cannot be made for has none.

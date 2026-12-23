@@ -82,9 +82,12 @@ impl Quiet {
     }
 
     /// The period's blocks are all reported: no period until the next
-    /// [`start`](Self::start).
+    /// [`start`](Self::start). Nothing if none is due: another CPU that
+    /// reported too ended it and may have started the next.
     pub fn reported(&mut self) {
-        *self = Self::new();
+        if self.due {
+            *self = Self::new();
+        }
     }
 
     /// When `cpu` wakes: its own `wake`, or, if it answers for the period
@@ -162,6 +165,23 @@ mod tests {
         assert_eq!(q.start(1, None, next), Some(late));
         assert_eq!(q.look(0, None, next), Look::Wake(None));
         assert_eq!(q.look(1, None, next), Look::Wake(Some(late)));
+    }
+
+    #[test]
+    fn a_late_report_leaves_the_next_period() {
+        // Two CPUs report the same period; the first finishes, finds a
+        // block freed and starts the next before the second finishes.
+        let mut q = started(0);
+        let end = T + QUIET_NS;
+        assert_eq!(q.look(0, None, end), Look::Report);
+        assert_eq!(q.look(1, None, end), Look::Report);
+        q.reported();
+        assert_eq!(q.look(0, None, end + 1), Look::Start);
+        let late = end + 1 + QUIET_NS + SLACK_NS;
+        assert_eq!(q.start(0, None, end + 1), Some(late));
+        q.reported();
+        assert_eq!(q.look(0, None, end + 2), Look::Wake(Some(late)), "kept");
+        assert_eq!(q.look(1, None, end + 2), Look::Wake(None), "its CPU kept");
     }
 
     #[test]

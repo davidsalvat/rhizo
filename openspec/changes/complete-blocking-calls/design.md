@@ -7,7 +7,7 @@ from memory; task 1.1 turns the probe into a program that runs on both.
 
 ## D1. A thread keeps the progress of its call
 
-`Thread` gains `done: u64`: the bytes the call it makes again has already
+`Thread` has `done: u32`: the bytes the call it makes again has already
 moved, 0 at any other time.
 
 A call that waits on descriptors already goes back to its instruction and is
@@ -28,10 +28,11 @@ returns `done` plus what it moved last and clears the field.
   returns `done`. Sums and offsets use checked arithmetic, as nothing read
   in one turn can be trusted in the next.
 
-**Shared with `add-volumes`.** Its D6 plans `Wait::Volume { done }`. With
-this change it needs only `Wait::Volume`, and uses the thread's `done`.
-**This change comes first**: it is small and touches no storage. If volumes
-were to land first, it would add the field to `Thread` as described here.
+**Shared with `add-volumes`**, which landed first (its D6, format version 20)
+and added the field: a `u32`, which beside the identifier does not make the
+record grow. Its calls end at `files::MAX_COUNT` (`0x7fff_f000`) bytes, as
+Linux's do; pipe and socket writes must be capped there too before a count
+is stored.
 
 Alternatives:
 
@@ -124,14 +125,9 @@ threads, as a wake.
 
 ## D5. Snapshots
 
-**One new format version is needed.** The word for `done` exists: threads
-that are ready or wait on descriptors store 0 in the futex address word. But
-an older kernel would ignore it and write the first `done` bytes twice, so
-the version must tell it to refuse the file. The step from the version
-before changes nothing: the word is already 0.
-
-It is the next free number when task 2.1 starts, given by the coordinator:
-upgrade steps are consecutive, so it is not reserved now.
+`add-volumes` stores `done` for a thread in any wait and brought the format
+version that makes an older kernel refuse such a file (20). This change
+needs no version of its own.
 
 Alternative: **capture ends the call with its short count**, as a signal
 would. No new version, but a suspend would then be visible to the program,

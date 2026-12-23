@@ -114,6 +114,9 @@ enum Sys {
     Fchmodat,
     Sigaltstack,
     RtSigpending,
+    Getitimer,
+    Setitimer,
+    Alarm,
     RtSigsuspend,
     RtSigtimedwait,
     Pause,
@@ -239,6 +242,9 @@ impl Arch {
             (Arch::Aarch64, 53) | (Arch::X86_64, 268) => Fchmodat,
             (Arch::Aarch64, 132) | (Arch::X86_64, 131) => Sigaltstack,
             (Arch::Aarch64, 136) | (Arch::X86_64, 127) => RtSigpending,
+            (Arch::Aarch64, 102) | (Arch::X86_64, 36) => Getitimer,
+            (Arch::Aarch64, 103) | (Arch::X86_64, 38) => Setitimer,
+            (Arch::X86_64, 37) => Alarm,
             (Arch::Aarch64, 133) | (Arch::X86_64, 130) => RtSigsuspend,
             (Arch::Aarch64, 137) | (Arch::X86_64, 128) => RtSigtimedwait,
             (Arch::X86_64, 34) => Pause,
@@ -763,6 +769,13 @@ impl Abi {
         signals::deliver(cell, cx, self.arch)
     }
 
+    /// Whether [`notice`](Self::notice) of `n` would wake a thread of
+    /// `cell`, which may write its memory: decided from its records alone,
+    /// for a cell whose tables are not there (a parked one).
+    pub fn notice_wakes(&self, cell: &Cell, n: &rhizo_cell::signals::Notice) -> bool {
+        signals::notice_wakes(cell, n)
+    }
+
     /// Posts a signal another cell or the host sent `cell` (change
     /// `add-signals`, design D8): the threads it interrupts wake. Returns
     /// whether a thread of `cell` can run now.
@@ -779,6 +792,22 @@ impl Abi {
         S: Services,
     {
         signals::notice(cell, cx, self.arch, notice)
+    }
+
+    /// Fires `cell`'s timer if it is due, out of any thread's turn (task 3.1
+    /// of `add-signals`): its signal is posted and the threads it
+    /// interrupts wake.
+    pub fn fire_timer<F, M, T, A, S>(
+        &mut self,
+        cell: &mut Cell,
+        cx: &mut Context<'_, F, M, T, A, S>,
+    ) where
+        F: EntryFormat,
+        M: PhysicalMemory,
+        A: Frames,
+        S: Services,
+    {
+        signals::fire_timer(cell, cx, self.arch);
     }
 
     /// A fault of `cell`'s current thread that the kernel does not resolve
@@ -947,6 +976,9 @@ impl Abi {
             Some(Sys::RtSigprocmask) => return signals::rt_sigprocmask(cell, cx, a),
             Some(Sys::RtSigreturn) => return signals::rt_sigreturn(cell, cx, self.arch),
             Some(Sys::RtSigpending) => signals::rt_sigpending(cell, cx, a[0], a[1]),
+            Some(Sys::Getitimer) => signals::getitimer(cell, cx, a[0], a[1]),
+            Some(Sys::Setitimer) => return signals::setitimer(cell, cx, a[0], a[1], a[2]),
+            Some(Sys::Alarm) => return signals::alarm(cell, cx, a[0]),
             Some(Sys::Kill) => return signals::kill(cell, cx, self.arch, a[0], a[1]),
             Some(Sys::Tkill) => return signals::tgkill(cell, cx, self.arch, None, a[0], a[1]),
             Some(Sys::Tgkill) => {
@@ -970,6 +1002,7 @@ impl Abi {
             // Advice changes nothing for files in memory.
             Some(Sys::Fadvise64) => match cx.fs.kind(a[0] as u32) {
                 Ok(rhizo_fs::Kind::Pipe | rhizo_fs::Kind::Socket) => -ESPIPE,
+                Ok(rhizo_fs::Kind::Handle) => -EBADF,
                 Ok(_) => 0,
                 Err(e) => -e.errno(),
             },
@@ -992,7 +1025,10 @@ impl Abi {
             // succeeds and changes nothing.
             Some(Sys::Chmod) => files::fchmodat(cx, AT_FDCWD, a[0]),
             Some(Sys::Fchmodat) => files::fchmodat(cx, a[0], a[1]),
-            Some(Sys::Fchmod) => cx.fs.fstat(a[0] as u32).map_or_else(files::err, |_| 0),
+            Some(Sys::Fchmod) => match cx.fs.kind(a[0] as u32) {
+                Ok(rhizo_fs::Kind::Handle) => -EBADF,
+                kind => kind.map_or_else(files::err, |_| 0),
+            },
             Some(Sys::Sigaltstack) => {
                 signals::sigaltstack(cell, cx, self.arch == Arch::X86_64, a[0], a[1])
             }
@@ -1386,7 +1422,7 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
             return -EINVAL;
         }
         match (cx.fs.kind(fd as u32), cx.fs.status_flags(fd as u32)) {
-            (Err(_), _) => return -EBADF,
+            (Err(_) | Ok(rhizo_fs::Kind::Handle), _) => return -EBADF,
             (Ok(rhizo_fs::Kind::File), Ok(f)) if f & 3 != 1 => {}
             (Ok(rhizo_fs::Kind::File), _) => return -EACCES, // write-only
             _ => return -ENODEV,

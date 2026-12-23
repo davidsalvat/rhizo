@@ -7,10 +7,19 @@
 //! descriptors it could then wait on for ever (pipes, event counters,
 //! `epoll` instances, sockets) or take away its own stack are tamed. Prints
 //! `fuzz ok`. Never run on Linux.
+//!
+//! With the argument `handlers` (task 2.5 of `add-signals`), it first
+//! installs a handler for every signal it may catch, and then also makes
+//! the calls that send signals, to itself or anyone: only `SIGKILL` and
+//! `SIGSTOP` are made `SIGUSR1`, and `rt_sigaction`, which could take a
+//! handler away, stays out. Every other such call is aimed at itself (its
+//! number as process and thread), as random targets seldom name it. It
+//! checks that a handler ran.
 #![no_std]
 #![no_main]
 
-use rhizo_cells::{check, exit, nr, syscall};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use rhizo_cells::{arg, check, exit, nr, syscall};
 
 #[cfg(target_arch = "aarch64")]
 mod call {
@@ -24,6 +33,11 @@ mod call {
     ];
     pub const MEMORY: &[usize] = &[215, 226, 233]; // munmap, mprotect, madvise
     pub const DUP3: usize = 24;
+    pub const RT_SIGACTION: usize = 134;
+    /// kill, tkill, tgkill, rt_sigqueueinfo, rt_tgsigqueueinfo,
+    /// pidfd_send_signal, and the argument that is the signal.
+    pub const SEND: &[(usize, usize)] =
+        &[(129, 1), (130, 1), (131, 2), (138, 1), (240, 2), (424, 1)];
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -41,7 +55,63 @@ mod call {
     ];
     pub const MEMORY: &[usize] = &[11, 10, 28]; // munmap, mprotect, madvise
     pub const DUP3: usize = 292;
+    pub const RT_SIGACTION: usize = 13;
+    /// kill, tkill, tgkill, rt_sigqueueinfo, rt_tgsigqueueinfo,
+    /// pidfd_send_signal, and the argument that is the signal.
+    pub const SEND: &[(usize, usize)] =
+        &[(62, 1), (200, 1), (234, 2), (129, 1), (297, 2), (424, 1)];
 }
+
+// The handlers' return: x86_64 takes it from `sa_restorer`.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".globl fuzz_restorer",
+    "fuzz_restorer:",
+    "mov eax, 15",
+    "syscall"
+);
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    fn fuzz_restorer();
+}
+
+/// Signals the handlers took.
+static HANDLED: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn on_signal(_: i32) {
+    HANDLED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A handler for every signal a cell may catch.
+fn install_handlers() {
+    #[cfg(target_arch = "x86_64")]
+    const SA_RESTORER: usize = 0x0400_0000;
+    for sig in 1..=64 {
+        if sig == SIGKILL || sig == SIGSTOP {
+            continue;
+        }
+        // `struct sigaction` as the kernel takes it: handler, flags,
+        // restorer and mask.
+        #[cfg(target_arch = "x86_64")]
+        let action = [
+            on_signal as *const () as usize,
+            SA_RESTORER,
+            fuzz_restorer as *const () as usize,
+            0,
+        ];
+        #[cfg(target_arch = "aarch64")]
+        let action = [on_signal as *const () as usize, 0, 0, 0];
+        let r = syscall(
+            call::RT_SIGACTION,
+            [sig, action.as_ptr() as usize, 0, 8, 0, 0],
+        );
+        check(r == 0, "rt_sigaction");
+    }
+}
+
+const SIGKILL: usize = 9;
+const SIGSTOP: usize = 19;
+const SIGUSR1: usize = 10;
 
 /// Where the program keeps standard output for its last line.
 const OUT: usize = 1023;
@@ -95,6 +165,11 @@ fn main() -> i32 {
     let scratch = syscall(nr::MMAP, [0, SCRATCH_LEN, 3, 0x22, usize::MAX, 0]);
     check(scratch > 0, "mmap");
     let scratch = scratch as usize;
+    let handlers = arg(1) == Some(b"handlers");
+    if handlers {
+        install_handlers();
+    }
+    let me = syscall(nr::GETPID, [0; 6]) as usize;
     let mut rng = Rng(0x0005_eed0_fa11_ce11);
     for _ in 0..CALLS {
         let number = match rng.below(10) {
@@ -102,7 +177,11 @@ fn main() -> i32 {
             1 => 1024 + rng.below(100_000) as usize,
             _ => rng.below(460) as usize,
         };
-        if call::ENDS_OR_SLEEPS.contains(&number) {
+        let send = call::SEND.iter().find(|(n, _)| *n == number);
+        let sends = handlers && send.is_some();
+        if (call::ENDS_OR_SLEEPS.contains(&number) && !sends)
+            || (handlers && number == call::RT_SIGACTION)
+        {
             continue;
         }
         let mut a = [0usize; 6];
@@ -117,11 +196,26 @@ fn main() -> i32 {
             a[0] = scratch;
             a[1] = a[1].min(SCRATCH_LEN);
         }
+        // A signal that no handler takes becomes one that a handler does.
+        if let Some(&(_, at)) = send.filter(|_| handlers) {
+            if [SIGKILL, SIGSTOP].contains(&(a[at] as u32 as usize)) {
+                a[at] = SIGUSR1;
+            }
+            if rng.below(2) == 0 {
+                a[0] = me;
+                if at == 2 {
+                    a[1] = me; // tgkill, rt_tgsigqueueinfo: process, thread
+                }
+            }
+        }
         let r = syscall(number, a);
         if r < -4095 {
             say(b"FAIL result is neither a value nor an errno\n");
             exit(1);
         }
+    }
+    if handlers {
+        check(HANDLED.load(Ordering::Relaxed) > 0, "a handler ran");
     }
     say(b"fuzz ok\n");
     0

@@ -130,10 +130,18 @@ pub(super) fn run_slice(
     now: u64,
     share: bool,
 ) {
-    if live.parked.is_some() && !park::unpark(&mut live) {
-        // Its tables do not fit: it ends as a fault on memory would.
-        give_back(shared, cpu, live, Back::End(Ending::Fault));
-        return;
+    if live.parked.is_some() {
+        match park::unpark(&mut live) {
+            // Its tables do not fit: it ends as a fault on memory would.
+            park::Unparked::Refused => {
+                give_back(shared, cpu, live, Back::End(Ending::Fault));
+                return;
+            }
+            park::Unparked::Kept => {
+                signals::post_kept(&mut live);
+            }
+            park::Unparked::Back => {}
+        }
     }
     if share && live.cell.threads.len() > 1 {
         start_gang(shared, cpu, live, false);
@@ -144,6 +152,7 @@ pub(super) fn run_slice(
         return;
     }
     live.cpus |= 1 << cpu;
+    live.cell.ran = true;
     // The slice's CPU time, for a cell with a CPU quota: its start now, its
     // end added in `check_cpu_quota`, so nothing stays in a register across
     // the slice (design D2 of `add-cell-quotas`).
@@ -168,10 +177,22 @@ pub(super) fn run_slice(
         // Signals the thread can take, before its code runs (design D4 of
         // `add-signals`): at its turn, after a call that made one
         // deliverable, and at a timer interrupt.
-        if live.cell.signals.is_some()
-            && let Some(sig) = signals::deliver(&mut live, None, key)
-        {
-            break 'thread signaled(sig);
+        // An armed timer makes the record. Only a due timer brings a turn to
+        // a thread that waits: it fires, and a thread it woke runs; with
+        // none, the cell goes back, its code not run (design D4).
+        if live.cell.signals.is_some() {
+            if live.cell.threads.current().wait != Wait::Ready {
+                let none = fp_key(live.cell.id, 0);
+                signals::fire_timer(&mut live, None, none);
+                live.cell.threads.next(now_ns());
+                if live.cell.threads.current().wait == Wait::Ready {
+                    continue 'thread;
+                }
+                break 'thread Back::File;
+            }
+            if let Some(sig) = signals::deliver(&mut live, None, key) {
+                break 'thread signaled(sig);
+            }
         }
         fp_mine = fp_enter(key, live.cell.regs());
         loop {

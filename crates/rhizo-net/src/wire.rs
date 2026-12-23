@@ -99,6 +99,11 @@ pub(crate) struct Wire {
     closing: Vec<Closing>,
     /// [`TIMEOUT`], or shorter in tests.
     timeout: Duration,
+    /// Connections started since the last poll: their timeouts run from the
+    /// next one.
+    started: bool,
+    /// When the first of the connections still opening is given up.
+    opens_by: Option<Instant>,
 }
 
 /// A connection the cells are done with.
@@ -391,6 +396,8 @@ impl Net {
             places: 0,
             closing: Vec::new(),
             timeout: TIMEOUT,
+            started: false,
+            opens_by: None,
         };
         match config {
             WireConfig::Dhcp => wire.dhcp = Some(wire.sockets.add(dhcpv4::Socket::new())),
@@ -430,6 +437,44 @@ impl Net {
         self.wire.as_ref().map_or(0, sockets)
     }
 
+    /// Gives up the connections nobody answered for the timeout, which runs
+    /// from the first poll at or after their start. `smoltcp`'s own does
+    /// not say why it closed a connection, nor, when no machine has the
+    /// address, that it did: their cells would wait for ever.
+    fn give_up_opening(&mut self, now: Instant) {
+        let Some(wire) = self.wire.as_mut() else {
+            return;
+        };
+        (wire.started, wire.opens_by) = (false, None);
+        for s in self.sockets.iter_mut().flatten() {
+            let State::Wire {
+                handle,
+                until,
+                timed_out,
+                ..
+            } = &mut s.state
+            else {
+                continue;
+            };
+            let socket = wire.sockets.get_mut::<tcp::Socket>(*handle);
+            if !matches!(
+                socket.state(),
+                tcp::State::SynSent | tcp::State::SynReceived
+            ) {
+                continue;
+            }
+            let by = *until.get_or_insert(now + wire.timeout);
+            if now >= by {
+                socket.abort();
+                *timed_out = true;
+                self.changes += 1;
+                self.woken.append(&mut s.waiters);
+            } else {
+                wire.opens_by = Some(wire.opens_by.map_or(by, |b| b.min(by)));
+            }
+        }
+    }
+
     /// Moves frames between the card and `smoltcp` (at most
     /// [`POLL_FRAMES`] received), runs its timers and counts what changed.
     /// Returns when it wants to run again (nanoseconds from now; 0 when it
@@ -439,6 +484,10 @@ impl Net {
         let starved = self.refill(now_ns);
         let wire = self.wire.as_mut()?;
         let now = instant(now_ns);
+        if wire.started || wire.opens_by.is_some_and(|by| now >= by) {
+            self.give_up_opening(now);
+        }
+        let wire = self.wire.as_mut()?;
         let mut phy = Phy::new(link);
         let changed = wire.iface.poll(now, &mut phy, &mut wire.sockets);
         let more = phy.left == 0;
@@ -488,16 +537,18 @@ impl Net {
                 Some(Some((ip, prefix, router))) => {
                     wire.set_address(Some((ip, prefix)), router.map(|r| r.octets()));
                     self.changes += 1;
+                    self.reset_moved();
                 }
                 Some(None) => {
                     wire.set_address(None, None);
                     wire.dns = [None; 3];
                     self.changes += 1;
+                    self.reset_moved();
                 }
                 None => {}
             }
         }
-        // Datagrams from sources their socket's policy does not allow are
+        // Datagrams from sources their socket does not take are
         // dropped as they arrive, so they never show as readable.
         if changed == PollResult::SocketStateChanged && self.has_policies() {
             for h in 0..self.sockets.len() as Handle {
@@ -528,11 +579,10 @@ impl Net {
             .iface
             .poll_delay(now, &wire.sockets)
             .map(|d| d.total_micros() * 1000);
-        // A starved bucket is looked at again when it has a frame.
-        match (delay, starved) {
-            (Some(d), Some(s)) => Some(d.min(s)),
-            (d, s) => d.or(s),
-        }
+        // A starved bucket is looked at again when it has a frame, and a
+        // connection still opening when it is given up.
+        let opens = wire.opens_by.map(|by| (by - now).total_micros() * 1000);
+        [delay, starved, opens].into_iter().flatten().min()
     }
 
     /// Turns Nagle's algorithm off (`no_delay`) or on for wire socket `handle`.
@@ -573,9 +623,9 @@ impl Net {
         let Some(mine) = self.wire_addr() else {
             return Err(Error::NetUnreach);
         };
-        let local = match self.get(h)?.local {
-            Some(Addr::Inet { port, .. }) => port,
-            _ => self.ephemeral(h, Type::Stream)?,
+        let (local, unbound) = match self.get(h)?.local {
+            Some(Addr::Inet { ip, port }) => (port, ip == ANY),
+            _ => (self.ephemeral(h, Type::Stream)?, true),
         };
         let card = self.card_port()?;
         let domain = self.caller.map_or(0, |c| c.domain);
@@ -612,10 +662,15 @@ impl Net {
         s.state = State::Wire {
             handle,
             ever_open: false,
+            until: None,
+            timed_out: false,
             report: true,
             domain,
         };
-        s.refused = false;
+        (s.refused, s.unbound) = (None, unbound);
+        if let Some(wire) = self.wire.as_mut() {
+            wire.started = true;
+        }
         self.touch(h);
         Err(Error::InProgress)
     }
@@ -752,6 +807,36 @@ impl Net {
         }
     }
 
+    /// Resets socket `h`, on connection `handle`, and tells its waiters.
+    pub(crate) fn wire_reset(&mut self, h: Handle, handle: SocketHandle, net: u32, domain: u32) {
+        self.wire_abort(handle, net, domain);
+        if let Ok(s) = self.get_mut(h) {
+            s.state = State::Reset { pending: true };
+            s.refused = None;
+            s.eof = true;
+        }
+        self.touch(h);
+    }
+
+    /// Resets the connections made from an address the card no longer has:
+    /// `smoltcp` would close them at its next poll and tell nobody, and who
+    /// waits on them would wait for ever.
+    fn reset_moved(&mut self) {
+        let addr = self.wire_addr().map(|ip| IpAddress::Ipv4(v4(ip)));
+        for h in 0..self.sockets.len() as Handle {
+            let (Ok(s), Some(wire)) = (self.get(h), self.wire.as_ref()) else {
+                continue;
+            };
+            let State::Wire { handle, domain, .. } = s.state else {
+                continue;
+            };
+            let from = wire.sockets.get::<tcp::Socket>(handle).local_endpoint();
+            if from.is_some_and(|e| Some(e.addr) != addr) {
+                self.wire_reset(h, handle, s.net, domain);
+            }
+        }
+    }
+
     /// The cells are done with connection `handle`: it closes, and leaves
     /// `smoltcp` once closed or after [`LINGER`].
     pub(crate) fn wire_close(&mut self, handle: SocketHandle, net: u32, domain: u32) {
@@ -846,7 +931,8 @@ impl Net {
 
     /// Drops the datagrams waiting on `h`'s card port whose source its
     /// network may not hear from (design D7: no command and control by
-    /// UDP), up to the first it may.
+    /// UDP) or that is not the peer it is connected to, up to the first
+    /// other.
     pub(crate) fn drop_denied(&mut self, h: Handle) {
         let Some((udp, net)) = self.get(h).ok().and_then(|s| Some((s.udp?, s.net))) else {
             return;
@@ -859,7 +945,11 @@ impl Net {
                 return;
             };
             let (IpAddress::Ipv4(ip), port) = (meta.endpoint.addr, meta.endpoint.port);
-            if self.allows(net, Proto::Udp, ip.octets(), port) {
+            let from = endpoint(meta.endpoint);
+            let peer = self.get(h).ok().and_then(|s| s.remote.as_ref());
+            if peer.is_none_or(|only| *only == from)
+                && self.allows(net, Proto::Udp, ip.octets(), port)
+            {
                 return;
             }
             if let Some(wire) = self.wire.as_mut() {

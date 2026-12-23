@@ -4,17 +4,30 @@
 //! scoped to a subtree (`rhizo scope`). The host names cells by its own
 //! identifiers; the tree knows the kernel's.
 
-use super::{Body, Entry, Error, Outcome, Place, Server};
+use super::{Body, Entry, Error, Outcome, Place, Server, no_memory};
 use crate::audit::{self, Kind};
 use crate::cell::wire_egress;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use rhizo_cap::{self as cap, Actor, HOST, Label};
+use rhizo_control::part::{Names, PART_BYTES, Part, cell_row_max};
 use rhizo_control::{self as wire, CellInfo, Placement, Request, TreeInfo};
+
+/// New module children entered in the table with one pass over it.
+const ADOPTED: usize = 2048;
+
+// The largest row of a list fits a part.
+const _: () = {
+    use cap::limits::{LABEL_MAX, MODULE_ENTRIES_MAX, RULES_MAX};
+    assert!(cell_row_max(LABEL_MAX, RULES_MAX, MODULE_ENTRIES_MAX) <= PART_BYTES);
+};
 
 /// A tree refusal, for people.
 pub(super) fn tree_error(e: cap::Error) -> (Error, String) {
+    if e == cap::Error::TooComplex {
+        return too_complex();
+    }
     let (error, why) = match e {
         cap::Error::NotFound => (Error::NoCell, "no such cell in the tree"),
         cap::Error::Denied => (
@@ -50,8 +63,20 @@ pub(super) fn tree_error(e: cap::Error) -> (Error, String) {
         | cap::Error::Pipe
         | cap::Error::TooBig
         | cap::Error::TooManyRefs => (Error::Failed, "not a tree refusal"),
+        cap::Error::TooComplex => unreachable!("answered above"),
     };
     (error, String::from(why))
+}
+
+/// How the refusal of an exposure check past its bound begins.
+pub(super) const TOO_COMPLEX: &str = "exposure check too complex";
+
+/// An exposure check past its bound of work (design D10 of
+/// `park-idle-cells`): `Failed`, which the request's audit records as a
+/// tree denial.
+pub(super) fn too_complex() -> (Error, String) {
+    let why = format!("{TOO_COMPLEX}: past {} units", cap::CHECK_WORK_MAX);
+    (Error::Failed, why)
 }
 
 fn invalid(why: String) -> (Error, String) {
@@ -213,11 +238,7 @@ pub(super) fn spec_of(p: &Placement) -> Result<cap::Spec, (Error, String)> {
 impl Server {
     /// The kernel cell of host cell `id` in the tree.
     pub(super) fn node_of(&self, id: u32) -> Result<u32, (Error, String)> {
-        let e = self
-            .cells
-            .iter()
-            .find(|e| e.id == id)
-            .ok_or((Error::NoCell, String::new()))?;
+        let e = self.at(id).ok_or((Error::NoCell, String::new()))?;
         if matches!(e.place, Place::Ended(_)) {
             return Err((Error::NotRunning, String::from("the cell ended")));
         }
@@ -240,27 +261,102 @@ impl Server {
     /// Enters the module children the kernel made at their agents'
     /// requests (design D1 of `add-cell-modules`) in the table, each under
     /// the next identifier and named by its module, so that the host sees
-    /// and names them (`ps`, `module list`, approvals).
-    pub(super) fn adopt_modules(&mut self) {
-        let tree = self.host.tree();
-        let new: Vec<u32> = tree
-            .iter()
-            .filter(|n| n.is_module())
-            .map(|n| n.id())
-            .filter(|&c| self.host_id(c) == 0)
-            .collect();
-        if new.is_empty() {
-            return;
+    /// and names them (`ps`, `module list`, approvals). `false`: over
+    /// `most` were new, and some are left for another call. Refused when
+    /// memory cannot hold one more: they are left too.
+    pub(super) fn adopt_modules(&mut self, most: usize) -> Result<bool, Error> {
+        let (mut entered, mut batch) = (0, ADOPTED);
+        loop {
+            match self.adopt_batch(batch, entered < most) {
+                Ok(None) => return Ok(true),
+                Ok(Some(0)) => return Ok(false),
+                Ok(Some(n)) => entered += n,
+                Err(e) if batch == 1 => return Err(e),
+                Err(_) => batch /= 2,
+            }
         }
-        let table = self.host.module_table();
-        for cell in new {
-            let image = table
-                .iter()
-                .find(|m| m.children.contains(&cell))
-                .map_or_else(|| b"module".to_vec(), |m| m.name.clone());
-            let root = self.domain_of(cell);
+    }
+
+    /// Enters the next `most` new module children, all or none; `None`:
+    /// there are none. With `enter` not set, only says whether there are.
+    fn adopt_batch(&mut self, most: usize, enter: bool) -> Result<Option<usize>, Error> {
+        // The tree is in the order of the kernel's numbers, which only rise,
+        // and a cell enters it as a module child in the operation that drew
+        // its number, never later: those up to `adopted` were looked at.
+        let tree = self.host.tree();
+        let mut new = tree.modules_after(self.adopted, None).peekable();
+        if new.peek().is_none() {
+            return Ok(None);
+        }
+        if !enter {
+            return Ok(Some(0));
+        }
+        let mut batch = Vec::new();
+        for n in new.take(most) {
+            batch.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            batch.push((n, None));
+        }
+        let root = |cell| tree.root_of(cell).unwrap_or(0);
+        let mut names = Names::new(batch.iter().flat_map(|&(c, _)| [c, root(c)]))?;
+        self.name(&mut names);
+        self.cells
+            .try_reserve(batch.len())
+            .map_err(|_| Error::NoMemory)?;
+        // Their images' names, each a block of a label's size.
+        let mut room: Vec<u8> = Vec::new();
+        room.try_reserve_exact(2 * cap::limits::LABEL_MAX * batch.len())
+            .map_err(|_| Error::NoMemory)?;
+        drop(room);
+        self.host.modules_of(&mut batch);
+        let entered = batch.len();
+        for (cell, module) in batch {
+            self.adopted = cell;
+            if names.host(cell) != 0 {
+                continue;
+            }
+            let image = self.host.module_name(module).to_vec();
+            let above = self.host.tree().root_of(cell).unwrap_or(0);
+            let root = self.at(names.host(above)).map(|e| e.root);
             self.add(image, cell, root);
         }
+        Ok(Some(entered))
+    }
+
+    /// Module children not in the table, as memory had no room for them; of
+    /// the subtree of kernel cell `top` only, if given.
+    pub(super) fn left_out(&self, top: Option<u32>) -> u32 {
+        self.host.tree().modules_after(self.adopted, top).count() as u32
+    }
+
+    /// Finds the host's numbers of `names`, in one pass over the table.
+    pub(super) fn name(&self, names: &mut Names) {
+        for e in &self.cells {
+            if !matches!(e.place, Place::Ended(_)) {
+                names.found(e.cell, e.id);
+            }
+        }
+    }
+
+    /// `list`: every cell, or the part numbered from `from` on; of the
+    /// subtree of kernel cell `top` only, if given.
+    pub(super) fn list(&self, from: Option<u32>, top: Option<u32>) -> Outcome {
+        let mut part = Part::new(from);
+        let first = self.cells.partition_point(|e| e.id < from.unwrap_or(0));
+        for e in &self.cells[first..] {
+            let shown = top.is_none_or(|top| self.holds(top, e));
+            let heap = shown.then(|| self.row_heap(e));
+            if !part.offer(e.id, heap, || self.row(e)).map_err(no_memory)? {
+                break;
+            }
+        }
+        let trees = part.rows.iter().filter_map(|r| r.tree.as_ref());
+        let named = trees.flat_map(|t| [t.parent, t.root]);
+        let mut names = Names::new(named).map_err(no_memory)?;
+        self.name(&mut names);
+        for t in part.rows.iter_mut().filter_map(|r| r.tree.as_mut()) {
+            (t.parent, t.root) = (names.host(t.parent), names.host(t.root));
+        }
+        Ok(part.body(self.next, self.left_out(top)))
     }
 
     /// Where a placement puts a cell: its parent in the tree and its spec,
@@ -273,22 +369,12 @@ impl Server {
         Ok((parent, spec_of(p)?))
     }
 
-    /// The domain the row of kernel cell `cell` counts for, from the
-    /// nearest cell above it the host knows; `None` for a root.
+    /// The domain the row of kernel cell `cell` counts for, from that of
+    /// its root; `None` for a root.
     pub(super) fn domain_of(&self, cell: u32) -> Option<u32> {
-        let tree = self.host.tree();
-        let mut at = tree.get(cell)?.parent();
-        while at != HOST {
-            let above = self
-                .cells
-                .iter()
-                .find(|e| e.cell == at && !matches!(e.place, Place::Ended(_)));
-            if let Some(e) = above {
-                return Some(e.root);
-            }
-            at = tree.get(at)?.parent();
-        }
-        None
+        // Every cell of a tree counts for one domain, its root's.
+        let root = self.host.tree().root_of(cell).filter(|&r| r != cell)?;
+        self.at(self.host_id(root)).map(|e| e.root)
     }
 
     /// Whether a snapshot of `size` bytes may be loaded to wait for host
@@ -354,8 +440,24 @@ impl Server {
         }))
     }
 
-    /// The row of `e` in a list: its place in the tree, if it has one.
-    pub(super) fn row(&self, e: &Entry) -> CellInfo {
+    /// What the row of `e` holds on the heap.
+    fn row_heap(&self, e: &Entry) -> usize {
+        let node = self.host.tree().get(e.cell);
+        let placed = node.map_or(0, |n| {
+            let rules = match n.egress() {
+                cap::Egress::Rules(rules) => rules.len() * size_of::<wire::Rule>(),
+                _ => 0,
+            };
+            let entry = size_of::<wire::cell::Allow>() + 2 * cap::limits::LABEL_MAX;
+            let policy = size_of::<wire::cell::Modules>() + n.modules().entries().len() * entry;
+            n.label().as_bytes().len() + rules + policy
+        });
+        e.image.len() + placed
+    }
+
+    /// The row of `e` in a list: its place in the tree, if it has one, with
+    /// the kernel's identifiers of its parent and root.
+    fn row(&self, e: &Entry) -> CellInfo {
         let node = match e.place {
             Place::Ended(_) => None,
             _ => self.host.tree().get(e.cell),
@@ -365,16 +467,8 @@ impl Server {
             image: e.image.clone(),
             state: super::state_of(&e.place),
             tree: node.map(|n| TreeInfo {
-                parent: if n.is_root() {
-                    0
-                } else {
-                    self.host_id(n.parent())
-                },
-                root: self
-                    .host
-                    .tree()
-                    .root_of(n.id())
-                    .map_or(0, |r| self.host_id(r)),
+                parent: n.parent(),
+                root: self.host.tree().root_of(n.id()).unwrap_or(0),
                 label: n.label().as_bytes().to_vec(),
                 limits: wire_limits(n.limits()),
                 egress: wire_egress(n.egress()),
@@ -515,12 +609,20 @@ impl Server {
     /// loaded cell that waits for its place in the tree is where the parent
     /// it will take is (design D4 of `scoped-transfers`).
     fn inside(&self, root: u32, id: u32) -> bool {
-        if let Some(parent) = self.at(id).and_then(Entry::waits_for) {
+        self.at(id).is_some_and(|e| self.holds(root, e))
+    }
+
+    /// Whether `e` is `root` (a kernel cell) or below it, as
+    /// [`inside`](Self::inside).
+    fn holds(&self, root: u32, e: &Entry) -> bool {
+        if let Some(parent) = e.waits_for() {
             // Loaded before the cell, so never the cell itself.
             return self.inside(root, parent);
         }
-        self.node_of(id)
-            .is_ok_and(|c| c == root || self.host.tree().is_ancestor(root, c))
+        let tree = self.host.tree();
+        !matches!(e.place, Place::Ended(_))
+            && tree.get(e.cell).is_some()
+            && (e.cell == root || tree.is_ancestor(root, e.cell))
     }
 
     /// `request` from a client limited to host cell `root`'s subtree
@@ -557,6 +659,15 @@ impl Server {
             // Asked again as the load is executed, for the operator's words.
             let room = self.may_wait(placement.parent, *size, top);
             checked = room.map(|()| None);
+        }
+        // A scoped client never takes the operator's last places (design
+        // D4 of `end-watches`), asked once the cell is known inside.
+        if let (Ok(None), Request::Output(cell)) = (&checked, &request)
+            && self
+                .at(*cell)
+                .is_some_and(|e| e.watchers.len() >= super::SCOPED_WATCHERS)
+        {
+            checked = Err((Error::Invalid, String::from("too many watchers")));
         }
         match checked {
             Ok(None) => {
@@ -605,6 +716,10 @@ impl Server {
         };
         let inside = |s: &Self, cell: u32| s.inside(top, cell);
         let placed = |s: &Self, p: &Placement| p.parent != 0 && inside(s, p.parent);
+        let (from, request) = match request {
+            Request::From { from, request } => (Some(*from), &**request),
+            request => (None, request),
+        };
         // A cell promoted when its parent ends would leave the subtree, and
         // a client may end that parent; a copy has its source's policy.
         let leaves = match request {
@@ -629,15 +744,7 @@ impl Server {
             return out("a cell promoted at its parent's end");
         }
         match request {
-            Request::List => {
-                let rows = self
-                    .cells
-                    .iter()
-                    .filter(|e| self.inside(top, e.id))
-                    .map(|e| self.row(e))
-                    .collect();
-                return Ok(Some(Body::List(rows)));
-            }
+            Request::List => return self.list(from, Some(top)).map(Some),
             Request::Run(run) if !placed(self, &run.placement) => {
                 return out("the new cell's parent");
             }
@@ -666,6 +773,11 @@ impl Server {
                 if let Some((_, cell)) = bind.iter().find(|(_, c)| !inside(self, *c)) {
                     return out(&format!("cell {cell}"));
                 }
+            }
+            // The host's server ends its clients' watches, unscoped
+            // (design D1 of `end-watches`).
+            Request::Unwatch { .. } => {
+                return Err((Error::Denied, String::from("unwatch is the host's")));
             }
             Request::Grants(0) => return out("the whole grant table"),
             Request::Grants(cell) if !inside(self, *cell) => {

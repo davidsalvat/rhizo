@@ -54,7 +54,7 @@ fn a_budget_is_carved_from_the_owner_above() {
     t.set_net(3, None).unwrap();
     assert_eq!(t.own_net(1), Some(NET));
     t.set_net(3, net(256 << 10, 2)).unwrap();
-    t.end(3, &mut fresh()).unwrap();
+    t.end(3, 0, &mut fresh()).unwrap();
     assert_eq!(t.own_net(1), Some(NET));
     t.check().unwrap();
 }
@@ -91,12 +91,13 @@ fn moves_and_copies_fit_the_owner() {
     t.set_net(3, net(256 << 10, 2)).unwrap();
     // Cell 2's subtree takes 256 KiB/s: more than 10 holds.
     let before = t.clone();
-    let moved = t.reparent(2, 10, Actor::Host, &none, &mut fresh());
+    let moved = t.reparent(2, 10, Actor::Host, &none, 0, &mut fresh());
     assert_eq!(moved, Err(Error::Budget));
     assert_eq!(t, before);
     // Four copies of 3 take 1 MiB/s of its owner, 1: with 3 itself, more
     // than its 1 MiB/s (its limits have room for them).
-    t.reparent(3, 1, Actor::Host, &none, &mut fresh()).unwrap();
+    t.reparent(3, 1, Actor::Host, &none, 0, &mut fresh())
+        .unwrap();
     assert_eq!(
         t.add_copies(3, &[20, 21, 22, 23], &none, &mut |_, _, _| {}),
         Err(Error::Budget)
@@ -114,7 +115,7 @@ fn a_promotion_creates_no_budget() {
     t.set_net(3, net(256 << 10, 2)).unwrap();
     // Cell 2, which shares 1's budget, made a root at cell 1's request:
     // it keeps what was carved below it, and 1 loses that for good.
-    t.reparent(2, HOST, Actor::Cell(1), &none, &mut fresh())
+    t.reparent(2, HOST, Actor::Cell(1), &none, 0, &mut fresh())
         .unwrap();
     assert_eq!(t.net(2), net(256 << 10, 2));
     assert_eq!(t.own_net(2), net(0, 0));
@@ -137,7 +138,7 @@ fn a_promotion_when_the_parent_ends_creates_no_budget() {
     t.set_net(1, Some(NET)).unwrap();
     t.set_net(2, net(512 << 10, 4)).unwrap();
     t.set_net(3, net(128 << 10, 1)).unwrap();
-    t.end(2, &mut fresh()).unwrap();
+    t.end(2, 0, &mut fresh()).unwrap();
     assert!(t.get(3).unwrap().is_root());
     assert_eq!(t.net(3), net(128 << 10, 1));
     assert_eq!(t.net(1), net(896 << 10, 7), "1 lost what 3 kept");
@@ -154,7 +155,7 @@ fn extras_follow_their_cells() {
     assert_eq!(t.net(40), net(1 << 10, 1));
     assert_eq!(t.deadline(40, 100), Some((5, OnDeadline::Kill)));
     assert_eq!(t.net(2), None);
-    t.end(40, &mut fresh()).unwrap();
+    t.end(40, 0, &mut fresh()).unwrap();
     assert_eq!((t.net(40), t.deadline(40, 0)), (None, None));
     t.check().unwrap();
 }
@@ -285,4 +286,49 @@ fn suspend_instead_of_kill_widens() {
     t.set_deadline(2, Some((100, OnDeadline::Suspend)), 0, true)
         .unwrap();
     assert!(t.narrows(2, None, Some(Some((100, OnDeadline::Kill))), 0));
+}
+
+/// A cell promoted at a cell's request or at its parent's end keeps the
+/// least time left among its deadline and its former ancestors', with that
+/// one's action; one the host promotes keeps its own alone.
+#[test]
+fn promotion_keeps_the_deadline() {
+    let tree = || {
+        let mut t = family();
+        t.set_deadline(1, Some((300, OnDeadline::Kill)), 1_000, true)
+            .unwrap();
+        t.set_deadline(2, Some((900, OnDeadline::Suspend)), 1_000, true)
+            .unwrap();
+        t
+    };
+    let promote = |t: &mut Tree, by| {
+        t.reparent(3, HOST, by, &none, 1_100, &mut fresh()).unwrap();
+        t.check().unwrap();
+        t.deadline(3, 1_100)
+    };
+    let mut t = tree();
+    let root = Actor::Cell(1);
+    assert_eq!(promote(&mut t, root), Some((200, OnDeadline::Kill)));
+    assert_eq!(t.next_deadline(), Some(1_300), "it runs");
+    // Its own, stopped, is less and stays stopped.
+    let mut t = tree();
+    t.set_deadline(3, Some((50, OnDeadline::Suspend)), 0, false)
+        .unwrap();
+    assert_eq!(promote(&mut t, root), Some((50, OnDeadline::Suspend)));
+    assert_eq!(t.deadline(3, 9_999), Some((50, OnDeadline::Suspend)));
+    // An ancestor's stopped clock counts by the time it has left.
+    let mut t = tree();
+    t.pause(1, 1_050);
+    assert_eq!(promote(&mut t, root), Some((250, OnDeadline::Kill)));
+    let mut t = tree();
+    assert_eq!(promote(&mut t, Actor::Host), None);
+    // At the end of its parent, whose own deadline counts too.
+    let mut t = tree();
+    t.set_deadline(2, Some((100, OnDeadline::Suspend)), 1_000, true)
+        .unwrap();
+    t.set_on_parent_end(3, OnParentEnd::Promote, Actor::Host)
+        .unwrap();
+    assert_eq!(t.end(2, 1_060, &mut fresh()).unwrap().promoted, [3]);
+    assert_eq!(t.deadline(3, 1_060), Some((40, OnDeadline::Suspend)));
+    t.check().unwrap();
 }

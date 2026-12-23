@@ -50,3 +50,16 @@ slack.
 #### Scenario: One CPU answers for a period
 - **WHEN** a second CPU asks during a period another CPU answers for
 - **THEN** it keeps its own wake-up, or none, and any CPU that looks after the period's end reports
+
+### Requirement: Frames under report count as coming back
+An allocation of one frame, or a check of room, that finds frames short
+while another CPU has blocks under report SHALL wait for the device to
+use them, and SHALL be refused only if the device does not answer.
+
+#### Scenario: Short of frames during a report
+- **WHEN** another CPU holds blocks under report, and what is set aside for reserved cells grows past the frames left free
+- **THEN** an allocation for a cell, one of frames set aside, one for the page cache and a check of room each wait for the report and succeed
+
+#### Scenario: Served by the first round
+- **WHEN** a report gives its blocks back in rounds, the others still out, and the first round gives a waiting allocation room
+- **THEN** it succeeds before the report's last round

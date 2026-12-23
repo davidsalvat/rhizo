@@ -22,8 +22,10 @@ use rhizo_mm::paging::{EntryFormat, PageFlags, PageSize};
 use rhizo_net::Type;
 
 pub mod frame;
+mod timer;
 mod waits;
 
+pub(crate) use timer::{alarm, fire as fire_timer, getitimer, setitimer};
 pub(crate) use waits::{masked, pselect6, rt_sigtimedwait, sleep, suspend};
 
 /// `sa_flags` bits kept (design D3); others are dropped.
@@ -252,6 +254,7 @@ fn sigprocmask<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
         Some(new) if new != mask => match entry(&mut cell.signals, cx, tid) {
             Ok(t) => {
                 t.mask = new;
+                drop_ignored(cell, cx, tid);
                 0
             }
             Err(e) => e,
@@ -362,13 +365,13 @@ fn post<F, M, T, A: Frames, S: Services>(
     tid: u32,
     info: Info,
 ) -> Result<(), i64> {
-    let ignored = cell
-        .signals
-        .as_deref()
-        .map_or(Action::default(), |s| s.action(sig))
-        .ignores(sig);
-    if ignored && bit(sig) & UNBLOCKABLE == 0 {
-        return Ok(()); // dropped: no record for it
+    let dropped = match cell.signals.as_deref() {
+        Some(s) => s.drops(sig, tid),
+        // No record: no mask, every action the default.
+        None => Action::default().ignores(sig) && bit(sig) & UNBLOCKABLE == 0,
+    };
+    if dropped {
+        return Ok(()); // no record for it
     }
     let rt = signals::realtime(sig);
     if rt && !cx.store(Signals::QUEUED_BYTES) {
@@ -470,6 +473,10 @@ pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: S
 ) -> Delivered {
     let tid = cell.threads.current().tid;
     let mut done = Delivered::Nothing;
+    if cell.threads.alarm != u64::MAX {
+        timer::fire(cell, cx, arch);
+    }
+    drop_ignored(cell, cx, tid);
     loop {
         let Some(s) = cell.signals.as_deref_mut() else {
             return done;
@@ -647,6 +654,7 @@ pub(crate) fn rt_sigreturn<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
             Ok(t) => {
                 t.mask = restored.mask;
                 t.stack = stack;
+                drop_ignored(cell, cx, tid);
             }
             Err(_) => return Outcome::Signaled(SIGSEGV),
         }
@@ -897,6 +905,21 @@ pub(crate) fn tgkill<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Service
     sent(cell, cx, arch, result)
 }
 
+/// Drops the ignored signals pending that thread `tid` no longer blocks
+/// (see `Signals::drop_ignored`), the room of real-time ones given back.
+pub(super) fn drop_ignored<F, M, T, A: Frames, S>(
+    cell: &mut Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    tid: u32,
+) {
+    if let Some(s) = cell.signals.as_deref_mut() {
+        let n = s.drop_ignored(tid) as u64;
+        if n != 0 {
+            cx.frames.credit(n * Signals::QUEUED_BYTES);
+        }
+    }
+}
+
 /// A notice from another cell or the host (design D8): `sig` made pending
 /// on `cell` or its thread `tid`, its record charged to it, and the
 /// threads it interrupts woken (design D6). A signal for a thread the cell
@@ -914,6 +937,11 @@ pub(crate) fn notice<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Service
         waits::wake_waiters(cell, cx, arch);
     }
     cell.threads.iter().any(|t| t.wait == Wait::Ready)
+}
+
+/// See [`Abi::notice_wakes`](crate::Abi::notice_wakes).
+pub(crate) fn notice_wakes(cell: &Cell, n: &Notice) -> bool {
+    waits::wakes(cell, n)
 }
 
 #[cfg(test)]
@@ -1922,6 +1950,111 @@ mod tests {
             1 + signals::RT_QUEUED_MAX,
             "coalesced"
         );
+    }
+
+    /// A notice wakes a sleeping thread exactly when `notice_wakes` says
+    /// so, before it is posted: not ignored, not blocked (SIGKILL always),
+    /// and a blocked one a thread waits for in `sigtimedwait`.
+    #[test]
+    fn signals_notice_wakes_only_what_it_says() {
+        let notice = |w: &World, sig| Notice {
+            target: w.cell.id,
+            tid: 0,
+            sig,
+            domain: 0,
+            info: Info::default(),
+        };
+        let asleep = |blocked: u64| {
+            let (mut w, me, other) = two_threads(0);
+            w.poke(DATA, &blocked.to_le_bytes());
+            for t in [me, other] {
+                assert!(w.cell.threads.make_current(t));
+                assert_eq!(w.call(RT_SIGPROCMASK, &[0, DATA, 0, 8]).0, 0);
+            }
+            assert!(w.cell.threads.make_current(other));
+            w.poke(
+                DATA + 64,
+                &[10u64.to_le_bytes(), 0u64.to_le_bytes()].concat(),
+            );
+            assert_eq!(w.call(NANOSLEEP, &[DATA + 64, 0]).1, Outcome::Block);
+            assert!(w.cell.threads.make_current(me));
+            assert_eq!(w.call(NANOSLEEP, &[DATA + 64, 0]).1, Outcome::Block);
+            w
+        };
+        let usr2 = signals::bit(SIGUSR2);
+        for (blocked, sig, wakes) in [
+            (0, signals::SIGCHLD, false), // ignored by default
+            (usr2, SIGUSR2, false),
+            (usr2, SIGKILL, true),
+            (0, SIGUSR1, true), // its handler
+            (0, SIGUSR2, true), // ends the cell
+        ] {
+            let mut w = asleep(blocked);
+            let n = notice(&w, sig);
+            assert_eq!(notice_wakes(&w.cell, &n), wakes, "signal {sig}");
+            assert_eq!(w.notice(n), wakes, "signal {sig} posted");
+        }
+        // A blocked signal a thread waits for.
+        let mut w = asleep(usr2);
+        w.poke(DATA, &usr2.to_le_bytes());
+        w.poke(
+            DATA + 64,
+            &[10u64.to_le_bytes(), 0u64.to_le_bytes()].concat(),
+        );
+        assert_eq!(
+            w.call(RT_SIGTIMEDWAIT, &[DATA, DATA + 128, DATA + 64, 8]).1,
+            Outcome::Block
+        );
+        let n = notice(&w, SIGUSR2);
+        assert!(notice_wakes(&w.cell, &n));
+        assert!(w.notice(n));
+        // An ignored signal a thread waits for without blocking it: the
+        // post drops it.
+        let mut w = asleep(0);
+        w.poke(DATA, &signals::bit(signals::SIGCHLD).to_le_bytes());
+        assert_eq!(
+            w.call(RT_SIGTIMEDWAIT, &[DATA, DATA + 128, DATA + 64, 8]).1,
+            Outcome::Block
+        );
+        let n = notice(&w, signals::SIGCHLD);
+        assert!(!notice_wakes(&w.cell, &n), "dropped");
+        assert!(!w.notice(n), "dropped when posted");
+        // For a thread the cell does not have, with and without a record.
+        for record in [true, false] {
+            let (mut w, me, other) = if record {
+                two_threads(0)
+            } else {
+                let mut w = with_stack(Arch::Aarch64);
+                let me = w.cell.threads.current().tid;
+                let other = w.call(CLONE, &[0x0005_0f00, 0, 0, 0, 0]).0 as u32;
+                (w, me, other)
+            };
+            for t in [other, me] {
+                assert!(w.cell.threads.make_current(t));
+                if record {
+                    assert_eq!(w.call(RT_SIGPROCMASK, &[0, DATA, 0, 8]).0, 0);
+                }
+                w.poke(
+                    DATA + 64,
+                    &[10u64.to_le_bytes(), 0u64.to_le_bytes()].concat(),
+                );
+                assert_eq!(w.call(NANOSLEEP, &[DATA + 64, 0]).1, Outcome::Block);
+            }
+            assert_eq!(w.cell.signals.is_some(), record);
+            let n = Notice {
+                tid: 999,
+                ..notice(&w, SIGUSR2)
+            };
+            assert!(!notice_wakes(&w.cell, &n), "no thread 999, record {record}");
+            assert!(!w.notice(n), "dropped when posted, record {record}");
+            // The same to a thread it has wakes it.
+            let n = Notice {
+                tid: me,
+                ..notice(&w, SIGUSR2)
+            };
+            assert!(notice_wakes(&w.cell, &n), "thread {me}, record {record}");
+            assert!(w.notice(n), "woken when posted, record {record}");
+        }
     }
 
     #[test]

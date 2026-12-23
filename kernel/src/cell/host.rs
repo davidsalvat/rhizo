@@ -217,15 +217,16 @@ impl Host {
     }
 
     fn take(&mut self, id: u32, tables: bool) -> Option<(Box<Live>, Option<u64>)> {
+        let mut kept = false;
         let (running, idle) = self.locked(|s| {
             // A parked cell gets its tables back first; short of memory it
             // stays parked and the operation finds no live cell.
-            if tables
-                && s.sched
-                    .find_mut(id)
-                    .is_some_and(|l| l.parked.is_some() && !park::unpark(l))
-            {
-                return (Err(0), 0);
+            if tables && let Some(l) = s.sched.find_mut(id).filter(|l| l.parked.is_some()) {
+                match park::unpark(l) {
+                    park::Unparked::Refused => return (Err(0), 0),
+                    park::Unparked::Kept => kept = true,
+                    park::Unparked::Back => {}
+                }
             }
             let found = s.sched.remove(id);
             // This CPU works for the host now, not on the cells it left
@@ -242,6 +243,12 @@ impl Host {
         });
         wake_cpus(idle);
         match running {
+            // Notices kept for it while parked come first; a thread they
+            // wake runs as soon as it is filed again.
+            Ok((mut live, wake)) if kept => {
+                let runs = signals::post_kept(&mut live);
+                return Some((live, if runs { None } else { wake }));
+            }
             Ok(found) => return Some(found),
             Err(0) => {
                 self.collect(); // it may have just ended
@@ -533,7 +540,7 @@ impl Host {
         let fits = addr.is_multiple_of(8) && addr % FRAME_SIZE + 8 * words as u64 <= FRAME_SIZE;
         let at = self
             .with_live(id, |live| {
-                park::unpark(live).then_some(())?;
+                park::unpark_to_look(live).then_some(())?;
                 PageTable::<Format>::from_root(live.cell.root).translate(&DirectMap, addr)
             })
             .flatten()?;
@@ -634,7 +641,7 @@ impl Host {
         // after it ended is forgotten.
         let state = self.state();
         if !state.nudged.is_empty() {
-            let sched = &state.sched;
+            let sched = &mut state.sched;
             state.nudged.retain(|&id| sched.find(id).is_some());
         }
         self.collect();

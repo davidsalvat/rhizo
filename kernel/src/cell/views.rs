@@ -14,7 +14,9 @@
 //! volume's room is set aside from the owner's memory at its first share.
 //! Revoking a receiver's grant unmounts its view; the view ends, every
 //! receiver's with it, once no owner's grant is left (its owner ended, or
-//! the host revoked its grant).
+//! the host revoked its grant). An owner, one of the owner's copies among
+//! them, whose grant goes while it lives keeps the files, a copy of its own
+//! from then on (design D11, "as built").
 //!
 //! A volume on disk in use is a live view too (design D7 of `add-volumes`,
 //! module `volumes`): the host is its owner, so no grant on it is an
@@ -27,21 +29,26 @@
 
 use super::*;
 use rhizo_cap::{Actor, Ask, Error as CapError, Label, Object, Rights};
-use rhizo_fs::{Lock, Tables, Volume};
+use rhizo_fs::{Lock, Tables, Tree, Volume};
 use rhizo_snapshot::{HandleKind, Handles};
 
 /// A volume's lock: the kernel's spinlock across CPUs. A volume holds no
 /// view, so its lock is taken last and never twice (`rhizo_fs::Lock`).
-struct Spin(Global<Tables>);
+struct Spin(Global<Tree>);
 
 impl Lock for Spin {
     fn with(&self, f: &mut dyn FnMut(&mut Tables)) {
-        self.0.with(|t| f(t));
+        self.0.with(|t| f(t.tables()));
+    }
+
+    fn copy(&self) -> Option<Box<dyn Lock>> {
+        let tree = self.0.with(Tree::copy);
+        Some(Box::new(Spin(Global::new(tree))))
     }
 }
 
 fn spin(tree: Tables) -> Box<dyn Lock> {
-    Box::new(Spin(Global::new(tree)))
+    Box::new(Spin(Global::new(Tree::new(tree))))
 }
 
 /// A live view the kernel numbered: its volume, and the bytes of its
@@ -71,7 +78,7 @@ fn volume(v: u32) -> Option<Volume> {
 }
 
 /// Whether live view `v` is of a volume on disk.
-fn stored(v: u32) -> bool {
+pub(super) fn stored(v: u32) -> bool {
     VIEWS.with(|t| t.live.iter().any(|x| x.id == v && x.stored))
 }
 
@@ -222,7 +229,7 @@ impl Host {
             grants.grant(tree, net.channels(), Actor::Host, Object::View(v), ask)
         });
         if let Err(e) = made {
-            self.end_view(v, Some(owner));
+            self.views_gone(&[(v, owner, true)]);
             return Err(e);
         }
         Ok(v)
@@ -300,11 +307,17 @@ impl Host {
     /// holds any more ends, with every receiver's grant on it. The room of
     /// a view an owner lost goes back to that owner, if live.
     pub(super) fn views_gone(&mut self, gone: &[ViewGone]) {
+        let (mut open, mut last) = (Vec::new(), None);
         for &(v, holder, owner) in gone {
-            if !owner && let Some(volume) = volume(v) {
-                self.unmount(holder, &volume);
+            match volume(v) {
+                Some(volume) if owner => open.extend(self.keep_own(holder, &volume, &mut last)),
+                Some(volume) => self.unmount(holder, &volume),
+                None => {}
             }
         }
+        // What the owners had open there: closed once, after the last of
+        // them took its copy, or each would copy the tables again.
+        drop((open, last));
         let mut ended: Vec<(u32, Option<u32>)> = Vec::new();
         for &(v, holder, owner) in gone {
             if ended.iter().any(|e| e.0 == v) {
@@ -324,14 +337,37 @@ impl Host {
         }
     }
 
-    /// Live cell `holder` loses its mount of `volume`; calls of its threads
+    /// Live cell or template `holder`, an owner of `volume` with no grant on
+    /// it any more, has its own copy of it from now on; returns what it had
+    /// open there, to close, and `last` as [`Fs::keep_own`] does. `None` if
+    /// it is neither.
+    fn keep_own(
+        &mut self,
+        holder: u32,
+        volume: &Volume,
+        last: &mut Option<(Fs, Fs)>,
+    ) -> Option<rhizo_fs::Parked> {
+        let mut own = |fs: &mut Fs| fs.keep_own(volume, last).ok();
+        if let Some(open) = self.with_live(holder, |l| own(&mut l.fs)) {
+            return open;
+        }
+        let mut templates = self.templates.iter_mut();
+        own(&mut templates.find(|t| t.0.id == holder)?.1)
+    }
+
+    /// Live cell or template `holder` loses its mount of `volume`; calls of its threads
     /// that wait for the volume's disk end, or are made again.
     fn unmount(&mut self, holder: u32, volume: &Volume) {
         let woken = self.with_live(holder, |l| {
             l.fs.unmount_live(volume).is_ok() && l.disk_answered()
         });
         if woken.is_none() {
-            volumes::take_answered(holder); // it ended
+            volumes::take_answered(holder); // it ended, or is suspended
+            volumes::close_parked(holder, volume);
+            // Or is a template, whose copies start from its files.
+            if let Some((_, fs, _)) = self.templates.iter_mut().find(|t| t.0.id == holder) {
+                let _ = fs.unmount_live(volume);
+            }
         }
         if woken == Some(true) {
             self.rouse(holder);
@@ -395,13 +431,15 @@ impl Host {
             let Object::View(v) = x.object() else {
                 continue;
             };
-            let at = volumes
-                .iter()
-                .find(|w| w.0 == v)
-                .and_then(|w| fs.live_mount(&w.1));
-            if let Some(at) = at {
+            let volume = volumes.iter().find(|w| w.0 == v).map(|w| &w.1);
+            let at = volume.and_then(|w| fs.live_mount(w));
+            if let (Some(at), Some(volume)) = (at, volume) {
+                let stored = volume.stored();
                 out.handles.push(rhizo_snapshot::Handle {
-                    kind: HandleKind::View,
+                    kind: stored.map_or(HandleKind::View, |(id, commit)| HandleKind::Volume {
+                        id,
+                        commit,
+                    }),
                     rights: x.rights(),
                     label: x.label().clone(),
                     socket: Some(at as u32),
@@ -412,11 +450,11 @@ impl Host {
         }
     }
 
-    /// Resumed cell `id` (suspended as `origin`) with files `fs`: each live
-    /// view it holds whose record `records` names with its key is mounted
-    /// again where it was; a grant no record names is dropped. Called
-    /// under the sockets' lock, from [`handles_back`](Self::handles_back);
-    /// returns the grants dropped.
+    /// Cell `id` with files `fs`, resumed (suspended as `origin`) or a copy
+    /// of template `origin` with grants derived from its own: each live view
+    /// it holds whose record `records` names with the key of the grant
+    /// recorded is mounted again where it was; a grant no record names is
+    /// dropped. Called under the sockets' lock; returns the grants dropped.
     pub(super) fn views_back(
         net: &Net,
         grants: &mut rhizo_cap::Grants,
@@ -435,11 +473,17 @@ impl Host {
         let boot = net.boot();
         let mut dropped = Vec::new();
         for (g, v, rights, label) in held {
+            // Its own grant, or the template's it derives from: a cell
+            // holds one on a view at most.
+            let (of, rights) = grants
+                .held_by(origin)
+                .find(|(_, x)| x.object() == Object::View(v))
+                .map_or((g, rights), |(of, x)| (of, x.rights()));
             let at = records.iter().find(|r| {
-                r.kind == HandleKind::View
+                r.kind.is_view()
                     && r.rights == rights
                     && r.label == label
-                    && r.park == Some((boot, view_key(net, g, origin, rights)))
+                    && r.park == Some((boot, view_key(net, of, origin, rights)))
             });
             let volume = volumes.iter().find(|w| w.0 == v).map(|w| &w.1);
             let back = match (at.and_then(|r| r.socket), volume) {
@@ -453,11 +497,34 @@ impl Host {
         dropped
     }
 
+    /// Mounts in `live`, restored from `snapshot` of template `origin`, the
+    /// views it inherited ([`copy_handles`](Self::copy_handles)) where the
+    /// template has them, volumes on disk to read them.
+    pub(super) fn copy_views(&mut self, live: &mut Live, origin: u32, snapshot: &Snapshot) {
+        let volumes = all_volumes();
+        if volumes.is_empty() {
+            return;
+        }
+        let records = match snapshot.has_handles() {
+            true => snapshot.handles().handles,
+            false => Vec::new(),
+        };
+        let of = (origin, live.cell.id);
+        let dropped = self.with_handles(|net, _, grants| {
+            Self::views_back(net, grants, &volumes, of, &records, &mut live.fs)
+        });
+        live.fs.only_read_volumes();
+        if !dropped.is_empty() {
+            self.views_gone(&dropped);
+        }
+    }
+
     /// The bytes of `snapshot`, of a suspended cell or a template, with the
     /// live views it receives exported as snapshot views of their volumes
     /// as they are now, read-only where they were mounted, and no record
-    /// of a live view (`rhizo save --with-views`, design D11). The files
-    /// of a volume it owns are in its files either way. `None` if memory
+    /// of one (`rhizo save --with-views`, design D11). The files
+    /// of a volume it owns are in its files either way; a volume on disk
+    /// stays recorded, its contents out (design D8 of `add-volumes`). `None` if memory
     /// cannot hold it.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
@@ -475,7 +542,13 @@ impl Host {
         let mut handles = out.handles();
         let mut fs = out.files();
         let points = fs.detached();
-        fs.forget_detached();
+        let stored = |h: &rhizo_snapshot::Handle| {
+            let volume = matches!(h.kind, HandleKind::Volume { .. });
+            h.socket.filter(|_| volume).map(|at| at as usize)
+        };
+        let mut kept: Vec<usize> = handles.handles.iter().filter_map(stored).collect();
+        kept.sort_unstable();
+        fs.keep_detached(&kept);
         let volumes = all_volumes();
         let holder = snapshot.origin();
         // The volume each record names, if its grant is still held.
@@ -510,6 +583,12 @@ impl Host {
             fs.mount_snapshot(path, &view).ok()?;
         }
         handles.handles.retain(|h| h.kind != HandleKind::View);
+        for h in &mut handles.handles {
+            // Numbered among the mount points kept.
+            if let Some(at) = stored(h) {
+                h.socket = kept.binary_search(&at).ok().map(|at| at as u32);
+            }
+        }
         out.set_files(&fs);
         out.set_handles(&handles);
         Some(out.export(&DirectMap, crc))

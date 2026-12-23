@@ -819,6 +819,7 @@ fn measure_cells(
         shard: None,
         selfcheck: None,
         control: false,
+        broker: false,
         vsock: None,
     };
     let mut pt_frames = None;
@@ -857,6 +858,7 @@ fn measure_cells(
         let (mut accel_open, mut accel_token, mut accel_skipped) = (Vec::new(), Vec::new(), None);
         let (mut session_fork, mut kv_restore) = (Vec::new(), Vec::new());
         let (mut channel_rtt, mut handle_pass) = (Vec::new(), Vec::new());
+        let mut handle_pass_policed = Vec::new();
         let (mut revoke, mut grant) = (Vec::new(), Vec::new());
         let (mut py_cold, mut py_warm) = (Vec::new(), Vec::new());
         let (mut cpy_cold, mut cpy_warm) = (Vec::new(), Vec::new());
@@ -870,8 +872,9 @@ fn measure_cells(
         let (mut switch_domains, mut share_pct) = (Vec::new(), Vec::new());
         // Host operations on a cell among 4,000 grants (`rhizo-crowd`).
         let mut crowded: [Vec<f64>; 6] = Default::default();
-        let mut viewed: [Vec<f64>; 3] = Default::default();
+        let mut viewed: [Vec<f64>; 4] = Default::default();
         let mut child_spawn = Vec::new();
+        let mut exposure_check = Vec::new();
         let (mut syscall_kpti, mut switch_kpti, mut run_kpti) =
             (Vec::new(), Vec::new(), Vec::new());
         // The PMU's passes, where the guest has one (spec `profiling`).
@@ -977,6 +980,9 @@ fn measure_cells(
                         revoke.push(v as f64 / 1000.0);
                         grant.push(g as f64 / 1000.0);
                     }
+                    if let Some(p) = chan("handle_pass_policed_ns") {
+                        handle_pass_policed.push(p as f64 / 1000.0);
+                    }
                     match parse_wire_line(&out.output) {
                         Some(Ok((rtt, rules, budget))) => {
                             wire_rtt.push(rtt as f64 / 1000.0);
@@ -1053,6 +1059,9 @@ fn measure_cells(
                         if let Some(ns) = field("rhizo-view", key) {
                             v.push(ns as f64 / 1000.0);
                         }
+                    }
+                    if let Some(ns) = field("rhizo-exposure", "check_ns") {
+                        exposure_check.push(ns as f64 / 1000.0);
                     }
                     if let Some(ns) = field("rhizo-child", "spawn_ns") {
                         child_spawn.push(ns as f64 / 1000.0);
@@ -1154,7 +1163,7 @@ fn measure_cells(
             crowd_end,
             crowd_move,
         ] = &mut crowded;
-        let [view_grant, view_read, own_read] = &mut viewed;
+        let [view_grant, view_read, own_read, view_end] = &mut viewed;
         for (name, unit, values) in [
             ("cell.spawn_us", "us", &mut spawn),
             ("cell.run_us", "us", &mut run),
@@ -1192,12 +1201,19 @@ fn measure_cells(
             ("cell.tcp_resume_us", "us", &mut tcp_resume),
             ("cell.channel_rtt_us", "us", &mut channel_rtt),
             ("cell.handle_pass_us", "us", &mut handle_pass),
+            (
+                "cell.handle_pass_policed_us",
+                "us",
+                &mut handle_pass_policed,
+            ),
             ("cell.revoke_us", "us", &mut revoke),
             ("cell.grant_us", "us", &mut grant),
             ("cell.view_grant_us", "us", view_grant),
             ("cell.view_read_us", "us", view_read),
+            ("cell.view_end_us", "us", view_end),
             ("cell.own_read_us", "us", own_read),
             ("cell.child_spawn_us", "us", &mut child_spawn),
+            ("cell.exposure_check_us", "us", &mut exposure_check),
             ("net.tcp_rtt_us", "us", &mut wire_rtt),
             ("net.tcp_rtt_rules_us", "us", &mut wire_rtt_rules),
             ("net.tcp_rtt_budget_us", "us", &mut wire_rtt_budget),
@@ -1243,7 +1259,7 @@ fn measure_cells(
             ),
         ] {
             if values.is_empty() && name == "net.tcp_rtt_us" {
-                let why = match crate::hostnet::for_vmm(vmm) {
+                let why = match crate::hostnet::for_vmm(vmm, crate::hostnet::Servers::Tests) {
                     crate::hostnet::Network::None(why) => why,
                     _ => wire_skipped
                         .clone()
@@ -1464,6 +1480,7 @@ fn measure_runtime(
         shard: None,
         selfcheck: None,
         control: false,
+        broker: false,
         vsock: None,
     };
     for &vmm in &opts.vmms {
@@ -2039,6 +2056,7 @@ fn sample(vmm: Vmm, guest: &Guest, runs: usize, accel: Accel) -> Result<Samples>
         shard: None,
         selfcheck: None,
         control: false,
+        broker: false,
         vsock: None,
     };
     let mut samples = Samples {
@@ -2182,8 +2200,9 @@ const CROWD_KEYS: [&str; 6] = [
 
 /// The fields of the `rhizo-view` line: a snapshot view granted, and 1 MiB
 /// read through a live view and from a cell's own files (task 3.5 of
-/// `add-cell-hierarchy`).
-const VIEW_KEYS: [&str; 3] = ["grant_ns", "read_ns", "own_read_ns"];
+/// `add-cell-hierarchy`); the grant of a view's owner with forks revoked
+/// (change `keep-owned-copies`).
+const VIEW_KEYS: [&str; 4] = ["grant_ns", "read_ns", "own_read_ns", "end_ns"];
 
 /// Memory of the cell benchmark VM, in MiB.
 pub(crate) const CELL_BENCH_MEMORY_MIB: u32 = 256;

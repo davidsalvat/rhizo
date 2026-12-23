@@ -43,6 +43,11 @@ impl PageFlags {
     /// the entry that [`EntryFormat::leaf`] sets, read back with
     /// [`EntryFormat::is_clean`]; callers pass it without `WRITABLE`.
     pub const CLEAN: Self = Self(1 << 6);
+    /// Not writable, and unchanged since a tracked save (change
+    /// `smaller-diffs`, design D2): a software bit of the entry that
+    /// [`EntryFormat::leaf`] sets, read back with [`EntryFormat::is_kept`].
+    /// Unlike `CLEAN`, a write to such a page is still refused.
+    pub const KEPT: Self = Self(1 << 7);
 
     /// Read-only, executable, kernel-only, normal memory.
     pub const fn empty() -> Self {
@@ -155,6 +160,42 @@ pub trait EntryFormat {
     /// A leaf entry with the clean mark set or cleared (a bit the hardware
     /// ignores).
     fn with_clean(entry: u64, clean: bool) -> u64;
+    /// Whether a leaf entry carries the kept mark ([`PageFlags::KEPT`]).
+    /// Not in [`flags`](Self::flags): only capture looks for it.
+    fn is_kept(entry: u64) -> bool;
+}
+
+/// The software marks of a leaf: write-or-execute, clean and kept.
+const MARKS: PageFlags =
+    PageFlags(PageFlags::WRITE_OR_EXEC.0 | PageFlags::CLEAN.0 | PageFlags::KEPT.0);
+
+/// The bits of an entry, `wx`, `clean` and `kept` in one architecture's
+/// encoding, for the marks among `flags`.
+#[cold]
+#[inline(never)]
+fn marks(flags: PageFlags, wx: u64, clean: u64, kept: u64) -> u64 {
+    let mut e = 0;
+    if flags.contains(PageFlags::WRITE_OR_EXEC) {
+        e |= wx;
+    }
+    if flags.contains(PageFlags::CLEAN) {
+        e |= clean;
+    }
+    if flags.contains(PageFlags::KEPT) {
+        e |= kept;
+    }
+    e
+}
+
+/// The bits of an x86_64 leaf for its device flag and marks.
+#[cold]
+#[inline(never)]
+fn rare_x86(flags: PageFlags) -> u64 {
+    let mut e = marks(flags, x86::WX, x86::CLEAN, x86::KEPT);
+    if flags.contains(PageFlags::DEVICE) {
+        e |= x86::WRITE_THROUGH | x86::CACHE_DISABLE;
+    }
+    e
 }
 
 /// x86_64 4-level paging entries.
@@ -175,6 +216,10 @@ mod x86 {
     pub const WX: u64 = 1 << 10;
     /// Available to software: the clean mark (change `diff-save`).
     pub const CLEAN: u64 = 1 << 11;
+    /// Ignored by the hardware in a leaf: the kept mark (change
+    /// `smaller-diffs`). Bits 52 to 58 of a table entry above a last-level
+    /// table count copies (`cow-small-pages`), never of a leaf.
+    pub const KEPT: u64 = 1 << 52;
     pub const ADDR: u64 = 0x000f_ffff_ffff_f000;
 }
 
@@ -185,27 +230,19 @@ impl EntryFormat for X86_64 {
     }
 
     fn leaf(phys: u64, size: PageSize, flags: PageFlags) -> u64 {
-        let mut e = phys | x86::PRESENT;
-        if flags.contains(PageFlags::WRITABLE) {
-            e |= x86::WRITABLE;
-        }
-        if flags.contains(PageFlags::USER) {
-            e |= x86::USER;
-        }
-        if flags.contains(PageFlags::NO_EXECUTE) {
-            e |= x86::NO_EXECUTE;
-        }
-        if flags.contains(PageFlags::DEVICE) {
-            e |= x86::WRITE_THROUGH | x86::CACHE_DISABLE;
-        }
+        // Every page a resume maps comes through here: writable and user
+        // are moved in place by one shift (`PageFlags` bits 0 and 1 are
+        // entry bits 1 and 2), no-execute by another (bit 2 to 63), and
+        // the rare flags (device memory, the marks) take one test.
+        const _: () = assert!(x86::WRITABLE == 1 << 1 && x86::USER == 1 << 2);
+        const _: () = assert!(x86::NO_EXECUTE == 1 << 63 && PageFlags::NO_EXECUTE.0 == 1 << 2);
+        let f = u64::from(flags.0);
+        let mut e = phys | x86::PRESENT | (f & 3) << 1 | (f >> 2 & 1) << 63;
         if size != PageSize::Small {
             e |= x86::HUGE;
         }
-        if flags.contains(PageFlags::WRITE_OR_EXEC) {
-            e |= x86::WX;
-        }
-        if flags.contains(PageFlags::CLEAN) {
-            e |= x86::CLEAN;
+        if flags.0 & (MARKS.0 | PageFlags::DEVICE.0) != 0 {
+            e |= rare_x86(flags);
         }
         e
     }
@@ -292,6 +329,10 @@ impl EntryFormat for X86_64 {
             entry & !x86::CLEAN
         }
     }
+
+    fn is_kept(entry: u64) -> bool {
+        entry & x86::KEPT != 0
+    }
 }
 
 /// AArch64 stage-1 translation entries (4 KiB granule, 48-bit VA).
@@ -326,6 +367,9 @@ mod a64 {
     /// Reserved for software in leaf descriptors: the clean mark (change
     /// `diff-save`).
     pub const CLEAN: u64 = 1 << 57;
+    /// Reserved for software in leaf descriptors: the kept mark (change
+    /// `smaller-diffs`).
+    pub const KEPT: u64 = 1 << 58;
     /// Table descriptors: `APTable[1]`, no writes at the levels below.
     pub const AP_TABLE_READ_ONLY: u64 = 1 << 62;
     pub const ADDR: u64 = 0x0000_ffff_ffff_f000;
@@ -363,11 +407,10 @@ impl EntryFormat for Aarch64 {
                 e |= a64::PXN;
             }
         }
-        if flags.contains(PageFlags::WRITE_OR_EXEC) {
-            e |= a64::WX;
-        }
-        if flags.contains(PageFlags::CLEAN) {
-            e |= a64::CLEAN;
+        // The marks are rare: one test on the common path (every page a
+        // resume maps), and each set apart.
+        if flags.0 & MARKS.0 != 0 {
+            e |= marks(flags, a64::WX, a64::CLEAN, a64::KEPT);
         }
         e
     }
@@ -462,6 +505,10 @@ impl EntryFormat for Aarch64 {
         } else {
             entry & !a64::CLEAN
         }
+    }
+
+    fn is_kept(entry: u64) -> bool {
+        entry & a64::KEPT != 0
     }
 }
 
@@ -703,7 +750,9 @@ impl<F: EntryFormat> PageTable<F> {
 
     /// [`for_each_lower_leaf`](Self::for_each_lower_leaf), but with
     /// `marks`, a clean page (change `diff-save`, design D1) is reported as
-    /// its cell sees it: writable, with [`PageFlags::CLEAN`]. Only a cell
+    /// its cell sees it: writable, with [`PageFlags::CLEAN`]; and a kept one
+    /// (change `smaller-diffs`, design D2) with its own flags and `CLEAN`,
+    /// unchanged since the save as a clean page is. Only a cell
     /// saved with tracking has clean pages: any other walk skips the test.
     pub fn for_each_lower_leaf_marked(
         &self,
@@ -744,9 +793,12 @@ impl<F: EntryFormat> PageTable<F> {
                     let virt = base + (i << (12 + 9 * level));
                     if F::is_leaf(entry, level) {
                         let size = PageSize::from_leaf_level(level);
-                        let flags = match MARKS && F::is_clean(entry) {
-                            true => F::flags(entry) | PageFlags::WRITABLE | PageFlags::CLEAN,
-                            false => F::flags(entry),
+                        let flags = match MARKS {
+                            true if F::is_clean(entry) => {
+                                F::flags(entry) | PageFlags::WRITABLE | PageFlags::CLEAN
+                            }
+                            true if F::is_kept(entry) => F::flags(entry) | PageFlags::CLEAN,
+                            _ => F::flags(entry),
                         };
                         f(virt, F::address(entry) & !(size.bytes() - 1), size, flags);
                     } else {
@@ -886,8 +938,8 @@ mod tests {
         fn free(&mut self, phys: u64, size: PageSize) {
             self.0.push((phys, size));
         }
-        fn share(&mut self, _: u64) {}
-        fn is_shared(&self, _: u64) -> bool {
+        fn share(&mut self, _: u64, _: PageSize) {}
+        fn is_shared(&self, _: u64, _: PageSize) -> bool {
             false
         }
     }
@@ -1466,6 +1518,109 @@ mod tests {
         assert!(!X86_64::is_clean(cow));
         let cow = Aarch64::with_cow(Aarch64::leaf(0, PageSize::Small, read_only), true);
         assert!(!Aarch64::is_clean(cow));
+    }
+
+    /// The kept mark (change `smaller-diffs`) is a bit the hardware leaves
+    /// to software in a leaf (x86_64 bit 52, above the address; AArch64
+    /// bit 58, the last one reserved for software), changes no permission
+    /// or address, and is not the clean mark.
+    #[test]
+    fn kept_bit_in_both_encodings() {
+        let read_only = PageFlags::USER | PageFlags::NO_EXECUTE;
+        let kept = read_only | PageFlags::KEPT;
+        for size in [PageSize::Small, PageSize::Large] {
+            let x = X86_64::leaf(0x20_0000, size, kept);
+            assert_eq!(x, X86_64::leaf(0x20_0000, size, read_only) | 1 << 52);
+            let a = Aarch64::leaf(0x20_0000, size, kept);
+            assert_eq!(a, Aarch64::leaf(0x20_0000, size, read_only) | 1 << 58);
+            assert!(X86_64::is_kept(x) && Aarch64::is_kept(a));
+            assert!(!X86_64::is_clean(x) && !Aarch64::is_clean(a));
+            assert_eq!(
+                (X86_64::flags(x), X86_64::address(x)),
+                (read_only, 0x20_0000)
+            );
+            assert_eq!(
+                (Aarch64::flags(a), Aarch64::address(a)),
+                (read_only, 0x20_0000)
+            );
+            assert!(X86_64::is_kept(X86_64::with_address(x, 0x40_0000)));
+            assert!(Aarch64::is_kept(Aarch64::with_address(a, 0x40_0000)));
+        }
+        let clean = X86_64::leaf(0, PageSize::Small, read_only | PageFlags::CLEAN);
+        assert!(!X86_64::is_kept(clean));
+        let clean = Aarch64::leaf(0, PageSize::Small, read_only | PageFlags::CLEAN);
+        assert!(!Aarch64::is_kept(clean));
+    }
+
+    /// Every combination of writable, user, no-execute, device and the
+    /// three marks, at each size, against the bits written out by hand:
+    /// `leaf` sets some of them by shifts, which would fail silently.
+    #[test]
+    fn every_leaf_bit_in_both_encodings() {
+        use PageFlags as F;
+        let named = [
+            F::WRITABLE,
+            F::USER,
+            F::NO_EXECUTE,
+            F::DEVICE,
+            F::WRITE_OR_EXEC,
+            F::CLEAN,
+            F::KEPT,
+        ];
+        for set in 0..1u32 << named.len() {
+            let has = |i: usize| set & 1 << i != 0;
+            let flags = (0..named.len())
+                .filter(|&i| has(i))
+                .fold(F::empty(), |f, i| f | named[i]);
+            for size in [PageSize::Small, PageSize::Large, PageSize::Huge] {
+                let phys = 0x4000_0000;
+                let large = size != PageSize::Small;
+                let mut x = phys | 1;
+                for (i, bit) in [(0, 1), (1, 2), (2, 63), (4, 10), (5, 11), (6, 52)] {
+                    if has(i) {
+                        x |= 1 << bit;
+                    }
+                }
+                if has(3) {
+                    x |= 1 << 3 | 1 << 4;
+                }
+                if large {
+                    x |= 1 << 7;
+                }
+                assert_eq!(
+                    X86_64::leaf(phys, size, flags),
+                    x,
+                    "x86_64 {flags:?} {size:?}"
+                );
+                let mut a = phys | 1 | 1 << 10;
+                if !large {
+                    a |= 1 << 1;
+                }
+                a |= match has(3) {
+                    true => 1 << 2,
+                    false => 0b11 << 8,
+                };
+                if !has(0) {
+                    a |= 1 << 7;
+                }
+                // User: EL0, not global, never kernel-executable; else
+                // never EL0-executable. No-execute: the other one too.
+                a |= match (has(1), has(2)) {
+                    (true, nx) => 1 << 6 | 1 << 11 | 1 << 53 | (nx as u64) << 54,
+                    (false, nx) => 1 << 54 | (nx as u64) << 53,
+                };
+                for (i, bit) in [(4, 56), (5, 57), (6, 58)] {
+                    if has(i) {
+                        a |= 1 << bit;
+                    }
+                }
+                assert_eq!(
+                    Aarch64::leaf(phys, size, flags),
+                    a,
+                    "aarch64 {flags:?} {size:?}"
+                );
+            }
+        }
     }
 
     #[test]

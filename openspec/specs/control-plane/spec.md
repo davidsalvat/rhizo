@@ -668,3 +668,190 @@ The kernel SHALL end a `save` or a `load` that moves less than 1 MiB in
 #### Scenario: One byte at a time
 - **WHEN** the host's end of a `load` sends one byte every 9 s
 - **THEN** the load is refused within 20 s and the next request is served
+
+### Requirement: Promotion under a scope
+The kernel SHALL count as moved out of the subtree, and refuse to a scoped
+client, a new cell that would be promoted when its parent ends. A cell to
+which the operator or another cell gave that policy SHALL still be promoted
+when a scoped client ends its parent.
+
+#### Scenario: A cell that would leave at its parent's end
+- **WHEN** a client scoped to cell 3 asks for a cell under cell 3 with the policy `promote`, by `run`, `load` or `fork`, or forks a running cell that has it
+- **THEN** each is refused as denied, and no cell is made
+
+#### Scenario: The operator's promotion
+- **WHEN** the operator starts a cell with the policy `promote` in cell 3's subtree, and a client scoped to cell 3 ends its parent
+- **THEN** the cell runs on as a root
+
+### Requirement: Cells that wait for a parent
+The kernel SHALL refuse a `load` of a suspended cell under a parent, before
+any byte moves and with the figure passed, when the parent may have no
+children, when the cells waiting for it would be, with the new one, more
+than the children it may still have, or when their snapshots would together
+be larger than the memory it has free. What waits in the whole subtree of
+each ancestor with limits SHALL fit that ancestor's own limits too. A load
+being received SHALL count as waiting.
+
+#### Scenario: More cells than the parent may have
+- **WHEN** a scoped client loads idle cells under a parent with room for 2 more, and resumes none
+- **THEN** the third load is refused saying so, and after one of the two is killed another load succeeds
+
+#### Scenario: More memory than the parent has
+- **WHEN** a client loads under a parent a snapshot larger than the memory the parent has free
+- **THEN** the load is refused with both sizes, and the host's end of the transfer gets no connection
+
+#### Scenario: Load, start a child, load under the child
+- **WHEN** snapshots that fill a cell's memory limit wait for it, a child is then started under it with room of its own, and a snapshot is loaded under that child
+- **THEN** the load is refused with the ancestor's figure
+
+### Requirement: Rows of ended cells
+The control kernel SHALL keep the rows of at most 1,024 ended cells and
+4 MiB of their output. Past either, the domain with the most of it SHALL
+forget its cell that ended first, only after that cell's watchers got its
+last output and its end, and the host its audit record. A promoted cell
+SHALL count for the domain it came from.
+
+#### Scenario: Run and kill for ever
+- **WHEN** a client runs and kills an idle cell 1,100 times
+- **THEN** the list holds 1,024 ended cells, and the audit log has 1,100 ends
+
+#### Scenario: A quiet neighbour
+- **WHEN** a cell of one domain prints and ends, and a client in another domain then runs and kills 1,100 cells, some of them promoted to roots first
+- **THEN** the first cell is still listed with its exit status, and its output is still read
+
+### Requirement: Waiting cells and changes of their parent
+Cells already waiting for a parent SHALL stay when its room shrinks, their
+resume refused if they no longer fit, and SHALL be ended when it ends, also
+when its own parent's end ended it.
+
+#### Scenario: A parent narrowed
+- **WHEN** a cell waits for a parent whose limits are then lowered below what the cell asks for
+- **THEN** the cell is still listed, its resume is refused, and it still waits
+
+#### Scenario: A parent that ends
+- **WHEN** a cell waits for a parent, and the parent of that parent is killed
+- **THEN** `ps` shows the waiting cell killed, and the audit log has its end
+
+### Requirement: Watches end with their client
+A watch (an `output` request, or `run` and `fork` with `watch`) SHALL
+end when the client that made it is gone (a read of its connection
+gives 0 bytes or an error, its write side shut down included, or a write
+to it fails): the server of `rhizo up` SHALL send the kernel an
+`unwatch` naming it and its cells, unscoped, and the kernel SHALL stop
+sending output to it. Only the server SHALL send `unwatch`, refusing
+one from a client, and the kernel SHALL refuse a scoped one.
+
+#### Scenario: A scoped watch ends with its client
+- **WHEN** a scoped client's `attach` ends after the scope's root has ended or the cell has left the subtree
+- **THEN** its watch ends all the same
+
+#### Scenario: One copy per watch
+- **WHEN** the host attaches to a running cell and ends the `attach` ten times, then attaches again and the cell prints
+- **THEN** the kernel sends the cell's output once
+
+### Requirement: Output kept between watches
+Output the kernel sent to a watch whose client had gone, before its
+`unwatch` took effect and while no live watcher of the cell had it,
+SHALL go once to the next accepted `output` request on that cell, after
+its reply and before the kernel's kept output. Output written to a
+client before it went is that client's. The server SHALL hold at most
+1 MiB per cell and 16 MiB in all, and drop a forgotten cell's. A cell
+with no watcher SHALL keep its newest 1 MiB of output for the next one.
+
+#### Scenario: Output while nobody watches
+- **WHEN** an `attach` to a cell ends, then the cell prints a line and ends, then the host attaches again
+- **THEN** the second `attach` shows the line, then the cell's end
+
+#### Scenario: Two closed watches
+- **WHEN** two `attach`es to a cell end, then the cell prints a line, then the host attaches again
+- **THEN** the third `attach` shows the line once
+
+#### Scenario: A live watcher saw it
+- **WHEN** one `attach` to a cell is open and another has ended, the cell prints a line, then the open one ends and the host attaches again
+- **THEN** the last `attach` does not show the line
+
+#### Scenario: Output not written to a client that went
+- **WHEN** the server cannot write a line of a cell's output to an `attach` that has just ended, and no other `attach` of the cell is open
+- **THEN** the next `attach` shows the line, once
+
+#### Scenario: Output right after a detach
+- **WHEN** an `attach` ends and the next command, on another connection, makes the cell print at once
+- **THEN** the next `attach` shows the line, once
+
+### Requirement: Watchers per cell
+The kernel SHALL refuse, with the reason, a scoped `output` request on
+a cell that has 8 watchers or more, and an unscoped one on a cell that
+has 16 or more.
+
+#### Scenario: Too many watchers
+- **WHEN** a cell already has 16 watchers and another `output` request names it
+- **THEN** the kernel refuses it with the reason and keeps the other watches
+
+#### Scenario: A scoped client cannot lock the operator out
+- **WHEN** a scoped client has 8 watches open on a cell and asks for a 9th
+- **THEN** the kernel refuses it, and the operator's `attach` to the cell is accepted
+
+### Requirement: Lists in parts
+`list`, `grants` and `approvals` SHALL be answerable in parts: the rows
+numbered from a given one on, in rising order, at most 64 KiB of them, with
+how far the listing goes. Whatever the number of cells and what they hold,
+the host SHALL be able to list all of them. Over one listing a cell SHALL
+appear at most once, and one that is there from the first part to the last
+SHALL appear. A listing SHALL end even if cells keep starting.
+
+#### Scenario: More cells than one frame holds
+- **WHEN** a kernel holds cells whose rows together pass 1 MiB, and the operator runs `rhizo ps`
+- **THEN** it shows each of them once
+
+#### Scenario: Cells come and go between parts
+- **WHEN** a cell ends and another starts between two parts of a list
+- **THEN** every cell that lived through the listing is shown once, and neither of the two is shown twice
+
+#### Scenario: A scoped list
+- **WHEN** a client scoped to a cell lists in parts
+- **THEN** it gets the cells of that subtree only, in every part
+
+#### Scenario: A kernel of the version before
+- **WHEN** the host lists the cells of a kernel that does not know parts
+- **THEN** it asks for the whole list, as before
+
+### Requirement: Lists when memory is short
+When memory is short, the parts of a list SHALL be smaller. A part SHALL be
+refused only when memory cannot hold one row, and the kernel keeps running.
+Module children that memory has no room to enter in the kernel's table SHALL
+be counted in the list, and `rhizo ps` SHALL print that count.
+
+#### Scenario: Little memory left
+- **WHEN** cells have taken nearly all memory and the operator runs `rhizo ps`
+- **THEN** it shows every cell, in more parts, and the kernel keeps running
+
+#### Scenario: Module children without room
+- **WHEN** agents have started three module children since the last request, memory has no room to enter them, and the operator runs `rhizo ps`
+- **THEN** it lists the other cells, and says on standard error that 3 module children are not listed because the kernel is short of memory
+
+### Requirement: The tree shows every cell
+`rhizo ps --tree` SHALL print every cell the listing gave exactly once,
+also when a cell moved, or its parent ended, while the list was read.
+
+#### Scenario: Two cells swap places
+- **WHEN** the list was read while a parent and its child changed places, so that each names the other as its parent
+- **THEN** both are printed, once each
+
+### Requirement: Clients do not wait for each other
+The background server SHALL NOT wait for a client to read. It SHALL keep
+16 MiB that a client has not read. Past that, new output of cells SHALL be
+lost for that client only, which is told how many bytes. It closes the
+connection of a client that leaves 32 MiB of replies unread. Every request
+SHALL get a reply or an error while its connection is open.
+
+#### Scenario: A client stops reading
+- **WHEN** a client watches a cell that prints without end and stops reading
+- **THEN** other clients get their replies, and the audit log its records, as before
+
+#### Scenario: A slow client reads on
+- **WHEN** that client reads again, over 16 MiB behind
+- **THEN** it gets the output up to 16 MiB, how many bytes were lost after it, and then the cell's end
+
+#### Scenario: An unreadable reply
+- **WHEN** the server cannot read the kernel's reply to a request
+- **THEN** the client that sent the request gets an error

@@ -168,7 +168,10 @@ fn pci_card(alloc: &mut dyn FnMut() -> Option<u64>) -> Option<(String, Card)> {
             regs(regions.notify),
             regs(regions.device),
         ) {
-            (Ok(c), Ok(n), Ok(d)) => pci::Transport::new(c, n, regions.notify_multiplier, d),
+            (Ok(c), Ok(n), Ok(d)) => {
+                let (len, multiplier) = (regions.notify.1, regions.notify_multiplier);
+                pci::Transport::new(c, n, len, multiplier, d)
+            }
             (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => {
                 report(&e, device);
                 continue;

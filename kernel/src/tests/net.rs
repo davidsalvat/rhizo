@@ -21,6 +21,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(pipes_and_sockets_of_a_fork),
     ktest_case!(a_cell_reaches_the_host, 31),
     ktest_case!(a_silent_connection_outlasts_the_timeout_and_reconnects_at_once),
+    ktest_case!(a_connection_nobody_answers_times_out),
     ktest_case!(limits_hold_beside_connections_closed_later),
     ktest_case!(limits_hold_beside_connections_closed_before),
     ktest_case!(files_fill_a_limit_beside_closing_connections),
@@ -211,6 +212,7 @@ fn the_card_takes_only_memory_the_kernel_has() {
             .output(hog)
             .is_some_and(|o| o.ends_with(b"exhausted\n"))
         {
+            assert_eq!(host.finished(hog).map(|f| &f.output), None, "it ended");
             host.step();
         }
         assert_eq!(host.output(hog), Some(&b"reached 0\nexhausted\n"[..]));
@@ -430,10 +432,11 @@ fn only_the_cells_waiting_on_a_socket_wake() {
 /// After `prof::settle`, latencies count from the first moment no cell runs
 /// or waits for a CPU (design D6 of `add-socket-wait-queues`): a cell that
 /// yields 2,000 times once counting starts is not counted, the deadlines of
-/// cells started after it, which pass once they all sleep, are. Without
-/// it, every latency counts.
+/// cells started after it, which pass once they all sleep, are, and so is
+/// every time one of them is preempted, as on a busy host. Without it, every
+/// latency counts.
 fn latencies_count_from_the_first_idle_moment() {
-    use crate::prof;
+    use crate::prof::{self, Count};
     const SLEEPERS: u64 = 4;
     for settle in [false, true] {
         let mut host = Host::new();
@@ -452,9 +455,15 @@ fn latencies_count_from_the_first_idle_moment() {
             assert_eq!(ended(&host, id).0, Ending::Exit(0));
         }
         assert_eq!(report.wake.count(), SLEEPERS, "each deadline counts");
+        let requeued = report.count(Count::Requeued);
+        assert_eq!(
+            report.sched.count(),
+            SLEEPERS + requeued,
+            "only the woken cells, and those that yield or are preempted"
+        );
         if settle {
             assert!(report.settled_ns > 0, "a moment came when no cell ran");
-            assert_eq!(report.sched.count(), SLEEPERS, "only the woken cells");
+            assert!(requeued < 1000, "the yields do not count: {requeued}");
         } else {
             assert_eq!(report.settled_ns, 0);
             assert!(report.sched.count() > SLEEPERS + 1000, "the yields count");
@@ -744,6 +753,40 @@ fn a_cell_reaches_the_host() {
     assert!(host.set_egress(id, crate::wire::echo_egress()));
     host.run(|_| false);
     assert_eq!(ended(&host, id), (Ending::Exit(0), "pinged\n".into()));
+}
+
+/// Spec `networking`, "Nobody answers": a cell connects to an address of
+/// the card's network that no machine has, first without blocking and then
+/// blocking, and is told as on Linux after the timeout (shortened to 500 ms
+/// here); one blocked in `connect` can be killed. Not run without a card.
+fn a_connection_nobody_answers_times_out() {
+    let Some((ip, port)) = crate::wire::options().echo else {
+        arch::console::BootConsole.write_bytes(b"(no network card and echo server: not run) ");
+        return;
+    };
+    let mut host = Host::new();
+    assert!(
+        host.wire_address(10_000_000_000).is_some(),
+        "the card gets an address"
+    );
+    crate::cell::set_wire_timeout(500_000_000);
+    let nobody = endpoint(([ip[0], ip[1], ip[2], 77], port));
+    let start = |host: &mut Host| {
+        let id = spawn(host, "reach", &[b"silent", nobody.as_bytes()]);
+        assert!(host.set_egress(id, rhizo_net::Egress::Full));
+        id
+    };
+    let blocked = start(&mut host);
+    host.run(|h| h.output(blocked) == Some(b"timed out\nblocking\n"));
+    assert!(host.kill(blocked));
+    let told = start(&mut host);
+    host.run(|h| h.finished(told).is_some());
+    crate::cell::set_wire_timeout(20_000_000_000);
+    assert_eq!(
+        ended(&host, told),
+        (Ending::Exit(0), "timed out\nblocking\ntimed out\n".into())
+    );
+    assert_eq!(crate::cell::open_sockets(), 0);
 }
 
 /// A connection through the network card that stays silent for three

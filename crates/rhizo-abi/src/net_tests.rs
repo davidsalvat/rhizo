@@ -431,6 +431,31 @@ fn tcp_between_two_cells_shares_the_network() {
     assert_eq!(server.recv(s, 10), Ok(b"hello".to_vec()));
 }
 
+/// A connection the cell has no descriptor, socket or memory left for waits
+/// on: the next `accept` with room takes it, first come first served.
+#[test]
+fn a_connection_accept_has_no_room_for_waits() {
+    let mut w = World::new(Arch::Aarch64);
+    let l = w.tcp_listener(7100);
+    assert_eq!(w.call(FCNTL, &[l, 4, O_NONBLOCK]).0, 0);
+    let (a, _b) = (w.tcp_connect(7100), w.tcp_connect(7100));
+    assert_eq!(w.send(a, b"first"), 5);
+    let accept = |w: &mut World| w.call(ACCEPT4, &[l, 0, 0, O_NONBLOCK]).0;
+    w.fs.set_limits(64, 3);
+    assert_eq!(accept(&mut w), -23, "ENFILE: three sockets are open");
+    w.fs.set_limits(6, 64);
+    assert_eq!(accept(&mut w), -24, "EMFILE: 0 to 5 are open");
+    w.fs.set_limits(64, 64);
+    w.frames.kernel_limit = w.frames.kernel;
+    assert_eq!(accept(&mut w), -12, "ENOMEM");
+    w.frames.kernel_limit = u64::MAX;
+    let first = accept(&mut w);
+    assert!(first >= 0, "{first}");
+    assert_eq!(w.recv(first as u64, 64), Ok(b"first".to_vec()));
+    assert!(accept(&mut w) >= 0, "the second");
+    assert_eq!(accept(&mut w), -EAGAIN, "both were taken");
+}
+
 #[test]
 fn non_blocking_connect_is_in_progress_and_writable() {
     let mut w = World::new(Arch::Aarch64);

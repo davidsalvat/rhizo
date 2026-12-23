@@ -39,39 +39,59 @@ pub enum Network {
     None(String),
 }
 
-/// The network a Rhizo guest gets on `vmm`, with a host echo server.
-pub fn for_vmm(vmm: Vmm) -> Network {
+/// The host servers started for a guest, named on its command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Servers {
+    None,
+    /// The accelerator broker of this program, which is `rhizo`, with its
+    /// fake engine.
+    Broker,
+    /// Those of the kernel's tests and benchmarks: echo, the fake model, and
+    /// the accelerator broker with both its fake models.
+    Tests,
+}
+
+/// The network a Rhizo guest gets on `vmm`, with `servers` on the host.
+pub fn for_vmm(vmm: Vmm, servers: Servers) -> Network {
     match vmm {
         Vmm::QemuMicrovm | Vmm::QemuVirt | Vmm::QemuQ35 => {
-            match echo_server("127.0.0.1").and_then(|e| Ok((e, llm_server("127.0.0.1", 0)?))) {
-                Ok((echo, llm)) => Network::Qemu {
-                    cmdline: format!(
-                        " ip=dhcp echo={SLIRP_HOST}:{echo} llm={SLIRP_HOST}:{llm}{}",
-                        accel_option("127.0.0.1", SLIRP_HOST)
-                    ),
+            match server_options(servers, "127.0.0.1", SLIRP_HOST) {
+                Ok(options) => Network::Qemu {
+                    cmdline: format!(" ip=dhcp{options}"),
                 },
                 Err(e) => Network::None(e),
             }
         }
-        Vmm::Firecracker => tap_network(TAP, TAP_HOST, TAP_GUEST),
-        Vmm::CloudHypervisor => tap_network(CH_TAP, CH_TAP_HOST, CH_TAP_GUEST),
+        Vmm::Firecracker => tap_network(TAP, TAP_HOST, TAP_GUEST, servers),
+        Vmm::CloudHypervisor => tap_network(CH_TAP, CH_TAP_HOST, CH_TAP_GUEST, servers),
     }
 }
 
 /// Tap device `tap` with the host at `host`/24, the guest at `guest`, and
-/// an echo server and a model server on the host's address.
-fn tap_network(tap: &'static str, host: &str, guest: &str) -> Network {
-    let servers = || Ok((echo_server(host)?, llm_server(host, 0)?));
-    match tap_device(tap, host).and_then(|()| servers()) {
-        Ok((echo, llm)) => Network::Tap {
+/// `servers` on the host's address.
+fn tap_network(tap: &'static str, host: &str, guest: &str, servers: Servers) -> Network {
+    match tap_device(tap, host).and_then(|()| server_options(servers, host, host)) {
+        Ok(options) => Network::Tap {
             tap,
-            cmdline: format!(
-                " ip={guest}/24,{host} echo={host}:{echo} llm={host}:{llm}{}",
-                accel_option(host, host)
-            ),
+            cmdline: format!(" ip={guest}/24,{host}{options}"),
         },
         Err(e) => Network::None(e),
     }
+}
+
+/// Starts `servers` on `bind`, which the guest sees as `seen_as`, and
+/// returns the words of the kernel's command line that name them.
+fn server_options(servers: Servers, bind: &str, seen_as: &str) -> Result<String, String> {
+    Ok(match servers {
+        Servers::None => String::new(),
+        Servers::Broker => accel_option(bind, seen_as, false),
+        Servers::Tests => format!(
+            " echo={seen_as}:{} llm={seen_as}:{}{}",
+            echo_server(bind)?,
+            llm_server(bind, 0)?,
+            accel_option(bind, seen_as, true)
+        ),
+    })
 }
 
 /// What a Linux guest in Firecracker needs to reach the model server over
@@ -114,18 +134,17 @@ pub fn guest_address(vmm: Vmm) -> &'static str {
 /// endpoint's port is chosen at start), and the fake API server, whose
 /// counts the in-kernel tests read. Empty, with a warning, when the broker
 /// cannot start (the kernel's accelerator tests then say they did not
-/// run).
-fn accel_option(bind: &str, seen_as: &str) -> String {
-    match accel_broker(bind) {
-        Ok(b) => format!(
-            " accel={seen_as}:{} hosted={} api={seen_as}:{}",
-            b.port,
-            b.hosted
-                .iter()
-                .map(|x| format!("{x:02x}"))
-                .collect::<String>(),
-            b.api
-        ),
+/// run). Not for `tests`: only ` accel=`, on the fake engine.
+fn accel_option(bind: &str, seen_as: &str, tests: bool) -> String {
+    match accel_broker(bind, tests) {
+        Ok(b) => {
+            let mut option = format!(" accel={seen_as}:{}", b.port);
+            if let Some((model, api)) = b.hosted {
+                let model: String = model.iter().map(|x| format!("{x:02x}")).collect();
+                option += &format!(" hosted={model} api={seen_as}:{api}");
+            }
+            option
+        }
         Err(e) => {
             eprintln!("warning: no accelerator broker: {e}");
             String::new()
@@ -140,17 +159,17 @@ struct Broker {
     /// The fake engine's model.
     fake: [u8; 32],
     /// The hosted model's, and the port of its fake API server.
-    hosted: [u8; 32],
-    api: u16,
+    hosted: Option<([u8; 32], u16)>,
 }
 
 /// The fake API server's key: not a secret, and no real provider's.
 const FAKE_API_KEY: &str = "rhizo-fake-api-key";
 
-/// `rhizo accel serve --engine fake --engine api` listening on `addr`, its
-/// hosted model on a fake API server on `addr` (started once, and ended
-/// with this process).
-fn accel_broker(addr: &str) -> Result<Broker, String> {
+/// `rhizo accel serve --engine fake` listening on `addr`, started once and
+/// ended with this process; for `tests`, of a `rhizo` built now, and with
+/// `--engine api`, its hosted model on a fake API server on `addr`. Else
+/// this program is `rhizo`.
+fn accel_broker(addr: &str, tests: bool) -> Result<Broker, String> {
     type Brokers = BTreeMap<String, Result<Broker, String>>;
     static BROKERS: OnceLock<Mutex<Brokers>> = OnceLock::new();
     let brokers = BROKERS.get_or_init(|| Mutex::new(BTreeMap::new()));
@@ -158,10 +177,14 @@ fn accel_broker(addr: &str) -> Result<Broker, String> {
     brokers
         .entry(addr.to_string())
         .or_insert_with(|| {
-            let rhizo = crate::control::build_rhizo()?;
-            let (url, _) = crate::fake_api::start(addr, FAKE_API_KEY, "fake-hosted-model")?;
-            let api = url.rsplit(':').next().and_then(|p| p.parse().ok());
-            let api = api.ok_or_else(|| format!("the fake API is at {url}"))?;
+            let (rhizo, api) = if tests {
+                let (url, _) = crate::fake_api::start(addr, FAKE_API_KEY, "fake-hosted-model")?;
+                let port = url.rsplit(':').next().and_then(|p| p.parse::<u16>().ok());
+                let port = port.ok_or_else(|| format!("the fake API is at {url}"))?;
+                (crate::control::build_rhizo()?, Some((url, port)))
+            } else {
+                (std::env::current_exe().map_err(|e| e.to_string())?, None)
+            };
             let (tx, rx) = std::sync::mpsc::channel();
             let listen = format!("{addr}:0");
             // The thread that starts the broker waits for it for as long as
@@ -169,20 +192,15 @@ fn accel_broker(addr: &str) -> Result<Broker, String> {
             thread::spawn(move || {
                 let mut cmd = Command::new(rhizo);
                 cmd.args(["accel", "serve", "--listen", &listen, "--engine", "fake"])
-                    .args(["--engine", "api", "--server", &url])
-                    .args(["--model", "fake-hosted-model"])
-                    .args(["--api-key-env", "RHIZO_FAKE_API_KEY"])
-                    .env("RHIZO_FAKE_API_KEY", FAKE_API_KEY)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped());
-                // SAFETY: `prctl` is async-signal-safe and touches no memory
-                // of the parent.
-                unsafe {
-                    std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
-                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                        Ok(())
-                    });
+                if let Some((url, _)) = &api {
+                    cmd.args(["--engine", "api", "--server", url])
+                        .args(["--model", "fake-hosted-model"])
+                        .args(["--api-key-env", "RHIZO_FAKE_API_KEY"])
+                        .env("RHIZO_FAKE_API_KEY", FAKE_API_KEY);
                 }
+                crate::vmm::ends_with_this_thread(&mut cmd, libc::SIGTERM);
                 let mut child = match cmd.spawn() {
                     Ok(c) => c,
                     Err(e) => {
@@ -216,13 +234,11 @@ fn accel_broker(addr: &str) -> Result<Broker, String> {
                         .ok_or_else(|| format!("the broker said {line:?}"))
                 };
                 let said = line().and_then(|(port, fake)| {
-                    let (_, hosted) = line()?;
-                    Ok(Broker {
-                        port,
-                        fake,
-                        hosted,
-                        api,
-                    })
+                    let hosted = match &api {
+                        Some((_, api)) => Some((line()?.1, *api)),
+                        None => None,
+                    };
+                    Ok(Broker { port, fake, hosted })
                 });
                 let _ = tx.send(said);
                 let _ = child.wait();
@@ -244,7 +260,7 @@ pub fn accel_direct() -> Result<(f64, f64), String> {
     use rhizo_accel::frame::{Header, Params, Reply, Request};
     let Broker {
         port, fake: model, ..
-    } = accel_broker("127.0.0.1")?;
+    } = accel_broker("127.0.0.1", true)?;
     let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
     s.set_nodelay(true).map_err(|e| e.to_string())?;
     s.set_read_timeout(Some(Duration::from_secs(10)))
@@ -365,7 +381,7 @@ fn echo_server(addr: &str) -> Result<u16, String> {
 /// the host's side of its network, answering after `delay_ms` (`None`
 /// without a network).
 pub fn llm_option(vmm: Vmm, delay_ms: u32) -> Option<String> {
-    let (bind, seen_as) = match for_vmm(vmm) {
+    let (bind, seen_as) = match for_vmm(vmm, Servers::None) {
         Network::Qemu { .. } => ("127.0.0.1", SLIRP_HOST),
         Network::Tap { tap, .. } if tap == TAP => (TAP_HOST, TAP_HOST),
         Network::Tap { .. } => (CH_TAP_HOST, CH_TAP_HOST),
@@ -903,7 +919,7 @@ mod tests {
     #[test]
     fn qemu_machines_get_the_user_network() {
         for vmm in [Vmm::QemuMicrovm, Vmm::QemuQ35, Vmm::QemuVirt] {
-            match for_vmm(vmm) {
+            match for_vmm(vmm, Servers::Tests) {
                 Network::Qemu { cmdline } => {
                     assert!(cmdline.starts_with(" ip=dhcp echo=10.0.2.2:"), "{cmdline}");
                     assert!(cmdline.contains(" llm=10.0.2.2:"), "{cmdline}");

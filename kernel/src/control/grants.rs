@@ -6,17 +6,21 @@
 //! this kernel (`load --bind`). The host names cells by its own
 //! identifiers; the grant table knows the kernel's.
 
-use super::{Body, Error, Outcome, Server};
+use super::{Body, Error, Outcome, Server, no_memory};
 use crate::audit::{self, Kind};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use rhizo_cap::{self as cap, Object, Rights};
+use rhizo_control::part::{Names, Part};
 use rhizo_control::{GrantInfo, Grantable, Held};
 use rhizo_snapshot::{HandleKind, Handles};
 
 /// A refusal of the grant table, for people.
 fn grant_error(e: cap::Error) -> (Error, String) {
+    if e == cap::Error::TooComplex {
+        return super::tree::too_complex();
+    }
     let (error, why) = match e {
         cap::Error::NotFound => (Error::NoCell, "no such cell, or the holder is not running"),
         cap::Error::Exists => (Error::Invalid, "the holder has that label taken"),
@@ -106,7 +110,7 @@ impl Server {
                 Vec::from([self.give_accel(holder, i, rights, &budget, label)?])
             }
         };
-        let rows = self.rows(|g, _| made.contains(&g));
+        let rows = self.rows(None, |g, _| made.contains(&g))?.0.rows;
         for row in &rows {
             let what = match row.object {
                 Held::Cell(c) => format!("a handle on cell {c}"),
@@ -137,7 +141,8 @@ impl Server {
 
     /// `revoke`: grant `g` and everything derived from it.
     pub(super) fn revoke(&mut self, g: u32) -> Outcome {
-        let holder = self.rows(|id, _| id == g).first().map(|r| r.holder);
+        let (found, _) = self.rows(None, |id, _| id == g)?;
+        let holder = found.rows.first().map(|r| r.holder);
         let Some(holder) = holder else {
             return Err((Error::Invalid, format!("no grant {g}")));
         };
@@ -147,15 +152,43 @@ impl Server {
         Ok(Body::None)
     }
 
-    /// `grants`: those cell `id` holds or that are on it, every grant for 0.
-    pub(super) fn grants(&mut self, id: u32) -> Outcome {
-        if id == 0 {
-            return Ok(Body::Grants(self.rows(|_, _| true)));
+    /// `grants`: those cell `id` holds or that are on it, every grant for
+    /// 0; from grant `from` on, if in parts.
+    pub(super) fn grants(&mut self, id: u32, from: Option<u32>) -> Outcome {
+        let cell = match id {
+            0 => None,
+            id => Some(self.node_of(id)?),
+        };
+        let (part, end) = self.rows(from, |_, x| {
+            cell.is_none_or(|c| x.holder() == c || x.object() == Object::Cell(c))
+        })?;
+        Ok(part.body(end, 0))
+    }
+
+    /// `approvals`: the adds waiting for the operator, from the one
+    /// numbered `from` on, if in parts.
+    pub(super) fn approvals(&mut self, from: Option<u32>) -> Outcome {
+        let mut part = Part::new(from);
+        let waiting = self.host.approvals_from(from.unwrap_or(0));
+        let waiting = waiting.map_err(no_memory)?;
+        let mut end = 0;
+        for (id, approval) in waiting {
+            let rules = match &approval.egress {
+                rhizo_control::Egress::Rules(rules) => size_of_val(&rules[..]),
+                _ => 0,
+            };
+            let names = [&approval.label, &approval.module, &approval.version];
+            let heap = rules + names.iter().map(|n| n.len()).sum::<usize>();
+            part.offer(id, Some(heap), || (id, approval.clone()))
+                .map_err(no_memory)?;
+            end = id.saturating_add(1);
         }
-        let cell = self.node_of(id)?;
-        Ok(Body::Grants(self.rows(|_, x| {
-            x.holder() == cell || x.object() == Object::Cell(cell)
-        })))
+        let mut names = Names::new(part.rows.iter().map(|r| r.1.cell)).map_err(no_memory)?;
+        self.name(&mut names);
+        for (_, approval) in &mut part.rows {
+            approval.cell = names.host(approval.cell);
+        }
+        Ok(part.body(end, 0))
     }
 
     /// Binds the labels `bind` names, of the cell handles `recorded`, of
@@ -187,7 +220,7 @@ impl Server {
                 }
             }
         }
-        for row in self.rows(|g, _| made.contains(&g)) {
+        for row in self.rows(None, |g, _| made.contains(&g))?.0.rows {
             let Held::Cell(to) = row.object else { continue };
             let detail = format!(
                 "bound `{}` of loaded cell {id} to cell {to}: grant {}, rights {:#x}",
@@ -200,33 +233,55 @@ impl Server {
         Ok(())
     }
 
-    /// The grants `keep` picks, with the host's identifiers; views are
-    /// not the host's to list here.
-    fn rows(&mut self, keep: impl Fn(u32, &cap::Grant) -> bool) -> Vec<GrantInfo> {
-        let list = self.host.grant_list();
-        list.iter()
-            .filter(|(g, x)| keep(*g, x))
-            .filter_map(|(g, x)| {
-                let object = match x.object() {
-                    Object::Cell(c) => Held::Cell(self.host_id(c)),
-                    Object::Endpoint(e) => Held::Endpoint(e),
-                    Object::Accel(a) => Held::Accel(a),
-                    Object::View(_) => return None,
-                };
-                let grantor = match x.grantor() {
-                    cap::HOST => 0,
-                    c => self.host_id(c),
-                };
-                Some(GrantInfo {
-                    id: *g,
-                    holder: self.host_id(x.holder()),
-                    object,
-                    rights: x.rights().bits(),
-                    label: x.label().as_bytes().to_vec(),
-                    grantor,
-                    parent: x.parent(),
-                })
-            })
-            .collect()
+    /// The grants `keep` picks, from the one numbered `from` on if in parts,
+    /// with the host's identifiers, and a number above every grant's; views
+    /// are not the host's to list here.
+    fn rows(
+        &mut self,
+        from: Option<u32>,
+        keep: impl Fn(u32, &cap::Grant) -> bool,
+    ) -> Result<(Part<GrantInfo>, u32), (Error, String)> {
+        let mut part = Part::new(from);
+        let (mut end, mut held) = (0, Ok(true));
+        self.host.grants_from(from.unwrap_or(0), |id, x| {
+            end = id.saturating_add(1);
+            if held.is_err() {
+                return;
+            }
+            let object = match x.object() {
+                Object::Cell(c) => Some(Held::Cell(c)),
+                Object::Endpoint(e) => Some(Held::Endpoint(e)),
+                Object::Accel(a) => Some(Held::Accel(a)),
+                Object::View(_) => None,
+            };
+            let object = object.filter(|_| keep(id, x));
+            let label = x.label().as_bytes();
+            let heap = object.map(|_| label.len());
+            held = part.offer(id, heap, || GrantInfo {
+                id,
+                holder: x.holder(),
+                object: object.expect("shown"),
+                rights: x.rights().bits(),
+                label: label.to_vec(),
+                grantor: x.grantor(),
+                parent: x.parent(),
+            });
+        });
+        held.map_err(no_memory)?;
+        let on = |r: &GrantInfo| match r.object {
+            Held::Cell(c) => c,
+            _ => 0,
+        };
+        let cells = part.rows.iter().flat_map(|r| [r.holder, r.grantor, on(r)]);
+        let mut names = Names::new(cells).map_err(no_memory)?;
+        self.name(&mut names);
+        for row in &mut part.rows {
+            row.holder = names.host(row.holder);
+            row.grantor = names.host(row.grantor);
+            if let Held::Cell(c) = &mut row.object {
+                *c = names.host(*c);
+            }
+        }
+        Ok((part, end))
     }
 }

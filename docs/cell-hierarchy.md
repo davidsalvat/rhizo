@@ -106,6 +106,10 @@ from its parent's budget when it is created, and come back when it ends.
   to the busy ones.
 - **A CPU cap** (`--cpu-max 1.5`) bounds a whole subtree's rate. A child's
   cap is at most its parent's.
+- **A cap or a deadline on an inner cell binds that cell and what it
+  starts, not the cells above it:** they can move its children out or run
+  the same program themselves. To bind a whole agent, put it on the root of
+  its domain.
 - **Cost:** none with one domain per CPU; a pick among domains otherwise,
   measured (`cell.switch_ns`, `sched.domain_share_pct`). A tree without
   caps pays nothing for them.
@@ -358,6 +362,12 @@ rhizo run agent --egress model --cpus 2-3 # an exclusive CPU set
 rhizo audit tail --cell 7                # who granted what, what was denied
 rhizo snapshot upgrade old.snap new.snap
 ```
+
+`rhizo ps`, `rhizo grants` and `rhizo approvals` read the list in parts,
+so it has no size limit. It is not a picture of one instant: a cell that
+was there throughout is shown, once, and one that started or ended
+meanwhile may or may not be. `rhizo ps --tree` shows a cell whose parent
+moved or ended meanwhile at the top level.
 
 A client of a `rhizo scope` socket speaks the control protocol. With a
 `save` or a `load` it passes a file or a pipe (`SCM_RIGHTS`), which the

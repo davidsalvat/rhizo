@@ -206,7 +206,7 @@ fn pci_disk(run: u64) -> Option<(String, Device)> {
             Ok(None) => continue,
             Ok(Some(r)) => match (regs(r.common), regs(r.notify), regs(r.device)) {
                 (Ok(c), Ok(n), Ok(d)) => {
-                    let transport = pci::Transport::new(c, n, r.notify_multiplier, d);
+                    let transport = pci::Transport::new(c, n, r.notify.1, r.notify_multiplier, d);
                     VirtioBlk::probe_pci(transport, DirectMap, run, &mut give_up())
                         .map_err(|e| format!("{e:?}"))
                 }

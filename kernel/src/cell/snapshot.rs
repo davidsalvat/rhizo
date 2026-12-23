@@ -40,18 +40,6 @@ pub fn to_place(snapshot: &mut Snapshot) {
 }
 
 impl Host {
-    /// [`take_cell`](Self::take_cell) for a capture or a copy: `None`, the
-    /// cell running on, if the snapshot format does not hold all of it
-    /// (a volume, task 3.3 of `add-volumes`).
-    fn take_whole(&mut self, id: u32) -> Option<(Box<Live>, Option<u64>)> {
-        let (live, wake) = self.take_cell(id)?;
-        if rhizo_snapshot::can_capture(&live.cell, &live.fs) {
-            return Some((live, wake));
-        }
-        self.requeue(live, wake);
-        None
-    }
-
     /// Suspends live cell `id` into a snapshot and frees all its memory
     /// (spec `snapshots`). Its captured output stays with the host.
     pub fn suspend(&mut self, id: u32) -> Option<Snapshot> {
@@ -59,9 +47,9 @@ impl Host {
         // The snapshot lives in the kernel heap, and pages still pending from
         // a lazy resume need frames first: refuse what would not fit
         // (design D2 of `add-memory-accounting`); the cell keeps running.
-        let (mut live, wake) = self.take_whole(id)?;
-        // A cell handle's descriptor opened with `O_PATH` has no record
-        // before format version 20 (task 4.1 of `add-signals`): refused,
+        let (mut live, wake) = self.take_cell(id)?;
+        // A cell handle's descriptor opened with `O_PATH` has no record yet
+        // (task 4.1 of `add-signals`): refused,
         // never dropped; the cell keeps running.
         if live.fs.holds_handle_fds() {
             self.requeue(live, wake);
@@ -103,6 +91,11 @@ impl Host {
         if let Some(lazy) = live.demand.lazy.as_mut()
             && !lazy.finish(&pt, &live.frames)
         {
+            self.requeue(live, wake);
+            return None;
+        }
+        let on_disk = live.fs.on_disk();
+        if on_disk && !volumes::may_park(&live) {
             self.requeue(live, wake);
             return None;
         }
@@ -157,6 +150,9 @@ impl Host {
         self.record_tree(&mut snapshot, id);
         cpu::record(&mut snapshot, live.cell.cpu);
         self.pause_deadline(id);
+        if on_disk {
+            volumes::park(id, &mut live.fs);
+        }
         // Files never changed: its resume shares them again without
         // comparing their bytes.
         if files.shares_with(&no_files()) {
@@ -256,7 +252,11 @@ impl Host {
     ) -> Result<Box<Live>, Snapshot> {
         // Suspended here: it takes back what it held (design D13).
         let origin = snapshot.origin();
-        let back = origin != 0 && self.suspended.contains(&origin);
+        let at = match origin {
+            0 => None,
+            _ => self.suspended.iter().position(|&s| s == origin),
+        };
+        let back = at.is_some();
         // A profile this CPU cannot keep makes nothing (design D5 of
         // `add-cpu-profile`).
         let Ok(profile) = cpu::kept(&snapshot, back) else {
@@ -269,11 +269,7 @@ impl Host {
                 .map(|p| p.size.bytes())
                 .sum::<u64>();
             // A suspended cell's reservation, set aside, is its own.
-            let aside = self
-                .held_aside
-                .iter()
-                .find(|&&(c, _)| c == origin)
-                .map_or(0, |&(_, frames)| frames * FRAME_SIZE);
+            let aside = self.aside(origin) * FRAME_SIZE;
             if !cells_may_take(bytes.saturating_sub(aside)) {
                 return Err(snapshot);
             }
@@ -296,7 +292,7 @@ impl Host {
         } else {
             cell.generation + 1
         };
-        if !self.enter_restored(&mut cell, &snapshot) {
+        if !self.enter_restored(&mut cell, &snapshot, at) {
             space::destroy(pt, &mut DirectMap, &mut KernelFrames);
             return Err(snapshot);
         }
@@ -323,6 +319,9 @@ impl Host {
         if cell.domain != lazy.snapshot().domain() && !self.moved(lazy.snapshot_mut(), &cell) {
             space::destroy(pt, &mut DirectMap, &mut KernelFrames);
             return Err(lazy.into_snapshot());
+        }
+        if back {
+            self.release_aside(origin); // its meter sets it aside from now on
         }
         // Restored once and dropped: the frames it alone holds come back
         // as they were (design D3 of `incremental-suspend`).
@@ -354,6 +353,7 @@ impl Host {
         } else if origin != 0 && any_handles() && self.tree.get().get(origin).is_some() {
             // A copy of a template (spec `fork`, what a copy holds).
             self.copy_handles(origin, &[], core::slice::from_mut(&mut live));
+            self.copy_views(&mut live, origin, lazy.snapshot());
         } else if !binds.is_empty() && origin == 0 {
             *refused = self.load_sessions(&mut live, lazy.snapshot(), binds);
         }
@@ -361,6 +361,7 @@ impl Host {
         // design D11): plain directories, holding the files of a volume it
         // owned.
         if live.fs.has_detached() {
+            live.wait_again();
             live.fs.forget_detached();
         }
         live.demand.lazy = (lazy.left > 0).then_some(lazy);
@@ -401,6 +402,8 @@ impl Host {
         // Copies have their source's egress policy (design D7).
         self.enter_networks(ids.iter().copied());
         for child in children {
+            // Asleep as the cell was, unless a call of its ended meanwhile.
+            let wake = wake.filter(|_| !child.cell.threads.is_runnable());
             self.requeue(child, wake);
         }
         Some(ids)
@@ -413,7 +416,7 @@ impl Host {
     /// take them.
     #[inline(always)]
     pub(super) fn copies(&mut self, id: u32, n: usize, siblings: bool) -> Option<Copies> {
-        let (mut parent, wake) = self.take_whole(id)?;
+        let (mut parent, wake) = self.take_cell(id)?;
         let limited = parent.cell.quota.memory != u64::MAX;
         if siblings && limited && !self.admits_copies(id, n) {
             self.requeue(parent, wake);
@@ -548,7 +551,7 @@ impl Host {
     )]
     pub fn freeze(&mut self, id: u32) -> bool {
         let _p = cost::scope(Part::Spawn);
-        let Some((mut live, wake)) = self.take_whole(id) else {
+        let Some((mut live, wake)) = self.take_cell(id) else {
             return false;
         };
         let pt = PageTable::<Format>::from_root(live.cell.root);
@@ -677,6 +680,7 @@ impl Host {
         self.forget_modules(template.id);
         self.end_template_memory(template.id, template.root);
         release_sockets(&fs, template.id, true);
+        drop(fs); // what it has open on volumes, while they are attached
         self.cell_left(template.id, Ending::Killed);
         Some(template.cpu_ns)
     }
@@ -754,13 +758,14 @@ impl Host {
         // Frames it alone holds are no domain's but its own (design D6 of
         // `incremental-suspend`): kept, not copied.
         let mut public = self.public_frames();
-        let mut keep = |phys| !KernelFrames.is_shared(phys) || public(phys);
+        let mut keep = |phys, size| !KernelFrames.is_shared(phys, size) || public(phys);
         let copied: u64 = (0..snapshot.pages())
             .map(|i| snapshot.page(i))
-            .filter(|p| matches!(p.data, Data::Frame(phys) if !keep(phys)))
+            .filter(|p| matches!(p.data, Data::Frame(phys) if !keep(phys, p.size)))
             .map(|p| p.size.bytes())
             .sum();
-        if !cells_may_take(copied) {
+        let aside = self.aside(snapshot.origin()) * FRAME_SIZE;
+        if !cells_may_take(copied.saturating_sub(aside)) {
             self.leave_restored(cell, snapshot.origin());
             return false;
         }

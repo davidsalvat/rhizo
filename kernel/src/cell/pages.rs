@@ -49,7 +49,10 @@ impl<A: Frames> FilePages<DirectMap, A> for KernelPages {
             })
         };
         let shared = match share() {
-            Share::OutOfMemory if drop_images() => share(),
+            Share::OutOfMemory => {
+                drop_images();
+                share()
+            }
             shared => shared,
         };
         match shared {
@@ -117,7 +120,7 @@ struct KeptFrames;
 
 impl Frames for KeptFrames {
     fn alloc(&mut self) -> Option<u64> {
-        memory::alloc_kept()
+        memory::alloc_kept().or_else(|| memory::after_report(memory::alloc_kept))
     }
 
     fn alloc_large(&mut self) -> Option<u64> {
@@ -128,16 +131,16 @@ impl Frames for KeptFrames {
         ImageFrames.free(phys, size);
     }
 
-    fn share(&mut self, phys: u64) {
-        ImageFrames.share(phys);
+    fn share(&mut self, phys: u64, size: PageSize) {
+        ImageFrames.share(phys, size);
     }
 
-    fn is_shared(&self, phys: u64) -> bool {
-        ImageFrames.is_shared(phys)
+    fn is_shared(&self, phys: u64, size: PageSize) -> bool {
+        ImageFrames.is_shared(phys, size)
     }
 
-    fn try_share(&mut self, phys: u64) -> bool {
-        ImageFrames.try_share(phys)
+    fn try_share(&mut self, phys: u64, size: PageSize) -> bool {
+        ImageFrames.try_share(phys, size)
     }
 }
 

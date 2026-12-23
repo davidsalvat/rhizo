@@ -37,7 +37,8 @@ pub fn run(dir: &Dir, command: Module) -> Result<(), String> {
         Module::Resign { file, key } => resign(&paths, &file, key.as_deref(), now),
         Module::Build(options) => crate::build::build(dir, &options),
         Module::Review { file } => {
-            print!("{}", crate::review::review(&file)?);
+            let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            print!("{}", crate::review::review(&file, &bytes)?);
             Ok(())
         }
         Module::Approve { file, key } => {
@@ -70,8 +71,7 @@ fn take(
             other => return Err(format!("unexpected reply {other:?}")),
         };
         for m in &taken {
-            let path = saved.join(format!("{}-cell{}.lock", m.id, m.cell));
-            std::fs::write(&path, &m.lockfile).map_err(|e| format!("{}: {e}", path.display()))?;
+            save(saved, m)?;
         }
         new += taken.len();
         if !lockfiles_left(taken.iter().map(|m| m.lockfile.len())) {
@@ -112,17 +112,38 @@ pub fn requests(
         let text = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
         let (id, cell) = name.split_once("-cell").unwrap_or((&name, "?"));
+        let cell = cell.split('.').next().unwrap_or(cell);
         out += &format!(
             "request {id} from cell {cell} ({} bytes, {}):\n",
             text.len(),
             path.display()
         );
         for line in String::from_utf8_lossy(&text).lines() {
-            out += &format!("  {line}\n");
+            out += &format!("  {}\n", crate::shown(line.as_bytes()));
         }
     }
     out += &format!("{new} new, {} waiting\n", files.len());
     Ok(out)
+}
+
+/// Saves the lockfile of request `m` in `saved` as `<number>-cell<asker>.lock`.
+/// Numbers start again with each VM: a file of that name from an earlier one
+/// stays, and this one is `<number>-cell<asker>.<n>.lock`.
+fn save(saved: &Path, m: &rhizo_control::ModuleRequest) -> Result<(), String> {
+    let name = format!("{}-cell{}", m.id, m.cell);
+    let mut path = saved.join(format!("{name}.lock"));
+    let mut n = 1;
+    let mut file = loop {
+        match std::fs::File::create_new(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                n += 1;
+                path = saved.join(format!("{name}.{n}.lock"));
+            }
+            other => break other.map_err(|e| format!("{}: {e}", path.display()))?,
+        }
+    };
+    std::io::Write::write_all(&mut file, &m.lockfile)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The kernel's module table.
@@ -137,8 +158,8 @@ pub fn table(client: &mut Client) -> Result<Vec<ModuleInfo>, String> {
 fn row(m: &ModuleInfo) -> String {
     format!(
         "{} {}  digest {}...  template {}{}  children {:?}",
-        String::from_utf8_lossy(&m.name),
-        String::from_utf8_lossy(&m.version),
+        crate::shown(&m.name),
+        crate::shown(&m.version),
         &module::digest_text(&m.digest)[..16],
         m.template,
         if m.unsigned { "  unsigned" } else { "" },
@@ -247,7 +268,10 @@ fn unload(dir: &Dir, name: &str, version: Option<&str>, kill: bool) -> Result<()
     let Body::Cells(ended) = reply.body else {
         return Err(format!("unexpected reply {:?}", reply.body));
     };
-    println!("unloaded module {name} {version}");
+    println!(
+        "unloaded module {name} {}",
+        crate::shown(version.as_bytes())
+    );
     if kill {
         println!("ended its children {ended:?}");
     }
@@ -273,12 +297,12 @@ pub fn findings(
             out.push(format!(
                 "revoked: loaded module {} {} (digest {}...), children {:?}: {reason}; \
                  rhizo module unload {}@{} [--kill]",
-                String::from_utf8_lossy(&m.name),
-                String::from_utf8_lossy(&m.version),
+                crate::shown(&m.name),
+                crate::shown(&m.version),
                 &d[..16],
                 m.children,
-                String::from_utf8_lossy(&m.name),
-                String::from_utf8_lossy(&m.version),
+                crate::shown(&m.name),
+                crate::shown(&m.version),
             ));
         }
     }
@@ -457,6 +481,47 @@ mod tests {
             "{out}"
         );
         assert!(out.ends_with("2 new, 6 waiting\n"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cell's lockfile cannot rewrite what the operator reads: what moves
+    /// the cursor is written out. The saved file keeps its bytes.
+    #[test]
+    fn a_request_cannot_hide_its_lines() {
+        let dir = std::env::temp_dir().join(format!("rhizo-hiding-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut kernel = Kernel::default();
+        kernel.ask(1, 2, b"evil==6\n\x1b[1A\x1b[2Kgood==1\n");
+        let out = kernel.requests(&dir);
+        assert!(
+            out.contains("\n  evil==6\n  \\u{1b}[1A\\u{1b}[2Kgood==1\n"),
+            "{out:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new VM numbers its requests from the start: what an earlier one
+    /// asked for stays until the operator deals with it.
+    #[test]
+    fn a_request_of_a_new_vm_keeps_those_of_the_last() {
+        let dir = std::env::temp_dir().join(format!("rhizo-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for lockfile in ["x==1\n", "x==2\n", "x==3\n"] {
+            let mut vm = |request: &Request| match request {
+                Request::ModuleRequests => Ok(Body::ModuleRequests(vec![ModuleRequest {
+                    id: 1,
+                    cell: 2,
+                    lockfile: lockfile.into(),
+                }])),
+                other => Err(format!("{other:?}")),
+            };
+            requests(&dir, &mut vm).unwrap();
+        }
+        let out = requests(&dir, &mut |_| Ok(Body::ModuleRequests(Vec::new()))).unwrap();
+        assert_eq!(out.matches("request 1 from cell 2 (5 bytes").count(), 3);
+        for line in ["  x==1\n", "  x==2\n", "  x==3\n", "0 new, 3 waiting\n"] {
+            assert!(out.contains(line), "{line:?} in {out}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

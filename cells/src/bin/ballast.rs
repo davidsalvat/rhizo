@@ -9,8 +9,9 @@
 //! waits until `/run/rhizo/cell/go` is there, writes its first page and
 //! prints `wrote`; waits until `/run/rhizo/cell/check` is there, reads
 //! back every page, the first one written, and prints `checked`. With
-//! `beat` as argument 1 it maps, writes and unmaps a page every 200 ms,
-//! for ever.
+//! `half` it writes the first page of every 2 MiB and unmaps the second
+//! half of each, then prints `checked`, yields, and exits. With `beat` as
+//! argument 1 it maps, writes and unmaps a page every 200 ms, for ever.
 #![no_std]
 #![no_main]
 
@@ -74,6 +75,17 @@ fn main() -> i32 {
             check(v == page as u64 + 1 + (page == 0) as u64, "page contents");
         }
         print(b"checked\n");
+        return 0;
+    }
+    if mode == b"half" {
+        for at in (p as usize..p as usize + size).step_by(2 << 20) {
+            // SAFETY: inside the mapping.
+            unsafe { (at as *mut u64).write_volatile(0) };
+            let half = [at + (1 << 20), 1 << 20, 0, 0, 0, 0];
+            check(syscall(nr::MUNMAP, half) == 0, "munmap");
+        }
+        print(b"checked\n");
+        yield_now();
         return 0;
     }
     let pages = match mode {

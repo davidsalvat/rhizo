@@ -3,7 +3,9 @@
 //! its domain and its number there, and what its end does to its subtree.
 
 use super::*;
+use alloc::string::String;
 use rhizo_cap::{Actor, Egress, Error as TreeError, HOST, Limits, Spec, Tree};
+use rhizo_control::audit::Kind;
 
 /// A fresh domain identifier: from the cells' own counter, so never 0 and
 /// never one another domain had in this boot.
@@ -149,7 +151,7 @@ impl Host {
     /// never run, out of the tree again, giving its parent its budget back.
     pub(super) fn leave_child(&mut self, id: u32) {
         let parent = self.tree.get().get(id).map_or(HOST, |n| n.parent());
-        let _ = self.tree_mut(|t| t.end(id, &mut fresh_domain)); // a leaf
+        let _ = self.tree_mut(|t| t.end(id, 0, &mut fresh_domain)); // a leaf
         self.sync_up(parent);
         self.reshare_if_by_weight();
     }
@@ -340,13 +342,19 @@ impl Host {
     /// quotas the host left it, no CPU set. Either way it is a copy and takes a new number (design
     /// D22), never the one the snapshot holds (1, its likeliest, when a
     /// version-10 file holds none). Its threads keep their identifiers.
+    /// `at` is the snapshot's place in `suspended`, if it is there.
     /// `false` if the tree has no room.
-    pub(super) fn enter_restored(&mut self, cell: &mut Cell, snapshot: &Snapshot) -> bool {
+    pub(super) fn enter_restored(
+        &mut self,
+        cell: &mut Cell,
+        snapshot: &Snapshot,
+        at: Option<usize>,
+    ) -> bool {
         let origin = snapshot.origin();
         // A cell with a memory limit has it in its quota.
         let limited = cell.quota.memory != u64::MAX;
         let id = cell.id;
-        if let Some(at) = self.suspended.iter().position(|&s| s == origin)
+        if let Some(at) = at
             && let Some(n) = self.tree_mut(|t| {
                 let n = t.rekey(origin, id).map(|n| (n.pid(), n.domain()));
                 if n.is_some() {
@@ -356,7 +364,6 @@ impl Host {
             })
         {
             (cell.pid, cell.domain) = n;
-            // Its meter sets aside what was held for it while suspended.
             self.unsuspend(at);
             self.reshare_if_by_weight();
             return true;
@@ -405,15 +412,27 @@ impl Host {
         true
     }
 
-    /// Takes suspended cell `suspended[at]` off the list (resumed or gone),
-    /// with the frames set aside for it; returns the CPU time it had used.
+    /// Takes suspended cell `suspended[at]` off the list (resumed or gone);
+    /// returns the CPU time it had used. The frames set aside for it stay
+    /// so until [`release_aside`](Self::release_aside).
     fn unsuspend(&mut self, at: usize) -> u64 {
         let id = self.suspended.swap_remove(at);
+        let used = self.held_cpu.iter().position(|&(c, _)| c == id);
+        used.map_or(0, |i| self.held_cpu.swap_remove(i).1)
+    }
+
+    /// The frames set aside for cell `id` while it was suspended.
+    pub(super) fn aside(&self, id: u32) -> u64 {
+        let of = self.held_aside.iter().find(|&&(c, _)| c == id);
+        of.map_or(0, |&(_, frames)| frames)
+    }
+
+    /// Cell `id`, no longer suspended, needs nothing set aside: its meter
+    /// does it, or it is gone.
+    pub(super) fn release_aside(&mut self, id: u32) {
         if let Some(i) = self.held_aside.iter().position(|&(c, _)| c == id) {
             memory::RESERVE.release(self.held_aside.swap_remove(i).1);
         }
-        let used = self.held_cpu.iter().position(|&(c, _)| c == id);
-        used.map_or(0, |i| self.held_cpu.swap_remove(i).1)
     }
 
     /// Cell `id`, which used `cpu_ns` of CPU time, waits suspended.
@@ -425,12 +444,13 @@ impl Host {
     }
 
     /// Takes `cell`, just entered by [`enter_restored`] from a snapshot of
-    /// cell `origin`, out of the tree again: suspended as it was, or gone.
+    /// cell `origin`, out of the tree again: suspended as it was, with what
+    /// is set aside for it, or gone.
     ///
     /// [`enter_restored`]: Self::enter_restored
     pub(super) fn leave_restored(&mut self, cell: &Cell, origin: u32) {
         if cell.domain == cell.id || self.tree.get().get(origin).is_some() {
-            let _ = self.tree_mut(|t| t.end(cell.id, &mut fresh_domain)); // a new root or a copy
+            let _ = self.tree_mut(|t| t.end(cell.id, 0, &mut fresh_domain)); // a new root or a copy
         } else if self.tree_mut(|t| {
             let back = t.rekey(cell.id, origin).is_some();
             if back {
@@ -508,6 +528,7 @@ impl Host {
     fn end_suspended(&mut self, at: usize) {
         let id = self.suspended[at];
         let used = self.unsuspend(at);
+        self.release_aside(id);
         self.forget_signals(id);
         self.cell_left(id, Ending::Killed);
         self.ends.push((id, used));
@@ -528,7 +549,8 @@ impl Host {
             // not to what its parent may use itself.
             let (parent, module) =
                 (self.tree.get().get(id)).map_or((HOST, false), |n| (n.parent(), n.is_module()));
-            let Ok(ended) = self.tree_mut(|t| t.end(id, &mut fresh_domain)) else {
+            let now = super::budgets::clock();
+            let Ok(ended) = self.tree_mut(|t| t.end(id, now, &mut fresh_domain)) else {
                 continue;
             };
             for &gone in &ended.gone {
@@ -536,6 +558,7 @@ impl Host {
                 self.cell_left(gone, Ending::Killed);
                 if let Some(at) = self.suspended.iter().position(|&s| s == gone) {
                     used += self.unsuspend(at);
+                    self.release_aside(gone);
                     self.forget_signals(gone);
                     self.finished.push(Finished {
                         id: gone,
@@ -563,18 +586,40 @@ impl Host {
             if used > 0 && parent != HOST && !module {
                 self.tree_mut(|t| t.spend(parent, used));
             }
+            for &(cell, why) in &ended.unfit {
+                let detail = alloc::format!("not kept at its parent's end: {why}");
+                crate::audit::record(Kind::Ended, cell, 0, detail.as_bytes());
+            }
+            // Their former ancestors are no longer their trusted base: a
+            // subtree whose handles would now break an exposure ceiling
+            // (design D8), or whose check passes the bound of work the
+            // promotions share (D10 of `park-idle-cells`), ends, as a
+            // promotion asked for is refused.
+            let mut refused = ended.refused;
+            self.handles_admit_promoted(&ended.promoted, &mut refused);
+            if refused.len() > 1 {
+                refused.sort_unstable();
+            }
             for &root in &ended.promoted {
+                self.pause_if_stopped(root);
+                self.adds_moved(root);
                 let sub = self.tree.get().subtree(root).unwrap_or_default();
-                // Its former ancestors are no longer its trusted base: a
-                // subtree whose handles would now break an exposure ceiling
-                // (design D8) ends, as a promotion asked for is refused.
-                let admitted = self.handles_admit(self.tree.get(), &sub);
+                // Under an ancestor with a CPU cap or an exclusive set it
+                // stays in its domain (design D3 of `bound-promotion`).
+                let to = self.tree.get().get(root).map_or(HOST, |n| n.parent());
+                if to != HOST {
+                    let detail = alloc::format!(
+                        "under cell {to}, whose CPU cap or set it stays in, at its parent's end"
+                    );
+                    crate::audit::record(Kind::Moved, root, 0, detail.as_bytes());
+                }
+                let admitted = refused.binary_search(&root).is_err();
                 for cell in sub {
                     self.sync(cell);
                     // It left its domain (design D21): a cell that cannot
                     // take private copies of what it shared there ends,
                     // suspended or not.
-                    if !admitted || !self.unshare(cell) {
+                    if !admitted || (to == HOST && !self.unshare(cell)) {
                         self.end_node(cell);
                     }
                 }
@@ -742,6 +787,9 @@ impl Host {
             return Err(TreeError::Invalid);
         }
         let (saved, old, old_pid) = (n.spec(), n.parent(), n.pid());
+        // Only a cell just made is placed, never a promoted one, whose
+        // weight its end here would give back to its lender.
+        debug_assert_eq!(self.tree.get().lender(id), HOST);
         // Into another domain (a root's is new), it first takes private
         // copies of what it shares, or stays (design D21).
         let domain = n.domain();
@@ -771,7 +819,7 @@ impl Host {
             return Err(TreeError::Budget);
         }
         let used = self.usage(parent);
-        self.tree_mut(|t| t.end(id, &mut fresh_domain))?; // a leaf: allocates nothing
+        self.tree_mut(|t| t.end(id, 0, &mut fresh_domain))?; // a leaf: allocates nothing
         let placed = if parent == HOST {
             self.tree_mut(|t| t.add_root(id, spec, skip)).map(|_| ())
         } else {
@@ -781,7 +829,7 @@ impl Host {
         let placed = placed.and_then(|()| match self.handles_admit(self.tree.get(), &[id]) {
             true => Ok(()),
             false => {
-                let _ = self.tree_mut(|t| t.end(id, &mut fresh_domain));
+                let _ = self.tree_mut(|t| t.end(id, 0, &mut fresh_domain));
                 Err(TreeError::Denied)
             }
         });
@@ -804,11 +852,15 @@ impl Host {
         self.sync_up(old);
         self.reshare_after(plain);
         self.refresh_reserved();
-        // A cell placed before it ran: its thread takes its new number.
+        // A cell that never ran (placed before its first slice): its thread
+        // takes its new number. One that ran, here or before a snapshot or
+        // copy it came from, keeps its thread's, which its program may hold
+        // (`Cell::ran`): neither its CPU time, which counts only under a
+        // quota, nor the CPUs it ran on here tell.
         let pid = self.tree.get().get(id).map_or(0, |n| n.pid());
         self.with_live(id, |live| {
             let t = &live.cell.threads;
-            if t.len() == 1 && t.current().tid == old_pid && live.cell.cpu_ns == 0 {
+            if t.len() == 1 && t.current().tid == old_pid && !live.cell.ran {
                 live.cell.renumber(pid);
             }
         });
@@ -867,8 +919,16 @@ impl Host {
         let by = self.acting(by, id)?;
         // A narrower ceiling must still hold what its cell's handles let
         // reach it (design D8): checked before it is made.
+        let n = self.tree.get().get(id).ok_or(TreeError::NotFound)?;
+        // Lowering the egress with the ceiling as it is needs no check
+        // (design D10 of `park-idle-cells`): no edge and no ceiling
+        // changes, and egresses only shrink, so whatever held holds. A
+        // parent can always cut its child's network.
+        let lowered = ceiling == *n.ceiling() && egress.within(n.egress());
         let change = self.tree.get().plan_egress(id, egress, ceiling, by)?;
-        self.handles_admit_change(&change)?;
+        if !lowered {
+            self.handles_admit_change(&change)?;
+        }
         let sub = self.tree_mut(|t| t.make(change));
         // Enforced from now on (design D7): narrowed connections reset.
         self.sync_networks_of(&sub);
@@ -911,12 +971,34 @@ impl Host {
         // (design D9 of `park-idle-cells`): the tree keeps its contents
         // until the move is made.
         let used = self.usage(to);
-        let mut change =
-            self.tree_room(|t| t.plan_reparent(id, to, by, &|_| used, &mut fresh_domain))?;
+        let now = super::budgets::clock();
+        let planned =
+            self.tree_room(|t| t.plan_reparent(id, to, by, &|_| used, now, &mut fresh_domain));
+        // A cell's promotion refused by a limit names it (design D7 of
+        // `bound-promotion`).
+        if to == HOST && by != Actor::Host {
+            let tree = self.tree.get();
+            let limit = match planned {
+                Err(TreeError::Denied) if !tree.in_module(id) => tree.cpu_holder(old).map(|h| {
+                    alloc::format!("cell {h} above has a CPU cap or an exclusive CPU set")
+                }),
+                Err(TreeError::Budget) => Some("no part left of a CPU weight".into()),
+                _ => None,
+            };
+            if let Some(limit) = limit {
+                let detail = alloc::format!("promotion refused: {limit}");
+                crate::audit::deny(Kind::Tree, id, 0, detail.as_bytes());
+            }
+        }
+        let mut change = planned?;
         if cpus != 0 {
             self.tree.get().plan_cpus(&mut change, cpus)?;
         }
         self.handles_admit_change(&change)?;
+        let left = match to {
+            HOST => self.limits_above(old),
+            _ => String::new(),
+        };
         // The host's promotion keeps the parent's limits: the new root's
         // whole reservation is new to the kernel (a parent's moves it).
         if to == HOST && by == Actor::Host && old != HOST && !self.admits(limits.reservation()) {
@@ -924,6 +1006,7 @@ impl Host {
         }
         // Leaving its domain, its subtree first takes private copies of
         // what it shares there, or the move is refused (design D21).
+        self.handles_room_to_move()?;
         let leaves = match to {
             HOST => old != HOST,
             _ => self.tree.get().domain(to) != self.tree.get().domain(id),
@@ -933,6 +1016,13 @@ impl Host {
         }
         // What changed is listed already: nothing to allocate for it.
         let sub = self.tree_mut(|t| t.make(change));
+        self.handles_moved(id);
+        self.pause_if_stopped(id);
+        self.adds_moved(id);
+        if by == Actor::Host && !left.is_empty() {
+            let detail = alloc::format!("by the host, leaving {left} of the cells above");
+            crate::audit::record(Kind::Moved, id, 0, detail.as_bytes());
+        }
         for &cell in &sub {
             self.sync(cell);
         }
@@ -942,6 +1032,23 @@ impl Host {
         self.reshare();
         self.refresh_reserved();
         Ok(())
+    }
+
+    /// The limits of `at` and its ancestors that a cell below them no
+    /// longer has once the host makes it a root (design D7 of
+    /// `bound-promotion`), for its audit record.
+    fn limits_above(&self, mut at: u32) -> String {
+        let tree = self.tree.get();
+        let mut has = [false; 3];
+        while let Some(n) = tree.get(at) {
+            has[0] |= tree.deadline(at, 0).is_some();
+            has[1] |= n.cpu_max() != u32::MAX;
+            has[2] |= n.cpus() != 0;
+            at = n.parent();
+        }
+        let names = ["the deadline", "the CPU cap", "the exclusive CPU set"];
+        let named = names.iter().zip(has).filter(|(_, h)| *h);
+        named.map(|(n, _)| *n).collect::<Vec<_>>().join(", ")
     }
 
     /// Ends cell `id` and its whole subtree at `by`'s request, whatever

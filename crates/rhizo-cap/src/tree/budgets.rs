@@ -91,13 +91,31 @@ struct Deadline {
     on: OnDeadline,
 }
 
-/// A cell's network budget of its own and its deadline, kept while it
-/// has either.
+impl Deadline {
+    /// The time left at `now`, 0 if past.
+    fn left(self, now: u64) -> u64 {
+        match self.clock {
+            Clock::At(at) => at.saturating_sub(now),
+            Clock::Left(left) => left,
+        }
+    }
+}
+
+/// A cell's network budget of its own, its deadline and whom its CPU
+/// weight was taken from when it was promoted ([`HOST`]: nobody), kept
+/// while it has any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Extra {
     id: u32,
     net: Option<NetBudget>,
     deadline: Option<Deadline>,
+    lender: u32,
+}
+
+impl Extra {
+    fn is_empty(&self) -> bool {
+        self.net.is_none() && self.deadline.is_none() && self.lender == HOST
+    }
 }
 
 impl Tree {
@@ -116,10 +134,11 @@ impl Tree {
                 id,
                 net: None,
                 deadline: None,
+                lender: HOST,
             },
         };
         f(&mut e);
-        let keep = e.net.is_some() || e.deadline.is_some();
+        let keep = !e.is_empty();
         match (at, keep) {
             (Ok(i), true) => self.extras[i] = e,
             (Ok(i), false) => {
@@ -141,10 +160,16 @@ impl Tree {
         }
     }
 
-    /// The cells `gone` left the tree: their extras go.
+    /// The cells `gone` left the tree, newest first: their extras go.
     pub(super) fn drop_extras(&mut self, gone: &[u32]) {
         if !self.extras.is_empty() {
-            self.extras.retain(|e| !gone.contains(&e.id));
+            let gone = |c: u32| gone.binary_search_by(|g| c.cmp(g)).is_ok();
+            self.extras.retain_mut(|e| {
+                if gone(e.lender) {
+                    e.lender = HOST;
+                }
+                !gone(e.id) && !e.is_empty()
+            });
         }
     }
 
@@ -152,6 +177,9 @@ impl Tree {
     pub(super) fn rekey_extra(&mut self, old: u32, new: u32) {
         if self.extras.is_empty() {
             return; // a resume pays one test
+        }
+        for e in self.extras.iter_mut().filter(|e| e.lender == old) {
+            e.lender = new;
         }
         if let Ok(i) = self.extras.binary_search_by_key(&old, |e| e.id) {
             let mut e = self.extras.remove(i);
@@ -167,8 +195,35 @@ impl Tree {
             return; // a fork pays one test
         }
         if let Some(&e) = self.extra(source) {
-            self.change(id, |x| *x = Extra { id, ..e });
+            // A copy's weight was taken from nobody.
+            let lender = HOST;
+            self.change(id, |x| *x = Extra { id, lender, ..e });
         }
+    }
+
+    /// Whom cell `id`'s weight was taken from ([`HOST`]: nobody).
+    pub fn lender(&self, id: u32) -> u32 {
+        self.extra(id).map_or(HOST, |e| e.lender)
+    }
+
+    /// Cell `id`'s weight was taken from `lender` ([`HOST`]: nobody), with
+    /// room for one extra.
+    pub(super) fn lend(&mut self, id: u32, lender: u32) {
+        if self.lender(id) != lender {
+            self.change(id, |e| e.lender = lender);
+        }
+    }
+
+    /// Root `id` ends: what it lent is owed to its own lender, returned.
+    pub(super) fn owe_to_lender(&mut self, id: u32) -> u32 {
+        let lender = self.lender(id);
+        self.extras.retain_mut(|e| {
+            if e.lender == id {
+                e.lender = lender;
+            }
+            !e.is_empty()
+        });
+        lender
     }
 
     /// Cell `id`'s network budget of its own, if any.
@@ -179,10 +234,7 @@ impl Tree {
     /// Cell `id`'s deadline as the time left at `now` (0 if past) and its
     /// action.
     pub fn deadline(&self, id: u32, now: u64) -> Option<(u64, OnDeadline)> {
-        self.extra(id)?.deadline.map(|d| match d.clock {
-            Clock::At(at) => (at.saturating_sub(now), d.on),
-            Clock::Left(left) => (left, d.on),
-        })
+        self.extra(id)?.deadline.map(|d| (d.left(now), d.on))
     }
 
     /// The nearest of cell `id` and its ancestors with a network budget of
@@ -285,25 +337,54 @@ impl Tree {
         self.holds(self.owner_above(id), all, NetBudget::ZERO)
     }
 
-    /// Cell `id` leaves its owner for good as a root, by promotion (design
-    /// D1 of `add-budgets-v2`): it keeps what its subtree took as a budget
-    /// of its own, and every owner above loses it, so a promotion creates
-    /// nothing. Called while it is still linked, with room for one extra;
+    /// Cell `id` leaves its ancestors below `to` for good, by promotion
+    /// (design D1 of `add-budgets-v2`): if it had an owner there, it keeps
+    /// what its subtree took as a budget of its own, and every such owner
+    /// loses it, so a promotion creates nothing. Called while it is still linked, with room for one extra;
     /// never fails.
-    pub(super) fn net_promote(&mut self, id: u32) {
-        let Some(mut owner) = self.owner_above(id) else {
-            return; // unlimited it was, unlimited it stays
+    pub(super) fn net_promote(&mut self, id: u32, to: u32) {
+        let stays = self.owner(to);
+        let Some(mut owner) = self.owner_above(id).filter(|&o| Some(o) != stays) else {
+            return; // unlimited it was, or its owner stays the same
         };
         let took = self.taken(id);
         loop {
             let above = self.owner_above(owner);
             self.change(owner, |e| e.net = e.net.map(|b| b.left(took)));
             match above {
-                Some(o) => owner = o,
-                None => break,
+                Some(o) if Some(o) != stays => owner = o,
+                _ => break,
             }
         }
         self.change(id, |e| e.net = normal(Some(took)));
+    }
+
+    /// Cell `id` leaves its ancestors below `to`, by promotion: of its
+    /// deadline and theirs it keeps the one with the least time left at
+    /// `now` (design D2 of `bound-promotion`), its clock running until
+    /// [`pause`](Self::pause) if it is an ancestor's. Called while it is
+    /// still linked, with room for one extra; never fails.
+    pub(super) fn keep_deadline(&mut self, id: u32, to: u32, now: u64) {
+        if self.extras.is_empty() {
+            return;
+        }
+        let own = self.extra(id).and_then(|e| e.deadline);
+        let mut least = own;
+        let mut at = self.node(id).parent;
+        while at != to {
+            if let Some(d) = self.extra(at).and_then(|e| e.deadline)
+                && least.is_none_or(|l| d.left(now) < l.left(now))
+            {
+                least = Some(Deadline {
+                    clock: Clock::At(now.saturating_add(d.left(now))),
+                    on: d.on,
+                });
+            }
+            at = self.node(at).parent;
+        }
+        if least != own {
+            self.change(id, |e| e.deadline = least);
+        }
     }
 
     /// The extras' invariants, for [`check`](Self::check): in order, of
@@ -319,7 +400,7 @@ impl Tree {
             if self.get(e.id).is_none() {
                 return Err("an extra of a cell not in the tree");
             }
-            if normal(e.net) != e.net || (e.net.is_none() && e.deadline.is_none()) {
+            if normal(e.net) != e.net || e.is_empty() {
                 return Err("an extra in more than one form");
             }
             if e.net.is_some_and(|b| !self.carved(e.id).fits(b)) {

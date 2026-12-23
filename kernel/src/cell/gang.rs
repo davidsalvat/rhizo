@@ -162,18 +162,28 @@ impl GangCell {
     /// Chooses the next thread for `cpu` (turns by identifier, skipping the
     /// threads other CPUs run; design D5) and copies its registers into
     /// `regs`, the CPU's; `None` if there is none.
-    fn choose(&mut self, cpu: usize, now: u64, regs: &mut Registers) -> Option<u32> {
+    /// When no thread can run and the cell's timer is due, the timer fires
+    /// here, under the cell lock, and a thread it woke is chosen (task 3.1
+    /// of `add-signals`).
+    fn choose(&mut self, gang: &Gang, cpu: usize, now: u64, regs: &mut Registers) -> Option<u32> {
         if self.ending.is_some() {
             return None;
         }
         let busy = self.busy;
+        let (last, idle) = (self.live.last, |t| busy.contains(&t));
+        let mut tid = self.live.cell.threads.pick(now, last, idle);
+        if tid.is_none() && self.live.cell.threads.alarm <= now {
+            signals::fire_timer(&mut self.live, Some((gang, cpu)), fp_key(gang.id, 0));
+            tid = self.live.cell.threads.pick(now, last, idle);
+        }
+        let tid = tid?;
         let threads = &mut self.live.cell.threads;
-        let tid = threads.pick(now, self.live.last, |t| busy.contains(&t))?;
         *regs = threads.get(tid)?.regs;
         self.busy[cpu] = tid;
         self.live.last = tid;
         self.count_busy();
         self.live.cpus |= 1 << cpu;
+        self.live.cell.ran = true;
         Some(tid)
     }
 
@@ -243,7 +253,7 @@ impl GangCell {
             }
             Outcome::Block => {
                 self.put_back(cpu, tid, None);
-                After::Switch(self.choose(cpu, now_ns(), regs))
+                After::Switch(self.choose(gang, cpu, now_ns(), regs))
             }
             Outcome::Exit(status) => {
                 self.end(gang, cpu, Ending::Exit(status));
@@ -410,7 +420,9 @@ impl GangCell {
             } else {
                 new_deadline as u32
             };
-            let (mut idle, mut wake) = (s.idle, 0u32);
+            // Only those that may run it (exclusive CPU sets).
+            let may = s.sched.allowed(self.live.cell.id) as u32;
+            let (mut idle, mut wake) = (s.idle & may, 0u32);
             for _ in 0..wanted {
                 let lowest = idle & idle.wrapping_neg();
                 wake |= lowest;
@@ -454,7 +466,7 @@ pub(super) fn start_gang(shared: &Global<Shared>, cpu: usize, live: Box<Live>, k
     let mut regs = Registers::default();
     let first = gang.locked(shared, ptr, |cell| {
         if !keep {
-            return cell.choose(cpu, now_ns(), &mut regs);
+            return cell.choose(gang, cpu, now_ns(), &mut regs);
         }
         let current = cell.live.cell.threads.current();
         let tid = current.tid;
@@ -488,7 +500,7 @@ pub(super) fn join_gang(shared: &Global<Shared>, cpu: usize, ptr: GangPtr, nudge
             cell.live.cell.threads.wake_io();
             disk_looked(&mut cell.live);
         }
-        cell.choose(cpu, now_ns(), &mut regs)
+        cell.choose(gang, cpu, now_ns(), &mut regs)
     });
     run_gang(shared, cpu, ptr, first, regs);
 }

@@ -417,3 +417,29 @@ fn a_transfer_leaves_no_thread_or_descriptor() {
         }
     }
 }
+
+/// Listening replaces a socket nobody listens on, for its user alone, and
+/// nothing else: what `--socket` names by mistake stays, and so does the
+/// socket of a server that runs.
+#[test]
+fn listening_deletes_nothing_but_a_socket() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("rhizo-listen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (notes, socket, link) = (dir.join("notes"), dir.join("socket"), dir.join("link"));
+    std::fs::write(&notes, "mine").unwrap();
+    let refused = |at: &Path| listen(at).unwrap_err();
+    assert!(refused(&notes).contains("no socket of yours"));
+    assert_eq!(std::fs::read(&notes).unwrap(), b"mine");
+    std::os::unix::fs::symlink(&notes, &link).unwrap();
+    assert!(refused(&link).contains("no socket of yours"));
+    assert_eq!(std::fs::read(&link).unwrap(), b"mine");
+    drop(listen(&socket).unwrap());
+    let _runs = listen(&socket).unwrap();
+    assert!(refused(&socket).contains("another server"));
+    assert!(UnixStream::connect(&socket).is_ok());
+    let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let _ = std::fs::remove_dir_all(&dir);
+}

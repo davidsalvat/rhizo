@@ -91,6 +91,7 @@ const _: () = assert!((QUEUE_SIZE as u64 - 1) * BUF >= RX_MIN_OFFERED);
 /// Largest frame sent or received (without the header).
 pub const FRAME_MAX: usize = BUF as usize - HDR;
 const FRAME: u64 = 4096;
+const _: () = assert!(QUEUE_SIZE as u32 == u64::BITS); // `VirtioNet::tx_free`
 /// Frames [`VirtioNet::probe`] takes: per queue, its rings and its buffers.
 pub const FRAMES: usize = 2 * (1 + (QUEUE_SIZE as u64 * BUF / FRAME) as usize);
 /// Layout of a queue in its frame: descriptors, then the available ring,
@@ -114,6 +115,8 @@ pub enum ProbeError {
     Features,
     /// A queue is missing or already in use.
     Queue(u16),
+    /// A queue's notification address is not in the device's registers.
+    NotifyOutside(u16),
     /// No frame for the rings or buffers.
     OutOfMemory,
     /// The device did not answer during its setup, and the caller gave up.
@@ -210,7 +213,7 @@ impl<R: DeviceRegisters> Transport<R> {
 
     /// Gives the selected queue `index` its size and the addresses of its
     /// descriptors, available ring and used ring, and enables it.
-    fn enable_queue(&mut self, index: u16, size: u16, rings: [u64; 3]) {
+    fn enable_queue(&mut self, index: u16, size: u16, rings: [u64; 3]) -> Result<(), ProbeError> {
         match self {
             Self::Mmio(r) => {
                 r.write32(reg::QUEUE_NUM, u32::from(size));
@@ -238,10 +241,16 @@ impl<R: DeviceRegisters> Transport<R> {
                     c.write32(low + 4, (at >> 32) as u32);
                 }
                 let off = c.read16(pci::common::QUEUE_NOTIFY_OFF);
-                p.notify_off[index as usize] = off;
+                // Two bytes there; 16 by 32 bits cannot overflow 64.
+                let at = u64::from(off) * u64::from(p.notify_multiplier);
+                if at + 2 > p.notify_len || at % 2 != 0 {
+                    return Err(ProbeError::NotifyOutside(index));
+                }
+                p.notify_at[index as usize] = at as usize;
                 c.write16(pci::common::QUEUE_ENABLE, 1);
             }
         }
+        Ok(())
     }
 
     /// Tells the device queue `index` has new buffers.
@@ -249,8 +258,7 @@ impl<R: DeviceRegisters> Transport<R> {
         match self {
             Self::Mmio(r) => r.write32(reg::QUEUE_NOTIFY, u32::from(index)),
             Self::Pci(p) => {
-                let at = usize::from(p.notify_off[index as usize]) * p.notify_multiplier as usize;
-                p.notify.write16(at, index);
+                p.notify.write16(p.notify_at[index as usize], index);
             }
         }
     }
@@ -380,8 +388,8 @@ pub struct VirtioNet<R, M> {
     mac: [u8; 6],
     rx: Queue,
     tx: Queue,
-    /// Transmit descriptors the device gave back.
-    tx_free: Vec<u16>,
+    /// Transmit descriptors the device gave back: bit `id` for each.
+    tx_free: u64,
     frame: Vec<u8>,
 }
 
@@ -428,7 +436,7 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioNet<R, M> {
             mac,
             rx,
             tx,
-            tx_free: (0..QUEUE_SIZE).rev().collect(),
+            tx_free: !0,
             frame: vec![0; FRAME_MAX],
         };
         for id in 0..QUEUE_SIZE {
@@ -532,7 +540,7 @@ fn ring<R: DeviceRegisters, M: PhysicalMemory>(
     mem.zero_frame(ring);
     // The driver polls: no interrupts, please.
     mem.write_bytes(ring + AVAIL_AT, &AVAIL_F_NO_INTERRUPT.to_le_bytes());
-    regs.enable_queue(index, size, [ring, ring + AVAIL_AT, ring + USED_AT]);
+    regs.enable_queue(index, size, [ring, ring + AVAIL_AT, ring + USED_AT])?;
     Ok(Queue {
         index,
         size,
@@ -550,14 +558,16 @@ impl<R: DeviceRegisters, M: PhysicalMemory> NetLink for VirtioNet<R, M> {
 
     fn send(&mut self, frame: &[u8]) -> bool {
         while let Some((id, _)) = self.tx.take_used(&self.mem, &mut self.regs) {
-            self.tx_free.push(id);
+            self.tx_free |= 1 << id;
         }
         if frame.len() > FRAME_MAX {
             return false;
         }
-        let Some(id) = self.tx_free.pop() else {
+        if self.tx_free == 0 {
             return false;
-        };
+        }
+        let id = self.tx_free.trailing_zeros() as u16;
+        self.tx_free &= self.tx_free - 1;
         let buf = self.tx.bufs[id as usize];
         self.mem.write_bytes(buf, &[0; HDR]);
         self.mem.write_bytes(buf + HDR as u64, frame);

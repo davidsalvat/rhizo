@@ -1415,3 +1415,257 @@ fn a_file_read_in_order_is_read_ahead() {
     assert_eq!(read(15, 1), []);
     assert_eq!(read(16, 1), [16], "in order");
 }
+
+fn encoded(fs: &Fs) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    fs.encode(&mut bytes);
+    assert_eq!(bytes.len(), fs.encoded_len());
+    bytes
+}
+
+/// A machine whose cell has `/v/d/f` open past its first half, `/v/gone`
+/// open and removed, and works in `/v/d`.
+fn with_open_files() -> (Machine, Entry, [u32; 2]) {
+    let (disk, entry) = made(SMALL);
+    let mut m = Machine::new(disk, &entry);
+    m.call(|fs| fs.mkdir(None, b"/v/d")).unwrap();
+    let f = m.open("/v/d/f", CREATE).unwrap();
+    m.write(f, 0, b"halfrest").unwrap();
+    m.fs.set_offset(f, 4).unwrap();
+    let gone = m.open("/v/gone", CREATE).unwrap();
+    m.write(gone, 0, b"still").unwrap();
+    m.call(|fs| fs.unlink(None, b"/v/gone", false)).unwrap();
+    m.fs.chdir(b"/v/d").unwrap();
+    (m, entry, [f, gone])
+}
+
+fn rest(m: &mut Machine, fd: u32) -> crate::Result<Vec<u8>> {
+    let mut data = vec![0; 16];
+    let n = m.call(|fs| fs.read(fd, &mut data, None))?;
+    data.truncate(n);
+    Ok(data)
+}
+
+/// Spec `snapshots`, "Volumes in snapshots" (format version 20): what a
+/// suspended cell had open on its volume comes back as it was, a removed
+/// file included, and goes for good when the cell closes it.
+#[test]
+fn files_open_on_a_volume_come_back_with_it() {
+    let (mut m, _, [f, gone]) = with_open_files();
+    let bytes = encoded(&m.fs);
+    let parked = m.fs.park();
+    m.fs = Fs::decode(&bytes).unwrap();
+    assert_eq!(encoded(&m.fs), bytes, "one encoding");
+    // Another cell takes every number the volume has free.
+    let mut other = Fs::new();
+    other.mount_live(b"/w", &m.volume, true).unwrap();
+    std::mem::swap(&mut m.fs, &mut other);
+    for i in 0..4 {
+        let fd = m.open(&format!("/w/{i}"), CREATE).unwrap();
+        m.write(fd, 0, b"other").unwrap();
+    }
+    std::mem::swap(&mut m.fs, &mut other);
+
+    assert_eq!(m.fs.kind(f), Err(Error::Io), "no volume yet");
+    m.fs.attach(0, &m.volume).unwrap();
+    m.fs.forget_detached();
+    drop(parked);
+    assert_eq!(rest(&mut m, f).unwrap(), b"rest");
+    assert_eq!(m.read(gone), b"still");
+    m.write(gone, 5, b" here").unwrap();
+    assert_eq!(m.read(gone), b"still here");
+    assert_eq!(m.fs.getcwd(), b"/v/d");
+    let by_name = m.call(|fs| fs.open(None, b"f", READ, 0)).unwrap();
+    assert_eq!(m.read(by_name), b"halfrest");
+    // Nothing else holds the removed file now.
+    let (ino, _) = m.fs.fstat(gone).unwrap().map(|s| (s.ino, s.size)).unwrap();
+    m.fs.close(gone).unwrap();
+    let fd = m.open("/v/new", CREATE).unwrap();
+    assert_eq!(m.fs.fstat(fd).unwrap().unwrap().ino, ino, "its number");
+}
+
+/// A node is known by the commit that made it too: a number used again is
+/// another file, and the descriptor on the one that went fails.
+#[test]
+fn a_number_used_again_is_not_the_file_that_was_open() {
+    let (mut m, _, [f, gone]) = with_open_files();
+    m.sync();
+    let bytes = encoded(&m.fs);
+    m.fs = Fs::new();
+    m.fs.mount_live(b"/v", &m.volume, true).unwrap();
+    for i in 0..4 {
+        m.open(&format!("/v/{i}"), CREATE).unwrap();
+    }
+    m.fs = Fs::decode(&bytes).unwrap();
+    m.fs.attach(0, &m.volume).unwrap();
+    assert_eq!(rest(&mut m, f).unwrap(), b"rest");
+    assert_eq!(rest(&mut m, gone), Err(Error::Io));
+}
+
+/// Spec `snapshots`, "Loaded in another VM" and "Loaded without its
+/// volume": the volume read again from the disk gives the same files; what
+/// was removed is no longer there, and with no volume nothing is.
+#[test]
+fn files_open_on_a_volume_come_back_from_the_disk() {
+    let (mut m, entry, [f, gone]) = with_open_files();
+    m.sync();
+    let (id, commit) = m.volume.stored().unwrap();
+    assert_eq!((id, Ok(commit)), (entry.id, m.volume.durable()));
+    let bytes = encoded(&m.fs);
+    m.disk.cut(|| false);
+    let mut m = Machine::new(m.disk, &entry);
+    m.fs = Fs::decode(&bytes).unwrap();
+    let mut without = m.fs.clone();
+    m.fs.attach(0, &m.volume).unwrap();
+    assert_eq!(rest(&mut m, f).unwrap(), b"rest");
+    assert_eq!(rest(&mut m, gone), Err(Error::Io));
+    assert_eq!(m.fs.getcwd(), b"/v/d");
+
+    without.forget_detached();
+    assert_eq!(without.kind(f), Err(Error::Io));
+    assert!(list(&mut without, "/v").is_empty());
+}
+
+/// The commit a snapshot names holds every change its cell made, asked for
+/// or not.
+#[test]
+fn the_commit_recorded_holds_every_change() {
+    let (mut m, entry, _) = with_open_files();
+    let (_, commit) = m.volume.stored().unwrap();
+    assert!(m.volume.durable().unwrap() < commit);
+    m.sync();
+    assert_eq!(m.volume.durable(), Ok(commit));
+    m.disk.cut(|| false);
+    assert_eq!(names(&m.disk, &entry), ["/v/d", "/v/d/f"]);
+}
+
+/// A call that waited for a commit waits for the next one, through the
+/// mount point its snapshot named.
+#[test]
+fn a_wait_for_a_commit_goes_on_after_a_snapshot() {
+    let (mut m, _, [f, _]) = with_open_files();
+    let (mount, number) = m.fs.sync(f).unwrap().expect("changes");
+    let at = m.fs.mount_point_of(mount).unwrap();
+    let bytes = encoded(&m.fs);
+    m.fs = Fs::decode(&bytes).unwrap();
+    assert_eq!(m.fs.sync_again(at), Err(Error::Io), "no volume yet");
+    m.fs.attach(0, &m.volume).unwrap();
+    let (mount, again) = m.fs.sync_again(at).unwrap();
+    assert!(again >= number);
+    assert_eq!(m.fs.is_durable(mount, again), Ok(false));
+    while m.answer(0) {}
+    assert_eq!(m.fs.is_durable(mount, again), Ok(true));
+}
+
+/// Files with a volume decoded, their other live views forgotten, encode
+/// it as it was.
+#[test]
+fn a_volume_no_one_attached_stays_recorded() {
+    let (mut m, _, [f, _]) = with_open_files();
+    let mut owner = Fs::new();
+    owner.put_file(b"/s/x", b"x").unwrap();
+    let lock = |t| -> Box<dyn Lock> { Box::new(Alone(Mutex::new(t))) };
+    let shared = owner.share(b"/s", lock).unwrap();
+    m.fs.mount_live(b"/first", &shared, false).unwrap();
+    let mut back = Fs::decode(&encoded(&m.fs)).unwrap();
+    assert_eq!(back.detached().len(), 2);
+    back.keep_detached(&[m.fs.live_mount(&m.volume).unwrap()]);
+    m.fs = Fs::decode(&encoded(&back)).unwrap();
+    assert_eq!(m.fs.detached(), [(b"/v".to_vec(), true, false)]);
+    m.fs.attach(0, &m.volume).unwrap();
+    assert_eq!(rest(&mut m, f).unwrap(), b"rest");
+}
+
+/// Bytes that name an open file at no volume's mount point are refused, and
+/// ones that name any node or commit read that node or nothing.
+#[test]
+fn forged_open_files_are_refused_or_closed() {
+    let (m, _, [f, _]) = with_open_files();
+    let good = encoded(&m.fs);
+    let point = m.fs.mount_point_of(0).unwrap();
+    // The working directory's record ends the encoding.
+    let cwd = good.len() - 16;
+    assert_eq!(good[cwd..cwd + 4], point.to_le_bytes());
+    for at in [0, point + 1, u32::MAX] {
+        let mut b = good.clone();
+        b[cwd..cwd + 4].copy_from_slice(&at.to_le_bytes());
+        assert!(Fs::decode(&b).is_err(), "at {at}");
+    }
+    // A working directory elsewhere than its record says.
+    let elsewhere = [&0u32.to_le_bytes(), &good[4..]].concat();
+    assert_eq!(good[..4], point.to_le_bytes());
+    assert!(Fs::decode(&elsewhere).is_err());
+    assert!(Fs::decode(&good[..good.len() - 1]).is_err());
+    assert!(Fs::decode(&[&good[..], &[0]].concat()).is_err());
+    let file = m.fs.fstat(f).unwrap().unwrap().ino as u32;
+    for ino in [file, 1000, u32::MAX] {
+        let mut b = good.clone();
+        b[cwd + 4..cwd + 8].copy_from_slice(&ino.to_le_bytes());
+        let mut fs = Fs::decode(&b).unwrap();
+        fs.attach(0, &m.volume).unwrap();
+        assert_eq!(fs.getcwd(), b"/v", "no directory there");
+    }
+}
+
+/// Design D8: a descriptor open for writing, as bytes from anyone may say it
+/// was, writes nothing through a view that may only read.
+#[test]
+fn a_read_only_view_is_not_written_through_a_forged_descriptor() {
+    let (disk, entry) = made(SMALL);
+    let mut m = Machine::new(disk, &entry);
+    let f = m.open("/v/f", CREATE).unwrap();
+    m.write(f, 0, b"as it was").unwrap();
+    let mut reader = Fs::new();
+    reader.mount_live(b"/v", &m.volume, false).unwrap();
+    let read = OpenFlags {
+        read: true,
+        ..OpenFlags::default()
+    };
+    let r = reader.open(None, b"/v/f", read, 0).unwrap();
+    let (honest, mut forged) = (encoded(&reader), encoded(&reader));
+    // The one description's flags, before its volume's record: found as the
+    // only byte that makes them `O_RDWR` when set.
+    let at = (0..honest.len()).find(|&i| {
+        forged[i] ^= 2;
+        let there = Fs::decode(&forged).is_ok_and(|fs| fs.status_flags(r) == Ok(2));
+        if !there {
+            forged[i] ^= 2;
+        }
+        there
+    });
+    assert!(at.is_some(), "no flags in the encoding");
+    let mut fs = Fs::decode(&forged).unwrap();
+    fs.attach(0, &m.volume).unwrap();
+    std::mem::swap(&mut m.fs, &mut fs);
+    assert_eq!(m.write(r, 0, b"forged"), Err(Error::ReadOnly));
+    assert_eq!(m.call(|fs| fs.truncate(r, 0)), Err(Error::ReadOnly));
+    assert_eq!(rest(&mut m, r).unwrap(), b"as it was");
+}
+
+/// Spec `fork`, "Copies read their source's volumes": a copy changes
+/// nothing on the volume, through a descriptor open for writing too; one
+/// with no volume to write goes on sharing its source's tables.
+#[test]
+fn copies_only_read_volumes() {
+    let (disk, entry) = made(SMALL);
+    let mut m = Machine::new(disk, &entry);
+    let fd = m.open("/v/f", CREATE).unwrap();
+    m.write(fd, 0, b"data").unwrap();
+    let mut copy = m.fs.clone();
+    copy.only_read_volumes();
+    assert!(!copy.shares_with(&m.fs));
+    assert_eq!(copy.write(fd, b"copy", Some(0)), Err(Error::ReadOnly));
+    assert_eq!(copy.unlink(None, b"/v/f", false), Err(Error::ReadOnly));
+    m.write(fd, 0, b"more").unwrap();
+    let mut read = [0; 4];
+    assert_eq!(copy.read(fd, &mut read, Some(0)), Ok(4));
+    assert_eq!(&read, b"more");
+
+    let mut again = copy.clone();
+    again.only_read_volumes();
+    assert!(again.shares_with(&copy), "nothing left to change");
+    let plain = Fs::new();
+    let mut copy = plain.clone();
+    copy.only_read_volumes();
+    assert!(copy.shares_with(&plain));
+}
