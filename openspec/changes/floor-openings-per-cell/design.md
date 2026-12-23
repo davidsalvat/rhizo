@@ -19,7 +19,11 @@ It opens what an exact `--allow` opens, an address denied by name included.
   without the mark must not absorb a narrower one with it when repeats are
   dropped.
 - **`full` marks nothing.** Its intersection with a marked rule is the rule
-  without the mark.
+  without the mark. A policy is `full` or a list of rules, so a cell that needs
+  everything and the model too has the rule `any:0.0.0.0/0` beside the marked
+  one: `rhizo` sends that for `--egress full,model`, where it sends `full` alone
+  today. So that its children may still ask for `full`, `within` takes `full` to
+  be within a rule for every address, port and protocol.
 - **A ceiling has no marks.** It bounds where bytes may go, and is compared with
   `within`. A ceiling made from the egress policy drops them. So `full` as a
   ceiling admits a marked destination, as it does the carved out ones today.
@@ -30,7 +34,10 @@ The intersection of two lists stops at 64 rules, which can only lose marks.
 
 When a cell is placed under a parent, whoever asks, each of its rules is marked
 if a marked rule of the parent contains it, and only then. So by construction no
-child has a mark its parent lacks. The same is done when a cell narrows a
+child has a mark its parent lacks. A marked rule is one address and one TCP
+port, so "contains" here means the same destination: a child's rule for a range,
+several ports or any protocol gets no mark, even if the model is within it. The
+same is done when a cell narrows a
 descendant, against the rules that descendant had: otherwise narrowing to the
 model's rule would cut the model.
 
@@ -50,6 +57,11 @@ approval (version 12) shows the mark, as its egress is written the same way.
 | `narrow`, by a cell | As D3, from what the descendant had |
 | `reparent` under a cell | Where both the cell and the new parent have it |
 | `reparent` to a root, or promotion | Kept, as the policy is |
+
+A mark given to a root that has children does not reach them: their rules are
+intersected with the root's new ones, and theirs have no mark. The host sets the
+policy of each child again, parents first, or the child is made again. Giving it
+to them unasked would widen cells the request does not name.
 
 A connection open through a mark that goes is reset, as today for any narrowed
 policy: `Net::set_egress` calls `enforce`, which resets what `allows` refuses.
@@ -84,7 +96,7 @@ makes the frame malformed.
 | | Kernel of version 12 | Kernel of version 13 |
 |---|---|---|
 | Host of version 12 | As today | Refused with `Error::Version`, as every version difference is |
-| Host of version 13 | The host cannot send the mark. `--egress model --llm` carves the VM's floor as today and says that it opens the endpoint to every cell | The mark |
+| Host of version 13 | The host cannot send the mark. `--egress model --llm` carves the VM's floor as today, with its `floor` audit record, and says that it opens the endpoint to every cell | The mark |
 
 ## D7. Cost
 
@@ -93,3 +105,9 @@ look for a marked rule, so a public destination does no new work.
 `net.egress_check_insns` measures that path and must not rise. A destination
 reached through a mark walks the policy once, at most 64 rules, in place of the
 VM's openings.
+
+That marked path is the one an agent takes to its model, at every connection, so
+it gets a metric of its own, `net.egress_opened_insns`: a TCP destination the
+floor holds, let through by the policy's one marked rule. Its first version, in
+its own commit, measures the same destination carved out of the VM's floor, as
+now, to compare with.

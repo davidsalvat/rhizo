@@ -18,6 +18,8 @@ tcp:192.168.1.5:5432` would then do what only `rhizo up --allow` may.
   one port and TCP.
 - `--egress model --llm URL` sends its rule marked, and no longer changes the
   VM's floor.
+- The help and docs of `rhizo up --model` say that every cell whose policy
+  allows the endpoint reaches it, and name `run --llm` as the narrow way.
 - Copies keep the mark with the policy. A child's rule has it when it is within
   a marked rule of its parent. No file brings it.
 - Control protocol version 13 (reserved; it follows version 12 of

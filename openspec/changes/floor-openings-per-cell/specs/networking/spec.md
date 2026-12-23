@@ -18,11 +18,19 @@ cells that hold the mark only, and go with them. No request of a cell and no
 A fork or a template copy SHALL keep the marks of the policy it copies. A
 child's rule SHALL be marked when, and only when, a marked rule of its parent
 contains it. A cell moved under another SHALL keep a mark only where both have
-it.
+it. A mark given to a cell SHALL NOT reach the children it has already.
 
 #### Scenario: A child that uses the model
 - **WHEN** an agent with the model's rule marked makes one child with that rule and one with egress `none`, and is forked
 - **THEN** the first child and the fork reach the model, and the second child does not
+
+#### Scenario: A mark given late
+- **WHEN** the host marks the model's rule of a root whose child has the same rule, then sets the child's policy to that rule again
+- **THEN** the child gets `EACCES` for the model until its own policy is set, and reaches it afterwards
+
+#### Scenario: A child with more than the model
+- **WHEN** an agent whose policy is a range that holds the model and the model's rule, marked, asks for a child with `full` and for one with that range
+- **THEN** the first is refused, as `full` is not within the agent's policy, and the second is made and gets `EACCES` for the model
 
 ### Requirement: Openings are not in files
 A mark SHALL NOT be written in a snapshot, a bundle or a module, nor taken from
