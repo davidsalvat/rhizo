@@ -25,13 +25,18 @@ being received SHALL count as waiting.
 
 ### Requirement: Rows of ended cells
 The control kernel SHALL keep the rows of at most 1,024 ended cells and
-4 MiB of their output, forgetting first the cell that ended first, and only
-after its watchers got its last output and its end, and the host its audit
-record.
+4 MiB of their output. Past either, the domain with the most of it SHALL
+forget its cell that ended first, only after that cell's watchers got its
+last output and its end, and the host its audit record. A promoted cell
+SHALL count for the domain it came from.
 
 #### Scenario: Run and kill for ever
 - **WHEN** a client runs and kills an idle cell 1,100 times
-- **THEN** the list holds 1,024 ended cells, the last ones, and the audit log has 1,100 ends
+- **THEN** the list holds 1,024 ended cells, and the audit log has 1,100 ends
+
+#### Scenario: A quiet neighbour
+- **WHEN** a cell of one domain prints and ends, and a client in another domain then runs and kills 1,100 cells, some of them promoted to roots first
+- **THEN** the first cell is still listed with its exit status, and its output is still read
 
 ### Requirement: Waiting cells and changes of their parent
 Cells already waiting for a parent SHALL stay when its room shrinks, their

@@ -99,18 +99,34 @@ again. A scoped client cannot even do that, since an ended cell is in no
 subtree. So a client that runs or loads a cell and kills it, again and again,
 grows the table for ever, within every limit of its subtree.
 
-- **The bound: the last 1,024 cells that ended, and 4 MiB of their output.**
-  Past either, the one that ended first is forgotten, as `kill` of an ended
-  cell does. The server keeps their numbers in the order they ended.
+- **The bound: 1,024 rows of ended cells and 4 MiB of their output**, for the
+  whole kernel.
+- **Who loses a row. Decided by the coordinator:** past 1,024 rows, the
+  domain with the most ended rows forgets the one that ended first. Past
+  4 MiB, the domain whose ended rows hold the most output does. A tie goes to
+  the row that ended first. So no domain makes another's exit status and
+  unread output disappear while it has more itself. Closing connections
+  follow the same rule (`crates/rhizo-net/src/wire.rs`).
+- **The domain of a row** is the host's number of a root, kept in the row
+  from the start (one `u32`): its own for a root the operator starts, loads
+  or forks, and its parent row's for any other cell. A move by the operator
+  sets it for the cells that move.
+- **A client inside a domain can bring about new roots:** it can start a
+  child that is promoted when its parent ends, and end the parent, and a cell
+  can promote a descendant. A promoted cell therefore keeps the number in its
+  row, and what it starts later inherits it: it counts for the domain it came
+  from. The numbers are never used again, so one whose root is forgotten
+  stands for that domain only.
 - **When:** once in each turn of the control loop, after watchers got the
-  last output and the end, and the audit records left. Neither is lost.
-- **What the operator sees:** `ps` no longer lists cells that ended long ago,
-  and `attach` to one says there is no such cell. The audit log on the host
-  has every end.
-- **Across domains:** a client that ends many cells pushes out the rows of
-  other domains' ended cells, and with them output that nobody read. It can
-  read nothing by it. A bound for each domain would need the domain kept
-  with each row and a bound on domains. Not done.
+  last output and the end, and the audit records left. A client attached to
+  a cell never loses its end.
+- **What the operator sees:** `ps` no longer lists every cell that ever
+  ended, and `attach` to a forgotten one says there is no such cell. The
+  audit log on the host has every end.
+- **What remains:** many domains with a row each still push out each other's.
+  Only the operator makes domains that count as such.
+- **Work:** at most 1,025 ended rows are looked at for each one forgotten,
+  and so at most 1,025 domains. No other table is kept.
 
 With it the table holds at most the cells of the tree, the waiting ones and
 1,024 rows. Waiting cells loaded as roots are the operator's alone.
@@ -128,5 +144,5 @@ first three.
   An idle cell's file is 13 KiB, so that many hold over 850 MiB of
   snapshots, and each was itself moved over TCP. A row with the parent of
   the row before reuses its walk, so the usual case is one walk.
-- D6: a number kept for each ended row, and the removal of a row past the
-  bound.
+- D6: a pass over the ended rows, in the order they ended, for each row
+  forgotten. Nothing while there are fewer than the bound.

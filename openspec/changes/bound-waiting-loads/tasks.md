@@ -16,6 +16,8 @@
   Verify: the `control` step narrows the parent, sees the cell still listed,
   its resume refused and a new load refused.
 - [ ] 1.4 Kernel: the bound on the rows of ended cells (D6). Verify: the
-  `control` step runs and kills an idle cell 1,100 times: the list holds the
-  last 1,024 that ended, a client watching the first cell got its output and
-  its end, and the audit log has every end.
+  `control` step runs a cell that prints and ends in one domain, then in
+  another runs and kills 1,100, some promoted to roots first. The list holds
+  1,024 ended cells, the first cell among them with its status and its
+  output; a client watching the first of the 1,100 got its end; and the
+  audit log has every end.

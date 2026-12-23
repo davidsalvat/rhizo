@@ -26,8 +26,9 @@ The limits of the subtree the client was given do not hold it back.
   subtree, against its own limits.
 - **The reply says which figure was passed (D4).**
 - **Cells that wait for a parent end with it (D5).**
-- **Rows of ended cells (D6).** The kernel keeps the last 1,024 with at most
-  4 MiB of output. Today it keeps every one until it is told to forget it.
+- **Rows of ended cells (D6).** The kernel keeps 1,024 with at most 4 MiB of
+  output, and past that the domain with the most loses its oldest. Today it
+  keeps every one until it is told to forget it.
 
 ## Impact
 
