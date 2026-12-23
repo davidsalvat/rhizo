@@ -63,6 +63,8 @@ The waiting add is taken out before its child is made, whatever comes of it. If
 the child cannot be made (no memory, `ESTALE`), the approval is spent and the
 cell asks again. Nothing is kept that a later add, a copy or a snapshot of the
 cell could use. This is so today; the spec now says it and a test holds it.
+Once the child was made its label stays taken in the cell, so the very same add
+can only come again after an approval that made none.
 
 ## D5. A parent answers by number still
 

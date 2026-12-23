@@ -1,9 +1,9 @@
 # Tasks
 
-- [ ] 1.1 The new fields of `Approval` and `Answer` in protocol version 12, once
+- [x] 1.1 The new fields of `Approval` and `Answer` in protocol version 12, once
   version 11 is in main. Verify with host tests: round trips, every truncation
   refused, and version 11 read and written as before.
-- [ ] 1.2 The kernel fills them in and compares the answer. Verify with
+- [x] 1.2 The kernel fills them in and compares the answer. Verify with
   in-kernel tests: the limits shown are those of the child made; an answer with
   another request's contents makes no child and leaves it waiting; an approval
   sent twice, or followed by the same add, makes one child.

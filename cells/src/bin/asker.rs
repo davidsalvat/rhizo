@@ -77,8 +77,8 @@
 //! - `root` (task 1.3): adds `net` as `n` (`net 0 P`), then `net` as `m`,
 //!   printing `again E` once answered, and sleeps until it is ended.
 //! - `twice` (change `show-whole-approvals`): adds `net` as `n` (`first
-//!   0 P`), sleeps until the host wakes it, adds the same once more
-//!   (`again E`), prints `done` and sleeps until it is ended.
+//!   E`), sleeps until the host wakes it, adds the same once more (`again
+//!   0 P`), prints `done` and sleeps until it is ended.
 //! - `files` (task 1.5 of `add-cell-modules`): adds the file-only module
 //!   `words` (`add 0 0`), prints `read M` of its `hello.txt` under
 //!   `/opt/modules/words`, `write E` for opening it to write and `create
@@ -1278,7 +1278,7 @@ fn twice() -> i32 {
     let k = open_kernel();
     done(k, b"first", ADD, add(b"net", b"", b"n").get());
     rhizo_cells::sleep_ns(3_600_000_000_000);
-    line(b"again", ask(k, ADD, add(b"net", b"", b"n").get(), &[]).0);
+    done(k, b"again", ADD, add(b"net", b"", b"n").get());
     print(b"done\n");
     loop {
         rhizo_cells::sleep_ns(1_000_000_000);

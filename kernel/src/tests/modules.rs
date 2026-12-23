@@ -396,11 +396,11 @@ fn approvals_are_of_the_module_shown() {
 
 /// Spec `cell-modules`, "The operator's answer names what was shown" and
 /// "An approval holds once": an answer with other contents than the add's
-/// makes no child and leaves it waiting; the right one makes one child,
-/// with the limits shown, and no second when sent again; the same add,
-/// asked again once that child ended, waits for a new approval, which
-/// makes no child once the module is loaded again under its name and
-/// version with other contents.
+/// makes no child and leaves it waiting. The right one, once the module was
+/// loaded again under its name and version with other contents, is spent
+/// and makes none; the same add waits for a new approval, which shows the
+/// new digest and makes one child, with the limits shown, and no second
+/// when sent again.
 fn an_approval_names_what_was_shown_and_holds_once() {
     use rhizo_control::cell::kernel;
     let mut host = Host::new();
@@ -442,15 +442,29 @@ fn an_approval_names_what_was_shown_and_holds_once() {
         assert_eq!(host.host_approvals(), [(id, shown.clone())]);
         assert_eq!(host.tree().children(agent).count(), 0);
     }
+    host.unload_module(b"net", b"1").expect("it was loaded");
+    load(&mut host, 2);
     assert_eq!(host.answer_approval(id, Some(&shown)), Some(true));
-    assert_eq!(host.answer_approval(id, Some(&shown)), None, "sent again");
-    // Audited with the module's digest (design D6).
+    assert_eq!(host.tree().children(agent).count(), 0, "not what was shown");
+    // Audited with the digest it was shown (design D6).
     let named = alloc::format!("digest {}", "01".repeat(16));
     let answered = core::iter::from_fn(crate::audit::take)
         .find(|r| r.kind == crate::audit::Kind::Approved)
         .expect("a record");
     let detail = alloc::string::String::from_utf8_lossy(&answered.detail).into_owned();
     assert!(detail.contains(&named), "{detail}");
+    // The agent asks for the same.
+    host.run(|h| h.asleep(agent));
+    assert!(host.wake(agent));
+    host.run(|h| !h.host_approvals().is_empty());
+    assert_eq!(host.tree().children(agent).count(), 0, "it waits");
+    let (again, new) = host.host_approvals().remove(0);
+    assert_ne!(again, id);
+    assert_eq!(host.answer_approval(id, Some(&new)), None, "spent");
+    assert_eq!(host.answer_approval(again, Some(&shown)), Some(false));
+    assert_eq!(new.grants.as_ref().expect("said").digest, [2; 64]);
+    assert_eq!(host.answer_approval(again, Some(&new)), Some(true));
+    assert_eq!(host.answer_approval(again, Some(&new)), None, "sent again");
     let children: Vec<u32> = host.tree().children(agent).collect();
     assert_eq!(children.len(), 1);
     let made = host.tree().get(children[0]).expect("made").limits();
@@ -459,26 +473,14 @@ fn an_approval_names_what_was_shown_and_holds_once() {
         (made.memory, made.cpu_ns, made.sockets, made.cells),
         (said.memory, said.cpu_ns, said.sockets, said.cells)
     );
-    // It ends, and the agent asks for the same.
-    host.run(|h| h.asleep(agent));
-    assert!(host.kill(children[0]));
-    assert!(host.wake(agent));
-    host.run(|h| !h.host_approvals().is_empty());
-    assert_eq!(host.tree().children(agent).count(), 0, "not made by itself");
-    let (again, same) = host.host_approvals().remove(0);
-    assert_ne!(again, id);
-    assert_eq!(same, shown, "the same add");
-    host.unload_module(b"net", b"1").expect("it was loaded");
-    load(&mut host, 2);
-    assert_eq!(host.answer_approval(again, Some(&same)), Some(true));
     host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
-    // `ESTALE`: not what was shown.
+    // `ESTALE`, then made.
     assert_eq!(
         host.output(agent),
-        Some(&b"kernel 0\nfirst 0 2\nagain 116\ndone\n"[..])
+        Some(&b"kernel 0\nfirst 116\nagain 0 2\ndone\n"[..])
     );
-    assert_eq!(host.tree().children(agent).count(), 0);
     assert!(host.kill(agent));
+    host.run(|_| false);
     assert!(host.drop_template(echo));
     assert!(host.tree().is_empty());
 }
