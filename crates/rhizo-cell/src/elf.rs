@@ -456,6 +456,9 @@ impl<'a> Image<'a> {
                 }
                 frames.free(source, PageSize::Small);
                 let copy = copy.ok_or(ElfError::OutOfMemory)?;
+                // `map_frames` frees the copy if it cannot map it, unless it
+                // failed before taking it.
+                let mut left = Some(copy);
                 if let Err(e) = space::map_frames(
                     pt,
                     mem,
@@ -464,9 +467,11 @@ impl<'a> Image<'a> {
                     zero_from,
                     FRAME_SIZE,
                     s.flags,
-                    &mut |_, _, _| Some(copy),
+                    &mut |_, _, _| left.take(),
                 ) {
-                    frames.free(copy, PageSize::Small);
+                    if let Some(copy) = left {
+                        frames.free(copy, PageSize::Small);
+                    }
                     return Err(error(s.vaddr)(e));
                 }
                 if s.flags.is_executable() {
@@ -536,7 +541,7 @@ impl Aux {
 pub fn build_stack<F: EntryFormat, M: PhysicalMemory>(
     pt: &PageTable<F>,
     mem: &mut M,
-    alloc: &mut impl FnMut() -> Option<u64>,
+    frames: &mut impl Frames,
     aux: &Aux,
     argv: &[&[u8]],
     envp: &[&[u8]],
@@ -587,26 +592,32 @@ pub fn build_stack<F: EntryFormat, M: PhysicalMemory>(
     // The frame of each page mapped, from the top down: what follows is
     // written straight into them, without a walk of the tables per write.
     let pages = (STACK_TOP - align_down(sp, FRAME_SIZE)) / FRAME_SIZE;
-    let mut frames = [0u64; STACK_ARGS_PAGES as usize];
-    for (i, slot) in (1..=pages).zip(&mut frames) {
-        let frame = alloc().ok_or(ElfError::OutOfMemory)?;
+    let mut mapped = [0u64; STACK_ARGS_PAGES as usize];
+    for (i, slot) in (1..=pages).zip(&mut mapped) {
+        let frame = frames.alloc().ok_or(ElfError::OutOfMemory)?;
         mem.zero_frame(frame);
-        pt.map(
-            mem,
-            alloc,
-            STACK_TOP - i * FRAME_SIZE,
-            frame,
-            PageSize::Small,
-            rw,
-        )
-        .map_err(|_| ElfError::OutOfMemory)?;
+        let page = STACK_TOP - i * FRAME_SIZE;
+        if pt
+            .map(
+                mem,
+                &mut || frames.alloc(),
+                page,
+                frame,
+                PageSize::Small,
+                rw,
+            )
+            .is_err()
+        {
+            frames.free(frame, PageSize::Small);
+            return Err(ElfError::OutOfMemory);
+        }
         *slot = frame;
     }
     // The physical address of stack address `addr` (below the top, at or
     // above `sp`: in a page just mapped).
     let phys = |addr: u64| {
         let page = (STACK_TOP - (addr & !(FRAME_SIZE - 1))) / FRAME_SIZE;
-        frames[page as usize - 1] + (addr & (FRAME_SIZE - 1))
+        mapped[page as usize - 1] + (addr & (FRAME_SIZE - 1))
     };
     // Writes `bytes` at stack address `addr`, a page at a time.
     let write = |mem: &mut _, addr: u64, bytes: &[u8]| {
@@ -722,19 +733,11 @@ pub(crate) mod tests {
         );
     }
 
-    fn table() -> (
-        PageTable<Aarch64>,
-        FakePhysicalMemory,
-        impl FnMut() -> Option<u64>,
-    ) {
+    fn table() -> (PageTable<Aarch64>, FakePhysicalMemory, CountingFrames) {
         let mut mem = FakePhysicalMemory::new();
-        let mut next = 0x100_0000u64;
-        let mut alloc = move || {
-            next += 0x1000;
-            Some(next)
-        };
-        let pt = PageTable::new(&mut mem, &mut alloc).unwrap();
-        (pt, mem, alloc)
+        let mut frames = CountingFrames::new(1024);
+        let pt = PageTable::new(&mut mem, &mut || frames.alloc()).unwrap();
+        (pt, mem, frames)
     }
 
     /// A dynamically linked program parses from its first bytes: position
@@ -954,11 +957,11 @@ pub(crate) mod tests {
     fn stack_has_argc_argv_envp_and_auxv() {
         let data = sample();
         let image = Image::parse(&data, Machine::Aarch64).unwrap();
-        let (pt, mut mem, mut alloc) = table();
+        let (pt, mut mem, mut frames) = table();
         let sp = build_stack(
             &pt,
             &mut mem,
-            &mut alloc,
+            &mut frames,
             &Aux::of(&image, 0),
             &[b"hello", b"-v"],
             &[b"A=1"],
@@ -1035,8 +1038,8 @@ pub(crate) mod tests {
         // 16 random bytes and 5000 + 1 bytes of string: two pages of
         // strings, the words below them still in the second page.
         let long = alloc::vec![b'q'; 5000];
-        let (pt, mut mem, mut alloc) = table();
-        let sp = build_stack(&pt, &mut mem, &mut alloc, &aux, &[&long], &[], [0; 16]).unwrap();
+        let (pt, mut mem, mut frames) = table();
+        let sp = build_stack(&pt, &mut mem, &mut frames, &aux, &[&long], &[], [0; 16]).unwrap();
         assert_eq!(align_down(sp, FRAME_SIZE), STACK_TOP - 2 * FRAME_SIZE);
         assert_eq!(
             mapped_stack(&pt, &mem),
@@ -1057,8 +1060,8 @@ pub(crate) mod tests {
         let image = Image::parse(&data, Machine::Aarch64).unwrap();
         let aux = Aux::of(&image, 0);
         let long: Vec<u8> = (0..9000u32).map(|i| b'a' + (i % 26) as u8).collect();
-        let (pt, mut mem, mut alloc) = table();
-        let sp = build_stack(&pt, &mut mem, &mut alloc, &aux, &[&long], &[], [0; 16]).unwrap();
+        let (pt, mut mem, mut frames) = table();
+        let sp = build_stack(&pt, &mut mem, &mut frames, &aux, &[&long], &[], [0; 16]).unwrap();
         let mut b = [0u8; 8];
         memory::copy_from(&pt, &mem, sp + 8, &mut b).unwrap();
         let mut got = alloc::vec![0u8; long.len() + 1];
@@ -1066,15 +1069,15 @@ pub(crate) mod tests {
         assert_eq!(&got[..long.len()], &long[..]);
         assert_eq!(got[long.len()], 0);
         let huge = alloc::vec![b'x'; (STACK_ARGS_PAGES * FRAME_SIZE) as usize];
-        let (pt, mut mem, mut alloc) = table();
+        let (pt, mut mem, mut frames) = table();
         assert_eq!(
-            build_stack(&pt, &mut mem, &mut alloc, &aux, &[&huge], &[], [0; 16]),
+            build_stack(&pt, &mut mem, &mut frames, &aux, &[&huge], &[], [0; 16]),
             Err(ElfError::OutOfMemory)
         );
         let many: Vec<&[u8]> = alloc::vec![&long[..7000]; 10];
-        let (pt, mut mem, mut alloc) = table();
+        let (pt, mut mem, mut frames) = table();
         assert_eq!(
-            build_stack(&pt, &mut mem, &mut alloc, &aux, &many, &[], [0; 16]),
+            build_stack(&pt, &mut mem, &mut frames, &aux, &many, &[], [0; 16]),
             Err(ElfError::OutOfMemory)
         );
         // Refused before a page of it is mapped.
@@ -1095,8 +1098,8 @@ pub(crate) mod tests {
             let image = Image::parse(&data, Machine::Aarch64).unwrap();
             let argv: Vec<&[u8]> = argv.iter().map(|s| &s[..]).collect();
             let envp: Vec<&[u8]> = envp.iter().map(|s| &s[..]).collect();
-            let (pt, mut mem, mut alloc) = table();
-            let got = build_stack(&pt, &mut mem, &mut alloc, &Aux::of(&image, 0), &argv, &envp, [9; 16]);
+            let (pt, mut mem, mut frames) = table();
+            let got = build_stack(&pt, &mut mem, &mut frames, &Aux::of(&image, 0), &argv, &envp, [9; 16]);
             let Ok(sp) = got else {
                 proptest::prop_assert_eq!(got, Err(ElfError::OutOfMemory));
                 proptest::prop_assert!(mapped_stack(&pt, &mem).is_empty());
@@ -1133,12 +1136,12 @@ pub(crate) mod tests {
         assert_eq!(Machine::X86_64.hwcap(), 0);
         let data = sample();
         let image = Image::parse(&data, Machine::Aarch64).unwrap();
-        let (pt, mut mem, mut alloc) = table();
+        let (pt, mut mem, mut frames) = table();
         let aux = Aux {
             hwcap: Machine::Aarch64.hwcap(),
             ..Aux::of(&image, 0)
         };
-        let sp = build_stack(&pt, &mut mem, &mut alloc, &aux, &[b"a"], &[], [0; 16]).unwrap();
+        let sp = build_stack(&pt, &mut mem, &mut frames, &aux, &[b"a"], &[], [0; 16]).unwrap();
         let word = |at: u64| {
             let mut b = [0u8; 8];
             memory::copy_from(&pt, &mem, at, &mut b).unwrap();

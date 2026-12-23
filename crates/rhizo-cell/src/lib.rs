@@ -398,7 +398,7 @@ pub fn start_at<F: EntryFormat>(
         hwcap: machine.hwcap(),
         ..layout.aux
     };
-    let stack = elf::build_stack(&pt, mem, &mut || frames.alloc(), &aux, argv, envp, random);
+    let stack = elf::build_stack(&pt, mem, frames, &aux, argv, envp, random);
     match stack {
         Ok(sp) => {
             let mut cell = Cell::new(id, pt.root(), layout.pc, sp, layout.brk_start);
