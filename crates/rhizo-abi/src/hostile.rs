@@ -239,8 +239,10 @@ impl<F: EntryFormat> Machine<F> {
             pages: &mut self.pages,
         };
         let outcome = self.abi.handle(&mut self.cell, &mut cx);
-        // A call waiting on descriptors runs again as the next one.
+        // A call waiting on descriptors runs again as the next one. The
+        // kernel looks for such a wait only after `Block`.
         if let rhizo_cell::threads::Wait::Io { .. } = self.cell.threads.current().wait {
+            assert_eq!(outcome, Outcome::Block);
             self.cell.threads.current_mut().wait = rhizo_cell::threads::Wait::Ready;
         }
         (outcome, self.cell.regs().gpr[0] as i64)

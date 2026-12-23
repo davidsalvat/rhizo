@@ -215,10 +215,12 @@ impl World {
         };
         let out = self.abi.handle(&mut self.cell, &mut cx);
         // A thread waiting on descriptors keeps its deadline and makes its
-        // call again when it runs, as the kernel does when it wakes it.
+        // call again when it runs, as the kernel does when it wakes it. The
+        // kernel looks for such a wait only after `Block`.
         let thread = self.cell.threads.current_mut();
         self.io = match thread.wait {
             Wait::Io { until } => {
+                assert_eq!(out, Outcome::Block);
                 thread.wait = Wait::Ready;
                 self.deadline = until;
                 Some(until)

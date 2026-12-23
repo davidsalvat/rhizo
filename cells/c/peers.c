@@ -2,17 +2,27 @@
 // argument; the in-kernel tests place the cells in the tree:
 //
 // - `target`: a SA_SIGINFO handler for SIGTERM, then prints `ready` and
-//   waits for it; prints who sent it (`si_pid`, `si_code`), then, below a
+//   waits for it; prints who sent it (`si_pid`, `si_uid`, `si_code`), then, below a
 //   root, sends SIGUSR1 to number 1 of its domain, its parent, and prints
 //   the error;
 // - `send N`: sends SIGTERM to number N of its domain, then to N + 40,
 //   which no cell has, prints each result and waits to be ended (its
 //   children end with it);
-// - `grant LABEL`: opens `/run/rhizo/cell/LABEL` with O_PATH, prints what
-//   reading it and opening it to observe and to give input return, then
-//   sends SIGTERM with pidfd_send_signal and prints the result;
-// - `hold LABEL`: the same, but prints `ready` once the descriptor is open
-//   and waits for the file `/go` before sending.
+// - `grant LABEL [SIG]`: opens `/run/rhizo/cell/LABEL` with O_PATH, prints
+//   what reading it and opening it to observe and to give input return,
+//   then sends SIG (SIGTERM by default) with pidfd_send_signal and prints
+//   the result;
+// - `hold LABEL [SIG]`: the same, but prints `ready` once the descriptor is
+//   open and waits for the file `/go` before sending;
+// - `sink [all]`: a handler for every signal a cell may catch, recording
+//   which arrived; prints `ready`, then waits for the file `/end` (with
+//   `all`: for every such signal instead) and prints them as `got MASK`,
+//   bit N - 1 for signal N;
+// - `sweep CHILD`: a sink that, once the file `/go` exists, sends every
+//   signal to every number from 1 to 1000 of its domain: to itself and to
+//   CHILD only those it may catch, as they must arrive. It prints how many
+//   calls to those two failed, how many to the other numbers did not
+//   return ESRCH, and what it received, then waits for the file `/end`.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -30,11 +40,13 @@
 static volatile sig_atomic_t hits;
 static volatile pid_t from;
 static volatile int code;
+static volatile uid_t uid;
 
 static void on_term(int sig, siginfo_t *info, void *context) {
     (void)sig;
     (void)context;
     from = info->si_pid;
+    uid = info->si_uid;
     code = info->si_code;
     hits++;
 }
@@ -56,7 +68,7 @@ static int target(void) {
     while (hits == 0) {
         sigsuspend(&waiting);
     }
-    printf("SIGTERM from %d code %d\n", (int)from, code);
+    printf("SIGTERM from %d uid %d code %d\n", (int)from, (int)uid, code);
     if (getpid() != 1) {
         int r = kill(1, SIGUSR1);
         printf("kill parent: %d errno %d\n", r, r == 0 ? 0 : errno);
@@ -68,7 +80,13 @@ static void result(const char *what, long r) {
     printf("%s: %ld errno %d\n", what, r, r < 0 ? errno : 0);
 }
 
-static int through(const char *label, int wait) {
+static void wait_for(const char *path) {
+    while (access(path, F_OK) != 0) {
+        usleep(1000);
+    }
+}
+
+static int through(const char *label, int wait, int sig) {
     char path[96];
     snprintf(path, sizeof path, "/run/rhizo/cell/%s", label);
     int fd = open(path, O_PATH | O_CLOEXEC);
@@ -83,11 +101,90 @@ static int through(const char *label, int wait) {
     if (wait) {
         printf("ready\n");
         fflush(stdout);
-        while (access("/go", F_OK) != 0) {
-            usleep(1000);
+        wait_for("/go");
+    }
+    result("pidfd_send_signal", syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0));
+    return 0;
+}
+
+static unsigned long long got;
+
+static void on_any(int sig) {
+    __atomic_or_fetch(&got, 1ULL << (sig - 1), __ATOMIC_RELAXED);
+}
+
+// Whether a cell may catch `sig`: not SIGKILL, SIGSTOP or the two
+// real-time signals glibc keeps for itself.
+static int catchable(int sig) {
+    return sig != SIGKILL && sig != SIGSTOP && sig != 32 && sig != 33;
+}
+
+static unsigned long long all_caught(void) {
+    unsigned long long all = 0;
+    for (int sig = 1; sig <= 64; sig++) {
+        if (catchable(sig)) {
+            all |= 1ULL << (sig - 1);
         }
     }
-    result("pidfd_send_signal", syscall(SYS_pidfd_send_signal, fd, SIGTERM, NULL, 0));
+    return all;
+}
+
+// Installs `on_any` for every signal a cell may catch.
+static int catch_all(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_any;
+    sa.sa_flags = SA_RESTART;
+    for (int sig = 1; sig <= 64; sig++) {
+        if (catchable(sig) && sigaction(sig, &sa, NULL) != 0) {
+            printf("sigaction %d: errno %d\n", sig, errno);
+            return 1;
+        }
+    }
+    printf("ready\n");
+    fflush(stdout);
+    return 0;
+}
+
+static int sink(int all) {
+    if (catch_all() != 0) {
+        return 1;
+    }
+    if (all) {
+        while (__atomic_load_n(&got, __ATOMIC_RELAXED) != all_caught()) {
+            usleep(1000);
+        }
+    } else {
+        wait_for("/end");
+    }
+    printf("got %llx\n", __atomic_load_n(&got, __ATOMIC_RELAXED));
+    return 0;
+}
+
+static int sweep(int child) {
+    if (catch_all() != 0) {
+        return 1;
+    }
+    wait_for("/go");
+    int self = getpid(), failed = 0, reached = 0;
+    for (int pid = 1; pid <= 1000; pid++) {
+        for (int sig = 1; sig <= 64; sig++) {
+            long r;
+            if (pid == self || pid == child) {
+                if (catchable(sig)) {
+                    r = syscall(SYS_kill, pid, sig);
+                    failed += r != 0;
+                }
+            } else {
+                r = syscall(SYS_kill, pid, sig);
+                reached += !(r == -1 && errno == ESRCH);
+            }
+        }
+    }
+    printf("failed %d reached %d got %llx\n", failed, reached,
+           __atomic_load_n(&got, __ATOMIC_RELAXED));
+    fflush(stdout);
+    wait_for("/end"); // its child ends with it
     return 0;
 }
 
@@ -100,11 +197,18 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "target") == 0) {
         return target();
     }
+    int sig = argc > 3 ? atoi(argv[3]) : SIGTERM;
     if (argc > 2 && strcmp(argv[1], "grant") == 0) {
-        return through(argv[2], 0);
+        return through(argv[2], 0, sig);
     }
     if (argc > 2 && strcmp(argv[1], "hold") == 0) {
-        return through(argv[2], 1);
+        return through(argv[2], 1, sig);
+    }
+    if (argc > 1 && strcmp(argv[1], "sink") == 0) {
+        return sink(argc > 2 && strcmp(argv[2], "all") == 0);
+    }
+    if (argc > 2 && strcmp(argv[1], "sweep") == 0) {
+        return sweep(atoi(argv[2]));
     }
     if (argc > 2 && strcmp(argv[1], "send") == 0) {
         int pid = atoi(argv[2]);
