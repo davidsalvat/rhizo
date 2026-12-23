@@ -168,6 +168,8 @@ pub enum Error {
     /// The cell's network budget has all its connections through the card
     /// open (`ENOBUFS`).
     NoBufs,
+    /// The kernel has no memory for it (`ENOMEM`).
+    NoMemory,
 }
 
 impl Error {
@@ -175,6 +177,7 @@ impl Error {
     pub const fn errno(self) -> i64 {
         match self {
             Error::Again => 11,
+            Error::NoMemory => 12,
             Error::Access => 13,
             Error::TooMany => 23,
             Error::Pipe => 32,

@@ -86,7 +86,7 @@ numbers.
 
 #### Scenario: Connections still closing
 - **WHEN** a cell closes as many connections through the network card as it may have sockets, and the peers do not close theirs
-- **THEN** its next socket is refused with `-ENFILE` until one is done or 60 seconds passed, and once cells ended, what they wrote last is still sent, on at most 256 such connections in the whole kernel: past that the domain with the most of them loses its oldest
+- **THEN** its next socket opens and one of those connections ends in its place, first one whose peer has all the cell sent, so that its open sockets and its connections still closing are never more than its quota; and once cells ended, what they wrote last is still sent, on at most 256 such connections in the whole kernel: past that the domain with the most of them loses one
 
 ### Requirement: No data crosses cells through memory
 Memory given to a cell (a fresh mapping, its heap, the private copy of a

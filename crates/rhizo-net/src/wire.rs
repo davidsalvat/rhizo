@@ -223,6 +223,21 @@ impl Wire {
             || self.iface.ip_addrs().iter().any(subnet)
     }
 
+    /// Drops one of the closing connections `of` picks, buffers and all: the
+    /// oldest whose peer has all it was sent and only has to close its own
+    /// side, or else the oldest. The peer is reset when it next sends.
+    fn drop_closing(&mut self, of: impl Fn(&Closing) -> bool) {
+        use tcp::State::{Closed, FinWait2, TimeWait};
+        let sent = |c: &Closing| {
+            let state = self.sockets.get::<tcp::Socket>(c.handle).state();
+            matches!(state, Closed | FinWait2 | TimeWait)
+        };
+        let oldest = self.closing.iter().position(|c| of(c) && sent(c));
+        if let Some(i) = oldest.or_else(|| self.closing.iter().position(&of)) {
+            self.sockets.remove(self.closing.remove(i).handle);
+        }
+    }
+
     fn set_address(&mut self, cidr: Option<([u8; 4], u8)>, gateway: Option<[u8; 4]>) {
         self.iface.update_ip_addrs(|addrs| {
             addrs.clear();
@@ -442,6 +457,11 @@ impl Net {
         let card = self.card_port()?;
         let domain = self.caller.map_or(0, |c| c.domain);
         let wire = self.wire.as_mut().ok_or(Error::NetUnreach)?;
+        // Room for every open connection among those closing, this one too:
+        // closing, which cannot fail, takes no memory.
+        let open = wire.sockets.iter().count() - wire.closing.len();
+        let room = wire.closing.try_reserve(open + 1);
+        room.map_err(|_| Error::NoMemory)?;
         let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0u8; TCP_BUF]),
             tcp::SocketBuffer::new(vec![0u8; TCP_BUF]),
@@ -599,53 +619,50 @@ impl Net {
         }
     }
 
-    /// How many connections of the calling cell are still closing: they
-    /// count against its sockets.
-    pub fn closing(&self) -> usize {
+    /// Keeps at most `left` of the calling cell's connections still closing:
+    /// they count against its sockets, and give way to those it opens.
+    pub fn limit_closing(&mut self, left: usize) {
         let net = self.caller.map_or(0, |c| c.key);
-        let closing = self.wire.as_ref().map_or(&[][..], |w| &w.closing);
-        closing.iter().filter(|c| !c.orphan && c.net == net).count()
+        let mine = |c: &Closing| !c.orphan && c.net == net;
+        let Some(wire) = self.wire.as_mut().filter(|w| w.closing.len() > left) else {
+            return;
+        };
+        for _ in left..wire.closing.iter().filter(|c| mine(c)).count() {
+            wire.drop_closing(mine);
+        }
     }
 
     /// The cell of network `net` ended or was suspended: its connections
     /// still closing go on, so that its last bytes arrive, within
-    /// [`ORPHANS_MAX`].
+    /// [`ORPHANS_MAX`]. It takes no memory: cells end when there is none.
     pub fn wire_orphan(&mut self, net: u32) {
-        let Some(Wire {
-            sockets, closing, ..
-        }) = self.wire.as_mut()
-        else {
+        let mine = |c: &Closing| !c.orphan && c.net == net;
+        let Some(wire) = self.wire.as_mut().filter(|w| w.closing.iter().any(mine)) else {
             return;
         };
-        let mut left = false;
-        for c in closing.iter_mut().filter(|c| !c.orphan && c.net == net) {
-            (c.orphan, left) = (true, true);
-        }
-        if !left {
-            return;
-        }
-        // Those aborted leave at the next poll, which sends their resets.
-        let open = |sockets: &SocketSet<'_>, c: &Closing| {
-            c.orphan && sockets.get::<tcp::Socket>(c.handle).state() != tcp::State::Closed
-        };
-        let mut most: Vec<(u32, usize)> = Vec::new();
-        for c in closing.iter().filter(|c| open(sockets, c)) {
-            match most.iter_mut().find(|(d, _)| *d == c.domain) {
-                Some((_, n)) => *n += 1,
-                None => most.push((c.domain, 1)),
+        // How many each domain has (0: a free place). One more than allowed
+        // is the most there ever are, so no more domains than that.
+        let mut held = [(0u32, 0usize); ORPHANS_MAX + 1];
+        let count = |held: &mut [(u32, usize)], domain| {
+            let place = held.iter().position(|&(d, n)| n > 0 && d == domain);
+            let place = place.or_else(|| held.iter().position(|&(_, n)| n == 0));
+            if let Some(i) = place {
+                held[i] = (domain, held[i].1 + 1);
             }
+        };
+        let mut orphans = 0;
+        for c in wire.closing.iter().filter(|c| c.orphan) {
+            count(&mut held, c.domain);
+            orphans += 1;
         }
-        let count: usize = most.iter().map(|(_, n)| n).sum();
-        for _ in ORPHANS_MAX..count {
-            let Some((domain, n)) = most.iter_mut().max_by_key(|(_, n)| *n) else {
-                return;
-            };
-            *n -= 1;
-            let oldest = closing
-                .iter()
-                .find(|c| c.domain == *domain && open(sockets, c));
-            if let Some(c) = oldest {
-                sockets.get_mut::<tcp::Socket>(c.handle).abort();
+        while let Some(c) = wire.closing.iter_mut().find(|c| mine(c)) {
+            c.orphan = true;
+            count(&mut held, c.domain);
+            if orphans < ORPHANS_MAX {
+                orphans += 1;
+            } else if let Some((domain, n)) = held.iter_mut().max_by_key(|(_, n)| *n) {
+                *n -= 1;
+                wire.drop_closing(|c| c.orphan && c.domain == *domain);
             }
         }
     }

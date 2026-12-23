@@ -318,14 +318,28 @@ fn open_in(w: &mut World, net: u32, domain: u32) -> Handle {
     s
 }
 
-/// The state of the peer's side of each connection it kept, in order.
-fn kept(w: &World) -> Vec<tcp::State> {
-    let sockets = w.peer.sockets.iter();
-    let states = sockets.filter_map(|(_, s)| match s {
-        smoltcp::socket::Socket::Tcp(t) => Some(t.state()),
-        _ => None,
-    });
-    states.filter(|s| *s != tcp::State::Listen).collect()
+/// Whether the kernel still has each connection the peer kept, in order:
+/// the peer sends on all of them, and is reset on those that are gone.
+fn kept(w: &mut World) -> Vec<bool> {
+    fn tcp<'a, 's>(s: &'a mut smoltcp::socket::Socket<'s>) -> Option<&'a mut tcp::Socket<'s>> {
+        match s {
+            smoltcp::socket::Socket::Tcp(t) if t.state() != tcp::State::Listen => Some(t),
+            _ => None,
+        }
+    }
+    for t in w.peer.sockets.iter_mut().filter_map(|(_, s)| tcp(s)) {
+        t.send_slice(b"?").unwrap();
+    }
+    w.run(20);
+    let sockets = w.peer.sockets.iter_mut().filter_map(|(_, s)| tcp(s));
+    sockets.map(|t| t.state() != tcp::State::Closed).collect()
+}
+
+/// Drops all but `left` of network `net`'s connections still closing.
+fn limit_closing(w: &mut World, net: u32, left: usize) {
+    w.net.enter(Ports::new(net));
+    w.net.limit_closing(left);
+    w.net.leave();
 }
 
 /// What a cell writes just before it ends reaches the peer.
@@ -359,11 +373,71 @@ fn connections_of_ended_cells_are_bounded_by_domain() {
         w.net.drop_network(net);
         w.run(2);
     }
-    let kept = kept(&w);
-    assert_eq!(kept[0], tcp::State::CloseWait, "the other domain's");
-    let mut want = vec![tcp::State::Closed; 3];
-    want.resize(ORPHANS_MAX + 2, tcp::State::CloseWait);
+    let kept = kept(&mut w);
+    assert!(kept[0], "the other domain's");
+    let mut want = vec![false; 3];
+    want.resize(ORPHANS_MAX + 2, true);
     assert_eq!(kept[1..], want, "the oldest three of domain 2");
+}
+
+/// With as many domains as there may be such connections, one more costs
+/// one of them its own, and no more.
+#[test]
+fn connections_of_ended_cells_of_many_domains_stay_bounded() {
+    let mut w = World::new();
+    for net in 1..ORPHANS_MAX as u32 + 2 {
+        let s = open_in(&mut w, net, net);
+        w.net.release(s);
+        w.net.drop_network(net);
+        w.run(2);
+    }
+    let kept = kept(&mut w);
+    let lost = kept.iter().filter(|k| !**k).count();
+    assert_eq!((kept.len(), lost), (ORPHANS_MAX + 1, 1));
+}
+
+/// A cell's connections still closing leave at once when its sockets need
+/// their place, its own only and the oldest first.
+#[test]
+fn closing_connections_give_way_at_once() {
+    let mut w = World::new();
+    let other = open_in(&mut w, 2, 2);
+    let mine: Vec<_> = (0..4).map(|_| open_in(&mut w, 1, 1)).collect();
+    w.net.release(other);
+    for s in mine {
+        w.net.release(s);
+        limit_closing(&mut w, 1, 2); // the card is not polled between them
+    }
+    assert_eq!(kept(&mut w), [true, false, false, true, true]);
+}
+
+/// The one that leaves is one whose peer has all it was sent, if there is
+/// any, however old one still sending is.
+#[test]
+fn closing_connections_still_sending_stay_longest() {
+    let mut w = World::new();
+    let data = [7u8; 5000]; // more than the peer takes before it reads
+    let sending = open_in(&mut w, 1, 1);
+    let sent = open_in(&mut w, 1, 1);
+    assert_eq!(w.net.send(sending, &data, None), Ok(data.len()));
+    w.net.release(sending);
+    w.net.release(sent);
+    w.run(50);
+    limit_closing(&mut w, 1, 1);
+    let mut got = Vec::new();
+    for _ in 0..200 {
+        let first = w.peer.sockets.iter_mut().find_map(|(_, s)| match s {
+            smoltcp::socket::Socket::Tcp(t) => Some(t),
+            _ => None,
+        });
+        let _ = first.unwrap().recv(|b| {
+            got.extend_from_slice(b);
+            (b.len(), ())
+        });
+        w.run(10);
+    }
+    assert_eq!(got.len(), data.len());
+    assert_eq!(kept(&mut w), [true, false]);
 }
 
 #[test]

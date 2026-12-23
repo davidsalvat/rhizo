@@ -174,6 +174,19 @@ pub(crate) fn socket<F, M, T, A: Frames, S: Services>(
     open_fd(cx, h, flags)
 }
 
+/// A descriptor for kernel socket `h`: the cell's connections still closing
+/// count as its sockets too, and make room for it.
+pub(crate) fn socket_fd<F, M, T, A: Frames, S: Services>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    h: Handle,
+    nonblock: bool,
+    cloexec: bool,
+) -> rhizo_fs::Result<rhizo_fs::Fd> {
+    let fd = cx.fs.socket_fd(h, nonblock, cloexec)?;
+    cx.net.net().limit_closing(cx.fs.sockets_left());
+    Ok(fd)
+}
+
 /// A descriptor for new socket `h` (released if none is free), the
 /// socket counted against the cell's memory at its full size (design D4
 /// and D23 of `add-cell-hierarchy`) until its last descriptor closes.
@@ -182,20 +195,12 @@ fn open_fd<F, M, T, A: Frames, S: Services>(
     h: Handle,
     flags: u64,
 ) -> i64 {
-    // Its connections still closing count too.
-    let closing = cx.net.net().closing();
-    if closing > 0 && closing >= cx.fs.sockets_left() {
-        cx.net.net().release(h);
-        return err(rhizo_fs::Error::TooManySockets);
-    }
     let before = cx.held();
     if !cx.store(rhizo_net::SOCKET_BYTES) {
         cx.net.net().release(h);
         return -ENOMEM;
     }
-    let opened = cx
-        .fs
-        .socket_fd(h, flags & SOCK_NONBLOCK != 0, flags & SOCK_CLOEXEC != 0);
+    let opened = socket_fd(cx, h, flags & SOCK_NONBLOCK != 0, flags & SOCK_CLOEXEC != 0);
     cx.settle(rhizo_net::SOCKET_BYTES, before);
     match opened {
         Ok(fd) => fd as i64,
