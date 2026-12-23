@@ -12,6 +12,7 @@ pub mod frames;
 pub mod heap;
 pub mod memmap;
 pub mod paging;
+pub mod quiet;
 
 /// Size of a physical frame and of a small page.
 pub const FRAME_SIZE: u64 = 4096;
