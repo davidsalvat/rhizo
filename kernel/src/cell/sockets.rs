@@ -211,8 +211,9 @@ pub fn close_parked(snapshot: &Snapshot) {
 /// ([`resume_network`]), or until its snapshot is dropped
 /// ([`forget_network`]).
 pub(super) fn release_sockets(fs: &Fs, id: u32, network_ends: bool) {
-    let policy = network_ends && POLICIES.load(Ordering::Acquire);
-    if fs.has_sockets() || policy {
+    let policies = POLICIES.load(Ordering::Acquire);
+    let policy = network_ends && policies;
+    if fs.has_sockets() || policies {
         with_net_noted(|net| {
             for h in fs.sockets() {
                 net.forget(h, id);
@@ -221,6 +222,8 @@ pub(super) fn release_sockets(fs: &Fs, id: u32, network_ends: bool) {
             if policy {
                 net.drop_network(id);
                 POLICIES.store(net.has_policies(), Ordering::Release);
+            } else {
+                net.wire_orphan(id);
             }
         });
     }

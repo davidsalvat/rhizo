@@ -84,6 +84,10 @@ numbers.
 - **WHEN** cells make directories with the longest names until refused, while another cell takes all memory it can
 - **THEN** each is refused with `-ENOSPC`, all end, the kernel keeps running, and every frame comes back
 
+#### Scenario: Connections still closing
+- **WHEN** a cell closes as many connections through the network card as it may have sockets, and the peers do not close theirs
+- **THEN** its next socket is refused with `-ENFILE` until one is done or 60 seconds passed, and once cells ended, what they wrote last is still sent, on at most 256 such connections in the whole kernel: past that the domain with the most of them loses its oldest
+
 ### Requirement: No data crosses cells through memory
 Memory given to a cell (a fresh mapping, its heap, the private copy of a
 forked page, a resumed page) SHALL hold nothing written by another cell,

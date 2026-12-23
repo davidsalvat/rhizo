@@ -35,6 +35,9 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// A closed connection whose peer does not close is aborted after this
 /// long (as Linux's FIN_WAIT_2 timeout does).
 const LINGER: Duration = Duration::from_secs(60);
+/// Most connections still closing whose cells ended, in the whole kernel:
+/// past it, the domain with the most of them loses its oldest.
+pub(crate) const ORPHANS_MAX: usize = 256;
 /// Frames one [`Net::poll_wire`] takes from the card at most: a ring of the
 /// virtio-net driver (`rhizo_virtio::QUEUE_SIZE`). Without it a flood from
 /// the network kept the polling CPU in `smoltcp` for as long as it lasted
@@ -64,11 +67,36 @@ pub(crate) struct Wire {
     /// (always in the deny floor, design D7 of `add-cell-hierarchy`).
     gateway: Option<[u8; 4]>,
     dns: [Option<[u8; 4]>; 3],
-    /// Connections closed by the cells, dropped from `smoltcp` once done,
-    /// or aborted at the time given (a peer that never closes its side).
-    closing: Vec<(SocketHandle, Option<Instant>)>,
+    /// Connections closed by the cells, oldest first, dropped from
+    /// `smoltcp` once done.
+    closing: Vec<Closing>,
     /// [`TIMEOUT`], or shorter in tests.
     timeout: Duration,
+}
+
+/// A connection the cells are done with.
+struct Closing {
+    handle: SocketHandle,
+    /// When it is aborted (a peer that never closes its side).
+    give_up: Option<Instant>,
+    /// The network it was of, and the domain that opened it.
+    net: u32,
+    domain: u32,
+    /// Its cell ended or was suspended: no quota counts it any more,
+    /// [`ORPHANS_MAX`] does.
+    orphan: bool,
+}
+
+impl Closing {
+    fn new(handle: SocketHandle, net: u32, domain: u32) -> Self {
+        Self {
+            handle,
+            give_up: None,
+            net,
+            domain,
+            orphan: false,
+        }
+    }
 }
 
 impl core::fmt::Debug for Wire {
@@ -343,15 +371,15 @@ impl Net {
         let Wire {
             sockets, closing, ..
         } = wire;
-        closing.retain_mut(|(h, give_up)| {
-            let give_up = *give_up.get_or_insert(now + LINGER);
-            let socket = sockets.get_mut::<tcp::Socket>(*h);
+        closing.retain_mut(|c| {
+            let give_up = *c.give_up.get_or_insert(now + LINGER);
+            let socket = sockets.get_mut::<tcp::Socket>(c.handle);
             if now >= give_up {
                 socket.abort();
             }
             let done = matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait);
             if done {
-                sockets.remove(*h);
+                sockets.remove(c.handle);
             }
             !done
         });
@@ -390,8 +418,8 @@ impl Net {
             self.card_draws += 1;
             let port = EPHEMERAL.start() + (draw % span) as u16;
             let closing = self.wire.as_ref().is_some_and(|w| {
-                w.closing.iter().any(|&(c, _)| {
-                    let s = w.sockets.get::<tcp::Socket>(c);
+                w.closing.iter().any(|c| {
+                    let s = w.sockets.get::<tcp::Socket>(c.handle);
                     s.local_endpoint().is_some_and(|e| e.port == port)
                 })
             });
@@ -412,6 +440,7 @@ impl Net {
             _ => self.ephemeral(h, Type::Stream)?,
         };
         let card = self.card_port()?;
+        let domain = self.caller.map_or(0, |c| c.domain);
         let wire = self.wire.as_mut().ok_or(Error::NetUnreach)?;
         let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0u8; TCP_BUF]),
@@ -441,6 +470,7 @@ impl Net {
             handle,
             ever_open: false,
             report: true,
+            domain,
         };
         s.refused = false;
         self.touch(h);
@@ -551,21 +581,72 @@ impl Net {
 
     /// Connection `handle` is no longer allowed: reset (RST), then left to
     /// `smoltcp`'s closing ones.
-    pub(crate) fn wire_abort(&mut self, handle: SocketHandle) {
+    pub(crate) fn wire_abort(&mut self, handle: SocketHandle, net: u32, domain: u32) {
         if let Some(wire) = self.wire.as_mut() {
             wire.tcp(handle).abort();
-            wire.closing.push((handle, None));
+            wire.closing.push(Closing::new(handle, net, domain));
         }
     }
 
     /// The cells are done with connection `handle`: it closes, and leaves
     /// `smoltcp` once closed or after [`LINGER`].
-    pub(crate) fn wire_close(&mut self, handle: SocketHandle) {
+    pub(crate) fn wire_close(&mut self, handle: SocketHandle, net: u32, domain: u32) {
         if let Some(wire) = self.wire.as_mut() {
             let s = wire.tcp(handle);
             s.set_timeout(None);
             s.close();
-            wire.closing.push((handle, None));
+            wire.closing.push(Closing::new(handle, net, domain));
+        }
+    }
+
+    /// How many connections of the calling cell are still closing: they
+    /// count against its sockets.
+    pub fn closing(&self) -> usize {
+        let net = self.caller.map_or(0, |c| c.key);
+        let closing = self.wire.as_ref().map_or(&[][..], |w| &w.closing);
+        closing.iter().filter(|c| !c.orphan && c.net == net).count()
+    }
+
+    /// The cell of network `net` ended or was suspended: its connections
+    /// still closing go on, so that its last bytes arrive, within
+    /// [`ORPHANS_MAX`].
+    pub fn wire_orphan(&mut self, net: u32) {
+        let Some(Wire {
+            sockets, closing, ..
+        }) = self.wire.as_mut()
+        else {
+            return;
+        };
+        let mut left = false;
+        for c in closing.iter_mut().filter(|c| !c.orphan && c.net == net) {
+            (c.orphan, left) = (true, true);
+        }
+        if !left {
+            return;
+        }
+        // Those aborted leave at the next poll, which sends their resets.
+        let open = |sockets: &SocketSet<'_>, c: &Closing| {
+            c.orphan && sockets.get::<tcp::Socket>(c.handle).state() != tcp::State::Closed
+        };
+        let mut most: Vec<(u32, usize)> = Vec::new();
+        for c in closing.iter().filter(|c| open(sockets, c)) {
+            match most.iter_mut().find(|(d, _)| *d == c.domain) {
+                Some((_, n)) => *n += 1,
+                None => most.push((c.domain, 1)),
+            }
+        }
+        let count: usize = most.iter().map(|(_, n)| n).sum();
+        for _ in ORPHANS_MAX..count {
+            let Some((domain, n)) = most.iter_mut().max_by_key(|(_, n)| *n) else {
+                return;
+            };
+            *n -= 1;
+            let oldest = closing
+                .iter()
+                .find(|c| c.domain == *domain && open(sockets, c));
+            if let Some(c) = oldest {
+                sockets.get_mut::<tcp::Socket>(c.handle).abort();
+            }
         }
     }
 

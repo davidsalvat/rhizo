@@ -2,7 +2,7 @@
 //! talks to a `smoltcp` peer (10.0.0.1) over an in-memory wire.
 
 use super::tests::woken;
-use super::wire::Phy;
+use super::wire::{ORPHANS_MAX, Phy};
 use super::*;
 use rhizo_hal::testing::QueueLink;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -297,6 +297,73 @@ fn a_peer_that_never_closes_is_given_up() {
     assert!(w.net.wire_busy(), "waiting for the peer's FIN");
     w.run(61_000);
     assert!(!w.net.wire_busy(), "aborted after the linger time");
+}
+
+/// A connection of the cell with network `net`, in domain `domain`, open
+/// to a peer that never closes its side.
+fn open_in(w: &mut World, net: u32, domain: u32) -> Handle {
+    w.net.set_egress(net, Egress::Full);
+    let s = w.socket_in(net, Type::Stream);
+    let to = Addr::Inet { ip: PEER, port: 80 };
+    w.net.enter(Ports {
+        domain,
+        ..Ports::new(net)
+    });
+    assert_eq!(w.net.connect(s, &to), Err(Error::InProgress));
+    w.net.leave();
+    w.run(5);
+    assert_eq!(w.net.connect(s, &to), Ok(()));
+    // The peer keeps this one, and listens for the next.
+    w.peer.tcp = w.peer.sockets.add(listener());
+    s
+}
+
+/// The state of the peer's side of each connection it kept, in order.
+fn kept(w: &World) -> Vec<tcp::State> {
+    let sockets = w.peer.sockets.iter();
+    let states = sockets.filter_map(|(_, s)| match s {
+        smoltcp::socket::Socket::Tcp(t) => Some(t.state()),
+        _ => None,
+    });
+    states.filter(|s| *s != tcp::State::Listen).collect()
+}
+
+/// What a cell writes just before it ends reaches the peer.
+#[test]
+fn last_bytes_outlive_their_cell() {
+    let mut w = World::new();
+    let s = w.connect(80);
+    w.net.set_egress(0, Egress::Full);
+    // The peer keeps what arrives, its side open.
+    (w.peer.delay, w.peer.closes) = (u64::MAX / 2, false);
+    assert_eq!(w.net.send(s, b"last words", None), Ok(10));
+    w.net.release(s);
+    w.net.drop_network(0);
+    w.run(20);
+    let held = w.peer.held.as_ref().map(|h| h.1.clone());
+    assert_eq!(held.as_deref(), Some(&b"last words"[..]));
+}
+
+/// Connections still closing when their cell ended are bounded, and it is
+/// the domain with the most of them that loses its oldest: another's stay.
+#[test]
+fn connections_of_ended_cells_are_bounded_by_domain() {
+    let mut w = World::new();
+    let few = open_in(&mut w, 1, 1);
+    w.net.release(few);
+    w.net.drop_network(1);
+    // Cells of domain 2, one after another.
+    for net in 2..ORPHANS_MAX as u32 + 4 {
+        let s = open_in(&mut w, net, 2);
+        w.net.release(s);
+        w.net.drop_network(net);
+        w.run(2);
+    }
+    let kept = kept(&w);
+    assert_eq!(kept[0], tcp::State::CloseWait, "the other domain's");
+    let mut want = vec![tcp::State::Closed; 3];
+    want.resize(ORPHANS_MAX + 2, tcp::State::CloseWait);
+    assert_eq!(kept[1..], want, "the oldest three of domain 2");
 }
 
 #[test]

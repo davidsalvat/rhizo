@@ -182,6 +182,12 @@ fn open_fd<F, M, T, A: Frames, S: Services>(
     h: Handle,
     flags: u64,
 ) -> i64 {
+    // Its connections still closing count too.
+    let closing = cx.net.net().closing();
+    if closing > 0 && closing >= cx.fs.sockets_left() {
+        cx.net.net().release(h);
+        return err(rhizo_fs::Error::TooManySockets);
+    }
     let before = cx.held();
     if !cx.store(rhizo_net::SOCKET_BYTES) {
         cx.net.net().release(h);
