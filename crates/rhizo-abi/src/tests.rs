@@ -2126,3 +2126,25 @@ fn file_modes_stay_fixed() {
     assert_eq!(w.call(4 /* stat */, &[p, DATA]).0, 0);
     assert_eq!(w.peek(DATA + 24, 4), (0o100_644u32).to_le_bytes());
 }
+
+/// Holes count against the cell's memory like blocks (spec `isolation`,
+/// "Bounded kernel memory per cell"): a write far past the end is refused
+/// (`ENOSPC`) unless the cell has room for the file's block list.
+#[test]
+fn file_holes_are_metered() {
+    let mut w = World::new(Arch::Aarch64);
+    let p = name(&mut w, "/f");
+    let fd = w.call(OPENAT, &[AT_FDCWD, p, 0x42]).0 as u64;
+    let named = w.frames.kernel;
+    w.poke(DATA, b"x");
+    let far = rhizo_fs::DATA_MAX - 1;
+    w.frames.kernel_limit = 64 << 10;
+    let pwrite = 68;
+    assert_eq!(w.call(pwrite, &[fd, DATA, 1, far]).0, -28, "ENOSPC");
+    assert_eq!(w.frames.kernel, named, "a refusal counts nothing");
+    w.frames.kernel_limit = 2 << 20;
+    assert_eq!(w.call(pwrite, &[fd, DATA, 1, far]).0, 1);
+    assert!(w.frames.kernel >= 512 << 10, "the block list is counted");
+    assert_eq!(w.call(46 /* ftruncate */, &[fd, 0]).0, 0);
+    assert_eq!(w.frames.kernel, named, "given back");
+}

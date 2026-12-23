@@ -358,6 +358,22 @@ fn volume_append_is_not_repeated() {
     assert!(r.w.peek(TO, BIG) == data(BIG));
 }
 
+/// Blocks and holes of a volume's files are the disk's: a write past the end
+/// counts nothing in the cell's memory, however often it waits.
+#[test]
+fn volume_writes_take_no_memory_of_the_cell() {
+    let mut r = Rig::big();
+    let fd = r.open("/v/a", O_CREAT);
+    let held = r.w.frames.kernel;
+    r.w.frames.kernel_limit = held;
+    let (big, far) = (BIG as i64, 30 * FILE_BLOCK as u64);
+    assert_eq!(r.call(PWRITE, &[fd, FROM, BIG as u64, far]), big);
+    assert!(r.waits > 0, "made again");
+    assert_eq!(r.w.frames.kernel, held);
+    assert_eq!(r.call(PREAD, &[fd, TO, BIG as u64, far]), big);
+    assert!(r.w.peek(TO, BIG) == data(BIG));
+}
+
 #[test]
 fn volume_changes_are_durable_once_a_sync_returns() {
     for sync in [FSYNC, FDATASYNC] {
