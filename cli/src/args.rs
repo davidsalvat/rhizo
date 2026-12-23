@@ -24,6 +24,10 @@ Commands:
                              (protocol 6): fake (the deterministic engine)
       --pin                  Each vCPU on a host core of its own (QEMU,
                              Cloud Hypervisor), for exclusive CPU sets
+      --production           Refuse a host unfit for tenants that do not
+                             trust each other (open CPU vulnerabilities,
+                             shared hyperthreads, merged pages, swap)
+                             instead of warning
                              The deny floor no egress policy reaches holds
                              the host's own addresses as the guest sees them:
       --model <host:port>    The model endpoint, carved out of the floor
@@ -164,7 +168,10 @@ Commands:
                              a reader over 16 MiB behind loses output, and a
                              line says how much); from a terminal, Ctrl-C
                              sends SIGINT and Ctrl-\\ SIGQUIT to the cell,
-                             and Ctrl-] detaches, leaving it running
+                             and Ctrl-] detaches, leaving it running; on a
+                             terminal, control characters are written out and
+                             only rhizo's own words are in reverse video: for
+                             the exact bytes, `rhizo attach <id> | cat`
   kill <id> [--tree]         End a cell, or forget one that ended (--tree:
                              its whole subtree)
   kill --signal <sig> <id> [--tree]
@@ -293,6 +300,9 @@ pub struct Up {
     /// Each vCPU pinned to a host core of its own (design D17 of
     /// `add-cell-hierarchy`).
     pub pin: bool,
+    /// Refuse a host unfit for tenants that do not trust each other
+    /// (design D2 of `contain-speculation`).
+    pub production: bool,
     /// The deny floor (`--model`, `--deny`, `--allow-host-port`).
     pub floor: crate::floor::Options,
     /// The accelerator registered once the VM is up (`--accelerator`).
@@ -1383,6 +1393,7 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
         accel: Accel::Auto,
         kernel: None,
         pin: false,
+        production: false,
         floor: crate::floor::Options::default(),
         accelerator: None,
     };
@@ -1390,6 +1401,10 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
     while let Some(flag) = it.next() {
         if flag == "--pin" {
             up.pin = true;
+            continue;
+        }
+        if flag == "--production" {
+            up.production = true;
             continue;
         }
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -1619,7 +1634,11 @@ mod tests {
         let Command::Up(pinned) = command("up --pin --cpus 4") else {
             panic!("not up");
         };
-        assert!(pinned.pin && pinned.cpus == 4);
+        assert!(pinned.pin && pinned.cpus == 4 && !pinned.production);
+        let Command::Up(strict) = command("up --production") else {
+            panic!("not up");
+        };
+        assert!(strict.production);
         let Command::Up(defaults) = command("up") else {
             panic!("not up");
         };

@@ -591,6 +591,9 @@ fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions, disk: Option<&Path>)
     } else {
         "max"
     };
+    // Guest memory is never offered to the host for merging with equal pages
+    // (design D2 of `contain-speculation`); QEMU does by default.
+    cmd.args(["-machine", "mem-merge=off"]);
     cmd.args(["-cpu", cpu, "-m", &format!("{}M", opts.memory_mib)])
         .args(["-nodefaults", "-no-user-config"])
         .args(["-smp", &opts.cpus.to_string()])
@@ -1180,6 +1183,19 @@ mod tests {
         for server in [" echo=", " llm=", " accel=", " hosted=", " api="] {
             assert!(!kernel.contains(server), "{server} in {kernel}");
         }
+    }
+
+    #[test]
+    fn no_vmm_offers_guest_memory_for_merging() {
+        let guest = Guest::Rhizo(PathBuf::from("/k"));
+        let opts = control_options(None);
+        for vmm in [Vmm::QemuVirt, Vmm::QemuMicrovm, Vmm::QemuQ35] {
+            let args = args_of(&qemu_command(vmm, &guest, &opts, None));
+            assert!(args.contains("-machine mem-merge=off"), "{args}");
+        }
+        let mut cmd = Command::new("cloud-hypervisor");
+        cloud_hypervisor_args(&mut cmd, &guest, &opts, None);
+        assert!(!args_of(&cmd).contains("mergeable"), "off by default");
     }
 
     #[test]

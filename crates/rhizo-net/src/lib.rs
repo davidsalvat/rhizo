@@ -751,21 +751,26 @@ impl Net {
         let Some((_, egress)) = self.policies.iter().find(|(n, _)| *n == net) else {
             return false;
         };
+        !self.floored(net, proto, ip, port) && egress.allows(proto, ip, port)
+    }
+
+    /// Whether the floor keeps network `net` from `ip`:`port`, whatever its
+    /// policy.
+    fn floored(&self, net: u32, proto: Proto, ip: [u8; 4], port: u16) -> bool {
         let host = self.wire.as_ref().is_some_and(|w| w.is_host(ip));
-        let carved = |rules: &[Rule]| rules.iter().any(|r| r.allows(proto, ip, port));
-        if (host || carved(&self.floor))
-            && !carved(&self.carved)
-            && !(self.builders.contains(&net) && carved(&self.index))
-        {
-            return false;
-        }
-        egress.allows(proto, ip, port)
+        let holds = |rules: &[Rule]| rules.iter().any(|r| r.allows(proto, ip, port));
+        net != 0
+            && (host || holds(&self.floor))
+            && !holds(&self.carved)
+            && !(self.builders.contains(&net) && holds(&self.index))
     }
 
     /// Resets the connections through the card of network `net` (every
-    /// network: `None`) that their policy no longer allows, and drops the
-    /// datagrams waiting from sources it does not allow.
+    /// network, as the floor changed: `None`) that their policy no longer
+    /// allows, those the cells closed too, and drops the datagrams waiting
+    /// from sources it does not allow.
     fn enforce(&mut self, net: Option<u32>) {
+        self.deny_closing(net);
         for h in 0..self.sockets.len() as Handle {
             let Some(s) = self.sockets[h as usize].as_ref() else {
                 continue;
