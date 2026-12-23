@@ -5,6 +5,7 @@
 
 use crate::keys::{self, Paths, Signer};
 use crate::module::{self, ModuleFile, Purpose, Trust};
+use crate::{shown, shown_lines};
 use rhizo_fs::{Fs, Kind, OpenFlags};
 use serde_json::json;
 use std::path::Path;
@@ -92,17 +93,17 @@ pub fn review(file: &Path) -> Result<String, String> {
     files_under(&mut fs, SITE, &mut installed).map_err(|e| at(format!("site-packages: {e}")))?;
     let mut out = format!(
         "module {} {} ({} bytes, digest {})\n\nmanifest:\n{}\negress requested: {}\n\nlockfile:\n{}\n",
-        m.name(),
-        m.version(),
+        shown(m.name().as_bytes()),
+        shown(m.version().as_bytes()),
         bytes.len(),
         module::digest(&bytes),
-        m.doc.encode(),
-        m.doc.str("egress_request").unwrap_or("none"),
-        String::from_utf8_lossy(&lock).trim_end()
+        shown_lines(m.doc.encode().as_bytes()),
+        shown(m.doc.str("egress_request").unwrap_or("none").as_bytes()),
+        shown_lines(lock.trim_ascii_end())
     );
     out += &format!("installed ({} files):\n", installed.len());
     for (path, size) in &installed {
-        out += &format!("  {size:>10}  {}\n", String::from_utf8_lossy(path));
+        out += &format!("  {size:>10}  {}\n", shown(path));
     }
     Ok(out)
 }
@@ -180,8 +181,8 @@ pub fn approve(state: &Path, paths: &Paths, file: &Path, key: Option<&str>) -> R
     )?;
     println!(
         "approved {} {}: signed with key {id} into {}",
-        m.name(),
-        m.version(),
+        shown(m.name().as_bytes()),
+        shown(m.version().as_bytes()),
         to.display()
     );
     Ok(())
