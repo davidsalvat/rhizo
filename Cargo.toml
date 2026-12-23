@@ -61,3 +61,11 @@ opt-level = 1
 # paths that load snapshots and bundles.
 [profile.dev.package.rhizo-fs]
 opt-level = 3
+
+# `rhizo keys` encrypts each secret key with scrypt at minisign's full strength:
+# a minute of work unoptimized, which the `control` step does twice.
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
