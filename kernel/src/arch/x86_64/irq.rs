@@ -225,9 +225,11 @@ fn command(dest: u32, low: u32) {
     match APIC.load(Ordering::Relaxed) {
         0 => {}
         // SAFETY: the x2APIC ICR is MSR 0x830; WRMSR to it is not
-        // serializing, so the fence first makes earlier stores visible.
+        // serializing and may complete before earlier stores are visible:
+        // MFENCE then LFENCE order it after them (Intel SDM volume 3,
+        // "MSR Access in x2APIC Mode").
         1 => unsafe {
-            asm!("mfence", options(nostack, preserves_flags));
+            asm!("mfence", "lfence", options(nostack, preserves_flags));
             wrmsr(0x830, ((dest as u64) << 32) | low as u64);
         },
         _ => {

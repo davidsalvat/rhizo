@@ -503,7 +503,7 @@ impl Host {
         self.poll_wire(now_ns());
         match take(&self.shared, 0, true) {
             Take::Run(live, now) => run_slice(&self.shared, 0, live, now, false),
-            Take::Join(gang) => join_gang(&self.shared, 0, gang),
+            Take::Join(gang, nudged) => join_gang(&self.shared, 0, gang, nudged),
             Take::Wait(wake) => {
                 self.wait_or_poll(wake, false);
             }
@@ -588,7 +588,7 @@ impl Host {
             self.poll_wire(now_ns());
             match take(&self.shared, 0, false) {
                 Take::Run(live, now) => run_slice(&self.shared, 0, live, now, cpus > 1),
-                Take::Join(gang) => join_gang(&self.shared, 0, gang),
+                Take::Join(gang, nudged) => join_gang(&self.shared, 0, gang, nudged),
                 Take::Wait(wake) => {
                     self.wait_or_poll(wake, false);
                 }

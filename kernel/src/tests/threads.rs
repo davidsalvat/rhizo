@@ -1,11 +1,13 @@
 //! Threads (H14).
 
 use super::*;
+use crate::cell::now_ns;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(threads_behave_as_on_linux_and_return_memory),
     ktest_case!(spinning_thread_does_not_starve_its_siblings),
+    ktest_case!(spinning_threads_do_not_keep_a_wake_up_from_a_sibling),
     ktest_case!(thread_count_does_not_buy_cpu_time),
     ktest_case!(a_thread_table_past_the_kernels_memory_is_refused),
     ktest_case!(cells_whose_threads_all_wait_use_no_cpu, 293),
@@ -37,6 +39,17 @@ fn spinning_thread_does_not_starve_its_siblings() {
     let before = free_or_in_heap();
     round();
     assert_eq!(free_or_in_heap(), before, "every frame returned");
+}
+
+/// A byte arrives for a thread waiting on a socket while two threads of
+/// its cell spin, on CPUs of their own if there are enough: some CPU always
+/// runs the cell, and the thread runs all the same.
+fn spinning_threads_do_not_keep_a_wake_up_from_a_sibling() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "threads", &[b"wake"]);
+    host.run_until(now_ns() + 3_000_000_000, |h| h.finished(id).is_some());
+    let ending = host.finished(id).map(|f| f.ending);
+    assert_eq!(ending, Some(Ending::Exit(0)), "the waiting thread ran");
 }
 
 /// Scheduling steps until a `chatter` cell ends next to a cell of `n`

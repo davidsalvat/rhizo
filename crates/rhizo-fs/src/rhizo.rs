@@ -174,15 +174,19 @@ impl Tables {
     }
 
     /// Removes entry `name` of kept directory `dir` and hands what it held
-    /// to the kernel; a subdirectory left empty goes too.
+    /// to the kernel; a subdirectory left empty goes too. `None`, changing
+    /// nothing, for a name that is no entry of the kernel's: a snapshot may
+    /// hold files there.
     fn remove_kept(&mut self, dir: Ino, name: &[u8]) -> Option<Kept> {
         let Node::Dir { entries, .. } = &mut self.inode_mut(dir).node else {
             return None;
         };
-        let ino = entries.remove(name)?;
-        let kept = match self.inode(ino).node {
-            Node::Kept(k) => k,
-            _ => unreachable!("kept directories hold kept entries"),
+        // Removed at once, not looked up first: every child's spawn clears
+        // its entries (`cell.child_spawn_insns`).
+        let (name, ino) = entries.remove_entry(name)?;
+        let Node::Kept(kept) = self.inode(ino).node else {
+            self.put_back(dir, name, ino);
+            return None;
         };
         self.inodes[ino as usize] = None;
         match kept {
@@ -190,7 +194,7 @@ impl Tables {
                 self.kept_sockets -= 1;
                 self.released.push(h);
             }
-            Kept::Grant(g) => self.dropped.push((g, name.to_vec())),
+            Kept::Grant(g) => self.dropped.push((g, name)),
             Kept::Inbox | Kept::Generation => {}
         }
         let empty =
@@ -208,6 +212,14 @@ impl Tables {
             self.maybe_free(dir);
         }
         Some(kept)
+    }
+
+    /// Names `ino` `name` in directory `dir` again.
+    #[cold]
+    fn put_back(&mut self, dir: Ino, name: Vec<u8>, ino: Ino) {
+        if let Node::Dir { entries, .. } = &mut self.inode_mut(dir).node {
+            entries.insert(name, ino);
+        }
     }
 
     /// Makes `/run/rhizo` with its `generation` (and `/run` if missing),

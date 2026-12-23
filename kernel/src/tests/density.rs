@@ -57,7 +57,7 @@ pub(super) fn free_or_in_heap() -> u64 {
     memory::free_bytes() + crate::heap::stats().pages as u64 * FRAME_SIZE
 }
 
-/// Twenty cells each wanting 8 MiB of memory, or 16 MiB of files, at once:
+/// Twenty cells each wanting 16 MiB of memory, or 16 MiB of files, at once:
 /// more than memory holds. Some are refused (`FAIL` from their own checks,
 /// or a fault), the rest finish, the kernel keeps running, and nothing
 /// leaks: every frame is back in the allocator or in the heap, and every
@@ -66,6 +66,17 @@ fn memory_pressure_fails_cells_not_the_kernel() {
     fn flood(name: &str, args: &[&[u8]]) -> (usize, usize) {
         let mut host = Host::new();
         let ids: Vec<u32> = (0..20).map(|_| spawn(&mut host, name, args)).collect();
+        // Each keeps what it took, asleep, until every one has taken its
+        // own or been refused: they want it at once whatever order the
+        // CPUs run them in (on several CPUs, one may run each to its end
+        // alone, and then none is refused).
+        host.run(|h| {
+            ids.iter()
+                .all(|&id| h.asleep(id) || h.finished(id).is_some())
+        });
+        for &id in &ids {
+            host.wake(id);
+        }
         host.run(|_| false);
         let (mut done, mut refused) = (0, 0);
         for id in ids {
@@ -79,10 +90,8 @@ fn memory_pressure_fails_cells_not_the_kernel() {
         (done, refused)
     }
     for (name, args) in [
-        // 16 MiB each: more than memory holds even when, on several
-        // CPUs, some cells end before others start.
-        ("ballast", &[&b"all"[..], b"16"][..]),
-        ("filer", &[&b"16"[..]][..]),
+        ("ballast", &[&b"all"[..], b"16", b"hold"][..]),
+        ("filer", &[&b"16"[..], b"hold"][..]),
     ] {
         let before = memory_balance();
         let (done, refused) = flood(name, args);

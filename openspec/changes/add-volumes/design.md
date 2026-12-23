@@ -162,7 +162,11 @@ read, write or flush and returns its tag, or nothing if all are in use;
 
 The disk is looked for at the first volume request, not at boot, so boot
 does not change. `kernel/src/disk.rs` finds it as `wire.rs` finds the
-card. `poll_wire_due` also polls the disk and answers "soon" while
+card, with two differences. Where the kernel gives PCI devices their
+addresses (QEMU `virt`), the disk's come from the second half of the
+window, as the card has the start. Cells may exist by then, and x86_64
+cell roots hold a copy of the kernel's top-level entries: registers under
+an entry the kernel did not have are refused, with a line on the console. `poll_wire_due` also polls the disk and answers "soon" while
 requests are in flight; the loop's compare against `wire_due` stays the
 only test, so a kernel without a disk pays nothing.
 
@@ -349,6 +353,17 @@ Alternatives:
 
 A signal ends the first with that count if it is not 0, and leaves the
 second alone (`fsync` is not interrupted on Linux either).
+
+`fsync` through a read-only grant waits for changes already made or a
+commit under way, and never starts a write by itself. A detach and
+`rhizo down` commit only if something changed. What that leaves: a
+reader's `fsync` can return while the last commit found at the attach is
+still in doubt (its flush may never have been acknowledged).
+
+In a snapshot, `Wait::Commit` takes wait code 4, written only from the
+version of task 3.3; `Wait::Volume` is stored as ready to run, with the
+thread's `done` beside it. A kernel before that version never writes a
+file that loses either wait in silence.
 
 `rhizo-fs` stays without hardware and clock: the store lists the requests
 it wants, takes their results, and is told the time. Host tests run it on
