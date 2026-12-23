@@ -334,28 +334,34 @@ fields. At 2^18 it would not fit. `fork` names at most 1,024 copies
 (`MAX_FORK`), so its reply is never the limit.
 
 **What grows with the number of cells.** Host times are from `--release`
-probes at 2^18 cells on the development host. They are not kept in the
-repository, and in-VM times are to be measured in task 3.0. "Hold" is
-how long the operation holds its lock or CPU at the bound. Every item
-must stay under 10 ms; otherwise it is cut into parts or the bound stays
-lower.
+probes on the development host: native code, so in-VM times are higher.
+They are not kept in the repository; in-VM times at the bound are task
+3.0's verification. "Hold" is how long one operation holds its lock or
+its CPU. The rule is that nothing over 10 ms goes in. What is already
+over today comes first, each item in a small PR of its own with a failing
+test or a measured figure. 3.0, which raises the bound, comes after all of
+them.
 
-| What | Where | At 2^18 | Hold, and what is done |
-|---|---|---|---|
-| Tree nodes: 64 bytes each, sorted by identifier, gone nodes up to as many again | `rhizo-cap` `Tree.nodes` | 16 MiB to 32 MiB | Growing by doubling needs 16 MiB more at once: with 12 MB free, the fill stopped at 131,071. Above 2^16 nodes it grows by an eighth (copies 16 MiB, about 2.7 ms on the host with the copy at doubling). Adding a cell stays amortised: each node is copied 8 times over its growths. |
-| Adding a cell, ending one | `add_root`, `add_copies`, `end` | 12 µs (at the end), 88 µs (a gone node in the middle) | Unchanged: fresh identifiers go at the end, and ends leave gone nodes. |
-| Sum of the reserved roots | `Tree::reserved_roots`, on every `refresh_reserved` (each copy of a reserved root, `place`, limits) | 1.7 ms, a walk of every node | Kept as a running sum, like `unreserved`: otherwise filling with copies of a reserved root is quadratic. |
-| Sleep list | `rhizo-sched` `sleeping` (`VecDeque`) and its hints | 35 µs to file at the front; hints of 2^19 slots (4 MiB) rebuilt as they double | Unchanged. |
-| Least urgent walk | `rhizo-sched` `least_urgent`, under pressure | 16 ms for 2^19 waiters and sleepers in one walk | 3.1's cursor already cuts it: each walk goes on where the last stopped and ends when memory is back. |
-| Frame reference counts | `kernel/src/cell/frames.rs` `Refs.extra` | `u16` panics past 65,535 holders of one frame | `u32`, in task 3.1 (forks of one template share its frames). |
-| Other counters | `Node.children` (`u16`, bounded by `CHILDREN_MAX`), `Domain.members`, numbers and identifiers (`u32`), address-space tags (`u16`, reused, not one per cell) | — | Unchanged. |
-| Host lists | `templates`, `suspended`, `held_aside` (searched linearly) | as many as templates and suspended cells | Unchanged: suspended cells are listed one by one by the operator. |
-| Snapshot bundles | `rhizo-snapshot` `bundle.rs`: a 32-bit count, checked against `CELLS_MAX` | — | Format unchanged. A bundle of more than 65,536 cells is refused by an older kernel. |
-| `list`, `grants`, `approvals` replies | control protocol, one frame of 1 MiB; each `list` row walks the table twice | `list` fits 15,000 to 20,000 cells (1,363 with long labels and 64 rules); its time grows with the square of the cells | A known limit, refused cleanly since #371. Its owner is the host and control lane: the parts of #372 lift it. It holds up neither this nor 3.1: the fill runs inside the kernel and uses no `list`. |
-| Module list | control protocol | stops fitting before 2^18 cells | A known limit, same owner. |
+| # | What | At 65,536 (today) | At 261,120 | Done in |
+|---|---|---|---|---|
+| 1 | `Host::reparent_on` and the policy trial (kernel/src/cell/tree.rs) clone the whole tree, through an infallible `Vec::clone`, at a cell's request (`asks.rs`: reparent, promote). Up to twice the live cells in nodes of 64 bytes, as gone nodes count too. | 2.9 ms; up to 8 MiB, the kernel's whole reserve, so with memory full the kernel panics instead of refusing | 15.7 ms; 16 to 32 MiB | PR C1, security, first: check the move, then apply it, with no copy. Failing test: a move with no memory free is refused or done, never a panic, and the tree is unchanged when refused. |
+| 2 | `Tree::end` of a cell with descendants: `nodes.retain` with `gone.contains`, nodes times gone. `kill_tree` ends leaves first, but a cell that exits or is killed alone does not. | 241 ms for a root with 65,000 below (19 ms with 16,384) | quadratic, seconds | PR C2: `gone` sorted and a binary search, or `bury`. Measured figure in the PR. |
+| 3 | `subtree` (breadth first, one look per child), and through it `kill_tree`, `suspend_tree` and `reparent` | 11 ms for 65,000 cells, in one hold | 58 ms | PR C3: `kill_tree` and `suspend_tree` work a part at a time (one hold per part of at most a few thousand cells); `reparent` of a large subtree checks depth and policies once. `kill_tree` also looks each cell up in `suspended` linearly: kept sorted, or looked up once. |
+| 4 | `least_urgent` walks every waiter and sleeper (a full walk) | 1.5 ms | 21 ms | 3.1's cursor (each walk goes on where the last stopped) moves into 3.0, which then lands before 3.1. |
+| 5 | `reshare` (kernel/src/cell/shares.rs) walks every node and builds several vectors, through infallible allocations, on every cell that enters or leaves, once any node has a weight, a cap or a CPU set. Only the host sets those (a cell's child gets the defaults, or its parent's narrowed cap), so a cell cannot start it, but one capped root makes every spawn linear. | to be timed (PR C4) | to be timed | PR C4: reshare only the subtree that changed, with fallible allocations, or keep the bound lower if it stays over 10 ms. |
+| 6 | `Tree.nodes` grows by doubling. With 12 MB free it could not take 16 MiB more, which is what stopped the fill at 131,071. Growing by an eighth above 2^16 nodes still takes the new buffer while the old is held: 9/8 of the vector at once (18 MiB at the top of the bound), not an eighth of it. The copy is about 2.7 ms on the host; each node is copied about 8 times over its growths. | — | 18 MiB at once | 3.0. A growth refused near the end of the fill is reported by the benchmark as "cell table storage", not "memory full", with the free memory at that moment (D7, task 3.1). |
+| 7 | `Tree::reserved_roots`, on every `refresh_reserved` (each copy of a reserved root, `place`, limits) | 0.36 ms | 2.1 ms; quadratic over a fill of reserved copies | 3.0: a running sum, like `unreserved`. |
+| 8 | Sleep list (`VecDeque`, filed in order) and its hints (2 slots a sleeper, rebuilt as they double) | — | 35 µs to file at the front; hints of 4 MiB | Unchanged. |
+| 9 | `Refs.extra` (frames.rs) | `u16` panics past 65,535 holders of one frame | — | `u32`, in 3.1. |
+| 10 | Other counters: `Node.children` (`u16`, bounded by `CHILDREN_MAX`), `Domain.members`, numbers, identifiers (`u32`), address-space tags (`u16`, reused) | — | — | Unchanged. |
+| 11 | Host lists `templates`, `suspended`, `held_aside`, searched linearly | as many as templates and suspended cells | — | Item 3 covers `kill_tree`'s lookups. |
+| 12 | Snapshot bundles: a 32-bit count checked against `CELLS_MAX` | — | — | Format unchanged. An older kernel refuses a bundle of more than 65,536 cells. |
+| 13 | `list`, `grants` and `approvals` replies: one frame of 1 MiB, and each `list` row walks the table twice | `list` fits 15,000 to 20,000 cells (1,363 with long labels and 64 rules); its time grows with the square of the cells | — | A known limit, refused cleanly since #371. Its owner is the host and control lane, whose parts in #372 lift it. The fill runs inside the kernel and uses no `list`. |
+| 14 | The module list | stops fitting before 2^18 | — | A known limit, same owner. |
 
 **Not changed.** Snapshot format, control protocol, `bench/baseline.json`.
-Only `CELLS_MAX`, the growth of `Tree.nodes` and the running sum of
-reserved roots change. `density.oom_parked_cells` reports whether its
+3.0 changes `CELLS_MAX`, the growth of `Tree.nodes`, the running sum of
+reserved roots and the cursor of `least_urgent`; items 1 to 3 and 5 go
+first, each in its own PR. `density.oom_parked_cells` reports whether its
 fill ended on memory or on this bound (D7, task 3.1); a fill that ends
 on the bound has missed the target.
