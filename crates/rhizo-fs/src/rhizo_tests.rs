@@ -316,6 +316,33 @@ fn rhizo_dir_in_copies_and_snapshots() {
     assert_eq!(old.mkdir(None, b"/run/rhizo/x"), Err(Error::ReadOnly));
 }
 
+/// The kernel's entries are charged as any name, so a cell is charged the
+/// same before a snapshot and after it, and no longer for an entry that
+/// went, its directory included.
+#[test]
+fn rhizo_names_charged_alike_after_a_snapshot() {
+    let mut fs = Fs::new();
+    fs.rhizo_dir().unwrap();
+    fs.rhizo_put(Place::Inbox, Kept::Inbox).unwrap();
+    let before = fs.charged();
+    let names = |n: &[&str]| -> u64 { n.iter().map(|n| NAME_COST + n.len() as u64).sum() };
+    assert_eq!(before, names(&["run", "rhizo", "generation", "inbox"]));
+    let tools = Place::Chan(b"tools");
+    fs.rhizo_put(tools, Kept::Socket(7)).unwrap();
+    assert_eq!(fs.charged(), before + names(&["chan", "tools"]));
+    // A failed one changes nothing.
+    assert_eq!(fs.rhizo_put(tools, Kept::Socket(8)), Err(Error::Exists));
+    assert_eq!(fs.charged(), before + names(&["chan", "tools"]));
+    let mut bytes = Vec::new();
+    fs.encode(&mut bytes);
+    let mut back = Fs::decode(&bytes).unwrap();
+    assert_eq!(back.charged(), fs.charged());
+    for fs in [&mut fs, &mut back] {
+        assert_eq!(fs.rhizo_take(tools), Ok(Kept::Socket(7)));
+        assert_eq!(fs.charged(), before);
+    }
+}
+
 /// A cell's files decoded against the tree they started from share every
 /// inode encoded the same (its `/run/rhizo` among them) and are otherwise
 /// what a plain decode gives.

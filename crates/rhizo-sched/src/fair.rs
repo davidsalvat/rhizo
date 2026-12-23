@@ -1335,11 +1335,11 @@ mod fair_shares {
         let mut gangs = crate::Gangs::new();
         gangs.start(0, s.next(0, 0).unwrap());
         gangs.offer(1, 2, Some(5));
-        assert_eq!(gangs.next_wake(|k| !s.held(k)), Some(5));
+        assert_eq!(gangs.next_wake(|k, _| !s.held(k)), Some(5));
         s.charge(1, 1, SLICE_NS, SLICE_NS); // CPU 1 ran it and left
         assert!(s.held(1));
         assert_eq!(gangs.join_where(1, SLICE_NS, |k| !s.held(k)), None);
-        assert_eq!(gangs.next_wake(|k| !s.held(k)), None);
+        assert_eq!(gangs.next_wake(|k, _| !s.held(k)), None);
         assert_eq!(s.next(1, PERIOD_NS), None, "it is in no queue");
         assert!(!s.held(1), "a new period");
         assert_eq!(gangs.join_where(1, PERIOD_NS, |k| !s.held(k)), Some(1));

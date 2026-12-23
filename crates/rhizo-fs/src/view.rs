@@ -525,15 +525,15 @@ impl Tables {
         drop(file); // closes the volume's descriptor, outside its lock
     }
 
-    /// The flags an `openat` of `path` in a read-only view goes on with,
-    /// making nothing: `Exists` for a new file where there is one, and
-    /// `ReadOnly` for any other change.
+    /// Refuses an `openat` of `path` in a read-only view that would change
+    /// it: `Exists` for a new file where there is one, and `ReadOnly` for
+    /// any other change.
     pub(crate) fn without_change(
         &self,
         dirfd: Option<Fd>,
         path: &[u8],
         flags: OpenFlags,
-    ) -> Result<OpenFlags> {
+    ) -> Result<()> {
         match self.lookup(dirfd, path) {
             Ok(_) if flags.create && flags.exclusive => Err(Error::Exists),
             Ok(_) if flags.write || flags.truncate => Err(Error::ReadOnly),
@@ -541,10 +541,7 @@ impl Tables {
                 self.parent_of(dirfd, path)?;
                 Err(Error::ReadOnly)
             }
-            found => found.map(|_| OpenFlags {
-                create: false,
-                ..flags
-            }),
+            found => found.map(|_| ()),
         }
     }
 
@@ -561,10 +558,9 @@ impl Tables {
         let change = write && (flags.write || flags.truncate || flags.create);
         let limit = &self.live(m).volume.0.limit;
         let fd = self.in_volume(m, change, 0, |t| {
-            let flags = match write {
-                true => flags,
-                false => t.without_change(base, rest, flags)?,
-            };
+            if !write {
+                t.without_change(base, rest, flags)?;
+            }
             if flags.create && t.lookup(base, rest).is_err() {
                 Volume::room(t, limit, NAME_COST)?;
             }
@@ -595,7 +591,7 @@ impl Tables {
                 ..OpenFlags::default()
             };
             let refused = |t: &mut Tables| t.without_change(base, rest, new);
-            return self.in_volume(m, false, 0, refused).map(|_| ());
+            return self.in_volume(m, false, 0, refused);
         }
         self.in_volume(m, true, NAME_COST, |t| t.mkdir(base, rest))
     }
