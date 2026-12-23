@@ -113,8 +113,8 @@ impl<'a> FrameAllocator<'a> {
         }
     }
 
-    /// Frames freed since the last [`take_reportable`](Self::take_reportable)
-    /// or [`take_aged`](Self::take_aged).
+    /// Frames freed since the last [`take_reportable`](Self::take_reportable),
+    /// [`take_aged`](Self::take_aged) or [`settle_aged`](Self::settle_aged).
     pub fn freed_since_report(&self) -> usize {
         self.freed
     }
@@ -137,9 +137,17 @@ impl<'a> FrameAllocator<'a> {
         self.take(out, true)
     }
 
+    /// Whether a block was freed since its last report or the last
+    /// [`settle_aged`](Self::settle_aged).
+    pub fn touched_any(&self) -> bool {
+        self.touched.iter().any(|&w| w != 0)
+    }
+
     /// Starts a new period of [`take_aged`](Self::take_aged): the blocks
     /// freed since the last one are due at the next, unless freed again.
+    /// The count of frames freed starts again.
     pub fn settle_aged(&mut self) {
+        self.freed = 0;
         for (a, t) in self.aged.iter_mut().zip(self.touched.iter_mut()) {
             *a |= *t;
             *t = 0;
@@ -529,11 +537,15 @@ mod tests {
         fa.free_contiguous(a, BLOCK_FRAMES);
         fa.free_contiguous(b, BLOCK_FRAMES);
         assert_eq!(fa.take_aged(&mut out), 0, "both freed in this period");
+        assert!(fa.touched_any());
         fa.settle_aged();
+        assert_eq!(fa.freed_since_report(), 0, "a period counts afresh");
+        assert!(!fa.touched_any(), "nothing freed in the new period");
         // `a` handed out and freed again, as a benchmark's rounds do; `b`
         // left alone.
         assert_eq!(fa.alloc_large(), Some(a));
         fa.free_contiguous(a, BLOCK_FRAMES);
+        assert_eq!(fa.freed_since_report(), BLOCK_FRAMES);
         assert_eq!(fa.take_aged(&mut out), 1);
         assert_eq!(out[0], b, "only the block free over the whole period");
         fa.return_reported(b);
