@@ -839,7 +839,7 @@ mod tests {
     }
 
     /// Cells a list read in parts shows as each other's parents, moved
-    /// between two parts, are each shown, once.
+    /// between two parts, and one whose parent is gone are each shown, once.
     #[test]
     fn ps_tree_shows_each_cell_once() {
         let cell = |id, parent| CellInfo {
@@ -856,14 +856,11 @@ mod tests {
                 modules: None,
             }),
         };
-        let cells = [cell(1, 0), cell(2, 3), cell(3, 2), cell(4, 4)];
+        let cells = [cell(1, 0), cell(2, 3), cell(3, 2), cell(5, 99)];
         let rows = tree_rows(&cells, |_| "running".into());
-        let ids: Vec<&str> = rows[1..].iter().map(|r| &r[..r.len().min(4)]).collect();
-        let ids: Vec<_> = ids
-            .iter()
-            .map(|r| r.split_whitespace().next().unwrap())
-            .collect();
-        assert_eq!(ids, ["1", "2", "3", "4"], "{rows:?}");
+        let first = |r: &String| r.split_whitespace().next().map(String::from);
+        let ids: Vec<_> = rows[1..].iter().filter_map(first).collect();
+        assert_eq!(ids, ["1", "5", "2", "3"], "{rows:?}");
     }
 
     /// Spec `cell-modules`, "Delegation is visible": a module holding a

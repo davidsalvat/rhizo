@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 /// Most bytes of rows in one part.
 pub const PART_BYTES: usize = 64 << 10;
 /// Most entries the kernel examines for one part.
-pub const PART_ENTRIES: usize = 8192;
+pub const PART_ENTRIES: usize = 2048;
 /// What a part may take while it is made beside the table of its rows: what
 /// they hold, their names, and the frame they leave in. Checked before the
 /// first row and as the table grows, so that no row runs out of memory.

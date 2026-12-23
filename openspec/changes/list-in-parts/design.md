@@ -14,7 +14,7 @@ Sizes, from the encoding (the reply itself takes 13 bytes):
 
 | Reply | Smallest row | Largest row | Rows of the largest in 1 MiB |
 |---|---|---|---|
-| `list` | 20 (ended), 47 (running) | 10,898 | 96 |
+| `list` | 20 (ended), 49 (running, no name), 53 (`idle`) | 10,898 | 96 |
 | `grants` | 24 | 92 | 11,397 |
 | `approvals` | 21 | 857 | 1,223 |
 | `modules` | 81 | 209, and 4 for each child | see D5 |
@@ -27,7 +27,7 @@ Sizes, from the encoding (the reply itself takes 13 bytes):
   `scoped` may hold it (never the reverse).
 - The reply is the body of the request it wraps, in a
   `part { next, end, body }`. The kernel stops before the row that would
-  pass 64 KiB of rows, and after examining 8,192 entries (D4). The largest
+  pass 64 KiB of rows, and after examining 2,048 entries (D4). The largest
   row is far below 64 KiB, which a compile-time check keeps true, so a part
   always gets further than the one before.
 - `next` is the first number not examined, which the next request gives as
@@ -41,8 +41,8 @@ Sizes, from the encoding (the reply itself takes 13 bytes):
 - **Why not one long reply of several frames?** The kernel would hold the
   whole list, or its loop, until the last frame left. A part is a request
   like any other, so others are served between two.
-- **Why 64 KiB?** It holds 1,394 plain cells, so a small host's `ps` stays
-  one round trip and 65,536 cells take 48. It also bounds how long a part
+- **Why 64 KiB?** It holds 1,236 plain cells, so a small host's `ps` stays
+  one round trip and 65,536 cells take 54. It also bounds how long a part
   keeps the kernel (D4) and the serial line.
 
 ## D2. What a listing shows
@@ -89,8 +89,8 @@ cells, since module children enter it late.
   order.
 - It writes its rows with the kernel's identifiers of parent and root, and
   collects those: at most two a row. A row that names a parent and a root
-  takes at least 47 bytes (the row of an ended cell, the shortest, names
-  neither), so there are 2,788 at most. Sorted, they take 22 KiB with their
+  takes at least 49 bytes (the row of an ended cell, the shortest, names
+  neither), so there are 2,674 at most. Sorted, they take 21 KiB with their
   numbers, whatever the number of cells. The lookup is made for the names
   the rows do hold, so no row can pass a bound on them.
 - One pass over the table then finds the number of each.
@@ -107,19 +107,31 @@ cells, since module children enter it late.
 
 | Work of one part | Steps |
 |---|---|
-| One pass over the table, each cell sought among 2,788 | about 0.8 million |
-| Roots of 1,394 rows at the deepest level (16), by binary search | about 0.3 million |
-| Scoped: 8,192 entries examined, each at the deepest level | about 2.2 million more |
+| One pass over the table, each cell sought among 2,674 | about 0.8 million |
+| Roots of 1,236 rows at the deepest level (16), by binary search | about 0.3 million |
+| Scoped: 2,048 entries examined, each at the deepest level | about 0.5 million more |
 
-At 1 to 3 ns a step that is 1 to 4 ms a part, and up to 10 ms scoped at the
+At 1 to 3 ns a step that is 1 to 4 ms a part, and up to 5 ms scoped at the
 worst. A first part takes one more pass for every 2,048 new module
-children, so it enters at most 8,192 of them. While more are left, it
+children, so it enters at most 2,048 of them. While more are left, it
 sends no row, with `next` 0 and `end` the highest 32-bit number, and the
-host asks again from 0. Making 8,192 cells takes far longer than a part, so
-this ends. The bound is **10 ms for one part**: the benchmark measures a
-part with as many cells as the VM holds, plain and scoped, and gives the
-figure for 65,536 from it. Above 10 ms the lookup changes before the code
-goes in.
+host asks again from 0. Making 2,048 cells takes far longer than a part, so
+this ends. The bound is **10 ms for one part**.
+
+**Measured** natively on x86_64 (release, the same steps on `rhizo-cap`'s
+tree and `rhizo-control`'s parts, 65,536 cells in chains of 16; no VM here
+holds that many). The machine ran four times more work than it has CPUs,
+so the least of 200 runs is the cost and the median shows the crowding:
+
+| One part of 65,536 cells | Least | Median |
+|---|---|---|
+| Plain, 1,236 rows | 2.3 ms | 6.5 ms |
+| Scoped, 2,048 entries and no row | 1.6 ms | 1.9 ms |
+| Scoped, the worst: 812 entries, then 1,236 rows | 3.7 ms | 8.4 ms |
+
+With 8,192 entries a part, a scoped one without a row took 13.6 ms (median),
+which is why it is 2,048. The whole list takes 350 to 380 ms in 54 parts.
+Before the change, finding the names of 16,384 cells alone took 840 ms.
 
 ## D5. The other replies that grow
 
@@ -143,5 +155,5 @@ goes in.
 ## Risks
 
 - `rhizo ps` on a host with many cells takes several round trips, each the
-  time of a request. 65,536 plain cells take 48 parts. The benchmark of D4
+  time of a request. 65,536 plain cells take 54 parts. The benchmark of D4
   records the whole listing too.

@@ -13,7 +13,7 @@
     the change the same `ps` is refused;
   - an in-kernel test takes a part with no memory left: it is refused,
     nothing panics, and the same part succeeds once there is memory;
-  - the benchmark of D4 (one part, plain and scoped, and the whole listing)
+  - the measurement of D4 (one part, plain and scoped, and the whole listing)
     goes in the pull request with the figure it gives for 65,536 cells. A
     part above 10 ms there changes the lookup first.
 - [ ] 1.3 Host: `ps`, `grants` and `approvals` ask in parts, and as before
