@@ -824,6 +824,7 @@ fn measure_cells(
     let mut pt_frames = None;
     let mut snapshot_bytes = None;
     let mut diff_bytes = None;
+    let mut save_diff_bytes = None;
     let mut fork_pt_frames = None;
     let mut large_write_bytes = None;
     let mut density = None;
@@ -845,6 +846,7 @@ fn measure_cells(
         let (mut fork, mut fork_touch, mut template) = (Vec::new(), Vec::new(), Vec::new());
         let (mut export, mut import) = (Vec::new(), Vec::new());
         let (mut suspend_p90, mut suspend_diff) = (Vec::new(), Vec::new());
+        let mut save_diff = Vec::new();
         let (mut cold, mut warm) = (Vec::new(), Vec::new());
         let (mut wasm_cold, mut wasm_warm) = (Vec::new(), Vec::new());
         let (mut file_write_read, mut fork_files) = (Vec::new(), Vec::new());
@@ -939,6 +941,14 @@ fn measure_cells(
                     }
                     if let Some(bytes) = crate::profile::field(&out.output, "rhizo-diff", "bytes") {
                         diff_bytes = Some(bytes);
+                    }
+                    if let Some(ns) = crate::profile::field(&out.output, "rhizo-save", "diff_ns") {
+                        save_diff.push(ns as f64 / 1000.0);
+                    }
+                    if let Some(bytes) =
+                        crate::profile::field(&out.output, "rhizo-save", "diff_bytes")
+                    {
+                        save_diff_bytes = Some(bytes);
                     }
                     if let Some((w, f)) = parse_files_line(&out.output) {
                         file_write_read.push(w as f64 / 1000.0);
@@ -1156,6 +1166,7 @@ fn measure_cells(
             ("cell.suspend_us", "us", &mut suspend),
             ("cell.suspend_p90_us", "us", &mut suspend_p90),
             ("cell.suspend_diff_us", "us", &mut suspend_diff),
+            ("cell.save_diff_us", "us", &mut save_diff),
             ("cell.resume_us", "us", &mut resume),
             ("cell.resume_eager_us", "us", &mut eager),
             ("cell.resume_touch_us", "us", &mut touch),
@@ -1333,6 +1344,9 @@ fn measure_cells(
             "bytes",
             bytes as f64,
         ));
+    }
+    if let Some(bytes) = save_diff_bytes {
+        metrics.push(deterministic("cell.save_diff_bytes", "bytes", bytes as f64));
     }
     if let Some((idle, suspended)) = density {
         metrics.push(deterministic("cell.idle_bytes", "bytes", idle as f64));
