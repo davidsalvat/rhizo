@@ -239,7 +239,8 @@ fn cpu_cap_holds_a_gang() {
         let (looks, elapsed) = (prof::get(Count::IdleLooks) - looks, now_ns() - t0);
         let used = cpu_of(&mut host, &[gang]);
         let periods = elapsed.div_ceil(PERIOD) + 1;
-        let most = periods * (PERIOD / 4 + cpus.min(4) * 2 * SLICE_NS);
+        let slice = host.longest_slice_ns().expect("shared by weight");
+        let most = periods * (PERIOD / 4 + cpus.min(4) * slice);
         assert!(
             used <= most,
             "used {used} ns in {elapsed} ns (at most {most})"

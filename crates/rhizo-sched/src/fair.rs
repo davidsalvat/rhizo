@@ -791,6 +791,13 @@ impl Fair {
         Some(self.domains[at].charged)
     }
 
+    /// The longest slice charged so far (in-kernel tests bound by it what
+    /// runs past a cap).
+    #[cfg(any(test, feature = "ktest"))]
+    pub fn longest_slice_ns(&self) -> u64 {
+        self.longest
+    }
+
     /// Forgets the cell known by `key` (it ended).
     pub fn forget_cell(&mut self, key: u32) {
         if let Some(at) = self.cell_at(key) {
