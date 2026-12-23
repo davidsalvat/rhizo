@@ -6,6 +6,15 @@ use super::*;
 /// Most output kept for one cell when the host captures it (spec
 /// `isolation`): a cell printing without end cannot fill the kernel heap.
 const CAPTURE_MAX: usize = 1 << 20;
+/// Output of one cell that may take more of the kernel's reserve than the
+/// rest: a cell that prints little is heard beside cells that print much.
+const CAPTURE_SMALL: usize = 4 << 10;
+
+/// Whether the kernel has memory to spare for a capture of `size` bytes.
+#[cold]
+fn may_capture(size: usize) -> bool {
+    memory::spare(size as u64, if size <= CAPTURE_SMALL { 4 } else { 2 })
+}
 
 /// Console output of a cell: echoed to the console and/or copied into
 /// `capture`.
@@ -23,11 +32,14 @@ impl Console for KernelServices<'_> {
         if self.echo {
             BootConsole.write_bytes(bytes);
         }
-        // Captured output is kernel heap: bounded per cell, and never grown
-        // by an allocation that could fail (and panic); the rest is dropped.
+        // Captured output is kernel heap no meter counts: bounded per cell,
+        // grown only while the kernel has memory to spare, and never by an
+        // allocation that could fail (and panic); the rest is dropped.
         if let Some(capture) = self.capture.as_deref_mut() {
             let n = bytes.len().min(CAPTURE_MAX.saturating_sub(capture.len()));
-            if capture.try_reserve(n).is_ok() {
+            let (len, room) = (capture.len() + n, capture.capacity());
+            let fits = len <= room || may_capture(len.max(2 * room));
+            if fits && capture.try_reserve(n).is_ok() {
                 capture.extend_from_slice(&bytes[..n]);
             }
         }

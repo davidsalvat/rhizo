@@ -445,3 +445,15 @@ pub fn unmap_page(virt: u64) -> Result<u64, UnmapError> {
         .unmap(&mut DirectMap, &mut CpuTlb, virt)
         .map(|(phys, _)| phys)
 }
+
+/// Whether the kernel has `bytes` for what it can do without (what cells
+/// print), leaving one part in `parts` of its reserve for allocations that
+/// cannot fail, and all that is set aside for reserved domains.
+#[cfg(feature = "cells")]
+pub fn spare(bytes: u64, parts: usize) -> bool {
+    with_frames(|f| {
+        let kept = (reserve_frames(f) / parts) as u64 + RESERVE.frames();
+        f.free_frames() as u64 >= kept + bytes.div_ceil(FRAME_SIZE)
+    })
+    .unwrap_or(false)
+}

@@ -12,6 +12,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(memory_hog_is_refused_and_others_run),
     ktest_case!(fresh_memory_never_holds_another_cells_data, 32),
     ktest_case!(names_cannot_fill_kernel_memory, 91),
+    ktest_case!(output_cannot_fill_kernel_memory),
     ktest_case!(shared_read_only_pages_stay_shared_after_mprotect),
 ];
 
@@ -204,4 +205,49 @@ fn names_cannot_fill_kernel_memory() {
     drop(host);
     assert_eq!(memory_balance(), before, "every frame came back");
     run_expected("hello");
+}
+
+/// Hostile (spec `isolation`, "Loud cells with no memory left"): beside a
+/// cell that took all the memory it could, cells print 1 MiB each, far more
+/// in all than the kernel keeps for itself, and stay. The kernel still has
+/// memory for its own work, and a cell that prints little loses nothing.
+fn output_cannot_fill_kernel_memory() {
+    let mut host = Host::new();
+    // Memory for the printing cells to start in, given back below.
+    let room = spawn(&mut host, "ballast", &[b"all", b"6", b"hold"]);
+    let quiet = spawn(&mut host, "ballast", &[b"all", b"1", b"hold"]);
+    let own = rhizo_cell::quota::Quota {
+        memory: 4 << 20, // set aside for it: it can wake
+        ..rhizo_cell::quota::Quota::DEFAULT
+    };
+    assert!(host.set_quota(quiet, own));
+    host.run(|h| h.asleep(room) && h.asleep(quiet));
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    host.run(|h| h.output(hog).is_some_and(|o| !o.is_empty()));
+    assert!(host.kill(room));
+    let mut printers = Vec::new();
+    for _ in 0..24 {
+        let image = crate::cell::test_image("spill");
+        let mut files = rhizo_fs::Fs::new();
+        files
+            .put_file(b"/spill", &[b'x'; 64 << 10])
+            .expect("its file");
+        let argv: &[&[u8]] = &[b"spill", b"16", b"hold"];
+        let id = host.spawn_with_files(image, argv, files, true, false);
+        printers.push(id.expect("spawn spill"));
+    }
+    host.run(|h| printers.iter().all(|&id| h.asleep(id)));
+    // As a table of the kernel's that grows: it cannot fail.
+    drop(core::hint::black_box(Vec::<u8>::with_capacity(2 << 20)));
+    // What the last refused growths left of the loud cells' half.
+    let mut rest = Vec::new();
+    while memory::spare(FRAME_SIZE, 2) {
+        rest.push(Vec::<u8>::with_capacity(FRAME_SIZE as usize));
+    }
+    assert!(host.wake(quiet));
+    host.run(|h| h.finished(quiet).is_some());
+    assert_eq!(
+        ended(&host, quiet),
+        (Ending::Exit(0), "filled\nchecked\n".into())
+    );
 }
