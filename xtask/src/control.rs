@@ -2785,6 +2785,81 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             )),
         }
     };
+    // MEASURE: one load of `file`, files first and as today.
+    let measured = |words: &[&str], file: &Path| -> Result {
+        let t0 = Instant::now();
+        let out = Command::new(rhizo)
+            .arg("--state")
+            .arg(&state)
+            .args(words)
+            .arg(file)
+            .env("MEASURE_STAGE", "1")
+            .env("XDG_CONFIG_HOME", state.with_extension("files"))
+            .output()
+            .map_err(|e| e.to_string())?;
+        println!(
+            "MEASURE {} {words:?} {} in {:?}: {}",
+            vmm.id(),
+            out.status,
+            t0.elapsed(),
+            String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).replace('\n', " | ")
+        );
+        Ok(())
+    };
+    let stage = |file: &Path| -> Result {
+        measured(&["module", "load", "--unsigned"], file)?;
+        let name = file
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let name = name.rsplit_once('-').map_or("", |(n, _)| n).to_string();
+        rhizo_run(&["module", "unload", &name])?;
+        Ok(())
+    };
+    let numpy = |cache: &Path, files: &Path| -> Result {
+        std::fs::create_dir_all(cache).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(files).map_err(|e| e.to_string())?;
+        let wheels = target_dir().join("cpython/wheels");
+        let Some(wheel) = std::fs::read_dir(&wheels).ok().and_then(|d| {
+            d.filter_map(|e| Some(e.ok()?.path()))
+                .find(|p| p.to_string_lossy().contains("numpy-"))
+        }) else {
+            println!("MEASURE {}: no numpy wheel", vmm.id());
+            return Ok(());
+        };
+        let sha = crate::cpython::sha256(&wheel)?;
+        let to = cache.join(&sha);
+        let name = wheel
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        std::fs::copy(&wheel, &to).map_err(|e| e.to_string())?;
+        std::fs::write(to.with_extension("name"), &name).map_err(|e| e.to_string())?;
+        let l = files.join("numpy.txt");
+        std::fs::write(&l, format!("numpy==2.5.4 --hash=sha256:{sha}\n"))
+            .map_err(|e| e.to_string())?;
+        let out = files.to_string_lossy().into_owned();
+        measured(
+            &[
+                "module",
+                "build",
+                "--name",
+                "numpy",
+                "--version",
+                "2.5",
+                "--offline",
+                "--out",
+                &out,
+            ],
+            &l,
+        )?;
+        for _ in 0..3 {
+            stage(&files.join("numpy-2.5.rzmod"))?;
+        }
+        Ok(())
+    };
     let must = |cond: bool, what: &str, expected: &str| -> Result {
         if cond {
             Ok(())
@@ -4487,6 +4562,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 )?;
             }
             let _ = std::fs::remove_file(&other_path);
+            stage(&module)?;
+            stage(&module)?;
             ok(&["module", "load", &module.to_string_lossy(), "--unsigned"])?;
             let out = ok(&["module", "list"])?;
             must(
@@ -4893,6 +4970,11 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         &format!("the control kernel's stack keeps {STACK_MARGIN} bytes unused"),
         &format!("`kernel stack: N of M bytes used` with M - N >= {STACK_MARGIN} in `console.log`"),
     )?;
+    // MEASURE: numpy in a VM of 1 GiB.
+    up_with(&["--memory", "1024", "--index", &index])?;
+    let cache = state.join("proxy/cache/sha256");
+    numpy(&cache, &state.with_extension("files"))?;
+    ok(&["down"])?;
     // A plain `rhizo up`, as a user's: its VMM alone on the host.
     up_with(&[])?;
     let started = server_starts(&state);

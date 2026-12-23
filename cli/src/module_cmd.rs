@@ -4,6 +4,7 @@
 //! trust directory, and signing a catalogue file again.
 
 use crate::args::Module;
+use crate::build::until;
 use crate::client::Client;
 use crate::keys::{self, Paths, Signer};
 use crate::module::{self, Signature, Trust, Value};
@@ -202,6 +203,21 @@ fn load(dir: &Dir, paths: &Paths, file: &Path, unsigned: bool, now: u64) -> Resu
     let loaded = table(&mut client)?;
     let arch = client.info.arch.clone();
     let a = module::admit(&bytes, sig.as_deref(), trust.as_ref(), &arch, &loaded).map_err(at)?;
+    if std::env::var_os("MEASURE_STAGE").is_some() {
+        let t0 = std::time::Instant::now();
+        stage(&mut client, &bytes, &arch, None)?;
+        stage(
+            &mut client,
+            &bytes,
+            &arch,
+            Some(&dir.0.join("proxy/cache/sha256")),
+        )?;
+        println!(
+            "MEASURE files first took {:.3?} with its checks",
+            t0.elapsed()
+        );
+    }
+    let t0 = std::time::Instant::now();
     let reply = crate::send_load(
         &mut client,
         a.snapshot.to_vec(),
@@ -227,11 +243,159 @@ fn load(dir: &Dir, paths: &Paths, file: &Path, unsigned: bool, now: u64) -> Resu
         let _ = client.call(&Request::Kill(template));
         return Err(at(e));
     }
+    println!("MEASURE load today {:.3?}", t0.elapsed());
     println!(
         "loaded module {name} {version}{} as template {template} (digest {}...)",
         if a.unsigned { ", unsigned" } else { "" },
         &module::digest_text(&a.digest)[..16]
     );
+    Ok(())
+}
+
+/// MEASURE: loads the module `bytes` files first: this VM's own interpreter,
+/// suspended at `ready`, gets the module's tree and then warms up.
+fn stage(
+    client: &mut Client,
+    bytes: &[u8],
+    arch: &str,
+    wheels: Option<&Path>,
+) -> Result<(), String> {
+    struct NoFrames;
+    impl rhizo_hal::PhysicalMemory for NoFrames {
+        fn read_u64(&self, _: u64) -> u64 {
+            unreachable!("a file's pages are in its bytes")
+        }
+        fn write_u64(&mut self, _: u64, _: u64) {}
+    }
+    const SCRIPT: &str = "\
+import _imp, contextlib, hashlib, importlib._bootstrap_external, json, os, socket, struct, sys, time, zlib
+sys.path.insert(0, '/app')
+import rhizo_module
+SITE = os.path.join(os.path.dirname(os.__file__), 'site-packages')
+print('ready', flush=True)
+while not os.path.exists(SITE) and not os.path.exists('/build/wheels'):
+    time.sleep(0.01)
+if os.path.exists('/build/wheels'):
+    args, sys.argv = sys.argv, sys.argv[:1]
+    import rhizo_build
+    sys.argv = args
+    os.makedirs(SITE, exist_ok=True)
+    for sha in sorted(os.listdir('/build/wheels')):
+        with open('/build/wheels/' + sha, 'rb') as f:
+            wheel = f.read()
+        if hashlib.sha256(wheel).hexdigest() != sha:
+            sys.exit('hash')
+        rhizo_build.install(wheel)
+        os.unlink('/build/wheels/' + sha)
+        del wheel
+    print('unpacked', flush=True)
+    rhizo_build.compile_tree(SITE)
+    print('installed', flush=True)
+sys.dont_write_bytecode = True
+if SITE not in sys.path:
+    sys.path.append(SITE)
+rhizo_module.serve('repl:python', sys.argv[1:])
+";
+    let file = module::ModuleFile::parse(bytes)?;
+    let mut from = crate::review::snapshot_files(file.snapshot, arch)?;
+    let mut paths = Vec::new();
+    crate::review::files_under(&mut from, crate::review::SITE, &mut paths)?;
+    let mut files = Vec::new();
+    for (path, _) in paths {
+        let data = crate::review::read(&mut from, &path)?;
+        files.push((path, data));
+    }
+    if let Some(dir) = wheels {
+        files.clear();
+        let lock = crate::review::read(&mut from, b"/build/lock.txt")?;
+        let lock = String::from_utf8_lossy(&lock).into_owned();
+        for sha in lock.split("--hash=sha256:").skip(1) {
+            let sha = &sha[..64];
+            let data = std::fs::read(dir.join(sha)).map_err(|e| format!("{sha}: {e}"))?;
+            files.push((format!("/build/wheels/{sha}").into_bytes(), data));
+        }
+    }
+    let raw: usize = files.iter().map(|(_, d)| d.len()).sum();
+    let mut argv = vec!["/usr/bin/python3".to_string(), "/app/stage.py".into()];
+    if bytes.windows(11).any(|w| w == b"rhizo_demo\"") {
+        argv.push("rhizo_demo".into());
+    }
+    let mut marks = Vec::new();
+    let mut last = std::time::Instant::now();
+    let mut mark = |what: String| {
+        marks.push(format!("{what} {:.3?}", last.elapsed()));
+        last = std::time::Instant::now();
+    };
+    let reply = client.call(&Request::Run(rhizo_control::Run {
+        image: b"cpython".to_vec(),
+        files_from: b"cpython-files".to_vec(),
+        argv: argv.into_iter().map(String::into_bytes).collect(),
+        envp: vec![b"PYTHONHASHSEED=0".to_vec()],
+        files: vec![(b"/app/stage.py".to_vec(), SCRIPT.as_bytes().to_vec())],
+        watch: true,
+        ..rhizo_control::Run::default()
+    }))?;
+    let Body::Cell(id) = reply.body else {
+        return Err("no cell".into());
+    };
+    until(client, id, reply.id, None, "ready")?;
+    mark("start to ready".into());
+    client.call(&Request::Suspend(id))?;
+    let saved = crate::build::save(client, id)?;
+    client.call(&Request::Kill(id))?;
+    mark(format!("save ({} bytes)", saved.len()));
+    let machine = match arch {
+        "aarch64" => rhizo_cell::elf::Machine::Aarch64,
+        _ => rhizo_cell::elf::Machine::X86_64,
+    };
+    let mut snap = rhizo_snapshot::Snapshot::from_bytes(saved, machine, rhizo_snapshot::crc32c)
+        .map_err(|e| format!("{e:?}"))?;
+    let mut fs = snap.files();
+    for (path, data) in &files {
+        fs.put_file(path, data).map_err(|e| format!("{e:?}"))?;
+    }
+    snap.set_files(&fs);
+    let staged = snap.export(&NoFrames, rhizo_snapshot::crc32c);
+    mark(format!("files in ({} bytes)", staged.len()));
+    let reply = crate::send_load(client, staged, false, Placement::root(), Vec::new())?;
+    let Body::Cell(id) = reply.body else {
+        return Err("no cell".into());
+    };
+    mark("load".into());
+    let watch = client.call(&Request::Output(id))?.id;
+    client.call(&Request::Resume(id))?;
+    if wheels.is_some() {
+        until(client, id, watch, None, "unpacked")?;
+        mark("resume to unpacked".into());
+        until(client, id, watch, None, "installed")?;
+        mark("compile".into());
+    }
+    until(client, id, watch, None, "warm")?;
+    mark("to warm".into());
+    client.call(&Request::Freeze(id))?;
+    mark("freeze".into());
+    println!(
+        "MEASURE files first: module file {} bytes, its {} files {raw} bytes: {}",
+        bytes.len(),
+        files.len(),
+        marks.join(", ")
+    );
+    let t0 = std::time::Instant::now();
+    let saved = crate::build::save(client, id)?;
+    let saving = t0.elapsed();
+    let mut after = crate::review::snapshot_files(&saved, arch)?;
+    let tree = crate::review::tree_digest(&mut after)?;
+    println!(
+        "MEASURE check: the tree is {} the module's; save {saving:.3?} ({} bytes), with its digest {:.3?}",
+        if tree == crate::review::tree_digest(&mut from)? {
+            "exactly"
+        } else {
+            "NOT"
+        },
+        saved.len(),
+        t0.elapsed()
+    );
+    client.call(&Request::Kill(id))?;
     Ok(())
 }
 

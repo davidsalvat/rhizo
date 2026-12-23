@@ -51,7 +51,7 @@ fn listen_address(rule: &rhizo_control::Rule, vmm: Vmm) -> SocketAddr {
 }
 
 /// The snapshot of `cell`, suspended or a template, kept in memory.
-fn save(client: &mut Client, cell: u32) -> Result<Vec<u8>, String> {
+pub fn save(client: &mut Client, cell: u32) -> Result<Vec<u8>, String> {
     let (bytes, _) = crate::receive(client, |host| Request::Save {
         cell,
         host,

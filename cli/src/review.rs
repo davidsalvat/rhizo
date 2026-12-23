@@ -14,7 +14,7 @@ use std::path::Path;
 
 /// Where a builder writes its lockfile and installs.
 const LOCK: &[u8] = b"/build/lock.txt";
-const SITE: &[u8] = b"/usr/lib/python3.13/site-packages";
+pub const SITE: &[u8] = b"/usr/lib/python3.13/site-packages";
 /// The directory the kernel keeps in a cell's files.
 const KEPT: &[u8] = b"/run/rhizo";
 
@@ -39,7 +39,7 @@ fn entries(fs: &mut Fs, dir: &[u8]) -> Result<Vec<(Vec<u8>, Kind)>, String> {
 }
 
 /// The files under `dir` in `fs`, with their sizes, by path.
-fn files_under(fs: &mut Fs, dir: &[u8], out: &mut Vec<(Vec<u8>, u64)>) -> Result<(), String> {
+pub fn files_under(fs: &mut Fs, dir: &[u8], out: &mut Vec<(Vec<u8>, u64)>) -> Result<(), String> {
     for (name, kind) in entries(fs, dir)? {
         let path = [dir, b"/", &name].concat();
         match kind {
@@ -55,7 +55,7 @@ fn files_under(fs: &mut Fs, dir: &[u8], out: &mut Vec<(Vec<u8>, u64)>) -> Result
 }
 
 /// File `path`'s contents in `fs`.
-fn read(fs: &mut Fs, path: &[u8]) -> Result<Vec<u8>, String> {
+pub fn read(fs: &mut Fs, path: &[u8]) -> Result<Vec<u8>, String> {
     let size = fs.stat(None, path).map_err(|e| format!("{e:?}"))?.size;
     let flags = OpenFlags {
         read: true,
