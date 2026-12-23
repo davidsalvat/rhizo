@@ -1222,6 +1222,29 @@ fn a_parked_socket_is_its_cells_alone() {
     assert_eq!(drain(&mut net, c).unwrap(), b"whole");
 }
 
+/// Every socket a cell parked closes with it, wherever they are among those
+/// of others.
+#[test]
+fn dropping_a_cell_closes_all_it_parked_and_no_more() {
+    let mut net = Net::new();
+    let owners = [5, 5, 6, 5, 6, 5, 5];
+    let parked = owners.map(|owner| {
+        let s = net.socket(Family::Inet, Type::Stream).unwrap();
+        net.listen(s, 1).unwrap();
+        let r = net.export(s, owner).unwrap();
+        net.release(s);
+        (owner, s, r)
+    });
+    assert_eq!(net.open(), 7);
+    net.unpark(5);
+    assert_eq!(net.open(), 2);
+    for (owner, s, r) in &parked {
+        if *owner == 6 {
+            assert_eq!(net.adopt(r, 6, 6).unwrap().0, *s);
+        }
+    }
+}
+
 /// The socket a call of the cell with network `key` makes.
 fn socket_in(net: &mut Net, key: u32, ty: Type) -> Handle {
     net.enter(Ports::new(key));

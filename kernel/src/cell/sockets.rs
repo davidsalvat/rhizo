@@ -260,13 +260,12 @@ pub fn set_wire_timeout(ns: u64) {
 
 /// Closes the connections parked for `snapshot`, which the host drops
 /// without resuming it (spec `networking`, design D3 of
-/// `keep-tcp-across-suspend`); resumed later, it finds them reset.
+/// `keep-tcp-across-suspend`); resumed later, it finds them reset. A
+/// snapshot loaded from bytes parked nothing.
 #[cfg_attr(
     not(feature = "ktest"),
     allow(dead_code, reason = "used by in-kernel tests")
 )]
-///
-/// A snapshot loaded from bytes parked nothing.
 pub fn close_parked(snapshot: &Snapshot) {
     if snapshot.origin() != 0 && snapshot.has_sockets() {
         with_net(|net| net.unpark(snapshot.origin()));

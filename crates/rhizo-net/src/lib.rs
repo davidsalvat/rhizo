@@ -2194,9 +2194,15 @@ impl Net {
     /// The snapshot of suspended cell `owner` is dropped: the sockets it
     /// parked close, and no other's.
     pub fn unpark(&mut self, owner: u32) {
-        while let Some(i) = self.parked.iter().position(|p| p.owner == owner) {
-            let h = self.parked.swap_remove(i).socket;
-            self.release(h);
+        let mut i = 0;
+        while let Some(p) = self.parked.get(i) {
+            if p.owner == owner {
+                // One not looked at yet takes its place.
+                let h = self.parked.swap_remove(i).socket;
+                self.release(h);
+            } else {
+                i += 1;
+            }
         }
     }
 }
