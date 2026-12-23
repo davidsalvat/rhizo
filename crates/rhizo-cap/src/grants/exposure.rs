@@ -8,7 +8,9 @@
 //! to a few per unit charged.
 
 use super::{FROM_CELL, Grants, Rec, TO_CELL};
+use crate::limits::DEPTH_MAX;
 use crate::tree::Shape;
+use crate::under;
 use crate::{Egress, Error, HOST, Object, Rights, reserve};
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -108,7 +110,16 @@ const FEW_POLICIES: usize = 8;
 /// sorted by address with the charge made first. Then what is left is
 /// sorted by content, charged first at the longest list's cost a
 /// comparison.
-fn distinct<'e>(grants: &Grants, policies: &mut Vec<&'e Egress>) -> Result<(), Error> {
+fn distinct(grants: &Grants, policies: &mut Vec<&Egress>) -> Result<(), Error> {
+    // Often one list for all: a unit each to see it.
+    if let Some((first, rest)) = policies.split_first() {
+        grants.spend(policies.len() as u32)?;
+        step(policies.len() as u64);
+        if rest.iter().all(|e| address(e) == address(first)) {
+            policies.truncate(1);
+            return Ok(());
+        }
+    }
     let mut kept = 0;
     for i in 0..policies.len() {
         let a = address(policies[i]);
@@ -133,16 +144,67 @@ fn distinct<'e>(grants: &Grants, policies: &mut Vec<&'e Egress>) -> Result<(), E
     Ok(())
 }
 
+/// The cells whose egress a ceiling does not hold that a check keeps,
+/// past which every group of that ceiling walks.
+const FEW_OFFENDERS: usize = 8;
+
+/// `extra` looked at in turn up to this many, through sorted indices past
+/// it.
+const FEW_EXTRA: usize = 4;
+
+/// The cells of [`Flows::pending`]: on the stack while they are a few,
+/// else sorted once all are in.
+enum Pending {
+    Few(Cells<16>),
+    Many(Vec<u32>),
+}
+
+impl Pending {
+    /// Adds `x`, with room made for `most` if it no longer fits the stack.
+    fn insert(&mut self, grants: &Grants, x: u32, most: usize) -> Result<(), Error> {
+        match self {
+            Pending::Few(c) => {
+                if !c.insert(x) {
+                    let mut v = Vec::new();
+                    reserve(&mut v, most)?;
+                    v.extend_from_slice(&c.few[..c.len]);
+                    v.push(x);
+                    *self = Pending::Many(v);
+                }
+            }
+            Pending::Many(v) => v.push(x),
+        }
+        let _ = grants;
+        Ok(())
+    }
+
+    /// Sorts what is past the stack, charged first.
+    fn settle(&mut self, grants: &Grants) -> Result<(), Error> {
+        if let Pending::Many(v) = self {
+            sort_by(grants, v, 1, |&x| x)?;
+            v.dedup();
+        }
+        Ok(())
+    }
+
+    fn contains(&self, x: u32) -> bool {
+        match self {
+            Pending::Few(c) => c.contains(x),
+            Pending::Many(v) => v.binary_search(&x).is_ok(),
+        }
+    }
+}
+
 /// A sorted set of cells, on the stack while it holds a few.
-struct Cells {
-    few: [u32; FEW],
+struct Cells<const N: usize> {
+    few: [u32; N],
     len: usize,
 }
 
-impl Cells {
+impl<const N: usize> Cells<N> {
     fn new() -> Self {
         Self {
-            few: [0; FEW],
+            few: [0; N],
             len: 0,
         }
     }
@@ -152,7 +214,7 @@ impl Cells {
         let Err(at) = self.few[..self.len].binary_search(&x) else {
             return true;
         };
-        if self.len == FEW {
+        if self.len == N {
             return false;
         }
         step((self.len - at) as u64);
@@ -173,7 +235,8 @@ struct Flows<'g, S> {
     tree: S,
     grants: &'g Grants,
     extra: &'g [Rec],
-    /// `extra`'s places sorted by holder, and by object.
+    /// `extra`'s places sorted by holder, and by object; empty while
+    /// `extra` holds [`N_EXTRA`] or fewer, which are looked at in turn.
     extra_held: Vec<u32>,
     extra_on: Vec<u32>,
     /// The cells about to have a handle end below them, which `ends` does
@@ -181,7 +244,7 @@ struct Flows<'g, S> {
     /// point 2). A moved subtree's new ancestors need none: what one would
     /// reach through the subtree, a cell of the subtree with a handle end
     /// reaches too, and its ceiling is within theirs.
-    pending: Vec<u32>,
+    pending: Pending,
     /// One mark per node of the tree, by its place, for the cells a walk
     /// past `FEW` reached: allocated by the first such walk, clear
     /// between walks.
@@ -197,34 +260,32 @@ impl<'g, 't, S: Shape<'t>> Flows<'g, S> {
         let n = extra.len();
         let mut extra_held: Vec<u32> = Vec::new();
         let mut extra_on: Vec<u32> = Vec::new();
-        let mut pending: Vec<u32> = Vec::new();
-        if n != 0 {
+        if n > FEW_EXTRA {
             reserve(&mut extra_held, n)?;
             reserve(&mut extra_on, n)?;
             extra_held.extend(0..n as u32);
             extra_on.extend(0..n as u32);
             sort_by(grants, &mut extra_held, 1, |&i| extra[i as usize].holder)?;
             sort_by(grants, &mut extra_on, 1, |&i| extra[i as usize].object)?;
-            // Each record's cells and their ancestors, then each once.
-            let depth = crate::limits::DEPTH_MAX as usize + 1;
-            reserve(&mut pending, 2 * n * depth)?;
-            for r in extra {
-                let cell = match r.object {
-                    Object::Cell(y) => y,
-                    _ => HOST,
-                };
-                for mut x in [r.holder, cell] {
-                    while x != HOST {
-                        grants.spend(1)?;
-                        step(1);
-                        pending.push(x);
-                        x = tree.parent(x);
-                    }
+        }
+        // Each record's cells and their ancestors, each once: on the stack
+        // while they are a few.
+        let mut pending = Pending::Few(Cells::new());
+        for r in extra {
+            let cell = match r.object {
+                Object::Cell(y) => y,
+                _ => HOST,
+            };
+            for mut x in [r.holder, cell] {
+                while x != HOST {
+                    grants.spend(1)?;
+                    step(1);
+                    pending.insert(grants, x, 2 * n * (DEPTH_MAX as usize + 1))?;
+                    x = tree.parent(x);
                 }
             }
-            sort_by(grants, &mut pending, 1, |&x| x)?;
-            pending.dedup();
         }
+        pending.settle(grants)?;
         Ok(Self {
             tree,
             grants,
@@ -238,46 +299,54 @@ impl<'g, 't, S: Shape<'t>> Flows<'g, S> {
     }
 
     /// Whether a handle end is in `x`'s subtree, or is about to be.
+    #[inline(always)]
     fn has_ends(&self, x: u32) -> Result<bool, Error> {
         self.grants.spend(1)?;
         step(1);
-        Ok(self.grants.ends_of(x) != 0 || self.pending.binary_search(&x).is_ok())
+        Ok(self.grants.ends_of(x) != 0 || self.pending.contains(x))
     }
 
-    /// The records `cell` holds, the table's then `extra`'s.
-    fn held(&self, cell: u32) -> impl Iterator<Item = Rec> + '_ {
-        let from = self
-            .extra_held
-            .partition_point(|&i| self.extra[i as usize].holder < cell);
-        let extra = self.extra_held[from..]
-            .iter()
-            .map(|&i| self.extra[i as usize])
-            .take_while(move |r| r.holder == cell);
-        let held = self.grants.held_by(cell).map(|(_, g)| Rec::of(g));
-        held.chain(extra)
-    }
-
-    /// The records on `object`, the table's then `extra`'s.
-    fn on(&self, object: Object) -> impl Iterator<Item = Rec> + '_ {
-        let from = self
-            .extra_on
-            .partition_point(|&i| self.extra[i as usize].object < object);
-        let extra = self.extra_on[from..]
-            .iter()
-            .map(|&i| self.extra[i as usize])
-            .take_while(move |r| r.object == object);
-        let on = self.grants.on(object).map(|(_, g)| Rec::of(g));
-        on.chain(extra)
-    }
-
-    /// Each record of `records`, a unit each, looked at by `f` whether it
-    /// follows it or not (D10, P2).
-    fn each(
+    /// The records of `extra` for which `key` is equal, if `extra` holds
+    /// any: through `index`, sorted by that key, or each in turn while
+    /// they are a few.
+    #[inline(always)]
+    fn extra_of(
         &self,
-        records: impl Iterator<Item = Rec>,
-        f: &mut dyn FnMut(Rec) -> Result<(), Error>,
+        index: &'g [u32],
+        key: impl Fn(&Rec) -> core::cmp::Ordering + Copy + 'g,
+    ) -> Option<impl Iterator<Item = Rec> + 'g> {
+        let extra = self.extra;
+        if extra.is_empty() {
+            return None;
+        }
+        let (few, many) = match index.is_empty() {
+            true => (extra, &[][..]),
+            false => {
+                let lo = index.partition_point(|&i| key(&extra[i as usize]).is_lt());
+                let hi = lo + index[lo..].partition_point(|&i| key(&extra[i as usize]).is_eq());
+                (&[][..], &index[lo..hi])
+            }
+        };
+        let few = few.iter().copied().filter(move |r| key(r).is_eq());
+        let found = few.chain(many.iter().map(move |&i| extra[i as usize]));
+        Some(found)
+    }
+
+    /// Each record of the table's `table` and of `extra`, a unit each,
+    /// looked at by `f` whether it follows it or not (D10, P2).
+    #[inline(always)]
+    fn each<K>(
+        &self,
+        table: &[(K, u32)],
+        extra: Option<impl Iterator<Item = Rec>>,
+        mut f: impl FnMut(Rec) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        for r in records {
+        self.grants.spend(table.len() as u32)?;
+        step(table.len() as u64);
+        for &(_, id) in table {
+            f(Rec::of(self.grants.used(id)))?;
+        }
+        for r in extra.into_iter().flatten() {
             self.grants.spend(1)?;
             step(1);
             f(r)?;
@@ -285,17 +354,44 @@ impl<'g, 't, S: Shape<'t>> Flows<'g, S> {
         Ok(())
     }
 
-    /// Whether this walk expands `object`'s holders now: the first time
-    /// only, as each expansion reaches all of them. An object of two
-    /// grants or fewer in the table is expanded each time, without a mark.
-    fn expand(&self, object: Object) -> Result<bool, Error> {
+    /// The records `cell` holds, the table's then `extra`'s, each looked
+    /// at by `f`.
+    #[inline(always)]
+    fn each_held(&self, cell: u32, f: impl FnMut(Rec) -> Result<(), Error>) -> Result<(), Error> {
+        let table = under(&self.grants.by_holder, cell);
+        let extra = self.extra_of(&self.extra_held, move |r| r.holder.cmp(&cell));
+        self.each(table, extra, f)
+    }
+
+    /// The records on `object` in `table` (the table's, given) and in
+    /// `extra`, each looked at by `f`.
+    #[inline(always)]
+    fn each_on(
+        &self,
+        table: &[(Object, u32)],
+        object: Object,
+        f: impl FnMut(Rec) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let extra = self.extra_of(&self.extra_on, move |r| r.object.cmp(&object));
+        self.each(table, extra, f)
+    }
+
+    /// The table's records on `object` if this walk expands its holders
+    /// now: the first time only, as each expansion reaches all of them. An
+    /// object of two grants or fewer in the table is expanded each time,
+    /// without a mark.
+    #[inline(always)]
+    fn expand(&self, object: Object) -> Result<Option<&'g [(Object, u32)]>, Error> {
         let index = &self.grants.by_object;
         self.grants.spend(1)?;
         step(1);
-        let at = index.partition_point(|e| e.0 < object);
-        if index.get(at + 2).is_none_or(|e| e.0 != object) {
-            return Ok(true);
+        let table = under(index, object);
+        if table.len() <= 2 {
+            return Ok(Some(table));
         }
+        // Its place in the index: the mark's.
+        let at = (table.as_ptr() as usize - index.as_ptr() as usize)
+            / core::mem::size_of::<(Object, u32)>();
         let mut expanded = self.expanded.borrow_mut();
         let (marks, set) = &mut *expanded;
         if marks.is_empty() {
@@ -305,12 +401,12 @@ impl<'g, 't, S: Shape<'t>> Flows<'g, S> {
         }
         let (word, bit) = (at / 64, 1 << (at % 64));
         if marks[word] & bit != 0 {
-            return Ok(false);
+            return Ok(None);
         }
         reserve(set, 1)?;
         marks[word] |= bit;
         set.push(at);
-        Ok(true)
+        Ok(Some(table))
     }
 
     /// The cells information can flow to from `x` (`directed`), or that it
@@ -337,32 +433,29 @@ impl<'g, 't, S: Shape<'t>> Flows<'g, S> {
                 f(c)?;
             }
         }
-        let holders = |object, f: &mut dyn FnMut(u32) -> Result<(), Error>| {
-            self.each(self.on(object), &mut |s| f(s.holder))
-        };
-        self.each(self.held(x), &mut |r| {
+        let holders =
+            |object, f: &mut dyn FnMut(u32) -> Result<(), Error>| match self.expand(object)? {
+                Some(table) => self.each_on(table, object, |s| f(s.holder)),
+                None => Ok(()),
+            };
+        self.each_held(x, |r| {
             match r.object {
                 Object::Endpoint(e) => {
-                    if self.expand(r.object)? {
-                        holders(r.object, f)?;
-                    }
-                    let peer = Object::Endpoint(e ^ 1);
-                    if (!directed || r.rights.any(Rights::SEND)) && self.expand(peer)? {
-                        holders(peer, f)?;
+                    holders(r.object, f)?;
+                    if !directed || r.rights.any(Rights::SEND) {
+                        holders(Object::Endpoint(e ^ 1), f)?;
                     }
                 }
                 Object::Cell(y) if r.rights.any(to) => f(y)?,
                 Object::Cell(_) => {}
-                Object::Accel(_) => {
-                    if self.expand(r.object)? {
-                        holders(r.object, f)?;
-                    }
-                }
+                Object::Accel(_) => holders(r.object, f)?,
                 // A view's writers reach its readers (D8, D11).
                 Object::View(_) => {
                     let writes = r.rights.any(Rights::WRITE);
-                    if (!directed || writes) && self.expand(r.object)? {
-                        self.each(self.on(r.object), &mut |s| {
+                    if (!directed || writes)
+                        && let Some(table) = self.expand(r.object)?
+                    {
+                        self.each_on(table, r.object, |s| {
                             if !directed || s.rights.any(Rights::READ) {
                                 f(s.holder)?;
                             }
@@ -373,7 +466,8 @@ impl<'g, 't, S: Shape<'t>> Flows<'g, S> {
             }
             Ok(())
         })?;
-        self.each(self.on(Object::Cell(x)), &mut |r| {
+        let on = Object::Cell(x);
+        self.each_on(under(&self.grants.by_object, on), on, |r| {
             if r.rights.any(from) {
                 f(r.holder)?;
             }
@@ -395,19 +489,22 @@ impl<'g, 't, S: Shape<'t>> Flows<'g, S> {
             }
         }
         let ancestors = &ancestors[..n];
+        self.grants.spend(n as u32)?;
+        step(n as u64);
         let mut marks = self.seen.borrow_mut();
         // A few cells reached are kept sorted; past `FEW`, one mark per
         // node by its place, so the walk stays linear in what it reaches.
-        let mut few = Cells::new();
+        // The ancestors of `from` are in from the start, never entered.
+        let mut few = Cells::<FEW>::new();
+        for &a in ancestors {
+            few.insert(a);
+        }
         let mut many = false;
         let mut order = Vec::new();
         let grants = self.grants;
         let mut visit = |order: &mut Vec<u32>, y: u32| -> Result<(), Error> {
             grants.spend(1)?;
-            step(1 + ancestors.len() as u64);
-            if ancestors.contains(&y) {
-                return Ok(());
-            }
+            step(1);
             if !many {
                 if few.contains(y) {
                     return Ok(());
@@ -423,8 +520,8 @@ impl<'g, 't, S: Shape<'t>> Flows<'g, S> {
                     reserve(&mut marks, words)?;
                     marks.resize(words, 0);
                 }
-                step(order.len() as u64);
-                for &x in order.iter() {
+                step((order.len() + ancestors.len()) as u64);
+                for &x in order.iter().chain(ancestors) {
                     let at = self.tree.place(x);
                     marks[at / 64] |= 1 << (at % 64);
                 }
@@ -453,7 +550,7 @@ impl<'g, 't, S: Shape<'t>> Flows<'g, S> {
         // Cleared for the next walk, at the cost of this one (each cleared
         // was charged when set), even when it stopped early.
         if many {
-            for &y in &order {
+            for &y in order.iter().chain(ancestors) {
                 let at = self.tree.place(y);
                 marks[at / 64] &= !(1 << (at % 64));
             }
@@ -480,6 +577,14 @@ pub(super) fn exposed<'t>(
     extra: &[Rec],
 ) -> Result<(), Error> {
     grants.begin_check();
+    // No cell sends anywhere, or every ceiling holds everything: no reach
+    // can leave a ceiling, whatever the edges.
+    let (policed, steps) = tree.policed();
+    grants.spend(steps)?;
+    step(u64::from(steps));
+    if policed.none() {
+        return Ok(());
+    }
     let flows = Flows::new(tree, grants, extra)?;
     let near = flows.reach(starts, None)?;
     // The policies the connected cells have, each once, by content: a cell
@@ -540,8 +645,55 @@ pub(super) fn exposed<'t>(
     if !classed.is_sorted_by_key(|w| (w.0, w.1)) {
         sort_by(grants, &mut classed, 1, |w| (w.0, w.1))?;
     }
+    // Per class, the few connected cells whose egress its ceiling does
+    // not hold, if they are few (`None`: too many, every group walks). A
+    // walk never enters its walkers' ancestors, and reaches only connected
+    // cells: a group all of whose class's offenders are among its
+    // ancestors has nothing to find, and does not walk (a tree of managers
+    // under a root that sends anywhere).
+    let mut offenders: Vec<Option<Cells<FEW_OFFENDERS>>> = Vec::new();
+    if ceilings.len() <= FEW_POLICIES {
+        reserve(&mut offenders, ceilings.len())?;
+        for &ceiling in &ceilings {
+            let mut bad: Cells<FEW_POLICIES> = Cells::new();
+            for (k, e) in policies.iter().enumerate() {
+                if !within(grants, e, ceiling)? {
+                    bad.insert(k as u32);
+                }
+            }
+            let mut found = Some(Cells::new());
+            let each =
+                1 + bad.len as u32 * (1 + policies.iter().map(|e| rules(e)).max().unwrap_or(0));
+            for &c in &near {
+                grants.spend(each)?;
+                step(u64::from(each));
+                let e = tree.egress(c);
+                if bad.few[..bad.len]
+                    .iter()
+                    .any(|&k| policies[k as usize] == e)
+                    && found.as_mut().is_some_and(|f| !f.insert(c))
+                {
+                    found = None;
+                    break;
+                }
+            }
+            offenders.push(found);
+        }
+    }
     let mut group = Vec::new();
     for same in classed.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+        if let Some(Some(off)) = offenders.get(same[0].1 as usize) {
+            let parent = same[0].0;
+            let mut above = true;
+            for &o in &off.few[..off.len] {
+                grants.spend(DEPTH_MAX as u32)?;
+                step(DEPTH_MAX as u64);
+                above &= parent != HOST && (o == parent || tree.is_ancestor(o, parent));
+            }
+            if above {
+                continue;
+            }
+        }
         group.clear();
         reserve(&mut group, same.len())?;
         group.extend(same.iter().map(|w| w.2));

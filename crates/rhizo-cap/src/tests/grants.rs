@@ -1839,8 +1839,13 @@ proptest! {
             let (now, before) = w.grants.exposed_both(&w.tree, h, Object::Cell(x), rights);
             prop_assert_eq!(now, before, "a grant on {} to {}", x, h);
             for id in w.tree.iter().map(|n| n.id()) {
+                crate::grants::steps();
+                let admits = w.grants.admits(&w.tree, &[id]);
+                // A few steps for each unit charged (D10, P2).
+                let (steps, units) = (crate::grants::steps(), u64::from(w.grants.work_spent()));
+                prop_assert!(steps <= 3 * units, "{} steps for {} units", steps, units);
                 prop_assert_eq!(
-                    w.grants.admits(&w.tree, &[id]),
+                    admits,
                     oracle::admits(&w.grants, &w.tree, &[id]),
                     "around {} after {:?}",
                     id,
@@ -1868,10 +1873,18 @@ fn shape(n: u32, kind: &str) -> u32 {
     let mut give = |t: &Tree, ch: &Channels, g: &mut Grants, by: Actor, o: Object, a: Ask| {
         made += 1;
         let holder = a.holder;
+        crate::grants::steps();
         let r = g.grant(t, ch, by, o, a);
         assert!(
             r.is_ok(),
             "{kind}: grant {made} on {o:?} to {holder}: {r:?}, {most} units before"
+        );
+        // The units charged bound the work done (D10, P2): a few steps a
+        // unit, the shifts of a walk's sorted few cells among them.
+        let (steps, units) = (crate::grants::steps(), u64::from(g.work_spent()));
+        assert!(
+            steps <= 3 * units,
+            "{kind}: grant {made}: {steps} steps for {units} units"
         );
         most = most.max(g.work_spent());
     };
@@ -2050,7 +2063,6 @@ fn honest_shapes_of_a_thousand_cells() {
         ("managers-6", 1000),
     ] {
         let units = shape(n, kind);
-        std::println!("{kind}: {units}");
         assert!(units < CHECK_WORK_MAX, "{kind}: {units} units");
     }
 }

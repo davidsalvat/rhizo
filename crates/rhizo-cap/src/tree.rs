@@ -458,6 +458,9 @@ pub(crate) trait Shape<'a>: Copy {
     fn is_ancestor(self, a: u32, b: u32) -> bool;
     fn egress(self, x: u32) -> &'a Egress;
     fn ceiling(self, x: u32) -> &'a Egress;
+    /// The cells with an egress and with a ceiling, counted; the steps
+    /// it took.
+    fn policed(self) -> (Policed, u32);
 }
 
 impl<'a> Shape<'a> for &'a Tree {
@@ -483,6 +486,10 @@ impl<'a> Shape<'a> for &'a Tree {
 
     fn ceiling(self, x: u32) -> &'a Egress {
         self.node(x).ceiling()
+    }
+
+    fn policed(self) -> (Policed, u32) {
+        (self.policed, 0)
     }
 }
 
@@ -551,6 +558,18 @@ impl<'a> Shape<'a> for After<'a> {
     fn ceiling(self, x: u32) -> &'a Egress {
         &self.policy(x).ceiling
     }
+
+    /// The tree's counts with the change's policies in place of the
+    /// subtree's: a step per cell of the subtree.
+    fn policed(self) -> (Policed, u32) {
+        let mut policed = self.tree.policed;
+        let c = self.change;
+        for (&x, p) in c.sub.iter().zip(&c.policies) {
+            policed.tally(&self.tree.node(x).policy, false);
+            policed.tally(p, true);
+        }
+        (policed, c.policies.len() as u32)
+    }
 }
 
 /// A domain's numbering: the number the next cell to join it gets, and
@@ -590,6 +609,38 @@ pub struct Tree {
     /// Most roots without a memory limit the tree takes
     /// ([`set_room`](Self::set_room)).
     room: u32,
+    /// The cells whose egress is not `None`, and those whose ceiling is
+    /// not `Full`: with none of either, no exposure can leave a ceiling
+    /// (design D10 of `park-idle-cells`, the check's fast path).
+    policed: Policed,
+}
+
+/// How many cells have an egress other than `None`, and a ceiling other
+/// than `Full` (counted in [`Tree::policed`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Policed {
+    egress: u32,
+    ceiling: u32,
+}
+
+impl Policed {
+    /// Counts `p` in (`true`) or out.
+    fn tally(&mut self, p: &Policy, into: bool) {
+        let (e, c) = (
+            u32::from(p.egress != Egress::None),
+            u32::from(p.ceiling != Egress::Full),
+        );
+        match into {
+            true => (self.egress, self.ceiling) = (self.egress + e, self.ceiling + c),
+            false => (self.egress, self.ceiling) = (self.egress - e, self.ceiling - c),
+        }
+    }
+
+    /// Whether no exposure can leave a ceiling: no cell sends anywhere, or
+    /// every ceiling holds everything.
+    pub(crate) fn none(self) -> bool {
+        self.egress == 0 || self.ceiling == 0
+    }
 }
 
 /// Whether `n` is a root without a memory limit, which no reservation
@@ -639,6 +690,7 @@ impl Tree {
             extras: Vec::new(),
             unreserved: 0,
             room: u32::MAX,
+            policed: Policed::default(),
         }
     }
 
@@ -933,6 +985,7 @@ impl Tree {
         reserve(&mut self.domains, 1)?;
         let (pid, next_pid) = first_numbers(skip);
         node.pid = pid;
+        self.policed.tally(&node.policy, true);
         self.nodes.insert(i, node);
         self.unreserved += free;
         self.open(id, next_pid, 1);
@@ -1055,6 +1108,7 @@ impl Tree {
         let mut node = self.made(id, parent, domain, spec)?;
         node.module = module;
         let i = self.insert_at(id)?;
+        self.policed.tally(&node.policy, true);
         self.nodes.insert(i, node);
         self.link(id, parent);
         let pid = self.enroll(domain, skip);
@@ -1312,6 +1366,8 @@ impl Tree {
             if let Some(p) = &policy {
                 n.policy = p.clone();
             }
+            self.policed.tally(&self.nodes[i].policy, true);
+            let n = &self.nodes[i];
             let domain = n.domain;
             if parent != HOST {
                 self.link(id, parent);
@@ -1570,6 +1626,10 @@ impl Tree {
             }
         }
         for (&c, policy) in sub.iter().zip(policies) {
+            let mut policed = self.policed;
+            policed.tally(&self.node(c).policy, false);
+            policed.tally(&policy, true);
+            self.policed = policed;
             self.node_mut(c).policy = policy;
         }
         if let Some(policy) = cpus {
@@ -1618,7 +1678,10 @@ impl Tree {
         let n = self.get(id).ok_or(Error::NotFound)?;
         if n.children == 0 {
             let domain = n.domain;
+            let mut policed = self.policed;
+            policed.tally(&n.policy, false);
             self.unreserved -= u32::from(unreserved(n));
+            self.policed = policed;
             self.unlink(id);
             self.leave(domain);
             self.drop_extras(&[id]);
@@ -1684,6 +1747,12 @@ impl Tree {
         for k in 0..ended.gone.len() {
             let domain = self.node(ended.gone[k]).domain;
             self.leave(domain);
+        }
+        for k in 0..ended.gone.len() {
+            let n = self.index(ended.gone[k]).expect("a cell of the tree");
+            let mut policed = self.policed;
+            policed.tally(&self.nodes[n].policy, false);
+            self.policed = policed;
         }
         self.nodes.retain(|n| !ended.gone.contains(&n.id));
         self.drop_extras(&ended.gone);
@@ -1962,6 +2031,13 @@ impl Tree {
                     return Err("a cell missing from its parent's children");
                 }
             }
+        }
+        let mut policed = Policed::default();
+        for n in self.iter() {
+            policed.tally(&n.policy, true);
+        }
+        if policed != self.policed {
+            return Err("policed cells counted other than afresh");
         }
         if self.iter().filter(|n| unreserved(n)).count() != self.unreserved as usize {
             return Err("roots without a memory limit miscounted");

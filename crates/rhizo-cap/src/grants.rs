@@ -21,6 +21,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 mod exposure;
 #[cfg(test)]
+pub(crate) use exposure::steps;
+#[cfg(test)]
 pub(crate) mod oracle;
 
 pub use exposure::CHECK_WORK_MAX;
@@ -314,6 +316,25 @@ impl Ends {
         self.list.binary_search_by_key(&x, |e| e.cell)
     }
 
+    /// Takes `n` from `x`'s count and its counted ancestors'.
+    fn down(&mut self, mut x: u32, n: u32) {
+        if n == 0 {
+            return;
+        }
+        while x != HOST {
+            let Ok(i) = self.find(x) else {
+                return;
+            };
+            let e = &mut self.list[i];
+            e.count -= n;
+            x = e.parent;
+            if e.count == 0 {
+                self.zeros += 1;
+            }
+        }
+        self.tidy();
+    }
+
     /// Drops the counts at 0 once they are half the list.
     fn tidy(&mut self) {
         if self.zeros > self.list.len() / 2 {
@@ -398,7 +419,7 @@ impl Grants {
         }
     }
 
-    fn used(&self, id: u32) -> &Grant {
+    pub(crate) fn used(&self, id: u32) -> &Grant {
         self.get(id).expect("a grant of the table")
     }
 
@@ -568,6 +589,7 @@ impl Grants {
     /// Frees slot `id` and returns its grant (links left as they were).
     fn release(&mut self, id: u32) -> Grant {
         let g = self.free_slot(id);
+        self.uncount(Rec::of(&g));
         self.unindex(id, Rec::of(&g));
         g
     }
@@ -577,12 +599,10 @@ impl Grants {
     fn free_slot(&mut self, id: u32) -> Grant {
         let slot = core::mem::replace(&mut self.slots[id as usize], Slot::Free(self.free));
         self.free = id;
-        let g = match slot {
+        match slot {
             Slot::Used(g) => g,
             Slot::Free(_) => unreachable!("a grant of the table"),
-        };
-        self.uncount(Rec::of(&g));
-        g
+        }
     }
 
     /// The cells whose subtree holds handle ends that `r` adds: its holder
@@ -636,19 +656,8 @@ impl Grants {
     }
 
     /// Takes `n` from `x`'s count and its counted ancestors'.
-    fn ends_down(&mut self, mut x: u32, n: u32) {
-        while x != HOST {
-            let Ok(i) = self.ends.find(x) else {
-                return;
-            };
-            let e = &mut self.ends.list[i];
-            e.count -= n;
-            x = e.parent;
-            if e.count == 0 {
-                self.ends.zeros += 1;
-            }
-        }
-        self.ends.tidy();
+    fn ends_down(&mut self, x: u32, n: u32) {
+        self.ends.down(x, n);
     }
 
     /// How many handle ends cell `x`'s subtree holds (design D10, P1).
@@ -680,6 +689,7 @@ impl Grants {
     }
 
     /// Takes one unit of the exposure check's work (design D10, P2).
+    #[inline(always)]
     fn spend(&self, n: u32) -> Result<(), Error> {
         let left = self.work.left.load(Ordering::Relaxed);
         if left < n {
@@ -723,9 +733,44 @@ impl Grants {
         fn kept<K>(slots: &[Slot], index: &mut Vec<(K, u32)>) {
             index.retain(|e| matches!(slots[e.1 as usize], Slot::Used(_)));
         }
-        kept(&self.slots, &mut self.by_holder);
-        kept(&self.slots, &mut self.by_object);
+        // The freed grants' handle ends leave the counts as they leave the
+        // indices, which hold them grouped by cell: one walk per cell.
+        Self::kept_counted(&self.slots, &mut self.by_holder, |&h| h, &mut self.ends);
+        Self::kept_counted(
+            &self.slots,
+            &mut self.by_object,
+            |o| match o {
+                Object::Cell(y) => *y,
+                _ => HOST,
+            },
+            &mut self.ends,
+        );
         kept(&self.slots, &mut self.by_grantor);
+    }
+
+    /// Keeps the entries of `index` whose grants are used, and takes the
+    /// others out of the counts of cell `cell` of their key, a run of
+    /// equal cells at a time.
+    fn kept_counted<K>(
+        slots: &[Slot],
+        index: &mut Vec<(K, u32)>,
+        cell: impl Fn(&K) -> u32,
+        ends: &mut Ends,
+    ) {
+        let (mut run, mut n) = (HOST, 0);
+        index.retain(|e| {
+            if matches!(slots[e.1 as usize], Slot::Used(_)) {
+                return true;
+            }
+            let x = cell(&e.0);
+            if x != run {
+                ends.down(run, n);
+                (run, n) = (x, 0);
+            }
+            n += 1;
+            false
+        });
+        ends.down(run, n);
     }
 
     /// Checks `g` (with the exposure check) and adds it.
