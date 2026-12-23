@@ -146,7 +146,7 @@ impl Volume {
     pub fn sync(&self) -> Result<u64> {
         self.with(|t| {
             t.disk_works()?;
-            Ok(t.sync())
+            Ok(t.sync_disk(true))
         })
     }
 
@@ -593,13 +593,57 @@ impl Tables {
     ) -> Result<Option<usize>> {
         let limit = &file.volume.0.limit;
         file.with(|t, fd| {
-            if !t.holds_block(fd, at) {
-                if t.disk().is_some() {
-                    return t.write_stored(fd, at, len, fill);
-                }
-                Volume::room(t, limit, BLOCK as u64)?;
+            match t.write_cost(fd, at) {
+                0 => {}
+                _ if t.disk().is_some() => return t.write_stored(fd, at, len, fill),
+                more => Volume::room(t, limit, more)?,
             }
             t.write_with(fd, at, len, fill)
+        })
+    }
+
+    /// Whether a write through `fd` must be durable: it has the status flag
+    /// `dsync` and may be on a volume.
+    #[inline]
+    pub fn syncs(&self, fd: Fd, dsync: u32) -> bool {
+        self.views.is_some() && self.desc(fd).is_ok_and(|d| d.flags & dsync != 0)
+    }
+
+    /// The commit after which every change so far to the volume `fd` is open
+    /// on is durable: its mount and number, for
+    /// [`is_durable`](Self::is_durable); `None` if they all are, or `fd` is
+    /// on no disk. A writable view asks for the commit, a read-only one
+    /// waits until it comes by itself.
+    pub fn sync(&self, fd: Fd) -> Result<Option<(u32, u64)>> {
+        let Some(file) = self.through(fd)? else {
+            return Ok(None);
+        };
+        let (mount, write) = (file.mount, self.live(file.mount).write);
+        file.with(|t, _| {
+            t.disk_works()?;
+            let number = t.sync_disk(write);
+            Ok((number > t.durable()).then_some((mount, number)))
+        })
+    }
+
+    /// Whether commit `number` of the volume mounted as `mount` is durable;
+    /// `Io` if it never will be: the disk failed, or the view is revoked.
+    pub fn is_durable(&self, mount: u32, number: u64) -> Result<bool> {
+        let live = self
+            .views()
+            .and_then(|v| v.mounts.get(mount as usize)?.as_ref()?.live.as_ref())
+            .ok_or(Error::Io)?;
+        live.volume.with(|t| match t.durable() >= number {
+            true => Ok(true),
+            false => t.disk_works().map(|()| false),
+        })
+    }
+
+    /// Whether a volume on disk is mounted.
+    pub fn on_disk(&self) -> bool {
+        self.views().is_some_and(|v| {
+            let mut live = v.mounts.iter().flatten().filter_map(|m| m.live.as_ref());
+            live.any(|l| l.volume.with(|t| t.disk().is_some()))
         })
     }
 
@@ -748,14 +792,7 @@ impl Tables {
         let (dir, name, there) = self.mount_point(at)?;
         let free = self.inodes.iter().filter(|i| i.is_none()).count()
             + INODES_MAX.saturating_sub(self.inodes.len());
-        let blocks: u64 = view
-            .0
-            .iter()
-            .map(|i| match &i.node {
-                Node::File(f) => f.held(),
-                _ => 0,
-            })
-            .sum();
+        let (blocks, holes) = File::held_among(&view.0);
         if free < view.0.len() || self.used + blocks > DATA_MAX / BLOCK as u64 {
             return Err(Error::NoSpace);
         }
@@ -795,6 +832,7 @@ impl Tables {
             self.inodes[numbers[i] as usize] = Some(record);
         }
         self.used += blocks;
+        self.holes += holes;
         self.link(dir, name, numbers[0]);
         self.add_mount(Mount {
             at: numbers[0],
@@ -887,7 +925,9 @@ impl Tables {
                 }
                 node => {
                     if let Node::File(f) = node {
-                        tree.used += f.held();
+                        let (held, holes) = f.held();
+                        tree.used += held;
+                        tree.holes += holes;
                     }
                     Arc::clone(held)
                 }
@@ -917,7 +957,9 @@ impl Tables {
         // mount point.
         for &ino in &moved[1..] {
             if let Node::File(f) = &self.inode(ino).node {
-                self.used -= f.held();
+                let (held, holes) = f.held();
+                self.used -= held;
+                self.holes -= holes;
             }
             self.inodes[ino as usize] = None;
         }
@@ -1147,7 +1189,11 @@ impl Tables {
         for &ino in &gone {
             match &self.inode(ino).node {
                 Node::Dir { entries, .. } => self.names -= names_of(entries),
-                Node::File(f) => self.used -= f.held(),
+                Node::File(f) => {
+                    let (held, holes) = f.held();
+                    self.used -= held;
+                    self.holes -= holes;
+                }
                 Node::Stored(_) | Node::Socket(_) | Node::Kept(_) => {}
             }
             if ino != root {

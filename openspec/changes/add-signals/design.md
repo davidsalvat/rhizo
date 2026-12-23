@@ -766,3 +766,17 @@ Task 2.4 (decided by the coordinator):
   input or observation. `signal_through_a_grant` checks both. Asking to
   suspend the target through the kernel endpoint is checked by 2.5's
   `signal_right_grants_only_signals`.
+
+Task 2.5:
+
+- `signal_right_grants_only_signals` finds a revoked handle refusing
+  with `ESRCH`, not the `EACCES` of D13: the descriptor names a label,
+  and once the caller holds no handle under it, `pidfd_send_signal`
+  answers as `kill` does for a cell it may not reach (task 2.4 above).
+  The suspend and the end it is refused are asked through the tree as
+  the holder (`Actor::Cell`), as every request of a cell reaches it. The
+  kernel endpoint has no request to suspend.
+- `signals_stay_in_the_domain` sends to the sweeper itself and to its
+  descendant only the signals a cell may catch, so that both keep
+  running and record what arrives. Every other number gets every signal
+  from 1 to 64, `SIGKILL` included.

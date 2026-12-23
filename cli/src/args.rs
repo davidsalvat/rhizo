@@ -113,12 +113,17 @@ Commands:
                              no secret, though its cell used the network)
   withdraw <id>              End that: later copies placed in other domains
                              are full copies
-  save <id> <file> [--tree | --with-views]
+  save <id> <file> [--tree | --with-views | --track | --since <base>]
                              Save a suspended cell or a template to a file
                              (--tree: its subtree, every cell suspended,
                              with the channels between them, in one file;
                              --with-views: the live views it receives as
-                             read-only copies of them as they are now)
+                             read-only copies of them as they are now;
+                             --track: a suspended cell, tracking the pages
+                             it writes from then on; --since <base>: only
+                             the pages written since its tracked save
+                             <base>, a diff that names <base> and is
+                             tracked in turn)
   load <file> [--template] [--bind <label>=<id>]...
        [--bind-accel <label>=<accelerator>]... [options]
                              Load a saved file as a suspended cell, or as a
@@ -384,10 +389,17 @@ pub enum Command {
         tree: bool,
         /// Live views received as snapshot views (`--with-views`).
         views: bool,
+        /// A tracked save (`--track`, or `--since`; change `diff-save`).
+        track: bool,
+        /// The file of the tracked save a diff is relative to (`--since`).
+        since: Option<PathBuf>,
     },
     Load {
         file: PathBuf,
         template: bool,
+        /// Where the bases of a diff are, besides the file's directory
+        /// (`--base`, design D3 of `diff-save`).
+        base: Option<PathBuf>,
         place: Place,
         /// Labels of its recorded cell handles bound to cells (`--bind`).
         bind: Vec<(String, u32)>,
@@ -679,29 +691,35 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         },
         "withdraw" => Command::Withdraw(id(args, "withdraw")?),
         "save" => {
+            let usage =
+                "usage: rhizo save <id> <file> [--tree | --with-views | --track | --since <base>]";
+            let (args, since) = valued(args, "--since")?;
             let flag = |f: &str| args.iter().any(|a| a == f);
-            let (tree, views) = (flag("--tree"), flag("--with-views"));
+            let (tree, views, track) = (flag("--tree"), flag("--with-views"), flag("--track"));
             let words: Vec<&String> = args
                 .iter()
-                .filter(|a| *a != "--tree" && *a != "--with-views")
+                .filter(|a| !["--tree", "--with-views", "--track"].contains(&a.as_str()))
                 .collect();
+            // Each flag once, and one kind of save.
+            let once = words.len() + [tree, views, track].iter().filter(|&&f| f).count();
+            let kinds = [tree, views, track || since.is_some()];
             match words[..] {
-                [id, file]
-                    if words.len() + usize::from(tree) + usize::from(views) == args.len()
-                        && !(tree && views) =>
-                {
+                [id, file] if once == args.len() && kinds.iter().filter(|&&k| k).count() <= 1 => {
                     Command::Save {
                         id: number("cell", id)?,
                         file: PathBuf::from(file),
                         tree,
                         views,
+                        track: track || since.is_some(),
+                        since: since.map(PathBuf::from),
                     }
                 }
-                _ => return Err("usage: rhizo save <id> <file> [--tree | --with-views]".into()),
+                _ => return Err(usage.into()),
             }
         }
         "load" => {
-            let (args, bind) = binds(args)?;
+            let (args, base) = valued(args, "--base")?;
+            let (args, bind) = binds(&args)?;
             let (args, bind_accel) = accel_binds(&args)?;
             let (words, place, on) = split(&args, &["--template"], "load")?;
             if on[0] && !(bind.is_empty() && bind_accel.is_empty()) {
@@ -713,6 +731,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 [file] => Command::Load {
                     file: PathBuf::from(file),
                     template: on[0],
+                    base: base.map(PathBuf::from),
                     place,
                     bind,
                     bind_accel,
@@ -840,6 +859,23 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
 
 /// Labels of a loaded cell's recorded cell handles bound to cells.
 type Binds = Vec<(String, u32)>;
+
+/// `args` without option `name` and its value, and the value, given once.
+fn valued(args: &[String], name: &str) -> Result<(Vec<String>, Option<String>), String> {
+    let (mut rest, mut value) = (Vec::new(), None);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg != name {
+            rest.push(arg.clone());
+            continue;
+        }
+        let v = it.next().ok_or_else(|| format!("{name} needs a value"))?;
+        if value.replace(v.clone()).is_some() {
+            return Err(format!("{name} is given once"));
+        }
+    }
+    Ok((rest, value))
+}
 
 /// `args` without its `--bind <label>=<id>` options, and those.
 fn binds(args: &[String]) -> Result<(Vec<String>, Binds), String> {
@@ -1748,6 +1784,8 @@ mod tests {
                 file: "agent.rhz".into(),
                 tree: false,
                 views: false,
+                track: false,
+                since: None,
             }
         );
         for words in ["save 7 agent.rhz --tree", "save --tree 7 agent.rhz"] {
@@ -1758,6 +1796,8 @@ mod tests {
                     file: "agent.rhz".into(),
                     tree: true,
                     views: false,
+                    track: false,
+                    since: None,
                 }
             );
         }
@@ -1779,15 +1819,48 @@ mod tests {
                     file: "agent.rhz".into(),
                     tree: false,
                     views: true,
+                    track: false,
+                    since: None,
                 }
             );
         }
+        // Tracked and diff saves (change `diff-save`): --since tracks too.
+        let saved = |track, since: Option<&str>| Command::Save {
+            id: 7,
+            file: "agent.rhz".into(),
+            tree: false,
+            views: false,
+            track,
+            since: since.map(PathBuf::from),
+        };
+        assert_eq!(command("save 7 agent.rhz --track"), saved(true, None));
+        for words in [
+            "save 7 agent.rhz --since base.rhz",
+            "save --since base.rhz 7 agent.rhz --track",
+        ] {
+            assert_eq!(command(words), saved(true, Some("base.rhz")));
+        }
+        for words in [
+            "save 7 agent.rhz --track --track",
+            "save 7 agent.rhz --since",
+            "save 7 agent.rhz --since a --since b",
+            "save 7 agent.rhz --track --tree",
+            "save 7 agent.rhz --since base.rhz --with-views",
+        ] {
+            assert!(parse_words(words).is_err(), "{words}");
+        }
+        let Command::Load { base, .. } = command("load agent.rhz --base saves") else {
+            panic!("not a load");
+        };
+        assert_eq!(base, Some(PathBuf::from("saves")));
+        assert!(parse_words("load agent.rhz --base").is_err());
         for words in ["load agent.rhz --template", "load --template agent.rhz"] {
             assert_eq!(
                 command(words),
                 Command::Load {
                     file: "agent.rhz".into(),
                     template: true,
+                    base: None,
                     place: Place::default(),
                     bind: Vec::new(),
                     bind_accel: Vec::new(),
@@ -1799,6 +1872,7 @@ mod tests {
             Command::Load {
                 file: "agent.rhz".into(),
                 template: false,
+                base: None,
                 place: Place::default(),
                 bind: Vec::new(),
                 bind_accel: Vec::new(),

@@ -60,6 +60,11 @@ pub const INODES_MAX: usize = 4096;
 /// cell's memory ([`Tables::charged`]): its directory entry, and the inode
 /// it most often is the only name of (an estimate, on the high side).
 pub const NAME_COST: u64 = 256;
+/// Kernel memory a hole of a file takes, counted against the cell's memory
+/// ([`Tables::charged`]): its slot in the file's block list, twice, as a
+/// list that grew may have room for as many again. A block's slot is left
+/// out, small beside its bytes.
+pub const HOLE_COST: u64 = 16;
 const ROOT: Ino = 0;
 
 /// Why an operation failed, with its Linux error number.
@@ -220,9 +225,42 @@ impl File {
         drain(&block[off..off + n]).then_some(n)
     }
 
-    /// Blocks written (holes excluded).
-    fn held(&self) -> u64 {
-        self.blocks.iter().filter(|b| b.is_some()).count() as u64
+    /// Blocks written, and holes: the slots of the block list without one.
+    fn held(&self) -> (u64, u64) {
+        let held = self.blocks.iter().filter(|b| b.is_some()).count();
+        (held as u64, (self.blocks.len() - held) as u64)
+    }
+
+    /// [`held`](Self::held) of every file among `inodes`.
+    fn held_among<'a>(inodes: impl IntoIterator<Item = &'a Arc<Inode>>) -> (u64, u64) {
+        let (mut blocks, mut holes) = (0, 0);
+        for i in inodes {
+            if let Node::File(f) = &i.node {
+                let (held, gaps) = f.held();
+                blocks += held;
+                holes += gaps;
+            }
+        }
+        (blocks, holes)
+    }
+
+    /// Cuts the block list to at most `len` slots, ending at a block, and
+    /// gives back the memory of the rest; returns how many blocks and holes
+    /// went.
+    fn cut(&mut self, len: usize) -> (u64, u64) {
+        let (mut blocks, mut holes) = (0, 0);
+        while let Some(last) = self.blocks.last() {
+            match last {
+                Some(_) if self.blocks.len() <= len => break,
+                Some(_) => blocks += 1,
+                None => holes += 1,
+            }
+            self.blocks.pop();
+        }
+        if self.blocks.capacity() > 2 * self.blocks.len() + 8 {
+            self.blocks.shrink_to_fit();
+        }
+        (blocks, holes)
     }
 }
 
@@ -394,6 +432,8 @@ pub struct Tables {
     cwd: Ino,
     /// File blocks held (shared ones included), at most `DATA_MAX / BLOCK`.
     used: u64,
+    /// Holes in the files' block lists, [`HOLE_COST`] each.
+    holes: u64,
     /// Bytes the directory entries take: [`NAME_COST`] and the name each.
     names: u64,
     /// Open socket descriptions.
@@ -451,6 +491,7 @@ impl Tables {
             fds: vec![Some((0, false)); 3],
             cwd: ROOT,
             used: 0,
+            holes: 0,
             names: 0,
             socket_descs: 0,
             pipes: 0,
@@ -528,7 +569,9 @@ impl Tables {
             .any(|d| d.target == Target::Inode(ino));
         if self.inode(ino).links == 0 && !open {
             if let Node::File(f) = &self.inode(ino).node {
-                self.used -= f.held();
+                let (held, holes) = f.held();
+                self.used -= held;
+                self.holes -= holes;
             }
             if self.disk().is_some() {
                 self.free_stored(ino);
@@ -571,11 +614,11 @@ impl Tables {
 
     /// Kernel memory these tables hold for the cell, counted against its
     /// memory (design D4 of `add-cell-hierarchy`): its file blocks, shared
-    /// ones included, and its names. A fork starts with its parent's.
-    /// The volumes of its live views it owns count too (design D11), and
+    /// ones included, the holes between them, and its names. A fork starts
+    /// with its parent's. The volumes of its live views it owns count too (design D11), and
     /// views of others' files do not.
     pub fn charged(&self) -> u64 {
-        let own = self.used * BLOCK as u64 + self.names;
+        let own = self.used * BLOCK as u64 + self.holes * HOLE_COST + self.names;
         match self.views {
             None => own,
             Some(_) => own + self.owned_volumes(),
@@ -809,9 +852,10 @@ impl Tables {
         if flags.truncate && flags.write {
             match &mut self.inode_mut(ino).node {
                 Node::File(f) => {
-                    let held = f.held();
+                    let (held, holes) = f.held();
                     *f = File::default();
                     self.used -= held;
+                    self.holes -= holes;
                 }
                 Node::Stored(_) => self.empty_stored(ino),
                 _ => {}
@@ -1023,20 +1067,29 @@ impl Tables {
         Ok(file.read_with(at, len, drain))
     }
 
-    /// Whether file `fd` has a block holding byte `at` (a write there takes
-    /// no new one).
-    pub fn holds_block(&self, fd: Fd, at: u64) -> bool {
+    /// The most a write at byte `at` of file `fd`, within one block, adds
+    /// to what the files hold ([`charged`](Self::charged)): nothing in a
+    /// block it has, else a block and the holes before it.
+    pub fn write_cost(&self, fd: Fd, at: u64) -> u64 {
         if self.views.is_some()
             && let Ok(Some(file)) = self.through(fd)
         {
             // Data of a volume on disk takes no memory of the cell.
-            return file.with(|t, fd| t.holds_block(fd, at) || t.disk().is_some());
+            return file.with(|t, fd| match t.disk() {
+                Some(_) => 0,
+                None => t.write_cost(fd, at),
+            });
         }
-        self.file_of(fd).is_ok_and(|(_, file, _)| {
-            file.blocks
-                .get((at / BLOCK as u64) as usize)
-                .is_some_and(Option::is_some)
-        })
+        // Past the largest file the write fails.
+        let b = (at.min(DATA_MAX) / BLOCK as u64) as usize;
+        match self.file_of(fd) {
+            Ok((_, file, _)) => match file.blocks.get(b) {
+                Some(Some(_)) => 0,
+                Some(None) => BLOCK as u64,
+                None => BLOCK as u64 + (b - file.blocks.len()) as u64 * HOLE_COST,
+            },
+            Err(_) => BLOCK as u64,
+        }
     }
 
     /// Hands `fill` the file bytes of `fd` from `at`, at most `len` and
@@ -1071,7 +1124,8 @@ impl Tables {
         let Node::File(file) = &mut self.inode_mut(ino).node else {
             return Err(Error::IsDir);
         };
-        if file.blocks.len() <= b {
+        let slots = file.blocks.len();
+        if slots <= b {
             file.blocks.resize(b + 1, None);
         }
         let block = file.blocks[b].get_or_insert_with(|| Arc::new(Box::new([0; BLOCK])));
@@ -1079,7 +1133,7 @@ impl Tables {
             if new {
                 // Nothing was written: no block, and no block list past the end.
                 file.blocks[b] = None;
-                file.blocks.truncate((file.size as usize).div_ceil(BLOCK));
+                file.cut(slots);
             }
             return Ok(None);
         }
@@ -1087,6 +1141,9 @@ impl Tables {
         file.public = false;
         if new {
             self.used += 1;
+            // The block fills a hole, or ends the list after new ones.
+            self.holes += (b + 1).max(slots) as u64 - slots as u64;
+            self.holes -= 1;
         }
         Ok(Some(n))
     }
@@ -1189,11 +1246,7 @@ impl Tables {
             return Err(Error::IsDir);
         };
         let blocks = (size as usize).div_ceil(BLOCK);
-        let dropped = file
-            .blocks
-            .get(blocks..)
-            .map_or(0, |cut| cut.iter().filter(|b| b.is_some()).count() as u64);
-        file.blocks.truncate(blocks);
+        let (dropped, holes) = file.cut(blocks);
         // Bytes past the new end of its last block must read as zero later.
         let keep = size as usize % BLOCK;
         if keep != 0
@@ -1206,6 +1259,7 @@ impl Tables {
         file.size = size;
         file.public = false;
         self.used -= dropped;
+        self.holes -= holes;
         Ok(())
     }
 

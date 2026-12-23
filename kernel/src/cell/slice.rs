@@ -16,7 +16,7 @@ pub(super) fn syscall(
     gang: Option<(&Gang, usize)>,
 ) -> (Outcome, bool) {
     let tid = live.cell.threads.current().tid;
-    let deadline = live.take_deadline(tid);
+    let mut deadline = live.take_deadline(tid);
     let mut services = KernelServices {
         capture: live.output.as_mut(),
         echo: live.echo,
@@ -26,7 +26,7 @@ pub(super) fn syscall(
     let (mut tlb, mut pager_tlb) = (CellTlb::new(gang), CellTlb::new(gang));
     let t0 = prof::syscall_start();
     // Lock order: the cell's (when shared), `SHARING`, then the sockets.
-    let (outcome, deadline) = sharing(live.shares, || {
+    let outcome = sharing(live.shares, || {
         let _call = cost::syscall(&live.cell);
         let mut sockets = CallNet::default();
         let mut cx = Context {
@@ -42,7 +42,7 @@ pub(super) fn syscall(
             pages: &mut KernelPages,
         };
         let outcome = live.abi.handle(&mut live.cell, &mut cx);
-        let deadline = cx.deadline;
+        deadline = cx.deadline;
         let waits = |cell: &Cell| matches!(cell.threads.current().wait, Wait::Io { .. });
         if let Some(state) = sockets.0.as_mut() {
             let (net, changes) = state;
@@ -64,20 +64,22 @@ pub(super) fn syscall(
         if prof::on() && core::mem::take(&mut live.io_woken) && waits(&live.cell) {
             prof::add(Count::IoWasted, 1);
         }
-        (outcome, deadline)
+        outcome
     });
     prof::syscall_end(t0);
-    // Only a call that blocked can have started the wait the wake-up is
-    // kept for.
-    if matches!(outcome, Outcome::Block) && live.host_wake {
-        live.keep_host_wake();
-    }
-    // A call waiting on descriptors keeps its deadline for when it is made
-    // again (design D3 of `add-sockets-and-poll`).
-    if let Wait::Io { until: Some(_) } = live.cell.threads.current().wait
-        && let Some(at) = deadline
-    {
-        live.deadlines.push((tid, at));
+    // Only a call that blocked can have started a wait.
+    if matches!(outcome, Outcome::Block) {
+        // The wait a wake-up of the host's is kept for.
+        if live.host_wake {
+            live.keep_host_wake();
+        }
+        // A call waiting on descriptors keeps its deadline for when it is
+        // made again (design D3 of `add-sockets-and-poll`).
+        if let Wait::Io { until: Some(_) } = live.cell.threads.current().wait
+            && let Some(at) = deadline
+        {
+            live.deadlines.push((tid, at));
+        }
     }
     (outcome, tlb.shrank || pager_tlb.shrank)
 }

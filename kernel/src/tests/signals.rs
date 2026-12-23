@@ -3,7 +3,8 @@
 //! and `SIGPIPE` raised by the kernel; and signals between cells.
 
 use super::*;
-use rhizo_cap::{Actor, Rights};
+use rhizo_cap::{Actor, Egress, Error as CapError, Limits, Rights, Spec};
+use rhizo_cell::quota::Quota;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -25,6 +26,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_notice_filed_before_a_resume_follows_the_cell),
     ktest_case!(signal_through_a_grant),
     ktest_case!(a_handle_descriptor_forks_but_is_not_suspended),
+    ktest_case!(signals_stay_in_the_domain),
+    ktest_case!(signal_right_grants_only_signals),
+    ktest_case!(siginfo_hides_the_sender),
     ktest_case!(forged_sigreturn),
     ktest_case!(signal_frame_nowhere),
 ];
@@ -200,7 +204,7 @@ fn signal_between_cells() {
     host.run(|h| h.finished(target).is_some());
     assert_eq!(host.output(sender), Some(SENT.as_bytes()));
     assert!(host.kill(sender));
-    let out = "ready\nSIGTERM from 1 code 0\nkill parent: -1 errno 3\n";
+    let out = "ready\nSIGTERM from 1 uid 0 code 0\nkill parent: -1 errno 3\n";
     assert_eq!(ended(&host, target), (Ending::Exit(0), out.into()));
 }
 
@@ -263,7 +267,7 @@ fn signal_through_a_grant() {
     host.run(|h| h.finished(holder).is_some() && h.finished(target).is_some());
     let sent = alloc::format!("{THROUGH}pidfd_send_signal: 0 errno 0\n");
     assert_eq!(ended(&host, holder), (Ending::Exit(0), sent));
-    let out = "ready\nSIGTERM from 0 code 0\n";
+    let out = "ready\nSIGTERM from 0 uid 0 code 0\n";
     assert_eq!(ended(&host, target), (Ending::Exit(0), out.into()));
 }
 
@@ -287,13 +291,188 @@ fn a_handle_descriptor_forks_but_is_not_suspended() {
     let (ending, out) = ended(&host, copy);
     assert_eq!(ending, Ending::Exit(0));
     assert!(out.ends_with("pidfd_send_signal: 0 errno 0\n"), "{out}");
-    let got = "ready\nSIGTERM from 0 code 0\n";
+    let got = "ready\nSIGTERM from 0 uid 0 code 0\n";
     assert_eq!(ended(&host, target), (Ending::Exit(0), got.into()));
     assert!(
         host.output(holder) == Some(ready.as_bytes()),
         "still running, waiting"
     );
     assert!(host.kill(holder));
+}
+
+const MIB: u64 = 1 << 20;
+
+/// Every signal a cell may catch, as `peers sink` prints them: bit N - 1
+/// for signal N, all but `SIGKILL`, `SIGSTOP` and glibc's 32 and 33.
+const CAUGHT: u64 = !(1 << 8 | 1 << 18 | 1 << 31 | 1 << 32);
+
+/// A child's spec: `mib` MiB, room for `cells` descendants.
+fn child(mib: u64, cells: u32) -> Spec {
+    Spec {
+        limits: Limits {
+            memory: mib * MIB,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells,
+        },
+        ..Spec::default()
+    }
+}
+
+/// Makes cell `id` a root of `mib` MiB with room for `cells` descendants.
+fn root(host: &mut Host, id: u32, mib: u64, cells: u32) {
+    let quota = Quota {
+        memory: mib * MIB,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(id, quota, cells), "limits of cell {id}");
+}
+
+/// A `peers` cell with `args`, once it printed `ready`.
+fn ready(host: &mut Host, args: &[&[u8]]) -> u32 {
+    let id = spawn(host, "peers", args);
+    while host.output(id) != Some(b"ready\n") {
+        host.step();
+    }
+    id
+}
+
+/// One domain of `peers` cells: a sink as its root (number 1), under it a
+/// sweeper (2) and a sink (3), and under the sweeper a sink waiting for
+/// every signal (4), the sweeper's only descendant.
+fn swept_domain(host: &mut Host) -> [u32; 4] {
+    let top = ready(host, &[b"sink"]);
+    root(host, top, 48, 3);
+    let sweeper = ready(host, &[b"sweep", b"4"]);
+    host.place(sweeper, top, child(20, 1), 0).expect("number 2");
+    let sibling = ready(host, &[b"sink"]);
+    host.place(sibling, top, child(8, 0), 0).expect("number 3");
+    let below = ready(host, &[b"sink", b"all"]);
+    host.place(below, sweeper, child(8, 0), 0)
+        .expect("number 4");
+    [top, sweeper, sibling, below]
+}
+
+/// Spec `isolation`, "Two domains, same numbers": a cell of each of two
+/// domains with the same numbers sends every signal to every number from
+/// 1 to 1000. Only it and its descendant receive them; every other number,
+/// its parent and its sibling among them, is `ESRCH`; no cell of the other
+/// domain sees anything, as the handlers of every cell record.
+fn signals_stay_in_the_domain() {
+    let mut host = Host::new();
+    let domains = [swept_domain(&mut host), swept_domain(&mut host)];
+    for [_, sweeper, ..] in domains {
+        assert!(host.write_file(sweeper, b"/go", b""));
+    }
+    let swept = alloc::format!("ready\nfailed 0 reached 0 got {CAUGHT:x}\n");
+    host.run(|h| {
+        domains
+            .iter()
+            .all(|d| h.output(d[1]) == Some(swept.as_bytes()) && h.finished(d[3]).is_some())
+    });
+    for [top, sweeper, sibling, below] in domains {
+        let all = alloc::format!("ready\ngot {CAUGHT:x}\n");
+        assert_eq!(ended(&host, below), (Ending::Exit(0), all));
+        // Leaves first: a cell's descendants end with it.
+        for cell in [sibling, sweeper, top] {
+            assert!(host.write_file(cell, b"/end", b""));
+            host.run(|h| h.finished(cell).is_some());
+        }
+        assert_eq!(ended(&host, sweeper), (Ending::Exit(0), swept.clone()));
+        for cell in [sibling, top] {
+            let nothing = (Ending::Exit(0), "ready\ngot 0\n".into());
+            assert_eq!(ended(&host, cell), nothing, "cell {cell} received nothing");
+        }
+    }
+}
+
+/// Spec `cell-hierarchy`, "The signal right": a handle with the signal
+/// right alone lets its holder send the target any signal, `SIGKILL`
+/// among them, and nothing else: it cannot observe the target, give it
+/// input, suspend it or end it through the tree. Revoked, the handle
+/// sends nothing (`ESRCH`: the caller holds none under that label, design
+/// D8, As built). A signal right that would let a confined cell reach a
+/// cell of wider egress is refused, as any flow past a ceiling.
+fn signal_right_grants_only_signals() {
+    let mut host = Host::new();
+    let target = target_root(&mut host);
+    let holder = spawn(&mut host, "peers", &[b"hold", b"peer", b"9"]);
+    host.grant(Actor::Host, holder, target, Rights::SIGNAL, b"peer")
+        .expect("signal right");
+    let held = alloc::format!("{THROUGH}ready\n");
+    host.run(|h| h.output(holder) == Some(held.as_bytes()));
+    let by = Actor::Cell(holder);
+    assert_eq!(
+        host.suspend_tree(target, by).map(|s| s.len()),
+        Err(CapError::Denied),
+        "no suspend"
+    );
+    assert_eq!(host.kill_tree(target, by), Err(CapError::Denied), "no end");
+    assert!(host.write_file(holder, b"/go", b""));
+    host.run(|h| h.finished(holder).is_some() && h.finished(target).is_some());
+    let sent = alloc::format!("{held}pidfd_send_signal: 0 errno 0\n");
+    assert_eq!(ended(&host, holder), (Ending::Exit(0), sent));
+    assert_eq!(ended(&host, target), (Ending::Signal(9), "ready\n".into()));
+
+    // Revoked before the call.
+    let target = target_root(&mut host);
+    let holder = spawn(&mut host, "peers", &[b"hold", b"peer"]);
+    let g = host
+        .grant(Actor::Host, holder, target, Rights::SIGNAL, b"peer")
+        .expect("signal right");
+    host.run(|h| h.output(holder) == Some(held.as_bytes()));
+    host.revoke(Actor::Host, g).expect("revoked");
+    assert!(host.write_file(holder, b"/go", b""));
+    host.run(|h| h.finished(holder).is_some());
+    let refused = alloc::format!("{held}pidfd_send_signal: -1 errno 3\n");
+    assert_eq!(ended(&host, holder), (Ending::Exit(0), refused));
+    assert!(host.finished(target).is_none(), "the target heard nothing");
+    assert!(host.kill(target));
+
+    // The exposure check: a flow to the cell.
+    let parent = spawn(&mut host, "idle", &[]);
+    root(&mut host, parent, 64, 2);
+    assert!(host.set_egress(parent, Egress::Full));
+    let confined = spawn(&mut host, "idle", &[]);
+    let open = spawn(&mut host, "idle", &[]);
+    let spec = |egress: Egress| Spec {
+        egress: egress.clone(),
+        ceiling: Some(egress),
+        ..child(8, 0)
+    };
+    host.adopt(confined, parent, spec(Egress::None), Actor::Host)
+        .expect("placed");
+    host.adopt(open, parent, spec(Egress::Full), Actor::Host)
+        .expect("placed");
+    assert_eq!(
+        host.grant(Actor::Host, confined, open, Rights::SIGNAL, b"x"),
+        Err(CapError::Denied),
+        "the confined cell would reach a wider one"
+    );
+    host.grant(Actor::Host, open, confined, Rights::SIGNAL, b"x")
+        .expect("towards the confined cell");
+    host.kill_tree(parent, Actor::Host).expect("ended");
+}
+
+/// Spec `linux-abi`, `siginfo_t` per domain: a signal through a grant
+/// across domains reads `si_pid` 0 and `si_uid` 0, though its sender is
+/// number 2 of its own domain.
+fn siginfo_hides_the_sender() {
+    let mut host = Host::new();
+    let target = target_root(&mut host);
+    let parent = spawn(&mut host, "idle", &[]);
+    root(&mut host, parent, 64, 1);
+    let holder = spawn(&mut host, "peers", &[b"grant", b"peer"]);
+    host.place(holder, parent, child(24, 0), 0)
+        .expect("number 2");
+    host.grant(Actor::Host, holder, target, Rights::SIGNAL, b"peer")
+        .expect("signal right");
+    host.run(|h| h.finished(holder).is_some() && h.finished(target).is_some());
+    let sent = alloc::format!("{THROUGH}pidfd_send_signal: 0 errno 0\n");
+    assert_eq!(ended(&host, holder), (Ending::Exit(0), sent));
+    let out = "ready\nSIGTERM from 0 uid 0 code 0\n";
+    assert_eq!(ended(&host, target), (Ending::Exit(0), out.into()));
+    assert!(host.kill(parent));
 }
 
 /// The forgeries of `sigframes forge` on this architecture, and what the
@@ -421,9 +600,9 @@ fn signal_frame_nowhere() {
         for place in [&b"unmapped"[..], b"readonly", b"kernel", b"limit"] {
             let cell = spawn(&mut host, "sigframes", &[b"nowhere", stack, place]);
             if place == b"limit" {
-                let quota = rhizo_cell::quota::Quota {
-                    memory: 8 << 20,
-                    ..rhizo_cell::quota::Quota::DEFAULT
+                let quota = Quota {
+                    memory: 8 * MIB,
+                    ..Quota::DEFAULT
                 };
                 assert!(host.set_quota(cell, quota));
             }

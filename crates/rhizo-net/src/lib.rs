@@ -168,6 +168,8 @@ pub enum Error {
     /// The cell's network budget has all its connections through the card
     /// open (`ENOBUFS`).
     NoBufs,
+    /// The kernel has no memory for it (`ENOMEM`).
+    NoMemory,
 }
 
 impl Error {
@@ -175,6 +177,7 @@ impl Error {
     pub const fn errno(self) -> i64 {
         match self {
             Error::Again => 11,
+            Error::NoMemory => 12,
             Error::Access => 13,
             Error::TooMany => 23,
             Error::Pipe => 32,
@@ -280,6 +283,8 @@ enum State {
         handle: SocketHandle,
         ever_open: bool,
         report: bool,
+        /// The domain of the cell that connected.
+        domain: u32,
     },
     /// A channel endpoint as one grant holds it (design D10 of
     /// `add-cell-hierarchy`): its endpoint in [`Channels`], the grant and
@@ -370,6 +375,8 @@ pub struct Ports {
     /// The cell's identifier, which numbers its network (never 0, the
     /// kernel's).
     pub key: u32,
+    /// Its domain, which its connections are bounded with once it ended.
+    pub domain: u32,
     /// The next port to try; 0 before the first.
     pub next: u16,
     /// The call reached the network card (set here, never cleared): the
@@ -390,6 +397,7 @@ impl Ports {
     pub const fn new(key: u32) -> Self {
         Self {
             key,
+            domain: 0,
             next: 0,
             out: false,
             denied: None,
@@ -608,6 +616,7 @@ impl Net {
         self.policies.retain(|(n, _)| *n != net);
         self.builders.retain(|&n| n != net);
         self.drop_budget(net);
+        self.wire_orphan(net);
     }
 
     /// The cell of network `old` was resumed as `new`: its policy follows
@@ -701,11 +710,12 @@ impl Net {
             if net.is_some_and(|n| n != s.net) {
                 continue;
             }
-            if let (&State::Wire { handle, .. }, Some(Addr::Inet { ip, port })) =
+            let net = s.net;
+            if let (&State::Wire { handle, domain, .. }, Some(Addr::Inet { ip, port })) =
                 (&s.state, s.remote.clone())
-                && !self.allows(s.net, Proto::Tcp, ip, port)
+                && !self.allows(net, Proto::Tcp, ip, port)
             {
-                self.wire_abort(handle);
+                self.wire_abort(handle, net, domain);
                 if let Ok(s) = self.get_mut(h) {
                     s.state = State::Reset { pending: true };
                     s.refused = false;
@@ -978,7 +988,7 @@ impl Net {
             self.wire_drop(udp);
         }
         match s.state {
-            State::Wire { handle, .. } => self.wire_close(handle),
+            State::Wire { handle, domain, .. } => self.wire_close(handle, s.net, domain),
             State::Listening { queue, .. } => {
                 for q in queue {
                     // An inbox's channels waiting there go as any closed
@@ -1372,12 +1382,15 @@ impl Net {
     fn settle(&mut self, h: Handle) {
         let Ok(s) = self.get(h) else { return };
         let State::Wire {
-            handle, ever_open, ..
+            handle,
+            ever_open,
+            domain,
+            ..
         } = s.state
         else {
             return;
         };
-        let closed_by_cell = s.shut_wr;
+        let (net, closed_by_cell) = (s.net, s.shut_wr);
         match self.wire_progress(handle) {
             Progress::Connecting => {}
             Progress::Open => {
@@ -1390,7 +1403,7 @@ impl Net {
                 }
             }
             Progress::Failed => {
-                self.wire_close(handle);
+                self.wire_close(handle, net, domain);
                 if let Ok(s) = self.get_mut(h) {
                     s.state = State::Reset {
                         pending: !closed_by_cell,

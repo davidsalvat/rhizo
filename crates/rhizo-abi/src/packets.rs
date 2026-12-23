@@ -443,7 +443,10 @@ pub(crate) fn recvmsg_rights<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S:
                         cx.frames.credit(bytes);
                     }
                     match new {
-                        Some(f) => fds.push(f),
+                        Some(f) => {
+                            hs.net.limit_closing(cx.fs.sockets_left());
+                            fds.push(f);
+                        }
                         None => {
                             hs.net.release(id);
                             cut = true;
@@ -833,7 +836,7 @@ pub(crate) fn open<F, M, T, A: Frames, S: Services>(
         cx.net.net().release(e);
         return -ENOMEM;
     }
-    let opened = cx.fs.socket_fd(e, nonblock, cloexec);
+    let opened = crate::sockets::socket_fd(cx, e, nonblock, cloexec);
     cx.settle(rhizo_net::SOCKET_BYTES, before);
     match opened {
         Ok(fd) => fd.into(),

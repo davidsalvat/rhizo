@@ -100,6 +100,8 @@ use handles::*;
 pub use host::*;
 pub use image::*;
 use live::*;
+#[cfg(feature = "control")]
+pub use modules::LOCKFILES_TAKEN;
 pub use pages::*;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use pause::*;

@@ -13,8 +13,10 @@ save whole.
 
 ### Requirement: Diff load
 `rhizo load` of a diff SHALL rebuild the whole file from the base files
-in `--base` or the diff's directory, following a chain of diffs, and
-SHALL refuse a diff whose base it cannot find.
+in `--base` or the diff's directory, following a chain of diffs, using
+a file as a base only once its digest is checked to be the one named,
+and SHALL refuse, naming the digest, a diff whose base it cannot find
+and a chain that names a base twice.
 
 #### Scenario: Load a diff
 - **WHEN** the cell saved as a diff is killed and the diff loaded
@@ -23,6 +25,10 @@ SHALL refuse a diff whose base it cannot find.
 #### Scenario: Missing base
 - **WHEN** a diff is loaded with no file of its base's digest in reach
 - **THEN** `rhizo load` refuses it, naming the digest, and sends nothing
+
+#### Scenario: A chain that loops
+- **WHEN** the bases a chain of diffs names lead back to a base already named
+- **THEN** `rhizo load` refuses it, naming that digest, and sends nothing
 
 ### Requirement: Save flags in protocol 7
 Control protocol version 7 SHALL carry `save`'s flags (tracked, diff)

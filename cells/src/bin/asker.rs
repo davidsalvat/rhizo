@@ -133,6 +133,8 @@
 //!   with `EPERM`; prints `answered N`, `made M` (the replies `done`),
 //!   `unmoved U` (the frames refused) and `done`, sleeps until the host wakes it, then adds
 //!   `python` as `last` (`after 0 P`) and sleeps until it is ended.
+//! - `full-lockfile`: sends one of 16 KiB, the longest, prints `full E` and
+//!   sleeps until it is ended.
 //! - `lockfile` (task 3.2b of `add-cell-modules`): is refused `big E`
 //!   for a lockfile past 16 KiB and `empty E` for an empty one; sends two
 //!   requests at once with a lockfile, printing `request 0 N` (`N` the
@@ -1252,6 +1254,22 @@ fn child_each_wake() -> i32 {
     }
 }
 
+/// Mode `full-lockfile`.
+fn full_lockfile() -> i32 {
+    let k = open_kernel();
+    let mut frame = [b'#'; 12 + 4 + (16 << 10)];
+    let len = frame.len() - 12;
+    frame[..4].copy_from_slice(&[1, b'Z', VERSION, LOCKFILE]);
+    frame[4..8].copy_from_slice(&7u32.to_le_bytes());
+    frame[8..12].copy_from_slice(&(len as u32).to_le_bytes());
+    frame[12..16].copy_from_slice(&((len - 4) as u32).to_le_bytes());
+    check(send_fds(k, &frame, &[]) >= 0, "send a request");
+    line(b"full", reply(k).0);
+    loop {
+        rhizo_cells::sleep_ns(1_000_000_000);
+    }
+}
+
 /// What `lockfile` asks for.
 const LOCK: &[u8] = b"rhizo-demo==1.0 \\\n    --hash=sha256:00\n";
 
@@ -1320,6 +1338,7 @@ fn main() -> i32 {
         Some(b"mid") => mid(),
         Some(b"fuzz") => fuzz(),
         Some(b"lockfile") => lockfile(),
+        Some(b"full-lockfile") => full_lockfile(),
         _ => 2,
     }
 }
