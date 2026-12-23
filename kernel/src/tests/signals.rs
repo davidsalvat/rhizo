@@ -29,6 +29,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(signals_stay_in_the_domain),
     ktest_case!(signal_right_grants_only_signals),
     ktest_case!(siginfo_hides_the_sender),
+    ktest_case!(signal_storm),
+    ktest_case!(syscall_fuzzer_with_handlers),
 ];
 
 /// One part of `cells/c/signals.c`, alone in its cell: how it ended and
@@ -471,4 +473,63 @@ fn siginfo_hides_the_sender() {
     let out = "ready\nSIGTERM from 0 uid 0 code 0\n";
     assert_eq!(ended(&host, target), (Ending::Exit(0), out.into()));
     assert!(host.kill(parent));
+}
+
+/// Spec `isolation`, "A signal storm": a cell sends its child 100 000
+/// signals while the child blocks them all. Standard signals pending
+/// coalesce, real-time ones queue up to `RT_QUEUED_MAX` (64) and the
+/// sender then gets `EAGAIN`; a cell next to them still finishes, and
+/// every frame of memory comes back.
+fn signal_storm() {
+    let before = memory_balance();
+    storm_next_to_a_neighbour();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// The storm of [`signal_storm`], with nothing of it left once it
+/// returns.
+fn storm_next_to_a_neighbour() {
+    let mut host = Host::new();
+    let storm = ready(&mut host, &[b"storm", b"2"]);
+    root(&mut host, storm, 24, 1);
+    let blocker = ready(&mut host, &[b"blocker"]);
+    host.place(blocker, storm, child(8, 0), 0)
+        .expect("number 2");
+    let chatter = spawn(&mut host, "chatter", &[b"c"]);
+    assert!(host.write_file(storm, b"/go", b""));
+    // 100 000 tries, SIGKILL and SIGSTOP left out: 96 874 sends, 45 327
+    // of the 29 standard signals a cell may block and 51 547 real-time.
+    let sent = "ready\nsent 45391 full 51483 other 0\n";
+    host.run(|h| h.output(storm) == Some(sent.as_bytes()) && h.finished(chatter).is_some());
+    assert_eq!(ended(&host, chatter), (Ending::Exit(0), "c\nc\nc\n".into()));
+    assert!(host.write_file(blocker, b"/end", b""));
+    host.run(|h| h.finished(blocker).is_some());
+    let took = "ready\nstandard 29 realtime 64\n";
+    assert_eq!(ended(&host, blocker), (Ending::Exit(0), took.into()));
+    assert!(host.write_file(storm, b"/end", b""));
+    host.run(|h| h.finished(storm).is_some());
+    assert_eq!(ended(&host, storm), (Ending::Exit(0), sent.into()));
+}
+
+/// Spec `isolation`, "Random calls with handlers": the fuzzer of
+/// `syscall_fuzzer_cannot_hurt_the_kernel` with a handler for every
+/// signal it may catch, also sending signals to itself and to anyone
+/// (design D13). It gets only values and errnos, a handler runs, the cell
+/// next to it finishes, and running it again leaves memory as it was.
+fn syscall_fuzzer_with_handlers() {
+    fn round() {
+        let mut host = Host::new();
+        let image = crate::cell::test_image("fuzz");
+        let fuzz = host
+            .spawn(image, &[b"fuzz", b"handlers"], true, false)
+            .expect("spawn fuzz");
+        let chatter = spawn(&mut host, "chatter", &[b"c"]);
+        host.run(|_| false);
+        assert_eq!(ended(&host, fuzz), (Ending::Exit(0), "fuzz ok\n".into()));
+        assert_eq!(ended(&host, chatter), (Ending::Exit(0), "c\nc\nc\n".into()));
+    }
+    round();
+    let before = memory_balance();
+    round();
+    assert_eq!(memory_balance(), before, "nothing leaked");
 }
