@@ -4,288 +4,333 @@
 
 `Host::kill_tree` and `Host::suspend_tree` (`kernel/src/cell/tree.rs`)
 list the subtree with `Tree::subtree` (breadth first, one look per
-child), then end or suspend each cell, all in one hold of the host. They
-are reached from:
+child), then end or suspend each cell, all in one hold of the host.
 
-- the control kernel's `kill --tree` and `suspend --tree`
-  (`control/tree.rs`);
-- the deadline expiry (`control/budgets.rs`, `expire`);
-- a bundle load that fails half way (`cell/held.rs`, members not yet
-  placed);
-- the in-kernel tests.
+A cell that ends with descendants does the same without any host
+request. `Host::settle` ends every descendant whose policy is `cascade`,
+and promotes every child whose policy is `promote`. For each promoted
+child it syncs and unshares every cell of that child's subtree. All of
+this happens in one hold.
 
-Measured on main (item 3 of `park-idle-cells` D9):
-
-| Step | Cost |
+| What | Cost on main |
 |---|---|
-| `subtree` of 65,000 cells | 11 ms |
-| `subtree` at the bound | 58 ms |
+| `subtree` of 65,000 cells | 11 ms (58 ms at the bound) |
 | one end | about 12.5 k instructions, 2.5 µs (`crowded_kill`, CI) |
 | one suspend | about 80 k instructions, 6 µs (`crowded_suspend`, CI) |
+| one move of a single cell | about 27 k instructions (`crowded_move`, CI) |
+| a cell with 65,000 cascading descendants exits | about 160 ms of ends, in one hold |
+
+The figures for the cascade and for promotion are estimated from those
+per-cell costs. Task 1.0 measures them on main before any code is
+written.
+
+There are three kinds of walk:
+
+- **kill**: `kill --tree`. Every cell ends, whatever its policy.
+- **suspend**: `suspend --tree`.
+- **end**: a cell that ended with descendants. Each descendant's policy
+  for its parent's end applies.
+
+The same machinery runs all three.
 
 ## D1. Closing: the mark and what it refuses (`rhizo-cap`)
 
-**The mark.** A walk's first act sets `closing` on its top node. This is
-one bit of plain data in `Tree`. It is never in a snapshot: a snapshot
-of a closing cell is taken only by the walk, which clears the bit at its
-end.
+**The mark.** A walk's first act sets `closing` on its top node: one bit
+of plain data in `Tree`. It is never in a snapshot, because only the
+walk snapshots a closing cell, and the walk clears the bit at its end.
 
 **Finding the top.** `Tree::closing_top(id)` walks up the parents, at
-most 16 levels (`DEPTH_MAX`), and returns the closing top above `id`, if
-there is one. Only the calls below use it; no hot path does.
+most 16 (`DEPTH_MAX`), and returns the closing top above `id`, if any.
 
 **What is refused** under a closing top, the top included, with
 `Error::Closing`:
 
-- `insert_child`, `add_module` and `add_copies`: no child, module or
-  copy is made there. A cell's own request (`spawn`, `fork`, a copy of a
-  template) gets `EAGAIN`; the host's `run --parent` and `fork` get
-  "closing".
-- `reparent` with either end inside: nothing moves in or out.
-- `set_limits`, `set_egress` and the CPU set of a node inside. Each is
-  one more way to change what the walk is acting on; they are refused
-  rather than ordered against the walk.
+- making a child, module or copy (`insert_child`, `add_module`,
+  `add_copies`). A cell's own request gets `EAGAIN`; the host's
+  `run --parent` and `fork` get "closing".
+- `reparent` with either end inside.
+- `set_limits`, `set_egress` and a CPU set on a node inside.
 
-**Ends inside.** A cell of a closing subtree that ends for any other
-reason (exit, a fault, a single `kill`) keeps its node as a *dead* node:
-`Node::dead`, no cell behind it, its children still under it. Its
-promotion policy does not apply. Its charges stay on its parent until
-the walk removes the node. Its finished record goes out at once, as
-today. So only the walk removes nodes of a closing subtree (D2).
+**Ends inside: dead nodes.** A cell of a closing subtree may end for
+another reason: it exits, it faults, or the host kills that one cell.
+Then it keeps its node as a *dead* node (`Node::dead`, no cell behind
+it, its children still under it), and:
+
+- its finished record goes out at once, as today;
+- its charges stay on its parent until the node is removed;
+- its policy for its children applies when the walk reaches the node
+  (D2), not before.
+
+So only walks remove nodes of a closing subtree, and only walks move
+nodes out of it (D2).
 
 ## D2. The cursor (no queue)
 
 The tree has `parent`, `first_child` and `next_sibling`. A post-order
-walk needs only:
+walk keeps only `cursor`, the next node to act on, and `top`.
 
-- `cursor`: the node to act on next;
-- `top`: the node where the walk ends.
+- **Start.** From `top`, follow `first_child` down to a node with no
+  child.
+- **Step.** Before acting on the cursor `c`, take its successor:
+  - none if `c == top`;
+  - else, if `c` has a next sibling `s`, the first leaf under `s`;
+  - else, `c`'s parent.
+- **Act** on `c`, by the kind of walk and by `c`:
 
-**Start.** From `top`, follow `first_child` down to a node with no
-children. That node is the first cursor.
+| `c` | kill | suspend | end |
+|---|---|---|---|
+| live cell | end it, remove its node | suspend it, keep its node | end it, remove its node |
+| dead node | remove it | apply its children's policies (below), then remove it | remove it |
 
-**One step.** Before acting on the cursor `c`, take its successor:
+**Promotion in an end walk.** An end walk decides on the way down. A
+child with the policy `promote`, whose parent is ending, is promoted
+instead of descended into:
 
-- if `c == top`, there is none;
-- else, if `c` has a next sibling `s`, it is `s`'s first leaf (down
-  through `first_child`);
-- else, it is `c`'s parent.
+- The tree move is one step. It is rhizo-cap's `make`, linear in the
+  child's subtree: the same cost as today's promotion, and measured in
+  task 1.0.
+- The cells of the promoted subtree stay under the walk's mark: the
+  promoted child carries the mark until the walk has synced and
+  unshared each of its cells. The walk does that with a second cursor
+  over the promoted subtree, one cell per step, counted in the part like
+  any other cell.
+- Then it puts those cells back (D4) and clears the child's mark.
+- No subtree's promotion is therefore one hold any more.
+- Today, a parent with 65,000 single-cell `promote` children costs
+  65,000 moves in one hold: about 1.8 G instructions, about 0.5 s, from
+  `crowded_move`.
 
-Then act on `c`. A kill ends it and removes its node: it has no
-children by then, because they came before it. A suspend leaves the node
-in place. The cursor becomes the successor.
+**Dead nodes in a suspend walk.** When the cursor comes to a dead node
+`d`, every cell under it is already suspended (post-order). Its
+children's policies apply then:
 
-**Why the cursor stays good.** Only the walk changes the shape of a
-closing subtree (D1). Here is each other way a node could change:
+- A `promote` child is promoted, still suspended. Its snapshot stays in
+  the reply; it is now a root.
+- A `cascade` child's subtree is ended by an end walk opened on `d` (D5:
+  a walk inside a suspend). The suspend walk waits for it. The
+  snapshots of those cells are dropped from the reply, which lists them
+  as ended.
 
-- **A cell already ending on another CPU** (it was running when the walk
-  began): its end makes the node dead (D1). The walk reaches the dead
-  node, removes it and reports nothing more for it.
-- **A deadline inside** (D5): it never removes nodes. A suspend deadline
-  inside is left to the walk. A kill deadline inside a suspend walk
-  becomes part of that walk.
-- **An outer walk** (D5): it takes the inner walk over. The inner cursor
-  is dropped, and the outer cursor reaches the inner subtree as it
-  stands, dead nodes and all.
-- **The host's `kill` of a single cell inside**: the node becomes dead.
+**Why the cursor stays good.** Only walks change the shape of a closing
+subtree (D1), and nested walks never overlap in action (D5). Each other
+way a node can change:
+
+- **A cell ending on another CPU** (it ran when the walk began): its
+  node becomes dead.
+- **A deadline inside**: it opens no walk unless it is a kill or an end
+  inside a suspend walk (D5). The suspend waits for that walk and then
+  moves its cursor (D5).
+- **An outer walk**: it waits for this one to end (D5).
 - **A move or a new child**: refused (D1).
 
-**Cost of one step.** A few lookups by identifier, each a binary search
-(16 steps at 65,536 cells). A step that removes a node may run
-`Tree::tidy`. That is amortized, and at most one `retain` over at most
-2N nodes falls in a part.
+**Cost of one step.** Lookups by identifier, each a binary search (16
+steps at 65,536 cells). A removal may run `Tree::tidy`, which is
+amortized: at most one `retain` over at most 2N nodes falls in a part.
 
-## D3. Stopped: picking takes a closing cell out (kernel)
+## D3. Stopped: the pick takes a closing cell out (kernel)
 
-No cell of a closing subtree runs once the walk begins (decided by the
-coordinator: for a kill too, so that a killed cell does not go on
-sending and writing while the walk lasts).
+No cell of a closing subtree runs once its walk has begun. That holds
+for kills and ends too (decided by the coordinator): a killed cell must
+not go on sending and writing.
 
-**The check, and its cost.** `WALKS`, an atomic count of open walks,
-lives in `cell/sched.rs`.
+**The check.** `WALKS`, an atomic count of open walks, lives in
+`cell/sched.rs`. While it is 0, the pick pays one load and one branch,
+and nothing else.
 
-- While it is 0, picking pays one load and one branch, and nothing
-  else.
-- While it is not 0, a picked cell is checked against the closing tops,
-  `Shared::closing`, a short list. The check uses `Live::above`: the
-  identifiers of its ancestors, at most 16, kept on the live cell (not
-  in its snapshot). `above` is written where the host already writes
-  `pid` and `domain` into a live cell: when the cell is made, resumed or
-  copied, and in `Host::sync` after a move or a promotion. A move calls
-  `sync` for every cell of the moved subtree, so `above` changes in the
-  same step.
-- A cell under a closing top is taken out of the queue into
-  `Shared::stopped`, and the CPU picks again.
-- So each cell is passed over once, not once per pick: 65,536 runnable
-  cells under a closing top cost one check each, and are then out of
-  every queue.
+While it is not 0, a picked cell's domain is compared with the domains
+of `Shared::closing`, a short list of `(top, domain)` pairs:
 
-**Every way back to a run queue goes through the pick.**
+- **Another domain:** one comparison per open walk, and the cell runs.
+- **The same domain:** the pick looks the cell up in the tree. It does
+  so under the sockets' lock, through the tree the host lends for the
+  run (`handles::lent`, as system calls read it). The lock order, the
+  host's lock then the sockets', is the one `wake_all` already uses. It
+  walks at most 16 parents.
+- **Under a closing top:** the cell is filed as stopped (below), and the
+  CPU picks again.
 
-- Wakes, sleepers whose time comes, answers from the network and the
-  disk, and the notices of a parked cell all put the cell into a run
-  queue. It is checked when it is next picked.
-- `Gangs::join` (a gang's threads on other CPUs) does the same check
-  before a CPU joins a gang.
+A cell of the same domain outside the subtree pays that lookup at each
+pick while the walk is open: up to 16 binary searches, about 1 k to
+2 k instructions. A stopped cell pays it once. No byte is added to any
+live or parked cell (`live.rs` is not changed).
+
+**Where stopped cells go.** A stopped cell is put among the scheduler's
+sleepers with the wake time `u64::MAX`, at the back of their list: no
+copy, no shift. `next_wake` ignores that time. The walk finds the cell
+there as it finds any sleeper, through the scheduler's hints, with
+`take_cell`. No new container and no new lookup.
+
+**Room for them.** At its mark, before anything is stopped, the walk
+reserves room in the sleepers' list for every live cell then (8 bytes a
+cell, 2 MiB at 261,120 cells). It does so on the host's CPU, with
+`try_reserve`, outside the shared lock:
+
+- Stopped cells are cells of closing subtrees, which grow by nothing.
+  Every closing subtree was marked after its reservation. So a push at
+  the pick always has room: the pick never allocates.
+- If the reservation fails, the walk is refused before its mark ("no
+  memory"), and nothing has changed.
+- If a pick ever found no room despite that, it would run the cell for
+  that slice instead and count it in a debug counter. It cannot fail.
+
+**Every way back to a CPU goes through the pick:**
+
+- wakes, sleepers whose time comes, answers from the network and the
+  disk, and the notices of a parked cell all go to a run queue first;
+- `Gangs::join` makes the same check before a CPU joins a gang.
 
 **Cells running when the walk begins.** The walk's first part looks at
-what each CPU runs: at most `MAX_CPUS` cells, among them the gangs'.
-Each CPU running a cell of the subtree is sent a wake-up, as
-`Host::take` does today for a claimed cell. The CPU gives the cell back
-at its next interrupt, at the latest at the end of its slice (10 ms).
-Back in the scheduler, the cell is filed and checked at its next pick.
-A gang stops when its last CPU leaves it, within the same bound. So no
-cell of the subtree runs later than one time slice after the walk
-begins.
+what each CPU runs: at most `MAX_CPUS` cells, gangs included. Each CPU
+running a cell of the subtree gets a wake-up, as `Host::take` sends
+today. The CPU gives the cell back at its next interrupt, at the latest
+at the end of its slice (10 ms). A gang stops when its last CPU leaves
+it, within that bound. So a cell of the subtree runs at most one time
+slice after the walk begins.
 
 **The tests:**
 
-- a closing subtree with a gang running on two CPUs: neither CPU runs
-  it one slice after the walk began;
-- `switch_insns` before and after: the target is level, the one load
-  only.
+- a gang on two CPUs under a closing top;
+- `switch_insns` before and after, which must come out level.
 
 ## D4. Who puts cells back
 
-`Shared::stopped` holds cells taken out by the pick. The walk holds the
-cells it took itself, whose suspend was refused, in `Walk::kept`. Two
-cases refuse a suspend: the snapshot does not fit, or the cell holds an
-`O_PATH` handle descriptor.
+**Kill and end walks** put back only the cells of promoted subtrees
+(D2): every other cell they stopped ends.
 
-**At the end of a suspend walk**, its last part:
+**A suspend walk** keeps in `Walk::kept` the cells whose suspend is
+refused: the snapshot does not fit, or the cell holds an `O_PATH`
+handle descriptor. Its last parts:
 
-1. clears the mark;
-2. puts back every cell in `kept`;
-3. puts back every cell in `stopped` under its top (one pass over
-   `stopped`).
+1. clear the mark;
+2. put back the cells of `kept`;
+3. put back the stopped cells under its top, from the back of the
+   sleepers' list, in parts of 512.
 
-The order matters: a cell put back is not stopped again. These cells
-run again; the reply lists the cells suspended. Both passes go by parts
-too, 512 cells a part.
+The order is that one so that a cell put back is not stopped again.
+Under an outer mark, a cell put back is stopped again at its next pick,
+as it should be (D5).
 
-**A walk taken over** by a kill from above (D5) puts nothing back: the
-kill ends those cells, its own `kept` included.
+**A walk given up.** A part may find no memory for its own records (the
+list of snapshots, the reply). The walk then ends as above. The
+snapshots taken so far stay with the host, and the reply says it was
+given up and lists them.
 
-**A walk given up.** A part may fail to get memory for its own records
-(the list of snapshots, the reply). Then the walk ends as at its normal
-end, putting back every cell. Snapshots taken so far stay with the
-host. The reply says it was given up and lists them, so the host can
-resume them.
+## D5. Walks that meet (decided by the coordinator: no taking over)
 
-**Kill walks** put nothing back: every cell they stopped ends.
+**One rule.** A walk marks its top at once. If walks are already open
+inside its subtree, its cursor waits for all of them to end, and only
+then starts. A waiting walk takes no turn.
 
-## D5. Several walks, nested walks, deadlines
+**Inside a closing subtree,** only two walks may open:
 
-**The rule.** Open walks always have disjoint subtrees. A new walk on
-node `x` meets the open walks like this:
+- a kill or an end inside a suspend walk;
+- an end walk of a dead node that the suspend itself reaches (D2).
 
-| Open walk at `t` | `x` disjoint | `x` is `t` or above it | `x` strictly inside |
-|---|---|---|---|
-| kill | both open | a new kill takes `t`'s walk over; a new suspend is refused, busy | busy |
-| suspend | both open | a new kill takes it over; a new suspend takes it over | a new kill is added to the suspend walk; a new suspend is busy |
+Anything else is refused as busy:
 
-**Taking over.** The new walk's cursor starts from its own top.
+- a kill, suspend or end inside a kill or end walk;
+- a suspend inside a suspend.
 
-- The walk taken over is closed. Its cells stay stopped under the new
-  mark, and its request is answered:
-  - a kill taken over by a kill: answered `Ok` once the new walk has
-    passed `t`, because its subtree did end;
-  - a suspend taken over by a kill: answered "closing: ended by a kill
-    of cell N". The snapshots it took are ended by the new walk, which
-    finds those cells suspended.
-  - a suspend taken over by a suspend: its snapshots pass into the new
-    walk's result. It is answered with them, marked "taken over by cell
-    N".
+A cell ending inside a closing subtree opens no walk: its node becomes
+dead (D1).
 
-**A kill inside a suspend walk** (the kill wins, decided by the
-coordinator). The suspend walk keeps a short list of kill tops. A cell
-under one of them is ended instead of suspended; one already suspended
-there is ended as a suspended cell. That kill's request is answered when
-the walk passes its top. Its cells were already stopped.
+**From above, kill or suspend.**
 
-**Deadlines.** `control/budgets.rs:81` calls both walks. It now starts a
-walk and records `expired` when the walk ends. A deadline of a cell
-inside an open walk:
+- Everything below stops at the outer mark, and no new walk opens below
+  it.
+- The inner walks end by themselves, each with its usual answer.
+- Cells an inner suspend puts back are stopped again by the outer mark.
+- The outer walk then finds those cells ended or suspended. Nothing
+  passes from one walk to another, and the work lost is bounded by what
+  was already going on.
+- A kill from above still wins in the result: once it has run, nothing
+  of the subtree is left.
 
-- a kill deadline inside a suspend walk: added as above;
-- a suspend deadline, or anything inside a kill walk: left to the walk,
-  with an `expired` record saying so. The cell's deadline is spent
-  either way. A suspended cell resumes with it spent, as today.
+**A kill or end inside a suspend** is an ordinary walk, and the suspend
+waits for it. When it ends, if the suspend's cursor is inside the
+subtree that ended, the cursor first moves to that subtree's top's
+successor. Snapshots the suspend took there are dropped from its reply.
+The suspend keeps no list of kill tops, which would have no bound with
+many deadlines.
 
-**Turns.** Open walks take turns, round robin: one part per turn of the
-host's loop in all. Many deadlines expiring in one turn open many walks,
-and they still take one part per turn between them.
+**Deadlines.** `control/budgets.rs:81` calls both walks. It now opens a
+walk, by the same rule, and records `expired` when the walk ends. A
+deadline that meets a busy subtree is spent anyway, with an `expired`
+record saying it was left to the walk that was open. A suspended cell
+resumes with it spent, as today.
+
+**Turns.** The open walks that are not waiting take turns, round robin:
+one part per turn of the host's loop in all.
 
 **The wrappers.** `Host::kill_tree` and `Host::suspend_tree` remain, and
 run every part at once.
 
 - They are for the in-kernel tests.
-- The control kernel and the expiry go by parts.
 - `cell/held.rs` (a bundle load that fails half way) also calls
-  `kill_tree`, on members it placed itself moments before. They have
-  never run and have no children of their own, so each is one part, and
-  it keeps the wrapper.
+  `kill_tree`, on members it placed moments before. They have never run
+  and have no children, so each is one step.
+- The control kernel, the expiry and `settle` (end walks) go by parts.
 
-## D6. The bound of one part, in time
+## D6. The bound of one part
 
 **Where parts run.** On the boot CPU, in the host's loop: the control
 kernel's request loop, and `Host::run` in the tests. A part takes the
-host's shared lock and the sockets' lock per cell, as one end or suspend
-does today. It never holds them across the part. Other CPUs run cells
-between those holds.
+host's lock and the sockets' lock per cell, as one end or suspend does
+today, never across the part. Other CPUs run cells between those holds.
 
-**Size.** A part ends after 512 cells for a kill or 64 for a suspend,
-or once 5 ms have passed (the clock is read after each cell), whichever
-comes first, and always after at least one cell.
+**Size.** No part goes on to another cell after 512 cells for a kill or
+end, after 64 for a suspend, or after 5 ms (the clock is read after each
+cell). A part always does at least one cell.
 
-| | Instructions per part | Time on the CI hosts (2.5 µs / 6 µs a cell) |
+| | Instructions per part | Time on CI's hosts |
 |---|---|---|
-| kill | about 6.4 M | 1.3 ms |
-| suspend | about 5.1 M | 0.4 ms |
+| kill or end | about 6.4 M | about 1.3 ms |
+| suspend | about 5.1 M | about 0.4 ms |
 
-The 5 ms stop keeps a part under 10 ms on a host up to 4 times slower
-than CI. One `tidy` falls in a part at most (D2), about 1.3 M
-instructions at the bound.
+One `tidy` at most falls in a part: about 1.3 M instructions at the
+bound.
 
-**The rest of that turn.** It reads requests, then reaps and expires
-(`expire` only starts walks now), then flushes output, then audits. None
-of these grows with the walk.
+**One cell is not split.** One cell's own suspend or end can be long.
+It grows with its pages: a suspend moves its frames, without copying
+them, at about 5 ns a page (`cell.suspend_us`: 10 µs for the 8 MiB
+`ballast`, 2,048 pages, on CI). The largest cell we run fills a 1 GiB VM
+(the `ktest-node` and `ktest-packages` kernels); its suspend is about
+1.3 ms. Task 4.2 measures it, and that is the limit we write down.
+
+**The rest of the loop's turn.** It reads requests, reaps, expires
+(which only opens walks now), flushes output and audits. None of these
+grows with the walk.
 
 **Between parts.** The loop does not return for the next part until it
-has run cells for at least as long as the part took. So a walk takes at
-most half of the boot CPU, and none of the others. On a 1-CPU VM, other
-cells keep at least half of it.
+has run cells for at least as long as the part took. A walk therefore
+takes at most half of the boot CPU, and none of the others. On a VM
+with one CPU, other cells keep half of it.
 
 **Example.** 65,536 cells take 128 kill parts: about 170 ms of the boot
-CPU on CI, spread over twice that.
-
-**The tests:**
-
-- another domain's cell keeps getting its slices while 4,000 cells are
-  killed;
-- `cell.tree_kill_part_insns` and `cell.tree_suspend_part_insns`: one
-  full part each, in a crowded host.
+CPU on CI, spread over twice that time.
 
 ## D7. What the host and the audit log see half way
 
 **The host.**
 
-- `ps --tree` shows the cells not reached yet, under a top marked
-  closing. They are stopped.
+- `ps --tree` shows the cells not yet reached, stopped, under a top
+  marked closing.
 - Dead nodes are not listed: their cells have ended.
-- Requests on cells inside are refused "closing", except a kill (D5).
+- A request on a cell inside is refused "closing", except the walks D5
+  lets open.
 
 **The audit log.** Two records per walk, none per part:
 
-- at the start: `kill cell N: closing`, or `suspend cell N: closing`.
-  It carries no count: nothing counts the subtree before the walk does;
-- at the end: the count ended or suspended, refused and taken over.
+- at the start: `kill cell N: closing`, `suspend cell N: closing` or
+  `end cell N: closing`. There is no count yet, because nothing counts
+  the subtree before the walk does;
+- at the end: how many cells were ended, suspended, promoted or refused.
 
 The expiry's `expired` record comes at the end, as today.
 
 ## D8. `suspended` and the other host lists
 
-The walk does not merge sorted identifiers itself (decided by the
+The walk merges no sorted identifiers itself (decided by the
 coordinator). #504 joins `held_cpu` and the frames set aside into
 `suspended`, and task 1.6 of `count-inherited-memory` gives it a search
 that is not linear. This change comes after both and uses that search
@@ -294,9 +339,18 @@ for each cell.
 ## Alternatives
 
 - **A queue of the whole subtree, built in parts.** Up to 256 KiB that
-  may not be available, and 128 parts before the first cell is acted on.
-- **Stopping the cells by walking the subtree at the start.** That is
-  the same 11 ms hold this change removes.
+  may not be had, and 128 parts before the first cell is acted on.
+- **Stopping cells by walking the subtree at the start.** That is the
+  same 11 ms hold this change removes.
 - **Cells keep running between parts.** A killed cell would go on
-  sending and writing for the whole walk, and a suspend would not
-  return the subtree as of one moment.
+  sending and writing for the whole walk, and a suspend would not return
+  the subtree as of one moment.
+- **Each live cell keeping its ancestors (`Live::above`).** 64 bytes in
+  every live and parked cell, 16 MiB at 261,120 cells, for a check made
+  only while a walk is open. The pick reaches the lent tree instead.
+- **A new list of stopped cells.** A growing `Vec` would copy up to half
+  a MiB under the shared lock, and could fail there. The sleepers' list,
+  with room reserved at the mark, does neither.
+- **One walk taking over another.** Results would have to pass between
+  walks, and a list of kill tops would have no bound. Replaced by the
+  wait (D5).
