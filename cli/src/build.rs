@@ -3,11 +3,14 @@
 //! independent ones with `--twice`, install a lockfile through the package
 //! proxy this command runs; the first is frozen and saved as an unsigned
 //! module file whose manifest records the lockfile's and the installed
-//! tree's digests.
+//! tree's digests. The host computes the tree's from the saved files, and
+//! refuses a build whose warm-up changed any (change
+//! `host-computes-tree-digest`).
 
 use crate::client::Client;
 use crate::module::{self, Manifest, ModuleFile, Toml, Value};
 use crate::proxy::{Config, Lock, Proxy};
+use crate::review;
 use crate::state::Dir;
 use crate::unfinished::Unfinished;
 use rhizo_control::{Body, Egress, Message, Placement, Request, Run};
@@ -44,6 +47,17 @@ fn listen_address(rule: &rhizo_control::Rule, vmm: Vmm) -> SocketAddr {
         Vmm::Firecracker | Vmm::CloudHypervisor => Ipv4Addr::from(rule.addr),
     };
     SocketAddr::from((ip, rule.lo))
+}
+
+/// The snapshot of `cell`, suspended or a template, kept in memory.
+fn save(client: &mut Client, cell: u32) -> Result<Vec<u8>, String> {
+    let (bytes, _) = crate::receive(client, |host| Request::Save {
+        cell,
+        host,
+        track: false,
+        since: None,
+    })?;
+    Ok(bytes)
 }
 
 /// The manifest of a module built from `lock` (its bytes) into a tree of
@@ -111,16 +125,15 @@ fn start(
 }
 
 /// Reads builder `id`'s output (watched as `watch`), shown with `tag`
-/// unless it is `None`, until it prints `end`: the digest its `tree` line
-/// gave, if any.
+/// unless it is `None`, until it prints `end`.
 pub fn until(
     client: &mut Client,
     id: u32,
     watch: u32,
     tag: Option<&str>,
     end: &str,
-) -> Result<Option<String>, String> {
-    let (mut partial, mut tree, mut last) = (Vec::new(), None, String::new());
+) -> Result<(), String> {
+    let (mut partial, mut last) = (Vec::new(), String::new());
     loop {
         match client.next()? {
             (w, Message::Output { data, .. }) if w == watch => {
@@ -131,11 +144,8 @@ pub fn until(
                     if let Some(tag) = tag {
                         println!("[{tag}] {}", crate::shown(line.as_bytes()));
                     }
-                    if let Some(d) = line.strip_prefix("tree ") {
-                        tree = Some(d.to_string());
-                    }
                     if line == end {
-                        return Ok(tree);
+                        return Ok(());
                     }
                     last = line;
                 }
@@ -176,50 +186,56 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
         o.offline,
     )
     .map_err(|e| format!("module build: the package proxy: {e}"))?;
+    let arch = client.info.arch.clone();
     let guest = &index[0];
     let at = format!("{}:{}", Ipv4Addr::from(guest.addr), guest.lo);
     let egress = Egress::Rules(index.clone());
-    let (mut template, mut trees) = (0, Vec::new());
+    let mut module: Option<(Vec<u8>, String)> = None;
     for n in 1..=if o.twice { 2 } else { 1 } {
         let tag = format!("builder {n}");
         let token = proxy.register(&format!("{}-{} {tag}", o.name, o.version), pins.clone())?;
         let url = format!("http://{at}/{token}/simple/");
         let started = builders.start(|| start(&mut client, &egress, o, &lock, &url));
+        // Its files once it installed, before any code of the packages
+        // runs: it waits for its token to die, so it is suspended first.
+        // This save holds the token: it is never written, and dropped here.
         let ready = started.and_then(|(id, watch)| {
-            Ok((
-                id,
-                watch,
-                until(&mut client, id, watch, Some(&tag), "ready")?,
-            ))
+            until(&mut client, id, watch, Some(&tag), "ready")?;
+            client.call(&Request::Suspend(id))?;
+            let mut files = review::snapshot_files(&save(&mut client, id)?, &arch)?;
+            Ok((id, watch, review::contents(&mut files)?))
         });
         // Its token dies once it is ready, or failed (design D5).
         let ended = proxy.end(&token);
-        let (id, watch, tree) = ready?;
+        let (id, watch, installed) = ready?;
         ended?;
-        let tree = tree.ok_or_else(|| format!("builder {id} printed no tree digest"))?;
-        println!("[rhizo] {tag}: cell {id}, tree {tree}");
-        // Frozen where it prints `warm`: its token is dead and its
-        // warm-up done (design D5).
+        // Resumed it is no builder: its warm-up has no network.
+        client.call(&Request::Resume(id))?;
         until(&mut client, id, watch, Some(&tag), "warm")?;
-        if n == 1 {
-            client.call(&Request::Freeze(id))?;
-            template = id;
+        client.call(&Request::Freeze(id))?;
+        let snapshot = save(&mut client, id)?;
+        let mut files = review::snapshot_files(&snapshot, &arch)?;
+        let changed = review::changed(&installed, &review::contents(&mut files)?);
+        if !changed.is_empty() {
+            return Err(format!(
+                "{tag}: its warm-up changed files: {}; nothing written",
+                changed.join(", ")
+            ));
         }
-        trees.push(tree);
+        let tree = review::tree_digest(&mut files)?;
+        println!("[rhizo] {tag}: cell {id}, tree {tree}");
+        match &module {
+            None => module = Some((snapshot, tree)),
+            Some((_, first)) if *first != tree => {
+                return Err(format!(
+                    "the two builds differ: tree {first} and tree {tree}; nothing written"
+                ));
+            }
+            Some(_) => {}
+        }
     }
-    if trees.iter().any(|t| *t != trees[0]) {
-        return Err(format!(
-            "the two builds differ: tree {} and tree {}; nothing written",
-            trees[0], trees[1]
-        ));
-    }
-    let (snapshot, _) = crate::receive(&mut client, |host| Request::Save {
-        cell: template,
-        host,
-        track: false,
-        since: None,
-    })?;
-    let manifest = manifest(o, &client.info.arch, &lock, &trees[0])?;
+    let (snapshot, tree) = module.expect("one build at least");
+    let manifest = manifest(o, &arch, &lock, &tree)?;
     let file = file_name(&o.out, &o.name, &o.version);
     let bytes = ModuleFile::build(&snapshot, &manifest);
     let tmp = file.with_extension("partial");
@@ -227,12 +243,10 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
         .and_then(|()| std::fs::rename(&tmp, &file))
         .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
     println!(
-        "built {} ({} bytes, tree {}, {} build{}), unsigned: review it with `rhizo module review`",
+        "built {} ({} bytes, tree {tree}, {}), unsigned: review it with `rhizo module review`",
         file.display(),
         bytes.len(),
-        trees[0],
-        trees.len(),
-        if trees.len() == 2 { "s equal" } else { "" }
+        if o.twice { "2 builds equal" } else { "1 build" }
     );
     Ok(())
 }
