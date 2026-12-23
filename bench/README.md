@@ -88,6 +88,7 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.tcp_resume_us/rhizo/<vmm>` | timing | A `loopback pair PORT twice` cell suspended right after its client thread's first round trip with its server thread, both ends of the connection parked in the kernel: lazy resume until the client has made its second 64-byte round trip on the same connection and the cell exited (against `cell.resume_us` and `cell.loopback_rtt_us`; two cells before `add-cell-hierarchy`) |
 | `cell.channel_rtt_us/rhizo/<vmm>` | timing | Two `handles` cells exchanging a 64-byte message over a channel the host made between them, per round trip over 200, counted from the moment the echoing cell waits for its first message and the host wakes the other, to the end of both (task 2.9 of `add-cell-hierarchy`: what replaced the two-cell `cell.loopback_rtt_us`, and must not be above it) |
 | `cell.handle_pass_us/rhizo/<vmm>` | timing | `cell.channel_rtt_us` with a handle in each message: the sender's end of a second channel as `SCM_RIGHTS`, which the receiver takes and closes before it answers (the difference is the cost of a handle sent and received) |
+| `cell.handle_pass_policed_us/rhizo/<vmm>` | timing | `cell.handle_pass_us` with a third cell, connected to neither, whose egress and ceiling are `Full`. With no cell sending anywhere, or every ceiling `Full`, the exposure check returns at once (design D10 of `park-idle-cells`), which `cell.handle_pass_us` takes. Here it walks the connected cells, as a tree that sets policies does |
 | `cell.revoke_us/rhizo/<vmm>` | timing | The host revoking a cell's grant on its end of a channel after the cell passed that end 100 times to another, which keeps the 100 grants derived from it: the derivation subtree removed and every socket of it reset (median of 5) |
 | `cell.grant_us/rhizo/<vmm>` | timing | The host granting a cell a handle with the message right on another cell of the same domain of 64 (a root and 63 `idle` children): the grant, its exposure check and its `/run/rhizo/cell/` entry (each grant revoked untimed) |
 | `cell.view_grant_us/rhizo/<vmm>` | timing | The host granting an `idle` cell a snapshot view of another `idle` cell's directory of 16 files of 1 MiB, mounted read-only: the exposure check, the copy-on-write copy of the subtree (its blocks shared, not copied) and the mount (each receiver killed untimed; task 3.5 of `add-cell-hierarchy`, design D11). Printed before the language runtimes, so its `-icount` count reaches the AArch64 job, as do the two below |
@@ -626,7 +627,8 @@ loopback and snapshot counts (`cell.resume_insns`,
 operations among 4,000 grants (`cell.crowded_*`; change
 `index-grants-per-cell`) and the channel counts
 (`cell.channel_rtt_insns`, `cell.handle_pass_insns`, `cell.revoke_insns`,
-`cell.grant_insns`; `add-cell-hierarchy` 2.9) and the view counts
+`cell.grant_insns`; `add-cell-hierarchy` 2.9, and
+`cell.handle_pass_policed_insns`; `park-idle-cells` D10) and the view counts
 (`cell.view_grant_insns`, `cell.view_read_insns`, `cell.own_read_insns`;
 `add-cell-hierarchy` 3.5) and the child count (`cell.child_spawn_insns`;
 `add-cell-hierarchy` 4.4). The figures

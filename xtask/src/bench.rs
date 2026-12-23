@@ -855,6 +855,7 @@ fn measure_cells(
         let (mut accel_open, mut accel_token, mut accel_skipped) = (Vec::new(), Vec::new(), None);
         let (mut session_fork, mut kv_restore) = (Vec::new(), Vec::new());
         let (mut channel_rtt, mut handle_pass) = (Vec::new(), Vec::new());
+        let mut handle_pass_policed = Vec::new();
         let (mut revoke, mut grant) = (Vec::new(), Vec::new());
         let (mut py_cold, mut py_warm) = (Vec::new(), Vec::new());
         let (mut cpy_cold, mut cpy_warm) = (Vec::new(), Vec::new());
@@ -961,6 +962,9 @@ fn measure_cells(
                         handle_pass.push(p as f64 / 1000.0);
                         revoke.push(v as f64 / 1000.0);
                         grant.push(g as f64 / 1000.0);
+                    }
+                    if let Some(p) = chan("handle_pass_policed_ns") {
+                        handle_pass_policed.push(p as f64 / 1000.0);
                     }
                     match parse_wire_line(&out.output) {
                         Some(Ok((rtt, rules, budget))) => {
@@ -1179,6 +1183,11 @@ fn measure_cells(
             ("cell.tcp_resume_us", "us", &mut tcp_resume),
             ("cell.channel_rtt_us", "us", &mut channel_rtt),
             ("cell.handle_pass_us", "us", &mut handle_pass),
+            (
+                "cell.handle_pass_policed_us",
+                "us",
+                &mut handle_pass_policed,
+            ),
             ("cell.revoke_us", "us", &mut revoke),
             ("cell.grant_us", "us", &mut grant),
             ("cell.view_grant_us", "us", view_grant),

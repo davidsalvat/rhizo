@@ -258,11 +258,11 @@ fn benchmarks(console: &mut impl Console) {
     );
     // Channels and handles (task 2.9 of `add-cell-hierarchy`), still
     // before the language runtimes for the AArch64 instruction counts.
-    let [rtt, pass, revoke, grant] = channels();
+    let [rtt, pass, revoke, grant, policed] = channels();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-chan channel_rtt_ns={rtt} handle_pass_ns={pass} revoke_ns={revoke} \
-         grant_ns={grant}"
+         grant_ns={grant} handle_pass_policed_ns={policed}"
     );
     // Host operations on a cell among grants it has nothing to do with
     // (change `index-grants-per-cell`): before the runtimes, for the

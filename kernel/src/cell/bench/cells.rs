@@ -726,9 +726,16 @@ const CARRY: rhizo_cap::Rights = TALK.union(rhizo_cap::Rights::CARRY);
 /// another cell; and the robust time of a host grant with its exposure
 /// check in a domain of 64 cells. Each ends with its host and every
 /// handle gone, so the figures after these measure what they did before
-/// (see `no_handles_left`).
-pub(super) fn channels() -> [u64; 4] {
-    [channel_rtt(), handle_pass(), revoke(), grant()]
+/// (see `no_handles_left`). Then [`handle_pass`] in a tree with
+/// policies, where the exposure check walks (`handle_pass_policed`).
+pub(super) fn channels() -> [u64; 5] {
+    [
+        channel_rtt(),
+        handle_pass(),
+        revoke(),
+        grant(),
+        handle_pass_policed(),
+    ]
 }
 
 /// The two cells of a round-trip measure, `handles` with arguments
@@ -744,10 +751,28 @@ fn round_trips(
     label: &[u8],
     rights: rhizo_cap::Rights,
     pass: Option<&[u8]>,
+    policed: bool,
 ) -> u64 {
     const RUNS: usize = 3 * ROUNDS;
     let image = test_image("handles");
     let mut host = Host::new();
+    // A cell that sends anywhere and holds everything, connected to
+    // nothing: the tree has policies, so the check walks, and it finds
+    // nothing (design D10 of `park-idle-cells`, the fast path).
+    let policed = policed.then(|| {
+        let c = host
+            .spawn(test_image("idle"), &[b"idle"], false, false)
+            .expect("spawn");
+        let full = rhizo_cap::Egress::Full;
+        host.set_policy(c, full.clone(), full, rhizo_cap::Actor::Host)
+            .expect("a policy");
+        // It sleeps, and counts among the waiting from here on.
+        while host.waiting() == 0 {
+            host.step();
+        }
+        c
+    });
+    let base = host.waiting();
     let mut samples = Vec::with_capacity(RUNS);
     for _ in 0..RUNS {
         host.finished.clear();
@@ -758,7 +783,7 @@ fn round_trips(
             host.grant_channel(a, b, TALK, other).expect("a channel");
         }
         // The waiter waits for its first message; the waker sleeps.
-        while host.waiting() == 0 {
+        while host.waiting() <= base {
             host.step();
         }
         let t0 = bench_clock();
@@ -769,6 +794,9 @@ fn round_trips(
         for id in [a, b] {
             assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
         }
+    }
+    if let Some(c) = policed {
+        host.kill(c);
     }
     drop(host);
     no_handles_left();
@@ -787,6 +815,7 @@ fn channel_rtt() -> u64 {
         b"peer",
         TALK,
         None,
+        false,
     )
 }
 
@@ -794,12 +823,24 @@ fn channel_rtt() -> u64 {
 /// handle (a descriptor of the sender's end of a second channel) that the
 /// receiver takes and closes.
 fn handle_pass() -> u64 {
+    handle_passes(false)
+}
+
+/// `cell.handle_pass_policed_us`: [`handle_pass`] with a third cell, connected
+/// to neither, whose egress and ceiling are `Full`: the exposure check
+/// cannot take its fast path, and walks.
+fn handle_pass_policed() -> u64 {
+    handle_passes(true)
+}
+
+fn handle_passes(policed: bool) -> u64 {
     round_trips(
         &[b"handles", b"hand", b"carry", b"data", b"200"],
         &[b"handles", b"takes", b"carry"],
         b"carry",
         CARRY,
         Some(b"data"),
+        policed,
     )
 }
 
