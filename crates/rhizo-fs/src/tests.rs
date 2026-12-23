@@ -938,3 +938,37 @@ fn metered_holes() {
     fs.unlink(None, b"/f", false).unwrap();
     assert_eq!(fs.charged(), 0, "everything given back");
 }
+
+/// A file full of holes takes one byte a hole in an encoding and
+/// [`HOLE_COST`] in memory: the room to decode it counts that, also when
+/// the bytes end early, and little more for files without holes.
+#[test]
+fn decode_room_counts_holes() {
+    let mut fs = Fs::new();
+    fs.put_file(b"/full", &[7; 64 * BLOCK]).unwrap();
+    let mut bytes = Vec::new();
+    fs.encode(&mut bytes);
+    let len = bytes.len() as u64;
+    assert_eq!(Fs::decode_room(&bytes), len + 64 * HOLE_COST);
+    let fd = fs.open(None, b"/holes", RW, 3).unwrap();
+    fs.write(fd, b"x", Some(DATA_MAX - 1)).unwrap();
+    let slots = DATA_MAX / BLOCK as u64;
+    bytes.clear();
+    fs.encode(&mut bytes);
+    assert!(
+        (bytes.len() as u64) < len + slots + 2 * BLOCK as u64,
+        "small"
+    );
+    let room = Fs::decode_room(&bytes);
+    assert_eq!(room, bytes.len() as u64 + (64 + slots) * HOLE_COST);
+    assert!(room >= Fs::decode(&bytes).unwrap().charged());
+    let cut = &bytes[..bytes.len() - BLOCK / 2]; // in the last block
+    assert!(Fs::decode(cut).is_err());
+    assert!(
+        Fs::decode_room(cut) >= slots * HOLE_COST,
+        "allocated by then"
+    );
+    for short in 0..12 {
+        assert_eq!(Fs::decode_room(&bytes[..short]), short as u64);
+    }
+}

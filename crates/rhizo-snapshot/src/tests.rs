@@ -2012,3 +2012,58 @@ fn signals_return_page_is_not_captured() {
     assert_eq!(with, without);
     assert!(Snapshot::from_bytes(with.export(&mem, crc32c), Machine::Aarch64, crc32c).is_ok());
 }
+
+/// The room to decode a file counts the lists of its files' holes, 16
+/// bytes for each byte of them, in a snapshot of this version, one of the
+/// previous version and a bundle, for each member; a damaged file, whose
+/// lengths point past it, is walked no further than its end.
+#[test]
+fn decode_room_counts_holes() {
+    let mut fs = Fs::new();
+    let create = rhizo_fs::OpenFlags {
+        write: true,
+        create: true,
+        ..Default::default()
+    };
+    // More than the file, whose cell has a 2 MiB page.
+    for name in [b"/a", b"/b", b"/c"] {
+        let fd = fs.open(None, name, create, 1).unwrap();
+        fs.write(fd, b"x", Some(rhizo_fs::DATA_MAX - 1)).unwrap();
+    }
+    let lists = 3 * rhizo_fs::DATA_MAX / rhizo_fs::BLOCK as u64 * rhizo_fs::HOLE_COST;
+    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(1024));
+    let c = cell::<Aarch64>(&mut mem, &mut frames);
+    let snap = Snapshot::capture::<Aarch64>(
+        Machine::Aarch64,
+        &c,
+        &[],
+        &WxRanges::default(),
+        &fs,
+        &[],
+        &Handles::default(),
+        0,
+        &mut mem,
+        &mut frames,
+        unshared,
+        false,
+    );
+    let now = snap.export(&mem, crc32c);
+    let room = snap.files_bytes().len() as u64 + lists;
+    assert_eq!(Snapshot::decode_room(&now), room);
+    // The previous version has the same bytes up to the tree section.
+    let mut previous = now.clone();
+    previous[8..12].copy_from_slice(&PREVIOUS.to_le_bytes());
+    assert_eq!(Snapshot::decode_room(&previous), room);
+    let member = now.len() as u64 + room;
+    let two = [(None, now.clone()), (Some(0), now.clone())];
+    let b = bundle::encode(Machine::Aarch64, &two, crc32c);
+    let needs = bundle::decode_room(&b);
+    assert!((2 * member..2 * member + 64).contains(&needs), "{needs}");
+    let mut damaged = now;
+    damaged[snap.files_at()..][..8].fill(0xff);
+    assert!(Snapshot::decode_room(&damaged) <= damaged.len() as u64 + lists);
+    let mut damaged = b;
+    damaged[24..32].fill(0xff);
+    let most = 2 * damaged.len() as u64 + 2 * lists;
+    assert!(bundle::decode_room(&damaged) <= most);
+}

@@ -22,6 +22,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_tracked_cell_short_of_frames_suspends),
     ktest_case!(large_files_suspend_with_one_copy_of_room),
     ktest_case!(a_file_with_no_room_to_decode_is_refused),
+    ktest_case!(a_file_of_holes_with_no_room_to_decode_is_refused),
 ];
 
 /// `snapshot` as a file read back: its pages held as bytes, restored lazily
@@ -591,5 +592,56 @@ fn a_file_with_no_room_to_decode_is_refused() {
     assert_eq!(read, Some(FormatError::NoMemory));
     assert!(host.read_snapshot(bytes).is_ok(), "with room");
     drop(host);
+    assert_eq!(memory_balance(), before, "every frame back");
+}
+
+/// A small file full of holes (24 files of 256 MiB with one block each:
+/// 1.7 MiB of snapshot, 12 MiB of block lists once decoded) is refused
+/// `NoMemory`, alone and as a bundle, with room for its bytes and not for
+/// its lists, where decoding it ended the kernel; with room for both, it
+/// loads.
+fn a_file_of_holes_with_no_room_to_decode_is_refused() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let mut files = rhizo_fs::Fs::new();
+    let create = rhizo_fs::OpenFlags {
+        write: true,
+        create: true,
+        ..Default::default()
+    };
+    for i in 0..24 {
+        let fd = files.open(None, &[b'/', b'a' + i], create, 1).unwrap();
+        let end = Some(rhizo_fs::DATA_MAX - 1);
+        assert_eq!(files.write(fd, b"x", end), Ok(1));
+        files.close(fd).unwrap();
+    }
+    let image = crate::cell::test_image("idle");
+    let id = host.spawn_with_files(image, &[b"idle"], files, true, false);
+    let id = id.expect("spawn");
+    while host.output(id) != Some(b"idle\n") {
+        host.step();
+    }
+    let snapshot = host.suspend(id).expect("live");
+    let bytes = snapshot.export(&DirectMap, arch::mem::crc32c);
+    drop(snapshot);
+    assert!(bytes.len() < 3 << 20, "{} bytes", bytes.len());
+    let bundle = rhizo_snapshot::bundle::encode(
+        arch::user::MACHINE,
+        &[(None, bytes.clone())],
+        arch::mem::crc32c,
+    );
+    let kept = memory::with_frames(|f| memory::kept_frames(f)).unwrap() as usize;
+    let room = |mib: usize| kept + (mib << 20) / FRAME_SIZE as usize;
+    let copy = bytes.clone();
+    let read = short_of_frames(room(4), || host.read_snapshot(copy).err());
+    assert_eq!(read, Some(FormatError::NoMemory));
+    let loaded = short_of_frames(room(6), || host.load_bundle(&bundle).is_ok());
+    assert!(!loaded, "a bundle of it");
+    assert_eq!(host.live(), 0, "nothing made");
+    let read = short_of_frames(room(32), || host.read_snapshot(bytes).is_ok());
+    assert!(read, "with room");
+    let ids = short_of_frames(room(40), || host.load_bundle(&bundle).ok());
+    assert!(host.kill(ids.expect("a bundle, with room")[0]));
+    drop((host, bundle));
     assert_eq!(memory_balance(), before, "every frame back");
 }

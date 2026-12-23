@@ -784,19 +784,22 @@ impl Snapshot {
 
     /// The bytes decoding `file`, an exported snapshot, copies besides
     /// the file, one copy at a time: its files section (checked, then
-    /// restored), all of it when it must be upgraded first (the upgrade
-    /// moves it), and nothing for bytes [`from_bytes`](Self::from_bytes)
-    /// refuses before copying.
+    /// restored; [`Fs::decode_room`]), or all of it when it must be
+    /// upgraded first (the upgrade moves it) and that is more, and nothing
+    /// for bytes [`from_bytes`](Self::from_bytes) refuses before copying.
     pub fn decode_room(file: &[u8]) -> u64 {
         if file.len() < HEADER + STATE + CHECKSUM || &file[..8] != MAGIC {
             return 0;
         }
+        let files = || {
+            let bytes = &file[..file.len() - CHECKSUM];
+            let at = section_after(bytes, 0).ok()? + 8;
+            let len = u64_at(bytes.get(..at)?, at - 8).min((bytes.len() - at) as u64);
+            Some(Fs::decode_room(&bytes[at..at + len as usize]))
+        };
         match u32::from_le_bytes([file[8], file[9], file[10], file[11]]) {
-            VERSION => section_after(&file[..file.len() - CHECKSUM], 0)
-                .ok()
-                .filter(|&at| at + 8 <= file.len())
-                .map_or(0, |at| u64_at(file, at).min(file.len() as u64)),
-            PREVIOUS => file.len() as u64,
+            VERSION => files().unwrap_or(0),
+            PREVIOUS => files().unwrap_or(0).max(file.len() as u64),
             _ => 0,
         }
     }

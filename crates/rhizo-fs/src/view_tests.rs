@@ -710,7 +710,7 @@ fn forged_view_encodings_refused() {
     let kind_at = |b: &[u8], ino: usize| {
         let mut r = codec::Reader(&b[8..]);
         for _ in 0..ino {
-            codec::skip_inode(&mut r).unwrap();
+            codec::skip_inode(&mut r, &mut 0).unwrap();
         }
         b.len() - r.0.len() + 1
     };

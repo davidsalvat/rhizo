@@ -104,6 +104,20 @@ impl Fs {
         }
     }
 
+    /// The bytes decoding `bytes` takes at most in memory: about as many,
+    /// and [`HOLE_COST`] for each slot of a file's block list, which is one
+    /// byte here for a hole. One walk that allocates nothing; of a damaged
+    /// table, what decoding takes before it finds the damage.
+    pub fn decode_room(bytes: &[u8]) -> u64 {
+        let mut r = Reader(bytes);
+        let mut slots = 0;
+        if r.u32().is_ok() {
+            let n = r.count().unwrap_or(0);
+            _ = (0..n).try_for_each(|_| skip_inode(&mut r, &mut slots));
+        }
+        bytes.len() as u64 + slots * HOLE_COST
+    }
+
     /// [`Fs::decode`] without the consistency check, for bytes `decode`
     /// already accepted (a validated snapshot): resuming a cell skips the
     /// second check. Bytes that were never checked may give a file system
@@ -149,7 +163,7 @@ impl Base {
             && let Ok(n) = r.count()
         {
             for _ in 0..n {
-                if skip_inode(&mut r).is_err() {
+                if skip_inode(&mut r, &mut 0).is_err() {
                     break;
                 }
                 slots.push(bytes.len() - r.0.len());
@@ -194,8 +208,8 @@ impl Base {
 }
 
 /// Moves `r` past one slot of the inode table, present or not, allocating
-/// nothing.
-pub(crate) fn skip_inode(r: &mut Reader) -> core::result::Result<(), DecodeError> {
+/// nothing; adds the slots of its file's block list to `slots`.
+pub(crate) fn skip_inode(r: &mut Reader, slots: &mut u64) -> core::result::Result<(), DecodeError> {
     if !r.flag()? {
         return Ok(());
     }
@@ -214,7 +228,9 @@ pub(crate) fn skip_inode(r: &mut Reader) -> core::result::Result<(), DecodeError
         }
         1 => {
             r.u64()?; // size
-            for _ in 0..r.count()? {
+            let count = r.count()?;
+            *slots += count as u64;
+            for _ in 0..count {
                 if r.flag()? {
                     r.take(BLOCK)?;
                 }
@@ -609,11 +625,12 @@ impl Tables {
                 }
                 1 => {
                     let size = r.u64()?;
-                    let mut blocks = Vec::new();
                     let count = r.count()?;
                     if size > DATA_MAX || count as u64 > size.div_ceil(BLOCK as u64) {
                         return Err(DecodeError::Corrupt);
                     }
+                    // No more than `decode_room` counts for the list.
+                    let mut blocks = Vec::with_capacity(count);
                     for _ in 0..count {
                         blocks.push(if r.flag()? {
                             let data: &Block = r.take(BLOCK)?.try_into().unwrap();
