@@ -12,6 +12,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_refused_attach_changes_nothing),
     ktest_case!(volumes_share_a_quarter_of_memory),
     ktest_case!(volume_attach_abandoned_gives_all_back),
+    // Last: no test after it has a disk.
     ktest_case!(volume_attach_ends_with_the_disk),
 ];
 
@@ -183,7 +184,7 @@ fn volume_attach_abandoned_gives_all_back() {
 }
 
 /// The disk given up under an attach, as after 30 s without an answer: the
-/// attach fails and gives back what it took.
+/// attach fails and gives back what it took, and every later request fails.
 fn volume_attach_ends_with_the_disk() {
     have(b"small", SMALL);
     let before = balance();
@@ -207,7 +208,12 @@ fn volume_attach_ends_with_the_disk() {
     assert_eq!(host.attach_volume(b"small"), Err(VolumeError::Disk));
     drop(host);
     assert_eq!(balance(), before);
-    disk::look_again();
-    attach(b"small").expect("the disk works again");
-    detach_volume(b"small").expect("detached");
+
+    let refused = || {
+        assert_eq!(create(b"new", SMALL), Err(VolumeError::Disk));
+        assert_eq!(attach(b"small"), Err(VolumeError::Disk));
+        balance()
+    };
+    // The first one also forgets the store's table, not known to be whole.
+    assert_eq!(refused(), refused());
 }

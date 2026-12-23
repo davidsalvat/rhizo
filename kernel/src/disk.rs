@@ -115,17 +115,6 @@ pub fn poll(now_ns: u64) {
     });
 }
 
-/// Looks for the disk again at the next [`blocks`], after a test had it
-/// given up: its reset ends what it still did, and the buffers it had are
-/// never used again.
-#[cfg(feature = "ktest")]
-pub fn look_again() {
-    DISK.with(|d| {
-        assert!(d.sent.iter().all(Option::is_none), "requests in flight");
-        (d.searched, d.device) = (false, None);
-    });
-}
-
 fn hand_over(device: &mut Device, sent: &mut [Option<(u64, Receiver)>; REQUESTS]) {
     while let Some(done) = device.poll() {
         if let Some((_, to)) = sent[done.tag].take() {
