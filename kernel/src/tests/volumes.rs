@@ -846,12 +846,21 @@ fn volume_refused_at_load() {
     assert_eq!(refused.expect_err("older").1, older);
     detached(&mut host, before);
 
-    // Two records of one label: the cell may hold only one of them.
-    let mut twice = cpu::reloaded(&file);
+    // Two mounts recorded under one label: the cell may hold only one.
+    let cell = spawn(&mut host, "idle", &[]);
+    grant(&mut host, b"small", cell, true).expect("granted");
+    let second = host.grant_volume(b"other", cell, b"/w", true, b"second");
+    second.expect("started");
+    granted(&mut host).expect("granted");
+    let snapshot = host.suspend(cell).expect("suspended");
+    let mut twice = saved(&mut host, snapshot, before);
     let mut handles = twice.handles();
-    handles.handles.extend_from_within(..1);
+    let [first, second] = &mut handles.handles[..] else {
+        panic!("two volumes");
+    };
+    (second.kind, second.label) = (first.kind, first.label.clone());
     twice.set_handles(&handles);
-    let refused = load(&mut host, twice, &[bind(b"small", true)]);
+    let refused = load(&mut host, cpu::reloaded(&twice), &[bind(b"small", true)]);
     let why = VolumeError::Grant(CapError::Exists);
     assert_eq!(refused.expect_err("twice").1, why);
     assert!(host.tree().is_empty(), "nothing left of the cell");
