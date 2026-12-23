@@ -14,7 +14,8 @@
 //! fail.
 
 use crate::limits::{CHAIN_MAX, CHANNELS_MAX, DEPTH_MAX, HANDLES_MAX};
-use crate::{Actor, Channels, Egress, Error, HOST, Label, Tree, put, reserve, take, under};
+use crate::tree::After;
+use crate::{Actor, Change, Channels, Egress, Error, HOST, Label, Tree, put, reserve, take, under};
 use alloc::vec::Vec;
 
 /// What a handle allows on its object (design D9). Each kind of object has
@@ -1101,6 +1102,17 @@ impl Grants {
     /// theirs are checked, through the holder index (change
     /// `grant-gone-index`).
     pub fn admits(&self, tree: &Tree, cells: &[u32]) -> Result<(), Error> {
+        self.admits_after(After::now(tree), cells)
+    }
+
+    /// [`admits`](Self::admits) for the tree as `change`, planned on
+    /// `tree`, would leave it, looked up through the change rather than
+    /// made on a copy (design D9 of `park-idle-cells`).
+    pub fn admits_change(&self, tree: &Tree, change: &Change) -> Result<(), Error> {
+        self.admits_after(After::with(tree, change), change.cells())
+    }
+
+    fn admits_after(&self, tree: After, cells: &[u32]) -> Result<(), Error> {
         for (_, g) in cells.iter().flat_map(|&c| self.held_by(c)) {
             if let Object::Cell(x) = g.object
                 && g.rights.any(Rights::CONTROL)
@@ -1109,7 +1121,7 @@ impl Grants {
                 return Err(Error::Denied);
             }
         }
-        self.exposed(tree, cells, &[])
+        self.exposed_after(tree, cells, &[])
     }
 
     /// The exposure check (design D8) with the grants `extra` added, for
@@ -1118,30 +1130,30 @@ impl Grants {
     /// egress within its ceiling. Only cells connected to `starts` can have
     /// a reach that changed, so only they are checked.
     fn exposed(&self, tree: &Tree, starts: &[u32], extra: &[Rec]) -> Result<(), Error> {
+        self.exposed_after(After::now(tree), starts, extra)
+    }
+
+    /// [`exposed`](Self::exposed) under the tree as a change leaves it.
+    fn exposed_after(&self, tree: After, starts: &[u32], extra: &[Rec]) -> Result<(), Error> {
         let flows = Flows::new(tree, self, extra);
         let near = flows.reach(starts, None)?;
         // The policies the connected cells have, each once: a cell whose
         // ceiling holds all of them needs no walk of its own.
         let mut policies: Vec<&Egress> = Vec::new();
         for &c in &near {
-            let e = tree.get(c).expect("a cell of the tree").egress();
+            let e = tree.egress(c);
             if !policies.contains(&e) {
                 reserve(&mut policies, 1)?;
                 policies.push(e);
             }
         }
         for &c in &near {
-            let ceiling = tree.get(c).expect("a cell of the tree").ceiling();
+            let ceiling = tree.ceiling(c);
             if policies.iter().all(|e| e.within(ceiling)) {
                 continue;
             }
             for r in flows.reach(&[c], Some(c))? {
-                if !tree
-                    .get(r)
-                    .expect("a cell of the tree")
-                    .egress()
-                    .within(ceiling)
-                {
+                if !tree.egress(r).within(ceiling) {
                     return Err(Error::Denied);
                 }
             }
@@ -1281,13 +1293,13 @@ impl Rec {
 /// The flow edges of design D8: the tree's, the table's through its
 /// indices, and `extra`, grants about to be added.
 struct Flows<'a> {
-    tree: &'a Tree,
+    tree: After<'a>,
     grants: &'a Grants,
     extra: &'a [Rec],
 }
 
 impl<'a> Flows<'a> {
-    fn new(tree: &'a Tree, grants: &'a Grants, extra: &'a [Rec]) -> Self {
+    fn new(tree: After<'a>, grants: &'a Grants, extra: &'a [Rec]) -> Self {
         Self {
             tree,
             grants,
@@ -1321,9 +1333,9 @@ impl<'a> Flows<'a> {
             true => (TO_CELL, FROM_CELL),
             false => (TO_CELL.union(FROM_CELL), TO_CELL.union(FROM_CELL)),
         };
-        let node = self.tree.get(x).expect("a cell of the tree");
-        if !node.is_root() {
-            f(node.parent())?;
+        let parent = self.tree.parent(x);
+        if parent != HOST {
+            f(parent)?;
         }
         for c in self.tree.children(x) {
             f(c)?;
@@ -1372,11 +1384,11 @@ impl<'a> Flows<'a> {
         let mut ancestors = [HOST; DEPTH_MAX as usize];
         let mut n = 0;
         if let Some(c) = from {
-            let mut at = self.tree.get(c).expect("a cell of the tree").parent();
+            let mut at = self.tree.parent(c);
             while at != HOST {
                 ancestors[n] = at;
                 n += 1;
-                at = self.tree.get(at).expect("a cell of the tree").parent();
+                at = self.tree.parent(at);
             }
         }
         let ancestors = &ancestors[..n];
