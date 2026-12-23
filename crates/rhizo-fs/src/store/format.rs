@@ -1,18 +1,21 @@
 //! What a volume store holds on disk (design D2 of `add-volumes`), and its
 //! checked decoding (D11).
 //!
-//! Everything is little endian and in blocks of [`BLOCK`] bytes, each of
-//! which but file data starts with the CRC-32C of the rest of it. A CRC
-//! tells a write cut by a power loss, never a forged block, so every value
-//! is checked as well.
+//! Everything is little endian and in blocks of [`BLOCK`] bytes, each with
+//! a CRC-32C, at its start or in what refers to it. A CRC tells a write cut
+//! by a power loss, never a forged block, so every value is checked as well.
 //!
-//! The fields of a table or header slot are all in its first sector or
-//! guarded by the CRC there, so a power loss leaves the old slot or the new
-//! one: one that is neither is damage, and refused rather than taking the
-//! other, which would undo what was acknowledged.
+//! The disk writes a sector of 512 bytes whole or not at all; a block may
+//! be left with some sectors old and some new. All that a header says is in
+//! its first sector, the rest being zero, so a power loss leaves the old
+//! header or the new one: one that is neither is damage, and refused rather
+//! than taking the other, which would undo what was acknowledged.
 //!
-//! **Store**: blocks 0 and 1 are two slots of the volume [`Table`]; the
-//! valid one of the highest generation counts.
+//! **Store**: blocks 0 and 1 are the headers of two slots of the volume
+//! [`Table`], blocks 2 and 3 their entries. A table is written to the slot
+//! that does not count: its entries, a flush, then its header with their
+//! CRC, a flush. So the entries of the newer header are whole unless
+//! damaged, and those of the older one may be a write that was cut.
 //!
 //! **Region of a volume** ([`Shape`]): two [`header`] slots, two logs, the
 //! data. The header of generation `g` is in slot `g % 2` and says that log
@@ -58,10 +61,11 @@ const NUMBER_MAX: u64 = 1 << 63;
 const VERSION: u32 = 1;
 const TABLE_MAGIC: &[u8; 8] = b"RhizoVol";
 const HEADER_MAGIC: &[u8; 8] = b"RhizoTre";
-/// Bytes of a table entry, and where the first one is.
+/// Bytes of a table entry.
 const ENTRY: usize = 1 + VOLUME_NAME_MAX + 16 + 8 + 4 + 4 + 4;
-const ENTRIES_AT: usize = 48;
-const _: () = assert!(ENTRIES_AT + VOLUMES * ENTRY <= BLOCK);
+const _: () = assert!(VOLUMES * ENTRY <= BLOCK);
+/// Blocks of the table, before the first region.
+pub const TABLE: usize = 4;
 
 /// Bytes before a log block's changes.
 pub const FRAME: usize = 32;
@@ -83,6 +87,17 @@ pub enum Refused {
     Version,
     /// A value that no kernel writes, and which.
     Corrupt(&'static str),
+}
+
+impl core::fmt::Display for Refused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Refused::NotAStore => f.write_str("the disk holds something else")?,
+            Refused::Version => f.write_str("a later version wrote it")?,
+            Refused::Corrupt(what) => write!(f, "damaged: {what}")?,
+        }
+        f.write_str("; nothing was written")
+    }
 }
 
 type Result<T> = core::result::Result<T, Refused>;
@@ -170,7 +185,7 @@ fn whole<'a>(
 /// The newer of two whole slots, each written by its turn.
 fn newer<T>(a: (u64, T), b: (u64, T)) -> Result<(u64, T)> {
     let turn = a.0.is_multiple_of(2) && a.0.abs_diff(b.0) == 1;
-    check(turn, "a slot's generation")?;
+    check(turn, "the generations of slots 0 and 1")?;
     Ok(if a.0 > b.0 { a } else { b })
 }
 
@@ -272,15 +287,10 @@ pub struct Table {
 }
 
 impl Table {
-    /// The table as its slot holds it.
-    pub fn encode(&self, crc: Checksum) -> Box<Block> {
-        let (mut b, at) = slot(TABLE_MAGIC, self.generation, &self.store);
-        b[at..at + 4].copy_from_slice(&(self.volumes.len() as u32).to_le_bytes());
-        for (v, out) in self
-            .volumes
-            .iter()
-            .zip(b[ENTRIES_AT..].chunks_exact_mut(ENTRY))
-        {
+    /// The table's header, and its entries, which must be on disk first.
+    pub fn encode(&self, crc: Checksum) -> [Box<Block>; 2] {
+        let mut entries = Box::new([0; BLOCK]);
+        for (v, out) in self.volumes.iter().zip(entries.chunks_exact_mut(ENTRY)) {
             let (name, rest) = out.split_at_mut(1 + VOLUME_NAME_MAX);
             name[0] = v.name.len() as u8;
             name[1..=v.name.len()].copy_from_slice(&v.name);
@@ -290,27 +300,38 @@ impl Table {
             rest[28..32].copy_from_slice(&v.shape.files.to_le_bytes());
             rest[32..].copy_from_slice(&v.shape.cache.to_le_bytes());
         }
+        let (mut b, at) = slot(TABLE_MAGIC, self.generation, &self.store);
+        b[at..at + 4].copy_from_slice(&(self.volumes.len() as u32).to_le_bytes());
+        b[at + 4..at + 8].copy_from_slice(&crc(&entries[..]).to_le_bytes());
         seal(&mut b, crc);
-        b
+        [b, entries]
     }
 
-    /// The table of a store of `disk` blocks from its first two; `None` for
-    /// one never used (both all zero).
-    pub fn decode(slots: [&Block; 2], disk: u64, crc: Checksum) -> Result<Option<Self>> {
-        if slots.iter().all(|s| s.iter().all(|&b| b == 0)) {
+    /// The table of a store of `disk` blocks from its first [`TABLE`]:
+    /// `None` for one never used. All of them are zero then, as they are
+    /// until the first header is on disk: the first table has no entries.
+    pub fn decode(blocks: [&Block; TABLE], disk: u64, crc: Checksum) -> Result<Option<Self>> {
+        let is_zero = |b: &Block| b.iter().all(|&b| b == 0);
+        if blocks.iter().all(|b| is_zero(b)) {
             return Ok(None);
         }
         let read = |b| whole(b, TABLE_MAGIC, crc).transpose();
-        let (generation, (store, mut r)) = match [read(slots[0])?, read(slots[1])?] {
+        let (generation, (store, mut r)) = match [read(blocks[0])?, read(blocks[1])?] {
             [None, None] => return Err(Refused::NotAStore),
             [Some((a, x, r)), Some((b, y, s))] => newer((a, (x, r)), (b, (y, s)))?,
             // The first table of a store, alone.
-            [None, Some((1, id, r))] if slots[0].iter().all(|&b| b == 0) => (1, (id, r)),
-            _ => return Err(Refused::Corrupt("a slot of the table")),
+            [None, Some((1, id, r))] if is_zero(blocks[0]) => (1, (id, r)),
+            [None, _] => return Err(Refused::Corrupt("slot 0 of the volume table")),
+            [_, None] => return Err(Refused::Corrupt("slot 1 of the volume table")),
         };
         let count = r.u32()? as usize;
         check(count <= VOLUMES, "the number of volumes")?;
-        r.take(ENTRIES_AT - 44)?;
+        let (at, what) = match generation % 2 {
+            0 => (2, "the entries in slot 0 of the volume table"),
+            _ => (3, "the entries in slot 1 of the volume table"),
+        };
+        check(crc(&blocks[at][..]) == r.u32()?, what)?;
+        let mut r = Reader(&blocks[at][..]);
         let mut volumes: Vec<Entry> = Vec::with_capacity(count);
         for _ in 0..count {
             let len = usize::from(r.u8()?);
@@ -329,7 +350,7 @@ impl Table {
             check(v.shape.is_valid(), "a volume's size")?;
             let end = v.start.checked_add(v.shape.region());
             check(
-                v.start >= 2 && end.is_some_and(|e| e <= disk),
+                v.start >= TABLE as u64 && end.is_some_and(|e| e <= disk),
                 "a volume's region",
             )?;
             for w in &volumes {
@@ -358,13 +379,16 @@ pub fn header(generation: u64, volume: &Id, crc: Checksum) -> Box<Block> {
 
 /// The generation of `volume`, from its two header slots.
 pub fn generation(slots: [&Block; 2], volume: &Id, crc: Checksum) -> Result<u64> {
-    let read = |b| {
-        let (generation, id, _) =
-            whole(b, HEADER_MAGIC, crc).ok_or(Refused::Corrupt("a header"))??;
-        check(id == *volume, "a header's volume")?;
+    let read = |b, what| {
+        let (generation, id, _) = whole(b, HEADER_MAGIC, crc).ok_or(Refused::Corrupt(what))??;
+        check(id == *volume, what)?;
         Ok((generation, ()))
     };
-    newer(read(slots[0])?, read(slots[1])?).map(|(generation, ())| generation)
+    let (a, b) = (
+        read(slots[0], "header slot 0")?,
+        read(slots[1], "header slot 1")?,
+    );
+    newer(a, b).map(|(generation, ())| generation)
 }
 
 /// One change to a tree.

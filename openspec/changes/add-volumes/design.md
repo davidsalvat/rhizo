@@ -51,11 +51,13 @@ Alternatives:
 
 Blocks of 4 KiB; integers little endian; every record carries a CRC-32C.
 
-**Store.** Blocks 0 and 1 hold two slots of the volume table: magic,
-version, generation, store identity (16 random bytes), and at most 32
-entries of name, volume identity (16 random bytes), start, size, files
-and cache. The slot of the highest generation counts; a change writes the
-other slot, then flushes.
+**Store.** The first four blocks are two slots of the volume table, each a
+header (blocks 0 and 1) and its entries (blocks 2 and 3). A header holds
+magic, version, generation, store identity (16 random bytes), how many
+entries there are and their CRC. An entry, of at most 32, holds name,
+volume identity (16 random bytes), start, size, files and cache. The slot
+of the highest generation counts. A change writes the other slot: the
+entries, a flush, the header, a flush.
 
 **Volume region.**
 
@@ -68,10 +70,23 @@ other slot, then flushes.
 The header slot with the highest generation `g` is slot `g % 2`, and the
 volume's state is what log `g % 2` says.
 
-**A slot that is not whole is damage**, in the table and in a header: its
-fields are in one sector, so a power loss leaves the old slot or the new
-one. The store, or the volume, is refused: the other slot is older, and
-taking it could undo what was acknowledged.
+**Damaged or interrupted.** A disk writes a sector of 512 bytes whole or
+not at all, but a power loss can leave some sectors of a block old and
+some new.
+
+- A header, of the table or of a volume, says all it says in its first
+  sector, so it is the old one or the new one. One that is neither is
+  damage. The store, or the volume, is refused: the other slot is older,
+  and taking it could undo what was acknowledged.
+- The table's entries take up to seven sectors. Those of the header that
+  counts were flushed before it was written: if they do not match its CRC
+  that is damage too. Those of the older header may be a write that was
+  cut, so nobody looks at them.
+- The first table of a store has no entries, so its entries block is zero
+  before and after: until its header is written the store is unused.
+
+A refusal says which slot of the table or of which volume it is about,
+and that nothing was written.
 
 **Log.** A sequence of commits. Each holds changes to the tree: a file or
 directory made or freed, a name added or removed, a file's size, and runs
@@ -91,7 +106,7 @@ that change the volume wait until the tree was read, some 64 KiB pieces
 for a volume of thousands of files. A tree takes at most half a log, so
 this comes at most once for as many bytes of records as the tree has.
 
-The first use of a store whose blocks 0 and 1 are all zero writes an
+The first use of a store whose first four blocks are all zero writes an
 empty table. Anything else that is not a valid table is refused, never
 overwritten. A later format ships with the step from the one before it,
 as snapshots do.
@@ -160,9 +175,9 @@ the log counts only if its record and all its data match; a commit cut by
 a power loss was never acknowledged. Its data is at most half the cache,
 so the check is short.
 
-**A commit that does not check** ends the log. Every block of a
-record names its generation and commit number, so what was dropped can be
-told apart:
+**A commit that does not check** ends the log. Every block of a record
+names its generation and commit number, so what was dropped can be told
+apart:
 
 - **The last one**: the volume attaches at the commit before it, and the
   kernel reports "last commit dropped" with its number on the console, in
@@ -191,17 +206,26 @@ as the host's file system keeps its own promise for `fdatasync`.
 
 **Errors.** The first request that fails or is lost, a read included,
 **fails the volume**: `fsync` and every later call on it return `EIO`
-until the VM starts again, when it is as at its last durable commit. The
-other volumes go on, unless the device itself is lost. There is no retry:
-after a failed flush nobody knows what is on the disk.
+until it is detached and attached again, or the VM starts again. The other
+volumes go on, unless the device itself is lost. There is no retry: after
+a failed flush nobody knows what is on the disk.
+
+Attaching reads the volume from the disk as after a power loss, so no
+acknowledged commit is missing; the commit that failed counts if all of it
+is there. The kernel does it once none of the volume's requests is in
+flight, so no late write lands in the attached volume. The console and the
+audit log say what failed: the device's status for a request, a short
+read, no answer in 30 s, or a device that broke the protocol. A lost
+device stays lost until the VM starts again.
 
 **Space.** A volume's size counts, for each file, the blocks up to the
 last one written, holes before it included: that is what its block map
 takes in memory. A file made longer with `ftruncate` alone counts nothing
-for it. The data area is
-larger than the size by the cache's size, which bounds the blocks of the
-two commits that can hold old and new versions at once. So overwriting a
-file never fails for space, even in a full volume.
+for it. `du` counts the blocks a file holds, so for a sparse file it shows
+less than `df`; the user documents say so. The data area is larger than
+the size by the cache's size, which bounds the blocks of the two commits
+that can hold old and new versions at once. So overwriting a file never
+fails for space, even in a full volume.
 
 Alternative: overwrite in place with a journal of metadata. Rejected: a
 power loss would leave a mix of old and new blocks, and the promise above
@@ -236,7 +260,8 @@ So neither one large volume nor many small ones can take the machine from
 the cells. **A refused attach changes nothing**: the memory is checked and
 set aside first, attaching only reads the disk, and the grant and the
 mount are made last. On any refusal (no room, a volume that breaks its
-format, the exposure check, the mount point) the memory goes back.
+format, the exposure check, the mount point) the memory goes back. A
+refusal for memory gives what the volume needs and what is left.
 
 The cache belongs to one volume. Clean blocks are evicted by a clock; a
 block read for a waiting thread stays until used once. Dirty blocks take
