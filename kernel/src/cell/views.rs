@@ -35,7 +35,7 @@ impl Lock for Spin {
     }
 }
 
-fn spin(tree: Tables) -> Box<dyn Lock> {
+pub(super) fn spin(tree: Tables) -> Box<dyn Lock> {
     Box::new(Spin(Global::new(tree)))
 }
 

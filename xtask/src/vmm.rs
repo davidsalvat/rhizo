@@ -481,7 +481,7 @@ pub fn parse_ready_cycles(output: &str) -> Option<u64> {
 struct Disk(PathBuf);
 
 impl Disk {
-    const BYTES: u64 = 64 << 20;
+    const BYTES: u64 = 256 << 20;
 
     fn create(scratch: &Path) -> Result<Self> {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

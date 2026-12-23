@@ -75,6 +75,7 @@ mod sockets;
 mod transfer;
 mod tree;
 mod views;
+mod volumes;
 
 #[cfg(any(feature = "ktest", feature = "control"))]
 pub use accel::AccelBind;
@@ -109,6 +110,9 @@ use slice::*;
 pub use snapshot::*;
 pub use sockets::*;
 use views::*;
+pub use volumes::abandon_volume_request;
+#[cfg(feature = "ktest")]
+pub use volumes::{VolumeError, detach_volume, volume_result};
 
 /// How long a snapshot transfer through the network card may go without
 /// moving a byte.
