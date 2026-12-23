@@ -182,15 +182,14 @@ pub(super) fn back_wx(
         })
 }
 
-/// A fault of `live`'s code on `cpu`, run alone, that the cell loop did not
-/// resolve: its stack grown, or its write-or-execute memory (design D3 and
-/// D5 of `node-jit`): a page of a range backed, a writing page made
-/// running, or a running page made writing (unless the instruction writes
-/// the page it runs from). Out of the cell loop, whose code every system
-/// call goes through.
+/// A fault of `live`'s code on `cpu`, run alone, resolved for its
+/// write-or-execute memory (design D3 and D5 of `node-jit`): a page of a
+/// range backed, a writing page made running, or a running page made
+/// writing (unless the instruction writes the page it runs from). Only
+/// faults no other path resolved come here: the cell loop is unchanged.
 #[cold]
 #[inline(never)]
-pub(super) fn other_fault(
+pub(super) fn wx_fault(
     live: &mut Live,
     pt: &PageTable<Format>,
     cpu: usize,
@@ -198,21 +197,19 @@ pub(super) fn other_fault(
 ) -> bool {
     let mut tlb = CellTlb::new(None);
     let pc = live.cell.regs().pc;
-    let resolved = fault.missing_page().is_some_and(|addr| {
-        sharing(live.shares, || {
-            grow_stack(pt, &mut tlb, &mut cell_frames(&live.frames), addr)
-        }) || back_wx(live, pt, &mut tlb, addr)
-    }) || fault
-        .exec_denied()
-        .is_some_and(|addr| sharing(live.shares, || resolve_exec(pt, &mut tlb, addr)))
+    let resolved = fault
+        .missing_page()
+        .is_some_and(|addr| back_wx(live, pt, &mut tlb, addr))
+        || fault
+            .exec_denied()
+            .is_some_and(|addr| sharing(live.shares, || resolve_exec(pt, &mut tlb, addr)))
         || fault.write_denied().is_some_and(|addr| {
             !writes_own_code(pt, pc, addr)
                 && sharing(live.shares, || resolve_write_wx(pt, &mut tlb, addr))
         });
-    // A write refused as copy-on-write before may have replaced a table too.
-    if tlb.shrank || fault.write_denied().is_some() {
-        live.clean = flushed_by_kernel_on(cpu);
-    }
+    // Whatever came of it: a stack that could not grow, or a write refused
+    // as copy-on-write, may have replaced a table before it came here.
+    live.clean = flushed_by_kernel_on(cpu);
     resolved
 }
 

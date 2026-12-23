@@ -260,6 +260,17 @@ pub(super) fn run_slice(
                     continue;
                 }
                 Trap::Fault(fault)
+                    if fault.missing_page().is_some_and(|addr| {
+                        sharing(live.shares, || {
+                            let frames = &mut cell_frames(&live.frames);
+                            grow_stack(&pt, &mut CellTlb::new(None), frames, addr)
+                        })
+                    }) =>
+                {
+                    live.clean = flushed_by_kernel_on(cpu);
+                    continue;
+                }
+                Trap::Fault(fault)
                     if fault.write_denied().is_some_and(|addr| {
                         sharing(live.shares, || {
                             resolve_write(&pt, &mut CellTlb::new(None), addr)
@@ -283,7 +294,7 @@ pub(super) fn run_slice(
                     continue;
                 }
                 Trap::Fault(fault) => {
-                    if other_fault(&mut live, &pt, cpu, &fault) {
+                    if wx_fault(&mut live, &pt, cpu, &fault) {
                         continue;
                     }
                     if live.cell.signals.is_some() && signals::fault(&mut live, None, key, &fault) {

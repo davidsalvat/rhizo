@@ -933,6 +933,30 @@ mod tests {
         assert_eq!(frames.outstanding(), 0);
     }
 
+    /// The same for two cells whose stacks grow after the fork.
+    fn stacks_grown_after_a_fork_are_reached_through_own_tables<F: EntryFormat>() {
+        let (parent, mut mem, mut tlb, mut frames) = setup::<F>();
+        let (old, new) = (STACK_TOP - 0x1000, STACK_TOP - 0x2000);
+        let mut of_child = WalkCache::default();
+        assert!(grow_stack(&parent, &mut mem, &mut tlb, &mut frames, old));
+        let child = parent.fork_lower_half(&mut mem, &mut frames).unwrap();
+        assert!(of_child.reach(&child, &mem, old).is_some());
+        assert!(grow_stack(
+            &child,
+            &mut mem,
+            &mut of_child,
+            &mut frames,
+            new
+        ));
+        assert!(grow_stack(&parent, &mut mem, &mut tlb, &mut frames, new));
+        let own = child.translate(&mem, new).unwrap().phys;
+        assert_ne!(own, parent.translate(&mem, new).unwrap().phys);
+        assert_eq!(of_child.reach(&child, &mem, new), Some(own));
+        destroy(child, &mut mem, &mut frames);
+        destroy(parent, &mut mem, &mut frames);
+        assert_eq!(frames.outstanding(), 0);
+    }
+
     /// A write refused, or left without a frame, after the tables on its
     /// way became the cell's own leaves no walk of the shared one behind.
     fn refused_writes_leave_no_shared_table_in_use<F: EntryFormat>() {
@@ -969,6 +993,7 @@ mod tests {
 
     both_formats!(
         pages_mapped_after_a_fork_are_reached_through_own_tables,
+        stacks_grown_after_a_fork_are_reached_through_own_tables,
         refused_writes_leave_no_shared_table_in_use,
         the_kernel_half_is_out_of_reach,
         protect_never_hands_out_a_shared_page,
