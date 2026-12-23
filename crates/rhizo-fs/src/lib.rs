@@ -859,7 +859,7 @@ impl Tables {
         &mut self,
         dirfd: Option<Fd>,
         path: &[u8],
-        mut flags: OpenFlags,
+        flags: OpenFlags,
         access: u32,
     ) -> Result<Fd> {
         // As on Linux, nothing is made or emptied without a descriptor for it.
@@ -872,8 +872,13 @@ impl Tables {
         if self.views.is_some() && (flags.write || flags.truncate || flags.create) {
             let (dir, _) = self.parent_of(dirfd, path)?;
             if self.snapshot_of(dir).is_some() {
-                flags = self.without_change(dirfd, path, flags)?;
+                self.without_change(dirfd, path, flags)?;
             }
+        }
+        // A name with a slash after it is a directory's, which is not made
+        // here.
+        if flags.create && path.ends_with(b"/") && self.parent_of(dirfd, path)?.1.is_some() {
+            return Err(Error::IsDir);
         }
         let ino = match self.lookup(dirfd, path) {
             Ok(_) if flags.create && flags.exclusive => return Err(Error::Exists),
@@ -881,9 +886,6 @@ impl Tables {
             Err(Error::NotFound) if flags.create => {
                 let (dir, name) = self.parent_of(dirfd, path)?;
                 let name = name.ok_or(Error::IsDir)?;
-                if path.ends_with(b"/") {
-                    return Err(Error::IsDir);
-                }
                 if !matches!(self.inode(dir).node, Node::Dir { .. }) {
                     return Err(Error::NotDir);
                 }
@@ -911,7 +913,7 @@ impl Tables {
         if flags.directory && !is_dir {
             return Err(Error::NotDir);
         }
-        if is_dir && (flags.write || flags.truncate) {
+        if is_dir && (flags.write || flags.truncate || flags.create) {
             return Err(Error::IsDir);
         }
         if flags.truncate && flags.write {
@@ -1516,8 +1518,10 @@ impl Tables {
             return Err(Error::NotDir);
         };
         let ino = *entries.get(name).ok_or(Error::NotFound)?;
+        // A slash after the name asks for a directory.
+        let slash = path.ends_with(b"/");
         if self.kept_dir(dir) || Some(ino) == self.rhizo {
-            return self.unlink_kept(dir, ino, rmdir);
+            return self.unlink_kept(dir, ino, rmdir || slash);
         }
         if self.views.is_some() {
             if self.mount_root(ino) {
@@ -1535,6 +1539,7 @@ impl Tables {
             (Node::Dir { .. }, false) => return Err(Error::IsDir),
             (Node::Dir { .. }, true) => {}
             (_, true) => return Err(Error::NotDir),
+            _ if slash => return Err(Error::NotDir),
             _ => {}
         }
         self.unlink_name(dir, name);
@@ -1589,6 +1594,9 @@ impl Tables {
             }
         }
         let moving_dir = matches!(self.inode(ino).node, Node::Dir { .. });
+        if !moving_dir && (old.ends_with(b"/") || new.ends_with(b"/")) {
+            return Err(Error::NotDir);
+        }
         if moving_dir {
             // A directory cannot move into itself or below.
             let mut at = to_dir;
