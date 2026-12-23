@@ -34,8 +34,9 @@ even when every cell is plain, and a higher bound is being designed.
   that lives through the whole listing.
 - **`ps --tree` over parts (D3).** Every cell received is printed once,
   even if the tree changed between two parts.
-- **Bounded work (D4).** One part's work grows with its rows, not with
-  their product with the number of cells, as today.
+- **Bounded work and memory (D4).** A part takes one pass over the table
+  of cells and a fixed amount of memory. Today a list takes a pass for each
+  of its rows.
 
 ## Impact
 
