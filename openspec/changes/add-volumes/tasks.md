@@ -37,7 +37,7 @@ in 5.3. `kernel/src/cell/{live,sched,host}.rs` are not touched.
 
 ## 4. Host
 
-- [ ] 4.1 The next free control protocol version (hotspot; the coordinator gives its number just before the draft): the requests of D9 and their checked decoding. Files: `crates/rhizo-control/src/`. Verify `cargo test -p rhizo-control volume` (round trips, `Error::Version` for the version before)
+- [ ] 4.1 The next free control protocol version (hotspot; the coordinator gives its number just before the draft): the requests of D9 and their checked decoding, two volumes for one label refused (the second would stay attached for nobody). Files: `crates/rhizo-control/src/`. Verify `cargo test -p rhizo-control volume` (round trips, `Error::Version` for the version before)
 - [ ] 4.2 The control kernel's side: requests, attach while cells run, grants at `run` and `load`, a commit before `save`, waited for while the cell is suspended (D8), and at shutdown, scoped clients refused, audit records. Files: `kernel/src/control/volumes.rs`, `kernel/src/control.rs`, `kernel/src/audit.rs`. Verify `cargo xtask check` and, with 4.3, the `control` step
 - [ ] 4.3 `rhizo up --store`, `rhizo volume`, `run --volume`, `grant volume`, `load --bind-volume`. Files: `cli/src/{volume,args,main,serve}.rs`, `xtask/src/control.rs`. Verify `cargo test -p rhizo-cli volume` and the `control` step on both architectures: a volume written, the VMM killed after an `fsync`, `up` again, the data read; a cell saved and loaded with its volume bound
 
