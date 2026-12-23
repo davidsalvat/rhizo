@@ -162,7 +162,9 @@ Commands:
                              it (default: every grant)
   attach <id>                Show a cell's output until it ends (as `run`:
                              a reader over 16 MiB behind loses output, and a
-                             line says how much)
+                             line says how much); from a terminal, Ctrl-C
+                             sends SIGINT and Ctrl-\\ SIGQUIT to the cell,
+                             and Ctrl-] detaches, leaving it running
   kill <id> [--tree]         End a cell, or forget one that ended (--tree:
                              its whole subtree)
   kill --signal <sig> <id> [--tree]
@@ -594,6 +596,12 @@ const SIGNALS: [&str; 31] = [
     "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG",
     "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
 ];
+
+/// The name of signal `sig` (`SIGINT`), for a standard one.
+pub fn signal_name(sig: u8) -> Option<String> {
+    let name = SIGNALS.get(usize::from(sig).checked_sub(1)?)?;
+    Some(format!("SIG{name}"))
+}
 
 /// A signal by name (`TERM`, `SIGTERM`, any case) or number (1 to 64).
 fn signal(value: &str) -> Result<u8, String> {

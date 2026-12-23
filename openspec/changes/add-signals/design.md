@@ -882,9 +882,11 @@ Task 3.2 (control protocol version 10, reserved by the coordinator):
   keeps at most 31 standard signals and drops real-time ones. A
   real-time signal to a suspended cell is in neither list of the reply,
   as it would be dropped for a cell's own.
-- `SIGKILL` needs no record: the host ends a live target as soon as the
-  notice is posted, before anything is allocated for it, so it gets
-  through to a cell at its limit or with no record of signals.
+- `SIGKILL` needs no record: `post_notice` ends a live target as soon as
+  the notice is posted, before anything is allocated for it, so it gets
+  through to a cell at its limit or with no record of signals. This
+  holds for every notice, a `SIGKILL` from another cell (`kill`,
+  `pidfd_send_signal`) as well as the host's.
   `SIGKILL` to a suspended cell ends it in the control kernel at once,
   as `rhizo kill` does.
 - A cell loaded and never resumed has no kernel number to hold a signal
@@ -914,3 +916,22 @@ Task 3.2 (control protocol version 10, reserved by the coordinator):
 - The cells that write the protocol's frames by hand (`asker`,
   `rhizo_mod.h`, `rhizo_module.py`) write version 10, as the kernel
   endpoint takes only the current version.
+- `rhizo attach` reads the keys only when its standard input is a
+  terminal (`cli/src/attach.rs`).
+  - It clears `ICANON`, `ECHO` and `ISIG`, so Ctrl-C, Ctrl-\ and Ctrl-]
+    arrive as bytes, and output is printed as before.
+  - Ctrl-Z, like any key other than those three, does nothing: `rhizo
+    attach` is never stopped by the terminal.
+  - One thread reads the keys and never waits for the server. It hands
+    each signal to a second thread through a queue of 8, and a key past
+    a full queue is dropped with a line. The second thread sends the
+    signals (`Request::Signal` with the group bit), each on a connection
+    of its own. So a server or kernel that does not answer stops no
+    later key, and Ctrl-] still detaches.
+  - Ctrl-] puts the terminal back and exits, leaving the cell running.
+  - The terminal is put back when `attach` returns, when it panics (a
+    panic hook, since release builds abort), and when `rhizo` is ended
+    by `SIGTERM`, `SIGHUP`, `SIGINT` or `SIGQUIT` (a handler that puts
+    it back, then ends `rhizo` by the same signal). It is not put back
+    after `SIGKILL`, which nothing can catch.
+  - The end names the signal: `killed by signal 2 (SIGINT)`.

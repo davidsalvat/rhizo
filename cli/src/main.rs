@@ -9,6 +9,7 @@
 mod accel;
 mod agent;
 mod args;
+mod attach;
 mod audit;
 mod build;
 mod chat;
@@ -344,7 +345,15 @@ fn main() -> ExitCode {
                 println!("killed {id} in {}", reply.timing());
                 Ok(())
             }
-            Command::Attach(id) => attach(&mut Client::connect(&dir)?, id),
+            Command::Attach(id) => {
+                let mut client = Client::connect(&dir)?;
+                // Put back as it was when `attach` returns, however it ends.
+                let terminal = attach::Terminal::take();
+                if let Some(t) = &terminal {
+                    attach::start(t, dir, id);
+                }
+                attach(&mut client, id)
+            }
         }
     });
     match result {
@@ -849,7 +858,10 @@ fn attach_to(client: &mut Client, id: u32, watch: Option<u32>) -> Result<(), Str
             }
             (w, Message::Ended { state, signal, .. }) if w == watch => {
                 match signal {
-                    Some(sig) => println!("[rhizo] cell {id} killed by signal {sig}"),
+                    Some(sig) => match args::signal_name(sig) {
+                        Some(name) => println!("[rhizo] cell {id} killed by signal {sig} ({name})"),
+                        None => println!("[rhizo] cell {id} killed by signal {sig}"),
+                    },
                     None => println!("[rhizo] cell {id} {}", describe(state)),
                 }
                 return Ok(());
