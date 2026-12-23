@@ -12,8 +12,9 @@ the eighth part a cell copies maps it whole again (`promote`, change
   suspend without data it never asked to wipe;
 - a fork of the cell, or a copy of its template, is refused.
 
-`mprotect` reaches the same state: memory made inaccessible keeps its marks,
-and one 2 MiB page may back it when it is made accessible again.
+`mprotect` reaches the same state after a resume: memory made inaccessible
+keeps its marks, the resumed cell has no table there, and one 2 MiB page
+backs the memory when it is made accessible again.
 
 ## What Changes
 

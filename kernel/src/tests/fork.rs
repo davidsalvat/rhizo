@@ -360,7 +360,7 @@ fn a_large_page_wiped_in_part_loses_nothing_else() {
             until(&mut host, source, b"marked\n");
             let copy = if fork {
                 host.fork(source, 1)
-                    .unwrap_or_else(|e| panic!("{what}: {e:?}"))[0]
+                    .unwrap_or_else(|| panic!("{what}: no fork"))[0]
             } else {
                 let snapshot = host.suspend(source).expect("live");
                 host.resume(snapshot, Resume::Eager, true, false)

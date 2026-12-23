@@ -17,5 +17,5 @@ like any other.
 - **THEN** a fork reads zeros in the first 4 KiB only
 
 #### Scenario: Inaccessible memory backed again
-- **WHEN** a cell marks 4 KiB of its memory, makes the 2 MiB around them inaccessible, then writable, and writes in them
+- **WHEN** a cell marks 4 KiB of its memory, makes the 2 MiB around them inaccessible, is suspended and resumed, makes them writable and writes in them
 - **THEN** a copy reads zeros in the 4 KiB marked and what the source wrote elsewhere

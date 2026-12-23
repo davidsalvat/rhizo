@@ -27,8 +27,10 @@ parts, which costs a table and TLB reach, never correctness.
 
 ## D3. Memory backed again
 
-`mprotect` backs inaccessible memory in pieces. A piece now also ends where a
-wipe range starts or ends, so no 2 MiB page is mapped across that edge.
+`mprotect` backs inaccessible memory in pieces, with a 2 MiB page where no
+table is left. The table of a split page outlives its parts, but not a
+suspend, while the marks do. A piece now also ends where a wipe range starts
+or ends, so no 2 MiB page is mapped across that edge.
 
 ## D4. `capture`
 

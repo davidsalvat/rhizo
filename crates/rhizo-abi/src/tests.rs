@@ -2492,8 +2492,9 @@ fn wipeonfork_pages_read_zero_in_a_copy() {
 }
 
 /// Memory made inaccessible keeps its wipe marks, and one made accessible
-/// again gets no 2 MiB page that a mark covers in part: a copy would lose
-/// the rest of it, or be refused (change `wiped-parts-stay-split`).
+/// again gets no 2 MiB page that a mark covers in part, though no table is
+/// left there after a resume: a copy would lose the rest of the page, or
+/// be refused (change `wiped-parts-stay-split`).
 #[test]
 fn no_large_page_is_backed_across_a_wipe_mark() {
     const MPROTECT: u64 = 226;
@@ -2503,10 +2504,8 @@ fn no_large_page_is_backed_across_a_wipe_mark() {
     let at = w.call(MMAP, &[0, SIZE, 0, anon, u64::MAX, 0]).0 as u64;
     assert_eq!(at % SIZE, 0);
     let marked = at + 4 * FRAME_SIZE;
-    assert_eq!(w.call(MPROTECT, &[marked, FRAME_SIZE, 3]).0, 0);
-    let wipe = [marked, FRAME_SIZE, MADV_WIPEONFORK];
-    assert_eq!(w.call(MADVISE, &wipe).0, 0);
-    assert_eq!(w.call(MPROTECT, &[at, SIZE, 0]).0, 0);
+    // As a resume leaves it: the mark, and no table.
+    w.pager.wx.wipe(marked, marked + FRAME_SIZE).unwrap();
     assert_eq!(w.call(MPROTECT, &[at, SIZE, 3]).0, 0);
     w.poke(marked, b"mine");
     w.poke(at, b"kept");
