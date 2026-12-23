@@ -493,15 +493,16 @@ fn accel_imports_keep_to_their_session() {
     );
 }
 
-/// Against the pinned `llama-server` and tiny model, with `RHIZO_LLAMA`
-/// set (CI sets it on its x86_64 job): it downloads both (design D4).
+/// Against the pinned `llama-server`, which it downloads, and the tiny model
+/// in `cli/testdata`, with `RHIZO_LLAMA` set (CI's quick checks set it;
+/// design D4).
 #[test]
 fn accel_llama_server_reuses_its_prompt_cache() {
     if std::env::var_os("RHIZO_LLAMA").is_none() {
         eprintln!("RHIZO_LLAMA is not set: llama-server not run");
         return;
     }
-    let file = xtask::tools::tiny_model().unwrap();
+    let file = xtask::tools::tiny_model();
     let model = gguf::read(&file).unwrap();
     assert_eq!(
         (

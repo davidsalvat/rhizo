@@ -4,6 +4,10 @@
 // left, a futex wait and poll interrupted, sigsuspend taking a pending
 // signal and waiting for one another thread sends, ppoll's mask, and
 // sigtimedwait taking a blocked signal without its handler, or timing out.
+// And FUTEX_REQUEUE (change `complete-blocking-calls`, task 1.1): alone, and
+// under a condition variable that hands its waiters to the mutex one by one,
+// as musl's does (own code).
+//
 // The signals come from a second thread while the first waits. Checked
 // natively on Linux too (cells/expected.rs).
 //
@@ -196,6 +200,95 @@ static void part_timedwait(void) {
     printf("timedwait ok\n");
 }
 
+static long futex(int *word, int op, int val, long more, int *to, int expected) {
+    return syscall(SYS_futex, word, op | FUTEX_PRIVATE_FLAG, val, more, to, expected);
+}
+
+static int first, second;
+
+static void *wait_once(void *word) {
+    if (futex(word, FUTEX_WAIT, 0, 0, NULL, 0) != 0)
+        fail("wait");
+    return NULL;
+}
+
+// Waits until `n` threads wait on `word`: moving them to where they are
+// counts them.
+static void until_waiting(int *word, long n) {
+    while (futex(word, FUTEX_REQUEUE, 0, 100, word, 0) != n)
+        nap(1);
+}
+
+static int mutex, waiting, ready, done;
+// Closed (1) until the waiter's turn comes, in the order they came.
+static int gates[4] = {1, 1, 1, 1};
+
+static void acquire(void) {
+    // 2: held, and others may wait.
+    while (__atomic_exchange_n(&mutex, 2, __ATOMIC_ACQUIRE) != 0)
+        futex(&mutex, FUTEX_WAIT, 2, 0, NULL, 0);
+}
+
+static void release(void) {
+    __atomic_store_n(&mutex, 0, __ATOMIC_RELEASE);
+    futex(&mutex, FUTEX_WAKE, 1, 0, NULL, 0);
+}
+
+static void *cond_waiter(void *arg) {
+    (void)arg;
+    acquire();
+    int mine = waiting++;
+    release();
+    while (__atomic_load_n(&gates[mine], __ATOMIC_ACQUIRE))
+        futex(&gates[mine], FUTEX_WAIT, 1, 0, NULL, 0);
+    acquire();
+    // The next one waits for the mutex from here on.
+    __atomic_store_n(&gates[mine + 1], 0, __ATOMIC_RELEASE);
+    if (futex(&gates[mine + 1], FUTEX_REQUEUE, 0, 1, &mutex, 0) < 0)
+        fail("hand over");
+    if (!ready)
+        fail("ready");
+    done++;
+    release();
+    return NULL;
+}
+
+static void part_requeue(void) {
+    pthread_t t[4];
+    for (int i = 0; i < 4; i++)
+        if (pthread_create(&t[i], NULL, wait_once, &first) != 0)
+            fail("pthread_create");
+    // An error here would be waited out for ever.
+    if (futex(&first, FUTEX_REQUEUE, 0, 0, &second, 0) != 0)
+        fail("requeue");
+    until_waiting(&first, 4);
+    if (futex(&first, FUTEX_CMP_REQUEUE, 1, 100, &second, 7) != -1 || errno != EAGAIN)
+        fail("word changed");
+    if (futex(&first, FUTEX_REQUEUE, -1, 1, &second, 0) != -1 || errno != EINVAL)
+        fail("negative count");
+    long moved = futex(&first, FUTEX_CMP_REQUEUE, 1, 100, &second, 0);
+    long left = futex(&first, FUTEX_WAKE, 100, 0, NULL, 0);
+    long woken = futex(&second, FUTEX_WAKE, 100, 0, NULL, 0);
+    for (int i = 0; i < 4; i++)
+        pthread_join(t[i], NULL);
+    printf("requeue %ld, left %ld, woken %ld\n", moved, left, woken);
+
+    for (int i = 0; i < 3; i++)
+        if (pthread_create(&t[i], NULL, cond_waiter, NULL) != 0)
+            fail("pthread_create");
+    for (int i = 0; i < 3; i++)
+        until_waiting(&gates[i], 1);
+    acquire();
+    ready = 1;
+    // Broadcast: the first waiter goes, and each lets the next one go.
+    __atomic_store_n(&gates[0], 0, __ATOMIC_RELEASE);
+    futex(&gates[0], FUTEX_WAKE, 1, 0, NULL, 0);
+    release();
+    for (int i = 0; i < 3; i++)
+        pthread_join(t[i], NULL);
+    printf("broadcast woke %d\n", done);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *part = argc > 1 ? argv[1] : "";
@@ -222,5 +315,6 @@ int main(int argc, char **argv) {
     part_futex_poll();
     part_suspend();
     part_timedwait();
+    part_requeue();
     return 0;
 }

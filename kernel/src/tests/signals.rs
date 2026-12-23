@@ -31,6 +31,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(siginfo_hides_the_sender),
     ktest_case!(forged_sigreturn),
     ktest_case!(signal_frame_nowhere),
+    ktest_case!(signal_storm),
+    ktest_case!(syscall_fuzzer_with_handlers),
 ];
 
 /// One part of `cells/c/signals.c`, alone in its cell: how it ended and
@@ -622,4 +624,83 @@ fn signal_frame_nowhere() {
     }
     drop(host);
     assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Spec `isolation`, "Storm": a cell sends its child 100 000 signals
+/// while the child blocks them all. Standard signals coalesce: the child
+/// finds each once. Real-time ones stop at 64 with `EAGAIN`: the child
+/// finds 64, the sender is refused (some real-time signals the sender
+/// was not refused are dropped when the host posts them past the child's
+/// queue, design As built, task 2.4). The child's kernel memory stays
+/// within its limit, a cell next to them finishes, and every frame comes
+/// back.
+fn signal_storm() {
+    let before = memory_balance();
+    storm_next_to_a_neighbour();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// The storm of [`signal_storm`], with nothing of it left once it
+/// returns.
+fn storm_next_to_a_neighbour() {
+    let mut host = Host::new();
+    let storm = ready(&mut host, &[b"storm", b"2"]);
+    root(&mut host, storm, 24, 1);
+    let blocker = ready(&mut host, &[b"blocker"]);
+    host.place(blocker, storm, child(8, 0), 0)
+        .expect("number 2");
+    let chatter = spawn(&mut host, "chatter", &[b"c"]);
+    assert!(host.write_file(storm, b"/go", b""));
+    let done = |h: &mut Host| {
+        h.output(storm)
+            .is_some_and(|o| o.starts_with(b"ready\nsent ") && o.ends_with(b"\n"))
+    };
+    host.run(|h| done(h) && h.finished(chatter).is_some());
+    assert_eq!(ended(&host, chatter), (Ending::Exit(0), "c\nc\nc\n".into()));
+    let charged = host.charged_frames(blocker).expect("live") * FRAME_SIZE;
+    assert!(charged <= 8 * MIB, "the child holds {charged} bytes");
+    let line =
+        alloc::string::String::from_utf8_lossy(host.output(storm).expect("live")).into_owned();
+    let n: alloc::vec::Vec<u32> = line
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|w| w.parse().ok())
+        .collect();
+    let [sent, full, other] = n[..] else {
+        panic!("storm printed {line:?}")
+    };
+    // 100 000 tries, SIGKILL and SIGSTOP left out: 96 874 sends, 45 327
+    // of them of the 29 standard signals a cell may block. The child keeps
+    // each once, the ignored ones too, as they are blocked.
+    assert_eq!((sent + full, other), (96_874, 0), "{line}");
+    assert!(sent >= 45_327 + 64 && full > 0, "{line}");
+    assert!(host.write_file(blocker, b"/end", b""));
+    host.run(|h| h.finished(blocker).is_some());
+    let took = "ready\nstandard 29 realtime 64\n";
+    assert_eq!(ended(&host, blocker), (Ending::Exit(0), took.into()));
+    assert!(host.write_file(storm, b"/end", b""));
+    host.run(|h| h.finished(storm).is_some());
+    assert_eq!(ended(&host, storm).0, Ending::Exit(0));
+}
+
+/// Spec `isolation`, "Random calls with handlers": the fuzzer of
+/// `syscall_fuzzer_cannot_hurt_the_kernel` with a handler for every
+/// signal it may catch, also sending signals to itself and to anyone
+/// (design D13). It gets only values and errnos, a handler runs, the cell
+/// next to it finishes, and running it again leaves memory as it was.
+fn syscall_fuzzer_with_handlers() {
+    fn round() {
+        let mut host = Host::new();
+        let image = crate::cell::test_image("fuzz");
+        let fuzz = host
+            .spawn(image, &[b"fuzz", b"handlers"], true, false)
+            .expect("spawn fuzz");
+        let chatter = spawn(&mut host, "chatter", &[b"c"]);
+        host.run(|_| false);
+        assert_eq!(ended(&host, fuzz), (Ending::Exit(0), "fuzz ok\n".into()));
+        assert_eq!(ended(&host, chatter), (Ending::Exit(0), "c\nc\nc\n".into()));
+    }
+    round();
+    let before = memory_balance();
+    round();
+    assert_eq!(memory_balance(), before, "nothing leaked");
 }

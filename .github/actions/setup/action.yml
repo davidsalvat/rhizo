@@ -42,7 +42,7 @@ runs:
       run: |
         sudo apt-get install -y --no-install-recommends zlib1g-dev
         tarball="$RUNNER_TEMP/Python-3.13.18.tar.xz"
-        curl --fail --silent --show-error --location -o "$tarball" https://www.python.org/ftp/python/3.13.18/Python-3.13.18.tar.xz
+        curl --fail --silent --show-error --location --connect-timeout 10 --speed-limit 1 --speed-time 20 --retry 5 --retry-max-time 120 -o "$tarball" https://www.python.org/ftp/python/3.13.18/Python-3.13.18.tar.xz
         echo "RHIZO_CPYTHON_SRC=$tarball" >> "$GITHUB_ENV"
 
     - name: Enable KVM when the runner offers it
@@ -77,9 +77,10 @@ runs:
         path: target/cpython
         key: cpython-${{ runner.arch }}-${{ hashFiles('xtask/src/cpython.rs', 'xtask/src/packages.rs') }}
 
-    - name: Cache the downloaded tools (Node.js, VMMs, reference guest)
-      if: inputs.qemu != ''
+    - name: Cache the downloaded tools (Node.js, VMMs, llama.cpp, actionlint)
+      # Keyed on the job, as each downloads what it runs; xtask checks each
+      # archive's SHA-256 before it unpacks it.
       uses: actions/cache@v4
       with:
         path: target/tools
-        key: tools-${{ runner.arch }}-${{ hashFiles('xtask/src/tools.rs') }}
+        key: tools-${{ github.job }}-${{ runner.arch }}-${{ hashFiles('xtask/src/tools.rs') }}
