@@ -256,7 +256,8 @@ impl Host {
         refused: &mut Option<CapError>,
     ) -> Result<Box<Live>, Snapshot> {
         // Suspended here: it takes back what it held (design D13). Its record
-        // goes last, where it stays unless the cell is made.
+        // goes last, where it stays unless the cell is made: until then
+        // nothing here suspends, ends or resumes another.
         let origin = snapshot.origin();
         let at = self.suspended.iter().position(|s| s.id == origin);
         let back = at.is_some();
@@ -330,7 +331,8 @@ impl Host {
             return Err(lazy.into_snapshot());
         }
         if back {
-            self.suspended.pop(); // its meter counts it from now on
+            let held = self.suspended.pop(); // its meter counts it from now on
+            debug_assert!(held.is_some_and(|s| s.id == origin), "another's record");
             if !self.held_aside.is_empty() {
                 self.drop_aside(origin);
             }
