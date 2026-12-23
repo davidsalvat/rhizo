@@ -500,6 +500,24 @@ impl Fs {
         }
         Ok(open)
     }
+
+    /// From now on the volumes on disk mounted here are only read, through
+    /// descriptors open for writing too (a copy's, design D8 of
+    /// `add-volumes`). Files with none to write go on sharing their tables.
+    pub fn only_read_volumes(&mut self) {
+        let written = |m: &Mount| {
+            let live = m.live.as_ref().filter(|l| l.write);
+            live.is_some_and(|l| l.volume.with(|t| t.disk().is_some()))
+        };
+        let mounts = self.views().map_or(&[][..], |v| &v.mounts);
+        if !mounts.iter().flatten().any(written) {
+            return;
+        }
+        let views = self.views.as_mut().expect("just seen");
+        for m in views.mounts.iter_mut().flatten().filter(|m| written(m)) {
+            m.live.as_mut().expect("just seen").write = false;
+        }
+    }
 }
 
 impl Tables {
@@ -899,16 +917,6 @@ impl Tables {
             let mut live = v.mounts.iter().flatten().filter_map(|m| m.live.as_ref());
             live.any(|l| l.volume.with(|t| t.disk().is_some()))
         })
-    }
-
-    /// From now on the volumes on disk mounted here are only read, through
-    /// descriptors open for writing too (a copy's, design D8 of
-    /// `add-volumes`).
-    pub fn only_read_volumes(&mut self) {
-        let mounts = self.views.iter_mut().flat_map(|v| v.mounts.iter_mut());
-        for live in mounts.flatten().filter_map(|m| m.live.as_mut()) {
-            live.write &= live.volume.with(|t| t.disk().is_none());
-        }
     }
 
     /// Bytes the volumes this cell owns hold.
