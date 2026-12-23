@@ -393,3 +393,54 @@ fn no_two_cells_draw_the_same_random_bytes() {
     draws.dedup();
     assert_eq!(draws.len(), ids.len(), "two cells drew the same bytes");
 }
+
+fn cr0(_: u64) -> u64 {
+    let v: u64;
+    // SAFETY: reading CR0 has no side effects.
+    unsafe { core::arch::asm!("mov {}, cr0", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+fn say(s: &str) {
+    rhizo_hal::Console::write_bytes(&mut arch::console::BootConsole, s.as_bytes());
+}
+
+/// Measuring branch: what an unmasked x87 error does to the CPU.
+pub(super) fn measure_x87_errors() {
+    use rhizo_hal::CycleCounter;
+    let now = || arch::timer::cycles_to_ns(arch::timer::Counter.cycles()).unwrap_or(0);
+    say(&alloc::format!(
+        "\nX87 CPU 0 cr0 {:#x} NE {}\n",
+        cr0(0),
+        cr0(0) >> 5 & 1
+    ));
+    for cpu in 1..crate::smp::count() {
+        crate::smp::post(cpu, cr0, 0);
+        let v = crate::smp::join(cpu);
+        say(&alloc::format!(
+            "X87 CPU {cpu} cr0 {v:#x} NE {}\n",
+            v >> 5 & 1
+        ));
+    }
+    for (what, others) in [
+        ("with a spinning cell per CPU", crate::smp::count()),
+        ("alone", 0),
+    ] {
+        for round in 0..5 {
+            let mut host = Host::new();
+            let spin: Vec<u32> = (0..others).map(|_| spawn(&mut host, "spin", &[])).collect();
+            let id = spawn(&mut host, "registers", &[b"x87"]);
+            let t0 = now();
+            host.run(|h| h.finished(id).is_some());
+            let ns = now() - t0;
+            let (ending, out) = ended(&host, id);
+            say(&alloc::format!(
+                "X87 {what} {round}: {ending:?} in {ns} ns: {out:?}\n"
+            ));
+            for s in spin {
+                host.kill(s);
+            }
+        }
+    }
+    say("X87 end\n");
+}

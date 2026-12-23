@@ -68,6 +68,35 @@ mod registers {
         }
     }
 
+    /// Divides by 0 on the x87 with that error unmasked, then waits for it;
+    /// prints the cycles the wait took if the program goes on.
+    pub fn x87() {
+        let word: u16 = 0x37b;
+        let (a, b, c, d): (u32, u32, u32, u32);
+        super::print(b"unmasked\n");
+        // SAFETY: only x87 state changes, which this program does not use.
+        unsafe {
+            asm!("fninit", "fldcw [{w}]", "fld1", "fldz", "fdivp st(1), st",
+                 "rdtsc", "mov {a:e}, eax", "mov {b:e}, edx", "fwait", "rdtsc",
+                 w = in(reg) &word, a = out(reg) a, b = out(reg) b,
+                 out("eax") c, out("edx") d, options(nostack));
+        }
+        let took = ((d as u64) << 32 | c as u64) - ((b as u64) << 32 | a as u64);
+        let mut text = [b' '; 21];
+        let (mut n, mut i) = (took, 20);
+        text[20] = b'\n';
+        while i > 0 {
+            i -= 1;
+            text[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        super::print(b"went on after cycles");
+        super::print(&text);
+    }
+
     pub fn set_pointer(to: *const u64) {
         let r = super::syscall(158, [0x1002, to as usize, 0, 0, 0, 0]); // ARCH_SET_FS
         super::check(r == 0, "arch_prctl");
@@ -199,6 +228,8 @@ fn main() -> i32 {
             }
         }
         Some(b"closed") => registers::closed(n),
+        #[cfg(target_arch = "x86_64")]
+        Some(b"x87") => registers::x87(),
         Some(b"copies") => copies(n),
         _ => {
             for _ in 0..n {

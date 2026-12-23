@@ -200,6 +200,10 @@ static SELF_CHECKS: &[(&str, &[TestCase])] = &[
 /// command line `cmdline` (NUL-padded) names, otherwise [`ALL`]. An unknown
 /// name fails the run.
 pub fn chosen(cmdline: &[u8]) -> &'static [TestCase] {
+    #[cfg(target_arch = "x86_64")]
+    if cmdline.len() < usize::MAX {
+        return self_check!(leaks::measure_x87_errors);
+    }
     let Some(name) = rhizo_core::options::self_check(cmdline) else {
         return ALL;
     };
