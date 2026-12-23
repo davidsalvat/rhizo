@@ -22,6 +22,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(child_policy_is_a_subset),
     ktest_case!(module_requests_fuzzed),
     ktest_case!(lockfile_requests_wait_for_the_host),
+    ktest_case!(no_lockfile_is_lost_to_a_full_reply),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -1511,5 +1512,95 @@ fn lockfiles() {
     assert!(host.kill(resumed));
     host.run(|_| false);
     assert!(host.take_lockfiles().is_empty());
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-modules`, "Lockfile request bounds": 64 lockfiles of 16 KiB
+/// from one domain and one of another, together more than a frame holds,
+/// all reach the operator over several replies, oldest first, each reply
+/// within a frame. Everything comes back.
+fn no_lockfile_is_lost_to_a_full_reply() {
+    full_lockfiles();
+    let before = memory_balance();
+    full_lockfiles();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// One round of [`no_lockfile_is_lost_to_a_full_reply`].
+fn full_lockfiles() {
+    use rhizo_control::cell::kernel;
+    use rhizo_control::{Body, Message};
+    let mut host = Host::new();
+    let ask = |host: &mut Host, mode: &[u8]| {
+        let id = spawn(host, "asker", &[mode]);
+        host.grant_kernel(id, kernel::MODULES)
+            .expect("kernel endpoint");
+        id
+    };
+    let crowd = ask(&mut host, b"full-lockfile");
+    let limits = Quota {
+        memory: 96 * MIB,
+        sockets: 128,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(crowd, limits, 63), "room for its children");
+    let mut askers = alloc::vec![crowd];
+    for _ in 1..64 {
+        let id = ask(&mut host, b"full-lockfile");
+        let limits = Limits {
+            memory: MIB,
+            cpu_ns: u64::MAX,
+            sockets: 1,
+            cells: 0,
+        };
+        let spec = Spec {
+            limits,
+            ..Spec::default()
+        };
+        host.adopt(id, crowd, spec, Actor::Host)
+            .expect("in the crowd's domain");
+        askers.push(id);
+    }
+    host.run(|h| {
+        askers
+            .iter()
+            .all(|&id| h.output(id).is_some_and(|o| o.ends_with(b"full 0\n")))
+    });
+    let other = ask(&mut host, b"lockfile");
+    host.run(|h| h.output(other).is_some_and(|o| o.ends_with(b"done\n")));
+    assert_ne!(host.domain(other), host.domain(crowd));
+    let mut taken = Vec::new();
+    loop {
+        let some = host.take_lockfiles();
+        if some.is_empty() {
+            break;
+        }
+        taken.extend(some.iter().map(|m| (m.id, m.cell)));
+        let reply = Message::Done {
+            ns: 0,
+            body: Body::ModuleRequests(some),
+        };
+        let mut decoder = rhizo_control::Decoder::default();
+        let frame = reply
+            .encode(1)
+            .into_iter()
+            .find_map(|b| match decoder.push(b) {
+                Some(rhizo_control::Item::Frame(frame)) => Some(frame),
+                _ => None,
+            });
+        assert!(
+            frame.is_some_and(|f| Message::decode(&f) == Ok(reply)),
+            "the reply after {} lockfiles is not refused",
+            taken.len()
+        );
+    }
+    assert_eq!(taken.len(), 65, "none lost");
+    assert!(taken.is_sorted_by_key(|m| m.0), "oldest first");
+    assert_eq!(taken[64].1, other);
+    askers.push(other);
+    for id in askers.into_iter().rev() {
+        assert!(host.kill(id));
+    }
+    host.run(|_| false);
     assert!(host.tree().is_empty());
 }
