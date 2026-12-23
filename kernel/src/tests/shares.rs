@@ -941,9 +941,21 @@ impl Full {
 /// Spec `scheduling`, "A move and a promotion without memory" and "A parent
 /// ends without memory".
 fn shares_without_memory_are_refused() {
+    // Each names itself: a silence in the log is then of that part.
+    let part = |name: &str| {
+        use core::fmt::Write;
+        let _ = write!(
+            rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole),
+            "{name} "
+        );
+    };
+    part("refused");
     moves_with_nothing_left_are_refused();
+    part("asked");
     a_cell_moves_its_children_beside_a_full_machine();
+    part("limit");
     a_limit_holds_after_a_move();
+    part("end");
     a_parent_ends_beside_a_full_machine();
 }
 
@@ -983,6 +995,9 @@ fn moves_with_nothing_left_are_refused() {
 fn a_cell_moves_its_children_beside_a_full_machine() {
     use rhizo_control::cell::kernel;
     let mut host = Host::new();
+    // The boot CPU may idle while others run the cells, with nothing to wake
+    // it: it would never see what this waits for.
+    host.look_every(Some(1_000_000));
     let mut files = rhizo_fs::Fs::new();
     files
         .put_file(b"/hello", crate::cell::test_image("hello"))
@@ -1033,6 +1048,7 @@ fn a_cell_moves_its_children_beside_a_full_machine() {
 /// memory its limit leaves it: the shares' tables took none of it for good.
 fn a_limit_holds_after_a_move() {
     let mut host = Host::new();
+    host.look_every(Some(1_000_000));
     let hog = spawn(&mut host, "hog", &[b"wait"]);
     parent(&mut host, hog, 1);
     let below = spinner_under(&mut host, hog, child(8, 1 << 60, 0, u32::MAX));
@@ -1065,7 +1081,16 @@ fn a_limit_holds_after_a_move() {
 /// keeps the weights in use.
 fn a_parent_ends_beside_a_full_machine() {
     let mut host = Host::new();
+    host.look_every(Some(1_000_000));
     let family = spawn(&mut host, "spin", &[]);
+    // It keeps the boot CPU, which finds the shares again, for itself: they
+    // reach a cell that runs on others only.
+    let others = crate::smp::count() > 1;
+    let spec = Spec {
+        cpus: u64::from(others),
+        ..Spec::default()
+    };
+    host.place(family, HOST, spec, 0).expect("its set");
     parent(&mut host, family, 1);
     spinner_under(&mut host, family, child(8, 1 << 60, 0, u32::MAX));
     let root = spawn(&mut host, "spin", &[]);
@@ -1092,6 +1117,8 @@ fn a_parent_ends_beside_a_full_machine() {
     );
     assert!(!host.shares_late(), "nothing to wake for any more");
     assert!(host.kill(kept));
+    let cpus = host.finished(kept).expect("ended").cpus;
+    assert!(!others || cpus & 1 == 0, "never on the boot CPU: {cpus:b}");
     host.kill_tree(family, Actor::Host).expect("ended");
     host.crowd(0);
 }
