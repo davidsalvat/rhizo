@@ -884,3 +884,28 @@ fn live_view_removed_open_files_are_not_encoded() {
     assert_eq!(read_all(&mut back, b"/work/a").unwrap(), b"A");
     assert_eq!(back.data_bytes(), 3 * BLOCK as u64, "a, sub/b and secret");
 }
+
+/// A volume's directory its owner removed while another cell has it open
+/// takes no name from that cell, and the owner's snapshot loads without it.
+#[test]
+fn live_view_removed_directories_take_no_names() {
+    let (mut owner, volume) = shared();
+    let mut receiver = Fs::new();
+    receiver.mount_live(b"/v", &volume, true).unwrap();
+    write_file(&mut receiver, b"/v/f", b"x").unwrap();
+    receiver.mkdir(None, b"/v/d").unwrap();
+    receiver.mkdir(None, b"/v/e").unwrap();
+    let gone = Some(receiver.open(None, b"/v/d", DIR, 0).unwrap());
+    owner.unlink(None, b"/work/d", true).unwrap();
+    let refused = Err(Error::NotFound);
+    assert_eq!(receiver.open(gone, b"new", RW, 2), Err(Error::NotFound));
+    assert_eq!(receiver.mkdir(gone, b"new"), refused);
+    assert_eq!(receiver.rename(None, b"/v/f", gone, b"f"), refused);
+    assert_eq!(receiver.rename(None, b"/v/e", gone, b"e"), refused);
+    let mut bytes = Vec::new();
+    owner.encode(&mut bytes);
+    let mut back = Fs::decode(&bytes).expect("consistent");
+    let kept = list(&[".", "..", "a", "e", "f", "sub"]);
+    assert_eq!(names(&mut back, b"/work"), kept, "nothing moved");
+    assert_eq!(read_all(&mut back, b"/work/f").unwrap(), b"x");
+}
