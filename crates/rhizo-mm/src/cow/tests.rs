@@ -914,9 +914,6 @@ fn copies_are_break_before_make<F: EntryFormat>() {
     assert_eq!(w.frames.live(), 0, "every frame returned once");
 }
 
-/// A clone (design D2 of `add-image-cache`) has tables of its own, shares
-/// read-only pages and starts with a private copy of every writable one:
-/// neither side sees the other's writes, and the source is not changed.
 /// A page counts once however many hierarchies map it, and one that no
 /// other maps any more is this one's own again.
 fn shared_and_own_bytes<F: EntryFormat>() {
@@ -927,7 +924,7 @@ fn shared_and_own_bytes<F: EntryFormat>() {
     }
     w.map(&source, 0x7000, PageSize::Small, RW);
     let tables = source.lower_half_tables(&w.mem) as u64 * 0x1000;
-    let bytes = |w: &World<F>| source.shared_and_own(&w.mem, &w.frames);
+    let bytes = |w: &World<F>| source.shared_and_own(&w.mem, |phys| w.frames.is_shared(phys));
     assert_eq!(bytes(&w), (0, tables + 7 * 0x1000));
     let clones = [(); 2].map(|()| {
         source
@@ -952,6 +949,9 @@ fn shared_and_own_bytes<F: EntryFormat>() {
     assert_eq!(w.frames.live(), 0);
 }
 
+/// A clone (design D2 of `add-image-cache`) has tables of its own, shares
+/// read-only pages and starts with a private copy of every writable one:
+/// neither side sees the other's writes, and the source is not changed.
 fn clone_shares_read_only_pages_and_copies_the_rest<F: EntryFormat>() {
     let mut w = World::<F>::new();
     let source = w.table();

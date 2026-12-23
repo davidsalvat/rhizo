@@ -58,9 +58,31 @@ impl<const N: usize> Images<N> {
     }
 
     /// Takes out the least recently used space that is `spare`.
-    pub fn pop_spare(&mut self, mut spare: impl FnMut(u64) -> bool) -> Option<u64> {
+    fn pop_spare(&mut self, mut spare: impl FnMut(u64) -> bool) -> Option<u64> {
         let i = self.slots[..self.len].iter().position(|s| spare(s.1))?;
         Some(self.remove_at(i))
+    }
+
+    /// Takes out every space that is `spare`, asked once of each, and gives
+    /// it to `out`; returns whether there was one.
+    pub fn take_spare(
+        &mut self,
+        mut spare: impl FnMut(u64) -> bool,
+        mut out: impl FnMut(u64),
+    ) -> bool {
+        let before = self.len;
+        for _ in 0..before {
+            // What stays goes round to the end: the order is kept.
+            let slot = self.slots[0];
+            self.remove_at(0);
+            if spare(slot.1) {
+                out(slot.1);
+            } else {
+                self.slots[self.len] = slot;
+                self.len += 1;
+            }
+        }
+        self.len < before
     }
 
     fn remove_at(&mut self, i: usize) -> u64 {
@@ -119,5 +141,28 @@ mod tests {
         assert_eq!(out, Some(0x1000), "none is: the oldest");
         assert_eq!(images.pop_spare(|root| root == 0x4000), Some(0x4000));
         assert_eq!(images.pop_spare(|_| true), Some(0x3000));
+    }
+
+    #[test]
+    fn spare_spaces_go_at_once_and_the_rest_keep_their_order() {
+        let mut images = Images::<4>::new();
+        for n in 1..=4 {
+            images.insert((n, 10), n << 12, |_| true);
+        }
+        let (mut asked, mut out) = (Vec::new(), Vec::new());
+        let even = |root: u64| (root >> 12).is_multiple_of(2);
+        let any = images.take_spare(
+            |root| {
+                asked.push(root);
+                even(root)
+            },
+            |root| out.push(root),
+        );
+        assert!(any);
+        assert_eq!(asked, [0x1000, 0x2000, 0x3000, 0x4000], "once each");
+        assert_eq!(out, [0x2000, 0x4000]);
+        let keys: Vec<Key> = images.keys().collect();
+        assert_eq!(keys, [(1, 10), (3, 10)]);
+        assert!(!images.take_spare(even, |_| panic!("none is spare")));
     }
 }

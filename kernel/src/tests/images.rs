@@ -74,6 +74,9 @@ fn moves_without_a_copy(then: impl FnOnce(&mut Host)) {
     placed.expect("nothing to copy");
     assert!(host.kill(moved));
     assert!(host.kill(top));
+    // Kept while they lived, it goes now that no cell maps it.
+    crate::cell::drop_images();
+    assert_eq!(crate::cell::kept_images(), []);
 }
 
 /// Short of frames, an executable that cells map stays kept: its pages

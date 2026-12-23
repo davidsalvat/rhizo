@@ -22,12 +22,33 @@ kept is never taken from a reserved domain. It can be missed by cells
 without a memory limit and by the admission of a new root.
 
 **Cost.** One pass over the kept copy's page table, only when memory runs
-short or a fifth executable is loaded.
+short (D3) or a fifth executable is loaded.
 
 ## D2. The place of a fifth executable
 
 The oldest that D1 lets go gives its place. If D1 keeps all four, the
 oldest goes, as before.
+
+## D3. A failed allocation does not walk the tables each time
+
+What stays kept would be walked again by every allocation that fails, with
+the images' lock held and interrupts masked, and a cell can make
+allocations fail in a loop. One look at four mapped executables of 2,000
+pages of 4 KiB each takes 396,000 instructions (x86_64, `-icount`; 120,000
+with 200 pages each), which is of the order of 0.1 ms.
+
+A page a cell lets go of leaves the shared side and joins the own side, so
+an executable with `n` more shared frames than own ones cannot fail D1
+before `n / 2` references to shared frames were dropped. The kernel counts
+those drops, of any frame, and does not look again before the count reaches
+the smallest `n / 2` of the executables it kept, or an executable is added.
+A failed allocation then takes 337 instructions here. The count errs only
+on the side of looking too early, so no executable that D1 lets go is
+missed when memory is refused.
+
+A cell that is alone in mapping an executable can still bring it to the
+edge of D1 and then force one look per page it lets go of there. Each look
+runs in that cell's own CPU time, but holds the lock.
 
 ## Known limits
 

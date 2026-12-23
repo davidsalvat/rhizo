@@ -19,22 +19,53 @@ static IMAGES: Global<Images<KEPT_IMAGES>> = Global::new(Images::new());
 /// go on holding those pages, which would no longer be public: a cell of it
 /// that changes domain would then need a copy of them.
 fn spare(root: u64) -> bool {
-    let (shared, own) =
-        PageTable::<Format>::from_root(root).shared_and_own(&DirectMap, &ImageFrames);
-    shared <= own
+    surplus(root) == 0
 }
 
-/// Drops the [`spare`] images; returns whether there was one.
+/// Frames of the image kept at `root` that cells map beyond those its end
+/// would free.
+fn surplus(root: u64) -> u64 {
+    let pt = PageTable::<Format>::from_root(root);
+    // One lock for the whole walk, which counts every page.
+    let (shared, own) =
+        SHARED.with(|refs| pt.shared_and_own(&DirectMap, |phys| refs.is_shared(phys)));
+    shared.saturating_sub(own) / FRAME_SIZE
+}
+
+/// What `Refs::dropped` must reach before an image that [`drop_spare`] left
+/// can be [`spare`]: 0 once an image was added. Only used under the
+/// [`IMAGES`] lock.
+static NEXT_LOOK: AtomicU64 = AtomicU64::new(0);
+
+/// Drops the [`spare`] images; returns whether there was one. A cell that
+/// lets go of a page takes it from what cells map and adds it to what the
+/// image's end would free, so an image with a surplus of `n` frames is not
+/// spare before `n / 2` were let go: until then nothing is walked, and a
+/// cell whose allocations fail in a loop costs no walk each (design D3 of
+/// `keep-mapped-images`).
 fn drop_spare(images: &mut Images<KEPT_IMAGES>) -> bool {
-    let mut any = false;
-    while let Some(root) = images.pop_spare(spare) {
-        space::destroy(
-            PageTable::<Format>::from_root(root),
-            &mut DirectMap,
-            &mut ImageFrames,
-        );
-        any = true;
+    let dropped = SHARED.with(|refs| refs.dropped);
+    if dropped < NEXT_LOOK.load(Ordering::Relaxed) {
+        return false;
     }
+    let mut least = u64::MAX;
+    let any = images.take_spare(
+        |root| {
+            let surplus = surplus(root);
+            if surplus > 0 {
+                least = least.min(surplus);
+            }
+            surplus == 0
+        },
+        |root| {
+            space::destroy(
+                PageTable::<Format>::from_root(root),
+                &mut DirectMap,
+                &mut ImageFrames,
+            );
+        },
+    );
+    NEXT_LOOK.store(dropped.saturating_add(least.div_ceil(2)), Ordering::Relaxed);
     any
 }
 
@@ -110,6 +141,7 @@ pub(super) fn image_space(
                     &mut ImageFrames,
                 );
             }
+            NEXT_LOOK.store(0, Ordering::Relaxed);
             copy_image(images, key, image)
         })
         .ok_or(ElfError::OutOfMemory)
