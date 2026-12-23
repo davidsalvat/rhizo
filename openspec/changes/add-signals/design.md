@@ -725,8 +725,12 @@ Task 2.4 (decided by the coordinator):
   until the next pass. Only senders the target's owner gave the signal
   right to, or its ancestors, can do that.
 - A notice filed for a cell that is then resumed names the identifier
-  the resume replaces. `resume_bound` serves the waiting notices first,
-  so they are held for it and posted after its restore, never lost.
+  the resume replaces. Where the tree gives the cell its new identifier,
+  the notices waiting for the old one are renamed (`Notices::retarget`),
+  and back again if the restore fails. The rename runs under the
+  sockets' lock, and a sender finds its target and files the notice
+  under that lock in one system call. So no notice for the old
+  identifier can arrive after the rename, and none is lost.
   Real-time signals to a suspended target are dropped although `kill`
   returned 0, as the sender cannot tell a suspended cell from a running
   one (D8, the rejected refusal), and the host's pending set has no

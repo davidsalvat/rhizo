@@ -185,11 +185,6 @@ impl Host {
         // (design D7); a loaded one starts with none, unless placed.
         let origin = snapshot.origin();
         let policy = has_policies() && self.suspended.contains(&origin);
-        // Notices still waiting name the identifier the resume replaces:
-        // they are held for it first, then posted below.
-        if signals::NOTICES.load(Ordering::Relaxed) {
-            self.serve_notices();
-        }
         let mut live = self.restore(snapshot, mode, (capture, echo), binds, refused)?;
         if !self.held_signals.is_empty() {
             self.post_held(origin, &mut live);

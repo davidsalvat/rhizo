@@ -33,6 +33,19 @@ pub(super) fn notify(notice: Notice) -> bool {
     true
 }
 
+/// The notices waiting for cell `old` name `new` from now on: called
+/// where the tree gives a resumed cell its new identifier, or its old one
+/// back, inside [`Host::tree_mut`]. That holds the sockets' lock whenever
+/// other CPUs run cells, and a sender finds its target and files the
+/// notice in one system call under that lock: every notice for `old` is in
+/// the table by then, and every later one names `new`. Costs one load
+/// while no notice waits.
+pub(super) fn retarget(old: u32, new: u32) {
+    if NOTICES.load(Ordering::Acquire) {
+        TABLE.with(|t| t.retarget(old, new));
+    }
+}
+
 impl Host {
     /// Posts the notices between cells that wait (design D8, 4), from
     /// [`serve_requests`](Self::serve_requests): the host's loop pays

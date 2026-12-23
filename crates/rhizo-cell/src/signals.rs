@@ -470,6 +470,19 @@ impl Notices {
         Ok(())
     }
 
+    /// The notices waiting for `old` name `new`, a resumed cell's new
+    /// identifier: filed again for it within the bounds, coalescing with
+    /// any already waiting for `new`.
+    pub fn retarget(&mut self, old: u32, new: u32) {
+        let (moved, kept) = core::mem::take(&mut self.0)
+            .into_iter()
+            .partition::<Vec<_>, _>(|n| n.target == old);
+        self.0 = kept;
+        for n in moved {
+            let _ = self.push(Notice { target: new, ..n });
+        }
+    }
+
     /// Every notice waiting, oldest first; none wait after.
     pub fn take(&mut self) -> Vec<Notice> {
         core::mem::take(&mut self.0)
@@ -690,6 +703,41 @@ mod tests {
         assert_eq!(n.push(to(10_000)), Err(Full::Queue));
         n.push(notice(7, SIGTERM, 1)).unwrap();
         assert_eq!(n.take().len(), DIRECTED_MAX + 1);
+    }
+
+    #[test]
+    fn signals_notices_follow_a_retarget() {
+        let mut n = Notices::new();
+        let to = |target, tid| Notice {
+            tid,
+            ..notice(target, SIGTERM, 1)
+        };
+        n.push(notice(7, SIGUSR1, 1)).unwrap();
+        n.push(notice(9, SIGUSR1, 2)).unwrap();
+        n.push(notice(8, SIGUSR2, 1)).unwrap();
+        for tid in 1..=DIRECTED_MAX as u32 {
+            n.push(to(7, tid)).unwrap();
+            n.push(to(9, tid + 1000)).unwrap();
+        }
+        n.retarget(7, 9);
+        let all = n.take();
+        assert_eq!(
+            all.iter().filter(|m| m.target == 7).count(),
+            0,
+            "none left for the old identifier"
+        );
+        assert!(all.contains(&notice(8, SIGUSR2, 1)), "the others stay");
+        let moved: Vec<_> = all.iter().filter(|m| m.target == 9).collect();
+        assert_eq!(
+            moved.iter().filter(|m| m.tid != 0).count(),
+            DIRECTED_MAX,
+            "still within the bound where two targets' notices meet"
+        );
+        assert_eq!(
+            moved.iter().filter(|m| m.tid == 0).count(),
+            1,
+            "the same standard signal coalesced"
+        );
     }
 
     #[test]
