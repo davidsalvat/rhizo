@@ -11,6 +11,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(modules_are_child_cells),
     ktest_case!(module_approvals),
     ktest_case!(root_adds_need_the_operator),
+    ktest_case!(approvals_are_of_the_module_shown),
     ktest_case!(module_child_asks_its_agent),
     ktest_case!(delegated_grandchildren),
     ktest_case!(exec_module),
@@ -307,6 +308,63 @@ fn approvals() {
             "kernel 0\nfirst 0 3\nsecond 13\nbusy 16\nthird 110\ndone\n".into()
         )
     );
+    assert!(host.drop_template(echo));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-modules`, "The module changed meanwhile": an add approved
+/// after a newer version was loaded, or the same version again, makes no
+/// child: the answer was to the module shown.
+fn approvals_are_of_the_module_shown() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let agent = spawn(&mut host, "asker", &[b"root"]);
+    let limits = Quota {
+        memory: 64 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(agent, limits, 4));
+    let ask = Entry {
+        ask: true,
+        ..entry(b"net", b"", None)
+    };
+    let policy = Policy::new(TWO, Approver::Host, &[ask]).expect("a policy");
+    host.set_modules(agent, policy).expect("its policy");
+    host.grant_kernel(agent, kernel::MODULES)
+        .expect("kernel endpoint");
+    let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
+    assert!(host.freeze(echo));
+    let files = |host: &mut Host, content: &[u8]| {
+        let mut fs = rhizo_fs::Fs::new();
+        fs.put_file(b"/net.txt", content).expect("put");
+        host.load_file_module(&fs, b"net", b"2", false, None)
+            .expect("a file-only module");
+    };
+    let asked = |host: &mut Host, version: &[u8]| {
+        host.run(|h| !h.host_approvals().is_empty());
+        let (id, approval) = host.host_approvals().remove(0);
+        assert_eq!(approval.version, version);
+        id
+    };
+    host.load_module(echo, b"net", b"1", &[1; 64], false, Egress::None, MIN)
+        .expect("a module");
+    let id = asked(&mut host, b"1");
+    files(&mut host, b"shown");
+    assert!(host.answer_approval(id, true));
+    let id = asked(&mut host, b"2");
+    assert_eq!(
+        host.output(agent),
+        Some(&b"kernel 0\nnet 116\n"[..]),
+        "a newer version"
+    );
+    // The same version again, from other files.
+    host.unload_module(b"net", b"2").expect("it was loaded");
+    files(&mut host, b"not shown");
+    assert!(host.answer_approval(id, true));
+    host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"again 116\n")));
+    assert_eq!(host.tree().children(agent).count(), 0);
+    assert!(host.kill(agent));
     assert!(host.drop_template(echo));
     assert!(host.tree().is_empty());
 }
