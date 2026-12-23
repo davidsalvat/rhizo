@@ -452,7 +452,15 @@ pub(super) fn send(now: u64) {
         };
         let Some(request) = unsent.or_else(|| volume.next(now / 1_000_000)) else {
             drop(volume);
-            change(number, |a| a.out -= 1);
+            let leaving = change(number, |a| {
+                a.out -= 1;
+                a.leaving.is_some()
+            });
+            if leaving == Some(true) {
+                // The boot CPU may have passed it over for this count, and
+                // nothing else may make it look again.
+                disk::look();
+            }
             asked += 1;
             continue;
         };
