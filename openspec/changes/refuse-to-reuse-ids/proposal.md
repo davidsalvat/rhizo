@@ -7,8 +7,9 @@ The kernel takes for granted that none is used twice: they key the claim of
 a host operation, the owner of the FP registers, grants, sockets, the
 ownership tree and, for a domain, the file pages it shares. After 2^32 of
 them a new cell could get the identifier of a live one, or 0, which means
-"none". A cell with the right to spawn can get there alone: at 20 us each
-(an assumed rate) it takes about a day. What each table would then do was
+"none". A cell with the right to spawn gets there
+alone in about 10 hours, at the 8.1 us that a child made and ended takes
+(`cell.child_spawn_us`). What each table would then do was
 not followed; this change makes it impossible instead.
 
 ## What Changes
@@ -20,8 +21,11 @@ not followed; this change makes it impossible instead.
   parent ends, which cannot be refused. Cells are not moved in the tree
   once only those are left.
 
-A suspended cell cannot resume in that kernel either. Its snapshot can be
-loaded in a new one.
+A suspended cell cannot resume in that kernel either. It stays suspended,
+and its snapshot can be loaded in a new one. So a cell that makes children
+without pause can still stop its VM from making more, until it restarts:
+this change turns a possible mix-up between cells into a refusal, and does
+not limit the rate.
 
 ## Out of scope
 
