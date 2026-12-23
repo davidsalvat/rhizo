@@ -487,7 +487,7 @@ pub(crate) fn recvmsg_rights<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S:
         && put(cx, msg + 48, &msg_flags.to_le_bytes()) == 0;
     if !ok {
         for f in fds {
-            let _ = cx.fs.close(f);
+            crate::files::close(cx, f.into()); // and what it counted for
         }
         return Some(if n < 0 { n } else { -EFAULT });
     }
