@@ -104,12 +104,12 @@ struct Entry {
 
 impl Entry {
     /// The host cell a loaded cell, not yet resumed, waits for as its
-    /// parent.
+    /// parent, if its placement names one.
     fn waits_for(&self) -> Option<u32> {
         let pending = self.pending.as_ref()?;
         let suspended = matches!(self.place, Place::Suspended(_));
         let placement = pending.placement.as_ref().filter(|_| suspended)?;
-        Some(placement.parent)
+        (placement.parent != 0).then_some(placement.parent)
     }
 }
 
@@ -1095,7 +1095,8 @@ impl Server {
                 self.node_of(*cell)?;
             }
         }
-        if !placement.is_root() && !template {
+        // One to be a root waits for no cell, whatever else it is given.
+        if placement.parent != 0 && !template {
             self.may_wait(placement.parent, size, cap::HOST)?;
         }
         let size = usize::try_from(size).unwrap_or(usize::MAX);

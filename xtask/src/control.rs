@@ -4540,6 +4540,14 @@ fn waiting_loads(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<Stri
         ok(&["resume", &holds.to_string()])?;
         thread::sleep(Duration::from_millis(50));
     };
+    // One to be a root with an egress of its own waits for no parent: it
+    // stays as other cells end, below.
+    let alone = cell_in(&ok(&[
+        "load",
+        &small.to_string_lossy(),
+        "--egress",
+        "full",
+    ])?)?;
     let mut next = 300;
     let mut load = |stream: &mut UnixStream, parent: u32, size: u64, from: &std::fs::File| {
         next += 1;
@@ -4640,6 +4648,15 @@ fn waiting_loads(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<Stri
         }
         thread::sleep(Duration::from_millis(50));
     }
+
+    let out = ok(&["ps"])?;
+    if !suspended(&out, alone) {
+        return Err(format!(
+            "loaded cell {alone} ended though it waits for no parent: {out}"
+        ));
+    }
+    ok(&["resume", &alone.to_string()])?;
+    ok(&["kill", &alone.to_string()])?;
 
     // Load, start a child, load under the child: the room is the same.
     let top = run(&["--mem", "8M", "--cells", "4"])?;

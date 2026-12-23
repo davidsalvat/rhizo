@@ -36,6 +36,11 @@ each load. For each waiting row only, the kernel walks up from its parent to
 the first cell of `P`'s own chain, and adds it there and above. A resume, a kill or the end of the entry gives the room back
 because the entry no longer waits.
 
+**A cell loaded to be a root**, with or without an egress or limits of its
+own, waits for no cell. Only the operator may load one, and as with any root
+of theirs nothing bounds how many: it is not counted, and no cell's end ends
+it.
+
 **A template** loaded under a parent joins the tree at once and is charged
 as a child: nothing changes for it.
 
