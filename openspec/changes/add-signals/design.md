@@ -882,9 +882,11 @@ Task 3.2 (control protocol version 10, reserved by the coordinator):
   keeps at most 31 standard signals and drops real-time ones. A
   real-time signal to a suspended cell is in neither list of the reply,
   as it would be dropped for a cell's own.
-- `SIGKILL` needs no record: the host ends a live target as soon as the
-  notice is posted, before anything is allocated for it, so it gets
-  through to a cell at its limit or with no record of signals.
+- `SIGKILL` needs no record: `post_notice` ends a live target as soon as
+  the notice is posted, before anything is allocated for it, so it gets
+  through to a cell at its limit or with no record of signals. This
+  holds for every notice, a `SIGKILL` from another cell (`kill`,
+  `pidfd_send_signal`) as well as the host's.
   `SIGKILL` to a suspended cell ends it in the control kernel at once,
   as `rhizo kill` does.
 - A cell loaded and never resumed has no kernel number to hold a signal
@@ -914,3 +916,11 @@ Task 3.2 (control protocol version 10, reserved by the coordinator):
 - The cells that write the protocol's frames by hand (`asker`,
   `rhizo_mod.h`, `rhizo_module.py`) write version 10, as the kernel
   endpoint takes only the current version.
+- `rhizo attach` reads the keys only when its standard input is a
+  terminal. It clears `ICANON`, `ECHO` and `ISIG`, so Ctrl-C, Ctrl-\ and
+  Ctrl-] arrive as bytes and output is printed as before. A thread reads
+  them: Ctrl-C and Ctrl-\ each send `Request::Signal` with the group bit
+  on a connection of their own, and Ctrl-] puts the terminal back and
+  exits, leaving the cell running. The terminal is also put back when
+  `attach` returns, however it ends. Any other key does nothing. The end
+  names the signal (`killed by signal 2 (SIGINT)`).
