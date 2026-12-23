@@ -203,38 +203,45 @@ stopped cell in each. That is up to one table per stopped cell, each of
 a domain's room, unless cells move between tables, and moving is what
 this change removes.
 
-What is kept instead:
+What is kept instead (decided by the coordinator: seal, count, reserve,
+mark), with one rule on walks that meet:
 
-- **Sealed, then counted, then marked.** A walk larger than its peek
-  (below) first *seals* its top. That is D1's refusals without stopping
-  anything: no child, copy, module or move in or out, and no change of
-  limits, egress or CPU set. Its cells keep running. It then counts the
-  live cells of its subtree with the cursor, in parts of up to 5 ms.
-  Cursor steps are cheap (no cell is acted on), so that is about 30,000
-  nodes a part: 3 parts for 65,000 cells, 9 at the bound. It skips the
-  subtrees of walks already open inside it. Then it reserves a table
-  with that count as its room, and only then marks. A sealed subtree
-  gains no cell, so the count can only be too high, never too low.
-- **Only outermost walks own a table.** A cell is filed in the table of
-  the outermost closing walk above it that has one.
-  - A kill inside a suspend has no table: the cells under it, stopped
-    before or after it opened, are in the suspend's table, and it takes
-    them from there by key.
-  - The end walk a suspend opens on a dead node needs none either:
-    everything under that node is already suspended (D2).
-- **Tables are handed up, never moved.** A walk from above seals, counts
-  and marks over walks already open inside it, and counts none of their
-  cells. When one of those inner walks ends, it does not put its cells
-  back: it hands its table, cells in it, to the walk above. That walk
-  then holds both tables until it ends. The same holds when the walk
-  above is still counting.
-- **So each live cell is in the room of exactly one table.** A table's
-  puts are at most its covered cells, because a cell gets one place per
-  table and a borrowed cell gets the same place back. That is at most
-  its room. The `debug_assert` and its release fallback stay as below.
-- A lookup probes the tables of the outermost walk above the cell and
-  the tables handed to it: one or a few, never more than the open walks
-  on the cell's chain, which is at most 16.
+- **Sealed at once.** A walk larger than its peek (below) first *seals*
+  its top. That is D1's refusals without stopping anything: no child,
+  copy, module or move in or out, and no change of limits, egress or
+  CPU set. Its cells keep running. A cell that ends under a seal leaves
+  a dead node.
+- **It waits, sealed, for the walks open inside it to end (D5).** Only
+  then does it count, so it never counts around another walk's cells.
+- **Counted, reserved, marked.** It counts the live cells of its subtree
+  with the cursor, in parts of up to 5 ms. Cursor steps are cheap, so
+  that is about 30,000 nodes a part: 3 parts for 65,000 cells, 9 at the
+  bound. Nothing opens inside a sealed walk while it counts (D5). It
+  then reserves a table with that count as its room, and only then
+  marks. A sealed subtree gains no cell, so the count can only be too
+  high, never too low.
+- **Only the outermost marked walk above a cell owns its table.** Below
+  a marked walk, the only walks that may open are a kill inside a
+  suspend, and the end walk a suspend opens on a dead node it reached
+  (D5). Neither owns a table.
+  - The kill takes the cells under it from the suspend's table by key,
+    whether they stopped before it opened or after.
+  - The end walk finds everything under its node already suspended
+    (D2): none of it is in a table.
+- **So every cell under a mark has exactly one table, which counted
+  it.** An unknown key at the pick goes to the outermost marked walk
+  above it. That walk counted the cell, because the cell was live in its
+  sealed subtree when no other walk was open there. A known key goes
+  back to its own place. Rooms never overlap: two table owners are
+  disjoint, and an outer walk counts only after the inner ones ended and
+  freed their tables. The puts of a table are at most its room.
+- **A lookup probes one table.** The pick's lookup up the tree (at most
+  16 parents) meets the outermost marked top, and that walk's table is
+  the only one the cell can be in.
+- **The cost of waiting sealed.** The cells of an outer walk keep running
+  until the walks inside it end and it has counted. Before, the outer
+  mark stopped them at once. Those inner walks are themselves bounded
+  in parts.
 
 **The table.** Three arrays, reserved together, never grown:
 
@@ -285,8 +292,7 @@ cell's input more times than the table has room for.
   takes it out.
 - The suspend's cursor moves past the killed subtree (D5). At its end,
   it puts back only the full places whose `walk` is its own. The places
-  the kill emptied are skipped. With a walk above, it hands its table up
-  instead.
+  the kill emptied are skipped.
 - No live cell is promoted out of a table. A kill promotes nothing. The
   only end walk inside a suspend runs on a dead node the suspend has
   reached (D2). Everything under it is already suspended, so none of it
@@ -301,6 +307,27 @@ Tests:
   keep exiting above 600 children, beside one suspend held open, puts
   more identifiers than twice any table's room. No stopped cell ever
   runs, and every table is freed at the end.
+
+**A model of the bookkeeping (asked by the coordinator).** A scratch
+Python model, run before this design was written down, of a random tree
+in one domain. Its random events are: open (kill, suspend, or an end on
+a cell's exit), seal, wait, count by parts, mark, the pick stopping a
+cell, sleep, wake, borrow and give back, fork, exit, the walk's parts,
+put back and end. It checks at every step that each put has a place
+within its table's room, that no cell under a mark is ever left to run,
+that a borrowed cell keeps its place, that a counting or marked walk
+keeps its top, and that no stopped cell is left once every walk has
+ended.
+- **Result:** 300 runs of 4,000 events, no failure. It found two holes
+  along the way, both now in D5: two kills of the same cell inside a
+  suspend, and a walk inside a walk that did not wait for the walks
+  inside it.
+- **As a check of the model itself,** the previous rule (count around
+  the inner walks, without waiting) fails in all of 200 runs.
+- In the model a kill under a walk still counting is refused and tried
+  again later, which is what waiting for the mark comes to.
+- Task 2.1 makes it a host property test, with `proptest` over the same
+  events.
 
 **Why not a plain list by place (asked by the coordinator).** No index
 and no probing would need the pick to learn a cell's place from its
@@ -358,9 +385,11 @@ slice and a counter would record it. It never panics.
 the run queue are reserved as cells take memory: first checked with
 `cells_may_take`, or with `memory::set_aside` once #518 is in. They never
 take from the kernel's reserve (8 MiB).
-- Each live cell is in the room of at most one table, whatever the
-  number of walks, so the total is at most 68 bytes a cell (44 for the
-  table, 24 in the run queue).
+- Rooms never overlap (above): each live cell is counted in the room of
+  at most one table, whatever the number of walks. So the total is at
+  most 68 bytes a cell (44 for the table, 24 in the run queue). A count
+  can be high, by the cells that end after it, but never by more than
+  the cells it saw.
 - The most cells that fit in the kernel's 4 GiB VM, at about 28.5 KiB a
   cell (`density.cell_bytes`), is about 147,000. So all tables together
   come to at most about 9.5 MiB there.
@@ -453,9 +482,9 @@ handle descriptor. Its last parts:
 
 1. clear the mark;
 2. put back the cells of `kept`;
-3. put back the cells of the full places of its tables whose `walk` is
+3. put back the cells of the full places of its table whose `walk` is
    its own, in parts of 512, into the room reserved in the host CPU's
-   run queue (or hand its tables up to a walk above, D3). Nothing is allocated, and the scheduler
+   run queue, then free the table. Nothing is allocated, and the scheduler
    balances them out to the other CPUs as usual.
 
 The order is that one so that a cell put back is not stopped again.
@@ -469,9 +498,18 @@ given up and lists them.
 
 ## D5. Walks that meet (decided by the coordinator: no taking over)
 
-**One rule.** A walk marks its top at once. If walks are already open
-inside its subtree, its cursor waits for all of them to end, and only
-then starts. A waiting walk takes no turn.
+**One rule.** A walk seals its top at once (D3). If walks are already
+open inside its subtree, it waits, sealed, for all of them to end. Only
+then does it count, reserve and mark (D3), and its cursor starts. A
+waiting walk takes no turn. (Before the tables, it marked at once and
+waited marked. The coordinator's review of the tables showed that an
+outer walk cannot count around inner walks and stay within its room.)
+
+**Inside a sealed subtree that is still counting,** nothing opens:
+
+- a kill waits for that walk's mark, then opens as a kill inside it;
+- a suspend is refused as busy;
+- a cell ending there leaves a dead node and opens no walk.
 
 **Inside a closing subtree,** only two walks may open:
 
@@ -480,21 +518,32 @@ then starts. A waiting walk takes no turn.
 
 Anything else is refused as busy:
 
-- a kill, suspend or end inside a kill or end walk;
-- a suspend inside a suspend.
+- a suspend inside a kill, an end or a suspend;
+- a second kill of a cell already being killed inside a suspend.
+
+A kill inside a kill or an end walk is answered when that walk ends,
+with every cell of its subtree ended. A kill is never refused.
+
+**How many walks, and what the pick pays.** Walks that own a table are
+disjoint subtrees. A domain may have any number of them, plus kills
+inside suspends, plus walks waiting sealed. The pick finds a cell's
+domain in `Shared::closing`, kept sorted by domain with a count of open
+walks, by a binary search. Then it pays the lookup up the tree (at most
+16 parents) and one probe of one table. So its worst case does not grow
+with the number of walks open.
 
 A cell ending inside a closing subtree opens no walk: its node becomes
 dead (D1).
 
 **From above, kill or suspend.**
 
-- Everything below stops at the outer mark, and no new walk opens below
-  it.
-- The inner walks end by themselves, each with its usual answer.
-- Cells an inner suspend puts back are stopped again by the outer mark.
-- The outer walk then finds those cells ended or suspended. Nothing
-  passes from one walk to another, and the work lost is bounded by what
-  was already going on.
+- The outer seal refuses growth at once, and no new walk opens below it
+  but a kill, which waits for the outer mark.
+- The inner walks end by themselves, each with its usual answer, and
+  free their tables.
+- The outer walk then counts what is left (cells an inner suspend put
+  back included), marks, and finds those cells ended, suspended or
+  live. Nothing passes from one walk to another.
 - A kill from above still wins in the result: once it has run, nothing
   of the subtree is left.
 
