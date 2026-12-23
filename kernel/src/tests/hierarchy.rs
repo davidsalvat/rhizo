@@ -13,6 +13,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_reserved_root_keeps_its_memory),
     ktest_case!(a_reserved_root_copies_file_pages),
     ktest_case!(kernel_endpoint_requests),
+    ktest_case!(endless_requests_do_not_hold_the_host),
     ktest_case!(children_from_inside),
     ktest_case!(a_revoked_handle_reaches_no_other_cell),
     ktest_case!(fork_bomb_from_inside),
@@ -369,6 +370,35 @@ fn asks() {
         ended(&host, denied),
         (Ending::Exit(0), "kernel 0\nchannel 13\nspawn 13\n".into())
     );
+    assert!(host.tree().is_empty());
+}
+
+/// Cells that ask the kernel without end, on every other CPU, hold neither
+/// the host, which still ends its run on time and kills them, nor a cell of
+/// another domain that asks once.
+fn endless_requests_do_not_hold_the_host() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let ask = |host: &mut Host, role: &[u8]| {
+        let id = spawn(host, "asker", &[role]);
+        host.grant_kernel(id, kernel::ALL).expect("kernel endpoint");
+        id
+    };
+    let floods: Vec<u32> = (0..crate::smp::count().max(2) - 1)
+        .map(|_| ask(&mut host, b"flood"))
+        .collect();
+    host.run_until(crate::cell::now_ns() + 50_000_000, |_| false);
+    let one = ask(&mut host, b"basics");
+    let limit = crate::cell::now_ns() + 5_000_000_000;
+    host.run_until(limit, |h| h.finished(one).is_some());
+    assert_eq!(
+        host.finished(one).map(|f| f.ending),
+        Some(Ending::Exit(0)),
+        "answered among them"
+    );
+    for id in floods {
+        assert!(host.kill(id));
+    }
     assert!(host.tree().is_empty());
 }
 

@@ -671,3 +671,30 @@ fn broken_pipes_raise_sigpipe() {
     );
     assert_ne!(pending(&w), 0);
 }
+
+/// A connection through the card that is still closing counts as one of its
+/// cell's sockets, and gives way to those the cell opens.
+#[test]
+fn closing_connections_make_room_for_sockets() {
+    let mut w = World::new(Arch::Aarch64);
+    let mut link = rhizo_hal::testing::QueueLink::default();
+    let config = rhizo_net::WireConfig::Static {
+        addr: [10, 0, 0, 2],
+        prefix: 24,
+        gateway: None,
+    };
+    w.net.attach(&mut link, config, 0, 7);
+    w.net.set_egress(w.cell.id, rhizo_cap::Egress::Full);
+    w.fs.set_limits(64, 1);
+    w.poke(ADDR, &sin([10, 0, 0, 1], 80));
+    // The card is never polled, so none of them is ever done.
+    for _ in 0..300 {
+        let s = w.call(SOCKET, &[2, 1 | O_NONBLOCK, 0]).0;
+        assert!(s >= 0, "{s}");
+        assert!(!w.net.wire_busy(), "the last one made room");
+        let connected = w.call(CONNECT, &[s as u64, ADDR, 16]).0;
+        assert_eq!(connected, -115, "EINPROGRESS");
+        assert_eq!(w.call(SOCKET, &[2, 1, 0]).0, -23, "ENFILE: one is open");
+        assert_eq!(w.call(CLOSE, &[s as u64]).0, 0);
+    }
+}
