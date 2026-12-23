@@ -25,7 +25,13 @@ impl Host {
             self.expire_approvals(now);
         }
         let _p = cost::scope(Part::Net);
-        let (delay, addr) = with_net(|net| (crate::wire::poll(net, now), net.wire_addr()));
+        let (delay, addr) = with_net(|net| {
+            // What the kernel's own calls looked at since the last poll:
+            // no cell waits for it, and a transfer that waits for bytes
+            // looks thousands of times a second.
+            net.end_call(|| None);
+            (crate::wire::poll(net, now), net.wire_addr())
+        });
         // As often as the wire needs, but not more than once per period,
         // and at least every millisecond for frames nobody waits for yet.
         self.wire_due = now + delay.unwrap_or(u64::MAX).clamp(WIRE_PERIOD_NS, 1_000_000);

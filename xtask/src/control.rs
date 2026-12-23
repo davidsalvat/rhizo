@@ -3004,9 +3004,8 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 rhizo,
                 &state,
                 &mut stream,
-                id(&agent),
-                id(&search),
-                id(&other),
+                [id(&agent), id(&search), id(&other)],
+                &free_mib,
             )?;
             let wide = Request::Run(Run {
                 image: b"idle".to_vec(),
@@ -4431,14 +4430,14 @@ fn send_with(stream: &UnixStream, bytes: &[u8], fd: std::os::fd::RawFd) -> Resul
 /// `child` is saved to a file the client passes, while the address it names
 /// gets no connection; loaded back under `root`, where it can be listed and
 /// killed before it resumes, but not by a client scoped to `other`; and a
-/// load given one byte a second ends as stalled.
+/// load given one byte a second ends as stalled, and leaves the kernel's
+/// memory as it was.
 fn scoped_transfers(
     rhizo: &Path,
     state: &Path,
     stream: &mut UnixStream,
-    root: u32,
-    child: u32,
-    other: u32,
+    [root, child, other]: [u32; 3],
+    free_mib: &dyn Fn() -> Result<f64>,
 ) -> Result {
     use std::os::fd::AsRawFd;
     let mut next = 100;
@@ -4571,17 +4570,22 @@ fn scoped_transfers(
             thread::sleep(Duration::from_secs(1));
         }
     });
-    let t0 = Instant::now();
+    let (before, t0) = (free_mib()?, Instant::now());
     let slow = call(stream, &load(1 << 20), Some(from.as_raw_fd()))?;
     drop(from);
     let _ = fed.join();
-    match slow {
-        Err(why) if why.contains("stalled") && t0.elapsed() < Duration::from_secs(20) => Ok(()),
-        got => fail(
+    let took = t0.elapsed();
+    if !matches!(&slow, Err(why) if why.contains("stalled")) || took > Duration::from_secs(20) {
+        return fail(
             "a load of a byte a second ends as stalled within 20 s",
-            format!("{got:?} after {:?}", t0.elapsed()),
-        ),
+            format!("{slow:?} after {took:?}"),
+        );
     }
+    let kept = before - free_mib()?;
+    if kept > 0.25 {
+        return fail("a stalled load keeps memory", format!("{kept:.1} MiB"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
