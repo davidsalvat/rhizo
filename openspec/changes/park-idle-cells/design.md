@@ -292,6 +292,10 @@ host an EPT fault and a zeroed page (a 4 KiB one on Firecracker).
     each beat. Now a heartbeat costs no wake-up, and a machine with
     nothing to do gets one more in all, after the last frame freed. A
     report comes at most about 5 s after the frames were freed;
+  - one CPU answers for a period: the first to ask arms its timer, and
+    the others keep their own wakes, so CPUs that nothing wakes do not
+    each wake for a report already made. Limit: if that CPU stays busy,
+    the report waits until any CPU looks;
   - a VM with nothing freed never wakes for it (no timer), and one
     without the device pays one load.
 

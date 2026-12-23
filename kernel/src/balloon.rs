@@ -47,9 +47,10 @@ static QUIET_UNTIL: AtomicU64 = AtomicU64::new(NONE);
 const NONE: u64 = u64::MAX;
 const DUE: u64 = u64::MAX - 1;
 
-/// How soon an idle CPU looks again at a report due while another CPU
-/// reports.
-const BUSY_NS: u64 = 1_000_000;
+/// The CPU whose timer answers for the current period ([`idle`]), or
+/// [`NOBODY`].
+static ARMED: AtomicUsize = AtomicUsize::new(NOBODY);
+const NOBODY: usize = usize::MAX;
 
 /// The longest look of [`idle`] with the device, and the longest report of
 /// [`report_if_due`], in nanoseconds.
@@ -113,21 +114,25 @@ pub fn report_if_due() {
     }
 }
 
-/// A CPU is about to idle until `wake` (`None`: until woken), at `now`:
-/// returns when it wakes at the latest (task 2.7 of `park-idle-cells`).
-/// With a block freed since the last period, the period starts and ends
-/// [`QUIET_NS`] later. At the first look after that, the blocks free over the whole of it are
-/// reported, whatever was freed meanwhile (a block freed again is left
-/// out: being reused), one report of at most [`REPORT_MAX`] blocks per
-/// look, the CPU looking for work between two; the next period starts
-/// once none is left. Memory freed just before the VM goes quiet is given
-/// back, and a cell freeing a page now and then holds back only the
-/// blocks it frees. The report is not punctual: a CPU woken for something
-/// else within [`SLACK_NS`] of the period's end looks then, and only one
-/// that nothing wakes so soon sets its timer for it, once a period, so
-/// the idle loop adds at most one wake-up after the last frame freed.
-/// Called outside every lock.
-pub fn idle(wake: Option<u64>, now: impl FnOnce() -> u64) -> Option<u64> {
+/// CPU `cpu` is about to idle until `wake` (`None`: until woken), at
+/// `now`: returns when it wakes at the latest (task 2.7 of
+/// `park-idle-cells`). With a block freed since the last period, a period
+/// starts and ends [`QUIET_NS`] later. At the first look after that, the
+/// blocks free over the whole of it are reported, whatever was freed
+/// meanwhile (a block freed again is left out: being reused), one report
+/// of at most [`REPORT_MAX`] blocks per look, the CPU looking for work
+/// between two; the next period starts once none is left. Memory freed
+/// just before the VM goes quiet is given back, and a cell freeing a page
+/// now and then holds back only the blocks it frees.
+///
+/// The report is not punctual: a CPU woken for something else within
+/// [`SLACK_NS`] of the period's end looks then. Only the first CPU to ask
+/// in a period answers for it: its timer, if nothing wakes it sooner, for
+/// the end of the slack, the others' wakes unchanged. So the idle loop
+/// adds at most one wake-up after the last frame freed. Limit: if that
+/// CPU stays busy, the report waits until any CPU looks. Called outside
+/// every lock.
+pub fn idle(wake: Option<u64>, cpu: usize, now: impl FnOnce() -> u64) -> Option<u64> {
     if !PRESENT.load(Ordering::Relaxed) {
         return wake;
     }
@@ -136,8 +141,8 @@ pub fn idle(wake: Option<u64>, now: impl FnOnce() -> u64) -> Option<u64> {
     if until == DUE || until != NONE && now >= until {
         QUIET_UNTIL.store(DUE, Ordering::Relaxed);
         if REPORTING.swap(true, Ordering::Acquire) {
-            // Another CPU reports: still due, looked at again soon.
-            return Some(wake.map_or(now + BUSY_NS, |w| w.min(now + BUSY_NS)));
+            // Another CPU reports: still due, for its next look.
+            return wake;
         }
         let t0 = crate::cell::now_ns();
         let sent = send(true);
@@ -154,6 +159,7 @@ pub fn idle(wake: Option<u64>, now: impl FnOnce() -> u64) -> Option<u64> {
         }
         until = NONE;
         QUIET_UNTIL.store(NONE, Ordering::Relaxed);
+        ARMED.store(NOBODY, Ordering::Relaxed);
     }
     if until == NONE {
         let started = memory::with_frames(|f| {
@@ -168,6 +174,13 @@ pub fn idle(wake: Option<u64>, now: impl FnOnce() -> u64) -> Option<u64> {
         }
         until = now.saturating_add(QUIET_NS);
         QUIET_UNTIL.store(until, Ordering::Relaxed);
+    }
+    // One CPU answers for the period: the first to arm its timer for it.
+    let armed = ARMED
+        .compare_exchange(NOBODY, cpu, Ordering::Relaxed, Ordering::Relaxed)
+        .unwrap_or_else(|by| by);
+    if armed != NOBODY && armed != cpu {
+        return wake;
     }
     let late = until.saturating_add(SLACK_NS);
     Some(wake.map_or(late, |w| w.min(late)))

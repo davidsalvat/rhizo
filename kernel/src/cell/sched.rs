@@ -332,7 +332,7 @@ pub(super) fn wait(wake: Option<u64>) {
     let _p = cost::scope(Part::Idle);
     // Memory freed before the VM goes quiet is reported a second later
     // (design D8 of `park-idle-cells`).
-    match crate::balloon::idle(wake, now_ns) {
+    match crate::balloon::idle(wake, crate::arch::cpu::index(), now_ns) {
         Some(at) => idle_until(at),
         None => {
             irq::stop_tick();
