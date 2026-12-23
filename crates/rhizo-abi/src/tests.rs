@@ -1193,6 +1193,54 @@ fn directories_names_and_metadata() {
     );
 }
 
+/// `openat` with `O_CREAT` where a directory is, or with a slash after the
+/// name, makes and opens nothing. The answers are Linux's (6.18), from a C
+/// program with these paths and flags.
+#[test]
+fn openat_creates_no_directory() {
+    const EISDIR: i64 = 21;
+    const CREAT: u64 = 0x40;
+    const EXCL: u64 = 0x80;
+    const DIRECTORY: u64 = 0x4000;
+    const PATH: u64 = 0x20_0000;
+    let mut w = World::new(Arch::Aarch64);
+    w.fs.put_file(b"/d/f", b"kept").unwrap();
+    let mut open = |path: &str, flags| {
+        let p = name(&mut w, path);
+        let got = w.call(OPENAT, &[AT_FDCWD, p, flags]).0;
+        if got >= 0 {
+            assert_eq!(w.call(CLOSE, &[got as u64]).0, 0);
+        }
+        got.min(0)
+    };
+    for (path, create, exclusive) in [
+        ("d", -EISDIR, -EEXIST),
+        ("d/", -EISDIR, -EISDIR),
+        ("d/.", -EISDIR, -EEXIST),
+        (".", -EISDIR, -EEXIST),
+        ("..", -EISDIR, -EEXIST),
+        ("/", -EISDIR, -EEXIST),
+        ("d/f", 0, -EEXIST),
+        ("d/f/", -EISDIR, -EISDIR),
+        ("d/new/", -EISDIR, -EISDIR),
+        ("no/x", -ENOENT, -ENOENT),
+        ("no/x/", -ENOENT, -ENOENT),
+    ] {
+        assert_eq!(open(path, CREAT), create, "{path}");
+        assert_eq!(open(path, CREAT | 2), create, "{path}, to write");
+        assert_eq!(open(path, CREAT | EXCL), exclusive, "{path}, new");
+        assert_eq!(
+            open(path, CREAT | DIRECTORY),
+            -EINVAL,
+            "{path}, O_DIRECTORY"
+        );
+    }
+    // `O_PATH` leaves the flags that make a file out.
+    assert_eq!(open("d", PATH | CREAT | EXCL | DIRECTORY), 0);
+    assert_eq!(open("d/new", PATH | CREAT), -ENOENT);
+    assert_eq!(open("d", 0), 0);
+}
+
 /// Entries `getdents64` could not hand over (`EFAULT`) are in the next
 /// answer.
 #[test]

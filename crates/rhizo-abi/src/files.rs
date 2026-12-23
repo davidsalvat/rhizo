@@ -381,7 +381,15 @@ pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Service
     addr: u64,
     flags: u64,
 ) -> i64 {
+    // As on Linux, `O_PATH` makes and empties nothing.
+    let flags = match flags & O_PATH {
+        0 => flags,
+        _ => flags & !(O_CREAT | O_EXCL | O_TRUNC),
+    };
     let mut run = || -> Result<i64, i64> {
+        if flags & O_CREAT != 0 && flags & arch.o_directory() != 0 {
+            return Err(-EINVAL);
+        }
         let dir = dirfd(dir)?;
         let name = path(cx, addr)?;
         let access = flags & O_ACCMODE;
