@@ -295,6 +295,60 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// What decoding takes besides twice the section's bytes, each on the high
+/// side ([`decode_room`]): a handle with its label; a message, the queue it
+/// is counted in included; a session with its label; and a message waiting
+/// on one, its place in the queue included.
+const HANDLE_ROOM: usize = 192;
+const MESSAGE_ROOM: usize = 96;
+const SESSION_ROOM: usize = 320;
+const QUEUED_ROOM: usize = 128;
+
+/// The bytes [`decode`] takes at most in memory for `b`. One walk that
+/// allocates nothing; of a damaged section, what decoding takes before it
+/// finds the damage.
+pub(crate) fn decode_room(b: &[u8]) -> u64 {
+    let mut room = 2 * b.len();
+    let mut walk = || -> Option<()> {
+        let mut r = Reader(b);
+        let handles = r.u32()? as usize;
+        if handles > (HANDLES_MAX + CHANNELS_MAX) as usize {
+            return None;
+        }
+        room += handles * HANDLE_ROOM;
+        for _ in 0..handles {
+            let label = r.take(RECORD)?[3] as usize;
+            r.take(label)?;
+        }
+        let n = r.u32()? as usize;
+        if n > r.0.len() / 8 || n > handles * QUEUE_MESSAGES_MAX as usize {
+            return None;
+        }
+        room += n * MESSAGE_ROOM;
+        for _ in 0..n {
+            r.u32()?; // link
+            let len = r.u32()? as usize;
+            r.take(len)?;
+        }
+        let n = r.u32()? as usize;
+        if n > DESCRIPTORS_MAX as usize {
+            return None;
+        }
+        room += n * SESSION_ROOM;
+        for _ in 0..n {
+            let label = r.u8()? as usize;
+            r.take(SESSION - 9)?;
+            let (tokens, pages) = (r.u32()? as usize, r.u32()? as usize);
+            r.take(label + 4 * tokens + 8 * pages)?;
+        }
+        let n = r.u32()? as usize;
+        room += n.min(r.0.len() / QUEUED) * QUEUED_ROOM;
+        None
+    };
+    walk();
+    room as u64
+}
+
 /// Decodes a section's contents (without its length) for a snapshot whose
 /// socket records are `sockets`, whose files hold `mounts` live mount
 /// points and whose page records are at the addresses `page` accepts;
@@ -369,8 +423,9 @@ pub(crate) fn decode(
         });
     }
     let n = r.u32()? as usize;
-    // Each message takes at least its eight bytes of header.
-    if n > r.0.len() / 8 {
+    // Each message takes at least its eight bytes of header, and waits on
+    // an endpoint, on which few do.
+    if n > r.0.len() / 8 || n > handles.len() * QUEUE_MESSAGES_MAX as usize {
         return None;
     }
     let mut messages: Vec<(u32, Vec<u8>)> = Vec::with_capacity(n);
@@ -402,6 +457,7 @@ pub(crate) fn decode(
         if n == 0 || n > DESCRIPTORS_MAX as usize {
             return None;
         }
+        sessions.reserve_exact(n.min(r.0.len() / SESSION));
         for _ in 0..n {
             let label_len = r.u8()? as usize;
             let socket = r.u32()?;
@@ -422,8 +478,9 @@ pub(crate) fn decode(
             if !first || (record.family, record.ty) != (Family::Unix, Type::SeqPacket) {
                 return None;
             }
-            let tokens = (0..tokens).map(|_| r.u32()).collect::<Option<Vec<_>>>()?;
-            let kv = (0..pages).map(|_| r.u64()).collect::<Option<Vec<_>>>()?;
+            // Exactly: they are within the bytes left.
+            let tokens: Vec<_> = (0..tokens).map(|_| r.u32().unwrap_or(0)).collect();
+            let kv: Vec<_> = (0..pages).map(|_| r.u64().unwrap_or(0)).collect();
             if !kv.windows(2).all(|w| w[0] < w[1]) || !kv.iter().all(|&v| page(v)) {
                 return None;
             }

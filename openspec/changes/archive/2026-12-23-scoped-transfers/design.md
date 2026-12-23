@@ -34,6 +34,11 @@
   any other request, are refused `Invalid` with a text that says so. No
   more than one waits at a time, so that a client cannot fill the relay's
   table.
+  **As built:** a descriptor waits for the client's next transfer request,
+  whatever comes between them, and a second one while one waits ends the
+  connection. A stream socket gives no message boundaries, so the relay
+  cannot tell which request a descriptor came with; the bound of one is
+  what matters, and it holds.
 - Each transfer copies in a thread of its own, so other requests of the
   client go on.
 - **A `load` whose descriptor ends early.** If the descriptor gives its end
@@ -123,6 +128,11 @@ a secret of the transfer and is never written.
 - `inside` answers for such an entry from that parent: inside when the
   parent is. `list`, `resume`, `save`, `kill` and `output` follow.
 - A cell loaded as a root by the operator stays outside every subtree.
+- A resume whose placement is refused leaves the cell suspended, waiting
+  for the same parent, and so inside where it was; its bindings are
+  dropped, as a refused binding drops them. If the cell cannot be
+  suspended again (no memory for it), it is ended: it would run as a root,
+  outside its parent's limits and policies.
 - If the parent ended meanwhile, the entry is outside, and `resume` fails
   as it does today for the operator.
 

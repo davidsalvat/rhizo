@@ -1460,9 +1460,7 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
     if mapped.is_err() {
         return -ENOMEM;
     }
-    if !fixed
-        || (addr >= MMAP_BASE && addr + len > cell.mmap_next && addr + len <= rhizo_cell::KV_BASE)
-    {
+    if !fixed || (addr + len > cell.mmap_next && addr + len <= rhizo_cell::KV_BASE) {
         cell.mmap_next = addr + len;
     }
     addr as i64

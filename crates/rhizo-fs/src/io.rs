@@ -92,7 +92,7 @@ impl Tables {
     }
 
     /// Whether `n` descriptors are free.
-    fn fds_free(&self, n: usize) -> bool {
+    pub(crate) fn fds_free(&self, n: usize) -> bool {
         (0..self.fd_limit)
             .filter(|&i| self.fds.get(i).is_none_or(Option::is_none))
             .take(n)
@@ -621,6 +621,17 @@ impl Tables {
             && let Some(e) = list.iter_mut().find(|e| e.fd == fd)
         {
             e.events &= keep;
+        }
+        Ok(())
+    }
+
+    /// Moves the first `n` entries of `epfd` behind the others, so that the
+    /// next wait looks at those first.
+    pub fn epoll_rotate(&mut self, epfd: Fd, n: usize) -> Result<()> {
+        let i = self.epoll_of(epfd)?;
+        if let Object::Epoll(list) = self.object_mut(i) {
+            let n = n.min(list.len());
+            list.rotate_left(n);
         }
         Ok(())
     }
