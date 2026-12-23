@@ -150,9 +150,10 @@ impl Frames for KernelFrames {
     /// Short of frames, the images kept loaded go first (design D4 of
     /// `add-image-cache`).
     fn alloc(&mut self) -> Option<u64> {
-        ImageFrames
-            .alloc()
-            .or_else(|| drop_images().then(|| ImageFrames.alloc()).flatten())
+        ImageFrames.alloc().or_else(|| {
+            drop_images();
+            ImageFrames.alloc()
+        })
     }
 
     /// Without dropping images: whoever asks for 2 MiB falls back to

@@ -49,7 +49,10 @@ impl<A: Frames> FilePages<DirectMap, A> for KernelPages {
             })
         };
         let shared = match share() {
-            Share::OutOfMemory if drop_images() => share(),
+            Share::OutOfMemory => {
+                drop_images();
+                share()
+            }
             shared => shared,
         };
         match shared {
