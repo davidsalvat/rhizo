@@ -15,9 +15,15 @@
 
 use crate::limits::{CHAIN_MAX, CHANNELS_MAX, DEPTH_MAX, HANDLES_MAX};
 use crate::tree::{After, Shape};
-use crate::{Actor, Change, Channels, Egress, Error, HOST, Label, Tree, put, reserve, take, under};
+use crate::{Actor, Change, Channels, Error, HOST, Label, Tree, put, reserve, take, under};
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+mod exposure;
+#[cfg(test)]
+pub(crate) mod oracle;
+
+pub use exposure::CHECK_WORK_MAX;
 
 /// What a handle allows on its object (design D9). Each kind of object has
 /// its own rights; a grant holds a subset of its kind's.
@@ -198,10 +204,6 @@ const NIL: u32 = u32::MAX;
 /// instead of shifted per grant ([`Grants::remove_tree`]).
 const BATCH: usize = 8;
 
-/// The cells a walk of the exposure check keeps in a sorted array before
-/// it takes one mark per node instead (design D9 of `park-idle-cells`).
-const FEW: usize = 64;
-
 /// One handle: `{object, rights, holder, grantor, parent grant}` (design
 /// D9), with its place in the derivation forest. Everything a snapshot
 /// records of a handle (kind, rights, label, terms) is plain data here.
@@ -285,7 +287,46 @@ pub struct Grants {
     by_holder: Vec<(u32, u32)>,
     by_object: Vec<(Object, u32)>,
     by_grantor: Vec<(u32, u32)>,
+    /// For each cell with a handle end in its subtree, sorted by cell: its
+    /// parent when it was counted and the grants held in its subtree plus
+    /// the grants on a cell of it (design D10 of `park-idle-cells`, P1).
+    /// Derived from the grants and the tree, never recorded.
+    ends: Vec<End>,
+    work: Work,
 }
+
+/// A cell's count of handle ends in its subtree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct End {
+    cell: u32,
+    /// Its parent when counted: a count leaves along the parents it was
+    /// added along, even when they have left the tree since.
+    parent: u32,
+    count: u32,
+}
+
+/// The work the exposure checks may still do in this hold of the kernel's
+/// lock (design D10, P2), and how many holds are open: none, and each
+/// check has the whole bound. Not part of the table's state.
+#[derive(Debug, Default)]
+struct Work {
+    left: AtomicU32,
+    holds: AtomicU32,
+}
+
+impl Clone for Work {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for Work {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Work {}
 
 impl Default for Grants {
     fn default() -> Self {
@@ -308,6 +349,8 @@ impl Grants {
             by_holder: Vec::new(),
             by_object: Vec::new(),
             by_grantor: Vec::new(),
+            ends: Vec::new(),
+            work: Work::default(),
         }
     }
 
@@ -431,6 +474,10 @@ impl Grants {
 
     /// Room for `n` more grants; nothing fails from here to their insertion.
     fn room(&mut self, n: usize) -> Result<(), Error> {
+        // Each grant counts along two chains of ancestors, and a move after
+        // it along one more.
+        let chains = (2 * n + 1).saturating_mul(DEPTH_MAX as usize);
+        reserve(&mut self.ends, chains)?;
         reserve(&mut self.slots, n)?;
         reserve(&mut self.by_holder, n)?;
         reserve(&mut self.by_object, n)?;
@@ -456,9 +503,10 @@ impl Grants {
     }
 
     /// Puts `g` in a slot (room made) and links it under its parent.
-    fn insert(&mut self, mut g: Grant) -> u32 {
+    fn insert(&mut self, tree: &Tree, mut g: Grant) -> u32 {
         let parent = g.parent;
         let keys = Rec::of(&g);
+        self.count(tree, keys);
         if parent != NIL {
             g.next_sibling = self.used(parent).first_child;
         }
@@ -493,10 +541,141 @@ impl Grants {
     fn free_slot(&mut self, id: u32) -> Grant {
         let slot = core::mem::replace(&mut self.slots[id as usize], Slot::Free(self.free));
         self.free = id;
-        match slot {
+        let g = match slot {
             Slot::Used(g) => g,
             Slot::Free(_) => unreachable!("a grant of the table"),
+        };
+        self.uncount(Rec::of(&g));
+        g
+    }
+
+    /// The cells whose subtree holds handle ends that `r` adds: its holder
+    /// and, for a handle on a cell, that cell.
+    fn chains(r: Rec) -> [u32; 2] {
+        match r.object {
+            Object::Cell(y) => [r.holder, y],
+            _ => [r.holder, HOST],
         }
+    }
+
+    /// Counts grant `r` along its cells' ancestors (room made).
+    fn count(&mut self, tree: &Tree, r: Rec) {
+        for x in Self::chains(r) {
+            self.ends_up(tree, x, 1);
+        }
+    }
+
+    /// Adds `n` to `x`'s count and its ancestors' in `tree` (room made).
+    fn ends_up(&mut self, tree: &Tree, mut x: u32, n: u32) {
+        while x != HOST {
+            let parent = tree.get(x).map_or(HOST, |c| c.parent());
+            match self.ends.binary_search_by_key(&x, |e| e.cell) {
+                Ok(i) => self.ends[i].count += n,
+                Err(i) => self.ends.insert(
+                    i,
+                    End {
+                        cell: x,
+                        parent,
+                        count: n,
+                    },
+                ),
+            }
+            x = parent;
+        }
+    }
+
+    /// Takes grant `r` out of the counts, along the parents it was counted
+    /// along.
+    fn uncount(&mut self, r: Rec) {
+        for x in Self::chains(r) {
+            self.ends_down(x, 1);
+        }
+    }
+
+    /// Takes `n` from `x`'s count and its counted ancestors'.
+    fn ends_down(&mut self, mut x: u32, n: u32) {
+        while x != HOST {
+            let Ok(i) = self.ends.binary_search_by_key(&x, |e| e.cell) else {
+                return;
+            };
+            let e = &mut self.ends[i];
+            e.count -= n;
+            x = e.parent;
+            if e.count == 0 {
+                self.ends.remove(i);
+            }
+        }
+    }
+
+    /// How many handle ends cell `x`'s subtree holds (design D10, P1).
+    fn ends_of(&self, x: u32) -> u32 {
+        self.ends
+            .binary_search_by_key(&x, |e| e.cell)
+            .map_or(0, |i| self.ends[i].count)
+    }
+
+    /// Makes room for [`moved`](Self::moved), before the tree changes.
+    pub fn room_to_move(&mut self) -> Result<(), Error> {
+        reserve(&mut self.ends, DEPTH_MAX as usize)
+    }
+
+    /// Cell `top` moved in `tree` (a re-parenting or a promotion): its
+    /// subtree's handle ends leave its old ancestors for its new ones
+    /// (room made by [`room_to_move`](Self::room_to_move)).
+    pub fn moved(&mut self, tree: &Tree, top: u32) {
+        let Ok(i) = self.ends.binary_search_by_key(&top, |e| e.cell) else {
+            return;
+        };
+        let End { parent, count, .. } = self.ends[i];
+        let now = tree.get(top).map_or(HOST, |n| n.parent());
+        if parent == now {
+            return;
+        }
+        self.ends_down(parent, count);
+        let i = self
+            .ends
+            .binary_search_by_key(&top, |e| e.cell)
+            .expect("its own count stays");
+        self.ends[i].parent = now;
+        self.ends_up(tree, now, count);
+    }
+
+    /// Takes one unit of the exposure check's work (design D10, P2).
+    fn spend(&self, n: u32) -> Result<(), Error> {
+        let left = self.work.left.load(Ordering::Relaxed);
+        if left < n {
+            self.work.left.store(0, Ordering::Relaxed);
+            return Err(Error::TooComplex);
+        }
+        self.work.left.store(left - n, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// A check begins: outside a hold, with the whole bound.
+    fn begin_check(&self) {
+        if self.work.holds.load(Ordering::Relaxed) == 0 {
+            self.work.left.store(CHECK_WORK_MAX, Ordering::Relaxed);
+        }
+    }
+
+    /// The kernel took the lock the grants are checked under: every check
+    /// until [`end_hold`](Self::end_hold) shares one bound of work (design
+    /// D10, P2). Holds nest; the outermost refills.
+    pub fn begin_hold(&self) {
+        if self.work.holds.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.work.left.store(CHECK_WORK_MAX, Ordering::Relaxed);
+        }
+    }
+
+    /// The hold [`begin_hold`](Self::begin_hold) opened ends.
+    pub fn end_hold(&self) {
+        self.work.holds.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// The work the last check outside a hold did, or the checks of the
+    /// hold open (the benchmarks' unit of work).
+    pub fn work_spent(&self) -> u32 {
+        CHECK_WORK_MAX - self.work.left.load(Ordering::Relaxed)
     }
 
     /// Takes the grants of freed slots out of the indices, one pass over
@@ -516,7 +695,7 @@ impl Grants {
         self.room(1)?;
         let edge = [Rec::of(&g)];
         self.exposed(tree, &[g.holder], &edge)?;
-        Ok(self.insert(g))
+        Ok(self.insert(tree, g))
     }
 
     /// Makes a grant derived from no other, at `by`'s request (design D9):
@@ -702,7 +881,7 @@ impl Grants {
         }
         self.room(2)?;
         self.exposed(tree, &[by, t], &[Rec::of(&mine), Rec::of(&theirs)])?;
-        Ok((self.insert(mine), self.insert(theirs)))
+        Ok((self.insert(tree, mine), self.insert(tree, theirs)))
     }
 
     /// The grants on `object`, by number.
@@ -760,6 +939,9 @@ impl Grants {
         // The check runs with the old holder's edge still in the table:
         // removing an edge only narrows what anyone reaches.
         self.exposed(tree, &[holder], &[Rec::of(&moved)])?;
+        reserve(&mut self.ends, DEPTH_MAX as usize)?;
+        self.ends_down(was, 1);
+        self.ends_up(tree, holder, 1);
         // Out of the index and back: it has the room.
         take(&mut self.by_holder, (was, id));
         put(&mut self.by_holder, (holder, id));
@@ -1012,7 +1194,7 @@ impl Grants {
         self.exposed(tree, copies, &edges)?;
         for (from, g) in new {
             let holder = g.holder;
-            out.push((from, holder, self.insert(g)));
+            out.push((from, holder, self.insert(tree, g)));
         }
         Ok(out)
     }
@@ -1065,7 +1247,7 @@ impl Grants {
         self.room(new.len())?;
         self.exposed(tree, &[copy], &edges)?;
         for (old, g) in new {
-            out.push((old, self.insert(g)));
+            out.push((old, self.insert(tree, g)));
         }
         Ok(out)
     }
@@ -1094,6 +1276,18 @@ impl Grants {
             take(&mut self.by_object, (was, id));
             put(&mut self.by_object, (now, id));
             self.used_mut(id).object = now;
+        }
+        // Its count follows it, in the room its old entry left.
+        if let Ok(i) = self.ends.binary_search_by_key(&old, |e| e.cell) {
+            let mut e = self.ends.remove(i);
+            e.cell = new;
+            let at = self.ends.partition_point(|x| x.cell < new);
+            self.ends.insert(at, e);
+            for e in &mut self.ends {
+                if e.parent == old {
+                    e.parent = new;
+                }
+            }
         }
     }
 
@@ -1142,7 +1336,7 @@ impl Grants {
                 return Err(Error::Denied);
             }
         }
-        self.exposed_after(tree, cells, &[])
+        exposure::exposed(self, tree, cells, &[])
     }
 
     /// The exposure check (design D8) with the grants `extra` added, for
@@ -1151,40 +1345,7 @@ impl Grants {
     /// egress within its ceiling. Only cells connected to `starts` can have
     /// a reach that changed, so only they are checked.
     fn exposed(&self, tree: &Tree, starts: &[u32], extra: &[Rec]) -> Result<(), Error> {
-        self.exposed_after(tree, starts, extra)
-    }
-
-    /// [`exposed`](Self::exposed) under the tree as a change leaves it.
-    fn exposed_after<'a>(
-        &self,
-        tree: impl Shape<'a>,
-        starts: &[u32],
-        extra: &[Rec],
-    ) -> Result<(), Error> {
-        let flows = Flows::new(tree, self, extra)?;
-        let near = flows.reach(starts, None)?;
-        // The policies the connected cells have, each once: a cell whose
-        // ceiling holds all of them needs no walk of its own.
-        let mut policies: Vec<&Egress> = Vec::new();
-        for &c in &near {
-            let e = tree.egress(c);
-            if !policies.contains(&e) {
-                reserve(&mut policies, 1)?;
-                policies.push(e);
-            }
-        }
-        for &c in &near {
-            let ceiling = tree.ceiling(c);
-            if policies.iter().all(|e| e.within(ceiling)) {
-                continue;
-            }
-            for r in flows.reach(&[c], Some(c))? {
-                if !tree.egress(r).within(ceiling) {
-                    return Err(Error::Denied);
-                }
-            }
-        }
-        Ok(())
+        exposure::exposed(self, tree, starts, extra)
     }
 
     /// Checks the table's invariants (design D19) under `tree` and
@@ -1288,17 +1449,30 @@ impl Grants {
                 return Err("the host's grants over what it registered");
             }
         }
+        if self.ends != self.ends_afresh(tree) {
+            return Err("handle ends counted other than afresh");
+        }
         let cells: Vec<u32> = tree.iter().map(|n| n.id()).collect();
         if self.exposed(tree, &cells, &[]).is_err() {
             return Err("an exposure over its ceiling");
         }
         Ok(())
     }
+
+    /// The counts of handle ends, made afresh from the grants and `tree`.
+    fn ends_afresh(&self, tree: &Tree) -> Vec<End> {
+        let mut fresh = Grants::new();
+        for (_, g) in self.iter() {
+            fresh.ends.reserve(2 * DEPTH_MAX as usize);
+            fresh.count(tree, Rec::of(g));
+        }
+        fresh.ends
+    }
 }
 
 /// What the exposure check and the indices need of a grant.
 #[derive(Debug, Clone, Copy)]
-struct Rec {
+pub(crate) struct Rec {
     holder: u32,
     object: Object,
     rights: Rights,
@@ -1316,231 +1490,27 @@ impl Rec {
     }
 }
 
-/// The flow edges of design D8: the tree's, the table's through its
-/// indices, and `extra`, grants about to be added.
-struct Flows<'g, S> {
-    tree: S,
-    grants: &'g Grants,
-    extra: &'g [Rec],
-    /// One mark per node of the tree, by its place, for the cells a walk
-    /// past `FEW` reached (design D9 of `park-idle-cells`): allocated by
-    /// the first such walk, clear between walks.
-    seen: RefCell<Vec<u64>>,
-}
-
-impl<'g, 't, S: Shape<'t>> Flows<'g, S> {
-    fn new(tree: S, grants: &'g Grants, extra: &'g [Rec]) -> Result<Self, Error> {
-        Ok(Self {
-            tree,
-            grants,
-            extra,
-            seen: RefCell::new(Vec::new()),
-        })
-    }
-
-    fn held(&self, cell: u32) -> impl Iterator<Item = Rec> + '_ {
-        let extra = self.extra.iter().filter(move |r| r.holder == cell);
-        let held = self.grants.held_by(cell).map(|(_, g)| Rec::of(g));
-        held.chain(extra.copied())
-    }
-
-    fn on(&self, object: Object) -> impl Iterator<Item = Rec> + '_ {
-        let extra = self.extra.iter().filter(move |r| r.object == object);
-        let on = self.grants.on(object).map(|(_, g)| Rec::of(g));
-        on.chain(extra.copied())
-    }
-
-    /// The cells information can flow to from `x` (`directed`), or that it
-    /// shares an edge with either way. Holders of one endpoint share its
-    /// queue, so they are joined both ways; a sending holder reaches the
-    /// peer's holders; holders of one accelerator are joined (D24).
-    fn next(
-        &self,
-        x: u32,
-        directed: bool,
-        f: &mut dyn FnMut(u32) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        let (to, from) = match directed {
-            true => (TO_CELL, FROM_CELL),
-            false => (TO_CELL.union(FROM_CELL), TO_CELL.union(FROM_CELL)),
-        };
-        let parent = self.tree.parent(x);
-        if parent != HOST {
-            f(parent)?;
-        }
-        for c in self.tree.children(x) {
-            f(c)?;
-        }
-        for r in self.held(x) {
-            match r.object {
-                Object::Endpoint(e) => {
-                    for s in self.on(r.object) {
-                        f(s.holder)?;
-                    }
-                    if !directed || r.rights.any(Rights::SEND) {
-                        for s in self.on(Object::Endpoint(e ^ 1)) {
-                            f(s.holder)?;
-                        }
-                    }
-                }
-                Object::Cell(y) if r.rights.any(to) => f(y)?,
-                Object::Cell(_) => {}
-                Object::Accel(_) => {
-                    for s in self.on(r.object) {
-                        f(s.holder)?;
-                    }
-                }
-                // A view's writers reach its readers (D8, D11).
-                Object::View(_) => {
-                    for s in self.on(r.object) {
-                        let flows = r.rights.any(Rights::WRITE) && s.rights.any(Rights::READ);
-                        if !directed || flows {
-                            f(s.holder)?;
-                        }
-                    }
-                }
-            }
-        }
-        for r in self.on(Object::Cell(x)) {
-            if r.rights.any(from) {
-                f(r.holder)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The cells reached from `starts`: along flow edges without entering
-    /// an ancestor of `from` when given, along edges either way otherwise.
-    fn reach(&self, starts: &[u32], from: Option<u32>) -> Result<Vec<u32>, Error> {
-        let mut ancestors = [HOST; DEPTH_MAX as usize];
-        let mut n = 0;
-        if let Some(c) = from {
-            let mut at = self.tree.parent(c);
-            while at != HOST {
-                ancestors[n] = at;
-                n += 1;
-                at = self.tree.parent(at);
-            }
-        }
-        let ancestors = &ancestors[..n];
-        let mut marks = self.seen.borrow_mut();
-        // A few cells reached are kept sorted; past `FEW`, one mark per
-        // node by its place, so the walk stays linear in what it reaches.
-        let mut few = [0u32; FEW];
-        let mut sorted = 0;
-        let mut order = Vec::new();
-        let mut visit = |order: &mut Vec<u32>, y: u32| -> Result<(), Error> {
-            if ancestors.contains(&y) {
-                return Ok(());
-            }
-            if sorted <= FEW {
-                let Err(at) = few[..sorted].binary_search(&y) else {
-                    return Ok(());
-                };
-                reserve(order, 1)?;
-                if sorted < FEW {
-                    few.copy_within(at..sorted, at + 1);
-                    few[at] = y;
-                    sorted += 1;
-                    order.push(y);
-                    return Ok(());
-                }
-                // Past `FEW`: mark every cell reached so far.
-                if marks.is_empty() {
-                    let words = self.tree.places().div_ceil(64);
-                    reserve(&mut marks, words)?;
-                    marks.resize(words, 0);
-                }
-                for &x in order.iter() {
-                    let at = self.tree.place(x);
-                    marks[at / 64] |= 1 << (at % 64);
-                }
-                sorted = FEW + 1;
-            }
-            let at = self.tree.place(y);
-            let (word, bit) = (at / 64, 1 << (at % 64));
-            if marks[word] & bit == 0 {
-                reserve(order, 1)?;
-                marks[word] |= bit;
-                order.push(y);
-            }
-            Ok(())
-        };
-        for &s in starts {
-            visit(&mut order, s)?;
-        }
-        let mut i = 0;
-        while let Some(&x) = order.get(i) {
-            self.next(x, from.is_some(), &mut |y| visit(&mut order, y))?;
-            i += 1;
-        }
-        // Cleared for the next walk, at the cost of this one.
-        if order.len() > FEW {
-            for &y in &order {
-                let at = self.tree.place(y);
-                marks[at / 64] &= !(1 << (at % 64));
-            }
-        }
-        Ok(order)
-    }
-}
-
-/// Tests: the walk the exposure check made before design D9 of
-/// `park-idle-cells` (a sorted vector it inserted each cell into), and the
-/// check with the walk always made, to compare with.
+/// Tests: the bounded check and the oracle on one grant about to be made.
 #[cfg(test)]
 impl Grants {
-    /// The cells reached from `start` (see [`Flows::reach`]), by the walk
-    /// and by the one before it.
-    pub(crate) fn reach_both(
+    /// The exposure check of a grant of `rights` on `object` to `holder`
+    /// about to be made, bounded and by the oracle.
+    pub(crate) fn exposed_both(
         &self,
         tree: &Tree,
-        start: u32,
-        from: Option<u32>,
-    ) -> (Result<Vec<u32>, Error>, Result<Vec<u32>, Error>) {
-        let flows = Flows::new(tree, self, &[]).expect("room for the marks");
+        holder: u32,
+        object: Object,
+        rights: Rights,
+    ) -> (Result<(), Error>, Result<(), Error>) {
+        let edge = [Rec {
+            holder,
+            object,
+            rights,
+            grantor: HOST,
+        }];
         (
-            flows.reach(&[start], from),
-            flows.reach_sorted(&[start], from),
+            self.exposed(tree, &[holder], &edge),
+            oracle::exposed(self, tree, &[holder], &edge),
         )
-    }
-
-    /// [`admits`](Self::admits) of one cell holding no handle, by the walk.
-    pub(crate) fn exposed_by_walk(&self, tree: &Tree, cell: u32) -> Result<(), Error> {
-        self.exposed(tree, &[cell], &[])
-    }
-}
-
-#[cfg(test)]
-impl<'t, S: Shape<'t>> Flows<'_, S> {
-    fn reach_sorted(&self, starts: &[u32], from: Option<u32>) -> Result<Vec<u32>, Error> {
-        let mut ancestors = Vec::new();
-        if let Some(c) = from {
-            let mut at = self.tree.parent(c);
-            while at != HOST {
-                ancestors.push(at);
-                at = self.tree.parent(at);
-            }
-        }
-        let (mut order, mut seen) = (Vec::new(), Vec::new());
-        let mut visit = |order: &mut Vec<u32>, y: u32| -> Result<(), Error> {
-            if ancestors.contains(&y) {
-                return Ok(());
-            }
-            if let Err(at) = seen.binary_search(&y) {
-                seen.insert(at, y);
-                order.push(y);
-            }
-            Ok(())
-        };
-        for &s in starts {
-            visit(&mut order, s)?;
-        }
-        let mut i = 0;
-        while let Some(&x) = order.get(i) {
-            self.next(x, from.is_some(), &mut |y| visit(&mut order, y))?;
-            i += 1;
-        }
-        Ok(order)
     }
 }

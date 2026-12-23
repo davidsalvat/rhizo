@@ -413,6 +413,14 @@ fn benchmarks(console: &mut impl Console) {
         "rhizo-ops syscall_ns={}",
         bench_ns(syscall_ticks()).unwrap_or(0)
     );
+    // The exposure check near its bound of work (design D10 of
+    // `park-idle-cells`): after every figure the instruction counts gate,
+    // which it would move.
+    let [check, units] = exposure();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-exposure check_ns={check} units={units}"
+    );
     // How evenly domains share a CPU (design D23 of `add-cell-hierarchy`):
     // a second of time, so in timed runs only, and last of the cell
     // figures.

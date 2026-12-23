@@ -83,6 +83,10 @@ impl GrantsCell {
 static TREE_AT: AtomicUsize = AtomicUsize::new(0);
 static GRANTS_AT: AtomicUsize = AtomicUsize::new(0);
 
+/// Words of the bits [`Host::handles_admit_promoted`] returns, one per
+/// child a cell can have.
+pub(super) const PROMOTED_WORDS: usize = rhizo_cap::limits::CHILDREN_MAX as usize / 64;
+
 /// Whether any cell ever had handle state in the kernel (a grant, an
 /// inbox, an endpoint the kernel holds): until then a cell's end has no
 /// handles to drop.
@@ -563,6 +567,62 @@ impl Host {
         }
         self.grants
             .read(|g| g.iter().next().is_none() || g.admits(tree, cells).is_ok())
+    }
+
+    /// The cells `roots` were promoted at their parent's end: their handle
+    /// ends leave the parent's chain, and each subtree is checked as
+    /// [`handles_admit`](Self::handles_admit) does, all in one hold of the
+    /// lock that shares one bound of work (design D10 of
+    /// `park-idle-cells`): a root whose check finds it spent, by its own
+    /// subtree or a sibling's, is refused as one that breaks a ceiling.
+    /// One bit per root, by its place in `roots` (at most
+    /// `CHILDREN_MAX`), set if admitted.
+    pub(super) fn handles_admit_promoted(&mut self, roots: &[u32]) -> [u64; PROMOTED_WORDS] {
+        let mut admitted = [!0; PROMOTED_WORDS];
+        if !HANDLES.load(Ordering::Relaxed) {
+            return admitted;
+        }
+        self.with_handles(|_, tree, g| {
+            // Promoted roots have no parent: nothing to allocate.
+            for &r in roots {
+                g.moved(tree, r);
+            }
+            if g.iter().next().is_none() {
+                return;
+            }
+            g.begin_hold();
+            for (k, &r) in roots.iter().enumerate() {
+                // A subtree not listed for want of memory is not checked,
+                // as before.
+                let ok = match tree.subtree(r) {
+                    Ok(sub) => g.admits(tree, &sub).is_ok(),
+                    Err(_) => true,
+                };
+                if !ok {
+                    admitted[k / 64] &= !(1 << (k % 64));
+                }
+            }
+            g.end_hold();
+        });
+        admitted
+    }
+
+    /// Makes room in the grant table to follow a move of a cell
+    /// ([`handles_moved`](Self::handles_moved)), before it is made.
+    pub(super) fn handles_room_to_move(&mut self) -> Result<(), CapError> {
+        if !HANDLES.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.with_handles(|_, _, g| g.room_to_move())
+    }
+
+    /// Cell `top` moved under another parent: its subtree's handle ends
+    /// follow it (design D10 of `park-idle-cells`), in the room
+    /// [`handles_room_to_move`](Self::handles_room_to_move) made.
+    pub(super) fn handles_moved(&mut self, top: u32) {
+        if HANDLES.load(Ordering::Relaxed) {
+            self.with_handles(|_, tree, g| g.moved(tree, top));
+        }
     }
 
     /// [`handles_admit`](Self::handles_admit) for the tree as `change`

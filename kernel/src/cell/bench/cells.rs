@@ -894,6 +894,95 @@ fn grant() -> u64 {
     robust(&mut samples)
 }
 
+/// `cell.exposure_check_us`: the grant table alone (no cell runs) giving a
+/// cell its handle in a tree of managers six deep, of 1,000 cells with
+/// egress and ceiling `none` under a root with network, each with a
+/// channel to its manager: the shape of design D10 of `park-idle-cells`
+/// nearest its bound of work. The grant is the last worker's end of its
+/// channel, revoked untimed after each. Robust time, and the units of work
+/// the check counts: their quotient is the cost of a unit.
+pub(super) fn exposure() -> [u64; 2] {
+    use rhizo_cap::{Actor, Ask, Channels, Egress, Grants, Limits, Object, Rights, Spec, Tree};
+    const CELLS: u32 = 1000;
+    const DEPTH: u32 = 6;
+    const FAN: u32 = 3; // 3 + 9 + ... + 729: 1,092 cells, the first 1,000 made
+    let none: &dyn Fn(u32) -> Limits = &|_| Limits::ZERO;
+    let spec = |egress: Egress, ceiling: Egress, cells: u32| Spec {
+        limits: Limits {
+            memory: u64::from(cells + 1) << 19,
+            cpu_ns: u64::MAX,
+            sockets: cells + 1,
+            cells,
+        },
+        egress,
+        ceiling: Some(ceiling),
+        ..Spec::default()
+    };
+    let mut tree = Tree::new();
+    tree.add_root(1, spec(Egress::Full, Egress::Full, 2 * CELLS), 0)
+        .expect("a root");
+    let mut channels = Channels::new();
+    let mut grants = Grants::new();
+    let talk = Rights::SEND.union(Rights::RECEIVE);
+    let give = |tree: &Tree, channels: &Channels, grants: &mut Grants, holder: u32, end: u32| {
+        let ask = Ask {
+            rights: talk,
+            holder,
+            ..Ask::default()
+        };
+        let end = Object::Endpoint(end);
+        grants
+            .grant(tree, channels, Actor::Cell(1), end, ask)
+            .expect("granted")
+    };
+    // Built with ceilings `full`, which no walk checks, then narrowed to
+    // `none` from the top: the measure, not the building, is the point.
+    let (mut level, mut next, mut last) = (alloc::vec![1u32], 10, (0, 0, 0));
+    for d in 1..=DEPTH {
+        let below: u32 = (1..=DEPTH - d).map(|k| FAN.pow(k)).sum();
+        let mut made = Vec::new();
+        for &m in &level {
+            for _ in 0..FAN {
+                if next >= 10 + CELLS {
+                    break;
+                }
+                let s = spec(Egress::None, Egress::Full, below);
+                tree.add_child(next, m, s, Actor::Host, none)
+                    .expect("a cell");
+                if m != 1 {
+                    let c = channels
+                        .create(&tree, Actor::Cell(1), none)
+                        .expect("a channel");
+                    let [mine, theirs] = Channels::endpoints(c);
+                    give(&tree, &channels, &mut grants, m, theirs);
+                    let g = give(&tree, &channels, &mut grants, next, mine);
+                    last = (g, next, mine);
+                }
+                made.push(next);
+                next += 1;
+            }
+        }
+        level = made;
+    }
+    for top in 10..10 + FAN {
+        tree.set_egress(top, Egress::None, Egress::None, Actor::Host)
+            .expect("narrowed");
+    }
+    let (mut g, holder, end) = last;
+    let mut samples = Vec::with_capacity(20 * ROUNDS);
+    let mut units = 0;
+    for _ in 0..20 * ROUNDS {
+        grants
+            .revoke(&tree, Actor::Host, g, &mut |_, _| {})
+            .expect("revoked");
+        let t0 = bench_clock();
+        g = give(&tree, &channels, &mut grants, holder, end);
+        samples.push(bench_ns(bench_clock() - t0).unwrap_or(0));
+        units = grants.work_spent();
+    }
+    [robust(&mut samples), u64::from(units)]
+}
+
 /// Host operations on a cell among 4,000 grants it has nothing to do with,
 /// as many as the server load holds at 10,000 cells (change
 /// `index-grants-per-cell`): 16 `idle` cells each holding 200 handles on

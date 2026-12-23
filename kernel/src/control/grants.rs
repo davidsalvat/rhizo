@@ -17,6 +17,9 @@ use rhizo_snapshot::{HandleKind, Handles};
 
 /// A refusal of the grant table, for people.
 fn grant_error(e: cap::Error) -> (Error, String) {
+    if e == cap::Error::TooComplex {
+        return super::tree::too_complex();
+    }
     let (error, why) = match e {
         cap::Error::NotFound => (Error::NoCell, "no such cell, or the holder is not running"),
         cap::Error::Exists => (Error::Invalid, "the holder has that label taken"),

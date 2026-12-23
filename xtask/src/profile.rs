@@ -43,6 +43,7 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-chan", "handle_pass_ns", "cell.handle_pass"),
     ("rhizo-chan", "revoke_ns", "cell.revoke"),
     ("rhizo-chan", "grant_ns", "cell.grant"),
+    ("rhizo-exposure", "check_ns", "cell.exposure_check"),
     ("rhizo-snapshot", "suspend_ns", "cell.suspend"),
     ("rhizo-snapshot", "resume_ns", "cell.resume"),
     ("rhizo-snapshot", "resume_eager_ns", "cell.resume_eager"),
