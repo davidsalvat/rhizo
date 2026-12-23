@@ -17,7 +17,7 @@
 
 ## 3. Control plane
 
-- [ ] 3.1 `rhizo save --track` and `--since`, `rhizo load` rebuilding a chain of diffs on the host (D3); verify `cargo test -p rhizo-cli` and the `control` test step's new scenarios
+- [x] 3.1 `rhizo save --track` and `--since`, `rhizo load` rebuilding a chain of diffs on the host (D3); verify `cargo test -p rhizo-cli` and the `control` test step's new scenarios
 
 ## 4. Benchmarks and comparison
 

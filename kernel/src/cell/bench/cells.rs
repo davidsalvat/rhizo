@@ -509,6 +509,83 @@ pub(super) fn suspend_diff() -> [u64; 2] {
     [samples[ROUNDS / 2], bytes]
 }
 
+/// Task 4.1 of `diff-save`: the comparison's agent with 8 MiB of state,
+/// saved with tracking, then 7 rounds of a resume, one request, a suspend
+/// and a save as a diff of the save before: the median diff save's time
+/// and the last diff's file bytes; then [`track_fault`].
+pub(super) fn save_diff() -> [u64; 3] {
+    const ROUNDS: u64 = 7;
+    let crc = crate::arch::mem::crc32c;
+    let argv: [&[u8]; 2] = [b"agent_state", b"8"];
+    let mut host = Host::new();
+    let id = super::compare::agent(&mut host, &argv, "agent-ready 8");
+    let digest = super::compare::answer(&mut host, id);
+    let mut snapshot = host.suspend(id).expect("suspend");
+    drop(snapshot.export_tracked(&DirectMap, crc, Some(1), None));
+    let (mut samples, mut bytes) = (Vec::with_capacity(ROUNDS as usize), 0);
+    for round in 1..=ROUNDS {
+        let id = host
+            .resume(snapshot, Resume::Lazy, true, false)
+            .unwrap_or_else(|_| panic!("resume"));
+        assert_eq!(super::compare::answer(&mut host, id), digest);
+        snapshot = host.suspend(id).expect("suspend");
+        let t0 = bench_clock();
+        let diff = snapshot.export_tracked(&DirectMap, crc, Some(round + 1), Some(round));
+        samples.push(bench_ns(bench_clock() - t0).unwrap_or(0));
+        bytes = diff.len() as u64;
+    }
+    let id = host
+        .resume(snapshot, Resume::Lazy, true, false)
+        .unwrap_or_else(|_| panic!("resume"));
+    assert!(host.kill(id));
+    host.run(|_| false);
+    samples.sort_unstable();
+    [samples[samples.len() / 2], bytes, track_fault()]
+}
+
+/// What a cell's first write to a clean page costs (`cell.track_fault`):
+/// `ballast first` with 1 MiB, suspended once it filled it and resumed
+/// eagerly, run until it wrote its first page, after a tracked save and
+/// after none; the difference of the medians over 7 rounds of each. Its
+/// trap is counted with the fault, as a cell pays both.
+fn track_fault() -> u64 {
+    const ROUNDS: usize = 7;
+    let crc = crate::arch::mem::crc32c;
+    let image = test_image("ballast");
+    let mut host = Host::new();
+    let mut samples = [Vec::with_capacity(ROUNDS), Vec::with_capacity(ROUNDS)];
+    for _ in 0..ROUNDS {
+        for (tracked, out) in samples.iter_mut().enumerate() {
+            let id = host
+                .spawn(image, &[b"ballast", b"first", b"1"], true, false)
+                .expect("spawn ballast");
+            while host.output(id) != Some(b"filled\n") {
+                host.step();
+            }
+            let mut snapshot = host.suspend(id).expect("suspend");
+            if tracked == 1 {
+                drop(snapshot.export_tracked(&DirectMap, crc, Some(1), None));
+            }
+            let id = host
+                .resume(snapshot, Resume::Eager, true, false)
+                .unwrap_or_else(|_| panic!("resume"));
+            let t0 = bench_clock();
+            while host.output(id) != Some(b"checked\n") {
+                host.step();
+            }
+            out.push(bench_ns(bench_clock() - t0).unwrap_or(0));
+            host.run(|h| h.finished(id).is_some());
+            assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
+            host.finished.clear();
+        }
+    }
+    let [plain, tracked] = samples.map(|mut s| {
+        s.sort_unstable();
+        s[ROUNDS / 2]
+    });
+    tracked.saturating_sub(plain)
+}
+
 /// Spawns and runs the hello cell 101 times: robust spawn and spawn-to-end
 /// times (see [`robust`]), and its page-table frames.
 pub(super) fn hello_runs() -> (u64, u64, usize) {

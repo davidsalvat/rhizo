@@ -34,6 +34,9 @@ way. Firecracker and Cloud Hypervisor need KVM.
 | `cell.suspend_p90_us/rhizo/<vmm>` | timing | The 90th percentile of those 14 suspends, the boot's first included: where memory the host never backed shows (design D1 of `incremental-suspend`) |
 | `cell.suspend_diff_us/rhizo/<vmm>` | timing | The second suspend of the comparison's agent with 8 MiB of state, suspended, resumed and sent one request first, median of 7 (design D4 of `incremental-suspend`) |
 | `cell.suspend_diff_bytes` | deterministic | That second snapshot's diff size: its heap bytes, which hold the pages it copied |
+| `cell.save_diff_us/rhizo/<vmm>` | timing | A diff save of the comparison's agent with 8 MiB of state (task 4.1 of `diff-save`): saved with tracking, then resumed, sent one request, suspended and saved as a diff of the save before, the kernel's export alone (the file laid out, sealed and its pages marked clean, not sent), median of 7 |
+| `cell.save_diff_bytes` | deterministic | The last of those diffs' file bytes |
+| `cell.track_fault_insns/rhizo/<vmm>-icount` | instructions | A cell's first write to a clean page, its trap included: `ballast first` with 1 MiB, resumed eagerly after a tracked save, run until it wrote its first page, less the same after a plain suspend; medians of 7 (counted under `-icount` and by a PMU only) |
 | `cell.resume_us/rhizo/<vmm>` | timing | Lazy resume of that snapshot until the cell can run (pages come back on first touch) |
 | `cell.resume_eager_us/rhizo/<vmm>` | timing | Eager resume: every page restored before the cell runs (the baseline lazy resume is measured against) |
 | `cell.resume_touch_us/rhizo/<vmm>` | timing | Lazy resume plus the cell reading every page and exiting |

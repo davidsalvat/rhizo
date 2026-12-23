@@ -292,3 +292,27 @@ Task 3.1:
   looks rather than sleeping: with a 1 ms `nanosleep`, a resumed cell
   missed `go` in two of the `control` step's runs (to look into apart).
 
+
+Task 4.1:
+
+- **One line, `rhizo-save`, after `rhizo-ops`.** It comes after every
+  figure that the instruction counts gate, so no existing count moves,
+  and before the figures of timed runs only. The AArch64 run reaches
+  it, as it reaches `cell.syscall_insns` just before.
+- **`cell.save_diff_us` times the kernel's export only.** That is
+  `export_tracked` with `since`: the file laid out, sealed and its pages
+  marked clean. Sending it over TCP is the host's part, as in
+  `snapshot.save_us`.
+  - The agent is saved with tracking once, then it takes 7 rounds of a
+    lazy resume, one request, a suspend and a diff of the save before.
+  - `cell.save_diff_bytes` is the last diff's length.
+- **`cell.track_fault_insns` is a difference.** `ballast first` with
+  1 MiB (small pages only) is resumed eagerly. It is run until it has
+  written its first page, once after a tracked save and once after a
+  plain suspend.
+  - With eager resume, the plain cell takes no fault at all, so the
+    difference of the two medians is the trap plus the write fault on
+    the clean page.
+  - Only the instruction count is a metric (it is in `COUNTED`). The
+    timed figure is printed but not published, as for
+    `net.egress_check`.
