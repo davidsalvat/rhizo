@@ -38,10 +38,11 @@ SHALL start the next period once none is left.
 - **THEN** the four blocks are reported within about five seconds, with no request from the host
 
 ### Requirement: The idle report wakes no CPU of its own
-A CPU SHALL set its timer for the look after a period's end only if
-nothing else wakes it within a few seconds of that end, and then for the
-end of that slack.
+Only the first CPU to ask in a period SHALL answer for it, and it SHALL
+set its timer for the look after the period's end only if nothing else
+wakes it within a few seconds of that end, and then for the end of that
+slack.
 
 #### Scenario: The idle report waits for a wake-up
 - **WHEN** blocks were freed and an idle CPU's own next wake-up comes before the period's end or within the slack after it
-- **THEN** the CPU keeps that wake-up; with none or a later one, it wakes at the end of the slack
+- **THEN** the CPU keeps that wake-up; with none or a later one, it wakes at the end of the slack; any other CPU keeps its own wake-up, or none
