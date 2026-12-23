@@ -955,6 +955,41 @@ fn directories_change_while_read() {
     assert_eq!(read[2..], all);
 }
 
+/// A cell in the middle of a directory of the longest names on every
+/// descriptor pays for each place, until it is moved or closed.
+#[test]
+fn places_in_directories_are_charged() {
+    let mut fs = Fs::new();
+    let name = |i: usize| format!("/d/{i:0255}").into_bytes();
+    for i in 0..4 {
+        fs.put_file(&name(i), b"").unwrap();
+    }
+    let charged = fs.charged();
+    let mut fds = Vec::new();
+    while let Ok(fd) = open_dir(&mut fs, None, b"/d") {
+        assert_eq!(next_names(&mut fs, fd, 4)[3], name(1)[3..]);
+        fds.push(fd);
+    }
+    let n = FD_MAX - 3;
+    assert_eq!(fds.len(), n);
+    assert_eq!(fs.charged(), charged + n as u64 * PLACE_MAX);
+    fs.unlink(None, &name(0), false).unwrap();
+    for &fd in &fds {
+        assert_eq!(next_names(&mut fs, fd, 4)[0], &name(2)[3..]);
+    }
+    fs.put_file(&name(0), b"").unwrap_err(); // no descriptor for it
+    fs.close(fds.pop().unwrap()).unwrap();
+    fs.put_file(&name(0), b"").unwrap();
+    assert_eq!(fs.charged(), charged + (n - 1) as u64 * PLACE_MAX);
+    for (i, fd) in fds.into_iter().enumerate() {
+        match i % 2 {
+            0 => fs.close(fd).unwrap(),
+            _ => _ = fs.seek(fd, 0, Whence::Set).unwrap(),
+        }
+    }
+    assert_eq!(fs.charged(), charged, "everything given back");
+}
+
 /// `lseek` to an offset a directory was read up to goes on from there.
 #[test]
 fn directory_offsets_are_places_to_go_back_to() {

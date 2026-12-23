@@ -2154,3 +2154,33 @@ fn file_holes_are_metered() {
     assert_eq!(w.call(46 /* ftruncate */, &[fd, 0]).0, 0);
     assert_eq!(w.frames.kernel, named, "given back");
 }
+
+/// A cell's place in a directory counts against its memory (spec
+/// `isolation`, "Bounded kernel memory per cell") until it is moved or
+/// closed; a part refused for memory is given whole once there is some.
+#[test]
+fn places_in_directories_are_metered() {
+    let mut w = World::new(Arch::Aarch64);
+    let root = name(&mut w, "/");
+    let dir = w.call(OPENAT, &[AT_FDCWD, root, 0]).0 as u64;
+    for path in ["/a", "/b", "/c"] {
+        let path = name(&mut w, path);
+        assert_eq!(w.call(34 /* mkdirat */, &[AT_FDCWD, path, 0]).0, 0);
+    }
+    let start = w.frames.kernel;
+    let part = |w: &mut World, len| w.call(61 /* getdents64 */, &[dir, DATA, len]).0;
+    assert_eq!(part(&mut w, 72), 72, "., .. and a");
+    let held = w.frames.kernel;
+    assert!((start + 1..=start + rhizo_fs::PLACE_MAX).contains(&held));
+    w.frames.kernel_limit = held + rhizo_fs::PLACE_MAX - 1;
+    assert_eq!(part(&mut w, 24), -ENOMEM);
+    w.frames.kernel_limit += 1;
+    assert_eq!(part(&mut w, 24), 24);
+    assert_eq!(w.peek(DATA + 19, 2), b"b\0", "none was lost");
+    assert_eq!(w.frames.kernel, held);
+    assert_eq!(w.call(62 /* lseek */, &[dir, 0, 0]).0, 0);
+    assert_eq!(w.frames.kernel, start);
+    assert_eq!(part(&mut w, 512), 120);
+    assert_eq!(w.call(CLOSE, &[dir]).0, 0);
+    assert_eq!(w.frames.kernel, start, "given back");
+}

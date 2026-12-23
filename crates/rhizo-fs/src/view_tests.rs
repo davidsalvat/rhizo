@@ -360,6 +360,44 @@ fn live_view_shared_work_directory() {
     assert_eq!((p.ino, p.size, p.kind), (r.ino, 6, Kind::File));
 }
 
+/// A directory of a live view read in parts gives every name that stays,
+/// whoever removes or makes others in between.
+#[test]
+fn live_view_directory_changes_while_read() {
+    let (mut owner, volume) = shared();
+    owner.mkdir(None, b"/work/many").unwrap();
+    let path = |i: usize| format!("/work/many/{i}").into_bytes();
+    for i in 10..30 {
+        write_file(&mut owner, &path(i), b"").unwrap();
+    }
+    let mut reader = Fs::new();
+    reader.mount_live(b"/w", &volume, true).unwrap();
+    let fd = reader.open(None, b"/w/many", DIR, 0).unwrap();
+    let mut read = Vec::new();
+    loop {
+        let start = read.len();
+        reader
+            .read_dir(fd, |e| {
+                let room = read.len() < start + 7;
+                if room {
+                    read.push(e.name.clone());
+                }
+                room
+            })
+            .unwrap();
+        if read.len() == start {
+            break;
+        }
+        for name in read[start..].iter().filter(|n| n[0] != b'.') {
+            let name = [b"/work/many/", &name[..]].concat();
+            owner.unlink(None, &name, false).unwrap();
+        }
+        write_file(&mut reader, b"/w/many/0", b"").unwrap();
+    }
+    let all: Vec<_> = (10..30).map(|i| format!("{i}").into_bytes()).collect();
+    assert_eq!(read[2..], all);
+}
+
 /// The owner sees no difference: what it had open in the subtree, its
 /// working directory there and what it holds stay as they were.
 #[test]

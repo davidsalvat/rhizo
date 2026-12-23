@@ -4,7 +4,7 @@
 
 use super::*;
 use alloc::vec::Vec;
-use rhizo_fs::{DirEntry, Error, Kind, OpenFlags, Stat, Whence};
+use rhizo_fs::{DirEntry, Error, Kind, OpenFlags, PLACE_MAX, Stat, Whence};
 
 /// `AT_FDCWD`, as the low 32 bits of the argument.
 const AT_FDCWD: i32 = -100;
@@ -502,7 +502,7 @@ pub(crate) fn close<F, M, T, A: Frames, S: Services>(
     }
 }
 
-pub(crate) fn lseek<F, M, T, A, S>(
+pub(crate) fn lseek<F, M, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     offset: u64,
@@ -516,10 +516,18 @@ pub(crate) fn lseek<F, M, T, A, S>(
     };
     match cx.fs.kind(fd as u32) {
         Err(e) => err(e),
-        Ok(Kind::File | Kind::Dir) => match cx.fs.seek(fd as u32, offset as i64, whence) {
-            Ok(at) => at as i64,
-            Err(e) => err(e),
-        },
+        Ok(kind @ (Kind::File | Kind::Dir)) => {
+            // A directory's place may go.
+            let before = if kind == Kind::Dir { cx.held() } else { 0 };
+            let at = cx.fs.seek(fd as u32, offset as i64, whence);
+            if kind == Kind::Dir {
+                cx.settle(0, before);
+            }
+            match at {
+                Ok(at) => at as i64,
+                Err(e) => err(e),
+            }
+        }
         Ok(_) => -ESPIPE,
     }
 }
@@ -817,7 +825,7 @@ pub(crate) fn fchmodat<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     run().unwrap_or_else(|e| e)
 }
 
-pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     addr: u64,
@@ -853,7 +861,15 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A, S>(
         out.resize(out.len() + reclen - 19 - e.name.len(), 0);
         true
     };
-    match cx.fs.read_dir(fd as u32, emit) {
+    // Its place in the directory counts against the cell's memory (spec
+    // `isolation`): asked for first, so a refusal loses no name.
+    let before = cx.held();
+    if !cx.store(PLACE_MAX) {
+        return -ENOMEM;
+    }
+    let read = cx.fs.read_dir(fd as u32, emit);
+    cx.settle(PLACE_MAX, before);
+    match read {
         Err(e) => err(e),
         Ok(0) if full => -EINVAL, // the next entry does not fit
         Ok(_) => match cx.write(addr, &out) {
