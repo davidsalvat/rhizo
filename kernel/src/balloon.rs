@@ -87,6 +87,10 @@ pub fn report_if_due() {
 /// Reports every free block touched since its last report, a report of at
 /// most [`REPORT_MAX`] blocks at a time, and returns how many blocks it
 /// reported: 0 without the device, or while another CPU reports.
+#[cfg_attr(
+    not(feature = "ktest"),
+    allow(dead_code, reason = "used by in-kernel tests")
+)]
 pub fn report() -> usize {
     reports(false)
 }

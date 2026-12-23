@@ -270,8 +270,9 @@ host an EPT fault and a zeroed page (a 4 KiB one on Firecracker).
   still takes every touched block.
 - Limit: memory that stays free is given back one period later only
   while cells keep freeing. Outside tests only `report_if_due` runs, so
-  memory freed as the last thing before the VM goes quiet stays with
-  the host until another 16 MiB is freed, perhaps never; first built,
+  memory freed as the last thing before the VM goes quiet stays backed
+  by the host, not returned, until another 16 MiB is freed, perhaps
+  never; first built,
   it was reported at that same teardown. That is the case parking and
   ending cells on a quiet machine is for, and `density.returned_bytes`
   cannot show it. Task 2.7 closes it before 3.2: a CPU about to idle
