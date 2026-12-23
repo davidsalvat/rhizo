@@ -632,8 +632,8 @@ impl Snapshot {
                 self.bytes[at] =
                     (flags.is_writable() && !flags.contains(PageFlags::WRITE_OR_EXEC)) as u8;
             }
+            self.tracked = true;
         }
-        self.tracked = true;
         b
     }
 

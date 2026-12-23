@@ -92,6 +92,10 @@ struct Entry {
     watchers: Vec<u32>,
     /// What a loaded cell takes when it is resumed.
     pending: Option<Pending>,
+    /// The export id of its last tracked save, 0 if none (design D2 of
+    /// `diff-save`): what a diff save of it must name. Kept here, not in
+    /// the cell, whose clean marks only need one bit (`Cell::tracked`).
+    tracked: u64,
 }
 
 /// What a cell loaded from bytes takes when it is resumed: its placement
@@ -936,21 +940,25 @@ impl Server {
             .iter()
             .position(|e| e.id == target)
             .ok_or((Error::NoCell, String::new()))?;
-        let cell = self.cells[at].cell;
-        let Place::Suspended(snapshot) = &mut self.cells[at].place else {
+        let Entry {
+            cell,
+            place,
+            tracked,
+            ..
+        } = &mut self.cells[at];
+        let Place::Suspended(snapshot) = place else {
             return Err((
                 Error::NotSuspended,
                 String::from("only a suspended cell is saved with tracking or as a diff"),
             ));
         };
-        let last = snapshot.export_id();
-        if since.is_some_and(|since| since == 0 || since != last) {
+        if since.is_some_and(|since| since == 0 || since != *tracked) {
             return Err((
                 Error::NotTracked,
                 String::from("not the cell's last tracked save: save it whole"),
             ));
         }
-        self.host.record_suspended(snapshot, cell);
+        self.host.record_suspended(snapshot, *cell);
         if !cell::cells_may_take(snapshot.held_bytes()) {
             return Err(full());
         }
@@ -963,6 +971,11 @@ impl Server {
         });
         let (mem, crc) = (&crate::memory::DirectMap, crate::arch::mem::crc32c);
         let bytes = snapshot.export_tracked(mem, crc, id, since);
+        // Its pages are clean from this save on, whether the host gets it
+        // or not: an id the host never got is never named.
+        if let Some(id) = id {
+            *tracked = id;
+        }
         self.host
             .send_bytes(to.ip, to.port, to.token, &bytes)
             .map_err(transfer)?;
@@ -1085,6 +1098,7 @@ impl Server {
             out: Vec::new(),
             watchers: Vec::new(),
             pending,
+            tracked: 0,
         });
         if narrowed {
             audit::deny(
@@ -1331,6 +1345,7 @@ impl Server {
             out: Vec::new(),
             watchers: Vec::new(),
             pending: None,
+            tracked: 0,
         });
         id
     }

@@ -228,3 +228,22 @@ Task 1.2:
   which every lookup of a lazy resume calls: read there, it cost an
   eager resume 4% more instructions on x86_64. It is read only for a
   tracked snapshot's writable pages as they are restored.
+
+Task 2.1:
+
+- **`save` with `track` or `since`** goes to `save_tracked` in the
+  control kernel. It takes a suspended cell only (a template is never
+  tracked: its copies would share its marks). It refuses `since` unless
+  it is the entry's last tracked id (`NotTracked`, nothing sent), draws
+  a non-zero id from the kernel's generator, writes it in the entry
+  before sending (an id the host never got is never named), and replies
+  `Saved` with it; a diff without `track` replies `Bytes` and changes
+  neither the id nor the marks (`export_tracked` with no id).
+- **Suspend counts a tracked cell's clean pages as writable**
+  (`for_each_lower_leaf_marked` with `Cell::tracked` in `Host::suspend`):
+  their frames pass to the snapshot, so a tracked cell short of frames
+  still suspends (in-kernel test
+  `a_tracked_cell_short_of_frames_suspends`).
+- **A written 2 MiB page is copied whole** in a diff: ballast's 8 MiB
+  may be mapped in 2 MiB pages, so its in-kernel diff holds up to one of
+  them.

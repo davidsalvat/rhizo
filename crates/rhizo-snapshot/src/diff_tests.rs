@@ -144,8 +144,8 @@ fn tracked_saves_diff<F: EntryFormat>() {
     let whole = again.export(&mem, crc32c);
     // A diff without tracking leaves the id and the marks as they were.
     let untracked = again.export_tracked(&mem, crc32c, None, Some(7));
-    assert_eq!(tree::ids(&untracked[..untracked.len() - 4]), (0, 7));
-    assert_eq!(again.export_id(), 7);
+    assert_eq!(tree::ids(&untracked[..untracked.len() - CHECKSUM]), (0, 7));
+    assert_eq!(again.export_id(), 0);
     assert_eq!(clean(&again), [false, true, false, true, true, true]);
     let diff = again.export_tracked(&mem, crc32c, Some(8), Some(7));
     assert_eq!(diff.len(), untracked.len());
