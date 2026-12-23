@@ -352,9 +352,22 @@ fn approvals_are_of_the_module_shown() {
     };
     host.load_module(echo, b"net", b"1", &[1; 64], false, Egress::None, MIN)
         .expect("a module");
+    // Cells filled their half of the audit ring: the add's own record is
+    // dropped, the operator still finds the add, and its answer is
+    // recorded (change `audit-every-refusal`, design D3).
+    use crate::audit::Kind;
+    while crate::audit::take().is_some() {}
+    for _ in 0..1000 {
+        crate::audit::caused(Kind::Moved, 1, 0, &[b'm'; 100]);
+    }
     let id = asked(&mut host, b"1");
     files(&mut host, b"shown");
     assert!(host.answer_approval(id, true));
+    let kept: Vec<_> = core::iter::from_fn(crate::audit::take)
+        .map(|r| r.kind)
+        .filter(|&k| k != Kind::Moved)
+        .collect();
+    assert_eq!(kept, [Kind::Approved]);
     let id = asked(&mut host, b"2");
     assert_eq!(
         host.output(agent),
