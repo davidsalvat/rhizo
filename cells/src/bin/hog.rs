@@ -16,7 +16,9 @@
 //!   prints `pipes N`;
 //! - `cache`: writes 64 KiB of new contents into a file and maps it, 1024
 //!   times or until refused, keeping every mapping (file pages kept for
-//!   its domain), and prints `maps N`.
+//!   its domain), and prints `maps N`;
+//! - `holes`: writes one byte near the end of the largest file there can
+//!   be, in 64 files or until refused, and prints `files N`.
 //!
 //! Never run on Linux.
 #![no_std]
@@ -138,6 +140,29 @@ fn cache() -> usize {
     maps
 }
 
+/// Writes the last byte of the largest file there can be (256 MiB) in 64
+/// files, or until refused; returns the files written.
+fn holes() -> usize {
+    for made in 0..64 {
+        let path = [b'/', b'h', b'0' + made as u8, 0];
+        let fd = syscall(
+            nr::OPENAT,
+            [AT_FDCWD, path.as_ptr() as usize, O_RDWR_CREAT, 0o600, 0, 0],
+        );
+        check(fd >= 0, "open");
+        let at = (256 << 20) - 1;
+        let n = syscall(
+            nr::PWRITE64,
+            [fd as usize, CHUNK.as_ptr() as usize, 1, at, 0, 0],
+        );
+        if n != 1 {
+            check(n == ENOSPC, "write fails with ENOSPC");
+            return made;
+        }
+    }
+    64
+}
+
 /// Prints `what N` and `exhausted`, and keeps everything until ended.
 fn hold(what: &[u8], n: usize) -> i32 {
     print(what);
@@ -169,6 +194,9 @@ fn main() -> i32 {
     }
     if arg(1) == Some(b"cache") {
         return hold(b"maps", cache());
+    }
+    if arg(1) == Some(b"holes") {
+        return hold(b"files", holes());
     }
     if arg(1) == Some(b"write") {
         write_file();

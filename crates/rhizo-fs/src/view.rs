@@ -586,11 +586,10 @@ impl Tables {
     ) -> Result<Option<usize>> {
         let limit = &file.volume.0.limit;
         file.with(|t, fd| {
-            if !t.holds_block(fd, at) {
-                if t.disk().is_some() {
-                    return t.write_stored(fd, at, len, fill);
-                }
-                Volume::room(t, limit, BLOCK as u64)?;
+            match t.write_cost(fd, at) {
+                0 => {}
+                _ if t.disk().is_some() => return t.write_stored(fd, at, len, fill),
+                more => Volume::room(t, limit, more)?,
             }
             t.write_with(fd, at, len, fill)
         })
@@ -741,14 +740,7 @@ impl Tables {
         let (dir, name, there) = self.mount_point(at)?;
         let free = self.inodes.iter().filter(|i| i.is_none()).count()
             + INODES_MAX.saturating_sub(self.inodes.len());
-        let blocks: u64 = view
-            .0
-            .iter()
-            .map(|i| match &i.node {
-                Node::File(f) => f.held(),
-                _ => 0,
-            })
-            .sum();
+        let (blocks, holes) = File::held_among(&view.0);
         if free < view.0.len() || self.used + blocks > DATA_MAX / BLOCK as u64 {
             return Err(Error::NoSpace);
         }
@@ -788,6 +780,7 @@ impl Tables {
             self.inodes[numbers[i] as usize] = Some(record);
         }
         self.used += blocks;
+        self.holes += holes;
         self.link(dir, name, numbers[0]);
         self.add_mount(Mount {
             at: numbers[0],
@@ -880,7 +873,9 @@ impl Tables {
                 }
                 node => {
                     if let Node::File(f) = node {
-                        tree.used += f.held();
+                        let (held, holes) = f.held();
+                        tree.used += held;
+                        tree.holes += holes;
                     }
                     Arc::clone(held)
                 }
@@ -910,7 +905,9 @@ impl Tables {
         // mount point.
         for &ino in &moved[1..] {
             if let Node::File(f) = &self.inode(ino).node {
-                self.used -= f.held();
+                let (held, holes) = f.held();
+                self.used -= held;
+                self.holes -= holes;
             }
             self.inodes[ino as usize] = None;
         }
@@ -1140,7 +1137,11 @@ impl Tables {
         for &ino in &gone {
             match &self.inode(ino).node {
                 Node::Dir { entries, .. } => self.names -= names_of(entries),
-                Node::File(f) => self.used -= f.held(),
+                Node::File(f) => {
+                    let (held, holes) = f.held();
+                    self.used -= held;
+                    self.holes -= holes;
+                }
                 Node::Stored(_) | Node::Socket(_) | Node::Kept(_) => {}
             }
             if ino != root {

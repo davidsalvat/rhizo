@@ -159,12 +159,10 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
     while done < len {
         let at = addr.wrapping_add(done);
         let n = piece(at, len - done);
-        // A piece takes at most one new block, counted against the cell's
-        // memory (design D4 of `add-cell-hierarchy`).
-        let most = match cx.fs.holds_block(fd, start + done) {
-            true => 0,
-            false => FILE_BLOCK,
-        };
+        // A piece takes at most one new block and the holes before it,
+        // counted against the cell's memory (design D4 of
+        // `add-cell-hierarchy`).
+        let most = cx.fs.write_cost(fd, start + done);
         let before = cx.held();
         let room = match most {
             0 => cx.has_counted(n as u64),

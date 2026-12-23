@@ -11,6 +11,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_holds_a_bounded_share_of_sockets),
     ktest_case!(pipes_count),
     ktest_case!(kept_file_pages_count),
+    ktest_case!(file_holes_count),
 ];
 
 /// Memory a hostile cell with an 8 MiB quota (`memory`) may take beyond
@@ -213,4 +214,23 @@ fn a_cell_holds_a_bounded_share_of_sockets() {
             "{out}"
         );
     }
+}
+
+/// A cell with an 8 MiB memory quota writes one byte at the end of file
+/// after file of 256 MiB, each a hole but for its last block: the lists of
+/// the holes count in its quota.
+fn file_holes_count() {
+    const QUOTA: u64 = 8 << 20;
+    let before = memory_balance();
+    let mut host = Host::new();
+    let free = memory::free_bytes();
+    let hog = spawn(&mut host, "hog", &[b"holes"]);
+    let quota = Quota {
+        memory: QUOTA,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(hog, quota));
+    exhausted_within(&mut host, hog, free, QUOTA + SLACK);
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
 }
