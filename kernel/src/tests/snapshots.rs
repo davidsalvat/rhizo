@@ -10,6 +10,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(suspend_resume_after_every_step_is_invisible_lazy),
     ktest_case!(suspend_between_parallel_runs_is_invisible),
     ktest_case!(suspend_returns_all_memory),
+    ktest_case!(a_cell_in_a_call_on_a_volume_is_not_copied),
     ktest_case!(lazy_resume_restores_only_touched_pages),
     ktest_case!(a_fork_short_of_frames_loses_no_page),
     ktest_case!(suspended_cells_hold_no_kernel_resources),
@@ -22,6 +23,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_tracked_cell_short_of_frames_suspends),
     ktest_case!(large_files_suspend_with_one_copy_of_room),
     ktest_case!(a_file_with_no_room_to_decode_is_refused),
+    ktest_case!(a_file_of_holes_with_no_room_to_decode_is_refused),
+    ktest_case!(free_inodes_with_no_room_to_decode_are_refused),
+    ktest_case!(names_with_no_room_to_decode_are_refused),
 ];
 
 /// `snapshot` as a file read back: its pages held as bytes, restored lazily
@@ -101,6 +105,29 @@ fn suspend_returns_all_memory() {
         before,
         "the suspended cell held nothing but its snapshot"
     );
+}
+
+/// No way to copy a cell takes one the snapshot format does not hold whole
+/// (`rhizo_snapshot::can_capture`); it runs on as it was. A save and a
+/// bundle are made of what a suspend gives.
+fn a_cell_in_a_call_on_a_volume_is_not_copied() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "counter", &[]);
+    host.step();
+    host.set_done(id, 4096);
+    assert!(host.suspend(id).is_none());
+    let tree = host
+        .suspend_tree(id, rhizo_cap::Actor::Host)
+        .expect("the host's");
+    assert!(tree.is_empty(), "nothing to save or bundle");
+    assert!(host.fork(id, 1).is_none());
+    assert!(!host.freeze(id), "no template of it");
+    assert_eq!(host.live(), 1);
+    host.set_done(id, 0);
+    let copy = host.fork(id, 1).expect("whole again")[0];
+    host.run(|_| false);
+    assert_eq!(ended(&host, id).0, Ending::Exit(0));
+    assert_eq!(ended(&host, copy).0, Ending::Exit(0));
 }
 
 fn lazy_resume_restores_only_touched_pages() {
@@ -592,4 +619,118 @@ fn a_file_with_no_room_to_decode_is_refused() {
     assert!(host.read_snapshot(bytes).is_ok(), "with room");
     drop(host);
     assert_eq!(memory_balance(), before, "every frame back");
+}
+
+/// A small file full of holes (24 files of 256 MiB with one block each:
+/// 1.7 MiB of snapshot, 12 MiB of block lists once decoded) is refused
+/// `NoMemory`, alone and as a bundle, with room for its bytes and not for
+/// its lists, where decoding it ended the kernel; with room for both, it
+/// loads.
+fn a_file_of_holes_with_no_room_to_decode_is_refused() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let mut files = rhizo_fs::Fs::new();
+    let create = rhizo_fs::OpenFlags {
+        write: true,
+        create: true,
+        ..Default::default()
+    };
+    for i in 0..24 {
+        let fd = files.open(None, &[b'/', b'a' + i], create, 1).unwrap();
+        let end = Some(rhizo_fs::DATA_MAX - 1);
+        assert_eq!(files.write(fd, b"x", end), Ok(1));
+        files.close(fd).unwrap();
+    }
+    let image = crate::cell::test_image("idle");
+    let id = host.spawn_with_files(image, &[b"idle"], files, true, false);
+    let id = id.expect("spawn");
+    while host.output(id) != Some(b"idle\n") {
+        host.step();
+    }
+    let snapshot = host.suspend(id).expect("live");
+    let bytes = snapshot.export(&DirectMap, arch::mem::crc32c);
+    drop(snapshot);
+    assert!(bytes.len() < 3 << 20, "{} bytes", bytes.len());
+    let bundle = rhizo_snapshot::bundle::encode(
+        arch::user::MACHINE,
+        &[(None, bytes.clone())],
+        arch::mem::crc32c,
+    );
+    let kept = memory::with_frames(|f| memory::kept_frames(f)).unwrap() as usize;
+    let room = |mib: usize| kept + (mib << 20) / FRAME_SIZE as usize;
+    let copy = bytes.clone();
+    let read = short_of_frames(room(4), || host.read_snapshot(copy).err());
+    assert_eq!(read, Some(FormatError::NoMemory));
+    let loaded = short_of_frames(room(6), || host.load_bundle(&bundle).is_ok());
+    assert!(!loaded, "a bundle of it");
+    assert_eq!(host.live(), 0, "nothing made");
+    let read = short_of_frames(room(32), || host.read_snapshot(bytes).is_ok());
+    assert!(read, "with room");
+    let ids = short_of_frames(room(40), || host.load_bundle(&bundle).ok());
+    assert!(host.kill(ids.expect("a bundle, with room")[0]));
+    drop((host, bundle));
+    assert_eq!(memory_balance(), before, "every frame back");
+}
+
+/// The export of an idle cell with `inodes`, `slots` of them, as its inode
+/// table and nothing open in place of its files: refused `NoMemory` with
+/// room for its bytes and not for its table once decoded; with room, it
+/// reads.
+fn refused_with_no_room_for_inodes(slots: usize, inodes: &[u8]) {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "idle", &[]);
+    while host.output(id) != Some(b"idle\n") {
+        host.step();
+    }
+    let snapshot = host.suspend(id).expect("live");
+    let mut bytes = snapshot.export(&DirectMap, arch::mem::crc32c);
+    let old = snapshot.files_bytes().len();
+    let at = bytes.windows(old).position(|w| w == snapshot.files_bytes());
+    let at = at.expect("its files");
+    drop(snapshot);
+    // Working directory, the inodes, no descriptions, descriptors or
+    // objects, and no input.
+    let ends = [&[0; 4], &(slots as u32).to_le_bytes()[..], inodes].concat();
+    let files = [&ends[..], &[0; 12], &[0xff; 4]].concat();
+    bytes.splice(at..at + old, files.iter().copied());
+    bytes[at - 8..at].copy_from_slice(&(files.len() as u64).to_le_bytes());
+    let end = bytes.len() - 4;
+    let crc = arch::mem::crc32c(&bytes[..end]);
+    bytes[end..].copy_from_slice(&crc.to_le_bytes());
+    assert!(bytes.len() < 7 << 19, "{} bytes", bytes.len());
+    let kept = memory::with_frames(|f| memory::kept_frames(f)).unwrap() as usize;
+    let room = |mib: usize| kept + (mib << 20) / FRAME_SIZE as usize;
+    let copy = bytes.clone();
+    let read = short_of_frames(room(4), || host.read_snapshot(copy).err());
+    assert_eq!(read, Some(FormatError::NoMemory));
+    let read = short_of_frames(room(64), || host.read_snapshot(bytes).err());
+    assert_eq!(read, None, "with room");
+}
+
+/// A free slot of the inode table is one byte in the file and 8 in the
+/// kernel: 1 MiB of them ended it with 4 MiB free.
+fn free_inodes_with_no_room_to_decode_are_refused() {
+    let free = 1 << 20;
+    // An empty root (its kind, one link, its parent and no names).
+    let mut inodes = alloc::vec![0; 14 + free];
+    (inodes[0], inodes[2]) = (1, 1);
+    refused_with_no_room_for_inodes(1 + free, &inodes);
+}
+
+/// A name takes a few bytes in the file, and an entry and an allocation in
+/// the kernel: 100,000 empty files ended it with 4 MiB free.
+fn names_with_no_room_to_decode_are_refused() {
+    let n = 100_000u32;
+    let mut inodes = alloc::vec![1, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+    inodes.extend_from_slice(&n.to_le_bytes());
+    for i in 1..=n {
+        inodes.extend_from_slice(&6u16.to_le_bytes());
+        inodes.extend_from_slice(alloc::format!("{i:06}").as_bytes());
+        inodes.extend_from_slice(&i.to_le_bytes());
+    }
+    for _ in 0..n {
+        inodes.extend_from_slice(&[1, 1, 1, 0, 0, 0]);
+        inodes.extend_from_slice(&[0; 12]); // size, blocks
+    }
+    refused_with_no_room_for_inodes(1 + n as usize, &inodes);
 }

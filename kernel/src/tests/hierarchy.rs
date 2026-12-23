@@ -11,7 +11,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cascade_and_promote),
     ktest_case!(files_count_in_the_memory_limit),
     ktest_case!(a_reserved_root_keeps_its_memory),
+    ktest_case!(a_reserved_root_copies_file_pages),
     ktest_case!(kernel_endpoint_requests),
+    ktest_case!(endless_requests_do_not_hold_the_host),
     ktest_case!(children_from_inside),
     ktest_case!(a_revoked_handle_reaches_no_other_cell),
     ktest_case!(fork_bomb_from_inside),
@@ -283,6 +285,46 @@ fn a_reserved_root_keeps_its_memory() {
     assert_eq!(memory_balance(), before, "every frame came back");
 }
 
+/// A reserved root of 32 MiB maps a file, private and writable, before a cell
+/// without a memory limit takes memory until refused; it still writes that
+/// mapping and more until its own limit stops it: its copies of the file's
+/// pages come from what its limit set aside. The first round grows the
+/// kernel's tables, which keep their room.
+fn a_reserved_root_copies_file_pages() {
+    copies_beside_a_hog();
+    let before = memory_balance();
+    copies_beside_a_hog();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// One round of [`a_reserved_root_copies_file_pages`].
+fn copies_beside_a_hog() {
+    let mut host = Host::new();
+    let reserved = spawn(&mut host, "hog", &[b"copies", b"wait"]);
+    assert!(host.set_quota(reserved, quota(32)));
+    while host.output(reserved) != Some(b"mapped\n") {
+        host.step();
+    }
+    let unlimited = spawn(&mut host, "hog", &[b"hold"]);
+    while host.output(unlimited) != Some(b"exhausted\n") {
+        host.step();
+    }
+    assert!(host.write_file(reserved, b"/go", b""));
+    while host.finished(reserved).is_none()
+        && !host
+            .output(reserved)
+            .is_some_and(|o| o.ends_with(b"exhausted\n"))
+    {
+        host.step();
+    }
+    let out = match host.finished(reserved) {
+        Some(f) => f.output.clone(),
+        None => host.output(reserved).expect("still live").to_vec(),
+    };
+    let maps = out.iter().filter(|&&b| b == b'.').count();
+    assert!(maps >= 480, "of 512 its limit has room for: {maps}");
+}
+
 /// Spec `cell-hierarchy`, "Kernel endpoint" (task 4.2, design D10): a cell
 /// asks on `/run/rhizo/kernel` for a channel, derives a narrower end and
 /// revokes it, and is refused what it may not: a message that is no
@@ -328,6 +370,35 @@ fn asks() {
         ended(&host, denied),
         (Ending::Exit(0), "kernel 0\nchannel 13\nspawn 13\n".into())
     );
+    assert!(host.tree().is_empty());
+}
+
+/// Cells that ask the kernel without end, on every other CPU, hold neither
+/// the host, which still ends its run on time and kills them, nor a cell of
+/// another domain that asks once.
+fn endless_requests_do_not_hold_the_host() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let ask = |host: &mut Host, role: &[u8]| {
+        let id = spawn(host, "asker", &[role]);
+        host.grant_kernel(id, kernel::ALL).expect("kernel endpoint");
+        id
+    };
+    let floods: Vec<u32> = (0..crate::smp::count().max(2) - 1)
+        .map(|_| ask(&mut host, b"flood"))
+        .collect();
+    host.run_until(crate::cell::now_ns() + 50_000_000, |_| false);
+    let one = ask(&mut host, b"basics");
+    let limit = crate::cell::now_ns() + 5_000_000_000;
+    host.run_until(limit, |h| h.finished(one).is_some());
+    assert_eq!(
+        host.finished(one).map(|f| f.ending),
+        Some(Ending::Exit(0)),
+        "answered among them"
+    );
+    for id in floods {
+        assert!(host.kill(id));
+    }
     assert!(host.tree().is_empty());
 }
 

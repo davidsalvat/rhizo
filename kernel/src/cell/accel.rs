@@ -31,6 +31,7 @@ use rhizo_hal::PhysicalMemory;
 use rhizo_net::{Addr, Error as NetError, Family, Type};
 
 const EACCES: u32 = 13;
+const EAGAIN: u32 = 11;
 const EIO: u32 = 5;
 const EINVAL: u32 = 22;
 const ENOENT: u32 = 2;
@@ -248,6 +249,15 @@ impl Session {
             imported: 0,
             restoring: None,
         }
+    }
+
+    /// Whether a turn of `len` more bytes is past what a queue holds: the
+    /// kernel keeps no more turns than a snapshot does ([`queues`]).
+    fn full(&self, len: usize) -> bool {
+        use rhizo_cap::limits::{QUEUE_BYTES_MAX, QUEUE_MESSAGES_MAX};
+        // A turn's message: `max`, then its tokens.
+        let bytes: usize = self.turns.iter().map(|t| 4 + 4 * t.tokens.len()).sum();
+        self.turns.len() >= QUEUE_MESSAGES_MAX as usize || bytes + len > QUEUE_BYTES_MAX as usize
     }
 
     /// Adds `tokens` to the ids of its context, if it keeps them.
@@ -907,6 +917,7 @@ impl Host {
         // Read once, at the first turn: the command line is not parsed on
         // every request.
         let at = LINK.with(|l| *l.at.get_or_insert_with(|| crate::wire::options().accel));
+        let mut served = 0;
         loop {
             let (end, bytes, first) = next;
             // No broker: every turn fails.
@@ -917,6 +928,11 @@ impl Host {
             if let Some(e) = refused {
                 let failed = Answer::Failed(e).encode();
                 self.with_handles(|net, _, _| net.answer_turn(end, &failed).ok());
+            }
+            served += 1;
+            if served == super::asks::SERVED_MAX {
+                super::asks::asked();
+                break;
             }
             match self.with_handles(|net, _, _| net.take_turn()) {
                 Some(n) => next = n,
@@ -943,6 +959,9 @@ impl Host {
         if !first {
             LINK.with(|l| {
                 let s = l.sessions.iter_mut().find(|s| s.end == end).ok_or(EIO)?;
+                if s.full(bytes.len()) {
+                    return Err(EAGAIN);
+                }
                 s.turns.push_back(turn);
                 Ok::<(), u32>(())
             })?;

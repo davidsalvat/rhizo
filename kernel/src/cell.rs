@@ -100,6 +100,8 @@ use handles::*;
 pub use host::*;
 pub use image::*;
 use live::*;
+#[cfg(feature = "control")]
+pub use modules::LOCKFILES_TAKEN;
 pub use pages::*;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use pause::*;
@@ -114,9 +116,11 @@ pub use volumes::abandon_volume_request;
 #[cfg(feature = "ktest")]
 pub use volumes::{VolumeError, detach_volume, volume_result};
 
-/// How long a snapshot transfer through the network card may go without
-/// moving a byte.
+/// How long a snapshot transfer through the network card may take for each
+/// [`TRANSFER_STEP`] bytes, to connect and to end (design D2 of
+/// `scoped-transfers`): it holds the control loop.
 const TRANSFER_STALL_NS: u64 = 10_000_000_000;
+const TRANSFER_STEP: usize = 1 << 20;
 
 /// Why a snapshot transfer through the network card failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +129,7 @@ pub enum Transfer {
     Net(rhizo_net::Error),
     /// The host closed before sending every byte.
     Short,
-    /// No byte moved for [`TRANSFER_STALL_NS`].
+    /// Fewer than [`TRANSFER_STEP`] bytes moved in [`TRANSFER_STALL_NS`].
     Stalled,
 }
 

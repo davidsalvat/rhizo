@@ -26,7 +26,7 @@ use core::fmt;
 use rhizo_cell::memory::{self, Pager};
 use rhizo_cell::quota::Quota;
 use rhizo_cell::space::{self, Frames, TooManyRanges, WxRanges};
-use rhizo_cell::threads::Wait;
+use rhizo_cell::threads::{Thread, Wait};
 use rhizo_cell::{Cell, FpState, MMAP_BASE, STACK_LIMIT, STACK_TOP, USER_END};
 use rhizo_hal::{Console, PhysicalMemory, Tlb};
 use rhizo_mm::paging::{EntryFormat, PageFlags, PageTable};
@@ -712,6 +712,10 @@ const AT_FDCWD: u64 = -100i64 as u64;
 /// What a call returns when it must wait ([`Outcome::Block`]); never a
 /// Linux result.
 const BLOCK: i64 = i64::MIN;
+/// As [`BLOCK`], for the disk of a volume ([`Wait::Volume`]).
+const VOLUME: i64 = BLOCK + 1;
+/// As [`BLOCK`], with the thread's [`Wait::Commit`] already set.
+const COMMIT: i64 = BLOCK + 2;
 /// Bytes copied per step when moving data between a cell and the kernel.
 const CHUNK: usize = 256;
 const MAP_PRIVATE: u64 = 0x02;
@@ -825,15 +829,24 @@ impl Abi {
                 Ok(args) => threads::clone(cell, cx, args),
                 Err(e) => e,
             },
-            Some(Sys::Write) => match files::write(cx, cell.id, a[0], a[1], a[2], None) {
-                EPIPE_RESULT => return signals::broken_pipe(cell, cx, a[0], 0),
-                r => r,
-            },
-            Some(Sys::Writev) => match writev(cx, cell.id, a[0], a[1], a[2], false) {
-                EPIPE_RESULT => return signals::broken_pipe(cell, cx, a[0], 0),
-                r => r,
-            },
-            Some(Sys::Readv) => writev(cx, cell.id, a[0], a[1], a[2], true),
+            Some(Sys::Write) => {
+                let thread = cell.threads.current_mut();
+                match files::write(cx, thread, cell.id, a[0], a[1], a[2], None) {
+                    EPIPE_RESULT => return signals::broken_pipe(cell, cx, a[0], 0),
+                    r => r,
+                }
+            }
+            Some(Sys::Writev) => {
+                let thread = cell.threads.current_mut();
+                match writev(cx, thread, cell.id, a[0], a[1], a[2], false) {
+                    EPIPE_RESULT => return signals::broken_pipe(cell, cx, a[0], 0),
+                    r => files::written(cx, thread, a[0] as u32, r),
+                }
+            }
+            Some(Sys::Readv) => {
+                let thread = cell.threads.current_mut();
+                writev(cx, thread, cell.id, a[0], a[1], a[2], true)
+            }
             Some(Sys::Pipe2) => poll::pipe2(cx, a[0], a[1]),
             Some(Sys::Pipe) => poll::pipe2(cx, a[0], 0),
             Some(Sys::Eventfd2) => poll::eventfd2(cx, a[0], a[1]),
@@ -985,14 +998,20 @@ impl Abi {
             Some(Sys::Openat) => files::openat(cx, self.arch, cell, a[0], a[1], a[2]),
             Some(Sys::Open) => files::openat(cx, self.arch, cell, AT_FDCWD, a[0], a[1]),
             Some(Sys::Close) => files::close(cx, a[0]),
-            Some(Sys::Read) => files::read(cx, a[0], a[1], a[2], None),
+            Some(Sys::Read) => files::read(cx, cell.threads.current_mut(), a[0], a[1], a[2], None),
             Some(Sys::Pread) => match a[3] as i64 {
                 at if at < 0 => -EINVAL,
-                at => files::read(cx, a[0], a[1], a[2], Some(at as u64)),
+                at => {
+                    let thread = cell.threads.current_mut();
+                    files::read(cx, thread, a[0], a[1], a[2], Some(at as u64))
+                }
             },
             Some(Sys::Pwrite) => match a[3] as i64 {
                 at if at < 0 => -EINVAL,
-                at => files::write(cx, cell.id, a[0], a[1], a[2], Some(at as u64)),
+                at => {
+                    let thread = cell.threads.current_mut();
+                    files::write(cx, thread, cell.id, a[0], a[1], a[2], Some(at as u64))
+                }
             },
             Some(Sys::Lseek) => files::lseek(cx, a[0], a[1], a[2]),
             Some(Sys::Getdents64) => files::getdents64(cx, a[0], a[1], a[2]),
@@ -1007,7 +1026,7 @@ impl Abi {
             Some(Sys::Getcwd) => files::getcwd(cx, a[0], a[1]),
             Some(Sys::Chdir) => files::chdir(cx, a[0]),
             Some(Sys::Ftruncate) => files::ftruncate(cx, a[0], a[1]),
-            Some(Sys::Fsync) => files::fsync(cx, a[0]),
+            Some(Sys::Fsync) => files::fsync(cx, cell.threads.current_mut(), a[0]),
             Some(Sys::Dup) => files::dup(cx, a[0], 0, false, false),
             Some(Sys::Dup2) => match cx.fs.kind(a[0] as u32) {
                 Ok(_) if a[0] as u32 == a[1] as u32 => (a[1] as u32).into(),
@@ -1062,7 +1081,12 @@ impl Abi {
         if let Some(seen) = fs_seen {
             wake_on_fs_change(cell, cx.fs.changes() != seen);
         }
-        if result == BLOCK {
+        // One comparison with a number the instruction holds: no Linux result
+        // is that low.
+        if result <= -4096 {
+            if result != BLOCK {
+                return self.wait_for_disk(cell, result);
+            }
             cell.regs_mut().pc -= self.arch.syscall_len();
             cell.threads.block(Wait::Io { until: cx.deadline });
             return Outcome::Block;
@@ -1070,6 +1094,56 @@ impl Abi {
         // The result goes in x0 / rax, which is gpr[0] on both.
         cell.regs_mut().gpr[0] = result as u64;
         Outcome::Resume
+    }
+
+    /// The calling thread waits for the disk, as `result` says ([`VOLUME`]
+    /// or [`COMMIT`]).
+    #[cold]
+    #[inline(never)]
+    fn wait_for_disk(&self, cell: &mut Cell, result: i64) -> Outcome {
+        debug_assert!(matches!(result, VOLUME | COMMIT), "no such wait: {result}");
+        let thread = cell.threads.current_mut();
+        if result == VOLUME {
+            thread.wait = Wait::Volume;
+        }
+        if result == VOLUME || thread.done != 0 {
+            thread.regs.pc -= self.arch.syscall_len(); // made again
+        }
+        Outcome::Block
+    }
+
+    /// The disk answered requests of volumes `cell` has, or one of its views
+    /// was revoked: threads waiting for a block make their calls again, and
+    /// the calls whose commit is durable, or never will be (`EIO`), end
+    /// (design D6 of `add-volumes`). Returns whether a thread can run now
+    /// that could not. To be called before anything else is mounted in
+    /// place of a view revoked.
+    pub fn disk_answered(&self, cell: &mut Cell, fs: &rhizo_fs::Fs) -> bool {
+        let mut woken = false;
+        for t in cell.threads.iter_mut() {
+            match t.wait {
+                Wait::Volume => {}
+                Wait::Commit {
+                    result,
+                    mount,
+                    number,
+                } => match fs.is_durable(mount, number) {
+                    Ok(false) => continue,
+                    Ok(true) if t.done != 0 => {}
+                    Ok(true) => t.regs.gpr[0] = result as u64,
+                    Err(e) => {
+                        if core::mem::take(&mut t.done) != 0 {
+                            t.regs.pc += self.arch.syscall_len();
+                        }
+                        t.regs.gpr[0] = files::err(e) as u64;
+                    }
+                },
+                _ => continue,
+            }
+            t.wait = Wait::Ready;
+            woken = true;
+        }
+        woken
     }
 
     /// Runs `call`, a socket call that may make a socket or bind an
@@ -1115,9 +1189,11 @@ impl Abi {
     }
 }
 
-/// `writev`, or `readv` with `read`.
+/// `writev`, or `readv` with `read`; made again after a wait for a disk, it
+/// skips the bytes `thread` already moved.
 fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
+    thread: &mut Thread,
     cell: u32,
     fd: u64,
     iov: u64,
@@ -1127,7 +1203,8 @@ fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     if count > 1024 {
         return -EINVAL;
     }
-    let mut total = 0;
+    let mut skip = u64::from(core::mem::take(&mut thread.done));
+    let mut total = skip as i64;
     for i in 0..count {
         let mut entry = [0u8; 16];
         if cx.read(iov.wrapping_add(i * 16), &mut entry).is_err() {
@@ -1135,12 +1212,25 @@ fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
         }
         let base = u64::from_le_bytes(entry[..8].try_into().unwrap_or_default());
         let len = u64::from_le_bytes(entry[8..].try_into().unwrap_or_default());
+        let skipped = skip.min(len);
+        if skipped != 0 {
+            skip -= skipped;
+            if skipped == len {
+                continue;
+            }
+        }
+        let base = base.wrapping_add(skipped);
+        let len = (len - skipped).min(files::MAX_COUNT.saturating_sub(total as u64));
         let n = if read {
-            files::read(cx, fd, base, len, None)
+            files::read(cx, thread, fd, base, len, None)
         } else {
-            files::write(cx, cell, fd, base, len, None)
+            files::write_entry(cx, thread, cell, fd, base, len)
         };
         if n < 0 {
+            if n == VOLUME {
+                thread.done += total as u32;
+                return n;
+            }
             return if total == 0 { n } else { total };
         }
         total += n;
@@ -1178,15 +1268,7 @@ fn brk<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
             )
             .is_ok()
     } else {
-        space::unmap(
-            &cx.pt,
-            cx.mem,
-            cx.tlb,
-            cx.frames,
-            new_end,
-            old_end - new_end,
-        )
-        .is_ok()
+        new_end == old_end || munmap(cx, new_end, old_end - new_end) == 0
     };
     if ok {
         cell.brk = want;
@@ -1340,10 +1422,9 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
     };
     if fixed {
         // What was mapped there goes, as on Linux.
-        if space::unmap(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, len).is_err() {
+        if unmap(cx, addr, len).is_err() {
             return -ENOMEM;
         }
-        cx.pager.discard(addr, len);
     }
     set_wx(cx.pager, ranges);
     let pf = page_flags(prot);
@@ -1379,6 +1460,28 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
     addr as i64
 }
 
+/// [`space::unmap`] for a cell that may be lazily resumed: its pages still
+/// in the snapshot go too. One that `addr..addr + len` would split is
+/// brought in first, to be refused as any other.
+fn unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    addr: u64,
+    len: u64,
+) -> Result<(), space::UnmapError> {
+    if cx.pager.has_pending() {
+        let end = addr + len;
+        if !addr.is_multiple_of(LARGE_PAGE_SIZE) {
+            cx.pager.page_in(&cx.pt, cx.mem, addr, false);
+        }
+        if !end.is_multiple_of(LARGE_PAGE_SIZE) {
+            cx.pager.page_in(&cx.pt, cx.mem, end - 1, false);
+        }
+    }
+    space::unmap(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, len)?;
+    cx.pager.discard(addr, len);
+    Ok(())
+}
+
 fn munmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
@@ -1391,9 +1494,8 @@ fn munmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
     let Ok(ranges) = wx_after(cx.pager.wx(), addr, end, false, true) else {
         return -ENOMEM; // as Linux, when a split needs one area too many
     };
-    match space::unmap(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, end - addr) {
+    match unmap(cx, addr, end - addr) {
         Ok(()) => {
-            cx.pager.discard(addr, end - addr);
             set_wx(cx.pager, ranges);
             0
         }
@@ -1762,9 +1864,8 @@ fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
         // Inaccessible pages hold nothing: their memory goes, and in the
         // mapping area their addresses stay reserved (design D4 of
         // `add-dynamic-linking`).
-        return match space::unmap(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, end - addr) {
+        return match unmap(cx, addr, end - addr) {
             Ok(()) => {
-                cx.pager.discard(addr, end - addr);
                 set_wx(cx.pager, ranges);
                 0
             }
@@ -1951,3 +2052,5 @@ mod hostile;
 mod net_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod volume_tests;
