@@ -7,6 +7,7 @@
 //! ended by `SIGKILL`, which nothing can catch.
 
 use crate::client::Client;
+use crate::screen;
 use crate::state::Dir;
 use rhizo_control::{Body, Request};
 use std::io::Read;
@@ -57,7 +58,9 @@ pub fn read_keys(mut input: impl Read, signals: &SyncSender<u8>) -> Stop {
             Some(Key::Signal(sig)) => match signals.try_send(sig) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => {
-                    eprintln!("[rhizo] signal {sig} not sent: {QUEUED} still wait for the VM");
+                    screen::warn(&format!(
+                        "signal {sig} not sent: {QUEUED} still wait for the VM"
+                    ));
                 }
                 Err(TrySendError::Disconnected(_)) => return Stop::Closed,
             },
@@ -80,8 +83,8 @@ fn send(dir: &Dir, cell: u32, signals: &Receiver<u8>) {
         };
         match Client::connect(dir).and_then(|mut c| c.call(&request)) {
             Ok(reply) if matches!(reply.body, Body::Signaled { .. }) => {}
-            Ok(reply) => eprintln!("[rhizo] unexpected reply {:?}", reply.body),
-            Err(e) => eprintln!("[rhizo] {e}"),
+            Ok(reply) => screen::warn(&format!("unexpected reply {:?}", reply.body)),
+            Err(e) => screen::warn(&e),
         }
     }
 }
@@ -135,13 +138,13 @@ impl Terminal {
 /// thread reads them and another sends the signals, so that Ctrl-] works
 /// whatever the server does. Ctrl-] puts the terminal back and exits.
 pub fn start(_terminal: &Terminal, dir: Dir, cell: u32) {
-    eprintln!("[rhizo] attached to cell {cell} ({KEYS})");
+    screen::warn(&format!("attached to cell {cell} ({KEYS})"));
     let (signals, queued) = sync_channel(QUEUED);
     std::thread::spawn(move || send(&dir, cell, &queued));
     std::thread::spawn(move || {
         if read_keys(std::io::stdin().lock(), &signals) == Stop::Detach {
             restore();
-            eprintln!("[rhizo] detached from cell {cell}, which runs on");
+            screen::warn(&format!("detached from cell {cell}, which runs on"));
             std::process::exit(0);
         }
     });
