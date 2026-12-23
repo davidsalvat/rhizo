@@ -697,7 +697,40 @@ fn promoted_copies_weigh_no_more() {
     }
     assert_eq!(host.tree().get(root).expect("live").weight(), 100);
     assert!(!host.shares_by_weight(), "back to round robin");
-    assert!(host.kill(root) && host.kill(other));
+    // A successor has all of its weight, as nobody else used it.
+    let heir = Spec {
+        on_parent_end: OnParentEnd::Promote,
+        ..child(1, 1 << 50, 0, u32::MAX)
+    };
+    let heir = spinner_under(&mut host, root, heir);
+    assert!(host.kill(root));
+    assert_eq!(host.tree().get(heir).expect("kept").weight(), 100);
+    assert!(!host.shares_by_weight(), "still round robin");
+    assert!(host.kill(heir) && host.kill(other));
+
+    // Nothing is left to give of a weight of 1: refused and audited.
+    let least = spawn(&mut host, "spin", &[]);
+    parent(&mut host, least, 1);
+    let spec = Spec {
+        limits: host.tree().get(least).expect("live").limits(),
+        weight: 1,
+        ..Spec::default()
+    };
+    host.place(least, HOST, spec, 0).expect("the least weight");
+    let id = spinner_under(&mut host, least, child(1, 1 << 50, 0, u32::MAX));
+    let _ = core::iter::from_fn(crate::audit::take).count();
+    assert_eq!(
+        host.reparent(id, HOST, Actor::Cell(least)),
+        Err(TreeError::Budget)
+    );
+    let refused = core::iter::from_fn(crate::audit::take)
+        .find(|r| r.kind == Kind::Tree && r.cell == id)
+        .expect("audited");
+    assert_eq!(
+        refused.detail,
+        b"promotion refused: no part left of a CPU weight"
+    );
+    assert!(host.kill(least));
 }
 
 /// The other ways to become a root (design D8 of `bound-promotion`): a

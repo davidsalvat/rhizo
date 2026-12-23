@@ -760,6 +760,9 @@ impl Host {
             return Err(TreeError::Invalid);
         }
         let (saved, old, old_pid) = (n.spec(), n.parent(), n.pid());
+        // Only a cell just made is placed, never a promoted one, whose
+        // weight its end here would give back to its lender.
+        debug_assert_eq!(self.tree.get().lender(id), HOST);
         // Into another domain (a root's is new), it first takes private
         // copies of what it shares, or stays (design D21).
         let domain = n.domain();
@@ -932,15 +935,21 @@ impl Host {
         let now = super::budgets::clock();
         let planned =
             self.tree_room(|t| t.plan_reparent(id, to, by, &|_| used, now, &mut fresh_domain));
-        if planned.is_err()
-            && to == HOST
-            && by != Actor::Host
-            && let Some(h) = self.tree.get().cpu_holder(old)
-        {
-            let detail = alloc::format!(
-                "promotion refused: cell {h} above has a CPU cap or an exclusive CPU set"
-            );
-            crate::audit::deny(Kind::Tree, id, 0, detail.as_bytes());
+        // A cell's promotion refused by a limit names it (design D7 of
+        // `bound-promotion`).
+        if to == HOST && by != Actor::Host {
+            let tree = self.tree.get();
+            let limit = match planned {
+                Err(TreeError::Denied) if !tree.in_module(id) => tree.cpu_holder(old).map(|h| {
+                    alloc::format!("cell {h} above has a CPU cap or an exclusive CPU set")
+                }),
+                Err(TreeError::Budget) => Some("no part left of a CPU weight".into()),
+                _ => None,
+            };
+            if let Some(limit) = limit {
+                let detail = alloc::format!("promotion refused: {limit}");
+                crate::audit::deny(Kind::Tree, id, 0, detail.as_bytes());
+            }
         }
         let mut change = planned?;
         if cpus != 0 {
