@@ -656,13 +656,7 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             let (wake, _, entry) = self.sleeping.remove(i)?;
             return Some((entry, Some(wake)));
         }
-        for cpu in 0..self.queues.len() {
-            if let Some(i) = self.queues[cpu].iter().position(|e| e.1 == key) {
-                self.share.dequeued(cpu, key);
-                return self.queues[cpu].remove(i).map(|(_, _, e)| (e, None));
-            }
-        }
-        if let Some(entry) = self.take_waiting(key) {
+        if let Some(entry) = self.take(key).or_else(|| self.take_waiting(key)) {
             return Some((entry, None));
         }
         let i = self.sleeping.iter().position(|e| e.1 == key)?;
@@ -676,10 +670,13 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// sleeps, waits or is unknown: a sleeper whose time has come is
     /// runnable only once [`wake_due`](Self::wake_due) has moved it.
     pub fn take(&mut self, key: u32) -> Option<T> {
-        self.queues.iter_mut().find_map(|queue| {
-            let i = queue.iter().position(|e| e.1 == key)?;
-            queue.remove(i).map(|(_, _, e)| e)
-        })
+        for cpu in 0..self.queues.len() {
+            if let Some(i) = self.queues[cpu].iter().position(|e| e.1 == key) {
+                self.share.dequeued(cpu, key);
+                return self.queues[cpu].remove(i).map(|(_, _, e)| e);
+            }
+        }
+        None
     }
 
     /// Removes some entry, if there is one (to empty the scheduler).

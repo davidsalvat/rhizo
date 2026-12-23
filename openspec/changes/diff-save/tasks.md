@@ -13,7 +13,7 @@
 
 ## 2. Kernel
 
-- [ ] 2.1 Tracked save, the clean-page fault, diff save and its refusal (D1, D2); verify the in-kernel tests of the new `snapshots` scenarios and `cargo xtask ci` on both architectures
+- [x] 2.1 Tracked save, the clean-page fault, diff save and its refusal (D1, D2); verify the in-kernel tests of the new `snapshots` scenarios and `cargo xtask ci` on both architectures
 
 ## 3. Control plane
 

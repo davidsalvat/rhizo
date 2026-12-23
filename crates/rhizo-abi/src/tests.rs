@@ -13,7 +13,7 @@ pub(crate) struct FakeServices {
     log: String,
     pub(crate) clock: u64,
     /// Bytes the cell may still store (`None`: unlimited).
-    room: Option<u64>,
+    pub(crate) room: Option<u64>,
     /// Word 0 of the FP/SIMD state "in the CPU" (`save_fp`), if any.
     cpu_fp: Option<u64>,
     /// The memory cells share (`memory`).
