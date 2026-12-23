@@ -602,6 +602,10 @@ pub mod testing {
             self.live.get(&phys).is_some_and(|e| e.1 > 1)
         }
 
+        fn is_shared_run(&self, phys: u64, count: u64) -> bool {
+            (0..count).any(|i| self.is_shared(phys + i * FRAME_SIZE, PageSize::Small))
+        }
+
         fn release(&mut self, phys: u64, size: PageSize) -> Option<u64> {
             let shared = self.is_shared(phys, size);
             self.free(phys, size);

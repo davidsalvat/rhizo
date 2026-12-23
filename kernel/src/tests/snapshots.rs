@@ -2,6 +2,7 @@
 
 use super::*;
 use rhizo_cell::MMAP_BASE;
+use rhizo_mm::paging::PageSize;
 use rhizo_snapshot::Data;
 
 /// This area's tests, in execution order.
@@ -22,6 +23,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_tracked_cell_short_of_frames_suspends),
     ktest_case!(read_only_pages_changed_between_saves),
     ktest_case!(kept_pages_through_forks_and_saves),
+    ktest_case!(a_one_word_write_diffs_one_small_page),
+    ktest_case!(two_threads_write_one_clean_large_page),
     ktest_case!(large_files_suspend_with_one_copy_of_room),
     ktest_case!(a_file_with_no_room_to_decode_is_refused),
     ktest_case!(a_file_of_holes_with_no_room_to_decode_is_refused),
@@ -697,6 +700,76 @@ fn kept_pages_through_forks_and_saves() {
     let diff = snapshot.export_tracked(&DirectMap, crc, None, Some(8));
     rebuilt_is_whole(&snapshot, &second, &diff);
     keeper_end(&mut host, snapshot, Resume::Lazy);
+}
+
+/// `ballast` run with `mode` to `filled`, saved there with tracking
+/// (export id 7) and resumed `how`, then run to `checked` and suspended:
+/// the snapshot, its diff against the first save checked whole, and the
+/// diff's length.
+fn ballast_diffed(host: &mut Host, mode: &[u8], how: Resume) -> (Snapshot, usize) {
+    let crc = crate::arch::mem::crc32c;
+    let id = spawn(host, "ballast", &[mode]);
+    while host.output(id) != Some(b"filled\n") {
+        host.step();
+    }
+    let mut snapshot = host.suspend(id).expect("live");
+    let base = snapshot.export_tracked(&DirectMap, crc, Some(7), None);
+    let id = host.resume(snapshot, how, true, false).expect("resume");
+    while host.output(id) != Some(b"checked\n") {
+        host.step();
+        assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
+    }
+    let mut snapshot = host.suspend(id).expect("live");
+    let diff = snapshot.export_tracked(&DirectMap, crc, None, Some(7));
+    rebuilt_is_whole(&snapshot, &base, &diff);
+    (snapshot, diff.len())
+}
+
+/// Resumes `ballast`'s `snapshot` `how` and runs it to its end.
+fn ballast_end(host: &mut Host, snapshot: Snapshot, how: Resume) {
+    let id = host.resume(snapshot, how, true, false).expect("resume");
+    host.run(|_| false);
+    assert_eq!(ended(host, id).0, Ending::Exit(0));
+}
+
+/// The 4 KiB pages from `MMAP_BASE`, `pages` of them.
+fn small_pages(pages: u64) -> Vec<u64> {
+    (0..pages).map(|i| MMAP_BASE + i * FRAME_SIZE).collect()
+}
+
+/// Spec `snapshots`, "One byte of a 2 MiB page" (change `smaller-diffs`,
+/// design D1): a cell holding 8 MiB in 2 MiB pages, saved with tracking,
+/// resumed and writing one word, has one 4 KiB page changed, and the diff
+/// holds it, not its 2 MiB page.
+fn a_one_word_write_diffs_one_small_page() {
+    for how in [Resume::Eager, Resume::Lazy] {
+        let mut host = Host::new();
+        let (snapshot, diff) = ballast_diffed(&mut host, b"first", how);
+        assert_eq!(written(&snapshot), small_pages(1), "{how:?}");
+        let at = snapshot.find(MMAP_BASE).expect("mapped");
+        assert_eq!(snapshot.page(at).size, PageSize::Small, "{how:?}");
+        assert!(diff < 256 << 10, "a diff of {diff} bytes ({how:?})");
+        ballast_end(&mut host, snapshot, how);
+    }
+}
+
+/// Design D1 of `smaller-diffs`, on several CPUs: two threads of a cell
+/// saved with tracking write pages of the same clean 2 MiB page at once.
+/// Every write is kept; the diff holds the 4 KiB pages written, or the
+/// whole page once they wrote more than the bound, and rebuilt is the
+/// cell's memory.
+fn two_threads_write_one_clean_large_page() {
+    for how in [Resume::Eager, Resume::Lazy] {
+        let mut host = Host::new();
+        let (snapshot, _) = ballast_diffed(&mut host, b"two", how);
+        assert_eq!(written(&snapshot), small_pages(16), "{how:?}");
+        ballast_end(&mut host, snapshot, how);
+        let (snapshot, _) = ballast_diffed(&mut host, b"twomany", how);
+        assert_eq!(written(&snapshot), [MMAP_BASE], "joined ({how:?})");
+        let at = snapshot.find(MMAP_BASE).expect("mapped");
+        assert_eq!(snapshot.page(at).size, PageSize::Large, "{how:?}");
+        ballast_end(&mut host, snapshot, how);
+    }
 }
 
 /// Resumes `keeper`'s `snapshot` `how`, lets it check its pages and runs

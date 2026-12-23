@@ -10,11 +10,16 @@
 //! prints `wrote`; waits until `/run/rhizo/cell/check` is there, reads
 //! back every page, the first one written, and prints `checked`. With
 //! `half` it writes the first page of every 2 MiB and unmaps the second
-//! half of each, then prints `checked`, yields, and exits.
+//! half of each, then prints `checked`, yields, and exits. With `two`
+//! (or `twomany`) two threads write 8 (or 40) pages each of the first
+//! 2 MiB, interleaved and starting together (change `smaller-diffs`,
+//! design D1), then every page is read back, `checked` printed, and it
+//! yields and exits.
 #![no_std]
 #![no_main]
 
-use rhizo_cells::{arg, check, nr, print, sleep_ns, syscall, yield_now};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use rhizo_cells::{arg, check, join, nr, print, sleep_ns, spawn_thread, syscall, yield_now};
 
 const AT_FDCWD: usize = -100isize as usize;
 #[cfg(target_arch = "aarch64")]
@@ -28,6 +33,34 @@ fn until_there(path: &[u8]) {
     while syscall(FACCESSAT, [AT_FDCWD, path.as_ptr() as usize, 0, 0, 0, 0]) != 0 {
         yield_now();
     }
+}
+
+const STACK: usize = 16 * 1024;
+
+#[repr(C, align(16))]
+struct Stack([u8; STACK]);
+
+static mut STACK_TWO: Stack = Stack([0; STACK]);
+static TID: AtomicU32 = AtomicU32::new(0);
+static READY: AtomicU32 = AtomicU32::new(0);
+static WORDS: AtomicUsize = AtomicUsize::new(0);
+static PER_THREAD: AtomicUsize = AtomicUsize::new(0);
+
+/// Thread `i` of mode `two`: once both are ready, adds one to pages
+/// `2k + i` of the mapping.
+extern "C" fn writer(i: usize) -> usize {
+    READY.fetch_add(1, Ordering::AcqRel);
+    while READY.load(Ordering::Acquire) < 2 {
+        yield_now();
+    }
+    let words = WORDS.load(Ordering::Acquire) as *mut u64;
+    for k in 0..PER_THREAD.load(Ordering::Acquire) {
+        // SAFETY: inside the mapping, which outlives both threads.
+        let w = unsafe { words.add((2 * k + i) * 512) };
+        // SAFETY: as above.
+        unsafe { w.write_volatile(w.read_volatile() + 1) };
+    }
+    0
 }
 
 fn main() -> i32 {
@@ -60,6 +93,27 @@ fn main() -> i32 {
             check(v == page as u64 + 1 + (page == 0) as u64, "page contents");
         }
         print(b"checked\n");
+        return 0;
+    }
+    if mode == b"two" || mode == b"twomany" {
+        let n = if mode == b"two" { 8 } else { 40 };
+        WORDS.store(p as usize, Ordering::Release);
+        PER_THREAD.store(n, Ordering::Release);
+        // Only the address is taken; the stack is the thread's.
+        let top = core::ptr::addr_of_mut!(STACK_TWO) as usize + STACK;
+        check(spawn_thread(writer, 1, top, 0, &TID) > 0, "clone");
+        writer(0);
+        join(&TID);
+        for page in 0..size / 4096 {
+            // SAFETY: inside the mapping.
+            let v = unsafe { words.add(page * 512).read_volatile() };
+            check(
+                v == page as u64 + 1 + (page < 2 * n) as u64,
+                "page contents",
+            );
+        }
+        print(b"checked\n");
+        yield_now();
         return 0;
     }
     if mode == b"half" {

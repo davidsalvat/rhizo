@@ -163,6 +163,10 @@ pub trait EntryFormat {
     /// Whether a leaf entry carries the kept mark ([`PageFlags::KEPT`]).
     /// Not in [`flags`](Self::flags): only capture looks for it.
     fn is_kept(entry: u64) -> bool;
+    /// The bits of a leaf entry the hardware writes on its own, which two
+    /// entries for the same mapping may differ in (design D1 of
+    /// `smaller-diffs`).
+    const HARDWARE_BITS: u64;
 }
 
 /// The software marks of a leaf: write-or-execute, clean and kept.
@@ -333,6 +337,9 @@ impl EntryFormat for X86_64 {
     fn is_kept(entry: u64) -> bool {
         entry & x86::KEPT != 0
     }
+
+    /// Accessed and dirty.
+    const HARDWARE_BITS: u64 = 1 << 5 | 1 << 6;
 }
 
 /// AArch64 stage-1 translation entries (4 KiB granule, 48-bit VA).
@@ -510,6 +517,11 @@ impl EntryFormat for Aarch64 {
     fn is_kept(entry: u64) -> bool {
         entry & a64::KEPT != 0
     }
+
+    /// None: the kernel enables no hardware update of the access flag or
+    /// of dirty state (`TCR_EL1.HA` and `HD` clear), so `leaf` sets the
+    /// access flag and only the kernel writes `AP[2]`.
+    const HARDWARE_BITS: u64 = 0;
 }
 
 /// Why a mapping could not be created.
@@ -940,6 +952,9 @@ mod tests {
         }
         fn share(&mut self, _: u64, _: PageSize) {}
         fn is_shared(&self, _: u64, _: PageSize) -> bool {
+            false
+        }
+        fn is_shared_run(&self, _: u64, _: u64) -> bool {
             false
         }
     }

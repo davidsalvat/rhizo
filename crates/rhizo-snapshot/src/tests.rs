@@ -626,6 +626,9 @@ impl Frames for Fragmented {
     fn is_shared(&self, phys: u64, size: PageSize) -> bool {
         self.0.is_shared(phys, size)
     }
+    fn is_shared_run(&self, phys: u64, count: u64) -> bool {
+        self.0.is_shared_run(phys, count)
+    }
 }
 
 #[test]

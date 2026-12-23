@@ -155,6 +155,15 @@ impl Frames for &mut Ram {
             _ => self.wholes[&phys] > 1 || Ram::parts(phys).any(|p| self.refs[&p] > 1),
         }
     }
+    fn is_shared_run(&self, phys: u64, count: u64) -> bool {
+        let page = phys & !(LARGE_PAGE_SIZE - 1);
+        self.wholes.get(&page).is_some_and(|&n| n > 0)
+            || (0..count).any(|i| {
+                self.refs
+                    .get(&(phys + i * FRAME_SIZE))
+                    .is_some_and(|&n| n > 1)
+            })
+    }
     fn split(&mut self, phys: u64) -> bool {
         if self.no_split {
             return false;

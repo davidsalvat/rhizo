@@ -132,12 +132,15 @@ pub(super) fn grow_stack(
     (room || cells_may_take(FRAME_SIZE)) && space::grow_stack(pt, &mut DirectMap, tlb, frames, addr)
 }
 
-/// The frames of a write to a shared page. A copy replaces the cell's
-/// reference to a frame or table it was charged for by its own, so the
-/// meter stays as it is (design D1 of `add-cell-quotas`), but nobody was
-/// charged for a page of the page cache: its copy counts for the cell, and
-/// is refused at the cell's limit. With `ASIDE`, a frame may be one the
-/// cell's limit set aside: only for a copy that counts.
+/// The frames of a write fault. A copy replaces the cell's reference to a
+/// frame or table it was charged for by its own, so the meter stays as it
+/// is (design D1 of `add-cell-quotas`), but nobody was charged for a page
+/// of the page cache: its copy counts for the cell, and is refused at the
+/// cell's limit. With `ASIDE`, a frame may be one the cell's limit set
+/// aside: only for a copy that counts. A frame that replaces nothing, the
+/// table of a clean 2 MiB page split on its first write (design D1 of
+/// `smaller-diffs`), counts for the cell as any frame it takes, and
+/// credits it when given back.
 struct CopyFrames<'a, const ASIDE: bool> {
     meter: &'a Meter,
     pt: &'a PageTable<Format>,
@@ -154,11 +157,28 @@ impl<const ASIDE: bool> CopyFrames<'_, ASIDE> {
             .translate(&DirectMap, self.addr)
             .is_some_and(|t| is_kept(t.phys))
     }
+
+    /// Gives back a reference that a copy took the place of, or a copy
+    /// that replaced nothing: the meter stays, but for a page of the page
+    /// cache, which nobody was charged for, replaced by a copy that is.
+    #[inline(always)]
+    fn give_back(&mut self, phys: u64, size: PageSize) {
+        if KernelFrames.release(phys, size).is_none() {
+            self.meter.set_used(self.meter.used() + 1);
+        }
+    }
 }
 
 impl<const ASIDE: bool> Frames for CopyFrames<'_, ASIDE> {
-    #[inline(always)]
     fn alloc(&mut self) -> Option<u64> {
+        cell_frames(self.meter).alloc()
+    }
+
+    #[inline(always)]
+    fn alloc_copy(&mut self, _of: u64, size: PageSize) -> Option<u64> {
+        if size != PageSize::Small {
+            return KernelFrames.alloc_large();
+        }
         if self.meter.used() >= self.meter.limit() && self.copies_kept() {
             return None;
         }
@@ -168,16 +188,28 @@ impl<const ASIDE: bool> Frames for CopyFrames<'_, ASIDE> {
         }
     }
 
+    /// Only `promote`'s page, which replaces the parts it copies.
     #[inline(always)]
     fn alloc_large(&mut self) -> Option<u64> {
         KernelFrames.alloc_large()
     }
 
-    #[inline(always)]
+    /// A 4 KiB frame here is a table that `alloc` charged (`promote`'s
+    /// table, too, is given back as one); a 2 MiB page is `promote`'s.
     fn free(&mut self, phys: u64, size: PageSize) {
-        if KernelFrames.release(phys, size).is_none() {
-            self.meter.set_used(self.meter.used() + 1);
+        match size {
+            PageSize::Small => cell_frames(self.meter).free(phys, size),
+            _ => self.give_back(phys, size),
         }
+    }
+
+    #[inline(always)]
+    fn free_copied(&mut self, phys: u64, size: PageSize) {
+        self.give_back(phys, size);
+    }
+
+    fn undo_copy(&mut self, _of: u64, copy: u64) {
+        self.give_back(copy, PageSize::Small);
     }
 
     fn free_run(&mut self, phys: u64, count: u64) {
@@ -193,6 +225,10 @@ impl<const ASIDE: bool> Frames for CopyFrames<'_, ASIDE> {
     #[inline(always)]
     fn is_shared(&self, phys: u64, size: PageSize) -> bool {
         KernelFrames.is_shared(phys, size)
+    }
+
+    fn is_shared_run(&self, phys: u64, count: u64) -> bool {
+        KernelFrames.is_shared_run(phys, count)
     }
 
     #[inline(always)]

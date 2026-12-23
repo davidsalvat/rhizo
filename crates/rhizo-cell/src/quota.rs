@@ -525,6 +525,10 @@ impl<A: Frames> Frames for Metered<'_, A> {
         self.frames.is_shared(phys, size)
     }
 
+    fn is_shared_run(&self, phys: u64, count: u64) -> bool {
+        self.frames.is_shared_run(phys, count)
+    }
+
     /// Not counted: the page's frames stay the same.
     fn split(&mut self, phys: u64) -> bool {
         self.frames.split(phys)
