@@ -753,13 +753,14 @@ impl<F: EntryFormat> PageTable<F> {
             frames.free_copied(page, size);
         } else if level == 0 {
             mem.write_u64(slot, writable);
-            // The entry's own bit, not `clean`: a clean write-or-execute
-            // page never splits, and counting in a table that splits none
-            // changes nothing.
+            // The entry's own bit, here and below, not `clean`, which then
+            // stays a branch above: a clean write-or-execute page never
+            // splits (`split_clean`), and counting in a table that splits
+            // none changes nothing.
             if F::is_clean(entry) {
                 count_clean::<F>(mem, frames, tlb, above, virt);
             }
-        } else if !(clean
+        } else if !(F::is_clean(entry)
             && size == PageSize::Large
             && split_clean::<F>(mem, frames, tlb, slot, writable, virt))
         {
@@ -1098,8 +1099,9 @@ fn split_large<F: EntryFormat>(
 /// maps its frame as `writable` says. Nothing is copied: only that frame is
 /// in the next diff. The table is the page's ([`Frames::alloc_table`]);
 /// the large entry goes break-before-make, as
-/// [`split_large`]'s does. Returns `false`, changing nothing, with no frame
-/// for the table or if `frames` cannot count the page by its frames.
+/// [`split_large`]'s does. Returns `false`, changing nothing, for a
+/// write-or-execute page (left whole, as one that is not clean), with no
+/// frame for the table or if `frames` cannot count the page by its frames.
 #[cold]
 #[inline(never)]
 fn split_clean<F: EntryFormat>(
@@ -1110,6 +1112,10 @@ fn split_clean<F: EntryFormat>(
     writable: u64,
     virt: u64,
 ) -> bool {
+    // Here, not in the fault's path: `clean` there stays a branch.
+    if F::flags(mem.read_u64(slot)).contains(PageFlags::WRITE_OR_EXEC) {
+        return false;
+    }
     let page = F::address(writable) & !(crate::LARGE_PAGE_SIZE - 1);
     let Some(table) = frames.alloc_table(page) else {
         return false;
