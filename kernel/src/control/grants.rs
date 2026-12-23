@@ -170,7 +170,13 @@ impl Server {
         let waiting = waiting.map_err(no_memory)?;
         let mut end = 0;
         for (id, approval) in waiting {
-            part.offer(id, || Some((id, approval.clone())))
+            let rules = match &approval.egress {
+                rhizo_control::Egress::Rules(rules) => size_of_val(&rules[..]),
+                _ => 0,
+            };
+            let names = [&approval.label, &approval.module, &approval.version];
+            let heap = rules + names.iter().map(|n| n.len()).sum::<usize>();
+            part.offer(id, Some(heap), || (id, approval.clone()))
                 .map_err(no_memory)?;
             end = id.saturating_add(1);
         }
@@ -239,22 +245,23 @@ impl Server {
             if held.is_err() {
                 return;
             }
-            held = part.offer(id, || {
-                let object = match x.object() {
-                    Object::Cell(c) => Held::Cell(c),
-                    Object::Endpoint(e) => Held::Endpoint(e),
-                    Object::Accel(a) => Held::Accel(a),
-                    Object::View(_) => return None,
-                };
-                keep(id, x).then(|| GrantInfo {
-                    id,
-                    holder: x.holder(),
-                    object,
-                    rights: x.rights().bits(),
-                    label: x.label().as_bytes().to_vec(),
-                    grantor: x.grantor(),
-                    parent: x.parent(),
-                })
+            let object = match x.object() {
+                Object::Cell(c) => Some(Held::Cell(c)),
+                Object::Endpoint(e) => Some(Held::Endpoint(e)),
+                Object::Accel(a) => Some(Held::Accel(a)),
+                Object::View(_) => None,
+            };
+            let object = object.filter(|_| keep(id, x));
+            let label = x.label().as_bytes();
+            let heap = object.map(|_| label.len());
+            held = part.offer(id, heap, || GrantInfo {
+                id,
+                holder: x.holder(),
+                object: object.expect("shown"),
+                rights: x.rights().bits(),
+                label: label.to_vec(),
+                grantor: x.grantor(),
+                parent: x.parent(),
             });
         });
         held.map_err(no_memory)?;

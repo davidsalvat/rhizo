@@ -446,7 +446,10 @@ impl Server {
         match listed(&request) {
             Some((from, list)) => {
                 let most = from.map_or(usize::MAX, |_| PART_ENTRIES);
-                if !self.adopt_modules(most).map_err(no_memory)? {
+                // Children that memory has no room for are entered by a later
+                // request: this one lists the others, as an operator that
+                // looks for what to end needs.
+                if !self.adopt_modules(most).unwrap_or(true) {
                     // More to enter before the first row: asked again.
                     return Ok(Body::Part {
                         next: 0,

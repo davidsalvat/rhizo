@@ -26,6 +26,14 @@ SHALL appear. A listing SHALL end even if cells keep starting.
 - **WHEN** the host lists the cells of a kernel that does not know parts
 - **THEN** it asks for the whole list, as before
 
+### Requirement: Lists when memory is short
+When memory is short, the parts of a list SHALL be smaller. A part SHALL be
+refused only when memory cannot hold one row, and the kernel keeps running.
+
+#### Scenario: Little memory left
+- **WHEN** cells have taken nearly all memory and the operator runs `rhizo ps`
+- **THEN** it shows every cell, in more parts, and the kernel keeps running
+
 ### Requirement: The tree shows every cell
 `rhizo ps --tree` SHALL print every cell the listing gave exactly once,
 also when a cell moved, or its parent ended, while the list was read.

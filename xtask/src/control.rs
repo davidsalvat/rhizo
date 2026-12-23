@@ -4529,7 +4529,7 @@ fn long_lists(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<String>
             return Err("a part of a list lists something else".into());
         };
         rows.extend(part);
-        if !progress.more(next, end) {
+        if !progress.more(next, end).map_err(|e| e.as_str())? {
             break;
         }
     }

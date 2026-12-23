@@ -192,6 +192,9 @@ impl Client {
     }
 }
 
+/// A kernel whose parts do not go on.
+const STUCK: &str = "the kernel's list does not go on";
+
 /// Every row `request` lists, asked with `call` part after part (design D1
 /// of `list-in-parts`).
 fn in_parts(
@@ -206,7 +209,10 @@ fn in_parts(
             request: Box::new(request.clone()),
         })?;
         let (more, body) = match reply.body {
-            Body::Part { next, end, body } => (progress.more(next, end), *body),
+            Body::Part { next, end, body } => {
+                let more = progress.more(next, end).map_err(|_| STUCK)?;
+                (more, *body)
+            }
             other => return Err(format!("unexpected reply {other:?}")),
         };
         reply.body = body;
@@ -309,6 +315,11 @@ mod tests {
             body,
         };
         assert!(listed(vec![part(4, 9, rows(1..=3)), other]).0.is_err());
+        // Nor does a list end that starts again for ever, or goes back.
+        let again = vec![part(0, 9, Vec::new()); 1000];
+        assert_eq!(listed(again).0.unwrap_err(), STUCK);
+        let back = vec![part(4, 9, rows(1..=3)), part(4, 9, Vec::new())];
+        assert_eq!(listed(back).0.unwrap_err(), STUCK);
     }
 
     /// A kernel of the version before gets the whole request, one of this

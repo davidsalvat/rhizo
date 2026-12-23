@@ -19,7 +19,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(fork_bomb_from_inside),
     ktest_case!(child_cannot_escape),
     ktest_case!(image_cache_untouched_by_cells),
-    ktest_case!(a_part_of_a_list_without_memory_is_refused),
+    ktest_case!(a_list_goes_in_small_parts_when_memory_is_short),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -748,29 +748,52 @@ fn image_cache_untouched_by_cells() {
     assert!(host.tree().is_empty());
 }
 
-/// Spec `control-plane`, "Lists in parts": with no memory left, a part of
-/// a list and the names of its rows are refused instead of stopping the
-/// kernel, and the same part is made once there is memory.
-fn a_part_of_a_list_without_memory_is_refused() {
-    use rhizo_control::part::{Names, Part};
-    use rhizo_control::{CellInfo, Error, State};
-    let part = || -> Result<(usize, u32), Error> {
-        let mut part = Part::new(Some(1));
-        for id in 1..100 {
+/// Spec `control-plane`, "Lists in parts": with little memory left, a list
+/// comes in smaller parts that show every cell once, and with none a part
+/// is refused instead of stopping the kernel.
+fn a_list_goes_in_small_parts_when_memory_is_short() {
+    use rhizo_control::part::{Names, Part, Progress};
+    use rhizo_control::{Body, CellInfo, Error, Message, State};
+    // The frame of the part from `from` on of a table of `cells`, all but
+    // the walk of the tree as the control kernel makes it.
+    let part = |cells: u32, from: u32| -> Result<(Body, usize), Error> {
+        let mut part = Part::new(Some(from));
+        for id in from.max(1)..=cells {
             let row = || CellInfo {
                 id,
                 image: b"idle".to_vec(),
                 state: State::Running,
                 tree: None,
             };
-            part.offer(id, || Some(row()))?;
+            if !part.offer(id, Some(4), row)? {
+                break;
+            }
         }
         let mut names = Names::new(part.rows.iter().map(|r| r.id))?;
-        names.found(99, 7);
-        Ok((part.rows.len(), names.host(99)))
+        names.found(from.max(1), 7);
+        assert_eq!(names.host(from.max(1)), 7);
+        let reply = Message::Done {
+            ns: 1,
+            body: part.body(cells + 1),
+        };
+        let frame = reply.encode(1).len();
+        let Message::Done { body, .. } = reply else {
+            unreachable!()
+        };
+        Ok((body, frame))
     };
-    assert_eq!(part(), Ok((99, 7)));
+    let count = |body: &Body| match body {
+        Body::Part { body, .. } => match &**body {
+            Body::List(rows) => rows.len(),
+            _ => 0,
+        },
+        _ => 0,
+    };
+    const CELLS: u32 = 5000;
+    let full = part(CELLS, 0).map(|(body, _)| count(&body)).unwrap();
     let mut held: Vec<Vec<u8>> = Vec::with_capacity(4096);
+    let spare: Vec<u8> = Vec::with_capacity(200 << 10);
+    let mut seen = alloc::vec![0u8; CELLS as usize + 1];
     let mut size = 1 << 20;
     while size >= 64 {
         let mut more = Vec::new();
@@ -780,10 +803,38 @@ fn a_part_of_a_list_without_memory_is_refused() {
         }
     }
     assert!(held.len() < held.capacity(), "memory is not all held");
-    let refused = part();
+    let refused = part(3, 0).map(|_| ());
     let names = Names::new(1..1000).map(|_| ());
+    // With 200 KiB: three rows, then the long list, in more parts.
+    drop(spare);
+    let three = part(3, 0).map(|(body, _)| count(&body));
+    let (mut progress, mut parts, mut most) = (Progress::default(), 0, 0);
+    let ended = loop {
+        let Ok((body, _)) = part(CELLS, progress.from) else {
+            break Err(Error::NoMemory);
+        };
+        parts += 1;
+        most = most.max(count(&body));
+        let Body::Part { next, end, body } = body else {
+            break Err(Error::Malformed);
+        };
+        if let Body::List(rows) = *body {
+            rows.iter().for_each(|r| seen[r.id as usize] += 1);
+        }
+        match progress.more(next, end) {
+            Ok(true) => {}
+            Ok(false) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
     drop(held);
     assert_eq!(refused, Err(Error::NoMemory));
     assert_eq!(names, Err(Error::NoMemory));
-    assert_eq!(part(), Ok((99, 7)));
+    assert_eq!(three, Ok(3));
+    assert_eq!(ended, Ok(()));
+    assert!(seen[1..].iter().all(|&n| n == 1), "each cell once");
+    assert!(
+        (1..full).contains(&most),
+        "{parts} parts of at most {most} rows, {full} with memory"
+    );
 }

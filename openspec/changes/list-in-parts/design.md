@@ -36,7 +36,9 @@ Sizes, from the encoding (the reply itself takes 13 bytes):
   this part examined every entry.
 - The host keeps the smallest `end` other than 0 it got, which is that of
   the first part once module children are entered (D4), and stops at a part with
-  `end` 0 or whose `next` is at or past the `end` it kept. Cells that start
+  `end` 0 or whose `next` is at or past the `end` it kept. A part that gets
+  no further, or more than 64 that send it back to the start, is an error:
+  a kernel cannot keep the host asking for ever. Cells that start
   faster than the host reads so never make a listing endless.
 - **Why not one long reply of several frames?** The kernel would hold the
   whole list, or its loop, until the last frame left. A part is a request
@@ -98,10 +100,26 @@ cells, since module children enter it late.
   rise and the tree is in their order, so the kernel remembers the highest
   it has looked at and considers only the module children after it. It
   looks them up 2,048 at a time and enters those the table does not have.
-- The table of rows and the lookup are reserved before they are filled, and
-  as the table grows the kernel checks that what the rows hold, at most 640
-  KiB with the frame, fits too. If it does not, the request is refused `no
-  memory`; it never panics.
+- **`ps` works when memory is short**, which is when an operator needs it to
+  choose what to end. The kernel knows what a row will hold before it makes
+  it, and first checks that memory has room for it, its names and its share
+  of the frame. When there is no room for one more row, the part ends there
+  and the next one goes on. Only a part that cannot hold one row is refused,
+  with `no memory`. Beside the rows, 64 KiB must be free: one page for each
+  size of block of the kernel's heap.
+- The kernel's heap takes any free frame. So a list can use the 8 MiB the
+  kernel keeps back from cells, and also what is set aside for reserved
+  domains, which it gives back once the part is sent.
+- Module children that memory has no room for are left for a later request.
+  The list then shows the others.
+
+**No module child is missed.** The kernel looks only at the numbers above the
+last one it saw. That is enough because a cell enters the tree as a module
+child in the operation that draws its number (a child asked for, a copy, a
+resume, which draws a new one), and a listing never runs during one. A cell
+that is loaded and waits, or is moved, enters the tree as a plain child, and
+the host already has it in its table. Moving a cell never makes it a module
+child.
 
 **Time expected at 65,536 cells**, counted from the steps, not measured:
 

@@ -11,8 +11,9 @@
   - the `control` step runs enough cells with the longest labels and rules
     to pass 1 MiB, and finds every one of them once; on the kernel before
     the change the same `ps` is refused;
-  - an in-kernel test takes a part with no memory left: it is refused,
-    nothing panics, and the same part succeeds once there is memory;
+  - an in-kernel test holds all memory: a part is refused and nothing
+    panics. With 200 KiB free, three rows are listed, and 5,000 come in
+    smaller parts, each once;
   - the measurement of D4 (one part, plain and scoped, and the whole listing)
     goes in the pull request with the figure it gives for 65,536 cells. A
     part above 10 ms there changes the lookup first.

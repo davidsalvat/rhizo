@@ -10,10 +10,12 @@ use alloc::vec::Vec;
 pub const PART_BYTES: usize = 64 << 10;
 /// Most entries the kernel examines for one part.
 pub const PART_ENTRIES: usize = 2048;
-/// What a part may take while it is made beside the table of its rows: what
-/// they hold, their names, and the frame they leave in. Checked before the
-/// first row and as the table grows, so that no row runs out of memory.
+/// Most room a part asks for at once (see [`Part::fits`]): what one full of
+/// plain rows takes.
 const ROOM: usize = 10 * PART_BYTES;
+/// Room beside what the rows take: a page for each size of block the heap
+/// carves pages into.
+const SLACK: usize = 64 << 10;
 
 /// The bytes of the largest row a cell can take in a list, its image's
 /// name, label and those of its policy at most `label` bytes each, with
@@ -75,6 +77,10 @@ pub struct Part<T> {
     next: u32,
     full: bool,
     size: Writer,
+    /// Of the room last found, what no row took yet.
+    spare: usize,
+    /// What the rows held take later: their names and the frame.
+    owed: usize,
 }
 
 impl<T: Row> Part<T> {
@@ -86,26 +92,36 @@ impl<T: Row> Part<T> {
             next: from.unwrap_or(0),
             full: false,
             size: Writer::default(),
+            spare: 0,
+            owed: 0,
         }
     }
 
-    /// Examines the entry numbered `id`, above those before, whose `row` is
-    /// `None` when the listing does not show it. Returns `false`, the entry
-    /// left for the next part, once this one is full; refused, with nothing
-    /// taken, when memory cannot hold a part.
-    pub fn offer(&mut self, id: u32, row: impl FnOnce() -> Option<T>) -> Result<bool, Error> {
-        if self.full || matches!(self.left, Some((_, 0))) {
+    /// Examines the entry numbered `id`, above those before: `heap` is what
+    /// its `row` holds on the heap, `None` when the listing does not show
+    /// it. Returns `false`, the entry left for the next part, once this one
+    /// is full or memory holds no more; refused when it holds not one row.
+    pub fn offer(
+        &mut self,
+        id: u32,
+        heap: Option<usize>,
+        row: impl FnOnce() -> T,
+    ) -> Result<bool, Error> {
+        self.full |= matches!(self.left, Some((_, 0)));
+        if !self.full
+            && self.left.is_some()
+            && let Some(heap) = heap
+            && !self.fits(heap)
+        {
+            if self.rows.is_empty() {
+                return Err(Error::NoMemory);
+            }
             self.full = true;
+        }
+        if self.full {
             return Ok(false);
         }
-        if self.left.is_some() && self.rows.len() == self.rows.capacity() {
-            let mut room: Vec<u8> = Vec::new();
-            self.rows
-                .try_reserve(1)
-                .and_then(|()| room.try_reserve_exact(ROOM))
-                .map_err(|_| Error::NoMemory)?;
-        }
-        let row = row();
+        let row = heap.map(|_| row());
         if let Some((bytes, entries)) = &mut self.left {
             *entries -= 1;
             if let Some(row) = &row {
@@ -123,6 +139,42 @@ impl<T: Row> Part<T> {
         self.rows.extend(row);
         self.next = id.saturating_add(1);
         Ok(true)
+    }
+
+    /// Whether memory holds one more row, with `heap` bytes of its own, and
+    /// what the part takes until it is sent. Rows are made of many small
+    /// allocations that cannot fail, so their room is found first: a block
+    /// of that size, allocated and given back, and looked for again once
+    /// the rows took it. When there is little, a smaller part goes.
+    fn fits(&mut self, heap: usize) -> bool {
+        if self.rows.len() == self.rows.capacity() {
+            if self.rows.try_reserve(1).is_err() && self.rows.try_reserve_exact(1).is_err() {
+                return false;
+            }
+            self.spare = 0;
+        }
+        // Blocks are up to twice what is asked for. The names take 8 bytes
+        // each; the frame is written in a vector that doubles as it grows,
+        // then copied once: five times its bytes, at most 100 of them a
+        // row's beside what it holds.
+        let (own, later) = (2 * heap, 5 * (heap + 100) + 3 * 8);
+        if self.spare < own + later {
+            let mut more = ROOM.max(own + later);
+            loop {
+                let mut room: Vec<u8> = Vec::new();
+                if room.try_reserve_exact(SLACK + self.owed + more).is_ok() {
+                    break;
+                }
+                if more == own + later {
+                    return false;
+                }
+                more = (more / 2).max(own + later);
+            }
+            self.spare = more;
+        }
+        self.spare -= own + later;
+        self.owed += later;
+        true
     }
 
     /// The reply: the whole list, or the part with how far it goes. `end`
@@ -172,26 +224,38 @@ impl Names {
     }
 }
 
+/// Most parts in a row that may send the host back to the start: twice what
+/// entering the module children of a full table takes.
+const STARTS: usize = 2 * (1 << 16) / PART_ENTRIES;
+
 /// How far the host's reading of a listing is.
 #[derive(Debug, Default)]
 pub struct Progress {
     /// Where the next part starts.
     pub from: u32,
     end: u32,
+    /// Parts that sent it back to the start.
+    starts: usize,
 }
 
 impl Progress {
     /// A part said `next` and `end`: whether another is to be asked for.
     /// The first `end` stays the listing's, so that it ends though cells
     /// keep starting; the least one, as a kernel entering module children
-    /// first says the highest there may be.
-    pub fn more(&mut self, next: u32, end: u32) -> bool {
+    /// first says the highest there may be. Refused when the listing would
+    /// not end: the part got no further, or the start was all of too many.
+    pub fn more(&mut self, next: u32, end: u32) -> Result<bool, Error> {
         if end != 0 && (self.end == 0 || end < self.end) {
             self.end = end;
         }
-        // One that did not get further, past the start, would not end.
-        let further = next > self.from || (next == 0 && self.from == 0);
+        if end == 0 || next >= self.end {
+            return Ok(false);
+        }
+        self.starts += usize::from(next == 0);
+        if self.starts > STARTS || (next <= self.from && (next, self.from) != (0, 0)) {
+            return Err(Error::Malformed);
+        }
         self.from = next;
-        end != 0 && next < self.end && further
+        Ok(true)
     }
 }

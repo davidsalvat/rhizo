@@ -247,47 +247,67 @@ impl Server {
     /// requests (design D1 of `add-cell-modules`) in the table, each under
     /// the next identifier and named by its module, so that the host sees
     /// and names them (`ps`, `module list`, approvals). `false`: over
-    /// `most` were new, and some are left for another call.
+    /// `most` were new, and some are left for another call. Refused when
+    /// memory cannot hold one more: they are left too.
     pub(super) fn adopt_modules(&mut self, most: usize) -> Result<bool, Error> {
-        let mut entered = 0;
+        let (mut entered, mut batch) = (0, ADOPTED);
         loop {
-            // The tree is in the order of the kernel's numbers, which only
-            // rise: those up to `adopted` were looked at.
-            let tree = self.host.tree();
-            let new = tree
-                .iter()
-                .filter(|n| n.id() > self.adopted && n.is_module());
-            let mut batch = Vec::new();
-            for n in new.take(ADOPTED) {
-                batch.try_reserve(1).map_err(|_| Error::NoMemory)?;
-                batch.push((n.id(), None));
+            match self.adopt_batch(batch, entered < most) {
+                Ok(None) => return Ok(true),
+                Ok(Some(0)) => return Ok(false),
+                Ok(Some(n)) => entered += n,
+                Err(e) if batch == 1 => return Err(e),
+                Err(_) => batch /= 2,
             }
-            let Some(&(last, _)) = batch.last() else {
-                return Ok(true);
-            };
-            if entered >= most {
-                return Ok(false);
-            }
-            entered += batch.len();
-            let root = |cell| tree.root_of(cell).unwrap_or(0);
-            let mut names = Names::new(batch.iter().flat_map(|&(c, _)| [c, root(c)]))?;
-            self.name(&mut names);
-            self.cells
-                .try_reserve(batch.len())
-                .map_err(|_| Error::NoMemory)?;
-            self.host.modules_of(&mut batch);
-            for (cell, module) in batch {
-                if names.host(cell) != 0 {
-                    continue;
-                }
-                let image = self.host.module_name(module).to_vec();
-                let above = self.host.tree().root_of(cell).unwrap_or(0);
-                let root = self.at(names.host(above)).map(|e| e.root);
-                let id = self.add(image, cell, root);
-                names.found(cell, id);
-            }
-            self.adopted = last;
         }
+    }
+
+    /// Enters the next `most` new module children, all or none; `None`:
+    /// there are none. With `enter` not set, only says whether there are.
+    fn adopt_batch(&mut self, most: usize, enter: bool) -> Result<Option<usize>, Error> {
+        // The tree is in the order of the kernel's numbers, which only rise,
+        // and a cell enters it as a module child in the operation that drew
+        // its number, never later: those up to `adopted` were looked at.
+        let tree = self.host.tree();
+        let mut new = tree
+            .iter()
+            .filter(|n| n.id() > self.adopted && n.is_module())
+            .peekable();
+        if new.peek().is_none() {
+            return Ok(None);
+        }
+        if !enter {
+            return Ok(Some(0));
+        }
+        let mut batch = Vec::new();
+        for n in new.take(most) {
+            batch.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            batch.push((n.id(), None));
+        }
+        let root = |cell| tree.root_of(cell).unwrap_or(0);
+        let mut names = Names::new(batch.iter().flat_map(|&(c, _)| [c, root(c)]))?;
+        self.name(&mut names);
+        self.cells
+            .try_reserve(batch.len())
+            .map_err(|_| Error::NoMemory)?;
+        // Their images' names, each a block of a label's size.
+        let mut room: Vec<u8> = Vec::new();
+        room.try_reserve_exact(2 * cap::limits::LABEL_MAX * batch.len())
+            .map_err(|_| Error::NoMemory)?;
+        drop(room);
+        self.host.modules_of(&mut batch);
+        let entered = batch.len();
+        for (cell, module) in batch {
+            self.adopted = cell;
+            if names.host(cell) != 0 {
+                continue;
+            }
+            let image = self.host.module_name(module).to_vec();
+            let above = self.host.tree().root_of(cell).unwrap_or(0);
+            let root = self.at(names.host(above)).map(|e| e.root);
+            self.add(image, cell, root);
+        }
+        Ok(Some(entered))
     }
 
     /// Finds the host's numbers of `names`, in one pass over the table.
@@ -305,9 +325,9 @@ impl Server {
         let mut part = Part::new(from);
         let first = self.cells.partition_point(|e| e.id < from.unwrap_or(0));
         for e in &self.cells[first..] {
-            let shown = || top.is_none_or(|top| self.holds(top, e));
-            let row = || shown().then(|| self.row(e));
-            if !part.offer(e.id, row).map_err(no_memory)? {
+            let shown = top.is_none_or(|top| self.holds(top, e));
+            let heap = shown.then(|| self.row_heap(e));
+            if !part.offer(e.id, heap, || self.row(e)).map_err(no_memory)? {
                 break;
             }
         }
@@ -400,6 +420,21 @@ impl Server {
             }
             cap::Waits::Refused(_) => String::new(),
         }))
+    }
+
+    /// What the row of `e` holds on the heap.
+    fn row_heap(&self, e: &Entry) -> usize {
+        let node = self.host.tree().get(e.cell);
+        let placed = node.map_or(0, |n| {
+            let rules = match n.egress() {
+                cap::Egress::Rules(rules) => rules.len() * size_of::<wire::Rule>(),
+                _ => 0,
+            };
+            let entry = size_of::<wire::cell::Allow>() + 2 * cap::limits::LABEL_MAX;
+            let policy = size_of::<wire::cell::Modules>() + n.modules().entries().len() * entry;
+            n.label().as_bytes().len() + rules + policy
+        });
+        e.image.len() + placed
     }
 
     /// The row of `e` in a list: its place in the tree, if it has one, with

@@ -3,6 +3,9 @@
 use super::*;
 use crate::part::{Names, PART_BYTES, PART_ENTRIES, Part, Progress, cell_row_max};
 
+/// More than a row of [`cell`] holds on the heap.
+const HEAP: usize = 1 << 10;
+
 /// A cell whose label has `label` bytes and that holds `rules` rules.
 fn cell(id: u32, label: usize, rules: usize) -> CellInfo {
     let rule = Rule {
@@ -33,7 +36,7 @@ fn cell(id: u32, label: usize, rules: usize) -> CellInfo {
 fn part(table: &[CellInfo], from: u32, end: u32) -> (u32, u32, Vec<CellInfo>) {
     let mut part = Part::new(Some(from));
     for c in table.iter().filter(|c| c.id >= from) {
-        if !part.offer(c.id, || Some(c.clone())).unwrap() {
+        if !part.offer(c.id, Some(HEAP), || c.clone()).unwrap() {
             break;
         }
     }
@@ -84,7 +87,7 @@ proptest! {
             prop_assert!(parts <= first, "an endless listing");
             let (next, last, part) = part(&table, progress.from, end);
             rows.extend(part.into_iter().map(|c| c.id));
-            if !progress.more(next, last) {
+            if !progress.more(next, last).unwrap() {
                 break;
             }
             for i in ends.next().unwrap_or(&[]) {
@@ -113,8 +116,8 @@ fn a_part_without_rows_goes_on() {
         let mut part = Part::new(Some(progress.from));
         let mut examined = 0;
         for id in progress.from.max(1)..=entries {
-            let row = || (id == entries).then(|| cell(id, 1, 0));
-            if !part.offer(id, row).unwrap() {
+            let heap = (id == entries).then_some(HEAP);
+            if !part.offer(id, heap, || cell(id, 1, 0)).unwrap() {
                 break;
             }
             examined += 1;
@@ -126,7 +129,7 @@ fn a_part_without_rows_goes_on() {
             panic!("a list")
         };
         seen.push((examined, rows.len()));
-        if !progress.more(next, end) {
+        if !progress.more(next, end).unwrap() {
             break;
         }
     }
@@ -140,16 +143,24 @@ fn a_part_without_rows_goes_on() {
 fn a_part_may_only_enter_module_children() {
     let mut progress = Progress::default();
     for _ in 0..2 {
-        assert!(progress.more(0, u32::MAX));
+        assert_eq!(progress.more(0, u32::MAX), Ok(true));
         assert_eq!(progress.from, 0);
     }
-    assert!(progress.more(50, 100));
-    assert!(progress.more(99, 400), "cells started since");
-    assert!(!progress.more(100, 400), "every one from before was seen");
+    assert_eq!(progress.more(50, 100), Ok(true));
+    assert_eq!(progress.more(99, 400), Ok(true), "cells started since");
+    assert_eq!(
+        progress.more(100, 400),
+        Ok(false),
+        "every one from before was seen"
+    );
     // One that gets no further would never end.
     let mut stuck = Progress::default();
-    assert!(stuck.more(50, 100));
-    assert!(!stuck.more(50, 100));
+    assert_eq!(stuck.more(50, 100), Ok(true));
+    assert_eq!(stuck.more(50, 100), Err(Error::Malformed));
+    assert_eq!(stuck.more(0, 100), Err(Error::Malformed));
+    let mut again = Progress::default();
+    let starts = (0..100).take_while(|_| again.more(0, u32::MAX) == Ok(true));
+    assert_eq!(starts.count(), 2 * 65_536 / PART_ENTRIES);
 }
 
 /// The largest row there can be takes what the kernel checks against a
