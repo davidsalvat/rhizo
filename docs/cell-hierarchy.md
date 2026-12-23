@@ -138,11 +138,12 @@ from its parent's budget when it is created, and come back when it ends.
   `EACCES` and are recorded in the audit log. Inbound datagrams from
   outside the policy are dropped.
 - **A deny floor under every policy**, `full` included. By default it
-  holds the host's own addresses as the guest sees them. On QEMU's user
+  holds the host's own addresses, private and reserved networks, loopback,
+  link-local addresses (cloud metadata) and the card's network. On QEMU's user
   network the gateway leads to the host's 127.0.0.1, so no cell can
   reach a database or development server on the host. The only
-  exceptions are the model endpoint the host grants, and the package
-  proxy for builder cells.
+  exceptions are the model endpoint the host grants, the package proxy
+  for builder cells, and what `rhizo up --allow` opens.
 - **The kernel knows addresses, not names.**
   - Allowing a DNS resolver allows exfiltration through DNS names.
   - An address shared by a CDN reaches every site behind it.

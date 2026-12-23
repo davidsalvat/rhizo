@@ -145,6 +145,12 @@ impl Peer {
     }
 }
 
+/// The card's network in these tests, which is private: opened as the host
+/// opens a range of it, for the cells that are to reach the peer.
+pub(crate) fn lan() -> Rule {
+    Rule::new(Proto::Any, [10, 0, 0, 0], 24, 0, u16::MAX).unwrap()
+}
+
 /// A kernel's sockets on a card with address 10.0.0.2/24, and the peer.
 pub(crate) struct World {
     pub(crate) net: Net,
@@ -171,6 +177,7 @@ impl World {
             gateway,
         };
         net.attach(&mut link, config, 0, 7);
+        net.set_floor(&[], &[lan()]).unwrap();
         Self {
             net,
             link,
@@ -1219,16 +1226,16 @@ fn closing_connections_follow_the_policy() {
     assert_eq!(sent(&|w| w.net.set_egress(4, Egress::None)), data.len());
     assert_eq!(sent(&|w| w.net.drop_network(3)), data.len());
     assert_eq!(sent(&|w| w.net.set_egress(3, Egress::None)), 0, "policy");
-    let floor = |w: &mut World| w.net.set_floor(&[peer], &[]).unwrap();
+    let floor = |w: &mut World| w.net.set_floor(&[peer], &[lan()]).unwrap();
     assert_eq!(sent(&floor), 0, "floor");
     let ended = |w: &mut World| {
         w.net.drop_network(3);
-        w.net.set_floor(&[], &[]).unwrap();
+        w.net.set_floor(&[], &[lan()]).unwrap();
     };
     assert_eq!(sent(&ended), data.len(), "a floor that does not hold it");
     let denied = |w: &mut World| {
         w.net.drop_network(3);
-        w.net.set_floor(&[peer], &[]).unwrap();
+        w.net.set_floor(&[peer], &[lan()]).unwrap();
     };
     assert_eq!(sent(&denied), 0, "the floor holds an ended cell's too");
 }
@@ -1369,6 +1376,84 @@ fn floor_holds_what_the_host_hears_too() {
         port: 53,
     };
     assert_eq!(w.net.send(u, b"q", Some(&other)), Ok(1), "a neighbour");
+}
+
+/// By default no policy reaches a private address, whatever the card's own
+/// network is; the host opens an exact endpoint or a range, and a range
+/// opens neither the card's hosts nor what the host denies in it (change
+/// `wider-deny-floor`). Connections and datagrams alike.
+#[test]
+fn floor_holds_private_addresses_until_opened() {
+    let mut w = World::with_gateway(Some(PEER));
+    let reach = |w: &mut World, ip: [u8; 4], port: u16| {
+        w.net.set_egress(3, Egress::Full);
+        let to = Addr::Inet { ip, port };
+        let (s, u) = (w.socket_in(3, Type::Stream), w.socket_in(3, Type::Dgram));
+        let tcp = w.net.connect(s, &to) != Err(Error::Access);
+        let udp = w.net.send(u, b"q", Some(&to)) != Err(Error::Access);
+        (tcp, udp)
+    };
+    let (open, shut) = ((true, true), (false, false));
+    w.net.set_floor(&[], &[]).unwrap();
+    for ip in [
+        [0, 0, 0, 1],
+        [0, 255, 255, 255],
+        [240, 0, 0, 0],
+        [255, 255, 255, 254],
+        [10, 0, 0, 0],
+        [10, 255, 255, 255],
+        [172, 16, 0, 0],
+        [172, 31, 255, 255],
+        [192, 168, 0, 0],
+        [192, 168, 255, 255],
+        [100, 64, 0, 0],
+        [100, 127, 255, 255],
+        [169, 254, 0, 0],
+        [169, 254, 169, 254],
+        [169, 254, 255, 255],
+    ] {
+        assert_eq!(reach(&mut w, ip, 80), shut, "{ip:?}");
+    }
+    for ip in [
+        [1, 0, 0, 0],
+        [223, 255, 255, 255],
+        [9, 255, 255, 255],
+        [11, 0, 0, 0],
+        [172, 15, 255, 255],
+        [172, 32, 0, 0],
+        [192, 167, 255, 255],
+        [192, 169, 0, 0],
+        [100, 63, 255, 255],
+        [100, 128, 0, 0],
+        [169, 253, 255, 255],
+        [169, 255, 0, 0],
+    ] {
+        assert_eq!(reach(&mut w, ip, 80), open, "{ip:?}");
+    }
+    // An exact endpoint.
+    let db = [192, 168, 1, 5];
+    w.net.set_floor(&[], &[tcp_rule(db, 5432)]).unwrap();
+    assert_eq!(reach(&mut w, db, 5432), (true, false), "TCP alone");
+    assert_eq!(reach(&mut w, db, 5433), shut);
+    assert_eq!(reach(&mut w, [192, 168, 1, 6], 5432), shut);
+    // A range, with a host of it denied by name.
+    let ten = Rule::new(Proto::Any, [10, 0, 0, 0], 8, 0, u16::MAX).unwrap();
+    let mine = Rule::new(Proto::Any, [10, 9, 9, 9], 32, 0, u16::MAX).unwrap();
+    w.net.set_floor(&[mine], &[ten]).unwrap();
+    assert_eq!(reach(&mut w, [10, 1, 2, 3], 80), open);
+    assert_eq!(reach(&mut w, [10, 0, 0, 7], 80), open, "a neighbour");
+    for (ip, what) in [
+        ([10, 9, 9, 9], "denied by name"),
+        (PEER, "the gateway"),
+        (ME, "the card"),
+        ([10, 0, 0, 255], "its broadcast"),
+    ] {
+        assert_eq!(reach(&mut w, ip, 80), shut, "{what}");
+    }
+    w.net
+        .set_floor(&[mine], &[ten, tcp_rule(PEER, 80)])
+        .unwrap();
+    assert_eq!(reach(&mut w, PEER, 80), (true, false), "named exactly");
 }
 
 /// The index rules (design D5 of `add-cell-modules`): carved out of the
