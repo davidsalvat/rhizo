@@ -92,7 +92,7 @@ impl Tables {
     }
 
     /// Whether `n` descriptors are free.
-    fn fds_free(&self, n: usize) -> bool {
+    pub(crate) fn fds_free(&self, n: usize) -> bool {
         (0..self.fd_limit)
             .filter(|&i| self.fds.get(i).is_none_or(Option::is_none))
             .take(n)

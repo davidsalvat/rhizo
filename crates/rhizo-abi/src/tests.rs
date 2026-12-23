@@ -1141,6 +1141,12 @@ fn directories_names_and_metadata() {
     assert_eq!(&rec[48 + 19..48 + 21], b"a\0");
     assert_eq!(rec[48 + 18], 8, "DT_REG");
     assert_eq!(w.call(61, &[dir, DATA, 512]).0, 0, "end of directory");
+    // Read in parts, `d_off` goes on from one to the next: `telldir`.
+    assert_eq!(w.call(62 /* lseek */, &[dir, 0, 0]).0, 0);
+    for off in 1..=3u64 {
+        assert_eq!(w.call(61, &[dir, DATA, 24]).0, 24);
+        assert_eq!(w.peek(DATA + 8, 8), off.to_le_bytes(), "d_off");
+    }
     assert_eq!(w.call(61, &[fd, DATA, 512]).0, -20, "ENOTDIR");
     // rename, then rmdir refuses a non-empty directory.
     let b = name(&mut w, "/work/b");
@@ -2204,4 +2210,81 @@ fn file_holes_are_metered() {
     assert!(w.frames.kernel >= 512 << 10, "the block list is counted");
     assert_eq!(w.call(46 /* ftruncate */, &[fd, 0]).0, 0);
     assert_eq!(w.frames.kernel, named, "given back");
+}
+
+/// A cell that filled its memory with files lists their directory in one
+/// call, removes them all and has its memory back; a directory larger than
+/// the buffer needs memory for its place, and then gives every name.
+#[test]
+fn a_cell_with_no_memory_left_empties_a_directory() {
+    let mut w = World::new(Arch::Aarch64);
+    let d = name(&mut w, "/d");
+    assert_eq!(w.call(34 /* mkdirat */, &[AT_FDCWD, d, 0]).0, 0);
+    let dir = w.call(OPENAT, &[AT_FDCWD, d, 0]).0 as u64;
+    let empty = w.frames.kernel;
+    for i in 0..20 {
+        let path = name(&mut w, &format!("/d/{i:04}"));
+        let fd = w.call(OPENAT, &[AT_FDCWD, path, 0x42]).0;
+        assert_eq!(w.call(CLOSE, &[fd as u64]).0, 0);
+    }
+    let full = w.frames.kernel;
+    w.frames.kernel_limit = full;
+    let part = |w: &mut World, len| w.call(61 /* getdents64 */, &[dir, DATA, len]).0;
+    let names = |w: &World, len: i64| -> Vec<u8> {
+        let entries = w.peek(DATA, len as usize);
+        entries
+            .chunks(24)
+            .flat_map(|e| e[19..23].to_vec())
+            .collect()
+    };
+    // Too small a buffer: it would stop among the names.
+    assert_eq!(part(&mut w, 240), -ENOMEM);
+    w.frames.kernel_limit = full + rhizo_fs::PLACE_MAX;
+    let len = part(&mut w, 240);
+    let mut read = names(&w, len);
+    let len = part(&mut w, 480);
+    read.extend(names(&w, len));
+    let all: String = (0..20).map(|i| format!("{i:04}")).collect();
+    assert_eq!(read[8..], *all.as_bytes(), "none was lost");
+    assert_eq!(w.call(62 /* lseek */, &[dir, 0, 0]).0, 0);
+    w.frames.kernel_limit = full;
+    let len = part(&mut w, 1024);
+    assert_eq!(names(&w, len)[8..], *all.as_bytes(), "in one call");
+    for i in 0..20 {
+        let path = name(&mut w, &format!("/d/{i:04}"));
+        assert_eq!(w.call(35 /* unlinkat */, &[AT_FDCWD, path, 0]).0, 0);
+    }
+    assert_eq!(w.frames.kernel, empty, "its memory back");
+    w.frames.kernel_limit = empty;
+    assert_eq!(part(&mut w, 1024), 0, "the end");
+}
+
+/// A cell's place in a directory counts against its memory (spec
+/// `isolation`, "Bounded kernel memory per cell") until it is moved or
+/// closed; a part refused for memory is given whole once there is some.
+#[test]
+fn places_in_directories_are_metered() {
+    let mut w = World::new(Arch::Aarch64);
+    let root = name(&mut w, "/");
+    let dir = w.call(OPENAT, &[AT_FDCWD, root, 0]).0 as u64;
+    for path in ["/a", "/b", "/c"] {
+        let path = name(&mut w, path);
+        assert_eq!(w.call(34 /* mkdirat */, &[AT_FDCWD, path, 0]).0, 0);
+    }
+    let start = w.frames.kernel;
+    let part = |w: &mut World, len| w.call(61 /* getdents64 */, &[dir, DATA, len]).0;
+    assert_eq!(part(&mut w, 72), 72, "., .. and a");
+    let held = w.frames.kernel;
+    assert!((start + 1..=start + rhizo_fs::PLACE_MAX).contains(&held));
+    w.frames.kernel_limit = held + rhizo_fs::PLACE_MAX - 1;
+    assert_eq!(part(&mut w, 24), -ENOMEM);
+    w.frames.kernel_limit += 1;
+    assert_eq!(part(&mut w, 24), 24);
+    assert_eq!(w.peek(DATA + 19, 2), b"b\0", "none was lost");
+    assert_eq!(w.frames.kernel, held);
+    assert_eq!(w.call(62 /* lseek */, &[dir, 0, 0]).0, 0);
+    assert_eq!(w.frames.kernel, start);
+    assert_eq!(part(&mut w, 512), 120);
+    assert_eq!(w.call(CLOSE, &[dir]).0, 0);
+    assert_eq!(w.frames.kernel, start, "given back");
 }
