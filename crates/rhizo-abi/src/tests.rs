@@ -84,7 +84,7 @@ impl Services for FakeServices {
 pub(crate) struct World {
     pub(crate) cell: Cell,
     abi: Abi,
-    mem: FakePhysicalMemory,
+    pub(crate) mem: FakePhysicalMemory,
     tlb: RecordingTlb,
     pub(crate) frames: CountingFrames,
     pub(crate) services: FakeServices,
@@ -373,7 +373,12 @@ pub(crate) struct Ranges {
     pub(crate) wx: WxRanges,
     backing: bool,
     next: u64,
-    pending: Option<(u64, PageSize, u64)>,
+    pub(crate) pending: Option<(u64, PageSize, u64)>,
+}
+
+std::thread_local! {
+    /// Whether the thread of a test holds a volume's lock.
+    pub(crate) static VOLUME_HELD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 impl Frames for Ranges {
@@ -399,6 +404,10 @@ impl Pager<Aarch64, FakePhysicalMemory> for Ranges {
         addr: u64,
         _: bool,
     ) -> bool {
+        assert!(
+            !VOLUME_HELD.get(),
+            "a page brought in under a volume's lock"
+        );
         if let Some((virt, size, phys)) = self.pending
             && (virt..virt + size.bytes()).contains(&addr)
         {
@@ -2336,4 +2345,34 @@ fn places_in_directories_are_metered() {
     assert_eq!(part(&mut w, 512), 120);
     assert_eq!(w.call(CLOSE, &[dir]).0, 0);
     assert_eq!(w.frames.kernel, start, "given back");
+}
+
+/// What an `epoll` instance watches counts against the cell's memory (spec
+/// `isolation`, "Bounded kernel memory per cell"), until the entry, the
+/// descriptor or the instance goes.
+#[test]
+fn epoll_interests_are_metered() {
+    const ADD: u64 = 1;
+    let mut w = World::new(Arch::Aarch64);
+    let ctl = 21;
+    let cost = rhizo_fs::INTEREST_COST;
+    let ep = w.call(20 /* epoll_create1 */, &[0]).0 as u64;
+    let a = w.call(19 /* eventfd2 */, &[0, 0]).0 as u64;
+    let b = w.call(19, &[0, 0]).0 as u64;
+    let empty = w.frames.kernel;
+    w.poke(DATA, &[1; 16]);
+    w.frames.kernel_limit = empty + 2 * cost;
+    assert_eq!(w.call(ctl, &[ep, ADD, a, DATA]).0, 0);
+    assert_eq!(w.call(ctl, &[ep, ADD, a, DATA]).0, -17, "EEXIST");
+    assert_eq!(w.frames.kernel, empty + cost);
+    assert_eq!(w.call(ctl, &[ep, ADD, b, DATA]).0, 0);
+    assert_eq!(w.call(ctl, &[ep, ADD, 0, DATA]).0, -ENOMEM);
+    assert_eq!(w.frames.kernel, empty + 2 * cost);
+    assert_eq!(w.call(ctl, &[ep, 2 /* delete */, a, 0]).0, 0);
+    assert_eq!(w.frames.kernel, empty + cost);
+    assert_eq!(w.call(CLOSE, &[b]).0, 0);
+    assert_eq!(w.frames.kernel, empty);
+    assert_eq!(w.call(ctl, &[ep, ADD, a, DATA]).0, 0);
+    assert_eq!(w.call(CLOSE, &[ep]).0, 0);
+    assert_eq!(w.frames.kernel, empty, "everything given back");
 }

@@ -1,6 +1,7 @@
 //! Sockets and pipes (spec `networking`).
 
 use super::*;
+use rhizo_cell::quota::Quota;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -20,9 +21,209 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(pipes_and_sockets_of_a_fork),
     ktest_case!(a_cell_reaches_the_host, 31),
     ktest_case!(a_silent_connection_outlasts_the_timeout_and_reconnects_at_once),
+    ktest_case!(limits_hold_beside_connections_closed_later),
+    ktest_case!(limits_hold_beside_connections_closed_before),
+    ktest_case!(files_fill_a_limit_beside_closing_connections),
+    ktest_case!(closing_connections_of_an_ended_child_give_way),
+    ktest_case!(closing_connections_stay_within_a_domains_sockets),
+    ktest_case!(the_card_takes_only_memory_the_kernel_has),
     ktest_case!(egress_levels_against_the_echo_server),
     ktest_case!(ports_of_other_domains_do_not_show),
 ];
+
+const MIB: u64 = 1 << 20;
+
+/// What the cell of [`closer`] is limited to: its sockets count 25 MiB.
+const CLOSER_MIB: u64 = 40;
+
+/// A cell that opens 100 connections to the echo server and closes them,
+/// and once told takes memory, as pages or with `how` `write` as a file;
+/// and the cell for as long as which the server's sides stay open. `None`
+/// without a card, said so.
+fn closer(host: &mut Host, how: &[u8]) -> Option<(u32, u32)> {
+    let Some((ip, port)) = crate::wire::options().echo else {
+        arch::console::BootConsole.write_bytes(b"(no network card and echo server: not run) ");
+        return None;
+    };
+    assert!(
+        host.wire_address(10_000_000_000).is_some(),
+        "the card gets an address"
+    );
+    let ip = alloc::format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+    let port = alloc::format!("{port}");
+    // Tests of other VMs share the server.
+    let tag = alloc::format!("{}", crate::cell::now_ns());
+    let mut hog = |role: &[u8]| {
+        let args = [role, port.as_bytes(), ip.as_bytes(), tag.as_bytes(), how];
+        let id = spawn(host, "hog", &args);
+        assert!(host.set_egress(id, crate::wire::echo_egress()));
+        id
+    };
+    let (keeper, closer) = (hog(b"keeps"), hog(b"closes"));
+    until(host, keeper, b"keeps\n");
+    Some((closer, keeper))
+}
+
+/// Ends the cells, and with the last, the keeper, the server's sides: no
+/// connection is left for the tests that follow.
+fn end(mut host: Host, ids: &[u32]) {
+    for &id in ids {
+        assert!(host.kill(id));
+    }
+    let limit = crate::cell::now_ns() + 5_000_000_000;
+    while crate::cell::wire_sockets() > 0 {
+        assert!(crate::cell::now_ns() < limit, "connections are left");
+        host.step();
+    }
+}
+
+/// Steps the host until cell `id` printed `said`.
+fn until(host: &mut Host, id: u32, said: &[u8]) {
+    while host.output(id) != Some(said) {
+        assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
+        host.step();
+    }
+}
+
+fn mib(n: u64) -> Quota {
+    Quota {
+        memory: n * MIB,
+        ..Quota::DEFAULT
+    }
+}
+
+/// Has cell `id`, limited to `limit` MiB, take memory until refused, which
+/// is once it has all of its limit.
+fn takes_its_limit(host: &mut Host, id: u32, limit: u64, said: &[u8]) {
+    assert!(host.write_file(id, b"/go", b""));
+    until(host, id, said);
+    let charged = host.charged_frames(id).expect("still live") * FRAME_SIZE;
+    // `mmap` takes 1 MiB at a time, then `brk` 64 KiB.
+    assert!(
+        charged > limit * MIB - (128 << 10),
+        "{charged} of {limit} MiB"
+    );
+}
+
+/// All the memory cells may take is set aside for two of them; one closes
+/// 100 connections whose peers do not, which its limit no longer counts.
+/// Both still get all of theirs, and the kernel keeps running.
+fn limits_hold_beside_connections_closed_later() {
+    limits_beside_closing_connections(true, b"hold");
+}
+
+/// As [`limits_hold_beside_connections_closed_later`], with the connections
+/// closed before the limits are set.
+fn limits_hold_beside_connections_closed_before() {
+    limits_beside_closing_connections(false, b"hold");
+}
+
+/// As [`limits_hold_beside_connections_closed_later`], with a file for the
+/// memory of each: it is in the kernel's heap, which must not run out.
+fn files_fill_a_limit_beside_closing_connections() {
+    limits_beside_closing_connections(true, b"write");
+}
+
+fn limits_beside_closing_connections(limits_first: bool, how: &[u8]) {
+    let mut host = Host::new();
+    let Some((closer, keeper)) = closer(&mut host, how) else {
+        return;
+    };
+    let other = spawn(&mut host, "hog", &[b"wait", how]);
+    // The connections that stay keep some 2 MiB from limits set later.
+    let rest = memory::free_for_cells() * FRAME_SIZE / MIB - CLOSER_MIB - 3;
+    if !limits_first {
+        until(&mut host, closer, b"closed\n");
+    }
+    assert!(host.set_quota(closer, mib(CLOSER_MIB)), "room for one");
+    assert!(host.set_quota(other, mib(rest)), "room for the other");
+    until(&mut host, closer, b"closed\n");
+    takes_its_limit(&mut host, other, rest, b"exhausted\n");
+    takes_its_limit(&mut host, closer, CLOSER_MIB, b"closed\nexhausted\n");
+    end(host, &[closer, other, keeper]);
+}
+
+/// As [`limits_hold_beside_connections_closed_later`], with a child that ended:
+/// its limit is its parent's again while its connections still close.
+fn closing_connections_of_an_ended_child_give_way() {
+    let mut host = Host::new();
+    let Some((child, keeper)) = closer(&mut host, b"hold") else {
+        return;
+    };
+    let parent = spawn(&mut host, "idle", &[]);
+    assert!(host.set_egress(parent, crate::wire::echo_egress()));
+    let other = spawn(&mut host, "hog", &[b"wait", b"hold"]);
+    let rest = memory::free_for_cells() * FRAME_SIZE / MIB - CLOSER_MIB - 3;
+    assert!(host.set_limits(parent, mib(CLOSER_MIB + 2), 1));
+    let mut spec = host.tree().get(child).expect("live").spec();
+    (spec.limits.memory, spec.limits.sockets) = (CLOSER_MIB * MIB, 120);
+    spec.limits.cells = 0;
+    host.place(child, parent, spec, 0).expect("placed");
+    assert!(host.set_quota(other, mib(rest)), "room for the other");
+    until(&mut host, child, b"closed\n");
+    assert!(host.kill(child));
+    takes_its_limit(&mut host, other, rest, b"exhausted\n");
+    end(host, &[parent, other, keeper]);
+}
+
+/// A cell with connections closing gives a child most of its sockets: the
+/// two together keep within what the cell was given.
+fn closing_connections_stay_within_a_domains_sockets() {
+    let mut host = Host::new();
+    let Some((parent, keeper)) = closer(&mut host, b"hold") else {
+        return;
+    };
+    let limits = Quota {
+        sockets: 110,
+        ..mib(CLOSER_MIB)
+    };
+    assert!(host.set_limits(parent, limits, 1));
+    until(&mut host, parent, b"closed\n");
+    let child = spawn(&mut host, "idle", &[]);
+    let mut spec = host.tree().get(child).expect("live").spec();
+    (spec.limits.memory, spec.limits.sockets) = (2 * MIB, 90);
+    spec.limits.cells = 0;
+    host.place(child, parent, spec, 0).expect("placed");
+    let closing = crate::cell::wire_sockets() - 1; // not the keeper's
+    assert!(closing <= 20, "{closing} beside a child's 90, of 110");
+    end(host, &[child, parent, keeper]);
+}
+
+/// A cell without a memory limit makes 250 sockets, takes all the memory
+/// it can, and then connects them, or sends a first datagram on each: the
+/// buffers of the card are refused (`ENOMEM`), the next cell runs, and every
+/// frame comes back. Not run without a card.
+fn the_card_takes_only_memory_the_kernel_has() {
+    if crate::wire::options().echo.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no network card and echo server: not run) ");
+        return;
+    }
+    let before = memory_balance();
+    for how in [&b"connects"[..], b"datagrams"] {
+        let mut host = Host::new();
+        assert!(
+            host.wire_address(10_000_000_000).is_some(),
+            "the card gets an address"
+        );
+        let hog = spawn(&mut host, "hog", &[how]);
+        assert!(host.set_egress(hog, rhizo_cap::Egress::Full));
+        while !host
+            .output(hog)
+            .is_some_and(|o| o.ends_with(b"exhausted\n"))
+        {
+            host.step();
+        }
+        assert_eq!(host.output(hog), Some(&b"reached 0\nexhausted\n"[..]));
+        assert!(host.kill(hog));
+        let hello = spawn(&mut host, "hello", &[]);
+        host.run(|_| false);
+        assert_eq!(
+            ended(&host, hello),
+            (Ending::Exit(0), "hello from a cell\n".into())
+        );
+    }
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
 
 /// `ADDR:PORT` of `at`.
 pub(super) fn endpoint((ip, port): ([u8; 4], u16)) -> alloc::string::String {

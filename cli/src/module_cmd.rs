@@ -8,6 +8,7 @@ use crate::client::Client;
 use crate::keys::{self, Paths, Signer};
 use crate::module::{self, Signature, Trust, Value};
 use crate::state::Dir;
+use rhizo_control::cell::lockfiles_left;
 use rhizo_control::{Body, ModuleInfo, Placement, Request};
 use std::path::{Path, PathBuf};
 
@@ -53,8 +54,10 @@ pub fn run(dir: &Dir, command: Module) -> Result<(), String> {
 
 /// Takes the lockfiles that wait in the kernel, some with each reply, and
 /// saves each reply's in `saved` before it asks for more, as the kernel
-/// forgot them. Returns how many. Cells that keep asking do not keep it
-/// going: a cell has one waiting at most, so no more waited at the first
+/// forgot them. Returns how many. A cell may ask again as soon as its
+/// lockfile is taken, so it stops at the first reply with room to spare,
+/// which left none. Cells that keep the replies full do not keep it going
+/// either: a cell has one waiting at most, so no more waited at the first
 /// reply than it held and cells ran right after.
 fn take(
     saved: &Path,
@@ -71,7 +74,7 @@ fn take(
             std::fs::write(&path, &m.lockfile).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         new += taken.len();
-        if taken.is_empty() {
+        if !lockfiles_left(taken.iter().map(|m| m.lockfile.len())) {
             return Ok(new);
         }
         let most = match most {
@@ -358,6 +361,58 @@ mod tests {
     use crate::module::ModuleFile;
     use crate::module::tests::{NOW, manifest, pair, sign, trust};
     use rhizo_control::ModuleRequest;
+    use rhizo_control::cell::{LOCKFILE_MAX, LOCKFILES_TAKEN, lockfiles_taken};
+
+    /// A kernel with lockfiles that wait, one per cell at most, and those it
+    /// gave, replying by its own rule.
+    #[derive(Default)]
+    struct Kernel {
+        waiting: Vec<ModuleRequest>,
+        given: Vec<ModuleRequest>,
+        replies: usize,
+        /// Each cell asks again as soon as its lockfile is taken.
+        endless: bool,
+    }
+
+    impl Kernel {
+        fn ask(&mut self, id: u32, cell: u32, lockfile: &[u8]) {
+            let lockfile = lockfile.to_vec();
+            self.waiting.push(ModuleRequest { id, cell, lockfile });
+        }
+
+        /// Runs `module request` on `dir`: what it says, with every lockfile
+        /// ever given checked to be there.
+        fn requests(&mut self, dir: &Path) -> String {
+            let running = self.waiting.len() as u32;
+            self.replies = 0;
+            let out = requests(dir, &mut |request| {
+                let Request::ModuleRequests = request else {
+                    return Ok(Body::Stats(rhizo_control::Stats {
+                        running,
+                        ..Default::default()
+                    }));
+                };
+                self.replies += 1;
+                let n = lockfiles_taken(self.waiting.iter().map(|m| m.lockfile.len()));
+                let taken: Vec<_> = self.waiting.drain(..n).collect();
+                self.given.extend_from_slice(&taken);
+                if self.endless {
+                    let next = self.given.iter().chain(&self.waiting);
+                    let next = next.map(|m| m.id + 1).max().unwrap_or(0);
+                    for (id, m) in (next..).zip(&taken) {
+                        self.ask(id, m.cell, &m.lockfile);
+                    }
+                }
+                Ok(Body::ModuleRequests(taken))
+            })
+            .unwrap();
+            for m in &self.given {
+                let file = dir.join(format!("{}-cell{}.lock", m.id, m.cell));
+                assert_eq!(std::fs::read(&file).unwrap(), m.lockfile, "{file:?}");
+            }
+            out
+        }
+    }
 
     /// `module request` saves the lockfiles taken from the kernel, which
     /// forgot them, and shows every one saved, new or from before, with
@@ -366,26 +421,9 @@ mod tests {
     fn module_requests_are_saved_and_shown() {
         let dir = std::env::temp_dir().join(format!("rhizo-requests-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let ask = |id, cell, text: &str| ModuleRequest {
-            id,
-            cell,
-            lockfile: text.as_bytes().to_vec(),
-        };
-        // A kernel that holds `waiting` and replies with one at a time.
-        let kernel = |waiting: &[ModuleRequest]| {
-            let mut waiting = std::collections::VecDeque::from(waiting.to_vec());
-            move |request: &Request| {
-                Ok(match request {
-                    Request::Stats => Body::Stats(rhizo_control::Stats {
-                        running: 2,
-                        ..Default::default()
-                    }),
-                    _ => Body::ModuleRequests(waiting.pop_front().into_iter().collect()),
-                })
-            }
-        };
-        let first = [ask(3, 9, "demo==1.0 \\\n    --hash=sha256:00\n")];
-        let out = requests(&dir, &mut kernel(&first)).unwrap();
+        let mut kernel = Kernel::default();
+        kernel.ask(3, 9, b"demo==1.0 \\\n    --hash=sha256:00\n");
+        let out = kernel.requests(&dir);
         assert!(
             out.starts_with("request 3 from cell 9 (33 bytes, "),
             "{out}"
@@ -395,7 +433,8 @@ mod tests {
             "{out}"
         );
         assert!(out.ends_with("1 new, 1 waiting\n"), "{out}");
-        let out = requests(&dir, &mut kernel(&[ask(4, 12, "x==2\n")])).unwrap();
+        kernel.ask(4, 12, b"x==2\n");
+        let out = kernel.requests(&dir);
         assert!(
             out.contains("request 3 from cell 9")
                 && out.contains("request 4 from cell 12 (5 bytes"),
@@ -403,19 +442,55 @@ mod tests {
         );
         assert!(out.ends_with("1 new, 2 waiting\n"), "{out}");
         assert_eq!(std::fs::read(dir.join("4-cell12.lock")).unwrap(), b"x==2\n");
-        // Every reply is taken, not only the first.
-        let two = [ask(5, 13, "y==1\n"), ask(6, 14, "z==1\n")];
-        let out = requests(&dir, &mut kernel(&two)).unwrap();
+        kernel.ask(5, 13, b"y==1\n");
+        kernel.ask(6, 14, b"z==1\n");
+        let out = kernel.requests(&dir);
         assert!(out.ends_with("2 new, 4 waiting\n"), "{out}");
-        // Two cells that ask again as soon as theirs are taken: it ends,
-        // with what waited at the first reply.
-        let endless: Vec<_> = (7..1000).map(|id| ask(id, 13 + id % 2, "w==1\n")).collect();
-        let out = requests(&dir, &mut kernel(&endless)).unwrap();
+        // Two cells that ask again as soon as theirs are taken: only what
+        // waited is shown, not what they ask for next.
+        kernel.ask(7, 14, b"w==1\n");
+        kernel.ask(8, 13, b"w==1\n");
+        kernel.endless = true;
+        let out = kernel.requests(&dir);
         assert!(
             out.contains("request 7 from cell 14") && out.contains("request 8 from cell 13"),
             "{out}"
         );
-        assert!(out.ends_with("3 new, 7 waiting\n"), "{out}");
+        assert!(out.ends_with("2 new, 6 waiting\n"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `module request` goes on while a reply may have left lockfiles
+    /// behind, up to the byte, and ends though cells keep replies full.
+    #[test]
+    fn module_requests_go_on_while_some_may_be_left() {
+        let dir = std::env::temp_dir().join(format!("rhizo-full-{}", std::process::id()));
+        let run = |lengths: &[usize], endless| {
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut kernel = Kernel {
+                endless,
+                ..Default::default()
+            };
+            for (id, len) in (1..).zip(lengths) {
+                kernel.ask(id, 100 + id, &vec![b'#'; *len]);
+            }
+            let out = kernel.requests(&dir);
+            let (_, new) = out.rsplit_once(":\n").unwrap();
+            let new = new.lines().last().unwrap().to_string();
+            (kernel.replies, new)
+        };
+        let new = |n| format!("{n} new, {n} waiting");
+        // Four of the longest: the first reply holds three.
+        assert_eq!(run(&[LOCKFILE_MAX; 4], false), (2, new(4)));
+        // Room for just one more of the longest, and a byte less than that.
+        let room = LOCKFILES_TAKEN - (12 + LOCKFILE_MAX);
+        let last = room - 2 * (12 + LOCKFILE_MAX) - 12;
+        let edge = |last| [LOCKFILE_MAX, LOCKFILE_MAX, last];
+        assert_eq!(run(&edge(last), false), (1, new(3)));
+        assert_eq!(run(&edge(last + 1), false), (2, new(3)));
+        // Five cells that ask again at once: at most five more are owed
+        // after the first reply's three.
+        assert_eq!(run(&[LOCKFILE_MAX; 5], true), (3, new(9)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

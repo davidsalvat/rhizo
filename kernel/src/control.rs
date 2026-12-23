@@ -719,7 +719,10 @@ impl Server {
             Request::ModuleRequests => {
                 // Room for the reply before anything is forgotten.
                 let mut room: Vec<u8> = Vec::new();
-                if room.try_reserve_exact(8 * cell::LOCKFILES_TAKEN).is_err() {
+                if room
+                    .try_reserve_exact(8 * rhizo_control::cell::LOCKFILES_TAKEN)
+                    .is_err()
+                {
                     return Err((Error::NoMemory, String::from("the reply does not fit")));
                 }
                 drop(room);

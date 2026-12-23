@@ -46,14 +46,11 @@ use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy, version_prefix};
 use rhizo_cap::{Egress, Error as CapError, Label, Limits, Rights, Spec};
 use rhizo_control::ModuleRequest;
 use rhizo_control::audit::Kind;
-use rhizo_control::cell::{Add, Approval, CellReply, LOCKFILE_MAX, Modules, allow, kernel};
+use rhizo_control::cell::{
+    Add, Approval, CellReply, LOCKFILE_MAX, Modules, allow, kernel, lockfiles_taken,
+};
 use rhizo_fs::{Kept, Place};
 use rhizo_snapshot::FormatError;
-
-/// Most bytes of lockfiles one `module requests` reply carries: far below a
-/// frame's, so that the reply always fits one, and holds the longest.
-pub const LOCKFILES_TAKEN: usize = 64 << 10;
-const _: () = assert!(12 + LOCKFILE_MAX <= LOCKFILES_TAKEN);
 
 /// A module of the kernel's table (design D4): template `template`
 /// registered by the host as `name` at `version`, its file's digest
@@ -914,8 +911,8 @@ impl Host {
         Ok(id)
     }
 
-    /// The oldest lockfiles cells asked for modules with, as many as
-    /// [`LOCKFILES_TAKEN`] bytes of a reply hold, taken: the kernel forgets
+    /// The oldest lockfiles cells asked for modules with, as many as one
+    /// reply holds ([`lockfiles_taken`]), taken: the kernel forgets
     /// them, gives their bytes back to their askers' memory, and each asker
     /// may ask again. The others wait for the next call.
     #[cfg_attr(
@@ -924,15 +921,7 @@ impl Host {
     )]
     pub fn take_lockfiles(&mut self) -> Vec<ModuleRequest> {
         let taken: Vec<ModuleRequest> = self.approvals.as_mut().map_or(Vec::new(), |x| {
-            let mut left = LOCKFILES_TAKEN;
-            let fit = x.lockfiles.iter().take_while(|m| {
-                // Its number, its asker and its length come before it.
-                let row = 12 + m.lockfile.len();
-                let fits = row <= left;
-                left = left.saturating_sub(row);
-                fits
-            });
-            let n = fit.count();
+            let n = lockfiles_taken(x.lockfiles.iter().map(|m| m.lockfile.len()));
             x.lockfiles.drain(..n).collect()
         });
         for m in &taken {

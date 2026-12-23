@@ -6,9 +6,10 @@
 //! With argument `write`, it writes a file of its own 64 KiB at a time
 //! until refused (`ENOSPC` or `ENOMEM`) instead (design D4 of
 //! `add-cell-hierarchy`: files count in its memory). With argument `wait`,
-//! it starts only once the host gave it a file `/go`; with `hold`, it takes
-//! the last pages one at a time and keeps what it took until it is ended (a
-//! reserved root's neighbour).
+//! it starts only once the host gave it a file `/go` (`wait hold`: and
+//! keeps what it took until it is ended; `wait write`: as `write`, kept
+//! too); with `hold`, it takes the last pages one at a time and keeps what
+//! it took until it is ended (a reserved root's neighbour).
 //! Memory the kernel takes for it besides its pages (change
 //! `meter-unmetered-memory`), each followed by `exhausted` and kept until
 //! it is ended:
@@ -27,13 +28,22 @@
 //!   the first `mmap` and writes nothing until it has the file `/go`;
 //! - `recopies`: takes 6 MiB with `mmap`, does so 256 times, unmapping
 //!   each, then takes memory with `mmap` until refused, and prints
-//!   `mapped N`, the MiB it took.
+//!   `mapped N`, the MiB it took;
+//! - `connects`, `datagrams`: makes 250 sockets, takes memory as without
+//!   argument, and only then has each socket connect, or send its first
+//!   datagram, to 192.0.2.1 until refused, and prints `reached N`.
+//!
+//! With `keeps PORT IP TAG`, it opens a connection to the echo server, for
+//! as long as which the server keeps its side of others open, prints `keeps`
+//! and sleeps. With `closes PORT IP TAG`, it opens 100 of those others,
+//! closes them, prints `closed`, and goes on as with `wait hold`, or with a
+//! last argument `write` as with `wait write`.
 //!
 //! Never run on Linux.
 #![no_std]
 #![no_main]
 
-use rhizo_cells::{arg, check, nr, print, sleep_ns, syscall, yield_now};
+use rhizo_cells::{arg, check, nr, number, print, sleep_ns, syscall, yield_now};
 
 const ENOMEM: isize = -12;
 const ENOSPC: isize = -28;
@@ -238,7 +248,81 @@ fn hold(what: &[u8], n: usize) -> i32 {
     }
 }
 
+/// A connection to the echo server at the arguments' port and address, told
+/// `what` and the tag.
+fn tell(what: &[u8]) -> usize {
+    let port = number(arg(2).unwrap_or(b"")) as u16;
+    let mut to = [0u8; 16];
+    to[0] = 2;
+    to[2..4].copy_from_slice(&port.to_be_bytes());
+    let ip = arg(3).unwrap_or(b"").split(|&b| b == b'.');
+    for (byte, part) in to[4..8].iter_mut().zip(ip) {
+        *byte = number(part) as u8;
+    }
+    let s = syscall(nr::SOCKET, [2, 1, 0, 0, 0, 0]);
+    check(s >= 0, "socket");
+    let s = s as usize;
+    let r = syscall(nr::CONNECT, [s, to.as_ptr() as usize, 16, 0, 0, 0]);
+    check(r == 0, "connect");
+    let tag = arg(4).unwrap_or(b"");
+    let mut text = [0u8; 32];
+    text[..5].copy_from_slice(what);
+    text[5..5 + tag.len()].copy_from_slice(tag);
+    let n = 5 + tag.len();
+    let r = syscall(nr::WRITE, [s, text.as_ptr() as usize, n, 0, 0, 0]);
+    check(r == n as isize, "write");
+    s
+}
+
+/// Opens 100 connections to the echo server, which keeps them, and closes
+/// them.
+fn closes() {
+    let socks: [usize; 100] = core::array::from_fn(|_| tell(b"hold "));
+    for s in socks {
+        syscall(nr::CLOSE, [s, 0, 0, 0, 0, 0]);
+    }
+    print(b"closed\n");
+}
+
+/// Internet sockets of type `ty`, non-blocking.
+fn sockets(ty: usize) -> [usize; 250] {
+    const O_NONBLOCK: usize = 0o4000;
+    core::array::from_fn(|_| {
+        let s = syscall(nr::SOCKET, [2, ty | O_NONBLOCK, 0, 0, 0, 0]);
+        check(s >= 0, "socket");
+        s as usize
+    })
+}
+
+/// Connects each of `socks`, or sends a byte on it, until the kernel has no
+/// memory for one; returns how many it had memory for.
+fn reach_out(socks: &[usize], stream: bool) -> usize {
+    const EINPROGRESS: isize = -115;
+    let to: [u8; 16] = [2, 0, 0, 9, 192, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    let to = to.as_ptr() as usize;
+    for (i, &s) in socks.iter().enumerate() {
+        let r = match stream {
+            true => syscall(nr::CONNECT, [s, to, 16, 0, 0, 0]),
+            false => syscall(nr::SENDTO, [s, b"!".as_ptr() as usize, 1, 0, to, 16]),
+        };
+        if r == ENOMEM {
+            return i;
+        }
+        check(r == if stream { EINPROGRESS } else { 1 }, "reaches out");
+    }
+    socks.len()
+}
+
 fn main() -> i32 {
+    if arg(1) == Some(b"keeps") {
+        tell(b"keep ");
+        print(b"keeps\n");
+        sleep_ns(3_600_000_000_000);
+    }
+    if arg(1) == Some(b"closes") {
+        closes();
+        wait_for_go();
+    }
     if arg(1) == Some(b"wait") {
         wait_for_go();
     }
@@ -259,12 +343,21 @@ fn main() -> i32 {
         copies(256, true);
         return hold(b"mapped", held + take(usize::MAX));
     }
-    if arg(1) == Some(b"write") {
+    let write = Some(&b"write"[..]);
+    if arg(1) == write || arg(2) == write || arg(5) == write {
         write_file();
         print(b"exhausted\n");
+        while arg(1) != write {
+            sleep_ns(3_600_000_000_000);
+        }
         yield_now();
         return 0;
     }
+    let socks = match arg(1) {
+        Some(b"connects") => Some((sockets(1), true)),
+        Some(b"datagrams") => Some((sockets(2), false)),
+        _ => None,
+    };
     let file = (arg(1) == Some(b"file")).then(one_byte_file);
     let mut mapped = 0;
     loop {
@@ -300,8 +393,11 @@ fn main() -> i32 {
         }
     }
     check(mapped > 0, "some memory was given");
+    if let Some((socks, stream)) = socks {
+        return hold(b"reached", reach_out(&socks, stream));
+    }
     print(b"exhausted\n");
-    while arg(1) == Some(b"hold") {
+    while matches!(arg(1), Some(b"hold" | b"closes")) || arg(2) == Some(b"hold") {
         sleep_ns(3_600_000_000_000);
     }
     yield_now();

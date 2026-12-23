@@ -251,8 +251,8 @@ mod tests {
         .collect()
     }
 
-    fn part(next: u32, end: u32, ids: RangeInclusive<u32>) -> Body {
-        let body = Box::new(Body::List(rows(ids)));
+    fn part(next: u32, end: u32, rows: Vec<CellInfo>) -> Body {
+        let body = Box::new(Body::List(rows));
         Body::Part { next, end, body }
     }
 
@@ -283,17 +283,17 @@ mod tests {
     #[test]
     fn parts_make_one_list() {
         let (reply, asked) = listed(vec![
-            part(0, u32::MAX, 1..=0),
-            part(4, 9, 1..=3),
-            part(7, 40, 4..=4),
-            part(12, 80, 7..=11),
+            part(0, u32::MAX, Vec::new()),
+            part(4, 9, rows(1..=3)),
+            part(7, 40, rows(4..=4)),
+            part(12, 80, rows(7..=11)),
         ]);
         let reply = reply.unwrap();
         let expected = [rows(1..=3), rows(4..=4), rows(7..=11)].concat();
         assert_eq!(reply.body, Body::List(expected));
         assert_eq!(asked, [0, 0, 4, 7]);
         assert_eq!((reply.ns, reply.round_trip.as_millis()), (40, 4));
-        let (reply, asked) = listed(vec![part(4, 0, 1..=3)]);
+        let (reply, asked) = listed(vec![part(4, 0, rows(1..=3))]);
         assert_eq!(reply.unwrap().body, Body::List(rows(1..=3)));
         assert_eq!(asked, [0]);
     }
@@ -308,7 +308,7 @@ mod tests {
             end: 0,
             body,
         };
-        assert!(listed(vec![part(4, 9, 1..=3), other]).0.is_err());
+        assert!(listed(vec![part(4, 9, rows(1..=3)), other]).0.is_err());
     }
 
     /// A kernel of the version before gets the whole request, one of this
@@ -329,7 +329,7 @@ mod tests {
                 let request = Request::decode(&frame).unwrap();
                 let body = match &request {
                     Request::List => Body::List(rows(1..=2)),
-                    _ => part(3, 0, 1..=2),
+                    _ => part(3, 0, rows(1..=2)),
                 };
                 let reply = Message::Done { ns: 1, body };
                 let bytes = reply.encode_as(frame.version, frame.id);
