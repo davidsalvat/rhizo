@@ -101,6 +101,21 @@ impl Host {
         }
     }
 
+    /// Whether live cell or template `id` holds a cell handle's descriptor
+    /// opened with `O_PATH`, which no snapshot records before format
+    /// version 20: [`suspend`](Self::suspend) and
+    /// [`template_snapshot`](Self::template_snapshot) refuse it.
+    #[cfg_attr(
+        not(any(feature = "control", feature = "ktest")),
+        allow(dead_code, reason = "used by the control kernel and in-kernel tests")
+    )]
+    pub fn holds_handle_fds(&mut self, id: u32) -> bool {
+        match self.templates.iter().find(|(c, ..)| c.id == id) {
+            Some((_, fs, _)) => fs.holds_handle_fds(),
+            None => self.with_live(id, |l| l.fs.holds_handle_fds()) == Some(true),
+        }
+    }
+
     /// Suspended cell `id` is gone: so are the signals held for it.
     pub(super) fn forget_signals(&mut self, id: u32) {
         if !self.held_signals.is_empty() {

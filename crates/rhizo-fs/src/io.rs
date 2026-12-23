@@ -31,6 +31,11 @@ pub(crate) enum Object {
         semaphore: bool,
     },
     Epoll(Vec<Interest>),
+    /// A cell handle's `/run/rhizo/cell/<label>` entry opened with
+    /// `O_PATH`: the label it was opened under (change `add-signals`,
+    /// task 2.4). It reads and writes nothing; the kernel finds the handle
+    /// by label when the descriptor is used.
+    Handle(Vec<u8>),
 }
 
 /// One entry of an `epoll` interest list.
@@ -219,6 +224,34 @@ impl Tables {
         self.open_target(Target::Epoll(epoll), 2, cloexec)
     }
 
+    /// A descriptor of the cell handle entry `label`, opened with `O_PATH`.
+    pub fn handle_fd(&mut self, label: &[u8], cloexec: bool) -> Result<Fd> {
+        if !self.fds_free(1) {
+            return Err(Error::TooManyFiles);
+        }
+        let handle = self.alloc_object(Object::Handle(label.to_vec()));
+        self.open_target(Target::Handle(handle), O_PATH_FLAG, cloexec)
+    }
+
+    /// The label of the cell handle entry `fd` was opened on with `O_PATH`.
+    pub fn handle_label(&self, fd: Fd) -> Result<&[u8]> {
+        match self.desc(fd)?.target {
+            Target::Handle(i) => match self.object(i) {
+                Object::Handle(label) => Ok(label),
+                _ => unreachable!("handle descriptions refer to handles"),
+            },
+            _ => Err(Error::BadFd),
+        }
+    }
+
+    /// Whether a descriptor of a cell handle entry, opened with `O_PATH`,
+    /// is open: no snapshot records one until format version 20.
+    pub fn holds_handle_fds(&self) -> bool {
+        self.objects
+            .iter()
+            .any(|o| matches!(o.as_deref(), Some(Object::Handle(_))))
+    }
+
     /// A descriptor for kernel socket `handle`. On failure the caller still
     /// holds the handle.
     pub fn socket_fd(&mut self, handle: u32, nonblock: bool, cloexec: bool) -> Result<Fd> {
@@ -333,7 +366,7 @@ impl Tables {
                 self.pipes -= 1;
                 i
             }
-            Target::Event(i) | Target::Epoll(i) => i,
+            Target::Event(i) | Target::Epoll(i) | Target::Handle(i) => i,
             _ => return,
         };
         self.objects[i as usize] = None;
@@ -468,6 +501,7 @@ impl Tables {
         match target {
             Target::Console | Target::Inode(_) | Target::View(_) | Target::Revoked => IN | OUT,
             Target::Socket(h) => socket(h),
+            Target::Handle(_) => 0,
             Target::Pipe(i, write) => {
                 let Object::Pipe {
                     data,

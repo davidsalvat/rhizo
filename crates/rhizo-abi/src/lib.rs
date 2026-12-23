@@ -120,6 +120,7 @@ enum Sys {
     Kill,
     Tkill,
     Tgkill,
+    PidfdSendSignal,
     Madvise,
     Futex,
     Fstat,
@@ -244,6 +245,7 @@ impl Arch {
             (Arch::Aarch64, 129) | (Arch::X86_64, 62) => Kill,
             (Arch::Aarch64, 130) | (Arch::X86_64, 200) => Tkill,
             (Arch::Aarch64, 131) | (Arch::X86_64, 234) => Tgkill,
+            (Arch::Aarch64, 424) | (Arch::X86_64, 424) => PidfdSendSignal,
             (Arch::Aarch64, 233) | (Arch::X86_64, 28) => Madvise,
             (Arch::Aarch64, 98) | (Arch::X86_64, 202) => Futex,
             (Arch::Aarch64, 80) | (Arch::X86_64, 5) => Fstat,
@@ -831,14 +833,14 @@ impl Abi {
                 let thread = cell.threads.current_mut();
                 match files::write(cx, thread, cell.id, a[0], a[1], a[2], None) {
                     EPIPE_RESULT => return signals::broken_pipe(cell, cx, a[0], 0),
-                    r => files::written(cx, thread, a[0], r),
+                    r => r,
                 }
             }
             Some(Sys::Writev) => {
                 let thread = cell.threads.current_mut();
                 match writev(cx, thread, cell.id, a[0], a[1], a[2], false) {
                     EPIPE_RESULT => return signals::broken_pipe(cell, cx, a[0], 0),
-                    r => files::written(cx, thread, a[0], r),
+                    r => files::written(cx, thread, a[0] as u32, r),
                 }
             }
             Some(Sys::Readv) => {
@@ -939,6 +941,7 @@ impl Abi {
             Some(Sys::Tgkill) => {
                 return signals::tgkill(cell, cx, self.arch, Some(a[0]), a[1], a[2]);
             }
+            Some(Sys::PidfdSendSignal) => signals::pidfd_send_signal(cell, cx, a),
             Some(Sys::RtSigsuspend) => return signals::suspend(cell, cx, a[0], a[1]),
             Some(Sys::Pause) => return signals::suspend(cell, cx, 0, 0),
             Some(Sys::RtSigtimedwait) => return signals::rt_sigtimedwait(cell, cx, a),
@@ -1006,9 +1009,8 @@ impl Abi {
             Some(Sys::Pwrite) => match a[3] as i64 {
                 at if at < 0 => -EINVAL,
                 at => {
-                    let (thread, at) = (cell.threads.current_mut(), Some(at as u64));
-                    let r = files::write(cx, thread, cell.id, a[0], a[1], a[2], at);
-                    files::written(cx, thread, a[0], r)
+                    let thread = cell.threads.current_mut();
+                    files::write(cx, thread, cell.id, a[0], a[1], a[2], Some(at as u64))
                 }
             },
             Some(Sys::Lseek) => files::lseek(cx, a[0], a[1], a[2]),
@@ -1200,7 +1202,7 @@ fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     if count > 1024 {
         return -EINVAL;
     }
-    let mut skip = core::mem::take(&mut thread.done);
+    let mut skip = u64::from(core::mem::take(&mut thread.done));
     let mut total = skip as i64;
     for i in 0..count {
         let mut entry = [0u8; 16];
@@ -1216,15 +1218,16 @@ fn writev<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
                 continue;
             }
         }
-        let (base, len) = (base.wrapping_add(skipped), len - skipped);
+        let base = base.wrapping_add(skipped);
+        let len = (len - skipped).min(files::MAX_COUNT.saturating_sub(total as u64));
         let n = if read {
             files::read(cx, thread, fd, base, len, None)
         } else {
-            files::write(cx, thread, cell, fd, base, len, None)
+            files::write_entry(cx, thread, cell, fd, base, len)
         };
         if n < 0 {
             if n == VOLUME {
-                thread.done += total as u64;
+                thread.done += total as u32;
                 return n;
             }
             return if total == 0 { n } else { total };

@@ -33,20 +33,32 @@ fn root_limits(quota: &Quota) -> Limits {
     }
 }
 
-/// Whether the kernel can take reserved roots holding `more` than they
-/// do (design D4, roots and admission): memory that cells can take now,
-/// less what is set aside for other reserved domains (the kernel's caches
-/// dropped if need be), sockets within half of the kernel's and cells
-/// within its cell table.
-fn admits(more: Limits) -> bool {
-    let sockets = u64::from(RESERVED_SOCKETS.load(Ordering::Relaxed)) + u64::from(more.sockets);
-    let cells = u64::from(RESERVED_CELLS.load(Ordering::Relaxed)) + u64::from(more.cells);
-    sockets <= RESERVED_SOCKETS_MAX
-        && cells <= u64::from(rhizo_cap::limits::CELLS_MAX)
-        && (more.memory == 0 || cells_may_take(more.memory))
+/// What the kernel's table of cells has for roots without a memory
+/// limit: all of it less what reserved roots hold, used or not (design D4,
+/// the table partitioned). The tree refuses such roots past it, and
+/// copies of them, all or none ([`Tree::set_room`]); every other cell is a
+/// reserved root or below one, within what it reserved.
+pub(super) fn table_room() -> u32 {
+    rhizo_cap::limits::CELLS_MAX.saturating_sub(RESERVED_CELLS.load(Ordering::Relaxed))
 }
 
 impl Host {
+    /// Whether the kernel can take reserved roots holding `more` than they
+    /// do (design D4, roots and admission): memory that cells can take now,
+    /// less what is set aside for other reserved domains (the kernel's
+    /// caches dropped if need be), sockets within half of the kernel's and
+    /// cells within its cell table, beside the roots without a memory limit
+    /// in it.
+    fn admits(&self, more: Limits) -> bool {
+        let sockets = u64::from(RESERVED_SOCKETS.load(Ordering::Relaxed)) + u64::from(more.sockets);
+        let cells = u64::from(RESERVED_CELLS.load(Ordering::Relaxed))
+            + u64::from(self.tree.get().unreserved())
+            + u64::from(more.cells);
+        sockets <= RESERVED_SOCKETS_MAX
+            && cells <= u64::from(rhizo_cap::limits::CELLS_MAX)
+            && (more.memory == 0 || cells_may_take(more.memory))
+    }
+
     /// The tree of this host's cells.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
@@ -66,12 +78,8 @@ impl Host {
     /// number 1 (`getpid`, spec `linux-abi`); `false` if the tree has no
     /// room.
     pub(super) fn enter_root(&mut self, cell: &mut Cell) -> bool {
-        // A new cell is no reserved root: it may not take the room of the
-        // kernel's cell table reserved roots hold (design D4).
-        let reserved = u64::from(RESERVED_CELLS.load(Ordering::Relaxed));
-        if self.tree.get().len() as u64 + reserved >= u64::from(rhizo_cap::limits::CELLS_MAX) {
-            return false;
-        }
+        // A new cell is no reserved root: the tree refuses it past the room
+        // of the kernel's cell table reserved roots leave ([`table_room`]).
         let spec = Spec {
             limits: root_limits(&cell.quota),
             ..Spec::default()
@@ -217,7 +225,7 @@ impl Host {
             return true;
         }
         let n = n as u64;
-        admits(Limits {
+        self.admits(Limits {
             memory: one.memory.saturating_mul(n),
             cpu_ns: 0,
             sockets: u32::try_from(u64::from(one.sockets) * n).unwrap_or(u32::MAX),
@@ -258,11 +266,17 @@ impl Host {
             false => 0,
         };
         let more = held(new.memory / FRAME_SIZE).saturating_sub(held(limit));
-        admits(Limits {
+        // A root without a memory limit leaves the count of those as it
+        // takes its reservation.
+        let was = self.tree.get().get(id).is_some_and(|n| n.is_root()) && old == Limits::ZERO;
+        self.admits(Limits {
             memory: more * FRAME_SIZE,
             cpu_ns: 0,
             sockets: new.sockets.saturating_sub(old.sockets),
-            cells: new.cells.saturating_sub(old.cells),
+            cells: new
+                .cells
+                .saturating_sub(old.cells)
+                .saturating_sub(u32::from(was)),
         })
     }
 
@@ -848,7 +862,7 @@ impl Host {
         }
         // The host's promotion keeps the parent's limits: the new root's
         // whole reservation is new to the kernel (a parent's moves it).
-        if to == HOST && by == Actor::Host && old != HOST && !admits(limits.reservation()) {
+        if to == HOST && by == Actor::Host && old != HOST && !self.admits(limits.reservation()) {
             return Err(TreeError::Budget);
         }
         // Leaving its domain, its subtree first takes private copies of
@@ -891,8 +905,9 @@ impl Host {
 
     /// Suspends every live cell of `id`'s subtree at `by`'s request (spec
     /// `cell-hierarchy`: ownership is not scheduling, so only on request);
-    /// returns each suspended cell's identifier and snapshot. A cell whose
-    /// snapshot does not fit keeps running.
+    /// returns each suspended cell's identifier and snapshot. A cell that
+    /// [`suspend`](Host::suspend) refuses keeps running: one whose snapshot
+    /// does not fit, or one holding a handle's `O_PATH` descriptor.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")

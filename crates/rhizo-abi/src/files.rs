@@ -33,6 +33,9 @@ const FILE_BLOCK: u64 = rhizo_fs::BLOCK as u64;
 /// fewer entries per call, as Linux allows).
 const DIRENTS_MAX: u64 = 64 << 10;
 
+/// Most bytes one call moves, as on Linux.
+pub(crate) const MAX_COUNT: u64 = 0x7fff_f000;
+
 pub(crate) fn err(e: Error) -> i64 {
     match e {
         Error::Wait => VOLUME,
@@ -97,9 +100,15 @@ fn piece(addr: u64, left: u64) -> usize {
     (FRAME_SIZE - addr % FRAME_SIZE).min(left) as usize
 }
 
-/// `read`/`pread64` (with `offset`) and the reading half of `readv`. One
-/// that waits for a disk leaves in `thread` what it moved, and goes on from
-/// there when it is made again.
+/// The count of the bytes a call moved before it waited for a disk, when
+/// another file took its descriptor's number meanwhile.
+#[cold]
+#[inline(never)]
+fn moved(thread: &mut Thread) -> i64 {
+    core::mem::take(&mut thread.done).into()
+}
+
+/// `read`/`pread64` (with `offset`) and the reading half of `readv`.
 pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
@@ -109,19 +118,34 @@ pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     offset: Option<u64>,
 ) -> i64 {
     let fd = fd as u32;
-    let mut done = core::mem::take(&mut thread.done);
     match cx.fs.kind(fd) {
-        Err(e) => return short(done, e),
-        Ok(Kind::File | Kind::Dir) => {}
-        // Another file took the descriptor's number meanwhile.
-        Ok(_) if done != 0 => return done as i64,
-        Ok(_) if offset.is_some() => return -ESPIPE,
-        Ok(Kind::Console) => return 0, // standard input is empty
-        Ok(Kind::Pipe) => return poll::read_pipe(cx, fd, addr, len),
-        Ok(Kind::Event) => return poll::read_event(cx, fd, addr, len),
-        Ok(Kind::Socket) => return sockets::recv(cx, fd, addr, len, 0),
-        Ok(Kind::Epoll) => return -EINVAL,
+        Ok(Kind::File | Kind::Dir) => read_file(cx, thread, fd, addr, len, offset),
+        _ if thread.done != 0 => moved(thread),
+        Err(e) => err(e),
+        // Opened with `O_PATH`: no input or output (change `add-signals`).
+        Ok(Kind::Handle) => -EBADF,
+        Ok(_) if offset.is_some() => -ESPIPE,
+        Ok(Kind::Console) => 0, // standard input is empty
+        Ok(Kind::Pipe) => poll::read_pipe(cx, fd, addr, len),
+        Ok(Kind::Event) => poll::read_event(cx, fd, addr, len),
+        Ok(Kind::Socket) => sockets::recv(cx, fd, addr, len, 0),
+        Ok(Kind::Epoll) => -EINVAL,
     }
+}
+
+/// [`read`] of a file. One that waits for a disk leaves in `thread` what it
+/// moved, and goes on from there when it is made again.
+#[inline(never)]
+fn read_file<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    thread: &mut Thread,
+    fd: u32,
+    addr: u64,
+    len: u64,
+    offset: Option<u64>,
+) -> i64 {
+    let len = len.min(MAX_COUNT);
+    let mut done = u64::from(core::mem::take(&mut thread.done));
     let start = match cx.fs.read_position(fd, offset) {
         // The offset has passed what was moved before a wait.
         Ok(at) if offset.is_none() => at.wrapping_sub(done),
@@ -155,14 +179,13 @@ pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
         let _ = cx.fs.set_offset(fd, start.wrapping_add(done));
     }
     if waits {
-        thread.done = done;
+        thread.done = done as u32; // at most `MAX_COUNT`
         return VOLUME;
     }
     done as i64
 }
 
-/// `write`/`pwrite64` (with `offset`) to the console or a file; as [`read`]
-/// when it waits for a disk. [`written`] ends the call.
+/// `write`/`pwrite64` (with `offset`) to the console or a file.
 pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
@@ -173,19 +196,51 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
     offset: Option<u64>,
 ) -> i64 {
     let fd = fd as u32;
-    let mut done = core::mem::take(&mut thread.done);
     match cx.fs.kind(fd) {
-        Err(e) => return short(done, e),
-        Ok(Kind::File | Kind::Dir) => {}
-        // Another file took the descriptor's number meanwhile.
-        Ok(_) if done != 0 => return done as i64,
-        Ok(_) if offset.is_some() => return -ESPIPE,
-        Ok(Kind::Console) => return console(cx, cell, addr, len),
-        Ok(Kind::Pipe) => return poll::write_pipe(cx, fd, addr, len),
-        Ok(Kind::Event) => return poll::write_event(cx, fd, addr, len),
-        Ok(Kind::Socket) => return sockets::send(cx, fd, addr, len, 0),
-        Ok(Kind::Epoll) => return -EINVAL,
+        Ok(Kind::File | Kind::Dir) => {
+            let n = write_file(cx, thread, fd, addr, len, offset);
+            written(cx, thread, fd, n)
+        }
+        _ if thread.done != 0 => moved(thread),
+        Err(e) => err(e),
+        // Opened with `O_PATH`: no input or output (change `add-signals`).
+        Ok(Kind::Handle) => -EBADF,
+        Ok(_) if offset.is_some() => -ESPIPE,
+        Ok(Kind::Console) => console(cx, cell, addr, len),
+        Ok(Kind::Pipe) => poll::write_pipe(cx, fd, addr, len),
+        Ok(Kind::Event) => poll::write_event(cx, fd, addr, len),
+        Ok(Kind::Socket) => sockets::send(cx, fd, addr, len, 0),
+        Ok(Kind::Epoll) => -EINVAL,
     }
+}
+
+/// One entry of a `writev`, whose end [`written`] sees to once for all.
+pub(crate) fn write_entry<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    thread: &mut Thread,
+    cell: u32,
+    fd: u64,
+    addr: u64,
+    len: u64,
+) -> i64 {
+    match cx.fs.kind(fd as u32) {
+        Ok(Kind::File | Kind::Dir) => write_file(cx, thread, fd as u32, addr, len, None),
+        _ => write(cx, thread, cell, fd, addr, len, None),
+    }
+}
+
+/// [`write`] to a file, waiting for a disk as [`read_file`] does.
+#[inline(never)]
+fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    thread: &mut Thread,
+    fd: u32,
+    addr: u64,
+    len: u64,
+    offset: Option<u64>,
+) -> i64 {
+    let len = len.min(MAX_COUNT);
+    let mut done = u64::from(core::mem::take(&mut thread.done));
     let start = match cx.fs.write_position(fd, offset) {
         // The offset has passed what was moved before a wait.
         Ok(at) if offset.is_none() => at.wrapping_sub(done),
@@ -235,7 +290,7 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
         let _ = cx.fs.set_offset(fd, start.wrapping_add(done));
     }
     if waits {
-        thread.done = done;
+        thread.done = done as u32; // at most `MAX_COUNT`
         return VOLUME;
     }
     done as i64
@@ -247,25 +302,26 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
 pub(crate) fn written<F, M, T, A, S>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
-    fd: u64,
+    fd: u32,
     result: i64,
 ) -> i64 {
-    let moved = result > 0 || result == VOLUME && thread.done != 0;
-    match moved && cx.fs.syncs(fd as u32, O_DSYNC as u32) {
-        true => commit(cx, thread, fd, result),
-        false => result,
+    if cx.fs.syncs(fd, O_DSYNC as u32) && (result > 0 || result == VOLUME && thread.done != 0) {
+        return commit(cx, thread, fd, result);
     }
+    result
 }
 
 /// `result`, returned once every change so far to the volume `fd` is open on
 /// is durable; at once for files in memory.
+#[cold]
+#[inline(never)]
 fn commit<F, M, T, A, S>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
-    fd: u64,
+    fd: u32,
     result: i64,
 ) -> i64 {
-    match cx.fs.sync(fd as u32) {
+    match cx.fs.sync(fd) {
         Ok(None) => result,
         Ok(Some((mount, number))) => {
             thread.wait = Wait::Commit {
@@ -343,6 +399,11 @@ pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Service
             Ok(fd) => fd,
             // An entry of `/run/rhizo` (design D9 of `add-cell-hierarchy`).
             Err(Error::NoDevice) => match cx.fs.rhizo_entry(dir, &name) {
+                // A cell handle's entry opened with `O_PATH`: a descriptor
+                // only signals go through (design D8 of `add-signals`).
+                Ok(rhizo_fs::Kept::Grant(g)) if flags & O_PATH != 0 => {
+                    return handle_fd(cx, cell, g, &name, flags);
+                }
                 Ok(rhizo_fs::Kept::Generation) => return generation(cx, cell, access, flags),
                 Ok(entry) => {
                     let nonblock = flags & O_NONBLOCK != 0;
@@ -361,6 +422,43 @@ pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Service
         Ok(fd as i64)
     };
     run().unwrap_or_else(|e| e)
+}
+
+/// `O_PATH`, the same on both architectures.
+const O_PATH: u64 = rhizo_fs::O_PATH_FLAG as u64;
+
+/// A descriptor of the entry `name` of grant `g` (its last component the
+/// handle's label), opened with `O_PATH`: `ENXIO` unless it is a cell
+/// handle still the cell's under that label. Its object counts as a file
+/// block against the cell's memory, as an event counter's does.
+fn handle_fd<F, M, T, A: Frames, S: Services>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    cell: &Cell,
+    g: u32,
+    name: &[u8],
+    flags: u64,
+) -> Result<i64, i64> {
+    const ENXIO: i64 = 6;
+    let label = name.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    let on_cell = cx
+        .net
+        .handles()
+        .and_then(|hs| hs.grants.get(g))
+        .is_some_and(|x| {
+            matches!(x.object(), rhizo_cap::Object::Cell(_))
+                && x.holder() == cell.id
+                && x.label().as_bytes() == label
+        });
+    if !on_cell {
+        return Err(-ENXIO);
+    }
+    let before = cx.held();
+    if !cx.store(FILE_BLOCK) {
+        return Err(-ENOMEM);
+    }
+    let opened = cx.fs.handle_fd(label, flags & O_CLOEXEC != 0);
+    cx.settle(FILE_BLOCK, before);
+    Ok(opened.map_err(err)?.into())
 }
 
 /// Where a cell reads its copy generation (design D22 of
@@ -457,7 +555,7 @@ pub(crate) fn fsync<F, M, T, A, S>(
     fd: u64,
 ) -> i64 {
     match cx.fs.kind(fd as u32) {
-        Ok(Kind::File | Kind::Dir) => commit(cx, thread, fd, 0),
+        Ok(Kind::File | Kind::Dir) => commit(cx, thread, fd as u32, 0),
         Ok(Kind::Console) => 0,
         Ok(_) => -EINVAL,
         Err(e) => err(e),
@@ -753,7 +851,7 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A, S>(
             Kind::Console => DT_CHR,
             Kind::Socket => DT_SOCK,
             Kind::Pipe => DT_FIFO,
-            Kind::Event | Kind::Epoll => 0,
+            Kind::Event | Kind::Epoll | Kind::Handle => 0,
         });
         out.extend_from_slice(&e.name);
         out.resize(out.len() + reclen - 19 - e.name.len(), 0);

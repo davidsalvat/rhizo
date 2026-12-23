@@ -4,7 +4,8 @@
 //! it before the cell's code runs again.
 
 use crate::{
-    Arch, Context, EAGAIN, EFAULT, EINVAL, ENOMEM, EPERM, EPIPE, ESRCH, Outcome, Services, put,
+    Arch, Context, EAGAIN, EBADF, EFAULT, EINVAL, ENOMEM, EPERM, EPIPE, ESRCH, Outcome, Services,
+    put,
 };
 use frame::{BadFrame, Delivery, UserMemory};
 use rhizo_cap::{Object, Rights};
@@ -516,7 +517,7 @@ fn enter<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
     let current = cell.threads.current_mut();
     let tid = current.tid;
     if current.done != 0 {
-        current.regs.gpr[0] = core::mem::take(&mut current.done);
+        current.regs.gpr[0] = core::mem::take(&mut current.done).into();
         current.regs.pc += arch.syscall_len();
     }
     let Some(s) = cell.signals.as_deref() else {
@@ -785,6 +786,64 @@ fn to_cell<F, M, T, A, S>(
         sig,
         domain: cell.domain,
         info: from(cell, code),
+    };
+    if cx.net.notify(notice) { 0 } else { -EAGAIN }
+}
+
+/// `pidfd_send_signal(fd, sig, info, flags)` on a descriptor of a cell
+/// handle's `/run/rhizo/cell/<label>` entry opened with `O_PATH` (design
+/// D8): the cell the caller's handle under that label names, if it holds
+/// the signal right (`EPERM` without it, `ESRCH` if the caller holds no
+/// handle under that label any more). `info` must be null and `flags` 0
+/// (`EINVAL`); `EBADF` on any other descriptor. `si_pid` is the sender's
+/// number only within its own domain, 0 otherwise.
+pub(crate) fn pidfd_send_signal<F, M, T, A: Frames, S: Services>(
+    cell: &Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    a: [u64; 6],
+) -> i64 {
+    let sig = match signal_number(a[1]) {
+        Ok(_) if a[2] != 0 || a[3] != 0 => return -EINVAL,
+        Ok(sig) => sig,
+        Err(e) => return e,
+    };
+    let Ok(label) = u32::try_from(a[0])
+        .map_err(drop)
+        .and_then(|fd| cx.fs.handle_label(fd).map(<[u8]>::to_vec).map_err(drop))
+    else {
+        return -EBADF;
+    };
+    let Some(hs) = cx.net.handles() else {
+        return -ESRCH;
+    };
+    let Some(x) = hs
+        .grants
+        .held_by(cell.id)
+        .map(|(_, x)| x)
+        .find(|x| matches!(x.object(), Object::Cell(_)) && x.label().as_bytes() == &label[..])
+    else {
+        return -ESRCH;
+    };
+    let (Object::Cell(target), rights) = (x.object(), x.rights()) else {
+        unreachable!("found a cell handle");
+    };
+    if !rights.contains(Rights::SIGNAL) {
+        return -EPERM;
+    }
+    let near = hs.tree.domain(target) == Some(cell.domain);
+    let Some(sig) = sig else {
+        return 0;
+    };
+    let info = Info {
+        pid: if near { cell.pid } else { 0 },
+        ..from(cell, SI_USER)
+    };
+    let notice = Notice {
+        target,
+        tid: 0,
+        sig,
+        domain: cell.domain,
+        info,
     };
     if cx.net.notify(notice) { 0 } else { -EAGAIN }
 }
@@ -1760,6 +1819,92 @@ mod tests {
             "through the signal right"
         );
         assert_eq!(w.notices.take().len(), 1);
+    }
+
+    const OPENAT: u64 = 56;
+    const WRITE: u64 = 64;
+    const PIDFD_SEND_SIGNAL: u64 = 424;
+    const O_PATH: u64 = 0o10_000_000;
+
+    /// The host grants cell `holder` a handle on cell `on` with `rights`,
+    /// as `/run/rhizo/cell/peer`; returns a descriptor of that entry
+    /// opened with `flags`, or the error, and the grant.
+    fn entry_on(w: &mut World, holder: u32, on: u32, rights: Rights, flags: u64) -> (i64, u32) {
+        handle_on(w, holder, on, rights);
+        let g = w.grants.held_by(holder).last().unwrap().0;
+        let place = rhizo_fs::Place::Cell(b"peer");
+        w.fs.rhizo_put(place, rhizo_fs::Kept::Grant(g)).unwrap();
+        w.poke(DATA + 0x800, b"/run/rhizo/cell/peer\0");
+        (
+            w.call(OPENAT, &[(-100i64) as u64, DATA + 0x800, flags]).0,
+            g,
+        )
+    }
+
+    #[test]
+    fn signals_pidfd_through_a_handle() {
+        // A child (6) holding a signal-only handle on another domain's root.
+        let mut w = family(6);
+        let (fd, _) = entry_on(&mut w, 6, 7, Rights::SIGNAL, O_PATH);
+        assert!(fd >= 0, "{fd}");
+        let fd = fd as u64;
+        assert_eq!(w.call(READ, &[fd, DATA, 8]).0, -EBADF);
+        assert_eq!(w.call(WRITE, &[fd, DATA, 8]).0, -EBADF);
+        let open =
+            |w: &mut World, flags| w.call(OPENAT, &[(-100i64) as u64, DATA + 0x800, flags]).0;
+        assert_eq!(open(&mut w, 0), -13, "observing needs the observe right");
+        assert_eq!(open(&mut w, 1), -13, "input needs the input right");
+        assert_eq!(w.call(PIDFD_SEND_SIGNAL, &[fd, 0, 0, 0]).0, 0, "a check");
+        assert!(w.notices.take().is_empty());
+        let sigterm = u64::from(SIGTERM);
+        assert_eq!(w.call(PIDFD_SEND_SIGNAL, &[fd, sigterm, 0, 0]).0, 0);
+        let want = Notice {
+            target: 7,
+            tid: 0,
+            sig: SIGTERM,
+            domain: w.cell.domain,
+            info: Info {
+                code: SI_USER,
+                pid: 0,
+                addr: 0,
+            },
+        };
+        assert_eq!(w.notices.take(), [want], "no number of another domain");
+        assert_eq!(
+            w.call(PIDFD_SEND_SIGNAL, &[fd, sigterm, DATA, 0]).0,
+            -EINVAL
+        );
+        assert_eq!(w.call(PIDFD_SEND_SIGNAL, &[fd, sigterm, 0, 1]).0, -EINVAL);
+        assert_eq!(w.call(PIDFD_SEND_SIGNAL, &[fd, 65, 0, 0]).0, -EINVAL);
+        assert_eq!(w.call(PIDFD_SEND_SIGNAL, &[1, sigterm, 0, 0]).0, -EBADF);
+        assert_eq!(w.call(PIDFD_SEND_SIGNAL, &[99, sigterm, 0, 0]).0, -EBADF);
+        assert!(w.notices.take().is_empty());
+    }
+
+    #[test]
+    fn signals_pidfd_needs_the_right() {
+        let mut w = family(6);
+        let (fd, g) = entry_on(&mut w, 6, 5, Rights::OBSERVE, O_PATH);
+        assert!(fd >= 0, "an entry without the right opens");
+        let sigterm = u64::from(SIGTERM);
+        assert_eq!(
+            w.call(PIDFD_SEND_SIGNAL, &[fd as u64, sigterm, 0, 0]).0,
+            -EPERM
+        );
+        w.grants
+            .revoke(&w.tree, rhizo_cap::Actor::Host, g, &mut |_, _| {})
+            .unwrap();
+        assert_eq!(
+            w.call(PIDFD_SEND_SIGNAL, &[fd as u64, sigterm, 0, 0]).0,
+            -ESRCH,
+            "its handle gone"
+        );
+        // Its parent, in its domain, through the right: its own number.
+        let mut w = family(6);
+        let (fd, _) = entry_on(&mut w, 6, 5, Rights::SIGNAL, O_PATH | 0o2_000_000);
+        assert_eq!(w.call(PIDFD_SEND_SIGNAL, &[fd as u64, sigterm, 0, 0]).0, 0);
+        assert_eq!(w.notices.take()[0].info.pid, 2);
+        assert!(w.notices.take().is_empty());
     }
 
     #[test]

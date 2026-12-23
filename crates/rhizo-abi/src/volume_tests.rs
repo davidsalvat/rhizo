@@ -482,7 +482,7 @@ fn volume_wait_ends_with_its_count_at_a_signal() {
     r.w.cell.regs_mut().pc = pc - 4;
     let moved = r.w.cell.threads.current().done;
     r.signal(other, me);
-    assert_eq!(r.handler(), (moved as i64, pc));
+    assert_eq!(r.handler(), (moved.into(), pc));
     assert!(r.w.peek(TO, moved as usize) == data(moved as usize));
     assert_eq!(r.w.cell.threads.current().done, 0);
 }
@@ -520,7 +520,7 @@ fn volume_o_sync_count_at_a_signal_is_durable() {
         "not before its bytes are durable"
     );
     r.wake();
-    assert_eq!(r.handler(), (moved as i64, pc));
+    assert_eq!(r.handler(), (moved.into(), pc));
     assert!(r.after_power_loss("/v/a") == data(moved as usize));
 }
 

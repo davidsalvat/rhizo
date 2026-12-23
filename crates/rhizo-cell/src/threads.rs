@@ -70,8 +70,10 @@ pub struct Thread {
     /// What it waits for.
     pub wait: Wait,
     /// Bytes the call the thread makes again has already moved, 0 at any
-    /// other time (design D1 of `complete-blocking-calls`).
-    pub done: u64,
+    /// other time (design D1 of `complete-blocking-calls`). Half a word, as
+    /// no call moves more: it takes the room beside `tid`, and a switch of
+    /// threads copies no more than without it.
+    pub done: u32,
 }
 
 impl Thread {
