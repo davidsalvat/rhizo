@@ -1,0 +1,21 @@
+# Tasks
+
+Each test is first run without the change and fails for the reason the
+proposal gives; the pull request shows both results.
+
+## 1. A cell's calls
+
+- [ ] 1.1 `rhizo-fs`: the checks of D1 for tables, inodes and objects, `owed` (D2), one walk to create and the last name dropped without a copy (D4). Verify `cargo test -p rhizo-fs` with a property test: over random operations on forks, every copy was asked for first, a refused operation leaves the tree as it was, and what a cell counts never passes what it holds
+- [ ] 1.2 `rhizo-abi`: calls ask, give the room and run again; `ENOMEM` and `ENOSPC` as in D1, the memory granted set aside until the operation is over. Verify `cargo test -p rhizo-abi` with a kernel that refuses: every call number on a cell that shares its tables leaves them shared, and `openat`, `mkdirat`, `unlinkat`, `renameat2`, `write`, `ftruncate`, `close`, `dup2`, `bind`, `epoll_ctl` and a pipe
+- [ ] 1.3 In-kernel `copies_of_names_cannot_fill_kernel_memory`: 200 forks of a cell with 4,095 names of 255 bytes each remove one; none panics the kernel and every frame comes back. Verify `cargo xtask test --only ktest` on both architectures
+- [ ] 1.4 In-kernel, on 4 CPUs: copies that change a large directory at once leave the kernel's reserve untouched, and a copy with no memory left ends and gives everything back. Verify `cargo xtask test --only ktest-smp` on both architectures
+- [ ] 1.5 `cargo xtask bench --icount-only` on both architectures: no gated count beyond its threshold, and the table of D4 again with the final code, the tables' check and the counting included; open, create and unlink do not rise
+
+## 2. The host and live views
+
+- [ ] 2.1 The host's operations ask (D3). Verify an in-kernel test that puts a file and a handle into copies until refused, on both architectures
+- [ ] 2.2 A live view's tables and directories (D3). Verify a host test with a lock that fails if memory is asked for while it is held, and an in-kernel test of copies that end while a view is shared, on both architectures
+
+## 3. Cheaper copies
+
+- [ ] 3.1 Names shared by a directory's copies (D4). Verify the figures of D4, and `cargo xtask bench --icount-only` on both architectures: no gated count beyond its threshold

@@ -1,0 +1,174 @@
+# Design
+
+## Context
+
+`Fs` is an `Arc<Tables>`. A fork clones the `Arc`. The first change copies
+the tables (`Arc::make_mut` in `deref_mut`), and the first change to an
+inode or a pipe copies that one (`inode_mut`, `object_mut`). None of these
+can fail.
+
+Sizes, measured on the host with the size classes of the kernel's heap
+(except the pipe and the interest list, which are the sizes of their data):
+
+| Copy | Largest | Bounded by |
+|---|---|---|
+| Tables | 66 KB | 4,096 inodes, 1,024 descriptors |
+| A directory's names | 1.3 MB | 4,096 inodes, names of 255 bytes |
+| A file's block list | 512 KiB (266 KB for a file of 128 MiB) | 256 MiB of data |
+| A pipe | 64 KiB | its capacity |
+| An `epoll` list | 24 KB | 1,024 descriptors |
+
+The kernel's reserve is 8 MiB, or an eighth of memory if that is less. One
+fork call makes up to 1,024 copies, so even the tables alone, 66 MB, pass
+it.
+
+## D1. A change that needs a copy says so before it changes anything
+
+Each operation that changes an inode or an object checks it first, once it
+knows it will succeed otherwise. An inode only this cell holds
+(`Arc::strong_count` of 1) passes. A shared one needs room for its copy. If
+the operation was not given that much, it fails with the bytes needed for
+all it would copy, and nothing has changed. `rhizo-abi` then asks the kernel,
+gives the room and runs the operation again. A count of 1 is stable: only
+this cell can raise it.
+
+**The tables** are asked for before the call runs, in the calls that change
+files or descriptors. A cell that shares its tables with no fork pays for one
+test of a flag.
+
+**Asked and held.** Several CPUs could each be told yes for the same memory.
+So what is granted is set aside in `RESERVE` in the same hold of the
+allocator's lock that checks it, and released once the operation is over. In
+between the memory is counted twice, set aside and taken. Another cell may be
+refused for that moment; the kernel's reserve is never spent.
+
+**It ends.** An operation on the cell's own files runs at most twice. The
+first run names everything it would copy, the cell is locked in between, and
+what it shares cannot grow: another holder's change makes a new inode and
+leaves this one. A live view's files can change between the runs. An
+operation there runs at most four times and then fails with `ENOMEM`, having
+changed nothing.
+
+**The error** (decided by the coordinator): `ENOMEM`, which Linux gives for
+`open`, `mkdir`, `unlink` and `rename` when the kernel has no memory. `write`
+and `ftruncate` give `ENOSPC`, as today when there is no memory for a block.
+What creating a name answers today when there is no room for it stays
+`ENOSPC`.
+
+**`close` can fail with `ENOMEM`** and then leaves the descriptor open. This
+differs from Linux, where a descriptor is gone after `close` whatever it
+returns. A program that ignores the error keeps the file or the pipe's end
+open, so the reader of a pipe may not see its end. It happens only at a
+fork's first change to its descriptors, or to a pipe it shares, with no
+memory left. All closes that are not `close`:
+
+| Close | Without memory |
+|---|---|
+| `dup2`, `dup3` over an open descriptor | `ENOMEM`, both descriptors as they were |
+| End of the cell, by `exit`, a signal or the host | drops its references; copies nothing, never refused |
+| `close_range` | not in this kernel (`ENOSYS`); if added, `ENOMEM` before the first close |
+| `O_CLOEXEC` at `execve` | no `execve` yet (`add-cell-processes`); it is to ask before its point of no return |
+
+## D2. Who pays
+
+A cell's names count against its memory (`charged`), but what a fork
+inherits is not counted for it today.
+
+- `Fs` keeps, beside the `Arc`, the bytes of names it inherited and has not
+  counted (`owed`). A clone starts with all of its source's names; a fork's
+  cost does not change with their number.
+- When a cell changes a directory while `owed` is not 0, it first counts the
+  names in that directory, at most `owed`, and `owed` falls by as much. This
+  holds also when nothing is copied: if the source changed the directory
+  first, the source made the copy and the fork is the only holder of the old
+  one. Without this a cell could leave names counted for nobody with every
+  fork.
+- `counted + owed` is always the names the cell holds. So a cell never counts
+  more than it holds, however often it forks. Nothing records which
+  directories were counted, so changes to one can count names of others
+  early.
+- The source has counted its names already. When it copies a directory a
+  fork still holds, the kernel is asked for the memory and nothing more is
+  counted.
+- Tables, block lists, pipes and `epoll` lists are asked for and not
+  counted, as today.
+
+**Known gap** (accepted by the coordinator until then). Until file data goes
+through the family's pot (D7 of `count-inherited-memory`), the source's copy
+comes out of memory nobody has set aside, also for a cell with a memory
+limit. It can then be refused because others took that memory. With D7 a
+fork of a counted cell counts what its source counts, the copy is taken from
+the pot, and `owed` starts at 0. It stays for copies of a host's template
+and of a cell without a limit, whose names are counted for nobody.
+
+A fork that changes no directory counts none of its inherited names, even if
+its source has removed them.
+
+## D3. The host's operations and live views
+
+- An operation of the host on a cell's files (a file put in, an entry of
+  `/run/rhizo`, input, new limits) asks in the same way and is refused as it
+  is refused today when it fails.
+- The tree of a live view copies its tables while it holds the volume's
+  spinlock (`Tree::tables`). It says what it needs, the lock is let go, the
+  kernel is asked, and the operation runs again. The copy itself stays under
+  the lock: at most 66 KB of tables, and the directory.
+
+## D4. Cheaper copies
+
+Instructions of `rhizo-fs` in a release build on x86_64, counted by
+callgrind over 1,000 rounds, 100 files in the directory:
+
+| | today | checks | and D4's two | and shared names |
+|---|---|---|---|---|
+| open and close | 1,877 | 1,881 | 1,857 | 1,867 |
+| create, close, remove | 7,606 | 7,666 | 6,924 | 6,995 |
+| put a file, remove | 9,697 | 9,757 | 9,018 | 9,080 |
+| rename there and back | 10,515 | 10,599 | 10,494 | 10,709 |
+| fork, then remove a file | 41,818 | 44,435 | 43,939 | 21,778 |
+
+The checks here are a prototype of D1 for inodes. The tables' check and the
+counting of D2 are not in these figures.
+
+- `open` with `O_CREAT` finds the parent directory twice. Once is enough.
+- Removing the last name of a file nobody has open copies its record (up to
+  512 KiB of block list) to lower its link count, and then frees it. It is
+  dropped instead.
+- Names as `Arc<[u8]>`, shared by a directory's copies: 182 KB and 687
+  allocations instead of 1,288 KB and 4,782 for the largest directory, and
+  about half the instructions. Each name takes 16 bytes more. A pair of
+  renames costs 1.8 % more than today (accepted by the coordinator, within
+  the gate).
+
+## D5. Other memory a cell sizes in `rhizo-fs`
+
+| Allocation | Size | State |
+|---|---|---|
+| New name and inode | 512 bytes asked | asked and counted |
+| Growth of the inode, descriptor and object tables | 66 KB in all | bounded |
+| Data blocks and holes | 256 MiB | asked and counted (`write_cost`) |
+| Copy of a shared 4 KiB block | 4 KiB a write | asked, not counted (`count-inherited-memory` D7) |
+| Last names given by `getdents64` | 1,024 names | counted |
+| Parts of a path | 53 KB, for one call | bounded |
+| Copy of a view's tables | as the table in Context | D3 |
+| A cell's own copy of a view when it ends or is suspended (`keep_own`) | shares the blocks | D3 |
+| Snapshot | its encoded length | asked before (`suspend`) |
+| Reading a snapshot | its length | bounded (`decode_room`) |
+
+## D6. Considered
+
+- **Copying everything at the first change**, with one question. A fork
+  that writes one file would copy every directory.
+- **Asking at the fork** for all it may copy. 1,024 copies of an idle
+  template would need memory they never use.
+- **Counting all inherited names at the fork.** A copy with a small limit
+  could not start.
+- **Ending the cell**, as a page fault without memory does. A call can say
+  no, a fault cannot.
+
+## D7. Order
+
+Decided by the coordinator: three pull requests, a cell's calls first, then
+the host's operations and live views at once, then shared names. Until the
+second, the host's operations and live views can still exhaust the kernel's
+memory as today.
