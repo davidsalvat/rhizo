@@ -440,9 +440,9 @@ pub trait Services: Console {
     fn return_page(&mut self) -> Option<u64> {
         None
     }
-    /// The calling thread waits for the disk of a volume: what volumes ask
-    /// for is to be sent.
-    fn disk_wanted(&mut self) {}
+    /// The calling thread waits for the disk of a volume: what the volumes
+    /// mounted in `fs` ask for is to be sent.
+    fn disk_wanted(&mut self, _fs: &rhizo_fs::Fs) {}
     /// Cell `cell`'s call was refused `proto` to `ip`:`port` by its egress
     /// policy or the host's deny floor (`EACCES`): the kernel audits it
     /// (design D7 and D18 of `add-cell-hierarchy`).
@@ -1138,7 +1138,7 @@ impl Abi {
         if result <= -4096 {
             if result != BLOCK {
                 let outcome = self.wait_for_disk(cell, result);
-                cx.services.disk_wanted();
+                cx.services.disk_wanted(cx.fs);
                 return outcome;
             }
             cell.regs_mut().pc -= self.arch.syscall_len();
