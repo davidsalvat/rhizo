@@ -676,6 +676,35 @@ fn bomb() -> i32 {
     }
 }
 
+/// Makes children that end at once or a little later, and asks for the
+/// promotion of each: it lands before, while or after the child ends.
+fn promoter() -> i32 {
+    let k = kernel_now();
+    let mut promoted = 0;
+    for round in 0..24u8 {
+        let label = [b'p', b'0' + round / 10, b'0' + round % 10];
+        let mut p = Payload::new();
+        p.u8(0);
+        child(&mut p, &label, 1, 0, false, false, false);
+        send(k, SPAWN, p.get(), &[]);
+        let (n, buf, _, _) = reply_frame(k);
+        if n <= 0 {
+            for _ in 0..u32::from(round % 16) * 2_000 {
+                core::hint::spin_loop();
+            }
+            return 0;
+        }
+        check(errno_of(&buf) == 0, "a child");
+        let mut p = Payload::new();
+        p.bytes(&label);
+        // Refused if it is gone by now.
+        promoted += u32::from(ask(k, PROMOTE, p.get(), &[]).0 == 0);
+    }
+    check(promoted > 0, "a promotion");
+    print(b"done\n");
+    0
+}
+
 fn escape() -> i32 {
     let k = kernel_now();
     let named = |l: &[u8]| {
@@ -1336,6 +1365,7 @@ fn main() -> i32 {
         Some(b"spawn") => spawn(),
         Some(b"bomb") => bomb(),
         Some(b"escape") => escape(),
+        Some(b"promoter") => promoter(),
         Some(b"kinds") => kinds(),
         Some(b"stale") => stale(),
         Some(b"child") => child_each_wake(),

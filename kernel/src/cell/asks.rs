@@ -234,6 +234,9 @@ impl Host {
     #[inline(never)]
     pub(super) fn serve_requests(&mut self) {
         ASKED.store(false, Ordering::Release);
+        // Ends found in the middle of another change of the tree come first
+        // (`Host::gather`).
+        self.settle();
         // Notices between cells raise `ASKED` too (hook H1 of `add-signals`,
         // design D10): the host's loop tests one flag for both.
         if signals::NOTICES.load(Ordering::Relaxed) {

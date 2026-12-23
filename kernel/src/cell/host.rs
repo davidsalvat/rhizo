@@ -261,7 +261,7 @@ impl Host {
             }
             Ok(found) => return Some(found),
             Err(0) => {
-                self.collect(); // it may have just ended
+                self.gather(); // it may have just ended
                 return None;
             }
             Err(cpus) => wake_cpus(cpus),
@@ -280,7 +280,7 @@ impl Host {
             match given {
                 Some(Some(live)) => return Some((live, None)),
                 Some(None) => {
-                    self.collect(); // its record, for `finished`
+                    self.gather(); // its record, for `finished`
                     return None;
                 }
                 None => {}
@@ -340,16 +340,35 @@ impl Host {
         }
     }
 
+    /// [`collect`](Self::collect) for a cell that was not there to take: the
+    /// records only. What took it may be half way through a change of the
+    /// tree, so its end is applied to it, and requests are answered, at the
+    /// run loop's next look: after one slice of the boot CPU at most, or as
+    /// the run ends.
+    #[cold]
+    #[inline(never)]
+    fn gather(&mut self) {
+        let ended = self.shared.with(|s| core::mem::take(&mut s.ended));
+        if !ended.is_empty() {
+            self.record_ended(ended);
+            ASKED.store(true, Ordering::Release);
+        }
+    }
+
     /// [`collect`](Self::collect) once cells ended: out of line, so the run
     /// loop's look at them stays a test.
     #[inline(never)]
     fn collect_ended(&mut self, ended: Vec<Finished>) {
+        self.record_ended(ended);
+        self.settle();
+    }
+
+    fn record_ended(&mut self, ended: Vec<Finished>) {
         for f in &ended {
             self.cell_left(f.id, f.ending);
         }
         self.ends.extend(ended.iter().map(|f| (f.id, f.cpu_ns)));
         self.finished.extend(ended);
-        self.settle();
     }
 
     /// A new live cell's record: its tag, nothing flushed yet, `used`
