@@ -132,7 +132,8 @@ impl rhizo_abi::Sockets for CallNet {
         &mut self
             .0
             .get_or_insert_with(|| {
-                let net = NET.lock();
+                let mut net = NET.lock();
+                make_room(&mut net);
                 let changes = net.changes();
                 (net, changes)
             })

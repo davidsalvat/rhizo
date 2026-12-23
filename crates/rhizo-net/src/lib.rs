@@ -56,7 +56,7 @@ pub use record::{DecodeError, Park, Record, Saved, decode_records, encode_record
 use rhizo_cap::{Channels, Rights};
 pub use rhizo_cap::{Egress, Proto, Rule};
 use smoltcp::iface::SocketHandle;
-pub use wire::WireConfig;
+pub use wire::{CLOSING_SHORT, MANY_CLOSING, WireConfig};
 use wire::{Progress, Wire};
 
 /// A socket, as a descriptor holds it.

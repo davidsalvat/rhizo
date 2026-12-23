@@ -411,6 +411,26 @@ fn closing_connections_give_way_at_once() {
     assert_eq!(kept(&mut w), [true, false, false, true, true]);
 }
 
+/// When the kernel is short, few stay in all, and it is the domain with the
+/// most that loses its own, open or ended cells alike.
+#[test]
+fn closing_connections_of_a_domain_with_few_stay_when_the_kernel_is_short() {
+    let mut w = World::new();
+    let few = open_in(&mut w, 1, 1);
+    w.net.release(few);
+    let many: Vec<_> = (0..CLOSING_SHORT + 4)
+        .map(|i| open_in(&mut w, 2 + i as u32 % 2, 2))
+        .collect();
+    many.into_iter().for_each(|s| w.net.release(s));
+    w.net.drop_network(3);
+    w.run(2);
+    w.net.trim_closing(CLOSING_SHORT);
+    let mut want = vec![false; 5];
+    want.resize(CLOSING_SHORT + 4, true);
+    want.insert(0, true);
+    assert_eq!(kept(&mut w), want);
+}
+
 /// The one that leaves is one whose peer has all it was sent, if there is
 /// any, however old one still sending is.
 #[test]
