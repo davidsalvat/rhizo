@@ -597,13 +597,13 @@ const SIGNALS: [&str; 31] = [
     "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
 ];
 
-/// A signal by name (`TERM`, `SIGTERM`, any case) or number (1 to 64).
 /// The name of signal `sig` (`SIGINT`), for a standard one.
 pub fn signal_name(sig: u8) -> Option<String> {
     let name = SIGNALS.get(usize::from(sig).checked_sub(1)?)?;
     Some(format!("SIG{name}"))
 }
 
+/// A signal by name (`TERM`, `SIGTERM`, any case) or number (1 to 64).
 fn signal(value: &str) -> Result<u8, String> {
     let upper = value.to_ascii_uppercase();
     let name = upper.strip_prefix("SIG").unwrap_or(&upper);

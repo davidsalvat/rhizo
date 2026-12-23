@@ -350,7 +350,7 @@ fn main() -> ExitCode {
                 // Put back as it was when `attach` returns, however it ends.
                 let terminal = attach::Terminal::take();
                 if let Some(t) = &terminal {
-                    t.read_keys(dir, id);
+                    attach::start(t, dir, id);
                 }
                 attach(&mut client, id)
             }

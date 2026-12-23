@@ -917,10 +917,21 @@ Task 3.2 (control protocol version 10, reserved by the coordinator):
   `rhizo_mod.h`, `rhizo_module.py`) write version 10, as the kernel
   endpoint takes only the current version.
 - `rhizo attach` reads the keys only when its standard input is a
-  terminal. It clears `ICANON`, `ECHO` and `ISIG`, so Ctrl-C, Ctrl-\ and
-  Ctrl-] arrive as bytes and output is printed as before. A thread reads
-  them: Ctrl-C and Ctrl-\ each send `Request::Signal` with the group bit
-  on a connection of their own, and Ctrl-] puts the terminal back and
-  exits, leaving the cell running. The terminal is also put back when
-  `attach` returns, however it ends. Any other key does nothing. The end
-  names the signal (`killed by signal 2 (SIGINT)`).
+  terminal (`cli/src/attach.rs`).
+  - It clears `ICANON`, `ECHO` and `ISIG`, so Ctrl-C, Ctrl-\ and Ctrl-]
+    arrive as bytes, and output is printed as before.
+  - Ctrl-Z, like any key other than those three, does nothing: `rhizo
+    attach` is never stopped by the terminal.
+  - One thread reads the keys and never waits for the server. It hands
+    each signal to a second thread through a queue of 8, and a key past
+    a full queue is dropped with a line. The second thread sends the
+    signals (`Request::Signal` with the group bit), each on a connection
+    of its own. So a server or kernel that does not answer stops no
+    later key, and Ctrl-] still detaches.
+  - Ctrl-] puts the terminal back and exits, leaving the cell running.
+  - The terminal is put back when `attach` returns, when it panics (a
+    panic hook, since release builds abort), and when `rhizo` is ended
+    by `SIGTERM`, `SIGHUP`, `SIGINT` or `SIGQUIT` (a handler that puts
+    it back, then ends `rhizo` by the same signal). It is not put back
+    after `SIGKILL`, which nothing can catch.
+  - The end names the signal: `killed by signal 2 (SIGINT)`.
