@@ -391,6 +391,8 @@ impl Vm {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(stderr);
+        // However the server of `rhizo up` ends, no VM stays behind it.
+        vmm::ends_with_this_thread(&mut cmd, libc::SIGKILL);
         if std::env::var_os("RHIZO_PRINT_VMM_COMMAND").is_some() {
             eprintln!("[rhizo] {cmd:?}");
         }
@@ -1730,6 +1732,35 @@ fn server_starts(state: &Path) -> Result<String> {
         if children == 1 { "" } else { "ren" },
         if built { "cargo ran" } else { "nothing built" }
     ))
+}
+
+/// Kills the background server of the VM in `state` with SIGKILL, and says
+/// whether its VMM ended too, within ten seconds.
+fn vmm_ends_with_its_server(state: &Path) -> Result<bool> {
+    let info = std::fs::read_to_string(state.join("state")).map_err(|e| e.to_string())?;
+    let pid = |key: &str| -> Result<i32> {
+        let value = info.lines().find_map(|l| l.strip_prefix(key));
+        let pid = value.and_then(|v| v.parse().ok()).filter(|&p| p > 1);
+        pid.ok_or_else(|| format!("the state has no `{key}`: {info}"))
+    };
+    let (server, vmm) = (pid("pid=")?, pid("vmm_pid=")?);
+    // SAFETY: a signal to one process, the server this step started.
+    unsafe { libc::kill(server, libc::SIGKILL) };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        // Ended, whether or not anyone waited for it (`Z`).
+        let stat = std::fs::read_to_string(format!("/proc/{vmm}/stat"));
+        if stat.is_ok_and(|s| !s.contains(") Z ")) {
+            if Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            // SAFETY: a signal to one process, the VMM that server started.
+            unsafe { libc::kill(vmm, libc::SIGKILL) };
+            return Ok(false);
+        }
+        return Ok(true);
+    }
 }
 
 /// Builds the `rhizo` tool (debug) and returns its path.
@@ -4550,6 +4581,16 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         &format!("`rhizo up` starts its VMM and nothing else (it started: {started:?})"),
         "no listener, 1 child, nothing built",
     )?;
+    // Its server killed: no VM stays behind, and the next `up` works.
+    up_with(&[])?;
+    let ended = vmm_ends_with_its_server(&state)?;
+    must(
+        ended,
+        "the VM ends when the server of `rhizo up` is killed",
+        "its VMM gone within 10 s",
+    )?;
+    up_with(&[])?;
+    ok(&["down"])?;
     let mut left: Vec<String> = std::fs::read_dir(&state)
         .map_err(|e| format!("cannot read {}: {e}", state.display()))?
         .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))

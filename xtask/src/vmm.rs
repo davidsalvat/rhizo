@@ -505,6 +505,27 @@ impl Drop for Disk {
     }
 }
 
+/// Makes the process `cmd` starts get `signal` when the thread that starts
+/// it ends, killed or not: that thread must live as long as the process is
+/// wanted.
+pub(crate) fn ends_with_this_thread(cmd: &mut Command, signal: libc::c_int) {
+    let parent = std::process::id();
+    let before_exec = move || {
+        // SAFETY: both calls are async-signal-safe and touch no memory.
+        let alone = unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, signal);
+            libc::getppid() as u32 != parent
+        };
+        match alone {
+            // It ended before the call above.
+            true => Err(std::io::Error::from_raw_os_error(libc::ESRCH)),
+            false => Ok(()),
+        }
+    };
+    // SAFETY: `before_exec` allocates nothing and takes no lock.
+    unsafe { std::os::unix::process::CommandExt::pre_exec(cmd, before_exec) };
+}
+
 /// Builds the command that launches `guest` on `vmm`, with the raw image
 /// `disk` as its disk, if any.
 pub fn command(
