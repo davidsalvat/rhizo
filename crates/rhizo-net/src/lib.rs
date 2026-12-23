@@ -517,6 +517,8 @@ pub struct Net {
     asked: Vec<u32>,
     /// The kernel's ends of accelerator sessions with turns waiting.
     turns: Vec<u32>,
+    /// Sessions held since boot: the last one's serial.
+    serials: u64,
     /// The creators of cells' channels that ended, one entry per channel:
     /// their reserved room comes back to them.
     refunds: Vec<u32>,
@@ -546,6 +548,32 @@ struct Held {
     kernel: u8,
     session: bool,
     taken: bool,
+    /// A session's serial ([`SessionEnd`]); 0 for the others.
+    serial: u64,
+}
+
+/// The kernel's end of one accelerator session: its endpoint's number,
+/// which a later session takes once this one ended, and a serial no other
+/// session ever has. What is in flight for a session is kept by both, so
+/// it never reaches the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionEnd {
+    pub number: u32,
+    pub serial: u64,
+}
+
+impl Held {
+    fn session_end(&self) -> SessionEnd {
+        SessionEnd {
+            number: self.end,
+            serial: self.serial,
+        }
+    }
+
+    /// Whether it is session `end`.
+    fn is(&self, end: SessionEnd) -> bool {
+        self.session && self.session_end() == end
+    }
 }
 
 impl Default for Net {
@@ -611,6 +639,7 @@ impl Net {
             inputs: Vec::new(),
             asked: Vec::new(),
             turns: Vec::new(),
+            serials: 0,
             refunds: Vec::new(),
             after: false,
             received: false,

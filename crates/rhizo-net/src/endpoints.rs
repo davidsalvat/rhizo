@@ -479,6 +479,7 @@ impl Net {
             kernel: 0,
             session: false,
             taken: false,
+            serial: 0,
         });
         Ok(())
     }
@@ -504,6 +505,7 @@ impl Net {
             kernel: rights,
             session: false,
             taken: false,
+            serial: 0,
         });
         Ok(())
     }
@@ -540,12 +542,13 @@ impl Net {
     /// there ([`answer_turn`](Self::answer_turn)). The session ends with
     /// the peer, the cell or the handle. `Invalid` if the endpoint is
     /// closed.
-    pub fn hold_session(&mut self, end: u32, cell: u32, grant: u32) -> Result<()> {
+    pub fn hold_session(&mut self, end: u32, cell: u32, grant: u32) -> Result<SessionEnd> {
         if self.channels.is_open(end) != Some(true) {
             return Err(Error::Invalid);
         }
         self.held.try_reserve(1).map_err(|_| Error::TooMany)?;
         self.turns.try_reserve(1).map_err(|_| Error::TooMany)?;
+        self.serials += 1;
         self.held.push(Held {
             end,
             cell,
@@ -555,8 +558,12 @@ impl Net {
             kernel: 0,
             session: true,
             taken: false,
+            serial: self.serials,
         });
-        Ok(())
+        Ok(SessionEnd {
+            number: end,
+            serial: self.serials,
+        })
     }
 
     /// The kernel holds endpoint `end` as the kernel's end of a session of
@@ -565,8 +572,8 @@ impl Net {
     /// its first turn is no opening, and the turns queued at `end` (those
     /// its snapshot kept) waiting for the kernel. `Invalid` if `end` is
     /// closed.
-    pub fn restore_session(&mut self, end: u32, cell: u32, grant: u32) -> Result<()> {
-        self.hold_session(end, cell, grant)?;
+    pub fn restore_session(&mut self, end: u32, cell: u32, grant: u32) -> Result<SessionEnd> {
+        let held = self.hold_session(end, cell, grant)?;
         if let Some(y) = self.held.last_mut() {
             y.taken = true;
         }
@@ -575,7 +582,7 @@ impl Net {
             self.turns.push(end);
             self.after = true;
         }
-        Ok(())
+        Ok(held)
     }
 
     /// The kernel holds endpoint `to` as the kernel's end of a session of
@@ -584,11 +591,11 @@ impl Net {
     /// turn taken if `from`'s was, and the turns already queued at `to`
     /// waiting for the kernel. `Invalid` if `from` is no session or `to`
     /// is closed.
-    pub fn fork_session(&mut self, from: u32, to: u32, cell: u32) -> Result<()> {
-        let Some(&x) = self.held.iter().find(|x| x.session && x.end == from) else {
+    pub fn fork_session(&mut self, from: SessionEnd, to: u32, cell: u32) -> Result<SessionEnd> {
+        let Some(&x) = self.held.iter().find(|x| x.is(from)) else {
             return Err(Error::Invalid);
         };
-        self.hold_session(to, cell, x.grant)?;
+        let held = self.hold_session(to, cell, x.grant)?;
         if let Some(y) = self.held.last_mut() {
             y.taken = x.taken;
         }
@@ -597,40 +604,44 @@ impl Net {
             self.turns.push(to);
             self.after = true;
         }
-        Ok(())
+        Ok(held)
     }
 
     /// The kernel's ends of the open sessions on accelerator handle
     /// `grant`.
-    pub fn sessions_of(&self, grant: u32) -> impl Iterator<Item = u32> + '_ {
+    pub fn sessions_of(&self, grant: u32) -> impl Iterator<Item = SessionEnd> + '_ {
         self.held
             .iter()
             .filter(move |x| x.session && x.grant == grant)
-            .map(|x| x.end)
+            .map(Held::session_end)
+    }
+
+    /// The session the kernel holds at endpoint `number` now.
+    pub fn session_at(&self, number: u32) -> Option<SessionEnd> {
+        self.held
+            .iter()
+            .find(|x| x.session && x.end == number)
+            .map(Held::session_end)
     }
 
     /// The cell and the accelerator handle of the session the kernel holds
     /// at `end`; `None` once it ended (its grant is none once the handle
     /// was dropped, [`forget_grant`](Self::forget_grant)).
-    pub fn session(&self, end: u32) -> Option<(u32, u32)> {
+    pub fn session(&self, end: SessionEnd) -> Option<(u32, u32)> {
         self.held
             .iter()
-            .find(|x| x.session && x.end == end)
+            .find(|x| x.is(end))
             .map(|x| (x.cell, x.grant))
     }
 
     /// The oldest turn of the next accelerator session: the kernel's end,
     /// the message (any handles it carried are released), and whether it
-    /// is the session's first, which tells a new session from an ended one
-    /// whose end number it took. Taking it wakes the sender's waiters for
+    /// is the session's first. Taking it wakes the sender's waiters for
     /// room. `None` once none waits.
-    pub fn take_turn(&mut self) -> Option<(u32, Vec<u8>, bool)> {
+    pub fn take_turn(&mut self) -> Option<(SessionEnd, Vec<u8>, bool)> {
         while let Some(&end) = self.turns.first() {
-            let Some(len) = self
-                .channels
-                .peek(end)
-                .filter(|_| self.session(end).is_some())
-            else {
+            let held = self.session_at(end);
+            let Some((len, held)) = self.channels.peek(end).zip(held) else {
                 self.turns.remove(0);
                 continue;
             };
@@ -654,7 +665,7 @@ impl Net {
             self.touch_end(end ^ 1);
             let x = self.held.iter_mut().find(|x| x.session && x.end == end);
             let first = x.is_some_and(|x| !core::mem::replace(&mut x.taken, true));
-            return Some((end, bytes, first));
+            return Some((held, bytes, first));
         }
         None
     }
@@ -662,11 +673,12 @@ impl Net {
     /// Answers on the accelerator session the kernel holds at `end`:
     /// `bytes`, one message, waking the cell's waiters. Dropped with
     /// `Again` if the cell left more answers unread than its queue holds;
-    /// `Pipe` once the session ended.
-    pub fn answer_turn(&mut self, end: u32, bytes: &[u8]) -> Result<()> {
+    /// `Pipe` once the session ended, whoever has its number now.
+    pub fn answer_turn(&mut self, end: SessionEnd, bytes: &[u8]) -> Result<()> {
         if self.session(end).is_none() {
             return Err(Error::Pipe);
         }
+        let end = end.number;
         match self.channels.send(end, bytes, &[]) {
             Ok(()) => {
                 self.touch_end(end ^ 1);
