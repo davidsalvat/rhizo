@@ -17,7 +17,7 @@
 //! in the bundle), and the messages queued on each end are in the section
 //! of exactly one member that holds it. Every value is little endian.
 
-use crate::{CHECKSUM, Crc32c, FormatError, Snapshot};
+use crate::{CHECKSUM, Crc32c, FormatError, Snapshot, u64_at};
 use alloc::vec::Vec;
 use rhizo_cap::limits::CELLS_MAX;
 use rhizo_cell::elf::Machine;
@@ -61,6 +61,21 @@ pub fn encode(machine: Machine, members: &[(Option<u32>, Vec<u8>)], crc: Crc32c)
     let sum = crc(&b);
     b.extend_from_slice(&sum.to_le_bytes());
     b
+}
+
+/// The bytes decoding `bytes`, a bundle, takes at most besides them: a copy
+/// of each member, and what decoding its files takes
+/// ([`Snapshot::decode_room`]).
+pub fn decode_room(bytes: &[u8]) -> u64 {
+    let mut room = bytes.len() as u64;
+    let mut rest = bytes.get(HEADER..).unwrap_or_default();
+    while let Some((head, members)) = rest.split_at_checked(MEMBER) {
+        let len = u64_at(head, 4).min(members.len() as u64) as usize;
+        let (member, after) = members.split_at(len);
+        room += Snapshot::decode_room(member);
+        rest = after;
+    }
+    room
 }
 
 /// Decodes and validates a bundle for `machine`: its header and checksum,

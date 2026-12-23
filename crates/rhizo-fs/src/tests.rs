@@ -910,6 +910,122 @@ proptest! {
     }
 }
 
+/// The next `n` names of directory `fd`.
+fn next_names(fs: &mut Fs, fd: Fd, n: usize) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    fs.read_dir(fd, |e| {
+        let room = out.len() < n;
+        if room {
+            out.push(e.name.clone());
+        }
+        room
+    })
+    .unwrap();
+    out
+}
+
+/// A directory read in parts gives every name that stays once, whatever is
+/// made or removed in between, in the cell and in a copy resumed from a
+/// snapshot: removing what was read made the next part skip as many.
+#[test]
+fn directories_change_while_read() {
+    let mut fs = Fs::new();
+    fs.mkdir(None, b"/d").unwrap();
+    let all: Vec<Vec<u8>> = (10..30).map(|i| format!("{i}").into_bytes()).collect();
+    let path = |name: &[u8]| [b"/d/", name].concat();
+    for name in &all {
+        fs.put_file(&path(name), b"").unwrap();
+    }
+    let fd = open_dir(&mut fs, None, b"/d").unwrap();
+    let mut read = Vec::new();
+    loop {
+        let names = next_names(&mut fs, fd, 7);
+        if names.is_empty() {
+            break;
+        }
+        for name in names.iter().filter(|n| n[0] != b'.') {
+            fs.unlink(None, &path(name), false).unwrap();
+        }
+        fs.put_file(b"/d/0", b"").unwrap(); // before what was read
+        read.extend(names);
+        fs.seek(fd, 0, Whence::Current).unwrap(); // asks, and moves nothing
+        fs = encoded(&fs);
+    }
+    assert_eq!(read[..2], [b".".to_vec(), b"..".to_vec()]);
+    assert_eq!(read[2..], all);
+}
+
+/// A cell in the middle of a directory of the longest names on every
+/// descriptor pays for each place, until it is moved or closed.
+#[test]
+fn places_in_directories_are_charged() {
+    let mut fs = Fs::new();
+    let name = |i: usize| format!("/d/{i:0255}").into_bytes();
+    for i in 0..4 {
+        fs.put_file(&name(i), b"").unwrap();
+    }
+    let charged = fs.charged();
+    let mut fds = Vec::new();
+    while let Ok(fd) = open_dir(&mut fs, None, b"/d") {
+        assert_eq!(next_names(&mut fs, fd, 4)[3], name(1)[3..]);
+        fds.push(fd);
+    }
+    let n = FD_MAX - 3;
+    assert_eq!(fds.len(), n);
+    assert_eq!(fs.charged(), charged + n as u64 * PLACE_MAX);
+    fs.unlink(None, &name(0), false).unwrap();
+    for &fd in &fds {
+        assert_eq!(next_names(&mut fs, fd, 4)[0], &name(2)[3..]);
+    }
+    fs.put_file(&name(0), b"").unwrap_err(); // no descriptor for it
+    fs.close(fds.pop().unwrap()).unwrap();
+    fs.put_file(&name(0), b"").unwrap();
+    assert_eq!(fs.charged(), charged + (n - 1) as u64 * PLACE_MAX);
+    for (i, fd) in fds.into_iter().enumerate() {
+        match i % 2 {
+            0 => fs.close(fd).unwrap(),
+            _ => _ = fs.seek(fd, 0, Whence::Set).unwrap(),
+        }
+    }
+    assert_eq!(fs.charged(), charged, "everything given back");
+}
+
+/// `lseek` to an offset a directory was read up to goes on from there.
+#[test]
+fn directory_offsets_are_places_to_go_back_to() {
+    let mut fs = Fs::new();
+    for name in [b"/d/a", b"/d/b", b"/d/c", b"/d/e"] {
+        fs.put_file(name, b"").unwrap();
+    }
+    let fd = open_dir(&mut fs, None, b"/d").unwrap();
+    next_names(&mut fs, fd, 3); // `.`, `..`, `a`
+    assert_eq!(next_names(&mut fs, fd, 1), [b"b"]);
+    let after = fs.seek(fd, 0, Whence::Current).unwrap();
+    let rest = next_names(&mut fs, fd, 9);
+    assert_eq!(rest, [b"c", b"e"]);
+    fs.seek(fd, after as i64, Whence::Set).unwrap();
+    assert_eq!(next_names(&mut fs, fd, 9), rest);
+    fs.seek(fd, 0, Whence::Set).unwrap();
+    assert_eq!(next_names(&mut fs, fd, 9).len(), 6);
+}
+
+/// `open` with no descriptor left makes and empties nothing, as on Linux.
+#[test]
+fn open_without_a_free_descriptor_changes_nothing() {
+    let mut fs = Fs::new();
+    fs.put_file(b"/f", b"kept").unwrap();
+    while fs.open(None, b"/f", RDONLY, 0).is_ok() {}
+    let cut = OpenFlags {
+        truncate: true,
+        ..RW
+    };
+    assert_eq!(fs.open(None, b"/f", cut, 2), Err(Error::TooManyFiles));
+    assert_eq!(fs.open(None, b"/new", RW, 2), Err(Error::TooManyFiles));
+    fs.close(3).unwrap();
+    assert_eq!(read_all(&mut fs, b"/f").unwrap(), b"kept");
+    assert_eq!(fs.stat(None, b"/new"), Err(Error::NotFound));
+}
+
 /// A hole takes no block but a slot of the file's block list, which counts
 /// too: a byte at the far end of a file took 512 KiB counted as 4 KiB.
 #[test]
@@ -937,4 +1053,28 @@ fn metered_holes() {
     fs.close(fd).unwrap();
     fs.unlink(None, b"/f", false).unwrap();
     assert_eq!(fs.charged(), 0, "everything given back");
+}
+
+/// A file full of holes takes one byte a hole in an encoding and
+/// [`HOLE_COST`] in memory: the room to decode it counts that, also when
+/// the bytes end early (`tests/decode_room.rs` measures it).
+#[test]
+fn decode_room_counts_holes() {
+    let mut fs = Fs::new();
+    let fd = fs.open(None, b"/holes", RW, 3).unwrap();
+    fs.write(fd, b"x", Some(DATA_MAX - 1)).unwrap();
+    let slots = DATA_MAX / BLOCK as u64;
+    let mut bytes = Vec::new();
+    fs.encode(&mut bytes);
+    assert!((bytes.len() as u64) < slots + 2 * BLOCK as u64, "small");
+    let lists = slots * HOLE_COST;
+    let room = Fs::decode_room(&bytes);
+    assert!((lists..lists + (1 << 20)).contains(&room), "{room}");
+    assert!(room >= Fs::decode(&bytes).unwrap().charged());
+    let cut = &bytes[..bytes.len() - BLOCK / 2]; // in the last block
+    assert!(Fs::decode(cut).is_err());
+    assert!(Fs::decode_room(cut) >= lists, "allocated by then");
+    for short in 0..8 {
+        assert_eq!(Fs::decode_room(&bytes[..short]), short as u64);
+    }
 }
