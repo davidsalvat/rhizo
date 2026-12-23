@@ -41,7 +41,9 @@ walk snapshots a closing cell, and the walk clears the bit at its end.
 
 **The seal.** A walk larger than one part first *seals* its top (D3):
 `sealed`, a second bit beside `closing`, refusing everything below but
-stopping nothing, while the walk counts its cells. The mark replaces it.
+stopping nothing, while the walk counts its cells. A cell that ends
+under a seal leaves a dead node, as under a mark, so the cursor's count
+stays good. The mark replaces the seal.
 
 **Finding the top.** `Tree::closing_top(id)` walks up the parents, at
 most 16 (`DEPTH_MAX`), and returns the closing top above `id`, if any.
