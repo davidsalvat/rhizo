@@ -630,7 +630,7 @@ impl<F: EntryFormat> PageTable<F> {
         tlb: &mut impl Tlb,
         virt: u64,
     ) -> Result<bool, MapError> {
-        let Some((slot, level, above)) = self.walk_private(mem, frames, virt, || ())? else {
+        let Some((slot, level, above, up)) = self.walk_private(mem, frames, virt, || ())? else {
             return Ok(false);
         };
         let entry = mem.read_u64(slot);
@@ -709,7 +709,7 @@ impl<F: EntryFormat> PageTable<F> {
             // page never splits, and counting in a table that splits none
             // changes nothing.
             if F::is_clean(entry) {
-                count_clean::<F>(mem, frames, tlb, above, virt);
+                count_clean::<F>(mem, frames, tlb, above, up, virt);
             }
         } else if !(F::is_clean(entry)
             && !flags.contains(PageFlags::WRITE_OR_EXEC)
@@ -770,12 +770,12 @@ impl<F: EntryFormat> PageTable<F> {
         frames: &mut impl Frames,
         virt: u64,
         mut replaced: impl FnMut(),
-    ) -> Result<Option<(u64, u32, u64)>, MapError> {
+    ) -> Result<Option<(u64, u32, u64, u64)>, MapError> {
         if virt >= LOWER_HALF_END {
             return Ok(None);
         }
         let mut table = self.root();
-        let mut above = 0;
+        let (mut above, mut up) = (0, 0);
         for level in (0..=3).rev() {
             let slot = table + index(virt, level) * 8;
             let entry = mem.read_u64(slot);
@@ -783,17 +783,17 @@ impl<F: EntryFormat> PageTable<F> {
                 return Ok(None);
             }
             if F::is_leaf(entry, level) {
-                return Ok(Some((slot, level, above)));
+                return Ok(Some((slot, level, above, up)));
             }
             above = slot;
-            table = match F::table_writable(entry) {
-                true => F::address(entry),
+            (table, up) = match F::table_writable(entry) {
+                true => (F::address(entry), entry),
                 false => {
                     let private = private_table::<F>(mem, frames, slot, entry, level)?;
                     if private != F::address(entry) {
                         replaced();
                     }
-                    private
+                    (private, mem.read_u64(slot))
                 }
             };
         }
@@ -1093,30 +1093,29 @@ const JOIN: u64 = 32;
 const _: () = assert!(JOIN < COPIES_FULL);
 
 /// Counts the clean fault just resolved in the last-level table that the
-/// entry at `above` points to, in that entry, and at the [`JOIN`]th maps
-/// the page whole again ([`join`]). A table that splits no page counts 0
-/// and stays so. The count shares its bits with [`split_large`]'s copies,
-/// so it only says when to look: [`join`] checks the table itself, and a
-/// table it refuses is never looked at again.
+/// entry at `above` points to, in that entry (`up`, as the walk to the
+/// page read it), and at the [`JOIN`]th maps the page whole again
+/// ([`join`]). A table that splits no page counts 0 and stays so: one test
+/// of a word already read, the common case. The count shares its bits
+/// with [`split_large`]'s copies, so it only says when to look: [`join`]
+/// checks the table itself, and a table it refuses ([`COPIES_FULL`]) is
+/// never looked at again.
 #[inline(always)]
 fn count_clean<F: EntryFormat>(
     mem: &mut impl PhysicalMemory,
     frames: &mut impl Frames,
     tlb: &mut impl Tlb,
     above: u64,
+    up: u64,
     virt: u64,
 ) {
-    let up = mem.read_u64(above);
-    // One test for both counts that stop: 0 wraps to the top, and
-    // `COPIES_FULL - 1` is the bound.
-    let counted = (up & COPIES_MASK).wrapping_sub(1 << COPIES_SHIFT);
-    if counted >= (COPIES_FULL - 1) << COPIES_SHIFT {
-        return;
+    if up & COPIES_MASK != 0 {
+        count_more::<F>(mem, frames, tlb, above, virt, up);
     }
-    count_more::<F>(mem, frames, tlb, above, virt, up);
 }
 
-/// [`count_clean`] of a table that counts: one more, or [`join`].
+/// [`count_clean`] of a table that counts: one more, or [`join`]; nothing
+/// for a full count.
 #[cold]
 #[inline(never)]
 fn count_more<F: EntryFormat>(
@@ -1129,6 +1128,7 @@ fn count_more<F: EntryFormat>(
 ) {
     let count = copies_in(up);
     let next = match count + 1 >= JOIN {
+        _ if count == COPIES_FULL => return,
         true if join::<F>(mem, frames, tlb, above, virt) => return,
         true => COPIES_FULL,
         false => count + 1,
