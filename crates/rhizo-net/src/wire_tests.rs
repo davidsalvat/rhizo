@@ -515,6 +515,17 @@ fn a_refused_socket_connects_again() {
         w.net.release(s);
         w.run(20);
     }
+    // The address the program bound stays; one the connection gave goes.
+    for ip in [ME, ANY] {
+        let s = w.net.socket(Family::Inet, Type::Stream).unwrap();
+        let bound = Addr::Inet { ip, port: 4000 };
+        w.net.bind(s, &bound).unwrap();
+        assert_eq!(w.net.connect(s, &out(81)), Err(Error::InProgress));
+        w.run(20);
+        assert_eq!(w.net.connect(s, &out(81)), Err(Error::ConnRefused));
+        assert_eq!(w.net.local_addr(s), Ok(Some(bound)));
+        w.net.release(s);
+    }
 }
 
 #[test]

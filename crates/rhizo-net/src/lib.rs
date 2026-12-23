@@ -326,6 +326,9 @@ struct Socket {
     card: u16,
     /// A reset connection was refused (it never opened).
     refused: bool,
+    /// The address in `local` is the card's, given by a connection: the
+    /// program bound none.
+    unbound: bool,
     /// Its wait queue: the waiters that looked at it before they blocked,
     /// woken by its next change.
     waiters: Vec<u32>,
@@ -351,6 +354,7 @@ impl Socket {
             udp: None,
             card: 0,
             refused: false,
+            unbound: false,
             waiters: Vec::new(),
         }
     }
@@ -717,13 +721,7 @@ impl Net {
                 (&s.state, s.remote.clone())
                 && !self.allows(net, Proto::Tcp, ip, port)
             {
-                self.wire_abort(handle, net, domain);
-                if let Ok(s) = self.get_mut(h) {
-                    s.state = State::Reset { pending: true };
-                    s.refused = false;
-                    s.eof = true;
-                }
-                self.touch(h);
+                self.wire_reset(h, handle, net, domain);
             }
             self.drop_denied(h);
         }
@@ -1404,8 +1402,10 @@ impl Net {
         }
         (s.state, s.refused) = (State::Open, false);
         (s.remote, s.eof) = (None, false);
-        if let Some(Addr::Inet { ip, .. }) = &mut s.local {
-            *ip = ANY; // the card's, given by the connection
+        if let Some(Addr::Inet { ip, .. }) = &mut s.local
+            && s.unbound
+        {
+            *ip = ANY;
         }
         if pending {
             return Err(Error::ConnRefused);
