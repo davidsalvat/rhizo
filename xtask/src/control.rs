@@ -1070,6 +1070,13 @@ pub const TRANSFER_WAIT: Duration = Duration::from_secs(60);
 /// its token.
 const TOKEN_WAIT: Duration = Duration::from_secs(2);
 
+/// How long the guest may send nothing of a transfer it began.
+const STALL_WAIT: Duration = Duration::from_secs(60);
+
+/// How much longer than [`STALL_WAIT`] a whole transfer may take for each
+/// MiB it brought: what the kernel gives itself (`TRANSFER_STALL_NS`).
+const MIB_WAIT: Duration = Duration::from_secs(10);
+
 /// The host's end of a snapshot transfer (design D2 of `snapshots-on-disk`):
 /// a TCP listener the guest on a VMM reaches through its network card. It
 /// takes only a connection from the guest's address that first sends the
@@ -1153,15 +1160,11 @@ impl Transfer {
         }
     }
 
-    /// Receives, in a thread, everything the guest sends until it closes.
-    pub fn receive(self) -> thread::JoinHandle<Result<Vec<u8>>> {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            self.accept()?
-                .read_to_end(&mut bytes)
-                .map_err(|e| format!("transfer: {e}"))?;
-            Ok(bytes)
-        })
+    /// Receives, in a thread, everything the guest sends until it closes: an
+    /// error past `most` bytes, once it sends nothing for [`STALL_WAIT`],
+    /// or once it is that much behind a MiB in [`MIB_WAIT`].
+    pub fn receive(self, most: u64) -> thread::JoinHandle<Result<Vec<u8>>> {
+        thread::spawn(move || receive(&self.accept()?, most, STALL_WAIT))
     }
 
     /// Sends `bytes` to the guest, in a thread.
@@ -1173,6 +1176,31 @@ impl Transfer {
                 .and_then(|()| stream.shutdown(std::net::Shutdown::Write))
                 .map_err(|e| format!("transfer: {e}"))
         })
+    }
+}
+
+/// What `stream` sends until it closes, as [`Transfer::receive`] takes it.
+fn receive(mut stream: &std::net::TcpStream, most: u64, stall: Duration) -> Result<Vec<u8>> {
+    let started = Instant::now();
+    let (mut bytes, mut buf) = (Vec::new(), vec![0; 1 << 16]);
+    loop {
+        let due = stall + MIB_WAIT * (bytes.len() >> 20) as u32;
+        let left = due.saturating_sub(started.elapsed()).min(stall);
+        if left.is_zero() {
+            return Err("transfer: the guest sends too slowly".into());
+        }
+        let read = stream
+            .set_read_timeout(Some(left))
+            .and_then(|()| stream.read(&mut buf));
+        match read {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => bytes.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("transfer: {e}")),
+        }
+        if bytes.len() as u64 > most {
+            return Err(format!("transfer: the guest sends more than {most} bytes"));
+        }
     }
 }
 
@@ -1188,7 +1216,7 @@ impl std::os::fd::AsRawFd for Transfer {
 fn save(vm: &mut Vm, vmm: Vmm, cell: u32) -> Result<(Vec<u8>, Duration)> {
     let transfer = Transfer::new(vmm)?;
     let host = transfer.host;
-    let received = transfer.receive();
+    let received = transfer.receive(u64::from(vmm::DEFAULT_MEMORY_MIB) << 20);
     let t0 = Instant::now();
     done(
         vm,
@@ -6003,7 +6031,7 @@ mod tests {
         // Save: the impostor's bytes are dropped, the guest's kept.
         let t = Transfer::new(Vmm::QemuMicrovm).unwrap();
         let host = t.host;
-        let received = t.receive();
+        let received = t.receive(1 << 20);
         let mut impostor = connect(&host, host.token ^ 1, b"not the cell");
         let mut rest = Vec::new();
         let _ = impostor.read_to_end(&mut rest); // closed, or reset
@@ -6028,6 +6056,40 @@ mod tests {
             host.token,
             Transfer::new(Vmm::QemuMicrovm).unwrap().host.token
         );
+    }
+
+    /// A guest that sends without end, or stops without closing, does not
+    /// hold the host's memory or its thread.
+    #[test]
+    fn a_received_transfer_is_bounded() {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let pair = || {
+            let guest = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            (guest, listener.accept().unwrap().0)
+        };
+        let long = Duration::from_secs(20);
+        let (mut guest, host) = pair();
+        guest.write_all(b"12345").unwrap();
+        assert!(receive(&host, 4, long).is_err());
+        let (mut guest, host) = pair();
+        guest.write_all(b"1234").unwrap();
+        drop(guest);
+        assert_eq!(receive(&host, 4, long).unwrap(), b"1234");
+        let (_guest, host) = pair();
+        let t0 = Instant::now();
+        assert!(receive(&host, 4, Duration::from_millis(100)).is_err());
+        assert!(t0.elapsed() < long);
+        // A byte now and then does not keep it going.
+        let (mut guest, host) = pair();
+        thread::spawn(move || {
+            while guest.write_all(b"1").is_ok() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let t0 = Instant::now();
+        assert!(receive(&host, 1 << 20, Duration::from_millis(300)).is_err());
+        assert!(t0.elapsed() < long);
     }
 
     #[test]
