@@ -545,6 +545,15 @@ fn volume_across_suspend() {
     let before = memory::RESERVE.frames();
     let mut host = Host::new();
     let (cell, _) = across(&mut host);
+    // What it has open stays in memory, its own: past its limit it is not
+    // suspended, and runs on.
+    let limit = Quota {
+        memory: 4096,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_quota(cell, limit));
+    assert!(host.suspend(cell).is_none(), "past its limit");
+    assert!(host.set_quota(cell, Quota::DEFAULT));
     let snapshot = host.suspend(cell).expect("suspended");
     let other = spawn(&mut host, "volume", &[b"keep"]);
     grant(&mut host, b"small", other, true).expect("granted");

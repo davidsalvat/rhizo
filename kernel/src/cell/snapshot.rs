@@ -106,6 +106,11 @@ impl Host {
             self.requeue(live, wake);
             return None;
         }
+        let on_disk = live.fs.on_disk();
+        if on_disk && !volumes::may_park(&live) {
+            self.requeue(live, wake);
+            return None;
+        }
         sync_fp(&mut live, true);
         // Its handles first, while its sockets still hold their endpoints
         // (format versions 12 and 13, design D13 of `add-cell-hierarchy`).
@@ -157,7 +162,9 @@ impl Host {
         self.record_tree(&mut snapshot, id);
         cpu::record(&mut snapshot, live.cell.cpu);
         self.pause_deadline(id);
-        volumes::park(id, &live.fs);
+        if on_disk {
+            volumes::park(id, &mut live.fs);
+        }
         // Files never changed: its resume shares them again without
         // comparing their bytes.
         if files.shares_with(&no_files()) {

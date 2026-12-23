@@ -274,13 +274,21 @@ pub(crate) struct Reopen {
 /// What a cell has open on volumes on disk, held for it while it is
 /// suspended: no node of it goes, removed or not.
 #[derive(Debug)]
-pub struct Parked(Vec<ViewFd>);
+pub struct Parked(Vec<Option<ViewFd>>);
+
+/// Kernel memory a file held open on a volume for a suspended cell takes,
+/// counted against the cell's memory: its entry here, and its descriptor and
+/// description in the volume's tables, twice, as lists that grew may have
+/// room for as many again.
+const OPEN_COST: u64 = 2
+    * (size_of::<Option<ViewFd>>() + size_of::<Option<(u32, bool)>>() + size_of::<Option<Desc>>())
+        as u64;
 
 impl Parked {
-    /// Takes out what is open on `volume`: dropping it closes it.
-    pub fn take(&mut self, volume: &Volume) -> Parked {
-        let taken = self.0.extract_if(.., |f| f.volume.same(volume));
-        Parked(taken.collect())
+    /// Closes what is open on `volume`.
+    pub fn close(&mut self, volume: &Volume) {
+        self.0
+            .retain(|f| f.as_ref().is_some_and(|f| !f.volume.same(volume)));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1139,11 +1147,37 @@ impl Tables {
         })
     }
 
-    /// Holds open what the cell has open on volumes on disk.
-    pub fn park(&self) -> Parked {
-        let open = self.views().into_iter().flat_map(|v| v.open.iter());
-        let stored = open.flatten().filter(|f| f.node().is_some());
-        Parked(stored.cloned().collect())
+    /// Kernel memory that what [`park`](Self::park) takes out keeps in use.
+    pub fn parked_cost(&self) -> u64 {
+        self.views().map_or(0, |v| v.open.len() as u64 * OPEN_COST)
+    }
+
+    /// Takes out what the cell, captured and about to end, has open on
+    /// volumes on disk, to hold it open: nothing is allocated. What was open
+    /// through any view is revoked here.
+    pub fn park(&mut self) -> Parked {
+        let Some(views) = self.views.as_mut() else {
+            return Parked(Vec::new());
+        };
+        let mut open = core::mem::take(&mut views.open);
+        views.cwd = None;
+        for desc in self.descs.iter_mut().flatten() {
+            if let Target::View(_) = desc.target {
+                desc.target = Target::Revoked;
+            }
+        }
+        open.retain(|f| f.as_ref().is_some_and(|f| f.node().is_some()));
+        Parked(open)
+    }
+
+    /// `ReadOnly` if `fd`, open for writing through the live view of `file`,
+    /// may not write: the view's right counts, not only the descriptor's
+    /// flags, which may come from a snapshot.
+    pub(crate) fn may_write(&self, fd: Fd, file: &ViewFd) -> Result<()> {
+        match self.live(file.mount).write || self.desc(fd)?.flags & 3 == 0 {
+            true => Ok(()),
+            false => Err(Error::ReadOnly),
+        }
     }
 
     /// The live mounts of the cell, in the order of their mount points'

@@ -1121,7 +1121,11 @@ impl Tables {
             }
         }
         if let Some(views) = self.views()
-            && !views.reopen.iter().all(|r| self.is_received(r.at))
+            // The working directory is in the volume mounted there.
+            && !views
+                .reopen
+                .iter()
+                .all(|r| self.is_received(r.at) && (r.desc.is_some() || r.at == self.cwd))
         {
             return false;
         }
