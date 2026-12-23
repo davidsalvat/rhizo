@@ -1198,6 +1198,29 @@ fn getdents64_keeps_the_entries_it_could_not_write() {
     assert_eq!(w.peek(DATA + 24 + 19, 2), b"a\0");
 }
 
+/// A `getdents64` that cannot write its answer changes nothing: not what
+/// the cell's memory counts, nor its place among the names, which an entry
+/// removed before it does not move.
+#[test]
+fn getdents64_that_faults_keeps_its_place_and_the_count() {
+    let mut w = World::new(Arch::Aarch64);
+    for f in [&b"/d/a"[..], b"/d/b", b"/d/c"] {
+        w.fs.put_file(f, b"").unwrap();
+    }
+    let d = name(&mut w, "/d");
+    let dir = w.call(OPENAT, &[AT_FDCWD, d, 0x4000 /* O_DIRECTORY */]).0 as u64;
+    assert_eq!(w.call(61, &[dir, DATA, 72]).0, 72, "`.`, `..` and `a`");
+    let held = w.frames.kernel;
+    for _ in 0..100 {
+        assert_eq!(w.call(61, &[dir, 8, 24]).0, -EFAULT);
+        assert_eq!(w.frames.kernel, held);
+    }
+    let a = name(&mut w, "/d/a");
+    assert_eq!(w.call(35 /* unlinkat */, &[AT_FDCWD, a, 0]).0, 0);
+    assert_eq!(w.call(61, &[dir, DATA, 512]).0, 48, "`b` and `c`");
+    assert_eq!(w.peek(DATA + 19, 2), b"b\0");
+}
+
 #[test]
 fn descriptors_dup_and_fcntl() {
     let mut w = World::new(Arch::Aarch64);
