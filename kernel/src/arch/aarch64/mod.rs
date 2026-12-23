@@ -21,6 +21,8 @@ pub mod power;
 pub mod random;
 #[cfg(feature = "cells")]
 pub mod smp;
+#[cfg(feature = "cells")]
+pub mod speculation;
 #[cfg(feature = "ktest")]
 pub mod tests;
 pub mod timer;

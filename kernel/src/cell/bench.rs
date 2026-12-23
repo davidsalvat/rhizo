@@ -446,6 +446,13 @@ fn benchmarks(console: &mut impl Console) {
             "rhizo-dynamic run_ns={run} template_ns={template}"
         );
     }
+    // The longest stretch a CPU spent reporting free blocks, from the idle
+    // loop and on the running path (task 2.7 of `park-idle-cells`).
+    let (look, due) = crate::balloon::longest_ns();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-balloon longest_idle_look_ns={look} longest_running_report_ns={due}"
+    );
 }
 
 /// Rounds of a repeated measure (design D4 of `add-cell-files`).

@@ -256,3 +256,22 @@ fn a_report_the_device_never_answers_is_given_up() {
     );
     assert_eq!(dev.borrow().reports.len(), 1, "one notification only");
 }
+
+/// Change `check-used-buffers`: an entry that names another descriptor than
+/// the report's first is no answer to it; the blocks are not handed out
+/// while the device may still discard them.
+#[test]
+fn a_report_is_answered_by_its_own_buffer_only() {
+    let (b, dev) = balloon(Balloon::new(4, F_PAGE_REPORTING | STATS));
+    let mut b = b.expect("probe");
+    dev.borrow_mut().stalled = true;
+    let mut answered = false;
+    let mut give_up = || {
+        let mut d = dev.borrow_mut();
+        let used = d.state[3].used;
+        d.mem.write_bytes(used + 4, &32u32.to_le_bytes());
+        d.mem.write_bytes(used + 2, &1u16.to_le_bytes());
+        std::mem::replace(&mut answered, true)
+    };
+    assert!(!b.report(&[0x4000_0000], &mut give_up), "given up");
+}
