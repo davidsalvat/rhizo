@@ -194,6 +194,7 @@ fn a_reserved_cell_copies_within_its_limit_when_the_kernel_is_short() {
         let _source = core::mem::replace(&mut w.fs, copy);
         w.services.room = Some(0);
         w.frames.metered = limit;
+        w.frames.kernel_limit = limit.map_or(u64::MAX, |(_, frames)| frames * FRAME_SIZE);
         let got = w.call(35, &[AT_FDCWD, B, 0x200]).0;
         assert_eq!(got == 0, works, "{limit:?}: {got}");
         assert_eq!(w.services.aside, None);

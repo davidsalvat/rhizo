@@ -293,7 +293,13 @@ fn copies_of_names_cannot_fill_kernel_memory() {
     assert!(host.kill(id));
     // Every copy has the pages it writes before any changes a file: from
     // here on memory goes to the copies of files alone, and none may end.
-    host.run(|h| h.asleep(reserved) && ids.iter().all(|&c| h.asleep(c)));
+    host.run(|h| {
+        let waits = |&c: &u32| {
+            assert!(h.finished(c).is_none(), "cell {c} ended before");
+            h.output(c) == Some(b"ready\n") && h.asleep(c)
+        };
+        ids.iter().chain([&reserved]).all(waits)
+    });
     for &c in &ids {
         assert!(host.wake(c));
     }
