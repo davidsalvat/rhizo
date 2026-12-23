@@ -264,4 +264,8 @@ fn growths_at_once_share_what_is_spare() {
     memory::spared(part);
     assert!(memory::spare(part, 2), "the second after it");
     memory::spared(part);
+    // All but half the reserve: nothing is left counted.
+    let all = memory::free_bytes() - (4 << 20);
+    assert!(memory::spare(all, 2), "all of it");
+    memory::spared(all);
 }

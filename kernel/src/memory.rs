@@ -460,10 +460,13 @@ static SPARED: AtomicU64 = AtomicU64::new(0);
 pub fn spare(bytes: u64, parts: usize) -> bool {
     with_frames(|f| {
         let kept = (reserve_frames(f) / parts) as u64 + RESERVE.frames();
-        let asked = SPARED.load(Ordering::Relaxed) + bytes.next_multiple_of(FRAME_SIZE);
+        let bytes = bytes.next_multiple_of(FRAME_SIZE);
+        let asked = SPARED.load(Ordering::Relaxed) + bytes;
         let fits = f.free_frames() as u64 >= kept + asked / FRAME_SIZE;
         if fits {
-            SPARED.store(asked, Ordering::Relaxed);
+            // Not a store: `spared` subtracts without the lock. What was
+            // read may be too much by then, which only refuses.
+            SPARED.fetch_add(bytes, Ordering::Relaxed);
         }
         fits
     })
