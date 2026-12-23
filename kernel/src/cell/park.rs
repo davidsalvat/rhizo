@@ -96,6 +96,10 @@ pub(super) fn park(live: &mut Live) -> bool {
     if live.parked.is_some() || live.cell.threads.is_runnable() {
         return false;
     }
+    // This CPU may still be on the cell's tables: the last one it ran,
+    // left only when another CPU could take it next. Nothing may walk
+    // them once freed; the next entry loads the cell's new root.
+    user::leave_user();
     let pt = PageTable::<Format>::from_root(live.cell.root);
     let Ok(list) = pt.park(&mut DirectMap, &mut KernelFrames) else {
         return false;
