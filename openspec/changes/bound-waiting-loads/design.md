@@ -19,15 +19,21 @@ For a `load` of a suspended cell under parent `P`, before any byte moves:
 - **What `P` has free** is what `Tree::free_budget` says and what a new
   child is checked against: its limit, less what it uses itself, less the
   limits of its live children, each counted whole whatever the child uses.
-  A nested parent's room was carved out of its own parent's, so what waits
-  anywhere in a subtree is bounded by the limits of the subtree's root.
+- **Every ancestor too.** `P`'s room alone does not bound a subtree, since
+  a child may start while cells wait: load 10 MiB under `P`, give a new
+  child `Q` those 10 MiB as its limit, load 10 MiB under `Q`, and so on,
+  16 levels deep. So for `P` and for each of its ancestors with limits, the
+  cells waiting anywhere in that ancestor's subtree, with the new one, are
+  also at most its own descendant limit, and their snapshots at most its
+  own memory limit.
 
 The placement's own limits are not summed. Several snapshots may be loaded
 to resume one of them, and the resume checks them against the budget as it
 is then.
 
-**No new state.** Both sums come from one pass over the control table at
-each load. A resume, a kill or the end of the entry gives the room back
+**No new state.** All the sums come from one pass over the control table at
+each load. For each waiting row only, the kernel walks up from its parent to
+the first cell of `P`'s own chain, and adds it there and above. A resume, a kill or the end of the entry gives the room back
 because the entry no longer waits.
 
 **A template** loaded under a parent joins the tree at once and is charged
@@ -45,9 +51,9 @@ to count against.
 The snapshot takes memory of the kernel's, not of what `P` has set aside.
 The check of today stays beside the new one: `cells_may_take` refuses a load
 that would touch the kernel's reserve or what is set aside for reserved
-domains. A subtree can therefore hold at most its memory limit in cells, and
-as much again in snapshots that wait, the second only out of memory that
-nobody was promised.
+domains. By D1 a subtree can therefore hold at most its memory limit in
+cells, and as much again in snapshots that wait, the second only out of
+memory that nobody was promised.
 
 ## D4. The refusal
 
@@ -55,9 +61,12 @@ nobody was promised.
 
 - `cell 3 has room for 4 more cells, and 4 wait for it already`
 - `cell 3 has 6.0 MiB free: 4.0 MiB wait for it, and this file is 3.0 MiB`
+- `cell 1 may hold 10.0 MiB: 10.0 MiB wait below it, and this file is
+  3.0 MiB` (an ancestor's limit; the number of cells likewise)
 
 Nothing is fetched, and nothing is kept. A scoped client reads figures of its
-own subtree only.
+own subtree only: an ancestor above its root is named as `a cell above`,
+without figures.
 
 ## D5. Order of events
 
@@ -71,14 +80,53 @@ own subtree only.
   starts, while cells wait, those cells stay. Nothing is ended for a limit
   that changed. New loads are refused until there is room, and the resume of
   a cell that no longer fits is refused as today, the cell still waiting.
-- **The parent ends.** The waiting cells stay, and only the operator reaches
-  them (D4 of `scoped-transfers`): their parent is in no subtree. They no
-  longer count for anyone. A scoped client can end a parent in its subtree,
-  so this would let it start again with a new one. **The kernel therefore
-  forgets the cells that wait for a parent when that parent ends**, with an
-  `ended` audit record each. Their resume could only fail.
+- **The parent ends.** **Decided by the coordinator: the cells that wait for
+  it end too**, whether it was ended itself or by its own parent's end, each
+  with its `ended` audit record. This replaces the last point of D4 of
+  `scoped-transfers`, by which they stayed for the operator alone. They would
+  count for nobody, so a client could end a parent and start again with a new
+  one. Their resume could only fail, and the client has the file it loaded.
+  A placement that asks for promotion changes nothing here: only a cell in
+  the tree is promoted.
+- **The parent moves** (`reparent`). What waits goes with it. Like a lowered
+  limit, that ends nothing and is checked at the next load.
+
+## D6. The rows of ended cells
+
+Today **nothing drops them**. The row of a cell that ended stays in the
+control table, with up to 1 MiB of its last output, until `kill` names it
+again. A scoped client cannot even do that, since an ended cell is in no
+subtree. So a client that runs or loads a cell and kills it, again and again,
+grows the table for ever, within every limit of its subtree.
+
+- **The bound: the last 1,024 cells that ended, and 4 MiB of their output.**
+  Past either, the one that ended first is forgotten, as `kill` of an ended
+  cell does. The server keeps their numbers in the order they ended.
+- **When:** once in each turn of the control loop, after watchers got the
+  last output and the end, and the audit records left. Neither is lost.
+- **What the operator sees:** `ps` no longer lists cells that ended long ago,
+  and `attach` to one says there is no such cell. The audit log on the host
+  has every end.
+- **Across domains:** a client that ends many cells pushes out the rows of
+  other domains' ended cells, and with them output that nobody read. It can
+  read nothing by it. A bound for each domain would need the domain kept
+  with each row and a bound on domains. Not done.
+
+With it the table holds at most the cells of the tree, the waiting ones and
+1,024 rows. Waiting cells loaded as roots are the operator's alone.
 
 ## Costs
 
-One pass over the control table for each `load` under a parent: no cost for
-other requests. A load moves at least a snapshot's bytes over TCP.
+Counted from the steps, not measured. Only a `load` under a parent pays the
+first three.
+
+- The pass over the table: 65,536 rows, about 0.1 ms.
+- Each waiting row: one search for its parent's row and at most 15 more up
+  the tree, each about 16 steps, so 260 steps or 0.3 to 0.8 us.
+  1,000 waiting cells take under 1 ms.
+- The most there can be is about 65,536 waiting rows, at 20 to 50 ms a load.
+  An idle cell's file is 13 KiB, so that many hold over 850 MiB of
+  snapshots, and each was itself moved over TCP. A row with the parent of
+  the row before reuses its walk, so the usual case is one walk.
+- D6: a number kept for each ended row, and the removal of a row past the
+  bound.
