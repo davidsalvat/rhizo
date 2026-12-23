@@ -12,8 +12,8 @@ without the maintainers' word, asked with the figures.
 
 ## 2. Host checks (D2)
 
-- [ ] 2.1 `cli/src/hostcheck.rs`; verify host tests on made-up trees: clean, each finding alone, a missing file
-- [ ] 2.2 `rhizo up` warns, `--production` refuses, both record to the audit log; verify a test that a refused start leaves no VM and that `rhizo audit verify` accepts the log
+- [x] 2.1 `cli/src/hostcheck.rs`; verify host tests on made-up trees: clean, each finding alone, a missing file
+- [x] 2.2 `rhizo up` warns, `--production` refuses, both record to the audit log; verify a test that a refused start leaves no VM and that `rhizo audit verify` accepts the log
 - [ ] 2.3 `mem-merge=off` for QEMU; verify a test of the command line and the boot step on both architectures
 
 ## 3. Masked indices (D3)

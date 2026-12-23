@@ -15,6 +15,7 @@ mod build;
 mod chat;
 mod client;
 mod floor;
+mod hostcheck;
 mod keys;
 mod module;
 mod module_cmd;
@@ -430,6 +431,7 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
     // What a server that did not end cleanly left.
     dir.clean();
     dir.create()?;
+    check_host(dir, up, std::path::Path::new("/"))?;
     xtask::arch::select(up.arch);
     let vmm = serve::vmm_of(up)?;
     if let Some(reason) = vmm.unavailable_reason(up.accel) {
@@ -497,6 +499,22 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         duration(reply.round_trip.as_nanos() as u64),
         dir.0.display()
     );
+    Ok(())
+}
+
+/// Checks the host whose `/sys` and `/proc` are under `root`, records what
+/// it found in the audit log, and says it: an error under `--production`,
+/// for a host unfit for it (design D2 of `contain-speculation`).
+fn check_host(dir: &Dir, up: &args::Up, root: &std::path::Path) -> Result<(), String> {
+    let found = hostcheck::check(root, up.pin);
+    let record = hostcheck::record(&found, up.production);
+    audit::append_host(&audit::dir(&dir.0), &record)?;
+    for finding in &found {
+        eprintln!("rhizo: warning: {}", finding.what);
+    }
+    if hostcheck::refuses(&found, up.production) {
+        return Err("this host is not fit for --production (see above); no VM was started".into());
+    }
     Ok(())
 }
 
@@ -1459,6 +1477,36 @@ mod tests {
         // It goes on, to a kernel that is not there (or a VMM).
         let e = up_again();
         assert!(!e.contains("already up"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir.0);
+    }
+
+    /// A host that cannot be read is unfit: `--production` starts nothing,
+    /// without it `up` goes on, and the log holds both checks.
+    #[test]
+    fn production_refuses_an_unfit_host() {
+        use super::*;
+        let dir = Dir(std::env::temp_dir().join(format!("rhizo-unfit-{}", std::process::id())));
+        dir.create().unwrap();
+        let nothing = std::path::Path::new("/nonexistent");
+        let mut results = Vec::new();
+        for words in [&["up"][..], &["up", "--production"]] {
+            let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            let Command::Up(up) = args::parse(&words).unwrap().command else {
+                panic!("not `up`");
+            };
+            results.push(check_host(&dir, &up, nothing));
+        }
+        assert_eq!(results[0], Ok(()));
+        assert!(
+            results[1]
+                .as_ref()
+                .is_err_and(|e| e.contains("--production"))
+        );
+        let log = audit::dir(&dir.0);
+        audit::verify(&log).expect("chained");
+        let filter = audit::Filter::default();
+        let (lines, _) = audit::tail(&log, &filter, Default::default()).unwrap();
+        assert_eq!(lines.iter().filter(|l| l.contains("host-check")).count(), 2);
         let _ = std::fs::remove_dir_all(&dir.0);
     }
 
