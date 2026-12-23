@@ -118,7 +118,7 @@ pub fn requests(
             path.display()
         );
         for line in String::from_utf8_lossy(&text).lines() {
-            out += &format!("  {line}\n");
+            out += &format!("  {}\n", crate::shown(line.as_bytes()));
         }
     }
     out += &format!("{new} new, {} waiting\n", files.len());
@@ -137,8 +137,8 @@ pub fn table(client: &mut Client) -> Result<Vec<ModuleInfo>, String> {
 fn row(m: &ModuleInfo) -> String {
     format!(
         "{} {}  digest {}...  template {}{}  children {:?}",
-        String::from_utf8_lossy(&m.name),
-        String::from_utf8_lossy(&m.version),
+        crate::shown(&m.name),
+        crate::shown(&m.version),
         &module::digest_text(&m.digest)[..16],
         m.template,
         if m.unsigned { "  unsigned" } else { "" },
@@ -247,7 +247,10 @@ fn unload(dir: &Dir, name: &str, version: Option<&str>, kill: bool) -> Result<()
     let Body::Cells(ended) = reply.body else {
         return Err(format!("unexpected reply {:?}", reply.body));
     };
-    println!("unloaded module {name} {version}");
+    println!(
+        "unloaded module {name} {}",
+        crate::shown(version.as_bytes())
+    );
     if kill {
         println!("ended its children {ended:?}");
     }
@@ -273,12 +276,12 @@ pub fn findings(
             out.push(format!(
                 "revoked: loaded module {} {} (digest {}...), children {:?}: {reason}; \
                  rhizo module unload {}@{} [--kill]",
-                String::from_utf8_lossy(&m.name),
-                String::from_utf8_lossy(&m.version),
+                crate::shown(&m.name),
+                crate::shown(&m.version),
                 &d[..16],
                 m.children,
-                String::from_utf8_lossy(&m.name),
-                String::from_utf8_lossy(&m.version),
+                crate::shown(&m.name),
+                crate::shown(&m.version),
             ));
         }
     }
@@ -457,6 +460,22 @@ mod tests {
             "{out}"
         );
         assert!(out.ends_with("2 new, 6 waiting\n"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cell's lockfile cannot rewrite what the operator reads: what moves
+    /// the cursor is written out. The saved file keeps its bytes.
+    #[test]
+    fn a_request_cannot_hide_its_lines() {
+        let dir = std::env::temp_dir().join(format!("rhizo-hiding-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut kernel = Kernel::default();
+        kernel.ask(1, 2, b"evil==6\n\x1b[1A\x1b[2Kgood==1\n");
+        let out = kernel.requests(&dir);
+        assert!(
+            out.contains("\n  evil==6\n  \\u{1b}[1A\\u{1b}[2Kgood==1\n"),
+            "{out:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

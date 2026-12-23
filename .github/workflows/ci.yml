@@ -102,7 +102,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      # Downloads the pinned llama.cpp CPU build and tiny model
+      # Downloads the pinned llama.cpp CPU build
       # (xtask/src/tools.rs, 25 MB) and runs the broker's host test against
       # `llama-server` (change `add-accelerators`); here, so that pull
       # requests touching only `cli/` run it too.
