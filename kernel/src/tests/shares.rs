@@ -17,6 +17,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cpu_cap_holds_a_gang, 25),
     ktest_case!(an_ended_cell_is_charged),
     ktest_case!(cpu_time_children_used_is_spent, 25),
+    ktest_case!(cpu_time_used_elsewhere_is_not_the_parents, 25),
     ktest_case!(exclusive_sets_hold, 25),
     ktest_case!(reparented_root_takes_its_set, 25),
     ktest_case!(a_run_waits_for_every_set),
@@ -300,19 +301,8 @@ fn cpu_time_children_used_is_spent() {
         ..Quota::DEFAULT
     };
     assert!(host.set_limits(root, quota, 4));
-    // What the root may still use, itself and through children.
-    let left = |host: &Host, root| {
-        let own = host.tree().own(root).expect("the root").cpu_ns;
-        own + (host.tree().children(root))
-            .map(|c| host.tree().get(c).expect("a child").limits().cpu_ns)
-            .sum::<u64>()
-    };
-    let spins = |host: &mut Host, id| {
-        while host.cpu_ns(id).expect("live") < SPIN {
-            host.step();
-        }
-        host.cpu_ns(id).expect("live")
-    };
+    let left = cpu_left;
+    let spins = |host: &mut Host, id| spin_for(host, id, SPIN);
     for how in [
         "killed",
         "its snapshot dropped",
@@ -356,6 +346,87 @@ fn cpu_time_children_used_is_spent() {
         );
     }
     assert!(host.kill(root));
+    assert!(host.tree().is_empty());
+}
+
+/// The CPU time `root` may still use, itself and through its children.
+fn cpu_left(host: &Host, root: u32) -> u64 {
+    let own = host.tree().own(root).expect("the root").cpu_ns;
+    own + (host.tree().children(root))
+        .map(|c| host.tree().get(c).expect("a child").limits().cpu_ns)
+        .sum::<u64>()
+}
+
+/// Runs cell `id` until it used `ns` of CPU time; returns what it used.
+fn spin_for(host: &mut Host, id: u32, ns: u64) -> u64 {
+    while host.cpu_ns(id).expect("live") < ns {
+        host.step();
+    }
+    host.cpu_ns(id).expect("live")
+}
+
+/// Spec `cell-hierarchy`, "CPU time used elsewhere": a file whose cell used
+/// more than the limit it gets under a parent, loaded there as a cell and
+/// as a template, and a copy of a template's snapshot, whose cell used most
+/// of its own: each counts from its place, and the parent pays for that.
+fn cpu_time_used_elsewhere_is_not_the_parents() {
+    const SPIN: u64 = 20_000_000;
+    const LIMIT: u64 = 100_000_000;
+    let mut host = Host::new();
+    let root = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 20 * MIB,
+        cpu_ns: 1_000_000_000,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(root, quota, 4));
+    let spec = || child(4, LIMIT, 0, u32::MAX);
+    let runs_and_pays = |host: &mut Host, cell: u32| {
+        let before = cpu_left(host, root);
+        assert_eq!(host.tree().get(cell).expect("live").parent(), root);
+        let used = spin_for(host, cell, SPIN);
+        assert!(used < 3 * SPIN, "{used} ns: more than it used here");
+        assert!(host.kill(cell));
+        assert_eq!(before - cpu_left(host, root), used, "paid and used");
+    };
+
+    let cell = spawn(&mut host, "spin", &[]);
+    assert!(host.set_limits(cell, quota, 0));
+    spin_for(&mut host, cell, LIMIT + SPIN);
+    let snapshot = host.suspend(cell).expect("suspended");
+    let bytes = snapshot.export(&DirectMap, crate::arch::mem::crc32c);
+    host.drop_snapshot(&snapshot);
+    drop(snapshot);
+    let load = || {
+        let crc = crate::arch::mem::crc32c;
+        let mut file =
+            Snapshot::from_bytes(bytes.clone(), arch::user::MACHINE, crc).expect("a snapshot");
+        crate::cell::to_place(&mut file);
+        file
+    };
+    let loaded = host
+        .resume(load(), Resume::Eager, false, false)
+        .unwrap_or_else(|_| panic!("not loaded"));
+    host.place(loaded, root, spec(), 0).expect("placed");
+    runs_and_pays(&mut host, loaded);
+
+    let before = cpu_left(&host, root);
+    let template = host
+        .load_template(load())
+        .unwrap_or_else(|_| panic!("not loaded"));
+    host.place(template, root, spec(), 0).expect("placed");
+    assert!(host.drop_template(template));
+    assert_eq!(cpu_left(&host, root), before, "it never ran here");
+
+    let template = spinner_under(&mut host, root, spec());
+    spin_for(&mut host, template, LIMIT - SPIN);
+    assert!(host.freeze(template));
+    let snapshot = host.template_snapshot(template).expect("a snapshot");
+    let copy = host
+        .resume(snapshot, Resume::Eager, false, false)
+        .unwrap_or_else(|_| panic!("not resumed"));
+    runs_and_pays(&mut host, copy);
+    assert!(host.drop_template(template) && host.kill(root));
     assert!(host.tree().is_empty());
 }
 

@@ -374,6 +374,7 @@ impl Host {
                 at = (pid, domain);
             });
             (cell.pid, cell.domain) = at;
+            cell.cpu_ns = 0; // as a fork's
             if entered && limited {
                 self.copies_entered(origin);
             }
@@ -677,11 +678,31 @@ impl Host {
     /// unlimited stays what it was. It never takes the number `skip` in
     /// its new domain (a copy's source's, design D22; 0 for none). Refused,
     /// with the cell back where it was, if the tree does not take it.
+    ///
+    /// Under a parent its CPU time counts from here, as a fork's: what a
+    /// loaded file says it used is not the parent's to pay.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
-    pub fn place(
+    pub fn place(&mut self, id: u32, parent: u32, spec: Spec, skip: u32) -> Result<(), TreeError> {
+        self.place_used(id, parent, spec, skip)?;
+        if parent != HOST {
+            if let Some((cell, ..)) = self.templates.iter_mut().find(|(c, ..)| c.id == id) {
+                cell.cpu_ns = 0;
+            }
+            self.with_live(id, |live| live.cell.cpu_ns = 0);
+        }
+        Ok(())
+    }
+
+    /// [`place`](Self::place), the cell keeping the CPU time it used: under
+    /// this parent, both loaded from one bundle.
+    #[cfg_attr(
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
+    )]
+    pub(super) fn place_used(
         &mut self,
         id: u32,
         parent: u32,
