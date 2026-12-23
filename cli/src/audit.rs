@@ -538,7 +538,8 @@ impl Filter {
 fn show(v: &Value) -> String {
     if let Some(host) = v.get("host") {
         let kind = host.get("kind").and_then(Value::as_str).unwrap_or("?");
-        return format!("{:>6}  {:>13}  host {kind:<11}  {host}", "-", "");
+        let line = format!("{:>6}  {:>13}  host {kind:<11}  {host}", "-", "");
+        return crate::shown(line.as_bytes());
     }
     let n = |key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
     let mut out = format!(
@@ -556,7 +557,8 @@ fn show(v: &Value) -> String {
         out.push_str(&format!(" ({} dropped before)", n("dropped")));
     }
     out.push_str("  ");
-    out.push_str(v.get("detail").and_then(Value::as_str).unwrap_or(""));
+    let detail = v.get("detail").and_then(Value::as_str).unwrap_or("");
+    out.push_str(&crate::shown(detail.as_bytes()));
     out
 }
 
@@ -796,6 +798,19 @@ mod tests {
         let (_, n) = tail(&dir, &Filter::default(), 0).unwrap();
         assert_eq!(tail(&dir, &Filter::default(), n).unwrap().0.len(), 0);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a cell put in a record is written out, not done.
+    #[test]
+    fn audit_tail_shows_escapes_as_text() {
+        let dir = temp("escapes");
+        let mut log = Log::open(&dir, 100).unwrap();
+        let mut hidden = record(1, Kind::Policy, 3, 0);
+        hidden.detail = b"\x1b[2Kgone".to_vec();
+        log.append(&hidden).unwrap();
+        let (shown, _) = tail(&dir, &Filter::default(), 0).unwrap();
+        assert!(shown[0].ends_with(r"\u{1b}[2Kgone"), "{shown:?}");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

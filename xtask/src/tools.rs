@@ -4,7 +4,7 @@
 //! Overrides: `RHIZO_FIRECRACKER`, `RHIZO_CLOUD_HYPERVISOR` and
 //! `RHIZO_REFERENCE_KERNEL` point at local files instead of downloading.
 //! Node.js is downloaded only when `RHIZO_NODE` is set (change
-//! `add-node-workload`), llama.cpp's server and its tiny model only when
+//! `add-node-workload`), llama.cpp's server only when
 //! `RHIZO_LLAMA` is (change `add-accelerators`), actionlint only when
 //! `RHIZO_ACTIONLINT` is.
 
@@ -145,15 +145,6 @@ fn llama_artifact() -> Result<Artifact> {
     })
 }
 
-/// The smallest model `llama-server` runs: llama2.c's `stories260K`
-/// (MIT, Andrej Karpathy's tinyllamas), as GGUF from ggml-org's models at
-/// a fixed commit; 1.2 MB, a 512-token vocabulary.
-const TINY_MODEL: Artifact = Artifact {
-    file: "stories260K.gguf",
-    url: "https://huggingface.co/ggml-org/models/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories260K.gguf",
-    sha256: "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d",
-};
-
 /// The `llama-server` of [`LLAMA_VERSION`], unmodified from its archive,
 /// its `LICENSE` next to it.
 pub fn llama_server() -> Result<PathBuf> {
@@ -177,9 +168,10 @@ pub fn llama_server() -> Result<PathBuf> {
     Ok(server)
 }
 
-/// The tiny GGUF model `llama-server` runs in tests.
-pub fn tiny_model() -> Result<PathBuf> {
-    fetch(&TINY_MODEL)
+/// The tiny GGUF model `llama-server` runs in tests, kept in the repository
+/// with its licence (`cli/testdata/stories260K.LICENSE`).
+pub fn tiny_model() -> PathBuf {
+    crate::workspace_root().join("cli/testdata/stories260K.gguf")
 }
 
 /// A `llama-server` running a model on the CPU, on a free local port,
