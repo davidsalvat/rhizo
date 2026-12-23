@@ -198,6 +198,10 @@ const NIL: u32 = u32::MAX;
 /// instead of shifted per grant ([`Grants::remove_tree`]).
 const BATCH: usize = 8;
 
+/// The cells a walk of the exposure check keeps in a sorted array before
+/// it takes one mark per node instead (design D9 of `park-idle-cells`).
+const FEW: usize = 64;
+
 /// One handle: `{object, rights, holder, grantor, parent grant}` (design
 /// D9), with its place in the derivation forest. Everything a snapshot
 /// records of a handle (kind, rights, label, terms) is plain data here.
@@ -1319,22 +1323,18 @@ struct Flows<'g, S> {
     grants: &'g Grants,
     extra: &'g [Rec],
     /// One mark per node of the tree, by its place, for the cells a walk
-    /// reached: each is looked up once (design D9 of `park-idle-cells`).
-    /// Clear between walks.
+    /// past `FEW` reached (design D9 of `park-idle-cells`): allocated by
+    /// the first such walk, clear between walks.
     seen: RefCell<Vec<u64>>,
 }
 
 impl<'g, 't, S: Shape<'t>> Flows<'g, S> {
     fn new(tree: S, grants: &'g Grants, extra: &'g [Rec]) -> Result<Self, Error> {
-        let mut seen = Vec::new();
-        let words = tree.places().div_ceil(64);
-        reserve(&mut seen, words)?;
-        seen.resize(words, 0);
         Ok(Self {
             tree,
             grants,
             extra,
-            seen: RefCell::new(seen),
+            seen: RefCell::new(Vec::new()),
         })
     }
 
@@ -1423,17 +1423,45 @@ impl<'g, 't, S: Shape<'t>> Flows<'g, S> {
             }
         }
         let ancestors = &ancestors[..n];
-        let mut seen = self.seen.borrow_mut();
+        let mut marks = self.seen.borrow_mut();
+        // A few cells reached are kept sorted; past `FEW`, one mark per
+        // node by its place, so the walk stays linear in what it reaches.
+        let mut few = [0u32; FEW];
+        let mut sorted = 0;
         let mut order = Vec::new();
         let mut visit = |order: &mut Vec<u32>, y: u32| -> Result<(), Error> {
             if ancestors.contains(&y) {
                 return Ok(());
             }
+            if sorted <= FEW {
+                let Err(at) = few[..sorted].binary_search(&y) else {
+                    return Ok(());
+                };
+                reserve(order, 1)?;
+                if sorted < FEW {
+                    few.copy_within(at..sorted, at + 1);
+                    few[at] = y;
+                    sorted += 1;
+                    order.push(y);
+                    return Ok(());
+                }
+                // Past `FEW`: mark every cell reached so far.
+                if marks.is_empty() {
+                    let words = self.tree.places().div_ceil(64);
+                    reserve(&mut marks, words)?;
+                    marks.resize(words, 0);
+                }
+                for &x in order.iter() {
+                    let at = self.tree.place(x);
+                    marks[at / 64] |= 1 << (at % 64);
+                }
+                sorted = FEW + 1;
+            }
             let at = self.tree.place(y);
             let (word, bit) = (at / 64, 1 << (at % 64));
-            if seen[word] & bit == 0 {
+            if marks[word] & bit == 0 {
                 reserve(order, 1)?;
-                seen[word] |= bit;
+                marks[word] |= bit;
                 order.push(y);
             }
             Ok(())
@@ -1447,9 +1475,11 @@ impl<'g, 't, S: Shape<'t>> Flows<'g, S> {
             i += 1;
         }
         // Cleared for the next walk, at the cost of this one.
-        for &y in &order {
-            let at = self.tree.place(y);
-            seen[at / 64] &= !(1 << (at % 64));
+        if order.len() > FEW {
+            for &y in &order {
+                let at = self.tree.place(y);
+                marks[at / 64] &= !(1 << (at % 64));
+            }
         }
         Ok(order)
     }

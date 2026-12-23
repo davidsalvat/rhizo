@@ -1577,9 +1577,12 @@ proptest! {
         steps in prop::collection::vec(arb_op(), 1..60),
     ) {
         let mut w = world_state();
-        // Past 64 places, so the walk's marks take more than one word.
-        for id in 1_000_000..1_000_080 {
-            w.tree.add_root(id, spec(limits(MIB, 0)), 0).unwrap();
+        // A root with 80 children: its walk passes the sorted array's
+        // room into marks, and the places pass 64, the marks' first word.
+        w.tree.add_root(1_000_000, spec(limits(64 * MIB, 80)), 0).unwrap();
+        for id in 1_000_001..=1_000_080 {
+            let s = spec(limits(MIB / 2, 0));
+            w.tree.add_child(id, 1_000_000, s, Actor::Host, &none).unwrap();
         }
         for op in &steps {
             let _ = apply(&mut w, op);
