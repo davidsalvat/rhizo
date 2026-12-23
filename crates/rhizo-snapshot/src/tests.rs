@@ -620,11 +620,11 @@ impl Frames for Fragmented {
     fn free(&mut self, phys: u64, size: PageSize) {
         self.0.free(phys, size);
     }
-    fn share(&mut self, phys: u64) {
-        self.0.share(phys);
+    fn share(&mut self, phys: u64, size: PageSize) {
+        self.0.share(phys, size);
     }
-    fn is_shared(&self, phys: u64) -> bool {
-        self.0.is_shared(phys)
+    fn is_shared(&self, phys: u64, size: PageSize) -> bool {
+        self.0.is_shared(phys, size)
     }
 }
 
@@ -1203,7 +1203,7 @@ fn frames_stay_in_the_domain<F: EntryFormat>() {
     assert_eq!(snap.domain(), 5);
     assert_eq!(snap.shared_bytes(), 2 * 0x1000 + (2 << 20), "all shared");
     let (exported, tree) = (snap.export(&mem, crc32c), snap.tree());
-    snap.move_to(9, &mem, &mut |phys| phys == code);
+    snap.move_to(9, &mem, &mut |phys, _| phys == code);
     assert_eq!(snap.domain(), 9);
     assert_eq!(snap.tree(), tree, "its tree section found again");
     assert_eq!(snap.shared_bytes(), 0x1000, "only the kept frame");
@@ -1248,7 +1248,7 @@ fn frames_stay_in_the_domain<F: EntryFormat>() {
     // From bytes: no domain and no frame, and nothing to move.
     let mut loaded = Snapshot::from_bytes(exported, Machine::Aarch64, crc32c).unwrap();
     assert!(loaded.domain() == 0 && !loaded.refers());
-    loaded.move_to(3, &mem, &mut |_| unreachable!("no frame"));
+    loaded.move_to(3, &mem, &mut |_, _| unreachable!("no frame"));
     assert_eq!((loaded.domain(), loaded.shared_bytes()), (3, 0));
     for pt in [pt, tpt] {
         space::destroy(pt, &mut mem, &mut frames);

@@ -390,8 +390,8 @@ impl Frames for Ranges {
         None
     }
     fn free(&mut self, _: u64, _: PageSize) {}
-    fn share(&mut self, _: u64) {}
-    fn is_shared(&self, _: u64) -> bool {
+    fn share(&mut self, _: u64, _: PageSize) {}
+    fn is_shared(&self, _: u64, _: PageSize) -> bool {
         false
     }
 }

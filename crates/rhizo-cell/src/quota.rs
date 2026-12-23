@@ -297,25 +297,25 @@ impl<A: Frames> Frames for Metered<'_, A> {
         }
     }
 
-    #[inline(always)]
-    fn share(&mut self, phys: u64) {
-        self.frames.share(phys);
+    fn free_run(&mut self, phys: u64, count: u64) {
+        let counted = self.frames.release_run(phys, count);
+        self.meter
+            .set_used(self.meter.used().saturating_sub(counted));
     }
 
     #[inline(always)]
-    fn is_shared(&self, phys: u64) -> bool {
-        self.frames.is_shared(phys)
-    }
-
-    /// Not counted: the page's frames stay the same (design D1 of
-    /// `cow-small-pages`).
-    fn split(&mut self, phys: u64, more: u64) -> bool {
-        self.frames.split(phys, more)
+    fn share(&mut self, phys: u64, size: PageSize) {
+        self.frames.share(phys, size);
     }
 
     #[inline(always)]
-    fn is_shared_beyond(&self, phys: u64, alone: impl FnOnce(u64) -> bool) -> bool {
-        self.frames.is_shared_beyond(phys, alone)
+    fn is_shared(&self, phys: u64, size: PageSize) -> bool {
+        self.frames.is_shared(phys, size)
+    }
+
+    /// Not counted: the page's frames stay the same.
+    fn split(&mut self, phys: u64) -> bool {
+        self.frames.split(phys)
     }
 
     fn adopt(&mut self, _phys: u64, size: PageSize) -> bool {
@@ -362,12 +362,12 @@ mod tests {
         let kept = m.frames.alloc().expect("the kernel's");
         m.frames.kept.push(kept);
         for _ in 0..3 {
-            m.share(kept); // mapped by the cell
+            m.share(kept, PageSize::Small); // mapped by the cell
             m.free(kept, PageSize::Small); // and unmapped
         }
         assert_eq!(used.used(), 1, "only its own frame is counted");
         let shared = m.alloc().expect("within quota");
-        m.share(shared); // a fork's copy holds it too
+        m.share(shared, PageSize::Small); // a fork's copy holds it too
         m.free(shared, PageSize::Small);
         assert_eq!(used.used(), 1, "a shared frame of its own credits");
         m.free(own, PageSize::Small);

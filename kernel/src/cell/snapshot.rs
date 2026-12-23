@@ -762,10 +762,10 @@ impl Host {
         // Frames it alone holds are no domain's but its own (design D6 of
         // `incremental-suspend`): kept, not copied.
         let mut public = self.public_frames();
-        let mut keep = |phys| !KernelFrames.is_shared(phys) || public(phys);
+        let mut keep = |phys, size| !KernelFrames.is_shared(phys, size) || public(phys);
         let copied: u64 = (0..snapshot.pages())
             .map(|i| snapshot.page(i))
-            .filter(|p| matches!(p.data, Data::Frame(phys) if !keep(phys)))
+            .filter(|p| matches!(p.data, Data::Frame(phys) if !keep(phys, p.size)))
             .map(|p| p.size.bytes())
             .sum();
         let aside = self.aside(snapshot.origin()) * FRAME_SIZE;
