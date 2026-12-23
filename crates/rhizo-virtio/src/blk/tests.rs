@@ -40,6 +40,8 @@ struct Disk {
     prompt: bool,
     /// The status of every answer.
     answer: u8,
+    /// Bytes missing at the end of every read.
+    short: u32,
 }
 
 impl Disk {
@@ -64,6 +66,7 @@ impl Disk {
             served: Vec::new(),
             prompt: true,
             answer: S_OK,
+            short: 0,
         }
     }
 
@@ -122,7 +125,9 @@ impl Disk {
                 match kind {
                     T_IN => {
                         assert_eq!(flags, DESC_F_WRITE);
-                        self.mem.write_bytes(addr, &self.data[range]);
+                        let len = len - self.short;
+                        let data = &self.data[range][..len as usize];
+                        self.mem.write_bytes(addr, data);
                         written += len;
                     }
                     T_OUT => {
@@ -354,7 +359,7 @@ fn run(blk: &mut Driver, op: Op<'_>) -> (bool, Vec<u8>) {
     let done = blk.poll().expect("answered at once");
     assert_eq!(done.tag, tag);
     let blocks = match op {
-        Op::Read { blocks, .. } => blocks,
+        Op::Read { blocks, .. } if done.ok => blocks,
         _ => 0,
     };
     let mut data = Vec::new();
@@ -542,8 +547,9 @@ fn blk_a_device_that_never_answers_is_lost_without_a_wait() {
 
 #[test]
 fn blk_a_device_that_answers_what_nobody_asked_is_lost() {
-    // No request's head, a request not in flight, and an unknown number.
-    for id in [1, 3 * CHAIN as u32, 63, u32::MAX] {
+    // No request's head, a request not in flight, unknown numbers, and one
+    // that is the request's but for its high bits.
+    for id in [1, 3 * CHAIN as u32, 63, u32::MAX, 1 << 16, 64] {
         let (mut blk, d) = disk();
         d.borrow_mut().prompt = false;
         let tag = blk.submit(Op::Flush).unwrap();
@@ -552,6 +558,45 @@ fn blk_a_device_that_answers_what_nobody_asked_is_lost() {
         assert_eq!((done.tag, done.ok), (tag, false), "id {id}");
         assert_eq!(blk.submit(Op::Flush), Err(Refused::Lost));
     }
+}
+
+/// The buffer still holds what the request before read.
+#[test]
+fn blk_a_read_that_writes_less_than_asked_fails() {
+    let (mut blk, d) = disk();
+    let read = Op::Read {
+        block: 0,
+        blocks: 2,
+    };
+    assert!(run(&mut blk, read).0);
+    for short in [1, 512, BLOCK as u32, 2 * BLOCK as u32] {
+        d.borrow_mut().short = short;
+        assert!(!run(&mut blk, read).0, "{short} bytes missing");
+    }
+    d.borrow_mut().short = 0;
+    assert!(run(&mut blk, read).0, "the disk goes on");
+}
+
+#[test]
+fn blk_only_what_a_read_asked_for_can_be_copied() {
+    let copy = |op, answer, index| {
+        let (mut blk, d) = disk();
+        d.borrow_mut().answer = answer;
+        blk.submit(op).unwrap();
+        let done = blk.poll().unwrap();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            done.block(index, &mut [0; BLOCK]);
+        }))
+        .is_ok()
+    };
+    let read = Op::Read {
+        block: 0,
+        blocks: 2,
+    };
+    assert!(copy(read, S_OK, 1));
+    assert!(!copy(read, S_OK, 2));
+    assert!(!copy(read, 1, 0), "a read that failed");
+    assert!(!copy(Op::Flush, S_OK, 0));
 }
 
 proptest! {
@@ -594,7 +639,9 @@ proptest! {
                     if let Some(done) = blk.poll() {
                         prop_assert!(flying[done.tag], "handed over twice");
                         flying[done.tag] = false;
-                        done.block(0, &mut [0; BLOCK]);
+                        if done.ok {
+                            done.block(0, &mut [0; BLOCK]);
+                        }
                     }
                 }
             }
