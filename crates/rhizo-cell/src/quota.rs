@@ -382,8 +382,9 @@ impl Meter {
     }
 
     /// Restores a page with `restore`, which takes its frames from those
-    /// [expected](Self::expect): the count stays as it is, and the limit
-    /// refuses none.
+    /// [expected](Self::expect), and the limit refuses none: the count stays
+    /// as it is, or grows once none is expected (a page others shared then
+    /// and no longer do).
     pub fn restoring<R>(&self, restore: impl FnOnce() -> R) -> R {
         let was = self.used();
         self.restoring.set(true);
@@ -677,7 +678,8 @@ impl<A: Frames> Frames for Metered<'_, A> {
     fn adopt(&mut self, _phys: u64, size: PageSize) -> bool {
         let count = size.bytes() / FRAME_SIZE;
         let used = self.meter.used() + count;
-        let fits = used <= self.meter.cap.get() || count <= self.meter.ahead.get();
+        // One being restored is the cell's already, whatever the limit.
+        let fits = used <= self.meter.cap.get() || self.meter.restoring.get();
         if fits {
             self.meter.set_used(used);
         }
@@ -909,7 +911,11 @@ mod tests {
         m.free(page, PageSize::Small);
         used.credit(2 * FRAME_SIZE);
         assert_eq!((used.counted(), RESERVE.frames()), (7, 1));
-        assert!(m.alloc().is_some(), "room again");
+        let page = m.alloc().expect("room again");
+        // A page given back is the cell's too, expected or not.
+        assert!(!m.adopt(page, PageSize::Small), "full");
+        assert!(used.restoring(|| m.adopt(page, PageSize::Small)));
+        assert_eq!((used.counted(), RESERVE.frames()), (9, 0));
     }
 
     #[test]

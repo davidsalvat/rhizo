@@ -163,9 +163,6 @@ impl Lazy {
     #[cold]
     #[inline(never)]
     fn restore_counted(&mut self, pt: &PageTable<Format>, meter: &Meter, addr: u64) -> bool {
-        if meter.counted() == meter.used() {
-            meter.expect(self.needs()); // its limit came after its resume
-        }
         let done = meter.restoring(|| self.restore(pt, &mut cell_frames(meter), addr));
         if self.left == 0 {
             meter.expect(0);
@@ -239,8 +236,9 @@ impl Lazy {
     /// Drops pending pages inside `addr..addr + len` (the cell unmapped
     /// them), which `meter` counts no longer.
     pub(super) fn unmapped(&mut self, meter: &Meter, addr: u64, len: u64) {
+        let left = self.left;
         self.discard(addr, len);
-        if meter.limit() < Quota::NONE.frames() {
+        if self.left != left && meter.limit() < Quota::NONE.frames() {
             meter.expect(self.needs());
         }
     }

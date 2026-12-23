@@ -680,6 +680,14 @@ impl Host {
         self.with_live(id, |live| {
             apply(&mut live.cell);
             let q = live.cell.quota;
+            let limited = |frames: u64| frames < Quota::NONE.frames();
+            if let Some(lazy) = &live.demand.lazy
+                && limited(q.frames()) != limited(live.frames.limit())
+            {
+                // Its first limit counts the pages not restored yet.
+                let ahead = if limited(q.frames()) { lazy.needs() } else { 0 };
+                live.frames.expect(ahead);
+            }
             live.frames.set_limit(q.frames());
             live.fs.set_limits(q.files() as usize, q.sockets as usize);
             if has_policies() {

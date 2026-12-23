@@ -48,6 +48,7 @@
 #![no_std]
 #![no_main]
 
+use core::ffi::CStr;
 use rhizo_cells::{arg, check, nr, number, print, sleep_ns, syscall, yield_now};
 
 const ENOMEM: isize = -12;
@@ -102,9 +103,9 @@ fn fill(fd: usize) -> isize {
     }
 }
 
-/// Waits until the host gives the cell a file `/go`.
-fn wait_for_go() {
-    let path = c"/go".as_ptr() as usize;
+/// Waits until the host gives the cell the file `path`.
+fn wait_for(path: &CStr) {
+    let path = path.as_ptr() as usize;
     loop {
         let fd = syscall(nr::OPENAT, [AT_FDCWD, path, 0, 0, 0, 0]);
         if fd >= 0 {
@@ -208,7 +209,7 @@ fn copies(times: usize, unmap: bool) -> usize {
         }
         if made == 0 && arg(2) == Some(b"wait") {
             print(b"mapped\n");
-            wait_for_go();
+            wait_for(c"/go");
         }
         touch(p as usize, CHUNK.len());
         if unmap {
@@ -336,10 +337,10 @@ fn main() -> i32 {
     }
     if arg(1) == Some(b"closes") {
         closes();
-        wait_for_go();
+        wait_for(c"/go");
     }
     if arg(1) == Some(b"wait") {
-        wait_for_go();
+        wait_for(c"/go");
     }
     if arg(1) == Some(b"pipes") {
         return hold(b"pipes", pipes());
@@ -366,8 +367,14 @@ fn main() -> i32 {
         touch(p as usize, 2 * HALF);
         fill(fd);
         print(b"full\n");
-        wait_for_go();
+        wait_for(c"/go");
         say(b"more", fill(fd) as usize >> 10);
+        if arg(2) == Some(b"touch") {
+            print(b"\n");
+            wait_for(c"/touch");
+            touch(p as usize, 2 * HALF);
+            return hold(b"more", fill(fd) as usize >> 10);
+        }
         let half = [p as usize + HALF, HALF, 0, 0, 0, 0];
         check(syscall(nr::MUNMAP, half) == 0, "munmap");
         let anew = [p as usize, HALF, 3, 0x32, usize::MAX, 0];

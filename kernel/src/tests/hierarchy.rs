@@ -14,6 +14,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(files_count_in_the_memory_limit),
     ktest_case!(a_reserved_root_keeps_its_memory),
     ktest_case!(files_count_after_a_resume),
+    ktest_case!(pages_no_longer_shared_count_as_they_come_back),
     ktest_case!(memory_lowered_while_suspended_holds),
     ktest_case!(memory_raised_while_suspended_holds),
     ktest_case!(sockets_limited_while_suspended_hold),
@@ -406,6 +407,8 @@ fn files_count_after_a_resume() {
                 .resume(snapshot, mode, true, false)
                 .unwrap_or_else(|_| panic!("not resumed"));
             assert!(host.set_quota(hog, quota(8)));
+            let count = host.counted_frames(hog).expect("live");
+            assert!(count.abs_diff(last) <= 2, "{count}, not {last}");
         }
         assert!(host.write_file(hog, b"/go", b""));
         while host.finished(hog).is_none()
@@ -428,6 +431,46 @@ fn files_count_after_a_resume() {
         );
         assert!(host.counted_frames(hog) <= Some(8 * MIB / FRAME_SIZE));
     }
+}
+
+/// Spec `cell-hierarchy`, "The other holder ends": pages a cell shares with
+/// a copy of it are not counted at its resume; once the copy is gone, those
+/// that come back are, even past its limit.
+fn pages_no_longer_shared_count_as_they_come_back() {
+    let mut host = Host::new();
+    let hog = spawn(&mut host, "hog", &[b"again", b"touch"]);
+    assert!(host.set_quota(hog, quota(8)));
+    while host.output(hog) != Some(b"full\n") {
+        host.step();
+    }
+    let full = host.counted_frames(hog).expect("live");
+    let copy = host.fork(hog, 1).expect("a copy")[0];
+    let snapshot = host.suspend(hog).expect("suspended");
+    let hog = host
+        .resume(snapshot, Resume::Lazy, true, false)
+        .unwrap_or_else(|_| panic!("not resumed"));
+    let mut goes_on = |file: &[u8], lines| {
+        assert!(host.write_file(hog, file, b""));
+        host.run(|h| {
+            let said = |o: &[u8]| o.iter().filter(|&&b| b == b'\n').count() >= lines;
+            h.finished(hog).is_some() || h.output(hog).is_some_and(said)
+        });
+        let ending = host.finished(hog).map(|f| f.ending);
+        assert_eq!(ending, None, "still live after {file:?}");
+        if lines == 1 {
+            assert!(host.kill(copy));
+        }
+        host.counted_frames(hog).expect("live")
+    };
+    let filled = goes_on(b"/go", 1);
+    assert!(filled <= 8 * MIB / FRAME_SIZE, "{filled}");
+    let touched = goes_on(b"/touch", 3);
+    assert!(
+        touched >= filled + 4 * MIB / FRAME_SIZE,
+        "{full} {filled} {touched}"
+    );
+    let output = host.output(hog).expect("live");
+    assert!(output.ends_with(b"more 0\nexhausted\n"), "no more room");
 }
 
 /// Suspends `cell`, has the host change its limits, and resumes it.
