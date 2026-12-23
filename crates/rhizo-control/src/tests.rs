@@ -2785,3 +2785,27 @@ fn limits_budgets_are_checked() {
         assert_eq!(Request::decode(&cut), Err(Error::Malformed), "{len}");
     }
 }
+
+/// A detail longer than a record goes on in the next, no rule cut in two
+/// (change `wider-deny-floor`).
+#[test]
+fn a_long_floor_is_audited_whole() {
+    use crate::audit::{DETAIL_MAX, pieces};
+    let rules: Vec<String> = (0..64)
+        .map(|i| format!("any:203.0.{i}.113/32:0-65535"))
+        .collect();
+    let detail = format!("carved out nothing, deny {}", rules.join(","));
+    let got: Vec<&[u8]> = pieces(detail.as_bytes()).collect();
+    assert!(got.iter().all(|p| p.len() <= DETAIL_MAX));
+    assert_eq!(got.concat(), detail.as_bytes());
+    for rule in &rules {
+        let whole = |p: &&[u8]| p.windows(rule.len()).any(|w| w == rule.as_bytes());
+        assert_eq!(got.iter().filter(|p| whole(p)).count(), 1, "{rule}");
+    }
+    assert_eq!(pieces(b"").collect::<Vec<_>>(), [b""]);
+    let solid = [b'x'; 2 * DETAIL_MAX + 1];
+    assert_eq!(
+        pieces(&solid).map(<[u8]>::len).collect::<Vec<_>>(),
+        [200, 200, 1]
+    );
+}
