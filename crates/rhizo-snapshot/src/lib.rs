@@ -197,6 +197,9 @@ pub enum FormatError {
     /// It has base page records, and no module with the base digest it
     /// names is loaded (version 16, design D4 of `add-cell-modules`).
     NoBase,
+    /// The kernel has no room to decode it (its files are copied as they
+    /// are checked): the kernel's refusal, never [`Snapshot::from_bytes`]'s.
+    NoMemory,
 }
 
 /// The plain state of a suspended cell besides its memory and threads.
@@ -451,8 +454,9 @@ impl Snapshot {
         let (pages, threads) = (refers.len(), cell.threads.len());
         let ranges = wx.ranges();
         let data_start = HEADER + STATE + threads * THREAD + ranges.len() * RANGE + pages * RECORD;
-        let mut encoded = Vec::new();
-        files.encode(&mut encoded);
+        // Encoded in place below: a vector of its own would grow to twice
+        // the files, then be copied (a cell's files reach 256 MiB).
+        let files_len = files.encoded_len();
         let mut records = Vec::new();
         rhizo_net::encode_records(sockets, &mut records);
         let mut held = Vec::new();
@@ -490,9 +494,9 @@ impl Snapshot {
         // cost a scenario of 45 cells 400 KiB (`laptop.memory_bytes`). The
         // room is capacity only, never zeroed.
         let data_end = data_start + data_len;
-        let len = data_end + 16 + encoded.len() + records.len() + held.len() + tree.len();
+        let len = data_end + 16 + files_len + records.len() + held.len() + tree.len();
         let mut b = Vec::with_capacity(len - tree.len() + tree.len().max(tree::ROOM));
-        b.resize(len, 0u8);
+        b.resize(data_end + 8, 0u8);
         let mut rec = 0;
         let mut put = |bytes: &[u8]| {
             b[rec..rec + bytes.len()].copy_from_slice(bytes);
@@ -551,15 +555,16 @@ impl Snapshot {
             rec += RECORD;
             i += 1;
         });
-        let mut tail = data_end;
-        for part in [&encoded, &records] {
-            b[tail..tail + 8].copy_from_slice(&(part.len() as u64).to_le_bytes());
-            b[tail + 8..tail + 8 + part.len()].copy_from_slice(part);
-            tail += 8 + part.len();
-        }
-        b[tail..tail + held.len()].copy_from_slice(&held);
-        tail += held.len();
-        b[tail..].copy_from_slice(&tree); // with its length
+        // The rest is appended within the capacity: never a reallocation.
+        b[data_end..].copy_from_slice(&(files_len as u64).to_le_bytes());
+        files.encode(&mut b);
+        debug_assert_eq!(b.len(), data_end + 8 + files_len);
+        b.extend_from_slice(&(records.len() as u64).to_le_bytes());
+        b.extend_from_slice(&records);
+        b.extend_from_slice(&held);
+        let tail = b.len();
+        b.extend_from_slice(&tree); // with its length
+        debug_assert_eq!(b.len(), len);
         Self {
             bytes: b,
             frames: refers.iter().filter(|&&r| r).count(),
@@ -1054,7 +1059,18 @@ impl Snapshot {
         if self.thread_count() == 0 {
             return Err(FormatError::BadThread { index: 0 });
         }
-        let mut tids = Vec::with_capacity(self.thread_count());
+        // The first thread whose identifier an earlier one has, found by
+        // sorting: comparing every pair is quadratic in a count only the
+        // file's size bounds.
+        let tid_of = |index: usize| u64_at(&self.bytes, HEADER + STATE + index * THREAD);
+        let mut by_tid: Vec<(u64, usize)> =
+            (0..self.thread_count()).map(|i| (tid_of(i), i)).collect();
+        by_tid.sort_unstable();
+        let repeated = by_tid
+            .windows(2)
+            .filter(|w| w[0].0 == w[1].0)
+            .map(|w| w[1].1)
+            .min();
         for index in 0..self.thread_count() {
             let w = |i: usize| u64_at(&self.bytes, HEADER + STATE + index * THREAD + i * 8);
             let (tid, kind, addr, bitset, time) = (w(0), w(2), w(3), w(4), w(5));
@@ -1069,7 +1085,11 @@ impl Snapshot {
                 }
                 _ => false,
             };
-            if !wait_ok || tid == 0 || tid >= next_tid || next_tid > 1 << 31 || tids.contains(&tid)
+            if !wait_ok
+                || tid == 0
+                || tid >= next_tid
+                || next_tid > 1 << 31
+                || repeated == Some(index)
             {
                 return Err(FormatError::BadThread { index });
             }
@@ -1083,7 +1103,6 @@ impl Snapshot {
             if pc >= USER_END || x86 && (tls >= USER_END || mxcsr >> 16 != 0) {
                 return Err(FormatError::BadState);
             }
-            tids.push(tid);
         }
         Ok(())
     }
@@ -1273,11 +1292,12 @@ impl Snapshot {
         let after = self.tree - sockets;
         let rest = self.bytes.split_off(sockets);
         self.bytes.truncate(at);
-        let mut files = Vec::new();
-        fs.encode(&mut files);
-        self.bytes
-            .extend_from_slice(&(files.len() as u64).to_le_bytes());
-        self.bytes.extend_from_slice(&files);
+        // Encoded in place, with exactly the room it takes: growing by
+        // doubling would hold the files several times.
+        let files = fs.encoded_len();
+        self.bytes.reserve_exact(8 + files + rest.len());
+        self.bytes.extend_from_slice(&(files as u64).to_le_bytes());
+        fs.encode(&mut self.bytes);
         self.tree = self.bytes.len() + after;
         self.bytes.extend_from_slice(&rest);
         self.plain_files = false;
@@ -1805,6 +1825,8 @@ fn from_17(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
     }
     let len = u64_at(bytes, at) + tree::CPU as u64;
     bytes[at..at + 8].copy_from_slice(&len.to_le_bytes());
+    // Exactly: growing by doubling would hold a large file three times.
+    bytes.reserve_exact(tree::CPU);
     bytes.resize(bytes.len() + tree::CPU, 0);
     Ok(())
 }
@@ -1823,6 +1845,9 @@ fn from_18(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
     let len = u64_at(bytes, at) + tree::IDS as u64;
     bytes[at..at + 8].copy_from_slice(&len.to_le_bytes());
     let cpu = bytes.len() - tree::CPU;
+    // Exactly, the checksum `upgrade` appends included: growing by
+    // doubling would hold a large file three times.
+    bytes.reserve_exact(tree::IDS + CHECKSUM);
     bytes.splice(cpu..cpu, [0; tree::IDS]);
     Ok(())
 }

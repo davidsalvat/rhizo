@@ -15,6 +15,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(copy_pid_differs),
     ktest_case!(loads_of_a_copied_template_see_new_generations),
     ktest_case!(tainted_template_not_published),
+    ktest_case!(copies_of_a_crowd_short_of_memory_fail),
 ];
 
 /// Spawns `forkme` and runs it until it is ready to be forked.
@@ -339,4 +340,49 @@ fn loads_of_a_copied_template_see_new_generations() {
         })
         .collect();
     assert_ne!(seen[0], seen[1], "two loads alike");
+}
+
+/// Runs `f` with every free frame taken but `keep`, the kernel's reserve
+/// too, then gives them back.
+pub(super) fn short_of_frames<T>(keep: usize, f: impl FnOnce() -> T) -> T {
+    // The frames taken are listed in themselves: the heap stays as it is.
+    let mut taken = u64::MAX;
+    while let Some(frame) = memory::with_frames(|f| f.alloc()).flatten() {
+        DirectMap.write_u64(frame, taken);
+        taken = frame;
+    }
+    let mut give = |n: usize| {
+        for _ in 0..n {
+            if taken == u64::MAX {
+                break;
+            }
+            let next = DirectMap.read_u64(taken);
+            memory::with_frames(|f| f.free_contiguous(taken, 1));
+            taken = next;
+        }
+    };
+    give(keep);
+    let out = f();
+    give(usize::MAX);
+    out
+}
+
+/// A cell of 4,000 threads copied while the kernel could not hold another
+/// table of them (3.4 MiB; 1 MiB free): its fork and a spawn from it as a template
+/// fail as they do for lack of frames, instead of ending the kernel, and
+/// leave nothing behind.
+fn copies_of_a_crowd_short_of_memory_fail() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let id = spawn(&mut host, "threads", &[b"crowd"]);
+    while host.output(id) != Some(b"crowd\n") {
+        host.step();
+    }
+    let forked = short_of_frames(256, || host.fork(id, 1));
+    assert_eq!(forked, None, "no copy without room for its threads");
+    assert!(host.freeze(id), "a template");
+    let spawned = short_of_frames(256, || host.spawn_from_template(id, false, false));
+    assert_eq!(spawned, None, "no copy without room for its threads");
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame back");
 }

@@ -20,6 +20,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_tracked_save_marks_pages_clean),
     ktest_case!(untracked_cells_have_no_clean_pages),
     ktest_case!(a_tracked_cell_short_of_frames_suspends),
+    ktest_case!(large_files_suspend_with_one_copy_of_room),
+    ktest_case!(a_file_with_no_room_to_decode_is_refused),
 ];
 
 /// `snapshot` as a file read back: its pages held as bytes, restored lazily
@@ -523,6 +525,58 @@ fn a_tracked_cell_short_of_frames_suspends() {
         .expect("resume");
     host.run(|_| false);
     assert_eq!(ended(&host, id), (Ending::Exit(0), "checked\n".into()));
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame back");
+}
+
+/// An idle cell holding an 8 MiB file, and the kernel's frames that cells
+/// may not take: their reserve, which the kernel heap draws on.
+fn idle_with_large_file(host: &mut Host) -> (u32, u64) {
+    let id = spawn(host, "idle", &[]);
+    while host.output(id) != Some(b"idle\n") {
+        host.step();
+    }
+    assert!(host.write_file(id, b"/big", &alloc::vec![7; 8 << 20]));
+    (id, memory::with_frames(|f| memory::kept_frames(f)).unwrap())
+}
+
+/// Suspending copies a cell's files into its snapshot once, encoded in
+/// place: with room for one copy (12 MiB above the kernel's reserve), a
+/// cell holding an 8 MiB file suspends, where encoding it apart (growing
+/// to twice its size) and copying it ended the kernel; then it resumes
+/// with its file.
+fn large_files_suspend_with_one_copy_of_room() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let (id, kept) = idle_with_large_file(&mut host);
+    let room = kept as usize + (12 << 20) / FRAME_SIZE as usize;
+    let snapshot = short_of_frames(room, || host.suspend(id));
+    let snapshot = snapshot.expect("suspended: room for one copy of its files");
+    let id = host
+        .resume(snapshot, Resume::Eager, true, false)
+        .expect("resume");
+    let big = host.read_file(id, b"/big").expect("live").expect("kept");
+    assert!(big.len() == 8 << 20 && big.iter().all(|&b| b == 7));
+    drop(big);
+    assert!(host.kill(id));
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame back");
+}
+
+/// A file whose files the kernel has no room to decode (they are copied
+/// as they are checked) is refused `NoMemory`, where decoding it ended the
+/// kernel; with room, it reads.
+fn a_file_with_no_room_to_decode_is_refused() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let (id, _) = idle_with_large_file(&mut host);
+    let snapshot = host.suspend(id).expect("live");
+    let bytes = snapshot.export(&DirectMap, arch::mem::crc32c);
+    drop(snapshot);
+    let copy = bytes.clone();
+    let read = short_of_frames(512, || host.read_snapshot(copy).err());
+    assert_eq!(read, Some(FormatError::NoMemory));
+    assert!(host.read_snapshot(bytes).is_ok(), "with room");
     drop(host);
     assert_eq!(memory_balance(), before, "every frame back");
 }

@@ -601,6 +601,7 @@ fn live_view_in_forks() {
     assert_eq!(back.kind(fd), Err(Error::Io));
     bytes.clear();
     owner.encode(&mut bytes);
+    assert_eq!(owner.encoded_len(), bytes.len(), "with the volume it owns");
     Fs::decode(&bytes).expect("consistent");
 }
 
