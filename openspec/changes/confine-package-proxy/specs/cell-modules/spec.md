@@ -4,21 +4,24 @@
 The package proxy SHALL run in a process of its own that, before it reads
 from a builder or an index, gives up every file but its cache, every other
 program and process, its terminal, and every way to open a connection. It
-SHALL end when the process that started it ends. It SHALL NOT hold or
-be able to open the control socket, the audit log or the operator's keys. On a
-host that cannot keep it from the operator's files the build SHALL fail unless
-the operator accepts that by name; the rest SHALL hold even then, and the
-output and the audit log SHALL say so.
+SHALL NOT hold or be able to open the control socket, the audit log or the
+operator's keys, and SHALL end when the process that started it ends.
 
 #### Scenario: The proxy tries what it does not need
-- **WHEN** code inside the proxy's process opens the operator's home, makes a file there readable to others, connects to the control socket or to another host, sends a datagram, or starts a program
+- **WHEN** code inside the proxy's process opens the operator's home, makes a file there readable to others, connects to the control socket or to another host, sends a datagram, signals its parent or starts a program
 - **THEN** each is refused, and serving a pinned file still works
 
 #### Scenario: The process that started it is killed
 - **WHEN** `rhizo module build` is killed while its proxy serves a file
 - **THEN** the proxy's process ends too
 
-#### Scenario: A host that cannot confine its files
+### Requirement: Hosts that cannot confine the proxy's files
+On a host that cannot keep the package proxy from the operator's files a
+build SHALL fail, unless the operator accepts that with an option named for
+it. The rest of the confinement SHALL hold even then, and the output and the
+audit log SHALL say that the option was given.
+
+#### Scenario: A host without the file rules
 - **WHEN** `rhizo module build` runs on a kernel without the file rules it needs
 - **THEN** it fails before the builder starts, naming what is missing and the option that accepts it
 
