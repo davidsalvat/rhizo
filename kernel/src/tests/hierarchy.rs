@@ -791,18 +791,22 @@ fn a_list_goes_in_small_parts_when_memory_is_short() {
     };
     const CELLS: u32 = 5000;
     let full = part(CELLS, 0).map(|(body, _)| count(&body)).unwrap();
-    let mut held: Vec<Vec<u8>> = Vec::with_capacity(4096);
+    // Each block holds the one before, as no table has room for all the
+    // holes that earlier tests left.
+    struct Block(Vec<Block>);
+    let mut held: Vec<Block> = Vec::new();
     let spare: Vec<u8> = Vec::with_capacity(200 << 10);
     let mut seen = alloc::vec![0u8; CELLS as usize + 1];
     let mut size = 1 << 20;
     while size >= 64 {
         let mut more = Vec::new();
-        match held.len() < held.capacity() && more.try_reserve_exact(size).is_ok() {
-            true => held.push(more),
-            false => size /= 2,
+        if more.try_reserve_exact(size / size_of::<Block>()).is_ok() {
+            more.push(Block(held));
+            held = more;
+        } else {
+            size /= 2;
         }
     }
-    assert!(held.len() < held.capacity(), "memory is not all held");
     let refused = part(3, 0).map(|_| ());
     let names = Names::new(1..1000).map(|_| ());
     // With 200 KiB: three rows, then the long list, in more parts.
@@ -830,7 +834,10 @@ fn a_list_goes_in_small_parts_when_memory_is_short() {
             Err(e) => break Err(e),
         }
     };
-    drop(held);
+    // One by one: dropped whole, each block would drop the next inside.
+    while let Some(Block(before)) = held.pop() {
+        held = before;
+    }
     assert_eq!(refused, Err(Error::NoMemory));
     assert_eq!(names, Err(Error::NoMemory));
     assert_eq!(three, Ok(3));
