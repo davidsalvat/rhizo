@@ -1,0 +1,66 @@
+## MODIFIED Requirements
+
+### Requirement: Quotas are cell state
+A cell's quotas SHALL travel with it: a fork and a copy of a template SHALL
+have the cell's quotas, and a resumed snapshot SHALL have the cell's quotas
+and the CPU time it had used. A fork and a copy SHALL have none of the
+cell's CPU time. A fork of a cell with a memory limit SHALL start with the
+memory the cell counts, as it maps the same pages. A copy of a template
+with a memory limit SHALL count the pages of the template it writes, not
+those it only shares.
+
+#### Scenario: Copies keep the quotas
+- **WHEN** a cell with descriptor and socket quotas is forked, frozen and copied, and suspended and resumed, and each copy opens until refused
+- **THEN** every copy stops at the same quotas as the cell
+
+#### Scenario: A copy of a template larger than its limit
+- **WHEN** a copy with a memory limit of 8 MiB of a template holding 24 MiB reads all of them and writes 4 MiB of them
+- **THEN** it runs, and counts at least the 4 MiB and less than 8 MiB
+
+## ADDED Requirements
+
+### Requirement: Memory set aside is free memory
+The kernel SHALL NOT set aside more memory for cells than is free. A page
+that a cell with a memory limit gives back while another cell maps it SHALL
+NOT add to what is set aside.
+
+#### Scenario: A page a copy still holds
+- **WHEN** a reserved root of 32 MiB unmaps 24 MiB that its fork still holds, next to a cell without a limit that took memory until refused
+- **THEN** another reserved root of 32 MiB still takes all of its 32 MiB
+
+#### Scenario: A cell that forks itself
+- **WHEN** a cell limited to 96 MiB takes 40 MiB, forks a child of itself with a limit of 48 MiB and unmaps the 40 MiB, and does so again as often as it is allowed
+- **THEN** its subtree never holds more than 96 MiB, and a reserved root of 32 MiB in another domain still takes all of its 32 MiB
+
+#### Scenario: Forks that ended
+- **WHEN** a reserved root of 32 MiB takes 24 MiB, is forked, unmaps them and its fork ends, ten times, and then a cell without a limit takes memory until refused
+- **THEN** the root still takes all of its 32 MiB
+
+#### Scenario: A cell that never forks
+- **WHEN** a cell with a memory limit writes and deletes files, and makes and closes pipes, many times its limit in all, next to a cell without a limit that took memory until refused
+- **THEN** none of its calls is refused for memory
+
+### Requirement: A fork holds what it inherits within its limit
+A cell's request for a copy of itself with a memory limit below what the
+cell counts SHALL be refused with `ENOMEM`, and SHALL make nothing.
+
+#### Scenario: A child too small
+- **WHEN** a cell limited to 64 MiB holding 24 MiB asks for a copy of itself limited to 4 MiB
+- **THEN** it is refused with `ENOMEM`, no cell is made and its budget is unchanged
+
+### Requirement: Writes to shared pages are set aside for
+A write by a cell with a memory limit to a page it shares since a fork
+SHALL succeed whatever memory other cells took, and SHALL NOT take memory
+set aside for a cell outside its family of forks.
+
+#### Scenario: A forked cell beside a full machine
+- **WHEN** a reserved root of 32 MiB holding 24 MiB is forked, a cell without a limit takes memory until refused, and the root and its fork each write every page of the 24 MiB
+- **THEN** every write succeeds, and another reserved root still takes all of its limit
+
+### Requirement: Resume within the memory set aside
+A suspended cell with a memory limit SHALL be resumed within what was set
+aside for it, whatever other cells took meanwhile.
+
+#### Scenario: Resumed beside a full machine
+- **WHEN** a reserved root of 32 MiB holding 24 MiB is suspended, and resumed lazily while a cell without a limit holds all the memory it could take
+- **THEN** it runs on with its memory, and another reserved root still takes all of its limit
