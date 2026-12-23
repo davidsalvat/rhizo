@@ -547,6 +547,26 @@ In a bundle a binding applies to every member that holds the label.
 - To let one copy write, the host revokes its grant and grants the volume
   again: a cell holds one grant on a volume.
 
+**As built (task 3.3c).**
+
+- The host attaches the volumes first, then loads. A refused volume refuses
+  the load: nothing of the cell is left, its file can be loaded again, and
+  the volumes no cell holds are detached. Refused: another identity, a last
+  durable commit before the one recorded, a label no cell recorded, a volume
+  not attached, and a grant the exposure check denies.
+- A volume is newer if it holds a change made after the commit recorded,
+  durable or not; its name is given with the loaded cell.
+- The cell writes only if the record's rights and the host both say so. The
+  files section also says whether the mount was writable, and for what each
+  descriptor was open; neither gives a right.
+- Nobody owns a volume on disk. A file that says its cell does is refused
+  where the volume would be mounted: a revoked owner keeps its files.
+- A file removed while open has no name in the volume: once the volume was
+  detached, its descriptor fails with `EIO`, alone.
+- A bundle is loaded whole or not at all. A volume goes to every member that
+  recorded its label.
+- A template loaded from bytes takes no volume.
+
 **Why copies only read.** Two copies of one agent believe they are the
 same process: same buffers, same open database, same position. Both
 writing one volume would corrupt what a single process would not, without
