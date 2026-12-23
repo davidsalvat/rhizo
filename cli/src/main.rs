@@ -25,6 +25,7 @@ mod serve;
 mod state;
 mod tree;
 mod unfinished;
+mod watch;
 
 use args::{Command, FileValue};
 use blake2::{Blake2b512, Digest};

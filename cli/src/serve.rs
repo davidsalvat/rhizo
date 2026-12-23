@@ -13,46 +13,27 @@
 use crate::args::Up;
 use crate::audit::Log;
 use crate::state::{Dir, Info};
-use rhizo_control::{Body, Decoder, Item, Message, PREVIOUS, Request, VERSION, encode_frame_as};
+use crate::watch::{Client, Out, Watches};
+use rhizo_control::{Decoder, Item, Message, PREVIOUS, VERSION};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use xtask::control::{Event, Vm, Writer};
 use xtask::vmm::Vmm;
 
-/// Where a reply goes back.
-struct Route {
-    client: Arc<Mutex<UnixStream>>,
-    /// The client's identifier for the request.
-    id: u32,
-    /// An `output` request, or a start that watches its cells (protocol
-    /// version 4): its route lasts until this many cells ended (for a
-    /// start, set by its reply).
-    ends: Option<usize>,
-}
-
-/// How many cells' ends a request streams: one for `output`, those of its
-/// reply for a watching `run` or `fork` (`None`: it streams nothing).
-fn streams(request: &Request) -> Option<usize> {
-    match request {
-        Request::Output(_) => Some(1),
-        Request::Run(run) if run.watch => Some(0),
-        Request::Fork { watch: true, .. } => Some(0),
-        Request::Scoped { request, .. } => streams(request),
-        _ => None,
-    }
-}
-
-#[derive(Default)]
+/// The clients and the routes of their requests (design D2 and D3 of
+/// `end-watches`).
 struct Relay {
-    routes: Mutex<HashMap<u32, Route>>,
-    next: AtomicU32,
+    watches: Mutex<Watches>,
+    clients: Mutex<HashMap<Client, Arc<Mutex<UnixStream>>>>,
+    next: AtomicU64,
+    kernel: Writer,
 }
 
 /// The VMM `up` asks for on the selected architecture.
@@ -116,15 +97,17 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
     }
     .write(dir)?;
     let relay = Arc::new(Relay {
-        next: AtomicU32::new(1),
-        ..Relay::default()
+        watches: Mutex::new(Watches::new(vm.protocol)),
+        clients: Mutex::new(HashMap::new()),
+        next: AtomicU64::new(1),
+        kernel: vm.writer(),
     });
     {
-        let (writer, relay) = (vm.writer(), Arc::clone(&relay));
+        let relay = Arc::clone(&relay);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (writer, relay) = (writer.clone(), Arc::clone(&relay));
-                thread::spawn(move || client(stream, &writer, &relay));
+                let relay = Arc::clone(&relay);
+                thread::spawn(move || relay.client(stream));
             }
         });
     }
@@ -156,103 +139,96 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
     Ok(())
 }
 
+/// Takes the lock, whether or not a thread panicked holding it.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Relay {
     /// Sends a kernel frame back to the client whose request it answers.
     fn back(&self, frame: &rhizo_control::Frame) {
-        let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(route) = routes.get_mut(&frame.id) else {
-            return;
-        };
-        let last = match (Message::decode(frame), &mut route.ends) {
-            (Ok(Message::Done { .. }), None) => true,
-            // A watching start: the cells it made are to end.
-            (Ok(Message::Done { body, .. }), Some(ends @ 0)) => {
-                *ends = match body {
-                    Body::Cell(_) => 1,
-                    Body::Cells(cells) => cells.len(),
-                    _ => 0,
-                };
-                *ends == 0
+        let out = lock(&self.watches).kernel(frame);
+        self.run(out);
+    }
+
+    /// Does what the relay's state returned: a client that cannot be
+    /// written to is gone.
+    fn run(&self, out: Vec<Out>) {
+        let (mut gone, mut missed) = (Vec::new(), Vec::new());
+        for o in out {
+            let (c, bytes, watch) = match o {
+                Out::Kernel(bytes) => {
+                    let _ = self.kernel.send(&bytes);
+                    continue;
+                }
+                Out::Client(c, bytes) => (c, bytes, None),
+                Out::Watch(c, route, bytes) => (c, bytes, Some(route)),
+            };
+            let written = !gone.contains(&c) && {
+                let stream = lock(&self.clients).get(&c).cloned();
+                stream.is_some_and(|s| lock(&s).write_all(&bytes).is_ok())
+            };
+            if !written {
+                if !gone.contains(&c) {
+                    gone.push(c);
+                }
+                if let Some(route) = watch {
+                    missed.push((route, bytes));
+                }
             }
-            (Ok(Message::Done { .. } | Message::Output { .. }), Some(_)) => false,
-            (Ok(Message::Ended { .. }), Some(ends)) => {
-                *ends = ends.saturating_sub(1);
-                *ends == 0
-            }
-            _ => true,
-        };
-        let sent = route
-            .client
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .write_all(&encode_frame_as(
-                frame.version,
-                frame.kind,
-                route.id,
-                &frame.payload,
-            ))
-            .is_ok();
-        if last || !sent {
-            routes.remove(&frame.id);
+        }
+        for &c in &gone {
+            self.gone(c);
+        }
+        let mut watches = lock(&self.watches);
+        for (route, bytes) in missed {
+            watches.missed(route, &bytes);
         }
     }
-}
 
-/// Relays one client's requests to the kernel.
-fn client(stream: UnixStream, vm: &Writer, relay: &Relay) {
-    let Ok(writer) = stream.try_clone() else {
-        return;
-    };
-    let writer = Arc::new(Mutex::new(writer));
-    let mut reader = stream;
-    let mut decoder = Decoder::any_version();
-    let mut buf = [0u8; 4096];
-    while let Ok(n) = reader.read(&mut buf) {
-        if n == 0 {
-            return;
+    /// Client `c` went (a read of 0 or an error, or a failed write): its
+    /// watches end.
+    fn gone(&self, c: Client) {
+        if lock(&self.clients).remove(&c).is_some() {
+            let out = lock(&self.watches).gone(c);
+            self.run(out);
         }
-        for &byte in &buf[..n] {
-            match decoder.push(byte) {
-                Some(Item::Frame(frame)) => {
-                    let id = relay.next.fetch_add(1, Ordering::Relaxed);
-                    let ends = Request::decode(&frame).ok().as_ref().and_then(streams);
-                    relay
-                        .routes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(
-                            id,
-                            Route {
-                                client: Arc::clone(&writer),
-                                id: frame.id,
-                                ends,
-                            },
-                        );
-                    if vm
-                        .send(&encode_frame_as(
-                            frame.version,
-                            frame.kind,
-                            id,
-                            &frame.payload,
-                        ))
-                        .is_err()
-                    {
-                        return;
+    }
+
+    /// Relays one client's requests to the kernel.
+    fn client(&self, stream: UnixStream) {
+        let Ok(writer) = stream.try_clone() else {
+            return;
+        };
+        let writer = Arc::new(Mutex::new(writer));
+        let c = self.next.fetch_add(1, Ordering::Relaxed);
+        lock(&self.clients).insert(c, Arc::clone(&writer));
+        let mut reader = stream;
+        let mut decoder = Decoder::any_version();
+        let mut buf = [0u8; 4096];
+        // A client that shut down only its write side is gone too.
+        'read: while let Ok(n @ 1..) = reader.read(&mut buf) {
+            for &byte in &buf[..n] {
+                let refusal = match decoder.push(byte) {
+                    Some(Item::Frame(frame)) => {
+                        let request = lock(&self.watches).request(c, &frame);
+                        match request {
+                            Ok(bytes) if self.kernel.send(&bytes).is_err() => break 'read,
+                            Ok(_) => continue,
+                            Err(refusal) => refusal,
+                        }
                     }
-                }
-                Some(Item::Bad { id, error }) => {
-                    let refusal = Message::Failed {
+                    Some(Item::Bad { id, error }) => Message::Failed {
                         ns: 0,
                         error,
                         message: Vec::new(),
-                    };
-                    let _ = writer
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .write_all(&refusal.encode(id));
-                }
-                Some(Item::Text(_)) | None => {}
+                    }
+                    .encode(id),
+                    Some(Item::Text(_)) | None => continue,
+                };
+                let _ = lock(&writer).write_all(&refusal);
             }
         }
+        self.gone(c);
     }
 }

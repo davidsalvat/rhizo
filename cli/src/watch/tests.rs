@@ -1,0 +1,389 @@
+use super::*;
+use rhizo_control::{Decoder, Item, PREVIOUS, State};
+
+fn frame(bytes: &[u8]) -> Frame {
+    let mut d = Decoder::any_version();
+    bytes
+        .iter()
+        .find_map(|&b| match d.push(b) {
+            Some(Item::Frame(f)) => Some(f),
+            _ => None,
+        })
+        .expect("one frame")
+}
+
+/// The relay's identifier of a client request it sent on.
+fn sent(bytes: &[u8]) -> u32 {
+    frame(bytes).id
+}
+
+const CELL: u32 = 5;
+
+/// A relay to a kernel of the current version.
+fn relay() -> Watches {
+    Watches::new(VERSION)
+}
+
+/// `client` asks for `request`; the relay's identifier for it.
+fn ask(w: &mut Watches, client: Client, request: &Request) -> u32 {
+    sent(
+        &w.request(client, &frame(&request.encode(7)))
+            .expect("relayed"),
+    )
+}
+
+fn done(w: &mut Watches, id: u32) -> Vec<Out> {
+    w.kernel(&frame(
+        &Message::Done {
+            ns: 1,
+            body: Body::None,
+        }
+        .encode(id),
+    ))
+}
+
+fn output(w: &mut Watches, id: u32, data: &[u8]) -> Vec<Out> {
+    w.kernel(&frame(
+        &Message::Output {
+            cell: CELL,
+            data: data.to_vec(),
+        }
+        .encode(id),
+    ))
+}
+
+/// An accepted `output` of `CELL` by `client`.
+fn attach(w: &mut Watches, client: Client) -> u32 {
+    let id = ask(w, client, &Request::Output(CELL));
+    done(w, id);
+    id
+}
+
+/// The `unwatch`es among `out`: their identifier, the watch and cells.
+fn unwatches(out: &[Out]) -> Vec<(u32, u32, Vec<u32>)> {
+    out.iter()
+        .filter_map(|o| match o {
+            Out::Kernel(bytes) => {
+                let f = frame(bytes);
+                match Request::decode(&f) {
+                    Ok(Request::Unwatch { id, cells }) => Some((f.id, id, cells)),
+                    other => panic!("{other:?}"),
+                }
+            }
+            Out::Client(..) | Out::Watch(..) => None,
+        })
+        .collect()
+}
+
+/// The output `out` writes to `client`, as the client reads it.
+fn shown(out: &[Out], client: Client) -> Vec<Vec<u8>> {
+    out.iter()
+        .filter_map(|o| match o {
+            Out::Client(c, bytes) | Out::Watch(c, _, bytes) if *c == client => {
+                match Message::decode(&frame(bytes)) {
+                    Ok(Message::Output { data, .. }) => Some(data),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A client that goes, and the kernel's `Done` for its `unwatch`.
+fn leave(w: &mut Watches, client: Client) -> Vec<u32> {
+    unwatches(&w.gone(client))
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect()
+}
+
+#[test]
+fn a_gone_client_ends_its_watches_by_their_cells() {
+    let mut w = relay();
+    let watch = attach(&mut w, 1);
+    let start = ask(
+        &mut w,
+        1,
+        &Request::Fork {
+            cell: 3,
+            n: 2,
+            placement: Default::default(),
+            watch: true,
+        },
+    );
+    w.kernel(&frame(
+        &Message::Done {
+            ns: 1,
+            body: Body::Cells(vec![8, 9]),
+        }
+        .encode(start),
+    ));
+    let other = attach(&mut w, 2);
+    let mut ended: Vec<_> = unwatches(&w.gone(1))
+        .into_iter()
+        .map(|(_, id, cells)| (id, cells))
+        .collect();
+    ended.sort();
+    assert_eq!(ended, [(watch, vec![CELL]), (start, vec![8, 9])]);
+    assert!(other != watch);
+    // Gone once.
+    assert!(w.gone(1).is_empty());
+}
+
+#[test]
+fn a_watch_accepted_after_its_client_went_is_ended_then() {
+    let mut w = relay();
+    let id = ask(&mut w, 1, &Request::Output(CELL));
+    assert!(w.gone(1).is_empty());
+    let out = done(&mut w, id);
+    assert_eq!(unwatches(&out).len(), 1);
+    assert!(shown(&out, 1).is_empty());
+    // A refused one makes no watch, and needs no unwatch.
+    let id = ask(&mut w, 2, &Request::Output(CELL));
+    w.gone(2);
+    let failed = Message::Failed {
+        ns: 1,
+        error: Error::Invalid,
+        message: Vec::new(),
+    };
+    assert!(w.kernel(&frame(&failed.encode(id))).is_empty());
+}
+
+#[test]
+fn a_scoped_watch_is_ended_in_its_scope() {
+    let mut w = relay();
+    let scoped = Request::Scoped {
+        root: 3,
+        request: Box::new(Request::Output(CELL)),
+    };
+    let id = ask(&mut w, 1, &scoped);
+    done(&mut w, id);
+    let out = w.gone(1);
+    let Out::Kernel(bytes) = &out[0] else {
+        panic!("{out:?}")
+    };
+    assert_eq!(
+        Request::decode(&frame(bytes)),
+        Ok(Request::Scoped {
+            root: 3,
+            request: Box::new(Request::Unwatch {
+                id,
+                cells: vec![CELL]
+            })
+        })
+    );
+}
+
+/// Rule 1: output a live watcher saw is not held; once the last live one
+/// went, it is.
+#[test]
+fn output_is_held_only_when_no_live_watcher_saw_it() {
+    let mut w = relay();
+    let (gone, live) = (attach(&mut w, 1), attach(&mut w, 2));
+    leave(&mut w, 1);
+    assert!(output(&mut w, gone, b"seen").is_empty());
+    assert_eq!(shown(&output(&mut w, live, b"seen"), 2), [b"seen"]);
+    leave(&mut w, 2);
+    output(&mut w, gone, b"after");
+    output(&mut w, live, b"after");
+    let next = ask(&mut w, 3, &Request::Output(CELL));
+    assert_eq!(shown(&done(&mut w, next), 3), [b"after"]);
+}
+
+/// Rule 2: two gone watches hold each chunk once, also when the first
+/// one's `unwatch` is done before the other's.
+#[test]
+fn two_gone_watches_hold_once() {
+    let mut w = relay();
+    let (first, second) = (attach(&mut w, 1), attach(&mut w, 2));
+    let first_end = leave(&mut w, 1)[0];
+    leave(&mut w, 2);
+    output(&mut w, first, b"a");
+    output(&mut w, second, b"a");
+    done(&mut w, first_end);
+    // The kernel listed only the second from here.
+    output(&mut w, second, b"b");
+    let next = ask(&mut w, 3, &Request::Output(CELL));
+    assert_eq!(
+        shown(&done(&mut w, next), 3),
+        [b"a".to_vec(), b"b".to_vec()]
+    );
+}
+
+/// Rule 3: held output goes right after the next accepted `output`'s
+/// `Done`, once; a refused one gets nothing; a chunk after that `Done` is
+/// the new watch's.
+#[test]
+fn held_output_goes_once_to_the_next_accepted_watch() {
+    let mut w = relay();
+    let gone = attach(&mut w, 1);
+    leave(&mut w, 1);
+    output(&mut w, gone, b"wrote");
+    let refused = ask(&mut w, 2, &Request::Output(CELL));
+    let failed = Message::Failed {
+        ns: 1,
+        error: Error::Invalid,
+        message: Vec::new(),
+    };
+    let out = w.kernel(&frame(&failed.encode(refused)));
+    assert!(shown(&out, 2).is_empty());
+    let next = ask(&mut w, 3, &Request::Output(CELL));
+    let out = done(&mut w, next);
+    let Out::Client(3, bytes) = &out[0] else {
+        panic!("{out:?}")
+    };
+    assert!(matches!(
+        Message::decode(&frame(bytes)),
+        Ok(Message::Done { .. })
+    ));
+    assert_eq!(frame(&out[1].bytes()).id, 7, "the client's identifier");
+    assert_eq!(shown(&out, 3), [b"wrote"]);
+    // Read after the new watch's `Done`: the kernel sent it there too.
+    assert!(output(&mut w, gone, b"later").is_empty());
+    let again = ask(&mut w, 4, &Request::Output(CELL));
+    assert!(shown(&done(&mut w, again), 4).is_empty());
+}
+
+/// Output the relay could not write, its client gone, is held like
+/// output on a gone route.
+#[test]
+fn output_a_gone_client_missed_is_held() {
+    let mut w = relay();
+    let watch = attach(&mut w, 1);
+    let out = output(&mut w, watch, b"wrote");
+    let [Out::Watch(1, route, bytes)] = &out[..] else {
+        panic!("{out:?}")
+    };
+    assert_eq!(*route, watch);
+    w.gone(1);
+    w.missed(*route, bytes);
+    let next = ask(&mut w, 2, &Request::Output(CELL));
+    assert_eq!(shown(&done(&mut w, next), 2), [b"wrote"]);
+}
+
+#[test]
+fn an_end_on_a_gone_watch_is_not_held_and_ends_it() {
+    let mut w = relay();
+    let gone = attach(&mut w, 1);
+    let end = leave(&mut w, 1)[0];
+    output(&mut w, gone, b"last");
+    let ended = Message::Ended {
+        cell: CELL,
+        state: State::Exited(0),
+    };
+    assert!(w.kernel(&frame(&ended.encode(gone))).is_empty());
+    assert!(done(&mut w, end).is_empty());
+    let next = ask(&mut w, 2, &Request::Output(CELL));
+    assert_eq!(shown(&done(&mut w, next), 2), [b"last"]);
+}
+
+#[test]
+fn held_output_is_bounded_per_cell_and_in_all() {
+    let mut w = relay();
+    let gone = attach(&mut w, 1);
+    leave(&mut w, 1);
+    let chunk = vec![1u8; 300 << 10];
+    for _ in 0..4 {
+        output(&mut w, gone, &chunk);
+    }
+    assert_eq!(w.total, HELD_PER_CELL);
+    // 17 more cells of 1 MiB each: the oldest go whole.
+    for cell in 100..117 {
+        let id = ask(&mut w, 2, &Request::Output(cell));
+        done(&mut w, id);
+        let end = w.gone(2);
+        assert_eq!(end.len(), 1);
+        for _ in 0..4 {
+            w.kernel(&frame(
+                &Message::Output {
+                    cell,
+                    data: chunk.clone(),
+                }
+                .encode(id),
+            ));
+        }
+    }
+    assert!(w.total <= HELD, "{}", w.total);
+    assert!(!w.held.contains_key(&CELL), "the oldest cell's went");
+    assert!(w.held.contains_key(&116));
+}
+
+#[test]
+fn a_forgotten_cell_drops_its_held_output() {
+    let mut w = relay();
+    let gone = attach(&mut w, 1);
+    leave(&mut w, 1);
+    output(&mut w, gone, b"x");
+    // A kill after the cell ended forgets it.
+    let ended = Message::Ended {
+        cell: CELL,
+        state: State::Exited(0),
+    };
+    w.kernel(&frame(&ended.encode(gone)));
+    let kill = ask(&mut w, 2, &Request::Kill(CELL));
+    done(&mut w, kill);
+    assert_eq!(w.total, 0);
+    // And so does a `NoCell`.
+    let mut w = relay();
+    let gone = attach(&mut w, 1);
+    leave(&mut w, 1);
+    output(&mut w, gone, b"x");
+    let next = ask(&mut w, 2, &Request::Output(CELL));
+    let failed = Message::Failed {
+        ns: 1,
+        error: Error::NoCell,
+        message: Vec::new(),
+    };
+    w.kernel(&frame(&failed.encode(next)));
+    assert_eq!(w.total, 0);
+}
+
+#[test]
+fn a_client_cannot_unwatch() {
+    let mut w = relay();
+    for request in [
+        Request::Unwatch {
+            id: 1,
+            cells: vec![CELL],
+        },
+        Request::Scoped {
+            root: 1,
+            request: Box::new(Request::Unwatch {
+                id: 1,
+                cells: vec![CELL],
+            }),
+        },
+    ] {
+        let refusal = w.request(1, &frame(&request.encode(7))).unwrap_err();
+        let f = frame(&refusal);
+        assert_eq!(f.id, 7);
+        assert!(matches!(
+            Message::decode(&f),
+            Ok(Message::Failed {
+                error: Error::Invalid,
+                ..
+            })
+        ));
+    }
+}
+
+/// A kernel of the version before has no `unwatch`: none is sent, and the
+/// output of a gone watch is still held for the next.
+#[test]
+fn a_kernel_of_the_version_before_gets_no_unwatch() {
+    let mut w = Watches::new(PREVIOUS);
+    let gone = attach(&mut w, 1);
+    assert!(w.gone(1).is_empty());
+    output(&mut w, gone, b"wrote");
+    let next = ask(&mut w, 2, &Request::Output(CELL));
+    assert_eq!(shown(&done(&mut w, next), 2), [b"wrote"]);
+}
+
+impl Out {
+    fn bytes(&self) -> Vec<u8> {
+        match self {
+            Out::Client(_, b) | Out::Watch(_, _, b) | Out::Kernel(b) => b.clone(),
+        }
+    }
+}
