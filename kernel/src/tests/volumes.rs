@@ -60,7 +60,7 @@ fn balance() -> (u64, (u64, usize)) {
 
 /// Takes the answers of every request in flight.
 fn settle_disk() {
-    while disk::in_flight() {
+    while disk::busy() {
         disk::poll(crate::cell::now_ns());
     }
 }
@@ -107,7 +107,8 @@ fn volume_memory_is_set_aside_and_given_back() {
 fn volume_refused_attach_changes_nothing() {
     have(b"small", SMALL);
     attach(b"small").expect("attached");
-    let (before, on_disk) = (balance(), table());
+    let on_disk = table();
+    let before = balance();
     let none = Err(VolumeError::Table(TableError::NotFound));
     assert_eq!(attach(b"none"), none);
     assert_eq!(attach(b"small"), Err(VolumeError::Attached(true)));
@@ -171,11 +172,9 @@ fn volume_attach_abandoned_gives_all_back() {
         }
         drop(host);
         assert_eq!(balance(), before, "asked: {asked}");
-        // Its last read may still be at the disk: nothing starts until it
-        // is answered, and the answer is nobody's.
-        if disk::in_flight() {
-            assert_eq!(attach(b"small"), Err(VolumeError::Busy));
-        }
+        // Its last read is still at the disk: nothing starts until it is
+        // answered, and the answer is nobody's.
+        assert_eq!(attach(b"small"), Err(VolumeError::Busy));
         settle_disk();
         attach(b"small").expect("attached after all");
         detach_volume(b"small").expect("detached");

@@ -34,7 +34,7 @@ static DISK: Global<Disk> = Global::new(Disk {
     sent: [None; REQUESTS],
 });
 /// Whether a request is in flight: all a poll reads otherwise.
-static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// How long the disk has to answer a request before it is given up.
 const REQUEST_NS: u64 = 30_000_000_000;
@@ -84,15 +84,17 @@ pub fn submit(op: Op<'_>, to: Receiver) -> Result<Tag, Refused> {
     DISK.with(|d| {
         let tag = d.device.as_mut().ok_or(Refused::Lost)?.submit(op)?;
         d.sent[tag] = Some((crate::cell::now_ns(), to));
-        IN_FLIGHT.store(true, Ordering::Relaxed);
+        BUSY.store(true, Ordering::Relaxed);
         Ok(tag)
     })
 }
 
-/// Whether requests are in flight, and so [`poll`] has something to do.
+/// Whether the host is to [`poll`]: requests are in flight, or the last
+/// poll handed over what there was. The host's run then looks at its stop
+/// condition before it waits for anything else.
 #[inline(always)]
-pub fn in_flight() -> bool {
-    IN_FLIGHT.load(Ordering::Relaxed)
+pub fn busy() -> bool {
+    BUSY.load(Ordering::Relaxed)
 }
 
 /// Hands over what the disk finished.
@@ -101,6 +103,7 @@ pub fn poll(now_ns: u64) {
         let Some(device) = &mut d.device else {
             return;
         };
+        let asked = d.sent.iter().any(Option::is_some);
         hand_over(device, &mut d.sent);
         let late = |&(at, _): &(u64, Receiver)| now_ns.saturating_sub(at) >= REQUEST_NS;
         if d.sent.iter().flatten().any(late) {
@@ -108,7 +111,7 @@ pub fn poll(now_ns: u64) {
             device.lose();
             hand_over(device, &mut d.sent);
         }
-        IN_FLIGHT.store(d.sent.iter().any(Option::is_some), Ordering::Relaxed);
+        BUSY.store(asked, Ordering::Relaxed);
     });
 }
 

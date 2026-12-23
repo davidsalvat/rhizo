@@ -179,9 +179,18 @@ card, with two differences. Where the kernel gives PCI devices their
 addresses (QEMU `virt`), the disk's come from the second half of the
 window, as the card has the start. Cells may exist by then, and x86_64
 cell roots hold a copy of the kernel's top-level entries: registers under
-an entry the kernel did not have are refused, with a line on the console. `poll_wire_due` also polls the disk and answers "soon" while
-requests are in flight; the loop's compare against `wire_due` stays the
-only test, so a kernel without a disk pays nothing.
+an entry the kernel did not have are refused, with a line on the console.
+`poll_wire_due` also polls the disk and answers "soon" while requests are
+in flight; while cells run, the loop's compare against `wire_due` stays
+the only test.
+
+As built in 3.1, an idle boot CPU polled the disk only if a cell waited on
+a descriptor: with cells that only slept, answers were seen at their next
+deadline. Since 3.2 it reads the disk's flag before it waits
+(`Host::wait_or_poll`): while the flag is up it polls whatever the cells
+wait for, and after the last answer the run looks at its stop condition
+before the flag goes down. Without requests an idle wait reads that flag
+and nothing more.
 
 | VMM | Disk | Setting that matters |
 |---|---|---|
@@ -322,8 +331,10 @@ A volume takes this memory while attached, fixed when it is created:
 About 10 MiB for a 1 GiB volume with 8,192 files (the default). It is
 **set aside at attach, outside every cell's limit**, through the check a
 reserved root's memory passes, and the grant is refused if it does not
-fit. What the volume holds by then comes out of it, never counted twice
-or below what it still may take. It returns when the volume is detached.
+fit. While an attach reads, what it has filled counts twice for other
+cells, as taken and as set aside: they may take less, never more. Once
+attached, what the volume holds comes out of what is set aside, in one
+step, and nothing counts twice. It returns when the volume is detached.
 Nobody pays per block, so a cell with a 16 MiB limit can hold gigabytes,
 and no other domain's memory figures move as a volume fills.
 

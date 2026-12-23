@@ -33,10 +33,11 @@ fn answered(done: &Done<'_, DirectMap>) {
 /// host's run loop is what polls it.
 fn answers(count: usize) -> Vec<Answer> {
     let mut host = Host::new();
-    spawn(&mut host, "sleeper", &[b"10000"]);
+    let cell = spawn(&mut host, "sleeper", &[b"10000"]);
     host.run(|_| ANSWERS.with(|a| a.len()) >= count);
+    assert!(host.kill(cell), "answered while the cell sleeps");
     let answers = ANSWERS.with(core::mem::take);
-    assert_eq!(answers.len(), count, "answered while a cell sleeps");
+    assert_eq!(answers.len(), count, "all answered");
     assert!(answers.iter().all(|a| a.1), "all done");
     answers
 }

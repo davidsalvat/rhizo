@@ -32,7 +32,7 @@ impl Host {
         self.wire_delay = delay;
         self.wire_addr = addr;
         self.poll_accel();
-        if crate::disk::in_flight() {
+        if crate::disk::busy() {
             self.poll_disk(now);
         }
         let packed = addr.map_or(0, u32::from_be_bytes);

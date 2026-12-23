@@ -219,8 +219,10 @@ impl Reserve {
         self.shift(frames, 0);
     }
 
+    /// What a holder set aside goes from `from` to `to` frames at once: no
+    /// CPU sees less than the smaller of the two.
     #[inline(always)]
-    fn shift(&self, from: u64, to: u64) {
+    pub fn shift(&self, from: u64, to: u64) {
         if to > from {
             self.0.fetch_add(to - from, Ordering::Relaxed);
         } else if from > to {

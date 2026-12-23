@@ -632,7 +632,10 @@ impl Host {
     /// The boot CPU has nothing to run: cells waiting on descriptors may wait
     /// for the network card, so it polls the card now (a cell may just have
     /// opened a connection) and, if that changed nothing, waits until `wake`
-    /// or until the card wants polling (design D4 of `add-virtio-net`).
+    /// or until the card wants polling (design D4 of `add-virtio-net`). While
+    /// the disk is busy it polls that too, whatever the cells wait for, and
+    /// lets the run look at its stop condition after the last answer (design
+    /// D3 of `add-volumes`).
     /// Without `wake` it waits for a wake-up, unless `done` (no deadline
     /// anywhere) and no CPU runs a cell; in a run with a time limit, never
     /// past it. Returns `false` when nothing can ever wake a cell.
@@ -643,11 +646,15 @@ impl Host {
             (Some(w), Some(every)) => Some(w.min(now.saturating_add(every))),
             (w, every) => w.or(every.map(|e| now.saturating_add(e))),
         };
-        if waiting && self.wire_delay.is_some() {
+        let disk = crate::disk::busy();
+        if disk || waiting && self.wire_delay.is_some() {
             self.wire_due = 0;
             self.poll_wire(now);
             if WOKEN.load(Ordering::Acquire) {
                 return true; // the next take wakes them
+            }
+            if disk && !crate::disk::busy() {
+                return true; // the last answer came: the run may be over
             }
             if let Some(delay) = self.wire_delay.filter(|&d| d != u64::MAX) {
                 let soon = now.saturating_add(delay.max(1));

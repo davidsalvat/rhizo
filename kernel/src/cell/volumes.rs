@@ -69,8 +69,7 @@ impl Aside {
     /// The volume holds `bytes` of it now.
     fn used(&mut self, bytes: u64) {
         let kept = self.frames.saturating_sub(bytes.div_ceil(FRAME_SIZE));
-        memory::RESERVE.release(self.kept);
-        memory::RESERVE.hold(kept);
+        memory::RESERVE.shift(self.kept, kept);
         self.kept = kept;
     }
 }
@@ -404,13 +403,13 @@ pub fn detach_volume(name: &[u8]) -> Result<(), VolumeError> {
 impl Host {
     /// Takes what the disk answered by `now` and does one step of the
     /// request on volumes under way, with the next poll soon while the disk
-    /// has requests.
+    /// is busy.
     #[cold]
     #[inline(never)]
     pub fn poll_disk(&mut self, now: u64) {
         disk::poll(now);
         step();
-        if disk::in_flight() {
+        if disk::busy() {
             self.wire_delay = Some(
                 self.wire_delay
                     .map_or(WIRE_PERIOD_NS, |d| d.min(WIRE_PERIOD_NS)),
