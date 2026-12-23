@@ -7,6 +7,8 @@ use rhizo_cell::quota::Quota;
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(identifiers_are_per_domain),
+    ktest_case!(a_placed_cell_keeps_its_thread),
+    ktest_case!(a_restored_cell_keeps_its_thread),
     ktest_case!(tree_operations),
     ktest_case!(cascade_and_promote),
     ktest_case!(files_count_in_the_memory_limit),
@@ -92,6 +94,70 @@ fn identifiers_are_per_domain() {
     let out = "pid 3 tid 1\n";
     assert_eq!(ended(&host, resumed), (Ending::Exit(0), out.into()));
     assert!(host.tree().is_empty(), "every node went with its cell");
+}
+
+/// A cell that ran is placed under another: it takes its number there,
+/// but its thread keeps its identifier, which its program may hold, and
+/// what the kernel keeps by it (a blocked signal, pending). Its CPU time
+/// is no sign that it ran: without a quota none is counted.
+fn a_placed_cell_keeps_its_thread() {
+    let mut host = Host::new();
+    let parent = idle(&mut host);
+    assert!(host.set_limits(parent, quota(32), 1), "a budget");
+    let cell = spawn(&mut host, "peers", &[b"kept"]);
+    while host.output(cell) != Some(b"ready\n") {
+        host.step();
+    }
+    host.place(cell, parent, child(8, 0), 0).expect("placed");
+    assert!(host.write_file(cell, b"/go", b""));
+    host.run(|h| h.finished(cell).is_some());
+    let out = "ready\npid 2 tid 1 blocked 1 pending 1\n";
+    assert_eq!(ended(&host, cell), (Ending::Exit(0), out.into()));
+    assert!(host.kill(parent));
+}
+
+/// A resumed cell, and a copy of a template's snapshot, that have not run
+/// here yet ran before their snapshot: their program saw its thread's
+/// identifier, which stays when the host places them, even where the
+/// identifier and the number they leave are the same (as a root of its
+/// own, number 1, thread 1). Neither CPU time nor the CPUs a cell ran on
+/// here tell that it ran.
+fn a_restored_cell_keeps_its_thread() {
+    let mut host = Host::new();
+    let parent = idle(&mut host);
+    assert!(host.set_limits(parent, quota(32), 2), "a budget");
+    let source = spawn(&mut host, "observer", &[b"ids"]);
+    while host.output(source) != Some(b"pid 1 tid 1\n") {
+        host.step();
+    }
+    let snapshot = host.suspend(source).expect("suspend");
+    let resumed = host
+        .resume(snapshot, Resume::Eager, true, false)
+        .expect("resume");
+    host.place(resumed, HOST, Spec::default(), 0)
+        .expect("a root");
+    host.place(resumed, parent, child(8, 0), 0).expect("placed");
+    host.run(|h| h.finished(resumed).is_some());
+    let out = "pid 2 tid 1\n";
+    assert_eq!(ended(&host, resumed), (Ending::Exit(0), out.into()));
+
+    let template = spawn(&mut host, "observer", &[b"ids"]);
+    while host.output(template) != Some(b"pid 1 tid 1\n") {
+        host.step();
+    }
+    assert!(host.freeze(template));
+    let snapshot = host.template_snapshot(template).expect("a snapshot");
+    let copy = host
+        .resume(snapshot, Resume::Eager, true, false)
+        .expect("a copy");
+    host.place(copy, HOST, Spec::default(), 0).expect("a root");
+    host.place(copy, parent, child(8, 0), 0).expect("placed");
+    let pid = host.tree().get(copy).expect("placed").pid();
+    assert_ne!(pid, 1, "a new number");
+    host.run(|h| h.finished(copy).is_some());
+    let out = alloc::format!("pid {pid} tid 1\n");
+    assert_eq!(ended(&host, copy), (Ending::Exit(0), out));
+    assert!(host.drop_template(template) && host.kill(parent));
 }
 
 /// Spec `cell-hierarchy`: the host places cells under others ("Children
