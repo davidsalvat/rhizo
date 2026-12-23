@@ -25,6 +25,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_notice_filed_before_a_resume_follows_the_cell),
     ktest_case!(signal_through_a_grant),
     ktest_case!(a_handle_descriptor_forks_but_is_not_suspended),
+    ktest_case!(forged_sigreturn),
+    ktest_case!(signal_frame_nowhere),
 ];
 
 /// One part of `cells/c/signals.c`, alone in its cell: how it ended and
@@ -292,4 +294,153 @@ fn a_handle_descriptor_forks_but_is_not_suspended() {
         "still running, waiting"
     );
     assert!(host.kill(holder));
+}
+
+/// The forgeries of `sigframes forge` on this architecture, and what the
+/// kernel must do with each (see `cells/c/sigframes.c`).
+#[cfg(target_arch = "aarch64")]
+const FORGERIES: &[(&str, &str)] = &[
+    ("privilege", "back"),
+    ("mask", "back"),
+    ("pc-kernel", "segv"),
+    ("pc-noncanonical", "segv"),
+    ("pc-high", "segv"),
+    ("sp-kernel", "segv"),
+    ("sp-noncanonical", "segv"),
+    ("fp-magic", "segv"),
+    ("fp-size", "segv"),
+    ("fp-reserved", "segv"),
+    ("fp-record", "segv"),
+    ("at-misaligned", "segv"),
+    ("at-unmapped", "segv"),
+    ("at-kernel", "segv"),
+];
+#[cfg(target_arch = "x86_64")]
+const FORGERIES: &[(&str, &str)] = &[
+    ("privilege", "back"),
+    ("mask", "back"),
+    ("selectors", "back"),
+    ("pc-kernel", "segv"),
+    ("pc-noncanonical", "segv"),
+    ("pc-high", "segv"),
+    ("sp-kernel", "segv"),
+    ("sp-noncanonical", "segv"),
+    ("fp-reserved", "segv"),
+    ("fp-area", "segv"),
+    ("at-misaligned", "segv"),
+    ("at-unmapped", "segv"),
+    ("at-kernel", "segv"),
+];
+
+/// Forged returns from handlers, in all.
+const FORGED: usize = 20_000;
+/// Copies of the forging cell run at once.
+const BATCH: usize = 100;
+
+/// A `sigframes forge` cell, waiting for its seed.
+fn forger(host: &mut Host) -> u32 {
+    let source = spawn(host, "sigframes", &[b"forge"]);
+    while host.output(source) != Some(b"ready\n") {
+        host.step();
+    }
+    source
+}
+
+/// Batch `batch` of forgeries: copies of `source`, each given its seed,
+/// run until they all ended; their records.
+fn forge(host: &mut Host, source: u32, batch: usize) -> Vec<crate::cell::Finished> {
+    let copies = host.fork(source, BATCH).expect("copies");
+    for (i, &copy) in copies.iter().enumerate() {
+        let seed = alloc::format!("{}", batch * BATCH + i + 1);
+        assert!(host.write_file(copy, b"/seed", seed.as_bytes()));
+    }
+    host.run(|h| copies.iter().all(|&c| h.finished(c).is_some()));
+    host.take_finished()
+}
+
+/// Spec `isolation`, "Forged frames": `rt_sigreturn` on 20 000 frames
+/// forged from fixed seeds, each in a copy of one cell, next to a cell
+/// that computes. A frame the kernel refuses ends its copy with `SIGSEGV`;
+/// one it loads comes back to the cell with what a cell may not set left
+/// out, as the copy checks (privilege and interrupt bits, its own
+/// selectors, `SIGKILL` and `SIGSTOP` never blocked). Every kind of
+/// forgery is met, the neighbour computes undisturbed, and every frame of
+/// memory comes back.
+fn forged_sigreturn() {
+    let before = memory_balance();
+    forged_next_to_a_neighbour();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// The forgeries of [`forged_sigreturn`], with nothing of theirs left
+/// once it returns.
+fn forged_next_to_a_neighbour() {
+    let mut host = Host::new();
+    let neighbour = spawn(&mut host, "sigframes", &[b"neighbour"]);
+    let source = forger(&mut host);
+    let mut met = alloc::vec![0usize; FORGERIES.len()];
+    for batch in 0..FORGED / BATCH {
+        for f in forge(&mut host, source, batch) {
+            let out = alloc::string::String::from_utf8_lossy(&f.output);
+            let out = out.strip_prefix("ready\n").unwrap_or(&out);
+            let k = FORGERIES
+                .iter()
+                .position(|(name, outcome)| out.starts_with(&alloc::format!("{name} {outcome}\n")))
+                .unwrap_or_else(|| panic!("cell {} printed {out:?}", f.id));
+            let (name, outcome) = FORGERIES[k];
+            let want = match outcome {
+                "back" => (Ending::Exit(0), alloc::format!("{name} back\nback ok\n")),
+                _ => (Ending::Signal(11), alloc::format!("{name} segv\n")),
+            };
+            assert_eq!((f.ending, out.into()), want, "cell {}", f.id);
+            met[k] += 1;
+        }
+        assert!(host.finished(neighbour).is_none(), "the neighbour runs");
+    }
+    for (k, (name, _)) in FORGERIES.iter().enumerate() {
+        assert!(met[k] > 0, "no {name} forgery");
+    }
+    assert_eq!(met.iter().sum::<usize>(), FORGED);
+    assert!(host.write_file(neighbour, b"/end", b""));
+    host.run(|h| h.finished(neighbour).is_some());
+    let undisturbed = (Ending::Exit(0), "neighbour ok\n".into());
+    assert_eq!(ended(&host, neighbour), undisturbed);
+    assert!(host.kill(source));
+}
+
+/// Spec `isolation`: a handler whose stack, or alternate stack, is
+/// unmapped, read-only, in the kernel half or past the cell's memory limit
+/// is never entered: the cell ends with `SIGSEGV` and every frame of
+/// memory comes back. An alternate stack in the kernel half is refused
+/// earlier, by `sigaltstack` itself (`EFAULT`): the cell is told so and
+/// ends of its own accord.
+fn signal_frame_nowhere() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    for stack in [&b"stack"[..], b"alt"] {
+        for place in [&b"unmapped"[..], b"readonly", b"kernel", b"limit"] {
+            let cell = spawn(&mut host, "sigframes", &[b"nowhere", stack, place]);
+            if place == b"limit" {
+                let quota = rhizo_cell::quota::Quota {
+                    memory: 8 << 20,
+                    ..rhizo_cell::quota::Quota::DEFAULT
+                };
+                assert!(host.set_quota(cell, quota));
+            }
+            host.run(|h| h.finished(cell).is_some());
+            let what = alloc::format!(
+                "{} {}",
+                core::str::from_utf8(stack).unwrap_or_default(),
+                core::str::from_utf8(place).unwrap_or_default()
+            );
+            let want = if stack == b"alt" && place == b"kernel" {
+                (Ending::Exit(0), "sigaltstack refused: errno 14\n".into())
+            } else {
+                (Ending::Signal(11), alloc::format!("{what}\n"))
+            };
+            assert_eq!(ended(&host, cell), want, "{what}");
+        }
+    }
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
 }
