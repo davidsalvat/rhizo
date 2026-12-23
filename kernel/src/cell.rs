@@ -205,6 +205,7 @@ pub fn init(smp: Option<u16>) -> usize {
         net.set_secret([word(0), word(8)]);
         crate::wire::init(net, now_ns(), u64::from_le_bytes(seed));
     });
+    crate::balloon::init();
     let cpus = crate::smp::start(smp);
     user::init_kpti(cpus);
     user::set_kpti(cfg!(feature = "ktest") || user::kpti_needed());

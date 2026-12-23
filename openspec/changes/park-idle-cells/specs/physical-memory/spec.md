@@ -2,8 +2,8 @@
 
 ### Requirement: Free blocks reported to the host
 When the VM offers a virtio-balloon device with page reporting, the
-kernel SHALL report each 2 MiB block whose frames are all free and that
-was allocated from since its last report, once freed frames reach a
+kernel SHALL report each 2 MiB block whose frames are all free and one
+of which was freed since its last report, once freed frames reach a
 threshold or on the host's request, never on a timer. It SHALL not hand
 out a frame of a block under report until the device has used it, and
 SHALL report nothing without the device.

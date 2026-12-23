@@ -126,6 +126,10 @@ fn copying() -> impl Sized {
 }
 
 static BITMAP: Global<[u64; BITMAP_WORDS]> = Global::new([0; BITMAP_WORDS]);
+/// One bit per 2 MiB block touched since it was reported to the host
+/// (design D8 of `park-idle-cells`).
+const TOUCHED_WORDS: usize = BITMAP_WORDS.div_ceil(rhizo_mm::frames::BLOCK_FRAMES);
+static TOUCHED: Global<[u64; TOUCHED_WORDS]> = Global::new([0; TOUCHED_WORDS]);
 static BITMAP_TAKEN: AtomicBool = AtomicBool::new(false);
 static FRAMES: Global<Option<FrameAllocator<'static>>> = Global::new(None);
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
@@ -141,15 +145,22 @@ pub struct Summary {
     pub page_table_frames: u64,
 }
 
-fn take_bitmap() -> &'static mut [u64] {
+/// The frame allocator's bitmap and its bitmap of touched blocks.
+fn take_bitmap() -> (&'static mut [u64], &'static mut [u64]) {
     assert!(
         !BITMAP_TAKEN.swap(true, Ordering::AcqRel),
         "memory already initialized"
     );
     let ptr = BITMAP.with(|b| b.as_mut_ptr());
+    let touched = TOUCHED.with(|b| b.as_mut_ptr());
     // SAFETY: handed out exactly once (checked above) and never accessed
-    // through `BITMAP` again.
-    unsafe { core::slice::from_raw_parts_mut(ptr, BITMAP_WORDS) }
+    // through `BITMAP` or `TOUCHED` again.
+    unsafe {
+        (
+            core::slice::from_raw_parts_mut(ptr, BITMAP_WORDS),
+            core::slice::from_raw_parts_mut(touched, TOUCHED_WORDS),
+        )
+    }
 }
 
 /// Most RAM regions the kernel tracks for its direct map.
@@ -160,7 +171,9 @@ pub fn init() -> Summary {
     let mut mem = DirectMap;
 
     // The bitmap is a zeroed static (all frames in use), so no clearing pass.
-    let mut frames = FrameAllocator::from_zeroed(take_bitmap(), (MAX_PHYS / FRAME_SIZE) as usize);
+    let (bitmap, touched) = take_bitmap();
+    let mut frames = FrameAllocator::from_zeroed(bitmap, (MAX_PHYS / FRAME_SIZE) as usize);
+    frames.track_touched(touched);
     let mut ram = [(0u64, 0u64); MAX_RAM_REGIONS];
     let mut ram_count = 0;
     platform::for_each_ram(|start, end| {
@@ -289,7 +302,7 @@ pub use rhizo_cell::quota::RESERVE;
 /// Frames cells and the kernel's caches may not take: the kernel's
 /// reserve, and what is set aside for reserved domains.
 #[cfg(feature = "cells")]
-fn kept_frames(f: &FrameAllocator<'_>) -> u64 {
+pub fn kept_frames(f: &FrameAllocator<'_>) -> u64 {
     reserve_frames(f) as u64 + RESERVE.frames()
 }
 

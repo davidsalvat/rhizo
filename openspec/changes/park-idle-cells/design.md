@@ -218,7 +218,7 @@ only grows, even after a burst of cells has ended.
 only `VIRTIO_BALLOON_F_PAGE_REPORTING` (feature bit 5), with no inflate
 or deflate.
 - The kernel reports free 2 MiB blocks on the reporting queue, each as
-  one device-readable buffer.
+  one device-writable buffer, as Linux sends them and QEMU reads them.
 - The VMM discards their backing (`MADV_DONTNEED` or its equivalent).
 - The kernel neither reads nor writes a reported block until the device
   has used the buffer.
@@ -228,7 +228,9 @@ or deflate.
 
 **What is reported.**
 - The frame allocator keeps one "touched since reported" bit per 2 MiB
-  block, set when a frame in it is allocated.
+  block, set when a frame in it is freed (task 2.3 first set it on
+  allocation: that cost 5 % of `cell.spawn_insns`, and missed a block
+  whose frames were handed out before its last report and freed after).
 - A block whose frames are all free and whose bit is set is reportable.
   Reporting clears the bit.
 - Never-touched blocks are never reported.
@@ -240,7 +242,7 @@ or deflate.
   threshold. The default is 16 MiB, in frames.
 - It is checked where frames are freed in bulk: a cell's teardown, a
   suspend that frees its tables, a park.
-- It is also run once on request (`Host::report_free`), for tests and
+- It is also run once on request (`balloon::report`), for tests and
   the benchmark.
 - One report takes at most the queue's size in blocks; a long run of
   free memory takes several reports.
@@ -257,11 +259,10 @@ or deflate.
   at most.
 
 **VMMs.** QEMU (`virtio-balloon-device,free-page-reporting=on` on
-virtio-mmio, `virtio-balloon-pci` on `q35` and with `virt` SMP), Cloud
+virtio-mmio, `virtio-balloon-pci` on `q35`), Cloud
 Hypervisor (`--balloon size=0,free_page_reporting=on`) and Firecracker
-(the balloon device with free page reporting, where version 1.15.1
-offers it; otherwise its tests and metric are skipped for that VMM and
-said so). `xtask` adds the device. A kernel that finds no balloon device
+(the balloon device with free page reporting, which version 1.14.0
+added: the pinned 1.15.1 offers it). `xtask` adds the device. A kernel that finds no balloon device
 reports nothing and behaves as today.
 
 **Metric.**
@@ -269,7 +270,7 @@ reports nothing and behaves as today.
   size (PSS) read from `/proc/PID/smaps_rollup`, as `add-vm-comparison`
   D10 reads it, in two states:
   - after 1,000 idle forks have run and ended, before the report;
-  - after `Host::report_free` and the device's answer.
+  - after `balloon::report` and the device's answer.
 - The metric is the drop. Target: at least 90 % of the memory those
   forks touched.
 - Under QEMU TCG it is measured too, but not gated: emulation backs
@@ -277,3 +278,38 @@ reports nothing and behaves as today.
 - The cost of a report, `cell.report_insns` (icount), is gated so that
   reporting stays off the hot paths: nothing is reported while the
   threshold is not reached.
+
+**As implemented in task 2.3.**
+- Queues. The statistics queue is negotiated when offered, as Linux
+  does, and the reporting queue follows it: index 3 on QEMU (which
+  always has it) and Cloud Hypervisor, and 2 on Firecracker without
+  statistics. Every queue before the reporting one is enabled, the
+  statistics queue included, and none of them gets a buffer: Cloud
+  Hypervisor refuses a balloon whose inflate and deflate queues are not
+  enabled, and its version 54 hands the enabled queues out in order, so
+  with the statistics queue disabled it took the reporting queue for
+  it, never answered a report, and the reporting CPU waited forever.
+  Each queue has 32 entries, the reporting queue's size on QEMU and
+  Cloud Hypervisor, so a report holds at most 32 blocks.
+- A report the device does not answer within a second is given up on:
+  its blocks stay out of the allocator, as the device may still discard
+  them, and nothing more is reported. No CPU waits on the device for
+  longer.
+- Placement. The device is found and driven in `kernel/src/balloon.rs`,
+  as the network card is in `kernel/src/wire.rs`: mmio transports
+  first, then PCI bus 0. The threshold is checked at the end of
+  `sched::end`, one call, which every teardown and every suspend goes
+  through. A park is not hooked: it runs under the scheduler's lock,
+  and a report waits on the device.
+- `balloon::report` replaces `Host::report_free`: a report needs nothing
+  of the host.
+- Room. A report takes blocks only while the allocator keeps 4 MiB free
+  beyond what it keeps for the kernel and reserved domains, so the
+  blocks it holds while the device reads them never make an allocation
+  fail. A CPU that finds another one reporting skips its report.
+- VMMs. `xtask` adds the device to the VMs that get a network card (the
+  in-kernel tests and the cell benchmarks): QEMU's virtio-mmio
+  `virtio-balloon-device` on `microvm` and `virt` (whichever transport
+  the card uses), `virtio-balloon-pci` on `q35`, Cloud Hypervisor's
+  `--balloon size=0,free_page_reporting=on`, and Firecracker's
+  `balloon` with `free_page_reporting`.
