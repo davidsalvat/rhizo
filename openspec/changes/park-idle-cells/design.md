@@ -492,10 +492,9 @@ A check whose work passes `CHECK_WORK_MAX` stops and is refused with
 - audited as a `Tree` denial with that text, which fits the detail of
   today's records (no new format, no new protocol version).
 
-`CHECK_WORK_MAX` is set from the cost of a unit measured in the VM on the
-slower architecture, so that a full check takes at most 5 ms there: an
-estimated 2^15 units. The PR gives the measured cost and the resulting
-bound.
+`CHECK_WORK_MAX` is set from the cost of a unit, so that a full hold
+takes at most 10 ms on the slower architecture: 100,000 units (point 6
+and "As built").
 
 **What takes authority away is never refused for complexity:**
 - **Revoke, kill and end** run no check today and run none after. They
@@ -548,17 +547,16 @@ Estimates from counting units, for N cells with ceiling `none` under a
 parent with network, each with one channel. The PR measures each at
 1,000 cells in a test that must pass.
 
-| Shape | Units, about | N at 2^15 |
-|---|---|---|
-| Hub is the workers' parent | 8N: workers reach only themselves, since the hub is their ancestor | ~4,000 |
-| Hub is the workers' sibling | 11N: one group, which reaches all through the hub | ~3,000 |
-| Pipeline: each worker to the next | 10N | ~3,200 |
-| N agents holding one accelerator, or N readers of one view with one writer | 6N, each object expanded once per walk (point 1) | ~5,000 |
-| Tree of managers, depth d, each worker's channel to its manager | (5 + 5d)N: each cell is walked once per manager above it | d = 3: ~1,600; d = 6: ~900 |
+| Shape | Units, about (first estimate) |
+|---|---|
+| Hub is the workers' parent | 8N: workers reach only themselves, since the hub is their ancestor |
+| Hub is the workers' sibling | 11N: one group, which reaches all through the hub |
+| Pipeline: each worker to the next | 10N |
+| N agents holding one accelerator, or N readers of one view with one writer | 6N, each object expanded once per walk (point 1) |
+| Tree of managers, depth d, each worker's channel to its manager | (5 + 5d)N: each cell is walked once per manager above it |
 
-A tree of managers six levels deep falls under 1,000 cells. Reported to
-the coordinator before the code; options are P5 (fewer lookups per unit)
-or a higher bound.
+The units measured, and the change that took the tree of managers off
+its (5 + 5d)N, are under "As built".
 
 ### Decided after review (the coordinator's six points)
 
@@ -580,10 +578,10 @@ they are, but a check runs before its grant is made (the records in
 `extra`) and, since C1, against the tree after a move (`After`). Entering
 a subtree is never wrong, since Lemma 2 only allows skipping. So a
 subtree is skipped only when sure:
-- a cell is taken to have ends if `ends` says so, if it is an ancestor
-  or self of a cell named in `extra` (holder, or object cell), or, under
-  `After`, if it is an ancestor or self of the moved top's new parent
-  while `ends(top)` is not zero;
+- a cell is taken to have ends if `ends` says so, or if it is an
+  ancestor or self of a cell named in `extra` (holder, or object cell).
+  A moved top's new ancestors need nothing more (see "As built": a move
+  needs no pending chain);
 - the old ancestors keep their count, which only enters more.
 
 The walkers of Lemma 1 are chosen by the same rule. The property test
@@ -651,44 +649,128 @@ in-kernel tests that call it see a missed path.
 
 ### As built (measured)
 
-- **The bound is 100,000 units** (decided by the coordinator). Each of
-  the seven shapes passes at 1,000 cells in a test
-  (`honest_shapes_of_a_thousand_cells`), at most:
+**Every step is charged.** Each step of the check is charged before it
+is taken, or as it is taken:
+- each record looked at, whether followed or not, charged once per run
+  (the length of the holder's list or of the object's slice, before it
+  is walked);
+- each visit and each child looked at;
+- each comparison of a sort, at its worst `n (1 + log2 n)` times the
+  cost of one comparison, charged before it runs;
+- each `within`, at `1 + |a| |b|` rules.
 
-  | Shape at 1,000 cells | Units |
-  |---|---|
-  | Hub is the workers' parent | 20,098 |
-  | Hub is the workers' sibling | 20,103 |
-  | Pipeline | 24,077 |
-  | One accelerator | 18,085 |
-  | One view, one writer | 17,086 |
-  | Managers, 3 deep | 49,101 |
-  | Managers, 6 deep | 75,654 |
+Policies are taken apart by address first (a linear pass while there
+are at most 8, then a sort), and then by content. A test build counts
+the steps actually taken (`exposure::steps`). The honest shapes and the
+property test hold the count to at most three steps per unit charged:
+the shifts of a walk's few sorted cells are the third. A walk's
+ancestors are marked as visited when it starts, so they cost no lookup
+per visit.
 
-  The estimates above were low by about 2.5: a cell is visited from its
-  parent's children and from its object's holders, and sorting counts
-  its comparisons. On the host (release, loaded machine) a unit costs 33
-  to 77 ns, so the bound is 7.7 ms at most. `cell.exposure_check_us` and
-  `_insns` measure managers six deep in the VM. If a unit costs more
-  there and the bound passes 10 ms, the unit is made cheaper before the
-  bound is lowered.
-- **A move needs no pending chain.** What a new ancestor of a moved
-  subtree reaches through it, a cell of the subtree with a handle end
-  reaches too. That cell's ceiling is within the ancestor's, because
-  ceilings are clamped to the parent's on every add, move and policy
-  change (`ceilings_stay_within_the_parents` holds this). So only the
-  records of `extra` mark cells as pending. With that rule removed, the
-  property test fails.
-- **A cell without ends is not walked.** It is checked on its own: its
-  egress within its ceiling, since its subtree's egress is within its
-  own (a non-leaf with egress wider than its ceiling, which only the D9
-  shortcut caught for leaves).
-- **Holds.** A check outside a hold has the whole bound. The kernel opens
-  one hold for the promotions at a parent's end. Each check of
-  `copy_endpoints`, one per channel, still has its own bound: a fork's
-  copies are bounded per channel, not per fork.
+**The bound is 100,000 units** (decided by the coordinator). Each shape
+passes at 1,000 cells in `honest_shapes_of_a_thousand_cells`, at most:
+
+| Shape at 1,000 cells | Units |
+|---|---|
+| Hub is the workers' parent | 30,031 |
+| Hub is the workers' sibling | 30,040 |
+| Pipeline | 29,024 |
+| One accelerator | 19,033 |
+| One view, one writer | 19,033 |
+| Managers, 3 deep | 41,468 |
+| Managers, 6 deep | 45,301 |
+
+With every step charged, managers six deep had passed the bound at
+about 1,565 grants: 128,000 units at 1,000 cells. A user building that
+org chart would have had a new channel between a manager and a worker
+refused (`EMLINK`, or "exposure check too complex" to the host). The
+change that brought it down:
+- **A group whose offenders are all above it does not walk.** For each
+  ceiling, the check keeps the connected cells whose egress that ceiling
+  does not hold, while there are at most 8.
+- A walk never enters its walkers' ancestors, and reaches only connected
+  cells. So a group all of whose offenders are its parent or above it
+  has nothing to find.
+- In a tree of managers under a root that sends anywhere, the root is
+  the only offender, so no group walks.
+- If there are more than 8 offenders, every group of that ceiling walks,
+  as before.
+- The property test compares the result with the oracle.
+
+A unit costs 33 to 77 ns on the host (release, loaded machine).
+`cell.exposure_check_us` and `_insns` measure managers six deep in the
+VM.
+
+**The fast path: a tree without policies.**
+- **The counts.** The tree counts its cells whose egress is not `None`
+  and those whose ceiling is not `Full`.
+- **The rule.** With none of either, the check returns at once. If no
+  cell sends anywhere, every reached egress is `None`, which every
+  ceiling holds. If every ceiling is `Full`, every egress is within it.
+- **Why the rule holds for everything that can carry exposure.** The
+  check only compares `egress(r)` with `ceiling(w)` along its edges.
+  Each kind of handle or source is one of those edges, or nothing:
+  - accelerator handles, a hosted model's included: an edge between
+    their holders;
+  - views and volumes shared with others: an edge from writers to
+    readers;
+  - module children: cells of the tree, with their own egress, counted;
+  - the host's grants: edges, between cells only;
+  - a deny floor: on the card, below every egress, so it only narrows.
+
+  None of these is an egress of its own outside the tree's counts. So
+  with either count at zero, no edge can lead to a failed comparison.
+- **Where the counts are kept.** They change wherever a policy is set:
+  - a root or a child added;
+  - a fork's copies;
+  - a change (policy, move, narrowing), from the subtree's new policies;
+  - an end, of the cell or of its cascade.
+
+  Restores build the tree through the same paths.
+- **Checks of a planned change.** These read the counts as the change
+  would leave them (`After::policed`, a step per cell of the subtree,
+  charged). So the move that sets the first egress or the first
+  ceiling is checked in full.
+- **Tests.** `Tree::check` recounts. The property tests compare every
+  check with the oracle, which has no fast path, over random trees,
+  policies and handles.
+- **Benchmarks.** `cell.handle_pass` (default policies) takes the fast
+  path. `cell.handle_pass_policed` measures the same pass in a tree
+  with policies, where the check walks. The honest and hostile shapes
+  all set policies, so they walk.
+
+**`ends` without per-grant cost on a revocation.**
+- A batched revocation (a handle passed on `BATCH` times or more) takes
+  its grants out of the counts as `unindex_freed` compacts `by_holder`
+  and `by_object`. Both indices are grouped by cell, so there is one
+  walk of `ends` per cell, not one per grant.
+- A count that reaches 0 stays in the list until zeros are half of it,
+  and then all go in one pass. So ending a subtree is linear.
+  `Grants::check` compares only the counts that are not 0.
+- On the host, a revocation of 101 grants costs 12.3k instructions, where
+  main costs 10.8k and the first build of this change cost 17.2k.
+
+**A move needs no pending chain.** What a new ancestor of a moved
+subtree reaches through it, a cell of the subtree with a handle end
+reaches too. That cell's ceiling is within the ancestor's, because
+ceilings are clamped to the parent's on every add, move and policy
+change (`ceilings_stay_within_the_parents` holds this). So only the
+records of `extra` mark cells as pending. With that rule removed, the
+property test fails.
+
+**A cell without ends is not walked.** It is checked on its own: its
+egress must be within its ceiling, since its subtree's egress is within
+its own. This covers a non-leaf whose egress is wider than its ceiling,
+which the D9 shortcut caught only for leaves.
+
+**Holds.**
+- A check outside a hold has the whole bound.
+- The kernel opens one hold for the promotions at a parent's end.
+- Each check of `copy_endpoints`, one per channel, still has its own
+  bound, so a fork's copies are bounded per channel, not per fork.
 
 ### Not changed
 
-Snapshot format, control protocol version, audit record format,
-`bench/baseline.json`.
+Snapshot format, control protocol version, audit record format. In
+`bench/baseline.json`, only `cell.exposure_check` and
+`cell.handle_pass_policed` are added.
