@@ -339,8 +339,15 @@ impl Disk {
         *entry = cut.min(*entry);
     }
 
+    fn works(&self) -> Result<()> {
+        match self.failed {
+            true => Err(Error::Io),
+            false => Ok(()),
+        }
+    }
+
     fn has_changes(&self) -> bool {
-        !self.names.is_empty() || !self.files.is_empty() || self.headers
+        !self.names.is_empty() || !self.files.is_empty()
     }
 
     /// Whether the tree is being read for the other log.
@@ -728,8 +735,9 @@ impl Tables {
         }
     }
 
-    /// The stored file `fd` is open on, and whether for writing.
-    fn stored(&mut self, fd: Fd) -> Result<(Ino, &mut Stored)> {
+    /// The stored file `fd` is open on, if `d` works.
+    fn stored(&mut self, d: &Disk, fd: Fd) -> Result<(Ino, &mut Stored)> {
+        d.works()?;
         let (ino, _) = self.file(fd)?;
         match &mut self.inode_mut(ino).node {
             Node::Stored(file) => Ok((ino, file)),
@@ -737,7 +745,10 @@ impl Tables {
         }
     }
 
-    /// [`read_with`](Self::read_with) of a volume's file.
+    /// [`read_with`](Self::read_with) of a volume's file, out of the way of
+    /// files in memory; [`Error::IsDir`] without a disk.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn read_stored(
         &mut self,
         fd: Fd,
@@ -746,7 +757,7 @@ impl Tables {
         drain: impl FnOnce(&[u8]) -> bool,
     ) -> Result<Option<usize>> {
         self.with_disk(|t, d| {
-            let (ino, file) = t.stored(fd)?;
+            let (ino, file) = t.stored(d, fd)?;
             let off = (at % BLOCK as u64) as usize;
             let left = file.size.saturating_sub(at);
             let n = left.min((BLOCK - off).min(len) as u64) as usize;
@@ -765,7 +776,7 @@ impl Tables {
             d.fetch(key, file, off + len.min(left as usize));
             Err(Error::Wait)
         })
-        .unwrap_or(Err(Error::Io))
+        .unwrap_or(Err(Error::IsDir))
     }
 
     /// Makes sure block `key` of stored file `fd` can be written, `whole`
@@ -778,7 +789,7 @@ impl Tables {
             self.begin(d);
         }
         self.admit(d)?;
-        let (_, file) = self.stored(fd)?;
+        let (_, file) = self.stored(d, fd)?;
         let place = file.map.get(key.1 as usize).copied().unwrap_or(HOLE);
         let more = match d.cache.state(key) {
             Some(State::Loading(_)) if !whole => return Err(Error::Wait),
@@ -804,7 +815,7 @@ impl Tables {
         fill: impl FnOnce(&mut [u8]) -> bool,
     ) -> Result<Option<usize>> {
         self.with_disk(|t, d| {
-            let (ino, file) = t.stored(fd)?;
+            let (ino, file) = t.stored(d, fd)?;
             let most = u64::from(d.shape.blocks) * BLOCK as u64;
             let off = (at % BLOCK as u64) as usize;
             let n = (BLOCK - off).min(len);
@@ -826,7 +837,7 @@ impl Tables {
             if !d.cache.write(key, |b| fill(&mut b[off..off + n])) {
                 return Ok(None);
             }
-            let (_, file) = t.stored(fd)?;
+            let (_, file) = t.stored(d, fd)?;
             grow(&mut file.map, block + 1);
             d.span += more as u32;
             file.size = file.size.max(end);
@@ -842,12 +853,12 @@ impl Tables {
             return Err(Error::Invalid);
         }
         self.with_disk(|t, d| {
-            let (ino, _) = t.stored(fd)?;
+            let (ino, _) = t.stored(d, fd)?;
             if size > u64::from(d.shape.blocks) * BLOCK as u64 {
                 return Err(Error::TooBig);
             }
             t.admit(d)?;
-            let (_, file) = t.stored(fd)?;
+            let (_, file) = t.stored(d, fd)?;
             let blocks = size.div_ceil(BLOCK as u64) as usize;
             // Bytes past the new end of its last block must read as zero
             // later.
@@ -863,7 +874,7 @@ impl Tables {
                     });
                 }
             }
-            let (_, file) = t.stored(fd)?;
+            let (_, file) = t.stored(d, fd)?;
             d.cut(ino, file, blocks);
             file.size = size;
             d.changed(ino, blocks as u32);
@@ -1026,7 +1037,7 @@ impl Tables {
             if d.failed || d.flying.len() >= FLYING_MAX {
                 return None;
             }
-            if d.commit.is_none() && d.has_changes() {
+            if d.commit.is_none() && (d.wanted || d.has_changes()) {
                 let since = *d.since.get_or_insert(now);
                 if d.wanted
                     || d.changes >= CHANGES_MAX
@@ -1051,18 +1062,16 @@ impl Tables {
         })?
     }
 
-    /// [`Volume::done`](crate::Volume::done); whether the volume works on.
-    pub(crate) fn request_done(
-        &mut self,
-        tag: u32,
-        ok: bool,
-        read: impl FnMut(usize, &mut Block),
-    ) -> bool {
-        let Some(d) = self.disk_mut() else {
-            return true;
-        };
-        d.done(tag, ok, read);
-        !d.failed
+    /// [`Volume::done`](crate::Volume::done).
+    pub(crate) fn request_done(&mut self, tag: u32, ok: bool, read: impl FnMut(usize, &mut Block)) {
+        if let Some(d) = self.disk_mut() {
+            d.done(tag, ok, read);
+        }
+    }
+
+    /// `Io` if these tables' disk failed: so does every call on them then.
+    pub(crate) fn disk_works(&self) -> Result<()> {
+        self.disk().map_or(Ok(()), Disk::works)
     }
 
     /// [`Volume::sync`](crate::Volume::sync).
@@ -1070,7 +1079,7 @@ impl Tables {
         let Some(d) = self.disk_mut() else {
             return 0;
         };
-        match d.has_changes() {
+        match d.has_changes() || d.headers {
             true => {
                 d.wanted = true;
                 d.number + 1
@@ -1097,6 +1106,12 @@ impl Tables {
 
     pub(crate) fn durable(&self) -> u64 {
         self.disk().map_or(0, |d| d.durable)
+    }
+
+    /// Leaves no free place on disk, which no call can do, for tests.
+    #[cfg(test)]
+    pub(crate) fn take_all_places(&mut self) {
+        self.disk_mut().unwrap().used.0.fill(!0);
     }
 
     /// Blocks the volume's cache holds, for tests.

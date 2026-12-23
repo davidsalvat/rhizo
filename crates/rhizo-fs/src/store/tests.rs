@@ -1151,6 +1151,24 @@ fn a_failed_request_fails_the_volume_for_good() {
 }
 
 #[test]
+fn a_commit_without_a_place_for_its_data_fails_the_volume() {
+    let (disk, entry) = made(SMALL);
+    let mut m = Machine::new(disk, &entry);
+    let fd = m.open("/v/f", CREATE).unwrap();
+    m.write(fd, 0, b"data").unwrap();
+    m.volume.with(|t| t.take_all_places());
+    m.volume.sync().unwrap();
+    m.send();
+    assert!(m.flying.is_empty());
+    let io = Error::Io;
+    assert_eq!(m.volume.durable(), Err(io));
+    assert_eq!(m.volume.sync(), Err(io));
+    assert_eq!(m.fs.fstat(fd).err(), Some(io));
+    assert_eq!(m.fs.seek(fd, 0, crate::Whence::End), Err(io));
+    assert_eq!(m.fs.read_position(fd, None), Err(io));
+}
+
+#[test]
 fn a_commit_whose_flush_failed_is_dropped() {
     let (disk, entry) = made(SMALL);
     let mut m = Machine::new(disk, &entry);
@@ -1169,6 +1187,10 @@ fn a_commit_whose_flush_failed_is_dropped() {
     assert_eq!(dropped, Some(3));
     let mut m = Machine::again(m.disk, &entry, last);
     assert_eq!(m.dump()["/v/f"].as_deref(), Some(&b"kept"[..]));
+    // Only read, so never written.
+    m.now += 2 * COMMIT_MS;
+    m.send();
+    assert!(m.flying.is_empty() && !m.volume.is_committing());
     m.fs.mkdir(None, b"/v/d").unwrap();
     m.sync();
     m.disk.cut(|| false);

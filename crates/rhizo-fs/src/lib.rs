@@ -201,6 +201,25 @@ struct File {
 }
 
 impl File {
+    /// [`Tables::read_with`] of this file.
+    #[inline]
+    fn read_with(&self, at: u64, len: usize, drain: impl FnOnce(&[u8]) -> bool) -> Option<usize> {
+        const HOLE: Block = [0; BLOCK];
+        let (b, off) = (at as usize / BLOCK, at as usize % BLOCK);
+        let n = self
+            .size
+            .saturating_sub(at)
+            .min((BLOCK - off).min(len) as u64) as usize;
+        if n == 0 {
+            return Some(0);
+        }
+        let block = match self.blocks.get(b) {
+            Some(Some(block)) => &block[..],
+            _ => &HOLE[..],
+        };
+        drain(&block[off..off + n]).then_some(n)
+    }
+
     /// Blocks written (holes excluded).
     fn held(&self) -> u64 {
         self.blocks.iter().filter(|b| b.is_some()).count() as u64
@@ -985,29 +1004,16 @@ impl Tables {
         len: usize,
         drain: impl FnOnce(&[u8]) -> bool,
     ) -> Result<Option<usize>> {
-        const HOLE: Block = [0; BLOCK];
         if self.views.is_some()
             && let Some(file) = self.through(fd)?
         {
-            return file.with(|t, fd| match t.disk() {
-                Some(_) => t.read_stored(fd, at, len, drain),
-                None => t.read_with(fd, at, len, drain),
+            return file.with(|t, fd| match t.file_of(fd) {
+                Ok((_, file, _)) => Ok(file.read_with(at, len, drain)),
+                Err(_) => t.read_stored(fd, at, len, drain),
             });
         }
         let (_, file, _) = self.file_of(fd)?;
-        let (b, off) = (at as usize / BLOCK, at as usize % BLOCK);
-        let n = file
-            .size
-            .saturating_sub(at)
-            .min((BLOCK - off).min(len) as u64) as usize;
-        if n == 0 {
-            return Ok(Some(0));
-        }
-        let block = match file.blocks.get(b) {
-            Some(Some(block)) => &block[..],
-            _ => &HOLE[..],
-        };
-        Ok(drain(&block[off..off + n]).then_some(n))
+        Ok(file.read_with(at, len, drain))
     }
 
     /// Whether file `fd` has a block holding byte `at` (a write there takes
@@ -1017,7 +1023,7 @@ impl Tables {
             && let Ok(Some(file)) = self.through(fd)
         {
             // Data of a volume on disk takes no memory of the cell.
-            return file.with(|t, fd| t.disk().is_some() || t.holds_block(fd, at));
+            return file.with(|t, fd| t.holds_block(fd, at) || t.disk().is_some());
         }
         self.file_of(fd).is_ok_and(|(_, file, _)| {
             file.blocks
@@ -1134,7 +1140,10 @@ impl Tables {
             },
             Target::View(_) | Target::Revoked => {
                 let file = self.through(fd)?.ok_or(Error::Io)?;
-                file.with(|t, fd| t.file(fd).map_or(0, |(_, size)| size))
+                file.with(|t, fd| match t.file(fd) {
+                    Err(Error::Io) => Err(Error::Io),
+                    file => Ok(file.map_or(0, |(_, size)| size)),
+                })?
             }
             _ => return Err(Error::Invalid), // ESPIPE on Linux; checked by callers
         };
@@ -1251,7 +1260,10 @@ impl Tables {
         };
         match &self.inode(ino).node {
             Node::File(f) => Ok((ino, f.size)),
-            Node::Stored(f) => Ok((ino, f.size)),
+            Node::Stored(f) => {
+                self.disk_works()?;
+                Ok((ino, f.size))
+            }
             _ => Err(Error::IsDir),
         }
     }

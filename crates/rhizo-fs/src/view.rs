@@ -38,7 +38,7 @@
 //! socket names cannot be made in one (`EPERM`).
 
 use super::*;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// The lock a [`Volume`]'s tree is behind, given by the kernel (a spinlock
 /// across CPUs) or by host tests: `with` runs `f` once on the tree, alone.
@@ -57,8 +57,6 @@ struct Shared {
     tree: Box<dyn Lock>,
     /// Bytes the volume may hold (data blocks and names).
     limit: AtomicU64,
-    /// Whether its disk failed: every call on it then fails with `EIO`.
-    failed: AtomicBool,
 }
 
 impl core::fmt::Debug for Volume {
@@ -104,7 +102,6 @@ impl Volume {
         Volume(Arc::new(Shared {
             tree: lock(t),
             limit: AtomicU64::new(u64::MAX),
-            failed: AtomicBool::new(false),
         }))
     }
 
@@ -122,9 +119,7 @@ impl Volume {
     /// which copies block `i` of what a read read. A request that failed,
     /// or that the disk never answered, fails the volume for good.
     pub fn done(&self, tag: u32, ok: bool, read: impl FnMut(usize, &mut [u8; BLOCK])) {
-        if !self.with(|t| t.request_done(tag, ok, read)) {
-            self.0.failed.store(true, Ordering::Relaxed);
-        }
+        self.with(|t| t.request_done(tag, ok, read));
     }
 
     /// Whether a commit is under way.
@@ -135,28 +130,25 @@ impl Volume {
     /// Asks for a commit of every change made so far: they are durable once
     /// [`durable`](Self::durable) reaches the number returned.
     pub fn sync(&self) -> Result<u64> {
-        self.working()?;
-        Ok(self.with(Tables::sync))
+        self.with(|t| {
+            t.disk_works()?;
+            Ok(t.sync())
+        })
     }
 
     /// The last commit a power loss leaves whole.
     pub fn durable(&self) -> Result<u64> {
-        self.working()?;
-        Ok(self.with(|t| t.durable()))
+        self.with(|t| {
+            t.disk_works()?;
+            Ok(t.durable())
+        })
     }
 
     /// What [`Attach`](store::attach::Attach) needs to attach this volume
     /// again if it failed; `None` if it did not. Nothing of it may be in
     /// flight then.
     pub fn last(&self) -> Option<store::attach::Last> {
-        self.working().is_err().then(|| self.with(|t| t.last()))?
-    }
-
-    fn working(&self) -> Result<()> {
-        match self.0.failed.load(Ordering::Relaxed) {
-            true => Err(Error::Io),
-            false => Ok(()),
-        }
+        self.with(|t| t.disk_works().err().and_then(|_| t.last()))
     }
 
     /// `NoSpace` unless tree `t` has room for `more` bytes under `limit`.
@@ -388,11 +380,7 @@ impl Tables {
     /// descriptors, `Io` once its view is revoked.
     pub(crate) fn through(&self, fd: Fd) -> Result<Option<&ViewFd>> {
         match self.desc(fd)?.target {
-            Target::View(i) => {
-                let file = self.views().and_then(|v| v.file(i));
-                file.map_or(Ok(()), |f| f.volume.working())?;
-                Ok(file)
-            }
+            Target::View(i) => Ok(self.views().and_then(|v| v.file(i))),
             Target::Revoked => Err(Error::Io),
             _ => Ok(None),
         }
@@ -412,9 +400,9 @@ impl Tables {
         if change && !live.write {
             return Err(Error::ReadOnly);
         }
-        live.volume.working()?;
         let limit = &live.volume.0.limit;
         live.volume.with(|t| {
+            t.disk_works()?;
             if change {
                 t.admit_change()?;
             }
@@ -549,7 +537,10 @@ impl Tables {
 
     /// `fstat` of a descriptor opened through a live view.
     pub(crate) fn fstat_view(file: &ViewFd) -> Result<Option<Stat>> {
-        let stat = file.with(|t, fd| t.fstat(fd))?;
+        let stat = file.with(|t, fd| {
+            t.disk_works()?;
+            t.fstat(fd)
+        })?;
         Ok(stat.map(|s| Stat {
             ino: view_ino(file.mount, s.ino),
             ..s
@@ -566,6 +557,7 @@ impl Tables {
         let file = self.through(fd)?.ok_or(Error::NotDir)?;
         let m = file.mount;
         let taken = file.with(|t, vfd| {
+            t.disk_works()?;
             t.desc_mut(vfd)?.offset = offset;
             t.read_dir(vfd, |e| {
                 emit(&DirEntry {
@@ -587,10 +579,10 @@ impl Tables {
     ) -> Result<Option<usize>> {
         let limit = &file.volume.0.limit;
         file.with(|t, fd| {
-            if t.disk().is_some() {
-                return t.write_stored(fd, at, len, fill);
-            }
             if !t.holds_block(fd, at) {
+                if t.disk().is_some() {
+                    return t.write_stored(fd, at, len, fill);
+                }
                 Volume::room(t, limit, BLOCK as u64)?;
             }
             t.write_with(fd, at, len, fill)
@@ -923,7 +915,6 @@ impl Tables {
         let volume = Volume(Arc::new(Shared {
             tree: lock(tree),
             limit: AtomicU64::new(u64::MAX),
-            failed: AtomicBool::new(false),
         }));
         let m = self.add_mount(Mount {
             at: root,
