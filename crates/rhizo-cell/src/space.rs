@@ -261,6 +261,13 @@ impl WxRanges {
         self.0.as_deref().map_or(&[], |m| m.wipe.as_slice())
     }
 
+    /// The first address after `addr` where a wipe range starts or ends,
+    /// or `u64::MAX`: up to it, all is wiped or nothing is.
+    pub fn wiped_until(&self, addr: u64) -> u64 {
+        let edges = self.wiped().iter().flat_map(|&(s, e)| [s, e]);
+        edges.into_iter().find(|&at| at > addr).unwrap_or(u64::MAX)
+    }
+
     /// Whether `addr` lies in a write-or-execute range.
     pub fn contains(&self, addr: u64) -> bool {
         self.ranges().iter().any(|&(s, e)| (s..e).contains(&addr))
