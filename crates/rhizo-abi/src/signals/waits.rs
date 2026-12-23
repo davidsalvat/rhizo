@@ -405,6 +405,36 @@ pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
     }
 }
 
+/// Whether posting `n` into `cell` would end a thread's wait, decided from
+/// the cell's records alone: what [`wake_waiters`] would then do, which
+/// may write the cell's memory (a sleep's time left, a wait's
+/// `siginfo`). A signal the cell ignores, or that every waiting thread it
+/// may go to blocks and does not wait for, wakes none.
+pub(crate) fn wakes(cell: &Cell, n: &rhizo_cell::signals::Notice) -> bool {
+    let b = signals::bit(n.sig);
+    let Some(s) = cell.signals.as_deref() else {
+        // No record: nothing blocked, every action the default.
+        return !(signals::Action::default().ignores(n.sig) && b & UNBLOCKABLE == 0)
+            && cell.threads.iter().any(|t| waits(t.wait));
+    };
+    cell.threads
+        .iter()
+        .filter(|t| (n.tid == 0 || t.tid == n.tid) && waits(t.wait))
+        .any(|t| {
+            let waited = s.thread(t.tid).is_some_and(
+                |ts| matches!(ts.blocking, Blocking::TimedWait { set, .. } if set & b != 0),
+            );
+            let open = s.mask(t.tid) & b & !UNBLOCKABLE == 0;
+            let acts = b & UNBLOCKABLE != 0 || !s.action(n.sig).ignores(n.sig);
+            waited || (open && acts)
+        })
+}
+
+/// Whether a thread in `wait` waits in a call a signal can end.
+fn waits(wait: Wait) -> bool {
+    !matches!(wait, Wait::Ready | Wait::Commit { .. })
+}
+
 /// The waiting thread's call is over (it runs next); its saved mask stays
 /// for the frame of the handler it runs.
 fn running_off(s: &mut Signals, tid: u32) {

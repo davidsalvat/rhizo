@@ -8,7 +8,7 @@
 
 use super::*;
 use rhizo_abi::Delivered;
-use rhizo_cell::signals::{Notice, Notices};
+use rhizo_cell::signals::{Notice, Notices, SIGKILL};
 use rhizo_hal::PhysicalMemory;
 
 /// Whether notices between cells wait for the host to post them (design
@@ -20,6 +20,81 @@ pub(super) static NOTICES: AtomicBool = AtomicBool::new(false);
 /// The notices waiting for the host (design D8, 3), taken under the
 /// sockets' lock by senders, alone by the host.
 static TABLE: Global<Notices> = Global::new(Notices::new());
+
+/// Notices posted to parked cells whose tables did not fit and that wake
+/// one of their threads (posting may write their memory), kept for when
+/// they have their tables again (`park::Unparked::Kept`); oldest first.
+static KEPT: Global<Vec<Notice>> = Global::new(Vec::new());
+
+/// Whether [`KEPT`] holds a notice: one load where a parked cell gets its
+/// tables back.
+static KEPT_ANY: AtomicBool = AtomicBool::new(false);
+
+/// Notices dropped because [`KEPT`] was full: within the senders' own
+/// bounds per domain and per target, or with no room left in the heap.
+pub(super) static KEPT_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether notices are kept for cell `id`.
+pub(super) fn has_kept(id: u32) -> bool {
+    KEPT_ANY.load(Ordering::Acquire) && KEPT.with(|k| k.iter().any(|n| n.target == id))
+}
+
+/// Keeps `n` for its parked target, within the bounds of the senders'
+/// table: a standard signal already kept for the same thread merges with
+/// it, at most [`DIRECTED_MAX`] naming a thread or real-time per target
+/// and [`DOMAIN_NOTICES_MAX`] per sending domain. Past them, or with no
+/// room in the heap, it is dropped and counted in [`KEPT_DROPPED`].
+fn keep_notice(n: Notice) {
+    use rhizo_cell::signals::{DIRECTED_MAX, DOMAIN_NOTICES_MAX, realtime};
+    let kept = KEPT.with(|k| {
+        let rt = realtime(n.sig);
+        if let Some(m) = k
+            .iter_mut()
+            .find(|m| !rt && (m.target, m.tid, m.sig) == (n.target, n.tid, n.sig))
+        {
+            m.info = n.info;
+            return true;
+        }
+        let directed = |m: &Notice| m.target == n.target && (m.tid != 0 || realtime(m.sig));
+        let fits = !((n.tid != 0 || rt)
+            && k.iter().filter(|m| directed(m)).count() >= DIRECTED_MAX)
+            && k.iter().filter(|m| m.domain == n.domain).count() < DOMAIN_NOTICES_MAX
+            && k.try_reserve(1).is_ok();
+        if fits {
+            k.push(n);
+            KEPT_ANY.store(true, Ordering::Release);
+        }
+        fits
+    });
+    if !kept {
+        KEPT_DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Posts the notices kept for `live`, which has its tables again, oldest
+/// first: whether a thread of it can run now.
+#[cold]
+#[inline(never)]
+pub(super) fn post_kept(live: &mut Live) -> bool {
+    let id = live.cell.id;
+    let mine = KEPT.with(|k| {
+        let mut mine = Vec::new();
+        k.retain(|n| {
+            let other = n.target != id;
+            if !other {
+                mine.push(*n);
+            }
+            other
+        });
+        KEPT_ANY.store(!k.is_empty(), Ordering::Release);
+        mine
+    });
+    let mut runs = false;
+    for notice in mine {
+        runs |= post(live, notice);
+    }
+    runs
+}
 
 /// A system call files `notice` for the host: whether it fit. The boot
 /// CPU is told as of a request on a kernel endpoint ([`asked`]): it looks
@@ -47,6 +122,13 @@ pub(super) fn retarget(old: u32, new: u32) {
 }
 
 impl Host {
+    /// Posts the notices filed, as the host's loop does, without running a
+    /// cell (tests).
+    #[cfg(feature = "ktest")]
+    pub fn post_notices(&mut self) {
+        self.serve_notices();
+    }
+
     /// Files signal `sig` for cell `target` as another cell's system call
     /// would, without the host posting it yet (tests).
     #[cfg(feature = "ktest")]
@@ -75,6 +157,24 @@ impl Host {
         for notice in TABLE.with(Notices::take) {
             self.post_notice(notice);
         }
+        if KEPT_ANY.load(Ordering::Acquire) {
+            self.forget_kept();
+        }
+    }
+
+    /// Drops the notices kept for cells that ended before they could take
+    /// them.
+    #[cold]
+    #[inline(never)]
+    fn forget_kept(&mut self) {
+        let mut kept = KEPT.with(core::mem::take);
+        kept.retain(|n| self.locked(|s| s.sched.find(n.target).is_some()));
+        KEPT.with(|k| {
+            // Kept meanwhile: none, on this CPU, which alone keeps them.
+            kept.append(k);
+            KEPT_ANY.store(!kept.is_empty(), Ordering::Release);
+            *k = kept;
+        });
     }
 
     /// Posts `notice` into its target: a live one is taken out of the
@@ -82,11 +182,34 @@ impl Host {
     /// a suspended one keeps it for its resume, within the bounds of
     /// [`Held`](rhizo_cell::signals::Held); any other target is gone, and
     /// the notice with it.
+    ///
+    /// A parked one whose tables do not fit (change `park-idle-cells`)
+    /// stays parked: a notice that wakes none of its threads is posted
+    /// into its records, which needs no tables, and ends it if it is
+    /// `SIGKILL`; one that wakes a thread is kept, and the cell runs next,
+    /// to get it with its tables ([`post_kept`]), or end as a fault if
+    /// they still do not fit, as it would at its deadline.
     fn post_notice(&mut self, notice: Notice) {
         if self.suspended.contains(&notice.target) {
             self.held_signals.hold(notice);
-        } else if let Some((mut live, wake)) = self.take_cell(notice.target) {
-            let runs = post(&mut live, notice);
+        } else if let Some((mut live, wake)) = self.take_to_end(notice.target) {
+            let mut runs = false;
+            match park::unpark(&mut live) {
+                park::Unparked::Refused if notice.sig == SIGKILL => {
+                    self.end(live, Ending::Signal(SIGKILL.into()));
+                    return;
+                }
+                park::Unparked::Refused
+                    if has_kept(live.cell.id) || live.abi.notice_wakes(&live.cell, &notice) =>
+                {
+                    keep_notice(notice);
+                    self.requeue(live, None);
+                    return;
+                }
+                park::Unparked::Refused | park::Unparked::Back => {}
+                park::Unparked::Kept => runs = post_kept(&mut live),
+            }
+            runs |= post(&mut live, notice);
             self.requeue(live, if runs { None } else { wake });
         }
     }

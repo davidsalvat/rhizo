@@ -171,6 +171,40 @@ does not change (decided by the coordinator, in task 2.1).
   x86_64 (1,249 against 334), and every one wakes on its deadline once
   the memory held is given back.
 
+**Short of memory for its tables.** A parked cell gets its tables back
+when it runs, or when the host takes it for an operation; if they do not
+fit, it ends as a fault when it runs, as at its deadline. First built,
+a host wake-up (`Host::wake`) or a signal from another cell
+(`post_notice`) took the cell like any operation: its tables did not
+fit, the operation found no live cell, and the wake-up or the signal was
+lost. In `memory_pressure_fails_cells_not_the_kernel` the flood leaves
+memory full, `wake`'s `false` was not checked, and the cell slept its
+hour: the 30 s stalls of issue #486. Now:
+- `wake` changes only the cell's threads: it stays parked and runs next.
+- A notice is decided from the cell's records alone
+  (`Abi::notice_wakes`, which needs no tables): one it ignores, or that
+  every waiting thread blocks and does not wait for, is posted into its
+  records (pending, if blocked) and the cell stays parked and asleep, so
+  a peer cannot make it run, and end for lack of memory, by signalling
+  it. `SIGKILL` ends it there.
+- One that wakes a thread may write its memory (a sleep's time left, a
+  wait's `siginfo`): it is kept (`signals::KEPT`), and the cell runs
+  next. Kept notices are posted, before any newer one, where a parked
+  cell gets its tables back for real: `run_slice` and `Host::take`
+  (outside the scheduler's lock, as posting takes `SHARING`), which
+  `unpark`'s `#[must_use]` answer (`Unparked::Kept`) makes them do; the
+  two looks at a cell's memory under that lock (tests and benchmarks)
+  leave such a cell parked. A suspend goes through `Host::take`.
+- The kept table has the senders' bounds: standard signals kept for the
+  same target and thread merge, at most `DIRECTED_MAX` naming a thread or
+  real-time per target and `DOMAIN_NOTICES_MAX` per sending domain, and
+  its room is reserved before each push. Past a bound, or with no room
+  in the heap, the notice is dropped and counted (`KEPT_DROPPED`), as a
+  full senders' table refuses with `EAGAIN`. Notices kept for cells that
+  ended first are dropped when the host next serves notices.
+- Ordinary slices pay nothing: the kept table is looked at only where a
+  parked cell gets its tables back.
+
 ## D5. Later steps (not in this change)
 
 1. **Compress parked private pages** (zero runs, then a fast LZ). This
