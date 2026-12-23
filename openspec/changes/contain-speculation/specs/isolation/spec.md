@@ -23,7 +23,7 @@ missing.
 
 #### Scenario: A CPU that lacks one
 - **WHEN** the kernel starts on a CPU without a barrier for its predictors
-- **THEN** the console names it before the first cell runs
+- **THEN** before the first cell runs the console names it, says that no barrier keeps cells of different domains apart, and that domains that do not trust each other need a VM each
 
 ### Requirement: Performance counters stay the kernel's
 A cell SHALL NOT read or program the CPU's performance counters, on any
@@ -41,6 +41,10 @@ table. A number out of range SHALL get the same answer as before.
 #### Scenario: Bounded index
 - **WHEN** an index is bounded to a table of any length, zero included
 - **THEN** an index below the length is unchanged and any other becomes 0
+
+#### Scenario: Address outside the cell's half
+- **WHEN** a system call copies to or from an address past the end of the cell's half
+- **THEN** it returns `-EFAULT`, and an address that a wrongly guessed check lets through has the bits above that half cleared before a table is read
 
 #### Scenario: Descriptor out of range
 - **WHEN** a cell passes a descriptor past its table, up to 2^32 - 1, to a call that takes one

@@ -58,6 +58,7 @@ mod sharing;
 mod signals;
 mod smp;
 mod snapshots;
+mod speculation;
 mod stack;
 mod threads;
 mod views;
@@ -90,6 +91,7 @@ const AREAS: &[&[TestCase]] = &[
     isolation::ALL,
     quotas::ALL,
     leaks::ALL,
+    speculation::ALL,
     hierarchy::ALL,
     modules::ALL,
     collusion::ALL,

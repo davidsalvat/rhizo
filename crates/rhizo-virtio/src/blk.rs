@@ -11,8 +11,8 @@
 
 use crate::{
     ACKNOWLEDGE, BLOCK_DEVICE, DESC_F_WRITE, DRIVER, DRIVER_OK, DeviceRegisters, FEATURES_OK,
-    FRAME, PhysicalMemory, ProbeError, QUEUE_SIZE, Queue, Transport, USED_AT, mmio,
-    negotiate_until, pci, ring,
+    FRAME, PhysicalMemory, ProbeError, QUEUE_SIZE, Queue, Transport, mmio, negotiate_until, pci,
+    ring,
 };
 
 /// `VIRTIO_BLK_F_RO`: the device refuses writes.
@@ -259,19 +259,10 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioBlk<R, M> {
         }
         let answer = match self.lost {
             true => None,
-            false => {
-                self.regs.barrier();
-                if Queue::read16(&self.mem, self.queue.frame + USED_AT + 2) == self.queue.used {
-                    return None;
-                }
-                // The entry, the status and the data after the index.
-                self.regs.barrier();
-                self.queue
-                    .take_used_entry(&self.mem)
-                    .filter(|(id, _)| id % u32::from(CHAIN) == 0)
-                    .map(|(id, len)| (id as usize / usize::from(CHAIN), len as usize))
-                    .filter(|&(tag, _)| tag < REQUESTS && self.busy & 1 << tag != 0)
-            }
+            false => self
+                .queue
+                .take_entry(&self.mem, &mut self.regs)?
+                .map(|(head, len)| (usize::from(head / CHAIN), len as usize)),
         };
         let (tag, ok) = match answer {
             Some((tag, len)) => {

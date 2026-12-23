@@ -21,6 +21,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Bound::{Excluded, Unbounded};
+use rhizo_hal::index;
 
 /// Milliseconds after which a change is committed though nobody asked.
 pub const COMMIT_MS: u64 = 5000;
@@ -774,7 +775,9 @@ impl Tables {
             if let Some(block) = d.cache.hit(key) {
                 return Ok(drain(&block[off..off + n]).then_some(n));
             }
-            let place = file.map.get(key.1 as usize).copied().unwrap_or(HOLE);
+            let place = index::get(&file.map, key.1 as usize)
+                .copied()
+                .unwrap_or(HOLE);
             if place == HOLE && d.cache.state(key).is_none() {
                 return Ok(drain(&[0; BLOCK][..n]).then_some(n));
             }
@@ -797,7 +800,9 @@ impl Tables {
         }
         self.admit(d)?;
         let (_, file) = self.stored(d, fd)?;
-        let place = file.map.get(key.1 as usize).copied().unwrap_or(HOLE);
+        let place = index::get(&file.map, key.1 as usize)
+            .copied()
+            .unwrap_or(HOLE);
         let more = match d.cache.state(key) {
             Some(State::Loading(_)) if !whole => return Err(Error::Wait),
             None if !whole && place != HOLE => {
