@@ -528,6 +528,25 @@ In a bundle a binding applies to every member that holds the label.
   from bytes anyone may have written.
 - `save --with-views` keeps a volume's record and what is open on it.
 
+**As built (task 3.3b).**
+
+- A copy's grant on a volume has `read` only, and so has its mount: the
+  right is looked at where each call reaches the volume, so descriptors that
+  were open for writing get `EROFS` too. A copy of a copy is the same.
+- A copy takes over a call its source was making. It repeats the call from
+  the bytes already moved: a read goes on; a write returns those bytes, or
+  `EROFS` if there were none.
+  A thread waiting for a commit waits for it in the copy as well.
+- A template keeps the source's grant, so the volume stays attached while no
+  copy runs. Revoking that grant takes the volume from the template and from
+  every copy.
+- A copy restored from a template's snapshot finds each view by the key of
+  the template's grant, not by its label: the grants of owners have none.
+- A child a cell makes gets no volume, nor any other view: its calls in
+  progress on one end with `EIO`.
+- To let one copy write, the host revokes its grant and grants the volume
+  again: a cell holds one grant on a volume.
+
 **Why copies only read.** Two copies of one agent believe they are the
 same process: same buffers, same open database, same position. Both
 writing one volume would corrupt what a single process would not, without

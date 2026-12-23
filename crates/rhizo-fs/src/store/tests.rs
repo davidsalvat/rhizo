@@ -1641,3 +1641,31 @@ fn a_read_only_view_is_not_written_through_a_forged_descriptor() {
     assert_eq!(m.call(|fs| fs.truncate(r, 0)), Err(Error::ReadOnly));
     assert_eq!(rest(&mut m, r).unwrap(), b"as it was");
 }
+
+/// Spec `fork`, "Copies read their source's volumes": a copy changes
+/// nothing on the volume, through a descriptor open for writing too; one
+/// with no volume to write goes on sharing its source's tables.
+#[test]
+fn copies_only_read_volumes() {
+    let (disk, entry) = made(SMALL);
+    let mut m = Machine::new(disk, &entry);
+    let fd = m.open("/v/f", CREATE).unwrap();
+    m.write(fd, 0, b"data").unwrap();
+    let mut copy = m.fs.clone();
+    copy.only_read_volumes();
+    assert!(!copy.shares_with(&m.fs));
+    assert_eq!(copy.write(fd, b"copy", Some(0)), Err(Error::ReadOnly));
+    assert_eq!(copy.unlink(None, b"/v/f", false), Err(Error::ReadOnly));
+    m.write(fd, 0, b"more").unwrap();
+    let mut read = [0; 4];
+    assert_eq!(copy.read(fd, &mut read, Some(0)), Ok(4));
+    assert_eq!(&read, b"more");
+
+    let mut again = copy.clone();
+    again.only_read_volumes();
+    assert!(again.shares_with(&copy), "nothing left to change");
+    let plain = Fs::new();
+    let mut copy = plain.clone();
+    copy.only_read_volumes();
+    assert!(copy.shares_with(&plain));
+}

@@ -75,7 +75,9 @@ impl Tree {
         }
     }
 
-    /// The tables, copied first if a copy still shares them.
+    /// The tables, copied first if a copy still shares them: under the
+    /// volume's lock, up to [`INODES_MAX`] files, with allocations that may
+    /// not fail, as the first change after a fork copies a cell's own.
     pub fn tables(&mut self) -> &mut Tables {
         let shared = &mut self.shared;
         self.own.get_or_insert_with(|| {
@@ -497,6 +499,24 @@ impl Fs {
             *last = Some((before, self.clone()));
         }
         Ok(open)
+    }
+
+    /// From now on the volumes on disk mounted here are only read, through
+    /// descriptors open for writing too (a copy's, design D8 of
+    /// `add-volumes`). Files with none to write go on sharing their tables.
+    pub fn only_read_volumes(&mut self) {
+        let written = |m: &Mount| {
+            let live = m.live.as_ref().filter(|l| l.write);
+            live.is_some_and(|l| l.volume.with(|t| t.disk().is_some()))
+        };
+        let mounts = self.views().map_or(&[][..], |v| &v.mounts);
+        if !mounts.iter().flatten().any(written) {
+            return;
+        }
+        let views = self.views.as_mut().expect("just seen");
+        for m in views.mounts.iter_mut().flatten().filter(|m| written(m)) {
+            m.live.as_mut().expect("just seen").write = false;
+        }
     }
 }
 

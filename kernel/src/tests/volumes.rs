@@ -31,7 +31,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_across_suspend),
     ktest_case!(volume_gone_while_suspended),
     ktest_case!(volume_stays_recorded_in_a_save_with_views),
-    ktest_case!(volume_cell_is_not_copied),
+    ktest_case!(volume_copies_only_read),
+    ktest_case!(volume_in_a_template),
+    ktest_case!(volume_is_not_passed_to_a_child),
     // Last: no test after it has a disk.
     ktest_case!(volume_attach_ends_with_the_disk),
 ];
@@ -665,32 +667,175 @@ fn volume_stays_recorded_in_a_save_with_views() {
     detached(&mut host, before);
 }
 
-/// No way to copy a cell takes one with a volume, in a call on it or not: it
-/// goes on as it was, its volume in use (until the next step of task 3.3 of
-/// `add-volumes`, copies that only read).
-fn volume_cell_is_not_copied() {
+/// Lets the cells and the disk go on for a while.
+fn pause(host: &mut Host) {
+    let cell = spawn(host, "sleeper", &[b"20000"]);
+    host.run_until(crate::cell::now_ns() + 20_000_000, |_| false);
+    assert!(host.kill(cell), "over while the cell sleeps");
+}
+
+/// A cell with a volume in mode `share`, up to where it waits for `/go`.
+fn sharer(host: &mut Host) -> (u32, u32) {
+    let cell = spawn(host, "volume", &[b"share"]);
+    let g = grant(host, b"small", cell, true).expect("granted");
+    run_until(host, |h| h.output(cell) == Some(b"ready\n"));
+    (cell, g)
+}
+
+/// Spec `fork`, "Two copies of a writer": forks of a cell read what it goes
+/// on writing and change nothing, through its descriptors open for writing
+/// too, a copy of a copy among them and one suspended and resumed; so does
+/// one forked in any call on the volume, `fsync` among them.
+fn volume_copies_only_read() {
     have(b"small", SMALL);
     let before = memory::RESERVE.frames();
     let mut host = Host::new();
-    let cell = spawn(&mut host, "volume", &[b"rounds", b"100"]);
-    let g = grant(&mut host, b"small", cell, true).expect("granted");
-    for i in 0..10 {
-        host.run_until(crate::cell::now_ns() + i * 23_000, |_| false);
-        assert!(host.fork(cell, 1).is_none());
-        assert!(!host.freeze(cell), "no template of it");
-        assert_eq!(host.live(), 1);
+    let (source, _) = sharer(&mut host);
+    let mut copies = host.fork(source, 2).expect("forked");
+    copies.extend(host.fork(copies[0], 1).expect("a copy forked"));
+    let snapshot = host.suspend(copies[1]).expect("suspended");
+    copies[1] = resumed(&mut host, snapshot, Resume::Lazy);
+    for &copy in &copies {
+        assert!(host.write_file(copy, b"/go", b""));
     }
-    run_until(&mut host, |h| h.finished(cell).is_some());
-    let says = "going\nrounds ok\n".into();
-    assert_eq!(ended(&host, cell), (Ending::Exit(0), says));
-    assert_eq!(host.revoke(Actor::Host, g), Err(CapError::NotFound));
+    // The copies try to write before it does.
+    pause(&mut host);
+    assert_eq!(goes_on(&mut host, source), "ready\nwrote\n");
+    run_until(&mut host, |h| {
+        copies.iter().all(|&c| h.finished(c).is_some())
+    });
+    for copy in copies {
+        assert_eq!(ended(&host, copy), (Ending::Exit(0), "only reads\n".into()));
+    }
+    detached(&mut host, before);
 
-    // Without its volume it is copied as any other.
-    let idle = spawn(&mut host, "idle", &[]);
-    let g = grant(&mut host, b"small", idle, true).expect("granted");
-    assert!(host.fork(idle, 1).is_none());
+    let writer = spawn(&mut host, "volume", &[b"rounds", b"200"]);
+    grant(&mut host, b"small", writer, true).expect("granted");
+    run_until(&mut host, |h| h.output(writer) == Some(b"going\n"));
+    let mut copies = Vec::new();
+    for i in 0..20 {
+        host.run_until(crate::cell::now_ns() + i * 23_000, |_| false);
+        if host.finished(writer).is_none() {
+            copies.extend(host.fork(writer, 1).expect("forked"));
+        }
+    }
+    run_until(&mut host, |h| {
+        let mut all = copies.iter().chain([&writer]);
+        all.all(|&c| h.finished(c).is_some())
+    });
+    let says = "going\nrounds ok\n".into();
+    assert_eq!(ended(&host, writer), (Ending::Exit(0), says));
+    for copy in copies {
+        assert_eq!(ended(&host, copy), (Ending::Exit(0), "only reads\n".into()));
+    }
+    detached(&mut host, before);
+}
+
+/// Spec `fork`, "Copies read their source's volumes", for templates: a copy
+/// of one, or of its snapshot, reads the volume and writes nothing, also of
+/// one frozen in a call on the volume that ended since; the volume stays
+/// attached for the template alone, and goes with its grant or with it.
+fn volume_in_a_template() {
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let (template, g) = sharer(&mut host);
+    assert!(host.freeze(template));
+    let (writer, _) = sharer(&mut host);
+    assert_eq!(goes_on(&mut host, writer), "ready\nwrote\n");
+    assert!(memory::RESERVE.frames() > before, "still attached");
+    let copy = host
+        .spawn_from_template(template, true, false)
+        .expect("copy");
+    assert_eq!(goes_on(&mut host, copy), "only reads\n");
+    let snapshot = host.template_snapshot(template).expect("its snapshot");
+    let copy = resumed(&mut host, snapshot, Resume::Lazy);
+    assert_eq!(goes_on(&mut host, copy), "only reads\n");
+
+    let snapshot = host.template_snapshot(template).expect("its snapshot");
     host.revoke(Actor::Host, g).expect("revoked");
-    assert!(host.fork(idle, 1).is_some());
+    detached(&mut host, before);
+    let copy = host
+        .spawn_from_template(template, true, false)
+        .expect("copy");
+    assert_eq!(goes_on(&mut host, copy), "lost\n");
+    let copy = resumed(&mut host, snapshot, Resume::Lazy);
+    assert_eq!(goes_on(&mut host, copy), "lost\n");
+    assert!(host.drop_template(template));
+
+    // A suspended cell loaded as a template: it may write, its copies not.
+    let (cell, _) = sharer(&mut host);
+    let snapshot = host.suspend(cell).expect("suspended");
+    let template = host.load_template(snapshot);
+    let template = template.unwrap_or_else(|_| panic!("a template"));
+    let (writer, _) = sharer(&mut host);
+    assert_eq!(goes_on(&mut host, writer), "ready\nwrote\n");
+    let copy = host
+        .spawn_from_template(template, true, false)
+        .expect("copy");
+    assert_eq!(goes_on(&mut host, copy), "only reads\n");
+    assert!(host.drop_template(template));
+    detached(&mut host, before);
+
+    for i in 0..5 {
+        let cell = spawn(&mut host, "volume", &[b"rounds", b"1000000"]);
+        grant(&mut host, b"small", cell, true).expect("granted");
+        run_until(&mut host, |h| h.output(cell) == Some(b"going\n"));
+        host.run_until(crate::cell::now_ns() + i * 123_000, |_| false);
+        assert!(host.freeze(cell));
+        // The disk ends what it does for it.
+        pause(&mut host);
+        let copy = host.spawn_from_template(cell, true, false).expect("copy");
+        run_until(&mut host, |h| h.finished(copy).is_some());
+        assert_eq!(ended(&host, copy), (Ending::Exit(0), "only reads\n".into()));
+        assert!(host.drop_template(cell));
+        detached(&mut host, before);
+    }
+}
+
+/// Spec `cell-hierarchy`, "fork from inside" (design D13): a cell's child
+/// made from a template that holds a volume the cell does not has none.
+fn volume_is_not_passed_to_a_child() {
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let (template, _) = sharer(&mut host);
+    assert!(host.freeze(template));
+    let mut files = rhizo_fs::Fs::new();
+    let hello = crate::cell::test_image("hello");
+    files.put_file(b"/hello", hello).expect("a program");
+    let asker = crate::cell::test_image("asker");
+    let asker = host.spawn_with_files(asker, &[b"asker", b"kinds"], files, true, false);
+    let asker = asker.expect("spawn asker");
+    let budget = Quota {
+        memory: 48 << 20,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(asker, budget, 3), "a budget for children");
+    let spawns = rhizo_control::cell::kernel::SPAWN;
+    host.grant_kernel(asker, spawns).expect("kernel endpoint");
+    let control = rhizo_cap::Rights::CONTROL;
+    host.grant(Actor::Host, asker, template, control, b"tpl")
+        .expect("a control handle on the template");
+    host.run(|h| {
+        let children: Vec<u32> = h.tree().children(asker).collect();
+        for &child in &children {
+            h.write_file(child, b"/go", b"");
+        }
+        let said = h.output(asker).unwrap_or_default();
+        let mut lines = said.split_inclusive(|&b| b == b'\n');
+        let made = lines.any(|l| l.starts_with(b"template") && l.ends_with(b"\n"));
+        made && children.is_empty()
+    });
+    let mut theirs = host.take_finished().into_iter().map(|f| f.output);
+    assert!(
+        theirs.any(|o| o == b"lost\n"),
+        "the child reached the volume"
+    );
+    assert!(host.kill(asker));
+    host.run(|_| false);
+    assert!(host.drop_template(template));
     detached(&mut host, before);
 }
 

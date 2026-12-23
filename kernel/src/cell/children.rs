@@ -172,6 +172,7 @@ impl Host {
         });
         if views {
             child.fs = private_files(&child.fs);
+            child.disk_answered(); // a call on a volume it has not
         }
         Ok(())
     }
