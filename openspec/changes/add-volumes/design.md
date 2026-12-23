@@ -177,8 +177,8 @@ only test, so a kernel without a disk pays nothing.
 
 Changes gather in memory as the volume's **next commit**. A commit
 starts at an `fsync`, when its data reaches half the cache, 5 s after its
-first change, before a cell is saved, when the volume is detached and at
-`rhizo down`. One commit of a volume is written at a time; the `fsync`s
+first change, before a cell is saved, and, if anything changed, when the
+volume is detached and at `rhizo down`. One commit of a volume is written at a time; the `fsync`s
 that arrive meanwhile share the next one.
 
 1. The commit's blocks and changes are set apart. Later writes make the
@@ -235,18 +235,39 @@ In the same VM the volume is attached again as at the last commit whose
 flush succeeded, which the kernel keeps for each failed volume. The commit
 that failed is dropped even if it reads as whole, and reported as a
 dropped last commit is: the host may show blocks from its cache that it
-will never write. For the same reason both headers are written and flushed
-again before the next commit, which takes the dropped one's place in the
+will never write. The next commit takes the dropped one's place in the
 log. If only the header after a change of log is in doubt, the volume is
 as at the commit of either log; neither lacks an acknowledged one. The
 kernel attaches once none of the volume's requests is in flight, so no
 late write lands in the volume.
 
-**A limit.** After a restart of the VM on a host that kept running, the
-kernel no longer knows that a flush failed. If the host still shows blocks
-it dropped, the failed commit looks whole, later commits build on it, and
-a later power loss of the host can find it missing and the volume refused.
-That takes an error of the host's disk first, and then a power loss.
+**The last commit is written again** before the first new one after any
+attach. After a restart of the VM on a host that kept running, the kernel
+no longer knows that a flush failed, and the host may show a commit it
+will never write; a new commit on top of it would be lost with it. So the
+kernel reads the last commit whole and checks it, then reads it again in
+pieces, checks each and writes it where it is, with the same bytes; then
+both headers; then a flush. A power loss meanwhile changes nothing.
+
+- If it no longer reads as it was attached, the volume fails with that
+  reason. The whole check comes before the first write.
+- The first record of a log needs only the headers: it was flushed, with
+  its data, before the header that names its log.
+- A volume that is only read is never written. An `fsync` does all this
+  even if nothing changed, as what it promises may be the commit in doubt.
+- It holds one request's blocks and one block of the record at a time, and
+  has one request in flight, so reads and other volumes go on.
+
+It delays the first commit after an attach. Measured with the default
+cache and the largest last commit it allows (512 blocks, 2 MiB), on a file
+of a shared x86_64 host (release, `fdatasync` for a flush, no VM), 5 to 10
+runs: 15 to 27 ms with its blocks in order (103 requests), 23 to 31 ms with
+none next to another (1,549 requests); a commit after it took 0.1 to
+0.3 ms. The reads came from the host's cache: a disk that takes 0.1 ms for
+each request would need about 0.15 s in the second case.
+
+**A limit.** A host that drops blocks and never reports an error can still
+lose an acknowledged commit; nothing in the kernel can see that.
 
 The console and the audit log say what failed: the device's status for a
 request, a short read, no answer in 30 s, or a device that broke the

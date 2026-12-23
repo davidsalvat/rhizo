@@ -546,6 +546,25 @@ fn reconnect(w: &mut World, ms: u64) -> Handle {
     s
 }
 
+/// An answer that came before both sides finished closing is still read,
+/// then the end of file, however long the cell takes.
+#[test]
+fn an_answer_outlives_its_connection() {
+    let mut w = World::new();
+    w.peer.hangs_up = true;
+    let s = w.connect(80);
+    assert_eq!(w.net.send(s, b"question", None), Ok(8));
+    w.run(20);
+    w.net.shutdown(s, Shutdown::Write).unwrap();
+    w.run(20);
+    assert_eq!(w.net.poll(s) & (IN | ERR), IN);
+    assert_eq!(drain(&mut w.net, s), Ok(b"question".to_vec()));
+    assert_eq!(drain(&mut w.net, s), Ok(Vec::new()), "end of file");
+    w.net.release(s);
+    w.run(20);
+    assert!(!w.net.wire_busy(), "nothing left in smoltcp");
+}
+
 #[test]
 fn a_connection_reset_by_the_peer_is_replaced_at_once() {
     let mut w = World::new();
@@ -897,6 +916,25 @@ fn floor_holds_the_host_and_carves_the_model() {
     assert_eq!(w.net.set_floor(&vec![net; max], &[]), Ok(()));
 }
 
+/// A datagram to the broadcast address, to the card's subnet's or to a
+/// multicast group reaches the host as one to its own address would: the
+/// floor holds these too.
+#[test]
+fn floor_holds_what_the_host_hears_too() {
+    let mut w = World::with_gateway(Some(PEER));
+    w.net.set_egress(3, Egress::Full);
+    let u = w.socket_in(3, Type::Dgram);
+    for ip in [[255; 4], [10, 0, 0, 255], [224, 0, 0, 251]] {
+        let to = Addr::Inet { ip, port: 53 };
+        assert_eq!(w.net.send(u, b"q", Some(&to)), Err(Error::Access), "{ip:?}");
+    }
+    let other = Addr::Inet {
+        ip: [10, 0, 0, 7],
+        port: 53,
+    };
+    assert_eq!(w.net.send(u, b"q", Some(&other)), Ok(1), "a neighbour");
+}
+
 /// The index rules (design D5 of `add-cell-modules`): carved out of the
 /// floor for builder networks only, within their own policy; another
 /// network allowed everywhere, a builder's renamed network (resumed) and a
@@ -952,6 +990,16 @@ fn index_rules_reach_builders_only() {
         Err(Error::Access),
         "dropped: no builder"
     );
+    // A connection a builder opened does not outlive its being one.
+    w.net.set_builder(7);
+    w.net.set_egress(7, Egress::Full);
+    let open = w.socket_in(7, Type::Stream);
+    assert_eq!(w.net.connect(open, &peer_at(8080)), Err(Error::InProgress));
+    let r = w.net.export(open).unwrap();
+    w.net.release(open);
+    let (open, _) = w.net.import(&r, 8).unwrap();
+    w.net.rename_network(7, 8);
+    assert_eq!(drain(&mut w.net, open), Err(Error::ConnReset), "resumed");
     let max = rhizo_cap::limits::FLOOR_MAX;
     assert_eq!(w.net.set_index(&vec![proxy; max + 1]), Err(Error::Invalid));
 }

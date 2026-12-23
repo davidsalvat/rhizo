@@ -96,12 +96,22 @@ before `rhizo down` ends the VM.
 After a write or flush of a volume failed, or a request had no answer for
 30 seconds, every call on the volume SHALL fail with `EIO` until it is
 detached and attached again, which SHALL keep every acknowledged commit
-and drop and report the one that failed, or the VM starts again. The console SHALL say what the device did. No CPU SHALL wait for the disk, and cells that use no
+and drop and report the one that failed, or the VM starts again. The
+console SHALL say what the device did. No CPU SHALL wait for the disk, and cells that use no
 failed volume SHALL run on.
 
 #### Scenario: Stalled disk
 - **WHEN** the disk stops answering while one cell reads a volume and another computes
 - **THEN** the first cell's `read` fails with `EIO` and the second keeps its pace throughout
+
+### Requirement: The last commit is made durable again
+Before the first commit after a volume is attached, the kernel SHALL make
+the last commit durable again, as a flush may have failed before the VM
+started; it SHALL NOT write a volume that is only read.
+
+#### Scenario: Flush failed before a restart
+- **WHEN** a flush fails, the host still shows the blocks it dropped, the VM starts again, a cell's `fsync` succeeds and the host loses power
+- **THEN** the next attach finds the volume as at that `fsync` or later
 
 ### Requirement: The store
 The kernel SHALL keep its volumes on one virtio block device, in regions

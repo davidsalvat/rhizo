@@ -785,6 +785,66 @@ fn split_page_promoted_after_many_copies<F: EntryFormat>() {
     assert_eq!(w.frames.live(), 0, "every frame returned once");
 }
 
+/// Physical memory a test's CPUs share.
+#[derive(Clone)]
+struct SharedMemory(std::rc::Rc<std::cell::RefCell<FakePhysicalMemory>>);
+
+impl PhysicalMemory for SharedMemory {
+    fn read_u64(&self, phys: u64) -> u64 {
+        self.0.borrow().read_u64(phys)
+    }
+    fn write_u64(&mut self, phys: u64, value: u64) {
+        self.0.borrow_mut().write_u64(phys, value);
+    }
+    fn copy(&mut self, from: u64, to: u64, len: u64) {
+        self.0.borrow_mut().copy(from, to, len);
+    }
+}
+
+/// Another CPU that writes 77 at physical address `at`, through its
+/// translation of `virt`, just before that is flushed.
+struct WrittenThrough {
+    mem: SharedMemory,
+    virt: u64,
+    at: Option<u64>,
+}
+
+impl Tlb for WrittenThrough {
+    fn flush_page(&mut self, virt: u64) {
+        if virt == self.virt
+            && let Some(at) = self.at.take()
+        {
+            self.mem.write_u64(at, 77);
+        }
+    }
+}
+
+/// While a split page is copied whole, another CPU running the cell writes
+/// a part that is private already: the write is in the new page.
+fn promotion_keeps_writes_of_other_cpus<F: EntryFormat>() {
+    let mut w = World::<F>::new();
+    let parent = w.table();
+    w.map(&parent, LARGE, PageSize::Large, RW);
+    let child = parent.fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+    for i in 0..PROMOTE - 1 {
+        assert!(w.write(&child, LARGE + i * 0x1000, i + 100));
+    }
+    let part = w.page(&child, LARGE);
+    let mut mem = SharedMemory(std::rc::Rc::new(std::cell::RefCell::new(w.mem)));
+    let mut other = WrittenThrough {
+        mem: mem.clone(),
+        virt: LARGE,
+        at: Some(part),
+    };
+    let written = LARGE + (PROMOTE - 1) * 0x1000;
+    let resolved = child.resolve_write(&mut mem, &mut w.frames, &mut other, written);
+    assert_eq!(resolved, Ok(true));
+    let page = child.translate(&mem, LARGE).unwrap();
+    assert_eq!(page.size, PageSize::Large, "promoted");
+    assert_eq!(other.at, None, "the other CPU's translation was flushed");
+    assert_eq!(mem.read_u64(page.phys), 77, "its write was kept");
+}
+
 /// A split page is forked, parked and unparked, held as a snapshot holds
 /// its pages, and its 4 KiB pages unmapped one by one: every write stays
 /// private, and the page goes back with its last reference.
@@ -1089,6 +1149,7 @@ fn fork_aarch64() {
     large_page_split_on_write::<Aarch64>();
     split_page_forked_parked_and_unmapped::<Aarch64>();
     split_page_promoted_after_many_copies::<Aarch64>();
+    promotion_keeps_writes_of_other_cpus::<Aarch64>();
     copies_are_break_before_make::<Aarch64>();
     unshare_tables_leaves_pages_shared::<Aarch64>();
     full_copy_shares_only_kept_pages::<Aarch64>();
@@ -1103,6 +1164,7 @@ fn fork_x86_64() {
     large_page_split_on_write::<X86_64>();
     split_page_forked_parked_and_unmapped::<X86_64>();
     split_page_promoted_after_many_copies::<X86_64>();
+    promotion_keeps_writes_of_other_cpus::<X86_64>();
     copies_are_break_before_make::<X86_64>();
     unshare_tables_leaves_pages_shared::<X86_64>();
     full_copy_shares_only_kept_pages::<X86_64>();

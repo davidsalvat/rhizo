@@ -872,9 +872,10 @@ fn with_copies(entry: u64, copies: u64) -> u64 {
 /// 2 MiB page, if a 2 MiB block is free and every entry is mapped with the
 /// same permissions once its copy-on-write is resolved, and maps that page
 /// in place of the table entry at `above` (design D5 of
-/// `cow-small-pages`): cleared, the parts' translations flushed, then the
-/// 2 MiB entry written. Each part's reference and the table go back.
-/// Returns whether it did; nothing changes otherwise.
+/// `cow-small-pages`): cleared, the parts' translations flushed, the parts
+/// copied, then the 2 MiB entry written. Each part's reference and the
+/// table go back. Returns whether it did; the mapping is as before
+/// otherwise.
 fn promote<F: EntryFormat>(
     mem: &mut impl PhysicalMemory,
     frames: &mut impl Frames,
@@ -908,6 +909,12 @@ fn promote<F: EntryFormat>(
     let Some(page) = frames.alloc_large() else {
         return false;
     };
+    // Out of every CPU's reach first: another one running the cell may be
+    // writing the parts that are private already.
+    let base = virt & !(crate::LARGE_PAGE_SIZE - 1);
+    let entry = mem.read_u64(above);
+    mem.write_u64(above, 0);
+    tlb.flush_pages(base, ENTRIES);
     // Checked and copied in one pass, in runs of parts that follow each
     // other in memory, as the parts still shared do; a page found mixed
     // gives its copy back.
@@ -917,6 +924,7 @@ fn promote<F: EntryFormat>(
         let frame = F::address(e);
         if F::with_address(e, 0) != F::with_address(last, 0) {
             if !F::is_valid(e) || F::flags(plain(e)) != flags {
+                mem.write_u64(above, entry);
                 frames.free(page, PageSize::Large);
                 return false;
             }
@@ -932,12 +940,8 @@ fn promote<F: EntryFormat>(
         (from, at, len) = (frame, i * FRAME_SIZE, FRAME_SIZE);
     }
     mem.copy(from, page + at, len);
-    // Each part's translation flushed before the 2 MiB entry is written;
-    // the private parts go back one by one, the split page's references
+    // The private parts go back one by one, the split page's references
     // in one go.
-    let base = virt & !(crate::LARGE_PAGE_SIZE - 1);
-    mem.write_u64(above, 0);
-    tlb.flush_pages(base, ENTRIES);
     let mut parts = 0;
     for i in 0..ENTRIES {
         let frame = F::address(mem.read_u64(table + i * 8));

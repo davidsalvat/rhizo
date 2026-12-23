@@ -9,7 +9,7 @@
 use super::cells::{ended, spawn};
 use super::handles::go;
 use super::*;
-use crate::cell::{AccelBind, FAKE_MODEL, hosted_model, no_files};
+use crate::cell::{AccelBind, FAKE_MODEL, hosted_model, no_files, now_ns};
 use alloc::format;
 use alloc::string::String;
 use rhizo_cap::{AccelBudget, AccelTerms, Rights};
@@ -25,6 +25,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(loaded_sessions_resume_without_prefill),
     ktest_case!(turns_queued_at_capture_come_back_after_a_load),
     ktest_case!(loaded_sessions_need_a_binding),
+    ktest_case!(a_late_answer_reaches_no_other_session),
+    ktest_case!(a_session_made_too_late_is_closed),
     ktest_case!(another_model_prefills_a_loaded_session_again),
     ktest_case!(a_turn_of_max_0_appends_only),
     ktest_case!(ten_forks_one_cache_write),
@@ -446,7 +448,10 @@ fn save_and_load(
     }
     let snapshot = host.suspend(cell);
     Host::hold_accel_turns(false);
-    let snapshot = snapshot.expect("suspend");
+    let snapshot = snapshot.unwrap_or_else(|| match host.finished(cell) {
+        Some(_) => panic!("it ended before its suspend: {:?}", ended(&host, cell)),
+        None => panic!("a live cell was not suspended"),
+    });
     let mut sessions = snapshot.handles().sessions;
     assert_eq!(sessions.len(), 1, "the snapshot records the session");
     let crc = crate::arch::mem::crc32c;
@@ -544,6 +549,99 @@ fn loaded_sessions_need_a_binding() {
     assert!(!session.kv.is_empty());
     assert_ne!(ending, Ending::Exit(0), "its session is closed");
     assert_eq!(prefilled, 0);
+}
+
+/// A host with the fake registered, and the terms of a handle for one
+/// session of `accel resume`.
+fn fake_host() -> (Host, AccelTerms) {
+    let mut host = Host::new();
+    let budget = AccelBudget {
+        mem: 64 << 20,
+        kv_host: 0,
+        time: 0,
+        sessions: 16,
+    };
+    host.register_accel(ACCEL, &[FAKE_MODEL], budget)
+        .expect("register the fake");
+    let terms = AccelTerms {
+        models: 1,
+        budget: AccelBudget {
+            mem: 1 << 20,
+            ..HANDLE
+        },
+    };
+    (host, terms)
+}
+
+/// Time for the kernel to take the turns waiting and send them.
+fn pass(host: &mut Host) {
+    host.run_until(now_ns() + 50_000_000, |_| false);
+}
+
+/// A cell ends with a turn in flight at the broker, and a cell of another
+/// domain opens its session before the answer comes, on the end number the
+/// first one left. The late answer does not reach it: it reads what a cell
+/// alone reads.
+fn a_late_answer_reaches_no_other_session() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let first = waiting_cell(&mut host, terms);
+    host.run(|h| h.output(first) == Some(b"ready\n"));
+    // Its next turn is sent, its answer not read.
+    Host::hold_accel_turns(true);
+    go(&mut host, first);
+    pass(&mut host);
+    Host::hold_accel_replies(true);
+    Host::hold_accel_turns(false);
+    pass(&mut host);
+    assert!(host.kill(first));
+    pass(&mut host);
+    let second = waiting_cell(&mut host, terms);
+    pass(&mut host);
+    Host::hold_accel_replies(false);
+    go(&mut host, second);
+    host.run(|_| false);
+    let (ending, out) = ended(&host, second);
+    assert_eq!(ending, Ending::Exit(0), "{out}");
+    let alone = waiting_cell(&mut host, terms);
+    go(&mut host, alone);
+    host.run(|_| false);
+    assert_eq!(ended(&host, alone), (Ending::Exit(0), out));
+    assert!(host.tree().is_empty());
+}
+
+/// A cell ends while the broker makes its session: the session is closed
+/// there once it is made, while another cell keeps the connection open.
+fn a_session_made_too_late_is_closed() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let settle = |host: &mut Host| {
+        while !Host::accel_settled() {
+            host.step();
+        }
+    };
+    let keeper = waiting_cell(&mut host, terms);
+    host.run(|h| h.output(keeper) == Some(b"ready\n"));
+    settle(&mut host);
+    let made = Host::accel_sessions_made();
+    Host::hold_accel_replies(true);
+    let cell = waiting_cell(&mut host, terms);
+    pass(&mut host);
+    assert!(host.kill(cell));
+    pass(&mut host);
+    Host::hold_accel_replies(false);
+    settle(&mut host);
+    assert_eq!(Host::accel_sessions_made(), made, "only the other cell's");
+    go(&mut host, keeper);
+    host.run(|_| false);
+    assert_eq!(ended(&host, keeper).0, Ending::Exit(0));
+    assert!(host.tree().is_empty());
 }
 
 /// Spec `accelerators`, "Another model": a cell loaded with its label

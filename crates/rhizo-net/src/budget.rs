@@ -286,9 +286,6 @@ impl Net {
             for d in 0..2 {
                 let t = &mut k.tokens[d];
                 *t = t.saturating_add(add).min(depth);
-                if *t == depth {
-                    k.last = Some(now);
-                }
                 if !k.starved[d] {
                     continue;
                 }
@@ -301,6 +298,10 @@ impl Net {
                     let ns = u64::try_from(ns).unwrap_or(u64::MAX);
                     delay = Some(delay.map_or(ns, |d| d.min(ns)));
                 }
+            }
+            // A full bucket saves no time; one direction's still counts.
+            if k.tokens == [depth; 2] {
+                k.last = Some(now);
             }
             if woke {
                 fed.push(k.owner);

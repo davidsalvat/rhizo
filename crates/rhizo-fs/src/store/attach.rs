@@ -1,10 +1,11 @@
 //! Making, removing and reading volumes (designs D2, D4 and D11 of
 //! `add-volumes`).
 
+use super::again;
 use super::commit::{Disk, Stored};
 use super::format::{
-    self, Body, Change, Checksum, End, Entry, Id, Log, Refused, Scan, Shape, TABLE, Table, Tree,
-    VOLUMES, Writer,
+    self, Body, Checksum, End, Entry, Id, Log, Refused, Scan, Shape, TABLE, Table, Tree, VOLUMES,
+    Writer,
 };
 use super::{Data, Op, REQUEST_MAX};
 use crate::{BLOCK, Block, Ino, Inode, Lock, Node, ROOT, Tables, Volume, view};
@@ -133,6 +134,14 @@ pub struct Last {
     pub(crate) flushed: u64,
 }
 
+impl Last {
+    /// Any commit found counts: none was made since the volume was attached.
+    pub(crate) const UNKNOWN: Self = Self {
+        durable: 0,
+        flushed: u64::MAX,
+    };
+}
+
 /// Reads a volume from its region, a request at a time, and checks all of
 /// it. Writes nothing.
 #[derive(Debug)]
@@ -205,14 +214,11 @@ impl Attach {
         let (at, count) = match &self.stage {
             Stage::Headers => (0, 2),
             Stage::Scan { at, .. } => log(*at, shape.log()),
-            Stage::Check { at, end, sums, .. } => match sums.first() {
-                Some(&(first, _)) => {
-                    let run = sums.iter().zip(first..).take(REQUEST_MAX);
-                    let count = run.take_while(|&(&(at, _), next)| at == next).count();
-                    (shape.data_at() + u64::from(first), count)
-                }
-                None => log(*at, end.blocks),
-            },
+            Stage::Check { at, end, sums, .. } if sums.is_empty() => log(*at, end.blocks),
+            Stage::Check { sums, .. } => {
+                let (first, count) = again::run(sums);
+                (shape.data_at() + u64::from(first), count)
+            }
             Stage::Apply { at, end, .. } => log(*at, end.blocks),
             Stage::Over { .. } => return None,
         };
@@ -277,18 +283,7 @@ impl Attach {
                         if frame.index == 0 {
                             *chain = frame.chain;
                         }
-                        for change in format::changes(frame.payload) {
-                            if let Change::Written { at, sums: new, .. } = change? {
-                                let new = new
-                                    .chunks_exact(4)
-                                    .map(|s| u32::from_le_bytes(s.try_into().expect("4 bytes")));
-                                let place = at.checked_add(new.len() as u32);
-                                if place.is_none_or(|end| end > shape.data()) {
-                                    return Err(Refused::Corrupt("a block's place"));
-                                }
-                                sums.extend((at..).zip(new));
-                            }
-                        }
+                        again::written(frame.payload, &shape, sums)?;
                     }
                     *at += count as u64;
                 } else {
@@ -381,7 +376,7 @@ impl Attach {
             tree.used,
             made,
             numbers,
-            self.last.is_some(),
+            self.last,
         );
         t.views.get_or_insert_default().disk = Some(Box::new(disk));
         Some(Volume::on_disk(t, lock))
