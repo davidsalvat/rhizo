@@ -174,16 +174,20 @@ impl Tables {
     }
 
     /// Removes entry `name` of kept directory `dir` and hands what it held
-    /// to the kernel; a subdirectory left empty goes too.
+    /// to the kernel; a subdirectory left empty goes too. `None`, changing
+    /// nothing, for a name that is no entry of the kernel's: a snapshot may
+    /// hold files there.
     fn remove_kept(&mut self, dir: Ino, name: &[u8]) -> Option<Kept> {
-        let Node::Dir { entries, .. } = &mut self.inode_mut(dir).node else {
+        let Node::Dir { entries, .. } = &self.inode(dir).node else {
             return None;
         };
-        let ino = entries.remove(name)?;
-        let kept = match self.inode(ino).node {
-            Node::Kept(k) => k,
-            _ => unreachable!("kept directories hold kept entries"),
+        let ino = *entries.get(name)?;
+        let Node::Kept(kept) = self.inode(ino).node else {
+            return None;
         };
+        if let Node::Dir { entries, .. } = &mut self.inode_mut(dir).node {
+            entries.remove(name);
+        }
         self.inodes[ino as usize] = None;
         match kept {
             Kept::Socket(h) => {

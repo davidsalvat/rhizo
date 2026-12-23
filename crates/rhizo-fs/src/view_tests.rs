@@ -868,3 +868,19 @@ proptest! {
         }
     }
 }
+
+/// A file removed from a volume while a cell has it open is not in its
+/// owner's snapshot: there without a name, the snapshot was refused.
+#[test]
+fn live_view_removed_open_files_are_not_encoded() {
+    let (mut owner, _) = shared();
+    write_file(&mut owner, b"/work/gone", b"x").unwrap();
+    owner.open(None, b"/work/gone", RDONLY, 0).unwrap();
+    owner.unlink(None, b"/work/gone", false).unwrap();
+    let mut bytes = Vec::new();
+    owner.encode(&mut bytes);
+    let mut back = Fs::decode(&bytes).expect("consistent");
+    assert_eq!(names(&mut back, b"/work"), list(&[".", "..", "a", "sub"]));
+    assert_eq!(read_all(&mut back, b"/work/a").unwrap(), b"A");
+    assert_eq!(back.data_bytes(), 3 * BLOCK as u64, "a, sub/b and secret");
+}
