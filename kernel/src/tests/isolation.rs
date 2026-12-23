@@ -6,6 +6,7 @@ use super::*;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(hostile_pointers_get_efault),
     ktest_case!(cell_cannot_write_kernel_memory),
+    ktest_case!(a_cell_keeps_its_own_selectors),
     ktest_case!(syscall_fuzzer_cannot_hurt_the_kernel),
     ktest_case!(syscall_storm_does_not_starve_others),
     ktest_case!(memory_hog_is_refused_and_others_run),
@@ -25,6 +26,25 @@ fn cell_cannot_write_kernel_memory() {
         "{report}"
     );
     run_expected("hello");
+}
+
+/// On x86_64 a cell finds the same selectors of privilege 3 (`cs` 0x33,
+/// `ss` 0x2b) however the kernel came back to it: by `SYSRET` after a
+/// system call or by `IRETQ` after a fault. On AArch64 there is nothing to
+/// see.
+fn a_cell_keeps_its_own_selectors() {
+    let want = if cfg!(target_arch = "x86_64") {
+        "system call: cs 0x33 ss 0x2b\npage fault: cs 0x33 ss 0x2b\n"
+    } else {
+        ""
+    };
+    let mut host = Host::new();
+    let id = spawn(&mut host, "sigframes", &[b"selectors"]);
+    host.run(|h| h.finished(id).is_some());
+    let (ending, output) = ended(&host, id);
+    // The first line names the CPU, which the expectation does not.
+    let seen = output.split_once('\n').map_or("", |(_, rest)| rest);
+    assert_eq!((ending, seen), (Ending::Exit(0), want), "{output}");
 }
 
 /// Twenty thousand random system calls next to a well-behaved cell: the

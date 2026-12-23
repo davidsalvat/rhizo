@@ -17,7 +17,11 @@
 //   read-only, in the kernel half or past the cell's memory limit (WHERE
 //   `unmapped`, `readonly`, `kernel` or `limit`); the cell must end with
 //   SIGSEGV. It prints what it prepared first, and `handled` if the
-//   handler ran.
+//   handler ran;
+// - `selectors`: on x86_64, prints the CPU's vendor and family, then `cs`
+//   and `ss` as the cell finds them right after a system call (the kernel
+//   returns by `SYSRET`) and right after a page fault (by `IRETQ`); prints
+//   nothing on AArch64.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <signal.h>
@@ -328,6 +332,8 @@ static int forged(void) {
         fail("interrupts off");
     }
     if (cs != selector_cs || ss != selector_ss) {
+        printf("cs %#x ss %#x, before %#x %#x, kind %d state %#llx seed %llu\n", cs, ss,
+               selector_cs, selector_ss, kind, (unsigned long long)state, seed);
         fail("selectors");
     }
 #endif
@@ -445,12 +451,52 @@ static int nowhere(const char *stack, const char *where) {
     return 0;
 }
 
+static int selectors(void) {
+#if defined(__x86_64__)
+    unsigned short cs, ss;
+    unsigned int a, b, c, d;
+    char vendor[13];
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0));
+    memcpy(vendor, &b, 4);
+    memcpy(vendor + 4, &d, 4);
+    memcpy(vendor + 8, &c, 4);
+    vendor[12] = 0;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1));
+    unsigned int family = (a >> 8) & 0xf;
+    if (family == 0xf) {
+        family += (a >> 20) & 0xff;
+    }
+    printf("cpu %s family %#x\n", vendor, family);
+    char *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) {
+        printf("mmap failed\n");
+        return 1;
+    }
+    __asm__ volatile("syscall\n mov %%cs, %0\n mov %%ss, %1"
+                     : "=r"(cs), "=r"(ss)
+                     : "a"(SYS_getpid)
+                     : "rcx", "r11", "memory");
+    printf("system call: cs %#x ss %#x\n", cs, ss);
+    // The first write to the page faults, and the kernel comes back by
+    // IRETQ.
+    __asm__ volatile("movb $1, (%2)\n mov %%cs, %0\n mov %%ss, %1"
+                     : "=r"(cs), "=r"(ss)
+                     : "r"(page)
+                     : "memory");
+    printf("page fault: cs %#x ss %#x\n", cs, ss);
+#endif
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "forge") == 0) {
         return forged();
     }
     if (argc > 1 && strcmp(argv[1], "neighbour") == 0) {
         return neighbour();
+    }
+    if (argc > 1 && strcmp(argv[1], "selectors") == 0) {
+        return selectors();
     }
     if (argc > 3 && strcmp(argv[1], "nowhere") == 0) {
         return nowhere(argv[2], argv[3]);
