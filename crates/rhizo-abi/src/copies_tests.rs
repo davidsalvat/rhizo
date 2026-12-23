@@ -224,6 +224,24 @@ fn a_reserved_cell_grows_its_file_when_the_kernel_is_short() {
     }
 }
 
+/// The other side: a block list shared with a copy of the cell is asked of
+/// the kernel, whatever the limit leaves. Refused, nothing changed, and the
+/// cell goes on writing in a file of its own.
+#[test]
+fn a_reserved_cell_asks_the_kernel_for_a_shared_list() {
+    let mut w = world(Arch::Aarch64);
+    let _source = w.fs.clone();
+    let own = w.call(56, &[AT_FDCWD, A, 0o102, 0o600]).0 as u64;
+    w.services.room = Some(0);
+    w.frames.metered = Some((0, 1024));
+    let before = encoded(&w.fs);
+    assert_eq!(w.call(64, &[FILE, DATA, 1]).0, -28, "ENOSPC");
+    assert_eq!(encoded(&w.fs), before);
+    assert_eq!(w.call(64, &[own, DATA, 100]).0, 100);
+    assert_eq!(w.call(68, &[own, DATA, 100, 50]).0, 100);
+    assert_eq!(w.services.aside, None);
+}
+
 /// `bind` makes a name: refused, nothing is left of it.
 #[test]
 fn bind_on_a_shared_directory_is_refused_and_then_works() {

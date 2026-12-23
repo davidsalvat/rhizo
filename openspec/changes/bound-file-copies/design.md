@@ -46,6 +46,12 @@ allocator's lock that checks it, and released once the operation is over. In
 between, each frame the kernel heap takes on that CPU leaves what is held, so
 it is not counted twice. The kernel's reserve is never spent.
 
+**Waiting for a report.** An ask that is refused while free blocks are out
+with the balloon device waits for them, as every check of room for cells does
+(`memory::after_report`): 1 s at most, only after a refusal. The frames lock
+is not held; the cell's own lock may be, and the CPU that reports takes no
+cell's lock before it gives the blocks back.
+
 **What others see.** While a copy is being made, a page fault or a call of
 another cell can be refused for memory that is promised and not taken yet. A
 fault without memory ends its cell, as on any full machine. The promise is
@@ -119,10 +125,15 @@ inherits is not counted for it today.
   today.
 - A file that is the cell's own needs a longer block list as it grows. In a
   cell with a memory limit that comes out of the room its limit leaves, held
-  during the call and not counted after it: at most twice 8 bytes for each
-  4 KiB block or hole it does count. Only what does not fit is asked of the
-  kernel. The copy of a list that others share is always asked of the kernel:
+  during the call and not counted after it. Only what does not fit is asked
+  of the kernel. The copy of a list that others share is always asked of the kernel:
   a copy after each fork would otherwise take memory without end.
+- What stays uncounted is the slot of each block, 16 bytes at most with the
+  room a grown list has to spare (a hole is counted at those 16): 1/256 of
+  the file data the cell counts, 1 MiB for the 256 MiB a cell's files may
+  hold, however many they are. All cells together: 1/256 of the memory full
+  of files, which passes the kernel's reserve of 8 MiB on a machine with
+  more than 2 GiB of them. It was so before this change; task 2.4 counts it.
 
 **Known gap** (accepted by the coordinator until then). Until file data goes
 through the family's pot (D7 of `count-inherited-memory`), the source's copy

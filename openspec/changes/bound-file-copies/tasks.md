@@ -18,6 +18,7 @@ proposal gives; the pull request shows both results.
 - [ ] 2.1 The host's operations ask (D3). Verify an in-kernel test that puts a file and a handle into copies until refused, on both architectures
 - [ ] 2.2 A source's own copies (a directory, a block list, a pipe) are counted for it while a copy of it holds the old ones, or left to D7 of `count-inherited-memory`, whichever is in main first. Verify an in-kernel test of a limited source, forked, beside a cell that took every frame it could
 - [ ] 2.3 A live view's tables and directories (D3). Verify a host test with a lock that fails if memory is asked for while it is held, and an in-kernel test of copies that end while a view is shared, on both architectures
+- [ ] 2.4 The slot of each block in a file's list counts for the cell (D2). Verify a host test that what a cell counts covers its lists' capacity, and `cargo xtask bench --icount-only`
 
 ## 3. Cheaper copies
 
