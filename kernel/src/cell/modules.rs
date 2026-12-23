@@ -57,6 +57,9 @@ use rhizo_snapshot::FormatError;
 /// is), and nothing else.
 #[derive(Debug)]
 pub(super) struct Module {
+    /// Which load it is, a number no other load has: what an approval is
+    /// of.
+    load: u64,
     name: Label,
     version: Label,
     digest: [u8; 64],
@@ -78,6 +81,12 @@ struct Files {
     view: rhizo_fs::Subtree,
     into: Option<Label>,
 }
+
+/// The module is no longer the one that was approved.
+const ESTALE: u16 = 116;
+
+/// Modules loaded so far.
+static LOADS: AtomicU64 = AtomicU64::new(0);
 
 /// How long an add waits for its approver by default: 10 minutes.
 const WAIT_NS: u64 = 600_000_000_000;
@@ -115,13 +124,16 @@ struct Pending {
     /// What the approver is shown (the requester as the kernel numbers
     /// it).
     approval: Approval,
+    /// The load of the module it is shown ([`Module::load`]).
+    load: u64,
 }
 
 /// Why an add is not made now.
 pub(super) enum Refused {
     No(u16),
-    /// It waits for approval of what it would be.
-    Ask(Approval),
+    /// It waits for approval of what it would be, from this load of the
+    /// module.
+    Ask(Approval, u64),
 }
 
 impl From<u16> for Refused {
@@ -172,6 +184,7 @@ impl Host {
         self.publish(template, true)
             .map_err(|_| CapError::NotFound)?;
         self.modules.push(Module {
+            load: LOADS.fetch_add(1, Ordering::Relaxed),
             name,
             version,
             digest: *digest,
@@ -214,6 +227,7 @@ impl Host {
         }
         let view = files.snapshot(b"/").map_err(|_| CapError::Invalid)?;
         self.modules.push(Module {
+            load: LOADS.fetch_add(1, Ordering::Relaxed),
             name,
             version,
             digest: [0; 64],
@@ -362,12 +376,14 @@ impl Host {
     }
 
     /// Makes the module child `a` asks of cell `by` (design D2), approved
-    /// already when `approved`: its number in the requester's domain.
+    /// already when `shown` is the load of the module that was: its number in
+    /// the requester's domain.
     /// Refused, leaving nothing behind, as the module comment says, and
-    /// `EINVAL` for an empty label, `EEXIST` for a label in use; an add
+    /// `EINVAL` for an empty label, `EEXIST` for a label in use, `ESTALE`
+    /// if the module is no longer the one approved; an add
     /// that needs approval and has none is refused with what the approver
     /// is to be shown.
-    fn add_for(&mut self, by: u32, a: &Add, approved: bool) -> Result<u32, Refused> {
+    fn add_for(&mut self, by: u32, a: &Add, shown: Option<u64>) -> Result<u32, Refused> {
         let name = label(&a.label)?;
         if name.as_bytes().is_empty() {
             return Err(EINVAL.into());
@@ -413,6 +429,9 @@ impl Host {
                 Some((m, e))
             })
             .ok_or(ENOENT)?;
+        if shown.is_some_and(|load| load != m.load) {
+            return Err(ESTALE.into());
+        }
         let asked = &a.limits;
         let limits = Limits {
             memory: asked.memory.max(m.min.memory),
@@ -457,14 +476,15 @@ impl Host {
         // Approval: an entry marked `ask`, or egress the entry does not
         // grant (a root's always goes to the operator).
         let egress = m.egress != Egress::None;
-        if !approved && (entry.ask || (egress && (root || !entry.egress_granted))) {
-            return Err(Refused::Ask(Approval {
+        if shown.is_none() && (entry.ask || (egress && (root || !entry.egress_granted))) {
+            let approval = Approval {
                 cell: by,
                 label: a.label.clone(),
                 module: m.name.as_bytes().to_vec(),
                 version: m.version.as_bytes().to_vec(),
                 egress: wire_egress(&m.egress),
-            }));
+            };
+            return Err(Refused::Ask(approval, m.load));
         }
         if let Some(files) = &m.files {
             // Files only: no child, nothing of the budget (design D1).
@@ -542,14 +562,14 @@ impl Host {
     /// asks for one if it has none yet. One add waits per cell (`EBUSY`).
     #[inline(never)]
     pub(super) fn request_add(&mut self, by: u32, request: u32, a: &Add) -> Result<u32, u16> {
-        let mut approval = match self.add_for(by, a, false) {
+        let (mut approval, load) = match self.add_for(by, a, None) {
             Ok(pid) => return Ok(pid),
             Err(Refused::No(EACCES)) => {
                 refused(by, a);
                 return Err(EACCES);
             }
             Err(Refused::No(e)) => return Err(e),
-            Err(Refused::Ask(approval)) => approval,
+            Err(Refused::Ask(approval, load)) => (approval, load),
         };
         if self
             .approvals
@@ -573,6 +593,7 @@ impl Host {
             approver,
             asked: now_ns(),
             approval,
+            load,
         };
         // A parent that has not asked for its channel yet is shown the add
         // when it asks.
@@ -756,18 +777,25 @@ impl Host {
         Some(x.pending.swap_remove(at))
     }
 
-    /// Answers waiting add `p`: approved, it is made if it still may be;
-    /// denied, refused with `EACCES`.
+    /// Answers waiting add `p`: approved, it is made if it still may be,
+    /// of the module its approver was shown; denied, refused with `EACCES`.
     fn decide(&mut self, p: &Pending, approve: bool) {
         let made = match approve {
-            true => self.add_for(p.cell, &p.add, true).map_err(|e| match e {
-                Refused::No(e) => e,
-                Refused::Ask(_) => unreachable!("approved"),
-            }),
+            true => self
+                .add_for(p.cell, &p.add, Some(p.load))
+                .map_err(|e| match e {
+                    Refused::No(e) => e,
+                    Refused::Ask(..) => unreachable!("approved"),
+                }),
             false => Err(EACCES),
         };
         match (approve, made) {
             (true, Ok(_)) => audit(Kind::Approved, p, "approved, made"),
+            (true, Err(ESTALE)) => audit(
+                Kind::Approved,
+                p,
+                "approved, refused: the module changed meanwhile",
+            ),
             (true, Err(e)) => audit(
                 Kind::Approved,
                 p,
