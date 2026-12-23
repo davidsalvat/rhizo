@@ -950,6 +950,12 @@ fn measure_cells(
                     {
                         save_diff_bytes = Some(bytes);
                     }
+                    // How long CPUs spent reporting free blocks (task 2.7 of
+                    // `park-idle-cells`): shown, not gated.
+                    if let Some(line) = out.output.lines().find(|l| l.starts_with("rhizo-balloon "))
+                    {
+                        crate::report::text(line);
+                    }
                     if let Some((w, f)) = parse_files_line(&out.output) {
                         file_write_read.push(w as f64 / 1000.0);
                         fork_files.push(f as f64 / 1000.0);
