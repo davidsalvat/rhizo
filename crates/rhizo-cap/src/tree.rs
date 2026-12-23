@@ -659,6 +659,10 @@ pub type Fresh<'a> = &'a mut dyn FnMut() -> u32;
 /// What a cell uses itself, as limits (descendants: 0).
 pub type Usage<'a> = &'a dyn Fn(u32) -> Limits;
 
+/// The whole of a domain's CPU time ([`Tree::part`]): parts are rounded up,
+/// an error far below what the least weight takes.
+const WHOLE: u128 = 1 << 64;
+
 impl Tree {
     pub fn new() -> Self {
         Self {
@@ -896,7 +900,7 @@ impl Tree {
     /// comes from a module budget, so it never leaves it by promotion,
     /// which would take its charge out of limits that hold that budget
     /// whole.
-    fn in_module(&self, mut id: u32) -> bool {
+    pub fn in_module(&self, mut id: u32) -> bool {
         while let Some(n) = self.get(id) {
             if n.module {
                 return true;
@@ -1570,7 +1574,7 @@ impl Tree {
         let mut split = None;
         if to == HOST && by != Actor::Host {
             let root = self.root_of(id).expect("a cell's root");
-            let w = self.weight_part(id, &mut None);
+            let w = self.weight_part(id);
             if w == 0 {
                 return Err(Error::Budget);
             }
@@ -1718,16 +1722,20 @@ impl Tree {
         sub
     }
 
-    /// What cell `id`'s subtree takes of its root's weight when it is
-    /// promoted: the part of the domain's CPU time it had, each cell's
-    /// shared by it and its children by weight (as
-    /// `rhizo_sched::fair::flatten` does), of that weight, rounded down.
-    /// `last` keeps the parent looked at last, with its part of the domain
-    /// and the weight it shares, for the next of its children.
-    fn weight_part(&self, id: u32, last: &mut Option<(u32, u128, u128)>) -> u16 {
-        /// Parts of a whole: rounded up, their error stays far below what
-        /// the least weight takes.
-        const WHOLE: u128 = 1 << 64;
+    /// What cell `id`'s subtree takes of its living root's weight when it
+    /// is promoted: its [`part`](Self::part) of it, rounded down.
+    fn weight_part(&self, id: u32) -> u16 {
+        let root = self.root_of(id).expect("a cell's root");
+        let part = self.part(id, &mut None);
+        (u128::from(self.node(root).weight()) * part / WHOLE) as u16
+    }
+
+    /// The part of its domain's CPU time cell `id`'s subtree has, of
+    /// [`WHOLE`]: each cell's is shared by it and its children by weight (as
+    /// `rhizo_sched::fair::flatten` does). `last` keeps the parent looked at
+    /// last, with its part and the weight it shares, for the next of its
+    /// children.
+    fn part(&self, id: u32, last: &mut Option<(u32, u128, u128)>) -> u128 {
         let weight = |id: u32| u128::from(self.node(id).weight());
         let shared = |id: u32| weight(id) + self.children(id).map(weight).sum::<u128>();
         let parent = self.node(id).parent;
@@ -1748,9 +1756,7 @@ impl Tree {
                 *last.insert((parent, part, shared(parent)))
             }
         };
-        let root = self.root_of(id).expect("a cell's root");
-        let part = (part * weight(id)).div_ceil(sum);
-        (weight(root) * part / WHOLE) as u16
+        (part * weight(id)).div_ceil(sum)
     }
 
     /// Cell `id`'s policies with weight `weight`.
@@ -1943,36 +1949,73 @@ impl Tree {
         let parent = self.node(id).parent;
         let to = self.cpu_holder(parent).unwrap_or(HOST);
         let mut caps = self.caps_left(&ended.gone, &ended.promoted)?;
-        // As roots, they take their parts of their root's weight.
+        // As roots, they take their parts of their root's weight: of the
+        // domain's CPU time, or once the root itself ends and uses none, of
+        // what those kept had of it.
+        let root = self.root_of(id).expect("a cell's root");
+        let left = self.node(root).weight();
+        let mut parts = Vec::new();
+        reserve(&mut parts, ended.promoted.len())?;
+        let mut last = None;
+        parts.extend(
+            ended
+                .promoted
+                .iter()
+                .zip(&caps)
+                .map(|(&p, &cap)| match (to, cap) {
+                    (HOST, 1..) => self.part(p, &mut last),
+                    _ => 0,
+                }),
+        );
+        let whole = match root == id {
+            true => parts.iter().sum::<u128>().max(1),
+            false => WHOLE,
+        };
         let mut weights = Vec::new();
         reserve(&mut weights, ended.promoted.len())?;
-        let mut last = None;
-        weights.extend(ended.promoted.iter().map(|&p| match to {
-            HOST => self.weight_part(p, &mut last),
-            _ => self.node(p).weight(),
-        }));
+        // A hair more, so that what the parts were rounded up by takes no
+        // unit from another; all the hairs together are far below one.
+        let hair = whole >> 32;
+        weights.extend(
+            ended
+                .promoted
+                .iter()
+                .zip(&parts)
+                .map(|(&p, &part)| match to {
+                    HOST => ((u128::from(left) * part + hair) / whole) as u16,
+                    _ => self.node(p).weight(),
+                }),
+        );
         let mut room = match to {
             HOST => usize::MAX,
             _ => usize::from(CHILDREN_MAX - self.node(to).children) + usize::from(to == parent),
         };
-        let mut k = 0;
-        while k < ended.promoted.len() {
+        // Those that fit move to the front, in one pass: an ending cell
+        // can leave tens of thousands that do not.
+        let mut fit = 0;
+        for k in 0..ended.promoted.len() {
             let why = match (caps[k], weights[k], room) {
                 (0, ..) => "no part left of a CPU cap",
                 (_, 0, _) => "no part left of a CPU weight",
                 (.., 0) => "no room under its capped ancestor",
                 _ => {
-                    (k, room) = (k + 1, room - 1);
+                    ended.promoted.swap(fit, k);
+                    subs.swap(fit, k);
+                    caps.swap(fit, k);
+                    weights.swap(fit, k);
+                    (fit, room) = (fit + 1, room - 1);
                     continue;
                 }
             };
             reserve(&mut ended.unfit, 1)?;
             reserve(&mut ended.gone, subs[k].len())?;
-            ended.unfit.push((ended.promoted.remove(k), why));
-            ended.gone.extend_from_slice(&subs.remove(k));
-            caps.remove(k);
-            weights.remove(k);
+            ended.unfit.push((ended.promoted[k], why));
+            ended.gone.extend_from_slice(&subs[k]);
         }
+        ended.promoted.truncate(fit);
+        subs.truncate(fit);
+        caps.truncate(fit);
+        weights.truncate(fit);
         let mut narrowed = Vec::new();
         for ((sub, &cap), &weight) in subs.iter().zip(&caps).zip(&weights) {
             for &c in sub {
@@ -1992,8 +2035,6 @@ impl Tree {
         self.extras_room(ended.promoted.len())?;
         // Whom the weight of new roots is taken from: the root above them,
         // or once it ends too, the one it owed its own.
-        let root = self.root_of(id).expect("a cell's root");
-        let left = self.node(root).weight();
         let mut lender = HOST;
         let mut domains = Vec::new();
         if to == HOST && !ended.promoted.is_empty() {
@@ -2051,10 +2092,12 @@ impl Tree {
             let domain = self.node(ended.gone[k]).domain;
             self.leave(domain);
         }
-        self.nodes.retain(|n| !ended.gone.contains(&n.id));
-        self.drop_extras(&ended.gone);
-        ended.gone.swap_remove(0); // the cell itself
         ended.gone.sort_unstable_by(|a, b| b.cmp(a));
+        let gone = |c: u32| ended.gone.binary_search_by(|g| c.cmp(g));
+        self.nodes.retain(|n| gone(n.id).is_err());
+        let own = gone(id).expect("the cell itself");
+        self.drop_extras(&ended.gone);
+        ended.gone.remove(own);
         Ok(ended)
     }
 

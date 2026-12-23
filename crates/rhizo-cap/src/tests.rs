@@ -1248,3 +1248,31 @@ fn weight_comes_back_to_a_living_lender() {
     orphan.end(3, 0, &mut fresh()).unwrap();
     assert_eq!(weights(&orphan), [50], "its lender's lender ended");
 }
+
+/// A program that hands over to a successor and exits, a hundred times:
+/// each successor has the whole weight, which nobody else used. Several
+/// share it by the parts they had, whatever the ended root's own was.
+#[test]
+fn successors_of_a_root_share_all_of_its_weight() {
+    let mut t = Tree::new();
+    t.add_root(1, spec(limits(1 << 40, 1 << 16)), 0).unwrap();
+    let mut fresh = fresh();
+    let successor = |weight, limits| Spec {
+        weight,
+        on_parent_end: OnParentEnd::Promote,
+        ..spec(limits)
+    };
+    for id in 1..=100 {
+        let l = limits((1 << 40) - u64::from(id) * MIB, (1 << 16) - 2 * id);
+        t.add_child(id + 1, id, successor(100, l), Actor::Host, &none)
+            .unwrap();
+        t.end(id, 0, &mut fresh).unwrap();
+        assert_eq!(root_weights(&t), [(id + 1, 100)]);
+    }
+    for (id, weight) in [(200, 100), (201, 300)] {
+        let s = successor(weight, limits(MIB, 0));
+        t.add_child(id, 101, s, Actor::Host, &none).unwrap();
+    }
+    t.end(101, 0, &mut fresh).unwrap();
+    assert_eq!(root_weights(&t), [(200, 25), (201, 75)]);
+}

@@ -160,14 +160,15 @@ impl Tree {
         }
     }
 
-    /// The cells `gone` left the tree: their extras go.
+    /// The cells `gone` left the tree, newest first: their extras go.
     pub(super) fn drop_extras(&mut self, gone: &[u32]) {
         if !self.extras.is_empty() {
+            let gone = |c: u32| gone.binary_search_by(|g| c.cmp(g)).is_ok();
             self.extras.retain_mut(|e| {
-                if gone.contains(&e.lender) {
+                if gone(e.lender) {
                     e.lender = HOST;
                 }
-                !gone.contains(&e.id) && !e.is_empty()
+                !gone(e.id) && !e.is_empty()
             });
         }
     }
@@ -201,7 +202,7 @@ impl Tree {
     }
 
     /// Whom cell `id`'s weight was taken from ([`HOST`]: nobody).
-    pub(super) fn lender(&self, id: u32) -> u32 {
+    pub fn lender(&self, id: u32) -> u32 {
         self.extra(id).map_or(HOST, |e| e.lender)
     }
 
