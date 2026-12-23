@@ -287,6 +287,22 @@ impl Default for Ring {
     }
 }
 
+/// `detail` in pieces that each fit a record, cut after a comma where there
+/// is one.
+pub fn pieces(detail: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut left = Some(detail);
+    core::iter::from_fn(move || {
+        let rest = left.take()?;
+        if rest.len() <= DETAIL_MAX {
+            return Some(rest);
+        }
+        let comma = rest[..DETAIL_MAX].iter().rposition(|&b| b == b',');
+        let (piece, after) = rest.split_at(comma.map_or(DETAIL_MAX, |at| at + 1));
+        left = Some(after);
+        Some(piece)
+    })
+}
+
 impl Ring {
     pub const fn new() -> Self {
         Self {

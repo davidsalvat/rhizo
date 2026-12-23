@@ -1366,7 +1366,9 @@ impl Tables {
     }
 
     /// `fstat` (`None` for the console). Objects other than inodes report
-    /// their kind and a number of their own.
+    /// their kind and a number of their own among this cell's: a socket its
+    /// description's, as the kernel's number would tell how many sockets
+    /// every cell holds (change `socket-numbers-per-cell`).
     pub fn fstat(&self, fd: Fd) -> Result<Option<Stat>> {
         let object = |index: u32, kind| {
             Some(Stat {
@@ -1383,7 +1385,7 @@ impl Tables {
             Target::Event(i) => object(i, Kind::Event),
             Target::Epoll(i) => object(i, Kind::Epoll),
             Target::Handle(i) => object(i, Kind::Handle),
-            Target::Socket(h) => object(h, Kind::Socket),
+            Target::Socket(_) => object(self.description(fd)?, Kind::Socket),
             Target::View(_) | Target::Revoked => {
                 return Self::fstat_view(self.through(fd)?.ok_or(Error::Io)?);
             }

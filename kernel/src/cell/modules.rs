@@ -504,7 +504,12 @@ impl Host {
                 if !delegated.within(policy) {
                     return Err(EACCES.into());
                 }
-                (limits, delegated)
+                // The operator answers what it asks for, whatever the
+                // delegation names: a cell never approves what its own
+                // policy has it ask someone else for.
+                let entries = delegated.entries();
+                let kept = Policy::new(delegated.budget(), Approver::Host, entries);
+                (limits, kept.map_err(cap_errno)?)
             }
         };
         // Approval: an entry marked `ask`, or egress the entry does not
@@ -545,6 +550,9 @@ impl Host {
                 ..Spec::default()
             },
         );
+        if !ids_below(ASKED_IDS) {
+            return Err(ENOMEM.into());
+        }
         let mut child = self.template_copy(by, template)?;
         if let Err(e) = self.enter_child(&mut child, by, spec, false, true) {
             self.discard(&child);
@@ -960,7 +968,7 @@ impl Host {
             Some(x.lockfiles.remove(at))
         });
         if let Some(m) = mine {
-            self.with_live(id, |l| l.frames.credit(m.lockfile.len() as u64));
+            self.credit(id, m.lockfile.len() as u64);
         }
         while let Some(p) = self.take_pending(|p| p.cell == id || p.approver == id) {
             audit(
@@ -1060,14 +1068,13 @@ fn with_slice(limits: Limits, slice: Budget) -> Limits {
 #[cold]
 fn delegated_to(by: u32, a: &Add, d: &Modules) {
     let mut detail = alloc::format!(
-        "add of {} (version `{}`) as `{}` delegated: {} children, {} MiB, {} sockets, approver {}; entries:",
+        "add of {} (version `{}`) as `{}` delegated: {} children, {} MiB, {} sockets, approver host; entries:",
         String::from_utf8_lossy(&a.module),
         String::from_utf8_lossy(&a.version),
         String::from_utf8_lossy(&a.label),
         d.children,
         d.memory >> 20,
         d.sockets,
-        if d.host { "host" } else { "parent" },
     );
     for (i, e) in d.entries.iter().enumerate() {
         detail.push_str(if i == 0 { " " } else { ", " });

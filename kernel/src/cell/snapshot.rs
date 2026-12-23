@@ -87,6 +87,8 @@ impl Host {
             return None;
         }
         let on_disk = live.fs.on_disk();
+        // Counted while it is suspended only.
+        let parked = if on_disk { live.fs.parked_cost() } else { 0 };
         if on_disk && !volumes::may_park(&live) {
             self.requeue(live, wake);
             return None;
@@ -156,6 +158,7 @@ impl Host {
             id,
             cpu_ns: live.cell.cpu_ns,
             frames: used,
+            heap: live.frames.heap().saturating_sub(parked),
             sockets: live.fs.sockets_held(),
             resized: false,
         });
@@ -294,10 +297,12 @@ impl Host {
                 return Err(snapshot);
             }
         }
+        let Some(id) = new_id() else {
+            return Err(snapshot);
+        };
         let Ok(pt) = PageTable::<Format>::new(&mut DirectMap, &mut || KernelFrames.alloc()) else {
             return Err(snapshot);
         };
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         if user::CELL_ROOT_HAS_KERNEL_HALF {
             pt.share_upper_half(&mut DirectMap, &user::cell_kernel_half());
         }
@@ -357,9 +362,14 @@ impl Host {
                 s.forget_senders(|pid| pid == own || members.contains(&pid));
             }
         }
+        let mut heap = 0;
         if back {
             let held = self.suspended.pop(); // its meter counts it from now on
-            debug_assert!(held.is_some_and(|s| s.id == origin), "another's record");
+            debug_assert!(
+                held.as_ref().is_some_and(|s| s.id == origin),
+                "another's record"
+            );
+            heap = held.map_or(0, |s| s.heap);
             if !self.held_aside.is_empty() {
                 self.drop_aside(origin);
             }
@@ -396,11 +406,12 @@ impl Host {
             let _ = lazy.finish(&pt, &used);
         }
         let mut live = self.new_live(cell, capture, echo, fs, used.used());
+        if heap != 0 {
+            live.frames.bring(heap);
+            accel::credits_follow(origin, id);
+        }
         if back && any_handles() {
-            let owned = self.handles_back(origin, id, lazy.snapshot(), &mut live.fs);
-            // The room of the channels it made is its memory's again; past
-            // its limit, it gives it back as they end.
-            let _ = live.frames.charge(u64::from(owned) * rhizo_cap::ROOM);
+            self.handles_back(origin, id, lazy.snapshot(), &mut live.fs);
             if accel::any_session() {
                 self.resume_sessions(id, &live, lazy.snapshot());
             }
@@ -420,6 +431,14 @@ impl Host {
         if live.fs.has_detached() {
             live.wait_again();
             live.fs.forget_detached();
+        }
+        // Loaded from bytes, its files are its own (a template's copies
+        // share the template's).
+        if !back && self.tree.get().get(origin).is_none() {
+            live.frames.bring(rhizo_abi::files_hold(&live.fs));
+        }
+        if live.frames.limit() < Quota::NONE.frames() {
+            live.frames.expect(lazy.needs());
         }
         live.demand.lazy = (lazy.left > 0).then_some(lazy);
         live.demand.wx = wx;
@@ -566,11 +585,11 @@ impl Host {
         capture: bool,
         echo: bool,
     ) -> Option<Box<Live>> {
+        let id = new_id()?;
         let pt = PageTable::<Format>::from_root(cell.root);
         let child = pt.fork_lower_half(&mut DirectMap, &mut KernelFrames).ok()?;
         // The child has the cell's quotas and none of its usage (design D3
         // of `add-cell-quotas`): what it shares stays counted to the cell.
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let cell = Cell {
             id,
             root: child.root(),

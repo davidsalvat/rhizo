@@ -21,8 +21,8 @@
 //! reach outside the loopback network only where its network's egress
 //! policy allows ([`Net::set_egress`]; `None`, the default, allows
 //! nothing), and never where the host's deny floor forbids
-//! ([`Net::set_floor`]; by default the card's gateway and name servers,
-//! the host as the guest sees it). Connections and datagrams out are
+//! ([`Net::set_floor`]; by default the card's gateway, name servers and
+//! network, and the private, reserved, loopback and link-local ranges). Connections and datagrams out are
 //! checked, datagrams in are dropped unless their source is allowed, and
 //! narrowing a policy resets the connections it no longer allows. A socket
 //! through the card keeps its network's port for its cell, while the port
@@ -482,8 +482,8 @@ pub struct Net {
     policies: Vec<(u32, Egress)>,
     /// The network budgets on the card (module `budget`).
     budgets: Budgets,
-    /// The host's deny floor beyond the card's gateway and name servers,
-    /// and the destinations carved out of it.
+    /// The host's deny floor beyond what is always in it, and the
+    /// destinations carved out of it.
     floor: Vec<Rule>,
     carved: Vec<Rule>,
     /// The destinations carved out of the floor for builder networks only
@@ -608,6 +608,20 @@ fn mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// Whether `ip` is in a range no public host has: "this" network, private
+/// networks (RFC 1918 and 6598), loopback, link-local, where clouds serve
+/// credentials, or the reserved 240.0.0.0/4, which some networks use inside.
+fn is_private(ip: [u8; 4]) -> bool {
+    matches!(
+        ip,
+        [0 | 10 | 127 | 240.., ..]
+            | [172, 16..=31, ..]
+            | [192, 168, ..]
+            | [100, 64..=127, ..]
+            | [169, 254, ..]
+    )
+}
+
 fn is_loopback(ip: [u8; 4]) -> bool {
     ip[0] == 127
 }
@@ -713,9 +727,11 @@ impl Net {
 
     /// Sets the host's deny floor (design D7): `deny` holds at most
     /// [`FLOOR_MAX`](rhizo_cap::limits::FLOOR_MAX) rules no policy reaches,
-    /// beyond the card's gateway and name servers (always in the floor);
-    /// `carved` the exact destinations allowed through it all the same (the
-    /// model endpoints). Connections the floor now forbids are reset.
+    /// beyond what is always in it (the card's gateway, name servers and
+    /// network, and every private range); `carved` the destinations allowed
+    /// through it all the same: exact addresses (the model endpoints), and
+    /// ranges, which open neither the card's own hosts nor what `deny`
+    /// holds. Connections the floor now forbids are reset.
     pub fn set_floor(&mut self, deny: &[Rule], carved: &[Rule]) -> Result<()> {
         let max = rhizo_cap::limits::FLOOR_MAX;
         if deny.len() > max || carved.len() > max {
@@ -766,11 +782,16 @@ impl Net {
     /// Whether the floor keeps network `net` from `ip`:`port`, whatever its
     /// policy.
     fn floored(&self, net: u32, proto: Proto, ip: [u8; 4], port: u16) -> bool {
-        let host = self.wire.as_ref().is_some_and(|w| w.is_host(ip));
         let holds = |rules: &[Rule]| rules.iter().any(|r| r.allows(proto, ip, port));
+        let card =
+            |on: fn(&wire::Wire, [u8; 4]) -> bool| self.wire.as_ref().is_some_and(|w| on(w, ip));
+        // The host's own addresses and what it denies by name: a range
+        // opened around them does not open them too.
+        let named = card(wire::Wire::is_host) || holds(&self.floor);
+        let opens = |r: &Rule| (!named || r.net().1 == 32) && r.allows(proto, ip, port);
         net != 0
-            && (host || holds(&self.floor))
-            && !holds(&self.carved)
+            && (named || is_private(ip) || card(wire::Wire::on_lan))
+            && !self.carved.iter().any(opens)
             && !(self.builders.contains(&net) && holds(&self.index))
     }
 

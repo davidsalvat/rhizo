@@ -1,0 +1,44 @@
+# Design
+
+## Context
+
+The figures in the proposal come from the diagnostic branches `diag-main`, `diag-ir` and `diag-only`: bench runs 51405935040, 51402029792 and 51402035261. Each kept one bit per 2 MiB block that had been reported. A report of a block whose bit was already set counted as "reported a second time". After a workload, a reported block holding an allocated frame counted as "in use again".
+
+## D1. Measure, then choose (no code of A or B before the figures)
+
+**The runs.**
+- At least 3 bench runs of each of A, B and C, on `intel-xeon-6975p-c`, the class CI gates on. Three runs show each option's own spread, which one run cannot.
+- The two counters need one run per option: on main they came out the same in each of 20 VMs.
+- Each option gets its own branch, because runs on the same branch cancel each other. Runs are dispatched one round at a time.
+- A run that lands on another class is kept, but not used for the choice. Another run is dispatched until each option has 3 runs on that class.
+
+**The choice (decided by the coordinator).** B is the default. A is chosen only if B shows a cost in the gated timings that A does not: a median outside main's own spread on that class, where A's is inside it. C is kept only if both cost more than it does.
+- The reason is what A means for a real host. A VM where one agent always works never goes quiet for a second. So with A, it keeps backed the memory of every cell that ended, the thousand forks of the metric included, for as long as that agent works. For us, a VM that never goes quiet is the common case.
+
+**The spec deltas** are written for B, the default. If A is chosen, task 1.3 rewrites the `physical-memory` delta to remove the running path, before any code.
+
+**What is not settled by this.** The host's time per fault. The figure that stands in for it is the count of blocks taken again, multiplied by 512 first touches.
+
+## D2. The counters
+
+- `REPORTED`, which exists, and `AGAIN`: a block reported while its bit in a 64-bytes-per-GiB bitmap is set.
+- The bit is set when the device has used the report.
+- Printed in the `rhizo-balloon` line that `xtask` already shows (`longest_idle_look_ns`, `longest_running_report_ns`). Shown, not gated: the counts follow the benchmarks' order, not the code's speed.
+- On main the counts were the same in every one of 20 VMs. A change in them is a change of behaviour, and the pull request that makes it says so.
+
+## D3. `density.busy_backed_bytes`
+
+- The harness of `density.returned_bytes` (task 3.2 of `park-idle-cells`) reads the VMM's proportional set size.
+- This metric reads it after 1,000 forks of an idle template have ended. Meanwhile one cell allocates and frees 8 MiB every 50 ms for 10 s, so no CPU idles for a period and the quiet path does not run.
+- C and B give memory back during those 10 s, and A does not.
+- **The peak, and the most A can lose here.**
+  - The VM peaks with the 1,000 forks live: about 28 MiB of their own (`density.cell_bytes`, about 28.5 KiB a fork), on top of the template and the busy cell's 8 MiB.
+  - At the end, the forks' memory is free, and so is the busy cell's 8 MiB between two of its rounds.
+  - So A can keep at most about 28 MiB backed that B and C give back. The busy cell's own 8 MiB is reused every 50 ms, and no option should report it.
+- **This is one workload.** It shows the case where A looks worst: a burst that ended, beside work that never stops. It does not show a VM whose peak is its steady state.
+- Lower is better. Its baseline comes with the pull request that adds it, in the next baseline pull request.
+
+## Alternatives
+
+- **Report on the running path only past a fraction of free memory.** That needs a threshold to size per VM, and it still reports the gap between two rounds.
+- **Keep reported blocks last in the allocator's order.** That changes the allocator's hot path and its order (`reuse-freed-frames`, D1), which this avoids.
