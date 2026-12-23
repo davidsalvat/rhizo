@@ -126,6 +126,11 @@ pub(super) fn keep(phys: u64) {
     });
 }
 
+/// Whether frame `phys` is one the page cache filled (see [`Refs::kept`]).
+pub(super) fn is_kept(phys: u64) -> bool {
+    SHARED.with(|s| s.is_kept((phys / FRAME_SIZE) as usize))
+}
+
 impl Frames for KernelFrames {
     /// Short of frames, the images kept loaded go first (design D4 of
     /// `add-image-cache`).
