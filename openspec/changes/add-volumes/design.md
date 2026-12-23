@@ -442,6 +442,30 @@ then detach) and sets aside D5's memory.
   operator's act, as loading a saved cell elsewhere is; both grants are
   audited, and a holder is marked exposed (`Cell::exposed`).
 
+As built (task 3.2b):
+
+- The host starts a grant and is told how it ended: the first one attaches
+  the volume, then the grant and the mount are made together, last. A grant
+  refused detaches a volume attached for it.
+- The volume's lock settles its memory after each call: what the volume
+  holds now comes out of what is set aside for it. So the two never drift,
+  whichever CPU reads.
+- A blocked call's CPU sends the volume's requests at once. The boot CPU
+  sends the rest, takes every answer and wakes the holders. A CPU that wants
+  it to look stores a flag and then reads whether the boot CPU may be
+  waiting; the boot CPU stores that mark and then reads the flag, all
+  `SeqCst`, so no wake-up is lost.
+- Threads waiting for a volume look again only after an answer of a volume
+  their cell holds, or when it loses one. A thread whose own blocks are not
+  there yet makes its call again from the bytes it moved, not from the
+  start.
+- The steps that take milliseconds (the tree's check at the end of an
+  attach, the free at a detach) follow a grant by the host, once each: no
+  cell can ask for another.
+- When a volume fails, the console says so once. It detaches with its last
+  grant, without its last commit. The host keeps what attaching it again
+  needs.
+
 ## D8. Suspend, resume, copies and files
 
 The volume's **contents never enter a snapshot**: they outlive it by

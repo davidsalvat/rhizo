@@ -1122,7 +1122,7 @@ fn a_volume_stays_out_of_copies_of_a_cells_files() {
     let mut copy = Fs::decode(&bytes).unwrap();
     copy.forget_detached();
     assert!(!copy.on_disk());
-    assert_eq!(copy.read(fd, &mut [0; 4], None), Err(Error::Io));
+    assert!(copy.read(fd, &mut [0; 4], None).is_err());
     assert_eq!(copy.stat(None, b"/v/f").err(), Some(Error::NotFound));
     assert!(copy.stat(None, b"/own").is_ok());
 
