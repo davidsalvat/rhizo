@@ -802,7 +802,6 @@ fn cmd_run(dir: &Dir, run: &args::Run) -> Result<(), String> {
     attach_to(&mut client, id, watch.then_some(reply.id))
 }
 
-/// Shows cell `id`'s output until it ends.
 /// What `kill --signal` reached, for people: the cells it was sent to and
 /// the suspended ones that hold it until they are resumed.
 fn signaled(sig: u8, sent: &[u32], pending: &[u32]) -> String {
@@ -829,6 +828,7 @@ fn signaled(sig: u8, sent: &[u32], pending: &[u32]) -> String {
     }
 }
 
+/// Shows cell `id`'s output until it ends.
 fn attach(client: &mut Client, id: u32) -> Result<(), String> {
     attach_to(client, id, None)
 }
