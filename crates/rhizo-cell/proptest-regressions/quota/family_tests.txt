@@ -6,3 +6,5 @@
 # everyone who runs the test benefits from these saved cases.
 cc 19b72005c74737ede2e18f35953585d5c28ebfb7d701c9817728d058b0157859 # shrinks to ops = [(0, Root(0)), (13690722603044146832, Fork(0)), (7934943215425179137, Fork(969)), (6966439924509387628, Fork(39)), (1385574866359077473, Write(19))], no_split = false
 cc 19b72005c74737ede2e18f35953585d5c28ebfb7d701c9817728d058b0157859 # shrinks to ops = [(0, Root(0)), (13690722603044146832, Fork(0)), (7934943215425179137, Fork(969)), (6966439924509387628, Fork(39)), (1385574866359077473, Write(19))], no_split = false
+cc ba1d332032d2ca2c805ebe312a8dbb3c2dc673215eb724d191207a9fcfa5a207 # shrinks to ops = [(0, MapClean(1)), (0, WriteMost(1))], no_split = false
+cc ba1d332032d2ca2c805ebe312a8dbb3c2dc673215eb724d191207a9fcfa5a207 # shrinks to ops = [(0, MapClean(1)), (0, WriteMost(1))], no_split = false

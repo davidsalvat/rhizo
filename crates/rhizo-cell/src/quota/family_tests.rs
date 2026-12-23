@@ -101,6 +101,16 @@ impl Ram {
         Some(page)
     }
 
+    /// A 2 MiB page that a join mapped whole again after a split (change
+    /// `smaller-diffs`, design D1), held alone, is counted whole again, as
+    /// the kernel counts it.
+    fn whole_again(&mut self, page: u64, size: PageSize) {
+        if size == PageSize::Large && !self.wholes.contains_key(&page) {
+            assert!(Ram::parts(page).all(|p| self.refs[&p] == 1), "joined alone");
+            self.wholes.insert(page, 1);
+        }
+    }
+
     /// Drops a reference to one frame; returns the frames that freed.
     fn drop_frame(&mut self, phys: u64) -> u64 {
         let refs = self.refs.get_mut(&phys).expect("a frame in use");
@@ -135,6 +145,7 @@ impl Frames for &mut Ram {
         self.release(phys, size, |_| ());
     }
     fn release(&mut self, phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
+        self.whole_again(phys, size);
         let freed = match self.wholes.get_mut(&phys) {
             Some(n) if size == PageSize::Large && *n > 1 => {
                 *n -= 1;
@@ -152,6 +163,7 @@ impl Frames for &mut Ram {
         self.kept.contains(&phys)
     }
     fn share(&mut self, phys: u64, size: PageSize) {
+        self.whole_again(phys, size);
         let refs = match size {
             PageSize::Small => &mut self.refs,
             _ => &mut self.wholes,
@@ -161,7 +173,10 @@ impl Frames for &mut Ram {
     fn is_shared(&self, phys: u64, size: PageSize) -> bool {
         match size {
             PageSize::Small => self.refs[&phys] > 1,
-            _ => self.wholes[&phys] > 1 || Ram::parts(phys).any(|p| self.refs[&p] > 1),
+            _ => {
+                self.wholes.get(&phys).is_some_and(|&n| n > 1)
+                    || Ram::parts(phys).any(|p| self.refs[&p] > 1)
+            }
         }
     }
     fn is_shared_run(&self, phys: u64, count: u64) -> bool {
@@ -177,6 +192,7 @@ impl Frames for &mut Ram {
         if self.no_split {
             return false;
         }
+        self.whole_again(phys, PageSize::Large);
         match self.wholes.get_mut(&phys).expect("a whole page") {
             1 => {
                 self.wholes.remove(&phys);
@@ -237,9 +253,14 @@ enum Op {
     Map(usize),
     MapCached(usize),
     MapLarge(usize),
+    /// Maps a 2 MiB piece clean, as a tracked save leaves it (change
+    /// `smaller-diffs`, design D1): its first write splits it.
+    MapClean(usize),
     Write(usize),
     /// Writes twelve parts of one piece, which makes it whole again.
     WriteMuch(usize),
+    /// Writes forty parts of one piece: a clean one split is joined.
+    WriteMost(usize),
     Unmap(usize),
     UnmapLarge(usize),
     /// A copy by the host, this much above what it counts from the start.
@@ -265,8 +286,10 @@ fn op() -> impl Strategy<Value = Op> {
         3 => (0..SMALL.len()).prop_map(Op::Map),
         2 => (0..SMALL.len()).prop_map(Op::MapCached),
         4 => (0..2usize).prop_map(Op::MapLarge),
+        3 => (0..2usize).prop_map(Op::MapClean),
         10 => (0..PLACES).prop_map(Op::Write),
         2 => (0..2usize).prop_map(Op::WriteMuch),
+        2 => (0..2usize).prop_map(Op::WriteMost),
         2 => (0..SMALL.len()).prop_map(Op::Unmap),
         2 => (0..2usize).prop_map(Op::UnmapLarge),
         4 => room().prop_map(Op::Fork),
@@ -374,7 +397,27 @@ impl<F: EntryFormat> Machine<F> {
                     assert!(!has(self, c, 515), "2 MiB within the limit");
                 }
             }
+            Op::MapClean(a) => {
+                let clean = PageFlags::USER | PageFlags::NO_EXECUTE | PageFlags::CLEAN;
+                let done = self.with(c, |pt, mem, frames| {
+                    pt.translate(mem, LARGE[a]).is_some()
+                        || space::map_anonymous(
+                            pt,
+                            mem,
+                            tlb,
+                            frames,
+                            LARGE[a],
+                            LARGE_PAGE_SIZE,
+                            clean,
+                        )
+                        .is_ok()
+                });
+                if done == Some(false) {
+                    assert!(!has(self, c, 515), "2 MiB within the limit");
+                }
+            }
             Op::Write(a) => self.write(c, place(a)),
+            Op::WriteMost(a) => (0..40).for_each(|i| self.write(c, LARGE[a] + i * 0x3000)),
             Op::WriteMuch(a) => (0..12).for_each(|i| self.write(c, LARGE[a] + i * 0x7000)),
             Op::Unmap(a) => {
                 self.with(c, |pt, mem, frames| {

@@ -651,14 +651,16 @@ impl<F: EntryFormat> PageTable<F> {
             tlb.flush_page(virt & !(size.bytes() - 1));
             mem.write_u64(slot, new);
             frames.free_copied(page, size);
+        } else if level == 0 {
+            mem.write_u64(slot, writable);
+            if clean {
+                count_clean::<F>(mem, frames, tlb, above, virt);
+            }
         } else if !(clean
             && size == PageSize::Large
             && split_clean::<F>(mem, frames, tlb, slot, writable, virt))
         {
             mem.write_u64(slot, writable);
-            if clean && level == 0 {
-                count_clean::<F>(mem, frames, tlb, above, virt);
-            }
         }
         Ok(true)
     }
@@ -1049,10 +1051,27 @@ fn count_clean<F: EntryFormat>(
     virt: u64,
 ) {
     let up = mem.read_u64(above);
-    let count = copies_in(up);
-    if count == 0 || count == COPIES_FULL {
+    // One test for both counts that stop: 0 wraps to the top, and
+    // `COPIES_FULL - 1` is the bound.
+    let counted = (up & COPIES_MASK).wrapping_sub(1 << COPIES_SHIFT);
+    if counted >= (COPIES_FULL - 1) << COPIES_SHIFT {
         return;
     }
+    count_more::<F>(mem, frames, tlb, above, virt, up);
+}
+
+/// [`count_clean`] of a table that counts: one more, or [`join`].
+#[cold]
+#[inline(never)]
+fn count_more<F: EntryFormat>(
+    mem: &mut impl PhysicalMemory,
+    frames: &mut impl Frames,
+    tlb: &mut impl Tlb,
+    above: u64,
+    virt: u64,
+    up: u64,
+) {
+    let count = copies_in(up);
     let next = match count + 1 >= JOIN {
         true if join::<F>(mem, frames, tlb, above, virt) => return,
         true => COPIES_FULL,

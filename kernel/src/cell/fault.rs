@@ -195,17 +195,13 @@ impl Frames for CopyFrames<'_> {
         self.free_copied(copy, PageSize::Small);
     }
 
-    /// Charged, but never the cell's last frame: a copy it needs next
-    /// that counts (of a page of the page cache) is not refused for it.
-    /// Without one, the page is not split.
-    fn alloc_table(&mut self, _page: u64) -> Option<u64> {
-        let meter = self.meter;
-        let room = meter.limit() >= Quota::NONE.frames() || meter.used() + 2 <= meter.limit();
-        room.then(|| cell_frames(meter).alloc()).flatten()
+    /// Counted as the cell's meter counts it.
+    fn alloc_table(&mut self, page: u64) -> Option<u64> {
+        cell_frames(self.meter).alloc_table(page)
     }
 
-    fn free_table(&mut self, _page: u64, table: u64) {
-        cell_frames(self.meter).free(table, PageSize::Small);
+    fn free_table(&mut self, page: u64, table: u64) {
+        cell_frames(self.meter).free_table(page, table);
     }
 
     fn free_run(&mut self, phys: u64, count: u64) {

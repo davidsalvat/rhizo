@@ -35,12 +35,11 @@ fn until_there(path: &[u8]) {
     }
 }
 
+/// The second thread's stack, mapped when it starts: a static one would
+/// add its pages to every `ballast` snapshot, which the snapshot
+/// benchmarks count.
 const STACK: usize = 16 * 1024;
 
-#[repr(C, align(16))]
-struct Stack([u8; STACK]);
-
-static mut STACK_TWO: Stack = Stack([0; STACK]);
 static TID: AtomicU32 = AtomicU32::new(0);
 static READY: AtomicU32 = AtomicU32::new(0);
 static WORDS: AtomicUsize = AtomicUsize::new(0);
@@ -99,9 +98,12 @@ fn main() -> i32 {
         let n = if mode == b"two" { 8 } else { 40 };
         WORDS.store(p as usize, Ordering::Release);
         PER_THREAD.store(n, Ordering::Release);
-        // Only the address is taken; the stack is the thread's.
-        let top = core::ptr::addr_of_mut!(STACK_TWO) as usize + STACK;
-        check(spawn_thread(writer, 1, top, 0, &TID) > 0, "clone");
+        let stack = syscall(nr::MMAP, [0, STACK, 3, 0x22, usize::MAX, 0]);
+        check(stack > 0, "mmap");
+        check(
+            spawn_thread(writer, 1, stack as usize + STACK, 0, &TID) > 0,
+            "clone",
+        );
         writer(0);
         join(&TID);
         for page in 0..size / 4096 {
