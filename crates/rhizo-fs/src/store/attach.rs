@@ -1,0 +1,398 @@
+//! Making, removing and reading volumes (designs D2, D4 and D11 of
+//! `add-volumes`).
+
+use super::commit::{Disk, Stored};
+use super::format::{
+    self, Body, Change, Checksum, End, Entry, Id, Log, Refused, Scan, Shape, TABLE, Table, Tree,
+    VOLUMES, Writer,
+};
+use super::{Data, Op, REQUEST_MAX};
+use crate::{BLOCK, Block, Ino, Inode, Lock, Node, ROOT, Tables, Volume, view};
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+
+/// Why a volume is not made or removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableError {
+    /// Not a name a volume can have, or a size it cannot have.
+    Invalid,
+    Exists,
+    NotFound,
+    /// The store has [`VOLUMES`], or no hole large enough for the volume.
+    Full,
+}
+
+fn write(at: u64, block: Box<Block>) -> Op {
+    let data = vec![Data(Arc::new(block))];
+    Op::Write { at, data }
+}
+
+impl Table {
+    /// The first table of a store never used, with the identity given.
+    pub fn first(store: Id) -> Self {
+        Self {
+            generation: 1,
+            store,
+            volumes: Vec::new(),
+        }
+    }
+
+    /// What puts this table on disk. Each operation is started once the one
+    /// before it is done; the table counts once all are, and until then the
+    /// one before it, or this one.
+    pub fn write(&self, crc: Checksum) -> Vec<Op> {
+        let [header, entries] = self.encode(crc);
+        let slot = self.generation % 2;
+        let entries = write(2 + slot, entries);
+        vec![entries, Op::Flush, write(slot, header), Op::Flush]
+    }
+
+    /// The table with an empty volume `name` more, on a store of `disk`
+    /// blocks, and what puts it there, as for [`write`](Self::write).
+    pub fn create(
+        &self,
+        name: &[u8],
+        id: Id,
+        shape: Shape,
+        disk: u64,
+        crc: Checksum,
+    ) -> Result<(Self, Vec<Op>), TableError> {
+        if !format::is_volume_name(name) || !shape.is_valid() {
+            return Err(TableError::Invalid);
+        }
+        if self.volumes.iter().any(|v| v.name == name) {
+            return Err(TableError::Exists);
+        }
+        // The first hole large enough.
+        let mut taken: Vec<(u64, u64)> = self
+            .volumes
+            .iter()
+            .map(|v| (v.start, v.start + v.shape.region()))
+            .collect();
+        taken.sort_unstable();
+        let mut start = TABLE as u64;
+        for (from, to) in taken {
+            if from - start >= shape.region() {
+                break;
+            }
+            start = to;
+        }
+        if self.volumes.len() >= VOLUMES || disk.saturating_sub(start) < shape.region() {
+            return Err(TableError::Full);
+        }
+        let mut next = self.clone();
+        next.generation += 1;
+        next.volumes.push(Entry {
+            name: name.to_vec(),
+            id,
+            start,
+            shape,
+        });
+        // An empty tree in log 1, of generation 1, before anything names
+        // the volume.
+        let mut ops = Vec::new();
+        let mut log_at = start + shape.log_at(1);
+        Writer::new(Log::new(crc, &id, 1), 1, 0).finish(&mut |b| {
+            ops.push(write(log_at, Box::new(*b)));
+            log_at += 1;
+        });
+        for generation in [0, 1] {
+            ops.push(write(
+                start + generation,
+                format::header(generation, &id, crc),
+            ));
+        }
+        ops.push(Op::Flush);
+        ops.extend(next.write(crc));
+        Ok((next, ops))
+    }
+
+    /// The table without volume `name`, which is not attached, and what
+    /// puts it there, as for [`write`](Self::write).
+    pub fn remove(&self, name: &[u8], crc: Checksum) -> Result<(Self, Vec<Op>), TableError> {
+        let mut next = self.clone();
+        next.generation += 1;
+        next.volumes.retain(|v| v.name != name);
+        if next.volumes.len() == self.volumes.len() {
+            return Err(TableError::NotFound);
+        }
+        let ops = next.write(crc);
+        Ok((next, ops))
+    }
+}
+
+/// The last commits of a volume that failed, to attach it again before the
+/// VM ends: [`Volume::last`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Last {
+    /// The last one acknowledged, and the last one whose record was flushed.
+    /// They differ if only the header that names its log is in doubt.
+    pub(crate) durable: u64,
+    pub(crate) flushed: u64,
+}
+
+/// Reads a volume from its region, a request at a time, and checks all of
+/// it. Writes nothing.
+#[derive(Debug)]
+pub struct Attach {
+    crc: Checksum,
+    entry: Entry,
+    last: Option<Last>,
+    generation: u64,
+    stage: Stage,
+    /// The commit that did not check, if it was the last one.
+    dropped: Option<u64>,
+}
+
+#[derive(Debug)]
+enum Stage {
+    /// The two header slots.
+    Headers,
+    /// The whole log, for where it ends.
+    Scan {
+        at: u64,
+        scan: Box<Scan>,
+    },
+    /// The last record, for the CRCs of the blocks it wrote: its next
+    /// block, the blocks to look at before that, and the chain before it.
+    Check {
+        at: u64,
+        end: End,
+        sums: Vec<(u32, u32)>,
+        chain: u32,
+    },
+    /// The log up to its end, for the tree.
+    Apply {
+        at: u64,
+        end: End,
+        tree: Box<Tree>,
+    },
+    Over {
+        end: End,
+        tree: Box<Tree>,
+    },
+}
+
+impl Attach {
+    /// Reads the volume `entry` of the store's table. If it failed since
+    /// the VM started, `last` says where: a commit whose flush failed is
+    /// dropped, as the host may show blocks of it that it will not keep.
+    pub fn new(entry: Entry, last: Option<Last>, crc: Checksum) -> Self {
+        Self {
+            crc,
+            entry,
+            last,
+            generation: 0,
+            stage: Stage::Headers,
+            dropped: None,
+        }
+    }
+
+    fn log(&self) -> Log {
+        Log::new(self.crc, &self.entry.id, self.generation)
+    }
+
+    /// The next read: the first block, counted from the start of the disk,
+    /// and how many. `None` once the volume is read.
+    pub fn next(&self) -> Option<(u64, usize)> {
+        let shape = &self.entry.shape;
+        let log = |at: u64, end: u64| {
+            let count = (end - at).min(REQUEST_MAX as u64) as usize;
+            (shape.log_at(self.generation % 2) + at, count)
+        };
+        let (at, count) = match &self.stage {
+            Stage::Headers => (0, 2),
+            Stage::Scan { at, .. } => log(*at, shape.log()),
+            Stage::Check { at, end, sums, .. } => match sums.first() {
+                Some(&(first, _)) => {
+                    let run = sums.iter().zip(first..).take(REQUEST_MAX);
+                    let count = run.take_while(|&(&(at, _), next)| at == next).count();
+                    (shape.data_at() + u64::from(first), count)
+                }
+                None => log(*at, end.blocks),
+            },
+            Stage::Apply { at, end, .. } => log(*at, end.blocks),
+            Stage::Over { .. } => return None,
+        };
+        Some((self.entry.start + at, count))
+    }
+
+    /// Takes the blocks [`next`](Self::next) asked for: `read` copies the
+    /// `i`th.
+    pub fn done(&mut self, mut read: impl FnMut(usize, &mut Block)) -> Result<(), Refused> {
+        let Some((_, count)) = self.next() else {
+            return Ok(());
+        };
+        let blocks: Vec<Box<Block>> = (0..count)
+            .map(|i| {
+                let mut b = Box::new([0; BLOCK]);
+                read(i, &mut b);
+                b
+            })
+            .collect();
+        let log = self.log();
+        let shape = self.entry.shape;
+        match &mut self.stage {
+            Stage::Headers => {
+                let slots = [&*blocks[0], &*blocks[1]];
+                self.generation = format::generation(slots, &self.entry.id, self.crc)?;
+                let scan = Box::new(Scan::new(self.log()));
+                self.stage = Stage::Scan { at: 0, scan };
+            }
+            Stage::Scan { at, scan } => {
+                let most = self.last.map_or(u64::MAX, |l| l.flushed);
+                for b in &blocks {
+                    let failed = log.frame(b).is_some_and(|f| f.commit > most);
+                    if failed {
+                        self.dropped = Some(most + 1);
+                    }
+                    scan.feed(if failed { &[0; BLOCK] } else { b })?;
+                }
+                *at += count as u64;
+                if *at == shape.log() {
+                    let end = scan.finish()?;
+                    if let Some(last) = self.last {
+                        format::check(end.commit >= last.durable, ACKNOWLEDGED)?;
+                    }
+                    self.dropped = end.dropped.or(self.dropped);
+                    self.stage = Stage::Check {
+                        at: end.last_at,
+                        end,
+                        sums: Vec::new(),
+                        chain: 0,
+                    };
+                }
+            }
+            Stage::Check {
+                at,
+                end,
+                sums,
+                chain,
+            } => {
+                if sums.is_empty() {
+                    for b in &blocks {
+                        let frame = log.frame(b).ok_or(CHANGED)?;
+                        if frame.index == 0 {
+                            *chain = frame.chain;
+                        }
+                        for change in format::changes(frame.payload) {
+                            if let Change::Written { at, sums: new, .. } = change? {
+                                let new = new
+                                    .chunks_exact(4)
+                                    .map(|s| u32::from_le_bytes(s.try_into().expect("4 bytes")));
+                                let place = at.checked_add(new.len() as u32);
+                                if place.is_none_or(|end| end > shape.data()) {
+                                    return Err(Refused::Corrupt("a block's place"));
+                                }
+                                sums.extend((at..).zip(new));
+                            }
+                        }
+                    }
+                    *at += count as u64;
+                } else {
+                    let mut looked = sums.iter().zip(&blocks);
+                    let whole = looked.all(|((_, sum), b)| (self.crc)(&b[..]) == *sum);
+                    sums.drain(..count);
+                    if !whole {
+                        // Its data did not all reach the disk: the volume
+                        // is as at the commit before.
+                        if end.last_at == 0 {
+                            return Err(Refused::Corrupt("the log's first record"));
+                        }
+                        if self.last.is_some_and(|l| l.durable == end.commit) {
+                            return Err(Refused::Corrupt(ACKNOWLEDGED));
+                        }
+                        self.dropped = Some(end.commit);
+                        let end = End {
+                            blocks: end.last_at,
+                            commit: end.commit - 1,
+                            chain: *chain,
+                            ..*end
+                        };
+                        self.stage = apply(end, shape);
+                        return Ok(());
+                    }
+                }
+                if sums.is_empty() && *at == end.blocks {
+                    self.stage = apply(*end, shape);
+                }
+            }
+            Stage::Apply { at, end, tree } => {
+                for b in &blocks {
+                    let frame = log.frame(b).ok_or(CHANGED)?;
+                    for change in format::changes(frame.payload) {
+                        tree.apply(change?)?;
+                    }
+                }
+                *at += count as u64;
+                if *at == end.blocks {
+                    tree.check()?;
+                    let empty = Box::new(Tree::new(shape));
+                    let tree = core::mem::replace(tree, empty);
+                    self.stage = Stage::Over { end: *end, tree };
+                }
+            }
+            Stage::Over { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// The commit that was dropped, if the last one did not check: the
+    /// volume is as at the one before (design D4).
+    pub fn dropped(&self) -> Option<u64> {
+        self.dropped
+    }
+
+    /// The volume, behind the lock `lock` makes, once [`next`](Self::next)
+    /// has nothing more to read.
+    pub fn finish(self, lock: impl FnOnce(Tables) -> Box<dyn Lock>) -> Option<Volume> {
+        let Stage::Over { end, tree } = self.stage else {
+            return None;
+        };
+        let mut t = Tables::new();
+        t.fd_limit = usize::MAX;
+        t.inodes.clear();
+        let (mut made, mut numbers) = (Vec::new(), Vec::new());
+        for (ino, node) in tree.nodes.into_iter().enumerate() {
+            made.push(node.as_ref().map_or(0, |n| n.made));
+            let Some(node) = node else {
+                numbers.push(ino as Ino);
+                t.inodes.push(None);
+                continue;
+            };
+            let parent = node.parent.unwrap_or(ROOT);
+            let node = match node.body {
+                Body::Dir(entries) => {
+                    t.names += view::names_of(&entries);
+                    Node::Dir { entries, parent }
+                }
+                Body::File { size, blocks } => Node::Stored(Stored { size, map: blocks }),
+            };
+            t.inodes.push(Some(Arc::new(Inode { links: 1, node })));
+        }
+        let disk = Disk::new(
+            self.crc,
+            &self.entry,
+            self.generation,
+            &end,
+            tree.span,
+            tree.used,
+            made,
+            numbers,
+            self.last.is_some(),
+        );
+        t.views.get_or_insert_default().disk = Some(Box::new(disk));
+        Some(Volume::on_disk(t, lock))
+    }
+}
+
+const ACKNOWLEDGED: &str = "a commit that was acknowledged";
+/// The disk gave other blocks than a moment ago.
+const CHANGED: Refused = Refused::Corrupt("a log that changes");
+
+fn apply(end: End, shape: Shape) -> Stage {
+    let tree = Box::new(Tree::new(shape));
+    Stage::Apply { at: 0, end, tree }
+}

@@ -38,7 +38,7 @@
 //! socket names cannot be made in one (`EPERM`).
 
 use super::*;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The lock a [`Volume`]'s tree is behind, given by the kernel (a spinlock
 /// across CPUs) or by host tests: `with` runs `f` once on the tree, alone.
@@ -57,6 +57,8 @@ struct Shared {
     tree: Box<dyn Lock>,
     /// Bytes the volume may hold (data blocks and names).
     limit: AtomicU64,
+    /// Whether its disk failed: every call on it then fails with `EIO`.
+    failed: AtomicBool,
 }
 
 impl core::fmt::Debug for Volume {
@@ -95,6 +97,66 @@ impl Volume {
     /// directory: what a receiver exported with its views holds of it.
     pub fn snapshot(&self) -> Result<Subtree> {
         self.with(|t| t.snapshot_in(None, b"/"))
+    }
+
+    /// Volume `t` on disk, as [`store::attach`] read it, behind `lock`.
+    pub(crate) fn on_disk(t: Tables, lock: impl FnOnce(Tables) -> Box<dyn Lock>) -> Self {
+        Volume(Arc::new(Shared {
+            tree: lock(t),
+            limit: AtomicU64::new(u64::MAX),
+            failed: AtomicBool::new(false),
+        }))
+    }
+
+    /// The next request for the disk of this volume, at `now` milliseconds
+    /// of any clock; `None` if there is nothing to ask for now. To be asked
+    /// again after each call on the volume and each result, once more
+    /// [`COMMIT_MS`](store::commit::COMMIT_MS) after a change, and soon
+    /// while the volume [is committing](Self::is_committing): a call does a
+    /// bounded part of the work, with or without a request to show.
+    pub fn next(&self, now: u64) -> Option<store::Request> {
+        self.with(|t| t.next_request(now))
+    }
+
+    /// The result of request `tag`: whether the disk did it, and `read`,
+    /// which copies block `i` of what a read read. A request that failed,
+    /// or that the disk never answered, fails the volume for good.
+    pub fn done(&self, tag: u32, ok: bool, read: impl FnMut(usize, &mut [u8; BLOCK])) {
+        if !self.with(|t| t.request_done(tag, ok, read)) {
+            self.0.failed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a commit is under way.
+    pub fn is_committing(&self) -> bool {
+        self.with(|t| t.is_committing())
+    }
+
+    /// Asks for a commit of every change made so far: they are durable once
+    /// [`durable`](Self::durable) reaches the number returned.
+    pub fn sync(&self) -> Result<u64> {
+        self.working()?;
+        Ok(self.with(Tables::sync))
+    }
+
+    /// The last commit a power loss leaves whole.
+    pub fn durable(&self) -> Result<u64> {
+        self.working()?;
+        Ok(self.with(|t| t.durable()))
+    }
+
+    /// What [`Attach`](store::attach::Attach) needs to attach this volume
+    /// again if it failed; `None` if it did not. Nothing of it may be in
+    /// flight then.
+    pub fn last(&self) -> Option<store::attach::Last> {
+        self.working().is_err().then(|| self.with(|t| t.last()))?
+    }
+
+    fn working(&self) -> Result<()> {
+        match self.0.failed.load(Ordering::Relaxed) {
+            true => Err(Error::Io),
+            false => Ok(()),
+        }
     }
 
     /// `NoSpace` unless tree `t` has room for `more` bytes under `limit`.
@@ -177,6 +239,8 @@ pub(crate) struct Views {
     /// whether the cell owned its volume, until the kernel attaches a
     /// volume to it or forgets them ([`Tables::detached`]).
     pub(crate) detached: Vec<(Ino, bool, bool)>,
+    /// In the tree of a volume on disk, which mounts nothing: its disk.
+    pub(crate) disk: Option<Box<store::commit::Disk>>,
 }
 
 impl Views {
@@ -232,7 +296,7 @@ fn view_ino(m: u32, ino: u64) -> u64 {
 }
 
 /// Bytes the names of a directory's entries take.
-fn names_of(entries: &BTreeMap<Vec<u8>, Ino>) -> u64 {
+pub(crate) fn names_of(entries: &BTreeMap<Vec<u8>, Ino>) -> u64 {
     entries.keys().map(|n| NAME_COST + n.len() as u64).sum()
 }
 
@@ -324,7 +388,11 @@ impl Tables {
     /// descriptors, `Io` once its view is revoked.
     pub(crate) fn through(&self, fd: Fd) -> Result<Option<&ViewFd>> {
         match self.desc(fd)?.target {
-            Target::View(i) => Ok(self.views().and_then(|v| v.file(i))),
+            Target::View(i) => {
+                let file = self.views().and_then(|v| v.file(i));
+                file.map_or(Ok(()), |f| f.volume.working())?;
+                Ok(file)
+            }
             Target::Revoked => Err(Error::Io),
             _ => Ok(None),
         }
@@ -344,8 +412,12 @@ impl Tables {
         if change && !live.write {
             return Err(Error::ReadOnly);
         }
+        live.volume.working()?;
         let limit = &live.volume.0.limit;
         live.volume.with(|t| {
+            if change {
+                t.admit_change()?;
+            }
             if grow > 0 {
                 Volume::room(t, limit, grow)?;
             }
@@ -515,6 +587,9 @@ impl Tables {
     ) -> Result<Option<usize>> {
         let limit = &file.volume.0.limit;
         file.with(|t, fd| {
+            if t.disk().is_some() {
+                return t.write_stored(fd, at, len, fill);
+            }
             if !t.holds_block(fd, at) {
                 Volume::room(t, limit, BLOCK as u64)?;
             }
@@ -578,6 +653,9 @@ impl Tables {
     }
 
     fn snapshot_in(&self, dirfd: Option<Fd>, path: &[u8]) -> Result<Subtree> {
+        if self.disk().is_some() {
+            return Err(Error::Invalid); // its data is not in memory
+        }
         let root = self.lookup(dirfd, path)?;
         if !matches!(self.inode(root).node, Node::Dir { .. }) {
             return Err(Error::NotDir);
@@ -764,7 +842,7 @@ impl Tables {
                     }
                 }
                 Node::File(_) => {}
-                Node::Socket(_) | Node::Kept(_) => return Err(Error::Invalid),
+                Node::Stored(_) | Node::Socket(_) | Node::Kept(_) => return Err(Error::Invalid),
             }
             next += 1;
         }
@@ -845,6 +923,7 @@ impl Tables {
         let volume = Volume(Arc::new(Shared {
             tree: lock(tree),
             limit: AtomicU64::new(u64::MAX),
+            failed: AtomicBool::new(false),
         }));
         let m = self.add_mount(Mount {
             at: root,
@@ -1064,7 +1143,7 @@ impl Tables {
             match &self.inode(ino).node {
                 Node::Dir { entries, .. } => self.names -= names_of(entries),
                 Node::File(f) => self.used -= f.held(),
-                Node::Socket(_) | Node::Kept(_) => {}
+                Node::Stored(_) | Node::Socket(_) | Node::Kept(_) => {}
             }
             if ino != root {
                 self.inodes[ino as usize] = None;

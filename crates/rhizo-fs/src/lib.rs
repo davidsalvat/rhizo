@@ -33,6 +33,7 @@ pub use codec::Base;
 pub use codec::DecodeError;
 pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
 pub use rhizo::{Kept, Place};
+use store::commit::Stored;
 use view::Route;
 pub use view::{Lock, Subtree, Volume};
 
@@ -99,6 +100,9 @@ pub enum Error {
     Io,
     /// Across a view's boundary (`EXDEV`).
     CrossDevice,
+    /// The call needs a volume's disk first: it changed nothing and is to
+    /// be made again (module `store`). No cell sees it.
+    Wait,
 }
 
 impl Error {
@@ -109,7 +113,7 @@ impl Error {
             Error::NotFound => 2,
             Error::Io => 5,
             Error::NoDevice => 6,
-            Error::Again => 11,
+            Error::Again | Error::Wait => 11,
             Error::Pipe => 32,
             Error::NotSocket => 88,
             Error::Refused => 111,
@@ -210,6 +214,8 @@ enum Node {
         parent: Ino,
     },
     File(File),
+    /// A regular file of a volume on disk (module `store`).
+    Stored(Stored),
     /// A Unix socket's name: the number the kernel's sockets know it by
     /// (0: no socket any more).
     Socket(u64),
@@ -467,6 +473,14 @@ impl Tables {
 
     fn alloc_inode(&mut self, inode: Inode) -> Result<Ino> {
         let inode = Some(Arc::new(inode));
+        if let Some(disk) = self.disk_mut() {
+            let ino = disk.new_number().ok_or(Error::NoSpace)?;
+            if self.inodes.len() <= ino as usize {
+                self.inodes.push(None);
+            }
+            self.inodes[ino as usize] = inode;
+            return Ok(ino);
+        }
         match self.inodes.iter().position(Option::is_none) {
             Some(i) => {
                 self.inodes[i] = inode;
@@ -491,6 +505,9 @@ impl Tables {
             if let Node::File(f) = &self.inode(ino).node {
                 self.used -= f.held();
             }
+            if self.disk().is_some() {
+                self.free_stored(ino);
+            }
             self.inodes[ino as usize] = None;
         }
     }
@@ -500,15 +517,21 @@ impl Tables {
         if let Node::Dir { entries, .. } = &mut self.inode_mut(dir).node {
             entries.insert(name.to_vec(), ino);
             self.names += NAME_COST + name.len() as u64;
+            if let Some(disk) = self.disk_mut() {
+                disk.renamed(dir, name, None, Some(ino));
+            }
         }
     }
 
     /// Removes the name `name` from directory `dir`.
     fn unlink_name(&mut self, dir: Ino, name: &[u8]) {
         if let Node::Dir { entries, .. } = &mut self.inode_mut(dir).node
-            && entries.remove(name).is_some()
+            && let Some(ino) = entries.remove(name)
         {
             self.names -= NAME_COST + name.len() as u64;
+            if let Some(disk) = self.disk_mut() {
+                disk.renamed(dir, name, Some(ino), None);
+            }
         }
     }
 
@@ -731,10 +754,11 @@ impl Tables {
                 if self.kept_dir(dir) {
                     return Err(Error::ReadOnly);
                 }
-                let ino = self.alloc_inode(Inode {
-                    links: 1,
-                    node: Node::File(File::default()),
-                })?;
+                let node = match self.disk() {
+                    Some(_) => Node::Stored(Stored::default()),
+                    None => Node::File(File::default()),
+                };
+                let ino = self.alloc_inode(Inode { links: 1, node })?;
                 self.link(dir, name, ino);
                 ino
             }
@@ -754,13 +778,16 @@ impl Tables {
         if is_dir && (flags.write || flags.truncate) {
             return Err(Error::IsDir);
         }
-        if flags.truncate
-            && flags.write
-            && let Node::File(f) = &mut self.inode_mut(ino).node
-        {
-            let held = f.held();
-            *f = File::default();
-            self.used -= held;
+        if flags.truncate && flags.write {
+            match &mut self.inode_mut(ino).node {
+                Node::File(f) => {
+                    let held = f.held();
+                    *f = File::default();
+                    self.used -= held;
+                }
+                Node::Stored(_) => self.empty_stored(ino),
+                _ => {}
+            }
         }
         let desc = self.new_desc(Target::Inode(ino), access);
         self.new_fd(desc, 0, false)
@@ -898,7 +925,7 @@ impl Tables {
             && let Some(file) = self.through(fd)?
         {
             let desc = self.desc(fd)?;
-            file.with(|t, fd| t.file_of(fd).map(|_| ()))?;
+            file.with(|t, fd| t.file(fd).map(|_| ()))?;
             if desc.flags & 3 == 1 {
                 return Err(Error::BadFd); // O_WRONLY
             }
@@ -960,7 +987,10 @@ impl Tables {
         if self.views.is_some()
             && let Some(file) = self.through(fd)?
         {
-            return file.with(|t, fd| t.read_with(fd, at, len, drain));
+            return file.with(|t, fd| match t.disk() {
+                Some(_) => t.read_stored(fd, at, len, drain),
+                None => t.read_with(fd, at, len, drain),
+            });
         }
         let (_, file, _) = self.file_of(fd)?;
         let (b, off) = (at as usize / BLOCK, at as usize % BLOCK);
@@ -984,7 +1014,8 @@ impl Tables {
         if self.views.is_some()
             && let Ok(Some(file)) = self.through(fd)
         {
-            return file.with(|t, fd| t.holds_block(fd, at));
+            // Data of a volume on disk takes no memory of the cell.
+            return file.with(|t, fd| t.disk().is_some() || t.holds_block(fd, at));
         }
         self.file_of(fd).is_ok_and(|(_, file, _)| {
             file.blocks
@@ -1124,7 +1155,10 @@ impl Tables {
         if self.views.is_some()
             && let Some(file) = self.through(fd)?
         {
-            return file.with(|t, fd| t.truncate(fd, size));
+            return file.with(|t, fd| match t.disk() {
+                Some(_) => t.truncate_stored(fd, size),
+                None => t.truncate(fd, size),
+            });
         }
         let (ino, _, desc) = self.file_of(fd)?;
         if desc.flags & 3 == 0 {
@@ -1173,6 +1207,7 @@ impl Tables {
             },
             size: match &inode.node {
                 Node::File(f) => f.size,
+                Node::Stored(f) => f.size,
                 Node::Dir { .. } => BLOCK as u64,
                 Node::Socket(_) => 0,
                 Node::Kept(k) => k.size(),
@@ -1209,8 +1244,14 @@ impl Tables {
         if self.views.is_some() && self.through(fd)?.is_some() {
             return Err(Error::NoDevice); // a live view's file is not mapped
         }
-        let (ino, file, _) = self.file_of(fd)?;
-        Ok((ino, file.size))
+        let Target::Inode(ino) = self.desc(fd)?.target else {
+            return Err(Error::Invalid);
+        };
+        match &self.inode(ino).node {
+            Node::File(f) => Ok((ino, f.size)),
+            Node::Stored(f) => Ok((ino, f.size)),
+            _ => Err(Error::IsDir),
+        }
     }
 
     /// The regular file `path` names, and its size (to start a program
@@ -1223,7 +1264,7 @@ impl Tables {
         match &self.inode(ino).node {
             Node::File(f) => Ok((ino, f.size)),
             Node::Dir { .. } => Err(Error::IsDir),
-            Node::Socket(_) | Node::Kept(_) => Err(Error::NoDevice),
+            Node::Stored(_) | Node::Socket(_) | Node::Kept(_) => Err(Error::NoDevice),
         }
     }
 
@@ -1344,7 +1385,8 @@ impl Tables {
             }
             (Node::Dir { .. }, true) if ino == self.cwd => return Err(Error::Busy),
             (Node::Dir { .. }, false) => return Err(Error::IsDir),
-            (Node::File(_) | Node::Socket(_) | Node::Kept(_), true) => return Err(Error::NotDir),
+            (Node::Dir { .. }, true) => {}
+            (_, true) => return Err(Error::NotDir),
             _ => {}
         }
         self.unlink_name(dir, name);
@@ -1427,12 +1469,11 @@ impl Tables {
             }
             match (&self.inode(target).node, moving_dir) {
                 (Node::Dir { .. }, false) => return Err(Error::IsDir),
-                (Node::File(_) | Node::Socket(_) | Node::Kept(_), true) => {
-                    return Err(Error::NotDir);
-                }
                 (Node::Dir { entries, .. }, true) if !entries.is_empty() => {
                     return Err(Error::NotEmpty);
                 }
+                (Node::Dir { .. }, true) => {}
+                (_, true) => return Err(Error::NotDir),
                 _ => {}
             }
             self.unlink_name(to_dir, to_name);
@@ -1551,7 +1592,7 @@ impl Tables {
 fn kind_of(inode: &Inode) -> Kind {
     match inode.node {
         Node::Dir { .. } => Kind::Dir,
-        Node::File(_) => Kind::File,
+        Node::File(_) | Node::Stored(_) => Kind::File,
         Node::Socket(_) => Kind::Socket,
         Node::Kept(k) => k.kind(),
     }

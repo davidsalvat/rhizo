@@ -72,7 +72,7 @@ pub const FRAME: usize = 32;
 const PAYLOAD: usize = BLOCK - FRAME;
 /// Bytes of a run of blocks before its CRCs, and of a node's other changes
 /// besides its name.
-const RUN: usize = 1 + 4 * 4;
+pub(crate) const RUN: usize = 1 + 4 * 4;
 const NAMED: usize = 1 + 4 + 4 + 1;
 const NODE: usize = (1 + 4 + 1 + 8) + (1 + 4 + 8) + NAMED;
 /// The longest change that is never split between two blocks.
@@ -102,7 +102,7 @@ impl core::fmt::Display for Refused {
 
 type Result<T> = core::result::Result<T, Refused>;
 
-fn check(ok: bool, what: &'static str) -> Result<()> {
+pub(super) fn check(ok: bool, what: &'static str) -> Result<()> {
     if ok {
         Ok(())
     } else {
@@ -224,7 +224,7 @@ impl Shape {
     pub fn log(&self) -> u64 {
         let nodes = u64::from(self.files) * (NODE + NAME_MAX) as u64;
         let runs = u64::from(self.blocks) * RUN as u64;
-        2 * ((nodes + runs) / (PAYLOAD - CHANGE_MAX) as u64 + 1)
+        2 * blocks_for((nodes + runs) as usize)
     }
 
     /// First block, within the region, of log `which`.
@@ -422,7 +422,25 @@ pub enum Change<'a> {
     },
 }
 
+/// Most log blocks that changes of `bytes` bytes take.
+pub(crate) fn blocks_for(bytes: usize) -> u64 {
+    (bytes / (PAYLOAD - CHANGE_MAX)) as u64 + 1
+}
+
 impl<'a> Change<'a> {
+    /// Bytes it takes in a log.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Change::Make { .. } => 14,
+            Change::Free { .. } => 5,
+            Change::Name { name, .. } => NAMED + name.len(),
+            Change::Unname { name, .. } => NAMED - 4 + name.len(),
+            Change::Size { .. } => 13,
+            Change::Written { sums, .. } => RUN + sums.len(),
+            Change::Held { .. } => RUN,
+        }
+    }
+
     fn decode(r: &mut Reader<'a>) -> Result<Self> {
         let tag = r.u8()?;
         let ino = r.u32()?;
@@ -538,7 +556,7 @@ impl Log {
 }
 
 /// Encodes one record of a log, a block at a time.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Writer {
     log: Log,
     block: Box<Block>,
@@ -762,7 +780,7 @@ impl Scan {
     }
 
     /// The log's end, once every block was fed.
-    pub fn finish(self) -> Result<End> {
+    pub fn finish(&self) -> Result<End> {
         let mut end = self.end.ok_or(Refused::Corrupt("the log's first record"))?;
         // A record that goes on past the log's last block.
         if self.open.is_some_and(|o| o.index > 0) {
