@@ -507,9 +507,10 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
 fn check_host(dir: &Dir, up: &args::Up, root: &std::path::Path) -> Result<(), String> {
     let found = hostcheck::check(root, up.pin);
     let record = hostcheck::record(&found, up.production);
-    audit::append_host(&audit::dir(&dir.0), &record)?;
-    for finding in &found {
-        eprintln!("rhizo: warning: {}", finding.what);
+    let log = audit::dir(&dir.0);
+    audit::append_host(&log, &record)?;
+    for warning in hostcheck::warnings(&found, up.production, &log) {
+        eprintln!("rhizo: warning: {warning}");
     }
     if hostcheck::refuses(&found, up.production) {
         return Err("this host is not fit for --production (see above); no VM was started".into());

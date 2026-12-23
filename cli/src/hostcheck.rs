@@ -10,6 +10,8 @@ use std::path::Path;
 /// One thing the host lacks for tenants that do not trust each other.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Finding {
+    /// A few words, for the line `rhizo up` prints without `--production`.
+    pub name: String,
     /// What, and what to do about it.
     pub what: String,
     /// Whether `--production` refuses the host for it.
@@ -20,51 +22,68 @@ pub struct Finding {
 /// vCPUs are `pinned` each to a core of its own or not.
 pub fn check(root: &Path, pinned: bool) -> Vec<Finding> {
     let mut found = Vec::new();
-    let mut unfit = |what: String| found.push(Finding { what, unfit: true });
+    let mut unfit = |name: &str, what: String| {
+        found.push(Finding {
+            name: name.into(),
+            what,
+            unfit: true,
+        });
+    };
     let cpu = root.join("sys/devices/system/cpu");
     match vulnerabilities(&cpu.join("vulnerabilities")) {
         Ok(open) => open.into_iter().for_each(|(name, state)| {
-            unfit(format!(
+            unfit(&format!("open to {name}"), format!(
                 "the CPU is open to {name} ({state}): update its microcode and the host's kernel, \
                  or use another machine"
             ));
         }),
-        Err(e) => unfit(format!(
+        Err(e) => unfit("unknown CPU vulnerabilities", format!(
             "cannot tell which CPU vulnerabilities are open: {e}"
         )),
     }
     match read(&cpu.join("smt/active")) {
         Ok(on) if on == "1" && !pinned => unfit(
+            "shared hyperthreads",
             "hyperthreads are on and a vCPU may share its core: start with --pin, or turn them \
              off"
             .into(),
         ),
         Ok(_) => {}
-        Err(e) => unfit(format!("cannot tell whether hyperthreads are on: {e}")),
+        Err(e) => unfit(
+            "unknown hyperthreads",
+            format!("cannot tell whether hyperthreads are on: {e}"),
+        ),
     }
     // A kernel built without page merging or swap has no such file.
     match if_built(&root.join("sys/kernel/mm"), "ksm/run") {
         Ok(Some(run)) if run == "1" => unfit(
+            "merged pages",
             "the host merges equal pages (KSM), which other VMs can time and aim bit flips with: \
              write 2 to /sys/kernel/mm/ksm/run"
                 .into(),
         ),
         Ok(_) => {}
-        Err(e) => unfit(format!(
-            "cannot tell whether the host merges equal pages: {e}"
-        )),
+        Err(e) => unfit(
+            "unknown page merging",
+            format!("cannot tell whether the host merges equal pages: {e}"),
+        ),
     }
     match if_built(&root.join("proc"), "swaps") {
         // Its first line is the header.
         Ok(Some(swaps)) if swaps.lines().count() > 1 => unfit(
+            "swap",
             "the host swaps, so cells' memory may reach its disk: turn swap off (swapoff -a)"
                 .into(),
         ),
         Ok(_) => {}
-        Err(e) => unfit(format!("cannot tell whether the host swaps: {e}")),
+        Err(e) => unfit(
+            "unknown swap",
+            format!("cannot tell whether the host swaps: {e}"),
+        ),
     }
     if !root.join("sys/devices/system/edac/mc/mc0").exists() {
         found.push(Finding {
+            name: "no ECC memory".into(),
             what: "the host reports no ECC memory: a bit flipped by wear or by a neighbour \
                    (Rowhammer) goes unseen"
                 .into(),
@@ -106,6 +125,21 @@ fn if_built(dir: &Path, name: &str) -> Result<Option<String>, String> {
         Err(e) if e.kind() == ErrorKind::NotFound && dir.is_dir() => Ok(None),
         _ => read(&path).map(Some),
     }
+}
+
+/// What `rhizo up` prints of `found`: each finding in full under
+/// `--production`; else one line that names them all, as a warning seen at
+/// every start is soon not read, and says that `log` has the rest.
+pub fn warnings(found: &[Finding], production: bool, log: &Path) -> Vec<String> {
+    if production || found.is_empty() {
+        return found.iter().map(|f| f.what.clone()).collect();
+    }
+    let names: Vec<_> = found.iter().map(|f| f.name.as_str()).collect();
+    vec![format!(
+        "this host does not keep tenants fully apart: {} (in full in {}, or with --production)",
+        names.join(", "),
+        log.display()
+    )]
 }
 
 /// The record of the check for the audit log.
@@ -232,6 +266,27 @@ mod tests {
         assert!(host.only("smt/active"));
         let nothing = check(Path::new("/nonexistent"), false);
         assert_eq!(nothing.iter().filter(|f| f.unfit).count(), 4, "{nothing:?}");
+    }
+
+    #[test]
+    fn one_line_names_all_findings_unless_in_production() {
+        let host = Host::new("line");
+        let log = Path::new("/state/audit");
+        assert!(warnings(&check(&host.0, false), false, log).is_empty());
+        host.write("sys/kernel/mm/ksm/run", "1\n");
+        host.write("sys/devices/system/cpu/smt/active", "1\n");
+        let found = check(&host.0, false);
+        let line = warnings(&found, false, log);
+        assert_eq!(line.len(), 1);
+        for part in [
+            "shared hyperthreads, merged pages",
+            "/state/audit",
+            "--production",
+        ] {
+            assert!(line[0].contains(part), "{line:?}");
+        }
+        let full: Vec<_> = found.iter().map(|f| f.what.clone()).collect();
+        assert_eq!(warnings(&found, true, log), full);
     }
 
     #[test]
