@@ -306,6 +306,18 @@ pub fn kept_frames(f: &FrameAllocator<'_>) -> u64 {
     reserve_frames(f) as u64 + RESERVE.frames()
 }
 
+/// The frames cells share, fixed at boot: all but the kernel's reserve.
+#[cfg(feature = "cells")]
+pub fn shared_frames() -> u64 {
+    with_frames(|f| (f.usable_frames() - reserve_frames(f)) as u64).unwrap_or(0)
+}
+
+/// The frames cells may take now.
+#[cfg(feature = "cells")]
+pub fn free_for_cells() -> u64 {
+    with_frames(|f| (f.free_frames() as u64).saturating_sub(kept_frames(f))).unwrap_or(0)
+}
+
 /// Whether cells may take `bytes` more (frames or heap) and still leave the
 /// kernel its reserve and reserved domains what is set aside for them.
 #[cfg(feature = "cells")]

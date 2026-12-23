@@ -104,6 +104,25 @@ fn event_counters_add_and_drain() {
 }
 
 #[test]
+fn handle_descriptors_name_a_label_and_hold_nothing_else() {
+    let mut fs = Fs::new();
+    assert!(!fs.holds_handle_fds());
+    let h = fs.handle_fd(b"peer", true).unwrap();
+    assert_eq!(fs.kind(h), Ok(Kind::Handle));
+    assert_eq!(fs.handle_label(h), Ok(&b"peer"[..]));
+    assert_eq!(fs.status_flags(h), Ok(O_PATH_FLAG));
+    assert_eq!(fs.cloexec(h, None), Ok(true));
+    assert_eq!(fs.poll(h, &no_socket), Ok(0));
+    assert_eq!(fs.handle_label(1), Err(Error::BadFd), "not a handle's");
+    assert!(fs.holds_handle_fds());
+    let d = fs.dup(h, 0, false, false).unwrap();
+    fs.close(h).unwrap();
+    assert_eq!(fs.handle_label(d), Ok(&b"peer"[..]), "its duplicate");
+    fs.close(d).unwrap();
+    assert!(!fs.holds_handle_fds(), "gone with its last descriptor");
+}
+
+#[test]
 fn epoll_lists_follow_linux_rules() {
     let mut fs = Fs::new();
     let ep = fs.epoll_create(false).unwrap();

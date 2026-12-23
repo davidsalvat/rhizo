@@ -32,12 +32,8 @@ impl Host {
         self.wire_delay = delay;
         self.wire_addr = addr;
         self.poll_accel();
-        if crate::disk::poll(now) {
-            self.wire_delay = Some(
-                self.wire_delay
-                    .map_or(WIRE_PERIOD_NS, |d| d.min(WIRE_PERIOD_NS)),
-            );
-            self.wire_due = self.wire_due.min(now + WIRE_PERIOD_NS);
+        if crate::disk::busy() {
+            self.poll_disk(now);
         }
         let packed = addr.map_or(0, u32::from_be_bytes);
         if WIRE_ADDR.swap(packed, Ordering::Relaxed) != packed

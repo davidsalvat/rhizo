@@ -302,6 +302,8 @@ pub enum Kind {
     Event,
     /// An `epoll` instance.
     Epoll,
+    /// A cell handle's entry opened with `O_PATH`.
+    Handle,
     /// A socket, or a Unix socket's name.
     Socket,
 }
@@ -322,6 +324,8 @@ enum Target {
     View(u32),
     /// Opened through a view since revoked: everything fails with `EIO`.
     Revoked,
+    /// A cell handle's entry opened with `O_PATH` (object index).
+    Handle(u32),
 }
 
 /// An open file description, shared by duplicated descriptors.
@@ -374,6 +378,8 @@ pub enum Whence {
 pub const O_APPEND_FLAG: u32 = 0x400;
 /// `O_NONBLOCK` (the same value on both architectures).
 pub const O_NONBLOCK_FLAG: u32 = 0x800;
+/// `O_PATH`, the same on both architectures.
+pub const O_PATH_FLAG: u32 = 0o10_000_000;
 
 /// The file system and open descriptors of one cell: its [`Tables`], shared
 /// with the cell's forks (and with every cell spawned without files) until
@@ -664,6 +670,7 @@ impl Tables {
             Target::Pipe(..) => Kind::Pipe,
             Target::Event(_) => Kind::Event,
             Target::Epoll(_) => Kind::Epoll,
+            Target::Handle(_) => Kind::Handle,
             Target::Socket(_) => Kind::Socket,
             Target::View(_) | Target::Revoked => {
                 let file = self.through(fd)?.ok_or(Error::Io)?;
@@ -906,7 +913,7 @@ impl Tables {
                 Target::Inode(ino) => self.maybe_free(ino),
                 Target::Socket(h) => self.released.push(h),
                 Target::Console | Target::View(_) | Target::Revoked => {}
-                Target::Pipe(..) | Target::Event(_) | Target::Epoll(_) => {
+                Target::Pipe(..) | Target::Event(_) | Target::Epoll(_) | Target::Handle(_) => {
                     self.drop_end(target);
                 }
             }
@@ -1297,6 +1304,7 @@ impl Tables {
             Target::Pipe(i, _) => object(i, Kind::Pipe),
             Target::Event(i) => object(i, Kind::Event),
             Target::Epoll(i) => object(i, Kind::Epoll),
+            Target::Handle(i) => object(i, Kind::Handle),
             Target::Socket(h) => object(h, Kind::Socket),
             Target::View(_) | Target::Revoked => {
                 return Self::fstat_view(self.through(fd)?.ok_or(Error::Io)?);

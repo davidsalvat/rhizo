@@ -43,8 +43,8 @@ use alloc::vec::Vec;
 use rhizo_cap as cap;
 use rhizo_cell::quota::Quota;
 use rhizo_control::{
-    Body, CpuProfile, Decoder, Error, Item, Message, ModuleInfo, Placement, Request, Run, State,
-    Stats, VERSION,
+    Body, CpuProfile, Decoder, Error, Item, MAX_OUTPUT, Message, ModuleInfo, Placement, Request,
+    Run, State, Stats, VERSION,
 };
 use rhizo_hal::CycleCounter;
 use rhizo_mm::FRAME_SIZE;
@@ -424,6 +424,9 @@ impl Server {
             Request::List => Ok(Body::List(self.cells.iter().map(|e| self.row(e)).collect())),
             Request::Suspend(target) => {
                 let cell = self.live(target)?;
+                if self.host.holds_handle_fds(cell) {
+                    return Err(handle_fds());
+                }
                 let snapshot = self
                     .host
                     .suspend(cell)
@@ -914,6 +917,9 @@ impl Server {
                 }
             }
             &mut Place::Template(template) => {
+                if self.host.holds_handle_fds(template) {
+                    return Err(handle_fds());
+                }
                 let snapshot = self.host.template_snapshot(template).ok_or_else(full)?;
                 match views {
                     true => self.host.export_with_views(&snapshot).ok_or_else(full)?,
@@ -1420,10 +1426,10 @@ impl Server {
             {
                 keep(&mut entry.out, &new);
             }
-            if !entry.out.is_empty() {
+            for data in core::mem::take(&mut entry.out).chunks(MAX_OUTPUT) {
                 let message = Message::Output {
                     cell: entry.id,
-                    data: core::mem::take(&mut entry.out),
+                    data: data.to_vec(),
                 };
                 for &w in &entry.watchers {
                     send(w, &message);
@@ -1733,4 +1739,17 @@ fn keep(out: &mut Vec<u8>, new: &[u8]) {
     if out.len() > KEPT_OUTPUT {
         out.drain(..out.len() - KEPT_OUTPUT);
     }
+}
+
+/// Why a cell holding a cell handle's descriptor opened with `O_PATH` is
+/// not suspended or saved (change `add-signals`): no snapshot records one
+/// before format version 20.
+fn handle_fds() -> (Error, String) {
+    (
+        Error::Invalid,
+        String::from(
+            "it holds a descriptor of a /run/rhizo/cell entry opened with O_PATH, which no \
+             snapshot records yet: close it first",
+        ),
+    )
 }

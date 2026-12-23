@@ -712,11 +712,20 @@ proptest! {
             want[at..at + data.len()].copy_from_slice(&data);
         }
         prop_assert!(m.read(fd) == want);
+        prop_assert!(m.volume.held() <= shape.memory());
         m.sync();
         m.disk.cut(|| false);
         let mut m = Machine::new(m.disk, &entry);
+        // No data yet, but the block map; then, but for holes, as much as
+        // the cache takes.
+        let blocks = want.len().div_ceil(BLOCK);
+        let fresh = m.volume.held();
+        prop_assert!((blocks * 4..BLOCK * 2).contains(&(fresh as usize)));
         let fd = m.open("/v/f", READ).unwrap();
         prop_assert!(m.read(fd) == want);
+        let cached = blocks.min(shape.cache as usize) * BLOCK;
+        let read = m.volume.held() - fresh;
+        prop_assert!((BLOCK as u64..=cached as u64).contains(&read));
     }
 }
 

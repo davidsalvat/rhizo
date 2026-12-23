@@ -12,6 +12,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(pipes_count),
     ktest_case!(kept_file_pages_count),
     ktest_case!(file_holes_count),
+    ktest_case!(copies_of_file_pages_count),
+    ktest_case!(copies_of_file_pages_unmapped_credit_what_they_took),
 ];
 
 /// Memory a hostile cell with an 8 MiB quota (`memory`) may take beyond
@@ -75,6 +77,64 @@ fn kept_file_pages_count() {
     let most = QUOTA + KEPT as u64 * FRAME_SIZE + SLACK;
     exhausted_within(&mut host, hog, free, most);
     crate::cell::limit_kept_pages(None);
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// A cell with an 8 MiB memory quota maps one file writable 1024 times and
+/// writes every page: its copies of the file's pages count in its quota.
+/// At the limit it is refused, by `mmap` or by the end of a cell whose
+/// write finds no memory.
+fn copies_of_file_pages_count() {
+    const QUOTA: u64 = 8 << 20;
+    let before = memory_balance();
+    let mut host = Host::new();
+    let free = memory::free_bytes();
+    let hog = spawn(&mut host, "hog", &[b"copies"]);
+    let quota = Quota {
+        memory: QUOTA,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(hog, quota));
+    let mut took = 0;
+    while host.finished(hog).is_none()
+        && !host
+            .output(hog)
+            .is_some_and(|o| o.ends_with(b"exhausted\n"))
+    {
+        host.step();
+        took = took.max(free.saturating_sub(memory::free_bytes()));
+    }
+    assert!(
+        took <= QUOTA + SLACK,
+        "the kernel lost {took} bytes to a cell of {QUOTA}"
+    );
+    let out = match host.finished(hog) {
+        Some(f) => Some(f.output.clone()),
+        None => host.output(hog).map(<[u8]>::to_vec),
+    };
+    let maps = out.map_or(0, |o| o.iter().filter(|&&b| b == b'.').count());
+    assert!(maps >= 100, "of 128 its quota has room for: {maps}");
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// A cell with an 8 MiB memory quota holds 6 MiB, writes and unmaps copies
+/// of a file's pages 256 times, then takes all the memory it is given: the
+/// copies it gave back credit it only for themselves, so it gets no more
+/// than its quota.
+fn copies_of_file_pages_unmapped_credit_what_they_took() {
+    const QUOTA: u64 = 8 << 20;
+    let before = memory_balance();
+    let mut host = Host::new();
+    let free = memory::free_bytes();
+    let hog = spawn(&mut host, "hog", &[b"recopies"]);
+    let quota = Quota {
+        memory: QUOTA,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(hog, quota));
+    exhausted_within(&mut host, hog, free, QUOTA + SLACK);
     drop(host);
     assert_eq!(memory_balance(), before, "every frame came back");
 }

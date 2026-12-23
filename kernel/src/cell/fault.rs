@@ -66,7 +66,7 @@ impl Pager<Format, DirectMap> for CellPager<'_, '_> {
         {
             return true;
         }
-        (write && resolve_write(pt, self.1, addr))
+        (write && resolve_write(pt, self.1, self.2, addr))
             || grow_stack(pt, self.1, &mut cell_frames(self.2), addr)
             || wx_page_in(&self.0.wx, self.1, self.2, pt, addr, write)
     }
@@ -100,7 +100,7 @@ fn wx_page_in(
     addr: u64,
     write: bool,
 ) -> bool {
-    if write && resolve_write_wx(pt, tlb, addr) {
+    if write && resolve_write_wx(pt, tlb, meter, addr) {
         return true;
     }
     let (mem, frames) = (&mut DirectMap, &mut cell_frames(meter));
@@ -132,15 +132,94 @@ pub(super) fn grow_stack(
     (room || cells_may_take(FRAME_SIZE)) && space::grow_stack(pt, &mut DirectMap, tlb, frames, addr)
 }
 
+/// The frames of a write to a shared page. A copy replaces the cell's
+/// reference to a frame or table it was charged for by its own, so the
+/// meter stays as it is (design D1 of `add-cell-quotas`), but nobody was
+/// charged for a page of the page cache: its copy counts for the cell, and
+/// is refused at the cell's limit.
+struct CopyFrames<'a> {
+    meter: &'a Meter,
+    pt: &'a PageTable<Format>,
+    /// The address written.
+    addr: u64,
+}
+
+impl CopyFrames<'_> {
+    /// Whether the page written is the page cache's.
+    #[cold]
+    #[inline(never)]
+    fn copies_kept(&self) -> bool {
+        self.pt
+            .translate(&DirectMap, self.addr)
+            .is_some_and(|t| is_kept(t.phys))
+    }
+}
+
+impl Frames for CopyFrames<'_> {
+    #[inline(always)]
+    fn alloc(&mut self) -> Option<u64> {
+        if self.meter.used() >= self.meter.limit() && self.copies_kept() {
+            return None;
+        }
+        KernelFrames.alloc()
+    }
+
+    #[inline(always)]
+    fn alloc_large(&mut self) -> Option<u64> {
+        KernelFrames.alloc_large()
+    }
+
+    #[inline(always)]
+    fn free(&mut self, phys: u64, size: PageSize) {
+        if !KernelFrames.release(phys, size) {
+            self.meter.set_used(self.meter.used() + 1);
+        }
+    }
+
+    #[inline(always)]
+    fn share(&mut self, phys: u64) {
+        KernelFrames.share(phys);
+    }
+
+    #[inline(always)]
+    fn is_shared(&self, phys: u64) -> bool {
+        KernelFrames.is_shared(phys)
+    }
+
+    #[inline(always)]
+    fn split(&mut self, phys: u64, more: u64) -> bool {
+        KernelFrames.split(phys, more)
+    }
+
+    #[inline(always)]
+    fn free_many(&mut self, phys: u64, size: PageSize, refs: u64) {
+        KernelFrames.free_many(phys, size, refs);
+    }
+
+    #[inline(always)]
+    fn is_shared_beyond(&self, phys: u64, alone: impl FnOnce(u64) -> bool) -> bool {
+        KernelFrames.is_shared_beyond(phys, alone)
+    }
+}
+
 /// Resolves a write refused because the page is shared (copy-on-write).
 ///
-/// Not metered (design D1 of `add-cell-quotas`): a copy replaces the cell's
-/// reference to a shared frame or table by its own, so the meter would
-/// charge one frame and credit one back.
-pub(super) fn resolve_write(pt: &PageTable<Format>, tlb: &mut CellTlb<'_>, addr: u64) -> bool {
+/// `meter` counts only the copies of the page cache's pages
+/// ([`CopyFrames`]).
+pub(super) fn resolve_write(
+    pt: &PageTable<Format>,
+    tlb: &mut CellTlb<'_>,
+    meter: &Meter,
+    addr: u64,
+) -> bool {
     let _p = cost::scope(Part::Cow);
     let shrank = core::mem::replace(&mut tlb.shrank, false);
-    let resolved = pt.resolve_write(&mut DirectMap, &mut KernelFrames, tlb, addr) == Ok(true);
+    let resolved = pt.resolve_write(
+        &mut DirectMap,
+        &mut CopyFrames { meter, pt, addr },
+        tlb,
+        addr,
+    ) == Ok(true);
     // A copied page was flushed between its two entries: once is enough.
     if resolved && !tlb.shrank {
         tlb.flush_page(addr);
@@ -151,12 +230,22 @@ pub(super) fn resolve_write(pt: &PageTable<Format>, tlb: &mut CellTlb<'_>, addr:
 
 /// Makes the running write-or-execute page holding `addr` writing for a
 /// write (design D3 of `node-jit`), copying a frame still shared, its old
-/// translation flushed through `tlb`. Not metered, as [`resolve_write`].
+/// translation flushed through `tlb`. Metered as [`resolve_write`].
 #[cold]
 #[inline(never)]
-pub(super) fn resolve_write_wx(pt: &PageTable<Format>, tlb: &mut CellTlb<'_>, addr: u64) -> bool {
+pub(super) fn resolve_write_wx(
+    pt: &PageTable<Format>,
+    tlb: &mut CellTlb<'_>,
+    meter: &Meter,
+    addr: u64,
+) -> bool {
     let _p = cost::scope(Part::Fault);
-    let resolved = pt.resolve_write_wx(&mut DirectMap, &mut KernelFrames, tlb, addr) == Ok(true);
+    let resolved = pt.resolve_write_wx(
+        &mut DirectMap,
+        &mut CopyFrames { meter, pt, addr },
+        tlb,
+        addr,
+    ) == Ok(true);
     if resolved {
         tlb.flush_page(addr);
     }
@@ -205,7 +294,9 @@ pub(super) fn wx_fault(
             .is_some_and(|addr| sharing(live.shares, || resolve_exec(pt, &mut tlb, addr)))
         || fault.write_denied().is_some_and(|addr| {
             !writes_own_code(pt, pc, addr)
-                && sharing(live.shares, || resolve_write_wx(pt, &mut tlb, addr))
+                && sharing(live.shares, || {
+                    resolve_write_wx(pt, &mut tlb, &live.frames, addr)
+                })
         });
     // Whatever came of it: a stack that could not grow, or a write refused
     // as copy-on-write, may have replaced a table before it came here.

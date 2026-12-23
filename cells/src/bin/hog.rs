@@ -18,7 +18,14 @@
 //!   times or until refused, keeping every mapping (file pages kept for
 //!   its domain), and prints `maps N`;
 //! - `holes`: writes one byte near the end of the largest file there can
-//!   be, in 64 files or until refused, and prints `files N`.
+//!   be, in 64 files or until refused, and prints `files N`;
+//! - `copies`: maps one 64 KiB file writable and private and writes every
+//!   page, 1024 times or until refused, keeping every mapping (its own
+//!   copies of the file's pages), printing `.` for each, and prints
+//!   `copies N`;
+//! - `recopies`: takes 6 MiB with `mmap`, does so 256 times, unmapping
+//!   each, then takes memory with `mmap` until refused, and prints
+//!   `mapped N`, the MiB it took.
 //!
 //! Never run on Linux.
 #![no_std]
@@ -163,6 +170,46 @@ fn holes() -> usize {
     64
 }
 
+/// Maps a 64 KiB file writable and private and writes every page, `times`
+/// times or until refused, unmapping each if `unmap`; returns the mappings
+/// made.
+fn copies(times: usize, unmap: bool) -> usize {
+    let fd = one_byte_file();
+    let n = syscall(
+        nr::PWRITE64,
+        [fd, CHUNK.as_ptr() as usize, CHUNK.len(), 0, 0, 0],
+    );
+    check(n == CHUNK.len() as isize, "write");
+    for made in 0..times {
+        let p = syscall(nr::MMAP, [0, CHUNK.len(), 3, 0x02, fd, 0]);
+        if p < 0 {
+            check(p == ENOMEM, "mmap fails with ENOMEM");
+            return made;
+        }
+        touch(p as usize, CHUNK.len());
+        if unmap {
+            let r = syscall(nr::MUNMAP, [p as usize, CHUNK.len(), 0, 0, 0, 0]);
+            check(r == 0, "munmap");
+        } else {
+            print(b".");
+        }
+    }
+    times
+}
+
+/// Maps and writes 1 MiB `times` times or until refused; returns the times.
+fn take(times: usize) -> usize {
+    for mapped in 0..times {
+        let p = syscall(nr::MMAP, [0, 1 << 20, 3, 0x22, usize::MAX, 0]);
+        if p < 0 {
+            check(p == ENOMEM, "mmap fails with ENOMEM");
+            return mapped;
+        }
+        touch(p as usize, 1 << 20);
+    }
+    times
+}
+
 /// Prints `what N` and `exhausted`, and keeps everything until ended.
 fn hold(what: &[u8], n: usize) -> i32 {
     print(what);
@@ -197,6 +244,14 @@ fn main() -> i32 {
     }
     if arg(1) == Some(b"holes") {
         return hold(b"files", holes());
+    }
+    if arg(1) == Some(b"copies") {
+        return hold(b"copies", copies(1024, false));
+    }
+    if arg(1) == Some(b"recopies") {
+        let held = take(6);
+        copies(256, true);
+        return hold(b"mapped", held + take(usize::MAX));
     }
     if arg(1) == Some(b"write") {
         write_file();
