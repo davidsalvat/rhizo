@@ -17,5 +17,18 @@
   another address and finds the relay's in what goes on; the `control`
   step saves and loads a cell through a scoped socket, and a listener at
   the address the client named gets no connection.
-- [ ] 1.4 Docs: `docs/cell-hierarchy.md` says how a scoped client saves and
+- [ ] 1.4 A transfer ends whatever the client's descriptor does (D1).
+  Verify with host tests of the relay against a stand-in for the kernel:
+  - a `load` from a pipe that never gives a byte ends when the client
+    disconnects, when the kernel's connection closes and when the kernel
+    refuses the request, each in a case of its own;
+  - a `load` that stalls and a `save` to a pipe nobody reads end when the
+    kernel gives up;
+  - a `load` whose descriptor ends before the announced size fails with
+    its own text;
+  - a fifth transfer at once is refused;
+  - a read-only pipe passed for a `save` is refused;
+  - after each case the process has the threads and the descriptors it had
+    before (`/proc/self/task`, `/proc/self/fd`).
+- [ ] 1.5 Docs: `docs/cell-hierarchy.md` says how a scoped client saves and
   loads.

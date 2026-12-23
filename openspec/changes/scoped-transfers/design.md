@@ -21,9 +21,9 @@
 - **How the bytes reach the client.** Three ways were weighed:
   - (a) The client passes a descriptor (`SCM_RIGHTS`) with the bytes of
     its request: a file or a pipe it opened itself. The relay copies
-    between it and the kernel's connection. **Chosen.** The client uses
-    only what it could open already, and nothing on the host connects
-    anywhere for it.
+    between it and the kernel's connection. The client uses only what it
+    could open already, and nothing on the host connects anywhere for it.
+    **Decided by the coordinator: (a).**
   - (b) The relay connects to the address the client named. It moves the
     hole from the kernel to the host: the client would choose where the
     relay connects.
@@ -34,8 +34,46 @@
   any other request, are refused `Invalid` with a text that says so. No
   more than one waits at a time, so that a client cannot fill the relay's
   table.
-- The relay writes at most the size the request names (`load`) and copies
-  in its own thread, so other requests of the client go on.
+- Each transfer copies in a thread of its own, so other requests of the
+  client go on.
+- **A `load` whose descriptor ends early.** If the descriptor gives its end
+  of file before the size the request announced, the relay closes the
+  kernel's connection and answers the client `Failed` with a text of its
+  own ("the descriptor ended after N of M bytes"), in place of the kernel's
+  reply that the transfer was short. Bytes past the size are not read.
+
+**How a transfer ends.** A client's descriptor can block for ever: a pipe
+nobody fills or reads. The copy therefore never waits on it alone.
+
+- The thread waits in one `poll` on four descriptors: the listener (then
+  the kernel's connection), the client's descriptor, the client's
+  connection to the scope socket, and one end of a socket pair whose other
+  end the relay holds with the request.
+- It ends at the first of these:
+  - every byte was copied. For a `save` the relay closes the kernel's
+    connection only once the client's descriptor took them all, so the
+    kernel's reply says that the file is whole;
+  - the kernel's connection closed or failed (a stalled transfer, D2,
+    ends so);
+  - the client disconnected;
+  - the kernel's reply to the request came, which the relay tells by
+    closing its end of the pair. A request the kernel refuses before it
+    connects ends so;
+  - the kernel did not connect within the time `rhizo save` allows
+    (`TRANSFER_WAIT`).
+- The thread owns the listener, the connection and the client's
+  descriptor, so all go when it returns, on every path.
+- **No read or write blocks after the `poll`.** Another holder of the same
+  pipe can empty or fill it in between, and `O_NONBLOCK` set on the
+  client's descriptor would change the client's own. The relay so opens a
+  pipe again through `/proc/self/fd`, non-blocking, only in the direction
+  the request needs, and only if the client's descriptor already has it
+  (`F_GETFL`): opening again must give no right the client did not pass. A
+  regular file is used as it came, at its offset. Any other kind of
+  descriptor is refused.
+- **Bound.** One `rhizo scope` runs at most 4 transfers at once, over all
+  its clients. One more is refused `Failed`,
+  with the reason, and its descriptor is closed.
 
 **Can the kernel tell?** No. A scoped request arrives in the relay's frame
 whoever chose the address, and the relay and the operator's client use the
@@ -45,6 +83,8 @@ holds the unscoped socket. A client that can open that socket is the
 operator.
 
 ## D2. A bound on the whole transfer
+
+**Decided by the coordinator: 1 MiB in every 10 s.**
 
 - `Host::stream` restarts its 10 s only once 1 MiB more has moved since it
   last did, instead of on any byte. A transfer of `S` bytes so ends within
@@ -60,8 +100,8 @@ as long as it lasts. Serving others meanwhile needs:
 - the transfer kept as state (its socket, how much went, the snapshot it
   reads or fills) that the control loop advances once per turn, as it
   already polls the card;
-- the cell saved held for the transfer: a `resume` or `kill` of it answers
-  `Busy` until it ends, since the bytes come from its frames;
+- the cell saved held for the transfer: a `resume` or `kill` of it is
+  refused until it ends, since the bytes come from its frames;
 - the memory of a `load` reserved at its start, and given back if it
   fails;
 - the reply sent when it ends rather than when `execute` returns.
@@ -76,6 +116,8 @@ a secret of the transfer and is never written.
 
 ## D4. A loaded cell that waits for its place
 
+**Decided by the coordinator, as written here.**
+
 - `load` of a suspended cell keeps the parent asked for with the entry
   (`Pending`), and the cell joins the tree when it resumes.
 - `inside` answers for such an entry from that parent: inside when the
@@ -88,5 +130,8 @@ a secret of the transfer and is never written.
 
 - A client written for the old behaviour stops working for `save` and
   `load`. No client in this repository does it.
+- A regular file on a file system served by a process (FUSE) can block a
+  read or a write that `poll` said would not. The thread then stays until
+  that file system answers. The bound of D1 caps how many can.
 - A client that reads its pipe slowly makes the relay's copy slow, and so
   the kernel's transfer: D2 ends it. The relay does not buffer the file.

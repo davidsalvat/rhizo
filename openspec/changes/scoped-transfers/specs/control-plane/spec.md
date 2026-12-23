@@ -35,6 +35,22 @@ address and port, never the token.
 - **WHEN** a scoped client asks for a `save` and passes no descriptor
 - **THEN** it is refused with the reason, and the kernel gets no request
 
+### Requirement: Scoped transfers end
+A scoped transfer SHALL end, and its listener, its thread and the client's
+descriptor with it, when the kernel's connection closes, when the kernel
+replies, and when the client disconnects, whatever the client's descriptor
+does. A `load` whose descriptor ends before the announced size SHALL fail
+with an error that says so. One `rhizo scope` SHALL run at most 4
+transfers at once and refuse more.
+
+#### Scenario: A pipe that never gives a byte
+- **WHEN** a scoped client loads from a pipe nobody writes to, then disconnects
+- **THEN** the transfer ends, and `rhizo scope` holds no thread or descriptor more than before it
+
+#### Scenario: A short file
+- **WHEN** a scoped client announces a load of 1 MiB and its descriptor ends after 1,000 bytes
+- **THEN** the load is refused, saying how many bytes came of how many
+
 ### Requirement: Minimum transfer rate
 The kernel SHALL end a `save` or a `load` that moves less than 1 MiB in
 10 s before its last byte, and reply that it stalled.
