@@ -457,6 +457,22 @@ impl Host {
         .unwrap_or(Limits::ZERO)
     }
 
+    /// Whether a snapshot of `bytes` may wait for `parent` beside those
+    /// `waiting` ([`rhizo_cap::Tree::may_wait`]).
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn may_wait(
+        &mut self,
+        parent: u32,
+        bytes: u64,
+        waiting: impl Iterator<Item = (u32, u64)>,
+    ) -> Result<(), rhizo_cap::Waits> {
+        let used = self.usage(parent);
+        self.tree.get().may_wait(parent, used, bytes, waiting)
+    }
+
     /// Cell `id`, which used `cpu_ns` of CPU time, ended
     /// (`Ending::Suspended` excepted): applies its end to the tree once the
     /// host is between operations ([`settle`]).
