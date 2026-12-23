@@ -413,6 +413,72 @@ pub fn alloc_set_aside(count: usize, aside: &AtomicU64, keep: bool) -> Option<u6
     .flatten()
 }
 
+/// Frames out of the allocator with the balloon device, which is reading a
+/// report of them (design D8 of `park-idle-cells`): they come back when it
+/// answers, or never if it does not within `balloon::WAIT_NS`, and then
+/// leave this count too. It changes under the frames lock, in the same
+/// step as the frames leave or come back.
+#[cfg(feature = "cells")]
+pub static OUT: AtomicU64 = AtomicU64::new(0);
+
+/// Rounds of a report that ended: raised under the frames lock in the same
+/// step as a round's blocks come back to the allocator, or are given up.
+#[cfg(feature = "cells")]
+pub static ROUNDS: AtomicU64 = AtomicU64::new(0);
+
+/// The last try of an allocation or a check of room, after the others
+/// were refused (images dropped, closing sockets given way): tries
+/// `again`, and while it is refused with frames out with the balloon
+/// device, waits for a round of the report to end and tries again, within
+/// `balloon::WAIT_NS` in all, then a last time. A report gives blocks back
+/// in rounds, and may take the next round's at once: a waiter is served
+/// by the first round that gives it room, not when the whole report is
+/// over. Only refusals come here: an allocation that fits reads nothing
+/// more. `OUT` and `ROUNDS` are read together under the frames lock
+/// before each try, so a round that ends after the read only means one
+/// more try.
+///
+/// The wait ends: the CPU reporting took the blocks out of the allocator
+/// and gives them back with nothing in between but the device and the
+/// frames lock, which no waiter holds (it waits outside it), and `say` if
+/// the device does not answer, on the boot console, which no allocation
+/// holds. Waiters take frames for cells and their tables (`KernelFrames`,
+/// under `SHARING`, a cell's lock or the scheduler's, a parked cell's
+/// tables built again in `Host::take`), fill the page cache (`KeptFrames`,
+/// under its lock) or check room for the host (`cell::cells_may_take`, in
+/// the host's requests): the reporting CPU takes none of these locks, between
+/// taking the blocks out and giving them back; the kernel heap takes its
+/// frames without waiting. A CPU never waits for its own report: it
+/// reports at the end of a cell's run (`sched::end`), outside every lock,
+/// and allocates nothing until the blocks are back.
+#[cfg(feature = "cells")]
+#[cold]
+#[inline(never)]
+pub fn after_report<T>(again: impl Fn() -> Option<T>) -> Option<T> {
+    let start = crate::cell::now_ns();
+    let mut looks = 0u32;
+    loop {
+        let (out, rounds) =
+            with_frames(|_| (OUT.load(Ordering::Acquire), ROUNDS.load(Ordering::Acquire)))
+                .unwrap_or((0, 0));
+        if let Some(got) = again() {
+            return Some(got);
+        }
+        if out == 0 {
+            return None;
+        }
+        while ROUNDS.load(Ordering::Acquire) == rounds {
+            looks += 1;
+            if crate::cell::now_ns().saturating_sub(start) >= crate::balloon::WAIT_NS
+                || looks >= 1 << 28
+            {
+                return again();
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
 #[cfg_attr(
     not(feature = "ktest"),
     allow(dead_code, reason = "used by in-kernel tests; cells use it from H2")

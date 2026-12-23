@@ -252,7 +252,11 @@ impl Host {
     ) -> Result<Box<Live>, Snapshot> {
         // Suspended here: it takes back what it held (design D13).
         let origin = snapshot.origin();
-        let back = origin != 0 && self.suspended.contains(&origin);
+        let at = match origin {
+            0 => None,
+            _ => self.suspended.iter().position(|&s| s == origin),
+        };
+        let back = at.is_some();
         // A profile this CPU cannot keep makes nothing (design D5 of
         // `add-cpu-profile`).
         let Ok(profile) = cpu::kept(&snapshot, back) else {
@@ -288,7 +292,7 @@ impl Host {
         } else {
             cell.generation + 1
         };
-        if !self.enter_restored(&mut cell, &snapshot) {
+        if !self.enter_restored(&mut cell, &snapshot, at) {
             space::destroy(pt, &mut DirectMap, &mut KernelFrames);
             return Err(snapshot);
         }

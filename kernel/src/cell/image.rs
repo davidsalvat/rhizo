@@ -135,11 +135,13 @@ pub(super) fn image_frames() -> Vec<u64> {
 }
 
 /// Whether cells may take `bytes` more, dropping the images kept loaded if
-/// that is what it takes (design D4 of `add-image-cache`).
+/// that is what it takes (design D4 of `add-image-cache`). Not inlined:
+/// its callers keep the shape they had before the wait for a report.
+#[inline(never)]
 pub(crate) fn cells_may_take(bytes: u64) -> bool {
     memory::cells_may_take(bytes) || {
         drop_images();
-        memory::cells_may_take(bytes)
+        memory::after_report(|| memory::cells_may_take(bytes).then_some(())).is_some()
     }
 }
 
