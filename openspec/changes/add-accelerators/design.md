@@ -331,8 +331,10 @@ What task 1.4 builds of it:
   token ids (`u32`, little endian); one message answers it, `0:u32` then
   the tokens, or a Linux error number alone (`EDQUOT` over a budget,
   `EAGAIN` when the turns it left unanswered would overfill a channel's
-  queue, 64 messages or its bytes, `EIO` when the broker is gone or sends
-  garbage). Turns are taken where
+  queue, 64 messages or 256 KiB, `EIO` when the broker is gone or sends
+  garbage). `EAGAIN` is sent when the turn is taken, so it can come before
+  the answers of earlier turns and does not tell which turn it refuses: a
+  program with no more than that unanswered never sees it. Turns are taken where
   kernel-endpoint requests are, between slices, never on the switch
   path; the broker's replies are read when the card is polled, every
   100 µs while one is owed.
