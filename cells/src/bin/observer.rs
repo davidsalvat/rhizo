@@ -10,6 +10,9 @@
 //!   sleeps while the neighbour works, binds another socket and prints
 //!   `ports +N`, N the distance between the two ports (1 when only its own
 //!   binds move its ports);
+//! - `sockets`: opens a socket, prints `ready` and sleeps while others
+//!   work, opens another, and prints `sockets F X F X`: the inode number of
+//!   each, from `fstat` and from `statx` (change `socket-numbers-per-cell`);
 //! - `memory`: reads `sysinfo`, prints `ready` and sleeps, reads it again
 //!   (while the neighbour holds its memory), and prints `memory total=T
 //!   change=C procs=P`: the total in MiB, how much the free memory moved in
@@ -33,6 +36,16 @@ use rhizo_cells::{
 
 const AT_FDCWD: usize = -100isize as usize;
 const O_RDWR_CREAT: usize = 0o102;
+const AT_EMPTY_PATH: usize = 0x1000;
+const STATX_INO: usize = 0x100;
+#[cfg(target_arch = "aarch64")]
+const FSTAT: usize = 80;
+#[cfg(target_arch = "x86_64")]
+const FSTAT: usize = 5;
+#[cfg(target_arch = "aarch64")]
+const STATX: usize = 291;
+#[cfg(target_arch = "x86_64")]
+const STATX: usize = 332;
 
 fn print_number(mut n: u64) {
     let mut digits = [0u8; 20];
@@ -72,6 +85,32 @@ fn ports() {
     let distance = (u32::from(second) + span - u32::from(first)) % span;
     print(b"ports +");
     print_number(distance.into());
+    print(b"\n");
+}
+
+/// The inode number of descriptor `fd`, from `fstat` and from `statx`.
+fn inodes(fd: usize) -> [u64; 2] {
+    let mut out = [0u8; 256];
+    let at = out.as_mut_ptr() as usize;
+    check(syscall(FSTAT, [fd, at, 0, 0, 0, 0]) == 0, "fstat");
+    let stat = u64::from_le_bytes(out[8..16].try_into().unwrap());
+    let empty = c"".as_ptr() as usize;
+    let r = syscall(STATX, [fd, empty, AT_EMPTY_PATH, STATX_INO, at, 0]);
+    check(r == 0, "statx");
+    [stat, u64::from_le_bytes(out[32..40].try_into().unwrap())]
+}
+
+fn sockets() {
+    let first = tcp_socket(0);
+    check(first >= 0, "socket");
+    wait_for_host(b"ready\n");
+    let second = tcp_socket(0);
+    check(second >= 0, "socket");
+    print(b"sockets");
+    for n in [first, second].map(|s| inodes(s as usize)).as_flattened() {
+        print(b" ");
+        print_number(*n);
+    }
     print(b"\n");
 }
 
@@ -161,6 +200,7 @@ fn ids() {
 fn main() -> i32 {
     match arg(1) {
         Some(b"ports") => ports(),
+        Some(b"sockets") => sockets(),
         Some(b"memory") => memory(),
         Some(b"neighbour") => neighbour(arg(2).map_or(0, number), arg(3).map_or(0, number)),
         Some(b"page") => page(),
