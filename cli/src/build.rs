@@ -9,6 +9,7 @@ use crate::client::Client;
 use crate::module::{self, Manifest, ModuleFile, Toml, Value};
 use crate::proxy::{Config, Lock, Proxy};
 use crate::state::Dir;
+use crate::unfinished::Unfinished;
 use rhizo_control::{Body, Egress, Message, Placement, Request, Run};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -165,6 +166,8 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
     let mut client = Client::connect(dir)?;
     let index = crate::index_rules(&client, "module build")?;
     let vmm = Vmm::parse(&client.info.vmm)?;
+    // Every builder's domain goes, whatever happens.
+    let builders = Unfinished::new(dir);
     let proxy = Proxy::start(
         Config::load()?,
         listen_address(&index[0], vmm),
@@ -176,70 +179,62 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
     let guest = &index[0];
     let at = format!("{}:{}", Ipv4Addr::from(guest.addr), guest.lo);
     let egress = Egress::Rules(index.clone());
-    let mut builders = Vec::new();
-    let result = (|| {
-        let mut trees = Vec::new();
-        for n in 1..=if o.twice { 2 } else { 1 } {
-            let tag = format!("builder {n}");
-            let token = proxy.register(&format!("{}-{} {tag}", o.name, o.version), pins.clone())?;
-            let url = format!("http://{at}/{token}/simple/");
-            let started = start(&mut client, &egress, o, &lock, &url);
-            let ready = started.and_then(|(id, watch)| {
-                builders.push(id);
-                Ok((
-                    id,
-                    watch,
-                    until(&mut client, id, watch, Some(&tag), "ready")?,
-                ))
-            });
-            // Its token dies once it is ready, or failed (design D5).
-            let ended = proxy.end(&token);
-            let (id, watch, tree) = ready?;
-            ended?;
-            let tree = tree.ok_or_else(|| format!("builder {id} printed no tree digest"))?;
-            println!("[rhizo] {tag}: cell {id}, tree {tree}");
-            // Frozen where it prints `warm`: its token is dead and its
-            // warm-up done (design D5).
-            until(&mut client, id, watch, Some(&tag), "warm")?;
-            if n == 1 {
-                client.call(&Request::Freeze(id))?;
-            }
-            trees.push(tree);
+    let (mut template, mut trees) = (0, Vec::new());
+    for n in 1..=if o.twice { 2 } else { 1 } {
+        let tag = format!("builder {n}");
+        let token = proxy.register(&format!("{}-{} {tag}", o.name, o.version), pins.clone())?;
+        let url = format!("http://{at}/{token}/simple/");
+        let started = builders.start(|| start(&mut client, &egress, o, &lock, &url));
+        let ready = started.and_then(|(id, watch)| {
+            Ok((
+                id,
+                watch,
+                until(&mut client, id, watch, Some(&tag), "ready")?,
+            ))
+        });
+        // Its token dies once it is ready, or failed (design D5).
+        let ended = proxy.end(&token);
+        let (id, watch, tree) = ready?;
+        ended?;
+        let tree = tree.ok_or_else(|| format!("builder {id} printed no tree digest"))?;
+        println!("[rhizo] {tag}: cell {id}, tree {tree}");
+        // Frozen where it prints `warm`: its token is dead and its
+        // warm-up done (design D5).
+        until(&mut client, id, watch, Some(&tag), "warm")?;
+        if n == 1 {
+            client.call(&Request::Freeze(id))?;
+            template = id;
         }
-        if trees.iter().any(|t| *t != trees[0]) {
-            return Err(format!(
-                "the two builds differ: tree {} and tree {}; nothing written",
-                trees[0], trees[1]
-            ));
-        }
-        let (snapshot, _) = crate::receive(&mut client, |host| Request::Save {
-            cell: builders[0],
-            host,
-            track: false,
-            since: None,
-        })?;
-        let manifest = manifest(o, &client.info.arch, &lock, &trees[0])?;
-        let file = file_name(&o.out, &o.name, &o.version);
-        let bytes = ModuleFile::build(&snapshot, &manifest);
-        let tmp = file.with_extension("partial");
-        std::fs::write(&tmp, &bytes)
-            .and_then(|()| std::fs::rename(&tmp, &file))
-            .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
-        println!(
-            "built {} ({} bytes, tree {}, {} build{}), unsigned: review it with `rhizo module review`",
-            file.display(),
-            bytes.len(),
-            trees[0],
-            trees.len(),
-            if trees.len() == 2 { "s equal" } else { "" }
-        );
-        Ok(())
-    })();
-    // Every builder's domain goes, whatever happened.
-    for id in builders {
-        let _ = client.call(&Request::Kill(id));
+        trees.push(tree);
     }
-    result
+    if trees.iter().any(|t| *t != trees[0]) {
+        return Err(format!(
+            "the two builds differ: tree {} and tree {}; nothing written",
+            trees[0], trees[1]
+        ));
+    }
+    let (snapshot, _) = crate::receive(&mut client, |host| Request::Save {
+        cell: template,
+        host,
+        track: false,
+        since: None,
+    })?;
+    let manifest = manifest(o, &client.info.arch, &lock, &trees[0])?;
+    let file = file_name(&o.out, &o.name, &o.version);
+    let bytes = ModuleFile::build(&snapshot, &manifest);
+    let tmp = file.with_extension("partial");
+    std::fs::write(&tmp, &bytes)
+        .and_then(|()| std::fs::rename(&tmp, &file))
+        .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    println!(
+        "built {} ({} bytes, tree {}, {} build{}), unsigned: review it with `rhizo module review`",
+        file.display(),
+        bytes.len(),
+        trees[0],
+        trees.len(),
+        if trees.len() == 2 { "s equal" } else { "" }
+    );
+    Ok(())
 }
 
 #[cfg(test)]
