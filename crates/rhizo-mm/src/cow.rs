@@ -530,7 +530,15 @@ impl<F: EntryFormat> PageTable<F> {
             return Ok(false);
         }
         let size = leaf_size(level);
-        let page = F::address(entry) & !(size.bytes() - 1);
+        // The size of a small page is a constant here, which `is_shared` is
+        // inlined with: a clean page's first write is little more than this.
+        let (page, shared) = if level == 0 {
+            let page = F::address(entry);
+            (page, frames.is_shared(page, PageSize::Small))
+        } else {
+            let page = F::address(entry) & !(size.bytes() - 1);
+            (page, frames.is_shared(page, size))
+        };
         let mut writable = F::with_clean(
             F::with_cow(F::with_leaf_writable(entry, true), false),
             false,
@@ -538,7 +546,6 @@ impl<F: EntryFormat> PageTable<F> {
         if wx {
             writable = F::with_leaf_executable(writable, false);
         }
-        let shared = frames.is_shared(page, size);
         if shared {
             if size == PageSize::Large
                 && split_large::<F>(mem, frames, tlb, slot, entry, writable, virt)?
