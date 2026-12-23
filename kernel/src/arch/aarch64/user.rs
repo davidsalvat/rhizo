@@ -268,7 +268,8 @@ pub fn pan_on() -> bool {
 /// Makes the registers EL0 could write and the kernel does not switch trap
 /// at EL0, on this CPU (change `reset-user-registers`): a cell would leave
 /// its value to the next. Their controls have UNKNOWN reset values. And
-/// clears `TPIDRRO_EL0`, which EL0 only reads.
+/// clears `TPIDRRO_EL0`, which EL0 only reads. The performance counters are
+/// closed in `speculation::init_cpu`.
 fn close_registers() {
     // SAFETY: `SCTLR_EL1.TSCXT` (bit 20) traps EL0's `SCXTNUM_EL0`; with
     // `EnTP2` (60) clear `TPIDR2_EL0` traps, with `UMA` (9) clear
@@ -288,13 +289,6 @@ fn close_registers() {
             t = out(reg) _,
             options(nostack)
         );
-    }
-    let dfr0: u64;
-    // SAFETY: reading an ID register has no side effects.
-    unsafe { asm!("mrs {}, id_aa64dfr0_el1", out(reg) dfr0, options(nomem, nostack)) };
-    if !matches!((dfr0 >> 8) & 0xf, 0 | 0xf) {
-        // SAFETY: the CPU has a PMUv3; its counters trap at EL0.
-        unsafe { asm!("msr pmuserenr_el0, xzr", options(nostack)) };
     }
 }
 

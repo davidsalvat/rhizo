@@ -45,13 +45,17 @@ other CPUs so; the kernel only turns on the bits it names.
 | Debug channel (`DBGDTR_EL0`, `MDCCSR_EL0`) | **closed (this change)**: `MDSCR_EL1.TDCC` | `close_registers` |
 | `TPIDR2_EL0` | **closed (this change)**: `SCTLR_EL1.EnTP2` = 0 | `close_registers` |
 | `PSTATE.DAIF` | **closed (this change)**: `SCTLR_EL1.UMA` = 0 | `close_registers` |
-| Counters of the PMU | **closed (this change)**: `PMUSERENR_EL0` = 0 | `close_registers` |
+| Counters of the PMU | closed: `PMUSERENR_EL0` = 0 (change `contain-speculation`) | `init_cpu` (`speculation.rs`) |
 | SVE, SME, `POR_EL0` | **closed (this change)**: `CPACR_EL1` holds FPEN and nothing else | `init_cpu` |
 | Timers | closed: `CNTKCTL_EL1` holds EL0VCTEN and nothing else | `init_cpu` |
 | `FPMR`, `GCSPR_EL0` | closed by the reset value of controls the hypervisor owns (`SCTLR2_EL1`, `HCRX_EL2`, `GCSCRE0_EL1`); tested, not set | — |
 | Exclusive monitor, event register | cleared, set by every `ERET` (architecture) | — |
 
-"Closed" by an unwritten control was luck: those fields are UNKNOWN at
+What a cell could reach before, tried under QEMU (`-cpu max`): only
+`SCXTNUM_EL0` was open. Writing `DBGDTR_EL0`, `TPIDR2_EL0`, `PMCCNTR_EL0`,
+`CNTV_CVAL_EL0`, `FPMR`, `POR_EL0`, `GCSPR_EL0`, `TPIDRRO_EL0`,
+`PSTATE.DAIF` and an SVE register faulted already, and `TPIDRRO_EL0` read
+as 0. On other machines that was luck: the controls set here are UNKNOWN at
 reset, and the kernel read, changed and wrote back what it found.
 
 ## D2. When a CPU changes cell
@@ -78,9 +82,17 @@ Between threads of one cell on one CPU nothing is reset: they share memory.
 FS is loaded before the FS base is written, since the load sets the base.
 AMD CPUs keep the base on a null load and Intel CPUs clear it, so the
 write is not skipped on either. GS is loaded between two `SWAPGS`: its base
-is the kernel's per-CPU data while the kernel runs. The kernel runs with
-interrupts masked, and a non-maskable interrupt has no handler to return
-from.
+is the kernel's per-CPU data while the kernel runs.
+
+Between the two, the GS base in use is the cell's (0). The kernel runs with
+interrupts masked, so only a non-maskable interrupt or a machine check can
+arrive there. The kernel has no handler that returns from either: from ring
+0, `rhizo_isr_common` reports the exception and the machine exits, as
+anywhere else in the kernel. There, the report itself may read per-CPU data
+through the wrong base, fault again and be lost, so the machine may stop
+without it. No cell runs again in either case. Whoever adds a handler that
+returns must first find out which GS base is in use: the interrupted CS
+says ring 0 and does not tell.
 
 ## D4. Alternatives
 
@@ -93,9 +105,22 @@ from.
 
 ## D5. Cost
 
-Instructions are counted under `-icount` and gated. That count does not
-show what the segment loads and `WRMSR` cost in time: null loads are a few
-cycles each, `SWAPGS` too, and `WRMSR` of the FS base about 100, paid only
+Instructions on x86_64 under `-icount`, main and this change (no baseline
+changes; the gate is +2 %):
+
+| Metric | Before | After |
+|---|---|---|
+| `cell.switch_insns` | 831 | 843 |
+| `cell.switch_domains_insns` | 1,176 | 1,188 |
+| `cell.syscall_insns` | 321 | 323 |
+| `cell.fork_insns` | 3,064 | 3,064 |
+| `cell.resume_insns` | 2,724 | 2,724 |
+| `cell.child_spawn_insns` | 52,038 | 52,082 |
+
+On AArch64 only the start of a CPU changes.
+
+These counts do not show what the segment loads and `WRMSR` cost in time,
+which has not been measured. By reading: null loads are a few cycles each, `SWAPGS` too, and `WRMSR` of the FS base about 100, paid only
 where the next cell has the same thread pointer (it was written already
-otherwise). The timing benchmarks of main show it (`cell.switch_ns`,
+otherwise). The timing benchmarks of main will show it (`cell.switch_ns`,
 `cell.fork_us`).

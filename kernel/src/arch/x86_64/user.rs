@@ -531,7 +531,11 @@ fn clear_segments() {
     // SAFETY: null is valid in these registers at any privilege, and the
     // kernel uses none but GS, for its base: `SWAPGS` puts that aside while
     // the selector loads (which may clear the base in use) and back.
-    // Interrupts are masked, so nothing looks for per-CPU data in between.
+    // Interrupts are masked, so nothing that returns runs in between. A
+    // non-maskable interrupt or a machine check there stops the machine, as
+    // anywhere in the kernel, though its report may be lost: it runs on the
+    // cell's GS base. A handler that returned to the kernel would have to
+    // tell which GS base is in use here first (design D3).
     unsafe {
         asm!(
             "mov ds, {z:x}",
