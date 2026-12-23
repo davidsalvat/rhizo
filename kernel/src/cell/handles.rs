@@ -278,6 +278,7 @@ impl Host {
     pub(super) fn tree_mut<R>(&mut self, f: impl FnOnce(&mut Tree) -> R) -> R {
         let others = self.others;
         let tree = self.tree.get_mut();
+        tree.set_room(super::tree::table_room());
         let r = if others {
             NET.with(|_| f(tree))
         } else {
