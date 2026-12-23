@@ -358,7 +358,9 @@ fn a_signal_held_is_in_a_saved_file() {
     let snapshot = host.suspend(target).expect("suspend");
     assert_eq!(host.signal(target, 15), Posted::Held);
     let bundle = host.bundle(&mut [(target, snapshot)]).expect("bundle");
-    let loaded = host.load_bundle(&bundle).expect("loads")[0];
+    let loaded = host
+        .load_bundle(&bundle, &mut Binds::default())
+        .expect("loads")[0];
     host.run(|h| h.finished(loaded).is_some());
     one_sigterm(&host, loaded, 128);
 }

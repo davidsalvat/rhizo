@@ -32,7 +32,8 @@
 //!          views marked read-only, live mount points, an owner's volume
 //!          files; version 20: what is open on a volume on disk)
 //! sockets  length u64, then one record per socket as `rhizo_net` encodes
-//!          them (version 6: a connection may be parked in the kernel);
+//!          them (version 6: a connection may be parked in the kernel,
+//!          for its cell's own resume);
 //!          a socket descriptor's index is its record's
 //! handles  (version 12) length u64, then the handles the cell held and the
 //!          messages queued on the endpoints of channels kept whole
@@ -597,7 +598,9 @@ impl Snapshot {
             }
             b[rec + 16] = (size == PageSize::Large) as u8;
             b[rec + 17] = encode_flags(flags);
-            if flags.contains(PageFlags::CLEAN) {
+            // A page of the wipe ranges is zeros here, whatever the last
+            // tracked save holds: never "the same as the base".
+            if flags.contains(PageFlags::CLEAN) && !wiped(virt, size) {
                 b[rec + CLEAN_AT] = 1;
             }
             rec += RECORD;
@@ -1583,10 +1586,16 @@ impl Snapshot {
     }
 
     /// The records of the cell's sockets, in the order its descriptors
-    /// refer to them.
+    /// refer to them. A snapshot from bytes names no parked socket, whatever
+    /// they say: only the cell suspended here takes back what it parked
+    /// (design D1 of `loaded-cells-own-nothing`).
     pub fn sockets(&self) -> Vec<Record> {
         // Validated by `from_bytes` or written by `capture`.
-        rhizo_net::decode_records(self.sockets_bytes()).unwrap_or_default()
+        let mut records = rhizo_net::decode_records(self.sockets_bytes()).unwrap_or_default();
+        if self.origin == 0 {
+            records.iter_mut().for_each(|r| r.parked = None);
+        }
+        records
     }
 
     /// The cell's file system, open descriptors and working directory.

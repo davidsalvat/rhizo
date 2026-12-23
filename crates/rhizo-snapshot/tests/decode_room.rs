@@ -265,6 +265,9 @@ fn a_cell_at_its_bounds_is_read() {
     snapshot.set_tree(&spec);
     let read = fits("a full cell", snapshot.export(&mem, crc32c)).unwrap();
     assert_eq!(read.handles(), handles);
-    assert_eq!(read.sockets(), sockets);
     assert_eq!(read.cell(3, 0, 0).signals, state);
+    // The same sockets, none of them parked for a cell made from bytes.
+    let mut unparked = sockets;
+    unparked.iter_mut().for_each(|r| r.parked = None);
+    assert_eq!(read.sockets(), unparked);
 }

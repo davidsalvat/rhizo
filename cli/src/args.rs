@@ -24,6 +24,10 @@ Commands:
                              (protocol 6): fake (the deterministic engine)
       --pin                  Each vCPU on a host core of its own (QEMU,
                              Cloud Hypervisor), for exclusive CPU sets
+      --production           Refuse a host unfit for tenants that do not
+                             trust each other (open CPU vulnerabilities,
+                             shared hyperthreads, merged pages, swap)
+                             instead of warning
                              The deny floor no egress policy reaches holds
                              the host's own addresses as the guest sees them:
       --model <host:port>    The model endpoint, carved out of the floor
@@ -162,7 +166,12 @@ Commands:
                              it (default: every grant)
   attach <id>                Show a cell's output until it ends (as `run`:
                              a reader over 16 MiB behind loses output, and a
-                             line says how much)
+                             line says how much); from a terminal, Ctrl-C
+                             sends SIGINT and Ctrl-\\ SIGQUIT to the cell,
+                             and Ctrl-] detaches, leaving it running; on a
+                             terminal, control characters are written out and
+                             only rhizo's own words are in reverse video: for
+                             the exact bytes, `rhizo attach <id> | cat`
   kill <id> [--tree]         End a cell, or forget one that ended (--tree:
                              its whole subtree)
   kill --signal <sig> <id> [--tree]
@@ -291,6 +300,9 @@ pub struct Up {
     /// Each vCPU pinned to a host core of its own (design D17 of
     /// `add-cell-hierarchy`).
     pub pin: bool,
+    /// Refuse a host unfit for tenants that do not trust each other
+    /// (design D2 of `contain-speculation`).
+    pub production: bool,
     /// The deny floor (`--model`, `--deny`, `--allow-host-port`).
     pub floor: crate::floor::Options,
     /// The accelerator registered once the VM is up (`--accelerator`).
@@ -594,6 +606,12 @@ const SIGNALS: [&str; 31] = [
     "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG",
     "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
 ];
+
+/// The name of signal `sig` (`SIGINT`), for a standard one.
+pub fn signal_name(sig: u8) -> Option<String> {
+    let name = SIGNALS.get(usize::from(sig).checked_sub(1)?)?;
+    Some(format!("SIG{name}"))
+}
 
 /// A signal by name (`TERM`, `SIGTERM`, any case) or number (1 to 64).
 fn signal(value: &str) -> Result<u8, String> {
@@ -1375,6 +1393,7 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
         accel: Accel::Auto,
         kernel: None,
         pin: false,
+        production: false,
         floor: crate::floor::Options::default(),
         accelerator: None,
     };
@@ -1382,6 +1401,10 @@ fn parse_up(args: &[String]) -> Result<Up, String> {
     while let Some(flag) = it.next() {
         if flag == "--pin" {
             up.pin = true;
+            continue;
+        }
+        if flag == "--production" {
+            up.production = true;
             continue;
         }
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -1611,7 +1634,11 @@ mod tests {
         let Command::Up(pinned) = command("up --pin --cpus 4") else {
             panic!("not up");
         };
-        assert!(pinned.pin && pinned.cpus == 4);
+        assert!(pinned.pin && pinned.cpus == 4 && !pinned.production);
+        let Command::Up(strict) = command("up --production") else {
+            panic!("not up");
+        };
+        assert!(strict.production);
         let Command::Up(defaults) = command("up") else {
             panic!("not up");
         };

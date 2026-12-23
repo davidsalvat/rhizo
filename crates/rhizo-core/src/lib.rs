@@ -17,6 +17,7 @@ pub mod options;
 pub mod panic;
 pub mod random;
 pub mod smp;
+pub mod speculation;
 pub mod stats;
 pub mod sync;
 

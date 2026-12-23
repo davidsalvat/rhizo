@@ -3139,8 +3139,9 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             ok(&["kill", c])?; // forget it
         }
         // A subtree of more cells than the audit ring holds records of
-        // (64 KiB, about 780 of one per cell) takes one record, and a denial just after it is still in the
-        // log. `SIGWINCH`, which `idle` ignores, leaves them running.
+        // (64 KiB, about 780 of one per cell) takes one record, and a
+        // denial just after it is still in the log. `SIGWINCH`, which
+        // `idle` ignores, leaves them running.
         let wide = detached(&[
             "run",
             "idle",

@@ -1143,6 +1143,36 @@ fn a_lost_address_resets_its_connections() {
     }
 }
 
+/// Change `deny-closing-connections`: a lease that names another gateway
+/// puts that host in the floor, and a cell's connection to it, open since
+/// before, is reset.
+#[test]
+fn a_lease_that_moves_the_gateway_resets_connections_to_it() {
+    let me = [10, 0, 0, 9];
+    let mut w = Leased::new();
+    w.net.set_egress(3, Egress::Full);
+    w.net.enter(Ports::new(3));
+    w.h = w.net.socket(Family::Inet, Type::Stream).unwrap();
+    w.net.leave();
+    w.reply(2, me, 4);
+    w.reply(5, me, 4);
+    assert_eq!(w.connect(), Err(Error::InProgress));
+    w.run(100);
+    assert_eq!(w.connect(), Ok(()));
+    w.run(150);
+    let mut renewed = dhcp(5, w.xid, me, 4);
+    let router = [3, 4, 10, 0, 0, 66];
+    let at = renewed.windows(6).position(|o| o == router).unwrap();
+    renewed[at + 2..at + 6].copy_from_slice(&PEER);
+    fix_checksums(&mut renewed);
+    w.link.inbox.push_back(renewed);
+    w.run(1);
+    assert_eq!(w.net.wire_addr(), Some(me), "the same address");
+    let got = w.net.recv(w.h, 9, false, &mut |_| true).map(|r| r.len);
+    assert_eq!(got, Err(Error::ConnReset));
+    assert_eq!(w.connect(), Err(Error::Access), "now the host");
+}
+
 #[test]
 fn a_valid_lease_configures_the_card() {
     let reply = |kind| DhcpStep::Reply {

@@ -10,6 +10,7 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use rhizo_hal::index;
 
 use crate::threads::{Thread, Threads, Wait};
 
@@ -328,7 +329,7 @@ impl Signals {
 
     /// The action of `sig` (a valid number).
     pub fn action(&self, sig: u8) -> Action {
-        self.actions[usize::from(sig - 1)]
+        *index::get(&self.actions, usize::from(sig - 1)).expect("a valid number")
     }
 
     /// Sets the action of `sig`; returns the old one. `None` for `SIGKILL`,
@@ -337,7 +338,7 @@ impl Signals {
         if !valid(sig) || bit(sig) & UNBLOCKABLE != 0 {
             return None;
         }
-        let slot = &mut self.actions[usize::from(sig - 1)];
+        let slot = index::get_mut(&mut self.actions, usize::from(sig - 1))?;
         let old = *slot;
         *slot = Action {
             mask: action.mask & !UNBLOCKABLE,

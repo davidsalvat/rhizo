@@ -271,7 +271,7 @@ fn endpoint_copies_read_closed() {
     assert_eq!(net.endpoint_of(copy), None);
     assert_eq!(net.send_message(copy, b"x", &[]), Err(Error::Pipe));
     assert_eq!(net.take_error(copy), Ok(None), "no reset reported");
-    let r = net.export(y).unwrap();
+    let r = net.export(y, 0).unwrap();
     assert_eq!((r.ty, r.state), (Type::SeqPacket, Saved::Reset));
     let park = r.parked.expect("parked for its cell's resume");
     let mut bytes = Vec::new();
@@ -285,13 +285,13 @@ fn endpoint_copies_read_closed() {
         }),
         ..r.clone()
     };
-    assert_eq!(net.parked_endpoint(&elsewhere), None);
+    assert_eq!(net.parked_endpoint(&elsewhere, 0), None);
     assert_eq!(
-        net.parked_endpoint(&r),
+        net.parked_endpoint(&r, 0),
         Some((b, 2, ALL)),
         "named, still parked"
     );
-    let (back, _) = net.import(&elsewhere, 9).unwrap();
+    let (back, _) = net.adopt(&elsewhere, 0, 9).unwrap();
     let mut hs = [0; H];
     assert_eq!(
         net.recv_message(back, 8, &mut hs, &mut |_| true),
@@ -301,11 +301,11 @@ fn endpoint_copies_read_closed() {
     // sent to it meanwhile; once only.
     net.release(y);
     net.send_message(x, b"meanwhile", &[]).unwrap();
-    let (again, _) = net.import(&r, 9).unwrap();
+    let (again, _) = net.adopt(&r, 0, 9).unwrap();
     assert_eq!(again, y);
     assert_eq!(take(&mut net, y), Ok((b"meanwhile".to_vec(), vec![])));
-    assert_eq!(net.parked_endpoint(&r), None, "taken back");
-    let (twice, _) = net.import(&r, 9).unwrap();
+    assert_eq!(net.parked_endpoint(&r, 0), None, "taken back");
+    let (twice, _) = net.adopt(&r, 0, 9).unwrap();
     assert_ne!(twice, y);
     assert_eq!(
         net.recv_message(twice, 8, &mut hs, &mut |_| true),
@@ -381,7 +381,7 @@ fn inbox_queues_channels_until_accepted() {
     // The inbox of a copy is its own; the one it inherited reads closed.
     let copy = net.fork(inbox, 9).unwrap();
     assert_eq!(net.accept(copy), Err(Error::Invalid));
-    let r = net.export(inbox).unwrap();
+    let r = net.export(inbox, 0).unwrap();
     assert_eq!((r.state, r.parked), (Saved::Reset, None), "never parked");
     // With the cell, the inbox and its waiting channels go.
     let before = net.open();
@@ -722,10 +722,10 @@ fn accelerator_sessions_take_turns_and_answer() {
     let mut net = Net::new();
     let [a, b] = channel(&mut net);
     let cell = net.endpoint(a, 1, ALL).unwrap();
-    net.hold_session(b, 5, 40).unwrap();
+    let b = net.hold_session(b, 5, 40).unwrap();
     assert_eq!(net.session(b), Some((5, 40)));
     assert_eq!(net.sessions_of(40).collect::<Vec<_>>(), [b]);
-    assert!(!net.serves(b), "no kernel endpoint");
+    assert!(!net.serves(b.number), "no kernel endpoint");
     assert!(!net.has_requests() && net.take_turn().is_none());
     let [c, _] = channel(&mut net);
     let sent = net.endpoint(c, 2, ALL).unwrap();
@@ -744,7 +744,8 @@ fn accelerator_sessions_take_turns_and_answer() {
     net.drain_woken(|k| woken.push(k));
     assert_eq!(woken, [5]);
     assert_eq!(take(&mut net, cell), Ok((b"tokens".to_vec(), vec![])));
-    assert_eq!(net.answer_turn(a, b"x"), Err(Error::Pipe), "no session");
+    assert_eq!(net.session_at(a), None, "no session");
+    assert_eq!(net.session_at(b.number), Some(b));
     // A handle dropped: the session stays, naming no handle.
     net.forget_grant(40);
     assert_eq!(net.session(b), Some((5, u32::MAX)));
@@ -757,15 +758,19 @@ fn accelerator_sessions_take_turns_and_answer() {
     // Gone with the handle, and with the cell.
     let [d, e] = channel(&mut net);
     let _mine = net.endpoint(d, 3, ALL).unwrap();
-    net.hold_session(e, 5, 41).unwrap();
+    let e = net.hold_session(e, 5, 41).unwrap();
     net.grant_gone(41);
     assert_eq!(net.session(e), None);
     let [f, g] = channel(&mut net);
     let _mine = net.endpoint(f, 4, ALL).unwrap();
-    net.hold_session(g, 5, 42).unwrap();
+    let g = net.hold_session(g, 5, 42).unwrap();
     net.cell_ended(5, b"");
     assert_eq!(net.session(g), None);
-    assert_eq!(net.hold_session(g, 5, 42), Err(Error::Invalid), "closed");
+    assert_eq!(
+        net.hold_session(g.number, 5, 42),
+        Err(Error::Invalid),
+        "closed"
+    );
 }
 
 /// Change `add-accelerators` (design D10): a suspended cell's session
@@ -777,7 +782,7 @@ fn a_suspended_cells_sessions_wait_for_its_resume() {
     let mut net = Net::new();
     let [a, b] = channel(&mut net);
     let cell = net.endpoint(a, 1, ALL).unwrap();
-    net.hold_session(b, 5, 40).unwrap();
+    let b = net.hold_session(b, 5, 40).unwrap();
     net.send_message(cell, b"turn", &[]).unwrap();
     net.cell_suspended(5);
     assert_eq!(net.session(b), Some((5, 40)), "still held");
@@ -801,16 +806,15 @@ fn forked_sessions_keep_their_handle_and_turns() {
     let mut net = Net::new();
     let [a, b] = channel(&mut net);
     let source = net.endpoint(a, 1, ALL).unwrap();
-    net.hold_session(b, 5, 40).unwrap();
+    let b = net.hold_session(b, 5, 40).unwrap();
     net.send_message(source, b"first", &[]).unwrap();
     assert_eq!(net.take_turn(), Some((b, b"first".to_vec(), true)));
     let [c, d] = channel(&mut net);
-    assert_eq!(net.fork_session(a, d, 6), Err(Error::Invalid), "no session");
     let copy = net.endpoint(c, 2, ALL).unwrap();
     // A turn the copy inherited, queued before the kernel holds its end.
     net.send_message(copy, b"queued", &[]).unwrap();
     assert!(!net.has_turns(), "not a session yet");
-    net.fork_session(b, d, 6).unwrap();
+    let d = net.fork_session(b, d, 6).unwrap();
     assert_eq!(net.session(d), Some((6, 40)));
     assert_eq!(net.sessions_of(40).collect::<Vec<_>>(), [b, d]);
     assert!(net.has_turns() && net.take_after());
@@ -818,10 +822,10 @@ fn forked_sessions_keep_their_handle_and_turns() {
     // A fork of a session whose first turn is not taken yet.
     let [e, f] = channel(&mut net);
     let _untaken = net.endpoint(e, 3, ALL).unwrap();
-    net.hold_session(f, 5, 41).unwrap();
+    let f = net.hold_session(f, 5, 41).unwrap();
     let [g, h] = channel(&mut net);
     let second = net.endpoint(g, 4, ALL).unwrap();
-    net.fork_session(f, h, 6).unwrap();
+    let h = net.fork_session(f, h, 6).unwrap();
     net.send_message(second, b"own", &[]).unwrap();
     assert_eq!(net.take_turn(), Some((h, b"own".to_vec(), true)));
     // The source ends; the copy's session stays until its end closes.
@@ -845,7 +849,7 @@ fn restored_sessions_take_their_kept_turns() {
     let [a, b] = channel(&mut net);
     let cell = net.endpoint(a, 1, ALL).unwrap();
     net.channels_mut().send(a, b"kept", &[]).unwrap();
-    net.restore_session(b, 5, 40).unwrap();
+    let b = net.restore_session(b, 5, 40).unwrap();
     assert_eq!(net.session(b), Some((5, 40)));
     assert!(net.has_turns() && net.take_after());
     assert_eq!(
@@ -855,7 +859,7 @@ fn restored_sessions_take_their_kept_turns() {
     );
     let [c, d] = channel(&mut net);
     let other = net.endpoint(c, 2, ALL).unwrap();
-    net.restore_session(d, 5, 41).unwrap();
+    let d = net.restore_session(d, 5, 41).unwrap();
     assert!(!net.has_turns());
     net.send_message(other, b"next", &[]).unwrap();
     assert_eq!(net.take_turn(), Some((d, b"next".to_vec(), false)));
@@ -864,4 +868,27 @@ fn restored_sessions_take_their_kept_turns() {
     let [_, closed] = channel(&mut net);
     net.drop_channel(closed >> 1);
     assert_eq!(net.restore_session(closed, 5, 42), Err(Error::Invalid));
+}
+
+/// A session that takes the end number of one that ended is another one:
+/// what was meant for the first (an answer, a fork) does not reach it.
+#[test]
+fn a_session_on_an_ended_ones_number_is_another() {
+    let mut net = Net::new();
+    let [a, b] = channel(&mut net);
+    let cell = net.endpoint(a, 1, ALL).unwrap();
+    let old = net.hold_session(b, 5, 40).unwrap();
+    net.release(cell);
+    let [c, d] = channel(&mut net);
+    assert_eq!(d, b, "the number is taken again");
+    let cell = net.endpoint(c, 2, ALL).unwrap();
+    let new = net.hold_session(d, 6, 41).unwrap();
+    assert_eq!((net.session(old), net.session(new)), (None, Some((6, 41))));
+    assert_eq!(net.session_at(b), Some(new));
+    assert_eq!(net.answer_turn(old, b"late"), Err(Error::Pipe));
+    assert_eq!(take(&mut net, cell), Err(Error::Again));
+    let [_, f] = channel(&mut net);
+    assert_eq!(net.fork_session(old, f, 7), Err(Error::Invalid));
+    net.answer_turn(new, b"own").unwrap();
+    assert_eq!(take(&mut net, cell), Ok((b"own".to_vec(), vec![])));
 }

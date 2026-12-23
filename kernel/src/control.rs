@@ -891,13 +891,15 @@ impl Server {
             .as_ref()
             .filter(|p| !p.bind.is_empty())
             .map(|_| snapshot.handles());
-        let mut refused = None;
+        let mut bound = cell::Binds {
+            accels: &binds,
+            ..cell::Binds::default()
+        };
         let resumed = match binds.is_empty() {
             true => self.host.resume(snapshot, Resume::Lazy, true, false),
-            false => {
-                self.host
-                    .resume_bound(snapshot, Resume::Lazy, true, false, &binds, &mut refused)
-            }
+            false => self
+                .host
+                .resume_bound(snapshot, Resume::Lazy, true, false, &mut bound),
         };
         let cell = match resumed {
             Ok(cell) => cell,
@@ -911,7 +913,9 @@ impl Server {
         let Some(pending) = entry.pending.take() else {
             return Ok(Body::None);
         };
-        if let Err((error, why)) = self.accel_bound(target, cell, &pending.bind_accel, refused) {
+        if let Err((error, why)) =
+            self.accel_bound(target, cell, &pending.bind_accel, bound.accel_refused)
+        {
             let left = self.suspend_unplaced(target, cell, pending)?;
             return Err((error, format!("{why}; the cell is {left}")));
         }
@@ -1337,23 +1341,26 @@ impl Server {
                 ),
             ));
         }
-        let cells = self.host.load_bundle(bytes).map_err(|e| {
-            let why = match e {
-                BundleError::Bundle(FormatError::NoMemory) => {
-                    return refused(FormatError::NoMemory);
-                }
-                BundleError::Bundle(FormatError::BadTree) => {
-                    String::from("its tree is malformed, or a member does not fit under its parent")
-                }
-                BundleError::Bundle(FormatError::Version(v)) => format!(
-                    "bundle format version {v}; this kernel reads version {}",
-                    rhizo_snapshot::bundle::VERSION
-                ),
-                BundleError::Bundle(e) => describe(e),
-                BundleError::Member(k, e) => format!("member {k}: {}", describe(e)),
-            };
-            (Error::BadSnapshot, why)
-        })?;
+        let cells = self
+            .host
+            .load_bundle(bytes, &mut cell::Binds::default())
+            .map_err(|e| {
+                let why = match e {
+                    BundleError::Bundle(FormatError::NoMemory) => {
+                        return refused(FormatError::NoMemory);
+                    }
+                    BundleError::Bundle(FormatError::BadTree) => String::from(
+                        "its tree is malformed, or a member does not fit under its parent",
+                    ),
+                    BundleError::Bundle(FormatError::Version(v)) => format!(
+                        "bundle format version {v}; this kernel reads version {}",
+                        rhizo_snapshot::bundle::VERSION
+                    ),
+                    BundleError::Bundle(e) => describe(e),
+                    BundleError::Member(k, e) => format!("member {k}: {}", describe(e)),
+                };
+                (Error::BadSnapshot, why)
+            })?;
         let top = self.next;
         let ids = cells
             .into_iter()

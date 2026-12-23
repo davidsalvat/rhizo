@@ -40,6 +40,10 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 /// since it said so.
 static BOOT_WAITS: AtomicBool = AtomicBool::new(false);
 
+/// Whether what the disk finished stays with it ([`hold_answers`]).
+#[cfg(feature = "ktest")]
+static HELD: AtomicBool = AtomicBool::new(false);
+
 /// How long the disk has to answer a request before it is given up.
 const REQUEST_NS: u64 = 30_000_000_000;
 /// How long it has to answer while it is brought up.
@@ -130,6 +134,13 @@ pub fn busy_before_waiting() -> bool {
     BUSY.load(Ordering::SeqCst)
 }
 
+/// Leaves what the disk finishes unread while `hold`, as one that does not
+/// answer (tests).
+#[cfg(feature = "ktest")]
+pub fn hold_answers(hold: bool) {
+    HELD.store(hold, Ordering::Relaxed);
+}
+
 /// Hands over what the disk finished.
 pub fn poll(now_ns: u64) {
     // First, so that a `look` during the poll counts for the next one.
@@ -139,7 +150,13 @@ pub fn poll(now_ns: u64) {
             return;
         };
         let asked = d.sent.iter().any(Option::is_some);
-        hand_over(device, &mut d.sent);
+        #[cfg(feature = "ktest")]
+        let held = HELD.load(Ordering::Relaxed);
+        #[cfg(not(feature = "ktest"))]
+        let held = false;
+        if !held {
+            hand_over(device, &mut d.sent);
+        }
         let late = |&(at, ..): &(u64, Receiver, u64)| now_ns.saturating_sub(at) >= REQUEST_NS;
         if d.sent.iter().flatten().any(late) {
             say(format_args!("no answer in {REQUEST_NS} ns: given up"));

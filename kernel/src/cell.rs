@@ -116,10 +116,14 @@ use slice::*;
 pub use snapshot::*;
 pub use sockets::*;
 use views::*;
+#[cfg(any(feature = "ktest", feature = "control", feature = "bench-cell"))]
+pub use volumes::Binds;
+#[cfg(not(any(feature = "ktest", feature = "control", feature = "bench-cell")))]
+use volumes::Binds;
 pub use volumes::abandon_volume_request;
 use volumes::disk_looked;
 #[cfg(feature = "ktest")]
-pub use volumes::{VolumeError, detach_volume, volume_result, volumes_change};
+pub use volumes::{VolumeBind, VolumeError, detach_volume, volume_result, volumes_change};
 
 /// How long a snapshot transfer through the network card may take for each
 /// [`TRANSFER_STEP`] bytes, to connect and to end (design D2 of
@@ -200,6 +204,15 @@ pub fn init(smp: Option<u16>) -> usize {
     }
     irq::init(SLICE_NS);
     MAX_TAG.store(user::init_tags(), Ordering::Relaxed);
+    let missing = crate::arch::speculation::init_cpu();
+    if missing.any() {
+        use core::fmt::Write;
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(&mut BootConsole),
+            "rhizo: speculation: this CPU lacks {missing}{}",
+            missing.remedy()
+        );
+    }
     // The network card comes up once, at boot, rather than with the first
     // host: what it allocates is never charged to a cell or a test.
     let mut seed = [0; 8];

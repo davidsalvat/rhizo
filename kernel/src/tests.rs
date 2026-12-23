@@ -9,7 +9,7 @@
 //! the suite evenly (change `shard-kernel-tests`).
 
 use crate::arch;
-use crate::cell::{Ending, Host, Pause, Resume};
+use crate::cell::{Binds, Ending, Host, Pause, Resume};
 use crate::memory::{self, DirectMap};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -58,6 +58,7 @@ mod sharing;
 mod signals;
 mod smp;
 mod snapshots;
+mod speculation;
 mod stack;
 mod threads;
 mod views;
@@ -90,6 +91,7 @@ const AREAS: &[&[TestCase]] = &[
     isolation::ALL,
     quotas::ALL,
     leaks::ALL,
+    speculation::ALL,
     hierarchy::ALL,
     modules::ALL,
     collusion::ALL,

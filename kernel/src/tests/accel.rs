@@ -29,6 +29,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_copy_of_a_failing_turn_goes_on),
     ktest_case!(loaded_sessions_need_a_binding),
     ktest_case!(a_late_answer_reaches_no_other_session),
+    ktest_case!(late_replies_miss_a_session_not_used_yet),
+    ktest_case!(a_session_not_used_yet_is_saved_empty),
     ktest_case!(a_session_made_too_late_is_closed),
     ktest_case!(another_model_prefills_a_loaded_session_again),
     ktest_case!(a_turn_of_max_0_appends_only),
@@ -518,18 +520,15 @@ fn save_and_load(
     let expected = out.lines().last().unwrap_or_default().into();
     let loaded = Snapshot::from_bytes(bytes, crate::arch::user::MACHINE, crc).expect("valid");
     let prefilled = Host::accel_reprefilled();
-    let mut refused = None;
+    let given = binds(terms);
+    let mut bound = Binds {
+        accels: &given,
+        ..Binds::default()
+    };
     let id = host
-        .resume_bound(
-            loaded,
-            Resume::Lazy,
-            true,
-            false,
-            &binds(terms),
-            &mut refused,
-        )
+        .resume_bound(loaded, Resume::Lazy, true, false, &mut bound)
         .unwrap_or_else(|_| panic!("load"));
-    assert_eq!(refused, None);
+    assert_eq!(bound.accel_refused, None);
     go(&mut host, id);
     host.run(|_| false);
     let (ending, out) = ended(&host, id);
@@ -731,6 +730,95 @@ fn a_late_answer_reaches_no_other_session() {
     go(&mut host, alone);
     host.run(|_| false);
     assert_eq!(ended(&host, alone), (Ending::Exit(0), out));
+    assert!(host.tree().is_empty());
+}
+
+/// A cell in `mode` ends with its last turn in flight at the broker, and
+/// before the kernel looks at the link again a cell of another domain
+/// opens its session, on the end number the first one left, and sends no
+/// turn yet: that cell (`accel opened`). The replies are still held.
+fn opened_after_an_ended(host: &mut Host, terms: AccelTerms, mode: &[u8]) -> u32 {
+    let first = mode_cell(host, terms, mode);
+    host.run(|h| h.output(first) == Some(b"ready\n"));
+    Host::hold_accel_turns(true);
+    go(host, first);
+    pass(host);
+    Host::hold_accel_replies(true);
+    Host::hold_accel_turns(false);
+    pass(host);
+    Host::hold_accel_link(true);
+    assert!(host.kill(first));
+    let second = mode_cell(host, terms, b"opened");
+    host.run(|h| h.output(second) == Some(b"open\n"));
+    Host::hold_accel_link(false);
+    pass(host);
+    second
+}
+
+/// What an `accel opened` cell prints when no other cell is there.
+fn opened_alone(host: &mut Host, terms: AccelTerms) -> String {
+    let alone = mode_cell(host, terms, b"opened");
+    go(host, alone);
+    host.run(|_| false);
+    let (ending, out) = ended(host, alone);
+    assert_eq!(ending, Ending::Exit(0), "{out}");
+    out
+}
+
+/// Whatever the broker still owed an ended session (tokens, the count of
+/// an append, a failure) reaches neither the session of another domain
+/// that has its end number and sent no turn yet, nor that one's copy.
+fn late_replies_miss_a_session_not_used_yet() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, mut terms) = fake_host();
+    terms.budget.sessions = 2;
+    let expected = opened_alone(&mut host, terms);
+    for mode in [b"resume".as_slice(), b"append", b"over"] {
+        let second = opened_after_an_ended(&mut host, terms, mode);
+        let copy = host.fork(second, 1).expect("fork")[0];
+        Host::hold_accel_replies(false);
+        pass(&mut host);
+        go(&mut host, second);
+        go(&mut host, copy);
+        host.run(|_| false);
+        assert_eq!(ended(&host, second), (Ending::Exit(0), expected.clone()));
+        let after = expected.strip_prefix("open\n").expect("open first");
+        assert_eq!(ended(&host, copy), (Ending::Exit(0), after.into()));
+    }
+    assert!(host.tree().is_empty());
+}
+
+/// The snapshot of a cell whose session sent no turn yet holds nothing of
+/// the ended session of another domain that had its end number; resumed,
+/// the cell reads what a cell alone reads.
+fn a_session_not_used_yet_is_saved_empty() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let expected = opened_alone(&mut host, terms);
+    let second = opened_after_an_ended(&mut host, terms, b"resume");
+    Host::hold_accel_replies(false);
+    pass(&mut host);
+    let snapshot = host.suspend(second).expect("suspend");
+    let kept: Vec<usize> = snapshot
+        .handles()
+        .sessions
+        .iter()
+        .map(|s| s.tokens.len())
+        .collect();
+    assert!(kept.is_empty(), "sessions of {kept:?} tokens saved");
+    let resumed = host
+        .resume(snapshot, Resume::Lazy, true, false)
+        .expect("resume");
+    go(&mut host, resumed);
+    host.run(|_| false);
+    let after = expected.strip_prefix("open\n").expect("open first");
+    assert_eq!(ended(&host, resumed), (Ending::Exit(0), after.into()));
     assert!(host.tree().is_empty());
 }
 
