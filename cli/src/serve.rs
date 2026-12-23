@@ -72,6 +72,11 @@ pub fn serve(dir: &Dir, up: &Up) -> Result<(), String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let mut audit = Log::open(&crate::audit::dir(&dir.0), boot)?;
+    // What the kernel recorded while the host waited for its hello and for
+    // its reply, refused connections to its vsock among them.
+    for record in std::mem::take(&mut vm.audit) {
+        audit.append(&record)?;
+    }
     let _ = writeln!(console, "[rhizo] control frames over {}", vm.channel);
     if up.pin {
         let cpus = crate::pin::pin(vm.pid(), up.cpus as usize)?; // dropping the VM ends it
