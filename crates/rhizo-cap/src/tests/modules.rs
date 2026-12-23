@@ -451,7 +451,7 @@ fn module_children_carve_from_the_module_budget() {
         Err(Error::Budget),
         "four modules at once"
     );
-    t.end(2, &mut || 100).unwrap();
+    t.end(2, 0, &mut || 100).unwrap();
     assert_eq!(t.modules_left(1).unwrap().memory, 384 * MIB);
     t.add_module(7, 1, module(1), Actor::Cell(1)).unwrap();
     // A module child's own limits change within what is left.
@@ -521,16 +521,17 @@ fn module_children_stay_with_their_agent() {
     }
     let mut fresh = || 100;
     assert_eq!(
-        t.reparent(3, 2, Actor::Cell(1), &no_use, &mut fresh),
+        t.reparent(3, 2, Actor::Cell(1), &no_use, 0, &mut fresh),
         Err(Error::Denied)
     );
     assert_eq!(
-        t.reparent(4, HOST, Actor::Cell(1), &no_use, &mut fresh),
+        t.reparent(4, HOST, Actor::Cell(1), &no_use, 0, &mut fresh),
         Err(Error::Denied)
     );
-    t.reparent(4, 1, Actor::Cell(1), &no_use, &mut fresh)
+    t.reparent(4, 1, Actor::Cell(1), &no_use, 0, &mut fresh)
         .unwrap();
-    t.reparent(3, 2, Actor::Host, &no_use, &mut fresh).unwrap();
+    t.reparent(3, 2, Actor::Host, &no_use, 0, &mut fresh)
+        .unwrap();
     assert!(!t.get(3).unwrap().is_module());
     assert_eq!(t.modules_left(1).unwrap().memory, 768 * MIB);
     assert_eq!(t.check(), Ok(()));

@@ -930,6 +930,26 @@ impl Host {
         taken
     }
 
+    /// Cell `id` moved in the tree: its add waiting for the parent it had
+    /// is refused (`ECANCELED`, design D6 of `bound-promotion`), and may be
+    /// asked again.
+    pub(super) fn adds_moved(&mut self, id: u32) {
+        if self.approvals.is_none() {
+            return;
+        }
+        let parent = self.tree.get().get(id).map_or(HOST, |n| n.parent());
+        while let Some(p) =
+            self.take_pending(|p| p.cell == id && p.approver != HOST && p.approver != parent)
+        {
+            audit(
+                Kind::Refused,
+                &p,
+                "cancelled: its requester left its parent",
+            );
+            reply(&p, Err(ECANCELED));
+        }
+    }
+
     /// Cell `id` ended or was suspended: its waiting add is refused
     /// (`ECANCELED`), and so are those it was to approve, whose channel
     /// goes; its lockfile is dropped.

@@ -523,7 +523,7 @@ fn ancestors_do_not_count() {
     g.check(&t, &ch).unwrap();
     // Moved out from under them, the grandchild would be a proxy.
     let fresh = &mut || 77;
-    t.reparent(3, HOST, Actor::Host, &none, fresh).unwrap();
+    t.reparent(3, HOST, Actor::Host, &none, 0, fresh).unwrap();
     assert_eq!(g.admits(&t, &[3]), Err(Error::Denied));
 }
 
@@ -574,7 +574,7 @@ fn a_cell_that_ends_takes_its_handles() {
         )
         .unwrap();
     let mut out = Vec::new();
-    t.end(2, &mut || 50).unwrap();
+    t.end(2, 0, &mut || 50).unwrap();
     g.cell_gone(2, &mut collect(&mut out));
     out.sort_unstable();
     let mut want = vec![on2, passed, held, kept];
@@ -932,7 +932,7 @@ fn apply(w: &mut World, op: &Op) -> Result<Vec<u32>, Error> {
             if id == 1 {
                 return Err(Error::Denied);
             }
-            let ended = tree.end(id, &mut || 999)?;
+            let ended = tree.end(id, 0, &mut || 999)?;
             for gone in ended.gone.iter().chain([&id]) {
                 grants.cell_gone(*gone, &mut |_, _| {});
             }
@@ -945,7 +945,7 @@ fn apply(w: &mut World, op: &Op) -> Result<Vec<u32>, Error> {
             tree.add_copies(source, &[copy], &none, &mut |_, _, _| {})?;
             let r = grants.inherit(tree, source, &[copy]);
             if r.is_err() {
-                tree.end(copy, &mut || 999).unwrap();
+                tree.end(copy, 0, &mut || 999).unwrap();
             }
             r.map(|_| vec![])
         }
@@ -1472,7 +1472,7 @@ proptest! {
                 ),
             };
             let mut moved = w.tree.clone();
-            if moved.reparent(id, to, Actor::Host, &none, &mut || 999).is_err() {
+            if moved.reparent(id, to, Actor::Host, &none, 0, &mut || 999).is_err() {
                 continue;
             }
             let sub = moved.subtree(id).unwrap();
@@ -1515,13 +1515,13 @@ proptest! {
                 let before = w.tree.clone();
                 let mut t = w.tree.clone();
                 let planned = match narrow {
-                    false => t.plan_reparent(id, to, Actor::Host, &none, &mut || 999),
+                    false => t.plan_reparent(id, to, Actor::Host, &none, 0, &mut || 999),
                     true => t.plan_egress(id, Egress::None, ceiling.clone(), Actor::Host),
                 };
                 prop_assert_eq!(&t, &before, "planning changes nothing");
                 let mut made = before.clone();
                 let done = match narrow {
-                    false => made.reparent(id, to, Actor::Host, &none, &mut || 999),
+                    false => made.reparent(id, to, Actor::Host, &none, 0, &mut || 999),
                     true => made.set_egress(id, Egress::None, ceiling.clone(), Actor::Host),
                 };
                 let change = match planned {

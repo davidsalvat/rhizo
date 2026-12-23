@@ -106,6 +106,10 @@ from its parent's budget when it is created, and come back when it ends.
   to the busy ones.
 - **A CPU cap** (`--cpu-max 1.5`) bounds a whole subtree's rate. A child's
   cap is at most its parent's.
+- **A cap or a deadline on an inner cell binds that cell and what it
+  starts, not the cells above it:** they can move its children out or run
+  the same program themselves. To bind a whole agent, put it on the root of
+  its domain.
 - **Cost:** none with one domain per CPU; a pick among domains otherwise,
   measured (`cell.switch_ns`, `sched.domain_share_pct`). A tree without
   caps pays nothing for them.
