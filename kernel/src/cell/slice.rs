@@ -202,6 +202,9 @@ pub(super) fn run_slice(
                 user::enter_user(live.cell.root, live.tag, flush, live.cell.regs_mut())
             };
             live.clean |= flushed_on(cpu);
+            // The page touched is still in the snapshot, without memory to
+            // restore it: nothing else is mapped there.
+            let mut short = false;
             match trap {
                 Trap::Syscall => {
                     let (outcome, shrank) = syscall(&mut live, pt, fp_mine, None);
@@ -272,7 +275,9 @@ pub(super) fn run_slice(
                     if fault.missing_page().is_some_and(|addr| {
                         live.demand.lazy.as_mut().is_some_and(|l| {
                             let _p = cost::scope(Part::Fault);
-                            l.page_in(&pt, &live.frames, addr)
+                            let paged = l.page_in(&pt, &live.frames, addr);
+                            short = matches!(paged, Paged::NoMemory(_));
+                            paged == Paged::Done
                         })
                     }) =>
                 {
@@ -283,12 +288,13 @@ pub(super) fn run_slice(
                     continue;
                 }
                 Trap::Fault(fault)
-                    if fault.missing_page().is_some_and(|addr| {
-                        sharing(live.shares, || {
-                            let frames = &mut cell_frames(&live.frames);
-                            grow_stack(&pt, &mut CellTlb::new(None), frames, addr)
-                        })
-                    }) =>
+                    if !short
+                        && fault.missing_page().is_some_and(|addr| {
+                            sharing(live.shares, || {
+                                let frames = &mut cell_frames(&live.frames);
+                                grow_stack(&pt, &mut CellTlb::new(None), frames, addr)
+                            })
+                        }) =>
                 {
                     live.clean = flushed_by_kernel_on(cpu);
                     continue;
@@ -317,7 +323,7 @@ pub(super) fn run_slice(
                     continue;
                 }
                 Trap::Fault(fault) => {
-                    if wx_fault(&mut live, &pt, cpu, &fault) {
+                    if !short && wx_fault(&mut live, &pt, cpu, &fault) {
                         continue;
                     }
                     if live.cell.signals.is_some() && signals::fault(&mut live, None, key, &fault) {

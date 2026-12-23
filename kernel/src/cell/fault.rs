@@ -57,18 +57,20 @@ impl Pager<Format, DirectMap> for CellPager<'_, '_> {
         _: &mut DirectMap,
         addr: u64,
         write: bool,
-    ) -> bool {
-        if self
-            .0
-            .lazy
-            .as_mut()
-            .is_some_and(|lazy| lazy.page_in(pt, self.2, addr))
-        {
-            return true;
+    ) -> Paged {
+        if let Some(lazy) = &mut self.0.lazy {
+            let paged = lazy.page_in(pt, self.2, addr);
+            if paged != Paged::Nothing {
+                return paged;
+            }
         }
-        (write && resolve_write(pt, self.1, self.2, addr))
+        match (write && resolve_write(pt, self.1, self.2, addr))
             || grow_stack(pt, self.1, &mut cell_frames(self.2), addr)
             || wx_page_in(&self.0.wx, self.1, self.2, pt, addr, write)
+        {
+            true => Paged::Done,
+            false => Paged::Nothing,
+        }
     }
 
     fn discard(&mut self, addr: u64, len: u64) {

@@ -12,6 +12,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(suspend_returns_all_memory),
     ktest_case!(lazy_resume_restores_only_touched_pages),
     ktest_case!(a_fork_short_of_frames_loses_no_page),
+    ktest_case!(a_page_short_of_frames_is_restored_later),
     ktest_case!(suspended_cells_hold_no_kernel_resources),
     ktest_case!(a_suspended_fork_refers_to_its_template),
     ktest_case!(snapshot_of_another_architecture_is_rejected),
@@ -214,6 +215,55 @@ fn a_fork_short_of_frames_loses_no_page() {
     assert!(left > 0 && left <= pages, "{left} of {pages} pages pending");
     host.run(|_| false);
     assert_eq!(ended(&host, id), (Ending::Exit(0), "checked\n".into()));
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame back");
+}
+
+/// A cell resumed lazily asks for permissions of 2 MiB still in its file
+/// while there is memory for a part of them only: refused, and once there is
+/// memory the same call succeeds and every page holds what it did. The part
+/// restored stayed, so the page could not come back, and the second call
+/// mapped zeros over the rest.
+fn a_page_short_of_frames_is_restored_later() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let id = spawn(&mut host, "ballast", &[b"protect"]);
+    while host.output(id) != Some(b"filled\n") {
+        host.step();
+    }
+    let snapshot = from_file(&host.suspend(id).expect("live"));
+    let id = host
+        .resume(snapshot, Resume::Lazy, true, false)
+        .expect("resume");
+    let until = |host: &mut Host, line: &[u8]| {
+        while !host.output(id).is_some_and(|o| o.ends_with(line)) {
+            assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
+            host.step();
+        }
+    };
+    until(&mut host, b"ok\n");
+    // The frames taken are listed in themselves; 1 MiB is given back.
+    let mut taken = u64::MAX;
+    while let Some(frame) = memory::alloc_for_cell(1) {
+        DirectMap.write_u64(frame, taken);
+        taken = frame;
+    }
+    let mut give = |n: usize| {
+        for _ in 0..n {
+            if taken == u64::MAX {
+                break;
+            }
+            let next = DirectMap.read_u64(taken);
+            memory::with_frames(|f| f.free_contiguous(taken, 1));
+            taken = next;
+        }
+    };
+    give(256);
+    until(&mut host, b"ok\nshort\n");
+    give(usize::MAX);
+    host.run(|_| false);
+    let out = "ok\nshort\nok\nchecked\n";
+    assert_eq!(ended(&host, id), (Ending::Exit(0), out.into()));
     drop(host);
     assert_eq!(memory_balance(), before, "every frame back");
 }

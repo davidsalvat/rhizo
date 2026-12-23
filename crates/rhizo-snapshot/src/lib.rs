@@ -1596,8 +1596,9 @@ impl Snapshot {
     /// write of the restored cell reaches the other holder. Any other page
     /// goes into a fresh frame holding its contents (as does a shared one
     /// whose count is full). A 2 MiB page comes back as 512 pages of 4 KiB
-    /// when no 2 MiB run of frames is free (as when it was first mapped).
-    /// A page is restored once.
+    /// when no 2 MiB run of frames is free (as when it was first mapped),
+    /// all of them or none: a part left mapped would keep the rest out for
+    /// good. A page is restored once.
     pub fn restore_page<F: EntryFormat>(
         &mut self,
         index: usize,
@@ -1663,28 +1664,22 @@ impl Snapshot {
             PageSize::Large => frames.alloc_large(),
             _ => None,
         };
-        let pieces = match large {
-            Some(phys) => alloc::vec![(0, phys, page.size)],
-            None => (0..page.size.bytes())
-                .step_by(FRAME_SIZE as usize)
-                .map(|at| (at, 0, PageSize::Small))
-                .collect(),
-        };
-        for (at, phys, size) in pieces {
-            let phys = match size {
-                PageSize::Small => frames.alloc().ok_or(MapError::OutOfFrames)?,
-                _ => phys,
-            };
-            let n = size.bytes();
-            match page.data {
-                Data::Bytes(data) => mem.write_pages(phys, &data[at as usize..(at + n) as usize]),
-                Data::Frame(from) => mem.copy(from + at, phys, n),
-            }
-            let virt = page.virt + at;
-            pt.map(mem, &mut || frames.alloc(), virt, phys, size, flags)
-                .inspect_err(|_| frames.free(phys, size))?;
+        if large.is_none() && page.size == PageSize::Large {
+            return restore_in_small_pages(&page, flags, pt, mem, frames);
         }
-        Ok(())
+        let phys = large
+            .or_else(|| frames.alloc())
+            .ok_or(MapError::OutOfFrames)?;
+        copy_in(&page, 0, page.size, phys, mem);
+        pt.map(
+            mem,
+            &mut || frames.alloc(),
+            page.virt,
+            phys,
+            page.size,
+            flags,
+        )
+        .inspect_err(|_| frames.free(phys, page.size))
     }
 
     /// The identifier of the cell this snapshot was taken from in this
@@ -1732,6 +1727,50 @@ impl Snapshot {
             ran: true,
         }
     }
+}
+
+/// Copies the `size` of contents of `page` from its byte `at` on to `phys`.
+fn copy_in(page: &Page, at: u64, size: PageSize, phys: u64, mem: &mut impl PhysicalMemory) {
+    let n = size.bytes();
+    match page.data {
+        Data::Bytes(data) => mem.write_pages(phys, &data[at as usize..(at + n) as usize]),
+        Data::Frame(from) => mem.copy(from + at, phys, n),
+    }
+}
+
+/// Restores the 2 MiB `page` as 4 KiB pages, for want of a 2 MiB run. It
+/// has every frame before it maps one, and the first one mapped brings the
+/// only tables needed, so nothing is mapped if memory runs out.
+#[cold]
+#[inline(never)]
+fn restore_in_small_pages<F: EntryFormat>(
+    page: &Page,
+    flags: PageFlags,
+    pt: &PageTable<F>,
+    mem: &mut impl PhysicalMemory,
+    frames: &mut impl Frames,
+) -> Result<(), MapError> {
+    let count = (page.size.bytes() / FRAME_SIZE) as usize;
+    let mut got = Vec::new();
+    got.try_reserve_exact(count)
+        .map_err(|_| MapError::OutOfFrames)?;
+    got.extend(core::iter::from_fn(|| frames.alloc()).take(count));
+    let mut mapped = 0;
+    let mut result = match got.len() == count {
+        true => Ok(()),
+        false => Err(MapError::OutOfFrames),
+    };
+    while result.is_ok() && mapped < count {
+        let (at, phys) = (mapped as u64 * FRAME_SIZE, got[mapped]);
+        copy_in(page, at, PageSize::Small, phys, mem);
+        let table = &mut || frames.alloc();
+        result = pt.map(mem, table, page.virt + at, phys, PageSize::Small, flags);
+        mapped += usize::from(result.is_ok());
+    }
+    for &phys in &got[mapped..] {
+        frames.free(phys, PageSize::Small);
+    }
+    result
 }
 
 /// A cell's tree limits from its quotas (no limit on descendants).

@@ -666,6 +666,48 @@ fn a_large_page_comes_back_in_small_pages_without_a_large_frame() {
     assert_eq!(&buf, b"big page");
 }
 
+/// With frames for a part of a 2 MiB page, none of it is mapped and every
+/// frame goes back, so it comes back whole once there are enough.
+#[test]
+fn a_large_page_without_enough_frames_is_restored_later() {
+    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(4096));
+    let original = cell::<Aarch64>(&mut mem, &mut frames);
+    let taken = Snapshot::capture::<Aarch64>(
+        Machine::Aarch64,
+        &original,
+        &[],
+        &WxRanges::default(),
+        &Fs::new(),
+        &[],
+        &Handles::default(),
+        0,
+        &mut mem,
+        &mut frames,
+        unshared,
+        false,
+    );
+    let mut snap =
+        Snapshot::from_bytes(taken.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
+    let mut frames = Fragmented(frames);
+    let pt = PageTable::<Aarch64>::new(&mut mem, &mut || frames.alloc()).unwrap();
+    let before = frames.0.outstanding();
+    // From none of its 512 frames and 3 tables to all but one.
+    for room in [0, 1, 100, 512, 514] {
+        frames.0.limit = before + room;
+        let restored = snap.restore_page(2, &pt, &mut mem, &mut frames);
+        assert_eq!(restored, Err(MapError::OutOfFrames), "{room} frames");
+        assert!(frames.0.outstanding() <= before + 2, "only tables stay");
+        for at in (0x4000_0000_0000u64..).step_by(0x1000).take(512) {
+            assert!(pt.translate(&mem, at).is_none(), "{room} frames: {at:#x}");
+        }
+    }
+    frames.0.limit = 4096;
+    snap.restore_page(2, &pt, &mut mem, &mut frames).unwrap();
+    let mut buf = [0u8; 8];
+    rhizo_cell::memory::copy_from(&pt, &mem, 0x4000_001f_fff8, &mut buf).unwrap();
+    assert_eq!(&buf, b"big page");
+}
+
 #[test]
 fn restore_failure_returns_the_frame() {
     let mut snap = Snapshot::from_bytes(sample(), Machine::Aarch64, crc32c).unwrap();

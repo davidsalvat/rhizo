@@ -304,19 +304,23 @@ impl GangCell {
         let live = &mut *self.live;
         let pt = PageTable::<Format>::from_root(gang.root);
         if let Some(addr) = fault.missing_page() {
-            if live.demand.lazy.as_mut().is_some_and(|l| {
+            let paged = live.demand.lazy.as_mut().map_or(Paged::Nothing, |l| {
                 let _p = cost::scope(Part::Fault);
                 l.page_in(&pt, &live.frames, addr)
-            }) {
+            });
+            if paged == Paged::Done {
                 if live.demand.lazy.as_ref().is_some_and(|l| l.left == 0) {
                     live.demand.lazy = None;
                 }
                 return After::Resume;
             }
             let mut tlb = CellTlb::new(Some((gang, cpu)));
-            if sharing(live.shares, || {
-                grow_stack(&pt, &mut tlb, &mut cell_frames(&live.frames), addr)
-            }) || back_wx(live, &pt, &mut tlb, addr)
+            // A page still in the snapshot, without memory to restore it,
+            // has nothing else mapped there.
+            if paged == Paged::Nothing
+                && (sharing(live.shares, || {
+                    grow_stack(&pt, &mut tlb, &mut cell_frames(&live.frames), addr)
+                }) || back_wx(live, &pt, &mut tlb, addr))
             {
                 return After::Resume;
             }

@@ -151,7 +151,7 @@ impl Lazy {
 
     /// Restores the page containing `addr` if it is still pending.
     #[inline]
-    pub(super) fn page_in(&mut self, pt: &PageTable<Format>, meter: &Meter, addr: u64) -> bool {
+    pub(super) fn page_in(&mut self, pt: &PageTable<Format>, meter: &Meter, addr: u64) -> Paged {
         match meter.limit() < Quota::NONE.frames() {
             false => self.restore(pt, &mut cell_frames(meter), addr),
             true => self.restore_counted(pt, meter, addr),
@@ -162,7 +162,7 @@ impl Lazy {
     /// counts the page already.
     #[cold]
     #[inline(never)]
-    fn restore_counted(&mut self, pt: &PageTable<Format>, meter: &Meter, addr: u64) -> bool {
+    fn restore_counted(&mut self, pt: &PageTable<Format>, meter: &Meter, addr: u64) -> Paged {
         let done = meter.restoring(|| self.restore(pt, &mut cell_frames(meter), addr));
         if self.left == 0 {
             meter.expect(0);
@@ -170,16 +170,16 @@ impl Lazy {
         done
     }
 
-    fn restore(&mut self, pt: &PageTable<Format>, frames: &mut impl Frames, addr: u64) -> bool {
+    fn restore(&mut self, pt: &PageTable<Format>, frames: &mut impl Frames, addr: u64) -> Paged {
         let Some(i) = self.snapshot.find(addr).filter(|&i| self.pending[i]) else {
-            return false;
+            return Paged::Nothing;
         };
         if self
             .snapshot
             .restore_page(i, pt, &mut DirectMap, frames)
             .is_err()
         {
-            return false;
+            return Paged::NoMemory(self.snapshot.page(i).size);
         }
         let page = self.snapshot.page(i);
         // A 2 MiB page may have come back as 4 KiB pages: each its own.
@@ -193,7 +193,7 @@ impl Lazy {
         }
         self.pending[i] = false;
         self.left -= 1;
-        true
+        Paged::Done
     }
 
     /// Frames the pages still pending take as they are restored: theirs,
@@ -261,7 +261,7 @@ impl Lazy {
         for i in 0..self.pending.len() {
             if self.pending[i] {
                 let virt = self.snapshot.page(i).virt;
-                self.page_in(pt, meter, virt);
+                let _ = self.page_in(pt, meter, virt);
             }
         }
         self.left == 0
