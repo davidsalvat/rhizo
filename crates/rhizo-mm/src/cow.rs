@@ -653,10 +653,14 @@ impl<F: EntryFormat> PageTable<F> {
             frames.free_copied(page, size);
         } else if level == 0 {
             mem.write_u64(slot, writable);
-            if clean {
+            // The entry's own bit, not `clean`: a clean write-or-execute
+            // page never splits, and counting in a table that splits none
+            // changes nothing.
+            if F::is_clean(entry) {
                 count_clean::<F>(mem, frames, tlb, above, virt);
             }
-        } else if !(clean
+        } else if !(F::is_clean(entry)
+            && !flags.contains(PageFlags::WRITE_OR_EXEC)
             && size == PageSize::Large
             && split_clean::<F>(mem, frames, tlb, slot, writable, virt))
         {
