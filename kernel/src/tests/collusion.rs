@@ -364,15 +364,18 @@ fn copies_leave_the_reserved_cells() {
 fn tree_changes_with_no_memory_left() {
     // The kernel's tables (grants, sockets, shares) keep the room they
     // grew to: a first round grows them, the second must give back all.
-    changes_with_no_memory_left(false);
+    // The first is short of memory too: the heap's large blocks may then
+    // take the heap window for the first time, and freeing them frees the
+    // window's tables its `init` left (two frames), once.
+    changes_with_no_memory_left();
     let before = memory_balance();
-    changes_with_no_memory_left(true);
+    changes_with_no_memory_left();
     assert_eq!(memory_balance(), before, "every frame came back");
 }
 
 /// [`tree_changes_with_no_memory_left`]'s round, with no memory left for
-/// the first try if `short`.
-fn changes_with_no_memory_left(short: bool) {
+/// the first try.
+fn changes_with_no_memory_left() {
     let mut host = Host::new();
     let top = spawn(&mut host, "idle", &[]);
     assert!(host.set_limits(top, reserved(16, 16), 4));
@@ -386,16 +389,14 @@ fn changes_with_no_memory_left(short: bool) {
     host.grant(Actor::Host, a, b, Rights::OBSERVE, b"b")
         .expect("granted");
     let by = Actor::Cell(top);
-    if short {
-        let tree = host.tree().clone();
-        let (moved, narrowed) = short_of_memory(|| {
-            let moved = host.reparent(b, a, by);
-            (moved, host.set_policy(a, Egress::None, Egress::None, by))
-        });
-        assert_eq!(moved, Err(TreeError::NoMemory), "the move");
-        assert_eq!(narrowed, Err(TreeError::NoMemory), "the narrowing");
-        assert!(*host.tree() == tree, "refusals change nothing");
-    }
+    let tree = host.tree().clone();
+    let (moved, narrowed) = short_of_memory(|| {
+        let moved = host.reparent(b, a, by);
+        (moved, host.set_policy(a, Egress::None, Egress::None, by))
+    });
+    assert_eq!(moved, Err(TreeError::NoMemory), "the move");
+    assert_eq!(narrowed, Err(TreeError::NoMemory), "the narrowing");
+    assert!(*host.tree() == tree, "refusals change nothing");
     host.reparent(b, a, by).expect("moved");
     host.set_policy(a, Egress::None, Egress::None, by)
         .expect("narrowed");
