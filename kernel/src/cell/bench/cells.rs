@@ -543,47 +543,90 @@ pub(super) fn save_diff() -> [u64; 3] {
     [samples[samples.len() / 2], bytes, track_fault()]
 }
 
-/// What a cell's first write to a clean page costs (`cell.track_fault`):
-/// `ballast first` with 1 MiB, suspended once it filled it and resumed
-/// eagerly, run until it wrote its first page, after a tracked save and
-/// after none; the difference of the medians over 7 rounds of each. Its
-/// trap is counted with the fault, as a cell pays both.
+/// What a cell's first write to a clean page costs (`cell.track_fault`).
+/// `ballast` with 1 MiB is suspended once it filled it, resumed eagerly
+/// and run until it checked its pages, after a tracked save and after a
+/// plain suspend: writing every page (`write`) and only the first
+/// (`first`). After a tracked save its stack and data pages are clean
+/// too, so each tracked run takes their faults as well; the difference
+/// between the two modes' extra costs leaves the faults of the 255 pages
+/// `write` writes beyond `first`, with no other work of the cell. Medians
+/// over 7 rounds. Its trap is counted with the fault, as a cell pays both.
 fn track_fault() -> u64 {
     const ROUNDS: usize = 7;
-    let crc = crate::arch::mem::crc32c;
-    let image = test_image("ballast");
+    const PAGES: u64 = 256;
     let mut host = Host::new();
-    let mut samples = [Vec::with_capacity(ROUNDS), Vec::with_capacity(ROUNDS)];
-    for _ in 0..ROUNDS {
-        for (tracked, out) in samples.iter_mut().enumerate() {
-            let id = host
-                .spawn(image, &[b"ballast", b"first", b"1"], true, false)
-                .expect("spawn ballast");
-            while host.output(id) != Some(b"filled\n") {
-                host.step();
+    let mut extra = |mode: &[u8]| {
+        let mut samples = [Vec::with_capacity(ROUNDS), Vec::with_capacity(ROUNDS)];
+        for _ in 0..ROUNDS {
+            for (tracked, out) in samples.iter_mut().enumerate() {
+                out.push(ballast_after_resume(&mut host, mode, tracked == 1));
             }
-            let mut snapshot = host.suspend(id).expect("suspend");
-            if tracked == 1 {
-                drop(snapshot.export_tracked(&DirectMap, crc, Some(1), None));
-            }
-            let id = host
-                .resume(snapshot, Resume::Eager, true, false)
-                .unwrap_or_else(|_| panic!("resume"));
-            let t0 = bench_clock();
-            while host.output(id) != Some(b"checked\n") {
-                host.step();
-            }
-            out.push(bench_ns(bench_clock() - t0).unwrap_or(0));
-            host.run(|h| h.finished(id).is_some());
-            assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
-            host.finished.clear();
         }
+        let [plain, tracked] = samples.map(|mut s| {
+            s.sort_unstable();
+            s[ROUNDS / 2]
+        });
+        assert!(
+            tracked > plain,
+            "clean pages cost nothing: {tracked} <= {plain}"
+        );
+        tracked - plain
+    };
+    let (every, first) = (extra(b"write"), extra(b"first"));
+    assert!(every > first, "{every} <= {first}");
+    (every - first) / (PAGES - 1)
+}
+
+/// The time `ballast <mode> 1`, suspended once it filled its memory (and
+/// saved with tracking if `tracked`) and resumed eagerly, takes to check
+/// its pages.
+fn ballast_after_resume(host: &mut Host, mode: &[u8], tracked: bool) -> u64 {
+    let crc = crate::arch::mem::crc32c;
+    let id = host
+        .spawn(
+            test_image("ballast"),
+            &[b"ballast", mode, b"1"],
+            true,
+            false,
+        )
+        .expect("spawn ballast");
+    while host.output(id) != Some(b"filled\n") {
+        host.step();
     }
-    let [plain, tracked] = samples.map(|mut s| {
-        s.sort_unstable();
-        s[ROUNDS / 2]
-    });
-    tracked.saturating_sub(plain)
+    let mut snapshot = host.suspend(id).expect("suspend");
+    if tracked {
+        drop(snapshot.export_tracked(&DirectMap, crc, Some(1), None));
+    }
+    let clean = |s: &Snapshot| (0..s.pages()).filter(|&i| s.clean(i)).count();
+    let before = clean(&snapshot);
+    let id = host
+        .resume(snapshot, Resume::Eager, true, false)
+        .unwrap_or_else(|_| panic!("resume"));
+    let t0 = bench_clock();
+    while host.output(id) != Some(b"checked\n") {
+        host.step();
+    }
+    let ns = bench_ns(bench_clock() - t0).unwrap_or(0);
+    // DIAG: clean pages written, once.
+    let snapshot = host.suspend(id).expect("suspend");
+    let after = clean(&snapshot);
+    {
+        use core::fmt::Write;
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole),
+            "rhizo-diag-clean mode={} tracked={tracked} faults={}",
+            core::str::from_utf8(mode).unwrap_or("?"),
+            before - after
+        );
+    }
+    let id = host
+        .resume(snapshot, Resume::Eager, true, false)
+        .unwrap_or_else(|_| panic!("resume"));
+    host.run(|h| h.finished(id).is_some());
+    assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
+    host.finished.clear();
+    ns
 }
 
 /// Spawns and runs the hello cell 101 times: robust spawn and spawn-to-end
