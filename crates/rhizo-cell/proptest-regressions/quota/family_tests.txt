@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 19b72005c74737ede2e18f35953585d5c28ebfb7d701c9817728d058b0157859 # shrinks to ops = [(0, Root(0)), (13690722603044146832, Fork(0)), (7934943215425179137, Fork(969)), (6966439924509387628, Fork(39)), (1385574866359077473, Write(19))], no_split = false
+cc 19b72005c74737ede2e18f35953585d5c28ebfb7d701c9817728d058b0157859 # shrinks to ops = [(0, Root(0)), (13690722603044146832, Fork(0)), (7934943215425179137, Fork(969)), (6966439924509387628, Fork(39)), (1385574866359077473, Write(19))], no_split = false

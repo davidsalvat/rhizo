@@ -260,6 +260,22 @@ impl Tlb for CpuTlb {
             );
         }
     }
+
+    /// One barrier before and one after the `count` invalidations, not
+    /// one each: the last `dsb ish` waits for all of them.
+    fn flush_pages(&mut self, virt: u64, count: u64) {
+        // SAFETY: as `flush_page`: invalidations only drop cached entries,
+        // ordered after the table writes by the first barrier and complete
+        // on every core at the last.
+        unsafe { asm!("dsb ishst", options(nostack)) };
+        for i in 0..count {
+            let page = ((virt >> 12) + i) & 0xfff_ffff_ffff;
+            // SAFETY: as above.
+            unsafe { asm!("tlbi vaae1is, {page}", page = in(reg) page, options(nostack)) };
+        }
+        // SAFETY: as above.
+        unsafe { asm!("dsb ish", "isb", options(nostack)) };
+    }
 }
 
 /// Drops every EL1 translation and walk-cache entry on every core (inner

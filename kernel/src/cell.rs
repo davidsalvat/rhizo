@@ -91,6 +91,8 @@ pub use bench::*;
 #[cfg(feature = "control")]
 pub use budgets::deadline_due;
 use cpu::seen;
+#[cfg(feature = "ktest")]
+pub use fault::meter_balances_through_splits;
 use fault::*;
 pub use files::*;
 use fp::*;

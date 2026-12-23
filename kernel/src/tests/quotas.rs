@@ -14,7 +14,17 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(file_holes_count),
     ktest_case!(copies_of_file_pages_count),
     ktest_case!(copies_of_file_pages_unmapped_credit_what_they_took),
+    ktest_case!(the_meter_counts_split_and_joined_pages),
 ];
+
+/// Design D1 of `smaller-diffs`: the meter of a cell with a limit counts
+/// what its tables hold through splits, joins, copies and promotions, and
+/// at its limit a clean 2 MiB page is written whole.
+fn the_meter_counts_split_and_joined_pages() {
+    let before = memory::free_bytes();
+    crate::cell::meter_balances_through_splits();
+    assert_eq!(memory::free_bytes(), before, "every frame returned");
+}
 
 /// Memory a hostile cell with an 8 MiB quota (`memory`) may take beyond
 /// it: its page tables' tail and what the kernel keeps for it in records.

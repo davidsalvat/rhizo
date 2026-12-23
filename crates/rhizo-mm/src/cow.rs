@@ -131,6 +131,23 @@ pub trait Frames {
         let _ = of;
         self.free(copy, PageSize::Small);
     }
+    /// A page table that takes the place of the 2 MiB page at `page`, to
+    /// map it by its 4 KiB frames: counted as part of the page where a 2
+    /// MiB page counts its table already (a family's), else as a frame
+    /// of its own. A table still splitting a page goes back as any other,
+    /// with [`free`](Self::free) (`promote`, a teardown); one that splits
+    /// none any more, with [`free_table`](Self::free_table). The default is [`alloc_copy`](Self::alloc_copy), through
+    /// the implementor's own: a wrapper that does not override it counts
+    /// the table as its copies, never as what it wraps would.
+    fn alloc_table(&mut self, page: u64) -> Option<u64> {
+        self.alloc_copy(page, PageSize::Small)
+    }
+    /// Gives back a table from [`alloc_table`](Self::alloc_table) that
+    /// split `page` and no longer does. The default is
+    /// [`undo_copy`](Self::undo_copy), as above.
+    fn free_table(&mut self, page: u64, table: u64) {
+        self.undo_copy(page, table);
+    }
     /// Counts the page at `phys`, whose reference the caller takes over
     /// from a holder these frames never counted (a snapshot giving a frame
     /// back to the cell it was taken from, change `incremental-suspend`),
@@ -919,7 +936,8 @@ fn leaf_bytes<F: EntryFormat>(e: u64, level: u32) -> u64 {
 /// holds it any more. This hierarchy holds one reference per entry from
 /// then on ([`Frames::split`]). The large entry goes
 /// break-before-make, as a copy's does. Returns `false`, changing
-/// nothing, if `frames` cannot count the page so.
+/// nothing, with no table ([`Frames::alloc_table`]) or if `frames`
+/// cannot count the page so: the page is then copied whole.
 fn split_large<F: EntryFormat>(
     mem: &mut impl PhysicalMemory,
     frames: &mut impl Frames,
@@ -930,15 +948,16 @@ fn split_large<F: EntryFormat>(
     virt: u64,
 ) -> Result<bool, MapError> {
     let page = F::address(entry) & !(crate::LARGE_PAGE_SIZE - 1);
-    let mut alloc = || frames.alloc_copy(page, PageSize::Small);
-    let table = alloc().ok_or(MapError::OutOfFrames)?;
-    let Some(copy) = alloc() else {
-        frames.undo_copy(page, table);
+    let Some(table) = frames.alloc_table(page) else {
+        return Ok(false);
+    };
+    let Some(copy) = frames.alloc_copy(page, PageSize::Small) else {
+        frames.free_table(page, table);
         return Err(MapError::OutOfFrames);
     };
     if !frames.split(page) {
         frames.undo_copy(page, copy);
-        frames.undo_copy(page, table);
+        frames.free_table(page, table);
         return Ok(false);
     }
     let written = index(virt, 0);
@@ -972,8 +991,8 @@ fn split_large<F: EntryFormat>(
 /// `smaller-diffs`): a table of 512 entries takes its place, each mapping
 /// one of the page's 4 KiB frames, clean, but the one `virt` lies in, which
 /// maps its frame as `writable` says. Nothing is copied: only that frame is
-/// in the next diff. The table counts against the cell's memory
-/// ([`Frames::alloc`]); the large entry goes break-before-make, as
+/// in the next diff. The table is the page's ([`Frames::alloc_table`]);
+/// the large entry goes break-before-make, as
 /// [`split_large`]'s does. Returns `false`, changing nothing, with no frame
 /// for the table or if `frames` cannot count the page by its frames.
 #[cold]
@@ -987,11 +1006,11 @@ fn split_clean<F: EntryFormat>(
     virt: u64,
 ) -> bool {
     let page = F::address(writable) & !(crate::LARGE_PAGE_SIZE - 1);
-    let Some(table) = frames.alloc() else {
+    let Some(table) = frames.alloc_table(page) else {
         return false;
     };
     if !frames.split(page) {
-        frames.free(table, PageSize::Small);
+        frames.free_table(page, table);
         return false;
     }
     let small = F::leaf(page, PageSize::Small, F::flags(writable));
@@ -1103,7 +1122,7 @@ fn join<F: EntryFormat>(
     mem.write_u64(above, 0);
     tlb.flush_pages(virt & !(crate::LARGE_PAGE_SIZE - 1), ENTRIES);
     mem.write_u64(above, F::leaf(page, PageSize::Large, F::flags(want)));
-    frames.free(table, PageSize::Small);
+    frames.free_table(page, table);
     true
 }
 
