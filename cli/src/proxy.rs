@@ -463,7 +463,8 @@ impl Proxy {
 
     /// Ends the build of `token`: its token dies, what it still asks for
     /// stops, and its summary goes into the audit log. An error if the
-    /// build took longer than it may: its token was dead already.
+    /// build took longer than it may: its token was dead already, perhaps before
+    /// the caller was ready for that.
     pub fn end(&self, token: &str) -> Result<Summary, String> {
         let late;
         let summary = {

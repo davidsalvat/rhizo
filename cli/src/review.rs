@@ -74,9 +74,10 @@ fn read(fs: &mut Fs, path: &[u8]) -> Result<Vec<u8>, String> {
 /// Fails when `sizes` add up to more than a cell's files can hold: only
 /// holes do, and hashing them would take for ever.
 fn bounded(sizes: impl Iterator<Item = u64>) -> Result<(), String> {
-    match sizes.sum::<u64>() > rhizo_fs::DATA_MAX {
-        true => Err("its files are larger than a cell's can be: holes".into()),
-        false => Ok(()),
+    let mut sizes = sizes;
+    match sizes.try_fold(0u64, u64::checked_add) {
+        Some(sum) if sum <= rhizo_fs::DATA_MAX => Ok(()),
+        _ => Err("its files are larger than a cell's can be: holes".into()),
     }
 }
 
@@ -251,10 +252,7 @@ pub fn approve(state: &Path, paths: &Paths, file: &Path, key: Option<&str>) -> R
     std::fs::create_dir_all(&paths.catalogue)
         .map_err(|e| format!("{}: {e}", paths.catalogue.display()))?;
     let to = paths.catalogue.join(name);
-    let tmp = to.with_extension("partial");
-    std::fs::write(&tmp, &bytes)
-        .and_then(|()| std::fs::rename(&tmp, &to))
-        .map_err(|e| format!("{}: {e}", to.display()))?;
+    crate::private::write(&to, &bytes)?;
     let sig_to = crate::module_cmd::sig_path(&to);
     keys::write(&sig_to, &sig, 0o644, false)?;
     let m = ModuleFile::parse(&bytes)?.manifest;
@@ -372,6 +370,9 @@ mod tests {
         fs.truncate(fd, rhizo_fs::DATA_MAX).unwrap();
         assert!(contents(&mut fs).unwrap_err().contains("holes"));
         assert!(tree_digest(&mut fs).unwrap_err().contains("holes"));
+        // Two sizes that add up to nothing in 64 bits.
+        assert!(bounded([1 << 63, 1 << 63].into_iter()).is_err());
+        assert!(bounded([rhizo_fs::DATA_MAX].into_iter()).is_ok());
     }
 
     /// `module approve` reviews and signs what one read gave it: the file may

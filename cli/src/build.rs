@@ -220,7 +220,8 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
         let url = format!("http://{at}/{token}/simple/");
         let started = builders.start(|| start(&mut client, &egress, o, &lock, &url));
         // Its files once it installed, before any code of the packages
-        // runs: it waits for its token to die, so it is suspended first.
+        // runs: it waits for its token to die, so it is suspended first
+        // (`end` below fails if the token died before, of old age).
         // This save holds the token: it is never written, and dropped here.
         let ready = started.and_then(|(id, watch)| {
             until(&mut client, id, watch, Some(&tag), "ready", deadline)?;
@@ -261,10 +262,7 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
     let manifest = manifest(o, &arch, &lock, &tree)?;
     let file = file_name(&o.out, &o.name, &o.version);
     let bytes = ModuleFile::build(&snapshot, &manifest);
-    let tmp = file.with_extension("partial");
-    std::fs::write(&tmp, &bytes)
-        .and_then(|()| std::fs::rename(&tmp, &file))
-        .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    crate::private::write(&file, &bytes)?;
     println!(
         "built {} ({} bytes, tree {tree}, {}), unsigned: review it with `rhizo module review`",
         file.display(),

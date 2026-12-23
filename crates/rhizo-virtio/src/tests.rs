@@ -573,6 +573,37 @@ fn a_descriptor_given_back_twice_is_free_once() {
     assert_eq!(queued, usize::from(QUEUE_SIZE), "one frame per buffer");
 }
 
+/// Change `check-used-buffers`: only a buffer the device holds can come
+/// back. An entry naming none is no frame on the receive queue, and frees
+/// no buffer the device still reads on the transmit queue.
+#[test]
+fn entries_that_name_no_buffer_in_flight_are_passed_over() {
+    let (card, dev) = card(Device::new());
+    let mut card = card.unwrap();
+    assert!(dev.borrow_mut().deliver(b"first"));
+    let mut got = Vec::new();
+    dev.borrow_mut()
+        .give_back(0, QUEUE_SIZE + 5, FRAME_MAX as u32);
+    dev.borrow_mut().give_back(0, u16::MAX, FRAME_MAX as u32);
+    assert!(dev.borrow_mut().deliver(b"second"));
+    while card.recv(&mut |f| got.push(f.to_vec())) {}
+    assert_eq!(got, [&b"first"[..], b"second"]);
+    let q = dev.borrow().queues[1];
+    dev.borrow_mut()
+        .mem
+        .write_bytes(q.used, &USED_F_NO_NOTIFY.to_le_bytes());
+    let queued = (0..=QUEUE_SIZE).take_while(|_| card.send(b"mine")).count();
+    assert_eq!(
+        queued,
+        usize::from(QUEUE_SIZE),
+        "every buffer in the device"
+    );
+    for id in [QUEUE_SIZE, QUEUE_SIZE + 9, u16::MAX] {
+        dev.borrow_mut().give_back(1, id, 0);
+    }
+    assert!(!card.send(b"other"), "no buffer came back");
+}
+
 /// A queue whose notification address lies past the device's registers is
 /// refused at probe: writing there would reach whatever comes next.
 #[test]
