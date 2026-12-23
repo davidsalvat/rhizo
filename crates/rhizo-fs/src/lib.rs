@@ -28,6 +28,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Bound;
 
 pub use codec::Base;
 pub use codec::DecodeError;
@@ -332,9 +333,13 @@ enum Target {
 #[derive(Debug, Clone)]
 struct Desc {
     target: Target,
+    /// Of a directory, the entries read (`.` and `..` included).
     offset: u64,
     flags: u32,
     refs: u32,
+    /// The last name a directory gave, where reading goes on whatever was
+    /// made or removed since; `None` once the offset was moved.
+    last: Option<Vec<u8>>,
 }
 
 /// How to open a file (the architecture-independent part of `open` flags).
@@ -364,6 +369,8 @@ pub struct DirEntry {
     pub ino: u64,
     pub kind: Kind,
     pub name: Vec<u8>,
+    /// The offset after it, to go on from there.
+    pub next: u64,
 }
 
 /// Origin of `lseek`.
@@ -484,6 +491,7 @@ impl Tables {
             offset: 0,
             flags: 2, // O_RDWR
             refs: 3,
+            last: None,
         };
         Self {
             inodes: vec![Some(Arc::new(root))],
@@ -778,6 +786,7 @@ impl Tables {
             offset: 0,
             flags,
             refs: 1,
+            last: None,
         });
         match self.descs.iter().position(Option::is_none) {
             Some(i) => {
@@ -801,6 +810,10 @@ impl Tables {
         flags: OpenFlags,
         access: u32,
     ) -> Result<Fd> {
+        // As on Linux, nothing is made or emptied without a descriptor for it.
+        if (flags.create || flags.truncate) && !self.fds_free(1) {
+            return Err(Error::TooManyFiles);
+        }
         if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
             return self.open_view(mount, base, rest, flags, access);
         }
@@ -1221,7 +1234,9 @@ impl Tables {
             .checked_add(offset)
             .filter(|&o| o >= 0)
             .ok_or(Error::Invalid)?;
-        desc.offset = new as u64;
+        if desc.offset != new as u64 {
+            (desc.offset, desc.last) = (new as u64, None);
+        }
         Ok(new as u64)
     }
 
@@ -1609,25 +1624,39 @@ impl Tables {
         let Node::Dir { entries, parent } = &self.inode(ino).node else {
             return Err(Error::NotDir);
         };
-        let start = desc.offset as usize;
-        let dots = [(b".".to_vec(), ino), (b"..".to_vec(), *parent)];
+        // Names are read in their order from the one after `last`: a name
+        // that stays is given once, whatever else is made or removed.
+        let start = desc.offset;
+        let (skip, from) = match &desc.last {
+            Some(name) => (0, Bound::Excluded(&name[..])),
+            None => ((start as usize).saturating_sub(2), Bound::Unbounded),
+        };
+        let dots = [(&b"."[..], ino), (&b".."[..], *parent)];
+        let named = entries.range::<[u8], _>((from, Bound::Unbounded));
         let all = dots
-            .iter()
-            .cloned()
-            .chain(entries.iter().map(|(n, &i)| (n.clone(), i)));
+            .into_iter()
+            .skip(start as usize)
+            .chain(named.skip(skip).map(|(n, &i)| (&n[..], i)));
         let mut taken = 0;
-        for (name, i) in all.skip(start) {
+        let mut last = None;
+        for (name, i) in all {
             let entry = DirEntry {
                 ino: i as u64 + 1,
                 kind: kind_of(self.inode(i)),
-                name,
+                name: name.to_vec(),
+                next: start + taken as u64 + 1,
             };
             if !emit(&entry) {
                 break;
             }
             taken += 1;
+            last = Some(entry.name);
         }
-        self.desc_mut(fd)?.offset = (start + taken) as u64;
+        if taken > 0 {
+            let desc = self.desc_mut(fd)?;
+            desc.offset = start + taken as u64;
+            desc.last = last.filter(|_| desc.offset > 2);
+        }
         Ok(taken)
     }
 

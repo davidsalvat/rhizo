@@ -1084,6 +1084,12 @@ fn directories_names_and_metadata() {
     assert_eq!(&rec[48 + 19..48 + 21], b"a\0");
     assert_eq!(rec[48 + 18], 8, "DT_REG");
     assert_eq!(w.call(61, &[dir, DATA, 512]).0, 0, "end of directory");
+    // Read in parts, `d_off` goes on from one to the next: `telldir`.
+    assert_eq!(w.call(62 /* lseek */, &[dir, 0, 0]).0, 0);
+    for off in 1..=3u64 {
+        assert_eq!(w.call(61, &[dir, DATA, 24]).0, 24);
+        assert_eq!(w.peek(DATA + 8, 8), off.to_le_bytes(), "d_off");
+    }
     assert_eq!(w.call(61, &[fd, DATA, 512]).0, -20, "ENOTDIR");
     // rename, then rmdir refuses a non-empty directory.
     let b = name(&mut w, "/work/b");

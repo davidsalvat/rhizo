@@ -453,7 +453,17 @@ impl Tables {
             if let Some(i) = index {
                 out.extend_from_slice(&i.to_le_bytes());
             }
-            out.extend_from_slice(&d.offset.to_le_bytes());
+            // Where a directory's reading goes on, as its entries are now.
+            let offset = match (&d.last, d.target) {
+                (Some(last), Target::Inode(i)) => match &self.inode(i).node {
+                    Node::Dir { entries, .. } => {
+                        2 + entries.keys().take_while(|n| *n <= last).count() as u64
+                    }
+                    _ => d.offset,
+                },
+                _ => d.offset,
+            };
+            out.extend_from_slice(&offset.to_le_bytes());
             out.extend_from_slice(&d.flags.to_le_bytes());
             out.extend_from_slice(&d.refs.to_le_bytes());
         }
@@ -675,6 +685,7 @@ impl Tables {
                 offset: r.u64()?,
                 flags: r.u32()?,
                 refs: r.u32()?,
+                last: None,
             }));
         }
         let count = slots(r.count()?)?;

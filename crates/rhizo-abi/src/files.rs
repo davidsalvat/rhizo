@@ -830,7 +830,6 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     const DT_SOCK: u8 = 12;
     let count = count.min(DIRENTS_MAX);
     let mut out = Vec::new();
-    let mut next = 0u64;
     let mut full = false;
     let emit = |e: &DirEntry| {
         // d_ino, d_off, d_reclen, d_type, name, NUL, padded to 8 bytes.
@@ -839,9 +838,8 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A, S>(
             full = true;
             return false;
         }
-        next += 1;
         out.extend_from_slice(&e.ino.to_le_bytes());
-        out.extend_from_slice(&next.to_le_bytes());
+        out.extend_from_slice(&e.next.to_le_bytes());
         out.extend_from_slice(&(reclen as u16).to_le_bytes());
         out.push(match e.kind {
             Kind::Dir => DT_DIR,

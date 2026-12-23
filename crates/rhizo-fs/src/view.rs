@@ -572,7 +572,10 @@ impl Tables {
         let m = file.mount;
         let taken = file.with(|t, vfd| {
             t.disk_works()?;
-            t.desc_mut(vfd)?.offset = offset;
+            let desc = t.desc_mut(vfd)?;
+            if desc.offset != offset {
+                (desc.offset, desc.last) = (offset, None);
+            }
             t.read_dir(vfd, |e| {
                 emit(&DirEntry {
                     ino: view_ino(m, e.ino),
