@@ -282,6 +282,7 @@ fn objects_round_trip_and_corruption_is_refused() {
     assert_eq!(read_pipe_all(&mut back, r).unwrap(), b"in flight");
     assert_eq!(back.read_event(e), Ok(1));
     assert_eq!(back.epoll_interests(ep).unwrap().len(), 2);
+    assert_eq!(back.charged(), fs.charged(), "interests counted");
     assert_eq!(back.socket(s), Ok(0));
     assert_eq!(back.socket_name(None, b"/sock"), Ok(9));
     assert_eq!(

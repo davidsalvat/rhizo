@@ -2346,3 +2346,33 @@ fn places_in_directories_are_metered() {
     assert_eq!(w.call(CLOSE, &[dir]).0, 0);
     assert_eq!(w.frames.kernel, start, "given back");
 }
+
+/// What an `epoll` instance watches counts against the cell's memory (spec
+/// `isolation`, "Bounded kernel memory per cell"), until the entry, the
+/// descriptor or the instance goes.
+#[test]
+fn epoll_interests_are_metered() {
+    const ADD: u64 = 1;
+    let mut w = World::new(Arch::Aarch64);
+    let ctl = 21;
+    let cost = rhizo_fs::INTEREST_COST;
+    let ep = w.call(20 /* epoll_create1 */, &[0]).0 as u64;
+    let a = w.call(19 /* eventfd2 */, &[0, 0]).0 as u64;
+    let b = w.call(19, &[0, 0]).0 as u64;
+    let empty = w.frames.kernel;
+    w.poke(DATA, &[1; 16]);
+    w.frames.kernel_limit = empty + 2 * cost;
+    assert_eq!(w.call(ctl, &[ep, ADD, a, DATA]).0, 0);
+    assert_eq!(w.call(ctl, &[ep, ADD, a, DATA]).0, -17, "EEXIST");
+    assert_eq!(w.frames.kernel, empty + cost);
+    assert_eq!(w.call(ctl, &[ep, ADD, b, DATA]).0, 0);
+    assert_eq!(w.call(ctl, &[ep, ADD, 0, DATA]).0, -ENOMEM);
+    assert_eq!(w.frames.kernel, empty + 2 * cost);
+    assert_eq!(w.call(ctl, &[ep, 2 /* delete */, a, 0]).0, 0);
+    assert_eq!(w.frames.kernel, empty + cost);
+    assert_eq!(w.call(CLOSE, &[b]).0, 0);
+    assert_eq!(w.frames.kernel, empty);
+    assert_eq!(w.call(ctl, &[ep, ADD, a, DATA]).0, 0);
+    assert_eq!(w.call(CLOSE, &[ep]).0, 0);
+    assert_eq!(w.frames.kernel, empty, "everything given back");
+}
