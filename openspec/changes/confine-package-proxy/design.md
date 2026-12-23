@@ -11,6 +11,20 @@ configuration come through the pair: arguments show in `ps`.
 The parent decides: it registers a build, ends it, and reads its summary. If
 the child dies the build fails; it is not started again.
 
+**Its terminal.** The child calls `setsid`, so it has no controlling terminal,
+and its standard input, output and error are `/dev/null`. What it has to say,
+the text of a panic included, goes through the pair as input the parent checks
+(D5).
+
+**If the parent dies** the child ends, in two ways:
+
+- the kernel kills it: `PR_SET_PDEATHSIG` with `SIGKILL`, set before the
+  filter, which then refuses the `prctl` that would undo it. The signal comes
+  when the *thread* that started the child ends, so the main thread starts it;
+- the pair reads end of file, which the child looks at once after setting that
+  signal, for a parent that died before, and waits on afterwards. Both ends
+  close on `exec`, so no other program holds the parent's.
+
 Lost alternatives:
 
 - *`fork` without `exec`.* The child would hold a copy of the parent's
@@ -74,18 +88,34 @@ mind:
 | `socket`, `socketpair`, `connect`, `bind`, `listen` | no connection but those it is given; the control socket is a path Landlock does not guard |
 | `sendto` with an address or `MSG_FASTOPEN`, `sendmsg`, `sendmmsg` | a socket whose connection ended could be connected again by sending; `sendmsg` also passes descriptors |
 | `io_uring_setup`, `io_uring_enter`, `io_uring_register` | they run other calls past the filter |
-| `execve`, `execveat`, `ptrace`, `process_vm_*`, `pidfd_open`, `pidfd_getfd`, `kill`, `tkill`, `tgkill`, `pidfd_send_signal` | other programs and processes |
-| `truncate`, `chmod`, `chown`, `setxattr`, `utimensat` and their variants | Landlock does not refuse them (the first before 6.2), and the child is the operator's user: it could open the operator's files to others |
-| `bpf`, `mount`, `setns`, `unshare`, `prctl` but for thread names | more rights, or fewer rules |
+| `execve`, `execveat`, `ptrace`, `process_vm_*`, `process_madvise`, `pidfd_open`, `pidfd_getfd`, `kcmp`, `move_pages`, `migrate_pages`, `perf_event_open` | other programs, and other processes' memory |
+| `kill`, `tkill`, `tgkill` but to itself, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `pidfd_send_signal` | signals to other processes |
+| `fcntl` with `F_SETOWN`, `F_SETOWN_EX` or `F_SETSIG`; `ioctl` with `FIOSETOWN` or `SIOCSPGRP` | the kernel would send the signal for it, once a socket becomes readable |
+| `prlimit64` but on itself, `sched_setaffinity`, `sched_setscheduler`, `sched_setparam`, `sched_setattr`, `setpriority`, `ioprio_set` | they take another process's number: a limit on the parent's memory or CPU time could stop it |
+| `add_key`, `request_key`, `keyctl`; System V `shm*`, `msg*`, `sem*`; `mq_open`, `mq_unlink` | shared with the user's other programs, and no file rule covers them |
+| `ioctl` with `TIOCSTI`, `TIOCLINUX` or `TIOCSCTTY` | typing on a terminal for the operator, or taking one (D1) |
+| `truncate`, `chmod`, `chown`, `setxattr`, `removexattr`, `utimensat` and their variants, `inotify_add_watch`, `fanotify_*` | Landlock does not refuse them (the first before 6.2), and the child is the operator's user: it could open the operator's files to others, or watch them |
+| `bpf`, `mount` and its newer calls, `setns`, `unshare`, `prctl` but for a thread's name, `syslog` | more rights, fewer rules, or the kernel's log |
 
-Refused calls answer `EPERM`. The C library ends a program by signalling
-itself (`tgkill`): that call stays allowed for the child's own process number.
+Refused calls answer `EPERM`. Where the table names an argument, the filter
+compares the 32 bits the kernel reads: comparing 64 would let a caller pass by
+setting the upper ones. `prlimit64` with process number 0 stays, because the C
+library reads its own limits with it, and so does `tgkill` to its own process,
+which is how a program aborts.
+
+Looked at and left: timers and `mq_notify` signal only the caller's own
+process; POSIX shared memory is files, which Landlock refuses; `flock` and
+record locks need a descriptor the child does not have.
 
 It is a list of what is refused, not of what is allowed: `rustls`, the
 allocator and the C library change what they call, and a list of allowed calls
 that breaks a build gets turned off. A new kernel call is therefore allowed
-until someone adds it here. Calls of another architecture (`x32`, 32-bit) end
-the child, so the numbers cannot be read another way.
+until someone adds it here. In exchange the list is one table in the code: the
+filter is built from it, and the test walks it and fails on an entry it has no
+attempt for. In the test the filter answers with an error number no call uses,
+so that a refusal by the kernel is not taken for one by the filter. Calls of
+another architecture (`x32`, 32-bit) end the child, so the numbers cannot be
+read another way.
 
 Before both: `no_new_privs`, no core dump, not dumpable, and limits on memory
 (512 MiB) and descriptors (1024).
@@ -107,11 +137,16 @@ the child confines itself before its first thread and before it accepts.
 ## D7. A host without the file rules
 
 `--proxy-can-read-my-files` lets the build go on where Landlock is missing. It
-is named for what is lost: the proxy could then read and write what the
-operator can. seccomp, the closed descriptors, the limits and the parent's
-connections still apply, so it still reaches no other host and no control
-socket. `rhizo` prints this at the start of the build and the audit log records
-it. Without seccomp's filters there is no flag: the build is refused.
+is named for what is lost first. The proxy could then read and write what the
+operator can, terminals under `/dev/pts` included: it could print on them and
+read what is typed. It could not type (`TIOCSTI` is refused), but it could change
+a file the operator's shell runs later, so in the end it could run commands as the
+operator. The option's help says this.
+
+seccomp, the closed descriptors, the limits and the parent's connections still
+apply: from the proxy's own process there is no other host and no control
+socket. `rhizo` prints the option at the start of the build and the audit log
+records it. Without seccomp's filters there is no option: the build is refused.
 
 What was checked, by published version. Only the first was tried, and there
 only the call that asks Landlock for its version.
