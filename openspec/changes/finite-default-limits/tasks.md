@@ -1,16 +1,19 @@
 # Tasks
 
-Code starts once the design is approved.
-
 - [ ] 1.1 The boot option and the rule where a cell without a memory limit
   takes a page or kernel memory (D2, D8). Verify with host tests of the meter
   and with in-kernel tests that fail before: one cell, then four, take all
   they can and a new cell runs; without the option nothing changes; a cell
-  with a limit still gets all of it.
+  with a limit still gets all of it; a cell is not refused because a
+  balloon report has blocks out, for a page or for kernel memory. The
+  benchmarks run with the rule on. `track_fault` on AArch64 has almost no
+  margin left (276 of 276.42) and #497 changes the same path: whichever comes
+  second is measured on the merged tree, with no change of the baseline.
 - [ ] 1.2 Copies and templates start with what their source held, and copying
   a shared page goes through the rule (D3). Verify in-kernel, with a test
-  that fails without this part: copies that each write some of what they
-  share, none of them ending, leave room for a new cell. If no such test can
+  that fails without this part: the source and its copies each write some of what
+  they share, none of them ending, and
+  leave room for a new cell. If no such test can
   be written, leave this part out and say so.
 - [ ] 1.3 Restoring goes round the rule (D4, D5). Verify in-kernel: at the
   most it may hold, a cell is suspended, resumed and forked with every page
@@ -20,7 +23,8 @@ Code starts once the design is approved.
   and records it; `rhizo ps --tree` shows the default (D6). Verify with host
   tests of the options and of what is printed, and the `control` step.
 - [ ] 2.2 The audit record of a cell ended for want of memory gives the
-  reason, and `rhizo run` prints it with `--mem` (D6). Verify in the `control`
+  reason, through the screen filter and to host readers only, and `rhizo
+  run` prints it with `--mem` (D6). Verify in the `control`
   step, for the rule and for a full machine.
 - [ ] 3.1 The demo, `docs/demo.md`, the README's commands and the `control`,
   `ktest-node` and `ktest-packages` programs run with the rule on (D11). Name

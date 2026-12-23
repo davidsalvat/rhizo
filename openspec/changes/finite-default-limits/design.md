@@ -51,6 +51,17 @@ Alternatives:
 The rule needs no counter: the free frames are already read under the frame
 allocator's lock to give out the page.
 
+**The balloon.** The host cannot take frames from the kernel: its balloon
+device only reports free blocks (`park-idle-cells`, D8), with no inflate. A
+block that was reported is free and counts as free. While a report is being
+read, its blocks are out of the allocator and do not count, so a cell could be
+refused far from a full machine. Every refusal by the rule, of a page or of
+kernel memory, therefore waits for the report and asks again
+(`memory::after_report`), as pages do today. The rule is asked only when a
+cell takes something, so a cell that asks for nothing new is never ended by
+it, whatever others or the host do. If inflating is ever added, frames it
+takes will not count as free.
+
 **Why three.** The factor is what a cell alone may hold against what it
 leaves. With one instead of three, a cell alone stops at half (98 MiB, 110
 left free). Three costs honest programs least:
@@ -126,7 +137,7 @@ that holds about half the VM or more cannot be saved. The check is the same
 without the rule (by reading). A factor of one did not make it fit either (115 MiB of snapshot,
 110 free). Nothing is lost, as the cell stays suspended, but it cannot leave
 the VM. The answer is to send the file in parts, which is a change of its
-own. This one does not claim to cover `save`.
+own (#596). This one does not claim to cover `save`.
 
 ## D6. What ends, and what a user sees
 
@@ -140,7 +151,8 @@ What changes is that this can be told apart:
 
 - The audit record of the cell's end says whether the rule or a full machine
   refused the page, and how much the cell held. The record has free text for
-  it, so the protocol stays.
+  it, so the protocol stays. Only readers on the host see it, through the
+  same screen filter as the other records; the cell is told nothing.
 - `rhizo run` prints that and names `--mem`. The end it receives has no room
   for a reason, so it reads the record from the audit log on the host.
 - An `ENOMEM` alone leaves no record: the program may handle it, and a new
@@ -188,7 +200,8 @@ gains CPU by making children; a cell without limits can make none.
 The rule has to be in the kernel, on the path that gives out a page: the
 host sees no page taken. `rhizo up` decides whether it is on, through a boot
 option. A kernel started without the option has no rule, so the in-kernel
-tests and benchmarks keep their meaning.
+tests keep their meaning, and those of this change turn it on. The benchmark
+kernels pass the option: what is measured is what `rhizo up` runs.
 
 It is not a value sent with each cell, for two reasons: a cell that arrives
 by `load`, a bundle, a template or `fork` would each need it, and it would
