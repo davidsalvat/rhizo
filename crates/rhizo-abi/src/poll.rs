@@ -377,7 +377,7 @@ pub(crate) fn epoll_create<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, f
     }
 }
 
-pub(crate) fn epoll_ctl<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn epoll_ctl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
     epfd: u64,
@@ -398,10 +398,22 @@ pub(crate) fn epoll_ctl<F: EntryFormat, M: PhysicalMemory, T, A, S>(
         if cx.read(event, &mut e[..size]).is_err() {
             return -EFAULT;
         }
-        events = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
+        // Errors and hang-ups are always asked for.
+        events = u32::from_le_bytes([e[0], e[1], e[2], e[3]]) | POLLERR | POLLHUP;
         data = u64::from_le_bytes(e[at..at + 8].try_into().unwrap_or_default());
     }
-    match cx.fs.epoll_ctl(epfd as u32, op, fd as u32, events, data) {
+    // A new entry counts against the cell's memory (spec `isolation`).
+    let most = match op {
+        EpollOp::Add => rhizo_fs::INTEREST_COST,
+        _ => 0,
+    };
+    let before = cx.held();
+    if most > 0 && !cx.store(most) {
+        return -ENOMEM;
+    }
+    let done = cx.fs.epoll_ctl(epfd as u32, op, fd as u32, events, data);
+    cx.settle(most, before);
+    match done {
         Ok(()) => 0,
         Err(e) => err(e),
     }
@@ -435,8 +447,10 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
         Err(e) => return err(e),
     };
     let mut out = Vec::new();
-    for e in interests {
+    let mut unseen = 0; // the first entry a full answer left out
+    for (i, e) in interests.into_iter().enumerate() {
         if out.len() == max as usize {
+            unseen = i;
             break;
         }
         if e.events & !EPOLL_FLAGS == 0 {
@@ -468,6 +482,9 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     }
     if cx.write(addr, &bytes).is_err() {
         return -EFAULT;
+    }
+    if unseen > 0 {
+        let _ = cx.fs.epoll_rotate(epfd as u32, unseen);
     }
     for &(_, _, fd, oneshot) in &out {
         if oneshot {

@@ -17,7 +17,11 @@
 //   read-only, in the kernel half or past the cell's memory limit (WHERE
 //   `unmapped`, `readonly`, `kernel` or `limit`); the cell must end with
 //   SIGSEGV. It prints what it prepared first, and `handled` if the
-//   handler ran.
+//   handler ran;
+// - `selectors`: on x86_64, prints the CPU's vendor and family, then `cs`
+//   and `ss` as the cell finds them right after a system call (the kernel
+//   returns by `SYSRET`) and right after a signal handler's return (by
+//   `IRETQ`); prints nothing on AArch64.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <signal.h>
@@ -328,6 +332,8 @@ static int forged(void) {
         fail("interrupts off");
     }
     if (cs != selector_cs || ss != selector_ss) {
+        printf("cs %#x ss %#x, before %#x %#x, kind %d state %#llx seed %llu\n", cs, ss,
+               selector_cs, selector_ss, kind, (unsigned long long)state, seed);
         fail("selectors");
     }
 #endif
@@ -445,12 +451,65 @@ static int nowhere(const char *stack, const char *where) {
     return 0;
 }
 
+#if defined(__x86_64__)
+static void past_ud2(int sig, siginfo_t *info, void *context) {
+    (void)sig;
+    (void)info;
+    ((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP] += 2;
+}
+#endif
+
+static int selectors(void) {
+#if defined(__x86_64__)
+    unsigned short cs, ss;
+    unsigned int a, b, c, d;
+    char vendor[13];
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0));
+    memcpy(vendor, &b, 4);
+    memcpy(vendor + 4, &d, 4);
+    memcpy(vendor + 8, &c, 4);
+    vendor[12] = 0;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1));
+    unsigned int family = (a >> 8) & 0xf;
+    if (family == 0xf) {
+        family += (a >> 20) & 0xff;
+    }
+    printf("cpu %s family %#x\n", vendor, family);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = past_ud2;
+    sa.sa_flags = SA_SIGINFO;
+    if (sigaction(SIGILL, &sa, NULL) != 0) {
+        printf("sigaction failed\n");
+        return 1;
+    }
+    __asm__ volatile("syscall\n mov %%cs, %0\n mov %%ss, %1"
+                     : "=r"(cs), "=r"(ss)
+                     : "a"(SYS_getpid)
+                     : "rcx", "r11", "memory");
+    printf("system call: cs %#x ss %#x\n", cs, ss);
+    // `ud2` raises SIGILL, whose handler steps past it, and `rt_sigreturn`
+    // comes back to the next instruction. The kernel returns by SYSRET only
+    // when RCX holds the cell's pc and R11 its flags (`prepare_entry`);
+    // RCX is 0 here, so it returns by IRETQ.
+    __asm__ volatile("xor %%ecx, %%ecx\n ud2\n mov %%cs, %0\n mov %%ss, %1"
+                     : "=r"(cs), "=r"(ss)
+                     :
+                     : "rcx", "memory");
+    printf("signal return: cs %#x ss %#x\n", cs, ss);
+#endif
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "forge") == 0) {
         return forged();
     }
     if (argc > 1 && strcmp(argv[1], "neighbour") == 0) {
         return neighbour();
+    }
+    if (argc > 1 && strcmp(argv[1], "selectors") == 0) {
+        return selectors();
     }
     if (argc > 3 && strcmp(argv[1], "nowhere") == 0) {
         return nowhere(argv[2], argv[3]);

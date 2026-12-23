@@ -136,7 +136,7 @@ impl rhizo_abi::Sockets for CallNet {
         &mut self
             .0
             .get_or_insert_with(|| {
-                let net = NET.lock();
+                let net = lock_net();
                 let changes = net.changes();
                 (net, changes)
             })
@@ -597,7 +597,9 @@ impl Host {
             for (k, &r) in roots.iter().enumerate() {
                 // A subtree that cannot be listed for want of memory cannot
                 // be checked: refused, as one past the bound.
-                let ok = tree.subtree(r).is_ok_and(|sub| g.admits(tree, &sub).is_ok());
+                let ok = tree
+                    .subtree(r)
+                    .is_ok_and(|sub| g.admits(tree, &sub).is_ok());
                 if !ok {
                     admitted[k / 64] &= !(1 << (k % 64));
                 }

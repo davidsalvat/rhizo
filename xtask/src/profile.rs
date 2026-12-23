@@ -68,6 +68,7 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-view", "own_read_ns", "cell.own_read"),
     ("rhizo-child", "spawn_ns", "cell.child_spawn"),
     ("rhizo-ops", "cow_fault_ns", "cell.cow_fault"),
+    ("rhizo-save", "track_fault_ns", "cell.track_fault"),
 ];
 
 /// The value of `key=` on the first line of `text` starting with `prefix`

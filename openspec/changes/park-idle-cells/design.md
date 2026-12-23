@@ -247,6 +247,41 @@ or deflate.
 - One report takes at most the queue's size in blocks; a long run of
   free memory takes several reports.
 
+**Memory about to be reused is not reported.** As first built, a report
+took every block touched since its last report as soon as 16 MiB had
+been freed. Main's benchmarks then regressed on all four VMMs (issue
+#259): `cell.suspend_us` from 8 to 10 µs to 35 to 159, its p90 from 11
+to 18 to 40 to 255, `cell.snapshot_export_us` from 1,300 to 1,450 µs to
+1,870 to 24,200 (Firecracker), `cell.resume_us` from under 1 µs to 10
+on QEMU. A run of main with no balloon attached (bench run 51280517311)
+put every figure back. Each round of a benchmark frees more than 16 MiB,
+and the next one allocates the same lowest blocks again: the kernel
+reported memory it was about to use, and each first touch then cost the
+host an EPT fault and a zeroed page (a 4 KiB one on Firecracker).
+- Rule: a report made as frames are freed takes only blocks that stayed
+  free over a whole period, the time between two such reports. A second
+  bit per block (64 more bytes per GiB) remembers that the block was
+  freed before the last period started; a block freed again since is
+  left out until a period passes without it being freed.
+- Why this one: it needs no timer and no clock (rule 2), no reserve to
+  size, and no change to the allocator's order or its hot path; the cost
+  is one pass over the bitmap per report. The explicit report
+  (`balloon::report`, which `density.returned_bytes` and the tests call)
+  still takes every touched block.
+- Limit: memory that stays free is given back one period later only
+  while cells keep freeing. Outside tests only `report_if_due` runs, so
+  memory freed as the last thing before the VM goes quiet stays backed
+  by the host, not returned, until another 16 MiB is freed, perhaps
+  never; first built,
+  it was reported at that same teardown. That is the case parking and
+  ending cells on a quiet machine is for, and `density.returned_bytes`
+  cannot show it. Task 2.7 closes it before 3.2: a CPU about to idle
+  ends the period, and a later idle look after about a second with
+  nothing freed since reports, the time coming in through the idle
+  loop's deadlines (rule 2), so that a benchmark's pause between rounds
+  is not enough. It waits apart because the idle loop is in
+  `kernel/src/cell/sched.rs`, held by another change.
+
 **Placement (hardware boundary).**
 - `rhizo-virtio`: the device, with its feature negotiation and its
   queue. It goes through `rhizo-hal` registers and memory, as the

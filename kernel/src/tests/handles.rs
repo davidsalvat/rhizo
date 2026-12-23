@@ -66,6 +66,7 @@ fn cell_handles() {
     revoked_handles_refuse();
     control_handles();
     promotion_keeps_exposure();
+    promotion_under_a_cap_keeps_handles();
 }
 
 /// Spec `cell-hierarchy`, "Accepting from the inbox": a cell with the
@@ -315,6 +316,58 @@ fn promotion_keeps_exposure() {
         "it would have left its ceiling: it ends"
     );
     for cell in [root, child] {
+        assert!(host.kill(cell));
+    }
+    assert!(host.tree().is_empty());
+}
+
+/// Designs D8 and D10 of `park-idle-cells` with D3 of `bound-promotion`:
+/// at its parent's end, a cell kept under an ancestor with a CPU cap keeps
+/// that ancestor as its trusted base, so the ancestor's handle on it,
+/// which a promotion out of the domain would refuse, is admitted.
+fn promotion_under_a_cap_keeps_handles() {
+    let mut host = Host::new();
+    let root = spawn(&mut host, "idle", &[]);
+    let mut limits = host.tree().get(root).expect("live").limits();
+    limits.cells = 4;
+    limits.memory = 32 * MIB;
+    let capped = Spec {
+        limits,
+        cpu_max: 500,
+        egress: Egress::Full,
+        ..Spec::default()
+    };
+    host.place(root, HOST, capped, 0).expect("a cap");
+    let narrow = |mib: u64, cells| Spec {
+        limits: Limits {
+            memory: mib * MIB,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells,
+        },
+        egress: Egress::None,
+        ceiling: Some(Egress::None),
+        cpu_max: 500,
+        ..Spec::default()
+    };
+    let parent = spawn(&mut host, "idle", &[]);
+    host.adopt(parent, root, narrow(16, 2), Actor::Host)
+        .expect("placed");
+    let kept = spawn(&mut host, "idle", &[]);
+    let promote = Spec {
+        on_parent_end: OnParentEnd::Promote,
+        ..narrow(4, 0)
+    };
+    host.adopt(kept, parent, promote, Actor::Host)
+        .expect("placed");
+    host.grant(Actor::Host, root, kept, Rights::OBSERVE, b"kept")
+        .expect("an ancestor observes");
+    host.run_until(crate::cell::now_ns() + 20_000_000, |_| false);
+    assert!(host.kill(parent));
+    let n = host.tree().get(kept).expect("kept, with its handle");
+    assert_eq!(n.parent(), root, "under the capped ancestor");
+    assert!(host.finished(kept).is_none(), "still live");
+    for cell in [kept, root] {
         assert!(host.kill(cell));
     }
     assert!(host.tree().is_empty());

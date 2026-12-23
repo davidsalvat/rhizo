@@ -4,7 +4,7 @@
 //! scoped to a subtree (`rhizo scope`). The host names cells by its own
 //! identifiers; the tree knows the kernel's.
 
-use super::{Body, Entry, Error, Outcome, Place, Server, State};
+use super::{Body, Entry, Error, Outcome, Place, Server};
 use crate::audit::{self, Kind};
 use crate::cell::wire_egress;
 use alloc::format;
@@ -273,7 +273,8 @@ impl Server {
                 .iter()
                 .find(|m| m.children.contains(&cell))
                 .map_or_else(|| b"module".to_vec(), |m| m.name.clone());
-            self.add(image, cell);
+            let root = self.domain_of(cell);
+            self.add(image, cell, root);
         }
     }
 
@@ -285,6 +286,87 @@ impl Server {
             id => self.node_of(id)?,
         };
         Ok((parent, spec_of(p)?))
+    }
+
+    /// The domain the row of kernel cell `cell` counts for, from the
+    /// nearest cell above it the host knows; `None` for a root.
+    pub(super) fn domain_of(&self, cell: u32) -> Option<u32> {
+        let tree = self.host.tree();
+        let mut at = tree.get(cell)?.parent();
+        while at != HOST {
+            let above = self
+                .cells
+                .iter()
+                .find(|e| e.cell == at && !matches!(e.place, Place::Ended(_)));
+            if let Some(e) = above {
+                return Some(e.root);
+            }
+            at = tree.get(at)?.parent();
+        }
+        None
+    }
+
+    /// Whether a snapshot of `size` bytes may be loaded to wait for host
+    /// cell `parent` (design D1 to D4 of `bound-waiting-loads`), or why not.
+    /// A client scoped to kernel cell `top` learns no figure of a cell
+    /// above it.
+    pub(super) fn may_wait(
+        &mut self,
+        parent: u32,
+        size: u64,
+        top: u32,
+    ) -> Result<(), (Error, String)> {
+        let to = self.node_of(parent)?;
+        let cells = &self.cells;
+        let waiting = cells.iter().filter_map(|e| {
+            let Place::Suspended(s) = &e.place else {
+                return None;
+            };
+            let parent = e.waits_for()?;
+            let i = cells.binary_search_by_key(&parent, |e| e.id).ok()?;
+            Some((cells[i].cell, s.held_bytes()))
+        });
+        let Err(why) = self.host.may_wait(to, size, waiting) else {
+            return Ok(());
+        };
+        let cell = match why {
+            cap::Waits::Refused(e) => return Err(tree_error(e)),
+            cap::Waits::Cells { cell, .. } | cap::Waits::Memory { cell, .. } => cell,
+        };
+        if top != HOST && cell != top && !self.host.tree().is_ancestor(top, cell) {
+            return Err(invalid(String::from(
+                "a cell above has no room for more cells that wait to be resumed",
+            )));
+        }
+        let id = self.host_id(cell);
+        let mib = |b: u64| format!("{}.{} MiB", b >> 20, ((b & 0xf_ffff) * 10) >> 20);
+        Err(invalid(match why {
+            cap::Waits::Cells {
+                own, room, waiting, ..
+            } => match own {
+                true => format!(
+                    "cell {id} has room for {room} more cells, and {waiting} wait for it already"
+                ),
+                false => format!(
+                    "cell {id} may have {room} cells below it, and {waiting} wait there already"
+                ),
+            },
+            cap::Waits::Memory {
+                own, room, waiting, ..
+            } => {
+                let (room, waiting, size) = (mib(room), mib(waiting), mib(size));
+                match own {
+                    true => format!(
+                        "cell {id} has {room} free: {waiting} wait for it, and this file is {size}"
+                    ),
+                    false => format!(
+                        "cell {id} may hold {room}: {waiting} wait below it, and this file is \
+                         {size}"
+                    ),
+                }
+            }
+            cap::Waits::Refused(_) => String::new(),
+        }))
     }
 
     /// The row of `e` in a list: its place in the tree, if it has one.
@@ -320,15 +402,9 @@ impl Server {
     /// Ends cell `target` and its subtree.
     pub(super) fn kill_tree(&mut self, target: u32) -> Outcome {
         let cell = self.node_of(target)?;
-        let sub = self.host.tree().subtree(cell).map_err(tree_error)?;
         self.host.kill_tree(cell, Actor::Host).map_err(tree_error)?;
+        self.news.0 = true; // a template may be all that ended
         self.reap();
-        // Dropped templates leave no ending behind.
-        for e in &mut self.cells {
-            if matches!(e.place, Place::Template(_)) && sub.contains(&e.cell) {
-                e.place = Place::Ended(State::Killed);
-            }
-        }
         Ok(Body::None)
     }
 
@@ -386,9 +462,26 @@ impl Server {
             0 => HOST,
             id => self.node_of(id)?,
         };
+        // Taken before the move, which nothing after it can refuse.
+        let mut moved = self.host.tree().subtree(cell).map_err(tree_error)?;
+        moved.sort_unstable();
         self.host
             .reparent_on(cell, to, cpus, Actor::Host)
             .map_err(tree_error)?;
+        // Their rows, and those of the cells that wait for them, count for
+        // the domain they are in now.
+        let root = self.domain_of(cell).unwrap_or(target);
+        for i in 0..self.cells.len() {
+            let e = &self.cells[i];
+            let new = match e.waits_for() {
+                // Its parent's row is before its own.
+                Some(parent) => self.at(parent).map(|p| p.root),
+                None => moved.binary_search(&e.cell).is_ok().then_some(root),
+            };
+            if let Some(root) = new {
+                self.cells[i].root = root;
+            }
+        }
         Ok(Body::None)
     }
 
@@ -437,14 +530,9 @@ impl Server {
     /// loaded cell that waits for its place in the tree is where the parent
     /// it will take is (design D4 of `scoped-transfers`).
     fn inside(&self, root: u32, id: u32) -> bool {
-        let waits = self
-            .cells
-            .iter()
-            .find(|e| e.id == id && matches!(e.place, Place::Suspended(_)))
-            .and_then(|e| e.pending.as_ref()?.placement.as_ref());
-        if let Some(placement) = waits {
+        if let Some(parent) = self.at(id).and_then(Entry::waits_for) {
             // Loaded before the cell, so never the cell itself.
-            return self.inside(root, placement.parent);
+            return self.inside(root, parent);
         }
         self.node_of(id)
             .is_ok_and(|c| c == root || self.host.tree().is_ancestor(root, c))
@@ -470,7 +558,22 @@ impl Server {
             }
             _ => String::new(),
         };
-        match self.within(top, root, &request) {
+        let mut checked = self.within(top, root, &request);
+        if let (
+            Ok(None),
+            Request::Load {
+                placement,
+                size,
+                template: false,
+                ..
+            },
+        ) = (&checked, &request)
+        {
+            // Asked again as the load is executed, for the operator's words.
+            let room = self.may_wait(placement.parent, *size, top);
+            checked = room.map(|()| None);
+        }
+        match checked {
             Ok(None) => {
                 audit::record(
                     Kind::Scoped,
@@ -517,6 +620,29 @@ impl Server {
         };
         let inside = |s: &Self, cell: u32| s.inside(top, cell);
         let placed = |s: &Self, p: &Placement| p.parent != 0 && inside(s, p.parent);
+        // A cell promoted when its parent ends would leave the subtree, and
+        // a client may end that parent; a copy has its source's policy.
+        let leaves = match request {
+            Request::Run(run) => run.placement.on_parent_end == wire::OnParentEnd::Promote,
+            Request::Load { placement, .. } => {
+                placement.on_parent_end == wire::OnParentEnd::Promote
+            }
+            Request::Fork {
+                cell, placement, ..
+            } => {
+                placement.on_parent_end == wire::OnParentEnd::Promote
+                    || self
+                        .cells
+                        .iter()
+                        .find(|e| e.id == *cell && matches!(e.place, Place::Live(_)))
+                        .and_then(|e| self.host.tree().get(e.cell))
+                        .is_some_and(|n| n.on_parent_end() == cap::OnParentEnd::Promote)
+            }
+            _ => false,
+        };
+        if leaves {
+            return out("a cell promoted at its parent's end");
+        }
         match request {
             Request::List => {
                 let rows = self

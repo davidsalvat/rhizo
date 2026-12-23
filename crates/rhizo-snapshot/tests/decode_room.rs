@@ -1,0 +1,229 @@
+//! What reading a snapshot takes in memory, measured, against what
+//! [`Snapshot::decode_room`] says: the kernel refuses a file by that
+//! number, and an allocation it has no room for ends it. The files section
+//! is measured in `rhizo-fs`.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell as Held;
+
+use rhizo_cap::limits::{CHANNELS_MAX, HANDLES_MAX, MODULE_ENTRIES_MAX, QUEUE_MESSAGES_MAX};
+use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy};
+use rhizo_cap::{Label, Rights};
+use rhizo_cell::elf::Machine;
+use rhizo_cell::space::WxRanges;
+use rhizo_cell::testing::CountingFrames;
+use rhizo_cell::{Cell, space};
+use rhizo_fs::{FD_MAX, Fs};
+use rhizo_hal::testing::{FakePhysicalMemory, RecordingTlb};
+use rhizo_mm::cow::Frames;
+use rhizo_mm::paging::{Aarch64, PageFlags, PageTable};
+use rhizo_net::{Family, Options, Park, Record, Saved, Type};
+use rhizo_snapshot::{
+    FormatError, Handle, HandleKind, Handles, PREVIOUS, Session, Snapshot, crc32c,
+};
+
+/// Counts the bytes this thread holds, and the most it held.
+struct Counting;
+
+thread_local! {
+    static HELD: Held<(i64, i64)> = const { Held::new((0, 0)) };
+}
+
+fn count(bytes: i64) {
+    _ = HELD.try_with(|h| {
+        let now = h.get().0 + bytes;
+        h.set((now, h.get().1.max(now)));
+    });
+}
+
+// SAFETY: every call goes to the system allocator unchanged; counting
+// allocates nothing.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(layout.size() as i64);
+        // SAFETY: the caller's contract is the system allocator's.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        count(-(layout.size() as i64));
+        // SAFETY: `ptr` came from `alloc` above, with this layout.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static HEAP: Counting = Counting;
+
+/// Reads `bytes`, checks that it took no more than
+/// [`Snapshot::decode_room`] says, and gives what it read.
+#[track_caller]
+fn fits(what: &str, bytes: Vec<u8>) -> Result<Snapshot, FormatError> {
+    let start = HELD.get().0;
+    HELD.set((start, start));
+    let (len, room) = (bytes.len(), Snapshot::decode_room(&bytes));
+    assert_eq!(HELD.get(), (start, start), "the walk allocates nothing");
+    let read = Snapshot::from_bytes(bytes, Machine::Aarch64, crc32c);
+    let took = (HELD.get().1 - start) as u64;
+    assert!(
+        took <= room,
+        "{what}: {took} bytes for {len} encoded, {room} counted"
+    );
+    read
+}
+
+/// A snapshot of a cell with a page, `files`, `sockets` and `handles`.
+fn snapshot(files: &Fs, sockets: &[Record], handles: &Handles) -> (Snapshot, FakePhysicalMemory) {
+    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(64));
+    let pt = PageTable::<Aarch64>::new(&mut mem, &mut || frames.alloc()).unwrap();
+    let rw = PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
+    let mut tlb = RecordingTlb::default();
+    space::map_anonymous(&pt, &mut mem, &mut tlb, &mut frames, 0x60_0000, 0x1000, rw).unwrap();
+    let cell = Cell::new(3, pt.root(), 0x40_0000, 0x7fff_0000, 0x61_0000);
+    let snapshot = Snapshot::capture::<Aarch64>(
+        Machine::Aarch64,
+        &cell,
+        &[],
+        &WxRanges::default(),
+        files,
+        sockets,
+        handles,
+        0,
+        &mut mem,
+        &mut frames,
+        |_, _| unreachable!("nothing shared"),
+        false,
+    );
+    (snapshot, mem)
+}
+
+/// The export of a cell with nothing open, its sockets section (0) or its
+/// handles section (1) replaced by `section`, as a hostile file has it.
+fn forged(which: usize, section: &[u8]) -> Vec<u8> {
+    let (snapshot, mem) = snapshot(&Fs::new(), &[], &Handles::default());
+    let bytes = snapshot.export(&mem, crc32c);
+    let files = snapshot.files_bytes();
+    let at = bytes.windows(files.len()).position(|w| w == files).unwrap();
+    let mut at = at + files.len();
+    let len = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+    for _ in 0..which {
+        at += 8 + len(at);
+    }
+    let rest = &bytes[at + 8 + len(at)..bytes.len() - 4];
+    let size = (section.len() as u64).to_le_bytes();
+    let mut forged = [&bytes[..at], &size, section, rest].concat();
+    let sum = crc32c(&forged);
+    forged.extend_from_slice(&sum.to_le_bytes());
+    forged
+}
+
+/// A sockets section of 1 MiB can say it has a million records, 128 bytes
+/// each in memory; no cell has more than [`rhizo_net::RECORDS_MAX`].
+#[test]
+fn forged_socket_counts_are_refused() {
+    for count in [1 << 20, rhizo_net::RECORDS_MAX as u32 + 1] {
+        let mut section = vec![0; 4 + (1 << 20)];
+        section[..4].copy_from_slice(&count.to_le_bytes());
+        let mut bytes = forged(0, &section);
+        let read = fits("sockets", bytes.clone()).err();
+        assert_eq!(read, Some(FormatError::BadSockets));
+        bytes[8..12].copy_from_slice(&PREVIOUS.to_le_bytes());
+        assert!(fits("previous", bytes).is_err());
+    }
+}
+
+/// A handles section can say it has a message for each 8 bytes, 32 bytes
+/// each in memory; each waits on an endpoint, on which few do.
+#[test]
+fn forged_message_counts_are_refused() {
+    let mut section = vec![0; 8 + (1 << 20)];
+    section[4..8].copy_from_slice(&(1u32 << 17).to_le_bytes());
+    let read = fits("messages", forged(1, &section)).err();
+    assert_eq!(read, Some(FormatError::BadHandles));
+}
+
+/// A cell with as many sockets, handles, messages waiting and module
+/// entries as the kernel lets one have: its snapshot is read, and takes no
+/// more than was said.
+#[test]
+fn a_cell_at_its_bounds_is_read() {
+    let mut files = Fs::new();
+    files.set_limits(FD_MAX, FD_MAX);
+    let mut n = 0;
+    while files.socket_fd(n, false, false).is_ok() {
+        n += 1;
+    }
+    let record = Record {
+        family: Family::Unix,
+        ty: Type::SeqPacket,
+        state: Saved::Reset,
+        local: None,
+        opts: Options::default(),
+        parked: Some(Park { boot: 5, key: 6 }),
+    };
+    let sockets = vec![record; n as usize];
+    let label = |i: u32| Label::new(format!("{i:064}").as_bytes()).unwrap();
+    let cells = (0..HANDLES_MAX).map(|i| Handle {
+        kind: HandleKind::Cell,
+        rights: Rights::MESSAGE,
+        label: label(i),
+        socket: None,
+        link: None,
+        park: Some((1, 1)),
+    });
+    let ends = (0..CHANNELS_MAX).map(|i| Handle {
+        kind: HandleKind::Endpoint,
+        rights: Rights::RECEIVE,
+        label: label(i),
+        socket: Some(i),
+        link: Some(i),
+        park: None,
+    });
+    let messages = (0..CHANNELS_MAX * QUEUE_MESSAGES_MAX)
+        .map(|i| (i / QUEUE_MESSAGES_MAX, vec![7; i as usize % 3]))
+        .collect();
+    let sessions = (CHANNELS_MAX..n)
+        .map(|socket| Session {
+            label: label(socket),
+            socket,
+            model: [7; 32],
+            temperature: 700,
+            seed: 1,
+            tokens: (0..100).collect(),
+            kv: Vec::new(),
+            turns: vec![vec![1]; socket as usize % 6],
+            answers: vec![Vec::new(); (socket as usize % 4) * 21],
+        })
+        .collect();
+    let handles = Handles {
+        handles: cells.chain(ends).collect(),
+        messages,
+        sessions,
+    };
+    let (mut snapshot, mem) = snapshot(&files, &sockets, &handles);
+    let entries: Vec<_> = (0..MODULE_ENTRIES_MAX as u32)
+        .map(|i| Entry {
+            module: label(i),
+            version: label(i),
+            caps: Caps {
+                memory: 0,
+                cpu_ns: 0,
+                sockets: 0,
+            },
+            ask: false,
+            egress_granted: false,
+            unsigned: false,
+        })
+        .collect();
+    let budget = Budget {
+        children: 1,
+        sockets: 1,
+        memory: 1,
+        cpu_ns: 1,
+    };
+    let mut spec = snapshot.tree().spec;
+    spec.modules = Policy::new(budget, Approver::Host, &entries).unwrap();
+    snapshot.set_tree(&spec);
+    let read = fits("a full cell", snapshot.export(&mem, crc32c)).unwrap();
+    assert_eq!(read.handles(), handles);
+    assert_eq!(read.sockets(), sockets);
+}

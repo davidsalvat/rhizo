@@ -72,7 +72,16 @@ pub const HOLE_COST: u64 = 16;
 const PLACE_COST: u64 = 128;
 /// The most a description's place in a directory counts.
 pub const PLACE_MAX: u64 = PLACE_COST + NAME_MAX as u64;
+/// Kernel memory a descriptor watched by an `epoll` instance takes, counted
+/// against the cell's memory ([`Tables::charged`]): its entry, twice, as a
+/// list that grew may have room for as many again.
+pub const INTEREST_COST: u64 = 2 * core::mem::size_of::<io::Interest>() as u64;
 const ROOT: Ino = 0;
+
+/// A place in a directory being read ([`Fs::dir_place`]): its offset, and
+/// the last name given.
+#[derive(Debug)]
+pub struct DirPlace(u64, Option<Vec<u8>>);
 
 /// Why an operation failed, with its Linux error number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -450,6 +459,8 @@ pub struct Tables {
     socket_descs: u32,
     /// Pipes, each counted at its capacity against the cell's memory.
     pipes: u32,
+    /// Entries of the `epoll` interest lists, [`INTEREST_COST`] each.
+    interests: u64,
     /// Pipes, event counters and `epoll` instances.
     objects: Vec<Option<Arc<io::Object>>>,
     /// Socket handles whose last description closed, for the kernel to
@@ -513,6 +524,7 @@ impl Tables {
             names: 0,
             socket_descs: 0,
             pipes: 0,
+            interests: 0,
             objects: Vec::new(),
             released: Vec::new(),
             fd_limit: FD_MAX,
@@ -657,12 +669,16 @@ impl Tables {
 
     /// Kernel memory these tables hold for the cell, counted against its
     /// memory (design D4 of `add-cell-hierarchy`): its file blocks, shared
-    /// ones included, the holes between them, its names, and its places in
-    /// the directories it reads. A fork starts
-    /// with its parent's. The volumes of its live views it owns count too (design D11), and
-    /// views of others' files do not.
+    /// ones included, the holes between them, its names, its `epoll`
+    /// interests, and its places in the directories it reads. A fork starts
+    /// with its parent's. The volumes of its live views it owns count too
+    /// (design D11), and views of others' files do not.
     pub fn charged(&self) -> u64 {
-        let own = self.used * BLOCK as u64 + self.holes * HOLE_COST + self.names + self.place_bytes;
+        let own = self.used * BLOCK as u64
+            + self.holes * HOLE_COST
+            + self.names
+            + self.interests * INTEREST_COST
+            + self.place_bytes;
         match self.views {
             None => own,
             Some(_) => own + self.owned_volumes(),
@@ -1706,6 +1722,21 @@ impl Tables {
             self.set_place(d, last.filter(|_| among && keep));
         }
         Ok(Some(taken))
+    }
+
+    /// Where [`read_dir`](Self::read_dir) of `fd` goes on from, to go back
+    /// to with [`set_dir_place`](Self::set_dir_place).
+    pub fn dir_place(&self, fd: Fd) -> Result<DirPlace> {
+        let place = self.place(self.description(fd)?).map(<[u8]>::to_vec);
+        Ok(DirPlace(self.desc(fd)?.offset, place))
+    }
+
+    /// Takes `fd` back to `place`, which [`dir_place`](Self::dir_place) gave.
+    pub fn set_dir_place(&mut self, fd: Fd, DirPlace(offset, place): DirPlace) {
+        if let (Ok(d), Ok(desc)) = (self.description(fd), self.desc_mut(fd)) {
+            desc.offset = offset;
+            self.set_place(d, place);
+        }
     }
 
     /// The entries of directory `ino` after `place`, or from the entry

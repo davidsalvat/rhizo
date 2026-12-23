@@ -525,7 +525,7 @@ fn ancestors_do_not_count() {
     g.check(&t, &ch).unwrap();
     // Moved out from under them, the grandchild would be a proxy.
     let fresh = &mut || 77;
-    t.reparent(3, HOST, Actor::Host, &none, fresh).unwrap();
+    t.reparent(3, HOST, Actor::Host, &none, 0, fresh).unwrap();
     assert_eq!(g.admits(&t, &[3]), Err(Error::Denied));
 }
 
@@ -576,7 +576,7 @@ fn a_cell_that_ends_takes_its_handles() {
         )
         .unwrap();
     let mut out = Vec::new();
-    t.end(2, &mut || 50).unwrap();
+    t.end(2, 0, &mut || 50).unwrap();
     g.cell_gone(2, &mut collect(&mut out));
     out.sort_unstable();
     let mut want = vec![on2, passed, held, kept];
@@ -934,7 +934,7 @@ fn apply(w: &mut World, op: &Op) -> Result<Vec<u32>, Error> {
             if id == 1 {
                 return Err(Error::Denied);
             }
-            let ended = tree.end(id, &mut || 999)?;
+            let ended = tree.end(id, 0, &mut || 999)?;
             for &p in &ended.promoted {
                 grants.moved(tree, p);
             }
@@ -950,7 +950,7 @@ fn apply(w: &mut World, op: &Op) -> Result<Vec<u32>, Error> {
             tree.add_copies(source, &[copy], &none, &mut |_, _, _| {})?;
             let r = grants.inherit(tree, source, &[copy]);
             if r.is_err() {
-                tree.end(copy, &mut || 999).unwrap();
+                tree.end(copy, 0, &mut || 999).unwrap();
             }
             r.map(|_| vec![])
         }
@@ -1477,7 +1477,7 @@ proptest! {
                 ),
             };
             let mut moved = w.tree.clone();
-            if moved.reparent(id, to, Actor::Host, &none, &mut || 999).is_err() {
+            if moved.reparent(id, to, Actor::Host, &none, 0, &mut || 999).is_err() {
                 continue;
             }
             let sub = moved.subtree(id).unwrap();
@@ -1520,13 +1520,13 @@ proptest! {
                 let before = w.tree.clone();
                 let mut t = w.tree.clone();
                 let planned = match narrow {
-                    false => t.plan_reparent(id, to, Actor::Host, &none, &mut || 999),
+                    false => t.plan_reparent(id, to, Actor::Host, &none, 0, &mut || 999),
                     true => t.plan_egress(id, Egress::None, ceiling.clone(), Actor::Host),
                 };
                 prop_assert_eq!(&t, &before, "planning changes nothing");
                 let mut made = before.clone();
                 let done = match narrow {
-                    false => made.reparent(id, to, Actor::Host, &none, &mut || 999),
+                    false => made.reparent(id, to, Actor::Host, &none, 0, &mut || 999),
                     true => made.set_egress(id, Egress::None, ceiling.clone(), Actor::Host),
                 };
                 let change = match planned {
@@ -1593,7 +1593,8 @@ fn ceilings_stay_within_the_parents() {
         Err(Error::Denied)
     );
     t.add_child(3, 1, wide, Actor::Host, &none).unwrap();
-    t.reparent(3, 2, Actor::Host, &none, &mut || 999).unwrap();
+    t.reparent(3, 2, Actor::Host, &none, 0, &mut || 999)
+        .unwrap();
     assert_eq!(t.get(3).unwrap().ceiling(), &Egress::None);
     assert!(
         t.set_egress(3, Egress::None, Egress::Full, Actor::Host)
@@ -1626,7 +1627,7 @@ fn a_move_brings_its_ends() {
     g.grant(&t, &ch, Actor::Cell(1), Object::Endpoint(e1), ask(all, 2))
         .unwrap();
     let change = t
-        .plan_reparent(5, 4, Actor::Host, &none, &mut || 999)
+        .plan_reparent(5, 4, Actor::Host, &none, 0, &mut || 999)
         .unwrap();
     let after = After::new(&t, &change);
     assert_eq!(
@@ -1805,7 +1806,7 @@ proptest! {
                 }
                 Shift::Reparent(c, to) => {
                     let (id, to) = (cell(*c), cells.get(to % (cells.len() + 1)).copied().unwrap_or(HOST));
-                    if let Ok(change) = w.tree.plan_reparent(id, to, Actor::Host, &none, &mut || 999) {
+                    if let Ok(change) = w.tree.plan_reparent(id, to, Actor::Host, &none, 0, &mut || 999) {
                         let checked = w.grants.admits_change(&w.tree, &change);
                         let after = After::new(&w.tree, &change);
                         prop_assert_eq!(checked, oracle::admits(&w.grants, after, change.cells()), "move of {} to {}", id, to);
@@ -2140,7 +2141,7 @@ fn an_offender_no_longer_above_as_the_oracle() {
 
     // Moved beside its manager's parent: the manager is no longer above.
     let change = t
-        .plan_reparent(3, 1, Actor::Host, &none, &mut || 999)
+        .plan_reparent(3, 1, Actor::Host, &none, 0, &mut || 999)
         .unwrap();
     let after = After::new(&t, &change);
     assert_eq!(
@@ -2150,7 +2151,7 @@ fn an_offender_no_longer_above_as_the_oracle() {
     assert_eq!(g.admits_change(&t, &change), Err(Error::Denied));
 
     // Its parent ends and it is promoted: the same.
-    let ended = t.end(5, &mut || 999).unwrap();
+    let ended = t.end(5, 0, &mut || 999).unwrap();
     assert_eq!(ended.promoted, [3]);
     g.moved(&t, 3);
     g.cell_gone(5, &mut |_, _| {});

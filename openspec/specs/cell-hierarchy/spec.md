@@ -90,13 +90,23 @@ be left without a parent.
 ### Requirement: Budgets carved from the parent
 A child's limits on memory, CPU time, sockets and descendants SHALL be
 carved from its parent's free budget when it is created: refused if they
-do not fit, given back when it ends (CPU time less what it used). A cell
-SHALL create children only while its limits on memory, sockets and
-descendants are finite, so a subtree never holds more than its root got.
+do not fit, given back when it ends (CPU time less what it used).
+What a cell used counts from where it is placed: a cell the host loads and
+places under a parent, and a copy, SHALL start from none. A cell SHALL
+create children only while its limits on memory, sockets and descendants
+are finite, so a subtree never holds more than its root got.
 
 #### Scenario: Fork bomb
 - **WHEN** a cell with a limit of 8 descendants and 64 MiB makes children that each try to make children without end
 - **THEN** at most 8 cells are made in its subtree, the rest are refused, another domain runs undisturbed, and everything comes back when the subtree ends
+
+#### Scenario: CPU time spent through children
+- **WHEN** a cell with a CPU time limit has children spin for it one after another, and each ends: killed, suspended and its snapshot dropped, made a template and dropped, with a parent below the cell, or while the cell is suspended
+- **THEN** the CPU time each used is gone from what the cell and its next children may use, and the rest of each child's limit comes back
+
+#### Scenario: CPU time used elsewhere
+- **WHEN** a file whose cell used more CPU time than the limit it gets is loaded and placed under a parent, runs there and ends, and so does a copy of a template whose cell used most of its limit
+- **THEN** each may use its whole limit there, and the parent pays only for what it used there
 
 ### Requirement: Reserved children only
 Every child's limits SHALL be reserved in full from its parent's budget
@@ -446,21 +456,32 @@ Each cell SHALL have a CPU weight from 1 to 10,000 (default 100). Busy
 domains SHALL share each CPU in proportion to their roots' weights
 whatever their numbers of cells, and cells of a domain by their weights
 flattened along the tree; an idle part's share SHALL go to the busy
-ones.
+ones. The time a cell runs SHALL count on every CPU that runs its
+threads, up to and including the slice it ends in.
 
 #### Scenario: Many cells do not buy CPU
 - **WHEN** on one CPU a domain of 16 spinning cells and a domain of one spinning cell, with equal weights, run for 2 s
 - **THEN** each domain gets half the CPU within 5 %
 
+#### Scenario: A cell that ends within its slice
+- **WHEN** a cell under an idle parent spins and exits before its slice ends
+- **THEN** the time it ran is charged to its domain
+
 ### Requirement: CPU caps per subtree
 A cell MAY have a CPU cap, a rate (such as 1.5 CPUs) bounding its whole
 subtree over each period of 100 ms. A child's cap SHALL be at most its
 parent's, caps SHALL only narrow, and a subtree that used its cap SHALL
-not run until the next period.
+not run until the next period, except for the slices its CPUs are in
+when the cap is used up. The time of every CPU that runs a cell's threads
+SHALL count.
 
 #### Scenario: Capped subtree
 - **WHEN** a subtree capped at 0.25 CPU spins next to an idle CPU
 - **THEN** it gets at most 25 % of the CPU plus one time slice per period
+
+#### Scenario: Threads on several CPUs
+- **WHEN** a cell capped at 0.25 CPU spins with four threads next to idle CPUs
+- **THEN** its threads together get at most 25 % of one CPU plus one time slice per period for each CPU that runs them
 
 ### Requirement: Accelerators are capabilities
 A cell SHALL reach an accelerator only through a handle with the rights

@@ -413,9 +413,17 @@ fn benchmarks(console: &mut impl Console) {
         "rhizo-ops syscall_ns={}",
         bench_ns(syscall_ticks()).unwrap_or(0)
     );
+    // A diff save and a first write to a clean page (task 4.1 of
+    // `diff-save`): after every figure the instruction counts gate, which
+    // it would move, and before those of timed runs only.
+    let [save, save_bytes, fault] = save_diff();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-save diff_ns={save} diff_bytes={save_bytes} track_fault_ns={fault}"
+    );
     // The exposure check near its bound of work (design D10 of
-    // `park-idle-cells`): after every figure the instruction counts gate,
-    // which it would move.
+    // `park-idle-cells`): after every figure the instruction counts gate
+    // and the diff save's, which it would move.
     let [check, units] = exposure();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),

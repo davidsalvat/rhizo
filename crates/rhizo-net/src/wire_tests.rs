@@ -1,8 +1,9 @@
 //! Host tests of the network card path: a [`Net`] on a [`QueueLink`]
 //! talks to a `smoltcp` peer (10.0.0.1) over an in-memory wire.
 
+use super::hostile::{dhcp, fix_checksums, without_memory};
 use super::tests::woken;
-use super::wire::{ORPHANS_MAX, Phy};
+use super::wire::{CLOSING_SHORT, ORPHANS_MAX, Phy};
 use super::*;
 use rhizo_hal::testing::QueueLink;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -411,6 +412,26 @@ fn closing_connections_give_way_at_once() {
     assert_eq!(kept(&mut w), [true, false, false, true, true]);
 }
 
+/// When the kernel is short, few stay in all, and it is the domain with the
+/// most that loses its own, open or ended cells alike.
+#[test]
+fn closing_connections_of_a_domain_with_few_stay_when_the_kernel_is_short() {
+    let mut w = World::new();
+    let few = open_in(&mut w, 1, 1);
+    w.net.release(few);
+    let many: Vec<_> = (0..CLOSING_SHORT + 4)
+        .map(|i| open_in(&mut w, 2 + i as u32 % 2, 2))
+        .collect();
+    many.into_iter().for_each(|s| w.net.release(s));
+    w.net.drop_network(3);
+    w.run(2);
+    w.net.trim_closing();
+    let mut want = vec![false; 5];
+    want.resize(CLOSING_SHORT + 4, true);
+    want.insert(0, true);
+    assert_eq!(kept(&mut w), want);
+}
+
 /// The one that leaves is one whose peer has all it was sent, if there is
 /// any, however old one still sending is.
 #[test]
@@ -493,6 +514,77 @@ fn udp_to_a_host_outside() {
         .unwrap();
     assert_eq!((got.as_slice(), r.from), (&b"query"[..], Some(to)));
     assert_eq!(w.net.recv(u, 100, false, &mut |_| true), Err(Error::Again));
+}
+
+/// The card's table grows under open sockets, DHCP's among them and places
+/// of closed ones taken again: each still gets its own answers.
+#[test]
+fn sockets_stay_themselves_as_their_table_grows() {
+    let mut w = World::new();
+    w.net.attach(&mut w.link, WireConfig::Dhcp, w.now, 1);
+    for kind in [2, 5] {
+        w.net.poll_wire(&mut w.link, w.now);
+        let asked = w.link.sent.pop_back().expect("asks for an address");
+        let xid = asked[46..50].try_into().unwrap();
+        let mut reply = dhcp(kind, xid, ME, 3600);
+        fix_checksums(&mut reply);
+        w.link.inbox.push_back(reply);
+        w.net.poll_wire(&mut w.link, w.now);
+    }
+    assert_eq!(w.net.wire_addr(), Some(ME));
+    w.run(5);
+
+    let to = Addr::Inet { ip: PEER, port: 53 };
+    let mut open: Vec<(Handle, u32)> = Vec::new();
+    for n in 0..150u32 {
+        if n % 5 == 4 {
+            let (closed, _) = open.remove(n as usize / 3);
+            w.net.release(closed);
+        }
+        let u = w.net.socket(Family::Inet, Type::Dgram).unwrap();
+        w.net.send(u, &n.to_be_bytes(), Some(&to)).unwrap();
+        open.push((u, n));
+        w.run(1);
+    }
+    for round in 0..2 {
+        for &(u, n) in &open {
+            assert_eq!(drain(&mut w.net, u).unwrap(), n.to_be_bytes(), "{round}");
+            w.net.send(u, &n.to_be_bytes(), Some(&to)).unwrap();
+            w.run(1);
+        }
+    }
+    assert_eq!(w.net.wire_addr(), Some(ME));
+}
+
+/// No memory for a larger table: the socket that needed it is refused, those
+/// open stay as they were, and it connects once there is memory.
+#[test]
+fn a_table_that_cannot_grow_refuses_one_more() {
+    let mut w = World::new();
+    let to = Addr::Inet { ip: PEER, port: 53 };
+    let open: Vec<Handle> = (0..128u32)
+        .map(|n| {
+            let u = w.net.socket(Family::Inet, Type::Dgram).unwrap();
+            w.net.send(u, &n.to_be_bytes(), Some(&to)).unwrap();
+            w.run(1);
+            u
+        })
+        .collect();
+    let s = w.net.socket(Family::Inet, Type::Stream).unwrap();
+    let echo = Addr::Inet { ip: PEER, port: 80 };
+    // More than a socket's buffers, less than the table.
+    let refused = without_memory(1 << 20, || w.net.connect(s, &echo));
+    assert_eq!(refused, Err(Error::NoMemory));
+    assert_eq!(w.net.wire_sockets(), 128);
+    for (n, &u) in (0u32..).zip(&open) {
+        assert_eq!(drain(&mut w.net, u).unwrap(), n.to_be_bytes());
+        w.net.send(u, b"again", Some(&to)).unwrap();
+        w.run(5);
+        assert_eq!(drain(&mut w.net, u).unwrap(), b"again");
+    }
+    assert_eq!(w.net.connect(s, &echo), Err(Error::InProgress));
+    w.run(20);
+    assert_eq!(w.net.connect(s, &echo), Ok(()));
 }
 
 /// A call that reaches the card, a TCP connection or a datagram out, says

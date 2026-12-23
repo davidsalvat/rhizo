@@ -100,8 +100,6 @@ use handles::*;
 pub use host::*;
 pub use image::*;
 use live::*;
-#[cfg(feature = "control")]
-pub use modules::LOCKFILES_TAKEN;
 pub use pages::*;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use pause::*;
@@ -113,8 +111,9 @@ pub use snapshot::*;
 pub use sockets::*;
 use views::*;
 pub use volumes::abandon_volume_request;
+use volumes::disk_looked;
 #[cfg(feature = "ktest")]
-pub use volumes::{VolumeError, detach_volume, volume_result};
+pub use volumes::{VolumeError, detach_volume, volume_result, volumes_change};
 
 /// How long a snapshot transfer through the network card may take for each
 /// [`TRANSFER_STEP`] bytes, to connect and to end (design D2 of
