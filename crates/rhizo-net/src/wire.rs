@@ -180,9 +180,19 @@ impl Wire {
         self.sockets.get_mut::<tcp::Socket>(handle)
     }
 
-    /// Whether `ip` is the host's: the gateway or a name server.
+    /// Whether the host hears what is sent to `ip`: the gateway, a name
+    /// server, a multicast group, or the broadcast address, everyone's or
+    /// the card's subnet's.
     pub(crate) fn is_host(&self, ip: [u8; 4]) -> bool {
-        self.gateway == Some(ip) || self.dns.contains(&Some(ip))
+        let subnet = |c: &IpCidr| {
+            let IpCidr::Ipv4(c) = c;
+            c.broadcast() == Some(ip.into())
+        };
+        self.gateway == Some(ip)
+            || self.dns.contains(&Some(ip))
+            || ip == [255; 4]
+            || (224..240).contains(&ip[0])
+            || self.iface.ip_addrs().iter().any(subnet)
     }
 
     fn set_address(&mut self, cidr: Option<([u8; 4], u8)>, gateway: Option<[u8; 4]>) {

@@ -916,6 +916,25 @@ fn floor_holds_the_host_and_carves_the_model() {
     assert_eq!(w.net.set_floor(&vec![net; max], &[]), Ok(()));
 }
 
+/// A datagram to the broadcast address, to the card's subnet's or to a
+/// multicast group reaches the host as one to its own address would: the
+/// floor holds these too.
+#[test]
+fn floor_holds_what_the_host_hears_too() {
+    let mut w = World::with_gateway(Some(PEER));
+    w.net.set_egress(3, Egress::Full);
+    let u = w.socket_in(3, Type::Dgram);
+    for ip in [[255; 4], [10, 0, 0, 255], [224, 0, 0, 251]] {
+        let to = Addr::Inet { ip, port: 53 };
+        assert_eq!(w.net.send(u, b"q", Some(&to)), Err(Error::Access), "{ip:?}");
+    }
+    let other = Addr::Inet {
+        ip: [10, 0, 0, 7],
+        port: 53,
+    };
+    assert_eq!(w.net.send(u, b"q", Some(&other)), Ok(1), "a neighbour");
+}
+
 /// The index rules (design D5 of `add-cell-modules`): carved out of the
 /// floor for builder networks only, within their own policy; another
 /// network allowed everywhere, a builder's renamed network (resumed) and a
