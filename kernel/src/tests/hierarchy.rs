@@ -7,6 +7,7 @@ use rhizo_cell::quota::Quota;
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(identifiers_are_per_domain),
+    ktest_case!(identifiers_are_never_used_twice),
     ktest_case!(a_placed_cell_keeps_its_thread),
     ktest_case!(a_restored_cell_keeps_its_thread),
     ktest_case!(tree_operations),
@@ -55,6 +56,47 @@ fn child(mib: u64, cells: u32) -> Spec {
 /// A cell that sleeps until it is ended.
 fn idle(host: &mut Host) -> u32 {
     spawn(host, "idle", &[])
+}
+
+/// Spec `cells`, "Identifiers are never used twice": past the last one no
+/// cell is made in any way or moved, and cells still end, their children
+/// promoted into domains of their own.
+fn identifiers_are_never_used_twice() {
+    // The four made below, then none.
+    let next = crate::cell::set_next_id(u32::MAX - rhizo_cap::limits::CELLS_MAX - 4);
+    let mut host = Host::new();
+    let [parent, a, b, asleep] = [(); 4].map(|()| idle(&mut host));
+    assert!(host.set_limits(parent, quota(64), 8));
+    let spec = Spec {
+        on_parent_end: OnParentEnd::Promote,
+        ..child(16, 0)
+    };
+    for id in [a, b] {
+        host.adopt(id, parent, spec.clone(), Actor::Host)
+            .expect("placed");
+    }
+    let snapshot = host.suspend(asleep).expect("suspended");
+
+    let image = crate::cell::test_image("idle");
+    let refused = Err(rhizo_cell::elf::ElfError::OutOfMemory);
+    assert_eq!(host.spawn(image, &[b"idle"], true, true), refused);
+    assert_eq!(host.fork(a, 2).unwrap_or_default(), []);
+    let resumed = host.resume(snapshot, Resume::Eager, true, true);
+    assert!(resumed.is_err(), "resumed with an identifier used before");
+    let moved = host.reparent(a, HOST, Actor::Host);
+    assert_eq!(moved, Err(TreeError::NoMemory));
+
+    assert!(host.kill(parent));
+    let domain = |id| host.tree().get(id).expect("promoted").domain();
+    let mut ids = [parent, a, b, asleep, domain(a), domain(b)];
+    ids.sort_unstable();
+    assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?} has one twice");
+    assert!(ids[0] != 0);
+    for id in [a, b] {
+        assert!(host.kill(id));
+    }
+    drop(host);
+    crate::cell::set_next_id(next);
 }
 
 /// Spec `linux-abi`, "Identifiers per domain": `getpid` and the first

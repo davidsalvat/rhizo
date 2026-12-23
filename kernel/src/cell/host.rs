@@ -441,7 +441,7 @@ impl Host {
         echo: bool,
     ) -> Result<u32, ElfError> {
         let _p = cost::scope(Part::Spawn);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let id = new_id().ok_or(ElfError::OutOfMemory)?;
         let random = start_random();
         let kernel = user::cell_kernel_half();
         let kernel_half = user::CELL_ROOT_HAS_KERNEL_HALF.then_some(&kernel);
@@ -487,7 +487,7 @@ impl Host {
         capture: bool,
         echo: bool,
     ) -> Result<u32, ExecError> {
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let id = new_id().ok_or(ElfError::OutOfMemory)?;
         let random = start_random();
         let kernel = user::cell_kernel_half();
         let kernel_half = user::CELL_ROOT_HAS_KERNEL_HALF.then_some(&kernel);

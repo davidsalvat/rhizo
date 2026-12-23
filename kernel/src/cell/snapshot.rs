@@ -284,10 +284,12 @@ impl Host {
                 return Err(snapshot);
             }
         }
+        let Some(id) = new_id() else {
+            return Err(snapshot);
+        };
         let Ok(pt) = PageTable::<Format>::new(&mut DirectMap, &mut || KernelFrames.alloc()) else {
             return Err(snapshot);
         };
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         if user::CELL_ROOT_HAS_KERNEL_HALF {
             pt.share_upper_half(&mut DirectMap, &user::cell_kernel_half());
         }
@@ -520,11 +522,11 @@ impl Host {
         capture: bool,
         echo: bool,
     ) -> Option<Box<Live>> {
+        let id = new_id()?;
         let pt = PageTable::<Format>::from_root(cell.root);
         let child = pt.fork_lower_half(&mut DirectMap, &mut KernelFrames).ok()?;
         // The child has the cell's quotas and none of its usage (design D3
         // of `add-cell-quotas`): what it shares stays counted to the cell.
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let cell = Cell {
             id,
             root: child.root(),

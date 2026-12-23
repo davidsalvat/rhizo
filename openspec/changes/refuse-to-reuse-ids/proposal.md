@@ -1,0 +1,41 @@
+# Proposal
+
+## Why
+
+Cells and domains take their identifiers from one 32-bit counter that wraps.
+The kernel takes for granted that none is used twice: they key the claim of
+a host operation, the owner of the FP registers, grants, sockets, the
+ownership tree and, for a domain, the file pages it shares. After 2^32 of
+them a new cell could get the identifier of a live one, or 0, which means
+"none". A cell with the right to spawn can get there alone: at 20 us each
+(an assumed rate) it takes about a day. What each table would then do was
+not followed; this change makes it impossible instead.
+
+## What Changes
+
+- Past the last identifier the kernel makes no cell: spawning, forking,
+  loading and resuming fail as they do without memory. Cells that run are
+  not disturbed.
+- The last 65,536 are kept for the new domains of cells promoted when their
+  parent ends, which cannot be refused. Cells are not moved in the tree
+  once only those are left.
+
+A suspended cell cannot resume in that kernel either. Its snapshot can be
+loaded in a new one.
+
+## Out of scope
+
+Identifiers of 64 bits: they are in the snapshot format, the control
+protocol and the key of every table.
+
+## Capabilities
+
+### Modified Capabilities
+
+- `cells`: identifiers are never used twice.
+
+## Impact
+
+`kernel/src/cell.rs` and the six places that took an identifier. A few
+instructions for each cell made. No format or protocol changes: the errors
+are those of memory running out.

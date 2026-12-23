@@ -158,7 +158,29 @@ pub enum Ending {
     Signal(i32),
 }
 
+/// The next identifier of a cell or a domain, which share one space.
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+/// Where cells stop getting identifiers. The rest is for the domains of
+/// cells promoted as their parents end, which cannot be refused: with no
+/// new cell and no move, each cell is promoted once at most (change
+/// `refuse-to-reuse-ids`).
+const CELL_IDS: u32 = u32::MAX - rhizo_cap::limits::CELLS_MAX;
+
+/// An identifier no cell or domain had in this boot; `None` once they run
+/// out. They key claims, grants, sockets and what a domain shares, so one
+/// used twice would give a cell what was another's.
+fn new_id() -> Option<u32> {
+    let next = |id| (id < CELL_IDS).then_some(id + 1);
+    NEXT_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, next)
+        .ok()
+}
+
+/// Makes `next` the next identifier; returns what it was.
+#[cfg(feature = "ktest")]
+pub fn set_next_id(next: u32) -> u32 {
+    NEXT_ID.swap(next, Ordering::Relaxed)
+}
 /// The kernel's generator, seeded from the hardware by [`init`]: each cell
 /// splits its own off it (design D2 of `add-crypto-random`).
 static RANDOM: Global<Batched> = Global::new(Batched::new(Generator::from_key([0; 32])));

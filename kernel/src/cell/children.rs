@@ -201,8 +201,8 @@ impl Host {
     /// The program at `path` in live cell `by`'s files, started with
     /// `argv` on a copy of them, its output kept as `by`'s is.
     fn program_of(&mut self, by: u32, path: &[u8], argv: &[Vec<u8>]) -> Result<Box<Live>, u16> {
+        let id = new_id().ok_or(ENOMEM)?;
         let (parent, wake) = self.take_cell(by).ok_or(ENOENT)?;
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let kernel = user::cell_kernel_half();
         let kernel_half = user::CELL_ROOT_HAS_KERNEL_HALF.then_some(&kernel);
         let argv: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
