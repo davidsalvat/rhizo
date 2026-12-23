@@ -484,15 +484,24 @@ instruction counts with the default. A class may hold only timings that
 `environments.<env>` has. Any other entry fails the gate, so a class can
 neither loosen an instruction count nor add a metric.
 
-A run whose class has no baselines records its timings and does not gate
-them (change `bench-class-gates`): over 40 runs on main, seven CPU models
-served the job, each at its own level (median ratio of its timings to the
-default from 0.68 to 1.04), and every timing failure but one was a class
-compared against another class's values. Its deterministic metrics,
-instruction counts and missing metrics still gate. The gate prints:
+A run whose class has no baselines does not gate its timings against
+any one class's values (change `bench-class-gates`): over 40 runs on main,
+seven CPU models served the job, each at its own level (median ratio of
+its timings to the default from 0.68 to 1.04), and every timing failure
+but one was a class compared against another class's values. Its
+deterministic metrics, instruction counts and missing metrics still gate.
+
+No class runs several times slower than every known one, though, and a
+fault does (change `gate-unknown-classes`): in December 2026 a suspend
+regression read 6.3 to 12.9 times the slowest known class on 12 runs of
+unknown classes, all green, while no earlier run read more than 1.63. So
+each gated timing name of an unknown class is compared, over its VMMs
+together (geometric mean, as the learned gates below), with the slowest
+value any known class holds for it (the default's or a class's), and
+fails beyond 3 times. The gate prints:
 
 ```
-unknown runner class: <model>; timings recorded, not gated
+unknown runner class: <model>; timings checked against 3 times the slowest known class
 ```
 
 An environment with no classes at all (`dedicated`) gates timings against
