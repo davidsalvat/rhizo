@@ -62,6 +62,12 @@ impl Host {
         }
     }
 
+    /// Whether cells share by weight now, not round robin.
+    #[cfg(feature = "ktest")]
+    pub fn shares_by_weight(&self) -> bool {
+        self.by_weight
+    }
+
     #[inline(always)]
     pub(super) fn reshare_if_by_weight(&mut self) {
         if self.by_weight {

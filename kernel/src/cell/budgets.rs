@@ -30,6 +30,11 @@ pub(super) fn any() -> bool {
     ANY.load(Ordering::Relaxed)
 }
 
+/// The time deadlines are compared at; 0 while none was ever set.
+pub(super) fn clock() -> u64 {
+    if any() { now_ns() } else { 0 }
+}
+
 fn budget(b: NetBudget) -> rhizo_net::Budget {
     rhizo_net::Budget {
         bps: b.bps,
@@ -55,8 +60,7 @@ impl Host {
     ) -> Result<(), TreeError> {
         self.tree.get().get(id).ok_or(TreeError::NotFound)?;
         ANY.store(true, Ordering::Relaxed);
-        let live =
-            !self.suspended.contains(&id) && !self.templates.iter().any(|(c, ..)| c.id == id);
+        let live = !self.stopped(id);
         let old = self.tree.get().net(id);
         let now = now_ns();
         self.tree_mut(|t| {
@@ -117,6 +121,19 @@ impl Host {
         if any() {
             let now = now_ns();
             self.tree_mut(|t| t.pause(id, now));
+        }
+    }
+
+    /// Whether cell `id` is suspended or a template.
+    fn stopped(&self, id: u32) -> bool {
+        self.suspended.contains(&id) || self.templates.iter().any(|(c, ..)| c.id == id)
+    }
+
+    /// Cell `id` was promoted, perhaps with an ancestor's deadline: its
+    /// clock runs only while the cell does.
+    pub(super) fn pause_if_stopped(&mut self, id: u32) {
+        if any() && self.stopped(id) {
+            self.pause_deadline(id);
         }
     }
 
