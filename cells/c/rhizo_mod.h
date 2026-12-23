@@ -10,10 +10,10 @@
  * request per message, one reply per message.
  *
  * Server. A command's `main` calls `rz_main(argc, argv, command)`: run as
- * `PROGRAM --rhizo-serve`, it prints `warm` and sleeps 50 ms, where the
- * host freezes it as the module's template; each copy then serves its
- * parent on `/run/rhizo/chan/parent` until end of file. Otherwise it runs
- * `command` once, as a plain program. A request is `{"id": N, "argv":
+ * `PROGRAM --rhizo-serve`, it prints `warm` and sleeps until it has a
+ * parent, however late the host freezes it as the module's template; each
+ * copy then serves its parent on `/run/rhizo/chan/parent` until end of
+ * file. Otherwise it runs `command` once, as a plain program. A request is `{"id": N, "argv":
  * [TEXT...], "stdin": TEXT, "files": {PATH: TEXT}}` (all but `argv`
  * optional): the files are written, then `command` runs in this program
  * with that argv and standard input, and the reply is `{"id": N,
@@ -304,10 +304,18 @@ static int rz_serve(int (*command)(int, char **)) {
     static char msg[RZ_MESSAGE], reply[RZ_MESSAGE];
     printf("warm\n");
     fflush(stdout);
-    nanosleep(&(struct timespec){0, 50000000}, NULL);
-    int ch = open("/run/rhizo/chan/parent", O_RDWR);
-    if (ch < 0)
+    /* A copy starts to serve at the end of the sleep it was frozen in, so
+     * the step is short. A server never frozen wakes up at each until its
+     * host ends it: a builder's life is short. */
+    int ch;
+    do {
+        nanosleep(&(struct timespec){0, 50000000}, NULL);
+        ch = open("/run/rhizo/chan/parent", O_RDWR);
+    } while (ch < 0 && errno == ENOENT); /* no copy yet */
+    if (ch < 0) {
+        perror("/run/rhizo/chan/parent");
         return 1;
+    }
     ssize_t n;
     while ((n = read(ch, msg, sizeof msg)) > 0) {
         size_t len = rz_run(msg, (size_t)n, command, reply);
