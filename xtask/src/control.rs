@@ -4463,7 +4463,7 @@ fn send_with(stream: &UnixStream, bytes: &[u8], fd: std::os::fd::RawFd) -> Resul
     Ok(())
 }
 
-/// Spec `control-plane`, "Scoped host access" (change
+/// Spec `control-plane`, "Promotion under a scope" (change
 /// `refuse-scoped-promotion`): over `stream`, scoped to cell `root`, no new
 /// cell may be one that is promoted when its parent ends, nor a copy of a
 /// cell the `operator` gave that policy; ending its parent is allowed, and

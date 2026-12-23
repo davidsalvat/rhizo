@@ -22,7 +22,7 @@ of its source, with the same result.
 
 ## Impact
 
-- Specs: `control-plane` ("Scoped host access").
+- Specs: `control-plane` (a new requirement).
 - Code: `kernel/src/control/tree.rs`, `xtask`.
 - No change of the protocol. A client that used `promote` through a scoped
   socket is now refused.
