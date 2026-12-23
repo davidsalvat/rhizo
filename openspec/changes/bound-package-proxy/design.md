@@ -4,7 +4,10 @@
   request's deadline. It bounds memory to one page and makes a file asked for
   twice fetched once, with no table of downloads under way. The builder's
   script asks for one thing at a time, so it loses nothing. A client that
-  downloads in parallel (`pip` through `rhizo proxy`) does. Lost: a mutex per
+  downloads in parallel (`pip` through `rhizo proxy`) does. A `rhizo proxy`
+  that serves several builds makes them wait for each other: one build's slow
+  file delays the others' until it ends, or until the 30 minutes of its request,
+  and theirs count that wait. Files in the cache wait for nobody. Lost: a mutex per
   hash plus a limit of pages at once.
 - **D2. `503` for a build past its requests, never `403`.** The builder's
   script reads `403` as the end of its build and goes on to run the package's
@@ -17,7 +20,11 @@
   for each small object. The derived type holds nothing it does not name, and a
   file must have the fields PEP 691 requires, so what is kept is a small
   multiple of what was read.
-- **D5. The VM's memory as the most a transfer brings.** The kernel makes a
-  snapshot whole in its memory before it sends it.
+- **D5. The VM's memory as the most a transfer brings.** The kernel makes the
+  bytes whole in its memory before it sends the first: a cell's or a
+  template's, with its shared pages copied in (`save`, also with views), a
+  tracked save or a diff (`save_tracked`), and a bundle (`save_tree`). So no
+  honest save is refused. The time follows the size at the kernel's own pace:
+  it gives up on a MiB that takes longer than 10 s (`TRANSFER_STALL_NS`).
 - **D6. No time limit in the script.** The host ends a build that takes too
   long. A second number inside the cell would have to follow it.

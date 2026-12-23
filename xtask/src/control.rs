@@ -1073,6 +1073,10 @@ const TOKEN_WAIT: Duration = Duration::from_secs(2);
 /// How long the guest may send nothing of a transfer it began.
 const STALL_WAIT: Duration = Duration::from_secs(60);
 
+/// How much longer than [`STALL_WAIT`] a whole transfer may take for each
+/// MiB it brought: what the kernel gives itself (`TRANSFER_STALL_NS`).
+const MIB_WAIT: Duration = Duration::from_secs(10);
+
 /// The host's end of a snapshot transfer (design D2 of `snapshots-on-disk`):
 /// a TCP listener the guest on a VMM reaches through its network card. It
 /// takes only a connection from the guest's address that first sends the
@@ -1157,8 +1161,8 @@ impl Transfer {
     }
 
     /// Receives, in a thread, everything the guest sends until it closes: an
-    /// error past `most` bytes, or once it sends nothing for
-    /// [`STALL_WAIT`].
+    /// error past `most` bytes, once it sends nothing for [`STALL_WAIT`],
+    /// or once it is that much behind a MiB in [`MIB_WAIT`].
     pub fn receive(self, most: u64) -> thread::JoinHandle<Result<Vec<u8>>> {
         thread::spawn(move || receive(&self.accept()?, most, STALL_WAIT))
     }
@@ -1176,16 +1180,28 @@ impl Transfer {
 }
 
 /// What `stream` sends until it closes, as [`Transfer::receive`] takes it.
-fn receive(stream: &std::net::TcpStream, most: u64, stall: Duration) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    stream
-        .set_read_timeout(Some(stall))
-        .and_then(|()| stream.take(most.saturating_add(1)).read_to_end(&mut bytes))
-        .map_err(|e| format!("transfer: {e}"))?;
-    if bytes.len() as u64 > most {
-        return Err(format!("transfer: the guest sends more than {most} bytes"));
+fn receive(mut stream: &std::net::TcpStream, most: u64, stall: Duration) -> Result<Vec<u8>> {
+    let started = Instant::now();
+    let (mut bytes, mut buf) = (Vec::new(), vec![0; 1 << 16]);
+    loop {
+        let due = stall + MIB_WAIT * (bytes.len() >> 20) as u32;
+        let left = due.saturating_sub(started.elapsed()).min(stall);
+        if left.is_zero() {
+            return Err("transfer: the guest sends too slowly".into());
+        }
+        let read = stream
+            .set_read_timeout(Some(left))
+            .and_then(|()| stream.read(&mut buf));
+        match read {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => bytes.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("transfer: {e}")),
+        }
+        if bytes.len() as u64 > most {
+            return Err(format!("transfer: the guest sends more than {most} bytes"));
+        }
     }
-    Ok(bytes)
 }
 
 /// The listener, which has a connection once it is readable.
@@ -6010,6 +6026,16 @@ mod tests {
         let (_guest, host) = pair();
         let t0 = Instant::now();
         assert!(receive(&host, 4, Duration::from_millis(100)).is_err());
+        assert!(t0.elapsed() < long);
+        // A byte now and then does not keep it going.
+        let (mut guest, host) = pair();
+        thread::spawn(move || {
+            while guest.write_all(b"1").is_ok() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let t0 = Instant::now();
+        assert!(receive(&host, 1 << 20, Duration::from_millis(300)).is_err());
         assert!(t0.elapsed() < long);
     }
 
