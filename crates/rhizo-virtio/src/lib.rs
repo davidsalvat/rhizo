@@ -1,7 +1,8 @@
 //! Virtio devices: a network card (spec `networking`, design D1 and D3 of
 //! `add-virtio-net`, D1 of `add-virtio-pci`), a socket device
-//! ([`vsock`], change `control-over-vsock`) and a balloon that takes
-//! reports of free memory ([`balloon`], design D8 of `park-idle-cells`).
+//! ([`vsock`], change `control-over-vsock`), a balloon that takes
+//! reports of free memory ([`balloon`], design D8 of `park-idle-cells`)
+//! and a disk ([`blk`], design D3 of `add-volumes`).
 //!
 //! [`VirtioNet::probe`] brings up a virtio-mmio device (version 2, the
 //! modern interface) and [`VirtioNet::probe_pci`] a modern virtio-pci one
@@ -20,6 +21,7 @@ use alloc::vec::Vec;
 use rhizo_hal::{DeviceRegisters, NetLink, PhysicalMemory};
 
 pub mod balloon;
+pub mod blk;
 pub mod pci;
 pub mod vsock;
 
@@ -51,6 +53,8 @@ pub mod reg {
 pub const MAGIC: u32 = 0x7472_6976;
 /// Device ID of a network card.
 pub const NET_DEVICE: u32 = 1;
+/// Device ID of a disk.
+pub const BLOCK_DEVICE: u32 = 2;
 /// Device ID of a socket device (virtio-vsock).
 pub const VSOCK_DEVICE: u32 = 19;
 /// Device ID of a memory balloon.
@@ -112,6 +116,8 @@ pub enum ProbeError {
     Queue(u16),
     /// No frame for the rings or buffers.
     OutOfMemory,
+    /// The device did not answer during its setup, and the caller gave up.
+    NoAnswer,
 }
 
 /// How the driver reaches the device.
@@ -441,8 +447,21 @@ fn mmio<R: DeviceRegisters>(mut regs: R, device: u32) -> Result<Transport<R>, Pr
 /// Resets the device and negotiates `VIRTIO_F_VERSION_1` and those bits of
 /// `wanted` (the first feature word) it offers; returns them.
 fn negotiate<R: DeviceRegisters>(regs: &mut Transport<R>, wanted: u32) -> Result<u32, ProbeError> {
+    negotiate_until(regs, wanted, &mut || false)
+}
+
+/// [`negotiate`], waiting for the device's reset only until `give_up`,
+/// asked between two looks at it, says to stop.
+fn negotiate_until<R: DeviceRegisters>(
+    regs: &mut Transport<R>,
+    wanted: u32,
+    give_up: &mut dyn FnMut() -> bool,
+) -> Result<u32, ProbeError> {
     regs.set_status(0);
     while regs.status() != 0 {
+        if give_up() {
+            return Err(ProbeError::NoAnswer);
+        }
         core::hint::spin_loop(); // the reset is not done yet
     }
     regs.set_status(ACKNOWLEDGE);
