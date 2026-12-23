@@ -53,6 +53,8 @@ runs:
           | sudo tee /etc/udev/rules.d/99-kvm4all.rules
         sudo udevadm control --reload-rules
         sudo udevadm trigger --name-match=kvm || true
+        # The CPU, for failures that depend on it.
+        grep -m1 "model name" /proc/cpuinfo || true
 
     - name: Install the pinned Rust toolchain
       # Reads rust-toolchain.toml (channel, components, targets).
