@@ -622,11 +622,14 @@ impl Tables {
                             None
                         });
                     }
-                    Node::File(File {
+                    let mut file = File {
                         size,
                         blocks,
                         public: false,
-                    })
+                    };
+                    let len = file.blocks.len();
+                    file.cut(len); // an older one may end in holes
+                    Node::File(file)
                 }
                 2 => Node::Socket(r.u64()?),
                 3 => Node::Kept(match r.u8()? {
@@ -727,17 +730,10 @@ impl Tables {
         if !r.0.is_empty() {
             return Err(DecodeError::Truncated);
         }
-        let (used, names) = match whole {
-            Some(b) => (b.fs.used, b.fs.names),
+        let ((used, holes), names) = match whole {
+            Some(b) => ((b.fs.used, b.fs.holes), b.fs.names),
             None => (
-                inodes
-                    .iter()
-                    .flatten()
-                    .map(|i| match &i.node {
-                        Node::File(f) => f.held(),
-                        _ => 0,
-                    })
-                    .sum(),
+                File::held_among(inodes.iter().flatten()),
                 inodes
                     .iter()
                     .flatten()
@@ -766,6 +762,7 @@ impl Tables {
             fds,
             cwd,
             used,
+            holes,
             names,
             socket_descs,
             pipes,
