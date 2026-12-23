@@ -26,22 +26,28 @@ Two faults follow:
 ## What Changes
 
 - **A request that ends a watch (D1).** `unwatch` names the identifier
-  of an `output`, `run` or `fork` request. The kernel takes that
-  identifier out of every cell's list of watchers. Output of a cell with
+  of an `output`, `run` or `fork` request and the cells it watches. The
+  kernel takes that identifier out of those cells' lists of watchers,
+  with no walk of the whole table of cells. Output of a cell with
   no watcher left is kept within the bound of today (`KEPT_OUTPUT`,
   1 MiB) for the next watcher, as it is before the first one.
 - **The relay says goodbye for its clients (D2).** When a client's
   connection closes, the server of `rhizo up` sends `unwatch` for each
-  of that client's watching requests. A client never names another
+  of that client's watching requests. A read of 0 bytes, an error, or a
+  failed write counts as gone, a client that shut down only its write
+  side included. A client never names another
   client's request: the relay maps identifiers per connection.
 - **Output on its way to a client that has gone is kept for the next
   `attach` (D3).** The relay holds what the kernel sends to a watch
   whose client has gone, until the kernel answers its `unwatch`, and
-  gives it to the next watch of the same cell. It is in the frame order
-  of the control channel, so no line is lost and none is shown twice.
-- **A bound on watchers per cell (D4).** At most 16. A watching request
-  over the bound is refused with `Error::Invalid` and a reason, so a
-  host that never says goodbye cannot grow the list either.
+  gives it to the next watch of the same cell, after the kernel accepted
+  it and before the kernel's kept output. Rules on the frame order of
+  the control channel hold each chunk once, and nothing a live watcher
+  saw. Up to 1 MiB per cell and 16 MiB in all.
+- **A bound on watchers per cell (D4).** A scoped `output` is refused
+  from 8 watchers on, an operator's from 16, with `Error::Invalid` and
+  a reason. A host that never says goodbye cannot grow the list, and a
+  scoped client cannot lock the operator out.
 - **Protocol version (D5).** A new version, to be given by the
   coordinator when the code is ready. A kernel of the version before
   is relayed as today, with D3 still keeping the lost line.
@@ -60,8 +66,7 @@ Two faults follow:
 - Specs: `control-plane`, a requirement "Watches end with their client".
 - Code:
   - `crates/rhizo-control`: `Request::Unwatch(u32)` and its version;
-  - `kernel/src/control.rs`: the request, the bound at the three places
-    that add a watcher (`run`, `fork`, `output`);
+  - `kernel/src/control.rs`: the request, and the bounds on `output`;
   - `cli/src/serve.rs`: `unwatch` on close, the output kept for the
     next watch of the cell;
   - `xtask/src/control.rs`: the `control` step's new scenarios.
