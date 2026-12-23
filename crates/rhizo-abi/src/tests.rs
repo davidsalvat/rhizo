@@ -509,6 +509,18 @@ fn mmap_places_large_regions_on_large_pages_and_munmap_frees_them() {
     assert_eq!(w.call(MUNMAP, &[small + 1, 10]).0, -EINVAL);
 }
 
+/// A `MAP_FIXED` mapping that starts below the first address `mmap` gives
+/// and ends past the next: the mappings that follow go after it.
+#[test]
+fn mmap_goes_on_after_a_fixed_mapping_across_its_first_address() {
+    let mut w = World::new(Arch::Aarch64);
+    let anon = MAP_ANONYMOUS | MAP_PRIVATE;
+    let across = [MMAP_BASE - 4096, 3 * 4096, 3, anon | MAP_FIXED, u64::MAX, 0];
+    assert_eq!(w.call(MMAP, &across).0 as u64, MMAP_BASE - 4096);
+    let next = w.call(MMAP, &[0, 4096, 3, anon, u64::MAX, 0]).0;
+    assert_eq!(next as u64, MMAP_BASE + 2 * 4096);
+}
+
 /// What a dynamic loader does with a library (spec `linux-abi`, file
 /// mappings): map it whole read-only, map its data over part of it with
 /// `MAP_FIXED`, its `.bss` anonymously, and make the gap inaccessible.
@@ -1107,6 +1119,20 @@ fn directories_names_and_metadata() {
             .0,
         -EINVAL
     );
+}
+
+/// Entries `getdents64` could not hand over (`EFAULT`) are in the next
+/// answer.
+#[test]
+fn getdents64_keeps_the_entries_it_could_not_write() {
+    let mut w = World::new(Arch::Aarch64);
+    w.fs.put_file(b"/d/a", b"").unwrap();
+    let d = name(&mut w, "/d");
+    let dir = w.call(OPENAT, &[AT_FDCWD, d, 0x4000 /* O_DIRECTORY */]).0 as u64;
+    assert_eq!(w.call(61, &[dir, DATA, 24]).0, 24, "`.` alone");
+    assert_eq!(w.call(61, &[dir, 8, 512]).0, -EFAULT);
+    assert_eq!(w.call(61, &[dir, DATA, 512]).0, 48, "`..` and `a`");
+    assert_eq!(w.peek(DATA + 24 + 19, 2), b"a\0");
 }
 
 #[test]

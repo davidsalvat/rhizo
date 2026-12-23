@@ -625,6 +625,17 @@ impl Tables {
         Ok(())
     }
 
+    /// Moves the first `n` entries of `epfd` behind the others, so that the
+    /// next wait looks at those first.
+    pub fn epoll_rotate(&mut self, epfd: Fd, n: usize) -> Result<()> {
+        let i = self.epoll_of(epfd)?;
+        if let Object::Epoll(list) = self.object_mut(i) {
+            let n = n.min(list.len());
+            list.rotate_left(n);
+        }
+        Ok(())
+    }
+
     /// Drops `fd` from every interest list (it was closed).
     pub(crate) fn forget_interest(&mut self, fd: Fd) {
         for i in 0..self.objects.len() {

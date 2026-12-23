@@ -858,9 +858,14 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     match cx.fs.read_dir(fd as u32, emit) {
         Err(e) => err(e),
         Ok(0) if full => -EINVAL, // the next entry does not fit
-        Ok(_) => match cx.write(addr, &out) {
+        Ok(taken) => match cx.write(addr, &out) {
             Ok(()) => out.len() as i64,
-            Err(_) => -EFAULT,
+            Err(_) => {
+                // The next answer has the entries this one lost.
+                let back = -(taken as i64);
+                let _ = cx.fs.seek(fd as u32, back, rhizo_fs::Whence::Current);
+                -EFAULT
+            }
         },
     }
 }
