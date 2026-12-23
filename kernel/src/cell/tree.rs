@@ -905,8 +905,9 @@ impl Host {
 
     /// Suspends every live cell of `id`'s subtree at `by`'s request (spec
     /// `cell-hierarchy`: ownership is not scheduling, so only on request);
-    /// returns each suspended cell's identifier and snapshot. A cell whose
-    /// snapshot does not fit keeps running.
+    /// returns each suspended cell's identifier and snapshot. A cell that
+    /// [`suspend`](Host::suspend) refuses keeps running: one whose snapshot
+    /// does not fit, or one holding a handle's `O_PATH` descriptor.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")

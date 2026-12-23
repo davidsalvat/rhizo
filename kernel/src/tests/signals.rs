@@ -3,6 +3,7 @@
 //! and `SIGPIPE` raised by the kernel; and signals between cells.
 
 use super::*;
+use rhizo_cap::{Actor, Rights};
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -22,6 +23,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(signal_between_cells),
     ktest_case!(signal_to_suspended_cell),
     ktest_case!(a_notice_filed_before_a_resume_follows_the_cell),
+    ktest_case!(signal_through_a_grant),
+    ktest_case!(a_handle_descriptor_forks_but_is_not_suspended),
 ];
 
 /// One part of `cells/c/signals.c`, alone in its cell: how it ended and
@@ -220,10 +223,7 @@ fn signal_to_suspended_cell() {
 /// cell (design D8): the resume renames it where the tree rekeys the cell.
 fn a_notice_filed_before_a_resume_follows_the_cell() {
     let mut host = Host::new();
-    let target = spawn(&mut host, "peers", &[b"target"]);
-    while host.output(target) != Some(b"ready\n") {
-        host.step();
-    }
+    let target = target_root(&mut host);
     let snapshot = host.suspend(target).expect("suspend");
     assert!(Host::file_signal(target, 15), "filed");
     let resumed = host
@@ -232,4 +232,64 @@ fn a_notice_filed_before_a_resume_follows_the_cell() {
     assert_ne!(resumed, target, "a new number");
     host.run(|h| h.finished(resumed).is_some());
     assert_eq!(ended(&host, resumed), (Ending::Signal(15), "".into()));
+}
+
+/// What `peers grant` and `peers hold` print before sending: an `O_PATH`
+/// descriptor reads nothing, and the signal right alone opens no channel.
+const THROUGH: &str = "read: -1 errno 9\nobserve: -1 errno 13\ninput: -1 errno 13\n";
+
+/// A `peers target` root, once its handler is in.
+fn target_root(host: &mut Host) -> u32 {
+    let target = spawn(host, "peers", &[b"target"]);
+    while host.output(target) != Some(b"ready\n") {
+        host.step();
+    }
+    target
+}
+
+/// A root holding only the signal right on another domain's root sends it
+/// `SIGTERM` with `pidfd_send_signal` on the handle's entry, opened with
+/// `O_PATH`; the target's handler sees no sender's number. The right opens
+/// no channel to observe the target or give it input (spec
+/// `cell-hierarchy`, "Signal right alone").
+fn signal_through_a_grant() {
+    let mut host = Host::new();
+    let target = target_root(&mut host);
+    let holder = spawn(&mut host, "peers", &[b"grant", b"peer"]);
+    host.grant(Actor::Host, holder, target, Rights::SIGNAL, b"peer")
+        .expect("signal right");
+    host.run(|h| h.finished(holder).is_some() && h.finished(target).is_some());
+    let sent = alloc::format!("{THROUGH}pidfd_send_signal: 0 errno 0\n");
+    assert_eq!(ended(&host, holder), (Ending::Exit(0), sent));
+    let out = "ready\nSIGTERM from 0 code 0\n";
+    assert_eq!(ended(&host, target), (Ending::Exit(0), out.into()));
+}
+
+/// A cell holding a handle's `O_PATH` descriptor is not suspended: no
+/// snapshot records the descriptor before format version 20, and it is
+/// never dropped. A fork shares it in memory, as any descriptor, and the
+/// copy signals through the handle it inherits.
+fn a_handle_descriptor_forks_but_is_not_suspended() {
+    let mut host = Host::new();
+    let target = target_root(&mut host);
+    let holder = spawn(&mut host, "peers", &[b"hold", b"peer"]);
+    host.grant(Actor::Host, holder, target, Rights::SIGNAL, b"peer")
+        .expect("signal right");
+    let ready = alloc::format!("{THROUGH}ready\n");
+    host.run(|h| h.output(holder) == Some(ready.as_bytes()));
+    assert!(host.holds_handle_fds(holder));
+    assert!(host.suspend(holder).is_none(), "refused");
+    let copy = host.fork(holder, 1).expect("fork")[0];
+    assert!(host.write_file(copy, b"/go", b""));
+    host.run(|h| h.finished(copy).is_some() && h.finished(target).is_some());
+    let (ending, out) = ended(&host, copy);
+    assert_eq!(ending, Ending::Exit(0));
+    assert!(out.ends_with("pidfd_send_signal: 0 errno 0\n"), "{out}");
+    let got = "ready\nSIGTERM from 0 code 0\n";
+    assert_eq!(ended(&host, target), (Ending::Exit(0), got.into()));
+    assert!(
+        host.output(holder) == Some(ready.as_bytes()),
+        "still running, waiting"
+    );
+    assert!(host.kill(holder));
 }
