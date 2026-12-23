@@ -13,6 +13,11 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cascade_and_promote),
     ktest_case!(files_count_in_the_memory_limit),
     ktest_case!(a_reserved_root_keeps_its_memory),
+    ktest_case!(memory_lowered_while_suspended_holds),
+    ktest_case!(memory_raised_while_suspended_holds),
+    ktest_case!(sockets_limited_while_suspended_hold),
+    ktest_case!(cpu_time_limited_while_suspended_holds),
+    ktest_case!(a_suspended_cell_keeps_what_it_holds),
     ktest_case!(a_reserved_root_copies_file_pages),
     ktest_case!(kernel_endpoint_requests),
     ktest_case!(endless_requests_do_not_hold_the_host),
@@ -350,6 +355,144 @@ fn a_reserved_root_keeps_its_memory() {
     );
     drop(host);
     assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Suspends `cell`, has the host change its limits, and resumes it.
+fn limit_suspended(host: &mut Host, cell: u32, change: impl Fn(&mut Limits)) -> u32 {
+    let snapshot = host.suspend(cell).expect("suspended");
+    let mut limits = host.tree().get(cell).expect("in the tree").limits();
+    change(&mut limits);
+    host.set_tree_limits(cell, limits, Actor::Host)
+        .expect("they fit");
+    host.resume(snapshot, Resume::Eager, true, false)
+        .unwrap_or_else(|_| panic!("not resumed"))
+}
+
+/// Spec `cell-hierarchy`, "Limits changed while suspended": a cell whose
+/// memory limit went from `was` to `is` MiB while it was suspended gets that
+/// much, and no more.
+fn takes_memory(was: u64, is: u64) {
+    let mut host = Host::new();
+    let cell = spawn(&mut host, "hog", &[b"wait", b"hold"]);
+    assert!(host.set_quota(cell, quota(was)));
+    host.run_until(crate::cell::now_ns() + 20_000_000, |_| false);
+    let cell = limit_suspended(&mut host, cell, |l| l.memory = is * MIB);
+    assert!(host.write_file(cell, b"/go", b""));
+    host.run(|h| h.output(cell) == Some(b"exhausted\n"));
+    let charged = host.charged_frames(cell).expect("still live") * FRAME_SIZE;
+    assert!(
+        charged > (is - 2) * MIB && charged <= is * MIB,
+        "{charged} bytes with {is} MiB, {was} before"
+    );
+    assert!(host.kill(cell));
+}
+
+fn memory_lowered_while_suspended_holds() {
+    takes_memory(32, 16);
+}
+
+fn memory_raised_while_suspended_holds() {
+    takes_memory(16, 32);
+}
+
+/// The same for sockets.
+fn sockets_limited_while_suspended_hold() {
+    let mut host = Host::new();
+    let cell = spawn(&mut host, "limits", &[b"wait"]);
+    host.run(|h| h.output(cell) == Some(b"ready\n"));
+    let cell = limit_suspended(&mut host, cell, |l| l.sockets = 3);
+    assert!(host.write_file(cell, b"/go", b""));
+    host.run(|_| false);
+    let (ending, out) = ended(&host, cell);
+    assert_eq!(ending, Ending::Exit(0));
+    assert!(out.contains("sockets 3 errno 23"), "{out}");
+}
+
+/// The same for CPU time.
+fn cpu_time_limited_while_suspended_holds() {
+    let mut host = Host::new();
+    let cell = spawn(&mut host, "spin", &[]);
+    host.run_until(crate::cell::now_ns() + 50_000_000, |_| false);
+    let cell = limit_suspended(&mut host, cell, |l| l.cpu_ns = 2_000_000_000);
+    host.run_until(crate::cell::now_ns() + 15_000_000_000, |h| {
+        h.finished(cell).is_some()
+    });
+    let ending = host.finished(cell).map(|f| f.ending);
+    assert_eq!(ending, Some(Ending::OutOfCpu));
+}
+
+/// Spec `cell-hierarchy`, "Limits changed while suspended": a suspended
+/// cell counts for what it holds, as a running one: its memory limit cannot
+/// go below it, nor a child take of it; and what is set aside for it is
+/// what its limit leaves, after each change.
+fn a_suspended_cell_keeps_what_it_holds() {
+    let mut host = Host::new();
+    let cell = spawn(&mut host, "ballast", &[b"all", b"8", b"hold"]);
+    let other = idle(&mut host);
+    assert!(host.set_limits(cell, quota(32), 1));
+    host.run_until(crate::cell::now_ns() + 60_000_000_000, |h| h.asleep(cell));
+    let used = host.charged_frames(cell).expect("live");
+    let before = memory::RESERVE.frames();
+    let old = host.tree().get(cell).expect("in the tree").limits();
+    let refused = |host: &mut Host| {
+        let small = Limits {
+            memory: 4 * MIB,
+            ..old
+        };
+        let lowered = host.set_tree_limits(cell, small, Actor::Host);
+        assert_eq!(lowered, Err(TreeError::Budget), "below what it holds");
+        let placed = host.place(other, cell, child(28, 0), 0);
+        assert_eq!(placed, Err(TreeError::Budget), "a child in its memory");
+    };
+    refused(&mut host);
+    let snapshot = host.suspend(cell).expect("suspended");
+    refused(&mut host);
+    let aside = memory::RESERVE.frames();
+    assert_eq!(aside, before, "as while it was live");
+    for mib in [16, 24] {
+        let limits = Limits {
+            memory: mib * MIB,
+            ..old
+        };
+        host.set_tree_limits(cell, limits, Actor::Host)
+            .expect("they fit");
+        assert_eq!(
+            memory::RESERVE.frames() + (32 - mib) * MIB / FRAME_SIZE,
+            before,
+            "set aside with {mib} MiB, {used} frames held"
+        );
+    }
+    let back = host
+        .resume(snapshot, Resume::Lazy, true, false)
+        .unwrap_or_else(|_| panic!("not resumed"));
+    let left = 24 * MIB / FRAME_SIZE - host.charged_frames(back).expect("live");
+    let others = before - (32 * MIB / FRAME_SIZE - used);
+    assert_eq!(memory::RESERVE.frames(), others + left, "once, resumed");
+    assert!(host.kill(back));
+    assert_eq!(memory::RESERVE.frames(), others, "given back");
+
+    // The same for the three sockets of another.
+    let open = crate::cell::open_sockets();
+    let cell = spawn(&mut host, "colluder", &[b"listen", b"7500"]);
+    assert!(host.set_limits(cell, quota(32), 1));
+    host.run(|h| h.output(cell) == Some(b"listening\n"));
+    let old = host.tree().get(cell).expect("in the tree").limits();
+    let refused = |host: &mut Host| {
+        let two = Limits { sockets: 2, ..old };
+        let lowered = host.set_tree_limits(cell, two, Actor::Host);
+        assert_eq!(lowered, Err(TreeError::Budget), "below what it holds");
+        let mut most = child(4, 0);
+        most.limits.sockets = old.sockets - 2;
+        let placed = host.place(other, cell, most, 0);
+        assert_eq!(placed, Err(TreeError::Budget), "a child with one of them");
+    };
+    refused(&mut host);
+    let snapshot = host.suspend(cell).expect("suspended");
+    refused(&mut host);
+    crate::cell::close_parked(&snapshot);
+    host.drop_snapshot(&snapshot);
+    assert!(host.kill(other));
+    assert_eq!(crate::cell::open_sockets(), open, "its sockets closed");
 }
 
 /// A reserved root of 32 MiB maps a file, private and writable, before a cell

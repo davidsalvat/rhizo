@@ -19,6 +19,20 @@ pub struct Finished {
     pub peak: u32,
 }
 
+/// A cell waiting suspended in a snapshot.
+#[derive(Debug)]
+pub(super) struct Suspended {
+    pub(super) id: u32,
+    /// The CPU time it had used.
+    pub(super) cpu_ns: u64,
+    /// The frames counted for it.
+    pub(super) frames: u64,
+    /// The sockets it holds.
+    pub(super) sockets: u32,
+    /// Its limits changed since: the snapshot has the old ones.
+    pub(super) resized: bool,
+}
+
 /// The cells of the machine: the live ones in the shared scheduler (or on
 /// the CPU running them), ended ones kept until the caller looks at them.
 /// [`run`](Self::run) uses every CPU. Every other operation acts on one
@@ -73,7 +87,7 @@ pub struct Host {
     pub(super) grants: GrantsCell,
     /// Cells suspended into a snapshot the caller holds, whose node waits
     /// for their resume.
-    pub(super) suspended: Vec<u32>,
+    pub(super) suspended: Vec<Suspended>,
     /// Cells that ended, their end not yet applied to the tree, and the CPU
     /// time each used.
     pub(super) ends: Vec<(u32, u64)>,
@@ -83,12 +97,9 @@ pub struct Host {
     /// cell table (design D4 of `add-cell-hierarchy`), counted in
     /// [`RESERVED_SOCKETS`] and [`RESERVED_CELLS`].
     pub(super) reserved: rhizo_cap::Limits,
-    /// Frames set aside for suspended cells with a memory limit, which
-    /// stay charged to their reservation (design D4): the cell, and what
-    /// its limit left unused when it was suspended.
-    pub(super) held_aside: Vec<(u32, u64)>,
-    /// The CPU time cells suspended with a limit on it had used.
-    pub(super) held_cpu: Vec<(u32, u64)>,
+    /// The memory of suspended cells with a limit on it, whose unused part
+    /// stays set aside (design D4).
+    pub(super) held_aside: Vec<(u32, Meter)>,
     /// Standard signals sent to suspended cells, bounded per cell (design
     /// D8 of `add-signals`), posted at their resume.
     pub(super) held_signals: rhizo_cell::signals::Held,
@@ -159,7 +170,6 @@ impl Host {
             settling: false,
             reserved: rhizo_cap::Limits::ZERO,
             held_aside: Vec::new(),
-            held_cpu: Vec::new(),
             held_signals: rhizo_cell::signals::Held::new(),
             published: Published::default(),
         }
@@ -725,9 +735,7 @@ impl Drop for Host {
         self.lent_no_more();
         *self.tree.get_mut() = rhizo_cap::Tree::new();
         self.refresh_reserved();
-        for (_, frames) in core::mem::take(&mut self.held_aside) {
-            memory::RESERVE.release(frames);
-        }
+        self.held_aside.clear();
         self.drop_held();
     }
 }

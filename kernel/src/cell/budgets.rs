@@ -126,7 +126,7 @@ impl Host {
 
     /// Whether cell `id` is suspended or a template.
     fn stopped(&self, id: u32) -> bool {
-        self.suspended.contains(&id) || self.templates.iter().any(|(c, ..)| c.id == id)
+        self.is_suspended(id) || self.templates.iter().any(|(c, ..)| c.id == id)
     }
 
     /// Cell `id` was promoted, perhaps with an ancestor's deadline: its

@@ -164,7 +164,7 @@ impl Host {
     /// to get it with its tables ([`post_kept`]), or end as a fault if
     /// they still do not fit, as it would at its deadline.
     fn post_notice(&mut self, notice: Notice) {
-        if self.suspended.contains(&notice.target) {
+        if self.is_suspended(notice.target) {
             self.held_signals.hold(notice);
         } else if let Some((mut live, wake)) = self.take_to_end(notice.target) {
             let mut runs = false;
