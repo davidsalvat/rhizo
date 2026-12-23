@@ -56,14 +56,15 @@ fn pinger(host: &mut Host, (ip, port): ([u8; 4], u16), n: &str) -> u32 {
 /// Spec `networking`, "Rate held": `ECHOES` echoes of 64 bytes at `BPS`
 /// bytes per second each way take at least the time the rate gives the
 /// bytes beyond the full bucket's; a cell without a budget beside it is
-/// not slowed and ends first. A stream through the card is charged its
-/// payload only, never past the tokens it has, and the bucket starts full
-/// at its depth: no run can be faster than that bound.
+/// not slowed: it takes less than that, which leaves a busy host 41 ms for
+/// each round trip. A stream through the card is charged its payload only,
+/// never past the tokens it has, and the bucket starts full at its depth:
+/// no run can be faster than that bound.
 fn the_rate_is_held_through_the_card() {
-    const ECHOES: u64 = 200;
-    const BPS: u64 = 4096;
+    const ECHOES: u64 = 70;
+    const BPS: u64 = 1024;
     let depth = (BPS / 10).max(1500); // `rhizo_net`'s bucket
-    let fastest = (ECHOES * 64 - depth) * 1_000 * MS / BPS; // 2.76 s
+    let fastest = (ECHOES * 64 - depth) * 1_000 * MS / BPS; // 2.91 s
     let mut host = Host::new();
     let Some(at) = echo(&mut host) else { return };
     let echoes = alloc::format!("{ECHOES}");
@@ -95,7 +96,12 @@ fn the_rate_is_held_through_the_card() {
         (slow_at - start) / MS,
         fastest / MS
     );
-    assert!(fast_at < slow_at, "the cell without a budget is not slowed");
+    assert!(
+        fast_at - start < fastest,
+        "without a budget: {} ms, less than {} ms",
+        (fast_at - start) / MS,
+        fastest / MS
+    );
 }
 
 /// Spec `networking`, "Loopback not charged": a cell with a budget of
