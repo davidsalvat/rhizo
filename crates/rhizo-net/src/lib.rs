@@ -59,6 +59,7 @@ pub use record::{
 use rhizo_cap::{Channels, Rights};
 pub use rhizo_cap::{Egress, Proto, Rule};
 use smoltcp::iface::SocketHandle;
+use smoltcp::time::Instant;
 pub use wire::{MANY_CLOSING, WireConfig};
 use wire::{Progress, Wire};
 
@@ -149,6 +150,8 @@ pub enum Error {
     AddrNotAvail,
     NetUnreach,
     ConnRefused,
+    /// Nobody answered a connection in time (`ETIMEDOUT`).
+    TimedOut,
     ConnReset,
     NotConn,
     IsConn,
@@ -196,6 +199,7 @@ impl Error {
             Error::NoBufs => 105,
             Error::IsConn => 106,
             Error::NotConn => 107,
+            Error::TimedOut => 110,
             Error::ConnRefused => 111,
             Error::InProgress => 115,
         }
@@ -277,14 +281,18 @@ enum State {
     },
     /// A stream connection; `peer` is gone once the peer closed.
     Connected { peer: Option<Handle> },
-    /// Reset: the next call reports `ECONNRESET` (`ECONNREFUSED` if it
-    /// never opened) while `pending`; later ones see a closed connection.
+    /// Reset: the next call reports `ECONNRESET` (why it
+    /// failed if it never opened) while `pending`; later ones see a closed connection.
     Reset { pending: bool },
     /// A TCP connection through the network card; `report` until a
     /// `connect` made again has reported it open.
     Wire {
         handle: SocketHandle,
         ever_open: bool,
+        /// When it is given up unless it opened, from the first poll of
+        /// the card on, and whether it was.
+        until: Option<Instant>,
+        timed_out: bool,
         report: bool,
         /// The domain of the cell that connected.
         domain: u32,
@@ -325,8 +333,8 @@ struct Socket {
     /// Its port on the network card, drawn at random and shown to no cell
     /// (0: none).
     card: u16,
-    /// A reset connection was refused (it never opened).
-    refused: bool,
+    /// Why a reset connection never opened: refused or timed out.
+    refused: Option<Error>,
     /// The address in `local` is the card's, given by a connection: the
     /// program bound none.
     unbound: bool,
@@ -373,7 +381,7 @@ impl Socket {
             dgram_bytes: 0,
             udp: None,
             card: 0,
-            refused: false,
+            refused: None,
             unbound: false,
             waiters: Vec::new(),
         }
@@ -1409,22 +1417,22 @@ impl Net {
         }
     }
 
-    /// Makes stream socket `h`, whose connection was refused, connect anew,
-    /// as on Linux: `ConnRefused` first, if nothing reported it yet.
+    /// Makes stream socket `h`, whose connection never opened, connect anew,
+    /// as on Linux: why it failed first, if nothing reported it yet.
     fn reopen(&mut self, h: Handle) -> Result<()> {
         self.settle(h);
         let s = self.get_mut(h)?;
         let State::Reset { pending } = s.state else {
             return Ok(());
         };
-        if !s.refused {
+        let Some(why) = s.refused else {
             return Ok(());
-        }
+        };
         s.local = s.bound();
-        (s.state, s.refused) = (State::Open, false);
+        (s.state, s.refused) = (State::Open, None);
         (s.remote, s.eof) = (None, false);
         if pending {
-            return Err(Error::ConnRefused);
+            return Err(why);
         }
         Ok(())
     }
@@ -1447,6 +1455,7 @@ impl Net {
         let State::Wire {
             handle,
             ever_open,
+            timed_out,
             domain,
             ..
         } = s.state
@@ -1471,7 +1480,11 @@ impl Net {
                     s.state = State::Reset {
                         pending: !closed_by_cell,
                     };
-                    s.refused = !ever_open;
+                    s.refused = match (ever_open, timed_out) {
+                        (true, _) => None,
+                        (false, true) => Some(Error::TimedOut),
+                        (false, false) => Some(Error::ConnRefused),
+                    };
                     s.eof = true;
                 }
                 self.touch(h);
@@ -1481,10 +1494,8 @@ impl Net {
 
     /// The error a reset socket reports first.
     fn reset_error(&self, h: Handle) -> Error {
-        match self.get(h) {
-            Ok(s) if s.refused => Error::ConnRefused,
-            _ => Error::ConnReset,
-        }
+        let refused = self.get(h).ok().and_then(|s| s.refused);
+        refused.unwrap_or(Error::ConnReset)
     }
 
     /// `send`/`sendto`: queues bytes of `data` for the peer (a stream:
@@ -1912,9 +1923,9 @@ impl Net {
                 copy.remote = s.remote.clone();
                 Some((s.local.clone(), None))
             }
-            &State::Reset { pending } if s.refused => {
+            &State::Reset { pending } if s.refused.is_some() => {
                 copy.state = State::Reset { pending };
-                (copy.refused, copy.eof) = (true, true);
+                (copy.refused, copy.eof) = (s.refused, true);
                 Some((s.bound(), None))
             }
             _ => {
@@ -1989,8 +2000,11 @@ impl Net {
                 (state, s.local.clone())
             }
             // Once told, a refused socket is one that never connected.
-            State::Reset { pending: false } if s.refused => (Saved::Open, s.bound()),
-            State::Reset { .. } if s.refused => (Saved::Refused, s.bound()),
+            State::Reset { pending: false } if s.refused.is_some() => (Saved::Open, s.bound()),
+            State::Reset { .. } if s.refused == Some(Error::TimedOut) => {
+                (Saved::TimedOut, s.bound())
+            }
+            State::Reset { .. } if s.refused.is_some() => (Saved::Refused, s.bound()),
             State::Listening { backlog, .. } if !inbox => {
                 (Saved::Listening(*backlog as u32), s.local.clone())
             }
@@ -2097,9 +2111,13 @@ impl Net {
             // Only a default destination and a filter: what it sends passes
             // the policy `net` has then.
             Saved::Peer(ip, port) => self.get_mut(h)?.remote = Some(Addr::Inet { ip, port }),
-            Saved::Refused => {
+            Saved::Refused | Saved::TimedOut => {
+                let why = match r.state {
+                    Saved::TimedOut => Error::TimedOut,
+                    _ => Error::ConnRefused,
+                };
                 let s = self.get_mut(h)?;
-                s.refused = matches!(s.state, State::Open);
+                s.refused = matches!(s.state, State::Open).then_some(why);
                 s.state = State::Reset { pending: true };
                 s.eof = true;
             }

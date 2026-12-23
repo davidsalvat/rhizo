@@ -21,6 +21,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(pipes_and_sockets_of_a_fork),
     ktest_case!(a_cell_reaches_the_host, 31),
     ktest_case!(a_silent_connection_outlasts_the_timeout_and_reconnects_at_once),
+    ktest_case!(a_connection_nobody_answers_times_out),
     ktest_case!(limits_hold_beside_connections_closed_later),
     ktest_case!(limits_hold_beside_connections_closed_before),
     ktest_case!(files_fill_a_limit_beside_closing_connections),
@@ -745,6 +746,40 @@ fn a_cell_reaches_the_host() {
     assert!(host.set_egress(id, crate::wire::echo_egress()));
     host.run(|_| false);
     assert_eq!(ended(&host, id), (Ending::Exit(0), "pinged\n".into()));
+}
+
+/// Spec `networking`, "Nobody answers": a cell connects to an address of
+/// the card's network that no machine has, first without blocking and then
+/// blocking, and is told as on Linux after the timeout (shortened to 500 ms
+/// here); one blocked in `connect` can be killed. Not run without a card.
+fn a_connection_nobody_answers_times_out() {
+    let Some((ip, port)) = crate::wire::options().echo else {
+        arch::console::BootConsole.write_bytes(b"(no network card and echo server: not run) ");
+        return;
+    };
+    let mut host = Host::new();
+    assert!(
+        host.wire_address(10_000_000_000).is_some(),
+        "the card gets an address"
+    );
+    crate::cell::set_wire_timeout(500_000_000);
+    let nobody = endpoint(([ip[0], ip[1], ip[2], 77], port));
+    let start = |host: &mut Host| {
+        let id = spawn(host, "reach", &[b"silent", nobody.as_bytes()]);
+        assert!(host.set_egress(id, rhizo_net::Egress::Full));
+        id
+    };
+    let blocked = start(&mut host);
+    host.run(|h| h.output(blocked) == Some(b"timed out\nblocking\n"));
+    assert!(host.kill(blocked));
+    let told = start(&mut host);
+    host.run(|h| h.finished(told).is_some());
+    crate::cell::set_wire_timeout(20_000_000_000);
+    assert_eq!(
+        ended(&host, told),
+        (Ending::Exit(0), "timed out\nblocking\ntimed out\n".into())
+    );
+    assert_eq!(crate::cell::open_sockets(), 0);
 }
 
 /// A connection through the network card that stays silent for three

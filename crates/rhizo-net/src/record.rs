@@ -33,6 +33,8 @@ pub enum Saved {
     Reset,
     /// A connection refused, which the program was not told yet.
     Refused,
+    /// The same, one nobody answered.
+    TimedOut,
 }
 
 /// Where a listener or connection of a suspended cell waits in the kernel
@@ -83,6 +85,7 @@ pub fn encode_records(records: &[Record], out: &mut Vec<u8>) {
             Saved::Listening(b) => (1, b),
             Saved::Reset => (2, 0),
             Saved::Refused => (3, 0),
+            Saved::TimedOut => (4, 0),
         };
         out.push(state);
         out.extend_from_slice(&backlog.to_le_bytes());
@@ -234,6 +237,7 @@ fn decode(bytes: &[u8], old: bool) -> core::result::Result<Vec<Record>, DecodeEr
             1 if ty == Type::Stream && backlog as usize <= BACKLOG_MAX => Saved::Listening(backlog),
             2 if ty != Type::Dgram || old => Saved::Reset,
             3 if (family, ty) == (Family::Inet, Type::Stream) => Saved::Refused,
+            4 if (family, ty) == (Family::Inet, Type::Stream) => Saved::TimedOut,
             _ => return Err(Corrupt),
         };
         let parked = match r.u8()? {
