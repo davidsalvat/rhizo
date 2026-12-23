@@ -64,7 +64,7 @@ impl Pager<Format, DirectMap> for CellPager<'_, '_> {
         {
             return true;
         }
-        (write && resolve_write(pt, self.1, self.2, &self.0.wx, addr))
+        (write && resolve_write(pt, self.1, self.2, addr))
             || grow_stack(pt, self.1, &mut cell_frames(self.2), addr)
             || wx_page_in(&self.0.wx, self.1, self.2, pt, addr, write)
     }
@@ -142,9 +142,6 @@ struct CopyFrames<'a> {
     pt: &'a PageTable<Format>,
     /// The address written.
     addr: u64,
-    /// The cell's ranges, whose wipe ranges no 2 MiB page may spread
-    /// over; none where nothing joins (a write-or-execute page's write).
-    wx: Option<&'a WxRanges>,
 }
 
 impl CopyFrames<'_> {
@@ -198,17 +195,6 @@ impl Frames for CopyFrames<'_> {
         self.free_copied(copy, PageSize::Small);
     }
 
-    /// Not a 2 MiB page a wipe range covers only part of: capturing it
-    /// would zero all of it (design D22 of `add-cell-hierarchy`).
-    fn may_join(&self, virt: u64) -> bool {
-        let end = virt + rhizo_mm::LARGE_PAGE_SIZE;
-        !self.wx.is_some_and(|wx| {
-            wx.wiped()
-                .iter()
-                .any(|&(s, e)| s < end && virt < e && (virt < s || e < end))
-        })
-    }
-
     /// Counted as the cell's meter counts it.
     fn alloc_table(&mut self, page: u64) -> Option<u64> {
         cell_frames(self.meter).alloc_table(page)
@@ -253,18 +239,11 @@ pub(super) fn resolve_write(
     pt: &PageTable<Format>,
     tlb: &mut CellTlb<'_>,
     meter: &Meter,
-    wx: &WxRanges,
     addr: u64,
 ) -> bool {
     let _p = cost::scope(Part::Cow);
     let shrank = core::mem::replace(&mut tlb.shrank, false);
-    let wx = Some(wx);
-    let mut frames = CopyFrames {
-        meter,
-        pt,
-        addr,
-        wx,
-    };
+    let mut frames = CopyFrames { meter, pt, addr };
     let resolved = pt.resolve_write(&mut DirectMap, &mut frames, tlb, addr) == Ok(true)
         || copy_set_aside(pt, tlb, meter, addr);
     // A copied page was flushed between its two entries: once is enough.
@@ -283,13 +262,7 @@ pub(super) fn resolve_write(
 #[inline(never)]
 fn copy_set_aside(pt: &PageTable<Format>, tlb: &mut CellTlb<'_>, meter: &Meter, addr: u64) -> bool {
     meter.limit() < Quota::NONE.frames()
-        && CopyFrames {
-            meter,
-            pt,
-            addr,
-            wx: None,
-        }
-        .copies_kept()
+        && CopyFrames { meter, pt, addr }.copies_kept()
         && pt
             .unshare_path(&mut DirectMap, &mut KernelFrames, tlb, addr)
             .is_ok()
@@ -310,12 +283,7 @@ pub(super) fn resolve_write_wx(
     let _p = cost::scope(Part::Fault);
     let resolved = pt.resolve_write_wx(
         &mut DirectMap,
-        &mut CopyFrames {
-            meter,
-            pt,
-            addr,
-            wx: None,
-        },
+        &mut CopyFrames { meter, pt, addr },
         tlb,
         addr,
     ) == Ok(true);
@@ -453,7 +421,7 @@ pub fn meter_balances_through_splits() {
     let size_at = |pt: &PageTable<Format>, at| pt.translate(&DirectMap, at).expect("mapped").size;
     fn write(pt: &PageTable<Format>, meter: &Meter, at: u64) {
         assert!(
-            resolve_write(pt, &mut CellTlb::new(None), meter, &WxRanges::default(), at),
+            resolve_write(pt, &mut CellTlb::new(None), meter, at),
             "{at:#x}"
         );
     }

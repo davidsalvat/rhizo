@@ -13,8 +13,8 @@
 //!   prints `connected` and sleeps 10 s (where a host freezes it).
 //! - `large`: maps 4 MiB and writes every 4 KiB page, prints `filled`
 //!   and yields (where a host saves it with tracking and resumes it);
-//!   marks the last 4 KiB page of the first 2 MiB `MADV_WIPEONFORK`,
-//!   writes the first 40 pages again, prints `checked` and yields (where
+//!   writes the first 4 KiB page again, marks the last of the first
+//!   2 MiB `MADV_WIPEONFORK`, writes the next 39 pages again, prints `checked` and yields (where
 //!   a host suspends and resumes it); then reads back every page but the
 //!   marked one and exits (change `smaller-diffs`, design D1).
 #![no_std]
@@ -118,9 +118,13 @@ fn large() -> i32 {
     }
     print(b"filled\n");
     yield_now();
+    // Its first write splits the clean 2 MiB page: only then may part of
+    // it be marked.
+    // SAFETY: as above.
+    unsafe { at(0).write_volatile(2) };
     let advice = [p as usize + MARKED * 4096, 4096, MADV_WIPEONFORK, 0, 0, 0];
     check(syscall(nr::MADVISE, advice) == 0, "madvise");
-    for page in 0..40 {
+    for page in 1..40 {
         // SAFETY: as above.
         unsafe { at(page).write_volatile(page as u64 + 2) };
     }

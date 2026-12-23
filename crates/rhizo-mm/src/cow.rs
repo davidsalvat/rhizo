@@ -154,14 +154,6 @@ pub trait Frames {
     fn free_table(&mut self, page: u64, table: u64) {
         self.undo_copy(page, table);
     }
-    /// Whether the split 2 MiB page at virtual address `virt` may be
-    /// mapped whole again ([`join`]): not where the cell marked part of it
-    /// to be treated apart (`MADV_WIPEONFORK`), which a 2 MiB page would
-    /// spread to all of it. Yes by default.
-    fn may_join(&self, virt: u64) -> bool {
-        let _ = virt;
-        true
-    }
     /// Counts the page at `phys`, whose reference the caller takes over
     /// from a holder these frames never counted (a snapshot giving a frame
     /// back to the cell it was taken from, change `incremental-suspend`),
@@ -1236,8 +1228,7 @@ fn join<F: EntryFormat>(
     let up = mem.read_u64(above);
     let table = F::address(up);
     let base = virt & !(crate::LARGE_PAGE_SIZE - 1);
-    if !F::table_writable(up) || frames.is_shared(table, PageSize::Small) || !frames.may_join(base)
-    {
+    if !F::table_writable(up) || frames.is_shared(table, PageSize::Small) {
         return false;
     }
     let Some(want) = maps_one_page::<F>(mem, table) else {

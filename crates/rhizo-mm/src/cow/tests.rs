@@ -19,8 +19,6 @@ struct Counted {
     wholes: BTreeMap<u64, u32>,
     /// `split` refuses, as frames that cannot count so do.
     no_split: bool,
-    /// Refuses every join (`may_join`).
-    no_join: bool,
 }
 
 impl Counted {
@@ -136,9 +134,6 @@ impl Frames for Counted {
             }
             _ => self.count(phys) > 1,
         }
-    }
-    fn may_join(&self, _: u64) -> bool {
-        !self.no_join
     }
     fn is_shared_run(&self, phys: u64, count: u64) -> bool {
         let page = phys & !((2 << 20) - 1);
@@ -763,22 +758,6 @@ fn clean_large_pages_join<F: EntryFormat>() {
     assert_eq!(mapped(&w, &pt, BIG).1, PageSize::Small, "never joined");
     assert!(resolve(&mut w, &pt, BIG + 100 * FRAME_SIZE));
     assert_eq!(mapped(&w, &pt, BIG).1, PageSize::Small);
-    pt.destroy_lower_half(&mut w.mem, &mut w.frames);
-    assert_eq!(w.frames.live(), 0);
-    // Nor is a page its frames refuse to join (a wipe range over part of
-    // it): each clean fault makes its 4 KiB page writable, and no more.
-    let mut w = World::<F>::new();
-    let pt = w.table();
-    let page = clean_big(&mut w, &pt);
-    w.frames.no_join = true;
-    for i in 0..JOIN + 4 {
-        assert!(resolve(&mut w, &pt, BIG + i * FRAME_SIZE));
-        let (frame, size, flags, _) = mapped(&w, &pt, BIG + i * FRAME_SIZE);
-        assert_eq!((frame, size), (page + i * FRAME_SIZE, PageSize::Small));
-        assert!(flags.is_writable());
-    }
-    let (_, _, flags, clean) = mapped(&w, &pt, BIG + (JOIN + 4) * FRAME_SIZE);
-    assert!(!flags.is_writable() && clean, "the rest still clean");
     pt.destroy_lower_half(&mut w.mem, &mut w.frames);
     assert_eq!(w.frames.live(), 0);
     // Nor is a split page kept split (`keep_split`, change

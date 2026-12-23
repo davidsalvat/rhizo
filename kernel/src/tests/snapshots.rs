@@ -786,8 +786,9 @@ fn two_threads_write_one_clean_large_page() {
 
 /// Design D1 of `smaller-diffs` with a wipe range (design D22 of
 /// `add-cell-hierarchy`): a cell saved with tracking (`copies large`)
-/// marks one 4 KiB page of a clean 2 MiB page `MADV_WIPEONFORK` and
-/// writes 40 others, past the clean faults that join a page. The page
+/// splits a clean 2 MiB page by its first write, marks another 4 KiB page
+/// of it `MADV_WIPEONFORK` and writes 39 more, past the clean faults that
+/// join a page. The page
 /// stays split, so that only the marked page is captured as zeros: saved
 /// and resumed, every other page keeps its contents.
 fn a_large_page_partly_wiped_stays_split() {

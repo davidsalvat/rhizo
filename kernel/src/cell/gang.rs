@@ -331,7 +331,6 @@ impl GangCell {
                     &pt,
                     &mut CellTlb::new(Some((gang, cpu))),
                     &live.frames,
-                    &live.demand.wx,
                     addr,
                 )
             })
