@@ -23,7 +23,7 @@ missing.
 
 #### Scenario: A CPU that lacks one
 - **WHEN** the kernel starts on a CPU without a barrier for its predictors
-- **THEN** the console names it before the first cell runs
+- **THEN** before the first cell runs the console names it, says that no barrier keeps cells of different domains apart, and that domains that do not trust each other need a VM each
 
 ### Requirement: Performance counters stay the kernel's
 A cell SHALL NOT read or program the CPU's performance counters, on any
