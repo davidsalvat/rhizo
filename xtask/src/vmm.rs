@@ -608,7 +608,7 @@ fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions, disk: Option<&Path>)
                 args += &cmdline;
             }
             qemu_vsock(&mut cmd, vmm, opts);
-            qemu_balloon(&mut cmd, vmm, opts);
+            let _ = qemu_balloon; // probe: no balloon
             if let Some(disk) = disk {
                 qemu_disk(&mut cmd, vmm, opts, disk);
             }
@@ -743,7 +743,7 @@ fn firecracker_config(guest: &Guest, opts: &RunOptions, disk: Option<&Path>) -> 
         None => String::new(),
     };
     // As on QEMU (`qemu_balloon`).
-    let balloon = if opts.network && matches!(guest, Guest::Rhizo(_)) {
+    let balloon = if false && opts.network && matches!(guest, Guest::Rhizo(_)) {
         ", \"balloon\": {\"amount_mib\": 0, \"deflate_on_oom\": false, \"free_page_reporting\": true}"
     } else {
         ""
@@ -804,7 +804,7 @@ fn cloud_hypervisor_args(cmd: &mut Command, guest: &Guest, opts: &RunOptions, di
                 ]);
             }
             // As on QEMU (`qemu_balloon`).
-            if opts.network {
+            if false && opts.network {
                 cmd.args(["--balloon", "size=0,free_page_reporting=on"]);
             }
             // An image whose type it guesses keeps its first sector read-only.
