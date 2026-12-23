@@ -28,7 +28,7 @@ use rhizo_accel::turn::{Answer, Turn};
 use rhizo_accel::{Budget, Fingerprint};
 use rhizo_cap::{AccelTerms, Actor, Ask, Error as CapError, Label, Object, Rights};
 use rhizo_hal::PhysicalMemory;
-use rhizo_net::{Addr, Error as NetError, Family, Type};
+use rhizo_net::{Addr, Error as NetError, Family, SessionEnd, Type};
 
 const EACCES: u32 = 13;
 const EAGAIN: u32 = 11;
@@ -81,7 +81,10 @@ static EXPORT_NS: AtomicU64 = AtomicU64::new(5_000_000_000);
 
 /// The end of requests whose reply no session waits for: a close, or one
 /// whose session ended.
-const NOBODY: u32 = u32::MAX;
+const NOBODY: SessionEnd = SessionEnd {
+    number: u32::MAX,
+    serial: 0,
+};
 
 /// Bytes of kernel memory a token id takes in a [`Session`].
 const TOKEN_BYTES: u64 = 4;
@@ -102,7 +105,7 @@ struct Link {
     /// Requests the broker has not finished answering: identifier and the
     /// kernel's end of their session (a request in flight when its
     /// session was forked, once per copy too).
-    waiting: Vec<(u32, u32)>,
+    waiting: Vec<(u32, SessionEnd)>,
     /// Tokens the broker computed again to make forks (`Forked`).
     #[cfg_attr(
         not(feature = "ktest"),
@@ -135,7 +138,7 @@ struct Export {
 
 /// What a session is saved as.
 struct Saved {
-    end: u32,
+    end: SessionEnd,
     grant: u32,
     model: Fingerprint,
     tokens: Vec<u32>,
@@ -158,14 +161,14 @@ fn queues(net: &Net, s: &Session) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         q.len() < QUEUE_MESSAGES_MAX as usize
             && q.iter().map(Vec::len).sum::<usize>() + m.len() <= QUEUE_BYTES_MAX as usize
     };
-    let mut answers = net.channels().messages(s.end ^ 1);
+    let mut answers = net.channels().messages(s.end.number ^ 1);
     let failed = Answer::Failed(EIO).encode();
     if s.busy && s.restoring.is_none() && fits(&answers, &failed) {
         answers.push(failed.clone());
     }
     let mut turns = Vec::new();
     let taken = s.turns.iter().map(Turn::encode);
-    for t in taken.chain(net.channels().messages(s.end)) {
+    for t in taken.chain(net.channels().messages(s.end.number)) {
         if fits(&turns, &t) {
             turns.push(t);
         } else if fits(&answers, &failed) {
@@ -178,7 +181,7 @@ fn queues(net: &Net, s: &Session) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
 /// One session, from its first turn.
 struct Session {
     /// The kernel's end of its channel.
-    end: u32,
+    end: SessionEnd,
     domain: u32,
     model: Fingerprint,
     /// What it may hold on the device: its handle's `accel.mem` less what
@@ -228,7 +231,7 @@ struct Session {
 
 impl Session {
     /// A session of `cell` at `end`, from its first turn.
-    fn new(end: u32, cell: u32, domain: u32, model: Fingerprint, grant: u32) -> Self {
+    fn new(end: SessionEnd, cell: u32, domain: u32, model: Fingerprint, grant: u32) -> Self {
         Self {
             end,
             domain,
@@ -315,6 +318,10 @@ static TURNS_HELD: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "ktest")]
 static REPLIES_HELD: AtomicBool = AtomicBool::new(false);
 
+/// The link does nothing when the card is polled (tests).
+#[cfg(feature = "ktest")]
+static LINK_HELD: AtomicBool = AtomicBool::new(false);
+
 /// What a request [`Link::pump`] sends is for.
 enum Sent {
     /// A turn's, answered to the cell.
@@ -338,7 +345,7 @@ fn errno(f: Failure) -> u32 {
 }
 
 impl Link {
-    fn send(&mut self, domain: u32, end: u32, request: &Request) -> u32 {
+    fn send(&mut self, domain: u32, end: SessionEnd, request: &Request) -> u32 {
         let id = self.next;
         self.next = self.next.wrapping_add(1).max(1);
         request.encode(Header { id, domain }, &mut self.out);
@@ -351,7 +358,7 @@ impl Link {
     /// before), with `from`'s unsent turns, and its turn in flight
     /// answered at `to` too. A session with nothing at the broker yet has
     /// its copy open one of its own. `false` if no frame was queued.
-    fn fork(&mut self, from: u32, to: u32) -> bool {
+    fn fork(&mut self, from: SessionEnd, to: SessionEnd) -> bool {
         let Some(s) = self.sessions.iter().find(|s| s.end == from) else {
             return false; // no turn taken yet: the copy's first opens one
         };
@@ -524,7 +531,7 @@ impl Link {
             Reply::Closed { .. } => self.made = self.made.saturating_sub(1),
             _ => {}
         }
-        let ends: Vec<u32> = self
+        let ends: Vec<SessionEnd> = self
             .waiting
             .iter()
             .filter(|w| w.0 == id)
@@ -548,7 +555,7 @@ impl Link {
     }
 
     /// Reply `reply` to request `id` of the session at `end`.
-    fn answer(&mut self, net: &mut Net, id: u32, end: u32, reply: &Reply) {
+    fn answer(&mut self, net: &mut Net, id: u32, end: SessionEnd, reply: &Reply) {
         let Some(s) = self.sessions.iter_mut().find(|s| s.end == end) else {
             return; // it ended meanwhile, or the reply is a close's
         };
@@ -693,18 +700,9 @@ impl Link {
         }
     }
 
-    /// Closes at the broker the session that was at `end` before.
-    fn forget(&mut self, end: u32) {
-        let Some(i) = self.sessions.iter().position(|s| s.end == end) else {
-            return;
-        };
-        let s = self.sessions.swap_remove(i);
-        self.ended(&s);
-    }
-
     /// Session `s` ended: closed at the broker, now or once the broker made
     /// it ([`reply`](Self::reply)). What the broker still owes it goes to
-    /// nobody, and so never to the session that takes its end next.
+    /// nobody.
     fn ended(&mut self, s: &Session) {
         if s.counted > 0 {
             self.credits.push((s.cell, s.counted));
@@ -722,7 +720,10 @@ impl Link {
     fn sweep(&mut self, net: &Net) {
         let mut i = 0;
         while let Some(s) = self.sessions.get(i) {
-            if net.session(s.end).is_some() {
+            if let Some((_, grant)) = net.session(s.end) {
+                // None once the handle was dropped: its number may name
+                // another one now.
+                self.sessions[i].grant = grant;
                 i += 1;
                 continue;
             }
@@ -818,7 +819,7 @@ impl Host {
     /// next poll, and their queued turns taken.
     #[cold]
     #[inline(never)]
-    pub(super) fn fork_sessions(&mut self, forked: &[(u32, u32)]) {
+    pub(super) fn fork_sessions(&mut self, forked: &[(SessionEnd, SessionEnd)]) {
         let sent = LINK.with(|l| {
             forked
                 .iter()
@@ -864,6 +865,13 @@ impl Host {
     #[cfg(feature = "ktest")]
     pub fn hold_accel_replies(hold: bool) {
         REPLIES_HELD.store(hold, Ordering::Relaxed);
+    }
+
+    /// Leaves the link alone while `hold`, as when no poll of the card
+    /// comes in between (tests).
+    #[cfg(feature = "ktest")]
+    pub fn hold_accel_link(hold: bool) {
+        LINK_HELD.store(hold, Ordering::Relaxed);
     }
 
     /// Sessions open at the broker, as its replies tell (tests).
@@ -959,12 +967,7 @@ impl Host {
 
     /// Files turn `bytes` of the session at `end`, opening the session at
     /// its `first` turn; the error number that refuses it.
-    fn take_turn(&mut self, end: u32, bytes: &[u8], first: bool) -> Result<(), u32> {
-        if first {
-            // An ended session whose end number this one took: closed at
-            // the broker before this one opens.
-            LINK.with(|l| l.forget(end));
-        }
+    fn take_turn(&mut self, end: SessionEnd, bytes: &[u8], first: bool) -> Result<(), u32> {
         let turn = Turn::decode(bytes).ok_or(EINVAL)?;
         let (cell, grant) = self.with_handles(|net, _, _| net.session(end)).ok_or(EIO)?;
         if !first {
@@ -989,6 +992,9 @@ impl Host {
                 }
             })
             .ok_or(EACCES)?;
+        // What ended closes at the broker before this one opens, and counts
+        // no more against its handle.
+        with_net(|net| LINK.with(|l| l.sweep(net)));
         LINK.with(|l| {
             let models = &l.accels.iter().find(|a| a.0 == accel).ok_or(ENOENT)?.1;
             let bit = terms.models.trailing_zeros() as usize;
@@ -1012,7 +1018,7 @@ impl Host {
     /// memory of its cell `cell`, a frame at a time (design D10, decided
     /// by the coordinator); past the cell's memory quota, the session
     /// keeps none and gives back what was counted.
-    fn count_tokens(&mut self, end: u32, cell: u32) {
+    fn count_tokens(&mut self, end: SessionEnd, cell: u32) {
         let found = LINK.with(|l| {
             let s = l.sessions.iter_mut().find(|s| s.end == end)?;
             let want = s
@@ -1068,6 +1074,10 @@ impl Host {
     #[cold]
     #[inline(never)]
     fn poll_link(&mut self) {
+        #[cfg(feature = "ktest")]
+        if LINK_HELD.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(at) = LINK.with(|l| l.at.flatten()) else {
             return;
         };
@@ -1343,6 +1353,7 @@ impl Host {
         let mine = with_net(|net| {
             LINK.with(|l| {
                 let mut any = false;
+                l.sweep(net);
                 for s in &mut l.sessions {
                     s.hold = net.session(s.end).is_some_and(|x| x.0 == id);
                     any |= s.hold;
@@ -1449,7 +1460,7 @@ impl Host {
                 let x = grants.get(s.grant)?;
                 let socket = sockets
                     .iter()
-                    .position(|&h| net.endpoint_of(h).is_some_and(|e| e.0 == s.end ^ 1))?;
+                    .position(|&h| net.endpoint_of(h).is_some_and(|e| e.0 == s.end.number ^ 1))?;
                 Some((x.label().clone(), x.accel().budget.kv_host, socket as u32))
             });
             let Some((label, kv_host, socket)) = found else {
@@ -1501,13 +1512,13 @@ impl Host {
     pub(super) fn resume_sessions(&mut self, id: u32, live: &Live, snapshot: &Snapshot) {
         let records = snapshot.handles().sessions;
         let sockets: Vec<u32> = live.fs.sockets().collect();
-        let ends: Vec<(u32, usize)> = self.with_handles(|net, _, _| {
+        let ends: Vec<(SessionEnd, usize)> = self.with_handles(|net, _, _| {
             records
                 .iter()
                 .enumerate()
                 .filter_map(|(i, r)| {
                     let h = *sockets.get(r.socket as usize)?;
-                    Some((net.endpoint_of(h)?.0 ^ 1, i))
+                    Some((net.session_at(net.endpoint_of(h)?.0 ^ 1)?, i))
                 })
                 .collect()
         });
@@ -1628,8 +1639,8 @@ impl Host {
                     return None;
                 };
                 let held = net.endpoint(e0, mine, rights);
-                match held.and_then(|s| net.restore_session(e1, id, g).map(|()| s)) {
-                    Ok(s) => Some((e1, s)),
+                match held.and_then(|s| Ok((net.restore_session(e1, id, g)?, s))) {
+                    Ok(made) => Some(made),
                     Err(_) => {
                         if let Ok(s) = held {
                             net.grant_gone(mine);
@@ -1652,7 +1663,6 @@ impl Host {
                 false => VecDeque::new(),
             };
             LINK.with(|l| {
-                l.forget(end);
                 l.sessions.push(Session {
                     mem: b.terms.budget.mem,
                     tokens: Some(r.tokens.clone()),

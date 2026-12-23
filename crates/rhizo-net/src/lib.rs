@@ -517,6 +517,8 @@ pub struct Net {
     asked: Vec<u32>,
     /// The kernel's ends of accelerator sessions with turns waiting.
     turns: Vec<u32>,
+    /// Sessions held since boot: the last one's serial.
+    serials: u64,
     /// The creators of cells' channels that ended, one entry per channel:
     /// their reserved room comes back to them.
     refunds: Vec<u32>,
@@ -546,6 +548,32 @@ struct Held {
     kernel: u8,
     session: bool,
     taken: bool,
+    /// A session's serial ([`SessionEnd`]); 0 for the others.
+    serial: u64,
+}
+
+/// The kernel's end of one accelerator session: its endpoint's number,
+/// which a later session takes once this one ended, and a serial no other
+/// session ever has. What is in flight for a session is kept by both, so
+/// it never reaches the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionEnd {
+    pub number: u32,
+    pub serial: u64,
+}
+
+impl Held {
+    fn session_end(&self) -> SessionEnd {
+        SessionEnd {
+            number: self.end,
+            serial: self.serial,
+        }
+    }
+
+    /// Whether it is session `end`.
+    fn is(&self, end: SessionEnd) -> bool {
+        self.session && self.session_end() == end
+    }
 }
 
 impl Default for Net {
@@ -611,6 +639,7 @@ impl Net {
             inputs: Vec::new(),
             asked: Vec::new(),
             turns: Vec::new(),
+            serials: 0,
             refunds: Vec::new(),
             after: false,
             received: false,
@@ -722,21 +751,26 @@ impl Net {
         let Some((_, egress)) = self.policies.iter().find(|(n, _)| *n == net) else {
             return false;
         };
+        !self.floored(net, proto, ip, port) && egress.allows(proto, ip, port)
+    }
+
+    /// Whether the floor keeps network `net` from `ip`:`port`, whatever its
+    /// policy.
+    fn floored(&self, net: u32, proto: Proto, ip: [u8; 4], port: u16) -> bool {
         let host = self.wire.as_ref().is_some_and(|w| w.is_host(ip));
-        let carved = |rules: &[Rule]| rules.iter().any(|r| r.allows(proto, ip, port));
-        if (host || carved(&self.floor))
-            && !carved(&self.carved)
-            && !(self.builders.contains(&net) && carved(&self.index))
-        {
-            return false;
-        }
-        egress.allows(proto, ip, port)
+        let holds = |rules: &[Rule]| rules.iter().any(|r| r.allows(proto, ip, port));
+        net != 0
+            && (host || holds(&self.floor))
+            && !holds(&self.carved)
+            && !(self.builders.contains(&net) && holds(&self.index))
     }
 
     /// Resets the connections through the card of network `net` (every
-    /// network: `None`) that their policy no longer allows, and drops the
-    /// datagrams waiting from sources it does not allow.
+    /// network, as the floor changed: `None`) that their policy no longer
+    /// allows, those the cells closed too, and drops the datagrams waiting
+    /// from sources it does not allow.
     fn enforce(&mut self, net: Option<u32>) {
+        self.deny_closing(net);
         for h in 0..self.sockets.len() as Handle {
             let Some(s) = self.sockets[h as usize].as_ref() else {
                 continue;

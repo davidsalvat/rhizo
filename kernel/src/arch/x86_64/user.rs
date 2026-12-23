@@ -616,7 +616,7 @@ pub fn kpti_needed() -> bool {
 }
 
 /// Whether the CPU's vendor is AMD or Hygon.
-fn amd_like() -> bool {
+pub(super) fn amd_like() -> bool {
     let vendor = core::arch::x86_64::__cpuid(0);
     let name = [vendor.ebx, vendor.edx, vendor.ecx];
     // "AuthenticAMD", "HygonGenuine"
