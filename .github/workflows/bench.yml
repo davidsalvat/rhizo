@@ -8,45 +8,36 @@ on:
 permissions:
   contents: read
 jobs:
-  build:
+  probe:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup
-      - run: cargo xtask --arch x86_64 build --release
-      - uses: actions/upload-artifact@v4
-        with:
-          name: kernel
-          path: target/x86_64-unknown-none/release/rhizo-kernel
-  probe:
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
         with:
           qemu: qemu-system-x86
-      - uses: actions/download-artifact@v4
-        with:
-          name: kernel
       - name: Measure
         run: |
           {
             grep -m1 'model name' /proc/cpuinfo
-            grep -m1 microcode /proc/cpuinfo
-            lscpu | grep -i 'thread\|core(s)'
-            grep . /sys/devices/system/cpu/vulnerabilities/* | sed 's|.*/||'
-            for cpus in 1 4; do
-              timeout 240 qemu-system-x86_64 -M microvm,rtc=off,pit=off,pic=off,isa-serial=on -cpu max -m 256M \
-                -nodefaults -no-user-config -smp $cpus -display none -no-reboot -accel kvm \
-                -device isa-debug-exit,iobase=0xf4,iosize=0x04 -debugcon stdio -serial none \
-                -kernel rhizo-kernel -append "console=e9 exit=debug-exit" | grep 'PROBE\|PANIC\|panic' || true
+            grep . /sys/devices/system/cpu/vulnerabilities/* | sed 's|.*/||' | grep 'tsa\|mds\|mmio\|spectre_v2'
+            qemu-system-x86_64 --version | head -1
+            uname -r
+            gcc -o cpuid tools-probe/cpuid.c && ./cpuid
+            for vmm in qemu-microvm firecracker cloud-hypervisor; do
+              echo "VMM $vmm"
+              cargo xtask --arch x86_64 run --release --accel kvm --vmm $vmm 2>&1 | grep 'PROBE\|panic\|FAILED\|speculation' || true
             done
+            run='-M microvm,rtc=off,pit=off,pic=off,isa-serial=on -m 256M -nodefaults -no-user-config -display none -no-reboot -accel kvm -device isa-debug-exit,iobase=0xf4,iosize=0x04 -debugcon stdio -serial none -kernel /k/rhizo-kernel -append'
+            sudo mkdir -p /k && sudo cp target/x86_64-unknown-none/release/rhizo-kernel /k/
+            echo "VMM this QEMU, -cpu host"
+            timeout 240 qemu-system-x86_64 -cpu host $run "console=e9 exit=debug-exit" | grep 'PROBE cpus\|speculation' || true
+            echo "VMM newer QEMU"
+            timeout 600 docker run --rm --device /dev/kvm -v /k:/k ubuntu:26.04 sh -c "apt-get -qq update >/dev/null 2>&1; apt-get -qq install -y --no-install-recommends qemu-system-x86 >/dev/null 2>&1; qemu-system-x86_64 --version | head -1; for cpu in max host; do echo cpu=\$cpu; qemu-system-x86_64 -cpu \$cpu $run 'console=e9 exit=debug-exit'; done" | grep 'PROBE\|version\|cpu=\|speculation' || true
           } 2>&1 | tee probe.txt
           echo "::notice title=probe::$(sed -e 's/%/%25/g' probe.txt | tr '\n' '|')"

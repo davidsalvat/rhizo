@@ -45,6 +45,47 @@ fn median(mut f: impl FnMut()) -> u64 {
     t.sort_unstable();
     t[100]
 }
+/// A run of `OUTER` nested calls, each with `INNER` pairs of taken branches,
+/// that replaces the branch history (5 and 5, or 12 and 7).
+#[inline(never)]
+fn clear_history<const OUTER: u32, const INNER: u32>() {
+    // SAFETY: every call is matched by a return; no red zone on this target.
+    unsafe {
+        asm!(
+            "mov {o:e}, {outer}", "call 20f", "jmp 60f",
+            ".p2align 6", "20: call 30f", "ret",
+            ".p2align 6", "30: mov {i:e}, {inner}",
+            "40: jmp 50f", "nop",
+            "50: dec {i:e}", "jnz 40b", "dec {o:e}", "jnz 20b", "ret",
+            "60: lfence",
+            o = out(reg) _, i = out(reg) _, outer = const OUTER, inner = const INNER,
+        );
+    }
+}
+fn verw() {
+    let ds: u16;
+    // SAFETY: reads a selector and checks it; changes flags alone.
+    unsafe {
+        asm!("mov {0:x}, ss", out(reg) ds);
+        asm!("verw word ptr [{}]", in(reg) &ds);
+    }
+}
+/// What every system call of a cell also does: 0 nothing, 1 the short run,
+/// 2 the long run, 3 VERW.
+pub static EACH_CALL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[inline(always)]
+pub fn each_call() {
+    match EACH_CALL.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => {}
+        1 => clear_history::<5, 5>(),
+        2 => clear_history::<12, 7>(),
+        _ => verw(),
+    }
+}
+/// TSC ticks of: nothing, the short run, the long run.
+pub fn history() -> [u64; 3] {
+    [median(|| ()), median(clear_history::<5, 5>), median(clear_history::<12, 7>)]
+}
 /// TSC ticks of: nothing, IBPB, SPEC_CTRL write, VERW, a CPUID exit.
 pub fn raw() -> [u64; 5] {
     let w = words();

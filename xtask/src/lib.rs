@@ -365,7 +365,7 @@ impl RunArgs {
 }
 
 fn cmd_run(args: &RunArgs) -> Result {
-    let kernel = build_kernel(args.profile, &[])?;
+    let kernel = build_kernel(args.profile, &["bench-cell"])?;
     if args.gdb {
         report::text("QEMU is waiting for gdb on localhost:1234");
     }

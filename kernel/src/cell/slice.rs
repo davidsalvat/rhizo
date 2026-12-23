@@ -204,6 +204,7 @@ pub(super) fn run_slice(
             live.clean |= flushed_on(cpu);
             match trap {
                 Trap::Syscall => {
+                    crate::arch::probe::each_call();
                     let (outcome, shrank) = syscall(&mut live, pt, fp_mine, None);
                     if shrank {
                         live.clean = flushed_by_kernel_on(cpu);
