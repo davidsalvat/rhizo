@@ -260,13 +260,6 @@ pub(super) fn run_slice(
                     continue;
                 }
                 Trap::Fault(fault)
-                    if fault
-                        .missing_page()
-                        .is_some_and(|addr| stack_fault(&mut live, &pt, cpu, addr)) =>
-                {
-                    continue;
-                }
-                Trap::Fault(fault)
                     if fault.write_denied().is_some_and(|addr| {
                         sharing(live.shares, || {
                             resolve_write(&pt, &mut CellTlb::new(None), addr)
@@ -290,7 +283,7 @@ pub(super) fn run_slice(
                     continue;
                 }
                 Trap::Fault(fault) => {
-                    if wx_fault(&mut live, &pt, cpu, &fault) {
+                    if other_fault(&mut live, &pt, cpu, &fault) {
                         continue;
                     }
                     if live.cell.signals.is_some() && signals::fault(&mut live, None, key, &fault) {
