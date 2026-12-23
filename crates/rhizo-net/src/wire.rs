@@ -488,11 +488,13 @@ impl Net {
                 Some(Some((ip, prefix, router))) => {
                     wire.set_address(Some((ip, prefix)), router.map(|r| r.octets()));
                     self.changes += 1;
+                    self.reset_moved();
                 }
                 Some(None) => {
                     wire.set_address(None, None);
                     wire.dns = [None; 3];
                     self.changes += 1;
+                    self.reset_moved();
                 }
                 None => {}
             }
@@ -573,9 +575,9 @@ impl Net {
         let Some(mine) = self.wire_addr() else {
             return Err(Error::NetUnreach);
         };
-        let local = match self.get(h)?.local {
-            Some(Addr::Inet { port, .. }) => port,
-            _ => self.ephemeral(h, Type::Stream)?,
+        let (local, unbound) = match self.get(h)?.local {
+            Some(Addr::Inet { ip, port }) => (port, ip == ANY),
+            _ => (self.ephemeral(h, Type::Stream)?, true),
         };
         let card = self.card_port()?;
         let domain = self.caller.map_or(0, |c| c.domain);
@@ -615,7 +617,7 @@ impl Net {
             report: true,
             domain,
         };
-        s.refused = false;
+        (s.refused, s.unbound) = (false, unbound);
         self.touch(h);
         Err(Error::InProgress)
     }
@@ -749,6 +751,36 @@ impl Net {
             wire.tcp(handle).abort();
             wire.closing.push(Closing::new(handle, net, domain));
             wire.note_closing();
+        }
+    }
+
+    /// Resets socket `h`, on connection `handle`, and tells its waiters.
+    pub(crate) fn wire_reset(&mut self, h: Handle, handle: SocketHandle, net: u32, domain: u32) {
+        self.wire_abort(handle, net, domain);
+        if let Ok(s) = self.get_mut(h) {
+            s.state = State::Reset { pending: true };
+            s.refused = false;
+            s.eof = true;
+        }
+        self.touch(h);
+    }
+
+    /// Resets the connections made from an address the card no longer has:
+    /// `smoltcp` would close them at its next poll and tell nobody, and who
+    /// waits on them would wait for ever.
+    fn reset_moved(&mut self) {
+        let addr = self.wire_addr().map(|ip| IpAddress::Ipv4(v4(ip)));
+        for h in 0..self.sockets.len() as Handle {
+            let (Ok(s), Some(wire)) = (self.get(h), self.wire.as_ref()) else {
+                continue;
+            };
+            let State::Wire { handle, domain, .. } = s.state else {
+                continue;
+            };
+            let from = wire.sockets.get::<tcp::Socket>(handle).local_endpoint();
+            if from.is_some_and(|e| Some(e.addr) != addr) {
+                self.wire_reset(h, handle, s.net, domain);
+            }
         }
     }
 
