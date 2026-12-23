@@ -117,7 +117,10 @@ fn reports(aged: bool) -> usize {
             // allocator, and nothing more is reported.
             PRESENT.store(false, Ordering::Release);
             // Never back: nobody waits for them.
-            memory::with_frames(|_| memory::OUT.fetch_sub(frames(n), Ordering::Release));
+            memory::with_frames(|_| {
+                memory::OUT.fetch_sub(frames(n), Ordering::Release);
+                memory::ROUNDS.fetch_add(1, Ordering::Release);
+            });
             say(format_args!(
                 "no answer in {WAIT_NS} ns: {n} blocks kept out, reporting stops"
             ));
@@ -152,13 +155,15 @@ fn take_out(aged: bool, blocks: &mut [u64; REPORT_MAX]) -> usize {
 }
 
 /// Gives blocks the device has read back to the allocator, out of
-/// [`memory::OUT`] in the same step.
+/// [`memory::OUT`] in the same step, which ends a round
+/// ([`memory::ROUNDS`]).
 fn give_back(blocks: &[u64]) {
     memory::with_frames(|f| {
         for &at in blocks {
             f.return_reported(at);
         }
         memory::OUT.fetch_sub(frames(blocks.len()), Ordering::Release);
+        memory::ROUNDS.fetch_add(1, Ordering::Release);
     });
 }
 
@@ -168,10 +173,10 @@ fn frames(n: usize) -> u64 {
 }
 
 /// Holds the free blocks a report would take out of the allocator, as it
-/// does, then tells `held` how many frames; gives them back `hold_ns`
-/// later.
+/// does, then tells `held` how many frames; gives them back in `rounds`
+/// rounds `hold_ns` apart, the others still out, as a report's rounds.
 #[cfg(feature = "ktest")]
-pub fn hold_as_reported(hold_ns: u64, held: impl FnOnce(u64)) {
+pub fn hold_as_reported(rounds: usize, hold_ns: u64, held: impl FnOnce(u64)) {
     let mut out = alloc::vec::Vec::with_capacity(16 * REPORT_MAX);
     let mut blocks = [0u64; REPORT_MAX];
     loop {
@@ -182,11 +187,13 @@ pub fn hold_as_reported(hold_ns: u64, held: impl FnOnce(u64)) {
         }
     }
     held(frames(out.len()));
-    let t0 = crate::cell::now_ns();
-    while crate::cell::now_ns() - t0 < hold_ns {
-        core::hint::spin_loop();
+    for round in out.chunks(out.len().div_ceil(rounds).max(1)) {
+        let t0 = crate::cell::now_ns();
+        while crate::cell::now_ns() - t0 < hold_ns {
+            core::hint::spin_loop();
+        }
+        give_back(round);
     }
-    give_back(&out);
 }
 
 /// The first balloon device among the virtio-mmio transports the platform

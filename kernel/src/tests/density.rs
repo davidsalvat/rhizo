@@ -598,9 +598,13 @@ fn a_reported_block_is_allocated_again() {
 /// for the report and succeed. With one CPU nobody else sees a report.
 fn allocations_wait_for_a_report() {
     use core::sync::atomic::{AtomicU64, Ordering};
+    // Rounds of a report, 50 ms apart: the last ends long after the first.
+    const ROUNDS: usize = 4;
+    // Frames short until the first round is back.
+    const SHORT: u64 = 64;
     static HELD: AtomicU64 = AtomicU64::new(0);
     fn hold(_: u64) -> u64 {
-        crate::balloon::hold_as_reported(50_000_000, |n| HELD.store(n, Ordering::Release));
+        crate::balloon::hold_as_reported(ROUNDS, 50_000_000, |n| HELD.store(n, Ordering::Release));
         0
     }
     if crate::smp::count() == 1 {
@@ -622,26 +626,33 @@ fn allocations_wait_for_a_report() {
         core::hint::spin_loop();
     }
     let held = HELD.load(Ordering::Relaxed);
-    // Everything free set aside, and half of what is out: short of frames
-    // until the blocks are back, even for what is set aside.
+    // Everything free set aside, and a little more: short of frames until
+    // a round is back, even for what is set aside.
     let free = memory::with_frames(|f| f.free_frames() as u64).unwrap_or(0);
-    let grown = free.saturating_sub(memory::RESERVE.frames()) + held / 2;
+    let grown = free.saturating_sub(memory::RESERVE.frames()) + SHORT;
     memory::RESERVE.hold(grown);
     let room = memory::cells_may_take(0);
     let frame = memory::alloc_for_cell(1);
     let aside = memory::alloc_set_aside(1);
     let kept = memory::alloc_kept();
+    // Served by the first round, not by the end of the report.
+    let still_out = memory::OUT.load(Ordering::Acquire);
     crate::smp::join(1);
     memory::RESERVE.release(grown);
     for f in [frame, aside, kept].into_iter().flatten() {
         memory::with_frames(|a| a.free(f));
     }
-    // Half of them cover the kernel's own reserve (8 MiB at most).
-    assert!(held > 2 * (8 << 20) / 4096, "{held} frames out");
-    assert!(room, "room once the report is back");
-    assert!(frame.is_some(), "a cell's frame once the report is back");
-    assert!(aside.is_some(), "a frame set aside once the report is back");
-    assert!(kept.is_some(), "a page cache frame once the report is back");
+    // A round covers the kernel's own reserve (8 MiB at most), what is
+    // short and the frames taken.
+    assert!(
+        held / ROUNDS as u64 > (8 << 20) / 4096 + SHORT + 4,
+        "{held} frames out"
+    );
+    assert!(room, "room once a round is back");
+    assert!(frame.is_some(), "a cell's frame once a round is back");
+    assert!(aside.is_some(), "a frame set aside once a round is back");
+    assert!(kept.is_some(), "a page cache frame once a round is back");
+    assert!(still_out > 0, "served before the report's last round");
 }
 
 /// Spec `snapshots`, "Parking under memory pressure": with memory held down
