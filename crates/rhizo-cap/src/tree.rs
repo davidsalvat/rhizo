@@ -399,6 +399,19 @@ pub struct Tree {
     /// that have one (design D1 and D3 of `add-budgets-v2`), so a node
     /// stays within a cache line and a tree without any pays one test.
     extras: Vec<Extra>,
+    /// Roots without a memory limit: the cells of the kernel's table no
+    /// reservation holds (design D4 of `add-cell-hierarchy`). Every other
+    /// cell is a reserved root or below one, within what it reserved.
+    unreserved: u32,
+    /// Most roots without a memory limit the tree takes
+    /// ([`set_room`](Self::set_room)).
+    room: u32,
+}
+
+/// Whether `n` is a root without a memory limit, which no reservation
+/// holds (counted in [`Tree::unreserved`]).
+fn unreserved(n: &Node) -> bool {
+    n.parent == HOST && n.depth != GONE && n.limits.memory == u64::MAX
 }
 
 /// The depth of a gone node, which no cell has.
@@ -440,6 +453,28 @@ impl Tree {
             gone: 0,
             default: Arc::new(Policy::DEFAULT),
             extras: Vec::new(),
+            unreserved: 0,
+            room: u32::MAX,
+        }
+    }
+
+    /// Roots without a memory limit: the cells no reservation holds.
+    pub fn unreserved(&self) -> u32 {
+        self.unreserved
+    }
+
+    /// Takes at most `room` roots without a memory limit from now on: the
+    /// kernel's table of cells less what reserved roots hold. A new one,
+    /// or copies of one, past it are refused ([`Error::NoMemory`]).
+    pub fn set_room(&mut self, room: u32) {
+        self.room = room;
+    }
+
+    /// Whether `count` more roots without a memory limit fit the room.
+    fn room_for_roots(&self, count: u32) -> Result<(), Error> {
+        match self.unreserved.checked_add(count) {
+            Some(n) if n <= self.room => Ok(()),
+            _ => Err(Error::NoMemory),
         }
     }
 
@@ -708,11 +743,14 @@ impl Tree {
             return Err(Error::Invalid);
         }
         let mut node = self.made(id, HOST, id, spec)?;
+        let free = u32::from(unreserved(&node));
+        self.room_for_roots(free)?;
         let i = self.insert_at(id)?;
         reserve(&mut self.domains, 1)?;
         let (pid, next_pid) = first_numbers(skip);
         node.pid = pid;
         self.nodes.insert(i, node);
+        self.unreserved += free;
         self.open(id, next_pid, 1);
         Ok(pid)
     }
@@ -1039,11 +1077,15 @@ impl Tree {
         let s = &self.nodes[si];
         let (parent, pid) = (s.parent, s.pid);
         let count = u32::try_from(ids.len()).map_err(|_| Error::Invalid)?;
+        // Copies of a root without a memory limit are such roots too.
+        let free = if unreserved(s) { count } else { 0 };
         if parent != HOST {
             self.room_for(parent, s.module, s.limits.charge(), count, usage)?;
             if !self.net_copies(source, count) {
                 return Err(Error::Budget);
             }
+        } else if free > 0 {
+            self.room_for_roots(free)?;
         }
         // Where a single copy goes, found once.
         let (mut place, len) = (None, self.nodes.len());
@@ -1071,6 +1113,7 @@ impl Tree {
             false => None,
         };
         // Nothing fails from here. Each copy is made in its place.
+        self.unreserved += free;
         let mut si = si;
         for (k, &id) in ids.iter().enumerate() {
             let i = place.unwrap_or_else(|| {
@@ -1254,6 +1297,7 @@ impl Tree {
         };
         // Nothing fails from here.
         let old = n.parent;
+        let was = unreserved(n);
         if to == HOST && old != HOST && matches!(by, Actor::Cell(_)) {
             self.release(old, charge);
             self.net_promote(id);
@@ -1270,6 +1314,8 @@ impl Tree {
         if to != HOST {
             self.link(id, to);
         }
+        let now = unreserved(self.node(id));
+        self.unreserved = self.unreserved + u32::from(now) - u32::from(was);
         if let Some(domain) = new_domain {
             self.renumber(&sub, domain, to == HOST);
         }
@@ -1316,6 +1362,7 @@ impl Tree {
         let n = self.get(id).ok_or(Error::NotFound)?;
         if n.children == 0 {
             let domain = n.domain;
+            self.unreserved -= u32::from(unreserved(n));
             self.unlink(id);
             self.leave(domain);
             self.drop_extras(&[id]);
@@ -1360,6 +1407,9 @@ impl Tree {
         };
         // Nothing fails from here.
         let parent = self.node(id).parent;
+        // Ended, a root without a memory limit leaves the table's count;
+        // promoted, a cell under a reserved root joins it if it has none.
+        self.unreserved -= u32::from(unreserved(self.node(id)));
         for (k, &p) in ended.promoted.iter().enumerate() {
             let charge = self.node(p).limits.charge();
             if parent != HOST {
@@ -1372,6 +1422,7 @@ impl Tree {
                 self.node_mut(c).depth -= shift;
             }
             self.renumber(&subs[k], domains[k], true);
+            self.unreserved += u32::from(unreserved(self.node(p)));
         }
         self.unlink(id);
         for k in 0..ended.gone.len() {
@@ -1422,7 +1473,11 @@ impl Tree {
                 return Err(Error::Budget);
             }
         }
-        self.node_mut(id).limits = limits;
+        let was = unreserved(n);
+        let n = self.node_mut(id);
+        n.limits = limits;
+        let now = unreserved(n);
+        self.unreserved = self.unreserved + u32::from(now) - u32::from(was);
         Ok(())
     }
 
@@ -1634,6 +1689,9 @@ impl Tree {
                     return Err("a cell missing from its parent's children");
                 }
             }
+        }
+        if self.iter().filter(|n| unreserved(n)).count() != self.unreserved as usize {
+            return Err("roots without a memory limit miscounted");
         }
         for d in &self.domains {
             let members = self.iter().filter(|n| n.domain == d.id).count();

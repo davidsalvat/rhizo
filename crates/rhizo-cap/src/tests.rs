@@ -240,6 +240,37 @@ fn promotion_moves_the_reservation() {
 /// Design D4, roots and admission: only roots with a memory limit count,
 /// with their socket limits and descendant charges; promotion by a parent
 /// moves a reservation, the host's adds one.
+/// Roots without a memory limit take the room the kernel's table has left
+/// beside the reservations, copies all or none; reserved roots and the
+/// cells under them are not counted, and a root changes sides with its
+/// memory limit.
+#[test]
+fn roots_without_a_reservation_fit_the_room() {
+    let mut t = Tree::new();
+    t.set_room(3);
+    t.add_root(1, spec(limits(64 * MIB, 4)), 0).unwrap();
+    t.add_child(2, 1, spec(limits(16 * MIB, 1)), Actor::Host, &none)
+        .unwrap();
+    t.add_root(3, Spec::default(), 0).unwrap();
+    assert_eq!(t.unreserved(), 1, "the reserved root and its child apart");
+    let refused = t.add_copies(3, &[4, 5, 6], &none, &mut |_, _, _| {});
+    assert_eq!(refused, Err(Error::NoMemory));
+    assert_eq!((t.len(), t.unreserved()), (3, 1), "none of them");
+    t.add_copies(3, &[4, 5], &none, &mut |_, _, _| {}).unwrap();
+    assert_eq!(t.add_root(7, Spec::default(), 0), Err(Error::NoMemory));
+    t.add_copies(1, &[8], &none, &mut |_, _, _| {}).unwrap();
+    t.add_copies(2, &[9], &none, &mut |_, _, _| {}).unwrap();
+    t.set_limits(5, limits(8 * MIB, 0), Actor::Host, &none)
+        .unwrap();
+    assert_eq!(t.unreserved(), 2, "reserved now");
+    t.add_root(7, Spec::default(), 0).unwrap();
+    t.end(4, &mut fresh()).unwrap();
+    t.set_limits(5, Limits::UNLIMITED, Actor::Host, &none)
+        .unwrap();
+    assert_eq!(t.unreserved(), 3);
+    t.check().unwrap();
+}
+
 #[test]
 fn reserved_roots_add_up() {
     let mut t = Tree::new();

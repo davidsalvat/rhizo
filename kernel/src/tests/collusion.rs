@@ -14,6 +14,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(reserved_probe_beside_an_unlimited_hog),
     ktest_case!(colluders_on_loopback),
     ktest_case!(fork_bomb_in_a_subtree),
+    ktest_case!(copies_leave_the_reserved_cells),
     ktest_case!(forged_snapshot_authority),
 ];
 
@@ -296,6 +297,59 @@ fn fork_bomb_in_a_subtree() {
     host.kill_tree(root, Actor::Host).expect("ended");
     host.run(|_| false);
     assert!(host.tree().is_empty());
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Design D4 of `add-cell-hierarchy`, the cell table partitioned: a
+/// reserved root that holds all of the kernel's cells but a few leaves
+/// room for that few roots without a memory limit. Copies of one are
+/// refused past them, all or none, and so is a new root; the reserved
+/// root still carves all of its cells for a child.
+fn copies_leave_the_reserved_cells() {
+    use rhizo_cap::limits::CELLS_MAX;
+    const ROOM: u32 = 3;
+    let before = memory_balance();
+    let mut host = Host::new();
+    let root = spawn(&mut host, "idle", &[]);
+    let other = spawn(&mut host, "idle", &[]);
+    let template = spawn(&mut host, "idle", &[]);
+    assert!(host.freeze(template));
+    // It reserves itself and `cells` more; `other` and `template` are
+    // roots without a memory limit.
+    let cells = CELLS_MAX - 3 - ROOM;
+    assert!(host.set_limits(root, reserved(8, 4), cells));
+    let mut copies = Vec::new();
+    for _ in 0..ROOM - 1 {
+        copies.push(
+            host.spawn_from_template(template, false, false)
+                .expect("room"),
+        );
+    }
+    assert!(host.fork(other, 2).is_none(), "two copies, room for one");
+    copies.push(
+        host.spawn_from_template(template, false, false)
+            .expect("room"),
+    );
+    assert!(host.spawn_from_template(template, false, false).is_none());
+    assert!(host.fork(other, 1).is_none());
+    assert!(
+        host.spawn(crate::cell::test_image("idle"), &[b"idle"], false, false)
+            .is_err()
+    );
+    // All of its cells go to one child.
+    let all = child(4, 1, cells - 1);
+    host.adopt(other, root, all, Actor::Host)
+        .expect("its own cells");
+    copies.push(
+        host.spawn_from_template(template, false, false)
+            .expect("its room back"),
+    );
+    for id in copies {
+        assert!(host.kill(id));
+    }
+    host.kill_tree(root, Actor::Host).expect("ended");
+    host.run(|_| false);
     drop(host);
     assert_eq!(memory_balance(), before, "every frame came back");
 }
