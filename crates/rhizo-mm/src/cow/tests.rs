@@ -959,6 +959,41 @@ fn copies_are_break_before_make<F: EntryFormat>() {
     assert_eq!(w.frames.live(), 0, "every frame returned once");
 }
 
+/// A page counts once however many hierarchies map it, and one that no
+/// other maps any more is this one's own again.
+fn shared_and_own_bytes<F: EntryFormat>() {
+    let mut w = World::<F>::new();
+    let source = w.table();
+    for page in 1..=6 {
+        w.map(&source, page * 0x1000, PageSize::Small, RO);
+    }
+    w.map(&source, 0x7000, PageSize::Small, RW);
+    let tables = source.lower_half_tables(&w.mem) as u64 * 0x1000;
+    let bytes = |w: &World<F>| source.shared_and_own(&w.mem, |phys| w.frames.is_shared(phys));
+    assert_eq!(bytes(&w), (0, tables + 7 * 0x1000));
+    let clones = [(); 2].map(|()| {
+        source
+            .clone_lower_half(&mut w.mem, &mut w.frames, 0..LOWER_HALF_END)
+            .unwrap()
+    });
+    assert_eq!(bytes(&w), (6 * 0x1000, tables + 0x1000));
+    // Both leave all but one page.
+    for pt in &clones {
+        for page in 2..=6 {
+            let tlb = &mut RecordingTlb::default();
+            let (phys, size) = pt.unmap(&mut w.mem, tlb, page * 0x1000).unwrap();
+            w.frames.free(phys, size);
+        }
+    }
+    assert_eq!(bytes(&w), (0x1000, tables + 6 * 0x1000));
+    for pt in clones {
+        pt.destroy_lower_half(&mut w.mem, &mut w.frames);
+    }
+    assert_eq!(bytes(&w), (0, tables + 7 * 0x1000));
+    source.destroy_lower_half(&mut w.mem, &mut w.frames);
+    assert_eq!(w.frames.live(), 0);
+}
+
 /// A clone (design D2 of `add-image-cache`) has tables of its own, shares
 /// read-only pages and starts with a private copy of every writable one:
 /// neither side sees the other's writes, and the source is not changed.
@@ -1187,6 +1222,7 @@ fn unshare_tables_leaves_pages_shared<F: EntryFormat>() {
 
 #[test]
 fn fork_aarch64() {
+    shared_and_own_bytes::<Aarch64>();
     clone_shares_read_only_pages_and_copies_the_rest::<Aarch64>();
     fork_shares_everything_and_writes_stay_private::<Aarch64>();
     mapping_in_a_child_is_not_seen_by_the_parent::<Aarch64>();
@@ -1202,6 +1238,7 @@ fn fork_aarch64() {
 
 #[test]
 fn fork_x86_64() {
+    shared_and_own_bytes::<X86_64>();
     clone_shares_read_only_pages_and_copies_the_rest::<X86_64>();
     fork_shares_everything_and_writes_stay_private::<X86_64>();
     mapping_in_a_child_is_not_seen_by_the_parent::<X86_64>();

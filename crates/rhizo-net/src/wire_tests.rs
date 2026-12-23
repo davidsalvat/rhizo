@@ -476,6 +476,47 @@ fn a_port_nobody_listens_on_refuses() {
     );
 }
 
+/// Once a refusal was reported, by `connect` or `SO_ERROR`, the socket
+/// connects again, outside or in the cell.
+#[test]
+fn a_refused_socket_connects_again() {
+    let mut w = World::new();
+    let out = |port| Addr::Inet { ip: PEER, port };
+    let l = w.net.socket(Family::Inet, Type::Stream).unwrap();
+    let inside = Addr::Inet {
+        ip: LOOPBACK,
+        port: 7,
+    };
+    w.net.bind(l, &inside).unwrap();
+    w.net.listen(l, 1).unwrap();
+    for (told_by_connect, to) in [(true, out(80)), (false, out(80)), (true, inside.clone())] {
+        let s = w.connect(81);
+        if told_by_connect {
+            assert_eq!(w.net.connect(s, &to), Err(Error::ConnRefused));
+        } else {
+            assert_eq!(w.net.take_error(s), Ok(Some(Error::ConnRefused)));
+        }
+        let first = w.net.connect(s, &to);
+        if to != inside {
+            assert_eq!(first, Err(Error::InProgress));
+            w.run(20);
+            assert_eq!(w.net.connect(s, &to), Ok(()));
+            assert_eq!(w.net.send(s, b"hello", None), Ok(5));
+            w.run(20);
+            assert_eq!(drain(&mut w.net, s), Ok(b"hello".to_vec()));
+        } else {
+            assert_eq!(first, Ok(()));
+            let c = w.net.accept(l).unwrap();
+            assert!(matches!(
+                w.net.peer_addr(c),
+                Ok(Addr::Inet { ip: LOOPBACK, .. })
+            ));
+        }
+        w.net.release(s);
+        w.run(20);
+    }
+}
+
 #[test]
 fn without_an_address_the_outside_is_unreachable() {
     let mut net = Net::new();

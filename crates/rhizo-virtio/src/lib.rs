@@ -91,6 +91,7 @@ const _: () = assert!((QUEUE_SIZE as u64 - 1) * BUF >= RX_MIN_OFFERED);
 /// Largest frame sent or received (without the header).
 pub const FRAME_MAX: usize = BUF as usize - HDR;
 const FRAME: u64 = 4096;
+const _: () = assert!(QUEUE_SIZE as u32 == u64::BITS); // `VirtioNet::tx_free`
 /// Frames [`VirtioNet::probe`] takes: per queue, its rings and its buffers.
 pub const FRAMES: usize = 2 * (1 + (QUEUE_SIZE as u64 * BUF / FRAME) as usize);
 /// Layout of a queue in its frame: descriptors, then the available ring,
@@ -380,8 +381,8 @@ pub struct VirtioNet<R, M> {
     mac: [u8; 6],
     rx: Queue,
     tx: Queue,
-    /// Transmit descriptors the device gave back.
-    tx_free: Vec<u16>,
+    /// Transmit descriptors the device gave back: bit `id` for each.
+    tx_free: u64,
     frame: Vec<u8>,
 }
 
@@ -428,7 +429,7 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioNet<R, M> {
             mac,
             rx,
             tx,
-            tx_free: (0..QUEUE_SIZE).rev().collect(),
+            tx_free: !0,
             frame: vec![0; FRAME_MAX],
         };
         for id in 0..QUEUE_SIZE {
@@ -550,14 +551,16 @@ impl<R: DeviceRegisters, M: PhysicalMemory> NetLink for VirtioNet<R, M> {
 
     fn send(&mut self, frame: &[u8]) -> bool {
         while let Some((id, _)) = self.tx.take_used(&self.mem, &mut self.regs) {
-            self.tx_free.push(id);
+            self.tx_free |= 1 << id;
         }
         if frame.len() > FRAME_MAX {
             return false;
         }
-        let Some(id) = self.tx_free.pop() else {
+        if self.tx_free == 0 {
             return false;
-        };
+        }
+        let id = self.tx_free.trailing_zeros() as u16;
+        self.tx_free &= self.tx_free - 1;
         let buf = self.tx.bufs[id as usize];
         self.mem.write_bytes(buf, &[0; HDR]);
         self.mem.write_bytes(buf + HDR as u64, frame);
