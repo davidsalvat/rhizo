@@ -469,7 +469,7 @@ impl Tables {
             }
         }
         out.extend_from_slice(&(self.descs.len() as u32).to_le_bytes());
-        for slot in &self.descs {
+        for (at, slot) in self.descs.iter().enumerate() {
             let Some(d) = slot else {
                 out.push(0);
                 continue;
@@ -492,7 +492,17 @@ impl Tables {
             if let Some(i) = index {
                 out.extend_from_slice(&i.to_le_bytes());
             }
-            out.extend_from_slice(&d.offset.to_le_bytes());
+            // Where a directory's reading goes on, as its entries are now.
+            let offset = match (self.place(at as u32), d.target) {
+                (Some(last), Target::Inode(i)) => match &self.inode(i).node {
+                    Node::Dir { entries, .. } => {
+                        2 + entries.keys().take_while(|n| n[..] <= *last).count() as u64
+                    }
+                    _ => d.offset,
+                },
+                _ => d.offset,
+            };
+            out.extend_from_slice(&offset.to_le_bytes());
             out.extend_from_slice(&d.flags.to_le_bytes());
             out.extend_from_slice(&d.refs.to_le_bytes());
         }
@@ -822,6 +832,8 @@ impl Tables {
             views: (!views.mounts.is_empty() || !views.detached.is_empty())
                 .then(|| Box::new(views)),
 
+            places: Vec::new(),
+            place_bytes: 0,
             changes: 0,
         })
     }

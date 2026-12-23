@@ -60,6 +60,8 @@ use rhizo_cell::space::WxRanges;
 
 /// Bytes of the section's fixed part.
 pub(crate) const FIXED: usize = 64;
+/// Where the fixed part says how many module entries follow.
+const MODULES_AT: usize = 62;
 const RULE: usize = 12;
 /// Bytes of the module budget, and of an entry's fixed part.
 const BUDGET: usize = 24;
@@ -407,6 +409,13 @@ fn decode_modules(kind: u8, approver: u8, count: usize, b: &[u8]) -> Option<Poli
     (at == b.len() && !policy.is_empty()).then_some(policy)
 }
 
+/// The bytes [`decode`] takes at most in memory for `b`: its rules and
+/// ranges, copied as they are checked, and its module entries.
+pub(crate) fn decode_room(b: &[u8]) -> u64 {
+    let modules = b.get(MODULES_AT).map_or(0, |&n| n as usize);
+    (4 * b.len() + modules.min(MODULE_ENTRIES_MAX) * 512) as u64
+}
+
 /// Decodes a section's contents (without its length); `None` if anything
 /// in it is malformed: the bytes are untrusted.
 pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
@@ -419,7 +428,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<TreeState> {
     let (mode, on_end, exposed, label_len) = (b[50], b[51], b[52], b[53] as usize);
     let wiped = u16::from_le_bytes([b[54], b[55]]) as usize;
     let (ek, en, ck, cn) = (b[56], b[57] as usize, b[58], b[59] as usize);
-    let (mk, approver, count) = (b[60], b[61], b[62] as usize);
+    let (mk, approver, count) = (b[60], b[61], b[MODULES_AT] as usize);
     let len = FIXED + (en + cn) * RULE + label_len + wiped * 16;
     // The module policy, last, is checked as it is decoded.
     if b.len() < len

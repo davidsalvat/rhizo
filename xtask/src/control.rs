@@ -4493,14 +4493,14 @@ fn scoped_transfers(
         return fail("resume", why);
     }
 
-    let load = |size| Request::Load {
+    let load = |size, memory| Request::Load {
         size,
         template: false,
         host,
         placement: Placement {
             parent: root,
             limits: rhizo_control::Limits {
-                memory: 8 << 20,
+                memory,
                 cpu_ns: u64::MAX,
                 sockets: 0,
                 cells: 0,
@@ -4511,7 +4511,7 @@ fn scoped_transfers(
         bind_accel: Vec::new(),
     };
     let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-    let loaded = match call(stream, &load(size), Some(file.as_raw_fd()))? {
+    let loaded = match call(stream, &load(size, 8 << 20), Some(file.as_raw_fd()))? {
         Ok(Body::Cell(id)) => id,
         got => return fail("load from a descriptor", format!("{got:?}")),
     };
@@ -4535,9 +4535,34 @@ fn scoped_transfers(
     }
     let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
     let again = call(stream, &save, Some(file.as_raw_fd()))?;
-    let _ = std::fs::remove_file(&path);
     if let Err(why) = again {
         return fail("save of the loaded cell", why);
+    }
+    // More than its parent may give: each resume is refused, and it waits
+    // under that parent still.
+    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&path);
+    let wide = match call(stream, &load(size, 1 << 30), Some(file.as_raw_fd()))? {
+        Ok(Body::Cell(id)) => id,
+        got => return fail("load of a cell too big for its parent", format!("{got:?}")),
+    };
+    for _ in 0..2 {
+        match call(stream, &Request::Resume(wide), None)? {
+            Err(why) if why.contains("suspended again") => {}
+            got => {
+                return fail(
+                    "resume of a cell too big for its parent",
+                    format!("{got:?}"),
+                );
+            }
+        }
+        match call(stream, &Request::List, None)? {
+            Ok(Body::List(rows)) if rows.iter().any(|c| c.id == wide) => {}
+            got => return fail("a refused resume left the subtree", format!("{got:?}")),
+        }
+    }
+    if let Err(why) = call(stream, &Request::Kill(wide), None)? {
+        return fail("kill of a cell whose resume was refused", why);
     }
     for request in [Request::Resume(loaded), Request::Kill(loaded)] {
         if call(&mut outside, &request, None)?.is_ok() {
@@ -4571,7 +4596,7 @@ fn scoped_transfers(
         }
     });
     let (before, t0) = (free_mib()?, Instant::now());
-    let slow = call(stream, &load(1 << 20), Some(from.as_raw_fd()))?;
+    let slow = call(stream, &load(1 << 20, 8 << 20), Some(from.as_raw_fd()))?;
     drop(from);
     let _ = fed.join();
     let took = t0.elapsed();

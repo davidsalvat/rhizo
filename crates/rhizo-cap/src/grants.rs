@@ -17,6 +17,7 @@ use crate::limits::{CHAIN_MAX, CHANNELS_MAX, DEPTH_MAX, HANDLES_MAX};
 use crate::tree::{After, Shape};
 use crate::{Actor, Change, Channels, Egress, Error, HOST, Label, Tree, put, reserve, take, under};
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 /// What a handle allows on its object (design D9). Each kind of object has
 /// its own rights; a grant holds a subset of its kind's.
@@ -196,6 +197,10 @@ const NIL: u32 = u32::MAX;
 /// Grants revoked together from which the indices are passed over once
 /// instead of shifted per grant ([`Grants::remove_tree`]).
 const BATCH: usize = 8;
+
+/// The cells a walk of the exposure check keeps in a sorted array before
+/// it takes one mark per node instead (design D9 of `park-idle-cells`).
+const FEW: usize = 64;
 
 /// One handle: `{object, rights, holder, grantor, parent grant}` (design
 /// D9), with its place in the derivation forest. Everything a snapshot
@@ -1113,6 +1118,22 @@ impl Grants {
     }
 
     fn admits_after<'a>(&self, tree: impl Shape<'a>, cells: &[u32]) -> Result<(), Error> {
+        // A leaf with no handle held by it or on it, such as a child just
+        // made, has one flow edge: to its parent, its ancestor. It reaches
+        // no other cell, and whoever reaches it comes through the parent,
+        // whose egress its own is within. So only its own ceiling and its
+        // parent's egress are checked, without the walk (design D9 of
+        // `park-idle-cells`).
+        if let [leaf] = *cells
+            && tree.children(leaf).next().is_none()
+            && self.held_by(leaf).next().is_none()
+            && self.on(Object::Cell(leaf)).next().is_none()
+        {
+            let (egress, parent) = (tree.egress(leaf), tree.parent(leaf));
+            let within = egress.within(tree.ceiling(leaf))
+                && (parent == HOST || egress.within(tree.egress(parent)));
+            return if within { Ok(()) } else { Err(Error::Denied) };
+        }
         for (_, g) in cells.iter().flat_map(|&c| self.held_by(c)) {
             if let Object::Cell(x) = g.object
                 && g.rights.any(Rights::CONTROL)
@@ -1140,7 +1161,7 @@ impl Grants {
         starts: &[u32],
         extra: &[Rec],
     ) -> Result<(), Error> {
-        let flows = Flows::new(tree, self, extra);
+        let flows = Flows::new(tree, self, extra)?;
         let near = flows.reach(starts, None)?;
         // The policies the connected cells have, each once: a cell whose
         // ceiling holds all of them needs no walk of its own.
@@ -1301,15 +1322,20 @@ struct Flows<'g, S> {
     tree: S,
     grants: &'g Grants,
     extra: &'g [Rec],
+    /// One mark per node of the tree, by its place, for the cells a walk
+    /// past `FEW` reached (design D9 of `park-idle-cells`): allocated by
+    /// the first such walk, clear between walks.
+    seen: RefCell<Vec<u64>>,
 }
 
 impl<'g, 't, S: Shape<'t>> Flows<'g, S> {
-    fn new(tree: S, grants: &'g Grants, extra: &'g [Rec]) -> Self {
-        Self {
+    fn new(tree: S, grants: &'g Grants, extra: &'g [Rec]) -> Result<Self, Error> {
+        Ok(Self {
             tree,
             grants,
             extra,
-        }
+            seen: RefCell::new(Vec::new()),
+        })
     }
 
     fn held(&self, cell: u32) -> impl Iterator<Item = Rec> + '_ {
@@ -1397,14 +1423,111 @@ impl<'g, 't, S: Shape<'t>> Flows<'g, S> {
             }
         }
         let ancestors = &ancestors[..n];
+        let mut marks = self.seen.borrow_mut();
+        // A few cells reached are kept sorted; past `FEW`, one mark per
+        // node by its place, so the walk stays linear in what it reaches.
+        let mut few = [0u32; FEW];
+        let mut sorted = 0;
+        let mut order = Vec::new();
+        let mut visit = |order: &mut Vec<u32>, y: u32| -> Result<(), Error> {
+            if ancestors.contains(&y) {
+                return Ok(());
+            }
+            if sorted <= FEW {
+                let Err(at) = few[..sorted].binary_search(&y) else {
+                    return Ok(());
+                };
+                reserve(order, 1)?;
+                if sorted < FEW {
+                    few.copy_within(at..sorted, at + 1);
+                    few[at] = y;
+                    sorted += 1;
+                    order.push(y);
+                    return Ok(());
+                }
+                // Past `FEW`: mark every cell reached so far.
+                if marks.is_empty() {
+                    let words = self.tree.places().div_ceil(64);
+                    reserve(&mut marks, words)?;
+                    marks.resize(words, 0);
+                }
+                for &x in order.iter() {
+                    let at = self.tree.place(x);
+                    marks[at / 64] |= 1 << (at % 64);
+                }
+                sorted = FEW + 1;
+            }
+            let at = self.tree.place(y);
+            let (word, bit) = (at / 64, 1 << (at % 64));
+            if marks[word] & bit == 0 {
+                reserve(order, 1)?;
+                marks[word] |= bit;
+                order.push(y);
+            }
+            Ok(())
+        };
+        for &s in starts {
+            visit(&mut order, s)?;
+        }
+        let mut i = 0;
+        while let Some(&x) = order.get(i) {
+            self.next(x, from.is_some(), &mut |y| visit(&mut order, y))?;
+            i += 1;
+        }
+        // Cleared for the next walk, at the cost of this one.
+        if order.len() > FEW {
+            for &y in &order {
+                let at = self.tree.place(y);
+                marks[at / 64] &= !(1 << (at % 64));
+            }
+        }
+        Ok(order)
+    }
+}
+
+/// Tests: the walk the exposure check made before design D9 of
+/// `park-idle-cells` (a sorted vector it inserted each cell into), and the
+/// check with the walk always made, to compare with.
+#[cfg(test)]
+impl Grants {
+    /// The cells reached from `start` (see [`Flows::reach`]), by the walk
+    /// and by the one before it.
+    pub(crate) fn reach_both(
+        &self,
+        tree: &Tree,
+        start: u32,
+        from: Option<u32>,
+    ) -> (Result<Vec<u32>, Error>, Result<Vec<u32>, Error>) {
+        let flows = Flows::new(tree, self, &[]).expect("room for the marks");
+        (
+            flows.reach(&[start], from),
+            flows.reach_sorted(&[start], from),
+        )
+    }
+
+    /// [`admits`](Self::admits) of one cell holding no handle, by the walk.
+    pub(crate) fn exposed_by_walk(&self, tree: &Tree, cell: u32) -> Result<(), Error> {
+        self.exposed(tree, &[cell], &[])
+    }
+}
+
+#[cfg(test)]
+impl<'t, S: Shape<'t>> Flows<'_, S> {
+    fn reach_sorted(&self, starts: &[u32], from: Option<u32>) -> Result<Vec<u32>, Error> {
+        let mut ancestors = Vec::new();
+        if let Some(c) = from {
+            let mut at = self.tree.parent(c);
+            while at != HOST {
+                ancestors.push(at);
+                at = self.tree.parent(at);
+            }
+        }
         let (mut order, mut seen) = (Vec::new(), Vec::new());
         let mut visit = |order: &mut Vec<u32>, y: u32| -> Result<(), Error> {
             if ancestors.contains(&y) {
                 return Ok(());
             }
             if let Err(at) = seen.binary_search(&y) {
-                reserve(&mut seen, 1)?;
-                reserve(order, 1)?;
                 seen.insert(at, y);
                 order.push(y);
             }

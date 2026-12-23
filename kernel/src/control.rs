@@ -811,21 +811,18 @@ impl Server {
             return Ok(Body::None);
         };
         if let Err((error, why)) = self.accel_bound(target, cell, &pending.bind_accel, refused) {
-            let left = self.suspend_again(target, cell)?;
-            return Err((
-                error,
-                format!("{why}; the cell is {left}, holding no accelerator handle"),
-            ));
+            let left = self.suspend_unplaced(target, cell, pending)?;
+            return Err((error, format!("{why}; the cell is {left}")));
         }
-        if let Some(placement) = pending.placement {
-            let placed = self.target(&placement).and_then(|(parent, spec)| {
+        if let Some(placement) = &pending.placement {
+            let placed = self.target(placement).and_then(|(parent, spec)| {
                 self.host
                     .place(cell, parent, spec, pending.skip)
                     .map_err(tree::tree_error)
             });
             if let Err((error, why)) = placed {
-                let left = self.suspend_again(target, cell)?;
-                return Err((error, format!("{why}; the cell is {left}, a root")));
+                let left = self.suspend_unplaced(target, cell, pending)?;
+                return Err((error, format!("{why}; the cell is {left}")));
             }
         }
         let recorded = recorded.unwrap_or_default();
@@ -850,6 +847,33 @@ impl Server {
             }
             None => "running",
         })
+    }
+
+    /// [`suspend_again`](Self::suspend_again) before the cell got its
+    /// place: it waits for the same one, without its bindings. One that was
+    /// to have a parent never runs outside it: what cannot be suspended is
+    /// ended.
+    fn suspend_unplaced(
+        &mut self,
+        target: u32,
+        cell: u32,
+        pending: Pending,
+    ) -> Result<&'static str, (Error, String)> {
+        let left = self.suspend_again(target, cell)?;
+        let suspended = matches!(self.entry(target)?.place, Place::Suspended(_));
+        if pending.placement.is_none() {
+            return Ok(left);
+        }
+        if !suspended {
+            self.host.kill(cell);
+            return Ok("ended: it could not be suspended again");
+        }
+        self.entry(target)?.pending = Some(Pending {
+            bind: Vec::new(),
+            bind_accel: Vec::new(),
+            ..pending
+        });
+        Ok("suspended again, without its bindings")
     }
 
     /// The kernel's identifier of template `target`.
