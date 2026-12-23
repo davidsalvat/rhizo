@@ -12,7 +12,10 @@
 //! - `rounds N`: N times writes a block of `/v/rounds`, calls `fsync`, reads
 //!   the block back and sleeps up to 0.2 ms, printing `going` after the
 //!   first; prints `rounds ok`, or `eio` once a call fails with `EIO`, and
-//!   then makes sure that every call on the file does.
+//!   then makes sure that every call on the file does;
+//! - `missing`: fills two buffers, prints `ready` and waits for a file `/go`
+//!   too; then writes one buffer into `/v/missing`, calls `fsync`, reads it
+//!   into the other and prints `moved`.
 //!
 //! Any other outcome prints what failed and exits with 1.
 #![no_std]
@@ -121,11 +124,33 @@ fn rounds(n: usize) {
     print(b"rounds ok\n");
 }
 
-fn main() -> i32 {
-    let n = arg(2).map_or(0, number);
-    while open(c"/v", 0) < 0 {
+fn wait_for(path: &core::ffi::CStr) {
+    while open(path, 0) < 0 {
         sleep_ns(100_000);
     }
+}
+
+fn missing() {
+    let (mut data, mut back) = ([0; PIECE], [0; PIECE]);
+    fill(&mut data, 0);
+    fill(&mut back, PIECE);
+    print(b"ready\n");
+    wait_for(c"/go");
+    let fd = made(c"/v/missing");
+    check(pwrite(fd, &data, 0) == PIECE as isize, "a whole write");
+    check(fsync(fd) == 0, "fsync");
+    check(pread(fd, &mut back, 0) == PIECE as isize, "a whole read");
+    check(filled(&back, 0), "what was written");
+    print(b"moved\n");
+}
+
+fn main() -> i32 {
+    let n = arg(2).map_or(0, number);
+    if arg(1) == Some(b"missing") {
+        missing();
+        return 0;
+    }
+    wait_for(c"/v");
     match arg(1) {
         Some(b"keep") => {
             write_pieces(made(c"/v/kept"), 1, true);

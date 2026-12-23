@@ -20,6 +20,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_outlives_its_cell),
     ktest_case!(volume_commits_without_being_asked),
     ktest_case!(volume_larger_than_the_quota),
+    ktest_case!(volume_moves_missing_pages_short_of_memory),
     ktest_case!(volume_wakes_an_idle_boot_cpu),
     ktest_case!(volume_revoked),
     ktest_case!(volume_refused_changes_nothing),
@@ -306,6 +307,41 @@ fn volume_larger_than_the_quota() {
     detached(&mut host, before.0);
     drop(host);
     assert_eq!(taken(), before);
+}
+
+/// A write and a read of a volume, from and into pages of a cell loaded
+/// lazily that are not there yet: each is brought in from what the cell's
+/// limit set aside, while another cell has all the memory that is left.
+fn volume_moves_missing_pages_short_of_memory() {
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let first = spawn(&mut host, "volume", &[b"missing"]);
+    host.run(|h| h.output(first) == Some(b"ready\n"));
+    let snapshot = host.suspend(first).expect("suspended");
+    let bytes = cpu::reloaded(&snapshot);
+    host.drop_snapshot(&snapshot);
+    drop(snapshot);
+    let cell = host.resume(bytes, Resume::Lazy, true, false);
+    let cell = cell.unwrap_or_else(|_| panic!("loaded"));
+    let limit = Quota {
+        memory: 4 << 20,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_quota(cell, limit), "its memory is set aside");
+    grant(&mut host, b"small", cell, true).expect("granted");
+
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    host.run(|h| h.output(hog) == Some(b"exhausted\n"));
+    assert_eq!(memory::free_for_cells(), 0, "none left for others");
+    let pages = |host: &mut Host| host.pending_pages(cell).expect("live");
+    let missing = pages(&mut host);
+    assert!(missing >= 50, "two buffers of 25 pages, of {missing}");
+    assert!(host.write_file(cell, b"/go", b""));
+    host.run(|h| h.finished(cell).is_some());
+    assert_eq!(ended(&host, cell), (Ending::Exit(0), "moved\n".into()));
+    assert!(host.kill(hog));
+    detached(&mut host, before);
 }
 
 /// A cell kept off the boot CPU, which has nothing else to do than wait for
