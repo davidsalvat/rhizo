@@ -389,7 +389,13 @@ fn audit_verify(dir: &Dir) -> Result<(), String> {
 /// `rhizo up`: builds the control kernel unless given, starts the
 /// background server with it and waits until the kernel answers.
 fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
-    if let Some(info) = Info::read(dir) {
+    // After a reboot, another process may have the number of the server the
+    // state names: only a server listens on the socket it left.
+    let refused = std::os::unix::net::UnixStream::connect(dir.socket())
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused);
+    if let Some(info) = Info::read(dir)
+        && !refused
+    {
         return Err(format!(
             "a VM is already up ({} on {}, state {}): `rhizo down` first",
             info.vmm,
@@ -1351,6 +1357,43 @@ fn cmd_stats(dir: &Dir) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// The state a host left when it went down names a process: another has
+    /// its number after the reboot, and nobody listens on the socket.
+    #[test]
+    fn up_takes_no_other_process_for_the_last_vm() {
+        use super::*;
+        use std::os::unix::net::UnixListener;
+        let dir = Dir(std::env::temp_dir().join(format!("rhizo-reboot-{}", std::process::id())));
+        dir.create().unwrap();
+        let words = ["up", "--kernel", "/nonexistent/kernel"].map(String::from);
+        let Command::Up(up) = args::parse(&words).unwrap().command else {
+            panic!("not `up`");
+        };
+        let up_again = || {
+            let info = Info {
+                pid: std::process::id(),
+                vmm_pid: 0,
+                vmm: "qemu-virt".into(),
+                arch: "aarch64".into(),
+                memory_mib: 256,
+                cpus: 1,
+                boot_ms: 1,
+                protocol: None,
+                floor: None,
+            };
+            info.write(&dir).unwrap();
+            cmd_up(&dir, &up).unwrap_err()
+        };
+        let server = UnixListener::bind(dir.socket()).unwrap();
+        let e = up_again();
+        assert!(e.contains("already up"), "{e}");
+        drop(server);
+        // It goes on, to a kernel that is not there (or a VMM).
+        let e = up_again();
+        assert!(!e.contains("already up"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir.0);
+    }
+
     /// What moves the cursor, colours or reorders text is written out, from
     /// ESC to C1 controls, bidirectional overrides and characters nobody
     /// sees; the rest stays.
