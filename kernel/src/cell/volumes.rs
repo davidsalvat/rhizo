@@ -8,11 +8,11 @@
 //! back when it is dropped, wherever it had come to.
 //!
 //! An attached volume lists the requests it wants ([`Volume::next`]). The
-//! CPU of a cell whose call waits sends them at once, the boot CPU's poll
-//! the rest: it takes the answers, wakes the cells that hold the volume,
-//! and commits changes nobody waits for. A volume is attached by its first
-//! grant and detached after its last, once its changes are durable or its
-//! disk failed.
+//! CPU of a cell whose call waits sends those of its volumes at once, the
+//! boot CPU's poll the rest: it takes the answers, wakes the cells that
+//! hold the volume, and commits changes nobody waits for. A volume is
+//! attached by its first grant and detached after its last, once its
+//! changes are durable or its disk failed.
 //!
 //! Lock order: a cell's or the host's lock, the disk's, [`STORE`], a
 //! volume's. Nothing is sent to the disk with [`STORE`] taken. [`PARKED`]
@@ -469,15 +469,24 @@ fn volume_answered(done: &Done<'_, DirectMap>, at: u64) {
 }
 
 /// Sends the disk what the attached volumes ask for at `now`, until it has
-/// no room or they ask for nothing more. Any CPU may: a volume gives a
-/// request that must come after others only once those are answered.
-pub(super) fn send(now: u64) {
+/// no room or they ask for nothing more: all of them, or those mounted in
+/// `held`, as what a volume asks for costs whoever asks it. Any CPU may: a
+/// volume gives a request that must come after others only once those are
+/// answered.
+pub(super) fn send(now: u64, held: Option<&Fs>) {
     let mut asked = 0;
     loop {
         let next = STORE.with(|s| {
             let n = s.attached.len();
             if asked >= n {
                 return None;
+            }
+            let mine = |a: &Attached| held.is_none_or(|fs| fs.live_mount(&a.volume).is_some());
+            while !mine(&s.attached[(s.first + asked) % n]) {
+                asked += 1;
+                if asked == n {
+                    return None;
+                }
             }
             let a = &mut s.attached[(s.first + asked) % n];
             let unsent = a.unsent.pop();
@@ -798,7 +807,7 @@ impl Host {
             STORE.with(|s| s.result = Some(over));
             news = true;
         }
-        send(now);
+        send(now, None);
         while let Some((number, view)) = STORE.with(|s| {
             let a = s.attached.iter_mut().find(|a| a.answered)?;
             a.answered = false;

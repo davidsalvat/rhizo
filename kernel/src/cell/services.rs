@@ -99,8 +99,8 @@ impl Services for KernelServices<'_> {
         signals::return_page()
     }
 
-    fn disk_wanted(&mut self) {
-        volumes::send(now_ns());
+    fn disk_wanted(&mut self, fs: &Fs) {
+        volumes::send(now_ns(), Some(fs));
     }
 
     fn random(&mut self, out: &mut [u8]) {

@@ -846,6 +846,17 @@ fn volume_refused_at_load() {
     assert_eq!(refused.expect_err("older").1, older);
     detached(&mut host, before);
 
+    // Two records of one label: the cell may hold only one of them.
+    let mut twice = cpu::reloaded(&file);
+    let mut handles = twice.handles();
+    handles.handles.extend_from_within(..1);
+    twice.set_handles(&handles);
+    let refused = load(&mut host, twice, &[bind(b"small", true)]);
+    let why = VolumeError::Grant(CapError::Exists);
+    assert_eq!(refused.expect_err("twice").1, why);
+    assert!(host.tree().is_empty(), "nothing left of the cell");
+    detached(&mut host, before);
+
     let unknown = VolumeBind {
         label: b"unknown".to_vec(),
         ..bind(b"small", true)
