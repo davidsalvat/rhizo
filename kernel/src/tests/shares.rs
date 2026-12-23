@@ -221,7 +221,7 @@ fn cpu_cap_holds() {
 /// CPU spins with four threads next to idle CPUs. Together they get at most
 /// 25 % of one CPU plus a slice per period for each CPU, whether every
 /// thread keeps its CPU for its slice or they take turns at leaving, so that
-/// some CPU always runs the cell. Meanwhile a fifth thread's deadlines pass:
+/// some CPU always runs the cell, and all of it is charged. Meanwhile a fifth thread's deadlines pass:
 /// the CPUs held out of the cell do not look for work over and over.
 fn cpu_cap_holds_a_gang() {
     use crate::prof::{self, Count};
@@ -238,6 +238,8 @@ fn cpu_cap_holds_a_gang() {
         host.run_until(t0 + 1_000_000_000, |_| false);
         let (looks, elapsed) = (prof::get(Count::IdleLooks) - looks, now_ns() - t0);
         let used = cpu_of(&mut host, &[gang]);
+        let charged = host.charged_ns(root).expect("shared by weight");
+        assert!(charged >= used, "charged {charged} ns of {used} ns");
         let periods = elapsed.div_ceil(PERIOD) + 1;
         let slice = host.longest_slice_ns().expect("shared by weight");
         let most = periods * (PERIOD / 4 + cpus.min(4) * slice);
@@ -249,7 +251,7 @@ fn cpu_cap_holds_a_gang() {
             used >= elapsed / 5,
             "it still ran: {used} ns in {elapsed} ns"
         );
-        let most = periods * cpus * 100;
+        let most = periods * cpus * 20;
         assert!(looks <= most, "{looks} looks for work (at most {most})");
         for id in [gang, root] {
             assert!(host.kill(id));
