@@ -22,6 +22,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(parked_cells_give_their_memory_back),
     ktest_case!(freed_blocks_are_reported_once),
     ktest_case!(a_reported_block_is_allocated_again),
+    ktest_case!(blocks_freed_before_quiet_are_reported),
     ktest_case!(pressure_parks_waiting_cells_before_refusing),
 ];
 
@@ -586,6 +587,31 @@ fn a_reported_block_is_allocated_again() {
     ballast_runs(b"8");
     let again = crate::balloon::report();
     assert!(again >= 4, "{again} blocks reportable again");
+}
+
+/// Spec `physical-memory`, free blocks reported to the host: the 8 MiB a
+/// cell wrote, below what starts a report as frames are freed, are
+/// reported with no explicit call once the VM stays quiet, a cell asleep,
+/// for about a second (task 2.7 of `park-idle-cells`).
+fn blocks_freed_before_quiet_are_reported() {
+    crate::balloon::report(); // what earlier tests freed
+    ballast_runs(b"8");
+    let before = crate::balloon::reported();
+    let mut host = Host::new();
+    let id = spawn(&mut host, "idle", &[]);
+    let start = crate::cell::now_ns();
+    host.run_until(start + 10_000_000_000, |_| {
+        crate::balloon::reported() >= before + 4
+    });
+    let (reported, took) = (
+        crate::balloon::reported() - before,
+        crate::cell::now_ns() - start,
+    );
+    assert!(
+        reported >= 4,
+        "{reported} blocks reported in {took} ns, its 4 at least"
+    );
+    assert!(host.kill(id));
 }
 
 /// Spec `snapshots`, "Parking under memory pressure": with memory held down

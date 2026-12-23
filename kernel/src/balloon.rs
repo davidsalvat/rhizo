@@ -11,7 +11,7 @@ use crate::sync::Global;
 use alloc::format;
 use alloc::string::String;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use rhizo_hal::ConsoleWriter;
 use rhizo_mm::frames::BLOCK_FRAMES;
 use rhizo_virtio::balloon::{self, REPORT_MAX, VirtioBalloon};
@@ -32,6 +32,17 @@ const THRESHOLD: usize = (16 << 20) / rhizo_mm::FRAME_SIZE as usize;
 /// keeps for the kernel and reserved domains: 4 MiB, so that the blocks
 /// it holds while the device reads them never make an allocation fail.
 const ROOM: u64 = (4 << 20) / rhizo_mm::FRAME_SIZE;
+
+/// How long the VM stays quiet, nothing freed, before what was freed
+/// earlier is reported from the idle loop ([`idle`]).
+const QUIET_NS: u64 = 1_000_000_000;
+
+/// When the quiet period an idle CPU started ends ([`idle`]); `u64::MAX`:
+/// none started.
+static QUIET_UNTIL: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Blocks reported since boot.
+static REPORTED: AtomicUsize = AtomicUsize::new(0);
 
 /// How long a report waits for the device before it is given up on.
 const WAIT_NS: u64 = 1_000_000_000;
@@ -82,6 +93,44 @@ pub fn report_if_due() {
     {
         reports(true);
     }
+}
+
+/// A CPU is about to idle until `wake` (`None`: until woken), at `now`:
+/// returns when it wakes at the latest. With frames freed since the last
+/// period, the period ends and the CPU wakes [`QUIET_NS`] later. At that
+/// look, with nothing freed since, the blocks free over the whole period
+/// are reported (task 2.7 of `park-idle-cells`): memory freed just before
+/// the VM goes quiet is given back, and a pause between rounds of work,
+/// which frees again, is not enough. Called outside every lock.
+pub fn idle(wake: Option<u64>, now: impl FnOnce() -> u64) -> Option<u64> {
+    if !PRESENT.load(Ordering::Relaxed) {
+        return wake;
+    }
+    let now = now();
+    let mut until = QUIET_UNTIL.load(Ordering::Relaxed);
+    if until == u64::MAX || now >= until {
+        let freed = memory::with_frames(|f| f.freed_since_report()).unwrap_or(0);
+        if freed == 0 {
+            if until != u64::MAX {
+                reports(true);
+                QUIET_UNTIL.store(u64::MAX, Ordering::Relaxed);
+            }
+            return wake;
+        }
+        memory::with_frames(|f| f.settle_aged());
+        until = now.saturating_add(QUIET_NS);
+        QUIET_UNTIL.store(until, Ordering::Relaxed);
+    }
+    Some(wake.map_or(until, |w| w.min(until)))
+}
+
+/// Blocks reported since boot.
+#[cfg_attr(
+    not(feature = "ktest"),
+    allow(dead_code, reason = "used by in-kernel tests")
+)]
+pub fn reported() -> usize {
+    REPORTED.load(Ordering::Relaxed)
 }
 
 /// Reports every free block touched since its last report, a report of at
@@ -135,6 +184,7 @@ fn reports(aged: bool) -> usize {
             }
         });
         total += n;
+        REPORTED.fetch_add(n, Ordering::Relaxed);
     }
     if aged {
         memory::with_frames(|f| f.settle_aged());

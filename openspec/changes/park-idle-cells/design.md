@@ -268,19 +268,19 @@ host an EPT fault and a zeroed page (a 4 KiB one on Firecracker).
   is one pass over the bitmap per report. The explicit report
   (`balloon::report`, which `density.returned_bytes` and the tests call)
   still takes every touched block.
-- Limit: memory that stays free is given back one period later only
-  while cells keep freeing. Outside tests only `report_if_due` runs, so
-  memory freed as the last thing before the VM goes quiet stays backed
-  by the host, not returned, until another 16 MiB is freed, perhaps
-  never; first built,
-  it was reported at that same teardown. That is the case parking and
-  ending cells on a quiet machine is for, and `density.returned_bytes`
-  cannot show it. Task 2.7 closes it before 3.2: a CPU about to idle
-  ends the period, and a later idle look after about a second with
-  nothing freed since reports, the time coming in through the idle
-  loop's deadlines (rule 2), so that a benchmark's pause between rounds
-  is not enough. It waits apart because the idle loop is in
-  `kernel/src/cell/sched.rs`, held by another change.
+- Limit, as first written: memory that stays free is given back one
+  period later only while cells keep freeing, so memory freed as the
+  last thing before the VM goes quiet would stay backed by the host
+  until another 16 MiB is freed, perhaps never. Task 2.7 closes it:
+  - a CPU about to idle with frames freed since the last period ends the
+    period, and takes a deadline one second later (`balloon::idle`,
+    from the idle loop's `wait`, with the time passed in, rule 2);
+  - at that look, with nothing freed since, it reports the blocks free
+    over the whole period; with something freed, the period ends again;
+  - a benchmark's pause between rounds frees again within the second,
+    so it is never enough;
+  - a VM with nothing freed never wakes for it (no timer), and one
+    without the device pays one load.
 
 **Placement (hardware boundary).**
 - `rhizo-virtio`: the device, with its feature negotiation and its
