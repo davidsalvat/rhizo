@@ -119,7 +119,7 @@ impl Host {
                 });
             }
         }
-        let (files, sockets) = export_sockets(&live.fs);
+        let (files, sockets) = export_sockets(&live.fs, id);
         // KV frames the kernel keeps go with their last holder (task 2.3
         // of `add-accelerators`).
         let release: rhizo_snapshot::Release =
@@ -374,7 +374,7 @@ impl Host {
             cell.exposed |= fs.on_disk();
         }
         if snapshot.has_sockets() {
-            import_sockets(&mut fs, &snapshot.sockets(), id, back);
+            import_sockets(&mut fs, &snapshot.sockets(), id, back.then_some(origin));
         }
         let wx = snapshot.wx();
         let used = Meter::new(1, u64::MAX); // the root
@@ -651,7 +651,7 @@ impl Host {
         if !cells_may_take(2 * (bytes + fs.encoded_len() as u64)) {
             return None;
         }
-        let (files, sockets) = export_sockets(fs);
+        let (files, sockets) = export_sockets(fs, id);
         let mut snapshot = sharing(true, || {
             Snapshot::capture::<Format>(
                 user::MACHINE,
