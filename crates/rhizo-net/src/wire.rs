@@ -497,7 +497,7 @@ impl Net {
                 None => {}
             }
         }
-        // Datagrams from sources their socket's policy does not allow are
+        // Datagrams from sources their socket does not take are
         // dropped as they arrive, so they never show as readable.
         if changed == PollResult::SocketStateChanged && self.has_policies() {
             for h in 0..self.sockets.len() as Handle {
@@ -846,7 +846,8 @@ impl Net {
 
     /// Drops the datagrams waiting on `h`'s card port whose source its
     /// network may not hear from (design D7: no command and control by
-    /// UDP), up to the first it may.
+    /// UDP) or that is not the peer it is connected to, up to the first
+    /// other.
     pub(crate) fn drop_denied(&mut self, h: Handle) {
         let Some((udp, net)) = self.get(h).ok().and_then(|s| Some((s.udp?, s.net))) else {
             return;
@@ -859,7 +860,11 @@ impl Net {
                 return;
             };
             let (IpAddress::Ipv4(ip), port) = (meta.endpoint.addr, meta.endpoint.port);
-            if self.allows(net, Proto::Udp, ip.octets(), port) {
+            let from = endpoint(meta.endpoint);
+            let peer = self.get(h).ok().and_then(|s| s.remote.as_ref());
+            if peer.is_none_or(|only| *only == from)
+                && self.allows(net, Proto::Udp, ip.octets(), port)
+            {
                 return;
             }
             if let Some(wire) = self.wire.as_mut() {

@@ -1102,6 +1102,37 @@ fn egress_drops_datagrams_from_strangers() {
     assert_eq!(got.last().map(Vec::as_slice), Some(&b"now"[..]));
 }
 
+/// A connected UDP socket takes datagrams from its peer only, from the card
+/// as over loopback.
+#[test]
+fn a_connected_udp_socket_takes_only_its_peer_from_the_card() {
+    let mut w = World::new();
+    w.net.set_egress(2, Egress::Full);
+    let u = w.socket_in(2, Type::Dgram);
+    w.net.enter(Ports::new(2));
+    assert_eq!(w.net.connect(u, &peer_at(53)), Ok(()));
+    assert_eq!(w.net.send(u, b"query", None), Ok(5));
+    w.net.leave();
+    let card = w.net.card_of(u);
+    w.run(20);
+    w.peer.send_from(54, ME, card, b"evil");
+    w.run(20);
+    let mut got = Vec::new();
+    let mut take = |net: &mut Net| {
+        net.recv(u, 100, false, &mut |d| {
+            got.push(d.to_vec());
+            true
+        })
+        .map(|r| r.from)
+    };
+    assert_eq!(take(&mut w.net), Ok(Some(peer_at(53))));
+    assert_eq!(take(&mut w.net), Err(Error::Again));
+    w.peer.send_from(55, ME, card, b"evil");
+    w.run(20);
+    assert_eq!(w.net.poll(u) & IN, 0, "dropped as it came");
+    assert_eq!(got, [b"query".to_vec()]);
+}
+
 /// The deny floor (design D7, spec "Host services behind the gateway"): the
 /// card's gateway, the host, is out of reach even of `Full`, except the
 /// exact endpoints carved out of it; the floor's own rules hold too, and a
