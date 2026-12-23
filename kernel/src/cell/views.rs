@@ -78,7 +78,7 @@ fn volume(v: u32) -> Option<Volume> {
 }
 
 /// Whether live view `v` is of a volume on disk.
-fn stored(v: u32) -> bool {
+pub(super) fn stored(v: u32) -> bool {
     VIEWS.with(|t| t.live.iter().any(|x| x.id == v && x.stored))
 }
 
@@ -450,11 +450,11 @@ impl Host {
         }
     }
 
-    /// Resumed cell `id` (suspended as `origin`) with files `fs`: each live
-    /// view it holds whose record `records` names with its key is mounted
-    /// again where it was; a grant no record names is dropped. Called
-    /// under the sockets' lock, from [`handles_back`](Self::handles_back);
-    /// returns the grants dropped.
+    /// Cell `id` with files `fs`, resumed (suspended as `origin`) or a copy
+    /// of template `origin` with grants derived from its own: each live view
+    /// it holds whose record `records` names with the key of the grant
+    /// recorded is mounted again where it was; a grant no record names is
+    /// dropped. Called under the sockets' lock; returns the grants dropped.
     pub(super) fn views_back(
         net: &Net,
         grants: &mut rhizo_cap::Grants,
@@ -473,11 +473,17 @@ impl Host {
         let boot = net.boot();
         let mut dropped = Vec::new();
         for (g, v, rights, label) in held {
+            // Its own grant, or the template's it derives from: a cell
+            // holds one on a view at most.
+            let (of, rights) = grants
+                .held_by(origin)
+                .find(|(_, x)| x.object() == Object::View(v))
+                .map_or((g, rights), |(of, x)| (of, x.rights()));
             let at = records.iter().find(|r| {
                 r.kind.is_view()
                     && r.rights == rights
                     && r.label == label
-                    && r.park == Some((boot, view_key(net, g, origin, rights)))
+                    && r.park == Some((boot, view_key(net, of, origin, rights)))
             });
             let volume = volumes.iter().find(|w| w.0 == v).map(|w| &w.1);
             let back = match (at.and_then(|r| r.socket), volume) {
@@ -489,6 +495,28 @@ impl Host {
             }
         }
         dropped
+    }
+
+    /// Mounts in `live`, restored from `snapshot` of template `origin`, the
+    /// views it inherited ([`copy_handles`](Self::copy_handles)) where the
+    /// template has them, volumes on disk to read them.
+    pub(super) fn copy_views(&mut self, live: &mut Live, origin: u32, snapshot: &Snapshot) {
+        let volumes = all_volumes();
+        if volumes.is_empty() {
+            return;
+        }
+        let records = match snapshot.has_handles() {
+            true => snapshot.handles().handles,
+            false => Vec::new(),
+        };
+        let of = (origin, live.cell.id);
+        let dropped = self.with_handles(|net, _, grants| {
+            Self::views_back(net, grants, &volumes, of, &records, &mut live.fs)
+        });
+        live.fs.only_read_volumes();
+        if !dropped.is_empty() {
+            self.views_gone(&dropped);
+        }
     }
 
     /// The bytes of `snapshot`, of a suspended cell or a template, with the

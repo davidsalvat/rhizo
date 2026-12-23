@@ -611,7 +611,7 @@ fn copies_inherit_cell_handles() {
     g.grant(&t, &ch, h, Object::Endpoint(2 * c), ask(Rights::SEND, 2))
         .unwrap();
     t.add_copies(2, &[5, 6], &none, &mut |_, _, _| {}).unwrap();
-    let made = g.inherit(&t, 2, &[5, 6]).unwrap();
+    let made = g.inherit(&t, 2, &[5, 6], |_| false).unwrap();
     assert_eq!(made.len(), 2, "one grant per copy");
     for &(from, copy, to) in &made {
         assert_eq!(from, on3);
@@ -631,9 +631,41 @@ fn copies_inherit_cell_handles() {
     // Revoked together with the source's.
     g.revoke(&t, h, on3, &mut |_, _| {}).unwrap();
     assert!(g.iter().all(|(_, x)| x.holder() == 2));
-    assert_eq!(g.inherit(&t, 2, &[5]), Ok(Vec::new()));
-    assert_eq!(g.inherit(&t, 2, &[99]), Err(Error::NotFound));
+    assert_eq!(g.inherit(&t, 2, &[5], |_| false), Ok(Vec::new()));
+    assert_eq!(g.inherit(&t, 2, &[99], |_| false), Err(Error::NotFound));
     g.check(&t, &ch).unwrap();
+}
+
+/// Design D8 of `add-volumes`: copies hold a volume on disk to read it alone,
+/// and a view of files in memory as the source does.
+#[test]
+fn copies_only_read_volumes() {
+    let mut t = root();
+    for c in [2, 3] {
+        child(&mut t, c, 1, Egress::None, Egress::None);
+    }
+    let (ch, mut g) = (Channels::new(), Grants::new());
+    let both = Rights::READ | Rights::WRITE;
+    for v in [7, 8] {
+        let ask = Ask {
+            label: Label::new(&[b'a' + v as u8]).unwrap(),
+            ..ask(both, 2)
+        };
+        g.grant(&t, &ch, Actor::Host, Object::View(v), ask).unwrap();
+    }
+    t.add_copies(2, &[5], &none, &mut |_, _, _| {}).unwrap();
+    assert_eq!(g.inherit(&t, 2, &[5], |v| v == 7).unwrap().len(), 2);
+    let mut held: Vec<_> = g
+        .held_by(5)
+        .map(|(_, x)| (x.object(), x.rights()))
+        .collect();
+    held.sort_by_key(|h| h.0 == Object::View(8));
+    let want = [(Object::View(7), Rights::READ), (Object::View(8), both)];
+    assert_eq!(held, want);
+    assert!(
+        g.held_by(2).all(|(_, x)| x.rights() == both),
+        "the source's"
+    );
 }
 
 // Property tests.
@@ -943,7 +975,7 @@ fn apply(w: &mut World, op: &Op) -> Result<Vec<u32>, Error> {
             *next += 1;
             let copy = *next;
             tree.add_copies(source, &[copy], &none, &mut |_, _, _| {})?;
-            let r = grants.inherit(tree, source, &[copy]);
+            let r = grants.inherit(tree, source, &[copy], |_| false);
             if r.is_err() {
                 tree.end(copy, 0, &mut || 999).unwrap();
             }
@@ -1405,7 +1437,7 @@ fn copies_share_views() {
         .grant(&t, &ch, Actor::Host, Object::View(1), ask(Rights::READ, 2))
         .unwrap();
     t.add_copies(2, &[5], &none, &mut |_, _, _| {}).unwrap();
-    let made = g.inherit(&t, 2, &[5]).unwrap();
+    let made = g.inherit(&t, 2, &[5], |_| false).unwrap();
     assert_eq!(made.len(), 1);
     let copy = g.get(made[0].2).unwrap();
     assert_eq!((copy.object(), copy.holder()), (Object::View(1), 5));
