@@ -879,7 +879,10 @@ fn a_connection_nobody_answers_times_out() {
         "the card gets an address"
     );
     crate::cell::set_wire_timeout(500_000_000);
-    let nobody = endpoint(([ip[0], ip[1], ip[2], 77], port));
+    // On the card's own network, which the deny floor holds.
+    let nobody = [ip[0], ip[1], ip[2], 77];
+    open_in_floor(Some(nobody));
+    let nobody = endpoint((nobody, port));
     let start = |host: &mut Host| {
         let id = spawn(host, "reach", &[b"silent", nobody.as_bytes()]);
         assert!(host.set_egress(id, rhizo_net::Egress::Full));
@@ -890,12 +893,21 @@ fn a_connection_nobody_answers_times_out() {
     assert!(host.kill(blocked));
     let told = start(&mut host);
     host.run(|h| h.finished(told).is_some());
+    open_in_floor(None);
     crate::cell::set_wire_timeout(20_000_000_000);
     assert_eq!(
         ended(&host, told),
         (Ending::Exit(0), "timed out\nblocking\ntimed out\n".into())
     );
     assert_eq!(crate::cell::open_sockets(), 0);
+}
+
+/// Opens `ip` in the deny floor beside what boot carved out of it, as
+/// `rhizo up --allow` does; `None` puts the floor of boot back.
+pub(super) fn open_in_floor(ip: Option<[u8; 4]>) {
+    let mut carved = crate::wire::carved();
+    carved.extend(ip.and_then(|ip| rhizo_net::Rule::new(rhizo_net::Proto::Any, ip, 32, 0, 65535)));
+    assert!(crate::cell::set_floor(&[], &carved));
 }
 
 /// A connection through the network card that stays silent for three

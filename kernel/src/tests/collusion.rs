@@ -241,27 +241,34 @@ fn a_reserved_cell_changes_shared_files_beside_a_hog() {
 /// socket; a colluder of another domain, with egress `full`, knocks on
 /// 127.0.0.1:7500, the Unix socket and, where the kernel has a card, the
 /// card's own address. It reaches nothing: `ECONNREFUSED` on loopback,
-/// no such name, a connection to the card's address still being made
-/// after 200 ms, its datagrams sent but delivered to no one; it binds port
-/// 7500 itself, and the listener heard nothing.
+/// no such name, and `EACCES` at the card's address, which the deny floor
+/// holds. With that address opened in the floor it reaches nothing either:
+/// a connection to it is still being made after 200 ms, its datagrams are
+/// sent but delivered to no one. Each time it binds port 7500 itself, and
+/// the listener heard nothing.
 fn colluders_on_loopback() {
     let mut host = Host::new();
     let card = host.wire_address(10_000_000_000);
     let listener = spawn(&mut host, "colluder", &[b"listen", b"7500"]);
     until_said(&mut host, listener, b"listening\n");
-    let card = card.map(|ip| alloc::format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]));
+    let at = card.map(|ip| alloc::format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]));
     let mut argv: Vec<&[u8]> = alloc::vec![b"knock", b"7500"];
-    argv.extend(card.as_deref().map(str::as_bytes));
-    let knocker = spawn(&mut host, "colluder", &argv);
-    assert!(host.set_egress(knocker, Egress::Full));
-    assert_ne!(host.domain(knocker), host.domain(listener));
-    host.run(|h| h.finished(knocker).is_some());
-    let want = if card.is_some() {
-        "RSNWS\nbound\n"
-    } else {
-        "RSN\nbound\n"
+    argv.extend(at.as_deref().map(str::as_bytes));
+    let mut knock = |want: &str| {
+        let knocker = spawn(&mut host, "colluder", &argv);
+        assert!(host.set_egress(knocker, Egress::Full));
+        assert_ne!(host.domain(knocker), host.domain(listener));
+        host.run(|h| h.finished(knocker).is_some());
+        assert_eq!(ended(&host, knocker), (Ending::Exit(0), want.into()));
     };
-    assert_eq!(ended(&host, knocker), (Ending::Exit(0), want.into()));
+    if card.is_some() {
+        knock("RSNDD\nbound\n");
+        super::net::open_in_floor(card);
+        knock("RSNWS\nbound\n");
+        super::net::open_in_floor(None);
+    } else {
+        knock("RSN\nbound\n");
+    }
     assert!(host.wake(listener));
     host.run(|h| h.finished(listener).is_some());
     assert_eq!(
