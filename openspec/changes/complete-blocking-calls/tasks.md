@@ -12,7 +12,10 @@ Each task is one pull request, after `add-signals` is merged.
 ## 2. Blocking writes
 
 - [ ] 2.1 `Thread::done`, pipes and stream sockets (D1, D2), and the
-  snapshot version (D5): host tests of each row of D2, a property test that
+  snapshot version (D5; ask the coordinator for its number before
+  starting): host tests of each row of D2, of `writev` entries shrunk to
+  below `done` between two turns, and of both kinds of send timeout; a
+  property test that
   a reader of any pace gets every byte once and in order; a C program run on
   both systems; a cell suspended, saved, loaded and forked in the middle of
   a 1 MiB write. Verify: they pass, and D6's figures on both architectures.

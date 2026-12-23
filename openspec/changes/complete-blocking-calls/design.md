@@ -1,5 +1,7 @@
 # Design
 
+Decided by the coordinator on 23 December 2026: D1 to D5 as written here.
+
 Linux's behavior below was observed with a C probe on Linux 6.18, not taken
 from memory; task 1.1 turns the probe into a program that runs on both.
 
@@ -20,6 +22,11 @@ returns `done` plus what it moved last and clears the field.
 - Nothing is held between the turns: no copy of the data, no lock, no
   reference. The buffers are read again, as Linux reads them late.
 - Each turn moves at least one byte or waits, so a call always advances.
+- The program may change its buffers or the entries of a `writev` between
+  two turns. Bytes are read late, so it gets what is there when they are
+  written. If the entries now add up to `done` or less, the call ends and
+  returns `done`. Sums and offsets use checked arithmetic, as nothing read
+  in one turn can be trusted in the next.
 
 **Shared with `add-volumes`.** Its D6 plans `Wait::Volume { done }`. With
 this change it needs only `Wait::Volume`, and uses the thread's `done`.
@@ -61,6 +68,23 @@ If another thread closes the descriptor and opens another file under the
 same number during the wait, the rest goes to the new file. Linux keeps the
 first one open. Calls made again already behave so today; this change does
 not alter it.
+
+**Small pipe writes stay whole.** A write of at most `PIPE_BUF` (4,096
+bytes) to a pipe waits for room for all of it, so it never has a count and
+two writers never mix inside one. The size that counts is that of the whole
+call, not of what is left: a longer write may end with a small piece.
+
+**Send timeouts.** Observed with `SO_SNDTIMEO` of 300 ms, 2 MiB to write
+and a reader taking 64 KiB every 100 ms:
+
+| Socket | Linux | Here |
+|---|---|---|
+| TCP | short count after 302 ms: the timeout bounds the whole call | the deadline of the first wait stays for the whole call |
+| Unix stream | all 2 MiB after 3.2 s: it starts again after progress | a turn that moved bytes and waits again gets a new deadline |
+
+In both, a turn that moved nothing (woken for another reason) keeps the
+deadline it had: making the call again never restarts it by itself. Pipes
+have no timeout.
 
 Datagrams, `SOCK_SEQPACKET`, channel endpoints and event counters write all
 or nothing, so they never have a count.
@@ -106,8 +130,8 @@ an older kernel would ignore it and write the first `done` bytes twice, so
 the version must tell it to refuse the file. The step from the version
 before changes nothing: the word is already 0.
 
-The number is the coordinator's to give. Volumes (version 23) and this
-change do not depend on each other's number.
+It is the next free number when task 2.1 starts, given by the coordinator:
+upgrade steps are consecutive, so it is not reserved now.
 
 Alternative: **capture ends the call with its short count**, as a signal
 would. No new version, but a suspend would then be visible to the program,
