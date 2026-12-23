@@ -709,24 +709,30 @@ fn private_table<F: EntryFormat>(
     }
     let copy = frames.alloc().ok_or(MapError::OutOfFrames)?;
     mem.copy(next, copy, FRAME_SIZE);
-    for i in 0..ENTRIES {
-        let e = mem.read_u64(next + i * 8);
-        if !F::is_valid(e) {
+    // Most entries are empty: four at a time.
+    for at in (0..FRAME_SIZE).step_by(32) {
+        let four = [0, 8, 16, 24].map(|off| mem.read_u64(next + at + off));
+        if four[0] | four[1] | four[2] | four[3] == 0 {
             continue;
         }
-        frames.share(F::address(e) & !(leaf_bytes::<F>(e, level - 1) - 1));
-        let shared = if F::is_leaf(e, level - 1) {
-            let f = F::flags(e);
-            if f.is_writable() {
-                F::with_cow(F::with_leaf_writable(e, false), true)
-            } else {
-                e
+        for (at, e) in (at..).step_by(8).zip(four) {
+            if !F::is_valid(e) {
+                continue;
             }
-        } else {
-            F::with_table_writable(e, false)
-        };
-        mem.write_u64(next + i * 8, shared);
-        mem.write_u64(copy + i * 8, shared);
+            frames.share(F::address(e) & !(leaf_bytes::<F>(e, level - 1) - 1));
+            let shared = if F::is_leaf(e, level - 1) {
+                let f = F::flags(e);
+                if f.is_writable() {
+                    F::with_cow(F::with_leaf_writable(e, false), true)
+                } else {
+                    e
+                }
+            } else {
+                F::with_table_writable(e, false)
+            };
+            mem.write_u64(next + at, shared);
+            mem.write_u64(copy + at, shared);
+        }
     }
     mem.write_u64(
         slot,

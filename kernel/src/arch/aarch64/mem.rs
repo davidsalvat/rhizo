@@ -34,11 +34,14 @@ fn zva_block() -> Option<usize> {
 #[inline]
 pub unsafe fn zero_page(dst: *mut u8) {
     match zva_block() {
-        // SAFETY: the page is the caller's normal memory, a whole number
-        // of blocks; `DC ZVA` zeroes the aligned block holding the address.
+        // SAFETY: the page is the caller's normal memory, an even number
+        // of blocks (at most 2 KiB each), two per loop; `DC ZVA` zeroes the
+        // aligned block holding the address.
         Some(block) => unsafe {
             asm!(
                 "2:",
+                "dc zva, {p}",
+                "add {p}, {p}, {b}",
                 "dc zva, {p}",
                 "add {p}, {p}, {b}",
                 "cmp {p}, {end}",
