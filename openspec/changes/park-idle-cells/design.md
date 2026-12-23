@@ -272,13 +272,18 @@ host an EPT fault and a zeroed page (a 4 KiB one on Firecracker).
   period later only while cells keep freeing, so memory freed as the
   last thing before the VM goes quiet would stay backed by the host
   until another 16 MiB is freed, perhaps never. Task 2.7 closes it:
-  - a CPU about to idle with frames freed since the last period ends the
-    period, and takes a deadline one second later (`balloon::idle`,
+  - a CPU about to idle with a block freed since the last period starts
+    a period and takes a deadline one second later (`balloon::idle`,
     from the idle loop's `wait`, with the time passed in, rule 2);
-  - at that look, with nothing freed since, it reports the blocks free
-    over the whole period; with something freed, the period ends again;
-  - a benchmark's pause between rounds frees again within the second,
-    so it is never enough;
+  - when it ends, the blocks free over the whole period are reported,
+    whatever was freed meanwhile: `take_aged` already leaves out a block
+    freed again, which is the case of a benchmark's rounds. A cell that
+    frees a page now and then (a heartbeat) holds back only its blocks;
+  - one report of at most `REPORT_MAX` blocks per look, the CPU looking
+    for work between two: after a large cell ends, a cell that becomes
+    ready waits for one report, not for all. The state stays "due"
+    while blocks are left, another CPU reports, or `ROOM` stops it;
+  - the next period starts once none is left;
   - a VM with nothing freed never wakes for it (no timer), and one
     without the device pays one load.
 

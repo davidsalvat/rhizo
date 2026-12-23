@@ -33,13 +33,23 @@ const THRESHOLD: usize = (16 << 20) / rhizo_mm::FRAME_SIZE as usize;
 /// it holds while the device reads them never make an allocation fail.
 const ROOM: u64 = (4 << 20) / rhizo_mm::FRAME_SIZE;
 
-/// How long the VM stays quiet, nothing freed, before what was freed
-/// earlier is reported from the idle loop ([`idle`]).
+/// The length of a period of the idle loop's reports ([`idle`]).
 const QUIET_NS: u64 = 1_000_000_000;
 
-/// When the quiet period an idle CPU started ends ([`idle`]); `u64::MAX`:
-/// none started.
-static QUIET_UNTIL: AtomicU64 = AtomicU64::new(u64::MAX);
+/// When the period an idle CPU started ends ([`idle`]), or [`NONE`], or
+/// [`DUE`]: ended, its blocks being reported.
+static QUIET_UNTIL: AtomicU64 = AtomicU64::new(NONE);
+const NONE: u64 = u64::MAX;
+const DUE: u64 = u64::MAX - 1;
+
+/// How soon an idle CPU looks again at a report due while another CPU
+/// reports.
+const BUSY_NS: u64 = 1_000_000;
+
+/// The longest look of [`idle`] with the device, and the longest report of
+/// [`report_if_due`], in nanoseconds.
+static LONGEST_LOOK_NS: AtomicU64 = AtomicU64::new(0);
+static LONGEST_DUE_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Blocks reported since boot.
 static REPORTED: AtomicUsize = AtomicUsize::new(0);
@@ -92,37 +102,78 @@ pub fn report_if_due() {
     if PRESENT.load(Ordering::Relaxed)
         && memory::with_frames(|f| f.freed_since_report() >= THRESHOLD).unwrap_or(false)
     {
+        let t0 = crate::cell::now_ns();
         reports(true);
+        LONGEST_DUE_NS.fetch_max(crate::cell::now_ns() - t0, Ordering::Relaxed);
     }
 }
 
 /// A CPU is about to idle until `wake` (`None`: until woken), at `now`:
-/// returns when it wakes at the latest. With frames freed since the last
-/// period, the period ends and the CPU wakes [`QUIET_NS`] later. At that
-/// look, with nothing freed since, the blocks free over the whole period
-/// are reported (task 2.7 of `park-idle-cells`): memory freed just before
-/// the VM goes quiet is given back, and a pause between rounds of work,
-/// which frees again, is not enough. Called outside every lock.
+/// returns when it wakes at the latest (task 2.7 of `park-idle-cells`).
+/// With a block freed since the last period, the period starts and ends
+/// [`QUIET_NS`] later. Then the blocks free over the whole of it are
+/// reported, whatever was freed meanwhile (a block freed again is left
+/// out: being reused), one report of at most [`REPORT_MAX`] blocks per
+/// look, the CPU looking for work between two; the next period starts
+/// once none is left. Memory freed just before the VM goes quiet is given
+/// back, and a cell freeing a page now and then holds back only the
+/// blocks it frees. Called outside every lock.
 pub fn idle(wake: Option<u64>, now: impl FnOnce() -> u64) -> Option<u64> {
     if !PRESENT.load(Ordering::Relaxed) {
         return wake;
     }
     let now = now();
     let mut until = QUIET_UNTIL.load(Ordering::Relaxed);
-    if until == u64::MAX || now >= until {
-        let freed = memory::with_frames(|f| f.freed_since_report()).unwrap_or(0);
-        if freed == 0 {
-            if until != u64::MAX {
-                reports(true);
-                QUIET_UNTIL.store(u64::MAX, Ordering::Relaxed);
+    if until == DUE || until != NONE && now >= until {
+        QUIET_UNTIL.store(DUE, Ordering::Relaxed);
+        if REPORTING.swap(true, Ordering::Acquire) {
+            // Another CPU reports: still due, looked at again soon.
+            return Some(wake.map_or(now + BUSY_NS, |w| w.min(now + BUSY_NS)));
+        }
+        let t0 = crate::cell::now_ns();
+        let sent = send(true);
+        LONGEST_LOOK_NS.fetch_max(crate::cell::now_ns() - t0, Ordering::Relaxed);
+        REPORTING.store(false, Ordering::Release);
+        match sent {
+            // Perhaps more: work first, then the next report.
+            Some((n, room)) if n > 0 && n == room => return Some(now),
+            // No room beyond what the kernel keeps: still due, at the
+            // next look.
+            Some((0, 0)) => return wake,
+            None => return wake,
+            Some(_) => {}
+        }
+        until = NONE;
+        QUIET_UNTIL.store(NONE, Ordering::Relaxed);
+    }
+    if until == NONE {
+        let started = memory::with_frames(|f| {
+            let any = f.touched_any();
+            if any {
+                f.settle_aged();
             }
+            any
+        });
+        if started != Some(true) {
             return wake;
         }
-        memory::with_frames(|f| f.settle_aged());
         until = now.saturating_add(QUIET_NS);
         QUIET_UNTIL.store(until, Ordering::Relaxed);
     }
     Some(wake.map_or(until, |w| w.min(until)))
+}
+
+/// The longest look of [`idle`] with the device, and the longest report
+/// [`report_if_due`] made, in nanoseconds.
+#[cfg_attr(
+    not(feature = "bench-cell"),
+    allow(dead_code, reason = "printed by the cell benchmarks")
+)]
+pub fn longest_ns() -> (u64, u64) {
+    (
+        LONGEST_LOOK_NS.load(Ordering::Relaxed),
+        LONGEST_DUE_NS.load(Ordering::Relaxed),
+    )
 }
 
 /// Blocks reported since boot.
@@ -152,46 +203,55 @@ fn reports(aged: bool) -> usize {
         return 0;
     }
     let mut total = 0;
-    let mut blocks = [0u64; REPORT_MAX];
-    loop {
-        let n = memory::with_frames(|f| {
-            let spare = (f.free_frames() as u64).saturating_sub(memory::kept_frames(f) + ROOM);
-            let room = (spare / BLOCK_FRAMES as u64).min(REPORT_MAX as u64) as usize;
-            match aged {
-                true => f.take_aged(&mut blocks[..room]),
-                false => f.take_reportable(&mut blocks[..room]),
-            }
-        })
-        .unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        let used = DEVICE.with(|d| {
-            d.as_mut()
-                .is_some_and(|d| d.report(&blocks[..n], &mut give_up()))
-        });
-        if !used {
-            // The device may still discard them: they stay out of the
-            // allocator, and nothing more is reported.
-            PRESENT.store(false, Ordering::Release);
-            say(format_args!(
-                "no answer in {WAIT_NS} ns: {n} blocks kept out, reporting stops"
-            ));
-            break;
-        }
-        memory::with_frames(|f| {
-            for &at in &blocks[..n] {
-                f.return_reported(at);
-            }
-        });
+    while let Some((n, _)) = send(aged).filter(|&(n, _)| n > 0) {
         total += n;
-        REPORTED.fetch_add(n, Ordering::Relaxed);
     }
     if aged {
         memory::with_frames(|f| f.settle_aged());
     }
     REPORTING.store(false, Ordering::Release);
     total
+}
+
+/// Sends one report of free blocks touched since their last report, those
+/// free over a whole period only if `aged`, the caller holding
+/// [`REPORTING`]: returns how many it sent and how many it had room for,
+/// or `None` if the device does not answer.
+fn send(aged: bool) -> Option<(usize, usize)> {
+    let mut blocks = [0u64; REPORT_MAX];
+    let (n, room) = memory::with_frames(|f| {
+        let spare = (f.free_frames() as u64).saturating_sub(memory::kept_frames(f) + ROOM);
+        let room = (spare / BLOCK_FRAMES as u64).min(REPORT_MAX as u64) as usize;
+        let n = match aged {
+            true => f.take_aged(&mut blocks[..room]),
+            false => f.take_reportable(&mut blocks[..room]),
+        };
+        (n, room)
+    })
+    .unwrap_or((0, 0));
+    if n == 0 {
+        return Some((0, room));
+    }
+    let used = DEVICE.with(|d| {
+        d.as_mut()
+            .is_some_and(|d| d.report(&blocks[..n], &mut give_up()))
+    });
+    if !used {
+        // The device may still discard them: they stay out of the
+        // allocator, and nothing more is reported.
+        PRESENT.store(false, Ordering::Release);
+        say(format_args!(
+            "no answer in {WAIT_NS} ns: {n} blocks kept out, reporting stops"
+        ));
+        return None;
+    }
+    memory::with_frames(|f| {
+        for &at in &blocks[..n] {
+            f.return_reported(at);
+        }
+    });
+    REPORTED.fetch_add(n, Ordering::Relaxed);
+    Some((n, room))
 }
 
 /// The first balloon device among the virtio-mmio transports the platform
