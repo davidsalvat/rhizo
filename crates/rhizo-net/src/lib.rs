@@ -77,6 +77,12 @@ pub const SOCKETS_MAX: usize = 4096;
 /// through the card both ways.
 pub const SOCKET_BYTES: u64 = (STREAM_BUF + size_of::<Socket>()) as u64;
 const _: () = assert!(STREAM_BUF >= 2 * wire::TCP_BUF && DGRAM_BUF <= STREAM_BUF);
+/// What a queued datagram counts of [`DGRAM_BUF`]: its bytes, and at least
+/// its place in the queue, so that empty ones fill it too.
+fn dgram_cost(data: &[u8]) -> usize {
+    data.len().max(size_of::<(Addr, Vec<u8>)>())
+}
+
 /// Largest accepted `listen` backlog.
 pub const BACKLOG_MAX: usize = 4096;
 /// Longest Unix socket path (`sun_path` without its NUL).
@@ -300,6 +306,7 @@ struct Socket {
     shut_rd: bool,
     shut_wr: bool,
     dgrams: VecDeque<(Addr, Vec<u8>)>,
+    /// What `dgrams` take ([`dgram_cost`]).
     dgram_bytes: usize,
     /// The `smoltcp` socket of a UDP socket that sent to the wire.
     udp: Option<SocketHandle>,
@@ -1481,10 +1488,10 @@ impl Net {
             bound.then_some((i as Handle, r))
         });
         if let Some((i, r)) = receiver
-            && r.dgram_bytes + data.len() <= DGRAM_BUF
+            && r.dgram_bytes + dgram_cost(data) <= DGRAM_BUF
             && !r.shut_rd
         {
-            r.dgram_bytes += data.len();
+            r.dgram_bytes += dgram_cost(data);
             r.dgrams.push_back((from, data.to_vec()));
             self.touch(i);
         }
@@ -1558,7 +1565,7 @@ impl Net {
                 from: Some(from.clone()),
             };
             if !peek {
-                s.dgram_bytes -= data.len();
+                s.dgram_bytes -= dgram_cost(data);
                 s.dgrams.pop_front();
             }
             return Ok(got);

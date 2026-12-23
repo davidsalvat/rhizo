@@ -325,6 +325,31 @@ fn udp_datagrams_keep_their_bounds_and_sender() {
     );
 }
 
+/// A queue nobody reads is bounded for empty datagrams too: each takes
+/// memory of the kernel's, whatever it carries.
+#[test]
+fn empty_datagrams_fill_a_queue() {
+    let mut net = Net::new();
+    let to = inet(LOOPBACK, 5353);
+    let b = net.socket(Family::Inet, Type::Dgram).unwrap();
+    net.bind(b, &to).unwrap();
+    let a = net.socket(Family::Inet, Type::Dgram).unwrap();
+    for _ in 0..DGRAM_BUF {
+        assert_eq!(net.send(a, b"", Some(&to)), Ok(0));
+    }
+    let mut queued = 0;
+    while net.recv(b, 1, false, &mut |_| true).is_ok() {
+        queued += 1;
+    }
+    assert!((1..=DGRAM_BUF / 32).contains(&queued), "{queued} queued");
+    assert_eq!(net.send(a, b"x", Some(&to)), Ok(1));
+    assert_eq!(
+        net.recv(b, 1, false, &mut |_| true).map(|r| r.len),
+        Ok(1),
+        "room again once read"
+    );
+}
+
 #[test]
 fn connected_udp_takes_only_its_peer() {
     let mut net = Net::new();
