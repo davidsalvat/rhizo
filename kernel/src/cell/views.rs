@@ -324,7 +324,7 @@ impl Host {
         }
     }
 
-    /// Live cell `holder` loses its mount of `volume`; calls of its threads
+    /// Live cell or template `holder` loses its mount of `volume`; calls of its threads
     /// that wait for the volume's disk end, or are made again.
     fn unmount(&mut self, holder: u32, volume: &Volume) {
         let woken = self.with_live(holder, |l| {
@@ -333,6 +333,10 @@ impl Host {
         if woken.is_none() {
             volumes::take_answered(holder); // it ended, or is suspended
             volumes::close_parked(holder, volume);
+            // Or is a template, whose copies start from its files.
+            if let Some((_, fs, _)) = self.templates.iter_mut().find(|t| t.0.id == holder) {
+                let _ = fs.unmount_live(volume);
+            }
         }
         if woken == Some(true) {
             self.rouse(holder);
