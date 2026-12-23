@@ -108,8 +108,16 @@ is shared by the node and its children in proportion to their weights):
     w = floor(W * part)
 
 The former root keeps `W - w`. The request is refused (`EDQUOT`) if `w`
-is zero. When the root itself ends, each cell it leaves takes its part
-of `W` the same way; a part of zero ends the cell.
+is zero. A cell kept at the end of a parent below the root takes its part
+the same way; a part of zero ends the cell.
+
+When the root itself ends, nobody else uses its weight, so the cells it
+leaves share all of it: each gets `floor(W * part / sum of their parts)`
+(coordinator's decision, in review of the implementation). With the ended
+root counted among them, a program that hands over to a successor and
+exits would halve the weight each time, and the eighth would end for lack
+of a part. A single successor keeps `W`, and the kernel stays in round
+robin.
 
 With the default weight of 100, a cell that promotes one copy keeps 50
 and gives 50.
@@ -181,6 +189,22 @@ cell can cause it, so the rules hold; "operator" that only the host can.
 
 A copy of a promoted root that the host makes is owed to nobody (D5).
 
+## D9. What a limit on an inner cell means
+
+A deadline or a CPU cap that the operator puts on cell B, below cell A,
+holds against B and what B starts, not against the cells above B. A may
+move a child C of B under itself or another of its descendants
+(`reparent`). C then sheds B's deadline, and no longer shares B's cap,
+though it keeps the one it has. Nothing changes there (decided by the
+coordinator): every limit above A still holds, C's reservation is charged
+to its new parent, and A gains nothing it could not do by running the same
+program as its own child. A deadline that followed C would only look like
+protection. B itself cannot move a child out of its subtree, and the
+holder of a control handle on C only moves it deeper, below its parent.
+
+Whoever needs a limit to hold puts it on the root of the domain.
+`docs/cell-hierarchy.md` tells operators so.
+
 ## Risks
 
 - A cell with the policy `promote` may now stay in its domain under an
@@ -190,4 +214,5 @@ A copy of a promoted root that the host makes is owed to nobody (D5).
 - `Tree::end` with children does more work: one walk up per promoted
   cell, at most `DEPTH_MAX` steps. Without children it is unchanged.
 - Weight given to a promoted cell whose former root ended is lost when
-  it ends. The sum never grows, which is what the rule promises.
+  it ends, and so is the weight of a root that ends and leaves nobody. The
+  sum never grows, which is what the rule promises.

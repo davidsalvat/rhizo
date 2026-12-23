@@ -22,4 +22,4 @@
 ## 4. Benchmarks and comparison
 
 - [ ] 4.1 `cell.save_diff_bytes`, `cell.save_diff_us`, `cell.track_fault_insns` with baselines, existing metrics not worse (D6); verify `cargo xtask bench --icount-only --check` on both architectures
-- [ ] 4.2 The diff-on-disk column in `cargo xtask compare` and `docs/comparison.md` from a `compare` run; verify the figures are read from the run's artifact
+- [x] 4.2 The diff-on-disk column in `cargo xtask compare` and `docs/comparison.md` from a `compare` run; verify the figures are read from the run's artifact

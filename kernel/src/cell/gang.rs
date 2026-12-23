@@ -174,6 +174,7 @@ impl GangCell {
         self.live.last = tid;
         self.count_busy();
         self.live.cpus |= 1 << cpu;
+        self.live.cell.ran = true;
         Some(tid)
     }
 

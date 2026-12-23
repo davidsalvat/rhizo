@@ -574,7 +574,7 @@ impl Host {
                 cpus: 0,
                 ..spec
             };
-            if self.place(ids[k], under, at, 0).is_err() {
+            if self.place_used(ids[k], under, at, 0).is_err() {
                 // Members not yet placed are roots of their own: each ends.
                 for &id in ids.iter().rev() {
                     self.kill_tree(id, Actor::Host).ok();
