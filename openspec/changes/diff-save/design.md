@@ -272,8 +272,18 @@ Task 3.1:
 - **Bases are found by content, not by name.** `rhizo load` reads every
   file starting with the snapshot magic in `--base` and in the diff's
   directory, and keys them by digest; D3's `.snap` suffix is not
-  needed. A file that names no base (a whole file, a bundle, a module)
-  is sent as it is.
+  needed: only regular files are opened, never to wait (a FIFO beside
+  them is passed over), and each is opened once for its magic and its
+  digest.
+- **A diff save is a file that names a base by digest and has an export
+  id** (`is_diff_save`): only those are rebuilt. A module's delta file
+  (design D4 of `add-cell-modules`) names its base too, but `delta`
+  writes no export id, even from a tracked save, so it is sent byte for
+  byte and the kernel loads it against the module it holds, sharing its
+  frames. Any other file (a whole file, a bundle) is sent as it is.
+- **`--since` refuses a base that is the file it would write** (the
+  same device and inode, however named) before anything is sent: the
+  diff would replace the base it names.
 - **`ballast await`** is the `control` step's cell: it writes its first
   page when `/run/rhizo/cell/go` appears (a grant of `observe` on an
   idle cell, labelled `go`), and checks every page once

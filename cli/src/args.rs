@@ -860,7 +860,6 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
 /// Labels of a loaded cell's recorded cell handles bound to cells.
 type Binds = Vec<(String, u32)>;
 
-/// `args` without its `--bind <label>=<id>` options, and those.
 /// `args` without option `name` and its value, and the value, given once.
 fn valued(args: &[String], name: &str) -> Result<(Vec<String>, Option<String>), String> {
     let (mut rest, mut value) = (Vec::new(), None);
@@ -878,6 +877,7 @@ fn valued(args: &[String], name: &str) -> Result<(Vec<String>, Option<String>), 
     Ok((rest, value))
 }
 
+/// `args` without its `--bind <label>=<id>` options, and those.
 fn binds(args: &[String]) -> Result<(Vec<String>, Binds), String> {
     let (mut rest, mut bind) = (Vec::new(), Vec::new());
     let mut it = args.iter();

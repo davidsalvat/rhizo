@@ -305,6 +305,21 @@ fn chains_rebuild_only_from_their_own_bases() {
         assert_eq!(whole.page(i), now.page(i), "page {i}");
     }
     assert_eq!(chain(&first, &[]), Ok(first.clone()), "a whole file");
+    // A module's delta file names its base by digest too, but has no
+    // export id, even made from a tracked save: it is sent as it is.
+    let module = delta(&first, &first, &d(1), Machine::Aarch64, crc32c).unwrap();
+    assert_eq!(
+        saved(&module, crc32c).map(|s| (s.export_id, s.base)),
+        Ok((0, Some(d(1))))
+    );
+    assert!(!is_diff_save(&module, crc32c) && is_diff_save(&last, crc32c));
+    let sent = rebuild_chain(
+        module.clone(),
+        |_| panic!("no base looked for"),
+        |_| [0; 64],
+        crc32c,
+    );
+    assert_eq!(sent, Ok(module), "byte for byte");
     // The first file missing.
     assert_eq!(chain(&last, &table[1..]), Err(ChainError::Missing(d(1))));
     // Swapped: the second diff where the first should be.

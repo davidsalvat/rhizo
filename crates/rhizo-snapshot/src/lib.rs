@@ -111,7 +111,9 @@ mod base;
 pub mod bundle;
 mod handles;
 mod tree;
-pub use base::{Base, ChainError, Saved, delta, name_base, rebuild, rebuild_chain, saved};
+pub use base::{
+    Base, ChainError, Saved, delta, is_diff_save, name_base, rebuild, rebuild_chain, saved,
+};
 pub use handles::{Handle, Handles, Kind as HandleKind, Session};
 pub use tree::TreeState;
 

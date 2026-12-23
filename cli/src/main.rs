@@ -829,6 +829,13 @@ fn save(
     let base = match since {
         None => None,
         Some(path) => {
+            // Writing the diff over its own base would lose the base.
+            if same_file(path, file) {
+                return Err(format!(
+                    "{} is the base itself: save the diff to another file",
+                    file.display()
+                ));
+            }
             let bytes =
                 std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
             let id = rhizo_snapshot::saved(&bytes, crc)
@@ -949,7 +956,7 @@ fn whole(file: &std::path::Path, base: Option<&std::path::Path>) -> Result<Vec<u
         std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()))
     };
     let bytes = read(file)?;
-    if rhizo_snapshot::saved(&bytes, crc).map_or(true, |s| s.base.is_none()) {
+    if !rhizo_snapshot::is_diff_save(&bytes, crc) {
         return Ok(bytes);
     }
     let dirs: Vec<&std::path::Path> = base
@@ -967,22 +974,8 @@ fn whole(file: &std::path::Path, base: Option<&std::path::Path>) -> Result<Vec<u
         let entries =
             std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
         for path in entries.filter_map(|e| Some(e.ok()?.path())) {
-            let mut magic = [0; 8];
-            let snapshot = std::fs::File::open(&path)
-                .and_then(|mut f| f.read_exact(&mut magic))
-                .is_ok_and(|()| &magic == rhizo_snapshot::MAGIC);
-            if snapshot && path.is_file() {
-                let (mut hash, mut chunk) = (Blake2b512::new(), vec![0; 1 << 20]);
-                let mut f = std::fs::File::open(&path)
-                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-                loop {
-                    match f.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(n) => hash.update(&chunk[..n]),
-                        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-                    }
-                }
-                found.insert(<[u8; 64]>::from(hash.finalize()), path);
+            if let Some(digest) = snapshot_digest(&path)? {
+                found.insert(digest, path);
             }
         }
     }
@@ -1014,6 +1007,46 @@ fn whole(file: &std::path::Path, base: Option<&std::path::Path>) -> Result<Vec<u
         };
         format!("{}: {why}", file.display())
     })
+}
+
+/// The BLAKE2b-512 digest of `path` if it is a regular file that starts
+/// as a snapshot does, read once from one open (never blocking on a FIFO
+/// or a device). `None` for anything else, or what cannot be opened.
+fn snapshot_digest(path: &std::path::Path) -> Result<Option<[u8; 64]>, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Opening a FIFO does not wait for a writer.
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return Ok(None);
+    };
+    let mut magic = [0; 8];
+    if !f.metadata().is_ok_and(|m| m.is_file())
+        || f.read_exact(&mut magic).is_err()
+        || &magic != rhizo_snapshot::MAGIC
+    {
+        return Ok(None);
+    }
+    let (mut hash, mut chunk) = (Blake2b512::new(), vec![0; 1 << 20]);
+    hash.update(magic);
+    loop {
+        match f.read(&mut chunk) {
+            Ok(0) => return Ok(Some(hash.finalize().into())),
+            Ok(n) => hash.update(&chunk[..n]),
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        }
+    }
+}
+
+/// Whether `a` and `b` are one file (device and inode), however named.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
 }
 
 /// `rhizo load`: the file goes over TCP through the VM's network card.
@@ -1289,6 +1322,40 @@ fn cmd_stats(dir: &Dir) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// `rhizo load` finds a diff's bases among regular snapshot files only,
+    /// never waiting on a FIFO beside them, and `rhizo save --since`
+    /// knows its base however the two files are named (change
+    /// `diff-save`, task 3.1).
+    #[test]
+    fn bases_are_regular_snapshot_files_known_by_identity() {
+        use super::Digest as _;
+        let dir = std::env::temp_dir().join(format!("rhizo-bases-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.rhz");
+        let v10 = include_bytes!("../../crates/rhizo-snapshot/tests/data/version-10.rhz");
+        std::fs::write(&old, v10).unwrap();
+        // `rhizo load` finds bases among regular snapshot files only, and
+        // a FIFO beside them does not stop it (it is never opened to wait).
+        let digest: [u8; 64] = super::Blake2b512::digest(v10).into();
+        assert_eq!(super::snapshot_digest(&old), Ok(Some(digest)));
+        let fifo = dir.join("fifo.rhz");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path for the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(super::snapshot_digest(&fifo), Ok(None));
+        let text = dir.join("text.rhz");
+        std::fs::write(&text, b"not a snapshot").unwrap();
+        assert_eq!(super::snapshot_digest(&text), Ok(None));
+        // A diff saved over its own base is refused, however it is named.
+        let link = dir.join("link.rhz");
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        assert!(super::same_file(&old, &dir.join(".").join("old.rhz")));
+        assert!(super::same_file(&old, &link));
+        assert!(!super::same_file(&old, &text) && !super::same_file(&old, &dir.join("none")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// `rhizo snapshot upgrade` converts a file a version-10 kernel saved
     /// (recorded in `rhizo-snapshot`'s test data), five versions older,
     /// into one the current kernel loads, leaves a current file as it is,

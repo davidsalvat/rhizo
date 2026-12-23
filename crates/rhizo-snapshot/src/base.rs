@@ -177,6 +177,9 @@ pub fn delta(
     b.extend_from_slice(&full.bytes[full.files_at()..full.tree]);
     let mut tree = full.bytes[full.tree..].to_vec();
     tree::add_base(&mut tree, digest);
+    // No export id: a file naming a base by digest with one is a diff
+    // save (`is_diff_save`), which `rhizo load` rebuilds.
+    tree::set_ids(&mut tree, 0, 0);
     b.extend_from_slice(&tree);
     let sum = crc(&b);
     b.extend_from_slice(&sum.to_le_bytes());
@@ -233,6 +236,14 @@ fn tree_section(file: &[u8], crc: Crc32c) -> Result<&[u8], FormatError> {
     Ok(tree)
 }
 
+/// Whether `file` is a diff save the host named (change `diff-save`): it
+/// names its base by digest and has an export id, being tracked. A
+/// module's delta file ([`delta`]) names its base too, with no export
+/// id: the kernel loads it against the module it holds.
+pub fn is_diff_save(file: &[u8], crc: Crc32c) -> bool {
+    saved(file, crc).is_ok_and(|s| s.base.is_some() && s.export_id != 0)
+}
+
 /// `diff`, a diff the kernel wrote (it names the save it is relative to
 /// by export id), naming that save's file by its digest `digest` instead
 /// (design D2 of `diff-save`), as delta files name their base. `BadTree`
@@ -287,9 +298,10 @@ pub enum ChainError {
     Format { link: usize, error: FormatError },
 }
 
-/// The whole file of `file` (design D3 of `diff-save`): itself if it
-/// names no base; else rebuilt, through the chain of diffs it heads,
-/// against the first whole file. `find` gives the file it holds for a
+/// The whole file of `file` (design D3 of `diff-save`): itself if it is
+/// no diff save ([`is_diff_save`]: a module's delta stays as it is);
+/// else rebuilt, through the chain of diffs it heads, against the first
+/// whole file. `find` gives the file it holds for a
 /// digest, and `digest` computes a file's (BLAKE2b-512 on the host): each
 /// base is checked to be the one named before a page of it is used.
 /// Each link costs one decode of the file before it, made whole, so a
@@ -306,6 +318,9 @@ pub fn rebuild_chain(
             .map(|s| s.base)
             .map_err(|error| ChainError::Format { link, error })
     };
+    if !is_diff_save(&file, crc) {
+        return Ok(file);
+    }
     let Some(mut named) = names(0, &file)? else {
         return Ok(file);
     };
