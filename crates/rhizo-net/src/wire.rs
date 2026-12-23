@@ -538,6 +538,8 @@ impl Net {
                     wire.set_address(Some((ip, prefix)), router.map(|r| r.octets()));
                     self.changes += 1;
                     self.reset_moved();
+                    // Its gateway and name servers are in the floor.
+                    self.enforce(None);
                 }
                 Some(None) => {
                     wire.set_address(None, None);
@@ -833,6 +835,29 @@ impl Net {
             let from = wire.sockets.get::<tcp::Socket>(handle).local_endpoint();
             if from.is_some_and(|e| Some(e.addr) != addr) {
                 self.wire_reset(h, handle, s.net, domain);
+            }
+        }
+    }
+
+    /// Aborts the connections still closing that [`enforce`](Self::enforce)
+    /// denies: what they had left to send is not sent. A cell that ended
+    /// has no policy any more, so a change of the floor (`None`) holds
+    /// closing connections to the floor alone.
+    pub(crate) fn deny_closing(&mut self, net: Option<u32>) {
+        for at in 0..self.wire.as_ref().map_or(0, |w| w.closing.len()) {
+            let Some(wire) = &self.wire else { return };
+            let (of, handle) = (wire.closing[at].net, wire.closing[at].handle);
+            let to = wire.sockets.get::<tcp::Socket>(handle).remote_endpoint();
+            let Some(IpEndpoint { addr, port }) = to else {
+                continue;
+            };
+            let IpAddress::Ipv4(ip) = addr;
+            let denied = match net {
+                Some(net) => net == of && !self.allows(of, Proto::Tcp, ip.octets(), port),
+                None => self.floored(of, Proto::Tcp, ip.octets(), port),
+            };
+            if denied && let Some(wire) = &mut self.wire {
+                wire.tcp(handle).abort();
             }
         }
     }
