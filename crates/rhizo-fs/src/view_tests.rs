@@ -357,6 +357,132 @@ fn shared() -> (Fs, Volume) {
     (owner, volume)
 }
 
+/// Spec `linux-abi`, "Renaming without replacing", and the answers of design
+/// D1 of `rename-without-replacing`: Linux's (6.18), from a C program, but
+/// for `/run/rhizo` and the mount point of a live view, which are `rename`'s.
+#[test]
+fn rename_without_replacing() {
+    let mut fs = Fs::new();
+    for file in ["/f", "/g", "/e/x", "/ro/f", "/ro/g"] {
+        fs.put_file(file.as_bytes(), file.as_bytes()).unwrap();
+    }
+    fs.mkdir(None, b"/d").unwrap();
+    fs.mkdir(None, b"/d/s").unwrap();
+    let copy = fs.snapshot(b"/ro").unwrap();
+    fs.mount_snapshot(b"/copy", &copy).unwrap();
+    let (_owner, volume) = shared();
+    fs.mount_live(b"/live", &volume, true).unwrap();
+    fs.mount_live(b"/read", &volume, false).unwrap();
+    fs.rhizo_put(Place::Chan(b"tools"), Kept::Socket(7))
+        .unwrap();
+    let charged = fs.charged();
+    for (from, to, answer) in [
+        ("/f", "/g", Error::Exists),
+        ("/f", "/f", Error::Exists),
+        ("/f", "/d", Error::Exists),
+        ("/f/", "/g", Error::Exists),
+        ("/d", "/f", Error::Exists),
+        ("/d", "/e", Error::Exists),
+        ("/d", "/d/s", Error::Exists),
+        ("/f", "/copy", Error::Exists),
+        ("/f", ".", Error::Exists),
+        ("/f", "..", Error::Exists),
+        ("/f", "/", Error::Exists),
+        ("/live/a", "/live/sub/b", Error::Exists),
+        ("/no", "/g", Error::NotFound),
+        ("/no", "/new", Error::NotFound),
+        ("/f", "/no/x", Error::NotFound),
+        ("/f/", "/new", Error::NotDir),
+        ("/f", "/new/", Error::NotDir),
+        ("/d", "/d/new", Error::Invalid),
+        (".", "/new", Error::Busy),
+        ("/copy", "/new", Error::Busy),
+        ("/f", "/copy/f", Error::CrossDevice),
+        ("/f", "/copy/new", Error::CrossDevice),
+        ("/f", "/live/a", Error::CrossDevice),
+        ("/f", "/live/new", Error::CrossDevice),
+        ("/f", "/live", Error::CrossDevice),
+        ("/live", "/new", Error::CrossDevice),
+        ("/copy/f", "/copy/g", Error::ReadOnly),
+        ("/copy/f", "/copy/new", Error::ReadOnly),
+        ("/read/a", "/read/sub/b", Error::ReadOnly),
+        ("/read/a", "/read/new", Error::ReadOnly),
+        ("/f", "/run/rhizo/chan/tools", Error::ReadOnly),
+        ("/f", "/run/rhizo/new", Error::ReadOnly),
+        ("/run/rhizo/chan/tools", "/new", Error::ReadOnly),
+    ] {
+        let got = fs.rename_new(None, from.as_bytes(), None, to.as_bytes());
+        assert_eq!(got, Err(answer), "{from} to {to}");
+    }
+    assert_eq!(fs.charged(), charged, "nothing changed");
+    for file in ["/f", "/g", "/e/x"] {
+        assert_eq!(read_all(&mut fs, file.as_bytes()).unwrap(), file.as_bytes());
+    }
+    // A free name takes files and directories, and costs what it is longer.
+    fs.rename_new(None, b"/f", None, b"/longer").unwrap();
+    assert_eq!(fs.charged(), charged + 5);
+    assert_eq!(read_all(&mut fs, b"/longer").unwrap(), b"/f");
+    fs.rename_new(None, b"/longer", None, b"/f").unwrap();
+    fs.rename_new(None, b"/d/", None, b"/e/d/").unwrap();
+    assert_eq!(names(&mut fs, b"/e/d"), list(&[".", "..", "s"]));
+    fs.rename_new(None, b"/live/a", None, b"/live/sub/a")
+        .unwrap();
+    assert_eq!(read_all(&mut fs, b"/live/sub/a").unwrap(), b"A");
+}
+
+/// Spec `linux-abi`, "Two cells take one name": holders of one live view on
+/// two threads each move a file to the same free name. One has it, and the
+/// other's file stays where it was.
+#[test]
+fn rename_without_replacing_gives_a_name_once() {
+    struct Waits(Mutex<Tables>);
+    impl Lock for Waits {
+        fn with(&self, f: &mut dyn FnMut(&mut Tables)) {
+            f(&mut self.0.lock().unwrap());
+        }
+    }
+    let mut owner = Fs::new();
+    owner.mkdir(None, b"/work").unwrap();
+    let volume = owner
+        .share(b"/work", |t| Box::new(Waits(Mutex::new(t))))
+        .unwrap();
+    let mut child = Fs::new();
+    child.mount_live(b"/work", &volume, true).unwrap();
+    const ROUNDS: usize = 500;
+    let start = std::sync::Barrier::new(2);
+    let take = |mut fs: Fs, me: &'static str| {
+        let start = &start;
+        move || {
+            let mut won = Vec::new();
+            for i in 0..ROUNDS {
+                let mine = format!("/work/{me}{i}");
+                write_file(&mut fs, mine.as_bytes(), me.as_bytes()).unwrap();
+                start.wait();
+                let name = format!("/work/name{i}");
+                let got = fs.rename_new(None, mine.as_bytes(), None, name.as_bytes());
+                assert!(matches!(got, Ok(()) | Err(Error::Exists)), "{got:?}");
+                won.push(got.is_ok());
+            }
+            won
+        }
+    };
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(take(owner.clone(), "a"));
+        let b = s.spawn(take(child, "b"));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    for i in 0..ROUNDS {
+        assert_ne!(a[i], b[i], "one of the two has name {i}");
+        let (winner, loser) = if a[i] { ("a", "b") } else { ("b", "a") };
+        let mut read = |path: String| read_all(&mut owner, path.as_bytes());
+        assert_eq!(read(format!("/work/name{i}")).unwrap(), winner.as_bytes());
+        let kept = read(format!("/work/{loser}{i}"));
+        assert_eq!(kept.unwrap(), loser.as_bytes(), "still under its name");
+        let gone = read(format!("/work/{winner}{i}"));
+        assert_eq!(gone, Err(Error::NotFound));
+    }
+}
+
 /// Spec `files`, "Shared work directory": a read-write receiver's file is
 /// read by the parent at once, and by a read-only receiver, which cannot
 /// write.

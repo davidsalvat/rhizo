@@ -10,6 +10,7 @@ use rhizo_fs::{DirEntry, Error, Kind, OpenFlags, PLACE_MAX, Stat, Whence};
 const AT_FDCWD: i32 = -100;
 const AT_REMOVEDIR: u64 = 0x200;
 const AT_EMPTY_PATH: u64 = 0x1000;
+const RENAME_NOREPLACE: u64 = 1;
 const O_ACCMODE: u64 = 3;
 const O_CREAT: u64 = 0x40;
 const O_EXCL: u64 = 0x80;
@@ -973,7 +974,7 @@ pub(crate) fn renameat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servi
     flags: u64,
 ) -> i64 {
     let mut run = || -> Result<i64, i64> {
-        if flags != 0 {
+        if flags & !RENAME_NOREPLACE != 0 {
             return Err(-EINVAL);
         }
         let (from_dir, to_dir) = (dirfd(a[0])?, dirfd(a[2])?);
@@ -983,7 +984,10 @@ pub(crate) fn renameat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servi
         if !cx.store(NAME_BYTES) {
             return Err(-ENOSPC);
         }
-        let moved = cx.fs.rename(from_dir, &from, to_dir, &to);
+        let moved = match flags {
+            0 => cx.fs.rename(from_dir, &from, to_dir, &to),
+            _ => cx.fs.rename_new(from_dir, &from, to_dir, &to),
+        };
         cx.settle(NAME_BYTES, before);
         moved.map_err(err)?;
         Ok(0)

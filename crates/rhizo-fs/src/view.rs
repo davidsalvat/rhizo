@@ -614,7 +614,7 @@ impl Tables {
     }
 
     /// `rename` with a side in a live view: only within one volume.
-    pub(crate) fn rename_view(&self, from: Route<'_>, to: Route<'_>) -> Result<()> {
+    pub(crate) fn rename_view(&self, from: Route<'_>, to: Route<'_>, replace: bool) -> Result<()> {
         match (from, to) {
             (
                 Route::View {
@@ -627,7 +627,9 @@ impl Tables {
                     base: to_base,
                     rest: to,
                 },
-            ) if a == b => self.in_volume(a, true, 0, |t| t.rename(from_base, from, to_base, to)),
+            ) if a == b => self.in_volume(a, true, 0, |t| {
+                t.rename_with(from_base, from, to_base, to, replace)
+            }),
             _ => Err(Error::CrossDevice),
         }
     }

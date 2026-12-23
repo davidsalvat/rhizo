@@ -1580,10 +1580,33 @@ impl Tables {
         newdir: Option<Fd>,
         new: &[u8],
     ) -> Result<()> {
+        self.rename_with(olddir, old, newdir, new, true)
+    }
+
+    /// `renameat2` with `RENAME_NOREPLACE`: as [`rename`](Self::rename),
+    /// but `Exists`, changing nothing, if `new` is taken.
+    pub fn rename_new(
+        &mut self,
+        olddir: Option<Fd>,
+        old: &[u8],
+        newdir: Option<Fd>,
+        new: &[u8],
+    ) -> Result<()> {
+        self.rename_with(olddir, old, newdir, new, false)
+    }
+
+    fn rename_with(
+        &mut self,
+        olddir: Option<Fd>,
+        old: &[u8],
+        newdir: Option<Fd>,
+        new: &[u8],
+        replace: bool,
+    ) -> Result<()> {
         let from = self.route(olddir, old)?;
         let to = self.route(newdir, new)?;
         if matches!(from, Route::View { .. }) || matches!(to, Route::View { .. }) {
-            return self.rename_view(from, to);
+            return self.rename_view(from, to, replace);
         }
         let (from_dir, from_name) = self.parent_of(olddir, old)?;
         let from_name = from_name.ok_or(Error::Busy)?;
@@ -1592,7 +1615,10 @@ impl Tables {
         };
         let ino = *entries.get(from_name).ok_or(Error::NotFound)?;
         let (to_dir, to_name) = self.parent_of(newdir, new)?;
-        let to_name = to_name.ok_or(Error::Busy)?;
+        let to_name = to_name.ok_or(match replace {
+            true => Error::Busy,
+            false => Error::Exists,
+        })?;
         if self.kept_dir(from_dir) || self.kept_dir(to_dir) {
             return Err(Error::ReadOnly);
         }
@@ -1610,6 +1636,12 @@ impl Tables {
             if self.mount_root(ino) {
                 return Err(Error::Busy);
             }
+        }
+        if !replace
+            && let Node::Dir { entries, .. } = &self.inode(to_dir).node
+            && entries.contains_key(to_name)
+        {
+            return Err(Error::Exists);
         }
         let moving_dir = matches!(self.inode(ino).node, Node::Dir { .. });
         if !moving_dir && (old.ends_with(b"/") || new.ends_with(b"/")) {
