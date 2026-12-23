@@ -129,8 +129,9 @@ fn both(c: &Cell, now: u64) -> [Snapshot; 2] {
 pub(crate) fn resumed(snap: &Snapshot, now: u64) -> Cell {
     let mut cell = snap.cell(5, 0, now);
     if snap.has_signals() {
-        let (signals, alarm) = snap.signal_state(now).expect("memory");
-        (cell.signals, cell.threads.alarm) = (Some(signals), alarm);
+        let state = snap.signal_state(now).expect("memory");
+        assert_eq!(state.marks, 0, "no call is made again");
+        (cell.signals, cell.threads.alarm) = (Some(state.signals), state.alarm);
     }
     cell
 }
@@ -218,13 +219,14 @@ fn signals_held_for_a_suspended_cell_are_posted() {
     c.signals = Some(busy(&[9]));
     for mut snap in both(&c, 1_000) {
         let tree = snap.tree();
-        assert!(snap.post_signals(&[
+        let posted = snap.post_signals(&[
             notice(SIGUSR2, 0, 3),
             notice(SIGUSR2, 0, 4),
             notice(SIGCHLD, 0, 5),
             notice(SIGUSR2, 10, 6),
             notice(SIGUSR2, 77, 7),
-        ]));
+        ]);
+        assert_eq!(posted, Some(Signals::THREAD_BYTES), "thread 10's entry");
         let back = resumed(&snap, 1_000);
         let s = back.signals.as_deref().unwrap();
         assert_eq!(s.pending, bit(SIGUSR1) | bit(SIGUSR2));
@@ -240,9 +242,12 @@ fn signals_held_for_a_suspended_cell_are_posted() {
     c.signals = None;
     c.threads.alarm = u64::MAX;
     for mut snap in both(&c, 0) {
-        assert!(snap.post_signals(&[notice(SIGCHLD, 0, 1)]));
+        assert_eq!(snap.post_signals(&[notice(SIGCHLD, 0, 1)]), Some(0));
         assert!(!snap.has_signals(), "ignored: nothing to record");
-        assert!(snap.post_signals(&[notice(SIGTERM, 0, 1)]));
+        assert_eq!(
+            snap.post_signals(&[notice(SIGTERM, 0, 1)]),
+            Some(Signals::BYTES)
+        );
         let s = resumed(&snap, 0).signals.unwrap();
         assert_eq!(s.pending, bit(SIGTERM));
     }

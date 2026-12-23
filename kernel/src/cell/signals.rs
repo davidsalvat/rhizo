@@ -8,8 +8,9 @@
 
 use super::*;
 use rhizo_abi::Delivered;
-use rhizo_cell::signals::{Notice, Notices, SIGKILL, Signals};
+use rhizo_cell::signals::{Notice, Notices, SIGKILL};
 use rhizo_hal::PhysicalMemory;
+use rhizo_snapshot::SignalState;
 
 /// Whether notices between cells wait for the host to post them (design
 /// D8): set by the sender, who also raises the flag of requests on kernel
@@ -264,10 +265,14 @@ impl Host {
         }
         let domain = snapshot.domain();
         let held: Vec<Notice> = held.iter().map(|&n| seen_in(domain, n)).collect();
-        if !snapshot.post_signals(&held) {
+        let Some(more) = snapshot.post_signals(&held) else {
             return false;
-        }
+        };
         self.held_signals.take(id);
+        // Its resume takes over what is counted for it.
+        if let Some(at) = self.suspended.iter().position(|s| s.id == id) {
+            self.recount(at, self.suspended[at].heap + more);
+        }
         true
     }
 
@@ -307,11 +312,11 @@ pub(super) fn copied(live: &mut Live) -> bool {
 }
 
 /// The signal state of `snapshot` for the cell restored from it at `now`,
-/// and its timer's deadline, before anything changes. `None` without memory
+/// before anything changes. `None` without memory
 /// for it: there is no such cell.
 #[cold]
 #[inline(never)]
-pub(super) fn recorded(snapshot: &Snapshot, now: u64) -> Option<(Box<Signals>, u64)> {
+pub(super) fn recorded(snapshot: &Snapshot, now: u64) -> Option<SignalState> {
     cells_may_take(snapshot.signals_room())
         .then(|| snapshot.signal_state(now))
         .flatten()
@@ -320,12 +325,21 @@ pub(super) fn recorded(snapshot: &Snapshot, now: u64) -> Option<(Box<Signals>, u
 /// Gives `live`, just restored and in no scheduler, its signal state and
 /// its timer's deadline ([`recorded`]), and has its pending signals
 /// interrupt its threads: one held while the cell was suspended reached
-/// none yet. Its state counts whatever the limit, which may be lower than
-/// when it was suspended: past it, the cell takes nothing more.
+/// none yet. Its state counts whatever the limit (change
+/// `count-restored-cells`): all of it, or, for a cell that is `back` from its
+/// suspension with what it was counted for, what its marks added.
 #[cold]
 #[inline(never)]
-pub(super) fn restored(live: &mut Live, (signals, alarm): (Box<Signals>, u64)) {
-    live.frames.bring(signals.bytes());
+pub(super) fn restored(live: &mut Live, state: SignalState, back: bool) {
+    let SignalState {
+        signals,
+        alarm,
+        marks,
+    } = state;
+    live.frames.bring(match back {
+        true => marks,
+        false => signals.bytes(),
+    });
     live.cell.signals = Some(signals);
     live.cell.threads.alarm = alarm;
     let key = fp_key(live.cell.id, live.cell.threads.current().tid);

@@ -356,10 +356,12 @@ impl Host {
                 space::destroy(pt, &mut DirectMap, &mut KernelFrames);
                 return Err(lazy.into_snapshot());
             }
-            if let Some((s, _)) = &mut signals {
+            if let Some(state) = &mut signals {
                 let own = lazy.snapshot().tree().pid;
                 let members = binds.as_deref().map_or(&[][..], |b| &b.members);
-                s.forget_senders(|pid| pid == own || members.contains(&pid));
+                state
+                    .signals
+                    .forget_senders(|pid| pid == own || members.contains(&pid));
             }
         }
         let mut heap = 0;
@@ -444,7 +446,7 @@ impl Host {
         live.demand.wx = wx;
         live.deadlines = deadlines;
         if let Some(state) = signals {
-            signals::restored(&mut live, state);
+            signals::restored(&mut live, state, back);
         }
         Ok(live)
     }

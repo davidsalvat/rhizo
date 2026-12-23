@@ -40,6 +40,10 @@ signal state SHALL count in its memory whatever its limit.
 - **WHEN** a cell with 64 signals queued is loaded with a memory limit below what it holds, and later takes them
 - **THEN** its memory counts what a cell with a higher limit counts, before and after
 
+#### Scenario: Suspended and resumed again and again
+- **WHEN** a cell with 64 signals queued is suspended and resumed three times, in place or through its file
+- **THEN** its memory counts the same after each
+
 ### Requirement: Senders of signals in another domain
 A cell that comes back in another domain than it was suspended in SHALL
 keep the numbers of its signals' senders only for itself and for the

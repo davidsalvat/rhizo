@@ -1442,22 +1442,26 @@ impl Snapshot {
     }
 
     /// The signal state recorded, for the cell [`cell`](Self::cell) makes at
-    /// `now`, and the deadline of its timer; the threads whose calls are made
-    /// again are marked ([`Signals::calls_again`]). `None` without memory for
-    /// the marks: the cell is not to run. Apart from `cell`, out of the way
-    /// of the cells without any ([`has_signals`](Self::has_signals)).
+    /// `now`, the threads whose calls are made again marked
+    /// ([`Signals::calls_again`]). `None` without memory for the marks: the
+    /// cell is not to run. Apart from `cell`, out of the way of the cells
+    /// without any ([`has_signals`](Self::has_signals)).
     #[cold]
     #[inline(never)]
-    pub fn signal_state(&self, now: u64) -> Option<(Box<Signals>, u64)> {
+    pub fn signal_state(&self, now: u64) -> Option<SignalState> {
         let (signals, left) = self.signals();
         let mut signals = signals.unwrap_or_else(Signals::boxed);
-        let alarm = match left {
-            u64::MAX => u64::MAX,
-            left => now.saturating_add(left).min(u64::MAX - 1),
-        };
+        let recorded = signals.bytes();
         signals
             .calls_again(&self.threads(now))
-            .then_some((signals, alarm))
+            .then(|| SignalState {
+                marks: signals.bytes() - recorded,
+                signals,
+                alarm: match left {
+                    u64::MAX => u64::MAX,
+                    left => now.saturating_add(left).min(u64::MAX - 1),
+                },
+            })
     }
 
     /// The cell's signal state, and its timer's time left in ns (`u64::MAX`:
@@ -1479,11 +1483,14 @@ impl Snapshot {
     /// they are posted into a live cell: ignored ones and those for a
     /// thread it does not have are dropped. Whoever restores the cell wakes
     /// the threads they interrupt. The tree section moves; no page does.
-    /// `false`, changing nothing, without memory for the bytes added, asked
-    /// for exactly: the snapshot may hold every page of the cell.
+    /// Returns the bytes the state then takes more in the memory of the cell
+    /// restored; `None`, changing nothing, without memory for the bytes
+    /// added here, asked for exactly: the snapshot may hold every page of
+    /// the cell.
     #[must_use]
-    pub fn post_signals(&mut self, notices: &[Notice]) -> bool {
+    pub fn post_signals(&mut self, notices: &[Notice]) -> Option<u64> {
         let (signals, left) = self.signals();
+        let was = signals.as_ref().map_or(0, |s| s.bytes());
         let mut signals = signals.unwrap_or_else(Signals::boxed);
         for n in notices {
             let known = |i| u64_at(&self.bytes, thread_at(i)) as u32 == n.tid;
@@ -1493,18 +1500,16 @@ impl Snapshot {
             }
         }
         if signals.is_default() {
-            return true;
+            return Some(0);
         }
         let mut section = Vec::new();
         signals::encode(Some(&signals), left, &mut section);
         let old = self.signals..self.tree;
         let more = section.len().saturating_sub(old.len());
-        if self.bytes.try_reserve_exact(more).is_err() {
-            return false;
-        }
+        self.bytes.try_reserve_exact(more).ok()?;
         self.tree = self.signals + section.len();
         self.bytes.splice(old, section);
-        true
+        Some(signals.bytes() - was)
     }
 
     /// The bytes [`post_signals`](Self::post_signals) of `notices` signals
@@ -1881,6 +1886,16 @@ impl Snapshot {
             ran: true,
         }
     }
+}
+
+/// What [`Snapshot::signal_state`] restores.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SignalState {
+    pub signals: Box<Signals>,
+    /// Its timer's deadline (`u64::MAX`: not armed).
+    pub alarm: u64,
+    /// Bytes the marks added to those of the state recorded.
+    pub marks: u64,
 }
 
 /// A cell's tree limits from its quotas (no limit on descendants).

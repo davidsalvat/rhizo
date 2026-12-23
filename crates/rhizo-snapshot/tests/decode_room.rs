@@ -274,7 +274,7 @@ fn a_cell_at_its_bounds_is_read() {
     snapshot.set_tree(&spec);
     let read = fits("a full cell", snapshot.export(&mem, crc32c)).unwrap();
     assert_eq!(read.handles(), handles);
-    assert_eq!(read.signal_state(0).map(|s| s.0), state);
+    assert_eq!(read.signal_state(0).map(|s| s.signals), state);
     // The same sockets, none of them parked for a cell made from bytes.
     let mut unparked = sockets;
     unparked.iter_mut().for_each(|r| r.parked = None);
@@ -304,11 +304,14 @@ fn a_signal_is_not_recorded_without_memory() {
         domain: 0,
         info: Info::default(),
     }];
-    assert!(!refusing(4096..usize::MAX, || held.post_signals(&sent)));
+    assert_eq!(
+        refusing(4096..usize::MAX, || held.post_signals(&sent)),
+        None
+    );
     assert_eq!(held.export(&mem, crc32c), file, "as it was");
     let start = HELD.get().0;
     HELD.set((start, start));
-    assert!(held.post_signals(&sent));
+    assert_eq!(held.post_signals(&sent), Some(Signals::BYTES));
     let (now, most) = HELD.get();
     let added = held.export(&mem, crc32c).len() - file.len();
     assert!(now - start <= added as i64, "{} for {added}", now - start);
@@ -349,8 +352,9 @@ fn signals_are_not_restored_without_memory_for_the_marks() {
     assert_eq!(refusing(4096..20_000, || taken.signal_state(0)), None);
     let start = HELD.get().0;
     HELD.set((start, start));
-    let (back, _) = taken.signal_state(0).expect("memory");
+    let back = taken.signal_state(0).expect("memory");
     let took = (HELD.get().1 - start) as u64;
     assert!(took <= taken.signals_room(), "{took} bytes");
-    assert_eq!(back.threads.len(), 100, "each marked");
+    assert_eq!(back.signals.threads.len(), 100, "each marked");
+    assert_eq!(back.marks, 99 * Signals::THREAD_BYTES, "all but one new");
 }

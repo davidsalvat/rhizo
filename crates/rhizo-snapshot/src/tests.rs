@@ -923,8 +923,8 @@ mod hostile {
             assert!(t.regs.pc < USER_END && t.regs.tls < USER_END, "{t:?}");
         }
         if snap.has_signals() {
-            let (s, _) = snap.signal_state(1_000).expect("memory");
-            super::signal_tests::contained(&s);
+            let state = snap.signal_state(1_000).expect("memory");
+            super::signal_tests::contained(&state.signals);
         }
         pt.for_each_lower_leaf(&mem, &mut |virt, _, size, flags| {
             assert!(virt + size.bytes() <= USER_END, "{virt:#x}");

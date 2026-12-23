@@ -33,6 +33,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_signal_is_delivered_to_one_cell_only),
     ktest_case!(a_signal_is_not_saved_without_memory),
     ktest_case!(signal_state_past_the_limit_is_counted),
+    ktest_case!(signal_state_counts_once_after_a_resume),
     ktest_case!(a_senders_number_stays_in_its_domain),
     ktest_case!(addresses_from_a_file_are_checked),
     ktest_case!(calls_a_file_makes_up_harm_only_its_cell),
@@ -456,6 +457,53 @@ fn signal_state_past_the_limit_is_counted() {
         (loaded, taken)
     });
     assert_eq!(counts[0], counts[1], "whatever its limit was");
+}
+
+/// However often a cell is suspended and resumed, or loaded from its file,
+/// its signal state counts once; a signal recorded while it was suspended,
+/// which makes some for a cell without any, counts too.
+fn signal_state_counts_once_after_a_resume() {
+    let mut host = Host::new();
+    let mut id = ready(&mut host, &[b"blocker", b"hold"]);
+    for _ in 0..64 {
+        assert_eq!(host.signal(id, 40), Posted::Live);
+    }
+    let live = host.charged_heap(id).expect("live");
+    let state = Signals::BYTES + Signals::THREAD_BYTES + 64 * Signals::QUEUED_BYTES;
+    assert!(live >= state);
+    for file in [false, true] {
+        let counts = [0; 3].map(|_| {
+            let mut snapshot = host.suspend(id).expect("suspend");
+            if file {
+                let read = through_a_file(&snapshot);
+                host.drop_snapshot(&snapshot);
+                snapshot = read;
+            }
+            let back = host.resume(snapshot, Resume::Lazy, true, false);
+            id = back.expect("resume");
+            host.charged_heap(id).expect("live")
+        });
+        // A loaded cell's files are counted anew, by what they hold.
+        assert!(counts[0] >= state && counts[0] < live + state, "{counts:?}");
+        assert!(file || counts[0] == live, "{counts:?} of {live}");
+        assert_eq!(counts, [counts[0]; 3]);
+    }
+    let idle = spawn(&mut host, "idle", &[]);
+    host.step();
+    let live = host.charged_heap(idle).expect("live");
+    let mut snapshot = host.suspend(idle).expect("suspend");
+    let from_file = |snapshot: &Snapshot| {
+        let mut host = Host::new();
+        let id = host.resume(through_a_file(snapshot), Resume::Lazy, true, false);
+        host.charged_heap(id.expect("loads")).expect("live")
+    };
+    let without = from_file(&snapshot);
+    assert_eq!(host.signal(idle, 15), Posted::Held);
+    assert!(host.record_signals(&mut snapshot, idle), "recorded");
+    assert_eq!(from_file(&snapshot), without + Signals::BYTES);
+    let back = host.resume(snapshot, Resume::Lazy, true, false);
+    let count = host.charged_heap(back.expect("resume"));
+    assert_eq!(count, Some(live + Signals::BYTES));
 }
 
 /// Spec `snapshots`, "A sender's number in another domain": a signal sent

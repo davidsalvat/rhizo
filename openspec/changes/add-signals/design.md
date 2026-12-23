@@ -545,7 +545,9 @@ refused; a copy without memory for them is refused as any copy is. The
 record counts in the cell's memory again whatever the limit, which may be
 lower than when the cell was suspended: past it the cell keeps what it
 has and takes nothing more, and what it gives back later is what was
-counted.
+counted. A cell resumed in place takes over the count it was suspended
+with (change `count-restored-cells`), so only what the marks and the
+signals recorded meanwhile add is counted then.
 
 What decoding does not check is where a sleep writes its time left and
 `rt_sigtimedwait` its `siginfo_t`, and whether a thread waits in the call

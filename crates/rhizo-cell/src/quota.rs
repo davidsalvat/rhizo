@@ -431,19 +431,6 @@ impl Meter {
         }
     }
 
-    /// Counts `bytes` of kernel memory the cell holds already, whatever the
-    /// limit: past it, the cell keeps them and takes nothing more.
-    pub fn bring(&self, bytes: u64) {
-        let pages = self.pages();
-        self.heap.set(self.heap.get().saturating_add(bytes));
-        self.set_pages(pages);
-    }
-
-    /// Sets the frames counted that are pages and page tables.
-    pub fn set_pages(&self, pages: u64) {
-        self.set_used(pages + self.heap.get().div_ceil(FRAME_SIZE));
-    }
-
     /// Gives back `bytes` counted by [`charge`](Self::charge), never more
     /// than were (what a cell inherited was never counted for it).
     pub fn credit(&self, bytes: u64) {
