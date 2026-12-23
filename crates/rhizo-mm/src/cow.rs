@@ -753,14 +753,8 @@ impl<F: EntryFormat> PageTable<F> {
             frames.free_copied(page, size);
         } else if level == 0 {
             mem.write_u64(slot, writable);
-            // The entry's own bit, here and below, not `clean`, which then
-            // stays a branch above: a clean write-or-execute page never
-            // splits (`split_clean`), and counting in a table that splits
-            // none changes nothing.
-            if F::is_clean(entry) {
-                count_clean::<F>(mem, frames, tlb, above, virt);
-            }
-        } else if !(F::is_clean(entry)
+            count_clean::<F>(mem, frames, tlb, above, entry, virt);
+        } else if !(F::is_clean(entry) // `split_clean` leaves write-or-execute pages
             && size == PageSize::Large
             && split_clean::<F>(mem, frames, tlb, slot, writable, virt))
         {
@@ -1145,10 +1139,11 @@ fn split_clean<F: EntryFormat>(
 const JOIN: u64 = 32;
 const _: () = assert!(JOIN < COPIES_FULL);
 
-/// Counts the clean fault just resolved in the last-level table that the
-/// entry at `above` points to, in that entry, and at the [`JOIN`]th maps
-/// the page whole again ([`join`]). A table that splits no page counts 0
-/// and stays so: one test, the common case. The count shares its bits
+/// Counts the write fault just resolved on `entry`, if it was clean, in
+/// the last-level table that the entry at `above` points to, in that
+/// entry, and at the [`JOIN`]th maps the page whole again ([`join`]). A
+/// table that splits no page counts 0 and stays so: one test, the common
+/// case, and whether `entry` was clean only asked past it. The count shares its bits
 /// with [`split_large`]'s copies, so it only says when to look: [`join`]
 /// checks the table itself, and a table it refuses ([`COPIES_FULL`]) is
 /// never looked at again.
@@ -1158,16 +1153,19 @@ fn count_clean<F: EntryFormat>(
     frames: &mut impl Frames,
     tlb: &mut impl Tlb,
     above: u64,
+    entry: u64,
     virt: u64,
 ) {
     let up = mem.read_u64(above);
     if up & COPIES_MASK != 0 {
-        count_more::<F>(mem, frames, tlb, above, virt, up);
+        count_more::<F>(mem, frames, tlb, above, entry, virt, up);
     }
 }
 
 /// [`count_clean`] of a table that counts: one more, or [`join`]; nothing
-/// for a full count.
+/// for a full count, or for a fault on an entry that was not clean (a
+/// copy-on-write page no longer shared, in a table [`split_large`]
+/// made, whose count is its copies).
 #[cold]
 #[inline(never)]
 fn count_more<F: EntryFormat>(
@@ -1175,12 +1173,13 @@ fn count_more<F: EntryFormat>(
     frames: &mut impl Frames,
     tlb: &mut impl Tlb,
     above: u64,
+    entry: u64,
     virt: u64,
     up: u64,
 ) {
     let count = copies_in(up);
     let next = match count + 1 >= JOIN {
-        _ if count == COPIES_FULL => return,
+        _ if count == COPIES_FULL || !F::is_clean(entry) => return,
         true if join::<F>(mem, frames, tlb, above, virt) => return,
         true => COPIES_FULL,
         false => count + 1,
