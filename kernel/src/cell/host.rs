@@ -40,9 +40,9 @@ pub(super) struct Suspended {
 #[cfg(feature = "ktest")]
 pub(super) const WATCH_NS: u64 = 10_000_000;
 
-/// How many of those looks found something to do since last asked. A
-/// wake-up on its way as the look came counts too: a few now and then are
-/// no fault.
+/// How many of those looks found something to do that nothing announced,
+/// since last asked. On a busy machine a wake-up may be on its way for
+/// longer than a look waits for it: one now and then is no fault.
 #[cfg(feature = "ktest")]
 static UNANNOUNCED: AtomicU32 = AtomicU32::new(0);
 
@@ -218,18 +218,29 @@ impl Host {
     }
 
     /// [`wait`], for [`WATCH_NS`] at most unless
-    /// [`wait_unwatched`](Self::wait_unwatched). What the boot CPU finds to
-    /// do after all of it, no wake-up announced: a run that would have
-    /// stopped goes on, so it is counted ([`UNANNOUNCED`]).
+    /// [`wait_unwatched`](Self::wait_unwatched). A run that a lost wake-up
+    /// would have stopped goes on, so it is counted ([`UNANNOUNCED`]): the
+    /// boot CPU has something to do, nothing woke it since it last waited,
+    /// nor does in the next millisecond, in which a wake-up on its way comes
+    /// and another CPU takes a cell it was about to.
     #[cfg(feature = "ktest")]
     fn watched_wait(&self, wake: Option<u64>) {
+        static SEEN: AtomicU64 = AtomicU64::new(0);
         let look = now_ns() + WATCH_NS;
         if !self.others || self.unwatched || wake.is_some_and(|at| at <= look) {
             return wait(wake);
         }
         wait(Some(look));
-        if now_ns() >= look && self.shared.with(|s| left_to_boot(s, now_ns())) {
-            UNANNOUNCED.fetch_add(1, Ordering::Relaxed);
+        let told = || crate::smp::BOOT_WAKES.load(Ordering::Acquire);
+        let seen = SEEN.swap(told(), Ordering::Relaxed);
+        let left = || told() == seen && self.shared.with(|s| left_to_boot(s, now_ns()));
+        let end = now_ns() + 1_000_000;
+        while left() {
+            if now_ns() >= end {
+                UNANNOUNCED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            core::hint::spin_loop();
         }
     }
 
