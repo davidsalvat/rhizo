@@ -31,6 +31,8 @@ struct Device {
     queues: [QueueState; 2],
     sent: Vec<Vec<u8>>,
     notifies: [usize; 2],
+    /// Between the `queue_notify_off` of queues 0 and 1.
+    notify_step: u16,
     /// The used index of each queue as last read, and whether one was new
     /// and no barrier followed: a CPU may have read what comes next before
     /// it.
@@ -53,6 +55,7 @@ impl Device {
             queues: [QueueState::default(); 2],
             sent: Vec::new(),
             notifies: [0; 2],
+            notify_step: 1,
             seen: Default::default(),
             unordered: Cell::new(false),
         }
@@ -271,8 +274,9 @@ impl DeviceRegisters for PciRegs {
         let d = d.borrow();
         let q = d.queues[d.queue_sel];
         match offset {
-            // Queue 0 and 1 notify at offsets 0 and 1 (times the multiplier).
-            pci::common::QUEUE_NOTIFY_OFF => d.queue_sel as u16,
+            // Queue 0 and 1 notify at offsets 0 and 1 (times the step and
+            // the multiplier).
+            pci::common::QUEUE_NOTIFY_OFF => d.queue_sel as u16 * d.notify_step,
             pci::common::QUEUE_ENABLE => q.ready as u16,
             pci::common::QUEUE_SIZE => {
                 if q.num == 0 {
@@ -377,11 +381,22 @@ type Probed = Result<VirtioNet<Regs, Mem>, ProbeError>;
 type PciProbed = Result<VirtioNet<PciRegs, Mem>, ProbeError>;
 
 fn pci_card(device: Device) -> (PciProbed, Rc<RefCell<Device>>) {
+    pci_card_notified(device, 8, 4)
+}
+
+/// A card whose notification registers take `len` bytes, `multiplier`
+/// between those of consecutive offsets.
+fn pci_card_notified(
+    device: Device,
+    len: u64,
+    multiplier: u32,
+) -> (PciProbed, Rc<RefCell<Device>>) {
     let shared = Rc::new(RefCell::new(device));
     let transport = pci::Transport::new(
         PciRegs::Common(shared.clone()),
         PciRegs::Notify(shared.clone()),
-        4,
+        len,
+        multiplier,
         PciRegs::DeviceConfig,
     );
     let card = VirtioNet::probe_pci(transport, Mem(shared.clone()), &mut frames());
@@ -556,4 +571,34 @@ fn a_descriptor_given_back_twice_is_free_once() {
     }
     let queued = (0..=QUEUE_SIZE).take_while(|_| card.send(b"next")).count();
     assert_eq!(queued, usize::from(QUEUE_SIZE), "one frame per buffer");
+}
+
+/// A queue whose notification address lies past the device's registers is
+/// refused at probe: writing there would reach whatever comes next.
+#[test]
+fn a_queue_notified_outside_the_registers_is_refused() {
+    let probe = |step, len, multiplier| {
+        let device = Device {
+            notify_step: step,
+            ..Device::new()
+        };
+        let (card, device) = pci_card_notified(device, len, multiplier);
+        let enabled = device.borrow().queues[1].ready;
+        (card, enabled)
+    };
+    // Queue 1 at byte 4: its two bytes end at 6.
+    let (card, _) = probe(1, 6, 4);
+    assert!(card.unwrap().send(b"frame"), "the last place that fits");
+    let outside = Some(ProbeError::NotifyOutside(1));
+    for (step, len, multiplier) in [
+        (1, 5, 4),
+        (1, 0x1000, u32::MAX), // u32::MAX + 2 wraps in 32 bits
+        (u16::MAX, 0x1000, u32::MAX),
+        (0x8000, 0x1000, 0x2_0000), // 1 << 32: 0 in 32 bits
+        (1, 0x1000, 3),             // not aligned
+    ] {
+        let (card, enabled) = probe(step, len, multiplier);
+        assert_eq!(card.err(), outside, "{step} * {multiplier} in {len}");
+        assert_eq!(enabled, 0, "never enabled");
+    }
 }

@@ -36,7 +36,7 @@ pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
 pub use rhizo::{Kept, Place};
 use store::commit::Stored;
 use view::Route;
-pub use view::{Lock, Subtree, Volume};
+pub use view::{Lock, Parked, Subtree, Volume};
 
 /// Inode number (index in the inode table).
 pub type Ino = u32;
@@ -859,7 +859,7 @@ impl Tables {
         &mut self,
         dirfd: Option<Fd>,
         path: &[u8],
-        flags: OpenFlags,
+        mut flags: OpenFlags,
         access: u32,
     ) -> Result<Fd> {
         // As on Linux, nothing is made or emptied without a descriptor for it.
@@ -872,7 +872,7 @@ impl Tables {
         if self.views.is_some() && (flags.write || flags.truncate || flags.create) {
             let (dir, _) = self.parent_of(dirfd, path)?;
             if self.snapshot_of(dir).is_some() {
-                return Err(Error::ReadOnly);
+                flags = self.without_change(dirfd, path, flags)?;
             }
         }
         let ino = match self.lookup(dirfd, path) {
@@ -1170,6 +1170,7 @@ impl Tables {
         if self.views.is_some()
             && let Some(file) = self.through(fd)?
         {
+            self.may_write(fd, file)?;
             return Self::write_view(file, at, len, fill);
         }
         let (ino, file, _) = self.file_of(fd)?;
@@ -1300,6 +1301,7 @@ impl Tables {
         if self.views.is_some()
             && let Some(file) = self.through(fd)?
         {
+            self.may_write(fd, file)?;
             return file.with(|t, fd| match t.disk() {
                 Some(_) => t.truncate_stored(fd, size),
                 None => t.truncate(fd, size),
@@ -1481,14 +1483,14 @@ impl Tables {
         }
         let (dir, name) = self.parent_of(dirfd, path)?;
         let name = name.ok_or(Error::Exists)?;
-        if self.kept_dir(dir) || self.snapshot_of(dir).is_some() {
-            return Err(Error::ReadOnly);
-        }
         let Node::Dir { entries, .. } = &self.inode(dir).node else {
             return Err(Error::NotDir);
         };
         if entries.contains_key(name) {
             return Err(Error::Exists);
+        }
+        if self.kept_dir(dir) || self.snapshot_of(dir).is_some() {
+            return Err(Error::ReadOnly);
         }
         let ino = self.alloc_inode(Inode {
             links: 1,

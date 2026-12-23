@@ -314,12 +314,13 @@ fn unmapped_page_is_gone_on_every_cpu() {
 }
 
 /// `parsum` computing with 4 threads on every CPU, stopped after each slice
-/// of the boot CPU, then suspended and resumed from its snapshot's bytes,
-/// or once forked into two children, until it ends: the resumed cell and
-/// both children print the uninterrupted sum (spec `multi-core`, cells
-/// stopped before host operations). Every cell ends; the frames of cells
-/// that ran on several CPUs are checked by `unmapped_page_is_gone_on_every_cpu`
-/// and `cells_in_parallel_stay_isolated`.
+/// of the boot CPU (one for each cell if it did not run in the last), then
+/// suspended and resumed from its snapshot's bytes, or once forked into two
+/// children, until it ends: the resumed cell and both children print the
+/// uninterrupted sum (spec `multi-core`, cells stopped before host
+/// operations). Every cell ends; the frames of cells that ran on several
+/// CPUs are checked by `unmapped_page_is_gone_on_every_cpu` and
+/// `cells_in_parallel_stay_isolated`.
 fn a_cell_on_several_cpus_survives_suspend_and_fork() {
     const SUM: &str = "sum c75f7d3df19f452d\n";
     let mut host = Host::new();
@@ -327,10 +328,17 @@ fn a_cell_on_several_cpus_survives_suspend_and_fork() {
     let mut children = Vec::new();
     let mut output = Vec::new();
     let mut round = 0;
+    let mut rounds = snapshots::Rounds::default();
+    let mut slices = 1;
+    // Rounds through a file with a child alive.
+    let mut beside = 0;
     loop {
         // Asked before the run starts, then after each slice.
-        let mut started = false;
-        host.run(|_| core::mem::replace(&mut started, true));
+        let mut asked = 0;
+        host.run(|_| {
+            asked += 1;
+            asked > slices
+        });
         if host.finished(id).is_some() {
             break;
         }
@@ -341,17 +349,29 @@ fn a_cell_on_several_cpus_survives_suspend_and_fork() {
         }
         let snapshot = host.suspend(id).expect("live");
         output.extend_from_slice(&host.finished(id).expect("suspended").output);
-        let snapshot = Snapshot::from_bytes(
-            snapshot.export(&DirectMap, crate::arch::mem::crc32c),
-            crate::arch::user::MACHINE,
-            crate::arch::mem::crc32c,
-        )
-        .expect("valid");
+        let files = rounds.files;
         id = host
-            .resume(snapshot, Resume::Lazy, true, false)
+            .resume(rounds.reload(snapshot), Resume::Lazy, true, false)
             .expect("resume");
+        // Each resume puts the cell behind its children: after a round in
+        // which it did not run, a slice for each of them and for it. On one
+        // CPU it would otherwise run only once they had ended.
+        if rounds.files > files {
+            slices = 1;
+            beside += children.iter().any(|&c| host.finished(c).is_none()) as u32;
+        } else {
+            slices = 1 + children.len();
+        }
     }
-    assert!(round >= 2, "stopped only {round} times");
+    // The first stop is the fork's.
+    assert!(rounds.files >= 1, "stopped only {round} times");
+    // The first of them is before the cell runs beside its children; a fast
+    // machine may need no more than a few in all.
+    assert!(
+        beside >= 2 || rounds.files < 10,
+        "ran beside a child in {beside} of {} rounds",
+        rounds.files
+    );
     host.run(|_| false);
     let (ending, last) = ended(&host, id);
     assert_eq!(ending, Ending::Exit(0));

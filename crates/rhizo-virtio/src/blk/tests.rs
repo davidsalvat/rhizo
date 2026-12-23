@@ -414,7 +414,7 @@ fn blk_reads_what_it_wrote_over_mmio() {
 fn blk_reads_what_it_wrote_over_pci() {
     let d = Rc::new(RefCell::new(Disk::new()));
     let (common, notify) = (Regs::Common(d.clone()), Regs::Notify(d.clone()));
-    let transport = pci::Transport::new(common, notify, 4, Regs::Config(d.clone()));
+    let transport = pci::Transport::new(common, notify, 8, 4, Regs::Config(d.clone()));
     let blk = VirtioBlk::probe_pci(transport, Mem(d.clone()), RUN, &mut patient);
     writes_and_reads(blk.expect("probe"), &d);
 }

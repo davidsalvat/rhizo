@@ -231,6 +231,10 @@ fn cpu_cap_holds() {
 /// some CPU always runs the cell, and all their time is charged. Meanwhile a
 /// fifth thread's deadlines pass: the CPUs held out of the cell do not look
 /// for work over and over.
+///
+/// Limit: the bound grows with the longest slice seen. Once a busy host
+/// stretches slices past about 75 ms, four CPUs without a cap stay under it
+/// too, and only the other checks say anything.
 fn cpu_cap_holds_a_gang() {
     use crate::prof::{self, Count};
     const PERIOD: u64 = rhizo_sched::fair::PERIOD_NS;

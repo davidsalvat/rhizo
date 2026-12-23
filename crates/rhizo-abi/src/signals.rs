@@ -252,6 +252,7 @@ fn sigprocmask<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
         Some(new) if new != mask => match entry(&mut cell.signals, cx, tid) {
             Ok(t) => {
                 t.mask = new;
+                drop_ignored(cell, cx, tid);
                 0
             }
             Err(e) => e,
@@ -362,13 +363,13 @@ fn post<F, M, T, A: Frames, S: Services>(
     tid: u32,
     info: Info,
 ) -> Result<(), i64> {
-    let ignored = cell
-        .signals
-        .as_deref()
-        .map_or(Action::default(), |s| s.action(sig))
-        .ignores(sig);
-    if ignored && bit(sig) & UNBLOCKABLE == 0 {
-        return Ok(()); // dropped: no record for it
+    let dropped = match cell.signals.as_deref() {
+        Some(s) => s.drops(sig, tid),
+        // No record: no mask, every action the default.
+        None => Action::default().ignores(sig) && bit(sig) & UNBLOCKABLE == 0,
+    };
+    if dropped {
+        return Ok(()); // no record for it
     }
     let rt = signals::realtime(sig);
     if rt && !cx.store(Signals::QUEUED_BYTES) {
@@ -470,6 +471,7 @@ pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: S
 ) -> Delivered {
     let tid = cell.threads.current().tid;
     let mut done = Delivered::Nothing;
+    drop_ignored(cell, cx, tid);
     loop {
         let Some(s) = cell.signals.as_deref_mut() else {
             return done;
@@ -647,6 +649,7 @@ pub(crate) fn rt_sigreturn<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
             Ok(t) => {
                 t.mask = restored.mask;
                 t.stack = stack;
+                drop_ignored(cell, cx, tid);
             }
             Err(_) => return Outcome::Signaled(SIGSEGV),
         }
@@ -895,6 +898,21 @@ pub(crate) fn tgkill<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Service
         },
     };
     sent(cell, cx, arch, result)
+}
+
+/// Drops the ignored signals pending that thread `tid` no longer blocks
+/// (see `Signals::drop_ignored`), the room of real-time ones given back.
+pub(super) fn drop_ignored<F, M, T, A: Frames, S>(
+    cell: &mut Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    tid: u32,
+) {
+    if let Some(s) = cell.signals.as_deref_mut() {
+        let n = s.drop_ignored(tid) as u64;
+        if n != 0 {
+            cx.frames.credit(n * Signals::QUEUED_BYTES);
+        }
+    }
 }
 
 /// A notice from another cell or the host (design D8): `sig` made pending

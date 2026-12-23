@@ -268,6 +268,63 @@ impl Signals {
         Some(old)
     }
 
+    /// The signals whose action is to ignore them, those no block can hold
+    /// excepted.
+    pub fn ignored(&self) -> u64 {
+        (1..=NSIG)
+            .filter(|&sig| self.action(sig).ignores(sig))
+            .fold(0, |set, sig| set | bit(sig))
+            & !UNBLOCKABLE
+    }
+
+    /// Whether `sig`, sent to the cell (`tid` 0) or to thread `tid`, is
+    /// dropped on arrival: ignored, and no block holds it (see
+    /// [`post`](Self::post)).
+    pub fn drops(&self, sig: u8, tid: u32) -> bool {
+        let blocked = if tid == 0 {
+            self.blocked_by_any()
+        } else {
+            self.mask(tid)
+        };
+        self.action(sig).ignores(sig) && bit(sig) & (UNBLOCKABLE | blocked) == 0
+    }
+
+    /// The signals some thread of the cell blocks.
+    fn blocked_by_any(&self) -> u64 {
+        self.threads.iter().fold(0, |set, t| set | t.mask)
+    }
+
+    /// Drops what is pending and ignored that thread `tid` no longer
+    /// blocks: its own, and the cell's that no thread blocks (an ignored
+    /// signal is kept only while a block holds it, as on Linux). Returns
+    /// how many real-time signals it dropped.
+    pub fn drop_ignored(&mut self, tid: u32) -> usize {
+        if self.pending == 0
+            && self.queued.is_empty()
+            && self.threads.iter().all(|t| t.pending == 0)
+        {
+            return 0;
+        }
+        let ignored = self.ignored();
+        let (own, any) = (self.mask(tid), self.blocked_by_any());
+        self.pending &= !(ignored & !any);
+        if let Some(t) = self.threads.iter_mut().find(|t| t.tid == tid) {
+            t.pending &= !(ignored & !own);
+        }
+        let before = self.queued.len();
+        self.queued.retain(|q| {
+            let blocked = if q.tid == 0 {
+                any
+            } else if q.tid == tid {
+                own
+            } else {
+                u64::MAX
+            };
+            bit(q.sig) & ignored & !blocked == 0
+        });
+        before - self.queued.len()
+    }
+
     /// Drops every pending `sig`, of the cell and of its threads.
     fn discard(&mut self, sig: u8) {
         self.pending &= !bit(sig);
@@ -323,11 +380,13 @@ impl Signals {
 
     /// Makes `sig` pending on the cell (`tid` 0) or on thread `tid`, with
     /// `info`. Standard signals coalesce: one already pending stays, with
-    /// the newer information. Ignored signals are dropped. Returns whether
-    /// a signal was added (`Ok(false)`: ignored or coalesced).
+    /// the newer information. Ignored signals are dropped unless blocked,
+    /// as on Linux: by thread `tid`, or for the cell by any of its threads
+    /// (see [`drop_ignored`](Self::drop_ignored)). Returns whether a signal
+    /// was added (`Ok(false)`: ignored or coalesced).
     pub fn post(&mut self, sig: u8, tid: u32, info: Info) -> Result<bool, Full> {
         debug_assert!(valid(sig));
-        if self.action(sig).ignores(sig) && bit(sig) & UNBLOCKABLE == 0 {
+        if self.drops(sig, tid) {
             return Ok(false);
         }
         if realtime(sig) {
@@ -363,8 +422,17 @@ impl Signals {
     /// The lowest signal thread `tid` can take now (pending for it and not
     /// blocked), if any.
     pub fn deliverable(&self, tid: u32) -> Option<u8> {
-        let set = self.pending_for(tid) & !(self.mask(tid) & !UNBLOCKABLE);
-        (set != 0).then(|| set.trailing_zeros() as u8 + 1)
+        let mut set = self.pending_for(tid) & !(self.mask(tid) & !UNBLOCKABLE);
+        // An ignored one pending is one a block held: it waits to be
+        // dropped ([`drop_ignored`](Self::drop_ignored)), and wakes nothing.
+        while set != 0 {
+            let sig = set.trailing_zeros() as u8 + 1;
+            if bit(sig) & UNBLOCKABLE != 0 || !self.action(sig).ignores(sig) {
+                return Some(sig);
+            }
+            set &= set - 1;
+        }
+        None
     }
 
     /// Takes pending `sig` for thread `tid`: its own first, then the
@@ -627,6 +695,54 @@ mod tests {
             },
         );
         assert_eq!(s.pending_for(1), 0, "ignoring drops it");
+    }
+
+    /// A blocked signal is kept although its action ignores it, as on
+    /// Linux, for `sigwait` and its kin to take (a supervisor blocking
+    /// `SIGCHLD`); unblocked while still ignored, it is dropped and is
+    /// never deliverable meanwhile; an action that ignores drops it too.
+    #[test]
+    fn signals_blocked_ignored_ones_are_kept() {
+        let mut s = Signals::new();
+        s.thread_mut(1).mask = bit(SIGCHLD) | bit(SIGRTMIN);
+        assert_eq!(s.post(SIGCHLD, 0, from(1)), Ok(true), "blocked: kept");
+        assert_eq!(s.pending_for(1), bit(SIGCHLD));
+        assert_eq!(s.deliverable(1), None);
+        assert_eq!(s.take(1, SIGCHLD), Some(from(1)), "sigwait takes it");
+        // Directed to a thread, by that thread's mask alone.
+        assert_eq!(
+            s.post(SIGCHLD, 2, from(1)),
+            Ok(false),
+            "thread 2 does not block it"
+        );
+        assert_eq!(s.post(SIGCHLD, 1, from(1)), Ok(true));
+        // Unblocked while ignored: dropped, waking nothing before.
+        s.post(SIGCHLD, 0, from(1)).unwrap();
+        s.thread_mut(1).mask = 0;
+        assert_eq!(s.deliverable(1), None, "ignored: nothing to deliver");
+        assert_eq!(s.drop_ignored(1), 0);
+        assert_eq!(s.pending_for(1), 0, "dropped once unblocked");
+        // A real-time one under SIG_IGN, the same; the count gives its room back.
+        let ignore = Action {
+            handler: SIG_IGN,
+            ..Action::default()
+        };
+        s.set_action(SIGRTMIN, ignore).unwrap();
+        s.thread_mut(1).mask = bit(SIGRTMIN);
+        assert_eq!(s.post(SIGRTMIN, 0, from(1)), Ok(true));
+        s.thread_mut(1).mask = 0;
+        assert_eq!(s.drop_ignored(1), 1);
+        assert!(s.queued.is_empty());
+        // While another thread still blocks a signal of the cell, it stays.
+        s.thread_mut(1).mask = bit(SIGCHLD);
+        s.thread_mut(2).mask = bit(SIGCHLD);
+        s.post(SIGCHLD, 0, from(1)).unwrap();
+        s.thread_mut(1).mask = 0;
+        assert_eq!(s.drop_ignored(1), 0);
+        assert_eq!(s.pending_for(2), bit(SIGCHLD), "thread 2 holds it");
+        // Setting an action that ignores drops it.
+        s.set_action(SIGCHLD, ignore).unwrap();
+        assert_eq!(s.pending_for(2), 0);
     }
 
     #[test]

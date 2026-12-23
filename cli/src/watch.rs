@@ -337,6 +337,31 @@ impl Watches {
         out
     }
 
+    /// The kernel's reply to `id`, or output for it, could not be read: its
+    /// client gets the error in its place, and a watch the kernel accepted
+    /// ends.
+    pub fn unreadable(&mut self, id: u32, error: Error) -> Vec<Out> {
+        let mut out = Vec::new();
+        if let Some(route) = self.routes.get_mut(&id).filter(|r| !r.gone) {
+            let refusal = Message::Failed {
+                ns: 0,
+                error,
+                message: b"unreadable reply".to_vec(),
+            };
+            let bytes = refusal.encode_as(route.version, route.id);
+            out.push(Out::Client(route.client, bytes));
+            route.gone = true;
+        }
+        match self.routes.get(&id) {
+            Some(route) if route.accepted => out.extend(self.unwatch(id)),
+            _ => {
+                let route = self.unwatches.remove(&id).unwrap_or(id);
+                self.drop_route(route);
+            }
+        }
+        out
+    }
+
     /// Output that could not be written ([`Out::Watch`]), its client
     /// gone (and given to [`Watches::gone`] first): a copy is held if
     /// it was the last of its chunk and no live client took one, output

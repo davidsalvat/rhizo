@@ -160,7 +160,9 @@ Commands:
   revoke <grant>             Revoke a grant and everything derived from it
   grants [<id>]              List the grants cell <id> holds or that are on
                              it (default: every grant)
-  attach <id>                Show a cell's output until it ends
+  attach <id>                Show a cell's output until it ends (as `run`:
+                             a reader over 16 MiB behind loses output, and a
+                             line says how much)
   kill <id> [--tree]         End a cell, or forget one that ended (--tree:
                              its whole subtree)
   reparent <id> --to <id|root> [--cpus <set>]

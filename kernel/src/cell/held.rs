@@ -181,6 +181,10 @@ impl Host {
             };
             (net.channels().owned(id), views)
         });
+        let volume = |r: &Handle| matches!(r.kind, HandleKind::Volume { .. });
+        if records.iter().any(volume) {
+            volumes::unpark(origin); // its files hold what they reopened by now
+        }
         if !views.is_empty() {
             self.views_gone(&views);
         }
