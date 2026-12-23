@@ -29,6 +29,18 @@ status identical to a run where it was never parked.
 - **WHEN** a cell waiting in `epoll_wait` on a socket is parked and another cell writes to that socket
 - **THEN** the parked cell wakes and reads the data
 
+#### Scenario: Woken short of memory
+- **WHEN** a parked cell is woken by the host, or sent a signal its handler takes, while memory cannot hold its tables, and memory is given back before it runs
+- **THEN** it runs on as a cell woken or signalled live would: the wake-up or the signal is not lost
+
+#### Scenario: A signal that wakes nothing, short of memory
+- **WHEN** a parked cell whose tables do not fit is sent a signal it blocks and one it ignores
+- **THEN** it stays parked and asleep, the blocked one pending, and wakes at its deadline as it would have
+
+#### Scenario: SIGKILL short of memory
+- **WHEN** a parked cell whose tables do not fit is sent `SIGKILL`
+- **THEN** it ends by it at once
+
 #### Scenario: Suspend of a parked cell
 - **WHEN** a parked cell is suspended and resumed
 - **THEN** it runs on as a cell suspended live would
