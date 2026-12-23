@@ -216,7 +216,9 @@ impl Frames for CopyFrames<'_> {
         KernelFrames.share(phys, size);
     }
 
-    #[inline(always)]
+    /// Out of line, as a call: inlined, the lock and the lookup grew the
+    /// write fault's own code (`cell.track_fault_insns`).
+    #[inline(never)]
     fn is_shared(&self, phys: u64, size: PageSize) -> bool {
         KernelFrames.is_shared(phys, size)
     }
