@@ -24,16 +24,21 @@ part of the policy, and that part is counted whole in the limits above.
   limit comes back, as today.
 - An add that does not fit what is left is refused with `EDQUOT`, as an
   add over the budget is today.
+- A cell that is moved to another parent, or made a root, leaves the time
+  it used so far to be paid where it used it: its limit falls by it, and
+  its new parent reserves and pays only for the rest. Until now the new
+  parent paid for all of it, and the old one for nothing.
 
-**What a user can notice:** an agent that adds and removes modules for a
-long time can now run out of module CPU time, if its policy sets one. The
-operator gives a policy only at `rhizo run`, so nothing renews the budget
-of a live agent (design D4).
+**What a user can notice:** the CPU time limit of a moved cell is what it
+had left, and an agent that adds and removes modules for a long time can
+now run out of module CPU time, if its policy sets one. The operator gives
+a policy only at `rhizo run`, so nothing renews the budget of a live agent
+(design D4).
 
 ## Impact
 
-- Specs: `cell-modules`.
+- Specs: `cell-modules`, `cell-hierarchy`.
 - Code: `crates/rhizo-cap` (`tree.rs`, `tree/budgets.rs`),
-  `kernel/src/cell/tree.rs`.
+  `kernel/src/cell/tree.rs`, `kernel/src/cell/snapshot.rs`.
 - No change to the snapshot format or the control protocol: a saved
   agent's policy says what is left of its budget.
