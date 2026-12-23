@@ -40,12 +40,12 @@ pub fn to_place(snapshot: &mut Snapshot) {
 }
 
 impl Host {
-    /// [`take_cell`](Self::take_cell) for a capture or a copy: `None`, the
-    /// cell running on, if the snapshot format does not hold all of it
-    /// (a volume, task 3.3 of `add-volumes`).
+    /// [`take_cell`](Self::take_cell) for a copy: `None`, the cell running
+    /// on, if it has a volume, which its copies may only read (the next step
+    /// of task 3.3 of `add-volumes`).
     fn take_whole(&mut self, id: u32) -> Option<(Box<Live>, Option<u64>)> {
         let (live, wake) = self.take_cell(id)?;
-        if rhizo_snapshot::can_capture(&live.cell, &live.fs) {
+        if !live.fs.on_disk() {
             return Some((live, wake));
         }
         self.requeue(live, wake);
@@ -59,9 +59,9 @@ impl Host {
         // The snapshot lives in the kernel heap, and pages still pending from
         // a lazy resume need frames first: refuse what would not fit
         // (design D2 of `add-memory-accounting`); the cell keeps running.
-        let (mut live, wake) = self.take_whole(id)?;
-        // A cell handle's descriptor opened with `O_PATH` has no record
-        // before format version 20 (task 4.1 of `add-signals`): refused,
+        let (mut live, wake) = self.take_cell(id)?;
+        // A cell handle's descriptor opened with `O_PATH` has no record yet
+        // (task 4.1 of `add-signals`): refused,
         // never dropped; the cell keeps running.
         if live.fs.holds_handle_fds() {
             self.requeue(live, wake);
@@ -103,6 +103,11 @@ impl Host {
         if let Some(lazy) = live.demand.lazy.as_mut()
             && !lazy.finish(&pt, &live.frames)
         {
+            self.requeue(live, wake);
+            return None;
+        }
+        let on_disk = live.fs.on_disk();
+        if on_disk && !volumes::may_park(&live) {
             self.requeue(live, wake);
             return None;
         }
@@ -157,6 +162,9 @@ impl Host {
         self.record_tree(&mut snapshot, id);
         cpu::record(&mut snapshot, live.cell.cpu);
         self.pause_deadline(id);
+        if on_disk {
+            volumes::park(id, &mut live.fs);
+        }
         // Files never changed: its resume shares them again without
         // comparing their bytes.
         if files.shares_with(&no_files()) {
@@ -269,11 +277,7 @@ impl Host {
                 .map(|p| p.size.bytes())
                 .sum::<u64>();
             // A suspended cell's reservation, set aside, is its own.
-            let aside = self
-                .held_aside
-                .iter()
-                .find(|&&(c, _)| c == origin)
-                .map_or(0, |&(_, frames)| frames * FRAME_SIZE);
+            let aside = self.aside(origin) * FRAME_SIZE;
             if !cells_may_take(bytes.saturating_sub(aside)) {
                 return Err(snapshot);
             }
@@ -324,6 +328,9 @@ impl Host {
             space::destroy(pt, &mut DirectMap, &mut KernelFrames);
             return Err(lazy.into_snapshot());
         }
+        if back {
+            self.release_aside(origin); // its meter sets it aside from now on
+        }
         // Restored once and dropped: the frames it alone holds come back
         // as they were (design D3 of `incremental-suspend`).
         lazy.snapshot_mut().give_back();
@@ -361,6 +368,7 @@ impl Host {
         // design D11): plain directories, holding the files of a volume it
         // owned.
         if live.fs.has_detached() {
+            live.wait_again();
             live.fs.forget_detached();
         }
         live.demand.lazy = (lazy.left > 0).then_some(lazy);
@@ -754,13 +762,14 @@ impl Host {
         // Frames it alone holds are no domain's but its own (design D6 of
         // `incremental-suspend`): kept, not copied.
         let mut public = self.public_frames();
-        let mut keep = |phys| !KernelFrames.is_shared(phys) || public(phys);
+        let mut keep = |phys, size| !KernelFrames.is_shared(phys, size) || public(phys);
         let copied: u64 = (0..snapshot.pages())
             .map(|i| snapshot.page(i))
-            .filter(|p| matches!(p.data, Data::Frame(phys) if !keep(phys)))
+            .filter(|p| matches!(p.data, Data::Frame(phys) if !keep(phys, p.size)))
             .map(|p| p.size.bytes())
             .sum();
-        if !cells_may_take(copied) {
+        let aside = self.aside(snapshot.origin()) * FRAME_SIZE;
+        if !cells_may_take(copied.saturating_sub(aside)) {
             self.leave_restored(cell, snapshot.origin());
             return false;
         }

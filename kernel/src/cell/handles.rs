@@ -519,6 +519,20 @@ impl Host {
         self.with_handles(|_, _, grants| grants.iter().map(|(g, x)| (g, x.clone())).collect())
     }
 
+    /// Every grant from the one numbered `from` on.
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn grants_from(&mut self, from: u32, mut each: impl FnMut(u32, &rhizo_cap::Grant)) {
+        if HANDLES.load(Ordering::Relaxed) {
+            self.with_handles(|_, _, grants| {
+                let from = grants.iter().skip_while(|(g, _)| *g < from);
+                from.for_each(|(g, x)| each(g, x));
+            });
+        }
+    }
+
     /// Whether `by` controls cell `id` (design D2): the host, an ancestor,
     /// or a cell holding a handle with the control right on it.
     pub(super) fn controls(&self, by: Actor, id: u32) -> bool {

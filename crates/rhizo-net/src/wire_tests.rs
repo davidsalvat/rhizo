@@ -476,6 +476,58 @@ fn a_port_nobody_listens_on_refuses() {
     );
 }
 
+/// Once a refusal was reported, by `connect` or `SO_ERROR`, the socket
+/// connects again, outside or in the cell.
+#[test]
+fn a_refused_socket_connects_again() {
+    let mut w = World::new();
+    let out = |port| Addr::Inet { ip: PEER, port };
+    let l = w.net.socket(Family::Inet, Type::Stream).unwrap();
+    let inside = Addr::Inet {
+        ip: LOOPBACK,
+        port: 7,
+    };
+    w.net.bind(l, &inside).unwrap();
+    w.net.listen(l, 1).unwrap();
+    for (told_by_connect, to) in [(true, out(80)), (false, out(80)), (true, inside.clone())] {
+        let s = w.connect(81);
+        if told_by_connect {
+            assert_eq!(w.net.connect(s, &to), Err(Error::ConnRefused));
+        } else {
+            assert_eq!(w.net.take_error(s), Ok(Some(Error::ConnRefused)));
+        }
+        let first = w.net.connect(s, &to);
+        if to != inside {
+            assert_eq!(first, Err(Error::InProgress));
+            w.run(20);
+            assert_eq!(w.net.connect(s, &to), Ok(()));
+            assert_eq!(w.net.send(s, b"hello", None), Ok(5));
+            w.run(20);
+            assert_eq!(drain(&mut w.net, s), Ok(b"hello".to_vec()));
+        } else {
+            assert_eq!(first, Ok(()));
+            let c = w.net.accept(l).unwrap();
+            assert!(matches!(
+                w.net.peer_addr(c),
+                Ok(Addr::Inet { ip: LOOPBACK, .. })
+            ));
+        }
+        w.net.release(s);
+        w.run(20);
+    }
+    // The address the program bound stays; one the connection gave goes.
+    for ip in [ME, ANY] {
+        let s = w.net.socket(Family::Inet, Type::Stream).unwrap();
+        let bound = Addr::Inet { ip, port: 4000 };
+        w.net.bind(s, &bound).unwrap();
+        assert_eq!(w.net.connect(s, &out(81)), Err(Error::InProgress));
+        w.run(20);
+        assert_eq!(w.net.connect(s, &out(81)), Err(Error::ConnRefused));
+        assert_eq!(w.net.local_addr(s), Ok(Some(bound)));
+        w.net.release(s);
+    }
+}
+
 #[test]
 fn without_an_address_the_outside_is_unreachable() {
     let mut net = Net::new();
@@ -1102,6 +1154,37 @@ fn egress_drops_datagrams_from_strangers() {
     assert_eq!(got.last().map(Vec::as_slice), Some(&b"now"[..]));
 }
 
+/// A connected UDP socket takes datagrams from its peer only, from the card
+/// as over loopback.
+#[test]
+fn a_connected_udp_socket_takes_only_its_peer_from_the_card() {
+    let mut w = World::new();
+    w.net.set_egress(2, Egress::Full);
+    let u = w.socket_in(2, Type::Dgram);
+    w.net.enter(Ports::new(2));
+    assert_eq!(w.net.connect(u, &peer_at(53)), Ok(()));
+    assert_eq!(w.net.send(u, b"query", None), Ok(5));
+    w.net.leave();
+    let card = w.net.card_of(u);
+    w.run(20);
+    w.peer.send_from(54, ME, card, b"evil");
+    w.run(20);
+    let mut got = Vec::new();
+    let mut take = |net: &mut Net| {
+        net.recv(u, 100, false, &mut |d| {
+            got.push(d.to_vec());
+            true
+        })
+        .map(|r| r.from)
+    };
+    assert_eq!(take(&mut w.net), Ok(Some(peer_at(53))));
+    assert_eq!(take(&mut w.net), Err(Error::Again));
+    w.peer.send_from(55, ME, card, b"evil");
+    w.run(20);
+    assert_eq!(w.net.poll(u) & IN, 0, "dropped as it came");
+    assert_eq!(got, [b"query".to_vec()]);
+}
+
 /// The deny floor (design D7, spec "Host services behind the gateway"): the
 /// card's gateway, the host, is out of reach even of `Full`, except the
 /// exact endpoints carved out of it; the floor's own rules hold too, and a
@@ -1235,4 +1318,210 @@ fn index_rules_reach_builders_only() {
     assert_eq!(drain(&mut w.net, open), Err(Error::ConnReset), "resumed");
     let max = rhizo_cap::limits::FLOOR_MAX;
     assert_eq!(w.net.set_index(&vec![proxy; max + 1]), Err(Error::Invalid));
+}
+
+/// Change `keep-datagram-peer`: the peer in a snapshot's record gives no
+/// right to it. What is sent there after the resume passes the policy in
+/// force then, whether the record is the cell's own or forged.
+#[test]
+fn a_resumed_peer_is_under_the_policy_of_now() {
+    let mut w = World::new();
+    w.net.set_egress(2, Egress::Full);
+    let u = w.socket_in(2, Type::Dgram);
+    w.net.enter(Ports::new(2));
+    assert_eq!(w.net.connect(u, &peer_at(53)), Ok(()));
+    let record = w.net.export(u).unwrap();
+    w.net.release(u);
+    let sent = |w: &mut World| {
+        let (h, _) = w.net.import(&record, 2).unwrap();
+        assert_eq!(w.net.peer_addr(h), Ok(peer_at(53)));
+        let sent = w.net.send(h, b"query", None);
+        w.run(20);
+        let got = w.net.recv(h, 9, false, &mut |_| true).map(|r| r.from);
+        w.net.release(h);
+        (sent, got)
+    };
+    assert_eq!(sent(&mut w), (Ok(5), Ok(Some(peer_at(53)))));
+    let other = Rule::new(Proto::Udp, PEER, 32, 54, 54).unwrap();
+    w.net.set_egress(2, Egress::rules(&[other]).unwrap());
+    assert_eq!(sent(&mut w), (Err(Error::Access), Err(Error::Again)));
+    w.net.leave();
+}
+
+/// Change `keep-datagram-peer`: a socket whose connection was refused is as
+/// good after a resume, in this boot or another, or in a copy, as it was:
+/// the refusal is told once, if it was not yet, and it connects again.
+#[test]
+fn a_refused_socket_connects_again_after_a_resume() {
+    for (told, noticed) in [(false, false), (false, true), (true, true)] {
+        for way in ["resume", "another boot", "fork"] {
+            let case = format!("told {told}, noticed {noticed}, {way}");
+            let mut w = World::new();
+            let s = w.net.socket(Family::Inet, Type::Stream).unwrap();
+            let bound = Addr::Inet {
+                ip: ANY,
+                port: 4000,
+            };
+            w.net.bind(s, &bound).unwrap();
+            assert_eq!(w.net.connect(s, &peer_at(81)), Err(Error::InProgress));
+            w.run(20);
+            if noticed {
+                assert_eq!(w.net.shutdown(s, Shutdown::Read), Err(Error::NotConn));
+            }
+            if told {
+                assert_eq!(w.net.take_error(s), Ok(Some(Error::ConnRefused)));
+            }
+            let again = if way == "fork" {
+                w.net.fork(s, 5).unwrap()
+            } else {
+                let mut bytes = Vec::new();
+                encode_records(&[w.net.export(s).unwrap()], &mut bytes);
+                let mut record = decode_records(&bytes).unwrap().remove(0);
+                w.net.release(s);
+                if way == "another boot" {
+                    w.net.unpark(&record);
+                    record.parked = None;
+                }
+                w.net.import(&record, 0).unwrap().0
+            };
+            let error = (!told).then_some(Error::ConnRefused);
+            assert_eq!(w.net.take_error(again), Ok(error), "{case}");
+            if way == "fork" {
+                w.net.set_egress(5, Egress::Full);
+            }
+            let started = Err(Error::InProgress);
+            assert_eq!(w.net.connect(again, &peer_at(80)), started, "{case}");
+            let port = match w.net.local_addr(again) {
+                Ok(Some(Addr::Inet { port, .. })) => port,
+                _ => 0,
+            };
+            assert_eq!(port, 4000, "{case}");
+            w.run(20);
+            assert_eq!(w.net.connect(again, &peer_at(80)), Ok(()), "{case}");
+        }
+    }
+}
+
+/// Change `keep-datagram-peer`: a datagram socket whose address is not
+/// there after a resume (another card address), or is taken in the network
+/// of a copy, comes back open without one, and can be saved again.
+#[test]
+fn a_datagram_socket_that_loses_its_address_stays_open() {
+    let saved = |net: &mut Net, h| {
+        let mut bytes = Vec::new();
+        encode_records(&[net.export(h).unwrap()], &mut bytes);
+        decode_records(&bytes).map(|mut r| r.remove(0))
+    };
+    let mut w = World::new();
+    let mut elsewhere = Net::new();
+    let bound = Addr::Inet { ip: ME, port: 4000 };
+    for peer in [None, Some(peer_at(53))] {
+        let u = w.net.socket(Family::Inet, Type::Dgram).unwrap();
+        w.net.bind(u, &bound).unwrap();
+        if let Some(peer) = &peer {
+            w.net.connect(u, peer).unwrap();
+        }
+        let record = saved(&mut w.net, u).unwrap();
+        let (moved, _) = elsewhere.import(&record, 0).unwrap();
+        w.net.enter(Ports::new(5));
+        let taker = w.socket_in(5, Type::Dgram);
+        w.net.bind(taker, &bound).unwrap();
+        let copy = w.net.fork(u, 5).unwrap();
+        for (net, h) in [(&mut elsewhere, moved), (&mut w.net, copy)] {
+            assert_eq!(saved(net, h).as_ref().map(|r| &r.local), Ok(&None));
+            assert_eq!(net.local_addr(h), Ok(None), "{peer:?}");
+            assert_eq!(net.peer_addr(h).ok(), peer, "{peer:?}");
+            assert_eq!(net.poll(h) & (events::ERR | events::HUP), 0, "{peer:?}");
+            assert_eq!(net.take_error(h), Ok(None), "{peer:?}");
+        }
+        w.net.leave();
+        for h in [u, taker, copy] {
+            w.net.release(h);
+        }
+    }
+}
+
+/// A snapshot whose records are refused loses the whole cell: whatever a
+/// socket went through, what is saved of it is read back.
+#[test]
+fn every_state_of_a_socket_is_saved_readably() {
+    let mut w = World::new();
+    let (dgram, stream) = (Type::Dgram, Type::Stream);
+    let mut all = vec![];
+    for (family, ty) in [
+        (Family::Inet, stream),
+        (Family::Inet, dgram),
+        (Family::Unix, stream),
+    ] {
+        let name = |k: u16| match family {
+            Family::Inet => inet_at(k),
+            Family::Unix => Addr::Unix {
+                name: u64::from(k),
+                path: b"/s".to_vec(),
+            },
+        };
+        let base = if ty == dgram { 6000 } else { 5000 };
+        all.push(("open", w.net.socket(family, ty).unwrap()));
+        let bound = w.net.socket(family, ty).unwrap();
+        w.net.bind(bound, &name(base)).unwrap();
+        all.push(("bound", bound));
+        let client = w.net.socket(family, ty).unwrap();
+        if family == Family::Inet {
+            let outside = w.net.socket(family, ty).unwrap();
+            let here = Addr::Inet { ip: ME, port: base };
+            w.net.bind(outside, &here).unwrap();
+            all.push(("bound to the card", outside));
+        }
+        if ty == stream {
+            let l = w.net.socket(family, ty).unwrap();
+            w.net.bind(l, &name(base + 1)).unwrap();
+            w.net.listen(l, 4).unwrap();
+            let lost = w.net.socket(family, ty).unwrap();
+            w.net.connect(lost, &name(base + 1)).unwrap();
+            let end = w.net.accept(l).unwrap();
+            w.net.send(lost, b"unread", None).unwrap();
+            w.net.release(end);
+            all.push(("reset", lost));
+            all.push(("listening", l));
+        }
+        w.net.connect(client, &name(base + 1)).unwrap();
+        all.push(("connected", client));
+    }
+    for (what, port, told) in [
+        ("connected outside", 80, false),
+        ("refused", 81, false),
+        ("refused and told", 81, true),
+    ] {
+        let s = w.net.socket(Family::Inet, stream).unwrap();
+        assert_eq!(w.net.connect(s, &peer_at(port)), Err(Error::InProgress));
+        w.run(20);
+        if told {
+            assert_eq!(w.net.take_error(s), Ok(Some(Error::ConnRefused)));
+        }
+        all.push((what, s));
+    }
+    let last = w.net.socket(Family::Inet, stream).unwrap();
+    assert_eq!(w.net.connect(last, &peer_at(80)), Err(Error::InProgress));
+    all.push(("connecting", last));
+    all.push(("inbox", w.net.inbox(1).unwrap()));
+    for (what, h) in all {
+        let kind = w.net.kind(h).unwrap();
+        let record = w.net.export(h).unwrap();
+        // Read as it is in this boot; and again after another boot made
+        // of it what it could.
+        let mut later = Net::new();
+        let (back, _) = later.import(&record, 0).unwrap();
+        for r in [record, later.export(back).unwrap()] {
+            let mut bytes = Vec::new();
+            encode_records(core::slice::from_ref(&r), &mut bytes);
+            assert_eq!(decode_records(&bytes), Ok(vec![r]), "{what} {kind:?}");
+        }
+    }
+}
+
+fn inet_at(port: u16) -> Addr {
+    Addr::Inet {
+        ip: [127, 0, 0, 1],
+        port,
+    }
 }

@@ -6,7 +6,7 @@ use rhizo_control::cell::{Modules, allow};
 use rhizo_control::{
     Budgets, CellInfo, Egress, Limits, NetBudget, OnDeadline, OnParentEnd, Placement, Proto, Rule,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// An egress policy as given: `none`, `full`, `model` (the model endpoint
 /// as the guest reaches it, from `--llm`), or rules `PROTO:CIDR:PORTS`
@@ -498,9 +498,9 @@ pub fn show_modules(m: &Modules, delegated: bool) -> String {
         .entries
         .iter()
         .map(|e| {
-            let mut out = String::from_utf8_lossy(&e.module).into_owned();
+            let mut out = crate::shown(&e.module);
             if !e.version.is_empty() {
-                out += &format!(" {}", String::from_utf8_lossy(&e.version));
+                out += &format!(" {}", crate::shown(&e.version));
             }
             for (bit, mark) in [
                 (allow::ASK, "ask"),
@@ -555,15 +555,24 @@ pub fn tree_rows(cells: &[CellInfo], state: impl Fn(&CellInfo) -> String) -> Vec
         "{:<10} {:<22} {:<10} {:<10} {:<24} LIMITS",
         "ID", "STATE", "IMAGE", "LABEL", "EGRESS"
     )];
-    let mut stack: Vec<(&CellInfo, usize)> = roots.iter().rev().map(|&c| (c, 0)).collect();
-    while let Some((c, depth)) = stack.pop() {
+    // Each once: a list read in parts may have two cells that name each
+    // other as parents, which no root leads to.
+    let mut shown = HashSet::new();
+    let rest = cells.iter().filter(|c| c.tree.is_some());
+    let tops = roots.into_iter().chain(rest);
+    let mut tops = tops.map(|c| (c, 0));
+    let mut stack: Vec<(&CellInfo, usize)> = Vec::new();
+    while let Some((c, depth)) = stack.pop().or_else(|| tops.next()) {
+        if !shown.insert(c.id) {
+            continue;
+        }
         let t = c.tree.as_ref().expect("in the tree");
         let id = format!("{}{}", "  ".repeat(depth), c.id);
         rows.push(format!(
             "{id:<10} {:<22} {:<10} {:<10} {:<24} {}",
             state(c),
-            String::from_utf8_lossy(&c.image),
-            String::from_utf8_lossy(&t.label),
+            crate::shown(&c.image),
+            crate::shown(&t.label),
             show_egress(&t.egress),
             show_limits(&t.limits)
         ));
@@ -583,7 +592,7 @@ pub fn tree_rows(cells: &[CellInfo], state: impl Fn(&CellInfo) -> String) -> Vec
             "{:<10} {:<22} {}",
             c.id,
             state(c),
-            String::from_utf8_lossy(&c.image)
+            crate::shown(&c.image)
         ));
     }
     rows
@@ -827,6 +836,55 @@ mod tests {
             "{rows:?}"
         );
         assert_eq!(ids.len(), 5);
+    }
+
+    /// Cells a list read in parts shows as each other's parents, moved
+    /// between two parts, and one whose parent is gone are each shown, once.
+    #[test]
+    fn ps_tree_shows_each_cell_once() {
+        let cell = |id, parent| CellInfo {
+            id,
+            image: b"idle".to_vec(),
+            state: State::Running,
+            tree: Some(TreeInfo {
+                parent,
+                root: 1,
+                label: Vec::new(),
+                limits: Limits::NONE,
+                egress: Egress::None,
+                module: false,
+                modules: None,
+            }),
+        };
+        let cells = [cell(1, 0), cell(2, 3), cell(3, 2), cell(5, 99)];
+        let rows = tree_rows(&cells, |_| "running".into());
+        let first = |r: &String| r.split_whitespace().next().map(String::from);
+        let ids: Vec<_> = rows[1..].iter().filter_map(first).collect();
+        assert_eq!(ids, ["1", "5", "2", "3"], "{rows:?}");
+    }
+
+    /// A label cannot end its row and forge the next one.
+    #[test]
+    fn a_label_stays_in_its_row() {
+        let cell = CellInfo {
+            id: 1,
+            image: b"idle".to_vec(),
+            state: State::Running,
+            tree: Some(TreeInfo {
+                parent: 0,
+                root: 1,
+                label: b"a\r\n7 \x1b[8m\xe2\x80\xae".to_vec(),
+                limits: Limits::NONE,
+                egress: Egress::None,
+                module: false,
+                modules: None,
+            }),
+        };
+        let rows = tree_rows(&[cell], |_| "running".into());
+        assert!(
+            rows[1].contains(r"a\u{d}\u{a}7 \u{1b}[8m\u{202e}"),
+            "{rows:?}"
+        );
     }
 
     /// Spec `cell-modules`, "Delegation is visible": a module holding a

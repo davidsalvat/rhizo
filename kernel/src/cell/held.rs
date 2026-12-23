@@ -181,6 +181,10 @@ impl Host {
             };
             (net.channels().owned(id), views)
         });
+        let volume = |r: &Handle| matches!(r.kind, HandleKind::Volume { .. });
+        if records.iter().any(volume) {
+            volumes::unpark(origin); // its files hold what they reopened by now
+        }
         if !views.is_empty() {
             self.views_gone(&views);
         }
@@ -294,6 +298,7 @@ impl Host {
                         net.drop_channel(ch);
                         continue;
                     };
+                    let (first, mut fits) = (replaced.len(), true);
                     for (i, &h) in sockets.iter().enumerate() {
                         let Some((end, g, rights)) = net.endpoint_of(h) else {
                             continue;
@@ -302,8 +307,19 @@ impl Host {
                             continue;
                         };
                         let to = if end & 1 == 0 { a } else { b };
-                        if let Ok(s) = net.endpoint(to, new, rights) {
-                            replaced.push((i, s));
+                        match net.endpoint(to, new, rights) {
+                            Ok(s) => replaced.push((i, s)),
+                            Err(_) => fits = false,
+                        }
+                    }
+                    // No room for one of its sockets: none of the channel.
+                    if !fits {
+                        for (_, new) in pairs {
+                            let _ = grants
+                                .revoke(tree, Actor::Host, new, &mut |id, _| net.grant_gone(id));
+                        }
+                        for (_, s) in replaced.drain(first..) {
+                            net.release(s);
                         }
                     }
                     // An end no socket took closes now.

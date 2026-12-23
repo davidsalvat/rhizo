@@ -3,20 +3,23 @@
 //! messages queued on the endpoints of the channels a snapshot (or a
 //! bundle of a subtree) keeps whole. Version 13 adds views (D11), version
 //! 15 the cell's model sessions (design D10 of `add-accelerators`),
-//! version 17 the messages waiting on them.
+//! version 17 the messages waiting on them, version 20 volumes on disk
+//! (design D8 of `add-volumes`).
 //!
 //! ```text
 //! handles  count u32, then per handle: kind u8 (0 cell, 1 channel
-//!          endpoint, 2 view), rights u16, label length u8, socket u32 (an
+//!          endpoint, 2 view, 3 volume on disk (version 20)), rights u16, label length u8, socket u32 (an
 //!          endpoint: the index of the socket record its descriptor or
-//!          entry holds; a view: the index of its live mount point among
+//!          entry holds; a view or a volume: the index of its live mount point among
 //!          those of the files section, in the order of their inodes; a
 //!          cell handle: u32::MAX), link u32 (an endpoint of a channel kept
 //!          whole: channel << 1 | side, channels numbered from 0 in the
 //!          snapshot or its bundle; u32::MAX: none), boot u64 and key u64
-//!          (a cell handle or a view: where the kernel that took the
-//!          snapshot finds it again; 0 and 0 otherwise), label bytes
-//!                                                (28 bytes and the label)
+//!          (a cell handle, a view or a volume: where the kernel that took
+//!          the snapshot finds it again; 0 and 0 otherwise), label bytes
+//!                                                (28 bytes and the label),
+//!          and for a volume its identity [16] and commit u64 (the one that
+//!          holds every change made to it when the snapshot was taken)
 //! messages count u32, then per message, oldest first on each endpoint:
 //!          link u32 (the endpoint it waits on), length u32, bytes
 //! sessions (version 15, only when there is one) count u32, then per model
@@ -54,12 +57,15 @@ use rhizo_cap::limits::{
     QUEUE_MESSAGES_MAX,
 };
 use rhizo_cap::{Label, Object, Rights};
+use rhizo_fs::store::format::Id;
 use rhizo_net::{Family, Record, Type};
 
 /// No socket record, no link.
 const NONE: u32 = u32::MAX;
 /// Bytes of a record before its label.
 const RECORD: usize = 28;
+/// Bytes of a volume's record after its label.
+const VOLUME: usize = 24;
 /// Bytes of a session record before its label, tokens and KV pages.
 const SESSION: usize = 57;
 /// Bytes of a waiting message before its bytes: session, way, length.
@@ -74,6 +80,10 @@ pub enum Kind {
     Endpoint,
     /// A live view, mounted in the cell's files (version 13).
     View,
+    /// A view of a volume on disk (version 20): its identity, and the
+    /// commit that holds every change made to it when the snapshot was
+    /// taken.
+    Volume { id: Id, commit: u64 },
 }
 
 impl Kind {
@@ -82,7 +92,18 @@ impl Kind {
         match self {
             Kind::Cell => Object::Cell(0).rights(),
             Kind::Endpoint => Object::Endpoint(0).rights(),
-            Kind::View => Object::View(0).rights(),
+            Kind::View | Kind::Volume { .. } => Object::View(0).rights(),
+        }
+    }
+    /// Whether it is on a live view, of files in memory or of a volume.
+    pub fn is_view(self) -> bool {
+        matches!(self, Kind::View | Kind::Volume { .. })
+    }
+    /// Bytes its record has after the label.
+    fn tail(self) -> usize {
+        match self {
+            Kind::Volume { .. } => VOLUME,
+            _ => 0,
         }
     }
 }
@@ -172,7 +193,7 @@ pub(crate) fn encode(h: &Handles, out: &mut Vec<u8>) {
     let len = 8
         + h.handles
             .iter()
-            .map(|x| RECORD + x.label.as_bytes().len())
+            .map(|x| RECORD + x.label.as_bytes().len() + x.kind.tail())
             .sum::<usize>()
         + h.messages.iter().map(|m| 8 + m.1.len()).sum::<usize>()
         + if h.sessions.is_empty() {
@@ -205,6 +226,7 @@ pub(crate) fn encode(h: &Handles, out: &mut Vec<u8>) {
             Kind::Cell => 0,
             Kind::Endpoint => 1,
             Kind::View => 2,
+            Kind::Volume { .. } => 3,
         });
         out.extend_from_slice(&x.rights.bits().to_le_bytes());
         // At most LABEL_MAX bytes.
@@ -215,6 +237,10 @@ pub(crate) fn encode(h: &Handles, out: &mut Vec<u8>) {
         out.extend_from_slice(&boot.to_le_bytes());
         out.extend_from_slice(&key.to_le_bytes());
         out.extend_from_slice(label);
+        if let Kind::Volume { id, commit } = x.kind {
+            out.extend_from_slice(&id);
+            out.extend_from_slice(&commit.to_le_bytes());
+        }
     }
     out.extend_from_slice(&(h.messages.len() as u32).to_le_bytes());
     for (link, bytes) in &h.messages {
@@ -317,8 +343,9 @@ pub(crate) fn decode_room(b: &[u8]) -> u64 {
         }
         room += handles * HANDLE_ROOM;
         for _ in 0..handles {
-            let label = r.take(RECORD)?[3] as usize;
-            r.take(label)?;
+            let record = r.take(RECORD)?;
+            let volume = if record[0] == 3 { VOLUME } else { 0 };
+            r.take(record[3] as usize + volume)?;
         }
         let n = r.u32()? as usize;
         if n > r.0.len() / 8 || n > handles * QUEUE_MESSAGES_MAX as usize {
@@ -357,7 +384,7 @@ pub(crate) fn decode_room(b: &[u8]) -> u64 {
 /// a label or with a socket, link or no key, an endpoint whose socket
 /// record is missing, of another type or named twice, or with a key, a
 /// view whose mount point is missing or named twice, or with a link or no
-/// key; more records than a cell holds; a message on an endpoint no
+/// key, or of a volume without a label; more records than a cell holds; a message on an endpoint no
 /// record names, past a message's or a queue's bounds; a session count of
 /// 0 (no session is written as none) or past a cell's descriptors, a
 /// session whose label is empty or too long, whose socket record is
@@ -382,10 +409,14 @@ pub(crate) fn decode(
     let mut named = alloc::vec![false; sockets.len()];
     let mut mounted: Vec<u32> = Vec::new();
     for _ in 0..count {
-        let kind = match r.u8()? {
+        let mut kind = match r.u8()? {
             0 => Kind::Cell,
             1 => Kind::Endpoint,
             2 => Kind::View,
+            3 => Kind::Volume {
+                id: Id::default(),
+                commit: 0,
+            },
             _ => return None,
         };
         let rights = Rights::from_bits(r.u16()?);
@@ -393,6 +424,10 @@ pub(crate) fn decode(
         let (socket, link) = (r.u32()?, r.u32()?);
         let (boot, key) = (r.u64()?, r.u64()?);
         let label = Label::new(r.take(label_len)?).ok()?;
+        if let Kind::Volume { id, commit } = &mut kind {
+            *id = r.take(id.len())?.try_into().ok()?;
+            *commit = r.u64()?;
+        }
         if label_len > LABEL_MAX || !kind.rights().contains(rights) {
             return None;
         }
@@ -404,10 +439,11 @@ pub(crate) fn decode(
                 let first = !core::mem::replace(named.get_mut(socket as usize)?, true);
                 first && (record.family, record.ty) == (Family::Unix, Type::SeqPacket) && !parked
             }
-            Kind::View => {
+            Kind::View | Kind::Volume { .. } => {
                 let first = (socket as usize) < mounts && !mounted.contains(&socket);
                 mounted.push(socket);
-                first && link == NONE && parked
+                let named = kind == Kind::View || label_len > 0;
+                first && link == NONE && parked && named
             }
         };
         if !ok {

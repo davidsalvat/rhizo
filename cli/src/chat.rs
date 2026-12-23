@@ -395,7 +395,7 @@ impl<'a> Session<'a> {
 
     /// The state of cell `id`, as the kernel lists it.
     fn state(&mut self, id: u32) -> Result<State, String> {
-        let reply = self.client.call(&Request::List)?;
+        let reply = self.client.list(&Request::List)?;
         let Body::List(cells) = reply.body else {
             return Err(format!("unexpected reply {:?}", reply.body));
         };
@@ -578,7 +578,7 @@ impl<'a> Session<'a> {
     }
 
     fn list(&mut self) -> Result<Option<String>, String> {
-        let reply = self.client.call(&Request::List)?;
+        let reply = self.client.list(&Request::List)?;
         let Body::List(cells) = &reply.body else {
             return Err(format!("unexpected reply {:?}", reply.body));
         };

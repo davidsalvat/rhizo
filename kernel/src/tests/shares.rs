@@ -20,6 +20,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cpu_time_children_used_is_spent, 25),
     ktest_case!(cpu_time_used_elsewhere_is_not_the_parents, 25),
     ktest_case!(exclusive_sets_hold, 25),
+    ktest_case!(idle_cpus_outside_a_set_wait, 25),
+    ktest_case!(deadlines_in_a_set_are_met, 25),
     ktest_case!(reparented_root_takes_its_set, 25),
     ktest_case!(cells_kept_stay_within_the_cap, 25),
     ktest_case!(promoted_copies_weigh_no_more, 25),
@@ -231,6 +233,10 @@ fn cpu_cap_holds() {
 /// some CPU always runs the cell, and all their time is charged. Meanwhile a
 /// fifth thread's deadlines pass: the CPUs held out of the cell do not look
 /// for work over and over.
+///
+/// Limit: the bound grows with the longest slice seen. Once a busy host
+/// stretches slices past about 75 ms, four CPUs without a cap stay under it
+/// too, and only the other checks say anything.
 fn cpu_cap_holds_a_gang() {
     use crate::prof::{self, Count};
     const PERIOD: u64 = rhizo_sched::fair::PERIOD_NS;
@@ -523,6 +529,80 @@ fn exclusive_sets_hold() {
     assert_eq!(used(&mine), set, "the domain ran on each of its CPUs");
     assert_eq!(used(&theirs), shared, "the shared CPUs served the others");
     assert!(host.tree().is_empty());
+}
+
+/// Spec `isolation`, "Exclusive CPU sets per domain" (design D17): a cell
+/// keeps both CPUs of its set busy with four threads, while a fifth
+/// sleeps a millisecond at a time. The CPUs outside the set, idle, may not
+/// run it, so its deadlines, which often pass before a CPU of the set
+/// looks, do not make them look for work over and over. At most five looks
+/// for each millisecond, that is for each deadline: each of the two CPUs
+/// once when woken for it and once when its timer fires, and one to spare.
+fn idle_cpus_outside_a_set_wait() {
+    use crate::prof::{self, Count};
+    if crate::smp::count() < 4 {
+        return;
+    }
+    let mut host = Host::new();
+    let gang = spawn(&mut host, "threads", &[b"gang", b"0"]);
+    let spec = Spec {
+        cpus: 0b1100,
+        ..Spec::default()
+    };
+    host.place(gang, HOST, spec, 0).expect("its set");
+    let (looks, t0) = (prof::get(Count::IdleLooks), now_ns());
+    host.run_until(t0 + 1_000_000_000, |_| false);
+    let (looks, elapsed) = (prof::get(Count::IdleLooks) - looks, now_ns() - t0);
+    let most = elapsed / 1_000_000 * 5;
+    assert!(looks <= most, "{looks} looks for work (at most {most})");
+    assert!(host.kill(gang));
+}
+
+/// The median lateness, in nanoseconds, of a thread that sleeps a
+/// millisecond at a time while another of its cell spins: the better of
+/// two runs, with CPUs 2 and 3 as the cell's exclusive `set` or none, and
+/// with a cell `outside` it that sleeps as often or none.
+fn lateness(set: bool, outside: bool) -> u64 {
+    let run = |_| {
+        let mut host = Host::new();
+        let other = outside.then(|| spawn(&mut host, "threads", &[b"nap"]));
+        let id = spawn(&mut host, "threads", &[b"late"]);
+        if set {
+            let spec = Spec {
+                cpus: 0b1100,
+                ..Spec::default()
+            };
+            host.place(id, HOST, spec, 0).expect("its set");
+        }
+        host.run(|h| h.finished(id).is_some());
+        let (ending, output) = ended(&host, id);
+        assert_eq!(ending, Ending::Exit(0), "{output}");
+        assert!(other.is_none_or(|other| host.kill(other)));
+        let late = output.trim().strip_prefix("late_ns=");
+        late.and_then(|n| n.parse().ok()).expect("its lateness")
+    };
+    (0..2).map(run).min().expect("two runs")
+}
+
+/// Spec `isolation`, "Exclusive CPU sets per domain" (design D17): a cell
+/// keeps one CPU of its set busy, and another of its threads sleeps a
+/// millisecond at a time. The set's other CPU idles, as do two outside it,
+/// which may not run the thread: it wakes on time all the same, not at the
+/// end of the busy CPU's slice. On time is under half a slice later than
+/// without a set, which leaves out how busy the machine's host is. Then
+/// again with a cell outside that sleeps as often, so that the one timer
+/// of the idle CPUs is mostly held outside the set.
+fn deadlines_in_a_set_are_met() {
+    if crate::smp::count() < 4 {
+        return;
+    }
+    for outside in [false, true] {
+        let (free, late) = (lateness(false, outside), lateness(true, outside));
+        assert!(
+            late < free + SLICE_NS / 2,
+            "woken {late} ns late, {free} without a set (a cell outside: {outside})"
+        );
+    }
 }
 
 /// Spec `isolation`, "Exclusive CPU sets per domain" (design D17), through

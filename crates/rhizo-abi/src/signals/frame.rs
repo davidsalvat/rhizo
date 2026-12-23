@@ -703,6 +703,20 @@ mod tests {
         m.write(at, &v.to_le_bytes()).unwrap();
     }
 
+    /// Every bit of the saved `PSTATE`, one at a time: only those a cell
+    /// may set (`NZCV`, `SSBS`) are loaded, the others are left out and
+    /// the frame still loads. A cell at EL0 can read few of them back, so
+    /// this is where each one is checked.
+    #[test]
+    fn frames_load_only_the_pstate_bits_of_a_cell() {
+        let sc = 128 + 176;
+        for bit in 0..64 {
+            let r = edited(Arch::Aarch64, |m, f| set(m, f + sc as u64 + 272, 1 << bit));
+            let flags = r.unwrap_or_else(|e| panic!("bit {bit}: {e:?}")).regs.flags;
+            assert_eq!(flags, (1 << bit) & a64::PSTATE_USER, "bit {bit}");
+        }
+    }
+
     #[test]
     fn frames_each_refused_field_aarch64() {
         let sc = 128 + 176;

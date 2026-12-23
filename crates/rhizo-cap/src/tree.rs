@@ -846,6 +846,16 @@ impl Tree {
         self.nodes.iter().filter(|n| n.depth != GONE)
     }
 
+    /// The module children numbered above `id`, in the order of their
+    /// numbers; of the subtree of cell `top` only, if given.
+    pub fn modules_after(&self, id: u32, top: Option<u32>) -> impl Iterator<Item = u32> + '_ {
+        let first = self.nodes.partition_point(|n| n.id <= id);
+        let after = self.nodes[first..].iter().filter(|n| n.depth != GONE);
+        after
+            .filter(move |n| n.module && top.is_none_or(|t| self.is_ancestor(t, n.id)))
+            .map(|n| n.id)
+    }
+
     /// The children of cell `id`, newest first ([`HOST`]: the roots).
     pub fn children(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
         let host = (id == HOST).then(|| self.iter().filter(|n| n.is_root()).map(|n| n.id));

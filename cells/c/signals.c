@@ -3,19 +3,21 @@
 // returns, registers and FP state kept across a handler, an alternate
 // stack, a handler interrupted by another signal, SA_RESETHAND, a signal
 // raised by another thread and one sent to a thread that spins without a
-// system call. On AArch64 glibc installs handlers without SA_RESTORER, so
+// system call, and blocked signals kept although ignored. On AArch64 glibc installs handlers without SA_RESTORER, so
 // each handler returns through the kernel's return page. Checked natively
 // on Linux too (cells/expected.rs).
 //
 // With an argument, one part alone: `raise`, `altstack`, or `default`
 // (SIGUSR1 raised without a handler: the program ends by it).
 #define _GNU_SOURCE
+#include <errno.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -203,6 +205,38 @@ static void part_threads(void) {
     printf("pthread_kill ok\n");
 }
 
+// A blocked signal is kept although ignored, by default (SIGCHLD) or by
+// SIG_IGN (SIGUSR2), for sigtimedwait to take; unblocked while ignored, or
+// when an ignoring action is set, it is dropped.
+static void part_ignored(void) {
+    sigset_t set, old;
+    struct timespec zero = {0, 0};
+    sigemptyset(&set);
+    sigaddset(&set, SIGCHLD);
+    sigaddset(&set, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &set, &old);
+    signal(SIGUSR2, SIG_IGN);
+    raise(SIGCHLD);
+    raise(SIGUSR2);
+    // The lowest number first: SIGUSR2 (12), then SIGCHLD (17).
+    if (sigtimedwait(&set, NULL, &zero) != SIGUSR2)
+        fail("blocked SIG_IGN kept");
+    if (sigtimedwait(&set, NULL, &zero) != SIGCHLD)
+        fail("blocked SIGCHLD kept");
+    raise(SIGCHLD);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+    sigprocmask(SIG_BLOCK, &set, NULL);
+    if (sigtimedwait(&set, NULL, &zero) != -1 || errno != EAGAIN)
+        fail("unblocked and ignored dropped");
+    raise(SIGUSR2);
+    signal(SIGUSR2, SIG_IGN);
+    if (sigtimedwait(&set, NULL, &zero) != -1 || errno != EAGAIN)
+        fail("ignoring action drops");
+    signal(SIGUSR2, SIG_DFL);
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    printf("ignored ok\n");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && strcmp(argv[1], "raise") == 0) {
@@ -224,6 +258,7 @@ int main(int argc, char **argv) {
     part_altstack();
     part_nested();
     part_resethand();
+    part_ignored();
     part_threads();
     return 0;
 }

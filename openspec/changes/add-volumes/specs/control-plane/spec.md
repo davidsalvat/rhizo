@@ -31,10 +31,10 @@ SHALL be refused all of them.
 - **THEN** it is refused and the refusal is audited
 
 ### Requirement: Volumes in the control protocol
-Volume requests, and volumes in `run` and `load`, SHALL be part of
-control protocol version 8; a request that names a volume SHALL NOT be
-sent to a kernel of version 7.
+Volume requests, and volumes in `run` and `load`, SHALL be part of a
+control protocol version of their own; a request that names a volume
+SHALL NOT be sent to a kernel of an earlier version.
 
 #### Scenario: Older kernel
-- **WHEN** `rhizo` speaking to a kernel of protocol version 7 is asked to run a cell with a volume
+- **WHEN** `rhizo` speaking to a kernel of an earlier protocol version is asked to run a cell with a volume
 - **THEN** it reports that the kernel is too old and starts nothing

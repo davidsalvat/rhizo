@@ -174,6 +174,7 @@ impl GangCell {
         self.live.last = tid;
         self.count_busy();
         self.live.cpus |= 1 << cpu;
+        self.live.cell.ran = true;
         Some(tid)
     }
 
@@ -410,7 +411,9 @@ impl GangCell {
             } else {
                 new_deadline as u32
             };
-            let (mut idle, mut wake) = (s.idle, 0u32);
+            // Only those that may run it (exclusive CPU sets).
+            let may = s.sched.allowed(self.live.cell.id) as u32;
+            let (mut idle, mut wake) = (s.idle & may, 0u32);
             for _ in 0..wanted {
                 let lowest = idle & idle.wrapping_neg();
                 wake |= lowest;

@@ -30,14 +30,15 @@
 //!          counters, `epoll` instances, working directory; version 7:
 //!          the pipe of the host's standard input; version 13: snapshot
 //!          views marked read-only, live mount points, an owner's volume
-//!          files)
+//!          files; version 20: what is open on a volume on disk)
 //! sockets  length u64, then one record per socket as `rhizo_net` encodes
 //!          them (version 6: a connection may be parked in the kernel);
 //!          a socket descriptor's index is its record's
 //! handles  (version 12) length u64, then the handles the cell held and the
 //!          messages queued on the endpoints of channels kept whole
 //!          ([`Handles`], laid out in `handles.rs`; version 13: views,
-//!          each naming its live mount point; version 15: the cell's model
+//!          each naming its live mount point; version 20: volumes on
+//!          disk; version 15: the cell's model
 //!          sessions, after the messages, only when there is one;
 //!          version 17: the turns and answers waiting on them, after the
 //!          sessions, only when there is one)
@@ -49,7 +50,7 @@
 //!          CPU profile and the features it allowed, last); always last
 //! ```
 //!
-//! This code writes version 18 and reads version 17 too, through
+//! This code writes version 21 and reads version 20 too, through
 //! [`upgrade`], which also converts older versions one step at a time
 //! (design D20 of `add-cell-hierarchy`), each step giving the new fields
 //! their safest values: version 10 to 11 the safest tree section (egress
@@ -66,7 +67,11 @@
 //! section ends after its sessions, as a version-17 one whose sessions
 //! have none does), version 17 to 18 the `host` profile with its
 //! features unrecorded (what a version-17 cell saw is in no file; it
-//! loads as before, and its next capture records them). The kernel reads only the current and the previous version; `rhizo
+//! loads as before, and its next capture records them), version 18 to 19
+//! no tracked save, version 19 to 20 no volume on disk (a version-19 file
+//! holds none, nor a call that moved a part of its bytes, and reads the
+//! same in version 20), version 20 to 21 no peer of a connected datagram
+//! socket and no refused connection (a version-20 file does not say them). The kernel reads only the current and the previous version; `rhizo
 //! snapshot upgrade` converts older files.
 //!
 //! A delta file (version 16, design D4 of `add-cell-modules`) records the
@@ -124,17 +129,21 @@ pub const MAGIC: &[u8; 8] = b"RHZSNAP1";
 /// the cell a value its source cannot have seen.
 pub const UNKNOWN_GENERATION: u64 = u64::MAX;
 /// Format version written by this code.
-pub const VERSION: u32 = 19;
+pub const VERSION: u32 = 21;
 /// The version before it, which the kernel also reads (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u32 = 18;
+pub const PREVIOUS: u32 = 20;
 /// The oldest version [`upgrade`] converts, one version at a time.
 pub const OLDEST: u32 = 10;
 const HEADER: usize = 24;
 const STATE: usize = 8 * 8;
-/// Words per thread: 6 of identity and wait, then the registers.
+/// Words per thread: 6 of identity and wait (the first one's upper half,
+/// version 20, the bytes its call in progress moved already), then the
+/// registers.
 const THREAD_WORDS: usize = 6 + 35 + 66;
 const THREAD: usize = THREAD_WORDS * 8;
+/// Most bytes one call moves, as on Linux.
+const DONE_MAX: u64 = 0x7fff_f000;
 const RECORD: usize = 24;
 /// Bytes of a write-or-execute range: start and end.
 const RANGE: usize = 16;
@@ -351,18 +360,16 @@ fn decode_flags(b: u8) -> Option<PageFlags> {
     ok.then_some(f)
 }
 
-/// Whether the format holds all of `cell` and its `files`: not yet a volume
-/// on disk, nor a call a thread has in progress on one (task 3.3 of
-/// `add-volumes`). Such a cell is neither captured nor copied.
-pub fn can_capture(cell: &Cell, files: &Fs) -> bool {
-    let in_call = |t: &Thread| t.done != 0 || matches!(t.wait, Wait::Volume | Wait::Commit { .. });
-    !files.on_disk() && !cell.threads.iter().any(in_call)
-}
-
 /// The words of thread `t` in the format; deadlines become time left after
 /// `now` (at least 1 ns, so a due deadline stays a deadline). `kept` is the
-/// deadline of the call on descriptors a runnable thread makes again.
-fn thread_words(t: &Thread, kept: Option<u64>, now: u64) -> impl Iterator<Item = u64> + '_ {
+/// deadline of the call on descriptors a runnable thread makes again. A
+/// mount is named by its mount point in `files`.
+fn thread_words<'t>(
+    t: &'t Thread,
+    files: &Fs,
+    kept: Option<u64>,
+    now: u64,
+) -> impl Iterator<Item = u64> + use<'t> {
     let left = |until: u64| until.saturating_sub(now).max(1);
     let (kind, addr, bitset, time) = match t.wait {
         // A thread waiting on descriptors is back at its system-call
@@ -376,11 +383,17 @@ fn thread_words(t: &Thread, kept: Option<u64>, now: u64) -> impl Iterator<Item =
             bitset,
             until,
         } => (2, addr, bitset as u64, until.map_or(NO_DEADLINE, left)),
-        Wait::Volume | Wait::Commit { .. } => unreachable!("see `can_capture`"),
+        // Back at its system-call instruction, which asks the disk again.
+        Wait::Volume => (0, 0, 0, NO_DEADLINE),
+        // The commit is another by the time the cell runs again.
+        Wait::Commit { result, mount, .. } => {
+            let at = files.mount_point_of(mount).unwrap_or(u32::MAX);
+            (4, at.into(), 0, result as u64)
+        }
     };
     let r = &t.regs;
     [
-        t.tid as u64,
+        t.tid as u64 | (t.done as u64) << 32,
         t.clear_tid,
         kind,
         addr,
@@ -413,7 +426,7 @@ impl Snapshot {
     /// zeros. The snapshot gives each reference back through `release` when
     /// dropped. Short of frames for the tables, or with a frame's count
     /// full, it copies instead. The cell's memory is left mapped; the
-    /// caller frees it. Panics unless [`can_capture`].
+    /// caller frees it.
     #[allow(clippy::too_many_arguments)]
     pub fn capture<F: EntryFormat>(
         machine: Machine,
@@ -429,7 +442,6 @@ impl Snapshot {
         release: Release,
         ending: bool,
     ) -> Self {
-        assert!(can_capture(cell, files), "a cell the format does not hold");
         let pt = PageTable::<F>::from_root(cell.root);
         let own = pt.unshare_tables(mem, frames).is_ok();
         let mem = &*mem;
@@ -455,10 +467,10 @@ impl Snapshot {
             let refer = own
                 && !wiped(virt, size)
                 && match flags.is_writable() {
-                    true => ending && !frames.is_shared(phys),
-                    false => ending || frames.is_shared(phys),
+                    true => ending && !frames.is_shared(phys, size),
+                    false => ending || frames.is_shared(phys, size),
                 }
-                && frames.try_share(phys);
+                && frames.try_share(phys, size);
             if !refer {
                 data_len += size.bytes() as usize;
             }
@@ -538,7 +550,7 @@ impl Snapshot {
         let words = cell
             .threads
             .iter()
-            .flat_map(|t| thread_words(t, kept(t.tid), now));
+            .flat_map(|t| thread_words(t, files, kept(t.tid), now));
         let ranges = ranges.iter().flat_map(|&(start, end)| [start, end]);
         for v in state.into_iter().chain(words).chain(ranges) {
             put(&v.to_le_bytes());
@@ -606,7 +618,7 @@ impl Snapshot {
                 b.extend_from_slice(&self.bytes);
                 b
             }
-            _ => self.laid_out(mem, &mut |_| false, false),
+            _ => self.laid_out(mem, &mut |_, _| false, false),
         };
         self.sealed(b, crc)
     }
@@ -630,7 +642,8 @@ impl Snapshot {
     /// of it, every clean page a base page record (the host names the base
     /// by digest before loading it). With `id`, the file's export id: then
     /// the snapshot holds `id` as the cell's last tracked save, and every
-    /// writable page is clean, unchanged since this save. A diff without
+    /// page but write-or-execute ones is clean, unchanged since this save
+    /// (read-only ones too: change `smaller-diffs`, design D2). A diff without
     /// `id` changes neither, so the next diff is still against `since`.
     pub fn export_tracked(
         &mut self,
@@ -641,15 +654,14 @@ impl Snapshot {
     ) -> Vec<u8> {
         let kept = self.export_id();
         tree::set_ids(&mut self.bytes, id.unwrap_or(0), since.unwrap_or(0));
-        let b = self.laid_out(mem, &mut |_| false, since.is_some());
+        let b = self.laid_out(mem, &mut |_, _| false, since.is_some());
         tree::set_ids(&mut self.bytes, id.unwrap_or(kept), 0);
         let b = self.sealed(b, crc);
         if id.is_some() {
             for i in 0..self.page_count() {
                 let flags = self.page(i).flags;
                 let at = self.records + i * RECORD + CLEAN_AT;
-                self.bytes[at] =
-                    (flags.is_writable() && !flags.contains(PageFlags::WRITE_OR_EXEC)) as u8;
+                self.bytes[at] = !flags.contains(PageFlags::WRITE_OR_EXEC) as u8;
             }
             self.tracked = true;
         }
@@ -668,7 +680,7 @@ impl Snapshot {
     fn laid_out(
         &self,
         mem: &impl PhysicalMemory,
-        keep: &mut impl FnMut(u64) -> bool,
+        keep: &mut impl FnMut(u64, PageSize) -> bool,
         diff: bool,
     ) -> Vec<u8> {
         let (records, pages) = (self.records(), self.page_count());
@@ -678,7 +690,7 @@ impl Snapshot {
                 let page = self.page(i);
                 let kind = match page.data {
                     _ if diff && self.clean(i) => BASE,
-                    Data::Frame(phys) if keep(phys) => 1,
+                    Data::Frame(phys) if keep(phys, page.size) => 1,
                     _ => 0,
                 };
                 if kind == 0 {
@@ -742,7 +754,7 @@ impl Snapshot {
         &mut self,
         domain: u32,
         mem: &impl PhysicalMemory,
-        keep: &mut impl FnMut(u64) -> bool,
+        keep: &mut impl FnMut(u64, PageSize) -> bool,
     ) {
         self.domain = domain;
         if self.frames == 0 {
@@ -750,12 +762,11 @@ impl Snapshot {
         }
         // Every frame kept (a delta's base pages, which are public): nothing
         // to copy.
-        let refs = (0..self.page_count()).map(|i| self.page(i).data);
-        let mut keeps = refs.filter_map(|d| match d {
-            Data::Frame(phys) => Some(phys),
-            Data::Bytes(_) => None,
-        });
-        if keeps.all(&mut *keep) {
+        let mut pages = (0..self.page_count()).map(|i| self.page(i));
+        if pages.all(|p| match p.data {
+            Data::Frame(phys) => keep(phys, p.size),
+            Data::Bytes(_) => true,
+        }) {
             return;
         }
         let bytes = self.laid_out(mem, keep, false);
@@ -1018,6 +1029,12 @@ impl Snapshot {
         if held.contains(&false) {
             return Err(FormatError::BadSockets);
         }
+        for index in 0..snapshot.thread_count() {
+            let w = |i: usize| u64_at(&snapshot.bytes, thread_at(index) + i * 8);
+            if w(2) == 4 && !fs.is_received(w(3) as u32) {
+                return Err(FormatError::BadThread { index });
+            }
+        }
         let page = |virt| snapshot.has_page(virt);
         handles::decode(
             snapshot.handles_bytes(),
@@ -1114,7 +1131,8 @@ impl Snapshot {
         // The first thread whose identifier an earlier one has, found by
         // sorting: comparing every pair is quadratic in a count only the
         // file's size bounds.
-        let tid_of = |index: usize| u64_at(&self.bytes, HEADER + STATE + index * THREAD);
+        let first = |index: usize| u64_at(&self.bytes, HEADER + STATE + index * THREAD);
+        let tid_of = |index: usize| first(index) & u64::from(u32::MAX);
         let mut by_tid: Vec<(u64, usize)> =
             (0..self.thread_count()).map(|i| (tid_of(i), i)).collect();
         by_tid.sort_unstable();
@@ -1125,7 +1143,7 @@ impl Snapshot {
             .min();
         for index in 0..self.thread_count() {
             let w = |i: usize| u64_at(&self.bytes, HEADER + STATE + index * THREAD + i * 8);
-            let (tid, kind, addr, bitset, time) = (w(0), w(2), w(3), w(4), w(5));
+            let (tid, kind, addr, bitset, time) = (tid_of(index), w(2), w(3), w(4), w(5));
             let wait_ok = match kind {
                 0 | 3 => addr == 0 && bitset == 0,
                 1 => addr == 0 && bitset == 0 && time != NO_DEADLINE,
@@ -1135,9 +1153,12 @@ impl Snapshot {
                         && bitset != 0
                         && bitset <= u32::MAX as u64
                 }
+                // Its mount point is checked with the files.
+                4 => addr <= u32::MAX as u64 && bitset == 0,
                 _ => false,
             };
             if !wait_ok
+                || first(index) >> 32 > DONE_MAX
                 || tid == 0
                 || tid >= next_tid
                 || next_tid > 1 << 31
@@ -1206,7 +1227,8 @@ impl Snapshot {
     }
 
     /// The cell's threads, their deadlines taken as time left after
-    /// monotonic time `now`.
+    /// monotonic time `now`. One waiting for a commit names, for its mount,
+    /// the mount point ([`Fs::sync_again`]).
     pub fn threads(&self, now: u64) -> Threads {
         let thread = |index: usize| {
             let t = record::<THREAD>(&self.bytes, thread_at(index));
@@ -1220,6 +1242,11 @@ impl Snapshot {
                     until: until(w(5)),
                 },
                 3 => Wait::Io { until: until(w(5)) },
+                4 => Wait::Commit {
+                    result: w(5) as i64,
+                    mount: w(3) as u32,
+                    number: u64::MAX,
+                },
                 _ => Wait::Ready,
             };
             let mut regs = Registers {
@@ -1240,7 +1267,7 @@ impl Snapshot {
                 regs,
                 clear_tid: w(1),
                 wait,
-                done: 0,
+                done: (w(0) >> 32) as u32,
             }
         };
         let next_tid = u64_at(&self.bytes, HEADER + 24) as u32;
@@ -1545,13 +1572,18 @@ impl Snapshot {
         let page = self.page(index);
         // A clean page is mapped read-only with the clean mark: its first
         // write makes it writable and not clean (design D1 of `diff-save`).
-        let flags = match self.tracked && page.flags.is_writable() && self.clean(index) {
-            true => PageFlags::USER | PageFlags::NO_EXECUTE | PageFlags::CLEAN,
+        // A clean read-only page keeps its flags, with the kept mark
+        // (design D2 of `smaller-diffs`).
+        let flags = match self.tracked && self.clean(index) {
+            true if page.flags.is_writable() => {
+                PageFlags::USER | PageFlags::NO_EXECUTE | PageFlags::CLEAN
+            }
+            true => page.flags | PageFlags::KEPT,
             false => page.flags,
         };
         if let Data::Frame(phys) = page.data
             && self.gives
-            && !frames.is_shared(phys)
+            && !frames.is_shared(phys, page.size)
             && frames.adopt(phys, page.size)
         {
             if let Err(e) = pt.map(
@@ -1564,7 +1596,7 @@ impl Snapshot {
             ) {
                 // Not adopted after all: one more reference and its free
                 // give back the count, the snapshot keeping its own.
-                frames.share(phys);
+                frames.share(phys, page.size);
                 frames.free(phys, page.size);
                 return Err(e);
             }
@@ -1574,7 +1606,7 @@ impl Snapshot {
             return Ok(());
         }
         if let Data::Frame(phys) = page.data
-            && frames.try_share(phys)
+            && frames.try_share(phys, page.size)
         {
             let flags = match flags.is_writable() {
                 true => flags | PageFlags::COPY_ON_WRITE,
@@ -1660,6 +1692,8 @@ impl Snapshot {
             // Signal state is not recorded before format version 20
             // (task 4.1 of `add-signals`).
             signals: None,
+            // A snapshot is taken of a cell that ran.
+            ran: true,
         }
     }
 }
@@ -1702,7 +1736,7 @@ pub fn upgrade_file(bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError>
 /// sections); [`Snapshot::from_bytes`] checks the rest. Each step gives the
 /// fields it adds their safest values ([`from_10`], [`from_11`],
 /// [`from_12`], [`from_13`], [`from_14`], [`from_15`], [`from_16`],
-/// [`from_17`], [`from_18`]).
+/// [`from_17`], [`from_18`], [`from_19`], [`from_20`]).
 /// Deterministic: the same file always converts to the same bytes.
 pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> {
     if bytes.len() < HEADER + STATE + CHECKSUM {
@@ -1735,7 +1769,9 @@ pub fn upgrade(mut bytes: Vec<u8>, crc: Crc32c) -> Result<Vec<u8>, FormatError> 
             15 => from_15(&bytes),
             16 => from_16(&bytes),
             17 => from_17(&mut bytes)?,
-            _ => from_18(&mut bytes)?,
+            18 => from_18(&mut bytes)?,
+            19 => from_19(&bytes),
+            _ => from_20(&mut bytes)?,
         }
         version += 1;
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
@@ -1907,6 +1943,22 @@ fn from_18(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
     Ok(())
 }
 
+/// Version 19 to 20 (`bytes` without their checksum): nothing to add. No
+/// version-19 cell had a volume on disk or a call that moved a part of its
+/// bytes when it was saved, and what records them was refused in it.
+fn from_19(_bytes: &[u8]) {}
+
+/// Version 20 to 21 (`bytes` without their checksum): nothing to add. A
+/// version-20 socket record has no flag for a peer: it reads as a datagram
+/// socket that is not connected, and a refused connection as a reset one,
+/// as version 20 resumed them (change `keep-datagram-peer`). A datagram
+/// socket it marks reset, which made the file unreadable, becomes an open one.
+fn from_20(bytes: &mut [u8]) -> Result<(), FormatError> {
+    let sockets = section_after(bytes, 1)? + 8..section_after(bytes, 2)?;
+    rhizo_net::open_reset_datagrams(&mut bytes[sockets]);
+    Ok(())
+}
+
 /// A function computing the CRC-32C of exported snapshots: [`crc32c`], or
 /// one with the same results that uses the CPU's CRC instructions, which
 /// the kernel passes in (change `fast-mem-primitives`).
@@ -1975,3 +2027,5 @@ mod module_tests;
 mod tests;
 #[cfg(test)]
 mod view_tests;
+#[cfg(test)]
+mod volume_tests;

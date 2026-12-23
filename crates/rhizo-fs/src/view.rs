@@ -34,6 +34,10 @@
 //! through a live view read as revoked. Decoded, such a mount point is
 //! detached ([`Tables::detached`]) until the kernel attaches the volume
 //! again ([`Tables::attach`]) or forgets it ([`Tables::forget_detached`]).
+//! What is open on a volume on disk is recorded (version 20) by node and
+//! the commit that made it, and opened again as its volume is attached, if
+//! the node is still that one ([`Reopen`]); a kernel that means to attach it
+//! keeps the nodes meanwhile, removed ones too ([`Tables::park`]).
 //! Files of a live view cannot be mapped or started (`ENODEV`), and Unix
 //! socket names cannot be made in one (`EPERM`).
 
@@ -110,6 +114,12 @@ impl Volume {
             tree: lock(t),
             limit: AtomicU64::new(u64::MAX),
         }))
+    }
+
+    /// For a volume on disk, its identity and the commit that holds every
+    /// change made so far, durable or not.
+    pub fn stored(&self) -> Option<(store::format::Id, u64)> {
+        self.with(|t| Some((t.disk()?.id(), t.sync_disk(false))))
     }
 
     /// The next request for the disk of this volume, at `now` milliseconds
@@ -230,6 +240,62 @@ impl ViewFd {
     }
 }
 
+impl ViewFd {
+    /// The mount it is open through.
+    pub(crate) fn mount(&self) -> u32 {
+        self.mount
+    }
+
+    /// The node it is open on and the commit that made it, on a volume on
+    /// disk.
+    pub(crate) fn node(&self) -> Option<(Ino, u64)> {
+        self.with(|t, fd| match t.desc(fd).ok()?.target {
+            Target::Inode(ino) => Some((ino, t.disk()?.made(ino)?)),
+            _ => None,
+        })
+    }
+}
+
+/// A description, or the working directory, that was open on a volume on
+/// disk when a snapshot was taken (format version 20), until the volume is
+/// attached again.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Reopen {
+    /// `None` for the working directory.
+    pub(crate) desc: Option<u32>,
+    /// The mount point of its volume.
+    pub(crate) at: Ino,
+    /// The node, and the commit that made it: a number used again is
+    /// another node.
+    pub(crate) ino: Ino,
+    pub(crate) made: u64,
+}
+
+/// What a cell has open on volumes on disk, held for it while it is
+/// suspended: no node of it goes, removed or not.
+#[derive(Debug)]
+pub struct Parked(Vec<Option<ViewFd>>);
+
+/// Kernel memory a file held open on a volume for a suspended cell takes,
+/// counted against the cell's memory: its entry here, and its descriptor and
+/// description in the volume's tables, twice, as lists that grew may have
+/// room for as many again.
+const OPEN_COST: u64 = 2
+    * (size_of::<Option<ViewFd>>() + size_of::<Option<(u32, bool)>>() + size_of::<Option<Desc>>())
+        as u64;
+
+impl Parked {
+    /// Closes what is open on `volume`.
+    pub fn close(&mut self, volume: &Volume) {
+        self.0
+            .retain(|f| f.as_ref().is_some_and(|f| !f.volume.same(volume)));
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 impl Clone for ViewFd {
     fn clone(&self) -> Self {
         let fd = self.with(|t, fd| t.dup(fd, 0, false, false));
@@ -256,12 +322,14 @@ pub(crate) struct Views {
     open: Vec<Option<ViewFd>>,
     /// The working directory when it is in a live view (an index of
     /// `open`); [`Tables::cwd`] is then the view's mount point.
-    cwd: Option<u32>,
+    pub(crate) cwd: Option<u32>,
     /// Live mount points decoded from a snapshot (format version 13), in
     /// the order of their inodes, each with whether it was writable and
     /// whether the cell owned its volume, until the kernel attaches a
     /// volume to it or forgets them ([`Tables::detached`]).
     pub(crate) detached: Vec<(Ino, bool, bool)>,
+    /// What to open again on the volumes attached to those.
+    pub(crate) reopen: Vec<Reopen>,
     /// In the tree of a volume on disk, which mounts nothing: its disk.
     pub(crate) disk: Option<Box<store::commit::Disk>>,
 }
@@ -457,6 +525,32 @@ impl Tables {
         drop(file); // closes the volume's descriptor, outside its lock
     }
 
+    /// Refuses an `openat` of `path` in a read-only view that would change
+    /// it: `Exists` for a new file where there is one, and `ReadOnly` for
+    /// any other change.
+    pub(crate) fn without_change(
+        &self,
+        dirfd: Option<Fd>,
+        path: &[u8],
+        flags: OpenFlags,
+    ) -> Result<()> {
+        match self.lookup(dirfd, path) {
+            Ok(_) if flags.create && flags.exclusive => Err(Error::Exists),
+            // A directory is refused by `open` itself (`IsDir`).
+            Ok(ino)
+                if (flags.write || flags.truncate)
+                    && !matches!(self.inode(ino).node, Node::Dir { .. }) =>
+            {
+                Err(Error::ReadOnly)
+            }
+            Err(Error::NotFound) if flags.create => {
+                self.parent_of(dirfd, path)?;
+                Err(Error::ReadOnly)
+            }
+            found => found.map(|_| ()),
+        }
+    }
+
     /// `openat` through live mount `m`.
     pub(crate) fn open_view(
         &mut self,
@@ -466,9 +560,13 @@ impl Tables {
         flags: OpenFlags,
         access: u32,
     ) -> Result<Fd> {
-        let change = flags.write || flags.truncate || flags.create;
+        let write = self.live(m).write;
+        let change = write && (flags.write || flags.truncate || flags.create);
         let limit = &self.live(m).volume.0.limit;
         let fd = self.in_volume(m, change, 0, |t| {
+            if !write {
+                t.without_change(base, rest, flags)?;
+            }
             if flags.create && t.lookup(base, rest).is_err() {
                 Volume::room(t, limit, NAME_COST)?;
             }
@@ -492,6 +590,15 @@ impl Tables {
     }
 
     pub(crate) fn mkdir_view(&self, m: u32, base: Option<Fd>, rest: &[u8]) -> Result<()> {
+        if !self.live(m).write {
+            let new = OpenFlags {
+                create: true,
+                exclusive: true,
+                ..OpenFlags::default()
+            };
+            let refused = |t: &mut Tables| t.without_change(base, rest, new);
+            return self.in_volume(m, false, 0, refused);
+        }
         self.in_volume(m, true, NAME_COST, |t| t.mkdir(base, rest))
     }
 
@@ -656,6 +763,20 @@ impl Tables {
             true => Ok(true),
             false => t.disk_works().map(|()| false),
         })
+    }
+
+    /// Forgets the detached points but those numbered `kept`, which are then
+    /// numbered in their order, as in the next encoding.
+    pub fn keep_detached(&mut self, kept: &[usize]) {
+        let Some(views) = self.views.as_mut().filter(|_| !kept.is_empty()) else {
+            return self.forget_detached();
+        };
+        let mut n = 0..;
+        views
+            .detached
+            .retain(|_| n.next().is_some_and(|i| kept.contains(&i)));
+        let (detached, reopen) = (&views.detached, &mut views.reopen);
+        reopen.retain(|r| detached.binary_search_by_key(&r.at, |d| d.0).is_ok());
     }
 
     /// Whether a volume on disk is mounted.
@@ -1045,6 +1166,59 @@ impl Tables {
         Ok(())
     }
 
+    /// The mount point of live mount `mount`: what names it in a snapshot.
+    pub fn mount_point_of(&self, mount: u32) -> Option<u32> {
+        let mount = self.views()?.mounts.get(mount as usize)?.as_ref()?;
+        mount.live.as_ref().map(|_| mount.at)
+    }
+
+    /// As [`sync`](Self::sync) of the volume attached at the detached point
+    /// `at` (an inode, as [`mount_point_of`](Self::mount_point_of) gives
+    /// it), durable or not: for a call that waited for a commit when the
+    /// snapshot was taken. `Io` if none is attached there.
+    pub fn sync_again(&self, at: u32) -> Result<(u32, u64)> {
+        let m = self.views().and_then(|v| v.at(at)).ok_or(Error::Io)?;
+        let live = self.views().and_then(|v| v.mount(m).live.as_ref());
+        let live = live.ok_or(Error::Io)?;
+        live.volume.with(|t| {
+            t.disk_works()?;
+            Ok((m, t.sync_disk(live.write)))
+        })
+    }
+
+    /// Kernel memory that what [`park`](Self::park) takes out keeps in use.
+    pub fn parked_cost(&self) -> u64 {
+        self.views().map_or(0, |v| v.open.len() as u64 * OPEN_COST)
+    }
+
+    /// Takes out what the cell, captured and about to end, has open on
+    /// volumes on disk, to hold it open: nothing is allocated. What was open
+    /// through any view is revoked here.
+    pub fn park(&mut self) -> Parked {
+        let Some(views) = self.views.as_mut() else {
+            return Parked(Vec::new());
+        };
+        let mut open = core::mem::take(&mut views.open);
+        views.cwd = None;
+        for desc in self.descs.iter_mut().flatten() {
+            if let Target::View(_) = desc.target {
+                desc.target = Target::Revoked;
+            }
+        }
+        open.retain(|f| f.as_ref().is_some_and(|f| f.node().is_some()));
+        Parked(open)
+    }
+
+    /// `ReadOnly` if `fd`, open for writing through the live view of `file`,
+    /// may not write: the view's right counts, not only the descriptor's
+    /// flags, which may come from a snapshot.
+    pub(crate) fn may_write(&self, fd: Fd, file: &ViewFd) -> Result<()> {
+        match self.live(file.mount).write || self.desc(fd)?.flags & 3 == 0 {
+            true => Ok(()),
+            false => Err(Error::ReadOnly),
+        }
+    }
+
     /// The live mounts of the cell, in the order of their mount points'
     /// inodes (the order a snapshot lists them in, format version 13): the
     /// place of `volume` among them, if the cell mounts it.
@@ -1059,6 +1233,19 @@ impl Tables {
         live.sort_by_key(|m| m.at);
         live.iter()
             .position(|m| m.live.as_ref().is_some_and(|l| l.volume.same(volume)))
+    }
+
+    /// Whether detached point `at` was writable and whether the cell owned
+    /// its volume.
+    pub(crate) fn detached_at(&self, at: Ino) -> Option<(bool, bool)> {
+        let points = &self.views()?.detached; // in the order of inodes
+        let i = points.binary_search_by_key(&at, |d| d.0).ok()?;
+        Some((points[i].1, points[i].2))
+    }
+
+    /// Whether `at` is the detached point of a view the cell received.
+    pub fn is_received(&self, at: u32) -> bool {
+        self.detached_at(at).is_some_and(|(_, owner)| !owner)
     }
 
     /// The live mount points of files decoded from a snapshot (format
@@ -1106,7 +1293,54 @@ impl Tables {
         if cwd_here || self.cwd == at {
             self.chdir_view(m, None, b".")?;
         }
+        self.reopen(at, m, volume);
         Ok(())
+    }
+
+    /// Opens again on `volume`, attached as mount `m` at `at`, what was open
+    /// there; what is no longer that node stays revoked.
+    fn reopen(&mut self, at: Ino, m: u32, volume: &Volume) {
+        let views = self.views.as_mut().expect("just mounted");
+        let here: Vec<Reopen> = views.reopen.extract_if(.., |r| r.at == at).collect();
+        for r in here {
+            let flags = match r.desc {
+                Some(d) => match &self.descs[d as usize] {
+                    Some(d) => d.flags,
+                    None => continue,
+                },
+                None => 0,
+            };
+            let node = |t: &mut Tables| t.open_node(r.ino, r.made, flags, r.desc.is_none());
+            let Some(fd) = volume.with(node) else {
+                continue;
+            };
+            let views = self.views.as_mut().expect("mounted");
+            let slot = views.add_open(ViewFd {
+                mount: m,
+                volume: volume.clone(),
+                fd,
+            });
+            match r.desc.and_then(|d| self.descs[d as usize].as_mut()) {
+                Some(desc) => desc.target = Target::View(slot),
+                None => {
+                    if let Some(old) = views.cwd.replace(slot) {
+                        self.drop_view_slot(old);
+                    }
+                }
+            }
+        }
+    }
+
+    /// In a volume's own tree: a descriptor on node `ino` if it is on disk
+    /// and commit `made` made that node (a directory, for `dir`).
+    fn open_node(&mut self, ino: Ino, made: u64, flags: u32, dir: bool) -> Option<Fd> {
+        let there = self.inodes.get(ino as usize)?.as_deref()?;
+        let is_dir = matches!(there.node, Node::Dir { .. });
+        if self.disk()?.made(ino)? != made || dir && !is_dir {
+            return None;
+        }
+        let desc = self.new_desc(Target::Inode(ino), flags);
+        self.new_fd(desc, 0, false).ok()
     }
 
     /// Forgets the detached points left (a cell loaded from bytes, or
@@ -1114,6 +1348,7 @@ impl Tables {
     pub fn forget_detached(&mut self) {
         if let Some(views) = self.views.as_mut() {
             views.detached.clear();
+            views.reopen.clear();
             // Nothing else mounted: paths take the way of a cell without
             // views again.
             if views.mounts.iter().all(Option::is_none) && views.open.iter().all(Option::is_none) {

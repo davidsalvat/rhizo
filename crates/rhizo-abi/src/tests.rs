@@ -390,8 +390,8 @@ impl Frames for Ranges {
         None
     }
     fn free(&mut self, _: u64, _: PageSize) {}
-    fn share(&mut self, _: u64) {}
-    fn is_shared(&self, _: u64) -> bool {
+    fn share(&mut self, _: u64, _: PageSize) {}
+    fn is_shared(&self, _: u64, _: PageSize) -> bool {
         false
     }
 }
@@ -1193,6 +1193,54 @@ fn directories_names_and_metadata() {
     );
 }
 
+/// `openat` with `O_CREAT` where a directory is, or with a slash after the
+/// name, makes and opens nothing. The answers are Linux's (6.18), from a C
+/// program with these paths and flags.
+#[test]
+fn openat_creates_no_directory() {
+    const EISDIR: i64 = 21;
+    const CREAT: u64 = 0x40;
+    const EXCL: u64 = 0x80;
+    const DIRECTORY: u64 = 0x4000;
+    const PATH: u64 = 0x20_0000;
+    let mut w = World::new(Arch::Aarch64);
+    w.fs.put_file(b"/d/f", b"kept").unwrap();
+    let mut open = |path: &str, flags| {
+        let p = name(&mut w, path);
+        let got = w.call(OPENAT, &[AT_FDCWD, p, flags]).0;
+        if got >= 0 {
+            assert_eq!(w.call(CLOSE, &[got as u64]).0, 0);
+        }
+        got.min(0)
+    };
+    for (path, create, exclusive) in [
+        ("d", -EISDIR, -EEXIST),
+        ("d/", -EISDIR, -EISDIR),
+        ("d/.", -EISDIR, -EEXIST),
+        (".", -EISDIR, -EEXIST),
+        ("..", -EISDIR, -EEXIST),
+        ("/", -EISDIR, -EEXIST),
+        ("d/f", 0, -EEXIST),
+        ("d/f/", -EISDIR, -EISDIR),
+        ("d/new/", -EISDIR, -EISDIR),
+        ("no/x", -ENOENT, -ENOENT),
+        ("no/x/", -ENOENT, -ENOENT),
+    ] {
+        assert_eq!(open(path, CREAT), create, "{path}");
+        assert_eq!(open(path, CREAT | 2), create, "{path}, to write");
+        assert_eq!(open(path, CREAT | EXCL), exclusive, "{path}, new");
+        assert_eq!(
+            open(path, CREAT | DIRECTORY),
+            -EINVAL,
+            "{path}, O_DIRECTORY"
+        );
+    }
+    // `O_PATH` leaves the flags that make a file out.
+    assert_eq!(open("d", PATH | CREAT | EXCL | DIRECTORY), 0);
+    assert_eq!(open("d/new", PATH | CREAT), -ENOENT);
+    assert_eq!(open("d", 0), 0);
+}
+
 /// Entries `getdents64` could not hand over (`EFAULT`) are in the next
 /// answer.
 #[test]
@@ -1516,6 +1564,8 @@ const PTHREAD_FLAGS: u64 =
 const CLONE_CHILD_SETTID: u64 = 0x100_0000;
 const FUTEX_WAIT: u64 = 0;
 const FUTEX_WAKE: u64 = 1;
+const FUTEX_REQUEUE: u64 = 3;
+const FUTEX_CMP_REQUEUE: u64 = 4;
 const FUTEX_WAIT_BITSET: u64 = 9;
 const FUTEX_WAKE_BITSET: u64 = 10;
 const PRIVATE: u64 = 128;
@@ -1917,7 +1967,6 @@ fn futex_timeouts_and_errors() {
             -ENOSYS,
             "real time on WAIT",
         ),
-        ([word, 3, 1, 0, 0, 0], -ENOSYS, "FUTEX_REQUEUE"),
         ([word, 5, 1, 0, 0, 0], -ENOSYS, "FUTEX_WAKE_OP"),
     ] {
         assert_eq!(w.call(FUTEX, &args).0, err, "{what}");
@@ -1932,6 +1981,98 @@ fn futex_timeouts_and_errors() {
         "bad timeout"
     );
     assert_eq!(w.cell.threads.current().wait, Wait::Ready, "never blocked");
+}
+
+/// Each row of design D4 of `complete-blocking-calls`.
+#[test]
+fn a_requeue_wakes_some_waiters_and_moves_others() {
+    let (first, second) = (DATA + 0x80, DATA + 0x84);
+    let at = |w: &mut World, tid| match w.thread(tid).wait {
+        Wait::Futex { addr, .. } => addr,
+        _ => 0,
+    };
+    // Threads 6 to 9 wait on the first word, 9 with a bitset and a deadline.
+    let four = || {
+        let mut w = World::new(Arch::Aarch64);
+        w.poke(first, &3u32.to_le_bytes());
+        w.poke(DATA, &[1u64.to_le_bytes(), 0u64.to_le_bytes()].concat());
+        for _ in 0..4 {
+            w.call(CLONE, &[PTHREAD_FLAGS, 0, 0, 0, 0]);
+        }
+        for tid in 6..=9 {
+            w.switch_to(tid);
+            let last = [first, FUTEX_WAIT_BITSET, 3, DATA, 0, 2];
+            let args = if tid == 9 {
+                last
+            } else {
+                [first, 0, 3, 0, 0, 0]
+            };
+            assert_eq!(w.call(FUTEX, &args).1, Outcome::Block);
+        }
+        w.switch_to(5);
+        w
+    };
+    let mut w = four();
+    let all = i32::MAX as u64;
+    let requeue = [first, FUTEX_REQUEUE | PRIVATE, 1, 2, second, 0];
+    assert_eq!(w.call(FUTEX, &requeue).0, 3, "one woken, two moved");
+    assert_eq!(w.thread(6).regs.gpr[0], 0, "its wait returns 0");
+    assert_eq!(
+        [6, 7, 8, 9].map(|t| at(&mut w, t)),
+        [0, second, second, first]
+    );
+    let requeue = [first, FUTEX_CMP_REQUEUE, 0, all, second, 3];
+    assert_eq!(w.call(FUTEX, &requeue).0, 1, "0 wakes none");
+    let moved = Wait::Futex {
+        addr: second,
+        bitset: 2,
+        until: Some(1_000_000_000),
+    };
+    assert_eq!(w.thread(9).wait, moved, "its bitset and deadline stay");
+    assert_eq!(w.call(FUTEX, &[first, FUTEX_WAKE, all]).0, 0);
+    assert_eq!(w.call(FUTEX, &[second, FUTEX_WAKE, all]).0, 3);
+
+    // A refused requeue changes nothing.
+    let mut w = four();
+    let unmapped = 0xdead_0000;
+    let minus = -1i32 as u32 as u64;
+    for (args, answer, what) in [
+        (
+            [first, FUTEX_CMP_REQUEUE, 1, 9, second, 4],
+            -EAGAIN_,
+            "word",
+        ),
+        (
+            [unmapped, FUTEX_CMP_REQUEUE, 1, 9, second, 4],
+            -EFAULT,
+            "unmapped",
+        ),
+        (
+            [unmapped, FUTEX_REQUEUE, 1, 9, second, 4],
+            0,
+            "reads no memory",
+        ),
+        (
+            [first, FUTEX_REQUEUE, minus, 9, second, 0],
+            -EINVAL,
+            "wakes",
+        ),
+        (
+            [first, FUTEX_REQUEUE, 1, minus, second, 0],
+            -EINVAL,
+            "moves",
+        ),
+        ([first + 2, FUTEX_REQUEUE, 1, 9, second, 0], -EINVAL, "from"),
+        ([first, FUTEX_REQUEUE, 1, 9, second + 1, 0], -EINVAL, "to"),
+        (
+            [first, FUTEX_REQUEUE | CLOCK_REALTIME, 1, 9, second, 0],
+            -ENOSYS,
+            "real time",
+        ),
+    ] {
+        assert_eq!(w.call(FUTEX, &args).0, answer, "{what}");
+        assert_eq!([6, 7, 8, 9].map(|t| at(&mut w, t)), [first; 4], "{what}");
+    }
 }
 
 #[test]

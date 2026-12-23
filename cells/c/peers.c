@@ -22,15 +22,27 @@
 //   signal to every number from 1 to 1000 of its domain: to itself and to
 //   CHILD only those it may catch, as they must arrive. It prints how many
 //   calls to those two failed, how many to the other numbers did not
-//   return ESRCH, and what it received, then waits for the file `/end`.
+//   return ESRCH, and what it received, then waits for the file `/end`;
+// - `blocker`: blocks every signal, prints `ready`, waits for the file
+//   `/end`, then takes every signal pending and prints how many standard
+//   and real-time ones it found;
+// - `storm CHILD`: prints `ready`, waits for the file `/go`, then sends
+//   CHILD 100 000 signals, every one from 1 to 64 in turn but SIGKILL and
+//   SIGSTOP, prints how many were sent, refused with EAGAIN and refused
+//   otherwise, and waits for the file `/end`.
+// - `kept`: blocks SIGUSR1 and sends it to itself, prints `ready`, waits
+//   for the file `/go`, then prints its pid, its thread's id, and whether
+//   SIGUSR1 is still blocked and pending (the host placed it meanwhile).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef SYS_pidfd_send_signal
@@ -193,7 +205,76 @@ static void send(int pid) {
     printf("kill %d: %d errno %d\n", pid, r, r == 0 ? 0 : errno);
 }
 
+static int blocker(void) {
+    uint64_t all = ~0ULL;
+    if (syscall(SYS_rt_sigprocmask, SIG_BLOCK, &all, NULL, 8) != 0) {
+        printf("rt_sigprocmask: errno %d\n", errno);
+        return 1;
+    }
+    printf("ready\n");
+    fflush(stdout);
+    wait_for("/end");
+    int standard = 0, realtime = 0;
+    struct timespec now = {0, 0};
+    for (;;) {
+        long sig = syscall(SYS_rt_sigtimedwait, &all, NULL, &now, 8);
+        if (sig < 0) {
+            break;
+        }
+        if (sig < 32) {
+            standard++;
+        } else {
+            realtime++;
+        }
+    }
+    printf("standard %d realtime %d\n", standard, realtime);
+    return 0;
+}
+
+static int storm(int child) {
+    int sent = 0, full = 0, other = 0;
+    printf("ready\n");
+    fflush(stdout);
+    wait_for("/go");
+    for (int i = 0; i < 100000; i++) {
+        int sig = 1 + i % 64;
+        if (sig == SIGKILL || sig == SIGSTOP) {
+            continue;
+        }
+        if (syscall(SYS_kill, child, sig) == 0) {
+            sent++;
+        } else if (errno == EAGAIN) {
+            full++;
+        } else {
+            other++;
+        }
+    }
+    printf("sent %d full %d other %d\n", sent, full, other);
+    fflush(stdout);
+    wait_for("/end"); // its child ends with it
+    return 0;
+}
+
+static int kept(void) {
+    sigset_t usr1, now, pending;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &usr1, NULL);
+    raise(SIGUSR1);
+    printf("ready\n");
+    fflush(stdout);
+    wait_for("/go");
+    sigprocmask(SIG_BLOCK, NULL, &now);
+    sigpending(&pending);
+    printf("pid %d tid %ld blocked %d pending %d\n", getpid(), syscall(SYS_gettid),
+           sigismember(&now, SIGUSR1), sigismember(&pending, SIGUSR1));
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "kept") == 0) {
+        return kept();
+    }
     if (argc > 1 && strcmp(argv[1], "target") == 0) {
         return target();
     }
@@ -206,6 +287,12 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && strcmp(argv[1], "sink") == 0) {
         return sink(argc > 2 && strcmp(argv[2], "all") == 0);
+    }
+    if (argc > 1 && strcmp(argv[1], "blocker") == 0) {
+        return blocker();
+    }
+    if (argc > 2 && strcmp(argv[1], "storm") == 0) {
+        return storm(atoi(argv[2]));
     }
     if (argc > 2 && strcmp(argv[1], "sweep") == 0) {
         return sweep(atoi(argv[2]));

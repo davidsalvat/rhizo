@@ -53,7 +53,8 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 pub use record::{
-    DecodeError, Park, RECORDS_MAX, Record, Saved, decode_records, encode_records, records_room,
+    DecodeError, Park, RECORDS_MAX, Record, Saved, decode_records, encode_records,
+    open_reset_datagrams, records_room,
 };
 use rhizo_cap::{Channels, Rights};
 pub use rhizo_cap::{Egress, Proto, Rule};
@@ -326,12 +327,34 @@ struct Socket {
     card: u16,
     /// A reset connection was refused (it never opened).
     refused: bool,
+    /// The address in `local` is the card's, given by a connection: the
+    /// program bound none.
+    unbound: bool,
     /// Its wait queue: the waiters that looked at it before they blocked,
     /// woken by its next change.
     waiters: Vec<u32>,
 }
 
 impl Socket {
+    /// Whether it is a connection through the card that never opened.
+    fn is_connecting(&self) -> bool {
+        matches!(
+            self.state,
+            State::Wire {
+                ever_open: false,
+                ..
+            }
+        )
+    }
+
+    /// Where its program bound it, without the address a connection gave.
+    fn bound(&self) -> Option<Addr> {
+        match self.local {
+            Some(Addr::Inet { port, .. }) if self.unbound => Some(Addr::Inet { ip: ANY, port }),
+            _ => self.local.clone(),
+        }
+    }
+
     fn new(family: Family, ty: Type, opts: Options, net: u32) -> Self {
         Self {
             refs: 1,
@@ -351,6 +374,7 @@ impl Socket {
             udp: None,
             card: 0,
             refused: false,
+            unbound: false,
             waiters: Vec::new(),
         }
     }
@@ -717,13 +741,7 @@ impl Net {
                 (&s.state, s.remote.clone())
                 && !self.allows(net, Proto::Tcp, ip, port)
             {
-                self.wire_abort(handle, net, domain);
-                if let Ok(s) = self.get_mut(h) {
-                    s.state = State::Reset { pending: true };
-                    s.refused = false;
-                    s.eof = true;
-                }
-                self.touch(h);
+                self.wire_reset(h, handle, net, domain);
             }
             self.drop_denied(h);
         }
@@ -1209,6 +1227,21 @@ impl Net {
         Ok(conn)
     }
 
+    /// Puts `conn`, which this call [`accept`](Self::accept)ed from `h` and
+    /// the cell has no room for, back in front of those that wait.
+    pub fn unaccept(&mut self, h: Handle, conn: Handle) {
+        self.take_received();
+        let Ok(s) = self.get_mut(conn) else { return };
+        s.refs = 0;
+        if let Ok(Socket {
+            state: State::Listening { queue, .. },
+            ..
+        }) = self.get_mut(h)
+        {
+            queue.push_front(conn); // the place it left
+        }
+    }
+
     /// The listener a stream connection to `addr` reaches in network
     /// `net`: a Unix name is keyed by (network, name), so a name number
     /// forged into a snapshot reaches nothing outside its own network.
@@ -1275,7 +1308,8 @@ impl Net {
             self.get_mut(h)?.remote = Some(addr);
             return Ok(());
         }
-        match s.state {
+        self.reopen(h)?;
+        match self.get(h)?.state {
             State::Open => {}
             State::Listening { .. } => return Err(Error::Invalid),
             _ => return Err(Error::IsConn),
@@ -1350,7 +1384,7 @@ impl Net {
             self.get_mut(h)?.remote = Some(Addr::Inet { ip, port });
             return Ok(());
         }
-        self.settle(h);
+        self.reopen(h)?;
         let full = self.conns_full(self.get(h)?.net);
         let s = self.get_mut(h)?;
         match &mut s.state {
@@ -1368,14 +1402,41 @@ impl Net {
             },
             State::Reset { pending: true } => {
                 s.state = State::Reset { pending: false };
-                Err(if s.refused {
-                    Error::ConnRefused
-                } else {
-                    Error::ConnReset
-                })
+                Err(Error::ConnReset)
             }
             State::Listening { .. } => Err(Error::Invalid),
             _ => Err(Error::IsConn),
+        }
+    }
+
+    /// Makes stream socket `h`, whose connection was refused, connect anew,
+    /// as on Linux: `ConnRefused` first, if nothing reported it yet.
+    fn reopen(&mut self, h: Handle) -> Result<()> {
+        self.settle(h);
+        let s = self.get_mut(h)?;
+        let State::Reset { pending } = s.state else {
+            return Ok(());
+        };
+        if !s.refused {
+            return Ok(());
+        }
+        s.local = s.bound();
+        (s.state, s.refused) = (State::Open, false);
+        (s.remote, s.eof) = (None, false);
+        if pending {
+            return Err(Error::ConnRefused);
+        }
+        Ok(())
+    }
+
+    /// [`settle`](Self::settle)s `h`, which never opened, if its connection
+    /// was refused and nothing noticed yet.
+    #[cold]
+    fn settle_refused(&mut self, h: Handle) {
+        if let Ok(&State::Wire { handle, .. }) = self.get(h).map(|s| &s.state)
+            && matches!(self.wire_progress(handle), Progress::Failed)
+        {
+            self.settle(h);
         }
     }
 
@@ -1835,7 +1896,11 @@ impl Net {
     /// unchanged: the source keeps its sockets, and nobody shares a
     /// listener.
     pub fn fork(&mut self, h: Handle, net: u32) -> Result<Handle> {
-        let s = self.get(h)?;
+        let mut s = self.get(h)?;
+        if s.is_connecting() {
+            self.settle_refused(h);
+            s = self.get(h)?;
+        }
         let mut copy = Socket::new(s.family, s.ty, s.opts, net);
         let again = match &s.state {
             // An inbox is its cell's: a copy has its own, and the one it
@@ -1846,6 +1911,11 @@ impl Net {
             State::Open => {
                 copy.remote = s.remote.clone();
                 Some((s.local.clone(), None))
+            }
+            &State::Reset { pending } if s.refused => {
+                copy.state = State::Reset { pending };
+                (copy.refused, copy.eof) = (true, true);
+                Some((s.bound(), None))
             }
             _ => {
                 // An endpoint reads as closed in a copy (design D13 of
@@ -1865,7 +1935,8 @@ impl Net {
     }
 
     /// Binds new socket `h` at `local` and makes it listen with `backlog`
-    /// if given, in its own network; reset if that fails.
+    /// if given, in its own network; reset if that fails. A datagram
+    /// socket has no connection to reset: it is open, without an address.
     fn bind_again(&mut self, h: Handle, local: Option<&Addr>, backlog: Option<usize>) {
         let bound = match local {
             Some(Addr::UnixUnnamed) | None => Ok(()),
@@ -1877,6 +1948,7 @@ impl Net {
         });
         if ready.is_err()
             && let Ok(s) = self.get_mut(h)
+            && s.ty != Type::Dgram
         {
             s.state = State::Reset { pending: true };
         }
@@ -1902,10 +1974,23 @@ impl Net {
     /// until [`import`](Self::import) or [`unpark`](Self::unpark) takes it
     /// back (design D1 of `keep-tcp-across-suspend`).
     pub fn export(&mut self, h: Handle) -> Result<Record> {
-        let s = self.get(h)?;
+        let mut s = self.get(h)?;
+        if s.is_connecting() {
+            self.settle_refused(h);
+            s = self.get(h)?;
+        }
         let inbox = s.ty == Type::SeqPacket;
         let (state, local) = match &s.state {
-            State::Open => (Saved::Open, s.local.clone()),
+            State::Open => {
+                let state = match s.remote {
+                    Some(Addr::Inet { ip, port }) if s.ty == Type::Dgram => Saved::Peer(ip, port),
+                    _ => Saved::Open,
+                };
+                (state, s.local.clone())
+            }
+            // Once told, a refused socket is one that never connected.
+            State::Reset { pending: false } if s.refused => (Saved::Open, s.bound()),
+            State::Reset { .. } if s.refused => (Saved::Refused, s.bound()),
             State::Listening { backlog, .. } if !inbox => {
                 (Saved::Listening(*backlog as u32), s.local.clone())
             }
@@ -1947,8 +2032,6 @@ impl Net {
         Ok(record)
     }
 
-    /// The socket parked under `r` in this boot, taken out of the parked
-    /// ones with its reference.
     /// The endpoint the socket parked under record `r` in this boot holds,
     /// its grant and rights, if it is one (a subtree's bundle names the
     /// channels between its members by them, design D13 of
@@ -1959,6 +2042,8 @@ impl Net {
         self.endpoint_of(h)
     }
 
+    /// The socket parked under `r` in this boot, taken out of the parked
+    /// ones with its reference.
     fn take_parked(&mut self, r: &Record) -> Option<Handle> {
         let park = r.parked?;
         let i = self.parked.iter().position(|p| p.0 == park.key)?;
@@ -1969,9 +2054,10 @@ impl Net {
     /// resumed cell's: one parked in this boot comes back as it is now
     /// (once), moved into `net`; otherwise a connection is reset and others
     /// are bound and listening again where they were (reset if their
-    /// address is taken). A Unix name gets a new number: returned as `(old,
-    /// new)` so the cell's files can follow (the same number for a listener
-    /// that came back).
+    /// address is taken; a datagram socket is open without one), a datagram
+    /// socket connected to its peer. A Unix name gets a new number:
+    /// returned as `(old, new)` so the cell's files can follow (the same
+    /// number for a listener that came back).
     pub fn import(&mut self, r: &Record, net: u32) -> Result<(Handle, Option<(u64, u64)>)> {
         if let Some(h) = self.take_parked(r) {
             self.move_to(h, net);
@@ -1983,7 +2069,7 @@ impl Net {
             return Ok((h, name));
         }
         let mut s = Socket::new(r.family, r.ty, r.opts, net);
-        if r.state == Saved::Reset {
+        if r.state == Saved::Reset && r.ty != Type::Dgram {
             s.state = State::Reset {
                 pending: r.ty != Type::SeqPacket,
             };
@@ -2007,6 +2093,18 @@ impl Net {
             _ => None,
         };
         self.bind_again(h, local.as_ref(), backlog);
+        match r.state {
+            // Only a default destination and a filter: what it sends passes
+            // the policy `net` has then.
+            Saved::Peer(ip, port) => self.get_mut(h)?.remote = Some(Addr::Inet { ip, port }),
+            Saved::Refused => {
+                let s = self.get_mut(h)?;
+                s.refused = matches!(s.state, State::Open);
+                s.state = State::Reset { pending: true };
+                s.eof = true;
+            }
+            _ => {}
+        }
         Ok((h, renamed))
     }
 

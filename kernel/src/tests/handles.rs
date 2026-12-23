@@ -491,6 +491,7 @@ fn handles_across_suspend_and_fork() {
     revoked_while_suspended();
     cell_handles_across_suspend_and_load();
     channel_to_a_tool_cell();
+    a_copy_without_room_for_a_channel();
     a_bundle_keeps_its_channels();
 }
 
@@ -626,6 +627,53 @@ fn channel_to_a_tool_cell() {
     );
     assert_eq!(output(&host, copy), "old eof\nnew re:new\ninner queued\n");
     assert_eq!(output(&host, tool), "served\n");
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `fork`, "What a copy holds": with one socket left in the kernel, a
+/// copy gets neither end of the channel its source holds whole, and no
+/// grant on it: it reads as reset, as one whose peer is elsewhere.
+fn a_copy_without_room_for_a_channel() {
+    let mut host = Host::new();
+    let tool = handles(&mut host, no_files(), &[b"tool"]);
+    let agent = handles_in(&mut host, &[b"agent"]);
+    host.grant(Actor::Host, agent, tool, Rights::MESSAGE, b"tool")
+        .expect("message right");
+    host.grant(Actor::Host, agent, agent, Rights::MESSAGE, b"self")
+        .expect("a handle on itself");
+    until_printed(&mut host, agent, "first re:ping\nready\n");
+    // What a copy takes, before the new ends replace the old ones.
+    let before = crate::cell::open_sockets();
+    let copy = host.fork(agent, 1).expect("forked")[0];
+    let copied = crate::cell::open_sockets() - before;
+    assert!(host.kill(copy));
+    host.run_until(crate::cell::now_ns() + 20_000_000, |_| false);
+    assert_eq!(crate::cell::open_sockets(), before);
+    let mut fillers = Vec::new();
+    let mut left = rhizo_net::SOCKETS_MAX - before - copied - 1;
+    while left > 0 {
+        let n = left.min(1000);
+        let count = alloc::format!("{n}");
+        let filler = handles_in(&mut host, &[b"sockets", count.as_bytes()]);
+        assert!(host.set_quota(filler, Quota::NONE));
+        until_printed(&mut host, filler, "open\n");
+        fillers.push(filler);
+        left -= n;
+    }
+    let copy = host.fork(agent, 1).expect("forked")[0];
+    assert_eq!(host.held(copy).len(), 2, "its two cell handles");
+    for filler in fillers {
+        assert!(host.kill(filler));
+    }
+    go(&mut host, copy);
+    host.run(|h| h.finished(copy).is_some());
+    go(&mut host, agent);
+    host.run(|h| [agent, copy, tool].iter().all(|&c| h.finished(c).is_some()));
+    assert_eq!(output(&host, copy), "old eof\nnew re:new\ninner eof\n");
+    assert_eq!(
+        output(&host, agent),
+        "first re:ping\nready\nold re:again\ninner queued\n"
+    );
     assert!(host.tree().is_empty());
 }
 

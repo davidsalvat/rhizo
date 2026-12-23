@@ -36,7 +36,7 @@ pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
 pub use rhizo::{Kept, Place};
 use store::commit::Stored;
 use view::Route;
-pub use view::{Lock, Subtree, Volume};
+pub use view::{Lock, Parked, Subtree, Volume};
 
 /// Inode number (index in the inode table).
 pub type Ino = u32;
@@ -872,8 +872,13 @@ impl Tables {
         if self.views.is_some() && (flags.write || flags.truncate || flags.create) {
             let (dir, _) = self.parent_of(dirfd, path)?;
             if self.snapshot_of(dir).is_some() {
-                return Err(Error::ReadOnly);
+                self.without_change(dirfd, path, flags)?;
             }
+        }
+        // A name with a slash after it is a directory's, which is not made
+        // here.
+        if flags.create && path.ends_with(b"/") && self.parent_of(dirfd, path)?.1.is_some() {
+            return Err(Error::IsDir);
         }
         let ino = match self.lookup(dirfd, path) {
             Ok(_) if flags.create && flags.exclusive => return Err(Error::Exists),
@@ -881,9 +886,6 @@ impl Tables {
             Err(Error::NotFound) if flags.create => {
                 let (dir, name) = self.parent_of(dirfd, path)?;
                 let name = name.ok_or(Error::IsDir)?;
-                if path.ends_with(b"/") {
-                    return Err(Error::IsDir);
-                }
                 if !matches!(self.inode(dir).node, Node::Dir { .. }) {
                     return Err(Error::NotDir);
                 }
@@ -911,7 +913,7 @@ impl Tables {
         if flags.directory && !is_dir {
             return Err(Error::NotDir);
         }
-        if is_dir && (flags.write || flags.truncate) {
+        if is_dir && (flags.write || flags.truncate || flags.create) {
             return Err(Error::IsDir);
         }
         if flags.truncate && flags.write {
@@ -1170,6 +1172,7 @@ impl Tables {
         if self.views.is_some()
             && let Some(file) = self.through(fd)?
         {
+            self.may_write(fd, file)?;
             return Self::write_view(file, at, len, fill);
         }
         let (ino, file, _) = self.file_of(fd)?;
@@ -1300,6 +1303,7 @@ impl Tables {
         if self.views.is_some()
             && let Some(file) = self.through(fd)?
         {
+            self.may_write(fd, file)?;
             return file.with(|t, fd| match t.disk() {
                 Some(_) => t.truncate_stored(fd, size),
                 None => t.truncate(fd, size),
@@ -1481,14 +1485,14 @@ impl Tables {
         }
         let (dir, name) = self.parent_of(dirfd, path)?;
         let name = name.ok_or(Error::Exists)?;
-        if self.kept_dir(dir) || self.snapshot_of(dir).is_some() {
-            return Err(Error::ReadOnly);
-        }
         let Node::Dir { entries, .. } = &self.inode(dir).node else {
             return Err(Error::NotDir);
         };
         if entries.contains_key(name) {
             return Err(Error::Exists);
+        }
+        if self.kept_dir(dir) || self.snapshot_of(dir).is_some() {
+            return Err(Error::ReadOnly);
         }
         let ino = self.alloc_inode(Inode {
             links: 1,
@@ -1514,8 +1518,10 @@ impl Tables {
             return Err(Error::NotDir);
         };
         let ino = *entries.get(name).ok_or(Error::NotFound)?;
+        // A slash after the name asks for a directory.
+        let slash = path.ends_with(b"/");
         if self.kept_dir(dir) || Some(ino) == self.rhizo {
-            return self.unlink_kept(dir, ino, rmdir);
+            return self.unlink_kept(dir, ino, rmdir || slash);
         }
         if self.views.is_some() {
             if self.mount_root(ino) {
@@ -1533,6 +1539,7 @@ impl Tables {
             (Node::Dir { .. }, false) => return Err(Error::IsDir),
             (Node::Dir { .. }, true) => {}
             (_, true) => return Err(Error::NotDir),
+            _ if slash => return Err(Error::NotDir),
             _ => {}
         }
         self.unlink_name(dir, name);
@@ -1587,6 +1594,9 @@ impl Tables {
             }
         }
         let moving_dir = matches!(self.inode(ino).node, Node::Dir { .. });
+        if !moving_dir && (old.ends_with(b"/") || new.ends_with(b"/")) {
+            return Err(Error::NotDir);
+        }
         if moving_dir {
             // A directory cannot move into itself or below.
             let mut at = to_dir;

@@ -296,6 +296,16 @@ impl Disk {
         Some(ino)
     }
 
+    /// The volume's identity.
+    pub(crate) fn id(&self) -> Id {
+        self.id
+    }
+
+    /// The commit that made node `ino`, in use.
+    pub(crate) fn made(&self, ino: Ino) -> Option<u64> {
+        self.made.get(ino as usize).copied()
+    }
+
     fn id_of(&self, ino: Ino) -> NodeId {
         (ino, self.made[ino as usize])
     }

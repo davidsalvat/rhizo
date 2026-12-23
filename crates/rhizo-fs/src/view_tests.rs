@@ -14,6 +14,43 @@ const RW: OpenFlags = OpenFlags {
     append: false,
     directory: false,
 };
+/// As on Linux, asking to make what a read-only view already has, the
+/// directory `dir` and its first file, is no change: `mkdir` and `O_EXCL`
+/// say it exists, and `O_CREAT` opens it for reading. What is missing on
+/// the way is missing.
+fn what_exists_in_a_read_only_view(fs: &mut Fs, dir: &[u8]) {
+    let file = names(fs, dir)[2].clone();
+    let file = [dir, b"/", &file[..]].concat();
+    assert_eq!(fs.mkdir(None, dir), Err(Error::Exists));
+    assert_eq!(fs.mkdir(None, &file), Err(Error::Exists));
+    let write = OpenFlags {
+        create: false,
+        ..RW
+    };
+    assert_eq!(fs.open(None, dir, write, 2).err(), Some(Error::IsDir));
+    assert_eq!(fs.open(None, dir, RW, 2).err(), Some(Error::IsDir));
+    let slash = [&file[..], b"/"].concat();
+    let read_only = Err(Error::ReadOnly);
+    assert_eq!(fs.unlink(None, &slash, false), read_only);
+    assert_eq!(fs.rename(None, &slash, None, &file), read_only);
+    let create = OpenFlags {
+        create: true,
+        ..RDONLY
+    };
+    assert_eq!(fs.open(None, dir, create, 0).err(), Some(Error::IsDir));
+    let fd = fs.open(None, &file, create, 0).unwrap();
+    assert!(read_fd(fs, fd).is_ok());
+    fs.close(fd).unwrap();
+    let new = OpenFlags {
+        exclusive: true,
+        ..RW
+    };
+    assert_eq!(fs.open(None, &file, new, 2).err(), Some(Error::Exists));
+    let missing = [dir, b"/no/x"].concat();
+    assert_eq!(fs.open(None, &missing, RW, 2).err(), Some(Error::NotFound));
+    assert_eq!(fs.mkdir(None, &missing), Err(Error::NotFound));
+}
+
 const RDONLY: OpenFlags = OpenFlags {
     read: true,
     write: false,
@@ -146,6 +183,7 @@ fn snapshot_view_shares_blocks_and_keeps_the_grant() {
         ro
     );
     assert_eq!(receiver.bind_name(None, b"/mnt/data/sock", 5), ro);
+    what_exists_in_a_read_only_view(&mut receiver, b"/mnt/data/sub");
     let fd = receiver.open(None, b"/mnt/data/f1", RDONLY, 0).unwrap();
     assert_eq!(receiver.write(fd, b"x", None), Err(Error::BadFd));
     assert_eq!(receiver.truncate(fd, 0), Err(Error::Invalid));
@@ -345,6 +383,7 @@ fn live_view_shared_work_directory() {
     assert_eq!(reader.mkdir(None, b"/mnt/work/d"), ro);
     assert_eq!(reader.unlink(None, at, false), ro);
     assert_eq!(reader.rename(None, at, None, b"/mnt/work/o2"), ro);
+    what_exists_in_a_read_only_view(&mut reader, b"/mnt/work/sub");
     let fd = reader.open(None, at, RDONLY, 0).unwrap();
     assert_eq!(reader.write(fd, b"x", None), Err(Error::BadFd));
     assert_eq!(reader.truncate(fd, 0), Err(Error::Invalid));

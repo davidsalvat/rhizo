@@ -12,6 +12,8 @@ use rhizo_cap::{Actor, Error as CapError, Object};
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(views_across_suspend_and_fork),
+    ktest_case!(a_template_loses_a_revoked_view),
+    ktest_case!(a_child_has_no_view_of_its_template),
     ktest_case!(renames_do_not_signal),
     ktest_case!(climb_out_of_a_view),
     ktest_case!(write_through_read_only),
@@ -198,6 +200,104 @@ fn views_across_suspend_and_fork() {
     for id in [receiver, reader, copy, plain, with, own] {
         assert!(host.kill(id));
     }
+}
+
+/// An `idle` owner of file `/work/a`, a template that holds it at `/w`
+/// (frozen, or loaded from a suspended cell) and the view's grant.
+fn viewing_template(host: &mut Host, loaded: bool) -> (u32, u32, u32) {
+    let [owner, holder] = [(); 2].map(|()| spawn(host, "idle", &[]));
+    for id in [owner, holder] {
+        until_printed(host, id, "idle\n");
+    }
+    assert!(host.write_file(owner, b"/work/a", b"A"));
+    let v = host.share_view(owner, b"/work", MIB).expect("shared");
+    let g = host
+        .grant_view(v, holder, b"/w", true, b"work")
+        .expect("granted");
+    if !loaded {
+        assert!(host.freeze(holder));
+        return (owner, holder, g);
+    }
+    let snapshot = host.suspend(holder).expect("suspended");
+    let template = host.load_template(snapshot);
+    let template = template.unwrap_or_else(|_| panic!("a template"));
+    let held = host.held(template).into_iter();
+    let g = held.map(|(g, _)| g).next().expect("its grant again");
+    (owner, template, g)
+}
+
+/// Whether `id` reaches the files of `owner`'s view through `/w`, or
+/// neither reads nor changes them.
+fn reaches(host: &mut Host, id: u32, owner: u32) -> bool {
+    let reads = read(host, id, "/w/a") == Ok(b"A".to_vec());
+    host.write_file(id, b"/w/new", b"N");
+    let writes = read(host, owner, "/work/new").is_ok();
+    assert_eq!(reads, writes, "one without the other");
+    reads
+}
+
+/// Spec `files`, "Views do not escape", for a template that holds a live
+/// view: copies share it while it is granted; once it is revoked, neither
+/// those nor the ones made later have anything of it.
+fn a_template_loses_a_revoked_view() {
+    for loaded in [false, true] {
+        let mut host = Host::new();
+        let (owner, template, g) = viewing_template(&mut host, loaded);
+        let copy = |host: &mut Host| {
+            host.spawn_from_template(template, true, false)
+                .expect("a copy")
+        };
+        let before = copy(&mut host);
+        assert!(reaches(&mut host, before, owner), "granted");
+        host.revoke(Actor::Host, g).expect("revoked");
+        let after = copy(&mut host);
+        for id in [before, after] {
+            assert_eq!(
+                read(&mut host, id, "/w/a"),
+                Err(rhizo_fs::Error::NotFound),
+                "a view no grant is on"
+            );
+        }
+        assert!(host.write_file(owner, b"/work/later", b"L"));
+        assert!(read(&mut host, after, "/w/later").is_err());
+        assert!(host.drop_template(template));
+    }
+}
+
+/// Spec `files`, "Views do not escape", and design D13 of
+/// `add-cell-hierarchy`: a cell that holds no view and makes a child from a
+/// template that holds one gives it none.
+fn a_child_has_no_view_of_its_template() {
+    let mut host = Host::new();
+    let (owner, template, _) = viewing_template(&mut host, false);
+    let mut files = rhizo_fs::Fs::new();
+    let hello = crate::cell::test_image("hello");
+    files.put_file(b"/hello", hello).expect("a program");
+    let asker = crate::cell::test_image("asker");
+    let asker = host
+        .spawn_with_files(asker, &[b"asker", b"kinds"], files, true, false)
+        .expect("spawn asker");
+    let budget = rhizo_cell::quota::Quota {
+        memory: 48 << 20,
+        sockets: 64,
+        ..rhizo_cell::quota::Quota::DEFAULT
+    };
+    assert!(host.set_limits(asker, budget, 3), "a budget for children");
+    host.grant_kernel(asker, rhizo_control::cell::kernel::SPAWN)
+        .expect("kernel endpoint");
+    let control = rhizo_cap::Rights::CONTROL;
+    host.grant(Actor::Host, asker, template, control, b"tpl")
+        .expect("a control handle on the template");
+    // Its fork and `/hello` end, the template's copy sleeps on.
+    host.run(|h| {
+        let said = h.output(asker).unwrap_or_default();
+        let mut lines = said.split_inclusive(|&b| b == b'\n');
+        lines.any(|l| l.starts_with(b"template 0") && l.ends_with(b"\n"))
+            && h.tree().children(asker).count() == 1
+    });
+    let child = host.tree().children(asker).next().expect("the copy");
+    assert!(!reaches(&mut host, child, owner), "a view it was not given");
+    assert!(host.drop_template(template));
 }
 
 /// Spec `files`, "Renames do not signal": a cell renaming, creating and

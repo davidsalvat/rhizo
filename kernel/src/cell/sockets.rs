@@ -358,7 +358,7 @@ pub(super) fn import_sockets(fs: &mut Fs, records: &[rhizo_net::Record], id: u32
     let mut renamed = Vec::new();
     with_net(|net| {
         for r in records {
-            let reset = rhizo_net::Record {
+            let reset = || rhizo_net::Record {
                 state: rhizo_net::Saved::Reset,
                 local: None,
                 parked: None,
@@ -366,8 +366,11 @@ pub(super) fn import_sockets(fs: &mut Fs, records: &[rhizo_net::Record], id: u32
             };
             // Only channel endpoints are parked sequenced-packet sockets.
             let endpoint = !endpoints && r.ty == rhizo_net::Type::SeqPacket && r.parked.is_some();
-            let r = if endpoint { &reset } else { r };
-            let made = net.import(r, id).or_else(|_| net.import(&reset, id));
+            let made = match endpoint {
+                true => net.import(&reset(), id),
+                false => net.import(r, id),
+            };
+            let made = made.or_else(|_| net.import(&reset(), id));
             let (h, name) = made.unwrap_or((u32::MAX, None));
             handles.push(h);
             renamed.extend(name);

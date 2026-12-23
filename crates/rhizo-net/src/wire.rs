@@ -488,16 +488,18 @@ impl Net {
                 Some(Some((ip, prefix, router))) => {
                     wire.set_address(Some((ip, prefix)), router.map(|r| r.octets()));
                     self.changes += 1;
+                    self.reset_moved();
                 }
                 Some(None) => {
                     wire.set_address(None, None);
                     wire.dns = [None; 3];
                     self.changes += 1;
+                    self.reset_moved();
                 }
                 None => {}
             }
         }
-        // Datagrams from sources their socket's policy does not allow are
+        // Datagrams from sources their socket does not take are
         // dropped as they arrive, so they never show as readable.
         if changed == PollResult::SocketStateChanged && self.has_policies() {
             for h in 0..self.sockets.len() as Handle {
@@ -573,9 +575,9 @@ impl Net {
         let Some(mine) = self.wire_addr() else {
             return Err(Error::NetUnreach);
         };
-        let local = match self.get(h)?.local {
-            Some(Addr::Inet { port, .. }) => port,
-            _ => self.ephemeral(h, Type::Stream)?,
+        let (local, unbound) = match self.get(h)?.local {
+            Some(Addr::Inet { ip, port }) => (port, ip == ANY),
+            _ => (self.ephemeral(h, Type::Stream)?, true),
         };
         let card = self.card_port()?;
         let domain = self.caller.map_or(0, |c| c.domain);
@@ -615,7 +617,7 @@ impl Net {
             report: true,
             domain,
         };
-        s.refused = false;
+        (s.refused, s.unbound) = (false, unbound);
         self.touch(h);
         Err(Error::InProgress)
     }
@@ -752,6 +754,36 @@ impl Net {
         }
     }
 
+    /// Resets socket `h`, on connection `handle`, and tells its waiters.
+    pub(crate) fn wire_reset(&mut self, h: Handle, handle: SocketHandle, net: u32, domain: u32) {
+        self.wire_abort(handle, net, domain);
+        if let Ok(s) = self.get_mut(h) {
+            s.state = State::Reset { pending: true };
+            s.refused = false;
+            s.eof = true;
+        }
+        self.touch(h);
+    }
+
+    /// Resets the connections made from an address the card no longer has:
+    /// `smoltcp` would close them at its next poll and tell nobody, and who
+    /// waits on them would wait for ever.
+    fn reset_moved(&mut self) {
+        let addr = self.wire_addr().map(|ip| IpAddress::Ipv4(v4(ip)));
+        for h in 0..self.sockets.len() as Handle {
+            let (Ok(s), Some(wire)) = (self.get(h), self.wire.as_ref()) else {
+                continue;
+            };
+            let State::Wire { handle, domain, .. } = s.state else {
+                continue;
+            };
+            let from = wire.sockets.get::<tcp::Socket>(handle).local_endpoint();
+            if from.is_some_and(|e| Some(e.addr) != addr) {
+                self.wire_reset(h, handle, s.net, domain);
+            }
+        }
+    }
+
     /// The cells are done with connection `handle`: it closes, and leaves
     /// `smoltcp` once closed or after [`LINGER`].
     pub(crate) fn wire_close(&mut self, handle: SocketHandle, net: u32, domain: u32) {
@@ -846,7 +878,8 @@ impl Net {
 
     /// Drops the datagrams waiting on `h`'s card port whose source its
     /// network may not hear from (design D7: no command and control by
-    /// UDP), up to the first it may.
+    /// UDP) or that is not the peer it is connected to, up to the first
+    /// other.
     pub(crate) fn drop_denied(&mut self, h: Handle) {
         let Some((udp, net)) = self.get(h).ok().and_then(|s| Some((s.udp?, s.net))) else {
             return;
@@ -859,7 +892,11 @@ impl Net {
                 return;
             };
             let (IpAddress::Ipv4(ip), port) = (meta.endpoint.addr, meta.endpoint.port);
-            if self.allows(net, Proto::Udp, ip.octets(), port) {
+            let from = endpoint(meta.endpoint);
+            let peer = self.get(h).ok().and_then(|s| s.remote.as_ref());
+            if peer.is_none_or(|only| *only == from)
+                && self.allows(net, Proto::Udp, ip.octets(), port)
+            {
                 return;
             }
             if let Some(wire) = self.wire.as_mut() {
