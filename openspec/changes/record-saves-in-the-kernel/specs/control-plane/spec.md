@@ -44,7 +44,7 @@ kernel that cannot check this. The client SHALL still get what the cells of
 its subtree print.
 
 #### Scenario: A scope without the save right
-- **WHEN** a client of a scope started without `--save` suspends a cell of its subtree and asks to save it, in each way
+- **WHEN** a client of a scope started without `--save` suspends a cell of its subtree and asks to save it, in each way, then freezes another into a template and asks to save that
 - **THEN** each save is refused and audited as a scope denial, no byte leaves the kernel, and the client still resumes the cell and reads its output
 
 #### Scenario: A scope on an older kernel
@@ -55,7 +55,9 @@ its subtree print.
 The kernel SHALL record each save before it connects to send it, whoever asked
 for it: the kind of save, the cell, the size and CRC-32C of the bytes, their
 destination and the client's scope. If the transfer fails, it SHALL record
-that and how many bytes may have left. The record of a load's cells SHALL name
+that and how many bytes may have left. If the record cannot be kept or does
+not leave the VM within a second, the kernel SHALL refuse the save and send
+none of it. The record of a load's cells SHALL name
 the size and CRC-32C of the bytes loaded.
 
 #### Scenario: A save without `rhizo save`
@@ -65,3 +67,7 @@ the size and CRC-32C of the bytes loaded.
 #### Scenario: A save cut halfway
 - **WHEN** the listener closes after some of the bytes of a save
 - **THEN** the log has the save's record, then one that says it was cut and at most how many bytes left
+
+#### Scenario: Nobody reads the audit records
+- **WHEN** the host stops reading the control channel, its queue is full, and a save is asked
+- **THEN** the save is refused because the audit log is full and no byte of it leaves, and the same save succeeds once the host reads again

@@ -12,9 +12,7 @@ saved  cell 7  save --with-views of 73400320 bytes, crc 1a2b3c4d, to 10.0.2.2:40
 ```
 
 The three places that send a save go through one function, which records,
-sends what the ring holds over the control channel, and only then connects.
-A VM that dies during the transfer has then already sent the record, though
-the host may not have read it.
+sees the record out of the VM (D7), and only then connects.
 
 The CRC-32C is the one that every file ends in, so it costs nothing more. It
 tells which file a record is of. It proves nothing against someone who
@@ -61,7 +59,9 @@ of a scope (design D14 of `add-cell-hierarchy`), and audits a refusal as a
 scope denial.
 
 It covers every request that sends a cell's bytes to the host: `save` with
-its `track` and `since`, `save --tree` and `save --with-views`. The match over
+its `track` and `since`, `save --tree` and `save --with-views`, of a cell or of
+a template. `freeze` and `fork` stay allowed without it, so a client could
+freeze a cell to save the template instead: that save is refused too. The match over
 the requests names each kind instead of ending in `_`, so a new request does
 not compile until someone decides whether it takes bytes out.
 
@@ -93,3 +93,54 @@ change, but the kernel would trust the relay's decoding.
 A frame of protocol 13 cannot say a scope has no save right, so encoding one
 is an error. `rhizo scope` without `--save` refuses to start on such a kernel,
 saying that it would let the client save. With `--save` it works as today.
+
+## D7. No record, no save
+
+A save whose record cannot be kept is refused, and nothing leaves: the error
+is `Failed`, "the audit log is full: no save goes unrecorded".
+
+Looking at the ring alone is not enough. The kernel empties it into the
+control channel's queue after each round of requests, 4 MiB on a vsock, and a
+queue that fills resets the connection and loses what it held. With a host
+that does not read, the ring would have room, and the record would be lost
+after the save. So, in this order:
+
+1. The ring is emptied into the channel, which leaves it room.
+2. The save is recorded. If the ring dropped it (cells on other CPUs filled it
+   meanwhile, or there is no memory for the ring), the save is refused.
+3. The record goes into the channel, and the kernel waits until the device
+   has taken all that is queued, at most 1 s: the wait it already does before
+   a power off. If that time passes or the connection is gone, the save is
+   refused. The serial line has no queue: writing the record waits for the
+   host by itself.
+
+A refused save may leave its record behind, if the channel takes it late. It
+then says `saved` for bytes that did not leave. The other way round cannot
+happen.
+
+**Cost.** While nobody reads the kernel, every save waits up to 1 s, during
+which no other request is answered, and is refused. The operator's are too:
+`rhizo save` says why, the cell stays suspended, and the save can be asked
+again. With a host that reads, it is one more wait for the device in a request
+that copies a whole cell; task 1.3 measures it.
+
+**Can a client stop the operator's saves?** By reading the code, not for
+longer than the host does not read:
+
+- Requests are served one at a time and the ring is emptied before each save,
+  so what a scoped client causes with its own requests is gone by then.
+- `rhizo up`'s server reads the kernel for all clients and never waits for one
+  of them: a client that does not read its output loses it.
+- Cells on other CPUs can fill the ring only between steps 1 and 2. Since
+  `audit-every-refusal`, what they cause gets half of it at most, so the
+  save's record has the other half. This change builds on that one.
+
+**What it does not promise.** The record has left the VM, not reached the
+disk. The host writes it as it reads it and syncs within a second. If the
+host's disk is full, the server notes the failed append in its console file
+and reads on, and the kernel cannot know. `rhizo save` then refuses by itself,
+because its own record fails; a scoped client's save goes through.
+
+*Rejected.* The host confirming each record before the save goes on: it would
+close that last gap, but takes a new message, and the kernel would wait in the
+middle of a request for an answer on the same channel.

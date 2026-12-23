@@ -8,11 +8,17 @@
   control`: a save of each kind leaves one record whose size and CRC are those
   of the bytes received; a listener that closes halfway leaves two, and one
   that refuses says 0 bytes
-- [ ] 1.3 `rhizo`'s records carry the CRC that crossed (D3); verify the same
+- [ ] 1.3 No record, no save (D7); verify `cargo test -p rhizo-control`: a
+  full ring says it dropped the record; and `cargo xtask test --only control`
+  over a vsock: with the host not reading and the channel's queue filled by a
+  cell's output, a save is refused, its listener gets no connection, and the
+  same save succeeds once the host reads. The pull request has the time the
+  wait adds to a save
+- [ ] 1.4 `rhizo`'s records carry the CRC that crossed (D3); verify the same
   step: the diff saved and loaded there joins the kernel's records by it
 - [ ] 2.1 The kernel refuses a scope without the right (D5); verify the same
-  step: `save`, `--track`, `--since`, `--tree`, `--with-views` and a frozen
-  template are each refused and audited, no listener gets a connection, and
+  step: `save`, `--track`, `--since`, `--tree`, `--with-views`, and the save of
+  a cell the client froze into a template, are each refused and audited, no listener gets a connection, and
   `output` still works; each save succeeds with the right
 - [ ] 2.2 `rhizo scope --save` and the refusal on protocol 13 (D5, D6); verify
   `cargo test -p rhizo-cli`

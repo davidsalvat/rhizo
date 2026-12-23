@@ -13,7 +13,8 @@ protocol itself goes without it.
 
 - The kernel records every save itself, before its first byte leaves: which
   kind of save, the cell, size, CRC-32C, destination and scope. A save cut
-  halfway gets a second record. The `created` record of a load names the
+  halfway gets a second record, and one whose record cannot leave the VM is
+  refused. The `created` record of a load names the
   file's size and CRC-32C.
 - A scoped client saves only if the operator started the scope with
   `rhizo scope N --socket PATH --save`. **BREAKING**: a scope without it
