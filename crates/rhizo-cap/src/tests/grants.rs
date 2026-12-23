@@ -2050,6 +2050,7 @@ fn honest_shapes_of_a_thousand_cells() {
         ("managers-6", 1000),
     ] {
         let units = shape(n, kind);
+        std::println!("{kind}: {units}");
         assert!(units < CHECK_WORK_MAX, "{kind}: {units} units");
     }
 }

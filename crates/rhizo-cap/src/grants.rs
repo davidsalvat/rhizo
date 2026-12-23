@@ -291,9 +291,45 @@ pub struct Grants {
     /// parent when it was counted and the grants held in its subtree plus
     /// the grants on a cell of it (design D10 of `park-idle-cells`, P1).
     /// Derived from the grants and the tree, never recorded.
-    ends: Vec<End>,
+    ends: Ends,
     work: Work,
 }
+
+/// The counts of handle ends, sorted by cell, and how many of them are 0:
+/// a count that reaches 0 stays until they are half the list, then all go
+/// in one pass, so ending many cells is linear (design D10).
+#[derive(Debug, Clone, Default)]
+struct Ends {
+    list: Vec<End>,
+    zeros: usize,
+}
+
+impl Ends {
+    /// The counts that are not 0.
+    fn live(&self) -> impl Iterator<Item = &End> {
+        self.list.iter().filter(|e| e.count != 0)
+    }
+
+    fn find(&self, x: u32) -> Result<usize, usize> {
+        self.list.binary_search_by_key(&x, |e| e.cell)
+    }
+
+    /// Drops the counts at 0 once they are half the list.
+    fn tidy(&mut self) {
+        if self.zeros > self.list.len() / 2 {
+            self.list.retain(|e| e.count != 0);
+            self.zeros = 0;
+        }
+    }
+}
+
+impl PartialEq for Ends {
+    fn eq(&self, other: &Self) -> bool {
+        self.live().eq(other.live())
+    }
+}
+
+impl Eq for Ends {}
 
 /// A cell's count of handle ends in its subtree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,7 +385,7 @@ impl Grants {
             by_holder: Vec::new(),
             by_object: Vec::new(),
             by_grantor: Vec::new(),
-            ends: Vec::new(),
+            ends: Ends::default(),
             work: Work::default(),
         }
     }
@@ -477,7 +513,7 @@ impl Grants {
         // Each grant counts along two chains of ancestors, and a move after
         // it along one more.
         let chains = (2 * n + 1).saturating_mul(DEPTH_MAX as usize);
-        reserve(&mut self.ends, chains)?;
+        reserve(&mut self.ends.list, chains)?;
         reserve(&mut self.slots, n)?;
         reserve(&mut self.by_holder, n)?;
         reserve(&mut self.by_object, n)?;
@@ -569,9 +605,16 @@ impl Grants {
     fn ends_up(&mut self, tree: &Tree, mut x: u32, n: u32) {
         while x != HOST {
             let parent = tree.get(x).map_or(HOST, |c| c.parent());
-            match self.ends.binary_search_by_key(&x, |e| e.cell) {
-                Ok(i) => self.ends[i].count += n,
-                Err(i) => self.ends.insert(
+            match self.ends.find(x) {
+                Ok(i) => {
+                    let e = &mut self.ends.list[i];
+                    if e.count == 0 {
+                        e.parent = parent;
+                        self.ends.zeros -= 1;
+                    }
+                    e.count += n;
+                }
+                Err(i) => self.ends.list.insert(
                     i,
                     End {
                         cell: x,
@@ -595,48 +638,44 @@ impl Grants {
     /// Takes `n` from `x`'s count and its counted ancestors'.
     fn ends_down(&mut self, mut x: u32, n: u32) {
         while x != HOST {
-            let Ok(i) = self.ends.binary_search_by_key(&x, |e| e.cell) else {
+            let Ok(i) = self.ends.find(x) else {
                 return;
             };
-            let e = &mut self.ends[i];
+            let e = &mut self.ends.list[i];
             e.count -= n;
             x = e.parent;
             if e.count == 0 {
-                self.ends.remove(i);
+                self.ends.zeros += 1;
             }
         }
+        self.ends.tidy();
     }
 
     /// How many handle ends cell `x`'s subtree holds (design D10, P1).
     fn ends_of(&self, x: u32) -> u32 {
-        self.ends
-            .binary_search_by_key(&x, |e| e.cell)
-            .map_or(0, |i| self.ends[i].count)
+        self.ends.find(x).map_or(0, |i| self.ends.list[i].count)
     }
 
     /// Makes room for [`moved`](Self::moved), before the tree changes.
     pub fn room_to_move(&mut self) -> Result<(), Error> {
-        reserve(&mut self.ends, DEPTH_MAX as usize)
+        reserve(&mut self.ends.list, DEPTH_MAX as usize)
     }
 
     /// Cell `top` moved in `tree` (a re-parenting or a promotion): its
     /// subtree's handle ends leave its old ancestors for its new ones
     /// (room made by [`room_to_move`](Self::room_to_move)).
     pub fn moved(&mut self, tree: &Tree, top: u32) {
-        let Ok(i) = self.ends.binary_search_by_key(&top, |e| e.cell) else {
+        let Ok(i) = self.ends.find(top) else {
             return;
         };
-        let End { parent, count, .. } = self.ends[i];
+        let End { parent, count, .. } = self.ends.list[i];
         let now = tree.get(top).map_or(HOST, |n| n.parent());
-        if parent == now {
+        if parent == now || count == 0 {
             return;
         }
         self.ends_down(parent, count);
-        let i = self
-            .ends
-            .binary_search_by_key(&top, |e| e.cell)
-            .expect("its own count stays");
-        self.ends[i].parent = now;
+        let i = self.ends.find(top).expect("its own count stays");
+        self.ends.list[i].parent = now;
         self.ends_up(tree, now, count);
     }
 
@@ -939,7 +978,7 @@ impl Grants {
         // The check runs with the old holder's edge still in the table:
         // removing an edge only narrows what anyone reaches.
         self.exposed(tree, &[holder], &[Rec::of(&moved)])?;
-        reserve(&mut self.ends, DEPTH_MAX as usize)?;
+        reserve(&mut self.ends.list, 2 * DEPTH_MAX as usize)?;
         self.ends_down(was, 1);
         self.ends_up(tree, holder, 1);
         // Out of the index and back: it has the room.
@@ -1278,12 +1317,12 @@ impl Grants {
             self.used_mut(id).object = now;
         }
         // Its count follows it, in the room its old entry left.
-        if let Ok(i) = self.ends.binary_search_by_key(&old, |e| e.cell) {
-            let mut e = self.ends.remove(i);
+        if let Ok(i) = self.ends.find(old) {
+            let mut e = self.ends.list.remove(i);
             e.cell = new;
-            let at = self.ends.partition_point(|x| x.cell < new);
-            self.ends.insert(at, e);
-            for e in &mut self.ends {
+            let at = self.ends.list.partition_point(|x| x.cell < new);
+            self.ends.list.insert(at, e);
+            for e in &mut self.ends.list {
                 if e.parent == old {
                     e.parent = new;
                 }
@@ -1449,7 +1488,9 @@ impl Grants {
                 return Err("the host's grants over what it registered");
             }
         }
-        if self.ends != self.ends_afresh(tree) {
+        if self.ends != self.ends_afresh(tree)
+            || self.ends.zeros != self.ends.list.iter().filter(|e| e.count == 0).count()
+        {
             return Err("handle ends counted other than afresh");
         }
         let cells: Vec<u32> = tree.iter().map(|n| n.id()).collect();
@@ -1460,10 +1501,10 @@ impl Grants {
     }
 
     /// The counts of handle ends, made afresh from the grants and `tree`.
-    fn ends_afresh(&self, tree: &Tree) -> Vec<End> {
+    fn ends_afresh(&self, tree: &Tree) -> Ends {
         let mut fresh = Grants::new();
         for (_, g) in self.iter() {
-            fresh.ends.reserve(2 * DEPTH_MAX as usize);
+            fresh.ends.list.reserve(2 * DEPTH_MAX as usize);
             fresh.count(tree, Rec::of(g));
         }
         fresh.ends
