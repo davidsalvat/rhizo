@@ -85,15 +85,13 @@ impl Gang {
     }
 
     /// Keeps every other CPU out of the cell's code until the end of the
-    /// section under the cell's lock (design D7): marks them stale,
-    /// interrupts those that run its code, and waits until they left it.
+    /// section under the cell's lock (design D7): interrupts those that run
+    /// its code, waits until they left it, and marks them stale.
     /// Nothing to do where TLB invalidations are broadcast.
     pub(super) fn hold_others(&self, cpu: usize) {
         if user::TLB_FLUSH_IS_BROADCAST || self.hold.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.clean
-            .store(flushed_by_kernel_on(cpu), Ordering::SeqCst);
         let mut seen = [0u64; MAX_CPUS];
         for (other, word) in seen.iter_mut().enumerate().take(crate::smp::count()) {
             let now = IN_CELL[other].load(Ordering::SeqCst);
@@ -107,6 +105,11 @@ impl Gang {
                 core::hint::spin_loop();
             }
         }
+        // Only now: a CPU that was on its way in, past its look at `hold`,
+        // may have flushed and said so in `clean` until it left, before the
+        // tables change.
+        self.clean
+            .store(flushed_by_kernel_on(cpu), Ordering::SeqCst);
     }
 
     /// Runs thread code of the cell on `cpu` from `regs`; `None` when the
@@ -454,8 +457,11 @@ pub(super) fn start_gang(shared: &Global<Shared>, cpu: usize, live: Box<Live>, k
 }
 
 /// Runs a thread of `ptr`, which `cpu` just joined (design D5): the one it
-/// offered, unless another CPU took it meanwhile.
-pub(super) fn join_gang(shared: &Global<Shared>, cpu: usize, ptr: GangPtr) {
+/// offered, unless another CPU took it meanwhile. `nudged`: a socket of the
+/// cell changed or input came for it while it ran ([`Shared::nudged`]).
+/// While some CPU always runs the cell, it is never filed, and this is where
+/// its waiting threads look again.
+pub(super) fn join_gang(shared: &Global<Shared>, cpu: usize, ptr: GangPtr, nudged: bool) {
     // SAFETY: `cpu` is counted in `Shared::gangs` for this gang (it just
     // joined), so the gang stays alive until it leaves.
     let gang = unsafe { ptr.0.as_ref() };
@@ -465,6 +471,10 @@ pub(super) fn join_gang(shared: &Global<Shared>, cpu: usize, ptr: GangPtr) {
         match &mut cell.offer {
             (spare @ 1.., _) => *spare -= 1,
             (_, wake) => *wake = None,
+        }
+        if nudged {
+            take_input(&mut cell.live);
+            cell.live.cell.threads.wake_io();
         }
         cell.choose(cpu, now_ns(), &mut regs)
     });
