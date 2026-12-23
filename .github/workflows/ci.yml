@@ -107,6 +107,8 @@ jobs:
       # `llama-server` (change `add-accelerators`); here, so that pull
       # requests touching only `cli/` run it too.
       RHIZO_LLAMA: "1"
+      # Checks the workflow files with the pinned actionlint.
+      RHIZO_ACTIONLINT: "1"
     permissions:
       contents: read
       # To cancel the run when these checks fail.
@@ -114,8 +116,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
-      - name: Install actionlint
-        run: bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7 "$HOME/.cargo/bin"
       - name: fmt, clippy (both architectures), host tests, dependency rules, workflow files
         run: cargo xtask check 2>&1 | tee ci.log; exit "${PIPESTATUS[0]}"
       - name: Report the failure as an annotation
