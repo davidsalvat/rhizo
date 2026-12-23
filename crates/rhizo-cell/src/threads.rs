@@ -7,6 +7,7 @@
 
 use crate::Registers;
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 
 /// `-ETIMEDOUT`, the result of a futex wait that timed out.
 const ETIMEDOUT: u64 = -110i64 as u64;
@@ -96,6 +97,37 @@ impl Thread {
                 self.regs.gpr[0] = ETIMEDOUT;
             }
             self.wait = Wait::Ready;
+        }
+    }
+}
+
+/// Swaps two records a few registers at a time, without a copy of either:
+/// `mem::swap` swaps a value this size byte by byte on a strict-alignment
+/// target, and three plain copies move half as much again.
+fn trade_places(a: &mut Thread, b: &mut Thread) {
+    type Word = MaybeUninit<u64>;
+    const COUNT: usize = size_of::<Thread>() / size_of::<Word>();
+    const { assert!(COUNT.is_multiple_of(4) && COUNT * size_of::<Word>() == size_of::<Thread>()) };
+    let a = core::ptr::from_mut(a).cast::<Word>();
+    let b = core::ptr::from_mut(b).cast::<Word>();
+    for i in (0..COUNT).step_by(4) {
+        // SAFETY: `a` and `b` are two distinct, valid records of `COUNT`
+        // words, which any bytes make, padding included, and whose
+        // alignment is at least a word's. Nothing here panics, so each
+        // record ends whole in the other's place.
+        unsafe {
+            let (a, b) = (a.add(i), b.add(i));
+            let (a0, a1, b0, b1) = (a.read(), a.add(1).read(), b.read(), b.add(1).read());
+            let (a2, a3) = (a.add(2).read(), a.add(3).read());
+            let (b2, b3) = (b.add(2).read(), b.add(3).read());
+            a.write(b0);
+            a.add(1).write(b1);
+            a.add(2).write(b2);
+            a.add(3).write(b3);
+            b.write(a0);
+            b.add(1).write(a1);
+            b.add(2).write(a2);
+            b.add(3).write(a3);
         }
     }
 }
@@ -324,18 +356,7 @@ impl Threads {
                 // order before it. The two records trade places, and only
                 // the ones after `i` move: with two threads, nothing does
                 // (design D2 of `fast-thread-switch-aarch64`).
-                let slot: *mut Thread = &mut self.others[i];
-                let current: *mut Thread = &mut self.current;
-                // SAFETY: `slot` and `current` are two distinct, valid,
-                // aligned records; each is read once and written once, and
-                // nothing between can panic, so neither is dropped or
-                // duplicated. Three plain copies: `mem::swap` swaps a value
-                // this size byte by byte on a strict-alignment target.
-                unsafe {
-                    let next = slot.read();
-                    slot.copy_from_nonoverlapping(current, 1);
-                    current.write(next);
-                }
+                trade_places(&mut self.current, &mut self.others[i]);
                 self.others[i..].rotate_left(1);
                 true
             }
