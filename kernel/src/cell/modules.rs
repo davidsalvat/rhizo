@@ -274,12 +274,18 @@ impl Host {
     /// does; a delta file (design D4) loads against the loaded module
     /// whose file has the base digest it names, published, its base page
     /// records sharing that module's template's frames. Refused `NoBase`
-    /// when no such module is loaded.
+    /// when no such module is loaded, and `NoMemory` when the kernel has no
+    /// room for what decoding copies ([`Snapshot::decode_room`]): its
+    /// files, as they are checked and again as they are restored, or the
+    /// whole file of the previous version, as it is upgraded.
     #[cfg_attr(
         not(any(feature = "control", feature = "ktest")),
         allow(dead_code, reason = "used by the control kernel and in-kernel tests")
     )]
     pub fn read_snapshot(&self, bytes: Vec<u8>) -> Result<Snapshot, FormatError> {
+        if !cells_may_take(Snapshot::decode_room(&bytes)) {
+            return Err(FormatError::NoMemory);
+        }
         let base = |digest: &[u8; 64]| {
             let m = self.modules.iter().find(|m| {
                 m.digest == *digest && m.template != 0 && self.is_published(m.template)

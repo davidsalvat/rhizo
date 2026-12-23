@@ -7,11 +7,13 @@
 //!
 //! With the argument `bench` it measures instead, and prints
 //! `create_ns=<n> futex_wake_ns=<n>` (design D10 of `add-threads`). The
-//! in-kernel scheduling tests use five more modes: `starve` (a thread
+//! in-kernel scheduling tests use six more modes: `starve` (a thread
 //! prints and ends the cell while the first spins), `spin <n>` (`n`
-//! threads spin forever), `park` (every thread waits forever), `wake` (one
-//! thread waits for a byte on a socket, prints `woken` and ends the cell,
-//! while two others spin, one of which sends it first) and `pause`
+//! threads spin forever), `park` (every thread waits forever), `crowd`
+//! ([`CROWD`] threads wait forever, each on a page of stack, after it
+//! prints `crowd`), `wake` (one thread waits for a byte on a socket,
+//! prints `woken` and ends the cell, while two others spin, one of which
+//! sends it first) and `pause`
 //! (it prints `ready`, wakes a thread that yields four times and then
 //! waits forever, sleeps 20 ms, prints `done` and ends: a template whose
 //! pause starts while another of its threads can still run, as Node.js's
@@ -448,6 +450,11 @@ fn send_and_spin() -> ! {
 
 static PARKED: AtomicU32 = AtomicU32::new(0);
 
+/// Threads of `crowd`: thousands, as a cell may have, whose table takes
+/// megabytes of the kernel's memory when the cell is copied.
+const CROWD: usize = 4000;
+static CROWD_TIDS: [AtomicU32; CROWD] = [const { AtomicU32::new(0) }; CROWD];
+
 extern "C" fn park(_: usize) -> usize {
     loop {
         futex_wait(&PARKED, 0, None, ANY);
@@ -494,6 +501,16 @@ fn main() -> i32 {
         (Some(b"wake"), _) => send_and_spin(),
         (Some(b"park"), _) => {
             start(0, park, 0);
+            park(0);
+        }
+        (Some(b"crowd"), _) => {
+            let stacks = syscall(nr::MMAP, [0, CROWD * 4096, 3, 0x22, usize::MAX, 0]);
+            check(stacks > 0, "mmap");
+            for (i, tid) in CROWD_TIDS.iter().enumerate() {
+                let top = stacks as usize + (i + 1) * 4096;
+                check(spawn_thread(park, 0, top, 0, tid) > 0, "clone");
+            }
+            print(b"crowd\n");
             park(0);
         }
         _ => {}
