@@ -72,8 +72,8 @@ so their records may fill the whole ring, though the program that holds the
 socket may be one the operator trusts less. The kernel sends its records out
 after each batch of requests it reads, so such a program can displace what is
 recorded in the same batch as its own: counted as dropped, without a name.
- Memory: 15 KiB for the folds instead of 2, taken once at the
-first denial.
+
+Memory: 15 KiB for the folds instead of 2, taken once at the first denial.
 
 ## D4. Cost
 
