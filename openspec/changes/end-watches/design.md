@@ -49,7 +49,13 @@ the review).**
 (a) **`Request::Unwatch { id, cells }`.** `id` is the identifier of an
 `output`, `run` or `fork` request; `cells` are the cells it watches.
 - The kernel takes `id` out of the list of each cell named. A cell that
-  is gone, or outside a scoped request's subtree, is skipped.
+  is gone is skipped.
+- **Unscoped, the relay's alone (decided by the coordinator, second
+  review).** The relay sends it unscoped, also for a scoped client's
+  watch, and the kernel refuses a scoped `unwatch` (`Denied`). Scoped,
+  it would fail with `NoCell` once the scope's root ended, and skip a
+  cell moved out of the subtree since: in both cases the watch would
+  stay.
 - The reply is `Done` with no body, whether or not `id` was listed, so
   that an `unwatch` racing a cell's end is no error.
 - With no watcher left, a cell's output is kept as before its first
@@ -61,7 +67,12 @@ the review).**
   by identifier, as `entry()` does for every request that names a
   cell, took 0.48 to 0.56 ms. In a guest under TCG both are many times
   that, over 1 ms. So `unwatch` names the cells, and costs one lookup
-  per cell, like any request on a cell. An index of cells by
+  per cell: a binary search, as the table is in order of identifier
+  (`Server::at`), then at most 16 watchers. With 65,536 cells: for 1
+  cell, at most 17 comparisons of identifiers and 16 of watchers; for a
+  watching fork of 1,024 cells, at most 17,408 and 16,384, where a walk
+  of the table testing each against the names would make up to
+  67,108,864. An index of cells by
   identifier, which would make every such lookup constant, is another
   change.
 - **The relay always knows the cells.** For `output`, the request names
@@ -136,20 +147,35 @@ dropped.
   - **When the live client closes too.** Chunks read before the relay
     saw it go were that client's, and are not held. Chunks read after
     are held under rule 2.
-- **Rule 2: held once.** Of the cell's gone routes, only the one whose
-  watch was accepted first (the **holder**) has its chunks held.
-  Chunks on the other gone routes are dropped. This is exact:
-  - The holder is still listed in the kernel, as its `unwatch` is not
-    done.
-  - So every chunk the kernel sent to a later watch it also sent to
-    the holder.
-- **When the holder's `Done` comes first.** The next gone route in
-  acceptance order becomes the holder.
-  - The kernel had taken the old holder out before it sent any chunk
-    that follows that `Done` in the channel.
-  - So chunks before the `Done` were held from the old holder, and
-    chunks after it are held from the new one. None is held twice,
-    and none is missed.
+- **Rule 2: held once, by its copies (second review).** The kernel
+  sends each chunk to all of a cell's watches one after the other, in
+  the order it accepted them, with no other frame between (`flush`).
+  The relay's order of the cell's routes is the same, as every change
+  to the kernel's list (a `Done` for an `output`, an `Ended`, the
+  `Done` of an `unwatch`) comes to the relay in the channel's order.
+  So the relay reads a chunk's copies as a round, and knows its last
+  one: the copy for the last route.
+  - It counts the copies it gives to live clients, less those whose
+    write fails. Once the last copy is read, and its write done, the
+    chunk is held if that count is 0, once.
+  - Liveness is taken per copy, so a client seen gone between two
+    copies is counted right: with the order [A gone, `unwatch`
+    pending; B gone but not seen yet], A's copy finds B live; B's copy
+    is held, read gone or not written.
+  - An earlier rule, holding only from the gone route accepted first,
+    lost the chunk in that case: B, not the holder, had its copy
+    dropped.
+- **Output not written (`missed`, found in the code).** The relay
+  writes a frame after reading it, unlocked. A write that fails makes
+  the client gone, first in the relay's state and then in its table
+  of streams, so no frame is left unwritten while its route still
+  looks live. The output is given back:
+  - **A copy.** It counts as not given to a live client, under rule 2.
+  - **Held output handed to a new watch at its `Done`.** That output
+    was that watch's alone, so it is held again if no live watch is
+    left on the cell.
+- **A request read after its client went.** Its route is gone from
+  the start, and its watch is ended once the kernel accepts it.
 - **Rule 3: given once, in order, only to what the kernel accepted.**
   - **To whom.** The held chunks of a cell go to the next `output`
     request on that cell, only after the kernel's `Done` for it. A
@@ -164,7 +190,9 @@ dropped.
 - **An `Ended` on a gone route is not held.** The kernel sends one
   again to the next watcher.
 - **Room.**
-  - Each cell holds up to 1 MiB, the newest kept, as the kernel keeps.
+  - Each cell holds up to 1 MiB, the newest kept, as the kernel keeps,
+    in one queue of bytes: many small chunks cost no more than their
+    bytes. It goes out in frames of `MAX_OUTPUT`.
   - The whole relay holds up to 16 MiB. Past that, the buffer of the
     cell held into least recently is dropped whole, which covers cells
     nobody attaches to again.
@@ -205,8 +233,9 @@ dropped.
   0x23 (`list-in-parts` takes 0x22).
 - **Encoding.** `Request::Unwatch` encodes only at that version;
   `encode_as` of an older version returns `Error::Version`.
-- **An older kernel.** The relay sends no `unwatch` to a kernel that
-  speaks the version before. D3 still keeps the lost line for the next
+- **An older kernel.** The relay sends no `unwatch` to a kernel of a
+  version before the one that brought it (`UNWATCH_VERSION`, not the
+  current version, so that it stays right after the next bump). D3 still keeps the lost line for the next
   `attach`, but the kernel's list still grows.
 
 ## Tests

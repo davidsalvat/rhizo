@@ -4,9 +4,12 @@
 //! returns. A client that goes has its watches ended with `unwatch`, and
 //! output the kernel sent to a watch whose client went is kept for the
 //! next `output` the kernel accepts on that cell, when no client that
-//! watched it live saw it.
+//! watched it live took it.
 
-use rhizo_control::{Body, Error, Frame, Message, Request, VERSION, encode_frame_as};
+use rhizo_control::{
+    Body, Decoder, Error, Frame, Item, MAX_OUTPUT, Message, Request, UNWATCH_VERSION,
+    encode_frame_as,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// A client of the relay.
@@ -17,12 +20,22 @@ pub type Client = u64;
 pub enum Out {
     /// These bytes go to this client.
     Client(Client, Vec<u8>),
-    /// Output of a watched cell goes to this client, for this route: if
-    /// it cannot be written, the client is gone and the output is given
-    /// back with [`Watches::missed`].
-    Watch(Client, u32, Vec<u8>),
+    /// Output of a watched cell goes to this client: if it cannot be
+    /// written, the client is gone and the output is given back with
+    /// [`Watches::missed`].
+    Watch(Client, Chunk, Vec<u8>),
     /// This frame goes to the kernel.
     Kernel(Vec<u8>),
+}
+
+/// What output written to a watch was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chunk {
+    /// The kernel's copy, for one of its watches, of a chunk of this
+    /// cell's output.
+    Copy(u32),
+    /// Output of this cell the relay held, given to a new watch.
+    Held(u32),
 }
 
 /// Most output held for one cell: the newest, as the kernel keeps.
@@ -43,8 +56,6 @@ struct Route {
     ends: Option<usize>,
     /// The cell an `output` or a `kill` names, to forget held output.
     cell: Option<(u32, bool)>,
-    /// The subtree a scoped request was limited to.
-    scope: Option<u32>,
     /// The cells it watches, once the kernel accepted the watch.
     cells: Vec<u32>,
     accepted: bool,
@@ -54,10 +65,21 @@ struct Route {
 
 #[derive(Default)]
 struct Held {
-    chunks: VecDeque<Vec<u8>>,
-    bytes: usize,
+    bytes: VecDeque<u8>,
     /// When output was last held into it.
     touched: u64,
+}
+
+/// The kernel sends each chunk of a cell's output to its watches one after
+/// the other, in the order it accepted them, which is the relay's order
+/// too: the copies of one chunk.
+struct Round {
+    /// The place in the cell's watches of the last copy read.
+    at: usize,
+    /// The copies written to live clients, less those that failed.
+    live: usize,
+    /// The copy for the last watch was read.
+    done: bool,
 }
 
 /// The relay's state.
@@ -66,6 +88,8 @@ pub struct Watches {
     /// Each cell's accepted watches, in the order the kernel accepted them.
     watches: HashMap<u32, Vec<u32>>,
     held: HashMap<u32, Held>,
+    /// Each cell's chunk whose copies are being read.
+    rounds: HashMap<u32, Round>,
     total: usize,
     ticks: u64,
     /// Cells seen ending, whose `kill` forgets them.
@@ -73,8 +97,10 @@ pub struct Watches {
     /// The `unwatch`es sent, by identifier, and the route each ends.
     unwatches: HashMap<u32, u32>,
     next: u32,
-    /// The kernel knows `unwatch` (it speaks [`VERSION`]).
+    /// The kernel knows `unwatch`.
     unwatch: bool,
+    /// The clients connected: a request of any other is of one gone.
+    clients: HashSet<Client>,
 }
 
 /// How many cells' ends a request streams: one for `output`, those of its
@@ -106,13 +132,20 @@ impl Watches {
             routes: HashMap::new(),
             watches: HashMap::new(),
             held: HashMap::new(),
+            rounds: HashMap::new(),
             total: 0,
             ticks: 0,
             ended: HashSet::new(),
             unwatches: HashMap::new(),
             next: 1,
-            unwatch: version == VERSION,
+            unwatch: version >= UNWATCH_VERSION,
+            clients: HashSet::new(),
         }
+    }
+
+    /// `client` connected.
+    pub fn client(&mut self, client: Client) {
+        self.clients.insert(client);
     }
 
     /// A client's request: the frame to send to the kernel, under an
@@ -140,13 +173,10 @@ impl Watches {
                 version: frame.version,
                 ends: request.as_ref().and_then(streams),
                 cell: request.as_ref().and_then(cell_of),
-                scope: match request {
-                    Some(Request::Scoped { root, .. }) => Some(root),
-                    _ => None,
-                },
                 cells: Vec::new(),
                 accepted: false,
-                gone: false,
+                // Read after it went: its watch ends once accepted.
+                gone: !self.clients.contains(&client),
             },
         );
         Ok(encode_frame_as(
@@ -157,8 +187,9 @@ impl Watches {
         ))
     }
 
-    /// `client` went: its watches end.
+    /// `client` went: its watches end. Once only, whoever saw it first.
     pub fn gone(&mut self, client: Client) -> Vec<Out> {
+        self.clients.remove(&client);
         let mut ids: Vec<u32> = self
             .routes
             .iter()
@@ -191,9 +222,11 @@ impl Watches {
         let to_client = |r: &Route| {
             (!r.gone).then(|| {
                 let bytes = encode_frame_as(frame.version, frame.kind, r.id, &frame.payload);
-                match r.accepted {
-                    true => Out::Watch(r.client, frame.id, bytes),
-                    false => Out::Client(r.client, bytes),
+                match Message::decode(frame) {
+                    Ok(Message::Output { cell, .. }) => {
+                        Out::Watch(r.client, Chunk::Copy(cell), bytes)
+                    }
+                    _ => Out::Client(r.client, bytes),
                 }
             })
         };
@@ -233,16 +266,39 @@ impl Watches {
                     && let Some(held) = self.held.remove(&cell)
                 {
                     // Rule 3: right after the `Done`, before anything else.
-                    self.total -= held.bytes;
-                    out.extend(held.chunks.into_iter().map(|data| {
+                    self.total -= held.bytes.len();
+                    let held = Vec::from(held.bytes);
+                    out.extend(held.chunks(MAX_OUTPUT).map(|data| {
+                        let data = data.to_vec();
                         let bytes = Message::Output { cell, data }.encode_as(version, id);
-                        Out::Watch(client, frame.id, bytes)
+                        Out::Watch(client, Chunk::Held(cell), bytes)
                     }));
                 }
             }
             (Ok(Message::Output { cell, data }), Some(_)) => {
-                if route.gone && self.holds(frame.id, cell) {
-                    self.hold(cell, data);
+                // Rules 1 and 2: once all copies are read, the chunk is
+                // held if no live client took it.
+                let gone = route.gone;
+                let order = self.watches.get(&cell).map_or(&[][..], Vec::as_slice);
+                let at = order.iter().position(|&r| r == frame.id).unwrap_or(0);
+                let last = at + 1 >= order.len();
+                let round = self.rounds.entry(cell).or_insert(Round {
+                    at,
+                    live: 0,
+                    done: true,
+                });
+                if round.done || at <= round.at {
+                    *round = Round {
+                        at,
+                        live: 0,
+                        done: false,
+                    };
+                }
+                round.at = at;
+                round.done = last;
+                round.live += usize::from(!gone);
+                if last && round.live == 0 {
+                    self.hold(cell, &data);
                 }
             }
             (Ok(Message::Ended { cell, .. }), Some(ends)) => {
@@ -281,18 +337,35 @@ impl Watches {
         out
     }
 
-    /// Output written for route `id` that its client, gone, did not take
-    /// ([`Out::Watch`]): held as if it had come on a gone route.
-    pub fn missed(&mut self, id: u32, bytes: &[u8]) {
-        let mut decoder = rhizo_control::Decoder::any_version();
+    /// Output that could not be written ([`Out::Watch`]), its client
+    /// gone (and given to [`Watches::gone`] first): a copy is held if
+    /// it was the last of its chunk and no live client took one, output
+    /// held before if no live watch is left on the cell.
+    pub fn missed(&mut self, chunk: Chunk, bytes: &[u8]) {
+        let mut decoder = Decoder::any_version();
         let frame = bytes.iter().find_map(|&b| match decoder.push(b) {
-            Some(rhizo_control::Item::Frame(f)) => Some(f),
+            Some(Item::Frame(f)) => Some(f),
             _ => None,
         });
-        if let Some(Ok(Message::Output { cell, data })) = frame.as_ref().map(Message::decode)
-            && self.holds(id, cell)
-        {
-            self.hold(cell, data);
+        let Some(Ok(Message::Output { data, .. })) = frame.as_ref().map(Message::decode) else {
+            return;
+        };
+        match chunk {
+            Chunk::Copy(cell) => {
+                let Some(round) = self.rounds.get_mut(&cell) else {
+                    return;
+                };
+                round.live = round.live.saturating_sub(1);
+                if round.done && round.live == 0 {
+                    self.hold(cell, &data);
+                }
+            }
+            Chunk::Held(cell) => {
+                let live = |r: &u32| self.routes.get(r).is_some_and(|r| !r.gone);
+                if !self.watches.get(&cell).is_some_and(|o| o.iter().any(live)) {
+                    self.hold(cell, &data);
+                }
+            }
         }
     }
 
@@ -307,53 +380,25 @@ impl Watches {
         if !self.unwatch {
             return None;
         }
-        let route = &self.routes[&id];
-        let mut request = Request::Unwatch {
+        // Unscoped: the relay's own request (design D1).
+        let request = Request::Unwatch {
             id,
-            cells: route.cells.clone(),
+            cells: self.routes[&id].cells.clone(),
         };
-        if let Some(root) = route.scope {
-            request = Request::Scoped {
-                root,
-                request: Box::new(request),
-            };
-        }
         let sent = self.id();
         self.unwatches.insert(sent, id);
         Some(Out::Kernel(request.encode(sent)))
     }
 
-    /// Rule 1 and 2: output on gone route `id` is held only when no live
-    /// route accepted on `cell` saw it, and only from the gone route
-    /// accepted first.
-    fn holds(&self, id: u32, cell: u32) -> bool {
-        let Some(order) = self.watches.get(&cell) else {
-            return false;
-        };
-        let gone = |r: &u32| self.routes.get(r).is_some_and(|r| r.gone);
-        !order.iter().any(|r| !gone(r)) && order.iter().find(|r| gone(r)) == Some(&id)
-    }
-
-    fn hold(&mut self, cell: u32, data: Vec<u8>) {
+    fn hold(&mut self, cell: u32, data: &[u8]) {
         self.ticks += 1;
         let held = self.held.entry(cell).or_default();
         held.touched = self.ticks;
-        held.bytes += data.len();
+        held.bytes.extend(data);
         self.total += data.len();
-        held.chunks.push_back(data);
-        while held.bytes > HELD_PER_CELL {
-            let mut first = held.chunks.pop_front().expect("bytes are in chunks");
-            let over = held.bytes - HELD_PER_CELL;
-            if first.len() > over {
-                first.drain(..over);
-                held.bytes -= over;
-                self.total -= over;
-                held.chunks.push_front(first);
-            } else {
-                held.bytes -= first.len();
-                self.total -= first.len();
-            }
-        }
+        let over = held.bytes.len().saturating_sub(HELD_PER_CELL);
+        held.bytes.drain(..over);
+        self.total -= over;
         while self.total > HELD {
             let oldest = self
                 .held
@@ -368,7 +413,7 @@ impl Watches {
     /// Drops the output held for `cell`, a cell the kernel forgot.
     fn forget(&mut self, cell: u32) {
         if let Some(held) = self.held.remove(&cell) {
-            self.total -= held.bytes;
+            self.total -= held.bytes.len();
         }
     }
 
@@ -379,6 +424,7 @@ impl Watches {
                     order.retain(|&r| r != id);
                     if order.is_empty() {
                         self.watches.remove(&cell);
+                        self.rounds.remove(&cell);
                     }
                 }
             }

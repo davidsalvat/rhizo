@@ -11,7 +11,7 @@
 
 ## 2. Kernel
 
-- [ ] 2.1 `unwatch` by identifier and cells (scoped: the subtree only) and the bounds of 8 scoped and 16 unscoped watchers on `output` (D1, D4); verify the `control` step's new scenarios on both architectures, among them "Two closed watches", "A live watcher saw it" and "A scoped client cannot lock the operator out"
+- [ ] 2.1 `unwatch` by identifier and cells, unscoped (a scoped one refused), and the bounds of 8 scoped and 16 unscoped watchers on `output` (D1, D4); verify the `control` step's new scenarios on both architectures, among them "Two closed watches", "A live watcher saw it" and "A scoped client cannot lock the operator out"
 
 ## 3. Relay
 

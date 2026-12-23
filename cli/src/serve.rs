@@ -152,47 +152,37 @@ impl Relay {
     }
 
     /// Does what the relay's state returned: a client that cannot be
-    /// written to is gone.
+    /// written to is gone, and the output it missed is given back.
     fn run(&self, out: Vec<Out>) {
-        let (mut gone, mut missed) = (Vec::new(), Vec::new());
         for o in out {
-            let (c, bytes, watch) = match o {
+            let (c, bytes, chunk) = match o {
                 Out::Kernel(bytes) => {
                     let _ = self.kernel.send(&bytes);
                     continue;
                 }
                 Out::Client(c, bytes) => (c, bytes, None),
-                Out::Watch(c, route, bytes) => (c, bytes, Some(route)),
+                Out::Watch(c, chunk, bytes) => (c, bytes, Some(chunk)),
             };
-            let written = !gone.contains(&c) && {
-                let stream = lock(&self.clients).get(&c).cloned();
-                stream.is_some_and(|s| lock(&s).write_all(&bytes).is_ok())
-            };
-            if !written {
-                if !gone.contains(&c) {
-                    gone.push(c);
-                }
-                if let Some(route) = watch {
-                    missed.push((route, bytes));
-                }
+            let stream = lock(&self.clients).get(&c).cloned();
+            if stream.is_some_and(|s| lock(&s).write_all(&bytes).is_ok()) {
+                continue;
             }
-        }
-        for &c in &gone {
+            // In turn: a later copy of the same chunk may still go to a
+            // live client.
             self.gone(c);
-        }
-        let mut watches = lock(&self.watches);
-        for (route, bytes) in missed {
-            watches.missed(route, &bytes);
+            if let Some(chunk) = chunk {
+                lock(&self.watches).missed(chunk, &bytes);
+            }
         }
     }
 
     /// Client `c` went (a read of 0 or an error, or a failed write): its
-    /// watches end.
+    /// watches end. The relay's state knows first, so that no output
+    /// for it is lost unwritten and no watch it asks for after stays.
     fn gone(&self, c: Client) {
-        if lock(&self.clients).remove(&c).is_some() {
-            let out = lock(&self.watches).gone(c);
-            self.run(out);
-        }
+        let out = lock(&self.watches).gone(c);
+        lock(&self.clients).remove(&c);
+        self.run(out);
     }
 
     /// Relays one client's requests to the kernel.
@@ -202,6 +192,7 @@ impl Relay {
         };
         let writer = Arc::new(Mutex::new(writer));
         let c = self.next.fetch_add(1, Ordering::Relaxed);
+        lock(&self.watches).client(c);
         lock(&self.clients).insert(c, Arc::clone(&writer));
         let mut reader = stream;
         let mut decoder = Decoder::any_version();

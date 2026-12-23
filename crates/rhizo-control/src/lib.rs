@@ -62,6 +62,9 @@ pub const VERSION: u8 = 7;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
 pub const PREVIOUS: u8 = 6;
+/// The version that brought `unwatch` (change `end-watches`): a kernel
+/// of an older one keeps a watch until its cell ends.
+pub const UNWATCH_VERSION: u8 = 7;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.

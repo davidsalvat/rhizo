@@ -531,15 +531,6 @@ impl Server {
     /// let through or refused (design D18).
     pub(super) fn scoped(&mut self, id: u32, root: u32, request: Request) -> Outcome {
         let top = self.node_of(root)?;
-        let request = match request {
-            // Cells outside the subtree are skipped, not refused (design
-            // D1 of `end-watches`).
-            Request::Unwatch { id, cells } => Request::Unwatch {
-                id,
-                cells: cells.into_iter().filter(|&c| self.inside(top, c)).collect(),
-            },
-            request => request,
-        };
         let (name, target) = super::about(&request);
         // Where a transfer goes, never its token.
         let to = match &request {
@@ -684,6 +675,11 @@ impl Server {
                 if let Some((_, cell)) = bind.iter().find(|(_, c)| !inside(self, *c)) {
                     return out(&format!("cell {cell}"));
                 }
+            }
+            // The host's server ends its clients' watches, unscoped
+            // (design D1 of `end-watches`).
+            Request::Unwatch { .. } => {
+                return Err((Error::Denied, String::from("unwatch is the host's")));
             }
             Request::Grants(0) => return out("the whole grant table"),
             Request::Grants(cell) if !inside(self, *cell) => {

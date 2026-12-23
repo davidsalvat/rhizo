@@ -605,10 +605,13 @@ impl Server {
                 Ok(Body::None)
             }
             // Listed or not, gone or not: an end racing the cell's is no
-            // error (design D1 of `end-watches`).
+            // error. One lookup a cell, the table in order of identifier
+            // (design D1 of `end-watches`).
             Request::Unwatch { id: watch, cells } => {
-                for entry in self.cells.iter_mut().filter(|e| cells.contains(&e.id)) {
-                    entry.watchers.retain(|&w| w != watch);
+                for cell in cells {
+                    if let Ok(i) = self.cells.binary_search_by_key(&cell, |e| e.id) {
+                        self.cells[i].watchers.retain(|&w| w != watch);
+                    }
                 }
                 Ok(Body::None)
             }
