@@ -4,6 +4,11 @@
 //! address", and names the base by the BLAKE2b-512 digest of its file. It
 //! loads only against that base, whose frames those pages then share: one
 //! copy of CPython for every Python module, in memory and on disk.
+//!
+//! A diff save (change `diff-save`) is a delta file too, whose base is the
+//! cell's previous tracked save: the host names that base by digest
+//! ([`name_base`]) and rebuilds the whole file before a load
+//! ([`rebuild`], design D3).
 
 use super::*;
 
@@ -172,8 +177,176 @@ pub fn delta(
     b.extend_from_slice(&full.bytes[full.files_at()..full.tree]);
     let mut tree = full.bytes[full.tree..].to_vec();
     tree::add_base(&mut tree, digest);
+    // No export id: a file naming a base by digest with one is a diff
+    // save (`is_diff_save`), which `rhizo load` rebuilds.
+    tree::set_ids(&mut tree, 0, 0);
     b.extend_from_slice(&tree);
     let sum = crc(&b);
     b.extend_from_slice(&sum.to_le_bytes());
     Ok(b)
+}
+
+/// What the host reads of a saved file to save or load diffs (change
+/// `diff-save`, design D2 and D3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Saved {
+    /// The export id of a tracked save, 0 for an untracked one.
+    pub export_id: u64,
+    /// The export id of the save a diff the kernel wrote is relative to;
+    /// 0 for a whole file, or once the host named its base.
+    pub since: u64,
+    /// The digest of the base file a diff the host named loads against.
+    pub base: Option<[u8; 64]>,
+}
+
+/// The ids and base of `file`, an exported snapshot of the current format
+/// version, its checksum and tree section checked; its pages are not.
+pub fn saved(file: &[u8], crc: Crc32c) -> Result<Saved, FormatError> {
+    let tree = tree_section(file, crc)?;
+    let (export_id, since) = tree::ids(tree);
+    Ok(Saved {
+        export_id,
+        since,
+        base: tree::base(tree),
+    })
+}
+
+/// The tree section of `file`, as [`saved`] checks it, without its length.
+fn tree_section(file: &[u8], crc: Crc32c) -> Result<&[u8], FormatError> {
+    if file.len() < HEADER + STATE + CHECKSUM {
+        return Err(FormatError::Truncated);
+    }
+    if &file[..8] != MAGIC {
+        return Err(FormatError::BadMagic);
+    }
+    let version = u32::from_le_bytes([file[8], file[9], file[10], file[11]]);
+    if version != VERSION {
+        return Err(FormatError::Version(version));
+    }
+    let (b, sum) = file.split_at(file.len() - CHECKSUM);
+    if crc(b).to_le_bytes() != sum {
+        return Err(FormatError::Checksum);
+    }
+    let at = section_after(b, 3)?;
+    if b.len() < at + 8 || u64_at(b, at) != (b.len() - at - 8) as u64 {
+        return Err(FormatError::Truncated);
+    }
+    let tree = &b[at + 8..];
+    tree::decode(tree).ok_or(FormatError::BadTree)?;
+    Ok(tree)
+}
+
+/// Whether `file` is a diff save the host named (change `diff-save`): it
+/// names its base by digest and has an export id, being tracked. A
+/// module's delta file ([`delta`]) names its base too, with no export
+/// id: the kernel loads it against the module it holds.
+pub fn is_diff_save(file: &[u8], crc: Crc32c) -> bool {
+    saved(file, crc).is_ok_and(|s| s.base.is_some() && s.export_id != 0)
+}
+
+/// `diff`, a diff the kernel wrote (it names the save it is relative to
+/// by export id), naming that save's file by its digest `digest` instead
+/// (design D2 of `diff-save`), as delta files name their base. `BadTree`
+/// if `diff` is not such a diff.
+pub fn name_base(diff: &[u8], digest: &[u8; 64], crc: Crc32c) -> Result<Vec<u8>, FormatError> {
+    let found = saved(diff, crc)?;
+    if found.since == 0 || found.base.is_some() {
+        return Err(FormatError::BadTree);
+    }
+    let mut b = diff[..diff.len() - CHECKSUM].to_vec();
+    let at = section_after(&b, 3)?;
+    let mut tree = b.split_off(at);
+    tree::add_base(&mut tree, digest);
+    b.extend_from_slice(&tree);
+    let sum = crc(&b);
+    b.extend_from_slice(&sum.to_le_bytes());
+    Ok(b)
+}
+
+/// The whole file of `diff`, a file naming its base by digest, against
+/// `base`, that base's file, itself whole (design D3 of `diff-save`): what
+/// a whole save of the same cell restores. The caller found `base` by
+/// the digest `diff` names. It keeps `diff`'s export id.
+pub fn rebuild(diff: &[u8], base: &[u8], crc: Crc32c) -> Result<Vec<u8>, FormatError> {
+    saved(diff, crc)?.base.ok_or(FormatError::NoBase)?;
+    let machine = match u16::from_le_bytes([diff[12], diff[13]]) {
+        183 => Machine::Aarch64,
+        62 => Machine::X86_64,
+        found => {
+            return Err(FormatError::Machine {
+                expected: Machine::X86_64 as u16,
+                found,
+            });
+        }
+    };
+    let base = Snapshot::from_bytes(base.to_vec(), machine, crc)?;
+    let whole = Snapshot::from_bytes_on(diff.to_vec(), machine, crc, |_| Some(&base), |_, _| {})?;
+    Ok(whole.sealed(whole.bytes.clone(), crc))
+}
+
+/// Why a chain of diffs is not rebuilt ([`rebuild_chain`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChainError {
+    /// No file has the digest a file of the chain names as its base.
+    Missing([u8; 64]),
+    /// The file found for a base does not have the digest named.
+    NotItsBase([u8; 64]),
+    /// A base the chain names twice: it would loop.
+    Loop([u8; 64]),
+    /// File `link` of the chain (0 the file loaded) is not a snapshot
+    /// this code reads, or does not rebuild against its base.
+    Format { link: usize, error: FormatError },
+}
+
+/// The whole file of `file` (design D3 of `diff-save`): itself if it is
+/// no diff save ([`is_diff_save`]: a module's delta stays as it is);
+/// else rebuilt, through the chain of diffs it heads, against the first
+/// whole file. `find` gives the file it holds for a
+/// digest, and `digest` computes a file's (BLAKE2b-512 on the host): each
+/// base is checked to be the one named before a page of it is used.
+/// Each link costs one decode of the file before it, made whole, so a
+/// chain of `n` links costs `n` whole files, not `n` squared; the diffs
+/// of the chain are held at once.
+pub fn rebuild_chain(
+    file: Vec<u8>,
+    mut find: impl FnMut(&[u8; 64]) -> Option<Vec<u8>>,
+    digest: impl Fn(&[u8]) -> [u8; 64],
+    crc: Crc32c,
+) -> Result<Vec<u8>, ChainError> {
+    let names = |link: usize, b: &[u8]| {
+        saved(b, crc)
+            .map(|s| s.base)
+            .map_err(|error| ChainError::Format { link, error })
+    };
+    if !is_diff_save(&file, crc) {
+        return Ok(file);
+    }
+    let Some(mut named) = names(0, &file)? else {
+        return Ok(file);
+    };
+    let mut chain = alloc::vec![file];
+    let mut seen = alloc::collections::BTreeSet::new();
+    let first = loop {
+        if !seen.insert(named) {
+            return Err(ChainError::Loop(named));
+        }
+        let base = find(&named).ok_or(ChainError::Missing(named))?;
+        if digest(&base) != named {
+            return Err(ChainError::NotItsBase(named));
+        }
+        match names(chain.len(), &base)? {
+            Some(next) => {
+                chain.push(base);
+                named = next;
+            }
+            None => break base,
+        }
+    };
+    chain
+        .into_iter()
+        .enumerate()
+        .rev()
+        .try_fold(first, |whole, (link, diff)| {
+            rebuild(&diff, &whole, crc).map_err(|error| ChainError::Format { link, error })
+        })
 }
