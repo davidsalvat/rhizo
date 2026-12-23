@@ -3,11 +3,11 @@
 ## 0. Design
 
 - [x] 0.1 Proposal, design and delta specs; verify `openspec validate end-watches --strict`
-- [ ] 0.2 The coordinator's decisions on D1 to D4 and the protocol version (D5) recorded in the design
+- [x] 0.2 The coordinator's decisions on D1 to D4 and the protocol version (D5) recorded in the design
 
 ## 1. Libraries
 
-- [ ] 1.1 `rhizo-control`: `Request::Unwatch` at the new version, refused by `encode_as` of the version before; verify `cargo test -p rhizo-control`
+- [x] 1.1 `rhizo-control`: `Request::Unwatch` at the new version, refused by `encode_as` of the version before; verify `cargo test -p rhizo-control`
 
 ## 2. Kernel
 

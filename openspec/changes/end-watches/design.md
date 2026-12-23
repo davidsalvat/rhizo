@@ -200,9 +200,9 @@ dropped.
 
 ## D5. Protocol version
 
-- **The number.** The new request needs a version, which the
-  coordinator gives when the code is ready (volumes hold 8, and
-  `list-in-parts` was told 10).
+- **The number.** Version 9, previous 8, decided by the coordinator:
+  `list-in-parts` takes 8, and this change lands after it. Request kind
+  0x23 (`list-in-parts` takes 0x22).
 - **Encoding.** `Request::Unwatch` encodes only at that version;
   `encode_as` of an older version returns `Error::Version`.
 - **An older kernel.** The relay sends no `unwatch` to a kernel that
@@ -238,10 +238,13 @@ dropped.
   - "A live watcher saw it": with one `attach` open and one closed,
     the cell prints. A third `attach` made later does not show the
     line.
-  - "One copy per watch": after N `attach`es that ended, the cell's
-    next output goes out once. It is counted from the console of a
-    test build, or from the relay's frames; to be settled in the code
-    pull request.
+  - "One copy per watch": after N watches that ended, the cell's next
+    output goes out once. Settled in the code: the kernel sends a chunk
+    once per identifier in the cell's list, so the test shows the list
+    shrinks. Once 16 watches (8 of them scoped) are open, a 17th is
+    refused; once all 16 closed, the kernel accepts an `output` again.
+    So their `unwatch`es took them out, and the list holds only live
+    watches.
   - "A scoped client cannot lock the operator out": a scoped client's
     9th `output` on a cell is refused, and the operator's `attach`
     still works. The operator's 17th is refused.
