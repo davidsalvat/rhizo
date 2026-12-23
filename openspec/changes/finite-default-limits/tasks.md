@@ -1,0 +1,29 @@
+# Tasks
+
+Code starts once the design is approved.
+
+- [ ] 1.1 The boot option and the rule where a cell without a memory limit
+  takes a page or kernel memory (D2, D8). Verify with host tests of the meter
+  and with in-kernel tests that fail before: one cell, then four, take all
+  they can and a new cell runs; without the option nothing changes; a cell
+  with a limit still gets all of it.
+- [ ] 1.2 Copies and templates start with what their source held, and copying
+  a shared page goes through the rule (D3). Verify in-kernel, with a test
+  that fails without this part: copies that each write some of what they
+  share, none of them ending, leave room for a new cell. If no such test can
+  be written, leave this part out and say so.
+- [ ] 1.3 Restoring goes round the rule (D4, D5). Verify in-kernel: at the
+  most it may hold, a cell is suspended, resumed and forked with every page
+  as before; a cell loaded with more than the rule allows reads all its pages
+  and is refused more.
+- [ ] 2.1 `rhizo up` turns the rule on, `--unlimited` leaves it off, prints it
+  and records it; `rhizo ps --tree` shows the default (D6). Verify with host
+  tests of the options and of what is printed, and the `control` step.
+- [ ] 2.2 The audit record of a cell ended for want of memory gives the
+  reason, and `rhizo run` prints it with `--mem` (D6). Verify in the `control`
+  step, for the rule and for a full machine.
+- [ ] 3.1 The demo, `docs/demo.md`, the README's commands and the `control`,
+  `ktest-node` and `ktest-packages` programs run with the rule on (D11). Name
+  in the pull request any that had to change.
+- [ ] 3.2 No gated count worse than the gate allows (D9). Verify with the
+  instruction counts of CI.
