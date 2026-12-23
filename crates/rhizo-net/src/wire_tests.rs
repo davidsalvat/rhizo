@@ -1,7 +1,7 @@
 //! Host tests of the network card path: a [`Net`] on a [`QueueLink`]
 //! talks to a `smoltcp` peer (10.0.0.1) over an in-memory wire.
 
-use super::hostile::{dhcp, fix_checksums};
+use super::hostile::{dhcp, fix_checksums, without_memory};
 use super::tests::woken;
 use super::wire::{CLOSING_SHORT, ORPHANS_MAX, Phy};
 use super::*;
@@ -554,6 +554,37 @@ fn sockets_stay_themselves_as_their_table_grows() {
         }
     }
     assert_eq!(w.net.wire_addr(), Some(ME));
+}
+
+/// No memory for a larger table: the socket that needed it is refused, those
+/// open stay as they were, and it connects once there is memory.
+#[test]
+fn a_table_that_cannot_grow_refuses_one_more() {
+    let mut w = World::new();
+    let to = Addr::Inet { ip: PEER, port: 53 };
+    let open: Vec<Handle> = (0..128u32)
+        .map(|n| {
+            let u = w.net.socket(Family::Inet, Type::Dgram).unwrap();
+            w.net.send(u, &n.to_be_bytes(), Some(&to)).unwrap();
+            w.run(1);
+            u
+        })
+        .collect();
+    let s = w.net.socket(Family::Inet, Type::Stream).unwrap();
+    let echo = Addr::Inet { ip: PEER, port: 80 };
+    // More than a socket's buffers, less than the table.
+    let refused = without_memory(1 << 20, || w.net.connect(s, &echo));
+    assert_eq!(refused, Err(Error::NoMemory));
+    assert_eq!(w.net.wire_sockets(), 128);
+    for (n, &u) in (0u32..).zip(&open) {
+        assert_eq!(drain(&mut w.net, u).unwrap(), n.to_be_bytes());
+        w.net.send(u, b"again", Some(&to)).unwrap();
+        w.run(5);
+        assert_eq!(drain(&mut w.net, u).unwrap(), b"again");
+    }
+    assert_eq!(w.net.connect(s, &echo), Err(Error::InProgress));
+    w.run(20);
+    assert_eq!(w.net.connect(s, &echo), Ok(()));
 }
 
 /// A call that reaches the card, a TCP connection or a datagram out, says
