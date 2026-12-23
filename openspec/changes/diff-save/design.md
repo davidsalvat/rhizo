@@ -322,3 +322,22 @@ Task 4.1:
   - Only the instruction count is a metric (it is in `COUNTED`). The
     timed figure is printed but not published, as for
     `net.egress_check`.
+
+Task 4.2:
+
+- **Rows, not a column.** The table has one column per side. So the
+  diff file gets two rows of its own, "Diff saved as a file after one
+  request" and "Diff file size", next to the in-memory diff of
+  `incremental-suspend`. Firecracker's diff snapshot is a file already,
+  so its figures appear in both pairs of rows.
+- **Rhizo's side is `cell.save_diff_us`'s measure, on the comparison's
+  agent.** A tracked save, then 7 rounds of a lazy resume, one request,
+  a suspend and `export_tracked` as a diff of the save before. The time
+  is the export in the kernel. The transfer to the host is not timed.
+- **The file is not tens of KiB, as estimated.** It is 2.7 MiB at 8, 16
+  and 128 MiB of state (run 51296154062), against Firecracker's 0.5 and
+  1.2 MiB. It does not grow with the state. At a tracked save only
+  writable pages that are not writable-or-executable are marked clean,
+  so every diff writes the read-only and executable pages whole. How
+  much of the 2.7 MiB they make up has not been measured apart. A
+  smaller file is a later change, and `docs/comparison.md` says so.
