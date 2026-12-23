@@ -200,14 +200,51 @@ enum Before {
 fn context(label: &[u8], rounds: u32, wait: Wait, before: Before) {
     let fd = open(label);
     check(fd >= 0, "open a session");
-    let fd = fd as usize;
+    turns(fd as usize, rounds, wait, before, 8);
+}
+
+/// As `context` waiting for a line, its last turn of `max`: 0 is answered
+/// by no tokens, more than its handle holds by a failure.
+fn last(label: &[u8], max: u32) {
+    let fd = open(label);
+    check(fd >= 0, "open a session");
+    turns(fd as usize, 1, Wait::Line, Before::Nothing, max);
+}
+
+/// Opens a session on `LABEL`, prints `open` and waits for a line before
+/// its first turn, then goes on as `context`.
+fn opened(label: &[u8]) {
+    let fd = open(label);
+    check(fd >= 0, "open a session");
+    print(b"open\n");
+    line();
+    turns(fd as usize, 1, Wait::No, Before::Nothing, 8);
+}
+
+/// Waits for a line on standard input.
+fn line() {
+    let mut line = [0u8; 8];
+    check(
+        syscall(nr::READ, [0, line.as_mut_ptr() as usize, 8, 0, 0, 0]) > 0,
+        "go",
+    );
+}
+
+/// What `context` does on its session `fd`, its last turn of `max`.
+fn turns(fd: usize, rounds: u32, wait: Wait, before: Before, max: u32) {
     let mut out = [0u32; 1024];
     let mut context = [0u32; TURN_MAX];
     for round in 0..rounds {
         for (i, t) in context.iter_mut().enumerate() {
             *t = ((round as usize * TURN_MAX + i) as u32 * 7) % 32_000;
         }
-        check(turn(fd, 0, &context, &mut out) == Ok(0), "the context");
+        let answer = turn(fd, 0, &context, &mut out);
+        if let Err(e) = answer {
+            print(b"error ");
+            print_number(e as usize);
+            print(b"\n");
+        }
+        check(answer == Ok(0), "the context");
     }
     print(b"ready\n");
     match before {
@@ -225,13 +262,9 @@ fn context(label: &[u8], rounds: u32, wait: Wait, before: Before) {
             }
         }
     }
-    let mut line = [0u8; 8];
     match wait {
         Wait::No => {}
-        Wait::Line => check(
-            syscall(nr::READ, [0, line.as_mut_ptr() as usize, 8, 0, 0, 0]) > 0,
-            "go",
-        ),
+        Wait::Line => line(),
         Wait::Go => {
             let go = b"/run/rhizo/cell/go\0";
             let ms: [usize; 2] = [0, 1_000_000];
@@ -246,7 +279,7 @@ fn context(label: &[u8], rounds: u32, wait: Wait, before: Before) {
     }
     let mut n = match before {
         Before::Sent | Before::Retried => answer(fd, &mut out),
-        _ => turn(fd, 8, &[5], &mut out),
+        _ => turn(fd, max, &[5], &mut out),
     };
     if before == Before::Retried && n == Err(5) {
         n = turn(fd, 8, &[5], &mut out);
@@ -409,6 +442,9 @@ fn main() -> i32 {
         Some(b"retry") => context(label, 1, Wait::Line, Before::Retried),
         Some(b"refused") => context(label, 1, Wait::Line, Before::Refused),
         Some(b"await") => context(label, 1, Wait::Go, Before::Nothing),
+        Some(b"append") => last(label, 0),
+        Some(b"over") => last(label, 1 << 20),
+        Some(b"opened") => opened(label),
         Some(b"long") => context(label, 2, Wait::Line, Before::Nothing),
         Some(b"hosted") => hosted(label),
         Some(b"bench") => bench(label),

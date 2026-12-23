@@ -1112,7 +1112,7 @@ fn accel_sessions_open_on_an_accelerator_handle() {
     assert_eq!(c.on(0).open_accel("stats"), -EACCES, "no infer right");
     let s = c.on(0).open_accel("chat");
     assert!(s >= 0);
-    let ends: Vec<u32> = c.kernel().net.sessions_of(g).collect();
+    let ends: Vec<_> = c.kernel().net.sessions_of(g).collect();
     assert_eq!(ends.len(), 1);
     assert_eq!(c.on(0).write_msg(s, b"turn"), 4);
     let k = c.kernel();
