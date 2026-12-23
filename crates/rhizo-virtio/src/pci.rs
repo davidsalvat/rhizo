@@ -116,23 +116,26 @@ pub struct Regions {
 pub struct Transport<R> {
     pub(crate) common: R,
     pub(crate) notify: R,
+    /// Bytes of registers in `notify`.
+    pub(crate) notify_len: u64,
     pub(crate) notify_multiplier: u32,
     pub(crate) device: R,
-    /// Each queue's `queue_notify_off`: its notification address is that
-    /// times `notify_multiplier` into `notify`.
-    pub(crate) notify_off: [u16; 4],
+    /// Each queue's notification address, in bytes into `notify`.
+    pub(crate) notify_at: [usize; 4],
 }
 
 impl<R> Transport<R> {
     /// The registers at the addresses of [`Regions`]: common
-    /// configuration, notifications and device configuration.
-    pub fn new(common: R, notify: R, notify_multiplier: u32, device: R) -> Self {
+    /// configuration, notifications (`notify_len` bytes) and device
+    /// configuration.
+    pub fn new(common: R, notify: R, notify_len: u64, notify_multiplier: u32, device: R) -> Self {
         Self {
             common,
             notify,
+            notify_len,
             notify_multiplier,
             device,
-            notify_off: [0; 4],
+            notify_at: [0; 4],
         }
     }
 }
