@@ -75,7 +75,7 @@ pub fn map_anonymous<F: EntryFormat>(
             mem.zero_frame(frame);
         }
         // The tables on the way may be shared with a forked cell.
-        if let Err(e) = pt.unshare_path(mem, frames, at) {
+        if let Err(e) = pt.unshare_path(mem, frames, tlb, at) {
             frames.free(phys, size);
             break Err(e);
         }
@@ -132,7 +132,7 @@ pub fn map_frames<F: EntryFormat, M: PhysicalMemory, A: Frames>(
             break Ok(());
         }
         let at = addr + done;
-        if let Err(e) = pt.unshare_path(mem, frames, at) {
+        if let Err(e) = pt.unshare_path(mem, frames, tlb, at) {
             break Err(e);
         }
         let Some(phys) = frame(done / FRAME_SIZE, mem, frames) else {
@@ -372,7 +372,7 @@ pub fn wipe<F: EntryFormat>(
             }
             // Its own tables first: a page shared after a fork then shows
             // as copy-on-write rather than read only.
-            pt.unshare_path(mem, frames, at)?;
+            pt.unshare_path(mem, frames, tlb, at)?;
             let t = pt.translate(mem, at).ok_or(MapError::OutOfFrames)?;
             let (size, flags) = (t.size.bytes(), t.flags);
             let base = at & !(size - 1);
@@ -454,7 +454,7 @@ pub fn unmap<F: EntryFormat>(
     let mut at = addr;
     while at < end {
         // Unmapping changes a table, which must not be shared.
-        if pt.unshare_path(mem, frames, at).is_err() {
+        if pt.unshare_path(mem, frames, tlb, at).is_err() {
             return Err(UnmapError::OutOfMemory);
         }
         match pt.unmap(mem, tlb, at) {
@@ -496,7 +496,7 @@ pub fn protect<F: EntryFormat>(
     }
     let mut at = addr;
     while at < end {
-        pt.unshare_path(mem, frames, at)
+        pt.unshare_path(mem, frames, tlb, at)
             .map_err(|_| ProtectError::OutOfMemory)?;
         // A frame other cells still use (a read-only page after a fork)
         // becomes writable only through a private copy (spec `isolation`).
@@ -854,7 +854,122 @@ mod tests {
         assert_eq!(frames.outstanding(), 0);
     }
 
+    /// A CPU that keeps the last-level tables it walked until an address
+    /// they map is flushed, as x86_64 and AArch64 CPUs may.
+    #[derive(Default)]
+    struct WalkCache(std::collections::BTreeMap<u64, u64>);
+
+    impl Tlb for WalkCache {
+        fn flush_page(&mut self, virt: u64) {
+            self.0.remove(&(virt / LARGE_PAGE_SIZE));
+        }
+    }
+
+    impl WalkCache {
+        /// Where cell code on this CPU reaches `virt`, if it does.
+        fn reach<F: EntryFormat>(
+            &mut self,
+            pt: &PageTable<F>,
+            mem: &impl PhysicalMemory,
+            virt: u64,
+        ) -> Option<u64> {
+            let entry =
+                |table: u64, level: u32| mem.read_u64(table + (virt >> (12 + 9 * level) & 511) * 8);
+            let table = *self.0.entry(virt / LARGE_PAGE_SIZE).or_insert_with(|| {
+                (1..=3)
+                    .rev()
+                    .fold(pt.root(), |table, level| F::address(entry(table, level)))
+            });
+            let leaf = entry(table, 0);
+            F::is_valid(leaf).then(|| F::address(leaf))
+        }
+    }
+
+    /// Two cells map a page each below a table a fork left them sharing:
+    /// the CPU that walked that table reaches each cell's own page, never
+    /// the other's (spec `isolation`).
+    fn pages_mapped_after_a_fork_are_reached_through_own_tables<F: EntryFormat>() {
+        let (parent, mut mem, _, mut frames) = setup::<F>();
+        let (old, new) = (0x40_0000, 0x40_1000);
+        // Each cell's translations, apart by its address-space tag.
+        let (mut of_parent, mut of_child) = (WalkCache::default(), WalkCache::default());
+        map_anonymous(
+            &parent,
+            &mut mem,
+            &mut of_parent,
+            &mut frames,
+            old,
+            0x1000,
+            RW,
+        )
+        .unwrap();
+        let child = parent.fork_lower_half(&mut mem, &mut frames).unwrap();
+        assert!(of_child.reach(&child, &mem, old).is_some());
+        map_anonymous(
+            &child,
+            &mut mem,
+            &mut of_child,
+            &mut frames,
+            new,
+            0x1000,
+            RW,
+        )
+        .unwrap();
+        map_anonymous(
+            &parent,
+            &mut mem,
+            &mut of_parent,
+            &mut frames,
+            new,
+            0x1000,
+            RW,
+        )
+        .unwrap();
+        let own = child.translate(&mem, new).unwrap().phys;
+        assert_ne!(own, parent.translate(&mem, new).unwrap().phys);
+        assert_eq!(of_child.reach(&child, &mem, new), Some(own));
+        destroy(child, &mut mem, &mut frames);
+        destroy(parent, &mut mem, &mut frames);
+        assert_eq!(frames.outstanding(), 0);
+    }
+
+    /// A write refused, or left without a frame, after the tables on its
+    /// way became the cell's own leaves no walk of the shared one behind.
+    fn refused_writes_leave_no_shared_table_in_use<F: EntryFormat>() {
+        for (flags, no_frame) in [(PageFlags::USER, false), (RW, true)] {
+            let (parent, mut mem, mut tlb, mut frames) = setup::<F>();
+            let at = 0x40_0000;
+            map_anonymous(&parent, &mut mem, &mut tlb, &mut frames, at, 0x1000, flags).unwrap();
+            let child = parent.fork_lower_half(&mut mem, &mut frames).unwrap();
+            let mut of_child = WalkCache::default();
+            assert!(of_child.reach(&child, &mem, at).is_some());
+            if no_frame {
+                frames.limit = frames.outstanding() + 3; // its tables', no more
+            }
+            let done = child.resolve_write(&mut mem, &mut frames, &mut of_child, at);
+            assert_ne!(done, Ok(true));
+            frames.limit = usize::MAX;
+            // The other cell, alone with the table it shared, maps below it.
+            map_anonymous(
+                &parent,
+                &mut mem,
+                &mut tlb,
+                &mut frames,
+                at + 0x1000,
+                0x1000,
+                RW,
+            )
+            .unwrap();
+            assert_eq!(of_child.reach(&child, &mem, at + 0x1000), None);
+            destroy(child, &mut mem, &mut frames);
+            destroy(parent, &mut mem, &mut frames);
+            assert_eq!(frames.outstanding(), 0);
+        }
+    }
+
     both_formats!(
+        pages_mapped_after_a_fork_are_reached_through_own_tables,
+        refused_writes_leave_no_shared_table_in_use,
         the_kernel_half_is_out_of_reach,
         protect_never_hands_out_a_shared_page,
         protect_needs_every_page_mapped,

@@ -260,23 +260,23 @@ pub(super) fn run_slice(
                     continue;
                 }
                 Trap::Fault(fault)
-                    if fault.missing_page().is_some_and(|addr| {
-                        sharing(live.shares, || {
-                            grow_stack(&pt, &mut cell_frames(&live.frames), addr)
-                        })
-                    }) =>
+                    if fault
+                        .missing_page()
+                        .is_some_and(|addr| stack_fault(&mut live, &pt, cpu, addr)) =>
                 {
                     continue;
                 }
                 Trap::Fault(fault)
                     if fault.write_denied().is_some_and(|addr| {
-                        sharing(live.shares, || {
-                            resolve_write(&pt, &mut CellTlb::new(None), addr)
-                        })
+                        let mut tlb = CellTlb::new(None);
+                        let resolved = sharing(live.shares, || resolve_write(&pt, &mut tlb, addr));
+                        if tlb.shrank {
+                            live.clean = flushed_by_kernel_on(cpu);
+                        }
+                        resolved
                     }) =>
                 {
                     prof::add(Count::CowFaults, 1);
-                    live.clean = flushed_by_kernel_on(cpu);
                     continue;
                 }
                 Trap::Fault(fault)
