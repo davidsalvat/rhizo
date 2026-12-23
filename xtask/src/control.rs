@@ -2626,7 +2626,7 @@ fn modules_part(p: &ModulesPart) -> Result {
         "delegator",
     ])?);
     let shown =
-        "delegated modules python 3, numpy, net; 2 children, mem 8M, 4 sockets, approver parent";
+        "delegated modules python 3, numpy, net; 2 children, mem 8M, 4 sockets, approver host";
     let out = wait(
         "`rhizo ps --tree` shows the policy the agent delegated to its module",
         shown,
