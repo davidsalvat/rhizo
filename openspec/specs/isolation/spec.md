@@ -88,6 +88,14 @@ numbers.
 - **WHEN** a cell closes as many connections through the network card as it may have sockets, and the peers do not close theirs
 - **THEN** its next socket opens and one of those connections ends in its place, first one whose peer has all the cell sent, so that its open sockets and its connections still closing are never more than its quota; and once cells ended, what they wrote last is still sent, on at most 256 such connections in the whole kernel: past that the domain with the most of them loses one
 
+#### Scenario: Closing connections and other cells' limits
+- **WHEN** memory limits set aside all that cells may take, and one of the cells closed many connections through the network card whose peers did not, before or after the limits were set, or ended with them
+- **THEN** each other cell still takes all of its limit and the kernel keeps running: those connections give way once memory set aside for a cell is needed, down to 16 in the whole kernel, the domain with the most of them losing one each time
+
+#### Scenario: Closing connections and a child's sockets
+- **WHEN** a cell with connections closing gives a child some of its sockets
+- **THEN** its connections closing give way, so that the two never hold more than the cell was given
+
 ### Requirement: No data crosses cells through memory
 Memory given to a cell (a fresh mapping, its heap, the private copy of a
 forked page, a resumed page) SHALL hold nothing written by another cell,

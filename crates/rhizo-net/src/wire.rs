@@ -14,6 +14,7 @@
 
 use super::*;
 use alloc::vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use rhizo_hal::NetLink;
 use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -38,6 +39,18 @@ const LINGER: Duration = Duration::from_secs(60);
 /// Most connections still closing whose cells ended, in the whole kernel:
 /// past it, the domain with the most of them loses its oldest.
 pub(crate) const ORPHANS_MAX: usize = 256;
+/// Most connections still closing in the whole kernel once it is short:
+/// what a cell closes no longer counts in its memory limit but takes memory
+/// still, then at most 2 MiB of the kernel's own reserve.
+pub(crate) const CLOSING_SHORT: usize = 16;
+/// Most connections still closing that go at once then, 8 MiB: the sockets'
+/// lock is let go before more do.
+pub(crate) const TRIMMED: usize = 64;
+/// Domains told apart when closing connections give way.
+const DOMAINS_SEEN: usize = 256;
+/// Whether more than [`CLOSING_SHORT`] connections are closing, for whoever
+/// needs memory: the kernel has one [`Net`], and asks on every socket call.
+pub static MANY_CLOSING: AtomicBool = AtomicBool::new(false);
 /// Frames one [`Net::poll_wire`] takes from the card at most: a ring of the
 /// virtio-net driver (`rhizo_virtio::QUEUE_SIZE`). Without it a flood from
 /// the network kept the polling CPU in `smoltcp` for as long as it lasted
@@ -223,19 +236,70 @@ impl Wire {
             || self.iface.ip_addrs().iter().any(subnet)
     }
 
-    /// Drops one of the closing connections `of` picks, buffers and all: the
-    /// oldest whose peer has all it was sent and only has to close its own
-    /// side, or else the oldest. The peer is reset when it next sends.
-    fn drop_closing(&mut self, of: impl Fn(&Closing) -> bool) {
+    /// Drops `n` of the closing connections `of` picks, buffers and all,
+    /// each of the domain with the most of them then, among some
+    /// [`DOMAINS_SEEN`] domains: the oldest whose peer has all it was sent
+    /// and only has to close its own side, or else the oldest. The peer is
+    /// reset when it next sends. Three passes over `closing`, and no memory:
+    /// it is called when there is none.
+    fn drop_closing(&mut self, of: impl Fn(&Closing) -> bool, n: usize) {
         use tcp::State::{Closed, FinWait2, TimeWait};
-        let sent = |c: &Closing| {
-            let state = self.sockets.get::<tcp::Socket>(c.handle).state();
-            matches!(state, Closed | FinWait2 | TimeWait)
+        // For each domain, how many it has and how many of them go, where
+        // its number leads or in the next free place near; one that finds
+        // none waits for the others to give way first.
+        let mut held = [(0u32, 0usize, 0usize); DOMAINS_SEEN];
+        let place = |held: &[(u32, usize, usize)], domain: u32| {
+            (0..8)
+                .map(|i| (domain as usize + i) % DOMAINS_SEEN)
+                .find(|&i| held[i].1 == 0 || held[i].0 == domain)
         };
-        let oldest = self.closing.iter().position(|c| of(c) && sent(c));
-        if let Some(i) = oldest.or_else(|| self.closing.iter().position(&of)) {
-            self.sockets.remove(self.closing.remove(i).handle);
+        for c in self.closing.iter().filter(|c| of(c)) {
+            if let Some(i) = place(&held, c.domain) {
+                held[i] = (c.domain, held[i].1 + 1, 0);
+            }
         }
+        for _ in 0..n {
+            if let Some((_, has, go)) = held.iter_mut().max_by_key(|(_, has, go)| has - go)
+                && *has > *go
+            {
+                *go += 1;
+            }
+        }
+        for only_sent in [true, false] {
+            let sockets = &mut self.sockets;
+            self.closing.retain(|c| {
+                if !of(c) {
+                    return true;
+                }
+                let Some((_, _, go)) = place(&held, c.domain).map(|i| &mut held[i]) else {
+                    return true;
+                };
+                let state = sockets.get::<tcp::Socket>(c.handle).state();
+                let sent = matches!(state, Closed | FinWait2 | TimeWait);
+                if *go == 0 || (only_sent && !sent) {
+                    return true;
+                }
+                *go -= 1;
+                sockets.remove(c.handle);
+                false
+            });
+        }
+        self.note_closing();
+    }
+
+    /// Keeps at most `most` of the closing connections `of` picks.
+    fn keep_closing(&mut self, of: impl Fn(&Closing) -> bool, most: usize) {
+        while let n @ 1.. = {
+            let picked = self.closing.iter().filter(|c| of(c)).count();
+            picked.saturating_sub(most)
+        } {
+            self.drop_closing(&of, n);
+        }
+    }
+
+    /// Keeps [`MANY_CLOSING`], after a change to `closing`.
+    fn note_closing(&self) {
+        MANY_CLOSING.store(self.closing.len() > CLOSING_SHORT, Ordering::Relaxed);
     }
 
     fn set_address(&mut self, cidr: Option<([u8; 4], u8)>, gateway: Option<[u8; 4]>) {
@@ -303,9 +367,13 @@ impl Net {
     /// Whether cells have sockets on the wire (the card should then be
     /// polled often, design D4).
     pub fn wire_busy(&self) -> bool {
-        self.wire
-            .as_ref()
-            .is_some_and(|w| w.sockets.iter().count() > usize::from(w.dhcp.is_some()))
+        self.wire_sockets() > 0
+    }
+
+    /// The sockets and connections the card has, those still closing too.
+    pub fn wire_sockets(&self) -> usize {
+        let sockets = |w: &Wire| w.sockets.iter().count() - usize::from(w.dhcp.is_some());
+        self.wire.as_ref().map_or(0, sockets)
     }
 
     /// Moves frames between the card and `smoltcp` (at most
@@ -398,6 +466,7 @@ impl Net {
             }
             !done
         });
+        wire.note_closing();
         if more {
             return Some(0);
         }
@@ -605,6 +674,7 @@ impl Net {
         if let Some(wire) = self.wire.as_mut() {
             wire.tcp(handle).abort();
             wire.closing.push(Closing::new(handle, net, domain));
+            wire.note_closing();
         }
     }
 
@@ -616,54 +686,45 @@ impl Net {
             s.set_timeout(None);
             s.close();
             wire.closing.push(Closing::new(handle, net, domain));
+            wire.note_closing();
         }
     }
 
     /// Keeps at most `left` of the calling cell's connections still closing:
     /// they count against its sockets, and give way to those it opens.
     pub fn limit_closing(&mut self, left: usize) {
-        let net = self.caller.map_or(0, |c| c.key);
-        let mine = |c: &Closing| !c.orphan && c.net == net;
-        let Some(wire) = self.wire.as_mut().filter(|w| w.closing.len() > left) else {
-            return;
-        };
-        for _ in left..wire.closing.iter().filter(|c| mine(c)).count() {
-            wire.drop_closing(mine);
+        self.limit_closing_of(self.caller.map_or(0, |c| c.key), left);
+    }
+
+    /// [`limit_closing`](Self::limit_closing) for the cell of network `net`.
+    pub fn limit_closing_of(&mut self, net: u32, left: usize) {
+        if let Some(wire) = self.wire.as_mut().filter(|w| w.closing.len() > left) {
+            wire.keep_closing(|c| !c.orphan && c.net == net, left);
         }
     }
 
     /// The cell of network `net` ended or was suspended: its connections
     /// still closing go on, so that its last bytes arrive, within
-    /// [`ORPHANS_MAX`]. It takes no memory: cells end when there is none.
+    /// [`ORPHANS_MAX`].
     pub fn wire_orphan(&mut self, net: u32) {
-        let mine = |c: &Closing| !c.orphan && c.net == net;
-        let Some(wire) = self.wire.as_mut().filter(|w| w.closing.iter().any(mine)) else {
+        let Some(wire) = self.wire.as_mut() else {
             return;
         };
-        // How many each domain has (0: a free place). One more than allowed
-        // is the most there ever are, so no more domains than that.
-        let mut held = [(0u32, 0usize); ORPHANS_MAX + 1];
-        let count = |held: &mut [(u32, usize)], domain| {
-            let place = held.iter().position(|&(d, n)| n > 0 && d == domain);
-            let place = place.or_else(|| held.iter().position(|&(_, n)| n == 0));
-            if let Some(i) = place {
-                held[i] = (domain, held[i].1 + 1);
-            }
-        };
-        let mut orphans = 0;
-        for c in wire.closing.iter().filter(|c| c.orphan) {
-            count(&mut held, c.domain);
-            orphans += 1;
+        let mut left = false;
+        for c in wire.closing.iter_mut().filter(|c| c.net == net) {
+            (c.orphan, left) = (true, true);
         }
-        while let Some(c) = wire.closing.iter_mut().find(|c| mine(c)) {
-            c.orphan = true;
-            count(&mut held, c.domain);
-            if orphans < ORPHANS_MAX {
-                orphans += 1;
-            } else if let Some((domain, n)) = held.iter_mut().max_by_key(|(_, n)| *n) {
-                *n -= 1;
-                wire.drop_closing(|c| c.orphan && c.domain == *domain);
-            }
+        if left {
+            wire.keep_closing(|c| c.orphan, ORPHANS_MAX);
+        }
+    }
+
+    /// The kernel is short of memory that cells were promised: up to
+    /// [`TRIMMED`] connections still closing go, and [`CLOSING_SHORT`] stay.
+    pub fn trim_closing(&mut self) {
+        if let Some(wire) = self.wire.as_mut() {
+            let over = wire.closing.len().saturating_sub(CLOSING_SHORT);
+            wire.drop_closing(|_| true, over.min(TRIMMED));
         }
     }
 

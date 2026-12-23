@@ -148,12 +148,17 @@ impl Frames for KernelFrames {
 
     /// What the kernel keeps for itself only once nothing else is left.
     fn alloc_set_aside(&mut self) -> Option<u64> {
-        self.alloc().or_else(|| memory::alloc_set_aside(1))
+        self.alloc().or_else(|| {
+            closing_gives_way(0);
+            memory::alloc_set_aside(1)
+        })
     }
 
     fn alloc_large_set_aside(&mut self) -> Option<u64> {
-        self.alloc_large()
-            .or_else(|| memory::alloc_set_aside((LARGE_PAGE_SIZE / FRAME_SIZE) as usize))
+        self.alloc_large().or_else(|| {
+            closing_gives_way(0);
+            memory::alloc_set_aside((LARGE_PAGE_SIZE / FRAME_SIZE) as usize)
+        })
     }
 
     fn free(&mut self, phys: u64, size: PageSize) {

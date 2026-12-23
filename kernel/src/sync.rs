@@ -36,6 +36,15 @@ impl<T> Global<T> {
         self.0.with(crate::arch::cpu::index(), f)
     }
 
+    /// Whether this CPU holds it: asking for it again would panic.
+    #[cfg_attr(
+        not(feature = "cells"),
+        allow(dead_code, reason = "used by the cells' sockets")
+    )]
+    pub fn is_held_here(&self) -> bool {
+        self.0.is_held_by(crate::arch::cpu::index())
+    }
+
     /// Exclusive access to the value until the guard is dropped (taken by
     /// a holder only once it turns out to need it), accounted as
     /// [`with`](Self::with) is.
