@@ -4572,6 +4572,11 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "one `suspended between turns` per turn, `forked the agent`, `rhizo-demo done`",
             )?;
             // A conversation through `rhizo chat`, typed through a pipe.
+            // In a VM as `rhizo up` leaves it: `/fork 2` needs 128 MiB that
+            // nothing holds, and a default VM has little more, less still
+            // after the thousands of cells above.
+            ok(&["down"])?;
+            up()?;
             let chat = |words: &[&str]| {
                 Chat::start(rhizo, &state, words, &log).map_err(|e| fail(&e, "a chat"))
             };
