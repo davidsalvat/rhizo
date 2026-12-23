@@ -1028,19 +1028,16 @@ fn audit(record: Recorder, kind: Kind, p: &Pending, what: &str) {
         HOST => "the operator",
         _ => "its parent",
     };
+    // Its first 16 bytes, as `module-loaded` names it.
+    let mut digest = String::new();
+    for b in a.grants.iter().flat_map(|g| &g.digest[..16]) {
+        let _ = write!(digest, "{b:02x}");
+    }
     let detail = alloc::format!(
-        "approval {} by {by} of {} {} (digest {}...) as `{}`, egress {:?}: {what}",
+        "approval {} by {by} of {} {} as `{}`, digest {digest}, egress {:?}: {what}",
         p.id,
         String::from_utf8_lossy(&a.module),
         String::from_utf8_lossy(&a.version),
-        // The first 16 bytes, as `module-loaded` has it.
-        a.grants
-            .iter()
-            .flat_map(|g| &g.digest[..16])
-            .fold(String::new(), |mut s, b| {
-                let _ = write!(s, "{b:02x}");
-                s
-            }),
         String::from_utf8_lossy(&a.label),
         a.egress,
     );

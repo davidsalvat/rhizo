@@ -426,6 +426,7 @@ fn an_approval_names_what_was_shown_and_holds_once() {
             .expect("a module");
     };
     load(&mut host, 1);
+    while crate::audit::take().is_some() {}
     host.run(|h| !h.host_approvals().is_empty());
     let (id, shown) = host.host_approvals().remove(0);
     let grants = shown.grants.clone().expect("this version says them");
@@ -443,6 +444,13 @@ fn an_approval_names_what_was_shown_and_holds_once() {
     }
     assert_eq!(host.answer_approval(id, Some(&shown)), Some(true));
     assert_eq!(host.answer_approval(id, Some(&shown)), None, "sent again");
+    // Audited with the module's digest (design D6).
+    let named = alloc::format!("digest {}", "01".repeat(16));
+    let answered = core::iter::from_fn(crate::audit::take)
+        .find(|r| r.kind == crate::audit::Kind::Approved)
+        .expect("a record");
+    let detail = alloc::string::String::from_utf8_lossy(&answered.detail).into_owned();
+    assert!(detail.contains(&named), "{detail}");
     let children: Vec<u32> = host.tree().children(agent).collect();
     assert_eq!(children.len(), 1);
     let made = host.tree().get(children[0]).expect("made").limits();
