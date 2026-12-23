@@ -23,10 +23,21 @@ fn what_exists_in_a_read_only_view(fs: &mut Fs, dir: &[u8]) {
     let file = [dir, b"/", &file[..]].concat();
     assert_eq!(fs.mkdir(None, dir), Err(Error::Exists));
     assert_eq!(fs.mkdir(None, &file), Err(Error::Exists));
+    let write = OpenFlags {
+        create: false,
+        ..RW
+    };
+    assert_eq!(fs.open(None, dir, write, 2).err(), Some(Error::IsDir));
+    assert_eq!(fs.open(None, dir, RW, 2).err(), Some(Error::IsDir));
+    let slash = [&file[..], b"/"].concat();
+    let read_only = Err(Error::ReadOnly);
+    assert_eq!(fs.unlink(None, &slash, false), read_only);
+    assert_eq!(fs.rename(None, &slash, None, &file), read_only);
     let create = OpenFlags {
         create: true,
         ..RDONLY
     };
+    assert_eq!(fs.open(None, dir, create, 0).err(), Some(Error::IsDir));
     let fd = fs.open(None, &file, create, 0).unwrap();
     assert!(read_fd(fs, fd).is_ok());
     fs.close(fd).unwrap();

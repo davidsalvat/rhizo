@@ -938,8 +938,8 @@ mod tests {
         fn free(&mut self, phys: u64, size: PageSize) {
             self.0.push((phys, size));
         }
-        fn share(&mut self, _: u64) {}
-        fn is_shared(&self, _: u64) -> bool {
+        fn share(&mut self, _: u64, _: PageSize) {}
+        fn is_shared(&self, _: u64, _: PageSize) -> bool {
             false
         }
     }

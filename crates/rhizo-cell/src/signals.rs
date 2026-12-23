@@ -369,12 +369,14 @@ impl Signals {
     }
 
     /// Drops the entry of a thread that exited, and the real-time signals
-    /// queued for it alone (lost with it, as on Linux); returns the kernel
-    /// memory this frees.
+    /// queued for it alone (lost with it, as on Linux), and the cell's
+    /// ignored ones only its block held; returns the kernel memory this
+    /// frees.
     pub fn remove_thread(&mut self, tid: u32) -> u64 {
         let before = self.bytes();
         self.threads.retain(|t| t.tid != tid);
         self.queued.retain(|q| q.tid != tid);
+        self.drop_ignored(tid);
         before - self.bytes()
     }
 
@@ -789,6 +791,36 @@ mod tests {
             "its entry and queued signal gone"
         );
         assert_eq!(s.remove_thread(4), 0);
+    }
+
+    /// An ignored signal of the cell that only an exiting thread blocked
+    /// goes with it, its room given back; one another thread blocks stays.
+    #[test]
+    fn signals_an_exiting_thread_drops_what_it_alone_held() {
+        let mut s = Signals::new();
+        let ignore = Action {
+            handler: SIG_IGN,
+            ..Action::default()
+        };
+        s.set_action(SIGRTMIN, ignore).unwrap();
+        s.thread_mut(1);
+        s.thread_mut(4).mask = bit(SIGCHLD) | bit(SIGRTMIN);
+        s.post(SIGCHLD, 0, from(1)).unwrap();
+        s.post(SIGRTMIN, 0, from(1)).unwrap();
+        s.post(SIGRTMIN, 4, from(1)).unwrap();
+        assert_eq!(
+            s.remove_thread(4),
+            Signals::THREAD_BYTES + 2 * Signals::QUEUED_BYTES,
+            "its entry, its own and the cell's real-time signal"
+        );
+        assert_eq!(s.pending_for(1), 0, "SIGCHLD gone too");
+        assert!(s.queued.is_empty());
+        // Held by another thread as well: it stays.
+        s.thread_mut(4).mask = bit(SIGCHLD);
+        s.thread_mut(5).mask = bit(SIGCHLD);
+        s.post(SIGCHLD, 0, from(1)).unwrap();
+        s.remove_thread(4);
+        assert_eq!(s.pending_for(5), bit(SIGCHLD));
     }
 
     fn notice(target: u32, sig: u8, pid: u32) -> Notice {

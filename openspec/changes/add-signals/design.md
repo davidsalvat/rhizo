@@ -179,7 +179,8 @@ library's pure functions:
   thread the sender named, which a cell's sender cannot). A kept one is
   never delivered and wakes nothing. It is dropped once no block holds
   it while it is still ignored (when a thread's mask changes, and before
-  any delivery), and when `sigaction` sets an action that ignores it.
+  any delivery), and when `sigaction` sets an action that ignores it,
+  and when the last thread that blocks it exits, its room given back.
   `sigwait`, `sigtimedwait` and `signalfd` take it while blocked, which
   is how supervisors wait for `SIGCHLD`.
 - Default action `terminate`: the cell ends (D7).

@@ -189,6 +189,7 @@ impl Tables {
             return None;
         };
         self.inodes[ino as usize] = None;
+        self.names -= NAME_COST + name.len() as u64;
         match kept {
             Kept::Socket(h) => {
                 self.kept_sockets -= 1;
@@ -201,9 +202,7 @@ impl Tables {
             matches!(&self.inode(dir).node, Node::Dir { entries, .. } if entries.is_empty());
         if Some(dir) != self.rhizo && empty && dir != self.cwd {
             let rhizo = self.rhizo.expect("a kept subdirectory is in /run/rhizo");
-            if let Node::Dir { entries, .. } = &mut self.inode_mut(rhizo).node {
-                entries.retain(|_, &mut i| i != dir);
-            }
+            self.unname_sub(rhizo, dir);
             let inode = self.inode_mut(dir);
             inode.links = 0;
             if let Node::Dir { parent, .. } = &mut inode.node {
@@ -212,6 +211,13 @@ impl Tables {
             self.maybe_free(dir);
         }
         Some(kept)
+    }
+
+    /// Removes the name of subdirectory `dir` from `/run/rhizo`, `rhizo`.
+    fn unname_sub(&mut self, rhizo: Ino, dir: Ino) {
+        if let Some(name) = self.name_in(rhizo, dir).map(<[u8]>::to_vec) {
+            self.unlink_name(rhizo, &name);
+        }
     }
 
     /// Names `ino` `name` in directory `dir` again.
@@ -252,9 +258,7 @@ impl Tables {
             links: 1,
             node: Node::Kept(kept),
         })?;
-        if let Node::Dir { entries, .. } = &mut self.inode_mut(dir).node {
-            entries.insert(name.to_vec(), ino);
-        }
+        self.link(dir, name, ino);
         if let Kept::Socket(_) = kept {
             self.kept_sockets += 1;
         }
@@ -299,9 +303,7 @@ impl Tables {
                             parent: rhizo,
                         },
                     })?;
-                    if let Node::Dir { entries, .. } = &mut self.inode_mut(rhizo).node {
-                        entries.insert(sub.to_vec(), dir);
-                    }
+                    self.link(rhizo, sub, dir);
                     dir
                 }
                 Err(e) => return Err(e),
@@ -316,9 +318,7 @@ impl Tables {
             && dir != rhizo
             && matches!(&self.inode(dir).node, Node::Dir { entries, .. } if entries.is_empty())
         {
-            if let Node::Dir { entries, .. } = &mut self.inode_mut(rhizo).node {
-                entries.retain(|_, &mut i| i != dir);
-            }
+            self.unname_sub(rhizo, dir);
             self.inodes[dir as usize] = None;
         }
         added
