@@ -1185,6 +1185,54 @@ fn egress_narrowing_resets_connections() {
     );
 }
 
+/// Change `deny-closing-connections`: what a cell wrote before it closed a
+/// connection does not leave once its policy, or the floor, denies the
+/// peer; a connection still allowed ends as before, and so does one of a
+/// cell that ended, which has no policy left.
+#[test]
+fn closing_connections_follow_the_policy() {
+    let data = [7u8; 5000]; // more than the peer takes before it reads
+    let sent = |change: &dyn Fn(&mut World)| {
+        let mut w = World::new();
+        let s = open_in(&mut w, 3, 1);
+        assert_eq!(w.net.send(s, &data, None), Ok(data.len()));
+        w.net.release(s);
+        change(&mut w);
+        let mut got = 0;
+        for _ in 0..200 {
+            w.run(10);
+            for (_, s) in w.peer.sockets.iter_mut() {
+                if let smoltcp::socket::Socket::Tcp(t) = s
+                    && t.can_recv()
+                {
+                    let _ = t.recv(|b| {
+                        got += b.len();
+                        (b.len(), ())
+                    });
+                }
+            }
+        }
+        got
+    };
+    let peer = tcp_rule(PEER, 80);
+    assert_eq!(sent(&|_| {}), data.len());
+    assert_eq!(sent(&|w| w.net.set_egress(4, Egress::None)), data.len());
+    assert_eq!(sent(&|w| w.net.drop_network(3)), data.len());
+    assert_eq!(sent(&|w| w.net.set_egress(3, Egress::None)), 0, "policy");
+    let floor = |w: &mut World| w.net.set_floor(&[peer], &[]).unwrap();
+    assert_eq!(sent(&floor), 0, "floor");
+    let ended = |w: &mut World| {
+        w.net.drop_network(3);
+        w.net.set_floor(&[], &[]).unwrap();
+    };
+    assert_eq!(sent(&ended), data.len(), "a floor that does not hold it");
+    let denied = |w: &mut World| {
+        w.net.drop_network(3);
+        w.net.set_floor(&[peer], &[]).unwrap();
+    };
+    assert_eq!(sent(&denied), 0, "the floor holds an ended cell's too");
+}
+
 /// Datagrams from the outside reach a socket only from sources its policy
 /// allows (spec `networking`, "Stranger's datagram"): the endpoint's
 /// answers come, a stranger's are dropped, whatever order they arrive in.
