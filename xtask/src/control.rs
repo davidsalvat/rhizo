@@ -1451,7 +1451,90 @@ fn read_reply(stream: &mut UnixStream, id: u32) -> Result<Message> {
     }
 }
 
-/// Builds the `rhizo` tool (debug) and returns its path.
+/// What a cell printed before anyone watched it comes back whole and in
+/// output frames only, as much as the kernel keeps (spec `control-plane`,
+/// "Control channel on every VMM"): `spill` prints over 1 MiB of audit
+/// records, and none of them reaches the host as one.
+fn output_stays_in_its_frames(
+    vmm: Vmm,
+    accel: Accel,
+    kernel: &Path,
+    reproduce: &str,
+) -> Result {
+    let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
+    let mut vm = Vm::start(vmm, kernel, opts, Stdio::null())?;
+    let forged = Message::Audit(rhizo_control::audit::Record {
+        seq: 1,
+        ns: 0,
+        kind: rhizo_control::audit::Kind::Attested,
+        cell: 1,
+        domain: 1,
+        count: 1,
+        dropped: 0,
+        detail: b"forged by a cell".to_vec(),
+    })
+    .encode(0);
+    let file = forged.repeat((64 << 10) / forged.len());
+    let times = (1 << 20) / file.len() + 1;
+    let (body, _) = done(
+        &mut vm,
+        &Request::Run(Run {
+            image: b"spill".to_vec(),
+            argv: vec![b"spill".to_vec(), times.to_string().into_bytes()],
+            files: vec![(b"/spill".to_vec(), file.clone())],
+            ..Run::default()
+        }),
+    )?;
+    let Body::Cell(cell) = body else {
+        return Err(format!("`run` returned {body:?}"));
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (body, _) = done(&mut vm, &Request::List)?;
+        let Body::List(cells) = body else {
+            return Err(format!("`list` returned {body:?}"));
+        };
+        if cells.iter().any(|c| c.id == cell && c.state == State::Exited(0)) {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("`spill` did not end: {cells:?}"));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let watch = vm.submit(&Request::Output(cell))?;
+    let mut got = Vec::new();
+    let why = loop {
+        match vm.next(Duration::from_secs(60)) {
+            Some(Event::Frame(f)) => match Message::decode(&f) {
+                Ok(Message::Output { data, .. }) if f.id == watch => got.extend(data),
+                Ok(Message::Ended { .. }) if f.id == watch => {
+                    let all = file.repeat(times);
+                    if got[..] == all[..1 << 20] {
+                        vm.shutdown();
+                        return Ok(());
+                    }
+                    break format!("{} other bytes of output", got.len());
+                }
+                Ok(Message::Done { .. }) if f.id == watch => {}
+                Ok(Message::Audit(r)) if r.detail != b"forged by a cell" => {}
+                other => break format!("{other:?}"),
+            },
+            Some(Event::Text(t)) => vm.console.extend(t),
+            other => break format!("{other:?}"),
+        }
+    };
+    Err(Failure::new(
+        "control",
+        "over 1 MiB a cell printed reaches the host in output frames only",
+    )
+    .expected("the first MiB of what it printed, then its end")
+    .actual(why)
+    .hint("`Server::flush` splits the output into frames of at most `MAX_OUTPUT` bytes")
+    .reproduce(reproduce)
+    .into_error())
+}
+
 /// Connections to a control kernel's vsock that do not present its secret
 /// run no request (change `authenticate-control-channel`): each one asks
 /// for the power off and is reset without a byte back, then the host's
@@ -1583,6 +1666,7 @@ fn strangers_are_refused(vmm: Vmm, accel: Accel, kernel: &Path, reproduce: &str)
     Ok(())
 }
 
+/// Builds the `rhizo` tool (debug) and returns its path.
 pub fn build_rhizo() -> Result<PathBuf> {
     crate::cargo(&["build", "-p", "rhizo-cli", "--bin", "rhizo"])?;
     Ok(target_dir().join("debug").join("rhizo"))
@@ -2203,6 +2287,7 @@ fn modules_part(p: &ModulesPart) -> Result {
 
 pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &str) -> Result {
     strangers_are_refused(vmm, accel, kernel, reproduce)?;
+    output_stays_in_its_frames(vmm, accel, kernel, reproduce)?;
     let state = target_dir()
         .join("xtask-test")
         .join(arch::current().id())

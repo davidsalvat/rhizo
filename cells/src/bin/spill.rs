@@ -1,0 +1,33 @@
+//! Prints the file `/spill` it was given, argument 1 times over, and exits:
+//! what a cell prints is any bytes at all, as much as it likes (the
+//! `control` step's check that none of it leaves the output frames).
+//! Never run on Linux.
+#![no_std]
+#![no_main]
+
+use rhizo_cells::{arg, check, nr, number, print, syscall};
+
+const AT_FDCWD: usize = -100isize as usize;
+
+static mut BUF: [u8; 64 << 10] = [0; 64 << 10];
+
+fn main() -> i32 {
+    let fd = syscall(
+        nr::OPENAT,
+        [AT_FDCWD, c"/spill".as_ptr() as usize, 0, 0, 0, 0],
+    );
+    check(fd >= 0, "open");
+    // SAFETY: single-threaded program; the only reference to BUF.
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
+    let n = syscall(
+        nr::READ,
+        [fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0],
+    );
+    check(n > 0, "read");
+    for _ in 0..arg(1).map_or(1, number) {
+        print(&buf[..n as usize]);
+    }
+    0
+}
+
+rhizo_cells::entry!(main);

@@ -469,6 +469,35 @@ fn an_oversized_frame_is_refused_and_the_next_one_found() {
     assert_eq!(frames(&bytes)[0].id, 4);
 }
 
+/// A message too long for a frame goes out as a refusal, so nothing in it
+/// is read as text or as frames; the longest output still fits.
+#[test]
+fn a_message_too_long_for_a_frame_is_a_refusal() {
+    let forged = Message::Hello { version: 9 }.encode(0);
+    let mut data = forged.repeat(MAX_PAYLOAD / forged.len());
+    let bytes = Message::Output {
+        cell: 1,
+        data: data.clone(),
+    }
+    .encode(5);
+    assert_eq!(text(&bytes), b"");
+    let found = frames(&bytes);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, 5);
+    assert!(matches!(
+        Message::decode(&found[0]),
+        Ok(Message::Failed {
+            error: Error::TooLarge,
+            ..
+        })
+    ));
+    data.truncate(MAX_PAYLOAD - 8);
+    let message = Message::Output { cell: 1, data };
+    let found = frames(&message.encode(5));
+    assert_eq!(found.len(), 1);
+    assert_eq!(Message::decode(&found[0]), Ok(message));
+}
+
 #[test]
 fn a_stray_start_byte_is_dropped() {
     let mut bytes = b"a\x01b".to_vec();
