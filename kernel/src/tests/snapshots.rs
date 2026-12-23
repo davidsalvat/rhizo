@@ -818,12 +818,16 @@ fn a_file_of_holes_with_no_room_to_decode_is_refused() {
     let copy = bytes.clone();
     let read = short_of_frames(room(4), || host.read_snapshot(copy).err());
     assert_eq!(read, Some(FormatError::NoMemory));
-    let loaded = short_of_frames(room(6), || host.load_bundle(&bundle).is_ok());
+    let loaded = short_of_frames(room(6), || {
+        host.load_bundle(&bundle, &mut Binds::default()).is_ok()
+    });
     assert!(!loaded, "a bundle of it");
     assert_eq!(host.live(), 0, "nothing made");
     let read = short_of_frames(room(32), || host.read_snapshot(bytes).is_ok());
     assert!(read, "with room");
-    let ids = short_of_frames(room(40), || host.load_bundle(&bundle).ok());
+    let ids = short_of_frames(room(40), || {
+        host.load_bundle(&bundle, &mut Binds::default()).ok()
+    });
     assert!(host.kill(ids.expect("a bundle, with room")[0]));
     drop((host, bundle));
     assert_eq!(memory_balance(), before, "every frame back");

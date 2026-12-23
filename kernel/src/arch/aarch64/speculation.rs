@@ -1,7 +1,9 @@
-//! CPUs with FEAT_CSV2 keep the predictions of each exception level and
+//! CPUs with FEAT_CSV2 keep the branch targets of each exception level and
 //! address-space tag apart by themselves, so there is no predictor setting
-//! to turn on (change `contain-speculation`, design D1). What each CPU does
-//! set is that cells cannot reach the performance counters.
+//! to turn on (change `contain-speculation`, design D1); the branch history
+//! of many still crosses into the kernel, which the boot reports until the
+//! kernel clears it (D6). What each CPU does set is that cells cannot reach
+//! the performance counters.
 
 use core::arch::asm;
 use rhizo_core::speculation::Missing;
@@ -23,10 +25,18 @@ pub fn init_cpu() -> Missing {
         // with PMUv3, and EL1's own use of the counters is unaffected.
         unsafe { asm!("msr pmuserenr_el0, xzr", "isb", options(nomem, nostack)) };
     }
-    let pfr0: u64;
-    // SAFETY: reading an ID register has no side effects.
-    unsafe { asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack)) };
-    Missing::aarch64((pfr0 >> 56) & 0xf)
+    let (pfr0, mmfr1): (u64, u64);
+    // SAFETY: reading ID registers has no side effects.
+    unsafe {
+        asm!(
+            "mrs {}, id_aa64pfr0_el1",
+            "mrs {}, id_aa64mmfr1_el1",
+            out(reg) pfr0,
+            out(reg) mmfr1,
+            options(nomem, nostack)
+        );
+    }
+    Missing::aarch64((pfr0 >> 56) & 0xf, mmfr1 >> 60)
 }
 
 /// Whether this CPU is as [`init_cpu`] left it.

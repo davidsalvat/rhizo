@@ -80,6 +80,11 @@ in assembly: the compiler may turn plain Rust back into a branch.
 The tables that take a cell's number (descriptors, and any other the task
 finds) get it through one lookup function each, so there is no second path.
 
+An address a cell gives is a number too: its bits index the page tables
+the kernel walks for it, and on x86_64 the upper half of the top table is
+the kernel's. Where the kernel copies to or from a cell, `lower_half`
+clears the bits above the cell's half after the check, in the same way.
+
 - *`lfence` after the check*: 4 to 48 cycles. Lost to 3 or 4 instructions.
 - *Masking every index in the kernel*: lost. Only indices a cell chooses,
   that can reach past a table, are the attack.
