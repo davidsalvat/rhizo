@@ -605,31 +605,35 @@ impl Snapshot {
         b
     }
 
-    /// A tracked save (change `diff-save`, design D2): the snapshot as
-    /// bytes that stand alone, as [`export`](Self::export), its tree
-    /// section holding export id `id`; with `since`, the export id of the
-    /// cell's last tracked save, a diff of it, every clean page a base page
-    /// record (the host names the base by digest before loading it). Then
+    /// A tracked or diff save (change `diff-save`, design D2): the
+    /// snapshot as bytes that stand alone, as [`export`](Self::export).
+    /// With `since`, the export id of the cell's last tracked save, a diff
+    /// of it, every clean page a base page record (the host names the base
+    /// by digest before loading it). With `id`, the file's export id: then
     /// the snapshot holds `id` as the cell's last tracked save, and every
-    /// writable page is clean, unchanged since this save.
+    /// writable page is clean, unchanged since this save. A diff without
+    /// `id` changes neither, so the next diff is still against `since`.
     pub fn export_tracked(
         &mut self,
         mem: &impl PhysicalMemory,
         crc: Crc32c,
-        id: u64,
+        id: Option<u64>,
         since: Option<u64>,
     ) -> Vec<u8> {
-        tree::set_ids(&mut self.bytes, id, since.unwrap_or(0));
+        let kept = self.export_id();
+        tree::set_ids(&mut self.bytes, id.unwrap_or(0), since.unwrap_or(0));
         let b = self.laid_out(mem, &mut |_| false, since.is_some());
-        tree::set_ids(&mut self.bytes, id, 0);
+        tree::set_ids(&mut self.bytes, id.unwrap_or(kept), 0);
         let b = self.sealed(b, crc);
-        for i in 0..self.page_count() {
-            let flags = self.page(i).flags;
-            let at = self.records + i * RECORD + CLEAN_AT;
-            self.bytes[at] =
-                (flags.is_writable() && !flags.contains(PageFlags::WRITE_OR_EXEC)) as u8;
+        if id.is_some() {
+            for i in 0..self.page_count() {
+                let flags = self.page(i).flags;
+                let at = self.records + i * RECORD + CLEAN_AT;
+                self.bytes[at] =
+                    (flags.is_writable() && !flags.contains(PageFlags::WRITE_OR_EXEC)) as u8;
+            }
+            self.tracked = true;
         }
-        self.tracked = true;
         b
     }
 

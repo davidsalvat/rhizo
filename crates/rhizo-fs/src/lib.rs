@@ -626,7 +626,8 @@ impl Tables {
     }
 
     /// Resolves `path` to its parent directory and last name (`None` for
-    /// paths that name a directory itself, like `/`, `.` or `a/..`).
+    /// paths that name a directory itself, like `/`, `.` or `a/..`). A
+    /// removed directory still open holds no name and takes none.
     fn parent_of<'p>(&self, dirfd: Option<Fd>, path: &'p [u8]) -> Result<(Ino, Option<&'p [u8]>)> {
         if path.is_empty() {
             return Err(Error::NotFound);
@@ -646,6 +647,7 @@ impl Tables {
             b"." => Ok((dir, None)),
             b".." => Ok((self.step(dir, b"..")?, None)),
             name if name.len() > NAME_MAX => Err(Error::NameTooLong),
+            _ if self.inode(dir).links == 0 => Err(Error::NotFound),
             name => Ok((dir, Some(name))),
         }
     }
@@ -1472,6 +1474,7 @@ impl Tables {
                 (Node::Dir { entries, .. }, true) if !entries.is_empty() => {
                     return Err(Error::NotEmpty);
                 }
+                (Node::Dir { .. }, true) if target == self.cwd => return Err(Error::Busy),
                 (Node::Dir { .. }, true) => {}
                 (_, true) => return Err(Error::NotDir),
                 _ => {}

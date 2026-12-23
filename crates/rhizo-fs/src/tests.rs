@@ -781,3 +781,118 @@ proptest! {
         }
     }
 }
+
+/// Opens the directory `path` for reading.
+fn open_dir(fs: &mut Fs, dirfd: Option<Fd>, path: &[u8]) -> Result<Fd> {
+    let dir = OpenFlags {
+        directory: true,
+        ..RDONLY
+    };
+    fs.open(dirfd, path, dir, 0)
+}
+
+/// What a snapshot of `fs` decodes to: refused if anything is reachable by
+/// no name and no descriptor.
+fn encoded(fs: &Fs) -> Fs {
+    let mut bytes = Vec::new();
+    fs.encode(&mut bytes);
+    Fs::decode(&bytes).expect("a cell's files are consistent")
+}
+
+/// A directory removed while open takes no name, as on Linux (`ENOENT`):
+/// what was made there was never freed, and moving a directory there never
+/// ended (the walk up from a removed directory, which is its own parent).
+#[test]
+fn a_removed_directory_takes_no_names() {
+    let mut fs = Fs::new();
+    fs.mkdir(None, b"/a").unwrap();
+    fs.mkdir(None, b"/b").unwrap();
+    fs.put_file(b"/f", b"x").unwrap();
+    let fd = open_dir(&mut fs, None, b"/a").unwrap();
+    fs.unlink(None, b"/a", true).unwrap();
+    let before = fs.charged();
+    let gone = Some(fd);
+    assert_eq!(fs.open(gone, b"new", RW, 2), Err(Error::NotFound));
+    assert_eq!(fs.mkdir(gone, b"new"), Err(Error::NotFound));
+    assert_eq!(fs.bind_name(gone, b"new", 1), Err(Error::NotFound));
+    assert_eq!(fs.rename(None, b"/f", gone, b"f"), Err(Error::NotFound));
+    assert_eq!(fs.rename(None, b"/b", gone, b"b"), Err(Error::NotFound));
+    assert_eq!(fs.stat(gone, b".").unwrap().kind, Kind::Dir);
+    assert_eq!(fs.charged(), before);
+    fs.close(fd).unwrap();
+    assert_eq!(encoded(&fs).charged(), before, "nothing is left behind");
+}
+
+/// A rename does not replace the working directory, as `rmdir` does not
+/// remove it (`EBUSY`): the cell stayed in a directory that was gone.
+#[test]
+fn rename_does_not_replace_the_working_directory() {
+    let mut fs = Fs::new();
+    fs.mkdir(None, b"/a").unwrap();
+    fs.mkdir(None, b"/b").unwrap();
+    fs.chdir(b"/b").unwrap();
+    assert_eq!(fs.rename(None, b"/a", None, b"/b"), Err(Error::Busy));
+    assert_eq!(fs.getcwd(), b"/b");
+    assert_eq!(fs.stat(None, b"/a").unwrap().kind, Kind::Dir);
+}
+
+/// What a cell does to its directories, each path relative to the working
+/// directory or to a directory it holds open, removed or not.
+#[derive(Debug, Clone)]
+enum DirOp {
+    Make(Option<usize>, &'static str),
+    Create(Option<usize>, &'static str),
+    Remove(Option<usize>, &'static str, bool),
+    Rename(Option<usize>, &'static str, Option<usize>, &'static str),
+    Chdir(&'static str),
+    Open(Option<usize>, &'static str),
+    Close(usize),
+}
+
+fn dir_op() -> impl Strategy<Value = DirOp> {
+    let at = || prop::option::of(0usize..4);
+    let path = || prop::sample::select(vec!["a", "b", "/a", "/b", "a/b", "/b/a", "..", ".", "/"]);
+    prop_oneof![
+        3 => (at(), path()).prop_map(|(at, p)| DirOp::Make(at, p)),
+        1 => (at(), path()).prop_map(|(at, p)| DirOp::Create(at, p)),
+        3 => (at(), path(), any::<bool>()).prop_map(|(at, p, dir)| DirOp::Remove(at, p, dir)),
+        3 => (at(), path(), at(), path()).prop_map(|(a, p, b, q)| DirOp::Rename(a, p, b, q)),
+        1 => path().prop_map(DirOp::Chdir),
+        2 => (at(), path()).prop_map(|(at, p)| DirOp::Open(at, p)),
+        1 => (0usize..4).prop_map(DirOp::Close),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2000))]
+
+    /// Whatever a cell does to its directories, those it removed while open
+    /// and its working directory included, every call ends, the working
+    /// directory has a path, and its files stay ones a snapshot can hold.
+    #[test]
+    fn directories_stay_a_tree(ops in prop::collection::vec(dir_op(), 1..30)) {
+        let mut fs = Fs::new();
+        let mut open: Vec<Fd> = Vec::new();
+        for op in ops {
+            let fd = |at: Option<usize>| at.and_then(|i| open.get(i).copied());
+            let _ = match op {
+                DirOp::Make(at, p) => fs.mkdir(fd(at), p.as_bytes()),
+                DirOp::Create(at, p) => fs
+                    .open(fd(at), p.as_bytes(), RW, 2)
+                    .and_then(|new| fs.close(new)),
+                DirOp::Remove(at, p, dir) => fs.unlink(fd(at), p.as_bytes(), dir),
+                DirOp::Rename(a, p, b, q) => fs.rename(fd(a), p.as_bytes(), fd(b), q.as_bytes()),
+                DirOp::Chdir(p) => fs.chdir(p.as_bytes()),
+                DirOp::Open(at, p) => {
+                    let new = open_dir(&mut fs, fd(at), p.as_bytes());
+                    new.map(|new| open.push(new))
+                }
+                DirOp::Close(i) if i < open.len() => fs.close(open.swap_remove(i)),
+                DirOp::Close(_) => Ok(()),
+            };
+            let cwd = fs.getcwd();
+            prop_assert_eq!(fs.stat(None, &cwd), fs.stat(None, b"."));
+            prop_assert_eq!(encoded(&fs).charged(), fs.charged());
+        }
+    }
+}

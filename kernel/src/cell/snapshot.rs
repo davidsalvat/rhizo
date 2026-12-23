@@ -57,8 +57,11 @@ impl Host {
             !flags.is_writable() || wiped.iter().any(|&(s, e)| virt < e && s < end)
         };
         let mut bytes = 0;
-        PageTable::<Format>::from_root(live.cell.root).for_each_lower_leaf(
+        // A tracked cell's clean pages are writable as it sees them: their
+        // frames pass to the snapshot too (change `diff-save`).
+        PageTable::<Format>::from_root(live.cell.root).for_each_lower_leaf_marked(
             &DirectMap,
+            live.cell.tracked,
             &mut |virt, _, size, flags| {
                 if copied(virt, size, flags) {
                     bytes += size.bytes();

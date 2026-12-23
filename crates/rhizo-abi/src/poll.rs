@@ -151,7 +151,7 @@ pub(crate) fn read_pipe<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     }
 }
 
-pub(crate) fn write_pipe<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn write_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
     addr: u64,
@@ -161,9 +161,9 @@ pub(crate) fn write_pipe<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
         return 0;
     }
     let n = len.min(rhizo_fs::PIPE_CAP as u64) as usize;
-    // Pipe data lives in the kernel heap: as file data, the cell may only
-    // add what memory can hold.
-    if !cx.services.can_store(n as u64) {
+    // Pipe data lives in the kernel heap, and was counted with the pipe
+    // (`PIPE_BYTES`).
+    if !cx.has_counted(n as u64) {
         return -ENOBUFS;
     }
     with_user_bytes(cx, addr, n, |cx, bytes| match cx.fs.write_pipe(fd, bytes) {
@@ -475,4 +475,28 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
         }
     }
     out.len() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Arch;
+    use crate::tests::{DATA, World};
+
+    /// A pipe's 64 KiB are counted when it is made: with the memory no
+    /// reservation holds exhausted by others, a cell with a memory limit
+    /// still writes to it; a cell without one is refused.
+    #[test]
+    fn a_reserved_cell_writes_to_its_pipe_when_the_kernel_is_short() {
+        for (limit, result) in [(None, -ENOBUFS), (Some((0, 1024)), 8)] {
+            let mut w = World::new(Arch::Aarch64);
+            w.frames.metered = limit;
+            assert_eq!(w.call(59 /* pipe2 */, &[DATA, 0]).0, 0);
+            let end = w.peek(DATA + 4, 4);
+            let end = u32::from_le_bytes(end.try_into().unwrap());
+            w.services.room = Some(0);
+            let wrote = w.call(64 /* write */, &[end as u64, DATA, 8]).0;
+            assert_eq!(wrote, result, "limit {limit:?}");
+        }
+    }
 }

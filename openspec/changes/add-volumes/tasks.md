@@ -16,7 +16,7 @@ in 5.3. `kernel/src/cell/{live,sched,host}.rs` are not touched.
 
 ## 1. Driver (library)
 
-- [ ] 1.1 virtio-blk over both transports: `submit`, `poll`, `lose`, `FLUSH` required, read-only refused, setup that gives up on a device that never resets (D3). Files: `crates/rhizo-virtio/src/blk.rs`, `src/blk/tests.rs`, `src/lib.rs` (the module and what setup shares). Verify `cargo test -p rhizo-virtio blk`: reads, writes and flushes on a simulated disk; every slot busy; error statuses; used entries, lengths and statuses of any value; a device that never answers a request, or never resets
+- [x] 1.1 virtio-blk over both transports: `submit`, `poll`, `lose`, `FLUSH` required, read-only refused, setup that gives up on a device that never resets (D3). Files: `crates/rhizo-virtio/src/blk.rs`, `src/blk/tests.rs`, `src/lib.rs` (the module and what setup shares). Verify `cargo test -p rhizo-virtio blk`: reads, writes and flushes on a simulated disk; every slot busy; error statuses; used entries, lengths and statuses of any value; a device that never answers a request, or never resets
 
 ## 2. The store (library)
 

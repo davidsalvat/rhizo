@@ -7,6 +7,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(threads_behave_as_on_linux_and_return_memory),
     ktest_case!(spinning_thread_does_not_starve_its_siblings),
     ktest_case!(thread_count_does_not_buy_cpu_time),
+    ktest_case!(a_thread_table_past_the_kernels_memory_is_refused),
     ktest_case!(cells_whose_threads_all_wait_use_no_cpu, 293),
     ktest_case!(threaded_cell_survives_suspend_and_resume, 95),
     ktest_case!(forks_of_a_threaded_cell_run_all_threads),
@@ -51,6 +52,19 @@ fn steps_next_to_spinners(n: &[u8]) -> usize {
     }
     assert!(host.kill(spinner));
     steps
+}
+
+/// Threads of one cell until its table cannot grow: the kernel refuses the
+/// next one, and goes on, instead of ending on a failed allocation.
+fn a_thread_table_past_the_kernels_memory_is_refused() {
+    use rhizo_cell::threads::{Thread, Threads};
+    let regs = rhizo_cell::Registers::default();
+    let mut threads = Threads::new(Thread::new(1, regs));
+    while threads.spawn(regs, 0).is_some() {}
+    let held = threads.len();
+    assert!(held > 1000, "{held} threads");
+    assert_eq!(threads.spawn(regs, 0), None);
+    assert_eq!(threads.len(), held, "a refused thread changes nothing");
 }
 
 fn thread_count_does_not_buy_cpu_time() {
