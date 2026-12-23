@@ -511,7 +511,14 @@ fn enter<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
     action: Action,
     esr: Option<u64>,
 ) -> Result<(), BadFrame> {
-    let tid = cell.threads.current().tid;
+    // A call that moved bytes and waited ends with their count, before the
+    // handler makes calls of its own (design D2 of `complete-blocking-calls`).
+    let current = cell.threads.current_mut();
+    let tid = current.tid;
+    if current.done != 0 {
+        current.regs.gpr[0] = core::mem::take(&mut current.done);
+        current.regs.pc += arch.syscall_len();
+    }
     let Some(s) = cell.signals.as_deref() else {
         return Err(BadFrame);
     };

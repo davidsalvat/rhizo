@@ -17,6 +17,9 @@ const O_TRUNC: u64 = 0x200;
 const O_APPEND: u64 = 0x400;
 const O_CLOEXEC: u64 = 0x8_0000;
 const O_NONBLOCK: u64 = 0x800;
+const O_DSYNC: u64 = 0x1000;
+/// `O_SYNC`: a bit of its own and `O_DSYNC`.
+const O_SYNC: u64 = 0x10_1000;
 const PATH_MAX: usize = 4096;
 const ERANGE: i64 = 34;
 const ENOSPC: i64 = 28;
@@ -31,7 +34,19 @@ const FILE_BLOCK: u64 = rhizo_fs::BLOCK as u64;
 const DIRENTS_MAX: u64 = 64 << 10;
 
 pub(crate) fn err(e: Error) -> i64 {
-    -e.errno()
+    match e {
+        Error::Wait => VOLUME,
+        e => -e.errno(),
+    }
+}
+
+/// What a call that failed with `e` returns: the count of the bytes `moved`
+/// before it waited, if any.
+fn short(moved: u64, e: Error) -> i64 {
+    match moved {
+        0 => err(e),
+        n => n as i64,
+    }
 }
 
 impl Arch {
@@ -82,18 +97,24 @@ fn piece(addr: u64, left: u64) -> usize {
     (FRAME_SIZE - addr % FRAME_SIZE).min(left) as usize
 }
 
-/// `read`/`pread64` (with `offset`) and the reading half of `readv`.
+/// `read`/`pread64` (with `offset`) and the reading half of `readv`. One
+/// that waits for a disk leaves in `thread` what it moved, and goes on from
+/// there when it is made again.
 pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
+    thread: &mut Thread,
     fd: u64,
     addr: u64,
     len: u64,
     offset: Option<u64>,
 ) -> i64 {
     let fd = fd as u32;
+    let mut done = core::mem::take(&mut thread.done);
     match cx.fs.kind(fd) {
-        Err(e) => return err(e),
+        Err(e) => return short(done, e),
         Ok(Kind::File | Kind::Dir) => {}
+        // Another file took the descriptor's number meanwhile.
+        Ok(_) if done != 0 => return done as i64,
         Ok(_) if offset.is_some() => return -ESPIPE,
         Ok(Kind::Console) => return 0, // standard input is empty
         Ok(Kind::Pipe) => return poll::read_pipe(cx, fd, addr, len),
@@ -102,22 +123,28 @@ pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
         Ok(Kind::Epoll) => return -EINVAL,
     }
     let start = match cx.fs.read_position(fd, offset) {
+        // The offset has passed what was moved before a wait.
+        Ok(at) if offset.is_none() => at.wrapping_sub(done),
         Ok(at) => at,
-        Err(e) => return err(e),
+        Err(e) => return short(done, e),
     };
     // One copy per piece, file block to cell memory; a piece stays within
     // one cell page and one block, so a fault copies nothing of it.
-    let mut done = 0u64;
+    let mut waits = false;
     while done < len {
         let at = addr.wrapping_add(done);
         let n = piece(at, len - done);
         let (pt, mem, pager) = (&cx.pt, &mut *cx.mem, &mut *cx.pager);
-        let got = cx.fs.read_with(fd, start + done, n, |src| {
+        let got = cx.fs.read_with(fd, start.wrapping_add(done), n, |src| {
             memory::write(pt, mem, pager, at, src).is_ok()
         });
         match got {
             Ok(Some(0)) => break,
             Ok(Some(got)) => done += got as u64,
+            Err(Error::Wait) => {
+                waits = true;
+                break;
+            }
             Ok(None) if done == 0 => return -EFAULT,
             Ok(None) => break,
             Err(e) if done == 0 => return err(e),
@@ -125,14 +152,20 @@ pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
         }
     }
     if offset.is_none() {
-        let _ = cx.fs.set_offset(fd, start + done);
+        let _ = cx.fs.set_offset(fd, start.wrapping_add(done));
+    }
+    if waits {
+        thread.done = done;
+        return VOLUME;
     }
     done as i64
 }
 
-/// `write`/`pwrite64` (with `offset`) to the console or a file.
+/// `write`/`pwrite64` (with `offset`) to the console or a file; as [`read`]
+/// when it waits for a disk. [`written`] ends the call.
 pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
+    thread: &mut Thread,
     cell: u32,
     fd: u64,
     addr: u64,
@@ -140,9 +173,12 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
     offset: Option<u64>,
 ) -> i64 {
     let fd = fd as u32;
+    let mut done = core::mem::take(&mut thread.done);
     match cx.fs.kind(fd) {
-        Err(e) => return err(e),
+        Err(e) => return short(done, e),
         Ok(Kind::File | Kind::Dir) => {}
+        // Another file took the descriptor's number meanwhile.
+        Ok(_) if done != 0 => return done as i64,
         Ok(_) if offset.is_some() => return -ESPIPE,
         Ok(Kind::Console) => return console(cx, cell, addr, len),
         Ok(Kind::Pipe) => return poll::write_pipe(cx, fd, addr, len),
@@ -151,17 +187,19 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
         Ok(Kind::Epoll) => return -EINVAL,
     }
     let start = match cx.fs.write_position(fd, offset) {
+        // The offset has passed what was moved before a wait.
+        Ok(at) if offset.is_none() => at.wrapping_sub(done),
         Ok(at) => at,
-        Err(e) => return err(e),
+        Err(e) => return short(done, e),
     };
     // One copy per piece, cell memory to file block (see `read`).
-    let mut done = 0u64;
+    let mut waits = false;
     while done < len {
         let at = addr.wrapping_add(done);
         let n = piece(at, len - done);
         // A piece takes at most one new block, counted against the cell's
         // memory (design D4 of `add-cell-hierarchy`).
-        let most = match cx.fs.holds_block(fd, start + done) {
+        let most = match cx.fs.holds_block(fd, start.wrapping_add(done)) {
             true => 0,
             false => FILE_BLOCK,
         };
@@ -177,12 +215,16 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
             break;
         }
         let (pt, mem, pager) = (&cx.pt, &mut *cx.mem, &mut *cx.pager);
-        let wrote = cx.fs.write_with(fd, start + done, n, |dst| {
+        let wrote = cx.fs.write_with(fd, start.wrapping_add(done), n, |dst| {
             memory::read(pt, mem, pager, at, dst).is_ok()
         });
         cx.settle(most, before);
         match wrote {
             Ok(Some(n)) => done += n as u64,
+            Err(Error::Wait) => {
+                waits = true;
+                break;
+            }
             Ok(None) if done == 0 => return -EFAULT,
             Ok(None) => break,
             Err(e) if done == 0 => return err(e),
@@ -190,9 +232,54 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
         }
     }
     if offset.is_none() {
-        let _ = cx.fs.set_offset(fd, start + done);
+        let _ = cx.fs.set_offset(fd, start.wrapping_add(done));
+    }
+    if waits {
+        thread.done = done;
+        return VOLUME;
     }
     done as i64
+}
+
+/// What a write on `fd` that gave `result` returns: with `O_SYNC` or
+/// `O_DSYNC` on a volume, once its bytes are durable. They are so too before
+/// the call waits for the disk again, as a signal may end it there.
+pub(crate) fn written<F, M, T, A, S>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    thread: &mut Thread,
+    fd: u64,
+    result: i64,
+) -> i64 {
+    let moved = result > 0 || result == VOLUME && thread.done != 0;
+    match moved && cx.fs.syncs(fd as u32, O_DSYNC as u32) {
+        true => commit(cx, thread, fd, result),
+        false => result,
+    }
+}
+
+/// `result`, returned once every change so far to the volume `fd` is open on
+/// is durable; at once for files in memory.
+fn commit<F, M, T, A, S>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    thread: &mut Thread,
+    fd: u64,
+    result: i64,
+) -> i64 {
+    match cx.fs.sync(fd as u32) {
+        Ok(None) => result,
+        Ok(Some((mount, number))) => {
+            thread.wait = Wait::Commit {
+                result,
+                mount,
+                number,
+            };
+            COMMIT
+        }
+        Err(e) => {
+            thread.done = 0;
+            err(e)
+        }
+    }
 }
 
 /// Console output of cell `cell` in small steps, so a fault reports what
@@ -249,7 +336,7 @@ pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Service
         if most != 0 && !cx.store(most) {
             return Err(-ENOSPC);
         }
-        let kept = (flags & (O_ACCMODE | O_APPEND)) as u32;
+        let kept = (flags & (O_ACCMODE | O_APPEND | O_SYNC)) as u32;
         let opened = cx.fs.open(dir, &name, how, kept);
         cx.settle(most, before);
         let fd = match opened {
@@ -361,11 +448,17 @@ pub(crate) fn ftruncate<F, M, T, A: Frames, S: Services>(
     }
 }
 
-/// `fsync`/`fdatasync`: files live in memory; only the descriptor is checked
-/// (pipes, sockets and other objects cannot be synced).
-pub(crate) fn fsync<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, fd: u64) -> i64 {
+/// `fsync`/`fdatasync`: waits for a volume's changes; files in memory have
+/// nothing to wait for, and pipes, sockets and other objects cannot be
+/// synced.
+pub(crate) fn fsync<F, M, T, A, S>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    thread: &mut Thread,
+    fd: u64,
+) -> i64 {
     match cx.fs.kind(fd as u32) {
-        Ok(Kind::File | Kind::Dir | Kind::Console) => 0,
+        Ok(Kind::File | Kind::Dir) => commit(cx, thread, fd, 0),
+        Ok(Kind::Console) => 0,
         Ok(_) => -EINVAL,
         Err(e) => err(e),
     }

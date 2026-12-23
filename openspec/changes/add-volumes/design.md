@@ -379,6 +379,23 @@ Alternatives:
 A signal ends the first with that count if it is not 0, and leaves the
 second alone (`fsync` is not interrupted on Linux either).
 
+As built (task 2.3):
+
+- `Wait::Commit` also names the mount and the commit's number, so
+  `Abi::disk_answered` ends it from the cell and its files alone. The
+  kernel calls it when the disk answered and when a view is revoked, before
+  anything else is mounted.
+- A call in `Wait::Volume` that moved nothing yet is not ended by a signal:
+  the handler runs and the call is made again, with `SA_RESTART` or
+  without, never `EINTR`. Linux does not interrupt these calls either.
+- A write with `O_SYNC` or `O_DSYNC` that must wait for room after moving
+  bytes first waits for their commit, and is then made again. So the count
+  a signal ends it with is of durable bytes. If that commit fails, the call
+  returns `EIO`, not a count.
+- Until task 3.3, `can_capture` says no to a cell with a volume or with a
+  thread in such a call: suspend, save, fork, template and bundle leave it
+  running.
+
 `fsync` through a read-only grant waits for changes already made or a
 commit under way, and never starts a write by itself. A detach and
 `rhizo down` commit only if something changed. What that leaves: a

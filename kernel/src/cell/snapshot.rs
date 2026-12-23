@@ -40,6 +40,25 @@ pub fn to_place(snapshot: &mut Snapshot) {
 }
 
 impl Host {
+    /// [`take_cell`](Self::take_cell) for a capture or a copy: `None`, the
+    /// cell running on, if the snapshot format does not hold all of it
+    /// (a volume, task 3.3 of `add-volumes`).
+    fn take_whole(&mut self, id: u32) -> Option<(Box<Live>, Option<u64>)> {
+        let (live, wake) = self.take_cell(id)?;
+        if rhizo_snapshot::can_capture(&live.cell, &live.fs) {
+            return Some((live, wake));
+        }
+        self.requeue(live, wake);
+        None
+    }
+
+    /// Makes the call of cell `id`'s current thread have moved `done` bytes
+    /// (tests; no cell has a volume before task 3.2b of `add-volumes`).
+    #[cfg(feature = "ktest")]
+    pub fn set_done(&mut self, id: u32, done: u64) {
+        self.with_live(id, |l| l.cell.threads.current_mut().done = done);
+    }
+
     /// Suspends live cell `id` into a snapshot and frees all its memory
     /// (spec `snapshots`). Its captured output stays with the host.
     pub fn suspend(&mut self, id: u32) -> Option<Snapshot> {
@@ -47,7 +66,7 @@ impl Host {
         // The snapshot lives in the kernel heap, and pages still pending from
         // a lazy resume need frames first: refuse what would not fit
         // (design D2 of `add-memory-accounting`); the cell keeps running.
-        let (mut live, wake) = self.take_cell(id)?;
+        let (mut live, wake) = self.take_whole(id)?;
         // Its writable pages are its own: their frames pass to the snapshot
         // (design D2 of `incremental-suspend`), but for its wipe ranges'.
         // Any other page may be copied.
@@ -394,7 +413,7 @@ impl Host {
     /// take them.
     #[inline(always)]
     pub(super) fn copies(&mut self, id: u32, n: usize, siblings: bool) -> Option<Copies> {
-        let (mut parent, wake) = self.take_cell(id)?;
+        let (mut parent, wake) = self.take_whole(id)?;
         let limited = parent.cell.quota.memory != u64::MAX;
         if siblings && limited && !self.admits_copies(id, n) {
             self.requeue(parent, wake);
@@ -529,7 +548,7 @@ impl Host {
     )]
     pub fn freeze(&mut self, id: u32) -> bool {
         let _p = cost::scope(Part::Spawn);
-        let Some((mut live, wake)) = self.take_cell(id) else {
+        let Some((mut live, wake)) = self.take_whole(id) else {
             return false;
         };
         let pt = PageTable::<Format>::from_root(live.cell.root);

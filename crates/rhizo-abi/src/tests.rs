@@ -228,6 +228,11 @@ impl World {
         (self.cell.regs().gpr[0] as i64, out)
     }
 
+    /// The disk of the cell's volumes answered (see [`Abi::disk_answered`]).
+    pub(crate) fn disk_answered(&mut self) -> bool {
+        self.abi.disk_answered(&mut self.cell, &self.fs)
+    }
+
     /// The deadline the current thread sleeps until, if it sleeps; it is
     /// then made runnable again, as the kernel does at that time.
     fn slept(&mut self) -> Option<u64> {

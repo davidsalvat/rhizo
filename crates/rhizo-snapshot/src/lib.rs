@@ -348,6 +348,14 @@ fn decode_flags(b: u8) -> Option<PageFlags> {
     ok.then_some(f)
 }
 
+/// Whether the format holds all of `cell` and its `files`: not yet a volume
+/// on disk, nor a call a thread has in progress on one (task 3.3 of
+/// `add-volumes`). Such a cell is neither captured nor copied.
+pub fn can_capture(cell: &Cell, files: &Fs) -> bool {
+    let in_call = |t: &Thread| t.done != 0 || matches!(t.wait, Wait::Volume | Wait::Commit { .. });
+    !files.on_disk() && !cell.threads.iter().any(in_call)
+}
+
 /// The words of thread `t` in the format; deadlines become time left after
 /// `now` (at least 1 ns, so a due deadline stays a deadline). `kept` is the
 /// deadline of the call on descriptors a runnable thread makes again.
@@ -365,6 +373,7 @@ fn thread_words(t: &Thread, kept: Option<u64>, now: u64) -> impl Iterator<Item =
             bitset,
             until,
         } => (2, addr, bitset as u64, until.map_or(NO_DEADLINE, left)),
+        Wait::Volume | Wait::Commit { .. } => unreachable!("see `can_capture`"),
     };
     let r = &t.regs;
     [
@@ -401,7 +410,7 @@ impl Snapshot {
     /// zeros. The snapshot gives each reference back through `release` when
     /// dropped. Short of frames for the tables, or with a frame's count
     /// full, it copies instead. The cell's memory is left mapped; the
-    /// caller frees it.
+    /// caller frees it. Panics unless [`can_capture`].
     #[allow(clippy::too_many_arguments)]
     pub fn capture<F: EntryFormat>(
         machine: Machine,
@@ -417,6 +426,7 @@ impl Snapshot {
         release: Release,
         ending: bool,
     ) -> Self {
+        assert!(can_capture(cell, files), "a cell the format does not hold");
         let pt = PageTable::<F>::from_root(cell.root);
         let own = pt.unshare_tables(mem, frames).is_ok();
         let mem = &*mem;
@@ -1208,6 +1218,7 @@ impl Snapshot {
                 regs,
                 clear_tid: w(1),
                 wait,
+                done: 0,
             }
         };
         let next_tid = u64_at(&self.bytes, HEADER + 24) as u32;
