@@ -376,6 +376,11 @@ bytes go to or come from. The address in its request is not used: the
 kernel connects to `rhizo scope` only. A transfer without a descriptor is
 refused, and at most 4 run at once.
 
+Giving someone a scope's socket lets them take the memory of the cells in
+its subtree out, keys included: they can suspend a cell and save it to a
+file of their own. The audit log then has the cell and that it was saved
+through the scope, but not the file.
+
 A cell creates children (phase 4) through `/run/rhizo/kernel`, a channel
 to the kernel granted with rights (`spawn`, `channel`, `derive`,
 `revoke`, `narrow`).

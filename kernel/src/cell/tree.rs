@@ -10,7 +10,10 @@ use rhizo_control::audit::Kind;
 /// A fresh domain identifier: from the cells' own counter, so never 0 and
 /// never one another domain had in this boot.
 fn fresh_domain() -> u32 {
-    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    let next = |id: u32| id.checked_add(1);
+    NEXT_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, next)
+        .expect("more promotions than cells")
 }
 
 /// Sockets the reserved roots of every host hold (design D4 of
@@ -980,6 +983,12 @@ impl Host {
     /// exclusive CPU set `cpus` (design D17; 0: none), which only the host
     /// gives (control protocol version 5).
     pub fn reparent_on(&mut self, id: u32, to: u32, cpus: u64, by: Actor) -> Result<(), TreeError> {
+        // A move can take an identifier for a new domain, again and again:
+        // refused where making a cell is.
+        let host = by == Actor::Host;
+        if !ids_below(if host { CELL_IDS } else { ASKED_IDS }) {
+            return Err(TreeError::NoMemory);
+        }
         let n = self.tree.get().get(id).ok_or(TreeError::NotFound)?;
         if cpus != 0
             && (to != HOST
