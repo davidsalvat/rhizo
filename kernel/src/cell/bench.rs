@@ -276,10 +276,10 @@ fn benchmarks(console: &mut impl Console) {
     );
     // Shared file views (task 3.5 of `add-cell-hierarchy`): before the
     // runtimes, for the AArch64 runner.
-    let [grant, read, own] = views();
+    let [grant, read, own, end] = views();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
-        "rhizo-view grant_ns={grant} read_ns={read} own_read_ns={own}"
+        "rhizo-view grant_ns={grant} read_ns={read} own_read_ns={own} end_ns={end}"
     );
     // A cell's child through its kernel endpoint (task 4.4 of
     // `add-cell-hierarchy`): before the runtimes, for the AArch64 runner.

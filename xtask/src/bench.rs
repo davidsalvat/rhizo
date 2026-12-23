@@ -872,7 +872,7 @@ fn measure_cells(
         let (mut switch_domains, mut share_pct) = (Vec::new(), Vec::new());
         // Host operations on a cell among 4,000 grants (`rhizo-crowd`).
         let mut crowded: [Vec<f64>; 6] = Default::default();
-        let mut viewed: [Vec<f64>; 3] = Default::default();
+        let mut viewed: [Vec<f64>; 4] = Default::default();
         let mut child_spawn = Vec::new();
         let mut exposure_check = Vec::new();
         let (mut syscall_kpti, mut switch_kpti, mut run_kpti) =
@@ -1157,7 +1157,7 @@ fn measure_cells(
             crowd_end,
             crowd_move,
         ] = &mut crowded;
-        let [view_grant, view_read, own_read] = &mut viewed;
+        let [view_grant, view_read, own_read, view_end] = &mut viewed;
         for (name, unit, values) in [
             ("cell.spawn_us", "us", &mut spawn),
             ("cell.run_us", "us", &mut run),
@@ -1204,6 +1204,7 @@ fn measure_cells(
             ("cell.grant_us", "us", &mut grant),
             ("cell.view_grant_us", "us", view_grant),
             ("cell.view_read_us", "us", view_read),
+            ("cell.view_end_us", "us", view_end),
             ("cell.own_read_us", "us", own_read),
             ("cell.child_spawn_us", "us", &mut child_spawn),
             ("cell.exposure_check_us", "us", &mut exposure_check),
@@ -2193,8 +2194,9 @@ const CROWD_KEYS: [&str; 6] = [
 
 /// The fields of the `rhizo-view` line: a snapshot view granted, and 1 MiB
 /// read through a live view and from a cell's own files (task 3.5 of
-/// `add-cell-hierarchy`).
-const VIEW_KEYS: [&str; 3] = ["grant_ns", "read_ns", "own_read_ns"];
+/// `add-cell-hierarchy`); the grant of a view's owner with forks revoked
+/// (change `keep-owned-copies`).
+const VIEW_KEYS: [&str; 4] = ["grant_ns", "read_ns", "own_read_ns", "end_ns"];
 
 /// Memory of the cell benchmark VM, in MiB.
 pub(crate) const CELL_BENCH_MEMORY_MIB: u32 = 256;

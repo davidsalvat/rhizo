@@ -82,16 +82,7 @@ nor fails. `check` verifies this for every module child in the tree.
 - **A saved file** holds the budget in force too (`Node::spec`). The format
   does not change. In a bundle, a child's policy may then name more than
   its parent's: loading already intersects each policy with the one above.
-- **A module child the host moves** follows the rule that ordinary children
-  have since "CPU time spent through children". The former parent gets the
-  whole reservation back, and what the cell used so far goes with it: its
-  count is not reset, its new parent reserves its whole limit, and pays
-  for all it used when it ends. So nothing is spent at the move, for
-  either kind. Moved to a root of its own, nobody above pays.
-  It opens no way around the budget: only the host moves a module child or
-  a cell out of a module (`EACCES` for a cell), so the time given back is
-  the operator's to give. For ordinary children, a cell's own `reparent`
-  stays below that cell, whose limits count the time in the new place.
+- **A cell that moves:** see D7.
 
 ## D4. No way to renew, for now (decided by the coordinator)
 
@@ -125,6 +116,109 @@ budget is short from `EDQUOT`, as today.
 - **Charging while the module runs:** no reservation would be needed, but
   every slice would write to its parent's record, and the end of a cell is
   the one place where the amount is final.
+
+## D7. A move pays for the time used so far
+
+Until now a cell that moved kept its count of CPU time. Its old parent got
+the whole reservation back, and the new one reserved the whole limit and
+paid at the end for all the count, time used elsewhere included: before the
+move, and even before a load, as a file loaded as a root brings its count.
+The first version of this change kept that rule for module children. It
+contradicts the spec, by which a parent pays only for what a cell used
+under it, and lets the old parent, or the module budget, off for free. So
+the rule changes for every cell, module child or not:
+
+**When a cell moves by `reparent`, the time its subtree used is spent
+where it was used, and it goes on with what is left.** For the cell and
+each of its descendants, having used `u` itself:
+
+- its own limit falls by `u`, up to what the cell may use itself (its limit
+  less what is reserved from it), and so does that of each cell above it, up
+  to the old root: `Tree::spend(cell, u)`, the rule of D1 one cell lower. A
+  module budget on the way falls too;
+- what is left of `u`, time past its limit, is spent by its parent as at a
+  cell's end (below);
+- its count starts again from zero.
+
+Then the move is the one of today, with the smaller limits. What each cell
+may still use does not change, in the subtree or above it, but for the
+parent of a cell that went past its limit. The old parent
+gets back only the rest of the reservation; the new one reserves that rest
+and pays only for what is used under it. At the root of a domain nobody
+above pays, and the limit falls all the same.
+
+It holds whoever asks for the move, so there is one rule. For a promotion
+at a cell's request it changes no sum: the ancestors' limits lose the time
+used and then the rest of the reservation, the whole reservation in all, as
+today. A promotion that follows from a parent's end stays as it is. It
+gives no time back: the new root keeps its limit together with its count,
+and its whole limit has left the cells above.
+
+**A cell with nothing left.** `spend` takes at most what the cell may still
+use itself, so its limit falls to what its children reserve, and to zero
+without any. Zero is a limit, not the lack of one (that is `u64::MAX`), and
+no move turns one into the other. The move is not refused, as the tree
+refuses nothing to a cell whose time is over: the cell ends after its next
+slice, as it would have without the move.
+
+**Time past the limit.** A cell can have used `e` more than its limit let
+it: at most one slice for each CPU that ran its threads, or more if its
+limit was lowered below what it had used. No reservation covers `e`, so it
+comes out of what its parent may use itself, whose limit and those above it
+fall by `e` as well: here a parent does lose something it could still use.
+It is what happens at a cell's end today. The parent loses at most all it
+may use itself. If `e` is more than that, the rest is lost, as in D1: it is
+never taken from another child's reservation nor from the cells above. A
+parent left with nothing ends after its own next slice.
+
+**The exact sums.** For each cell, let `own` be its limit less what is
+reserved from it, and `u` its count. For each cell `c` of the subtree,
+`e(c) = u(c) - min(u(c), own(c))`. For each cell `p`, let `E(p)` be the sum
+of `e` over its children in the subtree that moves. Then after the spending
+and before the move, with `f(p) = own(p) - min(u(p), own(p))` in the
+subtree and `f(p) = own(p)` above it:
+
+- `own(p)` is `f(p) - min(f(p), E(p))`;
+- the limit of `p` is that plus what is reserved from it, each reservation
+  being its child's new limit (a module budget: less what its module
+  children spent);
+- a limit or budget without a bound stays without one.
+
+The order in which the cells are looked at does not matter: a cell's
+spending changes `own` only for itself, and its excess only for its parent.
+All own counts are spent first and then all excesses.
+
+**All or nothing.** `plan_reparent` gets the counts, checks the new parent
+with the limits as they will be, and changes nothing. `make`, which cannot
+fail, spends and moves. The kernel resets the counts after `make`, by
+taking off what was planned, not by writing zero: a slice that ends in
+between counts in the new place. So a move refused for its budget, its
+handles, its private copies or lack of memory changes no count.
+
+**Its children.** A cell's count holds only its own use: what its ended
+children used left its limit when they ended. Live children have their own
+counts, and each is spent at the move like the cell's. A child's limit and
+the limit it is reserved from fall by the same amount, and a cell's own use
+is taken only from what no child reserves, so the reservations always fit.
+
+**Suspended cells and templates.** The count of a suspended cell is in its
+snapshot and in `held_cpu`. The move takes off the second, and a resume in
+place takes the count from there and the quota from the tree, never from
+the snapshot, or the time would count twice. A frozen template's count is
+in its cell, and its copies get its limit, so after a move they get what it
+had left. A snapshot exported before the move is a file like any other:
+loaded, it has the limit and the count it had when it was taken, and
+loading one again was always the operator's to do. A fork from the snapshot
+of a cell still here gets the limit the cell has now.
+
+**What shows.** `rhizo ps --tree` shows the smaller limit after a move, and
+so does the cell's own `RLIMIT_CPU`, which counts from the move on like its
+quota.
+
+**Rejected:** keeping the count and telling each parent apart (a count per
+place): more state per cell and in the format, for the same sums. Resetting
+only the count that comes from a file: a cell saved and loaded would then
+have its whole limit again.
 
 ## Cost
 

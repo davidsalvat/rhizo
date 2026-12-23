@@ -1187,10 +1187,41 @@ fn directories_names_and_metadata() {
     let root = name(&mut w, "work");
     assert_eq!(w.call(35, &[AT_FDCWD, root, 0x200]).0, 0);
     assert_eq!(
-        w.call(276 /* renameat2 */, &[AT_FDCWD, up, AT_FDCWD, up, 1])
+        w.call(276 /* renameat2 */, &[AT_FDCWD, up, AT_FDCWD, up, 2])
             .0,
         -EINVAL
     );
+}
+
+/// Spec `linux-abi`, "Renaming without replacing": `RENAME_NOREPLACE` alone
+/// among the flags, on both architectures' numbers, and what it costs.
+#[test]
+fn renameat2_flags() {
+    for (arch, nr) in [(Arch::Aarch64, 276), (Arch::X86_64, 316)] {
+        let mut w = World::new(arch);
+        w.fs.put_file(b"/a", b"one").unwrap();
+        w.fs.put_file(b"/b", b"two").unwrap();
+        let (a, b, long) = (DATA + 0x900, DATA + 0x910, DATA + 0x920);
+        w.poke(a, b"/a\0");
+        w.poke(b, b"/b\0");
+        w.poke(long, b"/a longer name\0");
+        let mut rename = |from, to, flags| {
+            let args = [AT_FDCWD, from, AT_FDCWD, to, flags];
+            let before = w.frames.kernel;
+            (w.call(nr, &args).0, w.frames.kernel as i64 - before as i64)
+        };
+        // Exchange, whiteout, both, and unknown ones.
+        for flags in [2, 4, 3, 5, 8, 1 << 32, 1 << 63] {
+            assert_eq!(rename(a, b, flags), (-EINVAL, 0), "{flags:#x}");
+        }
+        assert_eq!(rename(a, b, 1), (-EEXIST, 0));
+        assert_eq!(rename(a, 8, 1), (-EFAULT, 0));
+        assert_eq!(rename(a, long, 1).0, 0);
+        assert_eq!(rename(a, b, 1), (-ENOENT, 0));
+        assert_eq!(rename(b, long, 0).0, 0, "without it, replaced");
+        assert!(w.fs.stat(None, b"/b").is_err());
+        assert_eq!(w.fs.stat(None, b"/a longer name").unwrap().size, 3);
+    }
 }
 
 /// `openat` with `O_CREAT` where a directory is, or with a slash after the
@@ -1239,6 +1270,136 @@ fn openat_creates_no_directory() {
     assert_eq!(open("d", PATH | CREAT | EXCL | DIRECTORY), 0);
     assert_eq!(open("d/new", PATH | CREAT), -ENOENT);
     assert_eq!(open("d", 0), 0);
+}
+
+/// A descriptor opened with `O_PATH` names a file or directory and gives no
+/// input or output on it: the same in a fork, in a cell read back from its
+/// snapshot's files, and in views. The answers are Linux's (6.18), from a C
+/// program with these calls.
+#[test]
+fn o_path_names_a_file_without_input_or_output() {
+    const PATH: u64 = 0x20_0000;
+    const DIRECTORY: u64 = 0x4000;
+    const ENOTDIR: i64 = 20;
+    let mut w = World::new(Arch::Aarch64);
+    w.fs.put_file(b"/own/f", b"hello").unwrap();
+    w.fs.put_file(b"/shared/f", b"hello").unwrap();
+    let copy = w.fs.snapshot(b"/own").unwrap();
+    w.fs.mount_snapshot(b"/copy", &copy).unwrap();
+    struct Alone(std::sync::Mutex<rhizo_fs::Tables>);
+    impl rhizo_fs::Lock for Alone {
+        fn with(&self, f: &mut dyn FnMut(&mut rhizo_fs::Tables)) {
+            f(&mut self.0.lock().unwrap())
+        }
+    }
+    let _volume =
+        w.fs.share(b"/shared", |t| Box::new(Alone(t.into())))
+            .unwrap();
+    for tree in ["/own", "/copy", "/shared"] {
+        for (path, dir) in [(tree.to_string(), true), (format!("{tree}/f"), false)] {
+            // The access mode says nothing, in a read-only view either.
+            for flags in [PATH, PATH | 2, PATH | 3 | 0x400 | 0x800] {
+                let p = name(&mut w, &path);
+                let fd = w.call(OPENAT, &[AT_FDCWD, p, flags]).0;
+                assert!(fd >= 0, "{path}: {fd}");
+                no_input_or_output(&mut w, fd as u64, &path);
+                assert_eq!(w.call(CLOSE, &[fd as u64]).0, 0);
+            }
+            let p = name(&mut w, &path);
+            let fd = w.call(OPENAT, &[AT_FDCWD, p, PATH]).0 as u64;
+            // Its name, for the calls that take a directory.
+            let f = name(&mut w, "f");
+            let below = w.call(OPENAT, &[fd, f, 0]).0;
+            if dir {
+                assert_eq!(w.call(READ, &[below as u64, DATA, 9]).0, 5, "{path}");
+                assert_eq!(w.call(CLOSE, &[below as u64]).0, 0);
+            } else {
+                assert_eq!(below, -ENOTDIR, "{path}");
+            }
+            // A duplicate, and what a fork has.
+            let dup = w.call(23, &[fd]).0 as u64;
+            assert_eq!(w.call(CLOSE, &[fd]).0, 0);
+            no_input_or_output(&mut w, dup, &path);
+            let fork = w.fs.clone();
+            let parent = core::mem::replace(&mut w.fs, fork);
+            no_input_or_output(&mut w, dup, &path);
+            w.fs = parent;
+            // Live views come back when they are attached, not decoded.
+            if tree != "/shared" {
+                let mut bytes = Vec::new();
+                w.fs.encode(&mut bytes);
+                let back = rhizo_fs::Fs::decode(&bytes).unwrap();
+                let source = core::mem::replace(&mut w.fs, back);
+                no_input_or_output(&mut w, dup, &path);
+                w.fs = source;
+            }
+            assert_eq!(w.call(CLOSE, &[dup]).0, 0);
+        }
+    }
+    let mut open = |path: &str, flags| {
+        let p = name(&mut w, path);
+        w.call(OPENAT, &[AT_FDCWD, p, flags]).0
+    };
+    // The copy generation, which the kernel makes as it is opened.
+    let fd = open("/run/rhizo/generation", PATH | 2);
+    assert!(fd >= 0, "{fd}");
+    assert_eq!(open("/no", PATH), -ENOENT);
+    assert_eq!(open("/own/f", PATH | DIRECTORY), -ENOTDIR);
+    assert_eq!(open("/own/f/", PATH), -ENOTDIR);
+    no_input_or_output(&mut w, fd as u64, "generation");
+}
+
+/// What `fd`, opened with `O_PATH` on a file or directory, answers.
+fn no_input_or_output(w: &mut World, fd: u64, what: &str) {
+    const DATA_IOV: u64 = DATA + 0x400;
+    w.poke(DATA_IOV, &[DATA.to_le_bytes(), 4u64.to_le_bytes()].concat());
+    w.poke(DATA_IOV + 16, &1u32.to_le_bytes());
+    let calls: [(&str, u64, &[u64]); 19] = [
+        ("read", 63, &[fd, DATA, 4]),
+        ("read nothing", 63, &[fd, DATA, 0]),
+        ("write", 64, &[fd, DATA, 4]),
+        ("readv", 65, &[fd, DATA_IOV, 1]),
+        ("writev", 66, &[fd, DATA_IOV, 1]),
+        ("pread64", 67, &[fd, DATA, 4, 0]),
+        ("pwrite64", 68, &[fd, DATA, 4, 0]),
+        ("lseek", 62, &[fd, 0, 1]),
+        ("ftruncate", 46, &[fd, 0]),
+        ("fchmod", 52, &[fd, 0o644]),
+        ("ioctl TCGETS", 29, &[fd, 0x5401, DATA]),
+        ("ioctl FIONBIO", 29, &[fd, 0x5421, DATA_IOV + 16]),
+        ("ioctl FIOCLEX", 29, &[fd, 0x5451]),
+        ("mmap", MMAP, &[0, 4096, 1, 2, fd, 0]),
+        ("fsync", 82, &[fd]),
+        ("fadvise64", 223, &[fd, 0, 0, 0]),
+        ("getdents64", 61, &[fd, DATA, 512]),
+        ("F_SETFL", 25, &[fd, 4, 0x400]),
+        ("F_GETLK", 25, &[fd, 5, DATA]),
+    ];
+    for (call, nr, args) in calls {
+        assert_eq!(w.call(nr, args).0, -EBADF, "{call} on {what}");
+    }
+    let ep = w.call(20 /* epoll_create1 */, &[0]).0 as u64;
+    assert_eq!(w.call(21, &[ep, 1, fd, DATA_IOV]).0, -EBADF, "epoll_ctl");
+    assert_eq!(w.call(CLOSE, &[ep]).0, 0);
+    // `ppoll` for input and output says `POLLNVAL`; `pselect6` nothing.
+    let entry = fd | 5 << 32;
+    w.poke(DATA, &entry.to_le_bytes());
+    w.poke(DATA + 16, &[0; 16]);
+    assert_eq!(w.call(73, &[DATA, 1, DATA + 16, 0]).0, 1, "ppoll on {what}");
+    assert_eq!(w.peek(DATA + 6, 2), [0x20, 0]);
+    w.poke(DATA, &(1u64 << fd).to_le_bytes());
+    let select = w.call(72, &[fd + 1, DATA, 0, 0, DATA + 16, 0]).0;
+    assert_eq!(select, 0, "pselect6 on {what}");
+    // What only names it works.
+    assert_eq!(w.call(80, &[fd, DATA]).0, 0, "fstat on {what}");
+    let mode: u32 = match what {
+        "/own" | "/copy" | "/shared" => 0o040_755,
+        _ => 0o100_644,
+    };
+    assert_eq!(w.peek(DATA + 16, 4), mode.to_le_bytes(), "mode of {what}");
+    assert_eq!(w.call(25, &[fd, 3]).0, 0x20_0000, "F_GETFL on {what}");
+    assert_eq!(w.call(25, &[fd, 2, 1]).0, 0, "F_SETFD on {what}");
+    assert_eq!(w.call(25, &[fd, 1]).0, 1, "F_GETFD on {what}");
 }
 
 /// Entries `getdents64` could not hand over (`EFAULT`) are in the next

@@ -308,7 +308,7 @@ fn open_flags_follow_linux() {
 #[test]
 fn unnamed_data_reads_back_and_goes_on_close() {
     let mut fs = Fs::new();
-    let fd = fs.open_data(&7u64.to_le_bytes()).unwrap();
+    let fd = fs.open_data(&7u64.to_le_bytes(), 0).unwrap();
     assert_eq!(fs.data_bytes(), BLOCK as u64);
     let st = fs.fstat(fd).unwrap().unwrap();
     assert_eq!((st.kind, st.links, st.size), (Kind::File, 0, 8));

@@ -66,20 +66,51 @@ pub trait Frames {
         self.share(phys, size);
         true
     }
-    /// [`free`](Self::free), and whether the reference given back was
-    /// counted for whoever these frames are for: not one to a frame the
-    /// kernel keeps for itself, which nobody was charged for (a page of
-    /// its page cache, mapped by a cell).
-    fn release(&mut self, phys: u64, size: PageSize) -> bool {
+    /// [`free`](Self::free), and how many frames that freed, or `None` if
+    /// the reference was not counted for whoever these frames are for: one
+    /// to a page [kept](Self::is_kept) for nobody.
+    fn release(&mut self, phys: u64, size: PageSize) -> Option<u64> {
+        let last = !self.is_shared(phys, size);
         self.free(phys, size);
-        true
+        Some(if last { size.bytes() / FRAME_SIZE } else { 0 })
     }
     /// [`free_run`](Self::free_run), and how many of the references given
-    /// back were counted, as [`release`](Self::release) says.
-    fn release_run(&mut self, phys: u64, count: u64) -> u64 {
+    /// back were counted, and how many frames those freed, as
+    /// [`release`](Self::release) says.
+    fn release_run(&mut self, phys: u64, count: u64) -> (u64, u64) {
         (0..count)
-            .filter(|i| self.release(phys + i * FRAME_SIZE, PageSize::Small))
-            .count() as u64
+            .filter_map(|i| self.release(phys + i * FRAME_SIZE, PageSize::Small))
+            .fold((0, 0), |(n, freed), f| (n + 1, freed + f))
+    }
+    /// Whether the page or table at `phys` is one the kernel keeps for
+    /// itself, which no cell that maps it is charged for (a page of its
+    /// page cache).
+    fn is_kept(&self, phys: u64) -> bool {
+        let _ = phys;
+        false
+    }
+    /// A page for a copy of the shared page or table at `of`, or of a part
+    /// of it, that takes its place for whoever these frames are for. The
+    /// caller then gives `of` back with [`free_copied`](Self::free_copied),
+    /// or the copy with [`undo_copy`](Self::undo_copy).
+    #[inline(always)]
+    fn alloc_copy(&mut self, of: u64, size: PageSize) -> Option<u64> {
+        let _ = of;
+        match size {
+            PageSize::Small => self.alloc(),
+            _ => self.alloc_large(),
+        }
+    }
+    /// [`free`](Self::free) of the page or table at `phys`, which a copy
+    /// from [`alloc_copy`](Self::alloc_copy) replaced.
+    #[inline(always)]
+    fn free_copied(&mut self, phys: u64, size: PageSize) {
+        self.free(phys, size);
+    }
+    /// Gives back a 4 KiB `copy` of `of` that replaced nothing.
+    fn undo_copy(&mut self, of: u64, copy: u64) {
+        let _ = of;
+        self.free(copy, PageSize::Small);
     }
     /// Counts the page at `phys`, whose reference the caller takes over
     /// from a holder these frames never counted (a snapshot giving a frame
@@ -319,9 +350,9 @@ impl<F: EntryFormat> PageTable<F> {
                         mem.copy(page, copy, bytes);
                         F::with_address(entry, copy)
                     }
-                    None if bytes == crate::LARGE_PAGE_SIZE => {
-                        F::table(copy_as_small_pages::<F>(mem, frames, page, entry)?)
-                    }
+                    None if bytes == crate::LARGE_PAGE_SIZE => F::table(
+                        copy_as_small_pages::<F, _>(mem, frames, page, entry, false)?,
+                    ),
                     None => return Err(MapError::OutOfFrames),
                 };
                 mem.write_u64(to + i * 8, new);
@@ -570,24 +601,20 @@ impl<F: EntryFormat> PageTable<F> {
                 };
                 mem.write_u64(above, with_copies(mem.read_u64(above), next));
             }
-            let copy = match size {
-                PageSize::Small => frames.alloc(),
-                _ => frames.alloc_large(),
-            };
-            let new = match copy {
+            let new = match frames.alloc_copy(page, size) {
                 Some(copy) => {
                     mem.copy(page, copy, size.bytes());
                     F::with_address(writable, copy)
                 }
-                None if size == PageSize::Large => {
-                    F::table(copy_as_small_pages::<F>(mem, frames, page, writable)?)
-                }
+                None if size == PageSize::Large => F::table(copy_as_small_pages::<F, _>(
+                    mem, frames, page, writable, true,
+                )?),
                 None => return Err(MapError::OutOfFrames),
             };
             mem.write_u64(slot, 0);
             tlb.flush_page(virt & !(size.bytes() - 1));
             mem.write_u64(slot, new);
-            frames.free(page, size);
+            frames.free_copied(page, size);
         } else {
             mem.write_u64(slot, writable);
         }
@@ -799,7 +826,9 @@ fn private_table<F: EntryFormat>(
         mem.write_u64(slot, F::with_table_writable(entry, true));
         return Ok(next);
     }
-    let copy = frames.alloc().ok_or(MapError::OutOfFrames)?;
+    let copy = frames
+        .alloc_copy(next, PageSize::Small)
+        .ok_or(MapError::OutOfFrames)?;
     mem.copy(next, copy, FRAME_SIZE);
     // Most entries are empty: four at a time.
     for at in (0..FRAME_SIZE).step_by(32) {
@@ -835,7 +864,7 @@ fn private_table<F: EntryFormat>(
         slot,
         F::with_table_writable(F::with_address(entry, copy), true),
     );
-    frames.free(next, PageSize::Small);
+    frames.free_copied(next, PageSize::Small);
     Ok(copy)
 }
 
@@ -876,38 +905,40 @@ fn split_large<F: EntryFormat>(
     virt: u64,
 ) -> Result<bool, MapError> {
     let page = F::address(entry) & !(crate::LARGE_PAGE_SIZE - 1);
-    let table = frames.alloc().ok_or(MapError::OutOfFrames)?;
-    let Some(copy) = frames.alloc() else {
-        frames.free(table, PageSize::Small);
+    let mut alloc = || frames.alloc_copy(page, PageSize::Small);
+    let table = alloc().ok_or(MapError::OutOfFrames)?;
+    let Some(copy) = alloc() else {
+        frames.undo_copy(page, table);
         return Err(MapError::OutOfFrames);
     };
     if !frames.split(page) {
-        frames.free(copy, PageSize::Small);
-        frames.free(table, PageSize::Small);
+        frames.undo_copy(page, copy);
+        frames.undo_copy(page, table);
         return Ok(false);
     }
     let written = index(virt, 0);
     let leaf = F::leaf(page, PageSize::Small, F::flags(entry));
-    let shared = F::with_cow(F::with_leaf_writable(leaf, false), true);
+    let read_only = F::with_cow(F::with_leaf_writable(leaf, false), true);
     // The address is the entry's low bits from bit 12: the next part's
     // entry is the word plus 4 KiB.
     for i in 0..ENTRIES {
-        mem.write_u64(table + i * 8, shared + i * FRAME_SIZE);
+        mem.write_u64(table + i * 8, read_only + i * FRAME_SIZE);
     }
     let part = page + written * FRAME_SIZE;
-    let (mine, spare) = match frames.is_shared(part, PageSize::Small) {
-        true => {
-            mem.copy(part, copy, FRAME_SIZE);
-            (copy, part)
-        }
-        false => (part, copy),
-    };
+    let shared = frames.is_shared(part, PageSize::Small);
+    let mine = if shared { copy } else { part };
+    if shared {
+        mem.copy(part, copy, FRAME_SIZE);
+    }
     let private = F::leaf(mine, PageSize::Small, F::flags(writable));
     mem.write_u64(table + written * 8, private);
     mem.write_u64(slot, 0);
     tlb.flush_page(virt & !(crate::LARGE_PAGE_SIZE - 1));
     mem.write_u64(slot, with_copies(F::table(table), 1));
-    frames.free(spare, PageSize::Small);
+    match shared {
+        true => frames.free_copied(part, PageSize::Small),
+        false => frames.undo_copy(page, copy),
+    }
     Ok(true)
 }
 
@@ -1015,21 +1046,31 @@ fn promote<F: EntryFormat>(
 /// Copies the 2 MiB page at `page` into 512 private 4 KiB frames, when no
 /// whole 2 MiB block is free, and returns a table mapping them with the
 /// permissions of the large entry `writable` (design D8 of
-/// `add-sockets-and-poll`). Gives everything back if frames run out.
-fn copy_as_small_pages<F: EntryFormat>(
+/// `add-sockets-and-poll`). `replaces`: for whoever holds `page`, in its
+/// place. Gives everything back if frames run out.
+fn copy_as_small_pages<F: EntryFormat, A: Frames>(
     mem: &mut impl PhysicalMemory,
-    frames: &mut impl Frames,
+    frames: &mut A,
     page: u64,
     writable: u64,
+    replaces: bool,
 ) -> Result<u64, MapError> {
-    let table = frames.alloc().ok_or(MapError::OutOfFrames)?;
+    let alloc = |frames: &mut A| match replaces {
+        true => frames.alloc_copy(page, PageSize::Small),
+        false => frames.alloc(),
+    };
+    let undo = |frames: &mut A, copy| match replaces {
+        true => frames.undo_copy(page, copy),
+        false => frames.free(copy, PageSize::Small),
+    };
+    let table = alloc(frames).ok_or(MapError::OutOfFrames)?;
     let flags = F::flags(writable);
     for i in 0..ENTRIES {
-        let Some(copy) = frames.alloc() else {
+        let Some(copy) = alloc(frames) else {
             for j in 0..i {
-                frames.free(F::address(mem.read_u64(table + j * 8)), PageSize::Small);
+                undo(frames, F::address(mem.read_u64(table + j * 8)));
             }
-            frames.free(table, PageSize::Small);
+            undo(frames, table);
             return Err(MapError::OutOfFrames);
         };
         mem.copy(page + i * FRAME_SIZE, copy, FRAME_SIZE);
