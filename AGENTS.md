@@ -95,8 +95,8 @@ build and runs its tests (step `ktest-node`, a kernel of its own in a
 1 GiB VM) and benchmarks; with `RHIZO_CPYTHON_SRC` set it also downloads
 pinned wheels from PyPI (numpy, requests) for step `ktest-packages` and
 the numpy benchmark. With `RHIZO_LLAMA` set, the host tests download
-the pinned llama.cpp CPU build and a tiny model and run the accelerator
-broker against `llama-server`. Every `cargo xtask` command takes
+the pinned llama.cpp CPU build and run the accelerator broker against
+`llama-server` on the tiny model in `cli/testdata`. Every `cargo xtask` command takes
 `--arch aarch64` (default) or `--arch x86_64` right after `xtask`.
 
 The feedback loop, fastest first:

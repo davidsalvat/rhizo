@@ -498,9 +498,9 @@ pub fn show_modules(m: &Modules, delegated: bool) -> String {
         .entries
         .iter()
         .map(|e| {
-            let mut out = String::from_utf8_lossy(&e.module).into_owned();
+            let mut out = crate::shown(&e.module);
             if !e.version.is_empty() {
-                out += &format!(" {}", String::from_utf8_lossy(&e.version));
+                out += &format!(" {}", crate::shown(&e.version));
             }
             for (bit, mark) in [
                 (allow::ASK, "ask"),
@@ -571,8 +571,8 @@ pub fn tree_rows(cells: &[CellInfo], state: impl Fn(&CellInfo) -> String) -> Vec
         rows.push(format!(
             "{id:<10} {:<22} {:<10} {:<10} {:<24} {}",
             state(c),
-            String::from_utf8_lossy(&c.image),
-            String::from_utf8_lossy(&t.label),
+            crate::shown(&c.image),
+            crate::shown(&t.label),
             show_egress(&t.egress),
             show_limits(&t.limits)
         ));
@@ -592,7 +592,7 @@ pub fn tree_rows(cells: &[CellInfo], state: impl Fn(&CellInfo) -> String) -> Vec
             "{:<10} {:<22} {}",
             c.id,
             state(c),
-            String::from_utf8_lossy(&c.image)
+            crate::shown(&c.image)
         ));
     }
     rows
@@ -861,6 +861,30 @@ mod tests {
         let first = |r: &String| r.split_whitespace().next().map(String::from);
         let ids: Vec<_> = rows[1..].iter().filter_map(first).collect();
         assert_eq!(ids, ["1", "5", "2", "3"], "{rows:?}");
+    }
+
+    /// A label cannot end its row and forge the next one.
+    #[test]
+    fn a_label_stays_in_its_row() {
+        let cell = CellInfo {
+            id: 1,
+            image: b"idle".to_vec(),
+            state: State::Running,
+            tree: Some(TreeInfo {
+                parent: 0,
+                root: 1,
+                label: b"a\r\n7 \x1b[8m\xe2\x80\xae".to_vec(),
+                limits: Limits::NONE,
+                egress: Egress::None,
+                module: false,
+                modules: None,
+            }),
+        };
+        let rows = tree_rows(&[cell], |_| "running".into());
+        assert!(
+            rows[1].contains(r"a\u{d}\u{a}7 \u{1b}[8m\u{202e}"),
+            "{rows:?}"
+        );
     }
 
     /// Spec `cell-modules`, "Delegation is visible": a module holding a
