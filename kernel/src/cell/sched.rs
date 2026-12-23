@@ -155,7 +155,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
             s.sched.next(cpu, now)
         };
         if s.idle & !(1 << cpu) != 0 && s.sched.sets().is_some() {
-            wake_classes(s, cpu);
+            wake_classes(s, cpu, now);
         }
         if let Some(mut live) = next {
             nudge(s, &mut live);
@@ -166,7 +166,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
             s.taken[cpu] = now;
             s.idle &= !(1 << cpu);
             if s.idle != 0 || s.timer.armed().is_some() {
-                cover(s, cpu);
+                cover(s, cpu, now);
             }
             return Take::Run(live, now);
         }
@@ -175,7 +175,7 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
             s.taken[cpu] = now; // the last CPU to leave gives the cell back
             s.idle &= !(1 << cpu);
             if s.idle != 0 || s.timer.armed().is_some() {
-                cover(s, cpu);
+                cover(s, cpu, now);
             }
             let nudged = !s.nudged.is_empty() && s.nudged.remove(&gang.1);
             return Take::Join(gang, nudged);
@@ -191,10 +191,13 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
         {
             return Take::Look;
         }
-        let wake = next_wake(s);
         // Under the lock: a CPU giving a cell back sees this bit and wakes
-        // this one, so no wake-up is lost between here and the wait.
+        // this one, so no wake-up is lost between here and the wait: the
+        // interrupt stays pending until then. Set before `next_wake`, which
+        // counts the deadlines an idle CPU may run; nobody else reads it
+        // before the lock is let go.
         s.idle |= 1 << cpu;
+        let wake = next_wake(s, cpu, now);
         // A timer it held covers nothing any more: it looks again.
         s.timer.leave(cpu);
         if s.running == 0 && prof::on() {
@@ -218,13 +221,22 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
 
 /// With exclusive CPU sets (design D17 of `add-cell-hierarchy`), the
 /// cells `cpu` just woke may run only on another class of CPUs: wakes the
-/// lowest idle CPU of each class with runnable cells. Out of line, and
-/// only asked while another CPU idles.
+/// lowest idle CPU of each class with runnable cells, and of each gang
+/// `cpu` may not join that offers something at `now` (its timer may have
+/// covered the deadline). Out of line, and only asked while another CPU
+/// idles.
 #[cold]
 #[inline(never)]
-fn wake_classes(s: &Shared, cpu: usize) {
+fn wake_classes(s: &Shared, cpu: usize, now: u64) {
     let idle = u64::from(s.idle & !(1 << cpu));
-    wake_cpus(s.sched.wanting(idle, None) as u32);
+    let mut wake = s.sched.wanting(idle, None);
+    for g in s.gangs.offering(now) {
+        let may = s.sched.allowed(g.1);
+        if may & 1 << cpu == 0 && !s.sched.held(g.1) {
+            wake |= idle & may & (idle & may).wrapping_neg();
+        }
+    }
+    wake_cpus(wake as u32);
 }
 
 /// A gang `cpu` joins at `now`: one of a cell it may run (design D17 of
@@ -238,9 +250,16 @@ fn join(s: &mut Shared, cpu: usize, now: u64) -> Option<GangPtr> {
 }
 
 /// The earliest deadline of the cells that are not running, but for the
-/// gangs a used-up cap holds: no CPU may join them for it.
-fn next_wake(s: &Shared) -> Option<u64> {
-    let gangs = s.gangs.next_wake(|g| !s.sched.held(g.1));
+/// gangs no idle CPU may join for it: those a used-up cap holds, and those
+/// whose exclusive CPUs are all busy (each looks at its slice's end, or as
+/// it goes idle). A deadline that has come at `now` and `cpu` may not join
+/// for counts no more: `wake_classes` just woke a CPU that may.
+fn next_wake(s: &Shared, cpu: usize, now: u64) -> Option<u64> {
+    let idle = u64::from(s.idle);
+    let gangs = s.gangs.next_wake(|g, at| {
+        let may = s.sched.allowed(g.1);
+        may & idle != 0 && (at > now || may & 1 << cpu != 0) && !s.sched.held(g.1)
+    });
     match (s.sched.next_wake(), gangs) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -254,7 +273,7 @@ fn next_wake(s: &Shared) -> Option<u64> {
 /// of line, so that taking a cell with no CPU idle costs a test.
 #[cold]
 #[inline(never)]
-fn cover(s: &mut Shared, cpu: usize) {
+fn cover(s: &mut Shared, cpu: usize, now: u64) {
     if s.idle == 0 {
         // No CPU idles: busy CPUs look at every slice's end. Only an idle
         // CPU holds the timer, so it was this one, if any.
@@ -262,7 +281,7 @@ fn cover(s: &mut Shared, cpu: usize) {
         return;
     }
     s.timer.leave(cpu);
-    let next = next_wake(s);
+    let next = next_wake(s, cpu, now);
     if let Some(other) = s.timer.cover(next, s.idle) {
         crate::smp::wake(other);
     }
@@ -514,6 +533,7 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
             });
         }
         release_sockets(&live.fs, live.cell.id, ending != Ending::Suspended);
+        signals::forget_kept(live.cell.id);
         let finished = Finished {
             id: live.cell.id,
             ending,

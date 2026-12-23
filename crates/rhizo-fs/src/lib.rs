@@ -36,7 +36,7 @@ pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
 pub use rhizo::{Kept, Place};
 use store::commit::Stored;
 use view::Route;
-pub use view::{Lock, Parked, Subtree, Volume};
+pub use view::{Lock, Parked, Subtree, Tree, Volume};
 
 /// Inode number (index in the inode table).
 pub type Ino = u32;
@@ -318,7 +318,8 @@ pub enum Kind {
     Event,
     /// An `epoll` instance.
     Epoll,
-    /// A cell handle's entry opened with `O_PATH`.
+    /// Anything opened with `O_PATH`, a cell handle's entry among them: no
+    /// input or output goes through it.
     Handle,
     /// A socket, or a Unix socket's name.
     Socket,
@@ -725,7 +726,11 @@ impl Tables {
 
     /// What descriptor `fd` refers to.
     pub fn kind(&self, fd: Fd) -> Result<Kind> {
-        Ok(match self.desc(fd)?.target {
+        let desc = self.desc(fd)?;
+        if desc.flags & O_PATH_FLAG != 0 {
+            return Ok(Kind::Handle);
+        }
+        Ok(match desc.target {
             Target::Console => Kind::Console,
             Target::Inode(ino) => kind_of(self.inode(ino)),
             Target::Pipe(..) => Kind::Pipe,
@@ -852,6 +857,20 @@ impl Tables {
         }
     }
 
+    /// Refuses (`IsDir`) an `openat` that creates `path` if a slash is after
+    /// its name: that is a directory's, which `openat` does not make.
+    pub(crate) fn makes_no_dir(
+        &self,
+        dirfd: Option<Fd>,
+        path: &[u8],
+        flags: OpenFlags,
+    ) -> Result<()> {
+        match flags.create && path.ends_with(b"/") && self.parent_of(dirfd, path)?.1.is_some() {
+            true => Err(Error::IsDir),
+            false => Ok(()),
+        }
+    }
+
     /// `openat`: opens (or creates) `path`; returns the lowest free
     /// descriptor. `access` is the raw `O_ACCMODE | O_APPEND` bits kept for
     /// `fcntl(F_GETFL)`.
@@ -869,10 +888,11 @@ impl Tables {
         if let Route::View { mount, base, rest } = self.route(dirfd, path)? {
             return self.open_view(mount, base, rest, flags, access);
         }
+        self.makes_no_dir(dirfd, path, flags)?;
         if self.views.is_some() && (flags.write || flags.truncate || flags.create) {
             let (dir, _) = self.parent_of(dirfd, path)?;
             if self.snapshot_of(dir).is_some() {
-                return Err(Error::ReadOnly);
+                self.without_change(dirfd, path, flags)?;
             }
         }
         let ino = match self.lookup(dirfd, path) {
@@ -881,9 +901,6 @@ impl Tables {
             Err(Error::NotFound) if flags.create => {
                 let (dir, name) = self.parent_of(dirfd, path)?;
                 let name = name.ok_or(Error::IsDir)?;
-                if path.ends_with(b"/") {
-                    return Err(Error::IsDir);
-                }
                 if !matches!(self.inode(dir).node, Node::Dir { .. }) {
                     return Err(Error::NotDir);
                 }
@@ -911,7 +928,7 @@ impl Tables {
         if flags.directory && !is_dir {
             return Err(Error::NotDir);
         }
-        if is_dir && (flags.write || flags.truncate) {
+        if is_dir && (flags.write || flags.truncate || flags.create) {
             return Err(Error::IsDir);
         }
         if flags.truncate && flags.write {
@@ -933,14 +950,15 @@ impl Tables {
 
     /// Opens, read only, a new file holding `data` (at most one block)
     /// that no name refers to: it goes when its last descriptor closes.
+    /// `flags` is [`O_PATH_FLAG`] or 0.
     /// How the kernel hands a cell a value of its own, such as its copy
     /// generation (design D22 of `add-cell-hierarchy`).
-    pub fn open_data(&mut self, data: &[u8]) -> Result<Fd> {
+    pub fn open_data(&mut self, data: &[u8], flags: u32) -> Result<Fd> {
         let ino = self.alloc_inode(Inode {
             links: 0,
             node: Node::File(File::default()),
         })?;
-        let desc = self.new_desc(Target::Inode(ino), 0); // O_RDONLY
+        let desc = self.new_desc(Target::Inode(ino), flags);
         let Ok(fd) = self.new_fd(desc, 0, false) else {
             self.free_desc(desc);
             self.maybe_free(ino);
@@ -1022,6 +1040,9 @@ impl Tables {
     pub fn set_status_flags(&mut self, fd: Fd, flags: u32) -> Result<()> {
         const CHANGEABLE: u32 = O_APPEND_FLAG | O_NONBLOCK_FLAG;
         let desc = self.desc_mut(fd)?;
+        if desc.flags & O_PATH_FLAG != 0 {
+            return Err(Error::BadFd);
+        }
         desc.flags = (desc.flags & !CHANGEABLE) | (flags & CHANGEABLE);
         Ok(())
     }
@@ -1483,14 +1504,14 @@ impl Tables {
         }
         let (dir, name) = self.parent_of(dirfd, path)?;
         let name = name.ok_or(Error::Exists)?;
-        if self.kept_dir(dir) || self.snapshot_of(dir).is_some() {
-            return Err(Error::ReadOnly);
-        }
         let Node::Dir { entries, .. } = &self.inode(dir).node else {
             return Err(Error::NotDir);
         };
         if entries.contains_key(name) {
             return Err(Error::Exists);
+        }
+        if self.kept_dir(dir) || self.snapshot_of(dir).is_some() {
+            return Err(Error::ReadOnly);
         }
         let ino = self.alloc_inode(Inode {
             links: 1,
@@ -1516,8 +1537,10 @@ impl Tables {
             return Err(Error::NotDir);
         };
         let ino = *entries.get(name).ok_or(Error::NotFound)?;
+        // A slash after the name asks for a directory.
+        let slash = path.ends_with(b"/");
         if self.kept_dir(dir) || Some(ino) == self.rhizo {
-            return self.unlink_kept(dir, ino, rmdir);
+            return self.unlink_kept(dir, ino, rmdir || slash);
         }
         if self.views.is_some() {
             if self.mount_root(ino) {
@@ -1535,6 +1558,7 @@ impl Tables {
             (Node::Dir { .. }, false) => return Err(Error::IsDir),
             (Node::Dir { .. }, true) => {}
             (_, true) => return Err(Error::NotDir),
+            _ if slash => return Err(Error::NotDir),
             _ => {}
         }
         self.unlink_name(dir, name);
@@ -1557,10 +1581,33 @@ impl Tables {
         newdir: Option<Fd>,
         new: &[u8],
     ) -> Result<()> {
+        self.rename_with(olddir, old, newdir, new, true)
+    }
+
+    /// `renameat2` with `RENAME_NOREPLACE`: as [`rename`](Self::rename),
+    /// but `Exists`, changing nothing, if `new` is taken.
+    pub fn rename_new(
+        &mut self,
+        olddir: Option<Fd>,
+        old: &[u8],
+        newdir: Option<Fd>,
+        new: &[u8],
+    ) -> Result<()> {
+        self.rename_with(olddir, old, newdir, new, false)
+    }
+
+    fn rename_with(
+        &mut self,
+        olddir: Option<Fd>,
+        old: &[u8],
+        newdir: Option<Fd>,
+        new: &[u8],
+        replace: bool,
+    ) -> Result<()> {
         let from = self.route(olddir, old)?;
         let to = self.route(newdir, new)?;
         if matches!(from, Route::View { .. }) || matches!(to, Route::View { .. }) {
-            return self.rename_view(from, to);
+            return self.rename_view(from, to, replace);
         }
         let (from_dir, from_name) = self.parent_of(olddir, old)?;
         let from_name = from_name.ok_or(Error::Busy)?;
@@ -1569,7 +1616,10 @@ impl Tables {
         };
         let ino = *entries.get(from_name).ok_or(Error::NotFound)?;
         let (to_dir, to_name) = self.parent_of(newdir, new)?;
-        let to_name = to_name.ok_or(Error::Busy)?;
+        let to_name = to_name.ok_or(match replace {
+            true => Error::Busy,
+            false => Error::Exists,
+        })?;
         if self.kept_dir(from_dir) || self.kept_dir(to_dir) {
             return Err(Error::ReadOnly);
         }
@@ -1588,7 +1638,16 @@ impl Tables {
                 return Err(Error::Busy);
             }
         }
+        if !replace
+            && let Node::Dir { entries, .. } = &self.inode(to_dir).node
+            && entries.contains_key(to_name)
+        {
+            return Err(Error::Exists);
+        }
         let moving_dir = matches!(self.inode(ino).node, Node::Dir { .. });
+        if !moving_dir && (old.ends_with(b"/") || new.ends_with(b"/")) {
+            return Err(Error::NotDir);
+        }
         if moving_dir {
             // A directory cannot move into itself or below.
             let mut at = to_dir;
@@ -1705,6 +1764,9 @@ impl Tables {
         };
         let d = self.description(fd)?;
         let desc = self.desc(fd)?;
+        if desc.flags & O_PATH_FLAG != 0 {
+            return Err(Error::BadFd);
+        }
         let (start, place) = (desc.offset, self.place(d));
         let (taken, last) = match desc.target {
             Target::Inode(ino) => self.entries_from(ino, start, place, &mut emit)?,

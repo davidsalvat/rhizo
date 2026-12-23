@@ -15,7 +15,7 @@
 
 ## 2. Large pages (second pull request)
 
-- [ ] 2.1 The dense and sparse writers measured on main and with a draft of D1, and `N` chosen; the table in the design
+- [x] 2.1 The dense and sparse writers measured on main and with a draft of D1, and `N` chosen; the table in the design
 - [ ] 2.2 `rhizo-mm`: the split of a clean 2 MiB page on its first write, the table frame charged to the cell, and the bound (D1); verify `cargo test -p rhizo-mm`
 - [ ] 2.3 Two threads writing the same clean 2 MiB page, and the one-byte scenario, in the `snapshots` area; verify them on both architectures
-- [ ] 2.4 `cell.save_diff_bytes` re-baselined; `cell.track_fault_insns` and `cell.crowded_*` within their thresholds; verify `cargo xtask bench --icount-only --check` on both architectures
+- [ ] 2.4 `cell.save_diff_bytes` re-baselined; `cell.track_fault_insns`, `cell.cow_fault_insns`, `cell.suspend_insns`, `cell.resume_insns` and `cell.crowded_*` within their thresholds; verify `cargo xtask bench --icount-only --check` on both architectures

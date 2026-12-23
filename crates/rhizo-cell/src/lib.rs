@@ -588,7 +588,7 @@ pub mod testing {
             }
         }
 
-        fn share(&mut self, phys: u64) {
+        fn share(&mut self, phys: u64, _: PageSize) {
             let refs = &mut self
                 .live
                 .get_mut(&phys)
@@ -598,20 +598,28 @@ pub mod testing {
             *refs += 1;
         }
 
-        fn is_shared(&self, phys: u64) -> bool {
+        fn is_shared(&self, phys: u64, _: PageSize) -> bool {
             self.live.get(&phys).is_some_and(|e| e.1 > 1)
         }
 
-        fn release(&mut self, phys: u64, size: PageSize) -> bool {
-            let kept = self.kept.contains(&phys) && self.is_shared(phys);
+        fn release(&mut self, phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
+            let shared = self.is_shared(phys, size);
             self.free(phys, size);
-            !kept
+            back(match shared {
+                true if self.kept.contains(&phys) => None,
+                true => Some(0),
+                false => Some(size.bytes() / FRAME_SIZE),
+            });
         }
 
-        fn try_share(&mut self, phys: u64) -> bool {
+        fn is_kept(&self, phys: u64) -> bool {
+            self.kept.contains(&phys)
+        }
+
+        fn try_share(&mut self, phys: u64, size: PageSize) -> bool {
             let full = self.live.get(&phys).is_some_and(|e| e.1 >= self.max_refs);
             if !full {
-                self.share(phys);
+                self.share(phys, size);
             }
             !full
         }
@@ -893,7 +901,7 @@ mod tests {
                         phys
                     }
                 };
-                frames.share(phys);
+                frames.share(phys, PageSize::Small);
                 Some(phys)
             };
         let (pt, layout) = map_program::<X86_64, _, _>(

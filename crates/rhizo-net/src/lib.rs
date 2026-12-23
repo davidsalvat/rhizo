@@ -53,11 +53,13 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 pub use record::{
-    DecodeError, Park, RECORDS_MAX, Record, Saved, decode_records, encode_records, records_room,
+    DecodeError, Park, RECORDS_MAX, Record, Saved, decode_records, encode_records,
+    open_reset_datagrams, records_room,
 };
 use rhizo_cap::{Channels, Rights};
 pub use rhizo_cap::{Egress, Proto, Rule};
 use smoltcp::iface::SocketHandle;
+use smoltcp::time::Instant;
 pub use wire::{MANY_CLOSING, WireConfig};
 use wire::{Progress, Wire};
 
@@ -148,6 +150,8 @@ pub enum Error {
     AddrNotAvail,
     NetUnreach,
     ConnRefused,
+    /// Nobody answered a connection in time (`ETIMEDOUT`).
+    TimedOut,
     ConnReset,
     NotConn,
     IsConn,
@@ -195,6 +199,7 @@ impl Error {
             Error::NoBufs => 105,
             Error::IsConn => 106,
             Error::NotConn => 107,
+            Error::TimedOut => 110,
             Error::ConnRefused => 111,
             Error::InProgress => 115,
         }
@@ -276,14 +281,18 @@ enum State {
     },
     /// A stream connection; `peer` is gone once the peer closed.
     Connected { peer: Option<Handle> },
-    /// Reset: the next call reports `ECONNRESET` (`ECONNREFUSED` if it
-    /// never opened) while `pending`; later ones see a closed connection.
+    /// Reset: the next call reports `ECONNRESET` (why it
+    /// failed if it never opened) while `pending`; later ones see a closed connection.
     Reset { pending: bool },
     /// A TCP connection through the network card; `report` until a
     /// `connect` made again has reported it open.
     Wire {
         handle: SocketHandle,
         ever_open: bool,
+        /// When it is given up unless it opened, from the first poll of
+        /// the card on, and whether it was.
+        until: Option<Instant>,
+        timed_out: bool,
         report: bool,
         /// The domain of the cell that connected.
         domain: u32,
@@ -324,8 +333,8 @@ struct Socket {
     /// Its port on the network card, drawn at random and shown to no cell
     /// (0: none).
     card: u16,
-    /// A reset connection was refused (it never opened).
-    refused: bool,
+    /// Why a reset connection never opened: refused or timed out.
+    refused: Option<Error>,
     /// The address in `local` is the card's, given by a connection: the
     /// program bound none.
     unbound: bool,
@@ -335,6 +344,25 @@ struct Socket {
 }
 
 impl Socket {
+    /// Whether it is a connection through the card that never opened.
+    fn is_connecting(&self) -> bool {
+        matches!(
+            self.state,
+            State::Wire {
+                ever_open: false,
+                ..
+            }
+        )
+    }
+
+    /// Where its program bound it, without the address a connection gave.
+    fn bound(&self) -> Option<Addr> {
+        match self.local {
+            Some(Addr::Inet { port, .. }) if self.unbound => Some(Addr::Inet { ip: ANY, port }),
+            _ => self.local.clone(),
+        }
+    }
+
     fn new(family: Family, ty: Type, opts: Options, net: u32) -> Self {
         Self {
             refs: 1,
@@ -353,7 +381,7 @@ impl Socket {
             dgram_bytes: 0,
             udp: None,
             card: 0,
-            refused: false,
+            refused: None,
             unbound: false,
             waiters: Vec::new(),
         }
@@ -1389,28 +1417,35 @@ impl Net {
         }
     }
 
-    /// Makes stream socket `h`, whose connection was refused, connect anew,
-    /// as on Linux: `ConnRefused` first, if nothing reported it yet.
+    /// Makes stream socket `h`, whose connection never opened, connect anew,
+    /// as on Linux: why it failed first, if nothing reported it yet.
     fn reopen(&mut self, h: Handle) -> Result<()> {
         self.settle(h);
         let s = self.get_mut(h)?;
         let State::Reset { pending } = s.state else {
             return Ok(());
         };
-        if !s.refused {
+        let Some(why) = s.refused else {
             return Ok(());
-        }
-        (s.state, s.refused) = (State::Open, false);
+        };
+        s.local = s.bound();
+        (s.state, s.refused) = (State::Open, None);
         (s.remote, s.eof) = (None, false);
-        if let Some(Addr::Inet { ip, .. }) = &mut s.local
-            && s.unbound
-        {
-            *ip = ANY;
-        }
         if pending {
-            return Err(Error::ConnRefused);
+            return Err(why);
         }
         Ok(())
+    }
+
+    /// [`settle`](Self::settle)s `h`, which never opened, if its connection
+    /// was refused and nothing noticed yet.
+    #[cold]
+    fn settle_refused(&mut self, h: Handle) {
+        if let Ok(&State::Wire { handle, .. }) = self.get(h).map(|s| &s.state)
+            && matches!(self.wire_progress(handle), Progress::Failed)
+        {
+            self.settle(h);
+        }
     }
 
     /// Brings a connection through the card up to date: open once it
@@ -1420,6 +1455,7 @@ impl Net {
         let State::Wire {
             handle,
             ever_open,
+            timed_out,
             domain,
             ..
         } = s.state
@@ -1444,7 +1480,11 @@ impl Net {
                     s.state = State::Reset {
                         pending: !closed_by_cell,
                     };
-                    s.refused = !ever_open;
+                    s.refused = match (ever_open, timed_out) {
+                        (true, _) => None,
+                        (false, true) => Some(Error::TimedOut),
+                        (false, false) => Some(Error::ConnRefused),
+                    };
                     s.eof = true;
                 }
                 self.touch(h);
@@ -1454,10 +1494,8 @@ impl Net {
 
     /// The error a reset socket reports first.
     fn reset_error(&self, h: Handle) -> Error {
-        match self.get(h) {
-            Ok(s) if s.refused => Error::ConnRefused,
-            _ => Error::ConnReset,
-        }
+        let refused = self.get(h).ok().and_then(|s| s.refused);
+        refused.unwrap_or(Error::ConnReset)
     }
 
     /// `send`/`sendto`: queues bytes of `data` for the peer (a stream:
@@ -1869,7 +1907,11 @@ impl Net {
     /// unchanged: the source keeps its sockets, and nobody shares a
     /// listener.
     pub fn fork(&mut self, h: Handle, net: u32) -> Result<Handle> {
-        let s = self.get(h)?;
+        let mut s = self.get(h)?;
+        if s.is_connecting() {
+            self.settle_refused(h);
+            s = self.get(h)?;
+        }
         let mut copy = Socket::new(s.family, s.ty, s.opts, net);
         let again = match &s.state {
             // An inbox is its cell's: a copy has its own, and the one it
@@ -1880,6 +1922,11 @@ impl Net {
             State::Open => {
                 copy.remote = s.remote.clone();
                 Some((s.local.clone(), None))
+            }
+            &State::Reset { pending } if s.refused.is_some() => {
+                copy.state = State::Reset { pending };
+                (copy.refused, copy.eof) = (s.refused, true);
+                Some((s.bound(), None))
             }
             _ => {
                 // An endpoint reads as closed in a copy (design D13 of
@@ -1899,7 +1946,8 @@ impl Net {
     }
 
     /// Binds new socket `h` at `local` and makes it listen with `backlog`
-    /// if given, in its own network; reset if that fails.
+    /// if given, in its own network; reset if that fails. A datagram
+    /// socket has no connection to reset: it is open, without an address.
     fn bind_again(&mut self, h: Handle, local: Option<&Addr>, backlog: Option<usize>) {
         let bound = match local {
             Some(Addr::UnixUnnamed) | None => Ok(()),
@@ -1911,6 +1959,7 @@ impl Net {
         });
         if ready.is_err()
             && let Ok(s) = self.get_mut(h)
+            && s.ty != Type::Dgram
         {
             s.state = State::Reset { pending: true };
         }
@@ -1936,10 +1985,26 @@ impl Net {
     /// until [`import`](Self::import) or [`unpark`](Self::unpark) takes it
     /// back (design D1 of `keep-tcp-across-suspend`).
     pub fn export(&mut self, h: Handle) -> Result<Record> {
-        let s = self.get(h)?;
+        let mut s = self.get(h)?;
+        if s.is_connecting() {
+            self.settle_refused(h);
+            s = self.get(h)?;
+        }
         let inbox = s.ty == Type::SeqPacket;
         let (state, local) = match &s.state {
-            State::Open => (Saved::Open, s.local.clone()),
+            State::Open => {
+                let state = match s.remote {
+                    Some(Addr::Inet { ip, port }) if s.ty == Type::Dgram => Saved::Peer(ip, port),
+                    _ => Saved::Open,
+                };
+                (state, s.local.clone())
+            }
+            // Once told, a refused socket is one that never connected.
+            State::Reset { pending: false } if s.refused.is_some() => (Saved::Open, s.bound()),
+            State::Reset { .. } if s.refused == Some(Error::TimedOut) => {
+                (Saved::TimedOut, s.bound())
+            }
+            State::Reset { .. } if s.refused.is_some() => (Saved::Refused, s.bound()),
             State::Listening { backlog, .. } if !inbox => {
                 (Saved::Listening(*backlog as u32), s.local.clone())
             }
@@ -1981,8 +2046,6 @@ impl Net {
         Ok(record)
     }
 
-    /// The socket parked under `r` in this boot, taken out of the parked
-    /// ones with its reference.
     /// The endpoint the socket parked under record `r` in this boot holds,
     /// its grant and rights, if it is one (a subtree's bundle names the
     /// channels between its members by them, design D13 of
@@ -1993,6 +2056,8 @@ impl Net {
         self.endpoint_of(h)
     }
 
+    /// The socket parked under `r` in this boot, taken out of the parked
+    /// ones with its reference.
     fn take_parked(&mut self, r: &Record) -> Option<Handle> {
         let park = r.parked?;
         let i = self.parked.iter().position(|p| p.0 == park.key)?;
@@ -2003,9 +2068,10 @@ impl Net {
     /// resumed cell's: one parked in this boot comes back as it is now
     /// (once), moved into `net`; otherwise a connection is reset and others
     /// are bound and listening again where they were (reset if their
-    /// address is taken). A Unix name gets a new number: returned as `(old,
-    /// new)` so the cell's files can follow (the same number for a listener
-    /// that came back).
+    /// address is taken; a datagram socket is open without one), a datagram
+    /// socket connected to its peer. A Unix name gets a new number:
+    /// returned as `(old, new)` so the cell's files can follow (the same
+    /// number for a listener that came back).
     pub fn import(&mut self, r: &Record, net: u32) -> Result<(Handle, Option<(u64, u64)>)> {
         if let Some(h) = self.take_parked(r) {
             self.move_to(h, net);
@@ -2017,7 +2083,7 @@ impl Net {
             return Ok((h, name));
         }
         let mut s = Socket::new(r.family, r.ty, r.opts, net);
-        if r.state == Saved::Reset {
+        if r.state == Saved::Reset && r.ty != Type::Dgram {
             s.state = State::Reset {
                 pending: r.ty != Type::SeqPacket,
             };
@@ -2041,6 +2107,22 @@ impl Net {
             _ => None,
         };
         self.bind_again(h, local.as_ref(), backlog);
+        match r.state {
+            // Only a default destination and a filter: what it sends passes
+            // the policy `net` has then.
+            Saved::Peer(ip, port) => self.get_mut(h)?.remote = Some(Addr::Inet { ip, port }),
+            Saved::Refused | Saved::TimedOut => {
+                let why = match r.state {
+                    Saved::TimedOut => Error::TimedOut,
+                    _ => Error::ConnRefused,
+                };
+                let s = self.get_mut(h)?;
+                s.refused = matches!(s.state, State::Open).then_some(why);
+                s.state = State::Reset { pending: true };
+                s.eof = true;
+            }
+            _ => {}
+        }
         Ok((h, renamed))
     }
 

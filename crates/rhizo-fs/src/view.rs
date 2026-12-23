@@ -50,6 +50,49 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// round, and never twice: a volume holds no view.
 pub trait Lock: Send + Sync {
     fn with(&self, f: &mut dyn FnMut(&mut Tables));
+
+    /// A lock of its own on a copy of the tree ([`Tree::copy`]), for
+    /// [`Fs::keep_own`]. `None` for a volume on disk, which nobody copies.
+    fn copy(&self) -> Option<Box<dyn Lock>> {
+        None
+    }
+}
+
+/// The tree of a view in memory, for its [`Lock`] to hold: tables in place,
+/// so using them costs no reference count, but for those a copy left shared
+/// until each is used next.
+#[derive(Debug)]
+pub struct Tree {
+    own: Option<Tables>,
+    shared: Option<Arc<Tables>>,
+}
+
+impl Tree {
+    pub fn new(tables: Tables) -> Self {
+        Self {
+            own: Some(tables),
+            shared: None,
+        }
+    }
+
+    /// The tables, copied first if a copy still shares them.
+    pub fn tables(&mut self) -> &mut Tables {
+        let shared = &mut self.shared;
+        self.own.get_or_insert_with(|| {
+            Arc::unwrap_or_clone(shared.take().expect("tables, its own or shared"))
+        })
+    }
+
+    /// Another tree with the same tables, shared until either is used.
+    pub fn copy(&mut self) -> Self {
+        if let Some(tables) = self.own.take() {
+            self.shared = Some(Arc::new(tables));
+        }
+        Self {
+            own: None,
+            shared: self.shared.clone(),
+        }
+    }
 }
 
 /// The tree of a live view, shared by its owner and its receivers: only
@@ -75,6 +118,16 @@ impl Volume {
         let mut out = None;
         self.0.tree.with(&mut |t| out = f.take().map(|f| f(t)));
         out.expect("a volume's lock runs the closure")
+    }
+
+    /// A volume of its own with what this one holds ([`Lock::copy`]), its
+    /// descriptors under the same numbers; what it may grow by is for the
+    /// memory of the cell that holds it to say.
+    fn copy(&self) -> Option<Self> {
+        Some(Volume(Arc::new(Shared {
+            tree: self.0.tree.copy()?,
+            limit: AtomicU64::new(u64::MAX),
+        })))
     }
 
     /// Sets the bytes the volume may hold, data blocks and names (what the
@@ -223,6 +276,9 @@ pub(crate) struct Live {
     pub(crate) write: bool,
     /// Whether this cell's subtree is the volume: it is charged for it.
     pub(crate) owner: bool,
+    /// Whether the volume is this cell's alone, no view any more
+    /// ([`Fs::keep_own`]): a copy of the cell's files gets its own.
+    pub(crate) alone: bool,
 }
 
 /// One of a volume's descriptors, held by a description opened through a
@@ -272,7 +328,8 @@ pub(crate) struct Reopen {
 }
 
 /// What a cell has open on volumes on disk, held for it while it is
-/// suspended: no node of it goes, removed or not.
+/// suspended: no node of it goes, removed or not. Or what it had open on a
+/// view that is its own now ([`Fs::keep_own`]).
 #[derive(Debug)]
 pub struct Parked(Vec<Option<ViewFd>>);
 
@@ -315,7 +372,7 @@ impl Drop for ViewFd {
 
 /// A cell's views: its mounts and what is open through its live ones.
 /// Boxed in [`Tables`], absent until the first mount.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Views {
     pub(crate) mounts: Vec<Option<Mount>>,
     /// Descriptions through live views ([`Target::View`] indexes it).
@@ -332,6 +389,33 @@ pub(crate) struct Views {
     pub(crate) reopen: Vec<Reopen>,
     /// In the tree of a volume on disk, which mounts nothing: its disk.
     pub(crate) disk: Option<Box<store::commit::Disk>>,
+}
+
+impl Clone for Views {
+    /// Shares the live views; a volume that is the cell's alone is copied,
+    /// as its other files are.
+    fn clone(&self) -> Self {
+        let mut mounts = self.mounts.clone();
+        let live = mounts.iter_mut().flatten().filter_map(|m| m.live.as_mut());
+        for live in live.filter(|l| l.alone) {
+            live.volume = live.volume.copy().expect("copied before");
+        }
+        let open = |f: &ViewFd| match &mounts[f.mount as usize] {
+            Some(Mount { live: Some(l), .. }) if l.alone => ViewFd {
+                volume: l.volume.clone(),
+                ..*f
+            },
+            _ => f.clone(),
+        };
+        Self {
+            open: self.open.iter().map(|f| f.as_ref().map(open)).collect(),
+            mounts,
+            cwd: self.cwd,
+            detached: self.detached.clone(),
+            reopen: self.reopen.clone(),
+            disk: self.disk.clone(),
+        }
+    }
 }
 
 impl Views {
@@ -389,6 +473,31 @@ fn view_ino(m: u32, ino: u64) -> u64 {
 /// Bytes the names of a directory's entries take.
 pub(crate) fn names_of(entries: &BTreeMap<Vec<u8>, Ino>) -> u64 {
     entries.keys().map(|n| NAME_COST + n.len() as u64).sum()
+}
+
+impl Fs {
+    /// The cell owns `volume`, a view it holds no grant on any more: from
+    /// now on it has a copy of its own of it, as it is now, what it has open
+    /// there and its working directory with it; and so has each copy of the
+    /// cell. No tables are copied before their next use ([`Tree`]).
+    /// Returns what it had open on `volume`, to close once every owner has
+    /// its own. `Invalid` if it owns no such volume.
+    ///
+    /// `last` carries from one owner to the next the last tables more than
+    /// one of them shares, before and after: forks that changed nothing yet
+    /// go on sharing theirs.
+    pub fn keep_own(&mut self, volume: &Volume, last: &mut Option<(Fs, Fs)>) -> Result<Parked> {
+        if let Some((_, after)) = last.as_ref().filter(|(b, _)| self.shares_with(b)) {
+            *self = after.clone();
+            return Ok(Parked(Vec::new()));
+        }
+        let before = (Arc::strong_count(&self.0) > 1).then(|| self.clone());
+        let open = (**self).keep_own(volume)?;
+        if let Some(before) = before {
+            *last = Some((before, self.clone()));
+        }
+        Ok(open)
+    }
 }
 
 impl Tables {
@@ -525,6 +634,32 @@ impl Tables {
         drop(file); // closes the volume's descriptor, outside its lock
     }
 
+    /// Refuses an `openat` of `path` in a read-only view that would change
+    /// it: `Exists` for a new file where there is one, and `ReadOnly` for
+    /// any other change.
+    pub(crate) fn without_change(
+        &self,
+        dirfd: Option<Fd>,
+        path: &[u8],
+        flags: OpenFlags,
+    ) -> Result<()> {
+        match self.lookup(dirfd, path) {
+            Ok(_) if flags.create && flags.exclusive => Err(Error::Exists),
+            // A directory is refused by `open` itself (`IsDir`).
+            Ok(ino)
+                if (flags.write || flags.truncate)
+                    && !matches!(self.inode(ino).node, Node::Dir { .. }) =>
+            {
+                Err(Error::ReadOnly)
+            }
+            Err(Error::NotFound) if flags.create => {
+                self.parent_of(dirfd, path)?;
+                Err(Error::ReadOnly)
+            }
+            found => found.map(|_| ()),
+        }
+    }
+
     /// `openat` through live mount `m`.
     pub(crate) fn open_view(
         &mut self,
@@ -534,9 +669,14 @@ impl Tables {
         flags: OpenFlags,
         access: u32,
     ) -> Result<Fd> {
-        let change = flags.write || flags.truncate || flags.create;
+        let write = self.live(m).write;
+        let change = write && (flags.write || flags.truncate || flags.create);
         let limit = &self.live(m).volume.0.limit;
         let fd = self.in_volume(m, change, 0, |t| {
+            if !write {
+                t.makes_no_dir(base, rest, flags)?;
+                t.without_change(base, rest, flags)?;
+            }
             if flags.create && t.lookup(base, rest).is_err() {
                 Volume::room(t, limit, NAME_COST)?;
             }
@@ -560,6 +700,15 @@ impl Tables {
     }
 
     pub(crate) fn mkdir_view(&self, m: u32, base: Option<Fd>, rest: &[u8]) -> Result<()> {
+        if !self.live(m).write {
+            let new = OpenFlags {
+                create: true,
+                exclusive: true,
+                ..OpenFlags::default()
+            };
+            let refused = |t: &mut Tables| t.without_change(base, rest, new);
+            return self.in_volume(m, false, 0, refused);
+        }
         self.in_volume(m, true, NAME_COST, |t| t.mkdir(base, rest))
     }
 
@@ -574,7 +723,7 @@ impl Tables {
     }
 
     /// `rename` with a side in a live view: only within one volume.
-    pub(crate) fn rename_view(&self, from: Route<'_>, to: Route<'_>) -> Result<()> {
+    pub(crate) fn rename_view(&self, from: Route<'_>, to: Route<'_>, replace: bool) -> Result<()> {
         match (from, to) {
             (
                 Route::View {
@@ -587,7 +736,9 @@ impl Tables {
                     base: to_base,
                     rest: to,
                 },
-            ) if a == b => self.in_volume(a, true, 0, |t| t.rename(from_base, from, to_base, to)),
+            ) if a == b => self.in_volume(a, true, 0, |t| {
+                t.rename_with(from_base, from, to_base, to, replace)
+            }),
             _ => Err(Error::CrossDevice),
         }
     }
@@ -956,9 +1107,13 @@ impl Tables {
     ) -> Result<Volume> {
         let root = match self.route(None, path)? {
             Route::View { mount, rest, .. } => {
-                let live = self.live(mount);
-                return match rest {
-                    b"." if live.owner => Ok(live.volume.clone()),
+                let views = self.views.as_mut().expect("routed to a live view");
+                let live = views.mounts[mount as usize].as_mut();
+                return match live.and_then(|m| m.live.as_mut()) {
+                    Some(live) if live.owner && rest == b"." => {
+                        live.alone = false;
+                        Ok(live.volume.clone())
+                    }
                     _ => Err(Error::Busy),
                 };
             }
@@ -1079,6 +1234,7 @@ impl Tables {
                 volume: volume.clone(),
                 write: true,
                 owner: true,
+                alone: false,
             }),
         });
         let views = self.views.as_mut().expect("just mounted");
@@ -1097,6 +1253,29 @@ impl Tables {
             }
         }
         Ok(volume)
+    }
+
+    /// [`Fs::keep_own`] of these tables.
+    fn keep_own(&mut self, volume: &Volume) -> Result<Parked> {
+        let views = self.views.as_mut().ok_or(Error::Invalid)?;
+        let mut mounts = views.mounts.iter_mut().enumerate();
+        let (m, live) = mounts
+            .find_map(|(m, x)| {
+                let live = x.as_mut()?.live.as_mut()?;
+                (live.owner && live.volume.same(volume)).then_some((m as u32, live))
+            })
+            .ok_or(Error::Invalid)?;
+        live.volume = volume.copy().ok_or(Error::Invalid)?;
+        live.alone = true;
+        let mut old = Vec::new();
+        for file in views.open.iter_mut().flatten().filter(|f| f.mount == m) {
+            let own = ViewFd {
+                volume: live.volume.clone(),
+                ..*file
+            };
+            old.push(Some(core::mem::replace(file, own)));
+        }
+        Ok(Parked(old))
     }
 
     /// Mounts live view `volume` at `at` (an empty directory, made if
@@ -1122,6 +1301,7 @@ impl Tables {
                 volume: volume.clone(),
                 write,
                 owner: false,
+                alone: false,
             }),
         });
         Ok(())
@@ -1249,6 +1429,7 @@ impl Tables {
                 volume: volume.clone(),
                 write,
                 owner,
+                alone: false,
             }),
         });
         if cwd_here || self.cwd == at {

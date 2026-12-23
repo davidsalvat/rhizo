@@ -14,7 +14,9 @@
 //! volume's room is set aside from the owner's memory at its first share.
 //! Revoking a receiver's grant unmounts its view; the view ends, every
 //! receiver's with it, once no owner's grant is left (its owner ended, or
-//! the host revoked its grant).
+//! the host revoked its grant). An owner, one of the owner's copies among
+//! them, whose grant goes while it lives keeps the files, a copy of its own
+//! from then on (design D11, "as built").
 //!
 //! A volume on disk in use is a live view too (design D7 of `add-volumes`,
 //! module `volumes`): the host is its owner, so no grant on it is an
@@ -27,21 +29,26 @@
 
 use super::*;
 use rhizo_cap::{Actor, Ask, Error as CapError, Label, Object, Rights};
-use rhizo_fs::{Lock, Tables, Volume};
+use rhizo_fs::{Lock, Tables, Tree, Volume};
 use rhizo_snapshot::{HandleKind, Handles};
 
 /// A volume's lock: the kernel's spinlock across CPUs. A volume holds no
 /// view, so its lock is taken last and never twice (`rhizo_fs::Lock`).
-struct Spin(Global<Tables>);
+struct Spin(Global<Tree>);
 
 impl Lock for Spin {
     fn with(&self, f: &mut dyn FnMut(&mut Tables)) {
-        self.0.with(|t| f(t));
+        self.0.with(|t| f(t.tables()));
+    }
+
+    fn copy(&self) -> Option<Box<dyn Lock>> {
+        let tree = self.0.with(Tree::copy);
+        Some(Box::new(Spin(Global::new(tree))))
     }
 }
 
 fn spin(tree: Tables) -> Box<dyn Lock> {
-    Box::new(Spin(Global::new(tree)))
+    Box::new(Spin(Global::new(Tree::new(tree))))
 }
 
 /// A live view the kernel numbered: its volume, and the bytes of its
@@ -222,7 +229,7 @@ impl Host {
             grants.grant(tree, net.channels(), Actor::Host, Object::View(v), ask)
         });
         if let Err(e) = made {
-            self.end_view(v, Some(owner));
+            self.views_gone(&[(v, owner, true)]);
             return Err(e);
         }
         Ok(v)
@@ -300,11 +307,17 @@ impl Host {
     /// holds any more ends, with every receiver's grant on it. The room of
     /// a view an owner lost goes back to that owner, if live.
     pub(super) fn views_gone(&mut self, gone: &[ViewGone]) {
+        let (mut open, mut last) = (Vec::new(), None);
         for &(v, holder, owner) in gone {
-            if !owner && let Some(volume) = volume(v) {
-                self.unmount(holder, &volume);
+            match volume(v) {
+                Some(volume) if owner => open.extend(self.keep_own(holder, &volume, &mut last)),
+                Some(volume) => self.unmount(holder, &volume),
+                None => {}
             }
         }
+        // What the owners had open there: closed once, after the last of
+        // them took its copy, or each would copy the tables again.
+        drop((open, last));
         let mut ended: Vec<(u32, Option<u32>)> = Vec::new();
         for &(v, holder, owner) in gone {
             if ended.iter().any(|e| e.0 == v) {
@@ -324,7 +337,25 @@ impl Host {
         }
     }
 
-    /// Live cell `holder` loses its mount of `volume`; calls of its threads
+    /// Live cell or template `holder`, an owner of `volume` with no grant on
+    /// it any more, has its own copy of it from now on; returns what it had
+    /// open there, to close, and `last` as [`Fs::keep_own`] does. `None` if
+    /// it is neither.
+    fn keep_own(
+        &mut self,
+        holder: u32,
+        volume: &Volume,
+        last: &mut Option<(Fs, Fs)>,
+    ) -> Option<rhizo_fs::Parked> {
+        let mut own = |fs: &mut Fs| fs.keep_own(volume, last).ok();
+        if let Some(open) = self.with_live(holder, |l| own(&mut l.fs)) {
+            return open;
+        }
+        let mut templates = self.templates.iter_mut();
+        own(&mut templates.find(|t| t.0.id == holder)?.1)
+    }
+
+    /// Live cell or template `holder` loses its mount of `volume`; calls of its threads
     /// that wait for the volume's disk end, or are made again.
     fn unmount(&mut self, holder: u32, volume: &Volume) {
         let woken = self.with_live(holder, |l| {
@@ -333,6 +364,10 @@ impl Host {
         if woken.is_none() {
             volumes::take_answered(holder); // it ended, or is suspended
             volumes::close_parked(holder, volume);
+            // Or is a template, whose copies start from its files.
+            if let Some((_, fs, _)) = self.templates.iter_mut().find(|t| t.0.id == holder) {
+                let _ = fs.unmount_live(volume);
+            }
         }
         if woken == Some(true) {
             self.rouse(holder);

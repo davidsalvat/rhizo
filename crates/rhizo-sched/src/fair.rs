@@ -539,6 +539,9 @@ pub struct Fair {
     dirty: bool,
     spent: Vec<u32>,
     stamp: u32,
+    /// Queued cells [`Share::dequeued`] walked past since the queues were
+    /// last learnt.
+    passed: usize,
 }
 
 impl Share for Fair {
@@ -552,6 +555,7 @@ impl Share for Fair {
             dirty: true,
             spent: Vec::new(),
             stamp: 0,
+            passed: 0,
         }
     }
 
@@ -582,7 +586,7 @@ impl Share for Fair {
             let domain = self.cells[i].domain;
             self.cells[i].dom = self.domain_at(domain) as u32;
         }
-        self.dirty = false;
+        (self.dirty, self.passed) = (false, 0);
         for (cpu, arrival, key) in entries {
             self.queued(cpu, key, arrival);
         }
@@ -639,8 +643,16 @@ impl Share for Fair {
         };
         let d = self.cells[i].dom as usize;
         let lane = &mut self.domains[d].lanes[cpu];
-        if let Some(at) = lane.heap.iter().position(|s| s.key == key) {
+        let at = lane.heap.iter().position(|s| {
+            crate::looked();
+            s.key == key
+        });
+        if let Some(at) = at {
             lane.remove(at);
+            // Many leave at once (a subtree that ends): learning the queues
+            // again, at the next pick, costs less than walking for each.
+            self.passed += at;
+            self.dirty = self.passed > 64 * self.cells.len();
         }
     }
 
@@ -1335,11 +1347,11 @@ mod fair_shares {
         let mut gangs = crate::Gangs::new();
         gangs.start(0, s.next(0, 0).unwrap());
         gangs.offer(1, 2, Some(5));
-        assert_eq!(gangs.next_wake(|k| !s.held(k)), Some(5));
+        assert_eq!(gangs.next_wake(|k, _| !s.held(k)), Some(5));
         s.charge(1, 1, SLICE_NS, SLICE_NS); // CPU 1 ran it and left
         assert!(s.held(1));
         assert_eq!(gangs.join_where(1, SLICE_NS, |k| !s.held(k)), None);
-        assert_eq!(gangs.next_wake(|k| !s.held(k)), None);
+        assert_eq!(gangs.next_wake(|k, _| !s.held(k)), None);
         assert_eq!(s.next(1, PERIOD_NS), None, "it is in no queue");
         assert!(!s.held(1), "a new period");
         assert_eq!(gangs.join_where(1, PERIOD_NS, |k| !s.held(k)), Some(1));

@@ -222,11 +222,13 @@ impl PageCache {
     /// (design D21 of `add-cell-hierarchy`): a domain that maps one later
     /// keeps its own. Returns whether one was dropped.
     pub fn trim(&mut self, frames: &mut impl Frames) -> bool {
-        let dropped = self.drop_unless(frames, |_, _, phys, frames| frames.is_shared(phys));
+        let dropped = self.drop_unless(frames, |_, _, phys, frames| {
+            frames.is_shared(phys, PageSize::Small)
+        });
         let before = self.public.len();
         let owners = &mut self.public_frames;
         self.public.retain(|_, kept| {
-            let mapped = frames.is_shared(kept.phys);
+            let mapped = frames.is_shared(kept.phys, PageSize::Small);
             if !mapped {
                 frames.free(kept.phys, PageSize::Small);
                 owners.remove(&kept.phys);
@@ -254,7 +256,7 @@ impl PageCache {
             return false;
         }
         self.drop_unless(frames, |of, page, phys, frames| {
-            of != scope || page.is_held_elsewhere() || frames.is_shared(phys)
+            of != scope || page.is_held_elsewhere() || frames.is_shared(phys, PageSize::Small)
         });
         let room = self.kept(scope) < self.limit;
         if !room {
@@ -287,7 +289,7 @@ impl PageCache {
         if let Some(kept) = found {
             // Its count may be full (a cell can map one page without end,
             // finding S14).
-            return match frames.try_share(kept.phys) {
+            return match frames.try_share(kept.phys, PageSize::Small) {
                 true => Share::Kept(kept.phys, false),
                 false => Share::Own,
             };
@@ -298,7 +300,7 @@ impl PageCache {
         let Some(phys) = own_copy(page, mem, frames) else {
             return Share::OutOfMemory;
         };
-        frames.share(phys); // the cache's reference, and the caller's
+        frames.share(phys, PageSize::Small); // the cache's reference, and the caller's
         self.frames.insert(phys);
         let page = page.clone();
         let kept = Kept {
@@ -403,10 +405,10 @@ mod tests {
             cache.get(&page(&fork, 1), 1, &mut mem, &mut frames),
             Some((a, false))
         );
-        assert!(frames.is_shared(a));
+        assert!(frames.is_shared(a, PageSize::Small));
         // Past the end: a zeroed frame of the caller's own.
         let (zero, _) = cache.get(&page(&fs, 5), 1, &mut mem, &mut frames).unwrap();
-        assert!(!frames.is_shared(zero) && mem.read_u64(zero) == 0);
+        assert!(!frames.is_shared(zero, PageSize::Small) && mem.read_u64(zero) == 0);
         assert_eq!(cache.len(), 1);
 
         // Written, the file's block is another: another frame.
@@ -456,7 +458,7 @@ mod tests {
             "shared while it counts"
         );
         for &(copy, fresh) in &got[2..] {
-            assert!(copy != kept && fresh && !frames.is_shared(copy));
+            assert!(copy != kept && fresh && !frames.is_shared(copy, PageSize::Small));
             assert_eq!(mem.read_u64(copy), u64::from(b'!'), "the page's bytes");
         }
         for (phys, _) in got {
@@ -506,7 +508,7 @@ mod tests {
         let (copy, fresh) = PageCache::new(0)
             .get(&page(&attacker, own, 1), 1, &mut mem, &mut frames)
             .unwrap();
-        assert!(fresh && !frames.is_shared(copy));
+        assert!(fresh && !frames.is_shared(copy, PageSize::Small));
         assert_eq!(mem.read_u64(copy) & 0xff, 2);
         for phys in [kept, kept, copy] {
             frames.free(phys, PageSize::Small);

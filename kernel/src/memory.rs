@@ -322,11 +322,8 @@ pub fn free_for_cells() -> u64 {
 /// kernel its reserve and reserved domains what is set aside for them.
 #[cfg(feature = "cells")]
 pub fn cells_may_take(bytes: u64) -> bool {
-    let fits = || {
-        with_frames(|f| f.free_frames() as u64 >= kept_frames(f) + bytes.div_ceil(FRAME_SIZE))
-            .unwrap_or(false)
-    };
-    fits() || after_report(|| fits().then_some(())).is_some()
+    with_frames(|f| f.free_frames() as u64 >= kept_frames(f) + bytes.div_ceil(FRAME_SIZE))
+        .unwrap_or(false)
 }
 
 /// Allocates one frame kept for as long as the kernel runs or nearly (a
@@ -336,16 +333,13 @@ pub fn cells_may_take(bytes: u64) -> bool {
 /// in memory where cells allocate.
 #[cfg(feature = "cells")]
 pub fn alloc_kept() -> Option<u64> {
-    let alloc = || {
-        with_frames(|f| {
-            if (f.free_frames() as u64) < kept_frames(f) + 1 {
-                return None;
-            }
-            f.alloc_high()
-        })
-        .flatten()
-    };
-    alloc().or_else(|| after_report(alloc))
+    with_frames(|f| {
+        if (f.free_frames() as u64) < kept_frames(f) + 1 {
+            return None;
+        }
+        f.alloc_high()
+    })
+    .flatten()
 }
 
 /// Frames free above those cells may not take under which the host parks
@@ -374,54 +368,49 @@ pub fn low() -> bool {
 /// meter took these frames out of it before asking).
 #[cfg(feature = "cells")]
 pub fn alloc_for_cell(count: usize) -> Option<u64> {
-    let alloc = || {
-        with_frames(|f| {
-            let (free, kept) = (f.free_frames() as u64, kept_frames(f) + count as u64);
-            if free < kept + WATERMARK {
-                LOW.store(true, Ordering::Relaxed);
-            }
-            if free < kept {
-                return None;
-            }
-            match count {
-                1 => f.alloc(),
-                _ => f.alloc_large(),
-            }
-        })
-        .flatten()
-    };
-    match alloc() {
-        // 2 MiB: whoever asks falls back to 4 KiB pages.
-        None if count == 1 => after_report(alloc),
-        got => got,
-    }
+    with_frames(|f| {
+        let (free, kept) = (f.free_frames() as u64, kept_frames(f) + count as u64);
+        if free < kept + WATERMARK {
+            LOW.store(true, Ordering::Relaxed);
+        }
+        if free < kept {
+            return None;
+        }
+        match count {
+            1 => f.alloc(),
+            _ => f.alloc_large(),
+        }
+    })
+    .flatten()
 }
 
-/// Allocates `count` contiguous frames that a reserved cell's meter took
-/// out of what is set aside for it (design D4 of `add-cell-hierarchy`),
-/// keeping only what is set aside for the other reserved domains. The
-/// kernel's own reserve may serve them: the kernel heap draws on that
-/// reserve for what no meter counts (a cell's output, the kernel's tables,
-/// the rounding of each meter to whole frames), and those frames are not
-/// the reserved cell's to lose (finding S30 in `docs/security.md`).
+/// Allocates `count` contiguous frames set aside for a reserved cell
+/// (design D4 of `add-cell-hierarchy`), which leave `aside` under the same
+/// lock, so that no other CPU sees them free (design D5 of
+/// `count-inherited-memory`). Without `keep`, the kernel's own reserve may
+/// serve them: the kernel heap draws on that reserve for what no meter
+/// counts (a cell's output, the kernel's tables, the rounding of each meter
+/// to whole frames), and those frames are not the reserved cell's to lose
+/// (finding S30 in `docs/security.md`).
 #[cfg(feature = "cells")]
-pub fn alloc_set_aside(count: usize) -> Option<u64> {
-    let alloc = || {
-        with_frames(|f| {
-            if (f.free_frames() as u64) < RESERVE.frames() + count as u64 {
-                return None;
-            }
-            match count {
-                1 => f.alloc(),
-                _ => f.alloc_large(),
-            }
-        })
-        .flatten()
-    };
-    match alloc() {
-        None if count == 1 => after_report(alloc),
-        got => got,
-    }
+pub fn alloc_set_aside(count: usize, aside: &AtomicU64, keep: bool) -> Option<u64> {
+    with_frames(|f| {
+        // The `count` frames are among those kept.
+        let (free, kept) = (f.free_frames() as u64, kept_frames(f));
+        if free < kept + WATERMARK {
+            LOW.store(true, Ordering::Relaxed);
+        }
+        if free < if keep { kept } else { RESERVE.frames() } {
+            return None;
+        }
+        let phys = match count {
+            1 => f.alloc(),
+            _ => f.alloc_large(),
+        }?;
+        aside.fetch_sub(count as u64, Ordering::Relaxed);
+        Some(phys)
+    })
+    .flatten()
 }
 
 /// Frames out of the allocator with the balloon device, which is reading a
@@ -437,9 +426,10 @@ pub static OUT: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "cells")]
 pub static ROUNDS: AtomicU64 = AtomicU64::new(0);
 
-/// After a check of free frames refused: tries `again` once more, and
-/// while it is refused with frames out with the balloon device, waits for
-/// a round of the report to end and tries again, within
+/// The last try of an allocation or a check of room, after the others
+/// were refused (images dropped, closing sockets given way): tries
+/// `again`, and while it is refused with frames out with the balloon
+/// device, waits for a round of the report to end and tries again, within
 /// `balloon::WAIT_NS` in all, then a last time. A report gives blocks back
 /// in rounds, and may take the next round's at once: a waiter is served
 /// by the first round that gives it room, not when the whole report is
@@ -452,10 +442,11 @@ pub static ROUNDS: AtomicU64 = AtomicU64::new(0);
 /// and gives them back with nothing in between but the device and the
 /// frames lock, which no waiter holds (it waits outside it), and `say` if
 /// the device does not answer, on the boot console, which no allocation
-/// holds. Waiters run cells' faults (`alloc_for_cell`, `alloc_set_aside`,
-/// under `SHARING` or a cell's lock), fill the page cache (`alloc_kept`,
-/// under its lock) or check room for the host (`cells_may_take`, in the
-/// host's requests): the reporting CPU takes none of these locks, between
+/// holds. Waiters take frames for cells and their tables (`KernelFrames`,
+/// under `SHARING`, a cell's lock or the scheduler's, a parked cell's
+/// tables built again in `Host::take`), fill the page cache (`KeptFrames`,
+/// under its lock) or check room for the host (`cell::cells_may_take`, in
+/// the host's requests): the reporting CPU takes none of these locks, between
 /// taking the blocks out and giving them back; the kernel heap takes its
 /// frames without waiting. A CPU never waits for its own report: it
 /// reports at the end of a cell's run (`sched::end`), outside every lock,
@@ -463,7 +454,7 @@ pub static ROUNDS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "cells")]
 #[cold]
 #[inline(never)]
-fn after_report<T>(again: impl Fn() -> Option<T>) -> Option<T> {
+pub fn after_report<T>(again: impl Fn() -> Option<T>) -> Option<T> {
     let start = crate::cell::now_ns();
     let mut looks = 0u32;
     loop {

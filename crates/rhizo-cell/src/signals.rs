@@ -369,12 +369,14 @@ impl Signals {
     }
 
     /// Drops the entry of a thread that exited, and the real-time signals
-    /// queued for it alone (lost with it, as on Linux); returns the kernel
-    /// memory this frees.
+    /// queued for it alone (lost with it, as on Linux), and the cell's
+    /// ignored ones only its block held; returns the kernel memory this
+    /// frees.
     pub fn remove_thread(&mut self, tid: u32) -> u64 {
         let before = self.bytes();
         self.threads.retain(|t| t.tid != tid);
         self.queued.retain(|q| q.tid != tid);
+        self.drop_ignored(tid);
         before - self.bytes()
     }
 
@@ -527,7 +529,8 @@ impl Notices {
         Self(Vec::new())
     }
 
-    /// Files `n`; `Err(Full::Queue)` past a bound.
+    /// Files `n`; `Err(Full::Queue)` past a bound, or with no room left in
+    /// the heap for it.
     pub fn push(&mut self, n: Notice) -> Result<(), Full> {
         if let Some(m) = self.0.iter_mut().find(|m| m.same(&n)) {
             m.info = n.info;
@@ -545,8 +548,29 @@ impl Notices {
         if self.0.iter().filter(|m| m.domain == n.domain).count() >= DOMAIN_NOTICES_MAX {
             return Err(Full::Queue);
         }
+        self.0.try_reserve(1).map_err(|_| Full::Queue)?;
         self.0.push(n);
         Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether a notice waits for `target`.
+    pub fn holds(&self, target: u32) -> bool {
+        self.0.iter().any(|n| n.target == target)
+    }
+
+    /// The oldest notice waiting for `target`, taken out.
+    pub fn take_first(&mut self, target: u32) -> Option<Notice> {
+        let at = self.0.iter().position(|n| n.target == target)?;
+        Some(self.0.remove(at))
+    }
+
+    /// Drops every notice waiting for `target`.
+    pub fn forget(&mut self, target: u32) {
+        self.0.retain(|n| n.target != target);
     }
 
     /// The notices waiting for `old` name `new`, a resumed cell's new
@@ -791,6 +815,36 @@ mod tests {
         assert_eq!(s.remove_thread(4), 0);
     }
 
+    /// An ignored signal of the cell that only an exiting thread blocked
+    /// goes with it, its room given back; one another thread blocks stays.
+    #[test]
+    fn signals_an_exiting_thread_drops_what_it_alone_held() {
+        let mut s = Signals::new();
+        let ignore = Action {
+            handler: SIG_IGN,
+            ..Action::default()
+        };
+        s.set_action(SIGRTMIN, ignore).unwrap();
+        s.thread_mut(1);
+        s.thread_mut(4).mask = bit(SIGCHLD) | bit(SIGRTMIN);
+        s.post(SIGCHLD, 0, from(1)).unwrap();
+        s.post(SIGRTMIN, 0, from(1)).unwrap();
+        s.post(SIGRTMIN, 4, from(1)).unwrap();
+        assert_eq!(
+            s.remove_thread(4),
+            Signals::THREAD_BYTES + 2 * Signals::QUEUED_BYTES,
+            "its entry, its own and the cell's real-time signal"
+        );
+        assert_eq!(s.pending_for(1), 0, "SIGCHLD gone too");
+        assert!(s.queued.is_empty());
+        // Held by another thread as well: it stays.
+        s.thread_mut(4).mask = bit(SIGCHLD);
+        s.thread_mut(5).mask = bit(SIGCHLD);
+        s.post(SIGCHLD, 0, from(1)).unwrap();
+        s.remove_thread(4);
+        assert_eq!(s.pending_for(5), bit(SIGCHLD));
+    }
+
     fn notice(target: u32, sig: u8, pid: u32) -> Notice {
         Notice {
             target,
@@ -830,6 +884,23 @@ mod tests {
         assert_eq!(n.push(to(10_000)), Err(Full::Queue));
         n.push(notice(7, SIGTERM, 1)).unwrap();
         assert_eq!(n.take().len(), DIRECTED_MAX + 1);
+    }
+
+    #[test]
+    fn signals_notices_taken_one_target_at_a_time() {
+        let mut n = Notices::new();
+        assert!(n.is_empty() && !n.holds(7));
+        n.push(notice(7, SIGUSR1, 1)).unwrap();
+        n.push(notice(8, SIGUSR1, 1)).unwrap();
+        n.push(notice(7, SIGRTMIN, 1)).unwrap();
+        n.push(notice(8, SIGTERM, 1)).unwrap();
+        assert!(n.holds(7) && n.holds(8) && !n.holds(9));
+        assert_eq!(n.take_first(7), Some(notice(7, SIGUSR1, 1)), "oldest first");
+        assert_eq!(n.take_first(7), Some(notice(7, SIGRTMIN, 1)));
+        assert_eq!(n.take_first(7), None);
+        assert!(!n.holds(7) && !n.is_empty());
+        n.forget(8);
+        assert!(n.is_empty());
     }
 
     #[test]

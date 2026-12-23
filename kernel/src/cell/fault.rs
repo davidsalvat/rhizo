@@ -136,16 +136,15 @@ pub(super) fn grow_stack(
 /// reference to a frame or table it was charged for by its own, so the
 /// meter stays as it is (design D1 of `add-cell-quotas`), but nobody was
 /// charged for a page of the page cache: its copy counts for the cell, and
-/// is refused at the cell's limit. With `ASIDE`, a frame may be one the
-/// cell's limit set aside: only for a copy that counts.
-struct CopyFrames<'a, const ASIDE: bool> {
+/// is refused at the cell's limit.
+struct CopyFrames<'a> {
     meter: &'a Meter,
     pt: &'a PageTable<Format>,
     /// The address written.
     addr: u64,
 }
 
-impl<const ASIDE: bool> CopyFrames<'_, ASIDE> {
+impl CopyFrames<'_> {
     /// Whether the page written is the page cache's.
     #[cold]
     #[inline(never)]
@@ -156,16 +155,13 @@ impl<const ASIDE: bool> CopyFrames<'_, ASIDE> {
     }
 }
 
-impl<const ASIDE: bool> Frames for CopyFrames<'_, ASIDE> {
+impl Frames for CopyFrames<'_> {
     #[inline(always)]
     fn alloc(&mut self) -> Option<u64> {
         if self.meter.used() >= self.meter.limit() && self.copies_kept() {
             return None;
         }
-        match ASIDE {
-            true => KernelFrames.alloc_set_aside(),
-            false => KernelFrames.alloc(),
-        }
+        KernelFrames.alloc()
     }
 
     #[inline(always)]
@@ -175,34 +171,34 @@ impl<const ASIDE: bool> Frames for CopyFrames<'_, ASIDE> {
 
     #[inline(always)]
     fn free(&mut self, phys: u64, size: PageSize) {
-        if !KernelFrames.release(phys, size) {
-            self.meter.set_used(self.meter.used() + 1);
-        }
+        let meter = self.meter;
+        KernelFrames.release(phys, size, |freed| {
+            if freed.is_none() {
+                meter.set_used(meter.used() + 1);
+            }
+        });
+    }
+
+    fn free_run(&mut self, phys: u64, count: u64) {
+        let meter = self.meter;
+        KernelFrames.release_run(phys, count, |counted, _| {
+            meter.set_used(meter.used() + count - counted);
+        });
     }
 
     #[inline(always)]
-    fn share(&mut self, phys: u64) {
-        KernelFrames.share(phys);
+    fn share(&mut self, phys: u64, size: PageSize) {
+        KernelFrames.share(phys, size);
     }
 
     #[inline(always)]
-    fn is_shared(&self, phys: u64) -> bool {
-        KernelFrames.is_shared(phys)
+    fn is_shared(&self, phys: u64, size: PageSize) -> bool {
+        KernelFrames.is_shared(phys, size)
     }
 
     #[inline(always)]
-    fn split(&mut self, phys: u64, more: u64) -> bool {
-        KernelFrames.split(phys, more)
-    }
-
-    #[inline(always)]
-    fn free_many(&mut self, phys: u64, size: PageSize, refs: u64) {
-        KernelFrames.free_many(phys, size, refs);
-    }
-
-    #[inline(always)]
-    fn is_shared_beyond(&self, phys: u64, alone: impl FnOnce(u64) -> bool) -> bool {
-        KernelFrames.is_shared_beyond(phys, alone)
+    fn split(&mut self, phys: u64) -> bool {
+        KernelFrames.split(phys)
     }
 }
 
@@ -218,7 +214,7 @@ pub(super) fn resolve_write(
 ) -> bool {
     let _p = cost::scope(Part::Cow);
     let shrank = core::mem::replace(&mut tlb.shrank, false);
-    let mut frames = CopyFrames::<false> { meter, pt, addr };
+    let mut frames = CopyFrames { meter, pt, addr };
     let resolved = pt.resolve_write(&mut DirectMap, &mut frames, tlb, addr) == Ok(true)
         || copy_set_aside(pt, tlb, meter, addr);
     // A copied page was flushed between its two entries: once is enough.
@@ -236,13 +232,12 @@ pub(super) fn resolve_write(
 #[cold]
 #[inline(never)]
 fn copy_set_aside(pt: &PageTable<Format>, tlb: &mut CellTlb<'_>, meter: &Meter, addr: u64) -> bool {
-    let mut frames = CopyFrames::<true> { meter, pt, addr };
     meter.limit() < Quota::NONE.frames()
-        && frames.copies_kept()
+        && CopyFrames { meter, pt, addr }.copies_kept()
         && pt
             .unshare_path(&mut DirectMap, &mut KernelFrames, tlb, addr)
             .is_ok()
-        && pt.resolve_write(&mut DirectMap, &mut frames, tlb, addr) == Ok(true)
+        && pt.resolve_write(&mut DirectMap, &mut cell_frames(meter), tlb, addr) == Ok(true)
 }
 
 /// Makes the running write-or-execute page holding `addr` writing for a
@@ -259,7 +254,7 @@ pub(super) fn resolve_write_wx(
     let _p = cost::scope(Part::Fault);
     let resolved = pt.resolve_write_wx(
         &mut DirectMap,
-        &mut CopyFrames::<false> { meter, pt, addr },
+        &mut CopyFrames { meter, pt, addr },
         tlb,
         addr,
     ) == Ok(true);

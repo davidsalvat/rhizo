@@ -8,7 +8,7 @@
 
 use super::*;
 use rhizo_abi::Delivered;
-use rhizo_cell::signals::{Notice, Notices};
+use rhizo_cell::signals::{Notice, Notices, SIGKILL};
 use rhizo_hal::PhysicalMemory;
 
 /// Whether notices between cells wait for the host to post them (design
@@ -20,6 +20,66 @@ pub(super) static NOTICES: AtomicBool = AtomicBool::new(false);
 /// The notices waiting for the host (design D8, 3), taken under the
 /// sockets' lock by senders, alone by the host.
 static TABLE: Global<Notices> = Global::new(Notices::new());
+
+/// Notices posted to parked cells whose tables did not fit and that wake
+/// one of their threads (posting may write their memory), kept for when
+/// they have their tables again (`park::Unparked::Kept`), oldest first,
+/// within the senders' bounds ([`Notices::push`]). A cell's are posted
+/// before it runs or the host takes it ([`post_kept`]), or dropped where
+/// it ends ([`forget_kept`]): never in between, so no look can miss them.
+static KEPT: Global<Notices> = Global::new(Notices::new());
+
+/// Whether [`KEPT`] holds a notice: one load where a parked cell gets its
+/// tables back or ends.
+static KEPT_ANY: AtomicBool = AtomicBool::new(false);
+
+/// Notices dropped because [`KEPT`] was full: past the senders' own
+/// bounds per domain and per target, or with no room left in the heap.
+static KEPT_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether notices are kept for cell `id`.
+pub(super) fn has_kept(id: u32) -> bool {
+    KEPT_ANY.load(Ordering::Acquire) && KEPT.with(|k| k.holds(id))
+}
+
+/// Keeps `n` for its parked target; past a bound it is dropped and
+/// counted in [`KEPT_DROPPED`].
+fn keep_notice(n: Notice) {
+    if KEPT.with(|k| k.push(n)).is_ok() {
+        KEPT_ANY.store(true, Ordering::Release);
+    } else {
+        KEPT_DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Posts the notices kept for `live`, which has its tables again, oldest
+/// first, taking them out one at a time (no allocation, memory being
+/// short): whether a thread of it can run now.
+#[cold]
+#[inline(never)]
+pub(super) fn post_kept(live: &mut Live) -> bool {
+    let mut runs = false;
+    while let Some(notice) = KEPT.with(|k| {
+        let n = k.take_first(live.cell.id);
+        KEPT_ANY.store(!k.is_empty(), Ordering::Release);
+        n
+    }) {
+        runs |= post(live, notice);
+    }
+    runs
+}
+
+/// Drops the notices kept for cell `id`, which ends: called where every
+/// cell ends (`sched::end`), its record still in hand, so that no notice
+/// is kept for it after.
+pub(super) fn forget_kept(id: u32) {
+    if KEPT_ANY.load(Ordering::Acquire) {
+        KEPT.with(|k| {
+            k.forget(id);
+            KEPT_ANY.store(!k.is_empty(), Ordering::Release);
+        });
+    }
+}
 
 /// A system call files `notice` for the host: whether it fit. The boot
 /// CPU is told as of a request on a kernel endpoint ([`asked`]): it looks
@@ -47,6 +107,20 @@ pub(super) fn retarget(old: u32, new: u32) {
 }
 
 impl Host {
+    /// How many notices kept for parked cells were dropped past their
+    /// bounds (tests).
+    #[cfg(feature = "ktest")]
+    pub fn kept_dropped() -> u64 {
+        KEPT_DROPPED.load(Ordering::Relaxed)
+    }
+
+    /// Posts the notices filed, as the host's loop does, without running a
+    /// cell (tests).
+    #[cfg(feature = "ktest")]
+    pub fn post_notices(&mut self) {
+        self.serve_notices();
+    }
+
     /// Files signal `sig` for cell `target` as another cell's system call
     /// would, without the host posting it yet (tests).
     #[cfg(feature = "ktest")]
@@ -82,11 +156,34 @@ impl Host {
     /// a suspended one keeps it for its resume, within the bounds of
     /// [`Held`](rhizo_cell::signals::Held); any other target is gone, and
     /// the notice with it.
+    ///
+    /// A parked one whose tables do not fit (change `park-idle-cells`)
+    /// stays parked: a notice that wakes none of its threads is posted
+    /// into its records, which needs no tables, and ends it if it is
+    /// `SIGKILL`; one that wakes a thread is kept, and the cell runs next,
+    /// to get it with its tables ([`post_kept`]), or end as a fault if
+    /// they still do not fit, as it would at its deadline.
     fn post_notice(&mut self, notice: Notice) {
         if self.suspended.contains(&notice.target) {
             self.held_signals.hold(notice);
-        } else if let Some((mut live, wake)) = self.take_cell(notice.target) {
-            let runs = post(&mut live, notice);
+        } else if let Some((mut live, wake)) = self.take_to_end(notice.target) {
+            let mut runs = false;
+            match park::unpark(&mut live) {
+                park::Unparked::Refused if notice.sig == SIGKILL => {
+                    self.end(live, Ending::Signal(SIGKILL.into()));
+                    return;
+                }
+                park::Unparked::Refused
+                    if has_kept(live.cell.id) || live.abi.notice_wakes(&live.cell, &notice) =>
+                {
+                    keep_notice(notice);
+                    self.requeue(live, None);
+                    return;
+                }
+                park::Unparked::Refused | park::Unparked::Back => {}
+                park::Unparked::Kept => runs = post_kept(&mut live),
+            }
+            runs |= post(&mut live, notice);
             self.requeue(live, if runs { None } else { wake });
         }
     }
@@ -250,7 +347,7 @@ pub(super) fn return_page() -> Option<u64> {
             keep(phys);
             *page = phys;
         }
-        KernelFrames.share(*page);
+        KernelFrames.share(*page, PageSize::Small);
         Some(*page)
     })
 }

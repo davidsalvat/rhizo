@@ -14,8 +14,9 @@
 
 use rhizo_control::audit::{Kind, Record};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -562,19 +563,41 @@ fn show(v: &Value) -> String {
     out
 }
 
-/// The records of the log in `dir` that `filter` keeps, for people, from
-/// line `from` of the whole log on; and the number of lines.
-pub fn tail(dir: &Path, filter: &Filter, from: usize) -> Result<(Vec<String>, usize), String> {
-    let lines = lines(dir)?;
-    let shown = lines
-        .iter()
-        .skip(from)
-        .filter(|l| !l.is_start())
-        .filter_map(|l| l.value.as_ref())
-        .filter(|v| filter.keeps(v))
-        .map(show)
-        .collect();
-    Ok((shown, lines.len()))
+/// How much of each file of the log was read, in bytes.
+pub type Place = HashMap<PathBuf, u64>;
+
+/// The records of the log in `dir` that `filter` keeps, for people, after
+/// what was `read`; and what is read then. A line still being written is
+/// left for the next time. A file that went, or is shorter than what was
+/// read of it, is another log's: it is read from its start.
+pub fn tail(dir: &Path, filter: &Filter, mut read: Place) -> Result<(Vec<String>, Place), String> {
+    let mut shown = Vec::new();
+    let files = files(dir);
+    read.retain(|path, _| files.contains(path));
+    for path in files {
+        let at = |e: std::io::Error| format!("cannot read {}: {e}", path.display());
+        let len = fs::metadata(&path).map_err(at)?.len();
+        let from = read.entry(path.clone()).or_default();
+        if len == *from {
+            continue;
+        }
+        if len < *from {
+            *from = 0;
+        }
+        let mut text = Vec::new();
+        let mut file = File::open(&path).map_err(at)?;
+        file.seek(SeekFrom::Start(*from)).map_err(at)?;
+        file.read_to_end(&mut text).map_err(at)?;
+        text.truncate(text.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1));
+        *from += text.len() as u64;
+        shown.extend(
+            text.split(|&b| b == b'\n')
+                .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+                .filter(|v| v.get("start").is_none() && filter.keeps(v))
+                .map(|v| show(&v)),
+        );
+    }
+    Ok((shown, read))
 }
 
 #[cfg(test)]
@@ -658,7 +681,7 @@ mod tests {
         append_host(&dir, &json!({ "kind": "proxy-build", "build": "c" })).unwrap();
         let report = verify(&dir).unwrap();
         assert_eq!((report.records, report.problems), (5, Vec::<String>::new()));
-        let (shown, _) = tail(&dir, &Filter::default(), 0).unwrap();
+        let (shown, _) = tail(&dir, &Filter::default(), Place::default()).unwrap();
         assert!(shown[2].contains("host proxy-build") && shown[2].contains("\"b\""));
         let _ = fs::remove_dir_all(dir);
     }
@@ -761,7 +784,7 @@ mod tests {
             hex(&sha256(first.lines().last().unwrap().as_bytes()))
         );
         assert_eq!(start["start"]["after"], "audit-000000.jsonl");
-        let (shown, _) = tail(&dir, &Filter::default(), 0).unwrap();
+        let (shown, _) = tail(&dir, &Filter::default(), Place::default()).unwrap();
         assert_eq!(shown.len(), 5);
         assert!(shown[2].contains("egress-denied") && shown[2].contains("record 3"));
         fs::remove_dir_all(&dir).unwrap();
@@ -771,7 +794,7 @@ mod tests {
     fn audit_tail_filters() {
         let dir = temp("tail");
         written(&dir);
-        let only = |filter: Filter| tail(&dir, &filter, 0).unwrap().0;
+        let only = |filter: Filter| tail(&dir, &filter, Place::default()).unwrap().0;
         assert_eq!(
             only(Filter {
                 cell: Some(4),
@@ -794,9 +817,55 @@ mod tests {
             .len(),
             0
         );
-        // From a line on: what `--follow` prints next.
-        let (_, n) = tail(&dir, &Filter::default(), 0).unwrap();
+        // From there on: what `--follow` prints next.
+        let (_, n) = tail(&dir, &Filter::default(), Place::default()).unwrap();
         assert_eq!(tail(&dir, &Filter::default(), n).unwrap().0.len(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `--follow` may read while a record is being written: it prints it once,
+    /// whole, when it is.
+    #[test]
+    fn audit_tail_waits_for_the_end_of_a_record() {
+        let dir = temp("half");
+        written(&dir);
+        let all = |from| tail(&dir, &Filter::default(), from).unwrap();
+        let (shown, read) = all(Place::default());
+        let last = shown.last().unwrap();
+        let path = dir.join("audit-000001.jsonl");
+        let line = fs::read_to_string(&path).unwrap();
+        let line = line.lines().last().unwrap();
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&line.as_bytes()[..20]).unwrap();
+        let (half, read) = all(read);
+        assert_eq!(half.len(), 0);
+        file.write_all(&line.as_bytes()[20..]).unwrap();
+        file.write_all(b"\n").unwrap();
+        let (whole, read) = all(read);
+        assert_eq!(whole, std::slice::from_ref(last));
+        assert_eq!(all(read).0.len(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A log removed and begun again, or cut short, is read from its start.
+    #[test]
+    fn audit_tail_reads_a_new_log_of_the_same_name() {
+        let dir = temp("again");
+        written(&dir);
+        let all = |from| tail(&dir, &Filter::default(), from).unwrap();
+        let (_, read) = all(Place::default());
+        fs::remove_dir_all(&dir).unwrap();
+        let mut log = Log::open(&dir, 300).unwrap();
+        log.append(&record(7, Kind::Policy, 3, 0)).unwrap();
+        let (shown, read) = all(read);
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].contains("record 7"));
+        // Gone while it was looked for, back with as many bytes.
+        fs::remove_dir_all(&dir).unwrap();
+        let (_, read) = all(read);
+        let mut log = Log::open(&dir, 300).unwrap();
+        log.append(&record(8, Kind::Policy, 3, 0)).unwrap();
+        assert!(all(read).0[0].contains("record 8"));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -808,7 +877,7 @@ mod tests {
         let mut hidden = record(1, Kind::Policy, 3, 0);
         hidden.detail = b"\x1b[2Kgone".to_vec();
         log.append(&hidden).unwrap();
-        let (shown, _) = tail(&dir, &Filter::default(), 0).unwrap();
+        let (shown, _) = tail(&dir, &Filter::default(), Place::default()).unwrap();
         assert!(shown[0].ends_with(r"\u{1b}[2Kgone"), "{shown:?}");
         let _ = fs::remove_dir_all(dir);
     }

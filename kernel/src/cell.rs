@@ -94,7 +94,11 @@ use cpu::seen;
 use fault::*;
 pub use files::*;
 use fp::*;
+#[cfg(feature = "ktest")]
+pub use frames::KernelFrames;
 use frames::*;
+#[cfg(feature = "ktest")]
+pub use frames::{cell_frames, split_a_page_alone};
 use gang::*;
 use handles::*;
 pub use host::*;

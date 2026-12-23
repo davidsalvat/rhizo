@@ -171,6 +171,46 @@ does not change (decided by the coordinator, in task 2.1).
   x86_64 (1,249 against 334), and every one wakes on its deadline once
   the memory held is given back.
 
+**Short of memory for its tables.** A parked cell gets its tables back
+when it runs, or when the host takes it for an operation; if they do not
+fit, it ends as a fault when it runs, as at its deadline. First built,
+a host wake-up (`Host::wake`) or a signal from another cell
+(`post_notice`) took the cell like any operation: its tables did not
+fit, the operation found no live cell, and the wake-up or the signal was
+lost. In `memory_pressure_fails_cells_not_the_kernel` the flood leaves
+memory full, `wake`'s `false` was not checked, and the cell slept its
+hour: the 30 s stalls of issue #486. Now:
+- `wake` changes only the cell's threads: it stays parked and runs next.
+- A notice is decided from the cell's records alone
+  (`Abi::notice_wakes`, which needs no tables): one it ignores, or that
+  every waiting thread blocks and does not wait for, is posted into its
+  records (pending, if blocked) and the cell stays parked and asleep, so
+  a peer cannot make it run, and end for lack of memory, by signalling
+  it. `SIGKILL` ends it there.
+- One that wakes a thread may write its memory (a sleep's time left, a
+  wait's `siginfo`): it is kept (`signals::KEPT`), and the cell runs
+  next. Kept notices are posted, before any newer one, where a parked
+  cell gets its tables back for real: `run_slice` and `Host::take`
+  (outside the scheduler's lock, as posting takes `SHARING`), which
+  `unpark`'s `#[must_use]` answer (`Unparked::Kept`) makes them do; the
+  two looks at a cell's memory under that lock (tests and benchmarks)
+  leave such a cell parked. A suspend goes through `Host::take`.
+- The kept table is a `Notices`, as the senders' table is, with its
+  bounds: standard signals kept for the same target and thread merge, at
+  most `DIRECTED_MAX` naming a thread or real-time per target and
+  `DOMAIN_NOTICES_MAX` per sending domain, and `push` reserves its room
+  first. Past a bound, or with no room in the heap, the notice is
+  dropped and counted (`KEPT_DROPPED`), as a full senders' table refuses
+  with `EAGAIN`. Kept notices are taken out one at a time to be posted,
+  so nothing is allocated while memory is short.
+- A cell's kept notices leave the table only where it gets its tables
+  back (posted) or where it ends (`sched::end`, dropped): a notice is kept
+  while its cell is in hand, so it is in the table before the cell can
+  run or end, and no sweep looks at the table while a CPU holds the
+  cell.
+- Ordinary slices pay nothing: the kept table is looked at only where a
+  parked cell gets its tables back.
+
 ## D5. Later steps (not in this change)
 
 1. **Compress parked private pages** (zero runs, then a fast LZ). This
@@ -292,18 +332,27 @@ just before had grown what is set aside past the room the report left
 - `memory::OUT` counts the frames out with the device. It changes under
   the frames lock, in the same step as the blocks leave or come back,
   and when a report gives up on the device (those blocks never return).
-- A check that refuses a single frame or room (`alloc_for_cell`,
-  `alloc_set_aside`, `alloc_kept`, `cells_may_take`) reads `OUT` under
-  the same lock. If any frames were out, it waits outside the lock
-  until they are back, then checks once more. The wait is bounded by
-  the report's own `WAIT_NS` (1 s) or 2^28 looks, and refuses as before
-  when that runs out. A 2 MiB request is refused at once: its caller
-  falls back to 4 KiB pages.
+- `memory::ROUNDS` counts the rounds of a report that ended, raised
+  under the frames lock with a round's blocks given back or given up.
+- The last try of a single frame or of room, after the images kept
+  loaded were dropped and closing sockets gave way
+  (`KernelFrames::alloc`, the last try of `KernelFrames::alloc_set_aside`,
+  `KeptFrames::alloc`, `cell::cells_may_take`), goes through
+  `memory::after_report`. It reads `OUT` and `ROUNDS` under the frames
+  lock and tries again. While it is refused with frames out, it waits
+  outside the lock for the next round to end and tries again. A report
+  gives blocks back in rounds, and may take the next round's at once:
+  a waiter that waited for every frame to be back could miss every zero
+  and wait for the whole report. The wait is bounded by the report's own
+  `WAIT_NS` (1 s) or 2^28 looks, then a last try. A 2 MiB request is
+  refused at once: its caller falls back to 4 KiB pages.
 - The wait ends: the reporting CPU holds no lock a waiter holds, and
   allocates nothing until the blocks are back. A CPU never waits for
   its own report.
-- Cost: the check is on the refusal path only, so allocations that fit
-  read nothing more.
+- Cost: none where an allocation fits. The four checks in `memory` are
+  as before, and only a refusal reaches the cold `after_report` (the
+  `-icount` gate caught about 16 instructions per frame taken in a first
+  version that read `OUT` in the checks).
 
 **Placement (hardware boundary).**
 - `rhizo-virtio`: the device, with its feature negotiation and its
