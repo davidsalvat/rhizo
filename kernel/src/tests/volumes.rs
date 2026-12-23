@@ -310,20 +310,35 @@ fn volume_larger_than_the_quota() {
 
 /// A cell kept off the boot CPU, which has nothing else to do than wait for
 /// what the cell asks the disk: a wake-up lost costs seconds each time.
+/// First alone, when the run must not end while the disk works for it, then
+/// beside a cell that never stops on another CPU, when nothing but the
+/// request itself wakes the boot CPU.
 fn volume_wakes_an_idle_boot_cpu() {
     have(b"small", SMALL);
     let before = memory::RESERVE.frames();
     let mut host = Host::new();
-    let cell = spawn(&mut host, "volume", &[b"rounds", b"200"]);
     let cpus = crate::smp::count();
-    if cpus > 2 {
-        host.reparent_on(cell, HOST, 1 << (cpus - 1), Actor::Host)
-            .expect("placed");
+    let alone_on = |host: &mut Host, cell, cpu: usize| {
+        if cpus > 3 {
+            host.reparent_on(cell, HOST, 1 << cpu, Actor::Host)
+                .expect("placed");
+        }
+    };
+    for beside in [false, true] {
+        let spin = beside.then(|| spawn(&mut host, "spin", &[]));
+        if let Some(spin) = spin {
+            alone_on(&mut host, spin, 2);
+        }
+        let cell = spawn(&mut host, "volume", &[b"rounds", b"200"]);
+        alone_on(&mut host, cell, 3);
+        grant(&mut host, b"small", cell, true).expect("granted");
+        host.run_until(crate::cell::now_ns() + 20_000_000_000, |h| {
+            h.finished(cell).is_some()
+        });
+        let says = "going\nrounds ok\n".into();
+        assert_eq!(ended(&host, cell), (Ending::Exit(0), says));
+        assert!(spin.is_none_or(|id| host.kill(id)));
     }
-    grant(&mut host, b"small", cell, true).expect("granted");
-    host.run_until(crate::cell::now_ns() + 20_000_000_000, |_| false);
-    let says = "going\nrounds ok\n".into();
-    assert_eq!(ended(&host, cell), (Ending::Exit(0), says));
     detached(&mut host, before);
 }
 

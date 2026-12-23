@@ -1108,6 +1108,31 @@ fn a_volume_finishes_with_a_commit_only_if_it_changed() {
     assert_eq!(names(&m.disk, &entry), ["/v/d"]);
 }
 
+/// What the kernel does with a cell's files besides calls: the copy a child
+/// starts with, and views of them for other cells.
+#[test]
+fn a_volume_stays_out_of_copies_of_a_cells_files() {
+    let (disk, entry) = made(SMALL);
+    let mut m = Machine::new(disk, &entry);
+    let fd = m.open("/v/f", CREATE).unwrap();
+    m.write(fd, 0, b"data").unwrap();
+    m.fs.put_file(b"/own", b"x").unwrap();
+    let mut bytes = Vec::new();
+    m.fs.encode(&mut bytes);
+    let mut copy = Fs::decode(&bytes).unwrap();
+    copy.forget_detached();
+    assert!(!copy.on_disk());
+    assert_eq!(copy.read(fd, &mut [0; 4], None), Err(Error::Io));
+    assert_eq!(copy.stat(None, b"/v/f").err(), Some(Error::NotFound));
+    assert!(copy.stat(None, b"/own").is_ok());
+
+    let invalid = Some(Error::Invalid);
+    assert_eq!(m.fs.snapshot(b"/v").err(), invalid);
+    let lock = |t| -> Box<dyn Lock> { Box::new(Alone(Mutex::new(t))) };
+    assert!(m.fs.share(b"/v", lock).is_err());
+    assert_eq!(m.dump()["/v/f"].as_deref(), Some(&b"data"[..]));
+}
+
 #[test]
 fn calls_that_wait_together_share_a_commit() {
     let (disk, entry) = made(SMALL);
