@@ -365,3 +365,201 @@ reserved roots and the cursor of `least_urgent`; items 1 to 3 and 5 go
 first, each in its own PR. `density.oom_parked_cells` reports whether its
 fill ended on memory or on this bound (D7, task 3.1); a fill that ends
 on the bound has missed the target.
+
+## D10. A bounded exposure check (D9's follow-up of item 2)
+
+**Why.** The exposure check (requirement "Exposure ceilings" of
+`cell-hierarchy`) runs on every grant, transfer, accepted channel, child,
+move, promotion and narrowing once any handle exists. After #387 it walks
+in time proportional to what it reaches. That is still too much: one
+check of one cell holds the tree lock, so every domain waits for it.
+Measured on the host (release, `rhizo-cap` alone; in the VM it is
+slower):
+
+| One check | 1,000 cells | 10,000 | 65,281 | 261,120 |
+|---|---|---|---|---|
+| (1) Any domain with one handle: move or narrowing of a connected cell (the first, undirected walk) | 1.7 ms | ~17 ms | 90 to 124 ms | ~0.45 s if handles join domains |
+| (A) A ring of channels among N children with ceiling `none` under a parent with `full`: any grant, channel end, child or narrowing in it | 1.5 to 1.8 s | ~150 s | ~1.7 h | ~28 h |
+| (B) A distinct egress list per cell, one handle anywhere in the domain | 12.6 ms | ~0.4 s | 42 s | ~11 min |
+
+Figures marked "~" are extrapolated from the measured growth: N^2.2 for
+(A) from 100 to 1,000 cells, N^2 for (B) from 1,000 to 65,000.
+
+Any cell with a descendant budget can build (A) or (B). (B) even looks
+harmless. Many holders of one endpoint (holders of an object are not
+bounded) make one more case: each visit enumerates all of them.
+
+There are three causes:
+- the undirected first walk covers the whole domain;
+- every cell whose ceiling does not hold every policy of its component
+  walks on its own;
+- the policies are deduplicated by comparing each with every other.
+
+The target is no check over 10 ms in the VM, whatever a cell builds.
+The decisions below are the coordinator's.
+
+**Notation.** A walker `w` reaches the cells of the directed walk from `w`
+that never enters an ancestor of `w`, along today's edges (`Flows::next`).
+The check holds when, for every walker `w` and every cell `r` it reaches,
+`egress(r)` is within `ceiling(w)`. A *handle end* is a cell that holds a
+grant, or is the object of a grant on a cell. `S(x)` is the subtree of
+`x`, `x` included. The tree keeps two invariants: `egress(c)` is within
+`egress(parent(c))`, and `egress(c)` is within `ceiling(c)`.
+
+### P1. Walk only where handles are (needed)
+
+**Lemma 1.** A cell `w` with no handle end in `S(w)` passes on its own.
+
+Its only edges are to its parent, an ancestor the walk does not enter,
+and to its children. Their edges are the same, so it reaches only
+`S(w)`. Every `r` in `S(w)` has `egress(r)` within `egress(w)` (first
+invariant, by induction), which is within `ceiling(w)` (second
+invariant).
+
+**Lemma 2.** A walk that reaches `p` need not enter a child `c` of `p` with
+no handle end in `S(c)`.
+
+Inside `S(c)` the only edges are tree edges, so the only way out is
+through `p`, already reached. Every cell of `S(c)` has an egress within
+`egress(c)`, which is within `egress(p)`. `egress(p)` is checked when `p`
+is reached, and `within` is transitive (rule containment; `none` and
+`full` are its ends). So entering `S(c)` can neither fail the check nor
+reach anything new.
+
+The same holds for the undirected first walk. A skipped cell's policy is
+within its parent's, so the parent's stands for it in the set of
+policies that decides who needs a walk of its own.
+
+**Counter.** Each cell has `ends(x)`: the grants held by a cell of `S(x)`
+plus the grants on a cell of `S(x)`. It is kept by `Grants`, beside its
+indices, in a vector sorted by cell, holding only cells with a non-zero
+count. It is updated along the ancestors (at most `DEPTH_MAX`) on grant,
+transfer, revocation and end. A move or promotion moves `ends(top)` from
+the old ancestors to the new ones. The `Change` of C1 carries the old
+parent for this.
+
+It is derived state, rebuilt from the grants and the tree on restore,
+never put into a snapshot. Its room is reserved with the grant's own, so
+updating it cannot fail. Walks then enter a child only if `ends` is
+non-zero there.
+
+The cost of one check becomes O(handle ends in the component × depth),
+whatever the domain's size. A domain of 65,281 cells with a few handles:
+microseconds.
+
+**Oracle.** Today's check stays in the tests (`exposed_by_walk`, with
+`reach_sorted`). A property test runs random trees, grants, transfers,
+revocations, ends, moves, promotions and narrowings. After each step it
+compares the bounded check with the oracle on every cell, and the kept
+`ends` with a count made afresh.
+
+### P3. One walk per group of walkers (needed)
+
+**Lemma 3.** Group the walkers that need a walk by `(parent, ceiling)`.
+One walk from all of a group, entering none of their common ancestors,
+reaches exactly the union of what each reaches. The group passes if and
+only if each of its walkers passes.
+
+Siblings have the same ancestors, so each walk excludes the same cells,
+and a walk from several sources with one excluded set reaches the union
+of the single walks. All of the group share one ceiling. So a cell of the
+union outside that ceiling is reached by some member, which fails on its
+own, and the converse is immediate.
+
+So the check is exact with one walk per group, and needs no fallback.
+The number of groups is the number of distinct `(parent, ceiling)` pairs
+among the walkers, and an adversary can make that grow. P2 bounds it.
+
+### P4. Policies sorted by content (needed)
+
+The set of policies of a component is collected, sorted by content (an
+order on `Egress`: kind, then its rules, which are kept sorted) and
+deduplicated, in O(n log n) comparisons. Two equal lists may sit in
+different `Arc`s. A group's ceiling is compared with the set's maximal
+elements only. Every comparison counts as work under P2.
+
+### P2. A bound on the work of one check (needed)
+
+**Work.** It counts every lookup of a node, step to a sibling, grant
+record looked at (held or on, each holder of an endpoint included), mark
+set and comparison of policies or rules.
+
+A check whose work passes `CHECK_WORK_MAX` stops and is refused with
+`Error::TooComplex`, changing nothing:
+- `EMLINK` to a cell;
+- the control protocol's `Failed` to the host, with the text
+  `exposure check too complex: <units> past <bound>`;
+- audited as a `Tree` denial with that text, which fits the detail of
+  today's records (no new format, no new protocol version).
+
+`CHECK_WORK_MAX` is set from the cost of a unit measured in the VM on the
+slower architecture, so that a full check takes at most 5 ms there: an
+estimated 2^15 units. The PR gives the measured cost and the resulting
+bound.
+
+**What takes authority away is never refused for complexity:**
+- **Revoke, kill and end** run no check today and run none after. They
+  only remove edges, so no exposure can grow.
+- **Lowering an egress with the ceiling unchanged** runs no check. Proof:
+  edges are unchanged, and ceilings are unchanged; the descendants'
+  ceilings are intersected with the top's, which is the same. Egresses
+  only shrink. So every `egress(r)` within `ceiling(w)` that held still
+  holds. Today this path checks; after this change it does not. A parent
+  can always cut a child's network, however tangled the child made its
+  component.
+- **Narrowing a ceiling** does need a check: the cell's own condition
+  tightens. Past the bound it is refused, the closed side: the ceiling
+  stays as it was, and so do the handles, which were admitted against
+  that ceiling. The parent can still lower the egress (no check), revoke,
+  or kill.
+- **A promotion at a parent's end** needs a check. Past the bound the
+  cell ends instead, as it does today when the check refuses.
+
+**Who pays.** A check walks one component: cells joined by tree edges
+and handles. A cell can make its component expensive, and then its
+siblings', parent's and ancestors' operations that touch that component
+are refused. The parent's way out is never refused: it kills the child,
+revokes its handles or lowers its egress.
+
+No cell can do this to another domain on its own:
+- tree edges stay within a domain;
+- handles reach another domain only through a grant the host made (a
+  cell grants only what it holds or derives, and opens a channel only
+  with the message right on the target, a handle);
+- P1 skips every subtree without handle ends, so another domain enters
+  a walk only through a handle the host gave.
+
+**The lock while a cell loops.** The tree lock is a spinlock taken by
+compare-and-swap, so it is not fair. A cell can repeat the most
+expensive admitted check on its kernel endpoint in a loop, on one CPU.
+The PR measures, in the VM with 4 CPUs, how long a cell of another
+domain waits for the lock: median and worst over 10 s.
+
+If another CPU can be shut out, the remedy is to charge each domain the
+work of its checks against a refill by time (passed in, as the core
+needs). Past it, a check waits for the next refill before taking the
+lock, with `EAGAIN` to a cell that asked without blocking. This keeps
+any domain to a set share of the lock's time. The figure comes before
+the remedy.
+
+### Honest shapes against the bound
+
+Estimates from counting units, for N cells with ceiling `none` under a
+parent with network, each with one channel. The PR measures each at
+1,000 cells in a test that must pass.
+
+| Shape | Units, about | N at 2^15 |
+|---|---|---|
+| Hub is the workers' parent | 8N: workers reach only themselves, since the hub is their ancestor | ~4,000 |
+| Hub is the workers' sibling | 11N: one group, which reaches all through the hub | ~3,000 |
+| Pipeline: each worker to the next | 10N | ~3,200 |
+| Tree of managers, depth d, each worker's channel to its manager | (5 + 5d)N: each cell is walked once per manager above it | d = 3: ~1,600; d = 6: ~900 |
+
+A tree of managers six levels deep falls under 1,000 cells. Reported to
+the coordinator before the code; options are P5 (fewer lookups per unit)
+or a higher bound.
+
+### Not changed
+
+Snapshot format, control protocol version, audit record format,
+`bench/baseline.json`.

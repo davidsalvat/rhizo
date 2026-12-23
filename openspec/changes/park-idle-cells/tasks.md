@@ -17,6 +17,7 @@
 
 ## 3. Benchmarks
 
+- [ ] 3.0a A bounded exposure check (D10: P1 to P4): handle-end counts kept by `Grants`, walks skipping subtrees without them, one walk per group of walkers, policies sorted by content, `CHECK_WORK_MAX` with `TooComplex`; checks no longer run on lowering an egress; verify `cargo test -p rhizo-cap` (property: the bounded check equals the oracle on random operations, and the kept counts equal fresh ones; the honest shapes at 1,000 cells admitted; the ring refused), the in-kernel test of a tangle refused while the parent cuts its network and kills it on both architectures, and the lock-wait figure of D10 measured
 - [ ] 3.0 The table of cells at 261,120 (D9), after D9's items 1, 2, 3 and 5 (each its own PR): `CELLS_MAX`, `Tree.nodes` growing by an eighth above 2^16 nodes, reserved roots' running sum, `least_urgent`'s cursor; verify `cargo test -p rhizo-cap`, the in-kernel `copies_leave_the_reserved_cells` on both architectures, and each row of D9's table timed in the VM at the bound (under 10 ms)
 - [ ] 3.1 `cell.parked_bytes`, `cell.unpark_us` and `density.oom_parked_cells` (D7), with their baselines; verify `cargo xtask bench --check` on both architectures meets the targets
 - [ ] 3.2 `density.returned_bytes` and `cell.report_insns` (D8) with their baselines, queued behind the baseline hotspot's holder; verify `cargo xtask bench --check` on both architectures, `density.returned_bytes` at least 90 % of the memory the forks touched with KVM
