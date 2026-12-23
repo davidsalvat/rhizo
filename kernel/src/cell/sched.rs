@@ -79,8 +79,9 @@ pub(super) fn wake_cpus(mask: u32) {
 pub(super) enum Take {
     /// Run this cell, picked at this time.
     Run(Box<Live>, u64),
-    /// Run a thread of this running cell.
-    Join(GangPtr),
+    /// Run a thread of this running cell, nudged or not
+    /// ([`Shared::nudged`]).
+    Join(GangPtr, bool),
     /// Wait for work until this time (or a wake-up, or for ever).
     Wait(Option<u64>),
     /// Cells ended that the boot CPU has not looked at: look first (its
@@ -176,7 +177,8 @@ pub(super) fn take(shared: &Global<Shared>, cpu: usize, oldest: bool) -> Take {
             if s.idle != 0 || s.timer.armed().is_some() {
                 cover(s, cpu);
             }
-            return Take::Join(gang);
+            let nudged = !s.nudged.is_empty() && s.nudged.remove(&gang.1);
+            return Take::Join(gang, nudged);
         }
         // The boot CPU looks at ended cells, and requests on kernel
         // endpoints, before it waits: with nothing to run its wait may last
@@ -518,7 +520,7 @@ pub(super) fn run_cpu(shared: u64) -> u64 {
     loop {
         match take(shared, cpu, false) {
             Take::Run(live, now) => run_slice(shared, cpu, live, now, true),
-            Take::Join(gang) => join_gang(shared, cpu, gang),
+            Take::Join(gang, nudged) => join_gang(shared, cpu, gang, nudged),
             Take::Wait(wake) => wait(wake),
             Take::Done | Take::Look => wait(None),
             Take::Stop => break,
