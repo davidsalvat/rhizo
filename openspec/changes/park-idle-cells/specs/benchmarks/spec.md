@@ -21,8 +21,10 @@
 ### Requirement: Memory returned to the host
 `cargo xtask bench` SHALL report `density.returned_bytes` per VMM that
 offers page reporting: the drop in the VMM process's proportional set
-size once 1,000 idle forks have ended and their frames were reported;
-and `cell.report_insns`, the instructions of one report.
+size from while 1,000 idle forks are live to once they have ended and
+their frames were reported, every free block reported before they were
+forked; and `cell.report_insns`, the instructions a report of 8 blocks
+takes without the device.
 
 #### Scenario: Memory given back
 - **WHEN** the metric is measured with KVM
