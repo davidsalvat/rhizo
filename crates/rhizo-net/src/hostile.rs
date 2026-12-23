@@ -103,6 +103,8 @@ const ALL: [u8; 6] = [0xff; 6];
 const CRAFTED: u16 = 9000;
 const CRAFTED_ISN: u32 = 1000;
 const SECRET: &[u8] = b"A-SECRET";
+/// What cell A sends the peer on its UDP socket, which sends it back.
+const DATAGRAM: &[u8] = b"A-SECRET datagram";
 const LOOPBACK_SECRET: &[u8] = b"LOOPBACK-SECRET";
 
 const SYN: u8 = 0x02;
@@ -311,6 +313,7 @@ enum Seed {
     SynAckOnCrafted,
     DataOnCrafted,
     UdpToOwnSocket,
+    UdpToOtherCellsSocket,
     UdpToClosedPort,
     UdpBroadcast,
     Jumbo,
@@ -325,7 +328,7 @@ enum Seed {
     OtherEthertype,
 }
 
-const SEEDS: [Seed; 21] = [
+const SEEDS: [Seed; 22] = [
     Seed::SynToListener,
     Seed::SynToClosedPort,
     Seed::SynToLoopback,
@@ -335,6 +338,7 @@ const SEEDS: [Seed; 21] = [
     Seed::SynAckOnCrafted,
     Seed::DataOnCrafted,
     Seed::UdpToOwnSocket,
+    Seed::UdpToOtherCellsSocket,
     Seed::UdpToClosedPort,
     Seed::UdpBroadcast,
     Seed::Jumbo,
@@ -405,12 +409,14 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 /// The sockets of the two cells. Cell A (the victim): `a`, a connection to
-/// the peer, and a loopback connection `lc` accepted as `ls` from `la`.
+/// the peer, `au` a UDP socket connected to it, and a loopback connection
+/// `lc` accepted as `ls` from `la`.
 /// Cell B (the attacker's): `b` to its port 80, `c` to [`CRAFTED`], `u` a
 /// UDP socket that sent to it, `l` listening on port 8080.
 #[derive(Debug, Clone, Copy)]
 struct Sockets {
     a: Handle,
+    au: Handle,
     la: Handle,
     lc: Handle,
     ls: Handle,
@@ -421,9 +427,9 @@ struct Sockets {
 }
 
 impl Sockets {
-    fn all(&self) -> [Handle; 8] {
+    fn all(&self) -> [Handle; 9] {
         [
-            self.a, self.la, self.lc, self.ls, self.b, self.c, self.u, self.l,
+            self.a, self.au, self.la, self.lc, self.ls, self.b, self.c, self.u, self.l,
         ]
     }
 }
@@ -441,6 +447,8 @@ struct World {
     /// Bytes cell A sent to the peer and got back.
     sent: Vec<u8>,
     got: Vec<u8>,
+    /// Datagrams cell A got back.
+    echoes: u32,
     talks: u32,
 }
 
@@ -467,6 +475,7 @@ impl World {
             crafted: None,
             sent: Vec::new(),
             got: Vec::new(),
+            echoes: 0,
             talks: 0,
         }
     }
@@ -507,8 +516,12 @@ impl World {
         net.send(lc, b"LOOPBACK-SECRET-1", None).unwrap();
         net.send(ls, b"LOOPBACK-SECRET-2", None).unwrap();
         net.end_call(|| None);
+        let au = net.socket(Family::Inet, Type::Dgram).unwrap();
+        net.connect(au, &Addr::Inet { ip: PEER, port: 53 }).unwrap();
+        net.end_call(|| None);
         let s = Sockets {
             a,
+            au,
             la,
             lc,
             ls,
@@ -582,6 +595,15 @@ impl World {
             Ok(_) | Err(Error::Again) => {}
             Err(e) => panic!("cell A's connection failed: {e:?}"),
         }
+        let mut data = Vec::new();
+        while let Ok(r) = net.recv(s.au, usize::MAX, false, &mut |b| {
+            data.extend_from_slice(b);
+            true
+        }) {
+            assert_eq!(r.from, Some(Addr::Inet { ip: PEER, port: 53 }));
+            assert_eq!(core::mem::take(&mut data), DATAGRAM, "not cell A's");
+            self.echoes += 1;
+        }
         for h in [s.b, s.c, s.u] {
             let _ = net.recv(h, usize::MAX, false, &mut |_| true);
         }
@@ -604,6 +626,7 @@ impl World {
             let n = self.net.send(s.a, msg.as_bytes(), None).unwrap();
             self.sent.extend_from_slice(&msg.as_bytes()[..n]);
         }
+        let _ = self.net.send(s.au, DATAGRAM, None);
         for h in [s.b, s.c] {
             let _ = self.net.send(h, b"from cell B", None);
         }
@@ -691,6 +714,7 @@ impl World {
                 17,
                 &udp(53, self.port(s.u), &bytes(n, (n % 1500) as usize)),
             ),
+            Seed::UdpToOtherCellsSocket => ip(ME, 17, &udp(53, self.port(s.au), &data)),
             Seed::UdpToClosedPort => ip(ME, 17, &udp(53, n as u16, &data)),
             Seed::UdpBroadcast => eth(
                 ALL,
@@ -845,7 +869,7 @@ fn hostile_frames(steps: &[Step]) {
     let a_local = w.net.local_addr(s.a).unwrap();
     for step in steps {
         w.play(step, &s);
-        assert_eq!(w.net.open(), 8, "no socket opened or lost");
+        assert_eq!(w.net.open(), 9, "no socket opened or lost");
     }
     // Cell A's connection still works: everything it sent comes back.
     w.talk(&s);
@@ -860,6 +884,12 @@ fn hostile_frames(steps: &[Step]) {
         String::from_utf8_lossy(&w.sent)
     );
     assert!(!w.sent.is_empty());
+    // Its UDP socket too, whatever filled its queue before.
+    w.run(50, 1, &s);
+    w.echoes = 0;
+    w.talk(&s);
+    w.run(50, 1, &s);
+    assert_eq!(w.echoes, 1);
     assert_eq!(w.net.poll(s.a) & (events::ERR | events::HUP), 0);
     assert_eq!(w.net.local_addr(s.a).unwrap(), a_local);
     assert_eq!(w.net.peer_addr(s.a), Ok(Addr::Inet { ip: PEER, port: 80 }));
@@ -876,6 +906,80 @@ fn xid(sent: &std::collections::VecDeque<Vec<u8>>, last: [u8; 4]) -> [u8; 4] {
         .rev()
         .find(|f| f.len() >= 50 && f[12..14] == [8, 0] && f[23] == 17 && f[36..38] == [0, 67])
         .map_or(last, |f| f[46..50].try_into().unwrap())
+}
+
+/// A card on DHCP with a connection to the peer's port 80: its SYN is
+/// answered, and ARP, as every host does; nothing else is.
+struct Leased {
+    link: QueueLink,
+    net: Net,
+    now: u64,
+    xid: [u8; 4],
+    /// The connection, made anew when it ended.
+    h: Handle,
+}
+
+impl Leased {
+    fn new() -> Self {
+        let mut link = QueueLink {
+            mac: NET_MAC,
+            ..QueueLink::default()
+        };
+        let mut net = Net::new();
+        net.attach(&mut link, WireConfig::Dhcp, 0, 3);
+        let h = net.socket(Family::Inet, Type::Stream).unwrap();
+        let mut w = Self {
+            link,
+            net,
+            now: 0,
+            xid: [0; 4],
+            h,
+        };
+        w.run(1);
+        w
+    }
+
+    /// Runs for `tens` of 10 ms. What the card sends by TCP comes from its
+    /// address, but for the reset that ends a connection from another.
+    fn run(&mut self, tens: u16) {
+        for _ in 0..tens {
+            self.now += 10 * MS;
+            self.net.poll_wire(&mut self.link, self.now);
+            self.xid = xid(&self.link.sent, self.xid);
+            for f in core::mem::take(&mut self.link.sent) {
+                if f[12..14] == [8, 6] && f[20..22] == [0, 1] {
+                    let (from, to) = (f[28..32].try_into(), f[38..42].try_into());
+                    let answer = arp(2, to.unwrap(), NET_MAC, from.unwrap());
+                    self.link.inbox.push_back(eth(NET_MAC, 0x0806, &answer));
+                }
+                if let Some((port, 80, seq, SYN)) = tcp_of(&f) {
+                    let ack = tcp_segment((80, port), 1, seq + 1, SYN | ACK, &[], &[]);
+                    let to = f[26..30].try_into().unwrap();
+                    let mut f = eth(NET_MAC, 0x0800, &ipv4(PEER, to, 6, 0, &[], &ack));
+                    fix_checksums(&mut f);
+                    self.link.inbox.push_back(f);
+                }
+                let ends = tcp_of(&f).is_none_or(|t| t.3 & 0x04 != 0);
+                if let (false, Some(ip)) = (ends, self.net.wire_addr()) {
+                    assert_eq!(f[26..30], ip, "sent from an address it lost");
+                }
+            }
+        }
+    }
+
+    fn reply(&mut self, kind: u8, ip: [u8; 4], lease: u32) {
+        let mut f = dhcp(kind, self.xid, ip, lease);
+        fix_checksums(&mut f);
+        self.link.inbox.push_back(f);
+        self.run(1);
+    }
+
+    /// Connects, or says how the connection stands.
+    fn connect(&mut self) -> Result<()> {
+        let done = self.net.connect(self.h, &Addr::Inet { ip: PEER, port: 80 });
+        self.net.end_call(|| None);
+        done
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -973,6 +1077,65 @@ proptest! {
     ) {
         hostile_dhcp(&steps);
     }
+
+    /// Whatever leases come and go, no connection goes on from an address
+    /// the card lost to another ([`Leased::run`] checks it).
+    #[test]
+    fn connections_leave_from_the_address_of_now(
+        leases in prop::collection::vec((2u8..6, 1u32..30, 0u16..1500, any::<bool>()), 1..12),
+    ) {
+        let mut w = Leased::new();
+        for (host, lease, tens, nak) in leases {
+            if nak {
+                w.reply(6, PEER, 0);
+                w.run(1);
+            }
+            for kind in [2, 5] {
+                w.reply(kind, [10, 0, 0, host], lease);
+            }
+            if w.net.wire_addr().is_some() && w.connect() == Err(Error::ConnReset) {
+                w.net.release(w.h);
+                w.h = w.net.socket(Family::Inet, Type::Stream).unwrap();
+                let _ = w.connect();
+            }
+            w.run(tens);
+        }
+    }
+}
+
+/// Spec `networking`, "Connections end with their address": when the card's
+/// address goes, a cell waiting on a connection made from it is woken and
+/// told at once; a lease renewed disturbs none.
+#[test]
+fn a_lost_address_resets_its_connections() {
+    let (a, b) = ([10, 0, 0, 9], [10, 0, 0, 10]);
+    for (kind, ip, now) in [(5, b, Some(b)), (6, a, None)] {
+        let mut w = Leased::new();
+        w.reply(2, a, 4);
+        w.reply(5, a, 4);
+        assert_eq!(w.net.wire_addr(), Some(a));
+        assert_eq!(w.connect(), Err(Error::InProgress));
+        w.run(100);
+        assert_eq!(w.connect(), Ok(()));
+        let waits = |net: &mut Net, h| {
+            let got = net.recv(h, 9, false, &mut |_| true).map(|r| r.len);
+            net.end_call(|| Some(7));
+            got
+        };
+        assert_eq!(waits(&mut w.net, w.h), Err(Error::Again));
+        // Renewed at half the lease, the same.
+        w.run(150);
+        w.reply(5, a, 4);
+        w.net.drain_woken(|_| {});
+        assert_eq!(waits(&mut w.net, w.h), Err(Error::Again));
+        w.run(250);
+        w.reply(kind, ip, 4);
+        assert_eq!(w.net.wire_addr(), now);
+        let mut woken = Vec::new();
+        w.net.drain_woken(|k| woken.push(k));
+        assert!(woken.contains(&7), "told of {now:?}");
+        assert_eq!(waits(&mut w.net, w.h), Err(Error::ConnReset));
+    }
 }
 
 #[test]
@@ -1025,10 +1188,12 @@ fn seeds_reach_what_they_aim_at() {
         "an ARP reply"
     );
     answer(Seed::UdpToOwnSocket, 5);
+    answer(Seed::UdpToOtherCellsSocket, 5);
     answer(Seed::SynAckOnCrafted, 0);
     answer(Seed::DataOnCrafted, 50);
     let len = |net: &mut Net, h| net.recv(h, 100, false, &mut |_| true).map(|r| r.len);
     assert_eq!(len(&mut w.net, s.u), Ok(5), "a datagram");
+    assert_eq!(len(&mut w.net, s.au), Err(Error::Again), "a stranger's");
     let crafted = Addr::Inet {
         ip: EVIL,
         port: CRAFTED,
