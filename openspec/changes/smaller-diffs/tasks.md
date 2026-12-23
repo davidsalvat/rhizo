@@ -19,3 +19,7 @@
 - [ ] 2.2 `rhizo-mm`: the split of a clean 2 MiB page on its first write, the table frame charged to the cell, and the bound (D1); verify `cargo test -p rhizo-mm`
 - [ ] 2.3 Two threads writing the same clean 2 MiB page, and the one-byte scenario, in the `snapshots` area; verify them on both architectures
 - [ ] 2.4 `cell.save_diff_bytes` re-baselined; `cell.track_fault_insns`, `cell.cow_fault_insns`, `cell.suspend_insns`, `cell.resume_insns` and `cell.crowded_*` within their thresholds; verify `cargo xtask bench --icount-only --check` on both architectures
+- [ ] 2.5 The coordinator's decision recorded: dense writers joined at the tracked save, not counted on faults (D1, "Dense writers: joined at the save"); the fault-path count and `join` removed
+- [ ] 2.6 `rhizo-snapshot`: the run rule in `export_tracked` and the joined restore in `restore_page`, eager and lazy; verify `cargo test -p rhizo-snapshot`
+- [ ] 2.7 The dense and one-word-per-save scenarios in the `snapshots` area; verify them on both architectures
+- [ ] 2.8 `cell.track_fault_insns` at main's count (334 x86_64, 276 AArch64), `cell.cow_fault_insns` and `cell.fork_insns` too; `cell.suspend_insns`, `cell.save_diff_us` and `cell.save_diff_bytes` before and after, and the dense writer's pause
