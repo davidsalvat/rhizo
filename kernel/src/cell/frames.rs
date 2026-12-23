@@ -2,6 +2,7 @@
 //! counts for frames that forks share, charged to a cell's quota.
 
 use super::*;
+use rhizo_mm::counts::{Bits, count_down, count_up};
 
 /// The kernel's frame allocator, as cells see it.
 #[derive(Debug)]
@@ -33,38 +34,10 @@ pub(super) struct Refs {
 
 /// 4 KiB frames in a 2 MiB page.
 const LARGE_FRAMES: usize = (LARGE_PAGE_SIZE / FRAME_SIZE) as usize;
-/// One bit for each of at most that many frames in a row.
-type Bits = [u64; LARGE_FRAMES / 64];
 
 // Every cell may hold a frame through its page tables and its snapshot, and
 // the kernel's caches hold it too.
 const _: () = assert!(rhizo_cap::limits::CELLS_MAX < u32::MAX / 4);
-
-/// Drops one reference to each frame of `counts`. Returns those that had no
-/// other, a bit each. Neighbours nearly always have the same count, so they
-/// go eight at a time.
-#[inline(always)]
-fn count_down(counts: &mut [u32]) -> Bits {
-    let mut last = Bits::default();
-    for (i, eight) in counts.chunks_mut(8).enumerate() {
-        let all = eight[0];
-        let mut gone = 0;
-        if eight.iter().fold(0, |odd, extra| odd | (extra ^ all)) == 0 {
-            if all == 0 {
-                gone = (1 << eight.len()) - 1;
-            } else {
-                eight.fill(all - 1);
-            }
-        } else {
-            for (i, extra) in eight.iter_mut().enumerate() {
-                gone |= u64::from(*extra == 0) << i;
-                *extra = extra.saturating_sub(1);
-            }
-        }
-        last[i / 8] |= gone << (i % 8 * 8);
-    }
-    last
-}
 
 /// The number of the 2 MiB page holding `phys` (see [`Refs::split`]).
 fn block(phys: u64) -> usize {
@@ -72,27 +45,36 @@ fn block(phys: u64) -> usize {
 }
 
 impl Refs {
-    /// The references to the page at `phys` as a whole, if it is counted
-    /// so (see [`split`](Self::split)).
-    #[inline(always)]
-    fn wholes(&mut self, phys: u64, size: PageSize) -> Option<&mut u32> {
-        if size == PageSize::Small {
-            return None;
-        }
+    /// The references to the 2 MiB page at `phys` as a whole, if it is
+    /// counted so (see [`split`](Self::split)).
+    fn wholes(&mut self, phys: u64) -> Option<&mut u32> {
         self.split.get_mut(block(phys)).filter(|n| **n > 0)
     }
 
     /// One more reference to the page at `phys`, if its count can take it.
     #[inline(always)]
     fn try_share(&mut self, phys: u64, size: PageSize) -> bool {
-        if let Some(n) = self.wholes(phys, size) {
+        if size == PageSize::Small
+            && let Some(n) = self.extra.get_mut((phys / FRAME_SIZE) as usize)
+        {
             return n.checked_add(1).map(|m| *n = m).is_some();
         }
+        self.try_share_rare(phys, size)
+    }
+
+    /// [`try_share`](Self::try_share) of a larger page, or of a frame that
+    /// has no count yet.
+    #[cold]
+    #[inline(never)]
+    fn try_share_rare(&mut self, phys: u64, size: PageSize) -> bool {
         let index = (phys / FRAME_SIZE) as usize;
         if self.extra.len() <= index {
             self.extra.resize(index + 1, 0);
         }
-        let n = &mut self.extra[index];
+        let n = match self.split.get_mut(block(phys)) {
+            Some(n) if size != PageSize::Small && *n > 0 => n,
+            _ => &mut self.extra[index],
+        };
         n.checked_add(1).map(|m| *n = m).is_some()
     }
 
@@ -138,11 +120,21 @@ impl Refs {
         (last, kept)
     }
 
-    /// Drops the last reference to the page at `phys` as a whole: one from
-    /// each of its frames. Returns those that had no other, a bit each.
+    /// Drops one reference to the page at `phys` as a whole; the last is
+    /// one of each of its frames. Returns those that had no other, a bit
+    /// each.
     #[cold]
     #[inline(never)]
     fn drop_whole(&mut self, phys: u64) -> Bits {
+        self.dropped += LARGE_FRAMES as u64;
+        match self.wholes(phys) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                return Bits::default();
+            }
+            Some(n) => *n = 0,
+            None => {}
+        }
         count_down(self.parts(phys))
     }
 
@@ -150,13 +142,19 @@ impl Refs {
     /// its frames has.
     #[inline(always)]
     pub(super) fn is_shared(&mut self, phys: u64, size: PageSize) -> bool {
-        match self.wholes(phys, size) {
-            Some(1) => {}
-            Some(_) => return true,
-            None => {
-                let extra = self.extra.get((phys / FRAME_SIZE) as usize);
-                return extra.is_some_and(|&e| e > 0);
-            }
+        if size != PageSize::Small && self.wholes(phys).is_some() {
+            return self.is_split_shared(phys);
+        }
+        let extra = self.extra.get((phys / FRAME_SIZE) as usize);
+        extra.is_some_and(|&e| e > 0)
+    }
+
+    /// [`is_shared`](Self::is_shared) of a 2 MiB page counted as a whole.
+    #[cold]
+    #[inline(never)]
+    fn is_split_shared(&mut self, phys: u64) -> bool {
+        if self.wholes(phys).is_some_and(|n| *n > 1) {
+            return true;
         }
         if self.parts(phys).iter().any(|&e| e > 0) {
             return true;
@@ -313,7 +311,7 @@ impl Frames for KernelFrames {
                 1 => 0,
                 // Never too many: each one is in a page table of its own.
                 _ => {
-                    parts.iter_mut().for_each(|extra| *extra += 1);
+                    count_up(parts);
                     wholes - 1
                 }
             };
@@ -333,15 +331,10 @@ fn drop_ref(phys: u64, size: PageSize) -> bool {
     // keeps inlined here (where `free` drops the credit unread).
     let mut s = SHARED.lock();
     let frames = (size.bytes() / FRAME_SIZE) as usize;
-    if let Some(n) = s.wholes(phys, size) {
-        *n -= 1;
-        let none_left = *n == 0;
-        s.dropped += frames as u64;
-        if none_left {
-            let last = s.drop_whole(phys);
-            drop(s);
-            free_parts(phys, last);
-        }
+    if size != PageSize::Small && s.wholes(phys).is_some() {
+        let last = s.drop_whole(phys);
+        drop(s);
+        free_parts(phys, last);
         return true;
     }
     let (shared, credit) = match s.extra.get_mut(index) {

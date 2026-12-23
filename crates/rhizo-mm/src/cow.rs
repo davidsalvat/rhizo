@@ -698,26 +698,47 @@ fn drop_below<F: EntryFormat>(
     }
 }
 
+/// How many entries of the last-level `table` from the valid one at `i` on
+/// map pages that follow each other in memory, with the same flags.
+fn run_from(mem: &impl PhysicalMemory, table: u64, i: u64) -> u64 {
+    let first = mem.read_u64(table + i * 8);
+    let odd = |n| mem.read_u64(table + (i + n) * 8) ^ (first + n * FRAME_SIZE);
+    let mut n = 1;
+    while i + n + 4 <= ENTRIES && odd(n) | odd(n + 1) | odd(n + 2) | odd(n + 3) == 0 {
+        n += 4;
+    }
+    while i + n < ENTRIES && odd(n) == 0 {
+        n += 1;
+    }
+    n
+}
+
 /// Drops the references of the last-level `table`, pages that follow each
 /// other in memory together.
 fn drop_pages<F: EntryFormat>(mem: &impl PhysicalMemory, frames: &mut impl Frames, table: u64) {
     let (mut first, mut count) = (0, 0);
-    // Most entries are empty: four at a time.
-    for at in (table..table + FRAME_SIZE).step_by(32) {
-        let four = [0, 8, 16, 24].map(|off| mem.read_u64(at + off));
-        if four[0] | four[1] | four[2] | four[3] == 0 {
+    let mut i = 0;
+    while i < ENTRIES {
+        let entry = mem.read_u64(table + i * 8);
+        if !F::is_valid(entry) {
+            i += 1;
+            // Most entries are empty: four at a time.
+            let four = |i: u64| (i..i + 4).fold(0, |any, i| any | mem.read_u64(table + i * 8));
+            while i + 4 <= ENTRIES && four(i) == 0 {
+                i += 4;
+            }
             continue;
         }
-        for entry in four.into_iter().filter(|&e| F::is_valid(e)) {
-            let page = F::address(entry);
-            if page != first + count * FRAME_SIZE {
-                if count > 0 {
-                    frames.free_run(first, count);
-                }
-                (first, count) = (page, 0);
+        let page = F::address(entry);
+        if page != first + count * FRAME_SIZE {
+            if count > 0 {
+                frames.free_run(first, count);
             }
-            count += 1;
+            (first, count) = (page, 0);
         }
+        let run = run_from(mem, table, i);
+        count += run;
+        i += run;
     }
     if count > 0 {
         frames.free_run(first, count);
@@ -951,7 +972,8 @@ fn promote<F: EntryFormat>(
     // other in memory, as the parts still shared do; a page found mixed
     // gives its copy back.
     let (mut from, mut at, mut len) = (0, 0, 0);
-    for i in 0..ENTRIES {
+    let mut i = 0;
+    while i < ENTRIES {
         let e = mem.read_u64(table + i * 8);
         let frame = F::address(e);
         if F::with_address(e, 0) != F::with_address(last, 0) {
@@ -962,14 +984,16 @@ fn promote<F: EntryFormat>(
             }
             last = e;
         }
+        let run = run_from(mem, table, i);
         if len > 0 && frame == from + len {
-            len += FRAME_SIZE;
-            continue;
+            len += run * FRAME_SIZE;
+        } else {
+            if len > 0 {
+                mem.copy(from, page + at, len);
+            }
+            (from, at, len) = (frame, i * FRAME_SIZE, run * FRAME_SIZE);
         }
-        if len > 0 {
-            mem.copy(from, page + at, len);
-        }
-        (from, at, len) = (frame, i * FRAME_SIZE, FRAME_SIZE);
+        i += run;
     }
     mem.copy(from, page + at, len);
     drop_pages::<F>(mem, frames, table);
