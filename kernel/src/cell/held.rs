@@ -520,13 +520,36 @@ impl Host {
     /// member placed under its parent, within its policies and budget; the
     /// channels between members are made again with their messages, each
     /// endpoint granted by the host to the member that held it with the
-    /// rights and label recorded. All members or none; returns their
-    /// identifiers in the bundle's order.
+    /// rights and label recorded, and each volume of `binds` goes to every
+    /// member that recorded its label (as [`resume_bound`] gives it). All
+    /// members or none; returns their identifiers in the bundle's order.
+    ///
+    /// [`resume_bound`]: Self::resume_bound
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
-    pub fn load_bundle(&mut self, bytes: &[u8]) -> Result<Vec<u32>, BundleError> {
+    pub fn load_bundle(
+        &mut self,
+        bytes: &[u8],
+        binds: &mut Binds<'_>,
+    ) -> Result<Vec<u32>, BundleError> {
+        let loaded = self.load_members(bytes, binds);
+        if loaded.is_err() {
+            self.unbind_volumes(binds);
+        }
+        loaded
+    }
+
+    #[cfg_attr(
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
+    )]
+    fn load_members(
+        &mut self,
+        bytes: &[u8],
+        binds: &mut Binds<'_>,
+    ) -> Result<Vec<u32>, BundleError> {
         // Its members are copied out of it, and each one's files once more
         // as they are checked: refused `NoMemory` when that does not fit.
         if !cells_may_take(bundle::decode_room(bytes)) {
@@ -534,6 +557,12 @@ impl Host {
         }
         let mut members = bundle::decode(bytes, user::MACHINE, crate::arch::mem::crc32c)?;
         let refused = BundleError::Bundle(rhizo_snapshot::FormatError::BadTree);
+        if !binds.volumes.is_empty() {
+            let handles: Vec<Handles> = members.iter().map(|m| m.1.handles()).collect();
+            if !Self::volumes_recorded(&handles, binds) {
+                return Err(refused);
+            }
+        }
         let mut lives: Vec<(Option<u32>, Recorded, Box<Live>)> = Vec::new();
         let fail = |host: &mut Self, lives: Vec<(Option<u32>, Recorded, Box<Live>)>| {
             for (_, _, live) in lives.into_iter().rev() {
@@ -561,7 +590,7 @@ impl Host {
             if parent.is_some() {
                 to_place(&mut snapshot);
             }
-            match self.restore(snapshot, Resume::Eager, (true, false), &[], &mut None) {
+            match self.restore(snapshot, Resume::Eager, (true, false), Some(binds)) {
                 Ok(live) => lives.push((parent, kept, live)),
                 Err(_) => return Err(fail(self, lives)),
             }

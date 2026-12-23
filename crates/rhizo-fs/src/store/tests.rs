@@ -1467,7 +1467,7 @@ fn files_open_on_a_volume_come_back_with_it() {
     std::mem::swap(&mut m.fs, &mut other);
 
     assert_eq!(m.fs.kind(f), Err(Error::Io), "no volume yet");
-    m.fs.attach(0, &m.volume).unwrap();
+    m.fs.attach(0, &m.volume, true).unwrap();
     m.fs.forget_detached();
     drop(parked);
     assert_eq!(rest(&mut m, f).unwrap(), b"rest");
@@ -1497,7 +1497,7 @@ fn a_number_used_again_is_not_the_file_that_was_open() {
         m.open(&format!("/v/{i}"), CREATE).unwrap();
     }
     m.fs = Fs::decode(&bytes).unwrap();
-    m.fs.attach(0, &m.volume).unwrap();
+    m.fs.attach(0, &m.volume, true).unwrap();
     assert_eq!(rest(&mut m, f).unwrap(), b"rest");
     assert_eq!(rest(&mut m, gone), Err(Error::Io));
 }
@@ -1516,7 +1516,7 @@ fn files_open_on_a_volume_come_back_from_the_disk() {
     let mut m = Machine::new(m.disk, &entry);
     m.fs = Fs::decode(&bytes).unwrap();
     let mut without = m.fs.clone();
-    m.fs.attach(0, &m.volume).unwrap();
+    m.fs.attach(0, &m.volume, true).unwrap();
     assert_eq!(rest(&mut m, f).unwrap(), b"rest");
     assert_eq!(rest(&mut m, gone), Err(Error::Io));
     assert_eq!(m.fs.getcwd(), b"/v/d");
@@ -1549,7 +1549,7 @@ fn a_wait_for_a_commit_goes_on_after_a_snapshot() {
     let bytes = encoded(&m.fs);
     m.fs = Fs::decode(&bytes).unwrap();
     assert_eq!(m.fs.sync_again(at), Err(Error::Io), "no volume yet");
-    m.fs.attach(0, &m.volume).unwrap();
+    m.fs.attach(0, &m.volume, true).unwrap();
     let (mount, again) = m.fs.sync_again(at).unwrap();
     assert!(again >= number);
     assert_eq!(m.fs.is_durable(mount, again), Ok(false));
@@ -1572,7 +1572,7 @@ fn a_volume_no_one_attached_stays_recorded() {
     back.keep_detached(&[m.fs.live_mount(&m.volume).unwrap()]);
     m.fs = Fs::decode(&encoded(&back)).unwrap();
     assert_eq!(m.fs.detached(), [(b"/v".to_vec(), true, false)]);
-    m.fs.attach(0, &m.volume).unwrap();
+    m.fs.attach(0, &m.volume, true).unwrap();
     assert_eq!(rest(&mut m, f).unwrap(), b"rest");
 }
 
@@ -1602,7 +1602,7 @@ fn forged_open_files_are_refused_or_closed() {
         let mut b = good.clone();
         b[cwd + 4..cwd + 8].copy_from_slice(&ino.to_le_bytes());
         let mut fs = Fs::decode(&b).unwrap();
-        fs.attach(0, &m.volume).unwrap();
+        fs.attach(0, &m.volume, true).unwrap();
         assert_eq!(fs.getcwd(), b"/v", "no directory there");
     }
 }
@@ -1635,7 +1635,7 @@ fn a_read_only_view_is_not_written_through_a_forged_descriptor() {
     });
     assert!(at.is_some(), "no flags in the encoding");
     let mut fs = Fs::decode(&forged).unwrap();
-    fs.attach(0, &m.volume).unwrap();
+    fs.attach(0, &m.volume, true).unwrap();
     std::mem::swap(&mut m.fs, &mut fs);
     assert_eq!(m.write(r, 0, b"forged"), Err(Error::ReadOnly));
     assert_eq!(m.call(|fs| fs.truncate(r, 0)), Err(Error::ReadOnly));
