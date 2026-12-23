@@ -369,7 +369,7 @@ fn volume_moves_missing_pages_short_of_memory() {
 /// beside a cell that never stops on another CPU, when nothing but the
 /// request itself wakes the boot CPU. That part needs the CPUs: sharing one,
 /// the boot CPU never idles, and each round waits several slices of the
-/// other cell instead (task 3.4 of `add-volumes`).
+/// other cell instead (task 3.4c of `add-volumes`).
 fn volume_wakes_an_idle_boot_cpu() {
     have(b"small", SMALL);
     let before = memory::RESERVE.frames();
