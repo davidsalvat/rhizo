@@ -16,10 +16,10 @@ still map it:
 - **A fifth executable is spawned.** The oldest of the four goes, with no
   shortage at all.
 
-`signals_stay_in_the_domain` failed three times in one day on x86_64 with
-4 CPUs in a way this explains (issue #420): with memory taken away by hand
-it fails the same way, though the failing runs' logs do not show whether an
-executable had been dropped.
+`signals_stay_in_the_domain` failed several times in CI in a way this
+explains (issue #420): with memory taken away by hand it fails the same
+way, though the failing runs' logs do not show whether an executable had
+been dropped. That test has more room since; this is the kernel's part.
 
 ## What Changes
 
