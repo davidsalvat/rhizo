@@ -104,7 +104,8 @@ grows the table for ever, within every limit of its subtree.
 - **Who loses a row. Decided by the coordinator:** past 1,024 rows, the
   domain with the most ended rows forgets the one that ended first. Past
   4 MiB, the domain whose ended rows hold the most output does. A tie goes to
-  the row that ended first. So no domain makes another's exit status and
+  the row that ended first, and past 4 MiB a row without output stays, as
+  forgetting it makes no room. So no domain makes another's exit status and
   unread output disappear while it has more itself. Closing connections
   follow the same rule (`crates/rhizo-net/src/wire.rs`).
 - **The domain of a row** is the host's number of a root, kept in the row
@@ -133,16 +134,22 @@ With it the table holds at most the cells of the tree, the waiting ones and
 
 ## Costs
 
-Counted from the steps, not measured. Only a `load` under a parent pays the
-first three.
+Only a `load` under a parent pays the first two. Measured on the host with
+the code of `rhizo-cap`, in a release build and as the best of 20 runs, with
+the waiting cells spread over many parents:
 
-- The pass over the table: 65,536 rows, about 0.1 ms.
-- Each waiting row: one search for its parent's row and at most 15 more up
-  the tree, each about 16 steps, so 260 steps or 0.3 to 0.8 us.
-  1,000 waiting cells take under 1 ms.
-- The most there can be is about 65,536 waiting rows, at 20 to 50 ms a load.
-  An idle cell's file is 13 KiB, so that many hold over 850 MiB of
-  snapshots, and each was itself moved over TCP. A row with the parent of
-  the row before reuses its walk, so the usual case is one walk.
-- D6: a pass over the ended rows, in the order they ended, for each row
-  forgotten. Nothing while there are fewer than the bound.
+| Where the waiting cells are | 1,000 | 65,000 |
+|---|---|---|
+| Below the parent of the load | 0.08 ms | 12 ms |
+| At the deepest level of another branch of its domain | 0.48 ms | 57 ms |
+| In another domain | 0.02 ms | 4 ms |
+
+- **The pass** also finds each waiting row's parent in the table by binary
+  search, which the figures leave out.
+- **The most there can be** is about 65,536 waiting rows. An idle cell's file
+  is 13 KiB, so that many hold over 850 MiB of snapshots, and each was itself
+  moved over TCP. A row with the parent of the row before reuses its walk:
+  65,000 cells that wait for one parent take 0.16 ms.
+- **D6:** forgetting one row of 1,025 takes 9 to 16 us, whether they are of
+  one domain or of 1,025. When a subtree of 65,536 ends whole, finding the
+  64,512 to forget takes 1.1 ms. Nothing is looked at while no cell ended.
