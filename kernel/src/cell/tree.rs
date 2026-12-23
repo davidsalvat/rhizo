@@ -975,9 +975,10 @@ impl Host {
     /// exclusive CPU set `cpus` (design D17; 0: none), which only the host
     /// gives (control protocol version 5).
     pub fn reparent_on(&mut self, id: u32, to: u32, cpus: u64, by: Actor) -> Result<(), TreeError> {
-        // No identifiers left: those kept are for the ends of cells
-        // (`CELL_IDS`), which a cell moved again and again would use up.
-        if NEXT_ID.load(Ordering::Relaxed) >= CELL_IDS {
+        // A move can take an identifier for a new domain, again and again:
+        // refused where making a cell is.
+        let host = by == Actor::Host;
+        if !ids_below(if host { CELL_IDS } else { ASKED_IDS }) {
             return Err(TreeError::NoMemory);
         }
         let n = self.tree.get().get(id).ok_or(TreeError::NotFound)?;

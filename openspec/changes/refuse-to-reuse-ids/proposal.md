@@ -17,15 +17,19 @@ not followed; this change makes it impossible instead.
 - Past the last identifier the kernel makes no cell: spawning, forking,
   loading and resuming fail as they do without memory. Cells that run are
   not disturbed.
-- The last 65,536 are kept for the new domains of cells promoted when their
-  parent ends, which cannot be refused. Cells are not moved in the tree
-  once only those are left.
+- What a cell asks for stops earlier, at half of them (2^31): children,
+  modules and moves get `ENOMEM`. No cell can leave the operator without
+  identifiers to run or resume others.
+- The last ones, twice the cells there can be (131,072), are kept for the
+  new domains of cells promoted when their parent ends, which cannot be
+  refused. Cells are not moved in the tree once only those are left.
 
-A suspended cell cannot resume in that kernel either. It stays suspended,
-and its snapshot can be loaded in a new one. So a cell that makes children
-without pause can still stop its VM from making more, until it restarts:
-this change turns a possible mix-up between cells into a refusal, and does
-not limit the rate.
+At the very end a suspended cell cannot resume in that kernel either. It
+stays suspended, and its snapshot can be loaded in a new one.
+
+One cell can still use up the cells' half, in about 5 hours, and no other
+cell in that VM makes children until it restarts. This change does not
+limit the rate.
 
 ## Out of scope
 

@@ -73,6 +73,9 @@ impl Host {
         if s.kernel & !asked.rights != 0 {
             return Err(EACCES);
         }
+        if !ids_below(ASKED_IDS) {
+            return Err(ENOMEM);
+        }
         let spec = spec_of(s)?;
         let mut passed = Vec::with_capacity(s.pass.len());
         for p in &s.pass {
