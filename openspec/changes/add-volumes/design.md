@@ -102,9 +102,26 @@ removed volume left there is taken for current.
 **A full log.** When a commit's record has no room left, the whole tree
 as of that commit is its record, in the other log. Then a flush, the
 header slot of generation `g + 1`, a flush. Reads go on meanwhile; calls
-that change the volume wait until the tree was read, some 64 KiB pieces
-for a volume of thousands of files. A tree takes at most half a log, so
-this comes at most once for as many bytes of records as the tree has.
+that change the volume wait until the tree was read. A tree takes at most
+half a log, so this comes at most once for as many bytes of records as the
+tree has. The tree is read a bounded piece at a time, as the disk takes
+it.
+
+Measured with the library alone, in a release build on an x86_64 host
+that other work shared, with a disk in memory that answers at once, so
+without the disk's own time (names of 16 and of 200 bytes):
+
+| Files | Tree to write | CPU time | Longest call | Attach, CPU time |
+|---|---|---|---|---|
+| 8,192 (default) | 0.3 to 1.9 MB | 1 to 5 ms | 0.1 to 4 ms | 10 to 20 ms |
+| 1,048,576 (most) | 42 to 241 MB | 0.2 to 0.35 s | 2 to 3 ms | 0.8 to 1.5 s |
+
+So changes wait for milliseconds with the default and, with the most
+files, for 0.2 s or as long as the disk takes for 241 MB, whichever is
+longer. With the most files three steps are single calls that hold a CPU:
+the check of the tree (50 ms) and its handover (140 to 170 ms) at attach,
+and freeing it at detach (90 to 145 ms). 3.2, which decides where they
+run, either cuts them into pieces or lowers the most files.
 
 The first use of a store whose first four blocks are all zero writes an
 empty table. Anything else that is not a valid table is refused, never
@@ -120,8 +137,9 @@ Alternatives:
   operation could wait on the disk half way, so each would need writing
   again. D5 bounds what names in memory cost.
 - **Writing the tree beside the commits**, from a copy, so that no call
-  waits. Rejected: the copy takes the memory of the names and maps again,
-  set aside for the life of the volume, to save a wait of milliseconds.
+  waits. Rejected: the copy takes the memory of the names and maps again
+  (512 MiB with the most files), set aside for the life of the volume, to
+  save a rare wait.
 - **A file per volume holding a snapshot of its tree** (today's codec).
   Rejected: every `fsync` would write the whole tree.
 
@@ -170,6 +188,9 @@ that arrive meanwhile share the next one.
 3. When all of it is written, one flush. The commit is then durable:
    waiting calls return and the blocks it replaced become free.
 
+At most 8 of a volume's requests are in flight, and while a commit is
+under way at most 4 of them are reads, so readers never hold up a commit.
+
 One flush is enough because of the CRCs. At attach, the last commit of
 the log counts only if its record and all its data match; a commit cut by
 a power loss was never acknowledged. Its data is at most half the cache,
@@ -210,13 +231,26 @@ until it is detached and attached again, or the VM starts again. The other
 volumes go on, unless the device itself is lost. There is no retry: after
 a failed flush nobody knows what is on the disk.
 
-Attaching reads the volume from the disk as after a power loss, so no
-acknowledged commit is missing; the commit that failed counts if all of it
-is there. The kernel does it once none of the volume's requests is in
-flight, so no late write lands in the attached volume. The console and the
-audit log say what failed: the device's status for a request, a short
-read, no answer in 30 s, or a device that broke the protocol. A lost
-device stays lost until the VM starts again.
+In the same VM the volume is attached again as at the last commit whose
+flush succeeded, which the kernel keeps for each failed volume. The commit
+that failed is dropped even if it reads as whole, and reported as a
+dropped last commit is: the host may show blocks from its cache that it
+will never write. For the same reason both headers are written and flushed
+again before the next commit, which takes the dropped one's place in the
+log. If only the header after a change of log is in doubt, the volume is
+as at the commit of either log; neither lacks an acknowledged one. The
+kernel attaches once none of the volume's requests is in flight, so no
+late write lands in the volume.
+
+**A limit.** After a restart of the VM on a host that kept running, the
+kernel no longer knows that a flush failed. If the host still shows blocks
+it dropped, the failed commit looks whole, later commits build on it, and
+a later power loss of the host can find it missing and the volume refused.
+That takes an error of the host's disk first, and then a power loss.
+
+The console and the audit log say what failed: the device's status for a
+request, a short read, no answer in 30 s, or a device that broke the
+protocol. A lost device stays lost until the VM starts again.
 
 **Space.** A volume's size counts, for each file, the blocks up to the
 last one written, holes before it included: that is what its block map
