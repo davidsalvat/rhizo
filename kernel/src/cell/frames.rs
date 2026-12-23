@@ -2,6 +2,8 @@
 //! counts for frames that forks share, charged to a cell's quota.
 
 use super::*;
+use crate::arch::platform;
+use rhizo_mm::MAX_PHYS;
 use rhizo_mm::counts::{Bits, count_down, count_up};
 
 /// The kernel's frame allocator, as cells see it.
@@ -12,9 +14,9 @@ pub struct KernelFrames;
 #[derive(Debug)]
 pub(super) struct Refs {
     /// Extra references per frame (design D1 of `add-fork`): index = frame
-    /// number, value = references beyond the first. Grown on demand, so
-    /// cells that never fork cost nothing. Wide enough for every cell the
-    /// kernel can have (checked below).
+    /// number, value = references beyond the first. Grown on demand, as the
+    /// tables below, in room set aside at boot ([`init_refs`]). Wide enough
+    /// for every cell the kernel can have (checked below).
     extra: Vec<u32>,
     /// One bit per frame the page cache filled or a template's pages took
     /// (design D3 of `count-inherited-memory`), until the frame is freed:
@@ -214,13 +216,18 @@ pub(super) static SHARED: Global<Refs> = Global::new(Refs {
     dropped: 0,
 });
 
-/// Makes the bitmap of kept frames and the counts of split pages at boot:
-/// what they grow to later is the same allocation, so no test sees it
-/// appear as a leak.
+/// Sets aside at boot the room these tables may ever need, 1,058 KiB for
+/// each GiB up to the end of RAM: they grow where nothing can be refused
+/// (a fork halfway through its tables), so they must not need memory then.
+/// What they have not grown to is never written.
 pub(super) fn init_refs() {
+    let mut end = 0;
+    platform::for_each_ram(|_, e| end = end.max(e.min(MAX_PHYS)));
+    let frames = (end / FRAME_SIZE) as usize;
     SHARED.with(|s| {
-        s.kept.reserve(1);
-        s.split.reserve(1);
+        s.extra.reserve_exact(frames);
+        s.kept.reserve_exact(frames.div_ceil(64));
+        s.split.reserve_exact(frames.div_ceil(LARGE_FRAMES));
     });
 }
 
