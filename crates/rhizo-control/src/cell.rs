@@ -67,6 +67,35 @@ pub mod kernel {
 /// ([`CellRequest::Lockfile`], design D5 of `add-cell-modules`).
 pub const LOCKFILE_MAX: usize = 16 << 10;
 
+/// Most bytes of lockfiles one `module requests` reply carries: far below a
+/// frame's, so that the reply always fits one, and holds the longest.
+pub const LOCKFILES_TAKEN: usize = 64 << 10;
+const _: () = assert!(lockfile_row(LOCKFILE_MAX) <= LOCKFILES_TAKEN);
+
+/// The bytes of a reply a lockfile of `len` bytes takes: its number, its
+/// asker and its length come before it.
+const fn lockfile_row(len: usize) -> usize {
+    12 + len
+}
+
+/// How many of the waiting lockfiles, whose lengths are `waiting` from the
+/// oldest, one reply takes: those before the first that does not fit.
+pub fn lockfiles_taken(waiting: impl Iterator<Item = usize>) -> usize {
+    let mut left = LOCKFILES_TAKEN;
+    let fits = |len: &usize| {
+        let rest = left.checked_sub(lockfile_row(*len));
+        left = rest.unwrap_or(left);
+        rest.is_some()
+    };
+    waiting.take_while(fits).count()
+}
+
+/// Whether others may have waited when a reply took lockfiles of these
+/// lengths: not while the longest would still have fitted.
+pub fn lockfiles_left(taken: impl Iterator<Item = usize>) -> bool {
+    taken.map(lockfile_row).sum::<usize>() + lockfile_row(LOCKFILE_MAX) > LOCKFILES_TAKEN
+}
+
 /// Most handles one message carries (the channels' bound, design D10): a
 /// request names a handle by its position among them, below this.
 pub const MESSAGE_HANDLES: u8 = 16;
