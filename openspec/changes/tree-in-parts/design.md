@@ -161,9 +161,8 @@ pick while the walk is open: up to 16 binary searches, about 1 k to
 2 k instructions. A stopped cell pays it once. No byte is added to any
 live or parked cell (`live.rs` is not changed).
 
-**Where stopped cells go (decided by the coordinator).** Each walk has
-a table of its own, reserved at its mark: the *stopped table*. It
-replaces the sleepers' list, which an earlier version of this design
+**Where stopped cells go (decided by the coordinator).** Stopped cells
+go into a *stopped table*, reserved before a mark. It replaces the sleepers' list, which an earlier version of this design
 used. Task 1.0 measured that list on the host, with the real
 `rhizo_sched::Scheduler`: N cells asleep at `u64::MAX`, then
 `remove(key)` for each of them.
@@ -180,24 +179,95 @@ used. Task 1.0 measured that list on the host, with the real
 cells that costs more than the end itself (2.5 µs). The walk cannot
 take cells in the list's order: the tree needs post-order.
 
-**The stopped table.** Two arrays, both reserved at the mark, neither
-ever grown:
+**One table per domain.** A domain with an open walk has one stopped
+table, which every walk in that domain shares. It is made by the domain's
+first walk that marks, and freed when the domain's last walk ends. A
+subtree lies within one domain. So a cell has one table it can be in,
+whatever the walks above or inside it, and the total stays bounded
+however many walks are open (below).
+
+**The table.** Four arrays, reserved together, never grown in place:
 
 - `cells`: `Option<Box<Live>>` by *place*, 8 bytes each, filled from
-  the front. A place is given at the pick, in the order cells stop.
+  the front.
+- `walk`: the number of the walk that stopped the cell at that place, 4
+  bytes each.
 - `index`: `(key, place)` pairs, 8 bytes each, open addressing with
   linear probing. The slots number the first power of two at or above
   twice the room, so the load stays at one half or below.
+- the room, `Domain::members` when the table is made (below).
 
 Every operation is a constant:
 
-- **The pick** gives the cell the next place, writes it there, and
-  puts `(key, place)` in the index.
-- **The walk** takes a cell by key: it probes the index, then calls
-  `take()` on `cells[place]`. Nothing shifts.
+- **The pick** looks the key up in the index.
+  - An unknown key gets the next place: the pick writes `(key, place)`
+    in the index and the cell at that place.
+  - A known key whose place is empty gets that same place back.
+  - In both cases the place's `walk` becomes the innermost open walk
+    above the cell, the first closing top the pick's lookup met.
+  - A known key whose place is full is a `debug_assert` (below).
+- **A walk** takes a cell by key: it probes the index, then calls
+  `take()` on `cells[place]`. Nothing shifts. The index keeps the key,
+  so the key always maps to that place.
 - **A wake** for a stopped cell finds its entry the same way. It is
-  applied there with the closure the scheduler would have used, so it is
+  applied there, with the closure the scheduler would have used, so it is
   not lost when the cell is put back.
+
+**Cells the host borrows (asked by the coordinator).** Some host paths
+borrow a live cell and give it back: input, a revoked handle,
+`rhizo_take`, a view that ends, new limits from above. They do it with
+`with_live`, or with `take_cell` then `requeue`.
+- `take_cell` also looks in the domain's stopped table: when the
+  scheduler does not hold the cell, it takes the cell from its place and
+  says so.
+- `requeue` of a cell taken from a table puts it back at that place,
+  with its `walk` unchanged. It does not go to a run queue.
+- Any other way a stopped cell might reach a run queue ends at the pick,
+  which gives the known key its own place back.
+
+So a cell takes one place in its domain's table, however many times it
+is borrowed. The puts never pass the room. Test:
+`input_to_a_stopped_cell_keeps_its_place`, which writes to a stopped
+cell's input more times than the table has room for.
+
+**Walks inside walks (asked by the coordinator).** A kill inside a
+suspend shares the suspend's table, because both are in the same domain.
+- The kill takes the cells the suspend stopped by key, as it takes its
+  own. "Only this walk takes it out" now reads: only a walk whose
+  subtree holds the cell takes it out.
+- The suspend's cursor moves past the killed subtree (D5). At its end,
+  it puts back only the full places whose `walk` is its own. The places
+  the kill emptied are skipped.
+- No live cell is promoted out of a table. A kill promotes nothing. The
+  only end walk inside a suspend is the one the suspend opens on a dead
+  node it has reached (D2). Everything under that node is already
+  suspended, so none of it is in a table, and a cell promoted there is a
+  suspended root whose snapshot stays in the reply.
+
+Test: `a_kill_inside_a_suspend_whose_cells_all_stopped`. Every cell of
+the killed subtree is stopped by the suspend before the kill opens. The
+kill ends them all, and the suspend's reply lists none of them.
+
+**No tombstones.** A take empties `cells[place]` and leaves the index
+untouched. A key gets its place once, and only the first put of a key
+adds to the index. So the index is never removed from, and its probes
+never lengthen after the puts.
+
+**The room.** It is the domain's members when the table is made. A
+closing subtree gains no cell: children, copies, modules and moves into
+it are refused from the mark on (D1).
+- The domain may still grow outside the closing subtrees. A later walk
+  in that domain whose mark finds more members than room makes a table
+  twice as large before its mark, outside the shared lock. Under the lock
+  it then moves the stopped cells into it: about 10 ns a stopped cell,
+  2.6 ms at 261,120.
+- Rooms double, so that happens once per doubling of the domain.
+
+**Never full at the pick.** Every key has at most one place, and every
+place belongs to a cell of a subtree that was closing when the room was
+counted. So the puts are at most the room. The pick checks it with a
+`debug_assert`. In release, if it ever failed, the cell would run that
+slice and a counter would record it. It never panics.
 
 **Bytes a cell, for each choice:**
 
@@ -205,83 +275,67 @@ Every operation is a constant:
 |---|---|---|
 | sleepers' list (before) | 24 bytes an entry, plus hints of 12 bytes a slot at two to four slots a sleeper: up to 72 | allocates: the hints grow with `vec!` in `number_again` |
 | a plain list by place (below) | 8 | needs the place: ruled out |
-| stopped table | 8 + 16 to 32 = 24 to 40 | allocates nothing |
-| room to put cells back (D4), suspend and end walks only | 24 | |
+| stopped table | 8 + 4 + 16 to 32 = 28 to 44 | allocates nothing |
+| room to put cells back (D4) | 24 | |
 
-**Why not a plain list by place (asked by the coordinator).** No index
-and no probing would need the pick to learn a cell's place from its
-identifier without the tree's lock. That is ruled out on three counts:
+**Whose memory (asked by the coordinator).** The table and the room in
+the run queue are reserved as cells take memory: first checked with
+`cells_may_take`, or with `memory::set_aside` once #518 is in. They never
+take from the kernel's reserve (8 MiB).
+- There is one table per domain with an open walk, whatever the number
+  of walks, and a domain's room is its members.
+- So the total over every open walk is at most 68 bytes a cell of those
+  domains: at most 17 MiB at the bound of 261,120 cells.
+- Those cells hold at least 28.5 KiB each (`density.cell_bytes`), about
+  7.1 GiB at that bound, so the tables are under 0.25% of it.
 
-- **The mark visits nothing.** It sets one bit, at once (D1). Giving
-  places would make it a visit of the whole subtree in one step:
-  `Tree::subtree` takes 11 ms at 65,000 cells, 58 ms at the bound,
-  against the 5 ms of a part. Done in parts, the pick could meet a cell
-  that has no place yet.
-- **A field would cost a hotspot or a cache line.** In `Live`, the
-  hotspot, it adds 4 bytes to every live and parked cell. The mark would
-  also have to reach each `Live` where it lies, on another CPU's queue,
-  which is the lookup again. In the tree's `Node`, it does not fit:
-  `Node` is at its 64-byte bound, asserted in `rhizo-cap`.
-- **Otherwise it is a lookup from identifier to place,** which is the
-  index.
-
-**The index's keys.** Identifiers are given in sequence. A cell can
-shape the set in its subtree by making children and ending them, and
-so choose identifiers that collide under a fixed hash. The index
-therefore mixes each identifier with a 64-bit key drawn per walk from
-the kernel's ChaCha20 generator and passed in (rule 2): two multiplies
-and two xor-shifts. Simulated at half load, 65,000 keys in 131,072
-slots, 5 draws of the key each:
-
-| Identifiers | Longest probe, keyed | Mean |
-|---|---|---|
-| in sequence | 21 to 31 | 1.5 |
-| every 64th | 25 to 43 | 1.5 |
-| every 4,096th | 23 to 35 | 1.5 |
-| chosen to fall in one eighth of the slots under an unkeyed multiply | 27 to 31 (unkeyed: 64,788) | |
-
-**No tombstones.** A take empties `cells[place]` and leaves the index
-untouched, so its entry leads to an empty place. A walk never puts a
-key twice: a cell is stopped at most once per walk. Once in the table
-it does not run, and only this walk takes it out. A cell put back from
-an inner walk's table goes into the outer walk's own table. Since the
-index is never removed from, its probes never lengthen after the puts.
-A second put of the same key is a `debug_assert`.
-
-**Room for them.** At its mark, on the host's CPU and outside the shared
-lock, the walk reserves the table for the members of the top's domain
-(`Domain::members`). A subtree lies within one domain, so that bounds
-its cells. Suspend and end walks also reserve that many entries in the
-host CPU's run queue, for putting cells back (D4). Kill walks put back
-only promoted cells, and kill walks do not promote.
-
-**Never full at the pick.** A closing subtree gains no cell. Children,
-copies, modules and moves into it are refused from the mark on (D1),
-and each cell is put in at most once. So the puts are at most the
-subtree's cells, which are at most the room. The pick checks it with a
-`debug_assert`. In release, if it ever failed, the cell would run that
-slice and a counter would record it. It never panics.
+**Small walks take no table (asked by the coordinator).** Before
+anything else, a walk runs its cursor over at most one part's worth of
+nodes, without acting: 512 for a kill or an end, 64 for a suspend.
+- If the cursor reaches the top within that, the walk does it all in
+  this turn of the host, unmarked, with no table and no reservation. So
+  killing 3 cells among 261,120 touches no table.
+- Otherwise the walk makes or reuses its domain's table, then marks, then
+  runs its first part, all in the same turn.
+- That peek costs up to 512 cursor steps, about 25 µs.
+- A suspend can do the same. A subtree of 64 cells or fewer is suspended
+  in one turn, and that is one moment trivially. For a larger one, the
+  mark is set in the same turn as its first part, before any cell runs
+  again: that is one moment too.
 
 **When the table cannot be reserved:**
 
-- **A suspend** is refused with `ENOMEM` before its mark. Nothing has
-  changed.
-- **A kill** is never refused. It starts without a mark, in one hold of
-  the host, with the cursor (D2): it ends cells in post-order, taking
-  each from wherever it is, as today's `kill_tree` does, but with no
-  list, so it allocates nothing. In one hold no cell runs, so none needs
-  stopping. After every 512 ends it tries the reservation again. Once
-  that succeeds, it marks the top and goes on in parts.
+- **A suspend** is refused with `ENOMEM`, before its mark and before any
+  cell is suspended. It reserves before its first part.
+- **A kill, or an end walk** opened because a cell ended by itself, is
+  never refused. It goes on unmarked, with the cursor, allocating
+  nothing, and tries the reservation again after every 512 ends.
   - Each end frees at least the cell's own memory, about 28.5 KiB
-    (`density.cell_bytes`), against at most 64 bytes a cell for the
-    table and the queue's room. So 512 ends free about 14 MiB, enough
-    for the table of 220,000 cells, unless that memory is taken
-    elsewhere meanwhile.
-  - At worst the kill ends in that one hold, as it does today.
-- **An end walk,** opened because a cell ended by itself, cannot be
-  refused either. It does the same: `settle` goes on in the same hold
-  until the reservation succeeds. Promotions in that hold are done as
-  today.
+    (`density.cell_bytes`), against at most 68 bytes a cell for the
+    table. So 512 ends free about 14 MiB, enough for the table of about
+    210,000 cells, unless that memory is taken elsewhere meanwhile.
+  - At worst the kill or end finishes in that one turn, as it does today.
+
+**The unmarked turn (asked by the coordinator).** The parts above that
+run unmarked run in one turn of the host's loop on the boot CPU. That is
+not a lock held against the other CPUs:
+- They keep running cells, taking the shared lock briefly as usual. A
+  cell of the subtree running on another CPU runs until the cursor
+  reaches it. Then `Host::take` claims it (`CLAIM` and a wake-up), and
+  its CPU gives it back at its next interrupt, within one slice, as for
+  today's `kill_tree`.
+- Meanwhile such a cell can compute, make system calls on its own state,
+  send and receive, and exit or fault.
+- It cannot gain a child or a copy, or move. Children and copies are
+  made by `children.rs` on its kernel endpoint's requests, moves come
+  from the host's requests, and both are served in the host's turns,
+  never in this one.
+- An exit or a fault on another CPU leaves a finished record, which
+  `settle` applies after this turn. A cell the cursor reaches that has
+  already finished is ended as finished.
+- So in that turn the tree changes only by the walk itself. Cells of the
+  subtree may run until reached, up to one slice each, as D3 says of
+  marked walks.
 
 **Cells asleep at the mark.** A cell already among the sleepers when
 the walk begins is not picked. The walk takes it from there with
@@ -321,9 +375,10 @@ handle descriptor. Its last parts:
 
 1. clear the mark;
 2. put back the cells of `kept`;
-3. put back its stopped table's cells, in parts of 512, into the room
-   it reserved in the host CPU's run queue. Nothing is allocated, and
-   the scheduler balances them out to the other CPUs as usual.
+3. put back the cells of the full places of its domain's table whose
+   `walk` is its own, in parts of 512, into the room reserved in the
+   host CPU's run queue. Nothing is allocated, and the scheduler
+   balances them out to the other CPUs as usual.
 
 The order is that one so that a cell put back is not stopped again.
 Under an outer mark, a cell put back is stopped again at its next pick,
