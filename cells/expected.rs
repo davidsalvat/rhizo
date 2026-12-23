@@ -152,7 +152,9 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
          nanosleep ok\n\
          futex and poll ok\n\
          suspend ok\n\
-         timedwait ok\n",
+         timedwait ok\n\
+         requeue 4, left 0, woken 3\n\
+         broadcast woke 3\n",
         Ending::Exit(0),
     ),
     (

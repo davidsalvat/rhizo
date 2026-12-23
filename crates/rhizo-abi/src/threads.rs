@@ -178,6 +178,8 @@ pub(crate) fn exit_thread<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S>(
 
 const FUTEX_WAIT: u64 = 0;
 const FUTEX_WAKE: u64 = 1;
+const FUTEX_REQUEUE: u64 = 3;
+const FUTEX_CMP_REQUEUE: u64 = 4;
 const FUTEX_WAIT_BITSET: u64 = 9;
 const FUTEX_WAKE_BITSET: u64 = 10;
 const FUTEX_PRIVATE_FLAG: u64 = 128;
@@ -185,7 +187,8 @@ const FUTEX_CLOCK_REALTIME: u64 = 256;
 const MATCH_ANY: u32 = u32::MAX;
 
 /// `futex(addr, op, val, timeout, addr2, val3)`: the result, or `None`
-/// when the calling thread now waits.
+/// when the calling thread now waits. A requeue takes a second count in
+/// the place of the timeout.
 pub(crate) fn futex<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
@@ -199,6 +202,9 @@ pub(crate) fn futex<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     let bitset = match cmd {
         FUTEX_WAIT | FUTEX_WAKE => MATCH_ANY,
         FUTEX_WAIT_BITSET | FUTEX_WAKE_BITSET => val3,
+        FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
+            return Some(requeue(cell, cx, a, cmd == FUTEX_CMP_REQUEUE));
+        }
         _ => return Some(-ENOSYS),
     };
     if bitset == 0 || !addr.is_multiple_of(4) {
@@ -242,6 +248,34 @@ pub(crate) fn futex<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
         until,
     });
     None
+}
+
+/// `futex(addr, FUTEX_REQUEUE, wakes, moves, to, expected)`, which with
+/// `compare` first checks that the word at `addr` holds `expected` (design
+/// D4 of `complete-blocking-calls`).
+fn requeue<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+    cell: &mut Cell,
+    cx: &mut Context<'_, F, M, T, A, S>,
+    [addr, _, wakes, moves, to, expected]: [u64; 6],
+    compare: bool,
+) -> i64 {
+    let count = |n: u64| u32::try_from(n as i32);
+    let (Ok(wakes), Ok(moves)) = (count(wakes), count(moves)) else {
+        return -EINVAL;
+    };
+    if !addr.is_multiple_of(4) || !to.is_multiple_of(4) {
+        return -EINVAL;
+    }
+    if compare {
+        let mut word = [0u8; 4];
+        if cx.read(addr, &mut word).is_err() {
+            return -EFAULT;
+        }
+        if u32::from_le_bytes(word) != expected as u32 {
+            return -EAGAIN;
+        }
+    }
+    i64::from(cell.threads.requeue(addr, MATCH_ANY, wakes, moves, to))
 }
 
 #[cfg(test)]
