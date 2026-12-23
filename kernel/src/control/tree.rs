@@ -531,6 +531,15 @@ impl Server {
     /// let through or refused (design D18).
     pub(super) fn scoped(&mut self, id: u32, root: u32, request: Request) -> Outcome {
         let top = self.node_of(root)?;
+        let request = match request {
+            // Cells outside the subtree are skipped, not refused (design
+            // D1 of `end-watches`).
+            Request::Unwatch { id, cells } => Request::Unwatch {
+                id,
+                cells: cells.into_iter().filter(|&c| self.inside(top, c)).collect(),
+            },
+            request => request,
+        };
         let (name, target) = super::about(&request);
         // Where a transfer goes, never its token.
         let to = match &request {
@@ -557,6 +566,15 @@ impl Server {
             // Asked again as the load is executed, for the operator's words.
             let room = self.may_wait(placement.parent, *size, top);
             checked = room.map(|()| None);
+        }
+        // A scoped client never takes the operator's last places (design
+        // D4 of `end-watches`), asked once the cell is known inside.
+        if let (Ok(None), Request::Output(cell)) = (&checked, &request)
+            && self
+                .at(*cell)
+                .is_some_and(|e| e.watchers.len() >= super::SCOPED_WATCHERS)
+        {
+            checked = Err((Error::Invalid, String::from("too many watchers")));
         }
         match checked {
             Ok(None) => {

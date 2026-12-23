@@ -908,7 +908,14 @@ fn unwatch_is_only_in_the_current_version() {
         root: 3,
         request: Box::new(unwatch.clone()),
     };
-    for request in [unwatch, scoped, Request::Unwatch { id: 1, cells: vec![] }] {
+    for request in [
+        unwatch,
+        scoped,
+        Request::Unwatch {
+            id: 1,
+            cells: vec![],
+        },
+    ] {
         let found = frames(&request.encode_as(VERSION, 1).unwrap());
         assert_eq!(Request::decode(&found[0]), Ok(request.clone()));
         assert_eq!(
@@ -923,7 +930,11 @@ fn unwatch_is_only_in_the_current_version() {
         assert!(Request::decode(&old).is_err(), "{request:?}");
     }
     // A forged count allocates nothing.
-    let mut f = Request::Unwatch { id: 1, cells: vec![] }.encode(1);
+    let mut f = Request::Unwatch {
+        id: 1,
+        cells: vec![],
+    }
+    .encode(1);
     let n = f.len();
     f[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
     assert_eq!(Request::decode(&frames(&f)[0]), Err(Error::Malformed));
