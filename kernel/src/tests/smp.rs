@@ -1,6 +1,12 @@
 //! Several CPUs (spec `multi-core`).
 
 use super::*;
+use crate::cell::cell_frames;
+use core::sync::atomic::{AtomicU64, Ordering};
+use rhizo_cell::quota::Meter;
+use rhizo_mm::LARGE_PAGE_SIZE;
+use rhizo_mm::cow::Frames;
+use rhizo_mm::paging::PageSize;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -18,6 +24,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(host_operations_leave_other_cells_running, 143),
     ktest_case!(mixed_host_operations_during_a_run_are_invisible),
     ktest_case!(threads_of_a_cell_run_on_several_cpus_at_once),
+    ktest_case!(reserved_cells_take_large_pages_at_once),
 ];
 
 /// The current stack pointer, roughly: the address of a local.
@@ -530,4 +537,92 @@ fn mixed_host_operations_during_a_run_are_invisible() {
     assert!(calls > 3, "only {calls} rounds of operations");
     assert!(host.kill(spinner));
     assert_eq!(host.live(), 0);
+}
+
+/// How far `reserved_cells_take_large_pages_at_once` is: 0, the CPUs set
+/// their limits aside; 1, they take and give back; 2, all counted.
+static STEP: AtomicU64 = AtomicU64::new(0);
+/// CPUs done with the step.
+static DONE: AtomicU64 = AtomicU64::new(0);
+
+fn wait_for_step(step: u64) {
+    DONE.fetch_add(1, Ordering::SeqCst);
+    while STEP.load(Ordering::SeqCst) < step {
+        core::hint::spin_loop();
+    }
+}
+
+/// Takes and gives back, `rounds` times, a 2 MiB page and a copy of a page
+/// a fork shares, both within a limit, until one is refused; returns the
+/// rounds left then.
+fn take_and_give_back(rounds: u64) -> u64 {
+    let cell = Meter::family(2 * (LARGE_PAGE_SIZE / FRAME_SIZE + 1));
+    let mut frames = cell_frames(&cell);
+    let root = frames.alloc().expect("its first frame");
+    let shared = frames.alloc().expect("its second");
+    let copy = cell.fork(8).expect("of a family");
+    frames.share(shared, PageSize::Small);
+    wait_for_step(1);
+    let mut left = rounds;
+    while left > 0 {
+        let Some(page) = frames.alloc_large() else {
+            break;
+        };
+        frames.free(page, PageSize::Large);
+        let Some(page) = frames.alloc_copy(shared, PageSize::Small) else {
+            break;
+        };
+        frames.undo_copy(shared, page);
+        left -= 1;
+    }
+    wait_for_step(2);
+    cell_frames(&copy).free(shared, PageSize::Small);
+    frames.free(shared, PageSize::Small);
+    frames.free(root, PageSize::Small);
+    left
+}
+
+/// Frames a limit sets aside are never free for another CPU to take, not
+/// even between being freed and being set aside again (design D5 of
+/// `count-inherited-memory`): with all memory cells may take held without a
+/// limit, and one more frame asked for all the time, every other CPU takes
+/// and gives back 2 MiB pages and copies of shared pages within a limit.
+fn reserved_cells_take_large_pages_at_once() {
+    STEP.store(0, Ordering::SeqCst);
+    DONE.store(0, Ordering::SeqCst);
+    let others = crate::smp::count() as u64 - 1;
+    for cpu in 1..=others {
+        crate::smp::post(cpu as usize, take_and_give_back, 5_000);
+    }
+    let all_done = || DONE.load(Ordering::SeqCst) == others;
+    while !all_done() {
+        core::hint::spin_loop();
+    }
+    DONE.store(0, Ordering::SeqCst);
+    // Each frame taken holds the address of the one before.
+    let mut last = 0;
+    let mut take = || {
+        let Some(frame) = memory::alloc_for_cell(1) else {
+            return false;
+        };
+        DirectMap.write_u64(frame, last);
+        last = frame;
+        true
+    };
+    while take() {}
+    STEP.store(1, Ordering::SeqCst);
+    while !all_done() {
+        take();
+    }
+    let (free, kept) = memory::with_frames(|f| (f.free_frames() as u64, memory::kept_frames(f)))
+        .expect("memory is set up");
+    STEP.store(2, Ordering::SeqCst);
+    let left: u64 = (1..=others).map(|cpu| crate::smp::join(cpu as usize)).sum();
+    while last != 0 {
+        let before = DirectMap.read_u64(last);
+        memory::with_frames(|f| f.free_contiguous(last, 1));
+        last = before;
+    }
+    assert!(free >= kept, "{free} frames free, {kept} set aside or kept");
+    assert_eq!(left, 0, "refused within a limit");
 }

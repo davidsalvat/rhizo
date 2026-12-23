@@ -78,6 +78,29 @@ impl Ram {
         (0..LARGE_FRAMES).map(move |i| page + i * FRAME_SIZE)
     }
 
+    fn take_small(&mut self) -> Option<u64> {
+        if self.free_frames() == 0 {
+            return None;
+        }
+        let phys = self.recycled.pop().unwrap_or_else(|| {
+            self.next += FRAME_SIZE;
+            self.next
+        });
+        self.refs.insert(phys, 1);
+        Some(phys)
+    }
+
+    fn take_large(&mut self) -> Option<u64> {
+        if self.no_large || self.free_frames() < LARGE_FRAMES {
+            return None;
+        }
+        self.next += FRAME_SIZE;
+        let page = (1 << 32) + self.next / FRAME_SIZE * LARGE_PAGE_SIZE;
+        self.refs.extend(Ram::parts(page).map(|p| (p, 1)));
+        self.wholes.insert(page, 1);
+        Some(page)
+    }
+
     /// Drops a reference to one frame; returns the frames that freed.
     fn drop_frame(&mut self, phys: u64) -> u64 {
         let refs = self.refs.get_mut(&phys).expect("a frame in use");
@@ -95,49 +118,35 @@ impl Ram {
 
 impl Frames for &mut Ram {
     fn alloc(&mut self) -> Option<u64> {
-        (self.free_frames() > RESERVE.frames()).then(|| self.alloc_set_aside())?
+        (self.free_frames() > RESERVE.frames()).then(|| self.take_small())?
     }
     fn alloc_large(&mut self) -> Option<u64> {
-        (self.free_frames() >= RESERVE.frames() + LARGE_FRAMES)
-            .then(|| self.alloc_large_set_aside())?
+        (self.free_frames() >= RESERVE.frames() + LARGE_FRAMES).then(|| self.take_large())?
     }
-    fn alloc_set_aside(&mut self) -> Option<u64> {
-        if self.free_frames() == 0 {
-            return None;
-        }
-        let phys = self.recycled.pop().unwrap_or_else(|| {
-            self.next += FRAME_SIZE;
-            self.next
-        });
-        self.refs.insert(phys, 1);
+    fn alloc_set_aside(&mut self, size: PageSize, aside: &AtomicU64) -> Option<u64> {
+        let phys = match size {
+            PageSize::Small => self.take_small(),
+            _ => self.take_large(),
+        }?;
+        aside.fetch_sub(size.bytes() / FRAME_SIZE, Ordering::Relaxed);
         Some(phys)
     }
-    fn alloc_large_set_aside(&mut self) -> Option<u64> {
-        if self.no_large || self.free_frames() < LARGE_FRAMES {
-            return None;
-        }
-        self.next += FRAME_SIZE;
-        let page = (1 << 32) + self.next / FRAME_SIZE * LARGE_PAGE_SIZE;
-        self.refs.extend(Ram::parts(page).map(|p| (p, 1)));
-        self.wholes.insert(page, 1);
-        Some(page)
-    }
     fn free(&mut self, phys: u64, size: PageSize) {
-        self.release(phys, size);
+        self.release(phys, size, |_| ());
     }
-    fn release(&mut self, phys: u64, size: PageSize) -> Option<u64> {
+    fn release(&mut self, phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
         let freed = match self.wholes.get_mut(&phys) {
-            Some(n) if size == PageSize::Large => {
+            Some(n) if size == PageSize::Large && *n > 1 => {
                 *n -= 1;
-                if *n > 0 {
-                    return Some(0);
-                }
+                0
+            }
+            Some(_) if size == PageSize::Large => {
                 self.wholes.remove(&phys);
                 Ram::parts(phys).map(|p| self.drop_frame(p)).sum()
             }
             _ => self.drop_frame(phys),
         };
-        (!self.kept.contains(&phys)).then_some(freed)
+        back((!self.kept.contains(&phys)).then_some(freed));
     }
     fn is_kept(&self, phys: u64) -> bool {
         self.kept.contains(&phys)
