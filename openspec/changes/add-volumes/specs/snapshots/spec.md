@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Volumes in snapshots
-A snapshot (format version 23) SHALL record each volume its cell holds
+A snapshot SHALL record each volume its cell holds
 (label, rights, mount point, volume identity and commit), its open files
 there and the waits of its threads on it, and never the volume's
 contents. Resumed by the boot that took it, a cell SHALL find its

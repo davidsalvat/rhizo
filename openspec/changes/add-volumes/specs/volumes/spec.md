@@ -19,8 +19,9 @@ cell's own files.
 - **THEN** every byte is as written and the cell never fails for memory
 
 ### Requirement: Volume limits
-A volume SHALL hold at most its size in file data and at most its number
-of files and directories, both fixed when it is created; past either, a
+A volume SHALL hold at most its size in file data, holes before a file's
+last written block included, and at most its number of files and
+directories, both fixed when it is created; past either, a
 write or a new name SHALL fail with `ENOSPC`. Overwriting data a file
 holds SHALL NOT fail for lack of space.
 

@@ -20,6 +20,7 @@ extern crate alloc;
 mod codec;
 mod io;
 mod rhizo;
+pub mod store;
 mod view;
 
 use alloc::boxed::Box;
