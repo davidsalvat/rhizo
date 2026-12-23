@@ -130,7 +130,7 @@ fn pci_device(alloc: &mut dyn FnMut() -> Option<u64>) -> Option<(String, Device)
         };
         let probed = match (regs(r.common), regs(r.notify), regs(r.device)) {
             (Ok(c), Ok(n), Ok(d)) => {
-                let transport = pci::Transport::new(c, n, r.notify_multiplier, d);
+                let transport = pci::Transport::new(c, n, r.notify.1, r.notify_multiplier, d);
                 VirtioVsock::probe_pci(transport, DirectMap, alloc).map_err(|e| format!("{e:?}"))
             }
             (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => Err(format!("{e:?}")),

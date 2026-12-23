@@ -224,6 +224,9 @@ pub(crate) fn write_event<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
 /// The events of `fd`, as `poll` reports them (`POLLRDNORM` and
 /// `POLLWRNORM` with `POLLIN` and `POLLOUT`).
 fn events_of<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, fd: u32) -> Result<u32, Error> {
+    if cx.fs.status_flags(fd)? & rhizo_fs::O_PATH_FLAG != 0 {
+        return Ok(POLLNVAL);
+    }
     // The sockets are locked only if `fd` is one, or an `epoll` instance
     // holding one.
     let net = core::cell::RefCell::new(&mut *cx.net);
@@ -293,7 +296,7 @@ pub(crate) fn poll<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
             0
         } else {
             match events_of(cx, fd as u32) {
-                Ok(ev) => ev & (wanted | POLLERR | POLLHUP),
+                Ok(ev) => ev & (wanted | POLLERR | POLLHUP | POLLNVAL),
                 Err(_) => POLLNVAL,
             }
         };

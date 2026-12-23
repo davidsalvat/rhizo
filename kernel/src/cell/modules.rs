@@ -318,6 +318,32 @@ impl Host {
         )
     }
 
+    /// Puts beside each cell of `cells`, in rising order, which module of
+    /// the table it is a child of ([`module_name`](Self::module_name)).
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn modules_of(&self, cells: &mut [(u32, Option<usize>)]) {
+        for (i, m) in self.modules.iter().enumerate() {
+            for c in &m.children {
+                if let Ok(at) = cells.binary_search_by_key(c, |x| x.0) {
+                    cells[at].1 = Some(i);
+                }
+            }
+        }
+    }
+
+    /// The name of a module of the table; `module` for one that left it.
+    #[cfg_attr(
+        not(feature = "control"),
+        allow(dead_code, reason = "used by the control kernel")
+    )]
+    pub fn module_name(&self, module: Option<usize>) -> &[u8] {
+        let m = module.and_then(|i| self.modules.get(i));
+        m.map_or(b"module", |m| m.name.as_bytes())
+    }
+
     /// The module table (task 2.2): each module with its children alive,
     /// by the kernel's identifiers (template 0: a file-only module).
     #[cfg_attr(
@@ -726,17 +752,32 @@ impl Host {
     /// The adds waiting for the operator: each approval request's number
     /// and what it shows (the requester by kernel identifier).
     #[cfg_attr(
+        not(feature = "ktest"),
+        allow(dead_code, reason = "used by in-kernel tests")
+    )]
+    pub fn host_approvals(&self) -> Vec<(u32, Approval)> {
+        self.approvals_from(0)
+            .expect("room for the approvals")
+            .into_iter()
+            .map(|(id, a)| (id, a.clone()))
+            .collect()
+    }
+
+    /// Those numbered from `from` on, in the order of their numbers.
+    #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
-    pub fn host_approvals(&self) -> Vec<(u32, Approval)> {
-        self.approvals.as_ref().map_or(Vec::new(), |x| {
-            x.pending
-                .iter()
-                .filter(|p| p.approver == HOST)
-                .map(|p| (p.id, p.approval.clone()))
-                .collect()
-        })
+    pub fn approvals_from(&self, from: u32) -> Result<Vec<(u32, &Approval)>, rhizo_control::Error> {
+        let mut rows = Vec::new();
+        let pending = self.approvals.iter().flat_map(|x| &x.pending);
+        for p in pending.filter(|p| p.approver == HOST && p.id >= from) {
+            rows.try_reserve(1)
+                .map_err(|_| rhizo_control::Error::NoMemory)?;
+            rows.push((p.id, &p.approval));
+        }
+        rows.sort_unstable_by_key(|r| r.0);
+        Ok(rows)
     }
 
     /// The operator answers approval request `id`; `false` if no such
@@ -887,6 +928,26 @@ impl Host {
             self.with_live(m.cell, |l| l.frames.credit(m.lockfile.len() as u64));
         }
         taken
+    }
+
+    /// Cell `id` moved in the tree: its add waiting for the parent it had
+    /// is refused (`ECANCELED`, design D6 of `bound-promotion`), and may be
+    /// asked again.
+    pub(super) fn adds_moved(&mut self, id: u32) {
+        if self.approvals.is_none() {
+            return;
+        }
+        let parent = self.tree.get().get(id).map_or(HOST, |n| n.parent());
+        while let Some(p) =
+            self.take_pending(|p| p.cell == id && p.approver != HOST && p.approver != parent)
+        {
+            audit(
+                Kind::Refused,
+                &p,
+                "cancelled: its requester left its parent",
+            );
+            reply(&p, Err(ECANCELED));
+        }
     }
 
     /// Cell `id` ended or was suspended: its waiting add is refused
@@ -1040,7 +1101,7 @@ impl rhizo_snapshot::Base for BaseTemplate {
         // Its tables may be shared with its copies.
         sharing(true, || {
             let t = self.0.translate(&DirectMap, virt)?;
-            (t.size == size && KernelFrames.try_share(t.phys)).then_some(t.phys)
+            (t.size == size && KernelFrames.try_share(t.phys, size)).then_some(t.phys)
         })
     }
 

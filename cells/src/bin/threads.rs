@@ -15,8 +15,9 @@
 //! prints `woken` and ends the cell, while two others spin, one of which
 //! sends it first), `gang <ms>` (four threads spin, each giving up its CPU
 //! every `ms` milliseconds, or never with 0, while a fifth sleeps a
-//! millisecond at a time) and `pause`
-//! (it prints `ready`, wakes a thread that yields four times and then
+//! millisecond at a time), `late` (a thread sleeps a millisecond 51 times
+//! while another spins, and prints `late_ns=<median lateness>`), `nap` (one thread sleeps a
+//! millisecond at a time) and `pause` (it prints `ready`, wakes a thread that yields four times and then
 //! waits forever, sleeps 20 ms, prints `done` and ends: a template whose
 //! pause starts while another of its threads can still run, as Node.js's
 //! after `warm`, change `fix-node-pause`).
@@ -440,6 +441,23 @@ extern "C" fn nap(_: usize) -> usize {
     }
 }
 
+extern "C" fn report_lateness(_: usize) -> usize {
+    let mut late = [0u64; 51];
+    for l in &mut late {
+        let due = now_ns() + 1_000_000;
+        sleep_ns(1_000_000);
+        *l = now_ns().saturating_sub(due);
+    }
+    late.sort_unstable();
+    let (mut n, mut text) = (late[25], *b"late_ns=0000000000000\n");
+    for d in text[8..21].iter_mut().rev() {
+        *d = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    print(&text);
+    rhizo_cells::exit(0)
+}
+
 extern "C" fn report_and_exit(_: usize) -> usize {
     print(b"not starved\n");
     rhizo_cells::exit(0)
@@ -528,6 +546,13 @@ fn main() -> i32 {
                 start(i, spin_in_stints, 0);
             }
             spin_in_stints(0);
+        }
+        (Some(b"late"), _) => {
+            start(0, report_lateness, 0);
+            spin(0);
+        }
+        (Some(b"nap"), _) => {
+            nap(0);
         }
         (Some(b"wake"), _) => send_and_spin(),
         (Some(b"park"), _) => {

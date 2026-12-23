@@ -48,8 +48,13 @@ pub struct Config {
     pub max_file: u64,
     /// Requests of one build served at once.
     pub max_connections: usize,
+    /// Connections held at once, those that have named no build included.
+    pub max_clients: usize,
     /// How long a build's token lives at most.
     pub build_time: Duration,
+    /// How long a client has to send its request, and may then take nothing
+    /// of the reply.
+    pub idle: Duration,
     /// Retries of a failed upstream request.
     pub retries: u32,
 }
@@ -62,7 +67,9 @@ impl Default for Config {
             ca: None,
             max_file: 1 << 30,
             max_connections: 8,
+            max_clients: 256,
             build_time: Duration::from_secs(3600),
+            idle: Duration::from_secs(60),
             retries: 2,
         }
     }
@@ -364,9 +371,21 @@ impl Proxy {
         });
         let serving = Arc::clone(&inner);
         std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
+            let clients = Arc::new(());
+            for stream in listener.incoming() {
                 let inner = Arc::clone(&serving);
-                std::thread::spawn(move || inner.serve(&stream));
+                let client = Arc::clone(&clients);
+                if stream.is_err() || Arc::strong_count(&clients) > inner.config.max_clients + 1 {
+                    // Full, here or in the process: a client leaves within
+                    // `idle` of doing nothing.
+                    drop(stream);
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                let _ = std::thread::Builder::new().spawn(move || {
+                    let _client = client;
+                    inner.serve(&stream.expect("checked above"));
+                });
             }
         });
         Ok(Proxy { inner, addr })
@@ -474,9 +493,21 @@ fn agent(config: &Config) -> Result<ureq::Agent, String> {
         .new_agent())
 }
 
-/// A request's method, path and `Accept` header.
-fn read_head(stream: &TcpStream) -> Option<(String, String, String)> {
-    let mut reader = BufReader::new(stream.take(MAX_HEAD as u64));
+/// Reads from a client until a deadline, however often it sends.
+struct Until<'a>(&'a TcpStream, Instant);
+
+impl Read for Until<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.1.saturating_duration_since(Instant::now());
+        // No time left is an error of its own.
+        self.0.set_read_timeout(Some(left))?;
+        self.0.read(buf)
+    }
+}
+
+/// A request's method, path and `Accept` header, sent by `deadline`.
+fn read_head(stream: &TcpStream, deadline: Instant) -> Option<(String, String, String)> {
+    let mut reader = BufReader::new(Until(stream, deadline).take(MAX_HEAD as u64));
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
     let mut words = line.split_whitespace();
@@ -569,9 +600,13 @@ impl Inner {
             .map(|a| a.to_string())
             .unwrap_or_default();
         let mut entry = Entry::default();
-        let (method, path, reply) = match read_head(stream) {
+        // A client that stalls gives its place back.
+        let _ = stream.set_write_timeout(Some(self.config.idle));
+        // Counted until the reply is sent.
+        let mut held = None;
+        let (method, path, reply) = match read_head(stream, t0 + self.config.idle) {
             Some((method, path, accept)) => {
-                let reply = self.route(&method, &path, &accept, &mut entry);
+                let reply = self.route(&method, &path, &accept, &mut entry, &mut held);
                 (method, path, reply)
             }
             None => (
@@ -625,11 +660,20 @@ impl Inner {
             .dir
             .join(format!("proxy-{}.jsonl", date(crate::keys::now())));
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "{line}");
+            // One write, not one for each piece of the JSON: nobody reads
+            // half a line, and a proxy killed here leaves none.
+            let _ = f.write_all(format!("{line}\n").as_bytes());
         }
     }
 
-    fn route(&self, method: &str, path: &str, accept: &str, entry: &mut Entry) -> Reply {
+    fn route<'a>(
+        &'a self,
+        method: &str,
+        path: &str,
+        accept: &str,
+        entry: &mut Entry,
+        held: &mut Option<Held<'a>>,
+    ) -> Reply {
         if method != "GET" {
             entry.reason = "not a GET".into();
             return Reply::status(405, "only GET");
@@ -657,7 +701,7 @@ impl Inner {
             build.connections += 1;
             build.lock.clone()
         };
-        let _held = Held(self, token.to_string());
+        *held = Some(Held(self, token.to_string()));
         let json = accept.contains(JSON_PAGE);
         let parts: Vec<&str> = rest.split('/').collect();
         match parts.as_slice() {
@@ -1187,6 +1231,38 @@ mod tests {
             .collect()
     }
 
+    /// Whoever reads the log while the proxy writes it finds whole lines.
+    #[test]
+    fn proxy_logs_a_line_at_once() {
+        let (proxy, token, dir) = setup("lines");
+        let path = dir
+            .join("proxy")
+            .join(format!("proxy-{}.jsonl", date(crate::keys::now())));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let (mut reads, mut torn) = (0, 0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // Files within a page: the system may show a write that
+                // crosses into another page in two steps.
+                for _ in 0..500 {
+                    let _ = fs::remove_file(&path);
+                    for i in 0..10 {
+                        let line = json!({ "build": token, "decision": "served", "n": i });
+                        proxy.inner.log(&line);
+                    }
+                }
+                done.store(true, relaxed);
+            });
+            while !done.load(relaxed) {
+                let text = fs::read_to_string(&path).unwrap_or_default();
+                reads += 1;
+                torn += u32::from(!text.is_empty() && !text.ends_with('\n'));
+            }
+        });
+        assert_eq!(torn, 0, "of {reads} reads");
+    }
+
     #[test]
     fn proxy_serves_pinned_files_only_and_from_the_cache_offline() {
         let (proxy, token, dir) = setup("serves");
@@ -1311,6 +1387,129 @@ mod tests {
         let big = file(&token, BIG, "demo-1.0-big.whl");
         assert_eq!(get(&proxy, &big, "*/*").0, 502);
         assert!(!dir.join("proxy/cache/sha256").join(sha(BIG)).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// An offline proxy with `config`, `len` bytes in its cache as the one
+    /// file of a build, and that file's path.
+    fn cached(tag: &str, config: Config, len: usize) -> (Proxy, String, PathBuf) {
+        let dir = temp(tag);
+        // Hashed when it came into the cache, not again.
+        let sha = "a".repeat(64);
+        let at = dir.join("proxy/cache/sha256").join(&sha);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(&at, vec![7; len]).unwrap();
+        fs::write(at.with_extension("name"), "demo.whl").unwrap();
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let (kept, audit) = (dir.join("proxy"), dir.join("audit"));
+        let proxy = Proxy::start(config, listen, &kept, &audit, true).unwrap();
+        let lock = Lock::parse(&format!("demo==1.0 --hash=sha256:{sha}\n")).unwrap();
+        let token = proxy.register("demo", lock).unwrap();
+        let path = format!("/{token}/files/{sha}/demo.whl");
+        (proxy, path, dir)
+    }
+
+    /// A client that asked for `path`, if the proxy did not close it first.
+    fn ask(proxy: &Proxy, path: &str) -> TcpStream {
+        let mut s = TcpStream::connect(proxy.addr()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let _ = write!(s, "GET {path} HTTP/1.1\r\n\r\n");
+        s
+    }
+
+    /// More than the sockets between a client and the proxy hold.
+    const LARGE: usize = 32 << 20;
+
+    #[test]
+    fn proxy_counts_a_request_until_its_file_is_taken() {
+        let config = Config {
+            max_connections: 1,
+            ..Config::default()
+        };
+        let (proxy, path, dir) = cached("counted", config, LARGE);
+        let mut slow = ask(&proxy, &path);
+        slow.read_exact(&mut [0]).unwrap();
+        assert_eq!(get(&proxy, &path, "*/*").0, 503, "the first is not over");
+        let mut rest = Vec::new();
+        slow.read_to_end(&mut rest).unwrap();
+        assert!(rest.len() > LARGE, "the first gets all of it");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while get(&proxy, &path, "*/*").0 != 200 {
+            assert!(Instant::now() < deadline, "its place is not given back");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proxy_holds_a_bounded_number_of_clients() {
+        let config = Config {
+            max_clients: 2,
+            ..Config::default()
+        };
+        let (proxy, path, dir) = cached("clients", config, 1);
+        let silent = [(); 2].map(|()| TcpStream::connect(proxy.addr()).unwrap());
+        let mut third = ask(&proxy, &path);
+        let closed = match third.read(&mut [0]) {
+            Ok(n) => n == 0,
+            Err(e) => !matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+        };
+        assert!(closed, "a third is served");
+        drop(silent);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while ask(&proxy, &path).read(&mut [0]).ok() != Some(1) {
+            assert!(Instant::now() < deadline, "their places are not given back");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proxy_lets_go_of_a_client_that_stalls() {
+        let config = Config {
+            idle: Duration::from_millis(200),
+            ..Config::default()
+        };
+        let (proxy, path, dir) = cached("stalls", config, LARGE);
+        // One asks for nothing, one takes nothing of what it asked for.
+        let mut silent = TcpStream::connect(proxy.addr()).unwrap();
+        silent
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut reply = String::new();
+        silent
+            .read_to_string(&mut reply)
+            .expect("the proxy still waits for its request");
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+        let mut full = ask(&proxy, &path);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while log(&dir).len() < 2 {
+            assert!(Instant::now() < deadline, "the proxy still sends");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut got = Vec::new();
+        let _ = full.read_to_end(&mut got);
+        assert!(got.len() < LARGE, "the rest was not sent");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn proxy_gives_a_whole_request_one_deadline() {
+        let config = Config {
+            idle: Duration::from_millis(500),
+            ..Config::default()
+        };
+        let (proxy, _, dir) = cached("deadline", config, 1);
+        let mut slow = TcpStream::connect(proxy.addr()).unwrap();
+        let t0 = Instant::now();
+        // A byte well within `idle`, for forty times as long.
+        while log(&dir).is_empty() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "it is still heard");
+            let _ = slow.write_all(b"G");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(t0.elapsed() >= Duration::from_millis(500), "too soon");
         let _ = fs::remove_dir_all(dir);
     }
 

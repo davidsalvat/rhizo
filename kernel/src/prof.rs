@@ -53,9 +53,13 @@ pub enum Count {
     /// A CPU found nothing to run and went to wait, whether or not it had
     /// anything to wait for (always counted).
     IdleLooks,
+    /// Cells that joined a run queue with no event: preempted, or yielding.
+    /// Each is a scheduling latency, and starts again with them
+    /// ([`settle`]).
+    Requeued,
 }
 
-const COUNTS: usize = 12;
+const COUNTS: usize = 13;
 static COUNTERS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// When a system call last changed a socket (nanoseconds since boot).
 static NET_CHANGED_AT: AtomicU64 = AtomicU64::new(0);
@@ -123,6 +127,7 @@ pub fn nothing_runs(now: u64) {
                 h.iter_mut().for_each(Histogram::clear);
             }
         });
+        COUNTERS[Count::Requeued as usize].store(0, Ordering::Relaxed);
         let started = STARTED_AT.swap(now, Ordering::Relaxed);
         SETTLED_AFTER.store(now.saturating_sub(started).max(1), Ordering::Relaxed);
     }
@@ -245,6 +250,7 @@ pub struct Ready {
 impl Ready {
     /// Runnable since `now` (preempted, yielding, new), with no event.
     pub fn queued(now: u64) -> Self {
+        add(Count::Requeued, 1);
         Self {
             event: 0,
             queued: now,

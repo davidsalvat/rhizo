@@ -194,7 +194,7 @@ fn grant_err(e: rhizo_cap::Error) -> i64 {
     match e {
         rhizo_cap::Error::Denied => -EACCES,
         rhizo_cap::Error::TooManyHandles => -ETOOMANYREFS,
-        rhizo_cap::Error::TooDeep => -EMLINK,
+        rhizo_cap::Error::TooDeep | rhizo_cap::Error::TooComplex => -EMLINK,
         rhizo_cap::Error::NoMemory => -ENOMEM,
         _ => -EINVAL,
     }

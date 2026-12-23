@@ -17,6 +17,7 @@ mod floor;
 mod keys;
 mod module;
 mod module_cmd;
+mod peer;
 mod pin;
 mod proxy;
 mod review;
@@ -25,6 +26,7 @@ mod serve;
 mod state;
 mod tree;
 mod unfinished;
+mod watch;
 
 use args::{Command, FileValue};
 use blake2::{Blake2b512, Digest};
@@ -192,7 +194,7 @@ fn main() -> ExitCode {
                 Ok(())
             }
             Command::Approvals => {
-                let reply = Client::connect(&dir)?.call(&Request::Approvals)?;
+                let reply = Client::connect(&dir)?.list(&Request::Approvals)?;
                 let Body::Approvals(rows) = &reply.body else {
                     return Err(format!("unexpected reply {:?}", reply.body));
                 };
@@ -201,9 +203,9 @@ fn main() -> ExitCode {
                     println!(
                         "{n:>6} {:>6}  {} {} as `{}`, egress {}",
                         a.cell,
-                        String::from_utf8_lossy(&a.module),
-                        String::from_utf8_lossy(&a.version),
-                        String::from_utf8_lossy(&a.label),
+                        shown(&a.module),
+                        shown(&a.version),
+                        shown(&a.label),
                         tree::show_egress(&a.egress)
                     );
                 }
@@ -299,7 +301,7 @@ fn main() -> ExitCode {
                 Ok(())
             }
             Command::Grants(id) => {
-                let reply = Client::connect(&dir)?.call(&Request::Grants(id))?;
+                let reply = Client::connect(&dir)?.list(&Request::Grants(id))?;
                 let Body::Grants(rows) = &reply.body else {
                     return Err(format!("unexpected reply {:?}", reply.body));
                 };
@@ -334,7 +336,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("rhizo: {e}");
+            eprintln!("rhizo: {}", shown_lines(e.as_bytes()));
             ExitCode::FAILURE
         }
     }
@@ -344,16 +346,16 @@ fn main() -> ExitCode {
 /// ones as the background server appends them.
 fn audit_tail(dir: &Dir, filter: &audit::Filter, follow: bool) -> Result<(), String> {
     let log = audit::dir(&dir.0);
-    let mut from = 0;
+    let mut read = audit::Place::default();
     loop {
-        let (shown, lines) = audit::tail(&log, filter, from)?;
+        let (shown, now) = audit::tail(&log, filter, read)?;
         for line in shown {
             println!("{line}");
         }
         if !follow {
             return Ok(());
         }
-        from = lines;
+        read = now;
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -387,7 +389,13 @@ fn audit_verify(dir: &Dir) -> Result<(), String> {
 /// `rhizo up`: builds the control kernel unless given, starts the
 /// background server with it and waits until the kernel answers.
 fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
-    if let Some(info) = Info::read(dir) {
+    // After a reboot, another process may have the number of the server the
+    // state names: only a server listens on the socket it left.
+    let refused = std::os::unix::net::UnixStream::connect(dir.socket())
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused);
+    if let Some(info) = Info::read(dir)
+        && !refused
+    {
         return Err(format!(
             "a VM is already up ({} on {}, state {}): `rhizo down` first",
             info.vmm,
@@ -422,6 +430,7 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         .args(["--cpus", &up.cpus.to_string()])
         .args(["--accel", up.accel.id()])
         .args(up.pin.then_some("--pin"))
+        .args(up.accelerator.iter().flat_map(|a| ["--accelerator", a]))
         .args(up.floor.args())
         .stdin(Stdio::null())
         .stdout(log)
@@ -446,11 +455,11 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let reply = Client::connect(dir)?.call(&Request::List)?;
+    let reply = Client::connect(dir)?.list(&Request::List)?;
     if up.accelerator.is_some()
         && let Err(e) = register_fake(dir)
     {
-        eprintln!("rhizo: {e}");
+        eprintln!("rhizo: {}", shown_lines(e.as_bytes()));
     }
     println!(
         "rhizo is up: {} ({}), {} MiB, {} CPU{}, kernel answering {} ms after launch; \
@@ -533,7 +542,7 @@ fn accel_ls(dir: &Dir) -> Result<(), String> {
         println!(
             "accelerator {} `{}`: {} model{}, {} device memory, {}% of its time, {} sessions",
             a.id,
-            String::from_utf8_lossy(&a.name),
+            shown(&a.name),
             a.models,
             if a.models == 1 { "" } else { "s" },
             bytes_text(b.mem),
@@ -1113,12 +1122,40 @@ fn grant_text(row: &rhizo_control::GrantInfo) -> String {
         rhizo_control::Held::Endpoint(e) => (format!("channel {} end {}", e >> 1, e & 1), "chan"),
         rhizo_control::Held::Accel(a) => (format!("accelerator {a}"), "accel"),
     };
-    let label = String::from_utf8_lossy(&row.label);
+    let label = shown(&row.label);
     let at = match label.is_empty() {
         true => "(no label)".to_string(),
         false => format!("/run/rhizo/{dir}/{label}"),
     };
     format!("{what} [{}] as {at}", rights.join(","))
+}
+
+/// Text a cell or a module chose, for the operator's terminal: characters
+/// that move the cursor, colour the text, change its order or cannot be seen
+/// are written as `\u{...}`. Letters that look alike stay as they are.
+pub(crate) fn shown(text: &[u8]) -> String {
+    let mut out = String::new();
+    for c in String::from_utf8_lossy(text).chars() {
+        let unseen = matches!(
+            c,
+            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                | '\u{feff}' | '\u{e0000}'..='\u{e007f}'
+        );
+        if (c.is_control() && c != '\t') || unseen {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `text` with each of its lines as [`shown`].
+pub(crate) fn shown_lines(text: &[u8]) -> String {
+    let lines = text.split(|&b| b == b'\n');
+    let lines = lines.map(|l| shown(l.strip_suffix(b"\r").unwrap_or(l)));
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 fn refusal(error: rhizo_control::Error, message: &[u8]) -> String {
@@ -1153,10 +1190,13 @@ fn describe(state: State) -> String {
 
 fn cmd_ps(dir: &Dir, as_tree: bool) -> Result<(), String> {
     let mut client = Client::connect(dir)?;
-    let reply: Reply = client.call(&Request::List)?;
+    let reply: Reply = client.list(&Request::List)?;
     let Body::List(cells) = &reply.body else {
         return Err(format!("unexpected reply {:?}", reply.body));
     };
+    if let Some(missing) = reply.missing() {
+        eprintln!("rhizo: {missing}");
+    }
     if as_tree {
         for row in tree::tree_rows(cells, |c| describe(c.state)) {
             println!("{row}");
@@ -1166,12 +1206,7 @@ fn cmd_ps(dir: &Dir, as_tree: bool) -> Result<(), String> {
     }
     println!("{:<6} {:<22} IMAGE", "ID", "STATE");
     for c in cells {
-        println!(
-            "{:<6} {:<22} {}",
-            c.id,
-            describe(c.state),
-            String::from_utf8_lossy(&c.image)
-        );
+        println!("{:<6} {:<22} {}", c.id, describe(c.state), shown(&c.image));
     }
     println!("({} cells, listed in {})", cells.len(), reply.timing());
     Ok(())
@@ -1228,7 +1263,7 @@ fn limits_now(
     id: u32,
     place: &tree::Place,
 ) -> Result<rhizo_control::Limits, String> {
-    let reply = client.call(&Request::List)?;
+    let reply = client.list(&Request::List)?;
     let Body::List(cells) = reply.body else {
         return Err(format!("unexpected reply {:?}", reply.body));
     };
@@ -1322,6 +1357,69 @@ fn cmd_stats(dir: &Dir) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// The state a host left when it went down names a process: another has
+    /// its number after the reboot, and nobody listens on the socket.
+    #[test]
+    fn up_takes_no_other_process_for_the_last_vm() {
+        use super::*;
+        use std::os::unix::net::UnixListener;
+        let dir = Dir(std::env::temp_dir().join(format!("rhizo-reboot-{}", std::process::id())));
+        dir.create().unwrap();
+        let words = ["up", "--kernel", "/nonexistent/kernel"].map(String::from);
+        let Command::Up(up) = args::parse(&words).unwrap().command else {
+            panic!("not `up`");
+        };
+        let up_again = || {
+            let info = Info {
+                pid: std::process::id(),
+                vmm_pid: 0,
+                vmm: "qemu-virt".into(),
+                arch: "aarch64".into(),
+                memory_mib: 256,
+                cpus: 1,
+                boot_ms: 1,
+                protocol: None,
+                floor: None,
+            };
+            info.write(&dir).unwrap();
+            cmd_up(&dir, &up).unwrap_err()
+        };
+        let server = UnixListener::bind(dir.socket()).unwrap();
+        let e = up_again();
+        assert!(e.contains("already up"), "{e}");
+        drop(server);
+        // It goes on, to a kernel that is not there (or a VMM).
+        let e = up_again();
+        assert!(!e.contains("already up"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir.0);
+    }
+
+    /// What moves the cursor, colours or reorders text is written out, from
+    /// ESC to C1 controls, bidirectional overrides and characters nobody
+    /// sees; the rest stays.
+    #[test]
+    fn shown_text_only_prints() {
+        let shown = |b: &[u8]| super::shown(b);
+        assert_eq!(shown("a\tñ 猫 -_".as_bytes()), "a\tñ 猫 -_");
+        assert_eq!(shown(b"\x1b[2K\x07\x7f"), r"\u{1b}[2K\u{7}\u{7f}");
+        assert_eq!(shown("\u{9b}1A\u{85}".as_bytes()), r"\u{9b}1A\u{85}");
+        assert_eq!(shown(b"good\rbad\n"), r"good\u{d}bad\u{a}");
+        let turned = "\u{202e}txt\u{2066}\u{200f}\u{61c}";
+        assert_eq!(
+            shown(turned.as_bytes()),
+            r"\u{202e}txt\u{2066}\u{200f}\u{61c}"
+        );
+        for c in "\u{ad}\u{180e}\u{200b}\u{200d}\u{2028}\u{2060}\u{feff}\u{e0041}".chars() {
+            let name = format!("num{c}py");
+            let out = format!("num{}py", c.escape_unicode());
+            assert_eq!(shown(name.as_bytes()), out);
+        }
+        assert_eq!(shown(b"\x9b\xff!"), "\u{fffd}\u{fffd}!");
+        assert_eq!(
+            super::shown_lines(b"one\r\ntwo\x1bc\rx\n"),
+            "one\ntwo\\u{1b}c\\u{d}x\n"
+        );
+    }
     /// `rhizo load` finds a diff's bases among regular snapshot files only,
     /// never waiting on a FIFO beside them, and `rhizo save --since`
     /// knows its base however the two files are named (change

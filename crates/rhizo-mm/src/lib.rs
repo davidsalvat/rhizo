@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod counts;
 pub mod cow;
 pub mod frames;
 pub mod heap;

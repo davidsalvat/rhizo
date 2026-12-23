@@ -110,23 +110,48 @@ pub(super) fn park(live: &mut Live) -> bool {
     true
 }
 
+/// What [`unpark`] did.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unparked {
+    /// Memory cannot hold its tables: it stays parked.
+    Refused,
+    /// It has its tables (it may not have been parked).
+    Back,
+    /// It has its tables back, and notices were kept for it meanwhile
+    /// (`signals::keep_notice`): its taker posts them (`signals::post_kept`),
+    /// outside the scheduler's lock, before any newer one.
+    Kept,
+}
+
 /// Builds `live`'s tables again if it is parked: the same frames,
-/// permissions and references under a new root. `false`, leaving it
-/// parked, if memory cannot hold its tables.
-pub(super) fn unpark(live: &mut Live) -> bool {
+/// permissions and references under a new root. [`Unparked::Refused`],
+/// leaving it parked, if memory cannot hold its tables.
+pub(super) fn unpark(live: &mut Live) -> Unparked {
     let Some(list) = live.parked.take() else {
-        return true;
+        return Unparked::Back;
     };
     match list.unpark(&mut DirectMap, &mut KernelFrames, &user::cell_kernel_half()) {
         Ok(pt) => {
             live.cell.root = pt.root();
-            true
+            match signals::has_kept(live.cell.id) {
+                true => Unparked::Kept,
+                false => Unparked::Back,
+            }
         }
         Err((list, _)) => {
             live.parked = Some(list);
-            false
+            Unparked::Refused
         }
     }
+}
+
+/// [`unpark`] for a look at `live`'s memory under the scheduler's lock,
+/// where kept notices cannot be posted: `false`, leaving it parked, if
+/// any wait for it, or if its tables do not fit.
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
+pub(super) fn unpark_to_look(live: &mut Live) -> bool {
+    !(live.parked.is_some() && signals::has_kept(live.cell.id)) && unpark(live) == Unparked::Back
 }
 
 /// Drops the memory of `live`, ending, if it is parked: what its tables

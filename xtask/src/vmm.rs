@@ -3,6 +3,7 @@
 
 use crate::Result;
 use crate::arch::{self, Arch};
+use crate::hostnet::Servers;
 use crate::tools;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -344,8 +345,8 @@ pub struct RunOptions {
     pub accel: Accel,
     /// Wait for gdb (QEMU only).
     pub gdb: bool,
-    /// Give a Rhizo guest a network card and a host echo server where the
-    /// VMM allows it (`hostnet`).
+    /// Give a Rhizo guest a network card where the VMM allows it, and the
+    /// host servers its tests and benchmarks need (`hostnet`).
     pub network: bool,
     /// Attach QEMU `virt`'s card through virtio-pci instead of virtio-mmio
     /// (the other VMMs have a single transport: virtio-mmio on `microvm`
@@ -366,6 +367,9 @@ pub struct RunOptions {
     /// line, both ways, on the VMM's standard input and output, also where
     /// the kernel would otherwise use a debug port.
     pub control: bool,
+    /// A control kernel reaches the accelerator broker of this program,
+    /// `rhizo`, with its fake engine (`rhizo up --accelerator fake`).
+    pub broker: bool,
     /// A virtio socket device, for a control kernel's frames.
     pub vsock: Option<Vsock>,
 }
@@ -501,6 +505,27 @@ impl Drop for Disk {
     }
 }
 
+/// Makes the process `cmd` starts get `signal` when the thread that starts
+/// it ends, killed or not: that thread must live as long as the process is
+/// wanted.
+pub(crate) fn ends_with_this_thread(cmd: &mut Command, signal: libc::c_int) {
+    let parent = std::process::id();
+    let before_exec = move || {
+        // SAFETY: both calls are async-signal-safe and touch no memory.
+        let alone = unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, signal);
+            libc::getppid() as u32 != parent
+        };
+        match alone {
+            // It ended before the call above.
+            true => Err(std::io::Error::from_raw_os_error(libc::ESRCH)),
+            false => Ok(()),
+        }
+    };
+    // SAFETY: `before_exec` allocates nothing and takes no lock.
+    unsafe { std::os::unix::process::CommandExt::pre_exec(cmd, before_exec) };
+}
+
 /// Builds the command that launches `guest` on `vmm`, with the raw image
 /// `disk` as its disk, if any.
 pub fn command(
@@ -591,7 +616,8 @@ fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions, disk: Option<&Path>)
             }
             let mut args = rhizo_args(vmm, kvm, opts);
             if opts.network
-                && let crate::hostnet::Network::Qemu { cmdline } = crate::hostnet::for_vmm(vmm)
+                && let crate::hostnet::Network::Qemu { cmdline } =
+                    crate::hostnet::for_vmm(vmm, servers(opts))
             {
                 cmd.args(["-netdev", "user,id=n0"]);
                 if vmm == Vmm::QemuQ35 || (vmm == Vmm::QemuVirt && opts.pci_card) {
@@ -631,6 +657,16 @@ fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions, disk: Option<&Path>)
         cmd.args(["-s", "-S"]);
     }
     cmd
+}
+
+/// The host servers a VM of `opts` reaches: a control kernel's VM may be a
+/// user's, and gets none of the tests'.
+fn servers(opts: &RunOptions) -> Servers {
+    match (opts.control, opts.broker) {
+        (false, _) => Servers::Tests,
+        (true, true) => Servers::Broker,
+        (true, false) => Servers::None,
+    }
 }
 
 /// QEMU's `vhost-vsock` for `opts.vsock`: virtio-pci on `q35`, virtio-mmio
@@ -717,7 +753,7 @@ fn firecracker_config(guest: &Guest, opts: &RunOptions, disk: Option<&Path>) -> 
     if opts.network
         && matches!(guest, Guest::Rhizo(_))
         && let crate::hostnet::Network::Tap { tap, cmdline } =
-            crate::hostnet::for_vmm(Vmm::Firecracker)
+            crate::hostnet::for_vmm(Vmm::Firecracker, servers(opts))
     {
         interfaces = format!(
             "{{\"iface_id\": \"net0\", \"host_dev_name\": {tap:?}, \"guest_mac\": \"06:00:ac:10:00:02\"}}"
@@ -787,7 +823,7 @@ fn cloud_hypervisor_args(cmd: &mut Command, guest: &Guest, opts: &RunOptions, di
             let mut args = rhizo_args(Vmm::CloudHypervisor, true, opts);
             if opts.network
                 && let crate::hostnet::Network::Tap { tap, cmdline } =
-                    crate::hostnet::for_vmm(Vmm::CloudHypervisor)
+                    crate::hostnet::for_vmm(Vmm::CloudHypervisor, servers(opts))
             {
                 // A virtio-pci card on the tap device.
                 cmd.args(["--net", &format!("tap={tap},mac=06:00:ac:10:01:02")]);
@@ -1127,6 +1163,23 @@ mod tests {
         let expected = format!("--vsock cid={},socket={}", b.cid(), b.socket().display());
         assert!(args.contains(&expected), "{args}");
         assert!(!firecracker_config(&guest, &control_options(None), None).contains("vsock"));
+    }
+
+    /// `rhizo up` boots its VM with these options: no test server starts for
+    /// it, and nothing is built.
+    #[test]
+    fn a_control_vm_is_told_of_no_test_server() {
+        let guest = Guest::Rhizo(PathBuf::from("/k"));
+        let opts = RunOptions {
+            network: true,
+            ..control_options(None)
+        };
+        let args = args_of(&qemu_command(Vmm::QemuMicrovm, &guest, &opts, None));
+        let kernel = args.rsplit("-append ").next().unwrap();
+        assert!(kernel.contains(" ip=dhcp"), "{kernel}");
+        for server in [" echo=", " llm=", " accel=", " hosted=", " api="] {
+            assert!(!kernel.contains(server), "{server} in {kernel}");
+        }
     }
 
     #[test]

@@ -66,6 +66,8 @@ fn cell_handles() {
     revoked_handles_refuse();
     control_handles();
     promotion_keeps_exposure();
+    promotion_under_a_cap_keeps_handles();
+    more_promoted_than_a_parents_children();
 }
 
 /// Spec `cell-hierarchy`, "Accepting from the inbox": a cell with the
@@ -320,6 +322,135 @@ fn promotion_keeps_exposure() {
     assert!(host.tree().is_empty());
 }
 
+/// Designs D8 and D10 of `park-idle-cells` with D3 of `bound-promotion`:
+/// at its parent's end, a cell kept under an ancestor with a CPU cap keeps
+/// that ancestor as its trusted base, so the ancestor's handle on it,
+/// which a promotion out of the domain would refuse, is admitted.
+fn promotion_under_a_cap_keeps_handles() {
+    let mut host = Host::new();
+    let root = spawn(&mut host, "idle", &[]);
+    let mut limits = host.tree().get(root).expect("live").limits();
+    limits.cells = 4;
+    limits.memory = 32 * MIB;
+    let capped = Spec {
+        limits,
+        cpu_max: 500,
+        egress: Egress::Full,
+        ..Spec::default()
+    };
+    host.place(root, HOST, capped, 0).expect("a cap");
+    let narrow = |mib: u64, cells| Spec {
+        limits: Limits {
+            memory: mib * MIB,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+            cells,
+        },
+        egress: Egress::None,
+        ceiling: Some(Egress::None),
+        cpu_max: 500,
+        ..Spec::default()
+    };
+    let parent = spawn(&mut host, "idle", &[]);
+    host.adopt(parent, root, narrow(16, 2), Actor::Host)
+        .expect("placed");
+    let kept = spawn(&mut host, "idle", &[]);
+    let promote = Spec {
+        on_parent_end: OnParentEnd::Promote,
+        ..narrow(4, 0)
+    };
+    host.adopt(kept, parent, promote, Actor::Host)
+        .expect("placed");
+    host.grant(Actor::Host, root, kept, Rights::OBSERVE, b"kept")
+        .expect("an ancestor observes");
+    host.run_until(crate::cell::now_ns() + 20_000_000, |_| false);
+    assert!(host.kill(parent));
+    let n = host.tree().get(kept).expect("kept, with its handle");
+    assert_eq!(n.parent(), root, "under the capped ancestor");
+    assert!(host.finished(kept).is_none(), "still live");
+    for cell in [kept, root] {
+        assert!(host.kill(cell));
+    }
+    assert!(host.tree().is_empty());
+}
+
+/// Design D10 of `park-idle-cells`: a cell whose two `cascade` children
+/// have 513 `promote` children each ends, which promotes 1,026 cells, more
+/// than a cell can have children, while handles exist. The one its root
+/// observes would leave its ceiling and ends; the other 1,025, with no
+/// handle, are kept, whatever the bound of work.
+fn more_promoted_than_a_parents_children() {
+    const EACH: usize = 513;
+    // What each idle copy may take: 1,026 of them fit a 192 MiB VM.
+    const LEAF: u64 = 64 << 10;
+    let mut host = Host::new();
+    let root = spawn(&mut host, "idle", &[]);
+    let quota = Quota {
+        memory: 80 * MIB,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(root, quota, 2 * EACH as u32 + 8));
+    let wide = Spec {
+        limits: host.tree().get(root).expect("live").limits(),
+        egress: Egress::Full,
+        weight: rhizo_cap::limits::WEIGHT_MAX,
+        ..Spec::default()
+    };
+    host.place(root, HOST, wide, 0).expect("placed");
+    let narrow = |cells: u32, on_parent_end| Spec {
+        limits: Limits {
+            memory: u64::from(cells + 1) * LEAF,
+            cpu_ns: u64::MAX,
+            sockets: 0,
+            cells,
+        },
+        egress: Egress::None,
+        ceiling: Some(Egress::None),
+        on_parent_end,
+        // Each promoted root takes a part of its root's weight.
+        weight: rhizo_cap::limits::WEIGHT_MAX,
+        ..Spec::default()
+    };
+    let place = |host: &mut Host, under, spec| {
+        let cell = spawn(host, "idle", &[]);
+        host.adopt(cell, under, spec, Actor::Host).expect("placed");
+        cell
+    };
+    let top = place(
+        &mut host,
+        root,
+        narrow(2 * EACH as u32 + 4, OnParentEnd::Cascade),
+    );
+    let mut kept = Vec::new();
+    for _ in 0..2 {
+        let mid = place(
+            &mut host,
+            top,
+            narrow(EACH as u32 + 1, OnParentEnd::Cascade),
+        );
+        let first = place(&mut host, mid, narrow(0, OnParentEnd::Promote));
+        host.run_until(crate::cell::now_ns() + 5_000_000, |_| false);
+        kept.push(first);
+        kept.extend(host.fork(first, EACH - 1).expect("copies"));
+    }
+    let watched = kept[0];
+    host.grant(Actor::Host, root, watched, Rights::OBSERVE, b"watched")
+        .expect("an ancestor observes");
+    assert!(host.kill(top));
+    assert_eq!(
+        host.finished(watched).map(|f| f.ending),
+        Some(Ending::Killed),
+        "it would have left its ceiling: it ends"
+    );
+    for &cell in &kept[1..] {
+        let n = host.tree().get(cell).expect("kept");
+        assert!(n.is_root(), "cell {cell} promoted");
+        assert!(host.kill(cell));
+    }
+    assert!(host.kill(root));
+    assert!(host.tree().is_empty());
+}
+
 /// A `handles` cell in `mode` whose standard input the host writes.
 pub(super) fn handles_in(host: &mut Host, args: &[&[u8]]) -> u32 {
     let mut files = no_files();
@@ -360,6 +491,7 @@ fn handles_across_suspend_and_fork() {
     revoked_while_suspended();
     cell_handles_across_suspend_and_load();
     channel_to_a_tool_cell();
+    a_copy_without_room_for_a_channel();
     a_bundle_keeps_its_channels();
 }
 
@@ -495,6 +627,53 @@ fn channel_to_a_tool_cell() {
     );
     assert_eq!(output(&host, copy), "old eof\nnew re:new\ninner queued\n");
     assert_eq!(output(&host, tool), "served\n");
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `fork`, "What a copy holds": with one socket left in the kernel, a
+/// copy gets neither end of the channel its source holds whole, and no
+/// grant on it: it reads as reset, as one whose peer is elsewhere.
+fn a_copy_without_room_for_a_channel() {
+    let mut host = Host::new();
+    let tool = handles(&mut host, no_files(), &[b"tool"]);
+    let agent = handles_in(&mut host, &[b"agent"]);
+    host.grant(Actor::Host, agent, tool, Rights::MESSAGE, b"tool")
+        .expect("message right");
+    host.grant(Actor::Host, agent, agent, Rights::MESSAGE, b"self")
+        .expect("a handle on itself");
+    until_printed(&mut host, agent, "first re:ping\nready\n");
+    // What a copy takes, before the new ends replace the old ones.
+    let before = crate::cell::open_sockets();
+    let copy = host.fork(agent, 1).expect("forked")[0];
+    let copied = crate::cell::open_sockets() - before;
+    assert!(host.kill(copy));
+    host.run_until(crate::cell::now_ns() + 20_000_000, |_| false);
+    assert_eq!(crate::cell::open_sockets(), before);
+    let mut fillers = Vec::new();
+    let mut left = rhizo_net::SOCKETS_MAX - before - copied - 1;
+    while left > 0 {
+        let n = left.min(1000);
+        let count = alloc::format!("{n}");
+        let filler = handles_in(&mut host, &[b"sockets", count.as_bytes()]);
+        assert!(host.set_quota(filler, Quota::NONE));
+        until_printed(&mut host, filler, "open\n");
+        fillers.push(filler);
+        left -= n;
+    }
+    let copy = host.fork(agent, 1).expect("forked")[0];
+    assert_eq!(host.held(copy).len(), 2, "its two cell handles");
+    for filler in fillers {
+        assert!(host.kill(filler));
+    }
+    go(&mut host, copy);
+    host.run(|h| h.finished(copy).is_some());
+    go(&mut host, agent);
+    host.run(|h| [agent, copy, tool].iter().all(|&c| h.finished(c).is_some()));
+    assert_eq!(output(&host, copy), "old eof\nnew re:new\ninner eof\n");
+    assert_eq!(
+        output(&host, agent),
+        "first re:ping\nready\nold re:again\ninner queued\n"
+    );
     assert!(host.tree().is_empty());
 }
 

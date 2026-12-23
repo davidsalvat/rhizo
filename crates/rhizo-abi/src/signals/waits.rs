@@ -94,6 +94,7 @@ fn take_mask<F, M, T, A: Frames, S: Services>(
     let t = entry(&mut cell.signals, cx, tid)?;
     t.saved = Some(t.saved.unwrap_or(t.mask));
     t.mask = set & !UNBLOCKABLE;
+    super::drop_ignored(cell, cx, tid);
     Ok(())
 }
 
@@ -404,6 +405,44 @@ pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
     }
 }
 
+/// Whether posting `n` into `cell` would end a thread's wait, decided from
+/// the cell's records alone: what [`wake_waiters`] would then do, which
+/// may write the cell's memory (a sleep's time left, a wait's
+/// `siginfo`). A signal the post drops (for a thread the cell does not
+/// have, or ignored and held by no block), or that every waiting thread it
+/// may go to blocks and does not wait for, wakes none.
+pub(crate) fn wakes(cell: &Cell, n: &rhizo_cell::signals::Notice) -> bool {
+    let b = signals::bit(n.sig);
+    let dropped = match cell.signals.as_deref() {
+        Some(s) => s.drops(n.sig, n.tid),
+        // No record: nothing blocked, every action the default.
+        None => signals::Action::default().ignores(n.sig) && b & UNBLOCKABLE == 0,
+    };
+    if dropped {
+        return false;
+    }
+    cell.threads
+        .iter()
+        .filter(|t| (n.tid == 0 || t.tid == n.tid) && waits(t.wait))
+        .any(|t| {
+            let Some(s) = cell.signals.as_deref() else {
+                return true; // not dropped: its default action acts
+            };
+            let waited = matches!(t.wait, Wait::Sleep(_))
+                && s.thread(t.tid).is_some_and(
+                    |ts| matches!(ts.blocking, Blocking::TimedWait { set, .. } if set & b != 0),
+                );
+            let open = s.mask(t.tid) & b & !UNBLOCKABLE == 0;
+            let acts = b & UNBLOCKABLE != 0 || !s.action(n.sig).ignores(n.sig);
+            waited || (open && acts)
+        })
+}
+
+/// Whether a thread in `wait` waits in a call a signal can end.
+fn waits(wait: Wait) -> bool {
+    !matches!(wait, Wait::Ready | Wait::Commit { .. })
+}
+
 /// The waiting thread's call is over (it runs next); its saved mask stays
 /// for the frame of the handler it runs.
 fn running_off(s: &mut Signals, tid: u32) {
@@ -418,6 +457,11 @@ fn for_thread(s: &Signals, tid: u32, current: u32, order: &[u32]) -> Option<u8> 
     let mut set = s.pending_for(tid) & !(s.mask(tid) & !UNBLOCKABLE);
     while set != 0 {
         let sig = set.trailing_zeros() as u8 + 1;
+        // One a block held while ignored wakes nothing.
+        if signals::bit(sig) & UNBLOCKABLE == 0 && s.action(sig).ignores(sig) {
+            set &= set - 1;
+            continue;
+        }
         let own = s
             .thread(tid)
             .is_some_and(|t| t.pending & signals::bit(sig) != 0)

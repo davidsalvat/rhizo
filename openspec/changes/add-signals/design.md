@@ -172,7 +172,17 @@ order that does not; if all block it, it stays pending on the cell.
 Delivery of one signal, in `kernel/src/cell/signals.rs` over the
 library's pure functions:
 
-- Ignored (`SIG_IGN`, or `SIG_DFL` whose default is to ignore): dropped.
+- Ignored (`SIG_IGN`, or `SIG_DFL` whose default is to ignore): dropped,
+  unless a block holds it, as on Linux. One directed to a thread is kept
+  while that thread blocks it; one for the cell while any of its threads
+  does (POSIX leaves the process-directed case open; Linux looks at the
+  thread the sender named, which a cell's sender cannot). A kept one is
+  never delivered and wakes nothing. It is dropped once no block holds
+  it while it is still ignored (when a thread's mask changes, and before
+  any delivery), and when `sigaction` sets an action that ignores it,
+  and when the last thread that blocks it exits, its room given back.
+  `sigwait`, `sigtimedwait` and `signalfd` take it while blocked, which
+  is how supervisors wait for `SIGCHLD`.
 - Default action `terminate`: the cell ends (D7).
 - A handler: the thread's FP/SIMD state goes to memory if this CPU
   holds it (`fp_save_thread`, design D1 of `lazy-fp-switch`), the frame
@@ -800,3 +810,51 @@ Task 2.5:
   An alternate stack in the kernel half is refused by `sigaltstack`
   itself with `EFAULT`, before any signal, so no frame is ever built
   there.
+- A cell at EL0 cannot read most of `PSTATE`, so what AArch64 loads of
+  a forged one is checked on the host:
+  `frames_load_only_the_pstate_bits_of_a_cell` sets each of its 64 bits
+  in turn and finds only `NZCV` and `SSBS` loaded. `forged_sigreturn`
+  shows the same frames come back in the kernel.
+- `signal_storm` cannot count how many real-time signals the sender gets
+  0 for. Notices wait up to 64 per target until the host posts them,
+  and the host drops those past the child's queue (task 2.4 above), so
+  the count depends on how often the host passes. The test checks what
+  is fixed: the sends and refusals add up, at least one is `EAGAIN`,
+  the child finds each of the 29 standard signals it may block once,
+  those whose action ignores them too (kept while blocked, as on
+  Linux), and exactly 64 real-time ones, and its kernel memory stays within its limit.
+- The random-calls test with handlers is the fuzzer's `handlers` mode
+  (`syscall_fuzzer_with_handlers`). It sends signals with the calls
+  that do so, but `SIGKILL` and `SIGSTOP` are made `SIGUSR1`, and it
+  leaves out `rt_sigaction`, which could take a handler away. Every
+  other such call is aimed at the fuzzer itself: on x86_64 none of the
+  random targets the seed gives named it, so no handler ran.
+- The storm's child finds all 29 standard signals a cell may block.
+  Linux gives 28 for the same program: there a stop signal sent after
+  `SIGCONT` discards the pending `SIGCONT`, and one `SIGCONT` discards
+  the pending stop signals. No cell is ever stopped here, so neither
+  discards the other.
+- The timer's calls are in `crates/rhizo-abi/src/signals/timer.rs`. A
+  timer is posted as `SIGALRM` with `si_code` `SI_KERNEL` when the
+  thread's turn starts, before what it can take is delivered; one with
+  an interval is armed again past now, periods missed skipped as
+  Linux's timer forwarding does. `getitimer` truncates to microseconds
+  and shows 1 µs left on a running timer that is due, as Linux does;
+  `setitimer` with a null setting stops the timer, as Linux takes it.
+  Arming returns `Outcome::Signal`, so the CPUs of a cell whose threads
+  run on several look at the turn start for the timer too.
+- A due timer is the one thing that gives a turn to a thread that
+  waits (`Threads::next` counts it). At such a turn `run_slice` fires
+  the timer alone and runs a thread it woke; if it woke none (the
+  signal ignored, or blocked by every thread), the cell is filed again
+  with its next deadline, its code not run, so a timer every
+  microsecond costs what a loop of 1 ns sleeps does. A cell whose
+  threads run on several CPUs fires it under the cell lock where a CPU
+  chooses a thread and finds none, then chooses once more.
+- The CPython cell's files gain `cells/python/alarm_demo.py`, which
+  CPython's test runs: the standard library is packed from what the
+  scripts import, and none imported `signal` before.
+- `alarm_and_itimer` holds the medians of 5 pauses and of 9 busy loops
+  to the spec's bounds, and fails on any one timer that is early: on a
+  loaded host the virtual CPU stops while its clock runs, and single
+  tries came late (38 ms for a 20 ms timer once on x86_64 TCG).

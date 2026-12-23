@@ -162,6 +162,10 @@ pub struct Cell {
     /// first changes an action or a mask, sets an alternate stack, arms its
     /// timer or is sent a signal it does not ignore.
     pub signals: Option<alloc::boxed::Box<signals::Signals>>,
+    /// Its program ran, here or in the cell a snapshot or copy came from:
+    /// it may hold its numbers (`getpid`, `gettid`, a futex owner). Only a
+    /// cell that never ran may be [renumbered](Self::renumber) freely.
+    pub ran: bool,
 }
 
 impl Cell {
@@ -190,15 +194,23 @@ impl Cell {
             tracked: false,
             cpu: cpu::Profile::HOST,
             signals: None,
+            ran: false,
         }
     }
 
-    /// Gives a cell that has not run its number in its domain, and its only
-    /// thread the same identifier, as thread identifiers derive from the
-    /// cell's. A cell that ran keeps its threads' identifiers, which its
-    /// program may have kept: set [`pid`](Self::pid) alone.
+    /// Gives a cell that never [ran](Self::ran) its number in its domain,
+    /// and its only thread the same identifier, as thread identifiers
+    /// derive from the cell's. What the kernel keeps by the thread's
+    /// identifier follows it (its signal entry, the real-time signals
+    /// queued for it: a cell may be sent signals before it first runs). A
+    /// cell that ran keeps its threads' identifiers, which its program may
+    /// have kept: set [`pid`](Self::pid) alone.
     pub fn renumber(&mut self, pid: u32) {
+        let old = self.threads.current().tid;
         self.threads.renumber(pid);
+        if let Some(s) = self.signals.as_deref_mut() {
+            s.renumber(old, pid);
+        }
         self.pid = pid;
     }
 
@@ -576,7 +588,7 @@ pub mod testing {
             }
         }
 
-        fn share(&mut self, phys: u64) {
+        fn share(&mut self, phys: u64, _: PageSize) {
             let refs = &mut self
                 .live
                 .get_mut(&phys)
@@ -586,20 +598,28 @@ pub mod testing {
             *refs += 1;
         }
 
-        fn is_shared(&self, phys: u64) -> bool {
+        fn is_shared(&self, phys: u64, _: PageSize) -> bool {
             self.live.get(&phys).is_some_and(|e| e.1 > 1)
         }
 
-        fn release(&mut self, phys: u64, size: PageSize) -> bool {
-            let kept = self.kept.contains(&phys) && self.is_shared(phys);
+        fn release(&mut self, phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
+            let shared = self.is_shared(phys, size);
             self.free(phys, size);
-            !kept
+            back(match shared {
+                true if self.kept.contains(&phys) => None,
+                true => Some(0),
+                false => Some(size.bytes() / FRAME_SIZE),
+            });
         }
 
-        fn try_share(&mut self, phys: u64) -> bool {
+        fn is_kept(&self, phys: u64) -> bool {
+            self.kept.contains(&phys)
+        }
+
+        fn try_share(&mut self, phys: u64, size: PageSize) -> bool {
             let full = self.live.get(&phys).is_some_and(|e| e.1 >= self.max_refs);
             if !full {
-                self.share(phys);
+                self.share(phys, size);
             }
             !full
         }
@@ -640,6 +660,27 @@ mod tests {
     }
 
     use super::*;
+
+    /// A renumbered cell's thread keeps its blocked mask and the signals
+    /// pending for it alone: they follow the new identifier.
+    #[test]
+    fn renumber_takes_the_signal_record_along() {
+        use signals::{Info, SIGRTMIN, SIGUSR1};
+        let mut cell = Cell::new(5, 0, 0x40_0000, 0x7000_0000, 0x50_0000);
+        cell.renumber(1);
+        let mut s = alloc::boxed::Box::new(signals::Signals::new());
+        s.thread_mut(1).mask = signals::bit(SIGUSR1);
+        s.post(SIGUSR1, 1, Info::default()).unwrap();
+        s.post(SIGRTMIN, 1, Info::default()).unwrap();
+        cell.signals = Some(s);
+        cell.renumber(4);
+        assert_eq!(cell.threads.current().tid, 4);
+        let s = cell.signals.as_deref().unwrap();
+        assert_eq!(s.mask(4), signals::bit(SIGUSR1), "the mask follows");
+        let both = signals::bit(SIGUSR1) | signals::bit(SIGRTMIN);
+        assert_eq!(s.pending_for(4), both, "so do its signals");
+        assert_eq!(s.deliverable(4), Some(SIGRTMIN), "SIGUSR1 stays blocked");
+    }
 
     use crate::testing::CountingFrames;
     use rhizo_hal::testing::FakePhysicalMemory;
@@ -860,7 +901,7 @@ mod tests {
                         phys
                     }
                 };
-                frames.share(phys);
+                frames.share(phys, PageSize::Small);
                 Some(phys)
             };
         let (pt, layout) = map_program::<X86_64, _, _>(

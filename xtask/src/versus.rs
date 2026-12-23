@@ -171,6 +171,7 @@ fn rhizo(opts: &Options, guest: &Guest, mib: u16) -> Result<(Samples, String)> {
         shard: None,
         selfcheck: None,
         control: false,
+        broker: false,
         vsock: None,
     };
     let (mut samples, mut digest) = (Samples::new(), String::new());
@@ -264,7 +265,8 @@ pub fn parse_rhizo(output: &str, pss: &[(String, u64)], samples: &mut Samples) -
                 digest = Some(get("digest")?.to_string());
             }
             "diff" => add(samples, "diff_bytes", "bytes", number(get("bytes")?)?),
-            op @ ("cold" | "request" | "suspend" | "suspend_diff" | "resume") => {
+            "save_diff_file" => add(samples, "save_diff_bytes", "bytes", number(get("bytes")?)?),
+            op @ ("cold" | "request" | "suspend" | "suspend_diff" | "save_diff" | "resume") => {
                 for ns in get("ns")?.split(',') {
                     add(samples, &format!("{op}_us"), "us", number(ns)? / 1e3);
                 }
@@ -377,13 +379,14 @@ fn firecracker(
             remove_snapshot(&full);
             match taken {
                 Ok(()) => {
+                    // Its diff snapshot is a file already: the same
+                    // figures face Rhizo's diff save (task 4.2 of
+                    // `diff-save`).
+                    let bytes = snapshot_bytes(&diff)? as f64;
                     add(samples, "suspend_diff_us", "us", elapsed);
-                    add(
-                        samples,
-                        "diff_bytes",
-                        "bytes",
-                        snapshot_bytes(&diff)? as f64,
-                    );
+                    add(samples, "save_diff_us", "us", elapsed);
+                    add(samples, "diff_bytes", "bytes", bytes);
+                    add(samples, "save_diff_bytes", "bytes", bytes);
                     remove_snapshot(&diff);
                 }
                 Err(why) => {
@@ -629,6 +632,11 @@ pub fn table(results: &Results, sizes: &[u16]) -> String {
         ),
         ("snapshot_bytes".into(), "Snapshot size".into()),
         ("diff_bytes".into(), "Diff snapshot size".into()),
+        (
+            "save_diff_us".into(),
+            "Diff saved as a file after one request".into(),
+        ),
+        ("save_diff_bytes".into(), "Diff file size".into()),
         ("resume_us".into(), "Resume until the answer".into()),
     ];
     for n in COPIES {
@@ -718,7 +726,9 @@ mod tests {
     /// `incremental-suspend`).
     const DIFF: &str = "\
         rhizo-compare op=suspend_diff ns=40000,60000\n\
-        rhizo-compare op=diff bytes=12288\n";
+        rhizo-compare op=diff bytes=12288\n\
+        rhizo-compare op=save_diff ns=70000,90000\n\
+        rhizo-compare op=save_diff_file bytes=20480\n";
 
     fn pss() -> Vec<(String, u64)> {
         vec![
@@ -747,6 +757,8 @@ mod tests {
         assert_eq!(get("snapshot_bytes", "bytes"), vec![16846848.0]);
         assert_eq!(get("suspend_diff_us", "us"), vec![40.0, 60.0]);
         assert_eq!(get("diff_bytes", "bytes"), vec![12288.0]);
+        assert_eq!(get("save_diff_us", "us"), vec![70.0, 90.0]);
+        assert_eq!(get("save_diff_bytes", "bytes"), vec![20480.0]);
     }
 
     #[test]
@@ -794,6 +806,10 @@ mod tests {
         parse_rhizo(&format!("{BOOT}{DIFF}"), &pss(), &mut samples).expect("parsed");
         let mut metrics = Vec::new();
         push(&mut metrics, 16, "rhizo", "firecracker", samples);
+        let mut linux = Samples::new();
+        add(&mut linux, "save_diff_us", "us", 4000.0);
+        add(&mut linux, "save_diff_bytes", "bytes", 1048576.0);
+        push(&mut metrics, 16, "linux", "firecracker", linux);
         let results = Results {
             environment: "compare".into(),
             date: "2026-12-21".into(),
@@ -811,6 +827,16 @@ mod tests {
             table.contains(
                 "| Diff snapshot after one request | 50 µs (p90 60 µs, 2 runs) | — | — |"
             ),
+            "{table}"
+        );
+        assert!(
+            table.contains(
+                "| Diff saved as a file after one request | 80 µs (p90 90 µs, 2 runs) | 4.0 ms (p90 4.0 ms, 1 runs) | 50.0× |"
+            ),
+            "{table}"
+        );
+        assert!(
+            table.contains("| Diff file size | 20 KiB (p90 20 KiB, 1 runs) | 1.0 MiB (p90 1.0 MiB, 1 runs) | 51.2× |"),
             "{table}"
         );
     }

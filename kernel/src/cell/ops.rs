@@ -171,7 +171,10 @@ impl Host {
         allow(dead_code, reason = "used by the reference workloads")
     )]
     pub fn wake(&mut self, id: u32) -> bool {
-        let Some((mut live, _)) = self.take_cell(id) else {
+        // Only its threads change: parked, it stays so, and gets its tables
+        // back when it runs (`run_slice`), not here, where memory may be
+        // short and the wake-up would be lost.
+        let Some((mut live, _)) = self.take_to_end(id) else {
             return false;
         };
         live.host_wake = live.cell.threads.wake_at().is_none();
@@ -209,7 +212,7 @@ impl Host {
     #[cfg(feature = "ktest")]
     pub fn frame_of(&mut self, id: u32, addr: u64) -> Option<u64> {
         self.with_live(id, |live| {
-            park::unpark(live).then_some(())?;
+            park::unpark_to_look(live).then_some(())?;
             let pt = PageTable::<Format>::from_root(live.cell.root);
             pt.translate(&DirectMap, addr)
                 .map(|t| t.phys & !(FRAME_SIZE - 1))

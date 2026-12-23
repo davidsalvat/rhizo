@@ -7,6 +7,7 @@
 
 use crate::Registers;
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 
 /// `-ETIMEDOUT`, the result of a futex wait that timed out.
 const ETIMEDOUT: u64 = -110i64 as u64;
@@ -96,6 +97,45 @@ impl Thread {
                 self.regs.gpr[0] = ETIMEDOUT;
             }
             self.wait = Wait::Ready;
+        }
+    }
+}
+
+/// Swaps two records. On x86_64 by three plain copies, each one string
+/// instruction there; elsewhere in place, as those are calls that move half
+/// as much again, and `mem::swap` swaps a value this size byte by byte on a
+/// strict-alignment target.
+fn trade_places(a: &mut Thread, b: &mut Thread) {
+    if !cfg!(target_arch = "x86_64") {
+        return trade_words(a, b);
+    }
+    let a: *mut Thread = a;
+    // SAFETY: `a` and `b` are two distinct, valid, aligned records; each is
+    // read once and written once, and nothing between can panic, so neither
+    // is dropped or duplicated.
+    unsafe {
+        let next = core::ptr::read(b);
+        core::ptr::copy_nonoverlapping(a, b, 1);
+        a.write(next);
+    }
+}
+
+/// Swaps two records 32 bytes at a time.
+fn trade_words(a: &mut Thread, b: &mut Thread) {
+    type Words = [MaybeUninit<u64>; 4];
+    const { assert!(size_of::<Thread>().is_multiple_of(size_of::<Words>())) };
+    const { assert!(align_of::<Thread>() >= align_of::<Words>()) };
+    let a = core::ptr::from_mut(a).cast::<Words>();
+    let b = core::ptr::from_mut(b).cast::<Words>();
+    for i in 0..size_of::<Thread>() / size_of::<Words>() {
+        // SAFETY: `a` and `b` are two distinct, valid records, made whole of
+        // such pieces and at least as aligned (asserted above); any bytes
+        // make a piece, padding included. Nothing here panics or looks at a
+        // record before all its pieces are in their place.
+        unsafe {
+            let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (a.add(i).read(), b.add(i).read());
+            a.add(i).write([b0, b1, b2, b3]);
+            b.add(i).write([a0, a1, a2, a3]);
         }
     }
 }
@@ -240,27 +280,39 @@ impl Threads {
     /// bitset intersecting `bitset`, in the order they run after the
     /// current one; their wait returns 0. Returns how many it woke.
     pub fn wake(&mut self, addr: u64, bitset: u32, n: u32) -> u32 {
-        let mut woken = 0;
+        self.requeue(addr, bitset, n, 0, addr)
+    }
+
+    /// [`wake`](Self::wake), then moves up to `moves` of the other threads
+    /// it could have woken to the word at `to`, where they go on waiting
+    /// with their bitset and deadline. Returns how many it woke and moved.
+    pub fn requeue(&mut self, addr: u64, bitset: u32, wakes: u32, moves: u32, to: u64) -> u32 {
+        let (mut woken, mut moved) = (0, 0);
         for t in self
             .others
             .iter_mut()
             .chain(core::iter::once(&mut self.current))
         {
-            if woken == n {
+            if woken == wakes && moved == moves {
                 break;
             }
             if let Wait::Futex {
                 addr: a, bitset: b, ..
-            } = t.wait
-                && a == addr
-                && b & bitset != 0
+            } = &mut t.wait
+                && *a == addr
+                && *b & bitset != 0
             {
+                if woken == wakes {
+                    *a = to;
+                    moved += 1;
+                    continue;
+                }
                 t.wait = Wait::Ready;
                 t.regs.gpr[0] = 0;
                 woken += 1;
             }
         }
-        woken
+        woken + moved
     }
 
     /// Makes thread `tid` the current one (the caller of a system call, when
@@ -324,18 +376,7 @@ impl Threads {
                 // order before it. The two records trade places, and only
                 // the ones after `i` move: with two threads, nothing does
                 // (design D2 of `fast-thread-switch-aarch64`).
-                let slot: *mut Thread = &mut self.others[i];
-                let current: *mut Thread = &mut self.current;
-                // SAFETY: `slot` and `current` are two distinct, valid,
-                // aligned records; each is read once and written once, and
-                // nothing between can panic, so neither is dropped or
-                // duplicated. Three plain copies: `mem::swap` swaps a value
-                // this size byte by byte on a strict-alignment target.
-                unsafe {
-                    let next = slot.read();
-                    slot.copy_from_nonoverlapping(current, 1);
-                    current.write(next);
-                }
+                trade_places(&mut self.current, &mut self.others[i]);
                 self.others[i..].rotate_left(1);
                 true
             }
@@ -405,6 +446,28 @@ mod tests {
             addr,
             bitset,
             until,
+        }
+    }
+
+    /// Both ways to swap two records, whichever this architecture uses,
+    /// move every field, the last register included.
+    #[test]
+    fn records_trade_places_whole() {
+        let filled = |m: u64| Thread {
+            tid: m as u32,
+            regs: Registers {
+                gpr: core::array::from_fn(|i| m << 32 | i as u64),
+                fp: crate::FpState(core::array::from_fn(|i| m << 40 | i as u64)),
+                ..regs(m)
+            },
+            clear_tid: m + 1,
+            wait: futex(m + 2, 3, Some(m + 4)),
+            done: m as u32 + 5,
+        };
+        for swap in [trade_places, trade_words] {
+            let (mut a, mut b) = (filled(100), filled(200));
+            swap(&mut a, &mut b);
+            assert_eq!((a, b), (filled(200), filled(100)));
         }
     }
 

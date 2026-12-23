@@ -478,7 +478,7 @@ As built (task 3.2b):
 The volume's **contents never enter a snapshot**: they outlive it by
 design. A snapshot holds how the cell reaches them.
 
-**Record (a format version of its own, given when the code starts).** For
+**Record (format version 20).** For
 each volume: label, rights, mount point, volume identity and the last commit when it was taken. For each
 description open on it: which volume, the file's number and the commit
 that made it (so a reused number is not taken for the same file), offset
@@ -499,6 +499,53 @@ before adds none of these.
 | `load --bind-volume LABEL=NAME` | Granted with at most the recorded rights and reopened. Refused if the identity differs or the volume is **older** than the record. If it is newer, it loads and the reply says so |
 
 In a bundle a binding applies to every member that holds the label.
+
+**As built (task 3.3).**
+
+- The commit recorded is the one that holds every change made when the
+  cell was suspended, durable or not: a file made since the last commit
+  is named by that one, so a volume that never reached it is older than
+  the record.
+- A mount is named by the inode of its mount point, in the files section
+  and in a thread's wait. An open file whose node is no longer the one
+  recorded fails with `EIO`, alone.
+- A thread's `done` takes the upper half of the word that holds its
+  identifier, which version 19 refused unless it was zero: the step from
+  19 changes the version alone. More than a call moves (`0x7ffff000`) is
+  refused.
+- While a cell is suspended the kernel holds the nodes it has open (a
+  table beside the store's), until its resume, its end or the end of its
+  grant. Without that, a file it removed goes, and another cell's file
+  can take its number **in the same commit**, which the record does not
+  tell apart. So `save` waits for the commit recorded while the cell is
+  still suspended, before its bytes leave the kernel (task 4.2).
+- Those nodes move out of the cell's files as it is suspended: nothing is
+  allocated for them in the volume. What they take in the kernel counts
+  against the memory of the suspended cell; past its limit, or without
+  room for the table's entry, the suspend is refused and the cell runs on.
+- A write or truncation through a live view needs the view's right to
+  write, whatever the descriptor's flags say: a snapshot's flags come
+  from bytes anyone may have written.
+- `save --with-views` keeps a volume's record and what is open on it.
+
+**As built (task 3.3b).**
+
+- A copy's grant on a volume has `read` only, and so has its mount: the
+  right is looked at where each call reaches the volume, so descriptors that
+  were open for writing get `EROFS` too. A copy of a copy is the same.
+- A copy takes over a call its source was making. It repeats the call from
+  the bytes already moved: a read goes on; a write returns those bytes, or
+  `EROFS` if there were none.
+  A thread waiting for a commit waits for it in the copy as well.
+- A template keeps the source's grant, so the volume stays attached while no
+  copy runs. Revoking that grant takes the volume from the template and from
+  every copy.
+- A copy restored from a template's snapshot finds each view by the key of
+  the template's grant, not by its label: the grants of owners have none.
+- A child a cell makes gets no volume, nor any other view: its calls in
+  progress on one end with `EIO`.
+- To let one copy write, the host revokes its grant and grants the volume
+  again: a cell holds one grant on a volume.
 
 **Why copies only read.** Two copies of one agent believe they are the
 same process: same buffers, same open database, same position. Both
@@ -531,10 +578,10 @@ Alternatives:
   [--label L]` for a running cell; `rhizo revoke` as for any grant.
 - `rhizo load --bind-volume LABEL=NAME`.
 
-Protocol version 8: requests `volumes`, `volume-create` and
-`volume-remove`, a `Grantable` for volumes with a path, and lists of
+The next free protocol version (given when task 4.1 starts): requests
+`volumes`, `volume-create` and `volume-remove`, a `Grantable` for volumes with a path, and lists of
 volumes at the end of `run` and `load`, written only when not empty.
-`encode_as(7)` refuses each. An attach that reads a large log answers
+Encoded for the version before, each is refused. An attach that reads a large log answers
 when done, cells running meanwhile, as a `load` does.
 
 ## D10. Cost

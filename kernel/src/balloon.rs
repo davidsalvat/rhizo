@@ -46,7 +46,7 @@ static LONGEST_DUE_NS: AtomicU64 = AtomicU64::new(0);
 static REPORTED: AtomicUsize = AtomicUsize::new(0);
 
 /// How long a report waits for the device before it is given up on.
-const WAIT_NS: u64 = 1_000_000_000;
+pub(crate) const WAIT_NS: u64 = 1_000_000_000;
 
 /// When a report stops waiting: [`WAIT_NS`] after it starts by the clock,
 /// or after 2^28 looks at the device if the clock's frequency is unknown.
@@ -205,16 +205,7 @@ fn reports(aged: bool) -> usize {
 /// or `None` if the device does not answer.
 fn send(aged: bool) -> Option<(usize, usize)> {
     let mut blocks = [0u64; REPORT_MAX];
-    let (n, room) = memory::with_frames(|f| {
-        let spare = (f.free_frames() as u64).saturating_sub(memory::kept_frames(f) + ROOM);
-        let room = (spare / BLOCK_FRAMES as u64).min(REPORT_MAX as u64) as usize;
-        let n = match aged {
-            true => f.take_aged(&mut blocks[..room]),
-            false => f.take_reportable(&mut blocks[..room]),
-        };
-        (n, room)
-    })
-    .unwrap_or((0, 0));
+    let (n, room) = take_out(aged, &mut blocks);
     if n == 0 {
         return Some((0, room));
     }
@@ -226,18 +217,80 @@ fn send(aged: bool) -> Option<(usize, usize)> {
         // The device may still discard them: they stay out of the
         // allocator, and nothing more is reported.
         PRESENT.store(false, Ordering::Release);
+        // Never back: nobody waits for them.
+        memory::with_frames(|_| {
+            memory::OUT.fetch_sub(frames(n), Ordering::Release);
+            memory::ROUNDS.fetch_add(1, Ordering::Release);
+        });
         say(format_args!(
             "no answer in {WAIT_NS} ns: {n} blocks kept out, reporting stops"
         ));
         return None;
     }
-    memory::with_frames(|f| {
-        for &at in &blocks[..n] {
-            f.return_reported(at);
-        }
-    });
+    give_back(&blocks[..n]);
     REPORTED.fetch_add(n, Ordering::Relaxed);
     Some((n, room))
+}
+
+/// Takes free blocks out of the allocator for a report, those free over a
+/// whole period only if `aged`, leaving it [`ROOM`] beyond what it keeps;
+/// returns how many, and how many it had room for. They count in
+/// [`memory::OUT`] from the same step: whoever finds the allocator short
+/// meanwhile waits for them.
+fn take_out(aged: bool, blocks: &mut [u64; REPORT_MAX]) -> (usize, usize) {
+    memory::with_frames(|f| {
+        let spare = (f.free_frames() as u64).saturating_sub(memory::kept_frames(f) + ROOM);
+        let room = (spare / BLOCK_FRAMES as u64).min(REPORT_MAX as u64) as usize;
+        let n = match aged {
+            true => f.take_aged(&mut blocks[..room]),
+            false => f.take_reportable(&mut blocks[..room]),
+        };
+        memory::OUT.fetch_add(frames(n), Ordering::Release);
+        (n, room)
+    })
+    .unwrap_or((0, 0))
+}
+
+/// Gives blocks the device has read back to the allocator, out of
+/// [`memory::OUT`] in the same step, which ends a round
+/// ([`memory::ROUNDS`]).
+fn give_back(blocks: &[u64]) {
+    memory::with_frames(|f| {
+        for &at in blocks {
+            f.return_reported(at);
+        }
+        memory::OUT.fetch_sub(frames(blocks.len()), Ordering::Release);
+        memory::ROUNDS.fetch_add(1, Ordering::Release);
+    });
+}
+
+/// The frames of `n` blocks.
+fn frames(n: usize) -> u64 {
+    (n * BLOCK_FRAMES) as u64
+}
+
+/// Holds the free blocks a report would take out of the allocator, as it
+/// does, then tells `held` how many frames; gives them back in `rounds`
+/// rounds `hold_ns` apart, the others still out, as a report's rounds.
+#[cfg(feature = "ktest")]
+pub fn hold_as_reported(rounds: usize, hold_ns: u64, held: impl FnOnce(u64)) {
+    let mut out = alloc::vec::Vec::with_capacity(16 * REPORT_MAX);
+    let mut blocks = [0u64; REPORT_MAX];
+    loop {
+        let (n, _) = take_out(false, &mut blocks);
+        out.extend_from_slice(&blocks[..n]);
+        if n < REPORT_MAX {
+            break;
+        }
+    }
+    held(frames(out.len()));
+    for round in out.chunks(out.len().div_ceil(rounds).max(1)) {
+        let t0 = crate::cell::now_ns();
+        while crate::cell::now_ns() - t0 < hold_ns {
+            core::hint::spin_loop();
+        }
+        give_back(round);
+    }
 }
 
 /// The first balloon device among the virtio-mmio transports the platform
@@ -292,7 +345,7 @@ fn pci_device(alloc: &mut dyn FnMut() -> Option<u64>) -> Option<(String, Device)
         };
         let probed = match (regs(r.common), regs(r.notify), regs(r.device)) {
             (Ok(c), Ok(n), Ok(d)) => {
-                let transport = pci::Transport::new(c, n, r.notify_multiplier, d);
+                let transport = pci::Transport::new(c, n, r.notify.1, r.notify_multiplier, d);
                 VirtioBalloon::probe_pci(transport, DirectMap, alloc).map_err(|e| format!("{e:?}"))
             }
             (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => Err(format!("{e:?}")),

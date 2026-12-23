@@ -14,6 +14,47 @@ const RW: OpenFlags = OpenFlags {
     append: false,
     directory: false,
 };
+/// As on Linux, asking to make what a read-only view already has, the
+/// directory `dir` and its first file, is no change: `mkdir` and `O_EXCL`
+/// say it exists, and `O_CREAT` opens it for reading. What is missing on
+/// the way is missing.
+fn what_exists_in_a_read_only_view(fs: &mut Fs, dir: &[u8]) {
+    let file = names(fs, dir)[2].clone();
+    let file = [dir, b"/", &file[..]].concat();
+    assert_eq!(fs.mkdir(None, dir), Err(Error::Exists));
+    assert_eq!(fs.mkdir(None, &file), Err(Error::Exists));
+    let write = OpenFlags {
+        create: false,
+        ..RW
+    };
+    assert_eq!(fs.open(None, dir, write, 2).err(), Some(Error::IsDir));
+    assert_eq!(fs.open(None, dir, RW, 2).err(), Some(Error::IsDir));
+    let slash = [&file[..], b"/"].concat();
+    let read_only = Err(Error::ReadOnly);
+    assert_eq!(fs.unlink(None, &slash, false), read_only);
+    assert_eq!(fs.rename(None, &slash, None, &file), read_only);
+    let create = OpenFlags {
+        create: true,
+        ..RDONLY
+    };
+    assert_eq!(fs.open(None, dir, create, 0).err(), Some(Error::IsDir));
+    let fd = fs.open(None, &file, create, 0).unwrap();
+    assert!(read_fd(fs, fd).is_ok());
+    fs.close(fd).unwrap();
+    let new = OpenFlags {
+        exclusive: true,
+        ..RW
+    };
+    assert_eq!(fs.open(None, &file, new, 2).err(), Some(Error::Exists));
+    let missing = [dir, b"/no/x"].concat();
+    let new_dir = [dir, b"/new/"].concat();
+    assert_eq!(fs.open(None, &new_dir, create, 0).err(), Some(Error::IsDir));
+    assert_eq!(fs.mkdir(None, &new_dir), Err(Error::ReadOnly));
+    assert_eq!(fs.open(None, &slash, create, 0).err(), Some(Error::IsDir));
+    assert_eq!(fs.open(None, &missing, RW, 2).err(), Some(Error::NotFound));
+    assert_eq!(fs.mkdir(None, &missing), Err(Error::NotFound));
+}
+
 const RDONLY: OpenFlags = OpenFlags {
     read: true,
     write: false,
@@ -30,14 +71,20 @@ const DIR: OpenFlags = OpenFlags {
 const MIB: usize = 1 << 20;
 
 /// The host tests' lock: taking it twice is a bug, not a wait.
-impl Lock for Mutex<Tables> {
+impl Lock for Mutex<Tree> {
     fn with(&self, f: &mut dyn FnMut(&mut Tables)) {
-        f(&mut self.try_lock().expect("a volume is never locked twice"));
+        let mut tree = self.try_lock().expect("a volume is never locked twice");
+        f(tree.tables());
+    }
+
+    fn copy(&self) -> Option<Box<dyn Lock>> {
+        let mut tree = self.try_lock().expect("a volume is never locked twice");
+        Some(Box::new(Mutex::new(tree.copy())))
     }
 }
 
 fn lock(tree: Tables) -> Box<dyn Lock> {
-    Box::new(Mutex::new(tree))
+    Box::new(Mutex::new(Tree::new(tree)))
 }
 
 fn read_fd(fs: &mut Fs, fd: Fd) -> Result<Vec<u8>> {
@@ -146,6 +193,7 @@ fn snapshot_view_shares_blocks_and_keeps_the_grant() {
         ro
     );
     assert_eq!(receiver.bind_name(None, b"/mnt/data/sock", 5), ro);
+    what_exists_in_a_read_only_view(&mut receiver, b"/mnt/data/sub");
     let fd = receiver.open(None, b"/mnt/data/f1", RDONLY, 0).unwrap();
     assert_eq!(receiver.write(fd, b"x", None), Err(Error::BadFd));
     assert_eq!(receiver.truncate(fd, 0), Err(Error::Invalid));
@@ -315,6 +363,132 @@ fn shared() -> (Fs, Volume) {
     (owner, volume)
 }
 
+/// Spec `linux-abi`, "Renaming without replacing", and the answers of design
+/// D1 of `rename-without-replacing`: Linux's (6.18), from a C program, but
+/// for `/run/rhizo` and the mount point of a live view, which are `rename`'s.
+#[test]
+fn rename_without_replacing() {
+    let mut fs = Fs::new();
+    for file in ["/f", "/g", "/e/x", "/ro/f", "/ro/g"] {
+        fs.put_file(file.as_bytes(), file.as_bytes()).unwrap();
+    }
+    fs.mkdir(None, b"/d").unwrap();
+    fs.mkdir(None, b"/d/s").unwrap();
+    let copy = fs.snapshot(b"/ro").unwrap();
+    fs.mount_snapshot(b"/copy", &copy).unwrap();
+    let (_owner, volume) = shared();
+    fs.mount_live(b"/live", &volume, true).unwrap();
+    fs.mount_live(b"/read", &volume, false).unwrap();
+    fs.rhizo_put(Place::Chan(b"tools"), Kept::Socket(7))
+        .unwrap();
+    let charged = fs.charged();
+    for (from, to, answer) in [
+        ("/f", "/g", Error::Exists),
+        ("/f", "/f", Error::Exists),
+        ("/f", "/d", Error::Exists),
+        ("/f/", "/g", Error::Exists),
+        ("/d", "/f", Error::Exists),
+        ("/d", "/e", Error::Exists),
+        ("/d", "/d/s", Error::Exists),
+        ("/f", "/copy", Error::Exists),
+        ("/f", ".", Error::Exists),
+        ("/f", "..", Error::Exists),
+        ("/f", "/", Error::Exists),
+        ("/live/a", "/live/sub/b", Error::Exists),
+        ("/no", "/g", Error::NotFound),
+        ("/no", "/new", Error::NotFound),
+        ("/f", "/no/x", Error::NotFound),
+        ("/f/", "/new", Error::NotDir),
+        ("/f", "/new/", Error::NotDir),
+        ("/d", "/d/new", Error::Invalid),
+        (".", "/new", Error::Busy),
+        ("/copy", "/new", Error::Busy),
+        ("/f", "/copy/f", Error::CrossDevice),
+        ("/f", "/copy/new", Error::CrossDevice),
+        ("/f", "/live/a", Error::CrossDevice),
+        ("/f", "/live/new", Error::CrossDevice),
+        ("/f", "/live", Error::CrossDevice),
+        ("/live", "/new", Error::CrossDevice),
+        ("/copy/f", "/copy/g", Error::ReadOnly),
+        ("/copy/f", "/copy/new", Error::ReadOnly),
+        ("/read/a", "/read/sub/b", Error::ReadOnly),
+        ("/read/a", "/read/new", Error::ReadOnly),
+        ("/f", "/run/rhizo/chan/tools", Error::ReadOnly),
+        ("/f", "/run/rhizo/new", Error::ReadOnly),
+        ("/run/rhizo/chan/tools", "/new", Error::ReadOnly),
+    ] {
+        let got = fs.rename_new(None, from.as_bytes(), None, to.as_bytes());
+        assert_eq!(got, Err(answer), "{from} to {to}");
+    }
+    assert_eq!(fs.charged(), charged, "nothing changed");
+    for file in ["/f", "/g", "/e/x"] {
+        assert_eq!(read_all(&mut fs, file.as_bytes()).unwrap(), file.as_bytes());
+    }
+    // A free name takes files and directories, and costs what it is longer.
+    fs.rename_new(None, b"/f", None, b"/longer").unwrap();
+    assert_eq!(fs.charged(), charged + 5);
+    assert_eq!(read_all(&mut fs, b"/longer").unwrap(), b"/f");
+    fs.rename_new(None, b"/longer", None, b"/f").unwrap();
+    fs.rename_new(None, b"/d/", None, b"/e/d/").unwrap();
+    assert_eq!(names(&mut fs, b"/e/d"), list(&[".", "..", "s"]));
+    fs.rename_new(None, b"/live/a", None, b"/live/sub/a")
+        .unwrap();
+    assert_eq!(read_all(&mut fs, b"/live/sub/a").unwrap(), b"A");
+}
+
+/// Spec `linux-abi`, "Two cells take one name": holders of one live view on
+/// two threads each move a file to the same free name. One has it, and the
+/// other's file stays where it was.
+#[test]
+fn rename_without_replacing_gives_a_name_once() {
+    struct Waits(Mutex<Tables>);
+    impl Lock for Waits {
+        fn with(&self, f: &mut dyn FnMut(&mut Tables)) {
+            f(&mut self.0.lock().unwrap());
+        }
+    }
+    let mut owner = Fs::new();
+    owner.mkdir(None, b"/work").unwrap();
+    let volume = owner
+        .share(b"/work", |t| Box::new(Waits(Mutex::new(t))))
+        .unwrap();
+    let mut child = Fs::new();
+    child.mount_live(b"/work", &volume, true).unwrap();
+    const ROUNDS: usize = 500;
+    let start = std::sync::Barrier::new(2);
+    let take = |mut fs: Fs, me: &'static str| {
+        let start = &start;
+        move || {
+            let mut won = Vec::new();
+            for i in 0..ROUNDS {
+                let mine = format!("/work/{me}{i}");
+                write_file(&mut fs, mine.as_bytes(), me.as_bytes()).unwrap();
+                start.wait();
+                let name = format!("/work/name{i}");
+                let got = fs.rename_new(None, mine.as_bytes(), None, name.as_bytes());
+                assert!(matches!(got, Ok(()) | Err(Error::Exists)), "{got:?}");
+                won.push(got.is_ok());
+            }
+            won
+        }
+    };
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(take(owner.clone(), "a"));
+        let b = s.spawn(take(child, "b"));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    for i in 0..ROUNDS {
+        assert_ne!(a[i], b[i], "one of the two has name {i}");
+        let (winner, loser) = if a[i] { ("a", "b") } else { ("b", "a") };
+        let mut read = |path: String| read_all(&mut owner, path.as_bytes());
+        assert_eq!(read(format!("/work/name{i}")).unwrap(), winner.as_bytes());
+        let kept = read(format!("/work/{loser}{i}"));
+        assert_eq!(kept.unwrap(), loser.as_bytes(), "still under its name");
+        let gone = read(format!("/work/{winner}{i}"));
+        assert_eq!(gone, Err(Error::NotFound));
+    }
+}
+
 /// Spec `files`, "Shared work directory": a read-write receiver's file is
 /// read by the parent at once, and by a read-only receiver, which cannot
 /// write.
@@ -345,6 +519,7 @@ fn live_view_shared_work_directory() {
     assert_eq!(reader.mkdir(None, b"/mnt/work/d"), ro);
     assert_eq!(reader.unlink(None, at, false), ro);
     assert_eq!(reader.rename(None, at, None, b"/mnt/work/o2"), ro);
+    what_exists_in_a_read_only_view(&mut reader, b"/mnt/work/sub");
     let fd = reader.open(None, at, RDONLY, 0).unwrap();
     assert_eq!(reader.write(fd, b"x", None), Err(Error::BadFd));
     assert_eq!(reader.truncate(fd, 0), Err(Error::Invalid));
@@ -641,6 +816,85 @@ fn live_view_in_forks() {
     owner.encode(&mut bytes);
     assert_eq!(owner.encoded_len(), bytes.len(), "with the volume it owns");
     Fs::decode(&bytes).expect("consistent");
+}
+
+/// An owner with no grant left (design D11, "as built"): it and each of its
+/// copies, made before or after, have their own copy of the volume as it
+/// was, what they had open there with it (offset, a file removed) and their
+/// working directory; a receiver stays on the volume. Shared again, it is a
+/// view again, its copies' too.
+#[test]
+fn live_view_kept_by_its_owners() {
+    let (mut owner, volume) = shared();
+    let none = open_in(&volume);
+    let mut receiver = Fs::new();
+    receiver.mount_live(b"/v", &volume, true).unwrap();
+    write_file(&mut owner, b"/work/long", b"0123456789").unwrap();
+    write_file(&mut owner, b"/work/gone", b"still here").unwrap();
+    owner.chdir(b"/work/sub").unwrap();
+    let long = owner.open(None, b"/work/long", RW, 2).unwrap();
+    let gone = owner.open(None, b"/work/gone", RDONLY, 0).unwrap();
+    owner.unlink(None, b"/work/gone", false).unwrap();
+    let mut four = [0; 4];
+    assert_eq!(owner.read(long, &mut four, None), Ok(4));
+    let mut early = owner.clone();
+    write_file(&mut early, b"/work/both", b"before").unwrap();
+    let charged = owner.charged();
+    assert_eq!(open_in(&volume), none + 6, "three each");
+
+    // A fork that changed nothing yet goes on sharing its tables.
+    let (mut still, mut last) = (early.clone(), None);
+    let old = [&mut owner, &mut early, &mut still]
+        .map(|fs| fs.keep_own(&volume, &mut last).expect("an owner"));
+    assert!(still.shares_with(&early));
+    drop((old, last));
+    assert_eq!(open_in(&volume), none, "nothing left open on the volume");
+    assert_eq!(
+        receiver.keep_own(&volume, &mut None).err(),
+        Some(Error::Invalid)
+    );
+    assert_eq!(
+        owner.keep_own(&volume, &mut None).err(),
+        Some(Error::Invalid)
+    );
+    assert_eq!(owner.charged(), charged, "as before");
+    let late = owner.clone();
+    write_file(&mut receiver, b"/v/a", b"the receiver's").unwrap();
+
+    let mut all = [owner, early, late, still];
+    for (i, fs) in all.iter_mut().enumerate() {
+        assert_eq!(read_all(fs, b"/work/a").unwrap(), b"A");
+        assert_eq!(read_all(fs, b"/work/both").unwrap(), b"before");
+        assert_eq!(read_fd(fs, gone).unwrap(), b"still here");
+        assert_eq!(fs.getcwd(), b"/work/sub");
+        assert_eq!(read_all(fs, b"b").unwrap(), b"B");
+        assert_eq!(fs.read(long, &mut four, None), Ok(4), "goes on");
+        assert_eq!(&four, b"4567");
+        let mine = [b'a' + i as u8];
+        assert_eq!(fs.write(long, &mine, Some(0)), Ok(1));
+        write_file(fs, b"/work/mine", &mine).unwrap();
+        assert!(fs.write_cost(long, 1 << 20) > 0, "its memory's to pay");
+    }
+    for (i, fs) in all.iter_mut().enumerate() {
+        let mine = [b'a' + i as u8];
+        assert_eq!(read_all(fs, b"/work/mine").unwrap(), mine);
+        assert_eq!(read_all(fs, b"/work/long").unwrap()[..1], mine);
+        // One encoding, and the same files from it.
+        let mut bytes = Vec::new();
+        fs.encode(&mut bytes);
+        let mut back = Fs::decode(&bytes).unwrap();
+        back.forget_detached();
+        assert_eq!(read_all(&mut back, b"/work/mine").unwrap(), mine);
+    }
+    assert!(read_all(&mut receiver, b"/v/mine").is_err());
+
+    let [mut owner, ..] = all;
+    let volume = owner.share(b"/work", lock).unwrap();
+    let mut copy = owner.clone();
+    receiver.mount_live(b"/again", &volume, false).unwrap();
+    write_file(&mut owner, b"/work/new", b"N").unwrap();
+    assert_eq!(read_all(&mut copy, b"/work/new").unwrap(), b"N");
+    assert_eq!(read_all(&mut receiver, b"/again/new").unwrap(), b"N");
 }
 
 /// Format version 13: a snapshot view decodes read-only, as it was

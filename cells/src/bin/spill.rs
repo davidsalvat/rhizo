@@ -1,11 +1,12 @@
 //! Prints the file `/spill` it was given, argument 1 times over, and exits:
 //! what a cell prints is any bytes at all, as much as it likes (the
-//! `control` step's check that none of it leaves the output frames).
+//! `control` step's check that none of it leaves the output frames). With
+//! `hold` as argument 2, it sleeps an hour instead of exiting.
 //! Never run on Linux.
 #![no_std]
 #![no_main]
 
-use rhizo_cells::{arg, check, nr, number, print, syscall};
+use rhizo_cells::{arg, check, nr, number, print, sleep_ns, syscall};
 
 const AT_FDCWD: usize = -100isize as usize;
 
@@ -26,6 +27,9 @@ fn main() -> i32 {
     check(n > 0, "read");
     for _ in 0..arg(1).map_or(1, number) {
         print(&buf[..n as usize]);
+    }
+    if arg(2) == Some(b"hold") {
+        sleep_ns(3_600_000_000_000);
     }
     0
 }

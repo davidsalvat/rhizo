@@ -16,6 +16,11 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_template_travels_as_bytes),
     ktest_case!(only_waiting_cells_are_parked),
     ktest_case!(a_parked_cell_wakes_on_its_deadline),
+    ktest_case!(a_parked_cell_is_woken_short_of_memory),
+    ktest_case!(a_parked_cell_is_signalled_short_of_memory),
+    ktest_case!(a_signal_that_wakes_nothing_leaves_a_parked_cell),
+    ktest_case!(sigkill_ends_a_parked_cell_short_of_memory),
+    ktest_case!(notices_kept_for_a_parked_cell_stay_bounded),
     ktest_case!(parking_leaves_the_tables_it_frees),
     ktest_case!(a_parked_cell_wakes_on_its_socket),
     ktest_case!(a_parked_cell_suspends_and_resumes),
@@ -23,6 +28,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(freed_blocks_are_reported_once),
     ktest_case!(a_reported_block_is_allocated_again),
     ktest_case!(blocks_freed_before_quiet_are_reported),
+    ktest_case!(allocations_wait_for_a_report),
     ktest_case!(pressure_parks_waiting_cells_before_refusing),
 ];
 
@@ -76,7 +82,10 @@ fn memory_pressure_fails_cells_not_the_kernel() {
                 .all(|&id| h.asleep(id) || h.finished(id).is_some())
         });
         for &id in &ids {
-            host.wake(id);
+            assert!(
+                host.wake(id) || host.finished(id).is_some(),
+                "{name}: cell {id} woken"
+            );
         }
         host.run(|_| false);
         let (mut done, mut refused) = (0, 0);
@@ -444,6 +453,149 @@ fn a_parked_cell_wakes_on_its_deadline() {
     assert_eq!(ended(&host, parked), ended(&host, live));
 }
 
+/// Takes every frame cells may take, the executables kept loaded dropped
+/// first, so that no parked cell's tables fit; returns them as a list for
+/// [`give_back`].
+fn take_all() -> u64 {
+    crate::cell::drop_images();
+    let mut held = u64::MAX;
+    while memory::cells_may_take(FRAME_SIZE) {
+        let frame = memory::alloc_for_cell(1).expect("a frame");
+        DirectMap.write_u64(frame, held);
+        held = frame;
+    }
+    held
+}
+
+/// Frees the frames of [`take_all`].
+fn give_back(mut held: u64) {
+    while held != u64::MAX {
+        let next = DirectMap.read_u64(held);
+        memory::with_frames(|f| f.free_contiguous(held, 1));
+        held = next;
+    }
+}
+
+/// Spec `snapshots`, "Woken short of memory", the host's wake-up: a cell
+/// parked in an hour's sleep, woken while its tables do not fit, runs on
+/// once memory is back, as a cell woken live would; the wake-up is not
+/// lost (the one-CPU stall of `memory_pressure_fails_cells_not_the_kernel`).
+fn a_parked_cell_is_woken_short_of_memory() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "sleeper", &[b"3600000", b"yield"]);
+    park_when_waiting(&mut host, id);
+    let held = take_all();
+    let woken = host.wake(id);
+    give_back(held);
+    assert!(woken, "a live cell");
+    host.run_until(crate::cell::now_ns() + 2_000_000_000, |h| {
+        h.finished(id).is_some()
+    });
+    assert!(host.finished(id).is_some(), "woken");
+    assert_eq!(ended(&host, id), (Ending::Exit(0), "ready\nwoken\n".into()));
+}
+
+/// Spec `snapshots`, "Woken short of memory", a signal: a cell with a
+/// handler for `SIGTERM`, parked while it waits for it in `sigsuspend`, is
+/// sent it as by another cell while its tables do not fit; once memory is
+/// back it runs its handler and ends as a cell signalled live would.
+fn a_parked_cell_is_signalled_short_of_memory() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "peers", &[b"target"]);
+    while host.output(id) != Some(b"ready\n") {
+        host.step();
+    }
+    park_when_waiting(&mut host, id);
+    let held = take_all();
+    assert!(Host::file_signal(id, 15), "filed");
+    host.post_notices();
+    give_back(held);
+    host.run_until(crate::cell::now_ns() + 2_000_000_000, |h| {
+        h.finished(id).is_some()
+    });
+    assert!(host.finished(id).is_some(), "signalled");
+    assert_eq!(
+        ended(&host, id),
+        (
+            Ending::Exit(0),
+            "ready\nSIGTERM from 0 uid 0 code 0\n".into()
+        )
+    );
+}
+
+/// Spec `snapshots`, "Woken short of memory", a signal that wakes
+/// nothing: a parked cell that blocks `SIGUSR1`, asleep, is sent it and an
+/// ignored `SIGCHLD` while its tables do not fit. It stays parked and
+/// asleep (a peer cannot make it run, and end for lack of memory, by
+/// signalling it), and once memory is back it wakes at its deadline with
+/// `SIGUSR1` pending.
+fn a_signal_that_wakes_nothing_leaves_a_parked_cell() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "peers", &[b"nap"]);
+    while host.output(id) != Some(b"ready\n") {
+        host.step();
+    }
+    park_when_waiting(&mut host, id);
+    let held = take_all();
+    for sig in [10, 17] {
+        assert!(Host::file_signal(id, sig), "filed");
+        host.post_notices();
+    }
+    let parked = (host.is_parked(id), host.asleep(id));
+    give_back(held);
+    assert_eq!(parked, (true, true), "parked and asleep");
+    host.run_until(crate::cell::now_ns() + 2_000_000_000, |h| {
+        h.finished(id).is_some()
+    });
+    assert_eq!(
+        ended(&host, id),
+        (Ending::Exit(0), "ready\npending 1\n".into())
+    );
+}
+
+/// Spec `snapshots`, "Woken short of memory": `SIGKILL` sent to a parked
+/// cell whose tables do not fit ends it there, without them.
+fn sigkill_ends_a_parked_cell_short_of_memory() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "sleeper", &[b"3600000"]);
+    park_when_waiting(&mut host, id);
+    let held = take_all();
+    assert!(Host::file_signal(id, 9), "filed");
+    host.post_notices();
+    let finished = host.finished(id).is_some();
+    give_back(held);
+    assert!(finished, "ended with memory full");
+    assert_eq!(ended(&host, id).0, Ending::Signal(9));
+}
+
+/// Spec `snapshots`, "Woken short of memory", the bound: notices kept for
+/// a parked cell whose tables do not fit stay within the senders' own
+/// bound per target, the one past it dropped and counted, and the cell
+/// takes the first once memory is back.
+fn notices_kept_for_a_parked_cell_stay_bounded() {
+    use rhizo_cell::signals::{DIRECTED_MAX, SIGRTMIN};
+    let mut host = Host::new();
+    let id = spawn(&mut host, "sleeper", &[b"3600000"]);
+    park_when_waiting(&mut host, id);
+    let held = take_all();
+    let before = Host::kept_dropped();
+    // Filed in two goes: the senders' table has the same bound.
+    let filed = (0..DIRECTED_MAX).all(|_| Host::file_signal(id, SIGRTMIN));
+    host.post_notices();
+    let kept = (host.is_parked(id), Host::kept_dropped() - before);
+    let past = Host::file_signal(id, SIGRTMIN);
+    host.post_notices();
+    let dropped = Host::kept_dropped() - before;
+    give_back(held);
+    assert!(filed && past, "filed");
+    assert_eq!(kept, (true, 0), "kept, the cell parked");
+    assert_eq!(dropped, 1, "the one past the bound");
+    host.run_until(crate::cell::now_ns() + 2_000_000_000, |h| {
+        h.finished(id).is_some()
+    });
+    assert_eq!(ended(&host, id).0, Ending::Signal(SIGRTMIN.into()));
+}
+
 /// Parking frees a cell's tables only once this CPU has left them: a cell
 /// that just ran here is parked, then every frame cells may take, its
 /// tables' frames among them, is taken and zeroed, which also walks the
@@ -613,6 +765,79 @@ fn blocks_freed_before_quiet_are_reported() {
         "{reported} blocks reported in {took} ns, its 4 at least"
     );
     assert!(host.kill(id));
+}
+
+/// Spec `physical-memory`, "Frames under report count as coming back":
+/// blocks out with the device are memory coming back, not memory gone.
+/// With another CPU holding blocks out as a report does, and what is set
+/// aside for reserved domains grown meanwhile past what is free (a child
+/// with a memory limit made then), an allocation for a cell, one of what
+/// a limit set aside, one for the page cache and a check of room all wait
+/// for the report and succeed. With one CPU nobody else sees a report.
+fn allocations_wait_for_a_report() {
+    use crate::cell::KernelFrames;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use rhizo_mm::cow::Frames;
+    use rhizo_mm::paging::PageSize;
+    // Rounds of a report, 50 ms apart: the last ends long after the first.
+    const ROUNDS: usize = 4;
+    // Frames short until the first round is back.
+    const SHORT: u64 = 64;
+    static HELD: AtomicU64 = AtomicU64::new(0);
+    fn hold(_: u64) -> u64 {
+        crate::balloon::hold_as_reported(ROUNDS, 50_000_000, |n| HELD.store(n, Ordering::Release));
+        0
+    }
+    if crate::smp::count() == 1 {
+        return;
+    }
+    // What one report of 64 MiB of blocks takes, rounds of 32 at most:
+    // the longest a waiter can wait while the device answers.
+    crate::balloon::report();
+    ballast_runs(b"64");
+    let start = crate::cell::now_ns();
+    let blocks = crate::balloon::report();
+    let us = (crate::cell::now_ns() - start) / 1000;
+    let line = alloc::format!("{blocks} blocks reported in {us} us\n");
+    arch::console::BootConsole.write_bytes(line.as_bytes());
+    ballast_runs(b"64"); // free blocks to hold
+    HELD.store(u64::MAX, Ordering::Relaxed);
+    crate::smp::post(1, hold, 0);
+    while HELD.load(Ordering::Acquire) == u64::MAX {
+        core::hint::spin_loop();
+    }
+    let held = HELD.load(Ordering::Relaxed);
+    // Everything free set aside, and a little more: short of frames until
+    // a round is back, even for what is set aside.
+    let free = memory::with_frames(|f| f.free_frames() as u64).unwrap_or(0);
+    let grown = free.saturating_sub(memory::RESERVE.frames()) + SHORT;
+    memory::RESERVE.hold(grown);
+    // As cells and the host ask: the wait is their last try.
+    let room = crate::cell::cells_may_take(0);
+    let frame = KernelFrames.alloc();
+    let aside = KernelFrames.alloc_set_aside(PageSize::Small, &AtomicU64::new(1));
+    let kept = memory::after_report(memory::alloc_kept);
+    // Served by the first round, not by the end of the report.
+    let still_out = memory::OUT.load(Ordering::Acquire);
+    crate::smp::join(1);
+    memory::RESERVE.release(grown);
+    for f in [frame, aside].into_iter().flatten() {
+        KernelFrames.free(f, PageSize::Small);
+    }
+    if let Some(f) = kept {
+        memory::with_frames(|a| a.free(f));
+    }
+    // A round covers the kernel's own reserve (8 MiB at most), what is
+    // short and the frames taken.
+    assert!(
+        held / ROUNDS as u64 > (8 << 20) / 4096 + SHORT + 4,
+        "{held} frames out"
+    );
+    assert!(room, "room once a round is back");
+    assert!(frame.is_some(), "a cell's frame once a round is back");
+    assert!(aside.is_some(), "a frame set aside once a round is back");
+    assert!(kept.is_some(), "a page cache frame once a round is back");
+    assert!(still_out > 0, "served before the report's last round");
 }
 
 /// Spec `snapshots`, "Parking under memory pressure": with memory held down

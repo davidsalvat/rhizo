@@ -32,6 +32,7 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
     ("peek", "", Ending::Fault),
     ("yielder", "", Ending::Exit(0)),
     ("ballast", "filled\nchecked\n", Ending::Exit(0)),
+    ("keeper", "ready\ndone\n", Ending::Exit(0)),
     ("forkme", "ready\nown ok\n", Ending::Exit(0)),
     ("deep", "deep\ndeep ok\n", Ending::Exit(0)),
     ("diary", "ready\nown ok\n", Ending::Exit(0)),
@@ -128,8 +129,10 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
          altstack ok\n\
          nested ok\n\
          resethand ok\n\
+         ignored ok\n\
          thread ok\n\
-         pthread_kill ok\n",
+         pthread_kill ok\n\
+         timer ok\n",
         Ending::Exit(0),
     ),
     (
@@ -150,7 +153,9 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
          nanosleep ok\n\
          futex and poll ok\n\
          suspend ok\n\
-         timedwait ok\n",
+         timedwait ok\n\
+         requeue 4, left 0, woken 3\n\
+         broadcast woke 3\n",
         Ending::Exit(0),
     ),
     (

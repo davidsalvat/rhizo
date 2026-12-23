@@ -587,7 +587,10 @@ impl Tables {
         data: u64,
     ) -> Result<()> {
         let i = self.epoll_of(epfd)?;
-        let target = self.desc(fd)?.target;
+        let &Desc { target, flags, .. } = self.desc(fd)?;
+        if flags & O_PATH_FLAG != 0 {
+            return Err(Error::BadFd);
+        }
         if fd == epfd {
             return Err(Error::Invalid);
         }

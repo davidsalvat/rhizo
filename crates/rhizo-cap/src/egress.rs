@@ -7,7 +7,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// The protocol a rule allows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Proto {
     Tcp,
     Udp,
@@ -32,7 +32,7 @@ impl Proto {
 /// One allowed set of destinations: a protocol, an IPv4 network and an
 /// inclusive range of ports. Always normalized: the address has no bit
 /// past its prefix, and the range is not empty.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Rule {
     proto: Proto,
     net: u32,
@@ -116,7 +116,7 @@ impl Rule {
 /// holds at most [`RULES_MAX`](crate::limits::RULES_MAX) rules; it is shared
 /// and immutable, so sockets keep a reference to the policy they were made
 /// under and narrowing replaces it.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum Egress {
     /// Nothing outside the cell: the default of every cell.
     #[default]

@@ -358,6 +358,7 @@ impl RunArgs {
             shard: None,
             selfcheck: None,
             control: false,
+            broker: false,
             vsock: None,
         }
     }
@@ -607,7 +608,15 @@ fn cmd_test(args: &RunArgs) -> Result {
         let kernel = keep_kernel("control", &build_kernel(Profile::Debug, &["control"])?)?;
         check_kernel_reused(Profile::Debug, &["control"])?;
         jobs.push(Job {
-            name: format!("control plane through `rhizo` on {}", args.vmm.id()),
+            name: format!(
+                "control plane through `rhizo` on {}{}",
+                args.vmm.id(),
+                // Known once the kernel was built, which builds CPython.
+                match crate::cpython::root().join("usr/bin/python3").exists() {
+                    true => "",
+                    false => ", CPython's parts skipped (no RHIZO_CPYTHON_SRC)",
+                }
+            ),
             work: JobWork::Control {
                 kernel,
                 rhizo: control::build_rhizo()?,
@@ -1043,9 +1052,10 @@ fn verify(vmm: Vmm, check: Check, reproduce: &str, run: &VmRun) -> Result {
     }
 }
 
-/// Validates `.github/workflows` with actionlint when it is installed.
+/// Validates `.github/workflows` with actionlint when it is installed, or
+/// with the pinned one when `RHIZO_ACTIONLINT` is set.
 fn check_workflows() -> Result {
-    let status = Command::new("actionlint")
+    let status = Command::new(tools::actionlint()?)
         .current_dir(workspace_root())
         .stdout(report::child_stdout())
         .status();

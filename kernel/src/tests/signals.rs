@@ -3,6 +3,7 @@
 //! and `SIGPIPE` raised by the kernel; and signals between cells.
 
 use super::*;
+use crate::cell::now_ns;
 use rhizo_cap::{Actor, Egress, Error as CapError, Limits, Rights, Spec};
 use rhizo_cell::quota::Quota;
 
@@ -11,6 +12,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_raised_signal_runs_its_handler),
     ktest_case!(a_signal_without_a_handler_ends_the_cell),
     ktest_case!(a_handler_runs_on_the_alternate_stack),
+    ktest_case!(alarm_and_itimer),
+    ktest_case!(a_timer_wakes_a_cell_whose_threads_all_wait),
+    ktest_case!(a_timer_every_microsecond_holds_no_cpu),
     ktest_case!(glibc_handlers_behave_as_on_linux),
     ktest_case!(fault_to_handler),
     ktest_case!(a_fault_blocked_or_ignored_ends_the_cell),
@@ -31,6 +35,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(siginfo_hides_the_sender),
     ktest_case!(forged_sigreturn),
     ktest_case!(signal_frame_nowhere),
+    ktest_case!(signal_storm),
+    ktest_case!(syscall_fuzzer_with_handlers),
 ];
 
 /// One part of `cells/c/signals.c`, alone in its cell: how it ended and
@@ -63,6 +69,29 @@ fn a_signal_without_a_handler_ends_the_cell() {
 /// gave (spec `linux-abi`, delivery to handlers).
 fn a_handler_runs_on_the_alternate_stack() {
     assert_eq!(part(b"altstack"), (Ending::Exit(0), "altstack ok\n".into()));
+}
+
+/// Spec `linux-abi`, "Alarm in a sleeping cell": `pause` ends with
+/// `EINTR` after the handler of a 50 ms `setitimer`, between 50 and 60
+/// ms later; a loop without system calls is interrupted by a 20 ms one
+/// within a tick (10 ms); a 10 ms timer re-arms, `getitimer` reads it, and
+/// `alarm` returns the seconds left (design D3, D4). The cell checks that
+/// no timer is early and prints the median of 5 and of 9 tries: a loaded
+/// host that stops the virtual CPU while its clock runs makes single tries
+/// late, not the median.
+fn alarm_and_itimer() {
+    let (ending, out) = part(b"timer");
+    let n: alloc::vec::Vec<u64> = out
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|w| w.parse().ok())
+        .collect();
+    assert_eq!(ending, Ending::Exit(0), "{out}");
+    let [slept, busy] = n[..] else {
+        panic!("timer printed {out:?}")
+    };
+    assert!((50..=60).contains(&slept), "{out}");
+    assert!((20..=30).contains(&busy), "{out}");
+    assert!(out.ends_with("timer ok\n"), "{out}");
 }
 
 /// Every part of the program, with the output Linux gives
@@ -342,7 +371,7 @@ fn ready(host: &mut Host, args: &[&[u8]]) -> u32 {
 /// every signal (4), the sweeper's only descendant.
 fn swept_domain(host: &mut Host) -> [u32; 4] {
     let top = ready(host, &[b"sink"]);
-    root(host, top, 48, 3);
+    root(host, top, 40, 3);
     let sweeper = ready(host, &[b"sweep", b"4"]);
     host.place(sweeper, top, child(20, 1), 0).expect("number 2");
     let sibling = ready(host, &[b"sink"]);
@@ -622,4 +651,164 @@ fn signal_frame_nowhere() {
     }
     drop(host);
     assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Spec `isolation`, "Storm": a cell sends its child 100 000 signals
+/// while the child blocks them all. Standard signals coalesce: the child
+/// finds each once. Real-time ones stop at 64 with `EAGAIN`: the child
+/// finds 64, the sender is refused (some real-time signals the sender
+/// was not refused are dropped when the host posts them past the child's
+/// queue, design As built, task 2.4). The child's kernel memory stays
+/// within its limit, a cell next to them finishes, and every frame comes
+/// back.
+fn signal_storm() {
+    let before = memory_balance();
+    storm_next_to_a_neighbour();
+    assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// The storm of [`signal_storm`], with nothing of it left once it
+/// returns.
+fn storm_next_to_a_neighbour() {
+    let mut host = Host::new();
+    let storm = ready(&mut host, &[b"storm", b"2"]);
+    root(&mut host, storm, 24, 1);
+    let blocker = ready(&mut host, &[b"blocker"]);
+    host.place(blocker, storm, child(8, 0), 0)
+        .expect("number 2");
+    let chatter = spawn(&mut host, "chatter", &[b"c"]);
+    assert!(host.write_file(storm, b"/go", b""));
+    let done = |h: &mut Host| {
+        h.output(storm)
+            .is_some_and(|o| o.starts_with(b"ready\nsent ") && o.ends_with(b"\n"))
+    };
+    host.run(|h| done(h) && h.finished(chatter).is_some());
+    assert_eq!(ended(&host, chatter), (Ending::Exit(0), "c\nc\nc\n".into()));
+    let charged = host.charged_frames(blocker).expect("live") * FRAME_SIZE;
+    assert!(charged <= 8 * MIB, "the child holds {charged} bytes");
+    let line =
+        alloc::string::String::from_utf8_lossy(host.output(storm).expect("live")).into_owned();
+    let n: alloc::vec::Vec<u32> = line
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|w| w.parse().ok())
+        .collect();
+    let [sent, full, other] = n[..] else {
+        panic!("storm printed {line:?}")
+    };
+    // 100 000 tries, SIGKILL and SIGSTOP left out: 96 874 sends, 45 327
+    // of them of the 29 standard signals a cell may block. The child keeps
+    // each once, the ignored ones too, as they are blocked.
+    assert_eq!((sent + full, other), (96_874, 0), "{line}");
+    assert!(sent >= 45_327 + 64 && full > 0, "{line}");
+    assert!(host.write_file(blocker, b"/end", b""));
+    host.run(|h| h.finished(blocker).is_some());
+    let took = "ready\nstandard 29 realtime 64\n";
+    assert_eq!(ended(&host, blocker), (Ending::Exit(0), took.into()));
+    assert!(host.write_file(storm, b"/end", b""));
+    host.run(|h| h.finished(storm).is_some());
+    assert_eq!(ended(&host, storm).0, Ending::Exit(0));
+}
+
+/// Spec `isolation`, "Random calls with handlers": the fuzzer of
+/// `syscall_fuzzer_cannot_hurt_the_kernel` with a handler for every
+/// signal it may catch, also sending signals to itself and to anyone
+/// (design D13). It gets only values and errnos, a handler runs, the cell
+/// next to it finishes, and running it again leaves memory as it was.
+fn syscall_fuzzer_with_handlers() {
+    fn round() {
+        let mut host = Host::new();
+        let image = crate::cell::test_image("fuzz");
+        let fuzz = host
+            .spawn(image, &[b"fuzz", b"handlers"], true, false)
+            .expect("spawn fuzz");
+        let chatter = spawn(&mut host, "chatter", &[b"c"]);
+        host.run(|_| false);
+        assert_eq!(ended(&host, fuzz), (Ending::Exit(0), "fuzz ok\n".into()));
+        assert_eq!(ended(&host, chatter), (Ending::Exit(0), "c\nc\nc\n".into()));
+    }
+    round();
+    let before = memory_balance();
+    round();
+    assert_eq!(memory_balance(), before, "nothing leaked");
+}
+
+/// Task 3.1 of `add-signals`: a 50 ms timer fires while every thread of
+/// the cell waits, one in `pause` and one in `sem_wait`, and the one that
+/// takes it returns with `EINTR`; with `SIGALRM` blocked in the thread
+/// waiting in `pthread_join`, the one in `pause` takes it. With several
+/// CPUs the cell's threads run as a gang, whose CPUs choose its threads.
+fn a_timer_wakes_a_cell_whose_threads_all_wait() {
+    for arg in [&b""[..], b"blocked"] {
+        let mut host = Host::new();
+        let args: &[&[u8]] = if arg.is_empty() {
+            &[b"timer-threads"]
+        } else {
+            &[b"timer-threads", arg]
+        };
+        let id = spawn(&mut host, "signals", args);
+        host.run(|h| h.finished(id).is_some());
+        assert_eq!(
+            ended(&host, id),
+            (Ending::Exit(0), "timer threads ok\n".into())
+        );
+    }
+}
+
+/// How long `parsum` takes, in ms, beside the part `storm` of `signals`
+/// (`None`: alone), which the host suspends, resumes and kills meanwhile.
+fn parsum_beside(storm: Option<&[u8]>) -> u64 {
+    let mut host = Host::new();
+    let storm = storm.map(|part| {
+        let id = spawn(&mut host, "signals", &[part]);
+        host.run(|h| h.output(id) == Some(b"storming\n"));
+        id
+    });
+    let t0 = now_ns();
+    let sum = spawn(&mut host, "parsum", &[b"1", b"8"]);
+    let mut storm = storm;
+    let mut steps = 0;
+    host.run(|h| {
+        steps += 1;
+        h.finished(sum).is_some() || steps == 20
+    });
+    if let Some(id) = storm.take() {
+        let snapshot = host.suspend(id).expect("the storm suspends");
+        storm = Some(
+            host.resume(snapshot, Resume::Eager, true, false)
+                .expect("resume"),
+        );
+    }
+    host.run(|h| h.finished(sum).is_some());
+    let took = (now_ns() - t0) / 1_000_000;
+    assert_eq!(ended(&host, sum).0, Ending::Exit(0));
+    if let Some(id) = storm {
+        assert!(host.kill(id), "the storm is killed");
+    }
+    took
+}
+
+/// A cell whose timer fires every microsecond, with `SIGALRM` ignored and
+/// every thread in `pause`, never holds a CPU in the kernel: `parsum`
+/// finishes beside it, the host suspends, resumes and kills it, and with a
+/// CPU time quota it ends by it (the slices its timer takes count as its
+/// time). The line printed compares `parsum`'s time with its time beside
+/// a cell whose threads sleep 1 ns at a time; wall time is not asserted.
+fn a_timer_every_microsecond_holds_no_cpu() {
+    let alone = parsum_beside(None);
+    let sleeps = parsum_beside(Some(b"sleep-storm"));
+    let timer = parsum_beside(Some(b"timer-storm"));
+    let line = alloc::format!(
+        "(parsum alone {alone} ms, beside sleeps {sleeps} ms, beside the timer {timer} ms) "
+    );
+    arch::console::BootConsole.write_bytes(line.as_bytes());
+    let mut host = Host::new();
+    let id = spawn(&mut host, "signals", &[b"timer-storm"]);
+    let quota = Quota {
+        cpu_ns: 30_000_000,
+        ..Quota::NONE
+    };
+    assert!(host.set_quota(id, quota));
+    host.run(|h| h.finished(id).is_some());
+    let (ending, out) = ended(&host, id);
+    assert_eq!(ending, Ending::OutOfCpu, "{out}");
 }
