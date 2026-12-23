@@ -2092,7 +2092,7 @@ fn version_20_file_upgrades() {
         direct
             .sockets()
             .iter()
-            .all(|r| !matches!(r.state, Saved::Peer(..)))
+            .all(|r| !matches!(r.state, rhizo_net::Saved::Peer(..)))
     );
     let mut bad = v20;
     bad[30] ^= 1;
