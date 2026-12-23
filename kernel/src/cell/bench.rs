@@ -165,6 +165,9 @@ fn bench_ns(ticks: u64) -> Option<u64> {
     }
 }
 
+/// Blocks [`crate::balloon::report_work`] takes out and gives back.
+const REPORT_WORK_BLOCKS: usize = 8;
+
 /// The benchmarks of one CPU, each printed as a `rhizo-…` line.
 fn benchmarks(console: &mut impl Console) {
     use core::fmt::Write;
@@ -274,6 +277,17 @@ fn benchmarks(console: &mut impl Console) {
         "rhizo-crowd fork_ns={fork} kill_ns={kill} suspend_ns={suspend} resume_ns={resume} \
          end_ns={end} move_ns={moved}"
     );
+    // The work of one report of a set number of blocks, without the
+    // device (task 3.2 of `park-idle-cells`): with the instruction counts,
+    // before the runtimes.
+    let start = bench_clock();
+    if crate::balloon::report_work(REPORT_WORK_BLOCKS) {
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-report work_ns={}",
+            bench_ns(bench_clock() - start).unwrap_or(0)
+        );
+    }
     // Shared file views (task 3.5 of `add-cell-hierarchy`): before the
     // runtimes, for the AArch64 runner.
     let [grant, read, own, end] = views();
@@ -323,16 +337,6 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-density idle_bytes={idle} suspended_bytes={suspended}"
     );
-    // Memory given back to the host, in the first pass only: the host
-    // reads the VMM's memory at its two marks.
-    if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME
-        && let Some(touched) = returned(&mut rhizo_hal::ConsoleWriter(console))
-    {
-        let _ = writeln!(
-            rhizo_hal::ConsoleWriter(console),
-            "rhizo-returned touched_bytes={touched}"
-        );
-    }
     // The second suspend of an agent (design D8 of `incremental-suspend`):
     // after the figures the instruction counts keep, which it would move.
     let [diff, diff_bytes] = suspend_diff();
@@ -463,6 +467,17 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-balloon longest_idle_look_ns={look} longest_running_report_ns={due}"
     );
+    // Memory given back to the host (task 3.2 of `park-idle-cells`), in
+    // the first pass only, and last: after its full report, a later
+    // benchmark would make the host back its memory again in its timings.
+    if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME
+        && let Some(touched) = returned(&mut rhizo_hal::ConsoleWriter(console))
+    {
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-returned touched_bytes={touched}"
+        );
+    }
 }
 
 /// Rounds of a repeated measure (design D4 of `add-cell-files`).

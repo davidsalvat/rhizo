@@ -293,6 +293,37 @@ pub fn hold_as_reported(rounds: usize, hold_ns: u64, held: impl FnOnce(u64)) {
     }
 }
 
+/// The work of one report of `n` blocks without the device, for
+/// `cell.report_insns` (task 3.2 of `park-idle-cells`): frees `n` large
+/// pages, so at least `n` blocks are reportable, then takes `n` of them
+/// out and gives them back, as a report does around the device. Leaves
+/// out the queue and the device's exit. The blocks it takes are not
+/// reported to the host. Returns `false` if `n` large pages were not
+/// free.
+#[cfg(feature = "bench-cell")]
+pub fn report_work(n: usize) -> bool {
+    let mut blocks = [0u64; REPORT_MAX];
+    let n = n.min(REPORT_MAX);
+    let freed = memory::with_frames(|f| {
+        let pages: alloc::vec::Vec<u64> = (0..n).map_while(|_| f.alloc_large()).collect();
+        for &at in &pages {
+            f.free_contiguous(at, BLOCK_FRAMES);
+        }
+        pages.len()
+    });
+    if freed != Some(n) {
+        return false;
+    }
+    let taken = memory::with_frames(|f| {
+        let taken = f.take_reportable(&mut blocks[..n]);
+        memory::OUT.fetch_add(frames(taken), Ordering::Release);
+        taken
+    })
+    .unwrap_or(0);
+    give_back(&blocks[..taken]);
+    taken == n
+}
+
 /// The first balloon device among the virtio-mmio transports the platform
 /// lists, else on PCI bus 0 (BARs the VMM or the firmware assigned).
 fn find() -> Option<(String, Device)> {

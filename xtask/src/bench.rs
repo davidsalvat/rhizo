@@ -1674,12 +1674,22 @@ fn returned_bytes(output: &str, marks: &[crate::vmm::Mark]) -> Option<u64> {
     let touched = crate::profile::field(output, "rhizo-returned", "touched_bytes")?;
     let pss = |name: &str| marks.iter().find(|m| m.name == name)?.pss_bytes;
     let drop = pss("returned-live")?.saturating_sub(pss("returned-after")?);
-    report::text(&format!(
+    report::text(&returned_note(drop, touched));
+    Some(drop)
+}
+
+/// The line beside `density.returned_bytes`: a drop above what the forks
+/// took counts memory they never held, and says so.
+fn returned_note(drop: u64, touched: u64) -> String {
+    let note = format!(
         "returned to the host: {} KiB of the {} KiB the forks took",
         drop / 1024,
         touched / 1024
-    ));
-    Some(drop)
+    );
+    match drop > touched {
+        true => format!("{note} (more than they took: other memory counted)"),
+        false => note,
+    }
 }
 
 /// `(idle_bytes, suspended_bytes)` of the density line of a `bench-cell`
@@ -4681,6 +4691,8 @@ mod tests {
         assert_eq!(returned_bytes(line, &marks), Some(30 << 20));
         assert_eq!(returned_bytes("", &marks), None, "no balloon: no line");
         assert_eq!(returned_bytes(line, &marks[..1]), None, "a mark missing");
+        assert!(!returned_note(30 << 20, 31 << 20).contains("more than"));
+        assert!(returned_note(32 << 20, 31 << 20).contains("more than they took"));
     }
 
     #[test]
