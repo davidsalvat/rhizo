@@ -397,15 +397,29 @@ reports nothing and behaves as today.
 - `density.returned_bytes` per VMM, with KVM: the VMM's proportional set
   size (PSS) read from `/proc/PID/smaps_rollup`, as `add-vm-comparison`
   D10 reads it, in two states:
-  - after 1,000 idle forks have run and ended, before the report;
-  - after `balloon::report` and the device's answer.
+  - with 1,000 idle forks live, each run into its sleep, after a report
+    of every free block made before they were forked;
+  - after they ended, `balloon::report` and the device's answer.
 - The metric is the drop. Target: at least 90 % of the memory those
   forks touched.
+- Why live, not "after they ended, before the report", as first
+  written: the reports made as frames are freed and when the VM goes
+  quiet run during the kills, and would hide part of what is given back.
+  Why the report before the forks: what earlier benchmarks freed would
+  otherwise go out in the same report and count, so the drop could pass
+  what the forks took. `xtask` says so when it does.
+- It runs last in the benchmarks' first pass: after its full report, a
+  later benchmark would make the host back its memory again within its
+  timings.
 - Under QEMU TCG it is measured too, but not gated: emulation backs
   memory the same way, but the host is noisier.
 - The cost of a report, `cell.report_insns` (icount), is gated so that
   reporting stays off the hot paths: nothing is reported while the
-  threshold is not reached.
+  threshold is not reached. The icount runs have no balloon device, so
+  it counts the report's own work without it (decided by the
+  coordinator): 8 large pages freed, then 8 blocks taken out of the
+  allocator and given back (`balloon::report_work`). It leaves out the
+  queue and the device's exit.
 
 **As implemented in task 2.3.**
 - Queues. The statistics queue is negotiated when offered, as Linux
