@@ -64,8 +64,15 @@ impl Engine for Llama {
         Ok(0)
     }
 
-    fn generate(&mut self, session: u32, params: Params) -> Result<(Vec<u32>, u64), Failure> {
+    fn generate(
+        &mut self,
+        session: u32,
+        tokens: &[u32],
+        params: Params,
+    ) -> Result<(Vec<u32>, u64), Failure> {
         let context = self.sessions.get(&session).ok_or(Failure::NoSession)?;
+        let mut context = context.clone();
+        context.extend_from_slice(tokens);
         if context.is_empty() {
             return Err(Failure::Refused);
         }
@@ -81,7 +88,11 @@ impl Engine for Llama {
                 "cache_prompt": true,
                 "return_tokens": true,
             }),
-        )?;
+        )
+        .map_err(|e| match e {
+            http::Error::Status(400..=499) => Failure::Refused,
+            _ => Failure::DeviceLost,
+        })?;
         let tokens: Vec<u32> = reply["tokens"]
             .as_array()
             .ok_or(Failure::DeviceLost)?
@@ -93,9 +104,8 @@ impl Engine for Llama {
         let ms = timings["prompt_ms"].as_f64().unwrap_or(0.0)
             + timings["predicted_ms"].as_f64().unwrap_or(0.0);
         self.prefilled += timings["prompt_n"].as_u64().ok_or(Failure::DeviceLost)?;
-        if let Some(context) = self.sessions.get_mut(&session) {
-            context.extend_from_slice(&tokens);
-        }
+        context.extend_from_slice(&tokens);
+        self.sessions.insert(session, context);
         Ok((tokens, (ms * 1000.0) as u64))
     }
 

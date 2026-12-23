@@ -54,10 +54,10 @@ another domain.
   is `ESRCH`, whatever exists in another domain.
 - **From the host**: `rhizo kill --signal NAME [--tree] <id>`, and
   `rhizo attach` turning Ctrl-C into `SIGINT` for the attached cell's
-  process group, with Ctrl-] to detach. The control protocol stays at version 6: the `kill` request
-  gains an optional trailing signal byte, and `ended` an optional
+  process group, with Ctrl-] to detach. Control protocol version 10:
+  the `kill` request gains a signal byte, and `ended` an optional
   trailing byte naming the signal that ended the cell; a frame of
-  version 5 cannot carry either (`Error::Version`).
+  version 9 cannot carry either (`Error::Version`).
 - **Zero cost when unused**: the return to a cell after a system call
   tests nothing new. A pending signal is found when a call raises one
   (`Outcome::Signal`), at the start of a slice, at a timer interrupt and
@@ -110,8 +110,8 @@ None: signals extend `linux-abi`, `cells` and `isolation`.
   architectures, `rt_sigreturn`; `Outcome::Signal`.
 - `crates/rhizo-snapshot`: format version 20 and the step from 19.
 - `crates/rhizo-cap`: `Rights::SIGNAL`.
-- `crates/rhizo-control`: the optional trailing bytes of `kill` and
-  `ended` in version 6.
+- `crates/rhizo-control`: version 10, the signal bytes of `kill` and
+  `ended`.
 - `kernel/src/cell/signals.rs` (new): posting, the host's notices,
   delivery at slice start, interrupts and faults; the AArch64 return
   page. One-line hooks in `kernel/src/cell/host.rs` and in the

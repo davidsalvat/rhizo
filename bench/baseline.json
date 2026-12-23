@@ -774,7 +774,7 @@
       "cell.cow_fault_insns/rhizo/qemu-virt-icount": 1088.0,
       "cell.crowded_end_insns/rhizo/qemu-virt-icount": 20443.0,
       "cell.crowded_fork_insns/rhizo/qemu-virt-icount": 34528.0,
-      "cell.crowded_kill_insns/rhizo/qemu-virt-icount": 13664.0,
+      "cell.crowded_kill_insns/rhizo/qemu-virt-icount": 13931.0,
       "cell.crowded_move_insns/rhizo/qemu-virt-icount": 32282.0,
       "cell.crowded_resume_insns/rhizo/qemu-virt-icount": 14605.0,
       "cell.crowded_suspend_insns/rhizo/qemu-virt-icount": 77424.0,

@@ -1,0 +1,220 @@
+# Design
+
+## Context
+
+The adversary is a cell that runs its own code, alone or with others of
+its domain. What it must not read: the kernel's memory, and any cell of
+another domain. A domain is a tenant; leaks inside one are accepted.
+
+Two routes, which need different answers:
+
+- **Cell to kernel.** The kernel speculates while it serves the cell, and
+  its direct map holds every domain's memory. Exclusive CPU sets and a
+  barrier at the switch do not help. D1, D3, D5 and D6 do.
+- **Cell to cell of another domain**, on one CPU (D4) or on two threads
+  of one core (D7).
+
+## Decisions
+
+### D1. Mode bits once per CPU (P1)
+
+At bring-up, each x86_64 CPU turns on, where CPUID and
+`IA32_ARCH_CAPABILITIES` offer it: enhanced IBRS (`SPEC_CTRL` bit 0),
+`BHI_DIS_S` (bit 10), STIBP (bit 1), and on AMD AutoIBRS (`EFER` bit 21).
+None is written again. Which bits a CPU gets is a pure function of the
+values read, in `rhizo-core`, tested on the host with the values of real
+CPUs; the kernel only reads registers and writes the answer.
+
+AArch64 needs no bit: CSV2 keeps predictions apart by exception level and
+address-space tag by itself. Each CPU writes `PMUSERENR_EL0 = 0`, whose
+reset value is unknown (KVM's happens to be 0).
+
+- *Legacy IBRS*, without the enhanced form, has to be written on every
+  entry: lost, a register write per system call on CPUs of 2018 and
+  before. They are reported.
+- *Retpolines*: unstable in the pinned toolchain, and 13 to 50 cycles per
+  indirect branch. Lost while CPUs offer the above.
+
+### D2. What is missing is said, twice (P1, P2)
+
+**The kernel** prints one line at start when a protection it wants is
+missing, naming each, as it does for Meltdown. A CPU that has them all
+prints nothing, so boot pays nothing.
+
+**The host** knows more: microcode, SMT, page merging, swap. `rhizo up`
+reads these from `/sys` and `/proc` before it starts the VM, in a file of
+its own (`cli/src/hostcheck.rs`), a function from a root directory to a
+list of findings, so tests give it a made-up tree.
+
+| Check | Read | With `--production` |
+|---|---|---|
+| A line that says `Vulnerable` | `cpu/vulnerabilities/*` (old microcode and VMScape among them) | Refuse |
+| SMT on, vCPUs not pinned one per core | `cpu/smt/active` | Refuse |
+| Pages merged | `/sys/kernel/mm/ksm/run` is 1 | Refuse |
+| Swap in use | `/proc/swaps` | Refuse |
+| No ECC memory reported | `/sys/devices/system/edac/mc` | Warn |
+| A file that cannot be read | any but ECC's | Refuse: unknown is not safe |
+
+Without `--production` every finding is a warning and the VM starts. Both
+ways the findings go to the audit log, as a record the host makes.
+
+- *Refusing by default*: lost. A laptop would need a flag to try Rhizo,
+  and people learn to type it.
+- *An override inside `--production`*: lost. Leaving the flag out is the
+  override, and the log says so.
+- *Checking from the guest*: lost. A VMM may hide bits, and the guest sees
+  neither SMT nor page merging.
+
+QEMU offers guest memory for merging unless told otherwise, so it gets
+`mem-merge=off` always. Firecracker does not offer it, and Cloud
+Hypervisor only on request (`mergeable=on`).
+
+### D3. One type for numbers a cell chooses (P4)
+
+`rhizo-hal` gets `masked(index, len)`: the index if it is below `len`, 0
+otherwise, computed without a branch, so a mispredicted check reads entry
+0 of the cell's own table and never past it. On x86_64 a compare and a
+subtract with borrow; on AArch64 the same followed by `CSDB`. It is written
+in assembly: the compiler may turn plain Rust back into a branch.
+
+The tables that take a cell's number (descriptors, and any other the task
+finds) get it through one lookup function each, so there is no second path.
+
+- *`lfence` after the check*: 4 to 48 cycles. Lost to 3 or 4 instructions.
+- *Masking every index in the kernel*: lost. Only indices a cell chooses,
+  that can reach past a table, are the attack.
+
+### D4. A barrier when a CPU changes domain (P3)
+
+Each CPU remembers the domain whose cell ran there last. Where the
+scheduler hands a CPU its next cell, and at no other place, one compare
+decides. Same domain: nothing. Another: a cold function issues IBPB, fills
+the return stack, and runs `VERW` where the CPU needs it (D5), then
+remembers the new domain.
+
+- `Live` carries its domain, set where the tree sets it: at spawn, resume,
+  re-parenting and promotion. A fork copies it with the rest. Goal: 1 instruction on
+  `cell.fork_insns`, which has 11 of room on x86_64.
+- Domain identifiers come from the counter cells get theirs from and are
+  not used again, so a new domain cannot pass for the last one.
+- Idling does not forget the domain: coming back to it costs nothing.
+- Host work between two cells of one domain is no change of domain.
+- Threads of one cell that join on another CPU go through the same
+  compare.
+
+**AArch64** has no barrier to issue from EL1. With CSV2, predictions are
+separated by address-space tag, which each cell has of its own. What is
+left: a tag given to a new cell after its last holder ended, and cells
+without a tag when all are taken. Without CSV2 the boot says so (D2).
+
+- *At every switch*: lost, cells of one domain are one tenant.
+- *On every system call*: 29 to 239 % in the published measurements. Lost.
+- *Only when the next cell asks for it*, as Linux's default: lost. A
+  tenant should not have to know.
+
+**Cost**, published: IBPB 340 cycles (Cascade Lake), 836 to 2,455 (Ice
+Lake), 738 to 1,306 (Zen 2 to 4), 4,500 to 8,800 (older). A slice is
+10 ms, so a CPU shared by busy domains loses at most 0.05 %. A pair of
+domains that wake each other all the time pays it every time.
+
+### D5. Buffers cleared on the way back (P5)
+
+`VERW` right before `SYSRETQ` or `IRETQ`, on CPUs that leak buffers and
+whose microcode clears them: Intel without the matching `_NO` bits, and
+AMD that reports `VERW_CLEAR` (Zen 3 and 4, TSA). About 460 to 610 cycles
+on Intel; on AMD unknown, to be measured.
+
+The code is a separate copy of the exit path, chosen at boot, as the one
+KPTI uses. Other CPUs run what they run today, to the instruction.
+
+This PR and D6's wait until the entry path is free (`reset-user-registers`).
+
+### D6. Branch history cleared on entry (P6)
+
+- x86_64, on Intel CPUs with neither `BHI_NO` nor `BHI_DIS_S`: the
+  software sequence Intel publishes, on entry from a cell.
+- AArch64, on cores without ECBHB: `CLRBHB` where the CPU has it, else
+  Arm's loop, whose length is by core: 24 on Neoverse N1, 32 on N2 and V1,
+  132 on V2. Cortex-A73 and A75 need a firmware call and are reported.
+
+Separate vectors, chosen at boot, as in D5. An unknown core gets the
+longest loop.
+
+### D7. CPU sets on whole cores (P7)
+
+An exclusive CPU set separates hardware only if each vCPU has a core of
+its own. The state `rhizo up` writes says whether vCPUs are pinned.
+`run --cpus` and `reparent --cpus` warn when they are not, and refuse
+under `--production`. `--pin` learns Firecracker's thread names
+(`fc_vcpu <n>`), and Cloud Hypervisor is started with
+`core_scheduling=vcpu`.
+
+- *Refusing always*: lost. The set still removes the scheduler's channel,
+  and the CI machines have fewer cores than vCPUs.
+
+### D8. Fewer indirect branches (P8)
+
+`-C jump-tables=no` and fewer `dyn` calls on the paths of a system call.
+Kept only if `cell.syscall_insns`, `cell.switch_insns` and the timings are
+equal or better; the figures are recorded either way.
+
+### D9. How it is measured
+
+- **Instruction counts** gate the compare of D4 and the mask of D3. They
+  see a barrier as one instruction, so they say nothing of its price.
+- **`cell.switch_ns`** is not redefined. Its two cells are two roots,
+  hence two domains, and its rise is the barrier. It is reported in the
+  pull request and the baseline moves only as an explicit decision.
+- **`cell.switch_same_domain_ns`**, new: the same two cells in one domain.
+- **`cell.switch_barrier_ns`**, new: the first with the barrier forced on
+  minus forced off, so the price shows on every machine.
+- **The rule itself** is tested by counting barriers, not by timing:
+  the count is the same with and without the hardware's support.
+
+What CI can say, with no machine of our own:
+
+| | Figure |
+|---|---|
+| Instruction counts, both architectures | Yes, exact |
+| x86_64 timings on the CPU models the runners have (Zen 3, 4 and 5; Ice Lake and Granite Rapids Xeons) | Yes, one model per run, under nested KVM: a barrier that exits to the outer hypervisor reads too high |
+| x86_64 on bare-metal KVM; older Intel (`VERW`, software history clearing); SMT siblings | **Unknown** |
+| AArch64 cycles (the runners have no KVM) | **Unknown**; counts only |
+| Whether an attack works before and fails after | **Not tested**: no exploit is written |
+
+### D10. What stays open
+
+| | Why | Advice |
+|---|---|---|
+| The direct map holds every domain (P9) | Taking other domains' pages out costs page-table work on every frame given and freed, on the paths `cell.fork_insns` and `cell.resume_insns` gate | Noted, not planned |
+| Speculation bugs not published yet, and those the kernel trains against itself | Nothing to turn on | One VM per tenant (P10) |
+| Tenants hostile to each other | One kernel is shared | One `rhizo up` per tenant (P10); a host each for the highest value |
+| Rowhammer | It is the memory. An unprivileged program can do it, DDR5 and ECC included | ECC with tested modules, faster refresh, no page merging, no neighbours |
+| Last-level cache, memory bus | Shared by design | Pinned sets, or a machine each |
+
+## Risks / Trade-offs
+
+- **A hypervisor may trap the register writes of D1.** They happen once
+  per CPU. A guest that uses `SPEC_CTRL` also makes each VM exit save and
+  restore it: `cell.*` timings before and after are part of that task.
+- **STIBP slows CPUs whose cores run two threads.** The guest cannot see
+  whether they do. Measured where a runner has it; if it costs, only the
+  CPUs that ask for it always on keep it.
+- **IBPB is incomplete on some CPUs without recent microcode** (ITS,
+  Branch Privilege Injection, Inception). The host check of D2 is what
+  catches this; the guest cannot.
+- **The index mask hides a bug as entry 0.** The architectural check stays
+  in front of it, so an index out of range still answers `EBADF`.
+
+## Sources
+
+[Linux, Spectre](https://www.kernel.org/doc/html/latest/admin-guide/hw-vuln/spectre.html) ·
+[Linux, MDS](https://www.kernel.org/doc/html/latest/admin-guide/hw-vuln/mds.html) ·
+[AMD, TSA](https://www.amd.com/en/resources/product-security/bulletin/amd-sb-7029.html) ·
+[Intel, IBPB](https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/technical-documentation/indirect-branch-predictor-barrier.html) ·
+[Arm, Spectre-BHB](https://documentation-service.arm.com/static/6582fe1db52744113be61756) ·
+[native BHI](https://www.vusec.net/projects/native-bhi/) ·
+[Inception](https://comsec.ethz.ch/research/microarch/inception/) (IBPB on Zen) ·
+[mitigation costs by CPU](https://vm-web.pdos.csail.mit.edu/papers/behrensj-phd-thesis.pdf) (tables 2.4 to 2.8) ·
+[Phoenix](https://comsec.ethz.ch/research/dram/phoenix/) (Rowhammer on DDR5) ·
+[Firecracker, production host](https://github.com/firecracker-microvm/firecracker/blob/main/docs/prod-host-setup.md).
+Read for facts; no code is copied from any of them.

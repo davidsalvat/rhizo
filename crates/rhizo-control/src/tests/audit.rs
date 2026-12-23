@@ -184,6 +184,26 @@ fn administrative_audit_records_never_fold() {
     assert_eq!(all(&mut ring, 1).len(), 5);
 }
 
+/// A flood of the host's signals to one cell folds as denials do, by
+/// signal and outcome: each different detail goes in at once, its
+/// repeats are counted (design D9 of `add-signals`).
+#[test]
+fn host_signals_fold_by_detail() {
+    let mut ring = Ring::new();
+    for _ in 0..1000 {
+        ring.record(S, Kind::Signaled, 7, 0, b"signal 15 to cell 3: sent");
+    }
+    ring.record(S, Kind::Signaled, 7, 0, b"signal 2 to cell 3: sent");
+    ring.record(S, Kind::Signaled, 7, 0, b"signal 15 to cell 3: sent");
+    let first = all(&mut ring, S);
+    assert_eq!(first.len(), 2, "each detail once, at once: {first:?}");
+    assert_eq!(first[1].detail, b"signal 2 to cell 3: sent");
+    let later = all(&mut ring, 2 * S);
+    assert_eq!(later.len(), 1, "{later:?}");
+    assert_eq!(later[0].count, 1000);
+    assert_eq!(later[0].detail, b"signal 15 to cell 3: sent");
+}
+
 fn kind() -> impl Strategy<Value = Kind> {
     proptest::sample::select(Kind::ALL.to_vec())
 }

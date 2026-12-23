@@ -25,6 +25,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(sessions_past_the_export_deadline_resume_by_prefill),
     ktest_case!(loaded_sessions_resume_without_prefill),
     ktest_case!(turns_queued_at_capture_come_back_after_a_load),
+    ktest_case!(a_failed_turn_leaves_nothing),
+    ktest_case!(a_copy_of_a_failing_turn_goes_on),
     ktest_case!(loaded_sessions_need_a_binding),
     ktest_case!(a_late_answer_reaches_no_other_session),
     ktest_case!(a_session_made_too_late_is_closed),
@@ -427,6 +429,11 @@ enum Saved {
     TurnQueued,
     /// `accel queue`, its turn answered and the answer not read.
     AnswerQueued,
+    /// `accel refused`, its turn answered with a failure.
+    TurnFailed,
+    /// `accel retry`, its turn sent to the broker and the answer not come
+    /// when the suspend stops waiting.
+    TurnInFlight,
 }
 
 /// A cell with a session on the fake, saved as `saved` says, its
@@ -459,22 +466,34 @@ fn save_and_load(
     };
     let mode: &[u8] = match saved {
         Saved::Waiting => b"resume",
+        Saved::TurnFailed => b"refused",
+        Saved::TurnInFlight => b"retry",
         _ => b"queue",
     };
     let cell = mode_cell(&mut host, terms, mode);
     let last = match saved {
         Saved::Waiting => b"ready\n".as_slice(),
+        Saved::TurnFailed => b"failed 122\nfailed 122\n",
         _ => b"sent\n",
     };
     // Its context first, answered; then its turn held, if it is to wait.
     host.run(|h| h.output(cell).is_some_and(|o| o.starts_with(b"ready\n")));
-    Host::hold_accel_turns(saved == Saved::TurnQueued);
+    let in_flight = saved == Saved::TurnInFlight;
+    Host::hold_accel_turns(saved == Saved::TurnQueued || in_flight);
     host.run(|h| h.output(cell).is_some_and(|o| o.ends_with(last)));
     if saved == Saved::AnswerQueued {
         host.run(|_| Host::accel_settled());
     }
+    if in_flight {
+        Host::hold_accel_replies(true);
+        Host::hold_accel_turns(false);
+        pass(&mut host);
+        Host::set_export_deadline(0);
+    }
     let snapshot = host.suspend(cell);
     Host::hold_accel_turns(false);
+    Host::hold_accel_replies(false);
+    Host::set_export_deadline(5_000_000_000);
     let snapshot = snapshot.unwrap_or_else(|| match host.finished(cell) {
         Some(_) => panic!("it ended before its suspend: {:?}", ended(&host, cell)),
         None => panic!("a live cell was not suspended"),
@@ -486,6 +505,11 @@ fn save_and_load(
     crate::cell::close_parked(&snapshot);
     host.drop_snapshot(&snapshot);
     drop(snapshot);
+    // One whose turn never fails.
+    let mode = match saved {
+        Saved::TurnFailed => b"resume",
+        _ => mode,
+    };
     let fresh = mode_cell(&mut host, terms, mode);
     go(&mut host, fresh);
     host.run(|_| false);
@@ -561,6 +585,76 @@ fn turns_queued_at_capture_come_back_after_a_load() {
     let (loaded, expected, session, _) = save_and_load(Saved::AnswerQueued, &[FAKE_MODEL], &chat);
     assert_eq!((session.turns.len(), session.answers.len()), (0, 1));
     assert_eq!(loaded, (Ending::Exit(0), expected));
+}
+
+/// Spec `accelerators`, "Saved after a failed turn": a turn that failed,
+/// or whose answer had not come, is in no snapshot, and the loaded cell
+/// that sends it again gets the tokens of a cell whose turn never failed.
+fn a_failed_turn_leaves_nothing() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    for (saved, answers) in [(Saved::TurnFailed, 0), (Saved::TurnInFlight, 1)] {
+        let (loaded, expected, session, _) = save_and_load(saved, &[FAKE_MODEL], &chat);
+        assert_eq!((session.turns.len(), session.answers.len()), (0, answers));
+        assert!(expected.starts_with("tokens "), "{expected}");
+        assert_eq!(loaded, (Ending::Exit(0), expected));
+        assert_eq!(session.tokens.len(), 4096, "the context before the turn");
+    }
+}
+
+/// A cell forked while its turn is in flight, and the turn then fails:
+/// neither keeps its tokens, and the turn each sends next gives the
+/// tokens of a cell whose turn never failed.
+fn a_copy_of_a_failing_turn_goes_on() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let terms = AccelTerms {
+        budget: AccelBudget {
+            sessions: 2,
+            ..terms.budget
+        },
+        ..terms
+    };
+    let source = mode_cell(&mut host, terms, b"refused");
+    let alone = waiting_cell(&mut host, terms);
+    while host.output(source) != Some(b"ready\n") {
+        host.step();
+    }
+    Host::hold_accel_replies(true);
+    pass(&mut host);
+    let copy = host.fork(source, 1).expect("fork")[0];
+    Host::hold_accel_replies(false);
+    // The copy's output starts at the fork.
+    let failed = b"failed 122\nfailed 122\n".as_slice();
+    host.run(|h| {
+        let mut all = [source, copy].into_iter();
+        all.all(|id| h.output(id).is_some_and(|o| o.ends_with(failed)))
+    });
+    let [source, copy] = [source, copy].map(|id| {
+        let snapshot = host.suspend(id).expect("suspend");
+        let kept = snapshot.handles().sessions[0].tokens.len();
+        assert_eq!(kept, 4096, "the context before the turns that failed");
+        host.resume(snapshot, Resume::Lazy, true, false)
+            .unwrap_or_else(|_| panic!("resume"))
+    });
+    for id in [source, copy, alone] {
+        go(&mut host, id);
+    }
+    host.run(|_| false);
+    let last = |id| {
+        let (ending, out) = ended(&host, id);
+        assert_eq!(ending, Ending::Exit(0), "{out}");
+        String::from(out.lines().last().unwrap_or_default())
+    };
+    let expected = last(alone);
+    assert!(expected.starts_with("tokens "), "{expected}");
+    assert_eq!((last(source), last(copy)), (expected.clone(), expected));
+    assert!(host.tree().is_empty());
 }
 
 /// Spec `snapshots`, "Forged session": loaded with no accelerator bound,
