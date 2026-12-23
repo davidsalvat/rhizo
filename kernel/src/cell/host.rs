@@ -38,7 +38,19 @@ pub(super) struct Suspended {
 /// How often an idle boot CPU looks at a run's stop condition in in-kernel
 /// tests ([`Host::wait_unwatched`]).
 #[cfg(feature = "ktest")]
-const WATCH_NS: u64 = 10_000_000;
+pub(super) const WATCH_NS: u64 = 10_000_000;
+
+/// How many of those looks found something to do since last asked. A
+/// wake-up on its way as the look came counts too: a few now and then are
+/// no fault.
+#[cfg(feature = "ktest")]
+static UNANNOUNCED: AtomicU32 = AtomicU32::new(0);
+
+/// Takes the count of [`UNANNOUNCED`] looks.
+#[cfg(feature = "ktest")]
+pub fn take_unannounced() -> u32 {
+    UNANNOUNCED.swap(0, Ordering::Relaxed)
+}
 
 /// The cells of the machine: the live ones in the shared scheduler (or on
 /// the CPU running them), ended ones kept until the caller looks at them.
@@ -203,6 +215,22 @@ impl Host {
     #[cfg(feature = "ktest")]
     pub fn wait_unwatched(&mut self) {
         self.unwatched = true;
+    }
+
+    /// [`wait`], for [`WATCH_NS`] at most unless
+    /// [`wait_unwatched`](Self::wait_unwatched). What the boot CPU finds to
+    /// do after all of it, no wake-up announced: a run that would have
+    /// stopped goes on, so it is counted ([`UNANNOUNCED`]).
+    #[cfg(feature = "ktest")]
+    fn watched_wait(&self, wake: Option<u64>) {
+        let look = now_ns() + WATCH_NS;
+        if !self.others || self.unwatched || wake.is_some_and(|at| at <= look) {
+            return wait(wake);
+        }
+        wait(Some(look));
+        if now_ns() >= look && self.shared.with(|s| left_to_boot(s, now_ns())) {
+            UNANNOUNCED.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// A host whose cells get no address-space tag: every switch flushes the
@@ -718,20 +746,15 @@ impl Host {
         }
         // Never past the run's time limit: another CPU's timer may hold the
         // cells' deadline, and nothing else may wake this CPU.
-        let until = self.until;
         #[cfg(feature = "ktest")]
-        let until = if self.others && !self.unwatched {
-            Some(until.map_or(now + WATCH_NS, |until| until.min(now + WATCH_NS)))
-        } else {
-            until
-        };
+        let wait = |wake| self.watched_wait(wake);
         match wake {
             Some(at) => {
-                wait(Some(until.map_or(at, |until| at.min(until))));
+                wait(Some(self.until.map_or(at, |until| at.min(until))));
                 true
             }
             None if !done || self.shared.with(|s| s.running) > 0 => {
-                wait(until);
+                wait(self.until);
                 true
             }
             None => false,
