@@ -87,6 +87,10 @@ struct Entry {
     place: Place,
     /// The kernel cell it was last (to match it when it ends).
     cell: u32,
+    /// The root of the domain its row counts for once it ended (design D6
+    /// of `bound-waiting-loads`): itself for a root the host makes, else
+    /// what its parent's row says. A cell promoted keeps it.
+    root: u32,
     out: Vec<u8>,
     /// Requests streaming its output.
     watchers: Vec<u32>,
@@ -96,6 +100,17 @@ struct Entry {
     /// `diff-save`): what a diff save of it must name. Kept here, not in
     /// the cell, whose clean marks only need one bit (`Cell::tracked`).
     tracked: u64,
+}
+
+impl Entry {
+    /// The host cell a loaded cell, not yet resumed, waits for as its
+    /// parent, if its placement names one.
+    fn waits_for(&self) -> Option<u32> {
+        let pending = self.pending.as_ref()?;
+        let suspended = matches!(self.place, Place::Suspended(_));
+        let placement = pending.placement.as_ref().filter(|_| suspended)?;
+        (placement.parent != 0).then_some(placement.parent)
+    }
 }
 
 /// What a cell loaded from bytes takes when it is resumed: its placement
@@ -116,6 +131,11 @@ struct Server {
     cells: Vec<Entry>,
     /// The identifier of the next cell the host starts or forks.
     next: u32,
+    /// The cells that ended, first the one that did first.
+    ended: Vec<u32>,
+    /// Some ended since [`end_waiting`](Self::end_waiting) and since
+    /// [`forget`](Self::forget) looked.
+    news: (bool, bool),
     decoder: Decoder,
     /// Frames and refusals read, not yet handled.
     items: Vec<Item>,
@@ -182,6 +202,8 @@ pub fn serve() {
         host: Host::new(),
         cells: Vec::new(),
         next: 1,
+        ended: Vec::new(),
+        news: (false, false),
         decoder: Decoder::new(),
         items: Vec::new(),
         vsock: None,
@@ -215,6 +237,7 @@ pub fn serve() {
         server.expire();
         server.flush();
         server.audit();
+        server.forget();
         let now = now_ns();
         if busy {
             fast_until = now + FAST_FOR_NS;
@@ -378,6 +401,12 @@ impl Server {
         outcome
     }
 
+    /// The row of host cell `id`: they are in the order of their numbers.
+    fn at(&self, id: u32) -> Option<&Entry> {
+        let i = self.cells.binary_search_by_key(&id, |e| e.id).ok()?;
+        self.cells.get(i)
+    }
+
     /// The kernel cell of host cell `id` (0 if none).
     fn kernel_of(&self, id: u32) -> u32 {
         self.cells.iter().find(|e| e.id == id).map_or(0, |e| e.cell)
@@ -485,9 +514,11 @@ impl Server {
                     }
                 }
                 let image = self.entry(target)?.image.clone();
+                // Copies are siblings.
+                let root = children.first().and_then(|&c| self.domain_of(c));
                 let ids: Vec<u32> = children
                     .into_iter()
-                    .map(|child| self.add(image.clone(), child))
+                    .map(|child| self.add(image.clone(), child, root))
                     .collect();
                 if watch {
                     for &child in &ids {
@@ -545,16 +576,18 @@ impl Server {
                         self.reap();
                     }
                     Place::Suspended(snapshot) => {
-                        cell::close_parked(&snapshot);
-                        self.host.drop_snapshot(&snapshot);
-                        ended(self.kernel_of(target), State::Killed);
+                        self.end_suspended(target, &snapshot);
                     }
                     Place::Template(template) => {
                         self.host.drop_template(template);
                         ended(template, State::Killed);
+                        self.end(target, State::Killed);
                     }
                     // Killing a cell that ended forgets it.
-                    Place::Ended(_) => self.cells.retain(|e| e.id != target),
+                    Place::Ended(_) => {
+                        self.cells.retain(|e| e.id != target);
+                        self.ended.retain(|&id| id != target);
+                    }
                 }
                 Ok(Body::None)
             }
@@ -761,7 +794,7 @@ impl Server {
         if template != 0 && id != 0 {
             self.host.drop_template(template);
             ended(template, State::Killed);
-            self.entry(id)?.place = Place::Ended(State::Killed);
+            self.end(id, State::Killed);
         }
         Ok(Body::Cells(gone))
     }
@@ -1065,6 +1098,10 @@ impl Server {
                 self.node_of(*cell)?;
             }
         }
+        // One to be a root waits for no cell, whatever else it is given.
+        if placement.parent != 0 && !template {
+            self.may_wait(placement.parent, size, cap::HOST)?;
+        }
         let size = usize::try_from(size).unwrap_or(usize::MAX);
         let mut bytes = Vec::new();
         if !cell::cells_may_take(size as u64) || bytes.try_reserve_exact(size).is_err() {
@@ -1137,11 +1174,18 @@ impl Server {
         };
         let id = self.next;
         self.next += 1;
-        self.cells.push(Entry {
+        let parent = pending.as_ref().and_then(|p| p.placement.as_ref());
+        let root = match (template, parent) {
+            (true, _) => self.domain_of(cell),
+            (false, Some(p)) => self.at(p.parent).map(|e| e.root),
+            (false, None) => None,
+        };
+        self.enter(Entry {
             id,
             image: b"loaded".to_vec(),
             place,
             cell,
+            root: root.unwrap_or(id),
             out: Vec::new(),
             watchers: Vec::new(),
             pending,
@@ -1245,9 +1289,10 @@ impl Server {
             };
             (Error::BadSnapshot, why)
         })?;
+        let top = self.next;
         let ids = cells
             .into_iter()
-            .map(|c| self.add(b"loaded".to_vec(), c))
+            .map(|c| self.add(b"loaded".to_vec(), c, Some(top)))
             .collect();
         Ok(Body::Cells(ids))
     }
@@ -1375,7 +1420,8 @@ impl Server {
         if run.builder {
             cell::set_builder(cell);
         }
-        let host_id = self.add(run.image, cell);
+        let root = self.domain_of(cell);
+        let host_id = self.add(run.image, cell, root);
         if run.watch {
             self.entry(host_id)?.watchers.push(id);
         }
@@ -1383,15 +1429,17 @@ impl Server {
     }
 
     /// Enters kernel cell `cell`, running `image`, in the table under the
-    /// next identifier, and returns it.
-    fn add(&mut self, image: Vec<u8>, cell: u32) -> u32 {
+    /// next identifier, and returns it. Its row counts for the domain of
+    /// `root`, its own without one.
+    fn add(&mut self, image: Vec<u8>, cell: u32, root: Option<u32>) -> u32 {
         let id = self.next;
         self.next += 1;
-        self.cells.push(Entry {
+        self.enter(Entry {
             id,
             image,
             place: Place::Live(cell),
             cell,
+            root: root.unwrap_or(id),
             out: Vec::new(),
             watchers: Vec::new(),
             pending: None,
@@ -1441,10 +1489,105 @@ impl Server {
                         State::Killed
                     }
                 };
-                entry.place = Place::Ended(state);
+                let id = entry.id;
                 ended(finished.id, state);
+                self.end(id, state);
             }
         }
+        if core::mem::take(&mut self.news.0) {
+            self.end_waiting();
+        }
+    }
+
+    /// Adds a row, with room for its end in the list of those that ended:
+    /// a cell ends also when there is no memory.
+    fn enter(&mut self, entry: Entry) {
+        self.cells.push(entry);
+        self.ended.reserve(self.cells.len() - self.ended.len());
+    }
+
+    /// Host cell `id` ended as `state`: its row waits to be forgotten.
+    fn end(&mut self, id: u32, state: State) {
+        if let Ok(entry) = self.entry(id) {
+            entry.place = Place::Ended(state);
+            self.ended.push(id);
+            self.news = (true, true);
+        }
+    }
+
+    /// Suspended host cell `id` is killed with its `snapshot`.
+    fn end_suspended(&mut self, id: u32, snapshot: &Snapshot) {
+        cell::close_parked(snapshot);
+        self.host.drop_snapshot(snapshot);
+        match self.kernel_of(id) {
+            // Never resumed: the kernel has no cell to name.
+            0 => {
+                let detail = format!("Killed: loaded cell {id}");
+                audit::record(Kind::Ended, 0, 0, detail.as_bytes());
+            }
+            cell => ended(cell, State::Killed),
+        }
+        self.end(id, State::Killed);
+    }
+
+    /// Ends the cells that wait for a parent that ended (design D5 of
+    /// `bound-waiting-loads`), and the rows of templates that went with
+    /// theirs, which leave no ending behind.
+    fn end_waiting(&mut self) {
+        for i in 0..self.cells.len() {
+            let e = &self.cells[i];
+            let over = |id| {
+                self.at(id)
+                    .is_none_or(|p| matches!(p.place, Place::Ended(_)))
+            };
+            let end = match &e.place {
+                Place::Suspended(_) => e.waits_for().is_some_and(over),
+                Place::Template(t) => self.host.tree().get(*t).is_none(),
+                _ => false,
+            };
+            if !end {
+                continue;
+            }
+            let id = e.id;
+            let ended = Place::Ended(State::Killed);
+            match core::mem::replace(&mut self.cells[i].place, ended) {
+                Place::Suspended(snapshot) => self.end_suspended(id, &snapshot),
+                _ => self.end(id, State::Killed),
+            }
+        }
+        // None of them has cells waiting for it.
+        self.news.0 = false;
+    }
+
+    /// Forgets rows of ended cells past the bounds (design D6 of
+    /// `bound-waiting-loads`), once their watchers and the audit log had
+    /// their ends. Without the memory to look, the next turn does.
+    fn forget(&mut self) {
+        if !core::mem::take(&mut self.news.1) {
+            return;
+        }
+        let row = |&id: &u32| self.at(id).map_or((0, 0), |e| (e.root, e.out.len()));
+        let mut rows: Vec<(u32, usize)> = Vec::new();
+        if rows.try_reserve_exact(self.ended.len()).is_err() {
+            self.news.1 = true;
+            return;
+        }
+        rows.extend(self.ended.iter().map(row));
+        let max = (cap::limits::ENDED_MAX, cap::limits::ENDED_OUTPUT_MAX);
+        let Ok(mut gone) = cap::forgotten(&rows, max) else {
+            self.news.1 = true;
+            return;
+        };
+        if gone.is_empty() {
+            return;
+        }
+        for row in &mut gone {
+            *row = self.ended[*row] as usize;
+        }
+        gone.sort_unstable();
+        let kept = |id: &u32| gone.binary_search(&(*id as usize)).is_err();
+        self.cells.retain(|e| kept(&e.id));
+        self.ended.retain(kept);
     }
 
     /// Sends watched cells' new output, and tells their watchers when they

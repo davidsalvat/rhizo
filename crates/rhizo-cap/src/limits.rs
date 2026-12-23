@@ -9,6 +9,10 @@ pub const CHILDREN_MAX: u16 = 1024;
 /// budgets are admitted against it, and the host refuses a root past it
 /// (design D4 and D19).
 pub const CELLS_MAX: u32 = 1 << 16;
+/// Most rows of ended cells the control kernel keeps, and most bytes of
+/// their output together (design D6 of `bound-waiting-loads`).
+pub const ENDED_MAX: usize = 1024;
+pub const ENDED_OUTPUT_MAX: usize = 4 << 20;
 /// Most handles one cell holds (`EMFILE`).
 pub const HANDLES_MAX: u32 = 256;
 /// Longest derivation chain of a grant (`EMLINK`).
