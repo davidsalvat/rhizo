@@ -488,13 +488,15 @@ fn benchmarks(console: &mut impl Console) {
     {
         let _ = writeln!(
             rhizo_hal::ConsoleWriter(console),
-            "rhizo-returned touched_bytes={} held_bytes={} heap_bytes={} broken_bytes={} \
-             unreported_bytes={}",
+            "rhizo-returned touched_bytes={} held_bytes={} heap_bytes={} reported_bytes={} \
+             broken_bytes={} unreported_bytes={} other_bytes={}",
             r.touched,
             r.held,
             r.heap,
+            r.reported,
             r.broken,
-            r.unreported
+            r.unreported,
+            r.other()
         );
     }
 }

@@ -445,7 +445,8 @@ pub(super) fn returned(out: &mut impl core::fmt::Write) -> Option<Returned> {
             host.step();
         }
     }
-    let touched = before[0] - memory::free_bytes() as i64;
+    let live = free_kinds();
+    let reported = crate::balloon::reported();
     super::compare::mark(out, "returned-live");
     for id in ids {
         host.kill(id);
@@ -453,14 +454,16 @@ pub(super) fn returned(out: &mut impl core::fmt::Write) -> Option<Returned> {
     crate::balloon::report();
     super::compare::mark(out, "returned-after");
     let after = free_kinds();
-    let change = |k: usize| after[k] - before[k];
-    Some(Returned {
-        touched,
-        held: -change(0),
-        heap: change(3),
-        broken: change(0) - change(1),
-        unreported: change(2),
-    })
+    let block = (rhizo_mm::frames::BLOCK_FRAMES as u64 * rhizo_mm::FRAME_SIZE) as i64;
+    let r = Returned {
+        touched: before[0] - live[0],
+        held: before[0] - after[0],
+        heap: after[3] - before[3],
+        reported: (crate::balloon::reported() - reported) as i64 * block,
+        broken: (after[0] - after[1]) - (live[0] - live[1]),
+        unreported: after[2],
+    };
+    Some(r)
 }
 
 /// Memory a busy VM keeps backed after a burst (design D3 of
@@ -519,7 +522,9 @@ pub(super) fn busy_backed(out: &mut impl core::fmt::Write) -> Option<()> {
 
 /// What [`returned`] measured, in bytes, beside the drop the host sees:
 /// where the memory the forks took is once they ended and every free block
-/// was reported (design D2 of `report-what-stays-free`).
+/// was reported (design D2 of `report-what-stays-free`). Each part is
+/// counted on its own, and they add up to `touched` with
+/// [`other`](Self::other).
 pub(super) struct Returned {
     /// What the 1000 forks took.
     pub touched: i64,
@@ -527,10 +532,20 @@ pub(super) struct Returned {
     pub held: i64,
     /// Of `held`, pages the kernel heap kept for its next allocations.
     pub heap: i64,
-    /// Free, but in blocks partly in use, which no report can take.
+    /// Reported to the host from the first mark to the second.
+    pub reported: i64,
+    /// Freed into blocks partly in use, which no report can take.
     pub broken: i64,
     /// In whole free blocks left unreported, the reserve a report leaves.
     pub unreported: i64,
+}
+
+impl Returned {
+    /// What the parts leave out of `touched`: 0 unless something else took
+    /// or gave back memory between the marks.
+    pub fn other(&self) -> i64 {
+        self.touched - self.held - self.reported - self.broken - self.unreported
+    }
 }
 
 /// Free bytes, those in whole free blocks, those in whole blocks a report
