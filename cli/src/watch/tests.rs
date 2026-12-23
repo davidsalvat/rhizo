@@ -1,5 +1,5 @@
 use super::*;
-use rhizo_control::{PREVIOUS, State, VERSION};
+use rhizo_control::State;
 
 fn frame(bytes: &[u8]) -> Frame {
     let mut d = Decoder::any_version();
@@ -19,10 +19,10 @@ fn sent(bytes: &[u8]) -> u32 {
 
 const CELL: u32 = 5;
 
-/// A relay to a kernel of the current version, clients 1 to 9
+/// A relay to the kernel, clients 1 to 9
 /// connected.
 fn relay() -> Watches {
-    let mut w = Watches::new(VERSION);
+    let mut w = Watches::new();
     (1..10).for_each(|c| w.client(c));
     w
 }
@@ -346,6 +346,7 @@ fn an_end_on_a_gone_watch_is_not_held_and_ends_it() {
     output(&mut w, gone, b"last");
     let ended = Message::Ended {
         cell: CELL,
+        signal: None,
         state: State::Exited(0),
     };
     assert!(w.kernel(&frame(&ended.encode(gone))).is_empty());
@@ -396,6 +397,7 @@ fn a_forgotten_cell_drops_its_held_output() {
     // A kill after the cell ended forgets it.
     let ended = Message::Ended {
         cell: CELL,
+        signal: None,
         state: State::Exited(0),
     };
     w.kernel(&frame(&ended.encode(gone)));
@@ -457,19 +459,6 @@ fn held_output_is_held_as_bytes() {
     }
     assert_eq!(w.total, HELD_PER_CELL);
     assert!(w.held[&CELL].bytes.capacity() < 2 * HELD_PER_CELL + 64);
-}
-
-/// A kernel of the version before has no `unwatch`: none is sent, and the
-/// output of a gone watch is still held for the next.
-#[test]
-fn a_kernel_of_the_version_before_gets_no_unwatch() {
-    let mut w = Watches::new(PREVIOUS);
-    (1..3).for_each(|c| w.client(c));
-    let gone = attach(&mut w, 1);
-    assert!(w.gone(1).is_empty());
-    output(&mut w, gone, b"wrote");
-    let next = ask(&mut w, 2, &Request::Output(CELL));
-    assert_eq!(shown(&done(&mut w, next), 2), [b"wrote"]);
 }
 
 impl Out {

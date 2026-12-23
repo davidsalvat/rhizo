@@ -7,8 +7,7 @@
 //! watched it live took it.
 
 use rhizo_control::{
-    Body, Decoder, Error, Frame, Item, MAX_OUTPUT, Message, Request, UNWATCH_VERSION,
-    encode_frame_as,
+    Body, Decoder, Error, Frame, Item, MAX_OUTPUT, Message, Request, encode_frame_as,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -97,8 +96,6 @@ pub struct Watches {
     /// The `unwatch`es sent, by identifier, and the route each ends.
     unwatches: HashMap<u32, u32>,
     next: u32,
-    /// The kernel knows `unwatch`.
-    unwatch: bool,
     /// The clients connected: a request of any other is of one gone.
     clients: HashSet<Client>,
 }
@@ -126,8 +123,9 @@ fn cell_of(request: &Request) -> Option<(u32, bool)> {
 }
 
 impl Watches {
-    /// A relay to a kernel of protocol `version`.
-    pub fn new(version: u8) -> Self {
+    /// A relay to the kernel: every version the host speaks knows
+    /// `unwatch`.
+    pub fn new() -> Self {
         Watches {
             routes: HashMap::new(),
             watches: HashMap::new(),
@@ -138,7 +136,6 @@ impl Watches {
             ended: HashSet::new(),
             unwatches: HashMap::new(),
             next: 1,
-            unwatch: version >= UNWATCH_VERSION,
             clients: HashSet::new(),
         }
     }
@@ -203,7 +200,7 @@ impl Watches {
             route.gone = true;
             // One not yet accepted is ended when its reply comes.
             if route.accepted {
-                out.extend(self.unwatch(id));
+                out.push(self.unwatch(id));
             }
         }
         out
@@ -261,7 +258,7 @@ impl Watches {
                 let gone = route.gone;
                 let (client, id, version) = (route.client, route.id, route.version);
                 if gone {
-                    out.extend(self.unwatch(frame.id));
+                    out.push(self.unwatch(frame.id));
                 } else if let Some((cell, true)) = self.routes[&frame.id].cell
                     && let Some(held) = self.held.remove(&cell)
                 {
@@ -353,7 +350,7 @@ impl Watches {
             route.gone = true;
         }
         match self.routes.get(&id) {
-            Some(route) if route.accepted => out.extend(self.unwatch(id)),
+            Some(route) if route.accepted => out.push(self.unwatch(id)),
             _ => {
                 let route = self.unwatches.remove(&id).unwrap_or(id);
                 self.drop_route(route);
@@ -400,11 +397,8 @@ impl Watches {
         id
     }
 
-    /// The `unwatch` of route `id`, if the kernel knows it.
-    fn unwatch(&mut self, id: u32) -> Option<Out> {
-        if !self.unwatch {
-            return None;
-        }
+    /// The `unwatch` of route `id`.
+    fn unwatch(&mut self, id: u32) -> Out {
         // Unscoped: the relay's own request (design D1).
         let request = Request::Unwatch {
             id,
@@ -412,7 +406,7 @@ impl Watches {
         };
         let sent = self.id();
         self.unwatches.insert(sent, id);
-        Some(Out::Kernel(request.encode(sent)))
+        Out::Kernel(request.encode(sent))
     }
 
     fn hold(&mut self, cell: u32, data: &[u8]) {

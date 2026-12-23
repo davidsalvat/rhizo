@@ -450,7 +450,7 @@ impl<'a> Session<'a> {
                     }
                     let _ = out.flush();
                 }
-                Message::Ended { cell, state } => {
+                Message::Ended { cell, state, .. } => {
                     self.watched.remove(&cell);
                     say(&format!("cell {cell} {}", describe(state)));
                     if cell == self.current {

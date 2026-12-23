@@ -253,7 +253,14 @@ fn last_word(ending: Ending) -> Vec<u8> {
         Ending::Fault => State::Fault,
         Ending::Killed | Ending::OutOfCpu | Ending::Suspended | Ending::Signal(_) => State::Killed,
     };
-    rhizo_control::Message::Ended { cell: 0, state }.encode(0)
+    // Without the signal that ended it: what observers read is unchanged.
+    let signal = None;
+    rhizo_control::Message::Ended {
+        cell: 0,
+        state,
+        signal,
+    }
+    .encode(0)
 }
 
 /// Makes `fs`, a cell's files, hold `/run/rhizo` with its generation and

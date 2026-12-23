@@ -10,10 +10,11 @@ const OPTIONAL: [&str; 7] = [
     "packages-files",
     "node-files",
 ];
-/// Cells embedded in test kernels only (`ktest`): elsewhere they read as
-/// not built, and take no memory from the cells a benchmark runs (its guest
-/// has 128 MiB, and the 50 MiB fork benchmark needs most of it). The C
-/// cells here are those no benchmark runs.
+/// Cells embedded in test kernels only (`ktest`; `peers` in the control
+/// kernel too): elsewhere they read as not built, and take no memory from
+/// the cells a benchmark runs (its guest has 128 MiB, and the 50 MiB fork
+/// benchmark needs most of it). The C cells here are those no benchmark
+/// runs.
 const TEST_ONLY: [&str; 17] = [
     "cpuview",
     "distro-files",
@@ -106,7 +107,15 @@ fn embed_cells() {
     let packages = std::env::var_os("CARGO_FEATURE_PACKAGES").is_some();
     for name in &names {
         let data = match &from {
-            Some(_) if TEST_ONLY.contains(&name.as_str()) && !ktest => Vec::new(),
+            // `peers` also in the control kernel, whose `control` step
+            // signals it from the host (task 3.2 of `add-signals`).
+            Some(_)
+                if TEST_ONLY.contains(&name.as_str())
+                    && !ktest
+                    && !(control && name == "peers") =>
+            {
+                Vec::new()
+            }
             Some(_) if name == "chat" && !control => Vec::new(),
             Some(_) if name == "node-files" && !node => Vec::new(),
             Some(_) if name == "packages-files" && !packages => Vec::new(),

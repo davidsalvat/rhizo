@@ -744,7 +744,7 @@ fn first_output(vm: &mut Vm, start: &Request) -> Result<FirstOutput> {
                 Ok(Message::Output { .. }) => {
                     first.get_or_insert_with(Instant::now);
                 }
-                Ok(Message::Ended { state, cell }) => match first {
+                Ok(Message::Ended { state, cell, .. }) => match first {
                     Some(_) if state == State::Exited(0) => break,
                     _ => return Err(format!("cell {cell} ended: {state:?}")),
                 },
@@ -1327,7 +1327,7 @@ fn chat_line(vm: &mut Vm, cell: u32, partial: &mut Vec<u8>) -> Result<String> {
         match vm.next(CHAT_STEP) {
             Some(Event::Frame(f)) => match Message::decode(&f) {
                 Ok(Message::Output { cell: c, data }) if c == cell => partial.extend(data),
-                Ok(Message::Ended { cell: c, state }) if c == cell => {
+                Ok(Message::Ended { cell: c, state, .. }) if c == cell => {
                     return Err(format!("the chat agent ended: {state:?}"));
                 }
                 _ => {}
@@ -3026,6 +3026,180 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             .to_string();
         refused(&["resume", &idle])?;
         ok(&["kill", &idle])?;
+        let attach_until = |cell: &str, end: &str| {
+            let attached = std::cell::RefCell::new(String::new());
+            let seen = Chat::start(rhizo, &state, &["attach", cell], &attached)
+                .and_then(|mut c| c.until(end));
+            log.borrow_mut()
+                .push_str(&attached.borrow().replace("chat| ", "attach| "));
+            seen.map_err(|e| fail(&e, end))
+        };
+        // Signals from the host (design D9 of `add-signals`): a cell with a
+        // handler takes SIGTERM and exits by itself; one without ends by
+        // it, and its end names the signal; a suspended cell holds one
+        // until it is resumed, and SIGKILL ends it at once; with `--tree`,
+        // a suspended parent's SIGKILL leaves the rest still answered for.
+        let detached = |words: &[&str]| -> Result<String> {
+            let out = ok(words)?;
+            let cell = out.split("cell ").nth(1).and_then(|r| r.split(' ').next());
+            Ok(cell.unwrap_or_default().to_string())
+        };
+        let handler = detached(&["run", "peers", "--detach", "--", "target"])?;
+        attach_until(&handler, "ready")?;
+        let out = ok(&["kill", "--signal", "TERM", &handler])?;
+        must(
+            out.contains(&format!("sent signal 15 to {handler} in")),
+            "`rhizo kill --signal TERM` reaches a running cell",
+            "`sent signal 15 to N in ...`",
+        )?;
+        let out = ok(&["attach", &handler])?;
+        must(
+            out.contains("SIGTERM from 0 uid 0 code 128") && out.contains(" exited 0"),
+            "a cell's handler takes the host's SIGTERM, from nobody of its domain",
+            "`SIGTERM from 0 uid 0 code 128` (SI_KERNEL), then `exited 0`",
+        )?;
+        let plain = detached(&["run", "idle", "--detach"])?;
+        ok(&["kill", "--signal", "TERM", &plain])?;
+        let out = ok(&["attach", &plain])?;
+        must(
+            out.contains(&format!("cell {plain} killed by signal 15")),
+            "a cell without a handler ends by the host's SIGTERM, which its end names",
+            "`cell N killed by signal 15`",
+        )?;
+        let held = detached(&["run", "idle", "--detach"])?;
+        ok(&["suspend", &held])?;
+        let out = ok(&["kill", "--signal", "TERM", &held])?;
+        must(
+            out.contains(&format!(
+                "signal 15 pending in suspended {held} until resumed"
+            )),
+            "a suspended cell holds the host's signal, and the reply says so",
+            "`signal 15 pending in suspended N until resumed`",
+        )?;
+        ok(&["resume", &held])?;
+        let out = ok(&["attach", &held])?;
+        must(
+            out.contains(&format!("cell {held} killed by signal 15")),
+            "a held signal is delivered at the resume",
+            "`cell N killed by signal 15`",
+        )?;
+        let parent = detached(&[
+            "run",
+            "idle",
+            "--detach",
+            "--mem",
+            "32M",
+            "--sockets",
+            "2",
+            "--cells",
+            "1",
+        ])?;
+        let child = detached(&[
+            "run",
+            "idle",
+            "--detach",
+            "--parent",
+            &parent,
+            "--mem",
+            "8M",
+            "--sockets",
+            "1",
+            "--cells",
+            "0",
+        ])?;
+        ok(&["suspend", &parent])?;
+        let out = ok(&["kill", "--signal", "KILL", &parent, "--tree"])?;
+        must(
+            out.contains(&format!("sent signal 9 to {parent}")),
+            "`rhizo kill --signal KILL --tree` ends a suspended parent at once and answers",
+            "`sent signal 9 to N...`",
+        )?;
+        let out = ok(&["ps"])?;
+        must(
+            [&parent, &child].iter().all(|c| line_of(&out, c, "killed")),
+            "the suspended parent and its running child are killed",
+            "a `killed` line for each",
+        )?;
+        for c in [&handler, &plain, &held, &parent, &child] {
+            ok(&["kill", c])?; // forget it
+        }
+        // A subtree of more cells than the audit ring holds records of
+        // (64 KiB, about 780 of one per cell) takes one record, and a denial just after it is still in the
+        // log. `SIGWINCH`, which `idle` ignores, leaves them running.
+        let wide = detached(&[
+            "run",
+            "idle",
+            "--detach",
+            "--mem",
+            "152M",
+            "--sockets",
+            "0",
+            "--cells",
+            "800",
+        ])?;
+        let source = detached(&["run", "idle", "--detach", "--sockets", "0"])?;
+        ok(&["freeze", &source])?;
+        ok(&[
+            "fork",
+            &source,
+            "800",
+            "--parent",
+            &wide,
+            "--mem",
+            "192K",
+            "--sockets",
+            "0",
+            "--cells",
+            "0",
+        ])?;
+        let out = ok(&["kill", "--signal", "WINCH", &wide, "--tree"])?;
+        must(
+            out.contains("sent signal 28 to ") && out.matches(", ").count() == 800,
+            "`rhizo kill --signal --tree` reaches a subtree of 801 cells",
+            "`sent signal 28 to` 801 cells",
+        )?;
+        let beyond = [
+            "run",
+            "idle",
+            "--parent",
+            &wide,
+            "--mem",
+            "1G",
+            "--sockets",
+            "0",
+        ];
+        let (ran, _) = rhizo_run(&beyond)?;
+        must(
+            !ran,
+            "a child beyond its parent's budget is refused",
+            "a failure",
+        )?;
+        let tail = |kind: &str, what: &str| -> Result<String> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let out = ok(&["audit", "tail", "--kind", kind])?;
+                if out.contains(what) || Instant::now() > deadline {
+                    return Ok(out);
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let under = format!("run under cell {wide}: ");
+        let denied = tail("tree-denied", &under)?;
+        must(
+            denied.contains(&under),
+            "a denial just after a signal to 801 cells is in the audit log",
+            "a `tree-denied` line for `run under cell N`",
+        )?;
+        let whole = format!("signal 28 from the host to the subtree of cell {wide}: 801 sent");
+        let signaled = tail("signaled", &whole)?;
+        must(
+            signaled.contains(&whole) && signaled.matches("signal 28 ").count() == 1,
+            "a signal to a subtree is one audit record",
+            &format!("one `signaled` line: `{whole}`"),
+        )?;
+        ok(&["kill", &wide, "--tree"])?;
+        ok(&["kill", &source])?;
         // A CPU profile at `run` (change `add-cpu-profile`): `baseline`
         // runs where this CPU can hide features, and is refused with the
         // reason where it cannot (QEMU's emulation on x86_64).
@@ -3240,14 +3414,6 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 .and_then(|rest| rest.split(" MiB free").next())
                 .and_then(|n| n.parse().ok())
                 .ok_or_else(|| fail("`rhizo stats` gives free memory", "`memory: N MiB free`"))
-        };
-        let attach_until = |cell: &str, end: &str| {
-            let attached = std::cell::RefCell::new(String::new());
-            let seen = Chat::start(rhizo, &state, &["attach", cell], &attached)
-                .and_then(|mut c| c.until(end));
-            log.borrow_mut()
-                .push_str(&attached.borrow().replace("chat| ", "attach| "));
-            seen.map_err(|e| fail(&e, end))
         };
         let start = free_mib()?;
         let held = ok(&["run", "scoped", "--detach", "--", "hold", "16"]).map(started)?;
