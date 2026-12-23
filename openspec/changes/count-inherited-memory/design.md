@@ -134,7 +134,7 @@ and x86_64, writing one byte in each of the 25 large pages of a 50 MiB cell:
 | Split as today | 212 / 228 KiB | 111k / 100k | 824k / 759k | 848k / 780k |
 | Copied whole | 50.0 MiB | 8,224k / 6,596k | 16k / 24k | 28k / 30k |
 | Pieces, two-byte counts, each frame freed apart | 212 / 228 KiB | 146k / 126k | 485k / 529k | 1,468k / 1,480k |
-| Pieces as built (task 1.4) | 212 / 228 KiB | 153k / 120k | 366k / 447k | 366k / 464k |
+| Pieces as built (task 1.4) | 212 / 228 KiB | 133k / 107k | 211k / 228k | 318k / 337k |
 
 Freed apart, the frames cost the last holder about 50 instructions each,
 1.7 to 1.9 times today's end. Task 1.4 frees them in runs, and counts down
@@ -144,10 +144,10 @@ for the same 25 pages:
 
 | | today | as built |
 |---|---|---|
-| Copy first, then its source | 856k / 793k | 489k / 603k |
-| Source first, then the copy | 856k / 793k | 503k / 613k |
+| Copy first, then its source | 856k / 793k | 468k / 514k |
+| Source first, then the copy | 856k / 793k | 365k / 394k |
 
-A write that splits a page pays for the walk of the counts: 1,700 and 800
+A write that splits a page pays for the walk of the counts: 900 and 300
 instructions more than today.
 
 **Counts of four bytes.** Two bytes hold 65,536 references to a frame, which
