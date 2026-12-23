@@ -520,6 +520,12 @@ impl<F: EntryFormat> PageTable<F> {
     /// The slot of the entry for the last-level table on the way to `virt`,
     /// an address of the user half, if there is one and it still counts
     /// the copies made in it.
+    ///
+    /// A count of 0 needs nothing: that table split no page, and one with 0
+    /// is never made a 2 MiB page again. Whatever splits a page must
+    /// therefore start its count at 1, as [`split_large`] does; started at
+    /// 0, the table would be passed over here, and joined later if its
+    /// count ever moved.
     fn counting_slot(&self, mem: &impl PhysicalMemory, virt: u64) -> Option<u64> {
         let mut table = self.root();
         for level in (1..=3).rev() {
