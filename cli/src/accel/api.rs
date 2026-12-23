@@ -184,10 +184,16 @@ impl Api {
             "/v1/chat/completions",
             Some(&self.key),
             &body,
-        )?;
+        )
+        .map_err(|e| match e {
+            // Too slow a request, or too many: not this one's fault.
+            http::Error::Status(408 | 429) => Failure::Unavailable,
+            http::Error::Status(400..=499) => Failure::Refused,
+            _ => Failure::Unavailable,
+        })?;
         let text = reply["choices"][0]["message"]["content"]
             .as_str()
-            .ok_or(Failure::DeviceLost)?;
+            .ok_or(Failure::Unavailable)?;
         let usage = &reply["usage"];
         let input = usage["prompt_tokens"].as_u64().unwrap_or(0);
         let cached = usage["prompt_tokens_details"]["cached_tokens"]
@@ -259,9 +265,31 @@ impl Engine for Api {
         Ok(0)
     }
 
-    fn generate(&mut self, session: u32, params: Params) -> Result<(Vec<u32>, u64), Failure> {
+    fn generate(
+        &mut self,
+        session: u32,
+        tokens: &[u32],
+        params: Params,
+    ) -> Result<(Vec<u32>, u64), Failure> {
         let start = Instant::now();
-        let bytes = self.complete(session, params)?;
+        let s = self.sessions.get(&session).ok_or(Failure::NoSession)?;
+        let (turns, last) = (s.turns.len(), s.turns.last().map_or(0, |t| t.1.len()));
+        if !tokens.is_empty() {
+            self.append(session, tokens)?;
+        }
+        let bytes = match self.complete(session, params) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                // The provider keeps nothing: the turn's text goes.
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    s.turns.truncate(turns);
+                    if let Some(t) = s.turns.last_mut() {
+                        t.1.truncate(last);
+                    }
+                }
+                return Err(e);
+            }
+        };
         let time_us = start.elapsed().as_micros() as u64;
         if let Some(s) = self.sessions.get_mut(&session) {
             s.turns.push((Role::Assistant, bytes.clone()));
@@ -359,17 +387,19 @@ mod tests {
 
     fn say(broker: &mut Broker<Api>, domain: u32, session: u32, text: &str) -> Vec<Reply> {
         let tokens = text.bytes().map(u32::from).collect();
-        let charged = broker.handle(at(domain), Request::Append { session, tokens });
-        assert!(
-            matches!(charged[..], [Reply::Charge { mem: 0, .. }]),
-            "{charged:?}"
-        );
         let params = rhizo_accel::frame::Params {
             max: 64,
             temperature: 0,
             seed: 1,
         };
-        broker.handle(at(domain), Request::Generate { session, params })
+        broker.handle(
+            at(domain),
+            Request::Generate {
+                session,
+                tokens,
+                params,
+            },
+        )
     }
 
     fn text(replies: &[Reply]) -> String {
@@ -419,7 +449,14 @@ mod tests {
             seed: 1,
         };
         assert_eq!(
-            broker.handle(at(1), Request::Generate { session: s, params }),
+            broker.handle(
+                at(1),
+                Request::Generate {
+                    session: s,
+                    tokens: Vec::new(),
+                    params
+                }
+            ),
             vec![Reply::Failed {
                 session: s,
                 failure: Failure::Refused
@@ -435,15 +472,12 @@ mod tests {
             }]
         );
         let t = open(&mut broker, 1);
-        let short = broker.handle(
-            at(1),
-            Request::Append {
-                session: t,
-                tokens: vec![b'x'.into()],
-            },
-        );
-        assert_eq!(short.len(), 1);
-        match &broker.handle(at(1), Request::Generate { session: t, params })[..] {
+        let short = Request::Generate {
+            session: t,
+            tokens: vec![b'x'.into()],
+            params,
+        };
+        match &broker.handle(at(1), short)[..] {
             [Reply::Tokens { tokens, .. }, _] => assert_eq!(tokens.len(), 4, "at most max"),
             other => panic!("{other:?}"),
         }
@@ -585,6 +619,57 @@ mod tests {
         assert!(answers.windows(2).all(|w| w[0] != w[1]), "their own turns");
     }
 
+    /// Spec `accelerators`, "A provider's error" and "Sent again": a turn
+    /// the provider fails fails alone, whatever its session held; sent
+    /// again, the provider sees its text once (the answers name the whole
+    /// prompt), and sessions of other domains never notice.
+    #[test]
+    fn api_gateway_an_error_fails_only_its_turn() {
+        let (mut broker, state) = gateway(Lifetime::Short);
+        let [s, sound, other] = [1, 1, 2].map(|d| open(&mut broker, d));
+        for (statuses, failure) in [
+            (vec![500], Failure::Unavailable),
+            (vec![429], Failure::Unavailable),
+            (vec![408, 503], Failure::Unavailable),
+            (vec![400], Failure::Refused),
+        ] {
+            // The first round's turn opens the context; each later one
+            // follows the tokens of a turn of `max` 0, which stay.
+            for session in [s, sound] {
+                let tokens = b"Listen. ".iter().map(|&b| b.into()).collect();
+                broker.handle(at(1), Request::Append { session, tokens });
+            }
+            for status in statuses {
+                state.lock().unwrap().failing.push(status);
+                let failed = vec![Reply::Failed {
+                    session: s,
+                    failure,
+                }];
+                assert_eq!(say(&mut broker, 1, s, "Hello"), failed, "{status}");
+            }
+            let again = text(&say(&mut broker, 1, s, "Hello"));
+            assert_eq!(again, text(&say(&mut broker, 1, sound, "Hello")));
+            text(&say(&mut broker, 2, other, "Hello"));
+        }
+        // A provider that is not there.
+        let api = Api::new(
+            "http://127.0.0.1:1",
+            MODEL,
+            KEY.into(),
+            [5; 32],
+            Lifetime::Short,
+        );
+        let mut broker = Broker::new(api.unwrap());
+        let s = open(&mut broker, 1);
+        for _ in 0..2 {
+            let failed = vec![Reply::Failed {
+                session: s,
+                failure: Failure::Unavailable,
+            }];
+            assert_eq!(say(&mut broker, 1, s, "Hello"), failed);
+        }
+    }
+
     /// One broker serves the fake model and a hosted one (design D8, task
     /// 3.2): each `Open` goes to the engine whose model it names, sessions
     /// get the broker's numbers, and a model no engine serves is refused.
@@ -633,8 +718,12 @@ mod tests {
         };
         let turn = |broker: &mut Broker<Box<dyn Engine>>, session| {
             let tokens = b"Hi".iter().map(|&b| u32::from(b)).collect();
-            broker.handle(at(1), Request::Append { session, tokens });
-            match &broker.handle(at(1), Request::Generate { session, params })[..] {
+            let turn = Request::Generate {
+                session,
+                tokens,
+                params,
+            };
+            match &broker.handle(at(1), turn)[..] {
                 [Reply::Tokens { tokens, .. }, Reply::Charge { .. }] => tokens.clone(),
                 other => panic!("{other:?}"),
             }

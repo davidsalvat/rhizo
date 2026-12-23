@@ -249,7 +249,7 @@ impl Host {
                 .enumerate()
                 .filter_map(|(i, &h)| {
                     let (end, g, rights) = net.endpoint_of(h)?;
-                    let (cell, accel) = net.session(end ^ 1)?;
+                    let (cell, accel) = net.session(net.session_at(end ^ 1)?)?;
                     (cell == source).then_some((i, end, g, rights, accel))
                 })
                 .collect();
@@ -346,10 +346,11 @@ impl Host {
                         .and_then(|pairs| pairs.into_iter().find(|p| p.0 == g));
                     let s = new.and_then(|(_, n)| net.endpoint(mine, n, rights).ok());
                     if let Some(s) = s
-                        && net.fork_session(end ^ 1, theirs, id).is_ok()
+                        && let Some(from) = net.session_at(end ^ 1)
+                        && let Ok(to) = net.fork_session(from, theirs, id)
                     {
                         replaced.push((i, s));
-                        forked.push((end ^ 1, theirs));
+                        forked.push((from, to));
                         continue;
                     }
                     if let Some((_, n)) = new {

@@ -7,10 +7,10 @@ are the second and build on this one. The coordinator decided:
    Linux's model of users and process tables.
 2. Snapshot format version 20 is this change's (version 22 is the
    processes'); no other number is used.
-3. The control protocol gets no new version: additions are optional
-   trailing fields of version 6, which a version-5 frame cannot carry
-   (`encode_as(5)` returns `Error::Version` when one is set), as #286
-   did.
+3. The control protocol's additions are version 10's, reserved by the
+   coordinator: a version-9 frame cannot carry them (`encode_as(9)`
+   returns `Error::Version` for a `kill` with a signal; see D9 and As
+   built).
 4. Each part lives in new files: `kernel/src/cell/signals.rs`,
    `crates/rhizo-abi/src/signals.rs` and `crates/rhizo-cell/src/signals.rs`.
    The hotspots `kernel/src/cell/{live,sched,host}.rs` take one-line
@@ -339,8 +339,8 @@ signal record says which call it is.
 - **Ending by a signal** is a new `Ending::Signal(n)` of the kernel's
   cells (`kernel/src/cell.rs`). Faults keep `Ending::Fault` and record
   their signal. Observers and the host read the state they read today
-  (`killed`, or `fault` for faults) and, in version 6, the signal number
-  in the trailing byte of `ended` (D9). The host's kill without a
+  (`killed`, or `fault` for faults); the host also reads, in version 10,
+  the signal number in the trailing byte of `ended` (D9). The host's kill without a
   signal stays `Ending::Killed` and means `SIGKILL` where a signal
   number is shown.
 
@@ -431,16 +431,16 @@ Alternatives:
   attach --help` and the banner `attach` prints name both keys.
   `attach` reads the terminal in raw mode only while attached and
   restores it on every exit.
-- **Protocol** (version 6, no new version): the `kill` request
-  (`Request::Kill`, `Request::KillTree`) gains an optional trailing
-  byte, written only when set: the signal number (1 to 64) in its low
-  seven bits, and bit 7 set to send it to the cell's process group
-  instead of the cell (what `attach` sends); a frame without it decodes
-  as today (the kernel's kill). `Message::Ended` gains an
+- **Protocol** (version 10, reserved by the coordinator; see As
+  built): the `kill` frame gains one more byte, `Request::Signal`: the
+  signal number (1 to 64) in its low seven bits, and bit 7 set to send
+  it to the cell's process group instead of the cell (what `attach`
+  sends); a frame without it decodes as today (`Request::Kill`,
+  `Request::KillTree`, the kernel's kill). `Message::Ended` gains an
   optional trailing byte, the number of the signal that ended the
-  cell. `encode_as(5, ..)` of a `kill` with a signal returns
-  `Error::Version`; a version-5 `ended` never carries one. The kernel
-  refuses signal 0 and numbers above 64 (`EINVAL`).
+  cell. `encode_as(9, ..)` of a `kill` with a signal returns
+  `Error::Version`; a version-9 `ended` never carries one. The kernel
+  refuses signal 0 and numbers above 64 (`Error::Invalid`).
 - The audit log records every host signal (`rhizo audit`), as it
   records kills.
 
@@ -858,3 +858,80 @@ Task 2.5:
   to the spec's bounds, and fails on any one timer that is early: on a
   loaded host the virtual CPU stops while its clock runs, and single
   tries came late (38 ms for a 20 ms timer once on x86_64 TCG).
+
+Task 3.2 (control protocol version 10, reserved by the coordinator):
+
+- The protocol is version 10, with version 9 as the one before. A
+  signal from the host is `Request::Signal { cell, sig, group, tree }`,
+  sent as the `kill` frame with one more byte. Its reply is
+  `Body::Signaled { sent, pending }`: the cells the signal was posted
+  to, and the suspended ones that hold it until they are resumed.
+- `unwatch` (version 9) is now in both versions the host speaks, so the
+  relay always sends it. Its branch for an older kernel is gone, with
+  the test of that branch.
+- The host posts its signal as `Host::signal` (`kernel/src/cell/signals.rs`),
+  which a cell's notice would go through when the host takes it from
+  the table. The bounds are the same. Standard signals coalesce in a
+  live cell's pending bits and take no memory. Real-time ones are queued,
+  at most 64 (`RT_QUEUED_MAX`), each record (`Signals::QUEUED_BYTES`, 24
+  bytes) counted with the cell's kernel memory as it is queued: a full
+  queue is 1.5 KiB, so the first fill can count one frame more, never
+  two, and a flood past it counts nothing. A record the cell's limit or
+  the kernel's memory cannot hold is not queued (`EAGAIN` for a cell's
+  own call), and the signal is dropped. A suspended cell's held set
+  keeps at most 31 standard signals and drops real-time ones. A
+  real-time signal to a suspended cell is in neither list of the reply,
+  as it would be dropped for a cell's own.
+- `SIGKILL` needs no record: `post_notice` ends a live target as soon as
+  the notice is posted, before anything is allocated for it, so it gets
+  through to a cell at its limit or with no record of signals. This
+  holds for every notice, a `SIGKILL` from another cell (`kill`,
+  `pidfd_send_signal`) as well as the host's.
+  `SIGKILL` to a suspended cell ends it in the control kernel at once,
+  as `rhizo kill` does.
+- A cell loaded and never resumed has no kernel number to hold a signal
+  under: it takes `SIGKILL`, which ends it, and any other signal is
+  refused with the reason (resume it first). It is never in a subtree,
+  as it joins the tree when it is resumed.
+- `--tree` takes the subtree once from the tree and goes through the
+  table once against it. Finding a host cell by its number is a binary
+  search of the table, which is kept in the order of the numbers. The
+  walk still holds the boot CPU for its whole length, as `kill --tree`
+  does (change `tree-in-parts`).
+- The group bit is read, and until `add-cell-processes` it names the
+  cell alone.
+- The `ended` that observers' handles read carries no signal byte: what
+  cells read is unchanged. The host's watchers get it.
+- Each signal from the host is recorded under the audit kind
+  `signaled` (34). For one cell, the record holds which signal, which
+  cell, and whether it was sent, held or dropped. For `--tree`, one
+  record per request holds the signal, the root, and how many cells it
+  was sent to, held by or dropped for. A tree of any size cannot push
+  other records, denials among them, out of the 64 KiB ring. Records of
+  that kind fold as denials do, but only when the detail is the same:
+  a flood of one signal is one record and a count, and different
+  signals stay apart.
+- The control kernel embeds `peers` (a test-only C cell elsewhere), so
+  that the `control` step can signal a cell that has a handler.
+- The cells that write the protocol's frames by hand (`asker`,
+  `rhizo_mod.h`, `rhizo_module.py`) write version 10, as the kernel
+  endpoint takes only the current version.
+- `rhizo attach` reads the keys only when its standard input is a
+  terminal (`cli/src/attach.rs`).
+  - It clears `ICANON`, `ECHO` and `ISIG`, so Ctrl-C, Ctrl-\ and Ctrl-]
+    arrive as bytes, and output is printed as before.
+  - Ctrl-Z, like any key other than those three, does nothing: `rhizo
+    attach` is never stopped by the terminal.
+  - One thread reads the keys and never waits for the server. It hands
+    each signal to a second thread through a queue of 8, and a key past
+    a full queue is dropped with a line. The second thread sends the
+    signals (`Request::Signal` with the group bit), each on a connection
+    of its own. So a server or kernel that does not answer stops no
+    later key, and Ctrl-] still detaches.
+  - Ctrl-] puts the terminal back and exits, leaving the cell running.
+  - The terminal is put back when `attach` returns, when it panics (a
+    panic hook, since release builds abort), and when `rhizo` is ended
+    by `SIGTERM`, `SIGHUP`, `SIGINT` or `SIGQUIT` (a handler that puts
+    it back, then ends `rhizo` by the same signal). It is not put back
+    after `SIGKILL`, which nothing can catch.
+  - The end names the signal: `killed by signal 2 (SIGINT)`.

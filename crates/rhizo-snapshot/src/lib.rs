@@ -576,7 +576,9 @@ impl Snapshot {
             }
             b[rec + 16] = (size == PageSize::Large) as u8;
             b[rec + 17] = encode_flags(flags);
-            if flags.contains(PageFlags::CLEAN) {
+            // A page of the wipe ranges is zeros here, whatever the last
+            // tracked save holds: never "the same as the base".
+            if flags.contains(PageFlags::CLEAN) && !wiped(virt, size) {
                 b[rec + CLEAN_AT] = 1;
             }
             rec += RECORD;

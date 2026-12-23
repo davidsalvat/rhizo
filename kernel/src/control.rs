@@ -31,6 +31,7 @@
 mod accel;
 mod budgets;
 mod grants;
+mod signals;
 mod tree;
 
 use crate::arch::timer::{self, Counter};
@@ -107,6 +108,9 @@ struct Entry {
     /// `diff-save`): what a diff save of it must name. Kept here, not in
     /// the cell, whose clean marks only need one bit (`Cell::tracked`).
     tracked: u64,
+    /// The signal that ended it, for its watchers (design D9 of
+    /// `add-signals`).
+    signal: Option<u8>,
 }
 
 impl Entry {
@@ -353,10 +357,16 @@ impl Server {
     }
 
     fn entry(&mut self, id: u32) -> Result<&mut Entry, (Error, String)> {
+        let i = self.index(id)?;
+        Ok(&mut self.cells[i])
+    }
+
+    /// Where host cell `id` is in the table, kept in the order of the
+    /// identifiers, which only grow.
+    fn index(&self, id: u32) -> Result<usize, (Error, String)> {
         self.cells
-            .iter_mut()
-            .find(|e| e.id == id)
-            .ok_or((Error::NoCell, String::new()))
+            .binary_search_by_key(&id, |e| e.id)
+            .map_err(|_| (Error::NoCell, String::new()))
     }
 
     fn live(&mut self, id: u32) -> Result<u32, (Error, String)> {
@@ -424,7 +434,7 @@ impl Server {
 
     /// The kernel cell of host cell `id` (0 if none).
     fn kernel_of(&self, id: u32) -> u32 {
-        self.cells.iter().find(|e| e.id == id).map_or(0, |e| e.cell)
+        self.at(id).map_or(0, |e| e.cell)
     }
 
     /// The host cell that kernel cell `cell` is or was (0 if none).
@@ -572,6 +582,9 @@ impl Server {
                 Ok(Body::Cells(ids))
             }
             Request::KillTree(target) => self.kill_tree(target),
+            Request::Signal {
+                cell, sig, tree, ..
+            } => self.signal(cell, sig, tree),
             Request::SuspendTree(target) => self.suspend_tree(target),
             Request::ResumeTree(target) => self.resume_tree(target),
             Request::Reparent { cell, to, cpus } => self.reparent(cell, to, cpus),
@@ -1245,6 +1258,7 @@ impl Server {
             watchers: Vec::new(),
             pending,
             tracked: 0,
+            signal: None,
         });
         if narrowed {
             audit::deny(
@@ -1499,6 +1513,7 @@ impl Server {
             watchers: Vec::new(),
             pending: None,
             tracked: 0,
+            signal: None,
         });
         id
     }
@@ -1544,6 +1559,9 @@ impl Server {
                         State::Killed
                     }
                 };
+                if let Ending::Signal(sig) = finished.ending {
+                    entry.signal = u8::try_from(sig).ok();
+                }
                 let id = entry.id;
                 ended(finished.id, state);
                 self.end(id, state);
@@ -1673,6 +1691,7 @@ impl Server {
                         &Message::Ended {
                             cell: entry.id,
                             state,
+                            signal: entry.signal,
                         },
                     );
                 }
@@ -1716,6 +1735,10 @@ fn about(request: &Request) -> (&'static str, u32) {
         Request::Floor { .. } => ("floor", 0),
         Request::Kill(cell) => ("kill", *cell),
         Request::KillTree(cell) => ("kill --tree", *cell),
+        Request::Signal {
+            cell, tree: false, ..
+        } => ("kill --signal", *cell),
+        Request::Signal { cell, .. } => ("kill --signal --tree", *cell),
         Request::Suspend(cell) => ("suspend", *cell),
         Request::SuspendTree(cell) => ("suspend --tree", *cell),
         Request::Resume(cell) => ("resume", *cell),

@@ -52,6 +52,14 @@ fn run_until(host: &mut Host, stop: impl FnMut(&mut Host) -> bool) {
     assert!(host.kill(cell), "over while the cell sleeps");
 }
 
+/// Runs `cell`, in mode `rounds` and past the first, into an `fsync` that
+/// does not end before the disk's answers are let go: from here on they are
+/// held.
+fn hold_in_fsync(host: &mut Host, cell: u32) {
+    disk::hold_answers(true);
+    run_until(host, |h| h.waits(cell) && !h.asleep(cell));
+}
+
 /// How the request under way ended, with the grant it made.
 fn granted(host: &mut Host) -> Result<Option<u32>, VolumeError> {
     let mut result = None;
@@ -400,13 +408,18 @@ fn volume_revoked() {
     let mut host = Host::new();
     let other = spawn(&mut host, "idle", &[]);
     grant(&mut host, b"small", other, false).expect("granted");
-    for i in 0..20 {
+    for i in 0..=20 {
         let cell = spawn(&mut host, "volume", &[b"rounds", b"1000000"]);
         let g = grant(&mut host, b"small", cell, true).expect("granted");
         run_until(&mut host, |h| h.output(cell).is_some_and(|o| !o.is_empty()));
-        // At another point of a round each time.
-        host.run_until(crate::cell::now_ns() + i * 37_000, |_| false);
+        // At another point of a round each time; the last, in an `fsync`.
+        if i < 20 {
+            host.run_until(crate::cell::now_ns() + i * 37_000, |_| false);
+        } else {
+            hold_in_fsync(&mut host, cell);
+        }
         host.revoke(Actor::Host, g).expect("revoked");
+        disk::hold_answers(false);
         run_until(&mut host, |h| h.finished(cell).is_some());
         let says = "going\neio\n".into();
         assert_eq!(ended(&host, cell), (Ending::Exit(0), says));
@@ -566,9 +579,34 @@ fn volume_across_suspend() {
     assert_eq!(goes_on(&mut host, cell), "across\n");
     detached(&mut host, before);
 
+    // From its start on, while it writes blocks that no commit holds yet.
+    let mut cell = spawn(&mut host, "volume", &[b"rounds", b"1000000"]);
+    grant(&mut host, b"small", cell, true).expect("granted");
+    let mut says = String::new();
+    for i in 0..20 {
+        host.run_until(crate::cell::now_ns() + i * 23_000, |_| false);
+        let snapshot = host.suspend(cell).expect("suspended");
+        says += &ended(&host, cell).1;
+        let mode = [Resume::Lazy, Resume::Eager][i as usize % 2];
+        cell = resumed(&mut host, snapshot, mode);
+    }
+    run_until(&mut host, |h| {
+        !says.is_empty() || h.output(cell).is_some_and(|o| !o.is_empty())
+    });
+    assert!(host.kill(cell), "it goes on");
+    says += &ended(&host, cell).1;
+    assert_eq!(says, "going\n");
+    detached(&mut host, before);
+
     let mut cell = spawn(&mut host, "volume", &[b"rounds", b"200"]);
     grant(&mut host, b"small", cell, true).expect("granted");
-    let (mut commits, mut says) = (0, String::new());
+    run_until(&mut host, |h| h.output(cell) == Some(b"going\n"));
+    hold_in_fsync(&mut host, cell);
+    let snapshot = host.suspend(cell).expect("suspended");
+    disk::hold_answers(false);
+    assert!(in_fsync(&snapshot));
+    let mut says = ended(&host, cell).1;
+    cell = resumed(&mut host, snapshot, Resume::Lazy);
     for i in 0..60 {
         host.run_until(crate::cell::now_ns() + i * 23_000, |_| false);
         if host.finished(cell).is_some() {
@@ -576,11 +614,9 @@ fn volume_across_suspend() {
         }
         let snapshot = host.suspend(cell).expect("suspended");
         says += &ended(&host, cell).1;
-        commits += u32::from(in_fsync(&snapshot));
         let mode = [Resume::Lazy, Resume::Eager][i as usize % 2];
         cell = resumed(&mut host, snapshot, mode);
     }
-    assert!(commits > 0, "never suspended in an fsync");
     run_until(&mut host, |h| h.finished(cell).is_some());
     let (ending, last) = ended(&host, cell);
     says += &last;
@@ -616,17 +652,11 @@ fn volume_gone_while_suspended() {
     // One in an `fsync` that no commit will end.
     let cell = spawn(&mut host, "volume", &[b"rounds", b"1000000"]);
     let g = grant(&mut host, b"small", cell, true).expect("granted");
-    let (mut cell, mut tries) = (cell, 0);
-    let snapshot = loop {
-        host.run_until(crate::cell::now_ns() + tries * 23_000, |_| false);
-        let snapshot = host.suspend(cell).expect("suspended");
-        if in_fsync(&snapshot) {
-            break snapshot;
-        }
-        tries += 1;
-        assert!(tries < 100, "never suspended in an fsync");
-        cell = resumed(&mut host, snapshot, Resume::Lazy);
-    };
+    run_until(&mut host, |h| h.output(cell) == Some(b"going\n"));
+    hold_in_fsync(&mut host, cell);
+    let snapshot = host.suspend(cell).expect("suspended");
+    disk::hold_answers(false);
+    assert!(in_fsync(&snapshot));
     host.revoke(Actor::Host, g)
         .expect("revoked, whoever holds it now");
     let cell = resumed(&mut host, snapshot, Resume::Lazy);
@@ -709,16 +739,18 @@ fn volume_copies_only_read() {
     }
     detached(&mut host, before);
 
-    let writer = spawn(&mut host, "volume", &[b"rounds", b"200"]);
+    let writer = spawn(&mut host, "volume", &[b"rounds"]);
     grant(&mut host, b"small", writer, true).expect("granted");
     run_until(&mut host, |h| h.output(writer) == Some(b"going\n"));
     let mut copies = Vec::new();
     for i in 0..20 {
         host.run_until(crate::cell::now_ns() + i * 23_000, |_| false);
-        if host.finished(writer).is_none() {
-            copies.extend(host.fork(writer, 1).expect("forked"));
-        }
+        copies.extend(host.fork(writer, 1).expect("forked"));
     }
+    hold_in_fsync(&mut host, writer);
+    copies.extend(host.fork(writer, 1).expect("forked"));
+    disk::hold_answers(false);
+    assert!(host.write_file(writer, b"/go", b""));
     run_until(&mut host, |h| {
         let mut all = copies.iter().chain([&writer]);
         all.all(|&c| h.finished(c).is_some())
@@ -777,12 +809,17 @@ fn volume_in_a_template() {
     assert!(host.drop_template(template));
     detached(&mut host, before);
 
-    for i in 0..5 {
+    for i in 0..=5 {
         let cell = spawn(&mut host, "volume", &[b"rounds", b"1000000"]);
         grant(&mut host, b"small", cell, true).expect("granted");
         run_until(&mut host, |h| h.output(cell) == Some(b"going\n"));
-        host.run_until(crate::cell::now_ns() + i * 123_000, |_| false);
+        if i < 5 {
+            host.run_until(crate::cell::now_ns() + i * 123_000, |_| false);
+        } else {
+            hold_in_fsync(&mut host, cell);
+        }
         assert!(host.freeze(cell));
+        disk::hold_answers(false);
         // The disk ends what it does for it.
         pause(&mut host);
         let copy = host.spawn_from_template(cell, true, false).expect("copy");
@@ -839,10 +876,11 @@ fn volume_is_not_passed_to_a_child() {
     detached(&mut host, before);
 }
 
-/// The disk given up under an attach, as after 30 s without an answer: the
-/// attach fails and gives back what it took, and every later request fails.
-/// So does every call of a cell on a volume it holds, with `EIO`; the
-/// volume is detached with its last grant.
+/// The disk given up under an attach, as after 30 s without an answer (but
+/// not if it answered, however late the host looks): the attach fails and
+/// gives back what it took, and every later request fails. So does every
+/// call of a cell on a volume it holds, with `EIO`; the volume is detached
+/// with its last grant.
 fn volume_attach_ends_with_the_disk() {
     have(b"small", SMALL);
     have(b"kept", SMALL);
@@ -853,21 +891,21 @@ fn volume_attach_ends_with_the_disk() {
     grant(&mut host, b"kept", cell, true).expect("granted");
     run_until(&mut host, |h| h.output(cell).is_some_and(|o| !o.is_empty()));
     let before = memory::RESERVE.frames();
-    // A disk quick enough to answer every read at once gets another try.
-    let failed = (0..100).any(|_| {
-        host.attach_volume(b"small").expect("started");
-        let result = loop {
-            host.poll_disk(late());
-            if let Some(result) = volume_result() {
-                break result;
-            }
-        };
-        if result == Ok(None) {
-            detach_volume(b"small").expect("detached");
+    host.attach_volume(b"small").expect("started");
+    let result = loop {
+        settle_disk();
+        host.poll_disk(late());
+        if let Some(result) = volume_result() {
+            break result;
         }
-        result == Err(VolumeError::Disk)
-    });
-    assert!(failed, "given up");
+    };
+    assert_eq!(result, Ok(None), "every request was answered");
+    detach_volume(b"small").expect("detached");
+    disk::hold_answers(true);
+    host.attach_volume(b"small").expect("started");
+    host.poll_disk(late());
+    disk::hold_answers(false);
+    assert_eq!(volume_result(), Some(Err(VolumeError::Disk)), "given up");
     assert_eq!(host.attach_volume(b"small"), Err(VolumeError::Disk));
     // Give or take what the volume in use held for its last requests.
     let moved = memory::RESERVE.frames().abs_diff(before);

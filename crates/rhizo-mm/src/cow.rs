@@ -103,10 +103,16 @@ pub trait Frames {
     }
     /// Whether the page or table at `phys` is one the kernel keeps for
     /// itself, which no cell that maps it is charged for (a page of its
-    /// page cache).
+    /// page cache, or one it was told to [`keep`](Self::keep)).
     fn is_kept(&self, phys: u64) -> bool {
         let _ = phys;
         false
+    }
+    /// Keeps the page or table at `phys` for nobody until it is freed: from
+    /// now on its references count for no cell (design D3 of
+    /// `count-inherited-memory`).
+    fn keep(&mut self, phys: u64, size: PageSize) {
+        let _ = (phys, size);
     }
     /// A page for a copy of the shared page or table at `of`, or of a part
     /// of it, that takes its place for whoever these frames are for. The
@@ -446,6 +452,44 @@ impl<F: EntryFormat> PageTable<F> {
             })
         }
         walk::<F>(mem, frames, skip, self.root(), 3, ENTRIES / 2)
+    }
+
+    /// Calls `f` with the root and every table and page of the user half,
+    /// their sizes, and whether another hierarchy may reach them: they, or
+    /// a table on the way to them, have another reference.
+    pub fn for_each_held<A: Frames>(
+        &self,
+        mem: &impl PhysicalMemory,
+        frames: &mut A,
+        f: &mut impl FnMut(&mut A, u64, PageSize, bool),
+    ) {
+        fn walk<F: EntryFormat, A: Frames>(
+            mem: &impl PhysicalMemory,
+            frames: &mut A,
+            f: &mut impl FnMut(&mut A, u64, PageSize, bool),
+            (table, level, entries): (u64, u32, u64),
+            shared: bool,
+        ) {
+            for i in 0..entries {
+                let entry = mem.read_u64(table + i * 8);
+                if !F::is_valid(entry) {
+                    continue;
+                }
+                let leaf = F::is_leaf(entry, level);
+                let size = match leaf {
+                    true => leaf_size(level),
+                    false => PageSize::Small,
+                };
+                let next = F::address(entry) & !(size.bytes() - 1);
+                let shared = shared || frames.is_shared(next, size);
+                f(frames, next, size, shared);
+                if !leaf {
+                    walk::<F, A>(mem, frames, f, (next, level - 1, ENTRIES), shared);
+                }
+            }
+        }
+        f(frames, self.root(), PageSize::Small, false);
+        walk::<F, A>(mem, frames, f, (self.root(), 3, ENTRIES / 2), false);
     }
 
     /// Bytes of the user half's pages that another hierarchy maps too, as

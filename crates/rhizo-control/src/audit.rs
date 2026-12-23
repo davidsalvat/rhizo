@@ -5,10 +5,11 @@
 //! The ring never blocks and never grows: a record that does not fit is
 //! counted as dropped, and the next one that fits carries the count. Every
 //! record takes a sequence number, dropped ones too, so the host also sees
-//! the gap. Repeated denials of one kind by one cell fold: the first of a
-//! second goes in at once, the others are counted, and once that second is
-//! over one more record carries their count, so that the counts of a
-//! cell's records add up to its denials. Time is passed in, never read.
+//! the gap. Repeated denials of one kind by one cell fold, and so do the
+//! host's signals to one cell with the same detail: the first of a second
+//! goes in at once, the others are counted, and once that second is over
+//! one more record carries their count, so that the counts of a cell's
+//! records add up to its denials. Time is passed in, never read.
 
 use super::{Error, Reader, Writer};
 use alloc::collections::VecDeque;
@@ -89,10 +90,14 @@ pub enum Kind {
     /// A cell's deadline expired: its action and the cells it reached
     /// (design D4 of `add-budgets-v2`).
     Expired = 33,
+    /// The host sent a cell a signal (version 10, design D9 of
+    /// `add-signals`): which, and whether the cell got it, holds it while
+    /// suspended, or it was dropped. These fold as denials do, by signal.
+    Signaled = 34,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 24] = [
+    pub const ALL: [Kind; 25] = [
         Kind::Egress,
         Kind::Scope,
         Kind::Tree,
@@ -117,11 +122,19 @@ impl Kind {
         Kind::ModuleUnloaded,
         Kind::ModuleRequested,
         Kind::Expired,
+        Kind::Signaled,
     ];
 
     /// Whether it is a refusal (these fold).
     pub fn is_denial(self) -> bool {
         (self as u8) < 16
+    }
+
+    /// Whether repeats of it by one cell in one second fold: denials, and
+    /// the host's signals with the same detail, which a script of the
+    /// host's could send by the thousand.
+    fn folds(self) -> bool {
+        self.is_denial() || self == Kind::Signaled
     }
 
     pub fn from_code(code: u8) -> Option<Self> {
@@ -155,6 +168,7 @@ impl Kind {
             Kind::ModuleUnloaded => "module-unloaded",
             Kind::ModuleRequested => "module-requested",
             Kind::Expired => "expired",
+            Kind::Signaled => "signaled",
         }
     }
 
@@ -176,7 +190,8 @@ pub struct Record {
     pub cell: u32,
     pub domain: u32,
     /// How many times it happened: 1, or for a folded record the denials
-    /// of this kind by this cell in that second after the first.
+    /// of this kind by this cell (or the same signals to it) in that
+    /// second after the first.
     pub count: u32,
     /// Records dropped, the ring being full, since the record before.
     pub dropped: u64,
@@ -287,12 +302,12 @@ impl Ring {
     pub fn record(&mut self, now: u64, kind: Kind, cell: u32, domain: u32, detail: &[u8]) {
         let detail = &detail[..detail.len().min(DETAIL_MAX)];
         self.expire(now);
-        if kind.is_denial() {
-            if let Some(f) = self
-                .folds
-                .iter_mut()
-                .find(|f| f.kind == kind && f.cell == cell)
-            {
+        if kind.folds() {
+            if let Some(f) = self.folds.iter_mut().find(|f| {
+                f.kind == kind
+                    && f.cell == cell
+                    && (kind.is_denial() || f.detail[..usize::from(f.len)] == *detail)
+            }) {
                 f.count = f.count.saturating_add(1);
                 return;
             }

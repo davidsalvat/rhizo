@@ -13,7 +13,7 @@
 
 use crate::client::{Client, Reply, duration};
 use crate::unfinished::Unfinished;
-use crate::{agent, args, describe};
+use crate::{agent, args, describe, screen};
 use rhizo_control::cell::{Allow, Modules, allow};
 use rhizo_control::{Body, Egress, Limits, MAX_INPUT, Message, Request, Run, State};
 use std::collections::{HashMap, HashSet};
@@ -89,7 +89,7 @@ pub fn parse_line(line: &str) -> Result<Line, String> {
 }
 
 fn rhizo(text: &str) -> String {
-    format!("[rhizo] {text}")
+    screen::own(text, screen::stdout())
 }
 
 fn say(text: &str) {
@@ -443,14 +443,13 @@ impl<'a> Session<'a> {
                         if line.starts_with('\x1e') {
                             continue;
                         }
-                        let _ = match cell == self.current {
-                            true => writeln!(out, "{line}"),
-                            false => writeln!(out, "[cell {cell}] {line}"),
-                        };
+                        let name = (cell != self.current).then(|| format!("[cell {cell}]"));
+                        let line = screen::line(name.as_deref(), &line, screen::stdout());
+                        let _ = writeln!(out, "{line}");
                     }
                     let _ = out.flush();
                 }
-                Message::Ended { cell, state } => {
+                Message::Ended { cell, state, .. } => {
                     self.watched.remove(&cell);
                     say(&format!("cell {cell} {}", describe(state)));
                     if cell == self.current {
@@ -469,6 +468,11 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// The current branch's name before a typed line.
+    fn prompt(&self) -> String {
+        screen::tag(&format!("[{}]", self.current), screen::stdout())
+    }
+
     /// Reads lines until the conversation is left.
     fn talk(&mut self) -> Result<(), String> {
         let typed = std::io::stdin().is_terminal();
@@ -478,7 +482,7 @@ impl<'a> Session<'a> {
         loop {
             let queued = finish(&queue, &last, &mut std::io::stdout());
             if typed && !queued {
-                print!("[{}]> ", self.current);
+                print!("{}> ", self.prompt());
                 let _ = std::io::stdout().flush();
             }
             let line = lines.recv().map_err(|e| e.to_string())??;
@@ -493,7 +497,7 @@ impl<'a> Session<'a> {
             };
             queue.lock().unwrap().take();
             match (typed, queued) {
-                (true, true) => println!("[{}]> {}", self.current, line.trim_end()),
+                (true, true) => println!("{}> {}", self.prompt(), line.trim_end()),
                 (false, _) => println!("> {}", line.trim_end()),
                 (true, false) => {}
             }

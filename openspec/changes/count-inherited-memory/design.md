@@ -37,7 +37,7 @@ today, plus the pots.
 | Forks a child of limit L from its own | child: U | +U | 0 | 0 |
 | Ends; f of its pages are freed, s are mapped by others | gone | -s | -(limit - count) - s | +f |
 | Ends, a child: its limit goes back to its parent | gone | -s | +f | +f |
-| A root's pages become the host's (freeze, D3) | gone | 0 | -(limit - count) | 0 |
+| A root's pages become the host's (freeze, D3), `w` of them 2 MiB pages mapped whole | gone | -w | -(limit - count) - w | 0 |
 | Any other cell is frozen (D3) | stays | 0 | 0 | 0 |
 | A limit changes from L to M | 0 | 0 | rest(M) - rest(L) | 0 (checked if it rises) |
 
@@ -73,9 +73,10 @@ holder follows the rule:
 | File blocks | a pot of their own (D7) |
 
 **A cell's first limit.** Cells without a limit share pages nobody counts.
-When one gets a limit, a walk marks each page and table it shares, or has
-as part of a split page, as the host's (D3), and counts the rest. Nothing
-goes into a pot. The host decides this, and as today what the cell had from
+When one gets a limit, a walk marks each page and table it shares as the
+host's (D3), and counts the rest. What a shared table leads to is shared too,
+whatever its own count of references says. Only the table each 2 MiB page
+may need goes into the pot. The host decides this, and as today what the cell had from
 a fork does not count for it. A copy of a template whose pages are the
 host's has nothing to walk, so a module's start does not pay for this.
 
@@ -172,8 +173,10 @@ cell can bring this about.
 
 **A root that shares no counted page**, the usual case. Its pages and
 tables get the mark the page cache's frames have (`Refs::kept`), until they
-are freed. Its count goes, `limit - count` is no longer set aside, and no
-frame is freed: `RESERVE` falls and there is nothing to admit. Giving one of
+are freed; each frame of a 2 MiB page gets it, so its pieces keep it after a
+split. Its count goes, `limit - count` and the tables its 2 MiB pages had in
+the pot are no longer set aside, and no frame is freed: `RESERVE` falls and
+there is nothing to admit. Giving one of
 these pages back credits nobody, and a copy of one is counted
 (`CopyFrames`, as #367 does for cached pages). A copy of the template
 starts with count 1. When the template goes, its frames are free for
@@ -190,6 +193,13 @@ may still hold the frames then. As a member the template ends like any
 child: the parent gets the limit, the pot loses `s`, and `RESERVE` rises by
 the frames freed. If the pages were the host's, the parent's part would rise
 by the count with no frame freed.
+
+The tables of a template are the host's too. A copy pays for a table of its
+own when it changes what is below it, an unmap included: at its limit it is
+refused with `ENOMEM`. A suspended copy gets all its tables anew, so to
+resume it may need up to one frame for each table that was the host's, which
+a copy at its limit does not have. Task 2.3 settles how such a resume is
+admitted.
 
 So a limit bounds what a copy of a root's template writes, and a module
 copy does not pay for the module: a 32 MiB child of a larger module is not

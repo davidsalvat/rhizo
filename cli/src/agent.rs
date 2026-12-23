@@ -7,6 +7,7 @@
 
 use crate::args;
 use crate::client::{Client, Reply, duration};
+use crate::screen::{self, say};
 use rhizo_control::{Body, Egress, Message, Placement, Request, Run, State};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -54,10 +55,6 @@ fn model_endpoint(client: &mut Client, endpoint: &str) -> Result<rhizo_control::
     let dir = client.dir.clone();
     crate::floor::carve(client, &dir, model)?;
     Ok(model)
-}
-
-fn say(text: &str) {
-    println!("[rhizo] {text}");
 }
 
 fn cells(reply: &Reply) -> Result<Vec<u32>, String> {
@@ -140,13 +137,13 @@ pub fn run(client: &mut Client, run: &args::Run) -> Result<(), String> {
         let (_, message) = client.next()?;
         let (cell, data) = match message {
             Message::Output { cell, data } => (cell, data),
-            Message::Ended { cell, state } if cell == agent => {
+            Message::Ended { cell, state, .. } if cell == agent => {
                 if branches.is_empty() {
                     return Err(format!("the agent ended before its fork: {state:?}"));
                 }
                 continue;
             }
-            Message::Ended { cell, state } => {
+            Message::Ended { cell, state, .. } => {
                 if state != State::Exited(0) {
                     return Err(format!("branch cell {cell} ended: {state:?}"));
                 }
@@ -187,13 +184,13 @@ pub fn run(client: &mut Client, run: &args::Run) -> Result<(), String> {
                     }
                 }
                 if live {
-                    println!("{line}");
+                    println!("{}", screen::line(None, &line, screen::stdout()));
                 }
                 text.push_str(&line);
                 text.push('\n');
                 continue;
             }
-            println!("{line}");
+            println!("{}", screen::line(None, &line, screen::stdout()));
             if ends_turn(&line, live) && suspends.len() < run.turns as usize {
                 let s = client.call(&Request::Suspend(agent))?;
                 let &Body::Bytes(bytes) = &s.body else {

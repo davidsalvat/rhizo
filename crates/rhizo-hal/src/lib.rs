@@ -10,6 +10,8 @@
 
 use core::fmt;
 
+pub mod index;
+
 /// A byte-oriented output device, such as a serial port.
 pub trait Console {
     /// Writes all bytes to the device, blocking until they are accepted.
@@ -443,6 +445,15 @@ pub mod testing {
                 })
                 .collect();
             Ok(out)
+        }
+
+        /// Appends `tokens`, then generates `max` after them; neither if
+        /// both do not fit.
+        pub fn turn(&mut self, id: u32, tokens: &[u32], max: u32) -> Result<Vec<u32>, FakeError> {
+            self.session(id)?;
+            self.fits(tokens.len().saturating_add(max as usize))?;
+            self.append(id, tokens)?;
+            self.generate(id, max)
         }
 
         /// The session's KV records, one per token of its context.

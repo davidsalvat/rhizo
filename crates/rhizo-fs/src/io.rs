@@ -285,7 +285,12 @@ impl Tables {
     /// [`sockets`](Self::sockets) would find, asked on every fork and end
     /// of a cell, so the cell's files are never walked for it.
     pub fn has_sockets(&self) -> bool {
-        self.socket_descs > 0 || self.kept_sockets > 0
+        self.sockets_held() > 0
+    }
+
+    /// How many [`sockets`](Self::sockets) would find, without the walk.
+    pub fn sockets_held(&self) -> u32 {
+        self.socket_descs + self.kept_sockets
     }
 
     /// The socket handles every description and every `/run/rhizo` entry

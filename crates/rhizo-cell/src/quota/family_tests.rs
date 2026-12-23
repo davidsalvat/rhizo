@@ -1,4 +1,4 @@
-//! Families of forks over real page tables (design D1 and D2 of
+//! Families of forks over real page tables (design D1 to D3 of
 //! `count-inherited-memory`), against a model of who maps which frame.
 
 use super::tests::serial;
@@ -119,6 +119,7 @@ impl Ram {
             return 0;
         }
         self.refs.remove(&phys);
+        self.kept.remove(&phys);
         if phys < 1 << 32 {
             self.recycled.push(phys); // not a part: those are not mapped again
         }
@@ -146,6 +147,7 @@ impl Frames for &mut Ram {
     }
     fn release(&mut self, phys: u64, size: PageSize, back: impl FnOnce(Option<u64>)) {
         self.whole_again(phys, size);
+        let kept = self.is_kept(phys);
         let freed = match self.wholes.get_mut(&phys) {
             Some(n) if size == PageSize::Large && *n > 1 => {
                 *n -= 1;
@@ -157,10 +159,16 @@ impl Frames for &mut Ram {
             }
             _ => self.drop_frame(phys),
         };
-        back((!self.kept.contains(&phys)).then_some(freed));
+        back((!kept).then_some(freed));
     }
     fn is_kept(&self, phys: u64) -> bool {
         self.kept.contains(&phys)
+    }
+    fn keep(&mut self, phys: u64, size: PageSize) {
+        match size {
+            PageSize::Small => self.kept.extend([phys]),
+            _ => self.kept.extend(Ram::parts(phys)),
+        }
     }
     fn share(&mut self, phys: u64, size: PageSize) {
         self.whole_again(phys, size);
@@ -235,6 +243,19 @@ struct TestCell<F: EntryFormat> {
     /// The cell whose limit this one's came out of.
     parent: Option<u32>,
     family: u32,
+    role: Role,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Role {
+    /// Its meter is of a family.
+    Member,
+    /// A template that is a member of its family.
+    Template,
+    /// A cell that never had a limit: its meter is of no family.
+    Free,
+    /// A template whose pages are the host's.
+    Hosted,
 }
 
 struct Machine<F: EntryFormat> {
@@ -250,6 +271,12 @@ struct Machine<F: EntryFormat> {
 #[derive(Debug, Clone)]
 enum Op {
     Root(u64),
+    /// The first cell of a program without a limit.
+    Free,
+    /// Makes a cell a template, which does not run any more.
+    Freeze,
+    /// The first limit of a cell, this much above what it counts.
+    First(u64),
     Map(usize),
     MapCached(usize),
     MapLarge(usize),
@@ -283,6 +310,9 @@ fn op() -> impl Strategy<Value = Op> {
     let room = || prop_oneof![Just(0u64), Just(1), 2..40u64, 500..1200u64];
     prop_oneof![
         1 => (0..1500u64).prop_map(Op::Root),
+        1 => Just(Op::Free),
+        1 => Just(Op::Freeze),
+        2 => room().prop_map(Op::First),
         3 => (0..SMALL.len()).prop_map(Op::Map),
         2 => (0..SMALL.len()).prop_map(Op::MapCached),
         4 => (0..2usize).prop_map(Op::MapLarge),
@@ -332,6 +362,9 @@ impl<F: EntryFormat> Machine<F> {
         op: impl FnOnce(&PageTable<F>, &mut Sparse, &mut Metered<'_, &mut Ram>) -> R,
     ) -> Option<R> {
         let cell = self.cells.get(c)?;
+        if matches!(cell.role, Role::Template | Role::Hosted) {
+            return None;
+        }
         let Memory::Mapped(pt) = &cell.memory else {
             return None;
         };
@@ -360,7 +393,54 @@ impl<F: EntryFormat> Machine<F> {
                     meter: &meter,
                 };
                 let pt = PageTable::new(&mut self.mem, &mut || frames.alloc()).unwrap();
-                self.join(Memory::Mapped(pt), meter, None, None);
+                self.join(Memory::Mapped(pt), meter, None, None, Role::Member);
+            }
+            Op::Free if self.cells.len() < 6 && self.unpromised() > 0 => {
+                let mut ram = &mut self.ram;
+                let pt = PageTable::new(&mut self.mem, &mut || ram.alloc()).unwrap();
+                let meter = Meter::new(1, Quota::NONE.frames());
+                self.join(Memory::Mapped(pt), meter, None, None, Role::Free);
+            }
+            Op::Freeze => {
+                let children = |id| self.cells.iter().any(|x| x.parent == Some(id));
+                let Some(cell) = self.cells.get(c) else {
+                    return;
+                };
+                let Memory::Mapped(pt) = &cell.memory else {
+                    return;
+                };
+                if matches!(cell.role, Role::Template | Role::Hosted) {
+                    return;
+                }
+                // A child's limit goes back when the template does.
+                let member = cell.parent.is_some() || children(cell.id);
+                let hosted = !member && cell.meter.freeze(pt, &self.mem, &mut &mut self.ram);
+                if hosted {
+                    assert_eq!((cell.meter.used(), cell.meter.limit()), (0, 0));
+                }
+                self.cells[c].role = match hosted {
+                    true => Role::Hosted,
+                    false => Role::Template,
+                };
+            }
+            Op::First(room) => {
+                let (unpromised, ids) = (self.unpromised(), self.ids + 1);
+                let Some(cell) = self.cells.get(c).filter(|x| x.role == Role::Free) else {
+                    return;
+                };
+                // The most it can count, and hold in the pot.
+                let most = self.mapped(cell).1;
+                if most + room > unpromised {
+                    return;
+                }
+                let cell = &mut self.cells[c];
+                let Memory::Mapped(pt) = &cell.memory else {
+                    return;
+                };
+                cell.meter.start_family(pt, &self.mem, &mut &mut self.ram);
+                cell.meter.set_limit(cell.meter.used() + room);
+                (cell.role, cell.family) = (Role::Member, ids);
+                self.ids = ids;
             }
             Op::Map(a) => {
                 let done = self.with(c, |pt, mem, frames| {
@@ -419,17 +499,8 @@ impl<F: EntryFormat> Machine<F> {
             Op::Write(a) => self.write(c, place(a)),
             Op::WriteMost(a) => (0..40).for_each(|i| self.write(c, LARGE[a] + i * 0x3000)),
             Op::WriteMuch(a) => (0..12).for_each(|i| self.write(c, LARGE[a] + i * 0x7000)),
-            Op::Unmap(a) => {
-                self.with(c, |pt, mem, frames| {
-                    space::unmap(pt, mem, tlb, frames, SMALL[a], FRAME_SIZE).expect("unmapped")
-                });
-            }
-            Op::UnmapLarge(a) => {
-                self.with(c, |pt, mem, frames| {
-                    space::unmap(pt, mem, tlb, frames, LARGE[a], LARGE_PAGE_SIZE)
-                        .expect("unmapped");
-                });
-            }
+            Op::Unmap(a) => self.unmap(c, SMALL[a], FRAME_SIZE),
+            Op::UnmapLarge(a) => self.unmap(c, LARGE[a], LARGE_PAGE_SIZE),
             Op::Fork(more) | Op::Carve(more) if self.cells.len() < 6 => {
                 let Some(source) = self.cells.get(c) else {
                     return;
@@ -437,8 +508,17 @@ impl<F: EntryFormat> Machine<F> {
                 let Memory::Mapped(pt) = &source.memory else {
                     return;
                 };
-                let limit = source.meter.used() + more;
                 let host = matches!(op, Op::Fork(..));
+                if matches!(source.role, Role::Free | Role::Hosted) {
+                    if host {
+                        self.copy(c, more);
+                    }
+                    return;
+                }
+                if !host && source.role == Role::Template {
+                    return; // it asks for nothing
+                }
+                let limit = source.meter.used() + more;
                 if host && limit > self.unpromised() {
                     return;
                 }
@@ -468,6 +548,7 @@ impl<F: EntryFormat> Machine<F> {
                     meter,
                     (!host).then_some(id),
                     Some(family),
+                    Role::Member,
                 );
                 assert_eq!(self.ram.free_frames(), free - 1, "a fork takes its root");
             }
@@ -491,6 +572,7 @@ impl<F: EntryFormat> Machine<F> {
                 let cell = self.cells.remove(c);
                 let memory = match cell.memory {
                     Memory::Parked(list) => {
+                        let tables = 1 + 3 * list.entries().count() as u64;
                         let mut frames = Metered {
                             frames: &mut self.ram,
                             meter: &cell.meter,
@@ -499,7 +581,12 @@ impl<F: EntryFormat> Machine<F> {
                         match pt {
                             Ok(pt) => Memory::Mapped(pt),
                             Err((list, _)) => {
-                                assert!(!limited(&cell.meter), "resumed within its limit");
+                                // Tables that were the host's are its own now.
+                                let fits = cell.meter.used() + tables <= cell.meter.limit();
+                                assert!(
+                                    !(limited(&cell.meter) && fits),
+                                    "resumed within its limit"
+                                );
                                 Memory::Parked(list)
                             }
                         }
@@ -514,7 +601,7 @@ impl<F: EntryFormat> Machine<F> {
                 };
                 let children = self.cells.iter().any(|x| x.parent == Some(cell.id));
                 let suspended = matches!(cell.memory, Memory::Parked(_));
-                if cell.parent.is_some() || children || suspended {
+                if cell.parent.is_some() || children || suspended || cell.role != Role::Member {
                     // The tree's to change, a limit others came out of, or
                     // one that must leave room for the cell's own tables.
                     return;
@@ -535,26 +622,113 @@ impl<F: EntryFormat> Machine<F> {
         }
     }
 
-    /// A write is refused only for a page of nobody's, at the limit, or to a
-    /// cell without a limit.
+    /// A copy the host makes of a cell that counts nothing: one more without
+    /// a limit, or of a template whose pages are the host's, with a limit of
+    /// `more` beside the root table.
+    fn copy(&mut self, c: usize, more: u64) {
+        let hosted = self.cells[c].role == Role::Hosted;
+        if self.unpromised() <= if hosted { more } else { 0 } {
+            return;
+        }
+        let meter = match hosted {
+            true => Meter::family(1 + more),
+            false => Meter::new(0, Quota::NONE.frames()),
+        };
+        let Memory::Mapped(pt) = &self.cells[c].memory else {
+            return;
+        };
+        let mut frames = Metered {
+            frames: &mut self.ram,
+            meter: &meter,
+        };
+        let copy = pt.fork_lower_half(&mut self.mem, &mut frames).unwrap();
+        assert_eq!(meter.used(), 1, "its root table");
+        let role = if hosted { Role::Member } else { Role::Free };
+        self.join(Memory::Mapped(copy), meter, None, None, role);
+    }
+
+    /// The frames cell `c` needs of its own limit to change what is at
+    /// `at`: for the tables and the page on the way that are the host's,
+    /// which it copies.
+    fn of_its_own(&self, c: usize, at: u64) -> u64 {
+        let Memory::Mapped(pt) = &self.cells[c].memory else {
+            return 0;
+        };
+        let (mut table, mut need) = (pt.root(), 0);
+        for level in (0..4).rev() {
+            let entry = self
+                .mem
+                .read_u64(table + (at >> (12 + 9 * level) & 511) * 8);
+            if !F::is_valid(entry) {
+                break;
+            }
+            let next = F::address(entry);
+            let kept = self.ram.kept.contains(&next);
+            if F::is_leaf(entry, level) {
+                return need
+                    + match level {
+                        _ if !kept => 0,
+                        0 => 1,
+                        _ if self.ram.no_split => LARGE_COUNT,
+                        _ => 2, // the table of the split, and the piece
+                    };
+            }
+            need += u64::from(kept);
+            table = next;
+        }
+        need
+    }
+
+    /// A write is refused only for want of room for copies of what is the
+    /// host's, or to a cell without a limit.
     fn write(&mut self, c: usize, at: u64) {
-        let cached = self.cached;
         let tlb = &mut RecordingTlb::default();
+        if self.cells.is_empty() {
+            return;
+        }
+        let need = self.of_its_own(c, at);
         let refused = self.with(c, |pt, mem, frames| {
-            let page = pt.translate(mem, at)?;
-            (pt.resolve_write(mem, frames, tlb, at) != Ok(true)).then_some(page.phys)
+            pt.translate(mem, at)?;
+            Some(pt.resolve_write(mem, frames, tlb, at) != Ok(true))
         });
-        if let Some(Some(phys)) = refused {
-            let meter = &self.cells[c].meter;
-            let full = phys == cached && meter.used() == meter.limit();
-            assert!(
-                full || meter.limit() == Quota::NONE.frames(),
-                "a write to {at:#x}"
-            );
+        if refused == Some(Some(true)) {
+            self.refused_for(c, need, "a write", at);
         }
     }
 
-    fn join(&mut self, memory: Memory<F>, meter: Meter, parent: Option<u32>, family: Option<u32>) {
+    /// As a write, but of the page itself no copy is made.
+    fn unmap(&mut self, c: usize, at: u64, len: u64) {
+        let tlb = &mut RecordingTlb::default();
+        if self.cells.is_empty() {
+            return;
+        }
+        let need = self.of_its_own(c, at);
+        let done = self.with(c, |pt, mem, frames| {
+            space::unmap(pt, mem, tlb, frames, at, len).is_ok()
+        });
+        if done == Some(false) {
+            self.refused_for(c, need, "an unmap", at);
+        }
+    }
+
+    fn refused_for(&self, c: usize, need: u64, what: &str, at: u64) {
+        let meter = &self.cells[c].meter;
+        let (used, limit) = (meter.used(), meter.limit());
+        let short = need > 0 && used + need > limit;
+        assert!(
+            short || limit == Quota::NONE.frames(),
+            "{what} at {at:#x}: {used} of {limit}, {need} of its own"
+        );
+    }
+
+    fn join(
+        &mut self,
+        memory: Memory<F>,
+        meter: Meter,
+        parent: Option<u32>,
+        family: Option<u32>,
+        role: Role,
+    ) {
         self.ids += 1;
         self.cells.push(TestCell {
             memory,
@@ -562,6 +736,7 @@ impl<F: EntryFormat> Machine<F> {
             id: self.ids,
             parent,
             family: family.unwrap_or(self.ids),
+            role,
         });
     }
 
@@ -586,9 +761,10 @@ impl<F: EntryFormat> Machine<F> {
         }
     }
 
-    /// The frames a cell maps that somebody counts, and what they count.
-    fn mapped(&self, cell: &TestCell<F>) -> (BTreeSet<u64>, u64) {
-        let (mut frames, mut count) = (BTreeSet::new(), 0);
+    /// The frames a cell maps that somebody counts, what they count, and all
+    /// it maps.
+    fn mapped(&self, cell: &TestCell<F>) -> (BTreeSet<u64>, u64, BTreeSet<u64>) {
+        let (mut frames, mut count, mut all) = (BTreeSet::new(), 0, BTreeSet::new());
         let mut entries: Vec<(u64, u32)> = Vec::new();
         match &cell.memory {
             Memory::Mapped(pt) => entries.push((F::table(pt.root()), 4)),
@@ -596,22 +772,22 @@ impl<F: EntryFormat> Machine<F> {
         }
         while let Some((entry, level)) = entries.pop() {
             let at = F::address(entry);
-            if level < 4 && F::is_leaf(entry, level) {
-                if level == 1 {
-                    frames.extend(Ram::parts(at));
-                    count += LARGE_COUNT;
-                } else if !self.ram.kept.contains(&at) {
-                    frames.insert(at);
-                    count += 1;
-                }
+            let leaf = level < 4 && F::is_leaf(entry, level);
+            let large = leaf && level == 1;
+            let parts = if large { LARGE_FRAMES } else { 1 };
+            let parts = || Ram::parts(at).take(parts as usize);
+            all.extend(parts());
+            if !self.ram.kept.contains(&at) {
+                frames.extend(parts());
+                count += if large { LARGE_COUNT } else { 1 };
+            }
+            if leaf {
                 continue;
             }
-            frames.insert(at);
-            count += 1;
             let words = self.mem.0.range(at..at + FRAME_SIZE);
             entries.extend(words.map(|(_, &e)| (e, level - 1)));
         }
-        (frames, count)
+        (frames, count, all)
     }
 
     /// Counts, pots and the reserve against who maps what.
@@ -619,8 +795,15 @@ impl<F: EntryFormat> Machine<F> {
         let mut pots: BTreeMap<u32, (i64, BTreeSet<u64>, i64)> = BTreeMap::new();
         let mut reserve = 0;
         let mut subtrees: BTreeMap<u32, (BTreeSet<u64>, u64)> = BTreeMap::new();
+        let mut in_use = BTreeSet::from([self.kernel.root(), self.cached]);
         for cell in &self.cells {
-            let (frames, count) = self.mapped(cell);
+            let (frames, count, all) = self.mapped(cell);
+            in_use.extend(all);
+            if matches!(cell.role, Role::Free | Role::Hosted) {
+                let kept = cell.role == Role::Free || frames.is_empty();
+                assert!(kept, "a template's page that is not the host's");
+                continue;
+            }
             assert_eq!(cell.meter.used(), count, "the count of cell {}", cell.id);
             assert!(count <= cell.meter.limit(), "past its limit");
             reserve += held(count, cell.meter.limit()) as i64;
@@ -636,9 +819,7 @@ impl<F: EntryFormat> Machine<F> {
             family.1.extend(frames);
             family.2 += count as i64;
         }
-        let mut in_use = 2; // the kernel's table and cached page
         for (family, (pot, frames, counted)) in pots {
-            in_use += frames.len() as u64;
             assert_eq!(pot, counted - frames.len() as i64, "the pot of {family}");
             reserve += pot;
         }
@@ -646,7 +827,7 @@ impl<F: EntryFormat> Machine<F> {
             assert!(frames.len() as u64 <= limits, "the subtree of {root}");
         }
         assert_eq!(RESERVE.frames() as i64, reserve, "the reserve");
-        assert_eq!(self.ram.refs.len() as u64, in_use, "frames nobody maps");
+        assert_eq!(self.ram.refs.len(), in_use.len(), "frames nobody maps");
         assert!(RESERVE.frames() <= self.ram.free_frames(), "promised twice");
     }
 }
@@ -681,6 +862,81 @@ fn a_page_copied_in_small_pages_comes_out_of_the_pot() {
     ];
     run::<Aarch64>(&ops.clone().map(|op| (1, op)), true);
     run::<X86_64>(&ops.map(|op| (1, op)), true);
+}
+
+/// A template's 2 MiB page counts for no copy, whole or in pieces: a copy
+/// counts the table of its split and the piece it wrote, and nothing comes
+/// back to it for the others (design D3).
+#[test]
+fn a_templates_large_page_counts_for_nobody() {
+    let _serial = serial();
+    RESERVE.0.store(0, Ordering::Relaxed);
+    let mut m = Machine::<Aarch64>::new();
+    let large = SMALL.len();
+    let mut steps = |ops: &[(usize, Op)]| {
+        for (c, op) in ops {
+            m.step(*c, op);
+            m.check();
+        }
+        let used = |x: &TestCell<_>| (x.role, x.meter.used());
+        let cells: Vec<_> = m.cells.iter().map(used).collect();
+        (cells, m.ram.refs.len(), RESERVE.frames())
+    };
+    let template = (Role::Hosted, 0);
+    let (cells, _, promised) = steps(&[(0, Op::Root(1200)), (0, Op::MapLarge(0)), (0, Op::Freeze)]);
+    assert_eq!((cells, promised), (vec![template], 0));
+    // Two copies: a root, and what a write of one piece takes.
+    let (cells, before, _) = steps(&[(0, Op::Fork(8)), (0, Op::Fork(8)), (1, Op::Write(large))]);
+    let wrote = (Role::Member, 1 + 2 + 1 + 1); // two tables, the split's, the piece
+    assert_eq!(cells, [template, wrote, (Role::Member, 1)]);
+    // Without its template, whose whole page the other copy still maps.
+    let (cells, after, promised) = steps(&[(0, Op::End)]);
+    assert_eq!(cells, [wrote, (Role::Member, 1)]);
+    assert_eq!((before - after, promised), (1, 4 + 8), "its root alone");
+    // The last whole mapping goes: the piece nobody holds any more is freed.
+    let (cells, last, _) = steps(&[(1, Op::End)]);
+    assert_eq!(cells, [wrote]);
+    assert_eq!(after - last, 1 + 2 + 1, "a root, two tables, a piece");
+    let (cells, ..) = steps(&[(0, Op::UnmapLarge(0))]);
+    assert_eq!(
+        cells,
+        [(Role::Member, 4)],
+        "of the pieces, the one it wrote"
+    );
+    steps(&[(0, Op::End)]);
+}
+
+/// Cells without a limit share pages that count for nobody once one of them
+/// gets a limit, also after another of them ended (design D2).
+#[test]
+fn a_first_limit_counts_what_no_other_cell_shares() {
+    let _serial = serial();
+    RESERVE.0.store(0, Ordering::Relaxed);
+    let mut m = Machine::<X86_64>::new();
+    let ops = [
+        (0, Op::Free),
+        (0, Op::MapLarge(0)),
+        (0, Op::Fork(0)),
+        (0, Op::Map(0)), // in tables of its own from here on
+        (0, Op::First(10)),
+    ];
+    for (c, op) in &ops {
+        m.step(*c, op);
+        m.check();
+    }
+    // The root, the table it copied, and a page with two tables; the
+    // table and the page of 2 MiB it shares are the host's.
+    let counted = |m: &Machine<_>| m.cells[0].meter.used();
+    let first = counted(&m);
+    assert_eq!((first, RESERVE.frames()), (1 + 1 + 3, 10));
+    // The other's end gives it nothing, nor its own fork's.
+    for (c, op) in &[(1, Op::End), (0, Op::Fork(0)), (1, Op::End)] {
+        m.step(*c, op);
+        m.check();
+        assert_eq!(counted(&m), first);
+    }
+    m.end(m.cells[0].id);
+    m.check();
 }
 
 /// A page only the cell and a snapshot hold is copied while the snapshot

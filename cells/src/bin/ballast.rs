@@ -17,7 +17,8 @@
 //! yields and exits. With `wipe` it marks the last 4 KiB page of the
 //! first 2 MiB `MADV_WIPEONFORK`, writes the first 40 pages, prints
 //! `checked` and yields; then reads back every page but the marked one
-//! and exits.
+//! and exits. With `beat` as argument 1 it maps, writes and unmaps a
+//! page every 200 ms, for ever.
 #![no_std]
 #![no_main]
 
@@ -118,6 +119,20 @@ fn wipe(words: *mut u64, size: usize) -> i32 {
 }
 
 fn main() -> i32 {
+    if arg(1) == Some(b"beat") {
+        // A heartbeat: a page mapped, written and unmapped every 200 ms.
+        loop {
+            let p = syscall(nr::MMAP, [0, 4096, 3, 0x22, usize::MAX, 0]);
+            check(p > 0, "mmap");
+            // SAFETY: inside the mapping.
+            unsafe { (p as *mut u64).write_volatile(1) };
+            check(
+                syscall(nr::MUNMAP, [p as usize, 4096, 0, 0, 0, 0]) == 0,
+                "munmap",
+            );
+            sleep_ns(200_000_000);
+        }
+    }
     let mib = arg(2).map_or(8, |a| {
         a.iter().fold(0, |n, &d| n * 10 + (d - b'0') as usize)
     });

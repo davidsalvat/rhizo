@@ -38,8 +38,9 @@ writing and sending for as long as the walk lasts. And what `suspend
   ends.
 - **Ends by parts.** A cell's end cascades to its descendants, and
   promotes its `promote` children, as such a walk too.
-- **Nesting.** A walk marks its top at once and waits for the walks
-  already open inside it. Inside a closing subtree only a kill or an end
+- **Nesting.** A walk seals its top at once, refusing growth below, and
+  waits, sealed, for the walks already open inside it; then it counts
+  its cells, reserves room to stop them, and marks. Inside a closing subtree only a kill or an end
   inside a suspend may open, and the suspend waits for it. Everything
   else is refused as busy.
 - **Metrics.** `cell.tree_kill_part_insns` and `cell.tree_suspend_part_insns`

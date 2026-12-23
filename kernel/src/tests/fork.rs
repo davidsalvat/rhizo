@@ -1,6 +1,11 @@
 //! Fork and templates (spec `fork`).
 
 use super::*;
+use crate::cell::cell_frames;
+use rhizo_cell::quota::Meter;
+use rhizo_mm::LARGE_PAGE_SIZE;
+use rhizo_mm::cow::Frames;
+use rhizo_mm::paging::PageSize;
 
 /// This area's tests, in execution order.
 pub(super) const ALL: &[TestCase] = &[
@@ -12,6 +17,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(parts_of_a_split_page_come_back_one_by_one),
     ktest_case!(a_page_split_alone_comes_back_whole),
     ktest_case!(shared_runs_agree_with_each_frame),
+    ktest_case!(a_templates_large_page_credits_nobody),
+    ktest_case!(sharing_a_page_takes_no_memory),
     ktest_case!(spawn_from_template_runs_like_the_program),
     ktest_case!(wipeonfork_reads_zero_in_copies),
     ktest_case!(generation_changes_only_in_copies),
@@ -180,6 +187,72 @@ fn shared_runs_agree_with_each_frame() {
     let before = memory::free_bytes();
     crate::cell::shared_runs_agree();
     assert_eq!(memory::free_bytes(), before, "every frame returned");
+}
+
+/// A 2 MiB page kept for nobody credits no holder, whole or in pieces, and
+/// its frames count again once they are freed (design D3 of
+/// `count-inherited-memory`).
+fn a_templates_large_page_credits_nobody() {
+    const PIECES: u64 = LARGE_PAGE_SIZE / FRAME_SIZE;
+    let cell = Meter::new(0, 1000);
+    let mut frames = cell_frames(&cell);
+    let own = frames.alloc().expect("within the limit");
+    let mut rounds = [0; 2];
+    for free in &mut rounds {
+        let page = frames.frames.alloc_large().expect("a 2 MiB page");
+        frames.frames.keep(page, PageSize::Large);
+        frames.share(page, PageSize::Large);
+        frames.share(page, PageSize::Large);
+        // One holder in pieces, one whole, and the template's own.
+        assert!(frames.split(page));
+        frames.free_run(page, 9);
+        frames.free(page + 9 * FRAME_SIZE, PageSize::Small);
+        frames.free(page, PageSize::Large);
+        frames.free(page, PageSize::Large);
+        assert!(frames.is_kept(page + 10 * FRAME_SIZE), "a piece still held");
+        assert!(!frames.is_kept(page), "a freed frame");
+        frames.free_run(page + 10 * FRAME_SIZE, PIECES - 10);
+        assert!(!frames.is_kept(page + 10 * FRAME_SIZE));
+        // Never split.
+        let page = frames.frames.alloc_large().expect("a 2 MiB page");
+        frames.frames.keep(page, PageSize::Large);
+        frames.free(page, PageSize::Large);
+        assert!(!frames.is_kept(page) && !frames.is_kept(page + LARGE_PAGE_SIZE - FRAME_SIZE));
+        assert_eq!(cell.used(), 1, "its own frame alone");
+        *free = memory::free_bytes();
+    }
+    assert_eq!(rounds[0], rounds[1], "every frame returned");
+    frames.free(own, PageSize::Small);
+    assert_eq!(cell.used(), 0);
+}
+
+/// With no frame left, the highest pages in memory, which nobody shared
+/// before, can still be shared, split and kept: a fork cannot fail there.
+fn sharing_a_page_takes_no_memory() {
+    let mut page = None;
+    let mut taken = u64::MAX;
+    // Handed out from the lowest: the last is the highest.
+    while let Some(next) = memory::with_frames(|f| f.alloc_large()).flatten() {
+        if let Some(lower) = page.replace(next) {
+            DirectMap.write_u64(lower, taken);
+            taken = lower;
+        }
+    }
+    let page = page.expect("a 2 MiB page");
+    short_of_frames(0, || {
+        let cell = Meter::new(0, 0);
+        let mut frames = cell_frames(&cell).frames;
+        frames.share(page, PageSize::Large);
+        assert!(frames.split(page));
+        frames.keep(page, PageSize::Large);
+        frames.free_run(page, LARGE_PAGE_SIZE / FRAME_SIZE);
+        frames.free(page, PageSize::Large);
+    });
+    while taken != u64::MAX {
+        let next = DirectMap.read_u64(taken);
+        memory::with_frames(|f| f.free_contiguous(taken, (LARGE_PAGE_SIZE / FRAME_SIZE) as usize));
+        taken = next;
+    }
 }
 
 fn spawn_from_template_runs_like_the_program() {

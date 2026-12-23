@@ -1,7 +1,8 @@
 // An agent-like request handled by Node.js in a cell (spec `workloads`,
 // change `add-node-workload`): warm up, say "warm" (with the argument
-// `wait`, then pause 50 ms: a host may freeze the cell there as a template),
-// then answer one tool call: parse its JSON, run regular expressions over
+// `wait`, then pause in 50 ms timers until it is a copy: a host freezes it
+// there as a template, or suspends it; only in a cell), then answer one
+// tool call: parse its JSON, run regular expressions over
 // its text, fold it through closures, and reply in JSON. Given a model
 // server's URL, it then asks the model over HTTP (`node:http`) and prints
 // the tool call it got back. Deterministic: the same output on Linux and in
@@ -161,8 +162,14 @@ async function main() {
   const seen = generation();
   console.log("warm");
   const args = process.argv.slice(2);
+  // Timers, not one: libuv counts a timer from its own clock, so a host
+  // late by 50 ms before the call that waits finds it already due and the
+  // cell runs on without waiting. Until a copy changes the generation, a
+  // late host loses one timer, never the pause.
   if (args.includes("wait")) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    while (generation() === seen) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
   }
   if (generation() !== seen) {
     reseedMathRandom();

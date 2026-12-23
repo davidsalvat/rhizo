@@ -123,7 +123,7 @@ impl Client {
         self.next_id += 1;
         let frame = request.encode_as(self.protocol, id).map_err(|_| {
             format!(
-                "this needs control protocol {VERSION} (accelerators, modules); the VM's kernel \
+                "this needs control protocol {VERSION} (signals from the host); the VM's kernel \
                  speaks {}. {UPGRADE}",
                 self.protocol
             )
@@ -418,5 +418,39 @@ mod tests {
             let whole = served.join().unwrap() == Request::List;
             assert!(!whole, "protocol {protocol}");
         }
+    }
+
+    /// A signal from the host to a kernel of the version before is refused
+    /// before anything is sent, saying the kernel must be newer; a plain
+    /// kill still goes (design D9 of `add-signals`).
+    #[test]
+    fn kill_signal_needs_a_newer_kernel() {
+        let (ours, mut kernel) = UnixStream::pair().unwrap();
+        let info = "pid=1\nvmm_pid=1\nvmm=fake\narch=x86_64\nmemory_mib=1\ncpus=1\nboot_ms=1\n";
+        let mut client = Client {
+            stream: ours,
+            decoder: Decoder::any_version(),
+            next_id: 1,
+            pending: VecDeque::new(),
+            info: Info::decode(info).unwrap(),
+            protocol: PREVIOUS,
+            dir: Dir(std::path::PathBuf::new()),
+        };
+        let signal = Request::Signal {
+            cell: 3,
+            sig: 15,
+            group: false,
+            tree: false,
+        };
+        let why = client.send(&signal).unwrap_err();
+        assert!(
+            why.contains(&format!("needs control protocol {VERSION}"))
+                && why.contains(&format!("kernel speaks {PREVIOUS}")),
+            "{why}"
+        );
+        let id = client.send(&Request::Kill(3)).unwrap();
+        let mut sent = vec![0; Request::Kill(3).encode_as(PREVIOUS, id).unwrap().len()];
+        kernel.read_exact(&mut sent).unwrap();
+        assert_eq!(sent, Request::Kill(3).encode_as(PREVIOUS, id).unwrap());
     }
 }
