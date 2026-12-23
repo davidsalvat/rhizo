@@ -53,6 +53,10 @@ impl Services for KernelServices<'_> {
         cells_may_take(bytes)
     }
 
+    fn make_room(&mut self) {
+        closing_gives_way(0);
+    }
+
     /// The frames cells may have, fixed at boot: nothing another cell does
     /// changes it (design D1 of `close-cross-cell-leaks`).
     fn memory(&mut self) -> u64 {

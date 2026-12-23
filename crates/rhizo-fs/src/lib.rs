@@ -74,6 +74,11 @@ const PLACE_COST: u64 = 128;
 pub const PLACE_MAX: u64 = PLACE_COST + NAME_MAX as u64;
 const ROOT: Ino = 0;
 
+/// A place in a directory being read ([`Fs::dir_place`]): its offset, and
+/// the last name given.
+#[derive(Debug)]
+pub struct DirPlace(u64, Option<Vec<u8>>);
+
 /// Why an operation failed, with its Linux error number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -1706,6 +1711,21 @@ impl Tables {
             self.set_place(d, last.filter(|_| among && keep));
         }
         Ok(Some(taken))
+    }
+
+    /// Where [`read_dir`](Self::read_dir) of `fd` goes on from, to go back
+    /// to with [`set_dir_place`](Self::set_dir_place).
+    pub fn dir_place(&self, fd: Fd) -> Result<DirPlace> {
+        let place = self.place(self.description(fd)?).map(<[u8]>::to_vec);
+        Ok(DirPlace(self.desc(fd)?.offset, place))
+    }
+
+    /// Takes `fd` back to `place`, which [`dir_place`](Self::dir_place) gave.
+    pub fn set_dir_place(&mut self, fd: Fd, DirPlace(offset, place): DirPlace) {
+        if let (Ok(d), Ok(desc)) = (self.description(fd), self.desc_mut(fd)) {
+            desc.offset = offset;
+            self.set_place(d, place);
+        }
     }
 
     /// The entries of directory `ino` after `place`, or from the entry

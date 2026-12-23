@@ -324,6 +324,58 @@ fn epoll_reports_ready_entries_with_their_data() {
     }
 }
 
+/// An `epoll` instance holding the read ends of `n` pipes, each entry with
+/// `events` and its number as data; the pipes' write ends.
+fn epoll_of_pipes(w: &mut World, n: u64, events: u32) -> (u64, Vec<u64>) {
+    let ep = w.call(EPOLL_CREATE1, &[0]).0 as u64;
+    let writers = (0..n).map(|i| {
+        w.call(PIPE2, &[OUT, 0]);
+        let (r, wr) = w.fds_at(OUT);
+        w.poke(BUF, &u64::from(events).to_le_bytes());
+        w.poke(BUF + 8, &i.to_le_bytes());
+        assert_eq!(w.call(EPOLL_CTL, &[ep, 1, r, BUF]).0, 0);
+        wr
+    });
+    let writers = writers.collect();
+    (ep, writers)
+}
+
+/// With more descriptors ready than a call takes, the calls that follow
+/// report the others first: a descriptor always ready hides none.
+#[test]
+fn epoll_reports_every_ready_entry_in_turn() {
+    let mut w = World::new(Arch::Aarch64);
+    let (ep, writers) = epoll_of_pipes(&mut w, 5, EPOLLIN);
+    for i in [0, 2, 4] {
+        w.call(WRITE, &[writers[i], BUF, 1]);
+    }
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        assert_eq!(w.call(EPOLL_PWAIT, &[ep, OUT, 2, 0, 0]).0, 2);
+        seen.push([w.peek(OUT + 8, 1)[0], w.peek(OUT + 24, 1)[0]]);
+    }
+    assert_eq!(seen, [[0, 2], [4, 0], [2, 4]]);
+}
+
+/// Errors and hang-ups are reported whatever events an entry asks for, none
+/// included, but not for a one-shot entry that fired.
+#[test]
+fn epoll_reports_hang_ups_to_an_entry_without_events() {
+    let mut w = World::new(Arch::Aarch64);
+    let (ep, writers) = epoll_of_pipes(&mut w, 1, 0);
+    w.call(WRITE, &[writers[0], BUF, 1]);
+    let wait = [ep, OUT, 4, 0, 0];
+    assert_eq!(w.call(EPOLL_PWAIT, &wait).0, 0, "readable is not asked for");
+    w.call(CLOSE, &[writers[0]]);
+    assert_eq!(w.call(EPOLL_PWAIT, &wait).0, 1);
+    assert_eq!(w.peek(OUT, 4), 0x10u32.to_le_bytes(), "EPOLLHUP");
+    let (ep, writers) = epoll_of_pipes(&mut w, 1, EPOLLONESHOT);
+    w.call(CLOSE, &[writers[0]]);
+    let wait = [ep, OUT, 4, 0, 0];
+    assert_eq!(w.call(EPOLL_PWAIT, &wait).0, 1);
+    assert_eq!(w.call(EPOLL_PWAIT, &wait).0, 0, "one-shot");
+}
+
 #[test]
 fn tcp_over_loopback_in_one_cell() {
     let mut w = World::new(Arch::Aarch64);

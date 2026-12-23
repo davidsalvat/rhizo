@@ -341,8 +341,18 @@ impl Queue {
         }
     }
 
-    /// The next descriptor the device used, and how many bytes it wrote.
-    fn take_used(&mut self, mem: &impl PhysicalMemory) -> Option<(u16, u32)> {
+    /// The next descriptor the device used, and how many bytes it wrote:
+    /// both, and those bytes, are read after the index that says so.
+    fn take_used<R: DeviceRegisters>(
+        &mut self,
+        mem: &impl PhysicalMemory,
+        t: &mut Transport<R>,
+    ) -> Option<(u16, u32)> {
+        t.barrier();
+        if Self::read16(mem, self.frame + USED_AT + 2) == self.used {
+            return None;
+        }
+        t.barrier();
         let (id, len) = self.take_used_entry(mem)?;
         Some(((id & u32::from(self.size - 1)) as u16, len))
     }
@@ -539,8 +549,7 @@ impl<R: DeviceRegisters, M: PhysicalMemory> NetLink for VirtioNet<R, M> {
     }
 
     fn send(&mut self, frame: &[u8]) -> bool {
-        self.regs.barrier();
-        while let Some((id, _)) = self.tx.take_used(&self.mem) {
+        while let Some((id, _)) = self.tx.take_used(&self.mem, &mut self.regs) {
             self.tx_free.push(id);
         }
         if frame.len() > FRAME_MAX {
@@ -560,8 +569,7 @@ impl<R: DeviceRegisters, M: PhysicalMemory> NetLink for VirtioNet<R, M> {
     }
 
     fn recv(&mut self, take: &mut dyn FnMut(&[u8])) -> bool {
-        self.regs.barrier();
-        let Some((id, len)) = self.rx.take_used(&self.mem) else {
+        let Some((id, len)) = self.rx.take_used(&self.mem, &mut self.regs) else {
             return false;
         };
         let n = (len as usize).saturating_sub(HDR).min(FRAME_MAX);

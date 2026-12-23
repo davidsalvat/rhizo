@@ -56,7 +56,10 @@ impl Host {
             + u64::from(more.cells);
         sockets <= RESERVED_SOCKETS_MAX
             && cells <= u64::from(rhizo_cap::limits::CELLS_MAX)
-            && (more.memory == 0 || cells_may_take(more.memory))
+            && (more.memory == 0 || {
+                closing_gives_way(more.memory);
+                cells_may_take(more.memory)
+            })
     }
 
     /// The tree of this host's cells.
@@ -564,6 +567,10 @@ impl Host {
             let q = live.cell.quota;
             live.frames.set_limit(q.frames());
             live.fs.set_limits(q.files() as usize, q.sockets as usize);
+            if has_policies() {
+                let left = live.fs.sockets_left();
+                with_net(|net| net.limit_closing_of(id, left));
+            }
         });
     }
 

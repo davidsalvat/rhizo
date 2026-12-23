@@ -5,6 +5,7 @@
 //! (design D7): `None` unless the host gives it one.
 
 use super::*;
+use rhizo_net::MANY_CLOSING;
 
 /// The sockets of every cell (spec `networking`), each in its cell's own
 /// loopback network.
@@ -94,6 +95,60 @@ pub(super) static WOKEN: AtomicBool = AtomicBool::new(false);
 #[derive(Default)]
 pub(super) struct CallNet(pub(super) Option<CallState>);
 
+/// A cell takes memory set aside for it, or `more` bytes are to be: while
+/// they, and the kernel's reserve, are not there, connections still closing
+/// give way. What a cell closed no longer counts in its limit, so without
+/// this the memory it still takes would be missing for another's.
+///
+/// A call that holds the sockets already did so when it took them: since
+/// then no other CPU could close anything, and the call lets go what it
+/// closed only at its end.
+///
+/// May be called with a cell's lock, the host's, [`SHARING`] or the KV
+/// blocks' ([`accel`]), which nobody takes while holding the sockets; not
+/// with a volume's, which is taken last (a call that holds the sockets
+/// counts the volumes its cell owns).
+#[inline(always)]
+pub(super) fn closing_gives_way(more: u64) {
+    if MANY_CLOSING.load(Ordering::Relaxed) {
+        trim(more);
+    }
+}
+
+/// The sockets' lock is let go after each step, for the other CPUs.
+#[cold]
+#[inline(never)]
+fn trim(more: u64) {
+    while !NET.is_held_here() && MANY_CLOSING.load(Ordering::Relaxed) && !cells_may_take(more) {
+        with_net(|net| net.trim_closing());
+    }
+}
+
+/// The sockets' lock for a system call, which keeps it to its end: whatever
+/// memory it takes meanwhile is there, as for [`closing_gives_way`].
+#[inline(always)]
+pub(super) fn lock_net() -> rhizo_core::sync::Guard<'static, Net> {
+    let net = NET.lock();
+    if MANY_CLOSING.load(Ordering::Relaxed) {
+        return trimmed(net);
+    }
+    net
+}
+
+/// `net` once the kernel is not short, let go after each step as in [`trim`].
+#[cold]
+#[inline(never)]
+fn trimmed(
+    mut net: rhizo_core::sync::Guard<'static, Net>,
+) -> rhizo_core::sync::Guard<'static, Net> {
+    while MANY_CLOSING.load(Ordering::Relaxed) && !cells_may_take(0) {
+        net.trim_closing();
+        drop(net);
+        net = NET.lock();
+    }
+    net
+}
+
 /// Runs `f` on the sockets, noting woken waiters for [`wake_woken`].
 pub(super) fn with_net<R>(f: impl FnOnce(&mut Net) -> R) -> R {
     NET.with(|net| {
@@ -182,6 +237,15 @@ pub fn open_sockets() -> usize {
 )]
 pub fn wire_busy() -> bool {
     with_net(|net| net.wire_busy())
+}
+
+/// What the network card's sockets are, connections still closing too.
+#[cfg_attr(
+    not(feature = "ktest"),
+    allow(dead_code, reason = "used by in-kernel tests")
+)]
+pub fn wire_sockets() -> usize {
+    with_net(|net| net.wire_sockets())
 }
 
 /// Sets how long connections through the network card wait for an answer

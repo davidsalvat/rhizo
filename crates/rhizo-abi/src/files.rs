@@ -35,6 +35,9 @@ const DIRENTS_MAX: u64 = 64 << 10;
 
 /// Most bytes one call moves, as on Linux.
 pub(crate) const MAX_COUNT: u64 = 0x7fff_f000;
+/// Most times the page of one piece of a copy is brought in: each makes
+/// progress, unless another thread unmaps it again.
+const FAULTS_MAX: u32 = 3;
 
 pub(crate) fn err(e: Error) -> i64 {
     match e {
@@ -153,18 +156,21 @@ fn read_file<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
         Err(e) => return short(done, e),
     };
     // One copy per piece, file block to cell memory; a piece stays within
-    // one cell page and one block, so a fault copies nothing of it.
-    let mut waits = false;
+    // one cell page and one block, so a fault copies nothing of it. The page
+    // is brought in after the copy, which may hold a volume's lock: taking
+    // memory may wait for other locks.
+    let (mut waits, mut faults) = (false, 0);
     while done < len {
         let at = addr.wrapping_add(done);
         let n = piece(at, len - done);
-        let (pt, mem, pager) = (&cx.pt, &mut *cx.mem, &mut *cx.pager);
+        let (pt, mem) = (&cx.pt, &mut *cx.mem);
         let got = cx.fs.read_with(fd, start.wrapping_add(done), n, |src| {
-            memory::write(pt, mem, pager, at, src).is_ok()
+            memory::copy_to(pt, mem, at, src).is_ok()
         });
         match got {
             Ok(Some(0)) => break,
-            Ok(Some(got)) => done += got as u64,
+            Ok(Some(got)) => (done, faults) = (done + got as u64, 0),
+            Ok(None) if faults < FAULTS_MAX && cx.pager.page_in(pt, mem, at, true) => faults += 1,
             Err(Error::Wait) => {
                 waits = true;
                 break;
@@ -241,14 +247,14 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
 ) -> i64 {
     let len = len.min(MAX_COUNT);
     let mut done = u64::from(core::mem::take(&mut thread.done));
-    let start = match cx.fs.write_position(fd, offset) {
+    let mut start = match cx.fs.write_position(fd, offset) {
         // The offset has passed what was moved before a wait.
         Ok(at) if offset.is_none() => at.wrapping_sub(done),
         Ok(at) => at,
         Err(e) => return short(done, e),
     };
     // One copy per piece, cell memory to file block (see `read`).
-    let mut waits = false;
+    let (mut waits, mut faults) = (false, 0);
     while done < len {
         let at = addr.wrapping_add(done);
         let n = piece(at, len - done);
@@ -267,13 +273,22 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
             }
             break;
         }
-        let (pt, mem, pager) = (&cx.pt, &mut *cx.mem, &mut *cx.pager);
+        let (pt, mem) = (&cx.pt, &mut *cx.mem);
         let wrote = cx.fs.write_with(fd, start.wrapping_add(done), n, |dst| {
-            memory::read(pt, mem, pager, at, dst).is_ok()
+            memory::copy_from(pt, mem, at, dst).is_ok()
         });
         cx.settle(most, before);
         match wrote {
-            Ok(Some(n)) => done += n as u64,
+            Ok(Some(n)) => (done, faults) = (done + n as u64, 0),
+            Ok(None) if faults < FAULTS_MAX && cx.pager.page_in(&cx.pt, cx.mem, at, false) => {
+                faults += 1;
+                // Another cell may have appended to the file meanwhile.
+                if done == 0
+                    && let Ok(at) = cx.fs.write_position(fd, offset)
+                {
+                    start = at;
+                }
+            }
             Err(Error::Wait) => {
                 waits = true;
                 break;
@@ -865,26 +880,29 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ser
     // `isolation`). A cell with none left, which may be about to remove its
     // files, still reads what needs no place.
     let before = cx.held();
-    let read = if cx.store(PLACE_MAX) {
-        let read = cx.fs.read_dir(fd as u32, emit);
-        cx.settle(PLACE_MAX, before);
-        read
-    } else {
-        let read = cx.fs.read_dir_to_end(fd as u32, emit);
-        cx.settle(0, before);
-        match read.transpose() {
-            Some(read) => read,
-            None => return -ENOMEM,
-        }
+    let was = cx.fs.dir_place(fd as u32);
+    let counted = if cx.store(PLACE_MAX) { PLACE_MAX } else { 0 };
+    let read = match counted {
+        0 => cx.fs.read_dir_to_end(fd as u32, emit),
+        _ => cx.fs.read_dir(fd as u32, emit).map(Some),
     };
-    match read {
+    let done = match read {
         Err(e) => err(e),
-        Ok(0) if full => -EINVAL, // the next entry does not fit
-        Ok(_) => match cx.write(addr, &out) {
+        Ok(None) => -ENOMEM,
+        Ok(Some(0)) if full => -EINVAL, // the next entry does not fit
+        Ok(Some(_)) => match cx.write(addr, &out) {
             Ok(()) => out.len() as i64,
-            Err(_) => -EFAULT,
+            Err(_) => {
+                // The next answer has the entries this one lost.
+                if let Ok(was) = was {
+                    cx.fs.set_dir_place(fd as u32, was);
+                }
+                -EFAULT
+            }
         },
-    }
+    };
+    cx.settle(counted, before);
+    done
 }
 
 pub(crate) fn mkdirat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(

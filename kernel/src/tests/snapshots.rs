@@ -25,6 +25,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_file_of_holes_with_no_room_to_decode_is_refused),
     ktest_case!(free_inodes_with_no_room_to_decode_are_refused),
     ktest_case!(names_with_no_room_to_decode_are_refused),
+    ktest_case!(forged_socket_counts_are_refused_first),
+    ktest_case!(forged_message_counts_are_refused_first),
 ];
 
 /// `snapshot` as a file read back: its pages held as bytes, restored lazily
@@ -648,11 +650,9 @@ fn a_file_of_holes_with_no_room_to_decode_is_refused() {
     assert_eq!(memory_balance(), before, "every frame back");
 }
 
-/// The export of an idle cell with `inodes`, `slots` of them, as its inode
-/// table and nothing open in place of its files: refused `NoMemory` with
-/// room for its bytes and not for its table once decoded; with room, it
-/// reads.
-fn refused_with_no_room_for_inodes(slots: usize, inodes: &[u8]) {
+/// The export of an idle cell, which holds no socket and no handle, with
+/// `section` in place of its files (0), sockets (1) or handles (2).
+fn forged(which: usize, section: &[u8]) -> alloc::vec::Vec<u8> {
     let mut host = Host::new();
     let id = spawn(&mut host, "idle", &[]);
     while host.output(id) != Some(b"idle\n") {
@@ -662,25 +662,61 @@ fn refused_with_no_room_for_inodes(slots: usize, inodes: &[u8]) {
     let mut bytes = snapshot.export(&DirectMap, arch::mem::crc32c);
     let old = snapshot.files_bytes().len();
     let at = bytes.windows(old).position(|w| w == snapshot.files_bytes());
-    let at = at.expect("its files");
+    let mut at = at.expect("its files") - 8;
     drop(snapshot);
-    // Working directory, the inodes, no descriptions, descriptors or
-    // objects, and no input.
-    let ends = [&[0; 4], &(slots as u32).to_le_bytes()[..], inodes].concat();
-    let files = [&ends[..], &[0; 12], &[0xff; 4]].concat();
-    bytes.splice(at..at + old, files.iter().copied());
-    bytes[at - 8..at].copy_from_slice(&(files.len() as u64).to_le_bytes());
+    let len = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+    for _ in 0..which {
+        at += 8 + len(at);
+    }
+    let old = at..at + 8 + len(at);
+    let size = (section.len() as u64).to_le_bytes();
+    bytes.splice(old, [&size[..], section].concat());
     let end = bytes.len() - 4;
     let crc = arch::mem::crc32c(&bytes[..end]);
     bytes[end..].copy_from_slice(&crc.to_le_bytes());
-    assert!(bytes.len() < 7 << 19, "{} bytes", bytes.len());
+    bytes
+}
+
+/// What reading `bytes` fails with, if it does, with `mib` MiB free above
+/// the kernel's reserve.
+fn read_with_room(mib: usize, bytes: alloc::vec::Vec<u8>) -> Option<FormatError> {
+    let host = Host::new();
     let kept = memory::with_frames(|f| memory::kept_frames(f)).unwrap() as usize;
-    let room = |mib: usize| kept + (mib << 20) / FRAME_SIZE as usize;
-    let copy = bytes.clone();
-    let read = short_of_frames(room(4), || host.read_snapshot(copy).err());
+    let room = kept + (mib << 20) / FRAME_SIZE as usize;
+    short_of_frames(room, || host.read_snapshot(bytes).err())
+}
+
+/// The export of an idle cell with `inodes`, `slots` of them, as its inode
+/// table and nothing open in place of its files: refused `NoMemory` with
+/// room for its bytes and not for its table once decoded; with room, it
+/// reads.
+fn refused_with_no_room_for_inodes(slots: usize, inodes: &[u8]) {
+    // Working directory, the inodes, no descriptions, descriptors or
+    // objects, and no input.
+    let ends = [&[0; 4], &(slots as u32).to_le_bytes()[..], inodes].concat();
+    let bytes = forged(0, &[&ends[..], &[0; 12], &[0xff; 4]].concat());
+    assert!(bytes.len() < 7 << 19, "{} bytes", bytes.len());
+    let read = read_with_room(4, bytes.clone());
     assert_eq!(read, Some(FormatError::NoMemory));
-    let read = short_of_frames(room(64), || host.read_snapshot(bytes).err());
-    assert_eq!(read, None, "with room");
+    assert_eq!(read_with_room(64, bytes), None, "with room");
+}
+
+/// A sockets section of 1 MiB that says it has a million records is
+/// refused before room is taken for them: 128 MiB, which ended the kernel.
+fn forged_socket_counts_are_refused_first() {
+    let mut section = alloc::vec![0; 4 + (1 << 20)];
+    section[..4].copy_from_slice(&(1u32 << 20).to_le_bytes());
+    let read = read_with_room(4, forged(1, &section));
+    assert_eq!(read, Some(FormatError::BadSockets));
+}
+
+/// The same for a handles section of 12 MiB that says it has a message for
+/// each 8 bytes, with no endpoint for them to wait on: 48 MiB.
+fn forged_message_counts_are_refused_first() {
+    let mut section = alloc::vec![0; 8 + (12 << 20)];
+    section[4..8].copy_from_slice(&(3u32 << 19).to_le_bytes());
+    let read = read_with_room(25, forged(2, &section));
+    assert_eq!(read, Some(FormatError::BadHandles));
 }
 
 /// A free slot of the inode table is one byte in the file and 8 in the
