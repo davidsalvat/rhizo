@@ -115,6 +115,8 @@ pub enum ProbeError {
     Features,
     /// A queue is missing or already in use.
     Queue(u16),
+    /// A queue's notification address is not in the device's registers.
+    NotifyOutside(u16),
     /// No frame for the rings or buffers.
     OutOfMemory,
     /// The device did not answer during its setup, and the caller gave up.
@@ -211,7 +213,7 @@ impl<R: DeviceRegisters> Transport<R> {
 
     /// Gives the selected queue `index` its size and the addresses of its
     /// descriptors, available ring and used ring, and enables it.
-    fn enable_queue(&mut self, index: u16, size: u16, rings: [u64; 3]) {
+    fn enable_queue(&mut self, index: u16, size: u16, rings: [u64; 3]) -> Result<(), ProbeError> {
         match self {
             Self::Mmio(r) => {
                 r.write32(reg::QUEUE_NUM, u32::from(size));
@@ -239,10 +241,16 @@ impl<R: DeviceRegisters> Transport<R> {
                     c.write32(low + 4, (at >> 32) as u32);
                 }
                 let off = c.read16(pci::common::QUEUE_NOTIFY_OFF);
-                p.notify_off[index as usize] = off;
+                // Two bytes there; 16 by 32 bits cannot overflow 64.
+                let at = u64::from(off) * u64::from(p.notify_multiplier);
+                if at + 2 > p.notify_len || at % 2 != 0 {
+                    return Err(ProbeError::NotifyOutside(index));
+                }
+                p.notify_at[index as usize] = at as usize;
                 c.write16(pci::common::QUEUE_ENABLE, 1);
             }
         }
+        Ok(())
     }
 
     /// Tells the device queue `index` has new buffers.
@@ -250,8 +258,7 @@ impl<R: DeviceRegisters> Transport<R> {
         match self {
             Self::Mmio(r) => r.write32(reg::QUEUE_NOTIFY, u32::from(index)),
             Self::Pci(p) => {
-                let at = usize::from(p.notify_off[index as usize]) * p.notify_multiplier as usize;
-                p.notify.write16(at, index);
+                p.notify.write16(p.notify_at[index as usize], index);
             }
         }
     }
@@ -533,7 +540,7 @@ fn ring<R: DeviceRegisters, M: PhysicalMemory>(
     mem.zero_frame(ring);
     // The driver polls: no interrupts, please.
     mem.write_bytes(ring + AVAIL_AT, &AVAIL_F_NO_INTERRUPT.to_le_bytes());
-    regs.enable_queue(index, size, [ring, ring + AVAIL_AT, ring + USED_AT]);
+    regs.enable_queue(index, size, [ring, ring + AVAIL_AT, ring + USED_AT])?;
     Ok(Queue {
         index,
         size,
