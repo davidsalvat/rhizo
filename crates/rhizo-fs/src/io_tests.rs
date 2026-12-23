@@ -205,7 +205,7 @@ fn socket_numbers_are_the_cells_own() {
         let mut fs = Fs::new();
         let a = fs.socket_fd(first, false, false).unwrap();
         let b = fs.socket_fd(first + 7, false, false).unwrap();
-        let copy = fs.dup(a).unwrap();
+        let copy = fs.dup(a, 0, false, false).unwrap();
         assert_eq!(ino(&fs, a), ino(&fs, copy));
         assert_ne!(ino(&fs, a), ino(&fs, b));
         let before = (ino(&fs, a), ino(&fs, b));
