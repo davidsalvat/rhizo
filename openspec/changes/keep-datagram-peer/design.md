@@ -18,3 +18,11 @@ destination and the filter of what arrives. Every datagram out is checked
 against the egress policy when it is sent, so a peer from a file, or from
 before the policy was narrowed, reaches nothing the cell could not name
 itself.
+
+## D3. Refused sockets
+
+A socket state of its own, 3, for a refusal the program was not told: only
+an Inet stream may have it, and never parked, as there is no connection to
+come back to. Once told, the socket is as one never connected, so it is
+saved as open and needs no new state. Both keep the address the program
+bound, not the one a connection gave.

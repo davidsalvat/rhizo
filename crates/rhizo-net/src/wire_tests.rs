@@ -1347,3 +1347,57 @@ fn a_resumed_peer_is_under_the_policy_of_now() {
     assert_eq!(sent(&mut w), (Err(Error::Access), Err(Error::Again)));
     w.net.leave();
 }
+
+/// Change `keep-datagram-peer`: a socket whose connection was refused is as
+/// good after a resume, in this boot or another, or in a copy, as it was:
+/// the refusal is told once, if it was not yet, and it connects again.
+#[test]
+fn a_refused_socket_connects_again_after_a_resume() {
+    for (told, noticed) in [(false, false), (false, true), (true, true)] {
+        for way in ["resume", "another boot", "fork"] {
+            let case = format!("told {told}, noticed {noticed}, {way}");
+            let mut w = World::new();
+            let s = w.net.socket(Family::Inet, Type::Stream).unwrap();
+            let bound = Addr::Inet {
+                ip: ANY,
+                port: 4000,
+            };
+            w.net.bind(s, &bound).unwrap();
+            assert_eq!(w.net.connect(s, &peer_at(81)), Err(Error::InProgress));
+            w.run(20);
+            if noticed {
+                assert_eq!(w.net.shutdown(s, Shutdown::Read), Err(Error::NotConn));
+            }
+            if told {
+                assert_eq!(w.net.take_error(s), Ok(Some(Error::ConnRefused)));
+            }
+            let again = if way == "fork" {
+                w.net.fork(s, 5).unwrap()
+            } else {
+                let mut bytes = Vec::new();
+                encode_records(&[w.net.export(s).unwrap()], &mut bytes);
+                let mut record = decode_records(&bytes).unwrap().remove(0);
+                w.net.release(s);
+                if way == "another boot" {
+                    w.net.unpark(&record);
+                    record.parked = None;
+                }
+                w.net.import(&record, 0).unwrap().0
+            };
+            let error = (!told).then_some(Error::ConnRefused);
+            assert_eq!(w.net.take_error(again), Ok(error), "{case}");
+            if way == "fork" {
+                w.net.set_egress(5, Egress::Full);
+            }
+            let started = Err(Error::InProgress);
+            assert_eq!(w.net.connect(again, &peer_at(80)), started, "{case}");
+            let port = match w.net.local_addr(again) {
+                Ok(Some(Addr::Inet { port, .. })) => port,
+                _ => 0,
+            };
+            assert_eq!(port, 4000, "{case}");
+            w.run(20);
+            assert_eq!(w.net.connect(again, &peer_at(80)), Ok(()), "{case}");
+        }
+    }
+}

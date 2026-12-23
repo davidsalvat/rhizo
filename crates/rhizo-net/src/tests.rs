@@ -755,6 +755,13 @@ fn an_empty_record_list_decodes_alone() {
     assert!(decode_records(&[0, 0, 0]).is_err(), "cut");
 }
 
+/// The bytes of record `r` in a list.
+fn encoded(r: &Record) -> Vec<u8> {
+    let mut b = Vec::new();
+    encode_records(core::slice::from_ref(r), &mut b);
+    b.split_off(4)
+}
+
 #[test]
 fn records_round_trip_and_reject_damage() {
     let park = Some(Park {
@@ -812,9 +819,16 @@ fn records_round_trip_and_reject_damage() {
     assert_eq!(decode_records(&bytes).as_ref(), Ok(&records));
     let mut records = records;
     records[2].peer = Some(([10, 0, 0, 1], 53));
+    records.push(Record {
+        state: Saved::Refused,
+        local: Some(inet(ANY, 4000)),
+        parked: None,
+        ..records[3].clone()
+    });
+    let refused = 6 + encoded(&records[4]).len();
     bytes.clear();
     encode_records(&records, &mut bytes);
-    assert_eq!(bytes.len(), without + 6);
+    assert_eq!(bytes.len(), without + refused);
     assert_eq!(decode_records(&bytes).as_ref(), Ok(&records));
     assert_eq!(
         decode_records(&bytes[..bytes.len() - 1]),
@@ -854,6 +868,20 @@ fn records_round_trip_and_reject_damage() {
                 ..records[2].clone()
             },
             "a peer is one address",
+        ),
+        (
+            Record {
+                ty: Type::Dgram,
+                ..records[4].clone()
+            },
+            "only a stream is refused",
+        ),
+        (
+            Record {
+                parked: park,
+                ..records[4].clone()
+            },
+            "a refused one does not park",
         ),
     ] {
         let mut b = Vec::new();

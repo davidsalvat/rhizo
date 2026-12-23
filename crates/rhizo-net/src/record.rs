@@ -4,7 +4,7 @@
 //! Per record: `family: u8` (0 Inet, 1 Unix), `type: u8` (0 stream,
 //! 1 datagram, 2 Unix sequenced packets: open, or reset and parked if a
 //! channel endpoint),
-//! `state: u8` (0 open, 1 listening, 2 reset), `backlog: u32`,
+//! `state: u8` (0 open, 1 listening, 2 reset, 3 refused), `backlog: u32`,
 //! `parked: u8` (1: a listener or connection parked in the kernel, then
 //! `boot: u64` and `key: u64`; a parked reset connection has no address),
 //! the address (`tag: u8`: 0 none; 1 Inet, `ip: [u8; 4]`, `port: u16`;
@@ -27,6 +27,8 @@ pub enum Saved {
     Listening(u32),
     /// A connection, reset.
     Reset,
+    /// A connection refused, which the program was not told yet.
+    Refused,
 }
 
 /// Where a listener or connection of a suspended cell waits in the kernel
@@ -78,6 +80,7 @@ pub fn encode_records(records: &[Record], out: &mut Vec<u8>) {
             Saved::Open => (0, 0),
             Saved::Listening(b) => (1, b),
             Saved::Reset => (2, 0),
+            Saved::Refused => (3, 0),
         };
         out.push(state);
         out.extend_from_slice(&backlog.to_le_bytes());
@@ -201,6 +204,7 @@ pub fn decode_records(bytes: &[u8]) -> core::result::Result<Vec<Record>, DecodeE
             0 => Saved::Open,
             1 if ty == Type::Stream && backlog as usize <= BACKLOG_MAX => Saved::Listening(backlog),
             2 if ty != Type::Dgram => Saved::Reset,
+            3 if (family, ty) == (Family::Inet, Type::Stream) => Saved::Refused,
             _ => return Err(Corrupt),
         };
         let parked = match r.u8()? {

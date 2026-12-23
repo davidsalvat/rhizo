@@ -335,6 +335,14 @@ struct Socket {
 }
 
 impl Socket {
+    /// Where its program bound it, without the address a connection gave.
+    fn bound(&self) -> Option<Addr> {
+        match self.local {
+            Some(Addr::Inet { port, .. }) if self.unbound => Some(Addr::Inet { ip: ANY, port }),
+            _ => self.local.clone(),
+        }
+    }
+
     fn new(family: Family, ty: Type, opts: Options, net: u32) -> Self {
         Self {
             refs: 1,
@@ -1400,17 +1408,27 @@ impl Net {
         if !s.refused {
             return Ok(());
         }
+        s.local = s.bound();
         (s.state, s.refused) = (State::Open, false);
         (s.remote, s.eof) = (None, false);
-        if let Some(Addr::Inet { ip, .. }) = &mut s.local
-            && s.unbound
-        {
-            *ip = ANY;
-        }
         if pending {
             return Err(Error::ConnRefused);
         }
         Ok(())
+    }
+
+    /// [`settle`](Self::settle)s `h` if its connection was refused and
+    /// nothing noticed yet.
+    fn settle_refused(&mut self, h: Handle) {
+        if let Ok(&State::Wire {
+            handle,
+            ever_open: false,
+            ..
+        }) = self.get(h).map(|s| &s.state)
+            && matches!(self.wire_progress(handle), Progress::Failed)
+        {
+            self.settle(h);
+        }
     }
 
     /// Brings a connection through the card up to date: open once it
@@ -1869,6 +1887,7 @@ impl Net {
     /// unchanged: the source keeps its sockets, and nobody shares a
     /// listener.
     pub fn fork(&mut self, h: Handle, net: u32) -> Result<Handle> {
+        self.settle_refused(h);
         let s = self.get(h)?;
         let mut copy = Socket::new(s.family, s.ty, s.opts, net);
         let again = match &s.state {
@@ -1880,6 +1899,11 @@ impl Net {
             State::Open => {
                 copy.remote = s.remote.clone();
                 Some((s.local.clone(), None))
+            }
+            &State::Reset { pending } if s.refused => {
+                copy.state = State::Reset { pending };
+                (copy.refused, copy.eof) = (true, true);
+                Some((s.bound(), None))
             }
             _ => {
                 // An endpoint reads as closed in a copy (design D13 of
@@ -1936,10 +1960,14 @@ impl Net {
     /// until [`import`](Self::import) or [`unpark`](Self::unpark) takes it
     /// back (design D1 of `keep-tcp-across-suspend`).
     pub fn export(&mut self, h: Handle) -> Result<Record> {
+        self.settle_refused(h);
         let s = self.get(h)?;
         let inbox = s.ty == Type::SeqPacket;
         let (state, local) = match &s.state {
             State::Open => (Saved::Open, s.local.clone()),
+            // Once told, a refused socket is one that never connected.
+            State::Reset { pending: false } if s.refused => (Saved::Open, s.bound()),
+            State::Reset { .. } if s.refused => (Saved::Refused, s.bound()),
             State::Listening { backlog, .. } if !inbox => {
                 (Saved::Listening(*backlog as u32), s.local.clone())
             }
@@ -2046,6 +2074,11 @@ impl Net {
             _ => None,
         };
         self.bind_again(h, local.as_ref(), backlog);
+        let s = self.get_mut(h)?;
+        if r.state == Saved::Refused && matches!(s.state, State::Open) {
+            s.state = State::Reset { pending: true };
+            (s.refused, s.eof) = (true, true);
+        }
         // Only a default destination and a filter: what it sends passes the
         // policy `net` has then.
         if let Some((ip, port)) = r.peer {
