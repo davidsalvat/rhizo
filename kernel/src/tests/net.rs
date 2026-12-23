@@ -432,10 +432,11 @@ fn only_the_cells_waiting_on_a_socket_wake() {
 /// After `prof::settle`, latencies count from the first moment no cell runs
 /// or waits for a CPU (design D6 of `add-socket-wait-queues`): a cell that
 /// yields 2,000 times once counting starts is not counted, the deadlines of
-/// cells started after it, which pass once they all sleep, are. Without
-/// it, every latency counts.
+/// cells started after it, which pass once they all sleep, are, and so is
+/// every time one of them is preempted, as on a busy host. Without it, every
+/// latency counts.
 fn latencies_count_from_the_first_idle_moment() {
-    use crate::prof;
+    use crate::prof::{self, Count};
     const SLEEPERS: u64 = 4;
     for settle in [false, true] {
         let mut host = Host::new();
@@ -454,9 +455,15 @@ fn latencies_count_from_the_first_idle_moment() {
             assert_eq!(ended(&host, id).0, Ending::Exit(0));
         }
         assert_eq!(report.wake.count(), SLEEPERS, "each deadline counts");
+        let requeued = report.count(Count::Requeued);
+        assert_eq!(
+            report.sched.count(),
+            SLEEPERS + requeued,
+            "only the woken cells, and those that yield or are preempted"
+        );
         if settle {
             assert!(report.settled_ns > 0, "a moment came when no cell ran");
-            assert_eq!(report.sched.count(), SLEEPERS, "only the woken cells");
+            assert!(requeued < 1000, "the yields do not count: {requeued}");
         } else {
             assert_eq!(report.settled_ns, 0);
             assert!(report.sched.count() > SLEEPERS + 1000, "the yields count");
