@@ -117,7 +117,9 @@ given back: its own and the page table a split needs. That frame goes into
 the pot, also for a cell that never forked. A split takes it from there and
 leaves the count as it is. So a cell at its limit can always split, with or
 without a free 2 MiB block. Mapping 2 MiB in small pages costs 513 today,
-so what fits in a limit in small pages still fits. Neither a fork nor its
+so what fits in a limit in small pages still fits. It also ends a
+difference there is today: 2 MiB taken as a whole count 512, so a cell exactly
+at its limit gets them only while a whole block is free. Neither a fork nor its
 source has anything to add, so a source at its limit is forked as today.
 Promotion takes the copy's 513 from the cell's limit and gives back the
 pieces and the table. A cell whose limit does not leave that keeps its
