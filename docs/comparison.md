@@ -136,9 +136,13 @@ machine compare across the two runs (memory and snapshot sizes).
   every page staying in a frame. Firecracker's diff is 530 KiB and
   1.2 MiB. See "What to keep in mind" for what the two hold.
 - **The diff as a file, in time** (change `diff-save`). Saving it as a
-  diff of the last tracked save takes 395 and 406 µs, 27 and 107 times
-  faster than Firecracker's diff snapshot. Its time hardly depends on
-  the state.
+  diff of the last tracked save takes 395 and 406 µs, and its time
+  hardly depends on the state. Firecracker's diff snapshot takes 27 and
+  107 times that. The two do not do the same work: Rhizo's figure is
+  the file's bytes made in the Rhizo VM's memory, not yet sent to the
+  host, while Firecracker's includes writing its files to the host's
+  page cache. Firecracker's 128 MiB figure is also uncertain (see "One
+  run on a shared runner").
 - **Copies, in time and in memory.** A Rhizo copy writes one byte of
   its state per request, and pays one 4 KiB page for it (change
   `cow-small-pages`; `cell.large_write_bytes` in `bench/README.md` is
@@ -223,8 +227,15 @@ machine compare across the two runs (memory and snapshot sizes).
 - **Snapshots in the page cache.** No `fsync`; the first restore after a
   snapshot is dropped. A restore from a cold disk is slower for
   Firecracker and is not measured.
-- **One run on a shared runner**, with small sample counts for the fork
-  and memory rows. Ratios of 10× and more are robust to that. The memory
+- **One run on a shared runner**, with small sample counts for the fork,
+  memory and Firecracker diff rows. Ratios of 10× and more are robust to
+  that, except for Firecracker's diff snapshot at 128 MiB: its 3
+  samples do not agree between runs. It was 4.4 ms (p90 41.5 ms) in the
+  previous run and 43.6 ms (p90 131.6 ms) in this one, on another class
+  of machine. So the 1,767× of the in-memory diff and the 107× of the
+  diff file rest on that spread. Against the previous run's 4.4 ms they
+  would be about 180× and 11×. The results keep only the median and
+  the 90th percentile, not each sample. The memory
   ratios at 1 and 10 copies (1.0 to 1.5×) are within what another run
   could move; those at 100 copies (2.3 and 5.8×) did not move across
   the three rounds of this run.
