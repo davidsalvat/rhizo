@@ -29,8 +29,8 @@ not limit the rate.
 
 ## Out of scope
 
-Identifiers of 64 bits: they are in the snapshot format, the control
-protocol and the key of every table.
+Identifiers of 64 bits, since they are the key of every table; and a limit
+on how fast a cell makes children.
 
 ## Capabilities
 
