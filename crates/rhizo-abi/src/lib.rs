@@ -771,33 +771,38 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     /// Runs `op` on the cell's files. If it would copy what other cells
     /// share, the memory is asked for and held, and `op` runs once more;
     /// without it, `NoMemory`, and nothing changed.
-    #[inline]
+    #[inline(always)]
     fn copying<R>(
         &mut self,
         mut op: impl FnMut(&mut Self) -> rhizo_fs::Result<R>,
     ) -> rhizo_fs::Result<R> {
-        match op(self) {
-            Err(rhizo_fs::Error::NoMemory) => self.copy_given(op),
-            done => done,
+        let mut given = false;
+        // One call of `op` in the code, so that it is inlined.
+        loop {
+            match op(self) {
+                Err(rhizo_fs::Error::NoMemory) if !given && self.give_copies() => given = true,
+                done => {
+                    if given {
+                        self.fs.end_grant();
+                        self.services.release();
+                    }
+                    return done;
+                }
+            }
         }
     }
 
-    /// The second run of [`copying`](Self::copying).
+    /// Holds and counts what the last operation would copy, for its next
+    /// run.
     #[cold]
     #[inline(never)]
-    fn copy_given<R>(
-        &mut self,
-        mut op: impl FnMut(&mut Self) -> rhizo_fs::Result<R>,
-    ) -> rhizo_fs::Result<R> {
+    fn give_copies(&mut self) -> bool {
         let copies = self.fs.copies();
-        if !self.take_copy(copies.bytes, copies.names) {
-            return Err(rhizo_fs::Error::NoMemory);
+        let given = self.take_copy(copies.bytes, copies.names);
+        if given {
+            self.fs.grant();
         }
-        self.fs.grant();
-        let done = op(self);
-        self.fs.end_grant();
-        self.services.release();
-        done
+        given
     }
 
     /// After a change to the cell's files for which [`store`](Self::store)
@@ -947,6 +952,9 @@ impl Abi {
 
     /// Runs the system call saved in `cell`'s registers and stores its result
     /// there.
+    // Called from one place, on every system call: too large to be inlined
+    // there unasked, which costs a call 17 instructions.
+    #[inline(always)]
     pub fn handle<F, M, T, A, S>(
         &mut self,
         cell: &mut Cell,

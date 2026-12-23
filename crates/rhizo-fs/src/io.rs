@@ -412,6 +412,7 @@ impl Tables {
     /// Reads a pipe: hands `take` up to `len` bytes in pieces, consuming
     /// what it accepts. Empty: 0 once every write end is closed, `Again`
     /// before.
+    #[inline(always)] // called from one place, on a gated path
     pub fn read_pipe(
         &mut self,
         fd: Fd,
@@ -457,6 +458,7 @@ impl Tables {
     /// Writes a pipe: as many bytes as fit (a write of at most
     /// [`PIPE_BUF`] bytes whole or not at all); `Again` if none fit, `Pipe`
     /// once every read end is closed.
+    #[inline(always)] // called from one place, on a gated path
     pub fn write_pipe(&mut self, fd: Fd, bytes: &[u8]) -> Result<usize> {
         let (i, write) = self.pipe_of(fd)?;
         if !write {

@@ -5,7 +5,7 @@
 //! operation says what it would copy before it changes anything.
 
 use super::*;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::cell::Cell;
 
 /// The file system and open descriptors of one cell: its [`Tables`], shared
 /// with the cell's forks (and with every cell spawned without files) until
@@ -15,15 +15,16 @@ use core::sync::atomic::{AtomicU8, Ordering};
 pub struct Fs {
     pub(crate) tables: Arc<Tables>,
     /// Whether the tables may be shared: [`OWN`], [`SOURCE`] or [`COPY`].
-    shared: AtomicU8,
+    shared: Cell<u8>,
 }
 
 /// Its tables are its own.
 const OWN: u8 = 0;
 /// Copies were made of it since.
 const SOURCE: u8 = 1;
-/// It is a copy that has not asked for tables of its own yet.
-const COPY: u8 = 2;
+/// It is a copy that has not asked for tables of its own yet. Holds
+/// [`SOURCE`]'s bit: a copy of it leaves it one.
+const COPY: u8 = 3;
 
 /// Memory an operation needs to change what other cells share.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -38,12 +39,10 @@ pub struct Copies {
 impl Clone for Fs {
     fn clone(&self) -> Self {
         // A copy not changed yet still has its inherited names to count.
-        let _ = self
-            .shared
-            .compare_exchange(OWN, SOURCE, Ordering::Relaxed, Ordering::Relaxed);
+        self.shared.set(self.shared.get() | SOURCE);
         Self {
             tables: self.tables.clone(),
-            shared: AtomicU8::new(COPY),
+            shared: Cell::new(COPY),
         }
     }
 }
@@ -57,7 +56,7 @@ impl Fs {
     pub(crate) fn of(tables: Tables) -> Self {
         Self {
             tables: Arc::new(tables),
-            shared: AtomicU8::new(OWN),
+            shared: Cell::new(OWN),
         }
     }
 
@@ -71,7 +70,7 @@ impl Fs {
     /// files or descriptors: it was cloned, or is a clone.
     #[inline]
     pub fn is_shared(&self) -> bool {
-        self.shared.load(Ordering::Relaxed) != OWN
+        self.shared.get() != OWN
     }
 
     /// Which tables these are: two that differ are different copies.
@@ -84,7 +83,7 @@ impl Fs {
     /// and bytes of tables this cell has not counted against its memory.
     pub fn own_cost(&self) -> (u64, u64) {
         let size = self.tables.size();
-        let counted = match self.shared.load(Ordering::Relaxed) {
+        let counted = match self.shared.get() {
             COPY => 0, // by its source
             _ => self.tables.own_bytes,
         };
