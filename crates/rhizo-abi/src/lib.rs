@@ -1099,6 +1099,7 @@ impl Abi {
     #[cold]
     #[inline(never)]
     fn wait_for_disk(&self, cell: &mut Cell, result: i64) -> Outcome {
+        debug_assert!(matches!(result, VOLUME | COMMIT), "no such wait: {result}");
         let thread = cell.threads.current_mut();
         if result == VOLUME {
             thread.wait = Wait::Volume;

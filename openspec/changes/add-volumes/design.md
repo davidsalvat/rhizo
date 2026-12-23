@@ -392,6 +392,8 @@ As built (task 2.3):
   bytes first waits for their commit, and is then made again. So the count
   a signal ends it with is of durable bytes. If that commit fails, the call
   returns `EIO`, not a count.
+- If another thread closes the descriptor during a wait and its number goes
+  to another file, D2 of `complete-blocking-calls` says what happens.
 - Until task 3.3, `can_capture` says no to a cell with a volume or with a
   thread in such a call: suspend, save, fork, template and bundle leave it
   running.
