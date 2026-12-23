@@ -36,33 +36,46 @@ impl<A: Frames> FilePages<DirectMap, A> for KernelPages {
             rhizo_hal::PhysicalMemory::zero_frame(mem, phys);
             return Some(phys);
         }
-        // Short of frames, what is kept goes first (outside the lock).
-        let share =
-            || PAGES.with(|pages| pages.share(page, scope, &mut DirectMap, &mut ImageFrames));
+        // Short of frames, what is kept goes first (outside the lock). A
+        // page is ready before the lock is given back: another CPU may map
+        // it, run it and unmap it from then on.
+        let share = || {
+            PAGES.with(|pages| {
+                let shared = pages.share(page, scope, &mut DirectMap, &mut ImageFrames);
+                if let Share::Kept(phys, true) = shared {
+                    ready(phys);
+                }
+                shared
+            })
+        };
         let shared = match share() {
             Share::OutOfMemory if drop_images() => share(),
             shared => shared,
         };
-        let (phys, fresh, kept) = match shared {
-            Share::Kept(phys, fresh) => (phys, fresh, true),
+        match shared {
+            Share::Kept(phys, _) => Some(phys),
             // Not kept (no room, or a count that is full), or no frame the
             // cache may take (none that a reservation does not hold, design
             // D4 of `add-cell-hierarchy`): a copy from the cell's frames,
             // counted in its quota.
-            Share::Own | Share::OutOfMemory => (own_copy(page, mem, frames)?, true, false),
-        };
-        if fresh {
-            <Self as FilePages<DirectMap, A>>::code(self, phys);
+            Share::Own | Share::OutOfMemory => {
+                let phys = own_copy(page, mem, frames)?;
+                <Self as FilePages<DirectMap, A>>::code(self, phys);
+                Some(phys)
+            }
         }
-        if fresh && kept {
-            super::frames::keep(phys);
-        }
-        Some(phys)
     }
 
     fn code(&mut self, phys: u64) {
         user::sync_code(DirectMap::virt(phys), FRAME_SIZE);
     }
+}
+
+/// Makes frame `phys`, just filled for the page cache, visible to
+/// instruction fetch and marks it kept; called with [`PAGES`] held.
+fn ready(phys: u64) {
+    user::sync_code(DirectMap::virt(phys), FRAME_SIZE);
+    super::frames::keep(phys);
 }
 
 /// Publishes the files of `fs` (design D21 of `add-cell-hierarchy`): makes
@@ -82,16 +95,17 @@ pub(super) fn publish_files(fs: &mut Fs) -> Vec<rhizo_fs::Page> {
             let Ok(page) = fs.page(ino, index) else {
                 continue;
             };
-            let published =
-                PAGES.with(|pages| pages.publish(&page, &mut DirectMap, &mut KeptFrames));
-            let Some((phys, fresh)) = published else {
-                continue; // a hole, or no memory
-            };
-            if fresh {
-                user::sync_code(DirectMap::virt(phys), FRAME_SIZE);
-                super::frames::keep(phys);
+            let published = PAGES.with(|pages| {
+                let published = pages.publish(&page, &mut DirectMap, &mut KeptFrames);
+                if let Some((phys, true)) = published {
+                    ready(phys);
+                }
+                published.is_some()
+            });
+            // Otherwise a hole, or no memory.
+            if published {
+                pinned.push(page);
             }
-            pinned.push(page);
         }
     }
     pinned
