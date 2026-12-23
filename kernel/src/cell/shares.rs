@@ -12,6 +12,9 @@ use rhizo_cap::{Error as TreeError, Node};
 use rhizo_sched::fair::{self, DEPTH, Flat, PERIOD_NS, Room, with_room};
 use rhizo_sched::{Sets, Share as _};
 
+/// The longest wait before shares left for lack of memory are computed.
+const RETRY_NS: u64 = 1_000_000_000;
+
 /// Whether node `n` takes from round robin what its weight gives it: a
 /// root (alone in its domain) of the default weight, without a cap.
 fn even(n: &Node) -> bool {
@@ -22,6 +25,16 @@ fn even(n: &Node) -> bool {
 /// [`even`], and without an exclusive CPU set.
 fn plain(n: &Node) -> bool {
     even(n) && n.cpus() == 0
+}
+
+/// Whether every node of `tree` is plain, or is once cell `id` is a root
+/// with its weight.
+pub(super) fn plain_as_root(tree: &rhizo_cap::Tree, id: u32) -> bool {
+    let alone = |n: &Node| n.children() == 0 && n.cpu_max() == u32::MAX;
+    tree.iter().all(|n| match n.id() == id {
+        true => alone(n) && n.weight() == WEIGHT_DEFAULT,
+        false => plain(n),
+    })
 }
 
 /// Whether a root placed with `spec` is plain (see [`plain`]).
@@ -58,6 +71,8 @@ pub(super) struct Joins {
     pub capped: usize,
     /// Whether they are all [`plain`]: the change alone keeps round robin.
     pub plain: bool,
+    /// Bytes set aside for the cell that asks, which it may use first.
+    pub own: u64,
 }
 
 /// Where a change of the tree puts cells.
@@ -76,6 +91,7 @@ impl Joins {
         to: To::New(0, 0),
         capped: 0,
         plain: true,
+        own: 0,
     };
 
     /// One cell enters as a plain root.
@@ -98,6 +114,11 @@ pub(super) struct Ready {
     fair: Option<Fair>,
 }
 
+/// Whether cells of `joins` join domain `d`.
+fn is_joined(joins: Joins, d: u32) -> bool {
+    matches!(joins.to, To::Domain(to, _) if to == d)
+}
+
 /// The cells `room` is for in each domain of `tree`, `joins` made.
 fn members(
     tree: &rhizo_cap::Tree,
@@ -111,13 +132,22 @@ fn members(
     (tree.domains().map(of), new)
 }
 
-/// Takes the room `walk` asks for: first measured, and refused if cells may
-/// not take that much, so the kernel keeps its reserve.
-fn take_room(mut walk: impl FnMut(&mut Room)) -> Result<(), TreeError> {
+/// Whether `bytes` may be taken: `own`, what is set aside for the cell that
+/// asks, first, and only the rest must be free for cells ([`may_take`] says
+/// the same of a cell's frames).
+fn may_use(own: &mut u64, bytes: u64) -> bool {
+    let part = bytes.min(*own);
+    *own -= part;
+    part == bytes || cells_may_take(bytes - part)
+}
+
+/// Takes the room `walk` asks for: first measured, and refused if the cell
+/// that asks may not take that much, so the kernel keeps its reserve.
+fn take_room(own: &mut u64, mut walk: impl FnMut(&mut Room)) -> Result<(), TreeError> {
     let mut room = Room::default();
     walk(&mut room);
     if room.bytes > 0 {
-        if !cells_may_take(room.bytes as u64) {
+        if !may_use(own, room.bytes as u64) {
             return Err(TreeError::NoMemory);
         }
         room.take = true;
@@ -139,10 +169,10 @@ impl Host {
     /// a cell in between may settle another's end, which shares the CPUs
     /// again and may use this room for the cells it promotes.
     #[inline(always)]
-    pub(super) fn ready(&mut self, joins: Joins) -> Result<Option<Ready>, TreeError> {
-        let enter = joins.enter;
-        if enter > 0 && !self.locked(|s| s.sched.has_room(s.sched.len() + s.running + enter)) {
-            self.queue_room(enter)?;
+    pub(super) fn ready(&mut self, mut joins: Joins) -> Result<Option<Box<Ready>>, TreeError> {
+        match self.room_left.checked_sub(joins.enter) {
+            Some(left) => self.room_left = left,
+            None => self.queue_room(joins.enter, &mut joins.own)?,
         }
         if !self.by_weight && joins.plain {
             return Ok(None);
@@ -151,32 +181,45 @@ impl Host {
     }
 
     /// Room for `more` live cells in every CPU's queue and among the
-    /// sleepers, so that queueing one never needs memory.
+    /// sleepers, so that queueing one never needs memory. The tables grow
+    /// one at a time, the lock let go in between.
     #[cold]
     #[inline(never)]
-    fn queue_room(&mut self, more: usize) -> Result<(), TreeError> {
-        take_room(|room| {
-            self.locked(|s| {
-                let n = s.sched.len() + s.running + more;
-                s.sched.room(room, n);
-            });
-        })
+    fn queue_room(&mut self, more: usize, own: &mut u64) -> Result<(), TreeError> {
+        let live = |s: &mut Shared| s.sched.len() + s.running + more;
+        let mut n = self.locked(|s| live(s));
+        if n > self.locked(|s| s.sched.room_for()) {
+            take_room(own, |room| {
+                let mut table = 0;
+                while self.locked(|s| s.sched.room(room, table, n)) {
+                    table += 1;
+                }
+            })?;
+        }
+        // Cells only end meanwhile: this many more may enter.
+        (n, self.room_left) = self.locked(|s| (live(s), s.sched.room_for()));
+        self.room_left = self.room_left.saturating_sub(n);
+        Ok(())
     }
 
     #[cold]
     #[inline(never)]
-    fn ready_shares(&mut self, joins: Joins) -> Result<Ready, TreeError> {
+    fn ready_shares(&mut self, joins: Joins) -> Result<Box<Ready>, TreeError> {
+        let own = &mut { joins.own };
         let tree = self.tree.get();
         let n = tree.len() + joins.enter;
-        let caps = tree.iter().filter(|n| n.cpu_max() != u32::MAX).count() + joins.capped;
+        let (mut caps, mut sets) = (joins.capped, !joins.plain);
+        for n in tree.iter() {
+            caps += usize::from(n.cpu_max() != u32::MAX);
+            sets |= n.cpus() != 0;
+        }
         let above = caps.min(DEPTH);
-        let sets = !joins.plain || tree.iter().any(|n| n.cpus() != 0);
         let (sets, lists) = (if sets { n } else { 0 }, if caps > 0 { n } else { 0 });
         let each = Flat::NODE + size_of::<Shares>();
         let bytes = n * each
             + sets * size_of::<(u32, u64)>()
             + lists * (size_of::<Vec<u32>>() + above * size_of::<u32>());
-        if !cells_may_take(bytes as u64) {
+        if !may_use(own, bytes as u64) {
             return Err(TreeError::NoMemory);
         }
         let list = |lists: &mut Vec<Vec<u32>>| with_room(above).map(|l| lists.push(l));
@@ -193,6 +236,9 @@ impl Host {
         };
         let mut ready = taken().ok_or(TreeError::NoMemory)?;
         let (domains, new) = members(tree, joins);
+        // The scheduler has room for the domains it knows, but for the one
+        // cells join; an end may have made others.
+        let every = self.late.is_some() || joins.enter == 0 && joins.plain;
         // A cell resumed enters under a new key before its old one goes.
         let more = match joins.to {
             To::Domain(_, n) => joins.enter.max(n),
@@ -201,10 +247,12 @@ impl Host {
         // Shared beside the tree: other CPUs run cells meanwhile.
         let (shared, others) = (&mut self.shared, self.others);
         let mut fair = None;
-        take_room(|room| {
+        take_room(own, |room| {
             let mut take = |f: &mut Fair| {
                 let cells = f.len().max(tree.len()) + more;
-                f.room(room, (cells, caps), domains.clone(), new);
+                let every = every || f.len() == 0;
+                let to = |&(d, _): &(u32, usize)| every || is_joined(joins, d);
+                f.room(room, (cells, caps), domains.clone().filter(to), new);
             };
             let known = |s: &mut Shared, take: &mut dyn FnMut(&mut Fair)| {
                 s.sched.shares().as_mut().map(take).is_some()
@@ -218,7 +266,7 @@ impl Host {
             }
         })?;
         ready.fair = fair;
-        Ok(ready)
+        Ok(Box::new(ready))
     }
 
     /// Cells left the tree, which nothing can refuse: the shares again if
@@ -252,14 +300,16 @@ impl Host {
                     true => self.shared.with(forget),
                     false => forget(self.shared.get_mut()),
                 }
-                self.late = Some(now_ns().saturating_add(PERIOD_NS));
+                let wait = self.late.map_or(PERIOD_NS, |(_, w)| (2 * w).min(RETRY_NS));
+                self.late = Some((now_ns().saturating_add(wait), wait));
             }
         }
     }
 
-    /// Computes the shares an end left as they were for lack of memory, at
-    /// most once per [`PERIOD_NS`]: the boot CPU looks as it runs, and
-    /// wakes for it when idle.
+    /// Computes the shares an end left as they were for lack of memory.
+    /// Every other end tries too, but cells also free memory the host does
+    /// not see: the boot CPU looks as it runs, and wakes for it when idle,
+    /// less and less often down to once per [`RETRY_NS`].
     #[inline(always)]
     pub(super) fn reshare_late(&mut self) {
         if self.late.is_some() {
@@ -270,7 +320,7 @@ impl Host {
     #[cold]
     #[inline(never)]
     fn reshare_due(&mut self) {
-        if self.late.is_some_and(|at| at <= now_ns()) {
+        if self.late.is_some_and(|(at, _)| at <= now_ns()) {
             self.reshare_without();
         }
     }
@@ -299,7 +349,7 @@ impl Host {
     /// domain, flattened share and capped ancestors, each domain's weight
     /// and each cap. Time used so far stays counted.
     #[inline(always)]
-    pub(super) fn reshare(&mut self, ready: Option<Ready>) {
+    pub(super) fn reshare(&mut self, ready: Option<Box<Ready>>) {
         if let Some(ready) = ready {
             self.reshare_in(ready);
         }
@@ -307,7 +357,7 @@ impl Host {
 
     #[cold]
     #[inline(never)]
-    fn reshare_in(&mut self, ready: Ready) {
+    fn reshare_in(&mut self, ready: Box<Ready>) {
         if self.tree.get().iter().all(plain) {
             return self.share_evenly();
         }
@@ -317,7 +367,7 @@ impl Host {
             mut lists,
             sets,
             fair,
-        } = ready;
+        } = *ready;
         (self.by_weight, self.late) = (true, None);
         let sets = self.sets(sets);
         self.locked(|s| {
@@ -399,6 +449,12 @@ impl Host {
     pub fn charged_ns(&mut self, id: u32) -> Option<u64> {
         let domain = self.domain(id)?;
         self.locked(|s| s.sched.shares().as_ref()?.domain_charged_ns(domain))
+    }
+
+    /// Whether an end left the shares for later (in-kernel tests).
+    #[cfg(feature = "ktest")]
+    pub fn shares_late(&self) -> bool {
+        self.late.is_some()
     }
 
     /// The longest slice charged since cells share by weight (in-kernel

@@ -41,9 +41,15 @@ pub trait Engine: Send {
     /// Appends `tokens` to a session's context; the device time it took,
     /// in microseconds.
     fn append(&mut self, session: u32, tokens: &[u32]) -> Result<u64, Failure>;
-    /// Generates after the context, and appends what it generated; the
-    /// tokens and the device time.
-    fn generate(&mut self, session: u32, params: Params) -> Result<(Vec<u32>, u64), Failure>;
+    /// A turn: appends `tokens` to the context, generates after them and
+    /// appends what it generated; the generated tokens and the device time.
+    /// One that fails leaves the context as it was.
+    fn generate(
+        &mut self,
+        session: u32,
+        tokens: &[u32],
+        params: Params,
+    ) -> Result<(Vec<u32>, u64), Failure>;
     /// Ends a session.
     fn close(&mut self, session: u32) -> Result<(), Failure>;
     /// Forks a session (design D6): a new session with the same context,
@@ -117,9 +123,14 @@ impl Engine for Fake {
         self.0.append(session, tokens).map_err(failure)?;
         Ok(tokens.len() as u64)
     }
-    fn generate(&mut self, session: u32, params: Params) -> Result<(Vec<u32>, u64), Failure> {
-        let tokens = self.0.generate(session, params.max).map_err(failure)?;
-        Ok((tokens, u64::from(params.max)))
+    fn generate(
+        &mut self,
+        session: u32,
+        tokens: &[u32],
+        params: Params,
+    ) -> Result<(Vec<u32>, u64), Failure> {
+        let out = self.0.turn(session, tokens, params.max).map_err(failure)?;
+        Ok((out, tokens.len() as u64 + u64::from(params.max)))
     }
     fn close(&mut self, session: u32) -> Result<(), Failure> {
         self.0.close(session).map_err(failure)
@@ -184,8 +195,13 @@ impl Engine for Box<dyn Engine> {
     fn append(&mut self, session: u32, tokens: &[u32]) -> Result<u64, Failure> {
         (**self).append(session, tokens)
     }
-    fn generate(&mut self, session: u32, params: Params) -> Result<(Vec<u32>, u64), Failure> {
-        (**self).generate(session, params)
+    fn generate(
+        &mut self,
+        session: u32,
+        tokens: &[u32],
+        params: Params,
+    ) -> Result<(Vec<u32>, u64), Failure> {
+        (**self).generate(session, tokens, params)
     }
     fn close(&mut self, session: u32) -> Result<(), Failure> {
         (**self).close(session)
@@ -336,14 +352,14 @@ impl<E: Engine> Broker<E> {
                 self.grow(id, tokens.len());
                 (Vec::new(), time)
             }
-            Request::Generate { params, .. } => {
-                room(u64::from(params.max))?;
-                let (tokens, time) = engine.generate(held.inner, params).map_err(on)?;
-                self.grow(id, tokens.len());
+            Request::Generate { tokens, params, .. } => {
+                room(tokens.len() as u64 + u64::from(params.max))?;
+                let (out, time) = engine.generate(held.inner, &tokens, params).map_err(on)?;
+                self.grow(id, tokens.len() + out.len());
                 let done = Reply::Tokens {
                     session: id,
                     done: true,
-                    tokens,
+                    tokens: out,
                 };
                 (vec![done], time)
             }
@@ -438,9 +454,9 @@ fn run_listener<E: Engine + 'static>(listener: &TcpListener, broker: &Arc<Mutex<
 /// ends it.
 fn connection<E: Engine>(mut stream: TcpStream, broker: &Mutex<Broker<E>>) -> Result<(), String> {
     // Each request's replies go out at once: with Nagle's algorithm, the
-    // replies to a turn's second request (its `Generate`, after its
-    // `Append`) waited for the peer's delayed acknowledgement of the
-    // first, 40 ms (`accel.token_rtt_us`, task 1.6 of `add-accelerators`).
+    // replies to a request sent right after another waited for the peer's
+    // delayed acknowledgement of the first's, 40 ms (`accel.token_rtt_us`,
+    // task 1.6 of `add-accelerators`).
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
     let (mut buf, mut chunk) = (Vec::new(), vec![0; 64 << 10]);
     loop {

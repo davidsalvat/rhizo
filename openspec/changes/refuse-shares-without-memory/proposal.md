@@ -19,8 +19,8 @@ child. The run queues and the list of sleepers grew the same way.
   sleepers is part of that: queueing a cell never needs memory.
 - A cell's end cannot be refused. Without memory the cells that stay keep
   their shares, a promoted cell its part of the domain it left and every
-  CPU cap above it, and the kernel tries again every 100 ms, also while
-  idle.
+  CPU cap above it, and the kernel tries again at every end and
+  after 100 ms, then less often down to once a second, until it has done it.
 
 ## Impact
 

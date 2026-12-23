@@ -23,6 +23,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(idle_cpus_outside_a_set_wait, 25),
     ktest_case!(deadlines_in_a_set_are_met, 25),
     ktest_case!(reparented_root_takes_its_set, 25),
+    ktest_case!(a_set_given_while_suspended_holds, 25),
     ktest_case!(cells_kept_stay_within_the_cap, 25),
     ktest_case!(promoted_copies_weigh_no_more, 25),
     ktest_case!(stopped_cells_keep_their_part_of_a_cap),
@@ -302,7 +303,8 @@ fn an_ended_cell_is_charged() {
 /// Whichever way each ends, what it used does not come back to the cell
 /// with its reservation; what it did not use does.
 fn cpu_time_children_used_is_spent() {
-    // Far apart: a host that stalls within a slice adds to what a cell used.
+    // Far apart: a cell that spins alone overruns by up to its slice of two
+    // ticks, 20 ms, and by whatever its host stalls.
     const SPIN: u64 = 20_000_000;
     const LIMIT: u64 = 400_000_000;
     let mut host = Host::new();
@@ -379,7 +381,8 @@ fn spin_for(host: &mut Host, id: u32, ns: u64) -> u64 {
 /// as a template, and a copy of a template's snapshot, whose cell used half
 /// of its own: each counts from its place, and the parent pays for that.
 fn cpu_time_used_elsewhere_is_not_the_parents() {
-    // Far apart: a host that stalls within a slice adds to what a cell used.
+    // Far apart: a cell that spins alone overruns by up to its slice of two
+    // ticks, 20 ms, and by whatever its host stalls.
     const SPIN: u64 = 20_000_000;
     const LIMIT: u64 = 400_000_000;
     let mut host = Host::new();
@@ -661,6 +664,32 @@ fn reparented_root_takes_its_set() {
     assert!(host.tree().is_empty());
 }
 
+/// Spec `cell-hierarchy`, "Limits changed while suspended": a suspended
+/// cell given an exclusive CPU set runs only there once resumed. Needs a
+/// third CPU.
+fn a_set_given_while_suspended_holds() {
+    let cpus = crate::smp::count();
+    if cpus < 3 {
+        return;
+    }
+    let mut host = Host::new();
+    let root = spawn(&mut host, "idle", &[]);
+    parent(&mut host, root, 1);
+    let cell = spinner_under(&mut host, root, child(4, 1 << 55, 0, u32::MAX));
+    let snapshot = host.suspend(cell).expect("suspended");
+    let set = 1 << (cpus - 1);
+    host.reparent_on(cell, HOST, set, Actor::Host)
+        .expect("a root with its set");
+    let back = host
+        .resume(snapshot, Resume::Eager, false, false)
+        .expect("resumed");
+    host.run_until(now_ns() + 200_000_000, |_| false);
+    assert!(host.kill(back));
+    let on = u64::from(host.finished(back).expect("ended").cpus);
+    assert_eq!(on, set, "the CPUs it ran on");
+    assert!(host.kill(root));
+}
+
 /// A run ends only once no cell can ever run again: a cell alone in the
 /// host, on a CPU of its own, sleeps, and whichever CPU finds it due, the
 /// run waits until it ends. The boot CPU stepping alone, which may not run
@@ -875,11 +904,24 @@ fn stopped_cells_keep_their_part_of_a_cap() {
 /// Every frame cells may take, taken, until [`Full::free`].
 struct Full(u64);
 
+/// Frames left free where the kernel's reserve is used up too: 1 MiB.
+const FEW: usize = 256;
+
 impl Full {
-    fn new() -> Self {
+    /// With `reserve`, the kernel keeps its reserve; without, all but
+    /// [`FEW`] frames are taken, as other tables of the kernel would.
+    fn new(reserve: bool) -> Self {
         // The frames are listed in themselves: the heap stays as it is.
         let mut taken = u64::MAX;
         while let Some(frame) = memory::alloc_for_cell(1) {
+            DirectMap.write_u64(frame, taken);
+            taken = frame;
+        }
+        while !reserve
+            && let Some(frame) =
+                memory::with_frames(|f| (f.free_frames() > FEW).then(|| f.alloc()).flatten())
+                    .flatten()
+        {
             DirectMap.write_u64(frame, taken);
             taken = frame;
         }
@@ -898,8 +940,18 @@ impl Full {
 /// Spec `scheduling`, "A move and a promotion without memory" and "A parent
 /// ends without memory".
 fn shares_without_memory_are_refused() {
+    moves_beside_a_full_machine(false);
+    moves_beside_a_full_machine(true);
+    a_parent_ends_beside_a_full_machine();
+}
+
+/// Plain roots in the tree beside a test's cells.
+const CROWD: u32 = 10_000;
+
+/// A cell moves and promotes its children with no memory free: refused,
+/// unless it `has` memory of its limit left, which is set aside for it.
+fn moves_beside_a_full_machine(has: bool) {
     use rhizo_control::cell::kernel;
-    const CROWD: u32 = 20_000;
     let mut host = Host::new();
     let mut files = rhizo_fs::Fs::new();
     files
@@ -932,18 +984,37 @@ fn shares_without_memory_are_refused() {
         core::str::from_utf8(out).is_ok_and(|o| o.contains(what))
     };
     host.run(|h| said(h, "\nnarrow "));
+    if !has {
+        let own = host.tree().own(asker).expect("live").memory;
+        let given = Quota {
+            memory: budget.memory - own,
+            ..budget
+        };
+        assert!(host.set_limits(asker, given, 5), "nothing left of its own");
+    }
     host.crowd(CROWD);
-    let full = Full::new();
+    let full = Full::new(has);
     host.run(|h| said(h, "\ngone "));
     full.free();
-    assert!(said(&mut host, "\nreparent 12\n"), "a move is refused");
-    assert!(said(&mut host, "\npromote 12\n"), "so is a promotion");
+    let (moved, promoted) = match has {
+        true => ("\nreparent 0\n", "\npromote 0\n"),
+        false => ("\nreparent 12\n", "\npromote 12\n"),
+    };
+    assert!(said(&mut host, moved), "a move, with memory left: {has}");
+    assert!(said(&mut host, promoted), "a promotion, the same: {has}");
     host.kill_tree(asker, Actor::Host).expect("ended");
     host.crowd(0);
     assert!(host.drop_template(template));
+    // The child it promoted, if any, stays.
+    let left: Vec<u32> = host.tree().iter().map(|n| n.id()).collect();
+    assert_eq!(left.len(), usize::from(has));
+    assert!(left.into_iter().all(|id| host.kill(id)));
+}
 
-    // The end of a parent, which nothing can refuse, while another family
-    // keeps the weights in use.
+/// The end of a parent, which nothing can refuse, while another family
+/// keeps the weights in use.
+fn a_parent_ends_beside_a_full_machine() {
+    let mut host = Host::new();
     let family = spawn(&mut host, "spin", &[]);
     parent(&mut host, family, 1);
     spinner_under(&mut host, family, child(8, 1 << 60, 0, u32::MAX));
@@ -957,10 +1028,11 @@ fn shares_without_memory_are_refused() {
     let kept = spinner_under(&mut host, root, kept);
     assert!(host.shares_by_weight());
     host.crowd(CROWD);
-    let full = Full::new();
+    let full = Full::new(false);
     assert!(host.kill(root));
     assert!(host.tree().get(kept).is_some_and(|n| n.is_root()));
     assert_eq!(host.charged_ns(kept), None, "still in its old domain");
+    assert!(host.shares_late(), "left for later");
     full.free();
     let end = now_ns() + 10_000_000_000;
     host.run(|h| h.charged_ns(kept).is_some_and(|ns| ns > 0) || now_ns() > end);
@@ -968,6 +1040,7 @@ fn shares_without_memory_are_refused() {
         host.charged_ns(kept).is_some_and(|ns| ns > 0),
         "in its own domain once there is memory"
     );
+    assert!(!host.shares_late(), "nothing to wake for any more");
     assert!(host.kill(kept));
     host.kill_tree(family, Actor::Host).expect("ended");
     host.crowd(0);

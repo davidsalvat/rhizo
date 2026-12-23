@@ -128,6 +128,7 @@ impl Host {
             to: To::Domain(domain, 1),
             capped: usize::from(spec.cpu_max != u32::MAX),
             plain: true,
+            own: self.left(parent, used),
         })?;
         self.tree_mut(|t| match module {
             true => t.add_module(id, parent, spec, by),
@@ -212,9 +213,11 @@ impl Host {
             },
             capped: usize::from(n.cpu_max() != u32::MAX) * count,
             plain: true,
+            own: 0,
         };
         let used = self.usage(parent);
-        let Ok(ready) = self.ready(joins) else {
+        let own = self.left(parent, used);
+        let Ok(ready) = self.ready(Joins { own, ..joins }) else {
             return false;
         };
         let entered = self
@@ -282,11 +285,10 @@ impl Host {
             .filter(|n| n.is_root())
             .map_or(Limits::ZERO, |n| n.limits().reservation());
         // What its meter, or its suspension, sets aside now, and will.
-        let aside = self.held_aside.iter().find(|&&(c, _)| c == id);
-        let (used, limit) = match aside {
-            Some(&(_, frames)) => {
-                let limit = self.tree.get().get(id).map_or(0, |n| n.limits().memory) / FRAME_SIZE;
-                (limit.saturating_sub(frames), limit)
+        let (used, limit) = match self.held_by(id) {
+            Some(used) => {
+                let meter = self.held_aside.iter().find(|h| h.0 == id);
+                (used, meter.map_or(u64::MAX, |(_, m)| m.limit()))
             }
             None => self
                 .with_live(id, |live| (live.frames.used(), live.frames.limit()))
@@ -368,22 +370,26 @@ impl Host {
     /// quotas the host left it, no CPU set. Either way it is a copy and takes a new number (design
     /// D22), never the one the snapshot holds (1, its likeliest, when a
     /// version-10 file holds none). Its threads keep their identifiers.
-    /// `at` is the snapshot's place in `suspended`, if it is there.
-    /// `false` if the tree has no room.
+    /// `false` if the tree has no room. `back`: the host holds it suspended,
+    /// its record the last of [`suspended`](Host::suspended).
     pub(super) fn enter_restored(
         &mut self,
         cell: &mut Cell,
         snapshot: &Snapshot,
-        at: Option<usize>,
+        back: bool,
     ) -> bool {
         let origin = snapshot.origin();
         // A cell with a memory limit has it in its quota.
         let limited = cell.quota.memory != u64::MAX;
         let id = cell.id;
-        let waiting = at.and_then(|_| self.tree.get().get(origin));
+        let waiting = match back {
+            true => self.tree.get().get(origin),
+            false => None,
+        };
         let joins = waiting.map(|n| Joins {
             enter: 1,
             to: To::Domain(n.domain(), 1),
+            own: self.aside(origin) * FRAME_SIZE,
             ..Joins::ROOT
         });
         let ready = match joins.map(|j| self.ready(j)) {
@@ -391,7 +397,7 @@ impl Host {
             Some(Ok(ready)) => ready,
             None => None,
         };
-        if let Some(at) = at
+        if back
             && let Some(n) = self.tree_mut(|t| {
                 let n = t.rekey(origin, id).map(|n| (n.pid(), n.domain()));
                 if n.is_some() {
@@ -401,7 +407,10 @@ impl Host {
             })
         {
             (cell.pid, cell.domain) = n;
-            self.unsuspend(at);
+            if self.suspended.last().is_some_and(|s| s.resized) {
+                let q = &mut cell.quota;
+                (q.memory, q.cpu_ns, q.sockets) = self.own_quota(id);
+            }
             self.reshare(ready);
             return true;
         }
@@ -457,35 +466,43 @@ impl Host {
         true
     }
 
-    /// Takes suspended cell `suspended[at]` off the list (resumed or gone);
-    /// returns the CPU time it had used. The frames set aside for it stay
-    /// so until [`release_aside`](Self::release_aside).
-    fn unsuspend(&mut self, at: usize) -> u64 {
-        let id = self.suspended.swap_remove(at);
-        let used = self.held_cpu.iter().position(|&(c, _)| c == id);
-        used.map_or(0, |i| self.held_cpu.swap_remove(i).1)
+    /// The memory, CPU time and sockets cell `id` may use itself.
+    #[cold]
+    #[inline(never)]
+    fn own_quota(&self, id: u32) -> (u64, u64, u32) {
+        let own = self.tree.get().own(id).unwrap_or(Limits::ZERO);
+        (own.memory, own.cpu_ns, own.sockets)
     }
 
     /// The frames set aside for cell `id` while it was suspended.
     pub(super) fn aside(&self, id: u32) -> u64 {
-        let of = self.held_aside.iter().find(|&&(c, _)| c == id);
-        of.map_or(0, |&(_, frames)| frames)
+        let of = self.held_aside.iter().find(|h| h.0 == id);
+        of.map_or(0, |(_, m)| m.limit().saturating_sub(m.used()))
     }
 
-    /// Cell `id`, no longer suspended, needs nothing set aside: its meter
-    /// does it, or it is gone.
-    pub(super) fn release_aside(&mut self, id: u32) {
-        if let Some(i) = self.held_aside.iter().position(|&(c, _)| c == id) {
-            memory::RESERVE.release(self.held_aside.swap_remove(i).1);
-        }
+    /// The frames counted for suspended cell `id`.
+    fn held_by(&self, id: u32) -> Option<u64> {
+        self.suspended.iter().find(|s| s.id == id).map(|s| s.frames)
     }
 
-    /// Cell `id`, which used `cpu_ns` of CPU time, waits suspended.
-    fn wait_suspended(&mut self, id: u32, cpu_ns: u64) {
-        self.suspended.push(id);
-        if cpu_ns > 0 {
-            self.held_cpu.push((id, cpu_ns));
-        }
+    /// Whether cell `id` waits suspended.
+    #[inline]
+    pub(super) fn is_suspended(&self, id: u32) -> bool {
+        self.suspended.iter().any(|s| s.id == id)
+    }
+
+    /// The cell `suspended[at]` is gone. Returns the CPU time it had used.
+    fn drop_waiting(&mut self, at: usize) -> u64 {
+        let Suspended { id, cpu_ns, .. } = self.suspended.swap_remove(at);
+        self.drop_aside(id);
+        cpu_ns
+    }
+
+    /// Nothing is set aside for cell `id` as a suspended one any more.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn drop_aside(&mut self, id: u32) {
+        self.held_aside.retain(|h| h.0 != id);
     }
 
     /// Takes `cell`, just entered by [`enter_restored`] from a snapshot of
@@ -496,19 +513,17 @@ impl Host {
     pub(super) fn leave_restored(&mut self, cell: &Cell, origin: u32) {
         if cell.domain == cell.id || self.tree.get().get(origin).is_some() {
             let _ = self.tree_mut(|t| t.end(cell.id, 0, &mut fresh_domain)); // a new root or a copy
-        } else if self.tree_mut(|t| {
-            let back = t.rekey(cell.id, origin).is_some();
-            if back {
-                signals::retarget(cell.id, origin);
-            }
-            back
-        }) {
-            self.wait_suspended(origin, cell.cpu_ns);
+        } else {
+            self.tree_mut(|t| {
+                if t.rekey(cell.id, origin).is_some() {
+                    signals::retarget(cell.id, origin);
+                }
+            });
         }
     }
 
     /// What cell `id` uses itself, as limits: its frames, CPU time and
-    /// sockets while it is live, nothing otherwise.
+    /// sockets while it is live or suspended, nothing otherwise.
     fn usage(&mut self, id: u32) -> Limits {
         if id == rhizo_cap::HOST {
             return Limits::ZERO; // not a cell (and 0 is no cell's identifier)
@@ -516,10 +531,27 @@ impl Host {
         self.with_live(id, |live| Limits {
             memory: live.frames.used() * FRAME_SIZE,
             cpu_ns: live.cell.cpu_ns,
-            sockets: live.fs.sockets().count() as u32,
+            sockets: live.fs.sockets_held(),
             cells: 0,
         })
-        .unwrap_or(Limits::ZERO)
+        .unwrap_or_else(|| {
+            let held = self.suspended.iter().find(|s| s.id == id);
+            held.map_or(Limits::ZERO, |s| Limits {
+                memory: s.frames * FRAME_SIZE,
+                cpu_ns: s.cpu_ns,
+                sockets: s.sockets,
+                cells: 0,
+            })
+        })
+    }
+
+    /// What cell `id`, using `used`, may still use of its memory limit,
+    /// which is set aside for it; 0 without one.
+    fn left(&self, id: u32, used: Limits) -> u64 {
+        match self.tree.get().own(id) {
+            Some(own) if own.memory != u64::MAX => own.memory.saturating_sub(used.memory),
+            _ => 0,
+        }
     }
 
     /// Whether a snapshot of `bytes` may wait for `parent` beside those
@@ -545,9 +577,7 @@ impl Host {
     /// [`settle`]: Self::settle
     pub(super) fn ended(&mut self, id: u32, ending: Ending, cpu_ns: u64) {
         self.cell_left(id, ending);
-        if ending == Ending::Suspended {
-            self.wait_suspended(id, cpu_ns);
-        } else {
+        if ending != Ending::Suspended {
             self.ends.push((id, cpu_ns));
         }
     }
@@ -560,7 +590,7 @@ impl Host {
     )]
     pub fn drop_snapshot(&mut self, snapshot: &Snapshot) {
         let origin = snapshot.origin();
-        if let Some(at) = self.suspended.iter().position(|&s| s == origin) {
+        if let Some(at) = self.suspended.iter().position(|s| s.id == origin) {
             self.end_suspended(at);
             self.settle();
         }
@@ -571,9 +601,8 @@ impl Host {
     /// [`Ended::gone`](rhizo_cap::Ended)), and its node ends at the
     /// next [`settle`](Self::settle).
     fn end_suspended(&mut self, at: usize) {
-        let id = self.suspended[at];
-        let used = self.unsuspend(at);
-        self.release_aside(id);
+        let id = self.suspended[at].id;
+        let used = self.drop_waiting(at);
         self.forget_signals(id);
         self.cell_left(id, Ending::Killed);
         self.ends.push((id, used));
@@ -601,9 +630,8 @@ impl Host {
             for &gone in &ended.gone {
                 forget_network(gone);
                 self.cell_left(gone, Ending::Killed);
-                if let Some(at) = self.suspended.iter().position(|&s| s == gone) {
-                    used += self.unsuspend(at);
-                    self.release_aside(gone);
+                if let Some(at) = self.suspended.iter().position(|s| s.id == gone) {
+                    used += self.drop_waiting(at);
                     self.forget_signals(gone);
                     self.finished.push(Finished {
                         id: gone,
@@ -682,7 +710,8 @@ impl Host {
 
     /// Gives cell `id` (live or a template) what its node says: its number,
     /// domain, and as its quotas what it may use itself (its limits less its
-    /// children's reservations).
+    /// children's reservations). A suspended one gets them at its resume;
+    /// what is set aside for it follows now.
     fn sync(&mut self, id: u32) {
         let (Some(n), Some(own)) = (self.tree.get().get(id), self.tree.get().own(id)) else {
             return;
@@ -695,6 +724,18 @@ impl Host {
         };
         if let Some((cell, ..)) = self.templates.iter_mut().find(|(c, ..)| c.id == id) {
             apply(cell);
+            return;
+        }
+        if let Some(s) = self.suspended.iter_mut().find(|s| s.id == id) {
+            s.resized = true;
+            let (used, limit) = (s.frames, own.memory / FRAME_SIZE);
+            match self.held_aside.iter().find(|h| h.0 == id) {
+                Some((_, meter)) => meter.set_limit(limit),
+                None if limit < Quota::NONE.frames() => {
+                    self.held_aside.push((id, Meter::new(used, limit)));
+                }
+                None => {}
+            }
             return;
         }
         self.with_live(id, |live| {
@@ -871,6 +912,7 @@ impl Host {
             },
             capped: usize::from(spec.cpu_max != u32::MAX),
             plain,
+            own: self.left(parent, used),
         })?;
         self.tree_mut(|t| t.end(id, 0, &mut fresh_domain))?; // a leaf: allocates nothing
         let placed = if parent == HOST {
@@ -1068,6 +1110,12 @@ impl Host {
             self.unshare_subtree(id)?;
         }
         let moved = self.tree.get().subtree(id)?.len();
+        // The memory of the cell that asks; for the host, of the one moved.
+        let whose = match by {
+            Actor::Cell(cell) => cell,
+            Actor::Host => id,
+        };
+        let holds = self.usage(whose);
         let ready = self.ready(Joins {
             enter: 0,
             to: match self.tree.get().domain(to) {
@@ -1075,7 +1123,12 @@ impl Host {
                 None => To::New(1, moved),
             },
             capped: 0,
-            plain: false,
+            // A cell without children promoted with its weight whole.
+            plain: to == HOST
+                && cpus == 0
+                && !change.splits_weight()
+                && super::shares::plain_as_root(self.tree.get(), id),
+            own: self.left(whose, holds),
         })?;
         // What changed is listed already: nothing to allocate for it.
         let sub = self.tree_mut(|t| t.make(change));
@@ -1167,7 +1220,7 @@ impl Host {
     /// Ends cell `id` alone, wherever it is (its children are ended first
     /// by [`kill_tree`](Self::kill_tree)).
     fn end_node(&mut self, id: u32) {
-        if let Some(at) = self.suspended.iter().position(|&s| s == id) {
+        if let Some(at) = self.suspended.iter().position(|s| s.id == id) {
             self.end_suspended(at);
             self.finished.push(Finished {
                 id,

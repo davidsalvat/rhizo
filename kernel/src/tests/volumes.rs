@@ -709,16 +709,15 @@ fn volume_copies_only_read() {
     }
     detached(&mut host, before);
 
-    let writer = spawn(&mut host, "volume", &[b"rounds", b"200"]);
+    let writer = spawn(&mut host, "volume", &[b"rounds"]);
     grant(&mut host, b"small", writer, true).expect("granted");
     run_until(&mut host, |h| h.output(writer) == Some(b"going\n"));
     let mut copies = Vec::new();
     for i in 0..20 {
         host.run_until(crate::cell::now_ns() + i * 23_000, |_| false);
-        if host.finished(writer).is_none() {
-            copies.extend(host.fork(writer, 1).expect("forked"));
-        }
+        copies.extend(host.fork(writer, 1).expect("forked"));
     }
+    assert!(host.write_file(writer, b"/go", b""));
     run_until(&mut host, |h| {
         let mut all = copies.iter().chain([&writer]);
         all.all(|&c| h.finished(c).is_some())

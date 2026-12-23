@@ -439,6 +439,11 @@ struct Move {
 }
 
 impl Change {
+    /// Whether the cell it promotes takes a part of its root's CPU weight.
+    pub fn splits_weight(&self) -> bool {
+        self.moved.as_ref().is_some_and(|m| m.split.is_some())
+    }
+
     /// A change of cell `id` that changes nothing.
     fn none(id: u32) -> Self {
         Self {

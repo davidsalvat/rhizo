@@ -1388,17 +1388,21 @@ mod fair_shares {
                 take,
                 ..Room::default()
             };
-            s.room(&mut room, 100);
+            for table in 0.. {
+                if !s.room(&mut room, table, 100) {
+                    break;
+                }
+            }
             let known = [(0, 40), (1, 1)].into_iter();
             s.shares().room(&mut room, (100, 3), known, (2, 30));
             assert!(!room.short);
             room.bytes
         };
         let bytes = walk(&mut s, false);
-        assert!(bytes > 0 && !s.has_room(100), "measured, not taken");
+        assert!(bytes > 0 && s.room_for() < 100, "measured, not taken");
         assert_eq!(walk(&mut s, false), bytes);
         walk(&mut s, true);
-        assert!(s.has_room(100));
+        assert!(s.room_for() >= 100);
         assert_eq!(walk(&mut s, false), 0, "nothing more to take");
     }
 

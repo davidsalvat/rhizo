@@ -30,8 +30,9 @@ SHALL run again once it has ended.
 - **THEN** the reply lists every other cell as suspended, and that cell runs again once the suspend has ended
 
 ### Requirement: Subtree operations that meet
-A kill or suspend of a subtree SHALL mark it at once and SHALL wait for
-those already in progress inside it before it goes on; they finish
+A kill or suspend of a subtree SHALL refuse growth inside it at once
+and SHALL wait for those already in progress inside it before it stops
+its cells; they finish
 with their usual reply. Inside a subtree being suspended, a kill SHALL
 proceed and the suspend SHALL wait for it; the cells it ended SHALL NOT
 be in the suspend's reply. Any other kill or suspend inside a subtree

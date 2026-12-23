@@ -199,8 +199,6 @@ pub struct Scheduler<T, F = ()> {
     share: F,
     /// Which CPUs each entry may run on (design D17 there); `None`: all.
     sets: Option<Sets>,
-    /// How many entries the queues have [`room`](Self::room) for.
-    room_for: usize,
 }
 
 impl<T: Keyed> Scheduler<T> {
@@ -284,36 +282,38 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
 }
 
 impl<T: Keyed, F: Share> Scheduler<T, F> {
-    /// Whether there is [`room`](Self::room) for `n` entries already.
-    #[inline(always)]
-    pub fn has_room(&self, n: usize) -> bool {
-        n <= self.room_for
+    /// How many entries fit in any one CPU's queue, and asleep, without
+    /// more memory.
+    pub fn room_for(&self) -> usize {
+        let queues = self.queues.iter().map(VecDeque::capacity);
+        let least = queues.chain([self.sleeping.capacity(), self.hints.slots.len()]);
+        least.min().unwrap_or(0)
     }
 
-    /// Room for `n` entries in all, in any one CPU's queue or asleep.
-    pub fn room(&mut self, room: &mut fair::Room, n: usize) {
-        for queue in &mut self.queues {
+    /// Room for `n` entries in all in one of the scheduler's tables, by
+    /// number: any CPU's queue, or the sleepers' two. `false` past the last:
+    /// each may be long to copy, so a caller lets go of the lock in between.
+    pub fn room(&mut self, room: &mut fair::Room, table: usize, n: usize) -> bool {
+        if let Some(queue) = self.queues.get_mut(table) {
             room.deque(queue, n);
+            return true;
         }
-        room.deque(&mut self.sleeping, n);
-        if n > self.hints.slots.len() {
-            let mut slots = Vec::new();
-            room.vec(&mut slots, (2 * n).next_power_of_two());
-            if room.take && !room.short {
-                slots.resize(
-                    slots.capacity().min((2 * n).next_power_of_two()),
-                    Hint::default(),
-                );
-                self.hints.slots = slots;
-                self.number_again();
+        match table - self.queues.len() {
+            0 => room.deque(&mut self.sleeping, n),
+            1 if n > self.hints.slots.len() => {
+                let most = (2 * n).next_power_of_two();
+                let mut slots = Vec::new();
+                room.vec(&mut slots, most);
+                if room.take && !room.short {
+                    slots.resize(most, Hint::default());
+                    self.hints.slots = slots;
+                    self.number_again();
+                }
             }
+            1 => {}
+            _ => return false,
         }
-        if room.take && !room.short {
-            // The tables grow by doubling: what the least of them holds.
-            let queues = self.queues.iter().map(VecDeque::capacity);
-            let least = queues.chain([self.sleeping.capacity(), self.hints.slots.len()]);
-            self.room_for = least.min().unwrap_or(n);
-        }
+        true
     }
 
     fn with(cpus: usize) -> Self {
@@ -328,7 +328,6 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             deadlines: BTreeSet::new(),
             share: F::new(cpus),
             sets: None,
-            room_for: 0,
         }
     }
 
