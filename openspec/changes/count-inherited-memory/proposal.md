@@ -33,7 +33,7 @@ none. Two more gaps come from it or sit beside it:
   it (D1).
 - The frames for the copies such cells may still make are set aside at the
   fork, in a pot the family shares (D2).
-- Pages of a template are the host's, as those of the page cache are the
+- Pages of a root's template are the host's, as those of the page cache are the
   kernel's: a copy with a memory limit counts what it writes of them (D3).
 - A cell that asks for a child of itself gives it a limit of at least its
   own count, or is refused (D4).
@@ -46,6 +46,7 @@ none. Two more gaps come from it or sit beside it:
 
 - `isolation`: a fork has its source's memory count; memory set aside is
   free memory.
+- `fork`: a fork with a memory limit copies a 2 MiB page whole.
 
 ## Impact
 
@@ -54,7 +55,13 @@ none. Two more gaps come from it or sit beside it:
   probe in the in-kernel tests found no child given less than twice what it
   inherits. The largest inherits 235 frames with a limit of 2,048.
 - **Forks by the host** see no new refusal: a copy has its source's limit
-  and is admitted in full today.
+  and is admitted in full today. The one exception is a fork of a cell that
+  shares since a fork and whose limit the host then removed.
+- **A fork with a limit copies a shared 2 MiB page whole** on its first
+  write to it, and not 4 KiB. The cost is measured before the kernel's part
+  is written (task 1.2).
+- **Copies of a template made of a child with a limit** count its pages, as
+  forks do.
 - **Copies of templates and modules with a limit** count the template's
   pages they write. Today those copies count for nobody. Python and numpy
   modules are not built in the tests above; task 2.2 checks them in CI.

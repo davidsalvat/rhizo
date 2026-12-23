@@ -33,7 +33,14 @@ today, plus the pots.
 | Gives back a template's or cached page | 0 | 0 | 0 | 0 or more |
 | Forked by the host, copy of limit L, count U | child: U | +U | +L | 0 (checked, D5) |
 | Forks a child of limit L from its own | child: U | +U | 0 | 0 |
-| Ends; s of its pages are mapped by others, f are freed | gone | -s | -(limit - count) - s | +f |
+| Ends; f of its pages are freed, s are mapped by others | gone | -s | -(limit - count) - s | +f |
+| Ends, a child: its limit goes back to its parent | gone | -s | +f | +f |
+| A root's pages become the host's (freeze, D3) | gone | 0 | -(limit - count) | 0 |
+| Any other cell is frozen (D3) | stays | 0 | 0 | 0 |
+| A limit changes from L to M | 0 | 0 | rest(M) - rest(L) | 0 (checked if it rises) |
+
+`rest(L)` is `limit - count`, and 0 for a cell past its limit or without
+one. A copy of a cell past its limit is admitted for `U`.
 
 One frame per family member, the root table, is never shared; the fork
 steps above count it in `U` and take it from the child's limit.
@@ -43,23 +50,39 @@ for a page it shares, once: by copying it or by giving it back. So no
 member can use up what another needs, and nobody competes for frames that
 come back. There is no debt, claim or order between cells.
 
-**When the pot is empty** though another holder keeps the page, the count
-stays as it is when the page is given back, and a copy is counted as a new
-frame. That is safe for both guarantees, and costs the cell part of its
-limit until it ends. It takes a holder nobody counts:
+**Only members hold a counted page.** All of this rests on that rule, so
+that `s` is known when a member ends: it is its pages' count less the
+frames that came back. No count is ever left over from an empty pot, and an
+end takes from the pot what that member put there. A pot that would fall
+below what D6 allows is a bug of the kernel, asserted in test builds. Every
+holder follows the rule:
 
-| Holder | What happens |
+| Holder | How |
 |---|---|
-| Suspended cell, its snapshot | still a member: its count, limit and pot stay in the kernel's record (D6) |
-| Save, tracked or not | exports a suspended cell's snapshot: no holder of its own |
-| Template, page cache | their pages count for nobody (D3) |
-| Published modules | templates: the same, in every domain |
-| Cell without a limit that shares with one that has one | the member's part of the pot is made when it gets its limit: `+U` if it shares pages, and admission asks for it. Pages it later finds shared beyond the pot stay counted |
-| KV index | a block found in the index is mapped once more by a suspended cell and counted: the index keeps a pot of its own for these, `+1` per frame found |
-| A 2 MiB page split by copy-on-write | below |
-| File blocks | D7 |
+| Suspended cell, its snapshot | a member: its limit, count and pot stay in the kernel's record (D6) |
+| Save of a suspended cell | no holder: it writes out that cell's snapshot |
+| Template, published modules | their pages are the host's, or the template is a member (D3) |
+| Snapshot of a template that is a member | takes copies of the pages; it already asks for room for them |
+| Page cache | its pages count for nobody |
+| Cell without a limit | no member; pages it shares are the host's before another holder counts them (below) |
+| Member whose limit is removed | stays a member (below) |
+| KV index | drops its reference with the last cell's, under its lock, so it never holds a page alone. A block it finds counts for one cell more: `+1` to a pot of the index, `-1` when a cell that is not the last gives it back |
+| File blocks | a pot of their own (D7) |
 
-The last member's end empties the pot.
+**A cell's first limit.** Cells without a limit share pages nobody counts.
+When one gets a limit, a walk marks each page and table it shares, or has
+as part of a split page, as the host's (D3), and counts the rest. Nothing
+goes into a pot. The host decides this, and as today what the cell had from
+a fork does not count for it. A copy of a template whose pages are the
+host's has nothing to walk, so a module's start does not pay for this.
+
+**A limit changed, removed, set again.** A family is left only by ending or
+by private copies (D6), never by a change of limit. A member whose limit is
+removed keeps counting and drawing on the pot; it only has nothing set
+aside. Set again, its count is right, and only `rest(M)` is asked for: no
+`U` is added, however often. A copy of a member without a limit is a member
+too, and the host's fork of it asks for `U`. That is the one fork by the
+host that can newly be refused.
 
 **Split 2 MiB pages.** A write to a shared 2 MiB page splits it, and the
 whole page stays until its last 4 KiB piece is given back. A cell could
@@ -80,22 +103,40 @@ of the limit for a moment, which a cell at its limit does not have.
 
 ## D3. A template's pages are the host's
 
-At `freeze`, the pages and tables the template alone holds get the mark
-the page cache's frames have (`Refs::kept`), until they are freed. Giving
-one back credits nobody, and a copy of one is counted (`CopyFrames`, as
-#367 does for cached pages). A copy of the template starts with count 1.
+**What can be frozen.** Any cell the host runs, a child included. Only the
+host's requests make templates: `freeze` and the load of a template. What a
+cell asks for (a child, a module) only copies templates that exist, so no
+cell can bring this about.
 
-So a limit bounds what a copy writes, and a module copy does not pay for
-the module: a 32 MiB child of a larger module is not refused.
+**A root that shares no counted page**, the usual case. Its pages and
+tables get the mark the page cache's frames have (`Refs::kept`), until they
+are freed. Its count goes, `limit - count` is no longer set aside, and no
+frame is freed: `RESERVE` falls and there is nothing to admit. Giving one of
+these pages back credits nobody, and a copy of one is counted
+(`CopyFrames`, as #367 does for cached pages). A copy of the template
+starts with count 1. When the template goes, its frames are free for
+anybody.
 
-A cell frozen while a fork of it lives shares pages that count for the
-fork. They are not marked, and the template remembers how many they are,
-usually none: its copies count them, as a fork's would.
+**Any other cell**: a child with a limit, or a cell with a living fork that
+counts its pages. The template stays a member of its family, as a suspended
+cell does: it keeps its count, its limit, what is set aside and its place in
+the pot. `RESERVE` does not change. Its copies count its pages, as forks do.
 
-Cost: one bit per page at `freeze`, a cold operation, and for a cell with
-or without a limit one addition per copied page, which #367 already does
-for cached pages. `cell.cow_fault` copies a template's page, so it is the
-count to watch (task 4.1).
+This is what keeps a child's limit exact. The tree gives it back to the
+parent when the template is dropped, not when the cell is frozen, and copies
+may still hold the frames then. As a member the template ends like any
+child: the parent gets the limit, the pot loses `s`, and `RESERVE` rises by
+the frames freed. If the pages were the host's, the parent's part would rise
+by the count with no frame freed.
+
+So a limit bounds what a copy of a root's template writes, and a module
+copy does not pay for the module: a 32 MiB child of a larger module is not
+refused.
+
+Cost: a walk and one bit per page at `freeze`, a cold operation, and for a
+cell with or without a limit one addition per copied page, which #367
+already does for cached pages. `cell.cow_fault` copies a template's page, so
+it is the count to watch (task 4.1).
 
 ## D4. A cell that asks for a copy of itself
 
@@ -138,6 +179,17 @@ CPUs.
   its limit's rest, its count and its pot. Its page tables become free, and
   are given back through the meter first, so the record says what is really
   left.
+- **Two holders at once.** A suspended member's snapshot gives its frames
+  back without `SHARING`. If it does so while another cell copies a page
+  only the two hold, the copy was for nothing. What the drop of the
+  reference returns decides, under the lock of the counts. The copy takes
+  its frame from the pot; the snapshot's drop, not the last, takes one more;
+  the cell's own drop is the last and frees the old frame, which goes back
+  to the pot. The end is exact. In between the pot is one page too low.
+  Copies in families hold `SHARING`, so there is one at a time: at most one
+  page, 2 MiB, which the kernel's own reserve of 8 MiB covers for cells
+  with a limit. For that, a resumed member counts as sharing; today it does
+  not take `SHARING`.
 - **Resume.** The new meter takes over the record. The root table comes
   from the cell's own limit. Every page mapped again counts, shared or not:
   today a shared one does not.
@@ -154,7 +206,9 @@ credited for blocks the copy still holds, the same double promise (found
 by reading; task 3.1 tests it).
 
 - The bytes counted for the source are counted for the child, and go into
-  the pot, in whole frames.
+  a second pot of the family, in whole frames. It is apart from the pages'
+  because it is not exact: a block from a template looks like one from a
+  cell. An error there can refuse a file write, never a write to memory.
 - The file system says, with the change of what it holds, how many bytes of
   that another holder keeps (`Arc::strong_count` of the block) and how many
   a write copied. Those go through the pot. When it is empty nothing more
@@ -182,12 +236,24 @@ from a cell look alike.
 - **One global pot.** Exact as long as every holder is counted. A template
   dropped or a limit changed while pages are shared leaves a surplus for
   ever; with a pot per family it goes with the family.
+- **Counts kept from an empty pot** (the second version of this change). A
+  holder nobody counts left pages counted with no frame in the pot. At that
+  cell's end they cannot be told from pages others share, and they would be
+  taken from what a later fork put there.
+- **Splitting 2 MiB pages of a family.** Each way to count the pieces was
+  wrong once the other holder ended.
 - **Counting a template's pages in every copy.** A module child would need
   a limit above the module's size.
 
-The rules of D1 to D4 for pages were run as a model, 3,000 random histories
-of 400 steps with 191,553 forks by the host and by cells, templates, ends,
-and in most runs a neighbour that takes everything nobody was promised. The
-pot was always exact, the subtree within its limit, `RESERVE` never above
-free memory, and no take or write within a limit was refused. Page tables,
-2 MiB pages, suspends and file data were not in the model; task 1.1 is.
+The rules of D1 to D4 and D6 for pages were run as a model, 3,000 random histories
+of up to 500 steps with 420,972 forks: templates of roots and of children, cells
+without a limit, limits set, removed and set again, suspended members, a
+member's end in the middle of another's copy, and in most runs a neighbour
+that takes everything nobody was promised. The pot was exact after every
+step but in the middle of a copy, the subtree within its limit, `RESERVE`
+never above free memory, and no take or write within a limit was refused.
+Four rules taken out one at a time each broke it: the frame given back to
+the pot after a copy for nothing, children's templates as members, the
+first limit's marks, and members staying when their limit is removed. Page
+tables, 2 MiB pages, the KV index and file data were not in the model; the
+property test of task 1.1 has the first two.

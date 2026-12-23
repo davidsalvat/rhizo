@@ -5,19 +5,23 @@ A cell's quotas SHALL travel with it: a fork and a copy of a template SHALL
 have the cell's quotas, and a resumed snapshot SHALL have the cell's quotas
 and the CPU time it had used. A fork and a copy SHALL have none of the
 cell's CPU time. A fork of a cell with a memory limit SHALL start with the
-memory the cell counts, as it maps the same pages. A copy of a template
-with a memory limit SHALL count the pages of the template it writes, not
-those it only shares.
+memory the cell counts, as it maps the same pages.
 
 #### Scenario: Copies keep the quotas
 - **WHEN** a cell with descriptor and socket quotas is forked, frozen and copied, and suspended and resumed, and each copy opens until refused
 - **THEN** every copy stops at the same quotas as the cell
 
+## ADDED Requirements
+
+### Requirement: Copies of a template count what they write
+A copy with a memory limit of a template SHALL count the pages of the
+template it writes, not those it only shares. A template of a child, or of
+a cell that shared memory with one with a memory limit, SHALL be counted in
+its copies as in forks.
+
 #### Scenario: A copy of a template larger than its limit
 - **WHEN** a copy with a memory limit of 8 MiB of a template holding 24 MiB reads all of them and writes 4 MiB of them
 - **THEN** it runs, and counts at least the 4 MiB and less than 8 MiB
-
-## ADDED Requirements
 
 ### Requirement: Memory set aside is free memory
 The kernel SHALL NOT set aside more memory for cells than is free. A page
@@ -35,6 +39,14 @@ NOT add to what is set aside.
 #### Scenario: Forks that ended
 - **WHEN** a reserved root of 32 MiB takes 24 MiB, is forked, unmaps them and its fork ends, ten times, and then a cell without a limit takes memory until refused
 - **THEN** the root still takes all of its 32 MiB
+
+#### Scenario: The template of a child is dropped
+- **WHEN** a child of 16 MiB of a reserved root of 32 MiB is frozen holding 12 MiB, copied, and its template dropped, next to a cell without a limit that took memory until refused
+- **THEN** another reserved root of 32 MiB still takes all of its 32 MiB
+
+#### Scenario: A limit removed and set again
+- **WHEN** the host removes and sets again the memory limit of a forked root ten times, and the root and its fork end
+- **THEN** the memory cells can take is what it was before the root started
 
 #### Scenario: A cell that never forks
 - **WHEN** a cell with a memory limit writes and deletes files, and makes and closes pipes, many times its limit in all, next to a cell without a limit that took memory until refused
