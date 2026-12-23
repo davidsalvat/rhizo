@@ -277,11 +277,7 @@ impl Host {
                 .map(|p| p.size.bytes())
                 .sum::<u64>();
             // A suspended cell's reservation, set aside, is its own.
-            let aside = self
-                .held_aside
-                .iter()
-                .find(|&&(c, _)| c == origin)
-                .map_or(0, |&(_, frames)| frames * FRAME_SIZE);
+            let aside = self.aside(origin) * FRAME_SIZE;
             if !cells_may_take(bytes.saturating_sub(aside)) {
                 return Err(snapshot);
             }
@@ -331,6 +327,9 @@ impl Host {
         if cell.domain != lazy.snapshot().domain() && !self.moved(lazy.snapshot_mut(), &cell) {
             space::destroy(pt, &mut DirectMap, &mut KernelFrames);
             return Err(lazy.into_snapshot());
+        }
+        if back {
+            self.release_aside(origin); // its meter sets it aside from now on
         }
         // Restored once and dropped: the frames it alone holds come back
         // as they were (design D3 of `incremental-suspend`).
@@ -769,7 +768,8 @@ impl Host {
             .filter(|p| matches!(p.data, Data::Frame(phys) if !keep(phys)))
             .map(|p| p.size.bytes())
             .sum();
-        if !cells_may_take(copied) {
+        let aside = self.aside(snapshot.origin()) * FRAME_SIZE;
+        if !cells_may_take(copied.saturating_sub(aside)) {
             self.leave_restored(cell, snapshot.origin());
             return false;
         }
