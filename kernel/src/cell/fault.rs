@@ -175,13 +175,13 @@ impl<const ASIDE: bool> Frames for CopyFrames<'_, ASIDE> {
 
     #[inline(always)]
     fn free(&mut self, phys: u64, size: PageSize) {
-        if !KernelFrames.release(phys, size) {
+        if KernelFrames.release(phys, size).is_none() {
             self.meter.set_used(self.meter.used() + 1);
         }
     }
 
     fn free_run(&mut self, phys: u64, count: u64) {
-        let counted = KernelFrames.release_run(phys, count);
+        let (counted, _) = KernelFrames.release_run(phys, count);
         self.meter.set_used(self.meter.used() + count - counted);
     }
 

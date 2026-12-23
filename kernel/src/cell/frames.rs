@@ -89,9 +89,9 @@ impl Refs {
 
     /// Drops one reference to each of the `count` frames from `phys`, at
     /// most a 2 MiB page's. Returns those that had no other, a bit each,
-    /// and how many of the references nobody was charged for (a frame the
-    /// page cache filled).
-    fn drop_run(&mut self, phys: u64, count: usize) -> (Bits, u64) {
+    /// and how many of the references, and of the last ones, nobody was
+    /// charged for (a frame the page cache filled).
+    fn drop_run(&mut self, phys: u64, count: usize) -> (Bits, u64, u64) {
         // As if each had another holder: it is a bound.
         self.dropped += count as u64;
         let first = (phys / FRAME_SIZE) as usize;
@@ -101,9 +101,9 @@ impl Refs {
             .get(marks)
             .is_none_or(|w| w.iter().all(|&w| w == 0));
         if none_kept && let Some(counts) = self.extra.get_mut(first..first + count) {
-            return (count_down(counts), 0);
+            return (count_down(counts), 0, 0);
         }
-        let (mut last, mut kept) = (Bits::default(), 0);
+        let (mut last, mut kept, mut kept_last) = (Bits::default(), 0, 0);
         for i in 0..count {
             let is_kept = self.is_kept(first + i);
             kept += u64::from(is_kept);
@@ -112,12 +112,13 @@ impl Refs {
                 _ => {
                     last[i / 64] |= 1 << (i % 64);
                     if is_kept {
+                        kept_last += 1;
                         self.set_kept(first + i, false);
                     }
                 }
             }
         }
-        (last, kept)
+        (last, kept, kept_last)
     }
 
     /// Drops one reference to the page at `phys` as a whole; the last is
@@ -254,23 +255,29 @@ impl Frames for KernelFrames {
     }
 
     fn free_run(&mut self, phys: u64, count: u64) {
-        self.release_run(phys, count);
+        match count {
+            1 => self.free(phys, PageSize::Small),
+            _ => _ = self.release_run(phys, count),
+        }
     }
 
-    fn release_run(&mut self, phys: u64, count: u64) -> u64 {
+    fn release_run(&mut self, phys: u64, count: u64) -> (u64, u64) {
         if count == 1 {
-            return u64::from(drop_ref(phys, PageSize::Small));
+            return drop_ref(phys, PageSize::Small).map_or((0, 0), |freed| (1, freed));
         }
         let _p = cost::scope(Part::Frames);
-        let (last, kept) = SHARED.with(|s| s.drop_run(phys, count as usize));
-        free_parts(phys, last);
-        count - kept
+        let (last, kept, kept_last) = SHARED.with(|s| s.drop_run(phys, count as usize));
+        (count - kept, free_parts(phys, last) - kept_last)
+    }
+
+    fn is_kept(&self, phys: u64) -> bool {
+        is_kept(phys)
     }
 
     /// A reference to a frame the page cache filled credits nothing, even
     /// after the cache let the frame go (design D3 of
     /// `meter-unmetered-memory`).
-    fn release(&mut self, phys: u64, size: PageSize) -> bool {
+    fn release(&mut self, phys: u64, size: PageSize) -> Option<u64> {
         drop_ref(phys, size)
     }
 
@@ -321,10 +328,11 @@ impl Frames for KernelFrames {
 }
 
 /// Drops one reference to the frame at `phys`, and frees the frame with
-/// the last; returns whether whoever gave it back is credited for it: not
-/// for a frame the page cache filled, which nobody was charged for.
+/// the last; returns how many frames it freed, or `None` if whoever gave
+/// it back is not credited for it: a frame the page cache filled, which
+/// nobody was charged for.
 #[inline(always)]
-fn drop_ref(phys: u64, size: PageSize) -> bool {
+fn drop_ref(phys: u64, size: PageSize) -> Option<u64> {
     let _p = cost::scope(Part::Frames);
     let index = (phys / FRAME_SIZE) as usize;
     // Under the lock's guard rather than in a closure, which the compiler
@@ -334,8 +342,7 @@ fn drop_ref(phys: u64, size: PageSize) -> bool {
     if size != PageSize::Small && s.wholes(phys).is_some() {
         let last = s.drop_whole(phys);
         drop(s);
-        free_parts(phys, last);
-        return true;
+        return Some(free_parts(phys, last));
     }
     let (shared, credit) = match s.extra.get_mut(index) {
         Some(extra) if *extra > 0 => {
@@ -357,13 +364,14 @@ fn drop_ref(phys: u64, size: PageSize) -> bool {
     if !shared {
         memory::with_frames(|f| f.free_contiguous(phys, frames));
     }
-    credit
+    credit.then_some(if shared { 0 } else { frames as u64 })
 }
 
-/// Frees the frames from `phys` that `last` has a bit for.
+/// Frees the frames from `phys` that `last` has a bit for. Returns how many.
 #[cold]
 #[inline(never)]
-fn free_parts(phys: u64, last: Bits) {
+fn free_parts(phys: u64, last: Bits) -> u64 {
+    let mut freed = 0;
     memory::with_frames(|f| {
         for (i, mut word) in last.into_iter().enumerate() {
             while word != 0 {
@@ -373,10 +381,12 @@ fn free_parts(phys: u64, last: Bits) {
                     phys + (i as u64 * 64 + u64::from(from)) * FRAME_SIZE,
                     run as usize,
                 );
+                freed += u64::from(run);
                 word &= !((u64::MAX >> (64 - run)) << from);
             }
         }
     });
+    freed
 }
 
 /// Whether the cell of `meter` may take `bytes` more: what its memory
