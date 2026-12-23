@@ -245,7 +245,7 @@ impl Arch {
             (Arch::Aarch64, 129) | (Arch::X86_64, 62) => Kill,
             (Arch::Aarch64, 130) | (Arch::X86_64, 200) => Tkill,
             (Arch::Aarch64, 131) | (Arch::X86_64, 234) => Tgkill,
-            (_, 424) => PidfdSendSignal,
+            (Arch::Aarch64, 424) | (Arch::X86_64, 424) => PidfdSendSignal,
             (Arch::Aarch64, 233) | (Arch::X86_64, 28) => Madvise,
             (Arch::Aarch64, 98) | (Arch::X86_64, 202) => Futex,
             (Arch::Aarch64, 80) | (Arch::X86_64, 5) => Fstat,
