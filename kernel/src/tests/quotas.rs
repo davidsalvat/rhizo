@@ -19,8 +19,11 @@ pub(super) const ALL: &[TestCase] = &[
 
 /// Design D1 of `smaller-diffs`: the meter of a cell with a limit counts
 /// what its tables hold through splits, joins, copies and promotions, and
-/// at its limit a clean 2 MiB page is written whole.
+/// at its limit a clean 2 MiB page is written whole. A first round
+/// warms up what the kernel grows on first use (the heap, the tables of
+/// references); the second gives every frame back.
 fn the_meter_counts_split_and_joined_pages() {
+    crate::cell::meter_balances_through_splits();
     let before = memory::free_bytes();
     crate::cell::meter_balances_through_splits();
     assert_eq!(memory::free_bytes(), before, "every frame returned");

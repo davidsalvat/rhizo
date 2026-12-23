@@ -198,6 +198,9 @@ fn a_fork_short_of_frames_loses_no_page() {
     let id = host
         .resume(snapshot, Resume::Lazy, true, false)
         .expect("resume");
+    // No image kept loaded may give way to the fork: `ballast`'s, spare
+    // once its cell is suspended, holds frames its snapshot does not.
+    crate::cell::drop_images();
     // The frames taken are listed in themselves: the heap stays as it is.
     let mut taken = u64::MAX;
     while let Some(frame) = memory::alloc_for_cell(1) {
