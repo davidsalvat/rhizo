@@ -729,22 +729,26 @@ impl Grants {
 
     /// Takes the grants of freed slots out of the indices, one pass over
     /// each, where removing each would shift each index once per grant.
-    fn unindex_freed(&mut self) {
+    fn unindex_freed(&mut self, cells: bool) {
         fn kept<K>(slots: &[Slot], index: &mut Vec<(K, u32)>) {
             index.retain(|e| matches!(slots[e.1 as usize], Slot::Used(_)));
         }
         // The freed grants' handle ends leave the counts as they leave the
-        // indices, which hold them grouped by cell: one walk per cell.
+        // indices, which hold them grouped by cell: one walk per cell. Ends
+        // on other objects than cells are counted along their holders only.
         Self::kept_counted(&self.slots, &mut self.by_holder, |&h| h, &mut self.ends);
-        Self::kept_counted(
-            &self.slots,
-            &mut self.by_object,
-            |o| match o {
-                Object::Cell(y) => *y,
-                _ => HOST,
-            },
-            &mut self.ends,
-        );
+        match cells {
+            true => Self::kept_counted(
+                &self.slots,
+                &mut self.by_object,
+                |o| match o {
+                    Object::Cell(y) => *y,
+                    _ => HOST,
+                },
+                &mut self.ends,
+            ),
+            false => kept(&self.slots, &mut self.by_object),
+        }
         kept(&self.slots, &mut self.by_grantor);
     }
 
@@ -1095,6 +1099,7 @@ impl Grants {
         let batch = self.holds_at_least(id, BATCH);
         self.detach(id);
         let mut at = self.first_leaf(id);
+        let mut cells = false;
         while at != NIL {
             let then = self.after(at, id);
             let g = if batch {
@@ -1102,11 +1107,12 @@ impl Grants {
             } else {
                 self.release(at)
             };
+            cells |= matches!(g.object, Object::Cell(_));
             gone(at, &g);
             at = then;
         }
         if batch {
-            self.unindex_freed();
+            self.unindex_freed(cells);
         }
     }
 
@@ -1345,28 +1351,46 @@ impl Grants {
         }
         // Each entry out of its index and back under `new`: it has the
         // room.
-        while let Some(&(_, id)) = under(&self.by_holder, old).first() {
+        // Its own handle ends: the entries moved under it as holder and as
+        // object.
+        let mut own = 0;
+        while let Some(id) = first_under(&self.by_holder, old) {
             take(&mut self.by_holder, (old, id));
             put(&mut self.by_holder, (new, id));
             self.used_mut(id).holder = new;
+            own += 1;
         }
-        while let Some(&(_, id)) = under(&self.by_grantor, old).first() {
+        while let Some(id) = first_under(&self.by_grantor, old) {
             take(&mut self.by_grantor, (old, id));
             put(&mut self.by_grantor, (new, id));
             self.used_mut(id).grantor = new;
         }
         let (was, now) = (Object::Cell(old), Object::Cell(new));
-        while let Some(&(_, id)) = under(&self.by_object, was).first() {
+        while let Some(id) = first_under(&self.by_object, was) {
             take(&mut self.by_object, (was, id));
             put(&mut self.by_object, (now, id));
             self.used_mut(id).object = now;
+            own += 1;
         }
         // Its count follows it, in the room its old entry left.
         if let Ok(i) = self.ends.find(old) {
             let mut e = self.ends.list.remove(i);
             e.cell = new;
-            let at = self.ends.list.partition_point(|x| x.cell < new);
-            self.ends.list.insert(at, e);
+            let list = &mut self.ends.list;
+            match list.last() {
+                // A new number is most often the highest.
+                Some(l) if l.cell > new => {
+                    let at = list.partition_point(|x| x.cell < new);
+                    list.insert(at, e);
+                }
+                _ => list.push(e),
+            }
+            // Its descendants' counts name it as their parent only if its
+            // count holds more than its own ends (a count at 0 is never
+            // followed up).
+            if e.count == own {
+                return;
+            }
             for e in &mut self.ends.list {
                 if e.parent == old {
                     e.parent = new;
@@ -1614,4 +1638,11 @@ impl Grants {
             oracle::exposed(self, tree, &[holder], &edge),
         )
     }
+}
+
+/// The number of the first entry of `index` under `key`, if any: one
+/// search, where [`under`] takes two.
+fn first_under<K: Ord + Copy>(index: &[(K, u32)], key: K) -> Option<u32> {
+    let lo = index.partition_point(|e| e.0 < key);
+    index.get(lo).filter(|e| e.0 == key).map(|e| e.1)
 }

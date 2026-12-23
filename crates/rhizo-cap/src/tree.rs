@@ -660,9 +660,10 @@ pub(crate) struct Policed {
 impl Policed {
     /// Counts `p` in (`true`) or out.
     fn tally(&mut self, p: &Policy, into: bool) {
+        // The variants alone: no rules compared.
         let (e, c) = (
-            u32::from(p.egress != Egress::None),
-            u32::from(p.ceiling != Egress::Full),
+            u32::from(!matches!(p.egress, Egress::None)),
+            u32::from(!matches!(p.ceiling, Egress::Full)),
         );
         match into {
             true => (self.egress, self.ceiling) = (self.egress + e, self.ceiling + c),
@@ -2080,7 +2081,9 @@ impl Tree {
             ended.gone.extend_from_slice(&subs[k]);
         }
         ended.promoted.truncate(fit);
-        reserve(&mut ended.refused, fit)?;
+        if fit > 0 {
+            reserve(&mut ended.refused, fit)?;
+        }
         subs.truncate(fit);
         caps.truncate(fit);
         weights.truncate(fit);

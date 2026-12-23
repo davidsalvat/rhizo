@@ -577,7 +577,9 @@ impl Host {
             // promotion asked for is refused.
             let mut refused = ended.refused;
             self.handles_admit_promoted(&ended.promoted, &mut refused);
-            refused.sort_unstable();
+            if refused.len() > 1 {
+                refused.sort_unstable();
+            }
             for &root in &ended.promoted {
                 self.pause_if_stopped(root);
                 self.adds_moved(root);

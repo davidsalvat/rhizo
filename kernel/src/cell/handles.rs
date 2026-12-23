@@ -574,7 +574,7 @@ impl Host {
     /// its subtree costs nothing. They are checked in the order of `roots`:
     /// the first take the work.
     pub(super) fn handles_admit_promoted(&mut self, roots: &[u32], refused: &mut Vec<u32>) {
-        if !HANDLES.load(Ordering::Relaxed) {
+        if roots.is_empty() || !HANDLES.load(Ordering::Relaxed) {
             return;
         }
         self.with_handles(|_, tree, g| {
@@ -590,7 +590,8 @@ impl Host {
             }
             g.begin_hold();
             for &r in roots {
-                if g.admits_promoted(tree, r).is_err() && refused.len() < refused.capacity() {
+                if g.admits_promoted(tree, r).is_err() {
+                    debug_assert!(refused.len() < refused.capacity(), "room for every root");
                     refused.push(r);
                 }
             }
