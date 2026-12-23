@@ -62,6 +62,33 @@ extern "C" fn writer(i: usize) -> usize {
     0
 }
 
+/// Mode `two` (`n` 8) or `twomany` (40) on the mapping at `words` of
+/// `size` bytes. Apart from `main`, whose loop over every page the
+/// snapshot benchmarks count instruction by instruction.
+#[inline(never)]
+fn two(words: *mut u64, size: usize, n: usize) {
+    WORDS.store(words as usize, Ordering::Release);
+    PER_THREAD.store(n, Ordering::Release);
+    let stack = syscall(nr::MMAP, [0, STACK, 3, 0x22, usize::MAX, 0]);
+    check(stack > 0, "mmap");
+    check(
+        spawn_thread(writer, 1, stack as usize + STACK, 0, &TID) > 0,
+        "clone",
+    );
+    writer(0);
+    join(&TID);
+    for page in 0..size / 4096 {
+        // SAFETY: inside the mapping.
+        let v = unsafe { words.add(page * 512).read_volatile() };
+        check(
+            v == page as u64 + 1 + (page < 2 * n) as u64,
+            "page contents",
+        );
+    }
+    print(b"checked\n");
+    yield_now();
+}
+
 fn main() -> i32 {
     let mib = arg(2).map_or(8, |a| {
         a.iter().fold(0, |n, &d| n * 10 + (d - b'0') as usize)
@@ -95,27 +122,7 @@ fn main() -> i32 {
         return 0;
     }
     if mode == b"two" || mode == b"twomany" {
-        let n = if mode == b"two" { 8 } else { 40 };
-        WORDS.store(p as usize, Ordering::Release);
-        PER_THREAD.store(n, Ordering::Release);
-        let stack = syscall(nr::MMAP, [0, STACK, 3, 0x22, usize::MAX, 0]);
-        check(stack > 0, "mmap");
-        check(
-            spawn_thread(writer, 1, stack as usize + STACK, 0, &TID) > 0,
-            "clone",
-        );
-        writer(0);
-        join(&TID);
-        for page in 0..size / 4096 {
-            // SAFETY: inside the mapping.
-            let v = unsafe { words.add(page * 512).read_volatile() };
-            check(
-                v == page as u64 + 1 + (page < 2 * n) as u64,
-                "page contents",
-            );
-        }
-        print(b"checked\n");
-        yield_now();
+        two(words, size, if mode == b"two" { 8 } else { 40 });
         return 0;
     }
     if mode == b"half" {
