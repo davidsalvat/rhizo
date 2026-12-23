@@ -504,7 +504,9 @@ fn generation<F, M, T, A: Frames, S: Services>(
     if !cx.store(FILE_BLOCK) {
         return Err(-ENOSPC);
     }
-    let opened = cx.fs.open_data(&cell.generation.to_le_bytes());
+    let opened = cx
+        .fs
+        .open_data(&cell.generation.to_le_bytes(), (flags & O_PATH) as u32);
     cx.settle(FILE_BLOCK, before);
     let fd = opened.map_err(err)?;
     if flags & O_CLOEXEC != 0 {
