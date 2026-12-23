@@ -603,6 +603,7 @@ impl World {
             assert_eq!(r.from, Some(Addr::Inet { ip: PEER, port: 53 }));
             assert_eq!(core::mem::take(&mut data), DATAGRAM, "not cell A's");
             self.echoes += 1;
+            net.end_call(|| None);
         }
         for h in [s.b, s.c, s.u] {
             let _ = net.recv(h, usize::MAX, false, &mut |_| true);
@@ -939,11 +940,12 @@ impl Leased {
         w
     }
 
-    /// Runs for `tens` of 10 ms. What the card sends by TCP comes from its
-    /// address, but for the reset that ends a connection from another.
+    /// Runs for `tens` of 10 ms. All the card sends by TCP, resets too,
+    /// comes from the address it has: a poll applies a lease after it sent.
     fn run(&mut self, tens: u16) {
         for _ in 0..tens {
             self.now += 10 * MS;
+            let before = self.net.wire_addr();
             self.net.poll_wire(&mut self.link, self.now);
             self.xid = xid(&self.link.sent, self.xid);
             for f in core::mem::take(&mut self.link.sent) {
@@ -959,10 +961,10 @@ impl Leased {
                     fix_checksums(&mut f);
                     self.link.inbox.push_back(f);
                 }
-                let ends = tcp_of(&f).is_none_or(|t| t.3 & 0x04 != 0);
-                if let (false, Some(ip)) = (ends, self.net.wire_addr()) {
-                    assert_eq!(f[26..30], ip, "sent from an address it lost");
-                }
+                assert!(
+                    tcp_of(&f).is_none() || before.is_some_and(|ip| f[26..30] == ip),
+                    "sent from an address the card had lost"
+                );
             }
         }
     }
@@ -1098,6 +1100,9 @@ proptest! {
                 w.h = w.net.socket(Family::Inet, Type::Stream).unwrap();
                 let _ = w.connect();
             }
+            // Never acknowledged: sent again and again.
+            let _ = w.net.send(w.h, b"x", None);
+            w.net.end_call(|| None);
             w.run(tens);
         }
     }

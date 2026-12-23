@@ -12,6 +12,7 @@ On Linux the connection stays open with an address the host no longer
 has. A sender gives up when its retransmissions run out (about 15
 minutes) and a reader waits for ever, unless it asked for keepalives.
 There a user restarts the program; nobody watches an agent cell.
+Differing from Linux here was decided by the coordinator (#444).
 
 ## What Changes
 
