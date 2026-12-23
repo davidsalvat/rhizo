@@ -2785,6 +2785,60 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             )),
         }
     };
+    // MEASURE: the VM's free memory.
+    let free = |what: &str| {
+        let said = rhizo_run(&["stats"]).map(|r| r.1).unwrap_or_default();
+        println!("MEASURE {} {what}: {}", vmm.id(), said.replace('\n', " "));
+    };
+    // MEASURE: `n` builds of numpy's wheel, `skip`ping the first save.
+    let numpy = |cache: &Path, files: &Path, n: usize, skip: bool| -> Result {
+        std::fs::create_dir_all(cache).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(files).map_err(|e| e.to_string())?;
+        let wheels = target_dir().join("cpython/wheels");
+        let Some(wheel) = std::fs::read_dir(&wheels).ok().and_then(|d| {
+            d.filter_map(|e| Some(e.ok()?.path()))
+                .find(|p| p.to_string_lossy().contains("numpy-"))
+        }) else {
+            println!("MEASURE {}: no numpy wheel", vmm.id());
+            return Ok(());
+        };
+        let sha = crate::cpython::sha256(&wheel)?;
+        let to = cache.join(&sha);
+        let name = wheel
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        std::fs::copy(&wheel, &to).map_err(|e| e.to_string())?;
+        std::fs::write(to.with_extension("name"), &name).map_err(|e| e.to_string())?;
+        let l = files.join("numpy.txt");
+        std::fs::write(&l, format!("numpy==2.5.4 --hash=sha256:{sha}\n"))
+            .map_err(|e| e.to_string())?;
+        for i in 0..n {
+            let t0 = Instant::now();
+            let out = Command::new(rhizo)
+                .arg("--state")
+                .arg(&state)
+                .args(["module", "build"])
+                .arg(&l)
+                .args(["--name", "numpy", "--version", "2.5", "--offline", "--out"])
+                .arg(files)
+                .envs(skip.then_some(("MEASURE_NO_FIRST_SAVE", "1")))
+                .env("XDG_CONFIG_HOME", state.with_extension("files"))
+                .output()
+                .map_err(|e| e.to_string())?;
+            let took = t0.elapsed();
+            let said = [out.stdout, out.stderr].concat();
+            println!(
+                "MEASURE {} numpy {i}, first save skipped {skip}, {}, {took:?}: {}",
+                vmm.id(),
+                out.status,
+                String::from_utf8_lossy(&said).replace('\n', " | ")
+            );
+            free(&format!("after numpy {i}"));
+        }
+        Ok(())
+    };
     let must = |cond: bool, what: &str, expected: &str| -> Result {
         if cond {
             Ok(())
@@ -4400,6 +4454,9 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "an interrupted `rhizo module build` leaves no builder",
                 "status 143, and the last cell killed in `rhizo ps`",
             )?;
+            free("before numpy");
+            numpy(&module_cache, &files, 2, false)?;
+            numpy(&module_cache, &files, 1, true)?;
             // What a package's import may do to its build, the builder being
             // suspended, saved and resumed before it (change
             // `host-computes-tree-digest`): one that changes its own file,
@@ -4615,6 +4672,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "the static agent adds module `python` at its first snippet, and only then",
                 "one child of module `python` after the first message, the same after the second",
             )?;
+            free("before /fork 2");
             let forked = step(&mut first, "/fork 2", "[rhizo] forked")?;
             let children: Vec<String> = forked
                 .split_once("into [")
@@ -4893,6 +4951,16 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         &format!("the control kernel's stack keeps {STACK_MARGIN} bytes unused"),
         &format!("`kernel stack: N of M bytes used` with M - N >= {STACK_MARGIN} in `console.log`"),
     )?;
+    // MEASURE: the same in a VM of 1 GiB, where it fits.
+    up_with(&["--memory", "1024", "--index", &index])?;
+    free("1 GiB, start");
+    let (cache, files) = (
+        state.join("proxy/cache/sha256"),
+        state.with_extension("files"),
+    );
+    numpy(&cache, &files, 3, false)?;
+    numpy(&cache, &files, 3, true)?;
+    ok(&["down"])?;
     // A plain `rhizo up`, as a user's: its VMM alone on the host.
     up_with(&[])?;
     let started = server_starts(&state);

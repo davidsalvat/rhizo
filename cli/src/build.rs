@@ -207,21 +207,32 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
         // This save holds the token: it is never written, and dropped here.
         let ready = started.and_then(|(id, watch)| {
             until(&mut client, id, watch, Some(&tag), "ready")?;
+            let first = std::time::Instant::now();
+            if std::env::var_os("MEASURE_NO_FIRST_SAVE").is_some() {
+                return Ok((id, watch, None));
+            }
             client.call(&Request::Suspend(id))?;
             let mut files = review::snapshot_files(&save(&mut client, id)?, &arch)?;
-            Ok((id, watch, review::contents(&mut files)?))
+            let read = review::contents(&mut files)?;
+            println!("MEASURE first save {:?}", first.elapsed());
+            Ok((id, watch, Some(read)))
         });
         // Its token dies once it is ready, or failed (design D5).
         let ended = proxy.end(&token);
         let (id, watch, installed) = ready?;
         ended?;
         // Resumed it is no builder: its warm-up has no network.
-        client.call(&Request::Resume(id))?;
+        if installed.is_some() {
+            client.call(&Request::Resume(id))?;
+        }
         until(&mut client, id, watch, Some(&tag), "warm")?;
         client.call(&Request::Freeze(id))?;
         let snapshot = save(&mut client, id)?;
         let mut files = review::snapshot_files(&snapshot, &arch)?;
-        let changed = review::changed(&installed, &review::contents(&mut files)?);
+        let changed = match &installed {
+            Some(i) => review::changed(i, &review::contents(&mut files)?),
+            None => Vec::new(),
+        };
         if !changed.is_empty() {
             return Err(format!(
                 "{tag}: its warm-up changed files: {}; nothing written",
