@@ -527,7 +527,6 @@ pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
         (finished, live.tag)
     };
     crate::heap::trim_if_due();
-    crate::balloon::report_if_due();
     ended
 }
 

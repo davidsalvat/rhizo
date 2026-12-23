@@ -87,6 +87,7 @@ pub fn present() -> bool {
 /// reused: reported, the host would back it anew on its next first touch
 /// (design D8 of `park-idle-cells`). Called where frames are freed in
 /// bulk, outside every lock.
+#[allow(dead_code)]
 pub fn report_if_due() {
     if PRESENT.load(Ordering::Relaxed)
         && memory::with_frames(|f| f.freed_since_report() >= THRESHOLD).unwrap_or(false)
