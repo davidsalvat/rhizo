@@ -313,3 +313,49 @@ reports nothing and behaves as today.
   the card uses), `virtio-balloon-pci` on `q35`, Cloud Hypervisor's
   `--balloon size=0,free_page_reporting=on`, and Firecracker's
   `balloon` with `free_page_reporting`.
+
+## D9. The kernel's table of cells: 261,120 cells (task 3.0)
+
+**Why.** `rhizo_cap::limits::CELLS_MAX` (65,536) was chosen before
+parking. Design D19 of `add-cell-hierarchy` (archived) gives it as "the
+cell table's capacity", against which D4 there admits reserved roots'
+descendant budgets. Since #376 it really bounds every cell. Without
+parking, 1 GiB holds 46,648 idle cells (`density.oom_cells`, x86_64
+`qemu-microvm`); with parking the fill went past 131,071. A bound of
+65,536 would make `density.oom_parked_cells` at most 1.4 times
+`oom_cells`, against D7's target of 3 times. The bound must not be what
+the benchmark measures.
+
+**The bound.** It is 2^18 − 1,024 = 261,120. The control protocol's
+longest reply that names every cell of a subtree (`resume --tree`) takes
+4 bytes a cell in a frame of at most 1 MiB (`MAX_PAYLOAD`). At 261,120
+cells that is 1,044,480 bytes, which leaves 4 KiB for the reply's own
+fields. At 2^18 it would not fit. `fork` names at most 1,024 copies
+(`MAX_FORK`), so its reply is never the limit.
+
+**What grows with the number of cells.** Host times are from `--release`
+probes at 2^18 cells on the development host. They are not kept in the
+repository, and in-VM times are to be measured in task 3.0. "Hold" is
+how long the operation holds its lock or CPU at the bound. Every item
+must stay under 10 ms; otherwise it is cut into parts or the bound stays
+lower.
+
+| What | Where | At 2^18 | Hold, and what is done |
+|---|---|---|---|
+| Tree nodes: 64 bytes each, sorted by identifier, gone nodes up to as many again | `rhizo-cap` `Tree.nodes` | 16 MiB to 32 MiB | Growing by doubling needs 16 MiB more at once: with 12 MB free, the fill stopped at 131,071. Above 2^16 nodes it grows by an eighth (copies 16 MiB, about 2.7 ms on the host with the copy at doubling). Adding a cell stays amortised: each node is copied 8 times over its growths. |
+| Adding a cell, ending one | `add_root`, `add_copies`, `end` | 12 µs (at the end), 88 µs (a gone node in the middle) | Unchanged: fresh identifiers go at the end, and ends leave gone nodes. |
+| Sum of the reserved roots | `Tree::reserved_roots`, on every `refresh_reserved` (each copy of a reserved root, `place`, limits) | 1.7 ms, a walk of every node | Kept as a running sum, like `unreserved`: otherwise filling with copies of a reserved root is quadratic. |
+| Sleep list | `rhizo-sched` `sleeping` (`VecDeque`) and its hints | 35 µs to file at the front; hints of 2^19 slots (4 MiB) rebuilt as they double | Unchanged. |
+| Least urgent walk | `rhizo-sched` `least_urgent`, under pressure | 16 ms for 2^19 waiters and sleepers in one walk | 3.1's cursor already cuts it: each walk goes on where the last stopped and ends when memory is back. |
+| Frame reference counts | `kernel/src/cell/frames.rs` `Refs.extra` | `u16` panics past 65,535 holders of one frame | `u32`, in task 3.1 (forks of one template share its frames). |
+| Other counters | `Node.children` (`u16`, bounded by `CHILDREN_MAX`), `Domain.members`, numbers and identifiers (`u32`), address-space tags (`u16`, reused, not one per cell) | — | Unchanged. |
+| Host lists | `templates`, `suspended`, `held_aside` (searched linearly) | as many as templates and suspended cells | Unchanged: suspended cells are listed one by one by the operator. |
+| Snapshot bundles | `rhizo-snapshot` `bundle.rs`: a 32-bit count, checked against `CELLS_MAX` | — | Format unchanged. A bundle of more than 65,536 cells is refused by an older kernel. |
+| `list`, `grants`, `approvals` replies | control protocol, one frame of 1 MiB; each `list` row walks the table twice | `list` fits 15,000 to 20,000 cells (1,363 with long labels and 64 rules); its time grows with the square of the cells | A known limit, refused cleanly since #371. Its owner is the host and control lane: the parts of #372 lift it. It holds up neither this nor 3.1: the fill runs inside the kernel and uses no `list`. |
+| Module list | control protocol | stops fitting before 2^18 cells | A known limit, same owner. |
+
+**Not changed.** Snapshot format, control protocol, `bench/baseline.json`.
+Only `CELLS_MAX`, the growth of `Tree.nodes` and the running sum of
+reserved roots change. `density.oom_parked_cells` reports whether its
+fill ended on memory or on this bound (D7, task 3.1); a fill that ends
+on the bound has missed the target.

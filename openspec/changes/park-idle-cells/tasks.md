@@ -17,5 +17,6 @@
 
 ## 3. Benchmarks
 
+- [ ] 3.0 The table of cells at 261,120 (D9): `CELLS_MAX`, `Tree.nodes` growing by an eighth above 2^16 nodes, reserved roots' running sum; verify `cargo test -p rhizo-cap`, the in-kernel `copies_leave_the_reserved_cells` on both architectures, and each row of D9's table timed in the VM at the bound (under 10 ms)
 - [ ] 3.1 `cell.parked_bytes`, `cell.unpark_us` and `density.oom_parked_cells` (D7), with their baselines; verify `cargo xtask bench --check` on both architectures meets the targets
 - [ ] 3.2 `density.returned_bytes` and `cell.report_insns` (D8) with their baselines, queued behind the baseline hotspot's holder; verify `cargo xtask bench --check` on both architectures, `density.returned_bytes` at least 90 % of the memory the forks touched with KVM
