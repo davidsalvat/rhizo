@@ -45,6 +45,56 @@ static LONGEST_DUE_NS: AtomicU64 = AtomicU64::new(0);
 /// Blocks reported since boot.
 static REPORTED: AtomicUsize = AtomicUsize::new(0);
 
+// DIAGNOSTIC ONLY (branch diag-ir, never merged): blocks reported on the
+// running path and on the idle path, blocks reported a second time (so
+// taken and freed again in between), and one bit per block reported.
+static DIAG_RUNNING: AtomicUsize = AtomicUsize::new(0);
+static DIAG_IDLE: AtomicUsize = AtomicUsize::new(0);
+static DIAG_AGAIN: AtomicUsize = AtomicUsize::new(0);
+static DIAG_ON_RUNNING: AtomicBool = AtomicBool::new(false);
+static DIAG_BITS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
+fn diag_note(blocks: &[u64]) {
+    let running = DIAG_ON_RUNNING.load(Ordering::Relaxed);
+    let c = if running { &DIAG_RUNNING } else { &DIAG_IDLE };
+    c.fetch_add(blocks.len(), Ordering::Relaxed);
+    for &at in blocks {
+        let b = (at / (BLOCK_FRAMES as u64 * 4096)) as usize;
+        if let Some(w) = DIAG_BITS.get(b / 64)
+            && w.fetch_or(1 << (b % 64), Ordering::Relaxed) & (1 << (b % 64)) != 0
+        {
+            DIAG_AGAIN.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// DIAGNOSTIC ONLY: `(running, idle, again, in_use)`, `in_use` the blocks
+/// reported once that hold an allocated frame now.
+pub fn diag() -> [usize; 4] {
+    let in_use = memory::with_frames(|f| {
+        let mut n = 0;
+        for (wi, w) in DIAG_BITS.iter().enumerate() {
+            let mut bits = w.load(Ordering::Relaxed);
+            while bits != 0 {
+                let b = wi * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let base = (b * BLOCK_FRAMES) as u64 * 4096;
+                if (0..BLOCK_FRAMES as u64).any(|i| f.is_allocated(base + i * 4096)) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    })
+    .unwrap_or(0);
+    [
+        DIAG_RUNNING.load(Ordering::Relaxed),
+        DIAG_IDLE.load(Ordering::Relaxed),
+        DIAG_AGAIN.load(Ordering::Relaxed),
+        in_use,
+    ]
+}
+
 /// How long a report waits for the device before it is given up on.
 pub(crate) const WAIT_NS: u64 = 1_000_000_000;
 
@@ -93,7 +143,9 @@ pub fn report_if_due() {
         && memory::with_frames(|f| f.freed_since_report() >= THRESHOLD).unwrap_or(false)
     {
         let t0 = crate::cell::now_ns();
+        DIAG_ON_RUNNING.store(true, Ordering::Relaxed);
         reports(true);
+        DIAG_ON_RUNNING.store(false, Ordering::Relaxed);
         LONGEST_DUE_NS.fetch_max(crate::cell::now_ns() - t0, Ordering::Relaxed);
     }
 }
@@ -227,6 +279,7 @@ fn send(aged: bool) -> Option<(usize, usize)> {
         ));
         return None;
     }
+    diag_note(&blocks[..n]);
     give_back(&blocks[..n]);
     REPORTED.fetch_add(n, Ordering::Relaxed);
     Some((n, room))
