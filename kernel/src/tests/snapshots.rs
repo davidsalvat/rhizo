@@ -20,6 +20,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_tracked_save_marks_pages_clean),
     ktest_case!(untracked_cells_have_no_clean_pages),
     ktest_case!(a_tracked_cell_short_of_frames_suspends),
+    ktest_case!(read_only_pages_changed_between_saves),
+    ktest_case!(kept_pages_through_forks_and_saves),
     ktest_case!(large_files_suspend_with_one_copy_of_room),
     ktest_case!(a_file_with_no_room_to_decode_is_refused),
     ktest_case!(a_file_of_holes_with_no_room_to_decode_is_refused),
@@ -532,6 +534,140 @@ fn a_tracked_cell_short_of_frames_suspends() {
     assert_eq!(ended(&host, id), (Ending::Exit(0), "checked\n".into()));
     drop(host);
     assert_eq!(memory_balance(), before, "every frame back");
+}
+
+/// `diff`, a diff of `snapshot` against `base` (a whole file), rebuilt as
+/// the host does: page for page, what a whole save of `snapshot` holds,
+/// the cell's memory. Returns the rebuilt file.
+fn rebuilt_is_whole(snapshot: &Snapshot, base: &[u8], diff: &[u8]) -> Vec<u8> {
+    let crc = crate::arch::mem::crc32c;
+    let machine = crate::arch::user::MACHINE;
+    let named = rhizo_snapshot::name_base(diff, &[1; 64], crc).expect("a diff");
+    let rebuilt = rhizo_snapshot::rebuild(&named, base, crc).expect("rebuilt");
+    let got = Snapshot::from_bytes(rebuilt.clone(), machine, crc).expect("valid");
+    let whole = from_file(snapshot);
+    assert_eq!(got.pages(), whole.pages());
+    for i in 0..whole.pages() {
+        assert_eq!(got.page(i), whole.page(i), "page {i}");
+    }
+    rebuilt
+}
+
+/// The pages of `snapshot` that are not writable, not write-or-execute
+/// and not clean, by address: what a diff of it holds that the cell could
+/// not write.
+fn read_only_changed(snapshot: &Snapshot) -> Vec<u64> {
+    let fixed = |i| {
+        let f = snapshot.page(i).flags;
+        !f.is_writable() && !f.contains(PageFlags::WRITE_OR_EXEC)
+    };
+    (0..snapshot.pages())
+        .filter(|&i| !snapshot.clean(i) && fixed(i))
+        .map(|i| snapshot.page(i).virt)
+        .collect()
+}
+
+/// `keeper` run with `mode` to `ready`, saved there with tracking (export
+/// id 7) and resumed `how`: its identifier and the file.
+fn keeper_saved(host: &mut Host, mode: &[u8], how: Resume) -> (u32, Vec<u8>) {
+    let crc = crate::arch::mem::crc32c;
+    let id = spawn(host, "keeper", &[mode, b"await"]);
+    while host.output(id) != Some(b"ready\n") {
+        host.step();
+    }
+    let mut snapshot = host.suspend(id).expect("live");
+    let base = snapshot.export_tracked(&DirectMap, crc, Some(7), None);
+    assert_eq!(read_only_changed(&snapshot), [], "every page kept but wx");
+    (
+        host.resume(snapshot, how, true, false).expect("resume"),
+        base,
+    )
+}
+
+/// Runs `id` until it printed `done`, suspends it and checks its diff
+/// against `base`; returns the snapshot and the read-only pages it holds
+/// as changed. The cell waits there until [`keeper_end`].
+fn keeper_done(host: &mut Host, id: u32, base: &[u8]) -> (Snapshot, Vec<u64>) {
+    let crc = crate::arch::mem::crc32c;
+    while !host.output(id).is_some_and(|o| o.ends_with(b"done\n")) {
+        host.step();
+        assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
+    }
+    let mut snapshot = host.suspend(id).expect("live");
+    let changed = read_only_changed(&snapshot);
+    let diff = snapshot.export_tracked(&DirectMap, crc, None, Some(7));
+    rebuilt_is_whole(&snapshot, base, &diff);
+    (snapshot, changed)
+}
+
+/// Spec `snapshots`, "Unchanged read-only pages" and "Changed behind
+/// read-only permissions" (change `smaller-diffs`, design D3): `keeper`,
+/// saved with tracking, changes its read-only pages each way it can, and
+/// the diff rebuilt against the first save is the cell's memory, page for
+/// page. A page changed is not kept, and nothing else is: with nothing
+/// changed, a diff holds no read-only page.
+fn read_only_pages_changed_between_saves() {
+    let cases: &[(&[u8], Resume, bool)] = &[
+        (b"none", Resume::Eager, false),
+        (b"none", Resume::Lazy, false),
+        (b"mprotect", Resume::Eager, true),
+        (b"mprotect", Resume::Lazy, true),
+        (b"protnone", Resume::Eager, true),
+        (b"remap", Resume::Eager, true),
+        (b"kernel", Resume::Eager, false),
+        (b"wx", Resume::Eager, false),
+        (b"file", Resume::Eager, false),
+    ];
+    for &(mode, how, one) in cases {
+        let mut host = Host::new();
+        let (id, base) = keeper_saved(&mut host, mode, how);
+        let (snapshot, changed) = keeper_done(&mut host, id, &base);
+        let what = core::str::from_utf8(mode).unwrap();
+        assert_eq!(changed.len(), one as usize, "{what} {how:?}: {changed:x?}");
+        keeper_end(&mut host, snapshot, how);
+    }
+}
+
+/// Which save a kept page refers to (design D2 of `smaller-diffs`): a
+/// fork of a tracked cell, its copies each changing a read-only page; an
+/// ordinary save between two tracked ones; and a second tracked save,
+/// against which a diff of nothing changed holds no read-only page. Each
+/// diff rebuilt is the cell's memory.
+fn kept_pages_through_forks_and_saves() {
+    let crc = crate::arch::mem::crc32c;
+    let mut host = Host::new();
+    let (id, base) = keeper_saved(&mut host, b"mprotect", Resume::Eager);
+    let child = host.fork(id, 1).expect("forked")[0];
+    for cell in [id, child] {
+        let (snapshot, changed) = keeper_done(&mut host, cell, &base);
+        assert_eq!(changed.len(), 1, "{changed:x?}");
+        keeper_end(&mut host, snapshot, Resume::Eager);
+    }
+    let (id, base) = keeper_saved(&mut host, b"none", Resume::Lazy);
+    let (mut snapshot, _) = keeper_done(&mut host, id, &base);
+    drop(snapshot.export(&DirectMap, crc));
+    let diff = snapshot.export_tracked(&DirectMap, crc, Some(8), Some(7));
+    let second = rebuilt_is_whole(&snapshot, &base, &diff);
+    let id = host
+        .resume(snapshot, Resume::Lazy, true, false)
+        .expect("resume");
+    host.step();
+    let mut snapshot = host.suspend(id).expect("live");
+    assert_eq!(read_only_changed(&snapshot), []);
+    let diff = snapshot.export_tracked(&DirectMap, crc, None, Some(8));
+    rebuilt_is_whole(&snapshot, &second, &diff);
+    keeper_end(&mut host, snapshot, Resume::Lazy);
+}
+
+/// Resumes `keeper`'s `snapshot` `how`, lets it check its pages and runs
+/// it to its end.
+fn keeper_end(host: &mut Host, snapshot: Snapshot, how: Resume) {
+    let id = host.resume(snapshot, how, true, false).expect("resume");
+    assert!(host.write_file(id, b"/check", b""));
+    while host.finished(id).is_none() {
+        host.step();
+    }
+    assert_eq!(ended(host, id), (Ending::Exit(0), "".into()));
 }
 
 /// An idle cell holding an 8 MiB file, and the kernel's frames that cells

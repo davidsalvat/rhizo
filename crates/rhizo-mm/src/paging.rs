@@ -43,6 +43,11 @@ impl PageFlags {
     /// the entry that [`EntryFormat::leaf`] sets, read back with
     /// [`EntryFormat::is_clean`]; callers pass it without `WRITABLE`.
     pub const CLEAN: Self = Self(1 << 6);
+    /// Not writable, and unchanged since a tracked save (change
+    /// `smaller-diffs`, design D2): a software bit of the entry that
+    /// [`EntryFormat::leaf`] sets, read back with [`EntryFormat::is_kept`].
+    /// Unlike `CLEAN`, a write to such a page is still refused.
+    pub const KEPT: Self = Self(1 << 7);
 
     /// Read-only, executable, kernel-only, normal memory.
     pub const fn empty() -> Self {
@@ -155,6 +160,9 @@ pub trait EntryFormat {
     /// A leaf entry with the clean mark set or cleared (a bit the hardware
     /// ignores).
     fn with_clean(entry: u64, clean: bool) -> u64;
+    /// Whether a leaf entry carries the kept mark ([`PageFlags::KEPT`]).
+    /// Not in [`flags`](Self::flags): only capture looks for it.
+    fn is_kept(entry: u64) -> bool;
 }
 
 /// x86_64 4-level paging entries.
@@ -175,6 +183,10 @@ mod x86 {
     pub const WX: u64 = 1 << 10;
     /// Available to software: the clean mark (change `diff-save`).
     pub const CLEAN: u64 = 1 << 11;
+    /// Ignored by the hardware in a leaf: the kept mark (change
+    /// `smaller-diffs`). Bits 52 to 58 of a table entry above a last-level
+    /// table count copies (`cow-small-pages`), never of a leaf.
+    pub const KEPT: u64 = 1 << 52;
     pub const ADDR: u64 = 0x000f_ffff_ffff_f000;
 }
 
@@ -206,6 +218,9 @@ impl EntryFormat for X86_64 {
         }
         if flags.contains(PageFlags::CLEAN) {
             e |= x86::CLEAN;
+        }
+        if flags.contains(PageFlags::KEPT) {
+            e |= x86::KEPT;
         }
         e
     }
@@ -292,6 +307,10 @@ impl EntryFormat for X86_64 {
             entry & !x86::CLEAN
         }
     }
+
+    fn is_kept(entry: u64) -> bool {
+        entry & x86::KEPT != 0
+    }
 }
 
 /// AArch64 stage-1 translation entries (4 KiB granule, 48-bit VA).
@@ -326,6 +345,9 @@ mod a64 {
     /// Reserved for software in leaf descriptors: the clean mark (change
     /// `diff-save`).
     pub const CLEAN: u64 = 1 << 57;
+    /// Reserved for software in leaf descriptors: the kept mark (change
+    /// `smaller-diffs`).
+    pub const KEPT: u64 = 1 << 58;
     /// Table descriptors: `APTable[1]`, no writes at the levels below.
     pub const AP_TABLE_READ_ONLY: u64 = 1 << 62;
     pub const ADDR: u64 = 0x0000_ffff_ffff_f000;
@@ -368,6 +390,9 @@ impl EntryFormat for Aarch64 {
         }
         if flags.contains(PageFlags::CLEAN) {
             e |= a64::CLEAN;
+        }
+        if flags.contains(PageFlags::KEPT) {
+            e |= a64::KEPT;
         }
         e
     }
@@ -462,6 +487,10 @@ impl EntryFormat for Aarch64 {
         } else {
             entry & !a64::CLEAN
         }
+    }
+
+    fn is_kept(entry: u64) -> bool {
+        entry & a64::KEPT != 0
     }
 }
 
@@ -703,7 +732,9 @@ impl<F: EntryFormat> PageTable<F> {
 
     /// [`for_each_lower_leaf`](Self::for_each_lower_leaf), but with
     /// `marks`, a clean page (change `diff-save`, design D1) is reported as
-    /// its cell sees it: writable, with [`PageFlags::CLEAN`]. Only a cell
+    /// its cell sees it: writable, with [`PageFlags::CLEAN`]; and a kept one
+    /// (change `smaller-diffs`, design D2) with its own flags and `CLEAN`,
+    /// unchanged since the save as a clean page is. Only a cell
     /// saved with tracking has clean pages: any other walk skips the test.
     pub fn for_each_lower_leaf_marked(
         &self,
@@ -744,9 +775,12 @@ impl<F: EntryFormat> PageTable<F> {
                     let virt = base + (i << (12 + 9 * level));
                     if F::is_leaf(entry, level) {
                         let size = PageSize::from_leaf_level(level);
-                        let flags = match MARKS && F::is_clean(entry) {
-                            true => F::flags(entry) | PageFlags::WRITABLE | PageFlags::CLEAN,
-                            false => F::flags(entry),
+                        let flags = match MARKS {
+                            true if F::is_clean(entry) => {
+                                F::flags(entry) | PageFlags::WRITABLE | PageFlags::CLEAN
+                            }
+                            true if F::is_kept(entry) => F::flags(entry) | PageFlags::CLEAN,
+                            _ => F::flags(entry),
                         };
                         f(virt, F::address(entry) & !(size.bytes() - 1), size, flags);
                     } else {
@@ -1466,6 +1500,38 @@ mod tests {
         assert!(!X86_64::is_clean(cow));
         let cow = Aarch64::with_cow(Aarch64::leaf(0, PageSize::Small, read_only), true);
         assert!(!Aarch64::is_clean(cow));
+    }
+
+    /// The kept mark (change `smaller-diffs`) is a bit the hardware leaves
+    /// to software in a leaf (x86_64 bit 52, above the address; AArch64
+    /// bit 58, the last one reserved for software), changes no permission
+    /// or address, and is not the clean mark.
+    #[test]
+    fn kept_bit_in_both_encodings() {
+        let read_only = PageFlags::USER | PageFlags::NO_EXECUTE;
+        let kept = read_only | PageFlags::KEPT;
+        for size in [PageSize::Small, PageSize::Large] {
+            let x = X86_64::leaf(0x20_0000, size, kept);
+            assert_eq!(x, X86_64::leaf(0x20_0000, size, read_only) | 1 << 52);
+            let a = Aarch64::leaf(0x20_0000, size, kept);
+            assert_eq!(a, Aarch64::leaf(0x20_0000, size, read_only) | 1 << 58);
+            assert!(X86_64::is_kept(x) && Aarch64::is_kept(a));
+            assert!(!X86_64::is_clean(x) && !Aarch64::is_clean(a));
+            assert_eq!(
+                (X86_64::flags(x), X86_64::address(x)),
+                (read_only, 0x20_0000)
+            );
+            assert_eq!(
+                (Aarch64::flags(a), Aarch64::address(a)),
+                (read_only, 0x20_0000)
+            );
+            assert!(X86_64::is_kept(X86_64::with_address(x, 0x40_0000)));
+            assert!(Aarch64::is_kept(Aarch64::with_address(a, 0x40_0000)));
+        }
+        let clean = X86_64::leaf(0, PageSize::Small, read_only | PageFlags::CLEAN);
+        assert!(!X86_64::is_kept(clean));
+        let clean = Aarch64::leaf(0, PageSize::Small, read_only | PageFlags::CLEAN);
+        assert!(!Aarch64::is_kept(clean));
     }
 
     #[test]

@@ -630,7 +630,8 @@ impl Snapshot {
     /// of it, every clean page a base page record (the host names the base
     /// by digest before loading it). With `id`, the file's export id: then
     /// the snapshot holds `id` as the cell's last tracked save, and every
-    /// writable page is clean, unchanged since this save. A diff without
+    /// page but write-or-execute ones is clean, unchanged since this save
+    /// (read-only ones too: change `smaller-diffs`, design D2). A diff without
     /// `id` changes neither, so the next diff is still against `since`.
     pub fn export_tracked(
         &mut self,
@@ -648,8 +649,7 @@ impl Snapshot {
             for i in 0..self.page_count() {
                 let flags = self.page(i).flags;
                 let at = self.records + i * RECORD + CLEAN_AT;
-                self.bytes[at] =
-                    (flags.is_writable() && !flags.contains(PageFlags::WRITE_OR_EXEC)) as u8;
+                self.bytes[at] = !flags.contains(PageFlags::WRITE_OR_EXEC) as u8;
             }
             self.tracked = true;
         }
@@ -1545,8 +1545,13 @@ impl Snapshot {
         let page = self.page(index);
         // A clean page is mapped read-only with the clean mark: its first
         // write makes it writable and not clean (design D1 of `diff-save`).
-        let flags = match self.tracked && page.flags.is_writable() && self.clean(index) {
-            true => PageFlags::USER | PageFlags::NO_EXECUTE | PageFlags::CLEAN,
+        // A clean read-only page keeps its flags, with the kept mark
+        // (design D2 of `smaller-diffs`).
+        let flags = match self.tracked && self.clean(index) {
+            true if page.flags.is_writable() => {
+                PageFlags::USER | PageFlags::NO_EXECUTE | PageFlags::CLEAN
+            }
+            true => page.flags | PageFlags::KEPT,
             false => page.flags,
         };
         if let Data::Frame(phys) = page.data
