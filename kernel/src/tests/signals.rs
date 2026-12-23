@@ -475,11 +475,14 @@ fn siginfo_hides_the_sender() {
     assert!(host.kill(parent));
 }
 
-/// Spec `isolation`, "A signal storm": a cell sends its child 100 000
-/// signals while the child blocks them all. Standard signals pending
-/// coalesce, real-time ones queue up to `RT_QUEUED_MAX` (64) and the
-/// sender then gets `EAGAIN`; a cell next to them still finishes, and
-/// every frame of memory comes back.
+/// Spec `isolation`, "Storm": a cell sends its child 100 000 signals
+/// while the child blocks them all. Standard signals coalesce: the child
+/// finds each once. Real-time ones stop at 64 with `EAGAIN`: the child
+/// finds 64, the sender is refused (some real-time signals the sender
+/// was not refused are dropped when the host posts them past the child's
+/// queue, design As built, task 2.4). The child's kernel memory stays
+/// within its limit, a cell next to them finishes, and every frame comes
+/// back.
 fn signal_storm() {
     let before = memory_balance();
     storm_next_to_a_neighbour();
@@ -497,18 +500,34 @@ fn storm_next_to_a_neighbour() {
         .expect("number 2");
     let chatter = spawn(&mut host, "chatter", &[b"c"]);
     assert!(host.write_file(storm, b"/go", b""));
-    // 100 000 tries, SIGKILL and SIGSTOP left out: 96 874 sends, 45 327
-    // of the 29 standard signals a cell may block and 51 547 real-time.
-    let sent = "ready\nsent 45391 full 51483 other 0\n";
-    host.run(|h| h.output(storm) == Some(sent.as_bytes()) && h.finished(chatter).is_some());
+    let done = |h: &mut Host| {
+        h.output(storm)
+            .is_some_and(|o| o.starts_with(b"ready\nsent ") && o.ends_with(b"\n"))
+    };
+    host.run(|h| done(h) && h.finished(chatter).is_some());
     assert_eq!(ended(&host, chatter), (Ending::Exit(0), "c\nc\nc\n".into()));
+    let charged = host.charged_frames(blocker).expect("live") * FRAME_SIZE;
+    assert!(charged <= 8 * MIB, "the child holds {charged} bytes");
+    let line =
+        alloc::string::String::from_utf8_lossy(host.output(storm).expect("live")).into_owned();
+    let n: alloc::vec::Vec<u32> = line
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|w| w.parse().ok())
+        .collect();
+    let [sent, full, other] = n[..] else {
+        panic!("storm printed {line:?}")
+    };
+    // 100 000 tries, SIGKILL and SIGSTOP left out: 96 874 sends, 45 327
+    // of them of the 29 standard signals a cell may block.
+    assert_eq!((sent + full, other), (96_874, 0), "{line}");
+    assert!(sent >= 45_327 + 64 && full > 0, "{line}");
     assert!(host.write_file(blocker, b"/end", b""));
     host.run(|h| h.finished(blocker).is_some());
     let took = "ready\nstandard 29 realtime 64\n";
     assert_eq!(ended(&host, blocker), (Ending::Exit(0), took.into()));
     assert!(host.write_file(storm, b"/end", b""));
     host.run(|h| h.finished(storm).is_some());
-    assert_eq!(ended(&host, storm), (Ending::Exit(0), sent.into()));
+    assert_eq!(ended(&host, storm).0, Ending::Exit(0));
 }
 
 /// Spec `isolation`, "Random calls with handlers": the fuzzer of
