@@ -3105,6 +3105,44 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`killed` for the helper, `running` for the other",
         )?;
         refused_with(&["freeze", &tools], "it was killed")?;
+        // No new cell of a scoped client leaves the subtree when its parent
+        // ends; one the operator started so does. After the audit's checks:
+        // these refusals would fold into the one above.
+        let run_under = |parent: &str, more: &[&str]| -> Result<u32> {
+            let small = [
+                "run",
+                "idle",
+                "--parent",
+                parent,
+                "--sockets",
+                "0",
+                "--detach",
+            ];
+            ok(&[&small[..], more].concat()).map(|out| id(&started(out)))
+        };
+        let operator = || -> Result<(u32, u32)> {
+            let above = run_under(&agent, &["--mem", "8M", "--cells", "1"])?;
+            let promote = ["--mem", "4M", "--cells", "0", "--on-parent-end", "promote"];
+            Ok((above, run_under(&above.to_string(), &promote)?))
+        };
+        let scope = Scope::start(rhizo, &state, id(&agent))?;
+        let leaver = scope
+            .connect()
+            .and_then(|mut stream| scoped_promotions(&mut stream, id(&agent), &operator))
+            .map_err(|e| {
+                fail(
+                    &e,
+                    "refused as denied, and the operator's promotion as before",
+                )
+            })?;
+        drop(scope);
+        let out = ok(&["ps"])?;
+        must(
+            line_of(&out, &leaver.to_string(), "running"),
+            "a cell the operator started with `--on-parent-end promote` outlives its parent",
+            &format!("a line `{leaver} running ...`"),
+        )?;
+        ok(&["kill", &leaver.to_string()])?;
         // The whole subtree ends.
         ok(&["kill", &agent, "--tree"])?;
         let out = ok(&["ps"])?;
@@ -4748,6 +4786,103 @@ fn ended_rows(rhizo: &Path, state: &Path, ok: &dyn Fn(&[&str]) -> Result<String>
         ok(&["kill", cell])?;
     }
     Ok(())
+}
+
+/// Spec `control-plane`, "Promotion under a scope" (change
+/// `refuse-scoped-promotion`): over `stream`, scoped to cell `root`, no new
+/// cell may be one that is promoted when its parent ends, nor a copy of a
+/// cell the `operator` gave that policy; ending its parent is allowed, and
+/// the cell, returned, goes by the operator's decision.
+fn scoped_promotions(
+    stream: &mut UnixStream,
+    root: u32,
+    operator: &dyn Fn() -> Result<(u32, u32)>,
+) -> Result<u32> {
+    use std::os::fd::AsRawFd;
+    let mut next = 200;
+    let mut call = |request: &Request, fd: Option<i32>| {
+        next += 1;
+        match fd {
+            Some(fd) => send_with(stream, &request.encode(next), fd)?,
+            None => stream
+                .write_all(&request.encode(next))
+                .map_err(|e| e.to_string())?,
+        }
+        read_reply(stream, next)
+    };
+    let cells = |call: &mut dyn FnMut(&Request, Option<i32>) -> Result<Message>| match call(
+        &Request::List,
+        None,
+    )? {
+        Message::Done {
+            body: Body::List(rows),
+            ..
+        } => Ok(rows.iter().map(|c| c.id).collect::<Vec<_>>()),
+        other => Err(format!("a scoped list: {other:?}")),
+    };
+    let promoted = Placement {
+        parent: root,
+        on_parent_end: rhizo_control::OnParentEnd::Promote,
+        limits: rhizo_control::Limits {
+            memory: 1 << 20,
+            cpu_ns: u64::MAX,
+            sockets: 0,
+            cells: 0,
+        },
+        ..Placement::root()
+    };
+    let fork = |cell, placement: &Placement| Request::Fork {
+        cell,
+        n: 1,
+        watch: false,
+        placement: placement.clone(),
+    };
+    let (from, _into) = std::io::pipe().map_err(|e| e.to_string())?;
+    let load = Request::Load {
+        size: 4096,
+        template: false,
+        host: rhizo_control::Host {
+            ip: [10, 0, 2, 2],
+            port: 9,
+            token: 1,
+        },
+        placement: promoted.clone(),
+        bind: Vec::new(),
+        bind_accel: Vec::new(),
+    };
+    let run = Request::Run(Run {
+        image: b"idle".to_vec(),
+        placement: promoted.clone(),
+        ..Run::default()
+    });
+    let last = cells(&mut call)?.into_iter().max().unwrap_or(0);
+    let mut denied = |request: &Request, fd| match call(request, fd)? {
+        Message::Failed {
+            error: rhizo_control::Error::Denied,
+            message,
+            ..
+        } if String::from_utf8_lossy(&message).contains("promoted at its parent's end") => Ok(()),
+        got => Err(format!(
+            "scoped to cell {root}: {request:?} would leave the subtree: {got:?}"
+        )),
+    };
+    denied(&run, None)?;
+    denied(&load, Some(from.as_raw_fd()))?;
+    let (above, leaver) = operator()?;
+    denied(&fork(leaver, &promoted), None)?;
+    denied(&fork(leaver, &Placement::root()), None)?;
+    let now = cells(&mut call)?;
+    if now.last() != Some(&leaver) || now.iter().filter(|&&c| c > last).count() != 2 {
+        return Err(format!("refused promotions made cells: {now:?}"));
+    }
+    match call(&Request::Kill(above), None)? {
+        Message::Done { .. } => {}
+        got => return Err(format!("scoped to cell {root}: kill {above}: {got:?}")),
+    }
+    match cells(&mut call)? {
+        left if left.contains(&leaver) => Err(format!("cell {leaver} was not promoted")),
+        _ => Ok(leaver),
+    }
 }
 
 /// Spec `control-plane`, "Scoped transfers" and "Minimum transfer rate"

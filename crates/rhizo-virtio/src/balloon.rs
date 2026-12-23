@@ -122,8 +122,7 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioBalloon<R, M> {
         self.queue.offer(&mut self.mem, 0);
         self.queue.publish(&mut self.mem, &mut self.regs);
         loop {
-            self.regs.barrier();
-            if self.queue.take_used(&self.mem).is_some() {
+            if self.queue.take_used(&self.mem, &mut self.regs).is_some() {
                 return true;
             }
             if give_up() {

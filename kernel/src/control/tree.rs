@@ -605,6 +605,29 @@ impl Server {
         };
         let inside = |s: &Self, cell: u32| s.inside(top, cell);
         let placed = |s: &Self, p: &Placement| p.parent != 0 && inside(s, p.parent);
+        // A cell promoted when its parent ends would leave the subtree, and
+        // a client may end that parent; a copy has its source's policy.
+        let leaves = match request {
+            Request::Run(run) => run.placement.on_parent_end == wire::OnParentEnd::Promote,
+            Request::Load { placement, .. } => {
+                placement.on_parent_end == wire::OnParentEnd::Promote
+            }
+            Request::Fork {
+                cell, placement, ..
+            } => {
+                placement.on_parent_end == wire::OnParentEnd::Promote
+                    || self
+                        .cells
+                        .iter()
+                        .find(|e| e.id == *cell && matches!(e.place, Place::Live(_)))
+                        .and_then(|e| self.host.tree().get(e.cell))
+                        .is_some_and(|n| n.on_parent_end() == cap::OnParentEnd::Promote)
+            }
+            _ => false,
+        };
+        if leaves {
+            return out("a cell promoted at its parent's end");
+        }
         match request {
             Request::List => {
                 let rows = self
