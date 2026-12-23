@@ -116,6 +116,10 @@ remembers the new domain.
   of domain either.
 - Threads of one cell that join on another CPU go through the same
   compare.
+- The return stack is filled after IBPB because not every CPU's IBPB
+  empties it. 32 entries is what [mainline Linux](https://github.com/torvalds/linux/blob/master/arch/x86/include/asm/nospec-branch.h)
+  counts as all of them; no vendor figure per CPU was found. Where IBPB is
+  not offered there is no fill either: it would close returns alone.
 
 **AArch64** has no barrier to issue from EL1. With CSV2, predictions are
 separated by address-space tag, which each cell has of its own. What is

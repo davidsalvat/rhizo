@@ -56,7 +56,9 @@ fn every_cpu() -> Vec<(u32, u32)> {
 }
 
 /// Two roots taking turns: one barrier per turn (spec `isolation`, two
-/// domains).
+/// domains). `step` runs cells on the boot CPU alone, however many there
+/// are: only `run` gives the others the scheduler, and it takes it back
+/// from them before it returns. So no other CPU can take one of the two.
 fn a_change_of_domain_takes_one_barrier() {
     let mut host = Host::new();
     let cells = [(); 2].map(|()| spawn(&mut host, "yielder", &[]));
@@ -130,7 +132,9 @@ fn a_moved_cell_takes_a_barrier_on_every_cpu() {
     for id in cells.into_iter().rev() {
         assert!(host.kill(id));
     }
-    host.run_until(now_ns() + 50_000_000, |_| false);
+    host.run_until(now_ns() + 5_000_000_000, |_| {
+        every_cpu().iter().any(|c| c.0 == new)
+    });
     let mut ran = 0;
     for (cpu, (was, is)) in before.iter().zip(every_cpu()).enumerate() {
         let entered = is.0 == new;
