@@ -881,6 +881,14 @@ impl Tables {
             .flatten()
             .filter(|o| matches!(***o, Object::Pipe { .. }))
             .count() as u32;
+        let interests = objects
+            .iter()
+            .flatten()
+            .map(|o| match &**o {
+                Object::Epoll(list) => list.len() as u64,
+                _ => 0,
+            })
+            .sum();
         Ok(Tables {
             inodes,
             descs,
@@ -891,6 +899,7 @@ impl Tables {
             names,
             socket_descs,
             pipes,
+            interests,
             objects,
             released: Vec::new(),
             fd_limit: FD_MAX,

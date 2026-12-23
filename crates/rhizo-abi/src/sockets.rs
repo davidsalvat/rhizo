@@ -187,6 +187,18 @@ pub(crate) fn socket_fd<F, M, T, A: Frames, S: Services>(
     Ok(fd)
 }
 
+/// Whether the kernel has what the card would take for `h` to connect or
+/// send to `to`: set aside for a cell with a memory limit, which counts its
+/// sockets at their full size, and asked of the kernel for one without.
+fn card_room<F, M, T, A: Frames, S: Services>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    h: Handle,
+    to: Option<&Addr>,
+) -> bool {
+    let bytes = cx.net.net().card_bytes(h, to);
+    bytes == 0 || cx.reserved() || cx.services.can_store(bytes)
+}
+
 /// A descriptor for new socket `h` (released if none is free), the
 /// socket counted against the cell's memory at its full size (design D4
 /// and D23 of `add-cell-hierarchy`) until its last descriptor closes.
@@ -379,6 +391,9 @@ pub(crate) fn connect<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servic
             }
         };
         let nonblocking = cx.fs.nonblocking(fd as u32).unwrap_or(false);
+        if ty == Type::Stream && !card_room(cx, h, Some(&to)) {
+            return Err(-ENOMEM);
+        }
         match cx.net.net().connect(h, &to) {
             Ok(()) => {}
             // Through the network card the handshake takes time: a blocking
@@ -462,6 +477,9 @@ fn send_bytes<F, M, T, A: Frames, S: Services>(
     // Its queues were counted with the socket (`rhizo_net::SOCKET_BYTES`).
     if !cx.has_counted(bytes.len() as u64) {
         return -ENOBUFS;
+    }
+    if !card_room(cx, h, dest) {
+        return -ENOMEM;
     }
     match cx.net.net().send(h, bytes, dest) {
         Ok(n) => n as i64,
