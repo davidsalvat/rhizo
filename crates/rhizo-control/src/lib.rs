@@ -43,6 +43,7 @@ extern crate alloc;
 
 pub mod audit;
 pub mod cell;
+pub mod part;
 
 use alloc::vec::Vec;
 
@@ -57,11 +58,12 @@ use alloc::vec::Vec;
 /// cells: a flag at the end of `run`, the floor's `index` rules, and the
 /// lockfiles cells ask for modules with, design D5; and a CPU profile in
 /// the same byte at the end of `run`, design D6 of `add-cpu-profile`; 7:
-/// tracked and diff saves, design D5 of `diff-save`).
-pub const VERSION: u8 = 7;
+/// tracked and diff saves, design D5 of `diff-save`; 8: lists in parts,
+/// design D1 of `list-in-parts`).
+pub const VERSION: u8 = 8;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u8 = 6;
+pub const PREVIOUS: u8 = 7;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.
@@ -122,6 +124,7 @@ mod kind {
     pub const MODULES: u8 = 0x1f;
     pub const UNLOAD_MODULE: u8 = 0x20;
     pub const MODULE_REQUESTS: u8 = 0x21;
+    pub const FROM: u8 = 0x22;
     // Kernel to host.
     pub const HELLO: u8 = 0x80;
     pub const DONE: u8 = 0x81;
@@ -421,7 +424,7 @@ impl Decoder {
 
 /// Appends little-endian fields to a payload.
 #[derive(Debug, Default)]
-struct Writer(Vec<u8>);
+pub struct Writer(Vec<u8>);
 
 impl Writer {
     fn u8(&mut self, v: u8) -> &mut Self {
@@ -1106,6 +1109,12 @@ impl Default for Run {
 pub enum Request {
     /// Start a cell; replies [`Body::Cell`].
     Run(Run),
+    /// The rows of `list`, `grants` or `approvals` numbered from `from` on
+    /// (version 8, design D1 of `list-in-parts`); replies [`Body::Part`].
+    From {
+        from: u32,
+        request: alloc::boxed::Box<Request>,
+    },
     /// Every cell the kernel knows; replies [`Body::List`].
     List,
     /// Suspend a running cell into a snapshot; replies [`Body::Bytes`],
@@ -1369,9 +1378,9 @@ impl Request {
 
     /// The frame of this request in `version` ([`VERSION`] or
     /// [`PREVIOUS`]); [`Error::Version`] if that version cannot say it
-    /// (a save's tracking flags).
+    /// (a listing in parts).
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
-        let v7 = match version {
+        let v8 = match version {
             VERSION => true,
             PREVIOUS => false,
             _ => return Err(Error::Version),
@@ -1461,9 +1470,6 @@ impl Request {
                 // diff flag: one encoding each.
                 let flags = (*track as u8 * SAVE_TRACK) | (since.is_some() as u8 * SAVE_DIFF);
                 if flags != 0 {
-                    if !v7 {
-                        return Err(Error::Version);
-                    }
                     w.u8(0).u8(flags);
                     if let Some(since) = since {
                         w.u64(*since);
@@ -1567,6 +1573,13 @@ impl Request {
                 w.u32(*root).u8(inner[3]).bytes(&inner[HEADER_LEN..]);
                 kind::SCOPED
             }
+            Request::From { .. } if !v8 => return Err(Error::Version),
+            Request::From { from, request } => {
+                // Another than a list is written, and refused when read.
+                let inner = request.encode_as(version, 0)?;
+                w.u32(*from).u8(inner[3]).bytes(&inner[HEADER_LEN..]);
+                kind::FROM
+            }
             Request::Approvals => kind::APPROVALS,
             Request::Answer { id, approve } => {
                 w.u32(*id).u8(*approve as u8);
@@ -1615,13 +1628,13 @@ impl Request {
     /// The request a frame carries, in its version ([`VERSION`] or
     /// [`PREVIOUS`]).
     pub fn decode(frame: &Frame) -> Result<Self, Error> {
-        let v7 = match frame.version {
+        let v8 = match frame.version {
             VERSION => true,
             PREVIOUS => false,
             _ => return Err(Error::Version),
         };
         let mut r = Reader(&frame.payload);
-        let request = Self::read(frame.kind, &mut r, v7, true)?;
+        let request = Self::read(frame.kind, &mut r, v8, true)?;
         r.end()?;
         Ok(request)
     }
@@ -1660,7 +1673,7 @@ impl Request {
     }
 
     /// The request of `kind` in `r`; `outer`: it may be a scoped one.
-    fn read(kind: u8, r: &mut Reader<'_>, v7: bool, outer: bool) -> Result<Self, Error> {
+    fn read(kind: u8, r: &mut Reader<'_>, v8: bool, outer: bool) -> Result<Self, Error> {
         let tree = Reader::flag;
         let request = match kind {
             kind::RUN => Request::Run(Self::read_run(r)?),
@@ -1725,7 +1738,7 @@ impl Request {
                         track: false,
                         since: None,
                     },
-                    Some(0) if v7 => {
+                    Some(0) => {
                         let flags = r.u8()?;
                         if flags == 0 || flags & !(SAVE_TRACK | SAVE_DIFF) != 0 {
                             return Err(Error::Malformed);
@@ -1827,7 +1840,7 @@ impl Request {
                 let kind = r.u8()?;
                 let payload = r.bytes()?;
                 let mut inner = Reader(&payload);
-                let request = Self::read(kind, &mut inner, v7, false)?;
+                let request = Self::read(kind, &mut inner, v8, false)?;
                 inner.end()?;
                 Request::Scoped {
                     root,
@@ -1835,6 +1848,21 @@ impl Request {
                 }
             }
             kind::SCOPED => return Err(Error::Malformed), // nested
+            kind::FROM if v8 => {
+                let from = r.u32()?;
+                let kind = r.u8()?;
+                if !matches!(kind, kind::LIST | kind::GRANTS | kind::APPROVALS) {
+                    return Err(Error::Malformed);
+                }
+                let payload = r.bytes()?;
+                let mut inner = Reader(&payload);
+                let request = Self::read(kind, &mut inner, v8, false)?;
+                inner.end()?;
+                Request::From {
+                    from,
+                    request: alloc::boxed::Box::new(request),
+                }
+            }
             kind::FLOOR => Request::Floor {
                 deny: r.rules()?,
                 carved: r.rules()?,
@@ -2015,6 +2043,268 @@ pub enum Body {
     Modules(Vec<ModuleInfo>),
     /// Lockfiles cells asked for modules with (version 6).
     ModuleRequests(Vec<ModuleRequest>),
+    /// Part of a listing, the rows from a number on (version 8, design D1
+    /// of `list-in-parts`): `body` has them.
+    Part {
+        /// The first number not examined: where the next part starts.
+        next: u32,
+        /// Above every number there is, or 0 when nothing is left.
+        end: u32,
+        /// Module children the listing leaves out: memory had no room to
+        /// enter them in the kernel's table.
+        left_out: u32,
+        body: alloc::boxed::Box<Body>,
+    },
+}
+
+impl CellInfo {
+    /// Its row in a list: `more` when some row there is a module child or
+    /// holds a policy.
+    fn write(&self, w: &mut Writer, more: bool) {
+        w.u32(self.id).bytes(&self.image);
+        self.state.write(w);
+        let Some(t) = &self.tree else {
+            w.u8(0);
+            return;
+        };
+        w.u8(1).u32(t.parent).u32(t.root).bytes(&t.label);
+        w.limits(&t.limits).egress(&t.egress);
+        if more {
+            w.u8(t.module as u8);
+            match &t.modules {
+                None => w.u8(0),
+                Some(m) => w.u8(1).modules(m),
+            };
+        }
+    }
+}
+
+impl GrantInfo {
+    fn write(&self, w: &mut Writer) {
+        w.u32(self.id).u32(self.holder);
+        match self.object {
+            Held::Cell(c) => w.u8(0).u32(c),
+            Held::Endpoint(e) => w.u8(1).u32(e),
+            Held::Accel(a) => w.u8(2).u32(a),
+        };
+        w.u16(self.rights).bytes(&self.label).u32(self.grantor);
+        match self.parent {
+            None => w.u8(0),
+            Some(p) => w.u8(1).u32(p),
+        };
+    }
+}
+
+impl Body {
+    fn write(&self, w: &mut Writer) {
+        match self {
+            Body::None => {
+                w.u8(0);
+            }
+            Body::Cell(id) => {
+                w.u8(1).u32(*id);
+            }
+            Body::Cells(ids) => {
+                w.u8(2).list(ids, |w, id| {
+                    w.u32(*id);
+                });
+            }
+            Body::Bytes(n) => {
+                w.u8(3).u64(*n);
+            }
+            Body::Saved { bytes, export_id } => {
+                w.u8(3).u64(*bytes).u64(*export_id);
+            }
+            // Which cells are module children and their policies
+            // (version 5) have a tag of their own (8); a list
+            // without either keeps tag 4, the bytes it always had.
+            Body::List(cells) => {
+                let more = cells.iter().any(|c| {
+                    c.tree
+                        .as_ref()
+                        .is_some_and(|t| t.module || t.modules.is_some())
+                });
+                w.u8(if more { 8 } else { 4 })
+                    .list(cells, |w, c| c.write(w, more));
+            }
+            Body::Stats(s) => {
+                w.u8(5)
+                    .u32(s.running)
+                    .u32(s.suspended)
+                    .u32(s.ended)
+                    .u32(s.templates)
+                    .u64(s.snapshot_bytes)
+                    .u64(s.memory_total)
+                    .u64(s.memory_free);
+            }
+            Body::Grants(grants) => {
+                w.u8(6).list(grants, |w, g| g.write(w));
+            }
+            Body::Approvals(waiting) => {
+                w.u8(7).list(waiting, |w, (id, a)| {
+                    w.u32(*id);
+                    a.write(w);
+                });
+            }
+            Body::Modules(modules) => {
+                w.u8(10).list(modules, |w, m| {
+                    w.bytes(&m.name).bytes(&m.version);
+                    w.0.extend_from_slice(&m.digest);
+                    w.u8(m.unsigned as u8).u32(m.template);
+                    w.list(&m.children, |w, c| {
+                        w.u32(*c);
+                    });
+                });
+            }
+            Body::ModuleRequests(asked) => {
+                w.u8(11).list(asked, |w, m| {
+                    w.u32(m.id).u32(m.cell).bytes(&m.lockfile);
+                });
+            }
+            Body::Accels(accels) => {
+                w.u8(9).list(accels, |w, a| {
+                    w.u32(a.id).bytes(&a.name).u32(a.models);
+                    w.accel_budget(&a.budget).list(&a.held, |w, u| {
+                        w.u32(u.grant).u32(u.holder).u32(u.domain);
+                        w.accel_budget(&u.budget).u32(u.sessions);
+                    });
+                });
+            }
+            // Version 7 has none: its decoder refuses the tag.
+            Body::Part {
+                next,
+                end,
+                left_out,
+                body,
+            } => {
+                w.u8(12).u32(*next).u32(*end).u32(*left_out);
+                body.write(w);
+            }
+        }
+    }
+
+    /// The body in `r`; `outer`: it may be a part (version 8).
+    fn read(r: &mut Reader<'_>, outer: bool) -> Result<Self, Error> {
+        Ok(match r.u8()? {
+            0 => Body::None,
+            1 => Body::Cell(r.u32()?),
+            2 => Body::Cells(r.list(Reader::u32)?),
+            3 => match (r.u64()?, !r.0.is_empty()) {
+                (bytes, true) => Body::Saved {
+                    bytes,
+                    export_id: r.u64()?,
+                },
+                (bytes, false) => Body::Bytes(bytes),
+            },
+            tag @ (4 | 8) => Body::List(r.list(|r| {
+                Ok(CellInfo {
+                    id: r.u32()?,
+                    image: r.bytes()?,
+                    state: State::read(r)?,
+                    tree: if r.flag()? {
+                        Some(TreeInfo {
+                            parent: r.u32()?,
+                            root: r.u32()?,
+                            label: r.bytes()?,
+                            limits: r.limits()?,
+                            egress: r.egress()?,
+                            module: tag == 8 && r.flag()?,
+                            modules: match tag == 8 && r.flag()? {
+                                true => Some(alloc::boxed::Box::new(r.modules()?)),
+                                false => None,
+                            },
+                        })
+                    } else {
+                        None
+                    },
+                })
+            })?),
+            5 => Body::Stats(Stats {
+                running: r.u32()?,
+                suspended: r.u32()?,
+                ended: r.u32()?,
+                templates: r.u32()?,
+                snapshot_bytes: r.u64()?,
+                memory_total: r.u64()?,
+                memory_free: r.u64()?,
+            }),
+            6 => Body::Grants(r.list(|r| {
+                let (id, holder) = (r.u32()?, r.u32()?);
+                let object = match r.u8()? {
+                    0 => Held::Cell(r.u32()?),
+                    1 => Held::Endpoint(r.u32()?),
+                    2 => Held::Accel(r.u32()?),
+                    _ => return Err(Error::Malformed),
+                };
+                let rights = r.u16()?;
+                if rights & !object.rights() != 0 {
+                    return Err(Error::Malformed);
+                }
+                Ok(GrantInfo {
+                    id,
+                    holder,
+                    object,
+                    rights,
+                    label: r.bytes()?,
+                    grantor: r.u32()?,
+                    parent: if r.flag()? { Some(r.u32()?) } else { None },
+                })
+            })?),
+            7 => Body::Approvals(r.list(|r| Ok((r.u32()?, cell::Approval::read(r)?)))?),
+            9 => Body::Accels(r.list(|r| {
+                Ok(AccelInfo {
+                    id: r.u32()?,
+                    name: r.bytes()?,
+                    models: r.u32()?,
+                    budget: r.accel_budget()?,
+                    held: r.list(|r| {
+                        Ok(AccelUse {
+                            grant: r.u32()?,
+                            holder: r.u32()?,
+                            domain: r.u32()?,
+                            budget: r.accel_budget()?,
+                            sessions: r.u32()?,
+                        })
+                    })?,
+                })
+            })?),
+            10 => Body::Modules(r.list(|r| {
+                Ok(ModuleInfo {
+                    name: r.bytes()?,
+                    version: r.bytes()?,
+                    digest: {
+                        let mut d = [0; 64];
+                        d.copy_from_slice(r.take(64)?);
+                        d
+                    },
+                    unsigned: r.flag()?,
+                    template: r.u32()?,
+                    children: r.list(Reader::u32)?,
+                })
+            })?),
+            11 => Body::ModuleRequests(r.list(|r| {
+                Ok(ModuleRequest {
+                    id: r.u32()?,
+                    cell: r.u32()?,
+                    lockfile: r.bytes()?,
+                })
+            })?),
+            12 if outer => {
+                let (next, end, left_out) = (r.u32()?, r.u32()?, r.u32()?);
+                let body = Self::read(r, false)?;
+                if !matches!(body, Body::List(_) | Body::Grants(_) | Body::Approvals(_)) {
+                    return Err(Error::Malformed);
+                }
+                Body::Part {
+                    next,
+                    end,
+                    left_out,
+                    body: alloc::boxed::Box::new(body),
+                }
+            }
+            _ => return Err(Error::Malformed),
+        })
+    }
 }
 
 /// A message, kernel to host.
@@ -2058,114 +2348,7 @@ impl Message {
             }
             Message::Done { ns, body } => {
                 w.u64(*ns);
-                match body {
-                    Body::None => {
-                        w.u8(0);
-                    }
-                    Body::Cell(id) => {
-                        w.u8(1).u32(*id);
-                    }
-                    Body::Cells(ids) => {
-                        w.u8(2).list(ids, |w, id| {
-                            w.u32(*id);
-                        });
-                    }
-                    Body::Bytes(n) => {
-                        w.u8(3).u64(*n);
-                    }
-                    // The export id trails the bytes; version 6 has none.
-                    Body::Saved { bytes, export_id } => {
-                        w.u8(3).u64(*bytes);
-                        if version == VERSION {
-                            w.u64(*export_id);
-                        }
-                    }
-                    // Which cells are module children and their policies
-                    // (version 5) have a tag of their own (8); a list
-                    // without either keeps tag 4, the bytes it always had.
-                    Body::List(cells) => {
-                        let more = cells.iter().any(|c| {
-                            c.tree
-                                .as_ref()
-                                .is_some_and(|t| t.module || t.modules.is_some())
-                        });
-                        w.u8(if more { 8 } else { 4 }).list(cells, |w, c| {
-                            w.u32(c.id).bytes(&c.image);
-                            c.state.write(w);
-                            match &c.tree {
-                                None => {
-                                    w.u8(0);
-                                }
-                                Some(t) => {
-                                    w.u8(1).u32(t.parent).u32(t.root).bytes(&t.label);
-                                    w.limits(&t.limits).egress(&t.egress);
-                                    if more {
-                                        w.u8(t.module as u8);
-                                        match &t.modules {
-                                            None => w.u8(0),
-                                            Some(m) => w.u8(1).modules(m),
-                                        };
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    Body::Stats(s) => {
-                        w.u8(5)
-                            .u32(s.running)
-                            .u32(s.suspended)
-                            .u32(s.ended)
-                            .u32(s.templates)
-                            .u64(s.snapshot_bytes)
-                            .u64(s.memory_total)
-                            .u64(s.memory_free);
-                    }
-                    Body::Grants(grants) => {
-                        w.u8(6).list(grants, |w, g| {
-                            w.u32(g.id).u32(g.holder);
-                            match g.object {
-                                Held::Cell(c) => w.u8(0).u32(c),
-                                Held::Endpoint(e) => w.u8(1).u32(e),
-                                Held::Accel(a) => w.u8(2).u32(a),
-                            };
-                            w.u16(g.rights).bytes(&g.label).u32(g.grantor);
-                            match g.parent {
-                                None => w.u8(0),
-                                Some(p) => w.u8(1).u32(p),
-                            };
-                        });
-                    }
-                    Body::Approvals(waiting) => {
-                        w.u8(7).list(waiting, |w, (id, a)| {
-                            w.u32(*id);
-                            a.write(w);
-                        });
-                    }
-                    Body::Modules(modules) => {
-                        w.u8(10).list(modules, |w, m| {
-                            w.bytes(&m.name).bytes(&m.version);
-                            w.0.extend_from_slice(&m.digest);
-                            w.u8(m.unsigned as u8).u32(m.template);
-                            w.list(&m.children, |w, c| {
-                                w.u32(*c);
-                            });
-                        });
-                    }
-                    Body::ModuleRequests(asked) => {
-                        w.u8(11).list(asked, |w, m| {
-                            w.u32(m.id).u32(m.cell).bytes(&m.lockfile);
-                        });
-                    }
-                    Body::Accels(accels) => {
-                        w.u8(9).list(accels, |w, a| {
-                            w.u32(a.id).bytes(&a.name).u32(a.models);
-                            w.accel_budget(&a.budget).list(&a.held, |w, u| {
-                                w.u32(u.grant).u32(u.holder).u32(u.domain);
-                                w.accel_budget(&u.budget).u32(u.sessions);
-                            });
-                        });
-                    }
-                }
+                body.write(&mut w);
                 kind::DONE
             }
             Message::Failed { ns, error, message } => {
@@ -2205,8 +2388,8 @@ impl Message {
     /// of any version (so that the host can name a kernel it does not
     /// speak), anything else in [`VERSION`] or [`PREVIOUS`].
     pub fn decode(frame: &Frame) -> Result<Self, Error> {
-        let v7 = frame.version == VERSION;
-        if !v7
+        let v8 = frame.version == VERSION;
+        if !v8
             && frame.version != PREVIOUS
             && frame.kind != kind::HELLO
             && frame.kind != kind::FAILED
@@ -2218,112 +2401,7 @@ impl Message {
             kind::HELLO => Message::Hello { version: r.u8()? },
             kind::DONE => {
                 let ns = r.u64()?;
-                let body = match r.u8()? {
-                    0 => Body::None,
-                    1 => Body::Cell(r.u32()?),
-                    2 => Body::Cells(r.list(Reader::u32)?),
-                    3 => match (r.u64()?, v7 && !r.0.is_empty()) {
-                        (bytes, true) => Body::Saved {
-                            bytes,
-                            export_id: r.u64()?,
-                        },
-                        (bytes, false) => Body::Bytes(bytes),
-                    },
-                    tag @ (4 | 8) => Body::List(r.list(|r| {
-                        Ok(CellInfo {
-                            id: r.u32()?,
-                            image: r.bytes()?,
-                            state: State::read(r)?,
-                            tree: if r.flag()? {
-                                Some(TreeInfo {
-                                    parent: r.u32()?,
-                                    root: r.u32()?,
-                                    label: r.bytes()?,
-                                    limits: r.limits()?,
-                                    egress: r.egress()?,
-                                    module: tag == 8 && r.flag()?,
-                                    modules: match tag == 8 && r.flag()? {
-                                        true => Some(alloc::boxed::Box::new(r.modules()?)),
-                                        false => None,
-                                    },
-                                })
-                            } else {
-                                None
-                            },
-                        })
-                    })?),
-                    5 => Body::Stats(Stats {
-                        running: r.u32()?,
-                        suspended: r.u32()?,
-                        ended: r.u32()?,
-                        templates: r.u32()?,
-                        snapshot_bytes: r.u64()?,
-                        memory_total: r.u64()?,
-                        memory_free: r.u64()?,
-                    }),
-                    6 => Body::Grants(r.list(|r| {
-                        let (id, holder) = (r.u32()?, r.u32()?);
-                        let object = match r.u8()? {
-                            0 => Held::Cell(r.u32()?),
-                            1 => Held::Endpoint(r.u32()?),
-                            2 => Held::Accel(r.u32()?),
-                            _ => return Err(Error::Malformed),
-                        };
-                        let rights = r.u16()?;
-                        if rights & !object.rights() != 0 {
-                            return Err(Error::Malformed);
-                        }
-                        Ok(GrantInfo {
-                            id,
-                            holder,
-                            object,
-                            rights,
-                            label: r.bytes()?,
-                            grantor: r.u32()?,
-                            parent: if r.flag()? { Some(r.u32()?) } else { None },
-                        })
-                    })?),
-                    7 => Body::Approvals(r.list(|r| Ok((r.u32()?, cell::Approval::read(r)?)))?),
-                    9 => Body::Accels(r.list(|r| {
-                        Ok(AccelInfo {
-                            id: r.u32()?,
-                            name: r.bytes()?,
-                            models: r.u32()?,
-                            budget: r.accel_budget()?,
-                            held: r.list(|r| {
-                                Ok(AccelUse {
-                                    grant: r.u32()?,
-                                    holder: r.u32()?,
-                                    domain: r.u32()?,
-                                    budget: r.accel_budget()?,
-                                    sessions: r.u32()?,
-                                })
-                            })?,
-                        })
-                    })?),
-                    10 => Body::Modules(r.list(|r| {
-                        Ok(ModuleInfo {
-                            name: r.bytes()?,
-                            version: r.bytes()?,
-                            digest: {
-                                let mut d = [0; 64];
-                                d.copy_from_slice(r.take(64)?);
-                                d
-                            },
-                            unsigned: r.flag()?,
-                            template: r.u32()?,
-                            children: r.list(Reader::u32)?,
-                        })
-                    })?),
-                    11 => Body::ModuleRequests(r.list(|r| {
-                        Ok(ModuleRequest {
-                            id: r.u32()?,
-                            cell: r.u32()?,
-                            lockfile: r.bytes()?,
-                        })
-                    })?),
-                    _ => return Err(Error::Malformed),
-                };
+                let body = Body::read(&mut r, v8)?;
                 Message::Done { ns, body }
             }
             kind::FAILED => Message::Failed {
