@@ -222,11 +222,12 @@ pub(super) fn is_kept(phys: u64) -> bool {
 
 impl Frames for KernelFrames {
     /// Short of frames, the images kept loaded go first (design D4 of
-    /// `add-image-cache`).
+    /// `add-image-cache`), then the blocks under a balloon report are
+    /// waited for (design D8 of `park-idle-cells`).
     fn alloc(&mut self) -> Option<u64> {
         ImageFrames.alloc().or_else(|| {
             drop_images();
-            ImageFrames.alloc()
+            memory::after_report(|| ImageFrames.alloc())
         })
     }
 
@@ -250,7 +251,7 @@ impl Frames for KernelFrames {
             })
             .or_else(|| {
                 closing_gives_way(0);
-                memory::alloc_set_aside(count, aside, false)
+                memory::after_report(|| memory::alloc_set_aside(count, aside, false))
             })
     }
 

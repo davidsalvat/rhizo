@@ -342,13 +342,19 @@ impl Host {
     /// quotas the host left it, no CPU set. Either way it is a copy and takes a new number (design
     /// D22), never the one the snapshot holds (1, its likeliest, when a
     /// version-10 file holds none). Its threads keep their identifiers.
+    /// `at` is the snapshot's place in `suspended`, if it is there.
     /// `false` if the tree has no room.
-    pub(super) fn enter_restored(&mut self, cell: &mut Cell, snapshot: &Snapshot) -> bool {
+    pub(super) fn enter_restored(
+        &mut self,
+        cell: &mut Cell,
+        snapshot: &Snapshot,
+        at: Option<usize>,
+    ) -> bool {
         let origin = snapshot.origin();
         // A cell with a memory limit has it in its quota.
         let limited = cell.quota.memory != u64::MAX;
         let id = cell.id;
-        if let Some(at) = self.suspended.iter().position(|&s| s == origin)
+        if let Some(at) = at
             && let Some(n) = self.tree_mut(|t| {
                 let n = t.rekey(origin, id).map(|n| (n.pid(), n.domain()));
                 if n.is_some() {

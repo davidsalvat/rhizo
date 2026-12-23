@@ -15,6 +15,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_template_loses_a_revoked_view),
     ktest_case!(a_child_has_no_view_of_its_template),
     ktest_case!(copies_of_an_owner_keep_their_own),
+    ktest_case!(a_restored_copy_has_each_view_in_its_place),
     ktest_case!(renames_do_not_signal),
     ktest_case!(climb_out_of_a_view),
     ktest_case!(write_through_read_only),
@@ -244,15 +245,23 @@ fn a_template_loses_a_revoked_view() {
     for loaded in [false, true] {
         let mut host = Host::new();
         let (owner, template, g) = viewing_template(&mut host, loaded);
-        let copy = |host: &mut Host| {
-            host.spawn_from_template(template, true, false)
-                .expect("a copy")
+        // A copy of the template, and one of its snapshot.
+        let copies = |host: &mut Host| {
+            let snapshot = host.template_snapshot(template).expect("its snapshot");
+            let restored = host.resume(snapshot, Resume::Eager, true, false);
+            [
+                host.spawn_from_template(template, true, false)
+                    .expect("a copy"),
+                restored.unwrap_or_else(|_| panic!("resumed")),
+            ]
         };
-        let before = copy(&mut host);
-        assert!(reaches(&mut host, before, owner), "granted");
+        let before = copies(&mut host);
+        for id in before {
+            assert!(reaches(&mut host, id, owner), "granted");
+        }
         host.revoke(Actor::Host, g).expect("revoked");
-        let after = copy(&mut host);
-        for id in [before, after] {
+        let after = copies(&mut host);
+        for id in before.into_iter().chain(after) {
             assert_eq!(
                 read(&mut host, id, "/w/a"),
                 Err(rhizo_fs::Error::NotFound),
@@ -260,7 +269,7 @@ fn a_template_loses_a_revoked_view() {
             );
         }
         assert!(host.write_file(owner, b"/work/later", b"L"));
-        assert!(read(&mut host, after, "/w/later").is_err());
+        assert!(read(&mut host, after[0], "/w/later").is_err());
         assert!(host.drop_template(template));
     }
 }
@@ -331,6 +340,10 @@ fn copies_of_an_owner_keep_their_own() {
     assert!(read(&mut host, alone, "/work/b").is_err());
     assert!(host.write_file(alone, b"/work/alone", b"1"));
 
+    let snapshot = host.template_snapshot(template).expect("its snapshot");
+    let restored = host.resume(snapshot, Resume::Eager, true, false);
+    let restored = restored.unwrap_or_else(|_| panic!("resumed"));
+    assert_eq!(read(&mut host, restored, "/work/b"), Ok(b"B".to_vec()));
     let asleep = host.suspend(asleep).expect("suspended");
     let g = own(&mut host, owner);
     host.revoke(Actor::Host, g).expect("revoked");
@@ -345,7 +358,7 @@ fn copies_of_an_owner_keep_their_own() {
     let copy = host
         .spawn_from_template(template, true, false)
         .expect("a copy");
-    let all = [owner, fork, alone, asleep, late, copy];
+    let all = [owner, fork, alone, asleep, late, copy, restored];
     for (i, &id) in all.iter().enumerate() {
         assert!(host.held(id).is_empty(), "no grant");
         assert_eq!(read(&mut host, id, "/work/a"), Ok(b"A".to_vec()));
@@ -359,6 +372,39 @@ fn copies_of_an_owner_keep_their_own() {
             assert_eq!(other.is_ok(), i == j, "cell {i} sees {j}'s");
         }
         assert_eq!(read(&mut host, id, "/work/b").is_ok(), id != alone);
+    }
+    assert!(host.drop_template(template));
+}
+
+/// A copy restored from the snapshot of a template that owns two views
+/// shares each one where the template has it.
+fn a_restored_copy_has_each_view_in_its_place() {
+    let mut host = Host::new();
+    let template = spawn(&mut host, "idle", &[]);
+    until_printed(&mut host, template, "idle\n");
+    let dirs = ["/a", "/b", "/c"];
+    for dir in dirs {
+        let file = alloc::format!("{dir}/name");
+        assert!(host.write_file(template, file.as_bytes(), dir.as_bytes()));
+    }
+    // In another order than their mount points'.
+    for dir in ["/c", "/a", "/b"] {
+        host.share_view(template, dir.as_bytes(), MIB)
+            .expect("shared");
+    }
+    assert!(host.freeze(template));
+    let live = host
+        .spawn_from_template(template, true, false)
+        .expect("a copy");
+    let snapshot = host.template_snapshot(template).expect("its snapshot");
+    let restored = host.resume(snapshot, Resume::Eager, true, false);
+    let restored = restored.unwrap_or_else(|_| panic!("resumed"));
+    for dir in dirs {
+        let name = alloc::format!("{dir}/name");
+        assert_eq!(read(&mut host, restored, &name), Ok(dir.into()), "{dir}");
+        let new = alloc::format!("{dir}/new");
+        assert!(host.write_file(restored, new.as_bytes(), dir.as_bytes()));
+        assert_eq!(read(&mut host, live, &new), Ok(dir.into()), "shared");
     }
     assert!(host.drop_template(template));
 }

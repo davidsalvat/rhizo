@@ -660,7 +660,9 @@ impl Inner {
             .dir
             .join(format!("proxy-{}.jsonl", date(crate::keys::now())));
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "{line}");
+            // One write, not one for each piece of the JSON: nobody reads
+            // half a line, and a proxy killed here leaves none.
+            let _ = f.write_all(format!("{line}\n").as_bytes());
         }
     }
 
@@ -1227,6 +1229,38 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    /// Whoever reads the log while the proxy writes it finds whole lines.
+    #[test]
+    fn proxy_logs_a_line_at_once() {
+        let (proxy, token, dir) = setup("lines");
+        let path = dir
+            .join("proxy")
+            .join(format!("proxy-{}.jsonl", date(crate::keys::now())));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let (mut reads, mut torn) = (0, 0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // Files within a page: the system may show a write that
+                // crosses into another page in two steps.
+                for _ in 0..500 {
+                    let _ = fs::remove_file(&path);
+                    for i in 0..10 {
+                        let line = json!({ "build": token, "decision": "served", "n": i });
+                        proxy.inner.log(&line);
+                    }
+                }
+                done.store(true, relaxed);
+            });
+            while !done.load(relaxed) {
+                let text = fs::read_to_string(&path).unwrap_or_default();
+                reads += 1;
+                torn += u32::from(!text.is_empty() && !text.ends_with('\n'));
+            }
+        });
+        assert_eq!(torn, 0, "of {reads} reads");
     }
 
     #[test]

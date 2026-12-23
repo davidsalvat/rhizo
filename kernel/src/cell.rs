@@ -96,6 +96,8 @@ pub use fault::meter_balances_through_splits;
 use fault::*;
 pub use files::*;
 use fp::*;
+#[cfg(feature = "ktest")]
+pub use frames::KernelFrames;
 use frames::*;
 #[cfg(feature = "ktest")]
 pub use frames::{cell_frames, shared_runs_agree, split_a_page_alone};

@@ -120,7 +120,7 @@ struct KeptFrames;
 
 impl Frames for KeptFrames {
     fn alloc(&mut self) -> Option<u64> {
-        memory::alloc_kept()
+        memory::alloc_kept().or_else(|| memory::after_report(memory::alloc_kept))
     }
 
     fn alloc_large(&mut self) -> Option<u64> {

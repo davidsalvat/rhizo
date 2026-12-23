@@ -131,7 +131,8 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
          resethand ok\n\
          ignored ok\n\
          thread ok\n\
-         pthread_kill ok\n",
+         pthread_kill ok\n\
+         timer ok\n",
         Ending::Exit(0),
     ),
     (
