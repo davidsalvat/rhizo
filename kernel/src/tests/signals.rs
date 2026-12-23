@@ -669,7 +669,8 @@ fn storm_next_to_a_neighbour() {
         panic!("storm printed {line:?}")
     };
     // 100 000 tries, SIGKILL and SIGSTOP left out: 96 874 sends, 45 327
-    // of them of the 29 standard signals a cell may block.
+    // of them of the 29 standard signals a cell may block. The child keeps
+    // each once, the ignored ones too, as they are blocked.
     assert_eq!((sent + full, other), (96_874, 0), "{line}");
     assert!(sent >= 45_327 + 64 && full > 0, "{line}");
     assert!(host.write_file(blocker, b"/end", b""));

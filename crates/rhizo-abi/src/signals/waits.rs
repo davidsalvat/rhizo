@@ -94,6 +94,7 @@ fn take_mask<F, M, T, A: Frames, S: Services>(
     let t = entry(&mut cell.signals, cx, tid)?;
     t.saved = Some(t.saved.unwrap_or(t.mask));
     t.mask = set & !UNBLOCKABLE;
+    super::drop_ignored(cell, cx, tid);
     Ok(())
 }
 
@@ -418,6 +419,11 @@ fn for_thread(s: &Signals, tid: u32, current: u32, order: &[u32]) -> Option<u8> 
     let mut set = s.pending_for(tid) & !(s.mask(tid) & !UNBLOCKABLE);
     while set != 0 {
         let sig = set.trailing_zeros() as u8 + 1;
+        // One a block held while ignored wakes nothing.
+        if signals::bit(sig) & UNBLOCKABLE == 0 && s.action(sig).ignores(sig) {
+            set &= set - 1;
+            continue;
+        }
         let own = s
             .thread(tid)
             .is_some_and(|t| t.pending & signals::bit(sig) != 0)
