@@ -260,7 +260,8 @@ fn every_record_changed_is_asked_for() {
     fs.put_file(b"/new", b"").unwrap();
     fs.put_file(b"/old", &vec![1; 64 * BLOCK]).unwrap();
     let fd = fs.open(None, b"/old", RW, 2).unwrap();
-    let ops: [(&str, &dyn Fn(&mut Fs) -> Result<()>); 3] = [
+    type Change<'a> = &'a dyn Fn(&mut Fs) -> Result<()>;
+    let ops: [(&str, Change<'_>); 3] = [
         ("truncate", &|fs| fs.truncate(fd, 32 * BLOCK as u64)),
         ("move", &|fs| fs.rename(None, b"/a", None, b"/b/a")),
         ("replace", &|fs| fs.rename(None, b"/new", None, b"/old")),
@@ -276,5 +277,31 @@ fn every_record_changed_is_asked_for() {
         assert_eq!(op(&mut copy), Ok(()), "{what}");
         let took = took(&copy, &shared);
         assert!(took > 0 && took <= asked, "{what}: {took} of {asked}");
+    }
+}
+
+/// Owners of a view that lose it together share tables again: one that had
+/// counted its names does not count them again, whichever comes first, and
+/// a copy that had not still does.
+#[test]
+fn owners_of_a_lost_view_count_their_names_once() {
+    for copy_first in [false, true] {
+        let (mut source, volume) = view_tests::shared();
+        let names = source.names;
+        assert!(names > 0);
+        let mut copy = source.clone();
+        let mut owners = [&mut source, &mut copy];
+        if copy_first {
+            owners.reverse();
+        }
+        let mut last = None;
+        for owner in owners {
+            drop(owner.keep_own(&volume, &mut last).unwrap());
+        }
+        drop(last);
+        assert!(source.shares_with(&copy));
+        let make = |fs: &mut Fs| fs.mkdir(None, b"/new");
+        let counted = (given(&mut source, make), given(&mut copy, make));
+        assert_eq!(counted, (0, names), "copy first: {copy_first}");
     }
 }

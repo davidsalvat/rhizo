@@ -501,7 +501,8 @@ impl Fs {
     /// go on sharing theirs.
     pub fn keep_own(&mut self, volume: &Volume, last: &mut Option<(Fs, Fs)>) -> Result<Parked> {
         if let Some((_, after)) = last.as_ref().filter(|(b, _)| self.shares_with(b)) {
-            *self = after.clone();
+            // Its names stay counted, or to count, as they were.
+            self.tables = after.tables.clone();
             return Ok(Parked(Vec::new()));
         }
         let before = (Arc::strong_count(&self.tables) > 1).then(|| self.clone());
