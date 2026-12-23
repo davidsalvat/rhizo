@@ -791,6 +791,13 @@ impl Fair {
         Some(self.domains[at].charged)
     }
 
+    /// The longest slice charged so far (in-kernel tests bound by it what
+    /// runs past a cap).
+    #[cfg(any(test, feature = "ktest"))]
+    pub fn longest_slice_ns(&self) -> u64 {
+        self.longest
+    }
+
     /// Forgets the cell known by `key` (it ended).
     pub fn forget_cell(&mut self, key: u32) {
         if let Some(at) = self.cell_at(key) {
@@ -1312,6 +1319,30 @@ mod fair_shares {
         *s.shares() = None;
         s.requeue_charged(0, 1, || unreachable!("not asked while round robin"));
         assert_eq!(s.runnable(), 1);
+    }
+
+    /// A cell running on several CPUs is in no queue: once its cap is used
+    /// up, no other CPU joins it nor wakes for its deadlines until the
+    /// period ends (design D2 of `charge-gangs`).
+    #[test]
+    fn a_held_entry_takes_no_more_cpus() {
+        let mut s = Scheduler::switchable(2);
+        let fair = s.shares().insert(Fair::new(2));
+        fair.set_domain(0, DEFAULT_WEIGHT);
+        fair.set_cap(7, Some(SLICE_NS));
+        fair.set_cell(1, 0, WHOLE, alloc::vec![7]);
+        s.place(1);
+        let mut gangs = crate::Gangs::new();
+        gangs.start(0, s.next(0, 0).unwrap());
+        gangs.offer(1, 2, Some(5));
+        assert_eq!(gangs.next_wake(|k| !s.held(k)), Some(5));
+        s.charge(1, 1, SLICE_NS, SLICE_NS); // CPU 1 ran it and left
+        assert!(s.held(1));
+        assert_eq!(gangs.join_where(1, SLICE_NS, |k| !s.held(k)), None);
+        assert_eq!(gangs.next_wake(|k| !s.held(k)), None);
+        assert_eq!(s.next(1, PERIOD_NS), None, "it is in no queue");
+        assert!(!s.held(1), "a new period");
+        assert_eq!(gangs.join_where(1, PERIOD_NS, |k| !s.held(k)), Some(1));
     }
 
     #[test]

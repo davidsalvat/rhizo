@@ -214,6 +214,12 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         self.relearn();
     }
 
+    /// Whether a used-up cap holds the entry known by `key`, wherever it is:
+    /// one running on several CPUs is in no queue, and takes no more of them.
+    pub fn held(&self, key: u32) -> bool {
+        self.share.held(key).is_some()
+    }
+
     /// The exclusive CPU sets, if any.
     pub fn sets(&self) -> Option<&Sets> {
         self.sets.as_ref()
