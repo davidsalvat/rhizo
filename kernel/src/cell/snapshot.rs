@@ -414,11 +414,11 @@ impl Host {
         };
         let mut children = Vec::with_capacity(n);
         for _ in 0..n {
-            let Some(cell) = copy_cell(&parent.cell) else {
+            if !may_copy(&parent.cell) {
                 break;
-            };
+            }
             let Some(child) = self.child_of(
-                cell,
+                parent.cell.clone(),
                 parent.fs.clone(),
                 parent.demand.wx.clone(),
                 parent.output.is_some(),
@@ -676,7 +676,10 @@ impl Host {
             return None;
         }
         let (cell, fs, wx) = &self.templates[index];
-        let (cell, fs, wx) = (copy_cell(cell)?, fs.clone(), wx.clone());
+        if !may_copy(cell) {
+            return None;
+        }
+        let (cell, fs, wx) = (cell.clone(), fs.clone(), wx.clone());
         let ends: Vec<u32> = match any_handles() {
             true => fs.sockets().collect(),
             false => Vec::new(),
@@ -779,15 +782,17 @@ fn loaded_generation(saved: u64) -> u64 {
 /// in what the kernel keeps free for itself.
 const FEW_THREADS: usize = 64;
 
-/// A copy of `cell`, or `None` if its thread table, which a cell of
-/// thousands of threads makes megabytes long, would not fit: the copy then
+/// Whether `cell` may be copied: its thread table, which a cell of
+/// thousands of threads makes megabytes long, fits. Otherwise the copy
 /// fails as it does for lack of frames, instead of an allocation the
 /// kernel heap cannot grow for ending the kernel.
-pub(super) fn copy_cell(cell: &Cell) -> Option<Cell> {
-    let threads = cell.threads.len();
-    let bytes = threads * core::mem::size_of::<rhizo_cell::threads::Thread>();
-    match threads <= FEW_THREADS || cells_may_take(bytes as u64) {
-        true => Some(cell.clone()),
-        false => None,
-    }
+#[inline]
+pub(super) fn may_copy(cell: &Cell) -> bool {
+    cell.threads.len() <= FEW_THREADS || room_for_threads(cell.threads.len())
+}
+
+#[cold]
+#[inline(never)]
+fn room_for_threads(threads: usize) -> bool {
+    cells_may_take((threads * core::mem::size_of::<rhizo_cell::threads::Thread>()) as u64)
 }

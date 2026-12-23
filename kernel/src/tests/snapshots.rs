@@ -565,10 +565,23 @@ fn large_files_suspend_with_one_copy_of_room() {
 
 /// A file whose files the kernel has no room to decode (they are copied
 /// as they are checked) is refused `NoMemory`, where decoding it ended the
-/// kernel; with room, it reads.
+/// kernel; with room, it reads. A file of 8 MiB of pages and few files
+/// reads with 2 MiB of room: its pages are not copied.
 fn a_file_with_no_room_to_decode_is_refused() {
     let before = memory_balance();
     let mut host = Host::new();
+    let id = spawn(&mut host, "ballast", &[]);
+    while host.output(id) != Some(b"filled\n") {
+        host.step();
+    }
+    let snapshot = host.suspend(id).expect("live");
+    let pages = snapshot.export(&DirectMap, arch::mem::crc32c);
+    drop(snapshot);
+    assert!(pages.len() > 8 << 20);
+    let kept = memory::with_frames(|f| memory::kept_frames(f)).unwrap() as usize;
+    let room = kept + (2 << 20) / FRAME_SIZE as usize;
+    let read = short_of_frames(room, || host.read_snapshot(pages).is_ok());
+    assert!(read, "its pages need no room");
     let (id, _) = idle_with_large_file(&mut host);
     let snapshot = host.suspend(id).expect("live");
     let bytes = snapshot.export(&DirectMap, arch::mem::crc32c);

@@ -234,7 +234,7 @@ pub(crate) fn skip_inode(r: &mut Reader) -> core::result::Result<(), DecodeError
 }
 
 /// Where an encoding goes: bytes, or only their count
-/// ([`Tables::encoded_len`]), so the two cannot disagree.
+/// ([`Tables::encoded_len`]): one encoder for both.
 trait Sink {
     fn push(&mut self, byte: u8);
     fn extend_from_slice(&mut self, bytes: &[u8]);
@@ -326,7 +326,9 @@ impl Tables {
     }
 
     /// The length of [`encode`](Self::encode)'s bytes, so that a snapshot
-    /// is allocated once, with room for them, before they are written.
+    /// is allocated once, with room for them, before they are written. A
+    /// volume the cell owns may change before they are: the bytes written
+    /// then tell their own length.
     pub fn encoded_len(&self) -> usize {
         let mut count = Count(0);
         self.encode_to(&mut count);

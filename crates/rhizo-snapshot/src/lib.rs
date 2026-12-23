@@ -455,7 +455,9 @@ impl Snapshot {
         let ranges = wx.ranges();
         let data_start = HEADER + STATE + threads * THREAD + ranges.len() * RANGE + pages * RECORD;
         // Encoded in place below: a vector of its own would grow to twice
-        // the files, then be copied (a cell's files reach 256 MiB).
+        // the files, then be copied (a cell's files reach 256 MiB). Their
+        // length makes room for them; the section's length is what was
+        // written, as a volume the cell owns may change between the two.
         let files_len = files.encoded_len();
         let mut records = Vec::new();
         rhizo_net::encode_records(sockets, &mut records);
@@ -555,16 +557,15 @@ impl Snapshot {
             rec += RECORD;
             i += 1;
         });
-        // The rest is appended within the capacity: never a reallocation.
-        b[data_end..].copy_from_slice(&(files_len as u64).to_le_bytes());
+        // The rest is appended within the capacity, unless a volume grew.
         files.encode(&mut b);
-        debug_assert_eq!(b.len(), data_end + 8 + files_len);
+        let written = (b.len() - data_end - 8) as u64;
+        b[data_end..data_end + 8].copy_from_slice(&written.to_le_bytes());
         b.extend_from_slice(&(records.len() as u64).to_le_bytes());
         b.extend_from_slice(&records);
         b.extend_from_slice(&held);
         let tail = b.len();
         b.extend_from_slice(&tree); // with its length
-        debug_assert_eq!(b.len(), len);
         Self {
             bytes: b,
             frames: refers.iter().filter(|&&r| r).count(),
@@ -776,6 +777,25 @@ impl Snapshot {
     /// Whether it refers to a frame instead of holding the page.
     pub fn refers(&self) -> bool {
         self.frames > 0
+    }
+
+    /// The bytes decoding `file`, an exported snapshot, copies besides
+    /// the file, one copy at a time: its files section (checked, then
+    /// restored), all of it when it must be upgraded first (the upgrade
+    /// moves it), and nothing for bytes [`from_bytes`](Self::from_bytes)
+    /// refuses before copying.
+    pub fn decode_room(file: &[u8]) -> u64 {
+        if file.len() < HEADER + STATE + CHECKSUM || &file[..8] != MAGIC {
+            return 0;
+        }
+        match u32::from_le_bytes([file[8], file[9], file[10], file[11]]) {
+            VERSION => section_after(&file[..file.len() - CHECKSUM], 0)
+                .ok()
+                .filter(|&at| at + 8 <= file.len())
+                .map_or(0, |at| u64_at(file, at).min(file.len() as u64)),
+            PREVIOUS => file.len() as u64,
+            _ => 0,
+        }
     }
 
     /// Bytes it holds: in the kernel heap, and in the frames it refers to
@@ -1292,12 +1312,14 @@ impl Snapshot {
         let after = self.tree - sockets;
         let rest = self.bytes.split_off(sockets);
         self.bytes.truncate(at);
-        // Encoded in place, with exactly the room it takes: growing by
-        // doubling would hold the files several times.
-        let files = fs.encoded_len();
-        self.bytes.reserve_exact(8 + files + rest.len());
-        self.bytes.extend_from_slice(&(files as u64).to_le_bytes());
+        // Encoded in place, with the room it takes: growing by doubling
+        // would hold the files several times. The section's length is what
+        // was written, as in `capture`.
+        self.bytes.reserve_exact(8 + fs.encoded_len() + rest.len());
+        self.bytes.extend_from_slice(&[0; 8]);
         fs.encode(&mut self.bytes);
+        let written = (self.bytes.len() - at - 8) as u64;
+        self.bytes[at..at + 8].copy_from_slice(&written.to_le_bytes());
         self.tree = self.bytes.len() + after;
         self.bytes.extend_from_slice(&rest);
         self.plain_files = false;

@@ -181,9 +181,12 @@ impl Host {
             .templates
             .iter()
             .find(|(c, ..)| c.id == t)
-            .map(|(c, fs, wx)| (snapshot::copy_cell(c), fs.clone(), wx.clone()))
+            .map(|(c, fs, wx)| (c, fs.clone(), wx.clone()))
             .ok_or(EINVAL)?;
-        let cell = cell.ok_or(ENOMEM)?;
+        if !snapshot::may_copy(cell) {
+            return Err(ENOMEM);
+        }
+        let cell = cell.clone();
         let (output, echo) = self
             .with_live(by, |l| (l.output.is_some(), l.echo))
             .ok_or(ENOENT)?;
