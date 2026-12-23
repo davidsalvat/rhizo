@@ -338,7 +338,7 @@ rhizo_module.serve('repl:python', sys.argv[1:])
     let Body::Cell(id) = reply.body else {
         return Err("no cell".into());
     };
-    until(client, id, reply.id, None, "ready")?;
+    until(client, id, reply.id, None, "ready", None)?;
     mark("start to ready".into());
     client.call(&Request::Suspend(id))?;
     let saved = crate::build::save(client, id)?;
@@ -365,12 +365,12 @@ rhizo_module.serve('repl:python', sys.argv[1:])
     let watch = client.call(&Request::Output(id))?.id;
     client.call(&Request::Resume(id))?;
     if wheels.is_some() {
-        until(client, id, watch, None, "unpacked")?;
+        until(client, id, watch, None, "unpacked", None)?;
         mark("resume to unpacked".into());
-        until(client, id, watch, None, "installed")?;
+        until(client, id, watch, None, "installed", None)?;
         mark("compile".into());
     }
-    until(client, id, watch, None, "warm")?;
+    until(client, id, watch, None, "warm", None)?;
     mark("to warm".into());
     client.call(&Request::Freeze(id))?;
     mark("freeze".into());
