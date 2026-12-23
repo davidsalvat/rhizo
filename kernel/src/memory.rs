@@ -326,6 +326,22 @@ pub fn cells_may_take(bytes: u64) -> bool {
         .unwrap_or(false)
 }
 
+/// Sets `bytes` aside in [`RESERVE`] if cells may take them
+/// ([`cells_may_take`]), under one hold of the allocator's lock: no other
+/// CPU sees them free, until `RESERVE.release` of as many whole frames.
+#[cfg(feature = "cells")]
+pub fn set_aside(bytes: u64) -> bool {
+    let frames = bytes.div_ceil(FRAME_SIZE);
+    with_frames(|f| {
+        let free = f.free_frames() as u64 >= kept_frames(f) + frames;
+        if free {
+            RESERVE.hold(frames);
+        }
+        free
+    })
+    .unwrap_or(false)
+}
+
 /// Allocates one frame kept for as long as the kernel runs or nearly (a
 /// published page, design D21 of `add-cell-hierarchy`), keeping the
 /// reserve and what is set aside for reserved domains: the highest free

@@ -366,7 +366,7 @@ fn decode_shares_what_the_base_has() {
     shared.encode(&mut again);
     assert_eq!(again, bytes, "the same file system");
     assert!(Fs::decode(&again).is_ok(), "a consistent one");
-    let ptr = |f: &Fs, i: usize| f.0.inodes[i].as_ref().map(Arc::as_ptr);
+    let ptr = |f: &Fs, i: usize| f.inodes[i].as_ref().map(Arc::as_ptr);
     let rhizo = base.rhizo.unwrap() as usize;
     for i in 1..base.inodes.len() {
         assert_eq!(ptr(&shared, i), ptr(&base, i), "inode {i} shared");

@@ -202,6 +202,37 @@ enum Sys {
     IoUringSetup,
 }
 
+impl Sys {
+    /// Whether the call, with arguments `a`, may change the tables of
+    /// the cell's files: its files, its descriptors or their offsets.
+    #[cold]
+    #[inline(never)]
+    fn changes_files(self, fs: &rhizo_fs::Fs, a: [u64; 6]) -> bool {
+        use rhizo_fs::Kind;
+        match self {
+            // The console and sockets are not in the tables.
+            Sys::Write | Sys::Writev | Sys::Read | Sys::Readv | Sys::Pread | Sys::Pwrite => {
+                !matches!(
+                    fs.kind(a[0] as u32),
+                    Ok(Kind::Console | Kind::Socket) | Err(_)
+                )
+            }
+            Sys::Openat | Sys::Open | Sys::Close | Sys::Lseek | Sys::Getdents64 => true,
+            Sys::Mkdirat | Sys::Mkdir | Sys::Unlinkat | Sys::Unlink | Sys::Rmdir => true,
+            Sys::Renameat | Sys::Renameat2 | Sys::Rename | Sys::Chdir | Sys::Ftruncate => true,
+            Sys::Dup | Sys::Dup2 | Sys::Dup3 => true,
+            Sys::Fcntl => a[1] != 3, // F_GETFL
+            Sys::Ioctl => matches!(a[1], files::FIONBIO | files::FIOCLEX | files::FIONCLEX),
+            Sys::Pipe2 | Sys::Pipe | Sys::Eventfd2 | Sys::Eventfd => true,
+            Sys::EpollCreate1 | Sys::EpollCreate | Sys::EpollCtl => true,
+            Sys::Socket | Sys::Socketpair | Sys::Bind | Sys::Connect => true,
+            Sys::Accept | Sys::Accept4 | Sys::Recvmsg => true,
+            // `epoll_wait` asks once it has something to change.
+            _ => false,
+        }
+    }
+}
+
 impl Arch {
     // Inlined into the call path, where `nr` is decoded once per call.
     #[inline(always)]
@@ -418,6 +449,13 @@ pub trait Services: Console {
     /// data such as file blocks, names and thread records) without eating
     /// into the memory the kernel keeps for itself.
     fn can_store(&mut self, bytes: u64) -> bool;
+    /// Sets `bytes` of memory aside for a copy the cell is about to make,
+    /// if it may take them ([`can_store`](Self::can_store)): asked and held
+    /// at once, so no other CPU is told yes for the same memory, until
+    /// [`release`](Self::release).
+    fn set_aside(&mut self, bytes: u64) -> bool;
+    /// Gives back `bytes` [`set_aside`](Self::set_aside).
+    fn release(&mut self, bytes: u64);
     /// The cell takes memory its limit has set aside for it: if the kernel
     /// is short, what it holds beyond the limits (connections still
     /// closing) gives way.
@@ -686,6 +724,57 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
             + u64::from(self.fs.pipe_count()) * PIPE_BYTES
     }
 
+    /// Makes the tables of the cell's files its own, which a copy of the cell
+    /// may share, if the kernel has the memory (change `bound-file-copies`).
+    #[cold]
+    #[inline(never)]
+    fn own_tables(&mut self) -> bool {
+        let bytes = self.fs.own_cost();
+        if bytes > 0 && !self.services.set_aside(bytes) {
+            return false;
+        }
+        self.fs.own();
+        self.services.release(bytes);
+        true
+    }
+
+    /// Runs `op` on the cell's files. If it would copy what other cells
+    /// share, the memory is asked for and held, and `op` runs once more;
+    /// without it, `NoMemory`, and nothing changed.
+    #[inline]
+    fn copying<R>(
+        &mut self,
+        mut op: impl FnMut(&mut Self) -> rhizo_fs::Result<R>,
+    ) -> rhizo_fs::Result<R> {
+        match op(self) {
+            Err(rhizo_fs::Error::NoMemory) if self.hold_copies() => {
+                let bytes = self.fs.copies().bytes;
+                self.fs.grant();
+                let done = op(self);
+                self.fs.end_grant();
+                self.services.release(bytes);
+                done
+            }
+            done => done,
+        }
+    }
+
+    /// Counts the inherited names the last operation asked for against the
+    /// cell's memory, and holds the memory of its copies.
+    #[cold]
+    #[inline(never)]
+    fn hold_copies(&mut self) -> bool {
+        let copies = self.fs.copies();
+        if !self.frames.charge(copies.names) {
+            return false;
+        }
+        if copies.bytes == 0 || self.services.set_aside(copies.bytes) {
+            return true;
+        }
+        self.frames.credit(copies.names);
+        false
+    }
+
     /// After a change to the cell's files for which [`store`](Self::store)
     /// counted `most` (0 for none) when they held `before`: only what they
     /// hold more, or less, stays counted.
@@ -851,6 +940,10 @@ impl Abi {
         // `add-socket-wait-queues`).
         let fs_seen = (cell.threads.len() > 1).then(|| cx.fs.changes());
         let result = match self.arch.decode(nr) {
+            // The first change after a copy of the cell was made.
+            Some(sys) if cx.fs.is_shared() && sys.changes_files(cx.fs, a) && !cx.own_tables() => {
+                -ENOMEM
+            }
             // One thread of several: only it ends.
             Some(Sys::Exit) if cell.threads.len() > 1 => {
                 threads::exit_thread(cell, cx);
@@ -2093,6 +2186,8 @@ fn arch_prctl<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 
 #[cfg(test)]
 mod chan_tests;
+#[cfg(test)]
+mod copies_tests;
 #[cfg(test)]
 mod hostile;
 #[cfg(test)]

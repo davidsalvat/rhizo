@@ -14,6 +14,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(names_cannot_fill_kernel_memory, 91),
     ktest_case!(output_cannot_fill_kernel_memory),
     ktest_case!(growths_at_once_share_what_is_spare),
+    ktest_case!(copies_of_names_cannot_fill_kernel_memory),
     ktest_case!(shared_read_only_pages_stay_shared_after_mprotect),
 ];
 
@@ -268,4 +269,53 @@ fn growths_at_once_share_what_is_spare() {
     let all = memory::free_bytes() - (4 << 20);
     assert!(memory::spare(all, 2), "all of it");
     memory::spared(all);
+}
+
+/// Hostile (spec `isolation`, "Copies of shared files ask for memory"):
+/// copies of a cell with all the names it may have each remove one, on every
+/// CPU, which gives each tables and a directory of its own. The kernel
+/// refuses what does not fit, spends none of its reserve on them and keeps
+/// running; those refused end without a copy, and every frame comes back.
+fn copies_of_names_cannot_fill_kernel_memory() {
+    run_expected("hello"); // what the kernel makes once
+    let before = memory_balance();
+    let mut host = Host::new();
+    let id = spawn(&mut host, "namer", &[b"change"]);
+    host.run(|h| h.output(id).is_some_and(|o| !o.is_empty()));
+    let ids = host.fork(id, 200).expect("fork namer");
+    assert!(host.kill(id));
+    let mut lowest = u64::MAX;
+    host.run(|h| {
+        lowest = lowest.min(memory::free_bytes());
+        let mut over = |c| h.finished(c).is_some() || h.output(c).is_some_and(|o| !o.is_empty());
+        ids.iter().all(|&c| over(c))
+    });
+    let (mut removed, mut refused, mut ended) = (0, 0, 0);
+    for &c in &ids {
+        let ending = host.finished(c).map(|f| f.ending);
+        match host.output(c) {
+            Some(b"removed\n") => removed += 1,
+            Some(b"refused\n") => refused += 1,
+            // On several CPUs one may find no memory for a page it writes.
+            _ if ending == Some(Ending::Fault) => ended += 1,
+            _ => panic!("cell {c} says nothing"),
+        }
+    }
+    assert!(ended < 20, "{ended} ended without memory for a page");
+    assert!(
+        removed > 0 && refused > 0,
+        "{removed} removed, {refused} refused"
+    );
+    let reserve =
+        memory::with_frames(|f| memory::kept_frames(f) * FRAME_SIZE).expect("memory is set up");
+    // The kernel's own small needs may take a little of it; a copy is over
+    // 1 MiB.
+    assert!(
+        lowest + (256 << 10) >= reserve,
+        "{lowest} bytes free, of a reserve of {reserve}"
+    );
+    drop(ids);
+    drop(host); // ends them all, with no memory left
+    assert_eq!(memory_balance(), before, "every frame came back");
+    run_expected("hello");
 }

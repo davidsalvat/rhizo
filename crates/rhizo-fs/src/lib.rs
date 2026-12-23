@@ -18,6 +18,7 @@
 extern crate alloc;
 
 mod codec;
+mod copies;
 mod io;
 mod rhizo;
 pub mod store;
@@ -32,6 +33,8 @@ use core::ops::Bound;
 
 pub use codec::Base;
 pub use codec::DecodeError;
+use copies::Copies;
+pub use copies::Fs;
 pub use io::{EpollOp, Interest, PIPE_BUF, PIPE_CAP};
 pub use rhizo::{Kept, Place};
 use store::commit::Stored;
@@ -101,6 +104,9 @@ pub enum Error {
     /// The cell holds [`DATA_MAX`] bytes of file data, or [`INODES_MAX`]
     /// files and directories.
     NoSpace,
+    /// It would copy what other cells share, and was not given the memory
+    /// ([`Tables::copies`]): it changed nothing.
+    NoMemory,
     /// Past the largest file size.
     TooBig,
     /// It would wait (`EAGAIN`).
@@ -135,6 +141,7 @@ impl Error {
             Error::Io => 5,
             Error::NoDevice => 6,
             Error::Again | Error::Wait => 11,
+            Error::NoMemory => 12,
             Error::Pipe => 32,
             Error::NotSocket => 88,
             Error::Refused => 111,
@@ -401,46 +408,6 @@ pub const O_NONBLOCK_FLAG: u32 = 0x800;
 /// `O_PATH`, the same on both architectures.
 pub const O_PATH_FLAG: u32 = 0o10_000_000;
 
-/// The file system and open descriptors of one cell: its [`Tables`], shared
-/// with the cell's forks (and with every cell spawned without files) until
-/// one of them changes something. A clone costs one reference count; the
-/// first change after it copies the tables (not the file data).
-#[derive(Debug, Clone)]
-pub struct Fs(Arc<Tables>);
-
-impl Fs {
-    /// An empty tree (`/`) with descriptors 0–2 on the console.
-    pub fn new() -> Self {
-        Self(Arc::new(Tables::new()))
-    }
-
-    /// Whether `self` and `other` share their tables (nothing changed since
-    /// one was cloned from the other).
-    pub fn shares_with(&self, other: &Fs) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Default for Fs {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl core::ops::Deref for Fs {
-    type Target = Tables;
-    fn deref(&self) -> &Tables {
-        &self.0
-    }
-}
-
-impl core::ops::DerefMut for Fs {
-    /// Changes go to this cell's own copy of the tables.
-    fn deref_mut(&mut self) -> &mut Tables {
-        Arc::make_mut(&mut self.0)
-    }
-}
-
 /// The tables of a file system: inodes, open descriptions, descriptors,
 /// other open objects and the working directory. Reached through an [`Fs`].
 #[derive(Debug, Clone)]
@@ -495,6 +462,14 @@ pub struct Tables {
     /// Counts changes to pipes, event counters and `epoll` instances
     /// ([`Tables::changes`]).
     changes: u64,
+    /// Bytes of [`names`](Self::names) inherited from the cell this one is a
+    /// copy of and not counted against its memory yet (module `copies`).
+    owed: u64,
+    /// Bytes an operation may copy of what other cells share: any amount
+    /// until [`Fs::own`], then only what [`grant`](Self::grant) gives.
+    room: u64,
+    /// What the last operation that failed with [`Error::NoMemory`] needs.
+    copies: Copies,
 }
 
 impl Tables {
@@ -537,6 +512,9 @@ impl Tables {
             views: None,
 
             changes: 0,
+            owed: 0,
+            room: u64::MAX,
+            copies: Copies::default(),
         }
     }
 
@@ -593,22 +571,52 @@ impl Tables {
 
     /// Frees `ino` if no name and no open description refers to it.
     fn maybe_free(&mut self, ino: Ino) {
-        let open = self
-            .descs
+        if self.inode(ino).links == 0 && !self.is_open(ino) {
+            self.free_inode(ino);
+        }
+    }
+
+    /// Whether a description is open on inode `ino`.
+    fn is_open(&self, ino: Ino) -> bool {
+        self.descs
             .iter()
             .flatten()
-            .any(|d| d.target == Target::Inode(ino));
-        if self.inode(ino).links == 0 && !open {
-            if let Node::File(f) = &self.inode(ino).node {
-                let (held, holes) = f.held();
-                self.used -= held;
-                self.holes -= holes;
-            }
-            if self.disk().is_some() {
-                self.free_stored(ino);
-            }
-            self.inodes[ino as usize] = None;
+            .any(|d| d.target == Target::Inode(ino))
+    }
+
+    /// Frees inode `ino`, which nothing names or has open.
+    fn free_inode(&mut self, ino: Ino) {
+        if let Node::File(f) = &self.inode(ino).node {
+            let (held, holes) = f.held();
+            self.used -= held;
+            self.holes -= holes;
         }
+        if self.disk().is_some() {
+            self.free_stored(ino);
+        }
+        self.inodes[ino as usize] = None;
+    }
+
+    /// Whether the record of inode `ino` stays once its name is gone: it is
+    /// open, or a volume's disk has it.
+    fn stays(&self, ino: Ino) -> bool {
+        self.is_open(ino) || self.disk().is_some()
+    }
+
+    /// Inode `ino` lost its name; `stays` as [`stays`](Self::stays) said.
+    /// A record that goes is not changed first, which would copy one other
+    /// cells share.
+    fn unnamed(&mut self, ino: Ino, stays: bool) {
+        if !stays {
+            return self.free_inode(ino);
+        }
+        let inode = self.inode_mut(ino);
+        inode.links -= 1;
+        if let Node::Dir { parent, .. } = &mut inode.node {
+            // A removed directory still open lists nothing; `..` is itself.
+            *parent = ino;
+        }
+        self.maybe_free(ino);
     }
 
     /// Names `ino` `name` in directory `dir`.
@@ -895,18 +903,28 @@ impl Tables {
                 self.without_change(dirfd, path, flags)?;
             }
         }
-        let ino = match self.lookup(dirfd, path) {
+        // One walk to create a file, not two.
+        let parent = match flags.create {
+            true => self.parent_of(dirfd, path)?,
+            false => (ROOT, None),
+        };
+        let found = match (parent.1, &self.inode(parent.0).node) {
+            (None, _) => self.lookup(dirfd, path),
+            (Some(name), Node::Dir { entries, .. }) => {
+                entries.get(name).copied().ok_or(Error::NotFound)
+            }
+            _ => Err(Error::NotDir),
+        };
+        let ino = match found {
             Ok(_) if flags.create && flags.exclusive => return Err(Error::Exists),
             Ok(ino) => ino,
             Err(Error::NotFound) if flags.create => {
-                let (dir, name) = self.parent_of(dirfd, path)?;
+                let (dir, name) = parent;
                 let name = name.ok_or(Error::IsDir)?;
-                if !matches!(self.inode(dir).node, Node::Dir { .. }) {
-                    return Err(Error::NotDir);
-                }
                 if self.kept_dir(dir) {
                     return Err(Error::ReadOnly);
                 }
+                self.may_change(&[dir])?;
                 let node = match self.disk() {
                     Some(_) => Node::Stored(Stored::default()),
                     None => Node::File(File::default()),
@@ -932,10 +950,15 @@ impl Tables {
             return Err(Error::IsDir);
         }
         if flags.truncate && flags.write {
-            match &mut self.inode_mut(ino).node {
+            let Inode { links, node } = self.inode(ino);
+            match node {
                 Node::File(f) => {
                     let (held, holes) = f.held();
-                    *f = File::default();
+                    // A new record: one other cells share is not copied.
+                    self.inodes[ino as usize] = Some(Arc::new(Inode {
+                        links: *links,
+                        node: Node::File(File::default()),
+                    }));
                     self.used -= held;
                     self.holes -= holes;
                 }
@@ -983,6 +1006,7 @@ impl Tables {
             .copied()
             .flatten()
             .ok_or(Error::BadFd)?;
+        self.may_close(fd, d)?;
         self.fds[fd as usize] = None;
         self.forget_interest(fd);
         let desc = self.descs[d as usize]
@@ -1208,6 +1232,7 @@ impl Tables {
         if new && self.used >= DATA_MAX / BLOCK as u64 {
             return Err(Error::NoSpace);
         }
+        self.may_grow(ino, b)?;
         let Node::File(file) = &mut self.inode_mut(ino).node else {
             return Err(Error::IsDir);
         };
@@ -1335,6 +1360,7 @@ impl Tables {
         if size > DATA_MAX {
             return Err(Error::TooBig);
         }
+        self.may_change(&[ino])?;
         let Node::File(file) = &mut self.inode_mut(ino).node else {
             return Err(Error::IsDir);
         };
@@ -1513,6 +1539,7 @@ impl Tables {
         if self.kept_dir(dir) || self.snapshot_of(dir).is_some() {
             return Err(Error::ReadOnly);
         }
+        self.may_change(&[dir])?;
         let ino = self.alloc_inode(Inode {
             links: 1,
             node: Node::Dir {
@@ -1561,14 +1588,10 @@ impl Tables {
             _ if slash => return Err(Error::NotDir),
             _ => {}
         }
+        let stays = self.stays(ino);
+        self.may_change(&[dir, if stays { ino } else { dir }])?;
         self.unlink_name(dir, name);
-        let inode = self.inode_mut(ino);
-        inode.links -= 1;
-        if let Node::Dir { parent, .. } = &mut inode.node {
-            // A removed directory still open lists nothing; `..` is itself.
-            *parent = ino;
-        }
-        self.maybe_free(ino);
+        self.unnamed(ino, stays);
         Ok(())
     }
 
@@ -1667,7 +1690,8 @@ impl Tables {
         let Node::Dir { entries, .. } = &self.inode(to_dir).node else {
             return Err(Error::NotDir);
         };
-        if let Some(&target) = entries.get(to_name) {
+        let target = entries.get(to_name).copied();
+        if let Some(target) = target {
             if target == ino {
                 return Ok(());
             }
@@ -1684,17 +1708,21 @@ impl Tables {
                 (_, true) => return Err(Error::NotDir),
                 _ => {}
             }
+        }
+        let stays = target.filter(|&t| self.stays(t));
+        self.may_change(&[
+            from_dir,
+            to_dir,
+            if moving_dir { ino } else { from_dir },
+            stays.unwrap_or(from_dir),
+        ])?;
+        if let Some(target) = target {
             self.unlink_name(to_dir, to_name);
-            let inode = self.inode_mut(target);
-            inode.links -= 1;
-            if let Node::Dir { parent, .. } = &mut inode.node {
-                *parent = target;
-            }
-            self.maybe_free(target);
+            self.unnamed(target, stays.is_some());
         }
         self.unlink_name(from_dir, from_name);
         self.link(to_dir, to_name, ino);
-        if let Node::Dir { parent, .. } = &mut self.inode_mut(ino).node {
+        if moving_dir && let Node::Dir { parent, .. } = &mut self.inode_mut(ino).node {
             *parent = to_dir;
         }
         Ok(())
@@ -1847,6 +1875,10 @@ impl Tables {
     /// Creates `path` with `data`, making its directories (host seeding of a
     /// cell's initial files).
     pub fn put_file(&mut self, path: &[u8], data: &[u8]) -> Result<()> {
+        self.unasked(|t| t.put_file_in(path, data))
+    }
+
+    fn put_file_in(&mut self, path: &[u8], data: &[u8]) -> Result<()> {
         let mut prefix = Vec::new();
         let parts: Vec<&[u8]> = path
             .split(|&b| b == b'/')
@@ -1888,6 +1920,8 @@ fn kind_of(inode: &Inode) -> Kind {
     }
 }
 
+#[cfg(test)]
+mod copies_tests;
 #[cfg(test)]
 mod io_tests;
 #[cfg(test)]

@@ -1,0 +1,280 @@
+//! Tests of the copies of what forks share (module `copies`): each is asked
+//! for before anything changes, and inherited names are counted once.
+
+use super::*;
+use proptest::prelude::*;
+
+const RW: OpenFlags = OpenFlags {
+    read: true,
+    write: true,
+    create: true,
+    exclusive: false,
+    truncate: false,
+    append: false,
+    directory: false,
+};
+
+fn encoded(fs: &Fs) -> Vec<u8> {
+    let mut out = Vec::new();
+    fs.encode(&mut out);
+    out
+}
+
+/// Bytes of an inode a copy of it takes: names, or a file's block list.
+fn weight(inode: &Inode) -> u64 {
+    match &inode.node {
+        Node::Dir { entries, .. } => view::names_of(entries),
+        Node::File(f) => (f.blocks.len() * size_of::<Option<Shared>>()) as u64,
+        _ => 0,
+    }
+}
+
+/// What a cell does, on paths of a small tree and descriptors it opened.
+#[derive(Debug, Clone)]
+enum Op {
+    Mkdir(u8),
+    Remove(u8, bool),
+    Rename(u8, u8),
+    Open(u8, bool),
+    Write(u8, u16),
+    Truncate(u8, u16),
+    Close(u8),
+    Dup(u8, u8),
+    Bind(u8),
+    Pipe,
+    Fill(u8, u8),
+    Drain(u8),
+    Epoll,
+    Watch(u8, u8),
+    Fork,
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    let (p, d) = (|| 0u8..12, || 0u8..12);
+    prop_oneof![
+        3 => p().prop_map(Op::Mkdir),
+        2 => (p(), any::<bool>()).prop_map(|(p, dir)| Op::Remove(p, dir)),
+        2 => (p(), p()).prop_map(|(a, b)| Op::Rename(a, b)),
+        3 => (p(), any::<bool>()).prop_map(|(p, cut)| Op::Open(p, cut)),
+        3 => (d(), 0u16..30_000).prop_map(|(d, at)| Op::Write(d, at)),
+        1 => (d(), 0u16..30_000).prop_map(|(d, len)| Op::Truncate(d, len)),
+        2 => d().prop_map(Op::Close),
+        1 => (d(), d()).prop_map(|(a, b)| Op::Dup(a, b)),
+        1 => p().prop_map(Op::Bind),
+        1 => Just(Op::Pipe),
+        2 => (d(), 1u8..200).prop_map(|(d, n)| Op::Fill(d, n)),
+        1 => d().prop_map(Op::Drain),
+        1 => Just(Op::Epoll),
+        2 => (d(), d()).prop_map(|(e, d)| Op::Watch(e, d)),
+        3 => Just(Op::Fork),
+    ]
+}
+
+/// One of the paths `/x`, `/x/y` with `x` and `y` of 0 to 2.
+fn path(p: u8) -> Vec<u8> {
+    match (p % 3, p / 3) {
+        (x, 0) => format!("/{x}"),
+        (x, y) => format!("/{x}/{}", y - 1),
+    }
+    .into_bytes()
+}
+
+fn apply(fs: &mut Fs, op: &Op) -> Result<()> {
+    match *op {
+        Op::Mkdir(p) => fs.mkdir(None, &path(p)),
+        Op::Remove(p, dir) => fs.unlink(None, &path(p), dir),
+        Op::Rename(a, b) => fs.rename(None, &path(a), None, &path(b)),
+        Op::Open(p, truncate) => fs
+            .open(None, &path(p), OpenFlags { truncate, ..RW }, 2)
+            .map(drop),
+        Op::Write(d, at) => fs.write(d.into(), b"data", Some(at.into())).map(drop),
+        Op::Truncate(d, len) => fs.truncate(d.into(), len.into()),
+        Op::Close(d) => fs.close(d.into()),
+        Op::Dup(a, b) => fs.dup(a.into(), b.into(), true, false).map(drop),
+        Op::Bind(p) => fs.bind_name(None, &path(p), 7),
+        Op::Pipe => fs.pipe(true, false).map(drop),
+        Op::Fill(d, n) => fs.write_pipe(d.into(), &vec![1; n.into()]).map(drop),
+        Op::Drain(d) => fs.read_pipe(d.into(), 50, &mut |_| true).map(drop),
+        Op::Epoll => fs.epoll_create(false).map(drop),
+        Op::Watch(e, d) => fs.epoll_ctl(e.into(), EpollOp::Add, d.into(), 1, 0),
+        Op::Fork => Ok(()),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1000))]
+
+    /// Whatever cells and their forks do: an operation copies no more than
+    /// it asked for, one refused leaves its cell as it was, with what it
+    /// asked for the same operation does not ask again, and no cell counts
+    /// more names than it holds.
+    #[test]
+    fn copies_are_asked_for(ops in prop::collection::vec((0usize..4, op(), any::<bool>()), 1..60)) {
+        let mut cells = vec![Fs::new()];
+        for (cell, op, refuse) in ops {
+            let n = cells.len();
+            let fs = &mut cells[cell % n];
+            if matches!(op, Op::Fork) {
+                let copy = fs.clone();
+                prop_assert!(copy.shares_with(fs) && copy.is_shared() && fs.is_shared());
+                cells.push(copy);
+                continue;
+            }
+            fs.own();
+            prop_assert_eq!(fs.own_cost(), 0);
+            let (before, charged) = (encoded(fs), fs.charged());
+            let shared = shared_records(fs);
+            let result = apply(fs, &op);
+            prop_assert_eq!(took(fs, &shared), 0, "not asked: {:?}", op);
+            if result == Err(Error::NoMemory) {
+                prop_assert_eq!(&encoded(fs), &before, "refused: {:?}", op);
+                prop_assert_eq!(fs.charged(), charged);
+                if !refuse {
+                    let copies = fs.copies();
+                    fs.grant();
+                    let result = apply(fs, &op);
+                    fs.end_grant();
+                    prop_assert!(took(fs, &shared) <= copies.bytes, "more than asked: {:?}", op);
+                    prop_assert_ne!(result, Err(Error::NoMemory), "asks again: {:?}", op);
+                }
+            }
+            prop_assert!(fs.owed <= fs.names, "counts more than it holds: {:?}", op);
+        }
+    }
+}
+
+/// The records of a cell other cells hold too: numbers and addresses.
+struct SharedRecords {
+    inodes: Vec<(usize, *const Inode, u64)>,
+    objects: Vec<(usize, *const io::Object, u64)>,
+}
+
+fn shared_records(t: &Tables) -> SharedRecords {
+    let inodes = t.inodes.iter().enumerate();
+    let objects = t.objects.iter().enumerate();
+    SharedRecords {
+        inodes: inodes
+            .filter_map(|(n, r)| Some((n, r.as_ref().filter(|r| Arc::strong_count(r) > 1)?)))
+            .map(|(n, r)| (n, Arc::as_ptr(r), weight(r)))
+            .collect(),
+        objects: objects
+            .filter_map(|(n, r)| Some((n, r.as_ref().filter(|r| Arc::strong_count(r) > 1)?)))
+            .map(|(n, r)| (n, Arc::as_ptr(r), r.size()))
+            .collect(),
+    }
+}
+
+/// Bytes `fs` has copies of now, of the records it shared: of each changed
+/// for another, what both have at most.
+fn took(fs: &Fs, shared: &SharedRecords) -> u64 {
+    let inodes = shared
+        .inodes
+        .iter()
+        .map(|&(n, was, size)| match &fs.inodes[n] {
+            Some(r) if Arc::as_ptr(r) != was => size.min(weight(r)),
+            _ => 0,
+        });
+    let objects = shared
+        .objects
+        .iter()
+        .map(|&(n, was, size)| match &fs.objects[n] {
+            Some(r) if Arc::as_ptr(r) != was => size.min(r.size()),
+            _ => 0,
+        });
+    inodes.sum::<u64>() + objects.sum::<u64>()
+}
+
+/// Runs `f` on `fs` given all it asks for; the names it counted.
+fn given(fs: &mut Fs, mut f: impl FnMut(&mut Fs) -> Result<()>) -> u64 {
+    fs.own();
+    match f(fs) {
+        Err(Error::NoMemory) => {
+            let names = fs.copies().names;
+            fs.grant();
+            f(fs).unwrap();
+            fs.end_grant();
+            names
+        }
+        done => {
+            done.unwrap();
+            0
+        }
+    }
+}
+
+/// A copy counts the names of a directory before it changes it, once, also
+/// if its source changed the directory first and nothing is left to copy.
+#[test]
+fn inherited_names_are_counted_once() {
+    for source_first in [false, true] {
+        let mut source = Fs::new();
+        source.mkdir(None, b"/d").unwrap();
+        for i in 0..100 {
+            source.mkdir(None, format!("/d/{i}").as_bytes()).unwrap();
+        }
+        let names = source.names;
+        let mut copy = source.clone();
+        let remove = |p: &'static [u8]| move |fs: &mut Fs| fs.unlink(None, p, true);
+        if source_first {
+            assert_eq!(
+                given(&mut source, remove(b"/d/1")),
+                0,
+                "it has counted them"
+            );
+        }
+        let mut counted = given(&mut copy, remove(b"/d/2"));
+        assert!(counted > 100 * NAME_COST && counted <= names, "{counted}");
+        // `/` holds the rest, one name: counted by either.
+        counted += given(&mut copy, remove(b"/d/3"));
+        counted += given(&mut copy, |fs| fs.mkdir(None, b"/e"));
+        assert_eq!(counted, names);
+        assert_eq!(given(&mut copy, remove(b"/d/4")), 0);
+        assert_eq!(given(&mut copy, |fs| fs.mkdir(None, b"/f")), 0);
+    }
+}
+
+/// A copy of a copy counts what it holds, whatever its source counted.
+#[test]
+fn a_copy_of_a_copy_counts_for_itself() {
+    let mut a = Fs::new();
+    a.mkdir(None, b"/d").unwrap();
+    let mut b = a.clone();
+    let names = given(&mut b, |fs| fs.mkdir(None, b"/e"));
+    assert!(names > 0);
+    let mut c = b.clone();
+    assert!(given(&mut c, |fs| fs.mkdir(None, b"/f")) > names);
+}
+
+/// Records an operation changes besides the directory of its path are asked
+/// for as well: a file cut short, a directory moved to another one, an open
+/// file whose name another file takes.
+#[test]
+fn every_record_changed_is_asked_for() {
+    let mut fs = Fs::new();
+    fs.mkdir(None, b"/a").unwrap();
+    fs.mkdir(None, b"/b").unwrap();
+    // More than the names the other directories lose.
+    for i in 0..10 {
+        fs.mkdir(None, format!("/a/{i}").as_bytes()).unwrap();
+    }
+    fs.put_file(b"/new", b"").unwrap();
+    fs.put_file(b"/old", &vec![1; 64 * BLOCK]).unwrap();
+    let fd = fs.open(None, b"/old", RW, 2).unwrap();
+    let ops: [(&str, &dyn Fn(&mut Fs) -> Result<()>); 3] = [
+        ("truncate", &|fs| fs.truncate(fd, 32 * BLOCK as u64)),
+        ("move", &|fs| fs.rename(None, b"/a", None, b"/b/a")),
+        ("replace", &|fs| fs.rename(None, b"/new", None, b"/old")),
+    ];
+    for (what, op) in ops {
+        let mut copy = fs.clone();
+        copy.own();
+        let shared = shared_records(&copy);
+        assert_eq!(op(&mut copy), Err(Error::NoMemory), "{what}");
+        assert_eq!(took(&copy, &shared), 0, "{what}");
+        let asked = copy.copies().bytes;
+        copy.grant();
+        assert_eq!(op(&mut copy), Ok(()), "{what}");
+        let took = took(&copy, &shared);
+        assert!(took > 0 && took <= asked, "{what}: {took} of {asked}");
+    }
+}

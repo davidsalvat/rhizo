@@ -111,7 +111,7 @@ impl Fs {
     pub fn decode(bytes: &[u8]) -> core::result::Result<Self, DecodeError> {
         let tables = Tables::decode(bytes)?;
         if tables.consistent() {
-            Ok(Fs(Arc::new(tables)))
+            Ok(Fs::of(tables))
         } else {
             Err(DecodeError::Corrupt)
         }
@@ -143,7 +143,7 @@ impl Fs {
     /// second check. Bytes that were never checked may give a file system
     /// whose operations panic.
     pub fn decode_trusted(bytes: &[u8]) -> core::result::Result<Self, DecodeError> {
-        Ok(Fs(Arc::new(Tables::decode_with(bytes, None)?)))
+        Ok(Fs::of(Tables::decode_with(bytes, None)?))
     }
 
     /// [`Fs::decode_trusted`] sharing with `base` every inode encoded the
@@ -155,7 +155,7 @@ impl Fs {
         bytes: &[u8],
         base: &Base,
     ) -> core::result::Result<Self, DecodeError> {
-        Ok(Fs(Arc::new(Tables::decode_with(bytes, Some(base))?)))
+        Ok(Fs::of(Tables::decode_with(bytes, Some(base))?))
     }
 }
 
@@ -914,6 +914,9 @@ impl Tables {
             places: Vec::new(),
             place_bytes: 0,
             changes: 0,
+            owed: 0,
+            room: u64::MAX,
+            copies: Default::default(),
         })
     }
 

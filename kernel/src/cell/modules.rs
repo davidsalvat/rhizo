@@ -274,7 +274,7 @@ impl Host {
         for cell in into {
             let mounted = self.with_live(cell, |l| {
                 for dir in [&b"/opt"[..], b"/opt/modules"] {
-                    match l.fs.mkdir(None, dir) {
+                    match l.fs.unasked(|t| t.mkdir(None, dir)) {
                         Ok(()) | Err(rhizo_fs::Error::Exists) => {}
                         Err(e) => return Err(e),
                     }
