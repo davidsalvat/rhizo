@@ -609,11 +609,16 @@ impl Net {
     /// The cell of network `old` was resumed as `new`: its policy follows
     /// (a suspended cell's network keeps it meanwhile).
     pub fn rename_network(&mut self, old: u32, new: u32) {
+        let builder = self.builders.contains(&old);
         self.builders.retain(|&n| n != old);
         if let Some((n, _)) = self.policies.iter_mut().find(|(n, _)| *n == old) {
             *n = new;
         }
         self.rename_budget(old, new);
+        if builder {
+            // What only a builder reaches is no longer its to keep.
+            self.enforce(Some(new));
+        }
     }
 
     /// Whether a network has a policy other than `None`.

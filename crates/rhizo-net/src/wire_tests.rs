@@ -990,6 +990,16 @@ fn index_rules_reach_builders_only() {
         Err(Error::Access),
         "dropped: no builder"
     );
+    // A connection a builder opened does not outlive its being one.
+    w.net.set_builder(7);
+    w.net.set_egress(7, Egress::Full);
+    let open = w.socket_in(7, Type::Stream);
+    assert_eq!(w.net.connect(open, &peer_at(8080)), Err(Error::InProgress));
+    let r = w.net.export(open).unwrap();
+    w.net.release(open);
+    let (open, _) = w.net.import(&r, 8).unwrap();
+    w.net.rename_network(7, 8);
+    assert_eq!(drain(&mut w.net, open), Err(Error::ConnReset), "resumed");
     let max = rhizo_cap::limits::FLOOR_MAX;
     assert_eq!(w.net.set_index(&vec![proxy; max + 1]), Err(Error::Invalid));
 }
