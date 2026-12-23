@@ -2785,6 +2785,30 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             )),
         }
     };
+    // MEASURE: the VM's free memory, and the largest memory limit a new root
+    // is admitted with, in KiB.
+    let probe = |what: &str| -> Result {
+        let said = rhizo_run(&["stats"])?.1;
+        let (mut low, mut high) = (0u32, 256u32 << 10);
+        while low + 64 < high {
+            let mid = u32::midpoint(low, high);
+            let limit = format!("{mid}K");
+            let (good, out) = rhizo_run(&["run", "idle", "--detach", "--mem", &limit])?;
+            if good {
+                low = mid;
+                let id = out.split("cell ").nth(1).and_then(|r| r.split(' ').next());
+                rhizo_run(&["kill", id.unwrap_or_default()])?;
+            } else {
+                high = mid;
+            }
+        }
+        println!(
+            "MEASURE {} {what}: admits {low} KiB; {}",
+            vmm.id(),
+            said.replace('\n', " ")
+        );
+        Ok(())
+    };
     let must = |cond: bool, what: &str, expected: &str| -> Result {
         if cond {
             Ok(())
@@ -4528,7 +4552,14 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "the static agent adds module `python` at its first snippet, and only then",
                 "one child of module `python` after the first message, the same after the second",
             )?;
+            println!("MEASURE {} cells: {}", vmm.id(), {
+                let out = ok(&["ps"])?;
+                let live: Vec<&str> = out.lines().filter(|l| l.contains("running")).collect();
+                live.join(" | ")
+            });
+            probe("late VM, before /fork 2")?;
             let forked = step(&mut first, "/fork 2", "[rhizo] forked")?;
+            probe("late VM, after /fork 2")?;
             let children: Vec<String> = forked
                 .split_once("into [")
                 .and_then(|(_, rest)| rest.split_once(']'))
@@ -4806,6 +4837,36 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         &format!("the control kernel's stack keeps {STACK_MARGIN} bytes unused"),
         &format!("`kernel stack: N of M bytes used` with M - N >= {STACK_MARGIN} in `console.log`"),
     )?;
+    // MEASURE: the chat in fresh default VMs.
+    if crate::cpython::root().join("usr/bin/python3").exists() {
+        let port = crate::hostnet::llm_server(bind, 0)?;
+        let llm = format!("http://{bind}:{port}");
+        for messages in [0, 2, 2] {
+            up_with(&[])?;
+            probe(&format!("fresh VM ({messages} messages), start"))?;
+            let mut chat = Chat::start(
+                rhizo,
+                &state,
+                &["chat", "--llm", &llm, "--model", "fake"],
+                &log,
+            )?;
+            chat.until("[rhizo] ready")?;
+            for message in &expected::CHAT_MESSAGES[..messages] {
+                chat.send(message, "[rhizo] model ")?;
+            }
+            probe(&format!("fresh VM ({messages} messages), before /fork 2"))?;
+            for line in ["/fork 2", "/fork 1", "/fork 1"] {
+                let got = chat.send(line, "[rhizo] forked");
+                println!(
+                    "MEASURE {} fresh VM ({messages} messages), {line}: {got:?}",
+                    vmm.id()
+                );
+            }
+            probe(&format!("fresh VM ({messages} messages), after the forks"))?;
+            drop(chat);
+            ok(&["down"])?;
+        }
+    }
     // A plain `rhizo up`, as a user's: its VMM alone on the host.
     up_with(&[])?;
     let started = server_starts(&state);
