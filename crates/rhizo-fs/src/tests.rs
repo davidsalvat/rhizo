@@ -366,6 +366,7 @@ fn unlink_rmdir_and_open_files() {
     assert_eq!(fs.fstat(fd).unwrap().unwrap().links, 0);
     let mut copy = Vec::new();
     fs.encode(&mut copy);
+    assert_eq!(fs.encoded_len(), copy.len());
     Fs::decode(&copy).expect("an open unlinked file encodes");
     fs.close(fd).unwrap();
     assert!(fs.inodes.iter().filter(|i| i.is_some()).count() == 2);
@@ -672,6 +673,7 @@ proptest! {
             for (fs, model) in &mut cells {
                 let mut bytes = Vec::new();
                 fs.encode(&mut bytes);
+                prop_assert_eq!(fs.encoded_len(), bytes.len(), "the length encode writes");
                 prop_assert_eq!(Fs::decode(&bytes).unwrap().data_bytes(), fs.data_bytes());
                 for file in 0..4 {
                     let got = read_all(fs, &path(file)).ok();

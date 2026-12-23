@@ -15,6 +15,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(renames_do_not_signal),
     ktest_case!(climb_out_of_a_view),
     ktest_case!(write_through_read_only),
+    ktest_case!(an_export_with_views_short_of_memory_is_refused),
 ];
 
 const MIB: u64 = 1 << 20;
@@ -295,4 +296,26 @@ fn write_through_read_only() {
         Err(rhizo_fs::Error::NotFound)
     );
     assert!(host.kill(owner));
+}
+
+/// An export with views holds a first export, its files decoded and a
+/// second export at once: with room for one copy of a cell's 8 MiB file
+/// above the kernel's reserve, it is refused, where it ended the kernel;
+/// with room, it is made.
+fn an_export_with_views_short_of_memory_is_refused() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let id = spawn(&mut host, "idle", &[]);
+    while host.output(id) != Some(b"idle\n") {
+        host.step();
+    }
+    assert!(host.write_file(id, b"/big", &alloc::vec![7; 8 << 20]));
+    let snapshot = host.suspend(id).expect("live");
+    let kept = memory::with_frames(|f| memory::kept_frames(f)).unwrap();
+    let room = kept as usize + (12 << 20) / FRAME_SIZE as usize;
+    let export = short_of_frames(room, || host.export_with_views(&snapshot));
+    assert!(export.is_none(), "no room for its copies");
+    assert!(host.export_with_views(&snapshot).is_some(), "with room");
+    drop((snapshot, host));
+    assert_eq!(memory_balance(), before, "every frame back");
 }

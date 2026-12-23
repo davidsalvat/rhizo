@@ -633,7 +633,14 @@ fn pressure_parks_waiting_cells_before_refusing() {
     let without = fill(false, 3_600_000).1.len();
     let sleep_ms = (20 * (crate::cell::now_ns() - start) / 1_000_000).max(1_000);
     let (mut host, ids) = fill(true, sleep_ms);
+    // Filed last, the last copy is due `sleep_ms` from now at the latest.
+    let due = crate::cell::now_ns() + sleep_ms * 1_000_000;
     let parked = ids.iter().filter(|&&id| host.is_parked(id)).count();
+    let say = |line: alloc::string::String| arch::console::BootConsole.write_bytes(line.as_bytes());
+    say(alloc::format!(
+        "{} cells with parking ({parked} parked), {without} without\n",
+        ids.len()
+    ));
     assert!(
         ids.len() >= 3 * without,
         "{} cells with parking ({parked} parked), {without} without",
@@ -645,7 +652,23 @@ fn pressure_parks_waiting_cells_before_refusing() {
         memory::with_frames(|f| f.free_contiguous(held, 1));
         held = next;
     }
-    host.run(|h| ids.iter().all(|&id| h.finished(id).is_some()));
+    // The sleep grows with how slow the machine is, and xtask kills a VM
+    // silent for 30 s: a line every 5 s until the last copy is due, and
+    // none after, so a copy that never wakes still trips that limit.
+    let all_ended = |h: &mut Host| ids.iter().all(|&id| h.finished(id).is_some());
+    loop {
+        let now = crate::cell::now_ns();
+        if now >= due || all_ended(&mut host) {
+            break;
+        }
+        host.run_until((now + 5_000_000_000).min(due), all_ended);
+        let waiting = ids
+            .iter()
+            .filter(|&&id| host.finished(id).is_none())
+            .count();
+        say(alloc::format!("{waiting} sleeping\n"));
+    }
+    host.run(all_ended);
     for &id in &ids {
         assert_eq!(ended(&host, id), (Ending::Exit(0), "slept ok\n".into()));
     }
