@@ -277,6 +277,18 @@ impl Signals {
             & !UNBLOCKABLE
     }
 
+    /// Whether `sig`, sent to the cell (`tid` 0) or to thread `tid`, is
+    /// dropped on arrival: ignored, and no block holds it (see
+    /// [`post`](Self::post)).
+    pub fn drops(&self, sig: u8, tid: u32) -> bool {
+        let blocked = if tid == 0 {
+            self.blocked_by_any()
+        } else {
+            self.mask(tid)
+        };
+        self.action(sig).ignores(sig) && bit(sig) & (UNBLOCKABLE | blocked) == 0
+    }
+
     /// The signals some thread of the cell blocks.
     fn blocked_by_any(&self) -> u64 {
         self.threads.iter().fold(0, |set, t| set | t.mask)
@@ -374,12 +386,7 @@ impl Signals {
     /// was added (`Ok(false)`: ignored or coalesced).
     pub fn post(&mut self, sig: u8, tid: u32, info: Info) -> Result<bool, Full> {
         debug_assert!(valid(sig));
-        let blocked = if tid == 0 {
-            self.blocked_by_any()
-        } else {
-            self.mask(tid)
-        };
-        if self.action(sig).ignores(sig) && bit(sig) & (UNBLOCKABLE | blocked) == 0 {
+        if self.drops(sig, tid) {
             return Ok(false);
         }
         if realtime(sig) {

@@ -363,13 +363,13 @@ fn post<F, M, T, A: Frames, S: Services>(
     tid: u32,
     info: Info,
 ) -> Result<(), i64> {
-    let ignored = cell
-        .signals
-        .as_deref()
-        .map_or(Action::default(), |s| s.action(sig))
-        .ignores(sig);
-    if ignored && bit(sig) & UNBLOCKABLE == 0 {
-        return Ok(()); // dropped: no record for it
+    let dropped = match cell.signals.as_deref() {
+        Some(s) => s.drops(sig, tid),
+        // No record: no mask, every action the default.
+        None => Action::default().ignores(sig) && bit(sig) & UNBLOCKABLE == 0,
+    };
+    if dropped {
+        return Ok(()); // no record for it
     }
     let rt = signals::realtime(sig);
     if rt && !cx.store(Signals::QUEUED_BYTES) {
