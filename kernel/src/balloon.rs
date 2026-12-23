@@ -14,6 +14,7 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use rhizo_hal::ConsoleWriter;
 use rhizo_mm::frames::BLOCK_FRAMES;
+use rhizo_mm::quiet::{Look, Quiet};
 use rhizo_virtio::balloon::{self, REPORT_MAX, VirtioBalloon};
 use rhizo_virtio::{BALLOON_DEVICE, ProbeError, pci};
 
@@ -33,24 +34,8 @@ const THRESHOLD: usize = (16 << 20) / rhizo_mm::FRAME_SIZE as usize;
 /// it holds while the device reads them never make an allocation fail.
 const ROOM: u64 = (4 << 20) / rhizo_mm::FRAME_SIZE;
 
-/// The length of a period of the idle loop's reports ([`idle`]).
-const QUIET_NS: u64 = 1_000_000_000;
-
-/// How long after a period's end its report may wait for a CPU to wake for
-/// something else ([`idle`]): only a CPU nothing else wakes in that time
-/// sets its timer for it.
-const SLACK_NS: u64 = 4_000_000_000;
-
-/// When the period an idle CPU started ends ([`idle`]), or [`NONE`], or
-/// [`DUE`]: ended, its blocks being reported.
-static QUIET_UNTIL: AtomicU64 = AtomicU64::new(NONE);
-const NONE: u64 = u64::MAX;
-const DUE: u64 = u64::MAX - 1;
-
-/// The CPU whose timer answers for the current period ([`idle`]), or
-/// [`NOBODY`].
-static ARMED: AtomicUsize = AtomicUsize::new(NOBODY);
-const NOBODY: usize = usize::MAX;
+/// The idle loop's period ([`idle`]).
+static QUIET: Global<Quiet> = Global::new(Quiet::new());
 
 /// The longest look of [`idle`] with the device, and the longest report of
 /// [`report_if_due`], in nanoseconds.
@@ -116,74 +101,53 @@ pub fn report_if_due() {
 
 /// CPU `cpu` is about to idle until `wake` (`None`: until woken), at
 /// `now`: returns when it wakes at the latest (task 2.7 of
-/// `park-idle-cells`). With a block freed since the last period, a period
-/// starts and ends [`QUIET_NS`] later. At the first look after that, the
-/// blocks free over the whole of it are reported, whatever was freed
-/// meanwhile (a block freed again is left out: being reused), one report
-/// of at most [`REPORT_MAX`] blocks per look, the CPU looking for work
-/// between two; the next period starts once none is left. Memory freed
-/// just before the VM goes quiet is given back, and a cell freeing a page
-/// now and then holds back only the blocks it frees.
-///
-/// The report is not punctual: a CPU woken for something else within
-/// [`SLACK_NS`] of the period's end looks then. Only the first CPU to ask
-/// in a period answers for it: its timer, if nothing wakes it sooner, for
-/// the end of the slack, the others' wakes unchanged. So the idle loop
-/// adds at most one wake-up after the last frame freed. Limit: if that
-/// CPU stays busy, the report waits until any CPU looks. Called outside
-/// every lock.
+/// `park-idle-cells`, the periods of `rhizo_mm::quiet`). Once a period
+/// ended, the blocks free over the whole of it are reported, whatever was
+/// freed meanwhile (a block freed again is left out: being reused), one
+/// report of at most [`REPORT_MAX`] blocks per look, the CPU looking for
+/// work between two. Memory freed just before the VM goes quiet is given
+/// back, and a cell freeing a page now and then holds back only the
+/// blocks it frees. The idle loop adds at most one wake-up after the last
+/// frame freed. Limit: if the CPU that answers for a period stays busy,
+/// its report waits until any CPU looks. Called outside every lock.
 pub fn idle(wake: Option<u64>, cpu: usize, now: impl FnOnce() -> u64) -> Option<u64> {
     if !PRESENT.load(Ordering::Relaxed) {
         return wake;
     }
     let now = now();
-    let mut until = QUIET_UNTIL.load(Ordering::Relaxed);
-    if until == DUE || until != NONE && now >= until {
-        QUIET_UNTIL.store(DUE, Ordering::Relaxed);
-        if REPORTING.swap(true, Ordering::Acquire) {
-            // Another CPU reports: still due, for its next look.
-            return wake;
-        }
-        let t0 = crate::cell::now_ns();
-        let sent = send(true);
-        LONGEST_LOOK_NS.fetch_max(crate::cell::now_ns() - t0, Ordering::Relaxed);
-        REPORTING.store(false, Ordering::Release);
-        match sent {
-            // Perhaps more: work first, then the next report.
-            Some((n, room)) if n > 0 && n == room => return Some(now),
-            // No room beyond what the kernel keeps: still due, at the
-            // next look.
-            Some((0, 0)) => return wake,
-            None => return wake,
-            Some(_) => {}
-        }
-        until = NONE;
-        QUIET_UNTIL.store(NONE, Ordering::Relaxed);
-        ARMED.store(NOBODY, Ordering::Relaxed);
-    }
-    if until == NONE {
-        let started = memory::with_frames(|f| {
-            let any = f.touched_any();
-            if any {
-                f.settle_aged();
+    match QUIET.with(|q| q.look(cpu, wake, now)) {
+        Look::Wake(at) => return at,
+        Look::Start => {}
+        Look::Report => {
+            if REPORTING.swap(true, Ordering::Acquire) {
+                // Another CPU reports: still due, for its next look.
+                return wake;
             }
-            any
-        });
-        if started != Some(true) {
-            return wake;
+            let t0 = crate::cell::now_ns();
+            let sent = send(true);
+            LONGEST_LOOK_NS.fetch_max(crate::cell::now_ns() - t0, Ordering::Relaxed);
+            REPORTING.store(false, Ordering::Release);
+            match sent {
+                // Perhaps more: work first, then the next report.
+                Some((n, room)) if n > 0 && n == room => return Some(now),
+                // No room beyond what the kernel keeps, or no device: still
+                // due, at the next look.
+                Some((0, 0)) | None => return wake,
+                Some(_) => QUIET.with(|q| q.reported()),
+            }
         }
-        until = now.saturating_add(QUIET_NS);
-        QUIET_UNTIL.store(until, Ordering::Relaxed);
     }
-    // One CPU answers for the period: the first to arm its timer for it.
-    let armed = ARMED
-        .compare_exchange(NOBODY, cpu, Ordering::Relaxed, Ordering::Relaxed)
-        .unwrap_or_else(|by| by);
-    if armed != NOBODY && armed != cpu {
-        return wake;
+    let started = memory::with_frames(|f| {
+        let any = f.touched_any();
+        if any {
+            f.settle_aged();
+        }
+        any
+    });
+    match started {
+        Some(true) => QUIET.with(|q| q.start(cpu, wake, now)),
+        _ => wake,
     }
-    let late = until.saturating_add(SLACK_NS);
-    Some(wake.map_or(late, |w| w.min(late)))
 }
 
 /// The longest look of [`idle`] with the device, and the longest report
