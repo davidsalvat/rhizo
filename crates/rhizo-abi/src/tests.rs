@@ -1309,9 +1309,13 @@ fn o_path_names_a_file_without_input_or_output() {
         let p = name(&mut w, path);
         w.call(OPENAT, &[AT_FDCWD, p, flags]).0
     };
+    // The copy generation, which the kernel makes as it is opened.
+    let fd = open("/run/rhizo/generation", PATH | 2);
+    assert!(fd >= 0, "{fd}");
     assert_eq!(open("/no", PATH), -ENOENT);
     assert_eq!(open("/own/f", PATH | DIRECTORY), -ENOTDIR);
     assert_eq!(open("/own/f/", PATH), -ENOTDIR);
+    no_input_or_output(&mut w, fd as u64, "generation");
 }
 
 /// What `fd`, opened with `O_PATH` on a file or directory, answers.
@@ -1357,6 +1361,11 @@ fn no_input_or_output(w: &mut World, fd: u64, what: &str) {
     assert_eq!(select, 0, "pselect6 on {what}");
     // What only names it works.
     assert_eq!(w.call(80, &[fd, DATA]).0, 0, "fstat on {what}");
+    let mode: u32 = match what {
+        "/own" | "/copy" | "/shared" => 0o040_755,
+        _ => 0o100_644,
+    };
+    assert_eq!(w.peek(DATA + 16, 4), mode.to_le_bytes(), "mode of {what}");
     assert_eq!(w.call(25, &[fd, 3]).0, 0x20_0000, "F_GETFL on {what}");
     assert_eq!(w.call(25, &[fd, 2, 1]).0, 0, "F_SETFD on {what}");
     assert_eq!(w.call(25, &[fd, 1]).0, 1, "F_GETFD on {what}");
