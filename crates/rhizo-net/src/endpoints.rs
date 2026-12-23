@@ -619,7 +619,7 @@ impl Net {
             .map(|x| (x.cell, x.grant))
     }
 
-    /// The oldest turn waiting on an accelerator session: the kernel's end,
+    /// The oldest turn of the next accelerator session: the kernel's end,
     /// the message (any handles it carried are released), and whether it
     /// is the session's first, which tells a new session from an ended one
     /// whose end number it took. Taking it wakes the sender's waiters for
@@ -646,8 +646,10 @@ impl Net {
             if let Ok(Recv::Message { handles, .. }) = got {
                 hs[..handles].iter().for_each(|&h| self.release(h));
             }
-            if self.channels.peek(end).is_none() {
-                self.turns.remove(0);
+            // The next is another's, if others wait.
+            match self.channels.peek(end) {
+                None => _ = self.turns.remove(0),
+                Some(_) => self.turns.rotate_left(1),
             }
             self.touch_end(end ^ 1);
             let x = self.held.iter_mut().find(|x| x.session && x.end == end);
@@ -675,8 +677,8 @@ impl Net {
         }
     }
 
-    /// The oldest request waiting on a kernel endpoint, the oldest asker's
-    /// first: the cell, its endpoint's rights, the message, and the sockets
+    /// The oldest request on a kernel endpoint, of each asker in turn: the
+    /// cell, its endpoint's rights, the message, and the sockets
     /// it carried, each with the reference the message held. Taking it
     /// wakes the cell's waiters for room. `None` once none waits.
     pub fn take_request(&mut self) -> Option<Request> {
@@ -703,8 +705,10 @@ impl Net {
                 Ok(Recv::Message { handles, .. }) => hs[..handles].to_vec(),
                 _ => Vec::new(),
             };
-            if self.channels.peek(end).is_none() {
-                self.asked.remove(0);
+            // The next is another's, if others wait.
+            match self.channels.peek(end) {
+                None => _ = self.asked.remove(0),
+                Some(_) => self.asked.rotate_left(1),
             }
             self.touch_end(end ^ 1);
             return Some(Request {
