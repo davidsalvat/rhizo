@@ -104,18 +104,25 @@ impl Fs {
         }
     }
 
-    /// The bytes decoding `bytes` takes at most in memory: about as many,
-    /// and [`HOLE_COST`] for each slot of a file's block list, which is one
-    /// byte here for a hole. One walk that allocates nothing; of a damaged
+    /// The bytes decoding `bytes` takes at most in memory: as many, and
+    /// what each inode, name and block takes besides (a free slot or a hole
+    /// is one byte here). One walk that allocates nothing; of a damaged
     /// table, what decoding takes before it finds the damage.
     pub fn decode_room(bytes: &[u8]) -> u64 {
         let mut r = Reader(bytes);
-        let mut slots = 0;
-        if r.u32().is_ok() {
-            let n = r.count().unwrap_or(0);
-            _ = (0..n).try_for_each(|_| skip_inode(&mut r, &mut slots));
+        let mut room = bytes.len() as u64;
+        if r.u32().is_ok()
+            && let Ok(n) = r.count()
+        {
+            room += n as u64 * SLOT_ROOM;
+            if (0..n).all(|_| skip_inode(&mut r, &mut room).is_ok()) {
+                // Descriptions, descriptors and objects, a bounded number
+                // of each, and as much again for what objects hold.
+                let rest = r.0.len() as u64;
+                room += rest + rest.min(6 * FD_MAX as u64) * OPEN_ROOM;
+            }
         }
-        bytes.len() as u64 + slots * HOLE_COST
+        room
     }
 
     /// [`Fs::decode`] without the consistency check, for bytes `decode`
@@ -207,20 +214,35 @@ impl Base {
     }
 }
 
+/// What decoding takes besides the encoded bytes, each on the high side
+/// ([`Fs::decode_room`]): a slot of the inode table, with what checking the
+/// tree keeps for it; an inode; a directory's first names, and its mount
+/// point; a block's reference count; and a slot of the descriptions,
+/// descriptors or objects, with its object.
+const SLOT_ROOM: u64 = 32;
+const INODE_ROOM: u64 = 128;
+const DIR_ROOM: u64 = 512;
+const BLOCK_ROOM: u64 = 32;
+const OPEN_ROOM: u64 = 64;
+
 /// Moves `r` past one slot of the inode table, present or not, allocating
-/// nothing; adds the slots of its file's block list to `slots`.
-pub(crate) fn skip_inode(r: &mut Reader, slots: &mut u64) -> core::result::Result<(), DecodeError> {
+/// nothing; adds to `room` what decoding it takes besides its bytes and its
+/// slot ([`Fs::decode_room`]).
+pub(crate) fn skip_inode(r: &mut Reader, room: &mut u64) -> core::result::Result<(), DecodeError> {
     if !r.flag()? {
         return Ok(());
     }
     let kind = r.u8()?;
     r.u32()?; // links
+    *room += INODE_ROOM;
     match kind {
         0 | 4..=6 => {
             r.u32()?; // parent
+            *room += DIR_ROOM;
             for _ in 0..r.count()? {
                 let len = r.u16()? as usize;
                 r.take(len + 4)?;
+                *room += NAME_COST;
             }
             if kind == 6 {
                 r.take(2)?; // write, owner
@@ -229,10 +251,11 @@ pub(crate) fn skip_inode(r: &mut Reader, slots: &mut u64) -> core::result::Resul
         1 => {
             r.u64()?; // size
             let count = r.count()?;
-            *slots += count as u64;
+            *room += count as u64 * HOLE_COST;
             for _ in 0..count {
                 if r.flag()? {
                     r.take(BLOCK)?;
+                    *room += BLOCK_ROOM;
                 }
             }
         }
@@ -729,8 +752,13 @@ impl Tables {
                     semaphore: r.flag()?,
                 },
                 2 => {
-                    let mut list = Vec::new();
-                    for _ in 0..r.count()? {
+                    // One interest for each descriptor at most.
+                    let count = r.count()?;
+                    if count > FD_MAX {
+                        return Err(DecodeError::Corrupt);
+                    }
+                    let mut list = Vec::with_capacity(count);
+                    for _ in 0..count {
                         list.push(Interest {
                             fd: r.u32()?,
                             events: r.u32()?,

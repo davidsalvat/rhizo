@@ -2013,8 +2013,8 @@ fn signals_return_page_is_not_captured() {
     assert!(Snapshot::from_bytes(with.export(&mem, crc32c), Machine::Aarch64, crc32c).is_ok());
 }
 
-/// The room to decode a file counts the lists of its files' holes, 16
-/// bytes for each byte of them, in a snapshot of this version, one of the
+/// The room to decode a file counts the lists of its files' holes,
+/// larger than the file, in a snapshot of this version, one of the
 /// previous version and a bundle, for each member; a damaged file, whose
 /// lengths point past it, is walked no further than its end.
 #[test]
@@ -2048,7 +2048,8 @@ fn decode_room_counts_holes() {
         false,
     );
     let now = snap.export(&mem, crc32c);
-    let room = snap.files_bytes().len() as u64 + lists;
+    let room = Fs::decode_room(snap.files_bytes());
+    assert!(room > lists);
     assert_eq!(Snapshot::decode_room(&now), room);
     // The previous version has the same bytes up to the tree section.
     let mut previous = now.clone();
@@ -2061,9 +2062,10 @@ fn decode_room_counts_holes() {
     assert!((2 * member..2 * member + 64).contains(&needs), "{needs}");
     let mut damaged = now;
     damaged[snap.files_at()..][..8].fill(0xff);
-    assert!(Snapshot::decode_room(&damaged) <= damaged.len() as u64 + lists);
+    // What follows the files is taken for what is open in them.
+    let most = room + 2 * damaged.len() as u64 + (1 << 20);
+    assert!(Snapshot::decode_room(&damaged) <= most);
     let mut damaged = b;
     damaged[24..32].fill(0xff);
-    let most = 2 * damaged.len() as u64 + 2 * lists;
-    assert!(bundle::decode_room(&damaged) <= most);
+    assert!(bundle::decode_room(&damaged) <= 2 * member);
 }

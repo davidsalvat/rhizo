@@ -1,0 +1,169 @@
+//! What decoding a cell's files takes in memory, measured, against what
+//! [`Fs::decode_room`] says: the kernel refuses a file by that number, and
+//! an allocation it has no room for ends it.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use rhizo_fs::{BLOCK, DATA_MAX, EpollOp, FD_MAX, Fs, OpenFlags};
+
+/// Counts the bytes this thread holds, and the most it held.
+struct Counting;
+
+thread_local! {
+    static HELD: Cell<(i64, i64)> = const { Cell::new((0, 0)) };
+}
+
+fn count(bytes: i64) {
+    _ = HELD.try_with(|h| {
+        let now = h.get().0 + bytes;
+        h.set((now, h.get().1.max(now)));
+    });
+}
+
+// SAFETY: every call goes to the system allocator unchanged; counting
+// allocates nothing.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(layout.size() as i64);
+        // SAFETY: the caller's contract is the system allocator's.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        count(-(layout.size() as i64));
+        // SAFETY: `ptr` came from `alloc` above, with this layout.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static HEAP: Counting = Counting;
+
+/// Decodes `bytes`, checks that it took no more than
+/// [`Fs::decode_room`] says, and gives whether it was accepted.
+#[track_caller]
+fn fits(what: &str, bytes: &[u8]) -> bool {
+    let start = HELD.get().0;
+    HELD.set((start, start));
+    let room = Fs::decode_room(bytes);
+    assert_eq!(HELD.get(), (start, start), "the walk allocates nothing");
+    let accepted = Fs::decode(bytes).is_ok();
+    let took = (HELD.get().1 - start) as u64;
+    assert!(
+        took <= room,
+        "{what}: {took} bytes for {} encoded, {room} counted",
+        bytes.len()
+    );
+    accepted
+}
+
+fn word(b: &mut Vec<u8>, v: usize) {
+    b.extend_from_slice(&(v as u32).to_le_bytes());
+}
+
+/// An encoding of `slots` inodes, which `inodes` holds, and nothing open.
+fn table(slots: usize, inodes: &[u8]) -> Vec<u8> {
+    let mut b = Vec::new();
+    word(&mut b, 0); // working directory
+    word(&mut b, slots);
+    b.extend_from_slice(inodes);
+    b.extend_from_slice(&[0; 12]); // descriptions, descriptors, objects
+    b.extend_from_slice(&[0xff; 4]); // no input
+    b
+}
+
+/// A directory with one name, holding `names`, each with its inode.
+fn dir(parent: usize, names: &[(String, usize)]) -> Vec<u8> {
+    let mut b = vec![1, 0, 1, 0, 0, 0];
+    word(&mut b, parent);
+    word(&mut b, names.len());
+    for (name, ino) in names {
+        b.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        b.extend_from_slice(name.as_bytes());
+        word(&mut b, *ino);
+    }
+    b
+}
+
+/// An empty file with one name.
+const FILE: [u8; 18] = [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// A free slot of the inode table is one byte in the file and 8 in memory.
+#[test]
+fn free_slots_are_counted() {
+    let free = 1 << 20;
+    let inodes = [dir(0, &[]), vec![0; free]].concat();
+    assert!(fits("free slots", &table(1 + free, &inodes)));
+    // Lost at the end: the list is made before that is seen.
+    let bytes = table(1 + free, &inodes);
+    assert!(!fits("cut", &bytes[..bytes.len() - 17]));
+}
+
+/// A short name is 7 bytes or a few more in the file, and an entry of a
+/// tree and an allocation of its own in memory, in one directory or in
+/// many; also when two name one inode, which is refused after.
+#[test]
+fn names_are_counted() {
+    let n = 50_000;
+    let name = |i: usize| format!("{i:x}");
+    let files: Vec<_> = (1..=n).map(|i| (name(i), i)).collect();
+    let inodes = [dir(0, &files), FILE.repeat(n)].concat();
+    assert!(fits("files in one directory", &table(1 + n, &inodes)));
+    let same: Vec<_> = (1..=n).map(|i| (name(i), 1)).collect();
+    let inodes = [dir(0, &same), FILE.to_vec()].concat();
+    assert!(!fits("names of one file", &table(2, &inodes)));
+    // Each directory in the one before: a tree of names for each.
+    let deep: Vec<u8> = (0..n)
+        .flat_map(|i| dir(i.saturating_sub(1), &[("d".into(), i + 1)]))
+        .chain(dir(n - 1, &[]))
+        .collect();
+    assert!(fits("directories", &table(1 + n, &deep)));
+}
+
+/// Files' blocks and holes.
+#[test]
+fn blocks_are_counted() {
+    let mut fs = Fs::new();
+    fs.put_file(b"/full", &[7; 512 * BLOCK]).unwrap();
+    let create = OpenFlags {
+        write: true,
+        create: true,
+        ..Default::default()
+    };
+    let fd = fs.open(None, b"/holes", create, 1).unwrap();
+    fs.write(fd, b"x", Some(DATA_MAX - 1)).unwrap();
+    let mut bytes = Vec::new();
+    fs.encode(&mut bytes);
+    assert!(fits("blocks and holes", &bytes));
+}
+
+/// What follows the inodes: descriptors, pipes full and empty, counters,
+/// and `epoll` lists, which hold each descriptor once at most.
+#[test]
+fn descriptors_are_counted() {
+    let mut fs = Fs::new();
+    let epoll = fs.epoll_create(false).unwrap();
+    while let Ok(fd) = fs.eventfd(0, false, false, false) {
+        fs.epoll_ctl(epoll, EpollOp::Add, fd, 1, 0).unwrap();
+    }
+    let mut bytes = Vec::new();
+    fs.encode(&mut bytes);
+    assert!(fits("counters", &bytes));
+    let mut fs = Fs::new();
+    while let Ok((_, fd)) = fs.pipe(false, false) {
+        fs.write_pipe(fd, &[7; 5000]).unwrap();
+    }
+    bytes.clear();
+    fs.encode(&mut bytes);
+    assert!(fits("pipes", &bytes));
+    // An `epoll` list longer than a cell's descriptors.
+    let n = 1 << 16;
+    let mut bytes = table(1, &dir(0, &[]));
+    bytes.truncate(bytes.len() - 8); // objects and input
+    word(&mut bytes, 1);
+    bytes.extend_from_slice(&[1, 2]);
+    word(&mut bytes, n);
+    bytes.resize(bytes.len() + 16 * n + 4, 0xff);
+    const { assert!(FD_MAX < 1 << 16) };
+    assert!(!fits("interests", &bytes));
+}
