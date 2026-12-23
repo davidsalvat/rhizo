@@ -101,33 +101,41 @@ impl Thread {
     }
 }
 
-/// Swaps two records a few registers at a time, without a copy of either:
-/// `mem::swap` swaps a value this size byte by byte on a strict-alignment
-/// target, and three plain copies move half as much again.
+/// Swaps two records. On x86_64 by three plain copies, each one string
+/// instruction there; elsewhere in place, as those are calls that move half
+/// as much again, and `mem::swap` swaps a value this size byte by byte on a
+/// strict-alignment target.
 fn trade_places(a: &mut Thread, b: &mut Thread) {
-    type Word = MaybeUninit<u64>;
-    const COUNT: usize = size_of::<Thread>() / size_of::<Word>();
-    const { assert!(COUNT.is_multiple_of(4) && COUNT * size_of::<Word>() == size_of::<Thread>()) };
-    let a = core::ptr::from_mut(a).cast::<Word>();
-    let b = core::ptr::from_mut(b).cast::<Word>();
-    for i in (0..COUNT).step_by(4) {
-        // SAFETY: `a` and `b` are two distinct, valid records of `COUNT`
-        // words, which any bytes make, padding included, and whose
-        // alignment is at least a word's. Nothing here panics, so each
-        // record ends whole in the other's place.
+    if !cfg!(target_arch = "x86_64") {
+        return trade_words(a, b);
+    }
+    let a: *mut Thread = a;
+    // SAFETY: `a` and `b` are two distinct, valid, aligned records; each is
+    // read once and written once, and nothing between can panic, so neither
+    // is dropped or duplicated.
+    unsafe {
+        let next = core::ptr::read(b);
+        core::ptr::copy_nonoverlapping(a, b, 1);
+        a.write(next);
+    }
+}
+
+/// Swaps two records 32 bytes at a time.
+fn trade_words(a: &mut Thread, b: &mut Thread) {
+    type Words = [MaybeUninit<u64>; 4];
+    const { assert!(size_of::<Thread>().is_multiple_of(size_of::<Words>())) };
+    const { assert!(align_of::<Thread>() >= align_of::<Words>()) };
+    let a = core::ptr::from_mut(a).cast::<Words>();
+    let b = core::ptr::from_mut(b).cast::<Words>();
+    for i in 0..size_of::<Thread>() / size_of::<Words>() {
+        // SAFETY: `a` and `b` are two distinct, valid records, made whole of
+        // such pieces and at least as aligned (asserted above); any bytes
+        // make a piece, padding included. Nothing here panics or looks at a
+        // record before all its pieces are in their place.
         unsafe {
-            let (a, b) = (a.add(i), b.add(i));
-            let (a0, a1, b0, b1) = (a.read(), a.add(1).read(), b.read(), b.add(1).read());
-            let (a2, a3) = (a.add(2).read(), a.add(3).read());
-            let (b2, b3) = (b.add(2).read(), b.add(3).read());
-            a.write(b0);
-            a.add(1).write(b1);
-            a.add(2).write(b2);
-            a.add(3).write(b3);
-            b.write(a0);
-            b.add(1).write(a1);
-            b.add(2).write(a2);
-            b.add(3).write(a3);
+            let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (a.add(i).read(), b.add(i).read());
+            a.add(i).write([b0, b1, b2, b3]);
+            b.add(i).write([a0, a1, a2, a3]);
         }
     }
 }
@@ -426,6 +434,28 @@ mod tests {
             addr,
             bitset,
             until,
+        }
+    }
+
+    /// Both ways to swap two records, whichever this architecture uses,
+    /// move every field, the last register included.
+    #[test]
+    fn records_trade_places_whole() {
+        let filled = |m: u64| Thread {
+            tid: m as u32,
+            regs: Registers {
+                gpr: core::array::from_fn(|i| m << 32 | i as u64),
+                fp: crate::FpState(core::array::from_fn(|i| m << 40 | i as u64)),
+                ..regs(m)
+            },
+            clear_tid: m + 1,
+            wait: futex(m + 2, 3, Some(m + 4)),
+            done: m as u32 + 5,
+        };
+        for swap in [trade_places, trade_words] {
+            let (mut a, mut b) = (filled(100), filled(200));
+            swap(&mut a, &mut b);
+            assert_eq!((a, b), (filled(200), filled(100)));
         }
     }
 
