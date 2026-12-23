@@ -35,21 +35,24 @@ impl Host {
     /// policies their nodes now hold (after a placement, a re-parenting or a
     /// change of policy): connections a narrowed policy denies are reset.
     pub(super) fn sync_networks(&self, id: u32) {
-        let policies: Vec<(u32, rhizo_cap::Egress)> = self
-            .tree
-            .get()
-            .subtree(id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|c| Some((c, self.tree.get().get(c)?.egress().clone())))
-            .collect();
-        let none = policies.iter().all(|(_, e)| *e == rhizo_cap::Egress::None);
+        self.sync_networks_of(&self.tree.get().subtree(id).unwrap_or_default());
+    }
+
+    /// [`sync_networks`](Self::sync_networks) for the cells `cells`.
+    pub(super) fn sync_networks_of(&self, cells: &[u32]) {
+        let tree = self.tree.get();
+        let egress = |c| tree.get(c).map(|n| n.egress());
+        let none = cells
+            .iter()
+            .all(|&c| egress(c).is_none_or(|e| *e == rhizo_cap::Egress::None));
         if none && !POLICIES.load(Ordering::Acquire) {
             return; // nothing to set, nothing to clear
         }
         with_net(|net| {
-            for (c, egress) in policies {
-                net.set_egress(c, egress);
+            for &c in cells {
+                if let Some(e) = egress(c) {
+                    net.set_egress(c, e.clone());
+                }
             }
             POLICIES.store(net.has_policies(), Ordering::Release);
         });

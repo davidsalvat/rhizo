@@ -575,13 +575,6 @@ impl Host {
         }
     }
 
-    /// [`sync`](Self::sync) for every cell of `id`'s subtree.
-    fn sync_down(&mut self, id: u32) {
-        for cell in self.tree.get().subtree(id).unwrap_or_default() {
-            self.sync(cell);
-        }
-    }
-
     /// Sets the limits of cell `id` from the host, for its memory, CPU time
     /// and sockets from `quota` and its descendants from `cells`; the cell
     /// may then use them less its children's reservations. `false` if they
@@ -801,20 +794,12 @@ impl Host {
     ) -> Result<(), TreeError> {
         let by = self.acting(by, id)?;
         // A narrower ceiling must still hold what its cell's handles let
-        // reach it (design D8): checked on a copy of the tree first.
-        if any_handles() {
-            let mut trial = self.tree.get().clone();
-            trial.set_egress(id, egress, ceiling, by)?;
-            let sub = trial.subtree(id)?;
-            if !self.handles_admit(&trial, &sub) {
-                return Err(TreeError::Denied);
-            }
-            self.tree_mut(|t| *t = trial);
-        } else {
-            self.tree_mut(|t| t.set_egress(id, egress, ceiling, by))?;
-        }
+        // reach it (design D8): checked before it is made.
+        let change = self.tree.get().plan_egress(id, egress, ceiling, by)?;
+        self.handles_admit_change(&change)?;
+        let sub = self.tree_mut(|t| t.make(change));
         // Enforced from now on (design D7): narrowed connections reset.
-        self.sync_networks(id);
+        self.sync_networks_of(&sub);
         Ok(())
     }
 
@@ -850,16 +835,16 @@ impl Host {
         // handles included (design D8: a promoted cell's former ancestors
         // no longer count as its trusted base), so a refused move takes no
         // private copies. What may not happen is refused whatever memory
-        // the kernel has free.
+        // the kernel has free. Planned, not made on a copy of the tree
+        // (design D9 of `park-idle-cells`): the tree keeps its contents
+        // until the move is made.
         let used = self.usage(to);
-        let mut moved = self.tree.get().clone();
-        moved.reparent(id, to, by, &|_| used, &mut fresh_domain)?;
+        let mut change =
+            self.tree_room(|t| t.plan_reparent(id, to, by, &|_| used, &mut fresh_domain))?;
         if cpus != 0 {
-            moved.set_cpus(id, cpus)?;
+            self.tree.get().plan_cpus(&mut change, cpus)?;
         }
-        if !self.handles_admit(&moved, &moved.subtree(id)?) {
-            return Err(TreeError::Denied);
-        }
+        self.handles_admit_change(&change)?;
         // The host's promotion keeps the parent's limits: the new root's
         // whole reservation is new to the kernel (a parent's moves it).
         if to == HOST && by == Actor::Host && old != HOST && !self.admits(limits.reservation()) {
@@ -874,9 +859,12 @@ impl Host {
         if leaves {
             self.unshare_subtree(id)?;
         }
-        self.tree_mut(|t| *t = moved);
-        self.sync_down(id);
-        self.sync_networks(id);
+        // What changed is listed already: nothing to allocate for it.
+        let sub = self.tree_mut(|t| t.make(change));
+        for &cell in &sub {
+            self.sync(cell);
+        }
+        self.sync_networks_of(&sub);
         self.sync_up(old);
         self.sync_up(to);
         self.reshare();
