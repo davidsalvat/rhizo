@@ -57,7 +57,8 @@ impl Rounds {
     ///
     /// Or `snapshot` itself, and no dot, if the file would hold the cell as
     /// the last one did, but for the number and generation each resume
-    /// gives it. A lazy resume from a file can spend a whole slice restoring
+    /// gives it. (It holds the CPU time used too, which the kernel counts
+    /// only for a cell with a CPU quota: these have none.) A lazy resume from a file can spend a whole slice restoring
     /// pages, and reading the cell back again forgets them, so it might
     /// never run. This way they stay mapped; if it still does not run, that
     /// limit ends the test.
