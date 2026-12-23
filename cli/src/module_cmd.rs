@@ -260,6 +260,7 @@ fn stage(
     arch: &str,
     wheels: Option<&Path>,
 ) -> Result<(), String> {
+    let limit = || Some(std::time::Instant::now() + std::time::Duration::from_secs(240));
     struct NoFrames;
     impl rhizo_hal::PhysicalMemory for NoFrames {
         fn read_u64(&self, _: u64) -> u64 {
@@ -276,6 +277,7 @@ print('ready', flush=True)
 while not os.path.exists(SITE) and not os.path.exists('/build/wheels'):
     time.sleep(0.01)
 if os.path.exists('/build/wheels'):
+    t0 = time.monotonic()
     args, sys.argv = sys.argv, sys.argv[:1]
     import rhizo_build
     sys.argv = args
@@ -288,9 +290,9 @@ if os.path.exists('/build/wheels'):
         rhizo_build.install(wheel)
         os.unlink('/build/wheels/' + sha)
         del wheel
-    print('unpacked', flush=True)
+    t1 = time.monotonic()
     rhizo_build.compile_tree(SITE)
-    print('installed', flush=True)
+    print('MEASURE unpack %.3f compile %.3f' % (t1 - t0, time.monotonic() - t1), flush=True)
 sys.dont_write_bytecode = True
 if SITE not in sys.path:
     sys.path.append(SITE)
@@ -338,7 +340,7 @@ rhizo_module.serve('repl:python', sys.argv[1:])
     let Body::Cell(id) = reply.body else {
         return Err("no cell".into());
     };
-    until(client, id, reply.id, None, "ready", None)?;
+    until(client, id, reply.id, Some("stage"), "ready", limit())?;
     mark("start to ready".into());
     client.call(&Request::Suspend(id))?;
     let saved = crate::build::save(client, id)?;
@@ -364,13 +366,7 @@ rhizo_module.serve('repl:python', sys.argv[1:])
     mark("load".into());
     let watch = client.call(&Request::Output(id))?.id;
     client.call(&Request::Resume(id))?;
-    if wheels.is_some() {
-        until(client, id, watch, None, "unpacked", None)?;
-        mark("resume to unpacked".into());
-        until(client, id, watch, None, "installed", None)?;
-        mark("compile".into());
-    }
-    until(client, id, watch, None, "warm", None)?;
+    until(client, id, watch, Some("stage"), "warm", limit())?;
     mark("to warm".into());
     client.call(&Request::Freeze(id))?;
     mark("freeze".into());
