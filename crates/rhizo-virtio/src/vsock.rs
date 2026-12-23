@@ -618,10 +618,9 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioVsock<R, M> {
     /// Hands the next packet the device received to `take`, with the
     /// payload bytes it holds; `false` if there is none.
     pub fn recv(&mut self, take: &mut dyn FnMut(&Header, &[u8])) -> bool {
-        let Some((id, len)) = self.rx.take_used(&self.mem, &mut self.regs) else {
+        let Some((head, len)) = self.rx.take_used(&self.mem, &mut self.regs) else {
             return false;
         };
-        let head = id & !1;
         let mut h = [0u8; HEADER];
         self.mem.read_bytes(self.rx.bufs[head as usize], &mut h);
         let header = Header::decode(&h);
@@ -656,11 +655,8 @@ impl<R: DeviceRegisters, M: PhysicalMemory> VirtioVsock<R, M> {
 
     /// Takes back the transmit slots the device is done with.
     fn reclaim(&mut self) {
-        while let Some((id, _)) = self.tx.take_used(&self.mem, &mut self.regs) {
-            let head = id & !1;
-            if !self.tx_free.contains(&head) {
-                self.tx_free.push(head);
-            }
+        while let Some((head, _)) = self.tx.take_used(&self.mem, &mut self.regs) {
+            self.tx_free.push(head);
         }
     }
 
