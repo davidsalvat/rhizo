@@ -3,20 +3,27 @@
 // returns, registers and FP state kept across a handler, an alternate
 // stack, a handler interrupted by another signal, SA_RESETHAND, a signal
 // raised by another thread and one sent to a thread that spins without a
-// system call, and blocked signals kept although ignored. On AArch64 glibc installs handlers without SA_RESTORER, so
-// each handler returns through the kernel's return page. Checked natively
+// system call, blocked signals kept although ignored, and the timer:
+// `pause` woken by `setitimer`, a loop without system calls interrupted,
+// a timer that re-arms, `getitimer` and `alarm`. On AArch64 glibc
+// installs handlers without SA_RESTORER, so each handler returns through
+// the kernel's return page. Checked natively
 // on Linux too (cells/expected.rs).
 //
-// With an argument, one part alone: `raise`, `altstack`, or `default`
-// (SIGUSR1 raised without a handler: the program ends by it).
+// With an argument, one part alone: `raise`, `altstack`, `default`
+// (SIGUSR1 raised without a handler: the program ends by it), or `timer`
+// (which also prints how long `pause` and the busy loop waited, in ms),
+// or `timer-threads`, `timer-storm` and `sleep-storm` (below).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 #include <time.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -237,6 +244,159 @@ static void part_ignored(void) {
     printf("ignored ok\n");
 }
 
+static volatile sig_atomic_t alarms;
+
+static void on_alarm(int sig) {
+    (void)sig;
+    alarms++;
+}
+
+static long ms_since(const struct timespec *t0) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (t.tv_sec - t0->tv_sec) * 1000 + (t.tv_nsec - t0->tv_nsec) / 1000000;
+}
+
+// How long, in ms, a timer of `us` took to interrupt `pause` (`sleep`)
+// or a loop without system calls; never less than `us`.
+static long one_timer(long us, int sleep) {
+    struct itimerval it;
+    struct timespec t0;
+    memset(&it, 0, sizeof it);
+    it.it_value.tv_usec = us;
+    alarms = 0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (setitimer(ITIMER_REAL, &it, NULL) != 0)
+        fail("setitimer");
+    if (sleep) {
+        if (pause() != -1 || errno != EINTR)
+            fail("pause woken by its timer");
+    } else {
+        while (alarms == 0) {
+        }
+    }
+    long took = ms_since(&t0);
+    if (alarms != 1 || took < us / 1000)
+        fail("a timer on time");
+    return took;
+}
+
+// The median of `n` (odd) timers of `us`, each one checked by one_timer.
+static long median_timer(long us, int sleep, int n) {
+    long t[9];
+    for (int i = 0; i < n; i++) {
+        long v = one_timer(us, sleep);
+        int j = i;
+        for (; j > 0 && t[j - 1] > v; j--)
+            t[j] = t[j - 1];
+        t[j] = v;
+    }
+    return t[n / 2];
+}
+
+// The timer: `pause` until a 50 ms `setitimer` and a loop without system
+// calls until a 20 ms one (the medians of 5 and 9 tries, so a host that
+// stops the machine for a while moves no figure), three periods of a
+// 10 ms one read back with `getitimer`, and `alarm` returning the seconds
+// left.
+static void part_timer(int verbose) {
+    struct itimerval it, cur;
+    on(SIGALRM, on_alarm, 0, 0);
+    long slept = median_timer(50000, 1, 5);
+    long busy = median_timer(20000, 0, 9);
+    memset(&it, 0, sizeof it);
+    alarms = 0;
+    it.it_interval.tv_usec = 10000;
+    it.it_value.tv_usec = 10000;
+    setitimer(ITIMER_REAL, &it, NULL);
+    while (alarms < 3) {
+    }
+    if (getitimer(ITIMER_REAL, &cur) != 0 || cur.it_interval.tv_sec != 0 ||
+        cur.it_interval.tv_usec != 10000 || cur.it_value.tv_sec != 0 ||
+        cur.it_value.tv_usec > 10000 || cur.it_value.tv_usec == 0)
+        fail("a timer that re-arms");
+    memset(&it, 0, sizeof it);
+    setitimer(ITIMER_REAL, &it, &cur);
+    if (cur.it_interval.tv_usec != 10000)
+        fail("the old setting");
+    alarm(5);
+    if (alarm(0) != 5)
+        fail("alarm");
+    signal(SIGALRM, SIG_DFL);
+    if (verbose)
+        printf("pause %ld ms, busy %ld ms\n", slept, busy);
+    printf("timer ok\n");
+}
+
+// `timer-threads`: a timer every 50 ms while every thread waits, one in
+// `pause` and the main one in `sem_wait`; whichever takes `SIGALRM`
+// returns with `EINTR` and ends the program. With `blocked`, the main
+// thread blocks `SIGALRM` and waits in `pthread_join`: the one in `pause`
+// takes it. The timer repeats, as a thread may take it before it waits.
+static sem_t never;
+
+static void *pauses(void *arg) {
+    (void)arg;
+    if (pause() != -1 || errno != EINTR)
+        fail("pause");
+    printf("timer threads ok\n");
+    exit(0);
+}
+
+static void part_timer_threads(int blocked) {
+    struct itimerval it;
+    pthread_t t;
+    on(SIGALRM, on_alarm, 0, 0);
+    if (pthread_create(&t, NULL, pauses, NULL) != 0)
+        fail("start");
+    if (blocked) {
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGALRM);
+        pthread_sigmask(SIG_BLOCK, &set, NULL);
+    }
+    memset(&it, 0, sizeof it);
+    it.it_value.tv_usec = 50000;
+    it.it_interval.tv_usec = 50000;
+    if (setitimer(ITIMER_REAL, &it, NULL) != 0)
+        fail("setitimer");
+    if (blocked) {
+        pthread_join(t, NULL);
+        fail("join");
+    }
+    sem_init(&never, 0, 0);
+    if (sem_wait(&never) != -1 || errno != EINTR)
+        fail("sem_wait");
+    printf("timer threads ok\n");
+    exit(0);
+}
+
+// `timer-storm`: `SIGALRM` ignored, a timer every microsecond, and both
+// threads in `pause` for ever. `sleep-storm`: both threads sleep 1 ns at
+// a time for ever, what the first should cost at most.
+static void *sleeps(void *arg) {
+    struct timespec ns = {0, 1};
+    if (arg)
+        for (;;)
+            pause();
+    for (;;)
+        nanosleep(&ns, NULL);
+    return NULL;
+}
+
+static void part_storm(int timer) {
+    pthread_t t;
+    if (timer) {
+        struct itimerval it = {{0, 1}, {0, 1}};
+        signal(SIGALRM, SIG_IGN);
+        setitimer(ITIMER_REAL, &it, NULL);
+    }
+    if (pthread_create(&t, NULL, sleeps, timer ? &t : NULL) != 0)
+        fail("start");
+    printf("storming\n");
+    sleeps(timer ? &t : NULL);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && strcmp(argv[1], "raise") == 0) {
@@ -247,6 +407,16 @@ int main(int argc, char **argv) {
         part_altstack();
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "timer") == 0) {
+        part_timer(1);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "timer-threads") == 0)
+        part_timer_threads(argc > 2);
+    if (argc > 1 && strcmp(argv[1], "timer-storm") == 0)
+        part_storm(1);
+    if (argc > 1 && strcmp(argv[1], "sleep-storm") == 0)
+        part_storm(0);
     if (argc > 1 && strcmp(argv[1], "default") == 0) {
         printf("raising\n");
         raise(SIGUSR1);
@@ -260,5 +430,6 @@ int main(int argc, char **argv) {
     part_resethand();
     part_ignored();
     part_threads();
+    part_timer(0);
     return 0;
 }
