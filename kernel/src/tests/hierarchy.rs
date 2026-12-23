@@ -472,6 +472,7 @@ fn a_suspended_cell_keeps_what_it_holds() {
     assert_eq!(memory::RESERVE.frames(), others, "given back");
 
     // The same for the three sockets of another.
+    let open = crate::cell::open_sockets();
     let cell = spawn(&mut host, "colluder", &[b"listen", b"7500"]);
     assert!(host.set_limits(cell, quota(32), 1));
     host.run(|h| h.output(cell) == Some(b"listening\n"));
@@ -488,8 +489,10 @@ fn a_suspended_cell_keeps_what_it_holds() {
     refused(&mut host);
     let snapshot = host.suspend(cell).expect("suspended");
     refused(&mut host);
+    crate::cell::close_parked(&snapshot);
     host.drop_snapshot(&snapshot);
     assert!(host.kill(other));
+    assert_eq!(crate::cell::open_sockets(), open, "its sockets closed");
 }
 
 /// A reserved root of 32 MiB maps a file, private and writable, before a cell
