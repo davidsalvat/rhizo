@@ -277,19 +277,37 @@ fn growths_at_once_share_what_is_spare() {
 /// refuses what does not fit, spends none of its reserve on them and keeps
 /// running; those refused end without a copy, and every frame comes back.
 fn copies_of_names_cannot_fill_kernel_memory() {
-    run_expected("hello"); // what the kernel makes once
+    // A cell that makes a directory and a file when woken, in memory set
+    // aside for it.
+    let maker = |host: &mut Host| {
+        let id = spawn(host, "namer", &[b"make"]);
+        let own = rhizo_cell::quota::Quota {
+            memory: 1 << 20,
+            ..rhizo_cell::quota::Quota::DEFAULT
+        };
+        assert!(host.set_quota(id, own));
+        host.run(|h| h.asleep(id));
+        id
+    };
+    let makes = |host: &mut Host, id| {
+        assert!(host.wake(id));
+        host.run(|h| h.finished(id).is_some());
+        let made = (Ending::Exit(0), "ready\nmade\n".into());
+        assert_eq!(ended(host, id), made);
+    };
+    // What the kernel makes once.
+    let mut host = Host::new();
+    let first = maker(&mut host);
+    makes(&mut host, first);
+    drop(host);
+    run_expected("hello");
     let before = memory_balance();
     let mut host = Host::new();
     let id = spawn(&mut host, "namer", &[b"change"]);
     host.run(|h| h.output(id).is_some_and(|o| !o.is_empty()));
     let ids = host.fork(id, 200).expect("fork namer");
     // Its memory is set aside: the copies take none of it.
-    let reserved = spawn(&mut host, "namer", &[b"make"]);
-    let own = rhizo_cell::quota::Quota {
-        memory: 1 << 20,
-        ..rhizo_cell::quota::Quota::DEFAULT
-    };
-    assert!(host.set_quota(reserved, own));
+    let reserved = maker(&mut host);
     assert!(host.kill(id));
     // Every copy has the pages it writes before any changes a file: from
     // here on memory goes to the copies of files alone, and none may end.
@@ -322,10 +340,7 @@ fn copies_of_names_cannot_fill_kernel_memory() {
         removed > 0 && refused > 0,
         "{removed} removed, {refused} refused"
     );
-    assert!(host.wake(reserved));
-    host.run(|h| h.finished(reserved).is_some());
-    let made = (Ending::Exit(0), "ready\nmade\n".into());
-    assert_eq!(ended(&host, reserved), made, "beside them");
+    makes(&mut host, reserved);
     let reserve =
         memory::with_frames(|f| memory::kept_frames(f) * FRAME_SIZE).expect("memory is set up");
     // The kernel's own small needs may take a little of it; a copy is over
