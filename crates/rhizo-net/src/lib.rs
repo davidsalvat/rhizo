@@ -83,6 +83,10 @@ fn dgram_cost(data: &[u8]) -> usize {
     data.len().max(size_of::<(Addr, Vec<u8>)>())
 }
 
+/// Most connections of one network that wait to be accepted though their
+/// client closed: as many as a cell may have sockets by default, so with
+/// them it still holds at most an eighth of [`SOCKETS_MAX`] (S21).
+const ABANDONED_MAX: usize = SOCKETS_MAX / 16;
 /// Largest accepted `listen` backlog.
 pub const BACKLOG_MAX: usize = 4096;
 /// Longest Unix socket path (`sun_path` without its NUL).
@@ -1215,6 +1219,26 @@ impl Net {
         found.map(|i| i as Handle).ok_or(Error::ConnRefused)
     }
 
+    /// How many connections of network `net` wait to be accepted though
+    /// their client closed: sockets of the kernel's that no cell's quota
+    /// counts.
+    #[cold]
+    fn abandoned(&self, net: u32) -> usize {
+        let queues = self
+            .sockets
+            .iter()
+            .flatten()
+            .filter_map(|s| match &s.state {
+                State::Listening { queue, .. } if s.net == net => Some(queue),
+                _ => None,
+            });
+        let gone = |&&q: &&Handle| {
+            let state = self.get(q).map(|q| &q.state);
+            matches!(state, Ok(State::Connected { peer: None }))
+        };
+        queues.flatten().filter(gone).count()
+    }
+
     /// `connect`. A stream connection is established at once (queued on the
     /// listener); a datagram socket only records its default destination.
     pub fn connect(&mut self, h: Handle, addr: &Addr) -> Result<()> {
@@ -1249,7 +1273,7 @@ impl Net {
         let State::Listening { backlog, queue } = &l.state else {
             return Err(Error::ConnRefused);
         };
-        if queue.len() > *backlog {
+        if queue.len() > *backlog || (!queue.is_empty() && self.abandoned(net) >= ABANDONED_MAX) {
             return Err(Error::ConnRefused);
         }
         let (server_local, opts) = (
