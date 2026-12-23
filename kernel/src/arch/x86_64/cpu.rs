@@ -177,6 +177,16 @@ impl PerCpu {
         self.user_cr3
             .store(cr3, core::sync::atomic::Ordering::Relaxed);
     }
+
+    /// [`set_user_cr3`](Self::set_user_cr3), and whether it was another.
+    #[cfg(feature = "cells")]
+    pub(super) fn replace_user_cr3(&self, cr3: u64) -> bool {
+        let other = self.user_cr3.load(core::sync::atomic::Ordering::Relaxed) != cr3;
+        if other {
+            self.set_user_cr3(cr3);
+        }
+        other
+    }
 }
 
 /// The number of the CPU running this code.

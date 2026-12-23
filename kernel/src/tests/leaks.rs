@@ -10,6 +10,9 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cells_run_alike_with_and_without_kpti),
     ktest_case!(threads_racing_on_several_cpus_cannot_hurt_the_kernel, 42),
     ktest_case!(flags_a_cell_sets_stay_in_the_cell),
+    ktest_case!(registers_a_cell_writes_do_not_reach_the_next),
+    ktest_case!(a_copy_changing_its_thread_pointer_leaves_its_siblings),
+    ktest_case!(registers_the_kernel_does_not_switch_trap),
     ktest_case!(one_page_mapped_without_end_cannot_stop_the_kernel, 41),
     ktest_case!(hardware_entropy_works_where_present),
     ktest_case!(no_two_cells_draw_the_same_random_bytes),
@@ -191,6 +194,85 @@ fn flags_a_cell_sets_stay_in_the_cell() {
         );
     }
     assert!(memory::free_bytes() >= before);
+}
+
+/// Hostile: cells that write every register the kernel does not save per
+/// thread share the CPUs with cells that only read them, which find them as
+/// a program starts; with and without KPTI, whose entries differ.
+fn registers_a_cell_writes_do_not_reach_the_next() {
+    for kpti in [false, true] {
+        arch::user::set_kpti(kpti);
+        let mut host = Host::new();
+        let ids: Vec<(u32, &str)> = (0..12)
+            // One in three, so that each of 4 CPUs gets both kinds.
+            .map(|i| match i % 3 {
+                0 => (spawn(&mut host, "registers", &[b"fill", b"300"]), ""),
+                _ => {
+                    let id = spawn(&mut host, "registers", &[b"look", b"300"]);
+                    (id, "registers clean\n")
+                }
+            })
+            .collect();
+        host.run(|_| false);
+        for (id, out) in ids {
+            assert_eq!(
+                ended(&host, id),
+                (Ending::Exit(0), out.into()),
+                "kpti {kpti}"
+            );
+        }
+    }
+}
+
+/// Hostile: a copy of a template changes its thread pointer without a
+/// system call, next to copies that hold the same one: each of them keeps
+/// it (on x86_64 the kernel took it for loaded already, and they ran on the
+/// other's).
+fn a_copy_changing_its_thread_pointer_leaves_its_siblings() {
+    for kpti in [false, true] {
+        arch::user::set_kpti(kpti);
+        let mut host = Host::new();
+        let template = spawn(&mut host, "registers", &[b"copies", b"300"]);
+        while host.output(template) != Some(b"ready\n") {
+            host.step();
+        }
+        assert!(host.freeze(template));
+        let copy = host
+            .spawn_from_template(template, true, false)
+            .expect("a copy");
+        while host.output(copy) != Some(b"copy\n") {
+            host.step();
+        }
+        // More than the CPUs, so that they share one with it.
+        let siblings = host.fork(copy, 6).expect("fork");
+        host.run(|_| false);
+        assert_eq!(ended(&host, copy), (Ending::Exit(0), "copy\n".into()));
+        for id in siblings {
+            assert_eq!(
+                ended(&host, id),
+                (Ending::Exit(0), "pointer kept\n".into()),
+                "kpti {kpti}"
+            );
+        }
+    }
+}
+
+/// Hostile: a register cell code could write and the kernel does not switch
+/// ends the cell that writes it (the list is in the cell's `closed`).
+fn registers_the_kernel_does_not_switch_trap() {
+    let count = if cfg!(target_arch = "x86_64") { 7 } else { 11 };
+    let mut host = Host::new();
+    let ids: Vec<u32> = (0..count)
+        .map(|k| {
+            let k = alloc::format!("{k}");
+            spawn(&mut host, "registers", &[b"closed", k.as_bytes()])
+        })
+        .collect();
+    host.run(|_| false);
+    let open: Vec<usize> = (0..count)
+        .filter(|&k| ended(&host, ids[k]).0 != Ending::Fault)
+        .collect();
+    assert!(open.is_empty(), "registers {open:?} are open to a cell");
 }
 
 /// Finding S14 (spec `isolation`): a cell maps one page of a file of its

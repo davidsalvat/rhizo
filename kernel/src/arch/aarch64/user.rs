@@ -265,25 +265,52 @@ pub fn pan_on() -> bool {
     pan & (1 << 22) != 0
 }
 
+/// Makes the registers EL0 could write and the kernel does not switch trap
+/// at EL0, on this CPU (change `reset-user-registers`): a cell would leave
+/// its value to the next. Their controls have UNKNOWN reset values. And
+/// clears `TPIDRRO_EL0`, which EL0 only reads.
+fn close_registers() {
+    // SAFETY: `SCTLR_EL1.TSCXT` (bit 20) traps EL0's `SCXTNUM_EL0`; with
+    // `EnTP2` (60) clear `TPIDR2_EL0` traps, with `UMA` (9) clear
+    // `PSTATE.DAIF`. `MDSCR_EL1.TDCC` (12) traps the debug channel
+    // (`DBGDTR_EL0`); the kernel uses no other bit there. EL1 uses none of
+    // these registers.
+    unsafe {
+        asm!(
+            "mrs {t}, sctlr_el1",
+            "orr {t}, {t}, #(1 << 20)",
+            "bic {t}, {t}, #(1 << 60)",
+            "bic {t}, {t}, #(1 << 9)",
+            "msr sctlr_el1, {t}",
+            "mov {t}, #(1 << 12)",
+            "msr mdscr_el1, {t}",
+            "msr tpidrro_el0, xzr",
+            t = out(reg) _,
+            options(nostack)
+        );
+    }
+    let dfr0: u64;
+    // SAFETY: reading an ID register has no side effects.
+    unsafe { asm!("mrs {}, id_aa64dfr0_el1", out(reg) dfr0, options(nomem, nostack)) };
+    if !matches!((dfr0 >> 8) & 0xf, 0 | 0xf) {
+        // SAFETY: the CPU has a PMUv3; its counters trap at EL0.
+        unsafe { asm!("msr pmuserenr_el0, xzr", options(nostack)) };
+    }
+}
+
 /// Enables FP/SIMD on this CPU for cells (and for the save and load
 /// above), PAN, and cells' reads of the virtual counter. The boot CPU calls it through [`init_tags`]; the
 /// others once at bring-up, with the boot CPU's `TCR_EL1` (ASID size)
 /// already copied.
 pub fn init_cpu() {
     enable_pan();
+    close_registers();
     // SAFETY: CPACR_EL1.FPEN = 0b11 stops trapping FP/SIMD at EL0 and EL1;
     // the kernel is built without FP instructions, so only cells and the
-    // explicit save/load use them.
-    unsafe {
-        asm!(
-            "mrs {t}, cpacr_el1",
-            "orr {t}, {t}, #(3 << 20)",
-            "msr cpacr_el1, {t}",
-            "isb",
-            t = out(reg) _,
-            options(nostack)
-        );
-    }
+    // explicit save/load use them. Every other bit is 0: SVE, SME and the
+    // permission overlay (`POR_EL0`), whose registers the kernel does not
+    // switch, trap (change `reset-user-registers`).
+    unsafe { asm!("msr cpacr_el1, {}", "isb", in(reg) 3u64 << 20, options(nostack)) };
     // SAFETY: CNTKCTL_EL1 = EL0VCTEN only: cells may read the virtual
     // counter and its frequency (`CNTVCT_EL0`, `CNTFRQ_EL0`), as on Linux;
     // the physical counter and both timers stay the kernel's. Its reset
