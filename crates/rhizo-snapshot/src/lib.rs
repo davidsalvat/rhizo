@@ -246,6 +246,50 @@ pub enum Data<'a> {
     Frame(u64),
 }
 
+/// Copies the `size` of contents of `page` from its byte `at` on to `phys`.
+fn copy_in(page: &Page, at: u64, size: PageSize, phys: u64, mem: &mut impl PhysicalMemory) {
+    let n = size.bytes();
+    match page.data {
+        Data::Bytes(data) => mem.write_pages(phys, &data[at as usize..(at + n) as usize]),
+        Data::Frame(from) => mem.copy(from + at, phys, n),
+    }
+}
+
+/// Restores the 2 MiB `page` as 4 KiB pages, for want of a 2 MiB run. It
+/// has every frame before it maps one, and the first one mapped brings the
+/// only tables needed, so nothing is mapped if memory runs out.
+#[cold]
+#[inline(never)]
+fn restore_in_small_pages<F: EntryFormat>(
+    page: &Page,
+    flags: PageFlags,
+    pt: &PageTable<F>,
+    mem: &mut impl PhysicalMemory,
+    frames: &mut impl Frames,
+) -> Result<(), MapError> {
+    let count = (page.size.bytes() / FRAME_SIZE) as usize;
+    let mut got = Vec::new();
+    got.try_reserve_exact(count)
+        .map_err(|_| MapError::OutOfFrames)?;
+    got.extend(core::iter::from_fn(|| frames.alloc()).take(count));
+    let mut mapped = 0;
+    let mut result = match got.len() == count {
+        true => Ok(()),
+        false => Err(MapError::OutOfFrames),
+    };
+    while result.is_ok() && mapped < count {
+        let (at, phys) = (mapped as u64 * FRAME_SIZE, got[mapped]);
+        copy_in(page, at, PageSize::Small, phys, mem);
+        let table = &mut || frames.alloc();
+        result = pt.map(mem, table, page.virt + at, phys, PageSize::Small, flags);
+        mapped += usize::from(result.is_ok());
+    }
+    for &phys in &got[mapped..] {
+        frames.free(phys, PageSize::Small);
+    }
+    result
+}
+
 /// Drops one reference to a frame a snapshot refers to.
 pub type Release = fn(u64, PageSize);
 
@@ -1727,50 +1771,6 @@ impl Snapshot {
             ran: true,
         }
     }
-}
-
-/// Copies the `size` of contents of `page` from its byte `at` on to `phys`.
-fn copy_in(page: &Page, at: u64, size: PageSize, phys: u64, mem: &mut impl PhysicalMemory) {
-    let n = size.bytes();
-    match page.data {
-        Data::Bytes(data) => mem.write_pages(phys, &data[at as usize..(at + n) as usize]),
-        Data::Frame(from) => mem.copy(from + at, phys, n),
-    }
-}
-
-/// Restores the 2 MiB `page` as 4 KiB pages, for want of a 2 MiB run. It
-/// has every frame before it maps one, and the first one mapped brings the
-/// only tables needed, so nothing is mapped if memory runs out.
-#[cold]
-#[inline(never)]
-fn restore_in_small_pages<F: EntryFormat>(
-    page: &Page,
-    flags: PageFlags,
-    pt: &PageTable<F>,
-    mem: &mut impl PhysicalMemory,
-    frames: &mut impl Frames,
-) -> Result<(), MapError> {
-    let count = (page.size.bytes() / FRAME_SIZE) as usize;
-    let mut got = Vec::new();
-    got.try_reserve_exact(count)
-        .map_err(|_| MapError::OutOfFrames)?;
-    got.extend(core::iter::from_fn(|| frames.alloc()).take(count));
-    let mut mapped = 0;
-    let mut result = match got.len() == count {
-        true => Ok(()),
-        false => Err(MapError::OutOfFrames),
-    };
-    while result.is_ok() && mapped < count {
-        let (at, phys) = (mapped as u64 * FRAME_SIZE, got[mapped]);
-        copy_in(page, at, PageSize::Small, phys, mem);
-        let table = &mut || frames.alloc();
-        result = pt.map(mem, table, page.virt + at, phys, PageSize::Small, flags);
-        mapped += usize::from(result.is_ok());
-    }
-    for &phys in &got[mapped..] {
-        frames.free(phys, PageSize::Small);
-    }
-    result
 }
 
 /// A cell's tree limits from its quotas (no limit on descendants).
