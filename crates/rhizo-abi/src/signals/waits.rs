@@ -338,7 +338,8 @@ pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
             .threads
             .get(tid)
             .map(|t| t.wait)
-            .filter(|&w| w != Wait::Ready)
+            // A call that waits for a commit ends with it, as on Linux.
+            .filter(|w| !matches!(w, Wait::Ready | Wait::Commit { .. }))
         else {
             continue;
         };
@@ -383,7 +384,10 @@ pub(crate) fn wake_waiters<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: S
                         Some(-EINTR)
                     }
                     Wait::Futex { .. } => Some(-EINTR),
-                    Wait::Ready => None,
+                    // Its handler runs, and then a call that moved nothing
+                    // yet is made again, whatever `SA_RESTART` says: Linux
+                    // does not interrupt it (design D6 of `add-volumes`).
+                    Wait::Volume | Wait::Ready | Wait::Commit { .. } => None,
                 }
             }
         };
