@@ -293,15 +293,18 @@ impl Signals {
     /// Marks those of `threads` that wait on descriptors, in a cell new to
     /// the scheduler (restored, or a copy): it makes them runnable, to make
     /// their calls again, and a signal that comes before they do must end
-    /// those calls all the same. Without memory for the marks, none is made.
-    pub fn calls_again(&mut self, threads: &Threads) {
+    /// those calls all the same. `false`, marking none, without memory for
+    /// the marks ([`marks_room`](Self::marks_room)): the cell would wait for
+    /// a signal that already came, so the caller makes none.
+    #[must_use]
+    pub fn calls_again(&mut self, threads: &Threads) -> bool {
         let waits = |t: &&Thread| matches!(t.wait, Wait::Io { .. });
         let mut waiting = Vec::new();
         let count = threads.iter().filter(waits).count();
         if waiting.try_reserve_exact(count).is_err()
             || self.threads.try_reserve_exact(count).is_err()
         {
-            return;
+            return false;
         }
         // Sorted, not each looked up in the other: that would be quadratic.
         waiting.extend(threads.iter().filter(waits).map(|t| (t.tid, true)));
@@ -317,6 +320,26 @@ impl Signals {
                 blocking: Blocking::Again,
                 ..ThreadSignals::new(tid)
             });
+        }
+        true
+    }
+
+    /// The bytes [`calls_again`](Self::calls_again) asks for at most, in a
+    /// cell of `threads`: their entries, moved to where all fit, and a list
+    /// of them.
+    pub fn marks_room(threads: usize) -> u64 {
+        threads as u64 * (2 * Self::THREAD_BYTES + 8)
+    }
+
+    /// Forgets the senders `keeps` does not name, as those of another domain
+    /// are not shown (0): a sender's number means a cell only in the domain
+    /// it was sent in, and in another it may be some other cell's.
+    pub fn forget_senders(&mut self, keeps: impl Fn(u32) -> bool) {
+        let queued = self.queued.iter_mut().map(|q| &mut q.info);
+        for info in self.infos.iter_mut().chain(queued) {
+            if !keeps(info.pid) {
+                info.pid = 0;
+            }
         }
     }
 
@@ -710,6 +733,11 @@ impl Held {
         true
     }
 
+    /// The signals held for `target`, oldest first.
+    pub fn of(&self, target: u32) -> &[Notice] {
+        self.0.get(&target).map_or(&[], Vec::as_slice)
+    }
+
     /// The signals held for `target`, oldest first; none are held after.
     pub fn take(&mut self, target: u32) -> Vec<Notice> {
         self.0.remove(&target).unwrap_or_default()
@@ -744,6 +772,27 @@ mod tests {
         assert_eq!(s.post(SIGUSR1, 0, from(5)), Ok(false));
         assert_eq!(s.take(1, SIGUSR1), Some(from(5)), "the newest information");
         assert_eq!(s.take(1, SIGUSR1), None, "once");
+    }
+
+    /// Senders of another domain have no number in this one.
+    #[test]
+    fn signals_forget_senders_of_another_domain() {
+        let mut s = Signals::new();
+        for (sig, pid) in [
+            (SIGUSR1, 3),
+            (SIGTERM, 4),
+            (SIGRTMIN, 3),
+            (SIGRTMIN, 5),
+            (SIGRTMIN, 6),
+        ] {
+            assert_eq!(s.post(sig, 0, from(pid)), Ok(true));
+        }
+        s.forget_senders(|pid| pid == 3 || pid == 5);
+        assert_eq!(s.take(1, SIGUSR1), Some(from(3)));
+        assert_eq!(s.take(1, SIGTERM), Some(from(0)));
+        for pid in [3, 5, 0] {
+            assert_eq!(s.take(1, SIGRTMIN), Some(from(pid)));
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! What reading a snapshot takes in memory, measured, against what
 //! [`Snapshot::decode_room`] says: the kernel refuses a file by that
 //! number, and an allocation it has no room for ends it. The files section
-//! is measured in `rhizo-fs`.
+//! is measured in `rhizo-fs`. And what restoring or saving signal state
+//! does without memory for it.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell as Held;
@@ -10,9 +11,10 @@ use rhizo_cap::limits::{CHANNELS_MAX, HANDLES_MAX, MODULE_ENTRIES_MAX, QUEUE_MES
 use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy};
 use rhizo_cap::{Label, Rights};
 use rhizo_cell::elf::Machine;
-use rhizo_cell::signals::{Info, SIGRTMIN, Signals};
+use rhizo_cell::signals::{Info, Notice, SIGRTMIN, SIGTERM, Signals};
 use rhizo_cell::space::WxRanges;
 use rhizo_cell::testing::CountingFrames;
+use rhizo_cell::threads::Wait;
 use rhizo_cell::{Cell, space};
 use rhizo_fs::{FD_MAX, Fs};
 use rhizo_hal::testing::{FakePhysicalMemory, RecordingTlb};
@@ -28,6 +30,9 @@ struct Counting;
 
 thread_local! {
     static HELD: Held<(i64, i64)> = const { Held::new((0, 0)) };
+    /// Allocations of this thread from the first size to before the second
+    /// fail.
+    static REFUSED: Held<(usize, usize)> = const { Held::new((0, 0)) };
 }
 
 fn count(bytes: i64) {
@@ -37,10 +42,14 @@ fn count(bytes: i64) {
     });
 }
 
-// SAFETY: every call goes to the system allocator unchanged; counting
-// allocates nothing.
+// SAFETY: every call goes to the system allocator unchanged, or fails as
+// the contract allows; counting allocates nothing.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let (from, to) = REFUSED.try_with(Held::get).unwrap_or((0, 0));
+        if (from..to).contains(&layout.size()) {
+            return std::ptr::null_mut();
+        }
         count(layout.size() as i64);
         // SAFETY: the caller's contract is the system allocator's.
         unsafe { System.alloc(layout) }
@@ -265,9 +274,83 @@ fn a_cell_at_its_bounds_is_read() {
     snapshot.set_tree(&spec);
     let read = fits("a full cell", snapshot.export(&mem, crc32c)).unwrap();
     assert_eq!(read.handles(), handles);
-    assert_eq!(read.cell(3, 0, 0).signals, state);
+    assert_eq!(read.signal_state(0).map(|s| s.0), state);
     // The same sockets, none of them parked for a cell made from bytes.
     let mut unparked = sockets;
     unparked.iter_mut().for_each(|r| r.parked = None);
     assert_eq!(read.sockets(), unparked);
+}
+
+/// Runs `f` while allocations of these `sizes` fail.
+fn refusing<R>(sizes: std::ops::Range<usize>, f: impl FnOnce() -> R) -> R {
+    REFUSED.set((sizes.start, sizes.end));
+    let r = f();
+    REFUSED.set((0, 0));
+    r
+}
+
+/// A signal held for a suspended cell goes into its snapshot, which holds
+/// its pages, in exactly the bytes it adds; without memory for them the
+/// snapshot stays as it was.
+#[test]
+fn a_signal_is_not_recorded_without_memory() {
+    let (taken, mem) = snapshot(&Fs::new(), &[], &Handles::default());
+    let file = taken.export(&mem, crc32c);
+    let mut held = fits("a cell", file.clone()).unwrap();
+    let sent = [Notice {
+        target: 3,
+        tid: 0,
+        sig: SIGTERM,
+        domain: 0,
+        info: Info::default(),
+    }];
+    assert!(!refusing(4096..usize::MAX, || held.post_signals(&sent)));
+    assert_eq!(held.export(&mem, crc32c), file, "as it was");
+    let start = HELD.get().0;
+    HELD.set((start, start));
+    assert!(held.post_signals(&sent));
+    let (now, most) = HELD.get();
+    let added = held.export(&mem, crc32c).len() - file.len();
+    assert!(now - start <= added as i64, "{} for {added}", now - start);
+    assert!((most - start) as u64 <= held.post_room(1));
+}
+
+/// A cell whose waiting calls cannot be marked is not restored; the room
+/// said holds the marks.
+#[test]
+fn signals_are_not_restored_without_memory_for_the_marks() {
+    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(64));
+    let pt = PageTable::<Aarch64>::new(&mut mem, &mut || frames.alloc()).unwrap();
+    let mut cell = Cell::new(3, pt.root(), 0x40_0000, 0x7fff_0000, 0x61_0000);
+    let regs = *cell.regs();
+    while cell.threads.len() < 100 {
+        cell.threads.spawn(regs, 0).unwrap();
+    }
+    for t in cell.threads.iter_mut() {
+        t.wait = Wait::Io { until: None };
+    }
+    cell.signals = Some(Signals::boxed());
+    cell.signals.as_mut().unwrap().thread_mut(3).mask = 1;
+    let taken = Snapshot::capture::<Aarch64>(
+        Machine::Aarch64,
+        &cell,
+        &[],
+        &WxRanges::default(),
+        &Fs::new(),
+        &[],
+        &Handles::default(),
+        0,
+        &mut mem,
+        &mut frames,
+        |_, _| unreachable!("nothing shared"),
+        false,
+    );
+    // Of the size of the marks, not of the thread table, which is larger.
+    assert_eq!(refusing(4096..20_000, || taken.signal_state(0)), None);
+    let start = HELD.get().0;
+    HELD.set((start, start));
+    let (back, _) = taken.signal_state(0).expect("memory");
+    let took = (HELD.get().1 - start) as u64;
+    assert!(took <= taken.signals_room(), "{took} bytes");
+    assert_eq!(back.threads.len(), 100, "each marked");
 }

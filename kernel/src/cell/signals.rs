@@ -8,7 +8,7 @@
 
 use super::*;
 use rhizo_abi::Delivered;
-use rhizo_cell::signals::{Notice, Notices, SIGKILL};
+use rhizo_cell::signals::{Notice, Notices, SIGKILL, Signals};
 use rhizo_hal::PhysicalMemory;
 
 /// Whether notices between cells wait for the host to post them (design
@@ -241,20 +241,34 @@ impl Host {
     #[inline(never)]
     pub(super) fn post_held(&mut self, origin: u32, live: &mut Live) {
         for notice in self.held_signals.take(origin) {
-            post(live, notice);
+            post(live, seen_in(live.cell.domain, notice));
         }
     }
 
     /// Moves the signals held for suspended cell `id` into its `snapshot`,
     /// so that a save holds them (design D11): its resume finds them there.
+    /// `false` without memory for it: the snapshot is as it was, and they
+    /// are still held.
     #[cfg_attr(
         not(any(feature = "control", feature = "ktest")),
         allow(dead_code, reason = "used by the control kernel and in-kernel tests")
     )]
-    pub fn record_signals(&mut self, snapshot: &mut Snapshot, id: u32) {
-        if !self.held_signals.is_empty() {
-            snapshot.post_signals(&self.held_signals.take(id));
+    #[must_use]
+    pub fn record_signals(&mut self, snapshot: &mut Snapshot, id: u32) -> bool {
+        let held = self.held_signals.of(id);
+        if held.is_empty() {
+            return true;
         }
+        if !cells_may_take(snapshot.post_room(held.len())) {
+            return false;
+        }
+        let domain = snapshot.domain();
+        let held: Vec<Notice> = held.iter().map(|&n| seen_in(domain, n)).collect();
+        if !snapshot.post_signals(&held) {
+            return false;
+        }
+        self.held_signals.take(id);
+        true
     }
 
     /// Suspended cell `id` is gone: so are the signals held for it.
@@ -265,39 +279,57 @@ impl Host {
     }
 }
 
-/// `live`, just made of another cell and in no scheduler, keeps what a copy
-/// keeps of its signal state.
-#[cold]
-#[inline(never)]
-pub(super) fn copied(live: &mut Live) {
-    if let Some(s) = live.cell.signals.as_deref_mut() {
-        s.keep_for_copy();
+/// `notice` as a cell of `domain` gets it: a sender's number means nothing
+/// in another domain, and is not shown there (the cell was moved while the
+/// signal was held).
+fn seen_in(domain: u32, mut notice: Notice) -> Notice {
+    if notice.domain != domain {
+        notice.info.pid = 0;
     }
-    counted(live);
+    notice
 }
 
-/// Has the pending signals of `live`, just restored and in no scheduler,
-/// interrupt its threads: one held while the cell was suspended reached
-/// none yet.
+/// `live`, just made of another cell and in no scheduler, keeps what a copy
+/// keeps of its signal state, counted against its memory. `false` without
+/// memory for the marks of its calls: there is no such copy.
 #[cold]
 #[inline(never)]
-pub(super) fn restored(live: &mut Live) {
-    counted(live);
+pub(super) fn copied(live: &mut Live) -> bool {
+    let Some(s) = live.cell.signals.as_deref_mut() else {
+        return true;
+    };
+    s.keep_for_copy();
+    if !s.calls_again(&live.cell.threads) {
+        return false;
+    }
+    live.frames.bring(s.bytes());
+    true
+}
+
+/// The signal state of `snapshot` for the cell restored from it at `now`,
+/// and its timer's deadline, before anything changes. `None` without memory
+/// for it: there is no such cell.
+#[cold]
+#[inline(never)]
+pub(super) fn recorded(snapshot: &Snapshot, now: u64) -> Option<(Box<Signals>, u64)> {
+    cells_may_take(snapshot.signals_room())
+        .then(|| snapshot.signal_state(now))
+        .flatten()
+}
+
+/// Gives `live`, just restored and in no scheduler, its signal state and
+/// its timer's deadline ([`recorded`]), and has its pending signals
+/// interrupt its threads: one held while the cell was suspended reached
+/// none yet. Its state counts whatever the limit, which may be lower than
+/// when it was suspended: past it, the cell takes nothing more.
+#[cold]
+#[inline(never)]
+pub(super) fn restored(live: &mut Live, (signals, alarm): (Box<Signals>, u64)) {
+    live.frames.bring(signals.bytes());
+    live.cell.signals = Some(signals);
+    live.cell.threads.alarm = alarm;
     let key = fp_key(live.cell.id, live.cell.threads.current().tid);
     with_cell(live, None, key, |abi, cell, cx| abi.wake(cell, cx));
-}
-
-/// Marks the threads of `live`, new to the scheduler, that will make their
-/// calls again, and counts its signal state against its memory.
-fn counted(live: &mut Live) {
-    let Some(s) = live.cell.signals.as_deref_mut() else {
-        return;
-    };
-    s.calls_again(&live.cell.threads);
-    let bytes = s.bytes();
-    // It was within the limit when the cell was suspended; the limit may
-    // be lower now, and then nothing more fits, as with its pages.
-    let _ = live.frames.charge(bytes);
 }
 
 /// Posts `notice` into `live`, out of every CPU: whether a thread of it

@@ -1512,7 +1512,7 @@ mod tests {
     /// The cell was just restored, or is a copy, before it is filed.
     fn calls_again(w: &mut World) {
         let s = w.cell.signals.as_deref_mut().unwrap();
-        s.calls_again(&w.cell.threads);
+        assert!(s.calls_again(&w.cell.threads));
         w.cell.threads.wake_io(); // as the kernel files it
     }
 

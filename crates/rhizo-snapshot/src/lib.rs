@@ -502,7 +502,8 @@ impl Snapshot {
         let files_len = files.encoded_len();
         let mut records = Vec::new();
         rhizo_net::encode_records(sockets, &mut records);
-        let mut held = Vec::new();
+        // Room for the lengths of both sections, empty in most cells.
+        let mut held = Vec::with_capacity(16);
         handles::encode(handles, &mut held); // with its length
         let signals = held.len();
         let alarm = match cell.threads.alarm {
@@ -1398,10 +1399,38 @@ impl Snapshot {
         self.signals + 8 != self.tree
     }
 
-    /// The bytes the cell's signal state takes in memory once restored, 0
-    /// without any.
+    /// The bytes [`signal_state`](Self::signal_state) takes in memory at
+    /// most, 0 without signal state.
     pub fn signals_room(&self) -> u64 {
-        signals::decode_room(self.signals_bytes())
+        match self.has_signals() {
+            true => {
+                // The threads read to be marked, in a table that grew.
+                let table = 2 * self.thread_count() * size_of::<Thread>();
+                signals::decode_room(self.signals_bytes())
+                    + Signals::marks_room(self.thread_count())
+                    + table as u64
+            }
+            false => 0,
+        }
+    }
+
+    /// The signal state recorded, for the cell [`cell`](Self::cell) makes at
+    /// `now`, and the deadline of its timer; the threads whose calls are made
+    /// again are marked ([`Signals::calls_again`]). `None` without memory for
+    /// the marks: the cell is not to run. Apart from `cell`, out of the way
+    /// of the cells without any ([`has_signals`](Self::has_signals)).
+    #[cold]
+    #[inline(never)]
+    pub fn signal_state(&self, now: u64) -> Option<(Box<Signals>, u64)> {
+        let (signals, left) = self.signals();
+        let mut signals = signals.unwrap_or_else(Signals::boxed);
+        let alarm = match left {
+            u64::MAX => u64::MAX,
+            left => now.saturating_add(left).min(u64::MAX - 1),
+        };
+        signals
+            .calls_again(&self.threads(now))
+            .then_some((signals, alarm))
     }
 
     /// The cell's signal state, and its timer's time left in ns (`u64::MAX`:
@@ -1423,7 +1452,10 @@ impl Snapshot {
     /// they are posted into a live cell: ignored ones and those for a
     /// thread it does not have are dropped. Whoever restores the cell wakes
     /// the threads they interrupt. The tree section moves; no page does.
-    pub fn post_signals(&mut self, notices: &[Notice]) {
+    /// `false`, changing nothing, without memory for the bytes added, asked
+    /// for exactly: the snapshot may hold every page of the cell.
+    #[must_use]
+    pub fn post_signals(&mut self, notices: &[Notice]) -> bool {
         let (signals, left) = self.signals();
         let mut signals = signals.unwrap_or_else(Signals::boxed);
         for n in notices {
@@ -1434,13 +1466,25 @@ impl Snapshot {
             }
         }
         if signals.is_default() {
-            return;
+            return true;
         }
-        let tree = self.bytes.split_off(self.tree);
-        self.bytes.truncate(self.signals);
-        signals::encode(Some(&signals), left, &mut self.bytes);
-        self.tree = self.bytes.len();
-        self.bytes.extend_from_slice(&tree);
+        let mut section = Vec::new();
+        signals::encode(Some(&signals), left, &mut section);
+        let old = self.signals..self.tree;
+        let more = section.len().saturating_sub(old.len());
+        if self.bytes.try_reserve_exact(more).is_err() {
+            return false;
+        }
+        self.tree = self.signals + section.len();
+        self.bytes.splice(old, section);
+        true
+    }
+
+    /// The bytes [`post_signals`](Self::post_signals) of `notices` signals
+    /// takes at most: the snapshot moved, the state decoded and written.
+    pub fn post_room(&self, notices: usize) -> u64 {
+        let state = Signals::BYTES + self.signals_room();
+        self.bytes.len() as u64 + 4 * (state + notices as u64 * Signals::THREAD_BYTES)
     }
 
     /// Whether the cell held a handle or a model session (most cells hold
@@ -1783,15 +1827,6 @@ impl Snapshot {
     pub fn cell(&self, id: u32, root: u64, now: u64) -> Cell {
         let s = self.state();
         let (pid, generation, exposed) = tree::copy_state(&self.bytes[self.tree_at() + 8..]);
-        let mut threads = self.threads(now);
-        let mut signals = None;
-        if self.has_signals() {
-            let left;
-            (signals, left) = self.signals();
-            if left != u64::MAX {
-                threads.alarm = now.saturating_add(left).min(u64::MAX - 1);
-            }
-        }
         Cell {
             id,
             // Its number as it was (unknown in a version-10 file); the
@@ -1799,7 +1834,7 @@ impl Snapshot {
             pid: if pid == 0 { id } else { pid },
             domain: 0,
             root,
-            threads,
+            threads: self.threads(now),
             brk_start: s.brk_start,
             brk: s.brk,
             mmap_next: s.mmap_next,
@@ -1813,7 +1848,8 @@ impl Snapshot {
             // ([`cpu`](Self::cpu)).
             cpu: rhizo_cell::cpu::Profile::HOST,
             tracked: self.tracked,
-            signals,
+            // Its caller's to add ([`signal_state`](Self::signal_state)).
+            signals: None,
             // A snapshot is taken of a cell that ran.
             ran: true,
         }
@@ -1952,8 +1988,8 @@ fn from_11(bytes: &mut Vec<u8>) -> Result<(), FormatError> {
 }
 
 /// Where the section after the first `skip` sections (files, sockets,
-/// handles, and from version 22 signals: each a length and its bytes) starts in `bytes`, a snapshot
-/// without its checksum. Every count and length that places it is
+/// handles, and from version 22 signals: each a length and its bytes)
+/// starts in `bytes`, a snapshot without its checksum. Every count and length that places it is
 /// checked: `Truncated` if they point past the bytes, `BadPage` for a
 /// record of no size. A base page record (version 16) holds no data.
 fn section_after(bytes: &[u8], skip: usize) -> Result<usize, FormatError> {

@@ -922,8 +922,9 @@ mod hostile {
         for t in cell.threads.iter() {
             assert!(t.regs.pc < USER_END && t.regs.tls < USER_END, "{t:?}");
         }
-        if let Some(s) = cell.signals.as_deref() {
-            super::signal_tests::contained(s);
+        if snap.has_signals() {
+            let (s, _) = snap.signal_state(1_000).expect("memory");
+            super::signal_tests::contained(&s);
         }
         pt.for_each_lower_leaf(&mem, &mut |virt, _, size, flags| {
             assert!(virt + size.bytes() <= USER_END, "{virt:#x}");

@@ -31,6 +31,11 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(signal_state_across_suspend),
     ktest_case!(a_signal_held_is_in_a_saved_file),
     ktest_case!(a_signal_is_delivered_to_one_cell_only),
+    ktest_case!(a_signal_is_not_saved_without_memory),
+    ktest_case!(signal_state_past_the_limit_is_counted),
+    ktest_case!(a_senders_number_stays_in_its_domain),
+    ktest_case!(addresses_from_a_file_are_checked),
+    ktest_case!(calls_a_file_makes_up_harm_only_its_cell),
     ktest_case!(a_notice_filed_before_a_resume_follows_the_cell),
     ktest_case!(signal_through_a_grant),
     ktest_case!(a_handle_descriptor_is_forked),
@@ -346,7 +351,7 @@ fn a_signal_held_is_in_a_saved_file() {
     let target = target_root(&mut host);
     let mut snapshot = host.suspend(target).expect("suspend");
     assert_eq!(host.signal(target, 15), Posted::Held);
-    host.record_signals(&mut snapshot, target);
+    assert!(host.record_signals(&mut snapshot, target), "recorded");
     let file = through_a_file(&snapshot);
     for (snapshot, mode) in [(file, Resume::Eager), (snapshot, Resume::Lazy)] {
         let cell = host.resume(snapshot, mode, true, false).expect("resume");
@@ -393,6 +398,213 @@ fn a_signal_is_delivered_to_one_cell_only() {
         assert_eq!(ended(&host, cell), (Ending::Exit(0), COPY_SEEN.into()));
     }
     assert!(host.drop_template(template));
+}
+
+/// Spec `snapshots`, "Saved without memory": with none left, a save that
+/// needs the held signal in the snapshot is refused, and so is a resume;
+/// the snapshot and the signal are as they were, and once there is memory
+/// the cell runs its handler once.
+fn a_signal_is_not_saved_without_memory() {
+    let mut host = Host::new();
+    let target = target_root(&mut host);
+    let mut snapshot = host.suspend(target).expect("suspend");
+    assert_eq!(host.signal(target, 15), Posted::Held);
+    let hog = spawn(&mut host, "hog", &[b"hold"]);
+    host.run(|h| h.output(hog) == Some(b"exhausted\n"));
+    let bytes = snapshot.heap_bytes();
+    assert!(!host.record_signals(&mut snapshot, target), "no memory");
+    assert_eq!(snapshot.heap_bytes(), bytes);
+    let Err(mut snapshot) = host.resume(snapshot, Resume::Lazy, true, false) else {
+        panic!("resumed without memory");
+    };
+    assert!(host.kill(hog));
+    assert!(host.record_signals(&mut snapshot, target), "recorded");
+    let resumed = host.resume(snapshot, Resume::Lazy, true, false);
+    let resumed = resumed.expect("resume");
+    host.run(|h| h.finished(resumed).is_some());
+    one_sigterm(&host, resumed, 128);
+}
+
+/// A cell loaded with a limit its signal state does not fit has it counted
+/// all the same: once it takes the 64 signals queued, what it holds counts
+/// as in a cell whose limit held them, and nothing is given back twice.
+fn signal_state_past_the_limit_is_counted() {
+    let counts = [FRAME_SIZE, 64 << 20].map(|memory| {
+        let mut host = Host::new();
+        let id = ready(&mut host, &[b"blocker", b"hold"]);
+        for _ in 0..64 {
+            assert_eq!(host.signal(id, 40), Posted::Live);
+        }
+        let mut file = through_a_file(&host.suspend(id).expect("suspend"));
+        file.set_quota(Quota {
+            memory,
+            ..Quota::DEFAULT
+        });
+        let mut host = Host::new();
+        let id = host.resume(file, Resume::Lazy, true, false).expect("loads");
+        let loaded = host.charged_frames(id).expect("live");
+        assert!(loaded * FRAME_SIZE > Signals::BYTES + 64 * Signals::QUEUED_BYTES);
+        let room = Quota {
+            memory: 64 << 20,
+            ..Quota::DEFAULT
+        };
+        assert!(host.set_quota(id, room), "room to run");
+        assert!(host.write_file(id, b"/end", b""));
+        host.run(|h| h.output(id) == Some(b"standard 0 realtime 64\n"));
+        let taken = host.charged_frames(id).expect("live");
+        assert!(host.kill(id));
+        (loaded, taken)
+    });
+    assert_eq!(counts[0], counts[1], "whatever its limit was");
+}
+
+/// Spec `snapshots`, "A sender's number in another domain": a signal sent
+/// by the target's parent (1) and not yet delivered keeps its number where
+/// that number still names the parent, and nowhere else: resumed in place
+/// or loaded in a bundle with it, not loaded alone, nor resumed after the
+/// cell was made a root while suspended, the signal held or recorded.
+fn a_senders_number_stays_in_its_domain() {
+    #[derive(PartialEq, Debug)]
+    enum Back {
+        InPlace,
+        Alone,
+        Bundle,
+        Moved { recorded: bool },
+    }
+    for (back, from) in [
+        (Back::InPlace, 1),
+        (Back::Alone, 0),
+        (Back::Bundle, 1),
+        (Back::Moved { recorded: false }, 0),
+        (Back::Moved { recorded: true }, 0),
+    ] {
+        let mut host = Host::new();
+        let (sender, target) = sender_and_target(&mut host);
+        let mut snapshot = host.suspend(target).expect("suspend");
+        host.run(|h| h.output(sender) == Some(SENT.as_bytes()));
+        if back != (Back::Moved { recorded: false }) {
+            assert!(host.record_signals(&mut snapshot, target), "recorded");
+        }
+        let cell = match back {
+            Back::Bundle => {
+                let parent = host.suspend(sender).expect("suspend");
+                let mut members = [(sender, parent), (target, snapshot)];
+                let bundle = host.bundle(&mut members).expect("bundle");
+                host = Host::new();
+                let loaded = host.load_bundle(&bundle, &mut Binds::default());
+                loaded.expect("loads")[1]
+            }
+            _ => {
+                if back == Back::Alone {
+                    snapshot = through_a_file(&snapshot);
+                    host = Host::new();
+                } else if back != Back::InPlace {
+                    host.reparent(target, rhizo_cap::HOST, Actor::Host)
+                        .expect("a root");
+                }
+                let cell = host.resume(snapshot, Resume::Eager, true, false);
+                cell.expect("resume")
+            }
+        };
+        host.run(|h| h.finished(cell).is_some());
+        let (ending, out) = ended(&host, cell);
+        let want = alloc::format!("SIGTERM from {from} uid 0 code 0");
+        assert_eq!(ending, Ending::Exit(0), "{back:?}");
+        assert_eq!(out.lines().next(), Some(&*want), "{back:?}");
+    }
+}
+
+/// A `peers wait how` cell saved while it waits, and loaded from its file
+/// with its thread's entry in the signals section saying it waits in
+/// `kind`, with that call's two `words` (format version 22).
+fn loaded_waiting(host: &mut Host, how: &[u8], kind: u8, words: [u64; 2]) -> u32 {
+    let id = ready(host, &[b"wait", how]);
+    if how == b"spin" {
+        host.step();
+    } else {
+        while !host.waits(id) {
+            host.step();
+        }
+    }
+    let snapshot = host.suspend(id).expect("suspend");
+    let mut file = snapshot.export(&DirectMap, arch::mem::crc32c);
+    file.truncate(file.len() - 4); // its checksum
+    // Thread 1, whatever it waits in, with no saved mask and no alternate
+    // stack, blocking SIGUSR2 alone, nothing pending.
+    let entry = |b: &[u8]| {
+        b[..4] == [1, 0, 0, 0]
+            && b[4] < 5
+            && b[5..8] == [0; 3]
+            && b[8..16] == (1u64 << 11).to_le_bytes()
+            && b[16..48] == [0; 32]
+    };
+    let mut found = (0..file.len() - 64).filter(|&at| entry(&file[at..at + 64]));
+    let at = found.next().expect("the thread's entry");
+    assert_eq!(found.next(), None, "only one");
+    file[at + 4] = kind;
+    for (i, w) in words.iter().enumerate() {
+        file[at + 48 + 8 * i..][..8].copy_from_slice(&w.to_le_bytes());
+    }
+    let sum = arch::mem::crc32c(&file);
+    file.extend_from_slice(&sum.to_le_bytes());
+    let read = Snapshot::from_bytes(file, arch::user::MACHINE, arch::mem::crc32c);
+    let loaded = host.resume(read.expect("reads"), Resume::Eager, true, false);
+    loaded.expect("resume")
+}
+
+/// Where the kernel would write if it wrote to an address of its own.
+const OURS: [u8; 128] = [0x5a; 128];
+
+/// Spec `snapshots`, "Addresses in a waiting call": a file may name any
+/// address for a sleep's time left and for the `siginfo_t` of
+/// `sigtimedwait`; written as the cell's own calls write, an address of
+/// the kernel gets nothing, and the cell at most an error.
+fn addresses_from_a_file_are_checked() {
+    let ours = alloc::boxed::Box::new(OURS);
+    let at = ours.as_ptr() as u64;
+    let mut host = Host::new();
+    let nap = loaded_waiting(&mut host, b"nap", 1, [at, 0]);
+    let take = loaded_waiting(&mut host, b"take", 3, [1 << 11, at]);
+    assert_eq!(host.signal(nap, 10), Posted::Live);
+    assert_eq!(host.signal(take, 12), Posted::Live);
+    host.run(|h| h.finished(nap).is_some() && h.finished(take).is_some());
+    let out = "nap -1 errno 4 handled 1\n";
+    assert_eq!(ended(&host, nap), (Ending::Exit(0), out.into()));
+    let out = "take -1 errno 14 handled 0\n";
+    assert_eq!(ended(&host, take), (Ending::Exit(0), out.into()));
+    assert_eq!(core::hint::black_box(&*ours), &OURS, "not written");
+}
+
+/// Spec `snapshots`, "A call its thread does not wait in": a file may say
+/// that a thread that runs, or waits on a futex, waits in another call.
+/// Signalled, its handler runs as without it, except that a running thread
+/// said to have a call to make again loses its place, and ends as its
+/// program then does; the kernel and another cell carry on.
+fn calls_a_file_makes_up_harm_only_its_cell() {
+    let ours = alloc::boxed::Box::new(OURS);
+    let at = ours.as_ptr() as u64;
+    let mut host = Host::new();
+    let other = target_root(&mut host);
+    let calls = [(1, [at, 0]), (2, [0, 0]), (3, [1 << 9, at]), (4, [0, 0])];
+    for (how, r) in [("spin", "0 errno 0"), ("futex", "-1 errno 4")] {
+        for (kind, words) in calls {
+            let id = loaded_waiting(&mut host, how.as_bytes(), kind, words);
+            assert_eq!(host.signal(id, 10), Posted::Live);
+            let until = now_ns() + 2_000_000_000;
+            let lost = how == "spin" && kind == 4;
+            host.run(|h| h.finished(id).is_some() || lost && now_ns() > until);
+            if lost {
+                host.kill(id); // if it still runs
+                continue;
+            }
+            let out = alloc::format!("{how} {r} handled 1\n");
+            assert_eq!(ended(&host, id), (Ending::Exit(0), out), "call {kind}");
+        }
+    }
+    assert_eq!(core::hint::black_box(&*ours), &OURS, "not written");
+    assert_eq!(host.signal(other, 15), Posted::Live);
+    host.run(|h| h.finished(other).is_some());
+    one_sigterm(&host, other, 128);
 }
 
 /// Cell `id`, a `peers target` resumed or loaded, ran its handler once, for

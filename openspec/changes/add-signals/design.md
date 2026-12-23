@@ -511,7 +511,10 @@ The host-held pending set of a suspended cell (D8) goes into its
 snapshot when it is saved, alone or in a bundle: each signal is posted
 into the record as at a resume, and leaves the host's set, so the file
 and a later resume of the cell each deliver it once. A resume or a load
-wakes the threads those signals interrupt.
+wakes the threads those signals interrupt. The bytes a save adds are
+asked for exactly and before the signals leave the host's set: without
+memory for them the save is refused, the snapshot is as it was and the
+signals are still held.
 
 A descriptor of a cell handle opened with `O_PATH` (D8) is a record of
 the files section: its label, no authority. It comes back as what it
@@ -536,8 +539,26 @@ against the bytes left before it allocates, and refuses:
 - a section of any other length than its contents take, or written
   otherwise than this code writes it.
 
-The record a resumed cell gets back is asked for before the resume
-changes anything, and counted in the cell's memory again.
+The record a resumed cell gets back, with the marks below, is made before
+the resume changes anything, and without memory for it the resume is
+refused; a copy without memory for them is refused as any copy is. The
+record counts in the cell's memory again whatever the limit, which may be
+lower than when the cell was suspended: past it the cell keeps what it
+has and takes nothing more, and what it gives back later is what was
+counted.
+
+What decoding does not check is where a sleep writes its time left and
+`rt_sigtimedwait` its `siginfo_t`, and whether a thread waits in the call
+its entry names. The addresses are written as the cell's own calls write,
+through its page tables: one of the kernel's gets nothing. An entry that
+contradicts its thread can end a call the thread did not make, in that
+cell only.
+
+A sender's number names a cell in the domain where it was sent. A cell
+that comes back in another domain, loaded from bytes or moved while it
+was suspended, keeps a sender's number only if it was its own or that of
+a member of the same bundle; any other becomes 0, as a sender of another
+domain is shown. A plain suspend and resume keeps all.
 
 A restored cell's threads that waited on descriptors (`poll`, and
 `pause` on AArch64, which is a `ppoll`) make their calls again. A signal

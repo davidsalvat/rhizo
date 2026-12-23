@@ -124,6 +124,17 @@ fn both(c: &Cell, now: u64) -> [Snapshot; 2] {
     [snap, read]
 }
 
+/// The cell of `snap` with its signal state, as the kernel resumes it at
+/// `now`.
+pub(crate) fn resumed(snap: &Snapshot, now: u64) -> Cell {
+    let mut cell = snap.cell(5, 0, now);
+    if snap.has_signals() {
+        let (signals, alarm) = snap.signal_state(now).expect("memory");
+        (cell.signals, cell.threads.alarm) = (Some(signals), alarm);
+    }
+    cell
+}
+
 /// Spec `snapshots`, "Signals in snapshots": everything comes back, the
 /// timer as time left; a cell without signal state has an empty section.
 #[test]
@@ -133,7 +144,7 @@ fn signals_come_back_with_the_time_left() {
     for snap in both(&c, 1_000) {
         assert!(!snap.has_signals());
         assert_eq!(snap.signals_room(), 0);
-        let back = snap.cell(5, 0, 9_000);
+        let back = resumed(&snap, 9_000);
         assert!(back.signals.is_none());
         assert_eq!(back.threads.alarm, u64::MAX);
         assert_eq!(back.threads.current().wait, Wait::Sleep(u64::MAX));
@@ -148,7 +159,7 @@ fn signals_come_back_with_the_time_left() {
         for snap in both(&c, now) {
             assert!(snap.has_signals());
             assert!(snap.signals_room() >= c.signals.as_ref().unwrap().bytes());
-            let back = snap.cell(5, 0, 9_000);
+            let back = resumed(&snap, 9_000);
             assert_eq!(back.signals, c.signals);
             assert_eq!(back.threads.alarm, then);
         }
@@ -165,7 +176,7 @@ fn signals_follow_the_sections_around_them() {
         let mut fs = Fs::new();
         fs.put_file(b"/more", &[1; 9000]).unwrap();
         snap.set_files(&fs);
-        assert_eq!(snap.cell(5, 0, 0).signals, c.signals);
+        assert_eq!(resumed(&snap, 0).signals, c.signals);
         let handles = Handles {
             handles: vec![Handle {
                 kind: HandleKind::Cell,
@@ -179,7 +190,7 @@ fn signals_follow_the_sections_around_them() {
         };
         snap.set_handles(&handles);
         assert_eq!(snap.handles(), handles);
-        assert_eq!(snap.cell(5, 0, 0).signals, c.signals);
+        assert_eq!(resumed(&snap, 0).signals, c.signals);
         assert_eq!(snap.tree(), tree);
         assert!(snap.files().stat(None, b"/more").is_ok());
     }
@@ -207,14 +218,14 @@ fn signals_held_for_a_suspended_cell_are_posted() {
     c.signals = Some(busy(&[9]));
     for mut snap in both(&c, 1_000) {
         let tree = snap.tree();
-        snap.post_signals(&[
+        assert!(snap.post_signals(&[
             notice(SIGUSR2, 0, 3),
             notice(SIGUSR2, 0, 4),
             notice(SIGCHLD, 0, 5),
             notice(SIGUSR2, 10, 6),
             notice(SIGUSR2, 77, 7),
-        ]);
-        let back = snap.cell(5, 0, 1_000);
+        ]));
+        let back = resumed(&snap, 1_000);
         let s = back.signals.as_deref().unwrap();
         assert_eq!(s.pending, bit(SIGUSR1) | bit(SIGUSR2));
         assert_eq!(s.thread(10).unwrap().pending, bit(SIGUSR2));
@@ -229,10 +240,10 @@ fn signals_held_for_a_suspended_cell_are_posted() {
     c.signals = None;
     c.threads.alarm = u64::MAX;
     for mut snap in both(&c, 0) {
-        snap.post_signals(&[notice(SIGCHLD, 0, 1)]);
+        assert!(snap.post_signals(&[notice(SIGCHLD, 0, 1)]));
         assert!(!snap.has_signals(), "ignored: nothing to record");
-        snap.post_signals(&[notice(SIGTERM, 0, 1)]);
-        let s = snap.cell(5, 0, 0).signals.unwrap();
+        assert!(snap.post_signals(&[notice(SIGTERM, 0, 1)]));
+        let s = resumed(&snap, 0).signals.unwrap();
         assert_eq!(s.pending, bit(SIGTERM));
     }
 }
@@ -376,7 +387,7 @@ fn version_21_file_upgrades() {
     assert_eq!(upgrade_file(v21.clone(), crc32c), Ok(up.clone()));
     let direct = read(&v21).unwrap();
     assert_eq!(direct, read(&up).unwrap(), "reading it is its upgrade");
-    let cell = direct.cell(5, 0, 0);
+    let cell = resumed(&direct, 0);
     assert!(cell.signals.is_none());
     assert_eq!(cell.threads.alarm, u64::MAX);
     assert_eq!(direct.tree().spec.label.as_bytes(), b"agent.v17");
@@ -459,7 +470,7 @@ proptest! {
         c.signals = Some(s);
         c.threads.alarm = left;
         for snap in both(&c, 0) {
-            let back = snap.cell(5, 0, 0);
+            let back = resumed(&snap, 0);
             prop_assert_eq!(&back.signals, &c.signals);
             prop_assert_eq!(back.threads.alarm, left);
         }

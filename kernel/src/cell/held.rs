@@ -435,7 +435,8 @@ impl Host {
     /// parent, and the channels both of whose ends members hold kept whole
     /// with their messages (design D13, subtree snapshots). The snapshots
     /// stay as they were, the signals held for them now in them. `None` if a
-    /// member's parent is no member (the root's excepted).
+    /// member's parent is no member (the root's excepted), or without
+    /// memory for those signals.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
@@ -451,7 +452,9 @@ impl Host {
             });
         }
         for (id, snapshot) in members.iter_mut() {
-            self.record_signals(snapshot, *id);
+            if !self.record_signals(snapshot, *id) {
+                return None;
+            }
         }
         let mut handles: Vec<Handles> = members.iter().map(|m| m.1.handles()).collect();
         self.with_handles(|net, _, grants| {
@@ -566,6 +569,7 @@ impl Host {
                 return Err(refused);
             }
         }
+        binds.members = members.iter().map(|m| m.1.tree().pid).collect();
         let mut lives: Vec<(Option<u32>, Recorded, Box<Live>)> = Vec::new();
         let fail = |host: &mut Self, lives: Vec<(Option<u32>, Recorded, Box<Live>)>| {
             for (_, _, live) in lives.into_iter().rev() {

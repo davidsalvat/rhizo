@@ -44,10 +44,20 @@ fn each(set: u64) -> impl Iterator<Item = u8> {
 
 /// Appends the section of `signals` and the timer due in `left` ns
 /// (`u64::MAX`: not armed), its length first.
+#[inline]
 pub(crate) fn encode(signals: Option<&Signals>, left: u64, out: &mut Vec<u8>) {
-    let at = out.len();
     out.extend_from_slice(&[0; 8]);
-    let Some(s) = signals else { return };
+    if let Some(s) = signals {
+        encode_state(s, left, out);
+    }
+}
+
+/// [`encode`] after a length of 0, written over. Out of the way of the
+/// cells without any.
+#[cold]
+#[inline(never)]
+fn encode_state(s: &Signals, left: u64, out: &mut Vec<u8>) {
+    let at = out.len() - 8;
     // Every field named, here and below: a new one is decided here.
     let Signals {
         actions,

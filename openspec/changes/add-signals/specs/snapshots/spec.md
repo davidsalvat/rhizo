@@ -26,16 +26,49 @@ cell SHALL put the signals the host holds for it into the file.
 - **WHEN** a suspended cell with a `SIGTERM` handler is sent `SIGTERM`, saved to a file, and the file is loaded
 - **THEN** the loaded cell runs its handler once, and so does the suspended one when it is resumed
 
+### Requirement: Memory of signal state across snapshots
+A save without memory for the signals held SHALL be refused, and leave
+the snapshot and those signals as they were. A resume or a copy without
+memory for the cell's signal state SHALL be refused. A restored cell's
+signal state SHALL count in its memory whatever its limit.
+
+#### Scenario: Saved without memory
+- **WHEN** a suspended cell the host holds a signal for is saved and no memory is left
+- **THEN** the save is refused, and once there is memory the resumed cell gets the signal once
+
+#### Scenario: Resumed at a limit it does not fit
+- **WHEN** a cell with 64 signals queued is loaded with a memory limit below what it holds, and later takes them
+- **THEN** its memory counts what a cell with a higher limit counts, before and after
+
+### Requirement: Senders of signals in another domain
+A cell that comes back in another domain than it was suspended in SHALL
+keep the numbers of its signals' senders only for itself and for the
+members of the bundle it is loaded from; any other SHALL read as 0.
+
+#### Scenario: A sender's number in another domain
+- **WHEN** a cell with a pending signal from its parent is loaded from a file alone, or moved to another domain while suspended and resumed
+- **THEN** its handler sees `si_pid` 0; resumed in place, or loaded in a bundle with its parent, it sees the parent's number
+
 ### Requirement: Signal state from a file is checked
 Decoding a snapshot SHALL refuse handlers and alternate stacks outside
 the lower half, actions on `SIGKILL` or `SIGSTOP`, masks blocking them,
 more than 64 queued signals, signal numbers outside 1 to 64 and entries
 of threads the snapshot does not have, and SHALL allocate nothing for a
-count its bytes do not hold.
+count its bytes do not hold. An address an interrupted call writes to SHALL
+be written only as the cell's own calls write, and an entry that names a
+call its thread does not wait in SHALL affect no other cell.
 
 #### Scenario: Forged handler
 - **WHEN** a snapshot names a handler in the kernel half
 - **THEN** decoding fails and no cell is created
+
+#### Scenario: Addresses in a waiting call
+- **WHEN** a file names a kernel address for the time left of a sleep, or for the `siginfo_t` of a `sigtimedwait`, and the call is interrupted after the load
+- **THEN** nothing is written there, and the call ends with the cell's own error at most
+
+#### Scenario: A call its thread does not wait in
+- **WHEN** a file says that a running thread, or one waiting on a futex, waits in another call, and the loaded cell is signalled
+- **THEN** only that cell can misbehave: the kernel and other cells carry on
 
 ### Requirement: Cell handle descriptors in snapshots
 A snapshot SHALL record a descriptor of a `/run/rhizo/cell` entry opened

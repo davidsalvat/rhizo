@@ -361,6 +361,19 @@ impl Meter {
         }
     }
 
+    /// Counts `bytes` of kernel memory the cell holds already, whatever the
+    /// limit: past it, the cell keeps them and takes nothing more.
+    pub fn bring(&self, bytes: u64) {
+        let pages = self.pages();
+        self.heap.set(self.heap.get().saturating_add(bytes));
+        self.set_pages(pages);
+    }
+
+    /// Sets the frames counted that are pages and page tables.
+    pub fn set_pages(&self, pages: u64) {
+        self.set_used(pages + self.heap.get().div_ceil(FRAME_SIZE));
+    }
+
     /// Gives back `bytes` counted by [`charge`](Self::charge), never more
     /// than were (what a cell inherited was never counted for it).
     pub fn credit(&self, bytes: u64) {
@@ -666,6 +679,24 @@ mod tests {
             3,
             "nothing allocated past the quota"
         );
+    }
+
+    /// What a restored cell holds counts past its limit too: it takes
+    /// nothing more, and what it then gives back is what was counted, never
+    /// another's bytes.
+    #[test]
+    fn memory_a_cell_brings_counts_past_the_limit() {
+        let _serial = serial();
+        let used = Meter::new(1, 2);
+        assert!(used.charge(FRAME_SIZE), "its files");
+        used.bring(FRAME_SIZE + 1);
+        assert_eq!(used.used(), 4, "past its limit of 2");
+        assert!(!used.charge(FRAME_SIZE), "nothing more");
+        used.credit(2);
+        assert_eq!(used.used(), 3);
+        used.credit(FRAME_SIZE - 1);
+        assert_eq!(used.used(), 2, "its files still count");
+        assert!(!used.charge(1));
     }
 
     /// A frame given back by a snapshot (change `incremental-suspend`) is

@@ -1042,7 +1042,9 @@ impl Server {
         let bytes = match &mut self.cells[at].place {
             Place::Suspended(snapshot) => {
                 self.host.record_suspended(snapshot, cell);
-                self.host.record_signals(snapshot, cell);
+                if !self.host.record_signals(snapshot, cell) {
+                    return Err(full());
+                }
                 let size = snapshot.held_bytes();
                 if !cell::cells_may_take(size) {
                     return Err(full());
@@ -1109,7 +1111,9 @@ impl Server {
             ));
         }
         self.host.record_suspended(snapshot, *cell);
-        self.host.record_signals(snapshot, *cell);
+        if !self.host.record_signals(snapshot, *cell) {
+            return Err(full());
+        }
         if !cell::cells_may_take(snapshot.held_bytes()) {
             return Err(full());
         }

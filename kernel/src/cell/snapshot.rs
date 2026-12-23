@@ -282,9 +282,6 @@ impl Host {
         let Ok(profile) = cpu::kept(&snapshot, back) else {
             return Err(snapshot);
         };
-        if snapshot.has_signals() && !cells_may_take(snapshot.signals_room()) {
-            return Err(snapshot);
-        }
         if mode == Resume::Eager {
             let bytes = (0..snapshot.pages())
                 .map(|i| snapshot.page(i))
@@ -315,6 +312,16 @@ impl Host {
         } else {
             cell.generation + 1
         };
+        // Apart from `cell`, whose address a call would take: every resume
+        // would then copy all of it.
+        let mut signals = None;
+        if snapshot.has_signals() {
+            signals = signals::recorded(&snapshot, now);
+            if signals.is_none() {
+                space::destroy(pt, &mut DirectMap, &mut KernelFrames);
+                return Err(snapshot);
+            }
+        }
         if !self.enter_restored(&mut cell, &snapshot, back) {
             space::destroy(pt, &mut DirectMap, &mut KernelFrames);
             return Err(snapshot);
@@ -339,9 +346,16 @@ impl Host {
         // stops referring to its old domain's frames (design D21 of
         // `add-cell-hierarchy`). One comparison otherwise, the snapshot
         // where it is.
-        if cell.domain != lazy.snapshot().domain() && !self.moved(lazy.snapshot_mut(), &cell) {
-            space::destroy(pt, &mut DirectMap, &mut KernelFrames);
-            return Err(lazy.into_snapshot());
+        if cell.domain != lazy.snapshot().domain() {
+            if !self.moved(lazy.snapshot_mut(), &cell) {
+                space::destroy(pt, &mut DirectMap, &mut KernelFrames);
+                return Err(lazy.into_snapshot());
+            }
+            if let Some((s, _)) = &mut signals {
+                let own = lazy.snapshot().tree().pid;
+                let members = binds.as_deref().map_or(&[][..], |b| &b.members);
+                s.forget_senders(|pid| pid == own || members.contains(&pid));
+            }
         }
         if back {
             let held = self.suspended.pop(); // its meter counts it from now on
@@ -410,8 +424,8 @@ impl Host {
         live.demand.lazy = (lazy.left > 0).then_some(lazy);
         live.demand.wx = wx;
         live.deadlines = deadlines;
-        if live.cell.signals.is_some() {
-            signals::restored(&mut live);
+        if let Some(state) = signals {
+            signals::restored(&mut live, state);
         }
         Ok(live)
     }
@@ -565,8 +579,9 @@ impl Host {
             ..cell
         };
         let mut live = self.new_live(cell, capture, echo, fork_files(fs, id), 1); // its root
-        if live.cell.signals.is_some() {
-            signals::copied(&mut live);
+        if live.cell.signals.is_some() && !signals::copied(&mut live) {
+            self.discard(&live);
+            return None;
         }
         live.shares = true;
         let wiped = !wx.wiped().is_empty();
@@ -873,5 +888,7 @@ pub(super) fn may_copy(cell: &Cell) -> bool {
 #[cold]
 #[inline(never)]
 fn room_for_threads(threads: usize) -> bool {
-    cells_may_take((threads * core::mem::size_of::<rhizo_cell::threads::Thread>()) as u64)
+    let table = (threads * core::mem::size_of::<rhizo_cell::threads::Thread>()) as u64;
+    // Its signal entries, and room to mark each (`signals::copied`).
+    cells_may_take(table + 2 * rhizo_cell::signals::Signals::marks_room(threads))
 }
