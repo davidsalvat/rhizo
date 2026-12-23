@@ -26,11 +26,13 @@ SHALL report nothing without the device.
 - **THEN** no report runs and frames are handed out as before
 
 ### Requirement: Free blocks reported when the VM goes quiet
-With the device, a CPU about to idle that finds frames freed since the
-last period SHALL end the period and wake about a second later. If
-nothing was freed in that second, it SHALL report the blocks that
-stayed free over it. Otherwise the period SHALL end again.
+With the device, a CPU about to idle that finds a block freed since the
+last period SHALL start a period that ends about a second later. When
+it ends, the kernel SHALL report from the idle loop the blocks that
+stayed free over the whole period, whatever else was freed meanwhile,
+at most one report at a time between two looks for work, and SHALL
+start the next period once none is left.
 
 #### Scenario: Memory freed before the VM goes quiet is reported
-- **WHEN** a cell that touched 8 MiB ends, fewer frames than the threshold, and the VM then stays idle for a few seconds with a cell asleep
-- **THEN** its four blocks are reported with no request from the host
+- **WHEN** a cell that touched 8 MiB ends, fewer frames than the threshold, and the VM then stays idle for a few seconds but for a cell that frees a page every 200 ms
+- **THEN** the four blocks are reported with no request from the host

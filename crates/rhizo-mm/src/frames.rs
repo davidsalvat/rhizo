@@ -137,6 +137,12 @@ impl<'a> FrameAllocator<'a> {
         self.take(out, true)
     }
 
+    /// Whether a block was freed since its last report or the last
+    /// [`settle_aged`](Self::settle_aged).
+    pub fn touched_any(&self) -> bool {
+        self.touched.iter().any(|&w| w != 0)
+    }
+
     /// Starts a new period of [`take_aged`](Self::take_aged): the blocks
     /// freed since the last one are due at the next, unless freed again.
     /// The count of frames freed starts again.
@@ -531,8 +537,10 @@ mod tests {
         fa.free_contiguous(a, BLOCK_FRAMES);
         fa.free_contiguous(b, BLOCK_FRAMES);
         assert_eq!(fa.take_aged(&mut out), 0, "both freed in this period");
+        assert!(fa.touched_any());
         fa.settle_aged();
         assert_eq!(fa.freed_since_report(), 0, "a period counts afresh");
+        assert!(!fa.touched_any(), "nothing freed in the new period");
         // `a` handed out and freed again, as a benchmark's rounds do; `b`
         // left alone.
         assert_eq!(fa.alloc_large(), Some(a));

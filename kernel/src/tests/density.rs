@@ -591,14 +591,15 @@ fn a_reported_block_is_allocated_again() {
 
 /// Spec `physical-memory`, free blocks reported to the host: the 8 MiB a
 /// cell wrote, below what starts a report as frames are freed, are
-/// reported with no explicit call once the VM stays quiet, a cell asleep,
-/// for about a second (task 2.7 of `park-idle-cells`).
+/// reported with no explicit call once the VM goes quiet but for a cell
+/// that frees a page every 200 ms, within a few seconds (task 2.7 of
+/// `park-idle-cells`).
 fn blocks_freed_before_quiet_are_reported() {
     crate::balloon::report(); // what earlier tests freed
     ballast_runs(b"8");
     let before = crate::balloon::reported();
     let mut host = Host::new();
-    let id = spawn(&mut host, "idle", &[]);
+    let id = spawn(&mut host, "ballast", &[b"beat"]);
     let start = crate::cell::now_ns();
     host.run_until(start + 10_000_000_000, |_| {
         crate::balloon::reported() >= before + 4

@@ -8,7 +8,9 @@
 //! `await` it is driven by the host instead (change `diff-save`): it
 //! waits until `/run/rhizo/cell/go` is there, writes its first page and
 //! prints `wrote`; waits until `/run/rhizo/cell/check` is there, reads
-//! back every page, the first one written, and prints `checked`.
+//! back every page, the first one written, and prints `checked`. With
+//! `beat` as argument 1 it maps, writes and unmaps a page every 200 ms,
+//! for ever.
 #![no_std]
 #![no_main]
 
@@ -29,6 +31,20 @@ fn until_there(path: &[u8]) {
 }
 
 fn main() -> i32 {
+    if arg(1) == Some(b"beat") {
+        // A heartbeat: a page mapped, written and unmapped every 200 ms.
+        loop {
+            let p = syscall(nr::MMAP, [0, 4096, 3, 0x22, usize::MAX, 0]);
+            check(p > 0, "mmap");
+            // SAFETY: inside the mapping.
+            unsafe { (p as *mut u64).write_volatile(1) };
+            check(
+                syscall(nr::MUNMAP, [p as usize, 4096, 0, 0, 0, 0]) == 0,
+                "munmap",
+            );
+            sleep_ns(200_000_000);
+        }
+    }
     let mib = arg(2).map_or(8, |a| {
         a.iter().fold(0, |n, &d| n * 10 + (d - b'0') as usize)
     });
