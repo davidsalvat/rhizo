@@ -434,3 +434,53 @@ fn version_18_file_upgrades() {
     bad[30] ^= 1;
     assert_eq!(upgrade(bad, crc32c), Err(FormatError::Checksum));
 }
+
+/// Should a cell have a 2 MiB page that wipe ranges cover in part, which
+/// nothing makes (change `wiped-parts-stay-split`), its snapshot holds
+/// zeros in them and the page's bytes around them.
+fn a_large_page_wiped_in_part_keeps_the_rest<F: EntryFormat>() {
+    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(4096));
+    let c = cell::<F>(&mut mem, &mut frames);
+    let pt = PageTable::<F>::from_root(c.root);
+    let parts: Vec<u64> = (0..512).map(|i| BIG + i * 0x1000).collect();
+    for &at in &parts {
+        rhizo_cell::memory::copy_to(&pt, &mut mem, at, b"mine").unwrap();
+    }
+    let mut wx = WxRanges::default();
+    // its start, two inside, and its last part.
+    let wiped = [(0, 1), (3, 4), (6, 9), (511, 512)];
+    for (s, e) in wiped {
+        wx.wipe(BIG + s * 0x1000, BIG + e * 0x1000).unwrap();
+    }
+    let mut snap = Snapshot::capture::<F>(
+        Machine::Aarch64,
+        &c,
+        &[],
+        &wx,
+        &Fs::new(),
+        &[],
+        &Handles::default(),
+        0,
+        &mut mem,
+        &mut frames,
+        |_, _| {},
+        false,
+    );
+    let copy = PageTable::<F>::from_root(restored::<F>(&mut snap, &mut mem, &mut frames).root);
+    for (i, &at) in (0u64..).zip(&parts) {
+        let mut seen = [9; 4];
+        rhizo_cell::memory::copy_from(&copy, &mem, at, &mut seen).unwrap();
+        let zero = wiped.iter().any(|&(s, e)| (s..e).contains(&i));
+        assert_eq!(seen, if zero { [0; 4] } else { *b"mine" }, "part {i}");
+    }
+}
+
+#[test]
+fn a_large_page_wiped_in_part_keeps_the_rest_aarch64() {
+    a_large_page_wiped_in_part_keeps_the_rest::<Aarch64>();
+}
+
+#[test]
+fn a_large_page_wiped_in_part_keeps_the_rest_x86_64() {
+    a_large_page_wiped_in_part_keeps_the_rest::<X86_64>();
+}

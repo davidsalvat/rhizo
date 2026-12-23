@@ -408,6 +408,31 @@ fn thread_words<'t>(
     .chain(r.fp.0)
 }
 
+/// Reads into `out`, zeroed, what the large page at `phys`, mapped at
+/// `virt`, holds outside the `wiped` ranges. Nothing maps a page partly in
+/// one (change `wiped-parts-stay-split`); should a cell have such a page,
+/// what it did not mark is not lost.
+#[cold]
+fn read_unwiped(
+    mem: &impl PhysicalMemory,
+    phys: u64,
+    virt: u64,
+    wiped: &[(u64, u64)],
+    out: &mut [u8],
+) {
+    let end = virt + out.len() as u64;
+    let mut at = virt;
+    // The ranges are in order, and apart.
+    for &(s, e) in wiped.iter().chain([&(end, end)]) {
+        let to = s.min(end);
+        if at < to {
+            let part = (at - virt) as usize..(to - virt) as usize;
+            mem.read_pages(phys + (at - virt), &mut out[part]);
+        }
+        at = at.max(e);
+    }
+}
+
 impl Snapshot {
     /// Captures `cell` (not running), its write-or-execute and wipe ranges
     /// `wx` and the user half of its page table (its wipe ranges' pages as
@@ -571,6 +596,8 @@ impl Snapshot {
                 let (at, n) = (data_start + offset as usize, size.bytes() as usize);
                 if !wiped(virt, size) {
                     mem.read_pages(phys, &mut b[at..at + n]);
+                } else if size != PageSize::Small {
+                    read_unwiped(mem, phys, virt, wx.wiped(), &mut b[at..at + n]);
                 }
                 offset += size.bytes();
             }

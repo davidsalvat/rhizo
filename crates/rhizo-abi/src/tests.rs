@@ -2491,6 +2491,38 @@ fn wipeonfork_pages_read_zero_in_a_copy() {
     );
 }
 
+/// Memory made inaccessible keeps its wipe marks, and one made accessible
+/// again gets no 2 MiB page that a mark covers in part: a copy would lose
+/// the rest of it, or be refused (change `wiped-parts-stay-split`).
+#[test]
+fn no_large_page_is_backed_across_a_wipe_mark() {
+    const MPROTECT: u64 = 226;
+    const SIZE: u64 = 2 << 20;
+    let mut w = World::new(Arch::Aarch64);
+    let anon = MAP_ANONYMOUS | MAP_PRIVATE;
+    let at = w.call(MMAP, &[0, SIZE, 0, anon, u64::MAX, 0]).0 as u64;
+    assert_eq!(at % SIZE, 0);
+    let marked = at + 4 * FRAME_SIZE;
+    assert_eq!(w.call(MPROTECT, &[marked, FRAME_SIZE, 3]).0, 0);
+    let wipe = [marked, FRAME_SIZE, MADV_WIPEONFORK];
+    assert_eq!(w.call(MADVISE, &wipe).0, 0);
+    assert_eq!(w.call(MPROTECT, &[at, SIZE, 0]).0, 0);
+    assert_eq!(w.call(MPROTECT, &[at, SIZE, 3]).0, 0);
+    w.poke(marked, b"mine");
+    w.poke(at, b"kept");
+    let child = w.pt().fork_lower_half(&mut w.mem, &mut w.frames).unwrap();
+    let wiped = w.pager.wx.wiped().to_vec();
+    assert_eq!(wiped, [(marked, marked + FRAME_SIZE)]);
+    let mut tlb = RecordingTlb::default();
+    space::wipe(&child, &mut w.mem, &mut tlb, &mut w.frames, &wiped).expect("a copy");
+    let read = |at: u64| {
+        let mut out = [9u8; 4];
+        memory::copy_from(&child, &w.mem, at, &mut out).unwrap();
+        out
+    };
+    assert_eq!((read(at), read(marked)), (*b"kept", [0; 4]));
+}
+
 /// A cell reads its copy generation in `/run/rhizo/generation`, 8 bytes
 /// little endian, as it is when opened; the file is read only (design D22
 /// of `add-cell-hierarchy`).
