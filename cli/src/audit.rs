@@ -168,8 +168,6 @@ pub struct Log {
     boot: u64,
     file: File,
     path: PathBuf,
-    /// `audit/lock`, held while a line and the head are written.
-    lock: File,
     index: u64,
     size: u64,
     /// The hash of the last line.
@@ -184,6 +182,9 @@ impl Log {
     /// the epoch): a new file, chained to the last line of the one before.
     pub fn open(dir: &Path, boot: u64) -> Result<Self, String> {
         fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        // From the last line read to the first one written: the host may
+        // append a record of its own at any time ([`append_host`]).
+        let _lock = locked(dir)?;
         let before = files(dir).pop();
         let (index, last) = match &before {
             None => (0, ZERO),
@@ -209,6 +210,7 @@ impl Log {
         Ok(log)
     }
 
+    /// A new file of the log, the lock held.
     fn create(dir: &Path, boot: u64, index: u64, last: [u8; 32]) -> Result<Self, String> {
         let path = dir.join(format!("audit-{index:06}.jsonl"));
         let file = OpenOptions::new()
@@ -216,19 +218,11 @@ impl Log {
             .append(true)
             .open(&path)
             .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-        let lock = dir.join("lock");
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock)
-            .map_err(|e| format!("cannot create {}: {e}", lock.display()))?;
         Ok(Log {
             dir: dir.to_path_buf(),
             boot,
             file,
             path,
-            lock,
             index,
             size: 0,
             last,
@@ -244,7 +238,10 @@ impl Log {
 
     /// Appends `record`, before anyone hears of it.
     pub fn append(&mut self, record: &Record) -> Result<(), String> {
-        if self.size >= FILE_MAX {
+        let _lock = locked(&self.dir)?;
+        let full = self.size >= FILE_MAX;
+        self.join();
+        if full {
             let after = name(&self.path);
             self.sync();
             *self = Self::create(&self.dir, self.boot, self.index + 1, self.last)?;
@@ -262,26 +259,21 @@ impl Log {
         }))
     }
 
-    /// Writes `value` chained to the line before it (its `prev`).
-    fn line(&mut self, mut value: Value) -> Result<(), String> {
-        self.lock
-            .lock()
-            .map_err(|e| format!("cannot lock {}: {e}", self.dir.join("lock").display()))?;
-        // The host may have appended a record of its own ([`append_host`]).
+    /// Takes up a record of its own the host appended to this file
+    /// ([`append_host`]), the lock held.
+    fn join(&mut self) {
         if let Some((file, last)) = head(&self.dir)
             && file == name(&self.path)
         {
             self.last = last;
             self.size = self.file.metadata().map_or(self.size, |m| m.len());
         }
-        value["prev"] = json!(hex(&self.last));
-        let written = self.write(&value);
-        let _ = self.lock.unlock();
-        written
     }
 
-    /// Writes one line and the head that names it, the lock held.
-    fn write(&mut self, value: &Value) -> Result<(), String> {
+    /// Writes `value` chained to the line before it (its `prev`) and the
+    /// head that names it, the lock held.
+    fn line(&mut self, mut value: Value) -> Result<(), String> {
+        value["prev"] = json!(hex(&self.last));
         let line = value.to_string();
         let mut bytes = line.clone().into_bytes();
         bytes.push(b'\n');
@@ -313,6 +305,18 @@ impl Log {
     }
 }
 
+/// The log's lock, held until the file returned is dropped.
+fn locked(dir: &Path) -> Result<File, String> {
+    let lock = dir.join("lock");
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock)
+        .and_then(|l| l.lock().map(|()| l))
+        .map_err(|e| format!("cannot lock {}: {e}", lock.display()))
+}
+
 fn write_head(dir: &Path, file: &str, last: &[u8; 32]) -> Result<(), String> {
     let tmp = dir.join("head.new");
     fs::write(&tmp, format!("{file} {}\n", hex(last)))
@@ -337,33 +341,20 @@ fn head(dir: &Path) -> Option<(String, [u8; 32])> {
 pub fn append_host(dir: &Path, record: &Value) -> Result<(), String> {
     if head(dir).is_none() {
         let boot = crate::keys::now();
-        let mut log = Log::open(dir, boot)?;
-        log.line(json!({ "host": record }))?;
-        log.sync();
-        return Ok(());
+        Log::open(dir, boot)?;
     }
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("lock"))
-        .and_then(|l| l.lock().map(|()| l))
-        .map_err(|e| format!("cannot lock {}: {e}", dir.join("lock").display()))?;
-    let written = (|| {
-        let (file, last) = head(dir).ok_or("audit/head is unreadable")?;
-        let line = json!({ "prev": hex(&last), "host": record }).to_string();
-        let path = dir.join(&file);
-        let mut out = OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        out.write_all(format!("{line}\n").as_bytes())
-            .and_then(|()| out.sync_data())
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        write_head(dir, &file, &sha256(line.as_bytes()))
-    })();
-    let _ = lock.unlock();
-    written
+    let _lock = locked(dir)?;
+    let (file, last) = head(dir).ok_or("audit/head is unreadable")?;
+    let line = json!({ "prev": hex(&last), "host": record }).to_string();
+    let path = dir.join(&file);
+    let mut out = OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    out.write_all(format!("{line}\n").as_bytes())
+        .and_then(|()| out.sync_data())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    write_head(dir, &file, &sha256(line.as_bytes()))
 }
 
 /// One line of the log, where it is.
@@ -457,7 +448,8 @@ pub fn verify(dir: &Path) -> Result<Report, String> {
             }
             let this = start["boot"].as_u64();
             if this != boot {
-                (boot, seq) = (this, None);
+                // The kernel numbers its records from 1.
+                (boot, seq) = (this, Some(0));
             }
         } else if value.get("host").is_some() {
             // A record of the host's own: chained, outside the kernel's
@@ -666,6 +658,66 @@ mod tests {
         assert_eq!((report.records, report.problems), (5, Vec::<String>::new()));
         let (shown, _) = tail(&dir, &Filter::default(), 0).unwrap();
         assert!(shown[2].contains("host proxy-build") && shown[2].contains("\"b\""));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Records that did not reach the log are missing at the start of a boot
+    /// as anywhere else.
+    #[test]
+    fn records_missing_at_the_start_of_a_boot_are_found() {
+        let dir = temp("early");
+        let mut log = Log::open(&dir, 100).unwrap();
+        log.append(&record(3, Kind::Policy, 3, 0)).unwrap();
+        let problems = verify(&dir).unwrap().problems;
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("missing: 2 records"), "{problems:?}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Runs `write` while another process holds the log's lock, which
+    /// appends a host record before it lets go.
+    fn overtaken(dir: &Path, write: impl FnOnce() + Send) {
+        let lock = OpenOptions::new()
+            .write(true)
+            .open(dir.join("lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(write);
+            std::thread::sleep(Duration::from_millis(300));
+            // As `append_host` writes it, under the lock held here.
+            let (file, last) = head(dir).unwrap();
+            let line = json!({ "prev": hex(&last), "host": { "kind": "between" } }).to_string();
+            let mut out = OpenOptions::new()
+                .append(true)
+                .open(dir.join(&file))
+                .unwrap();
+            out.write_all(format!("{line}\n").as_bytes()).unwrap();
+            write_head(dir, &file, &sha256(line.as_bytes())).unwrap();
+            lock.unlock().unwrap();
+        });
+    }
+
+    /// A host record that goes in while a server starts the log's next
+    /// file is the one that file follows.
+    #[test]
+    fn a_restart_follows_the_last_record() {
+        let dir = temp("restart");
+        written(&dir);
+        overtaken(&dir, || drop(Log::open(&dir, 300).unwrap()));
+        assert_eq!(verify(&dir).unwrap().problems, Vec::<String>::new());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The same when the next file starts because the last one is full.
+    #[test]
+    fn a_full_file_is_followed_from_its_last_record() {
+        let dir = temp("full");
+        let mut log = Log::open(&dir, 100).unwrap();
+        log.append(&record(1, Kind::Policy, 3, 0)).unwrap();
+        log.size = FILE_MAX; // as if it were full
+        overtaken(&dir, || log.append(&record(2, Kind::Moved, 4, 0)).unwrap());
+        assert_eq!(verify(&dir).unwrap().problems, Vec::<String>::new());
         let _ = fs::remove_dir_all(dir);
     }
 
