@@ -114,14 +114,27 @@ without the disk's own time (names of 16 and of 200 bytes):
 | Files | Tree to write | CPU time | Longest call | Attach, CPU time |
 |---|---|---|---|---|
 | 8,192 (default) | 0.3 to 1.9 MB | 1 to 5 ms | 0.1 to 4 ms | 10 to 20 ms |
-| 1,048,576 (most) | 42 to 241 MB | 0.2 to 0.35 s | 2 to 3 ms | 0.8 to 1.5 s |
+| 1,048,576 | 42 to 241 MB | 0.2 to 0.35 s | 2 to 3 ms | 0.8 to 1.5 s |
 
-So changes wait for milliseconds with the default and, with the most
-files, for 0.2 s or as long as the disk takes for 241 MB, whichever is
-longer. With the most files three steps are single calls that hold a CPU:
-the check of the tree (50 ms) and its handover (140 to 170 ms) at attach,
-and freeing it at detach (90 to 145 ms). 3.2, which decides where they
-run, either cuts them into pieces or lowers the most files.
+So changes wait for milliseconds with the default.
+
+**The most files: 32,768.** Three steps are single calls that hold a CPU:
+the check of the tree at the end of an attach, its handover right after,
+and freeing it at a detach. The boot CPU makes them between two polls of
+the network card, so their time is delay for every cell. Best of five, on
+the same kind of host, flat directories (deeper trees took less):
+
+| Files | Check | Handover | Detach |
+|---|---|---|---|
+| 16,384 | 0.6 to 0.7 ms | 1.3 to 2.0 ms | 1.8 to 2.9 ms |
+| **32,768** | 1.4 to 1.7 ms | 3.0 to 4.4 ms | 4.7 to 6.4 ms |
+| 65,536 | 3.3 to 3.7 ms | 6.8 to 11.1 ms | 9.6 to 17.9 ms |
+| 131,072 | 6.6 to 7.0 ms | 14.9 to 22.3 ms | 23.7 to 38.0 ms |
+
+The check and the handover are one step of the poll: with 32,768 files
+the longest step is 6.1 ms, and the longest call 6.4 ms. With 65,536 they
+are 15 and 18 ms, longer than a time slice (10 ms).
+More files need the three cut into pieces.
 
 The first use of a store whose first four blocks are all zero writes an
 empty table. Anything else that is not a valid table is refused, never
@@ -138,7 +151,7 @@ Alternatives:
   again. D5 bounds what names in memory cost.
 - **Writing the tree beside the commits**, from a copy, so that no call
   waits. Rejected: the copy takes the memory of the names and maps again
-  (512 MiB with the most files), set aside for the life of the volume, to
+  (16 MiB with the most files), set aside for the life of the volume, to
   save a rare wait.
 - **A file per volume holding a snapshot of its tree** (today's codec).
   Rejected: every `fsync` would write the whole tree.
@@ -309,9 +322,10 @@ A volume takes this memory while attached, fixed when it is created:
 About 10 MiB for a 1 GiB volume with 8,192 files (the default). It is
 **set aside at attach, outside every cell's limit**, through the check a
 reserved root's memory passes, and the grant is refused if it does not
-fit. It returns when the volume is detached. Nobody pays per block, so a
-cell with a 16 MiB limit can hold gigabytes, and no other domain's memory
-figures move as a volume fills.
+fit. What the volume holds by then comes out of it, never counted twice
+or below what it still may take. It returns when the volume is detached.
+Nobody pays per block, so a cell with a 16 MiB limit can hold gigabytes,
+and no other domain's memory figures move as a volume fills.
 
 **All volumes together** take at most a quarter of the memory cells share,
 fixed at boot, and at most 32 can be attached, the entries of the table.
@@ -329,7 +343,7 @@ waits. A read that misses brings the rest of what was asked, or 64 KiB
 when the file is read in order, as far as it is contiguous on disk.
 
 The file limit of 4,096 (`INODES_MAX`) is replaced by the volume's own,
-up to 1,048,576; free records are then found through a list, not a scan.
+up to 32,768 (D2); free records are then found through a list, not a scan.
 
 Alternatives:
 

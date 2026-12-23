@@ -77,6 +77,15 @@ fn disk_reads_what_it_wrote() {
         assert!(read == data[place], "blocks from {}", places[place]);
     }
 
+    // The start as it was, for the store of volumes that goes there.
+    READING.store(0, Ordering::Relaxed);
+    let zeros = Op::Write {
+        block: 0,
+        data: &[&[0; BLOCK]; RUN],
+    };
+    disk::submit(zeros, answered).expect("a write");
+    answers(1);
+
     let past = Op::Read {
         block: blocks,
         blocks: 1,

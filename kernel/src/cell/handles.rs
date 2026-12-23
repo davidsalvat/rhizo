@@ -315,6 +315,7 @@ impl Host {
 
     /// The host goes: what it lent with it.
     pub(super) fn lent_no_more(&self) {
+        abandon_volume_request();
         let me = &self.tree as *const TreeCell as usize;
         if TREE_AT
             .compare_exchange(me, 0, Ordering::AcqRel, Ordering::Relaxed)

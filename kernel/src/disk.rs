@@ -58,10 +58,6 @@ fn say(what: core::fmt::Arguments) {
 
 /// The size of the disk in blocks, `None` without one. The first call
 /// looks for it; one that finds no memory for its buffers looks again.
-#[cfg_attr(
-    not(feature = "ktest"),
-    allow(dead_code, reason = "used by in-kernel tests; volumes use it next")
-)]
 pub fn blocks() -> Option<u64> {
     DISK.with(|d| {
         if !d.searched {
@@ -84,10 +80,6 @@ pub fn blocks() -> Option<u64> {
 /// Starts `op` on the disk [`blocks`] found; `to` takes the answer, under
 /// the tag returned. The host's next poll must then be made due, so that
 /// it looks for the answer.
-#[cfg_attr(
-    not(feature = "ktest"),
-    allow(dead_code, reason = "used by in-kernel tests; volumes use it next")
-)]
 pub fn submit(op: Op<'_>, to: Receiver) -> Result<Tag, Refused> {
     DISK.with(|d| {
         let tag = d.device.as_mut().ok_or(Refused::Lost)?.submit(op)?;
@@ -97,19 +89,17 @@ pub fn submit(op: Op<'_>, to: Receiver) -> Result<Tag, Refused> {
     })
 }
 
-/// Hands over what the disk finished; returns whether requests are still
-/// in flight.
+/// Whether requests are in flight, and so [`poll`] has something to do.
 #[inline(always)]
-pub fn poll(now_ns: u64) -> bool {
-    IN_FLIGHT.load(Ordering::Relaxed) && poll_in_flight(now_ns)
+pub fn in_flight() -> bool {
+    IN_FLIGHT.load(Ordering::Relaxed)
 }
 
-#[cold]
-#[inline(never)]
-fn poll_in_flight(now_ns: u64) -> bool {
+/// Hands over what the disk finished.
+pub fn poll(now_ns: u64) {
     DISK.with(|d| {
         let Some(device) = &mut d.device else {
-            return false;
+            return;
         };
         hand_over(device, &mut d.sent);
         let late = |&(at, _): &(u64, Receiver)| now_ns.saturating_sub(at) >= REQUEST_NS;
@@ -118,10 +108,19 @@ fn poll_in_flight(now_ns: u64) -> bool {
             device.lose();
             hand_over(device, &mut d.sent);
         }
-        let in_flight = d.sent.iter().any(Option::is_some);
-        IN_FLIGHT.store(in_flight, Ordering::Relaxed);
-        in_flight
-    })
+        IN_FLIGHT.store(d.sent.iter().any(Option::is_some), Ordering::Relaxed);
+    });
+}
+
+/// Looks for the disk again at the next [`blocks`], after a test had it
+/// given up: its reset ends what it still did, and the buffers it had are
+/// never used again.
+#[cfg(feature = "ktest")]
+pub fn look_again() {
+    DISK.with(|d| {
+        assert!(d.sent.iter().all(Option::is_none), "requests in flight");
+        (d.searched, d.device) = (false, None);
+    });
 }
 
 fn hand_over(device: &mut Device, sent: &mut [Option<(u64, Receiver)>; REQUESTS]) {
