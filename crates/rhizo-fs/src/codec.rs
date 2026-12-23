@@ -788,6 +788,7 @@ impl Tables {
                 .then(|| Box::new(views)),
 
             places: Vec::new(),
+            place_bytes: 0,
             changes: 0,
         })
     }

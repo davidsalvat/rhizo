@@ -2155,6 +2155,53 @@ fn file_holes_are_metered() {
     assert_eq!(w.frames.kernel, named, "given back");
 }
 
+/// A cell that filled its memory with files lists their directory in one
+/// call, removes them all and has its memory back; a directory larger than
+/// the buffer needs memory for its place, and then gives every name.
+#[test]
+fn a_cell_with_no_memory_left_empties_a_directory() {
+    let mut w = World::new(Arch::Aarch64);
+    let d = name(&mut w, "/d");
+    assert_eq!(w.call(34 /* mkdirat */, &[AT_FDCWD, d, 0]).0, 0);
+    let dir = w.call(OPENAT, &[AT_FDCWD, d, 0]).0 as u64;
+    let empty = w.frames.kernel;
+    for i in 0..20 {
+        let path = name(&mut w, &format!("/d/{i:04}"));
+        let fd = w.call(OPENAT, &[AT_FDCWD, path, 0x42]).0;
+        assert_eq!(w.call(CLOSE, &[fd as u64]).0, 0);
+    }
+    let full = w.frames.kernel;
+    w.frames.kernel_limit = full;
+    let part = |w: &mut World, len| w.call(61 /* getdents64 */, &[dir, DATA, len]).0;
+    let names = |w: &World, len: i64| -> Vec<u8> {
+        let entries = w.peek(DATA, len as usize);
+        entries
+            .chunks(24)
+            .flat_map(|e| e[19..23].to_vec())
+            .collect()
+    };
+    // Too small a buffer: it would stop among the names.
+    assert_eq!(part(&mut w, 240), -ENOMEM);
+    w.frames.kernel_limit = full + rhizo_fs::PLACE_MAX;
+    let len = part(&mut w, 240);
+    let mut read = names(&w, len);
+    let len = part(&mut w, 480);
+    read.extend(names(&w, len));
+    let all: String = (0..20).map(|i| format!("{i:04}")).collect();
+    assert_eq!(read[8..], *all.as_bytes(), "none was lost");
+    assert_eq!(w.call(62 /* lseek */, &[dir, 0, 0]).0, 0);
+    w.frames.kernel_limit = full;
+    let len = part(&mut w, 1024);
+    assert_eq!(names(&w, len)[8..], *all.as_bytes(), "in one call");
+    for i in 0..20 {
+        let path = name(&mut w, &format!("/d/{i:04}"));
+        assert_eq!(w.call(35 /* unlinkat */, &[AT_FDCWD, path, 0]).0, 0);
+    }
+    assert_eq!(w.frames.kernel, empty, "its memory back");
+    w.frames.kernel_limit = empty;
+    assert_eq!(part(&mut w, 1024), 0, "the end");
+}
+
 /// A cell's place in a directory counts against its memory (spec
 /// `isolation`, "Bounded kernel memory per cell") until it is moved or
 /// closed; a part refused for memory is given whole once there is some.

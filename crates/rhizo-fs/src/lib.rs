@@ -478,6 +478,8 @@ pub struct Tables {
     /// gave: reading goes on after it, whatever was made or removed since.
     /// None once its offset is moved. Most cells have none.
     places: Vec<(u32, Box<[u8]>)>,
+    /// Bytes they take: [`PLACE_COST`] and the name each.
+    place_bytes: u64,
     /// Counts changes to pipes, event counters and `epoll` instances
     /// ([`Tables::changes`]).
     changes: u64,
@@ -507,6 +509,7 @@ impl Tables {
             used: 0,
             holes: 0,
             places: Vec::new(),
+            place_bytes: 0,
             names: 0,
             socket_descs: 0,
             pipes: 0,
@@ -628,9 +631,11 @@ impl Tables {
     /// Keeps `name` as the place of description `d`, or none.
     fn set_place(&mut self, d: u32, name: Option<Vec<u8>>) {
         if let Some(at) = self.places.iter().position(|p| p.0 == d) {
-            self.places.swap_remove(at);
+            let (_, old) = self.places.swap_remove(at);
+            self.place_bytes -= PLACE_COST + old.len() as u64;
         }
         if let Some(name) = name {
+            self.place_bytes += PLACE_COST + name.len() as u64;
             self.places.push((d, name.into_boxed_slice()));
         }
         if self.places.capacity() > 4 * self.places.len() {
@@ -657,9 +662,7 @@ impl Tables {
     /// with its parent's. The volumes of its live views it owns count too (design D11), and
     /// views of others' files do not.
     pub fn charged(&self) -> u64 {
-        let places = self.places.iter().map(|p| PLACE_COST + p.1.len() as u64);
-        let own =
-            self.used * BLOCK as u64 + self.holes * HOLE_COST + self.names + places.sum::<u64>();
+        let own = self.used * BLOCK as u64 + self.holes * HOLE_COST + self.names + self.place_bytes;
         match self.views {
             None => own,
             Some(_) => own + self.owned_volumes(),
@@ -1653,7 +1656,35 @@ impl Tables {
     /// order from the one after the last given, so one that stays is given
     /// once, whatever else is made or removed. Holds at most [`PLACE_MAX`]
     /// bytes more ([`charged`](Self::charged)).
-    pub fn read_dir(&mut self, fd: Fd, mut emit: impl FnMut(&DirEntry) -> bool) -> Result<usize> {
+    pub fn read_dir(&mut self, fd: Fd, emit: impl FnMut(&DirEntry) -> bool) -> Result<usize> {
+        Ok(self.read_dir_with(fd, true, emit)?.unwrap_or(0))
+    }
+
+    /// [`read_dir`](Self::read_dir) that holds nothing more, for a cell with
+    /// no memory left: `None`, moving nothing, if it would stop among the
+    /// names, with no place to go on from. At the end the offset is the
+    /// entries given, as if none had gone: a cell that removes what it read
+    /// then reads nothing more, and one that makes names may miss some or
+    /// read some again.
+    pub fn read_dir_to_end(
+        &mut self,
+        fd: Fd,
+        emit: impl FnMut(&DirEntry) -> bool,
+    ) -> Result<Option<usize>> {
+        self.read_dir_with(fd, false, emit)
+    }
+
+    fn read_dir_with(
+        &mut self,
+        fd: Fd,
+        keep: bool,
+        mut emit: impl FnMut(&DirEntry) -> bool,
+    ) -> Result<Option<usize>> {
+        let mut ended = true;
+        let mut emit = |e: &DirEntry| {
+            ended = emit(e);
+            ended
+        };
         let d = self.description(fd)?;
         let desc = self.desc(fd)?;
         let (start, place) = (desc.offset, self.place(d));
@@ -1665,11 +1696,16 @@ impl Tables {
             _ => return Err(Error::NotDir),
         };
         if taken > 0 {
-            self.desc_mut(fd)?.offset = start + taken as u64;
+            let offset = start + taken as u64;
             // `.` and `..` are no place among the names.
-            self.set_place(d, last.filter(|_| start + taken as u64 > 2));
+            let among = offset > 2;
+            if among && !keep && !ended {
+                return Ok(None);
+            }
+            self.desc_mut(fd)?.offset = offset;
+            self.set_place(d, last.filter(|_| among && keep));
         }
-        Ok(taken)
+        Ok(Some(taken))
     }
 
     /// The entries of directory `ino` after `place`, or from the entry

@@ -862,13 +862,21 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ser
         true
     };
     // Its place in the directory counts against the cell's memory (spec
-    // `isolation`): asked for first, so a refusal loses no name.
+    // `isolation`). A cell with none left, which may be about to remove its
+    // files, still reads what needs no place.
     let before = cx.held();
-    if !cx.store(PLACE_MAX) {
-        return -ENOMEM;
-    }
-    let read = cx.fs.read_dir(fd as u32, emit);
-    cx.settle(PLACE_MAX, before);
+    let read = if cx.store(PLACE_MAX) {
+        let read = cx.fs.read_dir(fd as u32, emit);
+        cx.settle(PLACE_MAX, before);
+        read
+    } else {
+        let read = cx.fs.read_dir_to_end(fd as u32, emit);
+        cx.settle(0, before);
+        match read.transpose() {
+            Some(read) => read,
+            None => return -ENOMEM,
+        }
+    };
     match read {
         Err(e) => err(e),
         Ok(0) if full => -EINVAL, // the next entry does not fit
