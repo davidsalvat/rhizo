@@ -970,6 +970,7 @@ impl Abi {
             // Advice changes nothing for files in memory.
             Some(Sys::Fadvise64) => match cx.fs.kind(a[0] as u32) {
                 Ok(rhizo_fs::Kind::Pipe | rhizo_fs::Kind::Socket) => -ESPIPE,
+                Ok(rhizo_fs::Kind::Handle) => -EBADF,
                 Ok(_) => 0,
                 Err(e) => -e.errno(),
             },
@@ -992,7 +993,10 @@ impl Abi {
             // succeeds and changes nothing.
             Some(Sys::Chmod) => files::fchmodat(cx, AT_FDCWD, a[0]),
             Some(Sys::Fchmodat) => files::fchmodat(cx, a[0], a[1]),
-            Some(Sys::Fchmod) => cx.fs.fstat(a[0] as u32).map_or_else(files::err, |_| 0),
+            Some(Sys::Fchmod) => match cx.fs.kind(a[0] as u32) {
+                Ok(rhizo_fs::Kind::Handle) => -EBADF,
+                kind => kind.map_or_else(files::err, |_| 0),
+            },
             Some(Sys::Sigaltstack) => {
                 signals::sigaltstack(cell, cx, self.arch == Arch::X86_64, a[0], a[1])
             }
@@ -1386,7 +1390,7 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
             return -EINVAL;
         }
         match (cx.fs.kind(fd as u32), cx.fs.status_flags(fd as u32)) {
-            (Err(_), _) => return -EBADF,
+            (Err(_) | Ok(rhizo_fs::Kind::Handle), _) => return -EBADF,
             (Ok(rhizo_fs::Kind::File), Ok(f)) if f & 3 != 1 => {}
             (Ok(rhizo_fs::Kind::File), _) => return -EACCES, // write-only
             _ => return -ENODEV,
