@@ -18,8 +18,9 @@ AMD. No switch and no system call SHALL write these registers.
 
 ### Requirement: Missing speculation protections reported
 The kernel SHALL say at start, in one line, which protections of this
-capability the CPU does not give it, and SHALL print nothing when none is
-missing.
+capability are not visible to it, and SHALL print nothing when none is
+missing. It SHALL NOT say that the CPU lacks them: a hypervisor may hide
+what the CPU has, and may use it for the guest.
 
 #### Scenario: A CPU that lacks one
 - **WHEN** the kernel starts on a CPU without a barrier for its predictors
@@ -72,18 +73,23 @@ one. It SHALL NOT issue it between cells of one domain.
 - **THEN** a barrier is issued on that CPU before it runs
 
 ### Requirement: CPU buffers cleared before a cell runs
-On x86_64 CPUs that leak their internal buffers, and whose microcode can
-clear them, the kernel SHALL clear them on every return to a cell. On other
-CPUs a return SHALL run no instruction for it.
+On x86_64 CPUs that leak their internal buffers, and that show their
+microcode can clear them, or where the host forces it, the kernel SHALL
+clear them on every return to a cell and before a CPU halts. Otherwise
+neither SHALL run an instruction for it.
+
+#### Scenario: Every return
+- **WHEN** the clearing is forced and a cell comes back from a system call, a fault, an interrupt and a switch, and starts for the first time, on 1 and on 4 CPUs
+- **THEN** each return counts one clearing
 
 #### Scenario: Same behavior both ways
 - **WHEN** cells make system calls, fault, fork and switch with the clearing forced on and then off
 - **THEN** they behave the same
 
 ### Requirement: Branch history cleared on entry
-On CPUs where a cell's branch history steers the kernel's predictions, and
-that have no mode bit against it, the kernel SHALL clear the history on
-every entry from a cell, before its first indirect branch. CPUs that need a
+On AArch64 CPUs where a cell's branch history steers the kernel's
+predictions, the kernel SHALL clear the history on every entry from a cell,
+before its first indirect branch. CPUs that need a
 firmware call for it SHALL be reported at start.
 
 #### Scenario: Same behavior both ways

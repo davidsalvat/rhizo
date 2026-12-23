@@ -331,6 +331,10 @@ impl Bench {
     }
 }
 
+/// The `selfcheck=` that runs on CPUs without SMAP and SMEP (change
+/// `null-local-table`): QEMU hides them.
+pub const NO_SMAP: &str = "no-smap";
+
 /// Options for one run.
 #[derive(Debug, Clone, Copy)]
 pub struct RunOptions {
@@ -368,8 +372,9 @@ pub struct RunOptions {
     /// the kernel would otherwise use a debug port.
     pub control: bool,
     /// A control kernel reaches the accelerator broker of this program,
-    /// `rhizo`, with its fake engine (`rhizo up --accelerator fake`).
-    pub broker: bool,
+    /// `rhizo`, with its fake engine (`rhizo up --accelerator fake`): the
+    /// file with the key of their link.
+    pub broker: Option<&'static Path>,
     /// A virtio socket device, for a control kernel's frames.
     pub vsock: Option<Vsock>,
 }
@@ -588,6 +593,8 @@ fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions, disk: Option<&Path>)
     };
     let cpu = if vmm == Vmm::QemuVirt && kvm {
         "host"
+    } else if opts.selfcheck == Some(NO_SMAP) {
+        "max,-smap,-smep"
     } else {
         "max"
     };
@@ -667,8 +674,8 @@ fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions, disk: Option<&Path>)
 fn servers(opts: &RunOptions) -> Servers {
     match (opts.control, opts.broker) {
         (false, _) => Servers::Tests,
-        (true, true) => Servers::Broker,
-        (true, false) => Servers::None,
+        (true, Some(key)) => Servers::Broker(key),
+        (true, None) => Servers::None,
     }
 }
 

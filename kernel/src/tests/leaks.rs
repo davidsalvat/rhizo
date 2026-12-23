@@ -14,6 +14,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(registers_a_cell_writes_do_not_reach_the_next),
     ktest_case!(a_copy_changing_its_thread_pointer_leaves_its_siblings),
     ktest_case!(registers_the_kernel_does_not_switch_trap),
+    #[cfg(target_arch = "x86_64")]
+    ktest_case!(a_cell_has_no_descriptor_table),
     ktest_case!(one_page_mapped_without_end_cannot_stop_the_kernel, 41),
     ktest_case!(hardware_entropy_works_where_present),
     ktest_case!(no_two_cells_draw_the_same_random_bytes),
@@ -308,6 +310,39 @@ fn registers_the_kernel_does_not_switch_trap() {
         .filter(|&k| ended(&host, ids[k]).0 != Ending::Fault)
         .collect();
     assert!(open.is_empty(), "registers {open:?} are open to a cell");
+}
+
+/// Hostile: cells write a segment descriptor in memory of their own, where
+/// the local descriptor table a CPU starts with is, and load it in FS or in
+/// GS: each ends, on every CPU.
+#[cfg(target_arch = "x86_64")]
+fn a_cell_has_no_descriptor_table() {
+    let mut host = Host::new();
+    let (mut seen, mut rounds) = (0, 0);
+    while seen != u32::MAX >> (32 - crate::smp::count()) {
+        rounds += 1;
+        assert!(rounds <= 100, "only CPUs {seen:#b} ran such a cell");
+        let ids: Vec<u32> = (0..4 * crate::smp::count())
+            .map(|i| {
+                let register: &[u8] = if i % 2 == 0 { b"fs" } else { b"gs" };
+                spawn(&mut host, "registers", &[b"table", register])
+            })
+            .collect();
+        host.run(|_| false);
+        for id in ids {
+            let (ending, out) = ended(&host, id);
+            assert_eq!(ending, Ending::Fault, "a cell loaded its own: {out}");
+            seen |= host.finished(id).expect("ended").cpus;
+        }
+    }
+}
+
+/// [`a_cell_has_no_descriptor_table`] on CPUs without SMAP and SMEP, as the
+/// `ktest-no-smap` step's are: SMAP alone would end those cells too.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn a_cell_has_no_descriptor_table_without_smap() {
+    assert_eq!(arch::user::user_guards_on(), 0, "this CPU has SMAP or SMEP");
+    a_cell_has_no_descriptor_table();
 }
 
 /// Finding S14 (spec `isolation`): a cell maps one page of a file of its

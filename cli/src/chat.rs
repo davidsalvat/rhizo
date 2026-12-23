@@ -265,7 +265,7 @@ fn python_module(client: &mut Client) -> Result<(), String> {
         } => Ok((id, watch)),
         other => Err(format!("unexpected reply {:?}", other.body)),
     })?;
-    crate::build::until(client, id, watch, None, "warm")
+    crate::build::until(client, id, watch, None, "warm", None)
         .and_then(|_| client.call(&Request::Freeze(id)))
         .and_then(|_| {
             client.call(&Request::LoadModule {
