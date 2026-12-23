@@ -477,7 +477,7 @@ impl Host {
             return Limits::ZERO; // not a cell (and 0 is no cell's identifier)
         }
         self.with_live(id, |live| Limits {
-            memory: live.frames.used() * FRAME_SIZE,
+            memory: live.frames.counted() * FRAME_SIZE,
             cpu_ns: live.cell.cpu_ns,
             sockets: live.fs.sockets_held(),
             cells: 0,

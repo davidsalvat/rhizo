@@ -13,6 +13,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(cascade_and_promote),
     ktest_case!(files_count_in_the_memory_limit),
     ktest_case!(a_reserved_root_keeps_its_memory),
+    ktest_case!(files_count_after_a_resume),
     ktest_case!(memory_lowered_while_suspended_holds),
     ktest_case!(memory_raised_while_suspended_holds),
     ktest_case!(sockets_limited_while_suspended_hold),
@@ -355,6 +356,78 @@ fn a_reserved_root_keeps_its_memory() {
     );
     drop(host);
     assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// Spec `cell-hierarchy`, "What a restored cell counts": a cell that filled
+/// its limit with pages and a file has no more room however often it is
+/// suspended and resumed, or loaded from its snapshot's bytes, whether its
+/// pages are back or not. What it unmaps or replaces before it is back
+/// makes room once.
+fn files_count_after_a_resume() {
+    let crc = crate::arch::mem::crc32c;
+    for (mode, load) in [
+        (Resume::Lazy, false),
+        (Resume::Eager, false),
+        (Resume::Lazy, true),
+        (Resume::Eager, true),
+    ] {
+        let mut host = Host::new();
+        let mut hog = spawn(&mut host, "hog", &[b"again"]);
+        assert!(host.set_quota(hog, quota(8)));
+        while host.output(hog) != Some(b"full\n") {
+            host.step();
+        }
+        let mut counts = [host.counted_frames(hog).expect("live"); 4];
+        for count in &mut counts[1..] {
+            let mut snapshot = host.suspend(hog).expect("suspended");
+            if load {
+                let bytes = snapshot.export(&DirectMap, crc);
+                host.drop_snapshot(&snapshot);
+                snapshot = Snapshot::from_bytes(bytes, arch::user::MACHINE, crc).expect("valid");
+            }
+            hog = host
+                .resume(snapshot, mode, true, false)
+                .unwrap_or_else(|_| panic!("not resumed"));
+            for _ in 0..4 {
+                host.step(); // some of its pages are back
+            }
+            *count = host.counted_frames(hog).expect("live");
+        }
+        // Its program's pages, shared until its first suspend, are its own
+        // from then on.
+        let [full, first, .., last] = counts;
+        assert!((full..=full + 64).contains(&first), "{counts:?}");
+        assert!(last.abs_diff(first) <= 2, "{counts:?}");
+        if mode == Resume::Lazy {
+            // Without a limit meanwhile: it gets one before a page is back.
+            assert!(host.set_quota(hog, Quota::DEFAULT));
+            let snapshot = host.suspend(hog).expect("suspended");
+            hog = host
+                .resume(snapshot, mode, true, false)
+                .unwrap_or_else(|_| panic!("not resumed"));
+            assert!(host.set_quota(hog, quota(8)));
+        }
+        assert!(host.write_file(hog, b"/go", b""));
+        while host.finished(hog).is_none()
+            && !host
+                .output(hog)
+                .is_some_and(|o| o.ends_with(b"exhausted\n"))
+        {
+            host.step();
+        }
+        let out = match host.finished(hog) {
+            Some(f) => &f.output[..],
+            None => host.output(hog).expect("still live"),
+        };
+        let out = alloc::string::String::from_utf8_lossy(out).into_owned();
+        let kib = |line: &str| line.strip_prefix("more ")?.parse::<u32>().ok();
+        let kib: Vec<u32> = out.lines().filter_map(kib).collect();
+        assert!(
+            matches!(kib[..], [0..=32, 1792..=2080]),
+            "{mode:?}, loaded: {load}: {out}"
+        );
+        assert!(host.counted_frames(hog) <= Some(8 * MIB / FRAME_SIZE));
+    }
 }
 
 /// Suspends `cell`, has the host change its limits, and resumes it.

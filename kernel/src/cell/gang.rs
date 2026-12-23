@@ -306,7 +306,7 @@ impl GangCell {
         if let Some(addr) = fault.missing_page() {
             if live.demand.lazy.as_mut().is_some_and(|l| {
                 let _p = cost::scope(Part::Fault);
-                l.page_in(&pt, &mut cell_frames(&live.frames), addr)
+                l.page_in(&pt, &live.frames, addr)
             }) {
                 if live.demand.lazy.as_ref().is_some_and(|l| l.left == 0) {
                     live.demand.lazy = None;

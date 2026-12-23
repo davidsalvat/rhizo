@@ -150,12 +150,30 @@ impl Lazy {
     }
 
     /// Restores the page containing `addr` if it is still pending.
-    pub(super) fn page_in(
-        &mut self,
-        pt: &PageTable<Format>,
-        frames: &mut impl Frames,
-        addr: u64,
-    ) -> bool {
+    #[inline]
+    pub(super) fn page_in(&mut self, pt: &PageTable<Format>, meter: &Meter, addr: u64) -> bool {
+        match meter.limit() < Quota::NONE.frames() {
+            false => self.restore(pt, &mut cell_frames(meter), addr),
+            true => self.restore_counted(pt, meter, addr),
+        }
+    }
+
+    /// [`page_in`](Self::page_in) for a cell with a memory limit, which
+    /// counts the page already.
+    #[cold]
+    #[inline(never)]
+    fn restore_counted(&mut self, pt: &PageTable<Format>, meter: &Meter, addr: u64) -> bool {
+        if meter.counted() == meter.used() {
+            meter.expect(self.needs()); // its limit came after its resume
+        }
+        let done = meter.restoring(|| self.restore(pt, &mut cell_frames(meter), addr));
+        if self.left == 0 {
+            meter.expect(0);
+        }
+        done
+    }
+
+    fn restore(&mut self, pt: &PageTable<Format>, frames: &mut impl Frames, addr: u64) -> bool {
         let Some(i) = self.snapshot.find(addr).filter(|&i| self.pending[i]) else {
             return false;
         };
@@ -181,6 +199,32 @@ impl Lazy {
         true
     }
 
+    /// Frames the pages still pending take as they are restored: theirs,
+    /// but for those others share, and their page tables.
+    pub(super) fn needs(&self) -> u64 {
+        let mut frames = 0;
+        let mut last = [u64::MAX; 3];
+        for i in (0..self.pending.len()).filter(|&i| self.pending[i]) {
+            let page = self.snapshot.page(i);
+            let shared = match page.data {
+                Data::Frame(phys) => KernelFrames.is_shared(phys, page.size),
+                Data::Bytes(_) => false,
+            };
+            if !shared {
+                frames += page.size.bytes() / FRAME_SIZE;
+            }
+            // A table of each level but the root, which is there; a 2 MiB
+            // page needs none of the last.
+            let first = usize::from(page.size != PageSize::Small);
+            for (last, shift) in last.iter_mut().zip([21, 30, 39]).skip(first) {
+                let table = page.virt >> shift;
+                frames += u64::from(*last != table);
+                *last = table;
+            }
+        }
+        frames
+    }
+
     /// Bytes of the pages still pending that need frames of their own (not
     /// those it shares).
     pub(super) fn pending_bytes(&self) -> u64 {
@@ -192,7 +236,16 @@ impl Lazy {
             .sum()
     }
 
-    /// Drops pending pages inside `addr..addr + len` (the cell unmapped them).
+    /// Drops pending pages inside `addr..addr + len` (the cell unmapped
+    /// them), which `meter` counts no longer.
+    pub(super) fn unmapped(&mut self, meter: &Meter, addr: u64, len: u64) {
+        self.discard(addr, len);
+        if meter.limit() < Quota::NONE.frames() {
+            meter.expect(self.needs());
+        }
+    }
+
+    /// Drops pending pages inside `addr..addr + len`.
     pub(super) fn discard(&mut self, addr: u64, len: u64) {
         for i in 0..self.pending.len() {
             let page = self.snapshot.page(i);
@@ -203,20 +256,16 @@ impl Lazy {
         }
     }
 
-    /// Restores every page still pending, counting them in `meter` (beyond
-    /// the quota if need be: they were the cell's already); returns whether
-    /// none is left. Short of frames, those it could not restore stay
-    /// pending: dropped, they would read as zeros.
+    /// Restores every page still pending; returns whether none is left.
+    /// Short of frames, those it could not restore stay pending: dropped,
+    /// they would read as zeros.
     pub(super) fn finish(&mut self, pt: &PageTable<Format>, meter: &Meter) -> bool {
-        let limit = meter.limit();
-        meter.set_limit(u64::MAX);
         for i in 0..self.pending.len() {
             if self.pending[i] {
                 let virt = self.snapshot.page(i).virt;
-                self.page_in(pt, &mut cell_frames(meter), virt);
+                self.page_in(pt, meter, virt);
             }
         }
-        meter.set_limit(limit);
         self.left == 0
     }
 }
