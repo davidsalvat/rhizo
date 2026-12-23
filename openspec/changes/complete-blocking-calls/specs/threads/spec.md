@@ -3,16 +3,18 @@
 ### Requirement: Futex requeue
 The kernel SHALL implement `FUTEX_REQUEUE` and `FUTEX_CMP_REQUEUE`, with or
 without `FUTEX_PRIVATE_FLAG`: they SHALL wake up to the first count of
-waiters on the first word, move up to the second count of the remaining ones
-to the second word, where only a wake on that word or their timeout ends
-their wait, and return how many they woke and moved together. A count of 0
-SHALL wake or move none; a negative count or a misaligned address SHALL
-return `-EINVAL`. `FUTEX_CMP_REQUEUE` SHALL return `-EAGAIN`, changing
-nothing, when the first word does not hold the expected value.
+waiters on the first word, move up to the second count of the others to the
+second word, and return how many they woke and moved together. A moved waiter
+SHALL wait on the second word until a wake there or its own timeout.
 
 #### Scenario: Wake one and move the rest
 - **WHEN** four threads wait on one word and `FUTEX_REQUEUE` wakes one and moves up to 100 to a second word
 - **THEN** it returns 4, one thread runs, and a wake of all on the second word returns 3
+
+### Requirement: Refused requeues
+A requeue with a negative count or a misaligned address SHALL return
+`-EINVAL`. `FUTEX_CMP_REQUEUE` SHALL return `-EAGAIN` when the first word
+does not hold the expected value. A refused requeue SHALL change nothing.
 
 #### Scenario: Word changed
 - **WHEN** `FUTEX_CMP_REQUEUE` expects a value the first word does not hold
