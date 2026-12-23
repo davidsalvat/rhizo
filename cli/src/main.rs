@@ -132,7 +132,7 @@ fn main() -> ExitCode {
                     .into_iter()
                     .map(accel_engine)
                     .collect::<Result<_, _>>()?;
-                accel::serve(&serve.listen, engines)
+                accel::serve(&serve.listen, accel::key::read(&serve.key_file)?, engines)
             }
             Command::Run(run) if run.template == "python-agent" => {
                 agent::run(&mut Client::connect(&dir)?, &run)
@@ -444,6 +444,10 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
     };
     std::fs::copy(&kernel, dir.kernel())
         .map_err(|e| format!("cannot copy {}: {e}", kernel.display()))?;
+    let key = match up.accelerator {
+        Some(_) => Some(accel::key::create(&dir.broker_key())?),
+        None => None,
+    };
     let log = std::fs::File::create(dir.log())
         .map_err(|e| format!("cannot create {}: {e}", dir.log().display()))?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
@@ -483,8 +487,8 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(10));
     };
     let reply = Client::connect(dir)?.list(&Request::List)?;
-    if up.accelerator.is_some()
-        && let Err(e) = register_fake(dir)
+    if let Some(key) = key
+        && let Err(e) = register_fake(dir, key)
     {
         screen::fail(&e);
     }
@@ -556,7 +560,7 @@ fn accel_engine(engine: args::Engine) -> Result<Box<dyn accel::Engine>, String> 
 /// (`up --accelerator fake`): its one model, the device memory the broker
 /// starts with, as much of cells' memory for its sessions' KV in
 /// snapshots, all of its time and 64 sessions.
-fn register_fake(dir: &Dir) -> Result<(), String> {
+fn register_fake(dir: &Dir, key: rhizo_accel::greet::Key) -> Result<(), String> {
     let request = Request::Accel {
         name: b"fake".to_vec(),
         models: vec![accel::fake_model()],
@@ -566,6 +570,7 @@ fn register_fake(dir: &Dir) -> Result<(), String> {
             time: 1000,
             sessions: 64,
         },
+        key: rhizo_control::AccelKey(key.0),
     };
     let reply = Client::connect(dir)?
         .call(&request)

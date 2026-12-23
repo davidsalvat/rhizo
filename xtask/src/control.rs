@@ -353,7 +353,7 @@ pub fn run_options(accel: Accel, cpus: u32, memory_mib: u32) -> RunOptions {
         shard: None,
         selfcheck: None,
         control: true,
-        broker: false,
+        broker: None,
         vsock: None,
     }
 }
@@ -1850,13 +1850,38 @@ fn vsock_required(vmm: Vmm, accel: Accel) -> bool {
     std::env::var_os("CI").is_some() && (vmm.requires_kvm() || accel.uses_kvm())
 }
 
-/// The `control` test step (spec `control-plane`): boots `kernel` with
-/// `rhizo up` on `vmm` and drives it with `rhizo` as a user would: a
-/// program run to its end, an idle cell suspended, resumed, forked, killed
-/// and listed, a small cell tree placed, moved, narrowed, suspended,
-/// resumed, reached through a scoped socket and killed as one, and the
-/// CPython agent against the host's fake model, its transcript checked.
-/// First, connections to its vsock without the secret are refused.
+/// The key of the broker's link (spec `control-plane`, "The broker's key"):
+/// in a file of mode 0600, and in no other file of the state directory, no
+/// command line and no environment of a process that can be read.
+fn broker_key(must: &dyn Fn(bool, &str, &str) -> Result, state: &Path) -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let path = state.join("broker.key");
+    let key = std::fs::read(&path).unwrap_or_default();
+    let mode = std::fs::metadata(&path).map_or(0, |m| m.permissions().mode() & 0o777);
+    must(
+        key.len() == 65 && mode == 0o600,
+        "`rhizo up --accelerator` makes the broker's key, its user's alone",
+        "a `broker.key` of 65 bytes and mode 0600",
+    )?;
+    let files = |dir: &Path| -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.map(|e| e.path()).collect()
+    };
+    let processes = files(Path::new("/proc"))
+        .into_iter()
+        .flat_map(|p| [p.join("cmdline"), p.join("environ")]);
+    let shown = files(state)
+        .into_iter()
+        .filter(|p| *p != path && p.is_file())
+        .chain(processes)
+        .find(|p| std::fs::read(p).is_ok_and(|b| b.windows(64).any(|w| *w == key[..64])));
+    must(
+        shown.is_none(),
+        "the broker's key is in its file only",
+        &format!("no copy of it, found one in {shown:?}"),
+    )
+}
+
 /// Accelerators through `rhizo` (spec `control-plane`, "Listing devices",
 /// and spec `accelerators`, "A granted model session"; task 1.5 of
 /// `add-accelerators`), on the fake engine `rhizo up --accelerator fake`
@@ -2710,6 +2735,13 @@ fn modules_part(p: &ModulesPart) -> Result {
     Ok(())
 }
 
+/// The `control` test step (spec `control-plane`): boots `kernel` with
+/// `rhizo up` on `vmm` and drives it with `rhizo` as a user would: a
+/// program run to its end, an idle cell suspended, resumed, forked, killed
+/// and listed, a small cell tree placed, moved, narrowed, suspended,
+/// resumed, reached through a scoped socket and killed as one, and the
+/// CPython agent against the host's fake model, its transcript checked.
+/// First, connections to its vsock without the secret are refused.
 pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &str) -> Result {
     strangers_are_refused(vmm, accel, kernel, reproduce)?;
     output_stays_in_its_frames(vmm, accel, kernel, reproduce)?;
@@ -3795,6 +3827,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo audit tail` shows the revocations",
             &format!("a `revoked` line with `grant {spare}`"),
         )?;
+        broker_key(&must, &state)?;
         accelerators(&ok, &must, vmm)?;
         // A loaded cell holds no handle until the host binds its labels
         // (spec `snapshots`): saved holding `server`, it is loaded without
