@@ -282,6 +282,29 @@ host an EPT fault and a zeroed page (a 4 KiB one on Firecracker).
   is not enough. It waits apart because the idle loop is in
   `kernel/src/cell/sched.rs`, held by another change.
 
+**Short of frames during a report.** The blocks under report are out
+of the allocator for as long as the device takes to use them. Another
+CPU that finds frames short meanwhile was refused at first. A forked
+cell's first write to a shared page (`exec_module` in CI, job
+158517197372) was then killed with a page fault: a limited child made
+just before had grown what is set aside past the room the report left
+(`ROOM`, 4 MiB). Fix:
+- `memory::OUT` counts the frames out with the device. It changes under
+  the frames lock, in the same step as the blocks leave or come back,
+  and when a report gives up on the device (those blocks never return).
+- A check that refuses a single frame or room (`alloc_for_cell`,
+  `alloc_set_aside`, `alloc_kept`, `cells_may_take`) reads `OUT` under
+  the same lock. If any frames were out, it waits outside the lock
+  until they are back, then checks once more. The wait is bounded by
+  the report's own `WAIT_NS` (1 s) or 2^28 looks, and refuses as before
+  when that runs out. A 2 MiB request is refused at once: its caller
+  falls back to 4 KiB pages.
+- The wait ends: the reporting CPU holds no lock a waiter holds, and
+  allocates nothing until the blocks are back. A CPU never waits for
+  its own report.
+- Cost: the check is on the refusal path only, so allocations that fit
+  read nothing more.
+
 **Placement (hardware boundary).**
 - `rhizo-virtio`: the device, with its feature negotiation and its
   queue. It goes through `rhizo-hal` registers and memory, as the

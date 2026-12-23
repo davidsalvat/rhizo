@@ -22,6 +22,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(parked_cells_give_their_memory_back),
     ktest_case!(freed_blocks_are_reported_once),
     ktest_case!(a_reported_block_is_allocated_again),
+    ktest_case!(allocations_wait_for_a_report),
     ktest_case!(pressure_parks_waiting_cells_before_refusing),
 ];
 
@@ -586,6 +587,61 @@ fn a_reported_block_is_allocated_again() {
     ballast_runs(b"8");
     let again = crate::balloon::report();
     assert!(again >= 4, "{again} blocks reportable again");
+}
+
+/// Spec `physical-memory`, "Frames under report count as coming back":
+/// blocks out with the device are memory coming back, not memory gone.
+/// With another CPU holding blocks out as a report does, and what is set
+/// aside for reserved domains grown meanwhile past what is free (a child
+/// with a memory limit made then), an allocation for a cell, one of what
+/// a limit set aside, one for the page cache and a check of room all wait
+/// for the report and succeed. With one CPU nobody else sees a report.
+fn allocations_wait_for_a_report() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static HELD: AtomicU64 = AtomicU64::new(0);
+    fn hold(_: u64) -> u64 {
+        crate::balloon::hold_as_reported(50_000_000, |n| HELD.store(n, Ordering::Release));
+        0
+    }
+    if crate::smp::count() == 1 {
+        return;
+    }
+    // What one report of 64 MiB of blocks takes, rounds of 32 at most:
+    // the longest a waiter can wait while the device answers.
+    crate::balloon::report();
+    ballast_runs(b"64");
+    let start = crate::cell::now_ns();
+    let blocks = crate::balloon::report();
+    let us = (crate::cell::now_ns() - start) / 1000;
+    let line = alloc::format!("{blocks} blocks reported in {us} us\n");
+    arch::console::BootConsole.write_bytes(line.as_bytes());
+    ballast_runs(b"64"); // free blocks to hold
+    HELD.store(u64::MAX, Ordering::Relaxed);
+    crate::smp::post(1, hold, 0);
+    while HELD.load(Ordering::Acquire) == u64::MAX {
+        core::hint::spin_loop();
+    }
+    let held = HELD.load(Ordering::Relaxed);
+    // Everything free set aside, and half of what is out: short of frames
+    // until the blocks are back, even for what is set aside.
+    let free = memory::with_frames(|f| f.free_frames() as u64).unwrap_or(0);
+    let grown = free.saturating_sub(memory::RESERVE.frames()) + held / 2;
+    memory::RESERVE.hold(grown);
+    let room = memory::cells_may_take(0);
+    let frame = memory::alloc_for_cell(1);
+    let aside = memory::alloc_set_aside(1);
+    let kept = memory::alloc_kept();
+    crate::smp::join(1);
+    memory::RESERVE.release(grown);
+    for f in [frame, aside, kept].into_iter().flatten() {
+        memory::with_frames(|a| a.free(f));
+    }
+    // Half of them cover the kernel's own reserve (8 MiB at most).
+    assert!(held > 2 * (8 << 20) / 4096, "{held} frames out");
+    assert!(room, "room once the report is back");
+    assert!(frame.is_some(), "a cell's frame once the report is back");
+    assert!(aside.is_some(), "a frame set aside once the report is back");
+    assert!(kept.is_some(), "a page cache frame once the report is back");
 }
 
 /// Spec `snapshots`, "Parking under memory pressure": with memory held down

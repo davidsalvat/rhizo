@@ -34,7 +34,7 @@ const THRESHOLD: usize = (16 << 20) / rhizo_mm::FRAME_SIZE as usize;
 const ROOM: u64 = (4 << 20) / rhizo_mm::FRAME_SIZE;
 
 /// How long a report waits for the device before it is given up on.
-const WAIT_NS: u64 = 1_000_000_000;
+pub(crate) const WAIT_NS: u64 = 1_000_000_000;
 
 /// When a report stops waiting: [`WAIT_NS`] after it starts by the clock,
 /// or after 2^28 looks at the device if the clock's frequency is unknown.
@@ -104,15 +104,7 @@ fn reports(aged: bool) -> usize {
     let mut total = 0;
     let mut blocks = [0u64; REPORT_MAX];
     loop {
-        let n = memory::with_frames(|f| {
-            let spare = (f.free_frames() as u64).saturating_sub(memory::kept_frames(f) + ROOM);
-            let room = (spare / BLOCK_FRAMES as u64).min(REPORT_MAX as u64) as usize;
-            match aged {
-                true => f.take_aged(&mut blocks[..room]),
-                false => f.take_reportable(&mut blocks[..room]),
-            }
-        })
-        .unwrap_or(0);
+        let n = take_out(aged, &mut blocks);
         if n == 0 {
             break;
         }
@@ -124,16 +116,14 @@ fn reports(aged: bool) -> usize {
             // The device may still discard them: they stay out of the
             // allocator, and nothing more is reported.
             PRESENT.store(false, Ordering::Release);
+            // Never back: nobody waits for them.
+            memory::with_frames(|_| memory::OUT.fetch_sub(frames(n), Ordering::Release));
             say(format_args!(
                 "no answer in {WAIT_NS} ns: {n} blocks kept out, reporting stops"
             ));
             break;
         }
-        memory::with_frames(|f| {
-            for &at in &blocks[..n] {
-                f.return_reported(at);
-            }
-        });
+        give_back(&blocks[..n]);
         total += n;
     }
     if aged {
@@ -141,6 +131,62 @@ fn reports(aged: bool) -> usize {
     }
     REPORTING.store(false, Ordering::Release);
     total
+}
+
+/// Takes free blocks out of the allocator for a report, those free over a
+/// whole period only if `aged`, leaving it [`ROOM`] beyond what it keeps;
+/// returns how many. They count in [`memory::OUT`] from the same step:
+/// whoever finds the allocator short meanwhile waits for them.
+fn take_out(aged: bool, blocks: &mut [u64; REPORT_MAX]) -> usize {
+    memory::with_frames(|f| {
+        let spare = (f.free_frames() as u64).saturating_sub(memory::kept_frames(f) + ROOM);
+        let room = (spare / BLOCK_FRAMES as u64).min(REPORT_MAX as u64) as usize;
+        let n = match aged {
+            true => f.take_aged(&mut blocks[..room]),
+            false => f.take_reportable(&mut blocks[..room]),
+        };
+        memory::OUT.fetch_add(frames(n), Ordering::Release);
+        n
+    })
+    .unwrap_or(0)
+}
+
+/// Gives blocks the device has read back to the allocator, out of
+/// [`memory::OUT`] in the same step.
+fn give_back(blocks: &[u64]) {
+    memory::with_frames(|f| {
+        for &at in blocks {
+            f.return_reported(at);
+        }
+        memory::OUT.fetch_sub(frames(blocks.len()), Ordering::Release);
+    });
+}
+
+/// The frames of `n` blocks.
+fn frames(n: usize) -> u64 {
+    (n * BLOCK_FRAMES) as u64
+}
+
+/// Holds the free blocks a report would take out of the allocator, as it
+/// does, then tells `held` how many frames; gives them back `hold_ns`
+/// later.
+#[cfg(feature = "ktest")]
+pub fn hold_as_reported(hold_ns: u64, held: impl FnOnce(u64)) {
+    let mut out = alloc::vec::Vec::with_capacity(16 * REPORT_MAX);
+    let mut blocks = [0u64; REPORT_MAX];
+    loop {
+        let n = take_out(false, &mut blocks);
+        out.extend_from_slice(&blocks[..n]);
+        if n < REPORT_MAX {
+            break;
+        }
+    }
+    held(frames(out.len()));
+    let t0 = crate::cell::now_ns();
+    while crate::cell::now_ns() - t0 < hold_ns {
+        core::hint::spin_loop();
+    }
+    give_back(&out);
 }
 
 /// The first balloon device among the virtio-mmio transports the platform
