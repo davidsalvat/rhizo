@@ -16,9 +16,10 @@ use super::*;
 use alloc::vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use rhizo_hal::NetLink;
-use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet};
+use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult};
+use smoltcp::iface::{SocketHandle, SocketSet, SocketStorage};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::{dhcpv4, tcp, udp};
+use smoltcp::socket::{AnySocket, dhcpv4, tcp, udp};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
 
@@ -27,6 +28,9 @@ pub(crate) const TCP_BUF: usize = 64 << 10;
 /// Datagrams and bytes a UDP socket buffers to and from the wire.
 const UDP_PACKETS: usize = 16;
 const UDP_BYTES: usize = 64 << 10;
+/// Kernel memory a socket on the card takes: its buffers both ways.
+const CARD_BYTES: u64 = 2 * (UDP_BYTES + UDP_PACKETS * size_of::<udp::PacketMetadata>()) as u64;
+const _: () = assert!(TCP_BUF <= UDP_BYTES && CARD_BYTES <= SOCKET_BYTES);
 /// A connection that gets no answer gives up after this long (by default):
 /// while it connects, or while bytes it sent wait for their
 /// acknowledgment. An open connection with nothing to acknowledge waits for
@@ -46,6 +50,14 @@ pub(crate) const CLOSING_SHORT: usize = 16;
 /// Most connections still closing that go at once then, 8 MiB: the sockets'
 /// lock is let go before more do.
 pub(crate) const TRIMMED: usize = 64;
+/// Sockets the card's table grows by doubling to; the next growth is to
+/// [`PLACES_MAX`], the last. `smoltcp` looks for a free place from the
+/// first for each socket moved to a larger table, so moving `n` looks at
+/// `n * n / 2`, with the sockets' lock held.
+const PLACES_DOUBLED: usize = 128;
+/// Most sockets on the card: the cells', the connections of ended cells,
+/// DHCP's.
+const PLACES_MAX: usize = SOCKETS_MAX + ORPHANS_MAX + 1;
 /// Domains told apart when closing connections give way.
 const DOMAINS_SEEN: usize = 256;
 /// Whether more than [`CLOSING_SHORT`] connections are closing, for whoever
@@ -74,6 +86,8 @@ pub enum WireConfig {
 pub(crate) struct Wire {
     iface: Interface,
     sockets: SocketSet<'static>,
+    /// Sockets `sockets` holds without taking memory for one more.
+    places: usize,
     dhcp: Option<SocketHandle>,
     addr: Option<[u8; 4]>,
     /// The host as the guest sees it: the gateway and the name servers
@@ -190,6 +204,14 @@ impl Device for Phy<'_> {
     }
 }
 
+/// `n` times `value`, if there is memory for them.
+fn filled<T: Clone>(value: T, n: usize) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| Error::NoMemory)?;
+    v.resize(n, value);
+    Ok(v)
+}
+
 fn instant(now_ns: u64) -> Instant {
     Instant::from_micros((now_ns / 1000) as i64)
 }
@@ -302,6 +324,37 @@ impl Wire {
         MANY_CLOSING.store(self.closing.len() > CLOSING_SHORT, Ordering::Relaxed);
     }
 
+    /// How many sockets `sockets` should have places for before one more is
+    /// added, if it has no place left.
+    fn more_places(&self) -> Option<usize> {
+        let n = self.sockets.iter().count();
+        (n >= self.places).then_some(match n {
+            0..PLACES_DOUBLED => (2 * n).max(8),
+            _ => PLACES_MAX.max(n + 1),
+        })
+    }
+
+    /// Adds `socket`: its place is made here, since `smoltcp` would make it
+    /// with memory it cannot be refused.
+    fn add(&mut self, socket: impl AnySocket<'static>) -> Result<SocketHandle> {
+        if let Some(places) = self.more_places() {
+            let mut storage: Vec<SocketStorage<'static>> = Vec::new();
+            let made = storage.try_reserve_exact(places);
+            made.map_err(|_| Error::NoMemory)?;
+            let mut sockets = SocketSet::new(storage);
+            // All its places are taken, so each socket keeps its handle.
+            let mut taken = Vec::new();
+            let made = taken.try_reserve_exact(self.places);
+            made.map_err(|_| Error::NoMemory)?;
+            taken.extend(self.sockets.iter().map(|(h, _)| h));
+            for h in taken {
+                sockets.add(self.sockets.remove(h));
+            }
+            (self.sockets, self.places) = (sockets, places);
+        }
+        Ok(self.sockets.add(socket))
+    }
+
     fn set_address(&mut self, cidr: Option<([u8; 4], u8)>, gateway: Option<[u8; 4]>) {
         self.iface.update_ip_addrs(|addrs| {
             addrs.clear();
@@ -335,6 +388,7 @@ impl Net {
             addr: None,
             gateway: None,
             dns: [None; 3],
+            places: 0,
             closing: Vec::new(),
             timeout: TIMEOUT,
         };
@@ -532,8 +586,8 @@ impl Net {
         let room = wire.closing.try_reserve(open + 1);
         room.map_err(|_| Error::NoMemory)?;
         let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0u8; TCP_BUF]),
-            tcp::SocketBuffer::new(vec![0u8; TCP_BUF]),
+            tcp::SocketBuffer::new(filled(0u8, TCP_BUF)?),
+            tcp::SocketBuffer::new(filled(0u8, TCP_BUF)?),
         );
         socket.set_timeout(Some(wire.timeout));
         let opts = self.sockets[h as usize]
@@ -547,7 +601,7 @@ impl Net {
         {
             return Err(Error::Invalid);
         }
-        let handle = wire.sockets.add(socket);
+        let handle = wire.add(socket)?;
         let s = self.get_mut(h)?;
         s.local = Some(Addr::Inet {
             ip: mine,
@@ -564,6 +618,26 @@ impl Net {
         s.refused = false;
         self.touch(h);
         Err(Error::InProgress)
+    }
+
+    /// The kernel memory the card would take for `h` to connect or send to
+    /// `to` (where it is connected if none): 0 if it has it already or stays
+    /// on loopback.
+    pub fn card_bytes(&self, h: Handle, to: Option<&Addr>) -> u64 {
+        let (Ok(s), Some(wire)) = (self.get(h), self.wire.as_ref()) else {
+            return 0;
+        };
+        let made = match s.ty {
+            Type::Dgram => s.udp.is_some(),
+            _ => !matches!(s.state, State::Open),
+        };
+        match to.or(s.remote.as_ref()) {
+            Some(&Addr::Inet { ip, .. }) if !made && ip != ANY && !is_loopback(ip) => {
+                let places = wire.more_places().unwrap_or(0);
+                CARD_BYTES + (places * size_of::<SocketStorage<'_>>()) as u64
+            }
+            _ => 0,
+        }
     }
 
     /// Where TCP connection `handle` stands.
@@ -757,15 +831,13 @@ impl Net {
         }
         let port = self.card_port()?;
         let wire = self.wire.as_mut().ok_or(Error::NetUnreach)?;
-        let buffer = || {
-            udp::PacketBuffer::new(
-                vec![udp::PacketMetadata::EMPTY; UDP_PACKETS],
-                vec![0u8; UDP_BYTES],
-            )
+        let buffer = || -> Result<_> {
+            let packets = filled(udp::PacketMetadata::EMPTY, UDP_PACKETS)?;
+            Ok(udp::PacketBuffer::new(packets, filled(0u8, UDP_BYTES)?))
         };
-        let mut socket = udp::Socket::new(buffer(), buffer());
+        let mut socket = udp::Socket::new(buffer()?, buffer()?);
         socket.bind(port).map_err(|_| Error::AddrInUse)?;
-        let handle = wire.sockets.add(socket);
+        let handle = wire.add(socket)?;
         let s = self.get_mut(h)?;
         s.udp = Some(handle);
         s.card = port;
