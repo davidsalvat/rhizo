@@ -810,6 +810,18 @@ impl Abi {
         signals::fire_timer(cell, cx, self.arch);
     }
 
+    /// Wakes the threads of `cell`, just restored from a snapshot, that a
+    /// signal pending in it interrupts (change `add-signals`, design D11).
+    pub fn wake<F, M, T, A, S>(&self, cell: &mut Cell, cx: &mut Context<'_, F, M, T, A, S>)
+    where
+        F: EntryFormat,
+        M: PhysicalMemory,
+        A: Frames,
+        S: Services,
+    {
+        signals::wake_waiters(cell, cx, self.arch);
+    }
+
     /// A fault of `cell`'s current thread that the kernel does not resolve
     /// raised `sig` with `info` (`esr`: the AArch64 syndrome; change
     /// `add-signals`, design D7): its handler is entered, or the cell ends.

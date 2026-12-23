@@ -433,8 +433,8 @@ impl Host {
     /// exported snapshot with its place under the member that is its
     /// parent, and the channels both of whose ends members hold kept whole
     /// with their messages (design D13, subtree snapshots). The snapshots
-    /// stay as they were. `None` if a member's parent is no member (the
-    /// root's excepted).
+    /// stay as they were, the signals held for them now in them. `None` if a
+    /// member's parent is no member (the root's excepted).
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
@@ -448,6 +448,9 @@ impl Host {
                 0 => None,
                 _ => Some(ids.iter().position(|&p| p == parent)? as u32),
             });
+        }
+        for (id, snapshot) in members.iter_mut() {
+            self.record_signals(snapshot, *id);
         }
         let mut handles: Vec<Handles> = members.iter().map(|m| m.1.handles()).collect();
         self.with_handles(|net, _, grants| {

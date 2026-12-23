@@ -48,13 +48,6 @@ impl Host {
         // a lazy resume need frames first: refuse what would not fit
         // (design D2 of `add-memory-accounting`); the cell keeps running.
         let (mut live, wake) = self.take_cell(id)?;
-        // A cell handle's descriptor opened with `O_PATH` has no record yet
-        // (task 4.1 of `add-signals`): refused,
-        // never dropped; the cell keeps running.
-        if live.fs.holds_handle_fds() {
-            self.requeue(live, wake);
-            return None;
-        }
         // Its writable pages are its own: their frames pass to the snapshot
         // (design D2 of `incremental-suspend`), but for its wipe ranges'.
         // Any other page may be copied.
@@ -272,6 +265,9 @@ impl Host {
         let Ok(profile) = cpu::kept(&snapshot, back) else {
             return Err(snapshot);
         };
+        if snapshot.has_signals() && !cells_may_take(snapshot.signals_room()) {
+            return Err(snapshot);
+        }
         if mode == Resume::Eager {
             let bytes = (0..snapshot.pages())
                 .map(|i| snapshot.page(i))
@@ -381,6 +377,9 @@ impl Host {
         live.demand.lazy = (lazy.left > 0).then_some(lazy);
         live.demand.wx = wx;
         live.deadlines = deadlines;
+        if live.cell.signals.is_some() {
+            signals::restored(&mut live);
+        }
         Ok(live)
     }
 
@@ -533,6 +532,9 @@ impl Host {
             ..cell
         };
         let mut live = self.new_live(cell, capture, echo, fork_files(fs, id), 1); // its root
+        if live.cell.signals.is_some() {
+            signals::copied(&mut live);
+        }
         live.shares = true;
         let wiped = !wx.wiped().is_empty();
         live.demand.wx = wx;
@@ -607,9 +609,10 @@ impl Host {
             }
             false => rhizo_snapshot::Handles::default(),
         };
-        let (cell, fs, wx) = self.templates.iter().find(|(c, ..)| c.id == id)?;
-        if fs.holds_handle_fds() {
-            return None; // as `suspend` refuses it
+        let (cell, fs, wx) = self.templates.iter_mut().find(|(c, ..)| c.id == id)?;
+        // What it is loaded into is a copy, as its forks are.
+        if let Some(s) = cell.signals.as_deref_mut() {
+            s.keep_for_copy();
         }
         let mut bytes = 0;
         PageTable::<Format>::from_root(cell.root)
@@ -635,8 +638,9 @@ impl Host {
                 false,
             )
         });
+        let profile = cell.cpu;
         self.record_tree(&mut snapshot, id);
-        cpu::record(&mut snapshot, cell.cpu);
+        cpu::record(&mut snapshot, profile);
         close_parked(&snapshot);
         Some(snapshot)
     }

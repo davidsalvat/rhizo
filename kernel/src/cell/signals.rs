@@ -245,18 +245,15 @@ impl Host {
         }
     }
 
-    /// Whether live cell or template `id` holds a cell handle's descriptor
-    /// opened with `O_PATH`, which no snapshot records before format
-    /// version 20: [`suspend`](Self::suspend) and
-    /// [`template_snapshot`](Self::template_snapshot) refuse it.
+    /// Moves the signals held for suspended cell `id` into its `snapshot`,
+    /// so that a save holds them (design D11): its resume finds them there.
     #[cfg_attr(
         not(any(feature = "control", feature = "ktest")),
         allow(dead_code, reason = "used by the control kernel and in-kernel tests")
     )]
-    pub fn holds_handle_fds(&mut self, id: u32) -> bool {
-        match self.templates.iter().find(|(c, ..)| c.id == id) {
-            Some((_, fs, _)) => fs.holds_handle_fds(),
-            None => self.with_live(id, |l| l.fs.holds_handle_fds()) == Some(true),
+    pub fn record_signals(&mut self, snapshot: &mut Snapshot, id: u32) {
+        if !self.held_signals.is_empty() {
+            snapshot.post_signals(&self.held_signals.take(id));
         }
     }
 
@@ -266,6 +263,41 @@ impl Host {
             self.held_signals.take(id);
         }
     }
+}
+
+/// `live`, just made of another cell and in no scheduler, keeps what a copy
+/// keeps of its signal state.
+#[cold]
+#[inline(never)]
+pub(super) fn copied(live: &mut Live) {
+    if let Some(s) = live.cell.signals.as_deref_mut() {
+        s.keep_for_copy();
+    }
+    counted(live);
+}
+
+/// Has the pending signals of `live`, just restored and in no scheduler,
+/// interrupt its threads: one held while the cell was suspended reached
+/// none yet.
+#[cold]
+#[inline(never)]
+pub(super) fn restored(live: &mut Live) {
+    counted(live);
+    let key = fp_key(live.cell.id, live.cell.threads.current().tid);
+    with_cell(live, None, key, |abi, cell, cx| abi.wake(cell, cx));
+}
+
+/// Marks the threads of `live`, new to the scheduler, that will make their
+/// calls again, and counts its signal state against its memory.
+fn counted(live: &mut Live) {
+    let Some(s) = live.cell.signals.as_deref_mut() else {
+        return;
+    };
+    s.calls_again(&live.cell.threads);
+    let bytes = s.bytes();
+    // It was within the limit when the cell was suspended; the limit may
+    // be lower now, and then nothing more fits, as with its pages.
+    let _ = live.frames.charge(bytes);
 }
 
 /// Posts `notice` into `live`, out of every CPU: whether a thread of it

@@ -10,6 +10,7 @@ use rhizo_cap::limits::{CHANNELS_MAX, HANDLES_MAX, MODULE_ENTRIES_MAX, QUEUE_MES
 use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy};
 use rhizo_cap::{Label, Rights};
 use rhizo_cell::elf::Machine;
+use rhizo_cell::signals::{Info, SIGRTMIN, Signals};
 use rhizo_cell::space::WxRanges;
 use rhizo_cell::testing::CountingFrames;
 use rhizo_cell::{Cell, space};
@@ -19,7 +20,7 @@ use rhizo_mm::cow::Frames;
 use rhizo_mm::paging::{Aarch64, PageFlags, PageTable};
 use rhizo_net::{Family, Options, Park, Record, Saved, Type};
 use rhizo_snapshot::{
-    FormatError, Handle, HandleKind, Handles, PREVIOUS, Session, Snapshot, crc32c,
+    FormatError, Handle, HandleKind, Handles, PREVIOUS, Session, Snapshot, VERSION, crc32c,
 };
 
 /// Counts the bytes this thread holds, and the most it held.
@@ -73,12 +74,23 @@ fn fits(what: &str, bytes: Vec<u8>) -> Result<Snapshot, FormatError> {
 
 /// A snapshot of a cell with a page, `files`, `sockets` and `handles`.
 fn snapshot(files: &Fs, sockets: &[Record], handles: &Handles) -> (Snapshot, FakePhysicalMemory) {
+    snapshot_of(files, sockets, handles, None)
+}
+
+/// [`snapshot`] of a cell with signal state `signals`.
+fn snapshot_of(
+    files: &Fs,
+    sockets: &[Record],
+    handles: &Handles,
+    signals: Option<Box<Signals>>,
+) -> (Snapshot, FakePhysicalMemory) {
     let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(64));
     let pt = PageTable::<Aarch64>::new(&mut mem, &mut || frames.alloc()).unwrap();
     let rw = PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
     let mut tlb = RecordingTlb::default();
     space::map_anonymous(&pt, &mut mem, &mut tlb, &mut frames, 0x60_0000, 0x1000, rw).unwrap();
-    let cell = Cell::new(3, pt.root(), 0x40_0000, 0x7fff_0000, 0x61_0000);
+    let mut cell = Cell::new(3, pt.root(), 0x40_0000, 0x7fff_0000, 0x61_0000);
+    cell.signals = signals;
     let snapshot = Snapshot::capture::<Aarch64>(
         Machine::Aarch64,
         &cell,
@@ -96,21 +108,30 @@ fn snapshot(files: &Fs, sockets: &[Record], handles: &Handles) -> (Snapshot, Fak
     (snapshot, mem)
 }
 
-/// The export of a cell with nothing open, its sockets section (0) or its
-/// handles section (1) replaced by `section`, as a hostile file has it.
-fn forged(which: usize, section: &[u8]) -> Vec<u8> {
+/// The export of a cell with nothing open, its sockets section (0), its
+/// handles section (1) or its signals section (2) replaced by `section`,
+/// as a hostile file of `version` has it: the previous one has no signals
+/// section.
+fn forged(version: u32, which: usize, section: &[u8]) -> Vec<u8> {
     let (snapshot, mem) = snapshot(&Fs::new(), &[], &Handles::default());
     let bytes = snapshot.export(&mem, crc32c);
     let files = snapshot.files_bytes();
     let at = bytes.windows(files.len()).position(|w| w == files).unwrap();
     let mut at = at + files.len();
     let len = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+    let signals = (0..2).fold(at, |at, _| at + 8 + len(at));
+    let after = bytes.len() - 4 - signals;
     for _ in 0..which {
         at += 8 + len(at);
     }
     let rest = &bytes[at + 8 + len(at)..bytes.len() - 4];
     let size = (section.len() as u64).to_le_bytes();
     let mut forged = [&bytes[..at], &size, section, rest].concat();
+    if version == PREVIOUS {
+        let at = forged.len() - after;
+        forged.drain(at..at + 8);
+    }
+    forged[8..12].copy_from_slice(&version.to_le_bytes());
     let sum = crc32c(&forged);
     forged.extend_from_slice(&sum.to_le_bytes());
     forged
@@ -123,11 +144,9 @@ fn forged_socket_counts_are_refused() {
     for count in [1 << 20, rhizo_net::RECORDS_MAX as u32 + 1] {
         let mut section = vec![0; 4 + (1 << 20)];
         section[..4].copy_from_slice(&count.to_le_bytes());
-        let mut bytes = forged(0, &section);
-        let read = fits("sockets", bytes.clone()).err();
+        let read = fits("sockets", forged(VERSION, 0, &section)).err();
         assert_eq!(read, Some(FormatError::BadSockets));
-        bytes[8..12].copy_from_slice(&PREVIOUS.to_le_bytes());
-        assert!(fits("previous", bytes).is_err());
+        assert!(fits("previous", forged(PREVIOUS, 0, &section)).is_err());
     }
 }
 
@@ -137,11 +156,28 @@ fn forged_socket_counts_are_refused() {
 fn forged_message_counts_are_refused() {
     let mut section = vec![0; 8 + (1 << 20)];
     section[4..8].copy_from_slice(&(1u32 << 17).to_le_bytes());
-    let read = fits("messages", forged(1, &section)).err();
+    let read = fits("messages", forged(VERSION, 1, &section)).err();
     assert_eq!(read, Some(FormatError::BadHandles));
 }
 
-/// A cell with as many sockets, handles, messages waiting and module
+/// A signals section can say any count of threads and queued signals; only
+/// those its bytes hold are allocated, and no more than a cell queues.
+#[test]
+fn forged_signal_counts_are_refused() {
+    let entries = (1 << 20) / 64;
+    for (threads, queued) in [(u32::MAX, 0), (0, u32::MAX), (entries, 0), (0, 1 << 15)] {
+        let mut section = vec![0; 40 + (1 << 20)];
+        section[32..36].copy_from_slice(&threads.to_le_bytes());
+        section[36..40].copy_from_slice(&queued.to_le_bytes());
+        for i in 0..entries as usize {
+            section[40 + i * 64] = 3; // the cell's only thread
+        }
+        let read = fits("signals", forged(VERSION, 2, &section)).err();
+        assert_eq!(read, Some(FormatError::BadSignals));
+    }
+}
+
+/// A cell with as many sockets, handles, messages waiting, signals and module
 /// entries as the kernel lets one have: its snapshot is read, and takes no
 /// more than was said.
 #[test]
@@ -199,7 +235,11 @@ fn a_cell_at_its_bounds_is_read() {
         messages,
         sessions,
     };
-    let (mut snapshot, mem) = snapshot(&files, &sockets, &handles);
+    let mut signals = Signals::boxed();
+    signals.thread_mut(3).mask = 1;
+    while signals.post(SIGRTMIN, 0, Info::default()).is_ok() {}
+    let state = Some(signals);
+    let (mut snapshot, mem) = snapshot_of(&files, &sockets, &handles, state.clone());
     let entries: Vec<_> = (0..MODULE_ENTRIES_MAX as u32)
         .map(|i| Entry {
             module: label(i),
@@ -226,4 +266,5 @@ fn a_cell_at_its_bounds_is_read() {
     let read = fits("a full cell", snapshot.export(&mem, crc32c)).unwrap();
     assert_eq!(read.handles(), handles);
     assert_eq!(read.sockets(), sockets);
+    assert_eq!(read.cell(3, 0, 0).signals, state);
 }

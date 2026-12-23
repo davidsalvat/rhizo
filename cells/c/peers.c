@@ -35,6 +35,11 @@
 //   SIGUSR1 is still blocked and pending (the host placed it meanwhile).
 // - `nap`: blocks SIGUSR1, prints `ready`, sleeps 100 ms, then prints
 //   whether SIGUSR1 is pending.
+// - `state MS`: handlers for SIGUSR1 (on an alternate stack), SIGRTMIN and
+//   SIGALRM; blocks the first two and sends itself SIGUSR1 once and
+//   SIGRTMIN twice, arms a timer of MS ms, prints `ready` and waits in
+//   `pause` for its SIGALRM; then unblocks them and prints what their
+//   handlers saw (the host suspended or copied it meanwhile).
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -44,6 +49,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -286,7 +292,59 @@ static int nap(void) {
     return 0;
 }
 
+static volatile sig_atomic_t usr1, rt, alarms, own, on_alt;
+static char alt[32768];
+static pid_t sender; // the cell itself: a resume may give it another number
+
+static void on_state(int sig, siginfo_t *info, void *context) {
+    char here;
+    (void)context;
+    if (sig == SIGALRM) {
+        alarms++;
+        return;
+    }
+    own += info->si_pid == sender && info->si_code == SI_USER;
+    if (sig == SIGUSR1) {
+        usr1++;
+        on_alt = &here >= alt && &here < alt + sizeof alt;
+    } else {
+        rt++;
+    }
+}
+
+static int state(int ms) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_state;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    stack_t ss = {.ss_sp = alt, .ss_size = sizeof alt};
+    sigset_t held;
+    sender = getpid();
+    sigemptyset(&held);
+    sigaddset(&held, SIGUSR1);
+    sigaddset(&held, SIGRTMIN);
+    struct itimerval timer = {.it_value = {ms / 1000, ms % 1000 * 1000}};
+    if (sigaltstack(&ss, NULL) != 0 || sigaction(SIGUSR1, &sa, NULL) != 0 ||
+        sigaction(SIGRTMIN, &sa, NULL) != 0 || sigaction(SIGALRM, &sa, NULL) != 0 ||
+        sigprocmask(SIG_BLOCK, &held, NULL) != 0 || kill(getpid(), SIGUSR1) != 0 ||
+        kill(getpid(), SIGRTMIN) != 0 || kill(getpid(), SIGRTMIN) != 0 ||
+        setitimer(ITIMER_REAL, &timer, NULL) != 0) {
+        printf("setup failed (errno %d)\n", errno);
+        return 1;
+    }
+    printf("ready\n");
+    fflush(stdout);
+    int r = pause(), error = errno, early = usr1 + rt;
+    sigprocmask(SIG_UNBLOCK, &held, NULL);
+    printf("pause %d errno %d early %d alarms %d usr1 %d rt %d own %d alt %d\n", r, error,
+           early, (int)alarms, (int)usr1, (int)rt, (int)own, (int)on_alt);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 2 && strcmp(argv[1], "state") == 0) {
+        return state(atoi(argv[2]));
+    }
     if (argc > 1 && strcmp(argv[1], "nap") == 0) {
         return nap();
     }

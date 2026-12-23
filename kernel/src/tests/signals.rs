@@ -28,9 +28,14 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(waits_end_as_on_linux),
     ktest_case!(signal_between_cells),
     ktest_case!(signal_to_suspended_cell),
+    ktest_case!(signal_state_across_suspend),
+    ktest_case!(a_signal_held_is_in_a_saved_file),
+    ktest_case!(a_signal_is_delivered_to_one_cell_only),
     ktest_case!(a_notice_filed_before_a_resume_follows_the_cell),
     ktest_case!(signal_through_a_grant),
-    ktest_case!(a_handle_descriptor_forks_but_is_not_suspended),
+    ktest_case!(a_handle_descriptor_is_forked),
+    ktest_case!(a_handle_descriptor_is_suspended),
+    ktest_case!(a_loaded_handle_descriptor_reaches_no_cell),
     ktest_case!(signals_stay_in_the_domain),
     ktest_case!(signal_right_grants_only_signals),
     ktest_case!(siginfo_hides_the_sender),
@@ -242,8 +247,7 @@ fn signal_between_cells() {
 }
 
 /// A signal sent to a suspended cell waits for its resume, and is posted
-/// then (design D8). Until signal state is in snapshots (task 4.1) the
-/// resumed cell has no handler: `SIGTERM` ends it.
+/// then (design D8): its handler, back with it, gets the sender's number.
 fn signal_to_suspended_cell() {
     let mut host = Host::new();
     let (sender, target) = sender_and_target(&mut host);
@@ -253,8 +257,151 @@ fn signal_to_suspended_cell() {
         .resume(snapshot, Resume::Eager, true, false)
         .expect("resume");
     host.run(|h| h.finished(resumed).is_some());
-    assert_eq!(ended(&host, resumed), (Ending::Signal(15), "".into()));
+    let out = "SIGTERM from 1 uid 0 code 0\nkill parent: -1 errno 3\n";
+    assert_eq!(ended(&host, resumed), (Ending::Exit(0), out.into()));
     assert!(host.kill(sender));
+}
+
+/// `snapshot`, exported and read again, as a file loaded.
+fn through_a_file(snapshot: &Snapshot) -> Snapshot {
+    let file = snapshot.export(&DirectMap, arch::mem::crc32c);
+    Snapshot::from_bytes(file, arch::user::MACHINE, arch::mem::crc32c).expect("reads")
+}
+
+/// How long the timer of [`state`] runs, in ms.
+const TIMER: &[u8] = b"400";
+
+/// A `peers state` cell, waiting in `pause` with `SIGUSR1` pending,
+/// `SIGRTMIN` queued twice and a timer armed after `now_ns()` was the
+/// second value.
+fn state(host: &mut Host) -> (u32, u64) {
+    let before = now_ns();
+    let id = ready(host, &[b"state", TIMER]);
+    // In `pause`, its only wait: on descriptors on AArch64 (`ppoll`), for a
+    // signal on x86_64.
+    while !host.waits(id) {
+        host.step();
+    }
+    (id, before)
+}
+
+/// What the cell prints once `SIGALRM` came: each signal delivered once,
+/// after its mask let it, with its information, `SIGUSR1` on its stack.
+const SEEN: &str = "pause -1 errno 4 early 0 alarms 1 usr1 1 rt 2 own 3 alt 1\n";
+/// What a copy of it prints: its timer came, its source's signals did not.
+const COPY_SEEN: &str = "pause -1 errno 4 early 0 alarms 1 usr1 0 rt 0 own 0 alt 0\n";
+
+/// Lets `ns` pass without running a cell.
+fn spin(ns: u64) {
+    let until = now_ns() + ns;
+    while now_ns() < until {
+        core::hint::spin_loop();
+    }
+}
+
+/// Everything of a cell's signals comes back with it (spec `snapshots`,
+/// "Signals in snapshots"; `cells`, signals across copies): its handlers,
+/// its mask, a pending signal and two queued ones with their information,
+/// its alternate stack, and its timer with the time it had left, resumed
+/// eagerly or lazily, or loaded from a file, after longer than the timer.
+/// Its `pause` ends with `EINTR` whenever the timer is due: after the
+/// thread waits in it again, or, with no time left, before it does.
+fn signal_state_across_suspend() {
+    for (mode, file, due) in [
+        (Resume::Eager, false, false),
+        (Resume::Lazy, false, false),
+        (Resume::Eager, true, false),
+        (Resume::Lazy, false, true),
+    ] {
+        let mut host = Host::new();
+        let (id, before) = state(&mut host);
+        if due {
+            spin(400_000_000);
+        }
+        let mut snapshot = host.suspend(id).expect("suspend");
+        let ran = now_ns() - before;
+        if file {
+            snapshot = through_a_file(&snapshot);
+            host = Host::new();
+        }
+        spin(400_000_000);
+        let start = now_ns();
+        let resumed = host.resume(snapshot, mode, true, false).expect("resume");
+        host.run(|h| h.finished(resumed).is_some());
+        let took = now_ns() - start;
+        assert_eq!(ended(&host, resumed), (Ending::Exit(0), SEEN.into()));
+        // Armed after `before`, it had at least this left. Slow hosts only
+        // make it later.
+        let left = 400_000_000u64.saturating_sub(ran);
+        assert!(left == 0 || took >= left, "{took} of {left} ns");
+    }
+}
+
+/// Spec `snapshots`, "A signal held while suspended, saved": the file has
+/// the `SIGTERM` the host held, so the loaded cell runs its handler, once,
+/// and so does the suspended one when it is resumed. The host's own
+/// signals name no sender (`SI_KERNEL`).
+fn a_signal_held_is_in_a_saved_file() {
+    let mut host = Host::new();
+    let target = target_root(&mut host);
+    let mut snapshot = host.suspend(target).expect("suspend");
+    assert_eq!(host.signal(target, 15), Posted::Held);
+    host.record_signals(&mut snapshot, target);
+    let file = through_a_file(&snapshot);
+    for (snapshot, mode) in [(file, Resume::Eager), (snapshot, Resume::Lazy)] {
+        let cell = host.resume(snapshot, mode, true, false).expect("resume");
+        host.run(|h| h.finished(cell).is_some());
+        one_sigterm(&host, cell, 128);
+    }
+    // In a bundle too.
+    let target = target_root(&mut host);
+    let snapshot = host.suspend(target).expect("suspend");
+    assert_eq!(host.signal(target, 15), Posted::Held);
+    let bundle = host.bundle(&mut [(target, snapshot)]).expect("bundle");
+    let loaded = host.load_bundle(&bundle).expect("loads")[0];
+    host.run(|h| h.finished(loaded).is_some());
+    one_sigterm(&host, loaded, 128);
+}
+
+/// Spec `cells`, "A pending signal and a fork": signals sent to a cell are
+/// delivered there, once, and not in its copies, a fork's or a template's,
+/// nor in what a template saved and loaded starts; each has its handlers
+/// and its timer (due at once from a template).
+fn a_signal_is_delivered_to_one_cell_only() {
+    let mut host = Host::new();
+    let (id, _) = state(&mut host);
+    let [copy, other] = host.fork(id, 2).expect("fork")[..] else {
+        panic!("two copies");
+    };
+    host.run(|h| [copy, other, id].iter().all(|&c| h.finished(c).is_some()));
+    for cell in [copy, other] {
+        assert_eq!(ended(&host, cell), (Ending::Exit(0), COPY_SEEN.into()));
+    }
+    let source = alloc::format!("ready\n{SEEN}");
+    assert_eq!(ended(&host, id), (Ending::Exit(0), source));
+    let (template, _) = state(&mut host);
+    assert!(host.freeze(template));
+    let copy = host.spawn_from_template(template, true, false);
+    let copy = copy.expect("a copy");
+    let saved = host.template_snapshot(template).expect("saved");
+    let loaded = host.resume(through_a_file(&saved), Resume::Eager, true, false);
+    let loaded = loaded.expect("resume");
+    host.run(|h| h.finished(copy).is_some() && h.finished(loaded).is_some());
+    for cell in [copy, loaded] {
+        assert_eq!(ended(&host, cell), (Ending::Exit(0), COPY_SEEN.into()));
+    }
+    assert!(host.drop_template(template));
+}
+
+/// Cell `id`, a `peers target` resumed or loaded, ran its handler once, for
+/// a `SIGTERM` with `code` and no sender, and ended by itself. (Under its
+/// new number it then tries to signal cell 1.)
+fn one_sigterm(host: &Host, id: u32, code: i32) {
+    let (ending, out) = ended(host, id);
+    assert_eq!(ending, Ending::Exit(0));
+    let handled: Vec<&str> = out.lines().filter(|l| l.contains("SIGTERM")).collect();
+    let want = alloc::format!("SIGTERM from 0 uid 0 code {code}");
+    assert_eq!(handled, [&*want], "{out}");
 }
 
 /// A notice filed for a suspended cell's number that the host has not
@@ -270,7 +417,7 @@ fn a_notice_filed_before_a_resume_follows_the_cell() {
         .expect("resume");
     assert_ne!(resumed, target, "a new number");
     host.run(|h| h.finished(resumed).is_some());
-    assert_eq!(ended(&host, resumed), (Ending::Signal(15), "".into()));
+    one_sigterm(&host, resumed, 0);
 }
 
 /// What `peers grant` and `peers hold` print before sending: an `O_PATH`
@@ -304,20 +451,27 @@ fn signal_through_a_grant() {
     assert_eq!(ended(&host, target), (Ending::Exit(0), out.into()));
 }
 
-/// A cell holding a handle's `O_PATH` descriptor is not suspended: no
-/// snapshot records the descriptor before format version 20, and it is
-/// never dropped. A fork shares it in memory, as any descriptor, and the
-/// copy signals through the handle it inherits.
-fn a_handle_descriptor_forks_but_is_not_suspended() {
-    let mut host = Host::new();
-    let target = target_root(&mut host);
-    let holder = spawn(&mut host, "peers", &[b"hold", b"peer"]);
+/// What `peers hold` prints once its descriptor is open.
+fn holding() -> alloc::string::String {
+    alloc::format!("{THROUGH}ready\n")
+}
+
+/// A `peers target` root and a root holding the signal right on it under
+/// the label `peer`, whose entry it has opened with `O_PATH`.
+fn target_and_holder(host: &mut Host) -> (u32, u32) {
+    let target = target_root(host);
+    let holder = spawn(host, "peers", &[b"hold", b"peer"]);
     host.grant(Actor::Host, holder, target, Rights::SIGNAL, b"peer")
         .expect("signal right");
-    let ready = alloc::format!("{THROUGH}ready\n");
-    host.run(|h| h.output(holder) == Some(ready.as_bytes()));
-    assert!(host.holds_handle_fds(holder));
-    assert!(host.suspend(holder).is_none(), "refused");
+    host.run(|h| h.output(holder) == Some(holding().as_bytes()));
+    (target, holder)
+}
+
+/// A fork shares a handle's `O_PATH` descriptor in memory, as any
+/// descriptor, and the copy signals through the handle it inherits.
+fn a_handle_descriptor_is_forked() {
+    let mut host = Host::new();
+    let (target, holder) = target_and_holder(&mut host);
     let copy = host.fork(holder, 1).expect("fork")[0];
     assert!(host.write_file(copy, b"/go", b""));
     host.run(|h| h.finished(copy).is_some() && h.finished(target).is_some());
@@ -327,10 +481,44 @@ fn a_handle_descriptor_forks_but_is_not_suspended() {
     let got = "ready\nSIGTERM from 0 uid 0 code 0\n";
     assert_eq!(ended(&host, target), (Ending::Exit(0), got.into()));
     assert!(
-        host.output(holder) == Some(ready.as_bytes()),
+        host.output(holder) == Some(holding().as_bytes()),
         "still running, waiting"
     );
     assert!(host.kill(holder));
+}
+
+/// Spec `snapshots`, "Suspended with a handle's descriptor": a resumed
+/// cell signals through the descriptor, by the handle it has back.
+fn a_handle_descriptor_is_suspended() {
+    for mode in [Resume::Eager, Resume::Lazy] {
+        let mut host = Host::new();
+        let (target, holder) = target_and_holder(&mut host);
+        let snapshot = host.suspend(holder).expect("suspend");
+        let resumed = host.resume(snapshot, mode, true, false).expect("resume");
+        assert!(host.write_file(resumed, b"/go", b""));
+        host.run(|h| h.finished(resumed).is_some() && h.finished(target).is_some());
+        let sent = "pidfd_send_signal: 0 errno 0\n";
+        assert_eq!(ended(&host, resumed), (Ending::Exit(0), sent.into()));
+        let got = "ready\nSIGTERM from 0 uid 0 code 0\n";
+        assert_eq!(ended(&host, target), (Ending::Exit(0), got.into()));
+    }
+}
+
+/// Spec `snapshots`, "Loaded from a file": the descriptor names a label
+/// and carries no authority, so a loaded copy reaches no cell with it.
+fn a_loaded_handle_descriptor_reaches_no_cell() {
+    let mut host = Host::new();
+    let (target, holder) = target_and_holder(&mut host);
+    let snapshot = host.suspend(holder).expect("suspend");
+    let loaded = host
+        .resume(through_a_file(&snapshot), Resume::Eager, true, false)
+        .expect("resume");
+    assert!(host.write_file(loaded, b"/go", b""));
+    host.run(|h| h.finished(loaded).is_some());
+    let sent = "pidfd_send_signal: -1 errno 3\n";
+    assert_eq!(ended(&host, loaded), (Ending::Exit(0), sent.into()));
+    assert_eq!(host.output(target), Some(&b"ready\n"[..]), "not reached");
+    assert!(host.kill(target));
 }
 
 const MIB: u64 = 1 << 20;
@@ -787,8 +975,7 @@ fn host_signals_at_the_memory_limit() {
 /// A signal from the host to a suspended cell waits for its resume within
 /// the bounds of a cell's (design D8, D9): any number of `SIGTERM`s are
 /// one held signal, a real-time one is dropped, a cell gone takes none,
-/// and the resumed cell gets `SIGTERM` (it has no handler until signal
-/// state is in snapshots, task 4.1).
+/// and the resumed cell's handler gets `SIGTERM` once.
 fn a_host_signal_to_a_suspended_cell_waits_for_its_resume() {
     let mut host = Host::new();
     let target = target_root(&mut host);
@@ -802,7 +989,7 @@ fn a_host_signal_to_a_suspended_cell_waits_for_its_resume() {
         .resume(snapshot, Resume::Eager, true, false)
         .expect("resume");
     host.run(|h| h.finished(resumed).is_some());
-    assert_eq!(ended(&host, resumed), (Ending::Signal(15), "".into()));
+    one_sigterm(&host, resumed, 128);
 }
 
 /// Spec `isolation`, "Random calls with handlers": the fuzzer of

@@ -507,9 +507,6 @@ impl Server {
             },
             Request::Suspend(target) => {
                 let cell = self.live(target)?;
-                if self.host.holds_handle_fds(cell) {
-                    return Err(handle_fds());
-                }
                 let snapshot = self
                     .host
                     .suspend(cell)
@@ -1041,6 +1038,7 @@ impl Server {
         let bytes = match &mut self.cells[at].place {
             Place::Suspended(snapshot) => {
                 self.host.record_suspended(snapshot, cell);
+                self.host.record_signals(snapshot, cell);
                 let size = snapshot.held_bytes();
                 if !cell::cells_may_take(size) {
                     return Err(full());
@@ -1051,9 +1049,6 @@ impl Server {
                 }
             }
             &mut Place::Template(template) => {
-                if self.host.holds_handle_fds(template) {
-                    return Err(handle_fds());
-                }
                 let snapshot = self.host.template_snapshot(template).ok_or_else(full)?;
                 match views {
                     true => self.host.export_with_views(&snapshot).ok_or_else(full)?,
@@ -1110,6 +1105,7 @@ impl Server {
             ));
         }
         self.host.record_suspended(snapshot, *cell);
+        self.host.record_signals(snapshot, *cell);
         if !cell::cells_may_take(snapshot.held_bytes()) {
             return Err(full());
         }
@@ -2011,17 +2007,4 @@ fn keep(out: &mut Vec<u8>, new: &[u8]) {
     if out.len() > KEPT_OUTPUT {
         out.drain(..out.len() - KEPT_OUTPUT);
     }
-}
-
-/// Why a cell holding a cell handle's descriptor opened with `O_PATH` is
-/// not suspended or saved (change `add-signals`): no snapshot records one
-/// before format version 20.
-fn handle_fds() -> (Error, String) {
-    (
-        Error::Invalid,
-        String::from(
-            "it holds a descriptor of a /run/rhizo/cell entry opened with O_PATH, which no \
-             snapshot records yet: close it first",
-        ),
-    )
 }

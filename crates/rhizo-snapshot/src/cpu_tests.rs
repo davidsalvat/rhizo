@@ -14,13 +14,23 @@ const RW: PageFlags = PageFlags::USER
     .union(PageFlags::WRITABLE)
     .union(PageFlags::NO_EXECUTE);
 
+/// `up`, an upgraded file, without its checksum and its signals section,
+/// which is empty: the bytes version 21 had.
+pub(crate) fn without_signals(up: &[u8]) -> Vec<u8> {
+    let up = &up[..up.len() - CHECKSUM];
+    let at = section_after(up, 3).unwrap();
+    assert_eq!(up[at..at + 8], [0; 8], "no signal state");
+    [&up[..at], &up[at + 8..]].concat()
+}
+
 /// Asserts that `up`, the upgrade of `old` (an exported file of version 11
 /// or later, before 18), is `old` with the version changed and the parts
 /// versions 19 and 18 add at the end of the tree section: no ids (16 zero
 /// bytes) and the `cpu` part `host`, unrecorded (40 zero bytes), its
-/// length raised by as much. Nothing else differs.
+/// length raised by as much; and the empty signals section version 22 adds
+/// before it. Nothing else differs.
 pub(crate) fn only_tail_added(old: &[u8], up: &[u8]) {
-    let (old, up) = (&old[..old.len() - CHECKSUM], &up[..up.len() - CHECKSUM]);
+    let (old, up) = (&old[..old.len() - CHECKSUM], &without_signals(up)[..]);
     let tail = tree::IDS + tree::CPU;
     assert_eq!(up.len(), old.len() + tail);
     assert_eq!(up[..8], old[..8]);

@@ -110,7 +110,7 @@ pub(super) fn exported(handles: &Handles) -> Vec<u8> {
 /// right again, as a hostile file has it.
 pub(super) fn with_section(bytes: &[u8], section: &[u8]) -> Vec<u8> {
     let snap = Snapshot::from_bytes(bytes.to_vec(), Machine::Aarch64, crc32c).unwrap();
-    let (at, tree) = (snap.handles_at(), snap.tree_at());
+    let (at, tree) = (snap.handles_at(), snap.signals);
     let mut b = bytes[..at].to_vec();
     b.extend_from_slice(&(section.len() as u64).to_le_bytes());
     b.extend_from_slice(section);
@@ -267,7 +267,7 @@ fn forged_handles_are_refused() {
 
 /// Spec `snapshots`, "Snapshot upgrades" (design D20): a file a
 /// version-11 kernel saved, recorded in `tests/data`, is upgraded to the
-/// same bytes every time, which add no handle; its tree section, pages,
+/// same bytes every time, which add no handle and no signal state; its tree section, pages,
 /// files and sockets are as they were. Read directly it is refused, being
 /// older than the previous version (version 13 made the kernel read 12
 /// and 13 only, D20).
@@ -279,7 +279,7 @@ fn version_11_file_upgrades_without_handles() {
     assert_eq!(upgraded, upgrade(v11.clone(), crc32c).unwrap());
     assert_eq!(
         upgraded.len(),
-        v11.len() + handles::EMPTY + tree::IDS + tree::CPU
+        v11.len() + handles::EMPTY + 8 + tree::IDS + tree::CPU
     );
     assert_eq!(
         u32::from_le_bytes(upgraded[8..12].try_into().unwrap()),
@@ -400,7 +400,7 @@ proptest! {
     ) {
         let good = exported(&every_kind());
         let snap = Snapshot::from_bytes(good.clone(), Machine::Aarch64, crc32c).unwrap();
-        let (at, tree) = (snap.handles_at(), snap.tree_at());
+        let (at, tree) = (snap.handles_at(), snap.signals);
         let mut b = good;
         for (k, v) in edits {
             b[at + k % (tree - at)] = v;
