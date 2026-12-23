@@ -300,6 +300,17 @@ impl Signals {
         &mut self.threads[i]
     }
 
+    /// Thread `old` is now `new`: its entry and the real-time signals
+    /// queued for it alone follow it.
+    pub fn renumber(&mut self, old: u32, new: u32) {
+        for t in self.threads.iter_mut().filter(|t| t.tid == old) {
+            t.tid = new;
+        }
+        for q in self.queued.iter_mut().filter(|q| q.tid == old) {
+            q.tid = new;
+        }
+    }
+
     /// Drops the entry of a thread that exited, and the real-time signals
     /// queued for it alone (lost with it, as on Linux); returns the kernel
     /// memory this frees.

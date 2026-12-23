@@ -119,6 +119,31 @@ pub fn compare_with_vms(console: &mut impl Console) {
     }
     print(&mut out, "suspend_diff", &diff);
     let _ = writeln!(out, "rhizo-compare op=diff bytes={diff_bytes}");
+
+    // A diff saved as a file (task 4.2 of `diff-save`): a tracked save,
+    // then rounds of a resume, one request, a suspend and a save as a
+    // diff of the save before, as `cell.save_diff_us` takes it; the
+    // diff's time and its file's bytes.
+    let crc = crate::arch::mem::crc32c;
+    let mut snapshot = host.suspend(id).expect("suspend");
+    drop(snapshot.export_tracked(&DirectMap, crc, Some(1), None));
+    let (mut save, mut save_bytes) = (Vec::with_capacity(SAMPLES), 0);
+    for round in 1..=SAMPLES as u64 {
+        id = host
+            .resume(snapshot, Resume::Lazy, true, false)
+            .unwrap_or_else(|_| panic!("resume"));
+        check(&answer(&mut host, id), &digest);
+        snapshot = host.suspend(id).expect("suspend");
+        let t0 = bench_clock();
+        let file = snapshot.export_tracked(&DirectMap, crc, Some(round + 1), Some(round));
+        save.push(ns(t0));
+        save_bytes = file.len();
+    }
+    id = host
+        .resume(snapshot, Resume::Lazy, true, false)
+        .unwrap_or_else(|_| panic!("resume"));
+    print(&mut out, "save_diff", &save);
+    let _ = writeln!(out, "rhizo-compare op=save_diff_file bytes={save_bytes}");
     assert!(host.kill(id));
     host.run(|_| false);
 }

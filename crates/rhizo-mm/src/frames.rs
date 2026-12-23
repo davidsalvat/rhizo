@@ -14,7 +14,11 @@
 //! `park-idle-cells`, [`FrameAllocator::take_reportable`]). A block is
 //! reportable only once its frames are all free, so marking it when one is
 //! freed rather than handed out reports the same blocks, at no cost to
-//! allocation.
+//! allocation. The reports made as frames are freed take only blocks that
+//! stayed free over a whole period between two of them (a third bitmap,
+//! [`FrameAllocator::take_aged`]): a block freed again since the last one
+//! is likely to be handed out again soon, and the host would have to back
+//! it anew.
 
 use crate::{FRAME_SIZE, align_down, align_up};
 
@@ -41,9 +45,13 @@ pub struct FrameAllocator<'a> {
     /// Bitmap words above this one hold no free frame (where
     /// [`alloc_high`](Self::alloc_high) starts looking).
     top: usize,
-    /// One bit per block: a frame in it was handed out since it was last
-    /// reported (empty: not tracked).
+    /// One bit per block: a frame in it was freed since it was last
+    /// reported, or since the last [`settle_aged`](Self::settle_aged)
+    /// (empty: not tracked).
     touched: &'a mut [u64],
+    /// One bit per block: a frame in it was freed before the last
+    /// [`settle_aged`](Self::settle_aged), and it was not reported since.
+    aged: &'a mut [u64],
     /// Frames freed since the last [`take_reportable`](Self::take_reportable).
     freed: usize,
 }
@@ -73,21 +81,26 @@ impl<'a> FrameAllocator<'a> {
             hint: 0,
             top: 0,
             touched: &mut [],
+            aged: &mut [],
             freed: 0,
         }
     }
 
-    /// Keeps a bit per 2 MiB block in `touched` (all zeros: no block
-    /// touched yet), set when a frame of the block is freed.
+    /// Keeps two bits per 2 MiB block in `touched` (all zeros: no block
+    /// touched yet): in its first half, set when a frame of the block is
+    /// freed; in its second, once that was before the last
+    /// [`settle_aged`](Self::settle_aged).
     ///
     /// # Panics
-    /// If `touched` holds fewer bits than there are blocks.
+    /// If either half of `touched` holds fewer bits than there are blocks.
     pub fn track_touched(&mut self, touched: &'a mut [u64]) {
         assert!(
-            touched.len() * BITS >= self.frames.div_ceil(BLOCK_FRAMES),
+            touched.len() / 2 * BITS >= self.frames.div_ceil(BLOCK_FRAMES),
             "touched bitmap too small"
         );
+        let (touched, aged) = touched.split_at_mut(touched.len() / 2);
         self.touched = touched;
+        self.aged = aged;
     }
 
     /// Notes that frames `[first, last)` were freed.
@@ -100,7 +113,8 @@ impl<'a> FrameAllocator<'a> {
         }
     }
 
-    /// Frames freed since the last [`take_reportable`](Self::take_reportable).
+    /// Frames freed since the last [`take_reportable`](Self::take_reportable)
+    /// or [`take_aged`](Self::take_aged).
     pub fn freed_since_report(&self) -> usize {
         self.freed
     }
@@ -112,11 +126,35 @@ impl<'a> FrameAllocator<'a> {
     /// touched bits are cleared, and the count of frames freed starts
     /// again.
     pub fn take_reportable(&mut self, out: &mut [u64]) -> usize {
+        self.take(out, false)
+    }
+
+    /// [`take_reportable`](Self::take_reportable), of the blocks that were
+    /// freed before the last [`settle_aged`](Self::settle_aged) and not
+    /// since: free over a whole period. A block freed again since is left
+    /// out, as memory being reused (design D8 of `park-idle-cells`).
+    pub fn take_aged(&mut self, out: &mut [u64]) -> usize {
+        self.take(out, true)
+    }
+
+    /// Starts a new period of [`take_aged`](Self::take_aged): the blocks
+    /// freed since the last one are due at the next, unless freed again.
+    pub fn settle_aged(&mut self) {
+        for (a, t) in self.aged.iter_mut().zip(self.touched.iter_mut()) {
+            *a |= *t;
+            *t = 0;
+        }
+    }
+
+    fn take(&mut self, out: &mut [u64], aged_only: bool) -> usize {
         self.freed = 0;
         let blocks = self.frames / BLOCK_FRAMES;
         let mut n = 0;
         for w in 0..self.touched.len() {
-            let mut bits = self.touched[w];
+            let mut bits = match aged_only {
+                true => self.aged[w] & !self.touched[w],
+                false => self.aged[w] | self.touched[w],
+            };
             while bits != 0 && n < out.len() {
                 let bit = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
@@ -126,6 +164,7 @@ impl<'a> FrameAllocator<'a> {
                     self.bitmap[words].fill(0);
                     self.free -= BLOCK_FRAMES;
                     self.touched[w] &= !(1 << bit);
+                    self.aged[w] &= !(1 << bit);
                     out[n] = (block * BLOCK_FRAMES) as u64 * FRAME_SIZE;
                     n += 1;
                 }
@@ -414,7 +453,7 @@ mod tests {
 
     #[test]
     fn report_takes_freed_blocks_once() {
-        let (mut bits, mut touched) = ([0u64; 64], [0u64; 1]);
+        let (mut bits, mut touched) = ([0u64; 64], [0u64; 2]);
         let mut fa = tracking(&mut bits, &mut touched);
         let mut out = [0u64; 8];
         assert_eq!(fa.take_reportable(&mut out), 0, "nothing touched yet");
@@ -447,7 +486,7 @@ mod tests {
 
     #[test]
     fn report_skips_blocks_in_use_and_stops_at_room() {
-        let (mut bits, mut touched) = ([0u64; 64], [0u64; 1]);
+        let (mut bits, mut touched) = ([0u64; 64], [0u64; 2]);
         let mut fa = tracking(&mut bits, &mut touched);
         let kept = fa.alloc().unwrap(); // 2 MiB block stays in use
         let blocks: Vec<u64> = (0..3).map(|_| fa.alloc_large().unwrap()).collect();
@@ -476,6 +515,40 @@ mod tests {
         fa.free(kept);
         assert_eq!(fa.take_reportable(&mut out), 1);
         assert_eq!(out[0], 2 * MIB);
+    }
+
+    /// Design D8 of `park-idle-cells`: the reports made as frames are
+    /// freed leave out a block freed again since the last one, which is
+    /// being reused, and take one that stayed free over a whole period.
+    #[test]
+    fn a_block_reused_since_the_last_period_is_not_reported() {
+        let (mut bits, mut touched) = ([0u64; 64], [0u64; 2]);
+        let mut fa = tracking(&mut bits, &mut touched);
+        let mut out = [0u64; 8];
+        let (a, b) = (fa.alloc_large().unwrap(), fa.alloc_large().unwrap());
+        fa.free_contiguous(a, BLOCK_FRAMES);
+        fa.free_contiguous(b, BLOCK_FRAMES);
+        assert_eq!(fa.take_aged(&mut out), 0, "both freed in this period");
+        fa.settle_aged();
+        // `a` handed out and freed again, as a benchmark's rounds do; `b`
+        // left alone.
+        assert_eq!(fa.alloc_large(), Some(a));
+        fa.free_contiguous(a, BLOCK_FRAMES);
+        assert_eq!(fa.take_aged(&mut out), 1);
+        assert_eq!(out[0], b, "only the block free over the whole period");
+        fa.return_reported(b);
+        fa.settle_aged();
+        assert_eq!(fa.take_aged(&mut out), 1, "`a`, once left alone");
+        assert_eq!(out[0], a);
+        fa.return_reported(a);
+        fa.settle_aged();
+        assert_eq!(fa.take_aged(&mut out), 0, "each reported once");
+        assert_eq!(fa.take_reportable(&mut out), 0);
+        // A report on request takes what was freed in this period too.
+        let c = fa.alloc_large().unwrap();
+        fa.free_contiguous(c, BLOCK_FRAMES);
+        assert_eq!(fa.take_reportable(&mut out), 1);
+        assert_eq!(out[0], c);
     }
 
     #[test]

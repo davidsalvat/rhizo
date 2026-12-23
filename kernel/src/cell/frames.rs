@@ -25,6 +25,10 @@ pub(super) struct Refs {
     /// page. All of them together are one reference to each of its frames,
     /// which counts its own in `extra`. Grown on demand.
     split: Vec<u32>,
+    /// Frames whose holders dropped a reference and left another: at most
+    /// as many went from shared to one holder's alone (design D3 of
+    /// `keep-mapped-images`).
+    pub(super) dropped: u64,
 }
 
 /// 4 KiB frames in a 2 MiB page.
@@ -106,6 +110,8 @@ impl Refs {
     /// and how many of the references nobody was charged for (a frame the
     /// page cache filled).
     fn drop_run(&mut self, phys: u64, count: usize) -> (Bits, u64) {
+        // As if each had another holder: it is a bound.
+        self.dropped += count as u64;
         let first = (phys / FRAME_SIZE) as usize;
         let marks = first / 64..self.kept.len().min((first + count).div_ceil(64));
         let none_kept = self
@@ -140,6 +146,26 @@ impl Refs {
         count_down(self.parts(phys))
     }
 
+    /// Whether the page at `phys` has more than one reference, or one of
+    /// its frames has.
+    #[inline(always)]
+    pub(super) fn is_shared(&mut self, phys: u64, size: PageSize) -> bool {
+        match self.wholes(phys, size) {
+            Some(1) => {}
+            Some(_) => return true,
+            None => {
+                let extra = self.extra.get((phys / FRAME_SIZE) as usize);
+                return extra.is_some_and(|&e| e > 0);
+            }
+        }
+        if self.parts(phys).iter().any(|&e| e > 0) {
+            return true;
+        }
+        // No one holds a part of it any more.
+        self.split[block(phys)] = 0;
+        false
+    }
+
     #[inline(always)]
     fn is_kept(&self, index: usize) -> bool {
         self.kept
@@ -164,6 +190,7 @@ pub(super) static SHARED: Global<Refs> = Global::new(Refs {
     extra: Vec::new(),
     kept: Vec::new(),
     split: Vec::new(),
+    dropped: 0,
 });
 
 /// Makes the bitmap of kept frames and the counts of split pages at boot:
@@ -257,22 +284,7 @@ impl Frames for KernelFrames {
 
     fn is_shared(&self, phys: u64, size: PageSize) -> bool {
         let _p = cost::scope(Part::Frames);
-        SHARED.with(|s| {
-            match s.wholes(phys, size) {
-                Some(1) => {}
-                Some(_) => return true,
-                None => {
-                    let extra = s.extra.get((phys / FRAME_SIZE) as usize);
-                    return extra.is_some_and(|&e| e > 0);
-                }
-            }
-            if s.parts(phys).iter().any(|&e| e > 0) {
-                return true;
-            }
-            // No one holds a part of it any more.
-            s.split[block(phys)] = 0;
-            false
-        })
+        SHARED.with(|s| s.is_shared(phys, size))
     }
 
     fn try_share(&mut self, phys: u64, size: PageSize) -> bool {
@@ -320,9 +332,12 @@ fn drop_ref(phys: u64, size: PageSize) -> bool {
     // Under the lock's guard rather than in a closure, which the compiler
     // keeps inlined here (where `free` drops the credit unread).
     let mut s = SHARED.lock();
+    let frames = (size.bytes() / FRAME_SIZE) as usize;
     if let Some(n) = s.wholes(phys, size) {
         *n -= 1;
-        if *n == 0 {
+        let none_left = *n == 0;
+        s.dropped += frames as u64;
+        if none_left {
             let last = s.drop_whole(phys);
             drop(s);
             free_parts(phys, last);
@@ -332,6 +347,7 @@ fn drop_ref(phys: u64, size: PageSize) -> bool {
     let (shared, credit) = match s.extra.get_mut(index) {
         Some(extra) if *extra > 0 => {
             *extra -= 1;
+            s.dropped += frames as u64;
             (true, !s.is_kept(index))
         }
         // A frame that had references: the page cache's mark goes with it.
@@ -346,7 +362,6 @@ fn drop_ref(phys: u64, size: PageSize) -> bool {
     };
     drop(s);
     if !shared {
-        let frames = (size.bytes() / FRAME_SIZE) as usize;
         memory::with_frames(|f| f.free_contiguous(phys, frames));
     }
     credit

@@ -144,6 +144,7 @@ pub(super) fn run_slice(
         return;
     }
     live.cpus |= 1 << cpu;
+    live.cell.ran = true;
     // The slice's CPU time, for a cell with a CPU quota: its start now, its
     // end added in `check_cpu_quota`, so nothing stays in a register across
     // the slice (design D2 of `add-cell-quotas`).

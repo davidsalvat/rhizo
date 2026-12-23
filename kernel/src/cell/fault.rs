@@ -180,6 +180,11 @@ impl<const ASIDE: bool> Frames for CopyFrames<'_, ASIDE> {
         }
     }
 
+    fn free_run(&mut self, phys: u64, count: u64) {
+        let counted = KernelFrames.release_run(phys, count);
+        self.meter.set_used(self.meter.used() + count - counted);
+    }
+
     #[inline(always)]
     fn share(&mut self, phys: u64, size: PageSize) {
         KernelFrames.share(phys, size);
