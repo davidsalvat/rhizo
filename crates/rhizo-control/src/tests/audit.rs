@@ -133,9 +133,10 @@ fn a_full_audit_ring_drops_and_counts() {
     assert_eq!(ring.take(200_001).unwrap().dropped, 0);
 }
 
-/// 10,000 egress denials of one cell in one second: one record at once,
-/// then one carrying the count of the others and the first destination
-/// once the second is over (spec `networking`, denial storm).
+/// 10,000 egress denials of one cell in one second to 250 destinations: the
+/// first four by name at once, then, once the second is over, the repeats
+/// of each and the count of the others with the last of them (spec
+/// `networking`, denial storm).
 #[test]
 fn audit_denials_fold_per_cell_and_second() {
     let mut ring = Ring::new();
@@ -145,22 +146,85 @@ fn audit_denials_fold_per_cell_and_second() {
     }
     ring.record(5 * S + 1, Kind::Egress, 8, 2, b"tcp 1.1.1.1:53");
     let first = all(&mut ring, 5 * S + 900_000_000);
-    assert_eq!(first.len(), 2, "the first of each cell, at once: {first:?}");
-    assert_eq!((first[0].cell, first[0].count), (7, 1));
-    assert_eq!((first[1].cell, first[1].count), (8, 1));
+    let told: Vec<_> = first
+        .iter()
+        .map(|r| (r.cell, r.count, &r.detail[..]))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            (7, 1, &b"tcp 10.0.0.0:443"[..]),
+            (7, 1, b"tcp 10.0.0.1:443"),
+            (7, 1, b"tcp 10.0.0.2:443"),
+            (7, 1, b"tcp 10.0.0.3:443"),
+            (8, 1, b"tcp 1.1.1.1:53"),
+        ],
+        "at once"
+    );
     assert!(
         !ring.pending(5 * S + 999_999_999),
         "nothing more that second"
     );
     assert!(ring.pending(6 * S));
     let later = all(&mut ring, 6 * S);
-    assert_eq!(later.len(), 1, "cell 8 was denied once: nothing to add");
-    assert_eq!((later[0].cell, later[0].count), (7, 9_999));
-    assert_eq!(later[0].detail, b"tcp 10.0.0.0:443");
-    assert_eq!(later[0].kind, Kind::Egress);
+    assert_eq!(later.len(), 5, "cell 8 was denied once: nothing to add");
+    assert!(later.iter().all(|r| (r.kind, r.cell) == (Kind::Egress, 7)));
+    assert!(later[..4].iter().all(|r| r.count == 39), "{later:?}");
+    assert_eq!(later[4].count, 10_000 - 4 * 40);
+    assert_eq!(later[4].detail, b"tcp 10.0.0.249:443");
     // The next second starts again.
     ring.record(6 * S, Kind::Egress, 7, 2, b"tcp 9.9.9.9:443");
     assert_eq!(ring.take(6 * S).unwrap().count, 1);
+}
+
+/// A harmless denial does not hide the next one, nor do its repeats (spec
+/// `networking`, a harmless attempt first).
+#[test]
+fn a_second_destination_is_named() {
+    let mut ring = Ring::new();
+    for to in [
+        &b"tcp 192.0.2.1:80"[..],
+        b"tcp 192.0.2.1:80",
+        b"tcp 198.51.100.7:443",
+    ] {
+        ring.record(0, Kind::Egress, 7, 7, to);
+    }
+    let got: Vec<_> = all(&mut ring, 0).into_iter().map(|r| r.detail).collect();
+    assert_eq!(got, [&b"tcp 192.0.2.1:80"[..], b"tcp 198.51.100.7:443"]);
+}
+
+/// Sixty cells that repeat a denial fold as one does: none takes a record
+/// for each.
+#[test]
+fn many_cells_denied_at_once_fold() {
+    let mut ring = Ring::new();
+    for _ in 0..100 {
+        for cell in 1..=60 {
+            ring.record(0, Kind::Egress, cell, 1, b"tcp 192.0.2.1:80");
+        }
+    }
+    assert_eq!(all(&mut ring, 0).len(), 60);
+    let later = all(&mut ring, S);
+    assert_eq!(later.len(), 60);
+    assert!(later.iter().all(|r| r.count == 99));
+}
+
+/// Cells denied without end while the host is away leave room for the
+/// record of what the host does next, which says how many were dropped
+/// (spec `control-plane`, cells flood the ring).
+#[test]
+fn denials_leave_room_for_the_hosts_records() {
+    let mut ring = Ring::new();
+    for k in 0..20_000u32 {
+        ring.record(0, Kind::Egress, k, 1, b"tcp 192.0.2.1:80");
+    }
+    ring.record(0, Kind::Policy, 1, 1, b"egress none");
+    let got = all(&mut ring, 0);
+    let last = got.last().unwrap();
+    assert_eq!(last.kind, Kind::Policy);
+    assert_eq!(last.dropped, 20_000 - (got.len() as u64 - 1));
+    let bytes: usize = got[..got.len() - 1].iter().map(held).sum();
+    assert!(bytes <= RING_BYTES / 2, "{bytes}");
 }
 
 #[test]

@@ -552,6 +552,9 @@ fn kernel_endpoint_requests() {
 /// One round of [`kernel_endpoint_requests`].
 fn asks() {
     use rhizo_control::cell::kernel;
+    // Records of earlier tests out of the way: nothing empties the ring in a
+    // test build.
+    while crate::audit::take().is_some() {}
     let mut host = Host::new();
     let basics = spawn(&mut host, "asker", &[b"basics"]);
     host.grant_kernel(basics, kernel::ALL)
@@ -579,6 +582,16 @@ fn asks() {
     assert_eq!(
         ended(&host, denied),
         (Ending::Exit(0), "kernel 0\nchannel 13\nspawn 13\n".into())
+    );
+    // Each right it lacks is audited (spec `control-plane`, probing for
+    // rights).
+    let told: alloc::vec::Vec<_> = core::iter::from_fn(crate::audit::take)
+        .filter(|r| r.kind == crate::audit::Kind::Tree && r.cell == denied)
+        .map(|r| r.detail)
+        .collect();
+    assert_eq!(
+        told,
+        [&b"channel refused: EACCES"[..], b"spawn refused: EACCES"]
     );
     assert!(host.tree().is_empty());
 }

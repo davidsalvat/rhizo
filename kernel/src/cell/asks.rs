@@ -265,7 +265,18 @@ impl Host {
                         }
                         continue;
                     }
-                    Err(e) => (id, Err(e), Vec::new()),
+                    Err(e) => {
+                        // An add its policy refuses has its own record, which
+                        // names the module.
+                        let told = matches!(request, CellRequest::Add(_))
+                            && asked.rights & request.right() != 0;
+                        if e == EACCES && !told {
+                            let detail = alloc::format!("{} refused: EACCES", request.name());
+                            let kind = crate::audit::Kind::Tree;
+                            crate::audit::deny(kind, asked.cell, 0, detail.as_bytes());
+                        }
+                        (id, Err(e), Vec::new())
+                    }
                 },
             };
             let frame = match reply {
