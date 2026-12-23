@@ -91,9 +91,9 @@ impl Host {
                 return match net.send(h, &bytes[sent..], None) {
                     Ok(n) => {
                         sent += n;
-                        Ok(Some(n > 0))
+                        Ok(Some(n))
                     }
-                    Err(rhizo_net::Error::Again) => Ok(Some(false)),
+                    Err(rhizo_net::Error::Again) => Ok(Some(0)),
                     Err(e) => Err(Transfer::Net(e)),
                 };
             }
@@ -101,11 +101,12 @@ impl Host {
                 shut = true;
                 net.shutdown(h, rhizo_net::Shutdown::Write)
                     .map_err(Transfer::Net)?;
+                return Ok(Some(TRANSFER_STEP)); // as long again to end
             }
             // Done when the host, having read everything, closes.
             match net.recv(h, 1, false, &mut |_| true) {
                 Ok(r) if r.len == 0 => Ok(None),
-                Ok(_) | Err(rhizo_net::Error::Again) => Ok(Some(false)),
+                Ok(_) | Err(rhizo_net::Error::Again) => Ok(Some(0)),
                 Err(e) => Err(Transfer::Net(e)),
             }
         })
@@ -136,8 +137,8 @@ impl Host {
                 true
             }) {
                 Ok(r) if r.len == 0 => Err(Transfer::Short),
-                Ok(_) => Ok(Some(true)),
-                Err(rhizo_net::Error::Again) => Ok(Some(false)),
+                Ok(r) => Ok(Some(r.len)),
+                Err(rhizo_net::Error::Again) => Ok(Some(0)),
                 Err(e) => Err(Transfer::Net(e)),
             }
         })
@@ -166,8 +167,8 @@ impl Host {
                 true
             }) {
                 Ok(r) if r.len == 0 => Ok(None),
-                Ok(_) => Ok(Some(true)),
-                Err(rhizo_net::Error::Again) => Ok(Some(false)),
+                Ok(r) => Ok(Some(r.len)),
+                Err(rhizo_net::Error::Again) => Ok(Some(0)),
                 Err(e) => Err(Transfer::Net(e)),
             }
         })?;
@@ -177,21 +178,21 @@ impl Host {
     /// Connects to `port` at `ip`, sends `token` (a request's, which the
     /// host checks before it sends or keeps a byte), and polls the card and
     /// `step` until
-    /// `step` says the transfer is done (`None`), fails, or makes no
-    /// progress for [`TRANSFER_STALL_NS`]; the socket is released either
-    /// way. `step` says whether it moved bytes.
+    /// `step` says the transfer is done (`None`), fails, or moves fewer
+    /// than [`TRANSFER_STEP`] bytes in [`TRANSFER_STALL_NS`]; the socket is
+    /// released either way. `step` says how many bytes it moved.
     fn stream(
         &mut self,
         ip: [u8; 4],
         port: u16,
         token: &[u8],
-        mut step: impl FnMut(&mut Net, rhizo_net::Handle) -> Result<Option<bool>, Transfer>,
+        mut step: impl FnMut(&mut Net, rhizo_net::Handle) -> Result<Option<usize>, Transfer>,
     ) -> Result<(), Transfer> {
         use rhizo_net::{Addr, Error, Family, Type};
         let h = with_net(|net| net.socket(Family::Inet, Type::Stream)).map_err(Transfer::Net)?;
         let to = Addr::Inet { ip, port };
         let (mut connected, mut last) = (false, now_ns());
-        let mut told = 0;
+        let (mut told, mut moving) = (0, 0);
         let result = loop {
             let now = now_ns();
             if now - last > TRANSFER_STALL_NS {
@@ -204,9 +205,9 @@ impl Host {
                     return match net.connect(h, &to) {
                         Ok(()) => {
                             connected = true;
-                            Ok(Some(true))
+                            Ok(Some(TRANSFER_STEP))
                         }
-                        Err(Error::InProgress | Error::Again) => Ok(Some(false)),
+                        Err(Error::InProgress | Error::Again) => Ok(Some(0)),
                         Err(e) => Err(Transfer::Net(e)),
                     };
                 }
@@ -214,9 +215,9 @@ impl Host {
                     return match net.send(h, &token[told..], None) {
                         Ok(n) => {
                             told += n;
-                            Ok(Some(n > 0))
+                            Ok(Some(n))
                         }
-                        Err(Error::Again) => Ok(Some(false)),
+                        Err(Error::Again) => Ok(Some(0)),
                         Err(e) => Err(Transfer::Net(e)),
                     };
                 }
@@ -224,8 +225,13 @@ impl Host {
             });
             match moved {
                 Ok(None) => break Ok(()),
-                Ok(Some(true)) => last = now,
-                Ok(Some(false)) => core::hint::spin_loop(),
+                Ok(Some(0)) => core::hint::spin_loop(),
+                Ok(Some(n)) => {
+                    moving += n;
+                    if moving >= TRANSFER_STEP {
+                        (last, moving) = (now, 0);
+                    }
+                }
                 Err(e) => break Err(e),
             }
         };

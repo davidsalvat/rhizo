@@ -34,6 +34,11 @@
   any other request, are refused `Invalid` with a text that says so. No
   more than one waits at a time, so that a client cannot fill the relay's
   table.
+  **As built:** a descriptor waits for the client's next transfer request,
+  whatever comes between them, and a second one while one waits ends the
+  connection. A stream socket gives no message boundaries, so the relay
+  cannot tell which request a descriptor came with; the bound of one is
+  what matters, and it holds.
 - Each transfer copies in a thread of its own, so other requests of the
   client go on.
 - **A `load` whose descriptor ends early.** If the descriptor gives its end
