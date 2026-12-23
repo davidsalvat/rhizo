@@ -44,6 +44,9 @@ static LONGEST_DUE_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Blocks reported since boot.
 static REPORTED: AtomicUsize = AtomicUsize::new(0);
+/// Of those, blocks the host had been given before: handed out and freed
+/// again since (design D2 of `report-what-stays-free`).
+static AGAIN: AtomicUsize = AtomicUsize::new(0);
 
 /// How long a report waits for the device before it is given up on.
 pub(crate) const WAIT_NS: u64 = 1_000_000_000;
@@ -164,11 +167,18 @@ pub fn longest_ns() -> (u64, u64) {
 
 /// Blocks reported since boot.
 #[cfg_attr(
-    not(feature = "ktest"),
-    allow(dead_code, reason = "used by in-kernel tests")
+    not(any(feature = "ktest", feature = "bench-cell")),
+    allow(dead_code, reason = "used by in-kernel tests and the cell benchmarks")
 )]
 pub fn reported() -> usize {
     REPORTED.load(Ordering::Relaxed)
+}
+
+/// Of the blocks reported since boot, those reported before
+/// (design D2 of `report-what-stays-free`).
+#[cfg(feature = "bench-cell")]
+pub fn again() -> usize {
+    AGAIN.load(Ordering::Relaxed)
 }
 
 /// Reports every free block touched since its last report, a report of at
@@ -227,8 +237,9 @@ fn send(aged: bool) -> Option<(usize, usize)> {
         ));
         return None;
     }
-    give_back(&blocks[..n]);
+    let again = give_back(&blocks[..n], true);
     REPORTED.fetch_add(n, Ordering::Relaxed);
+    AGAIN.fetch_add(again, Ordering::Relaxed);
     Some((n, room))
 }
 
@@ -253,15 +264,20 @@ fn take_out(aged: bool, blocks: &mut [u64; REPORT_MAX]) -> (usize, usize) {
 
 /// Gives blocks the device has read back to the allocator, out of
 /// [`memory::OUT`] in the same step, which ends a round
-/// ([`memory::ROUNDS`]).
-fn give_back(blocks: &[u64]) {
+/// ([`memory::ROUNDS`]); if the host `used` them, notes that it did and
+/// returns how many it had been given before.
+fn give_back(blocks: &[u64], used: bool) -> usize {
     memory::with_frames(|f| {
+        let mut again = 0;
         for &at in blocks {
             f.return_reported(at);
+            again += usize::from(used && f.note_reported(at));
         }
         memory::OUT.fetch_sub(frames(blocks.len()), Ordering::Release);
         memory::ROUNDS.fetch_add(1, Ordering::Release);
-    });
+        again
+    })
+    .unwrap_or(0)
 }
 
 /// The frames of `n` blocks.
@@ -289,7 +305,7 @@ pub fn hold_as_reported(rounds: usize, hold_ns: u64, held: impl FnOnce(u64)) {
         while crate::cell::now_ns() - t0 < hold_ns {
             core::hint::spin_loop();
         }
-        give_back(round);
+        give_back(round, false);
     }
 }
 

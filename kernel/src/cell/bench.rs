@@ -448,10 +448,15 @@ fn benchmarks(console: &mut impl Console) {
     }
     // The longest stretch a CPU spent reporting free blocks, from the idle
     // loop and on the running path (task 2.7 of `park-idle-cells`).
+    // And the blocks reported, those of them reported before included
+    // (design D2 of `report-what-stays-free`).
     let (look, due) = crate::balloon::longest_ns();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
-        "rhizo-balloon longest_idle_look_ns={look} longest_running_report_ns={due}"
+        "rhizo-balloon longest_idle_look_ns={look} longest_running_report_ns={due} \
+         reported_blocks={} again_blocks={}",
+        crate::balloon::reported(),
+        crate::balloon::again()
     );
 }
 
