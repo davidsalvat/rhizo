@@ -87,6 +87,7 @@ impl Host {
             live.ready = Ready::default();
             s.running += 1;
             s.on_cpu[0] = id;
+            s.taken[0] = now;
             s.idle &= !1;
             Some(live)
         });

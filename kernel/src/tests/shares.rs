@@ -12,6 +12,7 @@ use rhizo_sched::SLICE_NS;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(domains_share_by_weight, 45),
     ktest_case!(root_weights_share_a_cpu, 25),
+    ktest_case!(a_cell_run_to_its_pause_is_charged_once),
     ktest_case!(cpu_cap_holds, 25),
     ktest_case!(exclusive_sets_hold, 25),
     ktest_case!(reparented_root_takes_its_set, 25),
@@ -144,6 +145,37 @@ fn root_weights_share_a_cpu() {
         assert!(host.kill(id));
     }
     assert!(host.tree().is_empty());
+}
+
+/// While cells share by weight, a cell the host runs slice after slice to
+/// its pause, before its turn, is charged each slice from its own start
+/// (design D23), and the others still get their turns.
+fn a_cell_run_to_its_pause_is_charged_once() {
+    let mut host = Host::new();
+    let mut root = |args: &[&[u8]]| {
+        let id = spawn(&mut host, "spin", args);
+        parent(&mut host, id, 0);
+        let spec = Spec {
+            weight: 300,
+            ..Spec::default()
+        };
+        host.place(id, HOST, spec, 0).expect("placed");
+        id
+    };
+    let (held, other) = (root(&[b"ms", b"60"]), root(&[]));
+    let charged = |host: &mut Host, id| host.charged_ns(id).expect("shared by weight");
+    let t0 = now_ns();
+    host.run_to_pause(held, b"spinning", Pause::Waits)
+        .expect("asleep after 60 ms");
+    let elapsed = now_ns() - t0;
+    let (used, before) = (charged(&mut host, held), charged(&mut host, other));
+    assert!(used >= 2 * SLICE_NS, "it ran for {used} ns: several slices");
+    assert!(used <= elapsed, "charged {used} ns in {elapsed} ns");
+    host.step();
+    assert!(charged(&mut host, other) > before, "the other cell runs");
+    for id in [held, other] {
+        assert!(host.kill(id));
+    }
 }
 
 /// Spec `cell-hierarchy`, "Capped subtree": a subtree of two spinning
