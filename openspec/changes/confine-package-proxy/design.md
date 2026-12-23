@@ -2,14 +2,14 @@
 
 ## D1. A child of the same program
 
-The parent binds the listening socket, reads the configuration and the
-lockfile, and starts `/proc/self/exe` with a hidden command. The child gets
-the socket and a pipe as descriptors and everything else closed. The lockfile, the token and the
-configuration come through the pipe: arguments show in `ps`.
+The parent binds the listening socket, reads the configuration, the lockfile
+and the root certificates, and starts `/proc/self/exe` with a hidden command.
+The child gets the listening socket and one end of a socket pair, and every
+other descriptor closed. The lockfile, the tokens, the certificates and the
+configuration come through the pair: arguments show in `ps`.
 
-The parent goes on being the only one that decides: it registers a build,
-ends it, and reads its summary, one line each way. If the child dies the
-build fails; it is not started again.
+The parent decides: it registers a build, ends it, and reads its summary. If
+the child dies the build fails; it is not started again.
 
 Lost alternatives:
 
@@ -21,57 +21,120 @@ Lost alternatives:
   would need TLS, a persistent cache and egress to the index, and the builder a
   channel to it. Too much for this change, which does not stand in its way.
 
-## D2. Two layers, because neither is enough
+## D2. The parent opens the connections
 
-**Landlock** (files, TCP ports, signals), set by the child on itself:
+The child sends one byte, `index` or `files`: never a name, a port or an
+address. The parent looks up the configured host, connects, and answers with
+the socket (`SCM_RIGHTS`) or with a refusal. Any other byte ends the build.
 
-- read and write below `proxy/cache` only; read `/etc/resolv.conf`,
-  `/etc/hosts`, `/etc/nsswitch.conf` and the libraries name lookup loads;
-- `connect` over TCP only to the ports of `index` and `files`, and 53;
-- no `bind` over TCP: its socket is bound already;
-- where the kernel has it (6.12), no signal or abstract Unix socket outside.
+So a proxy that is taken over reaches the two hosts it is for and no other.
+Rules on ports would not give that: Landlock's name a port, not a host, exist
+only since Linux 6.7, and leave UDP open until a later version still: with
+`AF_INET` allowed, a taken-over proxy could send datagrams to anyone.
 
-Landlock rules name ports, not addresses. The proxy may therefore connect to
-any host on the index's port. The check of hosts at each redirect stays, but
-in the same process: a proxy that is taken over can reach others there.
+The parent never reads what comes over those sockets. TLS stays in the child,
+so the parent parses nothing but one byte and the lines of D5. A name server's
+answer is parsed by the parent's C library, as in every other `rhizo` command.
 
-**seccomp**, because Landlock does not cover connecting to a Unix socket by
-its path in the kernels in use, and the control socket is one:
+**Limits, kept by the parent:** one connection being opened at a time, 30 s to
+open it, 1,000 for each build, none for a build that ended. A child that asks
+past them ends the build. `rhizo proxy` serves many builds through one child
+and cannot tell whose connection it opens, so there the limit is 1,000 in any
+hour, and past it requests upstream fail until the hour is over.
 
-- `socket` for `AF_INET`, `AF_INET6` and `AF_NETLINK` (name lookup) only;
-- no `execve`, `ptrace`, `process_vm_*`, `pidfd_getfd`, `io_uring_*`,
-  `bpf`, `mount` or `setns`: refused with `EPERM`.
+## D3. `ureq` with a connector of ours
 
-A list of what is refused, not of what is allowed: `rustls`, the allocator
-and the C library change what they call, and a list of allowed calls that
-breaks a build in production gets turned off. Unknown architectures of a call
-(`x32`, 32-bit) are killed, so the numbers cannot be read another way.
+`ureq::Agent::with_parts` (3.6.0) takes a `Connector` and a `Resolver`. Ours:
 
-Before both: `no_new_privs`, no core dump, not dumpable, and limits on
-memory (512 MiB) and descriptors (1024).
+- the resolver returns a fixed address and looks nothing up;
+- the connector asks the parent for a socket and wraps it for
+  `RustlsConnector`, which stays as it is, certificates checked in the child.
 
-## D3. What the parent believes
+What `ureq` lacks: `TcpTransport`, which wraps a `TcpStream`, is not exported,
+so we write that wrapper ourselves (`Transport`, four methods). All of it is
+under `ureq::unversioned`, which may change in a minor version but not in a
+patch, as its documentation says. `cli/Cargo.toml` therefore asks for `~3.6`.
+
+## D4. Two layers in the child, because neither is enough
+
+**Landlock's file rules**: read and write below `proxy/cache`, and nothing
+else. With no name lookup the child needs no `resolv.conf`, `hosts` or
+libraries: the certificates come from the parent, and what the program loads is
+loaded before. The first version (Linux 5.13) is enough, with two things to
+mind:
+
+- it refuses every rename to another directory, and the cache downloads into
+  `cache/tmp`: the temporary file moves beside its final name;
+- it cannot refuse `truncate` before 6.2, so seccomp does.
+
+**seccomp**, for what Landlock does not cover:
+
+| Refused | Why |
+|---|---|
+| `socket`, `socketpair`, `connect`, `bind`, `listen` | no connection but those it is given; the control socket is a path Landlock does not guard |
+| `sendto` with an address or `MSG_FASTOPEN`, `sendmsg`, `sendmmsg` | a socket whose connection ended could be connected again by sending; `sendmsg` also passes descriptors |
+| `io_uring_setup`, `io_uring_enter`, `io_uring_register` | they run other calls past the filter |
+| `execve`, `execveat`, `ptrace`, `process_vm_*`, `pidfd_open`, `pidfd_getfd`, `kill`, `tkill`, `tgkill`, `pidfd_send_signal` | other programs and processes |
+| `truncate`, `chmod`, `chown`, `setxattr`, `utimensat` and their variants | Landlock does not refuse them (the first before 6.2), and the child is the operator's user: it could open the operator's files to others |
+| `bpf`, `mount`, `setns`, `unshare`, `prctl` but for thread names | more rights, or fewer rules |
+
+Refused calls answer `EPERM`. The C library ends a program by signalling
+itself (`tgkill`): that call stays allowed for the child's own process number.
+
+It is a list of what is refused, not of what is allowed: `rustls`, the
+allocator and the C library change what they call, and a list of allowed calls
+that breaks a build gets turned off. A new kernel call is therefore allowed
+until someone adds it here. Calls of another architecture (`x32`, 32-bit) end
+the child, so the numbers cannot be read another way.
+
+Before both: `no_new_privs`, no core dump, not dumpable, and limits on memory
+(512 MiB) and descriptors (1024).
+
+## D5. What the parent believes
 
 The child's lines are bounded in length and count, parsed as one JSON object
 with known fields, and shown with control characters escaped. What a build
 installs does not rest on them: the builder checks each file against the
-lockfile's hash, and the host computes the tree's digest
-(`host-computes-tree-digest`). A child that lies can only fail a build or give
-the audit log false counts, which are marked as the proxy's word.
+lockfile's hash, and the host computes the tree's digest. A child that lies
+can only fail a build or give the audit log false counts, which are marked as
+the proxy's word.
 
-## D4. Order
+## D6. Order
 
-The root certificates are read, and the listening socket bound, before the
-confinement. Confinement comes before the first thread: Landlock and seccomp
-hold for the calling thread and those it starts later.
+Landlock and seccomp hold for the calling thread and those it starts later, so
+the child confines itself before its first thread and before it accepts.
 
-## D5. Cost
+## D7. A host without the file rules
 
-One process start per build, against seconds of installing. The byte path
-does not change. To be measured with the first task.
+`--proxy-can-read-my-files` lets the build go on where Landlock is missing. It
+is named for what is lost: the proxy could then read and write what the
+operator can. seccomp, the closed descriptors, the limits and the parent's
+connections still apply, so it still reaches no other host and no control
+socket. `rhizo` prints this at the start of the build and the audit log records
+it. Without seccomp's filters there is no flag: the build is refused.
+
+What was checked, by published version. Only the first was tried, and there
+only the call that asks Landlock for its version.
+
+| Kernel | Landlock | Source |
+|---|---|---|
+| 6.18.44, a cloud VM | version 7 | asked the kernel |
+| WSL2, 6.6.107.1, x86_64 and arm64 | on by default; its version has no TCP rules. seccomp filters on | Microsoft's published configuration; not tried |
+| Ubuntu 22.04, Fedora 35, Arch, Alpine | on by default | Landlock's authors, 2024; not tried |
+| RHEL 9.6 and its rebuilds | on by default since `5.14.0-568.el9` | Landlock's authors; not tried |
+
+Debian's stable kernels were not checked. A user's own `.wslconfig` or boot
+line can turn Landlock off anywhere: `rhizo` asks the running kernel.
+
+## D8. Cost
+
+One process start per build and one message per connection, against seconds of
+installing. The bytes of a file take the path they take today. To be measured
+with the first task.
 
 ## Not covered
 
-A flaw in the host's kernel, side channels, and the index's own traffic: a
-proxy taken over can still send out what it knows (the lockfile, the token of
-a build under way and the cache) and fill the cache's directory.
+A flaw in the host's kernel, and side channels. A proxy taken over can still
+send what it knows (the lockfile, a live build's token, the cache) to the index
+or the builder, fill the cache's directory, and see file names and dates outside
+it, which neither layer hides.
