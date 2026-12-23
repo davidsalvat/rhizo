@@ -92,19 +92,23 @@ pub fn init(net: &mut Net, now_ns: u64, seed: u64) {
     if let Some(config) = config {
         net.attach(&mut card, config, now_ns, seed);
     }
-    // The deny floor (design D7 of `add-cell-hierarchy`): the card's
-    // gateway and name servers, the host as the guest sees it, are always
-    // in it; carved out are the model endpoint and, for the kernels `xtask`
-    // tests and measures, its echo server (`echo=`, given to no other
-    // kernel), as `rhizo up --allow-host-port` would. At most two rules.
+    let _ = net.set_floor(&[], &carved());
+    LINK.with(|l| *l = Some(card));
+}
+
+/// What is carved out of the deny floor at boot (design D7 of
+/// `add-cell-hierarchy`), which always holds the card's gateway and name
+/// servers, the host as the guest sees it: the model endpoint and, for the
+/// kernels `xtask` tests and measures, its echo server (`echo=`, given to
+/// no other kernel), as `rhizo up --allow-host-port` would. At most two
+/// rules.
+pub fn carved() -> alloc::vec::Vec<Rule> {
     let opts = options();
-    let carved: alloc::vec::Vec<Rule> = [opts.llm, opts.echo]
+    [opts.llm, opts.echo]
         .into_iter()
         .flatten()
         .filter_map(|(ip, port)| Rule::new(Proto::Tcp, ip, 32, port, port))
-        .collect();
-    let _ = net.set_floor(&[], &carved);
-    LINK.with(|l| *l = Some(card));
+        .collect()
 }
 
 /// The egress policy `model` (design D7 of `add-cell-hierarchy`): the
