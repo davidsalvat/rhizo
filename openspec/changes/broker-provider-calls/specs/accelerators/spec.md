@@ -7,6 +7,7 @@ While the broker waits for a hosted model's answer on one session, it
 SHALL go on answering every other session, those of the same connection
 among them. A provider's error, a timeout or an answer it cannot read
 SHALL fail only the request that met it, and SHALL end no session.
+
 #### Scenario: A provider that takes its time
 - **WHEN** a provider holds back its answer to one session's turn and a session of another domain sends a turn on the same connection
 - **THEN** the second is answered first, and the first once its provider answers
