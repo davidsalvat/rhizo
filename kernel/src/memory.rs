@@ -384,23 +384,31 @@ pub fn alloc_for_cell(count: usize) -> Option<u64> {
     .flatten()
 }
 
-/// Allocates `count` contiguous frames that a reserved cell's meter took
-/// out of what is set aside for it (design D4 of `add-cell-hierarchy`),
-/// keeping only what is set aside for the other reserved domains. The
-/// kernel's own reserve may serve them: the kernel heap draws on that
-/// reserve for what no meter counts (a cell's output, the kernel's tables,
-/// the rounding of each meter to whole frames), and those frames are not
-/// the reserved cell's to lose (finding S30 in `docs/security.md`).
+/// Allocates `count` contiguous frames set aside for a reserved cell
+/// (design D4 of `add-cell-hierarchy`), which leave `aside` under the same
+/// lock, so that no other CPU sees them free (design D5 of
+/// `count-inherited-memory`). Without `keep`, the kernel's own reserve may
+/// serve them: the kernel heap draws on that reserve for what no meter
+/// counts (a cell's output, the kernel's tables, the rounding of each meter
+/// to whole frames), and those frames are not the reserved cell's to lose
+/// (finding S30 in `docs/security.md`).
 #[cfg(feature = "cells")]
-pub fn alloc_set_aside(count: usize) -> Option<u64> {
+pub fn alloc_set_aside(count: usize, aside: &AtomicU64, keep: bool) -> Option<u64> {
     with_frames(|f| {
-        if (f.free_frames() as u64) < RESERVE.frames() + count as u64 {
+        // The `count` frames are among those kept.
+        let (free, kept) = (f.free_frames() as u64, kept_frames(f));
+        if free < kept + WATERMARK {
+            LOW.store(true, Ordering::Relaxed);
+        }
+        if free < if keep { kept } else { RESERVE.frames() } {
             return None;
         }
-        match count {
+        let phys = match count {
             1 => f.alloc(),
             _ => f.alloc_large(),
-        }
+        }?;
+        aside.fetch_sub(count as u64, Ordering::Relaxed);
+        Some(phys)
     })
     .flatten()
 }
