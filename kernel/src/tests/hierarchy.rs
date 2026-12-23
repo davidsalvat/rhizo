@@ -407,7 +407,8 @@ fn children_promoted_as_they_end() {
 
 /// A cell told that a child is gone gets another in its room by a request it
 /// sent already: the budget is back with the answer (spec `cell-hierarchy`,
-/// budgets).
+/// budgets). On one CPU no child can end while requests are served, so only
+/// more CPUs can show it wrong.
 fn a_child_told_gone_leaves_its_room() {
     use rhizo_control::cell::kernel;
     let mut host = Host::new();

@@ -715,7 +715,13 @@ fn promoter(stay: bool) -> i32 {
         // Refused if it is gone by now, or while those promoted before it
         // hold too much of the CPU weight, which they give back as they end.
         let mut e = ask(k, PROMOTE, p.get(), &[]).0;
+        let end = rhizo_cells::now_ns() + 15_000_000_000;
         while stay && e != 0 {
+            if rhizo_cells::now_ns() > end {
+                line(b"FAIL still not promoted: child", round as isize);
+                line(b"refused with", e);
+                return 1;
+            }
             rhizo_cells::sleep_ns(100_000);
             e = ask(k, PROMOTE, p.get(), &[]).0;
         }
@@ -787,7 +793,7 @@ fn refill() -> i32 {
             break; // the room of the one promoted went with it
         }
         let now = rhizo_cells::now_ns();
-        (took, since) = (now - since, now);
+        (took, since) = ((now - since).min(200_000_000), now);
         // Of no child: they take the time in which these two end.
         (0..REFUSED).for_each(|_| promote(b"none"));
         let first = 2 * round;
