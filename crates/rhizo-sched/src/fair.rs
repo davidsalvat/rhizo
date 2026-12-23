@@ -1245,6 +1245,21 @@ mod fair_shares {
         assert_eq!(order, [1, 2, 3, 1, 2, 3]);
     }
 
+    /// An entry taken to run before its turn is not picked again: the
+    /// others still run, and it does once it is queued again.
+    #[test]
+    fn a_taken_entry_leaves_the_others_their_turns() {
+        for cpus in [1, 2] {
+            let mut s = Scheduler::fair(cpus);
+            domains(&mut s, &[100, 100], &[1, 1]);
+            assert_eq!(s.take(0), Some(0));
+            assert_eq!(s.next_oldest(0), Some(100), "{cpus} CPUs");
+            assert_eq!(s.next_oldest(0), None);
+            s.requeue(0, 0);
+            assert_eq!(s.next_oldest(0), Some(0));
+        }
+    }
+
     #[test]
     fn a_switchable_scheduler_is_round_robin_until_a_fair_is_put_in() {
         let mut s = Scheduler::switchable(1);
