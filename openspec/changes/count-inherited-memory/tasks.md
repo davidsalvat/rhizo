@@ -26,3 +26,4 @@ reason the proposal gives; the pull request shows both results.
 ## 4. Cost
 
 - [ ] 4.1 `cargo xtask bench --icount-only` on both architectures before and after, with `cell.fork_insns`, `cell.cow_fault` and `cell.fork_touch` in the pull request, and throwaway counts, with a limit and without, of a frame given back, a fork, the end of a cell and `freeze`. No baseline is raised
+- [ ] 4.2 Count the tables of shared frames from the start of RAM, not from address 0. On AArch64 Firecracker RAM starts at 2 GiB, so 2 MiB of each VM's tables are never used and the host backs them from the first shared page. The price is a subtraction on the fork and fault paths: measure `cell.fork_insns`, `cell.cow_fault` and `cell.resume_insns` on both architectures, and decide by them
