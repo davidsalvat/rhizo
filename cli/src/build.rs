@@ -201,12 +201,9 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
         // This save holds the token: it is never written, and dropped here.
         let ready = started.and_then(|(id, watch)| {
             until(&mut client, id, watch, Some(&tag), "ready")?;
-            let t0 = std::time::Instant::now();
             client.call(&Request::Suspend(id))?;
             let mut files = review::snapshot_files(&save(&mut client, id)?, &arch)?;
-            let read = review::contents(&mut files)?;
-            println!("TEMPORARY first save {:?}", t0.elapsed());
-            Ok((id, watch, read))
+            Ok((id, watch, review::contents(&mut files)?))
         });
         // Its token dies once it is ready, or failed (design D5).
         let ended = proxy.end(&token);

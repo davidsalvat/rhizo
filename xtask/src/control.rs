@@ -4400,53 +4400,6 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "an interrupted `rhizo module build` leaves no builder",
                 "status 143, and the last cell killed in `rhizo ps`",
             )?;
-            // TEMPORARY: how long a build of numpy's wheel takes.
-            let wheels = target_dir().join("cpython/wheels");
-            let numpy = std::fs::read_dir(&wheels).ok().and_then(|d| {
-                d.filter_map(|e| Some(e.ok()?.path()))
-                    .find(|p| p.to_string_lossy().contains("numpy-"))
-            });
-            if let Some(numpy) = numpy {
-                let sha = crate::cpython::sha256(&numpy)?;
-                let to = module_cache.join(&sha);
-                let name = numpy
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                std::fs::copy(&numpy, &to).map_err(|e| e.to_string())?;
-                std::fs::write(to.with_extension("name"), &name).map_err(|e| e.to_string())?;
-                let l = files.join("numpy.txt");
-                std::fs::write(&l, format!("numpy==2.5.4 --hash=sha256:{sha}\n"))
-                    .map_err(|e| e.to_string())?;
-                for import in [false, true] {
-                    let l = l.to_string_lossy();
-                    let mut words = vec![
-                        "module",
-                        "build",
-                        &*l,
-                        "--name",
-                        "numpy",
-                        "--version",
-                        "2.5",
-                        "--out",
-                        &out_arg,
-                        "--offline",
-                    ];
-                    if import {
-                        words.extend(["--import", "numpy"]);
-                    }
-                    let t0 = Instant::now();
-                    let (good, out) = rhizo_run(&words)?;
-                    let said: Vec<&str> = out.lines().rev().take(8).collect();
-                    println!(
-                        "::notice title=numpy build on {}::import {import}, good {good}, {:?}: {}",
-                        vmm.id(),
-                        t0.elapsed(),
-                        said.join(" | ")
-                    );
-                }
-            }
             // What a package's import may do to its build, the builder being
             // suspended, saved and resumed before it (change
             // `host-computes-tree-digest`): one that changes its own file,
