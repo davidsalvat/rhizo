@@ -6,11 +6,16 @@ The figures in the proposal come from the diagnostic branches `diag-main`, `diag
 
 ## D1. Measure, then choose (no code of A or B before the figures)
 
-**The runs.** One bench run per option, on one runner class: A, B and C, each with the counters. Runs on the same branch cancel each other, so each option gets its own branch.
+**The runs.**
+- At least 3 bench runs of each of A, B and C, on `intel-xeon-6975p-c`, the class CI gates on. Three runs show each option's own spread, which one run cannot.
+- The two counters need one run per option: on main they came out the same in each of 20 VMs.
+- Each option gets its own branch, because runs on the same branch cancel each other. Runs are dispatched one round at a time.
+- A run that lands on another class is kept, but not used for the choice. Another run is dispatched until each option has 3 runs on that class.
 
-**The choice.** The option with the smallest `density.busy_backed_bytes` whose gated timings are within main's own spread on that class (main's last runs there) is chosen. If A's figure is within 10 % of B's, A is chosen: it is less code and costs nothing on the running path.
+**The choice (decided by the coordinator).** B is the default. A is chosen only if B shows a cost in the gated timings that A does not: a median outside main's own spread on that class, where A's is inside it. C is kept only if both cost more than it does.
+- The reason is what A means for a real host. A VM where one agent always works never goes quiet for a second. So with A, it keeps backed the memory of every cell that ended, the thousand forks of the metric included, for as long as that agent works. For us, a VM that never goes quiet is the common case.
 
-**The spec deltas** are written for B, which keeps most of today's text. If A is chosen, task 1.3 rewrites the `physical-memory` delta to remove the running path, before any code.
+**The spec deltas** are written for B, the default. If A is chosen, task 1.3 rewrites the `physical-memory` delta to remove the running path, before any code.
 
 **What is not settled by this.** The host's time per fault. The figure that stands in for it is the count of blocks taken again, multiplied by 512 first touches.
 
@@ -25,7 +30,12 @@ The figures in the proposal come from the diagnostic branches `diag-main`, `diag
 
 - The harness of `density.returned_bytes` (task 3.2 of `park-idle-cells`) reads the VMM's proportional set size.
 - This metric reads it after 1,000 forks of an idle template have ended. Meanwhile one cell allocates and frees 8 MiB every 50 ms for 10 s, so no CPU idles for a period and the quiet path does not run.
-- C and B give memory back during those 10 s, and A does not. The metric is the cost of A, in bytes.
+- C and B give memory back during those 10 s, and A does not.
+- **The peak, and the most A can lose here.**
+  - The VM peaks with the 1,000 forks live: about 28 MiB of their own (`density.cell_bytes`, about 28.5 KiB a fork), on top of the template and the busy cell's 8 MiB.
+  - At the end, the forks' memory is free, and so is the busy cell's 8 MiB between two of its rounds.
+  - So A can keep at most about 28 MiB backed that B and C give back. The busy cell's own 8 MiB is reused every 50 ms, and no option should report it.
+- **This is one workload.** It shows the case where A looks worst: a burst that ended, beside work that never stops. It does not show a VM whose peak is its steady state.
 - Lower is better. Its baseline comes with the pull request that adds it, in the next baseline pull request.
 
 ## Alternatives

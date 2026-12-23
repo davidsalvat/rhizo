@@ -22,7 +22,7 @@ The period of the first path has no length in time. It is the time between two r
 
 ## What Changes
 
-This proposal measures first and decides after (design D1). It decides between:
+This proposal measures first and decides after (design D1). B is the default (decided by the coordinator). It decides between:
 - **A. Drop the first path.** The quiet path alone gives memory back, about a second after the VM goes quiet. A VM that never goes quiet gives back nothing until it does.
 - **B. Keep the first path, for blocks free for at least a second.** A period of the first path ends only when it has lasted at least `QUIET_NS` (1 s, `rhizo_mm::quiet`). The time is passed in, as the quiet path takes it (rule 2).
 - **C. Keep it as it is.**
@@ -30,7 +30,7 @@ This proposal measures first and decides after (design D1). It decides between:
 What the proposal adds:
 - **Two counters, shown by `cargo xtask bench` and not gated** (D2): `balloon.reported_blocks` and `balloon.again_blocks`, the blocks reported a second time. They cost one bit per block (64 bytes per GiB) and one load and one or per reported block.
 - **A metric of memory while busy** (D3): `density.busy_backed_bytes`. It is the VMM's proportional set size at the end of a run that ends 1,000 forks and keeps working for 10 s without going quiet. It is measured as `density.returned_bytes` is (task 3.2 of `park-idle-cells`), and starts after that task.
-- **One bench run of each of A, B and C on the same runner class** (D1), counted against the metric, the counters and the gated timings (`cell.suspend_p90_us`, `workload.agent_fork_us`, `workload.numpy_warm_us`). The choice and its figures go in this change before any code of A or B.
+- **At least 3 bench runs of each of A, B and C on `intel-xeon-6975p-c`** (D1), counted against the metric, the counters and the gated timings (`cell.suspend_p90_us`, `workload.agent_fork_us`, `workload.numpy_warm_us`). The choice and its figures go in this change before any code of A or B.
 
 ## Impact
 

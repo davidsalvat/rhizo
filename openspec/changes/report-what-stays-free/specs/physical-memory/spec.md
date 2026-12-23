@@ -24,7 +24,11 @@ nothing without the device.
 
 #### Scenario: Two rounds within a second
 - **WHEN** a workload frees more than the threshold, allocates it again and frees it again, twice within a second
-- **THEN** none of its blocks is reported until a second has passed since they were freed
+- **THEN** the report at the second threshold takes none of its blocks, because the period has not lasted a second
+
+#### Scenario: Memory that stays free while cells run
+- **WHEN** cells that touched 32 MiB end, and other cells keep freeing more than the threshold every 100 ms without the VM going quiet
+- **THEN** their blocks are reported between one and two periods of a second after they were freed
 
 #### Scenario: No device
 - **WHEN** the VM has no balloon device

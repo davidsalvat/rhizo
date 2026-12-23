@@ -6,7 +6,7 @@ Starts after #507 and task 3.2 of `park-idle-cells` (D3 needs its harness).
 
 - [ ] 1.1 The counters `balloon.reported_blocks` and `balloon.again_blocks` in the `rhizo-balloon` line, shown by `cargo xtask bench`, not gated (D2); verify a host test of the bitmap's count in `rhizo-mm`, and that a bench run on main prints them
 - [ ] 1.2 `density.busy_backed_bytes` (D3); verify `cargo xtask bench` prints it per VMM that offers page reporting
-- [ ] 1.3 One bench run each of A, B and C on one runner class, and the choice with its figures written in the design (D1); verify the figures are in `design.md` before 2.1
+- [ ] 1.3 At least 3 bench runs each of A, B and C on `intel-xeon-6975p-c` (one with the counters is enough for them), and the choice with its figures written in the design, B unless it costs more than A in the gated timings (D1); verify the figures are in `design.md` before 2.1
 
 ## 2. The choice
 
