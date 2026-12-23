@@ -472,6 +472,14 @@ fn benchmarks(console: &mut impl Console) {
         crate::balloon::reported(),
         crate::balloon::again()
     );
+    // Memory a busy VM keeps backed after a burst (design D3 of
+    // `report-what-stays-free`), in the first pass only, last but one: the
+    // host reads the VMM's memory at its two marks.
+    if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME
+        && busy_backed(&mut rhizo_hal::ConsoleWriter(console)).is_some()
+    {
+        let _ = writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-busy marked");
+    }
     // Memory given back to the host (task 3.2 of `park-idle-cells`), in
     // the first pass only, and last: after its full report, a later
     // benchmark would make the host back its memory again in its timings.
@@ -480,9 +488,11 @@ fn benchmarks(console: &mut impl Console) {
     {
         let _ = writeln!(
             rhizo_hal::ConsoleWriter(console),
-            "rhizo-returned touched_bytes={} held_bytes={} broken_bytes={} unreported_bytes={}",
+            "rhizo-returned touched_bytes={} held_bytes={} heap_bytes={} broken_bytes={} \
+             unreported_bytes={}",
             r.touched,
             r.held,
+            r.heap,
             r.broken,
             r.unreported
         );

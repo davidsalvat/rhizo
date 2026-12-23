@@ -25,6 +25,7 @@ The figures in the proposal come from the diagnostic branches `diag-main`, `diag
 - The bit is set when the device has used the report.
 - Printed in the `rhizo-balloon` line that `xtask` already shows (`longest_idle_look_ns`, `longest_running_report_ns`). Shown, not gated: the counts follow the benchmarks' order, not the code's speed.
 - On main the counts were the same in every one of 20 VMs. A change in them is a change of behaviour, and the pull request that makes it says so.
+- **Where the rest of the forks' memory is.** `density.returned_bytes` gave back 16 of the 22 MiB the forks took (TCG, one run). The `rhizo-returned` line also prints, from the allocator's counts before the forks and after their report, what is not free again (`held_bytes`, the kernel heap's pages among it as `heap_bytes`), what is free but in blocks partly in use (`broken_bytes`) and what lies in whole blocks left unreported (`unreported_bytes`). Shown, not gated.
 
 ## D3. `density.busy_backed_bytes`
 
