@@ -2,7 +2,9 @@
 //! flowing down and the exposure check (design D8, D9).
 
 use super::{MIB, limits, rule, spec};
+use crate::grants::oracle;
 use crate::limits::{CHAIN_MAX, CHANNELS_MAX, HANDLES_MAX};
+use crate::tree::After;
 use crate::*;
 use proptest::prelude::*;
 
@@ -933,6 +935,9 @@ fn apply(w: &mut World, op: &Op) -> Result<Vec<u32>, Error> {
                 return Err(Error::Denied);
             }
             let ended = tree.end(id, 0, &mut || 999)?;
+            for &p in &ended.promoted {
+                grants.moved(tree, p);
+            }
             for gone in ended.gone.iter().chain([&id]) {
                 grants.cell_gone(*gone, &mut |_, _| {});
             }
@@ -1560,20 +1565,87 @@ fn a_bare_leaf_past_its_ceiling() {
     child(&mut t, 2, 1, Egress::Full, Egress::None);
     let g = Grants::new();
     assert_eq!(g.admits(&t, &[2]), Err(Error::Denied));
-    assert_eq!(g.exposed_by_walk(&t, 2), Err(Error::Denied));
+    assert_eq!(oracle::exposed(&g, &t, &[2], &[]), Err(Error::Denied));
     child(&mut t, 3, 1, Egress::None, Egress::None);
     assert_eq!(g.admits(&t, &[3]), Ok(()));
+    // Design D10: with a child and no handle end, it is not walked, and
+    // refused all the same.
+    child(&mut t, 4, 2, Egress::None, Egress::None);
+    assert_eq!(g.admits(&t, &[2]), Err(Error::Denied));
+    assert_eq!(oracle::admits(&g, &t, &[2]), Err(Error::Denied));
+}
+
+/// Design D10 of `park-idle-cells`: the check counts no handle end of a
+/// moved subtree under its new ancestors before the move is made, which
+/// is sound because a cell's ceiling is within its parent's, whatever
+/// moves it. A cell made, moved or given a ceiling wider than its
+/// parent's is refused, or has its ceiling narrowed to the parent's.
+#[test]
+fn ceilings_stay_within_the_parents() {
+    let mut t = root();
+    child(&mut t, 2, 1, Egress::None, Egress::None);
+    let wide = Spec {
+        ceiling: Some(Egress::Full),
+        ..spec(limits(MIB / 64, 0))
+    };
+    assert_eq!(
+        t.add_child(3, 2, wide.clone(), Actor::Host, &none),
+        Err(Error::Denied)
+    );
+    t.add_child(3, 1, wide, Actor::Host, &none).unwrap();
+    t.reparent(3, 2, Actor::Host, &none, 0, &mut || 999)
+        .unwrap();
+    assert_eq!(t.get(3).unwrap().ceiling(), &Egress::None);
+    assert!(
+        t.set_egress(3, Egress::None, Egress::Full, Actor::Host)
+            .is_err()
+    );
+}
+
+/// Design D10 of `park-idle-cells`, point 2: a subtree with handle ends
+/// moved under a cell whose ancestors have none yet is walked from them as
+/// the move would leave it. Cell 5 shares a channel with cell 2 (egress
+/// `full`); moved under 4, it would let 3 (ceiling `none`) reach 2.
+#[test]
+fn a_move_brings_its_ends() {
+    let mut t = root();
+    child(&mut t, 2, 1, Egress::Full, Egress::Full);
+    child(&mut t, 3, 1, Egress::None, Egress::None);
+    child(&mut t, 4, 3, Egress::None, Egress::None);
+    let small = Spec {
+        ceiling: Some(Egress::Full),
+        ..spec(limits(MIB / 64, 0))
+    };
+    t.add_child(5, 1, small, Actor::Host, &none).unwrap();
+    let mut ch = Channels::new();
+    let mut g = Grants::new();
+    let c = ch.create(&t, Actor::Cell(1), &none).unwrap();
+    let [e0, e1] = Channels::endpoints(c);
+    let all = Rights::SEND | Rights::RECEIVE;
+    g.grant(&t, &ch, Actor::Cell(1), Object::Endpoint(e0), ask(all, 5))
+        .unwrap();
+    g.grant(&t, &ch, Actor::Cell(1), Object::Endpoint(e1), ask(all, 2))
+        .unwrap();
+    let change = t
+        .plan_reparent(5, 4, Actor::Host, &none, 0, &mut || 999)
+        .unwrap();
+    let after = After::new(&t, &change);
+    assert_eq!(
+        oracle::admits(&g, after, change.cells()),
+        Err(Error::Denied)
+    );
+    assert_eq!(g.admits_change(&t, &change), Err(Error::Denied));
 }
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
 
-    /// Design D9 of `park-idle-cells`: after any operations, the exposure
-    /// check's walk reaches the cells the walk before it did, in the same
-    /// order, from every cell, either way; and a leaf holding no handle,
-    /// with none on it, is admitted as the walk would admit it.
+    /// Designs D9 and D10 of `park-idle-cells`: after any operations, the
+    /// exposure check around every cell answers as the unbounded check
+    /// before them (`oracle`), and so does a leaf holding no handle, with
+    /// none on it, which is admitted without the walk.
     #[test]
-    fn walks_and_bare_leaves_as_before(
+    fn checks_and_bare_leaves_as_the_oracle(
         steps in prop::collection::vec(arb_op(), 1..60),
     ) {
         let mut w = world_state();
@@ -1588,17 +1660,19 @@ proptest! {
             let _ = apply(&mut w, op);
         }
         for id in w.tree.iter().map(|n| n.id()) {
-            for from in [None, Some(id)] {
-                let (now, before) = w.grants.reach_both(&w.tree, id, from);
-                prop_assert_eq!(now, before, "from {}", id);
-            }
+            prop_assert_eq!(
+                w.grants.admits(&w.tree, &[id]),
+                oracle::admits(&w.grants, &w.tree, &[id]),
+                "around {}",
+                id
+            );
             let bare = w.tree.children(id).next().is_none()
                 && w.grants.held_by(id).next().is_none()
                 && w.grants.on(Object::Cell(id)).next().is_none();
             if bare {
                 prop_assert_eq!(
                     w.grants.admits(&w.tree, &[id]),
-                    w.grants.exposed_by_walk(&w.tree, id),
+                    oracle::exposed(&w.grants, &w.tree, &[id], &[]),
                     "leaf {}",
                     id
                 );
@@ -1670,4 +1744,491 @@ fn signal_right() {
     g.grant(&t, &ch, h, Object::Cell(2), ask(Rights::SIGNAL, 4))
         .unwrap();
     g.check(&t, &ch).unwrap();
+}
+
+/// A step of [`bounded_checks_as_the_oracle`]: an operation on the grants,
+/// a child made (egress `full` or `none`, cascading or promoted at its
+/// parent's end), a move, or a narrowing to egress `none`.
+#[derive(Debug, Clone)]
+enum Shift {
+    Op(Op),
+    Child(usize, bool, bool),
+    Reparent(usize, usize),
+    Narrow(usize, bool),
+}
+
+fn arb_move() -> impl Strategy<Value = Shift> {
+    prop_oneof![
+        6 => arb_op().prop_map(Shift::Op),
+        3 => (0usize..64, any::<bool>(), any::<bool>()).prop_map(|(c, f, p)| Shift::Child(c, f, p)),
+        1 => (0usize..64, 0usize..65).prop_map(|(c, t)| Shift::Reparent(c, t)),
+        1 => (0usize..64, any::<bool>()).prop_map(|(c, w)| Shift::Narrow(c, w)),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 300, ..ProptestConfig::default() })]
+
+    /// Design D10 of `park-idle-cells`: after random grants, transfers,
+    /// revocations, ends with promotions, children, moves and narrowings,
+    /// the bounded exposure check answers as the unbounded one (`oracle`)
+    /// around every cell, for a grant about to be made between any two
+    /// cells, and for every move or narrowing planned; and the kept counts
+    /// of handle ends equal counts made afresh (`check`).
+    #[test]
+    fn bounded_checks_as_the_oracle(
+        steps in prop::collection::vec((arb_move(), 0usize..64, 0usize..64, 0u16..0x1000), 1..50),
+    ) {
+        let mut w = world_state();
+        for (step, a, b, bits) in &steps {
+            let cells: Vec<u32> = w.tree.iter().map(|n| n.id()).collect();
+            if cells.is_empty() {
+                break;
+            }
+            let cell = |i: usize| cells[i % cells.len()];
+            match step {
+                Shift::Op(op) => {
+                    let _ = apply(&mut w, op);
+                }
+                Shift::Child(c, full, promote) => {
+                    let parent = cell(*c);
+                    let egress = match full {
+                        true => w.tree.get(parent).unwrap().egress().clone(),
+                        false => Egress::None,
+                    };
+                    w.next += 1;
+                    let s = Spec {
+                        egress,
+                        on_parent_end: if *promote { OnParentEnd::Promote } else { OnParentEnd::Cascade },
+                        ..spec(limits(MIB / 64, 0))
+                    };
+                    let _ = w.tree.add_child(w.next, parent, s, Actor::Host, &none);
+                }
+                Shift::Reparent(c, to) => {
+                    let (id, to) = (cell(*c), cells.get(to % (cells.len() + 1)).copied().unwrap_or(HOST));
+                    if let Ok(change) = w.tree.plan_reparent(id, to, Actor::Host, &none, 0, &mut || 999) {
+                        let checked = w.grants.admits_change(&w.tree, &change);
+                        let after = After::new(&w.tree, &change);
+                        prop_assert_eq!(checked, oracle::admits(&w.grants, after, change.cells()), "move of {} to {}", id, to);
+                        if checked.is_ok() {
+                            w.grants.room_to_move().unwrap();
+                            w.tree.make(change);
+                            w.grants.moved(&w.tree, id);
+                        }
+                    }
+                }
+                Shift::Narrow(c, wide) => {
+                    let id = cell(*c);
+                    let ceiling = if *wide { w.tree.get(id).unwrap().ceiling().clone() } else { Egress::None };
+                    if let Ok(change) = w.tree.plan_egress(id, Egress::None, ceiling, Actor::Host) {
+                        let checked = w.grants.admits_change(&w.tree, &change);
+                        let after = After::new(&w.tree, &change);
+                        prop_assert_eq!(checked, oracle::admits(&w.grants, after, change.cells()), "narrowing of {}", id);
+                        if checked.is_ok() {
+                            w.tree.make(change);
+                        }
+                    }
+                }
+            }
+            prop_assert_eq!(w.grants.check(&w.tree, &w.channels), Ok(()), "after {:?}", step);
+            let cells: Vec<u32> = w.tree.iter().map(|n| n.id()).collect();
+            if cells.is_empty() {
+                break;
+            }
+            let rights = Rights::from_bits(*bits & 0x0fff);
+            let (h, x) = (cells[a % cells.len()], cells[b % cells.len()]);
+            let (now, before) = w.grants.exposed_both(&w.tree, h, Object::Cell(x), rights);
+            prop_assert_eq!(now, before, "a grant on {} to {}", x, h);
+            for id in w.tree.iter().map(|n| n.id()) {
+                crate::grants::steps();
+                let admits = w.grants.admits(&w.tree, &[id]);
+                // A few steps for each unit charged (D10, P2).
+                let (steps, units) = (crate::grants::steps(), u64::from(w.grants.work_spent()));
+                prop_assert!(steps <= 3 * units, "{} steps for {} units", steps, units);
+                prop_assert_eq!(
+                    admits,
+                    oracle::admits(&w.grants, &w.tree, &[id]),
+                    "around {} after {:?}",
+                    id,
+                    step
+                );
+            }
+        }
+    }
+}
+
+/// The shapes of design D10's table, `n` cells with ceiling `none` under a
+/// parent with egress `full`: every grant that builds one is admitted, as
+/// the oracle admits it, within the bound. Returns the most work a grant
+/// took.
+fn shape(n: u32, kind: &str) -> u32 {
+    let mut t = Tree::new();
+    let top = Spec {
+        egress: Egress::Full,
+        ..spec(limits(1 << 40, 2 * n + 64))
+    };
+    t.add_root(1, top, 0).unwrap();
+    let mut ch = Channels::new();
+    let mut g = Grants::new();
+    let (mut most, mut made) = (0, 0);
+    let mut give = |t: &Tree, ch: &Channels, g: &mut Grants, by: Actor, o: Object, a: Ask| {
+        made += 1;
+        let holder = a.holder;
+        crate::grants::steps();
+        let r = g.grant(t, ch, by, o, a);
+        assert!(
+            r.is_ok(),
+            "{kind}: grant {made} on {o:?} to {holder}: {r:?}, {most} units before"
+        );
+        // The units charged bound the work done (D10, P2): a few steps a
+        // unit, the shifts of a walk's sorted few cells among them.
+        let (steps, units) = (crate::grants::steps(), u64::from(g.work_spent()));
+        assert!(
+            steps <= 3 * units,
+            "{kind}: grant {made}: {steps} steps for {units} units"
+        );
+        most = most.max(g.work_spent());
+    };
+    let worker = |t: &mut Tree, id: u32, parent: u32, cells: u32| {
+        let s = Spec {
+            egress: Egress::None,
+            ..spec(limits(MIB / 2 * u64::from(cells + 1), cells))
+        };
+        t.add_child(id, parent, s, Actor::Host, &none).unwrap();
+    };
+    let all = Rights::SEND | Rights::RECEIVE;
+    let hub = |t: &mut Tree, id: u32, egress: Egress| {
+        let s = Spec {
+            egress,
+            ..spec(limits(MIB / 2 * u64::from(n + 1), n))
+        };
+        t.add_child(id, 1, s, Actor::Host, &none).unwrap();
+    };
+    match kind {
+        "hub-parent" | "hub-sibling" => {
+            // A parent hub has network; a sibling hub reaches the
+            // workers, so it has none, as they do.
+            let parent = if kind == "hub-parent" { 2 } else { 1 };
+            hub(
+                &mut t,
+                2,
+                if parent == 2 {
+                    Egress::Full
+                } else {
+                    Egress::None
+                },
+            );
+            let [e0, e1] = Channels::endpoints(ch.create(&t, Actor::Cell(1), &none).unwrap());
+            give(
+                &t,
+                &ch,
+                &mut g,
+                Actor::Cell(1),
+                Object::Endpoint(e1),
+                ask(all, 2),
+            );
+            for id in 10..10 + n {
+                worker(&mut t, id, parent, 0);
+                give(
+                    &t,
+                    &ch,
+                    &mut g,
+                    Actor::Cell(1),
+                    Object::Endpoint(e0),
+                    ask(all, id),
+                );
+            }
+        }
+        "pipeline" => {
+            let mut last = None;
+            for id in 10..10 + n {
+                worker(&mut t, id, 1, 0);
+                if let Some(e1) = last {
+                    give(
+                        &t,
+                        &ch,
+                        &mut g,
+                        Actor::Cell(1),
+                        Object::Endpoint(e1),
+                        ask(all, id),
+                    );
+                }
+                let [e0, e1] = Channels::endpoints(ch.create(&t, Actor::Cell(1), &none).unwrap());
+                give(
+                    &t,
+                    &ch,
+                    &mut g,
+                    Actor::Cell(1),
+                    Object::Endpoint(e0),
+                    ask(all, id),
+                );
+                last = Some(e1);
+            }
+        }
+        "accelerator" => {
+            let terms = |sessions| AccelTerms {
+                models: 1,
+                budget: AccelBudget {
+                    sessions,
+                    ..AccelBudget::ZERO
+                },
+            };
+            g.register_accel(9, terms(n)).unwrap();
+            for id in 10..10 + n {
+                worker(&mut t, id, 1, 0);
+                let a = Ask {
+                    accel: terms(1),
+                    ..ask(Rights::INFER, id)
+                };
+                give(&t, &ch, &mut g, Actor::Host, Object::Accel(9), a);
+            }
+        }
+        "view" => {
+            let view = Object::View(7);
+            worker(&mut t, 10, 1, 0);
+            give(
+                &t,
+                &ch,
+                &mut g,
+                Actor::Host,
+                view,
+                ask(Rights::READ | Rights::WRITE, 10),
+            );
+            for id in 11..10 + n {
+                worker(&mut t, id, 1, 0);
+                give(&t, &ch, &mut g, Actor::Host, view, ask(Rights::READ, id));
+            }
+        }
+        managers => {
+            // A full tree of managers `depth` deep, as wide as `n` cells
+            // allow, each cell with a channel to its manager.
+            let depth: u32 = managers.trim_start_matches("managers-").parse().unwrap();
+            let fan = (1..)
+                .find(|f: &u32| (1..=depth).map(|d| f.pow(d)).sum::<u32>() >= n)
+                .unwrap();
+            let mut level = vec![1u32];
+            let mut next = 10;
+            for d in 1..=depth {
+                let below: u32 = (1..=depth - d).map(|k| fan.pow(k)).sum();
+                let mut made = Vec::new();
+                for &m in &level {
+                    for _ in 0..fan {
+                        if next >= 10 + n {
+                            break;
+                        }
+                        worker(&mut t, next, m, below);
+                        if m != 1 {
+                            let c = ch.create(&t, Actor::Cell(1), &none).unwrap();
+                            let [e0, e1] = Channels::endpoints(c);
+                            give(
+                                &t,
+                                &ch,
+                                &mut g,
+                                Actor::Cell(1),
+                                Object::Endpoint(e1),
+                                ask(all, m),
+                            );
+                            give(
+                                &t,
+                                &ch,
+                                &mut g,
+                                Actor::Cell(1),
+                                Object::Endpoint(e0),
+                                ask(all, next),
+                            );
+                        }
+                        made.push(next);
+                        next += 1;
+                    }
+                }
+                level = made;
+            }
+        }
+    }
+    assert_eq!(g.check(&t, &ch), Ok(()), "{kind}");
+    most
+}
+
+/// Design D10 of `park-idle-cells`, point 1 and the table of honest
+/// shapes: each at 1,000 cells fits the bound, so no later change takes
+/// one away unseen.
+#[test]
+fn honest_shapes_of_a_thousand_cells() {
+    for (kind, n) in [
+        ("hub-parent", 1000),
+        ("hub-sibling", 1000),
+        ("pipeline", 1000),
+        ("accelerator", 1000),
+        ("view", 1000),
+        ("managers-3", 1000),
+        ("managers-6", 1000),
+    ] {
+        let units = shape(n, kind);
+        assert!(units < CHECK_WORK_MAX, "{kind}: {units} units");
+    }
+}
+
+/// A channel between cells `a` and `b`, made by the root.
+fn link(t: &Tree, ch: &mut Channels, g: &mut Grants, a: u32, b: u32) -> Result<(), Error> {
+    let c = ch.create(t, Actor::Cell(1), &none)?;
+    let [e0, e1] = Channels::endpoints(c);
+    let all = Rights::SEND | Rights::RECEIVE;
+    g.grant(t, ch, Actor::Cell(1), Object::Endpoint(e0), ask(all, a))?;
+    g.grant(t, ch, Actor::Cell(1), Object::Endpoint(e1), ask(all, b))
+        .map(|_| ())
+}
+
+/// The exposure check around every cell answers as the oracle.
+fn as_the_oracle(t: &Tree, g: &Grants) {
+    for id in t.iter().map(|n| n.id()) {
+        assert_eq!(
+            g.admits(t, &[id]),
+            oracle::admits(g, t, &[id]),
+            "around {id}"
+        );
+    }
+}
+
+/// Design D10 of `park-idle-cells`: a group of walkers skips its walk when
+/// the cells its ceiling does not hold are all above it, and walks when
+/// they are too many to keep, around 8 and 9 of them: a manager with
+/// `full` linked to `extra` cells with `full`, and workers with `none`
+/// below it, one linked to the manager.
+#[test]
+fn groups_with_their_offenders_few_or_many_as_the_oracle() {
+    for extra in 4..=9 {
+        let mut t = root();
+        child(&mut t, 2, 1, Egress::Full, Egress::Full);
+        child(&mut t, 3, 2, Egress::None, Egress::None);
+        child(&mut t, 4, 2, Egress::None, Egress::None);
+        let mut ch = Channels::new();
+        let mut g = Grants::new();
+        for k in 0..extra {
+            child(&mut t, 10 + k, 1, Egress::Full, Egress::Full);
+            link(&t, &mut ch, &mut g, 2, 10 + k).unwrap();
+        }
+        // The offenders reach the workers only through their manager.
+        assert_eq!(link(&t, &mut ch, &mut g, 3, 2), Ok(()), "{extra} linked");
+        as_the_oracle(&t, &g);
+        // One reaching a worker directly is refused, few or many.
+        assert_eq!(
+            link(&t, &mut ch, &mut g, 4, 10),
+            Err(Error::Denied),
+            "{extra} linked"
+        );
+        as_the_oracle(&t, &g);
+    }
+}
+
+/// Design D10 of `park-idle-cells`: an offender that stops being above a
+/// group, by a move of the group or by its parent's end, makes it walk.
+#[test]
+fn an_offender_no_longer_above_as_the_oracle() {
+    let mut t = root();
+    child(&mut t, 2, 1, Egress::Full, Egress::Full);
+    child(&mut t, 5, 2, Egress::None, Egress::None);
+    let s = Spec {
+        egress: Egress::None,
+        ceiling: Some(Egress::None),
+        on_parent_end: OnParentEnd::Promote,
+        ..spec(limits(MIB, 2))
+    };
+    t.add_child(3, 5, s, Actor::Host, &none).unwrap();
+    let mut ch = Channels::new();
+    let mut g = Grants::new();
+    link(&t, &mut ch, &mut g, 3, 2).unwrap();
+    as_the_oracle(&t, &g);
+
+    // Moved beside its manager's parent: the manager is no longer above.
+    let change = t
+        .plan_reparent(3, 1, Actor::Host, &none, 0, &mut || 999)
+        .unwrap();
+    let after = After::new(&t, &change);
+    assert_eq!(
+        oracle::admits(&g, after, change.cells()),
+        Err(Error::Denied)
+    );
+    assert_eq!(g.admits_change(&t, &change), Err(Error::Denied));
+
+    // Its parent ends and it is promoted: the same.
+    let ended = t.end(5, 0, &mut || 999).unwrap();
+    assert_eq!(ended.promoted, [3]);
+    g.moved(&t, 3);
+    g.cell_gone(5, &mut |_, _| {});
+    assert_eq!(g.admits(&t, &[3]), Err(Error::Denied));
+    as_the_oracle(&t, &g);
+}
+
+/// Design D10 of `park-idle-cells`: a cell whose two `cascade` children
+/// have 513 `promote` children each ends: its end promotes 1,026 cells,
+/// more than a cell can have children, and leaves room to refuse every
+/// one of them. Their check in one hold costs only the one with handles:
+/// the others, with no handle end, pass on their own.
+#[test]
+fn promotions_past_a_parents_children_are_checked_for_free() {
+    let mut t = Tree::new();
+    let s = Spec {
+        egress: Egress::Full,
+        weight: crate::limits::WEIGHT_MAX,
+        ..spec(limits(4096 * MIB, 2048))
+    };
+    t.add_root(1, s, 0).unwrap();
+    let narrow = |l, on_parent_end| Spec {
+        egress: Egress::None,
+        ceiling: Some(Egress::None),
+        on_parent_end,
+        // Each promoted root takes a part of the root's weight.
+        weight: crate::limits::WEIGHT_MAX,
+        ..spec(l)
+    };
+    let add = |t: &mut Tree, id, parent, s| t.add_child(id, parent, s, Actor::Host, &none).unwrap();
+    add(
+        &mut t,
+        2,
+        1,
+        narrow(limits(2048 * MIB, 1100), OnParentEnd::Cascade),
+    );
+    let mut kept = Vec::new();
+    for b in [3, 4] {
+        add(
+            &mut t,
+            b,
+            2,
+            narrow(limits(1024 * MIB, 520), OnParentEnd::Cascade),
+        );
+        for k in 0..513 {
+            let id = 100 + 1000 * (b - 2) + k;
+            add(&mut t, id, b, narrow(limits(MIB, 0), OnParentEnd::Promote));
+            kept.push(id);
+        }
+    }
+    let mut ch = Channels::new();
+    let mut g = Grants::new();
+    link(&t, &mut ch, &mut g, kept[0], kept[1]).unwrap();
+    let ended = t.end(2, 0, &mut || 999).unwrap();
+    assert_eq!(ended.unfit.first(), None);
+    assert_eq!(ended.promoted.len(), 1026);
+    assert!(ended.refused.is_empty() && ended.refused.capacity() >= 1026);
+    for &p in &ended.promoted {
+        g.moved(&t, p);
+    }
+    for gone in ended.gone.iter().chain([&2]) {
+        g.cell_gone(*gone, &mut |_, _| {});
+    }
+    g.begin_hold();
+    for &p in &ended.promoted {
+        assert_eq!(g.admits_promoted(&t, p), Ok(()), "cell {p} kept");
+    }
+    let all = g.work_spent();
+    g.end_hold();
+    g.begin_hold();
+    for &p in &kept[..2] {
+        g.admits_promoted(&t, p).unwrap();
+    }
+    assert_eq!(
+        all,
+        g.work_spent(),
+        "the cells without handles cost nothing"
+    );
+    g.end_hold();
 }

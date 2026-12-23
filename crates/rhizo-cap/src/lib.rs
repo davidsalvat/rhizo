@@ -38,7 +38,9 @@ mod tree;
 pub use channels::{Channels, ROOM, Recv};
 pub use egress::{Egress, Proto, Rule};
 pub use ended::forgotten;
-pub use grants::{AccelBudget, AccelTerms, AccelUse, Ask, Gone, Grant, Grants, Object, Rights};
+pub use grants::{
+    AccelBudget, AccelTerms, AccelUse, Ask, CHECK_WORK_MAX, Gone, Grant, Grants, Object, Rights,
+};
 pub use tree::{
     Actor, Change, Ended, HOST, Label, Limits, Mode, NetBudget, Node, OnDeadline, OnParentEnd,
     Spec, Tree, Waits,
@@ -87,6 +89,9 @@ pub enum Error {
     /// A message with more than [`limits::MESSAGE_HANDLES_MAX`] handles
     /// (`ETOOMANYREFS`).
     TooManyRefs,
+    /// An exposure check that would pass its bound of work (`EMLINK`,
+    /// design D10 of `park-idle-cells`).
+    TooComplex,
 }
 
 #[cfg(test)]

@@ -258,11 +258,11 @@ fn benchmarks(console: &mut impl Console) {
     );
     // Channels and handles (task 2.9 of `add-cell-hierarchy`), still
     // before the language runtimes for the AArch64 instruction counts.
-    let [rtt, pass, revoke, grant] = channels();
+    let [rtt, pass, revoke, grant, policed] = channels();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-chan channel_rtt_ns={rtt} handle_pass_ns={pass} revoke_ns={revoke} \
-         grant_ns={grant}"
+         grant_ns={grant} handle_pass_policed_ns={policed}"
     );
     // Host operations on a cell among grants it has nothing to do with
     // (change `index-grants-per-cell`): before the runtimes, for the
@@ -420,6 +420,14 @@ fn benchmarks(console: &mut impl Console) {
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-save diff_ns={save} diff_bytes={save_bytes} track_fault_ns={fault}"
+    );
+    // The exposure check near its bound of work (design D10 of
+    // `park-idle-cells`): after every figure the instruction counts gate
+    // and the diff save's, which it would move.
+    let [check, units] = exposure();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-exposure check_ns={check} units={units}"
     );
     // How evenly domains share a CPU (design D23 of `add-cell-hierarchy`):
     // a second of time, so in timed runs only, and last of the cell
