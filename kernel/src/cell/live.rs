@@ -114,6 +114,20 @@ pub(super) struct OnDemand {
     pub(super) wx: WxRanges,
 }
 
+impl OnDemand {
+    /// The size of the page holding `addr` that is still only in the
+    /// snapshot, if one is: after a try to restore it, there was no memory,
+    /// and nothing else may be mapped in its place. Asked only where
+    /// something would be: the faults that restore or copy a page do not.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn owed(&self, addr: u64) -> Option<PageSize> {
+        let lazy = self.lazy.as_ref()?;
+        let i = lazy.snapshot.find(addr).filter(|&i| lazy.pending[i])?;
+        Some(lazy.snapshot.page(i).size)
+    }
+}
+
 /// The snapshot of a lazily resumed cell and which of its pages are still
 /// only in the snapshot.
 #[derive(Debug)]
@@ -151,7 +165,7 @@ impl Lazy {
 
     /// Restores the page containing `addr` if it is still pending.
     #[inline]
-    pub(super) fn page_in(&mut self, pt: &PageTable<Format>, meter: &Meter, addr: u64) -> Paged {
+    pub(super) fn page_in(&mut self, pt: &PageTable<Format>, meter: &Meter, addr: u64) -> bool {
         match meter.limit() < Quota::NONE.frames() {
             false => self.restore(pt, &mut cell_frames(meter), addr),
             true => self.restore_counted(pt, meter, addr),
@@ -162,7 +176,7 @@ impl Lazy {
     /// counts the page already.
     #[cold]
     #[inline(never)]
-    fn restore_counted(&mut self, pt: &PageTable<Format>, meter: &Meter, addr: u64) -> Paged {
+    fn restore_counted(&mut self, pt: &PageTable<Format>, meter: &Meter, addr: u64) -> bool {
         let done = meter.restoring(|| self.restore(pt, &mut cell_frames(meter), addr));
         if self.left == 0 {
             meter.expect(0);
@@ -170,16 +184,16 @@ impl Lazy {
         done
     }
 
-    fn restore(&mut self, pt: &PageTable<Format>, frames: &mut impl Frames, addr: u64) -> Paged {
+    fn restore(&mut self, pt: &PageTable<Format>, frames: &mut impl Frames, addr: u64) -> bool {
         let Some(i) = self.snapshot.find(addr).filter(|&i| self.pending[i]) else {
-            return Paged::Nothing;
+            return false;
         };
         if self
             .snapshot
             .restore_page(i, pt, &mut DirectMap, frames)
             .is_err()
         {
-            return Paged::NoMemory(self.snapshot.page(i).size);
+            return false;
         }
         let page = self.snapshot.page(i);
         // A 2 MiB page may have come back as 4 KiB pages: each its own.
@@ -193,7 +207,7 @@ impl Lazy {
         }
         self.pending[i] = false;
         self.left -= 1;
-        Paged::Done
+        true
     }
 
     /// Frames the pages still pending take as they are restored: theirs,
@@ -261,7 +275,7 @@ impl Lazy {
         for i in 0..self.pending.len() {
             if self.pending[i] {
                 let virt = self.snapshot.page(i).virt;
-                let _ = self.page_in(pt, meter, virt);
+                self.page_in(pt, meter, virt);
             }
         }
         self.left == 0

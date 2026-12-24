@@ -202,9 +202,6 @@ pub(super) fn run_slice(
                 user::enter_user(live.cell.root, live.tag, flush, live.cell.regs_mut())
             };
             live.clean |= flushed_on(cpu);
-            // Set where a page of the snapshot finds no memory, asked in that
-            // arm alone: no other fault pays for it.
-            let mut short = false;
             match trap {
                 Trap::Syscall => {
                     let (outcome, shrank) = syscall(&mut live, pt, fp_mine, None);
@@ -275,19 +272,10 @@ pub(super) fn run_slice(
                     if fault.missing_page().is_some_and(|addr| {
                         live.demand.lazy.as_mut().is_some_and(|l| {
                             let _p = cost::scope(Part::Fault);
-                            let paged = l.page_in(&pt, &live.frames, addr);
-                            short = matches!(paged, Paged::NoMemory(_));
-                            paged != Paged::Nothing
+                            l.page_in(&pt, &live.frames, addr)
                         })
                     }) =>
                 {
-                    if short {
-                        // Nothing else is mapped there: the cell's fault.
-                        match cell_fault(&mut live, key, &fault) {
-                            Some(back) => break 'thread back,
-                            None => continue 'thread,
-                        }
-                    }
                     prof::add(Count::LazyFaults, 1);
                     if live.demand.lazy.as_ref().is_some_and(|l| l.left == 0) {
                         live.demand.lazy = None; // fully restored: drop the snapshot
@@ -296,10 +284,11 @@ pub(super) fn run_slice(
                 }
                 Trap::Fault(fault)
                     if fault.missing_page().is_some_and(|addr| {
-                        sharing(live.shares, || {
-                            let frames = &mut cell_frames(&live.frames);
-                            grow_stack(&pt, &mut CellTlb::new(None), frames, addr)
-                        })
+                        live.demand.owed(addr).is_none()
+                            && sharing(live.shares, || {
+                                let frames = &mut cell_frames(&live.frames);
+                                grow_stack(&pt, &mut CellTlb::new(None), frames, addr)
+                            })
                     }) =>
                 {
                     live.clean = flushed_by_kernel_on(cpu);
@@ -332,10 +321,17 @@ pub(super) fn run_slice(
                     if wx_fault(&mut live, &pt, cpu, &fault) {
                         continue;
                     }
-                    match cell_fault(&mut live, key, &fault) {
-                        Some(back) => break 'thread back,
-                        None => continue 'thread,
+                    if live.cell.signals.is_some() && signals::fault(&mut live, None, key, &fault) {
+                        continue 'thread;
                     }
+                    let mut services = KernelServices {
+                        capture: live.output.as_mut(),
+                        echo: live.echo,
+                        random: &mut live.random,
+                        fp_in_cpu: false,
+                    };
+                    fault.report(&mut services, live.cell.id);
+                    break 'thread Back::End(Ending::Fault);
                 }
             }
         }
@@ -369,24 +365,6 @@ pub(super) fn run_slice(
         fp_save_thread(&mut live, key);
     }
     give_back(shared, cpu, live, back);
-}
-
-/// The cell's own fault: a signal of it (`None`), or its end, reported in
-/// its output. Out of the slice's code.
-#[cold]
-#[inline(never)]
-fn cell_fault(live: &mut Live, key: u64, fault: &user::UserFault) -> Option<Back> {
-    if live.cell.signals.is_some() && signals::fault(live, None, key, fault) {
-        return None;
-    }
-    let mut services = KernelServices {
-        capture: live.output.as_mut(),
-        echo: live.echo,
-        random: &mut live.random,
-        fp_in_cpu: false,
-    };
-    fault.report(&mut services, live.cell.id);
-    Some(Back::End(Ending::Fault))
 }
 
 /// How a slice ends when a signal ends the cell, out of the slice's code.

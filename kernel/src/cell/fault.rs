@@ -58,14 +58,19 @@ impl Pager<Format, DirectMap> for CellPager<'_, '_> {
         addr: u64,
         write: bool,
     ) -> Paged {
-        if let Some(lazy) = &mut self.0.lazy {
-            let paged = lazy.page_in(pt, self.2, addr);
-            if paged != Paged::Nothing {
-                return paged;
-            }
+        if self
+            .0
+            .lazy
+            .as_mut()
+            .is_some_and(|lazy| lazy.page_in(pt, self.2, addr))
+            || (write && resolve_write(pt, self.1, self.2, addr))
+        {
+            return Paged::Done;
         }
-        match (write && resolve_write(pt, self.1, self.2, addr))
-            || grow_stack(pt, self.1, &mut cell_frames(self.2), addr)
+        if let Some(size) = self.0.owed(addr) {
+            return Paged::NoMemory(size);
+        }
+        match grow_stack(pt, self.1, &mut cell_frames(self.2), addr)
             || wx_page_in(&self.0.wx, self.1, self.2, pt, addr, write)
         {
             true => Paged::Done,
@@ -279,6 +284,7 @@ pub(super) fn back_wx(
     let (mem, frames) = (&mut DirectMap, &mut cell_frames(&live.frames));
     let wx = &live.demand.wx;
     wx.contains(addr)
+        && live.demand.owed(addr).is_none()
         && may_take(&live.frames, FRAME_SIZE)
         && sharing(live.shares, || {
             space::back_wx(pt, mem, tlb, frames, wx, addr)
