@@ -253,10 +253,12 @@ pub fn fp_load(state: &FpState) {
     }
     if FXSAVE_LEAK.load(Ordering::Relaxed) {
         // SAFETY: CR0.TS is clear and x87 enabled; `fnclex` drops pending
-        // exceptions so `fild` cannot raise one, `emms` empties the x87
-        // stack so its push cannot overflow, and `FP_SCRUB` is a kernel
-        // static, always mapped. Only x87 state changes, and `FXRSTOR`
-        // below replaces all of it but the pointers.
+        // exceptions and comes first: with CR0.NE, `emms` or `fild` before
+        // it would raise, in the kernel, an error the previous cell left
+        // pending. `emms` empties the x87 stack so the push of `fild`
+        // cannot overflow, and `FP_SCRUB` is a kernel static, always
+        // mapped. Only x87 state changes, and `FXRSTOR` below replaces all
+        // of it but the pointers.
         unsafe {
             asm!(
                 "fnclex",
@@ -276,9 +278,9 @@ pub fn fp_load(state: &FpState) {
     }
 }
 
-/// Enables UMIP, SMEP and SMAP, and PCIDs when the CPU has them; returns the highest tag cells may use
-/// (4095), or 0 without PCIDs (every switch flushes). Call once, on the
-/// boot CPU, before the others start.
+/// Enables UMIP, SMEP and SMAP, and PCIDs when the CPU has them; returns
+/// the highest tag cells may use (4095), or 0 without PCIDs (every switch
+/// flushes). Call once, on the boot CPU, before the others start.
 pub fn init_tags() -> u16 {
     enable_user_guards();
     FXSAVE_LEAK.store(fxsave_leaks(), Ordering::Relaxed);

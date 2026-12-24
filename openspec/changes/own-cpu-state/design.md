@@ -72,8 +72,18 @@ class 0x2c, for the CPUs that can trap floating-point exceptions. As with
 19, `si_code` is 0, where Linux says which error it was: that is in the
 saved FP state, which this does not read.
 
+With NE the kernel's own x87 instructions could meet an error that a cell
+left pending. There are two, in `fp_load`'s scrub of the x87 pointers, and
+`FNCLEX`, which does not wait, comes before them; `FXSAVE` and `FXRSTOR` do
+not wait either.
+
 ## D5. Not tested
 
 No runner has an AArch64 CPU under KVM, so `SCTLR_EL1` is tested under
 QEMU's emulation only. Nothing the tests run on has activity monitors or
 traps floating-point exceptions on AArch64.
+
+That `FNCLEX` comes first in the scrub (D4) is not held by a test either:
+with it removed, the test of a pending error still passes under QEMU. The
+scrub runs only there, where `EMMS` and `FILD` let the pending error by, and
+on AMD CPUs without `XSAVEERPTR`, which no runner has.

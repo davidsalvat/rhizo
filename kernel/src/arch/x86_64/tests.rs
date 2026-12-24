@@ -173,7 +173,7 @@ fn kpti_leaves_cells_only_the_entry_pages() {
 fn user_guards_are_on() {
     let guards = super::user::user_guards();
     assert_eq!(super::user::user_guards_on(), guards);
-    if guards != 0b11 << 20 {
+    if guards >> 20 != 0b11 {
         use rhizo_hal::Console;
         super::console::BootConsole.write_bytes(b"(SMEP or SMAP missing on this CPU) ");
     }
@@ -196,17 +196,16 @@ fn has_a_local_table(_: u64) -> u64 {
     u64::from(readable)
 }
 
-/// Spec `isolation`, "No descriptor table in a cell's memory", on every
-/// CPU. LDTR reads 0 as a CPU starts too, so its table is asked for.
-/// Spec `isolation`, "CPU state is the kernel's own": on every CPU, CR0 and
-/// CR4 hold the bits the kernel sets and no other, and no entry but the
-/// kernel's is open.
+/// Spec `isolation`, "CPU state is the kernel's own": on every CPU, CR0, CR4
+/// and EFER hold the bits the kernel sets and no other, and no entry but
+/// the kernel's is open.
 fn every_cpu_runs_on_the_kernel_s_state() {
     every_cpu(own_state);
 }
 
 fn own_state(_: u64) -> u64 {
-    use super::cpu::{CR0, CR4, rdmsr};
+    use super::cpu::{CR0, CR4, EFER, EFER_BITS, rdmsr};
+    const LMA: u64 = 1 << 10; // set by the CPU: long mode is active
     const TS: u64 = 1 << 3;
     const PCIDE: u64 = 1 << 17;
     let (cr0, cr4): (u64, u64);
@@ -215,6 +214,10 @@ fn own_state(_: u64) -> u64 {
     assert_eq!(cr0 & !TS, u64::from(CR0), "CR0");
     let guards = super::user::user_guards();
     assert_eq!(cr4 & !PCIDE, u64::from(CR4) | guards, "CR4");
+    // SAFETY: EFER exists on every CPU with long mode.
+    let efer = unsafe { rdmsr(EFER) };
+    let auto_ibrs = super::speculation::auto_ibrs();
+    assert_eq!(efer, u64::from(EFER_BITS) | LMA | auto_ibrs, "EFER");
     for msr in [0x174, 0xC000_0083, 0xC000_0102] {
         // SAFETY: SYSENTER_CS, CSTAR and KERNEL_GS_BASE exist on every CPU
         // with long mode.
@@ -232,6 +235,8 @@ fn every_cpu(check: fn(u64) -> u64) {
     }
 }
 
+/// Spec `isolation`, "No descriptor table in a cell's memory", on every
+/// CPU. LDTR reads 0 as a CPU starts too, so its table is asked for.
 fn no_cpu_has_a_local_descriptor_table() {
     every_cpu(has_a_local_table);
 }

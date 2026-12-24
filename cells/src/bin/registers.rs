@@ -10,6 +10,9 @@
 //! - `load S` (x86_64): loads selector `S` in FS over a thread pointer of
 //!   8, and in GS, and prints where each segment then starts; or the cell
 //!   ends, where it may not load `S`;
+//! - `pending N` (x86_64): leaves an x87 error pending over `N` yields and
+//!   then meets it, which must end the cell; `x87 N`: uses the x87 over `N`
+//!   yields and prints `x87 ok`;
 //! - `table fs` or `table gs` (x86_64): writes a segment descriptor in its
 //!   own memory and loads it, which must end the cell;
 //! - `copies N`: sets its thread pointer, prints `ready` and sleeps 20 ms
@@ -84,6 +87,42 @@ mod registers {
                 _ => asm!("smsw {:e}", out(reg) _),
             }
         }
+    }
+
+    /// Divides 1 by 0 on the x87 with that error unmasked, which leaves it
+    /// pending until the next x87 instruction that waits; yields `n` times
+    /// and then runs one.
+    pub fn pending(n: usize) {
+        // SAFETY: only x87 state changes, which nothing else here uses.
+        unsafe {
+            asm!("fninit", "fldcw [{}]", "fld1", "fldz", "fdivp",
+                 in(reg) &0x37bu16, options(nostack));
+        }
+        super::print(b"pending\n");
+        for _ in 0..n {
+            super::yield_now();
+        }
+        super::print(b"waiting\n");
+        // SAFETY: as above.
+        unsafe { asm!("fwait", options(nostack)) };
+        super::print(b"lost\n");
+    }
+
+    /// Holds a number on the x87 stack across each of `n` yields, with every
+    /// error unmasked.
+    pub fn x87(n: usize) {
+        let mut sum = 0u32;
+        for _ in 0..n {
+            // SAFETY: as in `pending`; the stack is empty again below.
+            unsafe { asm!("fninit", "fldcw [{}]", "fld1", in(reg) &0x340u16, options(nostack)) };
+            super::yield_now();
+            // SAFETY: as above; `sum` is a writable word.
+            unsafe {
+                asm!("fld1", "faddp", "fistp dword ptr [{}]", in(reg) &mut sum, options(nostack))
+            };
+            super::check(sum == 2, "x87 state changed");
+        }
+        super::print(b"x87 ok\n");
     }
 
     pub fn load(selector: usize) {
@@ -265,6 +304,10 @@ fn main() -> i32 {
         Some(b"closed") => registers::closed(n),
         Some(b"load") => registers::load(n),
         Some(b"copies") => copies(n, arg(3).is_some()),
+        #[cfg(target_arch = "x86_64")]
+        Some(b"pending") => registers::pending(n),
+        #[cfg(target_arch = "x86_64")]
+        Some(b"x87") => registers::x87(n),
         #[cfg(target_arch = "x86_64")]
         Some(b"table") => registers::table(arg(2) == Some(b"gs")),
         _ => {
