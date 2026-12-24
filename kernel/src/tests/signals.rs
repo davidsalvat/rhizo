@@ -837,6 +837,7 @@ fn syscall_fuzzer_with_handlers() {
 fn a_timer_wakes_a_cell_whose_threads_all_wait() {
     for arg in [&b""[..], b"blocked"] {
         let mut host = Host::new();
+        host.wait_unwatched();
         let args: &[&[u8]] = if arg.is_empty() {
             &[b"timer-threads"]
         } else {
