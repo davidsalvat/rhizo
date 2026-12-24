@@ -169,11 +169,33 @@ refused too, and saves work again as soon as an append does.
 The line is in the file, not yet synced: a crash of the host within a second
 can still lose it.
 
+**What "left" means.** The record left the VM once the host's side of the
+vsock has taken it from the device. It is then in a buffer of the host, and in
+the log only once `rhizo up`'s server has read and appended it. A server that
+dies in between takes it with it, although the save went on. Who can lose a
+record that way:
+
+- A client of `rhizo scope`: none. It gets no byte before the record is in the
+  log (below).
+- `rhizo save`: its own record is a second line, which it writes to the log by
+  itself.
+- A client that speaks the protocol on the server's own socket: one save for
+  each such client that waits for its replies, as the server appends a record
+  before it passes on the reply that follows. One that sends saves without
+  waiting has no such bound. While the server does not read, the vsock's
+  buffer is the bound: a record and its reply take about 140 bytes, so 256 KiB
+  hold about 1,900 saves. While it reads but cannot append, they wait in its
+  memory.
+
+The server answering each record once it has appended it would close this. It
+needs a new message, and each save would wait for a round trip to the server
+and for the append. It is left for later: only the operator reaches that
+socket, and the server's death ends the VM's connection, which is not hidden.
+
 *Rejected.* The server refusing the saves of scopes after a failed append: it
 lets one through at the moment the disk fills, and the server would have to
 keep state for what one look at the log tells. The host confirming each record
-to the kernel: a new message, and a kernel that waits in the middle of a
-request.
+to the kernel, in this change: see what "left" means, above.
 
 A line of the log that does not fit is taken back whole, and the hash chain
 goes on from the line before it, so `rhizo audit verify` still passes and the

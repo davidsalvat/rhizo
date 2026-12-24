@@ -97,7 +97,9 @@ the size and CRC-32C of the bytes loaded.
 ### Requirement: No save goes unrecorded
 If the record of a save cannot be kept or does not leave the VM within a
 second, the kernel SHALL refuse the save and send none of it. Until a record
-leaves again it SHALL wait 10 ms at most for each save. `rhizo scope`
+leaves again it SHALL wait 10 ms at most for each save. A record has left once
+the host's side of the channel has taken it; the server that writes the log may
+not have read it yet, and one that dies then loses it. `rhizo scope`
 SHALL give its client no byte of a save whose record is not in the audit log.
 
 #### Scenario: The host's disk is full
