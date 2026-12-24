@@ -1,0 +1,16 @@
+--- a/kernel/src/cell/asks.rs
++++ b/kernel/src/cell/asks.rs
+@@ -254,6 +254,13 @@
+         };
+         let mut served = 0;
+         while let Some(asked) = self.with_handles(|net, _, _| take(net)) {
++            // Now and then a pause, in which a new child may end.
++            let from = super::now_ns();
++            if (from >> 7) & 1 == 0 {
++                while super::now_ns() < from + 1_000_000 {
++                    core::hint::spin_loop();
++                }
++            }
+             self.settle();
+             served += 1;
+             let (id, reply, give) = match CellRequest::decode(&asked.bytes) {
