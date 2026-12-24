@@ -5506,7 +5506,7 @@ fn written_wheels(
     let name = format!("early\ntree {}\n.py", "ab".repeat(32));
     let wheel = crate::hostnet::wheel(&[(&name, b"ODD = '\\d'\n")]);
     match load(&pinned(&wheel)?, &wheel, "early") {
-        Err(e) if e.contains("a file name that cannot be printed") => {}
+        Err(e) if e.contains("| FAIL early\\ntree abab") => {}
         got => return Err(format!("a file name with line breaks: {got:?}")),
     }
     Ok(())
