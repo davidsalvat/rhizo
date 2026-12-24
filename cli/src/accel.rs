@@ -33,7 +33,7 @@ use rhizo_accel::{Budget, Dtype, Fingerprint, Layout, Rights, preimage};
 use rhizo_hal::testing::{FAKE_KV_BYTES, FakeAccelerator, FakeError};
 use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -99,9 +99,10 @@ pub trait Engine: Send {
         let _ = (session, request);
         false
     }
-    /// The calls it may have in flight at once.
-    fn places(&self) -> usize {
-        usize::MAX
+    /// Whether its server takes one call at a time; the other engines share
+    /// the broker's places.
+    fn one_call(&self) -> bool {
+        false
     }
     /// The session's KV state, as one block (design D7); refused by an
     /// engine that cannot give it.
@@ -264,8 +265,8 @@ impl Engine for Box<dyn Engine> {
     fn calls(&self, session: u32, request: &Request) -> bool {
         (**self).calls(session, request)
     }
-    fn places(&self) -> usize {
-        (**self).places()
+    fn one_call(&self) -> bool {
+        (**self).one_call()
     }
     fn export(&mut self, session: u32) -> Result<KvBlock, Failure> {
         (**self).export(session)
@@ -283,7 +284,7 @@ struct Session {
     /// The connection that opened it: no other reaches it, and it ends
     /// with it (design D3 of `authenticate-broker-link`).
     connection: u64,
-    domain: u32,
+    owner: Owner,
     rights: Rights,
     budget: Budget,
     /// Tokens in its context.
@@ -314,6 +315,27 @@ const WAITING_MAX: usize = 1024;
 const SESSION_BYTES_MAX: usize = 4 << 20;
 const DOMAIN_BYTES_MAX: usize = 16 << 20;
 const BYTES_MAX: usize = 64 << 20;
+
+/// Calls in flight on hosted models, in all and for one domain (design D3
+/// of `broker-provider-calls`).
+const CALLS_MAX: usize = 64;
+const DOMAIN_CALLS_MAX: usize = 16;
+
+/// The calls that wait for a place together: one domain's, on the engine
+/// that takes one call at a time, or on all those that share the places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Lane {
+    engine: Option<usize>,
+    owner: Owner,
+}
+
+/// A call in flight.
+#[derive(Debug)]
+struct InFlight {
+    lane: Lane,
+    engine: usize,
+    session: u32,
+}
 
 /// Who sent a request, where its replies go (nowhere in the tests that
 /// take them themselves), and the frame's header.
@@ -392,12 +414,12 @@ pub struct Broker<E> {
     /// The broker's number for the next session.
     next: u32,
     busy: HashMap<u32, Busy>,
-    /// The calls in flight: each one's engine and session.
-    calls: HashMap<u64, (usize, u32)>,
+    calls: HashMap<u64, InFlight>,
     /// The number of the next call.
     next_call: u64,
-    /// Sessions whose first waiting request waits for a place, in order.
-    places: VecDeque<u32>,
+    /// Sessions whose first waiting request waits for a place, in order;
+    /// first the lane that got one longest ago.
+    places: VecDeque<(Lane, VecDeque<u32>)>,
     /// Bytes of the requests waiting, for each domain that has any.
     bytes: HashMap<Owner, usize>,
 }
@@ -476,7 +498,7 @@ impl<E: Engine> Broker<E> {
                     && self.bytes.values().sum::<usize>() + bytes <= BYTES_MAX
                 {
                     if busy.is_none() {
-                        self.places.push_back(id);
+                        self.wait_place(id);
                     }
                     *self.bytes.entry(owner).or_default() += bytes;
                     let busy = self.busy.entry(id).or_default();
@@ -506,14 +528,43 @@ impl<E: Engine> Broker<E> {
     /// Session `id`, if it is one `domain` opened on `peer`'s connection.
     fn held(&self, peer: Peer, domain: u32, id: u32) -> Option<Session> {
         (self.sessions.get(&id).copied())
-            .filter(|s| s.connection == peer.connection && s.domain == domain)
+            .filter(|s| s.connection == peer.connection && s.owner.domain == domain)
     }
 
-    /// Whether `request` on `s` needs a call its engine has no place for.
+    /// Where the calls of `s` wait for a place.
+    fn lane(&self, s: &Session) -> Lane {
+        let alone = self.engines[s.engine].one_call();
+        Lane {
+            engine: alone.then_some(s.engine),
+            owner: s.owner,
+        }
+    }
+
+    /// Whether a call of `lane` has to wait.
+    fn full(&self, lane: &Lane) -> bool {
+        let shared = |c: &&Lane| c.engine == lane.engine;
+        let calls = || self.calls.values().map(|c| &c.lane).filter(shared);
+        match lane.engine {
+            Some(_) => calls().count() > 0,
+            None => {
+                calls().count() >= CALLS_MAX
+                    || calls().filter(|c| c.owner == lane.owner).count() >= DOMAIN_CALLS_MAX
+            }
+        }
+    }
+
+    /// Whether `request` on `s` needs a call, and has to wait for a place.
     fn no_place(&self, s: &Session, request: &Request) -> bool {
-        let engine = &self.engines[s.engine];
-        engine.calls(s.inner, request)
-            && self.calls.values().filter(|c| c.0 == s.engine).count() >= engine.places()
+        self.engines[s.engine].calls(s.inner, request) && self.full(&self.lane(s))
+    }
+
+    /// Has the first request session `id` has waiting wait for a place.
+    fn wait_place(&mut self, id: u32) {
+        let lane = self.lane(&self.sessions[&id]);
+        match self.places.iter_mut().find(|p| p.0 == lane) {
+            Some((_, ids)) => ids.push_back(id),
+            None => self.places.push_back((lane, [id].into())),
+        }
     }
 
     /// Runs `request` up to its replies, or to its call. One that panics
@@ -531,8 +582,13 @@ impl<E: Engine> Broker<E> {
             Ok(Ran::Call(what, call)) => {
                 self.next_call += 1;
                 let number = self.next_call;
-                let engine = self.sessions[&id].engine;
-                self.calls.insert(number, (engine, id));
+                let s = &self.sessions[&id];
+                let in_flight = InFlight {
+                    lane: self.lane(s),
+                    engine: s.engine,
+                    session: id,
+                };
+                self.calls.insert(number, in_flight);
                 self.busy.entry(id).or_default().call = Some((number, asked, what));
                 step.jobs.push(Job {
                     number,
@@ -571,7 +627,14 @@ impl<E: Engine> Broker<E> {
 
     /// Fails what session `id` waits for: it ends.
     fn end(&mut self, id: u32, step: &mut Step) {
-        self.places.retain(|&p| p != id);
+        if let Some(lane) = self.sessions.get(&id).map(|s| self.lane(s)) {
+            self.places.retain_mut(|(of, ids)| {
+                if *of == lane {
+                    ids.retain(|&p| p != id);
+                }
+                !ids.is_empty()
+            });
+        }
         if let Some(mut busy) = self.busy.remove(&id) {
             if let Some((_, asked, what)) = busy.call.take() {
                 step.replies.push((asked, no_session(id)));
@@ -632,9 +695,10 @@ impl<E: Engine> Broker<E> {
     /// made, and starts what waited for it.
     fn finished(&mut self, number: u64, answer: Option<Answer>, time_us: u64) -> Step {
         let mut step = Step::default();
-        let Some((engine, id)) = self.calls.remove(&number) else {
+        let Some(call) = self.calls.remove(&number) else {
             return step;
         };
+        let (engine, id) = (call.engine, call.session);
         step.session = id;
         let of_call = |b: &&mut Busy| b.call.as_ref().is_some_and(|c| c.0 == number);
         // Not there: its session ended meanwhile, and nobody waits for it.
@@ -652,18 +716,34 @@ impl<E: Engine> Broker<E> {
             }
             self.advance(id, &mut step);
         }
-        while let Some(i) = self.places.iter().position(|id| {
-            let front = self.busy.get(id).and_then(|b| b.waiting.front());
-            front.is_none_or(|w| !self.no_place(&self.sessions[id], &w.request))
-        }) {
-            if let Some(id) = self.places.remove(i) {
+        while let Some(i) = self.places.iter().position(|p| !self.full(&p.0))
+            && let Some((lane, mut ids)) = self.places.remove(i)
+        {
+            let id = ids.pop_front();
+            if !ids.is_empty() {
+                self.places.push_back((lane, ids));
+            }
+            if let Some(id) = id {
+                self.next_waiting(id, &mut step);
                 self.advance(id, &mut step);
             }
         }
         step
     }
 
-    /// Runs what session `id` has waiting, up to its next call.
+    /// Runs the first request session `id` has waiting.
+    fn next_waiting(&mut self, id: u32, step: &mut Step) {
+        if let Some(busy) = self.busy.get_mut(&id)
+            && let Some(w) = busy.waiting.pop_front()
+        {
+            busy.bytes -= w.bytes;
+            self.leave(w.asked.owner(), w.bytes);
+            self.execute(w.asked, w.request, step);
+        }
+    }
+
+    /// Runs what session `id` has waiting, up to its next call, which waits
+    /// for its domain's turn.
     fn advance(&mut self, id: u32, step: &mut Step) {
         while let Some(busy) = self.busy.get(&id).filter(|b| b.call.is_none()) {
             let Some(front) = busy.waiting.front() else {
@@ -674,17 +754,11 @@ impl<E: Engine> Broker<E> {
                 }
                 return;
             };
-            if self.no_place(&self.sessions[&id], &front.request) {
-                self.places.push_back(id);
-                return;
+            let s = &self.sessions[&id];
+            if self.engines[s.engine].calls(s.inner, &front.request) {
+                return self.wait_place(id);
             }
-            if let Some(busy) = self.busy.get_mut(&id)
-                && let Some(w) = busy.waiting.pop_front()
-            {
-                busy.bytes -= w.bytes;
-                self.leave(w.asked.owner(), w.bytes);
-                self.execute(w.asked, w.request, step);
-            }
+            self.next_waiting(id, step);
         }
     }
 
@@ -761,17 +835,18 @@ impl<E: Engine> Broker<E> {
                 .iter()
                 .position(|e| e.model() == model)
                 .ok_or((Failure::NoModel, None))?;
+            let owner = Owner {
+                boot: peer.boot,
+                domain,
+            };
             let inner = self.engines[engine]
-                .open(Owner {
-                    boot: peer.boot,
-                    domain,
-                })
+                .open(owner)
                 .map_err(|f| (f, Some(engine)))?;
             let session = self.number(Session {
                 engine,
                 inner,
                 connection: peer.connection,
-                domain,
+                owner,
                 rights,
                 budget,
                 len: 0,
@@ -907,6 +982,25 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// How long a connection may take each MiB of its replies.
+const WRITE_TIME: Duration = Duration::from_secs(10);
+
+/// Writes `out` to `to`. One that does not take it in time is ended: the
+/// replies to come would wait for it, each on a thread.
+fn write(to: &Mutex<TcpStream>, out: &[u8], time: Duration) {
+    let to = locked(to);
+    for part in out.chunks(1 << 20) {
+        let until = Instant::now() + time;
+        if (http::Timed { stream: &to, until })
+            .write_all(part)
+            .is_err()
+        {
+            let _ = to.shutdown(Shutdown::Both);
+            return;
+        }
+    }
+}
+
 /// Does what a step leaves to do: each call on a thread of its own, with
 /// what follows from its answer.
 fn carry_out<E: Engine + 'static>(broker: &Arc<Mutex<Broker<E>>>, step: Step) {
@@ -927,22 +1021,27 @@ fn carry_out<E: Engine + 'static>(broker: &Arc<Mutex<Broker<E>>>, step: Step) {
                 }
             }
         };
-        // A connection that takes no replies holds its own sessions only.
+        // A connection that takes no replies holds up its own only.
         start(others);
-        let same = |a: &(Asked, Reply), b: &(Asked, Reply)| match (&a.0.to, &b.0.to) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        };
-        // One write for the replies of a request, not one for each.
-        for replies in step.replies.chunk_by(same) {
-            let mut out = Vec::new();
-            for (asked, reply) in replies {
-                reply.encode(asked.header, &mut out);
-            }
-            if let Some(to) = &replies[0].0.to {
-                // One that is gone gets none.
-                let _ = locked(to).write_all(&out);
-            }
+        // One write for each connection, not one for each reply.
+        let mut writes: Vec<(Arc<Mutex<TcpStream>>, Vec<u8>)> = Vec::new();
+        for (asked, reply) in &step.replies {
+            let Some(to) = &asked.to else {
+                continue;
+            };
+            let i = (writes.iter().position(|w| Arc::ptr_eq(&w.0, to))).unwrap_or_else(|| {
+                writes.push((Arc::clone(to), Vec::new()));
+                writes.len() - 1
+            });
+            reply.encode(asked.header, &mut writes[i].1);
+        }
+        // None waits for another's.
+        let first = (!writes.is_empty()).then(|| writes.remove(0));
+        for (to, out) in writes {
+            std::thread::spawn(move || write(&to, &out, WRITE_TIME));
+        }
+        if let Some((to, out)) = first {
+            write(&to, &out, WRITE_TIME);
         }
         start(own);
     }

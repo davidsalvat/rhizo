@@ -2,7 +2,7 @@
 //! `broker-provider-calls`): one connection, as the kernel's, to a broker
 //! on a fake hosted model that answers when the test lets it.
 
-use super::api::{Api, CALLS_MAX, Lifetime};
+use super::api::{Api, Lifetime};
 use super::llama::{Llama, tests as server};
 use super::tests::{KEY as VM_KEY, PEER, kernel};
 use super::*;
@@ -231,34 +231,156 @@ fn api_gateway_what_waits_is_bounded() {
     assert!(matches!(c.reply(again), Reply::Charge { .. }));
 }
 
-/// Design D3: past so many calls in flight, a turn waits for one to end.
+/// Spec `accelerators`, "One domain asks for too much": it has so many
+/// calls at its provider, and another domain's turn goes there at once.
 #[test]
-fn api_gateway_calls_in_flight_are_bounded() {
+fn api_gateway_a_domain_has_so_many_calls() {
+    let mut c = Client::new();
+    c.hold(true);
+    let mut turns = Vec::new();
+    for _ in 0..DOMAIN_CALLS_MAX + 4 {
+        let s = c.open(1);
+        turns.push(c.turn(1, s, SLOW));
+    }
+    let other = c.open(2);
+    let start = Instant::now();
+    while c.state.lock().unwrap().held < DOMAIN_CALLS_MAX {
+        assert!(start.elapsed() < Duration::from_secs(10), "too few calls");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let quick = c.turn(2, other, "quick");
+    c.text(quick);
+    assert_eq!(c.state.lock().unwrap().held, DOMAIN_CALLS_MAX);
+    c.hold(false);
+    for id in turns {
+        c.text(id);
+    }
+}
+
+/// Opens a session of `domain` with a turn: the session, and its call if
+/// there was a place.
+fn opened<E: Engine>(broker: &mut Broker<E>, domain: u32) -> (u32, Option<u64>) {
+    let open = Request::Open {
+        model: broker.engines[0].model(),
+        rights: Rights::INFER,
+        budget: Budget {
+            mem: 1 << 20,
+            ..Budget::ZERO
+        },
+    };
+    let [Reply::Opened { session }] = broker.handle(PEER, asked(domain).header, open)[..] else {
+        panic!("not opened");
+    };
+    let step = broker.request(asked(domain), turn(session, "x"), 0);
+    assert!(step.replies.is_empty());
+    (session, step.jobs.first().map(|j| j.number))
+}
+
+/// The sessions and the numbers of the calls that start as `call` ends.
+fn ends<E: Engine>(broker: &mut Broker<E>, call: u64) -> Vec<(u32, u64)> {
+    let step = broker.finished(call, None, 0);
+    step.jobs.iter().map(|j| (j.session, j.number)).collect()
+}
+
+/// Design D3: so many calls in all, and a free place goes to the waiting
+/// domains in turn, each one's calls in order. A session's own next turn
+/// does not go before them.
+#[test]
+fn api_gateway_places_go_to_domains_in_turn() {
     let url = "http://127.0.0.1:1";
     let api = Api::new(url, MODEL, KEY.into(), [5; 32], Lifetime::Short).unwrap();
     let mut broker = Broker::new(api);
-    let mut calls: Vec<(u32, Vec<Job>)> = (0..=CALLS_MAX)
-        .map(|_| {
-            let open = Request::Open {
-                model: broker.engines[0].model(),
-                rights: Rights::INFER,
-                budget: Budget::ZERO,
-            };
-            let [Reply::Opened { session: s }] = broker.handle(PEER, asked(1).header, open)[..]
-            else {
-                panic!("not opened");
-            };
-            let step = broker.request(asked(1), turn(s, "x"), 0);
-            assert!(step.replies.is_empty());
-            (s, step.jobs)
+    let mut calls: Vec<Vec<(u32, u64)>> = (1..=4)
+        .map(|domain| {
+            let place = |(session, call): (u32, Option<u64>)| (session, call.expect("a place"));
+            let calls = (0..DOMAIN_CALLS_MAX).map(|_| place(opened(&mut broker, domain)));
+            calls.collect()
         })
         .collect();
-    let (waits, none) = calls.pop().unwrap();
-    assert!(none.is_empty(), "one too many");
-    assert!(calls.iter().all(|c| c.1.len() == 1));
-    let step = broker.finished(calls[0].1[0].number, None, 0);
-    let started: Vec<u32> = step.jobs.iter().map(|j| j.session).collect();
-    assert_eq!(started, [waits]);
+    assert_eq!(broker.calls.len(), CALLS_MAX);
+    let [a, b, e, f, g] = [1, 1, 5, 5, 6].map(|domain| {
+        let (session, call) = opened(&mut broker, domain);
+        assert_eq!(call, None, "all places are taken");
+        session
+    });
+    // The session of the first call to end has a turn more.
+    let more = calls[1][0].0;
+    broker.request(asked(2), turn(more, "x"), 0);
+    // Domain 1 has all it may have until one of its own calls ends.
+    for (domain, starts) in [(2, e), (1, a), (2, g), (2, more), (2, f), (1, b)] {
+        let (_, call) = calls[domain - 1].remove(0);
+        let started: Vec<u32> = ends(&mut broker, call).iter().map(|c| c.0).collect();
+        assert_eq!(started, [starts], "after a call of domain {domain}");
+    }
+    assert!(broker.places.is_empty());
+}
+
+/// The one place of `llama-server` goes to the domains in turn too: one
+/// with many sessions has no more of it than one with one.
+#[test]
+fn accel_llama_goes_to_domains_in_turn() {
+    let server = server::Server::start(1);
+    let mut broker = Broker::new(Llama::new(&server.url, server::model()).unwrap());
+    let (first, call) = opened(&mut broker, 1);
+    broker.request(asked(1), turn(first, "x"), 0);
+    let [a, b, c, d] = [1, 1, 2, 3].map(|domain| opened(&mut broker, domain).0);
+    let (mut call, mut order) = (call.expect("a place"), Vec::new());
+    while let [(session, next)] = ends(&mut broker, call)[..] {
+        order.push(session);
+        call = next;
+    }
+    // The next turn of `first` came first, and waits behind its domain's.
+    assert_eq!(order, [a, c, d, b, first]);
+}
+
+/// Two ends of a connection.
+fn connected() -> (TcpStream, Arc<Mutex<TcpStream>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    near.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    (near, Arc::new(Mutex::new(listener.accept().unwrap().0)))
+}
+
+/// A connection that takes no replies holds up no other one's, before or
+/// after its own.
+#[test]
+fn accel_replies_wait_for_their_connection_only() {
+    let broker = Arc::new(Mutex::new(Broker::new(Fake::new(1 << 20))));
+    let [mut one, stuck, mut two] = [(); 3].map(|()| connected());
+    let reply = |to: &Arc<Mutex<TcpStream>>, tokens: usize| {
+        let asked = Asked {
+            to: Some(Arc::clone(to)),
+            ..asked(1)
+        };
+        let reply = Reply::Tokens {
+            session: 1,
+            done: true,
+            tokens: vec![0; tokens],
+        };
+        (asked, reply)
+    };
+    let mut replies = vec![reply(&one.1, 1)];
+    // More than the socket's buffers hold.
+    replies.extend((0..13).map(|_| reply(&stuck.1, 200_000)));
+    replies.push(reply(&two.1, 1));
+    let step = Step {
+        replies,
+        ..Step::default()
+    };
+    std::thread::spawn(move || carry_out(&broker, step));
+    for near in [&mut one.0, &mut two.0] {
+        near.read_exact(&mut [0]).expect("its reply in time");
+    }
+}
+
+/// And it is ended, so that no more wait for it.
+#[test]
+fn accel_a_connection_that_takes_no_replies_ends() {
+    let (mut stuck, to) = connected();
+    write(&to, &vec![0; 64 << 20], Duration::from_millis(200));
+    let mut got = Vec::new();
+    stuck.read_to_end(&mut got).expect("ended");
+    assert!(got.len() < 64 << 20, "it did not fit");
 }
 
 /// Spec `accelerators`, "A warm-up that fails".
