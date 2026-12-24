@@ -428,7 +428,7 @@ mod tests {
             &format!("3  sha256:{}", module::sha256(b"one")),
             &format!("3  sha256:{}", module::sha256(b"two")),
             "files they install are not shown",
-            "a-b==1.0",
+            "A.b==1.0",
         ] {
             assert!(text.contains(part), "{part} in {text}");
         }
