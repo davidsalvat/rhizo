@@ -167,6 +167,7 @@ fn rhizo(opts: &Options, guest: &Guest, mib: u16) -> Result<(Samples, String)> {
         pci_card: false,
         cpus: CPUS,
         pin: false,
+        clear_buffers: false,
         memory_mib: MEMORY_MIB,
         bench: Some(Bench::Compare { mib }),
         shard: None,

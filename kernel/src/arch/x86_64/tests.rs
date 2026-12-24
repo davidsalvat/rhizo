@@ -16,7 +16,89 @@ pub static ALL: &[TestCase] = &[
     ktest_case!(the_clock_runs_at_the_apic_timer_s_rate),
     ktest_case!(the_x87_scrub_follows_the_cpu),
     ktest_case!(x87_pointers_never_survive_a_load),
+    ktest_case!(clearing_the_buffers_changes_no_cell),
 ];
+
+/// With the clearing forced, every return to a cell clears the CPU's
+/// buffers once, through either instruction and with KPTI and without, and
+/// so does every halt; with it off, none does. Cells behave the same (spec
+/// `isolation`, CPU buffers cleared before a cell runs).
+fn clearing_the_buffers_changes_no_cell() {
+    use super::{cpu, speculation, user};
+    use core::sync::atomic::Ordering;
+
+    /// Every CPU's clearings on the two returns, and what ended each run.
+    fn counts() -> alloc::vec::Vec<([u64; 2], [u64; 3])> {
+        (0..crate::smp::count())
+            .map(|n| {
+                let [sysret, iret, _] = cpu::cleared(n);
+                let ends = user::ENTERED[n]
+                    .each_ref()
+                    .map(|n| n.load(Ordering::Relaxed));
+                ([sysret, iret], ends)
+            })
+            .collect()
+    }
+    fn halt(_: u64) -> u64 {
+        let before = cpu::cleared(cpu::index())[2];
+        crate::cell::timed_wait(1000);
+        cpu::cleared(cpu::index())[2] - before
+    }
+
+    for (clearing, kpti) in [(true, true), (true, false), (false, false), (false, true)] {
+        user::set_kpti(kpti);
+        user::set_clearing(clearing);
+        let before = counts();
+        for program in ["abi", "fault_null", "registers", "sleeper", "threads"] {
+            crate::tests::run_expected(program);
+        }
+        let mut host = crate::cell::Host::new();
+        let first = host
+            .spawn(crate::cell::test_image("forkme"), &[b"forkme"], true, true)
+            .expect("spawn");
+        while host.output(first) != Some(b"ready\n") {
+            host.step();
+        }
+        let forks = host.fork(first, 3).expect("fork");
+        let spinners = [(); 2].map(|()| {
+            host.spawn(
+                crate::cell::test_image("spin"),
+                &[b"spin", b"20"],
+                true,
+                true,
+            )
+            .expect("spawn")
+        });
+        host.run(|_| false);
+        for id in forks {
+            let f = host.finished(id).expect("ended");
+            assert_eq!(f.ending, crate::cell::Ending::Exit(0));
+            assert_eq!(f.output, b"own ok\n");
+        }
+        for id in spinners {
+            assert!(host.finished(id).is_some());
+        }
+        drop(host);
+        let (mut cleared, mut ended) = ([0; 2], [0; 3]);
+        for (cpu, (after, before)) in counts().iter().zip(&before).enumerate() {
+            let c = [0, 1].map(|i| after.0[i] - before.0[i]);
+            let e = [0, 1, 2].map(|i| after.1[i] - before.1[i]);
+            let entries: u64 = e.iter().sum();
+            let expected = if clearing { entries } else { 0 };
+            assert_eq!(c[0] + c[1], expected, "CPU {cpu}, KPTI {kpti}");
+            cleared = [0, 1].map(|i| cleared[i] + c[i]);
+            ended = [0, 1, 2].map(|i| ended[i] + e[i]);
+        }
+        assert!(ended.iter().all(|&n| n > 0), "every way out: {ended:?}");
+        assert!(cleared.iter().all(|&n| (n > 0) == clearing), "{cleared:?}");
+        assert_eq!(halt(0), clearing as u64);
+        for cpu in 1..crate::smp::count() {
+            crate::smp::post(cpu, halt, 0);
+            assert_eq!(crate::smp::join(cpu), clearing as u64, "CPU {cpu}");
+        }
+    }
+    user::set_clearing(speculation::clears());
+}
 
 /// The x87 pointers are scrubbed before each load exactly on AMD and Hygon
 /// CPUs without `XSAVEERPTR` and under QEMU's emulation (design D1 of

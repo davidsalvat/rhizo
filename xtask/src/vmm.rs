@@ -362,6 +362,9 @@ pub struct RunOptions {
     /// --pin`): QEMU names their threads, and Cloud Hypervisor never has
     /// two on hyperthreads of one core, whatever the threads' affinity.
     pub pin: bool,
+    /// Have the kernel clear the CPU's buffers although the CPU does not
+    /// show that it can (`rhizo up --clear-buffers`).
+    pub clear_buffers: bool,
     /// Memory of the VM, in MiB.
     pub memory_mib: u32,
     /// A reference workload for a `bench-cell` Rhizo kernel.
@@ -467,11 +470,15 @@ fn vhost_vsock_usable() -> bool {
 /// The console and exit options of a Rhizo kernel on `vmm`.
 fn rhizo_args(vmm: Vmm, kvm: bool, opts: &RunOptions) -> String {
     let args = vmm.rhizo_cmdline(kvm);
-    if opts.control {
+    let mut args = if opts.control {
         args.replace("console=e9", "console=serial")
     } else {
         args.to_string()
+    };
+    if opts.clear_buffers {
+        args += " clear-buffers";
     }
+    args
 }
 
 /// The `shard=I/N` and `selfcheck=NAME` options for a Rhizo command line,

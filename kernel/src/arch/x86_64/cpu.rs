@@ -38,6 +38,21 @@ macro_rules! entry_page {
     };
 }
 
+/// Test builds count the clearings of the CPU's buffers in `PerCpu`, right
+/// after each (the returns load the flags).
+#[cfg(all(feature = "cells", feature = "ktest"))]
+macro_rules! count_clearing {
+    ($offset:literal) => {
+        concat!("inc qword ptr gs:[", $offset, "]")
+    };
+}
+#[cfg(all(feature = "cells", not(feature = "ktest")))]
+macro_rules! count_clearing {
+    ($offset:literal) => {
+        ""
+    };
+}
+
 // ---------------------------------------------------------------------------
 // GDT and TSS
 // ---------------------------------------------------------------------------
@@ -146,6 +161,14 @@ pub struct PerCpu {
     /// Top of this CPU's trap stack (TSS `RSP0`), where `IRETQ` to a cell
     /// finds its frame (mapped for cells with KPTI).
     trap_top: AtomicU64,
+    /// The selector `VERW` takes from memory to clear the CPU's buffers
+    /// (the form with a register does not clear them): the kernel's
+    /// data segment.
+    #[cfg(feature = "cells")]
+    verw: AtomicU64,
+    /// Clearings before `SYSRETQ`, before `IRETQ` and before a halt.
+    #[cfg(feature = "ktest")]
+    cleared: [AtomicU64; 3],
 }
 
 /// Every CPU's per-CPU data, alone on its pages: with KPTI the cells'
@@ -168,6 +191,10 @@ pub(super) static PERCPU: AllPerCpu = AllPerCpu(
             user_cr3: AtomicU64::new(0),
             scratch: AtomicU64::new(0),
             trap_top: AtomicU64::new(0),
+            #[cfg(feature = "cells")]
+            verw: AtomicU64::new(0x10),
+            #[cfg(feature = "ktest")]
+            cleared: [const { AtomicU64::new(0) }; 3],
         }
     }; MAX_CPUS],
 );
@@ -205,6 +232,25 @@ pub fn index() -> usize {
     // (set before any Rust code, swapped only around cell code).
     unsafe { asm!("mov {}, gs:[0]", out(reg) index, options(nostack, readonly, preserves_flags)) };
     index as usize
+}
+
+/// Clears what this CPU's internal buffers hold, where its microcode does.
+#[cfg(feature = "cells")]
+pub(super) fn clear_buffers() {
+    // SAFETY: `VERW` only reads the selector in this CPU's `PerCpu` and
+    // changes ZF.
+    unsafe { asm!("verw word ptr gs:[72]", options(nostack, readonly)) };
+    #[cfg(feature = "ktest")]
+    PERCPU.0[index()].cleared[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// What CPU `cpu` cleared its buffers before: `SYSRETQ`, `IRETQ`, halts.
+#[cfg(feature = "ktest")]
+pub(super) fn cleared(cpu: usize) -> [u64; 3] {
+    PERCPU.0[cpu]
+        .cleared
+        .each_ref()
+        .map(|n| n.load(core::sync::atomic::Ordering::Relaxed))
 }
 
 /// Error code of the last exception from a cell on this CPU.
@@ -620,7 +666,9 @@ core::arch::global_asm!(
     // Entering a cell and its system calls come in two copies (design D5
     // of `add-kpti`): with KPTI, in the entry pages, switching CR3; without,
     // in the kernel's code, with nothing of KPTI on the way.
-    .macro RHIZO_ENTER_CELL kpti
+    // Each has another copy that clears the CPU's buffers last, after the
+    // cell's registers are loaded: both returns load the flags it changes.
+    .macro RHIZO_ENTER_CELL kpti clear
     push rbx
     push rbp
     push r12
@@ -660,6 +708,12 @@ core::arch::global_asm!(
     .else
     mov rdi, [rdi + 56]
     .endif
+    .if \clear
+    verw word ptr gs:[72]
+    "#,
+    count_clearing!("80"),
+    r#"
+    .endif
     swapgs
     sysretq
 2:
@@ -691,6 +745,12 @@ core::arch::global_asm!(
     mov rdi, gs:[56]
     .else
     mov rdi, [rdi + 56]
+    .endif
+    .if \clear
+    verw word ptr gs:[72]
+    "#,
+    count_clearing!("88"),
+    r#"
     .endif
     swapgs
     iretq
@@ -732,7 +792,10 @@ core::arch::global_asm!(
 rhizo_entry_b_start:
     .global rhizo_enter_cell_kpti
 rhizo_enter_cell_kpti:
-    RHIZO_ENTER_CELL 1
+    RHIZO_ENTER_CELL 1 0
+    .global rhizo_enter_cell_kpti_clear
+rhizo_enter_cell_kpti_clear:
+    RHIZO_ENTER_CELL 1 1
     .global rhizo_syscall_entry_kpti
 rhizo_syscall_entry_kpti:
     RHIZO_SYSCALL_ENTRY 1
@@ -793,7 +856,10 @@ rhizo_entry_b_end:
     .text
     .global rhizo_enter_cell
 rhizo_enter_cell:
-    RHIZO_ENTER_CELL 0
+    RHIZO_ENTER_CELL 0 0
+    .global rhizo_enter_cell_clear
+rhizo_enter_cell_clear:
+    RHIZO_ENTER_CELL 0 1
     .global rhizo_syscall_entry
 rhizo_syscall_entry:
     RHIZO_SYSCALL_ENTRY 0
