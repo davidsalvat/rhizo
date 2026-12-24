@@ -409,6 +409,25 @@ pub const O_NONBLOCK_FLAG: u32 = 0x800;
 /// `O_PATH`, the same on both architectures.
 pub const O_PATH_FLAG: u32 = 0o10_000_000;
 
+/// Free slots, the last freed taken first, with room for all of them:
+/// closing allocates nothing.
+#[derive(Debug, Clone, Default)]
+struct Free {
+    fds: Vec<Fd>,
+    descs: Vec<u32>,
+}
+
+/// A slot of `free`, or the one after the last of `len`.
+fn free_slot(free: &mut Vec<u32>, len: usize) -> usize {
+    free.pop().map_or_else(
+        || {
+            free.reserve(len + 1);
+            len
+        },
+        |slot| slot as usize,
+    )
+}
+
 /// The tables of a file system: inodes, open descriptions, descriptors,
 /// other open objects and the working directory. Reached through an [`Fs`].
 #[derive(Debug, Clone)]
@@ -451,6 +470,11 @@ pub struct Tables {
     dropped: Vec<(u32, Vec<u8>)>,
     /// `/run/rhizo` entries holding a socket ([`Kept::Socket`]).
     kept_sockets: u32,
+    /// In a volume's tables, the slots free in `fds` and `descs`. They hold
+    /// what every cell has open there, suspended copies too, so nothing may
+    /// search them (issue #621); no program sees their numbers. `None` in a
+    /// cell's, whose descriptors are the lowest free ones.
+    free: Option<Box<Free>>,
     /// Views mounted in the tree, once there is one (module `view`).
     views: Option<Box<view::Views>>,
 
@@ -513,6 +537,7 @@ impl Tables {
             rhizo: None,
             dropped: Vec::new(),
             kept_sockets: 0,
+            free: None,
             views: None,
 
             changes: 0,
@@ -674,6 +699,9 @@ impl Tables {
         if !self.places.is_empty() {
             self.set_place(d, None);
         }
+        if let Some(free) = &mut self.free {
+            free.descs.push(d);
+        }
         match self.descs[d as usize].take().map(|d| d.target) {
             Some(Target::Socket(_)) => self.socket_descs -= 1,
             Some(Target::View(slot)) => self.drop_view_slot(slot),
@@ -833,8 +861,12 @@ impl Tables {
     }
 
     fn new_fd(&mut self, desc: u32, min: Fd, cloexec: bool) -> Result<Fd> {
-        let free =
-            (min as usize..self.fd_limit).find(|&i| self.fds.get(i).is_none_or(Option::is_none));
+        let free = match &mut self.free {
+            Some(free) => Some(free_slot(&mut free.fds, self.fds.len())),
+            None => {
+                (min as usize..self.fd_limit).find(|&i| self.fds.get(i).is_none_or(Option::is_none))
+            }
+        };
         let fd = free.ok_or(Error::TooManyFiles)?;
         if self.fds.len() <= fd {
             self.fds.resize(fd + 1, None);
@@ -853,16 +885,15 @@ impl Tables {
             flags,
             refs: 1,
         });
-        match self.descs.iter().position(Option::is_none) {
-            Some(i) => {
-                self.descs[i] = desc;
-                i as u32
-            }
-            None => {
-                self.descs.push(desc);
-                (self.descs.len() - 1) as u32
-            }
+        let at = match &mut self.free {
+            Some(free) => free_slot(&mut free.descs, self.descs.len()),
+            None => (self.descs.iter().position(Option::is_none)).unwrap_or(self.descs.len()),
+        };
+        match self.descs.get_mut(at) {
+            Some(slot) => *slot = desc,
+            None => self.descs.push(desc),
         }
+        at as u32
     }
 
     /// Refuses (`IsDir`) an `openat` that creates `path` if a slash is after
@@ -1003,6 +1034,9 @@ impl Tables {
         let d = self.description(fd)?;
         self.may_close(fd, d)?;
         *index::get_mut(&mut self.fds, fd as usize).ok_or(Error::BadFd)? = None;
+        if let Some(free) = &mut self.free {
+            free.fds.push(fd);
+        }
         self.forget_interest(fd);
         let desc = self.descs[d as usize]
             .as_mut()

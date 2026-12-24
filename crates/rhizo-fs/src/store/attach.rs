@@ -348,6 +348,7 @@ impl Attach {
         };
         let mut t = Tables::new();
         t.fd_limit = usize::MAX;
+        t.free = Some(Box::default());
         t.inodes.clear();
         let (mut made, mut numbers) = (Vec::new(), Vec::new());
         for (ino, node) in tree.nodes.into_iter().enumerate() {
