@@ -4,11 +4,26 @@ import hashlib, json, os, re, shutil, subprocess, sys, time, urllib.request, zip
 
 vmm, bind, before, after, work = sys.argv[1:6]
 TREES = {"before": before, "after": after}
-AGENT = """import sys, time
+AGENT = """import os, struct, sys, time
 import rhizo_module
+B = rhizo_module._bytes
+
+
+def add(module, label):
+    # As rhizo_module.add, which asks for no CPU time.
+    p = B(module.encode()) + B(b"") + B(label.encode()) + struct.pack("<QQII", 24 << 20, 60 * 10**9, 4, 0)
+    k = os.open("/run/rhizo/kernel", os.O_RDWR)
+    os.write(k, rhizo_module._frame(rhizo_module.ADD, 1, p))
+    reply = os.read(k, 65536)
+    os.close(k)
+    if reply[3] != rhizo_module.DONE:
+        raise OSError(repr(reply))
+    return rhizo_module.Module(label, 0)
+
+
 for i in range(int(sys.argv[2])):
     t0 = time.monotonic_ns()
-    m = rhizo_module.add(sys.argv[1], "m%d" % i, memory=24 << 20, sockets=4)
+    m = add(sys.argv[1], "m%d" % i)
     m.eval("None")
     print("add", time.monotonic_ns() - t0, flush=True)
 """
@@ -98,7 +113,7 @@ def one(which, package, spec, lap):
         with open(agent, "w") as f:
             f.write(AGENT)
         with open(policy, "w") as f:
-            f.write('[budget]\nchildren = 16\nmemory = "128M"\nsockets = 32\n\n[[allow]]\n'
+            f.write('[budget]\nchildren = 16\ncpu = "600s"\nmemory = "128M"\nsockets = 32\n\n[[allow]]\n'
                     f'module = "{package}"\nunsigned = true\n')
         for _ in range(5):
             _, _, text = run("run", "python", "--file", f"/app/agent.py={AGENT}", "--modules", policy, "--mem",
