@@ -228,14 +228,17 @@ pub(super) fn unshare_live(live: &mut Live, public: &mut impl FnMut(u64) -> bool
     // What its limit sets aside is its own to copy into (design D4):
     // the copy's meter holds it meanwhile.
     let limit = live.frames.limit();
-    live.frames.set_limit(u64::MAX);
-    let used = Meter::new(0, limit);
+    let used = Meter::new(0, u64::MAX);
+    memory::RESERVE.add(live.frames.move_limit(u64::MAX) + used.move_limit(limit));
+    let back = |live: &Live| {
+        memory::RESERVE.add(used.move_limit(u64::MAX) + live.frames.move_limit(limit));
+    };
     let copy = match may_take(&used, mapped_bytes(&old)) {
         true => sharing(live.shares, || full_copy(&old, &used, public)),
         false => None,
     };
-    live.frames.set_limit(limit);
     let Some(new) = copy else {
+        back(live);
         return false;
     };
     live.cell.root = new.root();
@@ -246,6 +249,7 @@ pub(super) fn unshare_live(live: &mut Live, public: &mut impl FnMut(u64) -> bool
         space::destroy(old, &mut DirectMap, &mut KernelFrames)
     });
     live.frames.set_pages(used.used());
+    back(live);
     live.shares = false;
     true
 }
