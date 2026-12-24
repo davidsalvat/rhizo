@@ -1025,8 +1025,8 @@ impl Abi {
         // `add-socket-wait-queues`).
         let fs_seen = if cell.threads.look() {
             let t = cell.threads.current_mut();
-            if let Wait::Closed { mount } = t.wait {
-                return Self::end_closed(cell, cx, mount);
+            if let Wait::Closed = t.wait {
+                return Self::end_closed(cell);
             }
             t.wait = Wait::Ready;
             Some(cx.fs.changes())
@@ -1432,6 +1432,9 @@ impl Abi {
     /// [`replaced`](Self::replaced) in a cell with other threads. One that
     /// was woken may run on another CPU already, its registers there: each
     /// is told, and ends its call itself ([`end_closed`](Self::end_closed)).
+    /// One waiting for the commit of the bytes it moved sleeps on: its call
+    /// is over, and returns their count then. The bytes of the others are
+    /// durable if they are to be ([`files::written`]).
     #[cold]
     #[inline(never)]
     fn end_calls_on<F, M, T, A, S: Services>(
@@ -1445,60 +1448,33 @@ impl Abi {
         }
         let me = cell.threads.current().tid;
         for t in cell.threads.iter_mut().filter(|t| t.tid != me) {
-            let again = match t.wait {
-                Wait::Again | Wait::Io { .. } | Wait::Volume => true,
-                Wait::Commit { .. } => t.done != 0,
-                _ => false,
-            };
             let (nr, a) = self.arch.call_in(&t.regs);
-            if !again || !self.arch.decode(nr).is_some_and(|sys| sys.uses(a, fd)) {
+            if !self.arch.decode(nr).is_some_and(|sys| sys.uses(a, fd)) {
                 continue;
             }
-            // What it wrote with `O_SYNC` is durable when it returns.
-            let mount = match cx.fs.syncs(fd, files::O_DSYNC as u32) && t.done != 0 {
-                true => match cx.fs.sync(fd) {
-                    Ok(commit) => commit.map(|(mount, _)| mount),
-                    Err(_) => Some(u32::MAX), // none: `EIO`
-                },
-                false => None,
-            };
-            t.wait = Wait::Closed { mount };
+            match &mut t.wait {
+                Wait::Again | Wait::Io { .. } | Wait::Volume => t.wait = Wait::Closed,
+                Wait::Commit { result, .. } if t.done != 0 => {
+                    *result = core::mem::take(&mut t.done).into();
+                    t.regs.pc += self.arch.syscall_len();
+                }
+                _ => {}
+            }
         }
     }
 
     /// The calling thread makes a call again whose descriptor another thread
-    /// closed or replaced: it ends with the count of the bytes it moved,
-    /// durable on `mount` if one is given, or with `EBADF`.
+    /// closed or replaced: it ends with the count of the bytes it moved, or
+    /// with `EBADF`.
     #[cold]
     #[inline(never)]
-    fn end_closed<F, M, T, A, S: Services>(
-        cell: &mut Cell,
-        cx: &mut Context<'_, F, M, T, A, S>,
-        mount: Option<u32>,
-    ) -> Outcome {
+    fn end_closed(cell: &mut Cell) -> Outcome {
         cell.threads.looked();
         let t = cell.threads.current_mut();
-        let mut result = match core::mem::take(&mut t.done) {
+        let result = match core::mem::take(&mut t.done) {
             0 => -EBADF,
             moved => moved.into(),
         };
-        if let Some(mount) = mount {
-            match cx
-                .fs
-                .sync_again(cx.fs.mount_point_of(mount).unwrap_or(u32::MAX))
-            {
-                Ok((mount, number)) => {
-                    t.wait = Wait::Commit {
-                        result,
-                        mount,
-                        number,
-                    };
-                    cx.services.disk_wanted(cx.fs);
-                    return Outcome::Block;
-                }
-                Err(e) => result = files::err(e),
-            }
-        }
         t.regs.gpr[0] = result as u64;
         signals::waits::mask_back(cell, result);
         // One that came meanwhile waited for the call to end.

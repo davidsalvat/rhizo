@@ -458,7 +458,7 @@ pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: S
 ) -> Delivered {
     let current = cell.threads.current();
     // Its call ends first, as it makes it again.
-    if let Wait::Closed { .. } = current.wait {
+    if let Wait::Closed = current.wait {
         return Delivered::Nothing;
     }
     let tid = current.tid;
@@ -517,7 +517,7 @@ fn enter<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
     if current.done != 0 {
         current.regs.gpr[0] = core::mem::take(&mut current.done).into();
         current.regs.pc += arch.syscall_len();
-    } else if let Wait::Closed { .. } = current.wait {
+    } else if let Wait::Closed = current.wait {
         // A fault before it made its call again: over, as there.
         current.regs.gpr[0] = (-EBADF) as u64;
         current.regs.pc += arch.syscall_len();
