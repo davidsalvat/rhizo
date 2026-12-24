@@ -1060,7 +1060,7 @@ const COPIES_MASK: u64 = 0x7f << COPIES_SHIFT;
 const COPIES_FULL: u64 = 0x7f;
 /// The copy at which the rest of a split page is copied too and the page
 /// mapped whole again (design D5 of `cow-small-pages`).
-const PROMOTE: u64 = 8;
+const PROMOTE: u64 = 2;
 
 fn copies_in(entry: u64) -> u64 {
     (entry & COPIES_MASK) >> COPIES_SHIFT
