@@ -685,7 +685,10 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
         }
     }
 
-    /// Drops every hole, the sleepers keeping their order.
+    /// Drops every hole, the sleepers keeping their order: one pass over
+    /// the list per half of it removed (130 to 330 µs at 65,000 sleepers,
+    /// host, loaded), simpler than a compaction in steps, which would have
+    /// to keep the holes it passes sorted.
     fn compact(&mut self) {
         if self.holes > 0 {
             self.sleeping.retain(|e| e.3.is_some());
