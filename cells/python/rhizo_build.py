@@ -66,9 +66,12 @@ SITE = os.path.join(os.path.dirname(os.__file__), "site-packages")
 
 def fail(why):
     """Ends the script with one line, whatever `why` holds. `ascii` escapes it:
-    a codec would be a module this cell lacks."""
-    print("FAIL", ascii(why)[1:-1], flush=True)
-    sys.exit(1)
+    a codec would be a module this cell lacks. And it ends here, though
+    printing fails: Python would print the error with its text as it is."""
+    try:
+        print("FAIL", ascii(why)[1:-1], flush=True)
+    finally:
+        os._exit(1)
 
 
 def normalize(name):

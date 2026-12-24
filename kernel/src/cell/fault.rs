@@ -57,18 +57,25 @@ impl Pager<Format, DirectMap> for CellPager<'_, '_> {
         _: &mut DirectMap,
         addr: u64,
         write: bool,
-    ) -> bool {
+    ) -> Paged {
         if self
             .0
             .lazy
             .as_mut()
             .is_some_and(|lazy| lazy.page_in(pt, self.2, addr))
+            || (write && resolve_write(pt, self.1, self.2, addr))
         {
-            return true;
+            return Paged::Done;
         }
-        (write && resolve_write(pt, self.1, self.2, addr))
-            || grow_stack(pt, self.1, &mut cell_frames(self.2), addr)
+        if let Some(size) = self.0.owed(addr) {
+            return Paged::NoMemory(size);
+        }
+        match grow_stack(pt, self.1, &mut cell_frames(self.2), addr)
             || wx_page_in(&self.0.wx, self.1, self.2, pt, addr, write)
+        {
+            true => Paged::Done,
+            false => Paged::Nothing,
+        }
     }
 
     fn discard(&mut self, addr: u64, len: u64) {
@@ -130,6 +137,24 @@ pub(super) fn grow_stack(
         .metered()
         .is_some_and(|(used, limit)| limit < Quota::NONE.frames() && used < limit);
     (room || cells_may_take(FRAME_SIZE)) && space::grow_stack(pt, &mut DirectMap, tlb, frames, addr)
+}
+
+/// [`grow_stack`] of `live`, run alone or by a CPU of its gang, unless the
+/// page at `addr` is still owed by its snapshot. Out of line: in the
+/// slice's loop, its call would cost every fault registers.
+#[cold]
+#[inline(never)]
+pub(super) fn grow_live(
+    live: &Live,
+    pt: &PageTable<Format>,
+    gang: Option<(&Gang, usize)>,
+    addr: u64,
+) -> bool {
+    live.demand.owed(addr).is_none()
+        && sharing(live.shares, || {
+            let frames = &mut cell_frames(&live.frames);
+            grow_stack(pt, &mut CellTlb::new(gang), frames, addr)
+        })
 }
 
 /// The frames of a write to a shared page. A copy replaces the cell's
@@ -277,6 +302,7 @@ pub(super) fn back_wx(
     let (mem, frames) = (&mut DirectMap, &mut cell_frames(&live.frames));
     let wx = &live.demand.wx;
     wx.contains(addr)
+        && live.demand.owed(addr).is_none()
         && may_take(&live.frames, FRAME_SIZE)
         && sharing(live.shares, || {
             space::back_wx(pt, mem, tlb, frames, wx, addr)
