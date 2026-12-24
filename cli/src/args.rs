@@ -548,8 +548,11 @@ pub enum Module {
     /// Builds a module from a lockfile (task 3.2).
     Build(crate::build::Options),
     /// Shows what a built module file holds.
+    /// With `files`, the files of a module of wheels too, installed in the
+    /// running VM.
     Review {
         file: PathBuf,
+        files: bool,
     },
     /// Signs a reviewed module file with `key` (default: the only module
     /// key trusted) into the catalogue.
@@ -1210,7 +1213,7 @@ fn parse_keys(args: &[String]) -> Result<Keys, String> {
 }
 
 /// How long a module's load may take unless `--deadline` says otherwise.
-const LOAD_TIME: Duration = Duration::from_secs(60);
+pub const LOAD_TIME: Duration = Duration::from_secs(60);
 
 fn parse_module(args: &[String]) -> Result<Module, String> {
     const USAGE: &str = "usage: rhizo module load <file> [--unsigned] [--deadline <time>], module list, module check, \
@@ -1218,7 +1221,7 @@ fn parse_module(args: &[String]) -> Result<Module, String> {
                          [--key <id>], module build <lock> --name <n> --version <v> \
                          [--twice] [--import <m,...>] [--out <dir>] [--offline] \
                          [--proxy-can-change-my-files], \
-                         module review <file>, module approve <file> [--key <id>], \
+                         module review <file> [--files], module approve <file> [--key <id>], \
                          or module request";
     if args.first().is_some_and(|a| a == "load") {
         let (rest, deadline) = valued(&args[1..], "--deadline")?;
@@ -1267,6 +1270,11 @@ fn parse_module(args: &[String]) -> Result<Module, String> {
         },
         ["review", file] => Module::Review {
             file: PathBuf::from(file),
+            files: false,
+        },
+        ["review", file, "--files"] | ["review", "--files", file] => Module::Review {
+            file: PathBuf::from(file),
+            files: true,
         },
         ["approve", file] => Module::Approve {
             file: PathBuf::from(file),
@@ -1787,7 +1795,15 @@ mod tests {
         assert_eq!(
             m("module review demo-1.0.rzmod"),
             Module::Review {
-                file: "demo-1.0.rzmod".into()
+                file: "demo-1.0.rzmod".into(),
+                files: false
+            }
+        );
+        assert_eq!(
+            m("module review demo-1.0.rzmod --files"),
+            Module::Review {
+                file: "demo-1.0.rzmod".into(),
+                files: true
             }
         );
         assert_eq!(

@@ -14,13 +14,15 @@ use crate::review;
 use crate::screen;
 use crate::state::Dir;
 use crate::unfinished::Unfinished;
-use rhizo_control::{Body, Egress, MAX_PAYLOAD, Message, Placement, Request, Run};
+use rhizo_control::{
+    Body, Budgets, Egress, Limits, MAX_PAYLOAD, Message, OnDeadline, Placement, Request, Run,
+};
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use xtask::vmm::Vmm;
 
 /// Where the lockfile is in a builder's files.
@@ -32,6 +34,9 @@ const LINE_MAX: usize = 64 << 10;
 const EPOCH: &str = "315532800";
 /// Bytes of a wheel one request writes: its path fits beside them.
 const PART: usize = MAX_PAYLOAD - 4096;
+/// How much later than this process the kernel ends a cell that takes too
+/// long: it is there for when this process is gone.
+const GRACE: Duration = Duration::from_secs(10);
 
 /// What `rhizo module build` was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +150,23 @@ fn start(
     }
 }
 
+/// Gives cell `id` its `limits` and has the kernel kill it [`GRACE`] after
+/// `deadline`, whatever becomes of this process.
+fn bound(client: &mut Client, id: u32, limits: Limits, deadline: Instant) -> Result<(), String> {
+    let left = deadline.saturating_duration_since(Instant::now()) + GRACE;
+    let left = u64::try_from(left.as_nanos()).unwrap_or(u64::MAX);
+    let budgets = Budgets {
+        deadline: Some(Some((left, OnDeadline::Kill))),
+        ..Budgets::NONE
+    };
+    let request = Request::Limits {
+        cell: id,
+        limits,
+        budgets,
+    };
+    client.call(&request).map(drop)
+}
+
 /// A module's memory in the making (change `warm-up-at-load`, design D2):
 /// a cell that installed wheels the host wrote and has imported nothing.
 pub struct Installed {
@@ -158,31 +180,41 @@ pub struct Installed {
 }
 
 /// Installs `lock`'s `wheels`, one for each pin in the order of their names,
-/// in a cell of its own that reaches nothing and will import `imports`.
+/// in a cell of its own that reaches nothing and will import `imports`. All
+/// it does until it is frozen ends at `deadline`, in the memory it is given.
 pub fn install(
     client: &mut Client,
     cells: &Unfinished,
     (lock, wheels): (&[u8], &[&[u8]]),
     imports: &[&str],
-    deadline: Option<Instant>,
+    deadline: Instant,
 ) -> Result<Installed, String> {
-    // A check, not a bound: another cell may take the memory meanwhile, and
-    // then a write or the cell fails.
+    // A quarter of what is free now stays for other cells, until the rule for
+    // cells without a limit (change `finite-default-limits`) does better.
     let Body::Stats(stats) = client.call(&Request::Stats)?.body else {
         return Err("unexpected reply to stats".into());
     };
     let size: u64 = wheels.iter().map(|w| w.len() as u64).sum();
-    if size > stats.memory_free {
+    let limits = Limits {
+        memory: stats.memory_free / 4 * 3,
+        ..Limits::NONE
+    };
+    if size > limits.memory {
         return Err(format!(
-            "its wheels take {size} bytes and the VM has {} free",
-            stats.memory_free
+            "its wheels take {size} bytes, and it may take {} of the {} the VM has free",
+            limits.memory, stats.memory_free
         ));
     }
     let args = [&["load"], imports].concat();
     let (id, watch) = cells.start(|| start(client, None, &args, lock))?;
-    let line = |client: &mut Client, end| until(client, id, watch, Some("load"), end, deadline);
+    bound(client, id, limits, deadline)?;
+    let line =
+        |client: &mut Client, end| until(client, id, watch, Some("load"), end, Some(deadline));
     let python = line(client, "python ")?["python ".len()..].to_string();
     let mut write = |name: String, data: &[u8]| {
+        if deadline <= Instant::now() {
+            return Err(format!("cell {id} took too long to take its wheels"));
+        }
         let request = Request::WriteFile {
             cell: id,
             path: format!("/build/wheels/{name}").into_bytes(),
@@ -206,19 +238,47 @@ pub fn install(
     })
 }
 
+/// The files that `what` installs, listed for people: a cell of the running
+/// VM installs them and imports nothing. Refused unless their tree is `tree`.
+pub fn files(dir: &Dir, what: (&[u8], &[&[u8]]), tree: Option<&str>) -> Result<String, String> {
+    let mut client = Client::connect(dir)?;
+    let cells = Unfinished::new(dir);
+    let deadline = Instant::now() + crate::args::LOAD_TIME;
+    let cell = install(&mut client, &cells, what, &[], deadline)?;
+    client.call(&Request::Suspend(cell.id))?;
+    let arch = client.info.arch.clone();
+    let mut files = review::snapshot_files(&save(&mut client, cell.id)?, &arch)?;
+    let its = review::tree_digest(&mut files)?;
+    if tree != Some(its.as_str()) {
+        return Err(format!(
+            "its wheels give tree {its} here (Python {}), not the one its manifest names",
+            crate::shown(cell.python.as_bytes())
+        ));
+    }
+    review::installed(&mut files)
+}
+
 /// Has `cell` import its packages, and freezes it as the module's template.
-pub fn import(
-    client: &mut Client,
-    cell: &Installed,
-    deadline: Option<Instant>,
-) -> Result<(), String> {
+pub fn import(client: &mut Client, cell: &Installed, deadline: Instant) -> Result<(), String> {
     client.call(&Request::WriteFile {
         cell: cell.id,
         path: b"/build/wheels/import".to_vec(),
         data: Vec::new(),
     })?;
+    let deadline = Some(deadline);
     until(client, cell.id, cell.watch, Some("load"), "warm", deadline)?;
-    client.call(&Request::Freeze(cell.id)).map(drop)
+    client.call(&Request::Freeze(cell.id))?;
+    // Its bounds were for making it: an add's come from the policy.
+    client
+        .call(&Request::Limits {
+            cell: cell.id,
+            limits: Limits::NONE,
+            budgets: Budgets {
+                deadline: Some(None),
+                ..Budgets::NONE
+            },
+        })
+        .map(drop)
 }
 
 /// Reads cell `id`'s output (watched as `watch`), shown with `tag`
@@ -326,7 +386,7 @@ fn try_load(
     what: (&[u8], &[&[u8]]),
     o: &Options,
     tree: &str,
-    deadline: Option<Instant>,
+    deadline: Instant,
 ) -> Result<String, String> {
     let imports: Vec<&str> = o.imports.iter().map(String::as_str).collect();
     let cell = install(client, cells, what, &imports, deadline)?;
@@ -383,7 +443,7 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
     let mut built: Option<(BTreeSet<(String, String)>, String)> = None;
     for n in 1..=if o.twice { 2 } else { 1 } {
         let tag = format!("builder {n}");
-        let deadline = Some(Instant::now() + build_time);
+        let deadline = Instant::now() + build_time;
         let token = proxy.register(&format!("{}-{} {tag}", o.name, o.version), pins.clone())?;
         let url = format!("http://{at}/{token}/simple/");
         let started = cells.start(|| start(&mut client, Some(&egress), &[&url], &lock));
@@ -391,7 +451,8 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
         // in a cell that had a network. This save holds the token: it is
         // never written, and dropped here.
         let ready = started.and_then(|(id, watch)| {
-            until(&mut client, id, watch, Some(&tag), "ready", deadline)?;
+            bound(&mut client, id, Limits::NONE, deadline)?;
+            until(&mut client, id, watch, Some(&tag), "ready", Some(deadline))?;
             client.call(&Request::Suspend(id))?;
             let mut files = review::snapshot_files(&save(&mut client, id)?, &arch)?;
             cells.end(&mut client, id)?;
@@ -419,7 +480,7 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
     let (served, tree) = built.expect("one build at least");
     let wheels = wheels(&pins, &served, &proxy_dir.join("cache/sha256"), max_file)?;
     let wheels: Vec<&[u8]> = wheels.iter().map(Vec::as_slice).collect();
-    let deadline = Some(Instant::now() + build_time);
+    let deadline = Instant::now() + build_time;
     let python = try_load(&mut client, &cells, (&lock, &wheels), o, &tree, deadline)
         .map_err(|e| format!("it does not load: {e}; nothing written"))?;
     let contents = Contents::Wheels {
@@ -443,7 +504,6 @@ pub fn build(dir: &Dir, o: &Options) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn built_manifests_record_the_build() {
@@ -558,6 +618,15 @@ mod tests {
                                 let path = String::from_utf8(path).unwrap();
                                 (format!("{path} {}", data.len()), Body::None)
                             }
+                            Request::Limits {
+                                limits, budgets, ..
+                            } => {
+                                assert_eq!(limits.memory, free / 4 * 3);
+                                // Whatever becomes of `rhizo`.
+                                let by = budgets.deadline.unwrap().unwrap();
+                                assert!(by.0 <= 70_000_000_000 && by.1 == OnDeadline::Kill);
+                                ("limits".into(), Body::None)
+                            }
                             Request::Kill(id) => (format!("kill {id}"), Body::None),
                             other => panic!("{other:?}"),
                         };
@@ -598,7 +667,7 @@ mod tests {
         });
         let mut client = Client::connect(&dir).unwrap();
         let cells = Unfinished::new(&dir);
-        let deadline = Some(Instant::now() + Duration::from_secs(60));
+        let deadline = Instant::now() + Duration::from_secs(60);
         let done =
             install(&mut client, &cells, (b"lock", &[wheel]), &[], deadline).and_then(|cell| {
                 assert_eq!((cell.tree.as_str(), cell.python.as_str()), ("ab", "3.13.5"));
@@ -628,12 +697,19 @@ mod tests {
         );
         assert_eq!(
             asked,
-            ["stats", "run", &whole, "/build/wheels/0-1 1", "kill 7"]
+            [
+                "stats",
+                "run",
+                "limits",
+                &whole,
+                "/build/wheels/0-1 1",
+                "kill 7"
+            ]
         );
         let (done, asked) = against("load-ended", u64::MAX, 9, &wheel);
         assert_eq!(done.unwrap_err(), "cell 7 ended before `warm`: ");
         assert_eq!(
-            asked[2..],
+            asked[3..],
             [
                 &whole,
                 "/build/wheels/0-1 1",

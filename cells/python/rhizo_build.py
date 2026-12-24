@@ -59,6 +59,8 @@ import zlib
 
 LOCK = "/build/lock.txt"
 WHEELS = "/build/wheels"
+# Seconds it waits for the host at most.
+PATIENCE = 3600
 SITE = os.path.join(os.path.dirname(os.__file__), "site-packages")
 
 
@@ -213,9 +215,13 @@ def written(n):
 
 
 def wait_for(name):
-    """Waits until the host wrote the empty file `name`, and removes it."""
+    """Waits until the host wrote the empty file `name`, and removes it. Not
+    for ever: the host's command may be gone."""
     path = f"{WHEELS}/{name}"
+    end = time.monotonic() + PATIENCE
     while not os.path.exists(path):
+        if time.monotonic() > end:
+            fail(f"the host wrote no `{name}`")
         time.sleep(0.002)
     os.remove(path)
 
@@ -284,8 +290,7 @@ def build(index):
     print("tree", tree_digest(SITE), flush=True)
     print("ready", flush=True)
     # The host reads the files and ends this cell.
-    while True:
-        time.sleep(3600)
+    time.sleep(PATIENCE)
 
 
 # An error nobody caught may carry a wheel's text too.

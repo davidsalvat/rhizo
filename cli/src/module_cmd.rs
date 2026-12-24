@@ -7,11 +7,11 @@ use crate::args::Module;
 use crate::build;
 use crate::client::Client;
 use crate::keys::{self, Paths, Signer};
-use crate::module::{self, Contents, Manifest, Signature, Trust, Value};
+use crate::module::{self, Contents, Manifest, ModuleFile, Signature, Trust, Value};
 use crate::state::Dir;
 use crate::unfinished::Unfinished;
 use rhizo_control::cell::lockfiles_left;
-use rhizo_control::{Body, ModuleInfo, Placement, Request};
+use rhizo_control::{Body, CellInfo, ModuleInfo, Placement, Request};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -28,9 +28,13 @@ pub fn run(dir: &Dir, command: Module) -> Result<(), String> {
             deadline,
         } => load(dir, &paths, &file, unsigned, deadline, now),
         Module::List => {
-            let rows = table(&mut Client::connect(dir)?)?;
+            let mut client = Client::connect(dir)?;
+            let rows = table(&mut client)?;
+            let Body::List(cells) = client.list(&Request::List)?.body else {
+                return Err("unexpected reply to list".into());
+            };
             for m in &rows {
-                println!("{}", row(m));
+                println!("{}", row(m, &cells));
             }
             println!("{} loaded", rows.len());
             Ok(())
@@ -43,9 +47,15 @@ pub fn run(dir: &Dir, command: Module) -> Result<(), String> {
         } => unload(dir, &name, version.as_deref(), kill),
         Module::Resign { file, key } => resign(&paths, &file, key.as_deref(), now),
         Module::Build(options) => build::build(dir, &options),
-        Module::Review { file } => {
-            let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        Module::Review { file, files } => {
+            let at = |e: String| format!("{}: {e}", file.display());
+            let bytes = std::fs::read(&file).map_err(|e| at(e.to_string()))?;
             print!("{}", crate::review::review(&file, &bytes)?);
+            let module = ModuleFile::parse(&bytes).map_err(at)?;
+            if let (true, Contents::Wheels { lock, wheels }) = (files, &module.contents) {
+                let tree = module.manifest.doc.str("tree_digest");
+                print!("{}", build::files(dir, (lock, wheels), tree).map_err(at)?);
+            }
             Ok(())
         }
         Module::Approve { file, key } => {
@@ -161,10 +171,16 @@ pub fn table(client: &mut Client) -> Result<Vec<ModuleInfo>, String> {
     }
 }
 
-/// A module of the table, for people.
-fn row(m: &ModuleInfo) -> String {
+/// A module of the table, for people: whether its template came with its
+/// memory from a file, as the kernel says of it in `cells`, or was made here.
+fn row(m: &ModuleInfo, cells: &[CellInfo]) -> String {
+    let memory = match cells.iter().find(|c| c.id == m.template) {
+        Some(c) if c.image == b"loaded" => " (memory from its file)",
+        Some(_) => " (memory made here)",
+        None => "",
+    };
     format!(
-        "{} {}  digest {}...  template {}{}  children {:?}",
+        "{} {}  digest {}...  template {}{memory}{}  children {:?}",
         crate::shown(&m.name),
         crate::shown(&m.version),
         &module::digest_text(&m.digest)[..16],
@@ -268,7 +284,7 @@ fn load_wheels(
     m: &Manifest,
     deadline: Duration,
 ) -> Result<u32, String> {
-    let deadline = Some(Instant::now() + deadline);
+    let deadline = Instant::now() + deadline;
     let imports: Vec<&str> = m
         .doc
         .str("warm_up")

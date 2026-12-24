@@ -65,12 +65,17 @@ is the file written.
 Today a load runs no code. Now it runs a reviewed package's import on the
 loading host, so:
 
-- it has a deadline for the whole load, 60 s unless `--deadline` says otherwise;
-- its memory is bounded by the rule of `finite-default-limits` for cells without
-  a limit: it cannot take what others need. That rule asks when a cell takes
-  memory, and the kernel does not ask it when the *host* writes a file. So
-  `rhizo` compares the wheels' size with the VM's free memory before it writes
-  them;
+- it has a deadline for the whole load, from the start of its cell, 60 s unless
+  `--deadline` says otherwise. `rhizo` enforces it, and gives the cell a deadline
+  in the kernel 10 s later, which kills it if `rhizo` is gone. Two short moments
+  remain in which a `rhizo` killed with `SIGKILL` leaves a cell: one frozen and
+  not yet in the table, and one a build or a review has suspended to save it.
+  Neither runs code. The script gives up after an hour without the host, which
+  covers a cell started and not yet given its deadline;
+- its memory is bounded: until the rule of `finite-default-limits` for cells
+  without a limit replaces it, `rhizo` gives the cell a limit of three quarters
+  of the memory free when it starts, and takes it away once the cell is frozen.
+  Wheels larger than that start no cell;
 - a cell that ends, runs out of time or gives another tree is killed, and
   nothing is entered in the table;
 - its output is shown escaped and bounded, as a builder's is;
