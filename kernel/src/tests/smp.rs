@@ -515,6 +515,7 @@ fn long_calls_and_the_host_that_waits() {
         "mprotect-reserved",
         "mprotect-large",
         "mprotect-small",
+        "munmap-large",
         "munmap-small",
         "write-new",
         "write-over",
@@ -522,6 +523,8 @@ fn long_calls_and_the_host_that_waits() {
         "mmap-file",
         "mmap-file-again",
         "ftruncate",
+        "close",
+        "writev",
     ];
     for kind in kinds {
         let mut host = Host::new();

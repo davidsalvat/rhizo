@@ -41,6 +41,7 @@ pub fn bench(console: &mut impl Console) {
             "mprotect-reserved",
             "mprotect-large",
             "mprotect-small",
+            "munmap-large",
             "munmap-small",
             "write-new",
             "write-over",
@@ -48,6 +49,8 @@ pub fn bench(console: &mut impl Console) {
             "mmap-file",
             "mmap-file-again",
             "ftruncate",
+            "close",
+            "writev",
         ] {
             let mut host = Host::new();
             host.look_every(Some(1_000_000));

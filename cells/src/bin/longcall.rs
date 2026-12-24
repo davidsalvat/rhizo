@@ -1,6 +1,6 @@
-//! One system call over 8 MiB, of the kind its argument names (change
-//! `bound-long-calls`): makes it three times, each on memory or a file made
-//! in short calls, and prints `<kind> <first> <shortest>`, in nanoseconds.
+//! One system call over 8 MiB (`writev`: 1,024 entries), of the kind its
+//! argument names (change `bound-long-calls`): makes it three times, each on
+//! memory or a file made in short calls, and prints `<kind> <first> <shortest>`, in nanoseconds.
 #![no_std]
 #![no_main]
 
@@ -11,12 +11,14 @@ mod call {
     pub const MPROTECT: usize = 226;
     pub const FTRUNCATE: usize = 46;
     pub const UNLINKAT: usize = 35;
+    pub const WRITEV: usize = 66;
 }
 #[cfg(target_arch = "x86_64")]
 mod call {
     pub const MPROTECT: usize = 10;
     pub const FTRUNCATE: usize = 77;
     pub const UNLINKAT: usize = 263;
+    pub const WRITEV: usize = 20;
 }
 
 const LEN: usize = 8 << 20;
@@ -138,6 +140,10 @@ fn once(kind: &[u8]) -> u64 {
             unmap(at);
             ns
         }
+        b"munmap-large" => {
+            let at = map(0, LEN, READ_WRITE, 0);
+            timed(nr::MUNMAP, [at, LEN, 0, 0, 0, 0]).1
+        }
         b"munmap-small" => timed(nr::MUNMAP, [small_pages(), LEN, 0, 0, 0, 0]).1,
         _ => file(kind),
     }
@@ -182,6 +188,23 @@ fn file(kind: &[u8]) -> u64 {
         b"ftruncate" => {
             let fd = full(buf);
             let (_, ns) = timed(call::FTRUNCATE, [fd, 0, 0, 0, 0, 0]);
+            gone(fd);
+            ns
+        }
+        b"close" => {
+            let fd = full(buf);
+            ok(
+                call::UNLINKAT,
+                [AT_FDCWD, PATH.as_ptr() as usize, 0, 0, 0, 0],
+            );
+            timed(nr::CLOSE, [fd, 0, 0, 0, 0, 0]).1
+        }
+        // 1,024 entries of one byte.
+        b"writev" => {
+            let fd = open();
+            let entries = [[buf, 1usize]; 1024];
+            let (n, ns) = timed(call::WRITEV, [fd, entries.as_ptr() as usize, 1024, 0, 0, 0]);
+            check(n == 1024, "all of it");
             gone(fd);
             ns
         }
