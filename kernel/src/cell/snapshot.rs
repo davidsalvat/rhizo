@@ -826,23 +826,46 @@ impl Host {
         }
         // One check for a copy the kernel changes nothing in, as most.
         let changes = any_handles() || self.templates[index].1.has_sockets();
-        // Before the clones below: a cell held across a way out is copied
-        // twice more on its way to `child_of`.
-        let (ends, aside) = match changes {
-            true => {
-                let handles = any_handles() && self.holds_handles(id);
-                let fs = &self.templates[index].1;
-                (fs.sockets().collect(), hold_for_copies(fs, handles, 1)?)
-            }
-            false => (Vec::new(), Aside::NONE),
-        };
+        match changes {
+            false => self.copy_template(index, limited, false, (capture, echo)),
+            true => self.copy_changed(index, limited, (capture, echo)),
+        }
+    }
+
+    /// [`copy_template`](Self::copy_template) for a copy the kernel changes
+    /// before it runs, with the memory for that held until it has (design D3
+    /// of `bound-file-copies`).
+    #[cold]
+    #[inline(never)]
+    fn copy_changed(&mut self, index: usize, limited: bool, out: (bool, bool)) -> Option<u32> {
+        let handles = any_handles() && self.holds_handles(self.templates[index].0.id);
+        let _aside = hold_for_copies(&self.templates[index].1, handles, 1)?;
+        self.copy_template(index, limited, true, out)
+    }
+
+    /// A new cell from the template at `index`, with a memory limit if
+    /// `limited`; the kernel changes the copy if `changes`. Inlined, so the
+    /// copies nothing changes in carry nothing of the others.
+    #[inline(always)]
+    fn copy_template(
+        &mut self,
+        index: usize,
+        limited: bool,
+        changes: bool,
+        out: (bool, bool),
+    ) -> Option<u32> {
         let (cell, fs, wx) = &self.templates[index];
+        let id = cell.id;
         let (mut cell, fs, wx) = (cell.clone(), fs.clone(), wx.clone());
+        let ends: Vec<u32> = match changes {
+            true => fs.sockets().collect(),
+            false => Vec::new(),
+        };
         let carved = limited && !self.is_root(id);
         if carved {
             cell.quota.memory = u64::MAX; // until it is in the tree
         }
-        let mut child = self.child_of(cell, fs, wx, (capture, echo), !carved)?;
+        let mut child = self.child_of(cell, fs, wx, out, !carved)?;
         child.expire_timers();
         let mut copies = [child];
         if !self.enter_copies(id, &mut copies) {
@@ -855,7 +878,6 @@ impl Host {
         if changes && any_handles() {
             self.copy_handles(id, &ends, &mut copies);
         }
-        drop(aside);
         let [child] = copies;
         let child_id = child.cell.id;
         self.resume_deadline(child_id);
