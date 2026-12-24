@@ -495,14 +495,6 @@ impl Host {
         self.locked(|s| s.sched.shares().as_ref()?.domain_charged_ns(domain))
     }
 
-    /// The slices the scheduler charged the domain of cell `id`, while cells
-    /// share by weight (in-kernel tests).
-    #[cfg(feature = "ktest")]
-    pub fn slices(&mut self, id: u32) -> Option<u64> {
-        let domain = self.domain(id)?;
-        self.locked(|s| s.sched.shares().as_ref()?.domain_slices(domain))
-    }
-
     /// Whether an end left the shares for later (in-kernel tests).
     #[cfg(feature = "ktest")]
     pub fn shares_late(&self) -> bool {

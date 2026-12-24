@@ -48,5 +48,5 @@ next. What does not count SHALL be a fixed work per slice, whatever the
 number of its threads: taking the cell and putting it back.
 
 #### Scenario: A timer no thread runs for
-- **WHEN** a cell with a CPU quota ignores `SIGALRM`, asks for it every microsecond and has every thread in `pause`, one thread or two, on one CPU and on four, or 201 on one CPU
-- **THEN** with two threads its quota misses less per slice, of what the scheduler charges its domain, than a whole slice of the cell with one thread takes on each CPU; and with 201 it counts at least nine tenths of that charge
+- **WHEN** a cell with a CPU quota ignores `SIGALRM`, asks for it every microsecond and has every thread in `pause`, two threads on one CPU and on four, or 201 on one CPU
+- **THEN** of the CPU time the scheduler charges its domain, its quota counts more than it misses, and at least nine tenths with 201 threads

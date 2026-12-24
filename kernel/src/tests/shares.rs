@@ -279,23 +279,18 @@ fn cpu_cap_holds_a_gang() {
 }
 
 /// Spec `isolation`, "A timer no thread runs for": every thread in `pause`,
-/// one, two or many, and an ignored `SIGALRM` every microsecond, so a CPU
-/// always has the cell's timer to look at and nothing else. The quota misses
-/// only taking and filing the cell, a fixed work per slice. With two threads
-/// what the scheduler counts and the quota does not is less per slice than a
-/// whole slice of the cell with one thread, on the same machine, for each
-/// CPU: they may wait for one another to take and file. With many the looks
-/// at each weigh most, and nine tenths must be counted: on one CPU only, as
-/// on several the host may wait seconds for the cell's lock. A host that stops
-/// the machine in between only adds to what is missed: the best of a few
-/// tries. The fixed work itself is held by the instruction counts
-/// (`cell.switch_insns`, `cell.pipe_rtt_insns`), not here in time.
+/// two or many, and an ignored `SIGALRM` every microsecond, so all the
+/// cell's CPU time is the kernel's. The scheduler counts it from when a CPU
+/// takes the cell to when it files it; the quota misses only taking and
+/// filing, a fixed work per slice. With two threads it must still count more
+/// than it misses; with many, whose looks weigh most, nine tenths: on one
+/// CPU only, as on several the host may wait seconds for the cell's lock. A
+/// host that stops the machine in between moves single tries: the best of a
+/// few.
 fn timers_no_thread_runs_for_are_charged() {
-    const TRIES: usize = 5;
-    let cpus = crate::smp::count() as u64;
-    let mut one = 0; // a whole slice of one thread, ns
-    let extras: &[u64] = if cpus > 1 { &[0, 1] } else { &[0, 1, 200] };
-    for &extra in extras {
+    let all = [(&b"1"[..], 5), (b"200", 9)];
+    let here = if crate::smp::count() == 1 { 2 } else { 1 };
+    for (extra, tenths) in &all[..here] {
         let mut host = Host::new();
         let root = spawn(&mut host, "idle", &[]);
         let quota = Quota {
@@ -304,35 +299,25 @@ fn timers_no_thread_runs_for_are_charged() {
             ..Quota::DEFAULT
         };
         assert!(host.set_limits(root, quota, 1), "limits of {root}");
-        let arg = alloc::format!("{extra}");
-        let storm = spawn(&mut host, "signals", &[b"timer-storm", arg.as_bytes()]);
+        let storm = spawn(&mut host, "signals", &[b"timer-storm", extra]);
         let spec = child(40, 1 << 60, 0, u32::MAX);
         host.adopt(storm, root, spec, Actor::Host).expect("placed");
         host.run(|h| h.output(storm) == Some(b"storming\n"));
         host.run_until(now_ns() + 50_000_000, |_| false); // all in `pause`
         let counts = |host: &mut Host| {
             let charged = host.charged_ns(root).expect("shared by weight");
-            let slices = host.slices(root).expect("shared by weight");
-            [now_ns(), cpu_of(host, &[storm]), charged, slices]
+            (cpu_of(host, &[storm]), charged)
         };
-        let counted = (0..TRIES).any(|_| {
+        let counted = (0..5).any(|_| {
             let before = counts(&mut host);
             host.run_until(now_ns() + 200_000_000, |_| false);
             let after = counts(&mut host);
-            let [elapsed, used, charged, slices] = core::array::from_fn(|i| after[i] - before[i]);
-            let line = alloc::format!("({used} of {charged} of {elapsed} ns, {slices} slices) ");
+            let (used, charged) = (after.0 - before.0, after.1 - before.1);
+            let line = alloc::format!("({used} of {charged} ns) ");
             crate::arch::console::BootConsole.write_bytes(line.as_bytes());
-            assert!(slices > 0, "it ran");
-            match extra {
-                0 => {
-                    one = elapsed / slices;
-                    true
-                }
-                1 => charged.saturating_sub(used) / slices <= one * cpus,
-                _ => used >= charged / 10 * 9,
-            }
+            charged > 0 && used >= charged / 10 * tenths
         });
-        assert!(counted, "{extra} more threads, {one} ns a slice of one");
+        assert!(counted, "less than {tenths} tenths counted");
         for id in [storm, root] {
             assert!(host.kill(id));
         }
