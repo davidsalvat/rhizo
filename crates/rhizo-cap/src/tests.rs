@@ -469,6 +469,74 @@ fn rekey_keeps_the_place() {
     t.check().unwrap();
 }
 
+/// A domain gives `i32::MAX` as its last number, and then refuses every
+/// way to another cell, or to another number, with nothing changed.
+#[test]
+fn a_domain_s_numbers_stay_positive() {
+    const LAST: u32 = i32::MAX as u32;
+    let roomy = || spec(limits(64 * MIB, 8));
+    let small = || spec(limits(MIB, 0));
+    let mut t = Tree::new();
+    t.add_root(1, roomy(), 0).unwrap();
+    t.add_child(2, 1, small(), Actor::Host, &none).unwrap();
+    // A subtree of two in a domain of its own.
+    t.add_root(10, spec(limits(8 * MIB, 1)), 0).unwrap();
+    t.add_child(11, 10, small(), Actor::Host, &none).unwrap();
+    let near = |left: u32| {
+        let mut t = t.clone();
+        t.set_next_number(1, LAST + 1 - left);
+        t
+    };
+    let refused = Err(Error::NoMemory);
+
+    let mut a = near(1);
+    a.add_child(3, 1, small(), Actor::Host, &none).unwrap();
+    assert_eq!(a.get(3).unwrap().pid(), LAST);
+    a.check().unwrap();
+    let before = a.clone();
+    let child = a.add_child(4, 1, small(), Actor::Host, &none);
+    assert_eq!(child, refused);
+    let mut placed = |_, _, _| panic!("no copy is placed");
+    for source in [1, 2] {
+        assert_eq!(a.add_copies(source, &[4], &none, &mut placed), refused);
+    }
+    assert!(a.rekey(2, 4).is_none(), "a resume takes a number");
+    let moved = a.reparent(10, 1, Actor::Host, &none, 0, &mut fresh());
+    assert_eq!(moved, refused);
+    assert!(a.iter().eq(before.iter()) && a.len() == before.len());
+    a.check().unwrap();
+
+    // What takes no number there goes on: another domain, a move within
+    // this one or out of it, and a cell going back to what it was.
+    a.add_root(20, small(), 0).unwrap();
+    a.reparent(3, HOST, Actor::Host, &none, 0, &mut fresh())
+        .unwrap();
+    assert_eq!(a.get(3).unwrap().pid(), 1);
+    assert_eq!(a.rekey_back(2, 5).map(Node::pid), Some(2));
+    a.end(5, 0, &mut fresh()).unwrap();
+    a.check().unwrap();
+
+    // Several at once are numbered all or not at all.
+    let mut b = near(1);
+    assert_eq!(b.add_copies(2, &[4, 5], &none, &mut placed), refused);
+    let moved = b.reparent(10, 1, Actor::Host, &none, 0, &mut fresh());
+    assert_eq!(moved, refused, "a subtree of two");
+    assert_eq!(b.rekey(2, 4).map(Node::pid), Some(LAST));
+    let mut c = near(2);
+    let mut pids = Vec::new();
+    c.add_copies(2, &[4, 5], &none, &mut |_, pid, _| pids.push(pid))
+        .unwrap();
+    assert_eq!(pids, [LAST - 1, LAST]);
+    let mut d = near(2);
+    d.reparent(10, 1, Actor::Host, &none, 0, &mut fresh())
+        .unwrap();
+    assert_eq!(d.get(10).unwrap().pid(), LAST - 1);
+    assert_eq!(d.get(11).unwrap().pid(), LAST);
+    for t in [b, c, d] {
+        t.check().unwrap();
+    }
+}
+
 #[test]
 fn moves_across_domains_are_the_hosts() {
     let mut t = Tree::new();

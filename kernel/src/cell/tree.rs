@@ -466,7 +466,7 @@ impl Host {
             let _ = self.tree_mut(|t| t.end(cell.id, 0, &mut fresh_domain)); // a new root or a copy
         } else {
             self.tree_mut(|t| {
-                if t.rekey(cell.id, origin).is_some() {
+                if t.rekey_back(cell.id, origin).is_some() {
                     signals::retarget(cell.id, origin);
                 }
             });
