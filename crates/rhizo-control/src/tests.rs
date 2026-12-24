@@ -68,6 +68,7 @@ fn placed() -> Placement {
                 prefix: 20,
                 lo: 443,
                 hi: 443,
+                opens: false,
             },
             Rule {
                 proto: Proto::Any,
@@ -75,6 +76,7 @@ fn placed() -> Placement {
                 prefix: 32,
                 lo: 1,
                 hi: u16::MAX,
+                opens: false,
             },
         ]),
         ceiling: Some(Egress::Full),
@@ -196,6 +198,7 @@ fn every_request_round_trips() {
                 prefix: 16,
                 lo: 0,
                 hi: u16::MAX,
+                opens: false,
             }],
             carved: vec![Rule {
                 proto: Proto::Tcp,
@@ -203,6 +206,7 @@ fn every_request_round_trips() {
                 prefix: 32,
                 lo: 11434,
                 hi: 11434,
+                opens: false,
             }],
             index: Vec::new(),
         },
@@ -673,43 +677,45 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Frames the version-11 code (`804e446`) wrote: a placed and watched
+/// Frames the version-13 code (`3fa5569`) wrote: a placed and watched
 /// `run` with an accelerator handle, a `fork`, a subtree `kill`, a placed
 /// `load` with a cell and an accelerator binding, a `reparent` with a CPU
-/// set, an `answer`, the host's grant of an accelerator handle, a `save`,
-/// its reply, a tracked diff `save`, its reply, a `list` reply with a
-/// place in the tree, a `list` from a number on, a part of a listing
-/// an `unwatch`, a signal from the host, an accelerator with its key and
-/// the adds waiting for the operator.
-const V11_RUN: &str = "015a0b0107000000b50000000500000068656c6c6f00000000010000000500000068656c6c6f0100000003000000413d3101000000020000002f66010000007801010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc05000001010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
-const V11_FORK: &str = "015a0b05080000000a00000003000000020000000000";
-const V11_KILL_TREE: &str = "015a0b0609000000050000000400000001";
-const V11_LOAD: &str = "015a0b0f0a000000a70000000010000000000000010202000a88138877665544332211010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc0500000100000005000000746f6f6c7302000000010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
-const V11_REPARENT: &str = "015a0b100c0000001000000005000000000000000c00000000000000";
-const V11_ANSWER: &str = "015a0b1b0d000000050000000200000001";
-const V11_GRANT: &str = "015a0b170e0000002b00000007000000020100000000000040000000000000000000000000f40100000400000080020400000063686174";
-const V11_SAVE: &str = "015a0b0e0f00000012000000050000000202000a89130900000000000000";
-const V11_SAVED: &str = "015a0b810f000000110000000700000000000000030000100000000000";
-const V11_SAVE_DIFF: &str =
-    "015a0b0e100000001c000000050000000202000a8913090000000000000000030300000000000000";
-const V11_SAVED_DIFF: &str =
-    "015a0b8110000000190000000700000000000000030000100000000000edfe000000000000";
-const V11_LIST: &str = "015a0b810b00000058000000dc050000000000000402000000010000000500000068656c6c6f000100000000010000000100000061ffffffffffffffffffffffffffffffffffffffffffffffff00020000000400000069646c6501002000000000000000";
+/// set, an `answer` naming what was shown, the host's grant of an
+/// accelerator handle, a `save`, its reply, a tracked diff `save`, its
+/// reply, a `list` reply with a place in the tree, a `list` from a number
+/// on, a part of a listing, an `unwatch`, a signal from the host, an
+/// accelerator with its key, the adds waiting for the operator, a `policy`
+/// that opens the deny floor and a scoped `kill`.
+const V13_RUN: &str = "015a0d0107000000b50000000500000068656c6c6f00000000010000000500000068656c6c6f0100000003000000413d3101000000020000002f66010000007801010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc05000001010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
+const V13_POLICY: &str = "015a0d11160000001500000003000000010100000080c0a8010520901f901f0100";
+const V13_SCOPED: &str = "015a0d13170000000e0000000900000006050000000400000000";
+const V13_FORK: &str = "015a0d05080000000a00000003000000020000000000";
+const V13_KILL_TREE: &str = "015a0d0609000000050000000400000001";
+const V13_LOAD: &str = "015a0d0f0a000000a70000000010000000000000010202000a88138877665544332211010300000005000000746f6f6c7300000000100000000000e40b540200000010000000040000000102000000008c52700014bb01bb01020a000202200100ffff0102010c00000000000000fa00dc0500000100000005000000746f6f6c7302000000010000000400000066616b658000040000006368617400000040000000000000000000000000f401000004000000";
+const V13_REPARENT: &str = "015a0d100c0000001000000005000000000000000c00000000000000";
+const V13_ANSWER: &str = "015a0d1b0d00000085000000020000000107000000030000006e6574040000006874747003000000312e32020505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050501ffffffffffffffffffffffffffffffffffffffffffffffff0106000000707974686f6e00";
+const V13_GRANT: &str = "015a0d170e0000002b00000007000000020100000000000040000000000000000000000000f40100000400000080020400000063686174";
+const V13_SAVE: &str = "015a0d0e0f00000012000000050000000202000a89130900000000000000";
+const V13_SAVED: &str = "015a0d810f000000110000000700000000000000030000100000000000";
+const V13_SAVE_DIFF: &str =
+    "015a0d0e100000001c000000050000000202000a8913090000000000000000030300000000000000";
+const V13_SAVED_DIFF: &str =
+    "015a0d8110000000190000000700000000000000030000100000000000edfe000000000000";
+const V13_LIST: &str = "015a0d810b00000058000000dc050000000000000402000000010000000500000068656c6c6f000100000000010000000100000061ffffffffffffffffffffffffffffffffffffffffffffffff00020000000400000069646c6501002000000000000000";
 
-const V11_FROM: &str = "015a0b221100000009000000030000000200000000";
-const V11_UNWATCH: &str = "015a0b23120000001000000078563412020000000300000009000000";
-const V11_SIGNAL: &str = "015a0b06130000000600000007000000000f";
-const V11_ACCEL: &str = "015a0b1c14000000640000000400000066616b65010000000303030303030303030303030303030303030303030303030303030303030303000000000000000000000000000000000000000000000000abababababababababababababababababababababababababababababababab";
-const V11_APPROVALS: &str = "015a0b81150000002c000000090000000000000007010000000300000007000000030000006e6574040000006874747003000000312e3202";
-const V11_PART: &str = "015a0b81110000002800000009000000000000000c0500000009000000010000000401000000040000000400000069646c650000";
+const V13_FROM: &str = "015a0d221100000009000000030000000200000000";
+const V13_UNWATCH: &str = "015a0d23120000001000000078563412020000000300000009000000";
+const V13_SIGNAL: &str = "015a0d06130000000600000007000000000f";
+const V13_ACCEL: &str = "015a0d1c14000000640000000400000066616b65010000000303030303030303030303030303030303030303030303030303030303030303000000000000000000000000000000000000000000000000abababababababababababababababababababababababababababababababab";
+const V13_APPROVALS: &str = "015a0d811500000091000000090000000000000007010000000300000007000000030000006e6574040000006874747003000000312e32020505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050501ffffffffffffffffffffffffffffffffffffffffffffffff0106000000707974686f6e00";
+const V13_PART: &str = "015a0d81110000002800000009000000000000000c0500000009000000010000000401000000040000000400000069646c650000";
 
-/// The host speaks version 11 as the version-11 code did (design D20 of
+/// The host speaks version 13 as the version-13 code did (design D20 of
 /// `add-cell-hierarchy`): its requests are the same bytes, and it reads
-/// that code's frames. Version 12 writes them alike but for the
-/// approvals, whose rows and whose answer say more in it (design D7 of
-/// `show-whole-approvals`).
+/// that code's frames. Version 14 writes them alike, but for a binding,
+/// which has rights now, and a scope, which may save.
 #[test]
-fn the_host_speaks_version_11() {
+fn the_host_speaks_version_13() {
     let load = Request::Load {
         size: 4096,
         template: true,
@@ -724,7 +730,7 @@ fn the_host_speaks_version_11() {
     };
     let requests = [
         (
-            V11_RUN,
+            V13_RUN,
             7,
             Request::Run(Run {
                 image: b"hello".to_vec(),
@@ -738,10 +744,26 @@ fn the_host_speaks_version_11() {
                 ..Run::default()
             }),
         ),
-        (V11_FORK, 8, Request::fork(3, 2)),
-        (V11_KILL_TREE, 9, Request::KillTree(4)),
+        (V13_FORK, 8, Request::fork(3, 2)),
+        (V13_KILL_TREE, 9, Request::KillTree(4)),
         (
-            V11_REPARENT,
+            V13_POLICY,
+            22,
+            Request::Policy {
+                cell: 3,
+                egress: Egress::Rules(vec![Rule {
+                    proto: Proto::Tcp,
+                    addr: [192, 168, 1, 5],
+                    prefix: 32,
+                    lo: 8080,
+                    hi: 8080,
+                    opens: true,
+                }]),
+                ceiling: Some(Egress::None),
+            },
+        ),
+        (
+            V13_REPARENT,
             12,
             Request::Reparent {
                 cell: 5,
@@ -750,20 +772,20 @@ fn the_host_speaks_version_11() {
             },
         ),
         (
-            V11_ANSWER,
+            V13_ANSWER,
             13,
             Request::Answer {
                 id: 2,
                 approve: true,
-                shown: None,
+                shown: Some(Box::new(net_add())),
             },
         ),
-        (V11_ACCEL, 20, fake_accel()),
-        (V11_GRANT, 14, accel_handle()),
-        (V11_SAVE, 15, save(false, None)),
-        (V11_SAVE_DIFF, 16, save(true, Some(3))),
+        (V13_ACCEL, 20, fake_accel()),
+        (V13_GRANT, 14, accel_handle()),
+        (V13_SAVE, 15, save(false, None)),
+        (V13_SAVE_DIFF, 16, save(true, Some(3))),
         (
-            V11_FROM,
+            V13_FROM,
             17,
             Request::From {
                 from: 3,
@@ -771,7 +793,7 @@ fn the_host_speaks_version_11() {
             },
         ),
         (
-            V11_UNWATCH,
+            V13_UNWATCH,
             18,
             Request::Unwatch {
                 id: 0x1234_5678,
@@ -779,7 +801,7 @@ fn the_host_speaks_version_11() {
             },
         ),
         (
-            V11_SIGNAL,
+            V13_SIGNAL,
             19,
             Request::Signal {
                 cell: 7,
@@ -795,7 +817,7 @@ fn the_host_speaks_version_11() {
             Ok(unhex(hex)),
             "{request:?}"
         );
-        // Version 12: the same frame, as nothing says what was shown.
+        // Version 14: the same frame.
         let mut same = unhex(hex);
         same[2] = VERSION;
         assert_eq!(request.encode(*id), same, "{request:?}");
@@ -813,10 +835,19 @@ fn the_host_speaks_version_11() {
     }
     // A binding had no rights: read as `observe`, never written.
     assert_eq!(
-        Request::decode(&host_frames(&unhex(V11_LOAD))[0]).as_ref(),
+        Request::decode(&host_frames(&unhex(V13_LOAD))[0]).as_ref(),
         Ok(&load)
     );
     assert_eq!(load.encode_as(PREVIOUS, 10), Err(Error::Version));
+    // Every scope could save.
+    let scoped = Request::Scoped {
+        root: 9,
+        save: true,
+        request: Box::new(Request::Kill(4)),
+    };
+    let found = host_frames(&unhex(V13_SCOPED));
+    assert_eq!(Request::decode(&found[0]).as_ref(), Ok(&scoped));
+    assert_eq!(scoped.encode_as(PREVIOUS, 23), Ok(unhex(V13_SCOPED)));
     let ended = Message::Ended {
         cell: 4,
         state: State::Killed,
@@ -834,19 +865,19 @@ fn the_host_speaks_version_11() {
         },
     };
     assert_eq!(
-        Message::decode(&host_frames(&unhex(V11_SAVED_DIFF))[0]),
+        Message::decode(&host_frames(&unhex(V13_SAVED_DIFF))[0]),
         Ok(saved.clone())
     );
-    assert_eq!(saved.encode_as(PREVIOUS, 16), unhex(V11_SAVED_DIFF));
+    assert_eq!(saved.encode_as(PREVIOUS, 16), unhex(V13_SAVED_DIFF));
     let saved = Message::Done {
         ns: 7,
         body: Body::Bytes(1 << 20),
     };
     assert_eq!(
-        Message::decode(&host_frames(&unhex(V11_SAVED))[0]),
+        Message::decode(&host_frames(&unhex(V13_SAVED))[0]),
         Ok(saved.clone())
     );
-    assert_eq!(saved.encode_as(PREVIOUS, 15), unhex(V11_SAVED));
+    assert_eq!(saved.encode_as(PREVIOUS, 15), unhex(V13_SAVED));
     let list = Message::Done {
         ns: 1500,
         body: Body::List(vec![
@@ -872,9 +903,9 @@ fn the_host_speaks_version_11() {
             },
         ]),
     };
-    let found = host_frames(&unhex(V11_LIST));
+    let found = host_frames(&unhex(V13_LIST));
     assert_eq!(Message::decode(&found[0]), Ok(list.clone()));
-    assert_eq!(list.encode_as(PREVIOUS, 11), unhex(V11_LIST));
+    assert_eq!(list.encode_as(PREVIOUS, 11), unhex(V13_LIST));
     let part = Message::Done {
         ns: 9,
         body: Body::Part {
@@ -889,19 +920,137 @@ fn the_host_speaks_version_11() {
             }])),
         },
     };
-    let found = host_frames(&unhex(V11_PART));
+    let found = host_frames(&unhex(V13_PART));
     assert_eq!(Message::decode(&found[0]), Ok(part.clone()));
-    assert_eq!(part.encode_as(PREVIOUS, 17), unhex(V11_PART));
+    assert_eq!(part.encode_as(PREVIOUS, 17), unhex(V13_PART));
     let waiting = Message::Done {
         ns: 9,
         body: Body::Approvals(vec![(3, net_add())]),
     };
-    let found = host_frames(&unhex(V11_APPROVALS));
+    let found = host_frames(&unhex(V13_APPROVALS));
     assert_eq!(Message::decode(&found[0]), Ok(waiting.clone()));
-    assert_eq!(waiting.encode_as(PREVIOUS, 21), unhex(V11_APPROVALS));
+    assert_eq!(waiting.encode_as(PREVIOUS, 21), unhex(V13_APPROVALS));
 }
 
-/// An add of `http` waiting, as version 11 says it.
+/// Design D6 of `floor-openings-per-cell`: a rule that opens the deny
+/// floor is read where a cell's egress policy is, the host's to say or the
+/// kernel's to show, and malformed anywhere else. The version before knows
+/// it too.
+#[test]
+fn only_a_cells_policy_opens_the_floor() {
+    use crate::cell::{Approval, CellRequest};
+    let rule = |opens| Rule {
+        proto: Proto::Tcp,
+        addr: [192, 168, 1, 5],
+        prefix: 32,
+        lo: 8080,
+        hi: 8080,
+        opens,
+    };
+    let policy = |opens| Egress::Rules(vec![rule(false), rule(opens)]);
+    let placed = |egress, ceiling| Placement {
+        egress,
+        ceiling,
+        ..placed()
+    };
+    let run = |placement| {
+        Request::Run(Run {
+            placement,
+            ..Run::default()
+        })
+    };
+    let set = |egress, ceiling| Request::Policy {
+        cell: 3,
+        egress,
+        ceiling,
+    };
+    let approve = |egress| Request::Answer {
+        id: 2,
+        approve: true,
+        shown: Some(Box::new(Approval {
+            egress,
+            ..net_add()
+        })),
+    };
+    let relayed = |request| Request::Scoped {
+        root: 9,
+        save: true,
+        request: Box::new(request),
+    };
+    let (open, shut) = (|| policy(true), || policy(false));
+    for request in [
+        run(placed(open(), None)),
+        set(open(), Some(shut())),
+        approve(open()),
+        relayed(set(open(), None)),
+    ] {
+        for version in [PREVIOUS, VERSION] {
+            let bytes = request.encode_as(version, 1).unwrap();
+            let read = Request::decode(&host_frames(&bytes)[0]);
+            assert_eq!(read.as_ref(), Ok(&request), "version {version}");
+        }
+    }
+    let floor = |deny, carved, index| Request::Floor {
+        deny: vec![rule(deny)],
+        carved: vec![rule(carved)],
+        index: vec![rule(index)],
+    };
+    for request in [
+        run(placed(shut(), Some(open()))),
+        set(shut(), Some(open())),
+        floor(true, false, false),
+        floor(false, true, false),
+        floor(false, false, true),
+        Request::LoadModule {
+            template: 1,
+            name: b"net".to_vec(),
+            version: b"1".to_vec(),
+            digest: [0; 64],
+            unsigned: false,
+            egress: open(),
+            min: Limits::NONE,
+        },
+    ] {
+        let frame = &frames(&request.encode(1))[0];
+        assert_eq!(Request::decode(frame), Err(Error::Malformed), "{request:?}");
+    }
+    let narrow = |egress, ceiling| CellRequest::Narrow {
+        cell: b"py".to_vec(),
+        egress,
+        ceiling,
+    };
+    for (request, right) in [
+        (narrow(shut(), Some(shut())), true),
+        (narrow(open(), None), false),
+        (narrow(shut(), Some(open())), false),
+    ] {
+        let read = CellRequest::decode(&request.encode(1));
+        assert_eq!(read.is_ok(), right, "{request:?}");
+    }
+    let list = Message::Done {
+        ns: 1,
+        body: Body::List(vec![CellInfo {
+            id: 1,
+            image: b"hello".to_vec(),
+            state: State::Running,
+            tree: Some(TreeInfo {
+                parent: 0,
+                root: 1,
+                label: b"a".to_vec(),
+                limits: Limits::NONE,
+                egress: open(),
+                module: false,
+                modules: None,
+            }),
+        }]),
+    };
+    for version in [PREVIOUS, VERSION] {
+        let read = Message::decode(&host_frames(&list.encode_as(version, 1))[0]);
+        assert_eq!(read.as_ref(), Ok(&list), "version {version}");
+    }
+}
+
+/// An add of `http` waiting.
 fn net_add() -> crate::cell::Approval {
     crate::cell::Approval {
         cell: 7,
@@ -909,39 +1058,27 @@ fn net_add() -> crate::cell::Approval {
         module: b"http".to_vec(),
         version: b"1.2".to_vec(),
         egress: Egress::Full,
-        grants: None,
-    }
-}
-
-/// What an answer names is said in the current version only: the version
-/// before gets the answer by number it always got (design D7 of
-/// `show-whole-approvals`). In the current version an approval that says
-/// less, or one byte more, is no answer.
-#[test]
-fn an_answer_names_what_was_shown() {
-    let shown = crate::cell::Approval {
-        grants: Some(Box::new(crate::cell::Grants {
+        grants: crate::cell::Grants {
             digest: [5; 64],
             unsigned: true,
             limits: Limits::NONE,
             files: Some(b"python".to_vec()),
             delegate: None,
-        })),
-        ..net_add()
-    };
-    let answer = |shown| Request::Answer {
+        },
+    }
+}
+
+/// An approval that says less than what was shown, or one byte more, is no
+/// answer.
+#[test]
+fn an_answer_names_what_was_shown() {
+    let named = Request::Answer {
         id: 2,
         approve: true,
-        shown,
+        shown: Some(Box::new(net_add())),
     };
-    let named = answer(Some(Box::new(shown)));
     let whole = named.encode(13);
-    assert_eq!(Request::decode(&frames(&whole)[0]), Ok(named.clone()));
-    assert_eq!(named.encode_as(PREVIOUS, 13), Ok(unhex(V11_ANSWER)));
-    assert_eq!(
-        Request::decode(&host_frames(&unhex(V11_ANSWER))[0]),
-        Ok(answer(None))
-    );
+    assert_eq!(Request::decode(&frames(&whole)[0]), Ok(named));
     let mut frame = frames(&whole).remove(0);
     frame.payload.push(0);
     assert_eq!(Request::decode(&frame), Err(Error::Malformed));
@@ -960,7 +1097,7 @@ const V7_REPARENT: &str = "015a07100c0000001000000005000000000000000c00000000000
 const V7_ANSWER: &str = "015a071b0d000000050000000200000001";
 
 /// Version 7 is refused as a whole (design D20 of `add-cell-hierarchy`:
-/// the host speaks 11 and 12): nothing is written in it, and none of its
+/// the host speaks 12 and 13): nothing is written in it, and none of its
 /// frames is read, the version-7 code's own nor one of any kind of a
 /// later version, request or reply.
 #[test]
@@ -1224,7 +1361,7 @@ fn unwatch_counts_are_checked() {
     assert_eq!(Request::decode(&frames(&f)[0]), Err(Error::Malformed));
 }
 
-/// Frames of other versions than 11 and 12 are read only as far as naming
+/// Frames of other versions than 12 and 13 are read only as far as naming
 /// the kernel goes: version 7 is no longer spoken (spec `control-plane`,
 /// protocol versions on both sides).
 #[test]
@@ -1635,12 +1772,25 @@ pub(crate) fn egress() -> impl Strategy<Value = Egress> {
             prefix,
             lo,
             hi,
+            opens: false,
         });
     prop_oneof![
         Just(Egress::None),
         Just(Egress::Full),
         proptest::collection::vec(rule, 0..4).prop_map(Egress::Rules),
     ]
+}
+
+/// A cell's egress policy, whose rules may open the deny floor.
+fn policy() -> impl Strategy<Value = Egress> {
+    (egress(), any::<u8>()).prop_map(|(mut e, marks)| {
+        if let Egress::Rules(rules) = &mut e {
+            for (i, r) in rules.iter_mut().enumerate() {
+                r.opens = marks >> i & 1 != 0;
+            }
+        }
+        e
+    })
 }
 
 fn placement() -> impl Strategy<Value = Placement> {
@@ -1990,6 +2140,7 @@ fn request_v6() -> impl Strategy<Value = Request> {
                     prefix: 32,
                     lo: 8080,
                     hi: 8080,
+                    opens: false,
                 }],
                 r => r,
             };
@@ -2061,9 +2212,8 @@ fn request_v10() -> impl Strategy<Value = Request> {
     ]
 }
 
-/// Requests of any version the host speaks: answers that name what was
-/// shown, bindings with their rights and scopes with and without the save
-/// right among them.
+/// Requests of any version the host speaks: bindings with their rights and
+/// scopes with and without the save right among them (version 14).
 fn request() -> impl Strategy<Value = Request> {
     prop_oneof![
         1 => (
@@ -2089,7 +2239,33 @@ fn request() -> impl Strategy<Value = Request> {
             }
         }),
         // Boxed: one more level of nesting overflows a test's stack.
-        8 => request_v11().boxed(),
+        8 => request_v13().boxed(),
+    ]
+}
+
+/// Requests of version 13: rules that open the deny floor among them.
+fn request_v13() -> impl Strategy<Value = Request> {
+    prop_oneof![
+        // Boxed: one more level of nesting overflows a test's stack.
+        8 => request_v12().boxed(),
+        1 => (any::<u32>(), policy(), proptest::option::of(egress())).prop_map(
+            |(cell, egress, ceiling)| Request::Policy { cell, egress, ceiling }
+        ),
+        1 => (any::<u32>(), policy(), crate::cell::cell_requests::approval()).prop_map(
+            |(id, egress, a)| Request::Answer {
+                id,
+                approve: true,
+                shown: Some(Box::new(crate::cell::Approval { egress, ..a })),
+            }
+        ),
+    ]
+}
+
+/// Requests of version 12: answers that name what was shown among them.
+fn request_v12() -> impl Strategy<Value = Request> {
+    prop_oneof![
+        // Boxed: one more level of nesting overflows a test's stack.
+        8 => plain_request().boxed(),
         1 => (any::<u32>(), crate::cell::cell_requests::approval()).prop_map(|(id, a)| {
             Request::Answer {
                 id,
@@ -2100,8 +2276,8 @@ fn request() -> impl Strategy<Value = Request> {
     ]
 }
 
-/// Requests of version 11: accelerators with their key among them.
-fn request_v11() -> impl Strategy<Value = Request> {
+/// Requests with no answer: accelerators with their key among them.
+fn plain_request() -> impl Strategy<Value = Request> {
     prop_oneof![
         // Boxed: one more level of nesting overflows a test's stack.
         8 => request_v10().boxed(),
@@ -2240,15 +2416,6 @@ fn grant() -> impl Strategy<Value = Request> {
 fn approval_rows() -> impl Strategy<Value = Body> {
     proptest::collection::vec((any::<u32>(), crate::cell::cell_requests::approval()), 0..4)
         .prop_map(Body::Approvals)
-}
-
-/// As version 11 says them.
-fn approval_rows_v11() -> impl Strategy<Value = Body> {
-    proptest::collection::vec(
-        (any::<u32>(), crate::cell::cell_requests::approval_v11()),
-        0..4,
-    )
-    .prop_map(Body::Approvals)
 }
 
 /// A list in which cells may be module children or hold a module policy
@@ -2421,7 +2588,7 @@ proptest! {
     }
 
     #[test]
-    fn version_11_requests_round_trip(request in request_v11(), id in any::<u32>()) {
+    fn version_13_requests_round_trip(request in request_v13(), id in any::<u32>()) {
         let bytes = request.encode_as(PREVIOUS, id).unwrap();
         let found = host_frames(&bytes);
         prop_assert_eq!(found.len(), 1);
@@ -2429,7 +2596,7 @@ proptest! {
     }
 
     #[test]
-    fn version_11_messages_round_trip(
+    fn version_13_messages_round_trip(
         message in prop_oneof![
             3 => message(),
             1 => any::<[u64; 3]>().prop_map(|[ns, bytes, export_id]| Message::Done {
@@ -2437,7 +2604,7 @@ proptest! {
                 body: Body::Saved { bytes, export_id },
             }),
             1 => (any::<u64>(), grant_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
-            1 => (any::<u64>(), approval_rows_v11()).prop_map(|(ns, body)| Message::Done { ns, body }),
+            1 => (any::<u64>(), approval_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
             1 => (any::<u64>(), module_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
             1 => (any::<u64>(), accel_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
             1 => (any::<u64>(), accel_grant_rows()).prop_map(|(ns, body)| Message::Done { ns, body }),
@@ -2682,11 +2849,11 @@ fn list_modules_keep_tag_4_without_them() {
     assert_eq!(found[0].payload[8], 8, "tag 8");
     assert_eq!(Message::decode(&found[0]), Ok(delegated.clone()));
     let found = host_frames(&delegated.encode_as(PREVIOUS, 12));
-    assert_eq!(found[0].payload[8], 8, "tag 8 in version 11");
+    assert_eq!(found[0].payload[8], 8, "tag 8 in version 13");
     assert_eq!(Message::decode(&found[0]), Ok(delegated));
 }
 
-/// What version 6 added, written alike in versions 11 and 12 and read in
+/// What version 6 added, written alike in versions 12 and 13 and read in
 /// both: the host still speaks it (design D20 of `add-cell-hierarchy`).
 fn in_both_versions(request: &Request) {
     let mut old = request.encode(1);
@@ -2795,6 +2962,7 @@ fn builder_fields_are_written_only_when_set() {
         prefix: 32,
         lo: 8080,
         hi: 8080,
+        opens: false,
     }];
     let floor = Request::Floor {
         deny: Vec::new(),

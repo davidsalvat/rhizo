@@ -201,13 +201,12 @@ impl Server {
                 _ => 0,
             };
             let names = [&approval.label, &approval.module, &approval.version];
-            let more = approval.grants.as_deref().map_or(0, |g| {
-                let policy = g.delegate.as_deref().map_or(0, |m| {
-                    let names = m.entries.iter().map(|e| e.module.len() + e.version.len());
-                    size_of_val(m) + size_of_val(&m.entries[..]) + names.sum::<usize>()
-                });
-                size_of_val(g) + g.files.as_ref().map_or(0, Vec::len) + policy
+            let g = &approval.grants;
+            let policy = g.delegate.as_deref().map_or(0, |m| {
+                let names = m.entries.iter().map(|e| e.module.len() + e.version.len());
+                size_of_val(m) + size_of_val(&m.entries[..]) + names.sum::<usize>()
             });
+            let more = g.files.as_ref().map_or(0, Vec::len) + policy;
             let heap = rules + more + names.iter().map(|n| n.len()).sum::<usize>();
             part.offer(id, Some(heap), || (id, approval.clone()))
                 .map_err(no_memory)?;

@@ -79,8 +79,9 @@ does not change**. The protocol byte admits 0 to 2, and others are refused.
 
 - **`load`, `restore`**: egress starts as `none`, or as the host places it. The
   host gives the mark by name, with `--egress model --llm`.
-- **Bundles**: a member's policy is the intersection of the file's with its
-  parent's, so it has no mark.
+- **Bundles**: the root as above. A member's policy is the intersection of the
+  file's with its parent's, marked as any child's is (D3): where the host gave
+  the root the mark, a member with the model's rule has it too.
 - **Suspend and resume in one VM** do not go through the file: the cell keeps its
   node in the tree, and its policy with it. So do forks and template copies.
 

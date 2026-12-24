@@ -21,6 +21,12 @@
   wait adds to a save
 - [ ] 1.4 The kernel's record of a save and `rhizo`'s name one CRC (D3);
   verify the same step, with the diff saved there
+- [ ] 1.5 `rhizo scope` hands over a save only once the log has the kernel's
+  record (D7); verify `cargo test -p rhizo-cli`: with a log whose append fails,
+  the client's descriptor stays empty and the save is refused with the reason;
+  once an append works, the same save succeeds; with an old record of the same
+  cell and port in the log and an append that fails, it is refused; and nothing
+  is read from the kernel's connection before the record is there
 - [ ] 2.1 The kernel refuses a scope without the right (D5); verify the same
   step: `save`, `--track`, `--since`, `--tree`, `--with-views`, and the save of
   a cell the client froze into a template, are each refused and audited, no listener gets a connection, and

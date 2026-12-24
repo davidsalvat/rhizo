@@ -394,6 +394,7 @@ mod tests {
             prefix: 32,
             lo: 3141,
             hi: 3141,
+            opens: false,
         };
         assert_eq!(
             listen_address(&rule, Vmm::QemuMicrovm),

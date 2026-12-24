@@ -8,8 +8,11 @@ kernel opens the connection: whole, `--track`, `--since`, `--tree` and
 beforehand, and one record is enough:
 
 ```text
-saved  cell 7  save --with-views of 73400320 bytes, crc 1a2b3c4d, to 10.0.2.2:40112, scoped to cell 3
+saved  save --with-views of cell 7, 73400320 bytes, crc 1a2b3c4d, to 10.0.2.2:40112, scoped to cell 3
 ```
+
+The text names the cell, as a loaded cell that has not resumed is not yet one
+the kernel's audit records can number.
 
 The three places that send a save go through one function, which records,
 sees the record out of the VM (D7), and only then connects.
@@ -29,7 +32,7 @@ The first record stays: it says what was to leave. If the transfer fails, a
 second `saved` record follows it:
 
 ```text
-saved  cell 7  save cut: at most 1048576 of 73400320 bytes left, crc 1a2b3c4d
+saved  save of cell 7 cut: at most 1048576 of 73400320 bytes left, crc 1a2b3c4d
 ```
 
 The figure is what the connection took. Some of it may never have reached the
@@ -94,6 +97,10 @@ A frame of protocol 13 cannot say a scope has no save right, so encoding one
 is an error. `rhizo scope` without `--save` refuses to start on such a kernel,
 saying that it would let the client save. With `--save` it works as today.
 
+`rhizo` speaks a protocol and the one before, so with 14 it no longer speaks
+12, whose kernels know no rule that opens the deny floor. What it did for them,
+carving the model endpoint out of the floor for every cell, goes.
+
 ## D7. No record, no save
 
 A save whose record cannot be kept is refused, and nothing leaves: the error
@@ -135,12 +142,32 @@ longer than the host does not read:
   `audit-every-refusal`, what they cause gets half of it at most, so the
   save's record has the other half. This change builds on that one.
 
-**What it does not promise.** The record has left the VM, not reached the
-disk. The host writes it as it reads it and syncs within a second. If the
-host's disk is full, the server notes the failed append in its console file
-and reads on, and the kernel cannot know. `rhizo save` then refuses by itself,
-because its own record fails; a scoped client's save goes through.
+**The host's disk is full.** The server reads the record, fails to append it
+and reads on; the kernel cannot know. `rhizo save` refuses then, as its own
+record fails. For a scope, `rhizo scope` checks: the kernel's bytes come to it
+first, and before it hands its client any of them it looks for the kernel's
+record of this save in the log, by the cell and the address and port of its own
+listener. A port can repeat, so it looks only at lines added after it noted the
+end of the log, which it does before it sends the kernel the request: an older
+record of the same port does not count. It waits at most 1 s.
 
-*Rejected.* The host confirming each record before the save goes on: it would
-close that last gap, but takes a new message, and the kernel would wait in the
-middle of a request for an answer on the same channel.
+Meanwhile it holds nothing back in memory: it accepts the kernel's connection
+and does not read it, so what waits is in the socket's buffers and the kernel
+of the VM stops sending. A large save takes no more memory than a small one.
+Without the record the client gets nothing, the save fails with "the audit log
+did not take the record", and `rhizo scope` says so on its standard error. The
+check is made for each save, so the save at the moment the disk fills is
+refused too, and saves work again as soon as an append does.
+
+The line is in the file, not yet synced: a crash of the host within a second
+can still lose it.
+
+*Rejected.* The server refusing the saves of scopes after a failed append: it
+lets one through at the moment the disk fills, and the server would have to
+keep state for what one look at the log tells. The host confirming each record
+to the kernel: a new message, and a kernel that waits in the middle of a
+request.
+
+A line of the log that does not fit is taken back whole, and the hash chain
+goes on from the line before it, so `rhizo audit verify` still passes and the
+next record can be appended once there is room.

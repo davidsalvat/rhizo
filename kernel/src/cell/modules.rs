@@ -137,7 +137,7 @@ pub(super) enum Refused {
     No(u16),
     /// It waits for approval of what it would be, from this load of the
     /// module.
-    Ask(Approval, u64),
+    Ask(Box<Approval>, u64),
 }
 
 impl From<u16> for Refused {
@@ -412,14 +412,15 @@ impl Host {
     }
 
     /// Makes the module child `a` asks of cell `by` (design D2), approved
-    /// already when `shown` is the load of the module that was: its number in
-    /// the requester's domain.
+    /// already when `shown` is the add that was: its number in the
+    /// requester's domain.
     /// Refused, leaving nothing behind, as the module comment says, and
     /// `EINVAL` for an empty label, `EEXIST` for a label in use, `ESTALE`
-    /// if the module is no longer the one approved; an add
+    /// if the module, or what the child opens of the deny floor, is no
+    /// longer what was approved; an add
     /// that needs approval and has none is refused with what the approver
     /// is to be shown.
-    fn add_for(&mut self, by: u32, a: &Add, shown: Option<u64>) -> Result<u32, Refused> {
+    fn add_for(&mut self, by: u32, a: &Add, shown: Option<&Pending>) -> Result<u32, Refused> {
         let name = label(&a.label)?;
         if name.as_bytes().is_empty() {
             return Err(EINVAL.into());
@@ -465,7 +466,7 @@ impl Host {
                 Some((m, e))
             })
             .ok_or(ENOENT)?;
-        if shown.is_some_and(|load| load != m.load) {
+        if shown.is_some_and(|p| p.load != m.load) {
             return Err(ESTALE.into());
         }
         let asked = &a.limits;
@@ -519,6 +520,17 @@ impl Host {
         // Approval: an entry marked `ask`, or egress the entry does not
         // grant (a root's always goes to the operator).
         let egress = m.egress != Egress::None;
+        // As the child will hold it, with what its parent opens of the
+        // floor (design D3 of `floor-openings-per-cell`).
+        let given = || -> Result<_, u16> {
+            let given = m.egress.clone().opened_by(n.egress());
+            Ok(wire_egress(&given.map_err(cap_errno)?))
+        };
+        if let Some(p) = shown
+            && p.approval.egress != given()?
+        {
+            return Err(ESTALE.into());
+        }
         if shown.is_none() && (entry.ask || (egress && (root || !entry.egress_granted))) {
             // The figures charged and the policy given (design D1 of
             // `show-whole-approvals`); files take nothing of the budget.
@@ -541,10 +553,10 @@ impl Host {
                 label: a.label.clone(),
                 module: m.name.as_bytes().to_vec(),
                 version: m.version.as_bytes().to_vec(),
-                egress: wire_egress(&m.egress),
-                grants: Some(Box::new(grants)),
+                egress: given()?,
+                grants,
             };
-            return Err(Refused::Ask(approval, m.load));
+            return Err(Refused::Ask(Box::new(approval), m.load));
         }
         if let Some(files) = &m.files {
             // Files only: no child, nothing of the budget (design D1).
@@ -629,7 +641,7 @@ impl Host {
                 return Err(EACCES);
             }
             Err(Refused::No(e)) => return Err(e),
-            Err(Refused::Ask(approval, load)) => (approval, load),
+            Err(Refused::Ask(approval, load)) => (*approval, load),
         };
         if self
             .approvals
@@ -859,12 +871,10 @@ impl Host {
     /// of the module its approver was shown; denied, refused with `EACCES`.
     fn decide(&mut self, p: &Pending, approve: bool) {
         let made = match approve {
-            true => self
-                .add_for(p.cell, &p.add, Some(p.load))
-                .map_err(|e| match e {
-                    Refused::No(e) => e,
-                    Refused::Ask(..) => unreachable!("approved"),
-                }),
+            true => self.add_for(p.cell, &p.add, Some(p)).map_err(|e| match e {
+                Refused::No(e) => e,
+                Refused::Ask(..) => unreachable!("approved"),
+            }),
             false => Err(EACCES),
         };
         // Only the operator's own answer is the host's: a cell and its
@@ -880,7 +890,7 @@ impl Host {
                 by,
                 Kind::Approved,
                 p,
-                "approved, refused: the module changed meanwhile",
+                "approved, refused: what it grants changed meanwhile",
             ),
             (true, Err(e)) => audit(
                 by,
@@ -1030,7 +1040,7 @@ fn audit(record: Recorder, kind: Kind, p: &Pending, what: &str) {
     };
     // Its first 16 bytes, as `module-loaded` names it.
     let mut digest = String::new();
-    for b in a.grants.iter().flat_map(|g| &g.digest[..16]) {
+    for b in &a.grants.digest[..16] {
         let _ = write!(digest, "{b:02x}");
     }
     let detail = alloc::format!(

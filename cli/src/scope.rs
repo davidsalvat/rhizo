@@ -51,7 +51,9 @@ fn refusal(error: Error, why: &str) -> Message {
 
 /// Listens on `socket` for its user alone, whatever the umask. A socket of
 /// this user nobody listens on, left by a server that was killed, is
-/// replaced; whatever else is there stays, and is an error.
+/// replaced; whatever else is there stays, and is an error. Once per
+/// process, before its threads: the umask is the process's, so two at once
+/// could leave it at 077, or make a socket open to others for a moment.
 pub fn listen(socket: &Path) -> Result<UnixListener, String> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     let at = |why: String| format!("cannot listen on {}: {why}", socket.display());

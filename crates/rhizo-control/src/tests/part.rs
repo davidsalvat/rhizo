@@ -14,6 +14,7 @@ fn cell(id: u32, label: usize, rules: usize) -> CellInfo {
         prefix: 32,
         lo: 1,
         hi: 2,
+        opens: false,
     };
     CellInfo {
         id,

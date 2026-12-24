@@ -174,6 +174,7 @@ pub fn wire_egress(e: &rhizo_cap::Egress) -> rhizo_control::Egress {
                         prefix,
                         lo,
                         hi,
+                        opens: r.opens(),
                     }
                 })
                 .collect(),
