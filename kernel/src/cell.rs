@@ -124,6 +124,8 @@ pub use volumes::abandon_volume_request;
 use volumes::disk_looked;
 #[cfg(feature = "ktest")]
 pub use volumes::{VolumeBind, VolumeError, detach_volume, volume_result, volumes_change};
+#[cfg(feature = "ktest")]
+pub use volumes::{hold_volume_sends, volume_asked, volume_commits};
 
 /// How long a snapshot transfer through the network card may take for each
 /// [`TRANSFER_STEP`] bytes, to connect and to end (design D2 of

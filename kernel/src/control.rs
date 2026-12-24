@@ -513,9 +513,6 @@ impl Server {
             },
             Request::Suspend(target) => {
                 let cell = self.live(target)?;
-                if self.host.holds_handle_fds(cell) {
-                    return Err(handle_fds());
-                }
                 let snapshot = self
                     .host
                     .suspend(cell)
@@ -559,7 +556,7 @@ impl Server {
                         self.host.fork(cell, n as usize)
                     }
                 }
-                .ok_or((Error::NoMemory, String::from("the children do not fit")))?;
+                .ok_or_else(|| (Error::NoMemory, self.no_room(target, n)))?;
                 if let (Some((parent, spec)), Some(template)) = (to, template) {
                     // Each copy keeps a number unlike its template's.
                     let skip = self.host.tree().get(template).map_or(0, |n| n.pid());
@@ -1019,6 +1016,27 @@ impl Server {
         }
     }
 
+    /// Why `n` copies of `target` were refused: the memory their limits
+    /// reserve and what is left, if that is what they do not fit in.
+    fn no_room(&self, target: u32, n: u32) -> String {
+        let one = self
+            .at(target)
+            .and_then(|e| self.host.tree().get(e.cell))
+            .filter(|cell| cell.is_root())
+            .map_or(0, |cell| cell.limits().reservation().memory);
+        let left = memory::free_for_cells() * FRAME_SIZE;
+        let all = one.saturating_mul(n.into());
+        match all > left {
+            true => format!(
+                "{n} children need {} MiB, {} each, and {} are left",
+                all.div_ceil(1 << 20),
+                one.div_ceil(1 << 20),
+                left >> 20
+            ),
+            false => String::from("the children do not fit"),
+        }
+    }
+
     /// Cells made from template `template`, all or none.
     fn copies_of(&mut self, template: u32, n: u32) -> Option<Vec<u32>> {
         let mut children = Vec::new();
@@ -1052,6 +1070,9 @@ impl Server {
         let bytes = match &mut self.cells[at].place {
             Place::Suspended(snapshot) => {
                 self.host.record_suspended(snapshot, cell);
+                if !self.host.record_signals(snapshot, cell) {
+                    return Err(full());
+                }
                 let size = snapshot.held_bytes();
                 if !cell::cells_may_take(size) {
                     return Err(full());
@@ -1062,9 +1083,6 @@ impl Server {
                 }
             }
             &mut Place::Template(template) => {
-                if self.host.holds_handle_fds(template) {
-                    return Err(handle_fds());
-                }
                 let snapshot = self.host.template_snapshot(template).ok_or_else(full)?;
                 match views {
                     true => self.host.export_with_views(&snapshot).ok_or_else(full)?,
@@ -1121,6 +1139,9 @@ impl Server {
             ));
         }
         self.host.record_suspended(snapshot, *cell);
+        if !self.host.record_signals(snapshot, *cell) {
+            return Err(full());
+        }
         if !cell::cells_may_take(snapshot.held_bytes()) {
             return Err(full());
         }
@@ -2031,17 +2052,4 @@ fn keep(out: &mut Vec<u8>, new: &[u8]) {
     if out.len() > KEPT_OUTPUT {
         out.drain(..out.len() - KEPT_OUTPUT);
     }
-}
-
-/// Why a cell holding a cell handle's descriptor opened with `O_PATH` is
-/// not suspended or saved (change `add-signals`): no snapshot records one
-/// before format version 20.
-fn handle_fds() -> (Error, String) {
-    (
-        Error::Invalid,
-        String::from(
-            "it holds a descriptor of a /run/rhizo/cell entry opened with O_PATH, which no \
-             snapshot records yet: close it first",
-        ),
-    )
 }

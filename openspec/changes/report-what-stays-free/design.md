@@ -25,6 +25,8 @@ The figures in the proposal come from the diagnostic branches `diag-main`, `diag
 - The bit is set when the device has used the report.
 - Printed in the `rhizo-balloon` line that `xtask` already shows (`longest_idle_look_ns`, `longest_running_report_ns`). Shown, not gated: the counts follow the benchmarks' order, not the code's speed.
 - On main the counts were the same in every one of 20 VMs. A change in them is a change of behaviour, and the pull request that makes it says so.
+- **Where the rest of the forks' memory is.** `density.returned_bytes` gave back 16 of the 22 MiB the forks took (TCG, one run). The `rhizo-returned` line also splits what the forks took, each part counted on its own: not free again (`held_bytes`, the kernel heap's pages among it as `heap_bytes`), reported between the marks (`reported_bytes`, the balloon's count), freed into blocks partly in use (`broken_bytes`), and in whole blocks left unreported (`unreported_bytes`). `other_bytes` is what the four leave out, 0 unless something else took or gave back memory meanwhile. Shown, not gated.
+- **First figures** (x86_64 microvm, TCG, two rounds in one boot). In the second round the forks took 19.7 MiB: 16.0 MiB reported, 3.48 MiB freed into partly used blocks, 0.19 MiB held (all heap), 0 left unreported, 0 other. Held was 2.11 MiB in the first round, so it follows the most cells alive at once (the heap kept for them), not the cells ever made. The gap to the 90 % target is the blocks partly in use: where their long-lived frames come from is studied first (decided by the coordinator), and reporting at 4 KiB only if that does not reach it.
 
 ## D3. `density.busy_backed_bytes`
 
