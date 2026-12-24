@@ -358,6 +358,10 @@ pub struct RunOptions {
     pub pci_card: bool,
     /// Virtual CPUs of the VM.
     pub cpus: u32,
+    /// Whether each virtual CPU gets a host core of its own (`rhizo up
+    /// --pin`): on Cloud Hypervisor, no two are ever on hyperthreads of one
+    /// core, whatever the threads' affinity.
+    pub pin: bool,
     /// Memory of the VM, in MiB.
     pub memory_mib: u32,
     /// A reference workload for a `bench-cell` Rhizo kernel.
@@ -825,7 +829,12 @@ fn cloud_hypervisor_command(
 
 /// Cloud Hypervisor's arguments for `guest`.
 fn cloud_hypervisor_args(cmd: &mut Command, guest: &Guest, opts: &RunOptions, disk: Option<&Path>) {
-    cmd.args(["--cpus", &format!("boot={}", opts.cpus)])
+    let scheduling = if opts.pin {
+        ",core_scheduling=vcpu"
+    } else {
+        ""
+    };
+    cmd.args(["--cpus", &format!("boot={}{scheduling}", opts.cpus)])
         .args(["--memory", &format!("size={}M", opts.memory_mib)])
         .args(["--console", "off"]);
     match guest {
@@ -1190,6 +1199,22 @@ mod tests {
         for server in [" echo=", " llm=", " accel=", " hosted=", " api="] {
             assert!(!kernel.contains(server), "{server} in {kernel}");
         }
+    }
+
+    #[test]
+    fn a_pinned_vm_shares_no_core_between_vcpus_on_cloud_hypervisor() {
+        let guest = Guest::Rhizo(PathBuf::from("/k"));
+        let args = |pin| {
+            let opts = RunOptions {
+                pin,
+                ..control_options(None)
+            };
+            let mut cmd = Command::new("cloud-hypervisor");
+            cloud_hypervisor_args(&mut cmd, &guest, &opts, None);
+            args_of(&cmd)
+        };
+        assert!(args(true).contains("--cpus boot=1,core_scheduling=vcpu "));
+        assert!(args(false).contains("--cpus boot=1 "));
     }
 
     #[test]
