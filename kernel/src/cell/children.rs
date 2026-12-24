@@ -144,13 +144,16 @@ impl Host {
     /// was not given: a copy of template `template` in another domain
     /// shares none of its private pages (design D21), copied within the
     /// child's own limit (`ENOMEM`); it holds no handle (design D13, fork
-    /// from inside), and no live mount of a view it was not given (D11).
+    /// from inside), nothing in its wipe ranges (design D22), and no live mount of a view it was not given (D11).
     pub(super) fn bare_child(
         &mut self,
         child: &mut Live,
         by: u32,
         template: Option<u32>,
     ) -> Result<(), u16> {
+        if !child.demand.wx.is_empty() && !snapshot::wipe_copy(child) {
+            return Err(ENOMEM);
+        }
         let domain = |h: &Self, c: u32| h.tree.get().domain(c);
         if template.is_some_and(|t| domain(self, t) != domain(self, by)) {
             let mut public = self.public_frames();
@@ -197,7 +200,9 @@ impl Host {
         let (output, echo) = self
             .with_live(by, |l| (l.output.is_some(), l.echo))
             .ok_or(ENOENT)?;
-        let mut child = self.child_of(cell, fs, wx, output, echo).ok_or(ENOMEM)?;
+        let mut child = self
+            .child_of(cell, fs, wx, (output, echo), false)
+            .ok_or(ENOMEM)?;
         child.expire_timers();
         Ok(child)
     }

@@ -216,16 +216,19 @@ impl Host {
     /// the tree (design D4): copies of a root are reserved roots the
     /// kernel's reservations count; copies of a child are carved from its
     /// parent, which may then use that much less. Out of line: copies of
-    /// cells without a memory limit never come here.
+    /// cells without a memory limit never come here. A child's copies wipe
+    /// their ranges now, within their own limits: without memory for that
+    /// all are gone again, and `false`.
     #[cold]
     #[inline(never)]
-    pub(super) fn copies_entered(&mut self, source: u32, copies: &mut [Box<Live>]) {
+    pub(super) fn copies_entered(&mut self, source: u32, copies: &mut [Box<Live>]) -> bool {
         let parent = self.tree.get().get(source).map_or(HOST, |n| n.parent());
         if parent == HOST {
-            return self.refresh_reserved();
+            self.refresh_reserved();
+            return true;
         }
         let mut more = 0;
-        for copy in copies {
+        for copy in copies.iter_mut() {
             if let Some(own) = self.tree.get().own(copy.cell.id) {
                 copy.cell.quota.memory = own.memory;
                 more += copy.frames.move_limit(copy.cell.quota.frames());
@@ -233,6 +236,14 @@ impl Host {
         }
         more += self.sync(parent);
         memory::RESERVE.add(more);
+        let whole = (copies.iter()).all(|c| c.demand.wx.is_empty() || snapshot::wipe_copy(c));
+        if !whole {
+            for copy in copies {
+                self.leave_child(copy);
+                self.discard(copy);
+            }
+        }
+        whole
     }
 
     /// Whether the kernel can take `n` copies of cell `source`: each copy
