@@ -747,10 +747,11 @@ fn spin_for(round: u8) -> i32 {
 /// promotion refused, as the child is gone, leaves room for one of these.
 fn refill() -> i32 {
     let k = kernel_now();
+    let label = |n: u8| [b'c', b'0' + n / 10, b'0' + n % 10];
     let spawn = |n: u8| {
         let mut p = Payload::new();
         p.u8(0);
-        child(&mut p, &[b'A' + n], 1, 0, false, false, false);
+        child(&mut p, &label(n), 1, 0, false, false, false);
         if !try_send(k, SPAWN, p.get(), &[]) {
             rhizo_cells::exit(0); // the first child, copied between the two
         }
@@ -778,15 +779,16 @@ fn refill() -> i32 {
             }
             e = [e[1], e[2], e[3], errno_of(&buf)];
         }
-        let room = if round == 0 {
-            2
-        } else {
-            e[..2].iter().filter(|&&e| e != 0).count()
+        // The handle on a child that is gone is refused.
+        let gone = |e: isize| e == ENOENT || e == EACCES;
+        let room = match round {
+            0 => 2,
+            _ => e[..2].iter().filter(|&&e| gone(e)).count(),
         };
         let made = e[2..].iter().filter(|&&e| e == 0).count();
-        if made != room {
+        if made != room || !e[..2].iter().all(|&e| e == 0 || gone(e)) {
             line(b"FAIL gone children", room as isize);
-            line(b"new ones", made as isize);
+            e.iter().for_each(|&e| line(b"answer", e));
             return 1;
         }
         if room < 2 {
@@ -797,12 +799,16 @@ fn refill() -> i32 {
         // Of no child: they take the time in which these two end.
         (0..REFUSED).for_each(|_| promote(b"none"));
         let first = 2 * round;
-        (first..first + 2).for_each(|n| promote(&[b'A' + n]));
+        (first..first + 2).for_each(|n| promote(&label(n)));
         (first + 2..first + 4).for_each(spawn);
     }
     print(b"done\n");
     0
 }
+
+/// A handle that names no cell, and one whose cell is gone.
+const ENOENT: isize = 2;
+const EACCES: isize = 13;
 
 /// Requests of [`refill`] that only take time.
 const REFUSED: usize = 8;
