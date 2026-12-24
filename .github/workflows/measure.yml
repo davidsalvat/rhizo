@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [turns1, turns2, turns3, hold1, hold2, hold3]
+        what: [hold1, hold2, hold3, hold4, hold5, hold6]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
