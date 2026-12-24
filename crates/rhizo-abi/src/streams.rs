@@ -43,6 +43,13 @@ pub(crate) fn go_on<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
         .min(MAX_COUNT);
     let mut moved = first != 0;
     let mut at = u64::from(core::mem::take(done)) + first;
+    if at >= total {
+        return match cx.fs.pipe_room(fd as u32) {
+            // The read end of a pipe takes not even nothing.
+            Err(e @ rhizo_fs::Error::BadFd) if at == 0 => err(e),
+            _ => at as i64,
+        };
+    }
     while at < total {
         let n = match cx.fs.kind(fd as u32) {
             Ok(Kind::Pipe) => pipe(cx, fd as u32, iov, at, total),

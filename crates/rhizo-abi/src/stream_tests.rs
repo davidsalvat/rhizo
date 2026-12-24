@@ -342,6 +342,17 @@ fn a_write_that_cannot_go_on_returns_its_count() {
 }
 
 #[test]
+fn an_empty_write_is_refused_by_a_read_end_only() {
+    let mut r = Rig::new();
+    let ((rd, wr), (_, socket)) = (r.pipe(), r.unix());
+    r.iov(&[(FROM, 0), (FROM, 0)]);
+    for (fd, result) in [(rd, -9), (wr, 0), (socket, 0)] {
+        assert_eq!(r.turn(WRITE, &[fd, FROM, 0]), Some(result), "write");
+        assert_eq!(r.turn(WRITEV, &[fd, IOV, 2]), Some(result), "writev");
+    }
+}
+
+#[test]
 fn entries_shrunk_between_two_turns_end_the_call() {
     let mut r = Rig::new();
     let (rd, wr) = r.pipe();

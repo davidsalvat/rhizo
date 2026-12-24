@@ -160,11 +160,8 @@ pub(crate) fn write_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ser
     done: &mut u32,
 ) -> i64 {
     // Only a longer write can be part done.
-    if *done != 0 || len > rhizo_fs::PIPE_BUF as u64 {
+    if *done != 0 || len == 0 || len > rhizo_fs::PIPE_BUF as u64 {
         return streams::go_on(cx, done, fd.into(), &[(addr, len)], 0, 0);
-    }
-    if len == 0 {
-        return 0;
     }
     // Pipe data lives in the kernel heap, and was counted with the pipe
     // (`PIPE_BYTES`).
