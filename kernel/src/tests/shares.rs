@@ -1103,13 +1103,13 @@ fn loud_cells_leave_room_for_a_move() {
     host.look_every(Some(1_000_000));
     let owner = spawn(&mut host, "ballast", &[b"all", b"1", b"hold"]);
     parent(&mut host, owner, 3);
-    let mut below = |cells| {
+    let mut below = |mib, cells| {
         let id = spawn(&mut host, "ballast", &[b"all", b"1", b"hold"]);
-        let spec = child(4, 1 << 60, cells, u32::MAX);
+        let spec = child(mib, 1 << 60, cells, u32::MAX);
         host.adopt(id, owner, spec, Actor::Host).expect("placed");
         id
     };
-    let (to, moved) = (below(1), below(0));
+    let (to, moved) = (below(8, 1), below(4, 0));
     // Memory for the loud cells to run in, given back below.
     let room = spawn(&mut host, "ballast", &[b"all", b"6", b"hold"]);
     host.run(|h| h.asleep(room));
