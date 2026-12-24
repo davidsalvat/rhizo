@@ -249,8 +249,12 @@ come first. Pending means waiting, or woken and not yet back in its call.
 - **The thread ends its call itself**, at its next entry to the kernel. The
   one that closes only marks it, before it closes: a woken thread may run on
   another CPU already, with its registers there. The cell lock puts the mark
-  and the call in an order. With `O_SYNC`, the call waits for the commit of
-  its bytes first.
+  and the call in an order.
+- **With `O_SYNC`**, a call that moved bytes waits for their commit before it
+  waits for room. If the close comes during that commit, the thread sleeps
+  on, and the call returns its count once the commit is durable. So no
+  count of bytes that a power loss would take back reaches the program, or
+  a handler. Every other pending call has durable bytes only.
 - **The mark outlives the other threads.** The one that closed may end
   before the marked one enters the kernel, and leave the cell with one
   thread: that thread looks at its mark all the same.
@@ -273,7 +277,7 @@ come first. Pending means waiting, or woken and not yet back in its call.
   to the scheduler makes all such calls again. A thread waiting for a disk
   is saved the same way: today it is saved as one that computes. So the rule
   holds after a load too, with no new format version. A call a close ended
-  is saved as over: its result set, or a wait for its commit.
+  is saved as over, its result set.
 - **`epoll_wait`** ends too when its own number is replaced: it could take
   events of another instance, and some events are given only once.
 - **`poll` and `select`** need nothing. They read their list again and may

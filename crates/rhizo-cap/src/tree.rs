@@ -439,6 +439,11 @@ struct Move {
 }
 
 impl Change {
+    /// Whether the cell it promotes takes a part of its root's CPU weight.
+    pub fn splits_weight(&self) -> bool {
+        self.moved.as_ref().is_some_and(|m| m.split.is_some())
+    }
+
     /// A change of cell `id` that changes nothing.
     fn none(id: u32) -> Self {
         Self {
@@ -839,6 +844,11 @@ impl Tree {
             }
             id = parent;
         }
+    }
+
+    /// Every domain with a cell, by identifier, and how many cells it has.
+    pub fn domains(&self) -> impl Iterator<Item = (u32, usize)> + Clone {
+        self.domains.iter().map(|d| (d.id, d.members as usize))
     }
 
     /// Every node, by identifier.

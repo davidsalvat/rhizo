@@ -160,6 +160,7 @@ fn a_scoped_watch_is_ended_unscoped() {
     let mut w = relay();
     let scoped = Request::Scoped {
         root: 3,
+        save: true,
         request: Box::new(Request::Output(CELL)),
     };
     let id = ask(&mut w, 1, &scoped);
@@ -429,6 +430,7 @@ fn a_client_cannot_unwatch() {
         },
         Request::Scoped {
             root: 1,
+            save: true,
             request: Box::new(Request::Unwatch {
                 id: 1,
                 cells: vec![CELL],

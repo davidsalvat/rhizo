@@ -26,22 +26,43 @@ struct Rig {
 }
 
 fn rig() -> Rig {
-    let slots = Arc::new(AtomicUsize::new(0));
-    beside(&slots)
+    logged(None)
+}
+
+/// A rig whose scope looks for the records of saves in `log`.
+fn logged(log: Option<&Path>) -> Rig {
+    let of = Scope {
+        root: 3,
+        save: true,
+        vmm: Vmm::QemuMicrovm,
+        log: log.map(PathBuf::from),
+        slots: Arc::default(),
+    };
+    with(of)
 }
 
 /// Another client of the scope that counts its transfers in `slots`.
 fn beside(slots: &Arc<AtomicUsize>) -> Rig {
+    with(Scope {
+        root: 3,
+        save: true,
+        vmm: Vmm::QemuMicrovm,
+        log: None,
+        slots: Arc::clone(slots),
+    })
+}
+
+fn with(of: Scope) -> Rig {
     let (client, theirs) = UnixStream::pair().unwrap();
     let (server, vm) = UnixStream::pair().unwrap();
     client.set_read_timeout(Some(SOON)).unwrap();
     server.set_read_timeout(Some(SOON)).unwrap();
-    let counted = Arc::clone(slots);
-    thread::spawn(move || relay(&theirs, &vm, 3, Vmm::QemuMicrovm, &counted));
+    let slots = Arc::clone(&of.slots);
+    thread::spawn(move || relay(&theirs, &vm, &of));
     Rig {
         client,
         server,
-        slots: Arc::clone(slots),
+        slots,
     }
 }
 
@@ -77,7 +98,10 @@ impl Rig {
     /// and where it is to connect.
     fn asked(&mut self) -> (u32, rhizo_control::Host) {
         let frame = read_frame(&mut self.server);
-        let Ok(Request::Scoped { root: 3, request }) = Request::decode(&frame) else {
+        let Ok(Request::Scoped {
+            root: 3, request, ..
+        }) = Request::decode(&frame)
+        else {
             panic!("not a request scoped to cell 3");
         };
         let mut request = *request;
@@ -175,6 +199,7 @@ fn requests_go_on_scoped() {
     let mut rig = rig();
     let scoped = |request| Request::Scoped {
         root: 3,
+        save: true,
         request: Box::new(request),
     };
     rig.client
@@ -244,6 +269,114 @@ fn a_save_goes_to_the_descriptor_not_to_the_address() {
     assert!(listener.accept().is_err(), "nobody connected to the client");
     rig.ends();
     let _ = std::fs::remove_file(path);
+}
+
+/// The kernel's record of a save of cell 4 to `at`.
+fn recorded(at: &rhizo_control::Host, seq: u64) -> rhizo_control::audit::Record {
+    let [a, b, c, d] = at.ip;
+    rhizo_control::audit::Record {
+        seq,
+        ns: 1,
+        kind: rhizo_control::audit::Kind::Saved,
+        cell: 4,
+        domain: 3,
+        count: 1,
+        dropped: 0,
+        detail: format!(
+            "save of cell 4, 5 bytes, crc 00000000, to {a}.{b}.{c}.{d}:{}, scoped to cell 3",
+            at.port
+        )
+        .into_bytes(),
+    }
+}
+
+/// A save reaches its client only once its record is in the log: refused
+/// while the log takes none (its disk full), whatever older records it has
+/// of the same cell and port, and nothing is read from the kernel before;
+/// the same save goes through once an append works again.
+#[test]
+fn a_save_waits_for_its_record_in_the_log() {
+    let dir = temp("log");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut log = crate::audit::Log::open(&dir, 1).unwrap();
+    let mut rig = logged(Some(&dir));
+    // A log that takes no line: its next head cannot be written.
+    let full = dir.join("head.new");
+    let mut save_once = |log: &mut crate::audit::Log, seq: u64| {
+        let (mut from, into) = std::io::pipe().unwrap();
+        rig.pass(&save(nowhere()).encode(1), &into);
+        drop(into);
+        let (id, at) = rig.asked();
+        let _ = log.append(&recorded(&at, seq));
+        let mut kernel = connect(at);
+        kernel.write_all(b"bytes").unwrap();
+        kernel.shutdown(std::net::Shutdown::Write).unwrap();
+        // Until the relay closes: an end, or a reset if it left bytes.
+        let whole = kernel.read(&mut [0]).is_ok();
+        rig.reply(id, &done(5));
+        let answer = rig.answer();
+        rig.ends();
+        let mut got = Vec::new();
+        from.read_to_end(&mut got).unwrap();
+        (whole, answer, got)
+    };
+    // One recorded, so the log holds records of saves.
+    let (_, answer, got) = save_once(&mut log, 1);
+    assert_eq!((answer, got), (done(5), b"bytes".to_vec()));
+    std::fs::create_dir(&full).unwrap();
+    let (whole, answer, got) = save_once(&mut log, 2);
+    assert!(!whole, "the relay read the kernel's bytes");
+    assert_eq!(failed(&answer), "the audit log did not take the record");
+    assert_eq!(got, b"", "the client got bytes");
+    std::fs::remove_dir(&full).unwrap();
+    let (_, answer, got) = save_once(&mut log, 2);
+    assert_eq!((answer, got), (done(5), b"bytes".to_vec()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Only what the log takes after the save was asked for counts: a listener
+/// may get the port another one had.
+#[test]
+fn an_older_record_of_the_same_port_does_not_count() {
+    let dir = temp("older");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut log = crate::audit::Log::open(&dir, 1).unwrap();
+    let at = named(&std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    log.append(&recorded(&at, 1)).unwrap();
+    assert!(!transfer::Record::new(&dir, 3, 4, &at).written(), "older");
+    let record = transfer::Record::new(&dir, 3, 4, &at);
+    log.append(&recorded(&at, 2)).unwrap();
+    assert!(record.written());
+    // Of another cell of the scope, or another scope's.
+    for (root, cell) in [(3, 5), (2, 4)] {
+        let record = transfer::Record::new(&dir, root, cell, &at);
+        log.append(&recorded(&at, 3)).unwrap();
+        assert!(!record.written());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A scope says to the kernel whether its clients may save, and does not
+/// start without that right on a kernel that cannot refuse saves.
+#[test]
+fn a_scope_holds_its_clients_to_the_save_right() {
+    for save in [false, true] {
+        let mut rig = with(Scope {
+            root: 3,
+            save,
+            vmm: Vmm::QemuMicrovm,
+            log: None,
+            slots: Arc::default(),
+        });
+        rig.client.write_all(&Request::List.encode(1)).unwrap();
+        let on = Request::decode(&read_frame(&mut rig.server));
+        assert!(matches!(on, Ok(Request::Scoped { save: s, .. }) if s == save));
+        assert_eq!(holds(VERSION, save), Ok(()));
+        assert!(holds(PREVIOUS - 1, save).is_err());
+    }
+    assert_eq!(holds(PREVIOUS, true), Ok(()));
+    let refused = holds(PREVIOUS, false).unwrap_err();
+    assert!(refused.contains("could save the cells") && refused.contains("--save"));
 }
 
 /// A load takes its announced bytes from the descriptor, whether a file

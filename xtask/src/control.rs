@@ -1769,6 +1769,516 @@ fn strangers_are_refused(vmm: Vmm, accel: Accel, kernel: &Path, reproduce: &str)
     Ok(())
 }
 
+/// The CRC-32C a snapshot or a bundle ends in, as the audit log writes it.
+fn crc_of(bytes: &[u8]) -> String {
+    let crc = bytes.last_chunk().copied().unwrap_or_default();
+    format!("{:08x}", u32::from_le_bytes(crc))
+}
+
+/// The bytes the kernel sends for `request`, made for the host's end of a
+/// transfer, and that end; or why it refused, no connection made.
+fn saved_by(
+    vm: &mut Vm,
+    vmm: Vmm,
+    request: impl FnOnce(rhizo_control::Host) -> Request,
+) -> Result<Result<(Vec<u8>, rhizo_control::Host, Body)>> {
+    let transfer = Transfer::new(vmm)?;
+    let host = transfer.host;
+    let id = vm.submit(&request(host))?;
+    let mut bytes = None;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if bytes.is_none()
+            && let Some(stream) = transfer.admit()?
+        {
+            let most = u64::from(vmm::DEFAULT_MEMORY_MIB) << 20;
+            bytes = Some(receive(&stream, most, STALL_WAIT)?);
+        }
+        match vm.next(Duration::from_millis(5)) {
+            Some(Event::Frame(f)) if f.id == id => {
+                return match (Message::decode(&f), bytes) {
+                    (Ok(Message::Done { body, .. }), Some(bytes)) => Ok(Ok((bytes, host, body))),
+                    (Ok(Message::Failed { message, .. }), None) => {
+                        Ok(Err(String::from_utf8_lossy(&message).into_owned()))
+                    }
+                    (reply, bytes) => {
+                        let n = bytes.map_or(0, |b| b.len());
+                        Err(format!("{n} bytes came, and the reply {reply:?}"))
+                    }
+                };
+            }
+            Some(Event::Frame(f)) => vm.keep_audit(&f),
+            Some(Event::Text(t)) => vm.console.extend(t),
+            Some(Event::Exited) => return Err("the VM ended".into()),
+            _ if Instant::now() > deadline => return Err("no reply in 60 s".into()),
+            _ => {}
+        }
+    }
+}
+
+/// The details of the records of `kind` that came since the last call.
+fn records_of(vm: &mut Vm, kind: rhizo_control::audit::Kind) -> Result<Vec<String>> {
+    // A record made as a request fails leaves after its reply.
+    done(vm, &Request::Stats)?;
+    let records = std::mem::take(&mut vm.audit).into_iter();
+    Ok(records
+        .filter(|r| r.kind == kind)
+        .map(|r| String::from_utf8_lossy(&r.detail).into_owned())
+        .collect())
+}
+
+/// Spec `control-plane`, "The kernel's record of a save" and "The save
+/// right of a scope" (change `record-saves-in-the-kernel`): a save of each
+/// kind leaves one record with the size and CRC-32C of the bytes received;
+/// one cut halfway, or refused by its listener, a second one with what may
+/// have left; and a scope without the save right gets no byte of any,
+/// while it still drives its cells.
+fn saves_are_recorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
+    use rhizo_control::audit::Kind;
+    type Save = fn(u32, rhizo_control::Host, u64) -> Request;
+    let whole = |cell, host, track, since| Request::Save {
+        cell,
+        host,
+        track,
+        since,
+    };
+    // Each with its name in the record; the diff's base is the one before.
+    let kinds: [(&str, Save); 6] = [
+        ("save", |cell, host, _| Request::Save {
+            cell,
+            host,
+            track: false,
+            since: None,
+        }),
+        ("save --with-views", |cell, host, _| Request::SaveViews {
+            cell,
+            host,
+        }),
+        ("save --tree", |cell, host, _| Request::SaveTree {
+            cell,
+            host,
+        }),
+        ("save --track", |cell, host, _| Request::Save {
+            cell,
+            host,
+            track: true,
+            since: None,
+        }),
+        ("save --since", |cell, host, id| Request::Save {
+            cell,
+            host,
+            track: false,
+            since: Some(id),
+        }),
+        ("save --track --since", |cell, host, id| Request::Save {
+            cell,
+            host,
+            track: true,
+            since: Some(id),
+        }),
+    ];
+    let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
+    let vm = &mut Vm::start(vmm, kernel, opts, Stdio::null())?;
+    let run = |vm: &mut Vm, parent: u32| -> Result<u32> {
+        let request = Request::Run(Run {
+            image: b"ballast".to_vec(),
+            argv: [&b"ballast"[..], b"await"].map(<[u8]>::to_vec).to_vec(),
+            placement: Placement {
+                parent,
+                limits: rhizo_control::Limits {
+                    memory: if parent == 0 { 64 << 20 } else { 16 << 20 },
+                    cpu_ns: u64::MAX,
+                    sockets: 0,
+                    cells: if parent == 0 { 8 } else { 0 },
+                },
+                ..Placement::root()
+            },
+            ..Run::default()
+        });
+        let (Body::Cell(cell), _) = done(vm, &request)? else {
+            return Err("`run` names no cell".into());
+        };
+        // Until it filled its memory.
+        let watch = vm.submit(&Request::Output(cell))?;
+        let mut said = Vec::new();
+        while !String::from_utf8_lossy(&said).contains("filled") {
+            match vm.next(Duration::from_secs(60)) {
+                Some(Event::Frame(f)) if f.id == watch => {
+                    if let Ok(Message::Output { data, .. }) = Message::decode(&f) {
+                        said.extend(data);
+                    }
+                }
+                Some(Event::Frame(f)) => vm.keep_audit(&f),
+                Some(Event::Text(t)) => vm.console.extend(t),
+                other => return Err(format!("`ballast` did not fill its memory: {other:?}")),
+            }
+        }
+        let cells = Vec::from([cell]);
+        done(vm, &Request::Unwatch { id: watch, cells })?;
+        Ok(cell)
+    };
+    let top = run(vm, 0)?;
+    let cell = run(vm, top)?;
+    done(vm, &Request::Suspend(cell))?;
+    records_of(vm, Kind::Saved)?;
+
+    let scoped = |save, request| Request::Scoped {
+        root: top,
+        save,
+        request: Box::new(request),
+    };
+    for scope in [false, true] {
+        let mut base = 0;
+        for (name, request) in kinds {
+            let made = |host| match (request(cell, host, base), scope) {
+                (request, true) => scoped(true, request),
+                (request, false) => request,
+            };
+            let (bytes, to, body) = saved_by(vm, vmm, made)??;
+            if let Body::Saved { export_id, .. } = body {
+                base = export_id;
+            }
+            let [a, b, c, d] = to.ip;
+            let expected = format!(
+                "{name} of cell {cell}, {} bytes, crc {}, to {a}.{b}.{c}.{d}:{}{}",
+                bytes.len(),
+                crc_of(&bytes),
+                to.port,
+                match scope {
+                    true => format!(", scoped to cell {top}"),
+                    false => String::new(),
+                }
+            );
+            let found = records_of(vm, Kind::Saved)?;
+            if found != [expected.clone()] {
+                return Err(format!("expected {expected:?}, found {found:?}"));
+            }
+        }
+    }
+
+    // A listener that takes some bytes and closes, and one that is gone.
+    let transfer = Transfer::new(vmm)?;
+    let id = vm.submit(&whole(cell, transfer.host, false, None))?;
+    let mut stream = transfer.accept()?;
+    stream
+        .read_exact(&mut [0; 64 << 10])
+        .map_err(|e| format!("the first bytes of a save: {e}"))?;
+    drop(stream);
+    let gone = Transfer::new(vmm)?.host;
+    let second = vm.submit(&whole(cell, gone, false, None))?;
+    for id in [id, second] {
+        let reply = loop {
+            match vm.next(Duration::from_secs(60)) {
+                Some(Event::Frame(f)) if f.id == id => break Message::decode(&f),
+                Some(Event::Frame(f)) => vm.keep_audit(&f),
+                Some(Event::Text(t)) => vm.console.extend(t),
+                other => return Err(format!("no reply to a save cut: {other:?}")),
+            }
+        };
+        if !matches!(reply, Ok(Message::Failed { .. })) {
+            return Err(format!("a save cut is a failed one, not {reply:?}"));
+        }
+    }
+    let found = records_of(vm, Kind::Saved)?;
+    let left = |record: &str| -> Option<(u64, u64)> {
+        let rest = record.strip_prefix(&format!("save of cell {cell} cut: at most "))?;
+        let (left, rest) = rest.split_once(" of ")?;
+        Some((left.parse().ok()?, rest.split_once(' ')?.0.parse().ok()?))
+    };
+    match &found[..] {
+        [first, cut, second, none]
+            if first.starts_with("save of ")
+                && second.starts_with("save of ")
+                && left(cut).is_some_and(|(n, of)| (64 << 10..of).contains(&n))
+                && left(none).is_some_and(|(n, _)| n == 0) => {}
+        _ => return Err(format!("a save cut halfway, then one refused: {found:?}")),
+    }
+
+    // Without the save right: a suspended cell, then a template. Like
+    // refusals of a second share a record, whose count says how many.
+    let refused = |vm: &mut Vm, (_, request): (&str, Save)| -> Result {
+        match saved_by(vm, vmm, |host| scoped(false, request(cell, host, 1)))? {
+            Err(why) if why.contains("may not save") => Ok(()),
+            got => {
+                let got = got.map(|(bytes, ..)| bytes.len());
+                Err(format!("a save by a scope without the save right: {got:?}"))
+            }
+        }
+    };
+    let audited = |vm: &mut Vm, expected: [(&str, u32); 3]| -> Result {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            done(vm, &Request::Stats)?;
+            let found = expected.map(|(name, _)| {
+                let start = format!("{name} cell {cell}, scoped to cell {top}: ");
+                let of = |r: &&rhizo_control::audit::Record| {
+                    r.kind == Kind::Scope && r.detail.starts_with(start.as_bytes())
+                };
+                (name, vm.audit.iter().filter(of).map(|r| r.count).sum())
+            });
+            if found == expected {
+                vm.audit.clear();
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("expected refusals {expected:?}, found {found:?}"));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    vm.audit.clear();
+    for kind in kinds {
+        refused(vm, kind)?;
+    }
+    audited(
+        vm,
+        [("save", 4), ("save --with-views", 1), ("save --tree", 1)],
+    )?;
+    done(vm, &scoped(false, Request::Resume(cell)))?;
+    done(vm, &scoped(false, Request::Output(cell)))?;
+    done(vm, &scoped(false, Request::Freeze(cell)))?;
+    refused(vm, kinds[0])?;
+    audited(
+        vm,
+        [("save", 1), ("save --with-views", 0), ("save --tree", 0)],
+    )?;
+    // With it, the template too.
+    let (bytes, ..) = saved_by(vm, vmm, |host| scoped(true, kinds[0].1(cell, host, 0)))??;
+    let found = records_of(vm, Kind::Saved)?;
+    if !matches!(&found[..], [r] if r.contains(&format!("crc {}, ", crc_of(&bytes)))) {
+        return Err(format!("the save of a template: {found:?}"));
+    }
+    Ok(())
+}
+
+/// The host's end of a vsock connection, read here and only when asked: a
+/// host that may stop reading.
+struct Slow {
+    reader: Box<dyn Read + Send>,
+    decoder: Decoder,
+}
+
+impl Slow {
+    /// Connects `vm`'s requests and their replies to `on`.
+    fn connect(vm: &Vm, on: vmm::Vsock, secret: &[u8]) -> Result<Self> {
+        let (reader, writer) = connect(on, secret).map_err(|e| format!("the vsock: {e}"))?;
+        *vm.stdin.0.lock().unwrap_or_else(|e| e.into_inner()) = writer;
+        Ok(Self {
+            reader,
+            decoder: Decoder::new(),
+        })
+    }
+
+    /// The next message, and the request it answers.
+    fn next(&mut self) -> Result<(u32, Message)> {
+        let mut byte = [0];
+        loop {
+            self.reader
+                .read_exact(&mut byte)
+                .map_err(|e| format!("the vsock connection is gone: {e}"))?;
+            if let Some(Item::Frame(f)) = self.decoder.push(byte[0]) {
+                let message = Message::decode(&f).map_err(|e| e.as_str().to_string())?;
+                return Ok((f.id, message));
+            }
+        }
+    }
+
+    /// The reply to request `id`, past what comes before it.
+    fn reply(&mut self, id: u32) -> Result<Message> {
+        loop {
+            match self.next()? {
+                (_, Message::Output { .. } | Message::Ended { .. }) => {}
+                (of, message) if of == id => return Ok(message),
+                _ => {}
+            }
+        }
+    }
+
+    /// Fills the way from the kernel to the host, which reads no more after
+    /// this: the output of cells ([`loud`](Self::loud)) is asked for, and
+    /// read until the head of the last cell's frame. The kernel queues a
+    /// cell's output, 1 MiB in one frame, after the requests that came with
+    /// the one for it: a save sent before that head came could be served
+    /// with nothing queued yet.
+    fn fill(&mut self, vm: &mut Vm) -> Result {
+        let mut head = Vec::new();
+        for cell in self.loud(vm)? {
+            let data = Vec::new();
+            head = Message::Output { cell, data }.encode(vm.submit(&Request::Output(cell))?);
+        }
+        // Magic, version, kind and identifier, then the length.
+        let mut read = [0; 12];
+        loop {
+            for byte in &mut read {
+                self.reader
+                    .read_exact(std::slice::from_mut(byte))
+                    .map_err(|e| format!("the vsock connection is gone: {e}"))?;
+                self.decoder.push(*byte);
+            }
+            if read[..8] == head[..8] {
+                return Ok(());
+            }
+            if self.decoder.in_frame() {
+                self.next()?;
+            }
+        }
+    }
+
+    /// Starts three cells that print 1 MiB each, all the kernel keeps of
+    /// one, and returns them once they ended: past what the sockets
+    /// between the kernel and the host hold, and under the 4 MiB that end
+    /// the connection.
+    fn loud(&mut self, vm: &mut Vm) -> Result<[u32; 3]> {
+        let mut loud = [0; 3];
+        for cell in &mut loud {
+            *cell = self.started(vm, "spill", &["spill", "16"])?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let id = vm.submit(&Request::List)?;
+            let Message::Done {
+                body: Body::List(rows),
+                ..
+            } = self.reply(id)?
+            else {
+                return Err("`list` has no rows".into());
+            };
+            let ended =
+                |c: &&rhizo_control::CellInfo| loud.contains(&c.id) && c.state == State::Exited(0);
+            if rows.iter().filter(ended).count() == loud.len() {
+                return Ok(loud);
+            }
+            if Instant::now() > deadline {
+                return Err(format!("`spill` did not end: {rows:?}"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn started(&mut self, vm: &mut Vm, image: &str, args: &[&str]) -> Result<u32> {
+        let id = vm.submit(&Request::Run(Run {
+            image: image.into(),
+            argv: args.iter().map(|a| a.as_bytes().to_vec()).collect(),
+            files: vec![(b"/spill".to_vec(), vec![b'x'; 64 << 10])],
+            ..Run::default()
+        }))?;
+        match self.reply(id)? {
+            Message::Done {
+                body: Body::Cell(cell),
+                ..
+            } => Ok(cell),
+            other => Err(format!("`run {image}`: {other:?}")),
+        }
+    }
+}
+
+/// Spec `control-plane`, "No save goes unrecorded": the host stops
+/// reading its vsock connection and what cells print fills the kernel's
+/// queue, so a save's record could not leave: the save is refused within
+/// the time the kernel waits, the next one sooner, their listener gets no
+/// connection, and the same save goes once the host reads. A host that goes
+/// away in the middle of the wait gets no save either, and the kernel
+/// answers the next one. A serial line holds nothing back: nothing to
+/// check there, which is said, and a failure where vsock has to be.
+fn no_save_goes_unrecorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
+    let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
+    let mut vm = Vm::boot(vmm, kernel, opts, Stdio::null())?;
+    let (Some(on), Some(secret)) = (vm.vsock, vm.secret()) else {
+        if vsock_required(vmm, accel) {
+            return Err(format!(
+                "no vsock on a CI runner that has it: {}",
+                vm.channel
+            ));
+        }
+        report::text(
+            "[xtask] control: SKIPPED a save while the host reads nothing: it needs a vsock",
+        );
+        vm.shutdown();
+        return Ok(());
+    };
+    let mut host = Slow::connect(&vm, on, &secret)?;
+    let cell = host.started(&mut vm, "idle", &["idle"])?;
+    let id = vm.submit(&Request::Suspend(cell))?;
+    match host.reply(id)? {
+        Message::Done { .. } => {}
+        other => return Err(format!("`suspend`: {other:?}")),
+    }
+    let save = |host| Request::Save {
+        cell,
+        host,
+        track: false,
+        since: None,
+    };
+    let transfer = Transfer::new(vmm)?;
+    host.fill(&mut vm)?;
+    let ids = [
+        vm.submit(&save(transfer.host))?,
+        vm.submit(&save(transfer.host))?,
+    ];
+    // Nobody reads for longer than the kernel waits.
+    thread::sleep(Duration::from_secs(4));
+    let mut waited = [Duration::ZERO; 2];
+    for (id, waited) in ids.into_iter().zip(&mut waited) {
+        match host.reply(id)? {
+            Message::Failed { message, ns, .. }
+                if message.starts_with(b"the audit log is full") =>
+            {
+                *waited = Duration::from_nanos(ns);
+            }
+            other => return Err(format!("a save while nobody reads its record: {other:?}")),
+        }
+    }
+    if waited[0] > Duration::from_secs(2) || waited[1] > Duration::from_millis(500) {
+        return Err(format!(
+            "the kernel stood still for {waited:?}, not 1 s and 10 ms"
+        ));
+    }
+    if transfer.admit()?.is_some() {
+        return Err("a save refused for its record connected".into());
+    }
+    let to = transfer.host;
+    let received = transfer.receive(u64::from(vmm::DEFAULT_MEMORY_MIB) << 20);
+    let id = vm.submit(&save(to))?;
+    match host.reply(id)? {
+        Message::Done {
+            body: Body::Bytes(n),
+            ..
+        } => {
+            let bytes = received.join().map_err(|_| "the transfer panicked")??;
+            if bytes.len() as u64 != n {
+                return Err(format!("{} of {n} bytes of the save came", bytes.len()));
+            }
+        }
+        other => return Err(format!("the same save once the host reads: {other:?}")),
+    }
+
+    // The host goes away while the kernel waits for it.
+    let transfer = Transfer::new(vmm)?;
+    host.fill(&mut vm)?;
+    vm.submit(&save(transfer.host))?;
+    thread::sleep(Duration::from_millis(300));
+    // Both halves of the connection: `vm` holds the one it writes to.
+    *vm.stdin.0.lock().unwrap_or_else(|e| e.into_inner()) = Box::new(std::io::sink());
+    drop(host);
+    let t0 = Instant::now();
+    let mut host = Slow::connect(&vm, on, &secret)?;
+    let id = vm.submit(&Request::List)?;
+    match host.reply(id)? {
+        Message::Done { .. } => {}
+        other => return Err(format!("`list` after the host came back: {other:?}")),
+    }
+    let back = t0.elapsed();
+    if transfer.admit()?.is_some() {
+        return Err("a save whose host went away connected".into());
+    }
+    report::text(&format!(
+        "[xtask] control: saves refused while the host reads nothing, after {waited:?}; a host \
+         that went away was answered {back:?} after it came back"
+    ));
+    vm.shutdown();
+    Ok(())
+}
+
 /// What the background server of the VM in `state` started beside its own
 /// threads: TCP listeners of its own, children, and builds, which its log
 /// tells of.
@@ -2278,7 +2788,15 @@ fn diff_saves(r: &Restart) -> Result {
     ok(&["save", &cell, &path("first.rhz"), "--track"])?;
     ok(&["resume", &cell])?;
     ok(&[
-        "grant", "cell", &idle, "--to", &cell, "--rights", "observe", "--label", "go",
+        "grant",
+        "cell",
+        &idle,
+        "--to",
+        &cell,
+        "--rights",
+        "observe,message",
+        "--label",
+        "go",
     ])?;
     (r.attach_until)(&cell, "wrote")?;
     ok(&["suspend", &cell])?;
@@ -2334,6 +2852,14 @@ fn diff_saves(r: &Restart) -> Result {
         .and_then(|(_, rest)| rest.split(' ').next())
         .map(String::from)
         .ok_or_else(|| String::from("`rhizo load` names no cell"))?;
+    // Without rights stated, `observe`, whatever else the file asks for
+    // (change `bind-states-the-rights`).
+    let line = format!("go on cell {idle}: observe (the file asked for observe,message)\n");
+    must(
+        out.contains(&line),
+        "`rhizo load --bind` without rights gives `observe`",
+        &line,
+    )?;
     // Spec `control-plane`, "A file saved and loaded" (change
     // `record-saved-files`): the same digest in both records.
     let out = ok(&["audit", "tail"])?;
@@ -2367,6 +2893,16 @@ fn diff_saves(r: &Restart) -> Result {
         "a `created` line with the `crc` of the `host loaded` one, and neither \
          that nor the `host saved` one's the CRC-32C the diff's file ends in",
     )?;
+    // The diff crossed once: the kernel's own record of it, too (D3).
+    must(
+        sent.as_ref().is_some_and(|crc| {
+            let named = format!("save --track --since of cell {cell}, ");
+            let of = |l: &&str| l.contains(&named) && l.contains(&format!(" crc {crc}, to "));
+            out.lines().filter(of).count() == 1
+        }),
+        "the kernel's record of a save and `rhizo`'s name one CRC-32C",
+        "one `saved` line of the kernel with the `crc` of the `host saved` one",
+    )?;
     must(
         saved.zip(back).is_some_and(|((s, from), (l, to))| {
             s == l
@@ -2377,6 +2913,15 @@ fn diff_saves(r: &Restart) -> Result {
         "a `host saved` and a `host loaded` line naming the cells, the files and the same digest",
     )?;
     ok(&["resume", &loaded])?;
+    let grants = ok(&["grants"])?;
+    must(
+        grants.lines().any(|l| {
+            l.split_whitespace().nth(1) == Some(loaded.as_str())
+                && l.contains(&format!("cell {idle} [observe] as "))
+        }),
+        "a handle bound without rights holds `observe` alone",
+        &format!("cell {loaded} holding `cell {idle} [observe]`"),
+    )?;
     ok(&[
         "grant", "cell", &idle, "--to", &loaded, "--rights", "observe", "--label", "check",
     ])?;
@@ -2852,6 +3397,16 @@ fn modules_part(p: &ModulesPart) -> Result {
 pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &str) -> Result {
     strangers_are_refused(vmm, accel, kernel, reproduce)?;
     output_stays_in_its_frames(vmm, accel, kernel, reproduce)?;
+    let fail = |why: String| {
+        Failure::new("control", "the kernel records each save before it sends it")
+            .expected("one `saved` record a save, or none of its bytes sent")
+            .actual(why)
+            .hint("`Server::send` in `kernel/src/control.rs`")
+            .reproduce(reproduce)
+            .into_error()
+    };
+    saves_are_recorded(vmm, accel, kernel).map_err(fail)?;
+    no_save_goes_unrecorded(vmm, accel, kernel).map_err(fail)?;
     let state = target_dir()
         .join("xtask-test")
         .join(arch::current().id())
@@ -4002,42 +4557,71 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         accelerators(&ok, &must, vmm)?;
         // A loaded cell holds no handle until the host binds its labels
         // (spec `snapshots`): saved holding `server`, it is loaded without
-        // a binding, then with `--bind server=S`; `go` starts each.
+        // a binding, then with `--bind server=S:message`, the right its
+        // file asks for: without it the load is refused (change
+        // `bind-states-the-rights`). `go` starts each.
         let server = handles(&["serve"])?;
         let saved = handles(&["await", "cell/go", "client", "server"])?;
         ok(&[
-            "grant", "cell", &server, "--to", &saved, "--rights", "message", "--label", "server",
+            "grant",
+            "cell",
+            &server,
+            "--to",
+            &saved,
+            "--rights",
+            "message,control",
+            "--label",
+            "server",
         ])?;
         ok(&["suspend", &saved])?;
         let file = files.join("bound.rhz").to_string_lossy().into_owned();
         ok(&["save", &saved, &file])?;
         ok(&["kill", &saved])?;
-        refused(&["load", &file, "--bind", &format!("nothing={server}")])?;
-        refused(&["load", &file, "--bind", "server=99999"])?;
+        refused(&[
+            "load",
+            &file,
+            "--bind",
+            &format!("nothing={server}:message"),
+        ])?;
+        refused(&["load", &file, "--bind", "server=99999:message"])?;
+        refused_with(
+            &["load", &file, "--bind", &format!("server={server}")],
+            "the file asks for message,control, and observe was given",
+        )?;
         let loaded = |words: &[&str]| -> Result<String> {
             let mut all = vec!["load", file.as_str()];
             all.extend_from_slice(words);
             let out = ok(&all)?;
+            if let ["--bind", binding] = words {
+                let to = binding.split(['=', ':']).nth(1).unwrap_or_default();
+                let line =
+                    format!("server on cell {to}: message (the file asked for message,control)\n");
+                must(
+                    out.contains(&line),
+                    "`rhizo load --bind` says the rights given and those the file asked for",
+                    &line,
+                )?;
+            }
             out.split_once(" as suspended cell ")
                 .and_then(|(_, rest)| rest.split(' ').next())
                 .map(String::from)
                 .ok_or_else(|| fail("`rhizo load` names the cell", "`as suspended cell N`"))
         };
         let go = |cell: &str| -> Result<String> {
-            ok(&["resume", cell])?;
             ok(&[
                 "grant", "cell", &server, "--to", cell, "--rights", "observe", "--label", "go",
             ])?;
             ok(&["attach", cell])
         };
         let unbound = loaded(&[])?;
+        ok(&["resume", &unbound])?;
         let out = go(&unbound)?;
         must(
             out.contains("connect -2\n"),
             "a cell loaded without a binding holds no handle",
             "`connect -2` (no entry `cell/server`)",
         )?;
-        let binding = format!("server={server}");
+        let binding = format!("server={server}:message,signal");
         let bound = loaded(&["--bind", &binding])?;
         let out = ok(&["grants"])?;
         must(
@@ -4045,6 +4629,16 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 .any(|l| l.split_whitespace().nth(1) == Some(bound.as_str())),
             "a binding applies when the loaded cell is resumed",
             &format!("no grant held by cell {bound} before its resume"),
+        )?;
+        ok(&["resume", &bound])?;
+        let out = ok(&["grants"])?;
+        must(
+            out.lines().any(|l| {
+                l.split_whitespace().nth(1) == Some(bound.as_str())
+                    && l.contains(&format!("cell {server} [message] as "))
+            }),
+            "a bound handle has the rights `rhizo load` said, and no other the file asked for",
+            &format!("cell {bound} holding `cell {server} [message]`"),
         )?;
         let out = go(&bound)?;
         must(
@@ -4056,7 +4650,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         // A binding whose cell ended before the resume: the resume is
         // refused and the cell stays suspended, holding nothing.
         let gone = detached(&[])?;
-        let late = loaded(&["--bind", &format!("server={gone}")])?;
+        let late = loaded(&["--bind", &format!("server={gone}:message")])?;
         ok(&["kill", &gone])?;
         refused(&["resume", &late])?;
         let out = ok(&["ps"])?;
@@ -5368,7 +5962,7 @@ pub fn socket_in(dir: &Path) -> PathBuf {
     std::env::temp_dir().join(format!("rhizo-{:016x}.sock", hasher.finish()))
 }
 
-/// `rhizo scope` serving one cell's subtree, until it is dropped.
+/// `rhizo scope --save` serving one cell's subtree, until it is dropped.
 struct Scope(Child, PathBuf);
 
 impl Scope {
@@ -5379,7 +5973,7 @@ impl Scope {
         let child = Command::new(rhizo)
             .arg("--state")
             .arg(state)
-            .args(["scope", &cell.to_string(), "--socket"])
+            .args(["scope", &cell.to_string(), "--save", "--socket"])
             .arg(&socket)
             .stdout(Stdio::null())
             .spawn()

@@ -67,9 +67,13 @@ const OUTPUT_EVERY_NS: u64 = 10_000_000;
 const FRAME_GAP_NS: u64 = 1_000_000_000;
 /// Most output kept for a cell nobody watches (as a cell's own capture).
 const KEPT_OUTPUT: usize = 1 << 20;
-/// Longest the kernel waits, before the power off, for its last frames
-/// to leave (`link::finish`).
+/// Longest the kernel waits for its frames to leave (`link::finish`): its
+/// last ones before the power off, and a save's record before the save.
 const FINISH_NS: u64 = 1_000_000_000;
+/// As [`FINISH_NS`], for a save after one whose record did not leave: no
+/// cell runs on this CPU meanwhile, so while the host reads nothing it
+/// stops for the longer time once, however many saves wait.
+const STUCK_NS: u64 = 10_000_000;
 /// Most cells one fork makes.
 const MAX_FORK: u32 = 1024;
 /// Most watchers a cell has before an `output` is refused (design D4 of
@@ -133,7 +137,7 @@ impl Entry {
 struct Pending {
     placement: Option<Placement>,
     skip: u32,
-    bind: Vec<(Vec<u8>, u32)>,
+    bind: Vec<rhizo_control::Bind>,
     bind_accel: Vec<rhizo_control::AccelGrant>,
 }
 
@@ -160,6 +164,11 @@ struct Server {
     /// The size and CRC-32C of the file the request in progress fetched,
     /// for its record (design D4 of `record-saves-in-the-kernel`).
     fetched: Option<(usize, u32)>,
+    /// The root of the scope around the request in progress, for the record
+    /// of a save (design D1 of `record-saves-in-the-kernel`).
+    scope: Option<u32>,
+    /// The last save was refused because its record did not leave.
+    stuck: bool,
 }
 
 /// The control channel: the vsock stream while the host is connected to
@@ -193,11 +202,13 @@ mod link {
         }
     }
 
-    /// Sends what is still queued for the host before the power off,
-    /// waiting at most [`FINISH_NS`](super::FINISH_NS): a frame queued on
-    /// the vsock connection, or in the device, would be lost with the VM.
-    pub fn finish() {
-        vsock::finish(crate::cell::now_ns() + super::FINISH_NS);
+    /// Sends what is still queued for the host, waiting at most `ns`
+    /// nanoseconds: a frame queued on the vsock
+    /// connection, or in the device, would be lost with the VM. Returns
+    /// whether all of it left on the channel `on` (a vsock connection, else
+    /// the serial line, which holds nothing back).
+    pub fn finish(on: Option<u32>, ns: u64) -> bool {
+        vsock::finish(crate::cell::now_ns() + ns) && vsock::connection() == on
     }
 }
 
@@ -226,6 +237,8 @@ pub fn serve() {
         vsock: None,
         accels: Vec::new(),
         fetched: None,
+        scope: None,
+        stuck: false,
     };
     // Cells may talk to the host's network as soon as they start, as their
     // egress policies and the deny floor allow (design D7 of
@@ -245,7 +258,7 @@ pub fn serve() {
         for item in core::mem::take(&mut server.items) {
             if server.handle(item) {
                 // The reply to the power off goes out before the VM does.
-                link::finish();
+                link::finish(server.vsock, FINISH_NS);
                 accel::report();
                 crate::stack::report();
                 return;
@@ -619,7 +632,11 @@ impl Server {
                 limits,
                 budgets,
             } => self.limits(cell, &limits, budgets),
-            Request::Scoped { root, request } => self.scoped(id, root, *request),
+            Request::Scoped {
+                root,
+                save,
+                request,
+            } => self.scoped(id, root, save, *request),
             Request::Floor {
                 deny,
                 carved,
@@ -1106,10 +1123,54 @@ impl Server {
                 ));
             }
         };
-        self.host
-            .send_bytes(to.ip, to.port, to.token, &bytes)
-            .map_err(transfer)?;
+        let how = if views { "save --with-views" } else { "save" };
+        self.send(how, target, to, &bytes)?;
         Ok(Body::Bytes(bytes.len() as u64))
+    }
+
+    /// Sends the host the `bytes` of a save (`how`) of host cell `target`,
+    /// once its record left the VM (design D1 and D7 of
+    /// `record-saves-in-the-kernel`): refused, and no byte sent, if that
+    /// record cannot be kept. A transfer that fails is recorded too (D2).
+    fn send(
+        &mut self,
+        how: &str,
+        target: u32,
+        to: rhizo_control::Host,
+        bytes: &[u8],
+    ) -> Result<(), (Error, String)> {
+        let cell = self.kernel_of(target);
+        let n = bytes.len();
+        // What every file ends in.
+        let crc = bytes.last_chunk().map_or(0, |&crc| u32::from_le_bytes(crc));
+        let [a, b, c, d] = to.ip;
+        let scope = self
+            .scope
+            .map_or(String::new(), |root| format!(", scoped to cell {root}"));
+        let detail = format!(
+            "{how} of cell {target}, {n} bytes, crc {crc:08x}, to {a}.{b}.{c}.{d}:{}{scope}",
+            to.port
+        );
+        self.audit(); // makes room for it
+        let kept = audit::recorded(Kind::Saved, cell, 0, detail.as_bytes());
+        self.audit();
+        let wait = if self.stuck { STUCK_NS } else { FINISH_NS };
+        self.stuck = !link::finish(self.vsock, wait);
+        if !kept || self.stuck {
+            return Err((
+                Error::Failed,
+                String::from("the audit log is full: no save goes unrecorded"),
+            ));
+        }
+        self.host
+            .send_bytes(to.ip, to.port, to.token, bytes)
+            .map_err(|(e, left)| {
+                let detail = format!(
+                    "save of cell {target} cut: at most {left} of {n} bytes left, crc {crc:08x}"
+                );
+                audit::record(Kind::Saved, cell, 0, detail.as_bytes());
+                transfer(e)
+            })
     }
 
     /// A tracked or diff save of suspended cell `target` (design D2 of
@@ -1169,9 +1230,12 @@ impl Server {
         if let Some(id) = id {
             *tracked = id;
         }
-        self.host
-            .send_bytes(to.ip, to.port, to.token, &bytes)
-            .map_err(transfer)?;
+        let how = match (track, since) {
+            (true, None) => "save --track",
+            (true, Some(_)) => "save --track --since",
+            (false, _) => "save --since",
+        };
+        self.send(how, target, to, &bytes)?;
         let bytes = bytes.len() as u64;
         Ok(match id {
             Some(export_id) => Body::Saved { bytes, export_id },
@@ -1188,7 +1252,7 @@ impl Server {
         template: bool,
         from: rhizo_control::Host,
         placement: &Placement,
-        bind: &[(Vec<u8>, u32)],
+        bind: &[rhizo_control::Bind],
     ) -> Result<Vec<u8>, (Error, String)> {
         // A placement is checked before any byte moves; its parent again
         // when it applies. So are the cells labels are bound to.
@@ -1204,8 +1268,8 @@ impl Server {
                     ),
                 ));
             }
-            for (_, cell) in bind {
-                self.node_of(*cell)?;
+            for b in bind {
+                self.node_of(b.cell)?;
             }
         }
         // One to be a root waits for no cell, whatever else it is given.
@@ -1234,7 +1298,7 @@ impl Server {
         bytes: Vec<u8>,
         template: bool,
         placement: Placement,
-        (bind, bind_accel): (Vec<(Vec<u8>, u32)>, Vec<rhizo_control::AccelGrant>),
+        (bind, bind_accel): (Vec<rhizo_control::Bind>, Vec<rhizo_control::AccelGrant>),
     ) -> Outcome {
         // A delta file loads against its base module (design D4 of
         // `add-cell-modules`).
@@ -1366,9 +1430,7 @@ impl Server {
             self.cells[k].place = Place::Suspended(s);
         }
         let bytes = bytes.ok_or((Error::NoMemory, String::from("the file does not fit")))?;
-        self.host
-            .send_bytes(to.ip, to.port, to.token, &bytes)
-            .map_err(transfer)?;
+        self.send("save --tree", target, to, &bytes)?;
         Ok(Body::Bytes(bytes.len() as u64))
     }
 

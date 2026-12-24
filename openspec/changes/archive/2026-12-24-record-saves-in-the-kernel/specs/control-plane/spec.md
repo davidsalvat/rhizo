@@ -34,6 +34,34 @@ is in the log. Both records SHALL name the CRC-32C of the bytes that crossed.
 - **WHEN** a cell is saved as a diff, which `rhizo` completes with its base's digest
 - **THEN** the kernel's record and `rhizo`'s name the same CRC-32C, that of the bytes that crossed
 
+### Requirement: Protocol versions on both sides
+The kernel's hello SHALL name its protocol version. `rhizo` SHALL speak
+the current version and the one before it, and SHALL refuse a kernel of
+any other version with a message naming both versions and how to
+upgrade (save the cells, `rhizo down`, `rhizo up` with the new kernel,
+`rhizo snapshot upgrade`, load). `rhizo down` SHALL end a VM whose kernel
+speaks any version.
+
+#### Scenario: Old kernel
+- **WHEN** `rhizo` meets a kernel two protocol versions older
+- **THEN** it talks to no cell and prints both versions and the upgrade steps, and `rhizo down` ends that VM
+
+### Requirement: A model endpoint is opened for its cell
+`rhizo` SHALL open the endpoint of `--egress model --llm` for the cell it is
+given to, not for the VM.
+
+#### Scenario: The floor is unchanged
+- **WHEN** `rhizo run --egress model --llm URL` starts a cell
+- **THEN** no `floor` audit record is written, and the cell's `policy` in `rhizo ps --tree` shows the opening
+
+#### Scenario: A kernel of the version before
+- **WHEN** `rhizo run --egress model --llm URL` starts a cell on a kernel of the previous protocol version
+- **THEN** the endpoint is opened for that cell alone, as on a kernel of the current one
+
+#### Scenario: A parent without the opening
+- **WHEN** `rhizo run --parent N --egress model --llm URL` names a parent whose policy does not open the endpoint
+- **THEN** it is refused, and no cell is made
+
 ## ADDED Requirements
 
 ### Requirement: The save right of a scope
@@ -55,9 +83,7 @@ its subtree print.
 The kernel SHALL record each save before it connects to send it, whoever asked
 for it: the kind of save, the cell, the size and CRC-32C of the bytes, their
 destination and the client's scope. If the transfer fails, it SHALL record
-that and how many bytes may have left. If the record cannot be kept or does
-not leave the VM within a second, the kernel SHALL refuse the save and send
-none of it. The record of a load's cells SHALL name
+that and how many bytes may have left. The record of a load's cells SHALL name
 the size and CRC-32C of the bytes loaded.
 
 #### Scenario: A save without `rhizo save`
@@ -68,6 +94,22 @@ the size and CRC-32C of the bytes loaded.
 - **WHEN** the listener closes after some of the bytes of a save
 - **THEN** the log has the save's record, then one that says it was cut and at most how many bytes left
 
+### Requirement: No save goes unrecorded
+If the record of a save cannot be kept or does not leave the VM within a
+second, the kernel SHALL refuse the save and send none of it. Until a record
+leaves again it SHALL wait 10 ms at most for each save. A record has left once
+the host's side of the channel has taken it; the server that writes the log may
+not have read it yet, and one that dies then loses it. `rhizo scope`
+SHALL give its client no byte of a save whose record is not in the audit log.
+
+#### Scenario: The host's disk is full
+- **WHEN** a client of a scope with `--save` saves a cell and the host cannot append the kernel's record to the audit log
+- **THEN** the client gets no byte, and the save fails because the audit log did not take the record
+
 #### Scenario: Nobody reads the audit records
 - **WHEN** the host stops reading the control channel, its queue is full, and a save is asked
-- **THEN** the save is refused because the audit log is full and no byte of it leaves, and the same save succeeds once the host reads again
+- **THEN** the save is refused because the audit log is full and no byte of it leaves; once the host reads again the client gets the refusal, and the same save succeeds
+
+#### Scenario: The host's server ends during a save
+- **WHEN** the control connection ends while the kernel waits for a save's record to leave
+- **THEN** the save is refused, no byte of it leaves, and the kernel answers the next connection
