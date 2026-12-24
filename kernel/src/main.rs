@@ -92,6 +92,7 @@ pub extern "C" fn kernel_main(boot_arg: u64, entry_cycles: u64) -> ! {
         &mut console,
         &[tests::chosen(&cmdline), arch::tests::ALL],
         options.shard,
+        cell::take_unannounced,
     );
 
     #[cfg(feature = "bench-cell")]

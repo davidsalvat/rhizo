@@ -470,6 +470,8 @@ fn memory_set_aside_counts_at_once() {
         let low = memory::LOW.swap(false, Ordering::Relaxed);
         let room = memory::cell_may_hold(rhizo_mm::FRAME_SIZE, holds);
         assert!(!memory::LOW.load(Ordering::Relaxed), "asking parks nobody");
+        let copy = memory::set_aside(rhizo_mm::FRAME_SIZE, 0, holds);
+        memory::release_aside();
         let frame = memory::alloc_unlimited(1, holds);
         let noted = memory::LOW.swap(low, Ordering::Relaxed);
         memory::RESERVE.release(aside);
@@ -477,6 +479,7 @@ fn memory_set_aside_counts_at_once() {
             memory::with_frames(|a| a.free(f));
         }
         assert_eq!(room, frame.is_some(), "asked and taken alike");
+        assert_eq!(room, copy, "and set aside for a copy");
         (frame.is_some(), noted)
     };
     crate::balloon::paused(|| {

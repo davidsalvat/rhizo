@@ -41,7 +41,7 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 static BOOT_WAITS: AtomicBool = AtomicBool::new(false);
 
 /// Whether what the disk finished stays with it ([`hold_answers`]).
-#[cfg(feature = "ktest")]
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
 static HELD: AtomicBool = AtomicBool::new(false);
 
 /// How long the disk has to answer a request before it is given up.
@@ -135,8 +135,8 @@ pub fn busy_before_waiting() -> bool {
 }
 
 /// Leaves what the disk finishes unread while `hold`, as one that does not
-/// answer (tests).
-#[cfg(feature = "ktest")]
+/// answer (tests and benchmarks).
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub fn hold_answers(hold: bool) {
     HELD.store(hold, Ordering::Relaxed);
 }
@@ -150,9 +150,9 @@ pub fn poll(now_ns: u64) {
             return;
         };
         let asked = d.sent.iter().any(Option::is_some);
-        #[cfg(feature = "ktest")]
+        #[cfg(any(feature = "ktest", feature = "bench-cell"))]
         let held = HELD.load(Ordering::Relaxed);
-        #[cfg(not(feature = "ktest"))]
+        #[cfg(not(any(feature = "ktest", feature = "bench-cell")))]
         let held = false;
         if !held {
             hand_over(device, &mut d.sent);

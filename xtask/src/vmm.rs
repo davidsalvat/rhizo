@@ -331,7 +331,7 @@ impl Bench {
     }
 }
 
-/// The `selfcheck=` that runs on CPUs without SMAP and SMEP (change
+/// The `selfcheck=` that runs on CPUs without SMAP, SMEP and UMIP (change
 /// `null-local-table`): QEMU hides them.
 pub const NO_SMAP: &str = "no-smap";
 
@@ -581,11 +581,15 @@ fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions, disk: Option<&Path>)
     match (vmm, guest) {
         // Without ACPI, `microvm` lists its virtio-mmio devices on the
         // kernel command line (`virtio_mmio.device=`), where Rhizo finds its
-        // network card.
-        (Vmm::QemuMicrovm, Guest::Rhizo(_)) if opts.network || opts.vsock.is_some() => cmd.args([
-            "-M",
-            "microvm,rtc=off,pit=off,pic=off,isa-serial=on,acpi=off",
-        ]),
+        // network card and its disk.
+        (Vmm::QemuMicrovm, Guest::Rhizo(_))
+            if opts.network || opts.vsock.is_some() || disk.is_some() =>
+        {
+            cmd.args([
+                "-M",
+                "microvm,rtc=off,pit=off,pic=off,isa-serial=on,acpi=off",
+            ])
+        }
         (Vmm::QemuMicrovm, Guest::Rhizo(_)) => {
             cmd.args(["-M", "microvm,rtc=off,pit=off,pic=off,isa-serial=on"])
         }
@@ -601,7 +605,7 @@ fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions, disk: Option<&Path>)
     let cpu = if vmm == Vmm::QemuVirt && kvm {
         "host"
     } else if opts.selfcheck == Some(NO_SMAP) {
-        "max,-smap,-smep"
+        "max,-smap,-smep,-umip"
     } else {
         "max"
     };
@@ -903,8 +907,10 @@ pub fn run(vmm: Vmm, guest: &Guest, opts: RunOptions) -> Result<VmRun> {
         return Err(format!("{} is not available: {reason}", vmm.id()));
     }
     let scratch = tools::dir()?;
-    // As the balloon device, for in-kernel tests and cell benchmarks.
-    let disk = (opts.network && opts.bench.is_none() && matches!(guest, Guest::Rhizo(_)))
+    // As the balloon device, for in-kernel tests and cell benchmarks; and for
+    // those counted in instructions, which have no network.
+    let wanted = opts.network || opts.accel == Accel::Icount;
+    let disk = (wanted && opts.bench.is_none() && matches!(guest, Guest::Rhizo(_)))
         .then(|| Disk::create(&scratch))
         .transpose()?;
     let disk = disk.as_ref().map(|d| d.0.as_path());

@@ -23,7 +23,7 @@ use rhizo_abi::{
 };
 use rhizo_cell::elf::{ElfError, Image};
 use rhizo_cell::images::{self, Images};
-use rhizo_cell::memory::Pager;
+use rhizo_cell::memory::{Paged, Pager};
 use rhizo_cell::quota::{Meter, Metered, Quota};
 use rhizo_cell::space::{self, Frames, WxRanges};
 use rhizo_cell::threads::Wait;
@@ -83,9 +83,11 @@ pub use accel::AccelBind;
 pub use accel::{FAKE_MODEL, hosted_model};
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use agent::*;
-#[cfg(feature = "control")]
-pub use asks::wire_egress;
+#[cfg(feature = "ktest")]
+pub use asks::last_look;
 use asks::{ASKED, asked};
+#[cfg(feature = "control")]
+pub use asks::{wire_egress, wire_limits, wire_modules};
 #[cfg(feature = "bench-cell")]
 pub use bench::*;
 #[cfg(feature = "control")]
@@ -125,9 +127,9 @@ use volumes::Binds;
 pub use volumes::abandon_volume_request;
 use volumes::disk_looked;
 #[cfg(feature = "ktest")]
-pub use volumes::{VolumeBind, VolumeError, detach_volume, volume_result, volumes_change};
-#[cfg(feature = "ktest")]
-pub use volumes::{hold_volume_sends, volume_asked, volume_commits};
+pub use volumes::{VolumeBind, detach_volume, hold_volume_sends, volume_asked};
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
+pub use volumes::{VolumeError, volume_commits, volume_result, volumes_change};
 
 /// How long a snapshot transfer through the network card may take for each
 /// [`TRANSFER_STEP`] bytes, to connect and to end (design D2 of
