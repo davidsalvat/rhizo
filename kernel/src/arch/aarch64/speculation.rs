@@ -21,6 +21,20 @@ pub fn barrier() {}
 #[cfg(feature = "bench-cell")]
 pub fn set_barrier(_: bool) {}
 
+/// EL1 has no barrier to issue: each cell's address-space tag keeps its
+/// predictions apart (design D4).
+#[inline(always)]
+pub fn has_barrier() -> bool {
+    false
+}
+
+/// Nothing (see [`has_barrier`]).
+pub fn barrier() {}
+
+/// Nothing to turn off, for the benchmarks.
+#[cfg(feature = "bench-cell")]
+pub fn set_barrier(_: bool) {}
+
 /// Whether the CPU has PMUv3 (`ID_AA64DFR0_EL1.PMUVer`).
 fn has_pmu() -> bool {
     let dfr0: u64;

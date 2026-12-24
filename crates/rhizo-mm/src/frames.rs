@@ -27,6 +27,23 @@ const BITS: usize = 64;
 pub const BLOCK_FRAMES: usize = (crate::LARGE_PAGE_SIZE / FRAME_SIZE) as usize;
 /// Bitmap words of one block.
 const BLOCK_WORDS: usize = BLOCK_FRAMES / BITS;
+/// Bitmap words below the highest free frame that
+/// [`alloc_contiguous_high`](FrameAllocator::alloc_contiguous_high) looks
+/// at before it looks from the bottom: 32 MiB of frames (1 MiB in host
+/// tests, so that short sequences pass it).
+const HIGH_WORDS: usize = if cfg!(test) { 4 } else { 128 };
+
+/// Bit `i` of the result is set if bits `i..i + count` of `word` all are
+/// (`count` from 1 to 64): a few shifts, not a pass over the bits.
+fn run_of(word: u64, count: usize) -> u64 {
+    let (mut x, mut have) = (word, 1);
+    while have < count {
+        let step = (count - have).min(have);
+        x &= x >> step;
+        have += step;
+    }
+    x
+}
 
 /// Bitmap allocator for 4 KiB physical frames.
 #[derive(Debug)]
@@ -333,6 +350,53 @@ impl<'a> FrameAllocator<'a> {
         None
     }
 
+    /// `count` contiguous frames, the highest run free within the
+    /// [`HIGH_WORDS`] bitmap words from the highest free frame down, else as
+    /// [`alloc_contiguous`](Self::alloc_contiguous): the kernel heap's runs
+    /// beside its pages at the top of memory, not in the 2 MiB blocks cells
+    /// free and reports give back. Bounded whatever the memory's size.
+    pub fn alloc_contiguous_high(&mut self, count: usize) -> Option<u64> {
+        if count == 0 || count > self.free {
+            return None;
+        }
+        // Full words at the top, left by other allocations, are passed
+        // once: the next search starts below them, as `alloc_high`'s.
+        self.top = self.top.min(self.bitmap.len() - 1);
+        while self.top > 0 && self.bitmap[self.top] == 0 {
+            self.top -= 1;
+        }
+        let mut run = 0; // free frames counted down from `end`
+        let mut end = 0; // one past the run's highest frame
+        for w in (0..=self.top).rev().take(HIGH_WORDS) {
+            let word = self.bitmap[w];
+            // Free frames at the top of the word continue the run above.
+            let top = (!word).leading_zeros() as usize;
+            if run == 0 {
+                end = (w + 1) * BITS;
+            }
+            let start = if run + top >= count {
+                Some(end - count)
+            } else if count <= BITS && run_of(word, count) != 0 {
+                // A run within the word: the highest one.
+                Some(w * BITS + (BITS - 1 - run_of(word, count).leading_zeros() as usize))
+            } else {
+                None
+            };
+            if let Some(start) = start {
+                self.update_range(start, start + count, false);
+                self.free -= count;
+                return Some(start as u64 * FRAME_SIZE);
+            }
+            if word == u64::MAX {
+                run += BITS;
+            } else {
+                run = word.trailing_ones() as usize;
+                end = w * BITS + run;
+            }
+        }
+        self.alloc_contiguous(count)
+    }
+
     /// Allocates `count` physically contiguous frames and returns the address
     /// of the first one. Returns `None` if no free run of that length exists.
     pub fn alloc_contiguous(&mut self, count: usize) -> Option<u64> {
@@ -520,6 +584,55 @@ mod tests {
         fa.add_free_region(2 * MIB, 16 * MIB);
         fa.track_touched(touched);
         fa
+    }
+
+    #[test]
+    fn contiguous_high_takes_the_highest_free_run() {
+        let mut bits = [0u64; 64];
+        let mut fa = allocator(&mut bits, 4000);
+        fa.add_free_region(0, 4000 * FRAME_SIZE);
+        // Holes: frames 3990..4000 and 3900..3950 free, 3950..3990 in use.
+        fa.reserve(3950 * FRAME_SIZE, 3990 * FRAME_SIZE);
+        let a = fa.alloc_contiguous_high(10).unwrap();
+        assert_eq!(a, 3990 * FRAME_SIZE, "the top run, exactly");
+        let b = fa.alloc_contiguous_high(20).unwrap();
+        assert_eq!(b, 3930 * FRAME_SIZE, "the next run down, its top");
+        let c = fa.alloc_contiguous_high(100).unwrap();
+        assert_eq!(c, 3830 * FRAME_SIZE, "across whole words");
+        assert!(fa.alloc_contiguous_high(4000).is_none());
+        for (at, n) in [(a, 10), (b, 20), (c, 100)] {
+            assert!((0..n).all(|i| fa.is_allocated(at + i * FRAME_SIZE)));
+        }
+        assert_eq!(fa.free_frames(), 4000 - 40 - 130);
+    }
+
+    #[test]
+    fn contiguous_high_keeps_runs_high_past_its_words() {
+        // Runs only, well past the window: each next one is still
+        // the highest free, right under the one before.
+        let frames = 4 * HIGH_WORDS * BITS;
+        let mut bits = std::vec![0u64; frames / BITS];
+        let mut fa = allocator(&mut bits, frames);
+        fa.add_free_region(0, frames as u64 * FRAME_SIZE);
+        let mut next = frames as u64 * FRAME_SIZE;
+        for _ in 0..3 * HIGH_WORDS * BITS / 16 {
+            next -= 16 * FRAME_SIZE;
+            assert_eq!(fa.alloc_contiguous_high(16), Some(next));
+        }
+    }
+
+    #[test]
+    fn contiguous_high_looks_low_past_its_words() {
+        // Below the top 128 words, every other frame in use; under them,
+        // free memory: a run comes from the bottom, as the low search's.
+        let frames = 2 * HIGH_WORDS * BITS;
+        let mut bits = std::vec![0u64; frames / BITS];
+        let mut fa = allocator(&mut bits, frames);
+        fa.add_free_region(0, frames as u64 * FRAME_SIZE);
+        for f in (frames / 2..frames).step_by(2) {
+            fa.reserve(f as u64 * FRAME_SIZE, (f + 1) as u64 * FRAME_SIZE);
+        }
+        assert_eq!(fa.alloc_contiguous_high(2), Some(0));
     }
 
     #[test]
@@ -924,6 +1037,93 @@ mod tests {
         Alloc(usize),
         High,
         Free(usize),
+    }
+
+    proptest! {
+        /// Takes of runs and of single frames from the top, and frees, as
+        /// a pass over every frame finds them each time (a wrong start
+        /// shows only from the second call on).
+        #[test]
+        fn high_takes_and_frees_match_a_plain_search(
+            ops in proptest::collection::vec((0u8..6, 1usize..64, any::<u16>()), 1..400),
+        ) {
+            // Three windows of memory, so runs pass the window's end.
+            let frames = 3 * HIGH_WORDS * BITS;
+            let mut used = std::vec![false; frames];
+            let mut held: std::vec::Vec<(usize, usize)> = std::vec::Vec::new();
+            let mut bits = std::vec![0u64; frames / BITS];
+            let mut fa = allocator(&mut bits, frames);
+            fa.add_free_region(0, frames as u64 * FRAME_SIZE);
+            for (kind, count, pick) in ops {
+                if kind == 5 {
+                    if !held.is_empty() {
+                        let (s, count) = held.swap_remove(pick as usize % held.len());
+                        fa.free_contiguous(s as u64 * FRAME_SIZE, count);
+                        used[s..s + count].iter_mut().for_each(|u| *u = false);
+                    }
+                    continue;
+                }
+                let count = if kind == 4 { 1 } else { count };
+                let free_run = |s: usize| s + count <= frames && !used[s..s + count].contains(&true);
+                let got = if kind == 4 {
+                    // The highest free frame of all.
+                    let plain = (0..frames).rev().find(|&s| free_run(s));
+                    let got = fa.alloc_high();
+                    prop_assert_eq!(got, plain.map(|s| s as u64 * FRAME_SIZE));
+                    got
+                } else {
+                    // The highest run starting in the window's words from
+                    // the highest free frame down; else any free run.
+                    let top = (0..frames).rev().find(|&f| !used[f]).map(|f| f / BITS);
+                    let low = top.map(|t| (t + 1).saturating_sub(HIGH_WORDS) * BITS);
+                    let plain = low.and_then(|low| (low..frames).rev().find(|&s| free_run(s)));
+                    let got = fa.alloc_contiguous_high(count);
+                    match plain {
+                        Some(s) => prop_assert_eq!(got, Some(s as u64 * FRAME_SIZE)),
+                        None => prop_assert_eq!(
+                            got.is_some(),
+                            (0..frames).any(&free_run)
+                        ),
+                    }
+                    got
+                };
+                if let Some(at) = got {
+                    let s = (at / FRAME_SIZE) as usize;
+                    prop_assert!(free_run(s));
+                    used[s..s + count].iter_mut().for_each(|u| *u = true);
+                    held.push((s, count));
+                }
+            }
+        }
+    }
+
+    proptest! {
+        /// The highest free run of `count`, as a pass over every frame
+        /// finds it, while memory fits the words it looks at (256 frames
+        /// in host tests).
+        #[test]
+        fn contiguous_high_matches_a_plain_search(
+            used in proptest::collection::vec(any::<bool>(), 1..=256),
+            count in 1usize..100,
+        ) {
+            let frames = used.len();
+            let mut bits = std::vec![0u64; frames.div_ceil(64)];
+            let mut fa = allocator(&mut bits, frames);
+            fa.add_free_region(0, frames as u64 * FRAME_SIZE);
+            for (f, &u) in used.iter().enumerate() {
+                if u {
+                    fa.reserve(f as u64 * FRAME_SIZE, (f + 1) as u64 * FRAME_SIZE);
+                }
+            }
+            let plain = (0..=frames.saturating_sub(count))
+                .rev()
+                .find(|&s| s + count <= frames && !used[s..s + count].contains(&true));
+            let got = fa.alloc_contiguous_high(count);
+            prop_assert_eq!(got, plain.map(|s| s as u64 * FRAME_SIZE));
+            if let Some(at) = got {
+                prop_assert!((0..count as u64).all(|i| fa.is_allocated(at + i * FRAME_SIZE)));
+            }
+        }
     }
 
     proptest! {

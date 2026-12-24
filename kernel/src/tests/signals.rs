@@ -14,6 +14,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_signal_without_a_handler_ends_the_cell),
     ktest_case!(a_handler_runs_on_the_alternate_stack),
     ktest_case!(alarm_and_itimer),
+    ktest_case!(a_timer_interrupts_a_loop_at_its_tick),
     ktest_case!(a_timer_wakes_a_cell_whose_threads_all_wait),
     ktest_case!(a_timer_every_microsecond_holds_no_cpu),
     ktest_case!(glibc_handlers_behave_as_on_linux),
@@ -89,12 +90,10 @@ fn a_handler_runs_on_the_alternate_stack() {
 
 /// Spec `linux-abi`, "Alarm in a sleeping cell": `pause` ends with
 /// `EINTR` after the handler of a 50 ms `setitimer`, between 50 and 60
-/// ms later; a loop without system calls is interrupted by a 20 ms one
-/// within a tick (10 ms); a 10 ms timer re-arms, `getitimer` reads it, and
-/// `alarm` returns the seconds left (design D3, D4). The cell checks that
-/// no timer is early and prints the median of 5 and of 9 tries: a loaded
-/// host that stops the virtual CPU while its clock runs makes single tries
-/// late, not the median.
+/// ms later; a 10 ms timer re-arms, `getitimer` reads it, and `alarm`
+/// returns the seconds left (design D3, D4). The cell checks that no timer
+/// is early and prints the median of 5 tries: a loaded host that stops the
+/// virtual CPU while its clock runs makes single tries late, not the median.
 fn alarm_and_itimer() {
     let (ending, out) = part(b"timer");
     let n: alloc::vec::Vec<u64> = out
@@ -102,12 +101,30 @@ fn alarm_and_itimer() {
         .filter_map(|w| w.parse().ok())
         .collect();
     assert_eq!(ending, Ending::Exit(0), "{out}");
-    let [slept, busy] = n[..] else {
+    let [slept] = n[..] else {
         panic!("timer printed {out:?}")
     };
     assert!((50..=60).contains(&slept), "{out}");
-    assert!((20..=30).contains(&busy), "{out}");
     assert!(out.ends_with("timer ok\n"), "{out}");
+}
+
+/// A loop without system calls is interrupted by its 20 ms timer at the
+/// first tick after it is due (design D4), so each of 9 timers is found due
+/// by one tick at most: a second one would find it not yet delivered. The
+/// cell checks that none is early; the ticks are counted, not the time, as
+/// a loaded host makes them late.
+fn a_timer_interrupts_a_loop_at_its_tick() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "signals", &[b"timer-busy"]);
+    host.run(|h| h.output(id) == Some(b"ready\n"));
+    assert!(host.write_file(id, b"/go", b""));
+    host.wait_unwatched();
+    crate::prof::start();
+    host.run(|h| h.finished(id).is_some());
+    let due = crate::prof::stop().count(crate::prof::Count::DueTicks);
+    let (ending, out) = ended(&host, id);
+    assert_eq!((ending, &*out), (Ending::Exit(0), "ready\nbusy ok\n"));
+    assert!((1..=9).contains(&due), "{due} ticks found a timer due");
 }
 
 /// Every part of the program, with the output Linux gives
@@ -430,10 +447,18 @@ fn a_signal_is_not_saved_without_memory() {
 /// A cell loaded with a limit its signal state does not fit has it counted
 /// all the same: once it takes the 64 signals queued, what it holds counts
 /// as in a cell whose limit held them, and nothing is given back twice.
+/// Both are saved and counted asleep: what a cell has touched right after
+/// it printed depends on where its slice ended.
 fn signal_state_past_the_limit_is_counted() {
+    let sleeps = |host: &mut Host, id| {
+        while !host.asleep(id) {
+            host.step();
+        }
+    };
     let counts = [FRAME_SIZE, 64 << 20].map(|memory| {
         let mut host = Host::new();
         let id = ready(&mut host, &[b"blocker", b"hold"]);
+        sleeps(&mut host, id);
         for _ in 0..64 {
             assert_eq!(host.signal(id, 40), Posted::Live);
         }
@@ -453,6 +478,7 @@ fn signal_state_past_the_limit_is_counted() {
         assert!(host.set_quota(id, room), "room to run");
         assert!(host.write_file(id, b"/end", b""));
         host.run(|h| h.output(id) == Some(b"standard 0 realtime 64\n"));
+        sleeps(&mut host, id);
         let taken = host.charged_frames(id).expect("live");
         assert!(host.kill(id));
         (loaded, taken)

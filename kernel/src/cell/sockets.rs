@@ -179,10 +179,18 @@ pub(super) fn with_net_noted<R>(f: impl FnOnce(&mut Net) -> R) -> R {
 /// own network (design D5 of `add-cell-hierarchy`: listeners and bound
 /// sockets bound again there, connections reset). A socket that cannot be
 /// made reads as reset.
-pub(super) fn fork_files(mut child: Fs, id: u32) -> Fs {
-    if child.has_sockets() {
-        with_net(|net| child.map_sockets(|h| net.fork(h, id).unwrap_or(u32::MAX)));
+#[inline]
+pub(super) fn fork_files(child: Fs, id: u32) -> Fs {
+    match child.has_sockets() {
+        true => fork_sockets(child, id),
+        false => child,
     }
+}
+
+/// Not inlined: most copies have no sockets, and none pays for its frame.
+#[inline(never)]
+fn fork_sockets(mut child: Fs, id: u32) -> Fs {
+    with_net(|net| child.map_sockets(|h| net.fork(h, id).unwrap_or(u32::MAX)));
     child
 }
 

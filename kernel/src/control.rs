@@ -157,6 +157,9 @@ struct Server {
     vsock: Option<u32>,
     /// The accelerators the host registered (version 6).
     accels: Vec<accel::Device>,
+    /// The size and CRC-32C of the file the request in progress fetched,
+    /// for its record (design D4 of `record-saves-in-the-kernel`).
+    fetched: Option<(usize, u32)>,
 }
 
 /// The control channel: the vsock stream while the host is connected to
@@ -222,6 +225,7 @@ pub fn serve() {
         items: Vec::new(),
         vsock: None,
         accels: Vec::new(),
+        fetched: None,
     };
     // Cells may talk to the host's network as soon as they start, as their
     // egress policies and the deny floor allow (design D7 of
@@ -391,6 +395,7 @@ impl Server {
         let (name, target) = about(&request);
         let admin = administered(&request);
         let outcome = self.apply(id, request);
+        let fetched = self.fetched.take();
         match &outcome {
             Err((error, why))
                 if matches!(error, Error::Denied | Error::Invalid)
@@ -418,11 +423,18 @@ impl Server {
                         Body::Cells(c) => (c.first().copied().unwrap_or(0), detail),
                         _ => (target, detail),
                     };
+                    // First: a label, which the host chose, cannot pass for it.
+                    let detail = match fetched {
+                        Some((n, crc)) => format!("{n} bytes, crc {crc:08x}: {detail}"),
+                        None => detail,
+                    };
                     let (cell, detail) = (self.kernel_of(cell), detail.as_bytes());
                     let record = |text| audit::record(kind, cell, 0, text);
                     match kind {
-                        // Every rule of the floor shows.
-                        Kind::Floor => rhizo_control::audit::pieces(detail).for_each(record),
+                        // Every rule of the floor shows, and all a load gave.
+                        _ if kind == Kind::Floor || fetched.is_some() => {
+                            rhizo_control::audit::pieces(detail).for_each(record)
+                        }
                         _ => record(detail),
                     }
                 }
@@ -1208,6 +1220,9 @@ impl Server {
         self.host
             .fetch_bytes(from.ip, from.port, from.token, size, &mut bytes)
             .map_err(transfer)?;
+        self.fetched = bytes
+            .last_chunk()
+            .map(|&crc| (bytes.len(), u32::from_le_bytes(crc)));
         Ok(bytes)
     }
 
@@ -1564,11 +1579,9 @@ impl Server {
                 Place::Ended(_) => stats.ended += 1,
             }
         }
-        let (total, free) =
-            memory::with_frames(|f| (f.usable_frames() as u64, f.free_frames() as u64))
-                .unwrap_or((0, 0));
+        let total = memory::with_frames(|f| f.usable_frames() as u64).unwrap_or(0);
         stats.memory_total = total * FRAME_SIZE;
-        stats.memory_free = free * FRAME_SIZE;
+        stats.memory_free = memory::free_for_cells() * FRAME_SIZE;
         stats
     }
 

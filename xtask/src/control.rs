@@ -2344,6 +2344,28 @@ fn diff_saves(r: &Restart) -> Result {
     };
     let saved = recorded("host saved", &r.files.join("diff2.rhz"));
     let back = recorded("host loaded", &alone.join("diff2.rhz"));
+    // The CRC-32C of what crossed: the kernel names the one the rebuilt
+    // diff ends in, `rhizo` both that and the one the kernel's diff ended
+    // in (design D3 and D4 of `record-saves-in-the-kernel`).
+    let crc = |of: &Option<(String, String)>| -> Option<String> {
+        let (_, crc) = of.as_ref()?.1.split_once("\"crc\":\"")?;
+        crc.get(..8).map(String::from)
+    };
+    let (sent, taken) = (crc(&saved), crc(&back));
+    let whole = std::fs::read(r.files.join("diff2.rhz")).unwrap_or_default();
+    let ends = (whole.last_chunk()).map(|&c| format!("{:08x}", u32::from_le_bytes(c)));
+    must(
+        taken.as_ref().is_some_and(|crc| {
+            let named = format!("crc {crc}: load a cell, ");
+            out.lines()
+                .any(|l| l.contains(" created ") && l.contains(&named))
+        }) && sent.is_some()
+            && sent != ends
+            && taken != ends,
+        "the kernel's record of a load and `rhizo`'s name one CRC-32C",
+        "a `created` line with the `crc` of the `host loaded` one, and neither \
+         that nor the `host saved` one's the CRC-32C the diff's file ends in",
+    )?;
     must(
         saved.zip(back).is_some_and(|((s, from), (l, to))| {
             s == l
@@ -2557,11 +2579,11 @@ fn modules_part(p: &ModulesPart) -> Result {
     let out = ok(&["module", "list"])?;
     must(
         out.lines()
-            .any(|l| l.starts_with("net 1 ") && l.contains("unsigned"))
+            .any(|l| l.starts_with("net 1 ") && l.contains("(memory from its file)  unsigned"))
             && out.lines().any(|l| l.starts_with("coder 1 "))
             && out.contains("2 loaded"),
         "`rhizo module list` shows both modules, unsigned",
-        "`net 1 ... unsigned`, `coder 1 ...` and `2 loaded`",
+        "`net 1 ... (memory from its file)  unsigned`, `coder 1 ...` and `2 loaded`",
     )?;
     let out = ok(&["module", "check"])?;
     must(
@@ -3598,9 +3620,16 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         // against its memory, with the agent).
         let domain = || detached(&["--mem", "32M", "--sockets", "2", "--cells", "4"]);
         let (a, b, c) = (domain()?, domain()?, domain()?);
-        // Memory one copy placed under `parent` takes, in MiB.
+        // Memory one copy placed under `parent` takes, in MiB. A copy takes
+        // its frames out of what its parent's limit sets aside, which is not
+        // free already. So both limits are brought down to about what the
+        // cells hold whenever the free memory is read, and at most 2 MiB are
+        // set aside: a limit below what the copy holds is refused.
+        let limit = |cell: &str, mem: &str| ok(&["policy", cell, "--mem", mem]).map(drop);
         let copy_under = |parent: &str| -> Result<(String, f64)> {
+            limit(parent, "64K")?;
             let before = free_mib()?;
+            limit(parent, "32M")?;
             let out = ok(&[
                 "fork",
                 &held,
@@ -3614,6 +3643,12 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "0",
             ])?;
             let copy = out.split(['[', ']']).nth(1).unwrap_or_default().to_string();
+            if rhizo_run(&["policy", &copy, "--mem", "2M"])?.0 {
+                limit(parent, "2112K")?;
+            } else {
+                limit(&copy, "18M")?;
+                limit(parent, "18496K")?;
+            }
             Ok((copy, before - free_mib()?))
         };
         let before = free_mib()?;
@@ -4453,6 +4488,9 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "a builder installs the pinned wheel from the package proxy and prints its tree's digest",
                 &format!("`installed {wheel_name}`, then `tree <64 hex digits>`"),
             )?;
+            let tree = built.lines().find(|l| l.starts_with("tree "));
+            written_wheels(rhizo, &state, &ok, (&lock, &demo_wheel), tree)
+                .map_err(|e| fail(&e, "a module's tree made from wheels the host writes"))?;
             ok(&["freeze", &builder])?;
             let out = ok(&["ps"])?;
             must(
@@ -4462,7 +4500,13 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "a frozen builder is a template",
                 "a line `N template ...`",
             )?;
-            ok(&["kill", &builder])?;
+            // What a module held before it held wheels.
+            let frozen = files.join("frozen.rhz");
+            ok(&["save", &builder, &frozen.to_string_lossy()])?;
+            // Nor is it a module: as a `rhizo` killed before it loads the
+            // module leaves it.
+            left_behind(&builder, "template", &ok)
+                .map_err(|e| fail(&e, "a cell left behind is listed and ends"))?;
             // The builder checks every wheel against its lockfile itself:
             // a cached file that changed fails the build.
             std::fs::write(&cached, b"not the pinned wheel")
@@ -4513,10 +4557,15 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             must(
                 built.len() == 2
                     && built[0].1 == built[1].1
-                    && out.contains("[builder 2] warm")
+                    && !out
+                        .lines()
+                        .any(|l| l.starts_with("[builder") && l.ends_with(" warm"))
+                    && out.lines().any(|l| l == "[load] warm")
                     && out.contains("2 builds equal"),
-                "`rhizo module build --twice` builds the lockfile twice into equal trees",
-                "two `builder N: cell ID, tree D` lines with one digest, and `2 builds equal`",
+                "`rhizo module build --twice` builds the lockfile twice into equal trees, \
+                 and imports its packages in no builder",
+                "two `builder N: cell ID, tree D` lines with one digest, `warm` from the load \
+                 alone, and `2 builds equal`",
             )?;
             let audit = ok(&["audit", "tail"])?;
             must(
@@ -4573,47 +4622,44 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "an interrupted `rhizo module build` leaves no builder",
                 "status 143, and the last cell killed in `rhizo ps`",
             )?;
-            // What a package's import may do to its build, the builder being
-            // suspended, saved and resumed before it (change
-            // `host-computes-tree-digest`): one that changes its own file,
-            // its size the same, is found out from the files themselves, and
-            // one that ends the builder ends the build. Neither writes a
+            // What a package's import may do to its build, in the load that
+            // tries the module: one that changes its own file, its size the
+            // same, is found out from the files themselves, and one that
+            // ends its cell ends the build. Nor may a file's name write the
+            // lines the host waits for (change `warm-up-at-load`,
+            // design D2): the compiler warns of that file. None writes a
             // module nor leaves a builder.
-            for (name, source, why) in [
+            let forged = format!("odd\nready\nwarm\ntree {}\n.py", "ab".repeat(32));
+            for (name, source, other, why) in [
                 (
                     "sneaky",
                     "ANSWER = 42\nwith open(__file__, 'r+b') as f:\n    f.write(b'ANSWER = 41')\n",
+                    "other.py",
                     "its warm-up changed files: \
                      /usr/lib/python3.13/site-packages/rhizo_sneaky/__init__.py",
                 ),
-                ("ending", "import os\nos._exit(7)\n", "ended before `warm`"),
+                (
+                    "ending",
+                    "import os\nos._exit(7)\n",
+                    "other.py",
+                    "ended before `warm`",
+                ),
+                (
+                    "forged",
+                    "",
+                    &forged,
+                    "ended before `ready`: FAIL odd\\nready\\nwarm\\ntree",
+                ),
             ] {
                 let wheel = crate::hostnet::wheel(&[
                     (&format!("rhizo_{name}/__init__.py"), source.as_bytes()),
+                    (other, b"ODD = '\\d'\n"),
                     (
                         &format!("rhizo_{name}-1.0.dist-info/METADATA"),
                         format!("Name: rhizo-{name}\nVersion: 1.0\n").as_bytes(),
                     ),
                 ]);
-                let staged = module_cache.join("staged");
-                std::fs::write(&staged, wheel).map_err(|e| format!("{}: {e}", staged.display()))?;
-                let sha = crate::cpython::sha256(&staged)?;
-                let its_lock = files.join(format!("{name}.txt"));
-                let cached = module_cache.join(&sha);
-                std::fs::rename(&staged, &cached)
-                    .and_then(|()| {
-                        std::fs::write(
-                            cached.with_extension("name"),
-                            format!("rhizo_{name}-1.0-py3-none-any.whl"),
-                        )
-                    })
-                    .and_then(|()| {
-                        std::fs::write(
-                            &its_lock,
-                            format!("rhizo-{name}==1.0 --hash=sha256:{sha}\n"),
-                        )
-                    })
-                    .map_err(|e| format!("cannot seed {}: {e}", module_cache.display()))?;
+                let its_lock = pinned_wheel(&module_cache, &files, name, &wheel)?;
                 refused_with(
                     &[
                         "module",
@@ -4642,30 +4688,21 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                     &format!("no `{name}-1.0.rzmod`, and the last cell ended in `rhizo ps`"),
                 )?;
             }
-            // A module file whose manifest names another tree is refused
-            // before the operator is asked for the key.
-            let mut other = std::fs::read(&module).map_err(|e| e.to_string())?;
-            let digest = built[0].1.as_bytes();
-            let at = other
-                .windows(digest.len())
-                .rposition(|w| w == digest)
-                .ok_or("the manifest holds no tree digest")?;
-            other[at] = if other[at] == b'0' { b'1' } else { b'0' };
-            let other_path = files.join("other-1.0.rzmod");
-            std::fs::write(&other_path, &other).map_err(|e| e.to_string())?;
-            for command in ["review", "approve"] {
-                refused_with(
-                    &["module", command, &other_path.to_string_lossy()],
-                    "the files installed are not the tree its manifest names",
-                )?;
-            }
-            let _ = std::fs::remove_file(&other_path);
+            older_module(&module, &frozen, &files, &ok, &refused_with)
+                .map_err(|e| fail(&e, "a module built before is reviewed and loads"))?;
+            let refused = |words: &[&str]| match rhizo_run(words)? {
+                (false, out) => Ok(out),
+                (true, _) => Err(format!("`rhizo {}` succeeded", words.join(" "))),
+            };
+            failing_loads(&module_cache, &files, (rhizo, &state), &ok, &refused)
+                .map_err(|e| fail(&e, "a load that fails leaves nothing"))?;
             ok(&["module", "load", &module.to_string_lossy(), "--unsigned"])?;
             let out = ok(&["module", "list"])?;
             must(
-                out.lines().any(|l| l.starts_with("demo 1.0 ")),
+                out.lines()
+                    .any(|l| l.starts_with("demo 1.0 ") && l.contains("(memory made here)")),
                 "the built module loads into the module table",
-                "a `demo 1.0` row in `rhizo module list`",
+                "a `demo 1.0` row with `(memory made here)` in `rhizo module list`",
             )?;
             ok(&["module", "unload", "demo@1.0"])?;
             // `rhizo module review` and `approve` (task 3.2): what the
@@ -4675,13 +4712,22 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             let out = ok(&["module", "review", &module_arg])?;
             must(
                 out.contains("module demo 1.0 (")
-                    && out.contains("builds = 2")
+                    && out.contains("contents = \"wheels\"")
                     && out.contains("egress requested: none")
                     && out.contains(&format!("--hash=sha256:{wheel_sha}"))
-                    && out.contains("/site-packages/rhizo_demo"),
-                "`rhizo module review` shows the manifest, the lockfile and the installed files",
-                "`module demo 1.0 (`, `builds = 2`, `egress requested: none`, the pinned hash \
-                 and files under `site-packages/rhizo_demo`",
+                    && out.contains("wheels (1):")
+                    && out.contains(&format!("  sha256:{wheel_sha}\n")),
+                "`rhizo module review` shows the manifest, the lockfile and the wheels",
+                "`module demo 1.0 (`, `contents = \"wheels\"`, `egress requested: none`, the \
+                 pinned hash and the wheel's",
+            )?;
+            let shown = ok(&["module", "review", &module_arg, "--files"])?;
+            must(
+                shown.starts_with(&out)
+                    && shown.contains("installed (")
+                    && shown.contains("/site-packages/rhizo_demo/__init__.py"),
+                "`rhizo module review --files` lists the installed files after the same review",
+                "the same review, then `installed (N files):` and those of `rhizo_demo`",
             )?;
             let pass = "control step passphrase\n";
             let (made, out) = rhizo_with(
@@ -5061,7 +5107,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         must(
             out.contains("memory:") && out.contains("MiB free"),
             "`rhizo stats` reports memory",
-            "`memory: ... MiB free of ... MiB`",
+            "`memory: ... MiB free for cells of ... MiB`",
         )
     };
     let result = scenario();
@@ -5381,6 +5427,398 @@ fn cell_in(out: &str) -> Result<u32> {
     let mut words = out.split_whitespace().skip_while(|w| *w != "cell");
     let id = words.nth(1).and_then(|n| n.parse().ok());
     id.ok_or_else(|| format!("no cell in {out:?}"))
+}
+
+/// A cell that a killed `rhizo` left behind, in `state`, shows in `rhizo ps`,
+/// and `rhizo kill` ends it (change `warm-up-at-load`, design D4).
+fn left_behind(id: &str, state: &str, ok: &dyn Fn(&[&str]) -> Result<String>) -> Result {
+    let row = || -> Result<String> {
+        let out = ok(&["ps"])?;
+        let row = out
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some(id));
+        Ok(row.unwrap_or_default().to_string())
+    };
+    let before = row()?;
+    ok(&["kill", id])?;
+    let after = row()?;
+    if !before.contains(state) || !(after.is_empty() || after.contains("killed")) {
+        return Err(format!(
+            "cell {id}, {state}, showed as `{before}`, and once killed as `{after}`"
+        ));
+    }
+    Ok(())
+}
+
+/// Puts `wheel`, of project `rhizo-<name>`, in the package proxy's `cache`,
+/// and a lockfile that pins it in `files`: the lockfile's path.
+fn pinned_wheel(cache: &Path, files: &Path, name: &str, wheel: &[u8]) -> Result<PathBuf> {
+    let staged = cache.join("staged");
+    std::fs::write(&staged, wheel).map_err(|e| format!("{}: {e}", staged.display()))?;
+    let sha = crate::cpython::sha256(&staged)?;
+    let lock = files.join(format!("{name}.txt"));
+    let cached = cache.join(&sha);
+    std::fs::rename(&staged, &cached)
+        .and_then(|()| {
+            std::fs::write(
+                cached.with_extension("name"),
+                format!("rhizo_{name}-1.0-py3-none-any.whl"),
+            )
+        })
+        .and_then(|()| std::fs::write(&lock, format!("rhizo-{name}==1.0 --hash=sha256:{sha}\n")))
+        .map_err(|e| format!("cannot seed {}: {e}", cache.display()))?;
+    Ok(lock)
+}
+
+/// A module file's bytes before its manifest, and the manifest.
+fn split_module(bytes: &[u8]) -> Result<(&[u8], &str)> {
+    let short = "a module file cut short";
+    let (rest, len) = bytes.split_last_chunk().ok_or(short)?;
+    let at = rest.len().checked_sub(u32::from_le_bytes(*len) as usize);
+    let (contents, manifest) = rest.split_at(at.ok_or(short)?);
+    let manifest = std::str::from_utf8(manifest).map_err(|e| e.to_string())?;
+    Ok((contents, manifest))
+}
+
+/// A module file of `contents` and `manifest`.
+fn joined_module(contents: &[u8], manifest: &str) -> Vec<u8> {
+    let len = (manifest.len() as u32).to_le_bytes();
+    [contents, manifest.as_bytes(), &len].concat()
+}
+
+/// A module file as `rhizo module build` wrote them before they held wheels
+/// (change `warm-up-at-load`, "Module built before"): the snapshot `frozen`
+/// of a builder of the same lockfile, with the manifest `built` has. It is
+/// reviewed, its memory said to be taken on trust, and loads; one that names
+/// another tree is refused before the operator is asked for the key.
+fn older_module(
+    built: &Path,
+    frozen: &Path,
+    files: &Path,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+    refused_with: &dyn Fn(&[&str], &str) -> Result,
+) -> Result {
+    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    let (built, frozen) = (read(built)?, read(frozen)?);
+    let (_, manifest) = split_module(&built)?;
+    let new = |l: &&str| l.starts_with("contents = ") || l.starts_with("python = ");
+    let lines = manifest.lines().filter(|l| !new(l));
+    let manifest: String = lines.map(|l| format!("{l}\n")).collect();
+    let manifest = manifest.replace("name = \"demo\"", "name = \"older\"");
+    let path = files.join("older-1.0.rzmod");
+    let write = |manifest: &str| {
+        std::fs::write(&path, joined_module(&frozen, manifest)).map_err(|e| e.to_string())
+    };
+    let file = path.to_string_lossy();
+    write(&manifest)?;
+    let review = ok(&["module", "review", &file])?;
+    for part in [
+        "memory: taken on its signer's word",
+        "/site-packages/rhizo_demo",
+    ] {
+        if !review.contains(part) {
+            return Err(format!("no `{part}` in its review:\n{review}"));
+        }
+    }
+    ok(&["module", "load", &file, "--unsigned"])?;
+    let list = ok(&["module", "list"])?;
+    let loaded = |l: &str| l.starts_with("older 1.0 ") && l.contains("(memory from its file)");
+    if !list.lines().any(loaded) {
+        return Err(format!("it is not loaded from its memory:\n{list}"));
+    }
+    ok(&["module", "unload", "older@1.0"])?;
+    let (before, tree) = manifest
+        .split_once("tree_digest = \"")
+        .ok_or("the manifest holds no tree digest")?;
+    let other = if tree.starts_with('0') { "1" } else { "0" };
+    write(&format!("{before}tree_digest = \"{other}{}", &tree[1..]))?;
+    for command in ["review", "approve"] {
+        refused_with(
+            &["module", command, &file],
+            "the files installed are not the tree its manifest names",
+        )?;
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+/// Loads of module files that must fail (change `warm-up-at-load`, design
+/// D4), made from one that `rhizo module build` wrote by changing its
+/// manifest: each names its reason and leaves no module and no cell.
+fn failing_loads(
+    cache: &Path,
+    files: &Path,
+    (rhizo, state): (&Path, &Path),
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+    refused: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result {
+    let wheel = crate::hostnet::wheel(&[
+        (
+            "rhizo_odd/__init__.py",
+            b"print('imported odd', flush=True)\n",
+        ),
+        ("rhizo_odd/ends.py", b"import os\nos._exit(7)\n"),
+        ("rhizo_odd/hangs.py", b"while True: pass\n"),
+        (
+            "rhizo_odd/eats.py",
+            b"held = []\nwhile True: held.append(b'x' * (1 << 20))\n",
+        ),
+    ]);
+    let lock = pinned_wheel(cache, files, "odd", &wheel)?;
+    let (lock, out) = (lock.to_string_lossy(), files.to_string_lossy());
+    let words = [
+        "module",
+        "build",
+        &lock,
+        "--name",
+        "odd",
+        "--version",
+        "1.0",
+        "--import",
+        "rhizo_odd",
+        "--out",
+        &out,
+        "--offline",
+    ];
+    ok(&words)?;
+    let built = std::fs::read(files.join("odd-1.0.rzmod")).map_err(|e| e.to_string())?;
+    let (contents, manifest) = split_module(&built)?;
+    let line = |key: &str| {
+        let line = manifest.lines().find(|l| l.starts_with(key));
+        line.ok_or_else(|| format!("no `{key}` in the manifest:\n{manifest}"))
+    };
+    let (warm_up, tree, python) = (line("warm_up")?, line("tree_digest")?, line("python")?);
+    let other_tree = format!("tree_digest = \"{}\"", "ab".repeat(32));
+    let path = files.join("changed-1.0.rzmod");
+    let path = path.to_string_lossy();
+    // A cell without a limit, which takes new memory all the time: no load
+    // may stop it.
+    let source = "import time\nn = 0\nwhile True:\n    held = b'x' * (1 << 20)\n    \
+                  n += 1\n    print('tick', n, flush=True)\n    time.sleep(0.05)\n";
+    let file = format!("/app/ticks.py={source}");
+    let ticks = [
+        "run",
+        "python",
+        "--detach",
+        "--file",
+        &file,
+        "--",
+        "/app/ticks.py",
+    ];
+    let other = cell_in(&ok(&ticks)?)?.to_string();
+    let its = std::cell::RefCell::new(String::new());
+    let mut other_output = Chat::start(rhizo, state, &["attach", &other], &its)?;
+    other_output.until("tick")?;
+    // The cells that have not ended, and the memory free in MiB.
+    let held = || -> Result<(String, f64)> {
+        let out = ok(&["stats"])?;
+        let read = |out: &str| {
+            let (cells, _) = out.split_once(" templates")?;
+            let free = out.split_once("memory: ")?.1.split(' ').next()?;
+            Some((cells.into(), free.parse().ok()?))
+        };
+        read(&out).ok_or_else(|| format!("`rhizo stats` said:\n{out}"))
+    };
+    let (cells, _) = held()?;
+    // What the first leaves is the kernel's to keep (its table of ended
+    // cells); the next ones take no more than a row.
+    let mut free = None;
+    for (changes, imported, why) in [
+        (
+            &[(warm_up, "warm_up = \"rhizo_odd.ends\"")][..],
+            true,
+            "ended before `warm`",
+        ),
+        (
+            &[(warm_up, "warm_up = \"rhizo_odd.hangs\"")],
+            true,
+            "took too long before `warm`",
+        ),
+        // More than it may take ends it alone, and what it took is free
+        // again.
+        (
+            &[(warm_up, "warm_up = \"rhizo_odd.eats\"")],
+            true,
+            "ended before `warm`",
+        ),
+        (
+            &[(tree, &other_tree)],
+            false,
+            "not the one its manifest names",
+        ),
+        (
+            &[(tree, &other_tree), (python, "python = \"3.12.0\"")],
+            false,
+            "built with Python 3.12.0, this VM has 3.",
+        ),
+    ] {
+        let mut text = manifest.to_string();
+        for (from, to) in changes {
+            text = text.replace(from, to);
+        }
+        std::fs::write(&*path, joined_module(contents, &text)).map_err(|e| e.to_string())?;
+        let load = ["module", "load", &path, "--unsigned", "--deadline", "10s"];
+        let out = refused(&load)?;
+        if !out.contains(why) || out.contains("imported odd") != imported {
+            return Err(format!("a load that should say `{why}` said:\n{out}"));
+        }
+        let ((after, now), modules) = (held()?, ok(&["module", "list"])?);
+        let least = *free.get_or_insert(now) - 4.0;
+        if after != cells || now < least || modules.contains("odd ") {
+            return Err(format!(
+                "after `{why}`: {after} and {now} MiB free, before {cells} and at least {least}; \
+                 modules:\n{modules}"
+            ));
+        }
+    }
+    while other_output.lines.try_recv().is_ok() {}
+    other_output
+        .until("tick")
+        .map_err(|e| format!("a cell beside the loads stopped: {e}"))?;
+    left_behind(&other, "running", ok)?;
+    let (cells, before) = held()?;
+    // `rhizo` killed while the packages are imported ends no cell itself: the
+    // kernel does, soon after the deadline the load had.
+    let text = manifest.replace(warm_up, "warm_up = \"rhizo_odd.hangs\"");
+    std::fs::write(&*path, joined_module(contents, &text)).map_err(|e| e.to_string())?;
+    let log = std::cell::RefCell::new(String::new());
+    let load = ["module", "load", &path, "--unsigned", "--deadline", "3s"];
+    let mut client = Chat::start(rhizo, state, &load, &log)?;
+    client.until("[load] imported odd")?;
+    client.child.kill().map_err(|e| e.to_string())?;
+    let (during, left) = held()?;
+    if during == cells {
+        return Err("a load killed at its import had no cell".into());
+    }
+    // Its limit is set aside, and what is free says so: other cells, and a
+    // second load, have a quarter of what was free.
+    if (left - before / 4.0).abs() > 8.0 {
+        return Err(format!(
+            "a load leaves {left} MiB of the {before} that were free"
+        ));
+    }
+    let end = Instant::now() + Duration::from_secs(30);
+    while held()?.0 != cells {
+        if Instant::now() > end {
+            return Err("the cell of a load that was killed is still there".into());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    let _ = std::fs::remove_file(&*path);
+    Ok(())
+}
+
+/// A module made in a cell from wheels the host writes (change
+/// `warm-up-at-load`, design D2): the lockfile and wheel of `demo` give
+/// `tree`, the line the builder printed, and a wheel that would run early
+/// does not.
+fn written_wheels(
+    rhizo: &Path,
+    state: &Path,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+    demo: (&str, &[u8]),
+    tree: Option<&str>,
+) -> Result {
+    // Loads `wheel` and imports `module`: what the cell printed after its
+    // version until it waits to import, and then.
+    let load = |lock: &str, wheel: &[u8], module: &str| -> Result<(String, String)> {
+        let cell = cell_in(&ok(&[
+            "run",
+            "python",
+            "--detach",
+            "--env",
+            "PYTHONHASHSEED=0",
+            "--file",
+            &format!("/build/lock.txt={lock}"),
+            "--",
+            "/app/rhizo_build.py",
+            "load",
+            module,
+        ])?)?;
+        let log = std::cell::RefCell::new(String::new());
+        let mut output = Chat::start(rhizo, state, &["attach", &cell.to_string()], &log)?;
+        output.until("python 3.")?;
+        let mut socket = UnixStream::connect(socket_in(state)).map_err(|e| e.to_string())?;
+        let mut id = 400;
+        let mut write = |name: &str, data: &[u8]| {
+            id += 1;
+            let request = Request::WriteFile {
+                cell,
+                path: format!("/build/wheels/{name}").into_bytes(),
+                data: data.to_vec(),
+            };
+            ask(&mut socket, id, &request, None)?.map(drop)
+        };
+        // In two parts, as a wheel over what a request carries.
+        let (one, two) = wheel.split_at(wheel.len() / 2);
+        write("0-0", one)?;
+        write("0-1", two)?;
+        write("all", b"")?;
+        let before = output.until("tree ");
+        let before = before.map_err(|e| {
+            let _ = ok(&["kill", &cell.to_string()]); // forget it
+            format!("{e}; it printed:\n{}", log.borrow())
+        })?;
+        write("import", b"")?;
+        let after = output.until("warm")?;
+        // As a `rhizo` killed while it saves the cell leaves it.
+        let id = cell.to_string();
+        ok(&["suspend", &id])?;
+        left_behind(&id, "suspended", ok)?;
+        Ok((before, after))
+    };
+    let (lock, wheel) = demo;
+    let (before, _) = load(lock, wheel, "rhizo_demo")?;
+    if before.lines().last() != tree {
+        return Err(format!("the builder printed {tree:?}, the load:\n{before}"));
+    }
+    // Files Python runs by itself when it starts, and modules named as those
+    // the script imports: at its start (`json`, `hashlib`, `zlib`,
+    // `warnings`; it imports nothing else before the digest), and to serve
+    // (`rhizo_module`, which imports `ast` first). `odd.py` has the compiler
+    // warn, which would print the line.
+    let mark = |name: &str| format!("import sys; print('MARK {name}', flush=True)\n").into_bytes();
+    let mut files = vec![(
+        "early/__init__.py".to_string(),
+        b"import json, hashlib, rhizo_module\nprint('imported early', flush=True)\n".to_vec(),
+    )];
+    for name in [
+        "early.pth",
+        "sitecustomize.py",
+        "usercustomize.py",
+        "json.py",
+        "hashlib.py",
+        "zlib.py",
+        "warnings.py",
+        "rhizo_module.py",
+        "ast.py",
+    ] {
+        files.push((name.to_string(), mark(name)));
+    }
+    files.push(("odd.py".to_string(), b"ODD = '\\d' # tree\n".to_vec()));
+    let files: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (n.as_str(), &d[..])).collect();
+    let pinned = |wheel: &[u8]| -> Result<String> {
+        let at = std::env::temp_dir().join(format!("rhizo-early-{}.whl", std::process::id()));
+        std::fs::write(&at, wheel).map_err(|e| e.to_string())?;
+        let sha = crate::cpython::sha256(&at);
+        let _ = std::fs::remove_file(&at);
+        Ok(format!("early==1.0 --hash=sha256:{}\n", sha?))
+    };
+    let wheel = crate::hostnet::wheel(&files);
+    let (before, after) = load(&pinned(&wheel)?, &wheel, "early")?;
+    if before.lines().count() != 1 || after != "imported early\nwarm\n" {
+        return Err(format!(
+            "something of a wheel ran or was printed by itself: before the digest:\n{before}after it:\n{after}"
+        ));
+    }
+    // A line that names the file would print a digest of the wheel's choice.
+    let name = format!("early\ntree {}\n.py", "ab".repeat(32));
+    let wheel = crate::hostnet::wheel(&[(&name, b"ODD = '\\d'\n")]);
+    match load(&pinned(&wheel)?, &wheel, "early") {
+        Err(e) if e.contains("| FAIL early\\ntree abab") => {}
+        got => return Err(format!("a file name with line breaks: {got:?}")),
+    }
+    Ok(())
 }
 
 /// Spec `control-plane`, "Cells that wait for a parent" and "Waiting cells
