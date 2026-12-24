@@ -63,7 +63,8 @@ pub(super) fn change<R>(live: &mut Live, op: impl FnMut(&mut Live) -> Result<R>)
 /// with `handles` ([`Host::holds_handles`]): their tables and `/run/rhizo`,
 /// and their records, which the heap takes meanwhile. Let go of when
 /// dropped; `None` without the memory.
-#[inline]
+#[cold]
+#[inline(never)]
 pub(super) fn hold_for_copies(fs: &Fs, handles: bool, n: usize) -> Option<Aside> {
     match handles || fs.has_sockets() {
         false => Some(Aside::NONE),

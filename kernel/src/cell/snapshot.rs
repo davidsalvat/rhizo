@@ -807,19 +807,22 @@ impl Host {
         if limited && !self.admits_copies(id, 1) {
             return None;
         }
-        let handles = any_handles() && self.holds_handles(id);
-        let (cell, fs, wx) = &self.templates[index];
-        if !may_copy(cell) {
+        if !may_copy(&self.templates[index].0) {
             return None;
         }
-        // Before the copies below: a cell held across a way out is copied
+        // One check for a copy the kernel changes nothing in, as most.
+        let changes = any_handles() || self.templates[index].1.has_sockets();
+        // Before the clones below: a cell held across a way out is copied
         // twice more on its way to `child_of`.
-        let aside = hold_for_copies(fs, handles, 1)?;
-        let (cell, fs, wx) = (cell.clone(), fs.clone(), wx.clone());
-        let ends: Vec<u32> = match any_handles() {
-            true => fs.sockets().collect(),
-            false => Vec::new(),
+        let (ends, aside) = match changes {
+            true => {
+                let handles = any_handles() && self.holds_handles(id);
+                let fs = &self.templates[index].1;
+                (fs.sockets().collect(), hold_for_copies(fs, handles, 1)?)
+            }
+            false => (Vec::new(), Aside::NONE),
         };
+        let (cell, fs, wx) = self.templates[index].clone();
         let mut child = self.child_of(cell, fs, wx, capture, echo)?;
         child.expire_timers();
         let mut copies = [child];
@@ -830,7 +833,7 @@ impl Host {
         if limited {
             self.copies_entered(id);
         }
-        if any_handles() {
+        if changes && any_handles() {
             self.copy_handles(id, &ends, &mut copies);
         }
         drop(aside);
