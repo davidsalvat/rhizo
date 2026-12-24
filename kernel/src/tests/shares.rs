@@ -284,9 +284,7 @@ fn cpu_cap_holds_a_gang() {
 /// takes the cell to when it files it; the quota misses only taking and
 /// filing, a fixed work per slice. With two threads it must still count more
 /// than it misses; with many, whose looks weigh most, nine tenths: on one
-/// CPU only, as on several the host may wait seconds for the cell's lock. A
-/// host that stops the machine in between moves single tries: the best of a
-/// few.
+/// CPU only, as on several the host may wait seconds for the cell's lock.
 fn timers_no_thread_runs_for_are_charged() {
     let all = [(&b"1"[..], 5), (b"200", 9)];
     let here = if crate::smp::count() == 1 { 2 } else { 1 };
@@ -308,16 +306,13 @@ fn timers_no_thread_runs_for_are_charged() {
             let charged = host.charged_ns(root).expect("shared by weight");
             (cpu_of(host, &[storm]), charged)
         };
-        let counted = (0..5).any(|_| {
-            let before = counts(&mut host);
-            host.run_until(now_ns() + 200_000_000, |_| false);
-            let after = counts(&mut host);
-            let (used, charged) = (after.0 - before.0, after.1 - before.1);
-            let line = alloc::format!("({used} of {charged} ns) ");
-            crate::arch::console::BootConsole.write_bytes(line.as_bytes());
-            charged > 0 && used >= charged / 10 * tenths
-        });
-        assert!(counted, "less than {tenths} tenths counted");
+        let before = counts(&mut host);
+        host.run_until(now_ns() + 1_000_000_000, |_| false);
+        let after = counts(&mut host);
+        let (used, charged) = (after.0 - before.0, after.1 - before.1);
+        assert!(charged > 0, "it ran");
+        let least = charged / 10 * tenths;
+        assert!(used >= least, "{used} ns of {charged} ns counted");
         for id in [storm, root] {
             assert!(host.kill(id));
         }
