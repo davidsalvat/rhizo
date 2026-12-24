@@ -11,24 +11,32 @@
 //! cache in RAM the first: [`check`] refuses one that does.
 
 use super::gguf::Model;
-use super::{Engine, Owner, http};
+use super::{Answer, Call, Engine, Owner, Turn, http, locked};
 use rhizo_accel::Fingerprint;
-use rhizo_accel::frame::{Failure, Params};
-use serde_json::json;
+use rhizo_accel::frame::{Failure, Params, Request};
+use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 /// A `llama-server` serving [`Model`].
 #[derive(Debug)]
 pub struct Llama {
-    /// `host:port` of the server.
-    address: String,
+    /// Held by the one call in flight.
+    server: Arc<Mutex<Server>>,
     model: Model,
     sessions: HashMap<u32, (Owner, Vec<u32>)>,
-    slots: Vec<Slot>,
-    /// The server is the one [`check`] saw, as far as its answers tell.
-    checked: bool,
     next: u32,
     prefilled: u64,
+}
+
+/// What a call needs of the server.
+#[derive(Debug)]
+struct Server {
+    /// Its `host:port`.
+    address: String,
+    slots: Vec<Slot>,
+    /// It is the one [`check`] saw, as far as its answers tell.
+    checked: bool,
 }
 
 /// A slot of the server.
@@ -67,11 +75,13 @@ impl Llama {
         let address = http::address(url)?;
         let slots = check(&address)?;
         Ok(Self {
-            address,
+            server: Arc::new(Mutex::new(Server {
+                address,
+                slots: vec![Slot::default(); slots],
+                checked: true,
+            })),
             model,
             sessions: HashMap::new(),
-            slots: vec![Slot::default(); slots],
-            checked: true,
             next: 1,
             prefilled: 0,
         })
@@ -81,6 +91,44 @@ impl Llama {
     #[cfg(test)]
     pub fn prefilled(&self) -> u64 {
         self.prefilled
+    }
+}
+
+impl Server {
+    /// Its answer to a turn of `owner`, whose whole context is `context`.
+    fn turn(&mut self, owner: Owner, mut context: Vec<u32>, params: Params) -> Answer {
+        if !self.checked {
+            let slots = check(&self.address).map_err(|e| {
+                eprintln!("broker: {e}");
+                http::Error::NoAnswer
+            })?;
+            self.slots = vec![Slot::default(); slots];
+        }
+        let i = pick(&self.slots, owner, &context);
+        let used = self.slots.iter().map(|s| s.used).max().unwrap_or(0) + 1;
+        let held = std::mem::take(&mut self.slots[i]);
+        let keeps = match held.owner == Some(owner) {
+            true => shared(&held, &context),
+            false => 0,
+        };
+        let reply = post(&self.address, i, &context, params, keeps > 0);
+        // One that refuses the request is still the one checked.
+        self.checked = matches!(reply, Err(http::Error::Status(400..=499)));
+        let reply = reply?;
+        let done = Completion::read(&reply).ok_or(http::Error::NoAnswer)?;
+        // Less than the slot lacked, or all with the slot's tokens whole
+        // before it, or drafts: another server may have taken the place of
+        // the one checked, with other options.
+        let (computed, all) = (done.prefilled, context.len() as u64);
+        let lost = keeps > 1 && keeps == held.tokens.len() && computed == all;
+        self.checked = computed >= all - keeps as u64 && !lost && !done.drafts;
+        context.extend_from_slice(&done.tokens);
+        self.slots[i] = Slot {
+            owner: Some(owner),
+            tokens: context,
+            used,
+        };
+        Ok(reply)
     }
 }
 
@@ -115,7 +163,8 @@ fn check(address: &str) -> Result<usize, String> {
         (0, &both),
     ];
     for (slot, prompt) in &tried[..if slots > 1 { 5 } else { 4 }] {
-        let done = complete(address, *slot, prompt, probe, true).map_err(no)?;
+        let reply = post(address, *slot, prompt, probe, true).map_err(no)?;
+        let done = Completion::read(&reply).ok_or_else(|| no(http::Error::NoAnswer))?;
         if done.drafts {
             return Err(format!(
                 "http://{address}: this llama-server drafts tokens, perhaps from what other \
@@ -142,15 +191,26 @@ struct Completion {
     time_us: u64,
 }
 
+impl Completion {
+    /// What `reply` says, if it is one of a llama-server.
+    fn read(reply: &Value) -> Option<Self> {
+        let timings = &reply["timings"];
+        let ms = timings["prompt_ms"].as_f64().unwrap_or(0.0)
+            + timings["predicted_ms"].as_f64().unwrap_or(0.0);
+        let id = |t: &Value| t.as_u64().and_then(|t| u32::try_from(t).ok());
+        let tokens = reply["tokens"].as_array()?.iter().map(id);
+        Some(Self {
+            tokens: tokens.collect::<Option<_>>()?,
+            prefilled: timings["prompt_n"].as_u64()?,
+            drafts: reply["generation_settings"]["speculative.types"] != "none",
+            time_us: (ms * 1000.0) as u64,
+        })
+    }
+}
+
 /// Has the server at `address` go on from `prompt` in slot `slot`, from
 /// what that holds if `cached`.
-fn complete(
-    address: &str,
-    slot: usize,
-    prompt: &[u32],
-    params: Params,
-    cached: bool,
-) -> Result<Completion, http::Error> {
+fn post(address: &str, slot: usize, prompt: &[u32], params: Params, cached: bool) -> Answer {
     let body = json!({
         "prompt": prompt,
         "n_predict": params.max,
@@ -161,23 +221,7 @@ fn complete(
         "n_cache_reuse": 0,
         "return_tokens": true,
     });
-    let reply = http::post(address, "/completion", None, &body)?;
-    let timings = &reply["timings"];
-    let ms = timings["prompt_ms"].as_f64().unwrap_or(0.0)
-        + timings["predicted_ms"].as_f64().unwrap_or(0.0);
-    let tokens = reply["tokens"].as_array().and_then(|tokens| {
-        let id = |t: &serde_json::Value| t.as_u64().and_then(|t| u32::try_from(t).ok());
-        tokens.iter().map(id).collect()
-    });
-    tokens
-        .zip(timings["prompt_n"].as_u64())
-        .map(|(tokens, prefilled)| Completion {
-            tokens,
-            prefilled,
-            drafts: reply["generation_settings"]["speculative.types"] != "none",
-            time_us: (ms * 1000.0) as u64,
-        })
-        .ok_or(http::Error::NoAnswer)
+    http::post(address, "/completion", None, &body)
 }
 
 impl Engine for Llama {
@@ -202,55 +246,46 @@ impl Engine for Llama {
         Ok(0)
     }
 
-    fn generate(
-        &mut self,
-        session: u32,
-        tokens: &[u32],
-        params: Params,
-    ) -> Result<(Vec<u32>, u64), Failure> {
-        let session = self.sessions.get_mut(&session).ok_or(Failure::NoSession)?;
-        let (owner, mut context) = session.clone();
-        context.extend_from_slice(tokens);
+    fn generate(&mut self, session: u32, tokens: &[u32], params: Params) -> Result<Turn, Failure> {
+        let (owner, context) = self.sessions.get(&session).ok_or(Failure::NoSession)?;
+        let (owner, context) = (*owner, [context, tokens].concat());
         if context.is_empty() {
             return Err(Failure::Refused);
         }
-        if !self.checked {
-            let slots = check(&self.address).map_err(|e| {
-                eprintln!("broker: {e}");
-                Failure::DeviceLost
-            })?;
-            (self.slots, self.checked) = (vec![Slot::default(); slots], true);
-        }
-        let i = pick(&self.slots, owner, &context);
-        let used = self.slots.iter().map(|s| s.used).max().unwrap_or(0) + 1;
-        let held = std::mem::take(&mut self.slots[i]);
-        let keeps = match held.owner == Some(owner) {
-            true => shared(&held, &context),
-            false => 0,
-        };
-        let done =
-            complete(&self.address, i, &context, params, keeps > 0).map_err(|e| match e {
-                http::Error::Status(400..=499) => Failure::Refused,
-                _ => {
-                    self.checked = false;
-                    Failure::DeviceLost
-                }
-            })?;
-        // Less than the slot lacked, or all with the slot's tokens whole
-        // before it, or drafts: another server may have taken the place of
-        // the one checked, with other options.
-        let (computed, all) = (done.prefilled, context.len() as u64);
-        let lost = keeps > 1 && keeps == held.tokens.len() && computed == all;
-        self.checked = computed >= all - keeps as u64 && !lost && !done.drafts;
-        self.prefilled += done.prefilled;
+        let server = Arc::clone(&self.server);
+        Ok(Turn::Call(Box::new(move || {
+            locked(&server).turn(owner, context, params)
+        })))
+    }
+
+    /// The server's failure ends no session: their contexts are here.
+    fn answered(
+        &mut self,
+        session: u32,
+        tokens: &[u32],
+        _params: Params,
+        answer: Answer,
+        _time_us: u64,
+    ) -> Result<(Vec<u32>, u64), Failure> {
+        let reply = answer.map_err(|e| match e {
+            http::Error::Status(400..=499) => Failure::Refused,
+            _ => Failure::Unavailable,
+        })?;
+        let done = Completion::read(&reply).ok_or(Failure::Unavailable)?;
+        let (_, context) = self.sessions.get_mut(&session).ok_or(Failure::NoSession)?;
+        context.extend_from_slice(tokens);
         context.extend_from_slice(&done.tokens);
-        self.slots[i] = Slot {
-            owner: Some(owner),
-            tokens: context.clone(),
-            used,
-        };
-        session.1 = context;
+        self.prefilled += done.prefilled;
         Ok((done.tokens, done.time_us))
+    }
+
+    fn calls(&self, _session: u32, request: &Request) -> bool {
+        matches!(request, Request::Generate { .. })
+    }
+
+    /// One: its server is one device.
+    fn places(&self) -> usize {
+        1
     }
 
     fn close(&mut self, session: u32) -> Result<(), Failure> {
@@ -263,7 +298,7 @@ impl Engine for Llama {
     /// The copy's context is the source's tokens: the slot that holds
     /// their KV serves the copy's next request too, as a sequence copy
     /// would, computing only what follows.
-    fn fork(&mut self, session: u32) -> Result<(u32, u64), Failure> {
+    fn fork(&mut self, session: u32) -> Result<(u32, u64, Option<Call>), Failure> {
         let context = self
             .sessions
             .get(&session)
@@ -272,12 +307,12 @@ impl Engine for Llama {
         let id = self.next;
         self.next += 1;
         self.sessions.insert(id, context);
-        Ok((id, 0))
+        Ok((id, 0, None))
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -298,7 +333,7 @@ mod tests {
     };
     const PROMPT: [u32; 20] = [5; 20];
 
-    fn model() -> Model {
+    pub fn model() -> Model {
         Model {
             fingerprint: [0; 32],
             layout: rhizo_accel::Layout {
@@ -312,7 +347,7 @@ mod tests {
     }
 
     /// What a stand-in for `llama-server` holds and was asked for.
-    struct State {
+    pub struct State {
         /// It keeps every prompt in RAM.
         ram: bool,
         /// How it drafts tokens.
@@ -322,18 +357,18 @@ mod tests {
         /// The slot and `cache_prompt` of each completion.
         asked: Vec<(u64, bool)>,
         /// It answers completions with this status.
-        status: u16,
+        pub status: u16,
     }
 
-    struct Server {
-        url: String,
-        state: Arc<Mutex<State>>,
+    pub struct Server {
+        pub url: String,
+        pub state: Arc<Mutex<State>>,
     }
 
     impl Server {
         /// One with `slots` slots: it answers 9 to everything, and computes
         /// what its slot, or RAM, does not hold.
-        fn start(slots: usize) -> Self {
+        pub fn start(slots: usize) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let state = Arc::new(Mutex::new(State {
@@ -425,12 +460,20 @@ mod tests {
         (head, body)
     }
 
+    /// A turn of session `s`, its call made here.
+    fn generate(llama: &mut Llama, s: u32, tokens: &[u32]) -> Result<Vec<u32>, Failure> {
+        let Turn::Call(call) = llama.generate(s, tokens, ONE)? else {
+            panic!("no call");
+        };
+        Ok(llama.answered(s, tokens, ONE, call(), 0)?.0)
+    }
+
     /// A turn of `owner` with `prompt` in a session of its own: the tokens
     /// computed for it.
     fn turn(llama: &mut Llama, owner: Owner, prompt: &[u32]) -> Result<u64, Failure> {
         let s = llama.open(owner).unwrap();
         let before = llama.prefilled();
-        llama.generate(s, prompt, ONE)?;
+        generate(llama, s, prompt)?;
         Ok(llama.prefilled() - before)
     }
 
@@ -485,20 +528,20 @@ mod tests {
     /// is refused if the new server shares prompts, and served if not.
     #[test]
     fn accel_llama_checks_a_server_that_was_restarted() {
-        for (ram, next) in [(true, Err(Failure::DeviceLost)), (false, Ok(20))] {
+        for (ram, next) in [(true, Err(Failure::Unavailable)), (false, Ok(20))] {
             for fails in [true, false] {
                 let server = Server::start(2);
                 let mut llama = server.engine();
                 assert_eq!(turn(&mut llama, A, &PROMPT), Ok(20));
                 let s = llama.open(A).unwrap();
-                llama.generate(s, &PROMPT, ONE).unwrap();
+                generate(&mut llama, s, &PROMPT).unwrap();
                 server.restart(ram);
                 if fails {
                     server.state().status = 503;
-                    assert_eq!(llama.generate(s, &[6], ONE), Err(Failure::DeviceLost));
+                    assert_eq!(generate(&mut llama, s, &[6]), Err(Failure::Unavailable));
                     server.state().status = 200;
                 } else {
-                    llama.generate(s, &[6], ONE).unwrap();
+                    generate(&mut llama, s, &[6]).unwrap();
                 }
                 assert_eq!(turn(&mut llama, B, &PROMPT), next, "{ram} {fails}");
             }
@@ -512,15 +555,15 @@ mod tests {
         let server = Server::start(2);
         let mut llama = server.engine();
         let s = llama.open(A).unwrap();
-        llama.generate(s, &PROMPT, ONE).unwrap();
+        generate(&mut llama, s, &PROMPT).unwrap();
         server.restart(true);
         // What A sends next, sent by B before.
         let next = [&PROMPT[..], &[9, 6, 6, 6]].concat();
         assert_eq!(turn(&mut llama, B, &next), Ok(24));
         let before = llama.prefilled();
-        llama.generate(s, &[6, 6, 6], ONE).unwrap();
+        generate(&mut llama, s, &[6, 6, 6]).unwrap();
         assert_eq!(llama.prefilled() - before, 1, "from RAM");
-        assert_eq!(llama.generate(s, &[6], ONE), Err(Failure::DeviceLost));
+        assert_eq!(generate(&mut llama, s, &[6]), Err(Failure::Unavailable));
     }
 
     /// One that drafts tokens is found out by any of its answers.
@@ -531,7 +574,7 @@ mod tests {
         server.restart(false);
         server.state().draft = "none,ngram-mod";
         assert_eq!(turn(&mut llama, A, &PROMPT), Ok(20));
-        assert_eq!(turn(&mut llama, B, &PROMPT), Err(Failure::DeviceLost));
+        assert_eq!(turn(&mut llama, B, &PROMPT), Err(Failure::Unavailable));
     }
 
     /// A slot whose request failed may hold anybody's tokens: its next

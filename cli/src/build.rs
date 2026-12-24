@@ -7,8 +7,9 @@
 //! host from the saved files. Before it is written it is loaded once, and
 //! refused if its warm-up changes any file (change `warm-up-at-load`).
 
+use crate::chat;
 use crate::client::Client;
-use crate::module::{self, Contents, Manifest, ModuleFile, Toml, Value};
+use crate::module::{self, Contents, Manifest, ModuleFile, Table, Toml, Value};
 use crate::proxy::{Config, Lock, Pin, Proxy};
 use crate::review;
 use crate::screen;
@@ -74,8 +75,9 @@ fn save(client: &mut Client, cell: u32) -> Result<Vec<u8>, String> {
 }
 
 /// The manifest of a module built from `lock` (its bytes) into a tree of
-/// digest `tree`
-/// by the interpreter `python`.
+/// digest `tree` by the interpreter `python`. Its least limits are those
+/// `rhizo chat` gives its own module, so that an `add` that asks for none
+/// makes a cell that can answer.
 fn manifest(
     o: &Options,
     arch: &str,
@@ -103,6 +105,17 @@ fn manifest(
     if !o.imports.is_empty() {
         doc.top.insert("warm_up".into(), s(&o.imports.join(",")));
     }
+    doc.tables.insert(
+        "min_limits".into(),
+        Table::from([
+            ("memory".to_string(), Value::Int(chat::PYTHON_MEMORY)),
+            ("cpu".to_string(), s("unlimited")),
+            (
+                "sockets".to_string(),
+                Value::Int(chat::PYTHON_SOCKETS.into()),
+            ),
+        ]),
+    );
     Manifest::new(doc)
 }
 
@@ -238,13 +251,31 @@ pub fn install(
     })
 }
 
+/// Does `work`, which a cell does until the time it is given: `deadline` from
+/// now. An error once that passed names the option that gives more.
+pub fn in_time<T>(
+    deadline: Duration,
+    work: impl FnOnce(Instant) -> Result<T, String>,
+) -> Result<T, String> {
+    let end = Instant::now() + deadline;
+    work(end).map_err(|e| match end <= Instant::now() {
+        true => format!("not done in {deadline:?} (`--deadline` gives it more): {e}"),
+        false => e,
+    })
+}
+
 /// The files that `what` installs, listed for people: a cell of the running
-/// VM installs them and imports nothing. Refused unless their tree is `tree`.
-pub fn files(dir: &Dir, what: (&[u8], &[&[u8]]), tree: Option<&str>) -> Result<String, String> {
+/// VM installs them within `deadline` and imports nothing. Refused unless
+/// their tree is `tree`.
+pub fn files(
+    dir: &Dir,
+    what: (&[u8], &[&[u8]]),
+    tree: Option<&str>,
+    deadline: Duration,
+) -> Result<String, String> {
     let mut client = Client::connect(dir)?;
     let cells = Unfinished::new(dir);
-    let deadline = Instant::now() + crate::args::LOAD_TIME;
-    let cell = install(&mut client, &cells, what, &[], deadline)?;
+    let cell = in_time(deadline, |end| install(&mut client, &cells, what, &[], end))?;
     client.call(&Request::Suspend(cell.id))?;
     let arch = client.info.arch.clone();
     let mut files = review::snapshot_files(&save(&mut client, cell.id)?, &arch)?;
@@ -379,7 +410,8 @@ fn wheels(
 
 /// Loads what was built once, as `rhizo module load` will, and ends it:
 /// refused if it gives another tree than `tree`, or if its import changes
-/// files. The interpreter's version.
+/// files. Without packages to import none of their code runs, so nothing is
+/// saved again to compare. The interpreter's version.
 fn try_load(
     client: &mut Client,
     cells: &Unfinished,
@@ -398,13 +430,17 @@ fn try_load(
             return Err(format!("it gives tree {its}, the builder gave {tree}"));
         }
     }
-    let before = review::contents(&mut files)?;
+    let before = (!imports.is_empty())
+        .then(|| review::contents(&mut files))
+        .transpose()?;
     client.call(&Request::Resume(cell.id))?;
     import(client, &cell, deadline)?;
-    let mut files = review::snapshot_files(&save(client, cell.id)?, &arch)?;
-    let changed = review::changed(&before, &review::contents(&mut files)?);
-    if !changed.is_empty() {
-        return Err(format!("its warm-up changed files: {}", changed.join(", ")));
+    if let Some(before) = before {
+        let mut files = review::snapshot_files(&save(client, cell.id)?, &arch)?;
+        let changed = review::changed(&before, &review::contents(&mut files)?);
+        if !changed.is_empty() {
+            return Err(format!("its warm-up changed files: {}", changed.join(", ")));
+        }
     }
     cells.end(client, cell.id)?;
     Ok(cell.python)
@@ -526,6 +562,10 @@ mod tests {
             .unwrap()
             .manifest;
         assert_eq!(back, m);
+        assert!(
+            text.ends_with("\n[min_limits]\ncpu = \"unlimited\"\nmemory = 33554432\nsockets = 2\n"),
+            "{text}"
+        );
         for line in [
             "name = \"demo\"",
             "version = \"1.0\"",
@@ -764,6 +804,7 @@ mod tests {
             prefix: 32,
             lo: 3141,
             hi: 3141,
+            opens: false,
         };
         assert_eq!(
             listen_address(&rule, Vmm::QemuMicrovm),

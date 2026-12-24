@@ -242,11 +242,12 @@ fn benchmarks(console: &mut impl Console) {
     // time limit, which the runtimes reach (change `gate-aarch64-resume`).
     let (pipe, loopback, tcp_resume) = net();
     let egress = egress_check();
+    let opened = egress_opened();
     let budget = budget_check();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-net pipe_rtt_ns={pipe} loopback_rtt_ns={loopback} tcp_resume_ns={tcp_resume} \
-         egress_check_ns={egress} budget_check_ns={budget}"
+         egress_check_ns={egress} egress_opened_ns={opened} budget_check_ns={budget}"
     );
     let s = suspend_resume();
     let _ = writeln!(
@@ -320,9 +321,9 @@ fn benchmarks(console: &mut impl Console) {
     // Volumes (task 3.4b of `add-volumes`): before the runtimes, for the
     // AArch64 runner.
     let _ = match volumes() {
-        Some([poll, revoke]) => writeln!(
+        Some([poll, revoke, suspend]) => writeln!(
             rhizo_hal::ConsoleWriter(console),
-            "rhizo-volume poll_ns={poll} revoke_copies_ns={revoke}"
+            "rhizo-volume poll_ns={poll} revoke_copies_ns={revoke} suspend_copies_ns={suspend}"
         ),
         None => writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-volume no disk"),
     };

@@ -47,14 +47,21 @@ pub fn run(dir: &Dir, command: Module) -> Result<(), String> {
         } => unload(dir, &name, version.as_deref(), kill),
         Module::Resign { file, key } => resign(&paths, &file, key.as_deref(), now),
         Module::Build(options) => build::build(dir, &options),
-        Module::Review { file, files } => {
+        Module::Review {
+            file,
+            files,
+            deadline,
+        } => {
             let at = |e: String| format!("{}: {e}", file.display());
             let bytes = std::fs::read(&file).map_err(|e| at(e.to_string()))?;
             print!("{}", crate::review::review(&file, &bytes)?);
             let module = ModuleFile::parse(&bytes).map_err(at)?;
             if let (true, Contents::Wheels { lock, wheels }) = (files, &module.contents) {
                 let tree = module.manifest.doc.str("tree_digest");
-                print!("{}", build::files(dir, (lock, wheels), tree).map_err(at)?);
+                print!(
+                    "{}",
+                    build::files(dir, (lock, wheels), tree, deadline).map_err(at)?
+                );
             }
             Ok(())
         }
@@ -236,7 +243,10 @@ fn load(
     let template = match &a.contents {
         Contents::Snapshot(snapshot) => load_snapshot(&mut client, &cells, snapshot),
         Contents::Wheels { lock, wheels } => {
-            load_wheels(&mut client, &cells, (lock, wheels), &a.manifest, deadline)
+            let what: (&[u8], &[&[u8]]) = (lock, wheels);
+            build::in_time(deadline, |end| {
+                load_wheels(&mut client, &cells, what, &a.manifest, end)
+            })
         }
     }
     .map_err(at)?;
@@ -282,9 +292,8 @@ fn load_wheels(
     cells: &Unfinished,
     what: (&[u8], &[&[u8]]),
     m: &Manifest,
-    deadline: Duration,
+    deadline: Instant,
 ) -> Result<u32, String> {
-    let deadline = Instant::now() + deadline;
     let imports: Vec<&str> = m
         .doc
         .str("warm_up")

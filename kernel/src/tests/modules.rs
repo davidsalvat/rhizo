@@ -429,13 +429,13 @@ fn an_approval_names_what_was_shown_and_holds_once() {
     while crate::audit::take().is_some() {}
     host.run(|h| !h.host_approvals().is_empty());
     let (id, shown) = host.host_approvals().remove(0);
-    let grants = shown.grants.clone().expect("this version says them");
+    let grants = shown.grants.clone();
     assert_eq!((grants.digest, grants.unsigned), ([1; 64], false));
     assert_eq!((grants.files, grants.delegate), (None, None));
     // Another digest, more memory, another requester.
     let mut others = [shown.clone(), shown.clone(), shown.clone()];
-    others[0].grants.as_mut().expect("said").digest[63] = 2;
-    others[1].grants.as_mut().expect("said").limits.memory += 1;
+    others[0].grants.digest[63] = 2;
+    others[1].grants.limits.memory += 1;
     others[2].cell += 1;
     for other in &others {
         assert_eq!(host.answer_approval(id, Some(other)), Some(false));
@@ -462,7 +462,7 @@ fn an_approval_names_what_was_shown_and_holds_once() {
     assert_ne!(again, id);
     assert_eq!(host.answer_approval(id, Some(&new)), None, "spent");
     assert_eq!(host.answer_approval(again, Some(&shown)), Some(false));
-    assert_eq!(new.grants.as_ref().expect("said").digest, [2; 64]);
+    assert_eq!(new.grants.digest, [2; 64]);
     assert_eq!(host.answer_approval(again, Some(&new)), Some(true));
     assert_eq!(host.answer_approval(again, Some(&new)), None, "sent again");
     let children: Vec<u32> = host.tree().children(agent).collect();
@@ -533,7 +533,7 @@ fn a_waiting_delegation_shows_what_is_charged() {
         .expect("a module");
     host.run(|h| !h.host_approvals().is_empty());
     let (id, shown) = host.host_approvals().remove(0);
-    let grants = shown.grants.as_deref().expect("this version says them");
+    let grants = &shown.grants;
     // The module's 8 MiB and 8 sockets, and the slice's 8 MiB, 4 and 2.
     let limits = grants.limits;
     assert_eq!(
@@ -1435,6 +1435,7 @@ fn refusals() {
             ..entry(b"net", b"", None)
         },
         entry(b"big", b"", None),
+        entry(b"bare", b"", None),
     ];
     let policy = Policy::new(budget, Approver::Host, &entries).expect("a policy");
     host.set_modules(agent, policy).expect("its policy");
@@ -1451,6 +1452,7 @@ fn refusals() {
         (b"dev", true, Egress::None, MIN),
         (b"net", false, Egress::Full, MIN),
         (b"big", false, Egress::None, big),
+        (b"bare", false, Egress::None, Limits::ZERO),
     ] {
         host.load_module(echo, name, b"3.13", &[0; 64], unsigned, egress, least)
             .expect("a module");
@@ -1486,7 +1488,8 @@ fn refusals() {
         ended(&host, agent),
         (
             Ending::Killed,
-            "kernel 0\nunlisted 13\nunsigned 2\nwide 13\nmemory 122\nadd 0 2\n\
+            "kernel 0\nunlisted 13\nunsigned 2\nwide 13\nmemory 122\n\
+             no memory 12\nno cpu 62\nno sockets 105\nadd 0 2\n\
              children 122\ndone\n"
                 .into()
         )

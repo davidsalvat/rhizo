@@ -168,6 +168,9 @@ struct Link {
     /// Bytes of requests sent to any broker, since boot.
     #[cfg(feature = "ktest")]
     sent: u64,
+    /// Times the link was polled, since boot.
+    #[cfg(feature = "ktest")]
+    polls: u64,
     /// Bytes of token ids the cells of ended sessions counted, by cell, to
     /// give back to the cells still live.
     credits: Vec<(u32, u64)>,
@@ -262,11 +265,13 @@ struct Session {
     /// that no longer changes.
     hold: bool,
     export: Option<Export>,
-    /// What a resume puts back first, as the broker lost the session: KV
-    /// blocks to import, then (`refill`) the tokens no import covered,
-    /// prefilled again.
+    /// The broker does not hold its context (`refill`), which is put back
+    /// before a turn: the KV blocks a resume found, to import, then the
+    /// tokens no import covered, prefilled again. A resume (`eager`) waits
+    /// for no turn.
     restore: VecDeque<Vec<u8>>,
     refill: bool,
+    eager: bool,
     /// Tokens the imports put back.
     imported: usize,
     /// The restoring request in flight: its identifier, whether it is an
@@ -298,6 +303,7 @@ impl Session {
             export: None,
             restore: VecDeque::new(),
             refill: false,
+            eager: false,
             imported: 0,
             restoring: None,
         }
@@ -323,6 +329,20 @@ impl Session {
     fn undo(&mut self) {
         if let (Some(n), Some(t)) = (self.before.take(), &mut self.tokens) {
             t.truncate(n);
+        }
+    }
+
+    /// The broker holds nothing of it any more.
+    fn lose(&mut self) {
+        self.restore.clear();
+        (self.broker, self.imported) = (None, 0);
+        (self.refill, self.eager) = (true, false);
+    }
+
+    /// Answers each of its queued turns with `errno`.
+    fn fail_turns(&mut self, net: &mut Net, errno: u32) {
+        for _ in self.turns.drain(..) {
+            let _ = net.answer_turn(self.end, &Answer::Failed(errno).encode());
         }
     }
 }
@@ -366,6 +386,8 @@ static LINK: Global<Link> = Global::new(Link {
     made: 0,
     #[cfg(feature = "ktest")]
     sent: 0,
+    #[cfg(feature = "ktest")]
+    polls: 0,
     credits: Vec::new(),
 });
 
@@ -379,6 +401,11 @@ static TURNS_HELD: AtomicBool = AtomicBool::new(false);
 /// The broker's replies are left unread (tests).
 #[cfg(feature = "ktest")]
 static REPLIES_HELD: AtomicBool = AtomicBool::new(false);
+
+/// The copies the broker makes are closed, and their cells told that it
+/// refused them, as one with too much to do does (tests).
+#[cfg(feature = "ktest")]
+static FORKS_REFUSED: AtomicBool = AtomicBool::new(false);
 
 /// The link does nothing when the card is polled (tests).
 #[cfg(feature = "ktest")]
@@ -427,8 +454,8 @@ impl Link {
     /// The session at `from` forked as the session of a copy at `to`:
     /// forked at the broker once open there (after what `from` sent
     /// before), with `from`'s unsent turns, and its turn in flight
-    /// answered at `to` too. A session with nothing at the broker yet has
-    /// its copy open one of its own. `false` if no frame was queued.
+    /// answered at `to` too. A session whose context is not at the broker
+    /// has its copy open one of its own. `false` if no frame was queued.
     fn fork(&mut self, from: SessionEnd, to: SessionEnd) -> bool {
         let Some(s) = self.sessions.iter().find(|s| s.end == from) else {
             return false; // no turn taken yet: the copy's first opens one
@@ -444,20 +471,23 @@ impl Link {
             before: s.before,
             ..Session::new(to, s.cell, s.domain, s.model, s.grant)
         };
-        let Some(session) = s.broker else {
-            self.sessions.push(copy);
-            return false;
-        };
-        if s.busy {
+        let whole = s.broker.filter(|_| !s.refill && s.restoring.is_none());
+        if s.busy && s.restoring.is_none() {
+            // Without the `Fork` that makes `from` itself.
             let flight: Vec<u32> = self
                 .waiting
                 .iter()
-                .filter(|w| w.1 == from)
+                .filter(|w| w.1 == from && Some(w.0) != s.fork)
                 .map(|w| w.0)
                 .collect();
             self.waiting.extend(flight.into_iter().map(|id| (id, to)));
             copy.busy = true;
         }
+        let Some(session) = whole else {
+            copy.lose();
+            self.sessions.push(copy);
+            return false;
+        };
         copy.fork = Some(self.send(copy.domain, to, &Request::Fork { session }));
         copy.opening = true;
         self.sessions.push(copy);
@@ -476,7 +506,16 @@ impl Link {
         let mut sends = Vec::new();
         let mut refilled = 0;
         for s in &mut self.sessions {
-            if (s.turns.is_empty() && !s.refill) || s.busy || s.opening || s.hold {
+            if s.busy || s.opening || s.hold {
+                continue;
+            }
+            if s.refill && s.tokens.is_none() {
+                // No ids to put its context back from: no turn goes without.
+                s.fail_turns(net, EIO);
+            } else if s.refill && s.broker.is_some() && s.restore.is_empty() {
+                s.refill = s.tokens.as_ref().is_some_and(|t| t.len() > s.imported);
+            }
+            if s.turns.is_empty() && !(s.refill && s.eager) {
                 continue;
             }
             match s.broker {
@@ -495,7 +534,7 @@ impl Link {
                     };
                     sends.push((Sent::Turn, s.domain, s.end, open));
                 }
-                // A resume puts back what the broker lost, before any turn.
+                // What the broker lost is put back before any turn.
                 Some(session) if s.refill => {
                     let (request, sent) = match s.restore.pop_front() {
                         Some(block) => {
@@ -506,9 +545,6 @@ impl Link {
                             s.refill = false;
                             let rest = s.tokens.as_deref().and_then(|t| t.get(s.imported..));
                             let tokens = rest.unwrap_or_default().to_vec();
-                            if tokens.is_empty() {
-                                continue;
-                            }
                             refilled += tokens.len() as u64;
                             (Request::Append { session, tokens }, Sent::Restore(false, 0))
                         }
@@ -580,29 +616,34 @@ impl Link {
         self.out.clear();
         self.waiting.clear();
         for s in &mut self.sessions {
-            // An opening session's turn is still queued.
-            if s.busy {
+            // An opening session's turn is still queued, and so is one that
+            // waits for its context.
+            if s.busy && s.restoring.is_none() {
                 s.undo();
                 let _ = net.answer_turn(s.end, &Answer::Failed(errno).encode());
             }
-            for _ in s.turns.drain(..) {
-                let _ = net.answer_turn(s.end, &Answer::Failed(errno).encode());
-            }
-            (s.broker, s.busy, s.opening, s.fork, s.append) = (None, false, false, None, None);
+            s.fail_turns(net, errno);
+            (s.busy, s.opening, s.fork, s.append) = (false, false, None, None);
+            s.restoring = None;
             if let Some(x) = &mut s.export {
                 x.failed = true;
             }
-            // A restore under way starts again from the tokens.
-            if s.restoring.take().is_some() || s.refill {
-                s.restore.clear();
-                (s.refill, s.imported) = (s.tokens.is_some(), 0);
-            }
+            s.lose();
         }
     }
 
     /// One reply from the broker, to each session its request was for.
     fn reply(&mut self, net: &mut Net, header: Header, reply: &Reply) {
         let id = header.id;
+        #[cfg(feature = "ktest")]
+        if let Reply::Forked { session, .. } = *reply
+            && FORKS_REFUSED.load(Ordering::Relaxed)
+        {
+            self.made += 1;
+            self.send(header.domain, NOBODY, &Request::Close { session });
+            let failure = Failure::Unavailable;
+            return self.reply(net, header, &Reply::Failed { session, failure });
+        }
         #[cfg(feature = "ktest")]
         match reply {
             Reply::Opened { .. } | Reply::Forked { .. } => self.made += 1,
@@ -641,6 +682,7 @@ impl Link {
             Reply::Opened { session } => (s.broker, s.opening) = (Some(session), false),
             Reply::Forked { session, prefilled } => {
                 (s.broker, s.opening, s.fork) = (Some(session), false, None);
+                s.refill = false;
                 self.refilled += prefilled;
             }
             Reply::Tokens {
@@ -678,30 +720,32 @@ impl Link {
                 if let Some((r, import, _)) = s.restoring
                     && r == id
                 {
-                    // A refused import: what is left is prefilled again.
-                    (s.busy, s.restoring) = (false, None);
+                    (s.busy, s.restoring, s.refill) = (false, None, true);
                     if import {
+                        // What is left is prefilled again.
                         s.restore.clear();
-                        s.refill = true;
+                    } else {
+                        // No turn goes without its context; the next one
+                        // tries again.
+                        s.eager = false;
+                        s.fail_turns(net, e);
                     }
                 } else if let Some(x) = s.export.as_mut().filter(|x| x.id == id) {
                     x.failed = true;
                 } else if s.opening && (s.fork.is_none() || s.fork == Some(id)) {
-                    // Every turn waiting for the session fails with it, and
-                    // nothing is put back.
-                    for _ in s.turns.drain(..) {
-                        let _ = net.answer_turn(end, &Answer::Failed(e).encode());
-                    }
+                    // Every turn waiting for the session fails with it.
+                    s.fail_turns(net, e);
                     (s.opening, s.fork) = (false, None);
-                    s.restore.clear();
-                    s.refill = false;
                 } else if s.busy {
                     s.undo();
                     let _ = net.answer_turn(end, &Answer::Failed(e).encode());
                     (s.busy, s.append) = (false, None);
                 }
-                if failure == Failure::DeviceLost || failure == Failure::NoSession {
-                    s.broker = None; // a later turn opens a new session
+                if s.broker.is_none()
+                    || failure == Failure::DeviceLost
+                    || failure == Failure::NoSession
+                {
+                    s.lose(); // a later turn opens a new session
                 }
             }
         }
@@ -1105,6 +1149,13 @@ impl Host {
         REPLIES_HELD.store(hold, Ordering::Relaxed);
     }
 
+    /// Has copies refused while `refuse`, as by a broker with too much to
+    /// do (tests).
+    #[cfg(feature = "ktest")]
+    pub fn refuse_accel_forks(refuse: bool) {
+        FORKS_REFUSED.store(refuse, Ordering::Relaxed);
+    }
+
     /// Leaves the link alone while `hold`, as when no poll of the card
     /// comes in between (tests).
     #[cfg(feature = "ktest")]
@@ -1146,12 +1197,45 @@ impl Host {
             let open: Vec<(u32, u32)> = l
                 .sessions
                 .iter_mut()
-                .filter_map(|s| Some((s.domain, s.broker.take()?)))
+                .filter_map(|s| {
+                    let open = (s.domain, s.broker?);
+                    s.lose();
+                    Some(open)
+                })
                 .collect();
             for (domain, session) in open {
                 l.send(domain, NOBODY, &Request::Close { session });
             }
         });
+    }
+
+    /// Closes every open session at the broker and leaves the kernel to
+    /// learn it from the next request's failure, as when a device is lost
+    /// (tests).
+    #[cfg(feature = "ktest")]
+    pub fn drop_accel_sessions() {
+        LINK.with(|l| {
+            let open: Vec<(u32, u32)> = l
+                .sessions
+                .iter()
+                .filter_map(|s| Some((s.domain, s.broker?)))
+                .collect();
+            for (domain, session) in open {
+                l.send(domain, NOBODY, &Request::Close { session });
+            }
+        });
+    }
+
+    /// The connection to the broker breaks (tests).
+    #[cfg(feature = "ktest")]
+    pub fn cut_accel_link() {
+        with_net(|net| LINK.with(|l| l.lost(net, EIO)));
+    }
+
+    /// Times the link was polled, since boot (tests).
+    #[cfg(feature = "ktest")]
+    pub fn accel_polls() -> u64 {
+        LINK.with(|l| l.polls)
     }
 
     /// Frames the kernel keeps for KV blocks of suspended cells (design
@@ -1330,6 +1414,10 @@ impl Host {
         }
         let owed = with_net(|net| {
             LINK.with(|l| {
+                #[cfg(feature = "ktest")]
+                {
+                    l.polls += 1;
+                }
                 l.sweep(net);
                 l.pump(net);
                 if !l.io(net, at) {
@@ -1342,10 +1430,11 @@ impl Host {
                     ACTIVE.store(false, Ordering::Relaxed);
                 }
                 let owed = !l.waiting.is_empty() || !l.out.is_empty();
-                owed.then_some(match no_address(net) {
-                    true => ADDRESS_POLL_NS,
-                    false => IN_FLIGHT_POLL_NS,
-                })
+                match l.proved || !no_address(net) {
+                    true => owed.then_some(IN_FLIGHT_POLL_NS),
+                    // With no turn waiting, the card's own delay will do.
+                    false => l.unaddressed.map(|_| ADDRESS_POLL_NS),
+                }
             })
         });
         if let Some(delay) = owed {
@@ -1656,9 +1745,9 @@ impl Host {
                         sends.push((s.domain, s.end, session));
                         owed = true;
                     }
-                    // Nothing at the broker, or no way to it: saved with its
-                    // tokens only.
-                    (None, None) if !s.opening || l.unaddressed.is_some() => {}
+                    // Its context is not at the broker, or there is no way
+                    // to it: saved with its tokens only.
+                    (None, _) if !s.busy && (!s.opening || l.unaddressed.is_some()) => {}
                     (None, _) => owed = true, // a turn or an opening first
                 }
             }
@@ -1773,7 +1862,7 @@ impl Host {
                     // Its own token ids, which an answer that came after
                     // the suspend may have added to.
                     s.restore = read_blocks(snapshot, &r.kv, r.tokens.len());
-                    (s.refill, s.imported) = (true, 0);
+                    (s.refill, s.eager, s.imported) = (true, true, 0);
                     put_back = true;
                 }
                 s.cell = id;
@@ -1909,6 +1998,7 @@ impl Host {
                     counted,
                     restore,
                     refill: true,
+                    eager: true,
                     ..Session::new(end, id, domain, model, g)
                 });
             });

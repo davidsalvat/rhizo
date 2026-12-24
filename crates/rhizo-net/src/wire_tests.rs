@@ -1238,6 +1238,12 @@ fn closing_connections_follow_the_policy() {
         w.net.set_floor(&[peer], &[lan()]).unwrap();
     };
     assert_eq!(sent(&denied), 0, "the floor holds an ended cell's too");
+    let opened = |w: &mut World| {
+        let rule = peer.opening().unwrap();
+        w.net.set_egress(3, Egress::rules(&[rule]).unwrap());
+        w.net.set_floor(&[peer], &[lan()]).unwrap();
+    };
+    assert_eq!(sent(&opened), data.len(), "opened for a cell that lives");
 }
 
 /// Datagrams from the outside reach a socket only from sources its policy
@@ -1454,6 +1460,46 @@ fn floor_holds_private_addresses_until_opened() {
         .set_floor(&[mine], &[ten, tcp_rule(PEER, 80)])
         .unwrap();
     assert_eq!(reach(&mut w, PEER, 80), (true, false), "named exactly");
+}
+
+/// A rule of one network's policy opens the floor for it alone (change
+/// `floor-openings-per-cell`), the card's gateway and what the host denies
+/// by name included; when the policy or the network goes, so does it.
+#[test]
+fn an_opening_is_for_its_network() {
+    let mut w = World::with_gateway(Some(PEER));
+    let model = tcp_rule(PEER, 80);
+    let open = Egress::rules(&[model.opening().unwrap()]).unwrap();
+    let shut = Egress::rules(&[model]).unwrap();
+    w.net.set_floor(&[model], &[]).unwrap();
+    w.net.set_egress(3, open.clone());
+    w.net.set_egress(4, Egress::Full);
+    w.net.set_egress(5, shut.clone());
+    let connect = |w: &mut World, net: u32, port: u16| {
+        let s = w.socket_in(net, Type::Stream);
+        (s, w.net.connect(s, &peer_at(port)))
+    };
+    let (s, r) = connect(&mut w, 3, 80);
+    assert_eq!(r, Err(Error::InProgress));
+    assert_eq!(connect(&mut w, 3, 81).1, Err(Error::Access), "another port");
+    for net in [4, 5] {
+        assert_eq!(connect(&mut w, net, 80).1, Err(Error::Access), "{net}");
+    }
+    w.run(20);
+    assert_eq!(w.net.connect(s, &peer_at(80)), Ok(()));
+    w.net.set_floor(&[], &[]).unwrap();
+    assert_eq!(drain(&mut w.net, s), Err(Error::Again), "still open");
+    w.net.set_egress(3, shut);
+    assert_eq!(drain(&mut w.net, s), Err(Error::ConnReset), "mark taken");
+    assert_eq!(connect(&mut w, 3, 80).1, Err(Error::Access));
+    w.net.set_egress(3, open);
+    assert_eq!(connect(&mut w, 3, 80).1, Err(Error::InProgress));
+    w.net.drop_network(3);
+    assert_eq!(
+        connect(&mut w, 4, 80).1,
+        Err(Error::Access),
+        "its cell ended"
+    );
 }
 
 /// The index rules (design D5 of `add-cell-modules`): carved out of the

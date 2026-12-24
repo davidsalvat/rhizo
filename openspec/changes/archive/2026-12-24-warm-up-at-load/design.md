@@ -155,6 +155,24 @@ What the figures leave out:
 
 Saved after the load, numpy's template is 130 MB, against 153 MB today.
 
+**The change itself**, against main before it, release `rhizo`, both on the
+same runner, medians. numpy is installed and not imported, as above.
+
+| | x86_64, Firecracker | AArch64, emulated |
+|---|---|---|
+| Load, small package | 213 to 30 ms | 184 to 533 ms |
+| Load, numpy | 2.05 to 2.40 s | 1.9 to 30.7 s |
+| Build, small package | 659 to 862 ms | 1.37 to 1.99 s |
+| Build, numpy | 8.4 to 12.8 s | 35.5 to 67.3 s |
+| File, small package | 17.7 MB to 856 bytes | 17.2 MB to 857 bytes |
+| File, numpy | 175 to 16.7 MB | 185 to 15.7 MB |
+
+numpy got slower: main's load was already half of what the prototype was
+compared with. What is bought is the file, 10 times smaller and with no memory
+that a builder made. The slower build is its trial load (D3): of 10.6 s, 2.0 s
+install the wheels again, 3.1 s save the cell before and after the import, and
+0.6 s read those saves.
+
 ## D9. Lost alternatives
 
 - *Put the files into a saved snapshot on the host.* The loading host saves its
