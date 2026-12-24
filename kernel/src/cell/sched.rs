@@ -287,9 +287,12 @@ fn next_wake(s: &Shared, cpu: usize, now: u64) -> Option<u64> {
 }
 
 /// `cpu` took work: wakes an idle CPU so that its timer covers the
-/// earliest deadline, if none does (design D1 of `add-tickless-idle`).
-/// Under the host's lock: rare, only when a deadline loses its timer. Out
-/// of line, so that taking a cell with no CPU idle costs a test.
+/// earliest deadline, if none does (design D1 of `add-tickless-idle`), and
+/// one for the next runnable cell, if any: it does the same when it takes
+/// it, so cells that became runnable together (sleepers due, a period's
+/// end) all get their CPU (change `wake-idle-cpus`). Under the host's lock:
+/// rare, only with a CPU idle. Out of line, so that taking a cell with none
+/// costs a test.
 #[cold]
 #[inline(never)]
 fn cover(s: &mut Shared, cpu: usize, now: u64) {
@@ -301,9 +304,14 @@ fn cover(s: &mut Shared, cpu: usize, now: u64) {
     }
     s.timer.leave(cpu);
     let next = next_wake(s, cpu, now);
-    if let Some(other) = s.timer.cover(next, s.idle) {
-        crate::smp::wake(other);
-    }
+    let timer = s.timer.cover(next, s.idle).map_or(0, |other| 1 << other);
+    // With exclusive sets, `wake_classes` did so.
+    let more = if s.sched.sets().is_none() && s.sched.runnable() > 0 {
+        s.idle & s.idle.wrapping_neg()
+    } else {
+        0
+    };
+    wake_cpus(timer | more);
 }
 
 /// Wakes the cells whose sockets changed since the last call (design D2 of

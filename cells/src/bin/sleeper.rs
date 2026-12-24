@@ -4,11 +4,14 @@
 //! wakes it before its sleep (`a_wake_before_the_sleep_is_kept`). With
 //! `epoll`, it prints `ready`, waits that long on an empty `epoll`
 //! instance, as libuv waits for its next timer, and prints `timed out`
-//! (`a_wait_on_descriptors_keeps_no_time`).
+//! (`a_wait_on_descriptors_keeps_no_time`). With `together`, 20 times: it
+//! sleeps until the clock's next multiple of 50 ms, keeps its
+//! CPU for the milliseconds given and prints `.`, or `L` when it started
+//! later than one that started on time stopped (`cells_due_together_run_together`).
 #![no_std]
 #![no_main]
 
-use rhizo_cells::{arg, check, nr, number, print, sleep_ns, syscall};
+use rhizo_cells::{arg, check, nr, number, print, sleep_ns, sleep_until, syscall};
 
 fn now_ns() -> u64 {
     let mut ts = [0u64; 2];
@@ -38,6 +41,17 @@ fn main() -> i32 {
         rhizo_cells::yield_now();
         sleep_ns(ns);
         print(b"woken\n");
+        return 0;
+    }
+    if arg(2) == Some(b"together") {
+        const EVERY: u64 = 50_000_000;
+        for _ in 0..20 {
+            let due = (now_ns() / EVERY + 1) * EVERY;
+            sleep_until(due);
+            let start = now_ns();
+            while now_ns() - start < ns {}
+            print(if start - due < ns { b"." } else { b"L" });
+        }
         return 0;
     }
     let start = now_ns();

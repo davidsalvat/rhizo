@@ -15,6 +15,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(memory_set_aside_is_given_once),
     ktest_case!(timed_waits_last_as_long_on_every_cpu),
     ktest_case!(idle_cpus_wake_only_for_deadlines),
+    ktest_case!(cells_due_together_run_together, 2),
     ktest_case!(a_run_with_a_time_limit_ends_on_time),
     ktest_case!(a_run_sees_a_cell_stop_on_another_cpu),
     ktest_case!(a_run_sees_a_condition_that_wakes_nobody),
@@ -173,6 +174,28 @@ fn idle_cpus_wake_only_for_deadlines() {
         "{cpus} CPUs left their waits {wakeups} times in 300 ms"
     );
     assert!(took < 400_000_000, "the 300 ms sleeper took {took} ns");
+}
+
+/// Spec `multi-core`, "Cells due together": three cells wake at the same
+/// moments while every CPU idles, and each then keeps its CPU for 8 ms, less
+/// than a slice. The CPU whose timer covers the deadline takes one and wakes
+/// a CPU for the next, which does the same: they all start before any can
+/// have stopped, where the others waited for the first to stop. In one of
+/// the 20 moments at least, as a busy host may hold a CPU back in any.
+fn cells_due_together_run_together() {
+    if crate::smp::count() < 3 {
+        return; // each needs a CPU
+    }
+    let mut host = Host::new();
+    host.wait_unwatched();
+    let cells = [(); 3].map(|()| spawn(&mut host, "sleeper", &[b"8", b"together"]));
+    host.run(|h| cells.iter().all(|&c| h.finished(c).is_some()));
+    let said = cells.map(|c| ended(&host, c));
+    for (ending, out) in &said {
+        assert_eq!((*ending, out.len()), (Ending::Exit(0), 20));
+    }
+    let soon = |at: usize| said.iter().all(|(_, out)| out.as_bytes()[at] == b'.');
+    assert!((0..20).any(soon), "one always waited: {said:?}");
 }
 
 /// Cells that sleep an hour while every CPU idles: a run limited to 50 ms
