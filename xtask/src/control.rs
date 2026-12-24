@@ -1955,6 +1955,54 @@ fn saves_are_recorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
         }
     }
 
+    // Temporary: what the wait for the record adds to a save.
+    for mib in ["1", "24", "100"] {
+        let image = if mib == "1" { "idle" } else { "ballast" };
+        let argv = [image, "await", mib].map(|a| a.as_bytes().to_vec());
+        let (Body::Cell(cell), _) = done(
+            vm,
+            &Request::Run(Run {
+                image: image.into(),
+                argv: argv.to_vec(),
+                ..Run::default()
+            }),
+        )?
+        else {
+            return Err("`run` names no cell".into());
+        };
+        thread::sleep(Duration::from_secs(2));
+        done(vm, &Request::Suspend(cell))?;
+        let (mut waits, mut saves, mut size) = (Vec::new(), Vec::new(), 0);
+        for _ in 0..21 {
+            vm.console.clear();
+            let id = saved_by(vm, vmm, |host| whole(cell, host, false, None))??;
+            size = id.0.len();
+            done(vm, &Request::Stats)?;
+            let text = String::from_utf8_lossy(&vm.console).into_owned();
+            let line = text
+                .lines()
+                .find_map(|l| l.split_once("save-wait ")?.1.split_once(' '));
+            waits.push(
+                line.and_then(|(_, w)| w.trim().parse::<u64>().ok())
+                    .unwrap_or(0),
+            );
+            let t0 = Instant::now();
+            saved_by(vm, vmm, |host| whole(cell, host, false, None))??;
+            saves.push(t0.elapsed().as_nanos() as u64);
+        }
+        done(vm, &Request::Kill(cell))?;
+        waits.sort_unstable();
+        saves.sort_unstable();
+        report::text(&format!(
+            "[xtask] SAVE-WAIT {} over {}: {size} bytes: the wait {} ns median, {} ns most; the save {} ns median",
+            vmm.id(),
+            vm.channel,
+            waits[10],
+            waits[20],
+            saves[10]
+        ));
+    }
+
     // A listener that takes some bytes and closes, and one that is gone.
     let transfer = Transfer::new(vmm)?;
     let id = vm.submit(&whole(cell, transfer.host, false, None))?;

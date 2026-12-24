@@ -1155,7 +1155,10 @@ impl Server {
         let kept = audit::recorded(Kind::Saved, cell, 0, detail.as_bytes());
         self.audit();
         let wait = if self.stuck { STUCK_NS } else { FINISH_NS };
+        let t0 = cell::now_ns();
         self.stuck = !link::finish(self.vsock, wait);
+        let waited = cell::now_ns() - t0;
+        crate::vsock::report(format_args!("save-wait {n} {waited}"));
         if !kept || self.stuck {
             return Err((
                 Error::Failed,

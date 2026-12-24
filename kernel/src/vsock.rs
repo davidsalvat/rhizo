@@ -38,7 +38,7 @@ const _: () = assert!(SECRET_LEN == vsock::SECRET_LEN);
 
 static CHANNEL: Global<Option<Channel>> = Global::new(None);
 
-fn report(what: core::fmt::Arguments) {
+pub fn report(what: core::fmt::Arguments) {
     let _ = writeln!(ConsoleWriter(&mut BootConsole), "vsock: {what}");
 }
 
