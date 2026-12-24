@@ -225,7 +225,7 @@ already. A cell with one thread pays nothing.
 
 ## D6. A descriptor closed or replaced under a call
 
-**The fault, by reading, in main today.** A call that waits is made again
+**The fault (#634, fixed by task 0.1).** A call that waits is made again
 from its instruction, and looks its descriptor up again. If thread A waits
 in `write(5, secret)`, and thread B closes 5 and opens a socket that gets
 number 5, A's call sends its bytes to the socket. A `read` takes another
@@ -245,7 +245,24 @@ come first. Pending means waiting, or woken and not yet back in its call.
   file. A program that closes a descriptor another thread is using cannot
   count on more.
 - **Which call it is** is read from the thread's registers, as its call
-  would be: number and first argument.
+  would be: number and arguments (`Sys::uses` lists the calls).
+- **The thread ends its call itself**, at its next entry to the kernel. The
+  one that closes only marks it, before it closes: a woken thread may run on
+  another CPU already, with its registers there. The cell lock puts the mark
+  and the call in an order. With `O_SYNC`, the call waits for the commit of
+  its bytes first.
+- **The mark outlives the other threads.** The one that closed may end
+  before the marked one enters the kernel, and leave the cell with one
+  thread: that thread looks at its mark all the same.
+- **A signal handler** never sees the mark. A signal that comes after it
+  waits for the call to end. A thread that faults before it makes its call
+  again (its code page is gone) enters its handler with the call over. A call
+  that a handler interrupted before the close is made afresh after it, with
+  `SA_RESTART`, on the file the number names then. Linux does the same.
+- **Calls with a directory's descriptor** (`openat` and its kind) end too,
+  even with an absolute path, where Linux does not use the number. They wait
+  only for a volume's disk. To tell them apart would mean reading the path in
+  another thread's call.
 - **Woken and not yet back** looks like a thread that computes: both are
   runnable. A thread that has not made its call yet must not be ended, as
   its call may rightly mean the new file. So a wake marks the thread, and
@@ -255,7 +272,8 @@ come first. Pending means waiting, or woken and not yet back in its call.
   with the deadline it had. The format has that wait already, and a cell new
   to the scheduler makes all such calls again. A thread waiting for a disk
   is saved the same way: today it is saved as one that computes. So the rule
-  holds after a load too, with no new format version.
+  holds after a load too, with no new format version. A call a close ended
+  is saved as over: its result set, or a wait for its commit.
 - **`epoll_wait`** ends too when its own number is replaced: it could take
   events of another instance, and some events are given only once.
 - **`poll` and `select`** need nothing. They read their list again and may

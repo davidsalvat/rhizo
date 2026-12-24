@@ -111,9 +111,14 @@ They are the tests of tasks 1.2 and 1.3.
 - No other session notices either.
 - `EIO` means that the same turn may work later; `EINVAL`, that the
   provider will not take it.
-- `DeviceLost` stays for `fake`, and for `llama` when its server cannot be
-  reached or answers 5xx: it holds the KV. It ends that engine's sessions,
-  as today.
+- **`llama` does the same.** Its server's failure used to be `DeviceLost`,
+  which ended every domain's sessions on it: one turn that took more than
+  120 s was enough. The broker keeps each session's token ids, so nothing
+  of a session is lost with the server: the next request computes what its
+  slot no longer holds. A server that shares prompts is still refused, one
+  turn at a time.
+- `DeviceLost` stays for an engine whose sessions live on its device, as
+  `fake`'s do. It ends that engine's sessions, as today.
 - **A panic in a call** is caught on its thread and is `Unavailable`. No
   lock is held there, so nothing is poisoned. The broker's lock is taken
   even if poisoned: a panic while a request is recorded ends that request,

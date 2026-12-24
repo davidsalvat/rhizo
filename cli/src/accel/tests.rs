@@ -76,7 +76,7 @@ fn failed(session: u32, failure: Failure) -> Vec<Reply> {
     vec![Reply::Failed { session, failure }]
 }
 
-const KEY: Key = Key([9; 32]);
+pub(super) const KEY: Key = Key([9; 32]);
 
 /// A broker listening on a port of its own.
 fn listening() -> (SocketAddr, Arc<Mutex<Broker<Fake>>>) {
@@ -139,7 +139,7 @@ fn hello(stream: &mut TcpStream) -> Greeting {
 }
 
 /// A connection of a kernel that holds the key.
-fn kernel(address: SocketAddr) -> TcpStream {
+pub(super) fn kernel(address: SocketAddr) -> TcpStream {
     let mut stream = TcpStream::connect(address).unwrap();
     let proof = hello(&mut stream).proof(&KEY, Side::Kernel);
     send(&mut stream, 0, &Request::Prove { proof });
@@ -852,7 +852,7 @@ fn accel_llama_server_reuses_its_prompt_cache() {
     drop(server);
     assert_eq!(
         broker.handle(PEER, at(1), generate(s, 1)),
-        failed(s, Failure::DeviceLost)
+        failed(s, Failure::Unavailable)
     );
 }
 

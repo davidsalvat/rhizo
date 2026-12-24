@@ -32,6 +32,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_turn_behind_a_lost_context_fails_once),
     ktest_case!(a_context_refused_is_put_back_again),
     ktest_case!(copies_of_a_session_on_its_way_go_on),
+    ktest_case!(a_copy_the_broker_refused_goes_on),
     ktest_case!(a_context_on_its_way_holds_no_suspend),
     ktest_case!(a_context_not_kept_fails_every_turn),
     ktest_case!(a_request_of_nobody_waits_quietly),
@@ -1414,6 +1415,26 @@ fn copies_of_a_session_on_its_way_go_on() {
     let second = host.fork(copy, 1).expect("fork")[0];
     Host::hold_accel_replies(false);
     all_go_on(&mut host, &[source, copy, second], &expected);
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "Copied without its context": the broker refuses
+/// the copy of a session that it holds. The copy opens one of its own, with
+/// its context.
+fn a_copy_the_broker_refused_goes_on() {
+    if no_broker() {
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let expected = never_lost(&mut host, terms);
+    let source = with_context(&mut host, terms, b"resume");
+    let made = Host::accel_sessions_made();
+    Host::refuse_accel_forks(true);
+    let copy = host.fork(source, 1).expect("fork")[0];
+    host.run(|_| Host::accel_settled());
+    Host::refuse_accel_forks(false);
+    assert_eq!(Host::accel_sessions_made(), made, "the copy was refused");
+    all_go_on(&mut host, &[source, copy], &expected);
     assert!(host.tree().is_empty());
 }
 

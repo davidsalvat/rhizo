@@ -465,3 +465,40 @@ review` SHALL say that its memory is taken on its signer's word.
 #### Scenario: Module built before
 - **WHEN** a module file built before this change is reviewed and loaded
 - **THEN** the review says that its memory is taken on trust, and it loads
+
+### Requirement: Modules that could not run
+The kernel SHALL refuse to add a module whose cell would get no memory
+(`ENOMEM`), no CPU time (`ETIME`) or no socket for its channel
+(`ENOBUFS`), its least limits counted. A module of files alone makes no
+cell and SHALL NOT be refused for that.
+
+#### Scenario: Nothing to run on
+- **WHEN** an agent adds a module without least limits and asks for no memory, no CPU time or no sockets
+- **THEN** each add is refused with the error of what is missing, and no cell is made
+
+### Requirement: Built modules can be added as they are
+`rhizo module build` SHALL write in the module's manifest least limits in
+which its cell can serve its interface, so that an agent that asks for no
+limits gets an answer. A manifest SHALL be able to say that a module needs
+CPU time without a limit.
+
+#### Scenario: No limits asked for
+- **WHEN** an agent adds a module made by `rhizo module build` and asks for no limits
+- **THEN** the module answers its first request
+
+### Requirement: Time for a review's install
+`rhizo module review --files` SHALL install a module's wheels within 60 s, or
+within the time `--deadline` gives. One that runs out of time SHALL fail
+naming that option and leave no cell.
+
+#### Scenario: Install that takes too long
+- **WHEN** an operator reviews a module of wheels with `--files` and a deadline shorter than its install
+- **THEN** the review fails naming `--deadline`, and no cell of it is left
+
+### Requirement: Packages nobody asked to import do not run
+From its start until it is frozen, the cell of a load SHALL run no code of a
+package unless the manifest's `warm_up` names packages to import.
+
+#### Scenario: Built without an import
+- **WHEN** a package whose import changes its files is built without `--import`
+- **THEN** the build writes the module with the files the wheels hold

@@ -5,7 +5,7 @@ Each task is one pull request. No metric may get worse; `syscall`,
 
 ## 0. First: a descriptor replaced under a call
 
-- [ ] 0.1 Closing or replacing a descriptor ends the pending calls of other
+- [x] 0.1 Closing or replacing a descriptor ends the pending calls of other
   threads on it (D6), before any other task. Verify: a test for each of a
   pipe, a stream socket, `accept` and a file on a volume, reading and
   writing where both exist, with the thread waiting and with it woken; each
