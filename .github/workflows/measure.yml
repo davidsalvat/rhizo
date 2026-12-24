@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [a, b, c, d, e, f, g, h]
+        what: [turns1, turns2, turns3, hold1, hold2, hold3]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
@@ -19,15 +19,16 @@ jobs:
           qemu: qemu-system-x86
       - name: Run
         run: |
-          git apply measure/figures.patch
-          cp kernel/src/cell/asks.rs asks.bound; git apply -R measure/bound.patch; cp kernel/src/cell/asks.rs asks.main
           lscpu | grep "Model name"
-          for i in 1 2 3 4 5; do
-            for v in main 10 4 2; do
-              if [ $v = main ]; then cp asks.main kernel/src/cell/asks.rs; else
-                sed "s|rhizo_sched::SLICE_NS / 10;|rhizo_sched::SLICE_NS / $v;|" asks.bound > kernel/src/cell/asks.rs; fi
-              sed -i 's|^        ASKED.store(false, Ordering::Release);|&\n        let look = now_ns();|; s|^        if turns {|        crate::tests::LOOK_MOST.fetch_max(now_ns() - look, Ordering::Relaxed);\n&|' kernel/src/cell/asks.rs
-              cargo xtask --arch x86_64 test --only ktest-smp --vmm firecracker > log.txt 2>&1 || true
-              grep -a -o "LATE.*\|ONE.*\|PANIC.*\|TimedOut\|test result.*\|^error.*" log.txt | sed "s/^/V$v /"
-            done
-          done
+          run() {
+            cargo xtask --arch x86_64 test --only ktest-smp --vmm firecracker > log.txt 2>&1 || true
+            echo "RUN $1 reached $(grep -a -c '^test endless' log.txt)"
+            grep -a -o "HOLD.*\|PANIC.*\|TimedOut\|test result.*\|^error.*" log.txt | sed "s/^/$1 /"
+          }
+          case ${{ matrix.what }} in
+            hold*) git apply measure/hold.patch; run hold ;;
+            *) git apply measure/alone.patch
+              for i in 1 2 3 4 5; do run bound; done
+              git apply measure/nobound.patch
+              for i in 1 2 3 4 5; do run nobound; done ;;
+          esac

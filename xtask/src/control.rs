@@ -348,6 +348,7 @@ pub fn run_options(accel: Accel, cpus: u32, memory_mib: u32) -> RunOptions {
         network: true,
         pci_card: false,
         cpus,
+        pin: false,
         memory_mib,
         bench: None,
         shard: None,
@@ -5058,7 +5059,15 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         "the VM ends when the server of `rhizo up` is killed",
         "its VMM gone within 10 s",
     )?;
-    up_with(&[])?;
+    // Each vCPU on a host core of its own, on every VMM (change
+    // `contain-speculation`, design D7).
+    up_with(&["--pin"])?;
+    let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
+    must(
+        console.contains("[rhizo] vCPUs on host CPUs ["),
+        "`rhizo up --pin` finds the VMM's vCPU threads and pins them",
+        "`[rhizo] vCPUs on host CPUs [N]` in `console.log`",
+    )?;
     ok(&["down"])?;
     let mut left: Vec<String> = std::fs::read_dir(&state)
         .map_err(|e| format!("cannot read {}: {e}", state.display()))?

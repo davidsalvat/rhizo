@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: Requests hold the host for a bounded time
-The host SHALL take the requests of cells for at most 1 ms before it goes on
+The host SHALL take the requests of cells for at most 5 ms before it goes on
 with its own work, and SHALL answer at least one each time. It SHALL go on
 with the next cell that asked, so that no cell's requests keep another's
 waiting for more than one request of each.

@@ -46,11 +46,43 @@ pub(super) static ASKED: AtomicBool = AtomicBool::new(false);
 /// cells and the host: cells on other CPUs may ask as fast as it answers.
 pub(super) const SERVED_MAX: usize = rhizo_cap::limits::QUEUE_MESSAGES_MAX as usize;
 
-/// Longest the boot CPU goes on taking requests: a tenth of a slice. One
+/// Longest the boot CPU goes on taking requests: half a slice. One
 /// request can take as long as its cell takes to leave a system call on
 /// another CPU, so their number alone bounds no time (change
 /// `bound-request-looks`).
-const SERVE_NS: u64 = rhizo_sched::SLICE_NS / 10;
+const SERVE_NS: u64 = rhizo_sched::SLICE_NS / 2;
+
+/// What the last look at requests did, for in-kernel tests.
+#[cfg(feature = "ktest")]
+pub struct Look {
+    /// The cells whose requests were answered, in order.
+    cells: [u32; SERVED_MAX],
+    served: usize,
+    /// How many of them were done past the look's time.
+    pub late: usize,
+}
+
+#[cfg(feature = "ktest")]
+impl Look {
+    const NONE: Self = Self {
+        cells: [0; SERVED_MAX],
+        served: 0,
+        late: 0,
+    };
+
+    pub fn cells(&self) -> &[u32] {
+        &self.cells[..self.served]
+    }
+}
+
+#[cfg(feature = "ktest")]
+static LAST: crate::sync::Global<Look> = crate::sync::Global::new(Look::NONE);
+
+/// The last look at requests, if there was one since the last call.
+#[cfg(feature = "ktest")]
+pub fn last_look() -> Look {
+    LAST.with(|l| core::mem::replace(l, Look::NONE))
+}
 
 /// A call left a request: the boot CPU is told, and woken if another CPU
 /// made the call (it may be waiting for nothing else).
@@ -261,9 +293,20 @@ impl Host {
         };
         let mut served = 0;
         let until = now_ns() + SERVE_NS;
+        #[cfg(feature = "ktest")]
+        LAST.with(|l| *l = Look::NONE);
+        // After each request: whether the look ends with it.
+        let ends = |served: usize| {
+            let late = now_ns() >= until;
+            #[cfg(feature = "ktest")]
+            LAST.with(|l| l.late += usize::from(late));
+            late || served == SERVED_MAX
+        };
         let mut full = false;
         while !full && let Some(asked) = self.with_handles(|net, _, _| take(net)) {
             self.settle();
+            #[cfg(feature = "ktest")]
+            LAST.with(|l| (l.cells[served], l.served) = (asked.cell, served + 1));
             served += 1;
             let (id, reply, give) = match CellRequest::decode(&asked.bytes) {
                 Err((id, rhizo_control::Error::UnknownKind)) => (id, Err(EOPNOTSUPP), Vec::new()),
@@ -274,7 +317,7 @@ impl Host {
                         self.with_handles(|net, _, _| {
                             asked.handles.iter().for_each(|&h| net.release(h));
                         });
-                        full = served == SERVED_MAX || now_ns() >= until;
+                        full = ends(served);
                         continue;
                     }
                     Err(e) => {
@@ -301,7 +344,7 @@ impl Host {
                 // A cell that reads no answers loses those past its queue.
                 let _ = net.answer(asked.cell, &frame, &give);
             });
-            full = served == SERVED_MAX || now_ns() >= until;
+            full = ends(served);
         }
         if full {
             ASKED.store(true, Ordering::Release);

@@ -1,8 +1,8 @@
 diff --git a/kernel/src/tests/hierarchy.rs b/kernel/src/tests/hierarchy.rs
-index c2a8e2d..ee86c14 100644
+index 1c729f7..1062060 100644
 --- a/kernel/src/tests/hierarchy.rs
 +++ b/kernel/src/tests/hierarchy.rs
-@@ -6,35 +6,54 @@ use rhizo_cell::quota::Quota;
+@@ -6,35 +6,64 @@ use rhizo_cell::quota::Quota;
  
  /// This area's tests, in execution order.
  pub(super) const ALL: &[TestCase] = &[
@@ -76,6 +76,16 @@ index c2a8e2d..ee86c14 100644
 +    ktest_case!(endless_requests_do_not_hold_the_host),
 +    ktest_case!(endless_requests_do_not_hold_the_host),
 +    ktest_case!(endless_requests_do_not_hold_the_host),
++    ktest_case!(endless_requests_do_not_hold_the_host),
++    ktest_case!(endless_requests_do_not_hold_the_host),
++    ktest_case!(endless_requests_do_not_hold_the_host),
++    ktest_case!(endless_requests_do_not_hold_the_host),
++    ktest_case!(endless_requests_do_not_hold_the_host),
++    ktest_case!(endless_requests_do_not_hold_the_host),
++    ktest_case!(endless_requests_do_not_hold_the_host),
++    ktest_case!(endless_requests_do_not_hold_the_host),
++    ktest_case!(endless_requests_do_not_hold_the_host),
++    ktest_case!(endless_requests_do_not_hold_the_host),
 +    //ktest_case!(children_from_inside),
 +    //ktest_case!(a_revoked_handle_reaches_no_other_cell),
 +    //ktest_case!(fork_bomb_from_inside),
@@ -85,38 +95,3 @@ index c2a8e2d..ee86c14 100644
  ];
  
  const MIB: u64 = 1 << 20;
-@@ -937,6 +956,8 @@ fn asks() {
- /// Cells that ask the kernel without end, on every other CPU, hold neither
- /// the host, which still ends its run on time and kills them, nor a cell of
- /// another domain that asks once.
-+macro_rules! dbg { ($($t:tt)*) => { let _ = core::fmt::Write::write_fmt(&mut rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole), format_args!("{}\n", format_args!($($t)*))); } }
-+
- fn endless_requests_do_not_hold_the_host() {
-     use rhizo_control::cell::kernel;
-     let mut host = Host::new();
-@@ -953,13 +974,15 @@ fn endless_requests_do_not_hold_the_host() {
-     let due = crate::cell::now_ns() + 50_000_000;
-     host.run_until(due, |_| false);
-     let late = crate::cell::now_ns() - due;
--    assert!(late < 5_000_000_000, "{late} ns late");
-+    dbg!("LATE {} us LOOK {} us", late / 1000, crate::tests::LOOK_MOST.swap(0, core::sync::atomic::Ordering::Relaxed) / 1000);
-+    let t1 = crate::cell::now_ns();
-+    let mut worst = 0;
-     let one = ask(&mut host, b"basics");
-     // It prints each answer, and none takes longer than this.
-     while host.finished(one).is_none() {
-         let limit = crate::cell::now_ns() + 10_000_000_000;
-         host.run_until(limit, |h| h.has_output(one) || h.finished(one).is_some());
--        assert!(crate::cell::now_ns() < limit, "answered among them");
-+        worst = worst.max(crate::cell::now_ns() + 10_000_000_000 - limit);
-         host.take_output(one);
-     }
-     assert_eq!(
-@@ -967,6 +990,7 @@ fn endless_requests_do_not_hold_the_host() {
-         Some(Ending::Exit(0)),
-         "answered among them"
-     );
-+    dbg!("ONE {} us, LOOK {} us", (crate::cell::now_ns() - t1) / 1000, crate::tests::LOOK_MOST.swap(0, core::sync::atomic::Ordering::Relaxed) / 1000);
-     for id in floods {
-         assert!(host.kill(id));
-     }

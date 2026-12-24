@@ -12,7 +12,7 @@ request of the operator.
 
 ## What changes
 
-- A look stops taking requests after 1 ms, and always answers at least one.
+- A look stops taking requests after 5 ms, and always answers at least one.
   The rest wait for the next look, which goes on with the next asker.
 
 ## Impact

@@ -6,12 +6,15 @@
 use std::fs;
 
 /// The vCPU a VMM thread named `name` runs: QEMU names its threads
-/// `CPU <n>/KVM` (or `/TCG`), Cloud Hypervisor `vcpu<n>`.
+/// `CPU <n>/KVM` (or `/TCG`) when started with `debug-threads=on`, Cloud
+/// Hypervisor `vcpu<n>`, Firecracker `fc_vcpu <n>`.
 fn vcpu_of(name: &str) -> Option<usize> {
     let name = name.trim_end();
     let n = match name.strip_prefix("CPU ") {
         Some(rest) => rest.split_once('/')?.0,
-        None => name.strip_prefix("vcpu")?,
+        None => name
+            .strip_prefix("fc_vcpu ")
+            .or_else(|| name.strip_prefix("vcpu"))?,
     };
     n.parse().ok()
 }
@@ -74,9 +77,8 @@ fn pin_thread(tid: i32, cpu: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Pins the `vcpus` vCPU threads of the VMM process `pid` (QEMU or Cloud
-/// Hypervisor) each to a host core of its own; returns the host CPUs, by
-/// vCPU.
+/// Pins the `vcpus` vCPU threads of the VMM process `pid` each to a host
+/// core of its own; returns the host CPUs, by vCPU.
 pub fn pin(pid: u32, vcpus: usize) -> Result<Vec<usize>, String> {
     let cpus = plan(vcpus, &allowed()?, |cpu| {
         let topology = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
@@ -97,9 +99,7 @@ pub fn pin(pid: u32, vcpus: usize) -> Result<Vec<usize>, String> {
     }
     for (v, tid) in found.iter().enumerate() {
         let tid = tid.ok_or_else(|| {
-            format!(
-                "--pin: no thread of the VMM runs vCPU {v} (QEMU and Cloud Hypervisor name theirs)"
-            )
+            format!("--pin: no thread of the VMM is named as one that runs vCPU {v}")
         })?;
         pin_thread(tid, cpus[v])?;
     }
@@ -111,10 +111,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pin_finds_the_vcpu_threads_of_qemu_and_cloud_hypervisor() {
+    fn pin_finds_the_vcpu_threads_of_every_vmm() {
         assert_eq!(vcpu_of("CPU 0/KVM\n"), Some(0));
         assert_eq!(vcpu_of("CPU 3/TCG"), Some(3));
         assert_eq!(vcpu_of("vcpu2\n"), Some(2));
+        assert_eq!(vcpu_of("fc_vcpu 1\n"), Some(1));
+        assert_eq!(vcpu_of("fc_api"), None);
         assert_eq!(vcpu_of("qemu-system-x86"), None);
         assert_eq!(vcpu_of("CPU x/KVM"), None);
         assert_eq!(vcpu_of("vcpu"), None);

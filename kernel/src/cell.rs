@@ -83,6 +83,8 @@ pub use accel::AccelBind;
 pub use accel::{FAKE_MODEL, hosted_model};
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use agent::*;
+#[cfg(feature = "ktest")]
+pub use asks::last_look;
 #[cfg(feature = "control")]
 pub use asks::wire_egress;
 use asks::{ASKED, asked};

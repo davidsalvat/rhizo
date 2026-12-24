@@ -1,0 +1,13 @@
+diff --git a/kernel/src/cell/asks.rs b/kernel/src/cell/asks.rs
+index ea9eab1..319b4a7 100644
+--- a/kernel/src/cell/asks.rs
++++ b/kernel/src/cell/asks.rs
+@@ -300,7 +300,7 @@ impl Host {
+             let late = now_ns() >= until;
+             #[cfg(feature = "ktest")]
+             LAST.with(|l| l.late += usize::from(late));
+-            late || served == SERVED_MAX
++            served == SERVED_MAX
+         };
+         let mut full = false;
+         while !full && let Some(asked) = self.with_handles(|net, _, _| take(net)) {

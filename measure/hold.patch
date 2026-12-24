@@ -1,0 +1,179 @@
+diff --git a/cells/src/bin/asker.rs b/cells/src/bin/asker.rs
+index ed6f4c0..fbfca02 100644
+--- a/cells/src/bin/asker.rs
++++ b/cells/src/bin/asker.rs
+@@ -513,6 +513,22 @@ fn flood() -> i32 {
+     }
+ }
+ 
++/// Asks for channels, a long system call after each.
++fn hold(mib: usize) -> i32 {
++    let len = mib << 20;
++    let p = syscall(nr::MMAP, [0, len, 3, 0x22, usize::MAX, 0]);
++    check(p > 0, "map");
++    let k = open_kernel();
++    loop {
++        let _ = ask_nowait(k);
++        syscall(nr::GETRANDOM, [p as usize, len, 0, 0, 0, 0]);
++    }
++}
++
++fn ask_nowait(k: usize) -> bool {
++    try_send(k, CHANNEL, &SEND.to_le_bytes(), &[])
++}
++
+ fn denied() -> i32 {
+     let k = open_kernel();
+     let (e, _, _) = ask(k, CHANNEL, &SEND.to_le_bytes(), &[]);
+@@ -1499,6 +1515,9 @@ fn main() -> i32 {
+         Some(b"basics") => basics(),
+         Some(b"denied") => denied(),
+         Some(b"flood") => flood(),
++        Some(b"hold1") => hold(1),
++        Some(b"hold8") => hold(8),
++        Some(b"hold32") => hold(32),
+         Some(b"spawn") => spawn(),
+         Some(b"bomb") => bomb(),
+         Some(b"escape") => escape(),
+diff --git a/kernel/src/cell/asks.rs b/kernel/src/cell/asks.rs
+index ea9eab1..e7ebafc 100644
+--- a/kernel/src/cell/asks.rs
++++ b/kernel/src/cell/asks.rs
+@@ -296,7 +296,10 @@ impl Host {
+         #[cfg(feature = "ktest")]
+         LAST.with(|l| *l = Look::NONE);
+         // After each request: whether the look ends with it.
++        let last = core::cell::Cell::new(now_ns());
+         let ends = |served: usize| {
++            let now = now_ns();
++            crate::tests::ONE_MOST.fetch_max(now - last.replace(now), Ordering::Relaxed);
+             let late = now_ns() >= until;
+             #[cfg(feature = "ktest")]
+             LAST.with(|l| l.late += usize::from(late));
+diff --git a/kernel/src/cell/host.rs b/kernel/src/cell/host.rs
+index 71644b7..b0f117b 100644
+--- a/kernel/src/cell/host.rs
++++ b/kernel/src/cell/host.rs
+@@ -268,8 +268,10 @@ impl Host {
+             }
+             Err(cpus) => wake_cpus(cpus),
+         }
++        let from = now_ns();
+         loop {
+             core::hint::spin_loop();
++            crate::tests::WAIT_MOST.fetch_max(now_ns() - from, Ordering::Relaxed);
+             let given = self.locked(|s| {
+                 let live = s.claimed.take();
+                 // Back, or ended on its CPU.
+diff --git a/kernel/src/tests.rs b/kernel/src/tests.rs
+index ee5a15d..77c279a 100644
+--- a/kernel/src/tests.rs
++++ b/kernel/src/tests.rs
+@@ -8,6 +8,9 @@
+ //! tenths of a second (`ktest_case!(name, 120)`), so `RHIZO_SHARDS` splits
+ //! the suite evenly (change `shard-kernel-tests`).
+ 
++pub static ONE_MOST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++pub static WAIT_MOST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++
+ use crate::arch;
+ use crate::cell::{Binds, Ending, Host, Pause, Resume};
+ use crate::memory::{self, DirectMap};
+diff --git a/kernel/src/tests/hierarchy.rs b/kernel/src/tests/hierarchy.rs
+index 1c729f7..953ded0 100644
+--- a/kernel/src/tests/hierarchy.rs
++++ b/kernel/src/tests/hierarchy.rs
+@@ -6,35 +6,35 @@ use rhizo_cell::quota::Quota;
+ 
+ /// This area's tests, in execution order.
+ pub(super) const ALL: &[TestCase] = &[
+-    ktest_case!(identifiers_are_per_domain),
+-    ktest_case!(identifiers_are_never_used_twice),
+-    ktest_case!(a_cell_leaves_the_host_identifiers),
+-    ktest_case!(a_placed_cell_keeps_its_thread),
+-    ktest_case!(a_restored_cell_keeps_its_thread),
+-    ktest_case!(tree_operations),
+-    ktest_case!(cascade_and_promote),
+-    ktest_case!(a_child_that_ends_during_its_move),
+-    ktest_case!(an_end_told_to_the_host_leaves_its_room),
+-    ktest_case!(children_promoted_as_they_end),
+-    ktest_case!(a_child_told_gone_leaves_its_room),
+-    ktest_case!(files_count_in_the_memory_limit),
+-    ktest_case!(a_reserved_root_keeps_its_memory),
+-    ktest_case!(files_count_after_a_resume),
+-    ktest_case!(pages_no_longer_shared_count_as_they_come_back),
+-    ktest_case!(memory_lowered_while_suspended_holds),
+-    ktest_case!(memory_raised_while_suspended_holds),
+-    ktest_case!(sockets_limited_while_suspended_hold),
+-    ktest_case!(cpu_time_limited_while_suspended_holds),
+-    ktest_case!(a_suspended_cell_keeps_what_it_holds),
+-    ktest_case!(a_reserved_root_copies_file_pages),
+-    ktest_case!(kernel_endpoint_requests),
+-    ktest_case!(endless_requests_do_not_hold_the_host),
+-    ktest_case!(children_from_inside),
+-    ktest_case!(a_revoked_handle_reaches_no_other_cell),
+-    ktest_case!(fork_bomb_from_inside),
+-    ktest_case!(child_cannot_escape),
+-    ktest_case!(image_cache_untouched_by_cells),
+-    ktest_case!(a_list_goes_in_small_parts_when_memory_is_short),
++    //ktest_case!(identifiers_are_per_domain),
++    //ktest_case!(identifiers_are_never_used_twice),
++    //ktest_case!(a_cell_leaves_the_host_identifiers),
++    //ktest_case!(a_placed_cell_keeps_its_thread),
++    //ktest_case!(a_restored_cell_keeps_its_thread),
++    //ktest_case!(tree_operations),
++    //ktest_case!(cascade_and_promote),
++    //ktest_case!(a_child_that_ends_during_its_move),
++    //ktest_case!(an_end_told_to_the_host_leaves_its_room),
++    //ktest_case!(children_promoted_as_they_end),
++    //ktest_case!(a_child_told_gone_leaves_its_room),
++    //ktest_case!(files_count_in_the_memory_limit),
++    //ktest_case!(a_reserved_root_keeps_its_memory),
++    //ktest_case!(files_count_after_a_resume),
++    //ktest_case!(pages_no_longer_shared_count_as_they_come_back),
++    //ktest_case!(memory_lowered_while_suspended_holds),
++    //ktest_case!(memory_raised_while_suspended_holds),
++    //ktest_case!(sockets_limited_while_suspended_hold),
++    //ktest_case!(cpu_time_limited_while_suspended_holds),
++    //ktest_case!(a_suspended_cell_keeps_what_it_holds),
++    //ktest_case!(a_reserved_root_copies_file_pages),
++    //ktest_case!(kernel_endpoint_requests),
++    ktest_case!(holding),
++    //ktest_case!(children_from_inside),
++    //ktest_case!(a_revoked_handle_reaches_no_other_cell),
++    //ktest_case!(fork_bomb_from_inside),
++    //ktest_case!(child_cannot_escape),
++    //ktest_case!(image_cache_untouched_by_cells),
++    //ktest_case!(a_list_goes_in_small_parts_when_memory_is_short),
+ ];
+ 
+ const MIB: u64 = 1 << 20;
+@@ -953,6 +953,28 @@ fn asks() {
+     assert!(host.tree().is_empty());
+ }
+ 
++fn holding() {
++    use rhizo_control::cell::kernel;
++    use core::sync::atomic::Ordering::Relaxed;
++    for _ in 0..5 {
++        for role in [&b"flood"[..], b"hold1", b"hold8", b"hold32"] {
++            let mut host = Host::new();
++            let id = spawn(&mut host, "asker", &[role]);
++            assert!(host.set_quota(id, quota(48)));
++            host.grant_kernel(id, kernel::ALL).expect("kernel endpoint");
++            host.run_until(crate::cell::now_ns() + 100_000_000, |_| false);
++            crate::tests::ONE_MOST.store(0, Relaxed);
++            crate::tests::WAIT_MOST.store(0, Relaxed);
++            host.run_until(crate::cell::now_ns() + 1_000_000_000, |_| false);
++            let _ = core::fmt::Write::write_fmt(
++                &mut rhizo_hal::ConsoleWriter(&mut crate::arch::console::BootConsole),
++                format_args!("HOLD {} one {} us wait {} us\n", core::str::from_utf8(role).unwrap_or("?"),
++                    crate::tests::ONE_MOST.load(Relaxed) / 1000, crate::tests::WAIT_MOST.load(Relaxed) / 1000));
++            assert!(host.kill(id));
++        }
++    }
++}
++
+ /// Cells that ask the kernel without end, on every other CPU, hold neither
+ /// the host, which ends each look with the first request done past its time
+ /// and its run on time, nor a cell of another domain that asks once: each

@@ -9,9 +9,6 @@
 //! tenths of a second (`ktest_case!(name, 120)`), so `RHIZO_SHARDS` splits
 //! the suite evenly (change `shard-kernel-tests`).
 
-/// Longest look at requests since last read (measuring only).
-pub static LOOK_MOST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
 use crate::arch;
 use crate::cell::{Binds, Ending, Host, Pause, Resume};
 use crate::memory::{self, DirectMap};
