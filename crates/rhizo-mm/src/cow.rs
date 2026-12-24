@@ -719,6 +719,16 @@ impl<F: EntryFormat> PageTable<F> {
             tlb.flush_page(virt & !(size.bytes() - 1));
             mem.write_u64(slot, new);
             frames.free_copied(page, size);
+            if copies > 0 {
+                copy_group::<F>(
+                    mem,
+                    frames,
+                    tlb,
+                    slot & !(FRAME_SIZE - 1),
+                    index(virt, 0),
+                    virt,
+                );
+            }
         } else {
             mem.write_u64(slot, writable);
         }
@@ -1043,7 +1053,60 @@ fn split_large<F: EntryFormat>(
         true => frames.free_copied(part, PageSize::Small),
         false => frames.undo_copy(page, copy),
     }
+    copy_group::<F>(mem, frames, tlb, table, written, virt);
     Ok(true)
+}
+
+/// Probe (#635): the parts of a split page copied with the one written, an
+/// aligned group of them.
+const GROUP: u64 = 16;
+
+/// Probe (#635): makes the other copy-on-write parts of `written`'s group
+/// in the split page's `table` private and writable, as if written: copied
+/// if shared, in place if not. Stops at the first copy memory refuses.
+fn copy_group<F: EntryFormat>(
+    mem: &mut impl PhysicalMemory,
+    frames: &mut impl Frames,
+    tlb: &mut impl Tlb,
+    table: u64,
+    written: u64,
+    virt: u64,
+) {
+    let first = written & !(GROUP - 1);
+    let base = virt & !(crate::LARGE_PAGE_SIZE - 1);
+    for i in first..first + GROUP {
+        let slot = table + i * 8;
+        let entry = mem.read_u64(slot);
+        let flags = F::flags(entry);
+        if i == written
+            || !F::is_valid(entry)
+            || !flags.contains(PageFlags::COPY_ON_WRITE)
+            || flags.contains(PageFlags::WRITE_OR_EXEC)
+            || flags.is_writable()
+        {
+            continue;
+        }
+        let writable = F::with_clean(
+            F::with_cow(F::with_leaf_writable(entry, true), false),
+            false,
+        );
+        let part = F::address(entry);
+        let new = if frames.is_shared(part, PageSize::Small) {
+            let Some(copy) = frames.alloc_copy(part, PageSize::Small) else {
+                return;
+            };
+            mem.copy(part, copy, FRAME_SIZE);
+            Some(F::with_address(writable, copy))
+        } else {
+            None
+        };
+        mem.write_u64(slot, 0);
+        tlb.flush_page(base + i * FRAME_SIZE);
+        mem.write_u64(slot, new.unwrap_or(writable));
+        if new.is_some() {
+            frames.free_copied(part, PageSize::Small);
+        }
+    }
 }
 
 /// Copies made in the table of a split 2 MiB page, counted in bits of the
