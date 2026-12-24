@@ -1170,7 +1170,8 @@ fn spawns() {
         (
             Ending::Killed,
             "kernel 0\nfork 0 2\ngift gift\nup hi\ncontrol 0\nprogram 0 3\n\
-             again 17\nwider 13\nmissing 2\ntemplate 0 4\ntemplate 0 5\n\
+             again 17\nwider 13\nmissing 2\nno memory 12\nno cpu 62\n\
+             no sockets 105\ntemplate 0 4\ntemplate 0 5\n\
              no template 22\nnarrow 0\nnarrow wider 13\nreparent 0\nback 0\n\
              promote 0\ngone 13\n"
                 .into()

@@ -7,8 +7,9 @@
 //! host from the saved files. Before it is written it is loaded once, and
 //! refused if its warm-up changes any file (change `warm-up-at-load`).
 
+use crate::chat;
 use crate::client::Client;
-use crate::module::{self, Contents, Manifest, ModuleFile, Toml, Value};
+use crate::module::{self, Contents, Manifest, ModuleFile, Table, Toml, Value};
 use crate::proxy::{Config, Lock, Pin, Proxy};
 use crate::review;
 use crate::screen;
@@ -74,8 +75,9 @@ fn save(client: &mut Client, cell: u32) -> Result<Vec<u8>, String> {
 }
 
 /// The manifest of a module built from `lock` (its bytes) into a tree of
-/// digest `tree`
-/// by the interpreter `python`.
+/// digest `tree` by the interpreter `python`. Its least limits are those
+/// `rhizo chat` gives its own module, so that an `add` that asks for none
+/// makes a cell that can answer.
 fn manifest(
     o: &Options,
     arch: &str,
@@ -103,6 +105,17 @@ fn manifest(
     if !o.imports.is_empty() {
         doc.top.insert("warm_up".into(), s(&o.imports.join(",")));
     }
+    doc.tables.insert(
+        "min_limits".into(),
+        Table::from([
+            ("memory".to_string(), Value::Int(chat::PYTHON_MEMORY)),
+            ("cpu".to_string(), s("unlimited")),
+            (
+                "sockets".to_string(),
+                Value::Int(chat::PYTHON_SOCKETS.into()),
+            ),
+        ]),
+    );
     Manifest::new(doc)
 }
 
@@ -549,6 +562,10 @@ mod tests {
             .unwrap()
             .manifest;
         assert_eq!(back, m);
+        assert!(
+            text.ends_with("\n[min_limits]\ncpu = \"unlimited\"\nmemory = 33554432\nsockets = 2\n"),
+            "{text}"
+        );
         for line in [
             "name = \"demo\"",
             "version = \"1.0\"",

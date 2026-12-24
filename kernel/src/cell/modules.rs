@@ -475,6 +475,10 @@ impl Host {
             sockets: asked.sockets.max(m.min.sockets),
             cells: asked.cells.max(m.min.cells),
         };
+        // A module of files alone makes no cell.
+        if m.files.is_none() {
+            can_run(limits, true)?;
+        }
         let caps = &entry.caps;
         if limits.memory > caps.memory
             || limits.cpu_ns > caps.cpu_ns

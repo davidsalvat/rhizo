@@ -277,6 +277,11 @@ the core-private caches out of the timing channels.
 
 - **Not the default.** It costs density: the CPUs stay idle when their
   domain is idle, and work is never stolen across the set's edge.
+- **For isolation, not speed.** Two domains that talk a lot do better on
+  one CPU, even where the kernel issues a predictor barrier between them:
+  a channel round trip there took 2.9 µs with the barrier, and 56 µs with
+  a CPU for each, since every message wakes an idle CPU (Xeon 6975P-C, a
+  VM inside a VM; no figure for bare metal).
 - **Rules.** The boot CPU and at least one other CPU stay shared.
 - **What it leaves shared:** the last-level cache, memory bandwidth, the
   kernel's locks and the card.
