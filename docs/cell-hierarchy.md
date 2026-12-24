@@ -142,8 +142,12 @@ from its parent's budget when it is created, and come back when it ends.
   link-local addresses (cloud metadata) and the card's network. On QEMU's user
   network the gateway leads to the host's 127.0.0.1, so no cell can
   reach a database or development server on the host. The only
-  exceptions are the model endpoint the host grants, the package proxy
-  for builder cells, and what `rhizo up --allow` opens.
+  exceptions:
+  - the model endpoint `--llm` names, for that cell, its copies and those
+    of its children whose own policy names that endpoint;
+  - the package proxy, for builder cells;
+  - what `rhizo up --model` and `--allow` open, for every cell whose
+    policy allows it.
 - **The kernel knows addresses, not names.**
   - Allowing a DNS resolver allows exfiltration through DNS names.
   - An address shared by a CDN reaches every site behind it.
