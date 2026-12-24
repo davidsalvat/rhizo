@@ -2921,19 +2921,20 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         std::fs::write(&l, format!("numpy==2.5.4 --hash=sha256:{sha}\n"))
             .map_err(|e| e.to_string())?;
         let out = files.to_string_lossy().into_owned();
+        let l = l.to_string_lossy().into_owned();
         measured(
             &[
                 "module",
                 "build",
+                &l,
                 "--name",
                 "numpy",
                 "--version",
                 "2.5",
                 "--offline",
                 "--out",
-                &out,
             ],
-            &l,
+            Path::new(&out),
         )?;
         for _ in 0..3 {
             stage(&files.join("numpy-2.5.rzmod"))?;

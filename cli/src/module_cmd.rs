@@ -205,12 +205,20 @@ fn load(dir: &Dir, paths: &Paths, file: &Path, unsigned: bool, now: u64) -> Resu
     let a = module::admit(&bytes, sig.as_deref(), trust.as_ref(), &arch, &loaded).map_err(at)?;
     if std::env::var_os("MEASURE_STAGE").is_some() {
         let t0 = std::time::Instant::now();
-        stage(&mut client, &bytes, &arch, None)?;
+        stage(&mut client, &bytes, &arch, None, false)?;
         stage(
             &mut client,
             &bytes,
             &arch,
             Some(&dir.0.join("proxy/cache/sha256")),
+            false,
+        )?;
+        stage(
+            &mut client,
+            &bytes,
+            &arch,
+            Some(&dir.0.join("proxy/cache/sha256")),
+            true,
         )?;
         println!(
             "MEASURE files first took {:.3?} with its checks",
@@ -259,6 +267,7 @@ fn stage(
     bytes: &[u8],
     arch: &str,
     wheels: Option<&Path>,
+    live: bool,
 ) -> Result<(), String> {
     let limit = || Some(std::time::Instant::now() + std::time::Duration::from_secs(240));
     struct NoFrames;
@@ -274,8 +283,17 @@ sys.path.insert(0, '/app')
 import rhizo_module
 SITE = os.path.join(os.path.dirname(os.__file__), 'site-packages')
 print('ready', flush=True)
-while not os.path.exists(SITE) and not os.path.exists('/build/wheels'):
+while not os.path.exists(SITE) and not os.path.exists('/build/wheels') and not os.path.exists('/build/go'):
     time.sleep(0.01)
+if os.path.exists('/build/go'):
+    os.makedirs('/build/wheels')
+    for sha in sorted(os.listdir('/build/parts')):
+        d = '/build/parts/' + sha + '/'
+        with open('/build/wheels/' + sha, 'wb') as out:
+            for part in sorted(os.listdir(d)):
+                with open(d + part, 'rb') as f:
+                    out.write(f.read())
+                os.unlink(d + part)
 if os.path.exists('/build/wheels'):
     t0 = time.monotonic()
     args, sys.argv = sys.argv, sys.argv[:1]
@@ -342,30 +360,56 @@ rhizo_module.serve('repl:python', sys.argv[1:])
     };
     until(client, id, reply.id, Some("stage"), "ready", limit())?;
     mark("start to ready".into());
-    client.call(&Request::Suspend(id))?;
-    let saved = crate::build::save(client, id)?;
-    client.call(&Request::Kill(id))?;
-    mark(format!("save ({} bytes)", saved.len()));
-    let machine = match arch {
-        "aarch64" => rhizo_cell::elf::Machine::Aarch64,
-        _ => rhizo_cell::elf::Machine::X86_64,
+    let (id, watch) = if live {
+        let write = |client: &mut Client, path: Vec<u8>, data: &[u8]| {
+            client
+                .call(&Request::WriteFile {
+                    cell: id,
+                    path,
+                    data: data.to_vec(),
+                })
+                .map(|_| ())
+        };
+        for (path, data) in &files {
+            let sha = String::from_utf8_lossy(&path[path.len() - 64..]).into_owned();
+            for (i, part) in data.chunks((1 << 20) - 4096).enumerate() {
+                write(
+                    client,
+                    format!("/build/parts/{sha}/{i:05}").into_bytes(),
+                    part,
+                )?;
+            }
+        }
+        write(client, b"/build/go".to_vec(), b"")?;
+        mark("LIVE, written".into());
+        (id, reply.id)
+    } else {
+        client.call(&Request::Suspend(id))?;
+        let saved = crate::build::save(client, id)?;
+        client.call(&Request::Kill(id))?;
+        mark(format!("save ({} bytes)", saved.len()));
+        let machine = match arch {
+            "aarch64" => rhizo_cell::elf::Machine::Aarch64,
+            _ => rhizo_cell::elf::Machine::X86_64,
+        };
+        let mut snap = rhizo_snapshot::Snapshot::from_bytes(saved, machine, rhizo_snapshot::crc32c)
+            .map_err(|e| format!("{e:?}"))?;
+        let mut fs = snap.files();
+        for (path, data) in &files {
+            fs.put_file(path, data).map_err(|e| format!("{e:?}"))?;
+        }
+        snap.set_files(&fs);
+        let staged = snap.export(&NoFrames, rhizo_snapshot::crc32c);
+        mark(format!("files in ({} bytes)", staged.len()));
+        let reply = crate::send_load(client, staged, false, Placement::root(), Vec::new())?;
+        let Body::Cell(id) = reply.body else {
+            return Err("no cell".into());
+        };
+        mark("load".into());
+        let watch = client.call(&Request::Output(id))?.id;
+        client.call(&Request::Resume(id))?;
+        (id, watch)
     };
-    let mut snap = rhizo_snapshot::Snapshot::from_bytes(saved, machine, rhizo_snapshot::crc32c)
-        .map_err(|e| format!("{e:?}"))?;
-    let mut fs = snap.files();
-    for (path, data) in &files {
-        fs.put_file(path, data).map_err(|e| format!("{e:?}"))?;
-    }
-    snap.set_files(&fs);
-    let staged = snap.export(&NoFrames, rhizo_snapshot::crc32c);
-    mark(format!("files in ({} bytes)", staged.len()));
-    let reply = crate::send_load(client, staged, false, Placement::root(), Vec::new())?;
-    let Body::Cell(id) = reply.body else {
-        return Err("no cell".into());
-    };
-    mark("load".into());
-    let watch = client.call(&Request::Output(id))?.id;
-    client.call(&Request::Resume(id))?;
     until(client, id, watch, Some("stage"), "warm", limit())?;
     mark("to warm".into());
     client.call(&Request::Freeze(id))?;
