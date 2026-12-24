@@ -1,5 +1,5 @@
-# Measurement branch, never merged: what clearing the branch history costs on
-# the Arm runners' CPU (change `contain-speculation`, task 9.1).
+# Measurement branch, never merged: main and `generic-host-calls`
+# (change `contain-speculation`, task 7.1) in turns on one machine.
 name: bench
 on:
   push:
@@ -7,20 +7,35 @@ on:
 permissions:
   contents: read
 jobs:
-  history:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+  pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5]
+        n: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: generic-host-calls
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          qemu: qemu-system-x86
+          sources: "true"
       - run: |
-          {
-            lscpu | grep -i 'model name\|vendor'
-            cat /sys/devices/system/cpu/vulnerabilities/spectre_v2
-            [ -e /dev/kvm ] && echo kvm || echo "no kvm"
-            gcc -O2 -Wall -o stores tools-probe/stores.c && ./stores
-          } 2>&1 | tee probe.txt
-          echo "::notice title=probe::$(sed -e 's/%/%25/g' probe.txt | tr '\n' '|')"
+          grep -m1 'model name' /proc/cpuinfo
+          base=$(git merge-base HEAD origin/main)
+          git worktree add ../before "$base"
+          for r in 1 2 3 4; do
+            for d in before after; do
+              if [ $d = before ]; then w=../before; else w=.; fi
+              (cd $w && cargo xtask --arch x86_64 bench --env ci --vmm qemu-microvm --no-reference --no-icount --output "$GITHUB_WORKSPACE/$d-$r.json") > $d-$r.log 2>&1 || tail -30 $d-$r.log
+            done
+          done
+          ls -la ./*.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pair-${{ matrix.n }}
+          path: "*-?.json"
