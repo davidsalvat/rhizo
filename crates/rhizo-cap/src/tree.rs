@@ -2459,7 +2459,8 @@ impl Tree {
             if n.on_parent_end == OnParentEnd::Promote && self.in_module(n.id) {
                 return Err("a cell that may leave a module budget");
             }
-            if count > 0 && !n.limits.bounded() {
+            let budgeted = n.modules().budget() != modules::Budget::ZERO;
+            if (count > 0 || budgeted) && !n.limits.bounded() {
                 return Err("children under unbounded limits");
             }
             if n.depth == 0 || n.depth > DEPTH_MAX || (n.is_root() != (n.depth == 1)) {

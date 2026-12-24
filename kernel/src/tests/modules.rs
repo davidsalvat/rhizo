@@ -103,7 +103,7 @@ fn module_budgets_are_set_aside() {
     // `cells` live under roots of `mib` MiB together, `more` frames in use
     // by a suspended one.
     let whole = |host: &mut Host, mib: u64, cells: &[u32], more: u64, when: &str| {
-        let used = |&c: &u32| host.counted_frames(c).expect("live");
+        let used = |&c: &u32| host.charged_frames(c).expect("live");
         let used: u64 = cells.iter().map(used).sum::<u64>() + more;
         let set = memory::RESERVE.frames();
         assert_eq!(set + used, mib * MIB / FRAME_SIZE, "{when}");
@@ -134,10 +134,10 @@ fn module_budgets_are_set_aside() {
     assert!(host.drop_template(echo));
 
     let agent = spawn(host, "idle", &[]);
-    assert!(host.set_limits(agent, limit(24), 0));
+    assert!(host.set_limits(agent, limit(24), 4));
     host.set_modules(agent, budget(8)).expect("a policy");
     assert!(
-        !host.set_limits(agent, Quota::NONE, 0),
+        !host.set_limits(agent, Quota::NONE, 4),
         "no budget without a limit"
     );
     let copy = host.fork(agent, 1).expect("a copy")[0];
@@ -173,8 +173,8 @@ fn module_budgets_are_set_aside() {
         limits: Limits {
             memory: 24 * MIB,
             cpu_ns: u64::MAX,
-            sockets: 64,
-            cells: 0,
+            sockets: 16,
+            cells: 4,
         },
         modules: budget(8),
         ..Spec::default()
@@ -185,7 +185,7 @@ fn module_budgets_are_set_aside() {
 
     // Under a parent, whose limit holds it whole, and out again.
     let parent = spawn(host, "idle", &[]);
-    assert!(host.set_limits(parent, limit(40), 4));
+    assert!(host.set_limits(parent, limit(40), 8));
     host.set_modules(parent, budget(8)).expect("a policy");
     host.place(loaded, parent, spec, 0).expect("placed");
     whole(host, 64, &[agent, parent, loaded], 0, "placed under");
