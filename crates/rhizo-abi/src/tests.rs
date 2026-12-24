@@ -56,7 +56,7 @@ impl Services for FakeServices {
         out.fill(0xa5);
         self.random += out.len() as u64;
     }
-    fn wanted(&mut self, _cell: u32, _began: &mut u64) -> bool {
+    fn wanted(&mut self, _cell: u32) -> bool {
         self.wanted
     }
     fn can_store(&mut self, bytes: u64, holds: u64) -> bool {

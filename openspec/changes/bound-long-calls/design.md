@@ -84,10 +84,9 @@ A call with a long range works in pieces. After each piece that is not the
 last it looks once:
 
 - **the host wants the cell:** `CLAIM` holds its number (one load), or
-- **its time is up:** the call has run for a time slice (10 ms) since the
-  first look of this turn. The slice itself has no end written down: a cell
-  gives up its CPU at the second timer tick. So a call keeps its own time,
-  and a switch of cells pays nothing for it.
+- **its slice is over:** 10 ms have passed since this CPU took the cell. The
+  scheduler writes that time already, to charge the cell for its slice, so a
+  switch of cells pays nothing for the look.
 
 The second is needed as much as the first. The CPU the host runs on runs
 cells too, and there it claims nothing: it waits for the slice to end.
@@ -97,17 +96,17 @@ cells too, and there it claims nothing: it waits for the slice to end.
 - **On another CPU, claimed by the host: one piece.** The 5 ms of #619 is
   for this case.
 - **On the host's own CPU: a slice.** No cut can make it 5 ms, as the host
-  has no way to ask. A call gives the CPU up one budget (10 ms) and one piece
-  after its first look. Two long calls in a row make it what was left of the
-  first, plus that. Measured: 6.7 + 10.1 ms, where main made the host wait
-  105 ms.
+  has no way to ask.
 
-Calls that each end before their budget do not add up. A tick that comes
-during a call is pending, and taken on the way back to the cell, before its
-next call. Each of the two ticks that end a slice comes late by at most one
-such call. So a cell keeps its CPU for at most two ticks, two budgets and two
-pieces, about 41 ms, where one that only computes keeps it for two ticks,
-20 ms. All of it is charged to its domain.
+A slice ends at its second timer tick, so a cell that only computes keeps its
+CPU for two ticks at most, 20 ms. Long calls add one piece to that, however
+many come in a row and however short of a slice each one ends. A tick that
+comes during a call is pending, and taken on the way back to the cell, before
+its next call. Past 10 ms, every call gives up the CPU after its first piece.
+
+Measuring from the call's own start, instead, was tried: a slice could then
+hold the rest of one call and 10 ms of the next, 16.8 ms measured on KVM, and
+by reading up to two ticks and two such calls, about 41 ms.
 
 If either holds, the call stores its progress (D2), the thread goes back to
 its instruction and stays runnable, and the call gives `Outcome::Yield`.
