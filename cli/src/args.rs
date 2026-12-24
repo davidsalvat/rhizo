@@ -22,12 +22,13 @@ Commands:
       --accelerator <spec>   Register an accelerator the VM's broker serves,
                              which `run --accel` gives cells handles on
                              (protocol 6): fake (the deterministic engine)
-      --pin                  Each vCPU on a host core of its own (QEMU,
-                             Cloud Hypervisor), for exclusive CPU sets
+      --pin                  Each vCPU on a host core of its own, for
+                             exclusive CPU sets
       --production           Refuse a host unfit for tenants that do not
                              trust each other (open CPU vulnerabilities,
                              shared hyperthreads, merged pages, swap)
-                             instead of warning
+                             instead of warning, and exclusive CPU sets
+                             without --pin
                              The deny floor no egress policy reaches holds
                              the host's own addresses, private networks
                              (10/8, 172.16/12, 192.168/16, 100.64/10),
@@ -292,7 +293,9 @@ Commands:
       --mem <size>           The fake engine's device memory (default 1G)
       --server <url>         The llama-server (http://host:port), up, started
                              with --cache-ram 0, and with a slot (-np) for
-                             each domain that works at the same time
+                             each domain that works at the same time. Close
+                             its port to all but this broker, which alone
+                             keeps the domains apart
       --model <file|name>    The GGUF file llama serves, for the
                              fingerprint; the hosted model's name for api
       --api-key-env <var>    The variable holding the API key, which stays
