@@ -504,10 +504,18 @@ impl Host {
     #[inline(always)]
     pub(super) fn copies(&mut self, id: u32, n: usize, siblings: bool) -> Option<Copies> {
         let (mut parent, wake) = self.take_cell(id)?;
-        let limited = parent.cell.quota.memory != u64::MAX;
-        if siblings && limited && !self.admits_copies(id, n) {
-            self.requeue(parent, wake);
-            return None;
+        let memory = parent.cell.quota.memory;
+        let limited = memory != u64::MAX;
+        if limited {
+            if siblings && !self.admits_copies(id, n) {
+                self.requeue(parent, wake);
+                return None;
+            }
+            if !siblings || !self.is_root(id) {
+                // The copies' limits come out of its parent's (a cell's own
+                // copy: out of its own) once they are in the tree.
+                parent.cell.quota.memory = u64::MAX;
+            }
         }
         let pt = PageTable::<Format>::from_root(parent.cell.root);
         // Pages still pending from a lazy resume come back first; short of
@@ -515,6 +523,7 @@ impl Host {
         if let Some(lazy) = parent.demand.lazy.as_mut()
             && !lazy.finish(&pt, &parent.frames)
         {
+            parent.cell.quota.memory = memory;
             self.requeue(parent, wake);
             return None;
         }
@@ -524,19 +533,13 @@ impl Host {
             true => parent.fs.sockets().collect(),
             false => Vec::new(),
         };
-        // The limit of a copy that is no root comes out of its parent's.
-        let carved = limited && (!siblings || !self.is_root(id));
         let mut children = Vec::with_capacity(n);
         for _ in 0..n {
             if !may_copy(&parent.cell) {
                 break;
             }
-            let mut cell = parent.cell.clone();
-            if carved {
-                cell.quota.memory = u64::MAX; // until it is in the tree
-            }
             let Some(child) = self.child_of(
-                cell,
+                parent.cell.clone(),
                 parent.fs.clone(),
                 parent.demand.wx.clone(),
                 parent.output.is_some(),
@@ -546,6 +549,7 @@ impl Host {
             };
             children.push(child);
         }
+        parent.cell.quota.memory = memory;
         // The parent lost write access to everything it shares: drop what its
         // TLB still caches (on other CPUs, when it next runs there).
         user::flush_user(parent.cell.root, parent.tag);
