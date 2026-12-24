@@ -9,8 +9,10 @@ use rhizo_mm::heap::{Heap, PageSource};
 
 /// Pages for the heap: contiguous frames, used through the direct map.
 /// Single pages (most of them carved into small blocks, kept until the heap
-/// trims) come from the top of memory, so they do not split the free runs
-/// that large allocations such as snapshots need.
+/// trims) and runs of several come from the top of memory, so they do not
+/// split the free runs that large allocations such as snapshots need, nor
+/// the 2 MiB blocks cells free and reports give back (design D4 of
+/// `report-what-stays-free`).
 #[derive(Debug)]
 struct FramePages;
 
@@ -19,7 +21,7 @@ impl PageSource for FramePages {
         let phys = with_frames(|f| {
             let phys = match count {
                 1 => f.alloc_high(),
-                _ => f.alloc_contiguous(count),
+                _ => f.alloc_contiguous_high(count),
             };
             #[cfg(feature = "cells")]
             if phys.is_some() {
