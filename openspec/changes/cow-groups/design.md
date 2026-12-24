@@ -29,7 +29,7 @@ No measured program writes 4 to 7 groups of one page.
   - A page written once, such as Node's four or the one byte a copy writes per request (`cell.large_write_bytes`), pays 4 KiB, not a group.
   - The probe copied the group at the split already, and paid for it: Node's fork took 2,284 KiB against 2,038, and `large_write_bytes` would grow by 60 KiB.
 - **Every later write** in a split table (a copy counted in the entry above, as today) copies the part written, then the other parts of its group (`copy_group`). Which parts, D5 says.
-- **The bytes it saves.**
+- **The bytes it saves** follow from the count, not from a run (the probe copied the group at the split).
   - MicroPython's 16 writes become 3 or 4 faults, with no promotion: 272 KiB a fork against 2,124 (run 51533548337, g64 at the split; the second write's group covers the first part, so the bytes are the same).
   - A dense writer reaches `PROMOTE` in fewer faults.
 - **Table frames.** Unchanged: one per split page, as today.
@@ -54,9 +54,15 @@ Which parts are private is in the table: an entry that is writable, or not copy-
 ## D4. Memory refused, and what a limited cell is charged
 
 - **The written part goes first.** `copy_group` runs after the written part is copied and mapped. So the fault is resolved whatever the group gets.
-- **A refusal stops the group.** The first `alloc_copy` the frames refuse ends it. That covers no free frame, and the floor kept for limited cells (`cells_may_take`). The parts copied so far stay private. The rest stay copy-on-write, and are copied one at a time if written later. Never an error, never a fault left unresolved.
-- **The charge.** A copy of a shared anonymous frame replaces a reference the cell was already charged for (`CopyFrames`, design D1 of `add-cell-quotas`). So a group charges a limited cell nothing new, and cannot bring it to its limit.
-  - What it takes is free memory: at most `GROUP − 1` frames more than today per fault, which are the bytes D9 measures.
+- **The group never takes from the reserve, nor waits.** Its parts come from `Frames::alloc_spare`, new, whose default is `alloc`.
+  - In the kernel, `CopyFrames::alloc_spare` takes a frame only while memory is above its low mark (`memory::low()` false: free frames at least the kept frames plus `WATERMARK`).
+  - It never drops the images kept loaded, and never waits for a balloon report, as `KernelFrames::alloc` does for a frame a cell asked for.
+  - So a VM near its reserve stops copying groups at the low mark, before the reserve. Its writes keep copying one part each, from the reserve as today.
+- **A refusal stops the group.** The first refused part ends it. The parts copied so far stay private. The rest stay copy-on-write, and are copied one at a time if written later. Never an error, never a fault left unresolved.
+- **What stops many forks eating free memory.**
+  - A group takes at most `GROUP − 1` frames per fault, only from the free memory above the low mark.
+  - A copy of a shared anonymous part replaces a reference the cell was already charged for (`CopyFrames`, design D1 of `add-cell-quotas`). A limited cell's meter counted the whole 2 MiB page when it got it. So a group charges nothing new: the frames it takes are within what the cell is already charged for, and cannot bring it to its limit.
+  - At worst, a cell holds `GROUP` times the parts it wrote, and never more than the 2 MiB pages its meter counts.
   - The page cache's frames are never in a split 2 MiB page: they are 4 KiB file pages.
 
 ## D5. Which parts of the group
@@ -91,6 +97,11 @@ For each other part of the group:
   - Its default calls `flush_page` per part, so x86_64 issues one `invlpg` each, as now.
   - On AArch64 it issues one `dsb ishst`, then a `tlbi vaae1is` per part, then one `dsb ish; isb`. That is the pattern #497 gives `flush_pages`.
   - `CellTlb::flush_some` holds the cell's other CPUs first (`Gang::hold_others`), as its `flush_pages` does.
+- **Another thread of the cell writing in the group on another CPU.** The fault is resolved under the cell's lock, as every copy-on-write fault is (`SHARING`, the gang's lock), so a second fault waits for the whole group.
+  - **Writes.** A write of the other thread to a part of the group finds the part copy-on-write, cleared, or read-only in its TLB. It faults, waits for the lock, and then finds the part writable: resolved with only a flush of its address.
+  - **Reads.** A read in the window between clearing and the flush may use a stale translation of the old frame. That frame is shared, so no holder writes it, and it holds what the copy holds.
+  - **On x86_64**, the other CPUs are kept out of the cell's code from the first flush until the lock is released (`hold_others`, the shootdown), as for one part today.
+  - The group only widens the window from 1 to `GROUP` entries. No entry is ever seen half written: each is one aligned 8-byte store.
 
 ## D7. Snapshots
 
