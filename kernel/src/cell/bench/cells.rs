@@ -836,7 +836,7 @@ pub(super) fn syscall_ticks() -> u64 {
 
 /// Endpoint rights of a channel that sends and receives, and one that
 /// also carries handles.
-const TALK: rhizo_cap::Rights = rhizo_cap::Rights::SEND.union(rhizo_cap::Rights::RECEIVE);
+pub(super) const TALK: rhizo_cap::Rights = rhizo_cap::Rights::SEND.union(rhizo_cap::Rights::RECEIVE);
 const CARRY: rhizo_cap::Rights = TALK.union(rhizo_cap::Rights::CARRY);
 
 /// The figures of channels and handles (task 2.9 of `add-cell-hierarchy`,

@@ -80,6 +80,25 @@ pub fn bench(console: &mut impl Console) {
         crate::workloads::run(console, workload);
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if crate::smp::count() > 1 {
+        use crate::arch::speculation::{PARTS, has_barrier};
+        let mut c = rhizo_hal::ConsoleWriter(console);
+        let _ = writeln!(c, "PROBE smp has_barrier={}", has_barrier());
+        for round in 0..3 {
+            for (parts, name) in [(0, "none"), (3, "both")] {
+                PARTS.store(parts, Ordering::Relaxed);
+                let (sets, n) = multi_core::rtt_apart(true);
+                let (free, m) = multi_core::rtt_apart(false);
+                let _ = writeln!(
+                    c,
+                    "PROBE smp round={round} {name}: sets_rtt={sets} barriers_x100={n} \
+                     free_rtt={free} barriers_x100={m}"
+                );
+            }
+        }
+        let _ = writeln!(c, "PROBE end");
+    }
     if crate::smp::count() > 1 {
         let (serial, parallel, wake, calls_serial, calls_parallel) = multi_core();
         let (one, four, shootdown) = parallel_threads();
