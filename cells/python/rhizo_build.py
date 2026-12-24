@@ -33,7 +33,9 @@ wheels: that of the lockfile's `N`th project, by normalized name, in the files
 `/build/wheels/N-0`, `N-1` and on, then an empty `/build/wheels/all`. It checks
 them against the lockfile, installs and compiles them as above, prints `tree
 <digest>` and waits for `/build/wheels/import`: until then nothing of a wheel
-runs, so the digest is that of this script and interpreter. Then it imports
+runs, so the digest is that of this script and interpreter. It refuses to start
+with files in `site-packages`: the interpreter ran their `.pth` files and
+`sitecustomize` before this script. Then it imports
 each `MODULE` and serves, as above. Run with no argument (as `pack_stdlib.py`
 runs it to find the modules it imports), it does nothing.
 
@@ -239,6 +241,8 @@ def serve(modules):
 
 
 def load(modules):
+    if os.path.isdir(SITE) and os.listdir(SITE):
+        fail("site-packages holds files already, which may have run")
     # What this process still imports for itself comes from no wheel.
     sys.path[:] = [p for p in sys.path if p != SITE]
     with open(LOCK) as f:

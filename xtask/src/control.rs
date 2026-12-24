@@ -5403,7 +5403,10 @@ fn written_wheels(
         return Err(format!("the builder printed {tree:?}, the load:\n{before}"));
     }
     // Files Python runs by itself when it starts, and modules named as those
-    // the script imports.
+    // the script imports: at its start (`json`, `hashlib`, `zlib`), while it
+    // compiles (`warnings`, for the escape in `odd.py`; nothing else is
+    // imported before the digest), and to serve (`rhizo_module`, which
+    // imports `ast` first).
     let mark = |name: &str| format!("import sys; print('MARK {name}', flush=True)\n").into_bytes();
     let mut files = vec![(
         "early/__init__.py".to_string(),
@@ -5416,10 +5419,13 @@ fn written_wheels(
         "json.py",
         "hashlib.py",
         "zlib.py",
+        "warnings.py",
         "rhizo_module.py",
+        "ast.py",
     ] {
         files.push((name.to_string(), mark(name)));
     }
+    files.push(("odd.py".to_string(), b"ODD = '\\d'\n".to_vec()));
     let files: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (n.as_str(), &d[..])).collect();
     let wheel = crate::hostnet::wheel(&files);
     let at = std::env::temp_dir().join(format!("rhizo-early-{}.whl", std::process::id()));
@@ -5428,7 +5434,8 @@ fn written_wheels(
     let _ = std::fs::remove_file(&at);
     let lock = format!("early==1.0 --hash=sha256:{}\n", sha?);
     let (before, after) = load(&lock, &wheel, "early")?;
-    if before.lines().count() != 1 || after != "imported early\nwarm\n" {
+    let early = before.contains("MARK") || before.contains("imported early");
+    if early || after != "imported early\nwarm\n" {
         return Err(format!(
             "something of a wheel ran by itself: before the digest:\n{before}after it:\n{after}"
         ));
