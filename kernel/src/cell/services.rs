@@ -71,6 +71,14 @@ impl Services for KernelServices<'_> {
         cells_may_take(bytes)
     }
 
+    fn set_aside(&mut self, bytes: u64, counted: u64) -> bool {
+        set_aside(bytes, counted)
+    }
+
+    fn release(&mut self) {
+        memory::release_aside();
+    }
+
     fn make_room(&mut self) {
         closing_gives_way(0);
     }
@@ -99,8 +107,8 @@ impl Services for KernelServices<'_> {
         signals::return_page()
     }
 
-    fn disk_wanted(&mut self) {
-        volumes::send(now_ns());
+    fn disk_wanted(&mut self, fs: &Fs) {
+        volumes::send(now_ns(), Some(fs));
     }
 
     fn random(&mut self, out: &mut [u8]) {
@@ -122,7 +130,7 @@ impl Services for KernelServices<'_> {
         // The domain is filled in by the control kernel (0); repeats are
         // folded per cell, kind and second (spec `networking`, "Denial
         // storm").
-        crate::audit::deny(
+        crate::audit::caused(
             rhizo_control::audit::Kind::Egress,
             cell,
             0,

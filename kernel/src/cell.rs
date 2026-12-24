@@ -23,7 +23,7 @@ use rhizo_abi::{
 };
 use rhizo_cell::elf::{ElfError, Image};
 use rhizo_cell::images::{self, Images};
-use rhizo_cell::memory::Pager;
+use rhizo_cell::memory::{Paged, Pager};
 use rhizo_cell::quota::{Meter, Metered, Quota};
 use rhizo_cell::space::{self, Frames, WxRanges};
 use rhizo_cell::threads::Wait;
@@ -83,9 +83,11 @@ pub use accel::AccelBind;
 pub use accel::{FAKE_MODEL, hosted_model};
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use agent::*;
-#[cfg(feature = "control")]
-pub use asks::wire_egress;
+#[cfg(feature = "ktest")]
+pub use asks::last_look;
 use asks::{ASKED, asked};
+#[cfg(feature = "control")]
+pub use asks::{wire_egress, wire_limits, wire_modules};
 #[cfg(feature = "bench-cell")]
 pub use bench::*;
 #[cfg(feature = "control")]
@@ -115,6 +117,8 @@ pub use signals::Posted;
 use slice::*;
 pub use snapshot::*;
 pub use sockets::*;
+#[cfg(feature = "ktest")]
+pub use views::set_last_view;
 use views::*;
 #[cfg(any(feature = "ktest", feature = "control", feature = "bench-cell"))]
 pub use volumes::Binds;
@@ -123,7 +127,9 @@ use volumes::Binds;
 pub use volumes::abandon_volume_request;
 use volumes::disk_looked;
 #[cfg(feature = "ktest")]
-pub use volumes::{VolumeBind, VolumeError, detach_volume, volume_result, volumes_change};
+pub use volumes::{VolumeBind, detach_volume, hold_volume_sends, volume_asked};
+#[cfg(any(feature = "ktest", feature = "bench-cell"))]
+pub use volumes::{VolumeError, volume_commits, volume_result, volumes_change};
 
 /// How long a snapshot transfer through the network card may take for each
 /// [`TRANSFER_STEP`] bytes, to connect and to end (design D2 of
@@ -162,7 +168,37 @@ pub enum Ending {
     Signal(i32),
 }
 
+/// The next identifier of a cell or a domain, which share one space.
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+/// Where the host stops getting identifiers for cells. The rest is for what
+/// cannot be refused, the domains of cells promoted as their parents end
+/// (change `refuse-to-reuse-ids`). It holds twice the cells there can be:
+/// with no new cell and no move each live cell is promoted once at most,
+/// and never the parent that ends, so fewer than `CELLS_MAX`; and each CPU
+/// can be past the check with one identifier still to take.
+const CELL_IDS: u32 = u32::MAX - 2 * rhizo_cap::limits::CELLS_MAX;
+const _: () = assert!(MAX_CPUS < rhizo_cap::limits::CELLS_MAX as usize);
+/// Where they stop for what a cell asks for (children, moves), so that no
+/// cell leaves the host without.
+const ASKED_IDS: u32 = 1 << 31;
+
+/// Whether fewer than `limit` identifiers were given.
+fn ids_below(limit: u32) -> bool {
+    NEXT_ID.load(Ordering::Relaxed) < limit
+}
+
+/// An identifier no cell or domain had in this boot; `None` once they run
+/// out. They key claims, grants, sockets and what a domain shares, so one
+/// used twice would give a cell what was another's.
+fn new_id() -> Option<u32> {
+    ids_below(CELL_IDS).then(|| NEXT_ID.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Makes `next` the next identifier; returns what it was.
+#[cfg(feature = "ktest")]
+pub fn set_next_id(next: u32) -> u32 {
+    NEXT_ID.swap(next, Ordering::Relaxed)
+}
 /// The kernel's generator, seeded from the hardware by [`init`]: each cell
 /// splits its own off it (design D2 of `add-crypto-random`).
 static RANDOM: Global<Batched> = Global::new(Batched::new(Generator::from_key([0; 32])));
@@ -171,7 +207,6 @@ static RANDOM_STRONG: AtomicBool = AtomicBool::new(false);
 
 /// Fills `out` from the kernel's generator (after [`init`]); `false` if it
 /// was not seeded from the hardware, so `out` is predictable.
-#[cfg(feature = "control")]
 pub fn random_bytes(out: &mut [u8]) -> bool {
     RANDOM.with(|g| g.fill(out));
     RANDOM_STRONG.load(Ordering::Relaxed)
@@ -209,7 +244,8 @@ pub fn init(smp: Option<u16>) -> usize {
         use core::fmt::Write;
         let _ = writeln!(
             rhizo_hal::ConsoleWriter(&mut BootConsole),
-            "rhizo: speculation: this CPU lacks {missing}{}",
+            "{}{missing}{}",
+            rhizo_core::speculation::REPORT,
             missing.remedy()
         );
     }

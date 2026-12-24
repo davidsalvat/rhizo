@@ -13,6 +13,8 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(root_adds_need_the_operator),
     ktest_case!(an_add_waits_for_no_former_parent),
     ktest_case!(approvals_are_of_the_module_shown),
+    ktest_case!(an_approval_names_what_was_shown_and_holds_once),
+    ktest_case!(a_waiting_delegation_shows_what_is_charged),
     ktest_case!(module_child_asks_its_agent),
     ktest_case!(delegated_grandchildren),
     ktest_case!(a_delegated_modules_adds_wait_for_the_operator),
@@ -166,6 +168,13 @@ const MIN: Limits = Limits {
     sockets: 2,
     cells: 0,
 };
+
+/// The operator approves waiting add `id`, as it is shown; `false` if
+/// none waits.
+fn approve(host: &mut Host, id: u32) -> bool {
+    let shown = host.host_approvals().into_iter().find(|r| r.0 == id);
+    shown.is_some_and(|(_, a)| host.answer_approval(id, Some(&a)) == Some(true))
+}
 
 /// A module budget for two children of 4 MiB.
 const TWO: Budget = Budget {
@@ -352,9 +361,22 @@ fn approvals_are_of_the_module_shown() {
     };
     host.load_module(echo, b"net", b"1", &[1; 64], false, Egress::None, MIN)
         .expect("a module");
+    // Cells filled their half of the audit ring: the add's own record is
+    // dropped, the operator still finds the add, and its answer is
+    // recorded (change `audit-every-refusal`, design D3).
+    use crate::audit::Kind;
+    while crate::audit::take().is_some() {}
+    for _ in 0..1000 {
+        crate::audit::caused(Kind::Moved, 1, 0, &[b'm'; 100]);
+    }
     let id = asked(&mut host, b"1");
     files(&mut host, b"shown");
-    assert!(host.answer_approval(id, true));
+    assert!(approve(&mut host, id));
+    let kept: Vec<_> = core::iter::from_fn(crate::audit::take)
+        .map(|r| r.kind)
+        .filter(|&k| k != Kind::Moved)
+        .collect();
+    assert_eq!(kept, [Kind::Approved]);
     let id = asked(&mut host, b"2");
     assert_eq!(
         host.output(agent),
@@ -364,11 +386,181 @@ fn approvals_are_of_the_module_shown() {
     // The same version again, from other files.
     host.unload_module(b"net", b"2").expect("it was loaded");
     files(&mut host, b"not shown");
-    assert!(host.answer_approval(id, true));
+    assert!(approve(&mut host, id));
     host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"again 116\n")));
     assert_eq!(host.tree().children(agent).count(), 0);
     assert!(host.kill(agent));
     assert!(host.drop_template(echo));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-modules`, "The operator's answer names what was shown" and
+/// "An approval holds once": an answer with other contents than the add's
+/// makes no child and leaves it waiting. The right one, once the module was
+/// loaded again under its name and version with other contents, is spent
+/// and makes none; the same add waits for a new approval, which shows the
+/// new digest and makes one child, with the limits shown, and no second
+/// when sent again.
+fn an_approval_names_what_was_shown_and_holds_once() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let agent = spawn(&mut host, "asker", &[b"twice"]);
+    let limits = Quota {
+        memory: 64 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(agent, limits, 4));
+    let ask = Entry {
+        ask: true,
+        ..entry(b"net", b"", None)
+    };
+    let policy = Policy::new(TWO, Approver::Host, &[ask]).expect("a policy");
+    host.set_modules(agent, policy).expect("its policy");
+    host.grant_kernel(agent, kernel::MODULES)
+        .expect("kernel endpoint");
+    let echo = spawn(&mut host, "handles", &[b"echoes", b"parent"]);
+    assert!(host.freeze(echo));
+    let load = |host: &mut Host, digest| {
+        host.load_module(echo, b"net", b"1", &[digest; 64], false, Egress::None, MIN)
+            .expect("a module");
+    };
+    load(&mut host, 1);
+    while crate::audit::take().is_some() {}
+    host.run(|h| !h.host_approvals().is_empty());
+    let (id, shown) = host.host_approvals().remove(0);
+    let grants = shown.grants.clone().expect("this version says them");
+    assert_eq!((grants.digest, grants.unsigned), ([1; 64], false));
+    assert_eq!((grants.files, grants.delegate), (None, None));
+    // Another digest, more memory, another requester.
+    let mut others = [shown.clone(), shown.clone(), shown.clone()];
+    others[0].grants.as_mut().expect("said").digest[63] = 2;
+    others[1].grants.as_mut().expect("said").limits.memory += 1;
+    others[2].cell += 1;
+    for other in &others {
+        assert_eq!(host.answer_approval(id, Some(other)), Some(false));
+        assert_eq!(host.host_approvals(), [(id, shown.clone())]);
+        assert_eq!(host.tree().children(agent).count(), 0);
+    }
+    host.unload_module(b"net", b"1").expect("it was loaded");
+    load(&mut host, 2);
+    assert_eq!(host.answer_approval(id, Some(&shown)), Some(true));
+    assert_eq!(host.tree().children(agent).count(), 0, "not what was shown");
+    // Audited with the digest it was shown (design D6).
+    let named = alloc::format!("digest {}", "01".repeat(16));
+    let answered = core::iter::from_fn(crate::audit::take)
+        .find(|r| r.kind == crate::audit::Kind::Approved)
+        .expect("a record");
+    let detail = alloc::string::String::from_utf8_lossy(&answered.detail).into_owned();
+    assert!(detail.contains(&named), "{detail}");
+    // The agent asks for the same.
+    host.run(|h| h.asleep(agent));
+    assert!(host.wake(agent));
+    host.run(|h| !h.host_approvals().is_empty());
+    assert_eq!(host.tree().children(agent).count(), 0, "it waits");
+    let (again, new) = host.host_approvals().remove(0);
+    assert_ne!(again, id);
+    assert_eq!(host.answer_approval(id, Some(&new)), None, "spent");
+    assert_eq!(host.answer_approval(again, Some(&shown)), Some(false));
+    assert_eq!(new.grants.as_ref().expect("said").digest, [2; 64]);
+    assert_eq!(host.answer_approval(again, Some(&new)), Some(true));
+    assert_eq!(host.answer_approval(again, Some(&new)), None, "sent again");
+    let children: Vec<u32> = host.tree().children(agent).collect();
+    assert_eq!(children.len(), 1);
+    let made = host.tree().get(children[0]).expect("made").limits();
+    let said = grants.limits;
+    assert_eq!(
+        (made.memory, made.cpu_ns, made.sockets, made.cells),
+        (said.memory, said.cpu_ns, said.sockets, said.cells)
+    );
+    host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
+    // `ESTALE`, then made.
+    assert_eq!(
+        host.output(agent),
+        Some(&b"kernel 0\nfirst 116\nagain 0 2\ndone\n"[..])
+    );
+    assert!(host.kill(agent));
+    host.run(|_| false);
+    assert!(host.drop_template(echo));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `cell-modules`, "An approval shows all it grants": an add that
+/// delegates a policy shows the child's limits with the slice in them and
+/// the policy it will hold, whose approver is the operator whatever the
+/// cell wrote. The host then gives the agent a larger budget: the child is
+/// made with what was shown.
+fn a_waiting_delegation_shows_what_is_charged() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let agent = spawn(&mut host, "asker", &[b"delegator"]);
+    let limits = Quota {
+        memory: 64 * MIB,
+        sockets: 64,
+        ..Quota::DEFAULT
+    };
+    assert!(host.set_limits(agent, limits, 8));
+    let coder = Entry {
+        ask: true,
+        ..entry(b"coder", b"", None)
+    };
+    let entries = [
+        coder,
+        entry(b"python", b"3", None),
+        entry(b"numpy", b"", None),
+        entry(b"net", b"", None),
+    ];
+    let policy = |mib| {
+        let budget = Budget {
+            children: 4,
+            memory: mib * MIB,
+            cpu_ns: u64::MAX,
+            sockets: 16,
+        };
+        Policy::new(budget, Approver::Parent, &entries).expect("a policy")
+    };
+    host.set_modules(agent, policy(32)).expect("its policy");
+    host.grant_kernel(agent, kernel::MODULES)
+        .expect("kernel endpoint");
+    let coder = idle(&mut host);
+    assert!(host.freeze(coder));
+    let room = Limits {
+        memory: 8 * MIB,
+        sockets: 8,
+        ..MIN
+    };
+    host.load_module(coder, b"coder", b"1", &[0; 64], false, Egress::None, room)
+        .expect("a module");
+    host.run(|h| !h.host_approvals().is_empty());
+    let (id, shown) = host.host_approvals().remove(0);
+    let grants = shown.grants.as_deref().expect("this version says them");
+    // The module's 8 MiB and 8 sockets, and the slice's 8 MiB, 4 and 2.
+    let limits = grants.limits;
+    assert_eq!(
+        (limits.memory, limits.sockets, limits.cells),
+        (16 * MIB, 12, 2)
+    );
+    let m = grants.delegate.as_deref().expect("a policy");
+    assert_eq!((m.children, m.memory, m.sockets), (2, 8 * MIB, 4));
+    assert!(m.host, "the operator approves");
+    let names: Vec<&[u8]> = m.entries.iter().map(|e| &e.module[..]).collect();
+    assert_eq!(names, [&b"python"[..], b"numpy", b"net"]);
+    host.set_modules(agent, policy(48)).expect("a larger one");
+    assert_eq!(host.answer_approval(id, Some(&shown)), Some(true));
+    let child = host.tree().children(agent).next().expect("made");
+    let n = host.tree().get(child).expect("made");
+    let (made, slice) = (n.limits(), n.modules().budget());
+    assert_eq!(
+        (made.memory, made.cpu_ns, made.sockets, made.cells),
+        (limits.memory, limits.cpu_ns, limits.sockets, limits.cells)
+    );
+    assert_eq!(
+        (slice.children, slice.memory, slice.sockets),
+        (m.children, m.memory, m.sockets)
+    );
+    assert!(host.kill(agent));
+    host.run(|_| false);
+    assert!(host.drop_template(coder));
     assert!(host.tree().is_empty());
 }
 
@@ -413,14 +605,14 @@ fn root_adds_need_the_operator() {
         (agent, &b"net"[..], &b"n"[..])
     );
     assert_eq!(approval.egress, rhizo_control::Egress::Full);
-    assert!(host.answer_approval(*id, true), "the operator approves");
+    assert!(approve(&mut host, *id), "the operator approves");
     host.run(|h| h.host_approvals().len() == 1);
     assert_eq!(host.output(agent), Some(&b"kernel 0\nnet 0 2\n"[..]));
     assert_eq!(host.tree().children(agent).count(), 1);
-    let second = host.host_approvals()[0].0;
+    let (second, its) = host.host_approvals().remove(0);
     let snapshot = host.suspend(agent).expect("suspended");
     assert!(host.host_approvals().is_empty(), "refused on the suspend");
-    assert!(!host.answer_approval(second, true));
+    assert_eq!(host.answer_approval(second, Some(&its)), None);
     // Audited (design D2): each ask, and what became of it.
     use crate::audit::Kind;
     let records: Vec<_> = core::iter::from_fn(crate::audit::take)
@@ -836,7 +1028,7 @@ fn a_delegated_modules_adds_wait_for_the_operator() {
         let said = alloc::format!("kernel 0\napprovals 0\ncoder 0 {pid}\nyes 2\ndone\n");
         assert_eq!(host.output(agent), Some(said.as_bytes()));
         assert_eq!(host.tree().children(module).count(), 0, "still waiting");
-        assert!(host.answer_approval(1, true));
+        assert!(approve(&mut host, 1));
         host.run(|h| h.output(module).is_some_and(|o| o.ends_with(b"done\n")));
         assert_eq!(host.tree().children(module).count(), 1, "approved, made");
         assert!(host.kill(top));
@@ -1166,10 +1358,7 @@ fn no_internet(targets: &[alloc::string::String]) {
     let asked = host.host_approvals();
     assert_eq!(asked.len(), 1);
     assert_eq!(&asked[0].1.module[..], b"requests");
-    assert!(
-        host.answer_approval(asked[0].0, true),
-        "the operator approves"
-    );
+    assert!(approve(&mut host, asked[0].0), "the operator approves");
     host.run(|h| h.output(agent).is_some_and(|o| o.ends_with(b"done\n")));
     let children: Vec<u32> = host.tree().children(agent).collect();
     assert_eq!(children.len(), 1, "the module child");

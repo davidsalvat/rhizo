@@ -281,23 +281,25 @@ fn rejects_bad_wx_records_and_ranges() {
         b.extend_from_slice(&good[rec0..]);
         sealed(b)
     };
-    let snap = Snapshot::from_bytes(with(&[(0x1000, 0x3000)]), Machine::Aarch64, crc32c).unwrap();
-    assert_eq!(snap.wx().ranges(), &[(0x1000, 0x3000)]);
+    let snap =
+        Snapshot::from_bytes(with(&[(0x1_1000, 0x1_3000)]), Machine::Aarch64, crc32c).unwrap();
+    assert_eq!(snap.wx().ranges(), &[(0x1_1000, 0x1_3000)]);
     assert_eq!(snap.find(0x60_0000), Some(1), "records after the ranges");
     for bad in [
-        &[(0x1000, 0x1000)][..],
-        &[(0x1001, 0x2000)],
-        &[(0x3000, 0x4000), (0x1000, 0x2000)],
-        &[(0x1000, 0x2000), (0x2000, 0x3000)],
-        &[(0x1000, USER_END + 0x1000)],
+        &[(0x1_1000, 0x1_1000)][..],
+        &[(0x1_1001, 0x1_2000)],
+        &[(0x1_3000, 0x1_4000), (0x1_1000, 0x1_2000)],
+        &[(0x1_1000, 0x1_2000), (0x1_2000, 0x1_3000)],
+        &[(0x1_1000, USER_END + 0x1000)],
+        &[(USER_START - 0x1000, USER_START + 0x1000)],
     ] {
         check(with(bad), FormatError::BadRanges);
     }
     let many: Vec<_> = (0..=space::MAX_WX_RANGES as u64)
-        .map(|i| (0x2000 * (i + 1), 0x2000 * (i + 1) + 0x1000))
+        .map(|i| (0x1_2000 * (i + 1), 0x1_2000 * (i + 1) + 0x1_1000))
         .collect();
     check(with(&many), FormatError::BadRanges);
-    let mut cut = with(&[(0x1000, 0x3000)]);
+    let mut cut = with(&[(0x1_1000, 0x1_3000)]);
     cut[14] = 200; // the records read as ranges
     assert!(Snapshot::from_bytes(sealed(cut), Machine::Aarch64, crc32c).is_err());
 }
@@ -334,11 +336,11 @@ fn files_travel_with_the_snapshot() {
     assert_eq!(back.stat(None, b"data.txt").unwrap().size, 5);
     // A files section that does not decode is refused (its last byte is
     // just before the sockets section: a length and an empty list, then
-    // the empty handles section, the tree section with the defaults, then
-    // the checksum).
+    // the empty handles and signals sections, the tree section with the
+    // defaults, then the checksum).
     let mut bytes = snap.export(&mem, crc32c);
-    let last =
-        bytes.len() - 13 - handles::EMPTY - (8 + tree::FIXED + tree::IDS + tree::CPU) - CHECKSUM;
+    let after = handles::EMPTY + 8 + (8 + tree::FIXED + tree::IDS + tree::CPU);
+    let last = bytes.len() - 13 - after - CHECKSUM;
     bytes[last] ^= 0xff;
     assert_eq!(
         Snapshot::from_bytes(sealed(bytes), Machine::Aarch64, crc32c),
@@ -559,6 +561,50 @@ fn rejects_what_it_cannot_resume() {
     let mut b = good.clone();
     b[rec0..rec0 + 8].copy_from_slice(&0xffff_8000_0000_0000u64.to_le_bytes());
     check(b, FormatError::BadPage { index: 0 }); // kernel address
+    let mut b = good.clone();
+    b[rec0..rec0 + 8].copy_from_slice(&(USER_START - 0x1000).to_le_bytes());
+    check(b, FormatError::BadPage { index: 0 }); // below the cell
+    let mut b = good.clone();
+    b[rec0..rec0 + 8].copy_from_slice(&USER_START.to_le_bytes());
+    assert!(Snapshot::from_bytes(sealed(b), Machine::Aarch64, crc32c).is_ok());
+    // A heap or a mapping cursor no cell has: `brk_start`, `brk` and
+    // `mmap_next`, the first words of the state.
+    const KERNEL: u64 = 0xffff_8000_0000_0000;
+    const STACK: u64 = rhizo_cell::STACK_TOP;
+    for (state, ok) in [
+        ([USER_START, USER_START, MMAP_BASE], true),
+        ([USER_END, USER_END, KV_BASE], true),
+        ([0, 0, MMAP_BASE], false),
+        ([0, 0x61_0000, MMAP_BASE], false),
+        ([0x61_0000, 0x60_0000, MMAP_BASE], false),
+        ([0x61_0000, MMAP_BASE + 1, MMAP_BASE], false),
+        ([0x61_0000, u64::MAX, MMAP_BASE], false),
+        ([0x1000, 0x61_0000, MMAP_BASE], false),
+        ([USER_END + 1, USER_END + 1, MMAP_BASE], false),
+        ([KERNEL, KERNEL, MMAP_BASE], false),
+        ([0x61_0000, KERNEL, MMAP_BASE], false),
+        ([0x61_0000, STACK - 0x1000, MMAP_BASE], false),
+        ([0x61_0000, 0x61_0000, 0], false),
+        ([0x61_0000, 0x61_0000, 0x1000], false),
+        ([0x61_0000, 0x61_0000, KV_BASE + 0x1000], false),
+        ([0x61_0000, 0x61_0000, STACK - 0x1000], false),
+        ([0x61_0000, 0x61_0000, KERNEL], false),
+        ([0x61_0000, 0x61_0000, MMAP_BASE - 1], false),
+        ([0x61_0000, 0x61_0000, u64::MAX], false),
+    ] {
+        let mut b = good.clone();
+        for (i, v) in state.iter().enumerate() {
+            b[HEADER + i * 8..][..8].copy_from_slice(&v.to_le_bytes());
+        }
+        let b = sealed(b);
+        let bundled = bundle::encode(Machine::Aarch64, &[(None, b.clone())], crc32c);
+        let bundled = bundle::decode(&bundled, Machine::Aarch64, crc32c);
+        let read = Snapshot::from_bytes(b, Machine::Aarch64, crc32c);
+        let refused = (!ok).then_some(FormatError::BadState);
+        assert_eq!(read.err(), refused, "{state:x?}");
+        let refused = refused.map(|e| bundle::BundleError::Member(0, e));
+        assert_eq!(bundled.err(), refused, "{state:x?} in a bundle");
+    }
     // Registers that would fault in the kernel when entered (spec
     // `isolation`): a kernel or non-canonical program counter.
     for pc in [USER_END, 0x0000_8000_0000_0000, 0xffff_8000_0000_0000] {
@@ -661,6 +707,48 @@ fn a_large_page_comes_back_in_small_pages_without_a_large_frame() {
         let t = pt.translate(&mem, at).unwrap();
         assert_eq!((t.size, t.flags), (PageSize::Small, RW), "{at:#x}");
     }
+    let mut buf = [0u8; 8];
+    rhizo_cell::memory::copy_from(&pt, &mem, 0x4000_001f_fff8, &mut buf).unwrap();
+    assert_eq!(&buf, b"big page");
+}
+
+/// With frames for a part of a 2 MiB page, none of it is mapped and every
+/// frame goes back, so it comes back whole once there are enough.
+#[test]
+fn a_large_page_without_enough_frames_is_restored_later() {
+    let (mut mem, mut frames) = (FakePhysicalMemory::new(), CountingFrames::new(4096));
+    let original = cell::<Aarch64>(&mut mem, &mut frames);
+    let taken = Snapshot::capture::<Aarch64>(
+        Machine::Aarch64,
+        &original,
+        &[],
+        &WxRanges::default(),
+        &Fs::new(),
+        &[],
+        &Handles::default(),
+        0,
+        &mut mem,
+        &mut frames,
+        unshared,
+        false,
+    );
+    let mut snap =
+        Snapshot::from_bytes(taken.export(&mem, crc32c), Machine::Aarch64, crc32c).unwrap();
+    let mut frames = Fragmented(frames);
+    let pt = PageTable::<Aarch64>::new(&mut mem, &mut || frames.alloc()).unwrap();
+    let before = frames.0.outstanding();
+    // From none of its 512 frames and 3 tables to all but one.
+    for room in [0, 1, 100, 512, 514] {
+        frames.0.limit = before + room;
+        let restored = snap.restore_page(2, &pt, &mut mem, &mut frames);
+        assert_eq!(restored, Err(MapError::OutOfFrames), "{room} frames");
+        assert!(frames.0.outstanding() <= before + 2, "only tables stay");
+        for at in (0x4000_0000_0000u64..).step_by(0x1000).take(512) {
+            assert!(pt.translate(&mem, at).is_none(), "{room} frames: {at:#x}");
+        }
+    }
+    frames.0.limit = 4096;
+    snap.restore_page(2, &pt, &mut mem, &mut frames).unwrap();
     let mut buf = [0u8; 8];
     rhizo_cell::memory::copy_from(&pt, &mem, 0x4000_001f_fff8, &mut buf).unwrap();
     assert_eq!(&buf, b"big page");
@@ -784,7 +872,10 @@ mod hostile {
             bitset: u32::MAX,
             until: Some(2000),
         });
+        c.signals = Some(super::signal_tests::busy(&[9, 10]));
+        c.threads.alarm = 5000;
         let mut fs = Fs::new();
+        fs.handle_fd(b"peer.1", true).unwrap();
         fs.put_file(b"/d/f", &[7; 5000]).unwrap();
         let (_, w) = fs.pipe(false, false).unwrap();
         fs.write_pipe(w, b"queued").unwrap();
@@ -913,14 +1004,23 @@ mod hostile {
         let wx = snap.wx();
         assert!(wx.ranges().len() <= space::MAX_WX_RANGES);
         assert!(
-            wx.ranges().iter().all(|&(_, end)| end <= USER_END),
+            wx.ranges()
+                .iter()
+                .all(|&(start, end)| USER_START <= start && end <= USER_END),
             "{wx:?}"
         );
         for t in cell.threads.iter() {
             assert!(t.regs.pc < USER_END && t.regs.tls < USER_END, "{t:?}");
         }
+        if snap.has_signals() {
+            let state = snap.signal_state(1_000).expect("memory");
+            super::signal_tests::contained(&state.signals);
+        }
         pt.for_each_lower_leaf(&mem, &mut |virt, _, size, flags| {
-            assert!(virt + size.bytes() <= USER_END, "{virt:#x}");
+            assert!(
+                USER_START <= virt && virt + size.bytes() <= USER_END,
+                "{virt:#x}"
+            );
             assert!(flags.contains(PageFlags::USER), "{virt:#x}");
             assert!(!(flags.is_writable() && flags.is_executable()), "W^X");
         });
@@ -2059,8 +2159,8 @@ fn decode_room_counts_holes() {
     // And a little for the other sections, all of them small.
     let whole = Snapshot::decode_room(&now);
     assert!((room..room + 4096).contains(&whole), "{whole} for {room}");
-    // The previous version has the same bytes up to the tree section.
-    let mut previous = now.clone();
+    // The previous version has the same bytes but for the signals section.
+    let mut previous = [&now[..snap.signals], &now[snap.tree..]].concat();
     previous[8..12].copy_from_slice(&PREVIOUS.to_le_bytes());
     assert_eq!(Snapshot::decode_room(&previous), whole);
     let member = now.len() as u64 + whole;
@@ -2080,23 +2180,24 @@ fn decode_room_counts_holes() {
 
 /// Change `keep-datagram-peer`, "Upgrade from 20": a version-20 file (the
 /// recorded version-19 one, as the last version-20 code upgraded it) reads
-/// the same in version 21, no socket of it connected to a peer; a damaged
-/// one is refused before conversion.
+/// the same upgraded, no socket of it connected to a peer; a damaged one is
+/// refused before conversion. Read directly it is refused, being older
+/// than the previous version (D20 of `add-cell-hierarchy`).
 #[test]
 fn version_20_file_upgrades() {
     let v20 = include_bytes!("../tests/data/version-20.rhz").to_vec();
-    assert_eq!(u32::from_le_bytes(v20[8..12].try_into().unwrap()), PREVIOUS);
+    assert_eq!(u32::from_le_bytes(v20[8..12].try_into().unwrap()), 20);
     let read = |b: &[u8]| Snapshot::from_bytes(b.to_vec(), Machine::Aarch64, crc32c);
     let up = upgrade(v20.clone(), crc32c).unwrap();
-    let (old, new) = (&v20[..v20.len() - CHECKSUM], &up[..up.len() - CHECKSUM]);
+    let new = super::cpu_tests::without_signals(&up);
+    let old = &v20[..v20.len() - CHECKSUM];
     assert_eq!(u32::from_le_bytes(new[8..12].try_into().unwrap()), VERSION);
     assert_eq!((&new[..8], &new[12..]), (&old[..8], &old[12..]));
-    let direct = read(&v20).unwrap();
-    assert_eq!(direct, read(&up).unwrap(), "reading it is its upgrade");
-    assert_eq!(direct.sockets().len(), 5);
+    assert_eq!(read(&v20), Err(FormatError::Version(20)));
+    let via = read(&up).unwrap();
+    assert_eq!(via.sockets().len(), 5);
     assert!(
-        direct
-            .sockets()
+        via.sockets()
             .iter()
             .all(|r| !matches!(r.state, rhizo_net::Saved::Peer(..)))
     );
@@ -2139,8 +2240,12 @@ fn a_reset_datagram_socket_is_read_from_older_files_only() {
             false,
         );
         let mut bytes = snap.export(&mem, crc32c);
+        if version < 22 {
+            bytes.drain(snap.signals..snap.tree); // no signals section yet
+        }
         bytes[8..12].copy_from_slice(&version.to_le_bytes());
-        let read = Snapshot::from_bytes(sealed(bytes), Machine::Aarch64, crc32c);
+        let bytes = upgrade(sealed(bytes), crc32c)?;
+        let read = Snapshot::from_bytes(bytes, Machine::Aarch64, crc32c);
         read.map(|s| s.sockets())
     };
     let open = Record {
@@ -2148,7 +2253,9 @@ fn a_reset_datagram_socket_is_read_from_older_files_only() {
         ..reset.clone()
     };
     assert_eq!(read(&reset, 20), Ok(vec![open]));
-    assert_eq!(read(&reset, 21), Err(FormatError::BadSockets));
+    for version in [21, 22] {
+        assert_eq!(read(&reset, version), Err(FormatError::BadSockets));
+    }
     let bound = Record {
         local: Some(Addr::Inet {
             ip: [127, 0, 0, 1],

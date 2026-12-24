@@ -57,17 +57,25 @@ pub const COUNTED: &[(&str, &str, &str)] = &[
     ("rhizo-snapshot", "import_ns", "cell.snapshot_import"),
     ("rhizo-ops", "syscall_ns", "cell.syscall"),
     ("rhizo-shares", "switch_ns", "cell.switch_domains"),
+    (
+        "rhizo-shares",
+        "same_pointer_ns",
+        "cell.switch_same_pointer",
+    ),
     ("rhizo-crowd", "fork_ns", "cell.crowded_fork"),
     ("rhizo-crowd", "kill_ns", "cell.crowded_kill"),
     ("rhizo-crowd", "suspend_ns", "cell.crowded_suspend"),
     ("rhizo-crowd", "resume_ns", "cell.crowded_resume"),
     ("rhizo-crowd", "end_ns", "cell.crowded_end"),
     ("rhizo-crowd", "move_ns", "cell.crowded_move"),
+    ("rhizo-report", "work_ns", "cell.report"),
     ("rhizo-view", "grant_ns", "cell.view_grant"),
     ("rhizo-view", "read_ns", "cell.view_read"),
     ("rhizo-view", "end_ns", "cell.view_end"),
     ("rhizo-view", "own_read_ns", "cell.own_read"),
     ("rhizo-child", "spawn_ns", "cell.child_spawn"),
+    ("rhizo-volume", "poll_ns", "volume.poll"),
+    ("rhizo-volume", "revoke_copies_ns", "volume.revoke_copies"),
     ("rhizo-ops", "cow_fault_ns", "cell.cow_fault"),
     ("rhizo-save", "track_fault_ns", "cell.track_fault"),
 ];
@@ -189,12 +197,13 @@ pub fn measure(
         network: false,
         pci_card: false,
         cpus: 1,
+        pin: false,
         memory_mib: crate::bench::CELL_BENCH_MEMORY_MIB,
         bench: None,
         shard: None,
         selfcheck: None,
         control: false,
-        broker: false,
+        broker: None,
         vsock: None,
     };
     for &vmm in &opts.vmms {
@@ -280,12 +289,13 @@ fn icount(
         network: false,
         pci_card: false,
         cpus: 1,
+        pin: false,
         memory_mib: crate::bench::CELL_BENCH_MEMORY_MIB,
         bench: None,
         shard: None,
         selfcheck: None,
         control: false,
-        broker: false,
+        broker: None,
         vsock: None,
     };
     let mut samples = Samples::default();
@@ -562,12 +572,13 @@ pub fn cmd(args: &ProfileArgs) -> Result {
         network: false,
         pci_card: false,
         cpus: 1,
+        pin: false,
         memory_mib: crate::bench::CELL_BENCH_MEMORY_MIB,
         bench: None,
         shard: None,
         selfcheck: None,
         control: false,
-        broker: false,
+        broker: None,
         vsock: None,
     };
     let run = vmm::run(args.vmm, &Guest::Rhizo(kernel), opts)?;
@@ -729,6 +740,20 @@ mod tests {
         assert_eq!(find(&c, "cell.crowded_kill_insns"), Some(3.0));
         assert_eq!(find(&c, "cell.crowded_suspend_insns"), Some(2.0));
         assert_eq!(find(&c, "cell.crowded_resume_insns"), Some(1.0));
+    }
+
+    #[test]
+    fn what_volumes_cost_others_is_counted() {
+        let c = counted("rhizo-volume poll_ns=2 revoke_copies_ns=3\n", "insns");
+        assert_eq!(find(&c, "volume.poll_insns"), Some(2.0));
+        assert_eq!(find(&c, "volume.revoke_copies_insns"), Some(3.0));
+        assert!(counted("rhizo-volume no disk\n", "insns").is_empty());
+    }
+
+    #[test]
+    fn the_work_of_a_report_is_counted() {
+        let c = counted("rhizo-report work_ns=7\n", "insns");
+        assert_eq!(find(&c, "cell.report_insns"), Some(7.0));
     }
 
     #[test]

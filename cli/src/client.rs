@@ -119,19 +119,27 @@ impl Client {
 
     /// Sends `request`; returns its identifier.
     pub fn send(&mut self, request: &Request) -> Result<u32, String> {
+        if cpu_set(request)
+            && let Some(why) = shared_cores(&self.info)?
+        {
+            eprintln!("rhizo: warning: {why}");
+        }
         let id = self.next_id;
         self.next_id += 1;
-        let frame = request.encode_as(self.protocol, id).map_err(|_| {
-            format!(
-                "this needs control protocol {VERSION} (signals from the host); the VM's kernel \
-                 speaks {}. {UPGRADE}",
-                self.protocol
-            )
-        })?;
+        // `connect` took only versions that say every request.
+        let frame = (request.encode_as(self.protocol, id)).map_err(|_| upgrade(self.protocol))?;
         self.stream
             .write_all(&frame)
             .map_err(|e| format!("the VM's server is gone: {e}"))?;
         Ok(id)
+    }
+
+    /// How long [`next`](Self::next) waits for bytes from the kernel
+    /// (`None`: for ever). After it gave up the connection is of no use.
+    pub fn wait_at_most(&self, time: Option<Duration>) -> Result<(), String> {
+        self.stream
+            .set_read_timeout(time)
+            .map_err(|e| format!("the VM's server: {e}"))
     }
 
     /// The next message from the kernel, with the identifier of the request
@@ -203,6 +211,29 @@ impl Client {
             Message::Failed { error, message, .. } => Err(crate::refusal(error, &message)),
             other => Err(format!("unexpected reply {other:?}")),
         }
+    }
+}
+
+/// Whether `request` gives a root an exclusive CPU set.
+fn cpu_set(request: &Request) -> bool {
+    match request {
+        Request::Run(run) => run.placement.cpus != 0,
+        Request::Fork { placement, .. } | Request::Load { placement, .. } => placement.cpus != 0,
+        Request::Reparent { cpus, .. } => *cpus != 0,
+        _ => false,
+    }
+}
+
+/// Why an exclusive CPU set does not separate hardware on the VM of `info`,
+/// if it does not: an error on one started with `--production` (design D7
+/// of `contain-speculation`).
+fn shared_cores(info: &Info) -> Result<Option<String>, String> {
+    let why = "the VM's CPUs are not each on a host core of its own, so cells with an exclusive \
+               CPU set may still share hardware with others: start it with `rhizo up --pin`";
+    match (info.pinned, info.production) {
+        (true, _) => Ok(None),
+        (false, false) => Ok(Some(why.into())),
+        (false, true) => Err(format!("refused with --production: {why}")),
     }
 }
 
@@ -420,37 +451,98 @@ mod tests {
         }
     }
 
-    /// A signal from the host to a kernel of the version before is refused
-    /// before anything is sent, saying the kernel must be newer; a plain
-    /// kill still goes (design D9 of `add-signals`).
+    /// An accelerator's key goes only to a kernel that can prove it has it
+    /// (design D2 of `authenticate-broker-link`): one of the version
+    /// before gets it, and one of version 10, which could not, is refused
+    /// before `rhizo` so much as connects, saying the kernel must be newer.
     #[test]
-    fn kill_signal_needs_a_newer_kernel() {
-        let (ours, mut kernel) = UnixStream::pair().unwrap();
-        let info = "pid=1\nvmm_pid=1\nvmm=fake\narch=x86_64\nmemory_mib=1\ncpus=1\nboot_ms=1\n";
-        let mut client = Client {
-            stream: ours,
-            decoder: Decoder::any_version(),
-            next_id: 1,
-            pending: VecDeque::new(),
-            info: Info::decode(info).unwrap(),
-            protocol: PREVIOUS,
-            dir: Dir(std::path::PathBuf::new()),
+    fn an_accelerator_needs_a_kernel_that_takes_its_key() {
+        let dir = Dir(std::env::temp_dir().join(format!("rhizo-key-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.socket()).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let text = "vmm_pid=1\nvmm=fake\narch=x86_64\nmemory_mib=1\ncpus=1\nboot_ms=1\n";
+        let up = |protocol: u8| {
+            let info = format!("pid={}\n{text}protocol={protocol}\n", std::process::id());
+            Info::decode(&info).unwrap().write(&dir).unwrap();
+            Client::connect(&dir)
         };
-        let signal = Request::Signal {
-            cell: 3,
-            sig: 15,
-            group: false,
-            tree: false,
-        };
-        let why = client.send(&signal).unwrap_err();
+        let why = up(10).map(|_| ()).expect_err("refused");
         assert!(
-            why.contains(&format!("needs control protocol {VERSION}"))
-                && why.contains(&format!("kernel speaks {PREVIOUS}")),
+            why.contains("speaks control protocol 10") && why.contains(UPGRADE),
             "{why}"
         );
-        let id = client.send(&Request::Kill(3)).unwrap();
-        let mut sent = vec![0; Request::Kill(3).encode_as(PREVIOUS, id).unwrap().len()];
+        let none = listener.accept().unwrap_err();
+        assert_eq!(none.kind(), std::io::ErrorKind::WouldBlock, "no connection");
+        let mut client = up(PREVIOUS).unwrap();
+        let (mut kernel, _) = listener.accept().unwrap();
+        let accel = Request::Accel {
+            name: b"fake".to_vec(),
+            models: vec![[1; 32]],
+            budget: rhizo_control::AccelBudget::default(),
+            key: rhizo_control::AccelKey([7; 32]),
+        };
+        let id = client.send(&accel).unwrap();
+        let whole = accel.encode_as(PREVIOUS, id).unwrap();
+        let mut sent = vec![0; whole.len()];
         kernel.read_exact(&mut sent).unwrap();
-        assert_eq!(sent, Request::Kill(3).encode_as(PREVIOUS, id).unwrap());
+        assert_eq!(sent, whole);
+        let _ = std::fs::remove_dir_all(&dir.0);
+    }
+
+    /// An exclusive CPU set on vCPUs without a host core each: sent with a
+    /// warning, and under `--production` not sent at all.
+    #[test]
+    fn a_cpu_set_needs_whole_cores() {
+        let run = |cpus| {
+            let placement = rhizo_control::Placement {
+                cpus,
+                ..rhizo_control::Placement::root()
+            };
+            Request::Run(rhizo_control::Run {
+                placement,
+                ..Default::default()
+            })
+        };
+        let reparent = |cpus| Request::Reparent {
+            cell: 3,
+            to: 0,
+            cpus,
+        };
+        assert!(cpu_set(&run(0b100)) && !cpu_set(&run(0)));
+        assert!(cpu_set(&reparent(0b100)) && !cpu_set(&reparent(0)));
+
+        let base = "pid=1\nvmm_pid=1\nvmm=fake\narch=x86_64\nmemory_mib=1\ncpus=4\nboot_ms=1\n";
+        let send = |more: &str, request: &Request| {
+            let (ours, mut kernel) = UnixStream::pair().unwrap();
+            let mut client = Client {
+                stream: ours,
+                decoder: Decoder::any_version(),
+                next_id: 1,
+                pending: VecDeque::new(),
+                info: Info::decode(&format!("{base}{more}")).unwrap(),
+                protocol: VERSION,
+                dir: Dir(std::path::PathBuf::new()),
+            };
+            let said = shared_cores(&client.info);
+            let sent = client.send(request);
+            drop(client);
+            let mut bytes = Vec::new();
+            kernel.read_to_end(&mut bytes).unwrap();
+            assert_eq!(sent.is_ok(), !bytes.is_empty());
+            (said, sent)
+        };
+        let (said, sent) = send("", &run(0b100));
+        assert!(said.unwrap().unwrap().contains("--pin") && sent.is_ok());
+        for request in [run(0b100), reparent(0b100)] {
+            let (_, sent) = send("production=1\n", &request);
+            assert!(sent.unwrap_err().contains("--pin"));
+        }
+        assert!(
+            send("production=1\n", &run(0)).1.is_ok(),
+            "no set asked for"
+        );
+        let (said, sent) = send("production=1\npinned=1\n", &run(0b100));
+        assert!(said == Ok(None) && sent.is_ok());
     }
 }

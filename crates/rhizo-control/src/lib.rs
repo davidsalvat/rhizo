@@ -45,6 +45,7 @@ pub mod audit;
 pub mod cell;
 pub mod part;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 /// The protocol's version, in every frame (2: standard input, design D2 of
@@ -61,11 +62,14 @@ use alloc::vec::Vec;
 /// tracked and diff saves, design D5 of `diff-save`; 8: lists in parts,
 /// design D1 of `list-in-parts`; 9: `unwatch`, design D1 of
 /// `end-watches`; 10: signals from the host, the signal that ended a
-/// cell, design D9 of `add-signals`).
-pub const VERSION: u8 = 10;
+/// cell, design D9 of `add-signals`; 11: the key of the accelerator
+/// broker, design D2 of `authenticate-broker-link`; 12: all that an
+/// approval grants, and its answer naming it, design D1 and D2 of
+/// `show-whole-approvals`).
+pub const VERSION: u8 = 12;
 /// The version before, which the host still speaks (design D20 of
 /// `add-cell-hierarchy`).
-pub const PREVIOUS: u8 = 9;
+pub const PREVIOUS: u8 = 11;
 /// The bytes every frame starts with.
 pub const MAGIC: [u8; 2] = [0x01, b'Z'];
 /// Bytes of a frame before its payload.
@@ -912,6 +916,18 @@ pub mod rights {
     pub const ACCEL: u16 = INFER | COMPUTE | STATS;
 }
 
+/// The key of the link between the kernel and its accelerator broker
+/// (version 11, design D2 of `authenticate-broker-link`). It prints no
+/// bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AccelKey(pub [u8; 32]);
+
+impl core::fmt::Debug for AccelKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("AccelKey")
+    }
+}
+
 /// What an accelerator handle may use, carved from what its accelerator
 /// was registered with (version 6, design D5 of `add-accelerators`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1254,8 +1270,14 @@ pub enum Request {
     /// The adds of modules waiting for the operator (version 5, design D2
     /// of `add-cell-modules`); replies [`Body::Approvals`].
     Approvals,
-    /// Approve or deny the waiting add `id` (version 5).
-    Answer { id: u32, approve: bool },
+    /// Approve or deny the waiting add `id` (version 5). An approval
+    /// carries what the operator was `shown` (version 12), and holds only
+    /// if that is what waits; [`PREVIOUS`] cannot say it.
+    Answer {
+        id: u32,
+        approve: bool,
+        shown: Option<Box<cell::Approval>>,
+    },
     /// The grants a cell holds or that are on it, every grant for 0
     /// (version 4); replies [`Body::Grants`].
     Grants(u32),
@@ -1297,12 +1319,14 @@ pub enum Request {
         index: Vec<Rule>,
     },
     /// Register accelerator `name`, served by the broker at the kernel's
-    /// `accel=`: the models it serves and the budget its handles are
-    /// carved from (version 6). Replies [`Body::None`].
+    /// `accel=`: the models it serves, the budget its handles are carved
+    /// from and the key the kernel and the broker prove to each other
+    /// (version 11). Replies [`Body::None`].
     Accel {
         name: Vec<u8>,
         models: Vec<[u8; 32]>,
         budget: AccelBudget,
+        key: AccelKey,
     },
     /// The accelerators and the handles on them; replies
     /// [`Body::Accels`] (version 6).
@@ -1396,8 +1420,8 @@ impl Request {
     }
 
     /// The frame of this request in `version` ([`VERSION`] or
-    /// [`PREVIOUS`]); [`Error::Version`] if that version cannot say it
-    /// (a signal from the host).
+    /// [`PREVIOUS`]); [`Error::Version`] for another. The one before
+    /// leaves out what an answer names.
     pub fn encode_as(&self, version: u8, id: u32) -> Result<Vec<u8>, Error> {
         let current = match version {
             VERSION => true,
@@ -1461,9 +1485,6 @@ impl Request {
                 group,
                 tree,
             } => {
-                if !current {
-                    return Err(Error::Version);
-                }
                 w.u32(*cell)
                     .u8(*tree as u8)
                     .u8(sig & 0x7f | (*group as u8) << 7);
@@ -1613,19 +1634,24 @@ impl Request {
                 kind::FROM
             }
             Request::Approvals => kind::APPROVALS,
-            Request::Answer { id, approve } => {
+            Request::Answer { id, approve, shown } => {
                 w.u32(*id).u8(*approve as u8);
+                if let (true, Some(shown)) = (current, shown) {
+                    shown.write(&mut w);
+                }
                 kind::ANSWER
             }
             Request::Accel {
                 name,
                 models,
                 budget,
+                key,
             } => {
                 w.bytes(name).list(models, |w, m| {
                     w.0.extend_from_slice(m);
                 });
                 w.accel_budget(budget);
+                w.0.extend_from_slice(&key.0);
                 kind::ACCEL
             }
             Request::Accels => kind::ACCELS,
@@ -1741,7 +1767,7 @@ impl Request {
             kind::KILL => {
                 let (cell, tree) = (r.u32()?, tree(r)?);
                 match r.0.first() {
-                    Some(&byte) if current => {
+                    Some(&byte) => {
                         r.u8()?;
                         Request::Signal {
                             cell,
@@ -1924,6 +1950,10 @@ impl Request {
             kind::ANSWER => Request::Answer {
                 id: r.u32()?,
                 approve: r.flag()?,
+                shown: match current && !r.0.is_empty() {
+                    true => Some(Box::new(cell::Approval::read(r, true)?)),
+                    false => None,
+                },
             },
             kind::ACCEL => Request::Accel {
                 name: r.bytes()?,
@@ -1933,6 +1963,11 @@ impl Request {
                     Ok(m)
                 })?,
                 budget: r.accel_budget()?,
+                key: {
+                    let mut k = [0; 32];
+                    k.copy_from_slice(r.take(32)?);
+                    AccelKey(k)
+                },
             },
             kind::ACCELS => Request::Accels,
             kind::LOAD_MODULE => Request::LoadModule {
@@ -2247,8 +2282,9 @@ impl Body {
         }
     }
 
-    /// The body in `r`; `outer`: it may be a part (version 8).
-    fn read(r: &mut Reader<'_>, outer: bool) -> Result<Self, Error> {
+    /// The body in `r`, of the `current` version or the one before;
+    /// `outer`: it may be a part (version 8).
+    fn read(r: &mut Reader<'_>, current: bool, outer: bool) -> Result<Self, Error> {
         Ok(match r.u8()? {
             0 => Body::None,
             1 => Body::Cell(r.u32()?),
@@ -2314,7 +2350,7 @@ impl Body {
                     parent: if r.flag()? { Some(r.u32()?) } else { None },
                 })
             })?),
-            7 => Body::Approvals(r.list(|r| Ok((r.u32()?, cell::Approval::read(r)?)))?),
+            7 => Body::Approvals(r.list(|r| Ok((r.u32()?, cell::Approval::read(r, current)?)))?),
             9 => Body::Accels(r.list(|r| {
                 Ok(AccelInfo {
                     id: r.u32()?,
@@ -2355,7 +2391,7 @@ impl Body {
             })?),
             12 if outer => {
                 let (next, end, left_out) = (r.u32()?, r.u32()?, r.u32()?);
-                let body = Self::read(r, false)?;
+                let body = Self::read(r, current, false)?;
                 if !matches!(body, Body::List(_) | Body::Grants(_) | Body::Approvals(_)) {
                     return Err(Error::Malformed);
                 }
@@ -2439,7 +2475,7 @@ impl Message {
             } => {
                 w.u32(*cell);
                 state.write(&mut w);
-                if let Some(sig) = signal.filter(|_| version == VERSION) {
+                if let Some(sig) = *signal {
                     w.u8(sig);
                 }
                 kind::ENDED
@@ -2480,7 +2516,7 @@ impl Message {
             kind::HELLO => Message::Hello { version: r.u8()? },
             kind::DONE => {
                 let ns = r.u64()?;
-                let body = Body::read(&mut r, true)?;
+                let body = Body::read(&mut r, frame.version == VERSION, true)?;
                 Message::Done { ns, body }
             }
             kind::FAILED => Message::Failed {
@@ -2495,7 +2531,7 @@ impl Message {
             kind::ENDED => Message::Ended {
                 cell: r.u32()?,
                 state: State::read(&mut r)?,
-                signal: match r.0.is_empty() || frame.version != VERSION {
+                signal: match r.0.is_empty() {
                     true => None,
                     false => Some(r.u8()?),
                 },

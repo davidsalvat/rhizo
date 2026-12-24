@@ -1,7 +1,7 @@
 //! A cell's address space: anonymous mappings (with 2 MiB pages when the
 //! region allows it), unmapping, and teardown that returns every frame.
 
-use crate::{STACK_LIMIT, STACK_TOP, USER_END};
+use crate::{STACK_LIMIT, STACK_TOP, USER_END, USER_START};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use rhizo_hal::{PhysicalMemory, Tlb};
@@ -227,9 +227,14 @@ pub struct TooManyRanges;
 fn valid(ranges: &[(u64, u64)]) -> bool {
     let aligned = |a: u64| a.is_multiple_of(FRAME_SIZE);
     ranges.len() <= MAX_WX_RANGES
-        && ranges
-            .iter()
-            .all(|&(s, e)| aligned(s) && aligned(e) && s < e && e <= USER_END)
+        && ranges.iter().all(|&(s, e)| {
+            aligned(s)
+                && aligned(e)
+                && USER_START <= s
+                && s < e
+                && e <= USER_END
+                && !crate::reaches_kv(s, e)
+        })
         && ranges.windows(2).all(|w| w[0].1 < w[1].0)
 }
 
@@ -249,6 +254,11 @@ impl WxRanges {
 
     fn of(wx: Vec<(u64, u64)>, wipe: Vec<(u64, u64)>) -> Self {
         Self((!wx.is_empty() || !wipe.is_empty()).then(|| Box::new(Marks { wx, wipe })))
+    }
+
+    /// Whether there are neither write-or-execute nor wipe ranges.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
     }
 
     /// The write-or-execute ranges, in address order.
@@ -1060,15 +1070,21 @@ mod tests {
     #[test]
     fn wx_ranges_from_outside_are_checked() {
         const P: u64 = FRAME_SIZE;
+        const S: u64 = USER_START;
         let ok = |r: &[(u64, u64)]| WxRanges::from_ranges(r.to_vec()).is_some();
-        assert!(ok(&[]) && ok(&[(P, 2 * P), (3 * P, 4 * P)]));
-        assert!(!ok(&[(P, P)]), "empty");
-        assert!(!ok(&[(1, P)]), "unaligned");
-        assert!(!ok(&[(P, 2 * P), (2 * P, 3 * P)]), "touching");
-        assert!(!ok(&[(3 * P, 4 * P), (P, 2 * P)]), "out of order");
-        assert!(!ok(&[(P, USER_END + P)]), "past the cell");
+        assert!(ok(&[]) && ok(&[(S, S + P), (S + 2 * P, S + 3 * P)]));
+        assert!(!ok(&[(S, S)]), "empty");
+        assert!(!ok(&[(S + 1, S + P)]), "unaligned");
+        assert!(!ok(&[(S, S + P), (S + P, S + 2 * P)]), "touching");
+        assert!(!ok(&[(S + 2 * P, S + 3 * P), (S, S + P)]), "out of order");
+        assert!(!ok(&[(S, USER_END + P)]), "past the cell");
+        assert!(!ok(&[(S - P, S + P)]), "below the cell");
+        assert!(
+            !ok(&[(crate::KV_BASE - P, crate::KV_BASE + P)]),
+            "the KV range"
+        );
         let many: Vec<_> = (0..=MAX_WX_RANGES as u64)
-            .map(|i| (2 * i * P, (2 * i + 1) * P))
+            .map(|i| (S + 2 * i * P, S + (2 * i + 1) * P))
             .collect();
         assert!(!ok(&many), "too many");
         assert!(ok(&many[..MAX_WX_RANGES]));

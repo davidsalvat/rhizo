@@ -2,8 +2,9 @@
 //! D3 to D5): the frames it exchanges with the accelerator broker outside
 //! the VM, the sessions a cell holds on a handle, their rights and budgets,
 //! the fingerprint that names a model, KV state outside the engine
-//! (design D7), and the routing of sessions on hosted models (design D8). Plain data, host-tested: no
-//! device code lives in the kernel (design D2).
+//! (design D7), the routing of sessions on hosted models (design D8), and
+//! the proof both ends of the link give (`greet`). Plain data, host-tested:
+//! no device code lives in the kernel (design D2).
 //!
 //! The handle itself (which cell holds an accelerator, with which rights,
 //! models and budget) is a grant of `rhizo-cap`. This crate takes what that
@@ -15,6 +16,7 @@
 extern crate alloc;
 
 pub mod frame;
+pub mod greet;
 pub mod kv;
 pub mod routing;
 pub mod session;

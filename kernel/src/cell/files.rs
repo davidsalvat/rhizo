@@ -21,22 +21,33 @@ fn with_no_files<R>(f: impl FnOnce(&rhizo_fs::Base) -> R) -> R {
 
 /// An empty file system for a new cell (shared until the cell writes).
 pub fn no_files() -> Fs {
-    with_no_files(|base| base.fs().clone())
+    with_no_files(rhizo_fs::Base::files)
 }
 
 /// The file system a snapshot holds, shared with [`NO_FILES`] when it has
-/// no files, and otherwise sharing with it what it kept of it (its
-/// `/run/rhizo` among them).
-pub(super) fn files_of(snapshot: &Snapshot) -> Fs {
-    if snapshot.plain_files() {
-        return no_files();
+/// no files, and the bytes of its tables if they are its own: they count for
+/// the cell, which counts shared ones at its first change
+/// (`bound-file-copies`).
+#[inline(always)]
+pub(super) fn files_of(snapshot: &Snapshot) -> (Fs, u64) {
+    match snapshot.plain_files() {
+        true => (no_files(), 0),
+        false => decoded_files(snapshot),
     }
+}
+
+/// The files of a snapshot that has some, sharing with [`NO_FILES`] what it
+/// kept of it (its `/run/rhizo` among them).
+#[inline(never)]
+fn decoded_files(snapshot: &Snapshot) -> (Fs, u64) {
     let mine = snapshot.files_bytes();
-    with_no_files(|base| match mine == base.bytes() {
-        true => Some(base.fs().clone()),
+    let mut fs = with_no_files(|base| match mine == base.bytes() {
+        true => Some(base.files()),
         false => Fs::decode_trusted_sharing(mine, base).ok(),
     })
-    .unwrap_or_else(|| snapshot.files())
+    .unwrap_or_else(|| snapshot.files());
+    let tables = fs.count_tables();
+    (fs, tables)
 }
 
 /// The files a CPython cell starts with (`cpython-files`, packed by `xtask`:

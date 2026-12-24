@@ -14,6 +14,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(suspend_returns_all_memory),
     ktest_case!(lazy_resume_restores_only_touched_pages),
     ktest_case!(a_fork_short_of_frames_loses_no_page),
+    ktest_case!(a_page_short_of_frames_is_restored_later),
     ktest_case!(suspended_cells_hold_no_kernel_resources),
     ktest_case!(a_suspended_fork_refers_to_its_template),
     ktest_case!(snapshot_of_another_architecture_is_rejected),
@@ -31,6 +32,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(names_with_no_room_to_decode_are_refused),
     ktest_case!(forged_socket_counts_are_refused_first),
     ktest_case!(forged_message_counts_are_refused_first),
+    ktest_case!(a_file_puts_no_page_in_the_kv_range),
 ];
 
 /// `snapshot` as a file read back: its pages held as bytes, restored lazily
@@ -261,6 +263,55 @@ fn a_fork_short_of_frames_loses_no_page() {
     assert!(left > 0 && left <= pages, "{left} of {pages} pages pending");
     host.run(|_| false);
     assert_eq!(ended(&host, id), (Ending::Exit(0), "checked\n".into()));
+    drop(host);
+    assert_eq!(memory_balance(), before, "every frame back");
+}
+
+/// A cell resumed lazily asks for permissions of 2 MiB still in its file
+/// while there is memory for a part of them only: refused, and once there is
+/// memory the same call succeeds and every page holds what it did. The part
+/// restored stayed, so the page could not come back, and the second call
+/// mapped zeros over the rest.
+fn a_page_short_of_frames_is_restored_later() {
+    let before = memory_balance();
+    let mut host = Host::new();
+    let id = spawn(&mut host, "rewrite", &[b"same"]);
+    while host.output(id) != Some(b"filled\n") {
+        host.step();
+    }
+    let snapshot = from_file(&host.suspend(id).expect("live"));
+    let id = host
+        .resume(snapshot, Resume::Lazy, true, false)
+        .expect("resume");
+    let until = |host: &mut Host, line: &[u8]| {
+        while !host.output(id).is_some_and(|o| o.ends_with(line)) {
+            assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
+            host.step();
+        }
+    };
+    until(&mut host, b"ok\n");
+    // The frames taken are listed in themselves; 1 MiB is given back.
+    let mut taken = u64::MAX;
+    while let Some(frame) = memory::alloc_for_cell(1) {
+        DirectMap.write_u64(frame, taken);
+        taken = frame;
+    }
+    let mut give = |n: usize| {
+        for _ in 0..n {
+            if taken == u64::MAX {
+                break;
+            }
+            let next = DirectMap.read_u64(taken);
+            memory::with_frames(|f| f.free_contiguous(taken, 1));
+            taken = next;
+        }
+    };
+    give(256);
+    until(&mut host, b"ok\nshort\n");
+    give(usize::MAX);
+    host.run(|_| false);
+    let out = "ok\nshort\nok\nchecked\n";
+    assert_eq!(ended(&host, id), (Ending::Exit(0), out.into()));
     drop(host);
     assert_eq!(memory_balance(), before, "every frame back");
 }
@@ -975,4 +1026,82 @@ fn names_with_no_room_to_decode_are_refused() {
         inodes.extend_from_slice(&[0; 12]); // size, blocks
     }
     refused_with_no_room_for_inodes(1 + n as usize, &inodes);
+}
+
+/// `file` with a page of ones at the start of the KV range, sealed again.
+fn with_kv_page(file: &[u8]) -> Vec<u8> {
+    let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().expect("4 bytes"));
+    let u64_at = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().expect("8 bytes"));
+    let ranges = usize::from(u16::from_le_bytes([file[14], file[15]]));
+    let (pages, threads) = (u32_at(16) as usize, u32_at(20) as usize);
+    // Its header, state, threads (107 words each) and ranges come first.
+    let records = 24 + 64 + threads * 107 * 8 + ranges * 16;
+    let data = records + pages * 24;
+    let virt = |i: usize| u64_at(records + i * 24);
+    let offset = |i: usize| u64_at(records + i * 24 + 8);
+    // The stack is above the range: some page follows it.
+    let next = (0..pages)
+        .find(|&i| virt(i) > rhizo_cell::KV_BASE)
+        .expect("a stack");
+    let at = data + offset(next) as usize;
+    let mut out = file[..records + next * 24].to_vec();
+    out[16..20].copy_from_slice(&(pages as u32 + 1).to_le_bytes());
+    // The stack's record, with its permissions, at the range's start.
+    let mut record = file[records + next * 24..][..24].to_vec();
+    record[..8].copy_from_slice(&rhizo_cell::KV_BASE.to_le_bytes());
+    record[16] = 0; // 4 KiB
+    out.extend_from_slice(&record);
+    for i in next..pages {
+        let mut record = file[records + i * 24..][..24].to_vec();
+        record[8..16].copy_from_slice(&(offset(i) + 4096).to_le_bytes());
+        out.extend_from_slice(&record);
+    }
+    out.extend_from_slice(&file[data..at]);
+    out.extend_from_slice(&[1; 4096]);
+    out.extend_from_slice(&file[at..file.len() - 4]);
+    let sum = crate::arch::mem::crc32c(&out);
+    out.extend_from_slice(&sum.to_le_bytes());
+    out
+}
+
+/// Hostile (spec `snapshots`, "Pages in the KV range of a file"): a file
+/// without handles that holds a page in the range kept for a suspended
+/// cell's model KV. The cell does not have it, loaded eagerly, lazily or
+/// from a template, and takes the memory it takes without it.
+fn a_file_puts_no_page_in_the_kv_range() {
+    let crc = crate::arch::mem::crc32c;
+    let mut host = Host::new();
+    let id = spawn(&mut host, "peek", &[b"kv"]);
+    let snapshot = host.suspend(id).expect("suspend");
+    let plain = snapshot.export(&DirectMap, crc);
+    host.drop_snapshot(&snapshot);
+    drop(snapshot);
+    let forged = with_kv_page(&plain);
+    let load = |file: &[u8]| {
+        let mut s =
+            Snapshot::from_bytes(file.to_vec(), crate::arch::user::MACHINE, crc).expect("valid");
+        s.cap_quota(rhizo_cell::quota::Quota::DEFAULT); // as the control kernel does
+        s
+    };
+    assert_eq!(load(&forged).pages(), load(&plain).pages() + 1);
+    // Frames counted, and pages still in the file.
+    let mut taken = Vec::new();
+    for file in [&plain, &forged] {
+        for mode in [Resume::Eager, Resume::Lazy] {
+            let id = host.resume(load(file), mode, true, false).expect("resume");
+            taken.push((host.counted_frames(id), host.pending_pages(id)));
+            host.run(|_| false);
+            assert_eq!(ended(&host, id).0, Ending::Fault, "{mode:?}");
+        }
+        let template = host
+            .load_template(load(file))
+            .unwrap_or_else(|_| panic!("not loaded"));
+        let id = host
+            .spawn_from_template(template, true, false)
+            .expect("a copy");
+        host.run(|_| false);
+        assert_eq!(ended(&host, id).0, Ending::Fault, "a template's copy");
+        assert!(host.drop_template(template));
+    }
+    assert_eq!(taken[..2], taken[2..], "the page is counted");
 }

@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::cell::{
-    VolumeBind, VolumeError, abandon_volume_request, detach_volume, volume_result, volumes_change,
+    VolumeBind, VolumeError, abandon_volume_request, detach_volume, hold_volume_sends,
+    volume_asked, volume_commits, volume_result, volumes_change,
 };
 use crate::disk;
 use alloc::string::String;
@@ -22,11 +23,14 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(volume_attach_abandoned_gives_all_back),
     ktest_case!(volume_outlives_its_cell),
     ktest_case!(volume_commits_without_being_asked),
+    ktest_case!(volume_commit_is_not_paid_by_another_domain),
+    ktest_case!(volume_idle_is_not_asked_beside_a_commit),
     ktest_case!(volume_larger_than_the_quota),
     ktest_case!(volume_moves_missing_pages_short_of_memory),
     ktest_case!(volume_wakes_an_idle_boot_cpu),
     ktest_case!(volume_revoked),
     ktest_case!(volume_refused_changes_nothing),
+    ktest_case!(volume_refused_without_a_view_number),
     ktest_case!(volume_flows_between_its_cells),
     ktest_case!(volume_across_suspend),
     ktest_case!(volume_gone_while_suspended),
@@ -294,6 +298,63 @@ fn volume_commits_without_being_asked() {
     assert_eq!(memory::RESERVE.frames(), before, "detached at once");
 }
 
+/// Hostile (design D11): a commit that is due, of a volume whose cell ended,
+/// is not begun by a cell of another domain that waits for its own volume's:
+/// that takes milliseconds with interrupts masked. The boot CPU, kept from
+/// it meanwhile, begins it.
+fn volume_commit_is_not_paid_by_another_domain() {
+    have(b"kept", SMALL);
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    hold_volume_sends(true);
+    let writer = spawn(&mut host, "volume", &[b"change"]);
+    grant(&mut host, b"kept", writer, true).expect("granted");
+    run_until(&mut host, |h| h.output(writer) == Some(b"changed\n"));
+    assert!(host.kill(writer));
+    let other = spawn(&mut host, "volume", &[b"rounds", b"1"]);
+    grant(&mut host, b"small", other, true).expect("granted");
+    run_until(&mut host, |h| h.waits(other) && !h.asleep(other));
+    assert!(volume_commits(b"small"), "its own is begun by its call");
+    assert!(!volume_commits(b"kept"), "begun by another domain's call");
+    hold_volume_sends(false);
+    run_until(&mut host, |h| h.finished(other).is_some());
+    let says = "going\nrounds ok\n".into();
+    assert_eq!(ended(&host, other), (Ending::Exit(0), says));
+    detached(&mut host, before);
+}
+
+/// Hostile (task 3.4b of `add-volumes`): while a volume commits, the boot
+/// CPU's polls ask it alone, not every volume attached: whatever cell that
+/// CPU runs pays for them. The idle one still does its cell's `fsync` after.
+fn volume_idle_is_not_asked_beside_a_commit() {
+    have(b"kept", SMALL);
+    have(b"small", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let idle = spawn(&mut host, "volume", &[b"across"]);
+    grant(&mut host, b"kept", idle, true).expect("granted");
+    run_until(&mut host, |h| h.output(idle) == Some(b"ready\n"));
+    run_until(&mut host, |_| !volumes_change());
+    let busy = spawn(&mut host, "volume", &[b"rounds", b"200"]);
+    grant(&mut host, b"small", busy, true).expect("granted");
+    run_until(&mut host, |h| h.output(busy) == Some(b"going\n"));
+    hold_in_fsync(&mut host, busy);
+    let asked = [b"kept".as_slice(), b"small"].map(volume_asked);
+    for _ in 0..100 {
+        host.poll_disk(crate::cell::now_ns());
+    }
+    assert!(volume_commits(b"small"), "held");
+    assert_eq!(volume_asked(b"kept"), asked[0], "idle, and asked");
+    assert_eq!(volume_asked(b"small"), asked[1] + 100, "its commit goes on");
+    disk::hold_answers(false);
+    run_until(&mut host, |h| h.finished(busy).is_some());
+    assert!(host.write_file(idle, b"/go", b""));
+    run_until(&mut host, |h| h.finished(idle).is_some());
+    assert_eq!(ended(&host, idle).1, "ready\nacross\n");
+    detached(&mut host, before);
+}
+
 /// Spec `volumes`: a cell with a memory quota of 8 MiB writes and reads
 /// back 24 MiB. What the volume caches meanwhile comes out of what was set
 /// aside for it: no byte counts twice.
@@ -369,11 +430,12 @@ fn volume_moves_missing_pages_short_of_memory() {
 /// beside a cell that never stops on another CPU, when nothing but the
 /// request itself wakes the boot CPU. That part needs the CPUs: sharing one,
 /// the boot CPU never idles, and each round waits several slices of the
-/// other cell instead (task 3.4 of `add-volumes`).
+/// other cell instead (task 3.4c of `add-volumes`).
 fn volume_wakes_an_idle_boot_cpu() {
     have(b"small", SMALL);
     let before = memory::RESERVE.frames();
     let mut host = Host::new();
+    host.wait_unwatched();
     let cpus = crate::smp::count();
     let alone_on = |host: &mut Host, cell, cpu: usize| {
         if cpus > 3 {
@@ -477,6 +539,35 @@ fn volume_refused_changes_nothing() {
     assert_eq!(taken(), in_use);
     assert!(host.kill(other));
     detached(&mut host, before.0);
+}
+
+/// Spec `files`, "Live view numbers are never used twice": with none left, a
+/// volume attached for a grant is refused and detached, its files as they
+/// were.
+fn volume_refused_without_a_view_number() {
+    have(b"kept", SMALL);
+    let before = memory::RESERVE.frames();
+    let mut host = Host::new();
+    let writer = spawn(&mut host, "volume", &[b"keep"]);
+    grant(&mut host, b"kept", writer, true).expect("granted");
+    run_until(&mut host, |h| h.finished(writer).is_some());
+    assert_eq!(ended(&host, writer), (Ending::Exit(0), "kept\n".into()));
+    detached(&mut host, before);
+
+    let reader = spawn(&mut host, "volume", &[b"find"]);
+    let last = crate::cell::set_last_view(u32::MAX);
+    assert_eq!(
+        grant(&mut host, b"kept", reader, false),
+        Err(VolumeError::Grant(CapError::NoMemory))
+    );
+    detached(&mut host, before);
+    assert!(host.held(reader).is_empty());
+
+    crate::cell::set_last_view(last);
+    grant(&mut host, b"kept", reader, false).expect("granted again");
+    run_until(&mut host, |h| h.finished(reader).is_some());
+    assert_eq!(ended(&host, reader), (Ending::Exit(0), "found\n".into()));
+    detached(&mut host, before);
 }
 
 /// A volume that one cell writes and another reads is a flow between them,
@@ -844,6 +935,26 @@ fn volume_refused_at_load() {
     };
     let refused = load(&mut host, newer, &[bind(b"small", true)]);
     assert_eq!(refused.expect_err("older").1, older);
+    detached(&mut host, before);
+
+    // Two mounts recorded under one label: the cell may hold only one.
+    let cell = spawn(&mut host, "idle", &[]);
+    grant(&mut host, b"small", cell, true).expect("granted");
+    let second = host.grant_volume(b"other", cell, b"/w", true, b"second");
+    second.expect("started");
+    granted(&mut host).expect("granted");
+    let snapshot = host.suspend(cell).expect("suspended");
+    let mut twice = saved(&mut host, snapshot, before);
+    let mut handles = twice.handles();
+    let [first, second] = &mut handles.handles[..] else {
+        panic!("two volumes");
+    };
+    (second.kind, second.label) = (first.kind, first.label.clone());
+    twice.set_handles(&handles);
+    let refused = load(&mut host, cpu::reloaded(&twice), &[bind(b"small", true)]);
+    let why = VolumeError::Grant(CapError::Exists);
+    assert_eq!(refused.expect_err("twice").1, why);
+    assert!(host.tree().is_empty(), "nothing left of the cell");
     detached(&mut host, before);
 
     let unknown = VolumeBind {

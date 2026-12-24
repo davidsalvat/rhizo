@@ -16,7 +16,8 @@
 //! the descriptions (`count: u32`, per slot a present byte, then the target
 //! (`tag: u8`: 0 console, 1 inode, 2 pipe read end, 3 pipe write end,
 //! 4 event counter, 5 `epoll`, 6 socket, 7 (version 13) opened through a
-//! live view or revoked, 8 (version 20) open on a volume on disk; then
+//! live view or revoked, 8 (version 20) open on a volume on disk,
+//! 9 (version 22) a cell handle's entry opened with `O_PATH`; then
 //! `index: u32` but for the console, 7 and 8, and for 8 `at: u32`, the
 //! inode of its live mount point, `ino: u32` and `made: u64`, the node in
 //! the volume and the commit that made it), `offset: u64`, `flags: u32`, `refs: u32`), the descriptors
@@ -24,14 +25,17 @@
 //! and the objects (`count: u32`, per slot a present byte, then `kind: u8`:
 //! 0 pipe, `readers: u32`, `writers: u32`, `len: u32`, bytes; 1 event
 //! counter, `count: u64`, `semaphore: u8`; 2 `epoll`, `entries: u32`, each
-//! `fd: u32`, `events: u32`, `data: u64`), then the host's input pipe
+//! `fd: u32`, `events: u32`, `data: u64`; 3 (version 22) the label of a
+//! description 9, `len: u8`, bytes), then the host's input pipe
 //! (`u32`: the object index, `u32::MAX` for none; design D1 of
 //! `add-interactive-chat`), and last, only for a working directory on a
 //! volume on disk (version 20), its `at`, `ino` and `made`. A socket target's index is the kernel's
 //! business (a snapshot's socket record). A cell handle of `/run/rhizo`
 //! (a grant) is not encoded: grants carry no authority across a snapshot
 //! (design D13 of `add-cell-hierarchy`), so its name and inode are left
-//! out.
+//! out. A descriptor of one (9) names a label and carries no authority
+//! either: a signal through it needs a handle of that label (design D11 of
+//! `add-signals`).
 //!
 //! Views (format version 13, design D11 of `add-cell-hierarchy`): a
 //! snapshot view is its files, its root marked read-only (kind 5). A live
@@ -111,7 +115,7 @@ impl Fs {
     pub fn decode(bytes: &[u8]) -> core::result::Result<Self, DecodeError> {
         let tables = Tables::decode(bytes)?;
         if tables.consistent() {
-            Ok(Fs(Arc::new(tables)))
+            Ok(Fs::of(tables))
         } else {
             Err(DecodeError::Corrupt)
         }
@@ -143,7 +147,7 @@ impl Fs {
     /// second check. Bytes that were never checked may give a file system
     /// whose operations panic.
     pub fn decode_trusted(bytes: &[u8]) -> core::result::Result<Self, DecodeError> {
-        Ok(Fs(Arc::new(Tables::decode_with(bytes, None)?)))
+        Ok(Fs::of(Tables::decode_with(bytes, None)?))
     }
 
     /// [`Fs::decode_trusted`] sharing with `base` every inode encoded the
@@ -155,7 +159,7 @@ impl Fs {
         bytes: &[u8],
         base: &Base,
     ) -> core::result::Result<Self, DecodeError> {
-        Ok(Fs(Arc::new(Tables::decode_with(bytes, Some(base))?)))
+        Ok(Fs::of(Tables::decode_with(bytes, Some(base))?))
     }
 }
 
@@ -192,9 +196,11 @@ impl Base {
         Self { fs, bytes, slots }
     }
 
-    /// The files.
-    pub fn fs(&self) -> &Fs {
-        &self.fs
+    /// A copy of the files, which the base itself never changes: it needs no
+    /// mark that copies were made.
+    #[inline]
+    pub fn files(&self) -> Fs {
+        Fs::copy_of(&self.fs.tables)
     }
 
     /// Their encoding.
@@ -538,11 +544,9 @@ impl Tables {
                 Target::Event(i) => (4, Some(i)),
                 Target::Epoll(i) => (5, Some(i)),
                 Target::Socket(h) => (6, Some(h)),
+                Target::Handle(i) => (9, Some(i)),
                 Target::View(_) | Target::Revoked if reopen.is_some() => (8, None),
-                // A handle's descriptor has no record yet
-                // (`add-signals`): the kernel refuses to capture a cell
-                // holding one, so none reaches here.
-                Target::View(_) | Target::Revoked | Target::Handle(_) => (7, None),
+                Target::View(_) | Target::Revoked => (7, None),
             };
             out.push(tag);
             if let Some(i) = index {
@@ -578,7 +582,7 @@ impl Tables {
         }
         out.extend_from_slice(&(self.objects.len() as u32).to_le_bytes());
         for slot in &self.objects {
-            let Some(object) = slot.as_deref().filter(|o| !matches!(o, Object::Handle(_))) else {
+            let Some(object) = slot.as_deref() else {
                 out.push(0);
                 continue;
             };
@@ -611,7 +615,11 @@ impl Tables {
                         out.extend_from_slice(&e.data.to_le_bytes());
                     }
                 }
-                Object::Handle(_) => unreachable!("filtered out above"),
+                Object::Handle(label) => {
+                    // A handle's label: at most 64 bytes.
+                    out.extend_from_slice(&[3, label.len() as u8]);
+                    out.extend_from_slice(label);
+                }
             }
         }
         out.extend_from_slice(&self.input.unwrap_or(u32::MAX).to_le_bytes());
@@ -785,6 +793,7 @@ impl Tables {
                     views.reopen.push(r.reopen(desc)?);
                     Target::Revoked
                 }
+                9 => Target::Handle(r.u32()?),
                 _ => return Err(DecodeError::Corrupt),
             };
             descs.push(Some(Desc {
@@ -843,6 +852,10 @@ impl Tables {
                         });
                     }
                     Object::Epoll(list)
+                }
+                3 => {
+                    let len = r.u8()? as usize;
+                    Object::Handle(r.take(len)?.to_vec())
                 }
                 _ => return Err(DecodeError::Corrupt),
             };
@@ -914,6 +927,10 @@ impl Tables {
             places: Vec::new(),
             place_bytes: 0,
             changes: 0,
+            owed: 0,
+            own_bytes: 0,
+            room: u64::MAX,
+            copies: Default::default(),
         })
     }
 
@@ -1005,7 +1022,9 @@ impl Tables {
                 (Target::Pipe(..), Some(Some(o))) => matches!(**o, Object::Pipe { .. }),
                 (Target::Event(_), Some(Some(o))) => matches!(**o, Object::Event { .. }),
                 (Target::Epoll(_), Some(Some(o))) => matches!(**o, Object::Epoll(_)),
-                (Target::Handle(_), Some(Some(o))) => matches!(**o, Object::Handle(_)),
+                (Target::Handle(_), Some(Some(o))) => {
+                    matches!(**o, Object::Handle(_)) && desc.flags == O_PATH_FLAG
+                }
                 (Target::Pipe(..) | Target::Event(_) | Target::Epoll(_) | Target::Handle(_), _) => {
                     false
                 }
@@ -1045,7 +1064,7 @@ impl Tables {
                         && data.len() <= io::PIPE_CAP
                 }
                 Some(Object::Event { count, .. }) => held == [1, 0] && *count < u64::MAX,
-                Some(Object::Handle(label)) => held == [1, 0] && !label.is_empty(),
+                Some(Object::Handle(label)) => held == [1, 0] && is_label(label),
                 Some(Object::Epoll(list)) => {
                     held == [1, 0]
                         && list.iter().all(|e| (e.fd as usize) < FD_MAX)
@@ -1144,6 +1163,13 @@ impl Tables {
         }
         !point[at as usize]
     }
+}
+
+/// Whether `b` can label a handle (`rhizo_cap::Label`'s rule).
+fn is_label(b: &[u8]) -> bool {
+    (1..=64).contains(&b.len())
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(c))
 }
 
 /// The object a description refers to (an out-of-range index for other

@@ -341,6 +341,42 @@ fn a_write_that_cannot_go_on_returns_its_count() {
     }
 }
 
+/// A cell copied while its write waits, and no memory for the copy of what
+/// the two share: the pipe's bytes, or the tables before them.
+#[test]
+fn a_write_that_cannot_copy_its_pipe_returns_its_count() {
+    for own_tables in [true, false] {
+        for (nr, first, last) in [(WRITE, FROM, BIG as u64), (WRITEV, IOV, 1)] {
+            let what = format!("call {nr}, own tables: {own_tables}");
+            let mut r = Rig::new();
+            let (rd, wr) = r.pipe();
+            r.iov(&[(FROM, BIG as u64)]);
+            assert_eq!(r.turn(nr, &[wr, first, last]), None);
+            r.drain(rd, 8192);
+            let source = r.0.fs.clone();
+            if own_tables {
+                assert_eq!(r.0.call(FCNTL, &[wr, 2, 0]).0, 0, "F_SETFD");
+            }
+            // Room for the bytes on their way, not for the pipe's.
+            r.0.services.room = Some(if own_tables { 10_000 } else { 0 });
+            assert_eq!(r.turn(nr, &[wr, first, last]), Some(PIPE as i64), "{what}");
+            assert_eq!(r.0.services.aside, None, "{what}");
+            // The next call starts at its own first byte.
+            r.0.services.room = None;
+            assert_eq!(r.turn(WRITE, &[wr, FROM, 10]), Some(10), "{what}");
+            let got = r.drain(rd, BIG);
+            assert_eq!(got[..PIPE - 8192], data(PIPE)[8192..], "{what}");
+            assert_eq!(got[PIPE - 8192..], data(10), "{what}");
+            // With memory, the source's own write goes on.
+            r.0.fs = source;
+            r.0.cell.threads.current_mut().done = PIPE as u32;
+            let (n, rest) = r.all(nr, &[wr, first, last], rd, 5000);
+            assert_eq!(n, BIG as i64, "{what}");
+            assert_eq!(rest, data(BIG)[8192..], "{what}: the source");
+        }
+    }
+}
+
 #[test]
 fn an_empty_write_is_refused_by_a_read_end_only() {
     let mut r = Rig::new();

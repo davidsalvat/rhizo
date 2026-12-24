@@ -91,13 +91,17 @@ fn pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
         let nonblocking = cx.fs.nonblocking(fd).unwrap_or(true);
         return would_wait(cx, nonblocking, None);
     }
+    if cx.fs.is_shared() && !cx.own_tables() {
+        return -ENOMEM;
+    }
     let n = room.min(total - at);
     // Counted with the pipe (`PIPE_BYTES`).
     if !cx.has_counted(n) {
         return -ENOBUFS;
     }
     gather(cx, iov, at, n, |cx, bytes| {
-        cx.fs.write_pipe(fd, bytes).map_or_else(err, |n| n as i64)
+        cx.copying(|cx| cx.fs.write_pipe(fd, bytes))
+            .map_or_else(err, |n| n as i64)
     })
 }
 

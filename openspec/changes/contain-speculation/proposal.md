@@ -36,10 +36,19 @@ In this order, each its own pull request:
    through one type that bounds them under speculation too.
 4. **A barrier between domains** (P3), when a CPU changes domain and at no
    other switch.
-5. **Buffers cleared on return and history cleared on entry** (P5, P6),
-   only on CPUs that need it, in entry code of their own as KPTI has.
+5. **Reports and buffers** (P5). What the kernel cannot see of the CPU's
+   protections reaches whoever runs `rhizo up`, and the CPU's buffers are
+   cleared on return, on CPUs that need it or where the host forces it.
 6. **CPU sets on whole cores** (P7).
-7. **Fewer indirect branches** (P8), only if it measures better or equal.
+7. **Fewer indirect branches** (P8), by generics alone. Retpolines were
+   measured and are not used.
+8. **Documentation.**
+9. **Branch history cleared on entry** (P6), on AArch64. On x86_64 it waits
+   for a machine where it closes something.
+
+**What stays open**: where a hypervisor hides IBRS, as on most of the cloud
+machines measured, nothing in software keeps a cell from training the
+kernel's indirect branches. The kernel says so.
 
 `cell.switch_ns` keeps its meaning, a switch between two domains, and so
 pays the barrier: its rise is justified with measured figures.
@@ -66,8 +75,8 @@ None.
 
 - `isolation`: predictor separation, the barrier between domains, masked
   indices, cleared buffers and history, and what the boot reports.
-- `control-plane`: host checks, `--production`, no page merging, CPU sets
-  on whole cores.
+- `control-plane`: host checks, `--production`, the kernel's report at
+  `rhizo up`, `--clear-buffers`, no page merging, CPU sets on whole cores.
 - `benchmarks`: the metrics that show what the barrier costs.
 
 ## Impact

@@ -6,7 +6,7 @@
 
 use super::{Body, Entry, Error, Outcome, Place, Server, no_memory};
 use crate::audit::{self, Kind};
-use crate::cell::wire_egress;
+use crate::cell::{wire_egress, wire_limits, wire_modules};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -91,46 +91,6 @@ fn limits_of(l: &wire::Limits) -> cap::Limits {
         sockets: l.sockets,
         cells: l.cells,
     }
-}
-
-fn wire_limits(l: cap::Limits) -> wire::Limits {
-    wire::Limits {
-        memory: l.memory,
-        cpu_ns: l.cpu_ns,
-        sockets: l.sockets,
-        cells: l.cells,
-    }
-}
-
-/// A module policy on the wire, `None` for the empty one (version 5).
-fn wire_modules(p: &cap::modules::Policy) -> Option<alloc::boxed::Box<wire::cell::Modules>> {
-    use wire::cell::{Allow, allow};
-    if p.is_empty() {
-        return None;
-    }
-    let b = p.budget();
-    let bit = |on: bool, bit: u8| if on { bit } else { 0 };
-    Some(alloc::boxed::Box::new(wire::cell::Modules {
-        children: b.children,
-        memory: b.memory,
-        cpu_ns: b.cpu_ns,
-        sockets: b.sockets,
-        host: p.approver() == cap::modules::Approver::Host,
-        entries: p
-            .entries()
-            .iter()
-            .map(|e| Allow {
-                module: e.module.as_bytes().to_vec(),
-                version: e.version.as_bytes().to_vec(),
-                memory: e.caps.memory,
-                cpu_ns: e.caps.cpu_ns,
-                sockets: e.caps.sockets,
-                flags: bit(e.ask, allow::ASK)
-                    | bit(e.egress_granted, allow::EGRESS_GRANTED)
-                    | bit(e.unsigned, allow::UNSIGNED),
-            })
-            .collect(),
-    }))
 }
 
 /// The tree's egress policy from the wire's: each rule checked, with the
@@ -483,7 +443,7 @@ impl Server {
         let cell = self.node_of(target)?;
         self.host.kill_tree(cell, Actor::Host).map_err(tree_error)?;
         self.news.0 = true; // a template may be all that ended
-        self.reap();
+        self.reap_as(audit::record);
         Ok(Body::None)
     }
 
@@ -687,7 +647,7 @@ impl Server {
                     _ => None,
                 };
                 if let Some(kind) = kind {
-                    audit::deny(
+                    audit::caused(
                         kind,
                         top,
                         0,

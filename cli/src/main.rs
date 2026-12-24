@@ -8,12 +8,14 @@
 
 mod accel;
 mod agent;
+mod approvals;
 mod args;
 mod attach;
 mod audit;
 mod build;
 mod chat;
 mod client;
+mod confine;
 mod floor;
 mod hostcheck;
 mod keys;
@@ -104,6 +106,12 @@ fn cmd_keys(dir: &Dir, command: args::Keys) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();
+    // Before anything is read or opened: what it was given is all it has.
+    if let [command, given @ ..] = &words[..]
+        && command == proxy::COMMAND
+    {
+        proxy::serve(given);
+    }
     let result = args::parse(&words).and_then(|args| {
         let dir = Dir::resolve(args.state);
         match args.command {
@@ -124,15 +132,15 @@ fn main() -> ExitCode {
                 lock,
                 listen,
                 build,
-                offline,
-            } => proxy::run(&dir.0, &lock, listen, &build, offline),
+                terms,
+            } => proxy::run(&dir.0, &lock, listen, &build, terms),
             Command::AccelServe(serve) => {
                 let engines = serve
                     .engines
                     .into_iter()
                     .map(accel_engine)
                     .collect::<Result<_, _>>()?;
-                accel::serve(&serve.listen, engines)
+                accel::serve(&serve.listen, accel::key::read(&serve.key_file)?, engines)
             }
             Command::Run(run) if run.template == "python-agent" => {
                 agent::run(&mut Client::connect(&dir)?, &run)
@@ -211,31 +219,9 @@ fn main() -> ExitCode {
                 }
                 Ok(())
             }
-            Command::Approvals => {
-                let reply = Client::connect(&dir)?.list(&Request::Approvals)?;
-                let Body::Approvals(rows) = &reply.body else {
-                    return Err(format!("unexpected reply {:?}", reply.body));
-                };
-                println!("{:>6} {:>6}  ADD", "N", "CELL");
-                for (n, a) in rows {
-                    println!(
-                        "{n:>6} {:>6}  {} {} as `{}`, egress {}",
-                        a.cell,
-                        shown(&a.module),
-                        shown(&a.version),
-                        shown(&a.label),
-                        tree::show_egress(&a.egress)
-                    );
-                }
-                println!("{} waiting in {}", rows.len(), reply.timing());
-                Ok(())
-            }
-            Command::Answer { id, approve } => {
-                let reply = Client::connect(&dir)?.call(&Request::Answer { id, approve })?;
-                let said = if approve { "approved" } else { "denied" };
-                println!("{said} {id} in {}", reply.timing());
-                Ok(())
-            }
+            Command::Approvals => approvals::list(&dir),
+            Command::Approve { id, code } => approvals::approve(&dir, id, code.as_deref()),
+            Command::Deny(id) => approvals::deny(&dir, id),
             Command::Policy { id, place } => policy(&mut Client::connect(&dir)?, id, &place),
             Command::Scope { id, socket } => scope::serve(&dir, id, &socket),
             Command::Freeze(id) => {
@@ -277,10 +263,10 @@ fn main() -> ExitCode {
                 bind_accel,
             } => {
                 // A diff is made whole before anything is sent.
-                let bytes = whole(&file, base.as_deref())?;
+                let (digest, bytes) = whole(&file, base.as_deref())?;
                 load(
                     &mut Client::connect(&dir)?,
-                    (&file, bytes),
+                    (&file, &digest, bytes),
                     template,
                     &place,
                     (bind, bind_accel),
@@ -444,6 +430,10 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
     };
     std::fs::copy(&kernel, dir.kernel())
         .map_err(|e| format!("cannot copy {}: {e}", kernel.display()))?;
+    let key = match up.accelerator {
+        Some(_) => Some(accel::key::create(&dir.broker_key())?),
+        None => None,
+    };
     let log = std::fs::File::create(dir.log())
         .map_err(|e| format!("cannot create {}: {e}", dir.log().display()))?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
@@ -457,6 +447,7 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         .args(["--cpus", &up.cpus.to_string()])
         .args(["--accel", up.accel.id()])
         .args(up.pin.then_some("--pin"))
+        .args(up.production.then_some("--production"))
         .args(up.accelerator.iter().flat_map(|a| ["--accelerator", a]))
         .args(up.floor.args())
         .stdin(Stdio::null())
@@ -482,9 +473,14 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    if let Some(unseen) = &info.unseen
+        && let Err(e) = report_unseen(dir, unseen, up.production)
+    {
+        screen::fail(&e);
+    }
     let reply = Client::connect(dir)?.list(&Request::List)?;
-    if up.accelerator.is_some()
-        && let Err(e) = register_fake(dir)
+    if let Some(key) = key
+        && let Err(e) = register_fake(dir, key)
     {
         screen::fail(&e);
     }
@@ -518,6 +514,19 @@ fn check_host(dir: &Dir, up: &args::Up, root: &std::path::Path) -> Result<(), St
         return Err("this host is not fit for --production (see above); no VM was started".into());
     }
     Ok(())
+}
+
+/// Says what the kernel does not see (`unseen`, its words) and records it in
+/// the audit log. Never a refusal, `--production` or not: most cloud
+/// machines hide it, and their owner cannot change that (design D2 of
+/// `contain-speculation`).
+fn report_unseen(dir: &Dir, unseen: &str, production: bool) -> Result<(), String> {
+    let warnings = hostcheck::unseen_warnings(unseen);
+    for warning in &warnings {
+        eprintln!("rhizo: warning: {}", shown(warning.as_bytes()));
+    }
+    let record = hostcheck::unseen_record(unseen, &warnings, production);
+    audit::append_host(&audit::dir(&dir.0), &record)
 }
 
 /// The engine `rhizo accel serve` runs for `engine`.
@@ -556,7 +565,7 @@ fn accel_engine(engine: args::Engine) -> Result<Box<dyn accel::Engine>, String> 
 /// (`up --accelerator fake`): its one model, the device memory the broker
 /// starts with, as much of cells' memory for its sessions' KV in
 /// snapshots, all of its time and 64 sessions.
-fn register_fake(dir: &Dir) -> Result<(), String> {
+fn register_fake(dir: &Dir, key: rhizo_accel::greet::Key) -> Result<(), String> {
     let request = Request::Accel {
         name: b"fake".to_vec(),
         models: vec![accel::fake_model()],
@@ -566,6 +575,7 @@ fn register_fake(dir: &Dir) -> Result<(), String> {
             time: 1000,
             sessions: 64,
         },
+        key: rhizo_control::AccelKey(key.0),
     };
     let reply = Client::connect(dir)?
         .call(&request)
@@ -943,6 +953,7 @@ fn save(
             since: base.map(|b| b.0),
         },
     })?;
+    let crossed = crc_of(&bytes);
     let (bytes, diff) = match base {
         Some((_, digest, path)) => (
             rhizo_snapshot::name_base(&bytes, &digest, crc)
@@ -951,6 +962,18 @@ fn save(
         ),
         None => (bytes, String::new()),
     };
+    // Recorded before any of it is on disk: no save is there unrecorded.
+    audit_file(
+        client,
+        file,
+        serde_json::json!({
+            "kind": "saved",
+            "cell": id,
+            "tree": tree,
+            "digest": module::digest(&bytes),
+            "crc": crossed,
+        }),
+    )?;
     private::write(file, &bytes)?;
     println!(
         "saved {id} to {} ({}{diff}) in {}, {}",
@@ -962,6 +985,27 @@ fn save(
     Ok(())
 }
 
+/// The CRC-32C that `bytes`, a snapshot or a bundle, end in, as the kernel's
+/// audit records write it. Of the bytes that cross to or from the kernel it
+/// joins its record to `rhizo`'s: a diff's file ends in another.
+fn crc_of(bytes: &[u8]) -> String {
+    let crc = bytes.last_chunk().copied().unwrap_or_default();
+    format!("{:08x}", u32::from_le_bytes(crc))
+}
+
+/// Appends `record`, of a cell saved to `file` or loaded from it, to the
+/// audit log. The bytes never pass the control channel, so the kernel
+/// cannot tell which file it was.
+fn audit_file(
+    client: &Client,
+    file: &std::path::Path,
+    mut record: serde_json::Value,
+) -> Result<(), String> {
+    let at = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+    record["file"] = at.to_string_lossy().into();
+    audit::append_host(&audit::dir(&client.dir.0), &record)
+}
+
 /// The bytes request `request` (made for the host's end of a transfer)
 /// has the kernel send over TCP through the VM's network card, and its
 /// reply.
@@ -971,7 +1015,8 @@ pub(crate) fn receive(
 ) -> Result<(Vec<u8>, Reply), String> {
     let transfer = xtask::control::Transfer::new(Vmm::parse(&client.info.vmm)?)?;
     let host = transfer.host;
-    let received = transfer.receive();
+    // A snapshot is made whole in the VM's memory before it is sent.
+    let received = transfer.receive(u64::from(client.info.memory_mib) << 20);
     let reply = client.call(&request(host))?;
     let bytes = received.join().map_err(|_| "the transfer panicked")??;
     let sent = match reply.body {
@@ -1025,18 +1070,22 @@ fn send_bound_load(
     Ok(reply)
 }
 
-/// The bytes `rhizo load` sends for `file`: a diff naming its base by
-/// digest is rebuilt whole against the files of `base` or of its own
-/// directory that have the digests it and its bases name, following the
-/// chain (design D3 of `diff-save`); any other file as it is.
-fn whole(file: &std::path::Path, base: Option<&std::path::Path>) -> Result<Vec<u8>, String> {
+/// The digest of `file`, and the bytes `rhizo load` sends for it: a diff
+/// naming its base by digest is rebuilt whole against the files of `base`
+/// or of its own directory that have the digests it and its bases name,
+/// following the chain (design D3 of `diff-save`); any other file as it is.
+fn whole(
+    file: &std::path::Path,
+    base: Option<&std::path::Path>,
+) -> Result<(String, Vec<u8>), String> {
     let crc = rhizo_snapshot::crc32c;
     let read = |p: &std::path::Path| {
         std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()))
     };
     let bytes = read(file)?;
+    let digest = module::digest(&bytes);
     if !rhizo_snapshot::is_diff_save(&bytes, crc) {
-        return Ok(bytes);
+        return Ok((digest, bytes));
     }
     let dirs: Vec<&std::path::Path> = base
         .into_iter()
@@ -1070,6 +1119,7 @@ fn whole(file: &std::path::Path, base: Option<&std::path::Path>) -> Result<Vec<u
         |b| Blake2b512::digest(b).into(),
         crc,
     )
+    .map(|whole| (digest, whole))
     .map_err(|e| {
         let why = match e {
             ChainError::Missing(d) => {
@@ -1131,7 +1181,7 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// `rhizo load`: the file goes over TCP through the VM's network card.
 fn load(
     client: &mut Client,
-    (file, bytes): (&std::path::Path, Vec<u8>),
+    (file, digest, bytes): (&std::path::Path, &str, Vec<u8>),
     template: bool,
     place: &tree::Place,
     (bind, bind_accel): (Vec<(String, u32)>, Vec<rhizo_control::AccelGrant>),
@@ -1142,13 +1192,30 @@ fn load(
         .into_iter()
         .map(|(label, cell)| (label.into_bytes(), cell))
         .collect();
-    let n = bytes.len();
+    let (n, crossed) = (bytes.len(), crc_of(&bytes));
     let over = match (place.memory, template) {
         (Some(limit), false) => past_limit(&bytes, limit),
         _ => None,
     };
     let reply = send_bound_load(client, bytes, template, placement, (bind, bind_accel))
         .map_err(|e| format!("{}: {e}", file.display()))?;
+    let made: &[u32] = match &reply.body {
+        Body::Cell(cell) => std::slice::from_ref(cell),
+        Body::Cells(cells) => cells,
+        _ => &[],
+    };
+    audit_file(
+        client,
+        file,
+        serde_json::json!({
+            "kind": "loaded",
+            "cells": made,
+            "template": template,
+            "digest": digest,
+            "crc": crossed,
+        }),
+    )
+    .map_err(|e| format!("{} is loaded as {made:?}, unrecorded: {e}", file.display()))?;
     let what = match (&reply.body, template) {
         (Body::Cell(cell), true) => format!("template {cell}"),
         (Body::Cell(cell), false) => format!("suspended cell {cell}"),
@@ -1498,6 +1565,9 @@ mod tests {
                 boot_ms: 1,
                 protocol: None,
                 floor: None,
+                unseen: None,
+                pinned: false,
+                production: false,
             };
             info.write(&dir).unwrap();
             cmd_up(&dir, &up).unwrap_err()

@@ -14,17 +14,53 @@
 //! content-addressed cache, which `--offline` serves alone. Every request
 //! is one JSON line in `<state>/proxy/proxy-<date>.jsonl`; a build's
 //! summary goes into the audit log when its token dies.
+//!
+//! What a builder or an index can make the host spend is bounded (change
+//! `bound-package-proxy`): each request ends by one deadline, and with its
+//! build; one request goes upstream at a time; a build's requests, the
+//! refusals logged that name no build, and the text of a log line have
+//! their most.
+//!
+//! What reads all that is a process of its own (change
+//! `confine-package-proxy`): `child` serves, with what is in this file;
+//! `parent` starts it, opens its connections and keeps the logs.
 
-use serde_json::{Value, json};
+mod child;
+mod parent;
+
+pub use child::main as serve;
+pub use parent::Proxy;
+
+use child::Voice;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
+/// The hidden command that serves, with the descriptors it is given.
+pub const COMMAND: &str = "__proxy";
+/// The option that lets the proxy go on where its files cannot be confined.
+pub const OPEN_FILES: &str = "--proxy-can-change-my-files";
+
+/// What a proxy was asked by options.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Terms {
+    /// It serves its cache alone.
+    pub offline: bool,
+    /// [`OPEN_FILES`] was given.
+    pub open_files: bool,
+}
+
+/// What the child asks a connection to: the index, or the file host.
+const INDEX: u8 = b'i';
+const FILES: u8 = b'f';
 /// The JSON form of a simple page (PEP 691).
 const JSON_PAGE: &str = "application/vnd.pypi.simple.v1+json";
 /// Redirects followed for one upstream request.
@@ -33,9 +69,11 @@ const MAX_HOPS: usize = 5;
 const MAX_PAGE: u64 = 64 << 20;
 /// Bytes of a request's head.
 const MAX_HEAD: usize = 8 << 10;
+/// Characters of each text in a log line that a client or the index chose.
+const MAX_TEXT: usize = 512;
 
 /// The proxy's configuration (`~/.config/rhizo/proxy.toml`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     /// The simple index, ending in `/`.
     pub index: String,
@@ -55,6 +93,12 @@ pub struct Config {
     /// How long a client has to send its request, and may then take nothing
     /// of the reply.
     pub idle: Duration,
+    /// How long one request may take in all, its reply taken included.
+    pub request_time: Duration,
+    /// Requests one build may make.
+    pub max_requests: u32,
+    /// Requests logged that name no live build.
+    pub max_strangers: u32,
     /// Retries of a failed upstream request.
     pub retries: u32,
 }
@@ -70,6 +114,9 @@ impl Default for Config {
             max_clients: 256,
             build_time: Duration::from_secs(3600),
             idle: Duration::from_secs(60),
+            request_time: Duration::from_secs(1800),
+            max_requests: 10_000,
+            max_strangers: 1000,
             retries: 2,
         }
     }
@@ -148,7 +195,7 @@ pub fn normalize(name: &str) -> String {
 }
 
 /// What a lockfile pins of one project.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pin {
     pub version: String,
     /// The SHA-256 of each file allowed, in hex.
@@ -158,7 +205,7 @@ pub struct Pin {
 /// A lockfile: `name==version --hash=sha256:<hex>...` per project, as
 /// `pip install --require-hashes` reads it (`\` continues a line, `#`
 /// starts a comment).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lock {
     /// By normalized name.
     pub pins: BTreeMap<String, Pin>,
@@ -264,9 +311,9 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// What a build fetched and was refused, for its summary.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Summary {
-    pub build: String,
     pub served: u64,
     pub denied: u64,
     pub mismatches: u64,
@@ -275,15 +322,103 @@ pub struct Summary {
     pub files: BTreeSet<(String, String)>,
 }
 
+/// What the parent tells the child, one JSON line each; the child answers
+/// each.
+#[derive(Debug, Serialize, Deserialize)]
+enum Order {
+    Start(Start),
+    Register { token: String, build: NewBuild },
+    End(String),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Start {
+    config: Config,
+    /// The certificates upstream is verified against (DER, base64).
+    roots: Vec<String>,
+    dir: PathBuf,
+    offline: bool,
+    /// Whether to give up every file but the cache.
+    confine_files: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct NewBuild {
+    name: String,
+    lock: Lock,
+}
+
+/// What the child tells the parent, one JSON line each.
+#[derive(Debug, Serialize, Deserialize)]
+enum Say {
+    Ready,
+    Registered,
+    Ended(Summary),
+    Log(Line),
+    /// Its last word.
+    Failed(String),
+}
+
+/// A request's line in the log.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Line {
+    build: String,
+    client: String,
+    method: String,
+    path: String,
+    decision: String,
+    reason: String,
+    upstream: String,
+    sha256: String,
+    bytes: u64,
+    ms: u64,
+}
+
 #[derive(Debug)]
 struct Build {
+    name: String,
     lock: Lock,
     started: Instant,
     ended: bool,
     connections: usize,
+    requests: u32,
     /// Files seen on pinned pages: SHA-256 to upstream URL and name.
     seen: HashMap<String, (String, String)>,
     summary: Summary,
+}
+
+impl NewBuild {
+    fn live(self) -> Build {
+        Build {
+            name: self.name,
+            lock: self.lock,
+            started: Instant::now(),
+            ended: false,
+            connections: 0,
+            requests: 0,
+            seen: HashMap::new(),
+            summary: Summary::default(),
+        }
+    }
+}
+
+/// What is read of an upstream page (PEP 691, which requires each).
+#[derive(Deserialize)]
+struct Page {
+    files: Vec<Listed>,
+}
+
+#[derive(Deserialize)]
+struct Listed {
+    filename: String,
+    url: String,
+    hashes: Hashes,
+}
+
+#[derive(Deserialize)]
+struct Hashes {
+    sha256: Option<String>,
 }
 
 /// The outcome of one request, for its log line.
@@ -296,6 +431,8 @@ struct Entry {
     upstream: String,
     sha256: String,
     bytes: u64,
+    /// Past what its build may ask and the log says once.
+    unlogged: bool,
 }
 
 /// A response: its status, type and body.
@@ -323,150 +460,62 @@ enum Fail {
 struct Inner {
     config: Config,
     dir: PathBuf,
-    audit: PathBuf,
     offline: bool,
     agent: ureq::Agent,
+    voice: Voice,
     builds: Mutex<HashMap<String, Build>>,
-    log: Mutex<()>,
+    /// Held by the one request that goes upstream.
+    upstream: Mutex<()>,
+    /// Requests that named no live build.
+    strangers: AtomicU32,
 }
 
-/// A running proxy.
-#[derive(Debug, Clone)]
-pub struct Proxy {
-    inner: Arc<Inner>,
-    addr: SocketAddr,
-}
-
-impl Proxy {
-    /// Starts a proxy on `listen` (never an unspecified address), keeping
-    /// its cache and logs in `dir` and build summaries in the audit log in
-    /// `audit`; `offline`, it serves the cache alone.
-    pub fn start(
-        config: Config,
-        listen: SocketAddr,
-        dir: &Path,
-        audit: &Path,
-        offline: bool,
-    ) -> Result<Proxy, String> {
-        if listen.ip().is_unspecified() {
-            return Err(format!(
-                "{listen}: the proxy listens only where the guest reaches the host, never on all interfaces"
-            ));
+/// Deletes the unfinished downloads in `dir` of proxies that were killed:
+/// those older than a build may take, since another proxy may be writing one.
+fn sweep(dir: &Path, build_time: Duration) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = || entry.metadata().ok()?.modified().ok()?.elapsed().ok();
+        let part = entry.path().extension().is_some_and(|e| e == "part");
+        if part && old().is_some_and(|age| age > build_time) {
+            let _ = fs::remove_file(entry.path());
         }
-        fs::create_dir_all(dir.join("cache/sha256"))
-            .and_then(|()| fs::create_dir_all(dir.join("cache/tmp")))
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        let agent = agent(&config)?;
-        let listener =
-            TcpListener::bind(listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
-        let addr = listener.local_addr().map_err(|e| e.to_string())?;
-        let inner = Arc::new(Inner {
-            config,
-            dir: dir.to_path_buf(),
-            audit: audit.to_path_buf(),
-            offline,
-            agent,
-            builds: Mutex::new(HashMap::new()),
-            log: Mutex::new(()),
-        });
-        let serving = Arc::clone(&inner);
-        std::thread::spawn(move || {
-            let clients = Arc::new(());
-            for stream in listener.incoming() {
-                let inner = Arc::clone(&serving);
-                let client = Arc::clone(&clients);
-                if stream.is_err() || Arc::strong_count(&clients) > inner.config.max_clients + 1 {
-                    // Full, here or in the process: a client leaves within
-                    // `idle` of doing nothing.
-                    drop(stream);
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                let _ = std::thread::Builder::new().spawn(move || {
-                    let _client = client;
-                    inner.serve(&stream.expect("checked above"));
-                });
+    }
+}
+
+/// Serves the clients of `listener`, each in a thread.
+fn accept(listener: TcpListener, inner: &Arc<Inner>) {
+    let serving = Arc::clone(inner);
+    std::thread::spawn(move || {
+        let clients = Arc::new(());
+        for stream in listener.incoming() {
+            let inner = Arc::clone(&serving);
+            let client = Arc::clone(&clients);
+            if stream.is_err() || Arc::strong_count(&clients) > inner.config.max_clients + 1 {
+                // Full, here or in the process: a client leaves within
+                // `idle` of doing nothing.
+                drop(stream);
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
             }
-        });
-        Ok(Proxy { inner, addr })
-    }
-
-    /// Where it listens.
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
-    }
-
-    /// Registers build `build` with its lockfile; returns its token.
-    pub fn register(&self, build: &str, lock: Lock) -> Result<String, String> {
-        let token = hex(&crate::keys::random::<16>()?);
-        let state = Build {
-            lock,
-            started: Instant::now(),
-            ended: false,
-            connections: 0,
-            seen: HashMap::new(),
-            summary: Summary {
-                build: build.into(),
-                ..Summary::default()
-            },
-        };
-        self.inner.builds().insert(token.clone(), state);
-        Ok(token)
-    }
-
-    /// Ends the build of `token`: its token dies, and its summary goes
-    /// into the audit log. An error if the build took longer than it may:
-    /// its token was dead already, perhaps before the caller was ready for
-    /// that (change `host-computes-tree-digest`).
-    pub fn end(&self, token: &str) -> Result<Summary, String> {
-        let late;
-        let summary = {
-            let mut builds = self.inner.builds();
-            let build = builds
-                .get_mut(token)
-                .filter(|b| !b.ended)
-                .ok_or("no live build has this token")?;
-            build.ended = true;
-            late = build.started.elapsed() >= self.inner.config.build_time;
-            build.summary.clone()
-        };
-        let files: Vec<Value> = summary
-            .files
-            .iter()
-            .map(|(name, sha)| json!({ "name": name, "sha256": sha }))
-            .collect();
-        crate::audit::append_host(
-            &self.inner.audit,
-            &json!({
-                "kind": "proxy-build",
-                "build": summary.build,
-                "served": summary.served,
-                "denied": summary.denied,
-                "hash_mismatches": summary.mismatches,
-                "upstream_errors": summary.upstream_errors,
-                "files": files,
-            }),
-        )?;
-        match late {
-            true => Err(format!(
-                "the build took longer than {:?}",
-                self.inner.config.build_time
-            )),
-            false => Ok(summary),
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _client = client;
+                inner.serve(&stream.expect("checked above"));
+            });
         }
-    }
+    });
 }
 
-/// The HTTPS client: verified against the system's roots or the
-/// configured CA file, no redirect followed by itself, no proxy.
-fn agent(config: &Config) -> Result<ureq::Agent, String> {
-    use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, TlsProvider};
-    let roots: Vec<Certificate<'static>> = match &config.ca {
+/// The certificates to verify upstream with (DER, base64): the configured
+/// CA file's, or the system's.
+fn roots(config: &Config) -> Result<Vec<String>, String> {
+    use ureq::tls::PemItem;
+    let encode = crate::module::base64_encode;
+    let roots: Vec<String> = match &config.ca {
         Some(path) => {
             let pem = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
             ureq::tls::parse_pem(&pem)
                 .filter_map(|item| match item {
-                    Ok(PemItem::Certificate(c)) => Some(c),
+                    Ok(PemItem::Certificate(c)) => Some(encode(c.der())),
                     _ => None,
                 })
                 .collect()
@@ -474,12 +523,26 @@ fn agent(config: &Config) -> Result<ureq::Agent, String> {
         None => rustls_native_certs::load_native_certs()
             .certs
             .iter()
-            .map(|c| Certificate::from_der(c.as_ref()).to_owned())
+            .map(|c| encode(c.as_ref()))
             .collect(),
     };
     if roots.is_empty() {
         return Err("no CA certificate to verify the index with".into());
     }
+    Ok(roots)
+}
+
+/// The HTTPS client: verified against `roots`, over connections of
+/// `broker`'s, no redirect followed by itself, no proxy.
+fn agent(roots: &[String], broker: child::Broker) -> Result<ureq::Agent, String> {
+    use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
+    let roots: Vec<Certificate<'static>> = roots
+        .iter()
+        .map(|r| {
+            let der = crate::module::base64_decode(r).ok_or("a root that is no base64")?;
+            Ok(Certificate::from_der(&der).to_owned())
+        })
+        .collect::<Result<_, String>>()?;
     // ring rather than aws-lc-rs: much smaller, and the files are public,
     // checked by their pinned hashes, so post-quantum key exchange (what
     // the deprecation is about) buys nothing here.
@@ -493,14 +556,17 @@ fn agent(config: &Config) -> Result<ureq::Agent, String> {
         .root_certs(RootCerts::Specific(Arc::new(roots)))
         .unversioned_rustls_crypto_provider(Arc::new(provider))
         .build();
-    Ok(ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .tls_config(tls)
         .proxy(None)
         .max_redirects(0)
         .http_status_as_error(false)
-        .timeout_global(Some(config.build_time))
-        .build()
-        .new_agent())
+        .build();
+    Ok(ureq::Agent::with_parts(
+        config,
+        child::connector(broker),
+        child::Nowhere,
+    ))
 }
 
 /// Reads from a client until a deadline, however often it sends.
@@ -553,7 +619,30 @@ fn status_text(status: u16) -> &'static str {
     }
 }
 
-fn send(mut stream: &TcpStream, reply: Reply) -> io::Result<u64> {
+/// Writes to a client while `left` gives time, at most `idle` for each
+/// write.
+struct While<'a, F>(&'a TcpStream, Duration, F);
+
+impl<F: Fn() -> io::Result<Duration>> Write for While<'_, F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.set_write_timeout(Some((self.2)()?.min(self.1)))?;
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// `text` as a log line has it: [`MAX_TEXT`] characters at most.
+fn clipped(text: &str) -> String {
+    match text.char_indices().nth(MAX_TEXT) {
+        Some((at, _)) => format!("{}... ({} bytes)", &text[..at], text.len()),
+        None => text.into(),
+    }
+}
+
+fn send(stream: &mut impl Write, reply: Reply) -> io::Result<u64> {
     let (status, kind, len) = match &reply {
         Reply::Bytes(s, k, b) => (*s, *k, b.len() as u64),
         Reply::File(_, len) => (200, "application/octet-stream", *len),
@@ -566,7 +655,7 @@ fn send(mut stream: &TcpStream, reply: Reply) -> io::Result<u64> {
     match reply {
         Reply::Bytes(_, _, body) => stream.write_all(&body)?,
         Reply::File(mut file, _) => {
-            io::copy(&mut file, &mut stream)?;
+            io::copy(&mut file, stream)?;
         }
     }
     stream.flush()?;
@@ -599,6 +688,27 @@ impl Drop for Held<'_> {
 }
 
 impl Inner {
+    fn new(config: Config, dir: PathBuf, offline: bool, agent: ureq::Agent, voice: Voice) -> Inner {
+        Inner {
+            config,
+            dir,
+            offline,
+            agent,
+            voice,
+            builds: Mutex::new(HashMap::new()),
+            upstream: Mutex::new(()),
+            strangers: AtomicU32::new(0),
+        }
+    }
+
+    /// Ends the build of `token`; what it fetched and was refused.
+    fn end(&self, token: &str) -> Option<Summary> {
+        let mut builds = self.builds();
+        let build = builds.get_mut(token).filter(|b| !b.ended)?;
+        build.ended = true;
+        Some(build.summary.clone())
+    }
+
     fn builds(&self) -> std::sync::MutexGuard<'_, HashMap<String, Build>> {
         self.builds.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -610,13 +720,19 @@ impl Inner {
             .map(|a| a.to_string())
             .unwrap_or_default();
         let mut entry = Entry::default();
-        // A client that stalls gives its place back.
-        let _ = stream.set_write_timeout(Some(self.config.idle));
+        let mut deadline = t0 + self.config.request_time;
         // Counted until the reply is sent.
         let mut held = None;
         let (method, path, reply) = match read_head(stream, t0 + self.config.idle) {
             Some((method, path, accept)) => {
-                let reply = self.route(&method, &path, &accept, &mut entry, &mut held);
+                let reply = self.route(
+                    &method,
+                    &path,
+                    &accept,
+                    &mut entry,
+                    &mut held,
+                    &mut deadline,
+                );
                 (method, path, reply)
             }
             None => (
@@ -629,24 +745,67 @@ impl Inner {
             entry.decision = "denied";
         }
         let failed = matches!(reply, Reply::Bytes(s, ..) if s != 200);
-        let sent = send(stream, reply).unwrap_or(0);
+        // A client that stalls, or takes too long in all, gives its place
+        // back.
+        let left = || self.left(held.is_some().then_some(&entry.token), deadline);
+        let sent = send(&mut While(stream, self.config.idle, left), reply).unwrap_or(0);
         if !failed {
             entry.bytes = sent;
         }
         self.count(&entry);
-        self.log(&json!({
-            "time": crate::keys::now(),
-            "build": entry.build,
-            "client": client,
-            "method": method,
-            "path": path,
-            "decision": entry.decision,
-            "reason": entry.reason,
-            "upstream": entry.upstream,
-            "sha256": entry.sha256,
-            "bytes": entry.bytes,
-            "ms": t0.elapsed().as_millis() as u64,
+        if entry.build.is_empty() {
+            let n = self.strangers.fetch_add(1, Ordering::Relaxed);
+            match n.cmp(&self.config.max_strangers) {
+                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Equal => {
+                    entry.reason = "no more requests without a live build are logged".into();
+                }
+                std::cmp::Ordering::Greater => entry.unlogged = true,
+            }
+        }
+        if entry.unlogged {
+            return;
+        }
+        self.voice.say(&Say::Log(Line {
+            build: clipped(&entry.build),
+            client,
+            method: clipped(&method),
+            path: clipped(&path),
+            decision: entry.decision.into(),
+            reason: clipped(&entry.reason),
+            upstream: clipped(&entry.upstream),
+            sha256: entry.sha256,
+            bytes: entry.bytes,
+            ms: t0.elapsed().as_millis() as u64,
         }));
+    }
+
+    /// The time left until `deadline`, and while the build of `token` goes
+    /// on; an error once none is.
+    fn left(&self, token: Option<&String>, deadline: Instant) -> io::Result<Duration> {
+        if token.is_some_and(|t| self.builds().get(t).is_none_or(|b| b.ended)) {
+            return Err(io::Error::other("the build ended"));
+        }
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "out of time"))
+    }
+
+    /// The turn of the build of `token` to go upstream: one request does at
+    /// a time, so one page is in memory, and a file asked for twice at once
+    /// is fetched once.
+    fn turn(&self, token: &String, deadline: Instant) -> Result<MutexGuard<'_, ()>, Fail> {
+        loop {
+            match self.upstream.try_lock() {
+                Ok(turn) => return Ok(turn),
+                Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            self.left(Some(token), deadline)
+                .map_err(|e| Fail::Upstream(e.to_string()))?;
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Adds a request's outcome to its build's summary.
@@ -664,18 +823,6 @@ impl Inner {
         }
     }
 
-    fn log(&self, line: &Value) {
-        let _held = self.log.lock().unwrap_or_else(|e| e.into_inner());
-        let path = self
-            .dir
-            .join(format!("proxy-{}.jsonl", date(crate::keys::now())));
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-            // One write, not one for each piece of the JSON: nobody reads
-            // half a line, and a proxy killed here leaves none.
-            let _ = f.write_all(format!("{line}\n").as_bytes());
-        }
-    }
-
     fn route<'a>(
         &'a self,
         method: &str,
@@ -683,6 +830,7 @@ impl Inner {
         accept: &str,
         entry: &mut Entry,
         held: &mut Option<Held<'a>>,
+        deadline: &mut Instant,
     ) -> Reply {
         if method != "GET" {
             entry.reason = "not a GET".into();
@@ -702,13 +850,21 @@ impl Inner {
                 entry.reason = "no live build's token".into();
                 return Reply::status(403, "no live build's token");
             };
-            entry.build.clone_from(&build.summary.build);
+            entry.build.clone_from(&build.name);
             entry.token = token.into();
+            // Not `403`, which a builder takes for the end of its build.
+            build.requests = build.requests.saturating_add(1);
+            if build.requests > self.config.max_requests {
+                entry.unlogged = build.requests > self.config.max_requests + 1;
+                entry.reason = "too many requests: no more are logged".into();
+                return Reply::status(503, "too many requests");
+            }
             if build.connections >= self.config.max_connections {
                 entry.reason = "too many connections".into();
                 return Reply::status(503, "too many connections");
             }
             build.connections += 1;
+            *deadline = (*deadline).min(build.started + self.config.build_time);
             build.lock.clone()
         };
         *held = Some(Held(self, token.to_string()));
@@ -725,7 +881,7 @@ impl Inner {
                 page(json, None, &names)
             }
             ["simple", project, ""] => match lock.pins.get(*project) {
-                Some(pin) => self.project(token, project, pin, json, entry),
+                Some(pin) => self.project(project, pin, json, entry, *deadline),
                 None => {
                     entry.reason = format!("`{project}` is not in the lockfile");
                     Reply::status(404, "not in the lockfile")
@@ -733,7 +889,7 @@ impl Inner {
             },
             ["files", sha, name] if lock.pins(sha) && is_filename(name) => {
                 entry.sha256 = (*sha).into();
-                self.file(token, sha, entry)
+                self.file(sha, entry, *deadline)
             }
             ["files", ..] => {
                 entry.reason = "a file the lockfile does not pin".into();
@@ -749,12 +905,13 @@ impl Inner {
     /// The simple page of pinned project `project`.
     fn project(
         &self,
-        token: &str,
         project: &str,
         pin: &Pin,
         json: bool,
         entry: &mut Entry,
+        deadline: Instant,
     ) -> Reply {
+        let token = entry.token.clone();
         let files: Vec<(String, String)> = if self.offline {
             pin.hashes
                 .iter()
@@ -766,39 +923,28 @@ impl Inner {
         } else {
             let url = format!("{}{project}/", self.config.index);
             entry.upstream.clone_from(&url);
-            let body = match self.fetch(&url, JSON_PAGE).and_then(|(r, at)| {
-                let bytes = r
-                    .into_body()
-                    .with_config()
-                    .limit(MAX_PAGE)
-                    .read_to_vec()
-                    .map_err(|e| Fail::Upstream(e.to_string()))?;
-                Ok((bytes, at))
-            }) {
-                Ok(b) => b,
+            let listed = self.turn(&token, deadline).and_then(|_turn| {
+                let (response, at) = self.fetch(&url, JSON_PAGE, &token, deadline)?;
+                let body = response.into_body().into_with_config().limit(MAX_PAGE);
+                let page: Page = serde_json::from_reader(BufReader::new(body.reader()))
+                    .map_err(|e| Fail::Upstream(format!("not a JSON simple page: {e}")))?;
+                Ok((page, at))
+            });
+            let (page, at) = match listed {
+                Ok(p) => p,
                 Err(fail) => return fail_reply(fail, entry),
             };
-            let (body, at) = body;
-            let Ok(page) = serde_json::from_slice::<Value>(&body) else {
-                entry.decision = "upstream-error";
-                entry.reason = "not a JSON simple page".into();
-                return Reply::status(502, "upstream page unreadable");
-            };
             let mut found = Vec::new();
-            for f in page["files"].as_array().into_iter().flatten() {
-                let (Some(name), Some(link), Some(sha)) = (
-                    f["filename"].as_str(),
-                    f["url"].as_str(),
-                    f["hashes"]["sha256"].as_str(),
-                ) else {
-                    continue;
-                };
-                if pin.hashes.contains(sha) && is_filename(name) {
-                    found.push((name.to_string(), sha.to_string(), resolve(&at, link)));
+            for f in page.files {
+                if let Some(sha) = f.hashes.sha256
+                    && pin.hashes.contains(&sha)
+                    && is_filename(&f.filename)
+                {
+                    found.push((f.filename, sha, resolve(&at, &f.url)));
                 }
             }
             let mut builds = self.builds();
-            if let Some(b) = builds.get_mut(token) {
+            if let Some(b) = builds.get_mut(&token) {
                 for (name, sha, url) in &found {
                     b.seen.insert(sha.clone(), (url.clone(), name.clone()));
                 }
@@ -824,7 +970,8 @@ impl Inner {
 
     /// File `sha`: from the cache, else from upstream once its hash
     /// matches.
-    fn file(&self, token: &str, sha: &str, entry: &mut Entry) -> Reply {
+    fn file(&self, sha: &str, entry: &mut Entry, deadline: Instant) -> Reply {
+        let token = entry.token.clone();
         let path = self.cached(sha);
         if !path.exists() {
             if self.offline {
@@ -833,14 +980,21 @@ impl Inner {
             }
             let seen = self
                 .builds()
-                .get(token)
+                .get(&token)
                 .and_then(|b| b.seen.get(sha).cloned());
             let Some((url, name)) = seen else {
                 entry.reason = "not on a page this build read".into();
                 return Reply::status(404, "not on a page this build read");
             };
             entry.upstream.clone_from(&url);
-            match self.download(&url, sha) {
+            let fetched = self.turn(&token, deadline).and_then(|_turn| {
+                // Another request may have brought it meanwhile.
+                match path.exists() {
+                    true => Ok(()),
+                    false => self.download(&url, sha, &token, deadline),
+                }
+            });
+            match fetched {
                 Ok(()) => {
                     let _ = fs::write(path.with_extension("name"), &name);
                 }
@@ -851,7 +1005,7 @@ impl Inner {
         match File::open(&path).and_then(|f| Ok((f.metadata()?.len(), f))) {
             Ok((len, f)) => {
                 entry.decision = "served";
-                if let Some(b) = self.builds().get_mut(token) {
+                if let Some(b) = self.builds().get_mut(&token) {
                     b.summary.files.insert((name, sha.into()));
                 }
                 Reply::File(f, len)
@@ -865,16 +1019,23 @@ impl Inner {
 
     /// Streams `url` into the cache as `sha`, refusing it unless its
     /// SHA-256 is `sha` and it fits the size limit.
-    fn download(&self, url: &str, sha: &str) -> Result<(), Fail> {
-        let (response, _) = self.fetch(url, "*/*")?;
+    fn download(
+        &self,
+        url: &str,
+        sha: &str,
+        token: &String,
+        deadline: Instant,
+    ) -> Result<(), Fail> {
+        let (response, _) = self.fetch(url, "*/*", token, deadline)?;
         let max = self.config.max_file;
         if response.body().content_length().is_some_and(|n| n > max) {
             return Err(Fail::Denied(format!("over the size limit of {max} bytes")));
         }
-        let tmp = self
-            .dir
-            .join("cache/tmp")
-            .join(hex(&crate::keys::random::<8>().map_err(Fail::Upstream)?));
+        // Beside its place: Landlock's first version refuses a rename to
+        // another directory. One of a name for each build is enough, since
+        // its files come in turn.
+        let build = hex(&Sha256::digest(token));
+        let tmp = self.cached(&format!("{}.part", &build[..16]));
         let written = (|| {
             let mut out = File::create(&tmp).map_err(|e| Fail::Upstream(format!("cache: {e}")))?;
             let mut reader = response.into_body().into_reader();
@@ -886,6 +1047,8 @@ impl Inner {
                 if n == 0 {
                     break;
                 }
+                self.left(Some(token), deadline)
+                    .map_err(|e| Fail::Upstream(e.to_string()))?;
                 total += n as u64;
                 if total > max {
                     return Err(Fail::Denied(format!("over the size limit of {max} bytes")));
@@ -915,6 +1078,8 @@ impl Inner {
         &self,
         url: &str,
         accept: &str,
+        token: &String,
+        deadline: Instant,
     ) -> Result<(ureq::http::Response<ureq::Body>, String), Fail> {
         let allowed = [origin(&self.config.index), origin(&self.config.files)];
         let mut last = Fail::Upstream(String::new());
@@ -925,7 +1090,13 @@ impl Inner {
                 if !allowed.contains(&origin(&at)) || origin(&at).is_none() {
                     return Err(Fail::Denied(format!("redirected to another host: {at}")));
                 }
-                let response = match self.agent.get(&at).header("Accept", accept).call() {
+                // One deadline over every hop and retry, the body included.
+                let left = self
+                    .left(Some(token), deadline)
+                    .map_err(|e| Fail::Upstream(e.to_string()))?;
+                let request = self.agent.get(&at).header("Accept", accept);
+                let request = request.config().timeout_global(Some(left)).build();
+                let response = match request.call() {
                     Ok(r) => r,
                     Err(e) => break Fail::Upstream(e.to_string()),
                 };
@@ -1029,7 +1200,7 @@ pub fn run(
     lock: &Path,
     listen: SocketAddr,
     build: &str,
-    offline: bool,
+    terms: Terms,
 ) -> Result<(), String> {
     let text =
         fs::read_to_string(lock).map_err(|e| format!("cannot read {}: {e}", lock.display()))?;
@@ -1039,8 +1210,11 @@ pub fn run(
         listen,
         &dir.join("proxy"),
         &crate::audit::dir(dir),
-        offline,
+        terms,
     )?;
+    if let Some(accepted) = proxy.accepted() {
+        println!("{accepted}");
+    }
     let token = proxy.register(build, lock)?;
     println!(
         "build {build}: index http://{}/{token}/simple/",
@@ -1057,10 +1231,12 @@ pub fn run(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
+    use super::parent::Host;
     use super::*;
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use serde_json::Value;
 
     /// A test CA and the certificate of `127.0.0.1` and `localhost` it
     /// signed (test only, valid for a century).
@@ -1131,7 +1307,7 @@ mod tests {
         hex(&Sha256::digest(bytes))
     }
 
-    fn temp(tag: &str) -> PathBuf {
+    pub fn temp(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rhizo-proxy-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1139,7 +1315,7 @@ mod tests {
     }
 
     /// GETs `path` from the proxy; the status and body.
-    fn get(proxy: &Proxy, path: &str, accept: &str) -> (u16, Vec<u8>) {
+    pub fn get(proxy: &Proxy, path: &str, accept: &str) -> (u16, Vec<u8>) {
         let mut s = TcpStream::connect(proxy.addr()).unwrap();
         write!(
             s,
@@ -1213,7 +1389,7 @@ mod tests {
             "127.0.0.1:0".parse().unwrap(),
             &dir.join("proxy"),
             &dir.join("audit"),
-            false,
+            Terms::default(),
         )
         .unwrap();
         let lock = Lock::parse(&format!(
@@ -1241,36 +1417,181 @@ mod tests {
             .collect()
     }
 
-    /// Whoever reads the log while the proxy writes it finds whole lines.
-    #[test]
-    fn proxy_logs_a_line_at_once() {
-        let (proxy, token, dir) = setup("lines");
-        let path = dir
-            .join("proxy")
-            .join(format!("proxy-{}.jsonl", date(crate::keys::now())));
-        let done = std::sync::atomic::AtomicBool::new(false);
-        let relaxed = std::sync::atomic::Ordering::Relaxed;
-        let (mut reads, mut torn) = (0, 0);
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                // Files within a page: the system may show a write that
-                // crosses into another page in two steps.
-                for _ in 0..500 {
-                    let _ = fs::remove_file(&path);
-                    for i in 0..10 {
-                        let line = json!({ "build": token, "decision": "served", "n": i });
-                        proxy.inner.log(&line);
+    /// Whether the log gets a line that `is` so: it is the proxy's parent
+    /// that writes it, a moment after the reply.
+    fn logged(dir: &Path, is: impl Fn(&Value) -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if log(dir).iter().any(&is) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// The test program, started as the proxy's process: before `main`, as
+    /// `rhizo` does it before anything else, with one thread.
+    #[used]
+    #[unsafe(link_section = ".init_array")]
+    static CHILD: extern "C" fn() = {
+        extern "C" fn child() {
+            let words: Vec<String> = std::env::args().skip(1).collect();
+            match &words[..] {
+                [command, given @ ..] if command == COMMAND => child::main(given),
+                [command, args @ ..] if command == crate::confine::tests::COMMAND => {
+                    crate::confine::tests::run(args)
+                }
+                [command, given @ ..] if command.starts_with("__test-") => {
+                    faults::run(command, given)
+                }
+                _ => {}
+            }
+        }
+        child
+    };
+
+    pub const OFFLINE: Terms = Terms {
+        offline: true,
+        open_files: false,
+    };
+
+    /// This host, the proxy's process running `command`.
+    pub fn host(command: &'static str) -> Host {
+        Host {
+            command,
+            answer: Duration::from_secs(60),
+            keeps_files: crate::confine::keeps_files(),
+        }
+    }
+
+    /// Processes that do not do what the proxy's should.
+    mod faults {
+        use super::*;
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::unix::net::UnixStream;
+
+        pub fn run(command: &str, given: &[String]) -> ! {
+            let fault = &command["__test-".len()..];
+            if fault == "parent" {
+                let dir = Path::new(&given[1]);
+                let listen = "127.0.0.1:0".parse().unwrap();
+                let started = Proxy::launch(
+                    Config::default(),
+                    listen,
+                    dir,
+                    &dir.join("audit"),
+                    OFFLINE,
+                    host(if given[0] == COMMAND {
+                        COMMAND
+                    } else {
+                        "__test-deaf"
+                    }),
+                );
+                std::thread::sleep(Duration::from_secs(120));
+                drop(started);
+            } else if fault == "deaf" {
+                // As the proxy's: nothing it gives up spares it the signal.
+                crate::confine::confine(None).unwrap();
+                std::thread::sleep(Duration::from_secs(120));
+            } else if fault == "held" {
+                // What it holds, as its last word.
+                let given = child::take(given).unwrap();
+                let held: Vec<String> = fs::read_dir("/proc/self/fd")
+                    .unwrap()
+                    .filter_map(|e| fs::read_link(e.ok()?.path()).ok())
+                    .map(|to| to.to_string_lossy().into_owned())
+                    .collect();
+                let [orders, _, _] = given;
+                let text = serde_json::to_string(&Say::Failed(held.join(" "))).unwrap();
+                writeln!(UnixStream::from(orders), "{text}").unwrap();
+            } else {
+                misbehave(fault, given);
+            }
+            std::process::exit(0);
+        }
+
+        /// Waits until something was sent to `socket`, and leaves it there:
+        /// the other end then reads a reset, not an end.
+        fn unread(socket: &UnixStream) {
+            use std::os::fd::AsRawFd;
+            let mut poll = libc::pollfd {
+                fd: socket.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `poll` is one entry, writable through the call.
+            assert_eq!(unsafe { libc::poll(&raw mut poll, 1, 60_000) }, 1);
+        }
+
+        /// Starts and takes a build as it should, then does `fault`.
+        fn misbehave(fault: &str, given: &[String]) {
+            let [orders, mut asks] = [0, 1].map(|i| {
+                // SAFETY: the parent gave this process the descriptor.
+                UnixStream::from(unsafe { OwnedFd::from_raw_fd(given[i].parse().unwrap()) })
+            });
+            let mut to = orders.try_clone().unwrap();
+            let mut from = BufReader::new(orders);
+            let mut say = |text: &str| {
+                let _ = to.write_all(text.as_bytes());
+            };
+            let mut order = || from.read_line(&mut String::new()).unwrap();
+            order();
+            say("\"Ready\"\n");
+            if fault == "unread" {
+                std::thread::sleep(Duration::from_secs(120));
+            }
+            if fault == "unheard" {
+                return unread(from.get_ref());
+            }
+            order();
+            say("\"Registered\"\n");
+            let line = |path: &str, more: &str| {
+                format!(
+                    "{{\"Log\":{{\"build\":\"\",\"client\":\"\",\"method\":\"\",\"path\":\"{path}\",\
+                     \"decision\":\"\",\"reason\":\"\",\"upstream\":\"\",\"sha256\":\"\",\"bytes\":0,\
+                     \"ms\":0{more}}}}}\n"
+                )
+            };
+            match fault {
+                "ends" => return,
+                "unanswered" => {
+                    asks.write_all(b"i").unwrap();
+                    unread(&asks);
+                    drop(asks);
+                    // The parent hears of this end before the other.
+                    std::thread::sleep(Duration::from_millis(200));
+                    return;
+                }
+                "garbage" => say("\u{1b}[2J garbage\n"),
+                "field" => say(&line("", ",\"more\":1")),
+                "endless" => (0..3).for_each(|_| say(&"x".repeat(1 << 20))),
+                "long" => say(&line(&"x".repeat(MAX_TEXT + 100), "")),
+                "much" => (0..2000).for_each(|_| say(&line("", ""))),
+                "answer" => {
+                    order();
+                    say("\"Ready\"\n");
+                }
+                "unasked" => say(&"\"Ready\"\n".repeat(2)),
+                "file" => {
+                    order();
+                    say("{\"Ended\":{\"served\":1,\"denied\":0,\"mismatches\":0,\
+                         \"upstream_errors\":0,\"files\":[[\"a.whl\",\"bb\"]]}}\n");
+                }
+                "host" => asks.write_all(b"x").unwrap(),
+                "connections" => {
+                    for _ in 0..=1000 {
+                        let mut head = [0; 2];
+                        if asks.write_all(b"i").is_err() || asks.read_exact(&mut head).is_err() {
+                            break;
+                        }
+                        asks.read_exact(&mut vec![0; head[1].into()]).unwrap();
                     }
                 }
-                done.store(true, relaxed);
-            });
-            while !done.load(relaxed) {
-                let text = fs::read_to_string(&path).unwrap_or_default();
-                reads += 1;
-                torn += u32::from(!text.is_empty() && !text.ends_with('\n'));
+                other => panic!("no fault {other}"),
             }
-        });
-        assert_eq!(torn, 0, "of {reads} reads");
+            std::thread::sleep(Duration::from_secs(120));
+        }
     }
 
     #[test]
@@ -1298,7 +1619,7 @@ mod tests {
             "127.0.0.1:0".parse().unwrap(),
             &dir.join("proxy"),
             &dir.join("audit"),
-            true,
+            OFFLINE,
         )
         .unwrap();
         let lock = Lock::parse(&format!("demo==1.0 --hash=sha256:{}\n", sha(GOOD))).unwrap();
@@ -1313,7 +1634,7 @@ mod tests {
         let good = file(&token, GOOD, "demo-1.0-py3-none-any.whl");
         assert_eq!(get(&offline, &good, "*/*"), (200, GOOD.to_vec()));
         assert_eq!(offline.end(&token).unwrap().served, 2);
-        assert!(log(&dir).iter().any(|l| l["decision"] == "served"
+        assert!(logged(&dir, |l| l["decision"] == "served"
             && l["sha256"] == sha(GOOD).as_str()
             && l["build"] == "demo-build"));
         let report = crate::audit::verify(&dir.join("audit")).unwrap();
@@ -1352,7 +1673,7 @@ mod tests {
                 .exists()
         );
         assert_eq!(proxy.end(&token).unwrap().mismatches, 1);
-        assert!(log(&dir).iter().any(|l| l["decision"] == "hash-mismatch"));
+        assert!(logged(&dir, |l| l["decision"] == "hash-mismatch"));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1362,7 +1683,7 @@ mod tests {
         get(&proxy, &format!("/{token}/simple/demo/"), "text/html");
         let moved = file(&token, b"redirected", "demo-1.0-moved.whl");
         assert_eq!(get(&proxy, &moved, "*/*").0, 502);
-        assert!(log(&dir).iter().any(|l| {
+        assert!(logged(&dir, |l| {
             l["reason"]
                 .as_str()
                 .unwrap()
@@ -1402,7 +1723,7 @@ mod tests {
 
     /// An offline proxy with `config`, `len` bytes in its cache as the one
     /// file of a build, and that file's path.
-    fn cached(tag: &str, config: Config, len: usize) -> (Proxy, String, PathBuf) {
+    pub fn cached(tag: &str, config: Config, len: usize) -> (Proxy, String, PathBuf) {
         let dir = temp(tag);
         // Hashed when it came into the cache, not again.
         let sha = "a".repeat(64);
@@ -1412,7 +1733,7 @@ mod tests {
         fs::write(at.with_extension("name"), "demo.whl").unwrap();
         let listen = "127.0.0.1:0".parse().unwrap();
         let (kept, audit) = (dir.join("proxy"), dir.join("audit"));
-        let proxy = Proxy::start(config, listen, &kept, &audit, true).unwrap();
+        let proxy = Proxy::start(config, listen, &kept, &audit, OFFLINE).unwrap();
         let lock = Lock::parse(&format!("demo==1.0 --hash=sha256:{sha}\n")).unwrap();
         let token = proxy.register("demo", lock).unwrap();
         let path = format!("/{token}/files/{sha}/demo.whl");
@@ -1420,7 +1741,7 @@ mod tests {
     }
 
     /// A client that asked for `path`, if the proxy did not close it first.
-    fn ask(proxy: &Proxy, path: &str) -> TcpStream {
+    pub fn ask(proxy: &Proxy, path: &str) -> TcpStream {
         let mut s = TcpStream::connect(proxy.addr()).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         let _ = write!(s, "GET {path} HTTP/1.1\r\n\r\n");
@@ -1523,6 +1844,39 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// A client that takes a little at a time, always within `idle`, does
+    /// not keep its place past the request's deadline.
+    #[test]
+    fn proxy_ends_a_reply_taken_too_slowly() {
+        let config = Config {
+            request_time: Duration::from_millis(500),
+            ..Config::default()
+        };
+        let (proxy, path, dir) = cached("slowly", config, LARGE);
+        let mut slow = ask(&proxy, &path);
+        let t0 = Instant::now();
+        while log(&dir).is_empty() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "it is still sent");
+            let _ = slow.read(&mut [0; 4096]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(t0.elapsed() >= Duration::from_millis(500), "too soon");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The end of a build ends the replies it is still taking.
+    #[test]
+    fn proxy_stops_serving_a_build_that_ended() {
+        let (proxy, path, dir) = cached("ended", Config::default(), LARGE);
+        let mut taking = ask(&proxy, &path);
+        taking.read_exact(&mut [0]).unwrap();
+        proxy.end(path.split('/').nth(1).unwrap()).unwrap();
+        let mut rest = Vec::new();
+        let _ = taking.read_to_end(&mut rest);
+        assert!(rest.len() < LARGE, "all of it was sent");
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// A build longer than it may be is an error, not a build that ended.
     #[test]
     fn proxy_fails_a_build_past_its_time() {
@@ -1538,6 +1892,156 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// A download that a killed proxy left goes with the next proxy; one that
+    /// another may be writing stays, as whole files do.
+    #[test]
+    fn proxy_sweeps_unfinished_downloads() {
+        let dir = temp("sweep");
+        let kept = dir.join("proxy/cache/sha256");
+        fs::create_dir_all(&kept).unwrap();
+        let config = Config::default();
+        let old = std::time::SystemTime::now() - config.build_time - Duration::from_secs(60);
+        for (name, age) in [
+            ("old.part", Some(old)),
+            ("new.part", None),
+            ("old", Some(old)),
+        ] {
+            let file = File::create(kept.join(name)).unwrap();
+            if let Some(t) = age {
+                file.set_modified(t).unwrap();
+            }
+        }
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let (state, audit) = (dir.join("proxy"), dir.join("audit"));
+        let _proxy = Proxy::start(config, listen, &state, &audit, OFFLINE).unwrap();
+        let left = |name: &str| kept.join(name).exists();
+        assert_eq!(
+            [left("old.part"), left("new.part"), left("old")],
+            [false, true, true]
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// What a client can make the log hold is bounded: requests with no
+    /// live token, a build's requests, and the length of each line.
+    #[test]
+    fn proxy_bounds_its_log() {
+        let config = Config {
+            max_requests: 3,
+            max_strangers: 2,
+            ..Config::default()
+        };
+        let (proxy, path, dir) = cached("log", config, 1);
+        let long = format!("/none/{}", "\u{1}".repeat(7000));
+        for _ in 0..5 {
+            assert_eq!(get(&proxy, &long, "*/*").0, 403);
+        }
+        let statuses: Vec<u16> = (0..6).map(|_| get(&proxy, &path, "*/*").0).collect();
+        assert_eq!(statuses, [200, 200, 200, 503, 503, 503]);
+        // The last line comes after its request's reply.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while log(&dir).len() < 7 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let lines = log(&dir);
+        let of = |build: &str| lines.iter().filter(|l| l["build"] == build).count();
+        assert_eq!((of(""), of("demo")), (3, 4), "{lines:?}");
+        assert!(lines.iter().all(|l| l.to_string().len() < 8 * MAX_TEXT));
+        let summary = proxy.end(path.split('/').nth(1).unwrap()).unwrap();
+        assert_eq!((summary.served, summary.denied), (3, 3));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// An index that accepts and never answers: `accepted` counts the
+    /// connections it got, and `both` those that came while another stayed
+    /// open for half of `request_time`.
+    fn silent_index(
+        tag: &str,
+        request_time: Duration,
+    ) -> (Proxy, String, PathBuf, [Arc<AtomicU32>; 2]) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let counts = [(); 2].map(|()| Arc::new(AtomicU32::new(0)));
+        let [accepted, both] = counts.clone();
+        std::thread::spawn(move || {
+            let mut last: Option<TcpStream> = None;
+            for s in listener.incoming().flatten() {
+                accepted.fetch_add(1, Ordering::Relaxed);
+                if let Some(mut last) = last.replace(s) {
+                    // The end of a connection may be seen after the next.
+                    last.set_read_timeout(Some(request_time / 2)).unwrap();
+                    if last
+                        .read_to_end(&mut Vec::new())
+                        .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+                    {
+                        both.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+        let dir = temp(tag);
+        let ca = dir.join("ca.pem");
+        fs::write(&ca, CA).unwrap();
+        let config = Config {
+            index: format!("https://127.0.0.1:{port}/simple/"),
+            files: format!("https://127.0.0.1:{port}/"),
+            ca: Some(ca),
+            request_time,
+            ..Config::default()
+        };
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let (kept, audit) = (dir.join("proxy"), dir.join("audit"));
+        let proxy = Proxy::start(config, listen, &kept, &audit, Terms::default()).unwrap();
+        let lock = format!("demo==1.0 --hash=sha256:{}\n", "a".repeat(64));
+        let token = proxy.register("demo", Lock::parse(&lock).unwrap()).unwrap();
+        (proxy, token, dir, counts)
+    }
+
+    /// One deadline covers a request's retries.
+    #[test]
+    fn proxy_gives_up_on_a_silent_index() {
+        let (proxy, token, dir, [accepted, _]) = silent_index("silent", Duration::from_millis(600));
+        let t0 = Instant::now();
+        let mut reply = ask(&proxy, &format!("/{token}/simple/demo/"));
+        reply.read_to_end(&mut Vec::new()).unwrap();
+        let took = t0.elapsed();
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Requests go upstream one at a time, and wait for their turn no longer
+    /// than their own deadline.
+    #[test]
+    fn proxy_goes_upstream_one_request_at_a_time() {
+        let (proxy, token, dir, [accepted, both]) = silent_index("turns", Duration::from_secs(2));
+        let page = format!("/{token}/simple/demo/");
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| ask(&proxy, &page).read_to_end(&mut Vec::new()));
+            }
+        });
+        let took = t0.elapsed();
+        assert!(took < Duration::from_secs(7), "{took:?}");
+        // A request that came last may have a moment left for its turn.
+        assert!((1..=4).contains(&accepted.load(Ordering::Relaxed)));
+        assert_eq!(both.load(Ordering::Relaxed), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Only the fields used are kept of a page, and a page that lacks them
+    /// is refused, not held as a tree of values.
+    #[test]
+    fn proxy_reads_only_what_it_uses_of_a_page() {
+        let page = |text: &str| serde_json::from_str::<Page>(text).map(|p| p.files.len());
+        let file = r#"{"filename":"a.whl","url":"u","hashes":{"sha256":"x"},"size":{"a":[1]}}"#;
+        let whole = format!(r#"{{"meta":{{"x":[[],{{}}]}},"files":[{file}]}}"#);
+        assert_eq!(page(&whole).unwrap(), 1);
+        assert!(page(r#"{"files":[{},{}]}"#).is_err());
+        assert!(page(r#"{"name":"demo"}"#).is_err());
+    }
+
     #[test]
     fn proxy_listens_on_no_unspecified_address() {
         let dir = temp("listen");
@@ -1546,7 +2050,7 @@ mod tests {
             "0.0.0.0:0".parse().unwrap(),
             &dir,
             &dir.join("audit"),
-            true,
+            OFFLINE,
         );
         assert!(refused.is_err());
         let _ = fs::remove_dir_all(dir);

@@ -10,7 +10,7 @@ use crate::{
 use frame::{BadFrame, Delivery, UserMemory};
 use rhizo_cap::{Object, Rights};
 use rhizo_cell::signals::{
-    self, Action, Info, Notice, SIG_DFL, SIG_IGN, SIGPIPE, SIGSEGV, SS_DISABLE, Signals,
+    self, Action, Info, Notice, SA_KEPT, SIG_DFL, SIG_IGN, SIGPIPE, SIGSEGV, SS_DISABLE, Signals,
     UNBLOCKABLE, bit,
 };
 use rhizo_cell::space::Frames;
@@ -25,26 +25,11 @@ pub mod frame;
 mod timer;
 mod waits;
 
+pub(crate) use rhizo_cell::signals::{
+    SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER,
+};
 pub(crate) use timer::{alarm, fire as fire_timer, getitimer, setitimer};
-pub(crate) use waits::{masked, pselect6, rt_sigtimedwait, sleep, suspend};
-
-/// `sa_flags` bits kept (design D3); others are dropped.
-pub(crate) const SA_NOCLDSTOP: u64 = 1;
-pub(crate) const SA_NOCLDWAIT: u64 = 2;
-pub(crate) const SA_SIGINFO: u64 = 4;
-pub(crate) const SA_RESTORER: u64 = 0x0400_0000;
-pub(crate) const SA_ONSTACK: u64 = 0x0800_0000;
-pub(crate) const SA_RESTART: u64 = 0x1000_0000;
-pub(crate) const SA_NODEFER: u64 = 0x4000_0000;
-pub(crate) const SA_RESETHAND: u64 = 0x8000_0000;
-const SA_KEPT: u64 = SA_NOCLDSTOP
-    | SA_NOCLDWAIT
-    | SA_SIGINFO
-    | SA_RESTORER
-    | SA_ONSTACK
-    | SA_RESTART
-    | SA_NODEFER
-    | SA_RESETHAND;
+pub(crate) use waits::{masked, pselect6, rt_sigtimedwait, sleep, suspend, wake_waiters};
 
 /// `si_code` of a signal sent with `kill`.
 pub(crate) const SI_USER: i32 = 0;
@@ -499,6 +484,7 @@ pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: S
         if done == Delivered::Nothing {
             cx.services.save_fp(&mut cell.regs_mut().fp);
         }
+        waits::made_again(cell, arch, &action);
         if enter(cell, cx, arch, sig, info, action, None).is_err() {
             return Delivered::Ends(SIGSEGV);
         }
@@ -954,7 +940,8 @@ mod tests {
     use crate::tests::{DATA, World};
     use crate::{Arch, EINTR, Outcome};
     use rhizo_cell::signals::{
-        SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGRTMIN, SIGSTOP, SIGTERM, SIGTRAP, SIGUSR1, SIGUSR2,
+        SA_SIGINFO, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGRTMIN, SIGSTOP, SIGTERM, SIGTRAP, SIGUSR1,
+        SIGUSR2,
     };
     use rhizo_cell::threads::Wait;
 
@@ -1524,6 +1511,46 @@ mod tests {
         // The handler runs when the thread does.
         assert!(w.cell.threads.make_current(me));
         assert_eq!(w.deliver(), Delivered::Handler);
+    }
+
+    /// The cell was just restored, or is a copy, before it is filed.
+    fn calls_again(w: &mut World) {
+        let s = w.cell.signals.as_deref_mut().unwrap();
+        assert!(s.calls_again(&w.cell.threads));
+        w.cell.threads.wake_io(); // as the kernel files it
+    }
+
+    /// A restored thread makes its call on descriptors again; a signal that
+    /// comes before it does ends the call as if it still waited in it, so
+    /// that a `poll` or `pause` whose only signal that was does not wait for
+    /// ever.
+    #[test]
+    fn signals_interrupt_a_restored_call_not_made_again_yet() {
+        for restart in [false, true] {
+            let (mut w, me, other) = two_threads(if restart { SA_RESTART } else { 0 });
+            let pc = read_empty_pipe(&mut w);
+            let call = w.cell.threads.current().regs.pc;
+            calls_again(&mut w);
+            send(&mut w, other, me, SIGUSR1);
+            assert_eq!(waiting(&w, me).2, call, "it does not wait");
+            assert!(w.cell.threads.make_current(me));
+            assert_eq!(w.deliver(), Delivered::Handler);
+            w.call(139, &[]);
+            match restart {
+                true => assert_eq!(w.cell.regs().pc, call, "made again"),
+                false => assert_eq!(waiting(&w, me), (Wait::Ready, -EINTR, pc)),
+            }
+            // Once made again, a call is over when its thread runs.
+            w.cell.threads.current_mut().wait = Wait::Io { until: None };
+            calls_again(&mut w);
+            assert_eq!(w.deliver(), Delivered::Nothing);
+            let at = w.cell.regs().pc;
+            send(&mut w, other, me, SIGUSR1);
+            assert!(w.cell.threads.make_current(me));
+            assert_eq!(w.deliver(), Delivered::Handler);
+            w.call(139, &[]);
+            assert_eq!(w.cell.regs().pc, at, "nothing to end");
+        }
     }
 
     #[test]

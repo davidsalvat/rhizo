@@ -24,13 +24,13 @@ pub use pages::{FilePages, PUBLIC, PageCache, Share, own_copy};
 pub use signals::frame;
 
 use core::fmt;
-use rhizo_cell::memory::{self, Pager};
+use rhizo_cell::memory::{self, Paged, Pager};
 use rhizo_cell::quota::Quota;
 use rhizo_cell::space::{self, Frames, TooManyRanges, WxRanges};
 use rhizo_cell::threads::{Thread, Wait};
-use rhizo_cell::{Cell, FpState, MMAP_BASE, STACK_LIMIT, STACK_TOP, USER_END};
+use rhizo_cell::{Cell, FpState, MMAP_BASE, STACK_LIMIT, STACK_TOP, USER_END, USER_START};
 use rhizo_hal::{Console, PhysicalMemory, Tlb};
-use rhizo_mm::paging::{EntryFormat, MapError, PageFlags, PageTable};
+use rhizo_mm::paging::{EntryFormat, MapError, PageFlags, PageSize, PageTable};
 use rhizo_mm::{FRAME_SIZE, LARGE_PAGE_SIZE, align_up};
 use rhizo_net::Ports;
 
@@ -201,6 +201,19 @@ enum Sys {
     SchedGetparam,
     SchedGetscheduler,
     IoUringSetup,
+}
+
+impl Sys {
+    /// Whether the call, one of those that [`Abi::handle`] asks about, may
+    /// change the tables of the cell's files with arguments `a`: its files,
+    /// its descriptors or their offsets.
+    fn changes_files(self, a: [u64; 6]) -> bool {
+        match self {
+            Sys::Fcntl => a[1] != 3, // F_GETFL
+            Sys::Ioctl => matches!(a[1], files::FIONBIO | files::FIOCLEX | files::FIONCLEX),
+            _ => true,
+        }
+    }
 }
 
 impl Arch {
@@ -419,6 +432,15 @@ pub trait Services: Console {
     /// data such as file blocks, names and thread records) without eating
     /// into the memory the kernel keeps for itself.
     fn can_store(&mut self, bytes: u64) -> bool;
+    /// Sets memory aside for a copy the cell is about to make, until
+    /// [`release`](Self::release): `bytes`, if the cell may take them
+    /// ([`can_store`](Self::can_store)), asked and held at once, so that no
+    /// other CPU is told yes for the same memory, and `counted` more, which
+    /// its memory limit has set aside for it and the caller counts next.
+    fn set_aside(&mut self, bytes: u64, counted: u64) -> bool;
+    /// The copy is made, or not: what is still [set
+    /// aside](Self::set_aside) for it, if anything, goes back.
+    fn release(&mut self);
     /// The cell takes memory its limit has set aside for it: if the kernel
     /// is short, what it holds beyond the limits (connections still
     /// closing) gives way.
@@ -441,9 +463,9 @@ pub trait Services: Console {
     fn return_page(&mut self) -> Option<u64> {
         None
     }
-    /// The calling thread waits for the disk of a volume: what volumes ask
-    /// for is to be sent.
-    fn disk_wanted(&mut self) {}
+    /// The calling thread waits for the disk of a volume: what the volumes
+    /// mounted in `fs` ask for is to be sent.
+    fn disk_wanted(&mut self, _fs: &rhizo_fs::Fs) {}
     /// Cell `cell`'s call was refused `proto` to `ip`:`port` by its egress
     /// policy or the host's deny floor (`EACCES`): the kernel audits it
     /// (design D7 and D18 of `add-cell-hierarchy`).
@@ -669,18 +691,124 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     /// what its memory limit leaves is set aside for it (design D4 of
     /// `add-cell-hierarchy`), so only the rest is asked of the kernel.
     fn can_map(&mut self, bytes: u64) -> bool {
-        let room = match self.frames.metered() {
-            Some((used, limit)) if limit < Quota::NONE.frames() => {
-                limit.saturating_sub(used).saturating_mul(FRAME_SIZE)
-            }
-            _ => 0,
-        };
+        let room = self.limit_left().unwrap_or(0);
         bytes <= room || self.services.can_store(bytes - room)
+    }
+
+    /// Bytes the cell's memory limit leaves it, set aside for it; `None`
+    /// without one.
+    fn limit_left(&self) -> Option<u64> {
+        match self.frames.metered() {
+            Some((used, limit)) if limit < Quota::NONE.frames() => {
+                Some(limit.saturating_sub(used).saturating_mul(FRAME_SIZE))
+            }
+            _ => None,
+        }
+    }
+
+    /// Counts `counted` against the cell's memory and holds the memory of a
+    /// copy of `bytes`, until `release`. What a cell with a memory limit
+    /// counts is set aside for it already, and so is the room its limit
+    /// leaves, which a longer block `list` of its own file may take: only
+    /// the rest is asked of the kernel (design D2 of `bound-file-copies`).
+    fn take_copy(&mut self, bytes: u64, counted: u64, list: u64) -> bool {
+        let own = match self.limit_left() {
+            Some(left) => (counted + list.min(left)).min(bytes),
+            None => 0,
+        };
+        if own > 0 {
+            self.services.make_room();
+        }
+        if bytes > 0 && !self.services.set_aside(bytes - own, own) {
+            return false;
+        }
+        let charged = self.frames.charge(counted);
+        if !charged {
+            self.services.release();
+        }
+        charged
     }
 
     /// [`files_hold`] of the cell's files.
     fn held(&self) -> u64 {
         files_hold(self.fs)
+    }
+
+    /// Makes the tables of the cell's files its own, which a copy of the cell
+    /// may share, and counts them against its memory, if there is enough
+    /// (change `bound-file-copies`).
+    #[cold]
+    #[inline(never)]
+    fn own_tables(&mut self) -> bool {
+        let (bytes, counted) = self.fs.own_cost();
+        let given = self.take_copy(bytes, counted, 0);
+        if given {
+            self.fs.own();
+            self.services.release();
+        }
+        given
+    }
+
+    /// The error of call `sys`, with arguments `a`, on a cell that shares its
+    /// tables, if it may change them and there is no memory to copy them.
+    #[cold]
+    #[inline(never)]
+    fn without_tables(&mut self, sys: Sys, a: [u64; 6]) -> Option<i64> {
+        if !sys.changes_files(a) || self.own_tables() {
+            return None;
+        }
+        // As a write without memory for a block.
+        let file = self.fs.kind(a[0] as u32) == Ok(rhizo_fs::Kind::File);
+        Some(match sys {
+            Sys::Ftruncate if file => -files::ENOSPC,
+            _ => -ENOMEM,
+        })
+    }
+
+    /// Runs `op` on the cell's files. If it would copy what other cells
+    /// share, the memory is asked for and held, and `op` runs once more;
+    /// without it, `NoMemory`, and nothing changed.
+    #[inline(always)]
+    fn copying<R>(
+        &mut self,
+        mut op: impl FnMut(&mut Self) -> rhizo_fs::Result<R>,
+    ) -> rhizo_fs::Result<R> {
+        let mut given = false;
+        // One call of `op` in the code, so that it is inlined, and its
+        // success looked at first: most calls copy nothing.
+        loop {
+            match op(self) {
+                Ok(done) if !given => return Ok(done),
+                Err(rhizo_fs::Error::NoMemory) if !given && self.give_copies() => given = true,
+                done => {
+                    if given {
+                        self.end_copies();
+                    }
+                    return done;
+                }
+            }
+        }
+    }
+
+    /// What [`give_copies`](Self::give_copies) held and gave is over.
+    #[cold]
+    #[inline(never)]
+    fn end_copies(&mut self) {
+        self.fs.end_grant();
+        self.services.release();
+    }
+
+    /// Holds and counts what the last operation would copy, for its next
+    /// run.
+    #[cold]
+    #[inline(never)]
+    fn give_copies(&mut self) -> bool {
+        let copies = self.fs.copies();
+        let given = self.take_copy(copies.bytes, copies.names, copies.list);
+        if given {
+            self.fs.grant();
+        }
+        given
     }
 
     /// After a change to the cell's files for which [`store`](Self::store)
@@ -816,6 +944,18 @@ impl Abi {
         signals::fire_timer(cell, cx, self.arch);
     }
 
+    /// Wakes the threads of `cell`, just restored from a snapshot, that a
+    /// signal pending in it interrupts (change `add-signals`, design D11).
+    pub fn wake<F, M, T, A, S>(&self, cell: &mut Cell, cx: &mut Context<'_, F, M, T, A, S>)
+    where
+        F: EntryFormat,
+        M: PhysicalMemory,
+        A: Frames,
+        S: Services,
+    {
+        signals::wake_waiters(cell, cx, self.arch);
+    }
+
     /// A fault of `cell`'s current thread that the kernel does not resolve
     /// raised `sig` with `info` (`esr`: the AArch64 syndrome; change
     /// `add-signals`, design D7): its handler is entered, or the cell ends.
@@ -839,6 +979,9 @@ impl Abi {
 
     /// Runs the system call saved in `cell`'s registers and stores its result
     /// there.
+    // Called from one place, on every system call: too large to be inlined
+    // there unasked, which costs a call 17 instructions.
+    #[inline(always)]
     pub fn handle<F, M, T, A, S>(
         &mut self,
         cell: &mut Cell,
@@ -856,7 +999,54 @@ impl Abi {
         // counters and `epoll` instances (design D3 of
         // `add-socket-wait-queues`).
         let fs_seen = (cell.threads.len() > 1).then(|| cx.fs.changes());
+        #[cfg(debug_assertions)]
+        let tables = cx.fs.tables();
         let result = match self.arch.decode(nr) {
+            // The first change after a copy of the cell was made. This is the
+            // one list of the calls that may change the tables: others pay
+            // nothing for it, and one missing here is caught below.
+            // `epoll_wait` asks once it has something to change, and reads
+            // and writes once they know that it is no socket.
+            Some(
+                sys @ (Sys::Openat
+                | Sys::Open
+                | Sys::Close
+                | Sys::Lseek
+                | Sys::Getdents64
+                | Sys::Mkdirat
+                | Sys::Mkdir
+                | Sys::Unlinkat
+                | Sys::Unlink
+                | Sys::Rmdir
+                | Sys::Renameat
+                | Sys::Renameat2
+                | Sys::Rename
+                | Sys::Chdir
+                | Sys::Ftruncate
+                | Sys::Dup
+                | Sys::Dup2
+                | Sys::Dup3
+                | Sys::Fcntl
+                | Sys::Ioctl
+                | Sys::Pipe2
+                | Sys::Pipe
+                | Sys::Eventfd2
+                | Sys::Eventfd
+                | Sys::EpollCreate1
+                | Sys::EpollCreate
+                | Sys::EpollCtl
+                | Sys::Socket
+                | Sys::Socketpair
+                | Sys::Bind
+                | Sys::Connect
+                | Sys::Accept
+                | Sys::Accept4
+                | Sys::Recvmsg),
+            ) if cx.fs.is_shared()
+                && let Some(refused) = cx.without_tables(sys, a) =>
+            {
+                refused
+            }
             // One thread of several: only it ends.
             Some(Sys::Exit) if cell.threads.len() > 1 => {
                 threads::exit_thread(cell, cx);
@@ -1128,6 +1318,11 @@ impl Abi {
                 -ENOSYS
             }
         };
+        #[cfg(debug_assertions)]
+        assert!(
+            !cx.fs.is_shared() || cx.fs.tables() == tables,
+            "call {nr} copied shared tables without asking"
+        );
         // Sockets whose last descriptor the call closed.
         if cx.fs.has_released() {
             for h in cx.fs.take_released() {
@@ -1145,7 +1340,7 @@ impl Abi {
         if result <= -4096 {
             if result != BLOCK {
                 let outcome = self.wait_for_disk(cell, result);
-                cx.services.disk_wanted();
+                cx.services.disk_wanted(cx.fs);
                 return outcome;
             }
             cell.regs_mut().pc -= self.arch.syscall_len();
@@ -1490,7 +1685,7 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
         {
             return -EINVAL;
         }
-        if hint < FRAME_SIZE {
+        if hint < USER_START {
             return -EPERM;
         }
         hint
@@ -1559,7 +1754,7 @@ fn mmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
 
 /// [`space::unmap`] for a cell that may be lazily resumed: its pages still
 /// in the snapshot go too. One that `addr..addr + len` would split is
-/// brought in first, to be refused as any other.
+/// brought in first, to be refused as any other, or for lack of memory.
 fn unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
@@ -1567,11 +1762,14 @@ fn unmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
 ) -> Result<(), space::UnmapError> {
     if cx.pager.has_pending() {
         let end = addr + len;
-        if !addr.is_multiple_of(LARGE_PAGE_SIZE) {
-            cx.pager.page_in(&cx.pt, cx.mem, addr, false);
-        }
-        if !end.is_multiple_of(LARGE_PAGE_SIZE) {
-            cx.pager.page_in(&cx.pt, cx.mem, end - 1, false);
+        for at in [addr, end] {
+            let inside = if at == addr { at } else { at - 1 };
+            if !at.is_multiple_of(LARGE_PAGE_SIZE)
+                && let Paged::NoMemory(PageSize::Large) =
+                    cx.pager.page_in(&cx.pt, cx.mem, inside, false)
+            {
+                return Err(space::UnmapError::OutOfMemory);
+            }
         }
     }
     space::unmap(&cx.pt, cx.mem, cx.tlb, cx.frames, addr, len)?;
@@ -1599,6 +1797,7 @@ fn munmap<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
             set_wx(cx.pager, ranges);
             0
         }
+        Err(space::UnmapError::OutOfMemory) => -ENOMEM,
         Err(_) => -EINVAL,
     }
 }
@@ -1631,8 +1830,7 @@ fn madvise<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
     while at < end {
         // Pages still in a snapshot, or of a stack still to grow, first.
         let t = cx.pt.translate(cx.mem, at).or_else(|| {
-            cx.pager
-                .page_in(&cx.pt, cx.mem, at, false)
+            (cx.pager.page_in(&cx.pt, cx.mem, at, false) == Paged::Done)
                 .then(|| cx.pt.translate(cx.mem, at))?
         });
         let Some(t) = t else {
@@ -1987,13 +2185,24 @@ fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
     const BATCH: u64 = 64 * LARGE_PAGE_SIZE;
     let reserved = MMAP_BASE..cell.mmap_next;
     let present = |cx: &mut Context<'_, F, M, T, A, S>, at: u64| {
-        cx.pt.translate(cx.mem, at).is_some() || cx.pager.page_in(&cx.pt, cx.mem, at, false)
+        if cx.pt.translate(cx.mem, at).is_some() {
+            return Ok(true);
+        }
+        match cx.pager.page_in(&cx.pt, cx.mem, at, false) {
+            Paged::Done => Ok(true),
+            Paged::Nothing => Ok(false),
+            Paged::NoMemory(_) => Err(()),
+        }
     };
     let mut at = addr;
     while at < end {
-        if present(cx, at) {
-            at += FRAME_SIZE;
-            continue;
+        match present(cx, at) {
+            Ok(true) => {
+                at += FRAME_SIZE;
+                continue;
+            }
+            Ok(false) => {}
+            Err(()) => return -ENOMEM,
         }
         if !reserved.contains(&at) {
             return -ENOMEM;
@@ -2005,7 +2214,7 @@ fn mprotect<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
         // in one.
         let edge = cx.pager.wx().map_or(u64::MAX, |wx| wx.wiped_until(hole));
         let limit = end.min(cell.mmap_next).min(batch_end).min(edge);
-        while at < limit && !present(cx, at) {
+        while at < limit && present(cx, at) == Ok(false) {
             at += FRAME_SIZE;
         }
         if space::map_anonymous(&cx.pt, cx.mem, cx.tlb, cx.frames, hole, at - hole, flags).is_err()
@@ -2037,7 +2246,14 @@ fn protect_wx<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S>(
     let pending = cx.pager.has_pending();
     let mut at = addr;
     while at < end {
-        if cx.pt.translate(cx.mem, at).is_none() && !cx.pager.page_in(&cx.pt, cx.mem, at, false) {
+        let found = match cx.pt.translate(cx.mem, at) {
+            Some(_) => Paged::Done,
+            None => cx.pager.page_in(&cx.pt, cx.mem, at, false),
+        };
+        if let Paged::NoMemory(_) = found {
+            return Err(-ENOMEM);
+        }
+        if found == Paged::Nothing {
             let hole_end = match pending {
                 true => at + FRAME_SIZE,
                 false => cx.pt.hole_end(cx.mem, at).unwrap_or(at + FRAME_SIZE),
@@ -2152,6 +2368,8 @@ fn arch_prctl<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 
 #[cfg(test)]
 mod chan_tests;
+#[cfg(test)]
+mod copies_tests;
 #[cfg(test)]
 mod hostile;
 #[cfg(test)]

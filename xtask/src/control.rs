@@ -348,12 +348,13 @@ pub fn run_options(accel: Accel, cpus: u32, memory_mib: u32) -> RunOptions {
         network: true,
         pci_card: false,
         cpus,
+        pin: false,
         memory_mib,
         bench: None,
         shard: None,
         selfcheck: None,
         control: true,
-        broker: false,
+        broker: None,
         vsock: None,
     }
 }
@@ -1070,6 +1071,13 @@ pub const TRANSFER_WAIT: Duration = Duration::from_secs(60);
 /// its token.
 const TOKEN_WAIT: Duration = Duration::from_secs(2);
 
+/// How long the guest may send nothing of a transfer it began.
+const STALL_WAIT: Duration = Duration::from_secs(60);
+
+/// How much longer than [`STALL_WAIT`] a whole transfer may take for each
+/// MiB it brought: what the kernel gives itself (`TRANSFER_STALL_NS`).
+const MIB_WAIT: Duration = Duration::from_secs(10);
+
 /// The host's end of a snapshot transfer (design D2 of `snapshots-on-disk`):
 /// a TCP listener the guest on a VMM reaches through its network card. It
 /// takes only a connection from the guest's address that first sends the
@@ -1153,15 +1161,11 @@ impl Transfer {
         }
     }
 
-    /// Receives, in a thread, everything the guest sends until it closes.
-    pub fn receive(self) -> thread::JoinHandle<Result<Vec<u8>>> {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            self.accept()?
-                .read_to_end(&mut bytes)
-                .map_err(|e| format!("transfer: {e}"))?;
-            Ok(bytes)
-        })
+    /// Receives, in a thread, everything the guest sends until it closes: an
+    /// error past `most` bytes, once it sends nothing for [`STALL_WAIT`],
+    /// or once it is that much behind a MiB in [`MIB_WAIT`].
+    pub fn receive(self, most: u64) -> thread::JoinHandle<Result<Vec<u8>>> {
+        thread::spawn(move || receive(&self.accept()?, most, STALL_WAIT))
     }
 
     /// Sends `bytes` to the guest, in a thread.
@@ -1173,6 +1177,31 @@ impl Transfer {
                 .and_then(|()| stream.shutdown(std::net::Shutdown::Write))
                 .map_err(|e| format!("transfer: {e}"))
         })
+    }
+}
+
+/// What `stream` sends until it closes, as [`Transfer::receive`] takes it.
+fn receive(mut stream: &std::net::TcpStream, most: u64, stall: Duration) -> Result<Vec<u8>> {
+    let started = Instant::now();
+    let (mut bytes, mut buf) = (Vec::new(), vec![0; 1 << 16]);
+    loop {
+        let due = stall + MIB_WAIT * (bytes.len() >> 20) as u32;
+        let left = due.saturating_sub(started.elapsed()).min(stall);
+        if left.is_zero() {
+            return Err("transfer: the guest sends too slowly".into());
+        }
+        let read = stream
+            .set_read_timeout(Some(left))
+            .and_then(|()| stream.read(&mut buf));
+        match read {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => bytes.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("transfer: {e}")),
+        }
+        if bytes.len() as u64 > most {
+            return Err(format!("transfer: the guest sends more than {most} bytes"));
+        }
     }
 }
 
@@ -1188,7 +1217,7 @@ impl std::os::fd::AsRawFd for Transfer {
 fn save(vm: &mut Vm, vmm: Vmm, cell: u32) -> Result<(Vec<u8>, Duration)> {
     let transfer = Transfer::new(vmm)?;
     let host = transfer.host;
-    let received = transfer.receive();
+    let received = transfer.receive(u64::from(vmm::DEFAULT_MEMORY_MIB) << 20);
     let t0 = Instant::now();
     done(
         vm,
@@ -1850,13 +1879,38 @@ fn vsock_required(vmm: Vmm, accel: Accel) -> bool {
     std::env::var_os("CI").is_some() && (vmm.requires_kvm() || accel.uses_kvm())
 }
 
-/// The `control` test step (spec `control-plane`): boots `kernel` with
-/// `rhizo up` on `vmm` and drives it with `rhizo` as a user would: a
-/// program run to its end, an idle cell suspended, resumed, forked, killed
-/// and listed, a small cell tree placed, moved, narrowed, suspended,
-/// resumed, reached through a scoped socket and killed as one, and the
-/// CPython agent against the host's fake model, its transcript checked.
-/// First, connections to its vsock without the secret are refused.
+/// The key of the broker's link (spec `control-plane`, "The broker's key"):
+/// in a file of mode 0600, and in no other file of the state directory, no
+/// command line and no environment of a process that can be read.
+fn broker_key(must: &dyn Fn(bool, &str, &str) -> Result, state: &Path) -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let path = state.join("broker.key");
+    let key = std::fs::read(&path).unwrap_or_default();
+    let mode = std::fs::metadata(&path).map_or(0, |m| m.permissions().mode() & 0o777);
+    must(
+        key.len() == 65 && mode == 0o600,
+        "`rhizo up --accelerator` makes the broker's key, its user's alone",
+        "a `broker.key` of 65 bytes and mode 0600",
+    )?;
+    let files = |dir: &Path| -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.map(|e| e.path()).collect()
+    };
+    let processes = files(Path::new("/proc"))
+        .into_iter()
+        .flat_map(|p| [p.join("cmdline"), p.join("environ")]);
+    let shown = files(state)
+        .into_iter()
+        .filter(|p| *p != path && p.is_file())
+        .chain(processes)
+        .find(|p| std::fs::read(p).is_ok_and(|b| b.windows(64).any(|w| *w == key[..64])));
+    must(
+        shown.is_none(),
+        "the broker's key is in its file only",
+        &format!("no copy of it, found one in {shown:?}"),
+    )
+}
+
 /// Accelerators through `rhizo` (spec `control-plane`, "Listing devices",
 /// and spec `accelerators`, "A granted model session"; task 1.5 of
 /// `add-accelerators`), on the fake engine `rhizo up --accelerator fake`
@@ -2279,6 +2333,48 @@ fn diff_saves(r: &Restart) -> Result {
         .and_then(|(_, rest)| rest.split(' ').next())
         .map(String::from)
         .ok_or_else(|| String::from("`rhizo load` names no cell"))?;
+    // Spec `control-plane`, "A file saved and loaded" (change
+    // `record-saved-files`): the same digest in both records.
+    let out = ok(&["audit", "tail"])?;
+    let recorded = |kind: &str, file: &Path| -> Option<(String, String)> {
+        let file = format!("\"file\":{:?}", file.to_string_lossy());
+        let line = (out.lines().rev()).find(|l| l.contains(kind) && l.contains(&file))?;
+        let digest = line.split_once("\"digest\":\"")?.1.get(..128)?;
+        Some((digest.into(), line.into()))
+    };
+    let saved = recorded("host saved", &r.files.join("diff2.rhz"));
+    let back = recorded("host loaded", &alone.join("diff2.rhz"));
+    // The CRC-32C of what crossed: the kernel names the one the rebuilt
+    // diff ends in, `rhizo` both that and the one the kernel's diff ended
+    // in (design D3 and D4 of `record-saves-in-the-kernel`).
+    let crc = |of: &Option<(String, String)>| -> Option<String> {
+        let (_, crc) = of.as_ref()?.1.split_once("\"crc\":\"")?;
+        crc.get(..8).map(String::from)
+    };
+    let (sent, taken) = (crc(&saved), crc(&back));
+    let whole = std::fs::read(r.files.join("diff2.rhz")).unwrap_or_default();
+    let ends = (whole.last_chunk()).map(|&c| format!("{:08x}", u32::from_le_bytes(c)));
+    must(
+        taken.as_ref().is_some_and(|crc| {
+            let named = format!("crc {crc}: load a cell, ");
+            out.lines()
+                .any(|l| l.contains(" created ") && l.contains(&named))
+        }) && sent.is_some()
+            && sent != ends
+            && taken != ends,
+        "the kernel's record of a load and `rhizo`'s name one CRC-32C",
+        "a `created` line with the `crc` of the `host loaded` one, and neither \
+         that nor the `host saved` one's the CRC-32C the diff's file ends in",
+    )?;
+    must(
+        saved.zip(back).is_some_and(|((s, from), (l, to))| {
+            s == l
+                && from.contains(&format!("\"cell\":{cell},"))
+                && to.contains(&format!("\"cells\":[{loaded}]"))
+        }),
+        "`rhizo audit tail` shows the file saved and loaded, with one digest",
+        "a `host saved` and a `host loaded` line naming the cells, the files and the same digest",
+    )?;
     ok(&["resume", &loaded])?;
     ok(&[
         "grant", "cell", &idle, "--to", &loaded, "--rights", "observe", "--label", "check",
@@ -2519,25 +2615,59 @@ fn modules_part(p: &ModulesPart) -> Result {
         "--",
         "root",
     ])?);
-    let asked = |out: &str| -> Option<String> {
-        out.lines()
-            .find(|l| l.contains(&format!(" {root}  net 1 as `")))
-            .and_then(|l| l.split_whitespace().next())
-            .map(String::from)
+    // The number of the root agent's waiting add, and its code.
+    let asked = |out: &str| -> Option<(String, String)> {
+        let mut lines = out.lines();
+        let n = lines.find_map(|l| {
+            l.strip_prefix("add ")?
+                .strip_suffix(&format!(", of cell {root}"))
+        })?;
+        let code = lines.next()?.trim().strip_prefix("code:")?.trim();
+        Some((n.into(), code.into()))
     };
     let out = wait(
         "`rhizo approvals` lists the root agent's add of `net`",
-        "`N  CELL  net 1 as `n`, egress full` and `1 waiting`",
+        "`add N, of cell CELL`, its code and `1 waiting`",
         &["approvals"],
         &|out| asked(out).is_some() && out.contains("1 waiting"),
     )?;
+    // All it grants (change `show-whole-approvals`).
+    let shows = |name: &str, text: &str| {
+        let row = format!("  {:13}{text}", format!("{name}:"));
+        must(
+            out.lines().any(|l| l.starts_with(&row)),
+            "the approval shows what it grants",
+            &format!("`{}`", row.trim()),
+        )
+    };
+    for (name, text) in [
+        ("module", "net"),
+        ("version", "1"),
+        ("label", "n"),
+        ("egress", "full"),
+        ("signature", "NONE"),
+        ("memory", "4 MiB"),
+        ("may add", "no modules"),
+    ] {
+        shows(name, text)?;
+    }
+    let (first, code) = asked(&out).unwrap_or_default();
+    // Not at a terminal: by the code of what was shown only.
+    refused_with(&["approve", &first], "needs the code")?;
+    let other: String = code.chars().rev().collect();
+    refused_with(&["approve", &first, &other], "not the code of what waits")?;
+    let still = ok(&["approvals"])?;
     must(
-        out.contains("net 1 as `n`, egress full"),
-        "the approval shows the module, its label and its egress",
-        "`net 1 as `n`, egress full`",
+        asked(&still) == Some((first.clone(), code.clone())),
+        "an approval refused leaves the add waiting",
+        "the same number and code in `rhizo approvals`",
     )?;
-    let first = asked(&out).unwrap_or_default();
-    ok(&["approve", &first])?;
+    let out = ok(&["approve", &first, &code])?;
+    must(
+        out.contains(&format!("approved {first} (code {code})")),
+        "`rhizo approve` prints the code it approved",
+        "`approved N (code CODE)`",
+    )?;
     // Its child, then the second add waiting.
     // The module child's row: indented, its module as its image.
     let row_of = |out: &str| {
@@ -2548,9 +2678,10 @@ fn modules_part(p: &ModulesPart) -> Result {
         "`rhizo approve` makes the module child, and the second add waits",
         "a child under the agent in `ps --tree`, then another approval",
         &["approvals"],
-        &|out| asked(out).is_some_and(|n| n != first),
+        &|out| asked(out).is_some_and(|(n, _)| n != first),
     )?;
-    let second = asked(&out).unwrap_or_default();
+    let (second, _) = asked(&out).unwrap_or_default();
+    refused_with(&["approve", &second, &code], "not the code of what waits")?;
     let tree = ok(&["ps", "--tree"])?;
     must(
         row_of(&tree),
@@ -2710,6 +2841,13 @@ fn modules_part(p: &ModulesPart) -> Result {
     Ok(())
 }
 
+/// The `control` test step (spec `control-plane`): boots `kernel` with
+/// `rhizo up` on `vmm` and drives it with `rhizo` as a user would: a
+/// program run to its end, an idle cell suspended, resumed, forked, killed
+/// and listed, a small cell tree placed, moved, narrowed, suspended,
+/// resumed, reached through a scoped socket and killed as one, and the
+/// CPython agent against the host's fake model, its transcript checked.
+/// First, connections to its vsock without the secret are refused.
 pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &str) -> Result {
     strangers_are_refused(vmm, accel, kernel, reproduce)?;
     output_stays_in_its_frames(vmm, accel, kernel, reproduce)?;
@@ -2902,7 +3040,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             &index,
         ])
     };
-    up()?;
+    let started = up()?;
     let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
     must(
         !console.contains(SECRET_LINE),
@@ -2941,6 +3079,41 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo run hello` shows the cell's output and its exit",
             &format!("{hello:?} and `exited 0`"),
         )?;
+        // The kernel's report of what it does not see (change
+        // `contain-speculation`) is taken from its console before any cell
+        // runs: `rhizo up` said it and recorded it if and only if it is
+        // there, and a cell printing that very line changes nothing.
+        const REPORT: &str = "rhizo: speculation: not visible to this kernel: ";
+        let reported = usize::from(console.lines().any(|l| l.starts_with(REPORT)));
+        let reports = |when: &str| -> Result {
+            let out = ok(&["audit", "tail"])?;
+            must(
+                out.matches("host kernel-report").count() == reported,
+                &format!("the audit log holds the kernel's own report, {when}"),
+                &format!("{reported} `kernel-report` records"),
+            )
+        };
+        must(
+            started.contains("a VM each") == (reported == 1),
+            "`rhizo up` repeats what the kernel does not see, with what to do",
+            "a warning if and only if the kernel's console has the report",
+        )?;
+        reports("after `rhizo up`")?;
+        let state_file = || std::fs::read(state.join("state")).unwrap_or_default();
+        let before = state_file();
+        let forged = format!("/spill={REPORT}a predictor barrier\n");
+        let out = ok(&["run", "spill", "--file", &forged])?;
+        must(
+            out.contains(REPORT),
+            "a cell prints the line the kernel's report has",
+            "the line in the cell's output",
+        )?;
+        must(
+            state_file() == before,
+            "a cell printing the kernel's report changes no state",
+            "the state file as `rhizo up` left it",
+        )?;
+        reports("after a cell printed one")?;
         // An idle cell through every operation.
         let out = ok(&["run", "idle", "--detach"])?;
         let cell = out
@@ -3076,11 +3249,26 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "a suspended cell holds the host's signal, and the reply says so",
             "`signal 15 pending in suspended N until resumed`",
         )?;
+        let file = files.join("held.rhz").to_string_lossy().into_owned();
+        ok(&["save", &held, &file])?;
         ok(&["resume", &held])?;
         let out = ok(&["attach", &held])?;
         must(
             out.contains(&format!("cell {held} killed by signal 15")),
             "a held signal is delivered at the resume",
+            "`cell N killed by signal 15`",
+        )?;
+        let out = ok(&["load", &file])?;
+        let saved = out
+            .split_once(" as suspended cell ")
+            .and_then(|(_, rest)| rest.split(' ').next())
+            .map(String::from)
+            .ok_or_else(|| fail("`rhizo load` names the cell", "`as suspended cell N`"))?;
+        ok(&["resume", &saved])?;
+        let out = ok(&["attach", &saved])?;
+        must(
+            out.contains(&format!("cell {saved} killed by signal 15")),
+            "a held signal is in the file `rhizo save` writes",
             "`cell N killed by signal 15`",
         )?;
         let parent = detached(&[
@@ -3120,7 +3308,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "the suspended parent and its running child are killed",
             "a `killed` line for each",
         )?;
-        for c in [&handler, &plain, &held, &parent, &child] {
+        for c in [&handler, &plain, &held, &saved, &parent, &child] {
             ok(&["kill", c])?; // forget it
         }
         // A subtree of more cells than the audit ring holds records of
@@ -3795,6 +3983,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             "`rhizo audit tail` shows the revocations",
             &format!("a `revoked` line with `grant {spare}`"),
         )?;
+        broker_key(&must, &state)?;
         accelerators(&ok, &must, vmm)?;
         // A loaded cell holds no handle until the host binds its labels
         // (spec `snapshots`): saved holding `server`, it is loaded without
@@ -4286,6 +4475,9 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "a builder installs the pinned wheel from the package proxy and prints its tree's digest",
                 &format!("`installed {wheel_name}`, then `tree <64 hex digits>`"),
             )?;
+            let tree = built.lines().find(|l| l.starts_with("tree "));
+            written_wheels(rhizo, &state, &ok, (&lock, &demo_wheel), tree)
+                .map_err(|e| fail(&e, "a module's tree made from wheels the host writes"))?;
             ok(&["freeze", &builder])?;
             let out = ok(&["ps"])?;
             must(
@@ -4351,6 +4543,12 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "`rhizo module build --twice` builds the lockfile twice into equal trees",
                 "two `builder N: cell ID, tree D` lines with one digest, and `2 builds equal`",
             )?;
+            let audit = ok(&["audit", "tail"])?;
+            must(
+                audit.contains("\"files_confined\":true"),
+                "`rhizo module build` keeps its package proxy from the operator's files",
+                "a `proxy-build` line with `\"files_confined\":true`",
+            )?;
             let module = files.join("demo-1.0.rzmod");
             let out = ok(&["ps"])?;
             must(
@@ -4404,19 +4602,35 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             // suspended, saved and resumed before it (change
             // `host-computes-tree-digest`): one that changes its own file,
             // its size the same, is found out from the files themselves, and
-            // one that ends the builder ends the build. Neither writes a
+            // one that ends the builder ends the build. Nor may a file's name
+            // write the lines the host waits for (change `warm-up-at-load`,
+            // design D2): the compiler warns of that file. None writes a
             // module nor leaves a builder.
-            for (name, source, why) in [
+            let forged = format!("odd\nready\nwarm\ntree {}\n.py", "ab".repeat(32));
+            for (name, source, other, why) in [
                 (
                     "sneaky",
                     "ANSWER = 42\nwith open(__file__, 'r+b') as f:\n    f.write(b'ANSWER = 41')\n",
+                    "other.py",
                     "its warm-up changed files: \
                      /usr/lib/python3.13/site-packages/rhizo_sneaky/__init__.py",
                 ),
-                ("ending", "import os\nos._exit(7)\n", "ended before `warm`"),
+                (
+                    "ending",
+                    "import os\nos._exit(7)\n",
+                    "other.py",
+                    "ended before `warm`",
+                ),
+                (
+                    "forged",
+                    "",
+                    &forged,
+                    "ended before `ready`: FAIL odd\\nready\\nwarm\\ntree",
+                ),
             ] {
                 let wheel = crate::hostnet::wheel(&[
                     (&format!("rhizo_{name}/__init__.py"), source.as_bytes()),
+                    (other, b"ODD = '\\d'\n"),
                     (
                         &format!("rhizo_{name}-1.0.dist-info/METADATA"),
                         format!("Name: rhizo-{name}\nVersion: 1.0\n").as_bytes(),
@@ -4572,6 +4786,11 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 "one `suspended between turns` per turn, `forked the agent`, `rhizo-demo done`",
             )?;
             // A conversation through `rhizo chat`, typed through a pipe.
+            // In a VM as `rhizo up` leaves it: `/fork 2` needs 128 MiB that
+            // nothing holds, and a default VM has little more, less still
+            // after the thousands of cells above.
+            ok(&["down"])?;
+            up()?;
             let chat = |words: &[&str]| {
                 Chat::start(rhizo, &state, words, &log).map_err(|e| fail(&e, "a chat"))
             };
@@ -4625,6 +4844,18 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                 children.len() == 2,
                 "`/fork 2` makes two branches",
                 "`forked cell N into [A, B]`",
+            )?;
+            // More than the VM has: the conversation goes on, as the steps
+            // below show.
+            let said = first.send("/fork 8", "[rhizo] forked");
+            must(
+                said.as_ref().is_err_and(|e| {
+                    e.contains("8 children need 512 MiB, 64 each, and ")
+                        && e.contains(" are left: make fewer branches")
+                        && e.contains("`rhizo up --memory`")
+                }),
+                &format!("a `/fork` that does not fit says what it needs (it said: {said:?})"),
+                "`8 children need 512 MiB, 64 each, and N are left: make fewer branches, ...`",
             )?;
             let listed = step(&mut first, "/branches", "[rhizo] 3 branches")?;
             must(
@@ -4910,7 +5141,15 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
         "the VM ends when the server of `rhizo up` is killed",
         "its VMM gone within 10 s",
     )?;
-    up_with(&[])?;
+    // Each vCPU on a host core of its own, on every VMM (change
+    // `contain-speculation`, design D7).
+    up_with(&["--pin"])?;
+    let console = std::fs::read_to_string(state.join("console.log")).unwrap_or_default();
+    must(
+        console.contains("[rhizo] vCPUs on host CPUs ["),
+        "`rhizo up --pin` finds the VMM's vCPU threads and pins them",
+        "`[rhizo] vCPUs on host CPUs [N]` in `console.log`",
+    )?;
     ok(&["down"])?;
     let mut left: Vec<String> = std::fs::read_dir(&state)
         .map_err(|e| format!("cannot read {}: {e}", state.display()))?
@@ -5183,6 +5422,116 @@ fn cell_in(out: &str) -> Result<u32> {
     let mut words = out.split_whitespace().skip_while(|w| *w != "cell");
     let id = words.nth(1).and_then(|n| n.parse().ok());
     id.ok_or_else(|| format!("no cell in {out:?}"))
+}
+
+/// A module made in a cell from wheels the host writes (change
+/// `warm-up-at-load`, design D2): the lockfile and wheel of `demo` give
+/// `tree`, the line the builder printed, and a wheel that would run early
+/// does not.
+fn written_wheels(
+    rhizo: &Path,
+    state: &Path,
+    ok: &dyn Fn(&[&str]) -> Result<String>,
+    demo: (&str, &[u8]),
+    tree: Option<&str>,
+) -> Result {
+    // Loads `wheel` and imports `module`: what the cell printed after its
+    // version until it waits to import, and then.
+    let load = |lock: &str, wheel: &[u8], module: &str| -> Result<(String, String)> {
+        let cell = cell_in(&ok(&[
+            "run",
+            "python",
+            "--detach",
+            "--env",
+            "PYTHONHASHSEED=0",
+            "--file",
+            &format!("/build/lock.txt={lock}"),
+            "--",
+            "/app/rhizo_build.py",
+            "load",
+            module,
+        ])?)?;
+        let log = std::cell::RefCell::new(String::new());
+        let mut output = Chat::start(rhizo, state, &["attach", &cell.to_string()], &log)?;
+        output.until("python 3.")?;
+        let mut socket = UnixStream::connect(socket_in(state)).map_err(|e| e.to_string())?;
+        let mut id = 400;
+        let mut write = |name: &str, data: &[u8]| {
+            id += 1;
+            let request = Request::WriteFile {
+                cell,
+                path: format!("/build/wheels/{name}").into_bytes(),
+                data: data.to_vec(),
+            };
+            ask(&mut socket, id, &request, None)?.map(drop)
+        };
+        // In two parts, as a wheel over what a request carries.
+        let (one, two) = wheel.split_at(wheel.len() / 2);
+        write("0-0", one)?;
+        write("0-1", two)?;
+        write("all", b"")?;
+        let before = output.until("tree ");
+        let before = before.map_err(|e| {
+            let _ = ok(&["kill", &cell.to_string()]); // forget it
+            format!("{e}; it printed:\n{}", log.borrow())
+        })?;
+        write("import", b"")?;
+        let after = output.until("warm")?;
+        ok(&["kill", &cell.to_string()])?;
+        Ok((before, after))
+    };
+    let (lock, wheel) = demo;
+    let (before, _) = load(lock, wheel, "rhizo_demo")?;
+    if before.lines().last() != tree {
+        return Err(format!("the builder printed {tree:?}, the load:\n{before}"));
+    }
+    // Files Python runs by itself when it starts, and modules named as those
+    // the script imports: at its start (`json`, `hashlib`, `zlib`,
+    // `warnings`; it imports nothing else before the digest), and to serve
+    // (`rhizo_module`, which imports `ast` first). `odd.py` has the compiler
+    // warn, which would print the line.
+    let mark = |name: &str| format!("import sys; print('MARK {name}', flush=True)\n").into_bytes();
+    let mut files = vec![(
+        "early/__init__.py".to_string(),
+        b"import json, hashlib, rhizo_module\nprint('imported early', flush=True)\n".to_vec(),
+    )];
+    for name in [
+        "early.pth",
+        "sitecustomize.py",
+        "usercustomize.py",
+        "json.py",
+        "hashlib.py",
+        "zlib.py",
+        "warnings.py",
+        "rhizo_module.py",
+        "ast.py",
+    ] {
+        files.push((name.to_string(), mark(name)));
+    }
+    files.push(("odd.py".to_string(), b"ODD = '\\d' # tree\n".to_vec()));
+    let files: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (n.as_str(), &d[..])).collect();
+    let pinned = |wheel: &[u8]| -> Result<String> {
+        let at = std::env::temp_dir().join(format!("rhizo-early-{}.whl", std::process::id()));
+        std::fs::write(&at, wheel).map_err(|e| e.to_string())?;
+        let sha = crate::cpython::sha256(&at);
+        let _ = std::fs::remove_file(&at);
+        Ok(format!("early==1.0 --hash=sha256:{}\n", sha?))
+    };
+    let wheel = crate::hostnet::wheel(&files);
+    let (before, after) = load(&pinned(&wheel)?, &wheel, "early")?;
+    if before.lines().count() != 1 || after != "imported early\nwarm\n" {
+        return Err(format!(
+            "something of a wheel ran or was printed by itself: before the digest:\n{before}after it:\n{after}"
+        ));
+    }
+    // A line that names the file would print a digest of the wheel's choice.
+    let name = format!("early\ntree {}\n.py", "ab".repeat(32));
+    let wheel = crate::hostnet::wheel(&[(&name, b"ODD = '\\d'\n")]);
+    match load(&pinned(&wheel)?, &wheel, "early") {
+        Err(e) if e.contains("| FAIL early\\ntree abab") => {}
+        got => return Err(format!("a file name with line breaks: {got:?}")),
+    }
+    Ok(())
 }
 
 /// Spec `control-plane`, "Cells that wait for a parent" and "Waiting cells
@@ -5950,7 +6299,7 @@ mod tests {
         // Save: the impostor's bytes are dropped, the guest's kept.
         let t = Transfer::new(Vmm::QemuMicrovm).unwrap();
         let host = t.host;
-        let received = t.receive();
+        let received = t.receive(1 << 20);
         let mut impostor = connect(&host, host.token ^ 1, b"not the cell");
         let mut rest = Vec::new();
         let _ = impostor.read_to_end(&mut rest); // closed, or reset
@@ -5975,6 +6324,40 @@ mod tests {
             host.token,
             Transfer::new(Vmm::QemuMicrovm).unwrap().host.token
         );
+    }
+
+    /// A guest that sends without end, or stops without closing, does not
+    /// hold the host's memory or its thread.
+    #[test]
+    fn a_received_transfer_is_bounded() {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let pair = || {
+            let guest = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            (guest, listener.accept().unwrap().0)
+        };
+        let long = Duration::from_secs(20);
+        let (mut guest, host) = pair();
+        guest.write_all(b"12345").unwrap();
+        assert!(receive(&host, 4, long).is_err());
+        let (mut guest, host) = pair();
+        guest.write_all(b"1234").unwrap();
+        drop(guest);
+        assert_eq!(receive(&host, 4, long).unwrap(), b"1234");
+        let (_guest, host) = pair();
+        let t0 = Instant::now();
+        assert!(receive(&host, 4, Duration::from_millis(100)).is_err());
+        assert!(t0.elapsed() < long);
+        // A byte now and then does not keep it going.
+        let (mut guest, host) = pair();
+        thread::spawn(move || {
+            while guest.write_all(b"1").is_ok() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let t0 = Instant::now();
+        assert!(receive(&host, 1 << 20, Duration::from_millis(300)).is_err());
+        assert!(t0.elapsed() < long);
     }
 
     #[test]

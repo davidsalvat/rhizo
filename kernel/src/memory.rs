@@ -6,6 +6,8 @@ use crate::arch::mem;
 use crate::arch::platform::{self, Format};
 use crate::sync::Global;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "cells")]
+use rhizo_core::smp::MAX_CPUS;
 use rhizo_hal::PhysicalMemory;
 use rhizo_mm::frames::FrameAllocator;
 use rhizo_mm::paging::{MapError, PageFlags, PageSize, PageTable, Translation, UnmapError};
@@ -130,6 +132,10 @@ static BITMAP: Global<[u64; BITMAP_WORDS]> = Global::new([0; BITMAP_WORDS]);
 /// (`FrameAllocator::track_touched`, design D8 of `park-idle-cells`).
 const TOUCHED_WORDS: usize = 2 * BITMAP_WORDS.div_ceil(rhizo_mm::frames::BLOCK_FRAMES);
 static TOUCHED: Global<[u64; TOUCHED_WORDS]> = Global::new([0; TOUCHED_WORDS]);
+/// One bit per 2 MiB block: the host used a report of it
+/// (`FrameAllocator::track_reported`, design D2 of `report-what-stays-free`).
+const REPORTED_WORDS: usize = TOUCHED_WORDS / 2;
+static REPORTED: Global<[u64; REPORTED_WORDS]> = Global::new([0; REPORTED_WORDS]);
 static BITMAP_TAKEN: AtomicBool = AtomicBool::new(false);
 static FRAMES: Global<Option<FrameAllocator<'static>>> = Global::new(None);
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
@@ -145,20 +151,23 @@ pub struct Summary {
     pub page_table_frames: u64,
 }
 
-/// The frame allocator's bitmap and its bitmap of touched blocks.
-fn take_bitmap() -> (&'static mut [u64], &'static mut [u64]) {
+/// The frame allocator's bitmap, and its bitmaps of touched and of
+/// reported blocks.
+fn take_bitmap() -> (&'static mut [u64], &'static mut [u64], &'static mut [u64]) {
     assert!(
         !BITMAP_TAKEN.swap(true, Ordering::AcqRel),
         "memory already initialized"
     );
     let ptr = BITMAP.with(|b| b.as_mut_ptr());
     let touched = TOUCHED.with(|b| b.as_mut_ptr());
+    let reported = REPORTED.with(|b| b.as_mut_ptr());
     // SAFETY: handed out exactly once (checked above) and never accessed
-    // through `BITMAP` or `TOUCHED` again.
+    // through `BITMAP`, `TOUCHED` or `REPORTED` again.
     unsafe {
         (
             core::slice::from_raw_parts_mut(ptr, BITMAP_WORDS),
             core::slice::from_raw_parts_mut(touched, TOUCHED_WORDS),
+            core::slice::from_raw_parts_mut(reported, REPORTED_WORDS),
         )
     }
 }
@@ -171,9 +180,10 @@ pub fn init() -> Summary {
     let mut mem = DirectMap;
 
     // The bitmap is a zeroed static (all frames in use), so no clearing pass.
-    let (bitmap, touched) = take_bitmap();
+    let (bitmap, touched, reported) = take_bitmap();
     let mut frames = FrameAllocator::from_zeroed(bitmap, (MAX_PHYS / FRAME_SIZE) as usize);
     frames.track_touched(touched);
+    frames.track_reported(reported);
     let mut ram = [(0u64, 0u64); MAX_RAM_REGIONS];
     let mut ram_count = 0;
     platform::for_each_ram(|start, end| {
@@ -324,6 +334,52 @@ pub fn free_for_cells() -> u64 {
 pub fn cells_may_take(bytes: u64) -> bool {
     with_frames(|f| f.free_frames() as u64 >= kept_frames(f) + bytes.div_ceil(FRAME_SIZE))
         .unwrap_or(false)
+}
+
+/// Frames each CPU holds in [`RESERVE`] for a copy it is making
+/// ([`set_aside`]), less those the kernel heap took for it since.
+#[cfg(feature = "cells")]
+static ASIDE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Sets `bytes` aside in [`RESERVE`] if cells may take them
+/// ([`cells_may_take`]), under one hold of the allocator's lock, and
+/// `counted` more, which a memory limit has set aside already for a cell
+/// that is about to count them: no other CPU sees them free, until this one
+/// takes them for its heap or calls [`release_aside`]. One at a time on a
+/// CPU.
+#[cfg(feature = "cells")]
+pub fn set_aside(bytes: u64, counted: u64) -> bool {
+    let (bytes, counted) = (bytes.div_ceil(FRAME_SIZE), counted.div_ceil(FRAME_SIZE));
+    with_frames(|f| {
+        let fits = bytes == 0 || f.free_frames() as u64 >= kept_frames(f) + bytes;
+        if fits {
+            RESERVE.hold(bytes + counted);
+            ASIDE[cpu::index()].store(bytes + counted, Ordering::Relaxed);
+        }
+        fits
+    })
+    .unwrap_or(false)
+}
+
+/// The copy this CPU [set memory aside](set_aside) for is made, or not:
+/// what it did not take goes back.
+#[cfg(feature = "cells")]
+pub fn release_aside() {
+    RESERVE.release(ASIDE[cpu::index()].swap(0, Ordering::Relaxed));
+}
+
+/// The kernel heap took `count` frames, with the allocator's lock held:
+/// those set aside for the copy this CPU is making are no longer counted
+/// twice, taken and set aside.
+#[cfg(feature = "cells")]
+pub fn heap_took(count: usize) {
+    let aside = &ASIDE[cpu::index()];
+    let held = aside.load(Ordering::Relaxed);
+    if held > 0 {
+        let taken = held.min(count as u64);
+        aside.store(held - taken, Ordering::Relaxed);
+        RESERVE.release(taken);
+    }
 }
 
 /// Allocates one frame kept for as long as the kernel runs or nearly (a

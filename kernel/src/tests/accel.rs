@@ -12,6 +12,7 @@ use super::*;
 use crate::cell::{AccelBind, FAKE_MODEL, hosted_model, no_files, now_ns};
 use alloc::format;
 use alloc::string::String;
+use rhizo_accel::greet::{Key, TEST_KEY};
 use rhizo_cap::{AccelBudget, AccelTerms, Rights};
 use rhizo_snapshot::Session;
 
@@ -19,6 +20,13 @@ use rhizo_snapshot::Session;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(a_cell_chats_through_its_accelerator),
     ktest_case!(no_handle_no_accelerator),
+    ktest_case!(a_false_broker_gets_no_request),
+    ktest_case!(a_silent_broker_ends_a_turn),
+    ktest_case!(a_turn_waits_for_the_brokers_proof),
+    ktest_case!(a_turn_waits_for_the_cards_address),
+    ktest_case!(a_turn_without_an_address_ends),
+    ktest_case!(an_idle_session_uses_no_turns_wait),
+    ktest_case!(a_cell_waiting_for_an_address_suspends_at_once),
     ktest_case!(turns_nobody_answers_are_bounded),
     ktest_case!(forked_sessions_continue_without_prefill),
     ktest_case!(suspended_sessions_resume_without_prefill),
@@ -114,6 +122,221 @@ fn no_handle_no_accelerator() {
         ended(&host, id),
         (Ending::Exit(0), "open 2 connect 13\n".into())
     );
+}
+
+/// Spec `accelerators`, "A false broker": one that holds another key than
+/// the kernel gets no byte of a turn, which fails with `EIO`, and the
+/// console says so once, not at each turn. The next cell, with the
+/// broker's key, chats; a broker that is false after that is told again.
+fn a_false_broker_gets_no_request() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    for told in [1, 0, 1] {
+        if told == 1 {
+            opened_alone(&mut host, terms);
+        }
+        let before = Host::accel_told();
+        let sent = refused_turn(&mut host, terms, || Host::set_accel_key(Key([0; 32])));
+        Host::set_accel_key(TEST_KEY);
+        assert_eq!(sent, 0, "bytes of requests it got");
+        assert_eq!(Host::accel_told() - before, told);
+    }
+    opened_alone(&mut host, terms);
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "A broker that says nothing": the turn fails with
+/// `EIO` once the broker's time to prove itself is up.
+fn a_silent_broker_ends_a_turn() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let sent = refused_turn(&mut host, terms, || {
+        Host::set_proof_deadline(100_000_000);
+        Host::hold_accel_replies(true);
+    });
+    Host::set_proof_deadline(10_000_000_000);
+    Host::hold_accel_replies(false);
+    assert_eq!(sent, 0, "bytes of requests it got");
+    opened_alone(&mut host, terms);
+    assert!(host.tree().is_empty());
+}
+
+/// An `accel opened` cell whose first turn, on a link that is closed and
+/// after `spoil`, fails with `EIO`: the bytes of requests sent for it.
+fn refused_turn(host: &mut Host, terms: AccelTerms, spoil: impl Fn()) -> u64 {
+    let id = mode_cell(host, terms, b"opened");
+    host.run(|h| h.output(id) == Some(b"open\n"));
+    // No session has sent a turn: the link closes.
+    pass(host);
+    let sent = Host::accel_sent();
+    spoil();
+    go(host, id);
+    host.run_until(now_ns() + 20_000_000_000, |h| h.finished(id).is_some());
+    let out = host.finished(id).map(|_| ended(host, id).1);
+    let out = out.expect("the turn never ended");
+    assert!(out.starts_with("open\nerror 5\n"), "{out}");
+    Host::accel_sent() - sent
+}
+
+/// A turn sent before the broker proved itself waits, with nothing of it
+/// sent, and is answered after.
+fn a_turn_waits_for_the_brokers_proof() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let expected = opened_alone(&mut host, terms);
+    let id = mode_cell(&mut host, terms, b"opened");
+    host.run(|h| h.output(id) == Some(b"open\n"));
+    pass(&mut host);
+    let sent = Host::accel_sent();
+    Host::hold_accel_replies(true);
+    go(&mut host, id);
+    pass(&mut host);
+    let (early, said) = (Host::accel_sent(), host.output(id).map(<[u8]>::to_vec));
+    Host::hold_accel_replies(false);
+    host.run(|_| false);
+    assert_eq!(early, sent, "bytes of requests sent before its proof");
+    assert_eq!(said.as_deref(), Some(b"open\n".as_slice()));
+    assert_eq!(ended(&host, id), (Ending::Exit(0), expected));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "A turn without an address": the card lost its
+/// lease as a cell sent the first turn of a link, before the connection
+/// to the broker or before the broker proved itself on it. The turn waits
+/// for the next lease and is answered.
+fn a_turn_waits_for_the_cards_address() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let expected = opened_alone(&mut host, terms);
+    for hold in [Host::hold_accel_link, Host::hold_accel_replies] {
+        let Some(id) = turn_without_address(&mut host, terms, hold) else {
+            arch::console::BootConsole.write_bytes(b"(no lease to lose: not run) ");
+            return;
+        };
+        host.run(|_| false);
+        assert_eq!(ended(&host, id), (Ending::Exit(0), expected.clone()));
+    }
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "An address that does not come": the turn fails
+/// with `EIO` once its time is up, and the next one, with an address, is
+/// answered.
+fn a_turn_without_an_address_ends() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    // Less than a poll of the card takes: no lease comes in time.
+    Host::set_address_deadline(0);
+    let id = turn_without_address(&mut host, terms, Host::hold_accel_link);
+    if id.is_some() {
+        host.run(|_| false);
+    }
+    Host::set_address_deadline(120_000_000_000);
+    let Some(id) = id else {
+        arch::console::BootConsole.write_bytes(b"(no lease to lose: not run) ");
+        return;
+    };
+    let (_, out) = ended(&host, id);
+    assert!(out.starts_with("open\nerror 5\n"), "{out}");
+    opened_alone(&mut host, terms);
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "An address lost before the turn": the card loses
+/// its lease under a session with no turn to answer, and a turn comes when
+/// nearly all the time one may wait has passed. It has all of it.
+fn an_idle_session_uses_no_turns_wait() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    const WAIT: u64 = 1_000_000_000;
+    let (mut host, terms) = fake_host();
+    let id = waiting_cell(&mut host, terms);
+    host.run(|h| h.output(id) == Some(b"ready\n"));
+    Host::set_address_deadline(WAIT);
+    Host::hold_address(true);
+    let lost = Host::lose_lease();
+    let start = now_ns();
+    host.run_until(start + WAIT * 9 / 10, |_| false);
+    go(&mut host, id);
+    host.run_until(start + WAIT * 11 / 10, |_| false);
+    Host::hold_address(false);
+    host.run(|_| false);
+    Host::set_address_deadline(120_000_000_000);
+    if !lost {
+        arch::console::BootConsole.write_bytes(b"(no lease to lose: not run) ");
+        return;
+    }
+    let (ending, out) = ended(&host, id);
+    assert!(out.starts_with("ready\ntokens "), "{out}");
+    assert_eq!(ending, Ending::Exit(0));
+    assert!(host.tree().is_empty());
+}
+
+/// Spec `accelerators`, "Suspended without an address": the broker has
+/// nothing of a session whose turn waits for an address, so its cell is
+/// suspended at once, and the turn is answered once it is back.
+fn a_cell_waiting_for_an_address_suspends_at_once() {
+    if crate::wire::options().accel.is_none() {
+        arch::console::BootConsole.write_bytes(b"(no accelerator broker: not run) ");
+        return;
+    }
+    let (mut host, terms) = fake_host();
+    let expected = opened_alone(&mut host, terms);
+    let id = mode_cell(&mut host, terms, b"opened");
+    host.run(|h| h.output(id) == Some(b"open\n"));
+    pass(&mut host);
+    Host::hold_address(true);
+    go(&mut host, id);
+    pass(&mut host);
+    let start = now_ns();
+    let snapshot = host.suspend(id);
+    let took = now_ns() - start;
+    Host::hold_address(false);
+    let id = host
+        .resume(snapshot.expect("suspend"), Resume::Lazy, true, false)
+        .expect("resume");
+    host.run(|_| false);
+    // A save waits 5 s for what the broker owes.
+    assert!(took < 2_500_000_000, "suspended in {took} ns");
+    let after = expected.strip_prefix("open\n").expect("open first");
+    assert_eq!(ended(&host, id), (Ending::Exit(0), after.into()));
+    assert!(host.tree().is_empty());
+}
+
+/// An `accel opened` cell whose first turn meets a card that lost its
+/// lease: at the next poll, before the link does what `hold` kept it from.
+/// `None` if the card's address is not from a lease.
+fn turn_without_address(host: &mut Host, terms: AccelTerms, hold: fn(bool)) -> Option<u32> {
+    let id = mode_cell(host, terms, b"opened");
+    host.run(|h| h.output(id) == Some(b"open\n"));
+    // No session has sent a turn: the link closes.
+    pass(host);
+    hold(true);
+    go(host, id);
+    pass(host);
+    let lost = Host::lose_lease();
+    hold(false);
+    if !lost {
+        host.run(|_| false);
+    }
+    lost.then_some(id)
 }
 
 /// Spec `accelerators`, "Fork without prefill": a cell with a 4,096-token

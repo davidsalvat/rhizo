@@ -353,12 +353,13 @@ impl RunArgs {
             network: false,
             pci_card: false,
             cpus: 1,
+            pin: false,
             memory_mib: vmm::DEFAULT_MEMORY_MIB,
             bench: None,
             shard: None,
             selfcheck: None,
             control: false,
-            broker: false,
+            broker: None,
             vsock: None,
         }
     }
@@ -390,6 +391,14 @@ fn cmd_run(args: &RunArgs) -> Result {
         },
         &run,
     )
+}
+
+/// Prints the lines to read of a test VM that passed (`rhizo-core`'s
+/// `ktest::NOTE`), whose console is not shown.
+fn report_notes(run: &VmRun) {
+    for note in run.output.lines().filter(|l| l.starts_with("note: ")) {
+        report::text(&format!("[xtask] {note}"));
+    }
 }
 
 /// Prints the host-measured time to ready and the kernel's own cycle count.
@@ -431,6 +440,9 @@ fn test_steps() -> Vec<&'static str> {
         "ktest-packages",
         "control",
     ];
+    if arch::current() == arch::Arch::X86_64 {
+        steps.push("ktest-no-smap");
+    }
     steps.extend(SELF_CHECKS.iter().map(|c| c.step));
     steps
 }
@@ -504,15 +516,19 @@ fn cmd_test(args: &RunArgs) -> Result {
     // One test kernel runs the suite, on one CPU and on several, and every
     // self-check, chosen at boot (change `fewer-kernel-builds`).
     let self_checks: Vec<&SelfCheck> = SELF_CHECKS.iter().filter(|c| args.wants(c.step)).collect();
-    let ktest_kernel = if args.wants("ktest") || args.wants("ktest-smp") || !self_checks.is_empty()
-    {
-        Some(keep_kernel(
-            "ktest",
-            &build_kernel(Profile::Debug, &["ktest"])?,
-        )?)
-    } else {
-        None
-    };
+    // Only QEMU hides a feature of the CPU.
+    let no_smap = arch::current() == arch::Arch::X86_64
+        && !args.vmm.requires_kvm()
+        && args.wants("ktest-no-smap");
+    let ktest_kernel =
+        if args.wants("ktest") || args.wants("ktest-smp") || no_smap || !self_checks.is_empty() {
+            Some(keep_kernel(
+                "ktest",
+                &build_kernel(Profile::Debug, &["ktest"])?,
+            )?)
+        } else {
+            None
+        };
     if let (true, Some(kernel)) = (args.wants("ktest"), &ktest_kernel) {
         let shards = shards(parallel);
         for i in 0..shards {
@@ -555,6 +571,24 @@ fn cmd_test(args: &RunArgs) -> Result {
                     egress: true,
                 },
                 shard_reproduce(args.reproduce("ktest-smp"), shards),
+            ));
+        }
+    }
+    if let (true, Some(kernel)) = (no_smap, &ktest_kernel) {
+        for cpus in [1, SMP_CPUS] {
+            jobs.push(Job::vm(
+                format!("hostile cells without SMAP and SMEP, CPUs: {cpus}"),
+                kernel.clone(),
+                RunOptions {
+                    cpus,
+                    selfcheck: Some(vmm::NO_SMAP),
+                    ..opts
+                },
+                Check::Ktest {
+                    cpus,
+                    egress: false,
+                },
+                args.reproduce("ktest-no-smap"),
             ));
         }
     }
@@ -994,6 +1028,7 @@ fn verify(vmm: Vmm, check: Check, reproduce: &str, run: &VmRun) -> Result {
             Ok(())
         }
         Check::Ktest { cpus: 1, egress } => {
+            report_notes(run);
             check_vm(
                 run.result == VmResult::Passed && run.output.contains("test result: ok."),
                 VmCheck {
@@ -1007,6 +1042,7 @@ fn verify(vmm: Vmm, check: Check, reproduce: &str, run: &VmRun) -> Result {
             egress_ran(egress, vmm, reproduce, run)
         }
         Check::Ktest { cpus, egress } => {
+            report_notes(run);
             egress_ran(egress, vmm, reproduce, run)?;
             let online = format!("cpus: {cpus} online");
             check_vm(

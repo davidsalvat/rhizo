@@ -280,7 +280,8 @@ pub enum CellRequest {
 /// sent by the kernel on the approver's `/run/rhizo/approvals` as one
 /// frame whose identifier is the approval's: the requester (`cell`, as
 /// the approver sees it), the label it asked for, the module and version
-/// it would get, and the egress the module child would have.
+/// it would get, the egress the module child would have, and the rest of
+/// what approving it grants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Approval {
     pub cell: u32,
@@ -288,6 +289,26 @@ pub struct Approval {
     pub module: Vec<u8>,
     pub version: Vec<u8>,
     pub egress: Egress,
+    /// `None` only from a kernel of the version before, which does not
+    /// say it.
+    pub grants: Option<Box<Grants>>,
+}
+
+/// What an [`Approval`] grants besides (design D1 of
+/// `show-whole-approvals`): the figures are those that will be charged,
+/// not those asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grants {
+    pub digest: [u8; 64],
+    /// The module was loaded without a signature.
+    pub unsigned: bool,
+    /// The child's, its delegated slice among them.
+    pub limits: Limits,
+    /// For a file-only module, which makes no child: the module into
+    /// whose children its files go (empty: into the requester).
+    pub files: Option<Vec<u8>>,
+    /// The module policy the child gets.
+    pub delegate: Option<Box<Modules>>,
 }
 
 impl Approval {
@@ -306,15 +327,40 @@ impl Approval {
             .bytes(&self.module)
             .bytes(&self.version)
             .egress(&self.egress);
+        let Some(g) = &self.grants else { return };
+        w.0.extend_from_slice(&g.digest);
+        w.u8(g.unsigned as u8).limits(&g.limits);
+        w.u8(g.files.is_some() as u8);
+        if let Some(into) = &g.files {
+            w.bytes(into);
+        }
+        w.u8(g.delegate.is_some() as u8);
+        if let Some(m) = &g.delegate {
+            w.modules(m);
+        }
     }
 
-    pub(crate) fn read(r: &mut Reader<'_>) -> Result<Self, Error> {
+    /// The fields in `r`, of the `current` version or the one before.
+    pub(crate) fn read(r: &mut Reader<'_>, current: bool) -> Result<Self, Error> {
         Ok(Approval {
             cell: r.u32()?,
             label: r.bytes()?,
             module: r.bytes()?,
             version: r.bytes()?,
             egress: r.egress()?,
+            grants: match current {
+                true => Some(Box::new(Grants {
+                    digest: r.take(64)?.try_into().expect("64 bytes"),
+                    unsigned: r.flag()?,
+                    limits: r.limits()?,
+                    files: r.flag()?.then(|| r.bytes()).transpose()?,
+                    delegate: match r.flag()? {
+                        true => Some(Box::new(r.modules()?)),
+                        false => None,
+                    },
+                })),
+                false => None,
+            },
         })
     }
 
@@ -326,7 +372,7 @@ impl Approval {
             return Err(Error::UnknownKind);
         }
         let mut r = Reader(payload);
-        let a = Approval::read(&mut r)?;
+        let a = Approval::read(&mut r, true)?;
         r.end()?;
         Ok((id, a))
     }
@@ -345,6 +391,23 @@ impl CellRequest {
             | CellRequest::Promote { .. } => kernel::NARROW,
             CellRequest::Add(_) | CellRequest::Lockfile(_) => kernel::MODULES,
             CellRequest::Approvals | CellRequest::Answer { .. } => kernel::SPAWN,
+        }
+    }
+
+    /// Its name, in the record of its refusal.
+    pub fn name(&self) -> &'static str {
+        match self {
+            CellRequest::Spawn(_) => "spawn",
+            CellRequest::Channel { .. } => "channel",
+            CellRequest::Derive { .. } => "derive",
+            CellRequest::Revoke { .. } => "revoke",
+            CellRequest::Narrow { .. } => "narrow",
+            CellRequest::Reparent { .. } => "reparent",
+            CellRequest::Promote { .. } => "promote",
+            CellRequest::Add(_) => "add",
+            CellRequest::Approvals => "approvals",
+            CellRequest::Answer { .. } => "answer",
+            CellRequest::Lockfile(_) => "lockfile",
         }
     }
 

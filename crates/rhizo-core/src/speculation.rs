@@ -1,5 +1,5 @@
-//! What a CPU offers against speculative leaks from cells, and what it
-//! lacks (change `contain-speculation`, designs D1 and D2). Plain values in
+//! What a CPU offers against speculative leaks from cells, and what it does
+//! not show (change `contain-speculation`, designs D1 and D2). Plain values in
 //! and out: the kernel reads the registers and writes the answer.
 
 use core::fmt;
@@ -12,11 +12,22 @@ pub const STIBP: u64 = 1 << 1;
 /// `IA32_SPEC_CTRL`: nor targets a cell's branch history picks.
 pub const BHI_DIS_S: u64 = 1 << 10;
 
+/// How the kernel's line about [`Missing`] protections starts; their names
+/// follow, separated by commas, up to a semicolon or the line's end.
+/// `rhizo up` looks for it.
+pub const REPORT: &str = "rhizo: speculation: not visible to this kernel: ";
+/// The name of [`Missing::clearing`].
+pub const CLEARING: &str = "a clearing of the buffers this CPU leaks";
+
 /// What an x86_64 CPU says of itself. A leaf it does not have reads 0.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct X86 {
     /// AMD or Hygon.
     pub amd: bool,
+    /// `CPUID.1:EAX`: family, model and stepping.
+    pub signature: u32,
+    /// `CPUID.7.0:EBX`.
+    pub leaf7_ebx: u32,
     /// `CPUID.7.0:EDX`.
     pub leaf7_edx: u32,
     /// `CPUID.7.2:EDX`.
@@ -25,6 +36,8 @@ pub struct X86 {
     pub ext8_ebx: u32,
     /// `CPUID.8000_0021:EAX`.
     pub ext21_eax: u32,
+    /// `CPUID.8000_0021:ECX`.
+    pub ext21_ecx: u32,
     /// `IA32_ARCH_CAPABILITIES`, which exists if `leaf7_edx` has
     /// [`X86::HAS_CAPABILITIES`].
     pub capabilities: u64,
@@ -34,10 +47,79 @@ impl X86 {
     /// The bit of `leaf7_edx` that says `IA32_ARCH_CAPABILITIES` exists.
     pub const HAS_CAPABILITIES: u32 = 1 << 29;
 
+    /// Family and model, as both vendors have them decoded.
+    fn family_model(self) -> (u32, u32) {
+        let field = |shift: u32, mask: u32| self.signature >> shift & mask;
+        let (base, low) = (field(8, 0xf), field(4, 0xf));
+        let family = if base == 0xf {
+            base + field(20, 0xff)
+        } else {
+            base
+        };
+        let model = if matches!(base, 6 | 0xf) {
+            field(16, 0xf) << 4 | low
+        } else {
+            low
+        };
+        (family, model)
+    }
+
+    fn capable(self, bit: u32) -> bool {
+        self.capabilities & (1 << bit) != 0
+    }
+
+    /// Whether what the kernel or another cell left in this CPU's internal
+    /// buffers can leak to a cell (design D5). A CPU that may be affected
+    /// and does not say otherwise is.
+    ///
+    /// Intel's MMIO stale data does not count: where neither MDS nor TAA is
+    /// there, only software that reaches device memory reads it, and no
+    /// cell does. A cell given a device ends that: count it here then.
+    pub fn leaks_buffers(self) -> bool {
+        if self.amd {
+            // Transient scheduler attacks, by AMD's guidance, revision 3.0.
+            let no = |bits: u32| self.ext21_ecx & bits == bits;
+            let (sq_no, l1_no, fill_no) = (1 << 1, 1 << 2, 1 << 7);
+            return match self.family_model() {
+                (0x19, _) => !no(sq_no | l1_no),
+                (0x1a, 0x00..=0x4f | 0x60..=0x7f) => !no(sq_no | l1_no | fill_no),
+                _ => false,
+            };
+        }
+        self.samples() || self.leaks_registers()
+    }
+
+    /// Intel's data sampling: MDS (`MDS_NO`), or TAA (`TAA_NO`) with TSX.
+    fn samples(self) -> bool {
+        !self.capable(5) || (self.leaf7_ebx & (1 << 11) != 0 && !self.capable(8))
+    }
+
+    /// Intel's register file data sampling: `RFDS_CLEAR` says so; without
+    /// it, the models of Intel's table, as a CPU that is not affected need
+    /// not set `RFDS_NO`.
+    fn leaks_registers(self) -> bool {
+        let affected = matches!(
+            self.family_model(),
+            (
+                6,
+                0x5c | 0x5f | 0x7a | 0x86 | 0x96 | 0x97 | 0x9a | 0x9c | 0xb7 | 0xba | 0xbe | 0xbf
+            )
+        );
+        self.capable(28) || (affected && !self.capable(27))
+    }
+
+    /// Whether the CPU shows that `VERW` clears the buffers it leaks.
+    pub fn shows_clearing(self) -> bool {
+        if self.amd {
+            return self.ext21_eax & (1 << 5) != 0; // VERW_CLEAR
+        }
+        (!self.samples() || self.leaf7_edx & (1 << 10) != 0) // MD_CLEAR
+            && (!self.leaks_registers() || self.capable(28)) // RFDS_CLEAR
+    }
+
     /// What to turn on, once, on this CPU.
     pub fn plan(self) -> Plan {
-        let capable = |bit: u32| self.capabilities & (1 << bit) != 0;
-        let ibrs = !self.amd && capable(1);
+        let ibrs = !self.amd && self.capable(1);
         let auto_ibrs = self.amd && self.ext21_eax & (1 << 8) != 0;
         let bhi_dis_s = self.leaf7_2_edx & (1 << 4) != 0;
         let (stibp, ibpb) = if self.amd {
@@ -54,8 +136,9 @@ impl X86 {
             auto_ibrs,
             missing: Missing {
                 separation: !ibrs && !auto_ibrs,
-                history: !self.amd && !bhi_dis_s && !capable(20), // BHI_NO
+                history: !self.amd && !bhi_dis_s && !self.capable(20), // BHI_NO
                 barrier: ibpb == 0,
+                clearing: self.leaks_buffers() && !self.shows_clearing(),
             },
         }
     }
@@ -68,11 +151,12 @@ pub struct Plan {
     pub spec_ctrl: u64,
     /// Whether to set `EFER.AIBRSE`.
     pub auto_ibrs: bool,
-    /// What it lacks.
+    /// What it does not show.
     pub missing: Missing,
 }
 
-/// The protections a CPU lacks.
+/// The protections a CPU does not show: it may lack them, or a hypervisor
+/// hides them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Missing {
     /// Nothing written once keeps the kernel's predictions apart from
@@ -82,10 +166,13 @@ pub struct Missing {
     pub history: bool,
     /// The predictors cannot be flushed.
     pub barrier: bool,
+    /// The CPU leaks its internal buffers and nothing says that they can be
+    /// cleared.
+    pub clearing: bool,
 }
 
 impl Missing {
-    /// What an AArch64 CPU lacks, or does not disclose. `csv2` is
+    /// What an AArch64 CPU does not show. `csv2` is
     /// `ID_AA64PFR0_EL1.CSV2`: from 1 on, branch targets are kept apart by
     /// context, from 3 on (FEAT_CSV2_3) branch history too. `ecbhb` is
     /// `ID_AA64MMFR1_EL1.ECBHB`: from 1 on, history from before an
@@ -122,6 +209,7 @@ impl fmt::Display for Missing {
             (self.separation, "separate kernel predictions"),
             (self.history, "separate branch history"),
             (self.barrier, "a predictor barrier"),
+            (self.clearing, CLEARING),
         ];
         let mut comma = "";
         for (_, name) in names.into_iter().filter(|(missing, _)| *missing) {
@@ -140,7 +228,11 @@ mod tests {
         separation: false,
         history: false,
         barrier: false,
+        clearing: false,
     };
+
+    /// `IA32_ARCH_CAPABILITIES.MDS_NO`.
+    const MDS_NO: u64 = 1 << 5;
 
     /// Intel's SPEC_CTRL (26), STIBP (27) and ARCH_CAPABILITIES (29) bits.
     const INTEL: u32 = 1 << 26 | 1 << 27 | X86::HAS_CAPABILITIES;
@@ -151,7 +243,7 @@ mod tests {
         let plan = X86 {
             leaf7_edx: INTEL,
             leaf7_2_edx: 1 << 4,
-            capabilities: 1 << 1,
+            capabilities: 1 << 1 | MDS_NO,
             ..X86::default()
         }
         .plan();
@@ -165,7 +257,7 @@ mod tests {
     fn intel_with_enhanced_ibrs_only_lacks_history() {
         let cpu = X86 {
             leaf7_edx: INTEL,
-            capabilities: 1 << 1,
+            capabilities: 1 << 1 | MDS_NO,
             ..X86::default()
         };
         assert_eq!(cpu.plan().spec_ctrl, IBRS);
@@ -175,7 +267,7 @@ mod tests {
         };
         assert_eq!(cpu.plan().missing, history);
         let immune = X86 {
-            capabilities: 1 << 1 | 1 << 20,
+            capabilities: 1 << 1 | MDS_NO | 1 << 20,
             ..cpu
         };
         assert_eq!(immune.plan().missing, NONE);
@@ -246,16 +338,126 @@ mod tests {
         assert!(nothing.separation && nothing.history);
     }
 
+    /// The CPUs of the CI runners, by what they show: (signature,
+    /// `CPUID.7.0:EDX`, capabilities) on Intel.
+    #[test]
+    fn the_runners_intel_cpus_leak_no_buffers() {
+        for (name, signature, leaf7_edx, capabilities) in [
+            ("8370C", 0x606a6, 0x2000_0010, 0x400_016d),
+            ("8573C", 0xc06f2, 0x2000_0010, 0xc00_006d),
+            ("6973P-C", 0xa06d1, 0x23c1_4010, 0xc00_e16d),
+            ("6975P-C", 0xa06d1, 0xbfc0_4400, 0x4000_0000_0d08_e06b),
+        ] {
+            let cpu = X86 {
+                signature,
+                leaf7_edx,
+                capabilities,
+                ..X86::default()
+            };
+            assert!(!cpu.leaks_buffers(), "{name}");
+            assert!(!cpu.plan().missing.clearing, "{name}");
+        }
+    }
+
+    /// EPYC 7763, 9V74 and 9V45: affected, and nothing shown.
+    #[test]
+    fn the_runners_amd_cpus_leak_and_hide_the_clearing() {
+        for signature in [0xa0_0f11, 0xa1_0f11, 0xb0_0f21] {
+            let hidden = X86 {
+                amd: true,
+                signature,
+                ..X86::default()
+            };
+            assert!(hidden.leaks_buffers(), "{signature:#x}");
+            assert!(hidden.plan().missing.clearing, "{signature:#x}");
+            let shown = X86 {
+                ext21_eax: 1 << 5,
+                ..hidden
+            };
+            assert!(shown.leaks_buffers() && shown.shows_clearing());
+            assert!(!shown.plan().missing.clearing, "{signature:#x}");
+        }
+    }
+
+    #[test]
+    fn amd_says_which_cpus_are_not_affected() {
+        let leaks = |signature, ext21_ecx| {
+            X86 {
+                amd: true,
+                signature,
+                ext21_ecx,
+                ..X86::default()
+            }
+            .leaks_buffers()
+        };
+        // Only family 1Ah is open to TSA-FILL.
+        let (sq_l1, all) = (1 << 1 | 1 << 2, 1 << 1 | 1 << 2 | 1 << 7);
+        assert!(!leaks(0xa0_0f11, sq_l1) && leaks(0xa0_0f11, 1 << 2));
+        assert!(leaks(0xb0_0f21, sq_l1) && !leaks(0xb0_0f21, all));
+        // Family 1Ah, model 50h, and family 17h.
+        assert!(!leaks(0xb5_0f00, 0) && !leaks(0x83_0f10, 0));
+    }
+
+    #[test]
+    fn intel_data_sampling_needs_its_clearing_shown() {
+        // Skylake: no MDS_NO.
+        let old = X86 {
+            signature: 0x50654,
+            ..X86::default()
+        };
+        assert!(old.leaks_buffers() && !old.shows_clearing());
+        let updated = X86 {
+            leaf7_edx: 1 << 10,
+            ..old
+        };
+        assert!(updated.leaks_buffers() && updated.shows_clearing());
+        // Cascade Lake: TAA, if it has TSX.
+        let taa = X86 {
+            leaf7_ebx: 1 << 11,
+            capabilities: MDS_NO,
+            ..old
+        };
+        assert!(taa.leaks_buffers() && !taa.shows_clearing());
+        for no in [
+            X86 {
+                leaf7_ebx: 0,
+                ..taa
+            },
+            X86 {
+                capabilities: MDS_NO | 1 << 8,
+                ..taa
+            },
+        ] {
+            assert!(!no.leaks_buffers());
+        }
+    }
+
+    /// Alder Lake (06_97H).
+    #[test]
+    fn intel_register_sampling_has_a_clearing_of_its_own() {
+        let cpu = |bit: u64| X86 {
+            signature: 0x90672,
+            leaf7_edx: 1 << 10,
+            capabilities: MDS_NO | bit,
+            ..X86::default()
+        };
+        assert!(cpu(0).leaks_buffers() && !cpu(0).shows_clearing());
+        assert!(cpu(1 << 28).leaks_buffers() && cpu(1 << 28).shows_clearing());
+        assert!(!cpu(1 << 27).leaks_buffers());
+    }
+
     #[test]
     fn names_are_listed() {
         let all = Missing {
             separation: true,
             history: true,
             barrier: true,
+            clearing: true,
         };
         assert_eq!(
             all.to_string(),
-            "separate kernel predictions, separate branch history, a predictor barrier"
+            "separate kernel predictions, separate branch history, a predictor barrier, \
+             a clearing of the buffers this CPU leaks"
         );
         assert_eq!(NONE.to_string(), "");
         assert!(all.remedy().contains("a VM each"));

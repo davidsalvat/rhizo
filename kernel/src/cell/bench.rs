@@ -11,6 +11,7 @@ mod multi_core;
 #[cfg(feature = "profile")]
 mod profile;
 mod views;
+mod volumes;
 mod workloads;
 
 use accel::*;
@@ -21,6 +22,7 @@ use multi_core::*;
 #[cfg(feature = "profile")]
 use profile::*;
 use views::*;
+use volumes::*;
 use workloads::*;
 
 /// `bench-cell`: spawns and runs the hello cell repeatedly and prints the
@@ -165,6 +167,9 @@ fn bench_ns(ticks: u64) -> Option<u64> {
     }
 }
 
+/// Blocks [`crate::balloon::report_work`] takes out and gives back.
+const REPORT_WORK_BLOCKS: usize = 8;
+
 /// The benchmarks of one CPU, each printed as a `rhizo-…` line.
 fn benchmarks(console: &mut impl Console) {
     use core::fmt::Write;
@@ -216,8 +221,9 @@ fn benchmarks(console: &mut impl Console) {
     // run's time limit.
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
-        "rhizo-shares switch_ns={}",
-        switch_domains_ns()
+        "rhizo-shares switch_ns={} same_pointer_ns={}",
+        switch_domains_ns(),
+        switch_same_pointer_ns()
     );
     let (cold, warm) = workload();
     let _ = writeln!(
@@ -274,6 +280,17 @@ fn benchmarks(console: &mut impl Console) {
         "rhizo-crowd fork_ns={fork} kill_ns={kill} suspend_ns={suspend} resume_ns={resume} \
          end_ns={end} move_ns={moved}"
     );
+    // The work of one report of a set number of blocks, without the
+    // device (task 3.2 of `park-idle-cells`): with the instruction counts,
+    // before the runtimes.
+    let start = bench_clock();
+    if crate::balloon::report_work(REPORT_WORK_BLOCKS) {
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-report work_ns={}",
+            bench_ns(bench_clock() - start).unwrap_or(0)
+        );
+    }
     // Shared file views (task 3.5 of `add-cell-hierarchy`): before the
     // runtimes, for the AArch64 runner.
     let [grant, read, own, end] = views();
@@ -288,6 +305,15 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-child spawn_ns={child}"
     );
+    // Volumes (task 3.4b of `add-volumes`): before the runtimes, for the
+    // AArch64 runner.
+    let _ = match volumes() {
+        Some([poll, revoke]) => writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-volume poll_ns={poll} revoke_copies_ns={revoke}"
+        ),
+        None => writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-volume no disk"),
+    };
     // Before the figures below on purpose: the interpreter churns through
     // memory, and the figures after it must not depend on that (design D2
     // of `reuse-freed-frames`).
@@ -448,11 +474,43 @@ fn benchmarks(console: &mut impl Console) {
     }
     // The longest stretch a CPU spent reporting free blocks, from the idle
     // loop and on the running path (task 2.7 of `park-idle-cells`).
+    // And the blocks reported, those of them reported before included
+    // (design D2 of `report-what-stays-free`).
     let (look, due) = crate::balloon::longest_ns();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
-        "rhizo-balloon longest_idle_look_ns={look} longest_running_report_ns={due}"
+        "rhizo-balloon longest_idle_look_ns={look} longest_running_report_ns={due} \
+         reported_blocks={} again_blocks={}",
+        crate::balloon::reported(),
+        crate::balloon::again()
     );
+    // Memory a busy VM keeps backed after a burst (design D3 of
+    // `report-what-stays-free`), in the first pass only, last but one: the
+    // host reads the VMM's memory at its two marks.
+    if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME
+        && busy_backed(&mut rhizo_hal::ConsoleWriter(console)).is_some()
+    {
+        let _ = writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-busy marked");
+    }
+    // Memory given back to the host (task 3.2 of `park-idle-cells`), in
+    // the first pass only, and last: after its full report, a later
+    // benchmark would make the host back its memory again in its timings.
+    if CLOCK.load(Ordering::Relaxed) == CLOCK_TIME
+        && let Some(r) = returned(&mut rhizo_hal::ConsoleWriter(console))
+    {
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-returned touched_bytes={} held_bytes={} heap_bytes={} reported_bytes={} \
+             broken_bytes={} unreported_bytes={} other_bytes={}",
+            r.touched,
+            r.held,
+            r.heap,
+            r.reported,
+            r.broken,
+            r.unreported,
+            r.other()
+        );
+    }
 }
 
 /// Rounds of a repeated measure (design D4 of `add-cell-files`).

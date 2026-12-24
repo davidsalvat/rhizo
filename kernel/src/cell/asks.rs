@@ -46,6 +46,44 @@ pub(super) static ASKED: AtomicBool = AtomicBool::new(false);
 /// cells and the host: cells on other CPUs may ask as fast as it answers.
 pub(super) const SERVED_MAX: usize = rhizo_cap::limits::QUEUE_MESSAGES_MAX as usize;
 
+/// Longest the boot CPU goes on taking requests: half a slice. One
+/// request can take as long as its cell takes to leave a system call on
+/// another CPU, so their number alone bounds no time (change
+/// `bound-request-looks`).
+const SERVE_NS: u64 = rhizo_sched::SLICE_NS / 2;
+
+/// What the last look at requests did, for in-kernel tests.
+#[cfg(feature = "ktest")]
+pub struct Look {
+    /// The cells whose requests were answered, in order.
+    cells: [u32; SERVED_MAX],
+    served: usize,
+    /// How many of them were done past the look's time.
+    pub late: usize,
+}
+
+#[cfg(feature = "ktest")]
+impl Look {
+    const NONE: Self = Self {
+        cells: [0; SERVED_MAX],
+        served: 0,
+        late: 0,
+    };
+
+    pub fn cells(&self) -> &[u32] {
+        &self.cells[..self.served]
+    }
+}
+
+#[cfg(feature = "ktest")]
+static LAST: crate::sync::Global<Look> = crate::sync::Global::new(Look::NONE);
+
+/// The last look at requests, if there was one since the last call.
+#[cfg(feature = "ktest")]
+pub fn last_look() -> Look {
+    LAST.with(|l| core::mem::replace(l, Look::NONE))
+}
+
 /// A call left a request: the boot CPU is told, and woken if another CPU
 /// made the call (it may be waiting for nothing else).
 #[cold]
@@ -110,6 +148,46 @@ pub(super) fn egress(e: &rhizo_control::Egress) -> Result<rhizo_cap::Egress, u16
             rhizo_cap::Egress::rules(&rules.ok_or(EINVAL)?).map_err(cap_errno)?
         }
     })
+}
+
+pub fn wire_limits(l: rhizo_cap::Limits) -> rhizo_control::Limits {
+    rhizo_control::Limits {
+        memory: l.memory,
+        cpu_ns: l.cpu_ns,
+        sockets: l.sockets,
+        cells: l.cells,
+    }
+}
+
+/// A module policy on the wire, `None` for the empty one (version 5).
+pub fn wire_modules(p: &rhizo_cap::modules::Policy) -> Option<Box<rhizo_control::cell::Modules>> {
+    use rhizo_control::cell::{Allow, allow};
+    if p.is_empty() {
+        return None;
+    }
+    let b = p.budget();
+    let bit = |on: bool, bit: u8| if on { bit } else { 0 };
+    Some(Box::new(rhizo_control::cell::Modules {
+        children: b.children,
+        memory: b.memory,
+        cpu_ns: b.cpu_ns,
+        sockets: b.sockets,
+        host: p.approver() == rhizo_cap::modules::Approver::Host,
+        entries: p
+            .entries()
+            .iter()
+            .map(|e| Allow {
+                module: e.module.as_bytes().to_vec(),
+                version: e.version.as_bytes().to_vec(),
+                memory: e.caps.memory,
+                cpu_ns: e.caps.cpu_ns,
+                sockets: e.caps.sockets,
+                flags: bit(e.ask, allow::ASK)
+                    | bit(e.egress_granted, allow::EGRESS_GRANTED)
+                    | bit(e.unsigned, allow::UNSIGNED),
+            })
+            .collect(),
+    }))
 }
 
 /// The wire's egress policy from the tree's.
@@ -230,11 +308,16 @@ impl Host {
     /// Takes and answers the requests waiting on cells' kernel endpoints,
     /// one of each asker in turn: each answered with `done` or with the
     /// error number that refused it, and the endpoints it gives. Past
-    /// [`SERVED_MAX`] the rest wait for the next look.
+    /// [`SERVED_MAX`] or [`SERVE_NS`] the rest wait for the next look, which
+    /// goes on with the next asker's.
     #[cold]
     #[inline(never)]
     pub(super) fn serve_requests(&mut self) {
         ASKED.store(false, Ordering::Release);
+        // Ends found in the middle of another change of the tree come first
+        // (`Host::gather`), here and before each request: a cell that knows
+        // of an end asks with the budget it gave back.
+        self.settle();
         // Notices between cells raise `ASKED` too (hook H1 of `add-signals`,
         // design D10): the host's loop tests one flag for both.
         if signals::NOTICES.load(Ordering::Relaxed) {
@@ -249,7 +332,21 @@ impl Host {
             asked
         };
         let mut served = 0;
-        while let Some(asked) = self.with_handles(|net, _, _| take(net)) {
+        let until = now_ns() + SERVE_NS;
+        #[cfg(feature = "ktest")]
+        LAST.with(|l| *l = Look::NONE);
+        // After each request: whether the look ends with it.
+        let ends = |served: usize| {
+            let late = now_ns() >= until;
+            #[cfg(feature = "ktest")]
+            LAST.with(|l| l.late += usize::from(late));
+            late || served == SERVED_MAX
+        };
+        let mut full = false;
+        while !full && let Some(asked) = self.with_handles(|net, _, _| take(net)) {
+            self.settle();
+            #[cfg(feature = "ktest")]
+            LAST.with(|l| (l.cells[served], l.served) = (asked.cell, served + 1));
             served += 1;
             let (id, reply, give) = match CellRequest::decode(&asked.bytes) {
                 Err((id, rhizo_control::Error::UnknownKind)) => (id, Err(EOPNOTSUPP), Vec::new()),
@@ -260,12 +357,21 @@ impl Host {
                         self.with_handles(|net, _, _| {
                             asked.handles.iter().for_each(|&h| net.release(h));
                         });
-                        if served == SERVED_MAX {
-                            break;
-                        }
+                        full = ends(served);
                         continue;
                     }
-                    Err(e) => (id, Err(e), Vec::new()),
+                    Err(e) => {
+                        // An add its policy refuses has its own record, which
+                        // names the module.
+                        let told = matches!(request, CellRequest::Add(_))
+                            && asked.rights & request.right() != 0;
+                        if e == EACCES && !told {
+                            let detail = alloc::format!("{} refused: EACCES", request.name());
+                            let kind = crate::audit::Kind::Tree;
+                            crate::audit::caused(kind, asked.cell, 0, detail.as_bytes());
+                        }
+                        (id, Err(e), Vec::new())
+                    }
                 },
             };
             let frame = match reply {
@@ -278,11 +384,9 @@ impl Host {
                 // A cell that reads no answers loses those past its queue.
                 let _ = net.answer(asked.cell, &frame, &give);
             });
-            if served == SERVED_MAX {
-                break;
-            }
+            full = ends(served);
         }
-        if served == SERVED_MAX {
+        if full {
             ASKED.store(true, Ordering::Release);
         }
         if turns {
@@ -409,14 +513,10 @@ impl Host {
                 let Some(Ok(Kept::Grant(g))) = entry else {
                     return Err(ENOENT);
                 };
-                // The entry outlives its grant, whose number another
-                // cell's grant may have taken since.
                 let held = self.with_handles(|_, _, grants| {
-                    grants.get(g).is_some_and(|x| {
-                        matches!(x.object(), Object::Cell(_))
-                            && x.holder() == asked.cell
-                            && *x.label() == l
-                    })
+                    grants
+                        .entry(asked.cell, l.as_bytes(), g)
+                        .is_some_and(|x| matches!(x.object(), Object::Cell(_)))
                 });
                 if held { Ok(g) } else { Err(EACCES) }
             }

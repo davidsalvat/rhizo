@@ -40,14 +40,16 @@
 
 use super::asks::*;
 use super::*;
+use crate::audit::{Recorder, caused};
 use alloc::string::String;
+use core::fmt::Write as _;
 use rhizo_cap::HOST;
 use rhizo_cap::modules::{Approver, Budget, Caps, Entry, Policy, version_prefix};
 use rhizo_cap::{Egress, Error as CapError, Label, Limits, Rights, Spec};
 use rhizo_control::ModuleRequest;
 use rhizo_control::audit::Kind;
 use rhizo_control::cell::{
-    Add, Approval, CellReply, LOCKFILE_MAX, Modules, allow, kernel, lockfiles_taken,
+    Add, Approval, CellReply, Grants, LOCKFILE_MAX, Modules, allow, kernel, lockfiles_taken,
 };
 use rhizo_fs::{Kept, Place};
 use rhizo_snapshot::FormatError;
@@ -274,7 +276,7 @@ impl Host {
         for cell in into {
             let mounted = self.with_live(cell, |l| {
                 for dir in [&b"/opt"[..], b"/opt/modules"] {
-                    match l.fs.mkdir(None, dir) {
+                    match l.fs.unasked(|t| t.mkdir(None, dir)) {
                         Ok(()) | Err(rhizo_fs::Error::Exists) => {}
                         Err(e) => return Err(e),
                     }
@@ -374,8 +376,8 @@ impl Host {
     /// module uses it (0: one does, or files only), and its children
     /// alive; `None` if the table holds no such module.
     #[cfg_attr(
-        not(feature = "control"),
-        allow(dead_code, reason = "used by the control kernel")
+        not(any(feature = "ktest", feature = "control")),
+        allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
     pub fn unload_module(&mut self, name: &[u8], version: &[u8]) -> Option<(u32, Vec<u32>)> {
         let at = self
@@ -488,6 +490,8 @@ impl Host {
         // requester's (design D3a), checked before anyone is asked.
         let (limits, delegated) = match &a.delegate {
             None => (limits, Policy::EMPTY),
+            // Files take no policy: they make no child (design D1).
+            Some(_) if m.files.is_some() => return Err(EINVAL.into()),
             Some(d) => {
                 let delegated = delegation(d)?;
                 let limits = with_slice(limits, delegated.budget());
@@ -516,20 +520,34 @@ impl Host {
         // grant (a root's always goes to the operator).
         let egress = m.egress != Egress::None;
         if shown.is_none() && (entry.ask || (egress && (root || !entry.egress_granted))) {
+            // The figures charged and the policy given (design D1 of
+            // `show-whole-approvals`); files take nothing of the budget.
+            let grants = Grants {
+                digest: m.digest,
+                unsigned: m.unsigned,
+                limits: match m.files {
+                    None => wire_limits(limits),
+                    Some(_) => wire_limits(Limits::ZERO),
+                },
+                files: (m.files.as_ref()).map(|f| {
+                    f.into
+                        .as_ref()
+                        .map_or(Vec::new(), |l| l.as_bytes().to_vec())
+                }),
+                delegate: wire_modules(&delegated),
+            };
             let approval = Approval {
                 cell: by,
                 label: a.label.clone(),
                 module: m.name.as_bytes().to_vec(),
                 version: m.version.as_bytes().to_vec(),
                 egress: wire_egress(&m.egress),
+                grants: Some(Box::new(grants)),
             };
             return Err(Refused::Ask(approval, m.load));
         }
         if let Some(files) = &m.files {
             // Files only: no child, nothing of the budget (design D1).
-            if a.delegate.is_some() {
-                return Err(EINVAL.into());
-            }
             let (name, files) = (
                 m.name.clone(),
                 Box::new(Files {
@@ -550,6 +568,9 @@ impl Host {
                 ..Spec::default()
             },
         );
+        if !ids_below(ASKED_IDS) {
+            return Err(ENOMEM.into());
+        }
         let mut child = self.template_copy(by, template)?;
         if let Err(e) = self.enter_child(&mut child, by, spec, false, true) {
             self.discard(&child);
@@ -640,7 +661,7 @@ impl Host {
         if let Some(socket) = socket {
             self.show(socket, &p)?;
         }
-        audit(Kind::Asked, &p, "waits");
+        audit(caused, Kind::Asked, &p, "waits");
         let x = self.approvals_mut();
         x.next = x.next.wrapping_add(1).max(1);
         x.pending.push(p);
@@ -723,7 +744,7 @@ impl Host {
             match self.show(k, &p) {
                 Ok(()) => self.approvals_mut().pending.push(p),
                 Err(e) => {
-                    audit(Kind::Refused, &p, "its approver's channel is full");
+                    audit(caused, Kind::Refused, &p, "its approver's channel is full");
                     reply(&p, Err(e));
                 }
             }
@@ -785,20 +806,23 @@ impl Host {
         Ok(rows)
     }
 
-    /// The operator answers approval request `id`; `false` if no such
-    /// request waits for the operator.
+    /// The operator answers approval request `id`: approves what it was
+    /// `shown`, the requester by kernel identifier, or denies it (`None`).
+    /// Whether it did: `false` if it was shown another than the one that
+    /// waits, which goes on waiting; `None` if no such request waits for
+    /// the operator.
     #[cfg_attr(
         not(any(feature = "ktest", feature = "control")),
         allow(dead_code, reason = "used by in-kernel tests and the control kernel")
     )]
-    pub fn answer_approval(&mut self, id: u32, approve: bool) -> bool {
-        match self.take_pending(|p| p.id == id && p.approver == HOST) {
-            Some(p) => {
-                self.decide(&p, approve);
-                true
-            }
-            None => false,
+    pub fn answer_approval(&mut self, id: u32, shown: Option<&Approval>) -> Option<bool> {
+        let p = self.take_pending(|p| p.id == id && p.approver == HOST)?;
+        if shown.is_some_and(|a| *a != p.approval) {
+            self.approvals_mut().pending.push(p);
+            return Some(false);
         }
+        self.decide(&p, shown.is_some());
+        Some(true)
     }
 
     /// How long adds wait for their approver, those waiting included.
@@ -843,19 +867,28 @@ impl Host {
                 }),
             false => Err(EACCES),
         };
+        // Only the operator's own answer is the host's: a cell and its
+        // parent can make adds wait, answer them and call them off without
+        // end.
+        let by = match p.approver {
+            HOST => crate::audit::record,
+            _ => caused,
+        };
         match (approve, made) {
-            (true, Ok(_)) => audit(Kind::Approved, p, "approved, made"),
+            (true, Ok(_)) => audit(by, Kind::Approved, p, "approved, made"),
             (true, Err(ESTALE)) => audit(
+                by,
                 Kind::Approved,
                 p,
                 "approved, refused: the module changed meanwhile",
             ),
             (true, Err(e)) => audit(
+                by,
                 Kind::Approved,
                 p,
                 &alloc::format!("approved, refused (errno {e})"),
             ),
-            (false, _) => audit(Kind::Refused, p, "denied"),
+            (false, _) => audit(by, Kind::Refused, p, "denied"),
         }
         reply(p, made);
     }
@@ -873,7 +906,7 @@ impl Host {
     pub(super) fn expire_approvals(&mut self, now: u64) {
         let wait = self.approvals.as_ref().map_or(u64::MAX, |x| x.wait_ns);
         while let Some(p) = self.take_pending(|p| p.asked.saturating_add(wait) <= now) {
-            audit(Kind::Refused, &p, "past its deadline");
+            audit(caused, Kind::Refused, &p, "past its deadline");
             reply(&p, Err(ETIMEDOUT));
         }
     }
@@ -912,7 +945,7 @@ impl Host {
             "module request {id}: a lockfile of {} bytes",
             lockfile.len()
         );
-        crate::audit::record(Kind::ModuleRequested, by, 0, detail.as_bytes());
+        caused(Kind::ModuleRequested, by, 0, detail.as_bytes());
         Ok(id)
     }
 
@@ -947,6 +980,7 @@ impl Host {
             self.take_pending(|p| p.cell == id && p.approver != HOST && p.approver != parent)
         {
             audit(
+                caused,
                 Kind::Refused,
                 &p,
                 "cancelled: its requester left its parent",
@@ -969,6 +1003,7 @@ impl Host {
         }
         while let Some(p) = self.take_pending(|p| p.cell == id || p.approver == id) {
             audit(
+                caused,
                 Kind::Refused,
                 &p,
                 "cancelled: its requester or approver left",
@@ -987,21 +1022,26 @@ impl Host {
 
 /// Audits what became of waiting add `p` (design D2: every answer, and
 /// who gave it).
-fn audit(kind: Kind, p: &Pending, what: &str) {
+fn audit(record: Recorder, kind: Kind, p: &Pending, what: &str) {
     let a = &p.approval;
     let by = match p.approver {
         HOST => "the operator",
         _ => "its parent",
     };
+    // Its first 16 bytes, as `module-loaded` names it.
+    let mut digest = String::new();
+    for b in a.grants.iter().flat_map(|g| &g.digest[..16]) {
+        let _ = write!(digest, "{b:02x}");
+    }
     let detail = alloc::format!(
-        "approval {} by {by} of {} {} as `{}`, egress {:?}: {what}",
+        "approval {} by {by} of {} {} as `{}`, digest {digest}, egress {:?}: {what}",
         p.id,
         String::from_utf8_lossy(&a.module),
         String::from_utf8_lossy(&a.version),
         String::from_utf8_lossy(&a.label),
         a.egress,
     );
-    crate::audit::record(kind, p.cell, 0, detail.as_bytes());
+    record(kind, p.cell, 0, detail.as_bytes());
 }
 
 /// Audits add `a` of cell `by`, refused with `EACCES`: past its policy's
@@ -1015,7 +1055,7 @@ fn refused(by: u32, a: &Add) {
         String::from_utf8_lossy(&a.version),
         String::from_utf8_lossy(&a.label),
     );
-    crate::audit::record(Kind::Tree, by, 0, detail.as_bytes());
+    caused(Kind::Tree, by, 0, detail.as_bytes());
 }
 
 /// The policy delegation `d` gives, or `EINVAL` for labels that are no
@@ -1081,7 +1121,7 @@ fn delegated_to(by: u32, a: &Add, d: &Modules) {
             detail.push_str(&String::from_utf8_lossy(&e.version));
         }
     }
-    crate::audit::record(Kind::Delegated, by, 0, detail.as_bytes());
+    caused(Kind::Delegated, by, 0, detail.as_bytes());
 }
 
 /// Sends waiting add `p` its answer.
