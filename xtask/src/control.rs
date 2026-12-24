@@ -3703,6 +3703,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                         prefix: 33,
                         lo: 9,
                         hi: 9,
+                        opens: false,
                     }]),
                     ..Placement::root()
                 },
@@ -4281,21 +4282,52 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             &format!("an `egress-denied` line with `{denied}`"),
         )?;
         // `--egress model` naming another endpoint, as `rhizo chat --llm`
-        // does, carves exactly that one out, audited.
+        // does, opens exactly that one, for that cell: the floor stays
+        // shut for another allowed everywhere while it runs, and unchanged.
         let llm = format!("http://{bind}:{service_port}");
         let out = ok(&[
             "run", "reach", "--egress", "model", "--llm", &llm, "--", &service, &endpoint,
         ])?;
         must(
             out.contains("CD\n"),
-            "`--egress model --llm` carves its endpoint out of the floor, and allows only it",
+            "`--egress model --llm` opens its endpoint in the floor, and allows only it",
             "`CD` (connected, then denied by its policy)",
         )?;
+        let out = ok(&[
+            "run",
+            "idle",
+            "--detach",
+            "--egress",
+            "full,model",
+            "--llm",
+            &llm,
+        ])?;
+        let holder = started(out);
+        let opens = format!("tcp:{host}/32:{service_port} (opens the deny floor)");
+        must(
+            ok(&["ps", "--tree"])?.contains(&opens),
+            "`rhizo ps --tree` shows what a cell opens of the floor",
+            &format!("a row with `{opens}`"),
+        )?;
+        let out = ok(&[
+            "run", "reach", "--egress", "full", "--", &service, &endpoint,
+        ])?;
+        must(
+            out.contains("DC\n"),
+            "another cell's opening opens nothing for a cell with egress `full`",
+            "`DC` (denied by the floor, then connected)",
+        )?;
+        ok(&["kill", &holder])?;
+        let full = started(ok(&["run", "idle", "--detach", "--egress", "full"])?);
+        refused(&[
+            "run", "idle", "--parent", &full, "--egress", "model", "--llm", &llm,
+        ])?;
+        ok(&["kill", &full])?;
         let out = ok(&["audit", "tail", "--kind", "floor"])?;
         must(
-            out.contains(&format!("tcp:{host}/32:{service_port}-{service_port}")),
-            "`rhizo audit tail` shows the floor changed with the endpoint carved out",
-            "a `floor` line naming it",
+            !out.contains(&format!("tcp:{host}/32:{service_port}-{service_port}")),
+            "an endpoint opened for a cell leaves the VM's floor unchanged",
+            "no `floor` line naming it",
         )?;
         // The package proxy (design D5 of `add-cell-modules`): the floor
         // keeps it from every cell but a builder, whose egress is the
@@ -5050,8 +5082,7 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
             up()?;
             let template_path = path(&template_file);
             // A loaded file holds no authority (spec `snapshots`): the host
-            // gives it its egress, which carves the model endpoint out of
-            // the new VM's deny floor.
+            // gives it its egress, which opens the model endpoint for it.
             let model_egress = ["--egress", "model", "--llm", llm.as_str()];
             let mut words = vec!["load", &template_path, "--template"];
             words.extend(model_egress);

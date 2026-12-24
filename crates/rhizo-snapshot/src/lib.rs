@@ -1688,7 +1688,8 @@ impl Snapshot {
     /// egress, ceiling and module policy are `egress`, `ceiling` and
     /// `modules` (the host's choice for a root) and whose budget leaves
     /// `most` (spec `snapshots`, loaded snapshots hold no authority): its
-    /// egress, ceiling and module policy intersected with those, its
+    /// egress, ceiling and module policy intersected with those, opening
+    /// of the deny floor what `egress` does (the bytes never say it), its
     /// limits at most `most`, no CPU set; its label, CPU weight and cap and
     /// its policy for when its parent ends as written.
     pub fn placed(
@@ -1709,7 +1710,7 @@ impl Snapshot {
                 cells: l.cells.min(most.cells),
             },
             ceiling: Some(own.intersect(ceiling)?),
-            egress: spec.egress.intersect(egress)?,
+            egress: spec.egress.intersect(egress)?.opened_by(egress)?,
             modules: spec.modules.intersect(modules)?,
             cpus: 0,
             ..spec

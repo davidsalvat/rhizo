@@ -36,10 +36,12 @@ Commands:
                              loopback, link-local 169.254/16, 0/8 and
                              240/4 (behind NAT, a host does not know its
                              public address: add it with --deny):
-      --model <host:port>    The model endpoint, carved out of the floor
-                             (and what `--egress model` names); `rhizo chat`
-                             and `--egress model --llm` carve theirs too,
-                             for every cell whose policy allows it
+      --model <host:port>    The model endpoint, carved out of the floor:
+                             every cell whose policy allows it gets there,
+                             those with egress `full` too (and what
+                             `--egress model` names). `run --llm` is the
+                             narrow way: it opens the endpoint for that
+                             cell alone
       --deny <cidr>          More addresses in the floor (A.B.C.D/N)
       --allow <rule>         Carve an endpoint or a range out of the floor:
                              PROTO:CIDR:PORTS (tcp:192.168.1.5:5432,
@@ -73,7 +75,9 @@ Commands:
       --cpus <set>           An exclusive CPU set, roots only (2-3,5)
       --cpu-weight <n>       CPU weight among its siblings (1 to 10000)
       --cpu-max <cpus>       CPU cap of its subtree (1.5)
-      --llm <url>            The model endpoint `--egress model` names
+      --llm <url>            The model endpoint `--egress model` names,
+                             opened in the deny floor for this cell and
+                             those below it whose policy names it too
       --net-rate <rate>      Network budget through the card, bytes per
                              second each way (256K, 10M; none), shared
                              with its children that have none of their own

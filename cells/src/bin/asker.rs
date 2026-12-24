@@ -196,7 +196,7 @@ const PROMOTE: u8 = 0x26;
 const ADD: u8 = 0x27;
 const APPROVALS: u8 = 0x28;
 /// The control protocol's version, in every frame (`rhizo_control::VERSION`).
-const VERSION: u8 = 12;
+const VERSION: u8 = 13;
 const ANSWER: u8 = 0x29;
 const LOCKFILE: u8 = 0x2a;
 
