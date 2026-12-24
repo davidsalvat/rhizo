@@ -371,7 +371,7 @@ impl RunArgs {
 }
 
 fn cmd_run(args: &RunArgs) -> Result {
-    let kernel = build_kernel(args.profile, &[])?;
+    let kernel = build_kernel(args.profile, &["bench-cell"])?;
     if args.gdb {
         report::text("QEMU is waiting for gdb on localhost:1234");
     }
@@ -380,7 +380,14 @@ fn cmd_run(args: &RunArgs) -> Result {
     } else {
         test_timeout()?
     };
-    let run = vmm::run(args.vmm, &Guest::Rhizo(kernel), args.run_options(timeout))?;
+    let _ = timeout;
+    let options = RunOptions {
+        network: true,
+        echo: true,
+        memory_mib: 1024,
+        ..args.run_options(Duration::from_secs(600))
+    };
+    let run = vmm::run(args.vmm, &Guest::Rhizo(kernel), options)?;
     report_timing(args.vmm, &run);
     let mut cmd = format!("cargo xtask run --vmm {}", args.vmm.id());
     if args.profile == Profile::Release {

@@ -138,6 +138,8 @@ pub fn agent(
     run.transcript
         .extend_from_slice(host.output(id).unwrap_or_default());
     // The decision point: one cell per branch, from the frozen agent.
+    #[cfg(target_arch = "x86_64")]
+    let n = crate::arch::speculation::COUNT.load(Ordering::Relaxed);
     let t0 = Counter.cycles();
     if !host.freeze(id) {
         return Err("cannot freeze the agent".into());
@@ -166,6 +168,11 @@ pub fn agent(
         host.step();
     }
     run.fork_ns = ns(t0, Counter.cycles());
+    #[cfg(target_arch = "x86_64")]
+    FORK_BARRIERS.fetch_add(
+        crate::arch::speculation::COUNT.load(Ordering::Relaxed) - n,
+        Ordering::Relaxed,
+    );
     host.run_until(end, |h| branches.iter().all(|&c| h.finished(c).is_some()));
     for &child in &branches {
         match host.finished(child) {
@@ -181,3 +188,7 @@ pub fn agent(
     }
     Ok(run)
 }
+
+/// Measurement only: barriers in the timed forks of [`agent`].
+#[cfg(target_arch = "x86_64")]
+pub static FORK_BARRIERS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);

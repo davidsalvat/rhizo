@@ -265,47 +265,22 @@ fn benchmarks(console: &mut impl Console) {
         use crate::arch::speculation::{COUNT, PARTS, has_barrier};
         let mut c = rhizo_hal::ConsoleWriter(console);
         let _ = writeln!(c, "PROBE has_barrier={}", has_barrier());
-        // Starting a cell: with the barrier as the last cell ran it, and with
-        // none, in turns; barriers counted inside the timed spawn.
-        for round in 0..5 {
+        for round in 0..6 {
             for (parts, name) in [(0, "none"), (3, "both")] {
                 PARTS.store(parts, Ordering::Relaxed);
-                let (spawn, run, _) = hello_runs();
-                let inside = cells::INSIDE.swap(0, Ordering::Relaxed);
-                let _ = writeln!(
-                    c,
-                    "PROBE hello round={round} {name}: spawn={spawn} run={run} \
-                     barriers_in_spawn={inside}"
-                );
-            }
-        }
-        for round in 0..4 {
-            for (parts, name) in [(0, "none"), (3, "both")] {
-                PARTS.store(parts, Ordering::Relaxed);
-                let count = || COUNT.load(Ordering::Relaxed);
-                let n0 = count();
-                let warm = python().map_or(0, |p| p.1);
-                let n1 = count();
+                let n = COUNT.load(Ordering::Relaxed);
                 let agent = agent_figures();
-                let n2 = count();
-                let suspend = suspend_resume();
-                let n3 = count();
                 let _ = writeln!(
                     c,
-                    "PROBE work round={round} {name}: python_warm={warm} \
-                     python_barriers={} agent_fork={} agent_barriers={} suspend={} \
-                     suspend_p90={} suspend_barriers={}",
-                    n1 - n0,
-                    agent.map_or(0, |a| a[3]),
-                    n2 - n1,
-                    suspend[0],
-                    suspend[7],
-                    n3 - n2
+                    "PROBE agent round={round} {name}: {agent:?} barriers_in_fork={} barriers={}",
+                    super::agent::FORK_BARRIERS.swap(0, Ordering::Relaxed),
+                    COUNT.load(Ordering::Relaxed) - n
                 );
             }
         }
         PARTS.store(3, Ordering::Relaxed);
         let _ = writeln!(c, "PROBE end");
+        return;
     }
     let (cold, warm) = workload();
     let _ = writeln!(
