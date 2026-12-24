@@ -298,12 +298,18 @@ fn the_hosts_changes_to_copies_ask_for_memory() {
 
 /// Hostile (the same requirement): copies of a cell that holds a handle
 /// have tables of their own before they run. All of them fit, or the fork
-/// is refused and leaves nothing.
+/// is refused and leaves nothing. Copies of a cell without one share its
+/// tables and ask for none, whatever other cells hold.
 fn copies_with_handles_ask_for_their_tables() {
     let before = memory_balance();
     let mut host = Host::new();
     let source = with_many_names(&mut host);
     let target = spawn(&mut host, "namer", &[b"make"]);
+    let other = spawn(&mut host, "namer", &[b"make"]);
+    host.grant(Actor::Host, other, target, Rights::CONTROL, b"target")
+        .expect("another's handle");
+    let ids = with_spare(4 << 20, || host.fork(source, 100)).expect("they fit");
+    assert!(ids.into_iter().all(|id| host.kill(id)));
     host.grant(Actor::Host, source, target, Rights::CONTROL, b"target")
         .expect("a control handle");
     let (mut made, mut refused) = (0, 0);
