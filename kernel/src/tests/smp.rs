@@ -702,10 +702,11 @@ fn beside_a_hog(split_blocks: bool) {
 /// The most frames set aside that [`take_beside`] saw.
 static MOST_ASIDE: AtomicU64 = AtomicU64::new(0);
 
-/// Looks at what is set aside, and takes a frame as a cell without a limit
-/// does and room for a line of its output, and gives both back, until the
-/// step is 1; returns how often it was refused. Many looks for each frame: the CPU that makes the copies needs
-/// the frames' lock too, which goes to nobody in turn.
+/// Looks at what is set aside, takes a frame as a cell without a limit does
+/// and room for a line of its output, and gives both back, until the step is
+/// 1; returns how often it was refused. Many looks for each frame: the CPU
+/// that makes the copies needs the frames' lock too, which goes to nobody in
+/// turn.
 fn take_beside(_: u64) -> u64 {
     let mut refused = 0;
     while STEP.load(Ordering::SeqCst) == 0 {
