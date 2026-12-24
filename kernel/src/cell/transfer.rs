@@ -80,6 +80,8 @@ impl Host {
     /// Sends `bytes` to `port` at `ip` over TCP through the network card,
     /// and returns once the host has them all and closed its end (design
     /// D2 of `snapshots-on-disk`: how a snapshot file leaves the kernel).
+    /// An error says at most how many of them left: those the connection
+    /// took.
     #[cfg_attr(
         not(feature = "control"),
         allow(dead_code, reason = "used by the control kernel")
@@ -90,10 +92,10 @@ impl Host {
         port: u16,
         token: u64,
         bytes: &[u8],
-    ) -> Result<(), Transfer> {
+    ) -> Result<(), (Transfer, usize)> {
         let mut sent = 0;
         let mut shut = false;
-        self.stream(ip, port, &token.to_le_bytes(), |net, h| {
+        let result = self.stream(ip, port, &token.to_le_bytes(), |net, h| {
             if sent < bytes.len() {
                 return match net.send(h, &bytes[sent..], None) {
                     Ok(n) => {
@@ -116,7 +118,8 @@ impl Host {
                 Ok(_) | Err(rhizo_net::Error::Again) => Ok(Some(0)),
                 Err(e) => Err(Transfer::Net(e)),
             }
-        })
+        });
+        result.map_err(|e| (e, sent))
     }
 
     /// Receives `size` bytes from `port` at `ip` over TCP through the

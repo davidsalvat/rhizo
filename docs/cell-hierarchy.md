@@ -375,8 +375,10 @@ deadline.
   copies have no children.
 - A **snapshot loaded from a file** carries no authority. The host places
   it. Its egress is narrowed to its new parent's and its limits capped.
-  Its handles are dropped unless the host binds them by name
-  (`rhizo load file --bind tools=12`).
+  Its handles are dropped unless the host binds them by name and says
+  their rights (`rhizo load file --bind tools=12:message`). The cell gets
+  those the file also asks for, and `rhizo load` prints both. Without
+  rights it is `observe`; with none in common the load is refused.
 
 ## Commands
 
@@ -389,6 +391,7 @@ rhizo grant channel 3 7 --label tools
 rhizo grant view 3:/data 7:/mnt/data --snapshot
 rhizo revoke G
 rhizo scope 3 --socket ./agent3.sock   # a host socket limited to 3's subtree
+rhizo scope 3 --socket ./ci.sock --save # its clients may also save the cells
 rhizo kill 3 --tree
 rhizo run agent --egress model --cpus 2-3 # an exclusive CPU set
 rhizo audit tail --cell 7                # who granted what, what was denied
@@ -407,10 +410,13 @@ bytes go to or come from. The address in its request is not used: the
 kernel connects to `rhizo scope` only. A transfer without a descriptor is
 refused, and at most 4 run at once.
 
-Giving someone a scope's socket lets them take the memory of the cells in
-its subtree out, keys included: they can suspend a cell and save it to a
-file of their own. The audit log then has the cell and that it was saved
-through the scope, but not the file.
+A scope's client cannot save a cell or a template, only drive the cells and
+read what they print: the kernel refuses each save and audits it. With
+`--save` it can take the memory of the cells in the subtree out, keys
+included, to a file of its own. The audit log then has the kernel's record of
+the save: the cell, the size and CRC-32C of the bytes, and the scope, but not
+the file. The client gets no byte before that record is in the log. A save
+whose record cannot be kept is refused, whoever asks.
 
 A cell creates children (phase 4) through `/run/rhizo/kernel`, a channel
 to the kernel granted with rights (`spawn`, `channel`, `derive`,
