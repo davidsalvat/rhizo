@@ -438,6 +438,23 @@ impl Net {
         self.wire.as_ref().and_then(|w| w.addr)
     }
 
+    /// Whether the card still waits for an address: it asked for one, or
+    /// lost the one it had.
+    pub fn wire_waits(&self) -> bool {
+        self.wire.as_ref().is_some_and(|w| w.addr.is_none())
+    }
+
+    /// Loses the card's lease at the next poll, which asks for another
+    /// (in-kernel tests); `false` if its address is not from a lease.
+    pub fn lose_lease(&mut self) -> bool {
+        let Some(wire) = self.wire.as_mut() else {
+            return false;
+        };
+        let Some(h) = wire.dhcp else { return false };
+        wire.sockets.get_mut::<dhcpv4::Socket>(h).reset();
+        true
+    }
+
     /// Whether cells have sockets on the wire (the card should then be
     /// polled often, design D4).
     pub fn wire_busy(&self) -> bool {
