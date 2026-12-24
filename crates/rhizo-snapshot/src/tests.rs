@@ -281,23 +281,25 @@ fn rejects_bad_wx_records_and_ranges() {
         b.extend_from_slice(&good[rec0..]);
         sealed(b)
     };
-    let snap = Snapshot::from_bytes(with(&[(0x1000, 0x3000)]), Machine::Aarch64, crc32c).unwrap();
-    assert_eq!(snap.wx().ranges(), &[(0x1000, 0x3000)]);
+    let snap =
+        Snapshot::from_bytes(with(&[(0x1_1000, 0x1_3000)]), Machine::Aarch64, crc32c).unwrap();
+    assert_eq!(snap.wx().ranges(), &[(0x1_1000, 0x1_3000)]);
     assert_eq!(snap.find(0x60_0000), Some(1), "records after the ranges");
     for bad in [
-        &[(0x1000, 0x1000)][..],
-        &[(0x1001, 0x2000)],
-        &[(0x3000, 0x4000), (0x1000, 0x2000)],
-        &[(0x1000, 0x2000), (0x2000, 0x3000)],
-        &[(0x1000, USER_END + 0x1000)],
+        &[(0x1_1000, 0x1_1000)][..],
+        &[(0x1_1001, 0x1_2000)],
+        &[(0x1_3000, 0x1_4000), (0x1_1000, 0x1_2000)],
+        &[(0x1_1000, 0x1_2000), (0x1_2000, 0x1_3000)],
+        &[(0x1_1000, USER_END + 0x1000)],
+        &[(USER_START - 0x1000, USER_START + 0x1000)],
     ] {
         check(with(bad), FormatError::BadRanges);
     }
     let many: Vec<_> = (0..=space::MAX_WX_RANGES as u64)
-        .map(|i| (0x2000 * (i + 1), 0x2000 * (i + 1) + 0x1000))
+        .map(|i| (0x1_2000 * (i + 1), 0x1_2000 * (i + 1) + 0x1_1000))
         .collect();
     check(with(&many), FormatError::BadRanges);
-    let mut cut = with(&[(0x1000, 0x3000)]);
+    let mut cut = with(&[(0x1_1000, 0x1_3000)]);
     cut[14] = 200; // the records read as ranges
     assert!(Snapshot::from_bytes(sealed(cut), Machine::Aarch64, crc32c).is_err());
 }
@@ -559,6 +561,50 @@ fn rejects_what_it_cannot_resume() {
     let mut b = good.clone();
     b[rec0..rec0 + 8].copy_from_slice(&0xffff_8000_0000_0000u64.to_le_bytes());
     check(b, FormatError::BadPage { index: 0 }); // kernel address
+    let mut b = good.clone();
+    b[rec0..rec0 + 8].copy_from_slice(&(USER_START - 0x1000).to_le_bytes());
+    check(b, FormatError::BadPage { index: 0 }); // below the cell
+    let mut b = good.clone();
+    b[rec0..rec0 + 8].copy_from_slice(&USER_START.to_le_bytes());
+    assert!(Snapshot::from_bytes(sealed(b), Machine::Aarch64, crc32c).is_ok());
+    // A heap or a mapping cursor no cell has: `brk_start`, `brk` and
+    // `mmap_next`, the first words of the state.
+    const KERNEL: u64 = 0xffff_8000_0000_0000;
+    const STACK: u64 = rhizo_cell::STACK_TOP;
+    for (state, ok) in [
+        ([USER_START, USER_START, MMAP_BASE], true),
+        ([USER_END, USER_END, KV_BASE], true),
+        ([0, 0, MMAP_BASE], false),
+        ([0, 0x61_0000, MMAP_BASE], false),
+        ([0x61_0000, 0x60_0000, MMAP_BASE], false),
+        ([0x61_0000, MMAP_BASE + 1, MMAP_BASE], false),
+        ([0x61_0000, u64::MAX, MMAP_BASE], false),
+        ([0x1000, 0x61_0000, MMAP_BASE], false),
+        ([USER_END + 1, USER_END + 1, MMAP_BASE], false),
+        ([KERNEL, KERNEL, MMAP_BASE], false),
+        ([0x61_0000, KERNEL, MMAP_BASE], false),
+        ([0x61_0000, STACK - 0x1000, MMAP_BASE], false),
+        ([0x61_0000, 0x61_0000, 0], false),
+        ([0x61_0000, 0x61_0000, 0x1000], false),
+        ([0x61_0000, 0x61_0000, KV_BASE + 0x1000], false),
+        ([0x61_0000, 0x61_0000, STACK - 0x1000], false),
+        ([0x61_0000, 0x61_0000, KERNEL], false),
+        ([0x61_0000, 0x61_0000, MMAP_BASE - 1], false),
+        ([0x61_0000, 0x61_0000, u64::MAX], false),
+    ] {
+        let mut b = good.clone();
+        for (i, v) in state.iter().enumerate() {
+            b[HEADER + i * 8..][..8].copy_from_slice(&v.to_le_bytes());
+        }
+        let b = sealed(b);
+        let bundled = bundle::encode(Machine::Aarch64, &[(None, b.clone())], crc32c);
+        let bundled = bundle::decode(&bundled, Machine::Aarch64, crc32c);
+        let read = Snapshot::from_bytes(b, Machine::Aarch64, crc32c);
+        let refused = (!ok).then_some(FormatError::BadState);
+        assert_eq!(read.err(), refused, "{state:x?}");
+        let refused = refused.map(|e| bundle::BundleError::Member(0, e));
+        assert_eq!(bundled.err(), refused, "{state:x?} in a bundle");
+    }
     // Registers that would fault in the kernel when entered (spec
     // `isolation`): a kernel or non-canonical program counter.
     for pc in [USER_END, 0x0000_8000_0000_0000, 0xffff_8000_0000_0000] {
@@ -958,7 +1004,9 @@ mod hostile {
         let wx = snap.wx();
         assert!(wx.ranges().len() <= space::MAX_WX_RANGES);
         assert!(
-            wx.ranges().iter().all(|&(_, end)| end <= USER_END),
+            wx.ranges()
+                .iter()
+                .all(|&(start, end)| USER_START <= start && end <= USER_END),
             "{wx:?}"
         );
         for t in cell.threads.iter() {
@@ -969,7 +1017,10 @@ mod hostile {
             super::signal_tests::contained(&state.signals);
         }
         pt.for_each_lower_leaf(&mem, &mut |virt, _, size, flags| {
-            assert!(virt + size.bytes() <= USER_END, "{virt:#x}");
+            assert!(
+                USER_START <= virt && virt + size.bytes() <= USER_END,
+                "{virt:#x}"
+            );
             assert!(flags.contains(PageFlags::USER), "{virt:#x}");
             assert!(!(flags.is_writable() && flags.is_executable()), "W^X");
         });

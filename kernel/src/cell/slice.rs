@@ -130,6 +130,7 @@ pub(super) fn run_slice(
     now: u64,
     share: bool,
 ) {
+    barrier::before(cpu, live.cell.domain);
     if live.parked.is_some() {
         match park::unpark(&mut live) {
             // Its tables do not fit: it ends as a fault on memory would.
@@ -254,6 +255,10 @@ pub(super) fn run_slice(
                         cost::sample(live.cell.id, live.cell.regs().pc);
                     }
                     prof::add(Count::Interrupts, 1);
+                    #[cfg(feature = "ktest")]
+                    if live.cell.threads.alarm <= now_ns() {
+                        prof::add(Count::DueTicks, 1);
+                    }
                     ticks += 1;
                     // The end of its slice, or the host waits for it.
                     if ticks < cost::ticks_per_slice() && !claimed(live.cell.id) {

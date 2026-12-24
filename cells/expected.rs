@@ -161,6 +161,22 @@ pub const PROGRAMS: &[(&str, &str, Ending)] = &[
         Ending::Exit(0),
     ),
     (
+        "writes",
+        "pipe write: wrote 1048576, read 1048576 in order\n\
+         pipe writev: wrote 1048576, read 1048576 in order\n\
+         unix write: wrote 1048576, read 1048576 in order\n\
+         unix writev: wrote 1048576, read 1048576 in order\n\
+         tcp write: wrote 1048576, read 1048576 in order\n\
+         tcp writev: wrote 1048576, read 1048576 in order\n\
+         two writers: 200 whole blocks\n\
+         handler: a part\n\
+         timeout: a part\n\
+         timeout again: Resource temporarily unavailable\n\
+         no reader: a part\n\
+         no reader again: Broken pipe\n",
+        Ending::Exit(0),
+    ),
+    (
         "libc_threads",
         "ready\n\
          pool: 500500 2001000 4501500\n\

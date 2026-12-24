@@ -1583,11 +1583,9 @@ impl Server {
                 Place::Ended(_) => stats.ended += 1,
             }
         }
-        let (total, free) =
-            memory::with_frames(|f| (f.usable_frames() as u64, f.free_frames() as u64))
-                .unwrap_or((0, 0));
+        let total = memory::with_frames(|f| f.usable_frames() as u64).unwrap_or(0);
         stats.memory_total = total * FRAME_SIZE;
-        stats.memory_free = free * FRAME_SIZE;
+        stats.memory_free = memory::free_for_cells() * FRAME_SIZE;
         stats
     }
 

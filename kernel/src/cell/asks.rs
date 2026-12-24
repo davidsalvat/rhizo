@@ -25,9 +25,11 @@ pub(super) const EINVAL: u16 = 22;
 pub(super) const EMFILE: u16 = 24;
 pub(super) const EMLINK: u16 = 31;
 pub(super) const EPIPE: u16 = 32;
+pub(super) const ETIME: u16 = 62;
 pub(super) const EBADMSG: u16 = 74;
 pub(super) const EMSGSIZE: u16 = 90;
 pub(super) const EOPNOTSUPP: u16 = 95;
+pub(super) const ENOBUFS: u16 = 105;
 pub(super) const ETOOMANYREFS: u16 = 109;
 pub(super) const EDQUOT: u16 = 122;
 pub(super) const EBUSY: u16 = 16;
@@ -45,6 +47,44 @@ pub(super) static ASKED: AtomicBool = AtomicBool::new(false);
 /// Most requests, and turns, the boot CPU serves before it goes on with the
 /// cells and the host: cells on other CPUs may ask as fast as it answers.
 pub(super) const SERVED_MAX: usize = rhizo_cap::limits::QUEUE_MESSAGES_MAX as usize;
+
+/// Longest the boot CPU goes on taking requests: half a slice. One
+/// request can take as long as its cell takes to leave a system call on
+/// another CPU, so their number alone bounds no time (change
+/// `bound-request-looks`).
+const SERVE_NS: u64 = rhizo_sched::SLICE_NS / 2;
+
+/// What the last look at requests did, for in-kernel tests.
+#[cfg(feature = "ktest")]
+pub struct Look {
+    /// The cells whose requests were answered, in order.
+    cells: [u32; SERVED_MAX],
+    served: usize,
+    /// How many of them were done past the look's time.
+    pub late: usize,
+}
+
+#[cfg(feature = "ktest")]
+impl Look {
+    const NONE: Self = Self {
+        cells: [0; SERVED_MAX],
+        served: 0,
+        late: 0,
+    };
+
+    pub fn cells(&self) -> &[u32] {
+        &self.cells[..self.served]
+    }
+}
+
+#[cfg(feature = "ktest")]
+static LAST: crate::sync::Global<Look> = crate::sync::Global::new(Look::NONE);
+
+/// The last look at requests, if there was one since the last call.
+#[cfg(feature = "ktest")]
+pub fn last_look() -> Look {
+    LAST.with(|l| core::mem::replace(l, Look::NONE))
+}
 
 /// A call left a request: the boot CPU is told, and woken if another CPU
 /// made the call (it may be waiting for nothing else).
@@ -71,6 +111,19 @@ pub(super) fn cap_errno(e: CapError) -> u16 {
         CapError::Pipe => EPIPE,
         CapError::TooBig => EMSGSIZE,
         CapError::TooManyRefs => ETOOMANYREFS,
+    }
+}
+
+/// Refuses a child that `limits` leave nothing to run on, naming what is
+/// missing (change `built-modules-answer`): `ENOMEM` without memory, `ETIME`
+/// without CPU time, and `ENOBUFS` without a socket for the `channel` it is
+/// given, which it could not open.
+pub(super) fn can_run(limits: rhizo_cap::Limits, channel: bool) -> Result<(), u16> {
+    match limits {
+        l if l.memory == 0 => Err(ENOMEM),
+        l if l.cpu_ns == 0 => Err(ETIME),
+        l if channel && l.sockets == 0 => Err(ENOBUFS),
+        _ => Ok(()),
     }
 }
 
@@ -270,7 +323,8 @@ impl Host {
     /// Takes and answers the requests waiting on cells' kernel endpoints,
     /// one of each asker in turn: each answered with `done` or with the
     /// error number that refused it, and the endpoints it gives. Past
-    /// [`SERVED_MAX`] the rest wait for the next look.
+    /// [`SERVED_MAX`] or [`SERVE_NS`] the rest wait for the next look, which
+    /// goes on with the next asker's.
     #[cold]
     #[inline(never)]
     pub(super) fn serve_requests(&mut self) {
@@ -293,8 +347,21 @@ impl Host {
             asked
         };
         let mut served = 0;
-        while let Some(asked) = self.with_handles(|net, _, _| take(net)) {
+        let until = now_ns() + SERVE_NS;
+        #[cfg(feature = "ktest")]
+        LAST.with(|l| *l = Look::NONE);
+        // After each request: whether the look ends with it.
+        let ends = |served: usize| {
+            let late = now_ns() >= until;
+            #[cfg(feature = "ktest")]
+            LAST.with(|l| l.late += usize::from(late));
+            late || served == SERVED_MAX
+        };
+        let mut full = false;
+        while !full && let Some(asked) = self.with_handles(|net, _, _| take(net)) {
             self.settle();
+            #[cfg(feature = "ktest")]
+            LAST.with(|l| (l.cells[served], l.served) = (asked.cell, served + 1));
             served += 1;
             let (id, reply, give) = match CellRequest::decode(&asked.bytes) {
                 Err((id, rhizo_control::Error::UnknownKind)) => (id, Err(EOPNOTSUPP), Vec::new()),
@@ -305,9 +372,7 @@ impl Host {
                         self.with_handles(|net, _, _| {
                             asked.handles.iter().for_each(|&h| net.release(h));
                         });
-                        if served == SERVED_MAX {
-                            break;
-                        }
+                        full = ends(served);
                         continue;
                     }
                     Err(e) => {
@@ -334,11 +399,9 @@ impl Host {
                 // A cell that reads no answers loses those past its queue.
                 let _ = net.answer(asked.cell, &frame, &give);
             });
-            if served == SERVED_MAX {
-                break;
-            }
+            full = ends(served);
         }
-        if served == SERVED_MAX {
+        if full {
             ASKED.store(true, Ordering::Release);
         }
         if turns {

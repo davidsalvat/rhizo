@@ -27,6 +27,9 @@ use threads::{Thread, Threads};
 /// Linux, so no instruction can end at the last canonical address (a
 /// `syscall` there would return to a non-canonical one).
 pub const USER_END: u64 = 0x0000_7fff_ffff_f000;
+/// Lowest address a cell may have memory at: a null pointer, or a small
+/// offset from one, never points at anything (change `refuse-low-addresses`).
+pub const USER_START: u64 = 0x1_0000;
 /// Top of a cell's stack (exclusive); the stack grows down from here.
 pub const STACK_TOP: u64 = USER_END;
 /// Most pages the initial stack (strings, `argv`, `envp`, the auxiliary

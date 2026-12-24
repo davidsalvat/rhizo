@@ -43,6 +43,7 @@ mod accel;
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 mod agent;
 mod asks;
+mod barrier;
 #[cfg(feature = "bench-cell")]
 mod bench;
 mod budgets;
@@ -83,9 +84,13 @@ pub use accel::AccelBind;
 pub use accel::{FAKE_MODEL, hosted_model};
 #[cfg(any(feature = "ktest", feature = "bench-cell"))]
 pub use agent::*;
+#[cfg(feature = "ktest")]
+pub use asks::last_look;
 use asks::{ASKED, asked};
 #[cfg(feature = "control")]
 pub use asks::{wire_egress, wire_limits, wire_modules};
+#[cfg(feature = "ktest")]
+pub use barrier::domain_changes;
 #[cfg(feature = "bench-cell")]
 pub use bench::*;
 #[cfg(feature = "control")]
