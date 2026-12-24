@@ -20,6 +20,9 @@ and its standard input, output and error are `/dev/null`. What it has to say,
 the text of a panic included, goes through the pair as input the parent checks
 (D5).
 
+**When the build ends** the parent kills the child, and that is the end of it:
+the filter lets it start threads only, so nothing is left running.
+
 **If the parent dies** the child ends, in two ways:
 
 - the kernel kills it: `PR_SET_PDEATHSIG` with `SIGKILL`, set before the
@@ -86,7 +89,9 @@ mind:
 
 - it refuses every rename to another directory, and the cache downloads into
   `cache/tmp`: the temporary file moves beside its final name, named after
-  the build's token, since a build's files come one at a time;
+  the build's token, since a build's files come one at a time. One that a killed
+  proxy leaves is never served, and the next proxy deletes it once it is older
+  than a build may take, since another proxy may be writing it;
 - it cannot refuse `truncate` before 6.2, so seccomp does.
 
 **seccomp**, for what Landlock does not cover:
@@ -96,6 +101,7 @@ mind:
 | `socket`, `socketpair`, `connect`, `bind`, `listen` | no connection but those it is given; the control socket is a path Landlock does not guard |
 | `sendto` with an address or `MSG_FASTOPEN`, `sendmsg`, `sendmmsg` | a socket whose connection ended could be connected again by sending; `sendmsg` also passes descriptors |
 | `io_uring_setup`, `io_uring_enter`, `io_uring_register` | they run other calls past the filter |
+| `clone` but for a thread, `fork`, `vfork` | a process left behind would outlive this one (D1) |
 | `execve`, `execveat`, `ptrace`, `process_vm_*`, `process_madvise`, `process_mrelease`, `pidfd_open`, `pidfd_getfd`, `kcmp`, `move_pages`, `migrate_pages`, `perf_event_open` | other programs, and other processes' memory |
 | `kill`, `tkill`, `tgkill` but to itself, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `pidfd_send_signal` | signals to other processes |
 | `fcntl` with `F_SETOWN`, `F_SETOWN_EX` or `F_SETSIG`; `ioctl` with `FIOSETOWN` or `SIOCSPGRP` | the kernel would send the signal for it, once a socket becomes readable |
@@ -112,7 +118,9 @@ library reads its own limits with it, and so does `tgkill` to its own process,
 which is how a program aborts. `clone3` answers `ENOSYS`: its flags are in
 memory, which no filter reads, and the C library then calls `clone`.
 
-Looked at and left: timers and `mq_notify` signal only the caller's own
+Looked at and left: no Landlock rule covers `stat`, `access`, `readlink` or
+`getxattr`, so the child can still learn which of the operator's files exist,
+their size and dates, but not read them; timers and `mq_notify` signal only the caller's own
 process; POSIX shared memory is files, which Landlock refuses; `flock` and
 record locks need a descriptor the child does not have.
 

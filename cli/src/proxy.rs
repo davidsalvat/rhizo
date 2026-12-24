@@ -470,6 +470,18 @@ struct Inner {
     strangers: AtomicU32,
 }
 
+/// Deletes the unfinished downloads in `dir` of proxies that were killed:
+/// those older than a build may take, since another proxy may be writing one.
+fn sweep(dir: &Path, build_time: Duration) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = || entry.metadata().ok()?.modified().ok()?.elapsed().ok();
+        let part = entry.path().extension().is_some_and(|e| e == "part");
+        if part && old().is_some_and(|age| age > build_time) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Serves the clients of `listener`, each in a thread.
 fn accept(listener: TcpListener, inner: &Arc<Inner>) {
     let serving = Arc::clone(inner);
@@ -1853,6 +1865,36 @@ pub mod tests {
         assert_eq!(get(&proxy, &path, "*/*").0, 403);
         let e = proxy.end(path.split('/').nth(1).unwrap()).unwrap_err();
         assert!(e.contains("took longer"), "{e}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A download that a killed proxy left goes with the next proxy; one that
+    /// another may be writing stays, as whole files do.
+    #[test]
+    fn proxy_sweeps_unfinished_downloads() {
+        let dir = temp("sweep");
+        let kept = dir.join("proxy/cache/sha256");
+        fs::create_dir_all(&kept).unwrap();
+        let config = Config::default();
+        let old = std::time::SystemTime::now() - config.build_time - Duration::from_secs(60);
+        for (name, age) in [
+            ("old.part", Some(old)),
+            ("new.part", None),
+            ("old", Some(old)),
+        ] {
+            let file = File::create(kept.join(name)).unwrap();
+            if let Some(t) = age {
+                file.set_modified(t).unwrap();
+            }
+        }
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let (state, audit) = (dir.join("proxy"), dir.join("audit"));
+        let _proxy = Proxy::start(config, listen, &state, &audit, OFFLINE).unwrap();
+        let left = |name: &str| kept.join(name).exists();
+        assert_eq!(
+            [left("old.part"), left("new.part"), left("old")],
+            [false, true, true]
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

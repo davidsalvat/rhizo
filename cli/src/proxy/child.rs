@@ -119,6 +119,7 @@ fn serve(
     let cache = dir.join("cache");
     crate::confine::confine(confine_files.then_some(cache.as_path()))
         .map_err(|e| format!("it cannot confine itself: {e}"))?;
+    super::sweep(&cache.join("sha256"), config.build_time);
     let host = |url: &str| origin(url).ok_or("no origin");
     let broker = Broker {
         hosts: [(INDEX, host(&config.index)?), (FILES, host(&config.files)?)],

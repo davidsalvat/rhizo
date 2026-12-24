@@ -29,10 +29,12 @@ enum When {
     NotSelf(usize),
     /// The argument has one of these bits.
     Has(usize, u32),
+    /// The argument has none of these bits.
+    Lacks(usize, u32),
     /// The argument, a pointer, is given.
     Given(usize),
 }
-use When::{Always, Given, Has, Is, IsNot, NotSelf};
+use When::{Always, Given, Has, Is, IsNot, Lacks, NotSelf};
 
 // What `libc` has no name for.
 const F_SETSIG: c_int = 10;
@@ -64,6 +66,13 @@ const REFUSED: &[(c_long, When)] = &[
     (libc::SYS_io_uring_setup, Always),
     (libc::SYS_io_uring_enter, Always),
     (libc::SYS_io_uring_register, Always),
+    // Other processes: one it leaves behind would outlive the end its parent
+    // puts to it. Threads end with it.
+    (libc::SYS_clone, Lacks(0, libc::CLONE_THREAD as u32)),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_fork, Always),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_vfork, Always),
     // Other programs, and other processes' memory.
     (libc::SYS_execve, Always),
     (libc::SYS_execveat, Always),
@@ -246,6 +255,7 @@ fn filter(errno: u32) -> Vec<sock_filter> {
             IsNot(i, v) => vec![load(arg(i)), jump(BPF_JEQ, v, 1, 0)],
             NotSelf(i) => vec![load(arg(i)), jump(BPF_JEQ, std::process::id(), 1, 0)],
             Has(i, bits) => vec![load(arg(i)), jump(BPF_JSET, bits, 0, 1)],
+            Lacks(i, bits) => vec![load(arg(i)), jump(BPF_JSET, bits, 1, 0)],
             Given(i) => vec![
                 load(arg(i)),
                 jump(BPF_JEQ, 0, 0, 2),
@@ -444,8 +454,11 @@ pub mod tests {
                 libc::SYS_prlimit64,
                 [parent, libc::RLIMIT_CPU as c_long, 0, 0, 0, 0],
             ),
-            flag(libc::CLONE_NEWUSER),
-            flag(libc::CLONE_NEWNS | libc::SIGCHLD),
+            flag(libc::SIGCHLD),
+            flag(libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD),
+            // Also in a thread, which alone is allowed.
+            flag(libc::CLONE_NEWUSER | libc::CLONE_THREAD),
+            flag(libc::CLONE_NEWNET | libc::CLONE_THREAD),
             (
                 libc::SYS_prctl,
                 [libc::PR_SET_PDEATHSIG.into(), 0, 0, 0, 0, 0],
@@ -467,6 +480,7 @@ pub mod tests {
             IsNot(i, v) => one(low(i) != v),
             NotSelf(i) => one(low(i) != std::process::id()),
             Has(i, bits) => one(low(i) & bits != 0),
+            Lacks(i, bits) => one(low(i) & bits == 0),
             Given(i) => one(args[i] != 0),
         }
     }
@@ -578,6 +592,20 @@ pub mod tests {
             .collect()
     }
 
+    fn leave_behind() -> io::Result<()> {
+        // SAFETY: this process has one thread, and the copy ends at once.
+        unsafe {
+            match libc::fork() {
+                -1 => Err(io::Error::last_os_error()),
+                0 => libc::_exit(0),
+                copy => {
+                    libc::waitpid(copy, std::ptr::null_mut(), 0);
+                    Ok(())
+                }
+            }
+        }
+    }
+
     /// What a proxy taken over would try outside; `outside` holds a file
     /// and a listening socket.
     fn reach(parent: c_int, outside: &Path) -> Vec<(&'static str, io::Result<()>)> {
@@ -609,6 +637,7 @@ pub mod tests {
                     _ => Err(io::Error::last_os_error()),
                 },
             ),
+            ("leave a process behind", leave_behind()),
             (
                 "start a program",
                 Command::new("/proc/self/exe")
@@ -641,7 +670,7 @@ pub mod tests {
             let err = String::from_utf8_lossy(&out.stderr);
             assert!(out.status.success(), "{mode}: {said}{err}");
             let lines: Vec<(&str, &str)> = said.lines().filter_map(|l| l.split_once(' ')).collect();
-            assert_eq!(lines.len(), 9, "{mode}: {said}{err}");
+            assert_eq!(lines.len(), 10, "{mode}: {said}{err}");
             for (outcome, what) in lines {
                 let open = mode == "free" || mode == "no-files" && files.contains(&what);
                 assert_eq!(
