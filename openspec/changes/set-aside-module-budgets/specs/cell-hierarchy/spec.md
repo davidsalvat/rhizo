@@ -35,4 +35,4 @@ without a memory, socket or descendant limit, and SHALL say why.
 
 #### Scenario: No limits with a module budget
 - **WHEN** the operator asks for no memory limit (`rhizo policy`) for a cell with a module budget
-- **THEN** it is refused, saying that its module policy must be emptied first, and its limits stay
+- **THEN** it is refused, saying that its limits hold the budget and to give it others, and its limits stay

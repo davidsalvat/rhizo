@@ -228,6 +228,8 @@ fn module_budgets_are_set_aside() {
     host.reparent(loaded, rhizo_cap::HOST, Actor::Host)
         .expect("moved");
     whole(host, 88, &[agent, parent, loaded], 0, "made a root");
+    host.reparent(loaded, parent, Actor::Host).expect("moved");
+    whole(host, 64, &[agent, parent, loaded], 0, "moved back under");
     for id in [agent, parent, loaded] {
         assert!(host.kill(id));
     }

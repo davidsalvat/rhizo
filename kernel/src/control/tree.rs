@@ -71,7 +71,7 @@ pub(super) fn tree_error(e: cap::Error) -> (Error, String) {
 /// The refusal of no limits for a cell that gave part of them away.
 const CARVED: &str = "it has children or a module budget, carved from its limits: give it \
                       memory, sockets and descendants (--mem, --sockets, --cells), or end its \
-                      children and empty its module policy first";
+                      children first";
 
 /// How the refusal of an exposure check past its bound begins.
 pub(super) const TOO_COMPLEX: &str = "exposure check too complex";
