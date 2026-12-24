@@ -32,6 +32,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(pages_written_sparsely_never_join),
     ktest_case!(a_page_wiped_in_part_never_joins),
     ktest_case!(a_joined_page_comes_back_counted_and_forked),
+    ktest_case!(a_joined_run_refused_comes_back_page_by_page),
     ktest_case!(large_files_suspend_with_one_copy_of_room),
     ktest_case!(a_file_with_no_room_to_decode_is_refused),
     ktest_case!(a_file_of_holes_with_no_room_to_decode_is_refused),
@@ -1018,6 +1019,49 @@ fn a_joined_page_comes_back_counted_and_forked() {
     host.run(|_| false);
     for cell in [id, copy] {
         assert_eq!(ended(&host, cell).0, Ending::Exit(0));
+    }
+}
+
+/// A run a tracked save joined that cannot come back whole (design D1 of
+/// `smaller-diffs`): one of its frames is shared when the cell is resumed
+/// (as a fork or a volume may share it), so the first fault in the run, or
+/// the eager resume, finds it refused; its pages come back one by one, the
+/// page is still in 4 KiB pages at the next save, and the cell reads back
+/// every page it wrote.
+fn a_joined_run_refused_comes_back_page_by_page() {
+    use crate::cell::KernelFrames;
+    use rhizo_mm::cow::Frames;
+    let crc = crate::arch::mem::crc32c;
+    for how in [Resume::Eager, Resume::Lazy] {
+        let mut host = Host::new();
+        let mut id = spawn(&mut host, "copies", &[b"rounds", b"512"]);
+        let mut shared = None;
+        for save in 1..=3 {
+            let line: &[u8] = if save == 1 { b"filled\n" } else { b"round\n" };
+            while host.output(id) != Some(line) {
+                host.step();
+                assert!(host.finished(id).is_none(), "{:?}", ended(&host, id));
+            }
+            let mut snapshot = host.suspend(id).expect("live");
+            let at = snapshot.find(MMAP_BASE).expect("mapped");
+            if save == 3 {
+                assert_eq!(snapshot.page(at).size, PageSize::Small, "{how:?}");
+            }
+            let since = (save > 1).then_some(save - 1);
+            drop(snapshot.export_tracked(&DirectMap, crc, Some(save), since));
+            if save == 2 {
+                assert!(snapshot.joined(at).is_none(), "not before give_back");
+                let Data::Frame(phys) = snapshot.page(at + 7).data else {
+                    panic!("a frame");
+                };
+                KernelFrames.share(phys, PageSize::Small);
+                shared = Some(phys);
+            }
+            id = host.resume(snapshot, how, true, false).expect("resume");
+        }
+        host.run(|_| false);
+        assert_eq!(ended(&host, id).0, Ending::Exit(0), "{how:?}");
+        KernelFrames.free(shared.expect("shared"), PageSize::Small);
     }
 }
 

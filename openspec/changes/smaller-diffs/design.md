@@ -224,8 +224,24 @@ Every reader of bits 52 to 58 of an entry, checked:
     tells a pending page from a done one. A test of "tracked and gives"
     on each restore cost `cell.resume_insns` 38 instructions on x86_64
     (2,659 against 2,621) and 14 on AArch64: a lazy resume restores some
-    pages before its cell runs. A run that cannot come back whole goes
-    back to plain pending, so each of its pages pays the check once.
+    pages before its cell runs.
+  - **A joined run that cannot come back whole** goes back to plain
+    pending: each of its pages is restored one by one from then on, as
+    if the save had not joined it, and pays the check once. That happens
+    when a frame of the run is shared by the time of the resume (a fork
+    or a volume took one), a table frame is short, or the frames are
+    refused as one page. A 2 MiB block is never needed: the frames are
+    the page's already. **Tests:** in the kernel,
+    `a_joined_run_refused_comes_back_page_by_page` shares a frame of the
+    run before the resume. Lazily, the first fault in a page of the run
+    (a JOINS page, before its run is back) finds the run refused, and
+    the page is restored alone; eagerly, the resume does the same. The
+    page is still in 4 KiB pages at the next save, and the cell reads
+    back every page. The lazy fault in a JOINS page that brings the run
+    back whole is in `dense_pages_join_at_the_next_tracked_save`. On the
+    host, `a_run_refused_comes_back_page_by_page` covers the frames
+    refused as one page and no frame for a table: nothing is mapped and
+    every record stays to restore.
   - **Choosing `N`: 256, measured.** `copies rounds K` (temporary
     benchmark code, not kept) maps 4 MiB, fills it, and then writes the
     first `K` 4 KiB pages of its first 2 MiB page before each of 6
@@ -278,7 +294,10 @@ Every reader of bits 52 to 58 of an entry, checked:
     - **The worst case is `K` = `N`.** At 256, a writer of half the
       page writes 1.49 times the bytes of never (9,264 KiB against
       6,228 on x86_64), for 0.56 times the cell's time and 0.12 times
-      the resume.
+      the resume. **Accepted, by the coordinator's decision:** the cell's
+      own time (0.56) and its resume weigh more than the bytes of the
+      diff, and the excess is bounded. It applies only in this band,
+      and it shrinks to nothing as `K` approaches 512.
     - **Written densely once, then idle.** The joined page is written
       once more whole: one 2 MiB diff more than never, at the next save
       (the page comes back unmarked). After that, its diffs hold 1 KiB
