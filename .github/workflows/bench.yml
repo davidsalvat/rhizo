@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6]
+        n: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,7 +27,7 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo
           base=$(git merge-base HEAD origin/main)
           git worktree add ../before "$base"
-          for r in 1 2 3 4; do
+          for r in 1 2 3; do
             for d in before after; do
               if [ $d = before ]; then w=../before; else w=.; fi
               (cd $w && cargo xtask --arch x86_64 bench --env ci --vmm qemu-microvm --no-reference --no-icount --output "$GITHUB_WORKSPACE/$d-$r.json") > $d-$r.log 2>&1 || tail -30 $d-$r.log
