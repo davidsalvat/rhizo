@@ -492,6 +492,11 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    if let Some(unseen) = &info.unseen
+        && let Err(e) = report_unseen(dir, unseen, up.production)
+    {
+        screen::fail(&e);
+    }
     let reply = Client::connect(dir)?.list(&Request::List)?;
     if let Some(key) = key
         && let Err(e) = register_fake(dir, key)
@@ -528,6 +533,19 @@ fn check_host(dir: &Dir, up: &args::Up, root: &std::path::Path) -> Result<(), St
         return Err("this host is not fit for --production (see above); no VM was started".into());
     }
     Ok(())
+}
+
+/// Says what the kernel does not see (`unseen`, its words) and records it in
+/// the audit log. Never a refusal, `--production` or not: most cloud
+/// machines hide it, and their owner cannot change that (design D2 of
+/// `contain-speculation`).
+fn report_unseen(dir: &Dir, unseen: &str, production: bool) -> Result<(), String> {
+    let warnings = hostcheck::unseen_warnings(unseen);
+    for warning in &warnings {
+        eprintln!("rhizo: warning: {}", shown(warning.as_bytes()));
+    }
+    let record = hostcheck::unseen_record(unseen, &warnings, production);
+    audit::append_host(&audit::dir(&dir.0), &record)
 }
 
 /// The engine `rhizo accel serve` runs for `engine`.
@@ -1555,6 +1573,7 @@ mod tests {
                 boot_ms: 1,
                 protocol: None,
                 floor: None,
+                unseen: None,
             };
             info.write(&dir).unwrap();
             cmd_up(&dir, &up).unwrap_err()

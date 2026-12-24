@@ -93,13 +93,21 @@ that the cell can time. No exploit is written, so how hard that is here is
 **not known**.
 
 **`rhizo up` repeats the kernel's line.** Today it reaches only the VM's
-console, in a file nobody opens. Once the VM answers, `rhizo up` looks for
-it in that file and prints it as a warning with what to do: another VMM, a
-newer QEMU (10.2.1 is the one tested, not a minimum) or a CPU model that
-shows the bit. The line comes before any cell runs, so no cell can forge it.
-It goes to the audit log as the host's findings do. It is a warning with
-`--production` too: whether that should refuse is not decided, since it
-would refuse most cloud machines.
+console, in a file nobody opens. `rhizo up` prints it as a warning with what
+to do: another VMM, a newer QEMU (10.2.1 is the one tested, not a minimum)
+or a CPU model that shows the bit.
+
+*No cell can forge it.* The background server takes the line only from the
+console bytes that came before the kernel's hello, on the same serial line,
+when no cell exists. It never looks at later text nor reads the console file
+again, and hands the line to `rhizo up` in the state file. On the terminal
+it goes through the same filter as any text of the VM.
+
+*`--production` warns and does not refuse*, and the warning goes to the
+audit log both ways. The host's findings are things its owner can change;
+most cloud machines hide these bits and their owner cannot change that. A
+refusal would teach people to leave `--production` out, and lose its other
+checks. An option that refuses comes when somebody asks for one.
 
 - *A request of the control protocol for it*: lost. A version for one line
   that the console holds already.
@@ -190,7 +198,10 @@ domains that wake each other all the time pays it every time.
 `VERW` with a memory operand, before every return to a cell and before
 `HLT`, on CPUs that leak their buffers.
 
-**Which.** Intel without the matching `_NO` bits. AMD's list for TSA:
+**Which.** Intel with MDS (no `MDS_NO`), TAA (TSX without `TAA_NO`) or
+register file sampling (`RFDS_CLEAR`, or a model of Intel's table without
+`RFDS_NO`); not for MMIO stale data alone, as no cell reaches device memory
+(below). AMD's list for TSA:
 family 19h, and family 1Ah models 00h to 4Fh and 60h to 7Fh, unless the CPU
 reports the `_NO` bits. The EPYC 9V45 (family 1Ah, model 02h) is in it; the
 runner's Linux says `Not affected`. We follow AMD.
@@ -214,8 +225,8 @@ and both returns load the flags after it. The two idle loops run it before
 it is 0 the path is today's, to the instruction. CPUs that need more have
 entries of their own.
 
-**Affected, but clearing hidden.** On every AMD runner, and on the Xeon
-8370C, the bit that says the microcode clears is not shown. The kernel says
+**Affected, but clearing hidden.** On every AMD runner the bit that says the
+microcode clears is not shown. The kernel says
 so and does not clear. `rhizo up` repeats it as in D2, in plain words: which
 problem the CPU has, that the hypervisor does not show the clearing, that a
 cell could read what another cell or the kernel left in the CPU's buffers,
@@ -232,11 +243,16 @@ its effect cannot be confirmed there, and the cost per call below.
 | EPYC 7763 | 61 | 280 |
 | EPYC 9V45 | 50 | 254 |
 | EPYC 9V74 | Per call not timed; `VERW` alone 494 ticks | |
-| Xeon 8370C | Per call not timed; `VERW` alone 450 to 464 ticks | |
+| Xeon 8370C (not affected, below) | Per call not timed; `VERW` alone 450 to 464 ticks | |
 
-The three Xeons with a figure per call are not affected and do not need it.
-On the EPYCs `VERW` adds 20 to 30 times what it adds there, so their
-microcode *probably* clears: an inference, not a statement of AMD's.
+No Xeon here is affected as far as cells go, and none needs it. The 8370C's
+Linux reports MMIO stale data, but it shows `MDS_NO` and `TAA_NO`, and there
+Intel asks for `VERW` "only for MMIO-capable attackers"
+([Processor MMIO Stale Data](https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/technical-documentation/processor-mmio-stale-data-vulnerabilities.html)),
+so the kernel does not report it. *This rests on a condition: no cell
+reaches device memory.* A cell given a device of its own breaks it (D10).
+On the EPYCs `VERW` adds 20 to 30 times what it adds on those Xeons, so
+their microcode *probably* clears: an inference, not a statement of AMD's.
 
 - *Clearing only after a list of calls that touch secrets*: **dropped**, not
   postponed. A call off the list may still load another cell's data
@@ -374,6 +390,7 @@ What CI can say, with no machine of our own:
 | The direct map holds every domain (P9) | Taking other domains' pages out costs page-table work on every frame given and freed, on the paths `cell.fork_insns` and `cell.resume_insns` gate | Noted, not planned |
 | Speculation bugs not published yet, and those the kernel trains against itself | Nothing to turn on | One VM per tenant (P10) |
 | A cell training the kernel's indirect branches where IBRS is not visible (D2, D8) | No software answer worth its cost on a stable compiler | A VMM or CPU model that shows it; else one VM per tenant (P10) |
+| MMIO stale data, once a cell reaches device memory (D5): a device given to a cell, or accelerator memory mapped into one | Today no cell does, so CPUs with only this problem are neither cleared nor reported | Whoever adds it counts these CPUs as leaking first (`leaks_buffers`) |
 | Tenants hostile to each other | One kernel is shared | One `rhizo up` per tenant (P10); a host each for the highest value |
 | Rowhammer | It is the memory. An unprivileged program can do it, DDR5 and ECC included | ECC with tested modules, faster refresh, no page merging, no neighbours |
 | Last-level cache, memory bus | Shared by design | Pinned sets, or a machine each |

@@ -13,6 +13,9 @@ path = "src/main.rs"
 [dependencies]
 # The control protocol spoken with the control kernel.
 rhizo-control = { path = "../crates/rhizo-control" }
+# How the kernel words the speculation protections it does not see, which
+# `rhizo up` looks for (design D2 of `contain-speculation`).
+rhizo-core = { path = "../crates/rhizo-core" }
 # Building the control kernel, launching VMMs and the host's side of their
 # network: the same code as `cargo xtask` (design D5 of `add-control-plane`).
 xtask = { path = "../xtask" }

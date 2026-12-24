@@ -876,6 +876,7 @@ fn measure_cells(
         let (mut thread_create, mut futex_wake) = (Vec::new(), Vec::new());
         let mut syscall = Vec::new();
         let mut switch_fp = Vec::new();
+        let mut same_pointer = Vec::new();
         let (mut switch_domains, mut share_pct) = (Vec::new(), Vec::new());
         // Host operations on a cell among 4,000 grants (`rhizo-crowd`).
         let mut crowded: [Vec<f64>; 6] = Default::default();
@@ -1063,6 +1064,9 @@ fn measure_cells(
                     if let Some(ns) = field("rhizo-shares", "switch_ns") {
                         switch_domains.push(ns as f64);
                     }
+                    if let Some(ns) = field("rhizo-shares", "same_pointer_ns") {
+                        same_pointer.push(ns as f64);
+                    }
                     for (v, key) in crowded.iter_mut().zip(CROWD_KEYS) {
                         if let Some(ns) = field("rhizo-crowd", key) {
                             v.push(ns as f64 / 1000.0);
@@ -1184,6 +1188,7 @@ fn measure_cells(
             ("cell.switch_untagged_ns", "ns", &mut untagged),
             ("cell.switch_fp_ns", "ns", &mut switch_fp),
             ("cell.switch_domains_ns", "ns", &mut switch_domains),
+            ("cell.switch_same_pointer_ns", "ns", &mut same_pointer),
             ("cell.crowded_fork_us", "us", crowd_fork),
             ("cell.crowded_kill_us", "us", crowd_kill),
             ("cell.crowded_suspend_us", "us", crowd_suspend),

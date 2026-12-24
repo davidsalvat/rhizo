@@ -687,6 +687,36 @@ and committing it all from 782 to 804 ms of virtual time (3 %). That counts
 instructions: the time a real disk takes for its flush, one more every
 32 MiB, is not in it (`volume.write_mib_s`, task 5.1, will show it).
 
+As built (task 3.4b), what the boot CPU does for volumes while it runs
+another domain's cell. While a commit is under way, or a call changed a
+volume, it polls between that cell's slices and calls, at most once per
+20 us; a call elsewhere interrupts it only while it is idle.
+
+- **A poll asks only the volumes with something to do.** The lock of a volume
+  notes after each call whether it wants the disk, and the poll reads that
+  note. It used to lock every attached volume, twice. Volumes that commit at
+  once are still asked each, about 570 instructions, and a store has 32 at
+  most.
+- **What suspended cells have open is kept in the order of the cells**, so a
+  grant that goes with all its copies finds each at once. It was searched
+  from the start for each, in one turn with interrupts masked.
+
+Instructions, x86_64 under `-icount`, before and after:
+
+| | Before | After |
+|---|---|---|
+| A poll, 1 volume, which commits | 1,315 | 1,350 |
+| A poll, 31 volumes, one of which commits | 18,126 | 2,761 |
+| A revoke that ends 250 suspended copies' mounts | 0.69 M | 0.53 M |
+| 1,000 copies | 5.0 M | 2.1 M |
+| 4,000 copies | 56.0 M | 8.6 M |
+
+What is left grows with the copies, not their square: some 2,100
+instructions each in the revoke. Suspending or resuming a cell also costs
+more the more copies share its volume (0.15 to 0.63 M and 0.02 to 0.17 M
+from 250 to 4,000), paid by that request; cells without volumes do not see
+it when suspended.
+
 **Between domains.** With separate regions, caches and memory, nothing a
 domain can read depends on another's use of its volumes, except time: the
 disk is shared. It joins the timing channels listed in
