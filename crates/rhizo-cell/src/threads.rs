@@ -91,14 +91,21 @@ pub struct Thread {
     pub clear_tid: u64,
     /// What it waits for.
     pub wait: Wait,
-    /// Bytes the call the thread makes again has already moved, 0 at any
-    /// other time (design D1 of `complete-blocking-calls`). Half a word, as
+    /// Bytes the call the thread makes again has already moved, or with
+    /// [`CUT`](Self::CUT) the parts of a long one, 0 at any other time
+    /// (design D1 of `complete-blocking-calls`). Half a word, as
     /// no call moves more: it takes the room beside `tid`, and a switch of
     /// threads copies no more than without it.
     pub done: u32,
 }
 
 impl Thread {
+    /// Set in [`done`](Self::done) when it holds the progress of a call that
+    /// gave up the CPU and has no count to end with (design D2 of
+    /// `bound-long-calls`): handlers wait for its end, and no snapshot holds
+    /// it, as the call may be made from its start. No count is as high.
+    pub const CUT: u32 = 1 << 31;
+
     /// A runnable thread with no clear-tid address.
     pub fn new(tid: u32, regs: Registers) -> Self {
         Self {

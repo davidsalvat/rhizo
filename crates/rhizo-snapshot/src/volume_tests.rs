@@ -148,6 +148,8 @@ fn calls_on_a_volume_round_trip() {
         (0, Wait::Again, again),
         (0x7fff_f000, Wait::Ready, Wait::Ready),
         (3, io, io),
+        // The progress of a call cut between two pieces stays in memory.
+        (Thread::CUT | 3, Wait::Ready, Wait::Ready),
         (0, commit(0, 12), commit(point, u64::MAX)),
         (8, commit(0, 12), commit(point, u64::MAX)),
     ];
@@ -167,7 +169,8 @@ fn calls_on_a_volume_round_trip() {
     let mut threads = read(&bytes).unwrap().threads(0);
     for (tid, (done, _, wait)) in tids.into_iter().zip(waits) {
         let t = threads.get_mut(tid).unwrap();
-        assert_eq!((t.done, t.wait), (done, wait), "thread {tid}");
+        let count = if done & Thread::CUT != 0 { 0 } else { done };
+        assert_eq!((t.done, t.wait), (count, wait), "thread {tid}");
     }
 }
 

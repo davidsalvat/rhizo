@@ -475,6 +475,9 @@ fn thread_words<'t>(
     let r = &t.regs;
     let mut gpr = r.gpr;
     let (mut pc, mut done) = (r.pc, t.done);
+    if done & Thread::CUT != 0 {
+        done = 0; // made again from its start
+    }
     if let Some(result) = over {
         gpr[0] = result;
         pc += if machine == Machine::X86_64 { 2 } else { 4 };

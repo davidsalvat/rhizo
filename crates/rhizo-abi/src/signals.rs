@@ -14,7 +14,7 @@ use rhizo_cell::signals::{
     UNBLOCKABLE, bit,
 };
 use rhizo_cell::space::Frames;
-use rhizo_cell::threads::Wait;
+use rhizo_cell::threads::{Thread, Wait};
 use rhizo_cell::{Cell, USER_END};
 use rhizo_fs::Kind;
 use rhizo_hal::{PhysicalMemory, Tlb};
@@ -467,6 +467,12 @@ pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: S
         timer::fire(cell, cx, arch);
     }
     drop_ignored(cell, cx, tid);
+    // Between two pieces of a call only what ends the cell comes (design D2
+    // of `bound-long-calls`).
+    if cell.threads.current().done & Thread::CUT != 0 {
+        let ends = cell.signals.as_deref().and_then(|s| s.fatal(tid));
+        return ends.map_or(Delivered::Nothing, Delivered::Ends);
+    }
     loop {
         let Some(s) = cell.signals.as_deref_mut() else {
             return done;
@@ -514,7 +520,10 @@ fn enter<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: Services>(
     // handler makes calls of its own (design D2 of `complete-blocking-calls`).
     let current = cell.threads.current_mut();
     let tid = current.tid;
-    if current.done != 0 {
+    if current.done & Thread::CUT != 0 {
+        // A fault between two pieces: the call is made again from its start.
+        current.done = 0;
+    } else if current.done != 0 {
         current.regs.gpr[0] = core::mem::take(&mut current.done).into();
         current.regs.pc += arch.syscall_len();
     } else if let Wait::Closed { .. } = current.wait {
@@ -953,7 +962,7 @@ mod tests {
         SA_SIGINFO, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGRTMIN, SIGSTOP, SIGTERM, SIGTRAP, SIGUSR1,
         SIGUSR2,
     };
-    use rhizo_cell::threads::Wait;
+    use rhizo_cell::threads::{Thread, Wait};
 
     // AArch64 numbers.
     const RT_SIGACTION: u64 = 134;
@@ -1540,6 +1549,111 @@ mod tests {
         // The handler runs when the thread does.
         assert!(w.cell.threads.make_current(me));
         assert_eq!(w.deliver(), Delivered::Handler);
+    }
+
+    const GETRANDOM: u64 = 278;
+    const BUFFER: u64 = 0x50_0000;
+    /// Four pieces of a long call and 100 bytes.
+    const LONG: u64 = 4 * 16 * 1024 + 100;
+
+    /// Two threads, the first to fill `LONG` bytes at `BUFFER` in a cell
+    /// whose CPU is wanted at every piece; handles `sig`.
+    fn long_call(sig: u8) -> (World, u32, u32) {
+        let (mut w, me, other) = two_threads(0);
+        handle(&mut w, false, sig, 0, 0);
+        let rw = PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
+        w.map(BUFFER, 0x12000, rw);
+        w.services.wanted = true;
+        assert!(w.cell.threads.make_current(me));
+        (w, me, other)
+    }
+
+    /// The current thread makes its long call, or goes on with it, for one
+    /// piece: as the kernel does, from the instruction after the call.
+    fn piece(w: &mut World) -> (i64, Outcome) {
+        w.cell.regs_mut().pc += 4;
+        w.call(GETRANDOM, &[BUFFER, LONG, 0])
+    }
+
+    #[test]
+    fn signals_a_long_call_gives_up_the_cpu_and_goes_on() {
+        let (mut w, me, other) = long_call(SIGUSR1);
+        let pc = w.cell.regs().pc;
+        for _ in 0..4 {
+            assert_eq!(piece(&mut w).1, Outcome::Yield);
+            assert_eq!(w.cell.regs().pc, pc, "back at its call");
+            // Another thread is served in between, and its calls are whole.
+            assert!(w.cell.threads.make_current(other));
+            assert_eq!(w.call(GETRANDOM, &[DATA, 300, 0]), (300, Outcome::Resume));
+            assert!(w.cell.threads.make_current(me));
+        }
+        assert_eq!(piece(&mut w).0, LONG as i64);
+        assert_eq!(w.cell.regs().pc, pc + 4);
+        assert_eq!(w.services.random, LONG + 4 * 300, "none made twice");
+        let bytes = w.peek(BUFFER, LONG as usize + 1);
+        assert!(bytes[..LONG as usize].iter().all(|&b| b == 0xa5));
+        assert_eq!(bytes[LONG as usize], 0);
+        // Nobody waits: it is not cut.
+        w.services.wanted = false;
+        assert_eq!(piece(&mut w).0, LONG as i64);
+        assert_eq!(w.cell.regs().pc, pc + 8);
+    }
+
+    #[test]
+    fn signals_wait_for_the_end_of_a_cut_call() {
+        let (mut w, me, other) = long_call(SIGUSR1);
+        let pc = w.cell.regs().pc;
+        assert_eq!(piece(&mut w).1, Outcome::Yield);
+        send(&mut w, other, me, SIGUSR1);
+        assert!(w.cell.threads.make_current(me));
+        for _ in 0..3 {
+            assert_eq!(w.deliver(), Delivered::Nothing);
+            assert_eq!(piece(&mut w).1, Outcome::Yield);
+        }
+        assert_eq!(w.deliver(), Delivered::Nothing);
+        assert_eq!(piece(&mut w), (LONG as i64, Outcome::Signal));
+        assert_eq!(w.deliver(), Delivered::Handler);
+        w.call(139, &[]);
+        assert_eq!(waiting(&w, me), (Wait::Ready, LONG as i64, pc + 4));
+    }
+
+    #[test]
+    fn signals_that_end_the_cell_come_between_two_pieces() {
+        const SIGTERM: u8 = 15;
+        let (mut w, me, other) = long_call(SIGUSR1);
+        assert_eq!(piece(&mut w).1, Outcome::Yield);
+        send(&mut w, other, me, SIGUSR1);
+        send(&mut w, other, me, SIGTERM);
+        assert!(w.cell.threads.make_current(me));
+        assert_eq!(w.deliver(), Delivered::Ends(SIGTERM));
+    }
+
+    /// The page of its code is gone between two pieces: the handler never
+    /// sees the progress as a result, and the call is made afresh.
+    #[test]
+    fn signals_a_fault_between_two_pieces() {
+        let (mut w, me, _) = long_call(SIGSEGV);
+        let pc = w.cell.regs().pc;
+        assert_eq!(piece(&mut w).1, Outcome::Yield);
+        assert_eq!(w.fault(SIGSEGV, Info::default(), None), Delivered::Handler);
+        let pid = w.cell.pid;
+        assert_eq!(w.call(172, &[]).0, pid.into(), "the handler's call");
+        w.call(139, &[]);
+        assert_eq!(waiting(&w, me), (Wait::Ready, BUFFER as i64, pc));
+        w.services.wanted = false;
+        assert_eq!(piece(&mut w).0, LONG as i64);
+    }
+
+    /// A count that no call left, as a forged snapshot has it, moves no
+    /// part of a call that counts none.
+    #[test]
+    fn signals_a_loaded_count_is_no_progress() {
+        let (mut w, ..) = long_call(SIGUSR1);
+        w.services.wanted = false;
+        w.cell.threads.current_mut().done = 3;
+        assert_eq!(piece(&mut w).0, LONG as i64);
+        assert_eq!(w.services.random, LONG);
+        assert_eq!(w.cell.threads.current().done, 0);
     }
 
     /// The cell was just restored, or is a copy, before it is filed.
