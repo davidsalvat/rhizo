@@ -448,3 +448,14 @@ SHALL be restored with its contents.
 #### Scenario: Permissions asked while memory is short
 - **WHEN** a lazily resumed cell calls `mprotect` on 2 MiB not restored yet while there is memory for a part of them only, and again once there is enough
 - **THEN** the first call returns `ENOMEM`, the second succeeds, and the cell reads back what it had written
+
+### Requirement: Pages in the KV range of a file
+A cell loaded from bytes SHALL have no page in the address range kept for a
+suspended cell's model KV, whatever its file holds there and whether or not
+the file holds handles. Those pages SHALL be mapped neither at the load nor
+at a later touch, and SHALL NOT count in the memory the load asks for nor in
+the cell's.
+
+#### Scenario: A forged page
+- **WHEN** a file without handles is changed to hold a page in that range, and is loaded eagerly, lazily and as a template
+- **THEN** the cell's access there is a fault, as it is without the page, and the cell counts the same memory as without it
