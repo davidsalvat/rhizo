@@ -199,12 +199,14 @@ pub(super) fn python() -> Option<(u64, u64)> {
         .unwrap_or_else(|why| panic!("{why}"));
     assert!(host.freeze(template));
     for _ in 0..ROUNDS {
+        let probe = crate::cell::sched::probe_start();
         let t0 = bench_clock();
         let id = host
             .spawn_from_template(template, true, false)
             .expect("fork");
         host.run(|h| h.finished(id).is_some());
         warm.push(ns(t0, bench_clock()));
+        crate::cell::agent::PROBE_PYTHON.push(crate::cell::sched::probe_bytes(probe));
         assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
     }
     cold.sort_unstable();
@@ -266,12 +268,16 @@ pub(super) fn node(jit: bool) -> Option<(u64, u64, u64)> {
     while now_ns() < end {}
     for _ in 0..ROUNDS {
         host.finished.clear();
+        let probe = crate::cell::sched::probe_start();
         let t0 = bench_clock();
         let id = host
             .spawn_from_template(template, true, false)
             .expect("fork");
         host.run(|h| h.finished(id).is_some());
         warm.push(ns(t0, bench_clock()));
+        if !jit {
+            crate::cell::agent::PROBE_NODE.push(crate::cell::sched::probe_bytes(probe));
+        }
         assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
     }
     cold.sort_unstable();

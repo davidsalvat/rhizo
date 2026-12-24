@@ -45,6 +45,11 @@ pub fn bench(console: &mut impl Console) {
             ),
             None => writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-node not packed"),
         };
+        let _ = writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-probe node_fork_bytes={}",
+            super::agent::PROBE_NODE.mean()
+        );
         // With its JIT (change `node-jit`).
         if let Some((cold, warm, flips)) = node(true) {
             let _ = writeln!(
@@ -349,7 +354,14 @@ fn benchmarks(console: &mut impl Console) {
             "rhizo-cpython cold_ns={cold} warm_ns={warm}"
         );
     }
-    match agent_figures() {
+    let agent = agent_figures();
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-probe python_fork_bytes={} agent_branch_bytes={}",
+        super::agent::PROBE_PYTHON.mean(),
+        super::agent::PROBE_AGENT.mean()
+    );
+    match agent {
         Ok([turn, model, suspend_resume, fork]) => {
             let _ = writeln!(
                 rhizo_hal::ConsoleWriter(console),

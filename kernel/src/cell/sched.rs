@@ -536,8 +536,28 @@ fn ready_now() -> Ready {
 /// state, frees its memory, and returns what the host keeps of it and the
 /// tag to free. Then gives the kernel heap's free pages back if enough of
 /// its allocations went since its last trim (design D2 of `add-heap-trim`).
+/// Probe only (#635): the fewest free frames seen as a cell ended, since
+/// [`probe_start`].
+pub(super) static PROBE_MIN_FREE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Probe only (#635): free frames now, and the low mark starts again.
+pub(super) fn probe_start() -> u64 {
+    PROBE_MIN_FREE.store(u64::MAX, Ordering::Relaxed);
+    memory::with_frames(|f| f.free_frames() as u64).unwrap_or(0)
+}
+
+/// Probe only (#635): bytes taken since `free` was read, at the lowest
+/// point seen as a cell ended.
+pub(super) fn probe_bytes(free: u64) -> u64 {
+    free.saturating_sub(PROBE_MIN_FREE.load(Ordering::Relaxed)) * 4096
+}
+
 pub(super) fn end(live: Box<Live>, ending: Ending) -> (Finished, u16) {
     let _p = cost::scope(Part::Teardown);
+    if let Some(free) = memory::with_frames(|f| f.free_frames() as u64) {
+        PROBE_MIN_FREE.fetch_min(free, Ordering::Relaxed);
+    }
     let ended = {
         let mut live = *live;
         if fp_owner() >> 32 == live.cell.id as u64 {
