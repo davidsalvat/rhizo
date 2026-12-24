@@ -134,6 +134,15 @@ pub(super) fn image_frames() -> Vec<u64> {
     frames
 }
 
+/// Sets memory aside for a copy a cell is about to make, dropping the images
+/// kept loaded if that is what it takes ([`memory::set_aside`]).
+pub(super) fn set_aside(bytes: u64, counted: u64) -> bool {
+    memory::set_aside(bytes, counted) || {
+        drop_images();
+        memory::after_report(|| memory::set_aside(bytes, counted).then_some(())).is_some()
+    }
+}
+
 /// Whether cells may take `bytes` more, dropping the images kept loaded if
 /// that is what it takes (design D4 of `add-image-cache`). Not inlined:
 /// its callers keep the shape they had before the wait for a report.

@@ -12,6 +12,7 @@ use rhizo_mm::paging::PageSize;
 pub(super) const ALL: &[TestCase] = &[
     ktest_case!(every_cpu_has_its_number_and_own_stack),
     ktest_case!(kernel_globals_are_safe_across_cpus),
+    ktest_case!(memory_set_aside_is_given_once),
     ktest_case!(timed_waits_last_as_long_on_every_cpu),
     ktest_case!(idle_cpus_wake_only_for_deadlines),
     ktest_case!(a_run_with_a_time_limit_ends_on_time),
@@ -98,6 +99,30 @@ fn kernel_globals_are_safe_across_cpus() {
         heap_before.live,
         "every allocation freed"
     );
+}
+
+/// Asks for `bytes` for a copy; 1 if they were set aside.
+fn ask(bytes: u64) -> u64 {
+    memory::set_aside(bytes, 0).into()
+}
+
+/// CPUs that ask at once for more than half of what cells may take are not
+/// told yes for the same memory: one gets it, and the others once it is
+/// released (spec `isolation`, "Copies of shared files ask for memory").
+fn memory_set_aside_is_given_once() {
+    let cpus = crate::smp::count();
+    let before = memory::RESERVE.frames();
+    let bytes = memory::free_for_cells() * FRAME_SIZE / 8 * 5;
+    for round in 0..50 {
+        for cpu in 1..cpus {
+            crate::smp::post(cpu, ask, bytes);
+        }
+        let given = ask(bytes) + (1..cpus).map(crate::smp::join).sum::<u64>();
+        assert_eq!(given, 1, "round {round}, {cpus} CPUs");
+        assert_eq!(ask(bytes), 0, "round {round}: still set aside");
+        memory::RESERVE.release(bytes.div_ceil(FRAME_SIZE));
+        assert_eq!(memory::RESERVE.frames(), before);
+    }
 }
 
 /// A 20 ms wait on each CPU's own timer lasts 20 ms by the counter, on

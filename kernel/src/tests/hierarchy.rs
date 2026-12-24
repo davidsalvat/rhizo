@@ -20,6 +20,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(files_count_in_the_memory_limit),
     ktest_case!(a_reserved_root_keeps_its_memory),
     ktest_case!(files_count_after_a_resume),
+    ktest_case!(tables_count_once_after_a_resume),
     ktest_case!(pages_no_longer_shared_count_as_they_come_back),
     ktest_case!(memory_lowered_while_suspended_holds),
     ktest_case!(memory_raised_while_suspended_holds),
@@ -676,6 +677,40 @@ fn files_count_after_a_resume() {
         );
         assert!(host.counted_frames(hog) <= Some(8 * MIB / FRAME_SIZE));
     }
+}
+
+/// Spec `isolation`, "Tables counted once after a resume": a limited cell
+/// with many files, which it opens again and again, is copied, suspended and
+/// resumed several times. Each copy has it make its tables its own again; it
+/// counts them once.
+fn tables_count_once_after_a_resume() {
+    let mut files = rhizo_fs::Fs::new();
+    for i in 0..1000 {
+        let path = alloc::format!("/f{i}");
+        files.put_file(path.as_bytes(), b"").expect("file");
+    }
+    let mut host = Host::new();
+    let image = crate::cell::test_image("hog");
+    let mut id = host
+        .spawn_with_files(image, &[b"hog", b"wait"], files, true, false)
+        .expect("hog");
+    assert!(host.set_quota(id, quota(8)));
+    let mut round = |host: &mut Host| {
+        let copy = host.fork(id, 1).expect("a copy")[0];
+        for _ in 0..8 {
+            host.step(); // it looks for its file, which changes its tables
+        }
+        assert!(host.kill(copy));
+        let snapshot = host.suspend(id).expect("suspended");
+        id = host
+            .resume(snapshot, Resume::Eager, true, false)
+            .unwrap_or_else(|_| panic!("not resumed"));
+        host.counted_frames(id).expect("live")
+    };
+    round(&mut host);
+    let first = round(&mut host);
+    let last = [(); 6].map(|_| round(&mut host));
+    assert!(last[5].abs_diff(first) <= 2, "{first}, then {last:?}");
 }
 
 /// Spec `cell-hierarchy`, "The other holder ends": pages a cell shares with

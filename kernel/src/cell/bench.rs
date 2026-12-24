@@ -174,8 +174,8 @@ const REPORT_WORK_BLOCKS: usize = 8;
 fn benchmarks(console: &mut impl Console) {
     use core::fmt::Write;
     let (spawn_ns, run_ns, tables) = hello_runs();
-    let tagged = switch_ns(Host::new());
-    let untagged = switch_ns(Host::new_untagged());
+    let tagged = switch_ns(Host::new(), false);
+    let untagged = switch_ns(Host::new_untagged(), false);
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
         "rhizo-cell spawn_ns={spawn_ns} run_ns={run_ns} pt_frames={tables} switch_ns={tagged} \
@@ -191,7 +191,7 @@ fn benchmarks(console: &mut impl Console) {
     let default = user::kpti();
     user::set_kpti(true);
     let syscall_kpti = bench_ns(syscall_ticks()).unwrap_or(0);
-    let switch_kpti = switch_ns(Host::new());
+    let switch_kpti = switch_ns(Host::new(), false);
     let (_, run_kpti, _) = hello_runs();
     user::set_kpti(default);
     let _ = writeln!(
@@ -261,6 +261,18 @@ fn benchmarks(console: &mut impl Console) {
         s[5],
         s[6],
         s[7]
+    );
+    // The barrier between domains (design D9 of `contain-speculation`):
+    // a switch without it, within one domain, and what it adds to one.
+    let same = switch_ns(Host::new(), true);
+    crate::arch::speculation::set_barrier(false);
+    let without = switch_ns(Host::new(), false);
+    crate::arch::speculation::set_barrier(true);
+    let with = switch_ns(Host::new(), false);
+    let _ = writeln!(
+        rhizo_hal::ConsoleWriter(console),
+        "rhizo-barrier same_domain_ns={same} barrier_ns={}",
+        with.saturating_sub(without)
     );
     // Channels and handles (task 2.9 of `add-cell-hierarchy`), still
     // before the language runtimes for the AArch64 instruction counts.

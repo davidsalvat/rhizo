@@ -11,3 +11,7 @@ Starts after #507 and task 3.2 of `park-idle-cells` (D3 needs its harness).
 ## 2. The choice
 
 - [ ] 2.1 A: `report_if_due` and its call in `sched::end` removed; or B: a period of the running path ends only after `QUIET_NS`, the time passed in (rule 2) (D1); verify the in-kernel tests of `park-idle-cells` (`blocks_freed_before_quiet_are_reported`, `allocations_wait_for_a_report`, `freed_blocks_are_reported_once`) on both architectures, and `cargo xtask bench --check` with `balloon.again_blocks` lower than main's
+
+## 3. What stays free
+
+- [x] 3.1 The kernel heap's runs of several pages from the top of memory, within a bounded window (D4); verify a host property test against a plain search, the window's fallback, `density.returned_bytes` over four rounds on TCG, and the instruction counts of `fork`, `spawn_from_template`, `crowded_*` and `cow_fault` unchanged on both architectures

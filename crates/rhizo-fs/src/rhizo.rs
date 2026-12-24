@@ -158,6 +158,8 @@ impl Tables {
         let Some(name) = self.name_in(dir, ino).map(<[u8]>::to_vec) else {
             return Err(Error::NotFound);
         };
+        // An empty subdirectory goes too, from `/run/rhizo`.
+        self.may_change(&[dir, self.rhizo.unwrap_or(dir)])?;
         self.remove_kept(dir, &name);
         Ok(())
     }
@@ -236,7 +238,7 @@ impl Tables {
             return Ok(());
         }
         for path in [&b"/run"[..], b"/run/rhizo"] {
-            match self.mkdir(None, path) {
+            match self.unasked(|t| t.mkdir(None, path)) {
                 Ok(()) | Err(Error::Exists) => {}
                 Err(e) => return Err(e),
             }
