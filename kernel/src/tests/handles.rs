@@ -590,6 +590,28 @@ fn cell_handles_across_suspend_and_load() {
     );
     host.bind(bound, &recorded, b"server", server, Rights::MESSAGE)
         .expect("bound by the host");
+    // A file that records every right gives none the host does not state
+    // (change `bind-states-the-rights`).
+    let (claims, mut every) = load(&mut host);
+    let all = [
+        Rights::OBSERVE,
+        Rights::INPUT,
+        Rights::MESSAGE,
+        Rights::CONTROL,
+    ];
+    for h in &mut every.handles {
+        h.rights = all.into_iter().fold(Rights::SIGNAL, Rights::union);
+    }
+    for (label, stated) in [(b"server", Rights::MESSAGE), (b"server", Rights::OBSERVE)] {
+        let g = host
+            .bind(claims, &every, label, server, stated)
+            .expect("bound by the host");
+        let mut held = None;
+        host.grants_from(g, |id, x| held = held.or((id == g).then(|| x.rights())));
+        assert_eq!(held, Some(stated));
+        host.revoke(Actor::Host, g).expect("revoked");
+    }
+    host.kill(claims);
     go(&mut host, bound);
     host.run(|h| h.finished(bound).is_some() && h.finished(server).is_some());
     assert_eq!(output(&host, bound), "reply pong\n", "bound");
