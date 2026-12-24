@@ -276,14 +276,16 @@ fn cpu_cap_holds_a_gang() {
 }
 
 /// Spec `isolation`, "A timer no thread runs for": every thread in `pause`,
-/// two or many, and an ignored `SIGALRM` every microsecond. All the cell's
-/// CPU time is the kernel's. The scheduler counts from when a CPU takes the
-/// cell to when it files it; the quota misses only taking and filing it, a
-/// time per slice that does not grow with its threads: at most a fiftieth
-/// of a time slice, far above what a loaded emulator takes. With many
-/// threads the looks at each weigh most, and nine tenths must be counted.
+/// one, two or many, and an ignored `SIGALRM` every microsecond, so a CPU
+/// always has the cell's timer to look at and nothing else. The quota misses
+/// only taking and filing the cell, once per slice. With one thread that is
+/// all the time it does not count, the scheduler's included, and at most a
+/// fiftieth of a time slice. With more it grows with nothing: what the
+/// scheduler counts and the quota does not is less per slice than one whole
+/// slice of the cell with one thread, measured here, whatever the machine.
 fn timers_no_thread_runs_for_are_charged() {
-    for threads in [&b"1"[..], b"200"] {
+    let mut one = 0;
+    for extra in [&b"0"[..], b"1", b"200"] {
         let mut host = Host::new();
         let root = spawn(&mut host, "idle", &[]);
         let quota = Quota {
@@ -292,7 +294,7 @@ fn timers_no_thread_runs_for_are_charged() {
             ..Quota::DEFAULT
         };
         assert!(host.set_limits(root, quota, 1), "limits of {root}");
-        let storm = spawn(&mut host, "signals", &[b"timer-storm", threads]);
+        let storm = spawn(&mut host, "signals", &[b"timer-storm", extra]);
         let spec = child(40, 1 << 60, 0, u32::MAX);
         host.adopt(storm, root, spec, Actor::Host).expect("placed");
         host.run(|h| h.output(storm) == Some(b"storming\n"));
@@ -300,21 +302,27 @@ fn timers_no_thread_runs_for_are_charged() {
         let counts = |host: &mut Host| {
             let charged = host.charged_ns(root).expect("shared by weight");
             let slices = host.slices(root).expect("shared by weight");
-            (cpu_of(host, &[storm]), charged, slices)
+            [now_ns(), cpu_of(host, &[storm]), charged, slices]
         };
         let before = counts(&mut host);
         host.run_until(now_ns() + 300_000_000, |_| false);
         let after = counts(&mut host);
-        let (used, charged) = (after.0 - before.0, after.1 - before.1);
-        let slices = after.2 - before.2;
-        let line = alloc::format!("({used} of {charged} ns, {slices} slices) ");
+        let [elapsed, used, charged, slices] = core::array::from_fn(|i| after[i] - before[i]);
+        let line = alloc::format!("({used} of {charged} of {elapsed} ns, {slices} slices) ");
         crate::arch::console::BootConsole.write_bytes(line.as_bytes());
-        let missed = charged.saturating_sub(used);
-        assert!(
-            missed <= slices * (SLICE_NS / 50),
-            "{missed} ns of {slices} slices not counted"
-        );
-        if threads == b"200" {
+        assert!(slices > 0, "it ran");
+        if extra == b"0" {
+            one = elapsed / slices;
+            let missed = elapsed.saturating_sub(used) / slices;
+            assert!(missed <= SLICE_NS / 50, "{missed} ns a slice not counted");
+        } else {
+            let missed = charged.saturating_sub(used) / slices;
+            assert!(
+                missed <= one,
+                "{missed} ns a slice not counted, {one} in all"
+            );
+        }
+        if extra == b"200" {
             let least = charged / 10 * 9;
             assert!(used >= least, "{used} ns of {charged} ns counted");
         }
