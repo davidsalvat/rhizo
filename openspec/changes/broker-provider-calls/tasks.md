@@ -9,7 +9,7 @@
   architectures, which fails before the change.
 - [x] 1.2 A provider's error fails its request only (D4). Verify: the host
   test of "A provider's error", which fails on main.
-- [ ] 1.3 No lock and no reader waits for a call; queues and closes (D1,
+- [x] 1.3 No lock and no reader waits for a call; queues and closes (D1,
   D2). Verify: the host test of "A provider that takes its time", which
   fails on main; "Closed while its provider thinks"; "Too much waiting"; a
   call that panics fails its turn only; "Ten forks on a hosted model"

@@ -18,14 +18,13 @@
 //! with a request of one token, before the copies run: copies sent at
 //! once would otherwise each miss and each write it.
 
-use super::{Engine, Owner, http};
+use super::{Answer, Call, Engine, Owner, Turn, http};
 use crate::audit::sha256;
-use rhizo_accel::frame::{Failure, Params};
+use rhizo_accel::frame::{Failure, Params, Request};
 use rhizo_accel::routing::Routing;
 use rhizo_accel::{Dtype, Fingerprint, Layout, preimage};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::time::Instant;
 
 /// How long the provider keeps a cached prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +76,24 @@ impl Session {
     /// Byte tokens in its context.
     fn len(&self) -> u32 {
         self.turns.iter().map(|t| t.1.len() as u32).sum()
+    }
+
+    fn ends_on_user(&self) -> bool {
+        matches!(self.turns.last(), Some((Role::User, _)))
+    }
+
+    /// Adds `tokens` to the user's turn, or to a new one if a message must
+    /// end where the context does: `at_fork`, at a fork point.
+    fn say(&mut self, tokens: &[u32], at_fork: bool) -> Result<(), Failure> {
+        let bytes: Vec<u8> = tokens
+            .iter()
+            .map(|&t| u8::try_from(t).map_err(|_| Failure::Refused))
+            .collect::<Result<_, _>>()?;
+        match self.turns.last_mut() {
+            Some((Role::User, text)) if !at_fork => text.extend_from_slice(&bytes),
+            _ => self.turns.push((Role::User, bytes)),
+        }
+        Ok(())
     }
 }
 
@@ -146,12 +163,22 @@ impl Api {
         self.prefilled
     }
 
-    /// The assistant's answer to a session's context, which must end on
-    /// the user's turn: at most `params.max` bytes. Each message ending at
-    /// a fork point of the session's family is a cache breakpoint.
-    fn complete(&mut self, session: u32, params: Params) -> Result<Vec<u8>, Failure> {
-        let s = self.sessions.get(&session).ok_or(Failure::NoSession)?;
-        if !matches!(s.turns.last(), Some((Role::User, _))) {
+    /// How many sessions it holds.
+    #[cfg(test)]
+    pub fn sessions(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Whether `s`, the engine's `session`, ends at a fork point.
+    fn at_fork(&self, session: u32, s: &Session) -> bool {
+        (self.routing.breakpoints(s.owner.domain, session)).contains(&s.len())
+    }
+
+    /// The call for the assistant's answer to `s`, a context of `session`,
+    /// which must end on the user's turn. Each message ending at a fork
+    /// point of the session's family is a cache breakpoint.
+    fn complete(&self, session: u32, s: &Session, params: Params) -> Result<Call, Failure> {
+        if !s.ends_on_user() {
             return Err(Failure::Refused);
         }
         let breakpoints = self.routing.breakpoints(s.owner.domain, session);
@@ -181,30 +208,23 @@ impl Api {
             "prompt_cache_key": self.cache_key(s.owner),
             "prompt_cache_retention": self.lifetime.name(),
         });
-        let reply = http::post(
-            &self.address,
-            "/v1/chat/completions",
-            Some(&self.key),
-            &body,
-        )
-        .map_err(|e| match e {
-            // Too slow a request, or too many: not this one's fault.
-            http::Error::Status(408 | 429) => Failure::Unavailable,
-            http::Error::Status(400..=499) => Failure::Refused,
-            _ => Failure::Unavailable,
-        })?;
-        let text = reply["choices"][0]["message"]["content"]
-            .as_str()
-            .ok_or(Failure::Unavailable)?;
+        let (address, key) = (self.address.clone(), self.key.clone());
+        Ok(Box::new(move || {
+            http::post(&address, "/v1/chat/completions", Some(&key), &body)
+        }))
+    }
+
+    /// Counts the input tokens the provider computed for `reply`, and
+    /// returns them.
+    fn count(&mut self, reply: &Value) -> u64 {
         let usage = &reply["usage"];
         let input = usage["prompt_tokens"].as_u64().unwrap_or(0);
         let cached = usage["prompt_tokens_details"]["cached_tokens"]
             .as_u64()
             .unwrap_or(0);
-        self.prefilled += input.saturating_sub(cached);
-        // At most what was asked for, whatever the provider counts as a
-        // token.
-        Ok(text.bytes().take(params.max as usize).collect())
+        let computed = input.saturating_sub(cached);
+        self.prefilled += computed;
+        computed
     }
 }
 
@@ -252,53 +272,58 @@ impl Engine for Api {
     }
 
     fn append(&mut self, session: u32, tokens: &[u32]) -> Result<u64, Failure> {
-        let bytes: Vec<u8> = tokens
-            .iter()
-            .map(|&t| u8::try_from(t).map_err(|_| Failure::Refused))
-            .collect::<Result<_, _>>()?;
+        let s = self.sessions.get(&session).ok_or(Failure::NoSession)?;
+        let at_fork = self.at_fork(session, s);
         let s = self.sessions.get_mut(&session).ok_or(Failure::NoSession)?;
-        // A message ends at each fork point.
-        let at_fork = self
-            .routing
-            .breakpoints(s.owner.domain, session)
-            .contains(&s.len());
-        match s.turns.last_mut() {
-            Some((Role::User, text)) if !at_fork => text.extend_from_slice(&bytes),
-            _ => s.turns.push((Role::User, bytes)),
-        }
+        s.say(tokens, at_fork)?;
         Ok(0)
     }
 
-    fn generate(
+    fn generate(&mut self, session: u32, tokens: &[u32], params: Params) -> Result<Turn, Failure> {
+        let s = self.sessions.get(&session).ok_or(Failure::NoSession)?;
+        let mut asked = s.clone();
+        if !tokens.is_empty() {
+            asked.say(tokens, self.at_fork(session, s))?;
+        }
+        self.complete(session, &asked, params).map(Turn::Call)
+    }
+
+    fn answered(
         &mut self,
         session: u32,
         tokens: &[u32],
         params: Params,
+        answer: Answer,
+        time_us: u64,
     ) -> Result<(Vec<u32>, u64), Failure> {
-        let start = Instant::now();
-        let s = self.sessions.get(&session).ok_or(Failure::NoSession)?;
-        let (turns, last) = (s.turns.len(), s.turns.last().map_or(0, |t| t.1.len()));
+        let reply = answer.map_err(|e| match e {
+            // Too slow a request, or too many: not this one's fault.
+            http::Error::Status(408 | 429) => Failure::Unavailable,
+            http::Error::Status(400..=499) => Failure::Refused,
+            _ => Failure::Unavailable,
+        })?;
+        let text = reply["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or(Failure::Unavailable)?;
+        // At most what was asked for, whatever the provider counts as a
+        // token.
+        let bytes: Vec<u8> = text.bytes().take(params.max as usize).collect();
+        self.count(&reply);
         if !tokens.is_empty() {
             self.append(session, tokens)?;
         }
-        let bytes = match self.complete(session, params) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                // The provider keeps nothing: the turn's text goes.
-                if let Some(s) = self.sessions.get_mut(&session) {
-                    s.turns.truncate(turns);
-                    if let Some(t) = s.turns.last_mut() {
-                        t.1.truncate(last);
-                    }
-                }
-                return Err(e);
-            }
-        };
-        let time_us = start.elapsed().as_micros() as u64;
-        if let Some(s) = self.sessions.get_mut(&session) {
-            s.turns.push((Role::Assistant, bytes.clone()));
-        }
+        let s = self.sessions.get_mut(&session).ok_or(Failure::NoSession)?;
+        s.turns.push((Role::Assistant, bytes.clone()));
         Ok((bytes.into_iter().map(u32::from).collect(), time_us))
+    }
+
+    fn calls(&self, session: u32, request: &Request) -> bool {
+        match request {
+            Request::Generate { .. } => true,
+            Request::Fork { .. } => (self.sessions.get(&session))
+                .is_some_and(|s| s.ends_on_user() && !self.at_fork(session, s)),
+            _ => false,
+        }
     }
 
     fn close(&mut self, session: u32) -> Result<(), Failure> {
@@ -307,38 +332,27 @@ impl Engine for Api {
         Ok(())
     }
 
-    fn fork(&mut self, session: u32) -> Result<(u32, u64), Failure> {
-        let s = self
-            .sessions
-            .get(&session)
-            .ok_or(Failure::NoSession)?
-            .clone();
-        let (id, at) = (self.next, s.len());
-        let new = !self
-            .routing
-            .breakpoints(s.owner.domain, session)
-            .contains(&at);
+    fn fork(&mut self, session: u32) -> Result<(u32, u64, Option<Call>), Failure> {
+        let s = self.sessions.get(&session).ok_or(Failure::NoSession)?;
+        let (s, new) = (s.clone(), !self.at_fork(session, s));
+        let id = self.next;
         self.routing
-            .fork(s.owner.domain, session, id, at)
+            .fork(s.owner.domain, session, id, s.len())
             .ok_or(Failure::Refused)?;
         self.next += 1;
-        let user_last = matches!(s.turns.last(), Some((Role::User, _)));
+        // Writes the shared prefix once, for every copy to read.
+        let warm = Params {
+            max: 1,
+            temperature: 0,
+            seed: 0,
+        };
+        let call = (new && s.ends_on_user()).then(|| self.complete(session, &s, warm));
         self.sessions.insert(id, s);
-        if new && user_last {
-            // Writes the shared prefix once, for every copy to read.
-            let before = self.prefilled;
-            let warm = Params {
-                max: 1,
-                temperature: 0,
-                seed: 0,
-            };
-            if let Err(e) = self.complete(session, warm) {
-                let _ = self.close(id);
-                return Err(e);
-            }
-            return Ok((id, self.prefilled - before));
-        }
-        Ok((id, 0))
+        Ok((id, 0, call.transpose()?))
+    }
+
+    fn warmed(&mut self, answer: Answer) -> u64 {
+        answer.map_or(0, |reply| self.count(&reply))
     }
 }
 
