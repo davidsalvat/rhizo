@@ -43,8 +43,10 @@ pub trait Keyed {
 /// Runnable entries of one CPU: `(arrival, key, entry)`.
 type Queue<T> = VecDeque<(u64, u32, T)>;
 
-/// Sleeping entries: `(wake, order, key, entry)`.
-type Sleepers<T> = VecDeque<(u64, u32, u32, T)>;
+/// Sleeping entries: `(wake, order, key, entry)`; an entry removed from
+/// the middle leaves a hole (`None`) that keeps its place until the next
+/// compaction, and neither end is ever a hole.
+type Sleepers<T> = VecDeque<(u64, u32, u32, Option<T>)>;
 
 /// Where an entry was put: 12 bytes, as there are up to four for each
 /// sleeper.
@@ -111,8 +113,10 @@ impl Hints {
         if slots > self.slots.len() && more.try_reserve_exact(slots).is_ok() {
             more.resize(slots, Hint::default());
             self.slots = more;
-            for &(wake, order, key, _) in sleeping {
-                self.set(key, wake, order);
+            for &(wake, order, key, ref entry) in sleeping {
+                if entry.is_some() {
+                    self.set(key, wake, order);
+                }
             }
         }
         for (cpu, queue) in queues.iter().enumerate().take(64) {
@@ -187,6 +191,8 @@ pub struct Scheduler<T, F = ()> {
     /// most often the latest, joins at the back, neither moving the others
     /// (change `host-ops-per-cell`).
     sleeping: Sleepers<T>,
+    /// Holes among the sleepers (design D3 of `tree-in-parts`).
+    holes: usize,
     /// The number of the next entry put to sleep.
     order: u32,
     hints: Hints,
@@ -322,6 +328,7 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             queues: (0..cpus).map(|_| VecDeque::new()).collect(),
             arrivals: 0,
             sleeping: VecDeque::new(),
+            holes: 0,
             order: 0,
             hints: Hints::default(),
             waiting: BTreeMap::new(),
@@ -593,9 +600,14 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// `now`).
     pub fn sleep(&mut self, entry: T, wake_at: u64) {
         let key = entry.key();
+        if self.sleeping.len() == self.sleeping.capacity() {
+            // The room taken for the sleepers counts live ones: holes go
+            // before the list grows.
+            self.compact();
+        }
         let at = self.sleeping.partition_point(|e| e.0 <= wake_at);
         let order = self.order;
-        self.sleeping.insert(at, (wake_at, order, key, entry));
+        self.sleeping.insert(at, (wake_at, order, key, Some(entry)));
         self.order = order + 1;
         if self.sleeping.len() > self.hints.slots.len() || self.order == QUEUED {
             return self.number_again();
@@ -608,6 +620,7 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// slots as sleepers or more.
     #[cold]
     fn number_again(&mut self) {
+        self.compact();
         if self.sleeping.len() > self.hints.slots.len() {
             let slots = (2 * self.sleeping.len()).next_power_of_two();
             self.hints.slots = alloc::vec![Hint::default(); slots];
@@ -636,7 +649,48 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             looked();
             (e.0, e.1) < (at, order)
         });
-        (self.sleeping.get(i)?.2 == key).then_some(Place::Asleep(i))
+        let e = self.sleeping.get(i)?;
+        (e.2 == key && e.3.is_some()).then_some(Place::Asleep(i))
+    }
+
+    /// Takes the sleeper at `i` out. From the middle it leaves a hole, so
+    /// that nothing shifts (design D3 of `tree-in-parts`): holes at the
+    /// ends go at once, and all of them once they are half the sleepers.
+    fn take_sleeper(&mut self, i: usize) -> Option<(u64, T)> {
+        let (wake, entry) = match i {
+            0 => self.sleeping.pop_front().map(|e| (e.0, e.3))?,
+            _ if i + 1 == self.sleeping.len() => self.sleeping.pop_back().map(|e| (e.0, e.3))?,
+            _ => {
+                let e = self.sleeping.get_mut(i)?;
+                self.holes += 1;
+                (e.0, e.3.take())
+            }
+        };
+        self.trim();
+        if 2 * self.holes > self.sleeping.len() {
+            self.compact();
+        }
+        Some((wake, entry?))
+    }
+
+    /// Drops the holes at either end of the sleepers.
+    fn trim(&mut self) {
+        while self.sleeping.front().is_some_and(|e| e.3.is_none()) {
+            self.sleeping.pop_front();
+            self.holes -= 1;
+        }
+        while self.sleeping.back().is_some_and(|e| e.3.is_none()) {
+            self.sleeping.pop_back();
+            self.holes -= 1;
+        }
+    }
+
+    /// Drops every hole, the sleepers keeping their order.
+    fn compact(&mut self) {
+        if self.holes > 0 {
+            self.sleeping.retain(|e| e.3.is_some());
+            self.holes = 0;
+        }
     }
 
     /// Makes `entry`, known by `key` (unique among waiting entries), wait
@@ -687,12 +741,17 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
                 return;
             }
         }
-        let mut sleepers = self.sleeping.iter_mut().rev().peekable();
+        let mut sleepers = self
+            .sleeping
+            .iter_mut()
+            .rev()
+            .filter(|e| e.3.is_some())
+            .peekable();
         let mut deadlines = self.deadlines.iter().rev().peekable();
         loop {
             let entry = match (sleepers.peek(), deadlines.peek()) {
-                (Some(s), Some(&&(d, _))) if s.0 >= d => sleepers.next().map(|s| &mut s.3),
-                (Some(_), None) => sleepers.next().map(|s| &mut s.3),
+                (Some(s), Some(&&(d, _))) if s.0 >= d => sleepers.next().and_then(|s| s.3.as_mut()),
+                (Some(_), None) => sleepers.next().and_then(|s| s.3.as_mut()),
                 (_, Some(_)) => deadlines
                     .next()
                     .and_then(|(_, key)| self.waiting.get_mut(key))
@@ -721,7 +780,9 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     fn wake_sleepers(&mut self, cpu: usize, now: u64, mut f: impl FnMut(&mut T)) {
         // The due ones are at the front: no search, nothing else moves (an
         // entry a cap still holds goes back to sleep, later than `now`).
-        while let Some((_, _, key, mut entry)) = self.sleeping.pop_front_if(|e| e.0 <= now) {
+        // No hole is ever first.
+        while let Some((_, _, key, Some(mut entry))) = self.sleeping.pop_front_if(|e| e.0 <= now) {
+            self.trim();
             f(&mut entry);
             self.push(cpu, key, entry, true);
         }
@@ -815,14 +876,17 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// as runnable: what it waits for is checked again when it runs).
     pub fn remove(&mut self, key: u32) -> Option<(T, Option<u64>)> {
         if let Some(Place::Asleep(i)) = self.hinted(key) {
-            let (wake, _, _, entry) = self.sleeping.remove(i)?;
+            let (wake, entry) = self.take_sleeper(i)?;
             return Some((entry, Some(wake)));
         }
         if let Some(entry) = self.take_waiting(key).or_else(|| self.take(key)) {
             return Some((entry, None));
         }
-        let i = self.sleeping.iter().position(|e| e.2 == key)?;
-        let (wake, _, _, entry) = self.sleeping.remove(i)?;
+        let i = self
+            .sleeping
+            .iter()
+            .position(|e| e.2 == key && e.3.is_some())?;
+        let (wake, entry) = self.take_sleeper(i)?;
         Some((entry, Some(wake)))
     }
 
@@ -855,9 +919,11 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             self.share.dequeued(c, e.1);
             Some(e)
         });
-        queued
-            .map(|(_, _, e)| e)
-            .or_else(|| self.sleeping.pop_back().map(|e| e.3))
+        queued.map(|(_, _, e)| e).or_else(|| {
+            let entry = self.sleeping.pop_back()?.3;
+            self.trim();
+            entry
+        })
     }
 
     /// The entry known by `key` (runnable, waiting or sleeping).
@@ -868,7 +934,7 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
     /// The entry known by `key` (runnable, waiting or sleeping), mutably.
     pub fn find_mut(&mut self, key: u32) -> Option<&mut T> {
         match self.hinted(key) {
-            Some(Place::Asleep(i)) => return self.sleeping.get_mut(i).map(|e| &mut e.3),
+            Some(Place::Asleep(i)) => return self.sleeping.get_mut(i)?.3.as_mut(),
             Some(Place::Queued(cpu, i)) => return self.queues[cpu].get_mut(i).map(|e| &mut e.2),
             None => {}
         }
@@ -880,12 +946,12 @@ impl<T: Keyed, F: Share> Scheduler<T, F> {
             return self.queues[cpu].get_mut(i).map(|e| &mut e.2);
         }
         let mut asleep = self.sleeping.iter_mut();
-        asleep.find(|e| e.2 == key).map(|e| &mut e.3)
+        asleep.find(|e| e.2 == key && e.3.is_some())?.3.as_mut()
     }
 
     /// Number of entries, runnable, waiting and sleeping.
     pub fn len(&self) -> usize {
-        self.runnable() + self.waiting.len() + self.sleeping.len()
+        self.runnable() + self.waiting.len() + self.sleeping.len() - self.holes
     }
 
     /// Whether there is no entry at all.
@@ -984,7 +1050,10 @@ mod tests {
                 return Some((e, None));
             }
             let queued = self.queues.iter().flatten().map(|e| (e.1, &e.2, None));
-            let asleep = self.sleeping.iter().map(|e| (e.2, &e.3, Some(e.0)));
+            let asleep = self
+                .sleeping
+                .iter()
+                .filter_map(|e| Some((e.2, e.3.as_ref()?, Some(e.0))));
             let (_, e, wake) = queued.chain(asleep).find(|e| e.0 == key)?;
             Some((e, wake))
         }
@@ -1841,6 +1910,49 @@ mod tests {
                     prop_assert_eq!(want.is_some(), held.contains(&k), "key {}", k);
                 }
             }
+        }
+
+        /// Sleepers removed in any order, from the middle too, leave the
+        /// others in their order: they wake by time, equal times in the
+        /// order they went to sleep, and the count and the next wake agree
+        /// throughout (design D3 of `tree-in-parts`).
+        #[test]
+        fn removed_sleepers_leave_the_others_in_order(
+            wakes in proptest::collection::vec(0u64..8, 1..300),
+            gone in proptest::collection::vec(any::<prop::sample::Index>(), 0..300),
+            later in proptest::collection::vec(0u64..8, 0..20),
+        ) {
+            let mut s = Scheduler::new(1);
+            for (id, &t) in wakes.iter().enumerate() {
+                s.sleep(id as u32, t);
+            }
+            let mut model: Vec<(u64, usize)> = wakes.iter().copied().zip(0..).collect();
+            for g in gone {
+                if model.is_empty() {
+                    break;
+                }
+                let (t, id) = model.remove(g.index(model.len()));
+                prop_assert_eq!(s.remove(id as u32), Some((id as u32, Some(t))));
+                prop_assert_eq!(s.len(), model.len());
+                prop_assert_eq!(s.next_wake(), model.iter().map(|e| e.0).min());
+            }
+            // More go to sleep among the holes.
+            for (i, &t) in later.iter().enumerate() {
+                let id = wakes.len() + i;
+                s.sleep(id as u32, t);
+                model.push((t, id));
+            }
+            model.sort();
+            let mut woke = Vec::new();
+            for now in 0..8 {
+                while let Some(id) = s.next(0, now) {
+                    woke.push((now, id as usize));
+                }
+            }
+            let want: Vec<usize> = model.iter().map(|e| e.1).collect();
+            prop_assert_eq!(woke.iter().map(|e| e.1).collect::<Vec<_>>(), want);
+            prop_assert!(woke.iter().all(|&(now, id)| model.iter().any(|e| e.1 == id && e.0 == now)));
+            prop_assert!(s.is_empty());
         }
 
         /// Whatever the mix of adds, sleeps and steps, every entry comes out
