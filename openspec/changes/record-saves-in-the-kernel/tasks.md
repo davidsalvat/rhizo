@@ -1,10 +1,15 @@
 # Tasks
 
+- [x] 0.1 What needs no new protocol: the record of a load has the size and
+  CRC-32C of the bytes the kernel took, in as many records as it takes (D4),
+  and `rhizo`'s `saved` and `loaded` records the CRC that crossed (D3); verify
+  `cargo xtask test --only control`: the kernel's record of a rebuilt diff's
+  load and `rhizo`'s name one CRC, which is not the diff file's
 - [ ] 1.1 `rhizo-control`: kind `saved` (35), the rights byte of `scoped`,
   version 14 (D1, D5, D6); verify `cargo test -p rhizo-control`: round trips,
   an unknown bit refused, a scope without the right not said in version 13
-- [ ] 1.2 The kernel records every save before it connects, a cut one again,
-  and a load's size and CRC (D1, D2, D4); verify `cargo xtask test --only
+- [ ] 1.2 The kernel records every save before it connects, a cut one again
+  (D1, D2); verify `cargo xtask test --only
   control`: a save of each kind leaves one record whose size and CRC are those
   of the bytes received; a listener that closes halfway leaves two, and one
   that refuses says 0 bytes
@@ -14,8 +19,8 @@
   cell's output, a save is refused, its listener gets no connection, and the
   same save succeeds once the host reads. The pull request has the time the
   wait adds to a save
-- [ ] 1.4 `rhizo`'s records carry the CRC that crossed (D3); verify the same
-  step: the diff saved and loaded there joins the kernel's records by it
+- [ ] 1.4 The kernel's record of a save and `rhizo`'s name one CRC (D3);
+  verify the same step, with the diff saved there
 - [ ] 2.1 The kernel refuses a scope without the right (D5); verify the same
   step: `save`, `--track`, `--since`, `--tree`, `--with-views`, and the save of
   a cell the client froze into a template, are each refused and audited, no listener gets a connection, and
