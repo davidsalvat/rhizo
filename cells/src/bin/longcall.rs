@@ -1,4 +1,4 @@
-//! One system call over 8 MiB (`writev`: 1,024 entries), of the kind its
+//! One system call over 8 MiB (`getrandom`: 16, `writev`: 1,024 entries), of the kind its
 //! argument names (change `bound-long-calls`): makes it three times, each on
 //! memory or a file made in short calls, and prints `<kind> <first> <shortest>`, in nanoseconds.
 #![no_std]
@@ -108,11 +108,15 @@ fn timed(nr: usize, a: [usize; 6]) -> (usize, u64) {
 fn once(kind: &[u8]) -> u64 {
     match kind {
         b"getrandom" => {
-            let at = small_pages();
-            let (n, ns) = timed(nr::GETRANDOM, [at, LEN, 0, 0, 0, 0]);
-            check(n == LEN, "all of it");
-            unmap(at);
-            ns
+            // Two in a row, of twice the length: a call lasts well over the
+            // time slice, and nothing gives the CPU up between them.
+            let at = map(0, 2 * LEN, READ_WRITE, 0);
+            let (n, ns) = timed(nr::GETRANDOM, [at, 2 * LEN, 0, 0, 0, 0]);
+            check(n == 2 * LEN, "all of it");
+            let (n, again) = timed(nr::GETRANDOM, [at, 2 * LEN, 0, 0, 0, 0]);
+            check(n == 2 * LEN, "all of it again");
+            ok(nr::MUNMAP, [at, 2 * LEN, 0, 0, 0, 0]);
+            ns.min(again)
         }
         b"mmap" => {
             let (at, ns) = timed(

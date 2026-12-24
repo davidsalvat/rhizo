@@ -5,7 +5,7 @@ Each task is one pull request. No metric may get worse; `syscall`,
 
 ## 0. First: a descriptor replaced under a call
 
-- [ ] 0.1 Closing or replacing a descriptor ends the pending calls of other
+- [x] 0.1 Closing or replacing a descriptor ends the pending calls of other
   threads on it (D6), before any other task. Verify: a test for each of a
   pipe, a stream socket, `accept` and a file on a volume, reading and
   writing where both exist, with the thread waiting and with it woken; each
@@ -19,8 +19,8 @@ Each task is one pull request. No metric may get worse; `syscall`,
   long call of each kind, and the longest request of the host meanwhile
   (the asker shared with the test of #549, agreed with its owner). Verify:
   the times of the design's table on KVM replace the estimates.
-- [ ] 1.2 The look, the mark in `done`, signals that wait, the open call of a
-  cell with several threads (D1, D2, D4), and `getrandom`. Verify: host
+- [ ] 1.2 The look, the mark in `done`, signals that wait (D1, D2), and
+  `getrandom`. Verify: host
   tests with the CPU asked for after every piece: the whole count, a handler runs after the call, a fatal signal ends the cell
   before it, another thread's call is served between two pieces; a cell
   suspended, loaded and copied in the middle; hostile files (`done` with bit
@@ -29,7 +29,8 @@ Each task is one pull request. No metric may get worse; `syscall`,
 
 ## 2. Memory
 
-- [ ] 2.1 `munmap`, `mprotect`, `mmap` and `brk` (D3). Verify: host tests, cut
+- [ ] 2.1 `munmap`, `mprotect`, `mmap` and `brk` (D3), and the open call of a
+  cell with several threads (D4). Verify: host tests, cut
   after every piece, compared with the same calls uncut by a property test
   over random ranges; a thread that maps in the done part keeps its memory;
   `MAP_FIXED` over memory another thread reads, on 4 CPUs; a cell suspended

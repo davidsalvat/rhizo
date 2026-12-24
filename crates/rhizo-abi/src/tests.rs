@@ -14,6 +14,8 @@ pub(crate) struct FakeServices {
     pub(crate) clock: u64,
     /// Bytes the cell may still store (`None`: unlimited).
     pub(crate) room: Option<u64>,
+    /// The most frames a cell without a memory limit may hold (`None`: any).
+    pub(crate) most: Option<u64>,
     /// Word 0 of the FP/SIMD state "in the CPU" (`save_fp`), if any.
     cpu_fp: Option<u64>,
     /// The memory cells share (`memory`).
@@ -28,6 +30,10 @@ pub(crate) struct FakeServices {
     pub(crate) aside: Option<u64>,
     /// Calls of `fp_replaced`.
     pub(crate) fp_replaced: u32,
+    /// Random bytes given.
+    pub(crate) random: u64,
+    /// Whether every piece of a long call is told to give up the CPU.
+    pub(crate) wanted: bool,
 }
 
 impl Console for FakeServices {
@@ -48,8 +54,15 @@ impl Services for FakeServices {
     }
     fn random(&mut self, out: &mut [u8]) {
         out.fill(0xa5);
+        self.random += out.len() as u64;
     }
-    fn can_store(&mut self, bytes: u64) -> bool {
+    fn wanted(&mut self, _cell: u32, _began: &mut u64) -> bool {
+        self.wanted
+    }
+    fn can_store(&mut self, bytes: u64, holds: u64) -> bool {
+        if self.most.is_some_and(|most| holds > most) {
+            return false;
+        }
         match &mut self.room {
             None => true,
             Some(room) if *room >= bytes => {
@@ -59,9 +72,9 @@ impl Services for FakeServices {
             Some(_) => false,
         }
     }
-    fn set_aside(&mut self, bytes: u64, _: u64) -> bool {
+    fn set_aside(&mut self, bytes: u64, _: u64, holds: u64) -> bool {
         assert_eq!(self.aside, None, "released before");
-        let ok = self.can_store(bytes);
+        let ok = self.can_store(bytes, holds);
         self.aside = ok.then_some(bytes);
         ok
     }
@@ -235,7 +248,7 @@ impl World {
         self.io = match thread.wait {
             Wait::Io { until } => {
                 assert_eq!(out, Outcome::Block);
-                thread.wait = Wait::Ready;
+                thread.wait = Wait::Again;
                 self.deadline = until;
                 Some(until)
             }
@@ -2043,9 +2056,9 @@ fn a_pipe_write_wakes_the_threads_of_the_cell_waiting_on_descriptors() {
     w.switch_to(main);
     w.poke(DATA + 0x300, b"x");
     assert_eq!(w.call(WRITE, &[1, DATA + 0x300, 1]).0, 1);
-    assert_ne!(w.thread(6).wait, Wait::Ready, "the console is no pipe");
+    assert!(!w.thread(6).wait.is_ready(), "the console is no pipe");
     assert_eq!(w.call(WRITE, &[wr, DATA + 0x300, 1]).0, 1);
-    assert_eq!(w.thread(6).wait, Wait::Ready, "it reads again");
+    assert_eq!(w.thread(6).wait, Wait::Again, "it reads again");
 }
 
 #[test]
@@ -2103,7 +2116,7 @@ fn futex_waits_block_and_wakes_wake() {
         1
     );
     assert_eq!(w.thread(7).wait, Wait::Ready);
-    assert_ne!(w.thread(6).wait, Wait::Ready);
+    assert!(!w.thread(6).wait.is_ready());
     assert_eq!(
         w.call(FUTEX, &[word, FUTEX_WAKE, 0]).0,
         1,

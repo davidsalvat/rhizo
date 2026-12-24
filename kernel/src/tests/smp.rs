@@ -106,7 +106,7 @@ fn kernel_globals_are_safe_across_cpus() {
 
 /// Asks for `bytes` for a copy; 1 if they were set aside.
 fn ask(bytes: u64) -> u64 {
-    memory::set_aside(bytes, 0).into()
+    memory::set_aside(bytes, 0, 0).into()
 }
 
 /// CPUs that ask at once for more than half of what cells may take are not
@@ -507,7 +507,7 @@ fn host_operations_leave_other_cells_running() {
 /// A cell makes one long system call of each kind while the host asks for
 /// the cell every millisecond: prints how long the call took, the first time
 /// and the shortest, and the longest time between two answers to the host
-/// (change `bound-long-calls`, task 1.1).
+/// (spec `scheduling`, "Long system calls give up the CPU").
 fn long_calls_and_the_host_that_waits() {
     let kinds = [
         "getrandom",
@@ -539,8 +539,18 @@ fn long_calls_and_the_host_that_waits() {
         });
         let (ending, output) = ended(&host, id);
         assert_eq!(ending, Ending::Exit(0), "{output}");
+        // Those that give up the CPU: the host waits for a piece, or for the
+        // end of a slice, not for a call, let alone two.
+        if kind == "getrandom" {
+            let shortest = output.trim_end().rsplit(' ').next();
+            let shortest: u64 = shortest.and_then(|n| n.parse().ok()).expect("a time");
+            assert!(
+                longest < shortest,
+                "{longest} ns for calls of {shortest} ns"
+            );
+        }
         let line = alloc::format!(
-            "long call over 8 MiB: {} ns, host waited {longest} ns\n",
+            "long call: {} ns, host waited {longest} ns\n",
             output.trim_end()
         );
         arch::console::BootConsole.write_bytes(line.as_bytes());

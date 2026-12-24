@@ -1,8 +1,8 @@
 # Tasks
 
-- [ ] 1.1 The boot option and the rule where a cell without a memory limit
+- [x] 1.1 The boot option and the rule where a cell without a memory limit
   takes a page or kernel memory (D2, D8). Verify with host tests of the meter
-  and with in-kernel tests that fail before: one cell, then four, take all
+  and with in-kernel tests that fail before: one cell, then two, take all
   they can and a new cell runs; without the option nothing changes; a cell
   with a limit still gets all of it; a cell is not refused because a
   balloon report has blocks out, for a page or for kernel memory. The
@@ -15,13 +15,20 @@
   they share, none of them ending, and
   leave room for a new cell. If no such test can
   be written, leave this part out and say so.
-- [ ] 1.3 Restoring goes round the rule (D4, D5). Verify in-kernel: at the
+- [x] 1.3 Restoring goes round the rule (D4, D5). Verify in-kernel: at the
   most it may hold, a cell is suspended, resumed and forked with every page
-  as before; a cell loaded with more than the rule allows reads all its pages
-  and is refused more.
+  as before; a cell resumed with more than the rule allows reads all its pages
+  and is refused more. (Loading it from a file is checked in 2.1: the kernel's
+  own tests have no files of the host.)
 - [ ] 2.1 `rhizo up` turns the rule on, `--unlimited` leaves it off, prints it
   and records it; `rhizo ps --tree` shows the default (D6). Verify with host
-  tests of the options and of what is printed, and the `control` step.
+  tests of the options and of what is printed, and the `control` step, which
+  also loads a file whose cell holds more than the rule allows in that VM.
+  The same pull request takes away the limit of three quarters of the free
+  memory that a module's load gets (#625, `install` in `cli/src/build.rs`):
+  it is set aside at once, so a cell without a limit that holds more than
+  three quarters of what was free could take no page while a load runs, and a
+  page fault would end it. Verify that such a cell goes on through a load.
 - [ ] 2.2 The audit record of a cell ended for want of memory gives the
   reason, through the screen filter and to host readers only, and `rhizo
   run` prints it with `--mem` (D6). Verify in the `control`

@@ -136,10 +136,10 @@ pub(super) fn image_frames() -> Vec<u64> {
 
 /// Sets memory aside for a copy a cell is about to make, dropping the images
 /// kept loaded if that is what it takes ([`memory::set_aside`]).
-pub(super) fn set_aside(bytes: u64, counted: u64) -> bool {
-    memory::set_aside(bytes, counted) || {
+pub(super) fn set_aside(bytes: u64, counted: u64, holds: u64) -> bool {
+    memory::set_aside(bytes, counted, holds) || {
         drop_images();
-        memory::after_report(|| memory::set_aside(bytes, counted).then_some(())).is_some()
+        memory::after_report(|| memory::set_aside(bytes, counted, holds).then_some(())).is_some()
     }
 }
 
@@ -148,9 +148,16 @@ pub(super) fn set_aside(bytes: u64, counted: u64) -> bool {
 /// its callers keep the shape they had before the wait for a report.
 #[inline(never)]
 pub(crate) fn cells_may_take(bytes: u64) -> bool {
-    memory::cells_may_take(bytes) || {
+    cell_may_hold(bytes, 0)
+}
+
+/// [`cells_may_take`], for a cell without a memory limit that would then
+/// hold `holds` frames (design D2 of `finite-default-limits`).
+#[inline(never)]
+pub(crate) fn cell_may_hold(bytes: u64, holds: u64) -> bool {
+    memory::cell_may_hold(bytes, holds) || {
         drop_images();
-        memory::after_report(|| memory::cells_may_take(bytes).then_some(())).is_some()
+        memory::after_report(|| memory::cell_may_hold(bytes, holds).then_some(())).is_some()
     }
 }
 

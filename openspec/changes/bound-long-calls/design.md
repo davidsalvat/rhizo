@@ -71,10 +71,13 @@ A call with a long range works in pieces. After each piece that is not the
 last it looks once:
 
 - **the host wants the cell:** `CLAIM` holds its number (one load), or
-- **the slice is over:** the clock has passed the end of the slice.
+- **its time is up:** the call has run for a time slice (10 ms) since the
+  first look of this turn. The slice itself has no end written down: a cell
+  gives up its CPU at the second timer tick. So a call keeps its own time,
+  and a switch of cells pays nothing for it.
 
-The second is needed as much as the first. On a VM with one CPU the host
-runs on that CPU, so it claims nothing: it waits for the slice to end.
+The second is needed as much as the first. The CPU the host runs on runs
+cells too, and there it claims nothing: it waits for the slice to end.
 
 If either holds, the call stores its progress (D2), the thread goes back to
 its instruction and stays runnable, and the call gives `Outcome::Yield`.
@@ -106,13 +109,14 @@ ask for the CPU at any piece.
 
 `Thread::done` holds the progress. Two kinds of call use it:
 
-- **Calls that count bytes** (`read`, `write` and their variants,
-  `getrandom`, the console): the bytes moved, as blocking and volume writes
+- **Calls that count bytes** (`read`, `write` and their variants, the
+  console): the bytes moved, as blocking and volume writes
   have it today.
-- **Memory calls**: 2 MiB units of address space done, as they stop only at
-  a 2 MiB boundary, with **bit 31** set. Counts end at `0x7fff_f000`, so the
-  bit is free. A memory call goes on only from a value with the bit; any
-  other it takes as 0.
+- **Calls with no count to end with**: the pieces done, with **bit 31** set
+  (`Thread::CUT`): 2 MiB units of address space for memory calls, as they
+  stop only at a 2 MiB boundary, and pieces of 16 KiB for `getrandom`.
+  Counts end at `0x7fff_f000`, so the bit is free. Such a call goes on only
+  from a value with the bit; any other it takes as 0.
 
 **Signals.** Today a signal turns `done` into the result of the call. That
 is right for a write that waits, and wrong here: Linux does not end a
@@ -120,6 +124,8 @@ is right for a write that waits, and wrong here: Linux does not end a
 result. The rule becomes:
 
 - a signal that ends the cell does so between two pieces;
+- a thread that faults between two pieces (its code page is gone) enters its
+  handler with the call not made: it is made from its start after it;
 - any other leaves a thread that is *runnable* with progress to go on. When
   the call ends, the handler runs. If the call comes to wait, for room or a
   disk, the signal ends it there with its count, as it does today.
@@ -209,7 +215,8 @@ While such a call is cut:
   It is not looked into first, as the hole it met may be the call's.
 
 This is looked at only where a cell has several threads and takes its lock
-already. A cell with one thread pays nothing.
+already. A cell with one thread pays nothing. It comes with the memory calls
+(task 2.1), the first to need it.
 
 ## D5. What is not cut by a piece of the range
 
@@ -225,7 +232,7 @@ already. A cell with one thread pays nothing.
 
 ## D6. A descriptor closed or replaced under a call
 
-**The fault, by reading, in main today.** A call that waits is made again
+**The fault (#634, fixed by task 0.1).** A call that waits is made again
 from its instruction, and looks its descriptor up again. If thread A waits
 in `write(5, secret)`, and thread B closes 5 and opens a socket that gets
 number 5, A's call sends its bytes to the socket. A `read` takes another
@@ -245,7 +252,24 @@ come first. Pending means waiting, or woken and not yet back in its call.
   file. A program that closes a descriptor another thread is using cannot
   count on more.
 - **Which call it is** is read from the thread's registers, as its call
-  would be: number and first argument.
+  would be: number and arguments (`Sys::uses` lists the calls).
+- **The thread ends its call itself**, at its next entry to the kernel. The
+  one that closes only marks it, before it closes: a woken thread may run on
+  another CPU already, with its registers there. The cell lock puts the mark
+  and the call in an order. With `O_SYNC`, the call waits for the commit of
+  its bytes first.
+- **The mark outlives the other threads.** The one that closed may end
+  before the marked one enters the kernel, and leave the cell with one
+  thread: that thread looks at its mark all the same.
+- **A signal handler** never sees the mark. A signal that comes after it
+  waits for the call to end. A thread that faults before it makes its call
+  again (its code page is gone) enters its handler with the call over. A call
+  that a handler interrupted before the close is made afresh after it, with
+  `SA_RESTART`, on the file the number names then. Linux does the same.
+- **Calls with a directory's descriptor** (`openat` and its kind) end too,
+  even with an absolute path, where Linux does not use the number. They wait
+  only for a volume's disk. To tell them apart would mean reading the path in
+  another thread's call.
 - **Woken and not yet back** looks like a thread that computes: both are
   runnable. A thread that has not made its call yet must not be ended, as
   its call may rightly mean the new file. So a wake marks the thread, and
@@ -255,7 +279,8 @@ come first. Pending means waiting, or woken and not yet back in its call.
   with the deadline it had. The format has that wait already, and a cell new
   to the scheduler makes all such calls again. A thread waiting for a disk
   is saved the same way: today it is saved as one that computes. So the rule
-  holds after a load too, with no new format version.
+  holds after a load too, with no new format version. A call a close ended
+  is saved as over: its result set, or a wait for its commit.
 - **`epoll_wait`** ends too when its own number is replaced: it could take
   events of another instance, and some events are given only once.
 - **`poll` and `select`** need nothing. They read their list again and may
