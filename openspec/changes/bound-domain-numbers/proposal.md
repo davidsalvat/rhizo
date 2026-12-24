@@ -38,6 +38,18 @@ generation goes up as in every resume, and nothing else runs from that state: a
 snapshot in the kernel is resumed once. One loaded from bytes is a new cell and
 never has its source's number.
 
+Who still knows a cell by its old number, and reaches it again when it is kept:
+
+| Holder | With the number kept |
+|---|---|
+| A signal sent while it was suspended, filed or held | No change: these name the cell by its kernel identifier, and follow it in every resume |
+| A program that kept the number (the reply to its `spawn` or `add`, an approval it was shown, `si_pid`) | Its next `kill` reaches the cell, where before it got `ESRCH`. Right: it is the same cell, and each `kill` checks anew that the caller is its ancestor or holds the signal right on it |
+| Senders' numbers (`si_pid`) in signals the cell sent | Still name the cell that sent them |
+| The cell itself | `kill` and `tgkill` with the number it read before work, where before they got `ESRCH` |
+| Handles, `pidfd_send_signal`, observers, input, requests, approvals waiting | No change: by kernel identifier, label or request number, never by this one |
+| A parent that waits for its child | No change: there is no `wait` by number; it hears of an end on a channel |
+| Numbers inside a saved file | No change: a cell loaded from a file starts a domain of its own, or is a copy with a number of its own |
+
 ## Out of scope
 
 A limit on how fast a cell makes children (issue #566).

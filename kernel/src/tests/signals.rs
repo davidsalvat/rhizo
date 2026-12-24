@@ -255,14 +255,28 @@ fn signal_between_cells() {
 
 /// A signal sent to a suspended cell waits for its resume, and is posted
 /// then (design D8): its handler, back with it, gets the sender's number.
+/// The same whether it comes back under a new number or, in a domain that
+/// has none left, under the one the signal was sent to (change
+/// `bound-domain-numbers`).
 fn signal_to_suspended_cell() {
+    [false, true].map(signal_while_suspended);
+}
+
+/// One round of [`signal_to_suspended_cell`]; `kept`: the target keeps its
+/// number.
+fn signal_while_suspended(kept: bool) {
     let mut host = Host::new();
     let (sender, target) = sender_and_target(&mut host);
     let snapshot = host.suspend(target).expect("suspend");
     host.run(|h| h.output(sender) == Some(SENT.as_bytes()));
+    if kept {
+        host.set_next_number(sender, 1 << 31);
+    }
     let resumed = host
         .resume(snapshot, Resume::Eager, true, false)
         .expect("resume");
+    let number = host.tree().get(resumed).map(|n| n.pid());
+    assert_eq!(number, Some(if kept { 2 } else { 3 }));
     host.run(|h| h.finished(resumed).is_some());
     let out = "SIGTERM from 1 uid 0 code 0\nkill parent: -1 errno 3\n";
     assert_eq!(ended(&host, resumed), (Ending::Exit(0), out.into()));

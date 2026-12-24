@@ -171,7 +171,7 @@ fn a_domain_out_of_numbers_keeps_its_cells() {
     host.set_next_number(asker, LAST + 1);
     records();
     host.run(|h| h.finished(asker).is_some());
-    let enomem = (Ending::Exit(1), "fork 12\n".into());
+    let enomem = (Ending::Exit(1), "kernel 0\nfork 12\n".into());
     assert_eq!(ended(&host, asker), enomem, "a child");
     assert_eq!(records(), 1, "why, for the operator");
 
