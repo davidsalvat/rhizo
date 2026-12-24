@@ -827,7 +827,7 @@ fn two_threads_write_one_clean_large_page() {
     for how in [Resume::Eager, Resume::Lazy] {
         let mut host = Host::new();
         for (mode, pages) in [(&b"two"[..], 16), (b"twomany", 80)] {
-            let (snapshot, _) = ballast_diffed(&mut host, mode, how);
+            let (snapshot, _) = diffed(&mut host, "copies", mode, how);
             assert_eq!(written(&snapshot), small_pages(pages), "{how:?}");
             ballast_end(&mut host, snapshot, how);
         }
