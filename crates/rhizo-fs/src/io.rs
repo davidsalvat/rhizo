@@ -455,19 +455,9 @@ impl Tables {
     /// Writes a pipe: as many bytes as fit (a write of at most
     /// [`PIPE_BUF`] bytes whole or not at all); `Again` if none fit, `Pipe`
     /// once every read end is closed.
-    #[inline(always)] // called from one place, on a gated path
+    #[inline(always)] // on a gated path
     pub fn write_pipe(&mut self, fd: Fd, bytes: &[u8]) -> Result<usize> {
-        let (i, write) = self.pipe_of(fd)?;
-        if !write {
-            return Err(Error::BadFd);
-        }
-        let Object::Pipe { data, readers, .. } = self.object(i) else {
-            unreachable!("pipe descriptions refer to pipes")
-        };
-        if *readers == 0 {
-            return Err(Error::Pipe);
-        }
-        let room = PIPE_CAP - data.len();
+        let (i, room) = self.room_of(fd)?;
         if room == 0 || (bytes.len() <= PIPE_BUF && room < bytes.len()) {
             return Err(Error::Again);
         }
@@ -478,6 +468,27 @@ impl Tables {
         }
         self.changes += 1;
         Ok(n)
+    }
+
+    /// Bytes a write to pipe `fd` has room for; `Pipe` once every read end
+    /// is closed.
+    pub fn pipe_room(&self, fd: Fd) -> Result<usize> {
+        self.room_of(fd).map(|(_, room)| room)
+    }
+
+    #[inline(always)]
+    fn room_of(&self, fd: Fd) -> Result<(u32, usize)> {
+        let (i, write) = self.pipe_of(fd)?;
+        if !write {
+            return Err(Error::BadFd);
+        }
+        let Object::Pipe { data, readers, .. } = self.object(i) else {
+            unreachable!("pipe descriptions refer to pipes")
+        };
+        if *readers == 0 {
+            return Err(Error::Pipe);
+        }
+        Ok((i, PIPE_CAP - data.len()))
     }
 
     fn event_of(&self, fd: Fd) -> Result<u32> {

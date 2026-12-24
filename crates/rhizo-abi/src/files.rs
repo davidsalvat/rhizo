@@ -215,15 +215,16 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
             let n = write_file(cx, thread, fd, addr, len, offset);
             written(cx, thread, fd, n)
         }
+        Ok(Kind::Pipe) if offset.is_none() => poll::write_pipe(cx, fd, addr, len, &mut thread.done),
+        Ok(Kind::Socket) if offset.is_none() => sockets::send(cx, fd, addr, len, &mut thread.done),
         _ if thread.done != 0 => moved(thread),
         Err(e) => err(e),
         // Opened with `O_PATH`: no input or output.
         Ok(Kind::Handle) => -EBADF,
         Ok(_) if offset.is_some() => -ESPIPE,
         Ok(Kind::Console) => console(cx, cell, addr, len),
-        Ok(Kind::Pipe) => poll::write_pipe(cx, fd, addr, len),
+        Ok(Kind::Pipe | Kind::Socket) => -ESPIPE, // answered above
         Ok(Kind::Event) => poll::write_event(cx, fd, addr, len),
-        Ok(Kind::Socket) => sockets::send(cx, fd, addr, len, 0),
         Ok(Kind::Epoll) => -EINVAL,
     }
 }
