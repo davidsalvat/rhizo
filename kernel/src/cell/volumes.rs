@@ -846,7 +846,11 @@ impl Host {
     /// Grants attached volume `to.name` as [`grant_volume`](Self::grant_volume)
     /// says.
     fn grant_attached(&mut self, to: &Receiver) -> Result<u32, VolumeError> {
-        let (v, _) = Self::view_on(&to.name)?;
+        let (v, _) = Self::view_on(&to.name).inspect_err(|e| {
+            if matches!(e, VolumeError::Grant(_)) {
+                self.leave_unheld(&to.name); // no number for its view
+            }
+        })?;
         let granted = self.grant_view(v, to.cell, &to.at, to.write, &to.label);
         granted.map_err(|e| {
             self.leave_unheld(&to.name);
@@ -869,7 +873,14 @@ impl Host {
                 false => VolumeError::Disk,
             });
         }
-        let v = view.unwrap_or_else(|| number_view(volume.clone(), 0, true));
+        let v = match view {
+            Some(v) => v,
+            None => {
+                let v = view_number().ok_or(VolumeError::Grant(rhizo_cap::Error::NoMemory))?;
+                enter_view(v, volume.clone(), 0, true);
+                v
+            }
+        };
         STORE.with(|s| {
             let a = s.attached.iter_mut().find(|a| a.volume.same(&volume));
             let a = a.expect("still attached");
