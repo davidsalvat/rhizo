@@ -628,7 +628,7 @@ pub fn new_passphrase() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::module::{Manifest, ModuleFile, Toml};
+    use crate::module::{Contents, Manifest, ModuleFile, Toml};
 
     /// scrypt limits that keep the tests fast (N = 2^10, 1 MiB).
     const LOW: (u64, u64) = (32_768, 16 << 20);
@@ -660,7 +660,7 @@ mod tests {
     fn module(name: &str) -> Vec<u8> {
         let text = format!("arch = \"aarch64\"\nname = \"{name}\"\nversion = \"2.1.3\"\n");
         let manifest = Manifest::new(Toml::decode(&text).unwrap()).unwrap();
-        ModuleFile::build(b"RHZSNAP1 snapshot bytes", &manifest)
+        ModuleFile::build(&Contents::Snapshot(b"RHZSNAP1 snapshot bytes"), &manifest)
     }
 
     /// `bytes` signed by `key` with trusted comment `trusted`.
