@@ -107,6 +107,15 @@ meanwhile. As there, cells run for at least as long as the part took.
 100 cells that compute, a 1 GiB cell would need 4 slices, one turn of the
 queue each: about 4 s. By parts it takes about 64 ms however many there are.
 
+**A cell ended by another cell** is not one of these. The only way is `SIGKILL`
+through a handle with the `signal` right: no request on the kernel endpoint
+ends a cell, and the `control` right gives none. Today the host ends the target
+when it posts the notice (`post_notice`), all of it at once, and nobody pays. It
+will do the first 8 steps, charged to the target (D5), and put the rest back as
+an ending cell (D2). The 8 steps are for all the `SIGKILL`s of one turn
+together: past them a target starts in its own slices, so that many signals at
+once are not one long hold. The operator's own `SIGKILL` is a kill as above.
+
 `Host::kill` stays as it is for in-kernel tests and for cells that never ran:
 it runs every step at once.
 
@@ -168,9 +177,11 @@ another's memory.
   ends, count in its last slice, for its domain's weight and its CPU caps.
   Today nobody pays for them, so a domain gains up to 0.5 ms of CPU with each
   child that takes 16 MiB and ends. The same holds for the cells that end
-  because their parent did: the host frees them, and charges the time to each
-  before it leaves the tree. Otherwise the 16 MiB would only move to a
-  grandchild. A cell
+  because their parent did, and for those another cell ends with `SIGKILL`: the
+  host frees them, and charges the time to each before it leaves the tree.
+  Otherwise the 16 MiB would only move to a grandchild, or the parent would
+  signal the child instead of letting it exit. The ended cell's domain pays,
+  not the sender's: the memory was its own. A cell
   ended for its CPU quota goes on freeing past it, or it would never end. A
   subtree past its CPU cap waits for the next period, holding its own memory
   only. What the operator kills, the host pays for, as today: no cell can ask
@@ -233,7 +244,7 @@ machinery on the page fault's path.
 |---|---|
 | End | One subtraction and test for each page table and 2 MiB page given back. Entries are cleared only by a step that stops |
 | Fork | Nothing: whether pages are pending is asked today |
-| The charge of an end | Nothing for a cell that ends by itself, by reading: `give_back` charges its last slice before freeing, and will do it after. One charge a cell for those that end with their parent, only while cells share by weight. `crowded_end` and `crowded_kill` are kills by the host and charge nothing. Task 1.1 counts it |
+| The charge of an end | Nothing for a cell that ends by itself, by reading: `give_back` charges its last slice before freeing, and will do it after. One charge a cell for those that end with their parent, and for those ended by `SIGKILL`, only while cells share by weight. `crowded_end` and `crowded_kill` are kills by the host and charge nothing. Task 1.1 counts it |
 | A slice's start | Nothing: an ending cell uses the test a parked cell uses |
 | A failed fault or `mmap` | One load, on the way to a refusal |
 | Live cells | At most 16 bytes, of about 28.5 KiB |

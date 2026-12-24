@@ -21,10 +21,10 @@ SHALL run none of its code in them.
 
 ### Requirement: The time of an end is charged
 
-The time spent freeing a cell that ended by itself, or because its parent
-ended, SHALL be charged to that cell from the first page: to its domain's
-weight and to the CPU caps it is under. What the operator kills SHALL be
-charged to no cell.
+The time spent freeing a cell that ended SHALL be charged to that cell from the
+first page, to its domain's weight and to the CPU caps it is under, whoever
+ended it: itself, the end of its parent, or a signal from another cell. Only
+what the operator kills SHALL be charged to no cell.
 
 #### Scenario: Children that take memory and exit
 - **WHEN** a domain's cells make children that take 16 MiB in 4 KiB pages and exit, over and over, beside a domain of the same weight that computes, on one CPU
@@ -32,6 +32,10 @@ charged to no cell.
 
 #### Scenario: Children that end with their parent
 - **WHEN** the children that exit are small, and each has a child holding 16 MiB that ends with it
+- **THEN** the first domain gets no more CPU than its share, the freeing included
+
+#### Scenario: Children ended by a signal
+- **WHEN** the children do not exit, and their parent ends each with `SIGKILL` through its handle
 - **THEN** the first domain gets no more CPU than its share, the freeing included
 
 ### Requirement: An ending cell counts until its memory is free

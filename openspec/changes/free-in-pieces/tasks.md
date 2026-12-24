@@ -33,8 +33,9 @@ change is archived after `tree-in-parts`, one of whose requirements it modifies.
   ending cell writes and ends meanwhile, on 4 CPUs; suspend, copy, freeze and
   input find no live cell; a cell past its CPU quota, and one under a CPU cap,
   still end; no frame is lost; the shares of the scenario "Children that take
-  memory and exit", with children of 16 MiB, and with grandchildren that end with
-  their parent (fails on main).
+  memory and exit", with children of 16 MiB, with grandchildren that end with
+  their parent, and with children ended by `SIGKILL` (each fails on main); many
+  large cells ended by `SIGKILL` in one turn, with `ps` answered meanwhile.
 - [ ] 2.2 The host's kills by parts, inside one cell too, and walks that meet an
   ending cell (D3). Verify: `ps` is answered while a large cell is killed; a
   `kill --tree` and a `suspend --tree` over an ending cell; the kill's reply
