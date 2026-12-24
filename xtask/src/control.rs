@@ -2343,6 +2343,28 @@ fn diff_saves(r: &Restart) -> Result {
     };
     let saved = recorded("host saved", &r.files.join("diff2.rhz"));
     let back = recorded("host loaded", &alone.join("diff2.rhz"));
+    // The CRC-32C of what crossed: the kernel names the one the rebuilt
+    // diff ends in, `rhizo` both that and the one the kernel's diff ended
+    // in (design D3 and D4 of `record-saves-in-the-kernel`).
+    let crc = |of: &Option<(String, String)>| -> Option<String> {
+        let (_, crc) = of.as_ref()?.1.split_once("\"crc\":\"")?;
+        crc.get(..8).map(String::from)
+    };
+    let (sent, taken) = (crc(&saved), crc(&back));
+    let whole = std::fs::read(r.files.join("diff2.rhz")).unwrap_or_default();
+    let ends = (whole.last_chunk()).map(|&c| format!("{:08x}", u32::from_le_bytes(c)));
+    must(
+        taken.as_ref().is_some_and(|crc| {
+            let named = format!("crc {crc}: load a cell, ");
+            out.lines()
+                .any(|l| l.contains(" created ") && l.contains(&named))
+        }) && sent.is_some()
+            && sent != ends
+            && taken != ends,
+        "the kernel's record of a load and `rhizo`'s name one CRC-32C",
+        "a `created` line with the `crc` of the `host loaded` one, and neither \
+         that nor the `host saved` one's the CRC-32C the diff's file ends in",
+    )?;
     must(
         saved.zip(back).is_some_and(|((s, from), (l, to))| {
             s == l
