@@ -10,6 +10,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(memory_pressure_keeps_the_pages_other_cells_map),
     ktest_case!(cells_run_alike_with_and_without_kpti),
     ktest_case!(threads_racing_on_several_cpus_cannot_hurt_the_kernel, 42),
+    ktest_case!(a_call_never_moves_to_a_file_put_in_its_place, 40),
     ktest_case!(flags_a_cell_sets_stay_in_the_cell),
     ktest_case!(registers_a_cell_writes_do_not_reach_the_next),
     ktest_case!(a_copy_changing_its_thread_pointer_leaves_its_siblings),
@@ -214,6 +215,17 @@ fn threads_racing_on_several_cpus_cannot_hurt_the_kernel() {
     assert_eq!(ended(&host, other).0, Ending::Exit(0));
     drop(host);
     assert_eq!(memory_balance(), before, "every frame back");
+}
+
+/// Threads replace the descriptor of another's write while it waits, is
+/// woken and enters the kernel again on another CPU (`racer replace`; the
+/// cell lock is what puts the two calls in an order): no byte of it reaches
+/// the file put there.
+fn a_call_never_moves_to_a_file_put_in_its_place() {
+    let mut host = Host::new();
+    let id = spawn(&mut host, "racer", &[b"replace"]);
+    host.run(|_| false);
+    assert_eq!(ended(&host, id), (Ending::Exit(0), "replace ok\n".into()));
 }
 
 /// A cell that spins with the direction and alignment-check flags set

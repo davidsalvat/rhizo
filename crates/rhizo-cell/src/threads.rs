@@ -17,6 +17,15 @@ const ETIMEDOUT: u64 = -110i64 as u64;
 pub enum Wait {
     /// Nothing: it can run.
     Ready,
+    /// Nothing: woken, it can run, and is back at its system-call
+    /// instruction to make its call again (design D6 of
+    /// `bound-long-calls`). Left when the thread enters the kernel, if the
+    /// cell has other threads: only they ask.
+    Again,
+    /// Nothing: it can run, and the call it makes again is over, as another
+    /// thread closed or replaced its descriptor. The bytes it moved are to
+    /// be durable on the volume mounted as `mount`, if one is given.
+    Closed { mount: Option<u32> },
     /// A sleep, until this monotonic time (nanoseconds); `u64::MAX`: until
     /// a signal ends it (`rt_sigsuspend`, `pause`, `rt_sigtimedwait`
     /// without a timeout; change `add-signals`, design D6).
@@ -49,9 +58,19 @@ pub enum Wait {
 }
 
 impl Wait {
+    /// Whether the thread can run.
+    #[inline(always)]
+    pub fn is_ready(self) -> bool {
+        matches!(self, Wait::Ready | Wait::Again | Wait::Closed { .. })
+    }
+
     fn deadline(self) -> Option<u64> {
         match self {
-            Wait::Ready | Wait::Volume | Wait::Commit { .. } => None,
+            Wait::Ready
+            | Wait::Again
+            | Wait::Closed { .. }
+            | Wait::Volume
+            | Wait::Commit { .. } => None,
             Wait::Sleep(until) => (until != u64::MAX).then_some(until),
             Wait::Futex { until, .. } | Wait::Io { until } => until,
         }
@@ -96,7 +115,10 @@ impl Thread {
             if let Wait::Futex { .. } = self.wait {
                 self.regs.gpr[0] = ETIMEDOUT;
             }
-            self.wait = Wait::Ready;
+            self.wait = match self.wait {
+                Wait::Io { .. } => Wait::Again,
+                _ => Wait::Ready,
+            };
         }
     }
 }
@@ -152,6 +174,9 @@ pub struct Threads {
     /// so the scheduler sees it through [`wake_at`](Self::wake_at) and
     /// [`next`](Self::next) (design D2).
     pub alarm: u64,
+    /// Whether a system call looks at its thread's [`Wait`] first: the cell
+    /// has several threads, or the only one left is [`Wait::Closed`].
+    look: bool,
 }
 
 impl Threads {
@@ -163,6 +188,7 @@ impl Threads {
             others: Vec::new(),
             next_tid,
             alarm: u64::MAX,
+            look: false,
         }
     }
 
@@ -177,6 +203,7 @@ impl Threads {
     /// Rebuilds a table from its parts, the current thread first (a
     /// snapshot); `None` if `threads` is empty.
     pub fn from_parts(threads: Vec<Thread>, next_tid: u32) -> Option<Self> {
+        let look = threads.len() > 1;
         let mut threads = threads.into_iter();
         let current = threads.next()?;
         Some(Self {
@@ -184,6 +211,7 @@ impl Threads {
             others: threads.collect(),
             next_tid,
             alarm: u64::MAX,
+            look,
         })
     }
 
@@ -224,6 +252,19 @@ impl Threads {
         1 + self.others.len()
     }
 
+    /// Whether a system call asks [`enter`](Self::enter) first.
+    #[inline(always)]
+    pub fn look(&self) -> bool {
+        self.look
+    }
+
+    /// The current thread enters the kernel with a system call: what it was
+    /// at, and nothing from now on.
+    pub fn enter(&mut self) -> Wait {
+        self.look = !self.others.is_empty();
+        core::mem::replace(&mut self.current.wait, Wait::Ready)
+    }
+
     /// Always false: a cell has at least one thread.
     pub fn is_empty(&self) -> bool {
         false
@@ -258,6 +299,7 @@ impl Threads {
             clear_tid,
             ..Thread::new(tid, regs)
         });
+        self.look = true;
         Some(tid)
     }
 
@@ -268,6 +310,7 @@ impl Threads {
             return None;
         }
         let next = self.others.remove(0);
+        self.look = !self.others.is_empty() || matches!(next.wait, Wait::Closed { .. });
         Some(core::mem::replace(&mut self.current, next))
     }
 
@@ -344,7 +387,7 @@ impl Threads {
                 continue;
             }
             t.expire(now);
-            if t.wait != Wait::Ready {
+            if !t.wait.is_ready() {
                 continue;
             }
             if t.tid > after && next.is_none_or(|n| t.tid < n) {
@@ -366,7 +409,7 @@ impl Threads {
         let mut found = None;
         for (i, t) in self.others.iter_mut().enumerate() {
             t.expire(now);
-            if found.is_none() && t.wait == Wait::Ready {
+            if found.is_none() && t.wait.is_ready() {
                 found = Some(i);
             }
         }
@@ -380,7 +423,7 @@ impl Threads {
                 self.others[i..].rotate_left(1);
                 true
             }
-            None => self.current.wait == Wait::Ready || self.alarm <= now,
+            None => self.current.wait.is_ready() || self.alarm <= now,
         }
     }
 
@@ -391,7 +434,7 @@ impl Threads {
         let mut woken = false;
         for t in core::iter::once(&mut self.current).chain(&mut self.others) {
             if let Wait::Io { .. } = t.wait {
-                t.wait = Wait::Ready;
+                t.wait = Wait::Again;
                 woken = true;
             }
         }
@@ -405,7 +448,7 @@ impl Threads {
 
     /// Whether a thread can run without waiting.
     pub fn is_runnable(&self) -> bool {
-        self.iter().any(|t| t.wait == Wait::Ready)
+        self.iter().any(|t| t.wait.is_ready())
     }
 
     /// The earliest deadline among waiting threads and the cell's timer.

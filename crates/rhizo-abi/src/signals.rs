@@ -23,7 +23,7 @@ use rhizo_net::Type;
 
 pub mod frame;
 mod timer;
-mod waits;
+pub(crate) mod waits;
 
 pub(crate) use rhizo_cell::signals::{
     SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER,
@@ -456,7 +456,12 @@ pub(crate) fn deliver<F: EntryFormat, M: PhysicalMemory, T: Tlb, A: Frames, S: S
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
 ) -> Delivered {
-    let tid = cell.threads.current().tid;
+    let current = cell.threads.current();
+    // Its call ends first, as it makes it again.
+    if let Wait::Closed { .. } = current.wait {
+        return Delivered::Nothing;
+    }
+    let tid = current.tid;
     let mut done = Delivered::Nothing;
     if cell.threads.alarm != u64::MAX {
         timer::fire(cell, cx, arch);
@@ -926,7 +931,7 @@ pub(crate) fn notice<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Service
     {
         waits::wake_waiters(cell, cx, arch);
     }
-    cell.threads.iter().any(|t| t.wait == Wait::Ready)
+    cell.threads.iter().any(|t| t.wait.is_ready())
 }
 
 /// See [`Abi::notice_wakes`](crate::Abi::notice_wakes).
@@ -1501,7 +1506,7 @@ mod tests {
         let pc = read_empty_pipe(&mut w);
         assert_eq!(send(&mut w, other, me, SIGUSR1), Outcome::Signal);
         let (wait, _, at) = waiting(&w, me);
-        assert_eq!((wait, at), (Wait::Ready, pc - 4), "at its call again");
+        assert_eq!((wait, at), (Wait::Again, pc - 4), "at its call again");
         assert_eq!(w.cell.threads.get(me).unwrap().regs.gpr[8], READ);
         // Without it, the read returns EINTR past its call.
         let (mut w, me, other) = two_threads(0);
