@@ -254,6 +254,10 @@ pub(super) fn run_slice(
                         cost::sample(live.cell.id, live.cell.regs().pc);
                     }
                     prof::add(Count::Interrupts, 1);
+                    #[cfg(feature = "ktest")]
+                    if live.cell.threads.alarm <= now_ns() {
+                        prof::add(Count::DueTicks, 1);
+                    }
                     ticks += 1;
                     // The end of its slice, or the host waits for it.
                     if ticks < cost::ticks_per_slice() && !claimed(live.cell.id) {
@@ -283,12 +287,9 @@ pub(super) fn run_slice(
                     continue;
                 }
                 Trap::Fault(fault)
-                    if fault.missing_page().is_some_and(|addr| {
-                        sharing(live.shares, || {
-                            let frames = &mut cell_frames(&live.frames);
-                            grow_stack(&pt, &mut CellTlb::new(None), frames, addr)
-                        })
-                    }) =>
+                    if fault
+                        .missing_page()
+                        .is_some_and(|addr| grow_live(&live, &pt, None, addr)) =>
                 {
                     live.clean = flushed_by_kernel_on(cpu);
                     continue;

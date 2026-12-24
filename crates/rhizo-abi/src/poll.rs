@@ -122,7 +122,7 @@ pub(crate) fn eventfd2<F, M, T, A, S>(
     }
 }
 
-pub(crate) fn read_pipe<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn read_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
     addr: u64,
@@ -131,15 +131,19 @@ pub(crate) fn read_pipe<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     if len == 0 {
         return 0;
     }
-    let (pt, mem, pager) = (&cx.pt, &mut *cx.mem, &mut *cx.pager);
+    if cx.fs.is_shared() && !cx.own_tables() {
+        return -ENOMEM;
+    }
     let (mut done, mut faulted) = (0u64, false);
-    let got = cx
-        .fs
-        .read_pipe(fd, len.min(usize::MAX as u64) as usize, &mut |piece| {
-            faulted = memory::write(pt, mem, pager, addr.wrapping_add(done), piece).is_err();
-            done += piece.len() as u64;
-            !faulted
-        });
+    let got = cx.copying(|cx| {
+        let (pt, mem, pager) = (&cx.pt, &mut *cx.mem, &mut *cx.pager);
+        cx.fs
+            .read_pipe(fd, len.min(usize::MAX as u64) as usize, &mut |piece| {
+                faulted = memory::write(pt, mem, pager, addr.wrapping_add(done), piece).is_err();
+                done += piece.len() as u64;
+                !faulted
+            })
+    });
     match got {
         Ok(0) if faulted => -EFAULT,
         Ok(n) => n as i64,
@@ -160,23 +164,28 @@ pub(crate) fn write_pipe<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ser
     if len == 0 {
         return 0;
     }
+    if cx.fs.is_shared() && !cx.own_tables() {
+        return -ENOMEM;
+    }
     let n = len.min(rhizo_fs::PIPE_CAP as u64) as usize;
     // Pipe data lives in the kernel heap, and was counted with the pipe
     // (`PIPE_BYTES`).
     if !cx.has_counted(n as u64) {
         return -ENOBUFS;
     }
-    with_user_bytes(cx, addr, n, |cx, bytes| match cx.fs.write_pipe(fd, bytes) {
-        Ok(n) => n as i64,
-        Err(Error::Again) => {
-            let nonblocking = cx.fs.nonblocking(fd).unwrap_or(true);
-            would_wait(cx, nonblocking, None)
+    with_user_bytes(cx, addr, n, |cx, bytes| {
+        match cx.copying(|cx| cx.fs.write_pipe(fd, bytes)) {
+            Ok(n) => n as i64,
+            Err(Error::Again) => {
+                let nonblocking = cx.fs.nonblocking(fd).unwrap_or(true);
+                would_wait(cx, nonblocking, None)
+            }
+            Err(e) => err(e),
         }
-        Err(e) => err(e),
     })
 }
 
-pub(crate) fn read_event<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn read_event<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
     addr: u64,
@@ -184,6 +193,9 @@ pub(crate) fn read_event<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
 ) -> i64 {
     if len < 8 {
         return -EINVAL;
+    }
+    if cx.fs.is_shared() && !cx.own_tables() {
+        return -ENOMEM;
     }
     match cx.fs.read_event(fd) {
         Ok(value) => match put(cx, addr, &value.to_le_bytes()) {
@@ -198,7 +210,7 @@ pub(crate) fn read_event<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     }
 }
 
-pub(crate) fn write_event<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn write_event<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u32,
     addr: u64,
@@ -210,6 +222,9 @@ pub(crate) fn write_event<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     let mut value = [0u8; 8];
     if cx.read(addr, &mut value).is_err() {
         return -EFAULT;
+    }
+    if cx.fs.is_shared() && !cx.own_tables() {
+        return -ENOMEM;
     }
     match cx.fs.write_event(fd, u64::from_le_bytes(value)) {
         Ok(()) => 8,
@@ -414,7 +429,7 @@ pub(crate) fn epoll_ctl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Serv
     if most > 0 && !cx.store(most) {
         return -ENOMEM;
     }
-    let done = cx.fs.epoll_ctl(epfd as u32, op, fd as u32, events, data);
+    let done = cx.copying(|cx| cx.fs.epoll_ctl(epfd as u32, op, fd as u32, events, data));
     cx.settle(most, before);
     match done {
         Ok(()) => 0,
@@ -433,7 +448,7 @@ impl Arch {
 }
 
 /// `epoll_wait`/`epoll_pwait` (the signal mask is ignored).
-pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
     epfd: u64,
@@ -476,6 +491,15 @@ pub(crate) fn epoll_wait<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
             return b;
         }
         return 0;
+    }
+    // Refused before the cell sees any event.
+    if unseen > 0 || out.iter().any(|o| o.3) {
+        if cx.fs.is_shared() && !cx.own_tables() {
+            return -ENOMEM;
+        }
+        if let Err(e) = cx.copying(|cx| cx.fs.own_epoll(epfd as u32)) {
+            return err(e);
+        }
     }
     let (size, at) = arch.epoll_event();
     let mut bytes = vec![0u8; out.len() * size];

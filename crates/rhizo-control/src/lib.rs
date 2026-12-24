@@ -2124,6 +2124,8 @@ pub struct Stats {
     /// Bytes held by snapshots of suspended cells.
     pub snapshot_bytes: u64,
     pub memory_total: u64,
+    /// Bytes cells may still take: those free, less the kernel's reserve and
+    /// what is set aside for cells with a memory limit.
     pub memory_free: u64,
 }
 

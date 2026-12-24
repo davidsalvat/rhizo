@@ -11,6 +11,7 @@ mod multi_core;
 #[cfg(feature = "profile")]
 mod profile;
 mod views;
+mod volumes;
 mod workloads;
 
 use accel::*;
@@ -21,6 +22,7 @@ use multi_core::*;
 #[cfg(feature = "profile")]
 use profile::*;
 use views::*;
+use volumes::*;
 use workloads::*;
 
 /// `bench-cell`: spawns and runs the hello cell repeatedly and prints the
@@ -304,6 +306,15 @@ fn benchmarks(console: &mut impl Console) {
         rhizo_hal::ConsoleWriter(console),
         "rhizo-child spawn_ns={child}"
     );
+    // Volumes (task 3.4b of `add-volumes`): before the runtimes, for the
+    // AArch64 runner.
+    let _ = match volumes() {
+        Some([poll, revoke]) => writeln!(
+            rhizo_hal::ConsoleWriter(console),
+            "rhizo-volume poll_ns={poll} revoke_copies_ns={revoke}"
+        ),
+        None => writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-volume no disk"),
+    };
     // Before the figures below on purpose: the interpreter churns through
     // memory, and the figures after it must not depend on that (design D2
     // of `reuse-freed-frames`).

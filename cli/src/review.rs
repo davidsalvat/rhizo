@@ -4,7 +4,7 @@
 //! snapshot, and the operator's signature that puts it in the catalogue.
 
 use crate::keys::{self, Paths, Signer};
-use crate::module::{self, ModuleFile, Purpose, Trust};
+use crate::module::{self, Contents, Manifest, ModuleFile, Purpose, Trust};
 use crate::{shown, shown_lines};
 use blake2::{Blake2b256, Digest};
 use rhizo_fs::{Fs, Kind, OpenFlags};
@@ -101,11 +101,11 @@ pub fn tree_digest(fs: &mut Fs) -> Result<String, String> {
 
 /// Every path of a cell's files but those the kernel keeps: the digest of
 /// a file's contents, nothing for a directory.
-pub type Contents = BTreeMap<Vec<u8>, Option<[u8; 32]>>;
+pub type Files = BTreeMap<Vec<u8>, Option<[u8; 32]>>;
 
-/// The [`Contents`] of `fs`.
-pub fn contents(fs: &mut Fs) -> Result<Contents, String> {
-    let (mut out, mut files) = (Contents::new(), Vec::new());
+/// The [`Files`] of `fs`.
+pub fn contents(fs: &mut Fs) -> Result<Files, String> {
+    let (mut out, mut files) = (Files::new(), Vec::new());
     let mut dirs = vec![Vec::new()];
     while let Some(dir) = dirs.pop() {
         for (name, kind) in entries(fs, if dir.is_empty() { b"/" } else { &dir })? {
@@ -131,7 +131,7 @@ pub fn contents(fs: &mut Fs) -> Result<Contents, String> {
 }
 
 /// The paths made, removed or changed from `before` to `after`.
-pub fn changed(before: &Contents, after: &Contents) -> Vec<String> {
+pub fn changed(before: &Files, after: &Files) -> Vec<String> {
     let gone = before.keys().filter(|p| !after.contains_key(*p));
     after
         .iter()
@@ -156,33 +156,29 @@ pub fn snapshot_files(bytes: &[u8], arch: &str) -> Result<Fs, String> {
 }
 
 /// `rhizo module review FILE`: the manifest, the file's size and digest,
-/// the egress it requests, the lockfile the builder installed (checked
-/// against the manifest's digest of it) and the files installed (checked
-/// against its digest of their tree).
+/// the egress it requests, the lockfile, and what was installed: the wheels
+/// it holds (checked against the lockfile), or its snapshot's files (checked
+/// against the manifest's digest of their tree, as their lockfile is).
 /// `bytes` are what `file` held, read once by the caller: what is reviewed
 /// is what is signed.
 pub fn review(file: &Path, bytes: &[u8]) -> Result<String, String> {
     let at = |e: String| format!("{}: {e}", file.display());
     let module = ModuleFile::parse(bytes).map_err(at)?;
     let m = &module.manifest;
-    let arch = m.doc.str("arch").unwrap_or_default();
-    let mut fs = snapshot_files(module.snapshot, arch).map_err(at)?;
-    let lock = read(&mut fs, LOCK).map_err(|e| at(format!("its lockfile: {e}")))?;
-    if m.doc.str("lockfile_digest") != Some(module::digest(&lock).as_str()) {
-        return Err(at(
-            "the lockfile in its files is not the one its manifest names".into(),
-        ));
-    }
-    let tree = tree_digest(&mut fs).map_err(|e| at(format!("site-packages: {e}")))?;
-    if m.doc.str("tree_digest") != Some(tree.as_str()) {
-        return Err(at(format!(
-            "the files installed are not the tree its manifest names: theirs is {tree}"
-        )));
-    }
-    let mut installed = Vec::new();
-    files_under(&mut fs, SITE, &mut installed).map_err(|e| at(format!("site-packages: {e}")))?;
-    let mut out = format!(
-        "module {} {} ({} bytes, digest {})\n\nmanifest:\n{}\negress requested: {}\n\nlockfile:\n{}\n",
+    let (lock, holds) = match &module.contents {
+        Contents::Snapshot(snapshot) => snapshot_contents(snapshot, m).map_err(at)?,
+        Contents::Wheels { lock, wheels } => {
+            let mut holds = format!("wheels ({}):\n", wheels.len());
+            for wheel in wheels {
+                holds += &format!("  {:>10}  sha256:{}\n", wheel.len(), module::sha256(wheel));
+            }
+            holds += "the files they install are not shown: --files has the running VM install \
+                      them, importing nothing, and lists them\n";
+            (lock.to_vec(), holds)
+        }
+    };
+    Ok(format!(
+        "module {} {} ({} bytes, digest {})\n\nmanifest:\n{}\negress requested: {}\n\nlockfile:\n{}\n{holds}",
         shown(m.name().as_bytes()),
         shown(m.version().as_bytes()),
         bytes.len(),
@@ -190,8 +186,36 @@ pub fn review(file: &Path, bytes: &[u8]) -> Result<String, String> {
         shown_lines(m.doc.encode().as_bytes()),
         shown(m.doc.str("egress_request").unwrap_or("none").as_bytes()),
         shown_lines(lock.trim_ascii_end())
-    );
-    out += &format!("installed ({} files):\n", installed.len());
+    ))
+}
+
+/// The lockfile in `snapshot` and its installed files, for people.
+fn snapshot_contents(snapshot: &[u8], m: &Manifest) -> Result<(Vec<u8>, String), String> {
+    let site = |e: String| format!("site-packages: {e}");
+    let mut fs = snapshot_files(snapshot, m.doc.str("arch").unwrap_or_default())?;
+    let lock = read(&mut fs, LOCK).map_err(|e| format!("its lockfile: {e}"))?;
+    if m.doc.str("lockfile_digest") != Some(module::digest(&lock).as_str()) {
+        return Err("the lockfile in its files is not the one its manifest names".into());
+    }
+    let tree = tree_digest(&mut fs).map_err(site)?;
+    if m.doc.str("tree_digest") != Some(tree.as_str()) {
+        return Err(format!(
+            "the files installed are not the tree its manifest names: theirs is {tree}"
+        ));
+    }
+    let memory = "memory: taken on its signer's word. It is in this file, and no lockfile, \
+                  file or review says how it came to be\n\n";
+    Ok((
+        lock,
+        memory.to_string() + &installed(&mut fs).map_err(site)?,
+    ))
+}
+
+/// The files installed in `fs`, for people.
+pub fn installed(fs: &mut Fs) -> Result<String, String> {
+    let mut installed = Vec::new();
+    files_under(fs, SITE, &mut installed)?;
+    let mut out = format!("installed ({} files):\n", installed.len());
     for (path, size) in &installed {
         out += &format!("  {size:>10}  {}\n", shown(path));
     }
@@ -279,8 +303,8 @@ pub fn approve(state: &Path, paths: &Paths, file: &Path, key: Option<&str>) -> R
 mod tests {
     use super::*;
     use crate::keys::SecretKey;
+    use crate::module::Toml;
     use crate::module::tests::trust;
-    use crate::module::{Manifest, Toml};
 
     /// `module review` lists every file under site-packages, in
     /// subdirectories too, with its size, and reads the lockfile whole.
@@ -388,7 +412,7 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         let text = "arch = \"x86_64\"\nname = \"demo\"\nversion = \"1.0\"\n";
         let manifest = Manifest::new(Toml::decode(text).unwrap()).unwrap();
-        let file = ModuleFile::build(b"snapshot", &manifest);
+        let file = ModuleFile::build(&Contents::Snapshot(b"snapshot"), &manifest);
         let (tx, approved) = std::sync::mpsc::channel();
         let (state, from) = (dir.clone(), pipe.clone());
         std::thread::spawn(move || {
@@ -404,6 +428,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A module of wheels is reviewed without a VM: the review shows each
+    /// wheel's hash, and says that it does not show their files.
+    #[test]
+    fn review_shows_the_wheels() {
+        let file = crate::module::tests::wheels_file(&[b"one", b"two"], |_| {});
+        let text = review(Path::new("demo.rzmod"), &file).unwrap();
+        for part in [
+            "wheels (2):",
+            &format!("3  sha256:{}", module::sha256(b"one")),
+            &format!("3  sha256:{}", module::sha256(b"two")),
+            "files they install are not shown: --files",
+            "A.b==1.0",
+        ] {
+            assert!(text.contains(part), "{part} in {text}");
+        }
+    }
+
     /// `module approve` signs with the trusted comment `module load`
     /// checks (`name@version timestamp:now`), by the only module key
     /// trusted unless one is named; a key not trusted signs nothing.
@@ -414,7 +455,7 @@ mod tests {
         let t = trust("approve", &[&key.public().encode()], "");
         let text = "arch = \"x86_64\"\nname = \"demo\"\nversion = \"1.0\"\n";
         let manifest = Manifest::new(Toml::decode(text).unwrap()).unwrap();
-        let file = ModuleFile::build(b"snapshot", &manifest);
+        let file = ModuleFile::build(&Contents::Snapshot(b"snapshot"), &manifest);
         let id = key.public().id;
         assert_eq!(module_key(&t, None).unwrap(), id);
         assert_eq!(module_key(&t, Some("named")).unwrap(), "named");
