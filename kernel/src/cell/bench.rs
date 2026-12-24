@@ -321,9 +321,9 @@ fn benchmarks(console: &mut impl Console) {
     // Volumes (task 3.4b of `add-volumes`): before the runtimes, for the
     // AArch64 runner.
     let _ = match volumes() {
-        Some([poll, revoke]) => writeln!(
+        Some([poll, revoke, suspend]) => writeln!(
             rhizo_hal::ConsoleWriter(console),
-            "rhizo-volume poll_ns={poll} revoke_copies_ns={revoke}"
+            "rhizo-volume poll_ns={poll} revoke_copies_ns={revoke} suspend_copies_ns={suspend}"
         ),
         None => writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-volume no disk"),
     };

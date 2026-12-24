@@ -4721,6 +4721,26 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                     &format!("no `{name}-1.0.rzmod`, and the last cell ended in `rhizo ps`"),
                 )?;
             }
+            // Built without `--import`, the first one runs nothing and is
+            // written.
+            let sneaky = files.join("sneaky.txt");
+            let out = ok(&[
+                "module",
+                "build",
+                &sneaky.to_string_lossy(),
+                "--name",
+                "sneaky",
+                "--version",
+                "1.0",
+                "--out",
+                &out_arg,
+                "--offline",
+            ])?;
+            must(
+                out.contains("built ") && files.join("sneaky-1.0.rzmod").exists(),
+                "a package that changes its files when imported builds if nothing imports it",
+                "`built .../sneaky-1.0.rzmod`",
+            )?;
             older_module(&module, &frozen, &files, &ok, &refused_with)
                 .map_err(|e| fail(&e, "a module built before is reviewed and loads"))?;
             let refused = |words: &[&str]| match rhizo_run(words)? {
@@ -4821,6 +4841,17 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
                     && shown.contains("/site-packages/rhizo_demo/__init__.py"),
                 "`rhizo module review --files` lists the installed files after the same review",
                 "the same review, then `installed (N files):` and those of `rhizo_demo`",
+            )?;
+            refused_with(
+                &[
+                    "module",
+                    "review",
+                    &module_arg,
+                    "--files",
+                    "--deadline",
+                    "1ms",
+                ],
+                "not done in 1ms (`--deadline` gives it more)",
             )?;
             let pass = "control step passphrase\n";
             let (made, out) = rhizo_with(
@@ -5921,6 +5952,41 @@ fn written_wheels(
     match load(&pinned(&wheel)?, &wheel, "early") {
         Err(e) if e.contains("| FAIL early\\ntree abab") => {}
         got => return Err(format!("a file name with line breaks: {got:?}")),
+    }
+    server_finds_no_package()
+}
+
+/// A package cannot stand in for a module that the module server looks for
+/// and the interpreter lacks (change `skip-idle-save`, design D1). This
+/// interpreter lacks none that `rhizo_module.py` looks for, so the script's
+/// `serve` runs here, on the host, with a server that looks for one that only
+/// `site-packages` has: with no package to import, that one does not run.
+fn server_finds_no_package() -> Result {
+    let dir = std::env::temp_dir().join(format!("rhizo-server-{}", std::process::id()));
+    let site = dir.join("site");
+    let server = "try:\n    import rhizo_lacks\nexcept ImportError:\n    pass\n\n\n\
+                  def serve(interface, modules):\n    print(interface, modules)\n";
+    let lacks = "open(__file__ + '.ran', 'w').close()\n";
+    std::fs::create_dir_all(&site)
+        .and_then(|()| std::fs::write(dir.join("rhizo_module.py"), server))
+        .and_then(|()| std::fs::write(site.join("rhizo_lacks.py"), lacks))
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let root = crate::cpython::root();
+    let script = "import sys\napp, server, site = sys.argv[1:]\nsys.argv = ['']\n\
+                  sys.path[:0] = [server, app]\nimport rhizo_build\n\
+                  rhizo_build.SITE = site\nrhizo_build.serve([])\n";
+    let out = std::process::Command::new(root.join("usr/bin/python3"))
+        .env_clear()
+        .args(["-B", "-c", script])
+        .args([&root.join("app"), &dir, &site])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let ran = site.join("rhizo_lacks.py.ran").exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    if ran || out.stdout != b"repl:python []\n" {
+        return Err(format!(
+            "a package ran though none was to be imported ({ran}): {out:?}"
+        ));
     }
     Ok(())
 }
