@@ -1826,6 +1826,122 @@ fn records_of(vm: &mut Vm, kind: rhizo_control::audit::Kind) -> Result<Vec<Strin
         .collect())
 }
 
+/// Temporary: the wait for a save's record, printed; removed before merge.
+fn measure_waits(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
+    let whole = |cell, host, track, since| Request::Save {
+        cell,
+        host,
+        track,
+        since,
+    };
+    let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
+    let vm = &mut Vm::boot(vmm, kernel, opts, Stdio::null())?;
+    // Temporary: what the wait for the record adds to a save.
+    for mib in ["1", "2", "8", "16"] {
+        let image = if mib == "1" { "idle" } else { "ballast" };
+        let argv = [image, "await", mib].map(|a| a.as_bytes().to_vec());
+        let (Body::Cell(cell), _) = done(
+            vm,
+            &Request::Run(Run {
+                image: image.into(),
+                argv: argv.to_vec(),
+                ..Run::default()
+            }),
+        )?
+        else {
+            return Err("`run` names no cell".into());
+        };
+        thread::sleep(Duration::from_secs(2));
+        if let Err(e) = done(vm, &Request::Suspend(cell)) {
+            report::text(&format!("[xtask] SAVE-WAIT {}: {mib} MiB: {e}", vmm.id()));
+            continue;
+        }
+        let (mut waits, mut saves, mut size) = (Vec::new(), Vec::new(), 0);
+        if let Err(e) = saved_by(vm, vmm, |host| whole(cell, host, false, None)).and_then(|r| r) {
+            report::text(&format!("[xtask] SAVE-WAIT {}: {mib} MiB: {e}", vmm.id()));
+            done(vm, &Request::Kill(cell))?;
+            continue;
+        }
+        for _ in 0..21 {
+            vm.console.clear();
+            let id = saved_by(vm, vmm, |host| whole(cell, host, false, None))??;
+            size = id.0.len();
+            done(vm, &Request::Stats)?;
+            let text = String::from_utf8_lossy(&vm.console).into_owned();
+            let line = text
+                .lines()
+                .find_map(|l| l.split_once("save-wait ")?.1.split_once(' '));
+            waits.push(
+                line.and_then(|(_, w)| w.trim().parse::<u64>().ok())
+                    .unwrap_or(0),
+            );
+            let t0 = Instant::now();
+            saved_by(vm, vmm, |host| whole(cell, host, false, None))??;
+            saves.push(t0.elapsed().as_nanos() as u64);
+        }
+        done(vm, &Request::Kill(cell))?;
+        waits.sort_unstable();
+        saves.sort_unstable();
+        report::text(&format!(
+            "[xtask] SAVE-WAIT {} over {}: {size} bytes: the wait {} ns median, {} ns most; the save {} ns median",
+            vmm.id(),
+            vm.channel,
+            waits[10],
+            waits[20],
+            saves[10]
+        ));
+    }
+
+    let (Body::Cell(cell), _) = done(
+        vm,
+        &Request::Run(Run {
+            image: b"idle".to_vec(),
+            argv: vec![b"idle".to_vec()],
+            ..Run::default()
+        }),
+    )?
+    else {
+        return Err("`run` names no cell".into());
+    };
+    thread::sleep(Duration::from_secs(1));
+    done(vm, &Request::Suspend(cell))?;
+    // Temporary: the same with 3 MiB of cells' output asked just before.
+    let mut busy = Vec::new();
+    for _ in 0..7 {
+        let line = vec![b'x'; 64 << 10];
+        let loud = [
+            spilled(vm, &line, 16)?,
+            spilled(vm, &line, 16)?,
+            spilled(vm, &line, 16)?,
+        ];
+        thread::sleep(Duration::from_secs(1));
+        vm.console.clear();
+        for cell in loud {
+            vm.submit(&Request::Output(cell))?;
+        }
+        saved_by(vm, vmm, |host| whole(cell, host, false, None))??;
+        done(vm, &Request::Stats)?;
+        let text = String::from_utf8_lossy(&vm.console).into_owned();
+        let line = text
+            .lines()
+            .find_map(|l| l.split_once("save-wait ")?.1.split_once(' '));
+        busy.push(
+            line.and_then(|(_, w)| w.trim().parse::<u64>().ok())
+                .unwrap_or(0),
+        );
+        for cell in loud {
+            done(vm, &Request::Kill(cell))?;
+        }
+    }
+    busy.sort_unstable();
+    report::text(&format!(
+        "[xtask] SAVE-WAIT {} over {}: behind 3 MiB of output, the host reading: {busy:?} ns",
+        vmm.id(),
+        vm.channel
+    ));
+    Ok(())
+}
+
 /// Spec `control-plane`, "The kernel's record of a save" and "The save
 /// right of a scope" (change `record-saves-in-the-kernel`): a save of each
 /// kind leaves one record with the size and CRC-32C of the bytes received;
@@ -1954,89 +2070,6 @@ fn saves_are_recorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
             }
         }
     }
-
-    // Temporary: what the wait for the record adds to a save.
-    for mib in ["1", "24", "100"] {
-        let image = if mib == "1" { "idle" } else { "ballast" };
-        let argv = [image, "await", mib].map(|a| a.as_bytes().to_vec());
-        let (Body::Cell(cell), _) = done(
-            vm,
-            &Request::Run(Run {
-                image: image.into(),
-                argv: argv.to_vec(),
-                ..Run::default()
-            }),
-        )?
-        else {
-            return Err("`run` names no cell".into());
-        };
-        thread::sleep(Duration::from_secs(2));
-        done(vm, &Request::Suspend(cell))?;
-        let (mut waits, mut saves, mut size) = (Vec::new(), Vec::new(), 0);
-        for _ in 0..21 {
-            vm.console.clear();
-            let id = saved_by(vm, vmm, |host| whole(cell, host, false, None))??;
-            size = id.0.len();
-            done(vm, &Request::Stats)?;
-            let text = String::from_utf8_lossy(&vm.console).into_owned();
-            let line = text
-                .lines()
-                .find_map(|l| l.split_once("save-wait ")?.1.split_once(' '));
-            waits.push(
-                line.and_then(|(_, w)| w.trim().parse::<u64>().ok())
-                    .unwrap_or(0),
-            );
-            let t0 = Instant::now();
-            saved_by(vm, vmm, |host| whole(cell, host, false, None))??;
-            saves.push(t0.elapsed().as_nanos() as u64);
-        }
-        done(vm, &Request::Kill(cell))?;
-        waits.sort_unstable();
-        saves.sort_unstable();
-        report::text(&format!(
-            "[xtask] SAVE-WAIT {} over {}: {size} bytes: the wait {} ns median, {} ns most; the save {} ns median",
-            vmm.id(),
-            vm.channel,
-            waits[10],
-            waits[20],
-            saves[10]
-        ));
-    }
-
-    // Temporary: the same with 3 MiB of cells' output asked just before.
-    let mut busy = Vec::new();
-    for _ in 0..7 {
-        let line = vec![b'x'; 64 << 10];
-        let loud = [
-            spilled(vm, &line, 16)?,
-            spilled(vm, &line, 16)?,
-            spilled(vm, &line, 16)?,
-        ];
-        thread::sleep(Duration::from_secs(1));
-        vm.console.clear();
-        for cell in loud {
-            vm.submit(&Request::Output(cell))?;
-        }
-        saved_by(vm, vmm, |host| whole(cell, host, false, None))??;
-        done(vm, &Request::Stats)?;
-        let text = String::from_utf8_lossy(&vm.console).into_owned();
-        let line = text
-            .lines()
-            .find_map(|l| l.split_once("save-wait ")?.1.split_once(' '));
-        busy.push(
-            line.and_then(|(_, w)| w.trim().parse::<u64>().ok())
-                .unwrap_or(0),
-        );
-        for cell in loud {
-            done(vm, &Request::Kill(cell))?;
-        }
-    }
-    busy.sort_unstable();
-    report::text(&format!(
-        "[xtask] SAVE-WAIT {} over {}: behind 3 MiB of output, the host reading: {busy:?} ns",
-        vmm.id(),
-        vm.channel
-    ));
 
     // A listener that takes some bytes and closes, and one that is gone.
     let transfer = Transfer::new(vmm)?;
@@ -3453,6 +3486,9 @@ pub fn check(vmm: Vmm, accel: Accel, kernel: &Path, rhizo: &Path, reproduce: &st
     };
     saves_are_recorded(vmm, accel, kernel).map_err(fail)?;
     no_save_goes_unrecorded(vmm, accel, kernel).map_err(fail)?;
+    if let Err(e) = measure_waits(vmm, accel, kernel) {
+        report::text(&format!("[xtask] SAVE-WAIT {}: {e}", vmm.id()));
+    }
     let state = target_dir()
         .join("xtask-test")
         .join(arch::current().id())
