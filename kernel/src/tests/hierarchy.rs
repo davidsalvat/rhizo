@@ -34,6 +34,7 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(kernel_endpoint_requests),
     ktest_case!(endless_requests_do_not_hold_the_host),
     ktest_case!(children_from_inside),
+    ktest_case!(a_cell_without_a_memory_limit_cannot_multiply),
     ktest_case!(a_revoked_handle_reaches_no_other_cell),
     ktest_case!(fork_bomb_from_inside),
     ktest_case!(child_cannot_escape),
@@ -185,6 +186,7 @@ fn a_domain_out_of_numbers_keeps_its_cells() {
     }
     host.set_next_number(ids, LAST);
     assert!(host.fork(ids, 2).is_none(), "two copies for one number");
+    assert_eq!(records(), 1, "why a copy was refused");
     let copy = host.fork(ids, 1).expect("the last number")[0];
     assert_eq!(host.tree().get(copy).map(|n| n.pid()), Some(LAST));
     assert!(host.fork(ids, 1).is_none(), "a copy");
@@ -200,6 +202,20 @@ fn a_domain_out_of_numbers_keeps_its_cells() {
         ended(&host, resumed),
         (Ending::Exit(0), "pid 1 tid 1\n".into())
     );
+
+    // The same of a copy while roots share the CPUs by weight, which first
+    // gets their shares ready.
+    let heavy = idle(&mut host);
+    let spec = Spec {
+        weight: 200,
+        ..Spec::default()
+    };
+    host.place(heavy, HOST, spec, 0).expect("a heavier root");
+    host.set_next_number(heavy, LAST + 1);
+    records();
+    assert!(host.fork(heavy, 1).is_none(), "a copy by weight");
+    assert_eq!(records(), 1, "why it was refused");
+    assert!(host.kill(heavy));
 
     // A child suspended, then moved into a domain that gave it its last
     // number; its pages are shared with its source, in another domain.
@@ -1261,6 +1277,42 @@ fn children_from_inside() {
     let before = memory_balance();
     spawns();
     assert_eq!(memory_balance(), before, "every frame came back");
+}
+
+/// A cell without a memory limit that may ask for children, and a host copy
+/// of it, are refused each kind (`EDQUOT`): a fork of itself, a program and
+/// a copy of a template (design D2 of `finite-default-limits`: only the host
+/// makes more of them).
+fn a_cell_without_a_memory_limit_cannot_multiply() {
+    use rhizo_control::cell::kernel;
+    let mut host = Host::new();
+    let mut files = rhizo_fs::Fs::new();
+    files
+        .put_file(b"/hello", crate::cell::test_image("hello"))
+        .expect("a program in its files");
+    let image = crate::cell::test_image("asker");
+    let asker = host
+        .spawn_with_files(image, &[b"asker", b"kinds"], files, true, false)
+        .expect("spawn asker");
+    host.grant_kernel(asker, kernel::ALL)
+        .expect("kernel endpoint");
+    let template = idle(&mut host);
+    assert!(host.freeze(template));
+    let control = rhizo_cap::Rights::CONTROL;
+    host.grant(Actor::Host, asker, template, control, b"tpl")
+        .expect("a control handle on the template");
+    let copy = host.fork(asker, 1).expect("a host copy")[0];
+    for id in [asker, copy] {
+        host.run(|h| {
+            h.output(id)
+                .is_some_and(|o| o.iter().filter(|&&b| b == b'\n').count() == 3)
+        });
+        assert_eq!(
+            host.output(id),
+            Some(&b"fork 122\nprogram 122\ntemplate 122\n"[..])
+        );
+        assert_eq!(host.tree().children(id).count(), 0);
+    }
 }
 
 /// One round of [`children_from_inside`].

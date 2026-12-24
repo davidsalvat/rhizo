@@ -455,14 +455,17 @@ pub trait Services: Console {
     fn random(&mut self, out: &mut [u8]);
     /// Whether the cell may take `bytes` more memory (pages, or kernel-held
     /// data such as file blocks, names and thread records) without eating
-    /// into the memory the kernel keeps for itself.
-    fn can_store(&mut self, bytes: u64) -> bool;
+    /// into the memory the kernel keeps for itself; a cell without a memory
+    /// limit would then hold `holds` frames, and may have to leave more free
+    /// (design D2 of `finite-default-limits`). 0 for one with a limit.
+    fn can_store(&mut self, bytes: u64, holds: u64) -> bool;
     /// Sets memory aside for a copy the cell is about to make, until
     /// [`release`](Self::release): `bytes`, if the cell may take them
     /// ([`can_store`](Self::can_store)), asked and held at once, so that no
     /// other CPU is told yes for the same memory, and `counted` more, which
     /// its memory limit has set aside for it and the caller counts next.
-    fn set_aside(&mut self, bytes: u64, counted: u64) -> bool;
+    /// `holds` as in [`can_store`](Self::can_store).
+    fn set_aside(&mut self, bytes: u64, counted: u64, holds: u64) -> bool;
     /// The copy is made, or not: what is still [set
     /// aside](Self::set_aside) for it, if anything, goes back.
     fn release(&mut self);
@@ -698,11 +701,20 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     /// reservation holds, make its file names, file data, sockets and
     /// threads fail (finding S30 in `docs/security.md`).
     fn has_counted(&mut self, bytes: u64) -> bool {
-        if self.reserved() {
-            self.services.make_room();
-            return true;
+        match self.frames.metered() {
+            Some((_, limit)) if limit < Quota::NONE.frames() => {
+                self.services.make_room();
+                true
+            }
+            open => self
+                .services
+                .can_store(bytes, open.map_or(0, |(used, _)| used)),
         }
-        self.services.can_store(bytes)
+    }
+
+    /// Frames counted for the cell.
+    fn holds(&self) -> u64 {
+        self.frames.metered().map_or(0, |(used, _)| used)
     }
 
     /// Whether the cell has a memory limit, so is in a reserved domain.
@@ -716,8 +728,11 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     /// what its memory limit leaves is set aside for it (design D4 of
     /// `add-cell-hierarchy`), so only the rest is asked of the kernel.
     fn can_map(&mut self, bytes: u64) -> bool {
-        let room = self.limit_left().unwrap_or(0);
-        bytes <= room || self.services.can_store(bytes - room)
+        let (room, holds) = match self.limit_left() {
+            Some(room) => (room, 0),
+            None => (0, self.holds() + bytes.div_ceil(FRAME_SIZE)),
+        };
+        bytes <= room || self.services.can_store(bytes - room, holds)
     }
 
     /// Bytes the cell's memory limit leaves it, set aside for it; `None`
@@ -737,14 +752,14 @@ impl<F, M, T, A: Frames, S: Services> Context<'_, F, M, T, A, S> {
     /// leaves, which a longer block `list` of its own file may take: only
     /// the rest is asked of the kernel (design D2 of `bound-file-copies`).
     fn take_copy(&mut self, bytes: u64, counted: u64, list: u64) -> bool {
-        let own = match self.limit_left() {
-            Some(left) => (counted + list.min(left)).min(bytes),
-            None => 0,
+        let (own, holds) = match self.limit_left() {
+            Some(left) => ((counted + list.min(left)).min(bytes), 0),
+            None => (0, self.holds() + counted.div_ceil(FRAME_SIZE)),
         };
         if own > 0 {
             self.services.make_room();
         }
-        if bytes > 0 && !self.services.set_aside(bytes - own, own) {
+        if bytes > 0 && !self.services.set_aside(bytes - own, own, holds) {
             return false;
         }
         let charged = self.frames.charge(counted);
