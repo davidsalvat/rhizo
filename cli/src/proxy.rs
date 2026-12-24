@@ -1446,6 +1446,19 @@ pub mod tests {
             std::process::exit(0);
         }
 
+        /// Waits until something was sent to `socket`, and leaves it there:
+        /// the other end then reads a reset, not an end.
+        fn unread(socket: &UnixStream) {
+            use std::os::fd::AsRawFd;
+            let mut poll = libc::pollfd {
+                fd: socket.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `poll` is one entry, writable through the call.
+            assert_eq!(unsafe { libc::poll(&raw mut poll, 1, 60_000) }, 1);
+        }
+
         /// Starts and takes a build as it should, then does `fault`.
         fn misbehave(fault: &str, given: &[String]) {
             let [orders, mut asks] = [0, 1].map(|i| {
@@ -1460,6 +1473,9 @@ pub mod tests {
             let mut order = || from.read_line(&mut String::new()).unwrap();
             order();
             say("\"Ready\"\n");
+            if fault == "unheard" {
+                return unread(from.get_ref());
+            }
             order();
             say("\"Registered\"\n");
             let line = |path: &str, more: &str| {
@@ -1471,6 +1487,14 @@ pub mod tests {
             };
             match fault {
                 "ends" => return,
+                "unanswered" => {
+                    asks.write_all(b"i").unwrap();
+                    unread(&asks);
+                    drop(asks);
+                    // The parent hears of this end before the other.
+                    std::thread::sleep(Duration::from_millis(200));
+                    return;
+                }
                 "garbage" => say("\u{1b}[2J garbage\n"),
                 "field" => say(&line("", ",\"more\":1")),
                 "endless" => (0..3).for_each(|_| say(&"x".repeat(1 << 20))),
