@@ -35,8 +35,8 @@ impl Proto {
 ///
 /// The host may mark one for a single TCP endpoint as opening the deny
 /// floor for whoever holds it ([`opening`](Self::opening), change
-/// `floor-openings-per-cell`). The order of rules and policies is that of
-/// their destinations: the mark has no part in it.
+/// `floor-openings-per-cell`). [`contains`](Self::contains) and
+/// [`Egress::within`] compare destinations and ignore the mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Rule {
     proto: Proto,
