@@ -312,6 +312,8 @@ impl Aarch64Exception {
             // Undefined instruction, illegal execution state.
             0x00 => fault(SIGILL, ILL_ILLOPC, self.elr),
             0x0e => fault(SIGILL, ILL_ILLOPN, self.elr),
+            // Trapped floating-point exception, where a CPU has them.
+            0x2c => fault(SIGFPE, 0, self.elr),
             // `BRK`.
             0x3c => fault(SIGTRAP, TRAP_BRKPT, self.elr),
             _ => None,
@@ -337,7 +339,7 @@ impl ExceptionInfo {
                 fault(SIGSEGV, code, self.fault_address.unwrap_or(0))
             }
             17 => fault(SIGBUS, BUS_ADRALN, 0),
-            19 => fault(SIGFPE, 0, self.rip),
+            16 | 19 => fault(SIGFPE, 0, self.rip),
             _ => None,
         }
     }
@@ -614,6 +616,7 @@ mod tests {
         assert_eq!(s(0x22 << 26), Some((7, 1, 0x40_1000)), "pc alignment");
         assert_eq!(s(0), Some((4, 1, 0x40_1000)), "undefined");
         assert_eq!(s(0x3c << 26), Some((5, 1, 0x40_1000)), "brk");
+        assert_eq!(s(0x2c << 26), Some((8, 0, 0x40_1000)), "trapped FP");
         assert_eq!(s(0x15 << 26), None, "a call raises nothing");
     }
 
@@ -631,6 +634,8 @@ mod tests {
         assert_eq!(s(at(13, 0, None)), Some((11, 0x80, 0)));
         assert_eq!(s(at(6, 0, None)), Some((4, 2, 0x40_1000)));
         assert_eq!(s(at(0, 0, None)), Some((8, 1, 0x40_1000)));
+        assert_eq!(s(at(16, 0, None)), Some((8, 0, 0x40_1000)), "x87");
+        assert_eq!(s(at(19, 0, None)), Some((8, 0, 0x40_1000)), "SIMD");
         assert_eq!(s(at(3, 0, None)), Some((5, 0x80, 0)));
         assert_eq!(s(at(17, 0, None)), Some((7, 1, 0)));
         assert_eq!(s(at(DOUBLE_FAULT, 0, None)), None);

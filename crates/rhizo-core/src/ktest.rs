@@ -8,6 +8,10 @@
 use core::fmt::Write;
 use rhizo_hal::{Console, ConsoleWriter, ExitStatus};
 
+/// What a line to read, about a test that passed, starts with (`xtask`
+/// prints them at the end of its step).
+pub const NOTE: &str = "note: ";
+
 /// One in-kernel test case.
 #[derive(Debug, Clone, Copy)]
 pub struct TestCase {
@@ -59,10 +63,16 @@ fn share_of_rank(rank: usize, n: usize) -> usize {
 /// test second ... ok
 /// test result: ok. 2 passed
 /// ```
+///
+/// After a test during which `unannounced` counted anything (since it was
+/// last called: idle waits that ended by themselves, work there that no
+/// wake-up had announced) comes a line starting with [`NOTE`]. It fails
+/// nothing: a wake-up on its way counts now and then.
 pub fn run(
     console: &mut impl Console,
     suites: &[&[TestCase]],
     shard: Option<(u16, u16)>,
+    unannounced: impl Fn() -> u32,
 ) -> ExitStatus {
     let (i, n) = shard.map_or((0, 1), |(i, n)| (usize::from(i), usize::from(n)));
     let all = || suites.iter().flat_map(|s| s.iter()).enumerate();
@@ -78,6 +88,14 @@ pub fn run(
         let _ = write!(ConsoleWriter(console), "test {} ... ", case.name);
         (case.run)();
         let _ = writeln!(ConsoleWriter(console), "ok");
+        let n = unannounced();
+        if n > 0 {
+            let _ = writeln!(
+                ConsoleWriter(console),
+                "{NOTE}{}: work no wake-up announced, found {n} times",
+                case.name
+            );
+        }
     }
     let _ = writeln!(ConsoleWriter(console), "test result: ok. {total} passed");
     ExitStatus::Success
@@ -110,7 +128,7 @@ mod tests {
         let mut console = RecordingConsole::new();
         let cases = [ktest_case!(counted), ktest_case!(counted)];
 
-        let status = run(&mut console, &[&cases], None);
+        let status = run(&mut console, &[&cases], None, || 0);
 
         assert_eq!(status, ExitStatus::Success);
         assert_eq!(CALLS.load(Ordering::SeqCst) - before, 2);
@@ -136,7 +154,7 @@ mod tests {
         for i in 0..3 {
             let mut console = RecordingConsole::new();
             assert_eq!(
-                run(&mut console, &[&first, &second], Some((i, 3))),
+                run(&mut console, &[&first, &second], Some((i, 3)), || 0),
                 ExitStatus::Success
             );
             let text = console.text();
@@ -173,7 +191,7 @@ mod tests {
         let mut loads = Vec::new();
         for i in 0..2 {
             let mut console = RecordingConsole::new();
-            run(&mut console, &[&cases], Some((i, 2)));
+            run(&mut console, &[&cases], Some((i, 2)), || 0);
             let text = console.text();
             let ran: Vec<&str> = text
                 .lines()
@@ -188,9 +206,27 @@ mod tests {
     }
 
     #[test]
+    fn work_no_wake_up_announced_is_noted_after_its_test() {
+        let mut console = RecordingConsole::new();
+        let cases = [ktest_case!(passing), ktest_case!(passing)];
+        let counts = std::cell::Cell::new(3);
+
+        run(&mut console, &[&cases], None, || counts.replace(0));
+
+        assert_eq!(
+            console.text(),
+            "running 2 tests\n\
+             test passing ... ok\n\
+             note: passing: work no wake-up announced, found 3 times\n\
+             test passing ... ok\n\
+             test result: ok. 2 passed\n"
+        );
+    }
+
+    #[test]
     fn empty_suite_succeeds() {
         let mut console = RecordingConsole::new();
-        assert_eq!(run(&mut console, &[], None), ExitStatus::Success);
+        assert_eq!(run(&mut console, &[], None, || 0), ExitStatus::Success);
         assert_eq!(
             console.text(),
             "running 0 tests\ntest result: ok. 0 passed\n"
@@ -203,7 +239,7 @@ mod tests {
         let cases = [ktest_case!(passing), ktest_case!(failing)];
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run(&mut console, &[&cases], None)
+            run(&mut console, &[&cases], None, || 0)
         }));
 
         assert!(result.is_err(), "a failing case must not report success");
