@@ -45,12 +45,14 @@ pub(super) fn numpy() -> Option<(u64, u64)> {
     let mut warm = Vec::with_capacity(RUNS);
     for _ in 0..RUNS {
         host.finished.clear();
+        probe_reset();
         let t0 = Counter.cycles();
         let id = host
             .spawn_from_template(template, true, false)
             .expect("fork");
         host.run(|h| h.finished(id).is_some());
         warm.push(ns(t0, Counter.cycles()));
+        probe_keep(&PROBE_NUMPY_FAULTS);
         assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
     }
     Some((robust(&mut cold), robust(&mut warm)))
@@ -322,12 +324,14 @@ pub(super) fn cpython() -> Option<(u64, u64)> {
         .unwrap_or_else(|why| panic!("{why}"));
     assert!(host.freeze(template));
     for _ in 0..ROUNDS {
+        probe_reset();
         let t0 = bench_clock();
         let id = host
             .spawn_from_template(template, true, false)
             .expect("fork");
         host.run(|h| h.finished(id).is_some());
         warm.push(ns(t0, bench_clock()));
+        probe_keep(&PROBE_CPY_FAULTS);
         assert_eq!(host.finished(id).map(|f| f.ending), Some(Ending::Exit(0)));
     }
     cold.sort_unstable();
@@ -708,35 +712,45 @@ pub(super) fn modules() -> Option<ModuleFigures> {
     })
 }
 
-type ProbeLog = ([core::sync::atomic::AtomicU64; 4096], core::sync::atomic::AtomicUsize);
+pub(crate) type ProbeLog = ([core::sync::atomic::AtomicU64; 16384], core::sync::atomic::AtomicUsize);
+const NEW_LOG: ProbeLog = (
+    [const { core::sync::atomic::AtomicU64::new(0) }; 16384],
+    core::sync::atomic::AtomicUsize::new(0),
+);
 /// Probe (#635): the last round's pages written in split 2 MiB pages.
-pub(crate) static PROBE_PY_FAULTS: ProbeLog = (
-    [const { core::sync::atomic::AtomicU64::new(0) }; 4096],
-    core::sync::atomic::AtomicUsize::new(0),
-);
-pub(crate) static PROBE_NODE_FAULTS: ProbeLog = (
-    [const { core::sync::atomic::AtomicU64::new(0) }; 4096],
-    core::sync::atomic::AtomicUsize::new(0),
-);
+pub(crate) static PROBE_PY_FAULTS: ProbeLog = NEW_LOG;
+pub(crate) static PROBE_NODE_FAULTS: ProbeLog = NEW_LOG;
+pub(crate) static PROBE_CPY_FAULTS: ProbeLog = NEW_LOG;
+pub(crate) static PROBE_NUMPY_FAULTS: ProbeLog = NEW_LOG;
+pub(crate) static PROBE_AGENT_FAULTS: ProbeLog = NEW_LOG;
 
-fn probe_dump(name: &str) {
+pub(crate) fn probe_reset() {
+    rhizo_mm::cow::PROBE_COUNT.store(0, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn probe_keep(to: &ProbeLog) {
     use core::sync::atomic::Ordering::Relaxed;
-    let to = if name == "python" { &PROBE_PY_FAULTS } else { &PROBE_NODE_FAULTS };
-    let n = rhizo_mm::cow::PROBE_COUNT.load(Relaxed).min(4096);
+    let n = rhizo_mm::cow::PROBE_COUNT.load(Relaxed).min(16384);
     for i in 0..n {
         to.0[i].store(rhizo_mm::cow::PROBE_FAULTS[i].load(Relaxed), Relaxed);
     }
     to.1.store(n, Relaxed);
 }
 
+fn probe_dump(name: &str) {
+    probe_keep(if name == "python" { &PROBE_PY_FAULTS } else { &PROBE_NODE_FAULTS });
+}
+
 pub(crate) fn probe_print(console: &mut impl rhizo_hal::Console, name: &str, log: &ProbeLog) {
     use core::fmt::Write;
     use core::sync::atomic::Ordering::Relaxed;
     let n = log.1.load(Relaxed);
+    let total = rhizo_mm::cow::PROBE_COUNT.load(Relaxed);
     let mut w = rhizo_hal::ConsoleWriter(console);
     let _ = write!(w, "rhizo-probe-faults {name} n={n}");
     for i in 0..n {
         let _ = write!(w, " {:x}", log.0[i].load(Relaxed));
     }
     let _ = writeln!(w);
+    let _ = total;
 }

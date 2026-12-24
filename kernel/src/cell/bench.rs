@@ -12,7 +12,7 @@ mod multi_core;
 mod profile;
 mod views;
 mod volumes;
-mod workloads;
+pub(crate) mod workloads;
 
 use accel::*;
 use cells::*;
@@ -69,6 +69,7 @@ pub fn bench(console: &mut impl Console) {
             ),
             None => writeln!(rhizo_hal::ConsoleWriter(console), "rhizo-numpy not packed"),
         };
+        workloads::probe_print(console, "numpy", &workloads::PROBE_NUMPY_FAULTS);
         // Modules on the same CPython (task 5.1 of `add-cell-modules`).
         if let Some(m) = modules() {
             let _ = writeln!(
@@ -348,6 +349,7 @@ fn benchmarks(console: &mut impl Console) {
             "rhizo-cpython cold_ns={cold} warm_ns={warm}"
         );
     }
+    workloads::probe_print(console, "cpython", &workloads::PROBE_CPY_FAULTS);
     let agent = agent_figures();
     let _ = writeln!(
         rhizo_hal::ConsoleWriter(console),
@@ -356,6 +358,7 @@ fn benchmarks(console: &mut impl Console) {
         super::agent::PROBE_AGENT.mean()
     );
     workloads::probe_print(console, "python", &workloads::PROBE_PY_FAULTS);
+    workloads::probe_print(console, "agent", &workloads::PROBE_AGENT_FAULTS);
     match agent {
         Ok([turn, model, suspend_resume, fork]) => {
             let _ = writeln!(

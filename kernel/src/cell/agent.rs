@@ -168,6 +168,7 @@ pub fn agent(
         return Err("cannot freeze the agent".into());
     }
     let probe = super::sched::probe_start();
+    super::bench::workloads::probe_reset();
     let mut branches = Vec::new();
     for b in 0..AGENT_BRANCHES {
         let child = host
@@ -194,6 +195,7 @@ pub fn agent(
     run.fork_ns = ns(t0, Counter.cycles());
     host.run_until(end, |h| branches.iter().all(|&c| h.finished(c).is_some()));
     PROBE_AGENT.push(super::sched::probe_bytes(probe) / u64::from(AGENT_BRANCHES));
+    super::bench::workloads::probe_keep(&super::bench::workloads::PROBE_AGENT_FAULTS);
     for &child in &branches {
         match host.finished(child) {
             Some(f) if f.ending == Ending::Exit(0) => {

@@ -1688,6 +1688,9 @@ fn parse_dynamic_line(output: &str) -> Option<(u64, u64)> {
 /// `(cold_ns, warm_ns)` of the numpy line of a `bench-cell` kernel (absent
 /// when the packages were not packed).
 fn parse_numpy_line(output: &str) -> Option<(u64, u64)> {
+    for line in output.lines().filter(|l| l.starts_with("rhizo-probe-faults numpy")) {
+        eprintln!("{line}");
+    }
     let field = |key| crate::profile::field(output, "rhizo-numpy", key);
     Some((field("cold_ns")?, field("warm_ns")?))
 }
