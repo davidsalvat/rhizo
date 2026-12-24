@@ -26,6 +26,10 @@ static DEVICE: Global<Option<Device>> = Global::new(None);
 static PRESENT: AtomicBool = AtomicBool::new(false);
 /// Whether a CPU is reporting: another skips its report rather than wait.
 static REPORTING: AtomicBool = AtomicBool::new(false);
+/// Set while an in-kernel test arranges free blocks that no report of the
+/// kernel's own may take ([`paused`]); read only under [`REPORTING`].
+#[cfg(feature = "ktest")]
+static PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// Frames freed since the last report that start one: 16 MiB.
 const THRESHOLD: usize = (16 << 20) / rhizo_mm::FRAME_SIZE as usize;
@@ -96,7 +100,7 @@ pub fn report_if_due() {
         && memory::with_frames(|f| f.freed_since_report() >= THRESHOLD).unwrap_or(false)
     {
         let t0 = crate::cell::now_ns();
-        reports(true);
+        reports(true, true);
         LONGEST_DUE_NS.fetch_max(crate::cell::now_ns() - t0, Ordering::Relaxed);
     }
 }
@@ -123,6 +127,11 @@ pub fn idle(wake: Option<u64>, cpu: usize, now: impl FnOnce() -> u64) -> Option<
         Look::Report => {
             if REPORTING.swap(true, Ordering::Acquire) {
                 // Another CPU reports: still due, for its next look.
+                return wake;
+            }
+            if own_paused() {
+                // Still due, as above: nothing is taken or forgotten.
+                REPORTING.store(false, Ordering::Release);
                 return wake;
             }
             let t0 = crate::cell::now_ns();
@@ -189,13 +198,26 @@ pub fn again() -> usize {
     allow(dead_code, reason = "used by in-kernel tests and the cell benchmarks")
 )]
 pub fn report() -> usize {
-    reports(false)
+    reports(false, false)
 }
 
 /// Reports free blocks touched since their last report, those free over a
-/// whole period only if `aged`, which then starts the next period.
-fn reports(aged: bool) -> usize {
-    if !PRESENT.load(Ordering::Acquire) || REPORTING.swap(true, Ordering::Acquire) {
+/// whole period only if `aged`, which then starts the next period; none
+/// if it is the kernel's `own` report and those are [`paused`].
+fn reports(aged: bool, own: bool) -> usize {
+    if !PRESENT.load(Ordering::Acquire) {
+        return 0;
+    }
+    while REPORTING.swap(true, Ordering::Acquire) {
+        // While paused, the test's own call waits out a reporter that
+        // only looks at the flag and lets go.
+        if own || !own_paused() {
+            return 0;
+        }
+        core::hint::spin_loop();
+    }
+    if own && own_paused() {
+        REPORTING.store(false, Ordering::Release);
         return 0;
     }
     let mut total = 0;
@@ -207,6 +229,42 @@ fn reports(aged: bool) -> usize {
     }
     REPORTING.store(false, Ordering::Release);
     total
+}
+
+/// Whether the kernel's own reports are [`paused`], the caller holding
+/// [`REPORTING`] (a test pauses them before it takes it once).
+fn own_paused() -> bool {
+    #[cfg(feature = "ktest")]
+    return PAUSED.load(Ordering::Acquire);
+    #[cfg(not(feature = "ktest"))]
+    false
+}
+
+/// Runs `f` with no report of the kernel's own (as frames are freed, or
+/// of a quiet VM) under way or starting on any CPU, so that the blocks a
+/// test frees stay unreported until it takes them; [`report`] still
+/// reports. Nothing is marked or forgotten meanwhile: blocks freed stay
+/// touched and a due report stays due, so they are reported after. Does
+/// not nest. For in-kernel tests only.
+#[cfg(feature = "ktest")]
+pub fn paused<R>(f: impl FnOnce() -> R) -> R {
+    struct Pause;
+    impl Drop for Pause {
+        fn drop(&mut self) {
+            PAUSED.store(false, Ordering::Release);
+        }
+    }
+    assert!(
+        !PAUSED.swap(true, Ordering::AcqRel),
+        "reports already paused"
+    );
+    let _pause = Pause;
+    // One under way ends first; any later one sees the flag.
+    while REPORTING.swap(true, Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    REPORTING.store(false, Ordering::Release);
+    f()
 }
 
 /// Sends one report of free blocks touched since their last report, those

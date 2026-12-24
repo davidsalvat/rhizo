@@ -22,12 +22,13 @@ Commands:
       --accelerator <spec>   Register an accelerator the VM's broker serves,
                              which `run --accel` gives cells handles on
                              (protocol 6): fake (the deterministic engine)
-      --pin                  Each vCPU on a host core of its own (QEMU,
-                             Cloud Hypervisor), for exclusive CPU sets
+      --pin                  Each vCPU on a host core of its own, for
+                             exclusive CPU sets
       --production           Refuse a host unfit for tenants that do not
                              trust each other (open CPU vulnerabilities,
                              shared hyperthreads, merged pages, swap)
-                             instead of warning
+                             instead of warning, and exclusive CPU sets
+                             without --pin
                              The deny floor no egress policy reaches holds
                              the host's own addresses, private networks
                              (10/8, 172.16/12, 192.168/16, 100.64/10),
@@ -190,8 +191,11 @@ Commands:
                              Move a cell under another, or make it a root
                              (--cpus: with an exclusive CPU set, protocol 5)
   approvals                  List the adds of modules waiting for the
-                             operator (protocol 5)
-  approve <n>                Approve waiting add <n>
+                             operator (protocol 5),
+                             with all each grants and its code
+  approve <n> [<code>]       Approve waiting add <n>: shows it and asks, or
+                             takes the code of what `approvals` showed
+                             (needed when not at a terminal)
   deny <n>                   Deny waiting add <n>
   policy <id> [--egress <p>] [--ceiling <p>] [--mem ...] [--net-rate ...]
                              Narrow or set a cell's egress, limits, network
@@ -285,7 +289,9 @@ Commands:
       --mem <size>           The fake engine's device memory (default 1G)
       --server <url>         The llama-server (http://host:port), up, started
                              with --cache-ram 0, and with a slot (-np) for
-                             each domain that works at the same time
+                             each domain that works at the same time. Close
+                             its port to all but this broker, which alone
+                             keeps the domains apart
       --model <file|name>    The GGUF file llama serves, for the
                              fingerprint; the hosted model's name for api
       --api-key-env <var>    The variable holding the API key, which stays
@@ -463,11 +469,13 @@ pub enum Command {
     },
     /// The adds waiting for the operator.
     Approvals,
-    /// Approves (`true`) or denies a waiting add.
-    Answer {
+    /// Approves a waiting add, named by the code of what was shown.
+    Approve {
         id: u32,
-        approve: bool,
+        code: Option<String>,
     },
+    /// Denies one.
+    Deny(u32),
     /// Sets a cell's egress, ceiling and limits (those given).
     Policy {
         id: u32,
@@ -855,12 +863,16 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             [] => Command::Approvals,
             _ => return Err("usage: rhizo approvals".into()),
         },
-        "approve" | "deny" => match args {
-            [n] => Command::Answer {
+        "approve" => match args {
+            [n, code @ ..] if code.len() < 2 => Command::Approve {
                 id: number("approval", n)?,
-                approve: name == "approve",
+                code: code.first().cloned(),
             },
-            _ => return Err(format!("usage: rhizo {name} <n>")),
+            _ => return Err("usage: rhizo approve <n> [<code>]".into()),
+        },
+        "deny" => match args {
+            [n] => Command::Deny(number("approval", n)?),
+            _ => return Err("usage: rhizo deny <n>".into()),
         },
         "policy" => {
             let (words, place, _) = split(args, &[], "policy")?;
@@ -2369,20 +2381,17 @@ mod tests {
         assert!(parse_words("reparent 7 --to root --cpus 64").is_err());
         assert!(parse_words("reparent 7 --to root --cpus").is_err());
         assert_eq!(command("approvals"), Command::Approvals);
+        assert_eq!(command("approve 4"), Command::Approve { id: 4, code: None });
         assert_eq!(
-            command("approve 4"),
-            Command::Answer {
+            command("approve 4 0a1b"),
+            Command::Approve {
                 id: 4,
-                approve: true
+                code: Some("0a1b".into())
             }
         );
-        assert_eq!(
-            command("deny 5"),
-            Command::Answer {
-                id: 5,
-                approve: false
-            }
-        );
+        assert_eq!(command("deny 5"), Command::Deny(5));
+        assert!(parse_words("approve 4 0a1b 2").is_err());
+        assert!(parse_words("deny 5 0a1b").is_err());
         assert!(parse_words("approve").is_err());
         assert!(parse_words("deny x").is_err());
         assert!(parse_words("approvals 1").is_err());

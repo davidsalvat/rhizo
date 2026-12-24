@@ -731,24 +731,30 @@ fn freed_blocks_are_reported_once() {
         crate::balloon::present(),
         "xtask gives every VM a balloon device with page reporting"
     );
-    crate::balloon::report(); // what earlier tests freed
-    let before = memory_balance();
-    ballast_runs(b"8");
-    let first = crate::balloon::report();
-    assert!(first >= 4, "{first} blocks reported, its 4 at least");
-    assert_eq!(crate::balloon::report(), 0, "each reported once");
-    assert_eq!(memory_balance(), before, "reported blocks are free again");
+    // No report of the kernel's own takes the blocks first.
+    crate::balloon::paused(|| {
+        crate::balloon::report(); // what earlier tests freed
+        let before = memory_balance();
+        ballast_runs(b"8");
+        let first = crate::balloon::report();
+        assert!(first >= 4, "{first} blocks reported, its 4 at least");
+        assert_eq!(crate::balloon::report(), 0, "each reported once");
+        assert_eq!(memory_balance(), before, "reported blocks are free again");
+    });
 }
 
 /// Frames of reported blocks are handed out again: a cell writes and
 /// reads back 8 MiB in them, and they are reportable again once it ends.
 fn a_reported_block_is_allocated_again() {
-    ballast_runs(b"8");
-    assert!(crate::balloon::report() >= 4);
-    // The lowest free frames go first: the blocks just reported.
-    ballast_runs(b"8");
-    let again = crate::balloon::report();
-    assert!(again >= 4, "{again} blocks reportable again");
+    // No report of the kernel's own takes the blocks first.
+    crate::balloon::paused(|| {
+        ballast_runs(b"8");
+        assert!(crate::balloon::report() >= 4);
+        // The lowest free frames go first: the blocks just reported.
+        ballast_runs(b"8");
+        let again = crate::balloon::report();
+        assert!(again >= 4, "{again} blocks reportable again");
+    });
 }
 
 /// Spec `physical-memory`, free blocks reported to the host: the 8 MiB a
@@ -801,22 +807,25 @@ fn allocations_wait_for_a_report() {
     if crate::smp::count() == 1 {
         return;
     }
-    // What one report of 64 MiB of blocks takes, rounds of 32 at most:
-    // the longest a waiter can wait while the device answers.
-    crate::balloon::report();
-    ballast_runs(b"64");
-    let start = crate::cell::now_ns();
-    let blocks = crate::balloon::report();
-    let us = (crate::cell::now_ns() - start) / 1000;
-    let line = alloc::format!("{blocks} blocks reported in {us} us\n");
-    arch::console::BootConsole.write_bytes(line.as_bytes());
-    ballast_runs(b"64"); // free blocks to hold
-    HELD.store(u64::MAX, Ordering::Relaxed);
-    crate::smp::post(1, hold, 0);
-    while HELD.load(Ordering::Acquire) == u64::MAX {
-        core::hint::spin_loop();
-    }
-    let held = HELD.load(Ordering::Relaxed);
+    // No report of the kernel's own takes the blocks before the hold.
+    let held = crate::balloon::paused(|| {
+        // What one report of 64 MiB of blocks takes, rounds of 32 at most:
+        // the longest a waiter can wait while the device answers.
+        crate::balloon::report();
+        ballast_runs(b"64");
+        let start = crate::cell::now_ns();
+        let blocks = crate::balloon::report();
+        let us = (crate::cell::now_ns() - start) / 1000;
+        let line = alloc::format!("{blocks} blocks reported in {us} us\n");
+        arch::console::BootConsole.write_bytes(line.as_bytes());
+        ballast_runs(b"64"); // free blocks to hold
+        HELD.store(u64::MAX, Ordering::Relaxed);
+        crate::smp::post(1, hold, 0);
+        while HELD.load(Ordering::Acquire) == u64::MAX {
+            core::hint::spin_loop();
+        }
+        HELD.load(Ordering::Relaxed)
+    });
     // Everything free set aside, and a little more: short of frames until
     // a round is back, even for what is set aside.
     let free = memory::with_frames(|f| f.free_frames() as u64).unwrap_or(0);
