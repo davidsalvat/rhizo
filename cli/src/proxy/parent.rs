@@ -73,10 +73,11 @@ impl State {
         let mut said = BufReader::new(said);
         loop {
             let mut line = Vec::new();
-            let n = (&mut said)
-                .take(MAX_LINE)
-                .read_until(b'\n', &mut line)
-                .map_err(|e| e.to_string())?;
+            let read = (&mut said).take(MAX_LINE).read_until(b'\n', &mut line);
+            let n = match read {
+                Err(e) if gone(&e) => 0,
+                read => read.map_err(|e| e.to_string())?,
+            };
             if n == 0 {
                 return Err("its process ended".into());
             }
@@ -115,6 +116,8 @@ impl State {
                 Ok(0) => return Ok(()),
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                // The other thread says why.
+                Err(e) if gone(&e) => return Ok(()),
                 Err(e) => return Err(e.to_string()),
             }
             let (_, host) = hosts
@@ -134,7 +137,10 @@ impl State {
                 true => connect(host, limit),
                 false => Err("no build goes on".into()),
             };
-            answer(&asked, opened.as_ref()).map_err(|e| e.to_string())?;
+            match answer(&asked, opened.as_ref()) {
+                Err(e) if gone(&e) => return Ok(()),
+                answered => answered.map_err(|e| e.to_string())?,
+            }
         }
     }
 }
@@ -147,6 +153,15 @@ fn log(dir: &Path, line: &Value) {
         // line, and a command killed here leaves none.
         let _ = f.write_all(format!("{line}\n").as_bytes());
     }
+}
+
+/// Whether `e` says that the child ended: a socket whose other end closed
+/// with something unread is reset, and one written to then is broken.
+fn gone(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+    )
 }
 
 /// `line` for the log, if its texts are as short as the child keeps them.
@@ -627,6 +642,8 @@ mod tests {
     fn proxy_process_that_misbehaves_fails_the_build() {
         for (fault, why) in [
             ("ends", "its process ended"),
+            ("unheard", "its process ended"),
+            ("unanswered", "its process ended"),
             ("garbage", "no message"),
             ("field", "no message"),
             ("endless", "without end"),
