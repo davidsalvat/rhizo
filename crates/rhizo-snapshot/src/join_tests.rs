@@ -269,7 +269,11 @@ fn the_resume_checks_the_run<F: EntryFormat>() {
         // The shared frame's other holder, and the snapshot's reference to
         // it, which its release (none here) gives back, are left.
         let left = usize::from(name == "shared");
-        assert_eq!(frames.0.outstanding(), left, "{name}: every frame back once");
+        assert_eq!(
+            frames.0.outstanding(),
+            left,
+            "{name}: every frame back once"
+        );
     }
 }
 

@@ -11,12 +11,15 @@
 //!   copies), then as without argument;
 //! - `connect PORT ADDR`: connects to ADDR:PORT through the network card,
 //!   prints `connected` and sleeps 10 s (where a host freezes it).
-//! - `large`: maps 4 MiB and writes every 4 KiB page, prints `filled`
-//!   and yields (where a host saves it with tracking and resumes it);
-//!   writes the first 4 KiB page again, marks the last of the first
-//!   2 MiB `MADV_WIPEONFORK`, writes the next 39 pages again, prints `checked` and yields (where
-//!   a host suspends and resumes it); then reads back every page but the
-//!   marked one and exits (change `smaller-diffs`, design D1).
+//! - `rounds K [wipe]`: maps 4 MiB and writes every 4 KiB page, prints
+//!   `filled` and yields (where a host saves it with tracking and resumes
+//!   it); then, three times, writes the first `K` pages of the first
+//!   2 MiB again, prints `round` and yields (where a host suspends it,
+//!   saves it with tracking and resumes it). With `wipe`, marking part of
+//!   the clean 2 MiB page is refused (`EINVAL`) first, and the first round
+//!   marks the last 4 KiB page of the first 2 MiB `MADV_WIPEONFORK` after
+//!   its first write, and no round writes it. Then it reads back every
+//!   page but that one and exits (change `smaller-diffs`, design D1).
 #![no_std]
 #![no_main]
 
@@ -105,8 +108,9 @@ fn connect(port: u16, ip: [u8; 4]) -> i32 {
 }
 
 /// Mode `large`.
-fn large() -> i32 {
+fn rounds(k: usize, wipe: bool) -> i32 {
     const SIZE: usize = 4 << 20;
+    const ROUNDS: u64 = 3;
     const MARKED: usize = 511;
     let p = syscall(nr::MMAP, [0, SIZE, 3, 0x22, usize::MAX, 0]);
     check(p > 0, "mmap");
@@ -118,22 +122,34 @@ fn large() -> i32 {
     }
     print(b"filled\n");
     yield_now();
-    // Its first write splits the clean 2 MiB page: only then may part of
-    // it be marked.
-    // SAFETY: as above.
-    unsafe { at(0).write_volatile(2) };
+    let written = |page: usize| page < k && !(wipe && page == MARKED);
     let advice = [p as usize + MARKED * 4096, 4096, MADV_WIPEONFORK, 0, 0, 0];
-    check(syscall(nr::MADVISE, advice) == 0, "madvise");
-    for page in 1..40 {
-        // SAFETY: as above.
-        unsafe { at(page).write_volatile(page as u64 + 2) };
+    if wipe {
+        // Still one clean 2 MiB page: no part of it may be marked.
+        check(
+            syscall(nr::MADVISE, advice) == -22,
+            "madvise of a whole page",
+        );
     }
-    print(b"checked\n");
-    yield_now();
-    for page in (0..SIZE / 4096).filter(|&p| p != MARKED) {
+    for round in 1..=ROUNDS {
+        for page in (0..512).filter(|&p| written(p)) {
+            // SAFETY: as above.
+            unsafe { at(page).write_volatile(page as u64 + 1 + round) };
+            if wipe && round == 1 && page == 0 {
+                // The first write split the page: part of it may be marked.
+                check(syscall(nr::MADVISE, advice) == 0, "madvise");
+            }
+        }
+        print(b"round\n");
+        yield_now();
+    }
+    for page in (0..SIZE / 4096).filter(|&p| !(wipe && p == MARKED)) {
         // SAFETY: as above.
         let v = unsafe { at(page).read_volatile() };
-        check(v == page as u64 + 1 + (page < 40) as u64, "page contents");
+        check(
+            v == page as u64 + 1 + written(page) as u64 * ROUNDS,
+            "page contents",
+        );
     }
     0
 }
@@ -148,7 +164,7 @@ fn main() -> i32 {
             }
             connect(arg(2).map_or(0, number) as u16, ip)
         }
-        Some(b"large") => large(),
+        Some(b"rounds") => rounds(arg(2).map_or(0, number), arg(3) == Some(b"wipe")),
         Some(b"wait") => {
             print(b"start\n");
             sleep_ns(20_000_000);

@@ -25,7 +25,10 @@ pub(super) const ALL: &[TestCase] = &[
     ktest_case!(kept_pages_through_forks_and_saves),
     ktest_case!(a_one_word_write_diffs_one_small_page),
     ktest_case!(two_threads_write_one_clean_large_page),
-    ktest_case!(a_large_page_partly_wiped_stays_split),
+    ktest_case!(dense_pages_join_at_the_next_tracked_save),
+    ktest_case!(pages_written_sparsely_never_join),
+    ktest_case!(a_page_wiped_in_part_never_joins),
+    ktest_case!(a_joined_page_comes_back_counted_and_forked),
     ktest_case!(large_files_suspend_with_one_copy_of_room),
     ktest_case!(a_file_with_no_room_to_decode_is_refused),
     ktest_case!(a_file_of_holes_with_no_room_to_decode_is_refused),
@@ -767,37 +770,156 @@ fn a_one_word_write_diffs_one_small_page() {
 
 /// Design D1 of `smaller-diffs`, on several CPUs: two threads of a cell
 /// saved with tracking write pages of the same clean 2 MiB page at once.
-/// Every write is kept; the diff holds the 4 KiB pages written, or the
-/// whole page once they wrote more than the bound, and rebuilt is the
-/// cell's memory.
+/// Every write is kept; the diff holds the 4 KiB pages written, and
+/// rebuilt is the cell's memory.
 fn two_threads_write_one_clean_large_page() {
     for how in [Resume::Eager, Resume::Lazy] {
         let mut host = Host::new();
-        let (snapshot, _) = ballast_diffed(&mut host, b"two", how);
-        assert_eq!(written(&snapshot), small_pages(16), "{how:?}");
-        ballast_end(&mut host, snapshot, how);
-        let (snapshot, _) = ballast_diffed(&mut host, b"twomany", how);
-        assert_eq!(written(&snapshot), [MMAP_BASE], "joined ({how:?})");
+        for (mode, pages) in [(&b"two"[..], 16), (b"twomany", 80)] {
+            let (snapshot, _) = ballast_diffed(&mut host, mode, how);
+            assert_eq!(written(&snapshot), small_pages(pages), "{how:?}");
+            ballast_end(&mut host, snapshot, how);
+        }
+    }
+}
+
+/// `copies rounds` with `args`, saved with tracking at `filled` and after
+/// each of its three rounds, then resumed `how` (with a memory limit of
+/// `limit` MiB, if any, checked to count as much after each resume as
+/// before the suspend): for each round, whether the first 2 MiB was one
+/// page when suspended, and the bytes of it written since the save before.
+fn rounds(host: &mut Host, args: &[&[u8]], how: Resume, limit: Option<u64>) -> Vec<(bool, u64)> {
+    let crc = crate::arch::mem::crc32c;
+    let mut id = spawn(host, "copies", &[&[&b"rounds"[..]][..], args].concat());
+    let mut out = Vec::new();
+    for save in 1..=4 {
+        let line: &[u8] = if save == 1 { b"filled\n" } else { b"round\n" };
+        while host.output(id) != Some(line) {
+            host.step();
+            assert!(host.finished(id).is_none(), "{:?}", ended(host, id));
+        }
+        if let Some(mib) = limit {
+            let quota = rhizo_cell::quota::Quota {
+                memory: mib << 20,
+                ..rhizo_cell::quota::Quota::DEFAULT
+            };
+            assert!(host.set_quota(id, quota));
+        }
+        let before = host.counted_frames(id).expect("live");
+        let mut snapshot = host.suspend(id).expect("live");
+        let first = MMAP_BASE..MMAP_BASE + (2 << 20);
+        let bytes = written(&snapshot)
+            .into_iter()
+            .filter(|at| first.contains(at))
+            .map(|at| {
+                snapshot
+                    .page(snapshot.find(at).expect("mapped"))
+                    .size
+                    .bytes()
+            })
+            .sum();
         let at = snapshot.find(MMAP_BASE).expect("mapped");
-        assert_eq!(snapshot.page(at).size, PageSize::Large, "{how:?}");
-        ballast_end(&mut host, snapshot, how);
+        let whole = snapshot.page(at).size == PageSize::Large;
+        if save > 1 {
+            out.push((whole, bytes));
+        }
+        let since = (save > 1).then_some(save - 1);
+        drop(snapshot.export_tracked(&DirectMap, crc, Some(save), since));
+        id = host.resume(snapshot, how, true, false).expect("resume");
+        if limit.is_some() {
+            let after = host.counted_frames(id).expect("live");
+            assert!(
+                after.abs_diff(before) <= 2,
+                "{before} then {after} ({how:?})"
+            );
+        }
+    }
+    host.run(|_| false);
+    assert_eq!(ended(host, id).0, Ending::Exit(0), "{args:?}");
+    out
+}
+
+/// Spec `snapshots`, "A large page written densely" (change
+/// `smaller-diffs`, design D1): a 2 MiB page with `JOIN` or more of its
+/// pages written since the last tracked save is one page again after the
+/// next, so the round after holds it whole; the save after that marks it
+/// clean, and the next write splits it again.
+fn dense_pages_join_at_the_next_tracked_save() {
+    let join = rhizo_snapshot::JOIN as u64;
+    for pages in [join, 512] {
+        let n = alloc::format!("{pages}");
+        for how in [Resume::Eager, Resume::Lazy] {
+            let mut host = Host::new();
+            let got = rounds(&mut host, &[n.as_bytes()], how, None);
+            let split = pages * FRAME_SIZE;
+            let want = [(false, split), (true, 2 << 20), (false, split)];
+            assert_eq!(got, want, "{pages} pages, {how:?}");
+        }
+    }
+}
+
+/// Spec `snapshots`, "A large page written in one place per save": below
+/// `JOIN` pages a round, a 2 MiB page stays in 4 KiB pages save after
+/// save, and each diff holds only the pages written.
+fn pages_written_sparsely_never_join() {
+    for pages in [1, rhizo_snapshot::JOIN as u64 - 1] {
+        let n = alloc::format!("{pages}");
+        for how in [Resume::Eager, Resume::Lazy] {
+            let mut host = Host::new();
+            let got = rounds(&mut host, &[n.as_bytes()], how, None);
+            assert_eq!(
+                got,
+                [(false, pages * FRAME_SIZE); 3],
+                "{pages} pages, {how:?}"
+            );
+        }
     }
 }
 
 /// Design D1 of `smaller-diffs` with a wipe range (design D22 of
-/// `add-cell-hierarchy`): a cell saved with tracking (`copies large`)
-/// splits a clean 2 MiB page by its first write, marks another 4 KiB page
-/// of it `MADV_WIPEONFORK` and writes 39 more, past the clean faults that
-/// join a page. The page
-/// stays split, so that only the marked page is captured as zeros: saved
-/// and resumed, every other page keeps its contents.
-fn a_large_page_partly_wiped_stays_split() {
+/// `add-cell-hierarchy`): a part of a clean 2 MiB page cannot be marked,
+/// and once its first write split it, a page with a part marked is never
+/// joined, however much of the rest is written; every page but the
+/// marked one keeps its contents.
+fn a_page_wiped_in_part_never_joins() {
     for how in [Resume::Eager, Resume::Lazy] {
         let mut host = Host::new();
-        let (snapshot, _) = diffed(&mut host, "copies", b"large", how);
-        let at = snapshot.find(MMAP_BASE).expect("mapped");
-        assert_eq!(snapshot.page(at).size, PageSize::Small, "{how:?}");
-        ballast_end(&mut host, snapshot, how);
+        let got = rounds(&mut host, &[b"512", b"wipe"], how, None);
+        assert!(got.iter().all(|&(whole, _)| !whole), "{got:?} ({how:?})");
+    }
+}
+
+/// Design D1 of `smaller-diffs` with a memory limit (change
+/// `count-restored-cells`): a page joined at the resume counts as its
+/// frames, before and after it comes back, and a fork of the cell while
+/// its pages are still coming back keeps them all.
+fn a_joined_page_comes_back_counted_and_forked() {
+    for how in [Resume::Eager, Resume::Lazy] {
+        let mut host = Host::new();
+        let got = rounds(&mut host, &[b"512"], how, Some(32));
+        assert!(got[1].0, "joined ({how:?})");
+    }
+    // Forked at once after a lazy resume that joins.
+    let crc = crate::arch::mem::crc32c;
+    let mut host = Host::new();
+    let id = spawn(&mut host, "copies", &[b"rounds", b"512"]);
+    let mut id = id;
+    for line in [&b"filled\n"[..], b"round\n"] {
+        while host.output(id) != Some(line) {
+            host.step();
+        }
+        let mut snapshot = host.suspend(id).expect("live");
+        let save = if line == b"filled\n" { 1 } else { 2 };
+        let since = (save > 1).then_some(save - 1);
+        drop(snapshot.export_tracked(&DirectMap, crc, Some(save), since));
+        id = host
+            .resume(snapshot, Resume::Lazy, true, false)
+            .expect("resume");
+    }
+    let copy = host.fork(id, 1).expect("a copy")[0];
+    host.run(|_| false);
+    for cell in [id, copy] {
+        assert_eq!(ended(&host, cell).0, Ending::Exit(0));
     }
 }
 
