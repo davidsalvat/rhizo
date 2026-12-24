@@ -745,6 +745,7 @@ fn spin_for(round: u8) -> i32 {
 /// With room for two children, which end by themselves at about the same
 /// time: asks in one go for the promotion of both and for the next two. A
 /// promotion refused, as the child is gone, leaves room for one of these.
+/// Waits for good once one was promoted, having told how many were.
 fn refill() -> i32 {
     let k = kernel_now();
     let label = |n: u8| [b'c', b'0' + n / 10, b'0' + n % 10];
@@ -763,6 +764,7 @@ fn refill() -> i32 {
     };
     let mut took = 0;
     let mut since = rhizo_cells::now_ns();
+    let mut promoted = 0;
     (0..2).for_each(spawn);
     for round in 0..24u8 {
         // The answers to the promotions and to the spawns; none in a new
@@ -786,12 +788,19 @@ fn refill() -> i32 {
             _ => e[..2].iter().filter(|&&e| gone(e)).count(),
         };
         let made = e[2..].iter().filter(|&&e| e == 0).count();
-        if made != room || !e[..2].iter().all(|&e| e == 0 || gone(e)) {
+        // One more is made only if the first of them is gone already: it
+        // ended between two of the host's looks.
+        let more = made > room && {
+            promote(&label(2 * round));
+            !gone(errno_of(&reply_frame(k).1))
+        };
+        if made < room || more || !e[..2].iter().all(|&e| e == 0 || gone(e)) {
             line(b"FAIL gone children", room as isize);
             e.iter().for_each(|&e| line(b"answer", e));
             return 1;
         }
         if room < 2 {
+            promoted = 2 - room;
             break; // the room of the one promoted went with it
         }
         let now = rhizo_cells::now_ns();
@@ -802,7 +811,8 @@ fn refill() -> i32 {
         (first..first + 2).for_each(|n| promote(&label(n)));
         (first + 2..first + 4).for_each(spawn);
     }
-    print(b"done\n");
+    line(b"promoted", promoted as isize);
+    reply_frame(k);
     0
 }
 
