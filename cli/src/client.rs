@@ -119,6 +119,11 @@ impl Client {
 
     /// Sends `request`; returns its identifier.
     pub fn send(&mut self, request: &Request) -> Result<u32, String> {
+        if cpu_set(request)
+            && let Some(why) = shared_cores(&self.info)?
+        {
+            eprintln!("rhizo: warning: {why}");
+        }
         let id = self.next_id;
         self.next_id += 1;
         // `connect` took only versions that say every request.
@@ -206,6 +211,29 @@ impl Client {
             Message::Failed { error, message, .. } => Err(crate::refusal(error, &message)),
             other => Err(format!("unexpected reply {other:?}")),
         }
+    }
+}
+
+/// Whether `request` gives a root an exclusive CPU set.
+fn cpu_set(request: &Request) -> bool {
+    match request {
+        Request::Run(run) => run.placement.cpus != 0,
+        Request::Fork { placement, .. } | Request::Load { placement, .. } => placement.cpus != 0,
+        Request::Reparent { cpus, .. } => *cpus != 0,
+        _ => false,
+    }
+}
+
+/// Why an exclusive CPU set does not separate hardware on the VM of `info`,
+/// if it does not: an error on one started with `--production` (design D7
+/// of `contain-speculation`).
+fn shared_cores(info: &Info) -> Result<Option<String>, String> {
+    let why = "the VM's CPUs are not each on a host core of its own, so cells with an exclusive \
+               CPU set may still share hardware with others: start it with `rhizo up --pin`";
+    match (info.pinned, info.production) {
+        (true, _) => Ok(None),
+        (false, false) => Ok(Some(why.into())),
+        (false, true) => Err(format!("refused with --production: {why}")),
     }
 }
 
@@ -461,5 +489,61 @@ mod tests {
         kernel.read_exact(&mut sent).unwrap();
         assert_eq!(sent, whole);
         let _ = std::fs::remove_dir_all(&dir.0);
+    }
+
+    /// An exclusive CPU set on vCPUs without a host core each: sent with a
+    /// warning, and under `--production` not sent at all.
+    #[test]
+    fn a_cpu_set_needs_whole_cores() {
+        let run = |cpus| {
+            let placement = rhizo_control::Placement {
+                cpus,
+                ..rhizo_control::Placement::root()
+            };
+            Request::Run(rhizo_control::Run {
+                placement,
+                ..Default::default()
+            })
+        };
+        let reparent = |cpus| Request::Reparent {
+            cell: 3,
+            to: 0,
+            cpus,
+        };
+        assert!(cpu_set(&run(0b100)) && !cpu_set(&run(0)));
+        assert!(cpu_set(&reparent(0b100)) && !cpu_set(&reparent(0)));
+
+        let base = "pid=1\nvmm_pid=1\nvmm=fake\narch=x86_64\nmemory_mib=1\ncpus=4\nboot_ms=1\n";
+        let send = |more: &str, request: &Request| {
+            let (ours, mut kernel) = UnixStream::pair().unwrap();
+            let mut client = Client {
+                stream: ours,
+                decoder: Decoder::any_version(),
+                next_id: 1,
+                pending: VecDeque::new(),
+                info: Info::decode(&format!("{base}{more}")).unwrap(),
+                protocol: VERSION,
+                dir: Dir(std::path::PathBuf::new()),
+            };
+            let said = shared_cores(&client.info);
+            let sent = client.send(request);
+            drop(client);
+            let mut bytes = Vec::new();
+            kernel.read_to_end(&mut bytes).unwrap();
+            assert_eq!(sent.is_ok(), !bytes.is_empty());
+            (said, sent)
+        };
+        let (said, sent) = send("", &run(0b100));
+        assert!(said.unwrap().unwrap().contains("--pin") && sent.is_ok());
+        for request in [run(0b100), reparent(0b100)] {
+            let (_, sent) = send("production=1\n", &request);
+            assert!(sent.unwrap_err().contains("--pin"));
+        }
+        assert!(
+            send("production=1\n", &run(0)).1.is_ok(),
+            "no set asked for"
+        );
+        let (said, sent) = send("production=1\npinned=1\n", &run(0b100));
+        assert!(said == Ok(None) && sent.is_ok());
     }
 }

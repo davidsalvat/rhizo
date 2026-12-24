@@ -331,7 +331,7 @@ impl Bench {
     }
 }
 
-/// The `selfcheck=` that runs on CPUs without SMAP and SMEP (change
+/// The `selfcheck=` that runs on CPUs without SMAP, SMEP and UMIP (change
 /// `null-local-table`): QEMU hides them.
 pub const NO_SMAP: &str = "no-smap";
 
@@ -358,6 +358,10 @@ pub struct RunOptions {
     pub pci_card: bool,
     /// Virtual CPUs of the VM.
     pub cpus: u32,
+    /// Whether each virtual CPU gets a host core of its own (`rhizo up
+    /// --pin`): QEMU names their threads, and Cloud Hypervisor never has
+    /// two on hyperthreads of one core, whatever the threads' affinity.
+    pub pin: bool,
     /// Memory of the VM, in MiB.
     pub memory_mib: u32,
     /// A reference workload for a `bench-cell` Rhizo kernel.
@@ -594,7 +598,7 @@ fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions, disk: Option<&Path>)
     let cpu = if vmm == Vmm::QemuVirt && kvm {
         "host"
     } else if opts.selfcheck == Some(NO_SMAP) {
-        "max,-smap,-smep"
+        "max,-smap,-smep,-umip"
     } else {
         "max"
     };
@@ -606,6 +610,10 @@ fn qemu_command(vmm: Vmm, guest: &Guest, opts: &RunOptions, disk: Option<&Path>)
         .args(["-smp", &opts.cpus.to_string()])
         .args(["-display", "none", "-no-reboot"])
         .args(["-accel", if kvm { "kvm" } else { "tcg" }]);
+    if opts.pin {
+        // Each vCPU's thread is named `CPU <n>/…`, as `--pin` looks for it.
+        cmd.args(["-name", "debug-threads=on"]);
+    }
     if opts.accel == Accel::Icount {
         // Time jumps over idle periods instead of following the host's
         // clock, so nothing depends on the host.
@@ -825,7 +833,12 @@ fn cloud_hypervisor_command(
 
 /// Cloud Hypervisor's arguments for `guest`.
 fn cloud_hypervisor_args(cmd: &mut Command, guest: &Guest, opts: &RunOptions, disk: Option<&Path>) {
-    cmd.args(["--cpus", &format!("boot={}", opts.cpus)])
+    let scheduling = if opts.pin {
+        ",core_scheduling=vcpu"
+    } else {
+        ""
+    };
+    cmd.args(["--cpus", &format!("boot={}{scheduling}", opts.cpus)])
         .args(["--memory", &format!("size={}M", opts.memory_mib)])
         .args(["--console", "off"]);
     match guest {
@@ -1190,6 +1203,27 @@ mod tests {
         for server in [" echo=", " llm=", " accel=", " hosted=", " api="] {
             assert!(!kernel.contains(server), "{server} in {kernel}");
         }
+    }
+
+    #[test]
+    fn a_pinned_vm_has_threads_to_pin_and_cores_to_itself() {
+        let guest = Guest::Rhizo(PathBuf::from("/k"));
+        let opts = |pin| RunOptions {
+            pin,
+            ..control_options(None)
+        };
+        for vmm in [Vmm::QemuVirt, Vmm::QemuMicrovm, Vmm::QemuQ35] {
+            let args = |pin| args_of(&qemu_command(vmm, &guest, &opts(pin), None));
+            assert!(args(true).contains("-name debug-threads=on"), "{vmm:?}");
+            assert!(!args(false).contains("debug-threads"), "{vmm:?}");
+        }
+        let args = |pin| {
+            let mut cmd = Command::new("cloud-hypervisor");
+            cloud_hypervisor_args(&mut cmd, &guest, &opts(pin), None);
+            args_of(&cmd)
+        };
+        assert!(args(true).contains("--cpus boot=1,core_scheduling=vcpu "));
+        assert!(args(false).contains("--cpus boot=1 "));
     }
 
     #[test]

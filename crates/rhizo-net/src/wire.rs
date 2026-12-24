@@ -19,7 +19,7 @@ use rhizo_hal::NetLink;
 use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult};
 use smoltcp::iface::{SocketHandle, SocketSet, SocketStorage};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::{AnySocket, dhcpv4, tcp, udp};
+use smoltcp::socket::{AnySocket, Socket, dhcpv4, tcp, udp};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
 
@@ -438,6 +438,23 @@ impl Net {
         self.wire.as_ref().and_then(|w| w.addr)
     }
 
+    /// Whether the card still waits for an address: it asked for one, or
+    /// lost the one it had.
+    pub fn wire_waits(&self) -> bool {
+        self.wire.as_ref().is_some_and(|w| w.addr.is_none())
+    }
+
+    /// Loses the card's lease at the next poll, which asks for another
+    /// (in-kernel tests); `false` if its address is not from a lease.
+    pub fn lose_lease(&mut self) -> bool {
+        let Some(wire) = self.wire.as_mut() else {
+            return false;
+        };
+        let Some(h) = wire.dhcp else { return false };
+        wire.sockets.get_mut::<dhcpv4::Socket>(h).reset();
+        true
+    }
+
     /// Whether cells have sockets on the wire (the card should then be
     /// polled often, design D4).
     pub fn wire_busy(&self) -> bool {
@@ -448,6 +465,14 @@ impl Net {
     pub fn wire_sockets(&self) -> usize {
         let sockets = |w: &Wire| w.sockets.iter().count() - usize::from(w.dhcp.is_some());
         self.wire.as_ref().map_or(0, sockets)
+    }
+
+    /// The card's TCP connections open in both directions.
+    pub fn wire_connected(&self) -> usize {
+        let open =
+            |s: &Socket<'_>| matches!(s, Socket::Tcp(s) if s.state() == tcp::State::Established);
+        let count = |w: &Wire| w.sockets.iter().filter(|(_, s)| open(s)).count();
+        self.wire.as_ref().map_or(0, count)
     }
 
     /// Gives up the connections nobody answered for the timeout, which runs

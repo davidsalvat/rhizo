@@ -15,6 +15,7 @@ mod audit;
 mod build;
 mod chat;
 mod client;
+mod confine;
 mod floor;
 mod hostcheck;
 mod keys;
@@ -131,8 +132,8 @@ fn main() -> ExitCode {
                 lock,
                 listen,
                 build,
-                offline,
-            } => proxy::run(&dir.0, &lock, listen, &build, offline),
+                terms,
+            } => proxy::run(&dir.0, &lock, listen, &build, terms),
             Command::AccelServe(serve) => {
                 let engines = serve
                     .engines
@@ -446,6 +447,7 @@ fn cmd_up(dir: &Dir, up: &args::Up) -> Result<(), String> {
         .args(["--cpus", &up.cpus.to_string()])
         .args(["--accel", up.accel.id()])
         .args(up.pin.then_some("--pin"))
+        .args(up.production.then_some("--production"))
         .args(up.accelerator.iter().flat_map(|a| ["--accelerator", a]))
         .args(up.floor.args())
         .stdin(Stdio::null())
@@ -1545,6 +1547,8 @@ mod tests {
                 protocol: None,
                 floor: None,
                 unseen: None,
+                pinned: false,
+                production: false,
             };
             info.write(&dir).unwrap();
             cmd_up(&dir, &up).unwrap_err()
