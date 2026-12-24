@@ -344,6 +344,12 @@ The kernel's calls use one implementation of each, and most of the 273 look
 like theirs. A pull request of its own, with gated counts, image size and
 reachable branches before and after, once `rhizo-abi` is quiet. It makes
 fewer targets; it does **not** close the gap.
+*As built:* one trait, `Kernel`, names the types of the four things the
+kernel lends a call, so the signatures of the system calls keep their six
+parameters. Reached from a cell by direct calls only, in the release control
+kernel: 1,128 before and 981 after on x86_64 (of these, pointers in a
+register or in memory: 445 and 239), 452 and 70 on AArch64. The code grows
+by 8 KiB on each.
 
 **Lost, with what was measured** so that nobody has to again:
 

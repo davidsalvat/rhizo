@@ -52,7 +52,7 @@ pub(crate) fn is_packet(net: &rhizo_net::Net, h: Handle) -> bool {
 /// What a call on endpoint socket `h` of `fd` that would wait returns:
 /// `EAGAIN` when non-blocking (or `MSG_DONTWAIT`) or past its timeout,
 /// else it blocks until the endpoint changes.
-fn wait<F, M, T, A, S: Services>(
+fn wait<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     h: Handle,
@@ -72,7 +72,7 @@ fn wait<F, M, T, A, S: Services>(
 
 /// `write`, `send` and `sendto` on endpoint socket `h` of `fd`: one
 /// message of the `len` bytes at `addr`.
-pub(crate) fn send<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn send<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     h: Handle,
@@ -89,7 +89,7 @@ pub(crate) fn send<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
 }
 
 /// Sends `bytes`, one message with no handle, on endpoint socket `h`.
-pub(crate) fn send_bytes<F, M, T, A, S: Services>(
+pub(crate) fn send_bytes<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     h: Handle,
@@ -106,7 +106,7 @@ pub(crate) fn send_bytes<F, M, T, A, S: Services>(
 /// `read`, `recv`, `recvfrom` and a `recvmsg` with no room for handles on
 /// endpoint socket `h` of `fd`: the next message into `into`, its handles
 /// let go. Returns the result and whether the message was cut.
-pub(crate) fn recv<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn recv<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     h: Handle,
@@ -155,7 +155,7 @@ fn message_result(into: &Scatter<'_>, len: usize, flags: u64) -> (i64, bool) {
 /// The descriptors an `SCM_RIGHTS` control message of `sendmsg` names:
 /// `control` and `len` from its `msghdr`. Other control messages fail
 /// with `EINVAL`.
-pub(crate) fn read_rights<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn read_rights<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     control: u64,
     len: u64,
@@ -218,7 +218,7 @@ fn movable(net: &rhizo_net::Net, s: Handle) -> Option<(u32, u32, Rights)> {
 /// on descriptor `fd`, the message's bytes in the buffers `iov`. `None` if
 /// `fd` is no sequenced-packet socket, or the kernel moves no handles:
 /// the caller goes on without them.
-pub(crate) fn sendmsg_rights<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn sendmsg_rights<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     cell: u32,
     fd: u64,
@@ -378,7 +378,13 @@ enum Got {
 /// control length and flags of the `msghdr` at `msg`. `None` if `fd` is
 /// no sequenced-packet socket, or the kernel moves no handles: the caller
 /// goes on.
-pub(crate) fn recvmsg_rights<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn recvmsg_rights<
+    F: EntryFormat,
+    M: PhysicalMemory,
+    T,
+    A: Frames,
+    S: Kernel<F, M, A>,
+>(
     cx: &mut Context<'_, F, M, T, A, S>,
     cell: u32,
     fd: u64,
@@ -501,7 +507,7 @@ pub(crate) fn recvmsg_rights<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S:
 /// `path`: a `/run/rhizo` entry holding an endpoint makes `fd` a
 /// descriptor of it; a cell handle with the message right opens a new
 /// channel to its cell ([`connect_handle`]).
-pub(crate) fn connect<F, M, T, A: Frames, S: Services>(
+pub(crate) fn connect<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     cell: u32,
     fd: u64,
@@ -535,7 +541,11 @@ pub(crate) fn connect<F, M, T, A: Frames, S: Services>(
 }
 
 /// Makes `fd` a descriptor of socket `e`, whose reference it takes over.
-fn give<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, fd: u64, e: Handle) -> i64 {
+fn give<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    fd: u64,
+    e: Handle,
+) -> i64 {
     match cx.fs.replace_socket(fd as u32, e) {
         Ok(old) => {
             cx.net.net().release(old);
@@ -580,7 +590,7 @@ fn channel_err(e: rhizo_cap::Error) -> i64 {
 /// `cell`'s memory until the channel ends, one endpoint for `cell` and one
 /// waiting in the target's inbox, both sending and receiving. Returns the
 /// socket of `cell`'s endpoint, with one reference.
-fn connect_handle<F, M, T, A: Frames, S: Services>(
+fn connect_handle<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     cell: u32,
     g: u32,
@@ -644,7 +654,7 @@ fn connect_handle<F, M, T, A: Frames, S: Services>(
 /// room counted against `cell`'s memory until it ends, whose other
 /// endpoint the kernel holds for the target. Returns the socket of
 /// `cell`'s endpoint, with one reference.
-fn open_handle<F, M, T, A: Frames, S: Services>(
+fn open_handle<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     cell: u32,
     g: u32,
@@ -708,7 +718,10 @@ fn open_handle<F, M, T, A: Frames, S: Services>(
 }
 
 /// Whether grant `g` is an accelerator handle (an entry of `accel/`).
-fn is_accel<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, g: u32) -> bool {
+fn is_accel<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    g: u32,
+) -> bool {
     cx.net
         .handles()
         .and_then(|hs| hs.grants.get(g))
@@ -722,7 +735,7 @@ fn is_accel<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, g: u32) -> bool 
 /// kernel holds as the session, taking the cell's turns to the broker.
 /// `EDQUOT` once the handle's sessions (`accel.sessions`) are all open.
 /// Returns the socket of `cell`'s endpoint, with one reference.
-fn open_session<F, M, T, A: Frames, S: Services>(
+fn open_session<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     cell: u32,
     g: u32,
@@ -793,7 +806,7 @@ fn open_session<F, M, T, A: Frames, S: Services>(
 /// cell a cell handle names ([`open_handle`]), or of a new session on the
 /// accelerator an accelerator handle names ([`open_session`]); `ENXIO` for
 /// any other entry.
-pub(crate) fn open<F, M, T, A: Frames, S: Services>(
+pub(crate) fn open<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     cell: u32,
     kept: Kept,
@@ -844,7 +857,10 @@ pub(crate) fn open<F, M, T, A: Frames, S: Services>(
 /// handle that is still the cell's under its label is dropped (design D9
 /// of `add-cell-hierarchy`), what was derived from it staying; what was
 /// opened through it stays open until its descriptors close.
-pub(crate) fn drop_entries<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, cell: u32) {
+pub(crate) fn drop_entries<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
+    cx: &mut Context<'_, F, M, T, A, S>,
+    cell: u32,
+) {
     let dropped = cx.fs.take_dropped();
     let Some(hs) = cx.net.handles() else {
         return;
@@ -863,7 +879,7 @@ pub(crate) fn drop_entries<F, M, T, A, S>(cx: &mut Context<'_, F, M, T, A, S>, c
 /// holder's handle on that cell, or `?` when it holds none (design D10 of
 /// `add-cell-hierarchy`); `None` for an endpoint the host or its holder
 /// granted.
-pub(crate) fn opener_label<F, M, T, A, S>(
+pub(crate) fn opener_label<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     h: Handle,
 ) -> Option<Vec<u8>> {

@@ -167,7 +167,7 @@ impl<F: EntryFormat, M: PhysicalMemory> Pager<F, M> for NoPager {
 pub fn read<F: EntryFormat, M: PhysicalMemory>(
     pt: &PageTable<F>,
     mem: &mut M,
-    pager: &mut dyn Pager<F, M>,
+    pager: &mut impl Pager<F, M>,
     addr: u64,
     out: &mut [u8],
 ) -> Result<(), Fault> {
@@ -186,7 +186,7 @@ pub fn read<F: EntryFormat, M: PhysicalMemory>(
 pub fn write<F: EntryFormat, M: PhysicalMemory>(
     pt: &PageTable<F>,
     mem: &mut M,
-    pager: &mut dyn Pager<F, M>,
+    pager: &mut impl Pager<F, M>,
     addr: u64,
     data: &[u8],
 ) -> Result<(), Fault> {

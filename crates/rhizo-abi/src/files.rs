@@ -77,7 +77,7 @@ fn dirfd(raw: u64) -> Result<Option<u32>, i64> {
 
 /// Copies the NUL-terminated path at `addr` (at most `PATH_MAX` bytes with
 /// its NUL) without reading past the page that holds the NUL.
-fn path<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn path<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
 ) -> Result<Vec<u8>, i64> {
@@ -113,7 +113,7 @@ fn moved(thread: &mut Thread) -> i64 {
 }
 
 /// `read`/`pread64` (with `offset`) and the reading half of `readv`.
-pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
     fd: u64,
@@ -140,7 +140,7 @@ pub(crate) fn read<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>
 /// [`read`] of a file. One that waits for a disk leaves in `thread` what it
 /// moved, and goes on from there when it is made again.
 #[inline(never)]
-fn read_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+fn read_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
     fd: u32,
@@ -200,7 +200,7 @@ fn read_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
 }
 
 /// `write`/`pwrite64` (with `offset`) to the console or a file.
-pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
     cell: u32,
@@ -230,7 +230,7 @@ pub(crate) fn write<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services
 }
 
 /// One entry of a `writev`, whose end [`written`] sees to once for all.
-pub(crate) fn write_entry<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn write_entry<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
     cell: u32,
@@ -246,7 +246,7 @@ pub(crate) fn write_entry<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Se
 
 /// [`write`] to a file, waiting for a disk as [`read_file`] does.
 #[inline(never)]
-fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
     fd: u32,
@@ -330,7 +330,7 @@ fn write_file<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
 /// What a write on `fd` that gave `result` returns: with `O_SYNC` or
 /// `O_DSYNC` on a volume, once its bytes are durable. They are so too before
 /// the call waits for the disk again, as a signal may end it there.
-pub(crate) fn written<F, M, T, A, S>(
+pub(crate) fn written<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
     fd: u32,
@@ -346,7 +346,7 @@ pub(crate) fn written<F, M, T, A, S>(
 /// is durable; at once for files in memory.
 #[cold]
 #[inline(never)]
-fn commit<F, M, T, A, S>(
+fn commit<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
     fd: u32,
@@ -371,7 +371,7 @@ fn commit<F, M, T, A, S>(
 
 /// Console output of cell `cell` in small steps, so a fault reports what
 /// was written; each step goes to the cell's observers too.
-fn console<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+fn console<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     cell: u32,
     base: u64,
@@ -391,7 +391,7 @@ fn console<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     len as i64
 }
 
-pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn openat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
     cell: &Cell,
@@ -470,7 +470,7 @@ const O_PATH: u64 = rhizo_fs::O_PATH_FLAG as u64;
 /// handle's label), opened with `O_PATH`: `ENXIO` unless it is a cell
 /// handle still the cell's under that label. Its object counts as a file
 /// block against the cell's memory, as an event counter's does.
-fn handle_fd<F, M, T, A: Frames, S: Services>(
+fn handle_fd<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     cell: &Cell,
     g: u32,
@@ -503,7 +503,7 @@ const GENERATION: &[u8] = b"/run/rhizo/generation";
 /// Opens the cell's copy generation: 8 bytes, little endian, as they are
 /// when it is opened, in a file of its own that no name refers to. Read
 /// only (`EROFS`).
-fn generation<F, M, T, A: Frames, S: Services>(
+fn generation<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     cell: &Cell,
     access: u64,
@@ -528,7 +528,7 @@ fn generation<F, M, T, A: Frames, S: Services>(
     Ok(fd.into())
 }
 
-pub(crate) fn close<F, M, T, A: Frames, S: Services>(
+pub(crate) fn close<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
 ) -> i64 {
@@ -541,7 +541,7 @@ pub(crate) fn close<F, M, T, A: Frames, S: Services>(
     }
 }
 
-pub(crate) fn lseek<F, M, T, A: Frames, S: Services>(
+pub(crate) fn lseek<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     offset: u64,
@@ -572,7 +572,7 @@ pub(crate) fn lseek<F, M, T, A: Frames, S: Services>(
     }
 }
 
-pub(crate) fn ftruncate<F, M, T, A: Frames, S: Services>(
+pub(crate) fn ftruncate<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     len: u64,
@@ -598,7 +598,7 @@ pub(crate) fn ftruncate<F, M, T, A: Frames, S: Services>(
 /// `fsync`/`fdatasync`: waits for a volume's changes; files in memory have
 /// nothing to wait for, and pipes, sockets and other objects cannot be
 /// synced.
-pub(crate) fn fsync<F, M, T, A, S>(
+pub(crate) fn fsync<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     thread: &mut Thread,
     fd: u64,
@@ -613,7 +613,7 @@ pub(crate) fn fsync<F, M, T, A, S>(
 }
 
 /// `dup` (`min` 0), `fcntl(F_DUPFD)` (`min`), `dup2`/`dup3` (`exact`).
-pub(crate) fn dup<F, M, T, A: Frames, S: Services>(
+pub(crate) fn dup<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     min: u64,
@@ -633,7 +633,7 @@ pub(crate) fn dup<F, M, T, A: Frames, S: Services>(
     }
 }
 
-pub(crate) fn dup3<F, M, T, A: Frames, S: Services>(
+pub(crate) fn dup3<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     old: u64,
     new: u64,
@@ -655,7 +655,7 @@ pub(crate) const FIOCLEX: u64 = 0x5451;
 /// `FIONBIO` (non-blocking mode, as `F_SETFL` with `O_NONBLOCK`), `FIOCLEX`
 /// and `FIONCLEX` (close-on-exec). There are no terminals or devices: any
 /// other request is `ENOTTY`.
-pub(crate) fn ioctl<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn ioctl<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     request: u64,
@@ -687,7 +687,7 @@ pub(crate) fn ioctl<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
     }
 }
 
-pub(crate) fn fcntl<F, M, T, A: Frames, S: Services>(
+pub(crate) fn fcntl<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     cmd: u64,
@@ -760,7 +760,7 @@ fn stat_bytes(arch: Arch, stat: Option<Stat>) -> ([u8; 144], usize) {
     (st, len)
 }
 
-pub(crate) fn fstat<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn fstat<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
     fd: u64,
@@ -777,7 +777,7 @@ pub(crate) fn fstat<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 
 /// `newfstatat`, and `stat`/`lstat` (with `AT_FDCWD`): no links exist, so
 /// `AT_SYMLINK_NOFOLLOW` changes nothing.
-pub(crate) fn newfstatat<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn newfstatat<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     arch: Arch,
     dir: u64,
@@ -795,7 +795,7 @@ pub(crate) fn newfstatat<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 
 /// What `dir` and the path at `addr` name (`AT_EMPTY_PATH` in `flags`:
 /// `dir` itself).
-fn stat_at<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn stat_at<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     dir: u64,
     addr: u64,
@@ -814,7 +814,7 @@ fn stat_at<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 
 /// `statx`: the fields of `newfstatat` (`STATX_BASIC_STATS`); times are
 /// zero, as there, and no attribute is known.
-pub(crate) fn statx<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn statx<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     a: [u64; 6],
 ) -> i64 {
@@ -836,7 +836,7 @@ pub(crate) fn statx<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 
 /// `faccessat`/`access`: cells run as root, so only execute permission on a
 /// file (whose mode has no execute bit) is refused.
-pub(crate) fn faccessat<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn faccessat<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     dir: u64,
     addr: u64,
@@ -861,7 +861,7 @@ pub(crate) fn faccessat<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 
 /// `fchmodat`/`chmod`: files keep fixed modes, so a change of mode of a
 /// file that exists succeeds and changes nothing.
-pub(crate) fn fchmodat<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn fchmodat<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     dir: u64,
     addr: u64,
@@ -875,7 +875,7 @@ pub(crate) fn fchmodat<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     run().unwrap_or_else(|e| e)
 }
 
-pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     fd: u64,
     addr: u64,
@@ -940,7 +940,7 @@ pub(crate) fn getdents64<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Ser
     done
 }
 
-pub(crate) fn mkdirat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn mkdirat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     dir: u64,
     addr: u64,
@@ -960,7 +960,7 @@ pub(crate) fn mkdirat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servic
     run().unwrap_or_else(|e| e)
 }
 
-pub(crate) fn unlinkat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn unlinkat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     cell: u32,
     dir: u64,
@@ -987,7 +987,7 @@ pub(crate) fn unlinkat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servi
     run().unwrap_or_else(|e| e)
 }
 
-pub(crate) fn renameat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn renameat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     a: [u64; 6],
     flags: u64,
@@ -1014,7 +1014,7 @@ pub(crate) fn renameat<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Servi
     run().unwrap_or_else(|e| e)
 }
 
-pub(crate) fn getcwd<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn getcwd<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     size: u64,
@@ -1030,7 +1030,7 @@ pub(crate) fn getcwd<F: EntryFormat, M: PhysicalMemory, T, A, S>(
     }
 }
 
-pub(crate) fn chdir<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn chdir<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
 ) -> i64 {

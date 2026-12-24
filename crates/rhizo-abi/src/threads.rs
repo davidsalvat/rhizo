@@ -1,7 +1,7 @@
 //! Threads of a cell (spec `threads`): `clone`, `clone3`, the exit of one
 //! thread, and futexes (design D3 and D5 of `add-threads`).
 
-use super::{Context, Frames, Services, errno::*, timespec_ns};
+use super::{Context, Frames, Kernel, Services, errno::*, timespec_ns};
 use rhizo_cell::Cell;
 use rhizo_cell::threads::{Thread, Wait};
 use rhizo_hal::PhysicalMemory;
@@ -51,7 +51,7 @@ const THREAD_BYTES: u64 = size_of::<Thread>() as u64;
 
 /// Creates a thread (spec `threads`, creating threads and refused clones);
 /// returns its identifier or a negated `errno`.
-pub(crate) fn clone<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Services>(
+pub(crate) fn clone<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     args: CloneArgs,
@@ -125,7 +125,7 @@ pub(crate) fn clone_args(a: [u64; 6], x86_64: bool) -> CloneArgs {
 }
 
 /// Reads `struct clone_args` (`size` bytes at `addr`).
-pub(crate) fn clone3_args<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+pub(crate) fn clone3_args<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cx: &mut Context<'_, F, M, T, A, S>,
     addr: u64,
     size: u64,
@@ -162,7 +162,7 @@ pub(crate) fn clone3_args<F: EntryFormat, M: PhysicalMemory, T, A, S>(
 
 /// `exit` of a thread that is not the last: its clear-tid word is zeroed
 /// and one waiter on it woken (what `pthread_join` waits for).
-pub(crate) fn exit_thread<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S>(
+pub(crate) fn exit_thread<F: EntryFormat, M: PhysicalMemory, T, A: Frames, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
 ) {
@@ -189,7 +189,7 @@ const MATCH_ANY: u32 = u32::MAX;
 /// `futex(addr, op, val, timeout, addr2, val3)`: the result, or `None`
 /// when the calling thread now waits. A requeue takes a second count in
 /// the place of the timeout.
-pub(crate) fn futex<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
+pub(crate) fn futex<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     a: [u64; 6],
@@ -253,7 +253,7 @@ pub(crate) fn futex<F: EntryFormat, M: PhysicalMemory, T, A, S: Services>(
 /// `futex(addr, FUTEX_REQUEUE, wakes, moves, to, expected)`, which with
 /// `compare` first checks that the word at `addr` holds `expected` (design
 /// D4 of `complete-blocking-calls`).
-fn requeue<F: EntryFormat, M: PhysicalMemory, T, A, S>(
+fn requeue<F: EntryFormat, M: PhysicalMemory, T, A, S: Kernel<F, M, A>>(
     cell: &mut Cell,
     cx: &mut Context<'_, F, M, T, A, S>,
     [addr, _, wakes, moves, to, expected]: [u64; 6],
