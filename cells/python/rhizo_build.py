@@ -65,8 +65,9 @@ SITE = os.path.join(os.path.dirname(os.__file__), "site-packages")
 
 
 def fail(why):
-    """Ends the script with one line, whatever `why` holds."""
-    print("FAIL", why.encode("unicode_escape").decode(), flush=True)
+    """Ends the script with one line, whatever `why` holds. `ascii` escapes it:
+    a codec would be a module this cell lacks."""
+    print("FAIL", ascii(why)[1:-1], flush=True)
     sys.exit(1)
 
 
