@@ -99,7 +99,11 @@ saying that it would let the client save. With `--save` it works as today.
 
 `rhizo` speaks a protocol and the one before, so with 14 it no longer speaks
 12, whose kernels know no rule that opens the deny floor. What it did for them,
-carving the model endpoint out of the floor for every cell, goes.
+carving the model endpoint out of the floor for every cell, goes. For any
+version it does not speak it says which one that is and how to upgrade, and
+`rhizo down`, a step of that, now works: until here it was refused as the other
+commands were. The power off has no fields and has had the same frame, but for
+the version, since the first protocol.
 
 ## D7. No record, no save
 
@@ -125,8 +129,11 @@ A refused save may leave its record behind, if the channel takes it late. It
 then says `saved` for bytes that did not leave. The other way round cannot
 happen.
 
-**Cost.** While nobody reads the kernel, every save waits up to 1 s, during
-which no other request is answered, and is refused. The operator's are too:
+**Cost.** While nobody reads the kernel, a save waits up to 1 s, during which
+no other request is answered and no cell runs on the boot CPU, and is refused.
+Those after it wait 10 ms at most until one's record leaves again, so the VM
+stands still for 1 s in all, not for 1 s a save. If the host's server ends, its
+connection does too, and the save is refused at once. The operator's are too:
 `rhizo save` says why, the cell stays suspended, and the save can be asked
 again. With a host that reads, it is one more wait for the device in a request
 that copies a whole cell; task 1.3 measures it.

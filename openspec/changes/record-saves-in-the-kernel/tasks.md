@@ -33,5 +33,8 @@
   `output` still works; each save succeeds with the right
 - [ ] 2.2 `rhizo scope --save` and the refusal on protocol 13 (D5, D6); verify
   `cargo test -p rhizo-cli`
+- [ ] 2.3 `rhizo down` ends a VM of any protocol (D6), and a host test holds
+  the version that cells write by hand to the crate's; verify `cargo test -p
+  rhizo-cli -p rhizo-control`
 - [ ] 3.1 `docs/cell-hierarchy.md` and the command's help say what a scope
   gives with and without the right; verify `cargo xtask check`

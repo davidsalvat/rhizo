@@ -666,9 +666,11 @@ fn snapshot_upgrade(input: &std::path::Path, output: &std::path::Path) -> Result
 /// `rhizo down`: asks the kernel to power off and waits for the server,
 /// which leaves only the console log in the state directory.
 fn cmd_down(dir: &Dir) -> Result<(), String> {
-    let mut client = Client::connect(dir)?;
     let t0 = Instant::now();
-    let reply = client.call(&Request::Shutdown).map_err(|e| {
+    let (info, reply) = Client::power_off(dir).map_err(|e| {
+        if !dir.state().exists() {
+            return e;
+        }
         format!(
             "the kernel did not answer the power off ({e}); its console log is in {}",
             dir.0.display()
@@ -688,15 +690,15 @@ fn cmd_down(dir: &Dir) -> Result<(), String> {
     if !gone(Duration::from_secs(10)) {
         // The VMM did not end with the kernel's power off: end it.
         let _ = std::process::Command::new("kill")
-            .arg(client.info.vmm_pid.to_string())
+            .arg(info.vmm_pid.to_string())
             .status();
         if !gone(Duration::from_secs(5)) {
             return Err("the VM did not stop".into());
         }
     }
     println!(
-        "rhizo is down: power off requested in {}, VM gone {} after the request",
-        reply.timing(),
+        "rhizo is down: power off requested{}, VM gone {} after the request",
+        reply.map_or(String::new(), |r| format!(" in {}", r.timing())),
         duration(t0.elapsed().as_nanos() as u64)
     );
     Ok(())

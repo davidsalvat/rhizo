@@ -2050,87 +2050,119 @@ fn saves_are_recorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
     Ok(())
 }
 
-/// Spec `control-plane`, "No save goes unrecorded": the host stops
-/// reading its vsock connection and what cells print fills the kernel's
-/// queue, so a save's record could not leave: the save is refused, its
-/// listener gets no connection, and the same save goes once the host reads.
-/// Nothing to check on a serial line, which holds nothing back.
-fn no_save_goes_unrecorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
-    let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
-    let mut vm = Vm::boot(vmm, kernel, opts, Stdio::null())?;
-    let (Some(v), Some(secret)) = (vm.vsock, vm.secret()) else {
-        // `strangers_are_refused` said whether vsock had to be there.
-        vm.shutdown();
-        return Ok(());
-    };
-    let (mut reader, writer) = connect(v, &secret).map_err(|e| format!("the vsock: {e}"))?;
-    *vm.stdin.0.lock().unwrap_or_else(|e| e.into_inner()) = writer;
-    // Read here, one frame at a time, so that the host may stop reading.
-    let mut decoder = Decoder::new();
-    let mut frame = move || -> Result<Frame> {
+/// The host's end of a vsock connection, read here and only when asked: a
+/// host that may stop reading.
+struct Slow {
+    reader: Box<dyn Read + Send>,
+    decoder: Decoder,
+}
+
+impl Slow {
+    /// Connects `vm`'s requests and their replies to `on`.
+    fn connect(vm: &Vm, on: vmm::Vsock, secret: &[u8]) -> Result<Self> {
+        let (reader, writer) = connect(on, secret).map_err(|e| format!("the vsock: {e}"))?;
+        *vm.stdin.0.lock().unwrap_or_else(|e| e.into_inner()) = writer;
+        Ok(Self {
+            reader,
+            decoder: Decoder::new(),
+        })
+    }
+
+    /// The reply to request `id`, past what comes before it.
+    fn reply(&mut self, id: u32) -> Result<Message> {
         let mut byte = [0];
         loop {
-            reader
+            self.reader
                 .read_exact(&mut byte)
                 .map_err(|e| format!("the vsock connection is gone: {e}"))?;
-            if let Some(Item::Frame(f)) = decoder.push(byte[0]) {
-                return Ok(f);
-            }
-        }
-    };
-    let mut reply = |id: u32| -> Result<Message> {
-        loop {
-            let f = frame()?;
+            let Some(Item::Frame(f)) = self.decoder.push(byte[0]) else {
+                continue;
+            };
             let message = Message::decode(&f).map_err(|e| e.as_str().to_string())?;
             if f.id == id && !matches!(message, Message::Output { .. } | Message::Ended { .. }) {
                 return Ok(message);
             }
         }
-    };
-    let mut started = |vm: &mut Vm, image: &str, args: &[&str]| -> Result<u32> {
+    }
+
+    /// Starts three cells that print 1 MiB each, all the kernel keeps of
+    /// one, and returns them once they ended: past what the sockets
+    /// between the kernel and the host hold, and under the 4 MiB that end
+    /// the connection.
+    fn loud(&mut self, vm: &mut Vm) -> Result<[u32; 3]> {
+        let mut loud = [0; 3];
+        for cell in &mut loud {
+            *cell = self.started(vm, "spill", &["spill", "16"])?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let id = vm.submit(&Request::List)?;
+            let Message::Done {
+                body: Body::List(rows),
+                ..
+            } = self.reply(id)?
+            else {
+                return Err("`list` has no rows".into());
+            };
+            let ended =
+                |c: &&rhizo_control::CellInfo| loud.contains(&c.id) && c.state == State::Exited(0);
+            if rows.iter().filter(ended).count() == loud.len() {
+                return Ok(loud);
+            }
+            if Instant::now() > deadline {
+                return Err(format!("`spill` did not end: {rows:?}"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn started(&mut self, vm: &mut Vm, image: &str, args: &[&str]) -> Result<u32> {
         let id = vm.submit(&Request::Run(Run {
             image: image.into(),
             argv: args.iter().map(|a| a.as_bytes().to_vec()).collect(),
             files: vec![(b"/spill".to_vec(), vec![b'x'; 64 << 10])],
             ..Run::default()
         }))?;
-        match reply(id)? {
+        match self.reply(id)? {
             Message::Done {
                 body: Body::Cell(cell),
                 ..
             } => Ok(cell),
             other => Err(format!("`run {image}`: {other:?}")),
         }
+    }
+}
+
+/// Spec `control-plane`, "No save goes unrecorded": the host stops
+/// reading its vsock connection and what cells print fills the kernel's
+/// queue, so a save's record could not leave: the save is refused within
+/// the time the kernel waits, the next one sooner, their listener gets no
+/// connection, and the same save goes once the host reads. A host that goes
+/// away in the middle of the wait gets no save either, and the kernel
+/// answers the next one. A serial line holds nothing back: nothing to
+/// check there, which is said, and a failure where vsock has to be.
+fn no_save_goes_unrecorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
+    let opts = run_options(accel, 1, vmm::DEFAULT_MEMORY_MIB);
+    let mut vm = Vm::boot(vmm, kernel, opts, Stdio::null())?;
+    let (Some(on), Some(secret)) = (vm.vsock, vm.secret()) else {
+        if vsock_required(vmm, accel) {
+            return Err(format!(
+                "no vsock on a CI runner that has it: {}",
+                vm.channel
+            ));
+        }
+        report::text(
+            "[xtask] control: SKIPPED a save while the host reads nothing: it needs a vsock",
+        );
+        vm.shutdown();
+        return Ok(());
     };
-    let cell = started(&mut vm, "idle", &["idle"])?;
-    // 1 MiB each, all the kernel keeps: past what the sockets between the
-    // kernel and the host hold, and under the 4 MiB that end the connection.
-    let loud = [(); 3].map(|()| started(&mut vm, "spill", &["spill", "16"]));
-    let loud = loud.into_iter().collect::<Result<Vec<u32>>>()?;
-    let suspend = vm.submit(&Request::Suspend(cell))?;
-    match reply(suspend)? {
+    let mut host = Slow::connect(&vm, on, &secret)?;
+    let cell = host.started(&mut vm, "idle", &["idle"])?;
+    let id = vm.submit(&Request::Suspend(cell))?;
+    match host.reply(id)? {
         Message::Done { .. } => {}
         other => return Err(format!("`suspend`: {other:?}")),
-    }
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let id = vm.submit(&Request::List)?;
-        let Message::Done {
-            body: Body::List(rows),
-            ..
-        } = reply(id)?
-        else {
-            return Err("`list` has no rows".into());
-        };
-        let ended =
-            |c: &&rhizo_control::CellInfo| loud.contains(&c.id) && c.state == State::Exited(0);
-        if rows.iter().filter(ended).count() == loud.len() {
-            break;
-        }
-        if Instant::now() > deadline {
-            return Err(format!("`spill` did not end: {rows:?}"));
-        }
-        thread::sleep(Duration::from_millis(20));
     }
     let save = |host| Request::Save {
         cell,
@@ -2139,23 +2171,38 @@ fn no_save_goes_unrecorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
         since: None,
     };
     let transfer = Transfer::new(vmm)?;
-    for &cell in &loud {
+    for cell in host.loud(&mut vm)? {
         vm.submit(&Request::Output(cell))?;
     }
-    let id = vm.submit(&save(transfer.host))?;
+    let ids = [
+        vm.submit(&save(transfer.host))?,
+        vm.submit(&save(transfer.host))?,
+    ];
     // Nobody reads for longer than the kernel waits.
     thread::sleep(Duration::from_secs(4));
-    match reply(id)? {
-        Message::Failed { message, .. } if message.starts_with(b"the audit log is full") => {}
-        other => return Err(format!("a save while nobody reads its record: {other:?}")),
+    let mut waited = [Duration::ZERO; 2];
+    for (id, waited) in ids.into_iter().zip(&mut waited) {
+        match host.reply(id)? {
+            Message::Failed { message, ns, .. }
+                if message.starts_with(b"the audit log is full") =>
+            {
+                *waited = Duration::from_nanos(ns);
+            }
+            other => return Err(format!("a save while nobody reads its record: {other:?}")),
+        }
+    }
+    if waited[0] > Duration::from_secs(2) || waited[1] > Duration::from_millis(500) {
+        return Err(format!(
+            "the kernel stood still for {waited:?}, not 1 s and 10 ms"
+        ));
     }
     if transfer.admit()?.is_some() {
         return Err("a save refused for its record connected".into());
     }
-    let host = transfer.host;
+    let to = transfer.host;
     let received = transfer.receive(u64::from(vmm::DEFAULT_MEMORY_MIB) << 20);
-    let id = vm.submit(&save(host))?;
-    match reply(id)? {
+    let id = vm.submit(&save(to))?;
+    match host.reply(id)? {
         Message::Done {
             body: Body::Bytes(n),
             ..
@@ -2167,6 +2214,31 @@ fn no_save_goes_unrecorded(vmm: Vmm, accel: Accel, kernel: &Path) -> Result {
         }
         other => return Err(format!("the same save once the host reads: {other:?}")),
     }
+
+    // The host goes away while the kernel waits for it.
+    let transfer = Transfer::new(vmm)?;
+    for cell in host.loud(&mut vm)? {
+        vm.submit(&Request::Output(cell))?;
+    }
+    vm.submit(&save(transfer.host))?;
+    thread::sleep(Duration::from_millis(300));
+    drop(host);
+    let t0 = Instant::now();
+    let mut host = Slow::connect(&vm, on, &secret)?;
+    let id = vm.submit(&Request::List)?;
+    match host.reply(id)? {
+        Message::Done { .. } => {}
+        other => return Err(format!("`list` after the host came back: {other:?}")),
+    }
+    let back = t0.elapsed();
+    if transfer.admit()?.is_some() {
+        return Err("a save whose host went away connected".into());
+    }
+    report::text(&format!(
+        "[xtask] control: saves refused while the host reads nothing, after {waited:?}; a host \
+         that went away was answered {back:?} after it came back"
+    ));
+    vm.shutdown();
     Ok(())
 }
 

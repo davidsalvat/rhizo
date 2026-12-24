@@ -669,6 +669,34 @@ fn a_binding_says_its_rights() {
     );
 }
 
+/// The cells that write frames without this crate write its version.
+#[test]
+fn cells_write_the_current_version() {
+    let cells = concat!(env!("CARGO_MANIFEST_DIR"), "/../../cells/");
+    for (file, lines) in [
+        (
+            "src/bin/asker.rs",
+            vec![format!("const VERSION: u8 = {VERSION};")],
+        ),
+        (
+            "python/rhizo_module.py",
+            vec![format!("VERSION = {VERSION}")],
+        ),
+        (
+            "c/rhizo_mod.h",
+            vec![
+                format!("memcpy(frame, \"\\x01Z\\x{VERSION:02x}\\x27\", 4);"),
+                format!("memcmp(reply, \"\\x01Z\\x{VERSION:02x}\", 3)"),
+            ],
+        ),
+    ] {
+        let text = std::fs::read_to_string(format!("{cells}{file}")).unwrap();
+        for line in lines {
+            assert!(text.contains(&line), "{file} lacks `{line}`");
+        }
+    }
+}
+
 /// Bytes from hexadecimal.
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len())

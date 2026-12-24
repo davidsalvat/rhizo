@@ -70,6 +70,10 @@ const KEPT_OUTPUT: usize = 1 << 20;
 /// Longest the kernel waits for its frames to leave (`link::finish`): its
 /// last ones before the power off, and a save's record before the save.
 const FINISH_NS: u64 = 1_000_000_000;
+/// As [`FINISH_NS`], for a save after one whose record did not leave: no
+/// cell runs on this CPU meanwhile, so while the host reads nothing it
+/// stops for the longer time once, however many saves wait.
+const STUCK_NS: u64 = 10_000_000;
 /// Most cells one fork makes.
 const MAX_FORK: u32 = 1024;
 /// Most watchers a cell has before an `output` is refused (design D4 of
@@ -163,6 +167,8 @@ struct Server {
     /// The root of the scope around the request in progress, for the record
     /// of a save (design D1 of `record-saves-in-the-kernel`).
     scope: Option<u32>,
+    /// The last save was refused because its record did not leave.
+    stuck: bool,
 }
 
 /// The control channel: the vsock stream while the host is connected to
@@ -196,13 +202,13 @@ mod link {
         }
     }
 
-    /// Sends what is still queued for the host, waiting at most
-    /// [`FINISH_NS`](super::FINISH_NS): a frame queued on the vsock
+    /// Sends what is still queued for the host, waiting at most `ns`
+    /// nanoseconds: a frame queued on the vsock
     /// connection, or in the device, would be lost with the VM. Returns
     /// whether all of it left on the channel `on` (a vsock connection, else
     /// the serial line, which holds nothing back).
-    pub fn finish(on: Option<u32>) -> bool {
-        vsock::finish(crate::cell::now_ns() + super::FINISH_NS) && vsock::connection() == on
+    pub fn finish(on: Option<u32>, ns: u64) -> bool {
+        vsock::finish(crate::cell::now_ns() + ns) && vsock::connection() == on
     }
 }
 
@@ -232,6 +238,7 @@ pub fn serve() {
         accels: Vec::new(),
         fetched: None,
         scope: None,
+        stuck: false,
     };
     // Cells may talk to the host's network as soon as they start, as their
     // egress policies and the deny floor allow (design D7 of
@@ -251,7 +258,7 @@ pub fn serve() {
         for item in core::mem::take(&mut server.items) {
             if server.handle(item) {
                 // The reply to the power off goes out before the VM does.
-                link::finish(server.vsock);
+                link::finish(server.vsock, FINISH_NS);
                 accel::report();
                 crate::stack::report();
                 return;
@@ -1147,7 +1154,9 @@ impl Server {
         self.audit(); // makes room for it
         let kept = audit::recorded(Kind::Saved, cell, 0, detail.as_bytes());
         self.audit();
-        if !kept || !link::finish(self.vsock) {
+        let wait = if self.stuck { STUCK_NS } else { FINISH_NS };
+        self.stuck = !link::finish(self.vsock, wait);
+        if !kept || self.stuck {
             return Err((
                 Error::Failed,
                 String::from("the audit log is full: no save goes unrecorded"),
