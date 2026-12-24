@@ -60,8 +60,9 @@ impl Host {
     /// the requester's domain, and the requester's end of the channel to
     /// it if one was asked for. Refused, leaving nothing behind: a kernel
     /// endpoint for the child with rights the requester's lacks (`EACCES`),
-    /// a label or handle the request names badly, a control handle under
-    /// that label already (`EEXIST`), a template it holds no control handle
+    /// limits it cannot run in ([`can_run`]), a label or handle the request
+    /// names badly, a control handle under that label already (`EEXIST`), a
+    /// template it holds no control handle
     /// on or a source that cannot start, and as the tree and the
     /// grant table refuse the child and its handles.
     pub(super) fn spawn_for(
@@ -77,6 +78,7 @@ impl Host {
             return Err(ENOMEM);
         }
         let spec = spec_of(s)?;
+        can_run(spec.limits, s.channel.is_some())?;
         let mut passed = Vec::with_capacity(s.pass.len());
         for p in &s.pass {
             let l = label(&p.label)?;
