@@ -16,7 +16,7 @@ const PAGES: usize = 512;
 
 /// Frames counted one by one, as the kernel's count the frames of a 2 MiB
 /// page split once: a 2 MiB page is its 512 frames.
-struct ByFrame(CountingFrames);
+struct ByFrame(CountingFrames, bool);
 
 impl ByFrame {
     fn each(phys: u64, size: PageSize) -> impl Iterator<Item = u64> {
@@ -44,10 +44,14 @@ impl Frames for ByFrame {
     fn is_shared_run(&self, phys: u64, count: u64) -> bool {
         self.0.is_shared_run(phys, count)
     }
+    /// Refused when the second field says so (a cell at its limit).
+    fn adopt(&mut self, _: u64, _: PageSize) -> bool {
+        !self.1
+    }
 }
 
 /// A cell holding the 2 MiB at `BIG` in 512 pages of 4 KiB on the frames
-/// of one 2 MiB page in order, page `i` holding `i`; with `swap`, pages 3
+/// of one 2 MiB page in order, page `i` starting with the word `i + 1`; with `swap`, pages 3
 /// and 4 on each other's frame. Suspended: its snapshot holds every frame
 /// alone. Also the first frame.
 fn suspended<F: EntryFormat>(
@@ -75,7 +79,7 @@ fn suspended<F: EntryFormat>(
             RW,
         )
         .unwrap();
-        mem.write_pages(phys, &[i as u8; FRAME_SIZE as usize]);
+        mem.write_u64(phys, i + 1);
     }
     let c = Cell::new(5, pt.root(), 0x40_0010, 0x7fff_0000, 0x61_0000);
     let snap = Snapshot::capture::<F>(
@@ -98,7 +102,7 @@ fn suspended<F: EntryFormat>(
 
 /// Restores `snap` as a resume does (page `first` alone, if any, then
 /// each run or page in order), and
-/// checks every page reads its index; returns the hierarchy and whether
+/// checks every page starts with its word; returns the hierarchy and whether
 /// the 2 MiB came back whole.
 fn resumed<F: EntryFormat>(
     snap: &mut Snapshot,
@@ -127,9 +131,7 @@ fn resumed<F: EntryFormat>(
     }
     for i in 0..PAGES as u64 {
         let t = pt.translate(mem, BIG + i * FRAME_SIZE).unwrap();
-        let mut b = [0u8; 1];
-        mem.read_pages(t.phys, &mut b);
-        assert_eq!(b[0], i as u8, "page {i}");
+        assert_eq!(mem.read_u64(t.phys), i + 1, "page {i}");
     }
     let t = pt.translate(mem, BIG).unwrap();
     let whole = t.size == PageSize::Large;
@@ -161,7 +163,7 @@ fn dense_runs_join<F: EntryFormat>() {
     for written in [JOIN - 1, JOIN, PAGES] {
         let (mut mem, mut frames) = (
             FakePhysicalMemory::new(),
-            ByFrame(CountingFrames::new(4096)),
+            ByFrame(CountingFrames::new(4096), false),
         );
         let (mut snap, page) = suspended::<F>(&mut mem, &mut frames, false);
         snap.tracked = true;
@@ -187,7 +189,7 @@ fn dense_runs_join<F: EntryFormat>() {
     // Saved twice: the second save finds nothing written since the first.
     let (mut mem, mut frames) = (
         FakePhysicalMemory::new(),
-        ByFrame(CountingFrames::new(4096)),
+        ByFrame(CountingFrames::new(4096), false),
     );
     let (mut snap, _) = suspended::<F>(&mut mem, &mut frames, false);
     drop(snap.export_tracked(&mem, crc32c, Some(1), None));
@@ -202,7 +204,7 @@ fn dense_runs_join<F: EntryFormat>() {
 fn joined_stays_in_the_kernel<F: EntryFormat>() {
     let (mut mem, mut frames) = (
         FakePhysicalMemory::new(),
-        ByFrame(CountingFrames::new(4096)),
+        ByFrame(CountingFrames::new(4096), false),
     );
     let (mut snap, _) = suspended::<F>(&mut mem, &mut frames, false);
     let file = snap.export_tracked(&mem, crc32c, Some(1), None);
@@ -254,7 +256,7 @@ fn the_resume_checks_the_run<F: EntryFormat>() {
     for (name, swap, spoil) in cases {
         let (mut mem, mut frames) = (
             FakePhysicalMemory::new(),
-            ByFrame(CountingFrames::new(4096)),
+            ByFrame(CountingFrames::new(4096), false),
         );
         let (mut snap, page) = suspended::<F>(&mut mem, &mut frames, swap);
         snap.tracked = true;
@@ -277,11 +279,76 @@ fn the_resume_checks_the_run<F: EntryFormat>() {
     }
 }
 
+/// A run that cannot come back whole (its frames refused as one page, or
+/// no frame for the tables that map it) leaves nothing mapped and every
+/// record to restore, and its pages then come back one by one.
+fn a_run_refused_comes_back_page_by_page<F: EntryFormat>() {
+    for refuse in ["adopt", "tables"] {
+        let (mut mem, mut frames) = (
+            FakePhysicalMemory::new(),
+            ByFrame(CountingFrames::new(4096), false),
+        );
+        let (mut snap, _) = suspended::<F>(&mut mem, &mut frames, false);
+        drop(snap.export_tracked(&mem, crc32c, Some(1), None));
+        snap.give_back();
+        let pt = PageTable::<F>::new(&mut mem, &mut || frames.alloc()).unwrap();
+        let held = frames.0.outstanding();
+        match refuse {
+            "adopt" => frames.1 = true,
+            _ => frames.0.limit = held,
+        }
+        assert!(
+            !snap.restore_run(0..PAGES, &pt, &mut mem, &mut frames),
+            "{refuse}"
+        );
+        assert!(
+            pt.translate(&mem, BIG).is_none(),
+            "{refuse}: nothing mapped"
+        );
+        assert!((0..PAGES).all(|i| snap.bytes[snap.records + i * RECORD + REFERS] == 1));
+        assert_eq!(snap.joined(0), Some(0..PAGES), "{refuse}: still to restore");
+        (frames.1, frames.0.limit) = (false, usize::MAX);
+        for i in 0..PAGES {
+            snap.restore_page(i, &pt, &mut mem, &mut frames).unwrap();
+        }
+        assert_eq!(pt.translate(&mem, BIG).unwrap().size, PageSize::Small);
+        drop(snap);
+        space::destroy(pt, &mut mem, &mut frames);
+        assert_eq!(frames.0.outstanding(), 0, "{refuse}: every frame back once");
+    }
+}
+
+/// A tracked save whose file never reached the host still marks the
+/// pages clean from it on (the kernel names no diff against an id the
+/// host never got, so the host's next save is whole): that whole save
+/// holds every page, and with nothing written since, joins nothing.
+fn a_lost_save_loses_only_the_hint<F: EntryFormat>() {
+    let (mut mem, mut frames) = (
+        FakePhysicalMemory::new(),
+        ByFrame(CountingFrames::new(4096), false),
+    );
+    let (mut snap, _) = suspended::<F>(&mut mem, &mut frames, false);
+    drop(snap.export_tracked(&mem, crc32c, Some(1), None)); // lost
+    assert_ne!(first_byte(&snap) & JOINED, 0);
+    let whole = snap.export_tracked(&mem, crc32c, Some(2), None);
+    assert_eq!(first_byte(&snap), 1, "clean, not joined");
+    let back = Snapshot::from_bytes(whole, Machine::Aarch64, crc32c).unwrap();
+    for i in 0..PAGES {
+        let Data::Bytes(data) = back.page(i).data else {
+            panic!("page {i} not in the file");
+        };
+        assert_eq!(data[..8], (i as u64 + 1).to_le_bytes(), "page {i}");
+    }
+    drop(snap);
+}
+
 #[test]
 fn joins_aarch64() {
     dense_runs_join::<Aarch64>();
     joined_stays_in_the_kernel::<Aarch64>();
     the_resume_checks_the_run::<Aarch64>();
+    a_run_refused_comes_back_page_by_page::<Aarch64>();
+    a_lost_save_loses_only_the_hint::<Aarch64>();
 }
 
 #[test]
@@ -289,4 +356,6 @@ fn joins_x86_64() {
     dense_runs_join::<X86_64>();
     joined_stays_in_the_kernel::<X86_64>();
     the_resume_checks_the_run::<X86_64>();
+    a_run_refused_comes_back_page_by_page::<X86_64>();
+    a_lost_save_loses_only_the_hint::<X86_64>();
 }
