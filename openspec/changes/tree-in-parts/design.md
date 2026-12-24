@@ -460,6 +460,16 @@ middle of the sleepers leave a hole that the next compaction drops, as
 the tree's gone nodes are. That benefits today's kills too, and is
 measured by the same host benchmark.
 
+- **What the holes cost** (decided by the coordinator): 48 B per live
+  cell in the sleepers' list instead of 16. Its room counts one hole
+  per live sleeper, so the holes never need more than the room already
+  taken. Holes at either end are trimmed at once.
+- **The compaction is one pass** (`retain`) once holes pass half the
+  list, in `number_again`, and before an insert into a full list: one
+  pass over the list per half of it removed, 130 to 330 µs at 65,000
+  sleepers (host, loaded). A compaction in steps would have to keep the
+  holes it passes sorted for the binary searches.
+
 **Every way back to a CPU goes through the pick:**
 
 - wakes, sleepers whose time comes, answers from the network and the

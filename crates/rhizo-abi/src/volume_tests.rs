@@ -697,23 +697,53 @@ fn volume_wait_never_goes_on_in_another_file() {
     }
 }
 
-/// With `O_SYNC`, the bytes such a call counts are durable when it returns.
+/// A thread whose call waits for its commit when its descriptor is replaced
+/// does not run before the commit: not to its next instruction, nor, if that
+/// faults, to a handler that would see the count.
 #[test]
-fn volume_count_of_a_replaced_descriptor_is_durable() {
+fn volume_no_handler_sees_a_count_before_its_commit() {
     let mut r = Rig::big();
     let fd = r.open("/v/a", O_CREAT | O_SYNC);
     let (me, other) = r.two_threads();
-    let args = [fd, FROM, BIG as u64];
     let pc = r.w.cell.regs().pc;
-    assert_eq!(r.w.call(WRITE, &args).1, Outcome::Block);
+    assert_eq!(r.w.call(WRITE, &[fd, FROM, BIG as u64]).1, Outcome::Block);
     let moved = r.w.cell.threads.current().done as usize;
     assert!(moved > 0);
     assert!(r.w.cell.threads.make_current(other));
     let new = r.open_beside("/other", O_CREAT);
     assert_eq!(r.w.call(DUP3, &[new, fd, 0]).0, fd as i64);
     assert!(r.w.cell.threads.make_current(me));
-    r.w.cell.regs_mut().pc = pc;
-    assert_eq!(r.w.call(WRITE, &args).1, Outcome::Block, "for the commit");
+    while !r.w.cell.threads.current().wait.is_ready() {
+        assert!(r.answer(), "a wait for nothing");
+        r.w.disk_answered();
+    }
+    // Its code page is gone.
+    let fault = r.w.fault(SIGUSR1, Default::default(), None);
+    assert_eq!(fault, Delivered::Handler);
+    r.w.call(RT_SIGRETURN, &[]);
+    assert_eq!(r.w.cell.regs().gpr[0], moved as u64);
+    assert_eq!(r.w.cell.regs().pc, pc, "past its call");
+    assert!(r.after_power_loss("/v/a") == data(BIG)[..moved]);
+}
+
+/// With `O_SYNC`, the bytes such a call counts are durable when it returns.
+#[test]
+fn volume_count_of_a_replaced_descriptor_is_durable() {
+    let mut r = Rig::big();
+    let fd = r.open("/v/a", O_CREAT | O_SYNC);
+    let (me, other) = r.two_threads();
+    let pc = r.w.cell.regs().pc;
+    assert_eq!(r.w.call(WRITE, &[fd, FROM, BIG as u64]).1, Outcome::Block);
+    let moved = r.w.cell.threads.current().done as usize;
+    assert!(moved > 0);
+    assert!(r.w.cell.threads.make_current(other));
+    let new = r.open_beside("/other", O_CREAT);
+    assert_eq!(r.w.call(DUP3, &[new, fd, 0]).0, fd as i64);
+    assert!(r.w.cell.threads.make_current(me));
+    assert!(
+        !r.w.cell.threads.current().wait.is_ready(),
+        "not before the commit"
+    );
     while !matches!(r.w.cell.threads.get(me), Some(t) if t.wait.is_ready()) {
         assert!(r.answer(), "a wait for nothing");
         r.w.disk_answered();
