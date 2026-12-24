@@ -44,9 +44,9 @@ the room of another.
 The work the kernel does to run a cell SHALL count against its CPU time
 quota, whether or not a thread of it runs: firing its timers, looking for a
 thread to run, waiting for its lock, and finding what its threads wait for
-next. What does not count SHALL be a fixed time per slice, whatever the
+next. What does not count SHALL be a fixed work per slice, whatever the
 number of its threads: taking the cell and putting it back.
 
 #### Scenario: A timer no thread runs for
 - **WHEN** a cell with a CPU quota ignores `SIGALRM`, asks for it every microsecond and has every thread in `pause`, one thread, two or 201, on one CPU and on four
-- **THEN** with one thread its quota counts all the time that passes but at most a fiftieth of a time slice per slice; with two it misses less per slice, of what the scheduler charges its domain, than a whole slice of the cell with one thread takes on each CPU; and with 201 it counts at least nine tenths of that charge
+- **THEN** with two threads its quota misses less per slice, of what the scheduler charges its domain, than a whole slice of the cell with one thread takes on each CPU; and with 201 it counts at least nine tenths of that charge
